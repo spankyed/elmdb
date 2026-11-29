@@ -347,9 +347,7 @@ impl Database {
     /// Returns the pending monotonic commit sequence number if currently inside `transact()` or `beforeCommit`,
     /// or `None` outside an active write transaction.
     pub fn pending_commit_seq(&self) -> Option<u64> {
-        ACTIVE_TXNS
-            .try_with(|m| m.try_borrow().ok().and_then(|map| map.get(&self.id).and_then(|slot| slot.commit_seq)))
-            .ok()
+        try_with_active_txns(|m| m.try_borrow().ok().and_then(|map| map.get(&self.id).and_then(|slot| slot.commit_seq)))
             .flatten()
     }
 
@@ -457,9 +455,10 @@ impl Database {
     }
 
     fn active_map_full_count(&self) -> u64 {
-        ACTIVE_TXNS
-            .try_with(|m| m.try_borrow().ok().and_then(|map| map.get(&self.id).map(|s| s.map_full_count)).unwrap_or(0))
-            .unwrap_or(0)
+        try_with_active_txns(|m| {
+            m.try_borrow().ok().and_then(|map| map.get(&self.id).map(|s| s.map_full_count)).unwrap_or(0)
+        })
+        .unwrap_or(0)
     }
 
     /// Runs a strictly-synchronous callback inside an atomic LMDB write transaction with native nested savepoints.

@@ -8,7 +8,7 @@ doc tests); `npm test` runs the N-API binding's suite (`crates/elmdb-node/test/`
 
 ## Workspace architecture & static gates
 
-Every pure-Rust library crate (`elmdb`, `elmdb-storage`, `elmdb-sim`, `elmdb-wire`, `elmdb-engine`, `elmdb-projections`,
+Every pure-Rust crate (`elmdb`, `elmdb-storage`, `elmdb-sim`, `elmdb-wire`, `elmdb-engine`, `elmdb-projections`,
 `elmdb-vec`, `elmdb-query`, `elmdb-invalidation`, `elmdb-cli`) enforces `#![forbid(unsafe_code)]`; all LMDB C FFI is
 isolated inside `crates/elmdb-lmdb`, and N-API glue inside `crates/elmdb-node`.
 
@@ -254,10 +254,10 @@ produces a fast wrong number:
 
 - **`ci.yml`** runs Linux checks (`checks`, `heap`, `repo`, `loom`, `shuttle`), fast-tier platforms (`macos-15` arm64,
   `windows-latest` x64 via `platforms.yml`), and `@elmdb/ears` across Linux/macOS/Windows; `ci-pass` gates merges.
-- **`full.yml`** runs the complete platform matrix (Linux glibc/musl x64 & arm64, macOS arm64 & x64, Windows x64)
-  testing each built binary across Node 22.17.0, Node 24, and Electron 37.2.4 (`scripts/runtime-binding.cjs`), plus
-  Linux Valgrind Callgrind `instructions` (diff vs. `HEAD^1`) and `diagnostics` (uncollected overhead gate);
-  `full-pass` gates ready-for-review PRs.
+- **`full.yml`** runs the remaining five shipping targets beyond `ci.yml`'s fast tier (Linux glibc x64/arm64, Linux musl
+  x64/arm64, macOS x64 — completing the 7-target matrix), testing each built binary across Node 22.17.0, Node 24, and
+  Electron 37.2.4 (`scripts/runtime-binding.cjs`), plus Linux Valgrind Callgrind `instructions` (diff vs. `HEAD^1`) and
+  `diagnostics` (uncollected overhead gate); `full-pass` gates ready-for-review PRs.
 - **`release.yml`** builds manylinux_2_28 glibc, Alpine musl, macOS, and static-CRT Windows platform packages, generates
   CycloneDX SBOMs, and runs `scripts/release-smoke.mjs` on every target.
 - **`advisories.yml`**, **`lmdb-upstream.yml`**, and **`cla.yml`** enforce daily RustSec/npm advisories, upstream LMDB

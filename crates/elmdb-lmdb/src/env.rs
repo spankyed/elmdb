@@ -411,6 +411,19 @@ impl LmdbEnvInner {
             return Err(map_mdb_err(rc, self.current_map_size(), self.max_dbs));
         }
         #[cfg(windows)]
+        if let Err(err) = self.ensure_ro_view_fresh() {
+            // SAFETY: `raw` is a valid live `MDB_RDONLY` txn opened above; abort before forcing remap.
+            unsafe { ffi::mdb_txn_abort(raw) };
+            return Err(err);
+        }
+        NonNull::new(raw).ok_or_else(|| StorageError::InvalidState("null read MDB_txn".into()))
+    }
+
+    /// On Windows, `MDB_RDONLY` maps only the file's current size (`NtMapViewOfSection(msize = 0)`).
+    /// If a peer writer extends `data.mdb` without growing `me_mapsize`, force `MapResized` before
+    /// reading pages beyond `ro_mapped_len` (which would otherwise fault with `STATUS_ACCESS_VIOLATION`).
+    #[cfg(windows)]
+    fn ensure_ro_view_fresh(&self) -> Result<(), StorageError> {
         if self.read_only {
             let mut info = std::mem::MaybeUninit::<ffi::MDB_envinfo>::uninit();
             // SAFETY: `self.env` is open and L2 `MapGate` is held.
@@ -420,13 +433,11 @@ impl LmdbEnvInner {
                 let last_pgno = unsafe { info.assume_init() }.me_last_pgno as u64;
                 let needed = last_pgno.saturating_add(1).saturating_mul(self.page_size as u64);
                 if needed > self.ro_mapped_len.load(Ordering::Acquire) {
-                    // SAFETY: `raw` is a valid live `MDB_RDONLY` txn opened above; abort before forcing remap.
-                    unsafe { ffi::mdb_txn_abort(raw) };
                     return Err(StorageError::MapResized);
                 }
             }
         }
-        NonNull::new(raw).ok_or_else(|| StorageError::InvalidState("null read MDB_txn".into()))
+        Ok(())
     }
 
     /// Opens a fresh staged `MDB_RDONLY` durable-pin transaction while the caller holds L2 `MapGate`
@@ -781,6 +792,8 @@ impl LmdbStore {
         let copied_data = target_dir.join("data.mdb");
         {
             let _copy_guard = self.inner.lock_env_copy()?;
+            #[cfg(windows)]
+            self.inner.ensure_ro_view_fresh()?;
             // SAFETY: `self.inner.env` is an open `MDB_env` protected by L2 `map_gate.read()` + L4
             // `dbi_publish_gate.read_copy()`, preventing concurrent `mdb_dbis_update` from racing `mdb_env_copy2`'s
             // internal `mdb_txn_renew0` without blocking routine writes, `begin_read`, or `lookup_flags` reads.
@@ -1020,22 +1033,10 @@ impl KvStore for LmdbStore {
         }
 
         let map_size = self.inner.current_map_size();
-        let mut open_txn: *mut ffi::MDB_txn = ptr::null_mut();
-        // SAFETY: L2 `map_guard` + L4 `dbis.write()` are held and `rw_uncommitted_dbis == 0`.
-        let mut rc =
-            unsafe { ffi::mdb_txn_begin(self.inner.env.as_ptr(), ptr::null_mut(), ffi::MDB_RDONLY, &mut open_txn) };
-        if rc == ffi::MDB_READERS_FULL {
-            let mut dead: libc::c_int = 0;
-            // SAFETY: Reclaim stale reader slots and retry once.
-            if unsafe { ffi::mdb_reader_check(self.inner.env.as_ptr(), &mut dead) } == ffi::MDB_SUCCESS && dead > 0 {
-                rc = unsafe {
-                    ffi::mdb_txn_begin(self.inner.env.as_ptr(), ptr::null_mut(), ffi::MDB_RDONLY, &mut open_txn)
-                };
-            }
-        }
-        if rc != ffi::MDB_SUCCESS {
-            return Err(map_mdb_err(rc, map_size, self.inner.max_dbs));
-        }
+        // L2 `map_guard` + L4 `dbi_publish_gate.write()` + `dbis.write()` are held; reuse the
+        // central `begin_raw_ro_txn_locked` helper so stale-reader reclamation and Windows
+        // `MDB_RDONLY` view-freshness checks apply identically here.
+        let open_txn = self.inner.begin_raw_ro_txn_locked()?.as_ptr();
 
         let mut opened: Vec<(String, ffi::MDB_dbi, DbFlags)> = Vec::with_capacity(missing.len());
         let open_res = (|| -> Result<(), StorageError> {
@@ -1386,6 +1387,7 @@ mod tests {
 
         let first = windows_boot_id().expect("NtQuerySystemInformation must succeed on Windows");
         let second = windows_boot_id().expect("second boot_id call must succeed");
+        assert_ne!(first, elmdb_storage::BootId([0u8; 16]), "Windows boot_id must be non-zero");
         assert_eq!(first, second, "Windows boot_id must be stable within a boot");
     }
 }

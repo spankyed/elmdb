@@ -20,7 +20,9 @@ cargo xtask compare main --head HEAD -- \
 cargo test -p elmdb --release --test maintenance_heap -- --ignored --exact maintenance_heap_bounds --nocapture
 
 # 3. Cross-validated Rust dhat allocations vs. Node N-API read latency (SHA-256 verified)
-python3 scripts/check-read-profile.py
+cargo run -p elmdb --example read-allocations -- --json > /tmp/read-allocations.json
+node crates/elmdb-node/bench/reads.mjs --json --runs 2 > /tmp/read-codecs.json
+python3 scripts/check-read-profile.py --allocations /tmp/read-allocations.json --codecs /tmp/read-codecs.json
 
 # 4. Head-to-head vs. Node built-in SQLite (WAL + FTS5, 10,000 notes)
 node crates/elmdb-node/bench/against-sqlite.mjs --notes 10000
@@ -48,7 +50,7 @@ Collected with `cargo xtask compare main --head 2a1b3e55` using distinct `CARGO_
 |---|---:|---:|---:|---|
 | `key_encode/16` | 105.4 ns | **39.7 ns** | **2.66x faster** | Zero-copy wire/key encoding |
 | `key_encode/128` | 261.8 ns | **173.0 ns** | **1.51x faster** | |
-| `key_encode/1024` | 959.8 ns | **29.4 ns** | **32.6x faster** | `ValueKeyClass::Long` fast-reject over 128 B value-key cap |
+| `key_encode/1024` | 959.8 ns | **29.4 ns** | **32.6x faster** | `ValueKeyClass::Long` fast-reject over 448 B `MAX_INDEXED_STRING` cap |
 | `wire_encode/{16,128,1024}` | _n/a (v2 new)_ | 43.3 / 137.6 / 179.3 ns | — | Canonical v2 wire frame encoding |
 | `maintenance/value_rebuild/1000` | 21.91 ms | **2.66 ms** | **8.24x faster** | Streaming row scan + flat DBI cache |
 | `maintenance/text_rebuild/1000` | 72.18 ms | **35.89 ms** | **2.01x faster** | Streaming BM25F postings build |
