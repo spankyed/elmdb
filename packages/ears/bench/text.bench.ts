@@ -5,7 +5,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterAll, beforeAll, bench, describe } from 'vitest';
+import { bench, describe } from 'vitest';
 import type { EarsEngine } from '../src/index.ts';
 
 const DIST = '../dist/index.js';
@@ -74,55 +74,100 @@ function chatLog(count: number) {
   return { dir, database, engine, next, rare };
 }
 
+interface ActiveCorpus {
+  count: number;
+  dir: string;
+  database: { close(): void };
+  engine: EarsEngine;
+  next: () => number;
+}
+
+let active: ActiveCorpus | undefined;
+
+function disposeActive(): void {
+  if (!active) return;
+  const current = active;
+  active = undefined;
+  try {
+    current.database.close();
+  } finally {
+    if (current.dir) fs.rmSync(current.dir, { recursive: true, force: true });
+  }
+}
+
+process.once('exit', disposeActive);
+
+function ensureCorpus(count: number, rare: string, common: string, prefix: string): ActiveCorpus {
+  if (active && active.count === count) return active;
+  disposeActive();
+  const ctx = chatLog(count);
+  // Verify every read workload returns non-empty results on the exact corpus before timing.
+  if (ctx.engine.query.of('Message').search('byText', rare, { topK: 20 }).ids().length === 0) {
+    throw new Error(`rare search '${rare}' returned no matches at ${count}`);
+  }
+  if (ctx.engine.query.of('Message').search('byText', common, { topK: 20 }).ids().length === 0) {
+    throw new Error(`common search '${common}' returned no matches at ${count}`);
+  }
+  if (ctx.engine.query.of('Message').search('byText', prefix, { prefix: true, topK: 20 }).ids().length === 0) {
+    throw new Error(`prefix search '${prefix}' returned no matches at ${count}`);
+  }
+  active = { count, dir: ctx.dir, database: ctx.database, engine: ctx.engine, next: ctx.next };
+  return active;
+}
+
 for (const count of SIZES) {
   describe(`text, ${count.toLocaleString('en')} messages`, () => {
-    let dir = '';
-    let database: { close(): void } | undefined;
     let engine!: EarsEngine;
     let next!: () => number;
     const rare = word(3_000);
     const common = word(40);
     const prefix = common.slice(0, 3);
-
-    beforeAll(() => {
-      const ctx = chatLog(count);
-      dir = ctx.dir;
-      database = ctx.database;
+    const setup = () => {
+      const ctx = ensureCorpus(count, rare, common, prefix);
       engine = ctx.engine;
       next = ctx.next;
-
-      // Verify every read workload returns non-empty results on the exact corpus before timing.
-      if (engine.query.of('Message').search('byText', rare, { topK: 20 }).ids().length === 0) {
-        throw new Error(`rare search '${rare}' returned no matches at ${count}`);
-      }
-      if (engine.query.of('Message').search('byText', common, { topK: 20 }).ids().length === 0) {
-        throw new Error(`common search '${common}' returned no matches at ${count}`);
-      }
-      if (engine.query.of('Message').search('byText', prefix, { prefix: true, topK: 20 }).ids().length === 0) {
-        throw new Error(`prefix search '${prefix}' returned no matches at ${count}`);
-      }
-    });
-
-    afterAll(() => {
-      database?.close();
-      if (dir) fs.rmSync(dir, { recursive: true, force: true });
-    });
+    };
 
     // Run read-only searches before mutating write benches so the corpus stays at exact size `count`.
-    bench(`a rare term search at ${count.toLocaleString('en')}`, () => {
-      engine.query.of('Message').search('byText', rare, { topK: 20 }).ids();
-    });
-    bench(`a common word search at ${count.toLocaleString('en')}`, () => {
-      engine.query.of('Message').search('byText', common, { topK: 20 }).ids();
-    });
-    bench(`a common word prefix search at ${count.toLocaleString('en')}`, () => {
-      engine.query.of('Message').search('byText', prefix, { prefix: true, topK: 20 }).ids();
-    });
-    bench(`a message write at ${count.toLocaleString('en')}`, () => {
-      engine.create('Message', { text: messageText(next) });
-    });
-    bench(`a message with no text at ${count.toLocaleString('en')}`, () => {
-      engine.create('Message', {});
-    });
+    bench(
+      `a rare term search at ${count.toLocaleString('en')}`,
+      () => {
+        engine.query.of('Message').search('byText', rare, { topK: 20 }).ids();
+      },
+      { setup },
+    );
+    bench(
+      `a common word search at ${count.toLocaleString('en')}`,
+      () => {
+        engine.query.of('Message').search('byText', common, { topK: 20 }).ids();
+      },
+      { setup },
+    );
+    bench(
+      `a common word prefix search at ${count.toLocaleString('en')}`,
+      () => {
+        engine.query.of('Message').search('byText', prefix, { prefix: true, topK: 20 }).ids();
+      },
+      { setup },
+    );
+    bench(
+      `a message write at ${count.toLocaleString('en')}`,
+      () => {
+        engine.create('Message', { text: messageText(next) });
+      },
+      { setup },
+    );
+    bench(
+      `a message with no text at ${count.toLocaleString('en')}`,
+      () => {
+        engine.create('Message', {});
+      },
+      {
+        setup,
+        teardown(_task, mode) {
+          if (mode === 'run') disposeActive();
+        },
+      },
+    );
   });
 }

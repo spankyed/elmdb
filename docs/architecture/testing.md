@@ -208,6 +208,8 @@ produces a fast wrong number:
   backup, dump, and load latency/RSS/disk usage.
 - **`@elmdb/ears` benchmarks (`packages/ears/bench/{ears.bench.ts,text.bench.ts,heap.ts,watch-stress.ts}`):** run via
   `npm run bench -w @elmdb/ears`, `npm run bench:heap -w @elmdb/ears`, and `npm run bench:watch -w @elmdb/ears`.
+- **Head-to-head v1 vs. v2 evidence (`docs/evidence/v1-vs-v2-performance.md`):** reproducible Criterion `xtask compare`,
+  Valgrind Callgrind, `dhat` heap, SQLite, recovery, and `@elmdb/ears` measurements comparing `main` against v2.
 
 ## Instruction counts
 
