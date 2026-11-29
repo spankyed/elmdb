@@ -1465,14 +1465,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_ro_view_fresh_and_preopen_refresh_stale_len() {
-        use elmdb_storage::{DbFlags, RwTxn};
+        use elmdb_storage::{DbFlags, DurabilityGate, DurabilityMode, OsVfs};
 
         use super::{check_ro_view_fresh_raw, ffi, preopen_existing_subdbs};
 
         let dir = tempfile::tempdir().unwrap();
         {
             let rw = LmdbStore::open(dir.path(), LmdbConfig::default()).unwrap();
-            let mut w = rw.begin_write(rw.lock_map_read()).unwrap();
+            let (gate, _) = DurabilityGate::open(rw, OsVfs::new(), dir.path(), DurabilityMode::Unsafe).unwrap();
+            let mut w = gate.begin_write().unwrap();
             let db = w.open_subdb("items", DbFlags::DEFAULT).unwrap();
             w.put(db, b"k", b"v").unwrap();
             w.commit().unwrap();
