@@ -610,8 +610,11 @@ fn converge_in_memory(
             let v = targets[e];
             r[v] += mass * probs[e];
             if r[v].abs() > eps && !in_queue[v] {
+                debug_assert!(!in_queue[v], "node enqueued twice in ZLG work queue");
+                debug_assert!(r[v].abs() > eps, "sub-epsilon node enqueued in ZLG work queue");
                 in_queue[v] = true;
                 queue.push_back(v);
+                debug_assert!(queue.len() <= n, "ZLG work queue exceeded vertex count");
             }
         }
     }
