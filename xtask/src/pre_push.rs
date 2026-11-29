@@ -152,7 +152,9 @@ const THEN: &[Step] = &[
     },
 ];
 
-/// The binding and EARS checks as CI runs them
+/// The binding and EARS checks as CI runs them (on Windows, build the cdylib directly to avoid
+/// `@napi-rs/cli`'s Windows lockfile hang, matching `.github/workflows/ci.yml`).
+#[cfg(not(windows))]
 const NPM_STEPS: &[Step] = &[
     step("build: the binding, then EARS' dist", &[NPM, "run", "build"]),
     step("typecheck: the binding and EARS", &[NPM, "run", "typecheck"]),
@@ -187,6 +189,15 @@ const NPM_STEPS: &[Step] = &[
             "target/pre-push/read-codecs.json",
         ],
     ),
+];
+
+#[cfg(windows)]
+const NPM_STEPS: &[Step] = &[
+    step("build: native binding (Windows)", &["cargo", "build", "--release", "-p", "elmdb-node"]),
+    step("build: EARS dist", &[NPM, "run", "build", "-w", "@elmdb/ears"]),
+    step("typecheck: the binding and EARS", &[NPM, "run", "typecheck"]),
+    step("tests: the binding's, then EARS'", &[NPM, "test"]),
+    step("EARS' API reports", &[NPM, "run", "api:check", "-w", "@elmdb/ears"]),
 ];
 
 /// Linux's own: process claim, read-only mount, and negative controls
@@ -302,10 +313,25 @@ pub fn pre_push(root: &Path, args: &[String], checks: &[Check<'_>]) -> Result<()
     if install_owed(modified("package-lock.json"), modified("node_modules/.package-lock.json")) {
         run(root, &step("npm ci, the lockfile having moved since the last install", &[NPM, "ci"]), &[])?;
     }
-    for step in NPM_STEPS.iter().chain(LINUX) {
+    for (idx, step) in NPM_STEPS.iter().enumerate() {
+        run(root, step, &[])?;
+        #[cfg(windows)]
+        if idx == 0 {
+            let dll = target.join("release/elmdb_node.dll");
+            let node = root.join("crates/elmdb-node/elmdb.win32-x64-msvc.node");
+            std::fs::copy(&dll, &node).map_err(|e| format!("copy {} -> {}: {e}", dll.display(), node.display()))?;
+        }
+        #[cfg(not(windows))]
+        let _ = idx;
+    }
+    for step in LINUX {
         run(root, step, &[])?;
     }
-    run(root, &step("mutants of the change", &[PYTHON, "scripts/mutants-in-diff.py"]), &[base])?;
+    #[cfg(windows)]
+    let mutant_args = vec![base, "2".to_owned(), "--windows-only".to_owned()];
+    #[cfg(not(windows))]
+    let mutant_args = vec![base];
+    run(root, &step("mutants of the change", &[PYTHON, "scripts/mutants-in-diff.py"]), &mutant_args)?;
     println!("pre-push: everything passed in {:.0?}", started.elapsed());
     Ok(())
 }

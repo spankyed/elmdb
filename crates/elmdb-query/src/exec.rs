@@ -3,6 +3,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrd};
 
 use elmdb_engine::{
@@ -904,14 +905,18 @@ fn eval_terminal<R: KvRead>(
                     if let Some(row) = ctx.load_row(ek)?
                         && let Some(val) = row.fields.get(field)
                     {
-                        let n = match val {
-                            CanonicalValue::Int(i) => Some(*i as f64),
-                            CanonicalValue::Float(f) if f.is_finite() => Some(*f),
-                            _ => None,
+                        let overflowed = match val {
+                            CanonicalValue::Int(i) => {
+                                // Split `i64` losslessly into two exact `f64` terms (`|i - hi| <= 512`)
+                                // so `|i| > 2^53` never rounds before ExactSum accumulation.
+                                let hi = *i as f64;
+                                let lo = (i128::from(*i) - (hi as i128)) as f64;
+                                !acc.add(hi) || (lo != 0.0 && !acc.add(lo))
+                            }
+                            CanonicalValue::Float(f) if f.is_finite() => !acc.add(*f),
+                            _ => false,
                         };
-                        if let Some(num) = n
-                            && !acc.add(num)
-                        {
+                        if overflowed {
                             return Err(ElmdbError::new(ErrorCode::ResourceLimit, "sum overflowed finite f64"));
                         }
                     }
@@ -1812,7 +1817,13 @@ fn eval_score_signal<R: KvRead>(
                 phrase.as_ref().map(|terms| text::analyze_phrase(terms, None));
 
             if let Some(phrase_terms) = normalized_phrase {
-                let query_is_empty = text::analyze_text(query, None).is_empty();
+                let (q_terms, q_had_oversized) = text::analyze_query_terms(query, None);
+                if q_terms.is_empty() && q_had_oversized {
+                    // Query contained only >128 B word(s) that cannot exist in the index;
+                    // do not silently fall back to phrase-only search.
+                    return Ok(Vec::new());
+                }
+                let query_is_empty = q_terms.is_empty();
                 if query_is_empty && phrase_terms.is_empty() {
                     return Ok(Vec::new());
                 }
@@ -1967,8 +1978,17 @@ fn eval_score_signal<R: KvRead>(
                 }
             };
             let dist_cap = (*max_distance).min(2);
-            let builder = LevenshteinAutomatonBuilder::new(dist_cap, true);
             let q_low = query.to_lowercase();
+            // Bound DFA heap footprint against `ExecBudgets::max_heap_bytes` (each state is 1 KiB,
+            // with worst-case state multipliers of ~2 / ~12 / ~68 per UTF-8 byte for d = 0 / 1 / 2).
+            let states_per_byte: usize = match dist_cap {
+                0 => 2,
+                1 => 12,
+                _ => 68,
+            };
+            let est_dfa_bytes = q_low.len().saturating_add(1).saturating_mul(states_per_byte).saturating_mul(1024);
+            ctx.charge_heap(est_dfa_bytes)?;
+            let builder = cached_levenshtein_builder(dist_cap);
             let dfa = builder.build_dfa(&q_low);
             let mut fmask = FieldMask::empty();
             fmask.insert(*field);
@@ -2506,6 +2526,17 @@ fn type_rank(v: &CanonicalValue) -> u8 {
     }
 }
 
+fn cached_levenshtein_builder(dist: u8) -> &'static LevenshteinAutomatonBuilder {
+    static B0: OnceLock<LevenshteinAutomatonBuilder> = OnceLock::new();
+    static B1: OnceLock<LevenshteinAutomatonBuilder> = OnceLock::new();
+    static B2: OnceLock<LevenshteinAutomatonBuilder> = OnceLock::new();
+    match dist {
+        0 => B0.get_or_init(|| LevenshteinAutomatonBuilder::new(0, true)),
+        1 => B1.get_or_init(|| LevenshteinAutomatonBuilder::new(1, true)),
+        _ => B2.get_or_init(|| LevenshteinAutomatonBuilder::new(2, true)),
+    }
+}
+
 fn compare_values_total(a: &CanonicalValue, b: &CanonicalValue) -> Ordering {
     if let Some(ord) = compare_values(a, b) {
         return ord;
@@ -2513,17 +2544,17 @@ fn compare_values_total(a: &CanonicalValue, b: &CanonicalValue) -> Ordering {
     type_rank(a).cmp(&type_rank(b)).then_with(|| match (a, b) {
         (CanonicalValue::Float(x), CanonicalValue::Float(y)) => x.total_cmp(y),
         (CanonicalValue::Int(_), CanonicalValue::Float(y)) => {
-            if y.is_nan() {
-                Ordering::Less
+            if y.is_sign_negative() {
+                Ordering::Greater
             } else {
-                Ordering::Equal
+                Ordering::Less
             }
         }
         (CanonicalValue::Float(x), CanonicalValue::Int(_)) => {
-            if x.is_nan() {
-                Ordering::Greater
+            if x.is_sign_negative() {
+                Ordering::Less
             } else {
-                Ordering::Equal
+                Ordering::Greater
             }
         }
         (CanonicalValue::Bytes(x), CanonicalValue::Bytes(y)) => x.cmp(y),

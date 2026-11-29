@@ -309,8 +309,8 @@ pub(crate) struct LmdbEnvInner {
     pub(crate) read_only: bool,
     /// On Windows, LMDB maps `MDB_RDONLY` environments with `NtMapViewOfSection(msize = 0)` —
     /// strictly the file size at map time rather than `me_mapsize`. Track the pre-map file length
-    /// (guaranteed lower bound on mapped bytes) so `begin_raw_ro_txn_locked` forces a safe
-    /// `MapResized` remap before dereferencing pages written past the stale view.
+    /// (guaranteed lower bound on mapped bytes) so read entrypoints force a safe `MapResized`
+    /// remap before dereferencing pages written past the stale view.
     #[cfg(windows)]
     pub(crate) ro_mapped_len: std::sync::atomic::AtomicU64,
     pub(crate) max_dbs: u32,
@@ -423,19 +423,14 @@ impl LmdbEnvInner {
     /// If a peer writer extends `data.mdb` without growing `me_mapsize`, force `MapResized` before
     /// reading pages beyond `ro_mapped_len` (which would otherwise fault with `STATUS_ACCESS_VIOLATION`).
     #[cfg(windows)]
-    fn ensure_ro_view_fresh(&self) -> Result<(), StorageError> {
+    pub(crate) fn ensure_ro_view_fresh(&self) -> Result<(), StorageError> {
         if !self.read_only {
             return Ok(());
         }
-        // SAFETY: `self.env` is open and L2 `MapGate` is held.
+        let mapped = self.ro_mapped_len.load(Ordering::Acquire);
+        // SAFETY: `self.env` is open and caller holds L2 `MapGate`.
         unsafe {
-            check_ro_view_fresh_raw(
-                self.env.as_ptr(),
-                self.page_size,
-                self.ro_mapped_len.load(Ordering::Acquire),
-                self.current_map_size(),
-                self.max_dbs,
-            )
+            check_ro_view_fresh_raw(self.env.as_ptr(), self.page_size, mapped, self.current_map_size(), self.max_dbs)
         }
     }
 
@@ -586,10 +581,20 @@ impl Drop for LmdbEnvInner {
     fn drop(&mut self) {
         // Abort any active Grouped durable pin strictly BEFORE `mdb_env_close`.
         drop(self.durable_pin.take_unlocked());
-        // SAFETY: `LmdbEnvInner` is held inside `Arc`, so `Drop` only runs after every
-        // `LmdbRoTxn`, `LmdbRwTxn`, and `LmdbStore` handle has been dropped.
-        unsafe {
-            ffi::mdb_env_close(self.env.as_ptr());
+        // On Windows, if `mdb_env_set_mapsize` failed after `UnmapViewOfFile(env->me_map)`,
+        // LMDB leaves `env->me_map` non-null; calling `mdb_env_close` would `UnmapViewOfFile`
+        // that freed VA a second time (potentially unmapping a live unrelated view). Skip closing
+        // the broken handle on fatal Windows remap failure rather than risking process-wide UAF.
+        #[cfg(windows)]
+        let skip_close = self.map_broken.load(Ordering::Acquire);
+        #[cfg(not(windows))]
+        let skip_close = false;
+        if !skip_close {
+            // SAFETY: `LmdbEnvInner` is held inside `Arc`, so `Drop` only runs after every
+            // `LmdbRoTxn`, `LmdbRwTxn`, and `LmdbStore` handle has been dropped.
+            unsafe {
+                ffi::mdb_env_close(self.env.as_ptr());
+            }
         }
         // Release the process-wide single-open guard strictly AFTER `mdb_env_close` finishes!
         let mut open = OPEN_ENVS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -649,6 +654,8 @@ impl LmdbStore {
         }
         let env = NonNull::new(raw_env).ok_or_else(|| StorageError::InvalidState("null MDB_env".into()))?;
 
+        #[cfg(windows)]
+        let mut initial_ro_mapped_len: u64 = 0;
         let init_result = (|| -> Result<(usize, usize, ffi::MDB_dbi, DbiCache), StorageError> {
             // SAFETY: `env` is a newly created, unopened `MDB_env`.
             let rc = unsafe { ffi::mdb_env_set_mapsize(env.as_ptr(), effective_map_size) };
@@ -675,6 +682,13 @@ impl LmdbStore {
             }
             if config.no_readahead {
                 flags |= ffi::MDB_NORDAHEAD;
+            }
+
+            #[cfg(windows)]
+            if config.read_only {
+                // Capture EOF *before* `mdb_env_open` maps the section so `initial_ro_mapped_len`
+                // is a guaranteed lower bound on the Windows read-only view length.
+                initial_ro_mapped_len = fs::metadata(&data_mdb).map(|m| m.len()).unwrap_or(0);
             }
 
             // SAFETY: `path_cstr` is a valid NUL-terminated path; `env` is configured and unopened.
@@ -1465,6 +1479,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_ro_view_fresh_and_preopen_refresh_stale_len() {
+        use std::sync::atomic::Ordering;
+
         use elmdb_storage::{DbFlags, DurabilityGate, DurabilityMode, OsVfs};
 
         use super::{check_ro_view_fresh_raw, ffi, preopen_existing_subdbs};
@@ -1472,6 +1488,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         {
             let rw = LmdbStore::open(dir.path(), LmdbConfig::default()).unwrap();
+            assert!(rw.inner.ensure_ro_view_fresh().is_ok(), "writable env skips RO view freshness check");
             let (gate, _) = DurabilityGate::open(rw, OsVfs::new(), dir.path(), DurabilityMode::Unsafe).unwrap();
             let mut w = gate.begin_write().unwrap();
             let db = w.open_subdb("items", DbFlags::DEFAULT).unwrap();
@@ -1495,6 +1512,11 @@ mod tests {
             Err(StorageError::MapResized)
         ));
 
+        // Directly exercise `LmdbEnvInner::ensure_ro_view_fresh` on fresh vs stale `ro_mapped_len`.
+        assert!(ro.inner.ensure_ro_view_fresh().is_ok());
+        let saved_len = ro.inner.ro_mapped_len.swap(0, Ordering::AcqRel);
+        assert!(matches!(ro.inner.ensure_ro_view_fresh(), Err(StorageError::MapResized)));
+        ro.inner.ro_mapped_len.store(saved_len, Ordering::Release);
         // Stale `ro_mapped_len = 0` must trigger `MapResized`, refresh `ro_mapped_len` from `data.mdb`,
         // remap the unshared env, and discover the `"items"` sub-DB.
         let mut stale_len = 0u64;

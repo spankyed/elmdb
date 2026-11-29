@@ -1358,11 +1358,29 @@ fn json_as_whole_i64(v: &serde_json::Value) -> Option<i64> {
 }
 
 /// Coerces a JSON filter/cursor literal according to the target field's `FieldKind`
-/// so queries on `Timestamp`, `Ref`, and `Bytes` fields match stored `CanonicalValue`s cleanly.
+/// so queries on `Timestamp`, `Ref`, `Bytes`, and nested `List<...>` fields match stored `CanonicalValue`s cleanly.
 fn coerce_json_for_field<F>(v: &serde_json::Value, kind: &FieldKind, resolve_ext_id: &mut F) -> Result<CanonicalValue>
 where
     F: FnMut(&str) -> Result<Option<EntityKey>>,
 {
+    coerce_json_for_field_depth(v, kind, resolve_ext_id, 0)
+}
+
+fn coerce_json_for_field_depth<F>(
+    v: &serde_json::Value,
+    kind: &FieldKind,
+    resolve_ext_id: &mut F,
+    depth: usize,
+) -> Result<CanonicalValue>
+where
+    F: FnMut(&str) -> Result<Option<EntityKey>>,
+{
+    if depth > elmdb_wire::MAX_VALUE_DEPTH {
+        return Err(ElmdbError::new(
+            ErrorCode::ResourceLimit,
+            format!("value nesting exceeds max depth {}", elmdb_wire::MAX_VALUE_DEPTH),
+        ));
+    }
     if v.is_null() {
         return Ok(CanonicalValue::Null);
     }
@@ -1403,6 +1421,16 @@ where
                     bytes.push(b);
                 }
                 return Ok(CanonicalValue::Bytes(bytes));
+            }
+            json_to_canonical(v)
+        }
+        FieldKind::List(elem_kind) => {
+            if let Some(arr) = v.as_array() {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    out.push(coerce_json_for_field_depth(item, elem_kind, resolve_ext_id, depth + 1)?);
+                }
+                return Ok(CanonicalValue::Array(out));
             }
             json_to_canonical(v)
         }

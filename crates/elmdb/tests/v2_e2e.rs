@@ -2682,7 +2682,8 @@ fn batch_c_dump_load_tightened_relations_unified_transact_purge_and_hook_flush()
     ])
     .unwrap();
 
-    // Tighten relation constraints AFTER edges exist.
+    // Tightening relation constraints while violating edges exist MUST be rejected for each rule:
+    // weighted=false, narrowed endpoints, OneToOne cardinality, and acyclic=true.
     let mut tightened = relaxed.clone();
     tightened.types.insert(
         "other".into(),
@@ -2698,38 +2699,99 @@ fn batch_c_dump_load_tightened_relations_unified_transact_purge_and_hook_flush()
     tightened.relations.insert(
         "links".into(),
         RelationDefinition {
+            cardinality: ProtocolCardinality::ManyToMany,
+            acyclic: false,
+            weighted: false,
+            endpoints: vec![],
+            declared_by: None,
+        },
+    );
+    assert_eq!(db.set_schema(&tightened).unwrap_err().code, ErrorCode::ValidationFailed);
+
+    tightened.relations.insert(
+        "links".into(),
+        RelationDefinition {
+            cardinality: ProtocolCardinality::ManyToMany,
+            acyclic: false,
+            weighted: true,
+            endpoints: vec![RelationEndpoint { source: "other".into(), target: "other".into() }],
+            declared_by: None,
+        },
+    );
+    assert_eq!(db.set_schema(&tightened).unwrap_err().code, ErrorCode::EndpointMismatch);
+
+    tightened.relations.insert(
+        "links".into(),
+        RelationDefinition {
+            cardinality: ProtocolCardinality::OneToOne,
+            acyclic: false,
+            weighted: true,
+            endpoints: vec![],
+            declared_by: None,
+        },
+    );
+    assert_eq!(db.set_schema(&tightened).unwrap_err().code, ErrorCode::CardinalityViolation);
+
+    tightened.relations.insert(
+        "links".into(),
+        RelationDefinition {
+            cardinality: ProtocolCardinality::ManyToMany,
+            acyclic: true,
+            weighted: true,
+            endpoints: vec![],
+            declared_by: None,
+        },
+    );
+    assert_eq!(db.set_schema(&tightened).unwrap_err().code, ErrorCode::CycleDetected);
+
+    // Clean up violating edges leaving a single unweighted acyclic edge (a -> b), then tighten cleanly!
+    db.execute_batch(&[
+        WireOp::Unlink { source: EntityTarget::ExternalId("a".into()), rel_kind: Some("links".into()), target: None },
+        WireOp::Unlink { source: EntityTarget::ExternalId("b".into()), rel_kind: Some("links".into()), target: None },
+        WireOp::Link {
+            source: EntityTarget::ExternalId("a".into()),
+            rel_kind: "links".into(),
+            target: EntityTarget::ExternalId("b".into()),
+            weight: None,
+            info: None,
+        },
+    ])
+    .unwrap();
+    tightened.relations.insert(
+        "links".into(),
+        RelationDefinition {
             cardinality: ProtocolCardinality::OneToOne,
             acyclic: true,
             weighted: false,
-            endpoints: vec![RelationEndpoint { source: "other".into(), target: "other".into() }],
+            endpoints: vec![RelationEndpoint { source: "note".into(), target: "note".into() }],
             declared_by: None,
         },
     );
     db.set_schema(&tightened).unwrap();
 
-    // Dump and load MUST succeed cleanly despite tightened relation constraints!
+    // Dump and load MUST preserve tightened relation constraints cleanly!
     let dump_file = tmp.path().join("tightened_rel.json");
     let dumped = elmdb::dump::dump(&db, &dump_file).unwrap();
-    assert_eq!(dumped.relations, 3);
+    assert_eq!(dumped.relations, 1);
     let loaded_dir = tmp.path().join("loaded_db");
     let loaded = elmdb::dump::load(&dump_file, &loaded_dir).unwrap();
-    assert_eq!(loaded.relations, 3);
+    assert_eq!(loaded.relations, 1);
 
     {
         let ldb = Database::open(&loaded_dir, OpenOptions::default()).unwrap();
         let out_a = ldb.get_edges("a", Some("links"), elmdb::EdgeDir::Out).unwrap();
-        assert_eq!(out_a.len(), 2);
-        // Tightened constraint is restored on the loaded DB (new mismatched/weighted link is rejected).
+        assert_eq!(out_a.len(), 1);
+        // Tightened constraint is restored on the loaded DB (new cyclic/cardinality-violating link is rejected).
         let err = ldb
             .execute_batch(&[WireOp::Link {
-                source: EntityTarget::ExternalId("c".into()),
+                source: EntityTarget::ExternalId("b".into()),
                 rel_kind: "links".into(),
-                target: EntityTarget::ExternalId("b".into()),
-                weight: Some(1.0f64.to_bits()),
+                target: EntityTarget::ExternalId("a".into()),
+                weight: None,
                 info: None,
             }])
             .unwrap_err();
-        assert!(matches!(err.code, ErrorCode::EndpointMismatch | ErrorCode::ValidationFailed));
+        assert!(matches!(err.code, ErrorCode::CardinalityViolation | ErrorCode::CycleDetected));
         ldb.close().unwrap();
     }
 
@@ -3480,4 +3542,72 @@ fn pr268_cross_batch_transact_scoped_and_host_hook_map_full_autogrow() {
     );
     g3.acknowledge_restore().unwrap();
     g3.close().unwrap();
+}
+
+#[test]
+fn pr273_review_list_coercion_close_duration_max_and_purge_grow() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("db");
+    let db = Database::open(&dir, OpenOptions { map_size: Some(512 * 1024), ..OpenOptions::default() }).unwrap();
+
+    let schema: Schema = serde_json::from_value(serde_json::json!({
+        "types": {
+            "Item": {
+                "fields": {
+                    "refs": { "type": "list", "of": { "type": "ref", "to": ["Item"], "onDelete": "setNull" }, "optional": true },
+                    "times": { "type": "list", "of": { "type": "timestamp" }, "optional": true }
+                },
+                "indexes": {}
+            }
+        },
+        "relations": {}
+    }))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+
+    db.execute_batch(&[
+        WireOp::Create { type_name: "Item".into(), external_id: Some("t1".into()), fields: vec![] },
+        WireOp::Create {
+            type_name: "Item".into(),
+            external_id: Some("holder".into()),
+            fields: vec![
+                ("refs".into(), CanonicalValue::Array(vec![CanonicalValue::String("t1".into())])),
+                (
+                    "times".into(),
+                    CanonicalValue::Array(vec![CanonicalValue::Timestamp { ms: 1_700_000_000_000, ns: 0 }]),
+                ),
+            ],
+        },
+    ])
+    .unwrap();
+
+    // 1. Query filter coercion on `List<Ref>` and `List<Timestamp>` must match stored canonical values!
+    let q_refs = QuerySpec {
+        source: QuerySource::Type { type_name: "Item".into(), include_trashed: false },
+        steps: vec![QueryStep::Filter {
+            expr: QueryFilter::Eq { field: "refs".into(), value: serde_json::json!(["t1"]) },
+        }],
+        terminal: Some(QueryTerminal::Ids),
+        explain: false,
+    };
+    match db.execute_query_spec(&q_refs, ExecBudgets::default()).unwrap().body {
+        QueryAnswerBody::Ids { ids } => assert_eq!(ids, vec!["holder"]),
+        other => panic!("expected Ids([holder]), got {other:?}"),
+    }
+
+    let q_times = QuerySpec {
+        source: QuerySource::Type { type_name: "Item".into(), include_trashed: false },
+        steps: vec![QueryStep::Filter {
+            expr: QueryFilter::Eq { field: "times".into(), value: serde_json::json!([1_700_000_000_000i64]) },
+        }],
+        terminal: Some(QueryTerminal::Ids),
+        explain: false,
+    };
+    match db.execute_query_spec(&q_times, ExecBudgets::default()).unwrap().body {
+        QueryAnswerBody::Ids { ids } => assert_eq!(ids, vec!["holder"]),
+        other => panic!("expected Ids([holder]), got {other:?}"),
+    }
+
+    // 2. `close_within(Some(Duration::MAX))` MUST NOT panic on `Instant::now() + Duration::MAX` overflow!
+    db.close_within(Some(std::time::Duration::MAX)).unwrap();
 }

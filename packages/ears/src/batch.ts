@@ -24,50 +24,77 @@ export interface BatchWriter {
   encode(returnFlags?: number): Uint8Array;
 }
 
+function wrapBuilderOp<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (error) {
+    throw toEarsError(error, 'INVALID_ARGUMENT');
+  }
+}
+
 class WireBatchWriterImpl implements BatchWriter {
   readonly #inner = new WireBatchBuilder();
 
   create(typeName: string, fields: Record<string, unknown>, externalId?: string): BatchSlot {
-    return externalId === undefined
-      ? this.#inner.create(typeName, fields)
-      : this.#inner.create(typeName, fields, externalId);
+    return wrapBuilderOp(() =>
+      externalId === undefined
+        ? this.#inner.create(typeName, fields)
+        : this.#inner.create(typeName, fields, externalId),
+    );
   }
 
   patch(target: EntityTarget, fields: Record<string, unknown>): this {
-    this.#inner.patch(target, fields);
+    wrapBuilderOp(() => {
+      this.#inner.patch(target, fields);
+    });
     return this;
   }
 
   unset(target: EntityTarget, fields: readonly string[]): this {
-    this.#inner.unset(target, [...fields]);
+    wrapBuilderOp(() => {
+      if (!Array.isArray(fields)) {
+        throw new TypeError('unset() fields must be an array of field names');
+      }
+      this.#inner.unset(target, [...fields]);
+    });
     return this;
   }
 
   trash(target: EntityTarget): this {
-    this.#inner.trash(target);
+    wrapBuilderOp(() => {
+      this.#inner.trash(target);
+    });
     return this;
   }
 
   restore(target: EntityTarget): this {
-    this.#inner.restore(target);
+    wrapBuilderOp(() => {
+      this.#inner.restore(target);
+    });
     return this;
   }
 
   destroy(target: EntityTarget): this {
-    this.#inner.destroy(target);
+    wrapBuilderOp(() => {
+      this.#inner.destroy(target);
+    });
     return this;
   }
 
   link(source: EntityTarget, relKind: string, target: EntityTarget, opts?: LinkOptions): this {
-    if (opts === undefined) this.#inner.link(source, relKind, target);
-    else this.#inner.link(source, relKind, target, opts);
+    wrapBuilderOp(() => {
+      if (opts === undefined) this.#inner.link(source, relKind, target);
+      else this.#inner.link(source, relKind, target, opts);
+    });
     return this;
   }
 
   unlink(source: EntityTarget, relKind?: string, target?: EntityTarget): this {
-    if (relKind === undefined && target === undefined) this.#inner.unlink(source);
-    else if (target === undefined) this.#inner.unlink(source, relKind);
-    else this.#inner.unlink(source, relKind, target);
+    wrapBuilderOp(() => {
+      if (relKind === undefined && target === undefined) this.#inner.unlink(source);
+      else if (target === undefined) this.#inner.unlink(source, relKind);
+      else this.#inner.unlink(source, relKind, target);
+    });
     return this;
   }
 
@@ -76,11 +103,9 @@ class WireBatchWriterImpl implements BatchWriter {
   }
 
   encode(returnFlags?: number): Uint8Array {
-    try {
-      return returnFlags === undefined ? this.#inner.encode() : this.#inner.encode(returnFlags);
-    } catch (error) {
-      throw toEarsError(error, 'INVALID_ARGUMENT');
-    }
+    return wrapBuilderOp(() =>
+      returnFlags === undefined ? this.#inner.encode() : this.#inner.encode(returnFlags),
+    );
   }
 }
 
@@ -96,27 +121,26 @@ export function isThenable(value: unknown): boolean {
 }
 
 /**
- * Invokes a synchronous callback and rejects Promises/thenables inside the same `try/catch`
- * so hostile throwing `.then` getters are wrapped cleanly as `EarsError('INVALID_ARGUMENT')`
- * while preserving `EarsError('ASYNC_CALLBACK_FORBIDDEN')`.
+ * Invokes a synchronous callback, allowing user callback exceptions to propagate verbatim while
+ * rejecting Promises/thenables with `EarsError('ASYNC_CALLBACK_FORBIDDEN')` and wrapping hostile
+ * throwing `.then` getters as `EarsError('INVALID_ARGUMENT')`.
  */
 export function runSyncCallback<TArg, TResult>(
   fn: (arg: TArg) => TResult,
   arg: TArg,
   asyncErrorMessage: string,
 ): TResult {
+  const returned = fn(arg);
+  let thenable: boolean;
   try {
-    const returned = fn(arg);
-    if (isThenable(returned)) {
-      throw new EarsError('ASYNC_CALLBACK_FORBIDDEN', asyncErrorMessage);
-    }
-    return returned;
+    thenable = isThenable(returned);
   } catch (error) {
-    if (error instanceof EarsError && error.code === 'ASYNC_CALLBACK_FORBIDDEN') {
-      throw error;
-    }
     throw toEarsError(error, 'INVALID_ARGUMENT');
   }
+  if (thenable) {
+    throw new EarsError('ASYNC_CALLBACK_FORBIDDEN', asyncErrorMessage);
+  }
+  return returned;
 }
 
 /**

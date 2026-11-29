@@ -12,7 +12,7 @@ import type {
 } from 'elmdb';
 import { createBatchWriter, encodeBatch, isThenable, runSyncCallback, type BatchWriter, type LinkOptions } from './batch.ts';
 import type { CommitDelta, EarsDatabase, EdgeDirection } from './database.ts';
-import { EarsError, hasKnownErrorCode, toEarsError } from './errors.ts';
+import { EarsError, toEarsError } from './errors.ts';
 import type { EarsOperationObserver } from './observer.ts';
 import { createQueryRoot, type EntityRow, type QueryRoot } from './query.ts';
 import { createSystemClock, WatchPump, type AfterClock, type EarsClock, type WatchController } from './watch.ts';
@@ -399,11 +399,17 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     },
     close(): void {
       // Close the underlying database FIRST so rejecting `close()` inside `transact()`
-      // never permanently stops `WatchPump` on an open database!
+      // (`INVALID_ARGUMENT`) never permanently stops `WatchPump` on an open database.
+      // Any other close failure (e.g. `DURABILITY_FAILED` / `DATABASE_LOCKED`) happens after
+      // the handle is permanently marked closed, so `WatchPump` must still be marked closed.
       try {
         db.close();
       } catch (error) {
-        throw toEarsError(error);
+        const earsErr = toEarsError(error);
+        if (earsErr.code !== 'INVALID_ARGUMENT') {
+          pump.markClosed();
+        }
+        throw earsErr;
       }
       pump.markClosed();
     },
@@ -514,11 +520,20 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       if (isOuter) outerTxnMutated = false;
       let commitSeq: number | undefined;
       let value: T;
+      let userThrew = false;
+      let userError: unknown;
       try {
         txnDepth++;
         try {
           value = db.transact(() => {
-            const result = fn();
+            let result: T;
+            try {
+              result = fn();
+            } catch (err) {
+              userThrew = true;
+              userError = err;
+              throw err;
+            }
             if (isThenable(result)) {
               throw new EarsError(
                 'ASYNC_CALLBACK_FORBIDDEN',
@@ -536,13 +551,18 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         }
       } catch (error) {
         outerTxnMutated = prevOuterMutated;
-        if (hasKnownErrorCode(error)) {
-          const earsErr = toEarsError(error);
-          finish?.({ outcome: 'aborted', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });
-          throw earsErr;
+        if (userThrew && Object.is(error, userError)) {
+          finish?.({
+            outcome: 'aborted',
+            requestBytes: 0,
+            responseBytes: 0,
+            ...(error instanceof EarsError && { errorCode: error.code }),
+          });
+          throw error;
         }
-        finish?.({ outcome: 'aborted', requestBytes: 0, responseBytes: 0 });
-        throw error;
+        const earsErr = toEarsError(error);
+        finish?.({ outcome: 'aborted', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });
+        throw earsErr;
       } finally {
         if (isOuter) {
           pump.notifyMutation();

@@ -170,6 +170,7 @@ pub struct SimKvStore {
     peer_commit_on_next_pin: Arc<AtomicU32>,
     peer_commit_on_next_receipt: Arc<AtomicU32>,
     sync_calls: Arc<AtomicU32>,
+    sync_under_write_calls: Arc<AtomicU32>,
 }
 
 /// Lifetime-bound staged durable pin token for `SimKvStore`.
@@ -206,6 +207,7 @@ impl SimKvStore {
             peer_commit_on_next_pin: Arc::new(AtomicU32::new(0)),
             peer_commit_on_next_receipt: Arc::new(AtomicU32::new(0)),
             sync_calls: Arc::new(AtomicU32::new(0)),
+            sync_under_write_calls: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -252,6 +254,10 @@ impl SimKvStore {
     /// Number of successful `sync` / `sync_under_write` flushes executed on this store.
     pub fn sync_count(&self) -> u32 {
         self.sync_calls.load(AtomicOrdering::Acquire)
+    }
+
+    pub fn sync_under_write_count(&self) -> u32 {
+        self.sync_under_write_calls.load(AtomicOrdering::Acquire)
     }
 
     /// Simulates power loss: drops all uncommitted and unsynced commits, reverting the store
@@ -568,7 +574,8 @@ impl KvRead for SimRwTxn {
     }
 
     fn txnid(&self) -> u64 {
-        self.top().txnid
+        // Match LMDB (`mdb_txn_begin` sets `mt_txnid = mti_txnid + 1` for write transactions).
+        self.top().txnid.saturating_add(1)
     }
 
     fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
@@ -662,8 +669,9 @@ impl KvWrite for SimRwTxn {
             let freed: usize = sub.entries.iter().map(|(k, v)| k.as_bytes().len() + v.len()).sum();
             sub.entries.clear();
             snap.approx_bytes = snap.approx_bytes.saturating_sub(freed);
-            snap.dirty = true;
         }
+        // Match LMDB's `mdb_drop(txn, dbi, 0)`, which marks the write txn dirty even on an empty sub-DB.
+        snap.dirty = true;
         Ok(())
     }
 
@@ -806,6 +814,7 @@ impl KvStore for SimKvStore {
     }
 
     fn sync_under_write(&self, _map_guard: &Self::MapWriteGuard<'_>) -> Result<(), StorageError> {
+        self.sync_under_write_calls.fetch_add(1, AtomicOrdering::AcqRel);
         self.sync_impl()
     }
 

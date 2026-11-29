@@ -288,11 +288,11 @@ elmdb_storage::locks::sync::thread_local! {
 }
 
 /// Bounded streaming zstd decompression reusing a thread-local raw decoder: eliminates the ~256 KiB
-/// per-row `BufReader` + stream buffer allocations of `zstd::stream::Decoder::new`, never trusts
-/// `expected_len` for upfront allocation above 64 KiB (defeating 4 GiB OOM bomb headers), and
-/// enforces `decompressed.len() == expected_len <= max_bytes`.
+/// per-row `BufReader` + stream buffer allocations of `zstd::stream::Decoder::new`, caps libzstd's
+/// window allocation (`WindowLogMax(22)` = 4 MiB), never trusts `expected_len` for upfront allocation
+/// above 64 KiB (defeating 4 GiB OOM bomb headers), and enforces `decompressed.len() == expected_len <= max_bytes`.
 fn decompress_zstd_bounded(compressed: &[u8], expected_len: usize, max_bytes: usize) -> Result<Vec<u8>> {
-    use zstd::stream::raw::{Decoder, InBuffer, Operation, OutBuffer};
+    use zstd::stream::raw::{DParameter, Decoder, InBuffer, Operation, OutBuffer};
     if expected_len > max_bytes {
         return Err(ElmdbError::new(
             ErrorCode::Corrupted,
@@ -311,8 +311,11 @@ fn decompress_zstd_bounded(compressed: &[u8], expected_len: usize, max_bytes: us
                 dec
             }
             None => {
-                let fresh = Decoder::new()
+                let mut fresh = Decoder::new()
                     .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("zstd decoder init failed: {e}")))?;
+                fresh
+                    .set_parameter(DParameter::WindowLogMax(22))
+                    .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("zstd window_log_max failed: {e}")))?;
                 slot.insert(fresh)
             }
         };
@@ -591,7 +594,15 @@ fn decompress_blob(stored: &[u8]) -> Result<Vec<u8>> {
         return Err(ElmdbError::new(ErrorCode::Corrupted, "empty blob record"));
     }
     match stored[0] {
-        0x00 => Ok(stored[1..].to_vec()),
+        0x00 => {
+            if stored.len() - 1 > MAX_DECOMPRESSED_BYTES {
+                return Err(ElmdbError::new(
+                    ErrorCode::Corrupted,
+                    format!("uncompressed blob length {} exceeds max {MAX_DECOMPRESSED_BYTES}", stored.len() - 1),
+                ));
+            }
+            Ok(stored[1..].to_vec())
+        }
         0x01 => {
             if stored.len() < 5 {
                 return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated compressed blob"));

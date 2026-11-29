@@ -473,12 +473,11 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
         .collect();
     db.restore_loaded_timestamps(&entity_timestamps, &edge_timestamps)?;
 
-    // Pass 6: Apply exact full schema (re-enabling unique & strict onDelete constraints),
-    // then apply active schema whenever archived types/fields/relations exist!
-    db.set_schema(&payload.full_schema)?;
-    if payload.schema != payload.full_schema || !payload.archived_types.is_empty() {
-        db.set_schema(&payload.schema)?;
-    }
+    // Pass 6: Apply the active schema directly. Pass 1's staging schema already created catalog
+    // entries for every archived type/field/relation, so applying `payload.schema` restores exact
+    // active constraints (required, non-null, strict onDelete, unique indexes, relation rules)
+    // and archives inactive types/fields/relations without falsely tightening archived fields.
+    db.set_schema(&payload.schema)?;
 
     // Pass 6b: Restore schemaless `additionalFields` (`packed.extra`) verbatim into the extra tier
     // so extra entries shadowing archived declared fields or residing on trashed/archived rows

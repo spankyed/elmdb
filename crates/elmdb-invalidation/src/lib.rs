@@ -149,20 +149,28 @@ impl LiveQueryHub {
                 elmdb_wire::ElmdbError::new(elmdb_wire::ErrorCode::Closed, "watch is stopped or unregistered")
             })?
         };
-        let snap = match run_tracked_snapshot(engine, query_engine, plan, budgets) {
-            Ok(s) => s,
-            Err(e) => {
-                // P0-5: Never leave `running = true` wedged on query error / cancellation!
-                let mut guard = self.state.lock().expect("hub lock poisoned");
-                guard.scheduler.abort_rerun(watch_id, true, now_ms);
-                return Err(e);
+        struct RerunAbortGuard<'a> {
+            state: &'a Mutex<HubState>,
+            watch_id: WatchId,
+            now_ms: u64,
+            armed: bool,
+        }
+        impl Drop for RerunAbortGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.scheduler.abort_rerun(self.watch_id, true, self.now_ms);
+                }
             }
-        };
+        }
+        let mut abort_guard = RerunAbortGuard { state: &self.state, watch_id, now_ms, armed: true };
+        let snap = run_tracked_snapshot(engine, query_engine, plan, budgets)?;
         let (read_seq, read_maint_seq, read_epoch, output, read_set) = snap;
         let hash = result_hash(&output);
         let current_schema = engine.schema();
 
         let mut guard = self.state.lock().expect("hub lock poisoned");
+        abort_guard.armed = false;
         let snapshot = (read_seq, read_maint_seq, read_epoch);
         // P0-4 & E3: Never resurrect an unregistered/stopped watch or overwrite a newer snapshot's ReadSet!
         if !guard.scheduler.can_accept_rerun(watch_id, run_id, snapshot) {
@@ -264,6 +272,21 @@ impl LiveQueryHub {
                 elmdb_wire::ElmdbError::new(elmdb_wire::ErrorCode::Closed, "watch is stopped or unregistered")
             })?
         };
+        struct RerunAbortGuard<'a> {
+            state: &'a Mutex<HubState>,
+            watch_id: WatchId,
+            now_ms: u64,
+            armed: bool,
+        }
+        impl Drop for RerunAbortGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.scheduler.abort_rerun(self.watch_id, true, self.now_ms);
+                }
+            }
+        }
+        let mut abort_guard = RerunAbortGuard { state: &self.state, watch_id, now_ms, armed: true };
         struct RerunSnap<A> {
             read_seq: u64,
             read_maint_seq: u64,
@@ -272,34 +295,28 @@ impl LiveQueryHub {
             hash: Option<[u8; 16]>,
             read_set: ReadSet,
         }
-        let run_result = (|| -> Result<RerunSnap<A>> {
-            let (ro, schema) = engine.begin_read_pinned()?;
-            let read_seq = read_commit_seq(&ro, &engine.dbs())?;
-            let read_maint_seq = read_maint_seq(&ro, &engine.dbs())?;
-            let read_epoch = schema.epoch;
-            let mut read_set = ReadSet::new();
-            let mut unresolved_ext_id = false;
-            let mut exec =
-                |plan: &LogicalPlan| query_engine.execute_in_txn(engine, &ro, &schema, plan, budgets, &mut read_set);
-            let (answer, hash) = compile_and_materialize(&ro, &schema, &mut exec, &mut unresolved_ext_id)?;
-            if unresolved_ext_id {
-                elmdb_query::QueryReadRecorder::record_all_entities(&mut read_set);
-            }
-            drop(ro);
-            Ok(RerunSnap { read_seq, read_maint_seq, read_epoch, answer, hash, read_set })
-        })();
-
-        let RerunSnap { read_seq, read_maint_seq, read_epoch, answer, hash, read_set } = match run_result {
-            Ok(v) => v,
-            Err(e) => {
-                let mut guard = self.state.lock().expect("hub lock poisoned");
-                guard.scheduler.abort_rerun(watch_id, true, now_ms);
-                return Err(e);
-            }
-        };
+        let RerunSnap { read_seq, read_maint_seq, read_epoch, answer, hash, read_set } =
+            (|| -> Result<RerunSnap<A>> {
+                let (ro, schema) = engine.begin_read_pinned()?;
+                let read_seq = read_commit_seq(&ro, &engine.dbs())?;
+                let read_maint_seq = read_maint_seq(&ro, &engine.dbs())?;
+                let read_epoch = schema.epoch;
+                let mut read_set = ReadSet::new();
+                let mut unresolved_ext_id = false;
+                let mut exec = |plan: &LogicalPlan| {
+                    query_engine.execute_in_txn(engine, &ro, &schema, plan, budgets, &mut read_set)
+                };
+                let (answer, hash) = compile_and_materialize(&ro, &schema, &mut exec, &mut unresolved_ext_id)?;
+                if unresolved_ext_id {
+                    elmdb_query::QueryReadRecorder::record_all_entities(&mut read_set);
+                }
+                drop(ro);
+                Ok(RerunSnap { read_seq, read_maint_seq, read_epoch, answer, hash, read_set })
+            })()?;
         let current_schema = engine.schema();
 
         let mut guard = self.state.lock().expect("hub lock poisoned");
+        abort_guard.armed = false;
         let snapshot = (read_seq, read_maint_seq, read_epoch);
         if !guard.scheduler.can_accept_rerun(watch_id, run_id, snapshot) {
             guard.scheduler.abandon_rerun(watch_id);

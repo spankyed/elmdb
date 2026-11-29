@@ -27,7 +27,7 @@ pub fn collect_diagnostics() -> napi::Result<(), crate::Code> {
         let collector = Arc::new(Collector::new(KEPT));
         tracing::subscriber::set_global_default(Arc::clone(&collector)).map_err(|e| {
             let reason = format!("This process already collects diagnostics: {e}");
-            napi::Error::new(crate::Code("GenericFailure"), reason)
+            napi::Error::new(crate::Code(elmdb_wire::ErrorCode::Internal.as_str()), reason)
         })?;
         let _ = COLLECTOR.set(collector);
         Ok(())

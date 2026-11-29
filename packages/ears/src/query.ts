@@ -1358,12 +1358,22 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
       const typed = answer.rows as unknown as TResult[];
       return localFilters.length === 0 ? [...typed] : typed.filter((r) => localFilters.every((fn) => fn(r)));
     };
+    const serializeForDedup = (value: unknown): string =>
+      JSON.stringify(value, (_key, v: unknown) => {
+        if (typeof v === 'bigint') {
+          return { __elmdb_dedup_tag__: 'bigint', v: v.toString() };
+        }
+        if (v !== null && typeof v === 'object' && '__elmdb_dedup_tag__' in v) {
+          return { __elmdb_dedup_tag__: 'escaped', v };
+        }
+        return v;
+      });
     return this.#pump.register(
       spec,
       (answer) => {
         const filtered = computeFiltered(answer);
         if (dedupPostFilter) {
-          const serialized = JSON.stringify(filtered);
+          const serialized = serializeForDedup(filtered);
           if (serialized === lastFilteredJson) return;
           lastFilteredJson = serialized;
         }
@@ -1372,7 +1382,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
       opts,
       dedupPostFilter
         ? (initialAnswer) => {
-            lastFilteredJson = JSON.stringify(computeFiltered(initialAnswer));
+            lastFilteredJson = serializeForDedup(computeFiltered(initialAnswer));
           }
         : undefined,
     );

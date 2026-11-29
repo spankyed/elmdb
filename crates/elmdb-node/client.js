@@ -157,6 +157,9 @@ class WireWriter {
     if (typeof s !== 'string') {
       throw new TypeError(`Expected string, got ${typeof s}`);
     }
+    if (hasLoneSurrogate(s)) {
+      throw new TypeError('String value contains an unpaired UTF-16 surrogate');
+    }
     const bytes = TEXT_ENCODER.encode(s);
     this.u32(bytes.length);
     this.raw(bytes);

@@ -62,12 +62,16 @@ fn strict_opt_str(s: Option<napi::JsString<'_>>) -> Result<Option<String>, Code>
 }
 
 const MAX_SAFE_JS_INT: f64 = 9_007_199_254_740_991.0;
+const MAX_SAFE_JS_I64: i64 = 9_007_199_254_740_991;
+const MAX_SAFE_JS_U64: u64 = 9_007_199_254_740_991;
+const MAX_JS_JSON_DEPTH: usize = 128;
 
 fn whole(name: &str, value: Option<f64>, least: f64) -> Result<Option<u64>, Code> {
     whole_bounded(name, value, least, MAX_SAFE_JS_INT)
 }
 
 fn whole_bounded(name: &str, value: Option<f64>, least: f64, most: f64) -> Result<Option<u64>, Code> {
+    let most = most.min(MAX_SAFE_JS_INT);
     match value {
         None => Ok(None),
         Some(n) if n.is_finite() && n.fract() == 0.0 && n >= least && n <= most => Ok(Some(n as u64)),
@@ -107,63 +111,305 @@ fn now_unix_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// Converts a raw N-API string handle to Rust `String` via UTF-16, rejecting unpaired surrogates.
+fn strict_raw_str(raw_env: napi::sys::napi_env, raw_val: napi::sys::napi_value) -> Result<String, Code> {
+    let mut len = 0usize;
+    // SAFETY: `raw_env` and `raw_val` are valid string handles on the active JS thread.
+    let st = unsafe { napi::sys::napi_get_value_string_utf16(raw_env, raw_val, std::ptr::null_mut(), 0, &mut len) };
+    if st != napi::sys::Status::napi_ok {
+        clear_pending_exception(raw_env);
+        return Err(bad_arg("invalid string argument"));
+    }
+    let mut buf = vec![0u16; len + 1];
+    let mut written = 0usize;
+    // SAFETY: `buf` has capacity `len + 1` for UTF-16 units plus trailing NUL.
+    let st =
+        unsafe { napi::sys::napi_get_value_string_utf16(raw_env, raw_val, buf.as_mut_ptr(), buf.len(), &mut written) };
+    if st != napi::sys::Status::napi_ok {
+        clear_pending_exception(raw_env);
+        return Err(bad_arg("invalid string argument"));
+    }
+    String::from_utf16(&buf[..written]).map_err(|_| bad_arg("string argument contains an unpaired UTF-16 surrogate"))
+}
+
+/// Strictly converts an arbitrary JS value into `serde_json::Value` using UTF-16 surrogate
+/// validation on every string value and object property key, skipping `undefined` object
+/// properties, and normalizing safe whole numbers / BigInts cleanly.
+fn js_to_strict_json(
+    raw_env: napi::sys::napi_env,
+    raw_val: napi::sys::napi_value,
+    depth: usize,
+) -> Result<serde_json::Value, Code> {
+    if depth > MAX_JS_JSON_DEPTH {
+        return Err(bad_arg(format!("JSON nesting exceeds max depth {MAX_JS_JSON_DEPTH}")));
+    }
+    let mut vtype = napi::sys::ValueType::napi_undefined;
+    // SAFETY: `raw_env` and `raw_val` are valid handles on the current JS thread.
+    let st = unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut vtype) };
+    if st != napi::sys::Status::napi_ok {
+        clear_pending_exception(raw_env);
+        return Err(bad_arg("failed to inspect JS argument type"));
+    }
+    match vtype {
+        napi::sys::ValueType::napi_null | napi::sys::ValueType::napi_undefined => Ok(serde_json::Value::Null),
+        napi::sys::ValueType::napi_boolean => {
+            let mut b = false;
+            // SAFETY: `raw_val` is a JS boolean.
+            let st = unsafe { napi::sys::napi_get_value_bool(raw_env, raw_val, &mut b) };
+            if st != napi::sys::Status::napi_ok {
+                clear_pending_exception(raw_env);
+                return Err(bad_arg("invalid boolean argument"));
+            }
+            Ok(serde_json::Value::Bool(b))
+        }
+        napi::sys::ValueType::napi_number => {
+            let mut f = 0.0f64;
+            // SAFETY: `raw_val` is a JS number.
+            let st = unsafe { napi::sys::napi_get_value_double(raw_env, raw_val, &mut f) };
+            if st != napi::sys::Status::napi_ok {
+                clear_pending_exception(raw_env);
+                return Err(bad_arg("invalid number argument"));
+            }
+            if !f.is_finite() {
+                return Err(bad_arg("non-finite number (NaN/Infinity) is not valid JSON"));
+            }
+            if f.fract() == 0.0 {
+                if (0.0..=MAX_SAFE_JS_INT).contains(&f) {
+                    return Ok(serde_json::Value::Number(serde_json::Number::from(f as u64)));
+                }
+                if (-MAX_SAFE_JS_INT..0.0).contains(&f) {
+                    return Ok(serde_json::Value::Number(serde_json::Number::from(f as i64)));
+                }
+            }
+            serde_json::Number::from_f64(f)
+                .map(serde_json::Value::Number)
+                .ok_or_else(|| bad_arg("invalid number argument"))
+        }
+        napi::sys::ValueType::napi_bigint => {
+            let mut i = 0i64;
+            let mut lossless = false;
+            // SAFETY: `raw_val` is a JS BigInt.
+            let st = unsafe { napi::sys::napi_get_value_bigint_int64(raw_env, raw_val, &mut i, &mut lossless) };
+            if st == napi::sys::Status::napi_ok && lossless {
+                return Ok(serde_json::Value::Number(serde_json::Number::from(i)));
+            }
+            let mut u = 0u64;
+            let st = unsafe { napi::sys::napi_get_value_bigint_uint64(raw_env, raw_val, &mut u, &mut lossless) };
+            if st == napi::sys::Status::napi_ok && lossless {
+                return Ok(serde_json::Value::Number(serde_json::Number::from(u)));
+            }
+            clear_pending_exception(raw_env);
+            Err(bad_arg("BigInt value is outside 64-bit integer range"))
+        }
+        napi::sys::ValueType::napi_string => Ok(serde_json::Value::String(strict_raw_str(raw_env, raw_val)?)),
+        napi::sys::ValueType::napi_object => {
+            let mut is_arr = false;
+            // SAFETY: `raw_val` is a JS object.
+            let st = unsafe { napi::sys::napi_is_array(raw_env, raw_val, &mut is_arr) };
+            if st != napi::sys::Status::napi_ok {
+                clear_pending_exception(raw_env);
+                return Err(bad_arg("failed to inspect JS object"));
+            }
+            if is_arr {
+                let mut len = 0u32;
+                // SAFETY: `raw_val` is a JS array.
+                let st = unsafe { napi::sys::napi_get_array_length(raw_env, raw_val, &mut len) };
+                if st != napi::sys::Status::napi_ok {
+                    clear_pending_exception(raw_env);
+                    return Err(bad_arg("failed to read JS array length"));
+                }
+                let mut items = Vec::with_capacity((len as usize).min(1024));
+                for idx in 0..len {
+                    let mut elem = std::ptr::null_mut();
+                    // SAFETY: `idx < len` on JS array `raw_val`.
+                    let st = unsafe { napi::sys::napi_get_element(raw_env, raw_val, idx, &mut elem) };
+                    if st != napi::sys::Status::napi_ok {
+                        clear_pending_exception(raw_env);
+                        return Err(bad_arg("failed to read JS array element"));
+                    }
+                    items.push(js_to_strict_json(raw_env, elem, depth + 1)?);
+                }
+                return Ok(serde_json::Value::Array(items));
+            }
+            let mut keys_arr = std::ptr::null_mut();
+            // SAFETY: `raw_val` is a JS object; enumerate own enumerable string keys.
+            let st = unsafe {
+                napi::sys::napi_get_all_property_names(
+                    raw_env,
+                    raw_val,
+                    napi::sys::KeyCollectionMode::own_only,
+                    napi::sys::KeyFilter::enumerable | napi::sys::KeyFilter::skip_symbols,
+                    napi::sys::KeyConversion::numbers_to_strings,
+                    &mut keys_arr,
+                )
+            };
+            if st != napi::sys::Status::napi_ok {
+                clear_pending_exception(raw_env);
+                return Err(bad_arg("failed to enumerate JS object properties"));
+            }
+            let mut len = 0u32;
+            // SAFETY: `keys_arr` is a JS array returned by `napi_get_all_property_names`.
+            let st = unsafe { napi::sys::napi_get_array_length(raw_env, keys_arr, &mut len) };
+            if st != napi::sys::Status::napi_ok {
+                clear_pending_exception(raw_env);
+                return Err(bad_arg("failed to read JS object property count"));
+            }
+            let mut map = serde_json::Map::with_capacity((len as usize).min(64));
+            for idx in 0..len {
+                let mut key_raw = std::ptr::null_mut();
+                // SAFETY: `idx < len` on `keys_arr`.
+                let st = unsafe { napi::sys::napi_get_element(raw_env, keys_arr, idx, &mut key_raw) };
+                if st != napi::sys::Status::napi_ok {
+                    clear_pending_exception(raw_env);
+                    return Err(bad_arg("failed to read JS object property name"));
+                }
+                let key_str = strict_raw_str(raw_env, key_raw)?;
+                let mut val_raw = std::ptr::null_mut();
+                // SAFETY: `raw_val` is a JS object and `key_raw` is a JS string key.
+                let st = unsafe { napi::sys::napi_get_property(raw_env, raw_val, key_raw, &mut val_raw) };
+                if st != napi::sys::Status::napi_ok {
+                    clear_pending_exception(raw_env);
+                    return Err(bad_arg(format!("failed to read property '{key_str}'")));
+                }
+                let mut elem_type = napi::sys::ValueType::napi_undefined;
+                let st = unsafe { napi::sys::napi_typeof(raw_env, val_raw, &mut elem_type) };
+                if st != napi::sys::Status::napi_ok {
+                    clear_pending_exception(raw_env);
+                    return Err(bad_arg(format!("failed to inspect property '{key_str}'")));
+                }
+                if elem_type == napi::sys::ValueType::napi_undefined {
+                    continue;
+                }
+                let val_json = js_to_strict_json(raw_env, val_raw, depth + 1)?;
+                map.insert(key_str, val_json);
+            }
+            Ok(serde_json::Value::Object(map))
+        }
+        _ => Err(bad_arg("unsupported JS value type in JSON argument")),
+    }
+}
+
+/// Depth-bounded `serde_json::Value -> napi_value` serializer without `napi-rs`'s 1M total-node cap
+/// (so `>= 1 MB` `bytes` fields and large multi-row query results materialize cleanly) while
+/// preserving exact JS `number` vs `BigInt` fidelity for 64-bit integers.
+fn json_value_to_raw(
+    raw_env: napi::sys::napi_env,
+    val: &serde_json::Value,
+    depth: usize,
+) -> napi::Result<napi::sys::napi_value> {
+    if depth > MAX_JS_JSON_DEPTH {
+        return Err(napi::Error::from_reason(format!("JSON nesting exceeds max depth {MAX_JS_JSON_DEPTH}")));
+    }
+    let mut out = std::ptr::null_mut();
+    let st = match val {
+        serde_json::Value::Null => {
+            // SAFETY: `raw_env` is active on the current JS thread.
+            unsafe { napi::sys::napi_get_null(raw_env, &mut out) }
+        }
+        serde_json::Value::Bool(b) => {
+            // SAFETY: `raw_env` is active on the current JS thread.
+            unsafe { napi::sys::napi_get_boolean(raw_env, *b, &mut out) }
+        }
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                if (-MAX_SAFE_JS_I64..=MAX_SAFE_JS_I64).contains(&i) {
+                    // SAFETY: `raw_env` is active; `i` is exactly representable as IEEE 754 `f64`.
+                    unsafe { napi::sys::napi_create_double(raw_env, i as f64, &mut out) }
+                } else {
+                    // SAFETY: `raw_env` is active; `|i| > 2^53 - 1` crosses as lossless JS BigInt.
+                    unsafe { napi::sys::napi_create_bigint_int64(raw_env, i, &mut out) }
+                }
+            } else if let Some(u) = n.as_u64() {
+                if u <= MAX_SAFE_JS_U64 {
+                    // SAFETY: `raw_env` is active; `u` is exactly representable as IEEE 754 `f64`.
+                    unsafe { napi::sys::napi_create_double(raw_env, u as f64, &mut out) }
+                } else {
+                    // SAFETY: `raw_env` is active; `u > 2^53 - 1` crosses as lossless JS BigInt.
+                    unsafe { napi::sys::napi_create_bigint_uint64(raw_env, u, &mut out) }
+                }
+            } else {
+                // SAFETY: `raw_env` is active.
+                unsafe { napi::sys::napi_create_double(raw_env, n.as_f64().unwrap_or(f64::NAN), &mut out) }
+            }
+        }
+        serde_json::Value::String(s) => {
+            // SAFETY: `s` is valid UTF-8 and `raw_env` is active.
+            unsafe { napi::sys::napi_create_string_utf8(raw_env, s.as_ptr().cast(), s.len() as isize, &mut out) }
+        }
+        serde_json::Value::Array(items) => {
+            // SAFETY: `raw_env` is active.
+            let st = unsafe { napi::sys::napi_create_array_with_length(raw_env, items.len(), &mut out) };
+            if st != napi::sys::Status::napi_ok {
+                return Err(napi::Error::from_reason("failed to allocate JS array"));
+            }
+            for (idx, item) in items.iter().enumerate() {
+                let elem = json_value_to_raw(raw_env, item, depth + 1)?;
+                let idx_u32 =
+                    u32::try_from(idx).map_err(|_| napi::Error::from_reason("JS array length exceeds u32::MAX"))?;
+                // SAFETY: `out` is a freshly created JS array and `elem` is a valid `napi_value`.
+                let st = unsafe { napi::sys::napi_set_element(raw_env, out, idx_u32, elem) };
+                if st != napi::sys::Status::napi_ok {
+                    return Err(napi::Error::from_reason("failed to set JS array element"));
+                }
+            }
+            napi::sys::Status::napi_ok
+        }
+        serde_json::Value::Object(map) => {
+            // SAFETY: `raw_env` is active.
+            let st = unsafe { napi::sys::napi_create_object(raw_env, &mut out) };
+            if st != napi::sys::Status::napi_ok {
+                return Err(napi::Error::from_reason("failed to allocate JS object"));
+            }
+            for (k, v) in map {
+                let mut key_val = std::ptr::null_mut();
+                // SAFETY: `k` is valid UTF-8 and `raw_env` is active.
+                let st = unsafe {
+                    napi::sys::napi_create_string_utf8(raw_env, k.as_ptr().cast(), k.len() as isize, &mut key_val)
+                };
+                if st != napi::sys::Status::napi_ok {
+                    return Err(napi::Error::from_reason("failed to allocate JS property key"));
+                }
+                let prop_val = json_value_to_raw(raw_env, v, depth + 1)?;
+                // SAFETY: `out` is a JS object; `key_val` and `prop_val` are valid `napi_value`s.
+                let st = unsafe { napi::sys::napi_set_property(raw_env, out, key_val, prop_val) };
+                if st != napi::sys::Status::napi_ok {
+                    return Err(napi::Error::from_reason("failed to set JS object property"));
+                }
+            }
+            napi::sys::Status::napi_ok
+        }
+    };
+    if st != napi::sys::Status::napi_ok {
+        return Err(napi::Error::from_reason("failed to materialize JS value"));
+    }
+    Ok(out)
+}
+
 /// Unified `serde_json::Value -> napi::Unknown` converter used by every N-API surface (sync, async,
 /// and `beforeCommit` hooks) so finite JSON integers `> u32::MAX` (timestamps, `mapSizeBytes`, safe
-/// integers like `5e9`) consistently cross as JS `number` matching `.d.ts` and `JSON.stringify`.
+/// integers like `5e9`) consistently cross as JS `number` matching `.d.ts` and `JSON.stringify`,
+/// `|i| > 2^53 - 1` crosses as lossless JS `BigInt`, and large `bytes`/row payloads never hit a
+/// 1M total-node cap.
 pub(crate) fn json_value_to_js(env: &Env, val: serde_json::Value) -> napi::Result<Unknown<'static>> {
-    // SAFETY: `env.raw()` is the active N-API environment on the current JS thread.
-    let raw = unsafe { <serde_json::Value as ToNapiValue>::to_napi_value(env.raw(), val)? };
-    // SAFETY: `raw` was produced on `env.raw()` by `ToNapiValue::to_napi_value`.
+    let raw = json_value_to_raw(env.raw(), &val, 0)?;
+    // SAFETY: `raw` was produced on `env.raw()` by `json_value_to_raw`.
     unsafe { Unknown::from_napi_value(env.raw(), raw) }
 }
 
 fn to_js_json(env: &Env, v: &impl serde::Serialize) -> Result<Unknown<'static>, Code> {
     let val = serde_json::to_value(v)
         .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), format!("serialize failed: {e}")))?;
-    json_value_to_js(env, val).map_err(|e| napi::Error::new(Code("GenericFailure"), e.reason.clone()))
+    json_value_to_js(env, val).map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))
 }
 
-/// Normalizes exact whole-number JSON floats produced by `napi-rs` for JS `number` values outside `i32`
-/// (such as `Date.now()` timestamps or 53-bit seeds) into JSON integers before typed `serde` parsing.
-/// JSON integers still deserialize losslessly into `f64`/`f32` fields.
-fn normalize_js_numbers(val: &mut serde_json::Value) {
-    match val {
-        serde_json::Value::Number(n) => {
-            if n.as_i64().is_none()
-                && n.as_u64().is_none()
-                && let Some(f) = n.as_f64()
-                && f.is_finite()
-                && f.fract() == 0.0
-            {
-                if (0.0..=MAX_SAFE_JS_INT).contains(&f) {
-                    *n = serde_json::Number::from(f as u64);
-                } else if (-MAX_SAFE_JS_INT..0.0).contains(&f) {
-                    *n = serde_json::Number::from(f as i64);
-                }
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                normalize_js_numbers(item);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            for v in map.values_mut() {
-                normalize_js_numbers(v);
-            }
-        }
-        _ => {}
-    }
+fn parse_query_spec_js(env: &Env, spec: Unknown<'_>) -> Result<QuerySpec, Code> {
+    let val = js_to_strict_json(env.raw(), spec.raw(), 0)?;
+    serde_json::from_value(val).map_err(|e| bad_arg(format!("invalid query spec: {e}")))
 }
 
-fn parse_query_spec(mut spec: serde_json::Value) -> Result<QuerySpec, Code> {
-    normalize_js_numbers(&mut spec);
-    serde_json::from_value(spec).map_err(|e| bad_arg(format!("invalid query spec: {e}")))
-}
-
-fn parse_schema_json(mut schema: serde_json::Value) -> Result<Schema, Code> {
-    normalize_js_numbers(&mut schema);
-    serde_json::from_value(schema).map_err(|e| bad_arg(format!("invalid schema JSON: {e}")))
+fn parse_schema_js(env: &Env, schema: Unknown<'_>) -> Result<Schema, Code> {
+    let val = js_to_strict_json(env.raw(), schema.raw(), 0)?;
+    serde_json::from_value(val).map_err(|e| bad_arg(format!("invalid schema JSON: {e}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -198,17 +444,17 @@ fn ensure_js_hook_env_cleanup(env: &Env) -> Result<(), Code> {
             });
         });
     })
-    .map_err(|e| napi::Error::new(Code("GenericFailure"), e.reason.clone()))?;
+    .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))?;
     CLEANUP_REGISTERED.with(|s| s.borrow_mut().insert(raw_key));
     Ok(())
 }
 
 /// Options for `Database.open` / `Database.openAsync`.
 #[napi(object)]
-pub struct OpenOptions {
+pub struct OpenOptions<'env> {
     pub read_only: Option<bool>,
     #[napi(ts_type = "Schema")]
-    pub schema: Option<serde_json::Value>,
+    pub schema: Option<Unknown<'env>>,
     /// `"strict"` (default), `"grouped"`, or `"unsafe"` (tests).
     pub durability: Option<String>,
     /// `"deferred"` (default, watermarked background builds) or `"eager"` (build inline on setSchema).
@@ -234,14 +480,14 @@ pub struct WatchPolicyOptions {
 pub struct WatchRegistration {
     pub watch_id: f64,
     #[napi(ts_type = "QueryAnswer")]
-    pub answer: serde_json::Value,
+    pub answer: Unknown<'static>,
 }
 
 /// Return value of `rerunWatch`.
 #[napi(object)]
 pub struct WatchRerun {
     #[napi(ts_type = "QueryAnswer")]
-    pub answer: serde_json::Value,
+    pub answer: Unknown<'static>,
     pub changed: bool,
 }
 
@@ -411,27 +657,21 @@ fn check_not_thenable_raw(raw_env: napi::sys::napi_env, raw_val: napi::sys::napi
         return fail(st);
     }
     if vtype == napi::sys::ValueType::napi_object || vtype == napi::sys::ValueType::napi_function {
-        let mut has_then = false;
+        // Call `Get(v, "then")` directly (matching ECMA-262 Promise resolution) rather than
+        // pre-checking `HasProperty`, so a Proxy with `has: () => false` cannot bypass detection.
+        let mut then_val = std::ptr::null_mut();
         // SAFETY: `c"then"` is NUL-terminated; `raw_val` is an object/function.
-        let st = unsafe { napi::sys::napi_has_named_property(raw_env, raw_val, c"then".as_ptr(), &mut has_then) };
+        let st = unsafe { napi::sys::napi_get_named_property(raw_env, raw_val, c"then".as_ptr(), &mut then_val) };
         if st != napi::sys::Status::napi_ok {
             return fail(st);
         }
-        if has_then {
-            let mut then_val = std::ptr::null_mut();
-            // SAFETY: `c"then"` is NUL-terminated; `raw_val` is an object/function.
-            let st = unsafe { napi::sys::napi_get_named_property(raw_env, raw_val, c"then".as_ptr(), &mut then_val) };
-            if st != napi::sys::Status::napi_ok {
-                return fail(st);
-            }
-            let mut then_type = napi::sys::ValueType::napi_undefined;
-            let st = unsafe { napi::sys::napi_typeof(raw_env, then_val, &mut then_type) };
-            if st != napi::sys::Status::napi_ok {
-                return fail(st);
-            }
-            if then_type == napi::sys::ValueType::napi_function {
-                return ThenableCheck::AsyncForbidden;
-            }
+        let mut then_type = napi::sys::ValueType::napi_undefined;
+        let st = unsafe { napi::sys::napi_typeof(raw_env, then_val, &mut then_type) };
+        if st != napi::sys::Status::napi_ok {
+            return fail(st);
+        }
+        if then_type == napi::sys::ValueType::napi_function {
+            return ThenableCheck::AsyncForbidden;
         }
     }
 
@@ -456,7 +696,7 @@ fn counter_to_js_safe(val: u64) -> Result<f64, Code> {
     Ok(val as f64)
 }
 
-fn parse_open_options(opts: Option<OpenOptions>) -> Result<(elmdb::OpenOptions, Option<Schema>), Code> {
+fn parse_open_options(env: &Env, opts: Option<OpenOptions<'_>>) -> Result<(elmdb::OpenOptions, Option<Schema>), Code> {
     let mut out = elmdb::OpenOptions::default();
     let mut schema = None;
     if let Some(o) = opts {
@@ -484,7 +724,7 @@ fn parse_open_options(opts: Option<OpenOptions>) -> Result<(elmdb::OpenOptions, 
             if out.read_only {
                 return Err(to_js(ElmdbError::new(ErrorCode::ReadOnly, "cannot apply schema when opening read-only")));
             }
-            let parsed = parse_schema_json(s)?;
+            let parsed = parse_schema_js(env, s)?;
             schema = Some(parsed);
         }
     }
@@ -582,12 +822,12 @@ impl Database {
     pub fn open(
         env: Env,
         #[napi(ts_arg_type = "string")] dir: napi::JsString<'_>,
-        options: Option<OpenOptions>,
+        options: Option<OpenOptions<'_>>,
     ) -> Result<Database, Code> {
         guarded("Database.open", || {
             process::claim()?;
             let dir = strict_str(dir)?;
-            let (opts, schema) = parse_open_options(options)?;
+            let (opts, schema) = parse_open_options(&env, options)?;
             let db = Arc::new(elmdb::Database::open(&dir, opts.clone()).map_err(to_js)?);
             if let Some(s) = schema {
                 if opts.read_only {
@@ -598,7 +838,8 @@ impl Database {
                 }
                 db.set_schema(&s).map_err(to_js)?;
             }
-            exit::close_at_exit(&env, &db).map_err(|e| napi::Error::new(Code("GenericFailure"), e.reason.clone()))?;
+            exit::close_at_exit(&env, &db)
+                .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))?;
             Ok(Database { inner: Held::new(db), health: Health::default(), js_hooks: RefCell::new(Vec::new()) })
         })
     }
@@ -606,13 +847,14 @@ impl Database {
     /// Opens an elmdb v2 database asynchronously on Node's worker pool.
     #[napi(ts_return_type = "Promise<Database>")]
     pub fn open_async(
+        env: Env,
         #[napi(ts_arg_type = "string")] dir: napi::JsString<'_>,
-        options: Option<OpenOptions>,
+        options: Option<OpenOptions<'_>>,
     ) -> Result<AsyncTask<OpenTask>, Code> {
         guarded("Database.openAsync", || {
             process::claim()?;
             let dir = strict_str(dir)?;
-            let (opts, schema) = parse_open_options(options)?;
+            let (opts, schema) = parse_open_options(&env, options)?;
             Ok(AsyncTask::new(OpenTask { dir: PathBuf::from(dir), opts, schema, failed: None }))
         })
     }
@@ -657,10 +899,10 @@ impl Database {
     pub fn set_schema(
         &self,
         env: Env,
-        #[napi(ts_arg_type = "Schema")] schema: serde_json::Value,
+        #[napi(ts_arg_type = "Schema")] schema: Unknown<'_>,
     ) -> Result<Unknown<'static>, Code> {
         self.health.guarded("Database.setSchema", || {
-            let parsed = parse_schema_json(schema)?;
+            let parsed = parse_schema_js(&env, schema)?;
             let change = self.inner.set_schema(&parsed).map_err(to_js)?;
             to_js_json(&env, &change)
         })
@@ -928,8 +1170,9 @@ impl Database {
                 }
             };
 
-            let func_ref =
-                callback.create_ref().map_err(|e| napi::Error::new(Code("GenericFailure"), e.reason.clone()))?;
+            let func_ref = callback
+                .create_ref()
+                .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))?;
             let js_key = NEXT_JS_HOOK_KEY.fetch_add(1, Ordering::Relaxed);
             JS_HOOKS.with(|m| m.borrow_mut().insert(js_key, (env.raw(), func_ref)));
             let expected_thread: ThreadId = std::thread::current().id();
@@ -1111,10 +1354,10 @@ impl Database {
     pub fn query(
         &self,
         env: Env,
-        #[napi(ts_arg_type = "QuerySpec")] spec: serde_json::Value,
+        #[napi(ts_arg_type = "QuerySpec")] spec: Unknown<'_>,
     ) -> Result<Unknown<'static>, Code> {
         self.health.guarded("Database.query", || {
-            let parsed = parse_query_spec(spec)?;
+            let parsed = parse_query_spec_js(&env, spec)?;
             let answer = self.inner.execute_query_spec(&parsed, ExecBudgets::default()).map_err(to_js)?;
             to_js_json(&env, &answer)
         })
@@ -1124,10 +1367,11 @@ impl Database {
     #[napi(ts_return_type = "Promise<QueryAnswer>")]
     pub fn query_async(
         &self,
-        #[napi(ts_arg_type = "QuerySpec")] spec: serde_json::Value,
+        env: Env,
+        #[napi(ts_arg_type = "QuerySpec")] spec: Unknown<'_>,
     ) -> Result<AsyncTask<Job<serde_json::Value, Unknown<'static>>>, Code> {
         self.health.guarded("Database.queryAsync", || {
-            let parsed = parse_query_spec(spec)?;
+            let parsed = parse_query_spec_js(&env, spec)?;
             Ok(AsyncTask::new(Job::new(
                 self.inner.again(),
                 self.health.clone(),
@@ -1149,38 +1393,38 @@ impl Database {
     #[napi]
     pub fn register_watch(
         &self,
-        #[napi(ts_arg_type = "QuerySpec")] spec: serde_json::Value,
+        env: Env,
+        #[napi(ts_arg_type = "QuerySpec")] spec: Unknown<'_>,
         policy: Option<WatchPolicyOptions>,
         now_ms: Option<f64>,
     ) -> Result<WatchRegistration, Code> {
         self.health.guarded("Database.registerWatch", || {
-            let parsed = parse_query_spec(spec)?;
+            let parsed = parse_query_spec_js(&env, spec)?;
             let pol = parse_watch_policy(policy)?;
             let now = whole("nowMs", now_ms, 0.0)?.unwrap_or_else(now_unix_ms);
             let (wid, ans) = self.inner.register_query_watch(&parsed, pol, now).map_err(to_js)?;
-            let ans_val = serde_json::to_value(&ans)
-                .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.to_string()))?;
-            Ok(WatchRegistration { watch_id: wid.0 as f64, answer: ans_val })
+            let answer = to_js_json(&env, &ans)?;
+            Ok(WatchRegistration { watch_id: wid.0 as f64, answer })
         })
     }
 
     #[napi]
     pub fn rerun_watch(
         &self,
+        env: Env,
         watch_id: f64,
-        #[napi(ts_arg_type = "QuerySpec")] spec: serde_json::Value,
+        #[napi(ts_arg_type = "QuerySpec")] spec: Unknown<'_>,
         now_ms: Option<f64>,
         cost_ms: Option<f64>,
     ) -> Result<WatchRerun, Code> {
         self.health.guarded("Database.rerunWatch", || {
             let id = WatchId(whole("watchId", Some(watch_id), 1.0)?.expect("present"));
-            let parsed = parse_query_spec(spec)?;
+            let parsed = parse_query_spec_js(&env, spec)?;
             let now = whole("nowMs", now_ms, 0.0)?.unwrap_or_else(now_unix_ms);
             let cost = whole("costMs", cost_ms, 0.0)?.unwrap_or(1);
             let (ans, changed) = self.inner.rerun_query_watch(id, &parsed, now, cost).map_err(to_js)?;
-            let ans_val = serde_json::to_value(&ans)
-                .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.to_string()))?;
-            Ok(WatchRerun { answer: ans_val, changed })
+            let answer = to_js_json(&env, &ans)?;
+            Ok(WatchRerun { answer, changed })
         })
     }
 
@@ -1424,14 +1668,19 @@ impl Database {
     pub fn close(&self) -> Result<(), Code> {
         self.health.unrefused("Database.close", || {
             // Close the underlying engine FIRST so rejecting `close()` inside `transact()`
-            // never wipes registered JS `beforeCommit` hooks on a live database!
-            self.inner.close().map_err(to_js)?;
-            let hooks = std::mem::take(&mut *self.js_hooks.borrow_mut());
-            for (engine_id, js_key) in hooks {
-                let _ = self.inner.unregister_before_commit(engine_id);
-                let _ = JS_HOOKS.try_with(|m| m.borrow_mut().remove(&js_key));
+            // (`InvalidArgument`) never wipes registered JS `beforeCommit` hooks on a live DB.
+            // On any other error (`DurabilityFailed` / `DatabaseLocked`), `inner` is permanently
+            // closed, so we must still drain `JS_HOOKS` to avoid leaking `FunctionRef` GC cycles.
+            let close_res = self.inner.close();
+            let rejected_in_txn = matches!(&close_res, Err(e) if e.code == ErrorCode::InvalidArgument);
+            if !rejected_in_txn {
+                let hooks = std::mem::take(&mut *self.js_hooks.borrow_mut());
+                for (engine_id, js_key) in hooks {
+                    let _ = self.inner.unregister_before_commit(engine_id);
+                    let _ = JS_HOOKS.try_with(|m| m.borrow_mut().remove(&js_key));
+                }
             }
-            Ok(())
+            close_res.map_err(to_js)
         })
     }
 }

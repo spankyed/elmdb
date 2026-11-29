@@ -167,163 +167,180 @@ def _raw_string_start(line, pos):
     return None
 
 
-def _strip_line_comment(line):
-    """Strip a `//` comment from `line` without cutting through string or char literals."""
+def _skip_char_literal(text, pos):
+    """If `text[pos]` begins a Rust char literal (e.g. `'a'`, `'\\''`, `'\\"'`, `'\\u{1F600}'`, `b'}'`),
+    return the index just past the closing `'`; otherwise return `None` (so lifetimes like `'a` are left intact)."""
+    n = len(text)
+    if pos >= n or text[pos] != "'":
+        return None
+    i = pos + 1
+    if i >= n:
+        return None
+    if text[i] == "\\":
+        i += 1
+        if i >= n:
+            return None
+        esc = text[i]
+        if esc == "u" and i + 1 < n and text[i + 1] == "{":
+            close = text.find("}", i + 2)
+            if close != -1 and close + 1 < n and text[close + 1] == "'":
+                return close + 2
+            return None
+        if esc == "x" and i + 3 < n and text[i + 3] == "'":
+            return i + 4
+        if i + 1 < n and text[i + 1] == "'":
+            return i + 2
+        return None
+    if text[i] != "'" and text[i] != "\n" and i + 1 < n and text[i + 1] == "'":
+        return i + 2
+    return None
+
+
+def _strip_literals_and_comments(text):
+    """Replace comments (`//`, nested `/* ... */`), strings (normal, raw, byte, c), and char literals in `text`
+    with spaces (keeping quotes on empty `""` / `''` placeholders and preserving every `\\n`), returning a string
+    of identical length and line structure."""
+    out = []
+    n = len(text)
+    i = 0
+    block_comment = 0
+    raw_hashes = None
     in_string = False
     escaped = False
-    raw_hashes = None
-    i = 0
-    n = len(line)
     while i < n:
-        ch = line[i]
+        ch = text[i]
+        if block_comment > 0:
+            if ch == "/" and i + 1 < n and text[i + 1] == "*":
+                block_comment += 1
+                out.append("  ")
+                i += 2
+            elif ch == "*" and i + 1 < n and text[i + 1] == "/":
+                block_comment -= 1
+                out.append("  ")
+                i += 2
+            else:
+                out.append("\n" if ch == "\n" else " ")
+                i += 1
+            continue
         if raw_hashes is not None:
-            if ch == '"' and line.startswith("#" * raw_hashes, i + 1):
+            if ch == '"' and text.startswith("#" * raw_hashes, i + 1):
+                out.append('"' + " " * raw_hashes)
                 i += 1 + raw_hashes
                 raw_hashes = None
-                continue
-        elif in_string:
+            else:
+                out.append("\n" if ch == "\n" else " ")
+                i += 1
+            continue
+        if in_string:
             if escaped:
+                out.append("\n" if ch == "\n" else " ")
                 escaped = False
             elif ch == "\\":
+                out.append(" ")
                 escaped = True
             elif ch == '"':
+                out.append('"')
                 in_string = False
-        else:
-            raw = _raw_string_start(line, i)
-            if raw is not None:
-                raw_hashes, i = raw
+            else:
+                out.append("\n" if ch == "\n" else " ")
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            block_comment = 1
+            out.append("  ")
+            i += 2
+            continue
+        raw = _raw_string_start(text, i)
+        if raw is not None:
+            raw_hashes, end = raw
+            out.append(" " * (end - i - 1) + '"')
+            i = end
+            continue
+        if ch == "'":
+            end_char = _skip_char_literal(text, i)
+            if end_char is not None:
+                out.append("'" + " " * (end_char - i - 2) + "'")
+                i = end_char
                 continue
-            if ch == "'" and i + 2 < n and line[i + 1] == '"' and line[i + 2] == "'":
-                i += 3
-                continue
-            if ch == '"':
-                in_string = True
-            elif ch == "/" and i + 1 < n and line[i + 1] == "/":
-                return line[:i]
+        if ch == '"':
+            in_string = True
+            out.append('"')
+            i += 1
+            continue
+        out.append(ch)
         i += 1
-    return line
+    return "".join(out)
 
 
-def _find_cfg_attrs(lines):
-    """Yield `(is_inner, predicate, start_line, end_line, after_text)` for each `#![cfg(...)]` and `#[cfg(...)]`.
-
-    Parses balanced parentheses across lines and ignores comments and string literals so multiple attributes on one
-    line (`#[cfg(windows)] #[allow(dead_code)] fn f() {}`), multiline `#[cfg(...)]` blocks, and string literals
-    containing `#[cfg(...)]` are each handled accurately.
-    """
+def _find_cfg_attrs(lines, clean_lines):
+    """Yield `(is_inner, predicate, start_line, end_line, after_text, brace_depth)` for each `#![cfg(...)]` and `#[cfg(...)]`."""
     n = len(lines)
     start_re = re.compile(r"#(!?)\[\s*cfg\s*\(")
-    in_string = False
-    raw_hashes = None
-    block_comment = 0
+    brace_depth = 0
     line_idx = 0
     while line_idx < n:
-        line = lines[line_idx]
+        cline = clean_lines[line_idx]
         pos = 0
-        line_len = len(line)
-        escaped = False
+        line_len = len(cline)
         while pos < line_len:
-            ch = line[pos]
-            if block_comment > 0:
-                if ch == "/" and pos + 1 < line_len and line[pos + 1] == "*":
-                    block_comment += 1
-                    pos += 2
-                elif ch == "*" and pos + 1 < line_len and line[pos + 1] == "/":
-                    block_comment -= 1
-                    pos += 2
-                else:
-                    pos += 1
-                continue
-            if raw_hashes is not None:
-                if ch == '"' and line.startswith("#" * raw_hashes, pos + 1):
-                    pos += 1 + raw_hashes
-                    raw_hashes = None
-                else:
-                    pos += 1
-                continue
-            if in_string:
-                if escaped:
-                    escaped = False
-                elif ch == "\\":
-                    escaped = True
-                elif ch == '"':
-                    in_string = False
+            ch = cline[pos]
+            if ch == "{":
+                brace_depth += 1
                 pos += 1
                 continue
-            if ch == "/" and pos + 1 < line_len and line[pos + 1] == "/":
-                break
-            if ch == "/" and pos + 1 < line_len and line[pos + 1] == "*":
-                block_comment = 1
-                pos += 2
-                continue
-            raw = _raw_string_start(line, pos)
-            if raw is not None:
-                raw_hashes, pos = raw
-                continue
-            if ch == "'" and pos + 2 < line_len and line[pos + 1] == '"' and line[pos + 2] == "'":
-                pos += 3
-                continue
-            if ch == '"':
-                in_string = True
+            if ch == "}":
+                brace_depth = max(0, brace_depth - 1)
                 pos += 1
                 continue
             if ch == "#":
-                match = start_re.match(line, pos)
+                match = start_re.match(cline, pos)
                 if match:
                     is_inner = match.group(1) == "!"
                     depth = 1
-                    pred_in_string = False
-                    pred_escaped = False
                     pred_parts = []
                     cur_line = line_idx
-                    cur_code = _strip_line_comment(lines[cur_line])
                     idx = match.end()
                     found_end = None
                     while cur_line < n:
+                        cur_clean = clean_lines[cur_line]
+                        cur_raw = lines[cur_line]
                         chunk_start = idx
-                        while idx < len(cur_code):
-                            c = cur_code[idx]
-                            if pred_in_string:
-                                if pred_escaped:
-                                    pred_escaped = False
-                                elif c == "\\":
-                                    pred_escaped = True
-                                elif c == '"':
-                                    pred_in_string = False
-                            else:
-                                if c == '"':
-                                    pred_in_string = True
-                                elif c == "(":
-                                    depth += 1
-                                elif c == ")":
-                                    depth -= 1
-                                    if depth == 0:
-                                        pred_parts.append(cur_code[chunk_start:idx])
-                                        tail = cur_code[idx + 1:]
-                                        close_match = re.match(r"\s*\]", tail)
-                                        if close_match:
-                                            after_idx = idx + 1 + close_match.end()
-                                            found_end = (cur_line, after_idx, cur_code[after_idx:])
-                                        else:
-                                            found_end = (cur_line, idx + 1, "")
-                                        break
+                        while idx < len(cur_clean):
+                            c = cur_clean[idx]
+                            if c == "(":
+                                depth += 1
+                            elif c == ")":
+                                depth -= 1
+                                if depth == 0:
+                                    pred_parts.append(cur_raw[chunk_start:idx])
+                                    tail = cur_clean[idx + 1:]
+                                    close_match = re.match(r"\s*\]", tail)
+                                    if close_match:
+                                        after_idx = idx + 1 + close_match.end()
+                                        found_end = (cur_line, after_idx, cur_clean[after_idx:])
+                                    else:
+                                        found_end = (cur_line, idx + 1, "")
+                                    break
                             idx += 1
                         if found_end is not None:
                             break
-                        pred_parts.append(cur_code[chunk_start:])
+                        pred_parts.append(cur_raw[chunk_start:])
                         cur_line += 1
-                        if cur_line < n:
-                            cur_code = _strip_line_comment(lines[cur_line])
-                            idx = 0
+                        idx = 0
                     if found_end is None:
                         return
                     end_line, after_idx, after_text = found_end
                     predicate = " ".join(pred_parts)
-                    yield is_inner, predicate, line_idx, end_line, after_text
+                    yield is_inner, predicate, line_idx, end_line, after_text, brace_depth
                     if end_line > line_idx:
                         line_idx = end_line
-                        line = lines[line_idx]
-                        line_len = len(line)
+                        cline = clean_lines[line_idx]
+                        line_len = len(cline)
                     pos = after_idx
                     continue
             pos += 1
@@ -353,111 +370,85 @@ def _strip_leading_attrs(code, attr_depth):
         return code[i:], attr_depth
 
 
-def _strip_literals_and_comments(line, in_string, raw_hashes, block_comment):
-    """Strip comments and string/char/raw-string literal bodies from `line`, returning `(code, in_string, raw_hashes, block_comment)`."""
-    out = []
-    pos = 0
-    n = len(line)
-    escaped = False
-    while pos < n:
-        ch = line[pos]
-        if block_comment > 0:
-            if ch == "/" and pos + 1 < n and line[pos + 1] == "*":
-                block_comment += 1
-                pos += 2
-            elif ch == "*" and pos + 1 < n and line[pos + 1] == "/":
-                block_comment -= 1
-                pos += 2
-            else:
-                pos += 1
-            continue
-        if raw_hashes is not None:
-            if ch == '"' and line.startswith("#" * raw_hashes, pos + 1):
-                pos += 1 + raw_hashes
-                raw_hashes = None
-            else:
-                pos += 1
-            continue
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-            pos += 1
-            continue
-        if ch == "/" and pos + 1 < n and line[pos + 1] == "/":
-            break
-        if ch == "/" and pos + 1 < n and line[pos + 1] == "*":
-            block_comment = 1
-            pos += 2
-            continue
-        raw = _raw_string_start(line, pos)
-        if raw is not None:
-            raw_hashes, pos = raw
-            out.append(" ")
-            continue
-        if ch == '"':
-            in_string = True
-            out.append(" ")
-            pos += 1
-            continue
-        # Rust char literal `'x'` / `'\n'` / `'\x7f'` / `'\u{1F600}'` (distinct from lifetimes `'a` / `'static`).
-        if ch == "'" and pos + 1 < n:
-            if line[pos + 1] == "\\":
-                end = line.find("'", pos + 3)
-                if end != -1:
-                    out.append(" ")
-                    pos = end + 1
-                    continue
-            elif pos + 2 < n and line[pos + 2] == "'" and line[pos + 1] != "'":
-                out.append(" ")
-                pos += 3
-                continue
-        out.append(ch)
-        pos += 1
-    return "".join(out), in_string, raw_hashes, block_comment
-
-
 def compiled_out_text(text, platform):
     """The 1-based line numbers of Rust source `text` behind a `#[cfg(...)]` that doesn't hold on `platform`."""
     lines = text.splitlines()
+    clean_lines = _strip_literals_and_comments(text).splitlines()
     out = set()
-    attrs = list(_find_cfg_attrs(lines))
-    if any(is_inner and holds(predicate, platform) is False for is_inner, predicate, _, _, _ in attrs):
-        return set(range(1, len(lines) + 1))
-    for is_inner, predicate, start_line, end_line, after_text in attrs:
-        if is_inner or holds(predicate, platform) is not False:
+    attrs = list(_find_cfg_attrs(lines, clean_lines))
+    for is_inner, predicate, start_line, end_line, after_text, attr_brace_depth in attrs:
+        if holds(predicate, platform) is not False:
+            continue
+        if is_inner:
+            if attr_brace_depth == 0:
+                return set(range(1, len(lines) + 1))
+            # Nested `#![cfg(...)]` inside an inline `mod { ... }` excludes only the enclosing block,
+            # not sibling items outside that module.
+            open_line = start_line
+            back_depth = 0
+            for idx in range(start_line, -1, -1):
+                for ch in reversed(clean_lines[idx]):
+                    if ch == "}":
+                        back_depth += 1
+                    elif ch == "{":
+                        if back_depth == 0:
+                            open_line = idx
+                            break
+                        back_depth -= 1
+                else:
+                    continue
+                break
+            fwd_depth = 0
+            close_line = len(clean_lines) - 1
+            rest_inner = [after_text] + clean_lines[end_line + 1:]
+            for offset, code in enumerate(rest_inner):
+                done = False
+                for ch in code:
+                    if ch == "{":
+                        fwd_depth += 1
+                    elif ch == "}":
+                        if fwd_depth == 0:
+                            close_line = end_line + offset
+                            done = True
+                            break
+                        fwd_depth -= 1
+                if done:
+                    break
+            out.update(range(open_line + 1, close_line + 2))
             continue
         # The item the attribute is on: to its closing brace, to the `;` or `,` that ends a statement or a field first,
         # or to the brace closing what holds it
         depth, parens, angles, opened, end = 0, 0, 0, False, None
         attr_depth = 0
-        in_string, raw_hashes, block_comment = False, None, 0
-        rest = [after_text] + lines[end_line + 1:]
-        for offset, raw in enumerate(rest):
-            code, in_string, raw_hashes, block_comment = _strip_literals_and_comments(
-                raw, in_string, raw_hashes, block_comment
-            )
+        rest = [after_text] + clean_lines[end_line + 1:]
+        for offset, code in enumerate(rest):
             if not opened and depth == 0 and parens == 0 and angles == 0:
                 code, attr_depth = _strip_leading_attrs(code, attr_depth)
                 if not code:
                     continue
             code_len = len(code)
-            for idx, char in enumerate(code):
-                prev = code[idx - 1] if idx > 0 else ""
-                nxt = code[idx + 1] if idx + 1 < code_len else ""
+            j = 0
+            while j < code_len:
+                char = code[j]
                 if char in "([":
                     parens += 1
                 elif char in ")]":
-                    parens -= 1
-                elif not opened and char == "<" and prev != "<" and nxt not in ("<", "="):
+                    parens = max(0, parens - 1)
+                elif char == "<" and depth == 0 and not opened:
+                    nxt = code[j + 1] if j + 1 < code_len else ""
+                    if nxt in "<=":
+                        j += 2
+                        continue
                     angles += 1
-                elif not opened and char == ">" and angles > 0 and prev not in ("-", "=") and nxt != "=":
-                    angles -= 1
+                elif char == ">" and depth == 0 and not opened:
+                    prev = code[j - 1] if j > 0 else ""
+                    nxt = code[j + 1] if j + 1 < code_len else ""
+                    if prev in "-=" or nxt == "=":
+                        j += 1
+                        continue
+                    angles = max(0, angles - 1)
                 elif char == "{":
-                    depth, opened = depth + 1, True
+                    depth, opened, angles = depth + 1, True, 0
                 elif char == "}":
                     depth -= 1
                 elif char == ";" and depth == 0 and parens == 0 and not opened:
@@ -469,6 +460,7 @@ def compiled_out_text(text, platform):
                 if (opened and depth == 0) or depth < 0:
                     end = offset
                     break
+                j += 1
             if end is not None:
                 break
         last_line = end_line + (end if end is not None else len(rest) - 1)
@@ -934,7 +926,9 @@ def main(argv=None):
             # The mutants this run would test, less those caught: named one by one, since a share of what is left is not
             # what is left of a share
             listed = subprocess.check_output(
-                ["cargo", "mutants", "--list", "--colors", "never", *selection, *chosen], env=env, text=True
+                ["cargo", "mutants", "--colors", "never", "--list", *selection, *chosen, *with_features],
+                env=env,
+                text=True,
             )
             left = [mutant for mutant in listed.splitlines() if mutant not in caught]
             print(f"{name}: {len(left)} mutants left of {len(listed.splitlines())}")
@@ -976,9 +970,14 @@ def main(argv=None):
         for line in missed:
             file, number, _ = line.split(":", 2)
             print(f"::error file={file},line={number},title=Missed mutant::{line}")
+        for line in damaged:
+            file, number, _ = line.split(":", 2)
+            print(f"::error file={file},line={number},title=Untested mutant::{line}")
         with open(summary, "a", encoding="utf-8") as written:
-            written.write(f"## Mutants in {what}\n\n{len(missed)} missed, {len(timeouts)} timeouts\n\n")
-            for heading, lines in (("Missed", missed), ("Timeouts", timeouts)):
+            written.write(
+                f"## Mutants in {what}\n\n{len(missed)} missed, {len(timeouts)} timeouts, {len(damaged)} untested\n\n"
+            )
+            for heading, lines in (("Missed", missed), ("Untested", damaged), ("Timeouts", timeouts)):
                 if lines:
                     written.write(f"### {heading}\n\n" + "".join(f"- `{line}`\n" for line in lines) + "\n")
 

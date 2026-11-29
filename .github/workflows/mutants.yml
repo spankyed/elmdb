@@ -94,15 +94,27 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 2
-      # The same test mutants-in-diff.py applies, so a change with no Windows-only code installs nothing
+      # The exact same test mutants-in-diff.py applies, so a change with no Windows-only code installs nothing
       - id: scope
         run: |
-          mapfile -t files < <(git diff --name-only --diff-filter=d HEAD^1 HEAD -- '*.rs')
-          if [ ${#files[@]} -gt 0 ] && grep -lE 'cfg\([^)]*\bwindows\b|cfg\([^)]*not\([^)]*(unix|target_os[[:space:]]*=[[:space:]]*"linux")|target_(os|family)[[:space:]]*=[[:space:]]*"windows"' "${files[@]}"; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "The change holds no Windows-only code to mutate" >> "$GITHUB_STEP_SUMMARY"
-          fi
+          python - <<'PY'
+          import importlib.util, os, pathlib, subprocess, sys
+          root = pathlib.Path(".")
+          files = subprocess.check_output(
+              ["git", "diff", "--name-only", "--diff-filter=d", "HEAD^1", "HEAD", "--", "*.rs"],
+              text=True,
+          ).splitlines()
+          spec = importlib.util.spec_from_file_location("mid", root / "scripts/mutants-in-diff.py")
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          has_win = any(mod.compiled_out(root, f, "linux") - mod.compiled_out(root, f, "windows") for f in files)
+          if has_win:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write("code=true\n")
+          else:
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+                  out.write("The change holds no Windows-only code to mutate\n")
+          PY
       - if: steps.scope.outputs.code == 'true'
         run: rustup show active-toolchain
       - if: steps.scope.outputs.code == 'true'

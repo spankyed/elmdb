@@ -1,5 +1,5 @@
 import type { BatchResult, QueryAnswer, QuerySpec, RelationRow, TransactOptions } from 'elmdb';
-import type { BatchSlot, BatchWriter, LinkOptions } from './batch.ts';
+import { isThenable, type BatchSlot, type BatchWriter, type LinkOptions } from './batch.ts';
 import type { CommitDelta } from './database.ts';
 import type { EarsAdmin, EarsEngine, GetEdgesOptions } from './engine.ts';
 import type { EntityRow, QueryBuilder, SourceOptions } from './query.ts';
@@ -269,6 +269,7 @@ export function defineEars<TSchema extends EarsSchemaShape>(
       return getEngine().beforeCommit(typeNames, (delta) => {
         const ret = callback(delta);
         if (typeof ret === 'function') {
+          if (isThenable(ret)) return ret as unknown as void;
           return (raw: BatchWriter) => ret(raw as unknown as TypedBatchWriter<TSchema>);
         }
         return ret;

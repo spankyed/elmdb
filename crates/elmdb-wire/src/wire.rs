@@ -287,6 +287,10 @@ pub struct ResultEncoder {
     row_count: u32,
 }
 
+/// Cap optional `EntityRef`/`DanglingRef` interning below `u16::MAX` so mandatory `type_name`
+/// and field-name interning always retains guaranteed dictionary headroom.
+const MAX_REF_INTERN_SLOTS: usize = (u16::MAX as usize) - 4096;
+
 impl ResultEncoder {
     pub fn new() -> Self {
         Self::default()
@@ -334,7 +338,7 @@ impl ResultEncoder {
             self.entity_to_dict_id.insert(entity_key, id);
             return Ok(Ok(id));
         }
-        if self.dict.len() < usize::from(u16::MAX) {
+        if self.dict.len() < MAX_REF_INTERN_SLOTS {
             let dict_id = u16::try_from(self.dict.len()).expect("checked < u16::MAX");
             self.dict.push(ext_id.clone());
             self.str_to_id.insert(ext_id, dict_id);
@@ -400,7 +404,7 @@ impl ResultEncoder {
                         if let Some(&ref_sym) = self.str_to_id.get(ext.as_str()) {
                             self.body.push(0xFE);
                             self.body.extend_from_slice(&ref_sym.to_le_bytes());
-                        } else if self.dict.len() < usize::from(u16::MAX) {
+                        } else if self.dict.len() < MAX_REF_INTERN_SLOTS {
                             let ref_sym = self.intern(ext)?;
                             self.body.push(0xFE);
                             self.body.extend_from_slice(&ref_sym.to_le_bytes());
@@ -763,18 +767,22 @@ mod tests {
         assert_eq!(decoded.rows[row_count - 1].id, format!("row-{}", row_count - 1));
         assert!(!decoded.dict.iter().any(|s| s == "BadType" || s == "brand_new_field"));
 
-        // Also test hitting the exact 65,535-entry dictionary ceiling with 66,000 distinct EntityRef targets:
-        // dict_len MUST stay 65,535 (never wrap 65536 as u16 == 0) and overflow refs fall back cleanly to inline strings.
+        // Also test hitting the optional ref-interning cap with 66,000 distinct EntityRef targets:
+        // dict_len caps optional refs at MAX_REF_INTERN_SLOTS so later new type/field names still fit,
+        // and overflow refs fall back cleanly to inline strings.
         let mut enc_refs = ResultEncoder::new();
         for i in 0u64..66_000 {
             let id = format!("r-{i}");
             let r = CanonicalValue::EntityRef(i + 1);
             enc_refs.push_row(&id, "Item", &[("parent", &r)], |k| Ok(format!("target-{k}"))).unwrap();
         }
+        let extra = CanonicalValue::String("after_cap".into());
+        enc_refs.push_row("r-new-schema", "LateType", &[("late_field", &extra)], |_| unreachable!()).unwrap();
         let frame_refs = enc_refs.finish();
         let dec_refs = ResultDecoder::decode(&frame_refs).unwrap();
-        assert_eq!(dec_refs.dict.len(), usize::from(u16::MAX));
-        assert_eq!(dec_refs.rows.len(), 66_000);
+        assert_eq!(dec_refs.dict.len(), MAX_REF_INTERN_SLOTS + 2);
+        assert_eq!(dec_refs.rows.len(), 66_001);
         assert_eq!(dec_refs.rows[65_999].fields[0], ("parent".into(), CanonicalValue::String("target-66000".into())));
+        assert_eq!(dec_refs.rows[66_000].fields[0], ("late_field".into(), CanonicalValue::String("after_cap".into())));
     }
 }

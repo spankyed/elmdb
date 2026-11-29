@@ -6,6 +6,7 @@ import {
   BatchSlot,
   EarsError,
   createEarsEngine,
+  defineEars,
   encodeBatch,
   isEarsError,
   type EarsOperation,
@@ -777,5 +778,82 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
       message: 'flushAsync partial failure',
     });
     wh3.stop();
+  });
+
+  it('PR #273 review: preserves user errors in batch/transact, BigInt filterLocal watch, callable thenable beforeCommit', () => {
+    const schemaWithBigInt: Schema = {
+      ...baseSchema,
+      types: {
+        ...baseSchema.types,
+        Task: {
+          ...baseSchema.types!.Task!,
+          fields: {
+            ...baseSchema.types!.Task!.fields,
+            big: { type: 'int64', optional: true },
+          },
+        },
+      },
+    };
+    const handle = temps.open({ schema: schemaWithBigInt });
+    const engine = createEarsEngine({ database: handle.database });
+
+    // 1. `engine.batch()` preserves custom user error without wrapping into EarsError
+    class DomainError extends Error {
+      readonly tag = 'domain';
+      constructor(msg: string) {
+        super(msg);
+      }
+    }
+    const batchUserErr = new DomainError('custom batch failure');
+    let caughtBatch: unknown;
+    try {
+      engine.batch(() => {
+        throw batchUserErr;
+      });
+    } catch (err) {
+      caughtBatch = err;
+    }
+    expect(caughtBatch).toBe(batchUserErr);
+
+    // 2. `engine.transact()` preserves a user error even when it carries a known `.code`
+    const userCancelled = Object.assign(new Error('user aborted workflow'), { code: 'CANCELLED' });
+    let caughtTx: unknown;
+    try {
+      engine.transact(() => {
+        throw userCancelled;
+      });
+    } catch (err) {
+      caughtTx = err;
+    }
+    expect(caughtTx).toBe(userCancelled);
+
+    // 3. `query.of(...).filterLocal(...).watch(...)` handles BigInt (`int64 > 2^53`) rows without throwing
+    const hugeInt = (1n << 60n) + 7n;
+    engine.create('Task', { title: 'big-int-row', done: false, big: hugeInt }, 'big-1');
+    const seen: unknown[][] = [];
+    const wh = engine.query
+      .of('Task')
+      .filterLocal((row) => row.fields.big === hugeInt)
+      .watch(
+        (rows) => {
+          seen.push(rows);
+        },
+        { minGapMs: 0 },
+      );
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toHaveLength(1);
+    wh.stop();
+
+    // 4. `defineEars().beforeCommit()` rejects callable thenables with ASYNC_CALLBACK_FORBIDDEN
+    const te = defineEars(() => engine);
+    const callableThenable = Object.assign(() => {}, { then: () => {} });
+    const unreg = te.beforeCommit(['Task'], () => callableThenable as unknown as void);
+    try {
+      expect(() => engine.create('Task', { title: 't-then', done: false })).toThrowError(
+        expect.objectContaining({ code: 'ASYNC_CALLBACK_FORBIDDEN' }),
+      );
+    } finally {
+      unreg();
+    }
   });
 });

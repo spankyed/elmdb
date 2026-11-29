@@ -22,7 +22,7 @@ use elmdb_lmdb::{LmdbConfig, LmdbStore};
 use elmdb_projections::{BuildPolicy, ProjectionRegistry, rank};
 use elmdb_query::{EdgeDir, ExecBudgets, LogicalPlan, QueryEngine, QueryOutput};
 use elmdb_storage::locks::sync::{AtomicU64, Mutex, Ordering};
-use elmdb_storage::{Clock, DurabilityMode, KvCursor, KvRead, OsVfs, SystemClock};
+use elmdb_storage::{DurabilityMode, KvCursor, KvRead, OsVfs, SystemClock};
 use elmdb_vec::{DEFAULT_DRAIN_BATCH, VectorProjection, drain_pending_batch_with_receipt, read_entity_embeddings};
 use elmdb_wire::{CanonicalValue, ElmdbError, EntityTarget, ErrorCode, Result, WireOp, decode_batch};
 
@@ -130,10 +130,6 @@ fn try_with_active_txns<R>(f: impl FnOnce(&RefCell<FxHashMap<u64, ActiveTxnSlot>
     Some(ACTIVE_TXNS.with(f))
 }
 
-fn now_unix_ms() -> u64 {
-    u64::try_from(SystemClock::default().now_ms()).unwrap_or(0)
-}
-
 /// Options for opening a `Database`.
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
@@ -189,6 +185,7 @@ pub struct Database {
     registry: Arc<ProjectionRegistry<LmdbStore, OsVfs>>,
     query_engine: QueryEngine,
     hub: LiveQueryHub,
+    last_watch_now_ms: AtomicU64,
     host_hooks: Mutex<Vec<RegisteredHostHook>>,
     next_host_hook_id: AtomicU64,
     dir: PathBuf,
@@ -256,12 +253,23 @@ impl Database {
             registry,
             query_engine: QueryEngine::new(opts.plan_cache_capacity),
             hub,
+            last_watch_now_ms: AtomicU64::new(0),
             host_hooks: Mutex::new(Vec::new()),
             next_host_hook_id: AtomicU64::new(1),
             dir,
             read_only: opts.read_only,
             open_report: OpenReport::from(&report),
         })
+    }
+
+    #[inline]
+    fn observe_watch_clock(&self, now_ms: u64) {
+        self.last_watch_now_ms.fetch_max(now_ms, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn watch_clock_ms(&self) -> u64 {
+        self.last_watch_now_ms.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -407,7 +415,7 @@ impl Database {
         let seq = read_commit_seq(&ro, &eng.dbs())?;
         let maint_seq = read_maint_seq(&ro, &eng.dbs())?;
         drop(ro);
-        self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, now_unix_ms());
+        self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, self.watch_clock_ms());
         self.query_engine.clear_cache();
         Ok(SchemaChange::from_diff(&compiled, &diff))
     }
@@ -421,7 +429,7 @@ impl Database {
         let seq = read_commit_seq(&ro, &eng.dbs())?;
         let maint_seq = read_maint_seq(&ro, &eng.dbs())?;
         drop(ro);
-        self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, now_unix_ms());
+        self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, self.watch_clock_ms());
         self.query_engine.clear_cache();
         Ok(compiled.epoch)
     }
@@ -435,7 +443,7 @@ impl Database {
         let seq = read_commit_seq(&ro, &eng.dbs())?;
         let maint_seq = read_maint_seq(&ro, &eng.dbs())?;
         drop(ro);
-        self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, now_unix_ms());
+        self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, self.watch_clock_ms());
         self.query_engine.clear_cache();
         Ok(compiled.epoch)
     }
@@ -449,7 +457,7 @@ impl Database {
         let seq = read_commit_seq(&ro, &eng.dbs())?;
         let maint_seq = read_maint_seq(&ro, &eng.dbs())?;
         drop(ro);
-        self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, now_unix_ms());
+        self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, self.watch_clock_ms());
         self.query_engine.clear_cache();
         Ok(compiled.epoch)
     }
@@ -553,7 +561,9 @@ impl Database {
                 Ok(val) => {
                     let commit_res = ACTIVE_TXNS.with(|m| -> Result<()> {
                         let mut map = m.borrow_mut();
-                        let slot = map.get_mut(&self.id).expect("active txn");
+                        let Some(slot) = map.get_mut(&self.id) else {
+                            return Err(ElmdbError::new(ErrorCode::Closed, "active transaction was aborted"));
+                        };
                         let commit_res = match slot.ctx.as_mut() {
                             Some(ctx) => ctx.commit_savepoint(sp_depth),
                             None => {
@@ -650,7 +660,7 @@ impl Database {
             let out_meta = match committed {
                 Some((seq, receipt, sum)) => {
                     if let Some(ref s) = sum {
-                        self.hub.notify_commit(&committed_schema, s, now_unix_ms());
+                        self.hub.notify_commit(&committed_schema, s, self.watch_clock_ms());
                     }
                     Some((seq, receipt))
                 }
@@ -1016,7 +1026,14 @@ impl Database {
         self.require_writable()?;
         self.forbid_inside_txn("setEmbeddings")?;
         let (_idx_id, slot, _hint, mr) = elmdb_vec::set_entity_embeddings_by_ext_id(&eng, index_name, ext_id, vectors)?;
-        self.hub.notify_subdb_write_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, slot, &[0x01], now_unix_ms());
+        self.hub.notify_subdb_write_with_maint(
+            mr.seq,
+            mr.schema_epoch,
+            mr.maint_seq,
+            slot,
+            &[0x01],
+            self.watch_clock_ms(),
+        );
         Ok(())
     }
 
@@ -1067,6 +1084,7 @@ impl Database {
         policy: WatchPolicy,
         now_ms: u64,
     ) -> Result<(WatchId, QueryAnswer)> {
+        self.observe_watch_clock(now_ms);
         let eng = self.enter_op()?;
         self.forbid_inside_txn("registerWatch")?;
         let dbs = eng.dbs();
@@ -1104,6 +1122,7 @@ impl Database {
         now_ms: u64,
         cost_ms: u64,
     ) -> Result<(QueryAnswer, bool)> {
+        self.observe_watch_clock(now_ms);
         let eng = self.enter_op()?;
         self.forbid_inside_txn("rerunWatch")?;
         let dbs = eng.dbs();
@@ -1139,16 +1158,19 @@ impl Database {
     }
 
     pub fn catch_up_cross_process(&self, now_ms: u64) -> Result<Vec<WatchId>> {
+        self.observe_watch_clock(now_ms);
         let eng = self.enter_op()?;
         self.forbid_inside_txn("catchUpCrossProcess")?;
         self.hub.catch_up_cross_process(&eng, now_ms)
     }
 
     pub fn tick_watches(&self, now_ms: u64) -> TickResult {
+        self.observe_watch_clock(now_ms);
         self.hub.tick(now_ms)
     }
 
     pub fn next_due_watch(&self, now_ms: u64, elapsed_turn_ms: u64) -> NextDue {
+        self.observe_watch_clock(now_ms);
         self.hub.next_due(now_ms, elapsed_turn_ms)
     }
 
@@ -1157,10 +1179,12 @@ impl Database {
     }
 
     pub fn abort_watch_run(&self, id: WatchId, requeue_dirty: bool, now_ms: u64) -> bool {
+        self.observe_watch_clock(now_ms);
         self.hub.abort_run(id, requeue_dirty, now_ms)
     }
 
     pub fn caught_up(&self, now_ms: u64, soon: bool) -> bool {
+        self.observe_watch_clock(now_ms);
         self.hub.caught_up(now_ms, soon)
     }
 
@@ -1183,7 +1207,7 @@ impl Database {
         self.require_writable()?;
         self.forbid_inside_txn("driveBackgroundWork")?;
         let mut more = false;
-        let now_ms = now_unix_ms();
+        let now_ms = self.watch_clock_ms();
 
         if let Some(mr) = self.registry.drive_build_chunk_with_receipt(&eng, max_entities.max(1))? {
             more = true;
@@ -1240,7 +1264,7 @@ impl Database {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("flush")?;
         self.require_writable()?;
-        let now_ms = now_unix_ms();
+        let now_ms = self.watch_clock_ms();
         while let Some(mr) = self.registry.drive_build_chunk_with_receipt(&eng, 2048)? {
             self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, now_ms);
         }
@@ -1333,37 +1357,51 @@ impl Database {
             };
             let (_, mr) = self.registry.rebuild_with_receipt(&eng, idx_id)?;
             self.query_engine.clear_cache();
-            self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, now_unix_ms());
+            self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, self.watch_clock_ms());
             Ok(())
         });
         op.ended(res)
     }
 
     /// Destroys all entities belonging to an archived type in a single atomic transaction.
-    /// Routes through `transact_scoped` so both Rust and host/JS `beforeCommit` hooks run,
-    /// live watches receive direct deltas, and 0-row purges abort without bumping `commit_seq`.
+    /// Routes through `transact_scoped_with_receipt` so both Rust and host/JS `beforeCommit` hooks
+    /// run, live watches receive direct deltas, 0-row purges abort without bumping `commit_seq`,
+    /// and `MDB_MAP_FULL` grows and retries automatically when zero hooks were invoked.
     pub fn purge_archived(&self, type_name: &str) -> Result<u64> {
+        let eng = self.enter_op()?;
         self.forbid_inside_txn("purgeArchived")?;
-        self.transact_scoped(TransactOptions::default(), || {
-            self.with_active_ctx_mut(|tx| {
-                let td =
-                    tx.schema().types.iter().find(|t| t.name == type_name).ok_or_else(|| {
+        for attempt in 0..=8 {
+            match self.transact_scoped_with_receipt(&eng, TransactOptions::default(), || {
+                self.with_active_ctx_mut(|tx| {
+                    let td = tx.schema().types.iter().find(|t| t.name == type_name).ok_or_else(|| {
                         ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'"))
                     })?;
-                if !td.archived {
-                    return Err(ElmdbError::new(
-                        ErrorCode::InvalidArgument,
-                        format!("type '{type_name}' is active; only archived types can be purged"),
-                    ));
+                    if !td.archived {
+                        return Err(ElmdbError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("type '{type_name}' is active; only archived types can be purged"),
+                        ));
+                    }
+                    let rows = tx.list_by_type(type_name, true)?;
+                    let count = rows.len() as u64;
+                    for row in rows {
+                        tx.exec(&WireOp::Destroy { target: EntityTarget::ExternalId(row.id) })?;
+                    }
+                    Ok(count)
+                })
+            }) {
+                (Ok((count, _)), _) => return Ok(count),
+                (Err(err), Some(info)) if err.is_map_full() => {
+                    let target = info.map_size_before.saturating_mul(2);
+                    eng.gate().grow_map(Some(target))?;
+                    if info.hooks_invoked || attempt == 8 {
+                        return Err(err);
+                    }
                 }
-                let rows = tx.list_by_type(type_name, true)?;
-                let count = rows.len() as u64;
-                for row in rows {
-                    tx.exec(&WireOp::Destroy { target: EntityTarget::ExternalId(row.id) })?;
-                }
-                Ok(count)
-            })
-        })
+                (Err(err), _) => return Err(err),
+            }
+        }
+        unreachable!("retry loop returns on final attempt")
     }
 
     pub fn stats(&self) -> Result<DatabaseStats> {
@@ -1445,8 +1483,14 @@ impl Database {
         fs::create_dir_all(parent)
             .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot create backup parent: {e}")))?;
 
+        let pid = std::process::id();
         let nonce = NEXT_STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
-        let staging = parent.join(format!(".elmdb-backup-tmp-{}-{nonce}", std::process::id()));
+        // Acquire sibling run-lock FIRST so `cleanup` drops BEFORE `_run_lock` (reverse drop order)
+        // and no concurrent backup's stray sweep can ever touch our in-flight `-tmp`/`-old` dirs.
+        let run_lock = crate::fs_publish::BackupRunLock::acquire(parent, pid, nonce)?;
+        crate::fs_publish::cleanup_stray_backup_dirs(parent, Some(run_lock.run_key()));
+
+        let staging = parent.join(format!(".elmdb-backup-tmp-{pid}-{nonce}"));
         let mut cleanup = DirCleanupGuard(Some(staging.clone()));
 
         eng.gate().copy_compacted(&staging)?;
@@ -1469,6 +1513,7 @@ impl Database {
             }
         }
         cleanup.disarm();
+        drop(run_lock);
         Ok(())
     }
 
@@ -1502,7 +1547,7 @@ impl Database {
             });
         }
         let read_only = self.read_only;
-        self.lifecycle.close(
+        let res = self.lifecycle.close(
             timeout,
             propagate_sync_err,
             read_only,
@@ -1513,7 +1558,11 @@ impl Database {
                 drop(eng);
                 sync_res
             },
-        )
+        );
+        // Release host hook closures after active ops drain (or timeout) to break any
+        // `Database -> host_hooks -> Arc<Database>` reference cycles on closed handles.
+        self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        res
     }
 
     /// Restores persisted entity and relation timestamps during lossless `dump::load`.
@@ -2513,5 +2562,84 @@ mod tests {
         }
         ro.close().unwrap();
         assert_eq!(ro.get_field("d1", "title").unwrap_err().code, ErrorCode::Closed);
+    }
+
+    #[test]
+    fn read_only_open_succeeds_on_readonly_data_mdb_and_backup_cleans_stray_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "types": {
+                "Note": {
+                    "fields": { "title": { "type": "string" } },
+                    "indexes": {}
+                }
+            },
+            "relations": {}
+        }))
+        .unwrap();
+
+        {
+            let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+            db.set_schema(&schema).unwrap();
+            db.execute_batch(&[WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("n1".into()),
+                fields: vec![("title".into(), CanonicalValue::String("hello".into()))],
+            }])
+            .unwrap();
+            db.close().unwrap();
+        }
+
+        // 1. Mark `data.mdb` read-only: `read_only: true` MUST pass `MDB_RDONLY` into `LmdbConfig`
+        //    so opening succeeds even without write permission on `data.mdb`.
+        let data_mdb = dir.path().join("data.mdb");
+        let orig_perms = fs::metadata(&data_mdb).unwrap().permissions();
+        let mut ro_perms = orig_perms.clone();
+        ro_perms.set_readonly(true);
+        fs::set_permissions(&data_mdb, ro_perms).unwrap();
+        struct RestorePerms(PathBuf, fs::Permissions);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, self.1.clone());
+            }
+        }
+        let restore_guard = RestorePerms(data_mdb.clone(), orig_perms);
+
+        let ro_db = Database::open(dir.path(), OpenOptions { read_only: true, ..OpenOptions::default() }).unwrap();
+        assert!(ro_db.get_row("n1").unwrap().is_some());
+        ro_db.close().unwrap();
+        drop(restore_guard);
+
+        // 2. Stray `.elmdb-backup-{tmp,old}-*` directories (both unlocked and lockless) are reclaimed
+        //    on the next `backup_into`, while a locked in-flight run and unrelated directories survive.
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        let bak_parent = tempfile::tempdir().unwrap();
+        let stray_tmp = bak_parent.path().join(".elmdb-backup-tmp-999999-1");
+        let stray_old = bak_parent.path().join(".elmdb-backup-old-999999-2");
+        let stray_lock = bak_parent.path().join(".elmdb-backup-run-999999-1.lock");
+        let keep_other = bak_parent.path().join("unrelated-dir");
+        fs::create_dir(&stray_tmp).unwrap();
+        fs::create_dir(&stray_old).unwrap();
+        fs::write(&stray_lock, b"").unwrap();
+        fs::create_dir(&keep_other).unwrap();
+
+        let active_lock = crate::fs_publish::BackupRunLock::acquire(bak_parent.path(), 888_888, 7).unwrap();
+        let active_tmp = bak_parent.path().join(".elmdb-backup-tmp-888888-7");
+        fs::create_dir(&active_tmp).unwrap();
+
+        let bak_target = bak_parent.path().join("live-bak");
+        db.backup_into(&bak_target, BackupInto::New).unwrap();
+        assert!(bak_target.join("data.mdb").exists());
+        assert!(!stray_tmp.exists(), "stray -tmp- dir with unlocked lockfile must be cleaned up");
+        assert!(!stray_old.exists(), "lockless stray -old- dir must be cleaned up");
+        assert!(!stray_lock.exists(), "stale unlocked backup run lockfile must be cleaned up");
+        assert!(active_tmp.exists(), "in-flight backup protected by held BackupRunLock must NOT be deleted");
+        assert!(keep_other.exists(), "unrelated sibling directory must NOT be deleted");
+
+        drop(active_lock);
+        // Once the active run's lock is dropped (simulating a crash), the next replace cleans it up!
+        db.backup_into(&bak_target, BackupInto::Backups).unwrap();
+        assert!(!active_tmp.exists(), "previously active -tmp- dir must be cleaned up after lock release");
+        db.close().unwrap();
     }
 }

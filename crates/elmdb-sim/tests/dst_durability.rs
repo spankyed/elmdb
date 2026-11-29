@@ -646,9 +646,14 @@ fn dst_pr268_grouped_durable_pin_prevents_freelist_reuse_corruption_and_guards_u
             db_e
         };
         let tx_before_grow = gate_e.last_txnid().unwrap();
-        // `grow_map` on Fresh/unpinned Grouped DB seals AND pins `tx_before_grow` in exactly ONE sidecar write
-        // (kills `receipt.txnid >= sealed_txnid` double-seal mutant in `verify_and_seal_after_remap_locked`)!
+        // `grow_map` on Fresh/unpinned Grouped DB seals AND pins `tx_before_grow` in exactly ONE sidecar write,
+        // performing the pre-remap fsync under `MapGate::read` (0 fsyncs under `MapGate::write`, never stalling readers)!
         let _ = gate_e.grow_map(Some(128 * 1024 * 1024)).unwrap();
+        assert_eq!(
+            store_e.sync_under_write_count(),
+            0,
+            "Grouped grow_map must pre-seal under MapGate::read, not write"
+        );
         assert_eq!(store_e.durable_txnid(), tx_before_grow);
         assert_eq!(store_e.pinned_txnid(), Some(tx_before_grow), "grow_map on Fresh Grouped DB MUST acquire pin");
         let next_slot_e = gate_e.sync().unwrap().expect("sync slot");
@@ -940,4 +945,104 @@ fn recover_sidecar_lock_io_error_policy_is_readonly_only_for_permission_and_erof
             "unexpected recover result for read_only={read_only}, err_kind={err_kind:?}"
         );
     }
+}
+
+#[test]
+fn pr273_review_durability_reboot_stamp_root_corrupt_and_slot_parity() {
+    let mut rng = SimRng::seeded(0x273_CAFE);
+    // 1. RebootVerified MUST immediately stamp `current_boot` into `synced.v2` so a subsequent
+    //    same-boot crash without a manual `sync()` recovers as `SameBootUnsyncedTail`, not `UnsyncedAfterReboot`.
+    let vfs = SimVfs::new(BootId([0xA1; 16]));
+    let dir = Path::new("/pr273_reboot_stamp");
+    let store = SimKvStore::new(SimKvConfig::default());
+    let db = {
+        let (gate, _) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Grouped).unwrap();
+        let mut tx = gate.begin_write().unwrap();
+        let db = tx.open_subdb("d", DbFlags::DEFAULT).unwrap();
+        tx.put(db, b"k", b"v1").unwrap();
+        tx.commit().unwrap();
+        gate.sync().unwrap();
+        db
+    };
+    // Simulate a reboot (different boot_id) with zero unsynced tail -> RebootVerified.
+    store.crash_power_loss();
+    vfs.crash_power_loss(&mut rng, true);
+    {
+        let (gate2, rep2) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Grouped).unwrap();
+        assert_eq!(rep2.status, RecoveryStatus::RebootVerified);
+        // Write unsynced data on the new boot and crash WITHOUT rebooting or calling sync().
+        let mut tx = gate2.begin_write().unwrap();
+        tx.put(db, b"k", b"v2-unsynced").unwrap();
+        tx.commit().unwrap();
+        drop(gate2);
+    }
+    // Same-boot process crash (no power loss, same boot_id).
+    let (_gate3, rep3) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Grouped).unwrap();
+    assert_eq!(
+        rep3.status,
+        RecoveryStatus::SameBootUnsyncedTail,
+        "RebootVerified must stamp current_boot so same-boot crash is not misclassified as UnsyncedAfterReboot"
+    );
+
+    // 2. Same-`txnid` root checksum mismatch in `synced.v2` MUST poison the gate as `Corrupted` on `sync()`.
+    let vfs2 = SimVfs::new(BootId([0xB2; 16]));
+    let dir2 = Path::new("/pr273_root_mismatch");
+    let store2 = SimKvStore::new(SimKvConfig::default());
+    let (gate_c, _) = DurabilityGate::open(store2.clone(), vfs2.clone(), dir2, DurabilityMode::Grouped).unwrap();
+    {
+        let mut tx = gate_c.begin_write().unwrap();
+        let d = tx.open_subdb("d", DbFlags::DEFAULT).unwrap();
+        tx.put(d, b"x", b"1").unwrap();
+        tx.commit().unwrap();
+    }
+    let sealed = gate_c.sync().unwrap().unwrap();
+    // Rewrite both sidecar slots with the SAME txnid + higher seq, valid CRC, but a tampered roots_sha256!
+    let mut forged = sealed;
+    forged.roots_sha256[0] ^= 0xFF;
+    forged.seq = sealed.seq + 1;
+    let mut raw = vec![0u8; SYNC_SLOT_BYTES * 2];
+    let enc = forged.encode();
+    raw[0..enc.len()].copy_from_slice(&enc);
+    forged.seq += 1;
+    let enc2 = forged.encode();
+    raw[SYNC_SLOT_BYTES..SYNC_SLOT_BYTES + enc2.len()].copy_from_slice(&enc2);
+    let sidecar2 = dir2.join(SYNC_SIDECAR_NAME);
+    vfs2.write_all(&sidecar2, &raw).unwrap();
+    vfs2.sync_file(&sidecar2).unwrap();
+    let err = gate_c.sync().unwrap_err();
+    assert!(matches!(err, StorageError::Corrupted(_)), "expected Corrupted on same-txnid root mismatch, got {err:?}");
+    assert!(gate_c.is_poisoned(), "same-txnid root mismatch must poison gate");
+
+    // 3. Sidecar slot parity: when only slot 0 (seq=0, even) is valid and slot 1 is corrupt,
+    //    the next seal MUST write to slot 1 (odd seq) rather than clobbering slot 0.
+    let vfs3 = SimVfs::new(BootId([0xC3; 16]));
+    let dir3 = Path::new("/pr273_slot_parity");
+    let store3 = SimKvStore::new(SimKvConfig::default());
+    let (gate_p, _) = DurabilityGate::open(store3.clone(), vfs3.clone(), dir3, DurabilityMode::Grouped).unwrap();
+    let dp = {
+        let mut tx = gate_p.begin_write().unwrap();
+        let d = tx.open_subdb("d", DbFlags::DEFAULT).unwrap();
+        tx.put(d, b"a", b"1").unwrap();
+        tx.commit().unwrap();
+        d
+    };
+    let s0 = gate_p.sync().unwrap().unwrap();
+    assert_eq!(s0.seq % 2, 0);
+    // Corrupt slot 1 while leaving slot 0 intact (still valid); now force another sync.
+    let sidecar3 = dir3.join(SYNC_SIDECAR_NAME);
+    let mut buf = vfs3.read_at(&sidecar3, 0, SYNC_SLOT_BYTES * 2).unwrap();
+    for b in &mut buf[SYNC_SLOT_BYTES..SYNC_SLOT_BYTES + 64] {
+        *b ^= 0xAA;
+    }
+    vfs3.write_all(&sidecar3, &buf).unwrap();
+    vfs3.sync_file(&sidecar3).unwrap();
+    {
+        let mut tx = gate_p.begin_write().unwrap();
+        tx.put(dp, b"a", b"2").unwrap();
+        tx.commit().unwrap();
+    }
+    let s1 = gate_p.sync().unwrap().unwrap();
+    assert_ne!(s1.seq % 2, s0.seq % 2, "next sidecar seal must target the opposite slot");
+    let after = vfs3.read_at(&sidecar3, 0, SYNC_SLOT_BYTES * 2).unwrap();
+    assert_eq!(&after[0..s0.encode().len()], &s0.encode()[..], "sole valid slot 0 must remain intact");
 }

@@ -836,7 +836,11 @@ fn batch_c_declared_over_extra_precedence_and_no_phantom_commit_seq() {
     // - `e-patch-only` retains archived declared `tag = "declared_v1"` (proves `Patch` scrubbed `zombie_patch`!)
     // - Patching `e-patch-only` with live `extra["tag"] = "extra_v2"` MUST beat archived declared `"declared_v1"`
     //   across `get_field`, `read_stored_row`, and `read_raw_stored_row` (`Active Declared > Extra > Archived Declared`)!
-    engine.set_schema(&schema).unwrap();
+    let mut post_archive = schema.clone();
+    let task_fields = &mut post_archive.types.get_mut("Task").unwrap().fields;
+    let title_def = task_fields.remove("title").unwrap();
+    task_fields.insert("headline".into(), title_def);
+    engine.set_schema(&post_archive).unwrap();
     assert_eq!(
         engine.get_row("e-unset-only").unwrap().unwrap().fields.get("tag"),
         None,
@@ -1500,4 +1504,131 @@ fn phase0a_rust_hook_no_rerun_on_map_full_savepoint_panic_guard_and_archived_tie
     let single = elmdb_engine::read_single_field(&ro, &synth, &dbs, "dup-1", "shared").unwrap();
     assert_eq!(row.fields.get("shared"), Some(&CanonicalValue::String("newer-fid".into())));
     assert_eq!(single, row.fields.get("shared").cloned());
+}
+
+#[test]
+fn pr273_review_tightening_reserved_names_savepoint_and_flush() {
+    let vfs = SimVfs::new(BootId([0x73; 16]));
+    let dir = Path::new("/pr273_engine");
+    let store = SimKvStore::new(SimKvConfig::default());
+    let (engine, _) = Engine::open(store, vfs, SimClock::new(1_000), dir, DurabilityMode::Strict).unwrap();
+
+    // 1. Reserved field names `__proto__` and `__archived_*` are rejected in set_schema and rename_field.
+    for bad_name in ["__proto__", "__archived_foo"] {
+        let mut bad = RawSchema::default();
+        let mut fields = BTreeMap::new();
+        fields.insert(bad_name.into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false });
+        bad.types.insert("Item".into(), RawType { fields, ..RawType::default() });
+        let err = engine.set_schema(&bad).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSchema, "expected InvalidSchema for {bad_name}, got {err:?}");
+    }
+
+    let mut base = RawSchema::default();
+    let mut fields = BTreeMap::new();
+    fields.insert("req".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+    fields.insert(
+        "target".into(),
+        RawField {
+            kind: RawFieldKind::Ref { to: vec!["Item".into()], on_delete: elmdb_engine::OnDeletePolicy::AllowDangling },
+            optional: true,
+            nullable: true,
+        },
+    );
+    base.types.insert("Item".into(), RawType { fields, ..RawType::default() });
+    engine.set_schema(&base).unwrap();
+
+    for bad_name in ["__proto__", "__archived_bar"] {
+        let err = engine.rename_field("Item", "req", bad_name).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument, "rename to {bad_name} must fail");
+    }
+
+    // 2. Schema tightening validation: optional->required, nullable->non-null, Ref AllowDangling->Restrict/SetNull.
+    engine
+        .execute_batch(&[
+            WireOp::Create { type_name: "Item".into(), external_id: Some("missing-req".into()), fields: vec![] },
+            WireOp::Create {
+                type_name: "Item".into(),
+                external_id: Some("null-req".into()),
+                fields: vec![("req".into(), CanonicalValue::Null)],
+            },
+            WireOp::Create {
+                type_name: "Item".into(),
+                external_id: Some("holder".into()),
+                fields: vec![("req".into(), CanonicalValue::String("ok".into()))],
+            },
+            WireOp::Create {
+                type_name: "Item".into(),
+                external_id: Some("victim".into()),
+                fields: vec![("req".into(), CanonicalValue::String("bye".into()))],
+            },
+        ])
+        .unwrap();
+    engine
+        .execute_batch(&[
+            WireOp::Patch {
+                target: EntityTarget::ExternalId("holder".into()),
+                fields: vec![("target".into(), CanonicalValue::String("victim".into()))],
+            },
+            WireOp::Destroy { target: EntityTarget::ExternalId("victim".into()) },
+        ])
+        .unwrap();
+
+    // Tightening `req` to required fails while `missing-req` omits it.
+    let mut tight_req = base.clone();
+    tight_req.types.get_mut("Item").unwrap().fields.get_mut("req").unwrap().optional = false;
+    assert_eq!(engine.set_schema(&tight_req).unwrap_err().code, ErrorCode::ValidationFailed);
+
+    // Tightening `req` to non-null fails while `null-req` holds Null.
+    let mut tight_nn = base.clone();
+    tight_nn.types.get_mut("Item").unwrap().fields.get_mut("req").unwrap().nullable = false;
+    assert_eq!(engine.set_schema(&tight_nn).unwrap_err().code, ErrorCode::ValidationFailed);
+
+    // Tightening `target` from AllowDangling to Restrict fails while `holder.target` is dangling.
+    let mut tight_ref = base.clone();
+    tight_ref.types.get_mut("Item").unwrap().fields.get_mut("target").unwrap().kind =
+        RawFieldKind::Ref { to: vec!["Item".into()], on_delete: elmdb_engine::OnDeletePolicy::Restrict };
+    assert_eq!(engine.set_schema(&tight_ref).unwrap_err().code, ErrorCode::ValidationFailed);
+
+    // Fix all 3 violations -> tightened schema succeeds!
+    engine
+        .execute_batch(&[
+            WireOp::Patch {
+                target: EntityTarget::ExternalId("missing-req".into()),
+                fields: vec![("req".into(), CanonicalValue::String("filled".into()))],
+            },
+            WireOp::Patch {
+                target: EntityTarget::ExternalId("null-req".into()),
+                fields: vec![("req".into(), CanonicalValue::String("nonnull".into()))],
+            },
+            WireOp::Unset { target: EntityTarget::ExternalId("holder".into()), fields: vec!["target".into()] },
+        ])
+        .unwrap();
+    let mut tight_all = base.clone();
+    let tf = &mut tight_all.types.get_mut("Item").unwrap().fields;
+    tf.get_mut("req").unwrap().optional = false;
+    tf.get_mut("req").unwrap().nullable = false;
+    tf.get_mut("target").unwrap().kind =
+        RawFieldKind::Ref { to: vec!["Item".into()], on_delete: elmdb_engine::OnDeletePolicy::Restrict };
+    engine.set_schema(&tight_all).unwrap();
+
+    // 3. `commit_savepoint(wrong_depth)` MUST return InvalidArgument without aborting active inner savepoints.
+    let eng_arc = Arc::new(engine);
+    let mut owned = eng_arc.begin_owned_txn().unwrap();
+    let d1 = owned.push_savepoint().unwrap();
+    let d2 = owned.push_savepoint().unwrap();
+    assert_eq!(d1, 1);
+    assert_eq!(d2, 2);
+    owned
+        .exec_batch(&[WireOp::Create {
+            type_name: "Item".into(),
+            external_id: Some("sp-keep".into()),
+            fields: vec![("req".into(), CanonicalValue::String("kept".into()))],
+        }])
+        .unwrap();
+    assert_eq!(owned.commit_savepoint(d1).unwrap_err().code, ErrorCode::Internal);
+    assert_eq!(owned.txn().savepoint_depth(), 2, "mismatched commit_savepoint must not abort d2");
+    owned.commit_savepoint(d2).unwrap();
+    owned.commit_savepoint(d1).unwrap();
+    owned.finish_and_commit(false).unwrap();
+    assert!(eng_arc.get_row("sp-keep").unwrap().is_some());
 }

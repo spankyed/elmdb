@@ -539,6 +539,29 @@ class CfgParsingTests(unittest.TestCase):
         self.assertEqual(mid.compiled_out_text(source, "linux"), {3, 5, 10, 11, 12, 13, 14, 15, 16})
         self.assertEqual(mid.compiled_out_text(source, "windows"), set())
 
+    def test_escaped_quote_char_literal_and_nested_inner_cfg(self):
+        # Escaped double-quote char literal `'\"'` must not blind subsequent `#[cfg(...)]` attributes.
+        src_escaped_quote = "\n".join([
+            "fn before() -> char { '\\\"' }",
+            "#[cfg(windows)]",
+            "fn win_after() {",
+            "    let x = 1;",
+            "}",
+        ]) + "\n"
+        self.assertEqual(mid.compiled_out_text(src_escaped_quote, "linux"), {3, 4, 5})
+
+        # Nested `#![cfg(...)]` inside an inline `mod` excludes only that module, not sibling items.
+        src_nested_inner = "\n".join([
+            "fn before() {}",
+            "mod win_only {",
+            "    #![cfg(windows)]",
+            "    pub fn inside() {}",
+            "}",
+            "fn after() {}",
+        ]) + "\n"
+        self.assertEqual(mid.compiled_out_text(src_nested_inner, "linux"), {2, 3, 4, 5})
+        self.assertEqual(mid.compiled_out_text(src_nested_inner, "windows"), set())
+
 
 if __name__ == "__main__":
     unittest.main()

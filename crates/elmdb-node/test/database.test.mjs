@@ -635,3 +635,69 @@ test('transact() and beforeCommit direct writes auto-grow map on STORAGE_FULL ac
     g2.close();
   }
 });
+
+test('PR #273 review: strict UTF-16 surrogates, large bytes round-trip, Proxy thenable, whole_bounded', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-node-pr273-'));
+  // 1. whole_bounded rejects 2 ** 64 (above MAX_SAFE_INTEGER)
+  assert.throws(
+    () => Database.open(dir, { mapSizeBytes: 2 ** 64 }),
+    (err) => err.code === 'INVALID_ARGUMENT',
+  );
+
+  const db = Database.open(dir, { mapSizeBytes: 16 * 1024 * 1024 });
+  try {
+    const schema = {
+      types: {
+        Item: {
+          fields: {
+            title: { type: 'string', optional: true },
+            payload: { type: 'bytes', optional: true },
+          },
+          indexes: {},
+        },
+      },
+      relations: {},
+    };
+    db.setSchema(schema);
+
+    // 2. Lone UTF-16 surrogates rejected in setSchema, query, and WireBatchBuilder.create
+    const lone = '\uD800';
+    assert.throws(
+      () => db.setSchema({ types: { [lone]: { fields: {}, indexes: {} } }, relations: {} }),
+      (err) => err.code === 'INVALID_ARGUMENT',
+    );
+    assert.throws(
+      () => db.query({ source: { kind: 'type', typeName: 'Item' }, steps: [{ kind: 'filter', expr: { kind: 'eq', field: 'title', value: lone } }], terminal: { kind: 'ids' } }),
+      (err) => err.code === 'INVALID_ARGUMENT',
+    );
+    assert.throws(
+      () => buildWireBatch((b) => { b.create('Item', { title: lone }, 'bad-1'); }),
+      (err) => /surrogate/i.test(String(err.message)),
+    );
+
+    // 3. >= 1 MB bytes payload round-trips via db.get() and db.query() (not hit by removed 1M JSON node limit)
+    const bigBytes = new Uint8Array(1_100_000);
+    bigBytes[0] = 0x12;
+    bigBytes[bigBytes.length - 1] = 0x34;
+    db.executeWireBatch(buildWireBatch((b) => {
+      b.create('Item', { title: 'big', payload: bigBytes }, 'big-blob');
+    }));
+    const row = db.get('big-blob');
+    assert.ok(row && Array.isArray(row.fields.payload));
+    assert.equal(row.fields.payload.length, bigBytes.length);
+    assert.equal(row.fields.payload[0], 0x12);
+    assert.equal(row.fields.payload[bigBytes.length - 1], 0x34);
+
+    // 4. Proxy hiding `then` from `has` trap is still rejected with ASYNC_CALLBACK_FORBIDDEN
+    const sneakyThenable = new Proxy({}, {
+      has: () => false,
+      get: (_t, prop) => (prop === 'then' ? () => {} : undefined),
+    });
+    assert.throws(
+      () => db.transact(() => sneakyThenable),
+      (err) => err.code === 'ASYNC_CALLBACK_FORBIDDEN',
+    );
+  } finally {
+    db.close();
+  }
+});
