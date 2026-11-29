@@ -41,12 +41,72 @@ const FIRST: &[Step] = &[
     step("locked dependencies", &["cargo", "fetch", "--locked"]),
     step("format", &["cargo", "fmt", "--all", "--check"]),
     step("clippy", &["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]),
+    step(
+        "clippy (diagnostics)",
+        &[
+            "cargo",
+            "clippy",
+            "-p",
+            "elmdb",
+            "-p",
+            "elmdb-node",
+            "--all-targets",
+            "--features",
+            "elmdb/diagnostics,elmdb-node/diagnostics",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    ),
+    step(
+        "clippy (failpoints)",
+        &["cargo", "clippy", "--workspace", "--all-targets", "--features", "elmdb/failpoints", "--", "-D", "warnings"],
+    ),
     step("mutants-in-diff's own tests", &[PYTHON, "-B", "scripts/test-mutants-in-diff.py"]),
+    step("callgrind script tests", &[PYTHON, "-B", "scripts/test-callgrind.py"]),
+    step("read-profile script tests", &[PYTHON, "-B", "scripts/test-read-profile.py"]),
 ];
 
-/// After the repository checks: workspace test suites, doc tests, and concurrency models
+/// After the repository checks: workspace test suites, diagnostics/failpoints, heap/bench smoke, doc tests, and concurrency models
 const THEN: &[Step] = &[
     step("tests", &["cargo", "nextest", "run", "--workspace"]),
+    step("tests (diagnostics)", &["cargo", "nextest", "run", "-p", "elmdb", "--features", "diagnostics"]),
+    step(
+        "tests (failpoints)",
+        &[
+            "cargo",
+            "nextest",
+            "run",
+            "-p",
+            "elmdb-storage",
+            "-p",
+            "elmdb",
+            "--features",
+            "elmdb/failpoints",
+            "-E",
+            "binary(failpoints) | test(failpoints::)",
+        ],
+    ),
+    step(
+        "heap bounds (dhat)",
+        &[
+            "cargo",
+            "test",
+            "-p",
+            "elmdb",
+            "--release",
+            "--test",
+            "maintenance_heap",
+            "--",
+            "--ignored",
+            "--exact",
+            "maintenance_heap_bounds",
+        ],
+    ),
+    step(
+        "benchmark smoke",
+        &["cargo", "bench", "-p", "elmdb", "--bench", "maintenance", "--bench", "reads", "--", "--test"],
+    ),
     step("doc tests", &["cargo", "test", "--workspace", "--doc"]),
     Step {
         name: "concurrency models (Loom: locks)",
@@ -102,13 +162,40 @@ const NPM_STEPS: &[Step] = &[
         "generated loader committed",
         &["git", "diff", "--exit-code", "--", "crates/elmdb-node/index.js", "crates/elmdb-node/index.d.ts"],
     ),
+    Step {
+        name: "read allocations (Rust dhat)",
+        command: &["cargo", "run", "-p", "elmdb", "--example", "read-allocations", "--", "--json"],
+        env: &[],
+        stdout_to: Some("read-allocations.json"),
+        expect: Some("\"workloads\""),
+    },
+    Step {
+        name: "read codecs (Node)",
+        command: &["node", "crates/elmdb-node/bench/reads.mjs", "--json", "--runs", "2"],
+        env: &[],
+        stdout_to: Some("read-codecs.json"),
+        expect: Some("\"workloads\""),
+    },
+    step(
+        "read profile cross-check (Rust vs Node SHA-256)",
+        &[
+            PYTHON,
+            "scripts/check-read-profile.py",
+            "--allocations",
+            "target/pre-push/read-allocations.json",
+            "--codecs",
+            "target/pre-push/read-codecs.json",
+        ],
+    ),
 ];
 
-/// Linux's own: the process claim as a user with no account, home or /proc, and its fallbacks' assertions
+/// Linux's own: process claim, read-only mount, and negative controls
 #[cfg(target_os = "linux")]
 const LINUX: &[Step] = &[
     step("process claim without an account", &[PYTHON, "scripts/check-process-claim-linux.py"]),
     step("process publication mutations", &[PYTHON, "scripts/check-process-publication-mutations.py"]),
+    step("read-only mount verification", &[PYTHON, "scripts/check-read-only-mount.py"]),
+    step("negative controls", &[PYTHON, "scripts/check-negative-controls.py"]),
 ];
 #[cfg(not(target_os = "linux"))]
 const LINUX: &[Step] = &[];

@@ -37,7 +37,7 @@ MODELS = {
         "crates/elmdb-storage/src/locks.rs",
         "elmdb-storage",
         "locks::model",
-        r"(tracker::|DomainToken|SchemaEpochLock|MapGate|WriterLock|DbiPublishGate|MetaLock::(new_in_scope|lock)|MetaRwLock)",
+        r"(tracker::|DomainToken|SchemaEpochLock|MapGate|WriterLock|DbiPublishGate|MetaLock(?:<[^>]+>)?::(new_in_scope|lock)|MetaRwLock)",
     ),
     "durability": (
         "crates/elmdb-storage/src/durability.rs",
@@ -116,7 +116,7 @@ def run(name, path, package, test_filter, scope_re, iterations, only=None):
         command += ["--re", scope_re]
     if args.list:
         command.append("--list")
-    command += ["--", "--lib", "-E", f"test(/^{re.escape(test_filter)}::/)"]
+    command += ["--", "--profile", "model-mutants", "--lib", "-E", f"test(/^{re.escape(test_filter)}::/)"]
     run_env = {**env, "ELMDB_SHUTTLE_ITERATIONS": str(iterations)}
     finished = subprocess.run(command, env=run_env)
     # 0: all caught; 2: a mutant missed; 3: a timeout, which is caught here

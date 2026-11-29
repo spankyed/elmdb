@@ -82,29 +82,43 @@ macro_rules! run_point {
 mod imp {
     use std::cell::RefCell;
     use std::collections::{HashMap, VecDeque};
-    use std::path::{Path, PathBuf};
-    use std::sync::OnceLock;
-
-    use crate::locks::sync::Mutex;
+    use std::path::{Component, Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
 
     type LocalCallback = Box<dyn FnOnce() + 'static>;
     type GlobalCallback = Box<dyn FnOnce() + Send + 'static>;
 
-    #[derive(Default)]
-    struct LocalRegistry {
-        fail_counts: HashMap<&'static str, usize>,
-        callbacks: HashMap<&'static str, VecDeque<LocalCallback>>,
+    static NEXT_REG_ID: AtomicU64 = AtomicU64::new(1);
+
+    fn next_reg_id() -> u64 {
+        NEXT_REG_ID.fetch_add(1, Ordering::Relaxed)
     }
 
-    crate::locks::sync::thread_local! {
+    #[derive(Default)]
+    struct LocalRegistry {
+        fail_ids: HashMap<&'static str, VecDeque<u64>>,
+        callbacks: HashMap<&'static str, VecDeque<(u64, LocalCallback)>>,
+    }
+
+    // Test-only harness TLS/mutex: must stay `std` (listed in `xtask`'s `UNMODELLED`) so combining
+    // `--features failpoints` with `--cfg loom` or `--cfg shuttle` never persists a model mutex
+    // inside a process-global `OnceLock` across executions.
+    std::thread_local! {
         static LOCAL: RefCell<LocalRegistry> = RefCell::new(LocalRegistry::default());
     }
 
     #[derive(Default)]
     struct PathEntry {
-        fail_once: usize,
+        fail_once: VecDeque<u64>,
         fail_while: usize,
-        callbacks: VecDeque<GlobalCallback>,
+        callbacks: VecDeque<(u64, GlobalCallback)>,
+    }
+
+    impl PathEntry {
+        fn is_empty(&self) -> bool {
+            self.fail_once.is_empty() && self.fail_while == 0 && self.callbacks.is_empty()
+        }
     }
 
     #[derive(Default)]
@@ -117,15 +131,35 @@ mod imp {
         REGISTRY.get_or_init(|| Mutex::new(PathRegistry::default()))
     }
 
+    fn lexically_normalize(path: &Path) -> PathBuf {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+        };
+        let mut out = PathBuf::new();
+        for comp in abs.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
+
     fn normalize_path(path: &Path) -> PathBuf {
-        if let Ok(canon) = std::fs::canonicalize(path) {
+        let normalized = lexically_normalize(path);
+        if let Ok(canon) = std::fs::canonicalize(&normalized) {
             return canon;
         }
         // Walk up to the longest existing ancestor and rejoin trailing components so arming a
         // failpoint before `Database::open` creates the directory still matches after creation
         // (e.g. macOS `/var` -> `/private/var`, Windows `\\?\`, or symlinked temp dirs).
         let mut tail = Vec::new();
-        let mut cur = path;
+        let mut cur = normalized.as_path();
         while let Some(parent) = cur.parent() {
             if let Some(name) = cur.file_name() {
                 tail.push(name.to_os_string());
@@ -138,10 +172,77 @@ mod imp {
             }
             cur = parent;
         }
-        path.to_path_buf()
+        normalized
+    }
+
+    enum GuardScope {
+        LocalFail,
+        LocalCallback,
+        PathFail(PathBuf),
+        PathCallback(PathBuf),
+    }
+
+    /// RAII guard for a one-shot failpoint or callback registration.
+    /// Dropping the guard before the failpoint fires removes only this registration so panicking
+    /// tests never leak armed failpoints into subsequent tests.
+    #[must_use = "dropping FailOnceGuard immediately disarms the failpoint; bind it (e.g. `let _fp = ...;`)"]
+    pub struct FailOnceGuard {
+        id: u64,
+        name: &'static str,
+        scope: GuardScope,
+    }
+
+    impl Drop for FailOnceGuard {
+        fn drop(&mut self) {
+            match &self.scope {
+                GuardScope::LocalFail => {
+                    let _ = LOCAL.try_with(|cell| {
+                        let mut local = cell.borrow_mut();
+                        if let Some(ids) = local.fail_ids.get_mut(self.name) {
+                            ids.retain(|&id| id != self.id);
+                            if ids.is_empty() {
+                                local.fail_ids.remove(self.name);
+                            }
+                        }
+                    });
+                }
+                GuardScope::LocalCallback => {
+                    let _ = LOCAL.try_with(|cell| {
+                        let mut local = cell.borrow_mut();
+                        if let Some(cbs) = local.callbacks.get_mut(self.name) {
+                            cbs.retain(|(id, _)| *id != self.id);
+                            if cbs.is_empty() {
+                                local.callbacks.remove(self.name);
+                            }
+                        }
+                    });
+                }
+                GuardScope::PathFail(path) => {
+                    let mut reg = path_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let key = (self.name, path.clone());
+                    if let Some(entry) = reg.entries.get_mut(&key) {
+                        entry.fail_once.retain(|&id| id != self.id);
+                        if entry.is_empty() {
+                            reg.entries.remove(&key);
+                        }
+                    }
+                }
+                GuardScope::PathCallback(path) => {
+                    let mut reg = path_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let key = (self.name, path.clone());
+                    if let Some(entry) = reg.entries.get_mut(&key) {
+                        entry.callbacks.retain(|(id, _)| *id != self.id);
+                        if entry.is_empty() {
+                            reg.entries.remove(&key);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// RAII guard keeping a path-scoped persistent failpoint armed until dropped.
+    #[must_use = "dropping FailWhileGuard immediately disarms the failpoint"]
     pub struct FailWhileGuard {
         name: &'static str,
         path: PathBuf,
@@ -150,34 +251,41 @@ mod imp {
     impl Drop for FailWhileGuard {
         fn drop(&mut self) {
             let mut reg = path_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = reg.entries.get_mut(&(self.name, self.path.clone())) {
+            let key = (self.name, self.path.clone());
+            if let Some(entry) = reg.entries.get_mut(&key) {
                 entry.fail_while = entry.fail_while.saturating_sub(1);
-                if entry.fail_once == 0 && entry.fail_while == 0 && entry.callbacks.is_empty() {
-                    reg.entries.remove(&(self.name, self.path.clone()));
+                if entry.is_empty() {
+                    reg.entries.remove(&key);
                 }
             }
         }
     }
 
-    /// Arms `$name` to fail once on the calling thread.
-    pub fn fail_once_here(name: &'static str) {
+    /// Arms `$name` to fail once on the calling thread until consumed or the returned guard drops.
+    pub fn fail_once_here(name: &'static str) -> FailOnceGuard {
+        let id = next_reg_id();
         LOCAL.with(|cell| {
-            *cell.borrow_mut().fail_counts.entry(name).or_insert(0) += 1;
+            cell.borrow_mut().fail_ids.entry(name).or_default().push_back(id);
         });
+        FailOnceGuard { id, name, scope: GuardScope::LocalFail }
     }
 
-    /// Arms `$name` to invoke `callback` once on the calling thread.
-    pub fn run_once_here(name: &'static str, callback: impl FnOnce() + 'static) {
+    /// Arms `$name` to invoke `callback` once on the calling thread until consumed or the guard drops.
+    pub fn run_once_here(name: &'static str, callback: impl FnOnce() + 'static) -> FailOnceGuard {
+        let id = next_reg_id();
         LOCAL.with(|cell| {
-            cell.borrow_mut().callbacks.entry(name).or_default().push_back(Box::new(callback));
+            cell.borrow_mut().callbacks.entry(name).or_default().push_back((id, Box::new(callback)));
         });
+        FailOnceGuard { id, name, scope: GuardScope::LocalCallback }
     }
 
-    /// Arms `$name` to fail once on any thread operating on `path`.
-    pub fn fail_once_at(name: &'static str, path: &Path) {
-        let key = (name, normalize_path(path));
+    /// Arms `$name` to fail once on any thread operating on `path` until consumed or the guard drops.
+    pub fn fail_once_at(name: &'static str, path: &Path) -> FailOnceGuard {
+        let id = next_reg_id();
+        let norm = normalize_path(path);
         let mut reg = path_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        reg.entries.entry(key).or_default().fail_once += 1;
+        reg.entries.entry((name, norm.clone())).or_default().fail_once.push_back(id);
+        FailOnceGuard { id, name, scope: GuardScope::PathFail(norm) }
     }
 
     /// Arms `$name` to fail repeatedly on any thread operating on `path` until the returned guard drops.
@@ -188,11 +296,13 @@ mod imp {
         FailWhileGuard { name, path: norm }
     }
 
-    /// Arms `$name` to invoke `callback` once on any thread operating on `path`.
-    pub fn run_once_at(name: &'static str, path: &Path, callback: impl FnOnce() + Send + 'static) {
-        let key = (name, normalize_path(path));
+    /// Arms `$name` to invoke `callback` once on any thread operating on `path` until consumed or the guard drops.
+    pub fn run_once_at(name: &'static str, path: &Path, callback: impl FnOnce() + Send + 'static) -> FailOnceGuard {
+        let id = next_reg_id();
+        let norm = normalize_path(path);
         let mut reg = path_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        reg.entries.entry(key).or_default().callbacks.push_back(Box::new(callback));
+        reg.entries.entry((name, norm.clone())).or_default().callbacks.push_back((id, Box::new(callback)));
+        FailOnceGuard { id, name, scope: GuardScope::PathCallback(norm) }
     }
 
     /// Disarms any one-shot failure or callback armed for `(name, path)`.
@@ -200,9 +310,9 @@ mod imp {
         let key = (name, normalize_path(path));
         let mut reg = path_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = reg.entries.get_mut(&key) {
-            entry.fail_once = 0;
+            entry.fail_once.clear();
             entry.callbacks.clear();
-            if entry.fail_while == 0 {
+            if entry.is_empty() {
                 reg.entries.remove(&key);
             }
         }
@@ -212,7 +322,7 @@ mod imp {
     pub fn disarm_here(name: &'static str) {
         LOCAL.with(|cell| {
             let mut local = cell.borrow_mut();
-            local.fail_counts.remove(name);
+            local.fail_ids.remove(name);
             local.callbacks.remove(name);
         });
     }
@@ -221,12 +331,12 @@ mod imp {
     pub fn fails_here(name: &'static str) -> bool {
         LOCAL.with(|cell| {
             let mut local = cell.borrow_mut();
-            if let Some(count) = local.fail_counts.get_mut(name) {
-                *count -= 1;
-                if *count == 0 {
-                    local.fail_counts.remove(name);
+            if let Some(ids) = local.fail_ids.get_mut(name) {
+                let fired = ids.pop_front().is_some();
+                if ids.is_empty() {
+                    local.fail_ids.remove(name);
                 }
-                true
+                fired
             } else {
                 false
             }
@@ -246,9 +356,8 @@ mod imp {
         if entry.fail_while > 0 {
             return true;
         }
-        if entry.fail_once > 0 {
-            entry.fail_once -= 1;
-            if entry.fail_once == 0 && entry.callbacks.is_empty() {
+        if entry.fail_once.pop_front().is_some() {
+            if entry.is_empty() {
                 reg.entries.remove(&key);
             }
             return true;
@@ -260,7 +369,7 @@ mod imp {
     pub fn runs_here(name: &'static str) -> bool {
         let cb = LOCAL.with(|cell| {
             let mut local = cell.borrow_mut();
-            let cb = local.callbacks.get_mut(name).and_then(VecDeque::pop_front);
+            let cb = local.callbacks.get_mut(name).and_then(VecDeque::pop_front).map(|(_, f)| f);
             if local.callbacks.get(name).is_some_and(VecDeque::is_empty) {
                 local.callbacks.remove(name);
             }
@@ -282,8 +391,8 @@ mod imp {
         let key = (name, normalize_path(path));
         let cb = {
             let mut reg = path_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let cb = reg.entries.get_mut(&key).and_then(|e| e.callbacks.pop_front());
-            if reg.entries.get(&key).is_some_and(|e| e.fail_once == 0 && e.fail_while == 0 && e.callbacks.is_empty()) {
+            let cb = reg.entries.get_mut(&key).and_then(|e| e.callbacks.pop_front()).map(|(_, f)| f);
+            if reg.entries.get(&key).is_some_and(PathEntry::is_empty) {
                 reg.entries.remove(&key);
             }
             cb
@@ -301,12 +410,17 @@ mod imp {
         let key = (name, normalize_path(path));
         path_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner).entries.contains_key(&key)
     }
+
+    #[cfg(test)]
+    pub(super) fn normalized_path_for_test(path: &Path) -> PathBuf {
+        normalize_path(path)
+    }
 }
 
 #[cfg(feature = "failpoints")]
 pub use imp::{
-    FailWhileGuard, disarm_at, disarm_here, fail_once_at, fail_once_here, fail_while_at, fails_at, fails_here,
-    run_once_at, run_once_here, runs_at, runs_here,
+    FailOnceGuard, FailWhileGuard, disarm_at, disarm_here, fail_once_at, fail_once_here, fail_while_at, fails_at,
+    fails_here, run_once_at, run_once_here, runs_at, runs_here,
 };
 
 #[cfg(all(test, feature = "failpoints"))]
@@ -321,15 +435,23 @@ mod tests {
 
     #[test]
     fn thread_scoped_failpoint_fires_only_on_arming_thread_and_once() {
-        fail_once_here(points::LMDB_TXN_COMMIT);
-        fail_once_here(points::LMDB_TXN_COMMIT);
+        let _g1 = fail_once_here(points::LMDB_TXN_COMMIT);
+        let _g2 = fail_once_here(points::LMDB_TXN_COMMIT);
         assert!(!std::thread::spawn(|| fails_here(points::LMDB_TXN_COMMIT)).join().unwrap());
         assert!(fails_here(points::LMDB_TXN_COMMIT));
         assert!(fails_at(points::LMDB_TXN_COMMIT, Path::new("/unarmed-path")));
         assert!(!fails_here(points::LMDB_TXN_COMMIT));
 
-        fail_once_here(points::LMDB_TXN_COMMIT);
+        let _g3 = fail_once_here(points::LMDB_TXN_COMMIT);
         disarm_here(points::LMDB_TXN_COMMIT);
+        assert!(!fails_here(points::LMDB_TXN_COMMIT));
+
+        // Dropping an unconsumed guard disarms only that registration (panic-safe cleanup),
+        // leaving sibling registrations intact (also catches duplicate registration IDs).
+        let g4 = fail_once_here(points::LMDB_TXN_COMMIT);
+        let _g5 = fail_once_here(points::LMDB_TXN_COMMIT);
+        drop(g4);
+        assert!(fails_here(points::LMDB_TXN_COMMIT));
         assert!(!fails_here(points::LMDB_TXN_COMMIT));
     }
 
@@ -338,21 +460,37 @@ mod tests {
         let p1 = Path::new("/elmdb-fp-one");
         let p2 = Path::new("/elmdb-fp-two");
 
-        fail_once_at(points::SIDECAR_WRITE, p1);
-        fail_once_at(points::SIDECAR_WRITE, p1);
+        let _g1 = fail_once_at(points::SIDECAR_WRITE, p1);
+        let _g2 = fail_once_at(points::SIDECAR_WRITE, p1);
         assert!(!fails_at(points::SIDECAR_WRITE, p2));
         assert!(std::thread::spawn(|| fails_at(points::SIDECAR_WRITE, Path::new("/elmdb-fp-one"))).join().unwrap());
         assert!(fails_at(points::SIDECAR_WRITE, p1));
         assert!(!fails_at(points::SIDECAR_WRITE, p1));
         assert!(!imp::has_path_entry(points::SIDECAR_WRITE, p1), "exhausted fail_once entry must be pruned");
 
-        fail_once_at(points::SIDECAR_FSYNC, p1);
-        fail_once_at(points::SIDECAR_FSYNC, p2);
+        let _g3 = fail_once_at(points::SIDECAR_FSYNC, p1);
+        let _g4 = fail_once_at(points::SIDECAR_FSYNC, p2);
         disarm_at(points::SIDECAR_FSYNC, p1);
         assert!(!fails_at(points::SIDECAR_FSYNC, p1));
         assert!(!imp::has_path_entry(points::SIDECAR_FSYNC, p1));
         assert!(fails_at(points::SIDECAR_FSYNC, p2));
         assert!(!imp::has_path_entry(points::SIDECAR_FSYNC, p2));
+
+        // Dropping an unconsumed path guard removes only its own registration and prunes when empty.
+        let dropped = fail_once_at(points::SIDECAR_FSYNC, p1);
+        let kept = fail_once_at(points::SIDECAR_FSYNC, p1);
+        assert!(imp::has_path_entry(points::SIDECAR_FSYNC, p1));
+        drop(dropped);
+        assert!(imp::has_path_entry(points::SIDECAR_FSYNC, p1));
+        drop(kept);
+        assert!(!imp::has_path_entry(points::SIDECAR_FSYNC, p1));
+        assert!(!fails_at(points::SIDECAR_FSYNC, p1));
+        // Dropping first of two leaves the second live and consumable.
+        let d1 = fail_once_at(points::SIDECAR_FSYNC, p1);
+        let _d2 = fail_once_at(points::SIDECAR_FSYNC, p1);
+        drop(d1);
+        assert!(fails_at(points::SIDECAR_FSYNC, p1));
+        assert!(!fails_at(points::SIDECAR_FSYNC, p1));
 
         let g1 = fail_while_at(points::LMDB_ENV_SYNC, p1);
         let g2 = fail_while_at(points::LMDB_ENV_SYNC, p1);
@@ -366,12 +504,18 @@ mod tests {
         assert!(!fails_at(points::LMDB_ENV_SYNC, p1));
         assert!(!imp::has_path_entry(points::LMDB_ENV_SYNC, p1), "dropped FailWhileGuard must prune empty entry");
 
-        // Arming a non-existent child path before directory creation must still match after creation.
+        // Arming a non-existent child path (including relative and `..` components) must normalize
+        // identically before and after creation.
         let base = std::env::temp_dir().join(format!("elmdb-fp-norm-{}", std::process::id()));
         let child = base.join("pending-db-dir");
+        let dotdot = base.join("nonexistent-sib").join("..").join(".").join("pending-db-dir");
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
-        fail_once_at(points::LMDB_ENV_SET_MAPSIZE, &child);
+        assert_eq!(imp::normalized_path_for_test(&dotdot), imp::normalized_path_for_test(&child));
+        let rel_norm = imp::normalized_path_for_test(Path::new("./elmdb-pending-rel-dir"));
+        assert!(rel_norm.is_absolute(), "relative nonexistent path must resolve against cwd: {rel_norm:?}");
+        assert_eq!(rel_norm, imp::normalized_path_for_test(Path::new("elmdb-pending-rel-dir")));
+        let _g_norm = fail_once_at(points::LMDB_ENV_SET_MAPSIZE, &dotdot);
         std::fs::create_dir_all(&child).unwrap();
         assert!(fails_at(points::LMDB_ENV_SET_MAPSIZE, &child));
         assert!(!imp::has_path_entry(points::LMDB_ENV_SET_MAPSIZE, &child));
@@ -383,8 +527,8 @@ mod tests {
         let local_count = Rc::new(Cell::new(0usize));
         let c1 = Rc::clone(&local_count);
         let c2 = Rc::clone(&local_count);
-        run_once_here(points::CLOSE_INNER_BEFORE_DRAIN, move || c1.set(c1.get() + 1));
-        run_once_here(points::CLOSE_INNER_BEFORE_DRAIN, move || c2.set(c2.get() + 1));
+        let _r1 = run_once_here(points::CLOSE_INNER_BEFORE_DRAIN, move || c1.set(c1.get() + 1));
+        let _r2 = run_once_here(points::CLOSE_INNER_BEFORE_DRAIN, move || c2.set(c2.get() + 1));
         assert!(!std::thread::spawn(|| runs_here(points::CLOSE_INNER_BEFORE_DRAIN)).join().unwrap());
         assert_eq!(local_count.get(), 0);
         assert!(runs_here(points::CLOSE_INNER_BEFORE_DRAIN));
@@ -392,21 +536,31 @@ mod tests {
         assert!(!runs_here(points::CLOSE_INNER_BEFORE_DRAIN));
         assert_eq!(local_count.get(), 2);
 
+        // Dropping an unconsumed callback guard removes only that registration without firing it.
+        let c_drop = Rc::clone(&local_count);
+        let c_keep = Rc::clone(&local_count);
+        let r_drop = run_once_here(points::CLOSE_INNER_BEFORE_DRAIN, move || c_drop.set(c_drop.get() + 10));
+        let _r_keep = run_once_here(points::CLOSE_INNER_BEFORE_DRAIN, move || c_keep.set(c_keep.get() + 1));
+        drop(r_drop);
+        assert!(runs_here(points::CLOSE_INNER_BEFORE_DRAIN));
+        assert!(!runs_here(points::CLOSE_INNER_BEFORE_DRAIN));
+        assert_eq!(local_count.get(), 3);
+
         let path = Path::new("/elmdb-run-mixed");
         let path_count = Arc::new(AtomicUsize::new(0));
         let pc1 = Arc::clone(&path_count);
         let pc2 = Arc::clone(&path_count);
-        run_once_at(points::FS_PUBLISH_RENAME, path, move || {
+        let _pr1 = run_once_at(points::FS_PUBLISH_RENAME, path, move || {
             pc1.fetch_add(1, Ordering::SeqCst);
         });
         // `fails_at` on a callback-only entry (`fail_once == 0 && fail_while == 0`) must return false!
         assert!(!fails_at(points::FS_PUBLISH_RENAME, path));
 
         // Mix a second callback + `fail_once_at` + `fail_while_at` on the same `(name, path)`.
-        run_once_at(points::FS_PUBLISH_RENAME, path, move || {
+        let _pr2 = run_once_at(points::FS_PUBLISH_RENAME, path, move || {
             pc2.fetch_add(1, Ordering::SeqCst);
         });
-        fail_once_at(points::FS_PUBLISH_RENAME, path);
+        let _pf1 = fail_once_at(points::FS_PUBLISH_RENAME, path);
         let guard = fail_while_at(points::FS_PUBLISH_RENAME, path);
 
         assert!(!runs_at(points::FS_PUBLISH_RENAME, Path::new("/elmdb-run-other")));
@@ -432,7 +586,7 @@ mod tests {
         // Dropping `guard` while a callback is still armed must keep the entry until the callback runs.
         let g3 = fail_while_at(points::FS_PUBLISH_RENAME, path);
         let pc3 = Arc::clone(&path_count);
-        run_once_at(points::FS_PUBLISH_RENAME, path, move || {
+        let _pr3 = run_once_at(points::FS_PUBLISH_RENAME, path, move || {
             pc3.fetch_add(1, Ordering::SeqCst);
         });
         drop(g3);
@@ -445,7 +599,7 @@ mod tests {
         // alive for the live `FailWhileGuard` (kills `&& -> ||` on `runs_at` cleanup).
         let g4 = fail_while_at(points::FS_PUBLISH_RENAME, path);
         let pc4 = Arc::clone(&path_count);
-        run_once_at(points::FS_PUBLISH_RENAME, path, move || {
+        let _pr4 = run_once_at(points::FS_PUBLISH_RENAME, path, move || {
             pc4.fetch_add(1, Ordering::SeqCst);
         });
         assert!(runs_at(points::FS_PUBLISH_RENAME, path));
@@ -453,6 +607,36 @@ mod tests {
         assert!(imp::has_path_entry(points::FS_PUBLISH_RENAME, path));
         assert!(fails_at(points::FS_PUBLISH_RENAME, path));
         drop(g4);
+        assert!(!imp::has_path_entry(points::FS_PUBLISH_RENAME, path));
+
+        // Dropping an unconsumed path callback guard removes only that registration and prunes when empty.
+        let pc5 = Arc::clone(&path_count);
+        let pc6 = Arc::clone(&path_count);
+        let pr5 = run_once_at(points::FS_PUBLISH_RENAME, path, move || {
+            pc5.fetch_add(10, Ordering::SeqCst);
+        });
+        let pr6 = run_once_at(points::FS_PUBLISH_RENAME, path, move || {
+            pc6.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(imp::has_path_entry(points::FS_PUBLISH_RENAME, path));
+        drop(pr5);
+        assert!(imp::has_path_entry(points::FS_PUBLISH_RENAME, path));
+        drop(pr6);
+        assert!(!imp::has_path_entry(points::FS_PUBLISH_RENAME, path));
+        assert!(!runs_at(points::FS_PUBLISH_RENAME, path));
+        assert_eq!(path_count.load(Ordering::SeqCst), 4);
+        // Dropping first of two path callbacks leaves the second armed and runnable.
+        let pc7 = Arc::clone(&path_count);
+        let pc8 = Arc::clone(&path_count);
+        let pr7 = run_once_at(points::FS_PUBLISH_RENAME, path, move || {
+            pc7.fetch_add(10, Ordering::SeqCst);
+        });
+        let _pr8 = run_once_at(points::FS_PUBLISH_RENAME, path, move || {
+            pc8.fetch_add(1, Ordering::SeqCst);
+        });
+        drop(pr7);
+        assert!(runs_at(points::FS_PUBLISH_RENAME, path));
+        assert_eq!(path_count.load(Ordering::SeqCst), 5);
         assert!(!imp::has_path_entry(points::FS_PUBLISH_RENAME, path));
     }
 }

@@ -9,3 +9,8 @@ slow-timeout = { period = "60s", terminate-after = 4 }
 
 [profile.ci]
 fail-fast = false
+
+[profile.model-mutants]
+# Shuttle 2M-schedule re-test passes can legitimately run for several minutes; let cargo-mutants'
+# `--timeout-multiplier 3` bound mutants relative to baseline instead of nextest's 240s hard kill.
+slow-timeout = { period = "120s", terminate-after = 15 }

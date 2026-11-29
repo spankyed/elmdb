@@ -61,7 +61,51 @@ fn stress_schema(with_priority: bool) -> Schema {
     .unwrap()
 }
 
-fn spawn_helper(helper: &str, dir: &Path, extra_env: &[(&str, &str)]) -> std::process::Child {
+/// RAII wrapper around `std::process::Child` that kills and reaps the child if dropped without
+/// being explicitly waited (e.g., on panic or assertion failure).
+struct ChildGuard(Option<std::process::Child>);
+
+impl ChildGuard {
+    fn child_mut(&mut self) -> &mut std::process::Child {
+        self.0.as_mut().expect("child already taken")
+    }
+
+    fn kill_and_wait(mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn take(mut self) -> std::process::Child {
+        self.0.take().expect("child already taken")
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Deterministic incompressible ASCII payload so Zstd compression cannot collapse it below a
+/// single LMDB page and map growth past 2 MiB is guaranteed on every OS and page size.
+fn incompressible_ascii(seed: u64, len: usize) -> String {
+    let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut out = String::with_capacity(len);
+    for _ in 0..len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.push(char::from(b'!' + ((state & 0xFF) as u8 % 90)));
+    }
+    out
+}
+
+fn spawn_helper(helper: &str, dir: &Path, extra_env: &[(&str, &str)]) -> ChildGuard {
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args(["--ignored", "--exact", helper, "--nocapture"])
         .env("ELMDB_MP_DIR", dir)
@@ -70,11 +114,11 @@ fn spawn_helper(helper: &str, dir: &Path, extra_env: &[(&str, &str)]) -> std::pr
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    cmd.spawn().expect("spawn child helper")
+    ChildGuard(Some(cmd.spawn().expect("spawn child helper")))
 }
 
-fn wait_child_ok(child: std::process::Child, label: &str) {
-    let out = child.wait_with_output().expect("wait child");
+fn wait_child_ok(child: ChildGuard, label: &str) {
+    let out = child.take().wait_with_output().expect("wait child");
     assert!(
         out.status.success(),
         "{label} failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
@@ -209,14 +253,15 @@ fn child_map_resize_writer() {
     )
     .unwrap();
 
-    let blob = "B".repeat(32 * 1024);
+    let worker_seed: u64 = worker.bytes().fold(1u64, |acc, b| acc.wrapping_mul(31).wrapping_add(u64::from(b)));
     for i in 0..32usize {
+        let blob = incompressible_ascii(worker_seed.wrapping_mul(1000).wrapping_add(i as u64), 32 * 1024);
         db.execute_batch(&[WireOp::Create {
             type_name: "Note".into(),
             external_id: Some(format!("grow-{worker}-{i:03}")),
             fields: vec![
                 ("status".into(), CanonicalValue::String("grown".into())),
-                ("body".into(), CanonicalValue::String(blob.clone())),
+                ("body".into(), CanonicalValue::String(blob)),
             ],
         }])
         .unwrap();
@@ -313,15 +358,15 @@ fn concurrent_map_resized_adoption_across_readers_and_writers() {
     let w2 = spawn_helper("child_map_resize_writer", dir.path(), &[("ELMDB_MP_WORKER", "2")]);
 
     // Parent also reads & writes concurrently while the map grows from 256 KiB -> 4+ MiB.
-    let blob = "P".repeat(32 * 1024);
     for i in 0..24usize {
         assert!(db.get_row("seed-0").unwrap().is_some());
+        let blob = incompressible_ascii(0xCAFE_0000 + i as u64, 32 * 1024);
         db.execute_batch(&[WireOp::Create {
             type_name: "Note".into(),
             external_id: Some(format!("grow-0-{i:03}")),
             fields: vec![
                 ("status".into(), CanonicalValue::String("grown".into())),
-                ("body".into(), CanonicalValue::String(blob.clone())),
+                ("body".into(), CanonicalValue::String(blob)),
             ],
         }])
         .unwrap();
@@ -423,7 +468,7 @@ fn process_claim_collision_and_killed_writer_lock_recovery() {
     //    the OS lock and allow immediate commits & stale-slot reclamation on all platforms.
     {
         let mut doomed = spawn_helper("child_killed_holding_reader_and_flock", dir.path(), &[]);
-        let mut stdout = BufReader::new(doomed.stdout.take().unwrap());
+        let mut stdout = BufReader::new(doomed.child_mut().stdout.take().unwrap());
         let mut saw_marker = false;
         let mut line = String::new();
         while stdout.read_line(&mut line).unwrap() > 0 {
@@ -434,8 +479,7 @@ fn process_claim_collision_and_killed_writer_lock_recovery() {
             line.clear();
         }
         assert!(saw_marker, "child never printed holding-locks");
-        doomed.kill().unwrap();
-        let _ = doomed.wait();
+        doomed.kill_and_wait();
 
         db.execute_batch(&[WireOp::Create {
             type_name: "Note".into(),
@@ -453,7 +497,7 @@ fn process_claim_collision_and_killed_writer_lock_recovery() {
     #[cfg(not(target_os = "macos"))]
     {
         let mut doomed = spawn_helper("child_killed_mid_write", dir.path(), &[]);
-        let mut stdout = BufReader::new(doomed.stdout.take().unwrap());
+        let mut stdout = BufReader::new(doomed.child_mut().stdout.take().unwrap());
         let mut saw_marker = false;
         let mut line = String::new();
         while stdout.read_line(&mut line).unwrap() > 0 {
@@ -465,8 +509,7 @@ fn process_claim_collision_and_killed_writer_lock_recovery() {
         }
         assert!(saw_marker, "child never printed holding-write-lock");
 
-        doomed.kill().unwrap();
-        let _ = doomed.wait();
+        doomed.kill_and_wait();
 
         assert!(db.get_row("uncommitted-killed").unwrap().is_none(), "killed txn must never commit");
         db.execute_batch(&[WireOp::Create {

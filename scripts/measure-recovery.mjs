@@ -27,11 +27,24 @@ const manifestPath = join(root, 'workload.json');
 
 function diskBytes(dir) {
   let total = 0;
-  if (!fs.existsSync(dir)) return 0;
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return 0;
+    throw err;
+  }
+  for (const entry of entries) {
     const p = join(dir, entry.name);
-    if (entry.isDirectory()) total += diskBytes(p);
-    else if (entry.isFile()) total += fs.statSync(p).size;
+    if (entry.isDirectory()) {
+      total += diskBytes(p);
+    } else if (entry.isFile()) {
+      try {
+        total += fs.statSync(p).size;
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') throw err;
+      }
+    }
   }
   return total;
 }
@@ -47,6 +60,7 @@ if (observeDisk) {
     peakLogicalDiskBytes = Math.max(peakLogicalDiskBytes, diskBytes(root));
   }, 100);
   let childExitedOk = false;
+  let exitCode = 0;
   try {
     const childArgs = [process.argv[1], mode, root, ...rest.filter((a) => a !== '--observe-disk')];
     const child = spawn(process.execPath, childArgs, { env: { ...process.env, TMPDIR: scratch } });
@@ -58,23 +72,24 @@ if (observeDisk) {
     clearInterval(timer);
     if (code !== 0) {
       process.stderr.write(errOut || output);
-      process.exit(code ?? 1);
+      exitCode = code ?? 1;
+    } else {
+      const report = JSON.parse(output);
+      if (fs.readdirSync(scratch).length) throw new Error(`Scratch cleanup incomplete: ${scratch}`);
+      childExitedOk = true;
+      console.log(JSON.stringify({
+        ...report,
+        peakScratchBytes,
+        peakLogicalDiskBytes,
+        diskSampling: '100 ms metadata observer; sampled peaks are lower bounds',
+      }));
     }
-    const report = JSON.parse(output);
-    if (fs.readdirSync(scratch).length) throw new Error(`Scratch cleanup incomplete: ${scratch}`);
-    childExitedOk = true;
-    console.log(JSON.stringify({
-      ...report,
-      peakScratchBytes,
-      peakLogicalDiskBytes,
-      diskSampling: '100 ms metadata observer; sampled peaks are lower bounds',
-    }));
   } finally {
     clearInterval(timer);
     if (childExitedOk) fs.rmdirSync(scratch);
     else fs.rmSync(scratch, { recursive: true, force: true });
   }
-  process.exit(0);
+  process.exit(exitCode);
 }
 
 let workload;

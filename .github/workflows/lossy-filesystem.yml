@@ -17,6 +17,7 @@ on:
       - crates/elmdb/tests/power_loss.rs
       - crates/elmdb-storage/src/durability.rs
       - crates/elmdb-storage/src/failpoints.rs
+      - crates/elmdb-storage/src/vfs.rs
       - crates/elmdb-lmdb/src/**
       - crates/elmdb/src/db.rs
 
@@ -105,9 +106,10 @@ jobs:
           cat > "$RUNNER_TEMP/arm-seq.sh" <<EOF
           file="$root\${1#$mnt}"
           cmd="lazyfs::torn-seq::op=write::file=\$file::persist=\$2::occurrence=1"
+          before=\$(wc -l < "$RUNNER_TEMP/lazyfs.log" 2>/dev/null || echo 0)
           echo "\$cmd" > "$fifo"
           for _ in \$(seq 1 50); do
-            grep -Fq "configured successfully '\$cmd'" "$RUNNER_TEMP/lazyfs.log" && exit 0
+            tail -n +\$((before + 1)) "$RUNNER_TEMP/lazyfs.log" 2>/dev/null | grep -Fq "configured successfully '\$cmd'" && exit 0
             sleep 0.05
           done
           echo "failed to arm torn-seq: \$cmd" >&2

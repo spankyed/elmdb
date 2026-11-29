@@ -8,11 +8,14 @@
 /// costs what the heap's shape makes it, and that shape follows the CPU and the binary. Here an allocation
 /// costs the same whatever came before it, so a count moves when the work does; a new allocation still
 /// costs its instructions, and `scripts/diagnostics-overhead.py` counts them apart. It frees nothing, so
-/// `realloc` always copies. C libraries' own `malloc` stays glibc's. Valgrind runs on Linux alone.
-#[cfg(target_os = "linux")]
+/// `realloc` always copies. C libraries' own `malloc` stays glibc's. Valgrind runs on Linux x86_64/aarch64.
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod bump {
     use std::alloc::{GlobalAlloc, Layout};
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::sync::atomic::{
+        AtomicU8, AtomicUsize,
+        Ordering::{Acquire, Relaxed, Release},
+    };
 
     /// The range reserved, of which only what is written takes memory: past every case's total, setup
     /// included, and within what Valgrind will map.
@@ -20,53 +23,83 @@ mod bump {
     /// What `malloc` promises, so that a copy or a comparison takes the path it would there.
     const MIN_ALIGN: usize = 16;
 
+    const UNINIT: u8 = 0;
+    const INITIALIZING: u8 = 1;
+    const READY: u8 = 2;
+
     pub struct Bump;
 
+    static INIT_STATE: AtomicU8 = AtomicU8::new(UNINIT);
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     static END: AtomicUsize = AtomicUsize::new(0);
 
     unsafe extern "C" {
         fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+        fn write(fd: i32, buf: *const u8, count: usize) -> isize;
     }
 
-    /// Reserves the range. The first allocation is the runtime's, before any other thread.
+    /// Reserves the range exactly once with Acquire/Release publication and zero allocator reentrancy.
     #[cold]
     fn reserve() {
-        const PROT_READ_WRITE: i32 = 1 | 2;
-        const MAP_PRIVATE_ANONYMOUS_NORESERVE: i32 = 0x02 | 0x20 | 0x4000;
-        // SAFETY: a new anonymous mapping at an address the kernel chooses touches nothing existing.
-        let base =
-            unsafe { mmap(std::ptr::null_mut(), RESERVED, PROT_READ_WRITE, MAP_PRIVATE_ANONYMOUS_NORESERVE, -1, 0) };
-        if base as isize == -1 {
-            eprintln!("reserving the benchmark's allocations failed");
-            std::process::abort();
+        if INIT_STATE.compare_exchange(UNINIT, INITIALIZING, Acquire, Acquire).is_ok() {
+            const PROT_READ_WRITE: i32 = 1 | 2;
+            // Linux x86_64/aarch64 ABI constants: MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE.
+            const MAP_PRIVATE_ANONYMOUS_NORESERVE: i32 = 0x02 | 0x20 | 0x4000;
+            // SAFETY: a new anonymous mapping at an address the kernel chooses touches nothing existing.
+            let base = unsafe {
+                mmap(std::ptr::null_mut(), RESERVED, PROT_READ_WRITE, MAP_PRIVATE_ANONYMOUS_NORESERVE, -1, 0)
+            };
+            if base as isize == -1 || base.is_null() {
+                let msg = b"reserving the benchmark's allocations failed\n";
+                // SAFETY: raw stderr syscall avoids allocator reentrancy inside GlobalAlloc.
+                let _ = unsafe { write(2, msg.as_ptr(), msg.len()) };
+                std::process::abort();
+            }
+            let base_addr = base as usize;
+            let Some(end_addr) = base_addr.checked_add(RESERVED) else {
+                std::process::abort();
+            };
+            NEXT.store(base_addr, Relaxed);
+            END.store(end_addr, Relaxed);
+            INIT_STATE.store(READY, Release);
+        } else {
+            while INIT_STATE.load(Acquire) != READY {
+                std::hint::spin_loop();
+            }
         }
-        NEXT.store(base as usize, Relaxed);
-        END.store(base as usize + RESERVED, Relaxed);
     }
 
     /// Named so that a Callgrind file can count the allocations, and never inlined so that it stays
     /// there to count.
     #[inline(never)]
     fn bump_allocation(layout: Layout) -> *mut u8 {
-        if END.load(Relaxed) == 0 {
+        if INIT_STATE.load(Acquire) != READY {
             reserve();
         }
         let align = layout.align().max(MIN_ALIGN);
-        let Some(bump) = layout.size().checked_add(align - 1) else {
-            std::process::abort();
-        };
-        let at = NEXT.fetch_add(bump, Relaxed);
-        let start = (at + align - 1) & !(align - 1);
-        match start.checked_add(layout.size()) {
-            Some(end) if end <= END.load(Relaxed) => start as *mut u8,
-            _ => std::process::abort(),
+        let mask = align - 1;
+        let end_limit = END.load(Relaxed);
+        let mut cur = NEXT.load(Relaxed);
+        loop {
+            let Some(start) = cur.checked_add(mask).map(|v| v & !mask) else {
+                std::process::abort();
+            };
+            let Some(end) = start.checked_add(layout.size()) else {
+                std::process::abort();
+            };
+            if end > end_limit {
+                std::process::abort();
+            }
+            match NEXT.compare_exchange_weak(cur, end, Relaxed, Relaxed) {
+                Ok(_) => return start as *mut u8,
+                Err(actual) => cur = actual,
+            }
         }
     }
 
-    // SAFETY: `bump_allocation` hands out ranges the `fetch_add` keeps apart, inside a mapping nothing
-    // ever unmaps, each aligned as asked; it aborts rather than go past the mapping, and `dealloc`
-    // leaves every range alone.
+    // SAFETY: `reserve()` publishes `NEXT` and `END` with Release/Acquire before any thread allocates;
+    // `bump_allocation` hands out non-overlapping, checked, aligned ranges via CAS strictly within the
+    // never-unmapped region and aborts on overflow or exhaustion; `dealloc` leaves every range intact.
     unsafe impl GlobalAlloc for Bump {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             bump_allocation(layout)
@@ -76,7 +109,7 @@ mod bump {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[global_allocator]
 static ALLOCATOR: bump::Bump = bump::Bump;
 

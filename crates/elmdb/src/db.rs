@@ -1317,11 +1317,18 @@ impl Database {
         let eng = self.enter_op()?;
         self.require_writable()?;
         self.forbid_inside_txn("rebuild")?;
-        let op = crate::diagnostics::Op::rebuild(index_name, eng.gate().mode());
+        let op = crate::diagnostics::Op::rebuild(eng.gate().mode());
         let res = op.in_scope(|| {
             let schema = self.fresh_schema(&eng)?;
             let idx_id = match index_name {
-                Some(name) => Some(resolve_unique_index_id(&schema, name)?),
+                Some(name) => {
+                    let id = resolve_unique_index_id(&schema, name)?;
+                    if let Some(def) = schema.index_by_id(id) {
+                        let type_name = schema.type_by_id(def.type_id).map_or("", |t| t.name.as_str());
+                        op.record_rebuild_target(type_name, &def.name);
+                    }
+                    Some(id)
+                }
                 None => None,
             };
             let (_, mr) = self.registry.rebuild_with_receipt(&eng, idx_id)?;

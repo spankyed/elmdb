@@ -1,6 +1,6 @@
 // Sustains continuous writes while declarative live watches drain through `WatchPump`, measuring
 // commit throughput, event-loop delay, watch convergence, and delivery latency:
-// `npm run bench:watch -w @elmdb/ears [--seconds N] [--tasks N] [--no-views]`.
+// `npm run bench:watch -w @elmdb/ears -- [--seconds N] [--tasks N] [--no-views]`.
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -41,16 +41,21 @@ const schema: Schema = {
 };
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ears-watch-stress-'));
-const database = openDatabase({
-  path: path.join(dir, 'ears-db'),
-  schema,
-  durability: 'grouped',
-  buildPolicy: 'eager',
-  mapSizeBytes: 256 * 1024 * 1024,
-});
-const engine = createEarsEngine({ database });
+let database: ReturnType<typeof openDatabase> | undefined;
+let handles: Array<{ stop(): void }> = [];
+const delay = monitorEventLoopDelay({ resolution: 1 });
 
 try {
+  if (TASKS < 1) throw new Error(`--tasks must be >= 1, got ${TASKS}`);
+  database = openDatabase({
+    path: path.join(dir, 'ears-db'),
+    schema,
+    durability: 'grouped',
+    buildPolicy: 'eager',
+    mapSizeBytes: 256 * 1024 * 1024,
+  });
+  const engine = createEarsEngine({ database });
+
   const ids = Array.from({ length: TASKS }, (_, i) => `Task-${String(i).padStart(5, '0')}`);
   for (let start = 0; start < TASKS; start += 1_000) {
     engine.batch((b) => {
@@ -60,6 +65,7 @@ try {
     });
   }
   const hot = ids.filter((_, i) => i % 3 === 0).slice(0, HOT);
+  if (hot.length === 0) throw new Error('expected at least one hot task');
 
   const views = {
     row: {
@@ -85,28 +91,31 @@ try {
   }])) as Record<Name, { deliveries: number; last: unknown }>;
 
   let measuring = false;
-  const handles = (NO_VIEWS ? [] : Object.keys(views) as Name[]).map((name) =>
+  handles = (NO_VIEWS ? [] : Object.keys(views) as Name[]).map((name) =>
     views[name].watch((value) => {
       stats[name].last = value;
       if (measuring) stats[name].deliveries++;
     }));
   engine.watches.flushSync();
 
-  const delay = monitorEventLoopDelay({ resolution: 1 });
   measuring = true;
   delay.enable();
   const cpu = process.cpuUsage();
   const started = performance.now();
   let commits = 0;
-  await new Promise<void>((resolve) => {
+  await new Promise<void>((resolve, reject) => {
     const step = () => {
-      if (performance.now() - started >= SECONDS * 1000) {
-        resolve();
-        return;
+      try {
+        if (performance.now() - started >= SECONDS * 1000) {
+          resolve();
+          return;
+        }
+        engine.patch(hot[commits % hot.length]!, { rank: -commits });
+        commits++;
+        setImmediate(step);
+      } catch (err) {
+        reject(err);
       }
-      engine.patch(hot[commits % HOT]!, { rank: -commits });
-      commits++;
-      setImmediate(step);
     };
     setImmediate(step);
   });
@@ -140,8 +149,12 @@ try {
       { deliveries: stats[name].deliveries, deliveriesPerSecond: Math.round(stats[name].deliveries / seconds) },
     ])),
   }));
-  for (const handle of handles) handle.stop();
 } finally {
-  database.close();
-  fs.rmSync(dir, { recursive: true, force: true });
+  delay.disable();
+  for (const handle of handles) {
+    try { handle.stop(); } catch { /* best-effort cleanup */ }
+  }
+  try { database?.close(); } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }

@@ -53,7 +53,7 @@ fn lmdb_txn_commit_failpoint_aborts_cleanly_and_fails_closed_without_persisting(
             let _ = tx.commit_raw().unwrap();
             dbi
         };
-        failpoints::fail_once_at(points::LMDB_TXN_COMMIT, dir.path());
+        let _fp = failpoints::fail_once_at(points::LMDB_TXN_COMMIT, dir.path());
         {
             let mut tx = store.begin_write(store.lock_map_read()).unwrap();
             tx.put(dbi, b"k2", b"must_not_persist").unwrap();
@@ -81,7 +81,7 @@ fn lmdb_txn_commit_failpoint_aborts_cleanly_and_fails_closed_without_persisting(
         db.set_schema(&simple_schema()).unwrap();
         create_note(&db, "n1", "ok").unwrap();
 
-        failpoints::fail_once_at(points::LMDB_TXN_COMMIT, dir.path());
+        let _fp = failpoints::fail_once_at(points::LMDB_TXN_COMMIT, dir.path());
         let err = create_note(&db, "n2", "must_fail").unwrap_err();
         assert_eq!(err.code, ErrorCode::DurabilityFailed, "got: {err:?}");
         assert_eq!(db.get_row("n1").unwrap_err().code, ErrorCode::Poisoned);
@@ -104,7 +104,7 @@ fn lmdb_env_sync_failpoint_permanently_poisons_gate() {
     db.set_schema(&simple_schema()).unwrap();
     create_note(&db, "n1", "hello").unwrap();
 
-    failpoints::fail_once_at(points::LMDB_ENV_SYNC, dir.path());
+    let _fp = failpoints::fail_once_at(points::LMDB_ENV_SYNC, dir.path());
     let err = db.flush().unwrap_err();
     assert_eq!(err.code, ErrorCode::DurabilityFailed, "got: {err:?}");
 
@@ -125,7 +125,7 @@ fn lmdb_env_set_mapsize_failpoint_fails_closed_as_corrupted() {
     .unwrap();
     db.set_schema(&simple_schema()).unwrap();
 
-    failpoints::fail_once_at(points::LMDB_ENV_SET_MAPSIZE, dir.path());
+    let _fp = failpoints::fail_once_at(points::LMDB_ENV_SET_MAPSIZE, dir.path());
     // Write strictly more than the 256 KiB map of INCOMPRESSIBLE data (so Zstd row compression
     // cannot shrink it) so MapFull -> grow_map -> mdb_env_set_mapsize fires on all page sizes!
     let mut state = 0x9e37_79b9_u32;
@@ -149,7 +149,7 @@ fn sidecar_write_fsync_and_rename_failpoints_poison_and_clean_temp_files() {
     // 1. Initial sidecar creation during bootstrap: SIDECAR_RENAME fails -> temp file removed, synced.v2 unpublished.
     {
         let dir = tempfile::tempdir().unwrap();
-        failpoints::fail_once_at(points::SIDECAR_RENAME, dir.path());
+        let _fp = failpoints::fail_once_at(points::SIDECAR_RENAME, dir.path());
         let err =
             Database::open(dir.path(), OpenOptions { durability: DurabilityMode::Strict, ..OpenOptions::default() })
                 .err()
@@ -167,7 +167,7 @@ fn sidecar_write_fsync_and_rename_failpoints_poison_and_clean_temp_files() {
     // 2. Initial sidecar creation during bootstrap: SIDECAR_FSYNC fails -> temp file removed, synced.v2 unpublished.
     {
         let dir = tempfile::tempdir().unwrap();
-        failpoints::fail_once_at(points::SIDECAR_FSYNC, dir.path());
+        let _fp = failpoints::fail_once_at(points::SIDECAR_FSYNC, dir.path());
         let err =
             Database::open(dir.path(), OpenOptions { durability: DurabilityMode::Strict, ..OpenOptions::default() })
                 .err()
@@ -191,7 +191,7 @@ fn sidecar_write_fsync_and_rename_failpoints_poison_and_clean_temp_files() {
         db.set_schema(&simple_schema()).unwrap();
         create_note(&db, "n1", "persisted").unwrap();
 
-        failpoints::fail_once_at(fp, dir.path());
+        let _fp = failpoints::fail_once_at(fp, dir.path());
         let err = create_note(&db, "n2", "fails_sidecar").unwrap_err();
         assert_eq!(err.code, ErrorCode::DurabilityFailed, "fp={fp}, got={err:?}");
         assert_eq!(db.get_row("n1").unwrap_err().code, ErrorCode::Poisoned);
@@ -213,19 +213,27 @@ fn fs_publish_failpoint_aborts_dump_and_backup_without_publishing_partial_target
     db.set_schema(&simple_schema()).unwrap();
     create_note(&db, "n1", "hello").unwrap();
 
-    // 1. Streaming dump file publication failure leaves no target file behind.
+    // 1. Streaming dump file publication failure leaves no target file or staging artifact behind.
     let dump_path = out_dir.path().join("snapshot.elmdb");
-    failpoints::fail_once_at(points::FS_PUBLISH_RENAME, out_dir.path());
+    let _fp1 = failpoints::fail_once_at(points::FS_PUBLISH_RENAME, out_dir.path());
     let err = elmdb::dump::dump(&db, &dump_path).unwrap_err();
     assert_eq!(err.code, ErrorCode::Io);
     assert!(!dump_path.exists(), "failed dump publish must not leave target file");
+    assert!(
+        std::fs::read_dir(out_dir.path()).unwrap().next().is_none(),
+        "failed dump publish must remove staging artifacts"
+    );
 
-    // 2. Backup directory publication failure leaves no target directory behind.
+    // 2. Backup directory publication failure leaves no target directory or staging artifact behind.
     let bak_path = out_dir.path().join("backup-dir");
-    failpoints::fail_once_at(points::FS_PUBLISH_RENAME, out_dir.path());
+    let _fp2 = failpoints::fail_once_at(points::FS_PUBLISH_RENAME, out_dir.path());
     let err = db.backup_into(&bak_path, BackupInto::New).unwrap_err();
     assert_eq!(err.code, ErrorCode::Io);
     assert!(!bak_path.exists(), "failed backup publish must not leave target directory");
+    assert!(
+        std::fs::read_dir(out_dir.path()).unwrap().next().is_none(),
+        "failed backup publish must remove staging artifacts"
+    );
 
     db.close().unwrap();
 }
@@ -239,7 +247,7 @@ fn close_inner_before_drain_run_point_coordinates_deterministic_close_race() {
     let hit_seam = Arc::new(AtomicBool::new(false));
     let db_check = Arc::clone(&db);
     let hit_flag = Arc::clone(&hit_seam);
-    failpoints::run_once_here(points::CLOSE_INNER_BEFORE_DRAIN, move || {
+    let _rp = failpoints::run_once_here(points::CLOSE_INNER_BEFORE_DRAIN, move || {
         hit_flag.store(true, Ordering::SeqCst);
         // Once `close_inner` has taken `handle`, any new operation MUST immediately see `Closed`!
         let err = db_check.get_row("any").unwrap_err();

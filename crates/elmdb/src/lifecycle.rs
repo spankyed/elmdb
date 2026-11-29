@@ -110,7 +110,7 @@ impl<T> DbLifecycle<T> {
         if self.closed.swap(true, Ordering::SeqCst) {
             let mut st = self.close_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             #[cfg(not(any(loom, shuttle)))]
-            let deadline = timeout.map(|d| std::time::Instant::now() + d);
+            let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
             #[cfg(any(loom, shuttle))]
             let mut remaining_yields: usize = match timeout {
                 None => 0,
@@ -118,55 +118,57 @@ impl<T> DbLifecycle<T> {
                 Some(_) => 2,
             };
             while !st.done {
+                #[cfg(not(any(loom, shuttle)))]
+                match deadline {
+                    Some(dl) => {
+                        let now = std::time::Instant::now();
+                        if now >= dl {
+                            return if !propagate_sync_err {
+                                Ok(())
+                            } else if read_only {
+                                Err(ElmdbError::new(
+                                    ErrorCode::DatabaseLocked,
+                                    "database close timed out waiting for concurrent close",
+                                ))
+                            } else {
+                                Err(ElmdbError::new(
+                                    ErrorCode::DurabilityFailed,
+                                    "database close timed out waiting for concurrent close",
+                                ))
+                            };
+                        }
+                        let (next_st, _) = self
+                            .close_cv
+                            .wait_timeout(st, dl.saturating_duration_since(now))
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        st = next_st;
+                    }
+                    None => {
+                        st = self.close_cv.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                }
+                #[cfg(any(loom, shuttle))]
                 match timeout {
                     Some(_) => {
-                        #[cfg(not(any(loom, shuttle)))]
-                        {
-                            let dl = deadline.expect("deadline when timeout is Some");
-                            let now = std::time::Instant::now();
-                            if now >= dl {
-                                return if !propagate_sync_err {
-                                    Ok(())
-                                } else if read_only {
-                                    Err(ElmdbError::new(
-                                        ErrorCode::DatabaseLocked,
-                                        "database close timed out waiting for concurrent close",
-                                    ))
-                                } else {
-                                    Err(ElmdbError::new(
-                                        ErrorCode::DurabilityFailed,
-                                        "database close timed out waiting for concurrent close",
-                                    ))
-                                };
-                            }
-                            let (next_st, _) = self
-                                .close_cv
-                                .wait_timeout(st, dl.saturating_duration_since(now))
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            st = next_st;
+                        if remaining_yields == 0 {
+                            return if !propagate_sync_err {
+                                Ok(())
+                            } else if read_only {
+                                Err(ElmdbError::new(
+                                    ErrorCode::DatabaseLocked,
+                                    "database close timed out waiting for concurrent close",
+                                ))
+                            } else {
+                                Err(ElmdbError::new(
+                                    ErrorCode::DurabilityFailed,
+                                    "database close timed out waiting for concurrent close",
+                                ))
+                            };
                         }
-                        #[cfg(any(loom, shuttle))]
-                        {
-                            if remaining_yields == 0 {
-                                return if !propagate_sync_err {
-                                    Ok(())
-                                } else if read_only {
-                                    Err(ElmdbError::new(
-                                        ErrorCode::DatabaseLocked,
-                                        "database close timed out waiting for concurrent close",
-                                    ))
-                                } else {
-                                    Err(ElmdbError::new(
-                                        ErrorCode::DurabilityFailed,
-                                        "database close timed out waiting for concurrent close",
-                                    ))
-                                };
-                            }
-                            remaining_yields -= 1;
-                            drop(st);
-                            elmdb_storage::locks::model::thread::yield_now();
-                            st = self.close_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        }
+                        remaining_yields -= 1;
+                        drop(st);
+                        elmdb_storage::locks::model::thread::yield_now();
+                        st = self.close_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     }
                     None => {
                         st = self.close_cv.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -211,7 +213,7 @@ impl<T> DbLifecycle<T> {
         } else {
             let mut lock = self.drain_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             #[cfg(not(any(loom, shuttle)))]
-            let deadline = timeout.map(|d| std::time::Instant::now() + d);
+            let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
             #[cfg(any(loom, shuttle))]
             let mut remaining_yields: usize = match timeout {
                 None => 0,
@@ -222,31 +224,33 @@ impl<T> DbLifecycle<T> {
                 if self.active_ops.load(Ordering::SeqCst) == 0 {
                     break true;
                 }
+                #[cfg(not(any(loom, shuttle)))]
+                match deadline {
+                    Some(dl) => {
+                        let now = std::time::Instant::now();
+                        if now >= dl {
+                            break false;
+                        }
+                        let (next_lock, _) = self
+                            .drain_cv
+                            .wait_timeout(lock, dl.saturating_duration_since(now))
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        lock = next_lock;
+                    }
+                    None => {
+                        lock = self.drain_cv.wait(lock).unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                }
+                #[cfg(any(loom, shuttle))]
                 match timeout {
                     Some(_) => {
-                        #[cfg(not(any(loom, shuttle)))]
-                        {
-                            let dl = deadline.expect("deadline when timeout is Some");
-                            let now = std::time::Instant::now();
-                            if now >= dl {
-                                break false;
-                            }
-                            let (next_lock, _) = self
-                                .drain_cv
-                                .wait_timeout(lock, dl.saturating_duration_since(now))
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            lock = next_lock;
+                        if remaining_yields == 0 {
+                            break false;
                         }
-                        #[cfg(any(loom, shuttle))]
-                        {
-                            if remaining_yields == 0 {
-                                break false;
-                            }
-                            remaining_yields -= 1;
-                            drop(lock);
-                            elmdb_storage::locks::model::thread::yield_now();
-                            lock = self.drain_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        }
+                        remaining_yields -= 1;
+                        drop(lock);
+                        elmdb_storage::locks::model::thread::yield_now();
+                        lock = self.drain_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     }
                     None => {
                         lock = self.drain_cv.wait(lock).unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -318,5 +322,17 @@ mod unit_tests {
 
         assert_eq!(drained_val.load(Ordering::SeqCst), 42);
         assert_eq!(lifecycle.enter_op().err().expect("expected Closed error").code, ErrorCode::Closed);
+
+        // `Some(Duration::MAX)` must saturate safely to an unbounded wait without panicking on Instant overflow.
+        let lc_max = DbLifecycle::new(7usize);
+        let g = lc_max.enter_op().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(5));
+                drop(g);
+            });
+            lc_max.close(Some(Duration::MAX), true, false, false, || {}, |_| Ok(())).unwrap();
+        });
+        lc_max.close(Some(Duration::MAX), true, false, false, || {}, |_| Ok(())).unwrap();
     }
 }

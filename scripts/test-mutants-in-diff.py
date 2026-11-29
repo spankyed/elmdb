@@ -398,7 +398,7 @@ class CfgParsingTests(unittest.TestCase):
             "}",
             "fn kept_after() {}",
         ]) + "\n"
-        self.assertEqual(mid.compiled_out_text(source, "linux"), set(range(2, 12)))
+        self.assertEqual(mid.compiled_out_text(source, "linux"), set(range(6, 12)))
         self.assertEqual(mid.compiled_out_text(source, "windows"), set())
 
     def test_multiline_inner_cfg_excludes_whole_file(self):
@@ -422,8 +422,8 @@ class CfgParsingTests(unittest.TestCase):
         ]) + "\n"
         # `not(unix)` is compiled out on linux and kept on windows; `any(windows, test)` is unknown on linux (because
         # `test` is unknown) and True on windows, so neither excludes it.
-        self.assertEqual(mid.compiled_out_text(source, "linux"), {1, 2})
-        self.assertEqual(mid.compiled_out_text(source, "windows"), {5, 6})
+        self.assertEqual(mid.compiled_out_text(source, "linux"), {2})
+        self.assertEqual(mid.compiled_out_text(source, "windows"), {6})
 
     def test_loom_and_shuttle_cfg_blocks_are_excluded_in_plain_builds(self):
         source = "\n".join([
@@ -438,15 +438,15 @@ class CfgParsingTests(unittest.TestCase):
             "#[cfg(any(debug_assertions, loom, shuttle))]",
             "fn debug_or_model() {}",
         ]) + "\n"
-        self.assertEqual(mid.compiled_out_text(source, "linux"), {3, 4, 5, 6, 7, 8})
-        self.assertEqual(mid.compiled_out_text(source, "windows"), {3, 4, 5, 6, 7, 8})
+        self.assertEqual(mid.compiled_out_text(source, "linux"), {4, 6, 8})
+        self.assertEqual(mid.compiled_out_text(source, "windows"), {4, 6, 8})
         # On `--windows-only` (`linux - windows`), loom/shuttle blocks cancel out cleanly.
         self.assertEqual(
             mid.compiled_out_text(source, "linux") - mid.compiled_out_text(source, "windows"),
             set(),
         )
         # Under `shuttle-linux` (used by scripts/mutants-models.py), plain-only and loom-only are excluded.
-        self.assertEqual(mid.compiled_out_text(source, "shuttle-linux"), {1, 2, 5, 6})
+        self.assertEqual(mid.compiled_out_text(source, "shuttle-linux"), {2, 6})
 
     def test_string_literals_and_comments_containing_cfg_are_ignored(self):
         source = "\n".join([
@@ -489,7 +489,7 @@ class CfgParsingTests(unittest.TestCase):
             rel = "src/lib.rs"
             (root / "src").mkdir()
             (root / rel).write_text(source, encoding="utf-8")
-            self.assertEqual(mid.compiled_out(root, rel, "linux"), {1, 2, 3, 4})
+            self.assertEqual(mid.compiled_out(root, rel, "linux"), {2, 3, 4})
             self.assertEqual(mid.compiled_out(root, rel, "windows"), set())
 
     def test_generic_commas_in_cfg_windows_fn_signature_and_struct_field(self):
@@ -510,7 +510,33 @@ class CfgParsingTests(unittest.TestCase):
             "    fn kept_fn(&self) {}",
             "}",
         ]) + "\n"
-        self.assertEqual(mid.compiled_out_text(source, "linux"), {2, 3, 7, 8, 9, 10, 11, 12, 13})
+        self.assertEqual(mid.compiled_out_text(source, "linux"), {3, 8, 9, 10, 11, 12, 13})
+        self.assertEqual(mid.compiled_out_text(source, "windows"), set())
+
+    def test_standalone_cfg_first_stmt_and_lexer_edge_cases(self):
+        source = "\n".join([
+            "fn compiled_fn(a: i32, b: i32) -> i32 {",
+            "    #[cfg(windows)]",
+            "    let cmp = a < b;",
+            "    #[cfg(windows)]",
+            "    const MASK: u32 = 1 << 4;",
+            "    let kept = a + b;",
+            "    kept",
+            "}",
+            "#[cfg(windows)]",
+            "fn with_chars_comments_and_raw() {",
+            "    let close = '}'; /* nested /* } */ } */",
+            '    let raw = r#"',
+            "        }",
+            '    "#;',
+            "    let still_win = 1;",
+            "}",
+            "fn kept_after() {}",
+        ]) + "\n"
+        # Standalone `#[cfg(windows)]` lines (2, 4, 9) are NOT excluded so whole-body mutants on
+        # `compiled_fn` (anchored on line 2) are never silently dropped; `<` and `<<` stop at `;`
+        # without swallowing `let kept`, and `'}'`, `/* } */`, and raw `r#"\n}\n"#` do not close early.
+        self.assertEqual(mid.compiled_out_text(source, "linux"), {3, 5, 10, 11, 12, 13, 14, 15, 16})
         self.assertEqual(mid.compiled_out_text(source, "windows"), set())
 
 

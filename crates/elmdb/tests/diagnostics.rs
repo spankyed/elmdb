@@ -66,10 +66,15 @@ fn engine_never_installs_collector_and_installed_collector_hears_every_operation
     let taken = collector.take();
     assert_eq!(taken.dropped, 0);
     let dir_str = fixture.directory.path().to_string_lossy();
+    let dir_json_escaped = serde_json::to_string(dir_str.as_ref()).unwrap();
+    let dir_json_inner = dir_json_escaped.trim_matches('"');
+    let dir_basename = fixture.directory.path().file_name().unwrap().to_string_lossy();
     for raw in &taken.spans {
         assert!(!raw.contains("secret words"), "span leaked entity field value: {raw}");
         assert!(!raw.contains("Doc-00000000"), "span leaked entity external ID: {raw}");
         assert!(!raw.contains(dir_str.as_ref()), "span leaked database filesystem path: {raw}");
+        assert!(!raw.contains(dir_json_inner), "span leaked JSON-escaped database path: {raw}");
+        assert!(!raw.contains(dir_basename.as_ref()), "span leaked database directory basename: {raw}");
     }
 
     let heard: Vec<Heard> = taken.spans.iter().map(|s| Heard(serde_json::from_str(s).unwrap())).collect();
@@ -93,6 +98,11 @@ fn engine_never_installs_collector_and_installed_collector_hears_every_operation
     assert_eq!(rebuilds.len(), 3);
     assert_eq!((rebuilds[0].field("entity_type"), rebuilds[0].field("index")), ("Doc".into(), "tags".into()));
     assert_eq!(rebuilds[0].field(names::OUTCOME), "committed");
+    assert_eq!(
+        (rebuilds[1].field("entity_type"), rebuilds[1].field("index")),
+        (String::new(), String::new()),
+        "unresolved index name must not leak unvalidated caller string into rebuild span"
+    );
     assert_eq!(rebuilds[1].field(names::OUTCOME), "failed");
     assert_eq!(rebuilds[1].field(names::ERROR), "UNKNOWN_INDEX");
     assert_eq!((rebuilds[2].field("entity_type"), rebuilds[2].field("index")), (String::new(), String::new()));

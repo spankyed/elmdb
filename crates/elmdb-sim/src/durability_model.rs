@@ -159,9 +159,29 @@ fn unacked_reboot_blocks_sidecar_sealing_and_backup_until_acknowledged() {
             })
         };
 
+        let t_backup = {
+            let gate = Arc::clone(&gate);
+            thread::spawn(move || match gate.copy_compacted(Path::new("/sim-bak-concurrent")) {
+                Ok(_) => {
+                    assert!(!gate.has_unacked_reboot(), "copy_compacted succeeded while unacked_reboot was still set");
+                }
+                Err(StorageError::DurabilityFailed(_)) => {}
+                Err(StorageError::Io(ref e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+                    // `SimEnv` does not implement `copy_compacted`; reaching the backend proves
+                    // `DurabilityGate` only let backup proceed after `acknowledge_restore` cleared the flag.
+                    assert!(
+                        !gate.has_unacked_reboot(),
+                        "copy_compacted reached backend while unacked_reboot was still set"
+                    );
+                }
+                Err(other) => panic!("unexpected copy_compacted error under unacked_reboot: {other:?}"),
+            })
+        };
+
         t_writer.join().unwrap();
         t_syncer.join().unwrap();
         t_ack.join().unwrap();
+        t_backup.join().unwrap();
 
         assert!(!gate.has_unacked_reboot());
         // After acknowledgment, writes and syncs must seal cleanly.
@@ -279,11 +299,25 @@ fn grouped_pin_race_and_map_resized_retries_safely_under_concurrency() {
         let pinned = store.pinned_txnid().expect("pin must be installed after sync");
         assert!(pinned <= slot.txnid, "pin {pinned} must never exceed sealed txnid {}", slot.txnid);
 
-        // Phase 2: Inject `MapResized` on pin + peer commit on adopt, proving `adopt_and_pin_grouped`
-        // retries cleanly and still leaves `pinned <= sealed`!
+        // Phase 2: Inject `MapResized` on pin + peer commit on adopt under concurrent writer activity,
+        // proving `adopt_and_pin_grouped` retries cleanly and still leaves `pinned <= sealed`!
         store.inject_pin_map_resized(1);
         store.inject_peer_commit_on_adopt(1);
-        let slot2 = gate.sync().expect("sync after MapResized + peer commit on adopt").expect("slot2");
+        let t_sync2 = {
+            let gate = Arc::clone(&gate);
+            thread::spawn(move || gate.sync().expect("sync after MapResized + peer commit on adopt").expect("slot2"))
+        };
+        let t_writer2 = {
+            let gate = Arc::clone(&gate);
+            thread::spawn(move || {
+                let mut w = gate.begin_write().expect("concurrent write during adopt");
+                let db = w.open_subdb("data", DbFlags::DEFAULT).expect("subdb");
+                w.put(db, b"k2", b"v2").expect("put");
+                w.commit().expect("commit")
+            })
+        };
+        let slot2 = t_sync2.join().unwrap();
+        let _ = t_writer2.join().unwrap();
         let pinned2 = store.pinned_txnid().expect("pin after adopt");
         assert!(pinned2 <= slot2.txnid, "pin {pinned2} must never exceed sealed txnid {}", slot2.txnid);
     });

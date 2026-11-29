@@ -413,12 +413,19 @@ impl ReferenceStateMachine for OracleRefMachine {
 }
 
 struct OracleSut {
-    _dir: tempfile::TempDir,
+    // Declare `db` BEFORE `_dir` so `Database` closes and releases LMDB files before TempDir deletes them.
     db: Arc<Database>,
+    _dir: tempfile::TempDir,
     audit_counter: Arc<Mutex<u64>>,
     /// Pre-transition reference snapshot maintained inside the SUT because `proptest-state-machine`
     /// passes the *post*-transition `ref_state` into `StateMachineTest::apply`.
     pre: OracleRefState,
+}
+
+impl Drop for OracleSut {
+    fn drop(&mut self) {
+        let _ = self.db.close();
+    }
 }
 
 impl OracleSut {
@@ -626,12 +633,16 @@ impl StateMachineTest for OracleSut {
 
         // Register a deterministic host `beforeCommit` hook: whenever a `Note` is created with
         // `status == "audited"`, cascade-create an `Audit` row inside the same atomic commit!
+        // Capture a `Weak<Database>` so `Database -> host_hooks -> closure` never forms an Arc cycle.
         let audit_counter = Arc::new(Mutex::new(0u64));
-        let db_hook = Arc::clone(&db);
+        let db_hook = Arc::downgrade(&db);
         let counter_hook = Arc::clone(&audit_counter);
         db.register_host_before_commit(
             TypeMask::all(),
             Arc::new(move |delta| {
+                let Some(db_hook) = db_hook.upgrade() else {
+                    return Ok(None);
+                };
                 let mut ops = Vec::new();
                 for e in &delta.entities {
                     if e.type_name == "Note"
@@ -654,7 +665,7 @@ impl StateMachineTest for OracleSut {
         )
         .unwrap();
 
-        Self { _dir: dir, db, audit_counter, pre: ref_state.clone() }
+        Self { db, _dir: dir, audit_counter, pre: ref_state.clone() }
     }
 
     fn apply(

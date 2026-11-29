@@ -454,9 +454,16 @@ function measure(name, engine) {
     engine.settle();
   });
   out.bytesPerNoteCompacted = Math.round(engine.compacted() / (NOTES + extra));
-  engine.close();
   progress(`${name}: checked, rebuilt and compacted`);
   return { out, answers };
+}
+
+function measureAndClose(name, engine) {
+  try {
+    return measure(name, engine);
+  } finally {
+    try { engine.close(); } catch { /* best-effort cleanup */ }
+  }
 }
 
 const git = (...words) => execFileSync('git', words, { cwd: fileURLToPath(new URL('../../../', import.meta.url)), encoding: 'utf8' }).trim();
@@ -474,13 +481,15 @@ const report = {
     loadBefore: round(loadavg()[0], 1),
   },
 };
+let lite;
 try {
-  const lite = sqlite();
+  lite = sqlite();
   report.host.sqlite = lite.version;
   report.host.sqliteText = lite.text;
   assert.ok(lite.text || !requireText, 'this Node\'s SQLite has no FTS5, and --require-text was given');
-  const ours = measure('elmdb', elmdb());
-  const theirs = measure('sqlite', lite);
+  const ours = measureAndClose('elmdb', elmdb());
+  const theirs = measureAndClose('sqlite', lite);
+  lite = undefined;
   for (const [read, answer] of Object.entries(theirs.answers)) {
     assert.deepEqual(ours.answers[read], answer, `elmdb and SQLite answered ${read} differently`);
   }
@@ -492,6 +501,9 @@ try {
   report.sqlite = theirs.out;
   report.host.loadAfter = round(loadavg()[0], 1);
 } finally {
+  if (lite) {
+    try { lite.close(); } catch { /* best-effort cleanup */ }
+  }
   rmSync(root, { recursive: true, force: true });
 }
 

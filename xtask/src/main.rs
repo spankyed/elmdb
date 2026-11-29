@@ -136,6 +136,10 @@ const UNMODELLED: &[(&str, &str)] = &[
         "elmdb-lmdb/src/env.rs",
         "process-wide OPEN_ENVS Mutex preventing same-process duplicate LMDB opens (POSIX fcntl lock hazard)",
     ),
+    (
+        "elmdb-storage/src/failpoints.rs",
+        "test-only failpoint harness registry (compiled out in default builds; must stay std so OnceLock stays valid across Loom/Shuttle runs)",
+    ),
 ];
 
 /// Fails on a v2 engine file that locks outside `elmdb-storage::locks` and isn't in `UNMODELLED`, or on a listed file
@@ -708,7 +712,7 @@ fn unmodelled_files(source: &Path) -> Result<std::collections::BTreeSet<String>,
     Ok(found)
 }
 
-/// Engine source files scanned by `check-sync`: `sync/`, `tests/` directories, `*tests.rs` and `*model.rs` excepted
+/// Engine source files scanned by `check-sync`: `tests/` directories, `*tests.rs` and `*model.rs` excepted
 fn engine_sync_files(source: &Path) -> Result<Vec<(String, String)>, String> {
     let mut files = Vec::new();
     let mut pending = vec![source.to_path_buf()];
@@ -717,7 +721,7 @@ fn engine_sync_files(source: &Path) -> Result<Vec<(String, String)>, String> {
             let path = entry.map_err(|e| e.to_string())?.path();
             let relative = path.strip_prefix(source).expect("under source").to_string_lossy().replace('\\', "/");
             if path.is_dir() {
-                if relative != "sync" && !relative.ends_with("tests") {
+                if relative != "tests" && !relative.ends_with("/tests") {
                     pending.push(path);
                 }
                 continue;
@@ -1017,9 +1021,11 @@ fn locks_outside_sync(source: &str) -> bool {
             "std::sync::Mutex" | "std::sync::Condvar" | "std::sync::RwLock" | "std::sync::Barrier" | "std::sync::*"
         )
     });
+    let std_sync_mod_use = uses.iter().any(|p| p == "std::sync")
+        && regex::Regex::new(r"\bsync\s*::\s*(?:Mutex|Condvar|RwLock|Barrier)\b").expect("valid regex").is_match(&code);
     let parking_lot_use = uses.iter().any(|p| p == "parking_lot" || p.starts_with("parking_lot::"));
     let thread_local_use = uses.iter().any(|p| p == "std::thread_local");
-    if std_lock_use || parking_lot_use || thread_local_use {
+    if std_lock_use || std_sync_mod_use || parking_lot_use || thread_local_use {
         return true;
     }
     let std_lock_direct = regex::Regex::new(r"\bstd\s*::\s*sync\s*::\s*(?:Mutex|Condvar|RwLock|Barrier)\b")
@@ -1582,13 +1588,13 @@ fn parse_release_smoke_matrix(release_yml: &str) -> std::collections::BTreeSet<S
 }
 
 /// Every LMDB `-sys` crate in the build, by name and version. Two copies of LMDB linked into one binary share no locks,
-/// and nothing at link time refuses them (heed's `lmdb-master-sys` declares no `links` key), so this does.
+/// and nothing at link time refuses them (`lmdb-master-sys` declares no `links` key), so this does.
 fn check_one_lmdb(root: &Path) -> Result<(), String> {
     let tree = dependency_tree(root)?;
     let found = lmdb_sys_crates(&tree);
     match found.len() {
         1 => Ok(()),
-        0 => Err("No LMDB -sys crate in the dependency tree; heed's lmdb-master-sys was expected".to_owned()),
+        0 => Err("No LMDB -sys crate in the dependency tree; lmdb-master-sys was expected".to_owned()),
         _ => Err(format!(
             "The dependency tree holds {} LMDB -sys crates, and a binary may link only one LMDB:\n  {}",
             found.len(),
@@ -1673,8 +1679,8 @@ fn dependency_tree(root: &Path) -> Result<String, String> {
 }
 
 /// Diagnostics are off by default (`crates/elmdb/src/diagnostics.rs`): without the `diagnostics` feature `elmdb` does
-/// not depend on `tracing`, so its spans compile to nothing. `tracing` is in the build regardless, through hannoy, whose
-/// own spans are its own; what this holds is that no workspace crate turns elmdb's on by default
+/// not depend on `tracing`, so its spans compile to nothing. This verifies no workspace crate turns `elmdb`'s
+/// `diagnostics` feature on by default.
 fn check_diagnostics_off(root: &Path) -> Result<(), String> {
     let output = Command::new(env!("CARGO"))
         .args(["tree", "--workspace", "--edges", "normal,build", "--prefix", "depth", "--format", "{p}"])
@@ -2027,11 +2033,21 @@ fn a() {
         )
         .unwrap();
         std::fs::write(src.join("engine/tests/uses.rs"), "use std::sync::Mutex;\n").unwrap();
+        std::fs::write(src.join("engine/mod_use.rs"), "use std::sync;\nfn g() { let _ = sync::Mutex::new(()); }\n")
+            .unwrap();
         std::fs::write(src.join("sync/mod.rs"), "pub(crate) use std::sync::{Condvar, Mutex};\n").unwrap();
         let found: Vec<String> = unmodelled_files(src).unwrap().into_iter().collect();
         assert_eq!(
             found,
-            ["engine/local.rs", "engine/locked.rs", "engine/multiline.rs", "engine/nested.rs", "engine/parked.rs"]
+            [
+                "engine/local.rs",
+                "engine/locked.rs",
+                "engine/mod_use.rs",
+                "engine/multiline.rs",
+                "engine/nested.rs",
+                "engine/parked.rs",
+                "sync/mod.rs",
+            ]
         );
         assert!(!locks_outside_sync("    // parking_lot::Mutex"));
         assert!(!locks_outside_sync("fn f<'a>(_: &'a str) {}"));

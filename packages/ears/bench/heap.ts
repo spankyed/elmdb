@@ -54,10 +54,12 @@ const schema: Schema = {
 };
 const mb = (bytes: number) => `${(bytes / 1e6).toFixed(1)} MB`;
 
+let database: ReturnType<typeof openDatabase> | undefined;
+let again: ReturnType<typeof openDatabase> | undefined;
 try {
   gc();
   const before = process.memoryUsage().heapUsed;
-  const database = openDatabase({
+  database = openDatabase({
     path: dbPath,
     schema,
     durability: 'unsafe',
@@ -105,10 +107,11 @@ try {
   console.log(`${mb(used)} of heap for ${engine.query.of('Task').count() + 10_000} entities, 200k fields, 100k relations`);
 
   database.close();
+  database = undefined;
   gc();
   const heapBefore = process.memoryUsage().heapUsed;
   const opened = performance.now();
-  const again = openDatabase({ path: dbPath, readOnly: true });
+  again = openDatabase({ path: dbPath, readOnly: true });
   const reopened = createEarsEngine({ database: again });
   const stats = reopened.admin.stats();
   const totalEntities = Object.values(stats.typeCounts).reduce((a, b) => a + b, 0);
@@ -123,6 +126,9 @@ try {
     + `${mb(fs.statSync(path.join(dbPath, 'data.mdb')).size)} on disk`,
   );
   again.close();
+  again = undefined;
 } finally {
+  try { database?.close(); } catch { /* best-effort cleanup */ }
+  try { again?.close(); } catch { /* best-effort cleanup */ }
   fs.rmSync(dir, { recursive: true, force: true });
 }

@@ -15,8 +15,8 @@ isolated inside `crates/elmdb-lmdb`, and N-API glue inside `crates/elmdb-node`.
 Repository-wide static checks run in `ci.yml`'s `repo` job and `cargo xtask pre-push`:
 
 - **`cargo xtask check-sync`**: verifies every lock, condition variable, and thread-local in the engine crates goes
-  through `elmdb-storage::locks` (except the two files explicitly justified in `xtask/src/main.rs`'s `UNMODELLED`:
-  `elmdb/src/diagnostics.rs` and `elmdb-lmdb/src/env.rs`).
+  through `elmdb-storage::locks` (except the three files explicitly justified in `xtask/src/main.rs`'s `UNMODELLED`:
+  `elmdb/src/diagnostics.rs`, `elmdb-lmdb/src/env.rs`, and the test-only `elmdb-storage/src/failpoints.rs`).
 - **`cargo xtask check-commits`**: verifies every raw LMDB write-transaction commit (`commit_raw()`) is confined to the
   single durability choke point (`crates/elmdb-storage/src/durability.rs`).
 - **`cargo xtask check-one-lmdb`**: verifies the workspace builds exactly one `lmdb-master-sys` C library.
@@ -158,9 +158,10 @@ workspace target directory.
   against their crate's test suite (`cargo-mutants` + `cargo-nextest`), sharded across 4 Linux runners plus a dedicated
   Windows job for `#[cfg(windows)]`-only code. Exclusions live in `.cargo/mutants.toml` (file-wide, never line-numbered)
   or inline `// mutant-skip: PATTERN` comments checked by `cargo xtask check-mutant-exclusions`.
-- **Weekly concurrency-model mutants (`.github/workflows/model-mutants.yml`, `scripts/mutants-models.py`):** mutates
-  each file guarded by the four Shuttle models (`locks`, `durability`, `lifecycle`, `invalidation`) under `--cfg shuttle`
-  and tests each mutant against its Shuttle model alone (200,000 schedules, re-tested at 2,000,000 schedules if missed).
+- **Concurrency-model mutants (`.github/workflows/model-mutants.yml`, `scripts/mutants-models.py`):** dispatched on
+  demand (`workflow_dispatch`, with weekly schedule ready to enable); mutates each file guarded by the four Shuttle
+  models (`locks`, `durability`, `lifecycle`, `invalidation`) under `--cfg shuttle` and tests each mutant against its
+  Shuttle model alone (200,000 schedules, re-tested at 2,000,000 schedules if missed).
 
 ```sh
 # Test diff mutants against a base ref
@@ -254,10 +255,11 @@ produces a fast wrong number:
 
 - **`ci.yml`** runs Linux checks (`checks`, `heap`, `repo`, `loom`, `shuttle`), fast-tier platforms (`macos-15` arm64,
   `windows-latest` x64 via `platforms.yml`), and `@elmdb/ears` across Linux/macOS/Windows; `ci-pass` gates merges.
-- **`full.yml`** runs the remaining five shipping targets beyond `ci.yml`'s fast tier (Linux glibc x64/arm64, Linux musl
-  x64/arm64, macOS x64 — completing the 7-target matrix), testing each built binary across Node 22.17.0, Node 24, and
-  Electron 37.2.4 (`scripts/runtime-binding.cjs`), plus Linux Valgrind Callgrind `instructions` (diff vs. `HEAD^1`) and
-  `diagnostics` (uncollected overhead gate); `full-pass` gates ready-for-review PRs.
+- **`full.yml`** runs the remaining five shipping targets beyond `ci.yml`'s fast tier (Linux glibc x64/arm64 and macOS
+  x64 via `platforms.yml` across Node 22.17.0, Node 24, and Electron 37.2.4 via `scripts/runtime-binding.cjs`, plus
+  Linux musl x64/arm64 inside `node:24-alpine` — completing the 7-target matrix), alongside Linux Valgrind Callgrind
+  `instructions` (diff vs. `HEAD^1`) and `diagnostics` (uncollected overhead gate); `full-pass` gates ready-for-review
+  PRs.
 - **`release.yml`** builds manylinux_2_28 glibc, Alpine musl, macOS, and static-CRT Windows platform packages, generates
   CycloneDX SBOMs, and runs `scripts/release-smoke.mjs` on every target.
 - **`advisories.yml`**, **`lmdb-upstream.yml`**, and **`cla.yml`** enforce daily RustSec/npm advisories, upstream LMDB

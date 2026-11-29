@@ -474,6 +474,16 @@ fn a_filesystem_that_persists_unsynced_data_without_meta_leaves_pinned_database_
     // flush, write 2 is the large contiguous run of overflow data pages (~1.5 MiB, which smashes D's
     // pages when unpinned or lands safely past D when pinned), and LazyFS crashes immediately after
     // write 2 — strictly before write 3 (LMDB's meta-page write).
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
     for (round, persist) in ["1,2", "2"].into_iter().enumerate() {
         let path = dir.join(format!("round-{round}"));
         let mut cmd = Command::new(std::env::current_exe().unwrap());
@@ -485,9 +495,10 @@ fn a_filesystem_that_persists_unsynced_data_without_meta_leaves_pinned_database_
         if unpinned {
             cmd.env("ELMDB_LOSSY_UNPINNED", "1");
         }
-        let mut child = cmd.spawn().unwrap();
-        let mut child_stdin = child.stdin.take().unwrap();
-        let child_stdout = child.stdout.take().unwrap();
+        let mut child = ChildGuard(Some(cmd.spawn().unwrap()));
+        let mut child_stdin = child.0.as_mut().unwrap().stdin.take().unwrap();
+        let child_stdout = child.0.as_mut().unwrap().stdout.take().unwrap();
+        let mut child_stderr = child.0.as_mut().unwrap().stderr.take().unwrap();
         let mut reader = BufReader::new(child_stdout);
 
         let mut synced = 0usize;
@@ -505,10 +516,11 @@ fn a_filesystem_that_persists_unsynced_data_without_meta_leaves_pinned_database_
             }
             line.clear();
         }
-        assert!(
-            ready && synced == TORN_SEQ_ITEMS,
-            "round {round}: child did not reach ready-for-reuse (synced={synced})"
-        );
+        if !(ready && synced == TORN_SEQ_ITEMS) {
+            let mut err_buf = String::new();
+            let _ = std::io::Read::read_to_string(&mut child_stderr, &mut err_buf);
+            panic!("round {round}: child did not reach ready-for-reuse (synced={synced}):\nstderr:\n{err_buf}");
+        }
 
         // Arm LazyFS `torn-seq` on `data.mdb` strictly before D+3 writes begin.
         let armed =
@@ -521,10 +533,12 @@ fn a_filesystem_that_persists_unsynced_data_without_meta_leaves_pinned_database_
 
         let mut tail = String::new();
         let _ = std::io::Read::read_to_string(&mut reader, &mut tail);
-        let _ = child.wait();
+        let mut err_buf = String::new();
+        let _ = std::io::Read::read_to_string(&mut child_stderr, &mut err_buf);
+        let _ = child.0.take().unwrap().wait();
         assert!(
             !tail.contains("wrote torn-seq reuse batch"),
-            "round {round}: torn-seq (persist={persist}) did not crash LazyFS before D+3 completed: {tail}"
+            "round {round}: torn-seq (persist={persist}) did not crash LazyFS before D+3 completed:\nstdout:\n{tail}\nstderr:\n{err_buf}"
         );
 
         let healed = Command::new("sh").arg(&heal).status().unwrap();

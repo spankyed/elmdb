@@ -424,20 +424,19 @@ impl LmdbEnvInner {
     /// reading pages beyond `ro_mapped_len` (which would otherwise fault with `STATUS_ACCESS_VIOLATION`).
     #[cfg(windows)]
     fn ensure_ro_view_fresh(&self) -> Result<(), StorageError> {
-        if self.read_only {
-            let mut info = std::mem::MaybeUninit::<ffi::MDB_envinfo>::uninit();
-            // SAFETY: `self.env` is open and L2 `MapGate` is held.
-            let info_rc = unsafe { ffi::mdb_env_info(self.env.as_ptr(), info.as_mut_ptr()) };
-            if info_rc == ffi::MDB_SUCCESS {
-                // SAFETY: `mdb_env_info` succeeded.
-                let last_pgno = unsafe { info.assume_init() }.me_last_pgno as u64;
-                let needed = last_pgno.saturating_add(1).saturating_mul(self.page_size as u64);
-                if needed > self.ro_mapped_len.load(Ordering::Acquire) {
-                    return Err(StorageError::MapResized);
-                }
-            }
+        if !self.read_only {
+            return Ok(());
         }
-        Ok(())
+        // SAFETY: `self.env` is open and L2 `MapGate` is held.
+        unsafe {
+            check_ro_view_fresh_raw(
+                self.env.as_ptr(),
+                self.page_size,
+                self.ro_mapped_len.load(Ordering::Acquire),
+                self.current_map_size(),
+                self.max_dbs,
+            )
+        }
     }
 
     /// Opens a fresh staged `MDB_RDONLY` durable-pin transaction while the caller holds L2 `MapGate`
@@ -634,7 +633,7 @@ impl LmdbStore {
         let data_mdb = dir.join("data.mdb");
         let existing_meta = verify_data_file_headers(&data_mdb)?;
         #[cfg(windows)]
-        let initial_ro_mapped_len =
+        let mut initial_ro_mapped_len =
             if config.read_only { fs::metadata(&data_mdb).map(|m| m.len()).unwrap_or(0) } else { 0 };
         // Never shrink an already-grown on-disk `mm_mapsize` when opening with a smaller default `map_size`.
         let effective_map_size = existing_meta
@@ -700,7 +699,13 @@ impl LmdbStore {
 
             // Pre-open `MAIN_DBI` and all existing named sub-DBs inside ONE committed RO transaction
             // so readers never call `mdb_dbi_open` on an aborting RO txn or concurrently.
-            let (main_dbi, cache) = preopen_existing_subdbs(env.as_ptr(), effective_map_size, config.max_dbs)?;
+            let (main_dbi, cache) = preopen_existing_subdbs(
+                env.as_ptr(),
+                effective_map_size,
+                config.max_dbs,
+                #[cfg(windows)]
+                (config.read_only, page_size, &data_mdb, &mut initial_ro_mapped_len),
+            )?;
 
             let mut info = std::mem::MaybeUninit::<ffi::MDB_envinfo>::uninit();
             // SAFETY: `env` is open; `info` is a valid out-pointer.
@@ -804,6 +809,8 @@ impl LmdbStore {
                 if unsafe { ffi::mdb_reader_check(self.inner.env.as_ptr(), &mut dead) } == ffi::MDB_SUCCESS && dead > 0
                 {
                     let _ = fs::remove_file(&copied_data);
+                    #[cfg(windows)]
+                    self.inner.ensure_ro_view_fresh()?;
                     rc = unsafe { ffi::mdb_env_copy2(self.inner.env.as_ptr(), c_path.as_ptr(), ffi::MDB_CP_COMPACT) };
                 }
             }
@@ -840,11 +847,44 @@ fn retry_open_on_map_resized<T>(
     Err(StorageError::MapResized)
 }
 
+/// Checks whether a Windows `MDB_RDONLY` mapping covers `me_last_pgno`, returning `MapResized`
+/// if a peer writer extended `data.mdb` beyond `ro_mapped_len`.
+///
+/// # Safety
+/// `env` must be a valid, open `MDB_env` pointer and the caller must hold L2 `MapGate` (or have
+/// exclusive unshared access during `open`).
+#[cfg(windows)]
+unsafe fn check_ro_view_fresh_raw(
+    env: *mut ffi::MDB_env,
+    page_size: usize,
+    ro_mapped_len: u64,
+    map_size: usize,
+    max_dbs: u32,
+) -> Result<(), StorageError> {
+    let mut info = std::mem::MaybeUninit::<ffi::MDB_envinfo>::uninit();
+    // SAFETY: Caller guarantees `env` is open and synchronized.
+    let info_rc = unsafe { ffi::mdb_env_info(env, info.as_mut_ptr()) };
+    if info_rc != ffi::MDB_SUCCESS {
+        return Err(map_mdb_err(info_rc, map_size, max_dbs));
+    }
+    // SAFETY: `mdb_env_info` succeeded.
+    let last_pgno = unsafe { info.assume_init() }.me_last_pgno as u64;
+    let needed = last_pgno.saturating_add(1).saturating_mul(page_size as u64);
+    if needed > ro_mapped_len {
+        return Err(StorageError::MapResized);
+    }
+    Ok(())
+}
+
 /// Adopts an external cross-process map resize (`mdb_env_set_mapsize(env, 0)`) on an unshared
-/// environment that has zero live transactions.
-fn adopt_unshared_map_size(env: *mut ffi::MDB_env, map_size: usize, max_dbs: u32) -> Result<(), StorageError> {
-    // SAFETY: `env` is open, not yet shared across threads, and has zero live transactions;
-    // `size = 0` adopts the external cross-process map size cleanly.
+/// environment.
+///
+/// # Safety
+/// - `env` must be a valid, open `MDB_env` pointer with exclusive (unshared) access.
+/// - Zero read transactions may be live on `env` (LMDB checks `env->me_txn` for write txns,
+///   but unmaps active pages under live RO txns).
+unsafe fn adopt_unshared_map_size(env: *mut ffi::MDB_env, map_size: usize, max_dbs: u32) -> Result<(), StorageError> {
+    // SAFETY: Enforced by caller per `# Safety` above; `size = 0` adopts the external map size cleanly.
     let rc = unsafe { ffi::mdb_env_set_mapsize(env, 0) };
     if rc != ffi::MDB_SUCCESS {
         return Err(map_mdb_err(rc, map_size, max_dbs));
@@ -858,7 +898,10 @@ fn preopen_existing_subdbs(
     env: *mut ffi::MDB_env,
     map_size: usize,
     max_dbs: u32,
+    #[cfg(windows)] ro_guard: (bool, usize, &Path, &mut u64),
 ) -> Result<(ffi::MDB_dbi, DbiCache), StorageError> {
+    #[cfg(windows)]
+    let (read_only, page_size, data_mdb, ro_mapped_len) = ro_guard;
     let txn = retry_open_on_map_resized(
         || {
             let mut txn: *mut ffi::MDB_txn = ptr::null_mut();
@@ -867,9 +910,25 @@ fn preopen_existing_subdbs(
             if rc != ffi::MDB_SUCCESS {
                 return Err(map_mdb_err(rc, map_size, max_dbs));
             }
+            #[cfg(windows)]
+            if read_only {
+                // SAFETY: `env` is open and unshared; abort `txn` before forcing remap if stale.
+                if let Err(err) = unsafe { check_ro_view_fresh_raw(env, page_size, *ro_mapped_len, map_size, max_dbs) }
+                {
+                    unsafe { ffi::mdb_txn_abort(txn) };
+                    return Err(err);
+                }
+            }
             Ok(txn)
         },
-        || adopt_unshared_map_size(env, map_size, max_dbs),
+        || {
+            #[cfg(windows)]
+            if read_only {
+                *ro_mapped_len = fs::metadata(data_mdb).map(|m| m.len()).unwrap_or(0);
+            }
+            // SAFETY: `env` is unshared during open and any prior `txn` was aborted before returning `MapResized`.
+            unsafe { adopt_unshared_map_size(env, map_size, max_dbs) }
+        },
     )?;
 
     let result = (|| -> Result<(ffi::MDB_dbi, DbiCache), StorageError> {
@@ -1367,10 +1426,14 @@ mod tests {
     fn adopt_unshared_map_size_succeeds_idle_and_fails_with_live_txn() {
         let dir = tempfile::tempdir().unwrap();
         let store = LmdbStore::open(dir.path(), LmdbConfig::default()).unwrap();
-        adopt_unshared_map_size(store.inner.env.as_ptr(), store.map_size(), store.inner.max_dbs).unwrap();
+        // SAFETY: Test holds exclusive ownership of `store` with zero live transactions.
+        unsafe { adopt_unshared_map_size(store.inner.env.as_ptr(), store.map_size(), store.inner.max_dbs) }.unwrap();
 
         let _rw = store.begin_write(store.lock_map_read()).unwrap();
-        let err = adopt_unshared_map_size(store.inner.env.as_ptr(), store.map_size(), store.inner.max_dbs).unwrap_err();
+        // SAFETY: Test holds exclusive ownership with zero live RO txns; LMDB checks `me_txn != NULL`
+        // for active write txns and returns `EINVAL` without unmapping.
+        let err = unsafe { adopt_unshared_map_size(store.inner.env.as_ptr(), store.map_size(), store.inner.max_dbs) }
+            .unwrap_err();
         assert!(matches!(err, StorageError::InvalidState(_) | StorageError::Io(_)));
     }
 

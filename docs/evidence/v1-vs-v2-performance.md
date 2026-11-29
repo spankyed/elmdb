@@ -7,7 +7,7 @@ Every benchmark below verifies its result against a deterministic oracle before 
 ## Environment & reproduction
 
 - **Local host (Criterion, `dhat`, Node/SQLite, `@elmdb/ears`):** Apple M1 Pro (10-core arm64, macOS), Rust `1.99.1`, Node `v24.16.0` (built-in SQLite `3.53.0`).
-- **CI Linux runners (Valgrind Callgrind):** GitHub Actions `ubuntu-latest` (x86_64), Rust `1.99.1`, Valgrind, `gungraun 0.20.0`, forward-only `mmap` bump allocator strictly inside `crates/elmdb/benches/instructions.rs`.
+- **CI Linux runners (Valgrind Callgrind):** GitHub Actions `ubuntu-24.04` (x86_64), Rust `1.99.1`, Valgrind, `gungraun 0.20.0`, forward-only `mmap` bump allocator strictly inside `crates/elmdb/benches/instructions.rs`.
 
 Commands to reproduce every table below:
 
@@ -28,7 +28,9 @@ python3 scripts/check-read-profile.py --allocations /tmp/read-allocations.json -
 node crates/elmdb-node/bench/against-sqlite.mjs --notes 10000
 
 # 5. Fresh-process recovery, check, rebuild, backup, dump & load (5,000 notes)
-node scripts/measure-recovery.mjs --notes 5000
+for mode in seed check rebuild backup dump load; do
+  node scripts/measure-recovery.mjs "$mode" /tmp/elmdb-recovery --rows 5000
+done
 
 # 6. @elmdb/ears microbenchmarks, text scaling, heap footprint & watch stress
 npm run bench -w @elmdb/ears
@@ -170,8 +172,8 @@ Exact result-set agreement verified against Node's built-in `node:sqlite` (SQLit
 | BM25F near-end page (`everyPageNearEndMs`) | **0.633 ms** | 6.649 ms | **10.5x faster** |
 | BM25F 1/12th corpus top-10 | **0.081 ms** | 0.591 ms | **7.30x faster** |
 | Prefix top-10 | **0.125 ms** | _n/a_ | — |
-| `check` (10,000 notes) | **0.13 s** | _n/a_ | — |
-| `rebuild` (10,000 notes) | **0.16 s** | _n/a_ | — |
+| `check` (10,000 notes) | 0.13 s | 0.01 s (`PRAGMA integrity_check`) | 13.0x slower |
+| `rebuild` (10,000 notes) | 0.16 s | 0.02 s (`FTS5 rebuild + REINDEX`) | 8.0x slower |
 | Disk footprint / note (after compact) | 905 B/note (text + value + order indexes) | 185 B/note | 4.89x larger |
 
 ## 5. Fresh-process recovery & maintenance (`measure-recovery.mjs`, 5,000 notes, 9,997 relations)

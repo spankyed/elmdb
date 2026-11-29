@@ -353,6 +353,73 @@ def _strip_leading_attrs(code, attr_depth):
         return code[i:], attr_depth
 
 
+def _strip_literals_and_comments(line, in_string, raw_hashes, block_comment):
+    """Strip comments and string/char/raw-string literal bodies from `line`, returning `(code, in_string, raw_hashes, block_comment)`."""
+    out = []
+    pos = 0
+    n = len(line)
+    escaped = False
+    while pos < n:
+        ch = line[pos]
+        if block_comment > 0:
+            if ch == "/" and pos + 1 < n and line[pos + 1] == "*":
+                block_comment += 1
+                pos += 2
+            elif ch == "*" and pos + 1 < n and line[pos + 1] == "/":
+                block_comment -= 1
+                pos += 2
+            else:
+                pos += 1
+            continue
+        if raw_hashes is not None:
+            if ch == '"' and line.startswith("#" * raw_hashes, pos + 1):
+                pos += 1 + raw_hashes
+                raw_hashes = None
+            else:
+                pos += 1
+            continue
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            pos += 1
+            continue
+        if ch == "/" and pos + 1 < n and line[pos + 1] == "/":
+            break
+        if ch == "/" and pos + 1 < n and line[pos + 1] == "*":
+            block_comment = 1
+            pos += 2
+            continue
+        raw = _raw_string_start(line, pos)
+        if raw is not None:
+            raw_hashes, pos = raw
+            out.append(" ")
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(" ")
+            pos += 1
+            continue
+        # Rust char literal `'x'` / `'\n'` / `'\x7f'` / `'\u{1F600}'` (distinct from lifetimes `'a` / `'static`).
+        if ch == "'" and pos + 1 < n:
+            if line[pos + 1] == "\\":
+                end = line.find("'", pos + 3)
+                if end != -1:
+                    out.append(" ")
+                    pos = end + 1
+                    continue
+            elif pos + 2 < n and line[pos + 2] == "'" and line[pos + 1] != "'":
+                out.append(" ")
+                pos += 3
+                continue
+        out.append(ch)
+        pos += 1
+    return "".join(out), in_string, raw_hashes, block_comment
+
+
 def compiled_out_text(text, platform):
     """The 1-based line numbers of Rust source `text` behind a `#[cfg(...)]` that doesn't hold on `platform`."""
     lines = text.splitlines()
@@ -367,28 +434,36 @@ def compiled_out_text(text, platform):
         # or to the brace closing what holds it
         depth, parens, angles, opened, end = 0, 0, 0, False, None
         attr_depth = 0
+        in_string, raw_hashes, block_comment = False, None, 0
         rest = [after_text] + lines[end_line + 1:]
         for offset, raw in enumerate(rest):
-            code = re.sub(r'"(\\.|[^"\\])*"', '""', _strip_line_comment(raw))
+            code, in_string, raw_hashes, block_comment = _strip_literals_and_comments(
+                raw, in_string, raw_hashes, block_comment
+            )
             if not opened and depth == 0 and parens == 0 and angles == 0:
                 code, attr_depth = _strip_leading_attrs(code, attr_depth)
                 if not code:
                     continue
+            code_len = len(code)
             for idx, char in enumerate(code):
                 prev = code[idx - 1] if idx > 0 else ""
+                nxt = code[idx + 1] if idx + 1 < code_len else ""
                 if char in "([":
                     parens += 1
                 elif char in ")]":
                     parens -= 1
-                elif not opened and char == "<":
+                elif not opened and char == "<" and prev != "<" and nxt not in ("<", "="):
                     angles += 1
-                elif not opened and char == ">" and angles > 0 and prev not in ("-", "="):
+                elif not opened and char == ">" and angles > 0 and prev not in ("-", "=") and nxt != "=":
                     angles -= 1
                 elif char == "{":
                     depth, opened = depth + 1, True
                 elif char == "}":
                     depth -= 1
-                elif char in ";," and depth == 0 and parens == 0 and angles == 0 and not opened:
+                elif char == ";" and depth == 0 and parens == 0 and not opened:
+                    end = offset
+                    break
+                elif char == "," and depth == 0 and parens == 0 and angles == 0 and not opened:
                     end = offset
                     break
                 if (opened and depth == 0) or depth < 0:
@@ -397,7 +472,12 @@ def compiled_out_text(text, platform):
             if end is not None:
                 break
         last_line = end_line + (end if end is not None else len(rest) - 1)
-        out.update(range(start_line + 1, last_line + 2))
+        # When `#[cfg(...)]` stands alone on its line, start excluding at `end_line + 2` (the first line of
+        # the annotated item) so a compiled function whose first statement begins with a compiled-out
+        # `#[cfg(...)]` does not have its whole-function-body mutant (anchored on the attribute line) dropped.
+        first_line = (start_line + 1) if after_text.strip() else (end_line + 2)
+        if first_line <= last_line + 1:
+            out.update(range(first_line, last_line + 2))
     return out
 
 
@@ -853,7 +933,9 @@ def main(argv=None):
         if args.resume and caught:
             # The mutants this run would test, less those caught: named one by one, since a share of what is left is not
             # what is left of a share
-            listed = subprocess.check_output(["cargo", "mutants", "--list", *selection, *chosen], env=env, text=True)
+            listed = subprocess.check_output(
+                ["cargo", "mutants", "--list", "--colors", "never", *selection, *chosen], env=env, text=True
+            )
             left = [mutant for mutant in listed.splitlines() if mutant not in caught]
             print(f"{name}: {len(left)} mutants left of {len(listed.splitlines())}")
             if not left:

@@ -129,21 +129,17 @@ impl Op {
     }
 
     #[inline(always)]
-    pub(crate) fn rebuild(index_name: Option<&str>, mode: DurabilityMode) -> Self {
+    pub(crate) fn rebuild(mode: DurabilityMode) -> Self {
         #[cfg(feature = "diagnostics")]
         {
             use tracing::field::Empty;
-            let (entity_type, index) = match index_name {
-                Some(raw) => raw.split_once('.').unwrap_or(("", raw)),
-                None => ("", ""),
-            };
             let durable = mode == DurabilityMode::Strict;
             Self::live(
                 tracing::info_span!(
                     target: TARGET,
                     "rebuild",
-                    entity_type,
-                    index,
+                    entity_type = "",
+                    index = "",
                     outcome = Empty,
                     error = Empty,
                     elapsed_us = Empty
@@ -153,8 +149,22 @@ impl Op {
         }
         #[cfg(not(feature = "diagnostics"))]
         {
-            let _ = (index_name, mode);
+            let _ = mode;
             Self {}
+        }
+    }
+
+    /// Records the validated schema `(entity_type, index)` names on a `rebuild` span once resolved.
+    #[inline(always)]
+    pub(crate) fn record_rebuild_target(&self, entity_type: &str, index: &str) {
+        #[cfg(feature = "diagnostics")]
+        if let Some(live) = &self.live {
+            live.span.record("entity_type", entity_type);
+            live.span.record("index", index);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let _ = (entity_type, index);
         }
     }
 
@@ -529,7 +539,8 @@ mod tests {
                     let _ = inner.ended(Err::<(), _>(ElmdbError::new(ErrorCode::UnknownIndex, "missing")));
                 });
                 let _ = outer.ended(Ok(()));
-                let third = Op::rebuild(Some("Doc.tags"), DurabilityMode::Grouped);
+                let third = Op::rebuild(DurabilityMode::Grouped);
+                third.record_rebuild_target("Doc", "tags");
                 let _ = third.ended(Ok(()));
             });
             let taken = bounded.take();

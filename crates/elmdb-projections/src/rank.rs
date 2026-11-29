@@ -581,6 +581,9 @@ pub fn drain_rank_chunk_with_receipt<S: KvStore, V: Vfs, C: Clock>(
         if !matches!(def.kind, IndexKind::Rank { .. }) {
             return Err(ElmdbError::new(ErrorCode::InvalidArgument, "index is not a Rank index"));
         }
+        if max_pushes == 0 {
+            return Ok((0, None));
+        }
         if let Some(db) = engine.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
             let mut cur = ro.cursor(db)?;
             let has_dirty = cur.seek_ge(&[TAG_DIRTY])?.is_some_and(|(k, _)| k.first() == Some(&TAG_DIRTY));
@@ -1435,5 +1438,20 @@ mod rebuild_tests {
                 Ok(())
             })
             .unwrap();
+
+        // `drain_rank_chunk_with_receipt` with `max_pushes == 0` must return `(0, None)` without
+        // committing an empty maintenance txn or bumping `maint_seq`, even when `TAG_DIRTY` is non-empty.
+        engine
+            .run_maintenance_write(|txn, _, dbs| {
+                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                rebuild_in_txn(txn, dbs, db, def.type_id, rel_ids, *weighted, false)
+            })
+            .unwrap();
+        let (ro, _) = engine.begin_read_pinned().unwrap();
+        let maint_before = elmdb_engine::read_maint_seq(&ro, &engine.dbs()).unwrap();
+        drop(ro);
+        assert_eq!(drain_rank_chunk_with_receipt(&engine, def.id, 0).unwrap(), (0, None));
+        let (ro, _) = engine.begin_read_pinned().unwrap();
+        assert_eq!(elmdb_engine::read_maint_seq(&ro, &engine.dbs()).unwrap(), maint_before);
     }
 }
