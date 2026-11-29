@@ -931,13 +931,28 @@ fn terminals_count_pushdown_shewchuk_sum_icu_order_and_cursor_pagination() {
             input: Box::new(src()),
             expr: FilterExpr::Ne(ids.score, CanonicalValue::float(-999.0).unwrap()),
         }),
-        terminal: TerminalSpec::Rows { fields: Some(only_tag) },
+        terminal: TerminalSpec::Rows { fields: Some(only_tag.clone()) },
     });
     let fp_out = qe.execute(&engine, &filtered_proj, ExecBudgets::default()).unwrap();
     let QueryResult::Rows(fp_rows) = fp_out.result else { panic!("expected Rows") };
     assert!(!fp_rows.is_empty());
     assert_eq!(fp_out.explain.rows_scanned, 4);
     assert!(fp_rows.iter().all(|r| r.fields.len() == 1 && r.fields.contains_key(&ids.tag)));
+
+    // Indexed + projected path bypasses `row_cache` (direct `read_packed_row_projected`) and must
+    // still increment `explain.rows_scanned` once per materialized row (kills `+= 1` -> `*= 1`).
+    let idx_proj = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(src()),
+            expr: FilterExpr::Eq(ids.tag, CanonicalValue::String("g1".into())),
+        }),
+        terminal: TerminalSpec::Rows { fields: Some(only_tag) },
+    });
+    let idx_proj_out = qe.execute(&engine, &idx_proj, ExecBudgets::default()).unwrap();
+    let QueryResult::Rows(idx_proj_rows) = idx_proj_out.result else { panic!("expected Rows") };
+    assert_eq!(idx_proj_rows.len(), 3);
+    assert_eq!(idx_proj_out.explain.rows_scanned, 3);
+    assert!(idx_proj_rows.iter().all(|r| r.fields.len() == 1 && r.fields.contains_key(&ids.tag)));
 
     // Exists early stop
     let exists_plan =

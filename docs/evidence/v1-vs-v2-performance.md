@@ -1,6 +1,6 @@
 # elmdb v1 vs. v2: performance, instruction counts & heap evidence
 
-Reproducible head-to-head measurements comparing elmdb v1 (`main` at `9aafb09b`) against elmdb v2 (`feat/elmdb-v2-verification` / PR 5 at `2a1b3e55`, with Linux Valgrind Callgrind baselines from `8806c2ff` in CI run `46215865423`).
+Reproducible head-to-head measurements comparing elmdb v1 (`main` at `9aafb09b`) against elmdb v2 (`feat/elmdb-v2-verification` / PR 5 at `2a1b3e55`–`4337f01d`, with Linux Valgrind Callgrind measurements from CI run `46221403741`).
 
 Every benchmark below verifies its result against a deterministic oracle before measuring.
 
@@ -93,29 +93,31 @@ Collected with `cargo xtask compare main --head 2a1b3e55` using distinct `CARGO_
 
 ## 2. Deterministic Linux Valgrind Callgrind instruction counts
 
-v1 baseline from `docs/evidence/instruction-counts.md` (`main`), compared against v2 `8806c2ff` (CI run `46215865423`, `instruction counts (Linux)` and `diagnostics overhead (Linux)`). PR 5 CI (`instruction counts (Linux)`) additionally reports the exact delta from `8806c2ff` to `2a1b3e55` for `rank_drain` and `read_bytes`.
+v1 baseline from `docs/evidence/instruction-counts.md` (`main`), compared against v2 (`4337f01d`, CI run `46221403741`, `diagnostics overhead (Linux)`).
 
-| Operation | v1 (`main`) Ir | v2 (`8806c2ff`) Ir | v2 vs. v1 | Uncollected `diagnostics` delta (`8806c2ff`) | Gate bound |
+| Operation | v1 (`main`) Ir | v2 (`4337f01d`) Ir | v2 vs. v1 | Uncollected `diagnostics` delta | Gate bound |
 |---|---:|---:|---:|---:|---:|
 | `key_encode(16)` | 1,605 | **669** | **2.40x fewer** | +0 (+0.0000%) | +300 |
 | `key_encode(128)` | 3,533 | **2,469** | **1.43x fewer** | +0 (+0.0000%) | +300 |
 | `key_encode(1024)` | 14,079 | **390** | **36.1x fewer** | +0 (+0.0000%) | +300 |
-| `value_rebuild` | 179,102,097 | **25,991,826** | **6.89x fewer** | +139 (+0.0005%) | +12,995 |
-| `text_rebuild` | 891,341,827 | **351,963,262** | **2.53x fewer** | -282,315 (-0.0802%) | reported only |
-| `export` | 26,422,274 | **21,422,238** | **1.23x fewer** | +0 (+0.0000%) | +10,711 |
-| `indexed_limit` | 319,875 | **237,454** | **1.35x fewer** | -4 (-0.0017%) | +300 |
-| `rank_build("spread")` | 49,868,522 | **27,772,247** | **1.80x fewer** | +1,343 (+0.0048%) | +13,886 |
-| `rank_build("near")` | 191,116,801 | **81,965,998** | **2.33x fewer** | +8,647 (+0.0105%) | +40,982 |
-| `read_bytes("page")` | 2,746,225 | **2,347,152** | **1.17x fewer** | +154 (+0.0066%) | +1,173 |
-| `read_bytes("field")` | 10,096 | 78,211 | 7.75x (zstd) | +0 (+0.0000%) | +300 |
-| `read_bytes("page_projected")` | 743,205 | 1,792,532 | 2.41x (zstd) | -4 (-0.0002%) | +896 |
-| `read_bytes("all_rows")` | 395,193,893 | 634,211,012 | 1.60x (zstd) | +41,670 (+0.0066%) | +317,105 |
-| `small_write` | _~49,000_ | 130,698 | 2.67x | +153 (+0.1171%) | +300 |
-| `graph("ranked")` | _n/a_ | 79,846 | — | -4 (-0.0050%) | +300 |
-| `graph("weakComponents")` | _n/a_ | 16,178,194 | — | -10 (-0.0001%) | +8,089 |
-| `graph("communities")` | _n/a_ | 50,500,982 | — | -10 (-0.0000%) | +25,250 |
+| `value_rebuild` | 179,102,097 | **25,991,826** | **6.89x fewer** | +141 (+0.0005%) | +12,995 |
+| `text_rebuild` | 891,341,827 | **351,660,104** | **2.53x fewer** | +267,772 (+0.0761%) | reported only |
+| `export` | 26,422,274 | **21,422,238** | **1.23x fewer** | +1 (+0.0000%) | +10,711 |
+| `indexed_limit` | 319,875 | **237,032** | **1.35x fewer** | -15 (-0.0063%) | +300 |
+| `rank_build("spread")` | 49,868,522 | **27,772,243** | **1.80x fewer** | +1,349 (+0.0049%) | +13,886 |
+| `rank_build("near")` | 191,116,801 | **81,965,998** | **2.33x fewer** | +8,633 (+0.0105%) | +40,982 |
+| `rank_drain("spread")` | ~43,000,000 (drain) | 470,336,547 (**9.91x** vs pre-fix `4.66B`) | — | -84 (-0.0000%) | +235,168 |
+| `rank_drain("near")` | ~24,300,000 (drain) | **25,046,710** (**1.97x** vs pre-fix `49.3M`) | **1.03x (parity)** | +9 (+0.0000%) | +12,523 |
+| `read_bytes("page")` | 2,746,225 | **1,968,992** | **1.39x fewer** | +183 (+0.0093%) | +984 |
+| `read_bytes("field")` | 10,096 | 53,457 (**-31.6%** vs pre-fix `78.2K`) | 5.29x (zstd) | +1 (+0.0019%) | +300 |
+| `read_bytes("page_projected")` | 743,205 | 1,256,369 (**-29.9%** vs pre-fix `1.79M`) | 1.69x (zstd) | -15 (-0.0012%) | +628 |
+| `read_bytes("all_rows")` | 395,193,893 | 592,669,662 (**-6.6%** vs pre-fix `634.2M`) | 1.50x (zstd) | +42,729 (+0.0072%) | +296,334 |
+| `small_write` | _~49,000_ | 130,668 | 2.67x | +148 (+0.1133%) | +300 |
+| `graph("ranked")` | _n/a_ | 79,764 | — | -7 (-0.0088%) | +300 |
+| `graph("weakComponents")` | _n/a_ | 16,180,877 | — | -8 (-0.0000%) | +8,090 |
+| `graph("communities")` | _n/a_ | 50,503,665 | — | -8 (-0.0000%) | +25,251 |
 
-All 25 gated Callgrind cases passed the uncollected `diagnostics` overhead gate (`max(300, 0.05%)` Ir and **0 extra `bump_allocation` instructions**). Removing SipHash jitter in `crates/elmdb-lmdb/src/env.rs` (`DbiCache::by_id`: `HashMap` → flat `Vec<Option<DbFlags>>`) also cut **~7.5%** instructions across every graph and LMDB read benchmark.
+All 25 gated Callgrind cases passed the uncollected `diagnostics` overhead gate (`max(300, 0.05%)` Ir and **0 extra `bump_allocation` instructions**). Removing SipHash jitter in `crates/elmdb-lmdb/src/env.rs` (`DbiCache::by_id`: `HashMap` → flat `Vec<Option<DbFlags>>`) also cut **~7.5%** instructions across every graph and LMDB read benchmark. PR 5 also fixed a shared-`CARGO_TARGET_DIR` mtime-fingerprint bug in `scripts/instruction-counts.py` so base and head worktrees always compile independently.
 
 ## 3. Isolated `dhat` heap bounds & read allocations (`2a1b3e55`)
 
