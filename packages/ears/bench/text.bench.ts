@@ -38,40 +38,50 @@ function messageText(next: () => number): string {
 
 function chatLog(count: number) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `ears-text-bench-${count}-`));
-  const database = openDatabase({
-    path: path.join(dir, 'ears-db'),
-    durability: 'grouped',
-    buildPolicy: 'eager',
-    mapSizeBytes: 512 * 1024 * 1024,
-    schema: {
-      types: {
-        Message: {
-          fields: {
-            text: { type: 'string', optional: true },
-          },
-          indexes: {
-            byText: { kind: 'text', fields: [['text', 100]] },
+  let database: ReturnType<typeof openDatabase> | undefined;
+  try {
+    database = openDatabase({
+      path: path.join(dir, 'ears-db'),
+      durability: 'grouped',
+      buildPolicy: 'eager',
+      mapSizeBytes: 512 * 1024 * 1024,
+      schema: {
+        types: {
+          Message: {
+            fields: {
+              text: { type: 'string', optional: true },
+            },
+            indexes: {
+              byText: { kind: 'text', fields: [['text', 100]] },
+            },
           },
         },
+        relations: {},
       },
-      relations: {},
-    },
-  });
-  const engine = createEarsEngine({ database });
-  const next = random(1);
-  // Seed a guaranteed deterministic rare term on the middle message so search oracles always hit.
-  const rare = word(3_000);
-  const middle = Math.floor(count / 2);
-  for (let done = 0; done < count; done += 1_000) {
-    engine.batch((b) => {
-      for (let i = done; i < Math.min(count, done + 1_000); i++) {
-        const text = i === middle ? `${messageText(next)} ${rare}` : messageText(next);
-        b.create('Message', { text });
-      }
     });
+    const engine = createEarsEngine({ database });
+    const next = random(1);
+    // Seed a guaranteed deterministic rare term on the middle message so search oracles always hit.
+    const rare = word(3_000);
+    const middle = Math.floor(count / 2);
+    for (let done = 0; done < count; done += 1_000) {
+      engine.batch((b) => {
+        for (let i = done; i < Math.min(count, done + 1_000); i++) {
+          const text = i === middle ? `${messageText(next)} ${rare}` : messageText(next);
+          b.create('Message', { text });
+        }
+      });
+    }
+    database.flush();
+    return { dir, database, engine, next, rare };
+  } catch (err) {
+    try {
+      database?.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    throw err;
   }
-  database.flush();
-  return { dir, database, engine, next, rare };
 }
 
 interface ActiveCorpus {
@@ -101,17 +111,22 @@ function ensureCorpus(count: number, rare: string, common: string, prefix: strin
   if (active && active.count === count) return active;
   disposeActive();
   const ctx = chatLog(count);
-  // Verify every read workload returns non-empty results on the exact corpus before timing.
-  if (ctx.engine.query.of('Message').search('byText', rare, { topK: 20 }).ids().length === 0) {
-    throw new Error(`rare search '${rare}' returned no matches at ${count}`);
-  }
-  if (ctx.engine.query.of('Message').search('byText', common, { topK: 20 }).ids().length === 0) {
-    throw new Error(`common search '${common}' returned no matches at ${count}`);
-  }
-  if (ctx.engine.query.of('Message').search('byText', prefix, { prefix: true, topK: 20 }).ids().length === 0) {
-    throw new Error(`prefix search '${prefix}' returned no matches at ${count}`);
-  }
   active = { count, dir: ctx.dir, database: ctx.database, engine: ctx.engine, next: ctx.next };
+  try {
+    // Verify every read workload returns non-empty results on the exact corpus before timing.
+    if (ctx.engine.query.of('Message').search('byText', rare, { topK: 20 }).ids().length === 0) {
+      throw new Error(`rare search '${rare}' returned no matches at ${count}`);
+    }
+    if (ctx.engine.query.of('Message').search('byText', common, { topK: 20 }).ids().length === 0) {
+      throw new Error(`common search '${common}' returned no matches at ${count}`);
+    }
+    if (ctx.engine.query.of('Message').search('byText', prefix, { prefix: true, topK: 20 }).ids().length === 0) {
+      throw new Error(`prefix search '${prefix}' returned no matches at ${count}`);
+    }
+  } catch (err) {
+    disposeActive();
+    throw err;
+  }
   return active;
 }
 

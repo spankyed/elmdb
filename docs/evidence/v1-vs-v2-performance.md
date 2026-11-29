@@ -87,7 +87,7 @@ Collected with `cargo xtask compare main --head 2a1b3e55` using distinct `CARGO_
 | `read_bytes/all_rows` (10,000 rows) | 41.1 ms | 85.5 ms | **80.0 ms** | 1.95x slower |
 
 **Why reads improved sharply in PR 4 + PR 5 (and the remaining zstd tradeoff):**
-1. **PR 4 (`decompress_zstd_bounded` in `crates/elmdb-engine/src/row.rs`):** Replaced per-row `zstd::stream::Decoder::new(...)` (~262 KiB Rust heap churn per decompressed row) with a thread-local `zstd::stream::raw::Decoder` + `OutBuffer::around_pos` — cutting total allocation by **13.4x–101x** (Section 3).
+1. **PR 4 (`decompress_zstd_bounded` in `crates/elmdb-engine/src/row.rs`):** Replaced per-row `zstd::stream::Decoder::new(...)` (~262 KiB Rust heap churn per decompressed row) with a thread-local `zstd::stream::raw::Decoder` + `OutBuffer::around_pos` — cutting total allocation by **13.0x–101x** (Section 3).
 2. **PR 5 (`decode_row_projected`, zero-clone `TerminalSpec::Rows`, `Database::get_field`):** Skips decoding unselected fields during projected reads, moves `row.fields` without cloning or polluting `row_cache` during `Rows` scans, and gives single-field lookups an O(log F) direct path (`read_single_field`).
 3. **Remaining deliberate tradeoff:** v2 compresses whole entity rows `>= 256 B` with zstd (whereas v1 stored rows uncompressed). On the 10,000 × ~1 KiB synthetic message fixture, every row crosses the 256 B threshold and pays ~4 µs of zstd decompression on read in exchange for smaller on-disk/mmap footprint and fewer dirty pages under write-heavy workloads.
 

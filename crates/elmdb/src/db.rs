@@ -2477,6 +2477,7 @@ mod tests {
         }])
         .unwrap();
         assert_eq!(db.get_field("d1", "title").unwrap(), Some(CanonicalValue::String("v1".into())));
+        assert_eq!(db.get_field("d1", "nonexistent").unwrap(), None);
         assert_eq!(db.get_field("missing", "title").unwrap(), None);
 
         // RYOW inside an active transaction sees uncommitted writes via `get_field`.
@@ -2505,5 +2506,6 @@ mod tests {
             );
         }
         ro.close().unwrap();
+        assert_eq!(ro.get_field("d1", "title").unwrap_err().code, ErrorCode::Closed);
     }
 }

@@ -936,6 +936,7 @@ fn terminals_count_pushdown_shewchuk_sum_icu_order_and_cursor_pagination() {
     let fp_out = qe.execute(&engine, &filtered_proj, ExecBudgets::default()).unwrap();
     let QueryResult::Rows(fp_rows) = fp_out.result else { panic!("expected Rows") };
     assert!(!fp_rows.is_empty());
+    assert_eq!(fp_out.explain.rows_scanned, 4);
     assert!(fp_rows.iter().all(|r| r.fields.len() == 1 && r.fields.contains_key(&ids.tag)));
 
     // Exists early stop
