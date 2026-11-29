@@ -120,8 +120,9 @@ fn engine_never_installs_collector_and_installed_collector_hears_every_operation
 
     let strict_collector = Arc::new(Collector::new(100));
     tracing::subscriber::with_default(Arc::clone(&strict_collector), || {
+        // 64 x 32 KiB = 2 MiB strictly exceeds the initial map on both 4 KiB (Linux/Windows) and 16 KiB (macOS) pages.
         let big = "X".repeat(32 * 1024);
-        let ops: Vec<WireOp> = (0..16)
+        let ops: Vec<WireOp> = (0..64)
             .map(|i| WireOp::Create {
                 type_name: "Blob".into(),
                 external_id: Some(format!("Blob-{i:04}")),
