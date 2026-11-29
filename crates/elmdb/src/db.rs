@@ -2,12 +2,14 @@
 //! `elmdb-lmdb` + `elmdb-engine` + `elmdb-projections` + `elmdb-vec` + `elmdb-query` + `elmdb-invalidation`.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use std::time::Duration;
+
+use rustc_hash::FxHashMap;
 
 use elmdb_engine::{
     BatchOutcome, BeforeCommitHook, CompiledSchema, Engine, EntityKey, HookRoundSnapshot, IndexId, IndexKind,
@@ -117,11 +119,11 @@ impl ActiveTxnSlot {
 }
 
 elmdb_storage::locks::sync::thread_local! {
-    static ACTIVE_TXNS: RefCell<HashMap<u64, ActiveTxnSlot>> = RefCell::new(HashMap::new());
+    static ACTIVE_TXNS: RefCell<FxHashMap<u64, ActiveTxnSlot>> = RefCell::new(FxHashMap::default());
 }
 
 #[inline]
-fn try_with_active_txns<R>(f: impl FnOnce(&RefCell<HashMap<u64, ActiveTxnSlot>>) -> R) -> Option<R> {
+fn try_with_active_txns<R>(f: impl FnOnce(&RefCell<FxHashMap<u64, ActiveTxnSlot>>) -> R) -> Option<R> {
     #[cfg(not(any(loom, shuttle)))]
     return ACTIVE_TXNS.try_with(f).ok();
     #[cfg(any(loom, shuttle))]
@@ -470,14 +472,23 @@ impl Database {
     pub fn transact_scoped<R>(&self, opts: TransactOptions, f: impl FnOnce() -> Result<R>) -> Result<R> {
         let eng = self.enter_op()?;
         self.require_writable()?;
-        let (result, map_full) = self.transact_scoped_with_receipt(&eng, opts, f);
-        if let Some(info) = map_full {
-            // `OuterGuard` has dropped and released L2 + L3; grow idempotently and PROPAGATE any
-            // grow failure (e.g. DurabilityFailed/Poisoned/Corrupted) so callers never receive a
-            // misleadingly retryable STORAGE_FULL when growth cannot succeed.
-            eng.gate().grow_map(Some(info.map_size_before.saturating_mul(2)))?;
+        if self.has_active_txn() {
+            let (result, _) = self.transact_scoped_with_receipt(&eng, opts, f);
+            return Ok(result?.0);
         }
-        Ok(result?.0)
+        let op = crate::diagnostics::Op::transact(eng.gate().mode());
+        let res = op.in_scope(|| {
+            let (result, map_full) = self.transact_scoped_with_receipt(&eng, opts, f);
+            if let Some(info) = map_full {
+                // `OuterGuard` has dropped and released L2 + L3; grow idempotently and PROPAGATE any
+                // grow failure (e.g. DurabilityFailed/Poisoned/Corrupted) so callers never receive a
+                // misleadingly retryable STORAGE_FULL when growth cannot succeed.
+                eng.gate().grow_map(Some(info.map_size_before.saturating_mul(2)))?;
+                op.record_growth();
+            }
+            Ok(result?.0)
+        });
+        op.ended(res)
     }
 
     fn transact_scoped_with_receipt<R>(
@@ -790,42 +801,47 @@ impl Database {
                 })
             });
         }
-        // Single choke point: standalone batches also route through `transact_scoped_with_receipt` so host/JS
-        // `beforeCommit` hooks enjoy identical RYOW `get`/`query`/`nextCounter`/`pendingCommitSeq` and we return
-        // the exact committed `(commit_seq, CommitReceipt)` (never a phantom seq on empty/no-op batches!).
-        // Retries automatically strictly on LMDB `MDB_MAP_FULL` by doubling `map_size` once per attempt under
-        // L2 `MapGate::write()` (avoiding redundant Grouped fsync pairs).
-        let (created_ids, committed) = 'retry: {
-            for attempt in 0..=8 {
-                match self.transact_scoped_with_receipt(&eng, TransactOptions::default(), || {
-                    self.with_active_ctx_mut(|ctx| ctx.exec_batch_and_flush(ops))
-                }) {
-                    (Ok(res), _) => break 'retry res,
-                    (Err(err), Some(info)) if err.is_map_full() => {
-                        let target = info.map_size_before.saturating_mul(2);
-                        eng.gate().grow_map(Some(target))?;
-                        if info.hooks_invoked || attempt == 8 {
-                            // Never silently re-run `beforeCommit` hooks (or loop past 8 retries):
-                            // the map has grown once; surface `STORAGE_FULL` so the caller explicitly retries.
-                            return Err(err);
+        let op = crate::diagnostics::Op::write(eng.gate().mode());
+        let res = op.in_scope(|| {
+            // Single choke point: standalone batches also route through `transact_scoped_with_receipt` so host/JS
+            // `beforeCommit` hooks enjoy identical RYOW `get`/`query`/`nextCounter`/`pendingCommitSeq` and we return
+            // the exact committed `(commit_seq, CommitReceipt)` (never a phantom seq on empty/no-op batches!).
+            // Retries automatically strictly on LMDB `MDB_MAP_FULL` by doubling `map_size` once per attempt under
+            // L2 `MapGate::write()` (avoiding redundant Grouped fsync pairs).
+            let (created_ids, committed) = 'retry: {
+                for attempt in 0..=8 {
+                    match self.transact_scoped_with_receipt(&eng, TransactOptions::default(), || {
+                        self.with_active_ctx_mut(|ctx| ctx.exec_batch_and_flush(ops))
+                    }) {
+                        (Ok(res), _) => break 'retry res,
+                        (Err(err), Some(info)) if err.is_map_full() => {
+                            let target = info.map_size_before.saturating_mul(2);
+                            eng.gate().grow_map(Some(target))?;
+                            op.record_growth();
+                            if info.hooks_invoked || attempt == 8 {
+                                // Never silently re-run `beforeCommit` hooks (or loop past 8 retries):
+                                // the map has grown once; surface `STORAGE_FULL` so the caller explicitly retries.
+                                return Err(err);
+                            }
                         }
+                        (Err(err), _) => return Err(err),
                     }
-                    (Err(err), _) => return Err(err),
                 }
-            }
-            unreachable!("retry loop returns on final attempt")
-        };
-        let (commit_seq, receipt) = match committed {
-            Some((seq, receipt)) => (seq, receipt),
-            None => {
-                let (ro, _) = eng.begin_read_pinned()?;
-                let seq = read_commit_seq(&ro, &eng.dbs())?;
-                let txnid = ro.txnid();
-                drop(ro);
-                (seq, elmdb_storage::CommitReceipt { txnid, roots_sha256: [0u8; 32] })
-            }
-        };
-        Ok(BatchOutcome { commit_seq, receipt, created_ids, summary: None })
+                unreachable!("retry loop returns on final attempt")
+            };
+            let (commit_seq, receipt) = match committed {
+                Some((seq, receipt)) => (seq, receipt),
+                None => {
+                    let (ro, _) = eng.begin_read_pinned()?;
+                    let seq = read_commit_seq(&ro, &eng.dbs())?;
+                    let txnid = ro.txnid();
+                    drop(ro);
+                    (seq, elmdb_storage::CommitReceipt { txnid, roots_sha256: [0u8; 32] })
+                }
+            };
+            Ok(BatchOutcome { commit_seq, receipt, created_ids, summary: None })
+        });
+        op.ended(res)
     }
 
     /// Decodes a binary `elmdb-wire` batch buffer, executes it atomically, and returns `BatchResult`.
@@ -1292,15 +1308,19 @@ impl Database {
         let eng = self.enter_op()?;
         self.require_writable()?;
         self.forbid_inside_txn("rebuild")?;
-        let schema = self.fresh_schema(&eng)?;
-        let idx_id = match index_name {
-            Some(name) => Some(resolve_unique_index_id(&schema, name)?),
-            None => None,
-        };
-        let (_, mr) = self.registry.rebuild_with_receipt(&eng, idx_id)?;
-        self.query_engine.clear_cache();
-        self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, now_unix_ms());
-        Ok(())
+        let op = crate::diagnostics::Op::rebuild(index_name, eng.gate().mode());
+        let res = op.in_scope(|| {
+            let schema = self.fresh_schema(&eng)?;
+            let idx_id = match index_name {
+                Some(name) => Some(resolve_unique_index_id(&schema, name)?),
+                None => None,
+            };
+            let (_, mr) = self.registry.rebuild_with_receipt(&eng, idx_id)?;
+            self.query_engine.clear_cache();
+            self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, now_unix_ms());
+            Ok(())
+        });
+        op.ended(res)
     }
 
     /// Destroys all entities belonging to an archived type in a single atomic transaction.
@@ -1594,7 +1614,7 @@ fn read_row_resolved_in_txn<R: KvRead>(
     let Some(stored) = read_stored_row(ro, schema, dbs, ek)? else {
         return Ok(None);
     };
-    let mut cache: HashMap<EntityKey, String> = HashMap::new();
+    let mut cache: FxHashMap<EntityKey, String> = FxHashMap::default();
     let mut resolve_key = |k: EntityKey| -> Result<String> {
         if let Some(cached) = cache.get(&k) {
             return Ok(cached.clone());
@@ -1621,7 +1641,7 @@ fn read_edges_resolved_in_txn<R: KvRead>(
     if matches!(dir, EdgeDir::In | EdgeDir::Both) {
         raw.extend(read_relations_in_in_txn(ro, schema, dbs, ext_id, rel_kind)?);
     }
-    let mut cache: HashMap<EntityKey, String> = HashMap::new();
+    let mut cache: FxHashMap<EntityKey, String> = FxHashMap::default();
     let mut out = Vec::with_capacity(raw.len());
     for e in &raw {
         let src_id = if let Some(s) = cache.get(&e.src) {

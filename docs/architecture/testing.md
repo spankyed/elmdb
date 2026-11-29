@@ -209,6 +209,38 @@ produces a fast wrong number:
 - **`@elmdb/ears` benchmarks (`packages/ears/bench/{ears.bench.ts,text.bench.ts,heap.ts,watch-stress.ts}`):** run via
   `npm run bench -w @elmdb/ears`, `npm run bench:heap -w @elmdb/ears`, and `npm run bench:watch -w @elmdb/ears`.
 
+## Instruction counts
+
+- **Deterministic Callgrind suite (`crates/elmdb/benches/instructions.rs`, Linux only):** runs each shared
+  self-verifying operation (`key_encode`, `value_rebuild`, `text_rebuild`, `export`, `indexed_limit`, `read_bytes`,
+  `small_write`, `graph`, `rank_drain`, `rank_build`) once under Valgrind Callgrind via `gungraun =0.20.0`.
+- **Forward-only `mmap` bump allocator:** lives strictly inside `benches/instructions.rs` (`#![forbid(unsafe_code)]`
+  stays intact across all 10 pure-Rust library crates) so Rust allocation instruction counts never drift with glibc
+  heap layout or CPU model, and `bump_allocation` can be counted separately by `scripts/callgrind.py`.
+- **`full.yml` `instructions` job (`scripts/instruction-counts.py HEAD^1`):** diffs `HEAD^1` vs. `HEAD` and posts a
+  Markdown table to `GITHUB_STEP_SUMMARY` (reporting without failing unless a build/run breaks or Valgrind counts `0`
+  instructions).
+- **`.github/workflows/instruction-determinism.yml` (`scripts/instruction-determinism.py`):** manual dispatch running
+  the same binary across 8 runners and checking every gated case in `scripts/instruction_gates.py` stays within
+  `max(300, 0.05%)` instructions and spends identically on `bump_allocation`.
+
+## Diagnostics
+
+- **Coarse opt-in spans (`crates/elmdb/src/diagnostics.rs`, `feature = "diagnostics"`, off by default):** reports one
+  `tracing` span per `write`, `transact`, or `rebuild` carrying only schema names, durability mode, map-growth count,
+  outcome (`durable`, `committed`, `failed`, `abandoned`), `error` code, and `elapsed_us` — never entity values, IDs,
+  query payloads, or paths.
+- **Zero-cost default builds:** `cargo xtask check-diagnostics-off` proves default workspace builds do not depend on
+  `tracing` in `elmdb`.
+- **CI & Callgrind overhead gate:**
+  - `ci.yml`'s `checks` job runs `cargo clippy` and `cargo nextest run -p elmdb --features diagnostics --profile ci`
+    (including `crates/elmdb/tests/diagnostics.rs` proving the engine never installs a collector itself and never leaks
+    user data).
+  - `full.yml`'s `diagnostics` job runs `python3 -B scripts/test-callgrind.py` and `python3 scripts/diagnostics-overhead.py`,
+    measuring every benchmarked operation without `diagnostics` vs. with `diagnostics` (no collector installed) and
+    failing if any gated operation grows by more than `max(300, 0.05%)` instructions or spends a single extra
+    instruction in `bump_allocation`.
+
 ## Build directories & temporary files
 
 - `.cargo/config.toml` points `TMPDIR` / `TMP` / `TEMP` at the checkout's `tmp/` directory.
@@ -221,7 +253,8 @@ produces a fast wrong number:
 - **`ci.yml`** runs Linux checks (`checks`, `heap`, `repo`, `loom`, `shuttle`), fast-tier platforms (`macos-15` arm64,
   `windows-latest` x64 via `platforms.yml`), and `@elmdb/ears` across Linux/macOS/Windows; `ci-pass` gates merges.
 - **`full.yml`** runs the complete platform matrix (Linux glibc/musl x64 & arm64, macOS arm64 & x64, Windows x64)
-  testing each built binary across Node 22.17.0, Node 24, and Electron 37.2.4 (`scripts/runtime-binding.cjs`);
+  testing each built binary across Node 22.17.0, Node 24, and Electron 37.2.4 (`scripts/runtime-binding.cjs`), plus
+  Linux Valgrind Callgrind `instructions` (diff vs. `HEAD^1`) and `diagnostics` (uncollected overhead gate);
   `full-pass` gates ready-for-review PRs.
 - **`release.yml`** builds manylinux_2_28 glibc, Alpine musl, macOS, and static-CRT Windows platform packages, generates
   CycloneDX SBOMs, and runs `scripts/release-smoke.mjs` on every target.
