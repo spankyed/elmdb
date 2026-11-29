@@ -1759,4 +1759,36 @@ mod tests {
         assert_eq!(ro.get(kv, b"alpha").unwrap(), Some(b"one".as_slice()));
         assert_eq!(ro.get(ints, &42u64.to_ne_bytes()).unwrap(), Some(b"answer".as_slice()));
     }
+
+    #[test]
+    fn open_failure_after_env_open_closes_env_and_releases_files() {
+        use elmdb_storage::{DbFlags, DurabilityGate, DurabilityMode, OsVfs};
+
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let rw = LmdbStore::open(dir.path(), LmdbConfig { max_dbs: 8, ..LmdbConfig::default() }).unwrap();
+            let (gate, _) = DurabilityGate::open(rw, OsVfs::new(), dir.path(), DurabilityMode::Unsafe).unwrap();
+            let mut w = gate.begin_write().unwrap();
+            for name in ["sub_a", "sub_b", "sub_c"] {
+                let db = w.open_subdb(name, DbFlags::DEFAULT).unwrap();
+                w.put(db, b"k", b"v").unwrap();
+            }
+            w.commit().unwrap();
+        }
+
+        // `mdb_env_open` succeeds and maps `data.mdb`, then `preopen_existing_subdbs` fails with `DbsFull`.
+        // Cleanup must still call `mdb_env_close` when `map_broken` is false so file handles and mappings
+        // are released (which Windows enforces on `remove_file`).
+        let err = LmdbStore::open(dir.path(), LmdbConfig { max_dbs: 1, ..LmdbConfig::default() })
+            .err()
+            .expect("expected DbsFull error");
+        assert!(matches!(err, StorageError::DbsFull { max_dbs: 1 }), "expected DbsFull, got {err:?}");
+
+        std::fs::remove_file(dir.path().join("data.mdb"))
+            .expect("failed open must close env and release data.mdb mapping");
+        let lock_path = dir.path().join("lock.mdb");
+        if lock_path.exists() {
+            std::fs::remove_file(lock_path).expect("failed open must close env and release lock.mdb handle");
+        }
+    }
 }
