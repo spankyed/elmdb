@@ -187,7 +187,7 @@ pub struct GraphBuildOpts<'a> {
 
 impl Default for GraphBuildOpts<'_> {
     fn default() -> Self {
-        Self { max_heap_bytes: 16 * 1024 * 1024, cancel: None, include_trashed: false }
+        Self { max_heap_bytes: crate::exec::DEFAULT_MAX_HEAP_BYTES, cancel: None, include_trashed: false }
     }
 }
 

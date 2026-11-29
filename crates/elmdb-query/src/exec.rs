@@ -37,8 +37,8 @@ use crate::optimizer::{
 /// L1-cache-resident working batch (`256 * 8 B = 2 KiB` keys + `256 * 8 B = 2 KiB` scores).
 pub const BATCH_SIZE: usize = 256;
 
-/// Default hard memory ceiling for sorts, hashes, and BFS frontiers (`16 MiB`).
-pub const DEFAULT_MAX_HEAP_BYTES: usize = 16 * 1024 * 1024;
+/// Default hard memory ceiling for sorts, hashes, materialized rows, and BFS frontiers (`64 MiB`).
+pub const DEFAULT_MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
 /// Default hard traversal visited-node ceiling.
 pub const DEFAULT_MAX_TRAVERSAL_VISITED: usize = 1_000_000;
 
@@ -2600,4 +2600,16 @@ pub fn hash_canonical_value(val: &CanonicalValue) -> u64 {
         }
     }
     h
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn default_heap_budget_is_64_mib() {
+        assert_eq!(DEFAULT_MAX_HEAP_BYTES, 64 * 1024 * 1024);
+        assert_eq!(ExecBudgets::default().max_heap_bytes, 64 * 1024 * 1024);
+        assert_eq!(GraphBuildOpts::default().max_heap_bytes, 64 * 1024 * 1024);
+    }
 }

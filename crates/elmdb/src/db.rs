@@ -169,6 +169,13 @@ pub enum BackupInto {
     Backups,
 }
 
+/// Primary entity or relation record yielded sequentially by [`Database::visit_primary`].
+#[derive(Debug, Clone)]
+pub enum PrimaryRecord {
+    Entity(StoredRow),
+    Relation(StoredEdge),
+}
+
 /// Unified embedded elmdb v2 database handle (thread-safe, MVCC lock-free reads, serialized writes).
 ///
 /// Holding `engine` inside `DbLifecycle<EngineHandle>` with a `SeqCst` handshake + `Condvar` drain
@@ -1497,6 +1504,31 @@ impl Database {
         eng.restore_loaded_extra_fields(extras)
     }
 
+    /// Streams all primary entities and outgoing relations from a single pinned MVCC read snapshot
+    /// with O(out_degree) working memory per entity.
+    pub fn visit_primary(&self, mut on_record: impl FnMut(PrimaryRecord) -> Result<()>) -> Result<()> {
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("visit_primary")?;
+        let (ro, schema) = eng.begin_read_pinned()?;
+        let dbs = eng.dbs();
+        let mut cur = ro.cursor(dbs.entities)?;
+        let mut item = cur.first()?;
+        while let Some((k, _)) = item {
+            if k.len() == 8 {
+                let ek = EntityKey::from_ne_bytes(k.try_into().expect("8"));
+                if let Some(row) = read_stored_row(&ro, &schema, &dbs, ek)? {
+                    let ext_id = row.id.clone();
+                    on_record(PrimaryRecord::Entity(row))?;
+                    for edge in read_relations_out_in_txn(&ro, &schema, &dbs, &ext_id, None)? {
+                        on_record(PrimaryRecord::Relation(edge))?;
+                    }
+                }
+            }
+            item = cur.next()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn snapshot_for_dump(&self) -> Result<DumpSnapshot> {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("dump")?;
@@ -2318,5 +2350,77 @@ mod tests {
 
         assert!(db.get_row("outer").unwrap().is_some());
         assert!(db.get_row("inner").unwrap().is_none(), "panicking nested transact must roll back its savepoint");
+    }
+
+    #[test]
+    fn visit_primary_streams_entities_and_relations_and_enforces_contracts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "types": { "Doc": { "fields": { "title": { "type": "string" } } } },
+            "relations": { "refs": { "cardinality": "manyToMany" } }
+        }))
+        .unwrap();
+        db.set_schema(&schema).unwrap();
+        db.execute_batch(&[
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("d1".into()),
+                fields: vec![("title".into(), CanonicalValue::String("one".into()))],
+            },
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("d2".into()),
+                fields: vec![("title".into(), CanonicalValue::String("two".into()))],
+            },
+            WireOp::Link {
+                source: EntityTarget::ExternalId("d1".into()),
+                rel_kind: "refs".into(),
+                target: EntityTarget::ExternalId("d2".into()),
+                weight: None,
+                info: Some(CanonicalValue::String("payload".into())),
+            },
+        ])
+        .unwrap();
+
+        let mut entities = 0usize;
+        let mut relations = 0usize;
+        db.visit_primary(|rec| {
+            match rec {
+                PrimaryRecord::Entity(r) => {
+                    assert!(r.id == "d1" || r.id == "d2");
+                    entities += 1;
+                }
+                PrimaryRecord::Relation(e) => {
+                    assert_eq!(e.kind_name, "refs");
+                    relations += 1;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((entities, relations), (2, 1));
+
+        // Propagates callback error immediately from both Entity and Relation callbacks.
+        let err = db
+            .visit_primary(|_| Err(ElmdbError::new(ErrorCode::Cancelled, "stop entity")))
+            .expect_err("entity callback error must abort visit_primary");
+        assert_eq!(err.code, ErrorCode::Cancelled);
+
+        let rel_err = db
+            .visit_primary(|rec| match rec {
+                PrimaryRecord::Entity(_) => Ok(()),
+                PrimaryRecord::Relation(_) => Err(ElmdbError::new(ErrorCode::Cancelled, "stop relation")),
+            })
+            .expect_err("relation callback error must abort visit_primary");
+        assert_eq!(rel_err.code, ErrorCode::Cancelled);
+
+        // Forbidden inside an active transact_scoped.
+        let in_txn = db.transact_scoped(TransactOptions::default(), || db.visit_primary(|_| Ok(())));
+        assert!(in_txn.is_err());
+
+        // Forbidden after close().
+        db.close().unwrap();
+        assert_eq!(db.visit_primary(|_| Ok(())).unwrap_err().code, ErrorCode::Closed);
     }
 }

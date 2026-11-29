@@ -1,0 +1,147 @@
+// Sustains continuous writes while declarative live watches drain through `WatchPump`, measuring
+// commit throughput, event-loop delay, watch convergence, and delivery latency:
+// `npm run bench:watch -w @elmdb/ears [--seconds N] [--tasks N] [--no-views]`.
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
+import type { Schema } from '../src/index.ts';
+
+const DIST = '../dist/index.js';
+const DIST_LMDB = '../dist/lmdb/index.js';
+const { createEarsEngine } = await import(DIST) as typeof import('../src/index.ts');
+const { openDatabase } = await import(DIST_LMDB) as typeof import('../src/lmdb/index.ts');
+
+const args = process.argv.slice(2);
+const flag = (name: string, fallback: number) => {
+  const idx = args.indexOf(name);
+  return idx >= 0 ? Number(args[idx + 1]) : fallback;
+};
+const SECONDS = flag('--seconds', 3);
+const TASKS = flag('--tasks', 5_000);
+const HOT = Math.min(20, TASKS);
+const NO_VIEWS = args.includes('--no-views');
+const STATUSES = ['open', 'done', 'blocked'] as const;
+
+const schema: Schema = {
+  types: {
+    Task: {
+      fields: {
+        title: { type: 'string' },
+        status: { type: 'string' },
+        rank: { type: 'integer' },
+      },
+      indexes: {
+        byStatus: { kind: 'value', fields: ['status'] },
+        byRank: { kind: 'value', fields: ['rank'] },
+      },
+    },
+  },
+  relations: {},
+};
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ears-watch-stress-'));
+const database = openDatabase({
+  path: path.join(dir, 'ears-db'),
+  schema,
+  durability: 'grouped',
+  buildPolicy: 'eager',
+  mapSizeBytes: 256 * 1024 * 1024,
+});
+const engine = createEarsEngine({ database });
+
+try {
+  const ids = Array.from({ length: TASKS }, (_, i) => `Task-${String(i).padStart(5, '0')}`);
+  for (let start = 0; start < TASKS; start += 1_000) {
+    engine.batch((b) => {
+      for (let i = start; i < Math.min(start + 1_000, TASKS); i++) {
+        b.create('Task', { title: `Task ${i}`, status: STATUSES[i % 3], rank: i }, ids[i]);
+      }
+    });
+  }
+  const hot = ids.filter((_, i) => i % 3 === 0).slice(0, HOT);
+
+  const views = {
+    row: {
+      read: () => engine.query.ids([hot[0]!]).all(),
+      watch: (onValue: (v: unknown) => void) => engine.query.ids([hot[0]!]).watch(onValue),
+    },
+    page: {
+      read: () => engine.query.of('Task').where('status', 'open').limit(50).all(['rank']),
+      watch: (onValue: (v: unknown) => void) =>
+        engine.query.of('Task').where('status', 'open').limit(50).watch(onValue, { fields: ['rank'] }),
+    },
+    ordered: {
+      read: () => engine.query.of('Task').where('status', 'open').orderBy('rank').limit(50).all(['rank']),
+      watch: (onValue: (v: unknown) => void) =>
+        engine.query.of('Task').where('status', 'open').orderBy('rank').limit(50).watch(onValue, { fields: ['rank'] }),
+    },
+  };
+  type Name = keyof typeof views;
+
+  const stats = Object.fromEntries(Object.keys(views).map((name) => [name, {
+    deliveries: 0,
+    last: undefined as unknown,
+  }])) as Record<Name, { deliveries: number; last: unknown }>;
+
+  let measuring = false;
+  const handles = (NO_VIEWS ? [] : Object.keys(views) as Name[]).map((name) =>
+    views[name].watch((value) => {
+      stats[name].last = value;
+      if (measuring) stats[name].deliveries++;
+    }));
+  engine.watches.flushSync();
+
+  const delay = monitorEventLoopDelay({ resolution: 1 });
+  measuring = true;
+  delay.enable();
+  const cpu = process.cpuUsage();
+  const started = performance.now();
+  let commits = 0;
+  await new Promise<void>((resolve) => {
+    const step = () => {
+      if (performance.now() - started >= SECONDS * 1000) {
+        resolve();
+        return;
+      }
+      engine.patch(hot[commits % HOT]!, { rank: -commits });
+      commits++;
+      setImmediate(step);
+    };
+    setImmediate(step);
+  });
+  const writing = performance.now() - started;
+  engine.watches.flushSync();
+  const settledMs = performance.now() - started - writing;
+  delay.disable();
+  const used = process.cpuUsage(cpu);
+  measuring = false;
+
+  const converged = NO_VIEWS || (Object.keys(views) as Name[]).every(
+    (name) => JSON.stringify(stats[name].last) === JSON.stringify(views[name].read()),
+  );
+  if (!converged) throw new Error('One or more watches did not converge to current read state');
+
+  const seconds = writing / 1000;
+  console.log(JSON.stringify({
+    date: new Date().toISOString(),
+    conditions: `${os.cpus()[0]?.model ?? os.arch()}, ${os.cpus().length} cores, load ${os.loadavg().map((l) => l.toFixed(1)).join('/')}, node ${process.version}, ${TASKS} tasks, ${SECONDS}s writer, grouped durability`,
+    commitsPerSecond: Math.round(commits / seconds),
+    coreShare: Number(((used.user + used.system) / 1000 / (writing + settledMs)).toFixed(2)),
+    eventLoopDelayMs: {
+      p50: Number((delay.percentile(50) / 1e6).toFixed(2)),
+      p99: Number((delay.percentile(99) / 1e6).toFixed(2)),
+      max: Number((delay.max / 1e6).toFixed(2)),
+    },
+    settledMs: Number(settledMs.toFixed(1)),
+    converged,
+    views: Object.fromEntries((NO_VIEWS ? [] : Object.keys(views) as Name[]).map((name) => [
+      name,
+      { deliveries: stats[name].deliveries, deliveriesPerSecond: Math.round(stats[name].deliveries / seconds) },
+    ])),
+  }));
+  for (const handle of handles) handle.stop();
+} finally {
+  database.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+}
