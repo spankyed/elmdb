@@ -469,6 +469,7 @@ mod tests {
                 drop(_outer_clone);
             });
             let spans = heard(&collector);
+            assert!(!spans.iter().any(|s| s["span"] == "ignored"), "Collector::enabled must filter non-elmdb targets");
             let by_name = |name: &str| spans.iter().find(|s| s["span"] == name).cloned();
             let outer = by_name("outer").expect("outer closed after clone dropped");
             assert_eq!(outer["dbg_val"], "42");

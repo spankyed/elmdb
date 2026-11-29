@@ -320,14 +320,13 @@ fn decompress_zstd_bounded(compressed: &[u8], expected_len: usize, max_bytes: us
         let mut in_pos = 0usize;
         loop {
             out.reserve(expected_len.saturating_sub(out.len()).clamp(1, ZSTD_CHUNK_CAP));
-            let before_len = out.len();
+            let before = (in_pos, out.len());
             let mut input = InBuffer::around(&compressed[in_pos..]);
-            let mut output = OutBuffer::around_pos(&mut out, before_len);
+            let mut output = OutBuffer::around_pos(&mut out, before.1);
             let remaining = dec
                 .run(&mut input, &mut output)
                 .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("zstd decompress failed: {e}")))?;
-            let bytes_read = input.pos();
-            in_pos += bytes_read;
+            in_pos += input.pos();
             if out.len() > expected_len {
                 return Err(ElmdbError::new(
                     ErrorCode::Corrupted,
@@ -337,7 +336,7 @@ fn decompress_zstd_bounded(compressed: &[u8], expected_len: usize, max_bytes: us
             if remaining == 0 {
                 break;
             }
-            if bytes_read == 0 && out.len() == before_len {
+            if (in_pos, out.len()) == before {
                 return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated zstd frame"));
             }
         }
@@ -753,6 +752,13 @@ mod tests {
         assert_eq!(
             decompress_zstd_bounded(&with_trailing, large_plain.len(), MAX_DECOMPRESSED_BYTES).unwrap_err().code,
             ErrorCode::Corrupted
+        );
+        // Highly compressible > 128 KiB payload ensures multi-chunk draining after all input is consumed.
+        let repeat_plain = vec![b'A'; 160 * 1024];
+        let repeat_comp = zstd::bulk::compress(&repeat_plain, 1).unwrap();
+        assert_eq!(
+            decompress_zstd_bounded(&repeat_comp, repeat_plain.len(), MAX_DECOMPRESSED_BYTES).unwrap(),
+            repeat_plain
         );
         // Empty compressed payload.
         assert_eq!(decompress_zstd_bounded(&[], 0, MAX_DECOMPRESSED_BYTES).unwrap_err().code, ErrorCode::Corrupted);
