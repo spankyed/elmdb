@@ -136,6 +136,11 @@ fn macos_boot_id() -> Option<BootId> {
 }
 
 #[cfg(windows)]
+fn is_valid_timeofday_query(status: i32, ret_len: u32, expected: usize) -> bool {
+    status >= 0 && (ret_len as usize) >= expected
+}
+
+#[cfg(windows)]
 fn windows_boot_id() -> Option<BootId> {
     #[repr(C)]
     #[allow(dead_code)]
@@ -169,7 +174,7 @@ fn windows_boot_id() -> Option<BootId> {
             &mut ret_len,
         )
     };
-    if status >= 0 && (ret_len as usize) >= std::mem::size_of::<SystemTimeOfDayInformation>() {
+    if is_valid_timeofday_query(status, ret_len, std::mem::size_of::<SystemTimeOfDayInformation>()) {
         // SAFETY: `NtQuerySystemInformation` succeeded (`NT_SUCCESS(status)`).
         let info = unsafe { info.assume_init() };
         let mut h = Sha256::new();
@@ -1366,5 +1371,21 @@ mod tests {
         let _rw = store.begin_write(store.lock_map_read()).unwrap();
         let err = adopt_unshared_map_size(store.inner.env.as_ptr(), store.map_size(), store.inner.max_dbs).unwrap_err();
         assert!(matches!(err, StorageError::InvalidState(_) | StorageError::Io(_)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_boot_id_and_timeofday_check_work() {
+        use super::{is_valid_timeofday_query, windows_boot_id};
+
+        assert!(is_valid_timeofday_query(0, 48, 48));
+        assert!(is_valid_timeofday_query(1, 56, 48));
+        assert!(!is_valid_timeofday_query(-1, 48, 48));
+        assert!(!is_valid_timeofday_query(0, 47, 48));
+        assert!(!is_valid_timeofday_query(-1, 0, 48));
+
+        let first = windows_boot_id().expect("NtQuerySystemInformation must succeed on Windows");
+        let second = windows_boot_id().expect("second boot_id call must succeed");
+        assert_eq!(first, second, "Windows boot_id must be stable within a boot");
     }
 }

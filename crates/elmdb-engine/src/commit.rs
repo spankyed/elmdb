@@ -3311,6 +3311,23 @@ pub fn read_packed_row<R: KvRead>(txn: &R, dbs: &SystemDbs, key: EntityKey) -> R
     Ok(Some(packed))
 }
 
+/// Reads and decodes only the declared fields matching `include`, skipping unprojected fields,
+/// blobs, and `ExtraFields`.
+pub fn read_packed_row_projected<R: KvRead, P: Fn(FieldId) -> bool>(
+    txn: &R,
+    dbs: &SystemDbs,
+    key: EntityKey,
+    include: P,
+) -> Result<Option<PackedRow>> {
+    let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
+        return Ok(None);
+    };
+    let packed = crate::row::decode_row_projected(raw, include, |fid| {
+        Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned))
+    })?;
+    Ok(Some(packed))
+}
+
 /// Scans outgoing edges `(target_entity, weight, kind)` from `src` filtered to `kinds` (empty = all kinds)
 /// directly over `adj_out` with zero string allocations!
 pub fn scan_adj_out_raw<R: KvRead>(
@@ -3645,4 +3662,56 @@ fn read_adj_edges<R: KvRead>(
         entry = cur.next()?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod projected_read_tests {
+    use super::*;
+    use crate::catalog::{RawField, RawFieldKind, RawSchema, RawType};
+    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
+    use elmdb_storage::{BootId, DurabilityMode};
+
+    #[test]
+    fn read_packed_row_projected_loads_selected_spilled_blob_and_returns_none_for_missing() {
+        let (engine, _) = Engine::open(
+            SimKvStore::new(SimKvConfig::default()),
+            SimVfs::new(BootId([9; 16])),
+            SimClock::new(1),
+            std::path::PathBuf::from("/sim-projected-blob"),
+            DurabilityMode::Strict,
+        )
+        .unwrap();
+
+        let mut fields = BTreeMap::new();
+        fields.insert("keep".into(), RawField { kind: RawFieldKind::Bytes, optional: false, nullable: false });
+        fields.insert("skip".into(), RawField { kind: RawFieldKind::Bytes, optional: false, nullable: false });
+        let mut types = BTreeMap::new();
+        types.insert("BlobDoc".into(), RawType { fields, ..Default::default() });
+        engine.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+
+        let big_keep = vec![0xABu8; 70 * 1024];
+        let big_skip = vec![0xCDu8; 70 * 1024];
+        engine
+            .execute_batch(&[WireOp::Create {
+                type_name: "BlobDoc".into(),
+                external_id: Some("b1".into()),
+                fields: vec![
+                    ("keep".into(), CanonicalValue::Bytes(big_keep.clone())),
+                    ("skip".into(), CanonicalValue::Bytes(big_skip)),
+                ],
+            }])
+            .unwrap();
+
+        let (ro, compiled) = engine.begin_read_pinned().unwrap();
+        let dbs = engine.dbs();
+        let td = compiled.type_by_name("BlobDoc").unwrap();
+        let keep_id = td.field_by_name("keep").unwrap().id;
+        let ek = lookup_ext_id_in_txn(&ro, &dbs, "b1").unwrap().unwrap();
+
+        assert!(read_packed_row_projected(&ro, &dbs, EntityKey(999_999), |_| true).unwrap().is_none());
+        let row = read_packed_row_projected(&ro, &dbs, ek, |fid| fid == keep_id).unwrap().unwrap();
+        assert_eq!(row.fields.len(), 1);
+        assert_eq!(row.fields.get(&keep_id), Some(&CanonicalValue::Bytes(big_keep)));
+        assert!(row.extra.is_empty());
+    }
 }

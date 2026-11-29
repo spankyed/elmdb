@@ -20,14 +20,16 @@ BASELINE = "base"
 
 base = sys.argv[1]
 root = Path.cwd()
-# Both runs write one fresh directory, so HEAD's finds BASE's baseline and no earlier run's counts; and build into one
-# target, so HEAD's build is incremental
+# Both runs write one fresh GUNGRAUN_HOME so HEAD's finds BASE's baseline and no earlier run's counts.
+# Each worktree MUST use its own CARGO_TARGET_DIR: `git worktree add` gives BASE newer file mtimes than
+# the checked-out HEAD tree, which otherwise tricks Cargo's fingerprint check into skipping HEAD's rebuild.
 home = Path(os.environ.get("GUNGRAUN_HOME") or tempfile.mkdtemp(prefix="instruction-counts-"))
 home.mkdir(parents=True, exist_ok=True)
-env = linked_for_valgrind({**os.environ, "GUNGRAUN_HOME": str(home), "CARGO_TARGET_DIR": str(root / "target")})
+base_env = linked_for_valgrind({**os.environ, "GUNGRAUN_HOME": str(home)})
 
 
-def bench(cwd, *args):
+def bench(cwd, target_dir, *args):
+    env = {**base_env, "CARGO_TARGET_DIR": str(target_dir)}
     run = subprocess.run(["cargo", "bench", "-p", "elmdb", "--bench", "instructions", "--", *args], cwd=cwd, env=env)
     if run.returncode != 0:
         sys.exit(f"the instruction-count benchmark failed in {cwd} with exit code {run.returncode}")
@@ -37,14 +39,15 @@ compared = subprocess.run(["git", "cat-file", "-e", f"{base}:{BENCH}"]).returnco
 if compared:
     with tempfile.TemporaryDirectory() as scratch:
         tree = Path(scratch) / "base"
+        base_target = Path(scratch) / "target"
         subprocess.check_call(["git", "worktree", "add", "--detach", str(tree), base])
         try:
-            bench(tree, f"--save-baseline={BASELINE}")
+            bench(tree, base_target, f"--save-baseline={BASELINE}")
         finally:
             subprocess.check_call(["git", "worktree", "remove", "--force", str(tree)])
-    bench(root, f"--baseline={BASELINE}", "--save-summary=json")
+    bench(root, root / "target", f"--baseline={BASELINE}", "--save-summary=json")
 else:
-    bench(root, "--save-summary=json")
+    bench(root, root / "target", "--save-summary=json")
 
 rows = []
 for summary in sorted(home.rglob("summary.json")):

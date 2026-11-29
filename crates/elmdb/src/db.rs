@@ -959,6 +959,16 @@ impl Database {
         read_row_resolved_in_txn(&ro, &schema, &eng.dbs(), ext_id)
     }
 
+    /// Reads and resolves a single field of `ext_id` via O(log F) `FieldDir` binary search
+    /// without decoding sibling fields (joining an active transaction when present).
+    pub fn get_field(&self, ext_id: &str, field_name: &str) -> Result<Option<CanonicalValue>> {
+        let eng = self.enter_op()?;
+        if self.has_active_txn() {
+            return self.with_active_ctx(|ctx| ctx.get_field(ext_id, field_name));
+        }
+        eng.get_field(ext_id, field_name)
+    }
+
     /// Reads edges for `ext_id` inside ONE single pinned snapshot (or active txn).
     pub fn get_edges(&self, ext_id: &str, rel_kind: Option<&str>, dir: EdgeDir) -> Result<Vec<StoredEdge>> {
         let eng = self.enter_op()?;
@@ -2442,5 +2452,60 @@ mod tests {
         // Forbidden after close().
         db.close().unwrap();
         assert_eq!(db.visit_primary(|_| Ok(())).unwrap_err().code, ErrorCode::Closed);
+    }
+
+    #[test]
+    fn open_read_only_propagates_flag_to_lmdb_store_and_get_field_works_in_and_out_of_txn() {
+        use elmdb_storage::KvStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "$schema": "https://elmdb.dev/schema/2.json",
+            "types": {
+                "Doc": {
+                    "fields": { "title": { "type": "string" } }
+                }
+            }
+        }))
+        .unwrap();
+        db.set_schema(&schema).unwrap();
+        db.execute_batch(&[WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d1".into()),
+            fields: vec![("title".into(), CanonicalValue::String("v1".into()))],
+        }])
+        .unwrap();
+        assert_eq!(db.get_field("d1", "title").unwrap(), Some(CanonicalValue::String("v1".into())));
+        assert_eq!(db.get_field("d1", "nonexistent").unwrap(), None);
+        assert_eq!(db.get_field("missing", "title").unwrap(), None);
+
+        // RYOW inside an active transaction sees uncommitted writes via `get_field`.
+        db.transact_scoped(TransactOptions::default(), || {
+            db.execute_batch(&[WireOp::Patch {
+                target: EntityTarget::ExternalId("d1".into()),
+                fields: vec![("title".into(), CanonicalValue::String("v2".into()))],
+            }])?;
+            assert_eq!(db.get_field("d1", "title")?, Some(CanonicalValue::String("v2".into())));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.get_field("d1", "title").unwrap(), Some(CanonicalValue::String("v2".into())));
+        db.flush().unwrap();
+        db.close().unwrap();
+
+        // Opening read-only must propagate `read_only: true` all the way to `LmdbStore`, not just `Database`.
+        let ro = Database::open(dir.path(), OpenOptions { read_only: true, ..Default::default() }).unwrap();
+        assert_eq!(ro.get_field("d1", "title").unwrap(), Some(CanonicalValue::String("v2".into())));
+        {
+            let eng = ro.enter_op().unwrap();
+            let store = eng.gate().store();
+            assert!(
+                store.begin_write(store.lock_map_read()).is_err(),
+                "LmdbStore opened with read_only: true must reject write transactions"
+            );
+        }
+        ro.close().unwrap();
+        assert_eq!(ro.get_field("d1", "title").unwrap_err().code, ErrorCode::Closed);
     }
 }

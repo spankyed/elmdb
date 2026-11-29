@@ -672,4 +672,36 @@ mod tests {
         assert_eq!(ref_consumed, buf.len());
         assert!(matches!(vref, ValueRef::ObjectRaw(_)));
     }
+
+    #[test]
+    fn numeric_comparison_and_index_key_boundaries() {
+        // Negative fractional parts test both `frac < 0.0` and `frac == 0.0` branches in `compare_int_float`.
+        assert_eq!(compare_int_float(-1, -1.5), Ordering::Greater);
+        assert_eq!(compare_int_float(-1, -1.0), Ordering::Equal);
+        assert_eq!(compare_int_float(-1, -0.5), Ordering::Less);
+        assert_eq!(compare_int_float(1, 1.5), Ordering::Less);
+        assert_eq!(compare_int_float(1, 1.0), Ordering::Equal);
+
+        // Non-finite floats must return `None` in `compare_numeric` and `encode_numeric_index_key`.
+        let nan = CanonicalValue::Float(f64::NAN);
+        let inf = CanonicalValue::Float(f64::INFINITY);
+        let one_f = CanonicalValue::Float(1.0);
+        let one_i = CanonicalValue::Int(1);
+        assert_eq!(compare_numeric(&nan, &one_f), None);
+        assert_eq!(compare_numeric(&one_f, &nan), None);
+        assert_eq!(compare_numeric(&inf, &one_f), None);
+        assert_eq!(compare_numeric(&one_i, &inf), None);
+        assert_eq!(compare_numeric(&inf, &one_i), None);
+        assert_eq!(encode_numeric_index_key(&nan), None);
+        assert_eq!(encode_numeric_index_key(&inf), None);
+
+        // High-precision integers (> 2^53) verify `delta + 0x8000` bias encoding strictly preserves order.
+        let base = 1i64 << 53;
+        let k_eq = encode_numeric_index_key(&CanonicalValue::Int(base)).unwrap();
+        let k_plus1 = encode_numeric_index_key(&CanonicalValue::Int(base + 1)).unwrap();
+        let k_plus2 = encode_numeric_index_key(&CanonicalValue::Int(base + 2)).unwrap();
+        assert_eq!(k_eq[8..10], 0x8000u16.to_be_bytes());
+        assert_eq!(k_plus1[8..10], 0x8001u16.to_be_bytes());
+        assert!(k_eq < k_plus1 && k_plus1 < k_plus2);
+    }
 }
