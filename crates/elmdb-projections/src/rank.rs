@@ -526,6 +526,9 @@ pub fn drain_rank_chunk_with_receipt<S: KvStore, V: Vfs, C: Clock>(
         if !matches!(def.kind, IndexKind::Rank { .. }) {
             return Err(ElmdbError::new(ErrorCode::InvalidArgument, "index is not a Rank index"));
         }
+        if max_pushes == 0 {
+            return Ok((0, None));
+        }
         if let Some(db) = engine.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
             let mut cur = ro.cursor(db)?;
             let has_dirty = cur.seek_ge(&[TAG_DIRTY])?.is_some_and(|(k, _)| k.first() == Some(&TAG_DIRTY));

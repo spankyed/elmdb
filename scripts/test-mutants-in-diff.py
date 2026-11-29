@@ -469,6 +469,56 @@ class CfgParsingTests(unittest.TestCase):
             self.assertEqual(mid.compiled_out(root, rel, "linux"), {1, 2, 3, 4})
             self.assertEqual(mid.compiled_out(root, rel, "windows"), set())
 
+    def test_angle_brackets_char_literals_block_comments_raw_strings_and_nested_inner_cfg(self):
+        # 1. Generic angle-bracket commas (`Result<(), std::io::Error>`) must not truncate a #[cfg] fn.
+        src_angles = "\n".join([
+            "#[cfg(windows)]",
+            "fn win_res<A, B>() -> Result<(), std::io::Error> {",
+            "    let x = 1;",
+            "    Ok(())",
+            "}",
+            "fn kept() {}",
+        ]) + "\n"
+        self.assertEqual(mid.compiled_out_text(src_angles, "linux"), {1, 2, 3, 4, 5})
+        self.assertEqual(mid.compiled_out_text(src_angles, "windows"), set())
+
+        # 2. Escaped double-quote char literal `'\"'` must not blind subsequent `#[cfg(...)]` attributes.
+        src_escaped_quote = "\n".join([
+            "fn before() -> char { '\\\"' }",
+            "#[cfg(windows)]",
+            "fn win_after() {",
+            "    let x = 1;",
+            "}",
+        ]) + "\n"
+        self.assertEqual(mid.compiled_out_text(src_escaped_quote, "linux"), {2, 3, 4, 5})
+
+        # 3. Char literals (`'}'`), block comments (`/* } */`), and multiline raw strings inside #[cfg] bodies.
+        src_literals = "\n".join([
+            "#[cfg(windows)]",
+            "fn win_tricky() {",
+            "    let c = '}';",
+            "    /* nested /* } */ } */",
+            '    let s = r#"',
+            "    }",
+            '    "#;',
+            "    let tail = 42;",
+            "}",
+            "fn kept() {}",
+        ]) + "\n"
+        self.assertEqual(mid.compiled_out_text(src_literals, "linux"), set(range(1, 10)))
+
+        # 4. Nested `#![cfg(...)]` inside an inline `mod` excludes only that module, not sibling items.
+        src_nested_inner = "\n".join([
+            "fn before() {}",
+            "mod win_only {",
+            "    #![cfg(windows)]",
+            "    pub fn inside() {}",
+            "}",
+            "fn after() {}",
+        ]) + "\n"
+        self.assertEqual(mid.compiled_out_text(src_nested_inner, "linux"), {2, 3, 4, 5})
+        self.assertEqual(mid.compiled_out_text(src_nested_inner, "windows"), set())
+
 
 if __name__ == "__main__":
     unittest.main()

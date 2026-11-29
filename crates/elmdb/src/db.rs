@@ -20,7 +20,7 @@ use elmdb_invalidation::{LiveQueryHub, NextDue, TickResult, WatchId, WatchPolicy
 use elmdb_lmdb::{LmdbConfig, LmdbStore};
 use elmdb_projections::{BuildPolicy, ProjectionRegistry, rank};
 use elmdb_query::{EdgeDir, ExecBudgets, LogicalPlan, QueryEngine, QueryOutput};
-use elmdb_storage::{Clock, DurabilityMode, KvCursor, KvRead, OsVfs, SystemClock};
+use elmdb_storage::{DurabilityMode, KvCursor, KvRead, OsVfs, SystemClock};
 use elmdb_vec::{DEFAULT_DRAIN_BATCH, VectorProjection, drain_pending_batch_with_receipt, read_entity_embeddings};
 use elmdb_wire::{CanonicalValue, ElmdbError, EntityTarget, ErrorCode, Result, WireOp, decode_batch};
 
@@ -119,10 +119,6 @@ thread_local! {
     static ACTIVE_TXNS: RefCell<HashMap<u64, ActiveTxnSlot>> = RefCell::new(HashMap::new());
 }
 
-fn now_unix_ms() -> u64 {
-    u64::try_from(SystemClock::default().now_ms()).unwrap_or(0)
-}
-
 /// Options for opening a `Database`.
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
@@ -177,6 +173,7 @@ pub struct Database {
     registry: Arc<ProjectionRegistry<LmdbStore, OsVfs>>,
     query_engine: QueryEngine,
     hub: LiveQueryHub,
+    last_watch_now_ms: AtomicU64,
     host_hooks: Mutex<Vec<RegisteredHostHook>>,
     next_host_hook_id: AtomicU64,
     dir: PathBuf,
@@ -281,6 +278,7 @@ impl Database {
             registry,
             query_engine: QueryEngine::new(opts.plan_cache_capacity),
             hub,
+            last_watch_now_ms: AtomicU64::new(0),
             host_hooks: Mutex::new(Vec::new()),
             next_host_hook_id: AtomicU64::new(1),
             dir,
@@ -293,6 +291,16 @@ impl Database {
             close_mu: Mutex::new(CloseSync::default()),
             close_cv: Condvar::new(),
         })
+    }
+
+    #[inline]
+    fn observe_watch_clock(&self, now_ms: u64) {
+        self.last_watch_now_ms.fetch_max(now_ms, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn watch_clock_ms(&self) -> u64 {
+        self.last_watch_now_ms.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -455,7 +463,7 @@ impl Database {
         let seq = read_commit_seq(&ro, &eng.dbs())?;
         let maint_seq = read_maint_seq(&ro, &eng.dbs())?;
         drop(ro);
-        self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, now_unix_ms());
+        self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, self.watch_clock_ms());
         self.query_engine.clear_cache();
         Ok(SchemaChange::from_diff(&compiled, &diff))
     }
@@ -469,7 +477,7 @@ impl Database {
         let seq = read_commit_seq(&ro, &eng.dbs())?;
         let maint_seq = read_maint_seq(&ro, &eng.dbs())?;
         drop(ro);
-        self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, now_unix_ms());
+        self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, self.watch_clock_ms());
         self.query_engine.clear_cache();
         Ok(compiled.epoch)
     }
@@ -483,7 +491,7 @@ impl Database {
         let seq = read_commit_seq(&ro, &eng.dbs())?;
         let maint_seq = read_maint_seq(&ro, &eng.dbs())?;
         drop(ro);
-        self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, now_unix_ms());
+        self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, self.watch_clock_ms());
         self.query_engine.clear_cache();
         Ok(compiled.epoch)
     }
@@ -497,7 +505,7 @@ impl Database {
         let seq = read_commit_seq(&ro, &eng.dbs())?;
         let maint_seq = read_maint_seq(&ro, &eng.dbs())?;
         drop(ro);
-        self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, now_unix_ms());
+        self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, self.watch_clock_ms());
         self.query_engine.clear_cache();
         Ok(compiled.epoch)
     }
@@ -591,7 +599,9 @@ impl Database {
                 Ok(val) => {
                     let commit_res = ACTIVE_TXNS.with(|m| -> Result<()> {
                         let mut map = m.borrow_mut();
-                        let slot = map.get_mut(&self.id).expect("active txn");
+                        let Some(slot) = map.get_mut(&self.id) else {
+                            return Err(ElmdbError::new(ErrorCode::Closed, "active transaction was aborted"));
+                        };
                         let commit_res = match slot.ctx.as_mut() {
                             Some(ctx) => ctx.commit_savepoint(sp_depth),
                             None => {
@@ -688,7 +698,7 @@ impl Database {
             let out_meta = match committed {
                 Some((seq, receipt, sum)) => {
                     if let Some(ref s) = sum {
-                        self.hub.notify_commit(&committed_schema, s, now_unix_ms());
+                        self.hub.notify_commit(&committed_schema, s, self.watch_clock_ms());
                     }
                     Some((seq, receipt))
                 }
@@ -1039,7 +1049,14 @@ impl Database {
         self.require_writable()?;
         self.forbid_inside_txn("setEmbeddings")?;
         let (_idx_id, slot, _hint, mr) = elmdb_vec::set_entity_embeddings_by_ext_id(&eng, index_name, ext_id, vectors)?;
-        self.hub.notify_subdb_write_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, slot, &[0x01], now_unix_ms());
+        self.hub.notify_subdb_write_with_maint(
+            mr.seq,
+            mr.schema_epoch,
+            mr.maint_seq,
+            slot,
+            &[0x01],
+            self.watch_clock_ms(),
+        );
         Ok(())
     }
 
@@ -1090,6 +1107,7 @@ impl Database {
         policy: WatchPolicy,
         now_ms: u64,
     ) -> Result<(WatchId, QueryAnswer)> {
+        self.observe_watch_clock(now_ms);
         let eng = self.enter_op()?;
         self.forbid_inside_txn("registerWatch")?;
         let dbs = eng.dbs();
@@ -1127,6 +1145,7 @@ impl Database {
         now_ms: u64,
         cost_ms: u64,
     ) -> Result<(QueryAnswer, bool)> {
+        self.observe_watch_clock(now_ms);
         let eng = self.enter_op()?;
         self.forbid_inside_txn("rerunWatch")?;
         let dbs = eng.dbs();
@@ -1162,16 +1181,19 @@ impl Database {
     }
 
     pub fn catch_up_cross_process(&self, now_ms: u64) -> Result<Vec<WatchId>> {
+        self.observe_watch_clock(now_ms);
         let eng = self.enter_op()?;
         self.forbid_inside_txn("catchUpCrossProcess")?;
         self.hub.catch_up_cross_process(&eng, now_ms)
     }
 
     pub fn tick_watches(&self, now_ms: u64) -> TickResult {
+        self.observe_watch_clock(now_ms);
         self.hub.tick(now_ms)
     }
 
     pub fn next_due_watch(&self, now_ms: u64, elapsed_turn_ms: u64) -> NextDue {
+        self.observe_watch_clock(now_ms);
         self.hub.next_due(now_ms, elapsed_turn_ms)
     }
 
@@ -1180,10 +1202,12 @@ impl Database {
     }
 
     pub fn abort_watch_run(&self, id: WatchId, requeue_dirty: bool, now_ms: u64) -> bool {
+        self.observe_watch_clock(now_ms);
         self.hub.abort_run(id, requeue_dirty, now_ms)
     }
 
     pub fn caught_up(&self, now_ms: u64, soon: bool) -> bool {
+        self.observe_watch_clock(now_ms);
         self.hub.caught_up(now_ms, soon)
     }
 
@@ -1206,7 +1230,7 @@ impl Database {
         self.require_writable()?;
         self.forbid_inside_txn("driveBackgroundWork")?;
         let mut more = false;
-        let now_ms = now_unix_ms();
+        let now_ms = self.watch_clock_ms();
 
         if let Some(mr) = self.registry.drive_build_chunk_with_receipt(&eng, max_entities.max(1))? {
             more = true;
@@ -1263,7 +1287,7 @@ impl Database {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("flush")?;
         self.require_writable()?;
-        let now_ms = now_unix_ms();
+        let now_ms = self.watch_clock_ms();
         while let Some(mr) = self.registry.drive_build_chunk_with_receipt(&eng, 2048)? {
             self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, now_ms);
         }
@@ -1347,35 +1371,49 @@ impl Database {
         };
         let (_, mr) = self.registry.rebuild_with_receipt(&eng, idx_id)?;
         self.query_engine.clear_cache();
-        self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, now_unix_ms());
+        self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, self.watch_clock_ms());
         Ok(())
     }
 
     /// Destroys all entities belonging to an archived type in a single atomic transaction.
-    /// Routes through `transact_scoped` so both Rust and host/JS `beforeCommit` hooks run,
-    /// live watches receive direct deltas, and 0-row purges abort without bumping `commit_seq`.
+    /// Routes through `transact_scoped_with_receipt` so both Rust and host/JS `beforeCommit` hooks
+    /// run, live watches receive direct deltas, 0-row purges abort without bumping `commit_seq`,
+    /// and `MDB_MAP_FULL` grows and retries automatically when zero hooks were invoked.
     pub fn purge_archived(&self, type_name: &str) -> Result<u64> {
+        let eng = self.enter_op()?;
         self.forbid_inside_txn("purgeArchived")?;
-        self.transact_scoped(TransactOptions::default(), || {
-            self.with_active_ctx_mut(|tx| {
-                let td =
-                    tx.schema().types.iter().find(|t| t.name == type_name).ok_or_else(|| {
+        for attempt in 0..=8 {
+            match self.transact_scoped_with_receipt(&eng, TransactOptions::default(), || {
+                self.with_active_ctx_mut(|tx| {
+                    let td = tx.schema().types.iter().find(|t| t.name == type_name).ok_or_else(|| {
                         ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'"))
                     })?;
-                if !td.archived {
-                    return Err(ElmdbError::new(
-                        ErrorCode::InvalidArgument,
-                        format!("type '{type_name}' is active; only archived types can be purged"),
-                    ));
+                    if !td.archived {
+                        return Err(ElmdbError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("type '{type_name}' is active; only archived types can be purged"),
+                        ));
+                    }
+                    let rows = tx.list_by_type(type_name, true)?;
+                    let count = rows.len() as u64;
+                    for row in rows {
+                        tx.exec(&WireOp::Destroy { target: EntityTarget::ExternalId(row.id) })?;
+                    }
+                    Ok(count)
+                })
+            }) {
+                (Ok((count, _)), _) => return Ok(count),
+                (Err(err), Some(info)) if err.is_map_full() => {
+                    let target = info.map_size_before.saturating_mul(2);
+                    eng.gate().grow_map(Some(target))?;
+                    if info.hooks_invoked || attempt == 8 {
+                        return Err(err);
+                    }
                 }
-                let rows = tx.list_by_type(type_name, true)?;
-                let count = rows.len() as u64;
-                for row in rows {
-                    tx.exec(&WireOp::Destroy { target: EntityTarget::ExternalId(row.id) })?;
-                }
-                Ok(count)
-            })
-        })
+                (Err(err), _) => return Err(err),
+            }
+        }
+        unreachable!("retry loop returns on final attempt")
     }
 
     pub fn stats(&self) -> Result<DatabaseStats> {
@@ -1515,7 +1553,7 @@ impl Database {
         }
         if self.closed.swap(true, Ordering::SeqCst) {
             let mut st = self.close_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let deadline = timeout.map(|d| std::time::Instant::now() + d);
+            let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
             while !st.done {
                 match deadline {
                     Some(dl) => {
@@ -1582,7 +1620,7 @@ impl Database {
             false
         } else {
             let mut lock = self.drain_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let deadline = timeout.map(|d| std::time::Instant::now() + d);
+            let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
             loop {
                 if self.active_ops.load(Ordering::SeqCst) == 0 {
                     break true;
@@ -1626,6 +1664,10 @@ impl Database {
         } else {
             Ok(())
         };
+
+        // Release host hook closures after active ops drain (or timeout) to break any
+        // `Database -> host_hooks -> Arc<Database>` reference cycles on closed handles.
+        self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
 
         mark_done.outcome = outcome.as_ref().err().map(|err| (err.code, err.message.clone()));
         drop(mark_done);

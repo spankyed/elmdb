@@ -1,10 +1,10 @@
 name: CI
 
-# Every push to main runs the Linux checks (`checks`, `heap`, `repo`), EARS' on Linux (`ears`) and the concurrency
-# models. A pull request, draft or ready for review, and a dispatch run the fast tier: those, and the binding's suites
-# and EARS' on Apple silicon and Windows (platforms.yml, `ears`). The rest of what a pull request ready for review must
-# pass, the full tier, is full.yml's: marking a pull request ready starts that workflow and not this one, whose run of
-# the same commit goes on, or stands.
+# Every push to main runs the Linux checks (`checks`, `repo`) and EARS' on Linux (`ears`). A pull request, draft or
+# ready for review, and a dispatch run the fast tier: those, and the binding's suites and EARS' on Apple silicon and
+# Windows (platforms.yml, `ears`). The rest of what a pull request ready for review must pass, the full tier, is
+# full.yml's: marking a pull request ready starts that workflow and not this one, whose run of the same commit goes on,
+# or stands.
 # A change to documentation alone runs nothing past `changes`, and a newer push to the same pull request or branch
 # cancels the run before it. `ci-pass` is the check a merge waits on, beside full.yml's `full-pass` and mutants.yml's
 # `mutants-pass`, for the mutants of a pull request's change.
@@ -64,8 +64,8 @@ jobs:
             echo "dependencies=true" >> "$GITHUB_OUTPUT"
           fi
 
-  # The Linux checks, split three ways so they run beside each other: lint and the suites; the heap test and the
-  # benchmarks' smoke run; the repository's own checks and the binding
+  # The Linux checks, split two ways so they run beside each other: lint and the workspace suites; and the repository's
+  # own checks and the binding
   checks:
     name: checks (Linux x64)
     needs: changes

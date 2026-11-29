@@ -51,7 +51,9 @@ pub struct AnalyzedToken {
 
 /// Tokenizes text using `charabia` (with camelCase / snake_case splitting and code preservation
 /// such as `THR-12` alongside its components) and optional Snowball stemming.
-pub fn analyze_text(text: &str, stem_lang: Option<&str>) -> Vec<AnalyzedToken> {
+/// Analyzes `text` for indexing or querying, returning `(tokens, had_oversized)` where
+/// `had_oversized` is `true` if any word token exceeded `MAX_TERM_BYTES` after stemming.
+pub fn analyze_query_terms(text: &str, stem_lang: Option<&str>) -> (Vec<AnalyzedToken>, bool) {
     let stemmer = stem_lang.and_then(stem_algorithm).map(Stemmer::create);
     let mut words: Vec<AnalyzedToken> = Vec::new();
     for token in text.tokenize() {
@@ -65,6 +67,7 @@ pub fn analyze_text(text: &str, stem_lang: Option<&str>) -> Vec<AnalyzedToken> {
             byte_end: token.byte_end,
         });
     }
+    let mut had_oversized = false;
     let mut out = Vec::with_capacity(words.len());
     for (idx, w) in words.iter().enumerate() {
         let stemmed = match &stemmer {
@@ -78,6 +81,8 @@ pub fn analyze_text(text: &str, stem_lang: Option<&str>) -> Vec<AnalyzedToken> {
                 byte_start: w.byte_start,
                 byte_end: w.byte_end,
             });
+        } else {
+            had_oversized = true;
         }
         if let Some(next) = words.get(idx + 1)
             && text.get(w.byte_end..next.byte_start) == Some("-")
@@ -95,7 +100,11 @@ pub fn analyze_text(text: &str, stem_lang: Option<&str>) -> Vec<AnalyzedToken> {
             }
         }
     }
-    out
+    (out, had_oversized)
+}
+
+pub fn analyze_text(text: &str, stem_lang: Option<&str>) -> Vec<AnalyzedToken> {
+    analyze_query_terms(text, stem_lang).0
 }
 
 fn stem_algorithm(lang: &str) -> Option<Algorithm> {
@@ -807,7 +816,8 @@ pub fn bm25_term_score(idf: f64, weighted_tf: u32, weighted_doc_len: u64, avgdl:
     idf * (tf * (BM25_K1 + 1.0)) / (tf + BM25_K1 * norm)
 }
 
-/// O(matched_dict_keys) prefix expansion reading ONLY `TAG_DICT` (zero posting block reads!).
+/// O(matched_dict_keys) prefix expansion reading ONLY `TAG_DICT` (zero posting block reads!)
+/// with strictly O(`limit`) heap memory via a bounded min-heap.
 /// Returns up to `limit` terms ordered by descending `doc_freq`, breaking ties lexicographically.
 pub fn prefix_terms<R: KvRead>(
     txn: &R,
@@ -818,23 +828,51 @@ pub fn prefix_terms<R: KvRead>(
     if prefix.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
+    /// Ordering wrapper placing the WORST retained entry (lowest `doc_freq`, then lexicographically
+    /// largest `term`) at the top of a max-heap (`BinaryHeap`) so eviction is O(log limit).
+    struct WorstFirst(String, TermDictEntry);
+    impl PartialEq for WorstFirst {
+        fn eq(&self, other: &Self) -> bool {
+            self.1.doc_freq == other.1.doc_freq && self.0 == other.0
+        }
+    }
+    impl Eq for WorstFirst {}
+    impl PartialOrd for WorstFirst {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for WorstFirst {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            other.1.doc_freq.cmp(&self.1.doc_freq).then_with(|| self.0.cmp(&other.0))
+        }
+    }
+
     let key_prefix = dict_key(prefix);
     let mut cur = txn.cursor(db)?;
-    let mut matches = Vec::new();
+    let mut heap: std::collections::BinaryHeap<WorstFirst> = std::collections::BinaryHeap::with_capacity(limit + 1);
     let mut step = cur.seek_ge(&key_prefix)?;
     while let Some((k, v)) = step {
         if !k.starts_with(&key_prefix) {
             break;
         }
-        let term = std::str::from_utf8(&k[1..])
-            .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "non-utf8 dict key"))?
-            .to_owned();
         let entry = TermDictEntry::decode(v)?;
-        matches.push((term, entry));
+        let term_str =
+            std::str::from_utf8(&k[1..]).map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "non-utf8 dict key"))?;
+        if heap.len() < limit {
+            heap.push(WorstFirst(term_str.to_owned(), entry));
+        } else if let Some(worst) = heap.peek() {
+            let better = entry.doc_freq > worst.1.doc_freq
+                || (entry.doc_freq == worst.1.doc_freq && term_str < worst.0.as_str());
+            if better {
+                heap.pop();
+                heap.push(WorstFirst(term_str.to_owned(), entry));
+            }
+        }
         step = cur.next()?;
     }
+    let mut matches: Vec<(String, TermDictEntry)> = heap.into_iter().map(|w| (w.0, w.1)).collect();
     matches.sort_by(|a, b| b.1.doc_freq.cmp(&a.1.doc_freq).then_with(|| a.0.cmp(&b.0)));
-    matches.truncate(limit);
     Ok(matches)
 }
 
@@ -1383,9 +1421,13 @@ pub fn search_bmw_with_prefix<R: KvRead>(
     }
     let avgdl = (stats.total_weighted_len as f64 / stats.doc_count as f64).max(1.0);
 
+    let (analyzed, had_oversized) = analyze_query_terms(query, stem_lang);
+    if require_all && had_oversized {
+        return Ok((Vec::new(), BmwSearchStats::default()));
+    }
     let mut terms: Vec<String> = Vec::new();
     let mut seen: FxHashSet<String> = FxHashSet::default();
-    for tok in analyze_text(query, stem_lang) {
+    for tok in analyzed {
         if seen.insert(tok.term.clone()) {
             terms.push(tok.term);
         }
@@ -1733,9 +1775,13 @@ pub fn search_exhaustive_reference<R: KvRead>(
     }
     let avgdl = (stats.total_weighted_len as f64 / stats.doc_count as f64).max(1.0);
 
+    let (analyzed, had_oversized) = analyze_query_terms(query, stem_lang);
+    if require_all && had_oversized {
+        return Ok(Vec::new());
+    }
     let mut terms: Vec<(String, f64)> = Vec::new();
     let mut seen: FxHashSet<String> = FxHashSet::default();
-    for tok in analyze_text(query, stem_lang) {
+    for tok in analyzed {
         if seen.insert(tok.term.clone()) {
             let df = match txn.get(db, &dict_key(&tok.term))? {
                 Some(raw) => TermDictEntry::decode(raw)?.doc_freq,

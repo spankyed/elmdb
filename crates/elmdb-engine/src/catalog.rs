@@ -419,8 +419,8 @@ impl CompiledSchema {
             let tdef = types.iter_mut().find(|t| t.id == type_id).expect("type exists");
             let mut seen_field_ids: BTreeSet<FieldId> = BTreeSet::new();
             for (fname, rfield) in &raw_ty.fields {
-                if fname.is_empty() || fname.len() > 128 {
-                    errors.push(format!("types.{type_name}.fields.{fname}: invalid field name"));
+                if fname.is_empty() || fname.len() > 128 || fname == "__proto__" || fname.starts_with("__archived_") {
+                    errors.push(format!("types.{type_name}.fields.{fname}: invalid or reserved field name"));
                     continue;
                 }
                 let kind = match compile_field_kind(
@@ -433,20 +433,33 @@ impl CompiledSchema {
                     Some(k) => k,
                     None => continue,
                 };
-                if let Some(existing) = tdef.fields.iter_mut().find(|f| f.name == *fname) {
-                    let compatible = field_kind_compatible(&existing.kind, &kind);
-                    if !existing.archived && !compatible {
+                // Prefer matching an active field first; fall back to the most recent archived field
+                // with the same name so an earlier archived entry can never shadow an active field.
+                let existing_idx = tdef
+                    .fields
+                    .iter()
+                    .position(|f| !f.archived && f.name == *fname)
+                    .or_else(|| tdef.fields.iter().rposition(|f| f.name == *fname));
+                if let Some(idx) = existing_idx {
+                    let compatible = field_kind_compatible(&tdef.fields[idx].kind, &kind);
+                    if !tdef.fields[idx].archived && !compatible {
                         errors.push(format!(
                             "types.{type_name}.fields.{fname}: incompatible field kind change on existing field"
                         ));
-                        seen_field_ids.insert(existing.id);
+                        seen_field_ids.insert(tdef.fields[idx].id);
                         continue;
                     }
-                    if existing.archived && !compatible {
+                    if tdef.fields[idx].archived && !compatible {
                         // Previously archived field revived with a new kind -> allocate a fresh FieldId
-                        // and retire the old archived name to avoid collision.
-                        let old_id = existing.id.0;
-                        existing.name = format!("__archived_{old_id}_{fname}");
+                        // and retire the old archived name to a guaranteed-unique synthetic name.
+                        let old_id = tdef.fields[idx].id.0;
+                        let mut retired = format!("__archived_{old_id}_{fname}");
+                        let mut suffix = 1u32;
+                        while tdef.fields.iter().any(|f| f.name == retired) || raw_ty.fields.contains_key(&retired) {
+                            retired = format!("__archived_{old_id}_{suffix}_{fname}");
+                            suffix = suffix.saturating_add(1);
+                        }
+                        tdef.fields[idx].name = retired;
                         let fid = FieldId(tdef.next_field_id);
                         tdef.next_field_id = tdef
                             .next_field_id
@@ -462,6 +475,7 @@ impl CompiledSchema {
                         });
                         seen_field_ids.insert(fid);
                     } else {
+                        let existing = &mut tdef.fields[idx];
                         existing.kind = kind;
                         existing.optional = rfield.optional;
                         existing.nullable = rfield.nullable;
@@ -730,8 +744,12 @@ impl CompiledSchema {
 
     /// O(1) metadata rename of a field on an active type (0 rows rewritten, 0 indexes rebuilt).
     pub fn rename_field(&self, type_name: &str, old_field: &str, new_field: &str) -> Result<Self> {
-        if new_field.is_empty() || new_field.len() > 128 {
-            return Err(ElmdbError::new(ErrorCode::InvalidArgument, "invalid new field name"));
+        if new_field.is_empty()
+            || new_field.len() > 128
+            || new_field == "__proto__"
+            || new_field.starts_with("__archived_")
+        {
+            return Err(ElmdbError::new(ErrorCode::InvalidArgument, "invalid or reserved new field name"));
         }
         let mut next = self.clone();
         let ty = next

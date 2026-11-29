@@ -3,7 +3,7 @@
 `python3 scripts/linux.py [--apt PACKAGE]... [--unconfined] -- COMMAND [ARG]...`: Valgrind, the Linux-only mutants and
 anything else a Mac can't run (`docs/architecture/testing.md`). The tree is copied into the volume at each run, without
 `target/`, which the volume keeps, so a second run builds only what changed. `--apt` installs packages first;
-`--unconfined` lifts Docker's seccomp profile, for a tool that turns off address randomization (gungraun's runner).
+`--unconfined` lifts Docker's seccomp profile, for tools that need to disable address randomization.
 
 Every volume this makes is labelled with its checkout's path, and one whose checkout is gone is removed at the start of
 the next run, so a deleted worktree's builds don't stay in Docker for ever. A run refuses when Docker has less than
@@ -13,6 +13,7 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 
@@ -75,7 +76,7 @@ for volume, label in ((work, str(checkout)), *((name, None) for name in SHARED))
 
 setup = []
 if args.apt:
-    setup.append("apt-get update -qq >/dev/null && apt-get install -y -qq " + " ".join(args.apt) + " >/dev/null")
+    setup.append("apt-get update -qq >/dev/null && apt-get install -y -qq -- " + shlex.join(args.apt) + " >/dev/null")
 # The copy: everything but the builds, which stay in the volume, so a file deleted here is deleted there
 setup.append("find /w -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +")
 setup.append("(cd /src && tar cf - --exclude=./target --exclude=./node_modules --exclude=./.git .) | tar xf - -C /w")

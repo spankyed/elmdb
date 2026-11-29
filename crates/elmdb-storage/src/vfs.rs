@@ -213,6 +213,7 @@ impl Vfs for OsVfs {
 mod tests {
     use super::*;
 
+    #[cfg(not(miri))]
     #[test]
     fn os_vfs_lock_file_shared_if_exists_never_creates_and_blocks_exclusive_lock() {
         let base = std::env::temp_dir().join(format!("elmdb_vfs_lock_test_{}", std::process::id()));

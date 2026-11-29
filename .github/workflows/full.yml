@@ -1,11 +1,10 @@
 name: full tier
 
 # What a pull request ready for review must pass beyond ci.yml's fast tier: the binding's suites on every other target
-# it ships for (design.md, Packages), glibc and musl, the instruction counts and the diagnostics overhead. It runs for
-# a pull request that is ready: when it is opened or reopened ready, when a draft is marked ready, and on every push
-# to it from then on. Its concurrency group is its own, so marking ready starts these jobs and neither cancels nor
-# repeats ci.yml's run of the same commit. A draft's push starts a run that skips them all. A dispatch runs the
-# targets on a branch, and neither Valgrind reading. `full-pass` is the check a merge waits on.
+# it ships for, glibc and musl. It runs for a pull request that is ready: when it is opened or reopened ready, when a
+# draft is marked ready, and on every push to it from then on. Its concurrency group is its own, so marking ready starts
+# these jobs and neither cancels nor repeats ci.yml's run of the same commit. A draft's push starts a run that skips
+# them all. A dispatch runs the targets on a branch. `full-pass` is the check a merge waits on.
 #
 # Every job has a time limit, as ci.yml's do and by the same rule; the Intel Mac's suites take over twice the other
 # targets', and its limit is as much longer.
@@ -122,8 +121,7 @@ jobs:
   # The check a merge waits on: every job above passed or was skipped (a documentation-only change). Only a run for a
   # pull request ready for review reports under that name. A draft's run, where every job above is skipped, would
   # otherwise leave a passing `full-pass` on the head, and that one would stand from the moment the pull request is
-  # marked ready until the run that click starts reports its own, which is after its last job; a dispatch runs no
-  # Valgrind reading
+  # marked ready until the run that click starts reports its own, which is after its last job.
   full-pass:
     name: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && 'full-pass' || 'full tier (not a merge gate)' }}
     if: always()

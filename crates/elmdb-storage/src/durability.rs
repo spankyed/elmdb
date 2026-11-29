@@ -227,7 +227,8 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
     /// Fails closed if `unacked_reboot` is set so an unacknowledged `UnsyncedAfterReboot`
     /// database cannot be silently laundered into a `Clean` backup.
     pub fn copy_compacted(&self, target_dir: &Path) -> Result<(), StorageError> {
-        let receipt = loop {
+        let mut receipt = None;
+        for _ in 0..8 {
             self.check_poisoned()?;
             if self.unacked_reboot.load(Ordering::Acquire) {
                 return Err(StorageError::DurabilityFailed(
@@ -236,15 +237,18 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
                 ));
             }
             match self.store.copy_compacted(target_dir) {
-                Ok(r) => break r,
+                Ok(r) => {
+                    receipt = Some(r);
+                    break;
+                }
                 Err(StorageError::MapResized) => {
                     let _ = self.vfs.remove_file(&target_dir.join("data.mdb"));
                     self.adopt_resized_map_checked()?;
-                    continue;
                 }
                 Err(err) => return Err(err),
             }
-        };
+        }
+        let receipt = receipt.ok_or(StorageError::MapResized)?;
         let slot =
             SyncSlot { seq: 1, txnid: receipt.txnid, boot_id: self.vfs.boot_id(), roots_sha256: receipt.roots_sha256 };
         let encoded = slot.encode();
@@ -279,7 +283,7 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
         if names.is_empty() {
             return Ok(());
         }
-        loop {
+        for _ in 0..8 {
             self.check_poisoned()?;
             let map_guard = self.store.lock_map_read();
             let writer_guard = self.writer.lock();
@@ -290,11 +294,11 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
                     drop(writer_guard);
                     drop(map_guard);
                     self.adopt_resized_map_checked()?;
-                    continue;
                 }
                 Err(err) => return Err(err),
             }
         }
+        Err(StorageError::MapResized)
     }
 
     /// Grows the underlying storage map (doubling or growing to `min_size`) under L2 `MapGate::write()`.
@@ -503,9 +507,21 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
         drop(sidecar_lock);
 
         let mut need_adopt = false;
-        if self.mode == DurabilityMode::Grouped && !self.read_only {
+        if !self.read_only && self.mode != DurabilityMode::Unsafe {
             match status {
-                RecoveryStatus::SameBootUnsyncedTail => {
+                RecoveryStatus::RebootVerified => {
+                    // Stamp `current_boot` into `synced.v2` immediately (and stage+install the Grouped
+                    // durable pin) so a subsequent same-boot crash is classified as `SameBootUnsyncedTail`
+                    // rather than falsely triggering `UnsyncedAfterReboot`.
+                    let (_, adopt) = self.persist_durable_locked(
+                        &mut state,
+                        MapWitness::Read(&map_guard),
+                        Some(observed_txnid),
+                        self.mode == DurabilityMode::Grouped,
+                    )?;
+                    need_adopt = adopt;
+                }
+                RecoveryStatus::SameBootUnsyncedTail if self.mode == DurabilityMode::Grouped => {
                     // Seal the same-boot unsynced tail FIRST so the pinned snapshot is genuinely durable
                     // (otherwise pinning `D+k` while `synced.v2` still says `D` leaves `D`'s pages unpinned).
                     let (_, adopt) = self.persist_durable_locked(
@@ -516,15 +532,14 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
                     )?;
                     need_adopt = adopt;
                 }
-                RecoveryStatus::Clean | RecoveryStatus::RebootVerified => {
+                RecoveryStatus::Clean if self.mode == DurabilityMode::Grouped => {
                     match self.store.prepare_durable_pin(&map_guard) {
                         Ok(tok) => {
                             let pin_txnid = S::pin_txnid(&tok);
-                            self.store.install_durable_pin(tok);
                             if pin_txnid > observed_txnid {
                                 // A peer process committed between `active_receipt()` and `prepare_durable_pin()`;
-                                // `tok` (at `pin_txnid`) already protects every snapshot >= `pin_txnid`, so seal
-                                // the current tip (`>= pin_txnid`) without leaving `observed_txnid` unpinned.
+                                // `tok` (at `pin_txnid`) already holds a reader slot in `lock.mdb` while keeping
+                                // any prior pin alive until `synced.v2` is durable at `>= pin_txnid`.
                                 let _ = self.persist_durable_locked(
                                     &mut state,
                                     MapWitness::Read(&map_guard),
@@ -532,6 +547,7 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
                                     false,
                                 )?;
                             }
+                            self.store.install_durable_pin(tok);
                         }
                         Err(StorageError::MapResized) => need_adopt = true,
                         Err(err) => {
@@ -539,7 +555,10 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
                         }
                     }
                 }
-                RecoveryStatus::Fresh | RecoveryStatus::UnsyncedAfterReboot => {}
+                RecoveryStatus::Fresh
+                | RecoveryStatus::Clean
+                | RecoveryStatus::SameBootUnsyncedTail
+                | RecoveryStatus::UnsyncedAfterReboot => {}
             }
         }
         drop(state);
@@ -820,17 +839,28 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
                 self.poison_corrupted("durability sidecar exists but neither 4 KiB slot has a valid checksum".into())
             );
         }
-        if let Some(best) = disk_best
-            && best.txnid > receipt.txnid
-        {
-            return Err(self.poison_corrupted(format!(
-                "storage rollback detected during sync: active txnid {} < durable sidecar txnid {}",
-                receipt.txnid, best.txnid
-            )));
+        if let Some(best) = disk_best {
+            if best.txnid > receipt.txnid {
+                return Err(self.poison_corrupted(format!(
+                    "storage rollback detected during sync: active txnid {} < durable sidecar txnid {}",
+                    receipt.txnid, best.txnid
+                )));
+            }
+            if best.txnid == receipt.txnid && best.roots_sha256 != receipt.roots_sha256 {
+                return Err(self.poison_corrupted(format!(
+                    "root checksum mismatch during sync at durable txnid {}",
+                    receipt.txnid
+                )));
+            }
         }
 
         let seq = match disk_best {
-            Some(best) => best.seq.saturating_add(1).max(state.next_seq),
+            Some(best) => {
+                let candidate = best.seq.saturating_add(1).max(state.next_seq);
+                // Always write to the opposite 4 KiB ping-pong slot so a mid-write crash never
+                // overwrites the sole surviving valid slot.
+                if candidate % 2 == best.seq % 2 { candidate.saturating_add(1) } else { candidate }
+            }
             None => state.next_seq,
         };
         let slot =
@@ -1127,10 +1157,16 @@ impl<'a, S: KvStore + 'a, V: Vfs> GatedWriteTxn<'a, S, V> {
             Err(err) => {
                 // If an error occurred on a fatal/IO boundary after commit may have landed,
                 // fail closed by poisoning the gate (for Strict & Grouped modes).
-                if gate.mode != DurabilityMode::Unsafe
-                    && matches!(err, StorageError::Io(_) | StorageError::Corrupted(_))
-                {
-                    return Err(gate.poison(format!("commit failed with uncertain durability: {err}")));
+                if gate.mode != DurabilityMode::Unsafe {
+                    match err {
+                        StorageError::Corrupted(msg) => {
+                            return Err(gate.poison_corrupted(format!("commit failed with corruption: {msg}")));
+                        }
+                        StorageError::Io(_) => {
+                            return Err(gate.poison(format!("commit failed with uncertain durability: {err}")));
+                        }
+                        _ => {}
+                    }
                 }
                 return Err(err);
             }

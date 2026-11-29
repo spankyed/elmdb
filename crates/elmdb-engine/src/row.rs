@@ -281,7 +281,8 @@ pub fn decode_row_header(bytes: &[u8]) -> Result<(RowHeader, usize)> {
 }
 
 /// Bounded streaming zstd decompression: never trusts `expected_len` for upfront allocation
-/// (defeats 4 GiB OOM bomb headers) and enforces `decompressed.len() == expected_len <= max_bytes`.
+/// (defeats 4 GiB OOM bomb headers), caps libzstd's window allocation, caps `Vec` capacity at
+/// `expected_len <= max_bytes`, and enforces `decompressed.len() == expected_len`.
 fn decompress_zstd_bounded(compressed: &[u8], expected_len: usize, max_bytes: usize) -> Result<Vec<u8>> {
     if expected_len > max_bytes {
         return Err(ElmdbError::new(
@@ -289,14 +290,37 @@ fn decompress_zstd_bounded(compressed: &[u8], expected_len: usize, max_bytes: us
             format!("zstd header length {expected_len} exceeds max {max_bytes}"),
         ));
     }
-    let decoder = zstd::stream::Decoder::new(compressed)
+    let mut decoder = zstd::stream::Decoder::new(compressed)
         .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("zstd decoder init failed: {e}")))?;
-    let limit = (expected_len as u64).saturating_add(1);
-    let mut out = Vec::with_capacity(expected_len.min(64 * 1024));
+    // Row/blob compression uses zstd level 1 (windowLog <= 19, 512 KiB); cap at 4 MiB (log 22)
+    // so a crafted tiny frame cannot force libzstd's default 128 MiB C-heap window allocation.
     decoder
-        .take(limit)
-        .read_to_end(&mut out)
-        .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("zstd decompress failed: {e}")))?;
+        .window_log_max(22)
+        .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("zstd window_log_max failed: {e}")))?;
+    let mut out = Vec::with_capacity(expected_len.min(64 * 1024));
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = decoder
+            .read(&mut buf)
+            .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("zstd decompress failed: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        let remaining = expected_len.saturating_sub(out.len());
+        if n > remaining {
+            return Err(ElmdbError::new(
+                ErrorCode::Corrupted,
+                format!("zstd decompressed length exceeds header {expected_len}"),
+            ));
+        }
+        if out.capacity() - out.len() < n {
+            // Geometric growth capped strictly at `expected_len` so `out.capacity()` never doubles
+            // past `expected_len` / `MAX_DECOMPRESSED_BYTES`.
+            let grow = remaining.min(out.capacity().max(64 * 1024)).max(n);
+            out.reserve_exact(grow);
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
     if out.len() != expected_len {
         return Err(ElmdbError::new(
             ErrorCode::Corrupted,
@@ -524,7 +548,15 @@ fn decompress_blob(stored: &[u8]) -> Result<Vec<u8>> {
         return Err(ElmdbError::new(ErrorCode::Corrupted, "empty blob record"));
     }
     match stored[0] {
-        0x00 => Ok(stored[1..].to_vec()),
+        0x00 => {
+            if stored.len() - 1 > MAX_DECOMPRESSED_BYTES {
+                return Err(ElmdbError::new(
+                    ErrorCode::Corrupted,
+                    format!("uncompressed blob length {} exceeds max {MAX_DECOMPRESSED_BYTES}", stored.len() - 1),
+                ));
+            }
+            Ok(stored[1..].to_vec())
+        }
         0x01 => {
             if stored.len() < 5 {
                 return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated compressed blob"));

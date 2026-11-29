@@ -632,6 +632,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             let (mut txn, _) = self.begin_write_with_fresh_schema()?;
             let (cur_schema, mut next_pool) = load_schema_and_pool(&txn, &self.dbs)?;
             let (compiled, diff) = CompiledSchema::compile(raw, Some(&cur_schema), &mut next_pool)?;
+            validate_schema_tightening(&txn, &self.dbs, &cur_schema, &compiled)?;
 
             // Truncate retired sub-DB slots before recycling them into `meta.subdb_pool`.
             for &slot in &diff.retired_slots {
@@ -702,7 +703,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
     /// rewrites `<old>-<suffix>` prefixes in `ext_id` and `PackedRow` headers only).
     pub fn rename_type(&self, old_type: &str, new_type: &str, rewrite_ids: bool) -> Result<Arc<CompiledSchema>> {
         let (next, pool) = self.retry_on_map_full(|| {
-            let mut txn = self.gate.begin_write()?;
+            let (mut txn, _) = self.begin_write_with_fresh_schema()?;
             let (cur_schema, pool) = load_schema_and_pool(&txn, &self.dbs)?;
             let type_id = cur_schema
                 .type_by_name(old_type)
@@ -772,7 +773,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         F: FnMut(&CompiledSchema) -> Result<CompiledSchema>,
     {
         let (next, pool) = self.retry_on_map_full(|| {
-            let mut txn = self.gate.begin_write()?;
+            let (mut txn, _) = self.begin_write_with_fresh_schema()?;
             let (cur_schema, pool) = load_schema_and_pool(&txn, &self.dbs)?;
             let next = f(&cur_schema)?;
             let seq = self.next_commit_seq(&txn)?;
@@ -856,7 +857,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         ) -> Result<T>,
     {
         let (out, maint_receipt, next_schema, next_pool) = self.retry_on_map_full(|| {
-            let mut txn = self.gate.begin_write()?;
+            let (mut txn, _) = self.begin_write_with_fresh_schema()?;
             let (mut schema, mut pool) = load_schema_and_pool(&txn, &self.dbs)?;
             let idx_pos =
                 schema.indexes.iter().position(|i| i.id == index_id).ok_or_else(|| {
@@ -1501,6 +1502,10 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
     }
 
     fn commit_savepoint_no_flush(&mut self, depth: u32) -> Result<()> {
+        let actual = self.txn.savepoint_depth();
+        if depth == 0 || depth != actual {
+            return Err(elmdb_storage::StorageError::SavepointMismatch { expected: depth, actual }.into());
+        }
         if let Err(err) = self.txn.commit_savepoint(depth) {
             self.abort_savepoint(depth);
             return Err(err.into());
@@ -1512,8 +1517,12 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
     }
 
     /// Commits (merges into parent) the top-most explicit nested savepoint without firing `beforeCommit`.
-    /// On any error, aborts the savepoint and restores delta/dirty state so no orphan savepoint leaks.
+    /// On any error (after validating `depth`), aborts the savepoint and restores delta/dirty state cleanly.
     pub fn commit_savepoint(&mut self, depth: u32) -> Result<()> {
+        let actual = self.txn.savepoint_depth();
+        if depth == 0 || depth != actual {
+            return Err(elmdb_storage::StorageError::SavepointMismatch { expected: depth, actual }.into());
+        }
         if let Err(err) = self.flush_projections() {
             self.abort_savepoint(depth);
             return Err(err);
@@ -1699,18 +1708,34 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
     }
 
     /// Flushes all pending entity and edge deltas into derived projections for RYOW visibility.
+    /// Runs `apply_deltas` inside a nested savepoint so any projection error (e.g. `UniqueViolation`)
+    /// rolls back partial index updates and preserves `self.pending_deltas` intact.
     pub fn flush_projections(&mut self) -> Result<()> {
         if self.pending_deltas.is_empty() {
             self.pending_deltas = DeltaBatch::new();
             return Ok(());
         }
+        let entity_vec: Vec<EntityDelta> = self.pending_deltas.entities.values().cloned().collect();
+        let edge_vec: Vec<EdgeDelta> = self.pending_deltas.edges.values().cloned().collect();
+
+        let sp = self.txn.begin_savepoint()?;
+        let apply_res =
+            self.engine.projections.apply_deltas(&mut self.txn, &self.schema, &self.engine.dbs, &entity_vec, &edge_vec);
+        match apply_res {
+            Ok(()) => {
+                if let Err(err) = self.txn.commit_savepoint(sp) {
+                    let _ = self.txn.abort_savepoint(sp);
+                    return Err(err.into());
+                }
+            }
+            Err(err) => {
+                let _ = self.txn.abort_savepoint(sp);
+                return Err(err);
+            }
+        }
+
         self.dirty = true;
         let batch = std::mem::replace(&mut self.pending_deltas, DeltaBatch::new());
-        let entity_vec: Vec<EntityDelta> = batch.entities.values().cloned().collect();
-        let edge_vec: Vec<EdgeDelta> = batch.edges.values().cloned().collect();
-
-        self.engine.projections.apply_deltas(&mut self.txn, &self.schema, &self.engine.dbs, &entity_vec, &edge_vec)?;
-
         for d in entity_vec {
             self.round_deltas.record_entity(
                 d.key,
@@ -3436,6 +3461,225 @@ pub fn scan_edges_by_kind<R: KvRead>(txn: &R, dbs: &SystemDbs, kind: RelKindId) 
         entry = cur.next()?;
     }
     Ok(out)
+}
+
+fn kind_forbids_dangling_ref(kind: &FieldKind) -> bool {
+    match kind {
+        FieldKind::Ref { on_delete, .. } => matches!(on_delete, OnDeletePolicy::Restrict | OnDeletePolicy::SetNull),
+        FieldKind::List(inner) => kind_forbids_dangling_ref(inner),
+        _ => false,
+    }
+}
+
+fn value_has_dangling_ref(val: &CanonicalValue) -> bool {
+    match val {
+        CanonicalValue::DanglingRef(_) => true,
+        CanonicalValue::Array(items) => items.iter().any(value_has_dangling_ref),
+        CanonicalValue::Object(entries) => entries.iter().any(|(_, v)| value_has_dangling_ref(v)),
+        _ => false,
+    }
+}
+
+fn cardinality_tightened(prev: Cardinality, next: Cardinality) -> bool {
+    match (prev, next) {
+        (a, b) if a == b => false,
+        (_, Cardinality::ManyToMany) => false,
+        _ => true,
+    }
+}
+
+/// Validates tightened field and relation constraints against all existing primary rows and edges
+/// before `Engine::set_schema` mutates or persists the new schema.
+fn validate_schema_tightening<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    prev: &CompiledSchema,
+    next: &CompiledSchema,
+) -> Result<()> {
+    // 1. Validate tightened entity field constraints (required, non-null, Ref on_delete).
+    for nt in next.types.iter().filter(|t| !t.archived) {
+        let Some(pt) = prev.types.iter().find(|t| t.id == nt.id) else {
+            continue;
+        };
+        let mut checks: Vec<(&FieldDef, bool, bool, bool)> = Vec::new();
+        for nf in nt.fields.iter().filter(|f| !f.archived) {
+            let pf = pt.fields.iter().find(|f| f.id == nf.id);
+            let need_present = !nf.optional && pf.is_none_or(|p| p.archived || p.optional);
+            let need_non_null = !nf.nullable && pf.is_none_or(|p| p.archived || p.nullable);
+            let forbid_dangling = kind_forbids_dangling_ref(&nf.kind)
+                && pf.is_none_or(|p| p.archived || !kind_forbids_dangling_ref(&p.kind));
+            if need_present || need_non_null || forbid_dangling {
+                checks.push((nf, need_present, need_non_null, forbid_dangling));
+            }
+        }
+        if checks.is_empty() {
+            continue;
+        }
+        let keys = scan_type_keys(txn, dbs, nt.id)?;
+        for key in keys {
+            let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
+                continue;
+            };
+            let row = decode_row(raw, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned)))?;
+            for &(nf, need_present, need_non_null, forbid_dangling) in &checks {
+                match row.fields.get(&nf.id) {
+                    None => {
+                        if need_present {
+                            return Err(ElmdbError::new(
+                                ErrorCode::ValidationFailed,
+                                format!(
+                                    "cannot tighten '{}.{}' to required: entity '{}' is missing the field",
+                                    nt.name, nf.name, row.header.ext_id
+                                ),
+                            ));
+                        }
+                    }
+                    Some(CanonicalValue::Null) => {
+                        if need_non_null {
+                            return Err(ElmdbError::new(
+                                ErrorCode::ValidationFailed,
+                                format!(
+                                    "cannot tighten '{}.{}' to non-nullable: entity '{}' has null",
+                                    nt.name, nf.name, row.header.ext_id
+                                ),
+                            ));
+                        }
+                    }
+                    Some(val) => {
+                        if forbid_dangling && value_has_dangling_ref(val) {
+                            return Err(ElmdbError::new(
+                                ErrorCode::ValidationFailed,
+                                format!(
+                                    "cannot tighten '{}.{}' onDelete: entity '{}' contains a dangling reference",
+                                    nt.name, nf.name, row.header.ext_id
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Validate tightened relation constraints (cardinality, acyclic, endpoints, weighted).
+    for nr in next.relations.iter().filter(|r| !r.archived) {
+        let Some(pr) = prev.relations.iter().find(|r| r.id == nr.id) else {
+            continue;
+        };
+        let check_card = cardinality_tightened(pr.cardinality, nr.cardinality);
+        let check_acyclic = nr.acyclic && !pr.acyclic;
+        let check_weighted = !nr.weighted && pr.weighted;
+        let check_endpoints = !nr.endpoints.is_empty()
+            && (pr.endpoints.is_empty() || pr.endpoints.iter().any(|ep| !nr.endpoints.contains(ep)));
+        if !check_card && !check_acyclic && !check_weighted && !check_endpoints {
+            continue;
+        }
+        let edges = scan_edges_by_kind(txn, dbs, nr.id)?;
+        if edges.is_empty() {
+            continue;
+        }
+        if check_weighted {
+            for e in &edges {
+                if !e.weight.is_finite() || (e.weight - 1.0).abs() > f64::EPSILON {
+                    return Err(ElmdbError::new(
+                        ErrorCode::ValidationFailed,
+                        format!(
+                            "cannot disable weights on relation '{}': existing edge has weight {}",
+                            nr.name, e.weight
+                        ),
+                    ));
+                }
+            }
+        }
+        if check_endpoints {
+            let mut type_cache: FxHashMap<EntityKey, TypeId> = FxHashMap::default();
+            for e in &edges {
+                let mut resolve_type = |k: EntityKey| -> Result<TypeId> {
+                    if let Some(&tid) = type_cache.get(&k) {
+                        return Ok(tid);
+                    }
+                    let raw = txn
+                        .get(dbs.entities, &k.to_ne_bytes())?
+                        .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "edge references missing entity"))?;
+                    let (hdr, _) = decode_row_header(raw)?;
+                    type_cache.insert(k, hdr.type_id);
+                    Ok(hdr.type_id)
+                };
+                let src_ty = resolve_type(e.src)?;
+                let dst_ty = resolve_type(e.dst)?;
+                if !nr.endpoints.contains(&(src_ty, dst_ty)) {
+                    return Err(ElmdbError::new(
+                        ErrorCode::EndpointMismatch,
+                        format!("cannot narrow endpoints of relation '{}': existing edge violates endpoints", nr.name),
+                    ));
+                }
+            }
+        }
+        if check_card {
+            let check_out = matches!(nr.cardinality, Cardinality::ManyToOne | Cardinality::OneToOne);
+            let check_in = matches!(nr.cardinality, Cardinality::OneToMany | Cardinality::OneToOne);
+            let mut seen_out: FxHashSet<EntityKey> = FxHashSet::default();
+            let mut seen_in: FxHashSet<EntityKey> = FxHashSet::default();
+            for e in &edges {
+                if check_out && !seen_out.insert(e.src) {
+                    return Err(ElmdbError::new(
+                        ErrorCode::CardinalityViolation,
+                        format!(
+                            "cannot tighten relation '{}' cardinality: source has multiple outgoing edges",
+                            nr.name
+                        ),
+                    ));
+                }
+                if check_in && !seen_in.insert(e.dst) {
+                    return Err(ElmdbError::new(
+                        ErrorCode::CardinalityViolation,
+                        format!(
+                            "cannot tighten relation '{}' cardinality: target has multiple incoming edges",
+                            nr.name
+                        ),
+                    ));
+                }
+            }
+        }
+        if check_acyclic {
+            let mut adj: FxHashMap<EntityKey, Vec<EntityKey>> = FxHashMap::default();
+            let mut in_deg: FxHashMap<EntityKey, usize> = FxHashMap::default();
+            for e in &edges {
+                if e.src == e.dst {
+                    return Err(ElmdbError::new(
+                        ErrorCode::CycleDetected,
+                        format!("cannot mark relation '{}' acyclic: existing self-loop found", nr.name),
+                    ));
+                }
+                adj.entry(e.src).or_default().push(e.dst);
+                in_deg.entry(e.src).or_insert(0);
+                *in_deg.entry(e.dst).or_insert(0) += 1;
+            }
+            let mut queue: std::collections::VecDeque<EntityKey> =
+                in_deg.iter().filter_map(|(&k, &deg)| (deg == 0).then_some(k)).collect();
+            let mut visited = 0usize;
+            while let Some(node) = queue.pop_front() {
+                visited += 1;
+                if let Some(nbrs) = adj.get(&node) {
+                    for &nxt in nbrs {
+                        if let Some(deg) = in_deg.get_mut(&nxt) {
+                            *deg -= 1;
+                            if *deg == 0 {
+                                queue.push_back(nxt);
+                            }
+                        }
+                    }
+                }
+            }
+            if visited != in_deg.len() {
+                return Err(ElmdbError::new(
+                    ErrorCode::CycleDetected,
+                    format!("cannot mark relation '{}' acyclic: existing cycle found", nr.name),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Merges packed declared fields and dynamic `extra` fields with canonical 3-tier precedence:

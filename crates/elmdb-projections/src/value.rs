@@ -503,7 +503,11 @@ fn check_long_unique<R: KvRead>(
     }
     for other in long_keys {
         if let Some(other_row) = read_packed_row(txn, dbs, other)? {
-            let same = fields.iter().all(|fid| row.fields.get(fid) == other_row.fields.get(fid));
+            let same = fields.iter().all(|fid| match (row.fields.get(fid), other_row.fields.get(fid)) {
+                (Some(a), Some(b)) => elmdb_wire::compare_numeric(a, b) == Some(std::cmp::Ordering::Equal) || a == b,
+                (None, None) => true,
+                _ => false,
+            });
             if same {
                 return Err(ElmdbError::new(
                     ErrorCode::UniqueViolation,

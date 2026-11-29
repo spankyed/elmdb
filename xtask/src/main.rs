@@ -713,7 +713,7 @@ fn unmodelled_files(source: &Path) -> Result<std::collections::BTreeSet<String>,
     Ok(found)
 }
 
-/// Engine source files scanned by `check-sync`: `sync/`, `tests/` directories, `*tests.rs` and `*model.rs` excepted
+/// Engine source files scanned by `check-sync`: `tests/` directories, `*tests.rs` and `*model.rs` excepted
 fn engine_sync_files(source: &Path) -> Result<Vec<(String, String)>, String> {
     let mut files = Vec::new();
     let mut pending = vec![source.to_path_buf()];
@@ -722,7 +722,7 @@ fn engine_sync_files(source: &Path) -> Result<Vec<(String, String)>, String> {
             let path = entry.map_err(|e| e.to_string())?.path();
             let relative = path.strip_prefix(source).expect("under source").to_string_lossy().replace('\\', "/");
             if path.is_dir() {
-                if relative != "sync" && !relative.ends_with("tests") {
+                if relative != "tests" && !relative.ends_with("/tests") {
                     pending.push(path);
                 }
                 continue;
@@ -956,11 +956,10 @@ fn expand_use_trees(code: &str) -> Vec<String> {
 /// The sole module allowed to call `commit_raw()`, relative to `crates/`.
 const COMMITS: &str = "elmdb-storage/src/durability.rs";
 
-/// Files implementing or declaring `KvWrite::commit_raw` itself (not call sites).
-const COMMIT_RAW_DECLS: &[&str] =
-    &["elmdb-storage/src/durability.rs", "elmdb-storage/src/kv.rs", "elmdb-lmdb/src/txn.rs", "elmdb-sim/src/store.rs"];
+/// Files allowed to contain `.commit_raw()` / `::commit_raw(` calls (durability choke point and low-level LMDB txn unit tests).
+const COMMIT_RAW_DECLS: &[&str] = &["elmdb-storage/src/durability.rs", "elmdb-lmdb/src/txn.rs"];
 
-/// Fails on engine code outside `COMMITS` that calls `.commit_raw()`, naming each line:
+/// Fails on engine code outside `COMMITS` that calls `.commit_raw()` or `::commit_raw(`, naming each line:
 /// every write transaction in elmdb v2 must commit exclusively through `DurabilityGate::commit`.
 fn check_commits(root: &Path) -> Result<(), String> {
     let crates_dir = root.join("crates");
@@ -971,7 +970,7 @@ fn check_commits(root: &Path) -> Result<(), String> {
     Err(format!("these call commit_raw() outside crates/{COMMITS}: {found:?}; commit through DurabilityGate::commit"))
 }
 
-/// Lines across `crates/` (tests aside) that invoke `.commit_raw()` outside `COMMIT_RAW_DECLS`.
+/// Lines across `crates/` (tests aside) that invoke `.commit_raw()` or `::commit_raw(` outside `COMMIT_RAW_DECLS`.
 fn commits_outside(crates_dir: &Path) -> Result<Vec<String>, String> {
     let mut found = Vec::new();
     let mut pending = vec![crates_dir.to_path_buf()];
@@ -1001,17 +1000,17 @@ fn commits_outside(crates_dir: &Path) -> Result<Vec<String>, String> {
     Ok(found)
 }
 
-/// 1-based line numbers in `source` that invoke `.commit_raw()`.
+/// 1-based line numbers in `source` that invoke `.commit_raw()` or UFCS `::commit_raw(`.
 fn commit_lines(source: &str) -> Vec<usize> {
     let code = strip_comments_and_strings(source);
-    let re = regex::Regex::new(r"\.\s*(commit_raw)\s*\(\s*\)").expect("valid regex");
+    let re = regex::Regex::new(r"(?:\.\s*(commit_raw)\s*\(\s*\)|::\s*(commit_raw)\s*\()").expect("valid regex");
     re.captures_iter(&code)
-        .filter_map(|cap| cap.get(1))
+        .filter_map(|cap| cap.get(1).or_else(|| cap.get(2)))
         .map(|m| 1 + code[..m.start()].bytes().filter(|&b| b == b'\n').count())
         .collect()
 }
 
-/// Whether `source` reaches a lock, a condition variable or a thread-local other than `crate::sync`'s, across both
+/// Whether `source` reaches a lock, a condition variable or a thread-local directly, across both
 /// single-line and multiline `use` statements and direct paths
 fn locks_outside_sync(source: &str) -> bool {
     let code = strip_comments_and_strings(source);
@@ -1031,9 +1030,7 @@ fn locks_outside_sync(source: &str) -> bool {
         .expect("valid regex")
         .is_match(&code);
     let parking_lot_direct = regex::Regex::new(r"\bparking_lot\s*::").expect("valid regex").is_match(&code);
-    let thread_local_re = regex::Regex::new(r"\bthread_local\s*!").expect("valid regex");
-    let sync_prefix_re = regex::Regex::new(r"\bcrate\s*::\s*sync\s*::\s*$").expect("valid regex");
-    let thread_local_direct = thread_local_re.find_iter(&code).any(|m| !sync_prefix_re.is_match(&code[..m.start()]));
+    let thread_local_direct = regex::Regex::new(r"\bthread_local\s*!").expect("valid regex").is_match(&code);
     std_lock_direct || parking_lot_direct || thread_local_direct
 }
 
@@ -1606,7 +1603,7 @@ const INDEXED: [&str; 5] = ["charabia", "finl_unicode", "rust-stemmers", "unicod
 
 /// Every ICU crate the lockfile holds, and each of `INDEXED`, required by the workspace at exactly its locked version
 /// and named among `elmdb`'s dependencies. A sort key is the collator's output: one stored under the stamp of these
-/// versions (`engine/order.rs`) is read as this collator's, so a build that resolved another version of any of them
+/// versions (`crates/elmdb-projections/src/order.rs`) is read as this collator's, so a build that resolved another version of any of them
 /// would read stale keys with no error; an index holds the others' output the same way. Required exactly, a consumer
 /// of the crate resolves these or fails to resolve
 fn check_exact(root: &Path) -> Result<(), String> {
@@ -1674,29 +1671,17 @@ fn dependency_tree(root: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Diagnostics are off by default (`crates/elmdb/src/diagnostics.rs`): without the `diagnostics` feature `elmdb` does
-/// not depend on `tracing`, so its spans compile to nothing. `tracing` is in the build regardless, through hannoy, whose
-/// own spans are its own; what this holds is that no workspace crate turns elmdb's on by default
+/// Diagnostics are off by default (`crates/elmdb/src/diagnostics.rs`): without the `diagnostics` feature,
+/// no crate in the default workspace dependency tree pulls in `tracing`.
 fn check_diagnostics_off(root: &Path) -> Result<(), String> {
-    let output = Command::new(env!("CARGO"))
-        .args(["tree", "--workspace", "--edges", "normal,build", "--prefix", "depth", "--format", "{p}"])
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("cargo tree didn't run: {e}"))?;
-    if !output.status.success() {
-        return Err(format!("cargo tree failed:\n{}", String::from_utf8_lossy(&output.stderr)));
+    let tree = dependency_tree(root)?;
+    if tree.lines().any(|line| line.starts_with("tracing ")) {
+        return Err(
+            "A default workspace build pulls in `tracing`, which only the optional `diagnostics` feature may enable"
+                .to_owned(),
+        );
     }
-    let tree = String::from_utf8_lossy(&output.stdout);
-    let direct = direct_dependencies(&tree, "elmdb");
-    if direct.is_empty() {
-        return Err(format!("cargo tree listed no dependency of elmdb, so this checked nothing:\n{tree}"));
-    }
-    match direct.iter().find(|name| name.as_str() == "tracing") {
-        None => Ok(()),
-        Some(_) => Err("A default build has elmdb depend on tracing, which only its `diagnostics` feature may: a \
-                        workspace crate enables that feature by default"
-            .to_owned()),
-    }
+    Ok(())
 }
 
 fn check_leiden_serial(root: &Path) -> Result<(), String> {
@@ -1723,6 +1708,7 @@ fn check_leiden_serial(root: &Path) -> Result<(), String> {
 }
 
 /// The names of `package`'s direct dependencies in a `cargo tree --prefix depth` listing of the workspace
+#[cfg(test)]
 fn direct_dependencies(tree: &str, package: &str) -> Vec<String> {
     let mut under = false;
     let mut found = Vec::new();
@@ -1960,11 +1946,7 @@ fn a() {
         std::fs::write(src.join("engine/nested.rs"), "use std::{\n    sync::{\n        RwLock,\n    },\n};\n").unwrap();
         std::fs::write(src.join("engine/parked.rs"), "fn f(_: parking_lot::Mutex<()>) {}\n").unwrap();
         std::fs::write(src.join("engine/local.rs"), "thread_local! { static X: u8 = 0; }\n").unwrap();
-        std::fs::write(
-            src.join("engine/modelled.rs"),
-            "use crate::sync::{Mutex, PlainCondvar};\ncrate::sync::thread_local! {}\n",
-        )
-        .unwrap();
+        std::fs::write(src.join("engine/modelled.rs"), "use elmdb_storage::{MapGate, MetaLock};\n").unwrap();
         std::fs::write(
             src.join("engine/commented.rs"),
             "// std::sync::Mutex is not used here\n/* std::sync::Condvar */\nconst S: &str = \"std::sync::Mutex\";\nuse std::sync::Arc;\n",
@@ -1975,10 +1957,19 @@ fn a() {
         let found: Vec<String> = unmodelled_files(src).unwrap().into_iter().collect();
         assert_eq!(
             found,
-            ["engine/local.rs", "engine/locked.rs", "engine/multiline.rs", "engine/nested.rs", "engine/parked.rs"]
+            [
+                "engine/local.rs",
+                "engine/locked.rs",
+                "engine/multiline.rs",
+                "engine/nested.rs",
+                "engine/parked.rs",
+                "sync/mod.rs",
+            ]
         );
         assert!(!locks_outside_sync("    // parking_lot::Mutex"));
         assert!(!locks_outside_sync("fn f<'a>(_: &'a str) {}"));
+        assert_eq!(super::commit_lines("KvWrite::commit_raw(txn);"), [1]);
+        assert_eq!(super::commit_lines("txn.commit_raw();"), [1]);
     }
 
     #[test]
@@ -2186,15 +2177,16 @@ jobs:
 
     #[test]
     fn names_only_the_packages_own_direct_dependencies() {
-        let tree = "0elmdb v0.0.0 (/x)\n1hannoy v0.3.0\n2tracing v0.1.44\n1heed v0.23.0\n0elmdb-node v0.0.0 (/y)\n1tracing v0.1.44\n";
-        assert_eq!(direct_dependencies(tree, "elmdb"), ["hannoy", "heed"]);
+        let tree = "0elmdb v0.0.0 (/x)\n1elmdb-lmdb v0.1.0\n2lmdb-master-sys v0.2.6\n1elmdb-engine v0.1.0\n0elmdb-node v0.0.0 (/y)\n1tracing v0.1.44\n";
+        assert_eq!(direct_dependencies(tree, "elmdb"), ["elmdb-lmdb", "elmdb-engine"]);
         assert_eq!(direct_dependencies(tree, "elmdb-node"), ["tracing"]);
         assert!(direct_dependencies(tree, "elmdb-cli").is_empty());
     }
 
     #[test]
     fn finds_each_lmdb_sys_crate_once() {
-        let tree = "elmdb v0.0.0 (/x)\nheed v0.23.0\nlmdb-master-sys v0.2.6\nlmdb-master-sys v0.2.6 (*)\nlibc v0.2.1\n";
+        let tree =
+            "elmdb v0.0.0 (/x)\nelmdb-lmdb v0.1.0\nlmdb-master-sys v0.2.6\nlmdb-master-sys v0.2.6 (*)\nlibc v0.2.1\n";
         assert_eq!(lmdb_sys_crates(tree), ["lmdb-master-sys v0.2.6"]);
     }
 

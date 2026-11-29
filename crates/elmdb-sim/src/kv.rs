@@ -564,7 +564,8 @@ impl KvRead for SimRwTxn {
     }
 
     fn txnid(&self) -> u64 {
-        self.top().txnid
+        // Match LMDB (`mdb_txn_begin` sets `mt_txnid = mti_txnid + 1` for write transactions).
+        self.top().txnid.saturating_add(1)
     }
 
     fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
@@ -658,8 +659,9 @@ impl KvWrite for SimRwTxn {
             let freed: usize = sub.entries.iter().map(|(k, v)| k.as_bytes().len() + v.len()).sum();
             sub.entries.clear();
             snap.approx_bytes = snap.approx_bytes.saturating_sub(freed);
-            snap.dirty = true;
         }
+        // Match LMDB's `mdb_drop(txn, dbi, 0)`, which marks the write txn dirty even on an empty sub-DB.
+        snap.dirty = true;
         Ok(())
     }
 

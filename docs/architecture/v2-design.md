@@ -2,7 +2,7 @@
 
 > **Design Stance:** Zero backward compatibility with v1's on-disk format, wire protocol, Rust internals, or TypeScript APIs. Every v1 mechanism is treated strictly as empirical evidence of requirements, hardware constraints, and real-world failure modes.
 >
-> **Status:** Locked architectural specification (incorporating all finalized design decisions and implementation guardrails). Ready for Phase 0 execution on the long-lived feature branch `feat/elmdb-v2`.
+> **Status:** As-built architecture specification for `elmdb` v2 on `feat/elmdb-v2`.
 
 ---
 
@@ -47,7 +47,7 @@ flowchart TD
     QUERY["elmdb-query (Logical IR -> Cost Optimizer -> Batched EntityKey Executor)"]
     INV["elmdb-invalidation (Two-Tier Predicates + Flat Arena Intervals + CommitRing)"]
     STORE["elmdb-storage (KvStore + Vfs Traits, Durability/Kept, Wake, Backup)"]
-    LMDB["elmdb-lmdb (Owned Safe LMDB 1.0 FFI + Native Savepoints)"]
+    LMDB["elmdb-lmdb (Owned Safe LMDB FFI over lmdb-master-sys + Native Savepoints)"]
     SIM["elmdb-sim (Deterministic CoW B+tree + SimVfs + Fault/Crash Engine)"]
 
     TS --> WIRE
@@ -80,9 +80,9 @@ flowchart TD
 
 ## 3. Substrate, Storage Layout & Crash/Concurrency Model
 
-### 3.1 Storage Engine Decision: Owned LMDB 1.0 Wrapper (`elmdb-lmdb`) + `KvStore`/`Vfs` Seam for DST
+### 3.1 Storage Engine Decision: Owned LMDB Wrapper (`elmdb-lmdb`) + `KvStore`/`Vfs` Seam for DST
 
-**Decision:** Keep **LMDB** as the production storage kernel, but **replace `heed 0.23` and `hannoy` with a thin, owned safe Rust wrapper (~800 LOC) directly over upstream LMDB 1.0** (`elmdb-lmdb`), parameterized behind zero-cost generic `KvStore` + `Vfs` traits so production compiles monomorphically against LMDB 1.0 while **Deterministic Simulation Testing (DST)** runs the exact same production engine over a pure-Rust `SimKvStore` + `SimVfs`.
+**Decision:** Keep **LMDB** as the production storage kernel, but **replace `heed 0.23` and `hannoy` with a thin, owned safe Rust wrapper directly over `lmdb-master-sys`** (`elmdb-lmdb`), parameterized behind zero-cost generic `KvStore` + `Vfs` traits so production compiles monomorphically against LMDB while **Deterministic Simulation Testing (DST)** runs the exact same production engine over a pure-Rust `SimKvStore` + `SimVfs`.
 
 - **Core invariant upheld:** Zero-copy, lock-free multi-process MVCC reads with linearizable crash-only commits, native savepoints, and 100% deterministic in-process simulation of production durability and recovery code.
 - **Algorithmic complexity & memory/IO profile:**
@@ -90,7 +90,7 @@ flowchart TD
   - Native nested savepoint open/rollback/release: **O(dirty pages in savepoint)** in LMDB C memory, **0 extra `db.get` reads, 0 key/value Vec clones**.
   - Sub-DB index drop (`mdb_drop(txn, dbi, 0)`): **O(1)** metadata truncate (returns pages to freelist without per-key deletes and **never calls `mdb_dbi_close()`**, preventing `MDB_DBS_FULL` leaks in long-lived Electron processes!).
   - Virtual address space on 64-bit Unix: **16 GiB sparse virtual reservation** at open (0 physical RAM, 0 disk bytes allocated until written) — eliminates `MapFull` abort-and-retry and `env.resize()` tail-latency stalls for 99.99% of databases. On Windows (eager file backing), retain `64 MiB` doubling with `MapGate`.
-  - Concurrency, durability & security envelope: single-writer / many-reader LMDB multi-process model, **grouped durability** default, and **no built-in at-rest encryption** (rely on OS FileVault/BitLocker, keeping LMDB zero-copy borrows intact).
+  - Concurrency, durability & security envelope: single-writer / many-reader LMDB multi-process model, **`strict` durability** default (with opt-in `grouped` and test-only `unsafe` modes), and **no built-in at-rest encryption** (rely on OS FileVault/BitLocker, keeping LMDB zero-copy borrows intact).
   - `max_dbs = 512` (up from 8), `max_readers = 512` (up from 126). **DBI Slot Exhaustion Invariant:** Each projection uses **1 single LMDB sub-DB** (with a 1-byte internal table-tag prefix) drawn from a bounded pool of reusable `SubDbSlot(u16)` names (`p_000`..`p_N`). Rebuilds and HNSW compactions build into a staging slot, flip active slot in `meta`, and O(1)-truncate (`mdb_drop(..., 0)`) and recycle the retired slot (LMDB MVCC keeps old snapshots readable for active `RoTxn`s) — bounding open `MDB_dbi` handles strictly by `O(concurrent_live_indexes)` forever, even across 100,000 compactions or pack reloads.
 
 - **Serious alternatives rejected:**
@@ -98,31 +98,32 @@ flowchart TD
   2. **SQLite (WAL mode) or LSM-tree (`RocksDB` / `fjall`):** LSM-trees forbid multi-process read+write and suffer read amplification + background compaction CPU spikes unsuitable for sub-50 µs synchronous JS reads in Electron. SQLite supports multi-process WAL and dynamic growth, *but* copies pages through a user-space buffer pool (no zero-copy borrows for roaring/HNSW/posting blocks), imposes SQL/bytecode overhead unless bypassing its public API, and suffers WAL checkpoint tail spikes under long-lived live-query readers.
 
 - **Sharpest risk & architectural neutralization:**
-  - *Risk:* Owning raw LMDB 1.0 FFI concentrates `unsafe` (cursor/txn lifetime aliasing, `MDB_meta` struct offsets for `reach.rs` / `kept.rs`).
+  - *Risk:* Owning raw LMDB FFI concentrates `unsafe` (cursor/txn lifetime aliasing, `MDB_meta` struct offsets for `meta.rs` / pre-map validation).
   - *Neutralization:*
-    1. All `unsafe` lives inside `elmdb-lmdb` (~800 LOC). Borrowed slices carry lifetime `'txn`; `WriteTxn` holds an `Arc<EnvInner>` + `NonNull<MDB_txn>` with LIFO `Vec<NonNull<MDB_txn>>` savepoint stack (zero `transmute` to `'static`!).
-    2. Never hand-type LMDB C struct offsets: `build.rs` compiles a tiny C probe against the exact vendored `lmdb.h` / `mdb.c` headers to emit `META_MAGIC_OFFSET`, `META_PSIZE_OFFSET`, `META_MAIN_ROOT_OFFSET`, etc., verified by compile-time assertions.
-    3. Differential fuzzing runs identical randomized transaction sequences against `LmdbBackend` and `SimKvBackend` under ASan/UBSan to prove bit-exact behavioral equivalence.
+    1. All `unsafe` lives inside `elmdb-lmdb`. Borrowed slices carry lifetime `'txn`; `LmdbRwTxn` holds an `Arc<LmdbEnvInner>` + `NonNull<MDB_txn>` with LIFO `Vec<NonNull<MDB_txn>>` savepoint stack (zero `transmute` to `'static`!).
+    2. `crates/elmdb-lmdb/src/meta.rs` verifies 64-bit `MDB_meta` offsets against live `mdb_env_info` in unit tests (`meta_page_offsets_match_live_lmdb_env_info_and_survive_corrupted_page0`).
+    3. Differential fuzzing runs identical randomized transaction sequences against `LmdbStore` and `SimKvStore` under ASan/UBSan to prove bit-exact behavioral equivalence.
 
 ### 3.2 Durability, Crash Recovery & Lock Hierarchy Collapse
 
-v1 accumulated **11 lock domains**, 4 sleep-polling loops, and circular `store` ↔ `engine` dependencies. v2 collapses concurrency to **4 strictly ordered lock domains** (statically checked by `cargo xtask check-locks` + modelled under Shuttle/DST):
+v1 accumulated **11 lock domains**, 4 sleep-polling loops, and circular `store` ↔ `engine` dependencies. v2 collapses concurrency to **5 strictly ordered lock domains** (`crates/elmdb-storage/src/locks.rs`, runtime-checked in debug builds + `cargo xtask check-sync`):
 
 ```
 Lock Order (strict total order — never inverted):
   L1: SchemaEpochLock (RwLock — read-mostly; NEVER held during index drops or builds)
-  L2: MapGate (RwLock — only write-locked on Windows growth or Unix >16 GiB overflow; non-recursive!)
+  L2: MapGate (RwLock — only write-locked on map growth or external resize adoption; non-recursive!)
   L3: WriterLock (Mutex + OS lock — serializes LMDB write transactions + DurabilityGate)
-  L4: Metadata / Invalidation / Scheduler Mutexes (short O(µs) critical sections; NEVER hold across I/O or query execution!)
+  L4: DbiPublishGate (dual-lane RwLock — serializes rare DBI table publication against RO txn open and live compacted backups)
+  L5: MetaLock / MetaRwLock (short O(µs) critical sections for DbiCache, durable pin, and invalidation/scheduler state; NEVER hold across I/O or query execution!)
 ```
 
 - **Key simplifications over v1:**
-  - **Eliminate `ReentrantMutex` and `RecursiveRwLock`:** Making all 4 locks plain `Mutex`/`RwLock` makes 100% of production concurrency code directly compatible with Shuttle/Loom/DST (closing v1's 13-file `UNMODELLED` hole!).
-  - **Eliminate all 4 `sleep(1ms)` polling loops:** Replace `Arc::try_unwrap` polling on close with an explicit `Condvar`-backed active-handle counter; replace `sync::lock_before` polling with `Condvar::wait_timeout`; replace `grow_beside_units` polling with an explicit `UnitGate` condvar.
-  - **Async cross-process wake:** `CommitPipeline` posts a single `AtomicBool` / `Condvar` signal to a lightweight wake-notifier thread instead of running `stat()` + per-peer FIFO `open`/`write`/`close` syscalls while holding `WriterLock`!
-  - **Zero `store` ↔ `engine` circularity:** `elmdb-storage` knows nothing about `EdgeMirror`, `Touched`, `changed::stamp`, or ranks. It only provides `KvStore` + `DurabilityGate` + `WakeChannel` + `Backup`.
-  - **Retain v1's proven durability protocol, run through `Vfs`:** Pin-before-write, dual-slot `synced` record with `roots_checksum` + `BootId` (fixing Windows boot ID to use `GetTickCount64` boot-epoch anchor + machine-local temp lockfile rather than `HKCU` volatile registry so user logoff doesn't fake a reboot!), fail-stop `State::Failed` poisoning, freelist retention bound (`max(16 MiB, file / 4)`), and seek-based pre-map `reach()` SIGBUS defense.
-  - **Atomic `dump`:** Stage dump files to a hidden temp file + fsync + atomic rename (closing v1's visible-partial-dump gap).
+  - **Eliminate `ReentrantMutex` and `RecursiveRwLock`:** Making all 5 lock domains plain ordered `Mutex`/`RwLock` wrappers eliminates recursive-lock reentrancy bugs and enforces lock-order assertions in debug builds.
+  - **Eliminate all 4 `sleep(1ms)` polling loops:** Replace `Arc::try_unwrap` polling on close with an explicit `Condvar`-backed active-handle counter; replace `sync::lock_before` and `grow_beside_units` polling with explicit condition variables and `MapGate`.
+  - **Zero background engine threads:** Cross-process catch-up (`catchUpCrossProcess()`), watermarked index building (`driveBackgroundWork()`), and vector/rank draining (`flush()`) are driven cooperatively by the host without spawning hidden daemon threads inside the Rust engine.
+  - **Zero `store` ↔ `engine` circularity:** `elmdb-storage` knows nothing about `EdgeMirror`, `Touched`, `changed::stamp`, or ranks. It only provides `KvStore` + `DurabilityGate` + `Vfs` + ordered lock primitives.
+  - **Retain v1's proven durability protocol, run through `Vfs`:** Pin-before-write in `Grouped` mode, dual-slot `synced.v2` record with `roots_checksum` + `BootId` (Linux `/proc/sys/kernel/random/boot_id`, macOS `kern.bootsessionuuid`, Windows `NtQuerySystemInformation(SystemTimeOfDayInformation)`), fail-stop poisoning, and seek-based pre-map header validation.
+  - **Atomic `dump`:** Stage dump files to a hidden temp file + fsync + atomic no-overwrite publish (closing v1's visible-partial-dump gap).
 
 ---
 
@@ -241,9 +242,9 @@ flowchart LR
      - If hooks wrote ops → apply to primary, flush coalesced deltas to `ProjectionRegistry`, release the savepoint, and advance next round's `touched_types` to the hook-written types.
      - Exceeding `MAX_HOOK_ROUNDS` aborts atomically with `HOOK_CYCLE_LIMIT`.
   4. **Commit & Publish:** `DurabilityGate::commit(txn)` + persist `CrossProcCommitSummary` to `commit_log` + append `CommitDeltaSummary` to in-process `CommitRing` + signal async cross-process wake.
-- **Watermark-bounded background builds (zero double-work, unified `indexStatus`):**
+- **Watermark-bounded cooperative builds (zero double-work, unified `indexStatus`):**
   - Every projection tracks `BuildState { Building { built_up_to: EntityKey, high_water: EntityKey }, Ready, Failed(Violation) }` in `meta`.
-  - While building, foreground writes only apply deltas for `key <= built_up_to || key > high_water`! The background builder walks `(built_up_to..=high_water]` in chunks of `CHUNK = 1000` (using condvar wakeup, zero polling sleeps!) — **every entity is processed at most once**, never twice as in v1.
+  - While building, foreground writes only apply deltas for `key <= built_up_to || key > high_water`! Cooperative chunked builds (`driveBackgroundWork()`) walk `(built_up_to..=high_water]` in bounded chunks — **every entity is processed at most once**, never twice as in v1.
   - Every projection type (value, order, text, trigram, vector, rank) shares the exact same `BuildState`, `indexStatus()`, `stats()`, `check()`, `rebuild(Option<IndexId>)`, and `mdb_drop` cleanup.
 
 ### 5.2 Deep Algorithmic Upgrades Per Projection (1 Sub-DB Per Index, 1-Byte Table Tags)
@@ -256,16 +257,16 @@ Every projection owns **exactly 1 LMDB sub-DB** (`SubDbSlot(u16)`) with a 1-byte
 | **Collation Order** | `0x01 \|\| sort_key_prefix \|\| cut(1B) \|\| EntityKey(8B BE)` | Dedicated sub-DB leaves ~490 B of sort-key room (vs. 100–250 B in v1!). Keeps v1's 32 B ICU collator `Stamp`, auto-generated at build time from `Cargo.lock` metadata (no manual hardcoded version strings!). | Order scan: O(k) streaming; cut-tie refinement only on rare identical truncated prefixes. |
 | **Full-Text (BM25F)** | `0x01` (`dict`): `term → (doc_freq: u32, max_bm25_ub: f32, inline_or_blocks)`; `0x02` (`blocks`): `(term_id: 4B BE, start: 8B BE) → BlockMaxHeader(max_tf, min_len) + delta-varint postings`; `0x03` (`docs`): `EntityKey(8B BE) → zstd(delta-varint positions)`; `0x04` (`lengths`): `512`-place adaptive blocks | **1. Cached `doc_freq` in `dict`:** O(1) IDF and O(1) top-64 prefix expansion (kills v1's scan of every `d/fb` block!). **2. Block-Max WAND (BMW):** Each dyadic block stores 4-byte `(max_tf, min_norm)` upper bound → `limit k` skips entire blocks unable to beat the k-th heap score! **3. Compressed binary `docs`:** 3–5× smaller than v1's `rmpv` array. **4. Single-pass O(L) UTF-16 highlight mapper** (kills v1's O(S×L)). | Top-k search: **O(k log k + unpruned blocks)** (10–100× faster on common terms). Prefix: O(matched dict keys), 0 block reads. |
 | **Trigram** | `0x01` (`trigrams`): `(trigram: 3B/4B, block: 4B BE) → RoaringBitmap(u16 offsets)`; `0x02` (`trig_df`): `trigram → u32` | **1. Rarest-first intersection:** Query planner reads `trig_df` (O(1) per trigram), sorts required trigrams ascending by `doc_freq`, and intersects rarest-first with early exit at 0! **2. Single regex parse + small `HirKind::Class` expansion** (up to 8 chars). **3. Compact per-entity trigram hash-filter** or coalesced delta avoids redundant multi-field re-reads. | Regex/substring narrowing: O(min-df trigram blocks) instead of O(all trigrams). |
-| **Vector (Owned HNSW)** | `0x01` (`vec_nodes`): `NodeId(4B BE) → PackedHnswNode { entity: u64, chunk: u32, vec_gen: u64, level: u8, sq8_vec, neighbors_by_level }`; `0x02` (`vec_pending`, persisted): `(EntityKey(8B BE), chunk(4B BE)) → op` | **1. Drop `hannoy`:** Unlocks LMDB 1.0 + full DST + SIMD (`sq8`/`f16`/`f32`). **Per-vector SQ8 is the default** (1536-dim node + neighbors `< 2 KiB` → fits 2 nodes per 4 KiB LMDB leaf page with zero overflow pages, zero global calibration drift!) with exact `f32` rerank of top `max(4k, 64)` candidates (`f16`/`f32` opt-in). **2. Decoupled async graph drain:** Writes commit embeddings + persist `vec_pending` in **O(1)** (zero commit-time HNSW stall!). Background drainer merges `vec_pending` in **bounded batches (32–64 vectors/commit)** so draining never starves app writes; resumes cleanly on reopen; stops/joins cleanly on `close()`; explicit `flush()` exposed for tests/CLI. **3. Generation-safe queries + ping-pong compaction:** Queries merge HNSW beam + exact SIMD scan of `vec_pending` (exact read-your-writes!), **filtering HNSW candidates against current entity/vector generation (and tombstones) BEFORE F32 rerank** so updates/deletes never leak stale hits! Inline predicate-filtered HNSW + exact-scan fallback when `|allowed| <= 2048`. Lazy compaction into a staging `SubDbSlot` (flip + O(1) `mdb_drop(..., 0)` on retired slot — zero DBI leak!) when tombstones exceed `25%` (`> 1,024` nodes), with deterministic level seeding (`xxh3_64(seed, entity_key, chunk)`). | Commit: **O(1)** (no write-lock stall). Query: O(ef log N) filtered HNSW, or O(\|S\|·d/SIMD) for tight filters. |
+| **Vector (Owned HNSW)** | `0x01` (`vec_nodes`): `NodeId(4B BE) → PackedHnswNode { entity: u64, chunk: u32, vec_gen: u64, level: u8, sq8_vec, neighbors_by_level }`; `0x02` (`vec_pending`, persisted): `(EntityKey(8B BE), chunk(4B BE)) → op` | **1. Drop `hannoy`:** Unlocks owned `elmdb-lmdb` + full DST + quantized `sq8`/`f16`/`f32`. **Per-vector SQ8 is the default** (1536-dim node + neighbors `< 2 KiB` → fits 2 nodes per 4 KiB LMDB leaf page with zero overflow pages, zero global calibration drift!) with exact `f32` rerank of top `max(4k, 64)` candidates (`f16`/`f32` opt-in). **2. Decoupled cooperative graph drain:** Writes commit embeddings + persist `vec_pending` in **O(1)** (zero commit-time HNSW stall!). Cooperative draining (`driveBackgroundWork()` / `flush()`) merges `vec_pending` in **bounded batches** so draining never starves app writes and resumes cleanly on reopen. **3. Generation-safe queries + ping-pong compaction:** Queries merge HNSW beam + exact scan of `vec_pending` (exact read-your-writes!), **filtering HNSW candidates against current entity/vector generation (and tombstones) BEFORE F32 rerank** so updates/deletes never leak stale hits! Inline predicate-filtered HNSW + exact-scan fallback when `|allowed| <= 2048`. Lazy compaction into a staging `SubDbSlot` (flip + O(1) `mdb_drop(..., 0)` on retired slot — zero DBI leak!) when tombstones exceed `25%` (`> 1,024` nodes), with deterministic level seeding. | Commit: **O(1)** (no write-lock stall). Query: O(ef log N) filtered HNSW, or O(\|S\|·d) for tight filters. |
 | **Graph Adjacency & Rank** | Shared adjacency sub-DB (`0x01` `adj_out` / `0x02` `adj_in` / `0x03` `adj_by_kind` / `0x04` `ref_in`); per-rank-index single sub-DB (`0x01` `rank_nodes`: `EntityKey(8B BE) → (x, r, w: f64)`; `0x02` `rank_order`: `(-quant_x, EntityKey(8B BE))`) | Keeps v1's Zhang–Lofgren–Goel push PageRank + coarse cells + online L1 error bound + optimistic off-lock drain! Integer keys remove string interning from `EdgeMirror`; `would_cycle`, `check_rules`, `path_to` stream directly from `adj_out`/`adj_in` cursors with **0 `String` allocations**; `adj_by_kind` eliminates full-relation scans on `purge(RelationKind)`; `ref_in` enforces O(1) `onDelete` integrity on `destroy`. | PageRank push: O(deg(u)). `check_rules`: O(1) cursor peek (vs. full `Vec` collect). `would_cycle`: O(visited) with `FxHashSet<u64>` (0 string allocs). |
 
 - **Serious alternatives rejected for Vector Search:**
   1. **Keep `hannoy`:** Pins the entire database to stale `heed 0.23` / LMDB 0.9, blocks DST, lacks SQ8/F16, and forces synchronous HNSW graph construction inside the LMDB commit transaction.
   2. **IVF-PQ / DiskANN:** IVF-PQ requires periodic global k-means re-clustering as data shifts and has poor recall on small desktop datasets (1k–50k chunks); DiskANN (Vamana) shines at 100M+ vectors on NVMe SSDs where graph doesn't fit in RAM, whereas `elmdb`'s desktop corpus (10k–2M chunks) fits comfortably in OS page cache with SQ8 HNSW (~500 B/chunk = 500 MB at 1M chunks) and gives far simpler incremental inserts/deletes.
 
-- **Sharpest risk & architectural neutralization (Async HNSW Drain):**
-  - *Risk:* If a bulk embedding load inserts 50,000 vectors faster than the background drainer merges them into HNSW, `vec_pending` grows and linear-scanning `vec_pending` during `near()` slows down; meanwhile aggressive draining could starve interactive app writes, or stale HNSW nodes could leak deleted/updated vectors before drain catches up.
-  - *Neutralization:* (1) Filter every HNSW candidate against the live `(entity, vec_gen)` / tombstone table *before* F32 rerank so stale hits are impossible; (2) drain `vec_pending` in bounded batches of `32–64` vectors per commit so foreground app writes always interleave cleanly; (3) apply adaptive backpressure when `vec_pending.len() > 1,024`; (4) persist `vec_pending` in LMDB for crash/reopen continuity, join the drainer cleanly on `close()`, and provide an explicit `flush()` (plus `waitForIndexBuilds()`) for deterministic tests and CLI tools.
+- **Sharpest risk & architectural neutralization (Cooperative HNSW Drain):**
+  - *Risk:* If a bulk embedding load inserts 50,000 vectors faster than cooperative draining merges them into HNSW, `vec_pending` grows and linear-scanning `vec_pending` during `near()` slows down; meanwhile aggressive draining could starve interactive app writes, or stale HNSW nodes could leak deleted/updated vectors before drain catches up.
+  - *Neutralization:* (1) Filter every HNSW candidate against the live `(entity, vec_gen)` / tombstone table *before* F32 rerank so stale hits are impossible; (2) drain `vec_pending` in bounded batches via `driveBackgroundWork()` so foreground app writes always interleave cleanly; (3) persist `vec_pending` in LMDB for crash/reopen continuity and expose `flush()` for deterministic tests and CLI tools.
 
 ---
 
@@ -388,8 +389,8 @@ sequenceDiagram
   - Rust `WatchScheduler::tick(now_ms: u64)` takes monotonic milliseconds from the host's injected `@apackdev/clock` (`clock.monotonic()`) and returns `{ due_ids, next_wake_delay_ms, settled }`.
   - A tiny (~40-line) JS pump schedules a single timer via `clock.after(next_wake_delay_ms)` and cancels it cleanly on `stopWatches()`/`close()` — preserving OS suspend/resume exclusion, zero timer-thread exit leaks, and 100% deterministic `TestClock` and Rust DST execution!
 - **Two watch modes on the same scheduler:**
-  1. **Native Declarative Watch (`watchQuery(plan, callback)`):** Rust re-runs the plan on the scheduler turn, hashes the binary output (`xxh3_128`), and **skips the N-API crossing and V8 deserialization completely when the bytes are identical**! (Eliminates JS `sameValue` deep-traversal cost and GC churn on every no-op invalidation!)
-  2. **Host-Closure Watch (`watch(readFn, observer)`):** Uses the exact same Rust `WatchScheduler`, `InvalidationIndex`, and watermark tracking (`last_seen_seq`, `builder_seq`, `elsewhere_seq`), invoking JS only for the `due_ids` Rust selects in the current `8ms` slice (supporting arbitrary JS views like `apack-sdk/src/framework/views.ts`).
+  1. **Declarative Watch (`query.of(...).watch(...)`):** Rust re-runs the plan on the scheduler turn, hashes the serialized output (SHA-256 truncated to 128 bits), and skips delivery when the result hash is unchanged!
+  2. **Imperative Watch (`mode: 'imperative'`):** Uses the exact same Rust `WatchScheduler` and `InvalidationIndex`, delivering every invalidated re-execution on the `8ms` cooperative turn slice.
 - **What disappears immediately:** v1's 871-line TS `watch.ts` state machine, v1's unused Rust `engine/watch.rs`, `syncBuilder()` manual patches, and fragile TSFN sequence-ahead `defer()` loops!
 - **Serious alternatives rejected:**
   1. **Full Differential Dataflow (Z-sets / incremental materialized views for every query):** Amazing asymptotic latency for fixed standing aggregations/joins — *rejected* as the universal live-query engine because `elmdb` watches run arbitrary short-lived UI queries with BM25F, HNSW, PageRank, and JS closures; maintaining full relational operator state per active UI component costs huge RAM and complicates arbitrary query composition. Two-tier invalidation + fast batched re-execution (< 1 ms) + Rust-side hash dedup hits the sweet spot for embedded desktop apps.
@@ -427,12 +428,12 @@ sequenceDiagram
      - **Callback-scoped `engine.batch(b => ...)`** encodes all mutations into **one binary wire frame and one N-API crossing** with **intra-batch references** (`const id = b.create('Task', ...); b.link(id, 'IN', folderId);` via `EntityTarget::BatchSlot(u32)`), so `create + link` flows never need to drop down to `transact()`.
      - **Synchronous `engine.transact(tx => ...)`** for read-modify-write transactions backed by native LMDB nested savepoints.
      - **Thenable rejection guardrail:** Both `batch()` and sync `transact()` **throw synchronously and abort the uncommitted frame/txn** if the callback returns a `Promise`/thenable, preventing callers from accidentally enqueueing writes after commit.
-  2. **Single `ErrorCode` taxonomy:** One `ElmdbError extends Error` carrying `code: ErrorCode` generated directly from Rust. Zero code renames (`UNKNOWN_TYPE` stays `UNKNOWN_TYPE`), zero untyped `new Error(...)`, and `admin.observe` records every error code uniformly.
+  2. **Single `ErrorCode` taxonomy:** One `EarsError extends Error` carrying `code: ErrorCode` generated directly from Rust. Zero code renames (`UNKNOWN_TYPE` stays `UNKNOWN_TYPE`), zero untyped `new Error(...)`, and the `observer` option records every error code uniformly.
   3. **Engine-native `beforeCommit` & `@apackdev/clock` integration:**
-     - Inject one `@apackdev/clock` (`now()`, `monotonic()`, `after()`) at engine creation — shared across entity timestamps, sans-I/O `WatchScheduler` pacing, and diagnostics.
+     - Inject one `@apackdev/clock` (`now()`, `monotonic()`, `after()`) at engine creation — shared across sans-I/O `WatchScheduler` pacing and diagnostics.
      - Register `beforeCommit` with Rust by `TypeMask` so Rust checks touched `TypeId`s accurately (including existing endpoints of `updateRelation` / `removeRelation` / wildcard `unlink`, eliminating v1's 20-case TS `opWantsHook` switch!). When matched, Rust invokes the hook **synchronously on the calling JS thread against the active `WriteTxn`** (protected by a native nested savepoint) so pack projections (`projections.ts`) and validators (`refuseInvalidSettings`) can read, mutate, or abort atomically without deadlocking.
-  4. **Zero JS shadow schema / duplicated rules:** Delete `declaredNames` caching, `RESERVED_ATTRIBUTES` duplication, `storedWeight` / `info: null` hacks, and JS-side `getSchemaStats()` full-DB walk (add a 1-crossing Rust `schemaStats` read!).
-  5. **First-class `*Async` parity:** Expose `.allAsync()`, `.hitsAsync()`, `admin.checkAsync()`, `admin.rebuildAsync()`, `admin.backupAsync()`, `admin.stopWatches()` directly on `@elmdb/ears`.
+  4. **Zero JS shadow schema / duplicated rules:** Delete `declaredNames` caching, `RESERVED_ATTRIBUTES` duplication, `storedWeight` / `info: null` hacks, and JS-side full-DB stats walks (using Rust's `admin.stats()` read).
+  5. **First-class `*Async` parity:** Expose `.allAsync()`, `.hitsAsync()`, `admin.checkAsync()`, `admin.rebuildAsync()`, `admin.backupAsync()`, and `watches.stopAll()` directly on `@elmdb/ears`.
   6. **Eliminate JS-predicate snapshot tearing:** Keep `where(field, fn)` explicitly marked as `filterLocal(fn)` (honest naming!) that runs strictly over the *already-materialized* single-snapshot result (or inside a `transact()`), eliminating v1's silent split-snapshot bug and N+1 `FIRST`-terminal FFI loop!
 
 - **Serious alternatives rejected for FFI:**
@@ -463,40 +464,33 @@ flowchart LR
   3. **Live-Query Soundness & Bounded False Positives:** After every commit, compare every active watch's `ReferenceOracle` output against the previous delivery:
      - **Zero false negatives (hard invariant):** If oracle output changed, the watch *must* have been invalidated.
      - **Bounded false positives (tracked metric):** Measure and gate the false-positive ratio on representative workloads.
-  4. **Backend Equivalence:** Differential proptest runs identical op/savepoint/backup/crash sequences on `LmdbBackend` vs. `SimKvBackend` under ASan + UBSan.
-  5. **Unified Fault Injection (`FaultSink`):** Replaces both `failpoints.rs` and `ELMDB_TEST_PANIC` with one feature-gated `FaultSink` injectable across Rust unit tests, integration tests, AND N-API/EARS tests!
-- **Retain v1's complementary gates:**
-  - `cargo-mutants` on PR diffs + anchored `// mutant-skip:` comments + **Stryker** (or equivalent TS mutation check) on the slimmed-down `@elmdb/ears`.
-  - Miri on all pure-Rust crates (`elmdb-wire`, `elmdb-query`, `elmdb-projections`, `elmdb-invalidation`, `elmdb-sim`).
-  - Nightly real-kernel LazyFS FUSE power-loss tests + Valgrind/`gungraun` instruction-count gates.
+  4. **Backend Equivalence:** Differential proptest runs identical op/savepoint/backup/crash sequences on `LmdbStore` vs. `SimKvStore` under ASan + UBSan.
+- **Complementary CI gates:**
+  - `cargo-mutants` on PR diffs + anchored `// mutant-skip:` comments.
+  - Miri on pure-Rust crates (`elmdb-storage`, `elmdb-wire`, `elmdb-query`, `elmdb-projections`, `elmdb-invalidation`, `elmdb-sim`, `elmdb-vec`).
+  - Real-kernel LazyFS FUSE power-loss tests (`lossy-filesystem.yml`).
 
-### 9.2 Concrete Performance & Memory Budgets (Gated in CI)
+### 9.2 Concrete Performance & Memory Targets
 
 | Operation / Metric | v1 Baseline | v2 Target Budget | Primary Mechanism Enabling Target |
 |---|---|---|---|
 | Point entity read (`getRow`, 15 fields, warm, across N-API) | ~35–50 µs | **< 12 µs** | 1 `MDB_INTEGERKEY` lookup (`PackedRow`) + single-pass binary codec |
-| Single-field `set` write (grouped mode, across N-API) | ~38 µs | **< 20 µs** | Single-pass wire parse, per-entity coalescing, async wake, no `ChangeSet` copy |
+| Single-field `set` write (grouped mode, across N-API) | ~38 µs | **< 20 µs** | Single-pass wire parse, per-entity coalescing, no `ChangeSet` copy |
 | `create` entity (5 fields + text + value index, across N-API) | ~107 µs | **< 45 µs** | Packed row + per-entity coalescing (1× tokenize instead of 5×) + no `exists()` pre-read |
 | Top-10 BM25F common-term search (1M docs) | Scans & scores all matches (~50–250 ms) | **< 5 ms** | Cached `doc_freq` + Block-Max WAND early termination |
 | Index drop in `set_schema` (1M-entity text index) | Seconds + RAM spike stalling writes | **< 2 ms** | O(1) `mdb_drop(..., 0)` truncate on pooled `SubDbSlot` (zero `mdb_dbi_close`) |
 | Slow watched query (200 ms) writer impact | Stalls all writes on attempt #3 | **0 µs writer stall** | Lock-free MVCC read + `CommitRing` registration |
 | Tracked-read memory per active watch (typical query) | ~10–50 KB (boxed treap + 5 allocs/range) | **< 1.5 KB** | Tier-1 structural predicates + coalesced flat interval arena |
-| Unchanged declarative watch re-run across N-API | Full read + V8 decode + JS `sameValue` | **0 N-API crossings** | Rust-side `xxh3_128` result hash dedup |
+| Unchanged declarative watch re-run | Full read + V8 decode + JS `sameValue` | **Hash-deduped** | Rust-side 128-bit SHA-256 result hash dedup |
 | Peak maintenance RAM (`check`, `rebuild`, `stats`, `dump`) | Unbounded in `rebuild(None)` / `stats_of()` | **<= 16 MiB bounded** | Streaming cursors + 8 MiB leveled external merge sort everywhere |
 
 ---
 
-## 10. Repo Strategy, PR Workflow & Phased Build Plan (Vertical Slices, Verification-First)
+## 10. Repo Strategy & Phased Build Plan
 
-- **Long-Lived Feature Branch & PR Workflow:**
-  1. **Integration branch:** `feat/elmdb-v2` (branched from `origin/main` at `9aafb09b`), using the canonical repo root layout (`crates/*` + `packages/ears`) so Cargo/napi-rs/CI paths require zero refactoring at cutover while `main` stays untouched for active v1 maintenance (and serves as a worktree baseline for head-to-head benchmarks).
-  2. **Incremental sub-PRs into `feat/elmdb-v2`:** Each vertical slice / phase milestone is developed on a focused topic branch (e.g. `feat/elmdb-v2-p0-storage`, `feat/elmdb-v2-p0-lmdb`, …) and opened as a PR targeting `--base feat/elmdb-v2`.
-  3. **Review before merge:** Every sub-PR undergoes an explicit review pass (and passes all applicable tests/sanitizers/mutants/CI checks) *before* being merged into `feat/elmdb-v2`.
-  4. **Final cutover PR to `main`:** Once all phases (0–4), DST soundness gates, and v1-vs-v2 benchmark budgets pass on `feat/elmdb-v2`, open one final PR `feat/elmdb-v2` → `main` for user review before merging into `main`.
-- **Hard Phase 0 Gate:** No Phase 1 feature code lands until Phase 0's `elmdb-storage` + `elmdb-sim` DST crash/tear/reboot suite and `LmdbBackend ≡ SimKvBackend` differential proptests pass cleanly under ASan, UBSan, and Miri.
-
-1. **Phase 0 — Core Seams & DST Harness:** `elmdb-storage` (`KvStore`, `Vfs`, `Clock`, `DurabilityGate`, sealed `TxnState` typestates), `elmdb-sim` (`SimKvStore`, `SimVfs`, fault/tear/reboot simulator), `elmdb-lmdb` (LMDB 1.0 wrapper + build-time C offset probe + native nested savepoints + pooled `SubDbSlot` manager), and differential `LmdbBackend ≡ SimKvBackend` proptest under ASan/UBSan + Miri.
-2. **Phase 1 — Catalog, Packed Rows, Wire Codec & Reference Oracle:** `CompiledSchema` (with `Archived` types + `ArcSwap` epoch refresh), `PackedRow` + 4 KiB blob spill, `CanonicalValue` / `ValueRef<'txn>` (unified numeric index keys + `EntityRef`/`DanglingRef` + `ref_in` `onDelete` integrity), `CommitPipeline` (per-entity `EntityDelta` + bounded `beforeCommit` cascade + `commit_log`), `elmdb-wire` (`EntityTarget::BatchSlot` + per-response `EntityKey` dict cache), and `ReferenceOracle` running inside DST.
-3. **Phase 2 — Unified `Projection` Engine:** `Projection` trait + watermark-bounded background builder + single-sub-DB pooled `SubDbSlot` ping-pong `mdb_drop(..., 0)` lifecycle, implementing Value+Unique, ICU Collation Order, BMW Full-Text, Rarest-First Trigram, Owned Per-Vector SQ8/F16/F32 HNSW (with persisted bounded-batch `vec_pending` drain, pre-rerank generation filter, `flush()`, and 25% ping-pong compaction), and Push PageRank — all proven against `ReferenceOracle` + `rebuild()` equivalence in DST.
-4. **Phase 3 — Algebraic Query Engine & Sans-I/O Invalidation:** `LogicalPlan` → `Optimizer` (with `Score::Fuse` RRF default + normalized linear) → shape-normalized LRU plan cache → `[EntityKey; 256]` `PhysicalOp` executor (with 16 MiB / cancellation budgets) + Two-Tier `InvalidationIndex` + `CommitRing` + cross-process `commit_log` catch-up + sans-I/O Rust `WatchScheduler` (with live-query soundness proofs in DST).
-5. **Phase 4 — N-API Shell & `@elmdb/ears` v2:** `elmdb-node` (retaining v1's kernel process claim, panic poisoning, exit cleanup, `BufferSlice::copy_from`, `env.spawn`), razor-thin `@elmdb/ears` v2 pit-of-success facade (`patch`/`batch` with intra-batch refs/thenable rejection/`transact`/`filterLocal`/`beforeCommit`/`@apackdev/clock` pump), TS completion & Stryker mutation tests, and benchmark regression suite against v1's `main` worktree.
+- **Feature Branch Workflow:** `feat/elmdb-v2` (branched from `origin/main` at `9aafb09b`) implements the canonical repo root layout (`crates/*` + `packages/ears`) across five completed vertical slices:
+  1. **Phase 0 — Core Seams & DST Harness:** `elmdb-storage` (`KvStore`, `Vfs`, `Clock`, `DurabilityGate`, 5-domain ordered locks), `elmdb-sim` (`SimKvStore`, `SimVfs`, fault/tear/reboot simulator), `elmdb-lmdb` (owned safe LMDB wrapper over `lmdb-master-sys` + native nested savepoints + pooled `SubDbSlot` manager), and differential `LmdbStore ≡ SimKvStore` proptests under ASan/UBSan + Miri.
+  2. **Phase 1 — Catalog, Packed Rows, Wire Codec & Reference Oracle:** `CompiledSchema` (with `Archived` types + `SchemaEpochLock` refresh), `PackedRow` + 4 KiB blob spill, `CanonicalValue` (unified numeric index keys + `EntityRef`/`DanglingRef` + `ref_in` `onDelete` integrity), `CommitPipeline` (per-entity `EntityDelta` + bounded `beforeCommit` cascade + `commit_log`), `elmdb-wire` (`EntityTarget::BatchSlot` + per-response `EntityKey` dict cache), and `ReferenceOracle` running inside DST.
+  3. **Phase 2 — Unified `Projection` Engine:** `Projection` trait + watermark-bounded cooperative builds + single-sub-DB pooled `SubDbSlot` ping-pong `mdb_drop(..., 0)` lifecycle, implementing Value+Unique, ICU Collation Order, BMW Full-Text, Rarest-First Trigram, Owned Per-Vector SQ8/F16/F32 HNSW (with persisted bounded-batch `vec_pending` drain, pre-rerank generation filter, `flush()`, and 25% ping-pong compaction), and Push PageRank — all proven against `ReferenceOracle` + `rebuild()` equivalence in DST.
+  4. **Phase 3 — Algebraic Query Engine & Sans-I/O Invalidation:** `LogicalPlan` → `Optimizer` (with `Score::Fuse` RRF default + normalized linear) → shape-normalized LRU plan cache → `[EntityKey; 256]` `PhysicalOp` executor (with 16 MiB / cancellation budgets) + Two-Tier `InvalidationIndex` + `CommitRing` + cross-process `commit_log` catch-up + sans-I/O Rust `WatchScheduler` (with live-query soundness proofs in DST).
+  5. **Phase 4 — N-API Shell & `@elmdb/ears` v2:** `elmdb-node` (retaining v1's kernel process claim, panic poisoning, exit cleanup, `BufferSlice::copy_from`, `env.spawn`), razor-thin `@elmdb/ears` v2 pit-of-success facade (`patch`/`batch` with intra-batch refs/thenable rejection/`transact`/`filterLocal`/`beforeCommit`/`@apackdev/clock` pump), and TS type-level tests.

@@ -2561,3 +2561,166 @@ fn phase0b_sum_order_independent_overflow_and_long_phrase_word() {
         other => panic!("expected empty Ids, got {other:?}"),
     }
 }
+
+#[test]
+fn pr273_review_oversized_text_rank_zero_unique_num_sum_and_inf() {
+    let mut s = test_schema();
+    s.types.get_mut("Note").unwrap().indexes.insert(
+        "note_uniq_pair".into(),
+        RawIndex { kind: RawIndexKind::Value { fields: vec!["title".into(), "score".into()], unique: true } },
+    );
+    let store = SimKvStore::new(SimKvConfig::default());
+    let vfs = SimVfs::new(BootId([0x74; 16]));
+    let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+    let (engine, _) = Engine::open_with_projections(
+        store,
+        vfs,
+        SimClock::new(1_700_000_000_000),
+        PathBuf::from("/sim/pr273_query"),
+        DurabilityMode::Strict,
+        Arc::clone(&reg) as _,
+    )
+    .unwrap();
+    engine.set_schema(&s).unwrap();
+    let ids = resolve_ids(&engine.schema());
+    let qe = QueryEngine::default();
+
+    let big_str = "a".repeat(300); // forces TAG_LONG in compound unique index
+    engine
+        .execute_batch(&[
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("u1".into()),
+                fields: vec![
+                    ("title".into(), CanonicalValue::String(big_str.clone())),
+                    ("body".into(), CanonicalValue::String("alpha beta".into())),
+                    ("score".into(), CanonicalValue::Int(1)),
+                ],
+            },
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("s1".into()),
+                fields: vec![
+                    ("title".into(), CanonicalValue::String("s1".into())),
+                    ("score".into(), CanonicalValue::Int((1i64 << 60) + 1)),
+                ],
+            },
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("s2".into()),
+                fields: vec![
+                    ("title".into(), CanonicalValue::String("s2".into())),
+                    ("score".into(), CanonicalValue::Int(-(1i64 << 60))),
+                ],
+            },
+        ])
+        .unwrap();
+
+    // 1. Compound TAG_LONG unique index treats Int(1) == Float(1.0) as duplicate.
+    let dup_err = engine
+        .execute_batch(&[WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some("u2".into()),
+            fields: vec![
+                ("title".into(), CanonicalValue::String(big_str)),
+                ("score".into(), CanonicalValue::Float(1.0)),
+            ],
+        }])
+        .unwrap_err();
+    assert_eq!(dup_err.code, ErrorCode::UniqueViolation);
+
+    // 2. Oversized >128B term with `require_all: true` and `query + phrase` MUST return empty.
+    let huge = "x".repeat(140);
+    for (q, req_all, phrase) in
+        [(format!("alpha {huge}"), true, None), (huge.clone(), false, Some(vec!["alpha beta".into()]))]
+    {
+        let plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Score {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                    type_id: ids.note_type,
+                    include_trashed: false,
+                })),
+                spec: ScoreSpec::Bm25f {
+                    index_id: ids.idx_text,
+                    query: q,
+                    require_all: req_all,
+                    prefix: false,
+                    phrase,
+                    top_k: Some(10),
+                },
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        match qe.execute(&engine, &plan, ExecBudgets::default()).unwrap().result {
+            QueryResult::Ids(out) => assert!(out.is_empty(), "oversized term must not be silently dropped"),
+            other => panic!("expected empty Ids, got {other:?}"),
+        }
+    }
+
+    // 3. `drain_rank_chunk_with_receipt(..., 0)` is a clean no-op `(0, None)`.
+    let (pushes, receipt) = elmdb_projections::rank::drain_rank_chunk_with_receipt(&engine, ids.idx_rank, 0).unwrap();
+    assert_eq!(pushes, 0);
+    assert!(receipt.is_none());
+
+    // 4. `TerminalSpec::Sum` preserves exact `i64 > 2^53` cancellation: 1 + ((1<<60)+1) + (-(1<<60)) == 2.0.
+    let sum_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: ids.note_type, include_trashed: false })),
+        terminal: TerminalSpec::Sum(ids.score),
+    });
+    match qe.execute(&engine, &sum_plan, ExecBudgets::default()).unwrap().result {
+        QueryResult::Sum(v) => assert_eq!(v, 2.0, "i64 > 2^53 sum must cancel exactly"),
+        other => panic!("expected Sum(2.0), got {other:?}"),
+    }
+
+    // 5. `compare_values_total` orders `Float(-inf) < Int(0) < Float(+inf)` in `OrderSlice` cursor comparisons,
+    //    and `ScoreSpec::FuzzyLabel` charges DFA memory against `max_heap_bytes`.
+    engine
+        .execute_batch(&[WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some("zero_int".into()),
+            fields: vec![
+                ("title".into(), CanonicalValue::String("fuzzy_target".into())),
+                ("score".into(), CanonicalValue::Int(0)),
+            ],
+        }])
+        .unwrap();
+    let k_zi = engine.get_row("zero_int").unwrap().unwrap().key;
+    let after_neg_inf = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![k_zi]))),
+            order: elmdb_query::OrderSpec::Field { field: ids.score, dir: elmdb_query::OrderDir::Asc, locale: None },
+            after: Some(elmdb_query::Cursor::Field {
+                value: CanonicalValue::Float(f64::NEG_INFINITY),
+                key: EntityKey(0),
+            }),
+            limit: None,
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    assert_eq!(
+        qe.execute(&engine, &after_neg_inf, ExecBudgets::default()).unwrap().result,
+        QueryResult::Ids(vec![k_zi])
+    );
+
+    let after_pos_inf = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![k_zi]))),
+            order: elmdb_query::OrderSpec::Field { field: ids.score, dir: elmdb_query::OrderDir::Asc, locale: None },
+            after: Some(elmdb_query::Cursor::Field { value: CanonicalValue::Float(f64::INFINITY), key: EntityKey(0) }),
+            limit: None,
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    assert_eq!(qe.execute(&engine, &after_pos_inf, ExecBudgets::default()).unwrap().result, QueryResult::Ids(vec![]));
+
+    let fuzzy_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Score {
+            input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![k_zi]))),
+            spec: ScoreSpec::FuzzyLabel { field: ids.title, query: "fuzzy_target".into(), max_distance: 2 },
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let budget_err =
+        qe.execute(&engine, &fuzzy_plan, ExecBudgets { max_heap_bytes: 64, ..Default::default() }).unwrap_err();
+    assert_eq!(budget_err.code, ErrorCode::ResourceLimit);
+}

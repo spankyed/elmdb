@@ -2,8 +2,7 @@
 //! the first that fails. What a push would have CI find is found here instead, the change's mutants included, which
 //! nothing else runs before a push.
 //!
-//! What it can't run is CI's alone: the other platforms' builds and suites, and the Valgrind readings (instruction
-//! counts, which only report, and the diagnostics overhead, which runs on Linux pull requests).
+//! What it can't run is CI's alone: the other platforms' builds and suites.
 
 use std::path::Path;
 use std::process::Command;
@@ -19,21 +18,14 @@ const PYTHON: &str = "python";
 #[cfg(not(windows))]
 const PYTHON: &str = "python3";
 
-/// Where the readings a step writes for a later one go
-const READINGS: &str = "target/pre-push";
-
-/// One check: what it is called, the command it runs from the workspace root with what it adds to the environment,
-/// where its standard output goes when a later step reads it, and what that output must hold for the check to count
+/// One check: what it is called, and the command it runs from the workspace root.
 struct Step {
     name: &'static str,
     command: &'static [&'static str],
-    env: &'static [(&'static str, &'static str)],
-    stdout_to: Option<&'static str>,
-    expect: Option<&'static str>,
 }
 
 const fn step(name: &'static str, command: &'static [&'static str]) -> Step {
-    Step { name, command, env: &[], stdout_to: None, expect: None }
+    Step { name, command }
 }
 
 /// As CI runs them (`.github/workflows/ci.yml`): the checks job, then the repository's
@@ -50,7 +42,9 @@ const THEN: &[Step] = &[
     step("doc tests", &["cargo", "test", "--workspace", "--doc"]),
 ];
 
-/// The binding and EARS checks as CI runs them
+/// The binding and EARS checks as CI runs them (on Windows, build the cdylib directly to avoid
+/// `@napi-rs/cli`'s Windows lockfile hang, matching `.github/workflows/ci.yml`).
+#[cfg(not(windows))]
 const NPM_STEPS: &[Step] = &[
     step("build: the binding, then EARS' dist", &[NPM, "run", "build"]),
     step("typecheck: the binding and EARS", &[NPM, "run", "typecheck"]),
@@ -60,6 +54,15 @@ const NPM_STEPS: &[Step] = &[
         "generated loader committed",
         &["git", "diff", "--exit-code", "--", "crates/elmdb-node/index.js", "crates/elmdb-node/index.d.ts"],
     ),
+];
+
+#[cfg(windows)]
+const NPM_STEPS: &[Step] = &[
+    step("build: native binding (Windows)", &["cargo", "build", "--release", "-p", "elmdb-node"]),
+    step("build: EARS dist", &[NPM, "run", "build", "-w", "@elmdb/ears"]),
+    step("typecheck: the binding and EARS", &[NPM, "run", "typecheck"]),
+    step("tests: the binding's, then EARS'", &[NPM, "test"]),
+    step("EARS' API reports", &[NPM, "run", "api:check", "-w", "@elmdb/ears"]),
 ];
 
 /// Linux's own: the process claim as a user with no account, home or /proc, and its fallbacks' assertions
@@ -90,33 +93,11 @@ fn run(root: &Path, step: &Step, extra: &[String]) -> Result<(), String> {
     let started = Instant::now();
     println!("pre-push: {}", step.name);
     let mut command = Command::new(program);
-    command.args(args.iter().copied()).args(extra).envs(step.env.iter().copied()).current_dir(root);
+    command.args(args.iter().copied()).args(extra).current_dir(root);
     let failed = |detail: String| format!("pre-push: {} failed ({detail}): the push would fail CI", step.name);
-    if step.stdout_to.is_some() || step.expect.is_some() {
-        let output = command
-            .stderr(std::process::Stdio::inherit())
-            .output()
-            .map_err(|e| format!("pre-push: {} didn't start: {e}", step.name))?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        if let Some(file) = step.stdout_to {
-            std::fs::write(root.join(READINGS).join(file), &output.stdout)
-                .map_err(|e| format!("pre-push: {} wrote nothing: {e}", step.name))?;
-        } else {
-            print!("{text}");
-        }
-        if !output.status.success() {
-            return Err(failed(output.status.to_string()));
-        }
-        if let Some(expected) = step.expect
-            && !text.contains(expected)
-        {
-            return Err(failed(format!("its output doesn't say {expected:?}")));
-        }
-    } else {
-        let status = command.status().map_err(|e| format!("pre-push: {} didn't start: {e}", step.name))?;
-        if !status.success() {
-            return Err(failed(status.to_string()));
-        }
+    let status = command.status().map_err(|e| format!("pre-push: {} didn't start: {e}", step.name))?;
+    if !status.success() {
+        return Err(failed(status.to_string()));
     }
     println!("pre-push: {} passed in {:.0?}", step.name, started.elapsed());
     Ok(())
@@ -158,7 +139,6 @@ pub fn pre_push(root: &Path, args: &[String], checks: &[Check<'_>]) -> Result<()
     // first build has made it
     let free = crate::build_dir::free_bytes(&target).or_else(|| crate::build_dir::free_bytes(root));
     crate::build_dir::refuse_below(&target, free, crate::build_dir::FLOOR).map_err(|e| format!("pre-push: {e}"))?;
-    std::fs::create_dir_all(root.join(READINGS)).map_err(|e| format!("{READINGS}: {e}"))?;
     for step in FIRST {
         run(root, step, &[])?;
     }
@@ -173,10 +153,25 @@ pub fn pre_push(root: &Path, args: &[String], checks: &[Check<'_>]) -> Result<()
     if install_owed(modified("package-lock.json"), modified("node_modules/.package-lock.json")) {
         run(root, &step("npm ci, the lockfile having moved since the last install", &[NPM, "ci"]), &[])?;
     }
-    for step in NPM_STEPS.iter().chain(LINUX) {
+    for (idx, step) in NPM_STEPS.iter().enumerate() {
+        run(root, step, &[])?;
+        #[cfg(windows)]
+        if idx == 0 {
+            let dll = target.join("release/elmdb_node.dll");
+            let node = root.join("crates/elmdb-node/elmdb.win32-x64-msvc.node");
+            std::fs::copy(&dll, &node).map_err(|e| format!("copy {} -> {}: {e}", dll.display(), node.display()))?;
+        }
+        #[cfg(not(windows))]
+        let _ = idx;
+    }
+    for step in LINUX {
         run(root, step, &[])?;
     }
-    run(root, &step("mutants of the change", &[PYTHON, "scripts/mutants-in-diff.py"]), &[base])?;
+    #[cfg(windows)]
+    let mutant_args = vec![base, "2".to_owned(), "--windows-only".to_owned()];
+    #[cfg(not(windows))]
+    let mutant_args = vec![base];
+    run(root, &step("mutants of the change", &[PYTHON, "scripts/mutants-in-diff.py"]), &mutant_args)?;
     println!("pre-push: everything passed in {:.0?}", started.elapsed());
     Ok(())
 }
