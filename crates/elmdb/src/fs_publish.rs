@@ -493,3 +493,34 @@ pub(crate) fn cleanup_stray_backup_dirs(parent: &Path, skip_run_key: Option<&str
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_stray_backup_dirs_retains_lock_while_tmp_or_old_still_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path();
+
+        // Regular files (not dirs) are left untouched by `remove_dir_all`, keeping `tmp_still` / `old_still` true.
+        let tmp_marker = parent.join(format!("{BACKUP_TMP_PREFIX}k1"));
+        let lock1 = parent.join(format!("{BACKUP_RUN_LOCK_PREFIX}k1{BACKUP_RUN_LOCK_SUFFIX}"));
+        fs::write(&tmp_marker, b"keep").unwrap();
+        fs::write(&lock1, b"").unwrap();
+
+        let old_marker = parent.join(format!("{BACKUP_OLD_PREFIX}k2"));
+        let lock2 = parent.join(format!("{BACKUP_RUN_LOCK_PREFIX}k2{BACKUP_RUN_LOCK_SUFFIX}"));
+        fs::write(&old_marker, b"keep").unwrap();
+        fs::write(&lock2, b"").unwrap();
+
+        let lock3 = parent.join(format!("{BACKUP_RUN_LOCK_PREFIX}k3{BACKUP_RUN_LOCK_SUFFIX}"));
+        fs::write(&lock3, b"").unwrap();
+
+        cleanup_stray_backup_dirs(parent, None);
+
+        assert!(lock1.exists(), "lock must remain while tmp entry still exists");
+        assert!(lock2.exists(), "lock must remain while old entry still exists");
+        assert!(!lock3.exists(), "orphan lock with neither tmp nor old must be removed");
+    }
+}
