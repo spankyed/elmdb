@@ -440,64 +440,103 @@ pub fn drain_pushes_in_txn<W: KvMut>(
     let meta = load_meta(txn, db)?;
     let alpha = meta.damping;
     let eps = meta.epsilon;
+    // Seed the in-memory work queue once from `TAG_DIRTY` (LMDB keys are unique).
+    let mut queue: VecDeque<EntityKey> = VecDeque::new();
+    let mut in_queue: FxHashSet<EntityKey> = FxHashSet::default();
+    {
+        let mut cur = txn.cursor(db)?;
+        let mut step = cur.seek_ge(&[TAG_DIRTY])?;
+        while let Some((k, _)) = step {
+            if k.first() != Some(&TAG_DIRTY) {
+                break;
+            }
+            if k.len() != 9 {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt dirty rank key"));
+            }
+            let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
+            in_queue.insert(ek);
+            queue.push_back(ek);
+            step = cur.next()?;
+        }
+    }
+
+    // Read-through / write-back working set: each touched vertex and out-edge list is loaded from
+    // LMDB at most once and persisted back once after all pushes complete.
+    let mut nodes: FxHashMap<EntityKey, (f64, RankNode)> = FxHashMap::default();
+    let mut missing_dirty: Vec<EntityKey> = Vec::new();
+    let mut adj_cache: FxHashMap<EntityKey, Vec<(EntityKey, f64)>> = FxHashMap::default();
     let mut pushes = 0usize;
 
     while pushes < max_pushes {
-        // Pop a batch of dirty keys (up to 64 at a time to amortize cursor setup).
-        let mut dirty_batch = Vec::new();
-        {
-            let mut cur = txn.cursor(db)?;
-            let mut step = cur.seek_ge(&[TAG_DIRTY])?;
-            while let Some((k, _)) = step {
-                if k.first() != Some(&TAG_DIRTY) {
-                    break;
-                }
-                if k.len() != 9 {
-                    return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt dirty rank key"));
-                }
-                dirty_batch.push(EntityKey::from_be_bytes(k[1..9].try_into().expect("8")));
-                if dirty_batch.len() >= 64.min(max_pushes - pushes) {
-                    break;
-                }
-                step = cur.next()?;
-            }
-        }
-        if dirty_batch.is_empty() {
+        let Some(u) = queue.pop_front() else {
             break;
+        };
+        in_queue.remove(&u);
+
+        let unode = match nodes.entry(u) {
+            std::collections::hash_map::Entry::Occupied(o) => o.get().1,
+            std::collections::hash_map::Entry::Vacant(vac) => match load_node(txn, db, u)? {
+                Some(node) => {
+                    vac.insert((node.x, node));
+                    node
+                }
+                None => {
+                    missing_dirty.push(u);
+                    continue;
+                }
+            },
+        };
+        if unode.r.abs() <= eps {
+            continue;
         }
 
-        for u in dirty_batch {
-            let Some(mut unode) = load_node(txn, db, u)? else {
-                txn.del(db, &dirty_key(u))?;
-                continue;
-            };
-            if unode.r.abs() <= eps {
-                txn.del(db, &dirty_key(u))?;
-                continue;
-            }
-            let delta = unode.r;
-            let old_x = unode.x;
-            unode.x += delta;
-            unode.r = 0.0;
-            save_node(txn, db, u, Some(old_x), unode, eps)?;
-            pushes += 1;
+        let delta = unode.r;
+        let out_weight = unode.out_weight;
+        let (_, entry) = nodes.get_mut(&u).expect("loaded above");
+        entry.x += delta;
+        entry.r = 0.0;
+        pushes += 1;
 
-            if unode.out_weight > 0.0 {
-                let edges = live_out_edges(txn, dbs, db, u, relations, weighted)?;
-                let (probs, _) = normalized_transitions(&edges);
-                let mass = alpha * delta;
-                for (v, prob) in probs {
-                    if let Some(mut vnode) = load_node(txn, db, v)? {
-                        vnode.r += mass * prob;
-                        save_node(txn, db, v, Some(vnode.x), vnode, eps)?;
+        if out_weight > 0.0 {
+            let probs = match adj_cache.entry(u) {
+                std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                std::collections::hash_map::Entry::Vacant(vac) => {
+                    let edges = live_out_edges(txn, dbs, db, u, relations, weighted)?;
+                    let (probs, _) = normalized_transitions(&edges);
+                    vac.insert(probs)
+                }
+            };
+            let mass = alpha * delta;
+            for &(v, prob) in probs.iter() {
+                let v_entry = match nodes.entry(v) {
+                    std::collections::hash_map::Entry::Occupied(o) => Some(o.into_mut()),
+                    std::collections::hash_map::Entry::Vacant(vac) => {
+                        load_node(txn, db, v)?.map(|node| vac.insert((node.x, node)))
+                    }
+                };
+                if let Some((_, vnode)) = v_entry {
+                    vnode.r += mass * prob;
+                    if vnode.r.abs() > eps && !in_queue.contains(&v) {
+                        debug_assert!(vnode.r.abs() > eps, "sub-epsilon node enqueued in drain");
+                        debug_assert!(!in_queue.contains(&v), "duplicate node enqueued in drain");
+                        in_queue.insert(v);
+                        queue.push_back(v);
                     }
                 }
             }
-            if pushes >= max_pushes {
-                break;
-            }
         }
     }
+
+    for u in missing_dirty {
+        txn.del(db, &dirty_key(u))?;
+    }
+    let mut dirty_nodes: Vec<(EntityKey, f64, RankNode)> =
+        nodes.into_iter().map(|(ek, (orig_x, node))| (ek, orig_x, node)).collect();
+    dirty_nodes.sort_unstable_by_key(|(ek, _, _)| *ek);
+    for (ek, orig_x, node) in dirty_nodes {
+        save_node(txn, db, ek, Some(orig_x), node, eps)?;
+    }
+
     Ok(pushes)
 }
 
@@ -1159,6 +1198,19 @@ mod rebuild_tests {
                     step = cur.next()?;
                 }
                 assert_eq!(dirty_cnt, 3);
+
+                // Exercise drain_pushes_in_txn: 0-budget no-op, stray missing_dirty cleanup, partial budget, full drain.
+                let stray = EntityKey(999_999);
+                txn.put(db, &dirty_key(stray), &[])?;
+                assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 0)?, 0);
+                let partial = drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 2)?;
+                assert_eq!(partial, 2);
+                let rest = drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 10_000)?;
+                assert!(rest > 0);
+                assert!(txn.get(db, &dirty_key(stray))?.is_none(), "stray dirty key must be cleaned up");
+                assert!(check_rank(txn, dbs, Some(db), def.id, &def.name, spec)?.is_empty());
+                let top_after = scan_ranked(txn, db, false, None)?;
+                assert!(top_after[0].1 > 0.5 && top_after[1].1 > 0.5 && (top_after[2].1 - 0.15).abs() < 1e-5);
                 Ok(())
             })
             .unwrap();

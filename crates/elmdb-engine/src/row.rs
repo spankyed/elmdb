@@ -410,9 +410,26 @@ where
 }
 
 /// Decodes a complete `PackedRow`, loading any spilled blobs via `load_blob`.
-pub fn decode_row<F>(bytes: &[u8], mut load_blob: F) -> Result<PackedRow>
+pub fn decode_row<F>(bytes: &[u8], load_blob: F) -> Result<PackedRow>
 where
     F: FnMut(FieldId) -> Result<Option<Vec<u8>>>,
+{
+    decode_row_filtered(bytes, true, |_| true, load_blob)
+}
+
+/// Decodes only declared fields matching `include`, skipping unprojected fields, blobs, and `ExtraFields`.
+pub fn decode_row_projected<F, P>(bytes: &[u8], include: P, load_blob: F) -> Result<PackedRow>
+where
+    F: FnMut(FieldId) -> Result<Option<Vec<u8>>>,
+    P: Fn(FieldId) -> bool,
+{
+    decode_row_filtered(bytes, false, include, load_blob)
+}
+
+fn decode_row_filtered<F, P>(bytes: &[u8], include_extra: bool, include: P, mut load_blob: F) -> Result<PackedRow>
+where
+    F: FnMut(FieldId) -> Result<Option<Vec<u8>>>,
+    P: Fn(FieldId) -> bool,
 {
     let (header, payload_offset) = decode_row_header(bytes)?;
     let payload = decompress_payload(header.flags, &bytes[payload_offset..])?;
@@ -425,10 +442,12 @@ where
     let mut extra = BTreeMap::new();
     let values_base = if header.has_extra() {
         if header.extra_spilled() {
-            let raw_blob = load_blob(EXTRA_BLOB_FIELD_ID)?
-                .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing spilled ExtraFields blob"))?;
-            let extra_slice = decompress_blob(&raw_blob)?;
-            decode_extra_slice(&extra_slice, &mut extra)?;
+            if include_extra {
+                let raw_blob = load_blob(EXTRA_BLOB_FIELD_ID)?
+                    .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing spilled ExtraFields blob"))?;
+                let extra_slice = decompress_blob(&raw_blob)?;
+                decode_extra_slice(&extra_slice, &mut extra)?;
+            }
             dir_end
         } else {
             let len_end = dir_end
@@ -444,7 +463,9 @@ where
             let extra_slice = payload
                 .get(len_end..extra_end)
                 .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated ExtraFields payload"))?;
-            decode_extra_slice(extra_slice, &mut extra)?;
+            if include_extra {
+                decode_extra_slice(extra_slice, &mut extra)?;
+            }
             extra_end
         }
     } else {
@@ -455,6 +476,9 @@ where
     for i in 0..count {
         let off = i * 8;
         let fid = FieldId(u16::from_le_bytes([payload[off], payload[off + 1]]));
+        if !include(fid) {
+            continue;
+        }
         let fflags = payload[off + 3];
         let val_off =
             u32::from_le_bytes([payload[off + 4], payload[off + 5], payload[off + 6], payload[off + 7]]) as usize;
@@ -689,6 +713,14 @@ mod tests {
         let decoded = decode_row(&encoded.row_bytes, |fid| Ok(blob_map.get(&fid).cloned())).unwrap();
         assert_eq!(decoded.fields.get(&FieldId(2)), Some(&CanonicalValue::String(big)));
         assert_eq!(decoded.extra.get("dyn_key"), Some(&CanonicalValue::Bool(true)));
+
+        // Projected decode must skip unprojected blobs and inline extra fields completely.
+        let projected =
+            decode_row_projected(&encoded.row_bytes, |fid| fid == FieldId(3), |_| panic!("must not read blob"))
+                .unwrap();
+        assert_eq!(projected.fields.len(), 1);
+        assert_eq!(projected.fields.get(&FieldId(3)), Some(&CanonicalValue::Int(42)));
+        assert!(projected.extra.is_empty());
     }
 
     #[test]
@@ -714,6 +746,11 @@ mod tests {
         let blob_map: BTreeMap<FieldId, Vec<u8>> = encoded.blobs.into_iter().collect();
         let decoded = decode_row(&encoded.row_bytes, |fid| Ok(blob_map.get(&fid).cloned())).unwrap();
         assert_eq!(decoded.extra.get("huge"), Some(&CanonicalValue::String("Z".repeat(6000))));
+        // Projected decode must skip spilled ExtraFields blob completely.
+        let projected_extra =
+            decode_row_projected(&encoded.row_bytes, |_| false, |_| panic!("must not read spilled extra")).unwrap();
+        assert!(projected_extra.fields.is_empty());
+        assert!(projected_extra.extra.is_empty());
 
         // Corrupt zstd length header to u32::MAX -> rejected cleanly with Corrupted (never OOMs!).
         let fake_bomb = [0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0x00];

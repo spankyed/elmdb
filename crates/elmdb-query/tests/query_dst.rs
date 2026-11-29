@@ -911,6 +911,33 @@ fn terminals_count_pushdown_shewchuk_sum_icu_order_and_cursor_pagination() {
     assert!(count_out.explain.count_pushdown);
     assert_eq!(count_out.explain.rows_scanned, 0);
 
+    // Direct TerminalSpec::Rows (both unprojected and projected) must report exact `rows_scanned`
+    // and return only projected fields when a FieldMask is supplied.
+    let mut only_tag = FieldMask::empty();
+    only_tag.insert(ids.tag);
+    let proj_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(src()),
+        terminal: TerminalSpec::Rows { fields: Some(only_tag.clone()) },
+    });
+    let proj_out = qe.execute(&engine, &proj_plan, ExecBudgets::default()).unwrap();
+    let QueryResult::Rows(proj_rows) = proj_out.result else { panic!("expected Rows") };
+    assert_eq!(proj_rows.len(), 4);
+    assert_eq!(proj_out.explain.rows_scanned, 4);
+    assert!(proj_rows.iter().all(|r| r.fields.len() == 1 && r.fields.contains_key(&ids.tag)));
+
+    // Filtered + projected path reuses `row_cache` and retains only projected fields.
+    let filtered_proj = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(src()),
+            expr: FilterExpr::Ne(ids.score, CanonicalValue::float(-999.0).unwrap()),
+        }),
+        terminal: TerminalSpec::Rows { fields: Some(only_tag) },
+    });
+    let fp_out = qe.execute(&engine, &filtered_proj, ExecBudgets::default()).unwrap();
+    let QueryResult::Rows(fp_rows) = fp_out.result else { panic!("expected Rows") };
+    assert!(!fp_rows.is_empty());
+    assert!(fp_rows.iter().all(|r| r.fields.len() == 1 && r.fields.contains_key(&ids.tag)));
+
     // Exists early stop
     let exists_plan =
         LogicalPlan::new(LogicalNode::Terminal { input: Box::new(src()), terminal: TerminalSpec::Exists });

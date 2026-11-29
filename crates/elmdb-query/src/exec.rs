@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrd};
 
 use elmdb_engine::{
     CompiledSchema, Engine, EntityKey, FieldId, FieldMask, IndexId, IndexKind, PackedRow, RelKindId, SystemDbs, TypeId,
-    read_packed_row, scan_adj_in_raw, scan_adj_out_raw, scan_type_keys_in_range,
+    read_packed_row, read_packed_row_projected, scan_adj_in_raw, scan_adj_out_raw, scan_type_keys_in_range,
 };
 use elmdb_projections::{
     CollatorCache, order, rank, text, trigram,
@@ -847,27 +847,32 @@ fn eval_terminal<R: KvRead>(
             while stream.next_batch(ctx, BATCH_SIZE as u16, &mut batch)? {
                 for i in 0..batch.len as usize {
                     let ek = batch.keys[i];
-                    if let Some(row) = ctx.load_row(ek)? {
-                        let mut proj_fields = BTreeMap::new();
-                        match fields {
-                            Some(fm) => {
-                                // Record the FULL requested FieldMask (even for fields currently absent!) so setting
-                                // a previously missing field invalidates live queries with zero false negatives.
-                                ctx.recorder.record_point_entity(ek, fm);
-                                for (&fid, val) in &row.fields {
-                                    if fm.contains(fid) {
-                                        proj_fields.insert(fid, val.clone());
-                                    }
-                                }
-                            }
-                            None => {
-                                // Unprojected row depends on ALL current and future fields of `ek`!
-                                ctx.recorder.record_point_entity_all_fields(ek);
-                                for (&fid, val) in &row.fields {
-                                    proj_fields.insert(fid, val.clone());
-                                }
-                            }
+                    // Load directly without polluting `row_cache` during terminal materialization:
+                    // - reuse `row_cache` if an upstream filter/order already decoded `ek`,
+                    // - otherwise decode ONLY projected fields when `fields` is `Some(fm)`,
+                    // - and MOVE `row.fields` instead of cloning every field into a new `BTreeMap`.
+                    let row_opt = if let Some(cached) = ctx.row_cache.get(&ek) {
+                        let mut cloned = cached.clone();
+                        if let Some(fm) = fields {
+                            cloned.fields.retain(|&fid, _| fm.contains(fid));
                         }
+                        Some(cloned)
+                    } else {
+                        let loaded = match fields {
+                            Some(fm) => read_packed_row_projected(ctx.txn, &ctx.dbs, ek, |fid| fm.contains(fid))?,
+                            None => read_packed_row(ctx.txn, &ctx.dbs, ek)?,
+                        };
+                        if loaded.is_some() {
+                            ctx.explain.rows_scanned += 1;
+                        }
+                        loaded
+                    };
+                    match fields {
+                        Some(fm) => ctx.recorder.record_point_entity(ek, fm),
+                        None => ctx.recorder.record_point_entity_all_fields(ek),
+                    }
+                    if let Some(row) = row_opt {
+                        let proj_fields = row.fields;
                         let row_bytes = 64
                             + row.header.ext_id.len()
                             + proj_fields.values().map(|v| 16 + estimate_value_bytes(v)).sum::<usize>();
@@ -880,11 +885,6 @@ fn eval_terminal<R: KvRead>(
                             trashed,
                             fields: proj_fields,
                         });
-                    } else {
-                        match fields {
-                            Some(fm) => ctx.recorder.record_point_entity(ek, fm),
-                            None => ctx.recorder.record_point_entity_all_fields(ek),
-                        }
                     }
                 }
             }

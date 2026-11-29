@@ -3311,6 +3311,23 @@ pub fn read_packed_row<R: KvRead>(txn: &R, dbs: &SystemDbs, key: EntityKey) -> R
     Ok(Some(packed))
 }
 
+/// Reads and decodes only the declared fields matching `include`, skipping unprojected fields,
+/// blobs, and `ExtraFields`.
+pub fn read_packed_row_projected<R: KvRead, P: Fn(FieldId) -> bool>(
+    txn: &R,
+    dbs: &SystemDbs,
+    key: EntityKey,
+    include: P,
+) -> Result<Option<PackedRow>> {
+    let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
+        return Ok(None);
+    };
+    let packed = crate::row::decode_row_projected(raw, include, |fid| {
+        Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned))
+    })?;
+    Ok(Some(packed))
+}
+
 /// Scans outgoing edges `(target_entity, weight, kind)` from `src` filtered to `kinds` (empty = all kinds)
 /// directly over `adj_out` with zero string allocations!
 pub fn scan_adj_out_raw<R: KvRead>(

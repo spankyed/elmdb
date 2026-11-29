@@ -48,13 +48,10 @@ impl Workload {
     /// N-API object layout identically.
     pub fn execute_json(&self, db: &Database) -> JsonValue {
         match &self.op {
-            ReadOp::Field { id, field } => {
-                let row = db.get_row_resolved(id).unwrap();
-                match row.and_then(|mut r| r.fields.remove(field)) {
-                    Some(v) => json!({ "kind": "field", "present": true, "value": v }),
-                    None => json!({ "kind": "field", "present": false, "value": null }),
-                }
-            }
+            ReadOp::Field { id, field } => match db.get_field(id, field).unwrap() {
+                Some(v) => json!({ "kind": "field", "present": true, "value": elmdb::protocol::canonical_to_json(&v) }),
+                None => json!({ "kind": "field", "present": false, "value": null }),
+            },
             ReadOp::Query(spec) => {
                 let answer = db.execute_query_spec(spec, ExecBudgets::default()).unwrap();
                 serde_json::to_value(&answer).unwrap()
@@ -66,10 +63,7 @@ impl Workload {
     #[allow(dead_code)]
     pub fn execute_raw(&self, db: &Database) -> RawReadOutput {
         match &self.op {
-            ReadOp::Field { id, field } => {
-                let row = db.get_row_resolved(id).unwrap();
-                RawReadOutput::Field(row.and_then(|mut r| r.fields.remove(field)))
-            }
+            ReadOp::Field { id, field } => RawReadOutput::Field(db.get_field(id, field).unwrap()),
             ReadOp::Query(spec) => RawReadOutput::Query(db.execute_query_spec(spec, ExecBudgets::default()).unwrap()),
         }
     }
@@ -85,7 +79,7 @@ impl Workload {
 
 #[allow(dead_code)]
 pub enum RawReadOutput {
-    Field(Option<JsonValue>),
+    Field(Option<CanonicalValue>),
     Query(elmdb::QueryAnswer),
 }
 
