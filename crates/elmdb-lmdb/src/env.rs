@@ -513,7 +513,7 @@ impl LmdbEnvInner {
     /// Acquires a durable pin under exclusive L2 `MapGate::write()`, retrying `mdb_env_set_mapsize(0)`
     /// inline if a concurrent cross-process writer resized the map again right after our remap.
     pub(crate) fn acquire_pin_retrying_resize_under_write(&self) -> Result<(), StorageError> {
-        for _ in 0..4 {
+        for _ in 0..32 {
             match self.refresh_durable_pin_under_map_lock() {
                 Ok(()) => return Ok(()),
                 Err(StorageError::MapResized) => {
@@ -667,6 +667,10 @@ impl LmdbStore {
             // SAFETY: `mdb_env_stat` succeeded and initialized `stat`.
             let page_size = unsafe { stat.assume_init() }.ms_psize as usize;
 
+            // Pre-open `MAIN_DBI` and all existing named sub-DBs inside ONE committed RO transaction
+            // so readers never call `mdb_dbi_open` on an aborting RO txn or concurrently.
+            let (main_dbi, cache) = preopen_existing_subdbs(env.as_ptr(), effective_map_size, config.max_dbs)?;
+
             let mut info = std::mem::MaybeUninit::<ffi::MDB_envinfo>::uninit();
             // SAFETY: `env` is open; `info` is a valid out-pointer.
             let rc = unsafe { ffi::mdb_env_info(env.as_ptr(), info.as_mut_ptr()) };
@@ -675,10 +679,6 @@ impl LmdbStore {
             }
             // SAFETY: `mdb_env_info` succeeded and initialized `info`.
             let actual_map_size = unsafe { info.assume_init() }.me_mapsize;
-
-            // Pre-open `MAIN_DBI` and all existing named sub-DBs inside ONE committed RO transaction
-            // so readers never call `mdb_dbi_open` on an aborting RO txn or concurrently.
-            let (main_dbi, cache) = preopen_existing_subdbs(env.as_ptr(), actual_map_size, config.max_dbs)?;
 
             Ok((page_size, actual_map_size, main_dbi, cache))
         })();
@@ -792,6 +792,33 @@ impl LmdbStore {
     }
 }
 
+/// Retries an unshared open-time LMDB operation if a concurrent process resized the map
+/// (`MDB_MAP_RESIZED`), adopting the external map size between attempts.
+fn retry_open_on_map_resized<T>(
+    mut op: impl FnMut() -> Result<T, StorageError>,
+    mut adopt: impl FnMut() -> Result<(), StorageError>,
+) -> Result<T, StorageError> {
+    for _ in 0..32 {
+        match op() {
+            Err(StorageError::MapResized) => adopt()?,
+            other => return other,
+        }
+    }
+    Err(StorageError::MapResized)
+}
+
+/// Adopts an external cross-process map resize (`mdb_env_set_mapsize(env, 0)`) on an unshared
+/// environment that has zero live transactions.
+fn adopt_unshared_map_size(env: *mut ffi::MDB_env, map_size: usize, max_dbs: u32) -> Result<(), StorageError> {
+    // SAFETY: `env` is open, not yet shared across threads, and has zero live transactions;
+    // `size = 0` adopts the external cross-process map size cleanly.
+    let rc = unsafe { ffi::mdb_env_set_mapsize(env, 0) };
+    if rc != ffi::MDB_SUCCESS {
+        return Err(map_mdb_err(rc, map_size, max_dbs));
+    }
+    Ok(())
+}
+
 /// Discovers and opens all existing named sub-DBs from `MAIN_DBI` inside a single committed
 /// read-only transaction, recording each sub-DB's real on-disk flags via `mdb_dbi_flags`.
 fn preopen_existing_subdbs(
@@ -799,12 +826,18 @@ fn preopen_existing_subdbs(
     map_size: usize,
     max_dbs: u32,
 ) -> Result<(ffi::MDB_dbi, DbiCache), StorageError> {
-    let mut txn: *mut ffi::MDB_txn = ptr::null_mut();
-    // SAFETY: `env` is open and not yet shared across threads.
-    let rc = unsafe { ffi::mdb_txn_begin(env, ptr::null_mut(), ffi::MDB_RDONLY, &mut txn) };
-    if rc != ffi::MDB_SUCCESS {
-        return Err(map_mdb_err(rc, map_size, max_dbs));
-    }
+    let txn = retry_open_on_map_resized(
+        || {
+            let mut txn: *mut ffi::MDB_txn = ptr::null_mut();
+            // SAFETY: `env` is open and not yet shared across threads.
+            let rc = unsafe { ffi::mdb_txn_begin(env, ptr::null_mut(), ffi::MDB_RDONLY, &mut txn) };
+            if rc != ffi::MDB_SUCCESS {
+                return Err(map_mdb_err(rc, map_size, max_dbs));
+            }
+            Ok(txn)
+        },
+        || adopt_unshared_map_size(env, map_size, max_dbs),
+    )?;
 
     let result = (|| -> Result<(ffi::MDB_dbi, DbiCache), StorageError> {
         let mut main_dbi: ffi::MDB_dbi = 0;
@@ -1251,5 +1284,72 @@ fn path_to_cstring(path: &Path) -> Result<CString, StorageError> {
     {
         let s = path.to_str().ok_or_else(|| StorageError::InvalidState("database path is not valid UTF-8".into()))?;
         CString::new(s).map_err(|_| StorageError::InvalidState("database path contains interior NUL".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use elmdb_storage::{KvStore, StorageError};
+
+    use super::{LmdbConfig, LmdbStore, adopt_unshared_map_size, retry_open_on_map_resized};
+
+    #[test]
+    fn retry_open_on_map_resized_adopts_and_propagates_errors() {
+        let mut adopts = 0usize;
+        let mut attempts = 0usize;
+        let ok = retry_open_on_map_resized(
+            || {
+                attempts += 1;
+                if attempts <= 2 { Err(StorageError::MapResized) } else { Ok(99usize) }
+            },
+            || {
+                adopts += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!((ok, attempts, adopts), (99, 3, 2));
+
+        let mut adopts = 0usize;
+        let err = retry_open_on_map_resized::<usize>(
+            || Err(StorageError::InvalidState("boom".into())),
+            || {
+                adopts += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, StorageError::InvalidState(_)));
+        assert_eq!(adopts, 0);
+
+        let err = retry_open_on_map_resized::<usize>(
+            || Err(StorageError::MapResized),
+            || Err(StorageError::Corrupted("adopt failed".into())),
+        )
+        .unwrap_err();
+        assert!(matches!(err, StorageError::Corrupted(_)));
+
+        let mut adopts = 0usize;
+        let err = retry_open_on_map_resized::<usize>(
+            || Err(StorageError::MapResized),
+            || {
+                adopts += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, StorageError::MapResized));
+        assert_eq!(adopts, 32);
+    }
+
+    #[test]
+    fn adopt_unshared_map_size_succeeds_idle_and_fails_with_live_txn() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LmdbStore::open(dir.path(), LmdbConfig::default()).unwrap();
+        adopt_unshared_map_size(store.inner.env.as_ptr(), store.map_size(), store.inner.max_dbs).unwrap();
+
+        let _rw = store.begin_write(store.lock_map_read()).unwrap();
+        let err = adopt_unshared_map_size(store.inner.env.as_ptr(), store.map_size(), store.inner.max_dbs).unwrap_err();
+        assert!(matches!(err, StorageError::InvalidState(_) | StorageError::Io(_)));
     }
 }
