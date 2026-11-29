@@ -283,3 +283,40 @@ impl<T> DbLifecycle<T> {
 #[cfg(all(test, any(loom, shuttle)))]
 #[path = "db_lifecycle_model.rs"]
 mod model;
+
+#[cfg(test)]
+mod unit_tests {
+    #[cfg(not(any(loom, shuttle)))]
+    #[test]
+    fn close_wakes_on_last_guard_drop_and_marks_closed() {
+        use super::*;
+
+        let lifecycle = DbLifecycle::new(42usize);
+        let guard = lifecycle.enter_op().expect("open lifecycle accepts enter_op");
+        let drained_val = std::sync::atomic::AtomicUsize::new(0);
+
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(10));
+                drop(guard);
+            });
+            lifecycle
+                .close(
+                    Some(Duration::from_millis(250)),
+                    true,
+                    false,
+                    false,
+                    || {},
+                    |handle| {
+                        assert_eq!(Arc::strong_count(&handle), 1);
+                        drained_val.store(*handle, Ordering::SeqCst);
+                        Ok(())
+                    },
+                )
+                .expect("close must wake promptly when last LifecycleGuard drops");
+        });
+
+        assert_eq!(drained_val.load(Ordering::SeqCst), 42);
+        assert_eq!(lifecycle.enter_op().err().expect("expected Closed error").code, ErrorCode::Closed);
+    }
+}

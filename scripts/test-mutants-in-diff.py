@@ -492,6 +492,27 @@ class CfgParsingTests(unittest.TestCase):
             self.assertEqual(mid.compiled_out(root, rel, "linux"), {1, 2, 3, 4})
             self.assertEqual(mid.compiled_out(root, rel, "windows"), set())
 
+    def test_generic_commas_in_cfg_windows_fn_signature_and_struct_field(self):
+        source = "\n".join([
+            "struct S {",
+            "    #[cfg(windows)]",
+            "    field: Result<(), i32>,",
+            "    kept: u32,",
+            "}",
+            "impl S {",
+            "    #[cfg(windows)]",
+            "    fn ensure_ro_view_fresh(&self) -> Result<(), String> {",
+            "        if true {",
+            "            return Ok(());",
+            "        }",
+            "        Ok(())",
+            "    }",
+            "    fn kept_fn(&self) {}",
+            "}",
+        ]) + "\n"
+        self.assertEqual(mid.compiled_out_text(source, "linux"), {2, 3, 7, 8, 9, 10, 11, 12, 13})
+        self.assertEqual(mid.compiled_out_text(source, "windows"), set())
+
 
 if __name__ == "__main__":
     unittest.main()

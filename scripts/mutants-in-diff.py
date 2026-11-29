@@ -365,25 +365,30 @@ def compiled_out_text(text, platform):
             continue
         # The item the attribute is on: to its closing brace, to the `;` or `,` that ends a statement or a field first,
         # or to the brace closing what holds it
-        depth, parens, opened, end = 0, 0, False, None
+        depth, parens, angles, opened, end = 0, 0, 0, False, None
         attr_depth = 0
         rest = [after_text] + lines[end_line + 1:]
         for offset, raw in enumerate(rest):
             code = re.sub(r'"(\\.|[^"\\])*"', '""', _strip_line_comment(raw))
-            if not opened and depth == 0 and parens == 0:
+            if not opened and depth == 0 and parens == 0 and angles == 0:
                 code, attr_depth = _strip_leading_attrs(code, attr_depth)
                 if not code:
                     continue
-            for char in code:
+            for idx, char in enumerate(code):
+                prev = code[idx - 1] if idx > 0 else ""
                 if char in "([":
                     parens += 1
                 elif char in ")]":
                     parens -= 1
+                elif not opened and char == "<":
+                    angles += 1
+                elif not opened and char == ">" and angles > 0 and prev not in ("-", "="):
+                    angles -= 1
                 elif char == "{":
                     depth, opened = depth + 1, True
                 elif char == "}":
                     depth -= 1
-                elif char in ";," and depth == 0 and parens == 0 and not opened:
+                elif char in ";," and depth == 0 and parens == 0 and angles == 0 and not opened:
                     end = offset
                     break
                 if (opened and depth == 0) or depth < 0:

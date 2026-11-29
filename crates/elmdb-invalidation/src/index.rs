@@ -612,8 +612,9 @@ impl InvalidationIndex {
         debug_assert!(delta_count <= COMMIT_RING_MAX_DELTAS);
         self.latest_seq = self.latest_seq.max(seq);
         self.latest_maint_seq = self.latest_maint_seq.max(maint_seq);
-        while self.ring.len() >= COMMIT_RING_CAP
-            || self.ring_deltas.saturating_add(delta_count) > COMMIT_RING_MAX_DELTAS
+        while !self.ring.is_empty()
+            && (self.ring.len() >= COMMIT_RING_CAP
+                || self.ring_deltas.saturating_add(delta_count) > COMMIT_RING_MAX_DELTAS)
         {
             self.evict_oldest_ring_entry();
         }

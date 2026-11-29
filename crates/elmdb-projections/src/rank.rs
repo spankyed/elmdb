@@ -1057,9 +1057,93 @@ mod rebuild_tests {
         assert!((xf[0] - expected_x0).abs() < 1e-5);
         assert!((xf[1] - expected_x1).abs() < 1e-5);
 
+        // Exact power-of-two IEEE-754 boundary (`alpha = 0.5, eps = 0.375`) on a 2-cycle:
+        // push 0 -> r[1] = 0.75; push 1 -> r[0] = 0.5 * 0.75 = 0.375 == eps must NOT requeue node 0
+        // (kills `r[v].abs() > eps` -> `>=`).
+        let (x_eq, r_eq, pushes_eq) = converge_in_memory(&[0, 1, 2], &[1, 0], &[1.0, 1.0], 0.5, 0.375, 100);
+        assert_eq!(pushes_eq, 2);
+        assert_eq!(x_eq, vec![0.5, 0.75]);
+        assert_eq!(r_eq, vec![0.375, 0.0]);
+
         // Empty graph: 0 pushes, empty outputs.
         let (x_empty, r_empty, p_empty) = converge_in_memory(&[0], &[], &[], 0.85, 1e-6, 100);
         assert_eq!((x_empty.len(), r_empty.len(), p_empty), (0, 0, 0));
+    }
+
+    #[test]
+    fn rebuild_in_txn_ignores_zero_weight_only_out_edges_without_nan() {
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([3; 16]));
+        let clock = SimClock::new(1_000);
+        let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+        let (engine, _) = Engine::open_with_options(
+            store,
+            vfs,
+            clock,
+            std::path::PathBuf::from("/sim-rank-zero-only"),
+            DurabilityMode::Unsafe,
+            reg,
+            false,
+        )
+        .unwrap();
+
+        let mut fields = BTreeMap::new();
+        fields.insert("name".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+        let mut indexes = BTreeMap::new();
+        indexes.insert(
+            "r".into(),
+            RawIndex { kind: RawIndexKind::Rank { relations: vec!["refs".into()], weighted: true } },
+        );
+        let mut types = BTreeMap::new();
+        types.insert("Doc".into(), RawType { fields, indexes, ..Default::default() });
+        let mut relations = BTreeMap::new();
+        relations.insert(
+            "refs".into(),
+            RawRelation { cardinality: Cardinality::ManyToMany, acyclic: false, weighted: true, ..Default::default() },
+        );
+        engine.set_schema(&RawSchema { types, relations }).unwrap();
+
+        // Node `d` has ONLY a 0.0-weight outgoing edge; `ew > 0.0` must exclude it so `max_w` is
+        // never 0.0 (which would divide 0.0 / 0.0 -> NaN under `ew >= 0.0`).
+        engine
+            .execute_batch(&[
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("d".into()),
+                    fields: vec![("name".into(), CanonicalValue::String("d".into()))],
+                },
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("e".into()),
+                    fields: vec![("name".into(), CanonicalValue::String("e".into()))],
+                },
+                WireOp::Link {
+                    source: EntityTarget::ExternalId("d".into()),
+                    rel_kind: "refs".into(),
+                    target: EntityTarget::ExternalId("e".into()),
+                    weight: Some(0.0_f64.to_bits()),
+                    info: None,
+                },
+            ])
+            .unwrap();
+
+        let schema = engine.schema();
+        let def = schema.indexes.iter().find(|i| i.name == "r").unwrap();
+        let IndexKind::Rank { relations: rel_ids, weighted } = &def.kind else { panic!("expected Rank") };
+        let spec = RankSpec { type_id: def.type_id, relations: rel_ids, weighted: *weighted };
+
+        engine
+            .run_maintenance_write(|txn, _, dbs| {
+                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                rebuild_in_txn(txn, dbs, db, def.type_id, rel_ids, *weighted, true)?;
+                let raw = txn.get(dbs.ext_id, b"d")?.expect("d");
+                let ek_d = EntityKey(u64::from_le_bytes(raw.try_into().expect("8")));
+                let node_d = load_node(txn, db, ek_d)?.expect("rank node d");
+                assert_eq!(node_d.out_weight, 0.0);
+                assert!(check_rank(txn, dbs, Some(db), def.id, &def.name, spec)?.is_empty());
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
