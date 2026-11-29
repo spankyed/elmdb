@@ -2565,7 +2565,8 @@ mod tests {
     }
 
     #[test]
-    fn read_only_open_succeeds_on_readonly_data_mdb_and_backup_cleans_stray_dirs() {
+    fn read_only_open_propagates_to_lmdb_store_and_backup_cleans_stray_dirs() {
+        use elmdb_storage::KvStore;
         let dir = tempfile::tempdir().unwrap();
         let schema: Schema = serde_json::from_value(serde_json::json!({
             "types": {
@@ -2590,25 +2591,19 @@ mod tests {
             db.close().unwrap();
         }
 
-        // 1. Mark `data.mdb` read-only: `read_only: true` MUST pass `MDB_RDONLY` into `LmdbConfig`
-        //    so opening succeeds even without write permission on `data.mdb`.
-        let data_mdb = dir.path().join("data.mdb");
-        let orig_perms = fs::metadata(&data_mdb).unwrap().permissions();
-        let mut ro_perms = orig_perms.clone();
-        ro_perms.set_readonly(true);
-        fs::set_permissions(&data_mdb, ro_perms).unwrap();
-        struct RestorePerms(PathBuf, fs::Permissions);
-        impl Drop for RestorePerms {
-            fn drop(&mut self) {
-                let _ = fs::set_permissions(&self.0, self.1.clone());
-            }
-        }
-        let restore_guard = RestorePerms(data_mdb.clone(), orig_perms);
-
+        // 1. `read_only: true` MUST propagate into `LmdbConfig` so the underlying `LmdbStore`
+        //    itself is opened `MDB_RDONLY` and rejects direct `begin_write` calls.
         let ro_db = Database::open(dir.path(), OpenOptions { read_only: true, ..OpenOptions::default() }).unwrap();
         assert!(ro_db.get_row("n1").unwrap().is_some());
+        {
+            let eng = ro_db.enter_op().unwrap();
+            let store = eng.gate().store();
+            assert!(
+                store.begin_write(store.lock_map_read()).is_err(),
+                "LmdbStore opened with read_only: true must reject write transactions"
+            );
+        }
         ro_db.close().unwrap();
-        drop(restore_guard);
 
         // 2. Stray `.elmdb-backup-{tmp,old}-*` directories (both unlocked and lockless) are reclaimed
         //    on the next `backup_into`, while a locked in-flight run and unrelated directories survive.

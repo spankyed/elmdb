@@ -637,9 +637,6 @@ impl LmdbStore {
 
         let data_mdb = dir.join("data.mdb");
         let existing_meta = verify_data_file_headers(&data_mdb)?;
-        #[cfg(windows)]
-        let mut initial_ro_mapped_len =
-            if config.read_only { fs::metadata(&data_mdb).map(|m| m.len()).unwrap_or(0) } else { 0 };
         // Never shrink an already-grown on-disk `mm_mapsize` when opening with a smaller default `map_size`.
         let effective_map_size = existing_meta
             .map_or(config.map_size, |m| config.map_size.max(usize::try_from(m.map_size).unwrap_or(config.map_size)));
