@@ -11,6 +11,7 @@ repository.workspace = true
 default = []
 codegen = ["dep:ts-rs", "dep:schemars"]
 diagnostics = ["dep:tracing"]
+failpoints = ["elmdb-storage/failpoints", "elmdb-lmdb/failpoints"]
 
 [dependencies]
 elmdb-storage.workspace = true
@@ -47,8 +48,30 @@ icu_properties_data.workspace = true
 icu_provider.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
+dhat.workspace = true
 elmdb-sim.workspace = true
+proptest.workspace = true
+proptest-state-machine.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
+tracing.workspace = true
+
+# Instruction counts run under Valgrind, which runs on Linux (`benches/instructions.rs`)
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gungraun.workspace = true
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "maintenance"
+harness = false
+
+[[bench]]
+name = "reads"
+harness = false
+
+[[bench]]
+name = "instructions"
+harness = false

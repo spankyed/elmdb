@@ -429,6 +429,10 @@ impl KvWrite for LmdbRwTxn<'_> {
         if depth != 0 {
             return Err(StorageError::SavepointMismatch { expected: 0, actual: depth });
         }
+        elmdb_storage::failure_point!(
+            LMDB_TXN_COMMIT at self.inner.data_mdb.parent().unwrap_or(self.inner.data_mdb.as_path()),
+            StorageError::Io(std::io::Error::other("injected mdb_txn_commit failure"))
+        );
         let root = self.stack.pop().expect("root txn present");
         let is_dirty = self.dirty_stack.pop().unwrap_or(true);
         // Capture `mdb_txn_id(root)` BEFORE `mdb_txn_commit` while this write transaction holds
@@ -467,7 +471,7 @@ impl KvWrite for LmdbRwTxn<'_> {
             }
             for (name, dbi, flags) in self.pending_dbis.drain(..) {
                 cache.by_name.insert(name, (dbi, flags));
-                cache.by_id.insert(dbi, flags);
+                cache.insert_id(dbi, flags);
             }
         }
         let map_guard = self.map_guard.take().expect("map_guard present until commit");
@@ -526,7 +530,7 @@ impl<'a> MdbKey<'a> {
 }
 
 fn lookup_flags(inner: &LmdbEnvInner, db: SubDbHandle) -> Result<DbFlags, StorageError> {
-    inner.dbis.read().by_id.get(&db.raw()).copied().ok_or(StorageError::InvalidSubDb { handle: db.raw() })
+    inner.dbis.read().get_flags(db.raw()).ok_or(StorageError::InvalidSubDb { handle: db.raw() })
 }
 
 fn to_mdb_val(bytes: &[u8]) -> ffi::MDB_val {

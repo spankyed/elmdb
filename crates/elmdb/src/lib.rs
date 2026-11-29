@@ -10,11 +10,12 @@ pub mod db;
 pub mod diagnostics;
 pub mod dump;
 pub(crate) mod fs_publish;
+pub(crate) mod lifecycle;
 pub mod protocol;
 
 pub use db::{
     BackupInto, Database, HostBeforeCommitFn, HostEdgeDelta, HostEntityDelta, HostHookDelta, OpenOptions,
-    TransactOptions,
+    PrimaryRecord, TransactOptions,
 };
 pub use elmdb_engine::{
     BatchOutcome, BeforeCommitHook, Cardinality, CompiledSchema, EntityKey, FieldId, FieldMask, HookCtx, IndexId,

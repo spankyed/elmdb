@@ -10,8 +10,8 @@
 //! - Bounded streaming zstd decompression prevents 4 GiB upfront-allocation OOM bombs on
 //!   corrupted length headers.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::io::Read;
 
 use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode, Result, decode_value, encode_value};
 
@@ -280,54 +280,76 @@ pub fn decode_row_header(bytes: &[u8]) -> Result<(RowHeader, usize)> {
     ))
 }
 
-/// Bounded streaming zstd decompression: never trusts `expected_len` for upfront allocation
-/// (defeats 4 GiB OOM bomb headers), caps libzstd's window allocation, caps `Vec` capacity at
-/// `expected_len <= max_bytes`, and enforces `decompressed.len() == expected_len`.
+const ZSTD_CHUNK_CAP: usize = 65_536;
+
+elmdb_storage::locks::sync::thread_local! {
+    #[allow(clippy::missing_const_for_thread_local)]
+    static ZSTD_RAW_DECODER: RefCell<Option<zstd::stream::raw::Decoder<'static>>> = RefCell::new(None);
+}
+
+/// Bounded streaming zstd decompression reusing a thread-local raw decoder: eliminates the ~256 KiB
+/// per-row `BufReader` + stream buffer allocations of `zstd::stream::Decoder::new`, caps libzstd's
+/// window allocation (`WindowLogMax(22)` = 4 MiB), never trusts `expected_len` for upfront allocation
+/// above 64 KiB (defeating 4 GiB OOM bomb headers), and enforces `decompressed.len() == expected_len <= max_bytes`.
 fn decompress_zstd_bounded(compressed: &[u8], expected_len: usize, max_bytes: usize) -> Result<Vec<u8>> {
+    use zstd::stream::raw::{DParameter, Decoder, InBuffer, Operation, OutBuffer};
     if expected_len > max_bytes {
         return Err(ElmdbError::new(
             ErrorCode::Corrupted,
             format!("zstd header length {expected_len} exceeds max {max_bytes}"),
         ));
     }
-    let mut decoder = zstd::stream::Decoder::new(compressed)
-        .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("zstd decoder init failed: {e}")))?;
-    // Row/blob compression uses zstd level 1 (windowLog <= 19, 512 KiB); cap at 4 MiB (log 22)
-    // so a crafted tiny frame cannot force libzstd's default 128 MiB C-heap window allocation.
-    decoder
-        .window_log_max(22)
-        .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("zstd window_log_max failed: {e}")))?;
-    let mut out = Vec::with_capacity(expected_len.min(64 * 1024));
-    let mut buf = [0u8; 16 * 1024];
-    loop {
-        let n = decoder
-            .read(&mut buf)
-            .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("zstd decompress failed: {e}")))?;
-        if n == 0 {
-            break;
+    if compressed.is_empty() {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "empty zstd compressed payload"));
+    }
+    ZSTD_RAW_DECODER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let dec = match slot.as_mut() {
+            Some(dec) => {
+                dec.reinit()
+                    .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("zstd decoder reinit failed: {e}")))?;
+                dec
+            }
+            None => {
+                let mut fresh = Decoder::new()
+                    .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("zstd decoder init failed: {e}")))?;
+                fresh
+                    .set_parameter(DParameter::WindowLogMax(22))
+                    .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("zstd window_log_max failed: {e}")))?;
+                slot.insert(fresh)
+            }
+        };
+        let mut out = Vec::with_capacity(expected_len.min(ZSTD_CHUNK_CAP));
+        let mut in_pos = 0usize;
+        loop {
+            let before = (in_pos, out.len());
+            // Reserve only up to `expected_len` in bounded chunks so `out.capacity()` never
+            // doubles past `expected_len`/`MAX_DECOMPRESSED_BYTES`, while still letting `dec.run`
+            // consume trailing frame epilogue/checksum bytes once `out.len() == expected_len`
+            // (and rejecting any extra decompressed byte via the no-progress guard below).
+            let step = (expected_len - out.len()).min(ZSTD_CHUNK_CAP);
+            out.reserve_exact(step);
+            let mut input = InBuffer::around(&compressed[in_pos..]);
+            let mut output = OutBuffer::around_pos(&mut out, before.1);
+            let remaining = dec
+                .run(&mut input, &mut output)
+                .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("zstd decompress failed: {e}")))?;
+            in_pos += input.pos();
+            if remaining == 0 {
+                break;
+            }
+            if (in_pos, out.len()) == before {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "zstd frame truncated or exceeds header length"));
+            }
         }
-        let remaining = expected_len.saturating_sub(out.len());
-        if n > remaining {
+        if in_pos != compressed.len() || out.len() != expected_len {
             return Err(ElmdbError::new(
                 ErrorCode::Corrupted,
-                format!("zstd decompressed length exceeds header {expected_len}"),
+                format!("zstd decompressed length {} != header {expected_len}", out.len()),
             ));
         }
-        if out.capacity() - out.len() < n {
-            // Geometric growth capped strictly at `expected_len` so `out.capacity()` never doubles
-            // past `expected_len` / `MAX_DECOMPRESSED_BYTES`.
-            let grow = remaining.min(out.capacity().max(64 * 1024)).max(n);
-            out.reserve_exact(grow);
-        }
-        out.extend_from_slice(&buf[..n]);
-    }
-    if out.len() != expected_len {
-        return Err(ElmdbError::new(
-            ErrorCode::Corrupted,
-            format!("zstd decompressed length {} != header {expected_len}", out.len()),
-        ));
-    }
-    Ok(out)
+        Ok(out)
+    })
 }
 
 fn decompress_payload(flags: u16, raw: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
@@ -390,9 +412,26 @@ where
 }
 
 /// Decodes a complete `PackedRow`, loading any spilled blobs via `load_blob`.
-pub fn decode_row<F>(bytes: &[u8], mut load_blob: F) -> Result<PackedRow>
+pub fn decode_row<F>(bytes: &[u8], load_blob: F) -> Result<PackedRow>
 where
     F: FnMut(FieldId) -> Result<Option<Vec<u8>>>,
+{
+    decode_row_filtered(bytes, true, |_| true, load_blob)
+}
+
+/// Decodes only declared fields matching `include`, skipping unprojected fields, blobs, and `ExtraFields`.
+pub fn decode_row_projected<F, P>(bytes: &[u8], include: P, load_blob: F) -> Result<PackedRow>
+where
+    F: FnMut(FieldId) -> Result<Option<Vec<u8>>>,
+    P: Fn(FieldId) -> bool,
+{
+    decode_row_filtered(bytes, false, include, load_blob)
+}
+
+fn decode_row_filtered<F, P>(bytes: &[u8], include_extra: bool, include: P, mut load_blob: F) -> Result<PackedRow>
+where
+    F: FnMut(FieldId) -> Result<Option<Vec<u8>>>,
+    P: Fn(FieldId) -> bool,
 {
     let (header, payload_offset) = decode_row_header(bytes)?;
     let payload = decompress_payload(header.flags, &bytes[payload_offset..])?;
@@ -405,10 +444,12 @@ where
     let mut extra = BTreeMap::new();
     let values_base = if header.has_extra() {
         if header.extra_spilled() {
-            let raw_blob = load_blob(EXTRA_BLOB_FIELD_ID)?
-                .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing spilled ExtraFields blob"))?;
-            let extra_slice = decompress_blob(&raw_blob)?;
-            decode_extra_slice(&extra_slice, &mut extra)?;
+            if include_extra {
+                let raw_blob = load_blob(EXTRA_BLOB_FIELD_ID)?
+                    .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing spilled ExtraFields blob"))?;
+                let extra_slice = decompress_blob(&raw_blob)?;
+                decode_extra_slice(&extra_slice, &mut extra)?;
+            }
             dir_end
         } else {
             let len_end = dir_end
@@ -424,7 +465,9 @@ where
             let extra_slice = payload
                 .get(len_end..extra_end)
                 .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated ExtraFields payload"))?;
-            decode_extra_slice(extra_slice, &mut extra)?;
+            if include_extra {
+                decode_extra_slice(extra_slice, &mut extra)?;
+            }
             extra_end
         }
     } else {
@@ -435,6 +478,9 @@ where
     for i in 0..count {
         let off = i * 8;
         let fid = FieldId(u16::from_le_bytes([payload[off], payload[off + 1]]));
+        if !include(fid) {
+            continue;
+        }
         let fflags = payload[off + 3];
         let val_off =
             u32::from_le_bytes([payload[off + 4], payload[off + 5], payload[off + 6], payload[off + 7]]) as usize;
@@ -677,6 +723,14 @@ mod tests {
         let decoded = decode_row(&encoded.row_bytes, |fid| Ok(blob_map.get(&fid).cloned())).unwrap();
         assert_eq!(decoded.fields.get(&FieldId(2)), Some(&CanonicalValue::String(big)));
         assert_eq!(decoded.extra.get("dyn_key"), Some(&CanonicalValue::Bool(true)));
+
+        // Projected decode must skip unprojected blobs and inline extra fields completely.
+        let projected =
+            decode_row_projected(&encoded.row_bytes, |fid| fid == FieldId(3), |_| panic!("must not read blob"))
+                .unwrap();
+        assert_eq!(projected.fields.len(), 1);
+        assert_eq!(projected.fields.get(&FieldId(3)), Some(&CanonicalValue::Int(42)));
+        assert!(projected.extra.is_empty());
     }
 
     #[test]
@@ -702,10 +756,75 @@ mod tests {
         let blob_map: BTreeMap<FieldId, Vec<u8>> = encoded.blobs.into_iter().collect();
         let decoded = decode_row(&encoded.row_bytes, |fid| Ok(blob_map.get(&fid).cloned())).unwrap();
         assert_eq!(decoded.extra.get("huge"), Some(&CanonicalValue::String("Z".repeat(6000))));
+        // Projected decode must skip spilled ExtraFields blob completely.
+        let projected_extra =
+            decode_row_projected(&encoded.row_bytes, |_| false, |_| panic!("must not read spilled extra")).unwrap();
+        assert!(projected_extra.fields.is_empty());
+        assert!(projected_extra.extra.is_empty());
 
         // Corrupt zstd length header to u32::MAX -> rejected cleanly with Corrupted (never OOMs!).
         let fake_bomb = [0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0x00];
         let err = decompress_blob(&fake_bomb).unwrap_err();
         assert_eq!(err.code, ErrorCode::Corrupted);
+
+        // Multi-chunk (> 64 KiB) streaming decompression, exact-max boundary, zip-bomb truncation,
+        // short-output mismatch, truncated frame, and empty compressed payload.
+        let large_plain: Vec<u8> = (0..(96 * 1024)).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        let large_comp = zstd::bulk::compress(&large_plain, 1).unwrap();
+        let large_out = decompress_zstd_bounded(&large_comp, large_plain.len(), large_plain.len()).unwrap();
+        assert_eq!(large_out, large_plain, "multi-chunk >64KiB blob must roundtrip at exact max_bytes boundary");
+        assert!(
+            large_out.capacity() <= large_plain.len(),
+            "reserve_exact must never double capacity past expected_len: cap={} len={}",
+            large_out.capacity(),
+            large_plain.len()
+        );
+        // Header claims 1 byte smaller than actual decompressed output (zip-bomb boundary).
+        assert_eq!(
+            decompress_zstd_bounded(&large_comp, large_plain.len() - 1, MAX_DECOMPRESSED_BYTES).unwrap_err().code,
+            ErrorCode::Corrupted
+        );
+        // Header claims smaller length than actual decompressed output (zip bomb).
+        assert_eq!(
+            decompress_zstd_bounded(&large_comp, 100, MAX_DECOMPRESSED_BYTES).unwrap_err().code,
+            ErrorCode::Corrupted
+        );
+        // Header claims larger length than actual decompressed output.
+        assert_eq!(
+            decompress_zstd_bounded(&large_comp, large_plain.len() + 10, MAX_DECOMPRESSED_BYTES).unwrap_err().code,
+            ErrorCode::Corrupted
+        );
+        // Truncated zstd frame.
+        assert_eq!(
+            decompress_zstd_bounded(&large_comp[..large_comp.len() / 2], large_plain.len(), MAX_DECOMPRESSED_BYTES)
+                .unwrap_err()
+                .code,
+            ErrorCode::Corrupted
+        );
+        // Trailing garbage after a valid zstd frame.
+        let mut with_trailing = large_comp.clone();
+        with_trailing.push(0xAA);
+        assert_eq!(
+            decompress_zstd_bounded(&with_trailing, large_plain.len(), MAX_DECOMPRESSED_BYTES).unwrap_err().code,
+            ErrorCode::Corrupted
+        );
+        // Highly compressible > 128 KiB payload ensures multi-chunk draining after all input is consumed.
+        let repeat_plain = vec![b'A'; 160 * 1024];
+        let repeat_comp = zstd::bulk::compress(&repeat_plain, 1).unwrap();
+        assert_eq!(
+            decompress_zstd_bounded(&repeat_comp, repeat_plain.len(), MAX_DECOMPRESSED_BYTES).unwrap(),
+            repeat_plain
+        );
+        // Checksummed frame whose payload equals `ZSTD_CHUNK_CAP` verifies trailing epilogue
+        // consumption when `out.len() == expected_len` without extra allocation.
+        let mut comp_with_cksum = zstd::bulk::Compressor::new(1).unwrap();
+        comp_with_cksum.include_checksum(true).unwrap();
+        let cksum_plain: Vec<u8> = (0..ZSTD_CHUNK_CAP).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+        let cksum_comp = comp_with_cksum.compress(&cksum_plain).unwrap();
+        let cksum_out = decompress_zstd_bounded(&cksum_comp, cksum_plain.len(), MAX_DECOMPRESSED_BYTES).unwrap();
+        assert_eq!(cksum_out, cksum_plain);
+        assert!(cksum_out.capacity() <= cksum_plain.len());
+        // Empty compressed payload.
+        assert_eq!(decompress_zstd_bounded(&[], 0, MAX_DECOMPRESSED_BYTES).unwrap_err().code, ErrorCode::Corrupted);
     }
 }

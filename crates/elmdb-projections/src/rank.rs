@@ -11,7 +11,7 @@
 //! - `0x02 || inv_sortable_f64(x)(8B BE) || EntityKey(8B BE)` -> `()` (descending score order!)
 //! - `0x03 || EntityKey(8B BE)` -> `()` (dirty nodes with `|r(v)| > epsilon` queued for bounded push drain)
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use elmdb_engine::{
     EdgeDelta, Engine, EntityDelta, EntityKey, IndexId, IndexKind, MaintReceipt, RelKindId, SystemDbs, TypeId,
@@ -440,64 +440,119 @@ pub fn drain_pushes_in_txn<W: KvMut>(
     let meta = load_meta(txn, db)?;
     let alpha = meta.damping;
     let eps = meta.epsilon;
+    // Lazily seed the in-memory work queue from `TAG_DIRTY` in `O(max_pushes)` slices so bounded
+    // chunked drains never scan the entire dirty set on every call.
+    let mut queue: VecDeque<EntityKey> = VecDeque::new();
+    let mut in_queue: FxHashSet<EntityKey> = FxHashSet::default();
+    let mut next_dirty_ek: Option<u64> = Some(0);
+
+    // Read-through / write-back working set: each touched vertex and out-edge list is loaded from
+    // LMDB at most once and persisted back once after all pushes complete.
+    let mut nodes: FxHashMap<EntityKey, (f64, RankNode)> = FxHashMap::default();
+    let mut missing_dirty: Vec<EntityKey> = Vec::new();
+    let mut adj_cache: FxHashMap<EntityKey, Vec<(EntityKey, f64)>> = FxHashMap::default();
     let mut pushes = 0usize;
 
     while pushes < max_pushes {
-        // Pop a batch of dirty keys (up to 64 at a time to amortize cursor setup).
-        let mut dirty_batch = Vec::new();
-        {
-            let mut cur = txn.cursor(db)?;
-            let mut step = cur.seek_ge(&[TAG_DIRTY])?;
-            while let Some((k, _)) = step {
-                if k.first() != Some(&TAG_DIRTY) {
+        let u = match queue.pop_front() {
+            Some(u) => u,
+            None => {
+                let Some(start_ek) = next_dirty_ek else {
                     break;
+                };
+                let mut cur = txn.cursor(db)?;
+                let mut step = cur.seek_ge(&dirty_key(EntityKey(start_ek)))?;
+                for _ in 0..max_pushes {
+                    let Some((k, _)) = step else {
+                        next_dirty_ek = None;
+                        break;
+                    };
+                    if k.first() != Some(&TAG_DIRTY) {
+                        next_dirty_ek = None;
+                        break;
+                    }
+                    if k.len() != 9 {
+                        return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt dirty rank key"));
+                    }
+                    let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
+                    next_dirty_ek = ek.0.checked_add(1);
+                    if !nodes.contains_key(&ek) {
+                        in_queue.insert(ek);
+                        queue.push_back(ek);
+                    }
+                    step = cur.next()?;
                 }
-                if k.len() != 9 {
-                    return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt dirty rank key"));
-                }
-                dirty_batch.push(EntityKey::from_be_bytes(k[1..9].try_into().expect("8")));
-                if dirty_batch.len() >= 64.min(max_pushes - pushes) {
-                    break;
-                }
-                step = cur.next()?;
+                continue;
             }
-        }
-        if dirty_batch.is_empty() {
-            break;
+        };
+        in_queue.remove(&u);
+
+        let unode = match nodes.entry(u) {
+            std::collections::hash_map::Entry::Occupied(o) => o.get().1,
+            std::collections::hash_map::Entry::Vacant(vac) => match load_node(txn, db, u)? {
+                Some(node) => {
+                    vac.insert((node.x, node));
+                    node
+                }
+                None => {
+                    missing_dirty.push(u);
+                    continue;
+                }
+            },
+        };
+        if unode.r.abs() <= eps {
+            continue;
         }
 
-        for u in dirty_batch {
-            let Some(mut unode) = load_node(txn, db, u)? else {
-                txn.del(db, &dirty_key(u))?;
-                continue;
+        let delta = unode.r;
+        let out_weight = unode.out_weight;
+        let (_, entry) = nodes.get_mut(&u).expect("loaded above");
+        entry.x += delta;
+        entry.r = 0.0;
+        pushes += 1;
+
+        // mutant-skip: replace > with >= in drain_pushes_in_txn
+        // When `out_weight == 0.0`, `live_out_edges` is empty so entering the branch is an equivalent no-op optimization.
+        if out_weight > 0.0 {
+            let probs = match adj_cache.entry(u) {
+                std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                std::collections::hash_map::Entry::Vacant(vac) => {
+                    let edges = live_out_edges(txn, dbs, db, u, relations, weighted)?;
+                    let (probs, _) = normalized_transitions(&edges);
+                    vac.insert(probs)
+                }
             };
-            if unode.r.abs() <= eps {
-                txn.del(db, &dirty_key(u))?;
-                continue;
-            }
-            let delta = unode.r;
-            let old_x = unode.x;
-            unode.x += delta;
-            unode.r = 0.0;
-            save_node(txn, db, u, Some(old_x), unode, eps)?;
-            pushes += 1;
-
-            if unode.out_weight > 0.0 {
-                let edges = live_out_edges(txn, dbs, db, u, relations, weighted)?;
-                let (probs, _) = normalized_transitions(&edges);
-                let mass = alpha * delta;
-                for (v, prob) in probs {
-                    if let Some(mut vnode) = load_node(txn, db, v)? {
-                        vnode.r += mass * prob;
-                        save_node(txn, db, v, Some(vnode.x), vnode, eps)?;
+            let mass = alpha * delta;
+            for &(v, prob) in probs.iter() {
+                let v_entry = match nodes.entry(v) {
+                    std::collections::hash_map::Entry::Occupied(o) => Some(o.into_mut()),
+                    std::collections::hash_map::Entry::Vacant(vac) => {
+                        load_node(txn, db, v)?.map(|node| vac.insert((node.x, node)))
+                    }
+                };
+                if let Some((_, vnode)) = v_entry {
+                    vnode.r += mass * prob;
+                    if vnode.r.abs() > eps && !in_queue.contains(&v) {
+                        debug_assert!(vnode.r.abs() > eps, "sub-epsilon node enqueued in drain");
+                        debug_assert!(!in_queue.contains(&v), "duplicate node enqueued in drain");
+                        in_queue.insert(v);
+                        queue.push_back(v);
                     }
                 }
             }
-            if pushes >= max_pushes {
-                break;
-            }
         }
     }
+
+    for u in missing_dirty {
+        txn.del(db, &dirty_key(u))?;
+    }
+    let mut dirty_nodes: Vec<(EntityKey, f64, RankNode)> =
+        nodes.into_iter().map(|(ek, (orig_x, node))| (ek, orig_x, node)).collect();
+    dirty_nodes.sort_unstable_by_key(|(ek, _, _)| *ek);
+    for (ek, orig_x, node) in dirty_nodes {
+        save_node(txn, db, ek, Some(orig_x), node, eps)?;
+    }
+
     Ok(pushes)
 }
 
@@ -579,8 +634,53 @@ pub fn flush_rank<S: KvStore, V: Vfs, C: Clock>(engine: &Engine<S, V, C>, index_
     Ok(total)
 }
 
+/// Runs in-memory Gauss-Southwell / cyclic ZLG pushes over a CSR graph, preserving the exact
+/// linear residual invariant `r(v) = (1 - α) + α * Σ (w/out_w) * x(u) - x(v)`.
+fn converge_in_memory(
+    offsets: &[usize],
+    targets: &[usize],
+    probs: &[f64],
+    alpha: f64,
+    eps: f64,
+    max_pushes: usize,
+) -> (Vec<f64>, Vec<f64>, usize) {
+    let n = offsets.len().saturating_sub(1);
+    let teleport = 1.0 - alpha;
+    let mut x = vec![0.0f64; n];
+    let mut r = vec![teleport; n];
+    let mut queue: VecDeque<usize> = (0..n).collect();
+    let mut in_queue = vec![true; n];
+    let mut pushes = 0usize;
+    while let Some(u) = queue.pop_front() {
+        in_queue[u] = false;
+        let delta = r[u];
+        if delta.abs() <= eps {
+            continue;
+        }
+        if pushes >= max_pushes {
+            break;
+        }
+        x[u] += delta;
+        r[u] = 0.0;
+        pushes += 1;
+        let mass = alpha * delta;
+        for e in offsets[u]..offsets[u + 1] {
+            let v = targets[e];
+            r[v] += mass * probs[e];
+            if r[v].abs() > eps && !in_queue[v] {
+                debug_assert!(!in_queue[v], "node enqueued twice in ZLG work queue");
+                debug_assert!(r[v].abs() > eps, "sub-epsilon node enqueued in ZLG work queue");
+                in_queue[v] = true;
+                queue.push_back(v);
+                debug_assert!(queue.len() <= n, "ZLG work queue exceeded vertex count");
+            }
+        }
+    }
+    (x, r, pushes)
+}
+
 /// Initializes a Push PageRank index from primary entities + adjacency (exact ZLG invariant holds immediately!).
-/// When `converge_now == true`, also runs ZLG pushes to convergence synchronously.
+/// When `converge_now == true`, also runs ZLG pushes to convergence synchronously in memory before writing LMDB once.
 pub fn rebuild_in_txn<W: KvMut>(
     txn: &mut W,
     dbs: &SystemDbs,
@@ -604,27 +704,64 @@ pub fn rebuild_in_txn<W: KvMut>(
         }
     }
 
-    // Pass 1: Insert all live nodes so `live_out_edges` sees full membership.
-    for &ek in &live_keys {
-        let n = RankNode { x: 0.0, r: teleport, out_weight: 0.0 };
-        save_node(txn, db, ek, None, n, meta.epsilon)?;
+    let mut key_to_idx: FxHashMap<EntityKey, usize> =
+        FxHashMap::with_capacity_and_hasher(live_keys.len(), Default::default());
+    for (idx, &ek) in live_keys.iter().enumerate() {
+        key_to_idx.insert(ek, idx);
     }
-    meta.node_count = live_keys.len() as u64;
-    txn.put(db, &[TAG_META], &meta.encode())?;
 
-    // Pass 2: Populate exact normalized `out_weight` for each live node.
-    for &ek in &live_keys {
-        let edges = live_out_edges(txn, dbs, db, ek, relations, weighted)?;
-        let (_, ow) = normalized_transitions(&edges);
-        if ow > 0.0 {
-            let n = RankNode { x: 0.0, r: teleport, out_weight: ow };
-            save_node(txn, db, ek, Some(0.0), n, meta.epsilon)?;
+    let n = live_keys.len();
+    let mut offsets: Vec<usize> = Vec::new();
+    let mut targets: Vec<usize> = Vec::new();
+    let mut probs: Vec<f64> = Vec::new();
+    let mut out_weights: Vec<f64> = vec![0.0; n];
+    if converge_now {
+        offsets.push(0);
+    }
+
+    for (u, &ek) in live_keys.iter().enumerate() {
+        let raw = scan_adj_out_raw(txn, dbs, ek, relations)?;
+        let mut filtered: Vec<(usize, f64)> = Vec::with_capacity(raw.len());
+        for (dst, w, _) in raw {
+            let ew = effective_weight(w, weighted);
+            if ew > 0.0
+                && let Some(&v) = key_to_idx.get(&dst)
+            {
+                filtered.push((v, ew));
+            }
+        }
+        if !filtered.is_empty() {
+            let max_w = filtered.iter().map(|(_, w)| *w).fold(0.0f64, f64::max);
+            let mut norm_sum = 0.0f64;
+            for &(_, w) in &filtered {
+                norm_sum += w / max_w;
+            }
+            out_weights[u] = norm_sum;
+            if converge_now {
+                for (v, w) in filtered {
+                    targets.push(v);
+                    probs.push((w / max_w) / norm_sum);
+                }
+            }
+        }
+        if converge_now {
+            offsets.push(targets.len());
         }
     }
 
-    if converge_now {
-        let max_total = live_keys.len().max(1).saturating_mul(500).min(1_000_000);
-        let _ = drain_pushes_in_txn(txn, dbs, db, relations, weighted, max_total)?;
+    let (x, r) = if converge_now {
+        let max_total = n.saturating_mul(500).min(1_000_000);
+        let (x, r, _) = converge_in_memory(&offsets, &targets, &probs, meta.damping, meta.epsilon, max_total);
+        (x, r)
+    } else {
+        (vec![0.0f64; n], vec![teleport; n])
+    };
+
+    meta.node_count = n as u64;
+    txn.put(db, &[TAG_META], &meta.encode())?;
+    for (u, &ek) in live_keys.iter().enumerate() {
+        let node = RankNode { x: x[u], r: r[u], out_weight: out_weights[u] };
+        save_node(txn, db, ek, None, node, meta.epsilon)?;
     }
     Ok(())
 }
@@ -870,4 +1007,451 @@ pub fn check_rank<R: KvRead>(
         }
     }
     Ok(mismatches)
+}
+
+#[cfg(test)]
+mod rebuild_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use elmdb_engine::{
+        Cardinality, Engine, RawField, RawFieldKind, RawIndex, RawIndexKind, RawRelation, RawSchema, RawType,
+    };
+    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
+    use elmdb_storage::{BootId, DurabilityMode, KvRead};
+    use elmdb_wire::{CanonicalValue, EntityTarget, WireOp};
+
+    use super::*;
+    use crate::{BuildPolicy, ProjectionRegistry};
+
+    #[test]
+    fn converge_in_memory_enforces_budget_eps_and_requeue() {
+        // 2-cycle with self-loop on node 0: 0 -> 0 (0.5), 0 -> 1 (0.5); 1 -> 0 (1.0).
+        let offsets = [0, 2, 3];
+        let targets = [0, 1, 0];
+        let probs = [0.5, 0.5, 1.0];
+
+        // Exact push budget cutoff: max_pushes = 2 stops after exactly 2 pushes (kills += -> -=/*=, >= -> >/<).
+        let (x2, r2, pushes2) = converge_in_memory(&offsets, &targets, &probs, 0.85, 1e-6, 2);
+        assert_eq!(pushes2, 2);
+        assert!(x2[0] > 0.0 && x2[1] > 0.0);
+        assert!(r2[0] > 1e-6);
+
+        // Zero budget: 0 pushes, x stays 0.0, r stays 1 - alpha.
+        let (x0, r0, pushes0) = converge_in_memory(&offsets, &targets, &probs, 0.85, 1e-6, 0);
+        assert_eq!(pushes0, 0);
+        assert_eq!(x0, vec![0.0, 0.0]);
+        assert!((r0[0] - 0.15).abs() < 1e-12);
+
+        // Exact eps cutoff: when eps == (1.0 - alpha), delta.abs() <= eps skips all pushes (kills <= -> <).
+        let exact_teleport = 1.0 - 0.85_f64;
+        let (xe, _, pushese) = converge_in_memory(&offsets, &targets, &probs, 0.85, exact_teleport, 100);
+        assert_eq!(pushese, 0);
+        assert_eq!(xe, vec![0.0, 0.0]);
+
+        // Full convergence: every residual |r[v]| <= eps, and exact stationary distribution holds:
+        // x0 = 0.15 + 0.85*(0.5*x0 + x1), x1 = 0.15 + 0.85*(0.5*x0) => x0 > x1 > 0.
+        let (xf, rf, pushes_full) = converge_in_memory(&offsets, &targets, &probs, 0.85, 1e-6, 10_000);
+        assert!(pushes_full > 10);
+        assert!(rf.iter().all(|v| v.abs() <= 1e-6), "unconverged residuals: {rf:?}");
+        assert!(xf[0] > xf[1] && xf[1] > 0.0);
+        let expected_x0 = 0.15 + 0.85 * (0.5 * xf[0] + xf[1]);
+        let expected_x1 = 0.15 + 0.85 * (0.5 * xf[0]);
+        assert!((xf[0] - expected_x0).abs() < 1e-5);
+        assert!((xf[1] - expected_x1).abs() < 1e-5);
+
+        // Exact power-of-two IEEE-754 boundary (`alpha = 0.5, eps = 0.375`) on a 2-cycle:
+        // push 0 -> r[1] = 0.75; push 1 -> r[0] = 0.5 * 0.75 = 0.375 == eps must NOT requeue node 0
+        // (kills `r[v].abs() > eps` -> `>=`).
+        let (x_eq, r_eq, pushes_eq) = converge_in_memory(&[0, 1, 2], &[1, 0], &[1.0, 1.0], 0.5, 0.375, 100);
+        assert_eq!(pushes_eq, 2);
+        assert_eq!(x_eq, vec![0.5, 0.75]);
+        assert_eq!(r_eq, vec![0.375, 0.0]);
+
+        // Empty graph: 0 pushes, empty outputs.
+        let (x_empty, r_empty, p_empty) = converge_in_memory(&[0], &[], &[], 0.85, 1e-6, 100);
+        assert_eq!((x_empty.len(), r_empty.len(), p_empty), (0, 0, 0));
+    }
+
+    #[test]
+    fn rebuild_in_txn_ignores_zero_weight_only_out_edges_without_nan() {
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([3; 16]));
+        let clock = SimClock::new(1_000);
+        let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+        let (engine, _) = Engine::open_with_options(
+            store,
+            vfs,
+            clock,
+            std::path::PathBuf::from("/sim-rank-zero-only"),
+            DurabilityMode::Unsafe,
+            reg,
+            false,
+        )
+        .unwrap();
+
+        let mut fields = BTreeMap::new();
+        fields.insert("name".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+        let mut indexes = BTreeMap::new();
+        indexes.insert(
+            "r".into(),
+            RawIndex { kind: RawIndexKind::Rank { relations: vec!["refs".into()], weighted: true } },
+        );
+        let mut types = BTreeMap::new();
+        types.insert("Doc".into(), RawType { fields, indexes, ..Default::default() });
+        let mut relations = BTreeMap::new();
+        relations.insert(
+            "refs".into(),
+            RawRelation { cardinality: Cardinality::ManyToMany, acyclic: false, weighted: true, ..Default::default() },
+        );
+        engine.set_schema(&RawSchema { types, relations }).unwrap();
+
+        // Node `d` has ONLY a 0.0-weight outgoing edge; `ew > 0.0` must exclude it so `max_w` is
+        // never 0.0 (which would divide 0.0 / 0.0 -> NaN under `ew >= 0.0`).
+        engine
+            .execute_batch(&[
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("d".into()),
+                    fields: vec![("name".into(), CanonicalValue::String("d".into()))],
+                },
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("e".into()),
+                    fields: vec![("name".into(), CanonicalValue::String("e".into()))],
+                },
+                WireOp::Link {
+                    source: EntityTarget::ExternalId("d".into()),
+                    rel_kind: "refs".into(),
+                    target: EntityTarget::ExternalId("e".into()),
+                    weight: Some(0.0_f64.to_bits()),
+                    info: None,
+                },
+            ])
+            .unwrap();
+
+        let schema = engine.schema();
+        let def = schema.indexes.iter().find(|i| i.name == "r").unwrap();
+        let IndexKind::Rank { relations: rel_ids, weighted } = &def.kind else { panic!("expected Rank") };
+        let spec = RankSpec { type_id: def.type_id, relations: rel_ids, weighted: *weighted };
+
+        engine
+            .run_maintenance_write(|txn, _, dbs| {
+                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                rebuild_in_txn(txn, dbs, db, def.type_id, rel_ids, *weighted, true)?;
+                let raw = txn.get(dbs.ext_id, b"d")?.expect("d");
+                let ek_d = EntityKey(u64::from_le_bytes(raw.try_into().expect("8")));
+                let node_d = load_node(txn, db, ek_d)?.expect("rank node d");
+                assert_eq!(node_d.out_weight, 0.0);
+                assert!(check_rank(txn, dbs, Some(db), def.id, &def.name, spec)?.is_empty());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn rebuild_in_txn_converges_weighted_graph_and_supports_deferred_mode() {
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([1; 16]));
+        let clock = SimClock::new(1_000);
+        let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+        let (engine, _) = Engine::open_with_options(
+            store,
+            vfs,
+            clock,
+            std::path::PathBuf::from("/sim-rank-rebuild"),
+            DurabilityMode::Unsafe,
+            reg,
+            false,
+        )
+        .unwrap();
+
+        let mut fields = BTreeMap::new();
+        fields.insert("name".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+        let mut indexes = BTreeMap::new();
+        indexes.insert(
+            "r".into(),
+            RawIndex { kind: RawIndexKind::Rank { relations: vec!["refs".into()], weighted: true } },
+        );
+        let mut types = BTreeMap::new();
+        types.insert("Doc".into(), RawType { fields, indexes, ..Default::default() });
+        let mut relations = BTreeMap::new();
+        relations.insert(
+            "refs".into(),
+            RawRelation { cardinality: Cardinality::ManyToMany, acyclic: false, weighted: true, ..Default::default() },
+        );
+        engine.set_schema(&RawSchema { types, relations }).unwrap();
+
+        // Graph with cycle, self-loop, extreme positive weights, zero-weight edge, and trashed node.
+        engine
+            .execute_batch(&[
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("a".into()),
+                    fields: vec![("name".into(), CanonicalValue::String("a".into()))],
+                },
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("b".into()),
+                    fields: vec![("name".into(), CanonicalValue::String("b".into()))],
+                },
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("c".into()),
+                    fields: vec![("name".into(), CanonicalValue::String("c".into()))],
+                },
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("trashed".into()),
+                    fields: vec![("name".into(), CanonicalValue::String("t".into()))],
+                },
+                // a -> b (weight 3.0), a -> a (self-loop, weight 1.0), a -> c (weight 0.0, ignored!)
+                WireOp::Link {
+                    source: EntityTarget::ExternalId("a".into()),
+                    rel_kind: "refs".into(),
+                    target: EntityTarget::ExternalId("b".into()),
+                    weight: Some(3.0_f64.to_bits()),
+                    info: None,
+                },
+                WireOp::Link {
+                    source: EntityTarget::ExternalId("a".into()),
+                    rel_kind: "refs".into(),
+                    target: EntityTarget::ExternalId("a".into()),
+                    weight: Some(1.0_f64.to_bits()),
+                    info: None,
+                },
+                WireOp::Link {
+                    source: EntityTarget::ExternalId("a".into()),
+                    rel_kind: "refs".into(),
+                    target: EntityTarget::ExternalId("c".into()),
+                    weight: Some(0.0_f64.to_bits()),
+                    info: None,
+                },
+                // b -> a (weight 1e308, tests overflow-proof normalization) and b -> trashed (ignored after trash!)
+                WireOp::Link {
+                    source: EntityTarget::ExternalId("b".into()),
+                    rel_kind: "refs".into(),
+                    target: EntityTarget::ExternalId("a".into()),
+                    weight: Some(1e308_f64.to_bits()),
+                    info: None,
+                },
+                WireOp::Link {
+                    source: EntityTarget::ExternalId("b".into()),
+                    rel_kind: "refs".into(),
+                    target: EntityTarget::ExternalId("trashed".into()),
+                    weight: Some(5.0_f64.to_bits()),
+                    info: None,
+                },
+                WireOp::Trash { target: EntityTarget::ExternalId("trashed".into()) },
+            ])
+            .unwrap();
+
+        let schema = engine.schema();
+        let def = schema.indexes.iter().find(|i| i.name == "r").unwrap();
+        let IndexKind::Rank { relations: rel_ids, weighted } = &def.kind else { panic!("expected Rank") };
+
+        let spec = RankSpec { type_id: def.type_id, relations: rel_ids, weighted: *weighted };
+
+        // 1. Test `converge_now = true` WITHOUT any follow-up drain!
+        engine
+            .run_maintenance_write(|txn, _, dbs| {
+                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                rebuild_in_txn(txn, dbs, db, def.type_id, rel_ids, *weighted, true)?;
+
+                // Must ALREADY be converged with 0 dirty nodes needing pushes!
+                let remaining = drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 100)?;
+                assert_eq!(remaining, 0, "converge_now=true must converge inside rebuild_in_txn");
+
+                let bound = l1_error_bound(txn, db)?;
+                assert!(bound < 1e-4, "expected tight L1 error bound, got {bound}");
+
+                let mismatches = check_rank(txn, dbs, Some(db), def.id, &def.name, spec)?;
+                assert!(mismatches.is_empty(), "check_rank failed: {mismatches:?}");
+
+                // Because a -> c has weight 0.0 (ignored), c receives only teleport (0.15) while a & b get cycle mass.
+                let top = scan_ranked(txn, db, false, None)?;
+                assert_eq!(top.len(), 3);
+                assert!(top[0].1 > 0.5 && top[1].1 > 0.5 && (top[2].1 - 0.15).abs() < 1e-5, "scores={top:?}");
+                Ok(())
+            })
+            .unwrap();
+
+        // 2. Test `converge_now = false`: leaves x == 0.0, r == 0.15, TAG_DIRTY populated, and valid out_weight.
+        engine
+            .run_maintenance_write(|txn, _, dbs| {
+                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                rebuild_in_txn(txn, dbs, db, def.type_id, rel_ids, *weighted, false)?;
+
+                let mismatches = check_rank(txn, dbs, Some(db), def.id, &def.name, spec)?;
+                assert!(mismatches.is_empty(), "deferred check_rank failed: {mismatches:?}");
+
+                let top = scan_ranked(txn, db, false, None)?;
+                assert_eq!(top.len(), 3);
+                assert!(top.iter().all(|&(_, score)| score == 0.0), "converge_now=false must leave x=0: {top:?}");
+
+                // Every live node must be dirty so background drain converges them.
+                let mut cur = txn.cursor(db)?;
+                let mut dirty_cnt = 0usize;
+                let mut step = cur.seek_ge(&[TAG_DIRTY])?;
+                while let Some((k, _)) = step {
+                    if k.first() != Some(&TAG_DIRTY) {
+                        break;
+                    }
+                    dirty_cnt += 1;
+                    step = cur.next()?;
+                }
+                assert_eq!(dirty_cnt, 3);
+
+                // Exercise drain_pushes_in_txn: 0-budget no-op, stray missing_dirty cleanup, partial budget, full drain.
+                let stray = EntityKey(999_999);
+                txn.put(db, &dirty_key(stray), &[])?;
+                assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 0)?, 0);
+                let partial = drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 2)?;
+                assert_eq!(partial, 2);
+                let rest = drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 10_000)?;
+                assert!(rest > 0);
+                assert!(txn.get(db, &dirty_key(stray))?.is_none(), "stray dirty key must be cleaned up");
+                assert!(check_rank(txn, dbs, Some(db), def.id, &def.name, spec)?.is_empty());
+                let top_after = scan_ranked(txn, db, false, None)?;
+                assert!(top_after[0].1 > 0.5 && top_after[1].1 > 0.5 && (top_after[2].1 - 0.15).abs() < 1e-5);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn drain_pushes_epsilon_boundaries_and_bounded_refill() {
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([2; 16]));
+        let clock = SimClock::new(1_000);
+        let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+        let (engine, _) = Engine::open_with_options(
+            store,
+            vfs,
+            clock,
+            std::path::PathBuf::from("/sim-rank-eps"),
+            DurabilityMode::Unsafe,
+            reg,
+            false,
+        )
+        .unwrap();
+
+        let mut fields = BTreeMap::new();
+        fields.insert("name".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+        let mut indexes = BTreeMap::new();
+        indexes.insert(
+            "r".into(),
+            RawIndex { kind: RawIndexKind::Rank { relations: vec!["refs".into()], weighted: true } },
+        );
+        let mut types = BTreeMap::new();
+        types.insert("Doc".into(), RawType { fields, indexes, ..Default::default() });
+        let mut relations = BTreeMap::new();
+        relations.insert(
+            "refs".into(),
+            RawRelation { cardinality: Cardinality::ManyToMany, acyclic: false, weighted: true, ..Default::default() },
+        );
+        engine.set_schema(&RawSchema { types, relations }).unwrap();
+
+        engine
+            .execute_batch(&[
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("a".into()),
+                    fields: vec![("name".into(), CanonicalValue::String("a".into()))],
+                },
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("b".into()),
+                    fields: vec![("name".into(), CanonicalValue::String("b".into()))],
+                },
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("c".into()),
+                    fields: vec![("name".into(), CanonicalValue::String("c".into()))],
+                },
+                WireOp::Link {
+                    source: EntityTarget::ExternalId("a".into()),
+                    rel_kind: "refs".into(),
+                    target: EntityTarget::ExternalId("b".into()),
+                    weight: Some(1.0_f64.to_bits()),
+                    info: None,
+                },
+            ])
+            .unwrap();
+
+        let schema = engine.schema();
+        let def = schema.indexes.iter().find(|i| i.name == "r").unwrap();
+        let IndexKind::Rank { relations: rel_ids, weighted } = &def.kind else { panic!("expected Rank") };
+
+        engine
+            .run_maintenance_write(|txn, _, dbs| {
+                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let lookup_ek = |ext: &str| -> Result<EntityKey> {
+                    let raw = txn.get(dbs.ext_id, ext.as_bytes())?.expect("ext_id");
+                    Ok(EntityKey(u64::from_le_bytes(raw.try_into().expect("8"))))
+                };
+                let ek_a = lookup_ek("a")?;
+                let ek_b = lookup_ek("b")?;
+                let ek_c = lookup_ek("c")?;
+
+                // Exact power-of-two IEEE-754 parameters: damping = 0.5, epsilon = 0.25.
+                txn.truncate(db)?;
+                let meta = RankMeta { damping: 0.5, epsilon: 0.25, node_count: 3 };
+                txn.put(db, &[TAG_META], &meta.encode())?;
+
+                // 1. Sub-epsilon (|r| < eps) and exact-epsilon (|r| == eps) stale TAG_DIRTY entries
+                // must execute 0 pushes and be cleaned up from TAG_DIRTY.
+                save_node(txn, db, ek_a, None, RankNode { x: 0.0, r: 0.0, out_weight: 1.0 }, 0.25)?;
+                save_node(txn, db, ek_b, None, RankNode { x: 0.0, r: 0.125, out_weight: 0.0 }, 0.25)?;
+                save_node(txn, db, ek_c, None, RankNode { x: 0.0, r: 0.25, out_weight: 0.0 }, 0.25)?;
+                txn.put(db, &dirty_key(ek_b), &[])?;
+                txn.put(db, &dirty_key(ek_c), &[])?;
+
+                assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 100)?, 0);
+                assert!(txn.get(db, &dirty_key(ek_b))?.is_none());
+                assert!(txn.get(db, &dirty_key(ek_c))?.is_none());
+                assert_eq!(load_node(txn, db, ek_b)?.unwrap().x, 0.0);
+                assert_eq!(load_node(txn, db, ek_c)?.unwrap().x, 0.0);
+
+                // 2. Pushing `a` (r = 0.5) sends mass = 0.5 * 0.5 = 0.25 == eps to `b` (r = 0.0):
+                // `b` must NOT be enqueued (strictly > eps), so total pushes == 1.
+                save_node(txn, db, ek_a, Some(0.0), RankNode { x: 0.0, r: 0.5, out_weight: 1.0 }, 0.25)?;
+                save_node(txn, db, ek_b, Some(0.0), RankNode { x: 0.0, r: 0.0, out_weight: 0.0 }, 0.25)?;
+                txn.put(db, &dirty_key(ek_c), &[])?;
+
+                assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 100)?, 1);
+                let node_a = load_node(txn, db, ek_a)?.unwrap();
+                let node_b = load_node(txn, db, ek_b)?.unwrap();
+                assert_eq!(node_a.x, 0.5);
+                assert_eq!(node_a.r, 0.0);
+                assert_eq!(node_b.x, 0.0);
+                assert_eq!(node_b.r, 0.25);
+                assert!(txn.get(db, &dirty_key(ek_b))?.is_none());
+
+                // 3. Bounded `max_pushes = 1` refill across a stale dirty key (`ek_a`) into a live
+                // dirty key (`ek_c` with r = 0.5) ensures `next_dirty_ek` advances cleanly.
+                txn.put(db, &dirty_key(ek_a), &[])?;
+                save_node(txn, db, ek_c, Some(0.0), RankNode { x: 0.0, r: 0.5, out_weight: 0.0 }, 0.25)?;
+                assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 1)?, 1);
+                assert_eq!(load_node(txn, db, ek_c)?.unwrap().x, 0.5);
+                assert!(txn.get(db, &dirty_key(ek_a))?.is_none());
+                Ok(())
+            })
+            .unwrap();
+
+        // `drain_rank_chunk_with_receipt` with `max_pushes == 0` must return `(0, None)` without
+        // committing an empty maintenance txn or bumping `maint_seq`, even when `TAG_DIRTY` is non-empty.
+        engine
+            .run_maintenance_write(|txn, _, dbs| {
+                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                rebuild_in_txn(txn, dbs, db, def.type_id, rel_ids, *weighted, false)
+            })
+            .unwrap();
+        let (ro, _) = engine.begin_read_pinned().unwrap();
+        let maint_before = elmdb_engine::read_maint_seq(&ro, &engine.dbs()).unwrap();
+        drop(ro);
+        assert_eq!(drain_rank_chunk_with_receipt(&engine, def.id, 0).unwrap(), (0, None));
+        let (ro, _) = engine.begin_read_pinned().unwrap();
+        assert_eq!(elmdb_engine::read_maint_seq(&ro, &engine.dbs()).unwrap(), maint_before);
+    }
 }

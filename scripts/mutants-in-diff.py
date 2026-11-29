@@ -61,7 +61,7 @@ LAYERED_TEST_PACKAGES = {
     "elmdb-lmdb": ("elmdb",),
     "elmdb-wire": ("elmdb",),
     "elmdb-engine": ("elmdb",),
-    "elmdb-projections": ("elmdb-query", "elmdb"),
+    "elmdb-projections": ("elmdb-vec", "elmdb-query", "elmdb"),
     "elmdb-vec": ("elmdb",),
     "elmdb-query": ("elmdb",),
     "elmdb-invalidation": ("elmdb",),
@@ -76,11 +76,34 @@ IN_USE_SECS = 60 * 60
 # What a build's log says when a file of the tree it was built in is missing or doesn't read
 DAMAGED = re.compile(r"could not parse .* \(manifest\)|failed to (read|load) |No such file or directory")
 
-# What each runner's platform answers for the cfg predicates that name one; anything else (test, a feature, loom) is
-# unknown, and code behind an unknown predicate is never taken for another platform's
+# What each runner's platform answers for the cfg predicates that name one; anything else (test, a feature) is
+# unknown, and code behind an unknown predicate is never taken for another platform's. Plain mutation builds never
+# pass `--cfg loom` or `--cfg shuttle`, so those cfgs are False on both platforms (cancelling out in --windows-only).
 PLATFORMS = {
-    "linux": {"unix": True, "windows": False, "target_os": "linux", "target_family": "unix"},
-    "windows": {"unix": False, "windows": True, "target_os": "windows", "target_family": "windows"},
+    "linux": {
+        "unix": True,
+        "windows": False,
+        "target_os": "linux",
+        "target_family": "unix",
+        "loom": False,
+        "shuttle": False,
+    },
+    "windows": {
+        "unix": False,
+        "windows": True,
+        "target_os": "windows",
+        "target_family": "windows",
+        "loom": False,
+        "shuttle": False,
+    },
+    "shuttle-linux": {
+        "unix": True,
+        "windows": False,
+        "target_os": "linux",
+        "target_family": "unix",
+        "loom": False,
+        "shuttle": True,
+    },
 }
 
 
@@ -441,7 +464,12 @@ def compiled_out_text(text, platform):
             if end is not None:
                 break
         last_line = end_line + (end if end is not None else len(rest) - 1)
-        out.update(range(start_line + 1, last_line + 2))
+        # When `#[cfg(...)]` stands alone on its line, start excluding at `end_line + 2` (the first line of
+        # the annotated item) so a compiled function whose first statement begins with a compiled-out
+        # `#[cfg(...)]` does not have its whole-function-body mutant (anchored on the attribute line) dropped.
+        first_line = (start_line + 1) if after_text.strip() else (end_line + 2)
+        if first_line <= last_line + 1:
+            out.update(range(first_line, last_line + 2))
     return out
 
 
@@ -880,8 +908,14 @@ def main(argv=None):
         files = crate_files[name]
         if not files:
             continue
-        # A crate's diagnostics are compiled only with its feature, so a mutant of them builds and is tested with it
-        with_features = ["--features", "diagnostics"] if "diagnostics" in features else []
+        # A crate's optional diagnostics/failpoints code is compiled only with its feature enabled, so
+        # mutants of those crates build and test with the feature(s) turned on.
+        feat_args = []
+        if "diagnostics" in features:
+            feat_args.append(f"{name}/diagnostics")
+        if "failpoints" in features:
+            feat_args.append("failpoints")
+        with_features = ["--features", ",".join(feat_args)] if feat_args else []
         results = out / name / "mutants.out"
         # Every mutant a run of this diff caught, the last run's among them, which a run that was stopped never added
         kept = out / name / "caught.txt"

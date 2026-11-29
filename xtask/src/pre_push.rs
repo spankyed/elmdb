@@ -2,7 +2,8 @@
 //! the first that fails. What a push would have CI find is found here instead, the change's mutants included, which
 //! nothing else runs before a push.
 //!
-//! What it can't run is CI's alone: the other platforms' builds and suites.
+//! What it can't run is CI's alone: the other platforms' builds and suites, and the Valgrind readings (instruction
+//! counts, which only report, and the diagnostics overhead, which runs on Linux pull requests).
 
 use std::path::Path;
 use std::process::Command;
@@ -18,14 +19,21 @@ const PYTHON: &str = "python";
 #[cfg(not(windows))]
 const PYTHON: &str = "python3";
 
-/// One check: what it is called, and the command it runs from the workspace root.
+/// Where the readings a step writes for a later one go
+const READINGS: &str = "target/pre-push";
+
+/// One check: what it is called, the command it runs from the workspace root with what it adds to the environment,
+/// where its standard output goes when a later step reads it, and what that output must hold for the check to count
 struct Step {
     name: &'static str,
     command: &'static [&'static str],
+    env: &'static [(&'static str, &'static str)],
+    stdout_to: Option<&'static str>,
+    expect: Option<&'static str>,
 }
 
 const fn step(name: &'static str, command: &'static [&'static str]) -> Step {
-    Step { name, command }
+    Step { name, command, env: &[], stdout_to: None, expect: None }
 }
 
 /// As CI runs them (`.github/workflows/ci.yml`): the checks job, then the repository's
@@ -33,13 +41,115 @@ const FIRST: &[Step] = &[
     step("locked dependencies", &["cargo", "fetch", "--locked"]),
     step("format", &["cargo", "fmt", "--all", "--check"]),
     step("clippy", &["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]),
+    step(
+        "clippy (diagnostics)",
+        &[
+            "cargo",
+            "clippy",
+            "-p",
+            "elmdb",
+            "-p",
+            "elmdb-node",
+            "--all-targets",
+            "--features",
+            "elmdb/diagnostics,elmdb-node/diagnostics",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    ),
+    step(
+        "clippy (failpoints)",
+        &["cargo", "clippy", "--workspace", "--all-targets", "--features", "elmdb/failpoints", "--", "-D", "warnings"],
+    ),
     step("mutants-in-diff's own tests", &[PYTHON, "-B", "scripts/test-mutants-in-diff.py"]),
+    step("callgrind script tests", &[PYTHON, "-B", "scripts/test-callgrind.py"]),
+    step("read-profile script tests", &[PYTHON, "-B", "scripts/test-read-profile.py"]),
 ];
 
-/// After the repository checks: workspace test suites and doc tests
+/// After the repository checks: workspace test suites, diagnostics/failpoints, heap/bench smoke, doc tests, and concurrency models
 const THEN: &[Step] = &[
     step("tests", &["cargo", "nextest", "run", "--workspace"]),
+    step("tests (diagnostics)", &["cargo", "nextest", "run", "-p", "elmdb", "--features", "diagnostics"]),
+    step(
+        "tests (failpoints)",
+        &[
+            "cargo",
+            "nextest",
+            "run",
+            "-p",
+            "elmdb-storage",
+            "-p",
+            "elmdb",
+            "--features",
+            "elmdb/failpoints",
+            "-E",
+            "binary(failpoints) | test(failpoints::)",
+        ],
+    ),
+    step(
+        "heap bounds (dhat)",
+        &[
+            "cargo",
+            "test",
+            "-p",
+            "elmdb",
+            "--release",
+            "--test",
+            "maintenance_heap",
+            "--",
+            "--ignored",
+            "--exact",
+            "maintenance_heap_bounds",
+        ],
+    ),
+    step(
+        "benchmark smoke",
+        &["cargo", "bench", "-p", "elmdb", "--bench", "maintenance", "--bench", "reads", "--", "--test"],
+    ),
     step("doc tests", &["cargo", "test", "--workspace", "--doc"]),
+    Step {
+        name: "concurrency models (Loom: locks)",
+        command: &["cargo", "test", "-p", "elmdb-storage", "--release", "--lib", "locks::model"],
+        env: &[("RUSTFLAGS", "--cfg loom"), ("LOOM_MAX_PREEMPTIONS", "3"), ("CARGO_TARGET_DIR", "target/loom")],
+        stdout_to: None,
+        expect: None,
+    },
+    Step {
+        name: "concurrency models (Loom: lifecycle)",
+        command: &["cargo", "test", "-p", "elmdb", "--release", "--lib", "lifecycle::model"],
+        env: &[("RUSTFLAGS", "--cfg loom"), ("LOOM_MAX_PREEMPTIONS", "3"), ("CARGO_TARGET_DIR", "target/loom")],
+        stdout_to: None,
+        expect: None,
+    },
+    Step {
+        name: "concurrency models (Shuttle: locks)",
+        command: &["cargo", "test", "-p", "elmdb-storage", "--release", "--lib", "locks::model"],
+        env: &[("RUSTFLAGS", "--cfg shuttle"), ("CARGO_TARGET_DIR", "target/shuttle")],
+        stdout_to: None,
+        expect: None,
+    },
+    Step {
+        name: "concurrency models (Shuttle: durability)",
+        command: &["cargo", "test", "-p", "elmdb-sim", "--release", "--lib", "durability_model"],
+        env: &[("RUSTFLAGS", "--cfg shuttle"), ("CARGO_TARGET_DIR", "target/shuttle")],
+        stdout_to: None,
+        expect: None,
+    },
+    Step {
+        name: "concurrency models (Shuttle: lifecycle)",
+        command: &["cargo", "test", "-p", "elmdb", "--release", "--lib", "lifecycle::model"],
+        env: &[("RUSTFLAGS", "--cfg shuttle"), ("CARGO_TARGET_DIR", "target/shuttle")],
+        stdout_to: None,
+        expect: None,
+    },
+    Step {
+        name: "concurrency models (Shuttle: invalidation)",
+        command: &["cargo", "test", "-p", "elmdb-invalidation", "--release", "--lib", "model"],
+        env: &[("RUSTFLAGS", "--cfg shuttle"), ("CARGO_TARGET_DIR", "target/shuttle")],
+        stdout_to: None,
+        expect: None,
+    },
 ];
 
 /// The binding and EARS checks as CI runs them (on Windows, build the cdylib directly to avoid
@@ -54,6 +164,31 @@ const NPM_STEPS: &[Step] = &[
         "generated loader committed",
         &["git", "diff", "--exit-code", "--", "crates/elmdb-node/index.js", "crates/elmdb-node/index.d.ts"],
     ),
+    Step {
+        name: "read allocations (Rust dhat)",
+        command: &["cargo", "run", "-p", "elmdb", "--example", "read-allocations", "--", "--json"],
+        env: &[],
+        stdout_to: Some("read-allocations.json"),
+        expect: Some("\"workloads\""),
+    },
+    Step {
+        name: "read codecs (Node)",
+        command: &["node", "crates/elmdb-node/bench/reads.mjs", "--json", "--runs", "2"],
+        env: &[],
+        stdout_to: Some("read-codecs.json"),
+        expect: Some("\"workloads\""),
+    },
+    step(
+        "read profile cross-check (Rust vs Node SHA-256)",
+        &[
+            PYTHON,
+            "scripts/check-read-profile.py",
+            "--allocations",
+            "target/pre-push/read-allocations.json",
+            "--codecs",
+            "target/pre-push/read-codecs.json",
+        ],
+    ),
 ];
 
 #[cfg(windows)]
@@ -65,11 +200,13 @@ const NPM_STEPS: &[Step] = &[
     step("EARS' API reports", &[NPM, "run", "api:check", "-w", "@elmdb/ears"]),
 ];
 
-/// Linux's own: the process claim as a user with no account, home or /proc, and its fallbacks' assertions
+/// Linux's own: process claim, read-only mount, and negative controls
 #[cfg(target_os = "linux")]
 const LINUX: &[Step] = &[
     step("process claim without an account", &[PYTHON, "scripts/check-process-claim-linux.py"]),
     step("process publication mutations", &[PYTHON, "scripts/check-process-publication-mutations.py"]),
+    step("read-only mount verification", &[PYTHON, "scripts/check-read-only-mount.py"]),
+    step("negative controls", &[PYTHON, "scripts/check-negative-controls.py"]),
 ];
 #[cfg(not(target_os = "linux"))]
 const LINUX: &[Step] = &[];
@@ -93,11 +230,33 @@ fn run(root: &Path, step: &Step, extra: &[String]) -> Result<(), String> {
     let started = Instant::now();
     println!("pre-push: {}", step.name);
     let mut command = Command::new(program);
-    command.args(args.iter().copied()).args(extra).current_dir(root);
+    command.args(args.iter().copied()).args(extra).envs(step.env.iter().copied()).current_dir(root);
     let failed = |detail: String| format!("pre-push: {} failed ({detail}): the push would fail CI", step.name);
-    let status = command.status().map_err(|e| format!("pre-push: {} didn't start: {e}", step.name))?;
-    if !status.success() {
-        return Err(failed(status.to_string()));
+    if step.stdout_to.is_some() || step.expect.is_some() {
+        let output = command
+            .stderr(std::process::Stdio::inherit())
+            .output()
+            .map_err(|e| format!("pre-push: {} didn't start: {e}", step.name))?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        if let Some(file) = step.stdout_to {
+            std::fs::write(root.join(READINGS).join(file), &output.stdout)
+                .map_err(|e| format!("pre-push: {} wrote nothing: {e}", step.name))?;
+        } else {
+            print!("{text}");
+        }
+        if !output.status.success() {
+            return Err(failed(output.status.to_string()));
+        }
+        if let Some(expected) = step.expect
+            && !text.contains(expected)
+        {
+            return Err(failed(format!("its output doesn't say {expected:?}")));
+        }
+    } else {
+        let status = command.status().map_err(|e| format!("pre-push: {} didn't start: {e}", step.name))?;
+        if !status.success() {
+            return Err(failed(status.to_string()));
+        }
     }
     println!("pre-push: {} passed in {:.0?}", step.name, started.elapsed());
     Ok(())
@@ -139,6 +298,7 @@ pub fn pre_push(root: &Path, args: &[String], checks: &[Check<'_>]) -> Result<()
     // first build has made it
     let free = crate::build_dir::free_bytes(&target).or_else(|| crate::build_dir::free_bytes(root));
     crate::build_dir::refuse_below(&target, free, crate::build_dir::FLOOR).map_err(|e| format!("pre-push: {e}"))?;
+    std::fs::create_dir_all(root.join(READINGS)).map_err(|e| format!("{READINGS}: {e}"))?;
     for step in FIRST {
         run(root, step, &[])?;
     }

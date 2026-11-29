@@ -67,6 +67,7 @@ fn main() -> ExitCode {
         Some("check-one-lmdb") => check_one_lmdb(&workspace_root()),
         Some("check-exact") => check_exact(&workspace_root()),
         Some("check-diagnostics-off") => check_diagnostics_off(&workspace_root()),
+        Some("check-failpoints-off") => check_failpoints_off(&workspace_root()),
         Some("check-leiden-serial") => check_leiden_serial(&workspace_root()),
         Some("sweep") => build_dir::sweep(&workspace_root()),
         Some("scratch-target") => scratch_target(&workspace_root()),
@@ -86,6 +87,7 @@ fn main() -> ExitCode {
                     ("one LMDB", &|| check_one_lmdb(&root)),
                     ("exact crates", &|| check_exact(&root)),
                     ("diagnostics off by default", &|| check_diagnostics_off(&root)),
+                    ("failpoints off by default", &|| check_failpoints_off(&root)),
                     ("serial Leiden", &|| check_leiden_serial(&root)),
                     ("elmdb-storage::locks", &|| check_sync(&root)),
                     ("one place commits", &|| check_commits(&root)),
@@ -96,7 +98,7 @@ fn main() -> ExitCode {
             )
         }
         _ => Err(
-            "usage: cargo xtask <generate | check-generated | notices | check-notices | check-versions | check-workspace-deps | check-one-lmdb | check-exact | check-diagnostics-off | check-leiden-serial | check-sync | check-commits | mutant-exclusions | check-mutant-exclusions | compare | sweep | scratch-target | pre-push>"
+            "usage: cargo xtask <generate | check-generated | notices | check-notices | check-versions | check-workspace-deps | check-one-lmdb | check-exact | check-diagnostics-off | check-failpoints-off | check-leiden-serial | check-sync | check-commits | mutant-exclusions | check-mutant-exclusions | compare | sweep | scratch-target | pre-push>"
                 .to_owned(),
         ),
     };
@@ -117,6 +119,7 @@ const SYNC_CHECKED_CRATES: &[&str] = &[
     "elmdb-lmdb",
     "elmdb-projections",
     "elmdb-query",
+    "elmdb-sim",
     "elmdb-storage",
     "elmdb-vec",
     "elmdb-wire",
@@ -126,20 +129,16 @@ const SYNC_CHECKED_CRATES: &[&str] = &[
 /// `elmdb-storage::locks`, each with why. A listed file that no longer locks is flagged as stale.
 const UNMODELLED: &[(&str, &str)] = &[
     (
-        "elmdb/src/db.rs",
-        "handle lifecycle RwLock/Condvar dropping LmdbStore deterministically on close/atexit + ACTIVE_TXNS TLS",
-    ),
-    (
         "elmdb/src/diagnostics.rs",
         "optional tracing span collector installed by host program, outside engine concurrency",
     ),
     (
-        "elmdb-invalidation/src/lib.rs",
-        "LiveQueryHub Mutex protecting in-memory InvalidationIndex and sans-I/O WatchScheduler",
-    ),
-    (
         "elmdb-lmdb/src/env.rs",
         "process-wide OPEN_ENVS Mutex preventing same-process duplicate LMDB opens (POSIX fcntl lock hazard)",
+    ),
+    (
+        "elmdb-storage/src/failpoints.rs",
+        "test-only failpoint harness registry (compiled out in default builds; must stay std so OnceLock stays valid across Loom/Shuttle runs)",
     ),
 ];
 
@@ -1021,16 +1020,22 @@ fn locks_outside_sync(source: &str) -> bool {
             "std::sync::Mutex" | "std::sync::Condvar" | "std::sync::RwLock" | "std::sync::Barrier" | "std::sync::*"
         )
     });
+    let std_sync_mod_use = uses.iter().any(|p| p == "std::sync")
+        && regex::Regex::new(r"\bsync\s*::\s*(?:Mutex|Condvar|RwLock|Barrier)\b").expect("valid regex").is_match(&code);
     let parking_lot_use = uses.iter().any(|p| p == "parking_lot" || p.starts_with("parking_lot::"));
     let thread_local_use = uses.iter().any(|p| p == "std::thread_local");
-    if std_lock_use || parking_lot_use || thread_local_use {
+    if std_lock_use || std_sync_mod_use || parking_lot_use || thread_local_use {
         return true;
     }
     let std_lock_direct = regex::Regex::new(r"\bstd\s*::\s*sync\s*::\s*(?:Mutex|Condvar|RwLock|Barrier)\b")
         .expect("valid regex")
         .is_match(&code);
     let parking_lot_direct = regex::Regex::new(r"\bparking_lot\s*::").expect("valid regex").is_match(&code);
-    let thread_local_direct = regex::Regex::new(r"\bthread_local\s*!").expect("valid regex").is_match(&code);
+    let thread_local_re = regex::Regex::new(r"\bthread_local\s*!").expect("valid regex");
+    let sync_prefix_re =
+        regex::Regex::new(r"(?:\belmdb_storage\s*::\s*locks\s*::\s*sync|\bcrate\s*::\s*locks\s*::\s*sync)\s*::\s*$")
+            .expect("valid regex");
+    let thread_local_direct = thread_local_re.find_iter(&code).any(|m| !sync_prefix_re.is_match(&code[..m.start()]));
     std_lock_direct || parking_lot_direct || thread_local_direct
 }
 
@@ -1581,13 +1586,13 @@ fn parse_release_smoke_matrix(release_yml: &str) -> std::collections::BTreeSet<S
 }
 
 /// Every LMDB `-sys` crate in the build, by name and version. Two copies of LMDB linked into one binary share no locks,
-/// and nothing at link time refuses them (heed's `lmdb-master-sys` declares no `links` key), so this does.
+/// and nothing at link time refuses them (`lmdb-master-sys` declares no `links` key), so this does.
 fn check_one_lmdb(root: &Path) -> Result<(), String> {
     let tree = dependency_tree(root)?;
     let found = lmdb_sys_crates(&tree);
     match found.len() {
         1 => Ok(()),
-        0 => Err("No LMDB -sys crate in the dependency tree; heed's lmdb-master-sys was expected".to_owned()),
+        0 => Err("No LMDB -sys crate in the dependency tree; lmdb-master-sys was expected".to_owned()),
         _ => Err(format!(
             "The dependency tree holds {} LMDB -sys crates, and a binary may link only one LMDB:\n  {}",
             found.len(),
@@ -1682,6 +1687,64 @@ fn check_diagnostics_off(root: &Path) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// Failpoints are off by default (`crates/elmdb-storage/src/failpoints.rs`): neither default workspace builds nor
+/// `elmdb-node` (npm/release) builds may enable `failpoints` via feature unification.
+fn check_failpoints_off(root: &Path) -> Result<(), String> {
+    for scope in [&["--workspace"][..], &["-p", "elmdb-node"][..]] {
+        let output = Command::new(env!("CARGO"))
+            .arg("tree")
+            .args(scope)
+            .args([
+                "--target",
+                "all",
+                "--no-dedupe",
+                "--edges",
+                "normal,build",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}|{f}",
+            ])
+            .current_dir(root)
+            .output()
+            .map_err(|e| format!("cargo tree didn't run: {e}"))?;
+        if !output.status.success() {
+            return Err(format!("cargo tree failed:\n{}", String::from_utf8_lossy(&output.stderr)));
+        }
+        let tree = String::from_utf8_lossy(&output.stdout);
+        verify_no_failpoints_in_tree(&tree)?;
+    }
+    Ok(())
+}
+
+fn verify_no_failpoints_in_tree(tree: &str) -> Result<(), String> {
+    let mut saw_storage = false;
+    let mut violations = Vec::new();
+    for line in tree.lines() {
+        let Some((pkg_part, feats_part)) = line.split_once('|') else { continue };
+        let Some(pkg) = pkg_part.split_whitespace().next() else { continue };
+        if pkg == "elmdb-storage" {
+            saw_storage = true;
+        }
+        let cleaned_feats = feats_part.trim().strip_suffix(" (*)").unwrap_or(feats_part.trim());
+        if matches!(pkg, "elmdb-storage" | "elmdb-sim" | "elmdb-lmdb" | "elmdb")
+            && cleaned_feats.split(',').map(str::trim).any(|f| f == "failpoints")
+        {
+            violations.push(format!("{pkg} ({cleaned_feats})"));
+        }
+    }
+    if !saw_storage {
+        return Err(format!("cargo tree listed no elmdb-storage, so check-failpoints-off checked nothing:\n{tree}"));
+    }
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "default build enabled `failpoints` via feature unification: {violations:?}; failpoints must remain opt-in"
+        ))
+    }
 }
 
 fn check_leiden_serial(root: &Path) -> Result<(), String> {
@@ -1946,13 +2009,19 @@ fn a() {
         std::fs::write(src.join("engine/nested.rs"), "use std::{\n    sync::{\n        RwLock,\n    },\n};\n").unwrap();
         std::fs::write(src.join("engine/parked.rs"), "fn f(_: parking_lot::Mutex<()>) {}\n").unwrap();
         std::fs::write(src.join("engine/local.rs"), "thread_local! { static X: u8 = 0; }\n").unwrap();
-        std::fs::write(src.join("engine/modelled.rs"), "use elmdb_storage::{MapGate, MetaLock};\n").unwrap();
+        std::fs::write(
+            src.join("engine/modelled.rs"),
+            "use elmdb_storage::locks::sync::{Mutex, Condvar};\nelmdb_storage::locks::sync::thread_local! {}\n",
+        )
+        .unwrap();
         std::fs::write(
             src.join("engine/commented.rs"),
             "// std::sync::Mutex is not used here\n/* std::sync::Condvar */\nconst S: &str = \"std::sync::Mutex\";\nuse std::sync::Arc;\n",
         )
         .unwrap();
         std::fs::write(src.join("engine/tests/uses.rs"), "use std::sync::Mutex;\n").unwrap();
+        std::fs::write(src.join("engine/mod_use.rs"), "use std::sync;\nfn g() { let _ = sync::Mutex::new(()); }\n")
+            .unwrap();
         std::fs::write(src.join("sync/mod.rs"), "pub(crate) use std::sync::{Condvar, Mutex};\n").unwrap();
         let found: Vec<String> = unmodelled_files(src).unwrap().into_iter().collect();
         assert_eq!(
@@ -1960,6 +2029,7 @@ fn a() {
             [
                 "engine/local.rs",
                 "engine/locked.rs",
+                "engine/mod_use.rs",
                 "engine/multiline.rs",
                 "engine/nested.rs",
                 "engine/parked.rs",
@@ -2167,7 +2237,13 @@ jobs:
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("crates/elmdb/src")).unwrap();
         let refused = super::check_sync(dir.path()).unwrap_err();
-        assert!(refused.contains("no longer lock") && refused.contains("db.rs"), "{refused}");
+        assert!(
+            refused.contains("no longer lock")
+                && refused.contains("diagnostics.rs")
+                && refused.contains("env.rs")
+                && !refused.contains("db.rs"),
+            "{refused}"
+        );
     }
 
     #[test]
@@ -2194,5 +2270,13 @@ jobs:
     fn counts_two_versions_and_two_crates_apart() {
         let tree = "lmdb-master-sys v0.2.6\nlmdb-master-sys v0.2.5\nlmdb-master3-sys v0.2.6\nlmdb-rkv v0.14.0\n";
         assert_eq!(lmdb_sys_crates(tree).len(), 3);
+    }
+
+    #[test]
+    fn failpoints_off_check_rejects_unified_failpoints_feature_and_empty_tree() {
+        assert!(super::verify_no_failpoints_in_tree("elmdb v0.1.0|\nelmdb-storage v0.1.0|\n").is_ok());
+        assert!(super::verify_no_failpoints_in_tree("other v0.1.0|\n").is_err());
+        let err = super::verify_no_failpoints_in_tree("elmdb v0.1.0|\nelmdb-storage v0.1.0|failpoints\n").unwrap_err();
+        assert!(err.contains("elmdb-storage"), "{err}");
     }
 }

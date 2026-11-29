@@ -9,6 +9,10 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+failpoints = []
+
 [dependencies]
 getrandom.workspace = true
 parking_lot.workspace = true
@@ -17,3 +21,9 @@ thiserror.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[target.'cfg(loom)'.dependencies]
+loom.workspace = true
+
+[target.'cfg(shuttle)'.dependencies]
+shuttle.workspace = true

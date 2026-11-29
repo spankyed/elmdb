@@ -18,6 +18,10 @@ use crate::read_set::{CoalescedRange, EdgeAdjWatch, PointWatch, ReadSet, WatchId
 
 /// Capacity of the in-process `CommitRing` used to catch up lock-free MVCC readers after query completion.
 pub const COMMIT_RING_CAP: usize = 1024;
+/// Maximum total entity/edge/sub-DB deltas retained across all entries in `CommitRing`.
+/// Keeps an open `Database` strictly O(1) memory even during bulk imports while preserving the
+/// full `COMMIT_RING_CAP` window for single-entity commits and fail-safe dirtying on overflow.
+pub const COMMIT_RING_MAX_DELTAS: usize = 4096;
 
 // ---------------------------------------------------------------------------
 // Dense Owner BitSet for O(1) `touched_bitset` short-circuiting in `stab()`
@@ -251,6 +255,7 @@ enum CommitRingPayload {
 struct CommitRingEntry {
     seq: u64,
     maint_seq: u64,
+    delta_count: usize,
     payload: CommitRingPayload,
 }
 
@@ -296,6 +301,7 @@ pub struct InvalidationIndex {
     latest_maint_seq: u64,
     ring_dropped_seq_up_to: u64,
     ring_dropped_maint_up_to: u64,
+    ring_deltas: usize,
     ring: VecDeque<CommitRingEntry>,
 
     // Reusable scratch bitset for zero-alloc `stab` deduplication.
@@ -584,15 +590,13 @@ impl InvalidationIndex {
         self.latest_schema_epoch = self.latest_schema_epoch.max(schema_epoch);
         self.ring_dropped_seq_up_to = self.latest_seq;
         self.ring_dropped_maint_up_to = self.latest_maint_seq;
+        self.ring_deltas = 0;
         self.ring.clear();
     }
 
-    fn push_ring(&mut self, seq: u64, maint_seq: u64, payload: CommitRingPayload) {
-        self.latest_seq = self.latest_seq.max(seq);
-        self.latest_maint_seq = self.latest_maint_seq.max(maint_seq);
-        if self.ring.len() >= COMMIT_RING_CAP
-            && let Some(evicted) = self.ring.pop_front()
-        {
+    fn evict_oldest_ring_entry(&mut self) {
+        if let Some(evicted) = self.ring.pop_front() {
+            self.ring_deltas = self.ring_deltas.saturating_sub(evicted.delta_count);
             match evicted.payload {
                 CommitRingPayload::SubDbWrite { .. } => {
                     self.ring_dropped_maint_up_to = self.ring_dropped_maint_up_to.max(evicted.maint_seq);
@@ -602,7 +606,24 @@ impl InvalidationIndex {
                 }
             }
         }
-        self.ring.push_back(CommitRingEntry { seq, maint_seq, payload });
+    }
+
+    fn push_ring(&mut self, seq: u64, maint_seq: u64, delta_count: usize, payload: CommitRingPayload) {
+        debug_assert!(delta_count <= COMMIT_RING_MAX_DELTAS);
+        self.latest_seq = self.latest_seq.max(seq);
+        self.latest_maint_seq = self.latest_maint_seq.max(maint_seq);
+        while !self.ring.is_empty()
+            && (self.ring.len() >= COMMIT_RING_CAP
+                || self.ring_deltas.saturating_add(delta_count) > COMMIT_RING_MAX_DELTAS)
+        {
+            self.evict_oldest_ring_entry();
+        }
+        self.ring_deltas = self.ring_deltas.saturating_add(delta_count);
+        self.ring.push_back(CommitRingEntry { seq, maint_seq, delta_count, payload });
+    }
+
+    fn skip_oversized_ring_entry(&mut self, seq: u64, maint_seq: u64) {
+        self.record_full_invalidation(seq, maint_seq, self.latest_schema_epoch);
     }
 
     /// Processes an in-process committed `CommitDeltaSummary`, appends it to `CommitRing`,
@@ -637,7 +658,12 @@ impl InvalidationIndex {
             let missing_up_to = summary.seq.saturating_sub(1);
             self.record_full_invalidation(missing_up_to, prev_maint, summary.schema_epoch);
         }
-        self.push_ring(summary.seq, summary.maint_seq, CommitRingPayload::Local(summary.clone()));
+        let delta_count = summary.entity_deltas.len().saturating_add(summary.edge_deltas.len()).max(1);
+        if delta_count > COMMIT_RING_MAX_DELTAS {
+            self.skip_oversized_ring_entry(summary.seq, summary.maint_seq);
+        } else {
+            self.push_ring(summary.seq, summary.maint_seq, delta_count, CommitRingPayload::Local(summary.clone()));
+        }
 
         if seq_gap {
             return self.all_watch_ids();
@@ -853,7 +879,7 @@ impl InvalidationIndex {
             self.record_full_invalidation(seq, effective_maint, schema_epoch);
             return self.all_watch_ids();
         }
-        self.push_ring(seq, effective_maint, CommitRingPayload::SubDbWrite { slot, key: key.to_vec() });
+        self.push_ring(seq, effective_maint, 1, CommitRingPayload::SubDbWrite { slot, key: key.to_vec() });
 
         let mut out = Vec::new();
         if let Some(arena) = self.slot_arenas.get(&slot) {
@@ -957,7 +983,12 @@ impl InvalidationIndex {
             self.record_full_invalidation(cp.seq, maint_seq, cp.schema_epoch);
             return self.all_watch_ids();
         }
-        self.push_ring(cp.seq, maint_seq, CommitRingPayload::CrossProc(cp.clone()));
+        let delta_count = cp.touched_entities.as_ref().map_or(1, Vec::len).max(1);
+        if delta_count > COMMIT_RING_MAX_DELTAS {
+            self.skip_oversized_ring_entry(cp.seq, maint_seq);
+        } else {
+            self.push_ring(cp.seq, maint_seq, delta_count, CommitRingPayload::CrossProc(cp.clone()));
+        }
         if self.watches.is_empty() {
             return Vec::new();
         }
@@ -1300,4 +1331,211 @@ fn entry_matches_cross_proc(entry: &WatchEntry, schema: &CompiledSchema, cp: &Cr
         }
     }
     false
+}
+
+#[cfg(test)]
+mod ring_budget_tests {
+    use elmdb_engine::{EntityDelta, FieldMask, PackedEdge, RawSchema, RelKey, TypeMask};
+    use elmdb_query::QueryReadRecorder;
+    use elmdb_storage::SubDbPool;
+
+    use super::*;
+
+    fn empty_schema() -> CompiledSchema {
+        let mut pool = SubDbPool::default();
+        CompiledSchema::compile(&RawSchema::default(), None, &mut pool).unwrap().0
+    }
+
+    fn commit_with_deltas(seq: u64, schema_epoch: u64, entities: usize, edges: usize) -> CommitDeltaSummary {
+        let entity_deltas = (0..entities)
+            .map(|i| EntityDelta {
+                key: EntityKey((seq << 16) + i as u64 + 1),
+                type_id: TypeId(0),
+                before: None,
+                after: None,
+                changed_fields: FieldMask::default(),
+                liveness_changed: true,
+            })
+            .collect();
+        let edge_deltas = (0..edges)
+            .map(|i| EdgeDelta {
+                key: RelKey((seq << 16) + i as u64 + 1),
+                kind: RelKindId(0),
+                before: None,
+                after: Some(PackedEdge {
+                    key: RelKey((seq << 16) + i as u64 + 1),
+                    kind: RelKindId(0),
+                    src: EntityKey((seq << 16) + i as u64 + 1),
+                    dst: EntityKey((seq << 16) + i as u64 + 2),
+                    weight: 1.0,
+                    created_at_ms: 0,
+                    info: None,
+                }),
+            })
+            .collect();
+        CommitDeltaSummary {
+            seq,
+            maint_seq: 0,
+            schema_epoch,
+            touched_types: TypeMask::default(),
+            touched_rel_kinds: Vec::new(),
+            entity_deltas,
+            edge_deltas,
+        }
+    }
+
+    #[test]
+    fn commit_ring_evicts_oldest_entries_when_delta_budget_is_exceeded() {
+        let schema = empty_schema();
+        let epoch = schema.epoch;
+        let mut idx = InvalidationIndex::new(0, epoch);
+
+        // Two half-budget commits fill the exact COMMIT_RING_MAX_DELTAS budget without eviction.
+        let half = COMMIT_RING_MAX_DELTAS / 2;
+        idx.notify_commit(&schema, &commit_with_deltas(1, epoch, half - 28, 28));
+        idx.notify_commit(&schema, &commit_with_deltas(2, epoch, half - 28, 28));
+        assert_eq!(idx.stats().ring_len, 2);
+        assert_eq!(idx.ring_deltas, COMMIT_RING_MAX_DELTAS);
+        assert_eq!(idx.ring_dropped_seq_up_to, 0);
+
+        // A third 10-delta commit must evict commit 1 so ring_deltas <= COMMIT_RING_MAX_DELTAS.
+        idx.notify_commit(&schema, &commit_with_deltas(3, epoch, 10, 0));
+        assert_eq!(idx.stats().ring_len, 2);
+        assert_eq!(idx.ring_deltas, half + 10);
+        assert_eq!(idx.ring_dropped_seq_up_to, 1);
+
+        // A reader pinned at seq 0 (< ring_dropped_seq_up_to=1) must fail-safely catch up as dirty.
+        let mut rs = ReadSet::default();
+        rs.record_point_entity(EntityKey(9_999_999), &FieldMask::default());
+        let (dirty_old, _) = idx.register_after_read(WatchId(1), 0, epoch, &rs, &schema);
+        assert!(dirty_old, "reader older than evicted ring entry must fail-safely mark dirty");
+
+        // A reader pinned at seq 2 (still covered by commit 3 in ring, which didn't touch key 9_999_999) stays clean.
+        let (dirty_new, _) = idx.register_after_read(WatchId(2), 2, epoch, &rs, &schema);
+        assert!(!dirty_new, "reader covered by remaining ring entries must stay clean");
+
+        // Single commit at the exact COMMIT_RING_MAX_DELTAS boundary is retained (kills `>` -> `>=`).
+        idx.notify_commit(&schema, &commit_with_deltas(4, epoch, COMMIT_RING_MAX_DELTAS, 0));
+        assert_eq!(idx.stats().ring_len, 1);
+        assert_eq!(idx.ring_deltas, COMMIT_RING_MAX_DELTAS);
+        assert_eq!(idx.ring_dropped_seq_up_to, 3);
+    }
+
+    #[test]
+    fn commit_ring_enforces_entry_cap_and_subdb_eviction() {
+        let schema = empty_schema();
+        let epoch = schema.epoch;
+        let mut idx = InvalidationIndex::new(0, epoch);
+
+        // First entry is a SubDbWrite (maint_seq = 1), followed by COMMIT_RING_CAP - 1 single-delta commits.
+        idx.notify_subdb_write_at_maint(0, epoch, 1, 7, b"k1");
+        for seq in 1..(COMMIT_RING_CAP as u64) {
+            idx.notify_commit(&schema, &commit_with_deltas(seq, epoch, 1, 0));
+        }
+        assert_eq!(idx.stats().ring_len, COMMIT_RING_CAP);
+        assert_eq!(idx.ring_dropped_maint_up_to, 0);
+        assert_eq!(idx.ring_dropped_seq_up_to, 0);
+
+        // One more commit hits COMMIT_RING_CAP and evicts the oldest entry (SubDbWrite at maint_seq=1).
+        idx.notify_commit(&schema, &commit_with_deltas(COMMIT_RING_CAP as u64, epoch, 1, 0));
+        assert_eq!(idx.stats().ring_len, COMMIT_RING_CAP);
+        assert_eq!(idx.ring_dropped_maint_up_to, 1);
+        assert_eq!(idx.ring_dropped_seq_up_to, 0);
+
+        // Next commit evicts commit seq=1, advancing ring_dropped_seq_up_to to 1 without moving maint barrier.
+        idx.notify_commit(&schema, &commit_with_deltas(COMMIT_RING_CAP as u64 + 1, epoch, 1, 0));
+        assert_eq!(idx.stats().ring_len, COMMIT_RING_CAP);
+        assert_eq!(idx.ring_dropped_maint_up_to, 1);
+        assert_eq!(idx.ring_dropped_seq_up_to, 1);
+    }
+
+    #[test]
+    fn oversized_commit_skips_ring_retention_and_advances_barrier_without_false_invalidation() {
+        let schema = empty_schema();
+        let epoch = schema.epoch;
+        let mut idx = InvalidationIndex::new(0, epoch);
+
+        // Register a point watch on an unrelated key before the oversized commit.
+        let mut rs = ReadSet::default();
+        rs.record_point_entity(EntityKey(42_000_000), &FieldMask::default());
+        assert!(!idx.register_after_read(WatchId(1), 0, epoch, &rs, &schema).0);
+
+        // Seed one small commit first so the ring is non-empty.
+        idx.notify_commit(&schema, &commit_with_deltas(1, epoch, 5, 0));
+        assert_eq!(idx.stats().ring_len, 1);
+
+        // Oversized commit (> COMMIT_RING_MAX_DELTAS) must clear ring without false-invalidating WatchId(1).
+        let invalidated = idx.notify_commit(&schema, &commit_with_deltas(2, epoch, COMMIT_RING_MAX_DELTAS + 1, 0));
+        assert!(invalidated.is_empty(), "active unrelated watch must not be falsely invalidated");
+        assert_eq!(idx.stats().ring_len, 0);
+        assert_eq!(idx.ring_deltas, 0);
+        assert_eq!(idx.ring_dropped_seq_up_to, 2);
+
+        // An in-flight reader pinned at seq 1 (< 2) must fail-safely mark dirty.
+        let (dirty, _) = idx.register_after_read(WatchId(2), 1, epoch, &rs, &schema);
+        assert!(dirty, "in-flight reader before oversized commit must fail-safely mark dirty");
+    }
+
+    #[test]
+    fn cross_proc_summary_accounts_for_touched_entities_and_oversized_barrier() {
+        let schema = empty_schema();
+        let epoch = schema.epoch;
+        let mut idx = InvalidationIndex::new(0, epoch);
+        let cp = CrossProcCommitSummary {
+            seq: 1,
+            schema_epoch: epoch,
+            touched_types: vec![],
+            touched_rel_kinds: vec![],
+            touched_entities: Some(vec![EntityKey(1), EntityKey(2), EntityKey(3)]),
+        };
+        idx.apply_cross_proc_summary(&schema, &cp);
+        assert_eq!(idx.ring_deltas, 3);
+        assert_eq!(idx.stats().ring_len, 1);
+
+        let cp_empty = CrossProcCommitSummary {
+            seq: 2,
+            schema_epoch: epoch,
+            touched_types: vec![],
+            touched_rel_kinds: vec![],
+            touched_entities: Some(vec![]),
+        };
+        idx.apply_cross_proc_summary(&schema, &cp_empty);
+        assert_eq!(idx.ring_deltas, 4);
+
+        let cp_none = CrossProcCommitSummary {
+            seq: 3,
+            schema_epoch: epoch,
+            touched_types: vec![],
+            touched_rel_kinds: vec![],
+            touched_entities: None,
+        };
+        idx.apply_cross_proc_summary(&schema, &cp_none);
+        assert_eq!(idx.ring_deltas, 5);
+
+        // Exact boundary cross-proc summary is retained (kills `>` -> `>=`).
+        let cp_exact = CrossProcCommitSummary {
+            seq: 4,
+            schema_epoch: epoch,
+            touched_types: vec![],
+            touched_rel_kinds: vec![],
+            touched_entities: Some((0..COMMIT_RING_MAX_DELTAS as u64).map(EntityKey).collect()),
+        };
+        idx.apply_cross_proc_summary(&schema, &cp_exact);
+        assert_eq!(idx.stats().ring_len, 1);
+        assert_eq!(idx.ring_deltas, COMMIT_RING_MAX_DELTAS);
+        assert_eq!(idx.ring_dropped_seq_up_to, 3);
+
+        // Oversized cross-proc summary skips ring retention and advances fail-safe barrier.
+        let cp_over = CrossProcCommitSummary {
+            seq: 5,
+            schema_epoch: epoch,
+            touched_types: vec![],
+            touched_rel_kinds: vec![],
+            touched_entities: Some((0..=(COMMIT_RING_MAX_DELTAS as u64)).map(EntityKey).collect()),
+        };
+        idx.apply_cross_proc_summary(&schema, &cp_over);
+        assert_eq!(idx.stats().ring_len, 0);
+        assert_eq!(idx.ring_deltas, 0);
+        assert_eq!(idx.ring_dropped_seq_up_to, 5);
+    }
 }

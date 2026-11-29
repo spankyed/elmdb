@@ -2,13 +2,14 @@
 //! `elmdb-lmdb` + `elmdb-engine` + `elmdb-projections` + `elmdb-vec` + `elmdb-query` + `elmdb-invalidation`.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs;
-use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use std::time::Duration;
+
+use rustc_hash::FxHashMap;
 
 use elmdb_engine::{
     BatchOutcome, BeforeCommitHook, CompiledSchema, Engine, EntityKey, HookRoundSnapshot, IndexId, IndexKind,
@@ -20,10 +21,12 @@ use elmdb_invalidation::{LiveQueryHub, NextDue, TickResult, WatchId, WatchPolicy
 use elmdb_lmdb::{LmdbConfig, LmdbStore};
 use elmdb_projections::{BuildPolicy, ProjectionRegistry, rank};
 use elmdb_query::{EdgeDir, ExecBudgets, LogicalPlan, QueryEngine, QueryOutput};
+use elmdb_storage::locks::sync::{AtomicU64, Mutex, Ordering};
 use elmdb_storage::{DurabilityMode, KvCursor, KvRead, OsVfs, SystemClock};
 use elmdb_vec::{DEFAULT_DRAIN_BATCH, VectorProjection, drain_pending_batch_with_receipt, read_entity_embeddings};
 use elmdb_wire::{CanonicalValue, ElmdbError, EntityTarget, ErrorCode, Result, WireOp, decode_batch};
 
+use crate::lifecycle::{DbLifecycle, LifecycleGuard};
 use crate::protocol::{
     BatchResult, CheckReport, DatabaseStats, IndexStatus, OpenReport, QueryAnswer, QuerySpec, RelationRow, Row, Schema,
     SchemaChange, compile_query_spec, materialize_query_answer,
@@ -33,8 +36,8 @@ type EngineHandle = Engine<LmdbStore, OsVfs, SystemClock>;
 
 const BACKUP_MARKER: &str = ".elmdb-backup";
 
-static NEXT_STAGING_NONCE: AtomicU64 = AtomicU64::new(1);
-static NEXT_DB_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_STAGING_NONCE: StdAtomicU64 = StdAtomicU64::new(1);
+static NEXT_DB_ID: StdAtomicU64 = StdAtomicU64::new(1);
 /// High bit tag distinguishing host `beforeCommit` hook IDs from engine Rust hook IDs.
 /// Kept at bit 48 so every hook ID stays exact within IEEE-754 JS safe integers (`< 2^53`).
 const HOST_HOOK_ID_FLAG: u64 = 1u64 << 48;
@@ -115,8 +118,16 @@ impl ActiveTxnSlot {
     }
 }
 
-thread_local! {
-    static ACTIVE_TXNS: RefCell<HashMap<u64, ActiveTxnSlot>> = RefCell::new(HashMap::new());
+elmdb_storage::locks::sync::thread_local! {
+    static ACTIVE_TXNS: RefCell<FxHashMap<u64, ActiveTxnSlot>> = RefCell::new(FxHashMap::default());
+}
+
+#[inline]
+fn try_with_active_txns<R>(f: impl FnOnce(&RefCell<FxHashMap<u64, ActiveTxnSlot>>) -> R) -> Option<R> {
+    #[cfg(not(any(loom, shuttle)))]
+    return ACTIVE_TXNS.try_with(f).ok();
+    #[cfg(any(loom, shuttle))]
+    Some(ACTIVE_TXNS.with(f))
 }
 
 /// Options for opening a `Database`.
@@ -156,20 +167,21 @@ pub enum BackupInto {
     Backups,
 }
 
-#[derive(Default)]
-struct CloseSync {
-    done: bool,
-    outcome: Option<(ErrorCode, String)>,
+/// Primary entity or relation record yielded sequentially by [`Database::visit_primary`].
+#[derive(Debug, Clone)]
+pub enum PrimaryRecord {
+    Entity(StoredRow),
+    Relation(StoredEdge),
 }
 
 /// Unified embedded elmdb v2 database handle (thread-safe, MVCC lock-free reads, serialized writes).
 ///
-/// Holding `engine` inside `RwLock<Option<Arc<EngineHandle>>>` with a `SeqCst` Dekker handshake +
-/// `Condvar` drain guarantees `close()` / `close_at_exit()` drops `LmdbStore` (`mdb_env_close`)
-/// deterministically once active operations drain, releasing macOS LMDB named POSIX semaphores.
+/// Holding `engine` inside `DbLifecycle<EngineHandle>` with a `SeqCst` handshake + `Condvar` drain
+/// guarantees `close()` / `close_at_exit()` drops `LmdbStore` (`mdb_env_close`) deterministically
+/// once active operations drain, releasing macOS LMDB named POSIX semaphores.
 pub struct Database {
     id: u64,
-    engine: RwLock<Option<Arc<EngineHandle>>>,
+    lifecycle: DbLifecycle<EngineHandle>,
     registry: Arc<ProjectionRegistry<LmdbStore, OsVfs>>,
     query_engine: QueryEngine,
     hub: LiveQueryHub,
@@ -179,46 +191,9 @@ pub struct Database {
     dir: PathBuf,
     read_only: bool,
     open_report: OpenReport,
-    closed: AtomicBool,
-    active_ops: AtomicUsize,
-    drain_mu: Mutex<()>,
-    drain_cv: Condvar,
-    close_mu: Mutex<CloseSync>,
-    close_cv: Condvar,
 }
 
-struct OpGuard<'a> {
-    db: &'a Database,
-    engine: Option<Arc<EngineHandle>>,
-}
-
-impl OpGuard<'_> {
-    fn arc(&self) -> &Arc<EngineHandle> {
-        self.engine.as_ref().expect("OpGuard engine live until Drop")
-    }
-}
-
-impl Deref for OpGuard<'_> {
-    type Target = EngineHandle;
-
-    fn deref(&self) -> &Self::Target {
-        self.engine.as_ref().expect("OpGuard engine live until Drop")
-    }
-}
-
-impl Drop for OpGuard<'_> {
-    fn drop(&mut self) {
-        // Drop our local `Arc<EngineHandle>` strictly BEFORE decrementing `active_ops` so that when
-        // `close_inner` observes `active_ops == 0`, zero other threads can still hold an `Arc` and
-        // `mdb_env_close()` is guaranteed to complete before `close()` returns!
-        drop(self.engine.take());
-        let prev = self.db.active_ops.fetch_sub(1, Ordering::SeqCst);
-        if prev == 1 && self.db.closed.load(Ordering::SeqCst) {
-            let _lock = self.db.drain_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.db.drain_cv.notify_all();
-        }
-    }
-}
+type OpGuard<'a> = LifecycleGuard<'a, EngineHandle>;
 
 struct DirCleanupGuard(Option<PathBuf>);
 impl DirCleanupGuard {
@@ -274,7 +249,7 @@ impl Database {
 
         Ok(Self {
             id: NEXT_DB_ID.fetch_add(1, Ordering::Relaxed),
-            engine: RwLock::new(Some(Arc::new(engine))),
+            lifecycle: DbLifecycle::new(engine),
             registry,
             query_engine: QueryEngine::new(opts.plan_cache_capacity),
             hub,
@@ -284,12 +259,6 @@ impl Database {
             dir,
             read_only: opts.read_only,
             open_report: OpenReport::from(&report),
-            closed: AtomicBool::new(false),
-            active_ops: AtomicUsize::new(0),
-            drain_mu: Mutex::new(()),
-            drain_cv: Condvar::new(),
-            close_mu: Mutex::new(CloseSync::default()),
-            close_cv: Condvar::new(),
         })
     }
 
@@ -305,22 +274,7 @@ impl Database {
 
     #[inline]
     fn enter_op(&self) -> Result<OpGuard<'_>> {
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(ElmdbError::new(ErrorCode::Closed, "database is closed"));
-        }
-        // Hold `engine.read()` across the `active_ops` increment and `closed` re-check so
-        // `close_within` (which takes `engine.write()` after setting `closed = true`) can
-        // never race past an entering operation on weakly-ordered CPUs.
-        let guard = self.engine.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(ElmdbError::new(ErrorCode::Closed, "database is closed"));
-        }
-        let Some(engine) = guard.as_ref().map(Arc::clone) else {
-            return Err(ElmdbError::new(ErrorCode::Closed, "database is closed"));
-        };
-        self.active_ops.fetch_add(1, Ordering::SeqCst);
-        drop(guard);
-        Ok(OpGuard { db: self, engine: Some(engine) })
+        self.lifecycle.enter_op()
     }
 
     #[inline]
@@ -333,7 +287,7 @@ impl Database {
 
     #[inline]
     fn has_active_txn(&self) -> bool {
-        ACTIVE_TXNS.try_with(|m| m.try_borrow().map_or(true, |map| map.contains_key(&self.id))).unwrap_or(false)
+        try_with_active_txns(|m| m.try_borrow().map_or(true, |map| map.contains_key(&self.id))).unwrap_or(false)
     }
 
     #[inline]
@@ -401,9 +355,7 @@ impl Database {
     /// Returns the pending monotonic commit sequence number if currently inside `transact()` or `beforeCommit`,
     /// or `None` outside an active write transaction.
     pub fn pending_commit_seq(&self) -> Option<u64> {
-        ACTIVE_TXNS
-            .try_with(|m| m.try_borrow().ok().and_then(|map| map.get(&self.id).and_then(|slot| slot.commit_seq)))
-            .ok()
+        try_with_active_txns(|m| m.try_borrow().ok().and_then(|map| map.get(&self.id).and_then(|slot| slot.commit_seq)))
             .flatten()
     }
 
@@ -511,9 +463,10 @@ impl Database {
     }
 
     fn active_map_full_count(&self) -> u64 {
-        ACTIVE_TXNS
-            .try_with(|m| m.try_borrow().ok().and_then(|map| map.get(&self.id).map(|s| s.map_full_count)).unwrap_or(0))
-            .unwrap_or(0)
+        try_with_active_txns(|m| {
+            m.try_borrow().ok().and_then(|map| map.get(&self.id).map(|s| s.map_full_count)).unwrap_or(0)
+        })
+        .unwrap_or(0)
     }
 
     /// Runs a strictly-synchronous callback inside an atomic LMDB write transaction with native nested savepoints.
@@ -526,14 +479,23 @@ impl Database {
     pub fn transact_scoped<R>(&self, opts: TransactOptions, f: impl FnOnce() -> Result<R>) -> Result<R> {
         let eng = self.enter_op()?;
         self.require_writable()?;
-        let (result, map_full) = self.transact_scoped_with_receipt(&eng, opts, f);
-        if let Some(info) = map_full {
-            // `OuterGuard` has dropped and released L2 + L3; grow idempotently and PROPAGATE any
-            // grow failure (e.g. DurabilityFailed/Poisoned/Corrupted) so callers never receive a
-            // misleadingly retryable STORAGE_FULL when growth cannot succeed.
-            eng.gate().grow_map(Some(info.map_size_before.saturating_mul(2)))?;
+        if self.has_active_txn() {
+            let (result, _) = self.transact_scoped_with_receipt(&eng, opts, f);
+            return Ok(result?.0);
         }
-        Ok(result?.0)
+        let op = crate::diagnostics::Op::transact(eng.gate().mode());
+        let res = op.in_scope(|| {
+            let (result, map_full) = self.transact_scoped_with_receipt(&eng, opts, f);
+            if let Some(info) = map_full {
+                // `OuterGuard` has dropped and released L2 + L3; grow idempotently and PROPAGATE any
+                // grow failure (e.g. DurabilityFailed/Poisoned/Corrupted) so callers never receive a
+                // misleadingly retryable STORAGE_FULL when growth cannot succeed.
+                eng.gate().grow_map(Some(info.map_size_before.saturating_mul(2)))?;
+                op.record_growth();
+            }
+            Ok(result?.0)
+        });
+        op.ended(res)
     }
 
     fn transact_scoped_with_receipt<R>(
@@ -578,7 +540,7 @@ impl Database {
             impl Drop for NestedGuard {
                 fn drop(&mut self) {
                     if self.armed {
-                        let _ = ACTIVE_TXNS.try_with(|m| {
+                        let _ = try_with_active_txns(|m| {
                             if let Ok(mut map) = m.try_borrow_mut()
                                 && let Some(slot) = map.get_mut(&self.db_id)
                             {
@@ -662,7 +624,7 @@ impl Database {
             impl Drop for OuterGuard<'_> {
                 fn drop(&mut self) {
                     if self.armed {
-                        let _ = ACTIVE_TXNS.try_with(|m| {
+                        let _ = try_with_active_txns(|m| {
                             if let Ok(mut map) = m.try_borrow_mut()
                                 && let Some(slot) = map.remove(&self.db_id)
                             {
@@ -848,42 +810,47 @@ impl Database {
                 })
             });
         }
-        // Single choke point: standalone batches also route through `transact_scoped_with_receipt` so host/JS
-        // `beforeCommit` hooks enjoy identical RYOW `get`/`query`/`nextCounter`/`pendingCommitSeq` and we return
-        // the exact committed `(commit_seq, CommitReceipt)` (never a phantom seq on empty/no-op batches!).
-        // Retries automatically strictly on LMDB `MDB_MAP_FULL` by doubling `map_size` once per attempt under
-        // L2 `MapGate::write()` (avoiding redundant Grouped fsync pairs).
-        let (created_ids, committed) = 'retry: {
-            for attempt in 0..=8 {
-                match self.transact_scoped_with_receipt(&eng, TransactOptions::default(), || {
-                    self.with_active_ctx_mut(|ctx| ctx.exec_batch_and_flush(ops))
-                }) {
-                    (Ok(res), _) => break 'retry res,
-                    (Err(err), Some(info)) if err.is_map_full() => {
-                        let target = info.map_size_before.saturating_mul(2);
-                        eng.gate().grow_map(Some(target))?;
-                        if info.hooks_invoked || attempt == 8 {
-                            // Never silently re-run `beforeCommit` hooks (or loop past 8 retries):
-                            // the map has grown once; surface `STORAGE_FULL` so the caller explicitly retries.
-                            return Err(err);
+        let op = crate::diagnostics::Op::write(eng.gate().mode());
+        let res = op.in_scope(|| {
+            // Single choke point: standalone batches also route through `transact_scoped_with_receipt` so host/JS
+            // `beforeCommit` hooks enjoy identical RYOW `get`/`query`/`nextCounter`/`pendingCommitSeq` and we return
+            // the exact committed `(commit_seq, CommitReceipt)` (never a phantom seq on empty/no-op batches!).
+            // Retries automatically strictly on LMDB `MDB_MAP_FULL` by doubling `map_size` once per attempt under
+            // L2 `MapGate::write()` (avoiding redundant Grouped fsync pairs).
+            let (created_ids, committed) = 'retry: {
+                for attempt in 0..=8 {
+                    match self.transact_scoped_with_receipt(&eng, TransactOptions::default(), || {
+                        self.with_active_ctx_mut(|ctx| ctx.exec_batch_and_flush(ops))
+                    }) {
+                        (Ok(res), _) => break 'retry res,
+                        (Err(err), Some(info)) if err.is_map_full() => {
+                            let target = info.map_size_before.saturating_mul(2);
+                            eng.gate().grow_map(Some(target))?;
+                            op.record_growth();
+                            if info.hooks_invoked || attempt == 8 {
+                                // Never silently re-run `beforeCommit` hooks (or loop past 8 retries):
+                                // the map has grown once; surface `STORAGE_FULL` so the caller explicitly retries.
+                                return Err(err);
+                            }
                         }
+                        (Err(err), _) => return Err(err),
                     }
-                    (Err(err), _) => return Err(err),
                 }
-            }
-            unreachable!("retry loop returns on final attempt")
-        };
-        let (commit_seq, receipt) = match committed {
-            Some((seq, receipt)) => (seq, receipt),
-            None => {
-                let (ro, _) = eng.begin_read_pinned()?;
-                let seq = read_commit_seq(&ro, &eng.dbs())?;
-                let txnid = ro.txnid();
-                drop(ro);
-                (seq, elmdb_storage::CommitReceipt { txnid, roots_sha256: [0u8; 32] })
-            }
-        };
-        Ok(BatchOutcome { commit_seq, receipt, created_ids, summary: None })
+                unreachable!("retry loop returns on final attempt")
+            };
+            let (commit_seq, receipt) = match committed {
+                Some((seq, receipt)) => (seq, receipt),
+                None => {
+                    let (ro, _) = eng.begin_read_pinned()?;
+                    let seq = read_commit_seq(&ro, &eng.dbs())?;
+                    let txnid = ro.txnid();
+                    drop(ro);
+                    (seq, elmdb_storage::CommitReceipt { txnid, roots_sha256: [0u8; 32] })
+                }
+            };
+            Ok(BatchOutcome { commit_seq, receipt, created_ids, summary: None })
+        });
+        op.ended(res)
     }
 
     /// Decodes a binary `elmdb-wire` batch buffer, executes it atomically, and returns `BatchResult`.
@@ -999,6 +966,16 @@ impl Database {
         }
         let (ro, schema) = eng.begin_read_pinned()?;
         read_row_resolved_in_txn(&ro, &schema, &eng.dbs(), ext_id)
+    }
+
+    /// Reads and resolves a single field of `ext_id` via O(log F) `FieldDir` binary search
+    /// without decoding sibling fields (joining an active transaction when present).
+    pub fn get_field(&self, ext_id: &str, field_name: &str) -> Result<Option<CanonicalValue>> {
+        let eng = self.enter_op()?;
+        if self.has_active_txn() {
+            return self.with_active_ctx(|ctx| ctx.get_field(ext_id, field_name));
+        }
+        eng.get_field(ext_id, field_name)
     }
 
     /// Reads edges for `ext_id` inside ONE single pinned snapshot (or active txn).
@@ -1364,15 +1341,26 @@ impl Database {
         let eng = self.enter_op()?;
         self.require_writable()?;
         self.forbid_inside_txn("rebuild")?;
-        let schema = self.fresh_schema(&eng)?;
-        let idx_id = match index_name {
-            Some(name) => Some(resolve_unique_index_id(&schema, name)?),
-            None => None,
-        };
-        let (_, mr) = self.registry.rebuild_with_receipt(&eng, idx_id)?;
-        self.query_engine.clear_cache();
-        self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, self.watch_clock_ms());
-        Ok(())
+        let op = crate::diagnostics::Op::rebuild(eng.gate().mode());
+        let res = op.in_scope(|| {
+            let schema = self.fresh_schema(&eng)?;
+            let idx_id = match index_name {
+                Some(name) => {
+                    let id = resolve_unique_index_id(&schema, name)?;
+                    if let Some(def) = schema.index_by_id(id) {
+                        let type_name = schema.type_by_id(def.type_id).map_or("", |t| t.name.as_str());
+                        op.record_rebuild_target(type_name, &def.name);
+                    }
+                    Some(id)
+                }
+                None => None,
+            };
+            let (_, mr) = self.registry.rebuild_with_receipt(&eng, idx_id)?;
+            self.query_engine.clear_cache();
+            self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, self.watch_clock_ms());
+            Ok(())
+        });
+        op.ended(res)
     }
 
     /// Destroys all entities belonging to an archived type in a single atomic transaction.
@@ -1552,133 +1540,29 @@ impl Database {
         if !propagate_sync_err && in_self_txn {
             // Process exit while a transact() is still on the calling thread's stack:
             // abort its thread-local RwTxn immediately and skip waiting on our own OpGuard.
-            let _ = ACTIVE_TXNS.try_with(|m| {
+            let _ = try_with_active_txns(|m| {
                 if let Ok(mut map) = m.try_borrow_mut() {
                     let _ = map.remove(&self.id);
                 }
             });
         }
-        if self.closed.swap(true, Ordering::SeqCst) {
-            let mut st = self.close_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
-            while !st.done {
-                match deadline {
-                    Some(dl) => {
-                        let now = std::time::Instant::now();
-                        if now >= dl {
-                            return if !propagate_sync_err {
-                                Ok(())
-                            } else if self.read_only {
-                                Err(ElmdbError::new(
-                                    ErrorCode::DatabaseLocked,
-                                    "database close timed out waiting for concurrent close",
-                                ))
-                            } else {
-                                Err(ElmdbError::new(
-                                    ErrorCode::DurabilityFailed,
-                                    "database close timed out waiting for concurrent close",
-                                ))
-                            };
-                        }
-                        let (next_st, _) = self
-                            .close_cv
-                            .wait_timeout(st, dl.saturating_duration_since(now))
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        st = next_st;
-                    }
-                    None => {
-                        st = self.close_cv.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
-                    }
-                }
-            }
-            if propagate_sync_err && let Some((code, msg)) = &st.outcome {
-                return Err(ElmdbError::new(*code, msg.clone()));
-            }
-            return Ok(());
-        }
-
-        struct MarkCloseDone<'a> {
-            db: &'a Database,
-            outcome: Option<(ErrorCode, String)>,
-        }
-        impl Drop for MarkCloseDone<'_> {
-            fn drop(&mut self) {
-                let mut st = self.db.close_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                st.outcome = self.outcome.take();
-                st.done = true;
-                self.db.close_cv.notify_all();
-            }
-        }
-        // Default to a failure outcome so unwinding on panic never reports `Ok(())` to waiters.
-        let mut mark_done = MarkCloseDone {
-            db: self,
-            outcome: Some((ErrorCode::DurabilityFailed, "database close panicked before completing".to_owned())),
-        };
-
-        self.hub.stop_watches();
-
-        // Take the engine handle out under `engine.write()`, which acts as a full barrier against
-        // any concurrent `enter_op` acquiring `engine.read()` + incrementing `active_ops`.
-        let taken = self.engine.write().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-
-        // Wait for already-entered operations to drain cleanly via `drain_cv` (unless this very
-        // thread is tearing down inside its own aborted active transaction).
-        let drained = if in_self_txn {
-            false
-        } else {
-            let mut lock = self.drain_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
-            loop {
-                if self.active_ops.load(Ordering::SeqCst) == 0 {
-                    break true;
-                }
-                match deadline {
-                    Some(dl) => {
-                        let now = std::time::Instant::now();
-                        if now >= dl {
-                            break false;
-                        }
-                        let (next_lock, _) = self
-                            .drain_cv
-                            .wait_timeout(lock, dl.saturating_duration_since(now))
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        lock = next_lock;
-                    }
-                    None => {
-                        lock = self.drain_cv.wait(lock).unwrap_or_else(std::sync::PoisonError::into_inner);
-                    }
-                }
-            }
-        };
-
-        let outcome = if !drained {
-            drop(taken);
-            if self.read_only {
-                Err(ElmdbError::new(
-                    ErrorCode::DatabaseLocked,
-                    "database close timed out waiting for active operations to drain",
-                ))
-            } else {
-                Err(ElmdbError::new(
-                    ErrorCode::DurabilityFailed,
-                    "database close timed out waiting for active operations to drain; durability sync skipped",
-                ))
-            }
-        } else if let Some(eng) = taken {
-            let sync_res = if self.read_only { Ok(()) } else { eng.sync() };
-            drop(eng);
-            sync_res
-        } else {
-            Ok(())
-        };
-
+        let read_only = self.read_only;
+        let res = self.lifecycle.close(
+            timeout,
+            propagate_sync_err,
+            read_only,
+            in_self_txn,
+            || self.hub.stop_watches(),
+            |eng| {
+                let sync_res = if read_only { Ok(()) } else { eng.sync() };
+                drop(eng);
+                sync_res
+            },
+        );
         // Release host hook closures after active ops drain (or timeout) to break any
         // `Database -> host_hooks -> Arc<Database>` reference cycles on closed handles.
         self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-
-        mark_done.outcome = outcome.as_ref().err().map(|err| (err.code, err.message.clone()));
-        drop(mark_done);
-        if propagate_sync_err { outcome } else { Ok(()) }
+        res
     }
 
     /// Restores persisted entity and relation timestamps during lossless `dump::load`.
@@ -1703,6 +1587,31 @@ impl Database {
         self.require_writable()?;
         self.forbid_inside_txn("restoreLoadedExtraFields")?;
         eng.restore_loaded_extra_fields(extras)
+    }
+
+    /// Streams all primary entities and outgoing relations from a single pinned MVCC read snapshot
+    /// with O(out_degree) working memory per entity.
+    pub fn visit_primary(&self, mut on_record: impl FnMut(PrimaryRecord) -> Result<()>) -> Result<()> {
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("visit_primary")?;
+        let (ro, schema) = eng.begin_read_pinned()?;
+        let dbs = eng.dbs();
+        let mut cur = ro.cursor(dbs.entities)?;
+        let mut item = cur.first()?;
+        while let Some((k, _)) = item {
+            if k.len() == 8 {
+                let ek = EntityKey::from_ne_bytes(k.try_into().expect("8"));
+                if let Some(row) = read_stored_row(&ro, &schema, &dbs, ek)? {
+                    let ext_id = row.id.clone();
+                    on_record(PrimaryRecord::Entity(row))?;
+                    for edge in read_relations_out_in_txn(&ro, &schema, &dbs, &ext_id, None)? {
+                        on_record(PrimaryRecord::Relation(edge))?;
+                    }
+                }
+            }
+            item = cur.next()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn snapshot_for_dump(&self) -> Result<DumpSnapshot> {
@@ -1770,7 +1679,7 @@ fn read_row_resolved_in_txn<R: KvRead>(
     let Some(stored) = read_stored_row(ro, schema, dbs, ek)? else {
         return Ok(None);
     };
-    let mut cache: HashMap<EntityKey, String> = HashMap::new();
+    let mut cache: FxHashMap<EntityKey, String> = FxHashMap::default();
     let mut resolve_key = |k: EntityKey| -> Result<String> {
         if let Some(cached) = cache.get(&k) {
             return Ok(cached.clone());
@@ -1797,7 +1706,7 @@ fn read_edges_resolved_in_txn<R: KvRead>(
     if matches!(dir, EdgeDir::In | EdgeDir::Both) {
         raw.extend(read_relations_in_in_txn(ro, schema, dbs, ext_id, rel_kind)?);
     }
-    let mut cache: HashMap<EntityKey, String> = HashMap::new();
+    let mut cache: FxHashMap<EntityKey, String> = FxHashMap::default();
     let mut out = Vec::with_capacity(raw.len());
     for e in &raw {
         let src_id = if let Some(s) = cache.get(&e.src) {
@@ -1877,7 +1786,7 @@ struct RestoreCtxGuard {
 impl Drop for RestoreCtxGuard {
     fn drop(&mut self) {
         if let Some(ctx) = self.ctx.take() {
-            let _ = ACTIVE_TXNS.try_with(|m| {
+            let _ = try_with_active_txns(|m| {
                 if let Ok(mut map) = m.try_borrow_mut()
                     && let Some(slot) = map.get_mut(&self.db_id)
                 {
@@ -1947,7 +1856,7 @@ mod tests {
         {
             let dir = tempfile::tempdir().unwrap();
             let db = Database::open(dir.path(), OpenOptions { durability: mode, ..Default::default() }).unwrap();
-            let is_no_sync = db.engine.read().unwrap().as_ref().unwrap().gate().store().is_no_sync();
+            let is_no_sync = db.lifecycle.handle.read().unwrap().as_ref().unwrap().gate().store().is_no_sync();
             assert_eq!(is_no_sync, expect_no_sync, "unexpected MDB_NOSYNC state for {mode:?}");
             db.close().unwrap();
         }
@@ -1965,7 +1874,7 @@ mod tests {
 
             let db_closer = Arc::clone(&db);
             let closer = std::thread::spawn(move || db_closer.close_within(Some(Duration::from_millis(500))));
-            while !db.closed.load(Ordering::SeqCst) {
+            while !db.lifecycle.closed.load(Ordering::SeqCst) {
                 std::thread::yield_now();
             }
             // Waiter with shorter timeout fails immediately on waiter deadline (writable -> DurabilityFailed).
@@ -1994,7 +1903,7 @@ mod tests {
 
             let db_closer = Arc::clone(&db);
             let closer = std::thread::spawn(move || db_closer.close_within(Some(Duration::from_millis(500))));
-            while !db.closed.load(Ordering::SeqCst) {
+            while !db.lifecycle.closed.load(Ordering::SeqCst) {
                 std::thread::yield_now();
             }
             let db_waiter = Arc::clone(&db);
@@ -2027,7 +1936,7 @@ mod tests {
             let held_op = ro.enter_op().unwrap();
             let ro_closer = Arc::clone(&ro);
             let closer = std::thread::spawn(move || ro_closer.close_within(Some(Duration::from_millis(500))));
-            while !ro.closed.load(Ordering::SeqCst) {
+            while !ro.lifecycle.closed.load(Ordering::SeqCst) {
                 std::thread::yield_now();
             }
             let ro_waiter_err = ro.close_within(Some(Duration::from_millis(15))).unwrap_err();
@@ -2489,9 +2398,175 @@ mod tests {
     }
 
     #[test]
-    fn read_only_open_propagates_to_lmdb_store_and_backup_cleans_stray_dirs() {
+    fn nested_transact_panic_aborts_savepoint_and_restores_outer_txn() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "types": {
+                "Task": {
+                    "fields": { "title": { "type": "string", "optional": true } }
+                }
+            }
+        }))
+        .unwrap();
+        db.set_schema(&schema).unwrap();
+
+        db.transact_scoped(TransactOptions::default(), || {
+            db.execute_batch(&[WireOp::Create {
+                type_name: "Task".into(),
+                external_id: Some("outer".into()),
+                fields: vec![("title".into(), CanonicalValue::String("keep".into()))],
+            }])?;
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = db.transact_scoped(TransactOptions::default(), || -> Result<()> {
+                    db.execute_batch(&[WireOp::Create {
+                        type_name: "Task".into(),
+                        external_id: Some("inner".into()),
+                        fields: vec![("title".into(), CanonicalValue::String("abort".into()))],
+                    }])?;
+                    panic!("inner savepoint panic");
+                });
+            }));
+            assert!(caught.is_err());
+            // Outer transaction must still commit cleanly after NestedGuard::drop aborted the inner savepoint.
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(db.get_row("outer").unwrap().is_some());
+        assert!(db.get_row("inner").unwrap().is_none(), "panicking nested transact must roll back its savepoint");
+    }
+
+    #[test]
+    fn visit_primary_streams_entities_and_relations_and_enforces_contracts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "types": { "Doc": { "fields": { "title": { "type": "string" } } } },
+            "relations": { "refs": { "cardinality": "manyToMany" } }
+        }))
+        .unwrap();
+        db.set_schema(&schema).unwrap();
+        db.execute_batch(&[
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("d1".into()),
+                fields: vec![("title".into(), CanonicalValue::String("one".into()))],
+            },
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("d2".into()),
+                fields: vec![("title".into(), CanonicalValue::String("two".into()))],
+            },
+            WireOp::Link {
+                source: EntityTarget::ExternalId("d1".into()),
+                rel_kind: "refs".into(),
+                target: EntityTarget::ExternalId("d2".into()),
+                weight: None,
+                info: Some(CanonicalValue::String("payload".into())),
+            },
+        ])
+        .unwrap();
+
+        let mut entities = 0usize;
+        let mut relations = 0usize;
+        db.visit_primary(|rec| {
+            match rec {
+                PrimaryRecord::Entity(r) => {
+                    assert!(r.id == "d1" || r.id == "d2");
+                    entities += 1;
+                }
+                PrimaryRecord::Relation(e) => {
+                    assert_eq!(e.kind_name, "refs");
+                    relations += 1;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((entities, relations), (2, 1));
+
+        // Propagates callback error immediately from both Entity and Relation callbacks.
+        let err = db
+            .visit_primary(|_| Err(ElmdbError::new(ErrorCode::Cancelled, "stop entity")))
+            .expect_err("entity callback error must abort visit_primary");
+        assert_eq!(err.code, ErrorCode::Cancelled);
+
+        let rel_err = db
+            .visit_primary(|rec| match rec {
+                PrimaryRecord::Entity(_) => Ok(()),
+                PrimaryRecord::Relation(_) => Err(ElmdbError::new(ErrorCode::Cancelled, "stop relation")),
+            })
+            .expect_err("relation callback error must abort visit_primary");
+        assert_eq!(rel_err.code, ErrorCode::Cancelled);
+
+        // Forbidden inside an active transact_scoped.
+        let in_txn = db.transact_scoped(TransactOptions::default(), || db.visit_primary(|_| Ok(())));
+        assert!(in_txn.is_err());
+
+        // Forbidden after close().
+        db.close().unwrap();
+        assert_eq!(db.visit_primary(|_| Ok(())).unwrap_err().code, ErrorCode::Closed);
+    }
+
+    #[test]
+    fn open_read_only_propagates_flag_to_lmdb_store_and_get_field_works_in_and_out_of_txn() {
         use elmdb_storage::KvStore;
 
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "$schema": "https://elmdb.dev/schema/2.json",
+            "types": {
+                "Doc": {
+                    "fields": { "title": { "type": "string" } }
+                }
+            }
+        }))
+        .unwrap();
+        db.set_schema(&schema).unwrap();
+        db.execute_batch(&[WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d1".into()),
+            fields: vec![("title".into(), CanonicalValue::String("v1".into()))],
+        }])
+        .unwrap();
+        assert_eq!(db.get_field("d1", "title").unwrap(), Some(CanonicalValue::String("v1".into())));
+        assert_eq!(db.get_field("d1", "nonexistent").unwrap(), None);
+        assert_eq!(db.get_field("missing", "title").unwrap(), None);
+
+        // RYOW inside an active transaction sees uncommitted writes via `get_field`.
+        db.transact_scoped(TransactOptions::default(), || {
+            db.execute_batch(&[WireOp::Patch {
+                target: EntityTarget::ExternalId("d1".into()),
+                fields: vec![("title".into(), CanonicalValue::String("v2".into()))],
+            }])?;
+            assert_eq!(db.get_field("d1", "title")?, Some(CanonicalValue::String("v2".into())));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.get_field("d1", "title").unwrap(), Some(CanonicalValue::String("v2".into())));
+        db.flush().unwrap();
+        db.close().unwrap();
+
+        // Opening read-only must propagate `read_only: true` all the way to `LmdbStore`, not just `Database`.
+        let ro = Database::open(dir.path(), OpenOptions { read_only: true, ..Default::default() }).unwrap();
+        assert_eq!(ro.get_field("d1", "title").unwrap(), Some(CanonicalValue::String("v2".into())));
+        {
+            let eng = ro.enter_op().unwrap();
+            let store = eng.gate().store();
+            assert!(
+                store.begin_write(store.lock_map_read()).is_err(),
+                "LmdbStore opened with read_only: true must reject write transactions"
+            );
+        }
+        ro.close().unwrap();
+        assert_eq!(ro.get_field("d1", "title").unwrap_err().code, ErrorCode::Closed);
+    }
+
+    #[test]
+    fn read_only_open_propagates_to_lmdb_store_and_backup_cleans_stray_dirs() {
+        use elmdb_storage::KvStore;
         let dir = tempfile::tempdir().unwrap();
         let schema: Schema = serde_json::from_value(serde_json::json!({
             "types": {

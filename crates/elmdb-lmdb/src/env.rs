@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::CString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -136,6 +136,11 @@ fn macos_boot_id() -> Option<BootId> {
 }
 
 #[cfg(windows)]
+fn is_valid_timeofday_query(status: i32, ret_len: u32, expected: usize) -> bool {
+    status >= 0 && (ret_len as usize) >= expected
+}
+
+#[cfg(windows)]
 fn windows_boot_id() -> Option<BootId> {
     #[repr(C)]
     #[allow(dead_code)]
@@ -169,7 +174,7 @@ fn windows_boot_id() -> Option<BootId> {
             &mut ret_len,
         )
     };
-    if status >= 0 && (ret_len as usize) >= std::mem::size_of::<SystemTimeOfDayInformation>() {
+    if is_valid_timeofday_query(status, ret_len, std::mem::size_of::<SystemTimeOfDayInformation>()) {
         // SAFETY: `NtQuerySystemInformation` succeeded (`NT_SUCCESS(status)`).
         let info = unsafe { info.assume_init() };
         let mut h = Sha256::new();
@@ -232,8 +237,23 @@ pub struct LmdbMapWriteGuard<'a> {
 
 #[derive(Default)]
 pub(crate) struct DbiCache {
-    pub(crate) by_name: HashMap<String, (ffi::MDB_dbi, DbFlags)>,
-    pub(crate) by_id: HashMap<ffi::MDB_dbi, DbFlags>,
+    pub(crate) by_name: BTreeMap<String, (ffi::MDB_dbi, DbFlags)>,
+    pub(crate) by_id: Vec<Option<DbFlags>>,
+}
+
+impl DbiCache {
+    pub(crate) fn insert_id(&mut self, dbi: ffi::MDB_dbi, flags: DbFlags) {
+        let idx = dbi as usize;
+        if idx >= self.by_id.len() {
+            self.by_id.resize(idx + 1, None);
+        }
+        self.by_id[idx] = Some(flags);
+    }
+
+    #[inline]
+    pub(crate) fn get_flags(&self, dbi: ffi::MDB_dbi) -> Option<DbFlags> {
+        self.by_id.get(dbi as usize).copied().flatten()
+    }
 }
 
 /// Long-lived raw `MDB_RDONLY` transaction pinning the last durable snapshot `D` in `lock.mdb`
@@ -399,9 +419,9 @@ impl LmdbEnvInner {
         NonNull::new(raw).ok_or_else(|| StorageError::InvalidState("null read MDB_txn".into()))
     }
 
-    /// On Windows, detects when another process extended `data.mdb` beyond the length mapped when
-    /// this `MDB_RDONLY` environment last mapped the file, returning `StorageError::MapResized`
-    /// before any page past the stale section view can be dereferenced.
+    /// On Windows, `MDB_RDONLY` maps only the file's current size (`NtMapViewOfSection(msize = 0)`).
+    /// If a peer writer extends `data.mdb` without growing `me_mapsize`, force `MapResized` before
+    /// reading pages beyond `ro_mapped_len` (which would otherwise fault with `STATUS_ACCESS_VIOLATION`).
     #[cfg(windows)]
     pub(crate) fn ensure_ro_view_fresh(&self) -> Result<(), StorageError> {
         if !self.read_only {
@@ -518,7 +538,7 @@ impl LmdbEnvInner {
     /// Acquires a durable pin under exclusive L2 `MapGate::write()`, retrying `mdb_env_set_mapsize(0)`
     /// inline if a concurrent cross-process writer resized the map again right after our remap.
     pub(crate) fn acquire_pin_retrying_resize_under_write(&self) -> Result<(), StorageError> {
-        for _ in 0..4 {
+        for _ in 0..32 {
             match self.refresh_durable_pin_under_map_lock() {
                 Ok(()) => return Ok(()),
                 Err(StorageError::MapResized) => {
@@ -560,7 +580,7 @@ unsafe impl Sync for LmdbEnvInner {}
 impl Drop for LmdbEnvInner {
     fn drop(&mut self) {
         // Abort any active Grouped durable pin strictly BEFORE `mdb_env_close`.
-        drop(self.durable_pin.get_mut().take());
+        drop(self.durable_pin.take_unlocked());
         // On Windows, if `mdb_env_set_mapsize` failed after `UnmapViewOfFile(env->me_map)`,
         // LMDB leaves `env->me_map` non-null; calling `mdb_env_close` would `UnmapViewOfFile`
         // that freed VA a second time (potentially unmapping a live unrelated view). Skip closing
@@ -688,6 +708,16 @@ impl LmdbStore {
             // SAFETY: `mdb_env_stat` succeeded and initialized `stat`.
             let page_size = unsafe { stat.assume_init() }.ms_psize as usize;
 
+            // Pre-open `MAIN_DBI` and all existing named sub-DBs inside ONE committed RO transaction
+            // so readers never call `mdb_dbi_open` on an aborting RO txn or concurrently.
+            let (main_dbi, cache) = preopen_existing_subdbs(
+                env.as_ptr(),
+                effective_map_size,
+                config.max_dbs,
+                #[cfg(windows)]
+                (config.read_only, page_size, &data_mdb, &mut initial_ro_mapped_len),
+            )?;
+
             let mut info = std::mem::MaybeUninit::<ffi::MDB_envinfo>::uninit();
             // SAFETY: `env` is open; `info` is a valid out-pointer.
             let rc = unsafe { ffi::mdb_env_info(env.as_ptr(), info.as_mut_ptr()) };
@@ -696,16 +726,6 @@ impl LmdbStore {
             }
             // SAFETY: `mdb_env_info` succeeded and initialized `info`.
             let actual_map_size = unsafe { info.assume_init() }.me_mapsize;
-
-            // Pre-open `MAIN_DBI` and all existing named sub-DBs inside ONE committed RO transaction
-            // so readers never call `mdb_dbi_open` on an aborting RO txn or concurrently.
-            let (main_dbi, cache) = preopen_existing_subdbs(
-                env.as_ptr(),
-                actual_map_size,
-                config.max_dbs,
-                #[cfg(windows)]
-                (config.read_only, page_size, &data_mdb, &mut initial_ro_mapped_len),
-            )?;
 
             Ok((page_size, actual_map_size, main_dbi, cache))
         })();
@@ -823,6 +843,27 @@ impl LmdbStore {
     }
 }
 
+/// Retries an unshared open-time LMDB operation if a concurrent process resized the map
+/// (`MDB_MAP_RESIZED`), adopting the external map size between attempts.
+fn retry_open_on_map_resized<T>(
+    mut op: impl FnMut() -> Result<T, StorageError>,
+    mut adopt: impl FnMut() -> Result<(), StorageError>,
+) -> Result<T, StorageError> {
+    for _ in 0..32 {
+        match op() {
+            Err(StorageError::MapResized) => adopt()?,
+            other => return other,
+        }
+    }
+    Err(StorageError::MapResized)
+}
+
+/// Checks whether a Windows `MDB_RDONLY` mapping covers `me_last_pgno`, returning `MapResized`
+/// if a peer writer extended `data.mdb` beyond `ro_mapped_len`.
+///
+/// # Safety
+/// `env` must be a valid, open `MDB_env` pointer and the caller must hold L2 `MapGate` (or have
+/// exclusive unshared access during `open`).
 #[cfg(windows)]
 unsafe fn check_ro_view_fresh_raw(
     env: *mut ffi::MDB_env,
@@ -846,27 +887,13 @@ unsafe fn check_ro_view_fresh_raw(
     Ok(())
 }
 
-/// Retries an unshared open-time operation when a concurrent process resizes the LMDB map between
-/// `mdb_env_open` and opening the first read transaction, calling `on_resize` to adopt the new size.
-fn retry_open_on_map_resized<T>(
-    mut f: impl FnMut() -> Result<T, StorageError>,
-    mut on_resize: impl FnMut() -> Result<(), StorageError>,
-) -> Result<T, StorageError> {
-    for _ in 0..32 {
-        match f() {
-            Ok(v) => return Ok(v),
-            Err(StorageError::MapResized) => on_resize()?,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(StorageError::MapResized)
-}
-
-/// Adopts an external map resize on an unshared `MDB_env` during `LmdbStore::open`.
+/// Adopts an external cross-process map resize (`mdb_env_set_mapsize(env, 0)`) on an unshared
+/// environment.
 ///
 /// # Safety
-/// - `env` must be an open, valid `MDB_env` pointer with exclusive (unshared) access.
-/// - Zero live transactions (read or write) may exist on `env`.
+/// - `env` must be a valid, open `MDB_env` pointer with exclusive (unshared) access.
+/// - Zero read transactions may be live on `env` (LMDB checks `env->me_txn` for write txns,
+///   but unmaps active pages under live RO txns).
 unsafe fn adopt_unshared_map_size(env: *mut ffi::MDB_env, map_size: usize, max_dbs: u32) -> Result<(), StorageError> {
     // SAFETY: Enforced by caller per `# Safety` above; `size = 0` adopts the external map size cleanly.
     let rc = unsafe { ffi::mdb_env_set_mapsize(env, 0) };
@@ -991,7 +1018,7 @@ fn preopen_existing_subdbs(
             }
             let flags = DbFlags { integer_key: (raw_flags & ffi::MDB_INTEGERKEY) != 0 };
             cache.by_name.insert(name, (dbi, flags));
-            cache.by_id.insert(dbi, flags);
+            cache.insert_id(dbi, flags);
         }
 
         Ok((main_dbi, cache))
@@ -1084,28 +1111,10 @@ impl KvStore for LmdbStore {
         }
 
         let map_size = self.inner.current_map_size();
-        let mut open_txn: *mut ffi::MDB_txn = ptr::null_mut();
-        // SAFETY: L2 `map_guard` + L4 `dbis.write()` are held and `rw_uncommitted_dbis == 0`.
-        let mut rc =
-            unsafe { ffi::mdb_txn_begin(self.inner.env.as_ptr(), ptr::null_mut(), ffi::MDB_RDONLY, &mut open_txn) };
-        if rc == ffi::MDB_READERS_FULL {
-            let mut dead: libc::c_int = 0;
-            // SAFETY: Reclaim stale reader slots and retry once.
-            if unsafe { ffi::mdb_reader_check(self.inner.env.as_ptr(), &mut dead) } == ffi::MDB_SUCCESS && dead > 0 {
-                rc = unsafe {
-                    ffi::mdb_txn_begin(self.inner.env.as_ptr(), ptr::null_mut(), ffi::MDB_RDONLY, &mut open_txn)
-                };
-            }
-        }
-        if rc != ffi::MDB_SUCCESS {
-            return Err(map_mdb_err(rc, map_size, self.inner.max_dbs));
-        }
-        #[cfg(windows)]
-        if let Err(err) = self.inner.ensure_ro_view_fresh() {
-            // SAFETY: `open_txn` is a valid live `MDB_RDONLY` txn opened above; abort before remap.
-            unsafe { ffi::mdb_txn_abort(open_txn) };
-            return Err(err);
-        }
+        // L2 `map_guard` + L4 `dbi_publish_gate.write()` + `dbis.write()` are held; reuse the
+        // central `begin_raw_ro_txn_locked` helper so stale-reader reclamation and Windows
+        // `MDB_RDONLY` view-freshness checks apply identically here.
+        let open_txn = self.inner.begin_raw_ro_txn_locked()?.as_ptr();
 
         let mut opened: Vec<(String, ffi::MDB_dbi, DbFlags)> = Vec::with_capacity(missing.len());
         let open_res = (|| -> Result<(), StorageError> {
@@ -1153,7 +1162,7 @@ impl KvStore for LmdbStore {
 
         for (name, dbi, flags) in opened {
             cache.by_name.insert(name, (dbi, flags));
-            cache.by_id.insert(dbi, flags);
+            cache.insert_id(dbi, flags);
         }
         Ok(())
     }
@@ -1218,6 +1227,15 @@ impl KvStore for LmdbStore {
         // Release any Grouped durable pin strictly BEFORE `mdb_env_set_mapsize` unmaps `me_map`
         // so its `MDB_txn` never holds dangling `me_metas` pointers.
         self.inner.clear_durable_pin_before_remap();
+        elmdb_storage::failure_point!(
+            LMDB_ENV_SET_MAPSIZE at self.inner.data_mdb.parent().unwrap_or(self.inner.data_mdb.as_path()),
+            {
+                self.inner.map_broken.store(true, Ordering::SeqCst);
+                StorageError::Corrupted(format!(
+                    "injected mdb_env_set_mapsize({aligned}) failure; environment is unusable"
+                ))
+            }
+        );
         // SAFETY: Exclusive L2 `map_guard` guarantees zero active transactions (`env->me_txn == NULL`),
         // zero `me_metas` readers, and `durable_pin` has been cleared above.
         let rc = unsafe { ffi::mdb_env_set_mapsize(self.inner.env.as_ptr(), aligned) };
@@ -1264,6 +1282,10 @@ impl KvStore for LmdbStore {
     fn sync(&self, map_guard: &Self::MapReadGuard) -> Result<(), StorageError> {
         self.inner.assert_map_guard(map_guard)?;
         self.inner.check_map_ok()?;
+        elmdb_storage::failure_point!(
+            LMDB_ENV_SYNC at self.inner.data_mdb.parent().unwrap_or(self.inner.data_mdb.as_path()),
+            StorageError::Io(std::io::Error::other("injected mdb_env_sync failure"))
+        );
         // SAFETY: `self.inner.env` is open and protected by L2 `map_guard`; `force = 1` flushes even under `MDB_NOSYNC`.
         let rc = unsafe { ffi::mdb_env_sync(self.inner.env.as_ptr(), 1) };
         if rc != ffi::MDB_SUCCESS {
@@ -1275,6 +1297,10 @@ impl KvStore for LmdbStore {
     fn sync_under_write(&self, map_guard: &Self::MapWriteGuard<'_>) -> Result<(), StorageError> {
         self.inner.assert_map_write_guard(map_guard)?;
         self.inner.check_map_ok()?;
+        elmdb_storage::failure_point!(
+            LMDB_ENV_SYNC at self.inner.data_mdb.parent().unwrap_or(self.inner.data_mdb.as_path()),
+            StorageError::Io(std::io::Error::other("injected mdb_env_sync failure"))
+        );
         // SAFETY: `self.inner.env` is open and protected by exclusive L2 `map_guard`; `force = 1` flushes even under `MDB_NOSYNC`.
         let rc = unsafe { ffi::mdb_env_sync(self.inner.env.as_ptr(), 1) };
         if rc != ffi::MDB_SUCCESS {
@@ -1432,15 +1458,19 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_boot_id_is_stable_and_nonzero() {
-        use elmdb_storage::BootId;
+    fn windows_boot_id_and_timeofday_check_work() {
+        use super::{is_valid_timeofday_query, windows_boot_id};
 
-        use super::windows_boot_id;
+        assert!(is_valid_timeofday_query(0, 48, 48));
+        assert!(is_valid_timeofday_query(1, 56, 48));
+        assert!(!is_valid_timeofday_query(-1, 48, 48));
+        assert!(!is_valid_timeofday_query(0, 47, 48));
+        assert!(!is_valid_timeofday_query(-1, 0, 48));
 
-        let a = windows_boot_id().expect("NtQuerySystemInformation must return a BootId on Windows");
-        let b = windows_boot_id().expect("second windows_boot_id call must succeed");
-        assert_eq!(a, b, "windows_boot_id must be stable within the same boot");
-        assert_ne!(a, BootId([0; 16]), "windows_boot_id must be non-zero");
+        let first = windows_boot_id().expect("NtQuerySystemInformation must succeed on Windows");
+        let second = windows_boot_id().expect("second boot_id call must succeed");
+        assert_ne!(first, elmdb_storage::BootId([0u8; 16]), "Windows boot_id must be non-zero");
+        assert_eq!(first, second, "Windows boot_id must be stable within a boot");
     }
 
     #[cfg(windows)]
@@ -1484,7 +1514,6 @@ mod tests {
         let saved_len = ro.inner.ro_mapped_len.swap(0, Ordering::AcqRel);
         assert!(matches!(ro.inner.ensure_ro_view_fresh(), Err(StorageError::MapResized)));
         ro.inner.ro_mapped_len.store(saved_len, Ordering::Release);
-
         // Stale `ro_mapped_len = 0` must trigger `MapResized`, refresh `ro_mapped_len` from `data.mdb`,
         // remap the unshared env, and discover the `"items"` sub-DB.
         let mut stale_len = 0u64;
