@@ -303,6 +303,9 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
 
     /// Grows the underlying storage map (doubling or growing to `min_size`) under L2 `MapGate::write()`.
     /// Caller MUST NOT hold any open read or write transaction on the calling thread.
+    ///
+    /// In `Grouped` mode, performs a pre-seal under L2 `MapGate::read()` BEFORE taking `MapGate::write()`
+    /// so bulk `data.mdb` + `synced.v2` `fsync`s do not stall concurrent readers.
     pub fn grow_map(&self, min_size: Option<usize>) -> Result<usize, StorageError> {
         self.check_poisoned()?;
         if self.read_only {
@@ -314,14 +317,37 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
                     .into(),
             ));
         }
-        // Hold L2 `MapGate::write()` -> L3 `WriterLock` across the entire seal -> unpin -> remap -> re-pin
-        // -> verify sequence so no local writer can slip between sealing and re-pinning.
+
+        // Phase 1 (readers unblocked): in Grouped mode, flush dirty pages and seal `synced.v2` under
+        // L2 `MapGate::read()` -> L3 `WriterLock` so `MapGate::write()` rarely needs to fsync.
+        if self.mode == DurabilityMode::Grouped {
+            let map_read = self.store.lock_map_read();
+            let mut guard = self.writer.lock();
+            self.check_poisoned()?;
+            if guard.recovered {
+                let _ = self.persist_durable_locked(&mut guard, MapWitness::Read(&map_read), None, false)?;
+            }
+            drop(guard);
+            drop(map_read);
+        }
+
+        // Phase 2: hold L2 `MapGate::write()` -> L3 `WriterLock` across unpin -> remap -> re-pin -> verify.
         let map_write = self.store.lock_map_write();
         let mut guard = self.writer.lock();
         self.check_poisoned()?;
         let pin_after = self.mode == DurabilityMode::Grouped && guard.recovered;
         if pin_after {
-            let _ = self.persist_durable_locked(&mut guard, MapWitness::Write(&map_write), None, false)?;
+            let current_boot = self.vfs.boot_id();
+            let receipt = match self.store.active_receipt() {
+                Ok(r) => r,
+                Err(err) => return Err(self.poison(format!("reading active meta before Grouped grow failed: {err}"))),
+            };
+            let already_sealed = guard.last_durable.is_some_and(|s| {
+                s.txnid == receipt.txnid && s.roots_sha256 == receipt.roots_sha256 && s.boot_id == current_boot
+            });
+            if !already_sealed {
+                let _ = self.persist_durable_locked(&mut guard, MapWitness::Write(&map_write), None, false)?;
+            }
         }
         let size = match self.store.grow_map_locked(&map_write, min_size, pin_after) {
             Ok(size) => size,

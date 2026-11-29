@@ -342,3 +342,96 @@ pub(crate) fn atomic_publish_dir_replace(
     vfs.sync_dir(parent)?;
     Ok(())
 }
+
+const BACKUP_TMP_PREFIX: &str = ".elmdb-backup-tmp-";
+const BACKUP_OLD_PREFIX: &str = ".elmdb-backup-old-";
+const BACKUP_RUN_LOCK_PREFIX: &str = ".elmdb-backup-run-";
+const BACKUP_RUN_LOCK_SUFFIX: &str = ".lock";
+
+/// Exclusive OS-level sibling lock guarding one in-flight backup's `-tmp-{key}` and `-old-{key}`
+/// directories without holding handles inside those directories (so Windows `fs::rename` never hits
+/// `ERROR_ACCESS_DENIED`). If a process crashes mid-backup, the OS releases this lock and a future
+/// `cleanup_stray_backup_dirs` sweep reclaims the orphaned staging/old directories safely.
+pub(crate) struct BackupRunLock {
+    file: Option<fs::File>,
+    path: PathBuf,
+    run_key: String,
+}
+
+impl BackupRunLock {
+    pub(crate) fn acquire(parent: &Path, pid: u32, nonce: u64) -> Result<Self> {
+        let run_key = format!("{pid}-{nonce}");
+        let path = parent.join(format!("{BACKUP_RUN_LOCK_PREFIX}{run_key}{BACKUP_RUN_LOCK_SUFFIX}"));
+        let file =
+            fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&path).map_err(|e| {
+                ElmdbError::new(ErrorCode::Io, format!("cannot open backup run lock '{}': {e}", path.display()))
+            })?;
+        file.lock().map_err(|e| {
+            ElmdbError::new(ErrorCode::Io, format!("cannot lock backup run lock '{}': {e}", path.display()))
+        })?;
+        Ok(Self { file: Some(file), path, run_key })
+    }
+
+    pub(crate) fn run_key(&self) -> &str {
+        &self.run_key
+    }
+}
+
+impl Drop for BackupRunLock {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            let _ = file.unlock();
+            drop(file);
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Removes orphaned `.elmdb-backup-tmp-*`, `.elmdb-backup-old-*`, and stale `.elmdb-backup-run-*.lock`
+/// entries in `parent` left behind by a crashed backup, skipping any run whose OS lock is still held.
+pub(crate) fn cleanup_stray_backup_dirs(parent: &Path, skip_run_key: Option<&str>) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    let names: Vec<String> = entries.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+    for name in names {
+        let (run_key, is_dir_entry) = if let Some(k) = name.strip_prefix(BACKUP_TMP_PREFIX) {
+            (k, true)
+        } else if let Some(k) = name.strip_prefix(BACKUP_OLD_PREFIX) {
+            (k, true)
+        } else if let Some(k) =
+            name.strip_prefix(BACKUP_RUN_LOCK_PREFIX).and_then(|s| s.strip_suffix(BACKUP_RUN_LOCK_SUFFIX))
+        {
+            (k, false)
+        } else {
+            continue;
+        };
+        if run_key.is_empty() || skip_run_key == Some(run_key) {
+            continue;
+        }
+        let lock_path = parent.join(format!("{BACKUP_RUN_LOCK_PREFIX}{run_key}{BACKUP_RUN_LOCK_SUFFIX}"));
+        let held_lock = match fs::OpenOptions::new().read(true).write(true).open(&lock_path) {
+            Ok(f) => match f.try_lock() {
+                Ok(()) => Some(f),
+                Err(_) => continue,
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(_) => continue,
+        };
+        if is_dir_entry {
+            let dir_path = parent.join(&name);
+            if fs::symlink_metadata(&dir_path).is_ok_and(|m| m.is_dir()) {
+                let _ = fs::remove_dir_all(&dir_path);
+            }
+        }
+        let tmp_still = parent.join(format!("{BACKUP_TMP_PREFIX}{run_key}")).exists();
+        let old_still = parent.join(format!("{BACKUP_OLD_PREFIX}{run_key}")).exists();
+        if let Some(f) = held_lock {
+            let _ = f.unlock();
+            drop(f);
+            if !tmp_still && !old_still {
+                let _ = fs::remove_file(&lock_path);
+            }
+        }
+    }
+}

@@ -1432,7 +1432,22 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn windows_boot_id_is_stable_and_nonzero() {
+        use elmdb_storage::BootId;
+
+        use super::windows_boot_id;
+
+        let a = windows_boot_id().expect("NtQuerySystemInformation must return a BootId on Windows");
+        let b = windows_boot_id().expect("second windows_boot_id call must succeed");
+        assert_eq!(a, b, "windows_boot_id must be stable within the same boot");
+        assert_ne!(a, BootId([0; 16]), "windows_boot_id must be non-zero");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn windows_ro_view_fresh_and_preopen_refresh_stale_len() {
+        use std::sync::atomic::Ordering;
+
         use elmdb_storage::{DbFlags, DurabilityGate, DurabilityMode, OsVfs};
 
         use super::{check_ro_view_fresh_raw, ffi, preopen_existing_subdbs};
@@ -1440,6 +1455,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         {
             let rw = LmdbStore::open(dir.path(), LmdbConfig::default()).unwrap();
+            assert!(rw.inner.ensure_ro_view_fresh().is_ok(), "writable env skips RO view freshness check");
             let (gate, _) = DurabilityGate::open(rw, OsVfs::new(), dir.path(), DurabilityMode::Unsafe).unwrap();
             let mut w = gate.begin_write().unwrap();
             let db = w.open_subdb("items", DbFlags::DEFAULT).unwrap();
@@ -1462,6 +1478,12 @@ mod tests {
             unsafe { check_ro_view_fresh_raw(env, page_size, exact_needed - 1, map_size, max_dbs) },
             Err(StorageError::MapResized)
         ));
+
+        // Directly exercise `LmdbEnvInner::ensure_ro_view_fresh` on fresh vs stale `ro_mapped_len`.
+        assert!(ro.inner.ensure_ro_view_fresh().is_ok());
+        let saved_len = ro.inner.ro_mapped_len.swap(0, Ordering::AcqRel);
+        assert!(matches!(ro.inner.ensure_ro_view_fresh(), Err(StorageError::MapResized)));
+        ro.inner.ro_mapped_len.store(saved_len, Ordering::Release);
 
         // Stale `ro_mapped_len = 0` must trigger `MapResized`, refresh `ro_mapped_len` from `data.mdb`,
         // remap the unshared env, and discover the `"items"` sub-DB.

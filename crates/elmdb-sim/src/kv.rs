@@ -169,6 +169,7 @@ pub struct SimKvStore {
     peer_commit_on_next_pin: Arc<AtomicU32>,
     peer_commit_on_next_receipt: Arc<AtomicU32>,
     sync_calls: Arc<AtomicU32>,
+    sync_under_write_calls: Arc<AtomicU32>,
 }
 
 /// Lifetime-bound staged durable pin token for `SimKvStore`.
@@ -203,6 +204,7 @@ impl SimKvStore {
             peer_commit_on_next_pin: Arc::new(AtomicU32::new(0)),
             peer_commit_on_next_receipt: Arc::new(AtomicU32::new(0)),
             sync_calls: Arc::new(AtomicU32::new(0)),
+            sync_under_write_calls: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -249,6 +251,23 @@ impl SimKvStore {
     /// Number of successful `sync` / `sync_under_write` flushes executed on this store.
     pub fn sync_count(&self) -> u32 {
         self.sync_calls.load(AtomicOrdering::Acquire)
+    }
+
+    pub fn sync_under_write_count(&self) -> u32 {
+        self.sync_under_write_calls.load(AtomicOrdering::Acquire)
+    }
+
+    fn sync_impl(&self) -> Result<(), StorageError> {
+        if self.fail_next_sync.try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |n| n.checked_sub(1)).is_ok()
+        {
+            return Err(StorageError::DurabilityFailed("injected sim store sync failure".into()));
+        }
+        let mut inner = self.inner.lock();
+        inner.durable = Arc::clone(&inner.committed);
+        inner.durable_freed_at = None;
+        inner.durable_tree_corrupted = false;
+        self.sync_calls.fetch_add(1, AtomicOrdering::AcqRel);
+        Ok(())
     }
 
     /// Simulates power loss: drops all uncommitted and unsynced commits, reverting the store
@@ -792,20 +811,12 @@ impl KvStore for SimKvStore {
     }
 
     fn sync(&self, _map_guard: &Self::MapReadGuard) -> Result<(), StorageError> {
-        self.sync_under_write(&())
+        self.sync_impl()
     }
 
     fn sync_under_write(&self, _map_guard: &Self::MapWriteGuard<'_>) -> Result<(), StorageError> {
-        if self.fail_next_sync.try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |n| n.checked_sub(1)).is_ok()
-        {
-            return Err(StorageError::DurabilityFailed("injected sim store sync failure".into()));
-        }
-        let mut inner = self.inner.lock();
-        inner.durable = Arc::clone(&inner.committed);
-        inner.durable_freed_at = None;
-        inner.durable_tree_corrupted = false;
-        self.sync_calls.fetch_add(1, AtomicOrdering::AcqRel);
-        Ok(())
+        self.sync_under_write_calls.fetch_add(1, AtomicOrdering::AcqRel);
+        self.sync_impl()
     }
 
     fn prepare_durable_pin<'a>(

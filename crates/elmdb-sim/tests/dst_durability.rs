@@ -642,9 +642,14 @@ fn dst_pr268_grouped_durable_pin_prevents_freelist_reuse_corruption_and_guards_u
             db_e
         };
         let tx_before_grow = gate_e.last_txnid().unwrap();
-        // `grow_map` on Fresh/unpinned Grouped DB seals AND pins `tx_before_grow` in exactly ONE sidecar write
-        // (kills `receipt.txnid >= sealed_txnid` double-seal mutant in `verify_and_seal_after_remap_locked`)!
+        // `grow_map` on Fresh/unpinned Grouped DB seals AND pins `tx_before_grow` in exactly ONE sidecar write,
+        // performing the pre-remap fsync under `MapGate::read` (0 fsyncs under `MapGate::write`, never stalling readers)!
         let _ = gate_e.grow_map(Some(128 * 1024 * 1024)).unwrap();
+        assert_eq!(
+            store_e.sync_under_write_count(),
+            0,
+            "Grouped grow_map must pre-seal under MapGate::read, not write"
+        );
         assert_eq!(store_e.durable_txnid(), tx_before_grow);
         assert_eq!(store_e.pinned_txnid(), Some(tx_before_grow), "grow_map on Fresh Grouped DB MUST acquire pin");
         let next_slot_e = gate_e.sync().unwrap().expect("sync slot");

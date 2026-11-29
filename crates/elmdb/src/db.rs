@@ -1495,8 +1495,14 @@ impl Database {
         fs::create_dir_all(parent)
             .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot create backup parent: {e}")))?;
 
+        let pid = std::process::id();
         let nonce = NEXT_STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
-        let staging = parent.join(format!(".elmdb-backup-tmp-{}-{nonce}", std::process::id()));
+        // Acquire sibling run-lock FIRST so `cleanup` drops BEFORE `_run_lock` (reverse drop order)
+        // and no concurrent backup's stray sweep can ever touch our in-flight `-tmp`/`-old` dirs.
+        let run_lock = crate::fs_publish::BackupRunLock::acquire(parent, pid, nonce)?;
+        crate::fs_publish::cleanup_stray_backup_dirs(parent, Some(run_lock.run_key()));
+
+        let staging = parent.join(format!(".elmdb-backup-tmp-{pid}-{nonce}"));
         let mut cleanup = DirCleanupGuard(Some(staging.clone()));
 
         eng.gate().copy_compacted(&staging)?;
@@ -1519,6 +1525,7 @@ impl Database {
             }
         }
         cleanup.disarm();
+        drop(run_lock);
         Ok(())
     }
 
@@ -2479,5 +2486,84 @@ mod tests {
         db3.acknowledge_restore().unwrap();
         db3.backup_into(&bak_target, BackupInto::New).unwrap();
         assert!(bak_target.join("data.mdb").exists());
+    }
+
+    #[test]
+    fn read_only_open_succeeds_on_readonly_data_mdb_and_backup_cleans_stray_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "types": {
+                "Note": {
+                    "fields": { "title": { "type": "string" } },
+                    "indexes": {}
+                }
+            },
+            "relations": {}
+        }))
+        .unwrap();
+
+        {
+            let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+            db.set_schema(&schema).unwrap();
+            db.execute_batch(&[WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("n1".into()),
+                fields: vec![("title".into(), CanonicalValue::String("hello".into()))],
+            }])
+            .unwrap();
+            db.close().unwrap();
+        }
+
+        // 1. Mark `data.mdb` read-only: `read_only: true` MUST pass `MDB_RDONLY` into `LmdbConfig`
+        //    so opening succeeds even without write permission on `data.mdb`.
+        let data_mdb = dir.path().join("data.mdb");
+        let orig_perms = fs::metadata(&data_mdb).unwrap().permissions();
+        let mut ro_perms = orig_perms.clone();
+        ro_perms.set_readonly(true);
+        fs::set_permissions(&data_mdb, ro_perms).unwrap();
+        struct RestorePerms(PathBuf, fs::Permissions);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, self.1.clone());
+            }
+        }
+        let restore_guard = RestorePerms(data_mdb.clone(), orig_perms);
+
+        let ro_db = Database::open(dir.path(), OpenOptions { read_only: true, ..OpenOptions::default() }).unwrap();
+        assert!(ro_db.get_row("n1").unwrap().is_some());
+        ro_db.close().unwrap();
+        drop(restore_guard);
+
+        // 2. Stray `.elmdb-backup-{tmp,old}-*` directories (both unlocked and lockless) are reclaimed
+        //    on the next `backup_into`, while a locked in-flight run and unrelated directories survive.
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        let bak_parent = tempfile::tempdir().unwrap();
+        let stray_tmp = bak_parent.path().join(".elmdb-backup-tmp-999999-1");
+        let stray_old = bak_parent.path().join(".elmdb-backup-old-999999-2");
+        let stray_lock = bak_parent.path().join(".elmdb-backup-run-999999-1.lock");
+        let keep_other = bak_parent.path().join("unrelated-dir");
+        fs::create_dir(&stray_tmp).unwrap();
+        fs::create_dir(&stray_old).unwrap();
+        fs::write(&stray_lock, b"").unwrap();
+        fs::create_dir(&keep_other).unwrap();
+
+        let active_lock = crate::fs_publish::BackupRunLock::acquire(bak_parent.path(), 888_888, 7).unwrap();
+        let active_tmp = bak_parent.path().join(".elmdb-backup-tmp-888888-7");
+        fs::create_dir(&active_tmp).unwrap();
+
+        let bak_target = bak_parent.path().join("live-bak");
+        db.backup_into(&bak_target, BackupInto::New).unwrap();
+        assert!(bak_target.join("data.mdb").exists());
+        assert!(!stray_tmp.exists(), "stray -tmp- dir with unlocked lockfile must be cleaned up");
+        assert!(!stray_old.exists(), "lockless stray -old- dir must be cleaned up");
+        assert!(!stray_lock.exists(), "stale unlocked backup run lockfile must be cleaned up");
+        assert!(active_tmp.exists(), "in-flight backup protected by held BackupRunLock must NOT be deleted");
+        assert!(keep_other.exists(), "unrelated sibling directory must NOT be deleted");
+
+        drop(active_lock);
+        // Once the active run's lock is dropped (simulating a crash), the next replace cleans it up!
+        db.backup_into(&bak_target, BackupInto::Backups).unwrap();
+        assert!(!active_tmp.exists(), "previously active -tmp- dir must be cleaned up after lock release");
+        db.close().unwrap();
     }
 }
