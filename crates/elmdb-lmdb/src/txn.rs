@@ -471,7 +471,7 @@ impl KvWrite for LmdbRwTxn<'_> {
             }
             for (name, dbi, flags) in self.pending_dbis.drain(..) {
                 cache.by_name.insert(name, (dbi, flags));
-                cache.by_id.insert(dbi, flags);
+                cache.insert_id(dbi, flags);
             }
         }
         let map_guard = self.map_guard.take().expect("map_guard present until commit");
@@ -530,7 +530,7 @@ impl<'a> MdbKey<'a> {
 }
 
 fn lookup_flags(inner: &LmdbEnvInner, db: SubDbHandle) -> Result<DbFlags, StorageError> {
-    inner.dbis.read().by_id.get(&db.raw()).copied().ok_or(StorageError::InvalidSubDb { handle: db.raw() })
+    inner.dbis.read().get_flags(db.raw()).ok_or(StorageError::InvalidSubDb { handle: db.raw() })
 }
 
 fn to_mdb_val(bytes: &[u8]) -> ffi::MDB_val {

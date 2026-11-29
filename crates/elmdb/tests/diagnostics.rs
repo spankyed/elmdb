@@ -106,29 +106,35 @@ fn engine_never_installs_collector_and_installed_collector_hears_every_operation
         "$schema": "https://elmdb.dev/schema/2.json",
         "types": {
             "Blob": {
-                "fields": { "payload": { "type": "string" } }
+                "fields": { "payload": { "type": "bytes" } }
             }
         }
     }))
     .unwrap();
     let db = Database::open(
         dir.path(),
-        OpenOptions { durability: DurabilityMode::Strict, map_size: Some(256 * 1024), ..Default::default() },
+        OpenOptions { durability: DurabilityMode::Strict, map_size: Some(512 * 1024), ..Default::default() },
     )
     .unwrap();
     db.set_schema(&schema).unwrap();
 
+    // Deterministic incompressible bytes (600 KiB > 512 KiB map) guarantee `MapFull` on every page size.
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut incompressible = Vec::with_capacity(600 * 1024);
+    for _ in 0..(600 * 1024) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        incompressible.push((state & 0xFF) as u8);
+    }
+
     let strict_collector = Arc::new(Collector::new(100));
     tracing::subscriber::with_default(Arc::clone(&strict_collector), || {
-        // 64 x 32 KiB = 2 MiB strictly exceeds the initial map on both 4 KiB (Linux/Windows) and 16 KiB (macOS) pages.
-        let big = "X".repeat(32 * 1024);
-        let ops: Vec<WireOp> = (0..64)
-            .map(|i| WireOp::Create {
-                type_name: "Blob".into(),
-                external_id: Some(format!("Blob-{i:04}")),
-                fields: vec![("payload".into(), CanonicalValue::String(big.clone()))],
-            })
-            .collect();
+        let ops = [WireOp::Create {
+            type_name: "Blob".into(),
+            external_id: Some("Blob-0000".into()),
+            fields: vec![("payload".into(), CanonicalValue::Bytes(incompressible))],
+        }];
         db.execute_batch(&ops).unwrap();
     });
 

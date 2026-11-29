@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::CString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -232,8 +232,23 @@ pub struct LmdbMapWriteGuard<'a> {
 
 #[derive(Default)]
 pub(crate) struct DbiCache {
-    pub(crate) by_name: HashMap<String, (ffi::MDB_dbi, DbFlags)>,
-    pub(crate) by_id: HashMap<ffi::MDB_dbi, DbFlags>,
+    pub(crate) by_name: BTreeMap<String, (ffi::MDB_dbi, DbFlags)>,
+    pub(crate) by_id: Vec<Option<DbFlags>>,
+}
+
+impl DbiCache {
+    pub(crate) fn insert_id(&mut self, dbi: ffi::MDB_dbi, flags: DbFlags) {
+        let idx = dbi as usize;
+        if idx >= self.by_id.len() {
+            self.by_id.resize(idx + 1, None);
+        }
+        self.by_id[idx] = Some(flags);
+    }
+
+    #[inline]
+    pub(crate) fn get_flags(&self, dbi: ffi::MDB_dbi) -> Option<DbFlags> {
+        self.by_id.get(dbi as usize).copied().flatten()
+    }
 }
 
 /// Long-lived raw `MDB_RDONLY` transaction pinning the last durable snapshot `D` in `lock.mdb`
@@ -907,7 +922,7 @@ fn preopen_existing_subdbs(
             }
             let flags = DbFlags { integer_key: (raw_flags & ffi::MDB_INTEGERKEY) != 0 };
             cache.by_name.insert(name, (dbi, flags));
-            cache.by_id.insert(dbi, flags);
+            cache.insert_id(dbi, flags);
         }
 
         Ok((main_dbi, cache))
@@ -1063,7 +1078,7 @@ impl KvStore for LmdbStore {
 
         for (name, dbi, flags) in opened {
             cache.by_name.insert(name, (dbi, flags));
-            cache.by_id.insert(dbi, flags);
+            cache.insert_id(dbi, flags);
         }
         Ok(())
     }
