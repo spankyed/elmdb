@@ -48,10 +48,21 @@ icu_properties_data.workspace = true
 icu_provider.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
+dhat.workspace = true
 elmdb-sim.workspace = true
 proptest.workspace = true
 proptest-state-machine.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "maintenance"
+harness = false
+
+[[bench]]
+name = "reads"
+harness = false

@@ -61,7 +61,7 @@ LAYERED_TEST_PACKAGES = {
     "elmdb-lmdb": ("elmdb",),
     "elmdb-wire": ("elmdb",),
     "elmdb-engine": ("elmdb",),
-    "elmdb-projections": ("elmdb-query", "elmdb"),
+    "elmdb-projections": ("elmdb-vec", "elmdb-query", "elmdb"),
     "elmdb-vec": ("elmdb",),
     "elmdb-query": ("elmdb",),
     "elmdb-invalidation": ("elmdb",),

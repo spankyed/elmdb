@@ -11,7 +11,7 @@
 //! - `0x02 || inv_sortable_f64(x)(8B BE) || EntityKey(8B BE)` -> `()` (descending score order!)
 //! - `0x03 || EntityKey(8B BE)` -> `()` (dirty nodes with `|r(v)| > epsilon` queued for bounded push drain)
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use elmdb_engine::{
     EdgeDelta, Engine, EntityDelta, EntityKey, IndexId, IndexKind, MaintReceipt, RelKindId, SystemDbs, TypeId,
@@ -576,8 +576,50 @@ pub fn flush_rank<S: KvStore, V: Vfs, C: Clock>(engine: &Engine<S, V, C>, index_
     Ok(total)
 }
 
+/// Runs in-memory Gauss-Southwell / cyclic ZLG pushes over a CSR graph, preserving the exact
+/// linear residual invariant `r(v) = (1 - α) + α * Σ (w/out_w) * x(u) - x(v)`.
+fn converge_in_memory(
+    offsets: &[usize],
+    targets: &[usize],
+    probs: &[f64],
+    alpha: f64,
+    eps: f64,
+    max_pushes: usize,
+) -> (Vec<f64>, Vec<f64>, usize) {
+    let n = offsets.len().saturating_sub(1);
+    let teleport = 1.0 - alpha;
+    let mut x = vec![0.0f64; n];
+    let mut r = vec![teleport; n];
+    let mut queue: VecDeque<usize> = (0..n).collect();
+    let mut in_queue = vec![true; n];
+    let mut pushes = 0usize;
+    while let Some(u) = queue.pop_front() {
+        in_queue[u] = false;
+        let delta = r[u];
+        if delta.abs() <= eps {
+            continue;
+        }
+        if pushes >= max_pushes {
+            break;
+        }
+        x[u] += delta;
+        r[u] = 0.0;
+        pushes += 1;
+        let mass = alpha * delta;
+        for e in offsets[u]..offsets[u + 1] {
+            let v = targets[e];
+            r[v] += mass * probs[e];
+            if r[v].abs() > eps && !in_queue[v] {
+                in_queue[v] = true;
+                queue.push_back(v);
+            }
+        }
+    }
+    (x, r, pushes)
+}
+
 /// Initializes a Push PageRank index from primary entities + adjacency (exact ZLG invariant holds immediately!).
-/// When `converge_now == true`, also runs ZLG pushes to convergence synchronously.
+/// When `converge_now == true`, also runs ZLG pushes to convergence synchronously in memory before writing LMDB once.
 pub fn rebuild_in_txn<W: KvMut>(
     txn: &mut W,
     dbs: &SystemDbs,
@@ -601,27 +643,64 @@ pub fn rebuild_in_txn<W: KvMut>(
         }
     }
 
-    // Pass 1: Insert all live nodes so `live_out_edges` sees full membership.
-    for &ek in &live_keys {
-        let n = RankNode { x: 0.0, r: teleport, out_weight: 0.0 };
-        save_node(txn, db, ek, None, n, meta.epsilon)?;
+    let mut key_to_idx: FxHashMap<EntityKey, usize> =
+        FxHashMap::with_capacity_and_hasher(live_keys.len(), Default::default());
+    for (idx, &ek) in live_keys.iter().enumerate() {
+        key_to_idx.insert(ek, idx);
     }
-    meta.node_count = live_keys.len() as u64;
-    txn.put(db, &[TAG_META], &meta.encode())?;
 
-    // Pass 2: Populate exact normalized `out_weight` for each live node.
-    for &ek in &live_keys {
-        let edges = live_out_edges(txn, dbs, db, ek, relations, weighted)?;
-        let (_, ow) = normalized_transitions(&edges);
-        if ow > 0.0 {
-            let n = RankNode { x: 0.0, r: teleport, out_weight: ow };
-            save_node(txn, db, ek, Some(0.0), n, meta.epsilon)?;
+    let n = live_keys.len();
+    let mut offsets: Vec<usize> = Vec::new();
+    let mut targets: Vec<usize> = Vec::new();
+    let mut probs: Vec<f64> = Vec::new();
+    let mut out_weights: Vec<f64> = vec![0.0; n];
+    if converge_now {
+        offsets.push(0);
+    }
+
+    for (u, &ek) in live_keys.iter().enumerate() {
+        let raw = scan_adj_out_raw(txn, dbs, ek, relations)?;
+        let mut filtered: Vec<(usize, f64)> = Vec::with_capacity(raw.len());
+        for (dst, w, _) in raw {
+            let ew = effective_weight(w, weighted);
+            if ew > 0.0
+                && let Some(&v) = key_to_idx.get(&dst)
+            {
+                filtered.push((v, ew));
+            }
+        }
+        if !filtered.is_empty() {
+            let max_w = filtered.iter().map(|(_, w)| *w).fold(0.0f64, f64::max);
+            let mut norm_sum = 0.0f64;
+            for &(_, w) in &filtered {
+                norm_sum += w / max_w;
+            }
+            out_weights[u] = norm_sum;
+            if converge_now {
+                for (v, w) in filtered {
+                    targets.push(v);
+                    probs.push((w / max_w) / norm_sum);
+                }
+            }
+        }
+        if converge_now {
+            offsets.push(targets.len());
         }
     }
 
-    if converge_now {
-        let max_total = live_keys.len().max(1).saturating_mul(500).min(1_000_000);
-        let _ = drain_pushes_in_txn(txn, dbs, db, relations, weighted, max_total)?;
+    let (x, r) = if converge_now {
+        let max_total = n.saturating_mul(500).min(1_000_000);
+        let (x, r, _) = converge_in_memory(&offsets, &targets, &probs, meta.damping, meta.epsilon, max_total);
+        (x, r)
+    } else {
+        (vec![0.0f64; n], vec![teleport; n])
+    };
+
+    meta.node_count = n as u64;
+    txn.put(db, &[TAG_META], &meta.encode())?;
+    for (u, &ek) in live_keys.iter().enumerate() {
+        let node = RankNode { x: x[u], r: r[u], out_weight: out_weights[u] };
+        save_node(txn, db, ek, None, node, meta.epsilon)?;
     }
     Ok(())
 }
@@ -867,4 +946,218 @@ pub fn check_rank<R: KvRead>(
         }
     }
     Ok(mismatches)
+}
+
+#[cfg(test)]
+mod rebuild_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use elmdb_engine::{
+        Cardinality, Engine, RawField, RawFieldKind, RawIndex, RawIndexKind, RawRelation, RawSchema, RawType,
+    };
+    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
+    use elmdb_storage::{BootId, DurabilityMode, KvRead};
+    use elmdb_wire::{CanonicalValue, EntityTarget, WireOp};
+
+    use super::*;
+    use crate::{BuildPolicy, ProjectionRegistry};
+
+    #[test]
+    fn converge_in_memory_enforces_budget_eps_and_requeue() {
+        // 2-cycle with self-loop on node 0: 0 -> 0 (0.5), 0 -> 1 (0.5); 1 -> 0 (1.0).
+        let offsets = [0, 2, 3];
+        let targets = [0, 1, 0];
+        let probs = [0.5, 0.5, 1.0];
+
+        // Exact push budget cutoff: max_pushes = 2 stops after exactly 2 pushes (kills += -> -=/*=, >= -> >/<).
+        let (x2, r2, pushes2) = converge_in_memory(&offsets, &targets, &probs, 0.85, 1e-6, 2);
+        assert_eq!(pushes2, 2);
+        assert!(x2[0] > 0.0 && x2[1] > 0.0);
+        assert!(r2[0] > 1e-6);
+
+        // Zero budget: 0 pushes, x stays 0.0, r stays 1 - alpha.
+        let (x0, r0, pushes0) = converge_in_memory(&offsets, &targets, &probs, 0.85, 1e-6, 0);
+        assert_eq!(pushes0, 0);
+        assert_eq!(x0, vec![0.0, 0.0]);
+        assert!((r0[0] - 0.15).abs() < 1e-12);
+
+        // Exact eps cutoff: when eps == (1.0 - alpha), delta.abs() <= eps skips all pushes (kills <= -> <).
+        let exact_teleport = 1.0 - 0.85_f64;
+        let (xe, _, pushese) = converge_in_memory(&offsets, &targets, &probs, 0.85, exact_teleport, 100);
+        assert_eq!(pushese, 0);
+        assert_eq!(xe, vec![0.0, 0.0]);
+
+        // Full convergence: every residual |r[v]| <= eps, and exact stationary distribution holds:
+        // x0 = 0.15 + 0.85*(0.5*x0 + x1), x1 = 0.15 + 0.85*(0.5*x0) => x0 > x1 > 0.
+        let (xf, rf, pushes_full) = converge_in_memory(&offsets, &targets, &probs, 0.85, 1e-6, 10_000);
+        assert!(pushes_full > 10);
+        assert!(rf.iter().all(|v| v.abs() <= 1e-6), "unconverged residuals: {rf:?}");
+        assert!(xf[0] > xf[1] && xf[1] > 0.0);
+        let expected_x0 = 0.15 + 0.85 * (0.5 * xf[0] + xf[1]);
+        let expected_x1 = 0.15 + 0.85 * (0.5 * xf[0]);
+        assert!((xf[0] - expected_x0).abs() < 1e-5);
+        assert!((xf[1] - expected_x1).abs() < 1e-5);
+
+        // Empty graph: 0 pushes, empty outputs.
+        let (x_empty, r_empty, p_empty) = converge_in_memory(&[0], &[], &[], 0.85, 1e-6, 100);
+        assert_eq!((x_empty.len(), r_empty.len(), p_empty), (0, 0, 0));
+    }
+
+    #[test]
+    fn rebuild_in_txn_converges_weighted_graph_and_supports_deferred_mode() {
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([1; 16]));
+        let clock = SimClock::new(1_000);
+        let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+        let (engine, _) = Engine::open_with_options(
+            store,
+            vfs,
+            clock,
+            std::path::PathBuf::from("/sim-rank-rebuild"),
+            DurabilityMode::Unsafe,
+            reg,
+            false,
+        )
+        .unwrap();
+
+        let mut fields = BTreeMap::new();
+        fields.insert("name".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+        let mut indexes = BTreeMap::new();
+        indexes.insert(
+            "r".into(),
+            RawIndex { kind: RawIndexKind::Rank { relations: vec!["refs".into()], weighted: true } },
+        );
+        let mut types = BTreeMap::new();
+        types.insert("Doc".into(), RawType { fields, indexes, ..Default::default() });
+        let mut relations = BTreeMap::new();
+        relations.insert(
+            "refs".into(),
+            RawRelation { cardinality: Cardinality::ManyToMany, acyclic: false, weighted: true, ..Default::default() },
+        );
+        engine.set_schema(&RawSchema { types, relations }).unwrap();
+
+        // Graph with cycle, self-loop, extreme positive weights, zero-weight edge, and trashed node.
+        engine
+            .execute_batch(&[
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("a".into()),
+                    fields: vec![("name".into(), CanonicalValue::String("a".into()))],
+                },
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("b".into()),
+                    fields: vec![("name".into(), CanonicalValue::String("b".into()))],
+                },
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("c".into()),
+                    fields: vec![("name".into(), CanonicalValue::String("c".into()))],
+                },
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("trashed".into()),
+                    fields: vec![("name".into(), CanonicalValue::String("t".into()))],
+                },
+                // a -> b (weight 3.0), a -> a (self-loop, weight 1.0), a -> c (weight 0.0, ignored!)
+                WireOp::Link {
+                    source: EntityTarget::ExternalId("a".into()),
+                    rel_kind: "refs".into(),
+                    target: EntityTarget::ExternalId("b".into()),
+                    weight: Some(3.0_f64.to_bits()),
+                    info: None,
+                },
+                WireOp::Link {
+                    source: EntityTarget::ExternalId("a".into()),
+                    rel_kind: "refs".into(),
+                    target: EntityTarget::ExternalId("a".into()),
+                    weight: Some(1.0_f64.to_bits()),
+                    info: None,
+                },
+                WireOp::Link {
+                    source: EntityTarget::ExternalId("a".into()),
+                    rel_kind: "refs".into(),
+                    target: EntityTarget::ExternalId("c".into()),
+                    weight: Some(0.0_f64.to_bits()),
+                    info: None,
+                },
+                // b -> a (weight 1e308, tests overflow-proof normalization) and b -> trashed (ignored after trash!)
+                WireOp::Link {
+                    source: EntityTarget::ExternalId("b".into()),
+                    rel_kind: "refs".into(),
+                    target: EntityTarget::ExternalId("a".into()),
+                    weight: Some(1e308_f64.to_bits()),
+                    info: None,
+                },
+                WireOp::Link {
+                    source: EntityTarget::ExternalId("b".into()),
+                    rel_kind: "refs".into(),
+                    target: EntityTarget::ExternalId("trashed".into()),
+                    weight: Some(5.0_f64.to_bits()),
+                    info: None,
+                },
+                WireOp::Trash { target: EntityTarget::ExternalId("trashed".into()) },
+            ])
+            .unwrap();
+
+        let schema = engine.schema();
+        let def = schema.indexes.iter().find(|i| i.name == "r").unwrap();
+        let IndexKind::Rank { relations: rel_ids, weighted } = &def.kind else { panic!("expected Rank") };
+
+        let spec = RankSpec { type_id: def.type_id, relations: rel_ids, weighted: *weighted };
+
+        // 1. Test `converge_now = true` WITHOUT any follow-up drain!
+        engine
+            .run_maintenance_write(|txn, _, dbs| {
+                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                rebuild_in_txn(txn, dbs, db, def.type_id, rel_ids, *weighted, true)?;
+
+                // Must ALREADY be converged with 0 dirty nodes needing pushes!
+                let remaining = drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 100)?;
+                assert_eq!(remaining, 0, "converge_now=true must converge inside rebuild_in_txn");
+
+                let bound = l1_error_bound(txn, db)?;
+                assert!(bound < 1e-4, "expected tight L1 error bound, got {bound}");
+
+                let mismatches = check_rank(txn, dbs, Some(db), def.id, &def.name, spec)?;
+                assert!(mismatches.is_empty(), "check_rank failed: {mismatches:?}");
+
+                // Because a -> c has weight 0.0 (ignored), c receives only teleport (0.15) while a & b get cycle mass.
+                let top = scan_ranked(txn, db, false, None)?;
+                assert_eq!(top.len(), 3);
+                assert!(top[0].1 > 0.5 && top[1].1 > 0.5 && (top[2].1 - 0.15).abs() < 1e-5, "scores={top:?}");
+                Ok(())
+            })
+            .unwrap();
+
+        // 2. Test `converge_now = false`: leaves x == 0.0, r == 0.15, TAG_DIRTY populated, and valid out_weight.
+        engine
+            .run_maintenance_write(|txn, _, dbs| {
+                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                rebuild_in_txn(txn, dbs, db, def.type_id, rel_ids, *weighted, false)?;
+
+                let mismatches = check_rank(txn, dbs, Some(db), def.id, &def.name, spec)?;
+                assert!(mismatches.is_empty(), "deferred check_rank failed: {mismatches:?}");
+
+                let top = scan_ranked(txn, db, false, None)?;
+                assert_eq!(top.len(), 3);
+                assert!(top.iter().all(|&(_, score)| score == 0.0), "converge_now=false must leave x=0: {top:?}");
+
+                // Every live node must be dirty so background drain converges them.
+                let mut cur = txn.cursor(db)?;
+                let mut dirty_cnt = 0usize;
+                let mut step = cur.seek_ge(&[TAG_DIRTY])?;
+                while let Some((k, _)) = step {
+                    if k.first() != Some(&TAG_DIRTY) {
+                        break;
+                    }
+                    dirty_cnt += 1;
+                    step = cur.next()?;
+                }
+                assert_eq!(dirty_cnt, 3);
+                Ok(())
+            })
+            .unwrap();
+    }
 }

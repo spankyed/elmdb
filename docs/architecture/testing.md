@@ -181,6 +181,34 @@ python3 scripts/mutants-models.py durability
   specs) plus integration specs (`vitest.integration.config.ts`) packing `@elmdb/ears` into a clean consumer with no
   `@types/node` on TypeScript 5.7+. `npm run api:check -w @elmdb/ears` locks public declarations via API Extractor.
 
+## Benchmarks, heap bounds & measurement fidelity
+
+Every benchmark verifies its answer against a deterministic oracle before measuring so a broken optimization never
+produces a fast wrong number:
+
+- **Shared Rust fixtures (`crates/elmdb/tests/support/{mod.rs,reads.rs}`) & refusal guard
+  (`crates/elmdb/tests/read_measurements.rs`):** deterministic corpus generators (`ELMDB_BENCH_ROWS`, default `1000`,
+  supports `1000,10000`) and a 10,000-row message store (`field`, `page`, `page_projected`, `all_rows`).
+  `read_measurements.rs` mutates a single middle row (`Message-00000742`) without changing row count or string length
+  and asserts every workload refuses to measure the altered fixture.
+- **Criterion suites (`crates/elmdb/benches/{maintenance.rs,reads.rs}`):** aligned benchmark IDs (`key_encode`,
+  `wire_encode`, `maintenance/{value_rebuild,text_rebuild,export}`, `indexed_limit`, `graph/*`, `read_bytes/*`) so
+  `cargo xtask compare` pairs revisions automatically. Smoke-tested with `-- --test` in `ci.yml`'s `heap` job.
+- **Isolated `dhat` heap-growth gate (`crates/elmdb/tests/maintenance_heap.rs`, `ci.yml` `heap` job):** dedicated
+  `--release` executable (`#[global_allocator] dhat::Alloc`) bounding peak heap for streaming `visit_primary` export,
+  selected Value/Text/Vector rebuilds, full rebuild/check (`6k -> 12k`), all graph algorithms (`5k -> 10k`), and
+  open-handle kept heap (`graphKept`, `rankIndexKept`, proving `CommitRing` stays O(1) at arbitrary corpus size).
+- **Rust/Node cross-validated read profile (`crates/elmdb/examples/read-allocations.rs`,
+  `crates/elmdb-node/bench/reads.mjs`, `scripts/{check-read-profile.py,test-read-profile.py}`):** runs in `ci.yml`'s
+  `repo` job (`read-profile-smoke` artifact) and asserts byte-identical canonical answer SHA-256 digests between Rust
+  `dhat` allocation counts and Node N-API timing runs.
+- **Head-to-head SQLite & recovery benchmarks (`crates/elmdb-node/bench/against-sqlite.mjs`,
+  `scripts/measure-recovery.mjs`):** compares elmdb v2 against Node's built-in `node:sqlite` (WAL + FTS5) with exact
+  answer agreement (`--notes 2000` smoke-tested in `ci.yml`'s `repo` job), and profiles fresh-process recovery, rebuild,
+  backup, dump, and load latency/RSS/disk usage.
+- **`@elmdb/ears` benchmarks (`packages/ears/bench/{ears.bench.ts,text.bench.ts,heap.ts,watch-stress.ts}`):** run via
+  `npm run bench -w @elmdb/ears`, `npm run bench:heap -w @elmdb/ears`, and `npm run bench:watch -w @elmdb/ears`.
+
 ## Build directories & temporary files
 
 - `.cargo/config.toml` points `TMPDIR` / `TMP` / `TEMP` at the checkout's `tmp/` directory.
@@ -190,7 +218,7 @@ python3 scripts/mutants-models.py durability
 
 ## Platforms & releases
 
-- **`ci.yml`** runs Linux checks (`checks`, `repo`, `loom`, `shuttle`), fast-tier platforms (`macos-15` arm64,
+- **`ci.yml`** runs Linux checks (`checks`, `heap`, `repo`, `loom`, `shuttle`), fast-tier platforms (`macos-15` arm64,
   `windows-latest` x64 via `platforms.yml`), and `@elmdb/ears` across Linux/macOS/Windows; `ci-pass` gates merges.
 - **`full.yml`** runs the complete platform matrix (Linux glibc/musl x64 & arm64, macOS arm64 & x64, Windows x64)
   testing each built binary across Node 22.17.0, Node 24, and Electron 37.2.4 (`scripts/runtime-binding.cjs`);
