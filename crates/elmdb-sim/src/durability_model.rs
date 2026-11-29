@@ -322,3 +322,92 @@ fn grouped_pin_race_and_map_resized_retries_safely_under_concurrency() {
         assert!(pinned2 <= slot2.txnid, "pin {pinned2} must never exceed sealed txnid {}", slot2.txnid);
     });
 }
+
+#[test]
+fn fresh_grouped_grow_map_pins_before_releasing_map_read_under_racing_writes() {
+    explore(|| {
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x71; 16]));
+        let dir = Path::new("/sim-fresh-grow-race");
+        let (gate, rep) =
+            DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Grouped).expect("fresh open");
+        assert_eq!(rep.status, RecoveryStatus::Fresh);
+        assert_eq!(store.pinned_txnid(), Some(0), "Fresh Grouped open must pin txnid 0");
+        let gate = Arc::new(gate);
+
+        // Commit 1 unsynced txn on the Fresh DB, then race `grow_map` against 3 concurrent commits
+        // so that if Phase 1 failed to install a durable pin before releasing `MapGate::read`, the
+        // 3 racing commits could advance past LMDB's freelist reuse threshold before Phase 2.
+        let db = {
+            let mut w = gate.begin_write().expect("seed write");
+            let db = w.open_subdb("data", DbFlags::DEFAULT).expect("subdb");
+            w.put(db, b"seed", b"v0").expect("put");
+            w.commit().expect("commit");
+            db
+        };
+
+        let t_grow = {
+            let gate = Arc::clone(&gate);
+            thread::spawn(move || gate.grow_map(Some(128 * 1024 * 1024)).expect("grow_map must succeed"))
+        };
+        let t_writers = {
+            let gate = Arc::clone(&gate);
+            thread::spawn(move || {
+                for i in 0u8..3 {
+                    let mut w = gate.begin_write().expect("racing write");
+                    w.put(db, &[b'r', i], &[i]).expect("put");
+                    w.commit().expect("commit");
+                }
+            })
+        };
+
+        let _ = t_grow.join().unwrap();
+        t_writers.join().unwrap();
+
+        let durable = store.durable_txnid();
+        let pinned = store.pinned_txnid().expect("Grouped DB must remain pinned after grow_map");
+        assert!(durable >= 1, "grow_map must seal seed commit");
+        assert!(pinned <= durable, "pin {pinned} must never exceed durable txnid {durable}");
+    });
+}
+
+#[test]
+fn strict_commit_and_adopt_resized_map_maintain_linearizability() {
+    explore(|| {
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x82; 16]));
+        let dir = Path::new("/sim-strict-adopt");
+        let (gate, _) =
+            DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Strict).expect("strict open");
+        let gate = Arc::new(gate);
+
+        let db = {
+            let mut w = gate.begin_write().expect("init write");
+            let db = w.open_subdb("data", DbFlags::DEFAULT).expect("subdb");
+            w.put(db, b"init", b"1").expect("put");
+            w.commit().expect("strict commit");
+            db
+        };
+
+        store.inject_read_map_resized(1);
+        let t_read = {
+            let gate = Arc::clone(&gate);
+            thread::spawn(move || {
+                let ro = gate.begin_read().expect("begin_read adopts MapResized");
+                assert_eq!(ro.get(db, b"init").unwrap(), Some(b"1".as_slice()));
+            })
+        };
+        let t_write = {
+            let gate = Arc::clone(&gate);
+            thread::spawn(move || {
+                let mut w = gate.begin_write().expect("strict write");
+                w.put(db, b"k2", b"2").expect("put");
+                let r = w.commit().expect("strict commit");
+                assert!(r.txnid >= 2);
+            })
+        };
+        t_read.join().unwrap();
+        t_write.join().unwrap();
+        assert_eq!(store.durable_txnid(), gate.last_txnid().unwrap());
+    });
+}

@@ -636,7 +636,7 @@ fn dst_pr268_grouped_durable_pin_prevents_freelist_reuse_corruption_and_guards_u
         let (gate_e, rep_e) =
             DurabilityGate::open(store_e.clone(), vfs_e.clone(), &dir_e, DurabilityMode::Grouped).unwrap();
         assert_eq!(rep_e.status, RecoveryStatus::Fresh);
-        assert_eq!(store_e.pinned_txnid(), None);
+        assert_eq!(store_e.pinned_txnid(), Some(0), "Fresh Grouped open must pin txnid 0");
 
         let db_e = {
             let mut tx = gate_e.begin_write().unwrap();
@@ -1045,4 +1045,95 @@ fn pr273_review_durability_reboot_stamp_root_corrupt_and_slot_parity() {
     assert_ne!(s1.seq % 2, s0.seq % 2, "next sidecar seal must target the opposite slot");
     let after = vfs3.read_at(&sidecar3, 0, SYNC_SLOT_BYTES * 2).unwrap();
     assert_eq!(&after[0..s0.encode().len()], &s0.encode()[..], "sole valid slot 0 must remain intact");
+}
+
+#[test]
+fn pr273_adversarial_surface1_regressions() {
+    use elmdb_storage::{KvStore, SYNC_FILE_BYTES, SYNC_SIDECAR_NAME, SYNC_SLOT_BYTES, SyncSlot};
+
+    // 1. P2-2: `SameBootUnsyncedTail` in `Strict` mode seals immediately so a subsequent reboot
+    //    recovers `RebootVerified` instead of `UnsyncedAfterReboot`.
+    {
+        let vfs = SimVfs::new(BootId([0x11; 16]));
+        let store = SimKvStore::new(SimKvConfig::default());
+        let dir = Path::new("/strict-same-boot-tail");
+        let (grp, _) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Grouped).unwrap();
+        let db = {
+            let mut tx = grp.begin_write().unwrap();
+            let d = tx.open_subdb("d", DbFlags::DEFAULT).unwrap();
+            tx.put(d, b"k", b"v1").unwrap();
+            tx.commit().unwrap();
+            d
+        };
+        grp.sync().unwrap();
+        {
+            let mut tx = grp.begin_write().unwrap();
+            tx.put(db, b"k", b"v2").unwrap();
+            tx.commit().unwrap();
+        }
+        drop(grp);
+
+        let (strict, rep) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Strict).unwrap();
+        assert_eq!(rep.status, RecoveryStatus::SameBootUnsyncedTail);
+        assert_eq!(store.durable_txnid(), rep.observed_txnid, "Strict open must seal SameBootUnsyncedTail");
+        drop(strict);
+
+        // Reboot with zero new writes -> MUST be RebootVerified, NOT UnsyncedAfterReboot!
+        let mut rng = SimRng::seeded(0x51A7);
+        vfs.crash_power_loss(&mut rng, true);
+        let (_, rep_reboot) = DurabilityGate::open(store, vfs, dir, DurabilityMode::Strict).unwrap();
+        assert_eq!(rep_reboot.status, RecoveryStatus::RebootVerified);
+    }
+
+    // 2. P1-1: Wrong-parity sidecar slot (`seq = 1` stored in slot 0) is rejected by `read_sidecar_best`.
+    {
+        let vfs = SimVfs::new(BootId([0x22; 16]));
+        let store = SimKvStore::new(SimKvConfig::default());
+        let dir = Path::new("/bad-parity-sidecar");
+        let (gate, _) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Strict).unwrap();
+        {
+            let mut tx = gate.begin_write().unwrap();
+            let d = tx.open_subdb("d", DbFlags::DEFAULT).unwrap();
+            tx.put(d, b"a", b"1").unwrap();
+            tx.commit().unwrap();
+        }
+        let receipt = store.active_receipt().unwrap();
+        drop(gate);
+        let bad_slot =
+            SyncSlot { seq: 1, txnid: receipt.txnid, boot_id: vfs.boot_id(), roots_sha256: receipt.roots_sha256 };
+        let mut raw = vec![0u8; SYNC_FILE_BYTES];
+        // Put odd seq=1 into slot 0 (even slot) and leave slot 1 zeroed -> neither slot valid -> Corrupted!
+        raw[0..SYNC_SLOT_BYTES].copy_from_slice(&bad_slot.encode());
+        let sc = dir.join(SYNC_SIDECAR_NAME);
+        vfs.write_all(&sc, &raw).unwrap();
+        vfs.sync_file(&sc).unwrap();
+        let err = DurabilityGate::open(store, vfs, dir, DurabilityMode::Strict).err().unwrap();
+        assert!(matches!(err, StorageError::Corrupted(_)), "wrong-parity slot must be rejected, got {err:?}");
+    }
+
+    // 3. P2-4: `SimVfs::crash_power_loss` on an fsynced + atomically renamed file without parent dir sync
+    //    chooses atomically between absent and complete bytes (never a torn partial page).
+    {
+        let payload = vec![0xABu8; 8192];
+        let mut saw_absent = false;
+        let mut saw_full = false;
+        for seed in 0..64u64 {
+            let vfs = SimVfs::new(BootId([0x33; 16]));
+            let tmp = Path::new("/atomic-dir/.tmp");
+            let dst = Path::new("/atomic-dir/synced.v2");
+            vfs.write_all(tmp, &payload).unwrap();
+            vfs.sync_file(tmp).unwrap();
+            vfs.rename(tmp, dst).unwrap();
+            let mut rng = SimRng::seeded(seed);
+            let torn = vfs.crash_power_loss(&mut rng, true);
+            assert_eq!(torn, 0, "fsynced + renamed file must never produce torn page writes");
+            if vfs.exists(dst) {
+                assert_eq!(vfs.read_file(dst).unwrap(), payload);
+                saw_full = true;
+            } else {
+                saw_absent = true;
+            }
+        }
+        assert!(saw_absent && saw_full, "atomic crash must observe both absent and full outcomes");
+    }
 }

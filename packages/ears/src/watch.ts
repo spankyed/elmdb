@@ -536,7 +536,7 @@ export class WatchPump implements WatchController {
       tick = this.#db.tickWatches(nowMs);
     } catch (err) {
       this.#handlePumpReadError(err);
-      return undefined;
+      return this.#stopped ? undefined : INITIAL_TRANSIENT_BACKOFF_MS;
     }
     if (tick.dueIds.length === 0 && tick.nextWakeDelayMs === null) {
       return undefined;
@@ -597,14 +597,23 @@ export class WatchPump implements WatchController {
     }
   }
 
-  #handlePumpReadError(err: unknown): void {
+  #handlePumpReadError(err: unknown): boolean {
     const earsErr = toEarsError(err);
     if (WATCH_ERROR_POLICY[earsErr.code] === 'fatal_handle' || earsErr.code === 'CLOSED') {
       this.#failStopHandle(earsErr);
       if (!this.#pumping) {
         this.#notifySettledIfReady();
       }
+      return true;
     }
+    if (this.#onWatchError) {
+      try {
+        this.#onWatchError(earsErr);
+      } catch {
+        // Isolate throwing global error handler during pump reads.
+      }
+    }
+    return false;
   }
 
   #safeAbortWatchRun(watchId: number, nowMs: number): void {
@@ -653,19 +662,24 @@ export class WatchPump implements WatchController {
           }
         }
         const elapsedTurnMs = Math.max(0, nowMs - turnStart);
+        // Enforce the cooperative turn slice across both healthy and backed-off drains.
+        if (scheduleTail && ran > 0 && elapsedTurnMs >= this.#turnSliceMs) {
+          nextWakeDelayMs = 0;
+          break;
+        }
         let watchId: number | undefined;
 
         if (this.#hasBlockedEntries(nowMs, failedThisTurn)) {
-          // Enforce the 8ms cooperative turn slice even when another watch is backed off!
-          if (scheduleTail && ran > 0 && elapsedTurnMs >= this.#turnSliceMs) {
-            nextWakeDelayMs = 0;
-            break;
-          }
           let tick;
           try {
             tick = this.#db.tickWatches(nowMs);
           } catch (tickErr) {
-            this.#handlePumpReadError(tickErr);
+            if (!this.#handlePumpReadError(tickErr)) {
+              nextWakeDelayMs =
+                nextWakeDelayMs === undefined
+                  ? INITIAL_TRANSIENT_BACKOFF_MS
+                  : Math.min(nextWakeDelayMs, INITIAL_TRANSIENT_BACKOFF_MS);
+            }
             break;
           }
           let dbFailed = false;
@@ -682,7 +696,12 @@ export class WatchPump implements WatchController {
               try {
                 began = this.#db.beginWatchRun(candidate);
               } catch (beginErr) {
-                this.#handlePumpReadError(beginErr);
+                if (!this.#handlePumpReadError(beginErr)) {
+                  nextWakeDelayMs =
+                    nextWakeDelayMs === undefined
+                      ? INITIAL_TRANSIENT_BACKOFF_MS
+                      : Math.min(nextWakeDelayMs, INITIAL_TRANSIENT_BACKOFF_MS);
+                }
                 dbFailed = true;
                 break;
               }
@@ -711,7 +730,12 @@ export class WatchPump implements WatchController {
           try {
             due = this.#db.nextDueWatch(nowMs, elapsedTurnMs);
           } catch (dueErr) {
-            this.#handlePumpReadError(dueErr);
+            if (!this.#handlePumpReadError(dueErr)) {
+              nextWakeDelayMs =
+                nextWakeDelayMs === undefined
+                  ? INITIAL_TRANSIENT_BACKOFF_MS
+                  : Math.min(nextWakeDelayMs, INITIAL_TRANSIENT_BACKOFF_MS);
+            }
             break;
           }
           if (due.watchId === undefined) {

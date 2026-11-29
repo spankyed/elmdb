@@ -117,7 +117,17 @@ fn acquire_event(name: &str) -> io::Result<Claim> {
 
 #[cfg(windows)]
 fn acquire_claim() -> io::Result<Claim> {
-    acquire_event(&format!("Local\\elmdb-binding-{}", std::process::id()))
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    let mut creation = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut exit = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    // SAFETY: `GetCurrentProcess()` returns a valid pseudo-handle and all 4 FILETIME out-pointers are valid.
+    let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut creation, &mut exit, &mut kernel, &mut user) };
+    let created = if ok != 0 { ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64) } else { 0 };
+    acquire_event(&format!("Local\\elmdb-binding-{}-{created}", std::process::id()))
 }
 
 /// Keep the accepted Windows image and its static claim mapped after its first worker unloads it. A leaked claim

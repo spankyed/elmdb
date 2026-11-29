@@ -12,7 +12,7 @@ import type {
 } from 'elmdb';
 import { createBatchWriter, encodeBatch, isThenable, runSyncCallback, type BatchWriter, type LinkOptions } from './batch.ts';
 import type { CommitDelta, EarsDatabase, EdgeDirection } from './database.ts';
-import { EarsError, toEarsError } from './errors.ts';
+import { EarsError, isEarsError, toEarsError } from './errors.ts';
 import type { EarsOperationObserver } from './observer.ts';
 import { createQueryRoot, type EntityRow, type QueryRoot } from './query.ts';
 import { createSystemClock, WatchPump, type AfterClock, type EarsClock, type WatchController } from './watch.ts';
@@ -534,7 +534,13 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
               userError = err;
               throw err;
             }
-            if (isThenable(result)) {
+            let thenable = false;
+            try {
+              thenable = isThenable(result);
+            } catch (err) {
+              throw toEarsError(err, 'INVALID_ARGUMENT');
+            }
+            if (thenable) {
               throw new EarsError(
                 'ASYNC_CALLBACK_FORBIDDEN',
                 'transact() callbacks must be synchronous (Promises and async callbacks are forbidden)',
@@ -556,7 +562,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
             outcome: 'aborted',
             requestBytes: 0,
             responseBytes: 0,
-            ...(error instanceof EarsError && { errorCode: error.code }),
+            ...(isEarsError(error) && { errorCode: error.code }),
           });
           throw error;
         }

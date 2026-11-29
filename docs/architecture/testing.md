@@ -147,8 +147,9 @@ workspace target directory.
 ## Sanitizers (Miri, ASan, UBSan)
 
 `.github/workflows/sanitizers.yml` runs weekly and on dispatch:
-- Nightly **Miri** on targeted pure-Rust unit tests (wire codecs, `ExactSum`, interval/read-set tracking, graph
-  algorithms).
+- Nightly **Miri** on pure-Rust unit tests across `elmdb-wire`, `elmdb-storage`, `elmdb-projections`, `elmdb-vec`,
+  `elmdb-query`, `elmdb-invalidation` (unit tests + sans-I/O scheduler suite), and `elmdb-sim` without crossing LMDB or
+  zstd C FFI.
 - Nightly Linux **ASan + UBSan** (`CC=clang`, `-fno-sanitize=alignment` for LMDB's 2-byte-aligned `EVEN(n)` pointers)
   across Rust and the bundled C libraries (`lmdb-master-sys`, `zstd-sys`).
 

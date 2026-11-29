@@ -3611,3 +3611,122 @@ fn pr273_review_list_coercion_close_duration_max_and_purge_grow() {
     // 2. `close_within(Some(Duration::MAX))` MUST NOT panic on `Instant::now() + Duration::MAX` overflow!
     db.close_within(Some(std::time::Duration::MAX)).unwrap();
 }
+
+#[test]
+fn pr273_adversarial_surface4_regressions() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+
+    // Schema with User + Post(author: Ref<User>, age: String -> archived -> revived as Integer).
+    let mut schema = Schema::default();
+    schema.types.insert("User".into(), TypeDefinition::default());
+    let mut post_fields = BTreeMap::new();
+    post_fields.insert(
+        "author".into(),
+        FieldDefinition {
+            kind: FieldSpec::Ref {
+                to: vec!["User".into()],
+                on_delete: elmdb::protocol::ProtocolOnDelete::AllowDangling,
+            },
+            optional: true,
+            nullable: true,
+        },
+    );
+    post_fields.insert("age".into(), FieldDefinition { kind: FieldSpec::String, optional: true, nullable: true });
+    post_fields.insert("count".into(), FieldDefinition { kind: FieldSpec::Integer, optional: true, nullable: true });
+    schema.types.insert("Post".into(), TypeDefinition { fields: post_fields, ..Default::default() });
+    db.set_schema(&schema).unwrap();
+
+    // P0-2: Watch filtering on `author == "alice"` when 0 posts match -> destroy "alice" and recreate "alice"
+    // with a new EntityKey, then create a Post referencing the new "alice" -> watch MUST be invalidated!
+    db.execute_batch(&[WireOp::Create { type_name: "User".into(), external_id: Some("alice".into()), fields: vec![] }])
+        .unwrap();
+    let spec = QuerySpec {
+        source: QuerySource::Type { type_name: "Post".into(), include_trashed: false },
+        steps: vec![QueryStep::Filter {
+            expr: QueryFilter::Eq { field: "author".into(), value: serde_json::json!("alice") },
+        }],
+        terminal: Some(QueryTerminal::Ids),
+        explain: false,
+    };
+    let (wid, init) = db.register_query_watch(&spec, elmdb_invalidation::WatchPolicy::default(), 100).unwrap();
+    assert!(matches!(init.body, QueryAnswerBody::Ids { ref ids } if ids.is_empty()));
+
+    // Destroy "alice" -> Tier-1 point-entity watch recorded during compile_query_spec MUST dirty `wid`!
+    db.execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("alice".into()) }]).unwrap();
+    let tick1 = db.tick_watches(200);
+    assert!(tick1.due_ids.contains(&wid), "destroying resolved ext_id target must dirty watch");
+
+    // Recreate "alice" with a new EntityKey and create a Post pointing to the new "alice".
+    db.execute_batch(&[
+        WireOp::Create { type_name: "User".into(), external_id: Some("alice".into()), fields: vec![] },
+        WireOp::Create {
+            type_name: "Post".into(),
+            external_id: Some("p1".into()),
+            fields: vec![
+                ("author".into(), CanonicalValue::String("alice".into())),
+                ("age".into(), CanonicalValue::String("legacy-text".into())),
+                ("count".into(), CanonicalValue::Int(5)),
+            ],
+        },
+    ])
+    .unwrap();
+    let (rerun_ans, changed) = db.rerun_query_watch(wid, &spec, 300, 1).unwrap();
+    assert!(changed);
+    assert!(matches!(rerun_ans.body, QueryAnswerBody::Ids { ref ids } if ids == &vec!["p1".to_string()]));
+
+    // P2-13: Coercing whole float `5.0` on `Integer` field matches `Int(5)`, and >128 nesting returns ValidationFailed.
+    let q_int = QuerySpec {
+        source: QuerySource::Type { type_name: "Post".into(), include_trashed: false },
+        steps: vec![QueryStep::Filter {
+            expr: QueryFilter::Eq { field: "count".into(), value: serde_json::json!(5.0) },
+        }],
+        terminal: Some(QueryTerminal::Ids),
+        explain: false,
+    };
+    assert!(matches!(
+        db.execute_query_spec(&q_int, ExecBudgets::default()).unwrap().body,
+        QueryAnswerBody::Ids { ref ids } if ids == &vec!["p1".to_string()]
+    ));
+
+    // P1-6: Archive `age: String`, then revive `age: Integer` (retiring `__archived_*_age`), then dump + load!
+    let mut s_no_age = schema.clone();
+    s_no_age.types.get_mut("Post").unwrap().fields.remove("age");
+    db.set_schema(&s_no_age).unwrap();
+    let mut s_int_age = s_no_age.clone();
+    s_int_age
+        .types
+        .get_mut("Post")
+        .unwrap()
+        .fields
+        .insert("age".into(), FieldDefinition { kind: FieldSpec::Integer, optional: true, nullable: true });
+    db.set_schema(&s_int_age).unwrap();
+    db.execute_batch(&[WireOp::Patch {
+        target: EntityTarget::ExternalId("p1".into()),
+        fields: vec![("age".into(), CanonicalValue::Int(42))],
+    }])
+    .unwrap();
+
+    let dump_dir = tempfile::tempdir().unwrap();
+    let dump_file = dump_dir.path().join("retired.json");
+    let loaded_dir = dump_dir.path().join("loaded");
+    elmdb::dump::dump(&db, &dump_file).unwrap();
+    elmdb::dump::load(&dump_file, &loaded_dir).unwrap();
+    let loaded = Database::open(&loaded_dir, OpenOptions::default()).unwrap();
+    let p1 = loaded.get_row("p1").unwrap().unwrap();
+    assert_eq!(p1.fields.get("age"), Some(&CanonicalValue::Int(42)));
+    assert!(
+        p1.fields
+            .iter()
+            .any(|(k, v)| k.starts_with("__archived_") && v == &CanonicalValue::String("legacy-text".into())),
+        "retired __archived_* field must round-trip losslessly across dump/load: {:?}",
+        p1.fields
+    );
+    loaded.close().unwrap();
+
+    // P2-11: `purge_archived` on a read-only handle MUST fail with ErrorCode::ReadOnly.
+    db.close().unwrap();
+    let ro = Database::open(dir.path(), OpenOptions { read_only: true, ..Default::default() }).unwrap();
+    assert_eq!(ro.purge_archived("User").unwrap_err().code, ErrorCode::ReadOnly);
+    ro.close().unwrap();
+}

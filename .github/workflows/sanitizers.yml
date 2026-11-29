@@ -1,7 +1,7 @@
 # Targeted Miri and Linux AddressSanitizer / UndefinedBehaviorSanitizer runs: weekly, and on a dispatch.
 #
-# Miri checks the pure-Rust v2 modules (`elmdb-wire`, `elmdb-storage`, `elmdb-projections`, `elmdb-vec`,
-# and sans-I/O `elmdb-invalidation` scheduler) without crossing LMDB or zstd C FFI.
+# Miri checks the pure-Rust v2 crates (`elmdb-wire`, `elmdb-storage`, `elmdb-projections`, `elmdb-vec`,
+# `elmdb-query`, `elmdb-invalidation`, and `elmdb-sim`) without crossing LMDB or zstd C FFI.
 #
 # ASan + UBSan instruments both Rust (`-Zsanitizer=address`) and the bundled C libraries (`lmdb-master-sys`,
 # `zstd-sys`) across real LMDB transactions, map growth, durability sidecars, compression, and full v2 E2E suites.
@@ -69,6 +69,9 @@ jobs:
           run_miri elmdb-storage --lib
           run_miri elmdb-projections --lib
           run_miri elmdb-vec --lib
+          run_miri elmdb-query --lib
+          run_miri elmdb-invalidation --lib
+          run_miri elmdb-sim --lib
           run_miri elmdb-invalidation --test invalidation_dst -- --exact sans_io_scheduler_adaptive_gap_turn_slicing_dedup_and_lifecycle
 
   asan-ubsan:

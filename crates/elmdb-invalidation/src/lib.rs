@@ -39,6 +39,16 @@ pub struct LiveQueryHub {
     state: Mutex<HubState>,
 }
 
+/// Compile-time external ID resolution dependencies observed while compiling a watched query.
+#[derive(Debug, Default)]
+pub struct CompileReadNotes {
+    /// Set if any external ID failed to resolve (`None`), requiring a Tier-3 entity watch.
+    pub unresolved_ext_id: bool,
+    /// Every external ID that resolved to `Some(EntityKey)`, recorded as a Tier-1 point-entity
+    /// read so destroying/recreating that entity invalidates even when the query matches 0 rows.
+    pub resolved_ext_ids: Vec<elmdb_engine::EntityKey>,
+}
+
 impl Default for LiveQueryHub {
     fn default() -> Self {
         Self::new(0, 0, DEFAULT_TURN_SLICE_MS)
@@ -205,7 +215,7 @@ impl LiveQueryHub {
             &S::RoTxn<'_>,
             &CompiledSchema,
             &mut dyn FnMut(&LogicalPlan) -> Result<QueryOutput>,
-            &mut bool,
+            &mut CompileReadNotes,
         ) -> Result<(A, Option<[u8; 16]>)>,
     ) -> Result<(WatchId, A)> {
         if self.state.lock().expect("hub lock poisoned").scheduler.is_stopped() {
@@ -217,11 +227,14 @@ impl LiveQueryHub {
         let read_maint_seq = read_maint_seq(&ro, &engine.dbs())?;
         let read_epoch = schema.epoch;
         let mut read_set = ReadSet::new();
-        let mut unresolved_ext_id = false;
+        let mut notes = CompileReadNotes::default();
         let mut exec =
             |plan: &LogicalPlan| query_engine.execute_in_txn(engine, &ro, &schema, plan, budgets, &mut read_set);
-        let (answer, hash) = compile_and_materialize(&ro, &schema, &mut exec, &mut unresolved_ext_id)?;
-        if unresolved_ext_id {
+        let (answer, hash) = compile_and_materialize(&ro, &schema, &mut exec, &mut notes)?;
+        for key in notes.resolved_ext_ids {
+            elmdb_query::QueryReadRecorder::record_point_entity(&mut read_set, key, &elmdb_engine::FieldMask::empty());
+        }
+        if notes.unresolved_ext_id {
             elmdb_query::QueryReadRecorder::record_all_entities(&mut read_set);
         }
         drop(ro);
@@ -263,7 +276,7 @@ impl LiveQueryHub {
             &S::RoTxn<'_>,
             &CompiledSchema,
             &mut dyn FnMut(&LogicalPlan) -> Result<QueryOutput>,
-            &mut bool,
+            &mut CompileReadNotes,
         ) -> Result<(A, Option<[u8; 16]>)>,
     ) -> Result<(A, bool)> {
         let run_id = {
@@ -302,12 +315,19 @@ impl LiveQueryHub {
                 let read_maint_seq = read_maint_seq(&ro, &engine.dbs())?;
                 let read_epoch = schema.epoch;
                 let mut read_set = ReadSet::new();
-                let mut unresolved_ext_id = false;
+                let mut notes = CompileReadNotes::default();
                 let mut exec = |plan: &LogicalPlan| {
                     query_engine.execute_in_txn(engine, &ro, &schema, plan, budgets, &mut read_set)
                 };
-                let (answer, hash) = compile_and_materialize(&ro, &schema, &mut exec, &mut unresolved_ext_id)?;
-                if unresolved_ext_id {
+                let (answer, hash) = compile_and_materialize(&ro, &schema, &mut exec, &mut notes)?;
+                for key in notes.resolved_ext_ids {
+                    elmdb_query::QueryReadRecorder::record_point_entity(
+                        &mut read_set,
+                        key,
+                        &elmdb_engine::FieldMask::empty(),
+                    );
+                }
+                if notes.unresolved_ext_id {
                     elmdb_query::QueryReadRecorder::record_all_entities(&mut read_set);
                 }
                 drop(ro);

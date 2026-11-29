@@ -68,13 +68,25 @@ function hasLoneSurrogate(s: string): boolean {
 /** Canonical entity row returned by `get` and row-returning queries. */
 export type EntityRow<
   TName extends string = string,
-  TFields extends Record<string, unknown> = Record<string, unknown>,
+  TFields extends object = Record<string, unknown>,
 > = {
   readonly id: string;
   readonly typeName: TName;
   readonly trashed: boolean;
   readonly fields: Readonly<TFields>;
 };
+
+/** Entity row whose `fields` are narrowed to a projected subset of keys. */
+export type ProjectedEntityRow<
+  TResult extends EntityRow,
+  TKey extends string = string,
+> = TResult extends EntityRow
+  ? Omit<TResult, 'fields'> & {
+      readonly fields: Readonly<
+        Partial<Pick<TResult['fields'], Extract<keyof TResult['fields'], TKey>>>
+      >;
+    }
+  : never;
 
 /** Options for source selectors (`of`, `ofTypes`, `allEntities`). */
 export interface SourceOptions {
@@ -553,13 +565,21 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   explain(terminal?: QueryTerminal): QueryAnswer;
 
   /** Materializes matching entity rows synchronously. */
-  all(fields?: readonly string[]): TResult[];
+  all(): TResult[];
+  all<const TKey extends string>(fields: readonly TKey[]): ProjectedEntityRow<TResult, TKey>[];
+  all(fields?: readonly string[]): ProjectedEntityRow<TResult>[];
   /** Materializes matching entity rows asynchronously on Node's worker pool. */
-  allAsync(fields?: readonly string[]): Promise<TResult[]>;
+  allAsync(): Promise<TResult[]>;
+  allAsync<const TKey extends string>(fields: readonly TKey[]): Promise<ProjectedEntityRow<TResult, TKey>[]>;
+  allAsync(fields?: readonly string[]): Promise<ProjectedEntityRow<TResult>[]>;
   /** Materializes the first matching entity row (or `null`) synchronously. */
-  first(fields?: readonly string[]): TResult | null;
+  first(): TResult | null;
+  first<const TKey extends string>(fields: readonly TKey[]): ProjectedEntityRow<TResult, TKey> | null;
+  first(fields?: readonly string[]): ProjectedEntityRow<TResult> | null;
   /** Materializes the first matching entity row (or `null`) asynchronously. */
-  firstAsync(fields?: readonly string[]): Promise<TResult | null>;
+  firstAsync(): Promise<TResult | null>;
+  firstAsync<const TKey extends string>(fields: readonly TKey[]): Promise<ProjectedEntityRow<TResult, TKey> | null>;
+  firstAsync(fields?: readonly string[]): Promise<ProjectedEntityRow<TResult> | null>;
   /** Returns matching entity IDs synchronously. */
   ids(): string[];
   /** Returns matching entity IDs asynchronously. */
@@ -610,7 +630,15 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   graphPprAsync(): Promise<GraphPprResult>;
 
   /** Subscribes to live row updates driven by the engine's sans-I/O `WatchPump`. */
-  watch(callback: (rows: TResult[]) => void, opts?: WatchRowsOptions): WatchHandle;
+  watch(
+    callback: (rows: TResult[]) => void,
+    opts?: Omit<WatchRowsOptions, 'fields'> & { readonly fields?: undefined },
+  ): WatchHandle;
+  watch<const TKey extends string>(
+    callback: (rows: ProjectedEntityRow<TResult, TKey>[]) => void,
+    opts: Omit<WatchRowsOptions, 'fields'> & { readonly fields: readonly TKey[] },
+  ): WatchHandle;
+  watch(callback: (rows: ProjectedEntityRow<TResult>[]) => void, opts?: WatchRowsOptions): WatchHandle;
   /** Subscribes to live ID list updates. */
   watchIds(callback: (ids: string[]) => void, opts?: WatchOptions): WatchHandle;
   /** Subscribes to live scored hit updates (with optional projected fields and UTF-16 highlights). */
@@ -1087,7 +1115,10 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return this.#run(effectiveTerminal, true);
   }
 
-  all(fields?: readonly string[]): TResult[] {
+  all(): TResult[];
+  all<const TKey extends string>(fields: readonly TKey[]): ProjectedEntityRow<TResult, TKey>[];
+  all(fields?: readonly string[]): ProjectedEntityRow<TResult>[];
+  all(fields?: readonly string[]): TResult[] | ProjectedEntityRow<TResult>[] {
     const term: QueryTerminal = fields === undefined ? { kind: 'rows' } : { kind: 'rows', fields: [...fields] };
     const ans = this.#run(term);
     if (ans.kind !== 'rows') {
@@ -1096,7 +1127,10 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return this.#applyLocalFilters(ans.rows);
   }
 
-  async allAsync(fields?: readonly string[]): Promise<TResult[]> {
+  allAsync(): Promise<TResult[]>;
+  allAsync<const TKey extends string>(fields: readonly TKey[]): Promise<ProjectedEntityRow<TResult, TKey>[]>;
+  allAsync(fields?: readonly string[]): Promise<ProjectedEntityRow<TResult>[]>;
+  async allAsync(fields?: readonly string[]): Promise<TResult[] | ProjectedEntityRow<TResult>[]> {
     const term: QueryTerminal = fields === undefined ? { kind: 'rows' } : { kind: 'rows', fields: [...fields] };
     const ans = await this.#runAsync(term);
     if (ans.kind !== 'rows') {
@@ -1105,7 +1139,10 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return this.#applyLocalFilters(ans.rows);
   }
 
-  first(fields?: readonly string[]): TResult | null {
+  first(): TResult | null;
+  first<const TKey extends string>(fields: readonly TKey[]): ProjectedEntityRow<TResult, TKey> | null;
+  first(fields?: readonly string[]): ProjectedEntityRow<TResult> | null;
+  first(fields?: readonly string[]): TResult | ProjectedEntityRow<TResult> | null {
     const rows =
       this.#localFilters.length === 0 && !this.#existingZeroLimit()
         ? this.limit(1).all(fields)
@@ -1113,7 +1150,10 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return rows[0] ?? null;
   }
 
-  async firstAsync(fields?: readonly string[]): Promise<TResult | null> {
+  firstAsync(): Promise<TResult | null>;
+  firstAsync<const TKey extends string>(fields: readonly TKey[]): Promise<ProjectedEntityRow<TResult, TKey> | null>;
+  firstAsync(fields?: readonly string[]): Promise<ProjectedEntityRow<TResult> | null>;
+  async firstAsync(fields?: readonly string[]): Promise<TResult | ProjectedEntityRow<TResult> | null> {
     const rows =
       this.#localFilters.length === 0 && !this.#existingZeroLimit()
         ? await this.limit(1).allAsync(fields)
@@ -1345,7 +1385,17 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return { scores: ans.scores, converged: ans.converged, iterations: ans.iterations };
   }
 
-  watch(callback: (rows: TResult[]) => void, opts?: WatchRowsOptions): WatchHandle {
+  watch(
+    callback: (rows: TResult[]) => void,
+    opts?: Omit<WatchRowsOptions, 'fields'> & { readonly fields?: undefined },
+  ): WatchHandle;
+  watch<const TKey extends string>(
+    callback: (rows: ProjectedEntityRow<TResult, TKey>[]) => void,
+    opts: Omit<WatchRowsOptions, 'fields'> & { readonly fields: readonly TKey[] },
+  ): WatchHandle;
+  watch(callback: (rows: ProjectedEntityRow<TResult>[]) => void, opts?: WatchRowsOptions): WatchHandle;
+  watch(callback: (rows: never[]) => void, opts?: WatchRowsOptions): WatchHandle {
+    const deliver = callback as unknown as (rows: TResult[]) => void;
     const term: QueryTerminal = opts?.fields === undefined ? { kind: 'rows' } : { kind: 'rows', fields: [...opts.fields] };
     const spec = this.toSpec(term);
     const localFilters = this.#localFilters;
@@ -1358,16 +1408,43 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
       const typed = answer.rows as unknown as TResult[];
       return localFilters.length === 0 ? [...typed] : typed.filter((r) => localFilters.every((fn) => fn(r)));
     };
-    const serializeForDedup = (value: unknown): string =>
-      JSON.stringify(value, (_key, v: unknown) => {
-        if (typeof v === 'bigint') {
-          return { __elmdb_dedup_tag__: 'bigint', v: v.toString() };
+    const serializeForDedup = (value: unknown): string => {
+      if (value === null) return 'L';
+      if (value === undefined) return 'U';
+      switch (typeof value) {
+        case 'boolean':
+          return value ? 'T' : 'F';
+        case 'number':
+          return `N:${Object.is(value, -0) ? '-0' : String(value)}`;
+        case 'bigint':
+          return `B:${value.toString()}`;
+        case 'string':
+          return `S:${JSON.stringify(value)}`;
+        case 'object': {
+          if (Array.isArray(value)) {
+            return `A:[${value.map((item) => serializeForDedup(item)).join(',')}]`;
+          }
+          if (value instanceof Uint8Array) {
+            return `Y:[${Array.from(value).join(',')}]`;
+          }
+          if (value instanceof Date) {
+            return `D:${String(value.getTime())}`;
+          }
+          const rec = value as Record<string, unknown>;
+          const keys = Object.keys(rec).sort();
+          const parts: string[] = [];
+          for (const k of keys) {
+            const v = rec[k];
+            if (v !== undefined) {
+              parts.push(`${JSON.stringify(k)}:${serializeForDedup(v)}`);
+            }
+          }
+          return `O:{${parts.join(',')}}`;
         }
-        if (v !== null && typeof v === 'object' && '__elmdb_dedup_tag__' in v) {
-          return { __elmdb_dedup_tag__: 'escaped', v };
-        }
-        return v;
-      });
+        default:
+          return `X:${String(value)}`;
+      }
+    };
     return this.#pump.register(
       spec,
       (answer) => {
@@ -1377,7 +1454,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
           if (serialized === lastFilteredJson) return;
           lastFilteredJson = serialized;
         }
-        callback(filtered);
+        deliver(filtered);
       },
       opts,
       dedupPostFilter

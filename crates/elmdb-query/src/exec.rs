@@ -24,7 +24,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::cache::{PlanCache, PlanCacheStats};
 use crate::graph::{
     CsrGraph, ExactSum, GraphBuildOpts, PprResult, TopoResult, adamic_adar_similar_tracked, jaccard_similar_tracked,
-    leiden_communities, ppr_cancellable, scc, topo_sort, weak_components,
+    leiden_communities, ppr_cancellable, scc_cancellable, topo_sort_cancellable, weak_components_cancellable,
 };
 use crate::ir::{
     Cursor, EdgeDir, FilterExpr, FuseMethod, GraphAnalyzeSpec, LogicalNode, LogicalPlan, OrderDir, OrderSpec,
@@ -418,6 +418,7 @@ impl QueryEngine {
             row_cache: FxHashMap::default(),
             regex_cache,
         };
+        ctx.check_cancel()?;
 
         // Fast path: O(1) exact Count pushdown without reading a single row!
         // Defense in depth: verify single-field Value index AND `ValueKeyClass::Indexed`.
@@ -688,6 +689,7 @@ fn build_tracked_csr<R: KvRead>(
     for u in adj_reads {
         ctx.recorder.record_edge_adj(u, rel_kinds, EdgeDir::Out);
     }
+    ctx.charge_heap(g.heap_bytes())?;
     Ok(g)
 }
 
@@ -708,33 +710,40 @@ fn eval_graph_analyze<R: KvRead>(
     match spec {
         GraphAnalyzeSpec::WeakComponents { rel_kinds } => {
             let g = build_tracked_csr(ctx, nodes, rel_kinds, false, &opts)?;
-            ctx.check_cancel()?;
-            let comps = weak_components(&g);
+            let work_bytes = g.node_count().saturating_mul(48).saturating_add(g.targets.len().saturating_mul(8));
+            ctx.charge_heap(work_bytes)?;
+            let comps = weak_components_cancellable(&g, ctx.budgets.cancel)?;
             ctx.explain.rows_returned = comps.len() as u64;
             Ok(QueryResult::GraphGroups(comps))
         }
         GraphAnalyzeSpec::Scc { rel_kinds } => {
             let g = build_tracked_csr(ctx, nodes, rel_kinds, false, &opts)?;
-            ctx.check_cancel()?;
-            let comps = scc(&g);
+            let work_bytes = g.node_count().saturating_mul(32);
+            ctx.charge_heap(work_bytes)?;
+            let comps = scc_cancellable(&g, ctx.budgets.cancel)?;
             ctx.explain.rows_returned = comps.len() as u64;
             Ok(QueryResult::GraphGroups(comps))
         }
         GraphAnalyzeSpec::TopoSort { rel_kinds } => {
             let g = build_tracked_csr(ctx, nodes, rel_kinds, false, &opts)?;
-            ctx.check_cancel()?;
-            let res = topo_sort(&g);
+            let work_bytes = g.node_count().saturating_mul(48).saturating_add(g.targets.len().saturating_mul(8));
+            ctx.charge_heap(work_bytes)?;
+            let res = topo_sort_cancellable(&g, ctx.budgets.cancel)?;
             ctx.explain.rows_returned = res.order.len() as u64;
             Ok(QueryResult::GraphTopo(res))
         }
         GraphAnalyzeSpec::Ppr { rel_kinds, weighted, seeds, damping, iterations, tolerance } => {
             let g = build_tracked_csr(ctx, nodes, rel_kinds, *weighted, &opts)?;
+            let work_bytes = g.node_count().saturating_mul(32);
+            ctx.charge_heap(work_bytes)?;
             let res = ppr_cancellable(&g, seeds, *damping, *iterations, *tolerance, ctx.budgets.cancel)?;
             ctx.explain.rows_returned = res.scores.len() as u64;
             Ok(QueryResult::GraphPpr(res))
         }
         GraphAnalyzeSpec::Leiden { rel_kinds, weighted, resolution, seed, iterations } => {
             let g = build_tracked_csr(ctx, nodes, rel_kinds, *weighted, &opts)?;
+            let work_bytes = g.node_count().saturating_mul(64).saturating_add(g.targets.len().saturating_mul(24));
+            ctx.charge_heap(work_bytes)?;
             ctx.check_cancel()?;
             let groups = leiden_communities(&g, *resolution, *seed, *iterations)?;
             ctx.explain.rows_returned = groups.len() as u64;
@@ -1817,6 +1826,11 @@ fn eval_score_signal<R: KvRead>(
                 phrase.as_ref().map(|terms| text::analyze_phrase(terms, None));
 
             if let Some(phrase_terms) = normalized_phrase {
+                if phrase_terms.iter().any(|(t, _)| t.len() > text::MAX_TERM_BYTES) {
+                    // An oversized (>128 B) phrase token cannot exist in the inverted index;
+                    // short-circuit before running any widening BM25F scan.
+                    return Ok(Vec::new());
+                }
                 let (q_terms, q_had_oversized) = text::analyze_query_terms(query, None);
                 if q_terms.is_empty() && q_had_oversized {
                     // Query contained only >128 B word(s) that cannot exist in the index;
@@ -1839,6 +1853,7 @@ fn eval_score_signal<R: KvRead>(
                 // Exponential widening ensures zero phrase false negatives even when > 128 higher-scoring
                 // non-phrase distractors exist, while staying fast for normal queries!
                 let mut fetch_k = k.saturating_mul(4).clamp(128, 1_048_576);
+                let mut max_charged_verified = 0usize;
                 loop {
                     ctx.check_cancel()?;
                     let (hits, _) = text::search_bmw_with_prefix(
@@ -1856,8 +1871,11 @@ fn eval_score_signal<R: KvRead>(
                     for h in hits {
                         ctx.check_cancel()?;
                         if text::matches_phrase_positions(ctx.txn, db, h.key, &phrase_terms)? {
-                            ctx.charge_heap(16)?;
                             verified.push((h.key, h.score));
+                            if verified.len() > max_charged_verified {
+                                ctx.charge_heap(16)?;
+                                max_charged_verified = verified.len();
+                            }
                             if verified.len() >= k {
                                 return Ok(verified);
                             }
@@ -1980,16 +1998,34 @@ fn eval_score_signal<R: KvRead>(
             let dist_cap = (*max_distance).min(2);
             let q_low = query.to_lowercase();
             // Bound DFA heap footprint against `ExecBudgets::max_heap_bytes` (each state is 1 KiB,
-            // with worst-case state multipliers of ~2 / ~12 / ~68 per UTF-8 byte for d = 0 / 1 / 2).
+            // with worst-case state multipliers of ~2 / ~12 / ~68 per UTF-8 byte for d = 0 / 1 / 2;
+            // multi-byte UTF-8 sequences fan out intermediate states by distinct leading bytes).
             let states_per_byte: usize = match dist_cap {
                 0 => 2,
                 1 => 12,
                 _ => 68,
             };
-            let est_dfa_bytes = q_low.len().saturating_add(1).saturating_mul(states_per_byte).saturating_mul(1024);
+            let mut mb_prefixes = [false; 64];
+            for &b in q_low.as_bytes() {
+                if b >= 0xC0 {
+                    mb_prefixes[(b - 0xC0) as usize] = true;
+                }
+            }
+            let distinct_mb = mb_prefixes.iter().filter(|&&seen| seen).count();
+            let mb_factor = if distinct_mb == 0 { 1 } else { 2usize.saturating_add(distinct_mb) };
+            let est_dfa_bytes = q_low
+                .len()
+                .saturating_add(1)
+                .saturating_mul(states_per_byte)
+                .saturating_mul(mb_factor)
+                .saturating_mul(1024);
             ctx.charge_heap(est_dfa_bytes)?;
             let builder = cached_levenshtein_builder(dist_cap);
             let dfa = builder.build_dfa(&q_low);
+            let actual_dfa_bytes = dfa.num_states().saturating_mul(1024);
+            if actual_dfa_bytes > est_dfa_bytes {
+                ctx.charge_heap(actual_dfa_bytes - est_dfa_bytes)?;
+            }
             let mut fmask = FieldMask::empty();
             fmask.insert(*field);
             let mut out = Vec::new();
@@ -2394,9 +2430,9 @@ fn eval_order_slice<R: KvRead>(
             ctx.check_cancel()?;
             // Record ALL 4 partitions (`0x01..0x05`) so inserting a long/null/unordered value invalidates!
             ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
-            if value::scan_long_keys(ctx.txn, db)?.is_empty()
-                && value::scan_without_keys(ctx.txn, db)?.is_empty()
-                && value::scan_unordered_keys(ctx.txn, db)?.is_empty()
+            if !value::has_long_keys(ctx.txn, db)?
+                && !value::has_without_keys(ctx.txn, db)?
+                && !value::has_unordered_keys(ctx.txn, db)?
             {
                 let keys = value::scan_range(ctx.txn, db, None, None, reverse, Some(cap))?;
                 ctx.charge_heap(keys.len().saturating_mul(16))?;
@@ -2580,6 +2616,71 @@ fn compare_values_total(a: &CanonicalValue, b: &CanonicalValue) -> Ordering {
     })
 }
 
+fn encode_canonical_value_key(val: &CanonicalValue, out: &mut Vec<u8>) {
+    match val {
+        CanonicalValue::Null => out.push(0x00),
+        CanonicalValue::Bool(b) => {
+            out.push(0x01);
+            out.push(u8::from(*b));
+        }
+        CanonicalValue::Int(_) | CanonicalValue::Float(_) => {
+            if let Some(num) = elmdb_wire::encode_numeric_index_key(val) {
+                out.push(0x02);
+                out.extend_from_slice(&num);
+            } else if let CanonicalValue::Float(f) = val {
+                out.push(0x03);
+                if f.is_nan() {
+                    out.push(2);
+                } else if f.is_sign_negative() {
+                    out.push(0);
+                } else {
+                    out.push(1);
+                }
+            }
+        }
+        CanonicalValue::Timestamp { ms, ns } => {
+            out.push(0x04);
+            out.extend_from_slice(&ms.to_le_bytes());
+            out.extend_from_slice(&ns.to_le_bytes());
+        }
+        CanonicalValue::EntityRef(k) => {
+            out.push(0x05);
+            out.extend_from_slice(&k.to_le_bytes());
+        }
+        CanonicalValue::String(s) => {
+            out.push(0x06);
+            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        CanonicalValue::DanglingRef(s) => {
+            out.push(0x07);
+            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        CanonicalValue::Bytes(b) => {
+            out.push(0x08);
+            out.extend_from_slice(&(b.len() as u64).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+        CanonicalValue::Array(xs) => {
+            out.push(0x09);
+            out.extend_from_slice(&(xs.len() as u64).to_le_bytes());
+            for x in xs {
+                encode_canonical_value_key(x, out);
+            }
+        }
+        CanonicalValue::Object(map) => {
+            out.push(0x0A);
+            out.extend_from_slice(&(map.len() as u64).to_le_bytes());
+            for (k, v) in map {
+                out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+                out.extend_from_slice(k.as_bytes());
+                encode_canonical_value_key(v, out);
+            }
+        }
+    }
+}
+
 fn canonical_group_key(val: &CanonicalValue) -> Vec<u8> {
     let mut out = Vec::new();
     match value::encode_compound_values(&[val]) {
@@ -2589,7 +2690,7 @@ fn canonical_group_key(val: &CanonicalValue) -> Vec<u8> {
         }
         _ => {
             out.push(2);
-            elmdb_wire::encode_value(val, &mut out);
+            encode_canonical_value_key(val, &mut out);
         }
     }
     out
@@ -2609,7 +2710,7 @@ fn compare_with_collator(
 }
 
 /// Stable 64-bit value hash for Tier-1 `IndexedEq(IndexId, ValueHash64)` read tracking!
-/// Uses `encode_compound_values` so `Int(5)` and `Float(5.0)` hash identically!
+/// Uses `encode_compound_values` so `Int(5)` and `Float(5.0)` hash identically (both top-level and nested)!
 pub fn hash_canonical_value(val: &CanonicalValue) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let mut mix = |bytes: &[u8]| {
@@ -2625,7 +2726,7 @@ pub fn hash_canonical_value(val: &CanonicalValue) -> u64 {
         }
         _ => {
             let mut enc = Vec::new();
-            elmdb_wire::encode_value(val, &mut enc);
+            encode_canonical_value_key(val, &mut enc);
             mix(&[2]);
             mix(&enc);
         }
@@ -2642,5 +2743,23 @@ mod budget_tests {
         assert_eq!(DEFAULT_MAX_HEAP_BYTES, 64 * 1024 * 1024);
         assert_eq!(ExecBudgets::default().max_heap_bytes, 64 * 1024 * 1024);
         assert_eq!(GraphBuildOpts::default().max_heap_bytes, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn canonical_group_key_and_hash_unify_nested_numeric_variants() {
+        let arr_int = CanonicalValue::Array(vec![CanonicalValue::Int(5), CanonicalValue::Int(0)]);
+        let arr_flt = CanonicalValue::Array(vec![CanonicalValue::Float(5.0), CanonicalValue::Float(-0.0)]);
+        assert_eq!(canonical_group_key(&arr_int), canonical_group_key(&arr_flt));
+        assert_eq!(hash_canonical_value(&arr_int), hash_canonical_value(&arr_flt));
+
+        let obj_int = CanonicalValue::object(vec![("n".into(), CanonicalValue::Int(42))]).unwrap();
+        let obj_flt = CanonicalValue::object(vec![("n".into(), CanonicalValue::Float(42.0))]).unwrap();
+        assert_eq!(canonical_group_key(&obj_int), canonical_group_key(&obj_flt));
+        assert_eq!(hash_canonical_value(&obj_int), hash_canonical_value(&obj_flt));
+
+        let nan1 = CanonicalValue::Float(f64::from_bits(0x7ff8_0000_0000_0001));
+        let nan2 = CanonicalValue::Float(f64::from_bits(0xfff8_0000_0000_0002));
+        assert_eq!(canonical_group_key(&nan1), canonical_group_key(&nan2));
+        assert_eq!(hash_canonical_value(&nan1), hash_canonical_value(&nan2));
     }
 }

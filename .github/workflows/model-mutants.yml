@@ -1,8 +1,8 @@
 # The code the Shuttle models hold, mutated and tested against those models, which the pull request's
-# mutation gate (mutants.yml) doesn't run: weekly, and on a dispatch. It gates nothing. Where a model
-# lets a mutant through, the run fails and the issue labelled `mutants-model` lists it, opened or
-# brought up to date; a run that catches them all closes that issue (`scripts/mutants-models.py`,
-# `docs/architecture/testing.md`, Mutation testing).
+# mutation gate (mutants.yml) doesn't run: dispatched on demand (`workflow_dispatch`, with weekly
+# cron ready to enable on `main`). It gates nothing. Where a model lets a mutant through, the run
+# fails and the issue labelled `mutants-model` lists it, opened or brought up to date; a run that
+# catches them all closes that issue (`scripts/mutants-models.py`, `docs/architecture/testing.md`).
 #
 #   gh workflow run model-mutants.yml                 # every model
 #   gh workflow run model-mutants.yml -f model=durability

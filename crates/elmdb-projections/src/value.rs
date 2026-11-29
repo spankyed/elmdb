@@ -620,6 +620,26 @@ fn read_bucketed_keys_bounded<R: KvRead>(
     Ok(out)
 }
 
+/// Returns whether any entry exists in `TAG_LONG` in O(1) via a single `seek_ge`.
+pub fn has_long_keys<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<bool> {
+    has_aux_partition(txn, db, TAG_LONG)
+}
+
+/// Returns whether any entry exists in `TAG_WITHOUT` in O(1) via a single `seek_ge`.
+pub fn has_without_keys<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<bool> {
+    has_aux_partition(txn, db, TAG_WITHOUT)
+}
+
+/// Returns whether any entry exists in `TAG_UNORDERED` in O(1) via a single `seek_ge`.
+pub fn has_unordered_keys<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<bool> {
+    has_aux_partition(txn, db, TAG_UNORDERED)
+}
+
+fn has_aux_partition<R: KvRead>(txn: &R, db: SubDbHandle, tag: u8) -> Result<bool> {
+    let mut cur = txn.cursor(db)?;
+    Ok(cur.seek_ge(&[tag])?.is_some_and(|(k, _)| k.first() == Some(&tag)))
+}
+
 /// Returns all `EntityKey`s stored in the `TAG_LONG` partition (strings > 448 B / compound keys > 502 B)
 /// so query executors never silently miss long-string matches.
 pub fn scan_long_keys<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<Vec<EntityKey>> {

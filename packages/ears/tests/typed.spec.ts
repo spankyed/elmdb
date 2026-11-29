@@ -132,6 +132,29 @@ describe('@elmdb/ears defineEars typed facade', () => {
         // @ts-expect-error Issue field rejected on Project TypedBatchSlot
         b.unset(pSlot, ['points']);
       });
+
+      // P2-17: Interface entity shapes (no implicit index signature) work with defineEars<T>,
+      // and projected `fields` narrow return rows to Partial<Pick<...>>!
+      interface InterfaceTask {
+        title: string;
+        points: number;
+      }
+      interface InterfaceSchema {
+        entities: {
+          Task: InterfaceTask;
+        };
+      }
+      const ifaceTyped = defineEars<InterfaceSchema>(() => engine);
+      const projected = ifaceTyped.query.of('Task').all(['title']);
+      const maybeTitle: string | undefined = projected[0]?.fields.title;
+      void maybeTitle;
+      // @ts-expect-error unprojected field `points` is omitted from ProjectedEntityRow
+      void projected[0]?.fields.points;
+      const dynamicFields: readonly string[] = ['title'];
+      const dynProjected = ifaceTyped.query.of('Task').first(dynamicFields);
+      // @ts-expect-error dynamic field projection yields Partial fields (title may be undefined)
+      const _mustNotBeNonNull: string = dynProjected!.fields.title;
+      void _mustNotBeNonNull;
     };
     expect(typeof _typeChecks).toBe('function');
   });

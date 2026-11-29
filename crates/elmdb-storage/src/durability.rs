@@ -249,12 +249,13 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
             }
         }
         let receipt = receipt.ok_or(StorageError::MapResized)?;
-        let slot =
+        let slot0 =
+            SyncSlot { seq: 0, txnid: receipt.txnid, boot_id: self.vfs.boot_id(), roots_sha256: receipt.roots_sha256 };
+        let slot1 =
             SyncSlot { seq: 1, txnid: receipt.txnid, boot_id: self.vfs.boot_id(), roots_sha256: receipt.roots_sha256 };
-        let encoded = slot.encode();
         let mut sidecar = vec![0u8; SYNC_FILE_BYTES];
-        sidecar[0..SYNC_SLOT_BYTES].copy_from_slice(&encoded);
-        sidecar[SYNC_SLOT_BYTES..SYNC_FILE_BYTES].copy_from_slice(&encoded);
+        sidecar[0..SYNC_SLOT_BYTES].copy_from_slice(&slot0.encode());
+        sidecar[SYNC_SLOT_BYTES..SYNC_FILE_BYTES].copy_from_slice(&slot1.encode());
         let sidecar_path = target_dir.join(SYNC_SIDECAR_NAME);
         self.vfs.write_at(&sidecar_path, 0, &sidecar)?;
         self.vfs.sync_file(&sidecar_path)?;
@@ -318,14 +319,22 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
             ));
         }
 
-        // Phase 1 (readers unblocked): in Grouped mode, flush dirty pages and seal `synced.v2` under
-        // L2 `MapGate::read()` -> L3 `WriterLock` so `MapGate::write()` rarely needs to fsync.
+        // Phase 1 (readers unblocked): in Grouped mode, flush dirty pages, seal `synced.v2`, and
+        // install a durable pin at `P <= receipt.txnid` under L2 `MapGate::read()` -> L3 `WriterLock`
+        // BEFORE dropping `MapGate::read()`, so concurrent commits landing between Phase 1 and Phase 2
+        // cannot recycle pages of the newly sealed snapshot (and `MapGate::write()` rarely needs to fsync).
         if self.mode == DurabilityMode::Grouped {
             let map_read = self.store.lock_map_read();
             let mut guard = self.writer.lock();
             self.check_poisoned()?;
+            if self.unacked_reboot.load(Ordering::Acquire) {
+                return Err(StorageError::DurabilityFailed(
+                    "cannot grow map while Grouped database has an unacknowledged reboot; call acknowledge_restore() first"
+                        .into(),
+                ));
+            }
             if guard.recovered {
-                let _ = self.persist_durable_locked(&mut guard, MapWitness::Read(&map_read), None, false)?;
+                let _ = self.persist_durable_locked(&mut guard, MapWitness::Read(&map_read), None, true)?;
             }
             drop(guard);
             drop(map_read);
@@ -335,6 +344,12 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
         let map_write = self.store.lock_map_write();
         let mut guard = self.writer.lock();
         self.check_poisoned()?;
+        if self.mode == DurabilityMode::Grouped && self.unacked_reboot.load(Ordering::Acquire) {
+            return Err(StorageError::DurabilityFailed(
+                "cannot grow map while Grouped database has an unacknowledged reboot; call acknowledge_restore() first"
+                    .into(),
+            ));
+        }
         let pin_after = self.mode == DurabilityMode::Grouped && guard.recovered;
         if pin_after {
             let current_boot = self.vfs.boot_id();
@@ -434,6 +449,7 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
             let start = slot_idx * SYNC_SLOT_BYTES;
             if bytes.len() >= start + SLOT_DIGEST_END
                 && let Some(slot) = SyncSlot::decode(&bytes[start..bytes.len().min(start + SYNC_SLOT_BYTES)])
+                && slot.seq % 2 == slot_idx as u64
             {
                 valid_slots += 1;
                 if best.is_none_or(|prev| slot.seq > prev.seq) {
@@ -548,18 +564,19 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
                     )?;
                     need_adopt = adopt;
                 }
-                RecoveryStatus::SameBootUnsyncedTail if self.mode == DurabilityMode::Grouped => {
-                    // Seal the same-boot unsynced tail FIRST so the pinned snapshot is genuinely durable
-                    // (otherwise pinning `D+k` while `synced.v2` still says `D` leaves `D`'s pages unpinned).
+                RecoveryStatus::SameBootUnsyncedTail => {
+                    // Seal the same-boot unsynced tail immediately in both Strict and Grouped modes
+                    // so a subsequent reboot cannot classify this already-opened tail as
+                    // `UnsyncedAfterReboot` (and in Grouped mode, so the pinned snapshot is durable).
                     let (_, adopt) = self.persist_durable_locked(
                         &mut state,
                         MapWitness::Read(&map_guard),
                         Some(observed_txnid),
-                        true,
+                        self.mode == DurabilityMode::Grouped,
                     )?;
                     need_adopt = adopt;
                 }
-                RecoveryStatus::Clean if self.mode == DurabilityMode::Grouped => {
+                RecoveryStatus::Clean | RecoveryStatus::Fresh if self.mode == DurabilityMode::Grouped => {
                     match self.store.prepare_durable_pin(&map_guard) {
                         Ok(tok) => {
                             let pin_txnid = S::pin_txnid(&tok);
@@ -584,10 +601,7 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
                         }
                     }
                 }
-                RecoveryStatus::Fresh
-                | RecoveryStatus::Clean
-                | RecoveryStatus::SameBootUnsyncedTail
-                | RecoveryStatus::UnsyncedAfterReboot => {}
+                RecoveryStatus::Fresh | RecoveryStatus::Clean | RecoveryStatus::UnsyncedAfterReboot => {}
             }
         }
         drop(state);

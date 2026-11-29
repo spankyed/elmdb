@@ -1632,3 +1632,131 @@ fn pr273_review_tightening_reserved_names_savepoint_and_flush() {
     owned.finish_and_commit(false).unwrap();
     assert!(eng_arc.get_row("sp-keep").unwrap().is_some());
 }
+
+#[test]
+fn pr273_adversarial_surface2_regressions() {
+    let store = SimKvStore::new(SimKvConfig::default());
+    let vfs = SimVfs::new(BootId([0xE2; 16]));
+    let (engine, _) =
+        Engine::open(store, vfs, SimClock::new(1_000), Path::new("/surface2-reg"), DurabilityMode::Strict).unwrap();
+
+    // 1. P2-5: Reject `__proto__` as type, relation, and index names, and reject `__archived_*` extra fields.
+    let mut bad_type = RawSchema::default();
+    bad_type.types.insert("__proto__".into(), RawType::default());
+    assert_eq!(engine.set_schema(&bad_type).unwrap_err().code, ErrorCode::InvalidSchema);
+
+    let mut base = RawSchema::default();
+    let mut item_ty = RawType { additional_fields: true, ..Default::default() };
+    item_ty.fields.insert(
+        "target".into(),
+        RawField {
+            kind: RawFieldKind::Ref { to: vec!["Target".into()], on_delete: elmdb_engine::OnDeletePolicy::Restrict },
+            optional: true,
+            nullable: true,
+        },
+    );
+    base.types.insert("Item".into(), item_ty);
+    base.types.insert("Target".into(), RawType::default());
+    base.relations.insert(
+        "LINKS".into(),
+        RawRelation {
+            cardinality: Cardinality::ManyToMany,
+            acyclic: false,
+            weighted: true,
+            endpoints: vec![],
+            declared_by: None,
+        },
+    );
+    engine.set_schema(&base).unwrap();
+
+    let mut bad_rel = base.clone();
+    bad_rel.relations.insert(
+        "__proto__".into(),
+        RawRelation {
+            cardinality: Cardinality::ManyToMany,
+            acyclic: false,
+            weighted: false,
+            endpoints: vec![],
+            declared_by: None,
+        },
+    );
+    assert_eq!(engine.set_schema(&bad_rel).unwrap_err().code, ErrorCode::InvalidSchema);
+
+    let mut bad_idx = base.clone();
+    bad_idx.types.get_mut("Target").unwrap().indexes.insert(
+        "__proto__".into(),
+        elmdb_engine::RawIndex { kind: elmdb_engine::RawIndexKind::Value { fields: vec![], unique: false } },
+    );
+    assert_eq!(engine.set_schema(&bad_idx).unwrap_err().code, ErrorCode::InvalidSchema);
+
+    assert_eq!(engine.rename_type("Target", "__proto__", false).unwrap_err().code, ErrorCode::InvalidArgument);
+    assert_eq!(engine.rename_relation("LINKS", "__proto__").unwrap_err().code, ErrorCode::InvalidArgument);
+
+    // Reject `__archived_*` extra fields in Create, Patch, and restore_loaded_extra_fields.
+    assert_eq!(
+        engine
+            .execute_batch(&[WireOp::Create {
+                type_name: "Item".into(),
+                external_id: Some("bad-create".into()),
+                fields: vec![("__archived_1_x".into(), CanonicalValue::Int(1))],
+            }])
+            .unwrap_err()
+            .code,
+        ErrorCode::ValidationFailed
+    );
+    engine
+        .execute_batch(&[
+            WireOp::Create { type_name: "Target".into(), external_id: Some("t1".into()), fields: vec![] },
+            WireOp::Create {
+                type_name: "Item".into(),
+                external_id: Some("i1".into()),
+                fields: vec![("target".into(), CanonicalValue::String("t1".into()))],
+            },
+        ])
+        .unwrap();
+    assert_eq!(
+        engine
+            .execute_batch(&[WireOp::Patch {
+                target: EntityTarget::ExternalId("i1".into()),
+                fields: vec![("__archived_1_x".into(), CanonicalValue::Int(1))],
+            }])
+            .unwrap_err()
+            .code,
+        ErrorCode::ValidationFailed
+    );
+    let mut bad_extra = BTreeMap::new();
+    bad_extra.insert("__archived_1_x".into(), CanonicalValue::Int(1));
+    assert_eq!(
+        engine.restore_loaded_extra_fields(&[("i1".into(), bad_extra)]).unwrap_err().code,
+        ErrorCode::ValidationFailed
+    );
+
+    // 2. P2-6: Disabling `weighted` on a relation with `weight = 1.0 - f64::EPSILON / 2.0 != 1.0` must fail!
+    let near_one = 1.0f64 - (f64::EPSILON / 2.0);
+    assert_ne!(near_one, 1.0);
+    assert!((near_one - 1.0).abs() <= f64::EPSILON);
+    engine
+        .execute_batch(&[WireOp::Link {
+            source: EntityTarget::ExternalId("i1".into()),
+            rel_kind: "LINKS".into(),
+            target: EntityTarget::ExternalId("t1".into()),
+            weight: Some(near_one.to_bits()),
+            info: None,
+        }])
+        .unwrap();
+    let mut unweighted = base.clone();
+    unweighted.relations.get_mut("LINKS").unwrap().weighted = false;
+    assert_eq!(engine.set_schema(&unweighted).unwrap_err().code, ErrorCode::ValidationFailed);
+
+    // 3. P1-4: Archive `Item`, destroy `t1` while `Item` is archived (creating `DanglingRef` on `i1.target`),
+    //    then try to revive `Item` with `Restrict` -> MUST fail with ValidationFailed!
+    let mut archived_item = base.clone();
+    archived_item.types.remove("Item");
+    engine.set_schema(&archived_item).unwrap();
+    engine.execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("t1".into()) }]).unwrap();
+    assert_eq!(
+        engine.set_schema(&base).unwrap_err().code,
+        ErrorCode::ValidationFailed,
+        "reviving archived type with Restrict Ref containing DanglingRef must fail tightening"
+    );
+}

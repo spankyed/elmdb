@@ -1010,11 +1010,19 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             match res {
                 Ok(v) => return Ok(v),
                 Err(err) if err.is_map_full() => {
+                    if hooks_invoked {
+                        // Never silently re-run `beforeCommit` hooks: grow the map once so an
+                        // explicit caller retry succeeds, then surface `StorageFull`.
+                        let target = before.saturating_mul(2);
+                        self.gate.grow_map(Some(target))?;
+                        return Err(err);
+                    }
+                    if attempt == MAX_GROWTH_RETRIES {
+                        return Err(err);
+                    }
                     let target = before.saturating_mul(2);
-                    self.gate.grow_map(Some(target))?;
-                    if hooks_invoked || attempt == MAX_GROWTH_RETRIES {
-                        // Never silently re-run `beforeCommit` hooks (or loop past MAX_GROWTH_RETRIES):
-                        // the map has grown once; surface `StorageFull` for explicit caller retry.
+                    let after = self.gate.grow_map(Some(target))?;
+                    if after <= before {
                         return Err(err);
                     }
                     continue;
@@ -1087,6 +1095,133 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         }
     }
 
+    /// Restores retired `__archived_*` declared field definitions and their per-entity values
+    /// during lossless `dump::load` without exposing `__archived_*` names through public `set_schema`.
+    pub fn restore_loaded_retired_fields(
+        &self,
+        retired_defs: &[(String, String, crate::catalog::RawField)],
+        retired_values: &[(String, Vec<(String, CanonicalValue)>)],
+    ) -> Result<()> {
+        if retired_defs.is_empty() && retired_values.is_empty() {
+            return Ok(());
+        }
+        for (tname, fname, _) in retired_defs {
+            if !fname.starts_with("__archived_") || fname.len() > 128 {
+                return Err(ElmdbError::new(
+                    ErrorCode::InvalidSchema,
+                    format!("invalid retired archived field name '{tname}.{fname}'"),
+                ));
+            }
+        }
+        fn resolve_loaded_refs<R: KvRead>(
+            txn: &R,
+            dbs: &SystemDbs,
+            kind: &FieldKind,
+            val: &CanonicalValue,
+        ) -> Result<CanonicalValue> {
+            match (kind, val) {
+                (FieldKind::Ref { .. }, CanonicalValue::String(ext_id)) => {
+                    match lookup_ext_id_in_txn(txn, dbs, ext_id)? {
+                        Some(k) => Ok(CanonicalValue::EntityRef(k.0)),
+                        None => Ok(CanonicalValue::DanglingRef(ext_id.clone())),
+                    }
+                }
+                (FieldKind::List(inner), CanonicalValue::Array(items)) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        out.push(resolve_loaded_refs(txn, dbs, inner, item)?);
+                    }
+                    Ok(CanonicalValue::Array(out))
+                }
+                _ => Ok(val.clone()),
+            }
+        }
+
+        let mut schema_guard = self.schema_state.write();
+        let mut txn = self.gate.begin_write()?;
+        let mut next_schema = (*schema_guard.schema).clone();
+        let type_name_to_id: BTreeMap<String, TypeId> =
+            next_schema.types.iter().map(|t| (t.name.clone(), t.id)).collect();
+        for (type_name, retired_name, rfield) in retired_defs {
+            let td = next_schema.types.iter_mut().find(|t| t.name == *type_name).ok_or_else(|| {
+                ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}' for retired field"))
+            })?;
+            if td.fields.iter().any(|f| f.name == *retired_name) {
+                continue;
+            }
+            let kind = crate::catalog::compile_detached_field_kind(
+                &rfield.kind,
+                &type_name_to_id,
+                true,
+                &format!("types.{type_name}.fields.{retired_name}"),
+            )?;
+            let fid = FieldId(td.next_field_id);
+            td.next_field_id = td
+                .next_field_id
+                .checked_add(1)
+                .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidSchema, "FieldId u16 space exhausted"))?;
+            td.fields.push(FieldDef {
+                id: fid,
+                name: retired_name.clone(),
+                kind,
+                optional: rfield.optional,
+                nullable: rfield.nullable,
+                archived: true,
+            });
+        }
+        next_schema.epoch = next_schema.epoch.saturating_add(1);
+        let schema_bytes = serde_json::to_vec(&next_schema)
+            .map_err(|e| ElmdbError::new(ErrorCode::Internal, format!("serialize schema: {e}")))?;
+        txn.put(self.dbs.meta, META_SCHEMA_KEY, &schema_bytes)?;
+        txn.put(self.dbs.meta, META_SCHEMA_EPOCH_KEY, &next_schema.epoch.to_le_bytes())?;
+        let next_maint = read_maint_seq(&txn, &self.dbs)?.saturating_add(1);
+        txn.put(self.dbs.meta, META_MAINT_SEQ_KEY, &next_maint.to_le_bytes())?;
+
+        for (ext_id, field_vals) in retired_values {
+            let Some(key) = lookup_ext_id_in_txn(&txn, &self.dbs, ext_id)? else {
+                continue;
+            };
+            let Some(raw) = txn.get(self.dbs.entities, &key.to_ne_bytes())? else {
+                continue;
+            };
+            let prev_blobs: FxHashSet<FieldId> = blob_field_ids_of(raw)?.into_iter().collect();
+            let mut packed =
+                decode_row(raw, |fid| Ok(txn.get(self.dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned)))?;
+            let Some(td) = next_schema.type_by_id(packed.header.type_id) else {
+                continue;
+            };
+            for (fname, raw_val) in field_vals {
+                raw_val.validate_canonical()?;
+                let Some(fdef) = td.fields.iter().find(|f| f.archived && f.name == *fname) else {
+                    continue;
+                };
+                let resolved = resolve_loaded_refs(&txn, &self.dbs, &fdef.kind, raw_val)?;
+                let mut refs = FxHashSet::default();
+                collect_entity_refs(&resolved, fdef.id, &mut refs);
+                for (target_key, fid) in refs {
+                    txn.put(self.dbs.adj, &ref_in_key(target_key, key, fid), &[])?;
+                }
+                packed.fields.insert(fdef.id, resolved);
+            }
+            packed.header.field_count = packed.fields.len() as u16;
+            let enc = encode_row(&packed)?;
+            let new_blob_set: FxHashSet<FieldId> = enc.blob_field_ids.iter().copied().collect();
+            for (fid, blob_bytes) in enc.blobs {
+                txn.put(self.dbs.blobs, &blob_key(key, fid), &blob_bytes)?;
+            }
+            for old_fid in prev_blobs {
+                if !new_blob_set.contains(&old_fid) {
+                    txn.del(self.dbs.blobs, &blob_key(key, old_fid))?;
+                }
+            }
+            txn.put(self.dbs.entities, &key.to_ne_bytes(), &enc.row_bytes)?;
+        }
+
+        txn.commit()?;
+        schema_guard.schema = Arc::new(next_schema);
+        Ok(())
+    }
+
     /// Restores schemaless `additionalFields` (`packed.extra`) onto loaded entities inside a single
     /// maintenance transaction (used by `dump::load` so extra fields — including those shadowing
     /// archived declared fields or residing on trashed/archived rows — round-trip with exact storage tier).
@@ -1096,10 +1231,10 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         }
         for (_, fields) in extras {
             for (k, v) in fields {
-                if k == "__proto__" {
+                if k == "__proto__" || k.starts_with("__archived_") {
                     return Err(ElmdbError::new(
                         ErrorCode::ValidationFailed,
-                        "reserved field name '__proto__' is not permitted",
+                        format!("reserved field name '{k}' is not permitted"),
                     ));
                 }
                 v.validate_canonical()?;
@@ -1914,10 +2049,10 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                 let mut changed_fields = FieldMask::empty();
 
                 for (fname, raw_val) in fields {
-                    if fname == "__proto__" {
+                    if fname == "__proto__" || fname.starts_with("__archived_") {
                         return Err(ElmdbError::new(
                             ErrorCode::ValidationFailed,
-                            "reserved field name '__proto__' is not permitted",
+                            format!("reserved field name '{fname}' is not permitted"),
                         ));
                     }
                     raw_val.validate_canonical()?;
@@ -2001,10 +2136,10 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                 let mut next = old_row.clone();
                 let mut changed_fields = FieldMask::empty();
                 for (fname, raw_val) in fields {
-                    if fname == "__proto__" {
+                    if fname == "__proto__" || fname.starts_with("__archived_") {
                         return Err(ElmdbError::new(
                             ErrorCode::ValidationFailed,
-                            "reserved field name '__proto__' is not permitted",
+                            format!("reserved field name '{fname}' is not permitted"),
                         ));
                     }
                     raw_val.validate_canonical()?;
@@ -3521,10 +3656,10 @@ fn validate_schema_tightening<R: KvRead>(
         let mut checks: Vec<(&FieldDef, bool, bool, bool)> = Vec::new();
         for nf in nt.fields.iter().filter(|f| !f.archived) {
             let pf = pt.fields.iter().find(|f| f.id == nf.id);
-            let need_present = !nf.optional && pf.is_none_or(|p| p.archived || p.optional);
-            let need_non_null = !nf.nullable && pf.is_none_or(|p| p.archived || p.nullable);
+            let need_present = !nf.optional && (pt.archived || pf.is_none_or(|p| p.archived || p.optional));
+            let need_non_null = !nf.nullable && (pt.archived || pf.is_none_or(|p| p.archived || p.nullable));
             let forbid_dangling = kind_forbids_dangling_ref(&nf.kind)
-                && pf.is_none_or(|p| p.archived || !kind_forbids_dangling_ref(&p.kind));
+                && (pt.archived || pf.is_none_or(|p| p.archived || !kind_forbids_dangling_ref(&p.kind)));
             if need_present || need_non_null || forbid_dangling {
                 checks.push((nf, need_present, need_non_null, forbid_dangling));
             }
@@ -3597,7 +3732,7 @@ fn validate_schema_tightening<R: KvRead>(
         }
         if check_weighted {
             for e in &edges {
-                if !e.weight.is_finite() || (e.weight - 1.0).abs() > f64::EPSILON {
+                if !e.weight.is_finite() || e.weight != 1.0 {
                     return Err(ElmdbError::new(
                         ErrorCode::ValidationFailed,
                         format!(

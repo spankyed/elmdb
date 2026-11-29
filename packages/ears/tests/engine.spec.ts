@@ -855,5 +855,15 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
     } finally {
       unreg();
     }
+
+    // 5. P2-16: transact() returning an object whose `.then` getter throws maps to EarsError('INVALID_ARGUMENT')
+    const throwingThen = {
+      get then(): never {
+        throw new Error('then getter boom');
+      },
+    };
+    expect(() => engine.transact(() => throwingThen)).toThrowError(
+      expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+    );
   });
 });

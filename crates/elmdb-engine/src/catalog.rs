@@ -380,8 +380,8 @@ impl CompiledSchema {
             .unwrap_or_default();
 
         for (name, raw_ty) in &raw.types {
-            if name.is_empty() || name.contains('-') || name.len() > 64 {
-                errors.push(format!("types.{name}: invalid type name (must be 1..=64 chars, no '-')"));
+            if name.is_empty() || name.contains('-') || name.len() > 64 || name == "__proto__" {
+                errors.push(format!("types.{name}: invalid type name (must be 1..=64 chars, no '-', not '__proto__')"));
                 continue;
             }
             if let Some(existing) = types.iter_mut().find(|t| t.name == *name) {
@@ -522,7 +522,7 @@ impl CompiledSchema {
             .unwrap_or_default();
 
         for (rname, rrel) in &raw.relations {
-            if rname.is_empty() || rname.len() > 128 {
+            if rname.is_empty() || rname.len() > 128 || rname == "__proto__" {
                 errors.push(format!("relations.{rname}: invalid relation kind name"));
                 continue;
             }
@@ -572,7 +572,7 @@ impl CompiledSchema {
             let tdef = types.iter().find(|t| t.id == type_id).expect("type exists");
             for (iname, ridx) in &raw_ty.indexes {
                 let path = format!("types.{type_name}.indexes.{iname}");
-                if iname.is_empty() || iname.len() > 128 {
+                if iname.is_empty() || iname.len() > 128 || iname == "__proto__" {
                     errors.push(format!("{path}: invalid index name"));
                     continue;
                 }
@@ -773,7 +773,7 @@ impl CompiledSchema {
 
     /// O(1) metadata rename of a relation kind (0 edges rewritten).
     pub fn rename_relation(&self, old_rel: &str, new_rel: &str) -> Result<Self> {
-        if new_rel.is_empty() || new_rel.len() > 128 {
+        if new_rel.is_empty() || new_rel.len() > 128 || new_rel == "__proto__" {
             return Err(ElmdbError::new(ErrorCode::InvalidArgument, "invalid new relation name"));
         }
         let mut next = self.clone();
@@ -795,7 +795,7 @@ impl CompiledSchema {
 
     /// O(1) metadata rename of an entity type (0 rows rewritten; external IDs stay immutable by default).
     pub fn rename_type(&self, old_type: &str, new_type: &str) -> Result<Self> {
-        if new_type.is_empty() || new_type.contains('-') || new_type.len() > 64 {
+        if new_type.is_empty() || new_type.contains('-') || new_type.len() > 64 || new_type == "__proto__" {
             return Err(ElmdbError::new(ErrorCode::InvalidArgument, "invalid new type name"));
         }
         let mut next = self.clone();
@@ -813,6 +813,21 @@ impl CompiledSchema {
         ty.name = new_type.to_owned();
         next.epoch = next.epoch.saturating_add(1);
         Ok(next)
+    }
+}
+
+/// Compiles a standalone `RawFieldKind` against an existing `type_name -> TypeId` map (used by `dump::load`
+/// when restoring retired `__archived_*` fields).
+pub fn compile_detached_field_kind(
+    raw: &RawFieldKind,
+    types: &BTreeMap<String, TypeId>,
+    can_be_null_or_absent: bool,
+    path: &str,
+) -> Result<FieldKind> {
+    let mut errors = Vec::new();
+    match compile_field_kind(raw, types, can_be_null_or_absent, path, &mut errors) {
+        Some(kind) if errors.is_empty() => Ok(kind),
+        _ => Err(ElmdbError::new(ErrorCode::InvalidSchema, errors.join("; "))),
     }
 }
 

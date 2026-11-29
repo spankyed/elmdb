@@ -70,6 +70,7 @@ export type {
   MinMaxResult,
   OrderByOptions,
   PprOptions,
+  ProjectedEntityRow,
   QueryBuilder,
   QueryRoot,
   RecencyOptions,

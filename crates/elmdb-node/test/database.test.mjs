@@ -697,6 +697,17 @@ test('PR #273 review: strict UTF-16 surrogates, large bytes round-trip, Proxy th
       () => db.transact(() => sneakyThenable),
       (err) => err.code === 'ASYNC_CALLBACK_FORBIDDEN',
     );
+
+    // 5. P1-11: Huge sparse JS array (> MAX_JS_JSON_NODES) rejected upfront in js_to_strict_json without hang/OOM
+    const hugeSparse = new Array(1_500_000);
+    assert.throws(
+      () => db.query({
+        source: { kind: 'type', typeName: 'Item' },
+        steps: [{ kind: 'filter', expr: { kind: 'in', field: 'title', values: hugeSparse } }],
+        terminal: { kind: 'ids' },
+      }),
+      (err) => err.code === 'INVALID_ARGUMENT',
+    );
   } finally {
     db.close();
   }

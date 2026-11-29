@@ -599,6 +599,8 @@ dependencies = [
  "icu_properties",
  "icu_properties_data",
  "icu_provider",
+ "leiden-rs",
+ "libm",
  "proptest",
  "proptest-state-machine",
  "rust-stemmers",

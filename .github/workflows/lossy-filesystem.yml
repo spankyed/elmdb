@@ -131,7 +131,10 @@ jobs:
           ELMDB_LOSSY_LOSE: ${{ runner.temp }}/lose.sh
         run: |
           mkdir -p "$ELMDB_LOSSY_DIR"
-          cargo test -p elmdb --features failpoints --test power_loss -- --ignored --exact "$TEST" --nocapture --test-threads=1
+          log=$(mktemp)
+          cargo test -p elmdb --features failpoints --test power_loss -- --ignored --exact "$TEST" --nocapture --test-threads=1 --color never 2>&1 | tee "$log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$log"
+          rm -f "$log"
 
       - name: Without fsync it doesn't, so the clear-cache test above can fail
         env:
@@ -162,7 +165,10 @@ jobs:
         run: |
           sh "$RUNNER_TEMP/heal-seq.sh"
           mkdir -p "$ELMDB_SEQ_DIR"
-          cargo test -p elmdb --features failpoints --test power_loss -- --ignored --exact "$SEQ_TEST" --nocapture --test-threads=1
+          log=$(mktemp)
+          cargo test -p elmdb --features failpoints --test power_loss -- --ignored --exact "$SEQ_TEST" --nocapture --test-threads=1 --color never 2>&1 | tee "$log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$log"
+          rm -f "$log"
 
       - name: Without the Grouped MDB_RDONLY durable pin (SKIP_GROUPED_DURABLE_PIN), torn-seq corrupts snapshot D
         env:
@@ -193,7 +199,10 @@ jobs:
           TORN: a_filesystem_that_tears_a_write_leaves_each_database_at_its_last_sync
         run: |
           mkdir -p "$ELMDB_TORN_DIR"
-          cargo test -p elmdb --features failpoints --test power_loss -- --ignored --exact "$TORN" --nocapture --test-threads=1
+          log=$(mktemp)
+          cargo test -p elmdb --features failpoints --test power_loss -- --ignored --exact "$TORN" --nocapture --test-threads=1 --color never 2>&1 | tee "$log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$log"
+          rm -f "$log"
 
       - name: LazyFS's log
         if: always()

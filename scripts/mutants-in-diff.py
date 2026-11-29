@@ -85,6 +85,16 @@ PLATFORMS = {
         "windows": False,
         "target_os": "linux",
         "target_family": "unix",
+        "target_pointer_width": "64",
+        "loom": False,
+        "shuttle": False,
+    },
+    "macos": {
+        "unix": True,
+        "windows": False,
+        "target_os": "macos",
+        "target_family": "unix",
+        "target_pointer_width": "64",
         "loom": False,
         "shuttle": False,
     },
@@ -93,6 +103,7 @@ PLATFORMS = {
         "windows": True,
         "target_os": "windows",
         "target_family": "windows",
+        "target_pointer_width": "64",
         "loom": False,
         "shuttle": False,
     },
@@ -101,6 +112,7 @@ PLATFORMS = {
         "windows": False,
         "target_os": "linux",
         "target_family": "unix",
+        "target_pointer_width": "64",
         "loom": False,
         "shuttle": True,
     },
@@ -420,12 +432,29 @@ def compiled_out_text(text, platform):
         # or to the brace closing what holds it
         depth, parens, angles, opened, end = 0, 0, 0, False, None
         attr_depth = 0
+        needs_semi = False
+        saw_head = False
         rest = [after_text] + clean_lines[end_line + 1:]
+
+        def _peek_else(cur_offset, next_idx):
+            tail = rest[cur_offset][next_idx:]
+            if tail.strip():
+                return bool(re.match(r"^\s*else\b", tail))
+            for nxt_line in rest[cur_offset + 1:]:
+                if nxt_line.strip():
+                    return bool(re.match(r"^\s*else\b", nxt_line))
+            return False
+
         for offset, code in enumerate(rest):
             if not opened and depth == 0 and parens == 0 and angles == 0:
                 code, attr_depth = _strip_leading_attrs(code, attr_depth)
                 if not code:
                     continue
+                if not saw_head:
+                    saw_head = True
+                    needs_semi = bool(
+                        re.match(r"^\s*(?:(?:pub(?:\s*\([^)]*\))?\s+)?(?:const\s+(?!fn\b)|static\b)|let\b|return\b)", code)
+                    )
             code_len = len(code)
             j = 0
             while j < code_len:
@@ -451,15 +480,23 @@ def compiled_out_text(text, platform):
                     depth, opened, angles = depth + 1, True, 0
                 elif char == "}":
                     depth -= 1
-                elif char == ";" and depth == 0 and parens == 0 and not opened:
+                elif char == ";" and depth == 0 and parens == 0 and (not opened or needs_semi):
                     end = offset
                     break
                 elif char == "," and depth == 0 and parens == 0 and angles == 0 and not opened:
                     end = offset
                     break
-                if (opened and depth == 0) or depth < 0:
+                if depth < 0:
                     end = offset
                     break
+                if opened and depth == 0:
+                    if needs_semi:
+                        pass
+                    elif _peek_else(offset, j + 1):
+                        opened = False
+                    else:
+                        end = offset
+                        break
                 j += 1
             if end is not None:
                 break
@@ -867,7 +904,8 @@ def main(argv=None):
         platform_args = [arg for path, numbers in only_windows.items() for arg in ("--re", lines_pattern(path, numbers))]
     else:
         scope = None
-        elsewhere = {path: numbers for path in rust if (numbers := compiled_out(root, path, "linux"))}
+        host_platform = "macos" if sys.platform == "darwin" else "linux"
+        elsewhere = {path: numbers for path in rust if (numbers := compiled_out(root, path, host_platform))}
         platform_args = [arg for path, numbers in elsewhere.items() for arg in ("--exclude-re", lines_pattern(path, numbers))]
 
     metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"]))

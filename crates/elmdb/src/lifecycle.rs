@@ -297,7 +297,7 @@ mod unit_tests {
 
         let lifecycle = DbLifecycle::new(42usize);
         let guard = lifecycle.enter_op().expect("open lifecycle accepts enter_op");
-        let drained_val = std::sync::atomic::AtomicUsize::new(0);
+        let drained_val = AtomicUsize::new(0);
 
         std::thread::scope(|s| {
             s.spawn(move || {

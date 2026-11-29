@@ -2766,4 +2766,56 @@ fn pr273_review_oversized_text_rank_zero_unique_num_sum_and_inf() {
     let budget_err =
         qe.execute(&engine, &fuzzy_plan, ExecBudgets { max_heap_bytes: 64, ..Default::default() }).unwrap_err();
     assert_eq!(budget_err.code, ErrorCode::ResourceLimit);
+
+    // P1-7: Multi-byte UTF-8 FuzzyLabel query charges UTF-8 prefix expansion and rejects under tight budget.
+    let mb_fuzzy = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Score {
+            input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![k_zi]))),
+            spec: ScoreSpec::FuzzyLabel {
+                field: ids.title,
+                query: "東京大阪京都名古屋札幌福岡".into(),
+                max_distance: 2,
+            },
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let mb_err =
+        qe.execute(&engine, &mb_fuzzy, ExecBudgets { max_heap_bytes: 1024 * 1024, ..Default::default() }).unwrap_err();
+    assert_eq!(mb_err.code, ErrorCode::ResourceLimit);
+
+    // P1-9: Pre-cancelled Count fast-path returns Cancelled before scanning index!
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    let count_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: ids.note_type, include_trashed: false })),
+            expr: FilterExpr::Eq(ids.score, CanonicalValue::Float(1.0)),
+        }),
+        terminal: TerminalSpec::Count,
+    });
+    let cancel_err =
+        qe.execute(&engine, &count_plan, ExecBudgets { cancel: Some(&cancel), ..Default::default() }).unwrap_err();
+    assert_eq!(cancel_err.code, ErrorCode::Cancelled);
+
+    // P2-8: `OrderSlice` with `after` cursor or `Filter` over `include_trashed: true` must not claim index pushdown.
+    let after_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: ids.note_type, include_trashed: false })),
+            order: elmdb_query::OrderSpec::Field { field: ids.score, dir: elmdb_query::OrderDir::Asc, locale: None },
+            after: Some(elmdb_query::Cursor::Field { value: CanonicalValue::Int(0), key: EntityKey(0) }),
+            limit: Some(5),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let after_out = qe.execute(&engine, &after_plan, ExecBudgets::default()).unwrap();
+    assert!(after_out.explain.chosen_indexes.is_empty(), "OrderSlice with cursor must not claim index order");
+
+    let trashed_filter = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: ids.note_type, include_trashed: true })),
+            expr: FilterExpr::Eq(ids.score, CanonicalValue::Float(1.0)),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let tf_out = qe.execute(&engine, &trashed_filter, ExecBudgets::default()).unwrap();
+    assert!(tf_out.explain.chosen_indexes.is_empty(), "Filter over include_trashed must not claim ValueIndex pushdown");
 }

@@ -31,6 +31,12 @@ impl<'env> LmdbRoTxn<'env> {
         let map_guard = env_guard.into_map_guard();
         Ok(Self { txn, _map_guard: map_guard, inner, _env: PhantomData })
     }
+
+    #[cfg(any(windows, test))]
+    #[inline]
+    pub(crate) fn raw(&self) -> *mut ffi::MDB_txn {
+        self.txn.as_ptr()
+    }
 }
 
 impl Drop for LmdbRoTxn<'_> {
@@ -1080,7 +1086,7 @@ mod tests {
         )
         .unwrap();
         let (gate, _) = DurabilityGate::open(store.clone(), OsVfs::new(), tmp.path(), DurabilityMode::Grouped).unwrap();
-        assert!(!store.has_durable_pin(), "fresh DB has no durable snapshot yet");
+        assert!(store.has_durable_pin(), "Fresh Grouped open must acquire initial durable pin at txnid 0");
 
         let db = {
             let mut tx = gate.begin_write().unwrap();

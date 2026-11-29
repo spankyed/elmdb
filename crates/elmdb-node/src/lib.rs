@@ -65,6 +65,38 @@ const MAX_SAFE_JS_INT: f64 = 9_007_199_254_740_991.0;
 const MAX_SAFE_JS_I64: i64 = 9_007_199_254_740_991;
 const MAX_SAFE_JS_U64: u64 = 9_007_199_254_740_991;
 const MAX_JS_JSON_DEPTH: usize = 128;
+const MAX_JS_JSON_NODES: usize = 1_000_000;
+const HANDLE_SCOPE_CHUNK: usize = 1024;
+
+/// RAII wrapper around `napi_open_handle_scope` / `napi_close_handle_scope` to keep V8 local
+/// handles bounded when traversing or materializing large JS arrays/objects.
+struct RawHandleScope {
+    env: napi::sys::napi_env,
+    scope: napi::sys::napi_handle_scope,
+}
+
+impl RawHandleScope {
+    fn open(env: napi::sys::napi_env) -> std::result::Result<Self, napi::sys::napi_status> {
+        let mut scope = std::ptr::null_mut();
+        // SAFETY: `env` is the active JS thread's `napi_env`.
+        let st = unsafe { napi::sys::napi_open_handle_scope(env, &mut scope) };
+        if st != napi::sys::Status::napi_ok {
+            clear_pending_exception(env);
+            return Err(st);
+        }
+        Ok(Self { env, scope })
+    }
+}
+
+impl Drop for RawHandleScope {
+    fn drop(&mut self) {
+        // SAFETY: `self.scope` was opened by `napi_open_handle_scope` on `self.env` and is
+        // closed in strict LIFO order before returning to the enclosing scope.
+        unsafe {
+            let _ = napi::sys::napi_close_handle_scope(self.env, self.scope);
+        }
+    }
+}
 
 fn whole(name: &str, value: Option<f64>, least: f64) -> Result<Option<u64>, Code> {
     whole_bounded(name, value, least, MAX_SAFE_JS_INT)
@@ -134,15 +166,20 @@ fn strict_raw_str(raw_env: napi::sys::napi_env, raw_val: napi::sys::napi_value) 
 
 /// Strictly converts an arbitrary JS value into `serde_json::Value` using UTF-16 surrogate
 /// validation on every string value and object property key, skipping `undefined` object
-/// properties, and normalizing safe whole numbers / BigInts cleanly.
+/// properties, enforcing both depth and total node budgets, and normalizing safe whole numbers / BigInts cleanly.
 fn js_to_strict_json(
     raw_env: napi::sys::napi_env,
     raw_val: napi::sys::napi_value,
     depth: usize,
+    budget: &mut usize,
 ) -> Result<serde_json::Value, Code> {
     if depth > MAX_JS_JSON_DEPTH {
         return Err(bad_arg(format!("JSON nesting exceeds max depth {MAX_JS_JSON_DEPTH}")));
     }
+    if *budget == 0 {
+        return Err(bad_arg(format!("JSON payload exceeds max node count {MAX_JS_JSON_NODES}")));
+    }
+    *budget -= 1;
     let mut vtype = napi::sys::ValueType::napi_undefined;
     // SAFETY: `raw_env` and `raw_val` are valid handles on the current JS thread.
     let st = unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut vtype) };
@@ -218,16 +255,26 @@ fn js_to_strict_json(
                     clear_pending_exception(raw_env);
                     return Err(bad_arg("failed to read JS array length"));
                 }
+                if (len as usize) > *budget {
+                    return Err(bad_arg(format!("JSON payload exceeds max node count {MAX_JS_JSON_NODES}")));
+                }
                 let mut items = Vec::with_capacity((len as usize).min(1024));
-                for idx in 0..len {
-                    let mut elem = std::ptr::null_mut();
-                    // SAFETY: `idx < len` on JS array `raw_val`.
-                    let st = unsafe { napi::sys::napi_get_element(raw_env, raw_val, idx, &mut elem) };
-                    if st != napi::sys::Status::napi_ok {
-                        clear_pending_exception(raw_env);
-                        return Err(bad_arg("failed to read JS array element"));
+                let mut idx = 0u32;
+                while idx < len {
+                    let _scope =
+                        RawHandleScope::open(raw_env).map_err(|_| bad_arg("failed to open N-API handle scope"))?;
+                    let end = len.min(idx.saturating_add(HANDLE_SCOPE_CHUNK as u32));
+                    while idx < end {
+                        let mut elem = std::ptr::null_mut();
+                        // SAFETY: `idx < len` on JS array `raw_val`.
+                        let st = unsafe { napi::sys::napi_get_element(raw_env, raw_val, idx, &mut elem) };
+                        if st != napi::sys::Status::napi_ok {
+                            clear_pending_exception(raw_env);
+                            return Err(bad_arg("failed to read JS array element"));
+                        }
+                        items.push(js_to_strict_json(raw_env, elem, depth + 1, budget)?);
+                        idx += 1;
                     }
-                    items.push(js_to_strict_json(raw_env, elem, depth + 1)?);
                 }
                 return Ok(serde_json::Value::Array(items));
             }
@@ -254,34 +301,42 @@ fn js_to_strict_json(
                 clear_pending_exception(raw_env);
                 return Err(bad_arg("failed to read JS object property count"));
             }
+            if (len as usize) > *budget {
+                return Err(bad_arg(format!("JSON payload exceeds max node count {MAX_JS_JSON_NODES}")));
+            }
             let mut map = serde_json::Map::with_capacity((len as usize).min(64));
-            for idx in 0..len {
-                let mut key_raw = std::ptr::null_mut();
-                // SAFETY: `idx < len` on `keys_arr`.
-                let st = unsafe { napi::sys::napi_get_element(raw_env, keys_arr, idx, &mut key_raw) };
-                if st != napi::sys::Status::napi_ok {
-                    clear_pending_exception(raw_env);
-                    return Err(bad_arg("failed to read JS object property name"));
+            let mut idx = 0u32;
+            while idx < len {
+                let _scope = RawHandleScope::open(raw_env).map_err(|_| bad_arg("failed to open N-API handle scope"))?;
+                let end = len.min(idx.saturating_add(HANDLE_SCOPE_CHUNK as u32));
+                while idx < end {
+                    let mut key_raw = std::ptr::null_mut();
+                    // SAFETY: `idx < len` on `keys_arr`.
+                    let st = unsafe { napi::sys::napi_get_element(raw_env, keys_arr, idx, &mut key_raw) };
+                    if st != napi::sys::Status::napi_ok {
+                        clear_pending_exception(raw_env);
+                        return Err(bad_arg("failed to read JS object property name"));
+                    }
+                    let key_str = strict_raw_str(raw_env, key_raw)?;
+                    let mut val_raw = std::ptr::null_mut();
+                    // SAFETY: `raw_val` is a JS object and `key_raw` is a JS string key.
+                    let st = unsafe { napi::sys::napi_get_property(raw_env, raw_val, key_raw, &mut val_raw) };
+                    if st != napi::sys::Status::napi_ok {
+                        clear_pending_exception(raw_env);
+                        return Err(bad_arg(format!("failed to read property '{key_str}'")));
+                    }
+                    let mut elem_type = napi::sys::ValueType::napi_undefined;
+                    let st = unsafe { napi::sys::napi_typeof(raw_env, val_raw, &mut elem_type) };
+                    if st != napi::sys::Status::napi_ok {
+                        clear_pending_exception(raw_env);
+                        return Err(bad_arg(format!("failed to inspect property '{key_str}'")));
+                    }
+                    if elem_type != napi::sys::ValueType::napi_undefined {
+                        let val_json = js_to_strict_json(raw_env, val_raw, depth + 1, budget)?;
+                        map.insert(key_str, val_json);
+                    }
+                    idx += 1;
                 }
-                let key_str = strict_raw_str(raw_env, key_raw)?;
-                let mut val_raw = std::ptr::null_mut();
-                // SAFETY: `raw_val` is a JS object and `key_raw` is a JS string key.
-                let st = unsafe { napi::sys::napi_get_property(raw_env, raw_val, key_raw, &mut val_raw) };
-                if st != napi::sys::Status::napi_ok {
-                    clear_pending_exception(raw_env);
-                    return Err(bad_arg(format!("failed to read property '{key_str}'")));
-                }
-                let mut elem_type = napi::sys::ValueType::napi_undefined;
-                let st = unsafe { napi::sys::napi_typeof(raw_env, val_raw, &mut elem_type) };
-                if st != napi::sys::Status::napi_ok {
-                    clear_pending_exception(raw_env);
-                    return Err(bad_arg(format!("failed to inspect property '{key_str}'")));
-                }
-                if elem_type == napi::sys::ValueType::napi_undefined {
-                    continue;
-                }
-                let val_json = js_to_strict_json(raw_env, val_raw, depth + 1)?;
-                map.insert(key_str, val_json);
             }
             Ok(serde_json::Value::Object(map))
         }
@@ -340,16 +395,23 @@ fn json_value_to_raw(
             // SAFETY: `raw_env` is active.
             let st = unsafe { napi::sys::napi_create_array_with_length(raw_env, items.len(), &mut out) };
             if st != napi::sys::Status::napi_ok {
+                clear_pending_exception(raw_env);
                 return Err(napi::Error::from_reason("failed to allocate JS array"));
             }
-            for (idx, item) in items.iter().enumerate() {
-                let elem = json_value_to_raw(raw_env, item, depth + 1)?;
-                let idx_u32 =
-                    u32::try_from(idx).map_err(|_| napi::Error::from_reason("JS array length exceeds u32::MAX"))?;
-                // SAFETY: `out` is a freshly created JS array and `elem` is a valid `napi_value`.
-                let st = unsafe { napi::sys::napi_set_element(raw_env, out, idx_u32, elem) };
-                if st != napi::sys::Status::napi_ok {
-                    return Err(napi::Error::from_reason("failed to set JS array element"));
+            for (chunk_idx, chunk) in items.chunks(HANDLE_SCOPE_CHUNK).enumerate() {
+                let _scope = RawHandleScope::open(raw_env)
+                    .map_err(|_| napi::Error::from_reason("failed to open N-API handle scope"))?;
+                let base = chunk_idx * HANDLE_SCOPE_CHUNK;
+                for (offset, item) in chunk.iter().enumerate() {
+                    let elem = json_value_to_raw(raw_env, item, depth + 1)?;
+                    let idx_u32 = u32::try_from(base + offset)
+                        .map_err(|_| napi::Error::from_reason("JS array length exceeds u32::MAX"))?;
+                    // SAFETY: `out` is a freshly created JS array in the outer scope and `elem` is valid.
+                    let st = unsafe { napi::sys::napi_set_element(raw_env, out, idx_u32, elem) };
+                    if st != napi::sys::Status::napi_ok {
+                        clear_pending_exception(raw_env);
+                        return Err(napi::Error::from_reason("failed to set JS array element"));
+                    }
                 }
             }
             napi::sys::Status::napi_ok
@@ -358,28 +420,42 @@ fn json_value_to_raw(
             // SAFETY: `raw_env` is active.
             let st = unsafe { napi::sys::napi_create_object(raw_env, &mut out) };
             if st != napi::sys::Status::napi_ok {
+                clear_pending_exception(raw_env);
                 return Err(napi::Error::from_reason("failed to allocate JS object"));
             }
-            for (k, v) in map {
-                let mut key_val = std::ptr::null_mut();
-                // SAFETY: `k` is valid UTF-8 and `raw_env` is active.
-                let st = unsafe {
-                    napi::sys::napi_create_string_utf8(raw_env, k.as_ptr().cast(), k.len() as isize, &mut key_val)
-                };
-                if st != napi::sys::Status::napi_ok {
-                    return Err(napi::Error::from_reason("failed to allocate JS property key"));
+            let mut iter = map.iter();
+            loop {
+                let _scope = RawHandleScope::open(raw_env)
+                    .map_err(|_| napi::Error::from_reason("failed to open N-API handle scope"))?;
+                let mut processed = 0usize;
+                for (k, v) in iter.by_ref().take(HANDLE_SCOPE_CHUNK) {
+                    processed += 1;
+                    let mut key_val = std::ptr::null_mut();
+                    // SAFETY: `k` is valid UTF-8 and `raw_env` is active.
+                    let st = unsafe {
+                        napi::sys::napi_create_string_utf8(raw_env, k.as_ptr().cast(), k.len() as isize, &mut key_val)
+                    };
+                    if st != napi::sys::Status::napi_ok {
+                        clear_pending_exception(raw_env);
+                        return Err(napi::Error::from_reason("failed to allocate JS property key"));
+                    }
+                    let prop_val = json_value_to_raw(raw_env, v, depth + 1)?;
+                    // SAFETY: `out` is a JS object in the outer scope; `key_val` and `prop_val` are valid.
+                    let st = unsafe { napi::sys::napi_set_property(raw_env, out, key_val, prop_val) };
+                    if st != napi::sys::Status::napi_ok {
+                        clear_pending_exception(raw_env);
+                        return Err(napi::Error::from_reason("failed to set JS object property"));
+                    }
                 }
-                let prop_val = json_value_to_raw(raw_env, v, depth + 1)?;
-                // SAFETY: `out` is a JS object; `key_val` and `prop_val` are valid `napi_value`s.
-                let st = unsafe { napi::sys::napi_set_property(raw_env, out, key_val, prop_val) };
-                if st != napi::sys::Status::napi_ok {
-                    return Err(napi::Error::from_reason("failed to set JS object property"));
+                if processed < HANDLE_SCOPE_CHUNK {
+                    break;
                 }
             }
             napi::sys::Status::napi_ok
         }
     };
     if st != napi::sys::Status::napi_ok {
+        clear_pending_exception(raw_env);
         return Err(napi::Error::from_reason("failed to materialize JS value"));
     }
     Ok(out)
@@ -403,12 +479,14 @@ fn to_js_json(env: &Env, v: &impl serde::Serialize) -> Result<Unknown<'static>, 
 }
 
 fn parse_query_spec_js(env: &Env, spec: Unknown<'_>) -> Result<QuerySpec, Code> {
-    let val = js_to_strict_json(env.raw(), spec.raw(), 0)?;
+    let mut budget = MAX_JS_JSON_NODES;
+    let val = js_to_strict_json(env.raw(), spec.raw(), 0, &mut budget)?;
     serde_json::from_value(val).map_err(|e| bad_arg(format!("invalid query spec: {e}")))
 }
 
 fn parse_schema_js(env: &Env, schema: Unknown<'_>) -> Result<Schema, Code> {
-    let val = js_to_strict_json(env.raw(), schema.raw(), 0)?;
+    let mut budget = MAX_JS_JSON_NODES;
+    let val = js_to_strict_json(env.raw(), schema.raw(), 0, &mut budget)?;
     serde_json::from_value(val).map_err(|e| bad_arg(format!("invalid schema JSON: {e}")))
 }
 

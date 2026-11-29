@@ -34,7 +34,7 @@ export function asEntityId<TName extends string>(id: string): EARS.EntityId<TNam
 
 /** Compile-time schema contract accepted by `defineEars<TSchema>`. */
 export interface EarsSchemaShape {
-  readonly entities: { readonly [typeName: string]: Record<string, unknown> };
+  readonly entities: { readonly [typeName: string]: object };
   readonly relations?: string;
 }
 
@@ -221,7 +221,7 @@ export function defineEars<TSchema extends EarsSchemaShape>(
       fields: TSchema['entities'][TName],
       externalId?: EARS.EntityId<TName> | string,
     ): EARS.EntityId<TName> {
-      return getEngine().create(typeName, fields, externalId) as EARS.EntityId<TName>;
+      return getEngine().create(typeName, fields as Record<string, unknown>, externalId) as EARS.EntityId<TName>;
     },
     patch(id, fields) {
       return getEngine().patch(id, fields as Record<string, unknown>);

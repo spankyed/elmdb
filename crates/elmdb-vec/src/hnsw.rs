@@ -1247,7 +1247,6 @@ pub fn drain_pending_batch_with_receipt<S: KvStore, V: Vfs, C: Clock>(
     index_id: IndexId,
     batch_size: usize,
 ) -> Result<(DrainResult, Option<(u16, MaintReceipt)>)> {
-    let limit = batch_size.max(1);
     // Fast RO pre-check validating IndexKind::Vector and inspecting both pending queue and compaction state.
     {
         let (ro, schema) = engine.begin_read_pinned()?;
@@ -1261,12 +1260,16 @@ pub fn drain_pending_batch_with_receipt<S: KvStore, V: Vfs, C: Clock>(
             return Ok((DrainResult { processed: 0, needs_compaction: false }, None));
         };
         let meta = load_meta_or_init(&ro, db, def)?;
+        if batch_size == 0 {
+            return Ok((DrainResult { processed: 0, needs_compaction: meta.should_compact() }, None));
+        }
         let mut cur = ro.cursor(db)?;
         let has_pending = cur.seek_ge(&[TAG_PENDING])?.is_some_and(|(k, _)| k.first() == Some(&TAG_PENDING));
         if !has_pending {
             return Ok((DrainResult { processed: 0, needs_compaction: meta.should_compact() }, None));
         }
     }
+    let limit = batch_size;
 
     let mut empty_needs_compaction = false;
     let committed = engine.run_maintenance_write_opt(|txn, schema, dbs| {

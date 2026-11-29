@@ -756,4 +756,15 @@ fn batch3_multichunk_hnsw_beam_dedup_prevents_entity_starvation() {
     for expected in [ka, kb, kc, kd, ke] {
         assert!(hit_keys.contains(&expected), "missing entity {expected:?} in HNSW hits {hits:?}");
     }
+
+    // P2-10: `drain_pending_batch_with_receipt(..., 0)` must be a pure no-op without bumping `maint_seq`!
+    set_entity_embeddings(&engine, idx_id, ke, &[vec![0.1, 0.9, 0.0, 0.0]]).unwrap();
+    let (ro_before, _) = engine.begin_read_pinned().unwrap();
+    let maint_before = elmdb_engine::read_maint_seq(&ro_before, &engine.dbs()).unwrap();
+    drop(ro_before);
+    let (res0, rec0) = elmdb_vec::drain_pending_batch_with_receipt(&engine, idx_id, 0).unwrap();
+    assert_eq!(res0.processed, 0);
+    assert!(rec0.is_none(), "batch_size == 0 must not commit a maintenance write");
+    let (ro_after, _) = engine.begin_read_pinned().unwrap();
+    assert_eq!(elmdb_engine::read_maint_seq(&ro_after, &engine.dbs()).unwrap(), maint_before);
 }

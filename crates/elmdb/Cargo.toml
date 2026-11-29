@@ -29,9 +29,11 @@ schemars = { workspace = true, optional = true }
 ts-rs = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 
-# Exact-pinned index/collator dependencies held for downstream consumers (`cargo xtask check-exact`).
+# Exact-pinned index/collator/graph/math dependencies held for downstream consumers (`cargo xtask check-exact`).
 charabia.workspace = true
 finl_unicode.workspace = true
+leiden-rs.workspace = true
+libm.workspace = true
 rust-stemmers.workspace = true
 unicode-normalization.workspace = true
 whatlang.workspace = true

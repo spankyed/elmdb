@@ -1199,5 +1199,71 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
       }),
     ).toThrow('abort-for-observer');
     expect(abortFinishCalled).toBe(true);
+
+    // 5. P1-10: filterLocal dedup serializer distinguishes BigInt from plain object with __elmdb_dedup_tag__
+    const dedupSchema: Schema = {
+      types: {
+        Item: {
+          fields: {
+            val: { type: 'any', optional: true },
+          },
+          indexes: {},
+        },
+      },
+      relations: {},
+    };
+    const handle5 = temps.open({ schema: dedupSchema });
+    const clock5 = createFakeClock(90_000);
+    const eng5 = createEarsEngine({ database: handle5.database, clock: clock5 });
+    eng5.create('Item', { val: { __elmdb_dedup_tag__: 'bigint', v: '1' } }, 'it-1');
+    const deliveries: unknown[] = [];
+    const w5 = eng5.query
+      .of('Item')
+      .filterLocal(() => true)
+      .watch((rows) => deliveries.push(rows[0]?.fields['val']), { minGapMs: 0, adaptiveMultiplier: 0 });
+    expect(deliveries).toHaveLength(1);
+    eng5.patch('it-1', { val: 1 });
+    clock5.advance(10);
+    expect(deliveries).toHaveLength(2);
+    w5.stop();
+
+    // 6. P2-14 & P2-15: Transient tickWatches error notifies onWatchError and schedules bounded retry,
+    //    and healthy watch drains honor watchTurnSliceMs cooperatively.
+    const handle6 = temps.open({ schema: watchSchema });
+    const clock6 = createFakeClock(100_000);
+    const errors6: string[] = [];
+    let failTickOnce = true;
+    const origTick = handle6.database.tickWatches.bind(handle6.database);
+    const wrappedDb = new Proxy(handle6.database, {
+      get(target, prop) {
+        if (prop === 'tickWatches') {
+          return (nowMs: number) => {
+            if (failTickOnce) {
+              failTickOnce = false;
+              const err = Object.assign(new Error('transient io hiccup'), { code: 'IO' });
+              throw err;
+            }
+            return origTick(nowMs);
+          };
+        }
+        const val = Reflect.get(target, prop, target) as unknown;
+        return typeof val === 'function' ? (val as (...args: unknown[]) => unknown).bind(target) : val;
+      },
+    });
+    const eng6 = createEarsEngine({
+      database: wrappedDb,
+      clock: clock6,
+      onWatchError: (e) => errors6.push(e.code),
+      watchTurnSliceMs: 5,
+    });
+    const counts6: number[] = [];
+    const w6 = eng6.query.of('Task').watchCount((c) => counts6.push(c), { minGapMs: 0, adaptiveMultiplier: 0 });
+    eng6.create('Task', { title: 'after-transient-tick', done: false });
+    clock6.advance(10);
+    // Transient tick error reported and retried after backoff without dropping watch updates.
+    clock6.advance(100);
+    expect(errors6).toContain('IO');
+    expect(counts6).toEqual([0, 1]);
+    w6.stop();
   });
 });

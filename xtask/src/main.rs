@@ -125,21 +125,40 @@ const SYNC_CHECKED_CRATES: &[&str] = &[
     "elmdb-wire",
 ];
 
-/// The engine's files (prefixed `<crate>/src/<rel>`) that lock, wait or keep per-thread state outside
-/// `elmdb-storage::locks`, each with why. A listed file that no longer locks is flagged as stale.
+/// The engine's files (prefixed `<crate>/src/<rel>`) that lock, wait, use raw std/core atomics, or keep
+/// per-thread/process-global state outside `elmdb-storage::locks`, each with why. A listed file that no
+/// longer does is flagged as stale.
 const UNMODELLED: &[(&str, &str)] = &[
+    (
+        "elmdb/src/db.rs",
+        "process-global monotonic NEXT_DB_ID / NEXT_STAGING_NONCE StdAtomicU64 counters (outside concurrency models)",
+    ),
     (
         "elmdb/src/diagnostics.rs",
         "optional tracing span collector installed by host program, outside engine concurrency",
     ),
+    ("elmdb/src/dump.rs", "process-global monotonic NEXT_DUMP_NONCE AtomicU64 counter for unique staging filenames"),
     (
         "elmdb-lmdb/src/env.rs",
-        "process-wide OPEN_ENVS Mutex preventing same-process duplicate LMDB opens (POSIX fcntl lock hazard)",
+        "LMDB FFI wrapper: process-wide OPEN_ENVS Mutex, BootId OnceLock, and map_size/map_broken/active_rw_txns atomics",
+    ),
+    (
+        "elmdb-lmdb/src/txn.rs",
+        "LMDB FFI write-txn active_rw_txns atomic ordering and unit-test synchronization channels",
+    ),
+    (
+        "elmdb-query/src/exec.rs",
+        "process-global LevenshteinAutomatonBuilder OnceLock cache and caller-owned query cancellation AtomicBool",
+    ),
+    (
+        "elmdb-query/src/graph.rs",
+        "caller-owned query cancellation AtomicBool checked inside iterative graph algorithms",
     ),
     (
         "elmdb-storage/src/failpoints.rs",
         "test-only failpoint harness registry (compiled out in default builds; must stay std so OnceLock stays valid across Loom/Shuttle runs)",
     ),
+    ("elmdb-storage/src/vfs.rs", "OsVfs::boot_id process-global OnceLock<BootId> cache (outside simulated VFS models)"),
 ];
 
 /// Fails on a v2 engine file that locks outside `elmdb-storage::locks` and isn't in `UNMODELLED`, or on a listed file
@@ -955,21 +974,39 @@ fn expand_use_trees(code: &str) -> Vec<String> {
 /// The sole module allowed to call `commit_raw()`, relative to `crates/`.
 const COMMITS: &str = "elmdb-storage/src/durability.rs";
 
-/// Files allowed to contain `.commit_raw()` / `::commit_raw(` calls (durability choke point and low-level LMDB txn unit tests).
-const COMMIT_RAW_DECLS: &[&str] = &["elmdb-storage/src/durability.rs", "elmdb-lmdb/src/txn.rs"];
-
-/// Fails on engine code outside `COMMITS` that calls `.commit_raw()` or `::commit_raw(`, naming each line:
+/// Fails on engine code outside `COMMITS` that calls `.commit_raw()` / `::commit_raw`, or invokes
+/// `mdb_txn_commit` on a write transaction outside `elmdb-lmdb/src/txn.rs`:
 /// every write transaction in elmdb v2 must commit exclusively through `DurabilityGate::commit`.
 fn check_commits(root: &Path) -> Result<(), String> {
     let crates_dir = root.join("crates");
     let found = commits_outside(&crates_dir)?;
-    if found.is_empty() {
+    let raw_ffi = mdb_txn_commit_outside(&crates_dir)?;
+    if found.is_empty() && raw_ffi.is_empty() {
         return Ok(());
     }
-    Err(format!("these call commit_raw() outside crates/{COMMITS}: {found:?}; commit through DurabilityGate::commit"))
+    let mut msg = String::new();
+    if !found.is_empty() {
+        msg += &format!(
+            "these call commit_raw() outside crates/{COMMITS}: {found:?}; commit through DurabilityGate::commit\n"
+        );
+    }
+    if !raw_ffi.is_empty() {
+        msg += &format!(
+            "these invoke mdb_txn_commit outside approved LMDB internals: {raw_ffi:?}; write commits must go through LmdbRwTxn::commit_raw -> DurabilityGate::commit\n"
+        );
+    }
+    Err(msg.trim_end().to_owned())
 }
 
-/// Lines across `crates/` (tests aside) that invoke `.commit_raw()` or `::commit_raw(` outside `COMMIT_RAW_DECLS`.
+/// Returns only the non-test portion of `source` (up to the first `#[cfg(test)]` module).
+fn non_test_prefix(source: &str) -> &str {
+    match source.find("#[cfg(test)]") {
+        Some(idx) => &source[..idx],
+        None => source,
+    }
+}
+
+/// Lines across `crates/` (tests aside) that invoke `.commit_raw(` or `::commit_raw` outside `COMMITS`.
 fn commits_outside(crates_dir: &Path) -> Result<Vec<String>, String> {
     let mut found = Vec::new();
     let mut pending = vec![crates_dir.to_path_buf()];
@@ -983,14 +1020,12 @@ fn commits_outside(crates_dir: &Path) -> Result<Vec<String>, String> {
                 }
                 continue;
             }
-            if !relative.ends_with(".rs")
-                || relative.ends_with("tests.rs")
-                || COMMIT_RAW_DECLS.contains(&relative.as_str())
-            {
+            if !relative.ends_with(".rs") || relative.ends_with("tests.rs") || relative == COMMITS {
                 continue;
             }
             let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            for line in commit_lines(&text) {
+            let scanned = if relative == "elmdb-lmdb/src/txn.rs" { non_test_prefix(&text) } else { text.as_str() };
+            for line in commit_lines(scanned) {
                 found.push(format!("{relative}:{line}"));
             }
         }
@@ -999,37 +1034,103 @@ fn commits_outside(crates_dir: &Path) -> Result<Vec<String>, String> {
     Ok(found)
 }
 
-/// 1-based line numbers in `source` that invoke `.commit_raw()` or UFCS `::commit_raw(`.
+/// Verifies `mdb_txn_commit` never appears outside `elmdb-lmdb/src/txn.rs` (write commits) and
+/// `elmdb-lmdb/src/env.rs` (read-only DBI publication, which must never open a non-`MDB_RDONLY` txn).
+fn mdb_txn_commit_outside(crates_dir: &Path) -> Result<Vec<String>, String> {
+    let mut found = Vec::new();
+    let mut pending = vec![crates_dir.to_path_buf()];
+    let commit_re = regex::Regex::new(r"\bmdb_txn_commit\b").expect("valid regex");
+    let begin_re = regex::Regex::new(r"\bmdb_txn_begin\s*\(([^;]+)\)").expect("valid regex");
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            let relative = path.strip_prefix(crates_dir).expect("under crates").to_string_lossy().replace('\\', "/");
+            if path.is_dir() {
+                if !relative.ends_with("/tests") && relative != "tests" {
+                    pending.push(path);
+                }
+                continue;
+            }
+            if !relative.ends_with(".rs") || relative.ends_with("tests.rs") || relative == "elmdb-lmdb/src/txn.rs" {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let code = strip_comments_and_strings(non_test_prefix(&text));
+            if relative == "elmdb-lmdb/src/env.rs" {
+                // `env.rs` may only commit `MDB_RDONLY` DBI-publication transactions; fail if any
+                // `mdb_txn_begin` call in `env.rs` omits `MDB_RDONLY`.
+                for cap in begin_re.captures_iter(&code) {
+                    if !cap[1].contains("MDB_RDONLY") {
+                        let line = 1 + code[..cap.get(0).unwrap().start()].bytes().filter(|&b| b == b'\n').count();
+                        found.push(format!("{relative}:{line} (non-RDONLY mdb_txn_begin)"));
+                    }
+                }
+                continue;
+            }
+            for m in commit_re.find_iter(&code) {
+                let line = 1 + code[..m.start()].bytes().filter(|&b| b == b'\n').count();
+                found.push(format!("{relative}:{line}"));
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// 1-based line numbers in `source` that invoke `.commit_raw(` or reference `::commit_raw`.
 fn commit_lines(source: &str) -> Vec<usize> {
     let code = strip_comments_and_strings(source);
-    let re = regex::Regex::new(r"(?:\.\s*(commit_raw)\s*\(\s*\)|::\s*(commit_raw)\s*\()").expect("valid regex");
+    let re = regex::Regex::new(r"(?:\.\s*(commit_raw)\s*\(|::\s*(commit_raw)\b)").expect("valid regex");
     re.captures_iter(&code)
         .filter_map(|cap| cap.get(1).or_else(|| cap.get(2)))
         .map(|m| 1 + code[..m.start()].bytes().filter(|&b| b == b'\n').count())
         .collect()
 }
 
-/// Whether `source` reaches a lock, a condition variable or a thread-local directly, across both
-/// single-line and multiline `use` statements and direct paths
+/// Whether `source` reaches a lock, condition variable, one-shot/channel, raw std/core atomic, or
+/// thread-local directly, across both single-line and multiline `use` statements, aliases, and direct paths.
 fn locks_outside_sync(source: &str) -> bool {
     let code = strip_comments_and_strings(source);
     let uses = expand_use_trees(&code);
-    let std_lock_use = uses.iter().any(|p| {
+    let std_sync_use = uses.iter().any(|p| {
         matches!(
             p.as_str(),
-            "std::sync::Mutex" | "std::sync::Condvar" | "std::sync::RwLock" | "std::sync::Barrier" | "std::sync::*"
-        )
+            "std::sync::Mutex"
+                | "std::sync::Condvar"
+                | "std::sync::RwLock"
+                | "std::sync::Barrier"
+                | "std::sync::Once"
+                | "std::sync::OnceLock"
+                | "std::sync::LazyLock"
+                | "std::sync::mpsc"
+                | "std::sync::*"
+                | "std::sync::atomic"
+                | "core::sync::atomic"
+        ) || p.starts_with("std::sync::mpsc::")
+            || p.starts_with("std::sync::atomic::")
+            || p.starts_with("core::sync::atomic::")
     });
-    let std_sync_mod_use = uses.iter().any(|p| p == "std::sync")
-        && regex::Regex::new(r"\bsync\s*::\s*(?:Mutex|Condvar|RwLock|Barrier)\b").expect("valid regex").is_match(&code);
+    let std_sync_mod_use = uses.iter().any(|p| p == "std::sync" || p == "core::sync")
+        && regex::Regex::new(r"\bsync\s*::\s*(?:Mutex|Condvar|RwLock|Barrier|Once|OnceLock|LazyLock|mpsc|atomic)\b")
+            .expect("valid regex")
+            .is_match(&code);
+    let alias_re = regex::Regex::new(r"\buse\s+(?:::\s*)?(?:std|core)\s*::\s*sync\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+        .expect("valid regex");
+    let alias_sync_use = alias_re.captures_iter(&code).any(|cap| {
+        let alias = regex::escape(&cap[1]);
+        let pat = format!(r"\b{alias}\s*::\s*(?:Mutex|Condvar|RwLock|Barrier|Once|OnceLock|LazyLock|mpsc|atomic)\b");
+        regex::Regex::new(&pat).expect("valid regex").is_match(&code)
+    });
     let parking_lot_use = uses.iter().any(|p| p == "parking_lot" || p.starts_with("parking_lot::"));
     let thread_local_use = uses.iter().any(|p| p == "std::thread_local");
-    if std_lock_use || std_sync_mod_use || parking_lot_use || thread_local_use {
+    if std_sync_use || std_sync_mod_use || alias_sync_use || parking_lot_use || thread_local_use {
         return true;
     }
-    let std_lock_direct = regex::Regex::new(r"\bstd\s*::\s*sync\s*::\s*(?:Mutex|Condvar|RwLock|Barrier)\b")
-        .expect("valid regex")
-        .is_match(&code);
+    let std_lock_direct = regex::Regex::new(
+        r"\b(?:std|core)\s*::\s*sync\s*::\s*(?:Mutex|Condvar|RwLock|Barrier|Once|OnceLock|LazyLock|mpsc|atomic)\b",
+    )
+    .expect("valid regex")
+    .is_match(&code);
     let parking_lot_direct = regex::Regex::new(r"\bparking_lot\s*::").expect("valid regex").is_match(&code);
     let thread_local_re = regex::Regex::new(r"\bthread_local\s*!").expect("valid regex");
     let sync_prefix_re =
@@ -1601,10 +1702,11 @@ fn check_one_lmdb(root: &Path) -> Result<(), String> {
     }
 }
 
-/// The crates besides ICU's whose output an index stores: charabia's tokens and rust-stemmers' stems in a text index's
-/// terms, with what charabia normalizes, detects a language and segments by, which it requires only as ranges.
-/// A version that splits or stems differently would leave a stored index that a query no longer matches.
-const INDEXED: [&str; 5] = ["charabia", "finl_unicode", "rust-stemmers", "unicode-normalization", "whatlang"];
+/// The crates besides ICU's whose output an index stores or whose exact determinism is part of the
+/// storage/query contract: charabia's tokens and rust-stemmers' stems (plus charabia's normalization,
+/// language detection, and segmentation), plus `leiden-rs` and `libm`.
+const INDEXED: [&str; 7] =
+    ["charabia", "finl_unicode", "leiden-rs", "libm", "rust-stemmers", "unicode-normalization", "whatlang"];
 
 /// Every ICU crate the lockfile holds, and each of `INDEXED`, required by the workspace at exactly its locked version
 /// and named among `elmdb`'s dependencies. A sort key is the collator's output: one stored under the stamp of these
@@ -1662,27 +1764,50 @@ fn table<'a>(manifest: &'a str, header: &'a str) -> impl Iterator<Item = &'a str
     manifest.lines().skip_while(move |line| line.trim() != header).skip(1).take_while(|line| !line.starts_with('['))
 }
 
-/// The workspace's crates at their default features and what they build with, one `<name> v<version>` a line;
-/// development dependencies are left out, being in no build a user gets
+/// Real production target triples checked by target-aware `cargo tree` gates (avoiding `--target all`
+/// falsely activating `[target.'cfg(loom|shuttle)'.dependencies]`).
+const TREE_TARGETS: [&str; 3] = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"];
+
+/// The workspace's crates at their default features across Linux, macOS, and Windows targets,
+/// one `<name> v<version>` a line; development dependencies are left out, being in no build a user gets.
 fn dependency_tree(root: &Path) -> Result<String, String> {
-    let output = Command::new(env!("CARGO"))
-        .args(["tree", "--workspace", "--edges", "normal,build", "--prefix", "none", "--format", "{p}"])
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("cargo tree didn't run: {e}"))?;
-    if !output.status.success() {
-        return Err(format!("cargo tree failed:\n{}", String::from_utf8_lossy(&output.stderr)));
+    let mut combined = String::new();
+    for target in TREE_TARGETS {
+        let output = Command::new(env!("CARGO"))
+            .args([
+                "tree",
+                "--workspace",
+                "--target",
+                target,
+                "--edges",
+                "normal,build",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ])
+            .current_dir(root)
+            .output()
+            .map_err(|e| format!("cargo tree didn't run: {e}"))?;
+        if !output.status.success() {
+            return Err(format!("cargo tree --target {target} failed:\n{}", String::from_utf8_lossy(&output.stderr)));
+        }
+        combined.push_str(&String::from_utf8_lossy(&output.stdout));
+        combined.push('\n');
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(combined)
 }
 
 /// Diagnostics are off by default (`crates/elmdb/src/diagnostics.rs`): without the `diagnostics` feature,
-/// no crate in the default workspace dependency tree pulls in `tracing`.
+/// no crate in the default workspace dependency tree (across all targets) pulls in `tracing` or `tracing-core`.
 fn check_diagnostics_off(root: &Path) -> Result<(), String> {
     let tree = dependency_tree(root)?;
-    if tree.lines().any(|line| line.starts_with("tracing ")) {
+    if !tree.lines().any(|line| line.starts_with("elmdb ")) {
+        return Err(format!("cargo tree listed no elmdb, so check-diagnostics-off checked nothing:\n{tree}"));
+    }
+    if tree.lines().any(|line| line.starts_with("tracing ") || line.starts_with("tracing-core ")) {
         return Err(
-            "A default workspace build pulls in `tracing`, which only the optional `diagnostics` feature may enable"
+            "A default workspace build pulls in `tracing` / `tracing-core`, which only the optional `diagnostics` feature may enable"
                 .to_owned(),
         );
     }
@@ -1748,26 +1873,42 @@ fn verify_no_failpoints_in_tree(tree: &str) -> Result<(), String> {
 }
 
 fn check_leiden_serial(root: &Path) -> Result<(), String> {
-    let output = Command::new(env!("CARGO"))
-        .args(["tree", "--workspace", "--edges", "features", "--invert", "leiden-rs", "--depth", "0"])
-        .args(["--prefix", "none", "--format", "{p}|{f}"])
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("cargo tree didn't run: {e}"))?;
-    if !output.status.success() {
-        return Err(format!("cargo tree failed:\n{}", String::from_utf8_lossy(&output.stderr)));
+    for target in TREE_TARGETS {
+        let output = Command::new(env!("CARGO"))
+            .args([
+                "tree",
+                "--workspace",
+                "--target",
+                target,
+                "--edges",
+                "features",
+                "--invert",
+                "leiden-rs",
+                "--depth",
+                "0",
+            ])
+            .args(["--prefix", "none", "--format", "{p}|{f}"])
+            .current_dir(root)
+            .output()
+            .map_err(|e| format!("cargo tree didn't run: {e}"))?;
+        if !output.status.success() {
+            return Err(format!("cargo tree --target {target} failed:\n{}", String::from_utf8_lossy(&output.stderr)));
+        }
+        let tree = String::from_utf8_lossy(&output.stdout);
+        let Some(features) = tree.lines().find_map(|line| line.strip_prefix("leiden-rs ")) else {
+            return Err(format!("cargo tree --target {target} listed no leiden-rs, so this checked nothing:\n{tree}"));
+        };
+        match features.split_once('|').map(|(_, f)| f.trim()) {
+            Some("") => {}
+            enabled => {
+                return Err(format!(
+                    "The workspace builds leiden-rs on {target} with features {enabled:?}; communities need it with \
+                     none, its rayon feature making a partition depend on thread timing"
+                ));
+            }
+        }
     }
-    let tree = String::from_utf8_lossy(&output.stdout);
-    let Some(features) = tree.lines().find_map(|line| line.strip_prefix("leiden-rs ")) else {
-        return Err(format!("cargo tree listed no leiden-rs, so this checked nothing:\n{tree}"));
-    };
-    match features.split_once('|').map(|(_, f)| f.trim()) {
-        Some("") => Ok(()),
-        enabled => Err(format!(
-            "The workspace builds leiden-rs with features {enabled:?}; communities need it with none, its rayon \
-             feature making a partition depend on thread timing"
-        )),
-    }
+    Ok(())
 }
 
 /// The names of `package`'s direct dependencies in a `cargo tree --prefix depth` listing of the workspace
@@ -2241,9 +2382,14 @@ jobs:
             refused.contains("no longer lock")
                 && refused.contains("diagnostics.rs")
                 && refused.contains("env.rs")
-                && !refused.contains("db.rs"),
+                && !refused.contains("protocol.rs"),
             "{refused}"
         );
+        // Verify extended P2-20 & P2-22 detections.
+        assert!(locks_outside_sync("use std::sync::OnceLock;"));
+        assert!(locks_outside_sync("use core::sync::atomic::AtomicBool;"));
+        assert!(locks_outside_sync("use std::sync as s; fn f() { let _ = s::Mutex::new(1); }"));
+        assert_eq!(super::commit_lines("let f = Txn::commit_raw;"), vec![1]);
     }
 
     #[test]

@@ -10,6 +10,8 @@ use elmdb_storage::{
     BootId, CommitReceipt, DbFlags, DbiPublishGate, KvStore, LockScopeId, MapGate, MetaLock, MetaRwLock,
     OrderedArcReadGuard, OrderedReadGuard, OrderedWriteGuard, StorageError, SubDbHandle,
 };
+#[cfg(any(windows, test))]
+use elmdb_storage::{DurabilityGate, DurabilityMode, KvCursor, KvRead, OsVfs};
 use lmdb_master_sys as ffi;
 #[cfg(any(target_os = "macos", windows))]
 use sha2::{Digest, Sha256};
@@ -653,6 +655,8 @@ impl LmdbStore {
 
         #[cfg(windows)]
         let mut initial_ro_mapped_len: u64 = 0;
+        #[cfg(windows)]
+        let mut map_broken = false;
         let init_result = (|| -> Result<(usize, usize, ffi::MDB_dbi, DbiCache), StorageError> {
             // SAFETY: `env` is a newly created, unopened `MDB_env`.
             let rc = unsafe { ffi::mdb_env_set_mapsize(env.as_ptr(), effective_map_size) };
@@ -715,7 +719,7 @@ impl LmdbStore {
                 effective_map_size,
                 config.max_dbs,
                 #[cfg(windows)]
-                (config.read_only, page_size, &data_mdb, &mut initial_ro_mapped_len),
+                (config.read_only, page_size, &data_mdb, &mut initial_ro_mapped_len, &mut map_broken),
             )?;
 
             let mut info = std::mem::MaybeUninit::<ffi::MDB_envinfo>::uninit();
@@ -733,8 +737,17 @@ impl LmdbStore {
         let (page_size, actual_map_size, main_dbi, cache) = match init_result {
             Ok(res) => res,
             Err(err) => {
-                // SAFETY: `env` was created by `mdb_env_create` and is not shared yet.
-                unsafe { ffi::mdb_env_close(env.as_ptr()) };
+                // On Windows, if `adopt_unshared_map_size` failed after `UnmapViewOfFile`, LMDB
+                // leaves `env->me_map` non-null; skip `mdb_env_close` to avoid a double-unmap UAF
+                // (matching `LmdbEnvInner::drop`).
+                #[cfg(windows)]
+                let close_env = !map_broken;
+                #[cfg(not(windows))]
+                let close_env = true;
+                if close_env {
+                    // SAFETY: `env` was created by `mdb_env_create` and is not shared yet.
+                    unsafe { ffi::mdb_env_close(env.as_ptr()) };
+                }
                 // `reg_guard` drops right after `mdb_env_close`, releasing `OPEN_ENVS`.
                 return Err(err);
             }
@@ -804,12 +817,18 @@ impl LmdbStore {
     pub fn copy_compacted(&self, target_dir: impl AsRef<Path>) -> Result<elmdb_storage::CommitReceipt, StorageError> {
         let target_dir = target_dir.as_ref();
         fs::create_dir_all(target_dir)?;
+        // On Windows `MDB_RDONLY` environments, LMDB maps strictly the file length at map time;
+        // `mdb_env_copy2` opens its own internal RO txn after any pre-check, leaving a TOCTOU
+        // window if a peer writer extends `data.mdb` concurrently. Copy via a view-checked
+        // `LmdbRoTxn` instead so the snapshot is pinned BEFORE `ensure_ro_view_fresh()`.
+        #[cfg(windows)]
+        if self.inner.read_only {
+            return self.copy_logical_snapshot_ro(target_dir);
+        }
         let c_path = path_to_cstring(target_dir)?;
         let copied_data = target_dir.join("data.mdb");
         {
             let _copy_guard = self.inner.lock_env_copy()?;
-            #[cfg(windows)]
-            self.inner.ensure_ro_view_fresh()?;
             // SAFETY: `self.inner.env` is an open `MDB_env` protected by L2 `map_gate.read()` + L4
             // `dbi_publish_gate.read_copy()`, preventing concurrent `mdb_dbis_update` from racing `mdb_env_copy2`'s
             // internal `mdb_txn_renew0` without blocking routine writes, `begin_read`, or `lookup_flags` reads.
@@ -820,8 +839,6 @@ impl LmdbStore {
                 if unsafe { ffi::mdb_reader_check(self.inner.env.as_ptr(), &mut dead) } == ffi::MDB_SUCCESS && dead > 0
                 {
                     let _ = fs::remove_file(&copied_data);
-                    #[cfg(windows)]
-                    self.inner.ensure_ro_view_fresh()?;
                     rc = unsafe { ffi::mdb_env_copy2(self.inner.env.as_ptr(), c_path.as_ptr(), ffi::MDB_CP_COMPACT) };
                 }
             }
@@ -831,6 +848,171 @@ impl LmdbStore {
         }
         {
             // Windows FlushFileBuffers (File::sync_all) requires GENERIC_WRITE access.
+            let f = fs::OpenOptions::new().read(true).write(true).open(&copied_data)?;
+            f.sync_all()?;
+        }
+        let meta = read_active_meta_page(&copied_data)?;
+        Ok(elmdb_storage::CommitReceipt { txnid: meta.txnid, roots_sha256: meta.roots_sha256 })
+    }
+
+    /// Discovers any committed named sub-DBs in `MAIN_DBI` not yet cached in `self.inner.dbis`.
+    #[cfg(any(windows, test))]
+    fn discover_subdbs_from_main(&self, names: &[String]) -> Result<(), StorageError> {
+        let map_guard = self.lock_map_read();
+        self.inner.assert_map_guard(&map_guard)?;
+        self.inner.check_map_ok()?;
+        let _publish = self.inner.dbi_publish_gate.write();
+        let mut cache = self.inner.dbis.write();
+        if self.inner.active_rw_txns.load(Ordering::Acquire) != 0 {
+            return Err(StorageError::InvalidState(
+                "cannot discover sub-DBs while a write transaction is active".into(),
+            ));
+        }
+        let missing: Vec<&str> =
+            names.iter().map(String::as_str).filter(|name| !cache.by_name.contains_key(*name)).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let map_size = self.inner.current_map_size();
+        let open_txn = self.inner.begin_raw_ro_txn_locked()?.as_ptr();
+        let mut opened: Vec<(String, ffi::MDB_dbi, DbFlags)> = Vec::with_capacity(missing.len());
+        let open_res = (|| -> Result<(), StorageError> {
+            for name in missing {
+                let Ok(c_name) = CString::new(name) else {
+                    continue;
+                };
+                let mut dbi: ffi::MDB_dbi = 0;
+                // SAFETY: `open_txn` is live; opening without `MDB_CREATE` only opens committed sub-DBs.
+                let rc = unsafe { ffi::mdb_dbi_open(open_txn, c_name.as_ptr(), 0, &mut dbi) };
+                match rc {
+                    ffi::MDB_SUCCESS => {
+                        let mut raw_flags: libc::c_uint = 0;
+                        // SAFETY: `open_txn` and `dbi` are live.
+                        let frc = unsafe { ffi::mdb_dbi_flags(open_txn, dbi, &mut raw_flags) };
+                        if frc != ffi::MDB_SUCCESS {
+                            return Err(map_mdb_err(frc, map_size, self.inner.max_dbs));
+                        }
+                        let actual_flags = DbFlags { integer_key: (raw_flags & ffi::MDB_INTEGERKEY) != 0 };
+                        opened.push((name.to_owned(), dbi, actual_flags));
+                    }
+                    ffi::MDB_NOTFOUND | ffi::MDB_INCOMPATIBLE => {}
+                    other => return Err(map_mdb_err(other, map_size, self.inner.max_dbs)),
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = open_res {
+            // SAFETY: `open_txn` is live and aborted cleanly on error.
+            unsafe { ffi::mdb_txn_abort(open_txn) };
+            return Err(err);
+        }
+        // SAFETY: Committing the RO txn publishes newly opened DBIs under L4+L5 write locks.
+        let rc = unsafe { ffi::mdb_txn_commit(open_txn) };
+        if rc != ffi::MDB_SUCCESS {
+            return Err(map_mdb_err(rc, map_size, self.inner.max_dbs));
+        }
+        for (name, dbi, flags) in opened {
+            cache.by_name.insert(name, (dbi, flags));
+            cache.insert_id(dbi, flags);
+        }
+        Ok(())
+    }
+
+    /// Creates a consistent logical snapshot copy into `target_dir` by streaming every committed
+    /// sub-DB through a view-checked `LmdbRoTxn` into a freshly created `LmdbStore`.
+    #[cfg(any(windows, test))]
+    pub(crate) fn copy_logical_snapshot_ro(
+        &self,
+        target_dir: &Path,
+    ) -> Result<elmdb_storage::CommitReceipt, StorageError> {
+        let copied_data = target_dir.join("data.mdb");
+        if copied_data.exists() {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("backup target already contains {}", copied_data.display()),
+            )));
+        }
+
+        let (ro, subdbs) = {
+            let mut refreshed = false;
+            loop {
+                let ro = self.begin_read()?;
+                let names = scan_main_dbi_names(
+                    ro.raw(),
+                    self.inner.main_dbi,
+                    self.inner.current_map_size(),
+                    self.inner.max_dbs,
+                )?;
+                let (resolved, missing) = {
+                    let cache = self.inner.dbis.read();
+                    let mut resolved = Vec::with_capacity(names.len());
+                    let mut missing = Vec::new();
+                    for name in names {
+                        if let Some(&(dbi, flags)) = cache.by_name.get(&name) {
+                            resolved.push((name, SubDbHandle::from_raw(dbi), flags));
+                        } else {
+                            missing.push(name);
+                        }
+                    }
+                    (resolved, missing)
+                };
+                if missing.is_empty() || refreshed {
+                    break (ro, resolved);
+                }
+                drop(ro);
+                self.discover_subdbs_from_main(&missing)?;
+                refreshed = true;
+            }
+        };
+
+        let dst_store = LmdbStore::open(
+            target_dir,
+            LmdbConfig {
+                map_size: self.inner.current_map_size().max(4 * 1024 * 1024),
+                max_dbs: self.inner.max_dbs,
+                max_readers: 16,
+                no_sync: true,
+                no_readahead: false,
+                read_only: false,
+            },
+        )?;
+        let copy_res = (|| -> Result<(), StorageError> {
+            let (dst_gate, _) = DurabilityGate::open(dst_store, OsVfs::new(), target_dir, DurabilityMode::Unsafe)?;
+            if !subdbs.is_empty() {
+                for attempt in 0..8 {
+                    let mut wtx = dst_gate.begin_write()?;
+                    let write_res = (|| -> Result<(), StorageError> {
+                        for (name, src_handle, flags) in &subdbs {
+                            let dst_handle = wtx.open_subdb(name, *flags)?;
+                            let mut cur = ro.cursor(*src_handle)?;
+                            if let Some((k, v)) = cur.first()? {
+                                wtx.put(dst_handle, k, v)?;
+                                while let Some((k, v)) = cur.next()? {
+                                    wtx.put(dst_handle, k, v)?;
+                                }
+                            }
+                        }
+                        Ok(())
+                    })();
+                    match write_res.and_then(|()| wtx.commit().map(|_| ())) {
+                        Ok(()) => break,
+                        Err(StorageError::MapFull { .. }) if attempt + 1 < 8 => {
+                            dst_gate.grow_map(None)?;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            drop(dst_gate);
+            Ok(())
+        })();
+        drop(ro);
+        let _ = fs::remove_file(target_dir.join("lock.mdb"));
+        if let Err(err) = copy_res {
+            let _ = fs::remove_file(&copied_data);
+            return Err(err);
+        }
+        {
             let f = fs::OpenOptions::new().read(true).write(true).open(&copied_data)?;
             f.sync_all()?;
         }
@@ -903,18 +1085,65 @@ unsafe fn adopt_unshared_map_size(env: *mut ffi::MDB_env, map_size: usize, max_d
     Ok(())
 }
 
+/// Scans `MAIN_DBI` inside a live read transaction and returns all non-empty UTF-8 NUL-free keys.
+fn scan_main_dbi_names(
+    txn: *mut ffi::MDB_txn,
+    main_dbi: ffi::MDB_dbi,
+    map_size: usize,
+    max_dbs: u32,
+) -> Result<Vec<String>, StorageError> {
+    let mut names = Vec::new();
+    let mut cur: *mut ffi::MDB_cursor = ptr::null_mut();
+    // SAFETY: `txn` and `main_dbi` are live.
+    let rc = unsafe { ffi::mdb_cursor_open(txn, main_dbi, &mut cur) };
+    if rc != ffi::MDB_SUCCESS {
+        return Err(map_mdb_err(rc, map_size, max_dbs));
+    }
+    let scan_res = (|| -> Result<(), StorageError> {
+        let mut k = ffi::MDB_val { mv_size: 0, mv_data: ptr::null_mut() };
+        let mut v = ffi::MDB_val { mv_size: 0, mv_data: ptr::null_mut() };
+        let mut op = ffi::MDB_FIRST;
+        loop {
+            // SAFETY: `cur` is valid inside `txn`.
+            let rc = unsafe { ffi::mdb_cursor_get(cur, &mut k, &mut v, op) };
+            match rc {
+                ffi::MDB_SUCCESS => {
+                    // SAFETY: `k` points into `txn`'s MVCC pages.
+                    let bytes = unsafe { mdb_val_to_slice(&k) };
+                    if let Ok(name) = std::str::from_utf8(bytes)
+                        && !name.is_empty()
+                        && !name.as_bytes().contains(&0)
+                    {
+                        names.push(name.to_owned());
+                    }
+                    op = ffi::MDB_NEXT;
+                }
+                ffi::MDB_NOTFOUND => break,
+                other => return Err(map_mdb_err(other, map_size, max_dbs)),
+            }
+        }
+        Ok(())
+    })();
+    // SAFETY: `cur` was opened in this function and is closed before returning.
+    unsafe { ffi::mdb_cursor_close(cur) };
+    scan_res?;
+    Ok(names)
+}
+
 /// Discovers and opens all existing named sub-DBs from `MAIN_DBI` inside a single committed
 /// read-only transaction, recording each sub-DB's real on-disk flags via `mdb_dbi_flags`.
 fn preopen_existing_subdbs(
     env: *mut ffi::MDB_env,
     map_size: usize,
     max_dbs: u32,
-    #[cfg(windows)] ro_guard: (bool, usize, &Path, &mut u64),
+    #[cfg(windows)] ro_guard: (bool, usize, &Path, &mut u64, &mut bool),
 ) -> Result<(ffi::MDB_dbi, DbiCache), StorageError> {
     #[cfg(windows)]
-    let (read_only, page_size, data_mdb, ro_mapped_len) = ro_guard;
+    let (read_only, page_size, data_mdb, ro_mapped_len, map_broken) = ro_guard;
     #[cfg(windows)]
     let mapped_len = std::cell::Cell::new(*ro_mapped_len);
+    #[cfg(windows)]
+    let map_broken_cell = std::cell::Cell::new(*map_broken);
     let txn_res = retry_open_on_map_resized(
         || {
             let mut txn: *mut ffi::MDB_txn = ptr::null_mut();
@@ -941,12 +1170,18 @@ fn preopen_existing_subdbs(
                 mapped_len.set(fs::metadata(data_mdb).map(|m| m.len()).unwrap_or(0));
             }
             // SAFETY: `env` is unshared during open and any prior `txn` was aborted before returning `MapResized`.
-            unsafe { adopt_unshared_map_size(env, map_size, max_dbs) }
+            let res = unsafe { adopt_unshared_map_size(env, map_size, max_dbs) };
+            #[cfg(windows)]
+            if res.is_err() {
+                map_broken_cell.set(true);
+            }
+            res
         },
     );
     #[cfg(windows)]
     {
         *ro_mapped_len = mapped_len.get();
+        *map_broken = map_broken_cell.get();
     }
     let txn = txn_res?;
 
@@ -958,42 +1193,7 @@ fn preopen_existing_subdbs(
             return Err(map_mdb_err(rc, map_size, max_dbs));
         }
 
-        let mut names = Vec::new();
-        let mut cur: *mut ffi::MDB_cursor = ptr::null_mut();
-        // SAFETY: `txn` and `main_dbi` are live.
-        let rc = unsafe { ffi::mdb_cursor_open(txn, main_dbi, &mut cur) };
-        if rc != ffi::MDB_SUCCESS {
-            return Err(map_mdb_err(rc, map_size, max_dbs));
-        }
-
-        let scan_res = (|| -> Result<(), StorageError> {
-            let mut k = ffi::MDB_val { mv_size: 0, mv_data: ptr::null_mut() };
-            let mut v = ffi::MDB_val { mv_size: 0, mv_data: ptr::null_mut() };
-            let mut op = ffi::MDB_FIRST;
-            loop {
-                // SAFETY: `cur` is valid inside `txn`.
-                let rc = unsafe { ffi::mdb_cursor_get(cur, &mut k, &mut v, op) };
-                match rc {
-                    ffi::MDB_SUCCESS => {
-                        // SAFETY: `k` points into `txn`'s MVCC pages.
-                        let bytes = unsafe { mdb_val_to_slice(&k) };
-                        if let Ok(name) = std::str::from_utf8(bytes)
-                            && !name.is_empty()
-                            && !name.as_bytes().contains(&0)
-                        {
-                            names.push(name.to_owned());
-                        }
-                        op = ffi::MDB_NEXT;
-                    }
-                    ffi::MDB_NOTFOUND => break,
-                    other => return Err(map_mdb_err(other, map_size, max_dbs)),
-                }
-            }
-            Ok(())
-        })();
-        // SAFETY: `cur` was opened in this function and is closed before `txn` commits.
-        unsafe { ffi::mdb_cursor_close(cur) };
-        scan_res?;
+        let names = scan_main_dbi_names(txn, main_dbi, map_size, max_dbs)?;
 
         let mut cache = DbiCache::default();
         for name in names {
@@ -1517,10 +1717,46 @@ mod tests {
         // Stale `ro_mapped_len = 0` must trigger `MapResized`, refresh `ro_mapped_len` from `data.mdb`,
         // remap the unshared env, and discover the `"items"` sub-DB.
         let mut stale_len = 0u64;
-        let (_main, cache) =
-            preopen_existing_subdbs(env, map_size, max_dbs, (true, page_size, &ro.inner.data_mdb, &mut stale_len))
-                .expect("preopen must recover from stale RO mapped length");
+        let mut map_broken = false;
+        let (_main, cache) = preopen_existing_subdbs(
+            env,
+            map_size,
+            max_dbs,
+            (true, page_size, &ro.inner.data_mdb, &mut stale_len, &mut map_broken),
+        )
+        .expect("preopen must recover from stale RO mapped length");
+        assert!(!map_broken);
         assert!(stale_len >= exact_needed, "preopen must refresh ro_mapped_len from data.mdb");
         assert!(cache.by_name.contains_key("items"));
+    }
+
+    #[test]
+    fn copy_logical_snapshot_ro_preserves_subdbs_flags_and_data() {
+        use elmdb_storage::{DbFlags, DurabilityGate, DurabilityMode, KvRead, OsVfs};
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        {
+            let rw = LmdbStore::open(src_dir.path(), LmdbConfig::default()).unwrap();
+            let (gate, _) = DurabilityGate::open(rw, OsVfs::new(), src_dir.path(), DurabilityMode::Strict).unwrap();
+            let mut w = gate.begin_write().unwrap();
+            let kv = w.open_subdb("kv", DbFlags::DEFAULT).unwrap();
+            let ints = w.open_subdb("ints", DbFlags::INTEGER_KEY).unwrap();
+            w.put(kv, b"alpha", b"one").unwrap();
+            w.put(ints, &42u64.to_ne_bytes(), b"answer").unwrap();
+            w.commit().unwrap();
+        }
+        let ro_store =
+            LmdbStore::open(src_dir.path(), LmdbConfig { read_only: true, ..LmdbConfig::default() }).unwrap();
+        let receipt = ro_store.copy_logical_snapshot_ro(dst_dir.path()).unwrap();
+        assert!(receipt.txnid >= 1);
+        assert!(!dst_dir.path().join("lock.mdb").exists(), "logical backup must not leave stray lock.mdb");
+
+        let verify = LmdbStore::open(dst_dir.path(), LmdbConfig { read_only: true, ..LmdbConfig::default() }).unwrap();
+        let ro = verify.begin_read().unwrap();
+        let kv = verify.open_subdb_ro(&ro, "kv", DbFlags::DEFAULT).unwrap().expect("kv subdb");
+        let ints = verify.open_subdb_ro(&ro, "ints", DbFlags::INTEGER_KEY).unwrap().expect("ints subdb");
+        assert_eq!(ro.get(kv, b"alpha").unwrap(), Some(b"one".as_slice()));
+        assert_eq!(ro.get(ints, &42u64.to_ne_bytes()).unwrap(), Some(b"answer".as_slice()));
     }
 }

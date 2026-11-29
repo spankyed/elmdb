@@ -399,7 +399,7 @@ export interface EntityDeltaEvent {
 }
 
 // @public
-export type EntityRow<TName extends string = string, TFields extends Record<string, unknown> = Record<string, unknown>> = {
+export type EntityRow<TName extends string = string, TFields extends object = Record<string, unknown>> = {
     readonly id: string;
     readonly typeName: TName;
     readonly trashed: boolean;
@@ -592,14 +592,27 @@ export interface PprOptions {
     readonly weighted?: boolean;
 }
 
+// @public
+export type ProjectedEntityRow<TResult extends EntityRow, TKey extends string = string> = TResult extends EntityRow ? Omit<TResult, 'fields'> & {
+    readonly fields: Readonly<Partial<Pick<TResult['fields'], Extract<keyof TResult['fields'], TKey>>>>;
+} : never;
+
 export { QueryAnswer }
 
 // @public
 export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
     adamicAdar(seedId: string, topK: number, opts?: SimilarityOptions): QueryBuilder<EntityRow>;
     after(cursor: KeysetCursor): QueryBuilder<TResult>;
-    all(fields?: readonly string[]): TResult[];
-    allAsync(fields?: readonly string[]): Promise<TResult[]>;
+    all(): TResult[];
+    // (undocumented)
+    all<const TKey extends string>(fields: readonly TKey[]): ProjectedEntityRow<TResult, TKey>[];
+    // (undocumented)
+    all(fields?: readonly string[]): ProjectedEntityRow<TResult>[];
+    allAsync(): Promise<TResult[]>;
+    // (undocumented)
+    allAsync<const TKey extends string>(fields: readonly TKey[]): Promise<ProjectedEntityRow<TResult, TKey>[]>;
+    // (undocumented)
+    allAsync(fields?: readonly string[]): Promise<ProjectedEntityRow<TResult>[]>;
     count(): number;
     countAsync(): Promise<number>;
     degrees(opts?: DegreesOptions): Array<[string, number]>;
@@ -609,8 +622,16 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
     existsAsync(): Promise<boolean>;
     explain(terminal?: QueryTerminal): QueryAnswer;
     filterLocal(predicate: (row: TResult) => boolean): QueryBuilder<TResult>;
-    first(fields?: readonly string[]): TResult | null;
-    firstAsync(fields?: readonly string[]): Promise<TResult | null>;
+    first(): TResult | null;
+    // (undocumented)
+    first<const TKey extends string>(fields: readonly TKey[]): ProjectedEntityRow<TResult, TKey> | null;
+    // (undocumented)
+    first(fields?: readonly string[]): ProjectedEntityRow<TResult> | null;
+    firstAsync(): Promise<TResult | null>;
+    // (undocumented)
+    firstAsync<const TKey extends string>(fields: readonly TKey[]): Promise<ProjectedEntityRow<TResult, TKey> | null>;
+    // (undocumented)
+    firstAsync(fields?: readonly string[]): Promise<ProjectedEntityRow<TResult> | null>;
     fuse(inputs: ReadonlyArray<readonly [QueryScore, number]>, opts?: FuseOptions): QueryBuilder<TResult>;
     fuzzy(field: string, query: string, maxDistance: number): QueryBuilder<TResult>;
     graphGroups(): string[][];
@@ -650,7 +671,15 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
     sumAsync(field: string): Promise<number>;
     topoSort(relKinds?: readonly string[]): QueryBuilder<EntityRow>;
     toSpec(terminal?: QueryTerminal, explain?: boolean): QuerySpec;
-    watch(callback: (rows: TResult[]) => void, opts?: WatchRowsOptions): WatchHandle;
+    watch(callback: (rows: TResult[]) => void, opts?: Omit<WatchRowsOptions, 'fields'> & {
+        readonly fields?: undefined;
+    }): WatchHandle;
+    // (undocumented)
+    watch<const TKey extends string>(callback: (rows: ProjectedEntityRow<TResult, TKey>[]) => void, opts: Omit<WatchRowsOptions, 'fields'> & {
+        readonly fields: readonly TKey[];
+    }): WatchHandle;
+    // (undocumented)
+    watch(callback: (rows: ProjectedEntityRow<TResult>[]) => void, opts?: WatchRowsOptions): WatchHandle;
     watchCount(callback: (count: number) => void, opts?: WatchOptions): WatchHandle;
     watchHits(callback: (hits: Hit[]) => void, opts?: WatchHitsOptions): WatchHandle;
     watchIds(callback: (ids: string[]) => void, opts?: WatchOptions): WatchHandle;

@@ -40,28 +40,37 @@ An exhaustive audit of v1 (~54k LOC across `crates/elmdb`, `crates/elmdb-node`, 
 ```mermaid
 flowchart TD
     TS["@elmdb/ears (Thin TypeScript Typed Facade)"]
-    WIRE["elmdb-wire (Single-Pass Binary Codec + Interned Keys)"]
     NAPI["elmdb-node (N-API Shell: Panic, Exit, Process Claim, Pool)"]
-    ENG["elmdb-engine (Catalog, Txn Typestates, CommitPipeline, WatchScheduler)"]
-    PROJ["elmdb-projections (Unified Projection Trait: Value, Order, BMW Text, Trigram, HNSW, Rank)"]
+    DB["elmdb (Public Database Facade, Lifecycle, Dump, Backup)"]
+    WIRE["elmdb-wire (Single-Pass Binary Codec + Interned Keys)"]
+    ENG["elmdb-engine (Catalog, PackedRow, TxnCtx, CommitPipeline)"]
+    PROJ["elmdb-projections (Value, Order, BMW Text, Trigram, Rank)"]
+    VEC["elmdb-vec (Owned SQ8/F16/F32 HNSW + Pending Drain)"]
     QUERY["elmdb-query (Logical IR -> Cost Optimizer -> Batched EntityKey Executor)"]
-    INV["elmdb-invalidation (Two-Tier Predicates + Flat Arena Intervals + CommitRing)"]
-    STORE["elmdb-storage (KvStore + Vfs Traits, Durability/Kept, Wake, Backup)"]
+    INV["elmdb-invalidation (Two-Tier Predicates, Flat Arena Intervals, CommitRing, WatchScheduler)"]
+    STORE["elmdb-storage (KvStore + Vfs Traits, DurabilityGate, Ordered Locks)"]
     LMDB["elmdb-lmdb (Owned Safe LMDB FFI over lmdb-master-sys + Native Savepoints)"]
     SIM["elmdb-sim (Deterministic CoW B+tree + SimVfs + Fault/Crash Engine)"]
 
-    TS --> WIRE
-    WIRE --> NAPI
-    NAPI --> ENG
-    ENG --> PROJ
-    ENG --> QUERY
-    ENG --> INV
-    PROJ --> STORE
-    QUERY --> STORE
-    QUERY --> INV
+    TS --> NAPI
+    NAPI --> DB
+    NAPI --> WIRE
+    DB --> INV
+    DB --> QUERY
+    DB --> VEC
+    DB --> PROJ
+    DB --> ENG
+    DB --> LMDB
+    INV --> QUERY
+    QUERY --> VEC
+    QUERY --> PROJ
+    VEC --> PROJ
+    PROJ --> ENG
+    ENG --> WIRE
     ENG --> STORE
-    STORE --> LMDB
-    STORE -. "DST / Miri" .-> SIM
+    WIRE --> STORE
+    LMDB --> STORE
+    SIM -. "DST / Shuttle" .-> STORE
 ```
 
 ### Single Choke Points (One Authoritative Owner Per Invariant)
@@ -204,7 +213,7 @@ Offset  Size    Field
   - **`renameType`:** Updates `TypeId`'s name in `meta` — **O(1), 0 rows rewritten** (external IDs stay immutable by default so `media://<entityId>/` paths and URLs never break; an explicit `rewriteIds: true` option updates only `ext_id` + affected `PackedRow` headers while edges and `ref` fields remain untouched).
   - **Archived / Orphaned Types (Uninstalled Packs):** When a type is removed from `setSchema`, its `TypeId(u16)` remains in `meta` marked `Archived` (never silently reused). Existing rows stay inspectable/exportable/purgeable (supporting CLI `undeclaredEntityTypes` and `purge`), while new writes fail cleanly with `TYPE_ARCHIVED`.
   - **Index drop / definition change (Zero `MDB_DBS_FULL` Leak):** Allocates a staging `SubDbSlot(u16)` from `meta.free_slots` (ping-pong `a`/`b` per live index, or pooled across index create/drop churn), switches active slot in `meta`, and truncates the retired slot with `mdb_drop(txn, dbi, 0)` (O(1) unlink returning pages to freelist; **never `mdb_dbi_close()`**, zero per-key scan/delete stall, zero `Vec<Vec<u8>>` RAM spike!).
-  - **Cross-process schema refresh (Epoch Refresh Boundary):** `CompiledSchema` is stored behind an `ArcSwap` checked against `meta.schema_epoch: u64` at transaction start so cross-process schema changes refresh seamlessly (returning `SCHEMA_CHANGED` only if an open `Unit`/`transact` was mid-flight or the caller opted into pinned-schema mode). **Strict guardrails:** (1) every in-flight `RoTxn` remains pinned to the exact `Arc<CompiledSchema>` captured at `RoTxn` begin; (2) advancing `schema_epoch` immediately clears/skips stale entries in the query plan cache and triggers watch re-evaluation so no watch remains stuck on pre-evolution metadata.
+  - **Cross-process schema refresh (Epoch Refresh Boundary):** `CompiledSchema` is stored behind an ordered `SchemaEpochLock` (`RwLock<SchemaState>`) checked against `meta.schema_epoch: u64` at transaction start so cross-process schema changes refresh seamlessly (returning `SCHEMA_CHANGED` only if an open `Unit`/`transact` was mid-flight or the caller opted into pinned-schema mode). **Strict guardrails:** (1) every in-flight `RoTxn` remains pinned to the exact `Arc<CompiledSchema>` captured at `RoTxn` begin; (2) advancing `schema_epoch` immediately clears/skips stale entries in the query plan cache and triggers watch re-evaluation so no watch remains stuck on pre-evolution metadata.
 
 ---
 
@@ -241,7 +250,7 @@ flowchart LR
      - If a hook throws or returns a `Promise`/thenable → rollback the nested savepoint and abort the outer batch/txn cleanly with the hook's error.
      - If hooks wrote ops → apply to primary, flush coalesced deltas to `ProjectionRegistry`, release the savepoint, and advance next round's `touched_types` to the hook-written types.
      - Exceeding `MAX_HOOK_ROUNDS` aborts atomically with `HOOK_CYCLE_LIMIT`.
-  4. **Commit & Publish:** `DurabilityGate::commit(txn)` + persist `CrossProcCommitSummary` to `commit_log` + append `CommitDeltaSummary` to in-process `CommitRing` + signal async cross-process wake.
+  4. **Commit & Publish:** `DurabilityGate::commit(txn)` + persist `CrossProcCommitSummary` to `commit_log` + append `CommitDeltaSummary` to in-process `CommitRing`.
 - **Watermark-bounded cooperative builds (zero double-work, unified `indexStatus`):**
   - Every projection tracks `BuildState { Building { built_up_to: EntityKey, high_water: EntityKey }, Ready, Failed(Violation) }` in `meta`.
   - While building, foreground writes only apply deltas for `key <= built_up_to || key > high_water`! Cooperative chunked builds (`driveBackgroundWork()`) walk `(built_up_to..=high_water]` in bounded chunks — **every entity is processed at most once**, never twice as in v1.
@@ -253,8 +262,8 @@ Every projection owns **exactly 1 LMDB sub-DB** (`SubDbSlot(u16)`) with a 1-byte
 
 | Projection | Key Structure (Single Sub-DB + 1-Byte Table Tag) | v2 Algorithmic Upgrade Over v1 | Complexity & Memory Profile |
 |---|---|---|---|
-| **Value & Unique** | `0x01 \|\| (encoded_fields...)` → inline `<=256` `EntityKey`s or dyadic `2^k` blocks (`places_block`); accounting partitions (`Without`/`Unordered`/`Long`) use tags `0x02`..`0x04` in the same sub-DB | Integer `TypeId`/`FieldId` + dedicated sub-DB eliminates 511 B key pressure (`MAX_INDEXED_STRING` rises from 256 B to **448 B**!). Unique check on unbuilt index uses a dedicated `unique_probe` cursor, and `rebuild(None)` streams via external sort (`Scratch`, 8 MiB cap) instead of loading `entities_of()` + `BTreeMap` into RAM. | Write: O(1) block rewrite (1–2 pages). Point lookup: O(log N). Drop: O(1) `mdb_drop(..., 0)`. |
-| **Collation Order** | `0x01 \|\| sort_key_prefix \|\| cut(1B) \|\| EntityKey(8B BE)` | Dedicated sub-DB leaves ~490 B of sort-key room (vs. 100–250 B in v1!). Keeps v1's 32 B ICU collator `Stamp`, auto-generated at build time from `Cargo.lock` metadata (no manual hardcoded version strings!). | Order scan: O(k) streaming; cut-tie refinement only on rare identical truncated prefixes. |
+| **Value & Unique** | `0x01 \|\| (encoded_fields...)` → inline `<=256` `EntityKey`s or dyadic `2^k` blocks (`places_block`); accounting partitions (`Without`/`Unordered`/`Long`) use tags `0x02`..`0x04` in the same sub-DB | Integer `TypeId`/`FieldId` + dedicated sub-DB eliminates 511 B key pressure (`MAX_INDEXED_STRING` rises from 256 B to **448 B**!). Unique checks probe existing entries directly, and `rebuild(None)` streams bounded cursor chunks directly into staging sub-DB slots instead of materializing all rows in RAM. | Write: O(1) block rewrite (1–2 pages). Point lookup: O(log N). Drop: O(1) `mdb_drop(..., 0)`. |
+| **Collation Order** | `0x01 \|\| sort_key_prefix \|\| cut(1B) \|\| EntityKey(8B BE)` | Dedicated sub-DB leaves ~490 B of sort-key room (vs. 100–250 B in v1!). Validates stored keys with a 32 B runtime probe-based `CollatorStamp` (SHA-256 over canonical locale sort-key probes) plus exact Cargo version pins (`cargo xtask check-exact`). | Order scan: O(k) streaming; cut-tie refinement only on rare identical truncated prefixes. |
 | **Full-Text (BM25F)** | `0x01` (`dict`): `term → (doc_freq: u32, max_bm25_ub: f32, inline_or_blocks)`; `0x02` (`blocks`): `(term_id: 4B BE, start: 8B BE) → BlockMaxHeader(max_tf, min_len) + delta-varint postings`; `0x03` (`docs`): `EntityKey(8B BE) → zstd(delta-varint positions)`; `0x04` (`lengths`): `512`-place adaptive blocks | **1. Cached `doc_freq` in `dict`:** O(1) IDF and O(1) top-64 prefix expansion (kills v1's scan of every `d/fb` block!). **2. Block-Max WAND (BMW):** Each dyadic block stores 4-byte `(max_tf, min_norm)` upper bound → `limit k` skips entire blocks unable to beat the k-th heap score! **3. Compressed binary `docs`:** 3–5× smaller than v1's `rmpv` array. **4. Single-pass O(L) UTF-16 highlight mapper** (kills v1's O(S×L)). | Top-k search: **O(k log k + unpruned blocks)** (10–100× faster on common terms). Prefix: O(matched dict keys), 0 block reads. |
 | **Trigram** | `0x01` (`trigrams`): `(trigram: 3B/4B, block: 4B BE) → RoaringBitmap(u16 offsets)`; `0x02` (`trig_df`): `trigram → u32` | **1. Rarest-first intersection:** Query planner reads `trig_df` (O(1) per trigram), sorts required trigrams ascending by `doc_freq`, and intersects rarest-first with early exit at 0! **2. Single regex parse + small `HirKind::Class` expansion** (up to 8 chars). **3. Compact per-entity trigram hash-filter** or coalesced delta avoids redundant multi-field re-reads. | Regex/substring narrowing: O(min-df trigram blocks) instead of O(all trigrams). |
 | **Vector (Owned HNSW)** | `0x01` (`vec_nodes`): `NodeId(4B BE) → PackedHnswNode { entity: u64, chunk: u32, vec_gen: u64, level: u8, sq8_vec, neighbors_by_level }`; `0x02` (`vec_pending`, persisted): `(EntityKey(8B BE), chunk(4B BE)) → op` | **1. Drop `hannoy`:** Unlocks owned `elmdb-lmdb` + full DST + quantized `sq8`/`f16`/`f32`. **Per-vector SQ8 is the default** (1536-dim node + neighbors `< 2 KiB` → fits 2 nodes per 4 KiB LMDB leaf page with zero overflow pages, zero global calibration drift!) with exact `f32` rerank of top `max(4k, 64)` candidates (`f16`/`f32` opt-in). **2. Decoupled cooperative graph drain:** Writes commit embeddings + persist `vec_pending` in **O(1)** (zero commit-time HNSW stall!). Cooperative draining (`driveBackgroundWork()` / `flush()`) merges `vec_pending` in **bounded batches** so draining never starves app writes and resumes cleanly on reopen. **3. Generation-safe queries + ping-pong compaction:** Queries merge HNSW beam + exact scan of `vec_pending` (exact read-your-writes!), **filtering HNSW candidates against current entity/vector generation (and tombstones) BEFORE F32 rerank** so updates/deletes never leak stale hits! Inline predicate-filtered HNSW + exact-scan fallback when `|allowed| <= 2048`. Lazy compaction into a staging `SubDbSlot` (flip + O(1) `mdb_drop(..., 0)` on retired slot — zero DBI leak!) when tombstones exceed `25%` (`> 1,024` nodes), with deterministic level seeding. | Commit: **O(1)** (no write-lock stall). Query: O(ef log N) filtered HNSW, or O(\|S\|·d) for tight filters. |
@@ -375,7 +384,7 @@ sequenceDiagram
      - Short-circuit `stab()` per `owner`: once `WatchId` is already in `touched_bitset`, skip remaining intervals belonging to that owner!
 - **Cross-Process Watch Invalidation (`commit_log` Selective Catch-Up):**
   - Because `CommitRing` is per-process in memory, every commit also persists a compact `CrossProcCommitSummary` (`schema_epoch`, `touched_types: TypeMask`, `touched_rel_kinds`, and up to 64 `touched_entities` — `< 600 B`, capped to type-level on bulk writes) into `commit_log` (bounded ring of the last 4,096 commits).
-  - When cross-process `wake` (or `changedElsewhere()`) detects `meta.commit_seq > local_last_seq`: if `<= 4,096` commits elapsed, the reader scans those summaries from `commit_log` and selectively invalidates *only* watches intersecting the touched types/rel-kinds/entities (or `schema_epoch` advance); if `> 4,096` commits elapsed, it fails strictly **safe** by invalidating all active watches!
+  - When `catch_up_cross_process()` observes `meta.commit_seq > local_last_seq`: if `<= 4,096` commits elapsed, the reader scans those summaries from `commit_log` and selectively invalidates *only* watches intersecting the touched types/rel-kinds/entities (or `schema_epoch` advance); if `> 4,096` commits elapsed, it fails strictly **safe** by invalidating all active watches!
 - **Algorithmic complexity & memory/IO profile:**
   - Read registration: **O(|ReadSet| log |ReadSet|)** lock-free coalescing + **O(|ReadSet| + |missed_commits|)** brief lock (~10–50 µs, NEVER holds lock across query execution!).
   - Commit matching: **O(|touched_predicates| + |written_keys| · (log R + unique_owners))**.
@@ -383,7 +392,7 @@ sequenceDiagram
 
 ### 7.2 Single Unified, Sans-I/O Watch Scheduler (Owned by Rust, Clock-Driven by Host)
 
-**Decision:** Move the watch scheduler (`coalescing`, `gap = max(16ms, 4*costMs)`, `8ms` slice, `caughtUp({ soon })` used by `@apackdev/state`, `watchesSettled`, `stopWatches`, cross-process `wake` + background builder watermarks) into **one sans-I/O Rust `WatchScheduler`** with **zero OS `Instant` calls and zero background timer threads**.
+**Decision:** Move the watch scheduler (`coalescing`, `gap = max(16ms, 4*costMs)`, `8ms` slice, `caughtUp({ soon })` used by `@apackdev/state`, `watchesSettled`, `stopWatches`, cross-process `commit_log` catch-up + background builder watermarks) into **one sans-I/O Rust `WatchScheduler`** (in `elmdb-invalidation`) with **zero OS `Instant` calls and zero background timer threads**.
 
 - **Sans-I/O Clock Protocol:**
   - Rust `WatchScheduler::tick(now_ms: u64)` takes monotonic milliseconds from the host's injected `@apackdev/clock` (`clock.monotonic()`) and returns `{ due_ids, next_wake_delay_ms, settled }`.
@@ -482,7 +491,7 @@ flowchart LR
 | Slow watched query (200 ms) writer impact | Stalls all writes on attempt #3 | **0 µs writer stall** | Lock-free MVCC read + `CommitRing` registration |
 | Tracked-read memory per active watch (typical query) | ~10–50 KB (boxed treap + 5 allocs/range) | **< 1.5 KB** | Tier-1 structural predicates + coalesced flat interval arena |
 | Unchanged declarative watch re-run | Full read + V8 decode + JS `sameValue` | **Hash-deduped** | Rust-side 128-bit SHA-256 result hash dedup |
-| Peak maintenance RAM (`check`, `rebuild`, `stats`, `dump`) | Unbounded in `rebuild(None)` / `stats_of()` | **<= 16 MiB bounded** | Streaming cursors + 8 MiB leveled external merge sort everywhere |
+| Peak maintenance RAM (`check`, `rebuild`, `stats`, `dump`) | Unbounded in `rebuild(None)` / `stats_of()` | **<= 16 MiB bounded** | Streaming cursors + chunked staging rebuilds (gated by `maintenance_heap` dhat test) |
 
 ---
 

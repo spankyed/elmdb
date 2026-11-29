@@ -16,6 +16,7 @@ without end would take the machine, so on Linux each test runs under an 8 GiB vi
 """
 import argparse
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -43,7 +44,7 @@ MODELS = {
         "crates/elmdb-storage/src/durability.rs",
         "elmdb-sim",
         "durability_model",
-        r"DurabilityGate<S, V>::(begin_read|begin_write\b|sync\b|acknowledge_restore|grow_map|adopt_and_pin_grouped|check_poisoned|poison\b|persist_durable_locked)",
+        r"(?:DurabilityGate<S, V>::(begin_read|begin_write\b|sync\b|acknowledge_restore|grow_map|adopt_and_pin_grouped|adopt_resized_map_internal|verify_and_seal_after_remap_locked|copy_compacted|check_poisoned|poison\b|persist_durable_locked)|GatedWriteTxn<[^>]+>::commit\b)",
     ),
     "lifecycle": (
         "crates/elmdb/src/lifecycle.rs",
@@ -118,10 +119,33 @@ def run(name, path, package, test_filter, scope_re, iterations, only=None):
         command.append("--list")
     command += ["--", "--profile", "model-mutants", "--lib", "-E", f"test(/^{re.escape(test_filter)}::/)"]
     run_env = {**env, "ELMDB_SHUTTLE_ITERATIONS": str(iterations)}
+    if args.list:
+        finished = subprocess.run(command, env=run_env, capture_output=True, text=True)
+        sys.stdout.write(finished.stdout)
+        sys.stderr.write(finished.stderr)
+        if finished.returncode != 0:
+            sys.exit(f"cargo-mutants --list failed on {path} with exit code {finished.returncode}")
+        listed = [line.strip() for line in finished.stdout.splitlines() if line.strip()]
+        if not listed:
+            sys.exit(f"cargo-mutants --list matched zero mutants for {name} ({path}); check scope_re")
+        return []
     finished = subprocess.run(command, env=run_env)
     # 0: all caught; 2: a mutant missed; 3: a timeout, which is caught here
     if finished.returncode not in (0, 2, 3):
         sys.exit(f"cargo-mutants failed on {path} with exit code {finished.returncode}: its log is in {output}")
+    outcomes_path = output / "mutants.out/outcomes.json"
+    if not outcomes_path.exists():
+        sys.exit(f"cargo-mutants produced no outcomes.json for {name} ({path}): its log is in {output}")
+    outcomes = json.loads(outcomes_path.read_text()).get("outcomes", [])
+    mutant_outcomes = [o for o in outcomes if o.get("scenario") != "Baseline"]
+    if not mutant_outcomes:
+        sys.exit(f"cargo-mutants tested zero mutants for {name} ({path}); check scope_re")
+    for outcome in mutant_outcomes:
+        log_path = outcome.get("log_path")
+        if log_path:
+            full_log = output / "mutants.out" / log_path
+            if full_log.exists() and _mid.DAMAGED.search(full_log.read_text(errors="replace")):
+                sys.exit(f"damaged build copy detected in {full_log} while testing {name}")
     missed = output / "mutants.out/missed.txt"
     return [line.strip() for line in missed.read_text().splitlines() if line.strip()] if missed.exists() else []
 

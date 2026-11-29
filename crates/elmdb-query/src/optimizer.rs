@@ -435,45 +435,57 @@ fn compute_strategy<R: KvRead>(
         let mut walk = root;
         loop {
             match walk {
-                LogicalNode::OrderSlice { input, order: OrderSpec::Field { field, locale, .. }, .. } => {
-                    if let Some(loc) = locale {
-                        if let Some(idx) = find_ready_order_index(txn, dbs, schema, tid, *field, loc)? {
+                LogicalNode::OrderSlice { input, order: OrderSpec::Field { field, locale, .. }, after, .. } => {
+                    let direct_live_source = matches!(
+                        input.as_ref(),
+                        LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) if *type_id == tid
+                    );
+                    if after.is_none() && direct_live_source {
+                        if let Some(loc) = locale {
+                            if let Some(idx) = find_ready_order_index(txn, dbs, schema, tid, *field, loc)? {
+                                use_index_order = Some(idx.id);
+                            }
+                        } else if let Some(idx) = find_ready_value_index(txn, dbs, schema, tid, *field)?
+                            && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
+                        {
                             use_index_order = Some(idx.id);
                         }
-                    } else if let Some(idx) = find_ready_value_index(txn, dbs, schema, tid, *field)?
-                        && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
-                    {
-                        use_index_order = Some(idx.id);
                     }
                     walk = input.as_ref();
                 }
                 LogicalNode::Filter { input, expr } => {
-                    let mut conjuncts = Vec::new();
-                    flatten_and(expr, &mut conjuncts);
-                    for c in &conjuncts {
-                        match c {
-                            FilterExpr::Eq(f, _)
-                            | FilterExpr::In(f, _)
-                            | FilterExpr::Range { field: f, .. }
-                            | FilterExpr::StartsWith(f, _) => {
-                                if chosen_index.is_none()
-                                    && let Some(idx) = find_ready_value_index(txn, dbs, schema, tid, *f)?
-                                {
-                                    chosen_index = Some(idx.id);
-                                    access_label = format!("ValueIndex({})", idx.name);
-                                }
-                            }
-                            FilterExpr::Contains(f, _) | FilterExpr::Regex(f, _) => {
-                                if use_trigram_index.is_none()
-                                    && let Some(idx) = find_ready_trigram_index(txn, dbs, schema, tid, *f)?
-                                {
-                                    use_trigram_index = Some(idx.id);
-                                    if chosen_index.is_none() {
-                                        access_label = format!("TrigramIndex({})", idx.name);
+                    let direct_live_source = matches!(
+                        input.as_ref(),
+                        LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) if *type_id == tid
+                    );
+                    if direct_live_source {
+                        let mut conjuncts = Vec::new();
+                        flatten_and(expr, &mut conjuncts);
+                        for c in &conjuncts {
+                            match c {
+                                FilterExpr::Eq(f, _)
+                                | FilterExpr::In(f, _)
+                                | FilterExpr::Range { field: f, .. }
+                                | FilterExpr::StartsWith(f, _) => {
+                                    if chosen_index.is_none()
+                                        && let Some(idx) = find_ready_value_index(txn, dbs, schema, tid, *f)?
+                                    {
+                                        chosen_index = Some(idx.id);
+                                        access_label = format!("ValueIndex({})", idx.name);
                                     }
                                 }
+                                FilterExpr::Contains(f, _) | FilterExpr::Regex(f, _) => {
+                                    if use_trigram_index.is_none()
+                                        && let Some(idx) = find_ready_trigram_index(txn, dbs, schema, tid, *f)?
+                                    {
+                                        use_trigram_index = Some(idx.id);
+                                        if chosen_index.is_none() {
+                                            access_label = format!("TrigramIndex({})", idx.name);
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
                     walk = input.as_ref();

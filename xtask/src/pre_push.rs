@@ -22,6 +22,8 @@ const PYTHON: &str = "python3";
 /// Where the readings a step writes for a later one go
 const READINGS: &str = "target/pre-push";
 
+const NONZERO_TESTS: &str = "<nonzero-tests>";
+
 /// One check: what it is called, the command it runs from the workspace root with what it adds to the environment,
 /// where its standard output goes when a later step reads it, and what that output must hold for the check to count
 struct Step {
@@ -87,9 +89,9 @@ const THEN: &[Step] = &[
             "binary(failpoints) | test(failpoints::)",
         ],
     ),
-    step(
-        "heap bounds (dhat)",
-        &[
+    Step {
+        name: "heap bounds (dhat)",
+        command: &[
             "cargo",
             "test",
             "-p",
@@ -101,8 +103,13 @@ const THEN: &[Step] = &[
             "--ignored",
             "--exact",
             "maintenance_heap_bounds",
+            "--color",
+            "never",
         ],
-    ),
+        env: &[],
+        stdout_to: None,
+        expect: Some(NONZERO_TESTS),
+    },
     step(
         "benchmark smoke",
         &["cargo", "bench", "-p", "elmdb", "--bench", "maintenance", "--bench", "reads", "--", "--test"],
@@ -110,45 +117,89 @@ const THEN: &[Step] = &[
     step("doc tests", &["cargo", "test", "--workspace", "--doc"]),
     Step {
         name: "concurrency models (Loom: locks)",
-        command: &["cargo", "test", "-p", "elmdb-storage", "--release", "--lib", "locks::model"],
+        command: &[
+            "cargo",
+            "test",
+            "-p",
+            "elmdb-storage",
+            "--release",
+            "--lib",
+            "locks::model",
+            "--",
+            "--color",
+            "never",
+        ],
         env: &[("RUSTFLAGS", "--cfg loom"), ("LOOM_MAX_PREEMPTIONS", "3"), ("CARGO_TARGET_DIR", "target/loom")],
         stdout_to: None,
-        expect: None,
+        expect: Some(NONZERO_TESTS),
     },
     Step {
         name: "concurrency models (Loom: lifecycle)",
-        command: &["cargo", "test", "-p", "elmdb", "--release", "--lib", "lifecycle::model"],
+        command: &["cargo", "test", "-p", "elmdb", "--release", "--lib", "lifecycle::model", "--", "--color", "never"],
         env: &[("RUSTFLAGS", "--cfg loom"), ("LOOM_MAX_PREEMPTIONS", "3"), ("CARGO_TARGET_DIR", "target/loom")],
         stdout_to: None,
-        expect: None,
+        expect: Some(NONZERO_TESTS),
     },
     Step {
         name: "concurrency models (Shuttle: locks)",
-        command: &["cargo", "test", "-p", "elmdb-storage", "--release", "--lib", "locks::model"],
+        command: &[
+            "cargo",
+            "test",
+            "-p",
+            "elmdb-storage",
+            "--release",
+            "--lib",
+            "locks::model",
+            "--",
+            "--color",
+            "never",
+        ],
         env: &[("RUSTFLAGS", "--cfg shuttle"), ("CARGO_TARGET_DIR", "target/shuttle")],
         stdout_to: None,
-        expect: None,
+        expect: Some(NONZERO_TESTS),
     },
     Step {
         name: "concurrency models (Shuttle: durability)",
-        command: &["cargo", "test", "-p", "elmdb-sim", "--release", "--lib", "durability_model"],
+        command: &[
+            "cargo",
+            "test",
+            "-p",
+            "elmdb-sim",
+            "--release",
+            "--lib",
+            "durability_model",
+            "--",
+            "--color",
+            "never",
+        ],
         env: &[("RUSTFLAGS", "--cfg shuttle"), ("CARGO_TARGET_DIR", "target/shuttle")],
         stdout_to: None,
-        expect: None,
+        expect: Some(NONZERO_TESTS),
     },
     Step {
         name: "concurrency models (Shuttle: lifecycle)",
-        command: &["cargo", "test", "-p", "elmdb", "--release", "--lib", "lifecycle::model"],
+        command: &["cargo", "test", "-p", "elmdb", "--release", "--lib", "lifecycle::model", "--", "--color", "never"],
         env: &[("RUSTFLAGS", "--cfg shuttle"), ("CARGO_TARGET_DIR", "target/shuttle")],
         stdout_to: None,
-        expect: None,
+        expect: Some(NONZERO_TESTS),
     },
     Step {
         name: "concurrency models (Shuttle: invalidation)",
-        command: &["cargo", "test", "-p", "elmdb-invalidation", "--release", "--lib", "model"],
+        command: &[
+            "cargo",
+            "test",
+            "-p",
+            "elmdb-invalidation",
+            "--release",
+            "--lib",
+            "model",
+            "--",
+            "--color",
+            "never",
+        ],
         env: &[("RUSTFLAGS", "--cfg shuttle"), ("CARGO_TARGET_DIR", "target/shuttle")],
         stdout_to: None,
-        expect: None,
+        expect: Some(NONZERO_TESTS),
     },
 ];
 
@@ -247,10 +298,15 @@ fn run(root: &Path, step: &Step, extra: &[String]) -> Result<(), String> {
         if !output.status.success() {
             return Err(failed(output.status.to_string()));
         }
-        if let Some(expected) = step.expect
-            && !text.contains(expected)
-        {
-            return Err(failed(format!("its output doesn't say {expected:?}")));
+        if let Some(expected) = step.expect {
+            if expected == NONZERO_TESTS {
+                let re = regex::Regex::new(r"test result: ok\. [1-9][0-9]* passed;").expect("valid regex");
+                if !re.is_match(&text) {
+                    return Err(failed("matched zero passing tests".to_owned()));
+                }
+            } else if !text.contains(expected) {
+                return Err(failed(format!("its output doesn't say {expected:?}")));
+            }
         }
     } else {
         let status = command.status().map_err(|e| format!("pre-push: {} didn't start: {e}", step.name))?;

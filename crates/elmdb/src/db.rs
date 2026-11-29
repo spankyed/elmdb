@@ -933,6 +933,9 @@ impl Database {
         self.require_writable()?;
         let id = HOST_HOOK_ID_FLAG | self.next_host_hook_id.fetch_add(1, Ordering::Relaxed);
         let mut guard = self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.lifecycle.closed.load(Ordering::SeqCst) {
+            return Err(ElmdbError::new(ErrorCode::Closed, "database is closed"));
+        }
         guard.push(RegisteredHostHook { id, wants, callback });
         Ok(id)
     }
@@ -1095,11 +1098,12 @@ impl Database {
             policy,
             now_ms,
             1,
-            |ro, schema, exec, unresolved_ext_id| {
+            |ro, schema, exec, notes| {
                 let plan = compile_query_spec(schema, spec, |ext_id| {
                     let found = lookup_ext_id_in_txn(ro, &dbs, ext_id)?;
-                    if found.is_none() {
-                        *unresolved_ext_id = true;
+                    match found {
+                        Some(key) => notes.resolved_ext_ids.push(key),
+                        None => notes.unresolved_ext_id = true,
                     }
                     Ok(found)
                 })?;
@@ -1133,11 +1137,12 @@ impl Database {
             ExecBudgets::default(),
             now_ms,
             cost_ms,
-            |ro, schema, exec, unresolved_ext_id| {
+            |ro, schema, exec, notes| {
                 let plan = compile_query_spec(schema, spec, |ext_id| {
                     let found = lookup_ext_id_in_txn(ro, &dbs, ext_id)?;
-                    if found.is_none() {
-                        *unresolved_ext_id = true;
+                    match found {
+                        Some(key) => notes.resolved_ext_ids.push(key),
+                        None => notes.unresolved_ext_id = true,
                     }
                     Ok(found)
                 })?;
@@ -1369,6 +1374,7 @@ impl Database {
     /// and `MDB_MAP_FULL` grows and retries automatically when zero hooks were invoked.
     pub fn purge_archived(&self, type_name: &str) -> Result<u64> {
         let eng = self.enter_op()?;
+        self.require_writable()?;
         self.forbid_inside_txn("purgeArchived")?;
         for attempt in 0..=8 {
             match self.transact_scoped_with_receipt(&eng, TransactOptions::default(), || {
@@ -1546,8 +1552,17 @@ impl Database {
                 }
             });
         }
+        struct ClearHostHooksOnDrop<'a>(&'a Mutex<Vec<RegisteredHostHook>>);
+        impl Drop for ClearHostHooksOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+            }
+        }
+        // Release host hook closures even on panic unwind to break any
+        // `Database -> host_hooks -> Arc<Database>` reference cycles on closed handles.
+        let _clear_hooks = ClearHostHooksOnDrop(&self.host_hooks);
         let read_only = self.read_only;
-        let res = self.lifecycle.close(
+        self.lifecycle.close(
             timeout,
             propagate_sync_err,
             read_only,
@@ -1558,11 +1573,19 @@ impl Database {
                 drop(eng);
                 sync_res
             },
-        );
-        // Release host hook closures after active ops drain (or timeout) to break any
-        // `Database -> host_hooks -> Arc<Database>` reference cycles on closed handles.
-        self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-        res
+        )
+    }
+
+    /// Restores retired `__archived_*` declared field definitions and values during lossless `dump::load`.
+    pub(crate) fn restore_loaded_retired_fields(
+        &self,
+        retired_defs: &[(String, String, elmdb_engine::RawField)],
+        retired_values: &[(String, Vec<(String, CanonicalValue)>)],
+    ) -> Result<()> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_inside_txn("restore_loaded_retired_fields")?;
+        eng.restore_loaded_retired_fields(retired_defs, retired_values)
     }
 
     /// Restores persisted entity and relation timestamps during lossless `dump::load`.

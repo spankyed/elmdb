@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{Database, OpenOptions};
 use crate::protocol::{
-    DumpReport, FieldSpec, IndexDefinition, ProtocolCardinality, ProtocolOnDelete, Schema, compiled_to_protocol_schema,
+    DumpReport, FieldDefinition, FieldSpec, IndexDefinition, ProtocolCardinality, ProtocolOnDelete, Schema,
+    compiled_to_protocol_schema, field_kind_to_spec,
 };
 
 static NEXT_DUMP_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -177,6 +178,9 @@ struct DumpPayload {
     schema: Schema,
     /// Full schema including archived types (used during load before re-archiving them).
     full_schema: Schema,
+    /// Retired `__archived_*` fields (from archive + incompatible-kind revival), restored internally on load.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    retired_archived_fields: BTreeMap<String, BTreeMap<String, FieldDefinition>>,
     archived_types: Vec<String>,
     entities: Vec<DumpEntity>,
     relations: Vec<DumpRelation>,
@@ -226,6 +230,21 @@ pub fn dump(db: &Database, target: impl AsRef<Path>) -> Result<DumpReport> {
     let snap = db.snapshot_for_dump()?;
     let active_schema = compiled_to_protocol_schema(&snap.schema, false);
     let full_schema = compiled_to_protocol_schema(&snap.schema, true);
+    let mut retired_archived_fields: BTreeMap<String, BTreeMap<String, FieldDefinition>> = BTreeMap::new();
+    for td in &snap.schema.types {
+        for fd in &td.fields {
+            if fd.archived && fd.name.starts_with("__archived_") {
+                retired_archived_fields.entry(td.name.clone()).or_default().insert(
+                    fd.name.clone(),
+                    FieldDefinition {
+                        kind: field_kind_to_spec(&snap.schema, &fd.kind),
+                        optional: fd.optional,
+                        nullable: fd.nullable,
+                    },
+                );
+            }
+        }
+    }
     let archived_types: Vec<String> = snap.schema.types.iter().filter(|t| t.archived).map(|t| t.name.clone()).collect();
 
     let key_to_ext: HashMap<EntityKey, String> = snap.rows.iter().map(|(r, _)| (r.key, r.id.clone())).collect();
@@ -271,6 +290,7 @@ pub fn dump(db: &Database, target: impl AsRef<Path>) -> Result<DumpReport> {
         format_version: 2,
         schema: active_schema,
         full_schema,
+        retired_archived_fields,
         archived_types,
         entities,
         relations,
@@ -376,14 +396,20 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
     // Pass 1: Create all entities with non-ref fields so every target `ext_id` exists in `ext_id`.
     let mut create_ops = Vec::with_capacity(payload.entities.len());
     let mut ref_patches: Vec<(String, Vec<(String, CanonicalValue)>)> = Vec::new();
+    let mut retired_values: Vec<(String, Vec<(String, CanonicalValue)>)> = Vec::new();
     let mut trashed_ids = Vec::new();
 
     for e in &payload.entities {
         let tspec = payload.full_schema.types.get(&e.type_name);
         let mut non_ref_fields = Vec::new();
         let mut ref_fields = Vec::new();
+        let mut ent_retired = Vec::new();
         for (k, v) in &e.fields {
             let cv = v.to_canonical()?;
+            if k.starts_with("__archived_") {
+                ent_retired.push((k.clone(), cv));
+                continue;
+            }
             let is_ref_field = tspec.and_then(|t| t.fields.get(k)).is_some_and(|f| field_spec_contains_ref(&f.kind));
             if is_ref_field || v.contains_entity_ref() {
                 ref_fields.push((k.clone(), cv));
@@ -398,6 +424,9 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
         });
         if !ref_fields.is_empty() {
             ref_patches.push((e.id.clone(), ref_fields));
+        }
+        if !ent_retired.is_empty() {
+            retired_values.push((e.id.clone(), ent_retired));
         }
         if e.trashed {
             trashed_ids.push(e.id.clone());
@@ -478,6 +507,25 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
     // active constraints (required, non-null, strict onDelete, unique indexes, relation rules)
     // and archives inactive types/fields/relations without falsely tightening archived fields.
     db.set_schema(&payload.schema)?;
+
+    // Pass 6a: Restore retired `__archived_*` declared field definitions and row values losslessly.
+    if !payload.retired_archived_fields.is_empty() || !retired_values.is_empty() {
+        let mut retired_defs = Vec::new();
+        for (tname, fdefs) in &payload.retired_archived_fields {
+            for (fname, fdef) in fdefs {
+                retired_defs.push((
+                    tname.clone(),
+                    fname.clone(),
+                    elmdb_engine::RawField {
+                        kind: elmdb_engine::RawFieldKind::from(&fdef.kind),
+                        optional: fdef.optional,
+                        nullable: fdef.nullable,
+                    },
+                ));
+            }
+        }
+        db.restore_loaded_retired_fields(&retired_defs, &retired_values)?;
+    }
 
     // Pass 6b: Restore schemaless `additionalFields` (`packed.extra`) verbatim into the extra tier
     // so extra entries shadowing archived declared fields or residing on trashed/archived rows

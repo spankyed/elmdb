@@ -367,18 +367,38 @@ pub(crate) struct BackupRunLock {
     run_key: String,
 }
 
+#[cfg(unix)]
+fn same_file_inode(file: &fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), fs::metadata(path)) {
+        (Ok(fm), Ok(pm)) => fm.dev() == pm.dev() && fm.ino() == pm.ino(),
+        _ => false,
+    }
+}
+
 impl BackupRunLock {
     pub(crate) fn acquire(parent: &Path, pid: u32, nonce: u64) -> Result<Self> {
         let run_key = format!("{pid}-{nonce}");
         let path = parent.join(format!("{BACKUP_RUN_LOCK_PREFIX}{run_key}{BACKUP_RUN_LOCK_SUFFIX}"));
-        let file =
-            fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&path).map_err(|e| {
-                ElmdbError::new(ErrorCode::Io, format!("cannot open backup run lock '{}': {e}", path.display()))
+        for _ in 0..16 {
+            let file = fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&path).map_err(
+                |e| ElmdbError::new(ErrorCode::Io, format!("cannot open backup run lock '{}': {e}", path.display())),
+            )?;
+            file.lock().map_err(|e| {
+                ElmdbError::new(ErrorCode::Io, format!("cannot lock backup run lock '{}': {e}", path.display()))
             })?;
-        file.lock().map_err(|e| {
-            ElmdbError::new(ErrorCode::Io, format!("cannot lock backup run lock '{}': {e}", path.display()))
-        })?;
-        Ok(Self { file: Some(file), path, run_key })
+            #[cfg(unix)]
+            if !same_file_inode(&file, &path) {
+                let _ = file.unlock();
+                drop(file);
+                continue;
+            }
+            return Ok(Self { file: Some(file), path, run_key });
+        }
+        Err(ElmdbError::new(
+            ErrorCode::Io,
+            format!("cannot stabilize backup run lock '{}' after concurrent unlinks", path.display()),
+        ))
     }
 
     pub(crate) fn run_key(&self) -> &str {
@@ -389,10 +409,21 @@ impl BackupRunLock {
 impl Drop for BackupRunLock {
     fn drop(&mut self) {
         if let Some(file) = self.file.take() {
-            let _ = file.unlock();
-            drop(file);
+            #[cfg(unix)]
+            {
+                if same_file_inode(&file, &self.path) {
+                    let _ = fs::remove_file(&self.path);
+                }
+                let _ = file.unlock();
+                drop(file);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = file.unlock();
+                drop(file);
+                let _ = fs::remove_file(&self.path);
+            }
         }
-        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -421,7 +452,14 @@ pub(crate) fn cleanup_stray_backup_dirs(parent: &Path, skip_run_key: Option<&str
         let lock_path = parent.join(format!("{BACKUP_RUN_LOCK_PREFIX}{run_key}{BACKUP_RUN_LOCK_SUFFIX}"));
         let held_lock = match fs::OpenOptions::new().read(true).write(true).open(&lock_path) {
             Ok(f) => match f.try_lock() {
-                Ok(()) => Some(f),
+                Ok(()) => {
+                    #[cfg(unix)]
+                    if !same_file_inode(&f, &lock_path) {
+                        let _ = f.unlock();
+                        continue;
+                    }
+                    Some(f)
+                }
                 Err(_) => continue,
             },
             Err(e) if e.kind() == ErrorKind::NotFound => None,
@@ -436,10 +474,21 @@ pub(crate) fn cleanup_stray_backup_dirs(parent: &Path, skip_run_key: Option<&str
         let tmp_still = parent.join(format!("{BACKUP_TMP_PREFIX}{run_key}")).exists();
         let old_still = parent.join(format!("{BACKUP_OLD_PREFIX}{run_key}")).exists();
         if let Some(f) = held_lock {
-            let _ = f.unlock();
-            drop(f);
-            if !tmp_still && !old_still {
-                let _ = fs::remove_file(&lock_path);
+            #[cfg(unix)]
+            {
+                if !tmp_still && !old_still && same_file_inode(&f, &lock_path) {
+                    let _ = fs::remove_file(&lock_path);
+                }
+                let _ = f.unlock();
+                drop(f);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = f.unlock();
+                drop(f);
+                if !tmp_still && !old_still {
+                    let _ = fs::remove_file(&lock_path);
+                }
             }
         }
     }

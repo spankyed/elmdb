@@ -562,6 +562,38 @@ class CfgParsingTests(unittest.TestCase):
         self.assertEqual(mid.compiled_out_text(src_nested_inner, "linux"), {2, 3, 4, 5})
         self.assertEqual(mid.compiled_out_text(src_nested_inner, "windows"), set())
 
+    def test_macos_platform_pointer_width_and_if_else_let_blocks(self):
+        # P1-14 + P1-15: macos platform, target_pointer_width = 64, if/else chains, let/const blocks, const fn.
+        src = "\n".join([
+            '#[cfg(target_os = "macos")]',
+            "fn mac_only() {",
+            "    let a = 1;",
+            "}",
+            '#[cfg(target_pointer_width = "32")]',
+            "fn only_32() {}",
+            "fn mixed() {",
+            "    #[cfg(windows)]",
+            "    if true {",
+            "        let a = 1;",
+            "    } else {",
+            "        let b = 2;",
+            "    }",
+            "    #[cfg(windows)]",
+            "    let c = {",
+            "        3",
+            "    };",
+            "    let kept = 4;",
+            "}",
+            "#[cfg(windows)]",
+            "const fn win_const_fn() -> usize {",
+            "    7",
+            "}",
+            "fn after_const_fn() {}",
+        ]) + "\n"
+        self.assertEqual(mid.compiled_out_text(src, "macos"), {6, 9, 10, 11, 12, 13, 15, 16, 17, 21, 22, 23})
+        self.assertEqual(mid.compiled_out_text(src, "linux"), {2, 3, 4, 6, 9, 10, 11, 12, 13, 15, 16, 17, 21, 22, 23})
+        self.assertEqual(mid.compiled_out_text(src, "windows"), {2, 3, 4, 6})
+
 
 if __name__ == "__main__":
     unittest.main()

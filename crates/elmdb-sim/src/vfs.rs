@@ -59,10 +59,21 @@ impl SimVfs {
         let mut inner = self.inner.lock();
         let mut next_dirty = inner.durable.clone();
         let mut torn_updates = Vec::new();
+        let mut atomic_updates = Vec::new();
 
         for (path, dirty_bytes) in &inner.dirty {
             let durable_bytes = inner.durable.get(path);
             if durable_bytes == Some(dirty_bytes) {
+                continue;
+            }
+            if durable_bytes.is_none() && inner.synced_contents.get(path) == Some(dirty_bytes) {
+                // The file's contents were fsynced and atomically renamed into place, while only
+                // the parent directory entry remained unsynced: crash recovery chooses atomically
+                // between absent and the complete synced file (never a torn partial page).
+                if rng.gen_bool(1, 2) {
+                    next_dirty.insert(path.clone(), dirty_bytes.clone());
+                    atomic_updates.push((path.clone(), dirty_bytes.clone()));
+                }
                 continue;
             }
             // Only files already linked durably can take torn overwrites; newly created files
@@ -87,6 +98,9 @@ impl SimVfs {
         let torn_count = torn_updates.len();
         for (path, torn) in torn_updates {
             inner.durable.insert(path, torn);
+        }
+        for (path, synced) in atomic_updates {
+            inner.durable.insert(path, synced);
         }
 
         inner.dirty = next_dirty;

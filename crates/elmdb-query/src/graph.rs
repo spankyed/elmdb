@@ -192,6 +192,16 @@ impl Default for GraphBuildOpts<'_> {
 }
 
 impl CsrGraph {
+    /// Approximate heap footprint of this CSR graph in bytes (for `ExecBudgets::max_heap_bytes`).
+    pub fn heap_bytes(&self) -> usize {
+        let keys_b = self.keys.len().saturating_mul(8);
+        let map_b = self.key_to_idx.len().saturating_mul(24);
+        let off_b = self.offsets.len().saturating_mul(4);
+        let tgt_b = self.targets.len().saturating_mul(4);
+        let wt_b = self.weights.as_ref().map_or(0, |w| w.len().saturating_mul(8));
+        keys_b.saturating_add(map_b).saturating_add(off_b).saturating_add(tgt_b).saturating_add(wt_b)
+    }
+
     /// Builds a deterministic CSR subgraph induced by `nodes` (sorted ascending by `EntityKey`)
     /// directly from `adj_out` with zero string allocations, respecting `max_heap_bytes` and `cancel`.
     pub fn build<R: KvRead>(
@@ -325,15 +335,27 @@ pub fn canonical_groups(keys: &[EntityKey], labels: &[u32]) -> Vec<Vec<EntityKey
 
 /// #1 Weakly Connected Components (undirected BFS over CSR).
 pub fn weak_components(graph: &CsrGraph) -> Vec<Vec<EntityKey>> {
+    weak_components_cancellable(graph, None).expect("uncancellable weak_components cannot fail")
+}
+
+/// Cancellable Weakly Connected Components (undirected BFS over CSR).
+pub fn weak_components_cancellable(graph: &CsrGraph, cancel: Option<&AtomicBool>) -> Result<Vec<Vec<EntityKey>>> {
+    check_cancel(cancel)?;
     let n = graph.node_count();
     if n == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut undir: Vec<Vec<u32>> = vec![Vec::new(); n];
     for (u, u_adj) in undir.iter_mut().enumerate() {
+        if u & 0x3FF == 0 {
+            check_cancel(cancel)?;
+        }
         u_adj.extend_from_slice(graph.out(u));
     }
     for u in 0..n {
+        if u & 0x3FF == 0 {
+            check_cancel(cancel)?;
+        }
         for &v in graph.out(u) {
             undir[v as usize].push(u as u32);
         }
@@ -341,6 +363,7 @@ pub fn weak_components(graph: &CsrGraph) -> Vec<Vec<EntityKey>> {
     let mut labels = vec![u32::MAX; n];
     let mut next_lbl = 0u32;
     let mut q = VecDeque::new();
+    let mut steps = 0usize;
     for start in 0..n {
         if labels[start] != u32::MAX {
             continue;
@@ -348,6 +371,10 @@ pub fn weak_components(graph: &CsrGraph) -> Vec<Vec<EntityKey>> {
         labels[start] = next_lbl;
         q.push_back(start as u32);
         while let Some(u) = q.pop_front() {
+            steps += 1;
+            if steps & 0x3FF == 0 {
+                check_cancel(cancel)?;
+            }
             for &v in &undir[u as usize] {
                 if labels[v as usize] == u32::MAX {
                     labels[v as usize] = next_lbl;
@@ -357,14 +384,20 @@ pub fn weak_components(graph: &CsrGraph) -> Vec<Vec<EntityKey>> {
         }
         next_lbl += 1;
     }
-    canonical_groups(&graph.keys, &labels)
+    Ok(canonical_groups(&graph.keys, &labels))
 }
 
 /// #2 Strongly Connected Components (iterative Tarjan — zero recursion stack overflow!).
 pub fn scc(graph: &CsrGraph) -> Vec<Vec<EntityKey>> {
+    scc_cancellable(graph, None).expect("uncancellable scc cannot fail")
+}
+
+/// Cancellable Strongly Connected Components (iterative Tarjan).
+pub fn scc_cancellable(graph: &CsrGraph, cancel: Option<&AtomicBool>) -> Result<Vec<Vec<EntityKey>>> {
+    check_cancel(cancel)?;
     let n = graph.node_count();
     if n == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut index = vec![u32::MAX; n];
     let mut lowlink = vec![0u32; n];
@@ -374,6 +407,7 @@ pub fn scc(graph: &CsrGraph) -> Vec<Vec<EntityKey>> {
     let mut labels = vec![0u32; n];
     let mut cur_index = 0u32;
     let mut cur_comp = 0u32;
+    let mut steps = 0usize;
 
     for start in 0..n {
         if index[start] != u32::MAX {
@@ -387,6 +421,10 @@ pub fn scc(graph: &CsrGraph) -> Vec<Vec<EntityKey>> {
         call_stack.push((start as u32, 0));
 
         while let Some((v, next_i)) = call_stack.pop() {
+            steps += 1;
+            if steps & 0x3FF == 0 {
+                check_cancel(cancel)?;
+            }
             let neighs = graph.out(v as usize);
             if next_i < neighs.len() {
                 call_stack.push((v, next_i + 1));
@@ -418,7 +456,7 @@ pub fn scc(graph: &CsrGraph) -> Vec<Vec<EntityKey>> {
             }
         }
     }
-    canonical_groups(&graph.keys, &labels)
+    Ok(canonical_groups(&graph.keys, &labels))
 }
 
 /// #3 Topological sort over SCC condensation (Kahn's algorithm with deterministic tie-breaking + cycle count).
@@ -429,11 +467,17 @@ pub struct TopoResult {
 }
 
 pub fn topo_sort(graph: &CsrGraph) -> TopoResult {
+    topo_sort_cancellable(graph, None).expect("uncancellable topo_sort cannot fail")
+}
+
+/// Cancellable topological sort over SCC condensation.
+pub fn topo_sort_cancellable(graph: &CsrGraph, cancel: Option<&AtomicBool>) -> Result<TopoResult> {
+    check_cancel(cancel)?;
     let n = graph.node_count();
     if n == 0 {
-        return TopoResult { order: Vec::new(), cycles: 0 };
+        return Ok(TopoResult { order: Vec::new(), cycles: 0 });
     }
-    let comps = scc(graph);
+    let comps = scc_cancellable(graph, cancel)?;
     let mut comp_of = vec![0u32; n];
     for (ci, members) in comps.iter().enumerate() {
         for &k in members {
@@ -446,6 +490,9 @@ pub fn topo_sort(graph: &CsrGraph) -> TopoResult {
     let mut cycles = 0u32;
 
     for (ci, members) in comps.iter().enumerate() {
+        if ci & 0x3FF == 0 {
+            check_cancel(cancel)?;
+        }
         let mut has_cycle = members.len() > 1;
         for &k in members {
             let u = graph.key_to_idx[&k] as usize;
@@ -469,7 +516,12 @@ pub fn topo_sort(graph: &CsrGraph) -> TopoResult {
         }
     }
     let mut order = Vec::with_capacity(n);
+    let mut steps = 0usize;
     while let Some(Reverse((_, ci))) = ready.pop() {
+        steps += 1;
+        if steps & 0x3FF == 0 {
+            check_cancel(cancel)?;
+        }
         order.extend_from_slice(&comps[ci as usize]);
         for &to in &comp_edges[ci as usize] {
             indeg[to as usize] -= 1;
@@ -478,7 +530,7 @@ pub fn topo_sort(graph: &CsrGraph) -> TopoResult {
             }
         }
     }
-    TopoResult { order, cycles }
+    Ok(TopoResult { order, cycles })
 }
 
 /// #4 Personalized PageRank by deterministic power iteration (scores sum to 1.0).

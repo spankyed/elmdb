@@ -454,7 +454,7 @@ pub fn compiled_to_protocol_schema(schema: &CompiledSchema, include_archived: bo
         }
         let mut fields = BTreeMap::new();
         for fd in &td.fields {
-            if fd.archived && !include_archived {
+            if fd.archived && (!include_archived || fd.name.starts_with("__archived_")) {
                 continue;
             }
             fields.insert(
@@ -550,7 +550,7 @@ pub fn compiled_to_protocol_schema(schema: &CompiledSchema, include_archived: bo
     Schema { dollar_schema: Some(SCHEMA_LANGUAGE.to_owned()), types, relations }
 }
 
-fn field_kind_to_spec(schema: &CompiledSchema, kind: &FieldKind) -> FieldSpec {
+pub(crate) fn field_kind_to_spec(schema: &CompiledSchema, kind: &FieldKind) -> FieldSpec {
     match kind {
         FieldKind::String => FieldSpec::String,
         FieldKind::Number => FieldSpec::Number,
@@ -1377,7 +1377,7 @@ where
 {
     if depth > elmdb_wire::MAX_VALUE_DEPTH {
         return Err(ElmdbError::new(
-            ErrorCode::ResourceLimit,
+            ErrorCode::ValidationFailed,
             format!("value nesting exceeds max depth {}", elmdb_wire::MAX_VALUE_DEPTH),
         ));
     }
@@ -1385,6 +1385,12 @@ where
         return Ok(CanonicalValue::Null);
     }
     match kind {
+        FieldKind::Integer | FieldKind::Int64 => {
+            if let Some(i) = json_as_whole_i64(v) {
+                return Ok(CanonicalValue::Int(i));
+            }
+            json_to_canonical_depth(v, depth)
+        }
         FieldKind::Timestamp => {
             if let Some(ms) = json_as_whole_i64(v) {
                 return Ok(CanonicalValue::Timestamp { ms, ns: 0 });
@@ -1400,7 +1406,7 @@ where
                 }
                 return Ok(CanonicalValue::Timestamp { ms, ns: ns_raw as u32 });
             }
-            json_to_canonical(v)
+            json_to_canonical_depth(v, depth)
         }
         FieldKind::Ref { .. } => {
             if let Some(ext_id) = v.as_str() {
@@ -1409,7 +1415,7 @@ where
                     None => Ok(CanonicalValue::DanglingRef(ext_id.to_owned())),
                 };
             }
-            json_to_canonical(v)
+            json_to_canonical_depth(v, depth)
         }
         FieldKind::Bytes => {
             if let Some(arr) = v.as_array() {
@@ -1422,7 +1428,7 @@ where
                 }
                 return Ok(CanonicalValue::Bytes(bytes));
             }
-            json_to_canonical(v)
+            json_to_canonical_depth(v, depth)
         }
         FieldKind::List(elem_kind) => {
             if let Some(arr) = v.as_array() {
@@ -1432,9 +1438,9 @@ where
                 }
                 return Ok(CanonicalValue::Array(out));
             }
-            json_to_canonical(v)
+            json_to_canonical_depth(v, depth)
         }
-        _ => json_to_canonical(v),
+        _ => json_to_canonical_depth(v, depth),
     }
 }
 
