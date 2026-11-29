@@ -63,6 +63,9 @@ proptest = "1.12.0"
 proptest-state-machine = "0.9.0"
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 dhat = "0.3.3"
+# Instruction counts under Valgrind Callgrind (Linux only, `crates/elmdb/benches/instructions.rs`).
+# Pinned exact to match `gungraun-runner@0.20.0` in CI workflows.
+gungraun = "=0.20.0"
 thiserror = "2.0.21"
 ts-rs = "12.0.1"
 schemars = "1.2.3"
