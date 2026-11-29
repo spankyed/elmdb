@@ -35,7 +35,7 @@ mod bump {
 
     unsafe extern "C" {
         fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
-        fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+        fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
     }
 
     /// Reserves the range exactly once with Acquire/Release publication and zero allocator reentrancy.
@@ -52,7 +52,7 @@ mod bump {
             if base as isize == -1 || base.is_null() {
                 let msg = b"reserving the benchmark's allocations failed\n";
                 // SAFETY: raw stderr syscall avoids allocator reentrancy inside GlobalAlloc.
-                let _ = unsafe { write(2, msg.as_ptr(), msg.len()) };
+                let _ = unsafe { write(2, msg.as_ptr().cast(), msg.len()) };
                 std::process::abort();
             }
             let base_addr = base as usize;

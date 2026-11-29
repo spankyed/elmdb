@@ -446,8 +446,12 @@ mod tests {
         disarm_here(points::LMDB_TXN_COMMIT);
         assert!(!fails_here(points::LMDB_TXN_COMMIT));
 
-        // Dropping an unconsumed guard disarms only that registration (panic-safe cleanup),
-        // leaving sibling registrations intact (also catches duplicate registration IDs).
+        // Dropping the sole unconsumed guard disarms it completely (kills `!= -> ==` in `Drop`).
+        let sole = fail_once_here(points::LMDB_TXN_COMMIT);
+        drop(sole);
+        assert!(!fails_here(points::LMDB_TXN_COMMIT));
+
+        // Dropping one of two guards leaves the sibling registration intact (catches duplicate IDs).
         let g4 = fail_once_here(points::LMDB_TXN_COMMIT);
         let _g5 = fail_once_here(points::LMDB_TXN_COMMIT);
         drop(g4);
@@ -475,6 +479,13 @@ mod tests {
         assert!(!imp::has_path_entry(points::SIDECAR_FSYNC, p1));
         assert!(fails_at(points::SIDECAR_FSYNC, p2));
         assert!(!imp::has_path_entry(points::SIDECAR_FSYNC, p2));
+
+        // Dropping the sole unconsumed path guard prunes it immediately (kills `!= -> ==` in `Drop`).
+        let sole_path = fail_once_at(points::SIDECAR_FSYNC, p1);
+        assert!(imp::has_path_entry(points::SIDECAR_FSYNC, p1));
+        drop(sole_path);
+        assert!(!imp::has_path_entry(points::SIDECAR_FSYNC, p1));
+        assert!(!fails_at(points::SIDECAR_FSYNC, p1));
 
         // Dropping an unconsumed path guard removes only its own registration and prunes when empty.
         let dropped = fail_once_at(points::SIDECAR_FSYNC, p1);

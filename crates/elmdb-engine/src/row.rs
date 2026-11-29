@@ -320,36 +320,23 @@ fn decompress_zstd_bounded(compressed: &[u8], expected_len: usize, max_bytes: us
         let mut in_pos = 0usize;
         loop {
             let before = (in_pos, out.len());
+            // Reserve only up to `expected_len` in bounded chunks so `out.capacity()` never
+            // doubles past `expected_len`/`MAX_DECOMPRESSED_BYTES`, while still letting `dec.run`
+            // consume trailing frame epilogue/checksum bytes once `out.len() == expected_len`
+            // (and rejecting any extra decompressed byte via the no-progress guard below).
+            let step = (expected_len - out.len()).min(ZSTD_CHUNK_CAP);
+            out.reserve_exact(step);
             let mut input = InBuffer::around(&compressed[in_pos..]);
-            let remaining = if out.len() < expected_len {
-                let step = (expected_len - out.len()).min(ZSTD_CHUNK_CAP);
-                out.reserve_exact(step);
-                let mut output = OutBuffer::around_pos(&mut out, before.1);
-                dec.run(&mut input, &mut output)
-                    .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("zstd decompress failed: {e}")))?
-            } else {
-                // `out` is already at exact `expected_len`: probe into a 1-byte stack buffer so
-                // trailing frame epilogue/checksum bytes finish without doubling `out`'s capacity,
-                // while any extra decompressed byte immediately rejects zip bombs.
-                let mut probe = [0u8; 1];
-                let mut output = OutBuffer::around(&mut probe);
-                let rem = dec
-                    .run(&mut input, &mut output)
-                    .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("zstd decompress failed: {e}")))?;
-                if output.pos() > 0 {
-                    return Err(ElmdbError::new(
-                        ErrorCode::Corrupted,
-                        format!("zstd decompressed length exceeds header {expected_len}"),
-                    ));
-                }
-                rem
-            };
+            let mut output = OutBuffer::around_pos(&mut out, before.1);
+            let remaining = dec
+                .run(&mut input, &mut output)
+                .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("zstd decompress failed: {e}")))?;
             in_pos += input.pos();
             if remaining == 0 {
                 break;
             }
             if (in_pos, out.len()) == before {
-                return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated zstd frame"));
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "zstd frame truncated or exceeds header length"));
             }
         }
         if in_pos != compressed.len() || out.len() != expected_len {
@@ -777,11 +764,11 @@ mod tests {
         assert_eq!(large_out, large_plain, "multi-chunk >64KiB blob must roundtrip at exact max_bytes boundary");
         assert!(
             large_out.capacity() <= large_plain.len(),
-            "reserve_exact + 1-byte probe must never double capacity past expected_len: cap={} len={}",
+            "reserve_exact must never double capacity past expected_len: cap={} len={}",
             large_out.capacity(),
             large_plain.len()
         );
-        // Header claims 1 byte smaller than actual decompressed output (hits exact 1-byte stack probe!).
+        // Header claims 1 byte smaller than actual decompressed output (zip-bomb boundary).
         assert_eq!(
             decompress_zstd_bounded(&large_comp, large_plain.len() - 1, MAX_DECOMPRESSED_BYTES).unwrap_err().code,
             ErrorCode::Corrupted
@@ -817,6 +804,15 @@ mod tests {
             decompress_zstd_bounded(&repeat_comp, repeat_plain.len(), MAX_DECOMPRESSED_BYTES).unwrap(),
             repeat_plain
         );
+        // Checksummed frame whose payload equals `ZSTD_CHUNK_CAP` verifies trailing epilogue
+        // consumption when `out.len() == expected_len` without extra allocation.
+        let mut comp_with_cksum = zstd::bulk::Compressor::new(1).unwrap();
+        comp_with_cksum.include_checksum(true).unwrap();
+        let cksum_plain: Vec<u8> = (0..ZSTD_CHUNK_CAP).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+        let cksum_comp = comp_with_cksum.compress(&cksum_plain).unwrap();
+        let cksum_out = decompress_zstd_bounded(&cksum_comp, cksum_plain.len(), MAX_DECOMPRESSED_BYTES).unwrap();
+        assert_eq!(cksum_out, cksum_plain);
+        assert!(cksum_out.capacity() <= cksum_plain.len());
         // Empty compressed payload.
         assert_eq!(decompress_zstd_bounded(&[], 0, MAX_DECOMPRESSED_BYTES).unwrap_err().code, ErrorCode::Corrupted);
     }

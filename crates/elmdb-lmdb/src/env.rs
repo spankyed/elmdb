@@ -902,7 +902,9 @@ fn preopen_existing_subdbs(
 ) -> Result<(ffi::MDB_dbi, DbiCache), StorageError> {
     #[cfg(windows)]
     let (read_only, page_size, data_mdb, ro_mapped_len) = ro_guard;
-    let txn = retry_open_on_map_resized(
+    #[cfg(windows)]
+    let mapped_len = std::cell::Cell::new(*ro_mapped_len);
+    let txn_res = retry_open_on_map_resized(
         || {
             let mut txn: *mut ffi::MDB_txn = ptr::null_mut();
             // SAFETY: `env` is open and not yet shared across threads.
@@ -913,7 +915,8 @@ fn preopen_existing_subdbs(
             #[cfg(windows)]
             if read_only {
                 // SAFETY: `env` is open and unshared; abort `txn` before forcing remap if stale.
-                if let Err(err) = unsafe { check_ro_view_fresh_raw(env, page_size, *ro_mapped_len, map_size, max_dbs) }
+                if let Err(err) =
+                    unsafe { check_ro_view_fresh_raw(env, page_size, mapped_len.get(), map_size, max_dbs) }
                 {
                     unsafe { ffi::mdb_txn_abort(txn) };
                     return Err(err);
@@ -924,12 +927,17 @@ fn preopen_existing_subdbs(
         || {
             #[cfg(windows)]
             if read_only {
-                *ro_mapped_len = fs::metadata(data_mdb).map(|m| m.len()).unwrap_or(0);
+                mapped_len.set(fs::metadata(data_mdb).map(|m| m.len()).unwrap_or(0));
             }
             // SAFETY: `env` is unshared during open and any prior `txn` was aborted before returning `MapResized`.
             unsafe { adopt_unshared_map_size(env, map_size, max_dbs) }
         },
-    )?;
+    );
+    #[cfg(windows)]
+    {
+        *ro_mapped_len = mapped_len.get();
+    }
+    let txn = txn_res?;
 
     let result = (|| -> Result<(ffi::MDB_dbi, DbiCache), StorageError> {
         let mut main_dbi: ffi::MDB_dbi = 0;
@@ -1452,5 +1460,47 @@ mod tests {
         let second = windows_boot_id().expect("second boot_id call must succeed");
         assert_ne!(first, elmdb_storage::BootId([0u8; 16]), "Windows boot_id must be non-zero");
         assert_eq!(first, second, "Windows boot_id must be stable within a boot");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ro_view_fresh_and_preopen_refresh_stale_len() {
+        use elmdb_storage::{DbFlags, RwTxn};
+
+        use super::{check_ro_view_fresh_raw, ffi, preopen_existing_subdbs};
+
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let rw = LmdbStore::open(dir.path(), LmdbConfig::default()).unwrap();
+            let mut w = rw.begin_write(rw.lock_map_read()).unwrap();
+            let db = w.open_subdb("items", DbFlags::DEFAULT).unwrap();
+            w.put(db, b"k", b"v").unwrap();
+            w.commit().unwrap();
+        }
+        let ro = LmdbStore::open(dir.path(), LmdbConfig { read_only: true, ..LmdbConfig::default() }).unwrap();
+        let env = ro.inner.env.as_ptr();
+        let page_size = ro.inner.page_size;
+        let map_size = ro.map_size();
+        let max_dbs = ro.inner.max_dbs;
+        let mut info = std::mem::MaybeUninit::<ffi::MDB_envinfo>::uninit();
+        assert_eq!(unsafe { ffi::mdb_env_info(env, info.as_mut_ptr()) }, ffi::MDB_SUCCESS);
+        let exact_needed = (unsafe { info.assume_init() }.me_last_pgno as u64 + 1) * (page_size as u64);
+        assert!(exact_needed > 0);
+
+        // Exact boundary: `needed == ro_mapped_len` is fresh (`Ok`), `needed > ro_mapped_len` is stale (`MapResized`).
+        assert!(unsafe { check_ro_view_fresh_raw(env, page_size, exact_needed, map_size, max_dbs) }.is_ok());
+        assert!(matches!(
+            unsafe { check_ro_view_fresh_raw(env, page_size, exact_needed - 1, map_size, max_dbs) },
+            Err(StorageError::MapResized)
+        ));
+
+        // Stale `ro_mapped_len = 0` must trigger `MapResized`, refresh `ro_mapped_len` from `data.mdb`,
+        // remap the unshared env, and discover the `"items"` sub-DB.
+        let mut stale_len = 0u64;
+        let (_main, cache) =
+            preopen_existing_subdbs(env, map_size, max_dbs, (true, page_size, &ro.inner.data_mdb, &mut stale_len))
+                .expect("preopen must recover from stale RO mapped length");
+        assert!(stale_len >= exact_needed, "preopen must refresh ro_mapped_len from data.mdb");
+        assert!(cache.by_name.contains_key("items"));
     }
 }
