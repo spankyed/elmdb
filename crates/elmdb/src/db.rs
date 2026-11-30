@@ -3020,4 +3020,55 @@ mod tests {
         assert_eq!(adaptive_vec_drain_batch(PENDING_BACKPRESSURE_THRESHOLD + 1, 100), 100);
         assert_eq!(adaptive_vec_drain_batch(PENDING_BACKPRESSURE_THRESHOLD + 1, 10), DEFAULT_DRAIN_BATCH);
     }
+
+    #[test]
+    fn execute_coalesced_strict_batches_autogrows_on_mid_batch_map_full() {
+        use crate::protocol::{FieldDefinition, FieldSpec, TypeDefinition};
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(
+            dir.path(),
+            OpenOptions { durability: DurabilityMode::Strict, map_size: Some(512 * 1024), ..OpenOptions::default() },
+        )
+        .unwrap();
+        let mut fields = BTreeMap::new();
+        fields.insert("payload".into(), FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false });
+        let mut types = BTreeMap::new();
+        types.insert("Bulk".into(), TypeDefinition { fields, indexes: BTreeMap::new(), ..Default::default() });
+        db.set_schema(&Schema { dollar_schema: None, types, relations: BTreeMap::new() }).unwrap();
+
+        let make_incompressible = |mut x: u64, len: usize| -> String {
+            let mut s = String::with_capacity(len);
+            for _ in 0..len {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                s.push((0x21u8 + ((x as u8) % 94)) as char);
+            }
+            s
+        };
+        let b0 = vec![WireOp::Create {
+            type_name: "Bulk".into(),
+            external_id: Some("b0".into()),
+            fields: vec![("payload".into(), CanonicalValue::String(make_incompressible(0x1111_2222, 240 * 1024)))],
+        }];
+        let b1 = vec![WireOp::Create {
+            type_name: "Bulk".into(),
+            external_id: Some("b1".into()),
+            fields: vec![("payload".into(), CanonicalValue::String(make_incompressible(0x3333_4444, 320 * 1024)))],
+        }];
+
+        let initial_map = db.stats().unwrap().map_size_bytes;
+        let outcomes = {
+            let eng = db.enter_op().unwrap();
+            let op = crate::diagnostics::Op::write(eng.gate().mode());
+            db.execute_coalesced_strict_batches(&eng, vec![b0, b1], &op)
+        };
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes[0].is_ok(), "batch 0 failed: {:?}", outcomes[0]);
+        assert!(outcomes[1].is_ok(), "batch 1 must auto-grow and succeed (kills db.rs:1017): {:?}", outcomes[1]);
+        assert!(db.stats().unwrap().map_size_bytes > initial_map, "map must grow during coalesced strict batch");
+        assert!(db.get_row("b0").unwrap().is_some());
+        assert!(db.get_row("b1").unwrap().is_some());
+        db.close().unwrap();
+    }
 }
