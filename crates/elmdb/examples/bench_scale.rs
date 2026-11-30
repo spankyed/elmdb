@@ -473,6 +473,96 @@ fn bench_vector(cfg: ScaleConfig) {
     db.rebuild(Some("emb")).unwrap();
 
     eval_selectivities("post_churn", &live_after);
+
+    // Also benchmark SQ4 quantization head-to-head (50% smaller HNSW vector payload + exact F32 rerank!).
+    let tmp_sq4 = tempfile::tempdir().unwrap();
+    let mut sq4_schema = schema.clone();
+    if let Some(ty) = sq4_schema.types.get_mut("VecDoc") {
+        ty.indexes.insert(
+            "emb".into(),
+            RawIndex {
+                kind: RawIndexKind::Vector {
+                    fields: vec!["text".into()],
+                    dims: cfg.vec_dims as u32,
+                    quantization: "sq4".into(),
+                },
+            },
+        );
+    }
+    let db4 = Database::open(
+        tmp_sq4.path(),
+        OpenOptions {
+            durability: DurabilityMode::Unsafe,
+            build_policy: BuildPolicy::EagerInSchemaChange,
+            map_size: Some(256 * 1024 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db4.set_raw_schema(&sq4_schema).unwrap();
+    let t_load4 = Instant::now();
+    for chunk_start in (0..cfg.vec_rows).step_by(500) {
+        let chunk_end = (chunk_start + 500).min(cfg.vec_rows);
+        let mut ops = Vec::with_capacity(chunk_end - chunk_start);
+        for (eid, sel, _) in &vecs[chunk_start..chunk_end] {
+            ops.push(WireOp::Create {
+                type_name: "VecDoc".into(),
+                external_id: Some(eid.clone()),
+                fields: vec![("sel".into(), CanonicalValue::Int(*sel))],
+            });
+        }
+        db4.execute_batch(&ops).unwrap();
+        for (eid, _, v) in &vecs[chunk_start..chunk_end] {
+            db4.set_embeddings("emb", eid, std::slice::from_ref(v)).unwrap();
+        }
+    }
+    while db4.drive_background_work(4_096).unwrap() {}
+    println!(
+        "SQ4 loaded & indexed {} x {}d vectors in {:.1} ms | data.mdb = {:.2} MiB | RSS = {:.1} MiB",
+        cfg.vec_rows,
+        cfg.vec_dims,
+        t_load4.elapsed().as_secs_f64() * 1000.0,
+        data_mdb_mib(tmp_sq4.path()),
+        current_rss_mib()
+    );
+    let cschema4 = db4.schema().unwrap();
+    let td4 = cschema4.type_by_name("VecDoc").unwrap();
+    let tid4 = td4.id;
+    let f_sel4 = td4.field_by_name("sel").unwrap().id;
+    let idx_emb4 = cschema4.indexes.iter().find(|i| i.name == "emb").unwrap().id;
+    for (label, max_sel) in [("sel_10pct", 19i64), ("sel_50pct", 99)] {
+        let mut scored: Vec<(f32, &str)> = vecs
+            .iter()
+            .filter(|(_, s, _)| *s <= max_sel)
+            .map(|(eid, _, v)| (dot_f32(&query_vec, v), eid.as_str()))
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let truth: HashSet<String> = scored.into_iter().take(10).map(|(_, id)| id.to_owned()).collect();
+        let plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Score {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid4, include_trashed: false })),
+                    expr: FilterExpr::Range {
+                        field: f_sel4,
+                        low: None,
+                        high: Some((CanonicalValue::Int(max_sel), true)),
+                    },
+                }),
+                spec: ScoreSpec::VectorNear { index_id: idx_emb4, vector: query_vec.clone(), top_k: 10 },
+            }),
+            terminal: TerminalSpec::Hits { fields: Some(FieldMask::empty()), highlights: false },
+        });
+        let mut got_ids: Vec<String> = Vec::new();
+        let st = measure_latency(cfg.iters.min(12), || {
+            let out = db4.execute_query(&plan, ExecBudgets::default()).unwrap();
+            if let QueryResult::Hits(hits) = out.result {
+                got_ids = hits.into_iter().filter_map(|h| h.row.map(|r| r.id)).collect();
+            }
+        });
+        let hits_in_truth = got_ids.iter().filter(|id| truth.contains(*id)).count();
+        let recall = if truth.is_empty() { 1.0 } else { hits_in_truth as f64 / truth.len() as f64 };
+        print_row(&format!("vec_sq4_fresh_{label}"), &st, &format!("recall@10={:.1}%", recall * 100.0));
+    }
 }
 
 fn bench_text_and_fuzzy(cfg: ScaleConfig) {

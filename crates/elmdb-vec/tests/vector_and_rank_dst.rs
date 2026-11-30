@@ -768,3 +768,170 @@ fn batch3_multichunk_hnsw_beam_dedup_prevents_entity_starvation() {
     let (ro_after, _) = engine.begin_read_pinned().unwrap();
     assert_eq!(elmdb_engine::read_maint_seq(&ro_after, &engine.dbs()).unwrap(), maint_before);
 }
+
+#[test]
+fn phase3_sq4_vs_sq8_size_and_acorn_filtered_recall_pre_and_post_50pct_churn() {
+    // Clustered embeddings across 16 clusters (dims = 32, N = 2,400) so:
+    // - SQ4 sub-DB bytes are significantly smaller than SQ8
+    // - Exact-scan crossover triggers at low selectivity (0.5%, 5%, 10%, 50%)
+    // - ACORN 2-hop HNSW filtered beam triggers when `|allowed| > EXACT_SCAN_THRESHOLD (2048)`
+    // - 50% churn (1,200 tombstones without compaction) keeps recall@10 >= 92%!
+    let dims = 32usize;
+    let n = 2_400usize;
+    let n_clusters = 15usize; // odd/coprime to 2 so 50% churn removes half of every cluster rather than whole clusters!
+
+    let mut rng = 0x5EED_C0DE_1234_5678u64;
+    let mut next_f32 = || -> f32 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((rng >> 40) as f32) / ((1u32 << 24) as f32);
+        u * 2.0 - 1.0
+    };
+    let centroids: Vec<Vec<f32>> = (0..n_clusters).map(|_| (0..dims).map(|_| next_f32()).collect()).collect();
+    let vectors: Vec<Vec<f32>> = (0..n)
+        .map(|i| {
+            let c = &centroids[i % n_clusters];
+            c.iter().map(|&v| v + 0.12 * next_f32()).collect()
+        })
+        .collect();
+    let queries: Vec<Vec<f32>> = (0..12)
+        .map(|qi| {
+            let c = &centroids[qi % n_clusters];
+            c.iter().map(|&v| v + 0.15 * next_f32()).collect()
+        })
+        .collect();
+
+    let mut subdb_bytes = [0u64; 2];
+    for (qi_mode, quant) in ["sq8", "sq4"].into_iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LmdbStore::open(
+            dir.path(),
+            LmdbConfig { map_size: 64 * 1024 * 1024, no_sync: true, ..LmdbConfig::default() },
+        )
+        .unwrap();
+        let reg = Arc::new(
+            ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange).with_external(Arc::new(VectorProjection)),
+        );
+        let (engine, _) = Engine::open_with_projections(
+            store,
+            OsVfs::new(),
+            SystemClock::new(),
+            dir.path(),
+            DurabilityMode::Unsafe,
+            Arc::clone(&reg) as Arc<dyn elmdb_engine::ProjectionSink<_, _>>,
+        )
+        .unwrap();
+        engine.set_schema(&vec_and_rank_schema(quant, dims as u32)).unwrap();
+        let idx_id = engine.schema().indexes.iter().find(|i| i.name == "emb").unwrap().id;
+
+        let ops: Vec<WireOp> = (0..n)
+            .map(|i| WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some(format!("d{i}")),
+                fields: vec![("title".into(), CanonicalValue::String(format!("doc {i}")))],
+            })
+            .collect();
+        let out = engine.execute_batch(&ops).unwrap();
+        assert_eq!(out.created_ids.len(), n);
+        let keys: Vec<EntityKey> = {
+            let (ro, _) = engine.begin_read_pinned().unwrap();
+            (0..n)
+                .map(|i| elmdb_engine::lookup_ext_id_in_txn(&ro, &engine.dbs(), &format!("d{i}")).unwrap().unwrap())
+                .collect()
+        };
+
+        for (i, &ek) in keys.iter().enumerate() {
+            set_entity_embeddings(&engine, idx_id, ek, std::slice::from_ref(&vectors[i])).unwrap();
+        }
+        elmdb_vec::flush(&engine, idx_id).unwrap();
+
+        assert!(reg.check(&engine, Some(idx_id)).unwrap().is_ok(), "{quant} check() must be clean after build");
+        let pstats = reg.stats(&engine).unwrap();
+        let vec_pstat = pstats.iter().find(|s| s.index_id == idx_id).unwrap();
+        subdb_bytes[qi_mode] = vec_pstat.value_bytes;
+
+        let measure_recall = |allowed_opt: Option<&FxHashSet<EntityKey>>, live_mask: &[bool]| -> f64 {
+            let (ro, schema) = engine.begin_read_pinned().unwrap();
+            let def = schema.index_by_id(idx_id).unwrap();
+            let db = engine.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+            let mut hit_sum = 0usize;
+            let k = 10usize;
+            for q in &queries {
+                let mut exact: Vec<(EntityKey, f32)> = keys
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, ek)| live_mask[i] && allowed_opt.is_none_or(|s| s.contains(ek)))
+                    .map(|(i, &ek)| (ek, elmdb_vec::cosine_similarity_f32(q, &vectors[i])))
+                    .collect();
+                exact.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let truth: FxHashSet<EntityKey> = exact.iter().take(k).map(|(ek, _)| *ek).collect();
+
+                let ann = search_near(
+                    &ro,
+                    &engine.dbs(),
+                    def,
+                    db,
+                    q,
+                    SearchNearOpts { top_k: k, candidates: allowed_opt, best_chunk_per_entity: true },
+                )
+                .unwrap();
+                let found = ann.iter().filter(|h| truth.contains(&h.key)).count();
+                hit_sum += found;
+            }
+            (hit_sum as f64) / ((queries.len() * k) as f64)
+        };
+
+        let all_live = vec![true; n];
+        // Unfiltered + 0.5%, 5%, 10%, 50%, 90% (90% has |allowed| = 2,160 > 2048 -> exercises ACORN 2-hop!)
+        let r_unfiltered = measure_recall(None, &all_live);
+        assert!(r_unfiltered >= 0.92, "{quant} unfiltered recall@10 {r_unfiltered:.3} < 0.92");
+
+        for (label, stride, keep_mod) in
+            [("0.5%", 200usize, 1usize), ("5%", 20, 1), ("10%", 10, 1), ("50%", 2, 1), ("90%_acorn", 10, 9)]
+        {
+            let allowed: FxHashSet<EntityKey> =
+                keys.iter().enumerate().filter(|&(i, _)| (i % stride) < keep_mod).map(|(_, &ek)| ek).collect();
+            let r = measure_recall(Some(&allowed), &all_live);
+            assert!(r >= 0.92, "{quant} pre-churn selectivity {label} recall@10 {r:.3} < 0.92");
+        }
+
+        // Apply 50% churn (destroy odd entities WITHOUT compacting!) and verify ACORN + tombstone bridging!
+        let destroy_ops: Vec<WireOp> = (0..n)
+            .filter(|i| i % 2 == 1)
+            .map(|i| WireOp::Destroy { target: EntityTarget::ExternalId(format!("d{i}")) })
+            .collect();
+        engine.execute_batch(&destroy_ops).unwrap();
+        let half_live: Vec<bool> = (0..n).map(|i| i % 2 == 0).collect();
+
+        let (ro_h, schema_h) = engine.begin_read_pinned().unwrap();
+        let def_h = schema_h.index_by_id(idx_id).unwrap();
+        let db_h = engine.gate().open_subdb_ro(&ro_h, &def_h.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let health = elmdb_vec::vector_health_in_txn(&ro_h, db_h, def_h).unwrap();
+        assert_eq!(health.live_nodes, (n / 2) as u64);
+        assert_eq!(health.dead_nodes, (n / 2) as u64);
+        assert!((health.tombstone_ratio - 0.5).abs() < 1e-6);
+        assert!(health.needs_compaction);
+        drop(ro_h);
+
+        let r_post_unfiltered = measure_recall(None, &half_live);
+        assert!(r_post_unfiltered >= 0.92, "{quant} post-50%-churn unfiltered recall@10 {r_post_unfiltered:.3} < 0.92");
+
+        // Also test filtered recall with 50% tombstones!
+        let allowed_post: FxHashSet<EntityKey> =
+            keys.iter().enumerate().filter(|&(i, _)| i % 4 == 0).map(|(_, &ek)| ek).collect();
+        let r_post_filt = measure_recall(Some(&allowed_post), &half_live);
+        assert!(r_post_filt >= 0.92, "{quant} post-50%-churn filtered recall@10 {r_post_filt:.3} < 0.92");
+
+        assert!(reg.check(&engine, Some(idx_id)).unwrap().is_ok(), "{quant} check() clean after 50% churn");
+        let after_compact = compact_now(&engine, idx_id).unwrap();
+        assert_eq!(after_compact.live_nodes, (n / 2) as u64);
+        assert_eq!(after_compact.dead_nodes, 0);
+        assert!(reg.check(&engine, Some(idx_id)).unwrap().is_ok(), "{quant} check() clean after compact");
+    }
+
+    assert!(
+        subdb_bytes[1] < subdb_bytes[0],
+        "SQ4 sub-DB value bytes ({}) must be strictly smaller than SQ8 ({})",
+        subdb_bytes[1],
+        subdb_bytes[0]
+    );
+}

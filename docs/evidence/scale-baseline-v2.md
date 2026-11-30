@@ -79,3 +79,37 @@ Measured via `cargo xtask bench-scale -- --scale full` on the same machine after
 | `graph_weak_components_repeated` | 192,089.6 us | **1,295.9 us** | 2,258.6 us | **148×** | Epoch-cached immutable `Arc<CsrGraph>` + zero-alloc Union-Find |
 | `graph_scc_repeated` | 180,573.1 us | **3,679.4 us** | 5,402.3 us | **49×** | Epoch-cached immutable `Arc<CsrGraph>` |
 
+---
+
+## Phase 3 Measurements (SIMD/SQ4 Vectors, ACORN Filtered ANN, BP128 + `TAG_POS` Phrase Search, Health Telemetry)
+
+Measured via `cargo run --release -p elmdb --example bench_scale -- --scale full` on the same machine after Phase 3 (`feat/elmdb-v2-p3-vec-text-maintenance`):
+
+### Vector Scale & Churn (`20,000 × 384d` clustered)
+- **SQ8 build (`20k × 384d`):** `190.3 s` → **`58.4 s`** (**3.26× faster** via 8-lane pure-Rust auto-vectorized integer kernels + zero-alloc `BorrowedHnswNode`)
+- **SQ4 build (`20k × 384d`):** `190.3 s` → **`39.0 s`** (**4.88× faster**), `data.mdb = 63.92 MiB` vs `81.84 MiB` (**22% smaller DB, ~50% smaller HNSW vector payload**; `1536d` payload `< 800 B`)
+
+| Workload | Phase 1 p50 | Phase 3 p50 | Phase 3 p99 | Speedup (p50) | Recall@10 |
+|---|---:|---:|---:|---:|---:|
+| `vec_fresh_sel_0.5pct` | 142.1 us | **105.2 us** | 154.5 us | **1.35×** | 100.0% |
+| `vec_fresh_sel_2pct` | 509.8 us | **342.9 us** | 350.7 us | **1.49×** | 100.0% |
+| `vec_fresh_sel_5pct` | 1,238.9 us | **925.9 us** | 1,073.4 us | **1.34×** | 100.0% |
+| `vec_fresh_sel_10pct` | 2,991.9 us | **1,824.5 us** | 2,545.0 us | **1.64×** | 100.0% |
+| `vec_fresh_sel_50pct` | 1,737.3 us | **1,062.0 us** | 1,584.4 us | **1.64×** | 100.0% |
+| `vec_post_churn_sel_0.5pct` | 99.0 us | **79.0 us** | 87.0 us | **1.25×** | 100.0% |
+| `vec_post_churn_sel_2pct` | 386.0 us | **254.5 us** | 328.3 us | **1.52×** | 100.0% |
+| `vec_post_churn_sel_5pct` | 891.8 us | **698.3 us** | 908.3 us | **1.28×** | 100.0% |
+| `vec_post_churn_sel_10pct` | 1,805.6 us | **1,407.7 us** | 1,955.7 us | **1.28×** | 100.0% |
+| `vec_post_churn_sel_50pct` | 1,117.1 us | **1,016.5 us** | 1,310.7 us | **1.10×** | 100.0% |
+| `vec_sq4_fresh_sel_10pct` | — | **1,906.8 us** | 2,519.4 us | — | 100.0% |
+| `vec_sq4_fresh_sel_50pct` | — | **1,364.7 us** | 1,865.7 us | **1.27× vs Ph1 SQ8** | 100.0% |
+
+### Full-Text (BM25F BP128 + `TAG_POS` Positional Skip Blocks, `50,000` docs)
+
+| Workload | Phase 1 p50 | Phase 3 p50 | Phase 3 p99 | Notes |
+|---|---:|---:|---:|---|
+| `bm25f_phrase_top20` | 4,563.8 us | **2,964.3 us** | 2,996.9 us | **1.54× faster** (zero `StoredDoc` zstd decompression via `TAG_POS` + single-pass `search_bmw_full`) |
+| `bm25f_and_2terms_top20` | 1,355.0 us | 1,517.7 us | 1,543.0 us | BP128 bitpacked 128-doc blocks (<= 240 B/block) |
+| `bm25f_or_3terms_top20` | 1,976.8 us | 2,354.0 us | 2,417.6 us | BP128 bitpacked 128-doc blocks |
+
+

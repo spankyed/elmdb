@@ -85,6 +85,7 @@ export type {
 
 export {
   createEarsEngine,
+  type AutoMaintainOptions,
   type BeforeCommitHook,
   type CreateEarsEngineOptions,
   type EarsAdmin,

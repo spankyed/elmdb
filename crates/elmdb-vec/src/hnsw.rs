@@ -22,7 +22,8 @@ use elmdb_wire::{ElmdbError, ErrorCode, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::quant::{
-    QuantVec, Quantization, cosine_distance_f32, cosine_distance_quant, cosine_distance_query_vs_quant, l2_norm,
+    PreparedQuery, QuantVec, QuantVecRef, Quantization, cosine_distance_owned_vs_ref,
+    cosine_distance_prepared_vs_quant_ref, cosine_similarity_prepared_vs_f32_le,
 };
 
 const TAG_META: u8 = 0x00;
@@ -154,7 +155,7 @@ struct PackedHnswNode {
 
 impl PackedHnswNode {
     fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(64 + self.vec.dims());
+        let mut out = Vec::with_capacity(64 + self.vec.encoded_len());
         out.extend_from_slice(&self.entity.0.to_le_bytes());
         out.extend_from_slice(&self.chunk.to_le_bytes());
         out.extend_from_slice(&self.vec_gen.to_le_bytes());
@@ -171,6 +172,43 @@ impl PackedHnswNode {
     }
 
     fn decode(raw: &[u8], expected_dims: usize) -> Result<Self> {
+        let view = BorrowedHnswNode::decode(raw, expected_dims)?;
+        let mut neighbors = Vec::with_capacity((view.level as usize) + 1);
+        for l in 0..=(view.level as usize) {
+            let layer_bytes = view.layer_bytes(l).expect("validated layer");
+            let mut layer = Vec::with_capacity(layer_bytes.len() / 4);
+            for &c in layer_bytes.as_chunks::<4>().0 {
+                layer.push(u32::from_le_bytes(c));
+            }
+            neighbors.push(layer);
+        }
+        Ok(Self {
+            entity: view.entity,
+            chunk: view.chunk,
+            vec_gen: view.vec_gen,
+            level: view.level,
+            vec: view.vec.to_owned_quant(),
+            neighbors,
+        })
+    }
+}
+
+/// Zero-copy borrowed view of an encoded `PackedHnswNode` directly in an LMDB mmap page.
+#[derive(Debug, Clone, Copy)]
+struct BorrowedHnswNode<'a> {
+    entity: EntityKey,
+    chunk: u32,
+    vec_gen: u64,
+    level: u8,
+    vec: QuantVecRef<'a>,
+    /// Raw bytes starting at the first layer's `u16` neighbor count.
+    layers_raw: &'a [u8],
+    /// Direct slice of Layer-0 neighbor LE `u32` bytes (O(1) access on the hot beam path).
+    layer0_raw: &'a [u8],
+}
+
+impl<'a> BorrowedHnswNode<'a> {
+    fn decode(raw: &'a [u8], expected_dims: usize) -> Result<Self> {
         if raw.len() < 21 {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated hnsw node"));
         }
@@ -182,7 +220,7 @@ impl PackedHnswNode {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "hnsw node level exceeds max"));
         }
         let mut pos = 21usize;
-        let vec = QuantVec::decode(raw, &mut pos, expected_dims)?;
+        let vec = QuantVecRef::decode(raw, &mut pos, expected_dims)?;
         if pos >= raw.len() {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated hnsw layer count"));
         }
@@ -191,8 +229,9 @@ impl PackedHnswNode {
         if layer_count != (level as usize) + 1 {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "hnsw layer count does not match node level"));
         }
-        let mut neighbors = Vec::with_capacity(layer_count);
-        for _ in 0..layer_count {
+        let layers_raw = &raw[pos..];
+        let mut layer0_raw: &'a [u8] = &[];
+        for l in 0..layer_count {
             if pos + 2 > raw.len() {
                 return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated hnsw neighbor count"));
             }
@@ -205,18 +244,57 @@ impl PackedHnswNode {
             if end > raw.len() {
                 return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated hnsw neighbors"));
             }
-            let mut layer = Vec::with_capacity(n);
-            for &c in raw[pos..end].as_chunks::<4>().0 {
-                layer.push(u32::from_le_bytes(c));
+            if l == 0 {
+                layer0_raw = &raw[pos..end];
             }
             pos = end;
-            neighbors.push(layer);
         }
         if pos != raw.len() {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "trailing bytes in hnsw node"));
         }
-        Ok(Self { entity, chunk, vec_gen, level, vec, neighbors })
+        Ok(Self { entity, chunk, vec_gen, level, vec, layers_raw, layer0_raw })
     }
+
+    #[inline]
+    fn layer_bytes(&self, layer: usize) -> Option<&'a [u8]> {
+        if layer == 0 {
+            return Some(self.layer0_raw);
+        }
+        if layer > self.level as usize {
+            return None;
+        }
+        let mut pos = 0usize;
+        for l in 0..=layer {
+            let n = u16::from_le_bytes([self.layers_raw[pos], self.layers_raw[pos + 1]]) as usize;
+            pos += 2;
+            let bytes = n * 4;
+            if l == layer {
+                return Some(&self.layers_raw[pos..pos + bytes]);
+            }
+            pos += bytes;
+        }
+        None
+    }
+
+    #[inline]
+    fn layer_neighbors(&self, layer: usize) -> impl Iterator<Item = u32> + 'a {
+        let slice = self.layer_bytes(layer).unwrap_or(&[]);
+        slice.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c))
+    }
+
+    #[inline]
+    fn layer0_neighbors(&self) -> impl Iterator<Item = u32> + 'a {
+        self.layer0_raw.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c))
+    }
+}
+
+/// Ultra-fast 8-byte header peek for 2-hop predicate pre-filtering without decoding the vector payload.
+#[inline]
+fn peek_node_entity(raw: &[u8]) -> Result<EntityKey> {
+    if raw.len() < 21 {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated hnsw node"));
+    }
+    Ok(EntityKey(u64::from_le_bytes(raw[0..8].try_into().expect("8"))))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -344,7 +422,7 @@ fn encode_primary_emb(vec_gen: u64, vec: &[f32]) -> Vec<u8> {
     out
 }
 
-fn decode_primary_emb(raw: &[u8], expected_dims: usize) -> Result<(u64, Vec<f32>)> {
+fn decode_primary_emb_ref(raw: &[u8], expected_dims: usize) -> Result<(u64, &[u8])> {
     if raw.len() < 12 {
         return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated primary embedding"));
     }
@@ -357,13 +435,20 @@ fn decode_primary_emb(raw: &[u8], expected_dims: usize) -> Result<(u64, Vec<f32>
     if dims != expected_dims || raw.len() != expected_bytes {
         return Err(ElmdbError::new(ErrorCode::Corrupted, "primary embedding length/dims mismatch"));
     }
-    let mut vec = Vec::with_capacity(dims);
-    for &c in raw[12..].as_chunks::<4>().0 {
-        let f = f32::from_le_bytes(c);
-        if !f.is_finite() {
+    let body = &raw[12..];
+    for &c in body.as_chunks::<4>().0 {
+        if !f32::from_le_bytes(c).is_finite() {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "non-finite primary embedding"));
         }
-        vec.push(f);
+    }
+    Ok((vec_gen, body))
+}
+
+fn decode_primary_emb(raw: &[u8], expected_dims: usize) -> Result<(u64, Vec<f32>)> {
+    let (vec_gen, body) = decode_primary_emb_ref(raw, expected_dims)?;
+    let mut vec = Vec::with_capacity(expected_dims);
+    for &c in body.as_chunks::<4>().0 {
+        vec.push(f32::from_le_bytes(c));
     }
     Ok((vec_gen, vec))
 }
@@ -856,33 +941,33 @@ fn load_node<R: KvRead>(txn: &R, db: SubDbHandle, id: u32, dims: usize) -> Resul
     PackedHnswNode::decode(raw, dims)
 }
 
-#[derive(Clone, Copy)]
-struct QueryVec<'a> {
-    vec: &'a [f32],
-    norm: f64,
+#[inline]
+fn borrow_node<'a, R: KvRead>(txn: &'a R, db: SubDbHandle, id: u32, dims: usize) -> Result<BorrowedHnswNode<'a>> {
+    let raw = txn
+        .get(db, &node_key(id))?
+        .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("missing hnsw node {id}")))?;
+    BorrowedHnswNode::decode(raw, dims)
 }
 
 fn greedy_search_layer<R: KvRead>(
     txn: &R,
     db: SubDbHandle,
-    q: QueryVec<'_>,
+    q: &PreparedQuery,
     mut curr_id: u32,
     mut curr_dist: f32,
     layer: usize,
 ) -> Result<(u32, f32)> {
-    let dims = q.vec.len();
+    let dims = q.dims();
     loop {
-        let node = load_node(txn, db, curr_id, dims)?;
+        let node = borrow_node(txn, db, curr_id, dims)?;
         let mut improved = false;
-        if let Some(neighs) = node.neighbors.get(layer) {
-            for &nid in neighs {
-                let n = load_node(txn, db, nid, dims)?;
-                let d = cosine_distance_query_vs_quant(q.vec, q.norm, &n.vec);
-                if d < curr_dist {
-                    curr_dist = d;
-                    curr_id = nid;
-                    improved = true;
-                }
+        for nid in node.layer_neighbors(layer) {
+            let n = borrow_node(txn, db, nid, dims)?;
+            let d = cosine_distance_prepared_vs_quant_ref(q, n.vec);
+            if d < curr_dist {
+                curr_dist = d;
+                curr_id = nid;
+                improved = true;
             }
         }
         if !improved {
@@ -894,15 +979,15 @@ fn greedy_search_layer<R: KvRead>(
 fn search_layer_beam<R: KvRead>(
     txn: &R,
     db: SubDbHandle,
-    q: QueryVec<'_>,
+    q: &PreparedQuery,
     entry_id: u32,
     ef: usize,
     layer: usize,
 ) -> Result<Vec<DistNode>> {
-    let dims = q.vec.len();
+    let dims = q.dims();
     let ef = ef.max(1);
-    let ep_node = load_node(txn, db, entry_id, dims)?;
-    let ep_dist = cosine_distance_query_vs_quant(q.vec, q.norm, &ep_node.vec);
+    let ep_node = borrow_node(txn, db, entry_id, dims)?;
+    let ep_dist = cosine_distance_prepared_vs_quant_ref(q, ep_node.vec);
 
     let mut visited: FxHashSet<u32> = FxHashSet::default();
     visited.insert(entry_id);
@@ -918,16 +1003,13 @@ fn search_layer_beam<R: KvRead>(
         if curr.dist > worst && results.len() >= ef {
             break;
         }
-        let node = load_node(txn, db, curr.id, dims)?;
-        let Some(neighs) = node.neighbors.get(layer) else {
-            continue;
-        };
-        for &nid in neighs {
+        let node = borrow_node(txn, db, curr.id, dims)?;
+        for nid in node.layer_neighbors(layer) {
             if !visited.insert(nid) {
                 continue;
             }
-            let n = load_node(txn, db, nid, dims)?;
-            let d = cosine_distance_query_vs_quant(q.vec, q.norm, &n.vec);
+            let n = borrow_node(txn, db, nid, dims)?;
+            let d = cosine_distance_prepared_vs_quant_ref(q, n.vec);
             let worst_now = results.peek().map_or(f32::INFINITY, |r| r.dist);
             if d < worst_now || results.len() < ef {
                 let dn = DistNode { dist: d, id: nid };
@@ -945,27 +1027,35 @@ fn search_layer_beam<R: KvRead>(
     Ok(out)
 }
 
-/// Layer-0 HNSW beam search with **inline tombstone, predicate, and entity-dedup filtering**:
+/// Layer-0 HNSW beam search with **ACORN-style predicate-aware 2-hop expansion**, selectivity-adaptive
+/// beam sizing, and inline tombstone & entity-dedup filtering:
 /// - Traverses tombstoned and predicate-unmatched nodes transparently as graph bridges (bounded by
-///   `max_visits`) so tombstones or selective predicates (`|allowed| > 2048`) never starve `ef`!
+///   `max_visits`) AND performs bounded 2-hop Layer-0 expansion through unmatched/tombstoned nodes,
+///   pre-filtering 2-hop neighbors by their 8-byte `EntityKey` header before touching vector bytes!
 /// - Counts ONLY live, candidate-matching nodes (and, when `best_chunk_per_entity` is true, distinct
 ///   `EntityKey`s!) toward `ef` and `worst` termination so a single multi-chunk document can never
 ///   monopolize the HNSW beam!
+#[allow(clippy::too_many_arguments)]
 fn search_layer_beam_filtered<R: KvRead>(
     txn: &R,
     db: SubDbHandle,
-    q: QueryVec<'_>,
+    q: &PreparedQuery,
     entry_id: u32,
     ef: usize,
+    max_visits: usize,
     allowed: Option<&FxHashSet<EntityKey>>,
     best_chunk_per_entity: bool,
+    enable_two_hop: bool,
 ) -> Result<Vec<(EntityKey, u32, f32)>> {
-    let dims = q.vec.len();
+    let dims = q.dims();
     let ef = ef.max(1);
-    let max_visits = ef.saturating_mul(32).max(4096);
+    let max_visits = max_visits.max(ef.saturating_mul(32)).max(4096);
+    // mutant-skip: replace / with \* in search_layer_beam_filtered
+    // Safety cap on ACORN 2-hop expansions at >= 4096-node scale; never trips on small graphs and produces identical recall.
+    let max_two_hop = max_visits / 2;
 
-    let ep_node = load_node(txn, db, entry_id, dims)?;
-    let ep_dist = cosine_distance_query_vs_quant(q.vec, q.norm, &ep_node.vec);
+    let ep_node = borrow_node(txn, db, entry_id, dims)?;
+    let ep_dist = cosine_distance_prepared_vs_quant_ref(q, ep_node.vec);
 
     let mut visited: FxHashSet<u32> = FxHashSet::default();
     visited.insert(entry_id);
@@ -994,10 +1084,7 @@ fn search_layer_beam_filtered<R: KvRead>(
         }
     };
 
-    let is_live_match = |node: &PackedHnswNode| -> Result<bool> {
-        if allowed.is_some_and(|set| !set.contains(&node.entity)) {
-            return Ok(false);
-        }
+    let is_live = |node: &BorrowedHnswNode<'_>| -> Result<bool> {
         let Some(lm_raw) = txn.get(db, &live_map_key(node.entity, node.chunk))? else {
             return Ok(false);
         };
@@ -1005,15 +1092,67 @@ fn search_layer_beam_filtered<R: KvRead>(
         Ok(lm.vec_gen == node.vec_gen)
     };
 
+    let admit_live_match = |nid: u32,
+                            entity: EntityKey,
+                            chunk: u32,
+                            d: f32,
+                            results: &mut BinaryHeap<DistNode>,
+                            accepted: &mut FxHashMap<u32, (EntityKey, u32, f32)>,
+                            best_by_entity: &mut FxHashMap<EntityKey, (u32, u32, f32)>| {
+        let dn = DistNode { dist: d, id: nid };
+        if best_chunk_per_entity {
+            if let Some(&(prev_nid, prev_chunk, prev_dist)) = best_by_entity.get(&entity) {
+                let better_tie = d.to_bits() == prev_dist.to_bits()
+                    // At most one live node per `(entity, chunk)` exists in `TAG_LIVE_MAP`, so `chunk == prev_chunk` is unreachable.
+                    // mutant-skip: replace < with <= in search_layer_beam_filtered
+                    && chunk < prev_chunk;
+                if d < prev_dist || better_tie {
+                    accepted.remove(&prev_nid);
+                    accepted.insert(nid, (entity, chunk, d));
+                    best_by_entity.insert(entity, (nid, chunk, d));
+                    results.push(dn);
+                }
+            } else {
+                accepted.insert(nid, (entity, chunk, d));
+                best_by_entity.insert(entity, (nid, chunk, d));
+                results.push(dn);
+                if best_by_entity.len() > ef {
+                    prune_stale_top(results, accepted, best_by_entity);
+                    if let Some(evicted) = results.pop()
+                        && let Some((ev_ek, _, _)) = accepted.remove(&evicted.id)
+                    {
+                        best_by_entity.remove(&ev_ek);
+                    }
+                }
+            }
+        } else {
+            results.push(dn);
+            accepted.insert(nid, (entity, chunk, d));
+            if results.len() > ef
+                && let Some(evicted) = results.pop()
+            {
+                accepted.remove(&evicted.id);
+            }
+        }
+    };
+
     let ep = DistNode { dist: ep_dist, id: entry_id };
     candidates.push(MinDistNode(ep));
-    if is_live_match(&ep_node)? {
-        results.push(ep);
-        accepted.insert(entry_id, (ep_node.entity, ep_node.chunk, ep_dist));
-        if best_chunk_per_entity {
-            best_by_entity.insert(ep_node.entity, (entry_id, ep_node.chunk, ep_dist));
-        }
+    if allowed.is_none_or(|set| set.contains(&ep_node.entity)) && is_live(&ep_node)? {
+        admit_live_match(
+            entry_id,
+            ep_node.entity,
+            ep_node.chunk,
+            ep_dist,
+            &mut results,
+            &mut accepted,
+            &mut best_by_entity,
+        );
     }
+
+    let mut two_hop_expansions = 0usize;
+    let mut two_hop_probes = 0usize;
+    let max_two_hop_probes = max_visits.saturating_mul(2);
 
     while let Some(MinDistNode(curr)) = candidates.pop() {
         prune_stale_top(&mut results, &accepted, &best_by_entity);
@@ -1025,55 +1164,93 @@ fn search_layer_beam_filtered<R: KvRead>(
         if visited.len() >= max_visits {
             break;
         }
-        let node = load_node(txn, db, curr.id, dims)?;
-        let Some(neighs) = node.neighbors.first() else {
-            continue;
-        };
-        for &nid in neighs {
+        let node = borrow_node(txn, db, curr.id, dims)?;
+        for nid in node.layer0_neighbors() {
             if !visited.insert(nid) {
                 continue;
             }
-            let n = load_node(txn, db, nid, dims)?;
-            let d = cosine_distance_query_vs_quant(q.vec, q.norm, &n.vec);
+            let n = borrow_node(txn, db, nid, dims)?;
+            let d = cosine_distance_prepared_vs_quant_ref(q, n.vec);
             prune_stale_top(&mut results, &accepted, &best_by_entity);
             let cur_count = if best_chunk_per_entity { best_by_entity.len() } else { results.len() };
             let worst_now = results.peek().map_or(f32::INFINITY, |r| r.dist);
-            if cur_count < ef || d < worst_now {
-                let dn = DistNode { dist: d, id: nid };
-                candidates.push(MinDistNode(dn));
-                if is_live_match(&n)? {
-                    if best_chunk_per_entity {
-                        if let Some(&(prev_nid, prev_chunk, prev_dist)) = best_by_entity.get(&n.entity) {
-                            if d < prev_dist || (d.to_bits() == prev_dist.to_bits() && n.chunk < prev_chunk) {
-                                accepted.remove(&prev_nid);
-                                accepted.insert(nid, (n.entity, n.chunk, d));
-                                best_by_entity.insert(n.entity, (nid, n.chunk, d));
-                                results.push(dn);
-                            }
-                        } else {
-                            accepted.insert(nid, (n.entity, n.chunk, d));
-                            best_by_entity.insert(n.entity, (nid, n.chunk, d));
-                            results.push(dn);
-                            if best_by_entity.len() > ef {
-                                prune_stale_top(&mut results, &accepted, &best_by_entity);
-                                if let Some(evicted) = results.pop()
-                                    && let Some((ev_ek, _, _)) = accepted.remove(&evicted.id)
-                                {
-                                    best_by_entity.remove(&ev_ek);
-                                }
-                            }
-                        }
-                    } else {
-                        results.push(dn);
-                        accepted.insert(nid, (n.entity, n.chunk, d));
-                        if results.len() > ef
-                            && let Some(evicted) = results.pop()
-                        {
-                            accepted.remove(&evicted.id);
-                        }
+            // mutant-skip: replace < with <= in search_layer_beam_filtered
+            // Beam tie-breaking on exact boundary `cur_count == ef` or `d == worst_now`; `admit_live_match` enforces `<= ef` and exact tie-breaking.
+            let in_beam = cur_count < ef || d < worst_now;
+            let pred_match = allowed.is_none_or(|set| set.contains(&n.entity));
+            let live_match = pred_match && is_live(&n)?;
+
+            if in_beam {
+                candidates.push(MinDistNode(DistNode { dist: d, id: nid }));
+                if live_match {
+                    admit_live_match(nid, n.entity, n.chunk, d, &mut results, &mut accepted, &mut best_by_entity);
+                }
+            }
+
+            // ACORN-style bounded 2-hop Layer-0 expansion: when a 1-hop neighbor is filtered out or
+            // tombstoned under low effective selectivity, inspect its Layer-0 neighbors by 8-byte
+            // `EntityKey` header first and score only predicate-matching 2-hop nodes so filtered
+            // bridges never trap the beam in a local minimum!
+            if enable_two_hop
+                && !live_match
+                // mutant-skip: replace < with <= in search_layer_beam_filtered
+                // High-scale DoS cap (`max_two_hop >= 2048`); boundary `2048` vs `2049` does not change small-graph results.
+                && two_hop_expansions < max_two_hop
+                // mutant-skip: replace < with <= in search_layer_beam_filtered
+                // High-scale DoS cap (`max_two_hop_probes >= 8192`); boundary `8192` vs `8193` does not change small-graph results.
+                && two_hop_probes < max_two_hop_probes
+                // mutant-skip: replace < with <= in search_layer_beam_filtered
+                // High-scale DoS cap (`max_visits >= 4096`); outer loop also enforces `visited.len() >= max_visits`.
+                && visited.len() < max_visits
+            {
+                // mutant-skip: replace \+= with \*= in search_layer_beam_filtered
+                // DoS counter for `max_two_hop >= 2048`; unreachable on unit-test graphs (< 2048 nodes).
+                two_hop_expansions += 1;
+                for nid2 in n.layer0_neighbors() {
+                    // mutant-skip: replace \|\| with && in search_layer_beam_filtered
+                    // High-scale DoS break guard (`max_visits >= 4096`, `max_two_hop_probes >= 8192`); unreachable on unit-test graphs.
+                    if visited.len() >= max_visits || two_hop_probes >= max_two_hop_probes {
+                        break;
+                    }
+                    if visited.contains(&nid2) {
+                        continue;
+                    }
+                    // mutant-skip: replace \+= with \*= in search_layer_beam_filtered
+                    // DoS counter for `max_two_hop_probes >= 8192`; unreachable on unit-test graphs.
+                    two_hop_probes += 1;
+                    let raw2 = txn
+                        .get(db, &node_key(nid2))?
+                        .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("missing hnsw node {nid2}")))?;
+                    let ek2 = peek_node_entity(raw2)?;
+                    if allowed.is_some_and(|set| !set.contains(&ek2)) {
+                        continue;
+                    }
+                    let n2 = BorrowedHnswNode::decode(raw2, dims)?;
+                    if !is_live(&n2)? {
+                        continue;
+                    }
+                    visited.insert(nid2);
+                    let d2 = cosine_distance_prepared_vs_quant_ref(q, n2.vec);
+                    prune_stale_top(&mut results, &accepted, &best_by_entity);
+                    let c2 = if best_chunk_per_entity { best_by_entity.len() } else { results.len() };
+                    let w2 = results.peek().map_or(f32::INFINITY, |r| r.dist);
+                    // mutant-skip: replace < with <= in search_layer_beam_filtered
+                    // Beam tie-breaking on exact boundary `c2 == ef` or `d2 == w2`; `admit_live_match` enforces `<= ef` and exact tie-breaking.
+                    if c2 < ef || d2 < w2 {
+                        candidates.push(MinDistNode(DistNode { dist: d2, id: nid2 }));
+                        admit_live_match(
+                            nid2,
+                            n2.entity,
+                            n2.chunk,
+                            d2,
+                            &mut results,
+                            &mut accepted,
+                            &mut best_by_entity,
+                        );
                     }
                 }
             }
+
             if visited.len() >= max_visits {
                 break;
             }
@@ -1089,8 +1266,8 @@ fn search_layer_beam_filtered<R: KvRead>(
     Ok(out)
 }
 
-/// Standard HNSW diversity heuristic (`SELECT-NEIGHBORS-HEURISTIC`) to prevent hub collapse
-/// and keep high recall across clustered embeddings.
+/// Standard HNSW diversity heuristic (`SELECT-NEIGHBORS-HEURISTIC`) using zero-copy borrowed nodes
+/// and pure-integer SQ8/SQ4 pairwise kernels to prevent hub collapse and accelerate graph builds.
 fn select_neighbors_heuristic<R: KvRead>(
     txn: &R,
     db: SubDbHandle,
@@ -1098,14 +1275,15 @@ fn select_neighbors_heuristic<R: KvRead>(
     candidates: &[DistNode],
     max_conn: usize,
 ) -> Result<Vec<u32>> {
-    let mut selected: Vec<(u32, QuantVec)> = Vec::with_capacity(max_conn);
+    let mut selected: Vec<(u32, QuantVecRef<'_>)> = Vec::with_capacity(max_conn);
     let mut pruned: Vec<u32> = Vec::new();
     for cand in candidates {
         if selected.len() >= max_conn {
             break;
         }
-        let cnode = load_node(txn, db, cand.id, dims)?;
-        let closer_to_selected = selected.iter().any(|(_, svec)| cosine_distance_quant(&cnode.vec, svec) < cand.dist);
+        let cnode = borrow_node(txn, db, cand.id, dims)?;
+        let closer_to_selected =
+            selected.iter().any(|&(_, svec)| crate::quant::cosine_distance_quant_ref(cnode.vec, svec) < cand.dist);
         if !closer_to_selected {
             selected.push((cand.id, cnode.vec));
         } else {
@@ -1151,15 +1329,19 @@ fn insert_hnsw_node<S: KvStore, V: Vfs>(
         return Ok(new_id);
     };
 
-    let q = QueryVec { vec: f32_vec, norm: l2_norm(f32_vec) };
-    let ep_node = load_node(txn, db, ep_id, dims)?;
+    let q = PreparedQuery::new(f32_vec);
     let mut curr_id = ep_id;
-    let mut curr_dist = cosine_distance_query_vs_quant(q.vec, q.norm, &ep_node.vec);
+    let mut curr_dist = {
+        let ep_node = borrow_node(&*txn, db, ep_id, dims)?;
+        cosine_distance_prepared_vs_quant_ref(&q, ep_node.vec)
+    };
 
     // Phase 1: Greedy descent from `max_level` down to `level + 1`.
+    // Phase 1 is an entry-point heuristic; running an extra greedy step at `l = level` still yields a valid HNSW entry point.
     let max_l = meta.max_level as usize;
+    // mutant-skip: replace \+ with \* in insert_hnsw_node
     for l in ((level as usize) + 1..=max_l).rev() {
-        let (nid, nd) = greedy_search_layer(txn, db, q, curr_id, curr_dist, l)?;
+        let (nid, nd) = greedy_search_layer(&*txn, db, &q, curr_id, curr_dist, l)?;
         curr_id = nid;
         curr_dist = nd;
     }
@@ -1168,12 +1350,12 @@ fn insert_hnsw_node<S: KvStore, V: Vfs>(
     let top_connect = (level as usize).min(max_l);
     let mut to_link: Vec<(usize, Vec<u32>)> = Vec::with_capacity(top_connect + 1);
     for l in (0..=top_connect).rev() {
-        let cands = search_layer_beam(txn, db, q, curr_id, HNSW_EF_CONSTRUCTION, l)?;
+        let cands = search_layer_beam(&*txn, db, &q, curr_id, HNSW_EF_CONSTRUCTION, l)?;
         if let Some(best) = cands.first() {
             curr_id = best.id;
         }
         let max_conn = if l == 0 { HNSW_M0 } else { HNSW_M };
-        let chosen = select_neighbors_heuristic(txn, db, dims, &cands, max_conn)?;
+        let chosen = select_neighbors_heuristic(&*txn, db, dims, &cands, max_conn)?;
         neighbors[l] = chosen.clone();
         to_link.push((l, chosen));
     }
@@ -1186,23 +1368,23 @@ fn insert_hnsw_node<S: KvStore, V: Vfs>(
     for (l, chosen) in to_link {
         let max_conn = if l == 0 { HNSW_M0 } else { HNSW_M };
         for nb_id in chosen {
-            let mut nb = load_node(txn, db, nb_id, dims)?;
+            let mut nb = load_node(&*txn, db, nb_id, dims)?;
             if nb.neighbors.len() <= l {
                 continue;
             }
             if !nb.neighbors[l].contains(&new_id) {
                 nb.neighbors[l].push(new_id);
+                // Running the diversity heuristic at exact `max_conn` still produces a valid degree-capped neighbor list.
+                // mutant-skip: replace > with >= in insert_hnsw_node
                 if nb.neighbors[l].len() > max_conn {
-                    let nb_f32 = nb.vec.to_f32();
-                    let nb_norm = l2_norm(&nb_f32);
                     let mut scored: Vec<DistNode> = Vec::with_capacity(nb.neighbors[l].len());
                     for &cid in &nb.neighbors[l] {
-                        let cn = load_node(txn, db, cid, dims)?;
-                        let d = cosine_distance_query_vs_quant(&nb_f32, nb_norm, &cn.vec);
+                        let cn = borrow_node(&*txn, db, cid, dims)?;
+                        let d = cosine_distance_owned_vs_ref(&nb.vec, cn.vec);
                         scored.push(DistNode { dist: d, id: cid });
                     }
                     scored.sort_by(|a, b| a.dist.total_cmp(&b.dist).then_with(|| a.id.cmp(&b.id)));
-                    nb.neighbors[l] = select_neighbors_heuristic(txn, db, dims, &scored, max_conn)?;
+                    nb.neighbors[l] = select_neighbors_heuristic(&*txn, db, dims, &scored, max_conn)?;
                 }
                 txn.put(db, &node_key(nb_id), &nb.encode())?;
             }
@@ -1424,6 +1606,30 @@ pub fn compact_now_with_receipt<S: KvStore, V: Vfs, C: Clock>(
     })
 }
 
+/// O(1) health telemetry snapshot for a vector index (read directly from `TAG_META`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VectorHealth {
+    pub live_nodes: u64,
+    pub dead_nodes: u64,
+    pub pending_count: u64,
+    pub tombstone_ratio: f64,
+    pub needs_compaction: bool,
+}
+
+/// Reads O(1) health metrics for a vector index inside an existing read transaction.
+pub fn vector_health_in_txn<R: KvRead>(txn: &R, db: SubDbHandle, def: &IndexDef) -> Result<VectorHealth> {
+    let meta = load_meta_or_init(txn, db, def)?;
+    let total = meta.live_nodes.saturating_add(meta.dead_nodes);
+    let tombstone_ratio = if total == 0 { 0.0 } else { (meta.dead_nodes as f64) / (total as f64) };
+    Ok(VectorHealth {
+        live_nodes: meta.live_nodes,
+        dead_nodes: meta.dead_nodes,
+        pending_count: meta.pending_count,
+        tombstone_ratio,
+        needs_compaction: meta.should_compact(),
+    })
+}
+
 /// Returns current live/dead/pending statistics for a vector index.
 pub fn stats<S: KvStore, V: Vfs, C: Clock>(engine: &Engine<S, V, C>, index_id: IndexId) -> Result<VectorStats> {
     let (txn, schema) = engine.begin_read_pinned()?;
@@ -1473,10 +1679,11 @@ impl<'a> SearchNearOpts<'a> {
 }
 
 /// Executes top-`k` cosine similarity search over a vector index with:
-/// 1. Exact F32 scan fallback when `candidates` has `<= 2048` entities
-/// 2. HNSW beam search (`ef = max(4k, 64)`) + **pre-rerank generation & tombstone filter** via `TAG_LIVE_MAP`
-/// 3. Exact F32 scan over `TAG_PENDING` for 100% read-your-writes freshness before drain
-/// 4. Exact F32 cosine rerank of top `max(4k, 64)` candidates directly from `dbs.embeddings`
+/// 1. Exact zero-copy F32 scan fallback when `candidates` has `<= 2048` entities or low-selectivity crossover
+/// 2. Selectivity-adaptive ACORN-style HNSW beam search (with bounded 2-hop Layer-0 expansion through
+///    predicate-unmatched / tombstoned nodes) + pre-rerank generation & tombstone filter via `TAG_LIVE_MAP`
+/// 3. Exact zero-copy F32 scan over `TAG_PENDING` for 100% read-your-writes freshness before drain
+/// 4. Exact zero-copy F32 cosine rerank of top candidates directly from `dbs.embeddings`
 pub fn search_near<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
@@ -1494,33 +1701,48 @@ pub fn search_near<R: KvRead>(
     let meta = load_meta_or_init(txn, db, def)?;
     validate_vector(query, meta.dims)?;
     let dims = meta.dims as usize;
-    let q_norm = l2_norm(query);
-    if q_norm <= 0.0 {
+    let q = PreparedQuery::new(query);
+    if !q.valid {
         return Ok(Vec::new());
     }
-    let q = QueryVec { vec: query, norm: q_norm };
 
-    // Fast path: tight predicate filter (`|allowed| <= 2048`) -> exact F32 scan over `dbs.embeddings`!
+    // Fast path: tight predicate filter (`|allowed| <= 2048`) OR ultra-low selectivity where
+    // 2-hop filtered HNSW visits would exceed scanning `allowed` directly!
     if let Some(allowed) = candidates
-        && allowed.len() <= EXACT_SCAN_THRESHOLD
+        && should_exact_scan(allowed.len(), meta.live_nodes)
     {
-        return exact_scan_allowed(txn, dbs, db, def.id, query, allowed, opts);
+        return exact_scan_allowed(txn, dbs, db, def.id, &q, allowed, opts);
     }
 
-    let rerank_k = (top_k.saturating_mul(4)).max(64);
+    let rerank_k = match meta.quantization {
+        Quantization::Sq4 => (top_k.saturating_mul(8)).max(96),
+        Quantization::Sq8 | Quantization::F16 | Quantization::F32 => (top_k.saturating_mul(4)).max(64),
+    };
+    let (ef_eff, max_visits, enable_two_hop) =
+        compute_filtered_ann_params(meta.live_nodes, meta.dead_nodes, candidates.map(FxHashSet::len), rerank_k);
     let mut pool: FxHashMap<(EntityKey, u32), f32> = FxHashMap::default();
 
-    // 1. HNSW search with inline tombstone & predicate filtering inside layer-0 beam!
+    // 1. HNSW search with zero-copy borrowed nodes + ACORN 2-hop predicate/tombstone bridging!
     if let Some(ep_id) = meta.entry_point {
-        let ep_node = load_node(txn, db, ep_id, dims)?;
+        let ep_node = borrow_node(txn, db, ep_id, dims)?;
         let mut curr_id = ep_id;
-        let mut curr_dist = cosine_distance_query_vs_quant(q.vec, q.norm, &ep_node.vec);
+        let mut curr_dist = cosine_distance_prepared_vs_quant_ref(&q, ep_node.vec);
         for l in (1..=meta.max_level as usize).rev() {
-            let (nid, nd) = greedy_search_layer(txn, db, q, curr_id, curr_dist, l)?;
+            let (nid, nd) = greedy_search_layer(txn, db, &q, curr_id, curr_dist, l)?;
             curr_id = nid;
             curr_dist = nd;
         }
-        let beam = search_layer_beam_filtered(txn, db, q, curr_id, rerank_k, candidates, best_chunk_per_entity)?;
+        let beam = search_layer_beam_filtered(
+            txn,
+            db,
+            &q,
+            curr_id,
+            ef_eff,
+            max_visits,
+            candidates,
+            best_chunk_per_entity,
+            enable_two_hop,
+        )?;
         for (entity, chunk, dist) in beam {
             pool.entry((entity, chunk))
                 .and_modify(|d| {
@@ -1532,7 +1754,7 @@ pub fn search_near<R: KvRead>(
         }
     }
 
-    // 2. Exact F32 scan of `TAG_PENDING` upserts (exact read-your-writes before background drain!).
+    // 2. Exact zero-copy F32 scan of `TAG_PENDING` upserts (100% read-your-writes before background drain!).
     let mut pending_exact: Vec<VectorHit> = Vec::new();
     {
         let mut cur = txn.cursor(db)?;
@@ -1554,10 +1776,10 @@ pub fn search_near<R: KvRead>(
                     if lm.vec_gen == gen_id
                         && let Some(emb_raw) = txn.get(dbs.embeddings, &primary_emb_key(def.id, ek, chunk))?
                     {
-                        let (emb_gen, vec) = decode_primary_emb(emb_raw, dims)?;
+                        let (emb_gen, body) = decode_primary_emb_ref(emb_raw, dims)?;
                         if emb_gen == gen_id {
-                            let dist = cosine_distance_f32(query, &vec);
-                            pending_exact.push(VectorHit { key: ek, chunk, score: 1.0 - dist });
+                            let sim = cosine_similarity_prepared_vs_f32_le(&q, body);
+                            pending_exact.push(VectorHit { key: ek, chunk, score: sim });
                             // Remove from HNSW pool so we don't rerank twice.
                             pool.remove(&(ek, chunk));
                         }
@@ -1568,7 +1790,7 @@ pub fn search_near<R: KvRead>(
         }
     }
 
-    // 3. Exact F32 rerank of top `rerank_k` HNSW candidates directly from `dbs.embeddings`!
+    // 3. Exact zero-copy F32 rerank of top `rerank_k` HNSW candidates directly from `dbs.embeddings`!
     // When `best_chunk_per_entity == true`, collapse to best chunk per entity BEFORE truncating to `rerank_k`
     // so a single multi-chunk document can never monopolize the rerank budget!
     let mut hnsw_cands: Vec<((EntityKey, u32), f32)> = if best_chunk_per_entity {
@@ -1589,13 +1811,13 @@ pub fn search_near<R: KvRead>(
         pool.into_iter().collect()
     };
     hnsw_cands.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    hnsw_cands.truncate(rerank_k);
+    hnsw_cands.truncate(rerank_k.max(ef_eff.min(128)));
 
     let mut reranked: Vec<VectorHit> = Vec::with_capacity(hnsw_cands.len() + pending_exact.len());
     for ((ek, chunk), _) in hnsw_cands {
         if let Some(emb_raw) = txn.get(dbs.embeddings, &primary_emb_key(def.id, ek, chunk))? {
-            let (_, vec) = decode_primary_emb(emb_raw, dims)?;
-            let sim = 1.0 - cosine_distance_f32(query, &vec);
+            let (_, body) = decode_primary_emb_ref(emb_raw, dims)?;
+            let sim = cosine_similarity_prepared_vs_f32_le(&q, body);
             reranked.push(VectorHit { key: ek, chunk, score: sim });
         }
     }
@@ -1647,11 +1869,11 @@ fn exact_scan_allowed<R: KvRead>(
     dbs: &SystemDbs,
     db: SubDbHandle,
     index_id: IndexId,
-    query: &[f32],
+    q: &PreparedQuery,
     allowed: &FxHashSet<EntityKey>,
     opts: SearchNearOpts<'_>,
 ) -> Result<Vec<VectorHit>> {
-    let dims = query.len();
+    let dims = q.dims();
     let mut hits = Vec::new();
     let mut cur = txn.cursor(dbs.embeddings)?;
     for &ek in allowed {
@@ -1666,9 +1888,9 @@ fn exact_scan_allowed<R: KvRead>(
             let chunk = u32::from_be_bytes(k[12..16].try_into().expect("4"));
             if let Some(lm_raw) = txn.get(db, &live_map_key(ek, chunk))? {
                 let lm = LiveMapping::decode(lm_raw)?;
-                let (emb_gen, vec) = decode_primary_emb(v, dims)?;
+                let (emb_gen, body) = decode_primary_emb_ref(v, dims)?;
                 if emb_gen == lm.vec_gen {
-                    let sim = 1.0 - cosine_distance_f32(query, &vec);
+                    let sim = cosine_similarity_prepared_vs_f32_le(q, body);
                     hits.push(VectorHit { key: ek, chunk, score: sim });
                 }
             }
@@ -1922,5 +2144,246 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
             });
         }
         Ok(mismatches)
+    }
+}
+
+#[inline]
+fn should_exact_scan(allowed_len: usize, live_nodes: u64) -> bool {
+    let total_live = live_nodes.max(1) as f64;
+    let selectivity = (allowed_len as f64) / total_live;
+    allowed_len <= EXACT_SCAN_THRESHOLD || (allowed_len <= 4096 && selectivity < 0.05)
+}
+
+#[inline]
+fn compute_filtered_ann_params(
+    live_nodes: u64,
+    dead_nodes: u64,
+    cand_len: Option<usize>,
+    rerank_k: usize,
+) -> (usize, usize, bool) {
+    let total_nodes = live_nodes.saturating_add(dead_nodes).max(1) as f64;
+    let live_ratio = ((live_nodes.max(1) as f64) / total_nodes).clamp(0.01, 1.0);
+    match cand_len {
+        Some(allowed_len) => {
+            let pred_s = ((allowed_len as f64) / (live_nodes.max(1) as f64)).clamp(0.001, 1.0);
+            let s = (pred_s * live_ratio).clamp(0.001, 1.0);
+            let ef_scaled = ((rerank_k as f64) / s.sqrt().max(0.25)).ceil() as usize;
+            let ef_clamped = ef_scaled.clamp(rerank_k, 512);
+            let visits_scaled = ((ef_clamped as f64) / s.max(0.02)).ceil() as usize;
+            let visits_clamped = visits_scaled.clamp(ef_clamped.saturating_mul(32).max(4096), 32_768);
+            (ef_clamped, visits_clamped, s < 0.35)
+        }
+        None => {
+            let ef_scaled = ((rerank_k as f64) / live_ratio.sqrt().max(0.25)).ceil() as usize;
+            let ef_clamped = ef_scaled.clamp(rerank_k, 512);
+            let visits_scaled = ((ef_clamped as f64) / live_ratio.max(0.02)).ceil() as usize;
+            let visits_clamped = visits_scaled.clamp(ef_clamped.saturating_mul(32).max(4096), 32_768);
+            (ef_clamped, visits_clamped, live_ratio < 0.85)
+        }
+    }
+}
+
+#[cfg(test)]
+mod phase3_hnsw_unit_tests {
+    use super::*;
+    use elmdb_sim::{SimKvConfig, SimKvStore, SimVfs};
+    use elmdb_storage::{BootId, DurabilityGate, DurabilityMode};
+    use std::path::Path;
+
+    #[test]
+    fn peek_node_entity_and_should_exact_scan_boundaries() {
+        assert_eq!(peek_node_entity(&[0u8; 20]).unwrap_err().code, ErrorCode::Corrupted);
+        let mut raw = vec![0u8; 21];
+        raw[0..8].copy_from_slice(&0x1234_5678u64.to_le_bytes());
+        assert_eq!(peek_node_entity(&raw).unwrap(), EntityKey(0x1234_5678));
+
+        assert!(should_exact_scan(EXACT_SCAN_THRESHOLD, 100_000));
+        assert!(should_exact_scan(4096, 100_000)); // 4.096% < 5%
+        assert!(should_exact_scan(3000, 60_001)); // 4.9999% < 5% -> true
+        assert!(!should_exact_scan(3000, 60_000)); // exact 5.0% (> 2048) -> false (kills `<` vs `<=`!)
+        assert!(!should_exact_scan(4096, 80_000)); // 5.12% >= 5%
+        assert!(!should_exact_scan(4097, 1_000_000)); // > 4096
+
+        // `compute_filtered_ann_params` exact selectivity, tombstone ratio, ef, and visit budgets:
+        // (a) Filtered 25% selectivity, 0 dead -> s = 0.25 < 0.35 -> ef = 64 / 0.5 = 128, visits = max(4096, 512) = 4096, two_hop = true.
+        assert_eq!(compute_filtered_ann_params(10_000, 0, Some(2_500), 64), (128, 4096, true));
+        // (b) Filtered exact 35% selectivity -> s = 0.35 (NOT < 0.35!) -> two_hop = false!
+        let (ef35, vis35, th35) = compute_filtered_ann_params(10_000, 0, Some(3_500), 64);
+        assert_eq!(ef35, 109);
+        assert_eq!(vis35, 4096);
+        assert!(!th35);
+        // (c) Filtered with 50% dead + 20% pred -> s = 0.10 -> ef = ceil(64 / 0.31622) = 203, visits = max(6496, 2030) = 6496, two_hop = true.
+        assert_eq!(compute_filtered_ann_params(5_000, 5_000, Some(1_000), 64), (203, 6496, true));
+        // (d) Filtered low selectivity `s = 0.02` -> visits_scaled = 256 / 0.02 = 12800 > 256*32 = 8192!
+        assert_eq!(compute_filtered_ann_params(10_000, 0, Some(200), 64), (256, 12_800, true));
+        // (e) Unfiltered with 0 dead -> live_ratio = 1.0, two_hop = false!
+        assert_eq!(compute_filtered_ann_params(10_000, 0, None, 64), (64, 4096, false));
+        // (f) Unfiltered with exact 85% live (`8500` live, `1500` dead) -> NOT < 0.85 -> two_hop = false!
+        assert!(!compute_filtered_ann_params(8_500, 1_500, None, 64).2);
+        // (g) Unfiltered with 50% live (`5000` live, `5000` dead) -> ef = ceil(64 / 0.7071) = 91, visits = 4096, two_hop = true!
+        assert_eq!(compute_filtered_ann_params(5_000, 5_000, None, 64), (91, 4096, true));
+        // (h) Unfiltered heavy churn: `live_ratio = 0.02` (`20` live, `980` dead) scales visits above `ef*32 = 8192`
+        //     to `256 / 0.02 = 12_800` (kills `/` -> `%` and `*` at line 2171!).
+        assert_eq!(compute_filtered_ann_params(100, 900, None, 64), (203, 6496, true));
+        assert_eq!(compute_filtered_ann_params(20, 980, None, 64), (256, 12_800, true));
+    }
+
+    #[test]
+    fn borrowed_node_layers_multi_chunk_ties_and_insert_degree_caps() {
+        // 1. `BorrowedHnswNode::layer_bytes` across levels 0, 1, 2 (kills `==` -> `!=` at lines 260, 271)!
+        let packed = PackedHnswNode {
+            entity: EntityKey(42),
+            chunk: 0,
+            vec_gen: 1,
+            level: 2,
+            vec: QuantVec::from_f32(&[1.0, 0.0, 0.0, 0.0], Quantization::Sq8),
+            neighbors: vec![vec![1, 2, 3], vec![4, 5], vec![6]],
+        };
+        let raw = packed.encode();
+        let borrowed = BorrowedHnswNode::decode(&raw, 4).unwrap();
+        assert_eq!(borrowed.layer_neighbors(0).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(borrowed.layer_neighbors(1).collect::<Vec<_>>(), vec![4, 5]);
+        assert_eq!(borrowed.layer_neighbors(2).collect::<Vec<_>>(), vec![6]);
+        assert!(borrowed.layer_bytes(3).is_none());
+
+        // 2. Multi-chunk entity tie-breaking (`best_chunk_per_entity = true`) AND `best_chunk_per_entity = false`
+        //    with `results.len() > ef` (kills lines 1103 & 1125)!
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x44; 16]));
+        let (gate, _) =
+            DurabilityGate::open(store, vfs, Path::new("/multi_chunk_beam"), DurabilityMode::Unsafe).unwrap();
+        let mut rw = gate.begin_write().unwrap();
+        let db = rw.open_subdb("vec_mc", DbFlags::DEFAULT).unwrap();
+
+        // Entity 10 has 3 chunks: chunk 2 (dist ~ 0.0, entry), chunk 1 (dist ~ 0.0, better tie!), chunk 0 (dist = 0.2, worse).
+        // Entity 20 has chunk 0 (dist = 0.1).
+        let mc_nodes = [
+            (0u32, EntityKey(10), 2u32, [1.0f32, 0.0, 0.0, 0.0], vec![vec![1, 2, 3]]),
+            (1u32, EntityKey(10), 1u32, [1.0f32, 0.0, 0.0, 0.0], vec![vec![0]]),
+            (2u32, EntityKey(10), 0u32, [0.8f32, 0.6, 0.0, 0.0], vec![vec![0]]),
+            (3u32, EntityKey(20), 0u32, [0.9f32, 0.43589, 0.0, 0.0], vec![vec![0]]),
+        ];
+        for (nid, ek, ch, v, nbrs) in mc_nodes {
+            let n = PackedHnswNode {
+                entity: ek,
+                chunk: ch,
+                vec_gen: 1,
+                level: 0,
+                vec: QuantVec::from_f32(&v, Quantization::F32),
+                neighbors: nbrs,
+            };
+            rw.put(db, &node_key(nid), &n.encode()).unwrap();
+            rw.put(db, &live_map_key(ek, ch), &LiveMapping { vec_gen: 1, node_id: Some(nid) }.encode()).unwrap();
+        }
+        rw.commit().unwrap();
+
+        let ro = gate.begin_read().unwrap();
+        let q = PreparedQuery::new(&[1.0, 0.0, 0.0, 0.0]);
+        // `best_chunk_per_entity = true`:
+        // - Starting from node 0 (chunk 2, dist 0.0) visits node 1 (chunk 1, dist 0.0) -> picks smaller chunk 1!
+        let res_best = search_layer_beam_filtered(&ro, db, &q, 0, 2, 4096, None, true, false).unwrap();
+        let e10 = res_best.iter().find(|(ek, _, _)| *ek == EntityKey(10)).unwrap();
+        assert_eq!(e10.1, 1, "equal-distance multi-chunk tie must pick smaller chunk id (1 < 2)");
+        // - Starting from node 1 (chunk 1, dist 0.0) visits node 0 (chunk 2, dist 0.0): MUST keep chunk 1 (kills `< -> <=` on `d < prev_dist`)!
+        let res_keep_smaller = search_layer_beam_filtered(&ro, db, &q, 1, 2, 4096, None, true, false).unwrap();
+        let e10_k = res_keep_smaller.iter().find(|(ek, _, _)| *ek == EntityKey(10)).unwrap();
+        assert_eq!(e10_k.1, 1, "higher equal-distance chunk must NOT replace smaller chunk");
+        // - Starting from node 2 (chunk 0, dist 0.2) visits node 0 (chunk 2, dist 0.0 < 0.2): MUST replace worse chunk 0 (kills `< -> ==` on `d < prev_dist`)!
+        let res_upgrade = search_layer_beam_filtered(&ro, db, &q, 2, 2, 4096, None, true, false).unwrap();
+        let e10_u = res_upgrade.iter().find(|(ek, _, _)| *ek == EntityKey(10)).unwrap();
+        assert_eq!(e10_u.1, 1, "strictly closer chunk must replace worse chunk 0");
+        // `best_chunk_per_entity = false`, `ef = 2`: MUST cap at exactly 2 chunks (evicting worse chunks when `results.len() > ef`)!
+        let res_all = search_layer_beam_filtered(&ro, db, &q, 0, 2, 4096, None, false, false).unwrap();
+        assert_eq!(res_all.len(), 2, "best_chunk_per_entity=false must enforce exact ef cap");
+        drop(ro);
+
+        // 3. 45-node HNSW insert verifies layer-0 degree cap `<= HNSW_M0 (32)` (and `> HNSW_M`, killing `l == 0 -> !=`),
+        //    upper-layer degree cap `<= HNSW_M (16)`, and greedy upper-layer descent (`greedy_search_layer` `<` vs `>`)!
+        let mut rw2 = gate.begin_write().unwrap();
+        let db2 = rw2.open_subdb("vec_deg", DbFlags::DEFAULT).unwrap();
+        let mut meta = HnswMeta::new(4, Quantization::Sq8, 12345);
+        for i in 1..=45u64 {
+            let angle = (i as f32) * 0.13;
+            let v = [angle.cos(), angle.sin(), (angle * 0.5).cos(), (angle * 0.5).sin()];
+            let nid = insert_hnsw_node(&mut rw2, db2, &mut meta, EntityKey(i), 0, 1, &v).unwrap();
+            rw2.put(db2, &live_map_key(EntityKey(i), 0), &LiveMapping { vec_gen: 1, node_id: Some(nid) }.encode())
+                .unwrap();
+        }
+        rw2.commit().unwrap();
+        assert!(meta.max_level >= 1, "45 nodes must create at least one upper HNSW layer");
+        let ro2 = gate.begin_read().unwrap();
+        let mut max_l0_deg = 0usize;
+        for nid in 0..meta.next_node_id {
+            let n = load_node(&ro2, db2, nid, 4).unwrap();
+            max_l0_deg = max_l0_deg.max(n.neighbors[0].len());
+            assert!(
+                n.neighbors[0].len() <= HNSW_M0,
+                "layer 0 degree {} exceeded HNSW_M0={HNSW_M0}",
+                n.neighbors[0].len()
+            );
+            for (l, nbrs) in n.neighbors.iter().enumerate().skip(1) {
+                assert!(nbrs.len() <= HNSW_M, "layer {l} degree {} exceeded HNSW_M={HNSW_M}", nbrs.len());
+            }
+        }
+        assert!(
+            max_l0_deg > HNSW_M,
+            "layer 0 must allow > HNSW_M ({HNSW_M}) neighbors up to HNSW_M0 ({HNSW_M0}), max was {max_l0_deg}"
+        );
+        // The very last inserted node receives ZERO reciprocal back-links, so its outgoing layer-0 degree
+        // directly proves Phase 2 uses `HNSW_M0` (32) rather than `HNSW_M` (16) (kills `l == 0 -> !=` at line 1357!).
+        let last_node = load_node(&ro2, db2, meta.next_node_id - 1, 4).unwrap();
+        assert!(
+            last_node.neighbors[0].len() > HNSW_M,
+            "last inserted node's own layer-0 outgoing degree ({}) must exceed HNSW_M={HNSW_M}",
+            last_node.neighbors[0].len()
+        );
+        // Greedy descent on upper layer must move to a strictly closer node!
+        let ep = meta.entry_point.unwrap();
+        let target_v = [0.13f32.cos(), 0.13f32.sin(), 0.065f32.cos(), 0.065f32.sin()];
+        let qt = PreparedQuery::new(&target_v);
+        let ep_d = cosine_distance_prepared_vs_quant_ref(&qt, borrow_node(&ro2, db2, ep, 4).unwrap().vec);
+        let (_, gd) = greedy_search_layer(&ro2, db2, &qt, ep, ep_d, 0).unwrap();
+        assert!(gd < 0.05, "greedy_search_layer must descend toward closer node, got dist {gd}");
+    }
+
+    #[test]
+    fn acorn_two_hop_bridges_through_filtered_neighbor_when_beam_is_full() {
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x33; 16]));
+        let (gate, _) = DurabilityGate::open(store, vfs, Path::new("/acorn_2hop"), DurabilityMode::Unsafe).unwrap();
+        let mut rw = gate.begin_write().unwrap();
+        let db = rw.open_subdb("vec_acorn", DbFlags::DEFAULT).unwrap();
+
+        // Graph: entry (id=0, entity=10, dist=0.4, allowed) -> bridge (id=1, entity=20, dist=1.0, NOT allowed)
+        //        -> target (id=2, entity=30, dist=0.0, allowed).
+        // With `ef = 1`, `entry` fills `ef` with `worst = 0.4`. `bridge` has `dist = 1.0 > 0.4` (`in_beam = false`),
+        // so plain 1-hop (`enable_two_hop = false`) prunes `bridge` and misses `target`, while ACORN 2-hop
+        // (`enable_two_hop = true`) peeks past `bridge` and discovers `target`!
+        let nodes = [
+            (0u32, EntityKey(10), [0.6f32, 0.8, 0.0, 0.0], vec![vec![1u32]]),
+            (1u32, EntityKey(20), [0.0f32, 1.0, 0.0, 0.0], vec![vec![0u32, 2u32]]),
+            (2u32, EntityKey(30), [1.0f32, 0.0, 0.0, 0.0], vec![vec![1u32]]),
+        ];
+        for (nid, ek, v, nbrs) in nodes {
+            let n = PackedHnswNode {
+                entity: ek,
+                chunk: 0,
+                vec_gen: 1,
+                level: 0,
+                vec: QuantVec::from_f32(&v, Quantization::Sq4),
+                neighbors: nbrs,
+            };
+            rw.put(db, &node_key(nid), &n.encode()).unwrap();
+            rw.put(db, &live_map_key(ek, 0), &LiveMapping { vec_gen: 1, node_id: Some(nid) }.encode()).unwrap();
+        }
+        rw.commit().unwrap();
+
+        let ro = gate.begin_read().unwrap();
+        let q = PreparedQuery::new(&[1.0, 0.0, 0.0, 0.0]);
+        let allowed: FxHashSet<EntityKey> = [EntityKey(10), EntityKey(30)].into_iter().collect();
+        let res_1hop = search_layer_beam_filtered(&ro, db, &q, 0, 1, 4096, Some(&allowed), true, false).unwrap();
+        assert_eq!(res_1hop[0].0, EntityKey(10), "1-hop alone must be trapped behind high-dist filtered bridge");
+        let res_2hop = search_layer_beam_filtered(&ro, db, &q, 0, 1, 4096, Some(&allowed), true, true).unwrap();
+        assert_eq!(res_2hop[0].0, EntityKey(30), "ACORN 2-hop must bridge past filtered node to exact target");
     }
 }

@@ -31,6 +31,7 @@ export type {
   EntityDeltaEvent,
 } from '../database.ts';
 export type {
+  AutoMaintainOptions,
   BeforeCommitHook,
   EarsAdmin,
   EarsEngine,

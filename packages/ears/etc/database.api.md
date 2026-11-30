@@ -40,6 +40,14 @@ export interface AfterClock {
     now(): number;
 }
 
+// @public
+export interface AutoMaintainOptions {
+    readonly activeDelayMs?: number;
+    readonly idleIntervalMs?: number;
+    readonly maxEntities?: number;
+    readonly onError?: (error: EarsError) => void;
+}
+
 export { BatchResult }
 
 export { BatchSlot }
@@ -562,6 +570,7 @@ export function openEngineAsync(options: OpenEngineOptions): Promise<EarsEngine>
 
 // @public
 export interface OpenEngineOptions extends DatabaseOptions {
+    readonly autoMaintain?: AutoMaintainOptions;
     // (undocumented)
     readonly clock?: EarsClock | AfterClock;
     // (undocumented)

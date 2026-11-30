@@ -624,7 +624,7 @@ pub struct BatchResult {
     pub created_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(TS))]
 #[cfg_attr(feature = "codegen", ts(export))]
 #[serde(rename_all = "camelCase")]
@@ -635,6 +635,9 @@ pub struct IndexStatus {
     pub built_up_to: Option<u64>,
     pub high_water: Option<u64>,
     pub error: Option<String>,
+    pub pending_count: Option<u64>,
+    pub tombstone_ratio: Option<f64>,
+    pub rank_residual_l1: Option<f64>,
 }
 
 impl IndexStatus {
@@ -651,7 +654,17 @@ impl IndexStatus {
             }
             BuildState::Failed { message, .. } => ("failed".to_owned(), None, None, Some(message.clone())),
         };
-        Self { name: st.name.clone(), type_name, state, built_up_to, high_water, error }
+        Self {
+            name: st.name.clone(),
+            type_name,
+            state,
+            built_up_to,
+            high_water,
+            error,
+            pending_count: None,
+            tombstone_ratio: None,
+            rank_residual_l1: None,
+        }
     }
 }
 
@@ -677,7 +690,7 @@ impl CheckReport {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(TS))]
 #[cfg_attr(feature = "codegen", ts(export))]
 #[serde(rename_all = "camelCase")]
@@ -694,6 +707,10 @@ pub struct DatabaseStats {
     pub plan_cache_misses: u64,
     pub map_size_bytes: u64,
     pub page_size_bytes: u64,
+    pub hnsw_pending_count: u64,
+    pub hnsw_tombstone_ratio: f64,
+    pub rank_residual_l1: f64,
+    pub freelist_pages: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

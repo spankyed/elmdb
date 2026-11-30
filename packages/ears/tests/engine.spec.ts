@@ -866,4 +866,239 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
       expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
     );
   });
+
+  it('autoMaintain cooperatively drains background work on clock ticks and stops cleanly on close()', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ears-automaintain-'));
+    const nativeDb = openDatabase({ path: dir, durability: 'unsafe' });
+    let now = 1_000;
+    const timers = new Map<number, { due: number; fn: () => void }>();
+    let nextId = 1;
+    const clock = {
+      now: () => now,
+      after: (ms: number, run: () => void) => {
+        const id = nextId++;
+        timers.set(id, { due: now + ms, fn: run });
+        return () => {
+          timers.delete(id);
+        };
+      },
+    };
+    const advance = (ms: number): void => {
+      now += ms;
+      for (const [id, entry] of [...timers.entries()]) {
+        if (entry.due <= now && timers.has(id)) {
+          timers.delete(id);
+          entry.fn();
+        }
+      }
+    };
+
+    const errors: unknown[] = [];
+    const engine = createEarsEngine({
+      database: nativeDb,
+      clock,
+      autoMaintain: {
+        activeDelayMs: 10,
+        maxEntities: 64,
+        onError: (err) => errors.push(err),
+      },
+    });
+    try {
+      engine.admin.setSchema({
+        types: {
+          Note: {
+            fields: {
+              title: { type: 'string' },
+            },
+            indexes: {
+              emb: { kind: 'vector', fields: ['title'], dims: 4, quantization: 'sq4' },
+            },
+          },
+        },
+        relations: {},
+      });
+      const id1 = engine.create('Note', { title: 'first' }, 'n1');
+      const id2 = engine.create('Note', { title: 'second' }, 'n2');
+      engine.setEmbeddings('emb', id1, [[1, 0, 0, 0]]);
+      engine.setEmbeddings('emb', id2, [[0, 1, 0, 0]]);
+
+      const beforeStats = engine.admin.stats();
+      expect(beforeStats.hnswPendingCount).toBe(2);
+      expect(beforeStats.hnswTombstoneRatio).toBe(0);
+      expect(beforeStats.rankResidualL1).toBe(0);
+      expect(typeof beforeStats.freelistPages).toBe('number');
+      const beforeIdx = engine.admin.indexStatus().find((s) => s.name === 'emb');
+      expect(beforeIdx?.pendingCount).toBe(2);
+      expect(beforeIdx?.tombstoneRatio).toBe(0);
+
+      // Cooperative ticks drain the pending queue cleanly with zero errors.
+      advance(10);
+      advance(10);
+      const afterStats = engine.admin.stats();
+      expect(afterStats.hnswPendingCount).toBe(0);
+      expect(errors).toEqual([]);
+
+      // Closing cancels any pending maintenance timers cleanly.
+      engine.setEmbeddings('emb', id1, [[0.5, 0.5, 0, 0]]);
+      expect(timers.size).toBeGreaterThan(0);
+      engine.admin.close();
+      expect(timers.size).toBe(0);
+      advance(100);
+      expect(errors).toEqual([]);
+    } finally {
+      try {
+        engine.admin.close();
+      } catch {
+        // already closed
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('autoMaintain preempts long idle timers on mutation, handles sync clocks, transient errors, and non-finite opts', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ears-automaint-p1-'));
+    try {
+      // 1. Idle timer preemption + transient error survival + throwing onError containment + non-finite fallback.
+      let now = 0;
+      let nextId = 1;
+      const timers = new Map<number, { due: number; fn: () => void }>();
+      const clock = {
+        now: () => now,
+        after: (ms: number, fn: () => void) => {
+          const id = nextId++;
+          timers.set(id, { due: now + ms, fn });
+          return () => timers.delete(id);
+        },
+      };
+      const advance = (ms: number) => {
+        now += ms;
+        while (true) {
+          let earliestId: number | null = null;
+          let earliestDue = Infinity;
+          for (const [id, t] of timers.entries()) {
+            if (t.due <= now && t.due < earliestDue) {
+              earliestDue = t.due;
+              earliestId = id;
+            }
+          }
+          if (earliestId === null) break;
+          const entry = timers.get(earliestId)!;
+          timers.delete(earliestId);
+          entry.fn();
+        }
+      };
+
+      const rawDb = openDatabase({ path: dir, durability: 'unsafe' });
+      let failOnce = true;
+      let driveCalls = 0;
+      const wrappedDb = new Proxy(rawDb, {
+        get(target, prop) {
+          if (prop === 'driveBackgroundWork') {
+            return (max?: number) => {
+              driveCalls += 1;
+              if (failOnce) {
+                failOnce = false;
+                throw new Error('DATABASE_LOCKED: transient busy');
+              }
+              return target.driveBackgroundWork(max);
+            };
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+
+      const seenErrors: string[] = [];
+      const engine = createEarsEngine({
+        database: wrappedDb,
+        clock,
+        autoMaintain: {
+          activeDelayMs: 10,
+          idleIntervalMs: 60_000,
+          maxEntities: Number.NaN, // must sanitize to default 64
+          onError: (err) => {
+            seenErrors.push(err.code);
+            throw new Error('user callback threw');
+          },
+        },
+      });
+      // Startup scheduled 60s idle timer.
+      expect(timers.size).toBe(1);
+      expect([...timers.values()][0]!.due).toBe(60_000);
+
+      // Active mutation MUST preempt the 60s idle timer with a 10ms active timer!
+      engine.admin.setSchema({
+        types: {
+          Note: {
+            fields: { title: { type: 'string' } },
+            indexes: { emb: { kind: 'vector', fields: ['title'], dims: 4, quantization: 'sq4' } },
+          },
+        },
+        relations: {},
+      });
+      expect(timers.size).toBe(1);
+      expect([...timers.values()][0]!.due).toBe(10);
+
+      // First tick throws transient error & throwing onError is contained; idle timer is rescheduled!
+      advance(10);
+      expect(seenErrors.length).toBe(1);
+      expect(timers.size).toBe(1);
+      expect([...timers.values()][0]!.due).toBe(60_010);
+
+      // Next mutation preempts idle timer again and succeeds cleanly!
+      const id = engine.create('Note', { title: 'hi' }, 'n1');
+      engine.setEmbeddings('emb', id, [[1, 0, 0, 0]]);
+      expect([...timers.values()][0]!.due).toBe(20);
+      advance(10);
+      advance(10);
+      expect(engine.admin.stats().hnswPendingCount).toBe(0);
+      expect(driveCalls).toBeGreaterThanOrEqual(2);
+
+      // Archiving then `purgeArchived` also wakes maintenance (preempts idle timer).
+      engine.admin.setSchema({ types: {}, relations: {} });
+      advance(10);
+      expect([...timers.values()][0]!.due).toBe(now + 60_000);
+      expect(engine.admin.purgeArchived('Note')).toBe(1);
+      expect([...timers.values()][0]!.due).toBe(now + 10);
+      engine.admin.close();
+
+      // 2. Synchronous clock firing must never deadlock/wedge future maintenance ticks!
+      const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'ears-automaint-sync-'));
+      try {
+        const syncClock = {
+          now: () => 0,
+          after: (_ms: number, fn: () => void) => {
+            fn();
+            return () => {};
+          },
+        };
+        const db2 = openDatabase({ path: dir2, durability: 'unsafe' });
+        const eng2 = createEarsEngine({
+          database: db2,
+          clock: syncClock,
+          autoMaintain: { activeDelayMs: 0, idleIntervalMs: Number.POSITIVE_INFINITY },
+        });
+        eng2.admin.setSchema({
+          types: {
+            Note: {
+              fields: { title: { type: 'string' } },
+              indexes: { emb: { kind: 'vector', fields: ['title'], dims: 4, quantization: 'sq4' } },
+            },
+          },
+          relations: {},
+        });
+        const idA = eng2.create('Note', { title: 'a' }, 'a');
+        eng2.setEmbeddings('emb', idA, [[1, 0, 0, 0]]);
+        expect(eng2.admin.stats().hnswPendingCount).toBe(0);
+        const idB = eng2.create('Note', { title: 'b' }, 'b');
+        eng2.setEmbeddings('emb', idB, [[0, 1, 0, 0]]);
+        expect(eng2.admin.stats().hnswPendingCount).toBe(0);
+        eng2.admin.close();
+      } finally {
+        fs.rmSync(dir2, { recursive: true, force: true });
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

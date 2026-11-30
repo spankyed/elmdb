@@ -766,6 +766,36 @@ pub fn rebuild_in_txn<W: KvMut>(
     Ok(())
 }
 
+/// Health telemetry snapshot for a Push PageRank index (O(1) when converged; O(`|TAG_DIRTY|`) during churn).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RankHealth {
+    pub node_count: u64,
+    pub dirty_count: u64,
+    pub residual_l1: f64,
+}
+
+/// Reads Push PageRank health telemetry inside an existing read transaction.
+/// When converged (`TAG_DIRTY` is empty), touches only `TAG_META` + 1 cursor seek (O(1)).
+pub fn rank_health_in_txn<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<RankHealth> {
+    let meta = load_meta(txn, db)?;
+    let mut dirty_count = 0u64;
+    let mut residual_l1 = 0.0f64;
+    let mut cur = txn.cursor(db)?;
+    let mut step = cur.seek_ge(&[TAG_DIRTY])?;
+    while let Some((k, _)) = step {
+        if k.len() != 9 || k[0] != TAG_DIRTY {
+            break;
+        }
+        let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
+        if let Some(node) = load_node(txn, db, ek)? {
+            dirty_count += 1;
+            residual_l1 += node.r.abs();
+        }
+        step = cur.next()?;
+    }
+    Ok(RankHealth { node_count: meta.node_count, dirty_count, residual_l1 })
+}
+
 /// Computes the exact online L1 error bound: `(Σ_v |r(v)|) / (1 - α)`.
 pub fn l1_error_bound<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<f64> {
     let meta = load_meta(txn, db)?;
@@ -1453,5 +1483,20 @@ mod rebuild_tests {
         assert_eq!(drain_rank_chunk_with_receipt(&engine, def.id, 0).unwrap(), (0, None));
         let (ro, _) = engine.begin_read_pinned().unwrap();
         assert_eq!(elmdb_engine::read_maint_seq(&ro, &engine.dbs()).unwrap(), maint_before);
+        let db = engine.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let health_dirty = rank_health_in_txn(&ro, db).unwrap();
+        assert_eq!(health_dirty.node_count, 3);
+        assert!(health_dirty.dirty_count > 0);
+        assert!(health_dirty.residual_l1 > 0.0);
+        drop(ro);
+
+        // After draining to convergence, `dirty_count == 0` and `residual_l1 == 0.0`.
+        flush_rank(&engine, def.id).unwrap();
+        let (ro2, _) = engine.begin_read_pinned().unwrap();
+        let db2 = engine.gate().open_subdb_ro(&ro2, &def.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let health_clean = rank_health_in_txn(&ro2, db2).unwrap();
+        assert_eq!(health_clean.node_count, 3);
+        assert_eq!(health_clean.dirty_count, 0);
+        assert_eq!(health_clean.residual_l1, 0.0);
     }
 }

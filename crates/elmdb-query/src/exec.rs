@@ -2879,42 +2879,21 @@ fn eval_score_signal<R: KvRead>(
                 let effective_require_all = if query_is_empty { true } else { *require_all };
                 let effective_prefix = if query_is_empty { false } else { *prefix };
 
-                // Exponential widening ensures zero phrase false negatives even when > 128 higher-scoring
-                // non-phrase distractors exist, while staying fast for normal queries!
-                let mut fetch_k = k.saturating_mul(4).clamp(128, 1_048_576);
-                let mut max_charged_verified = 0usize;
-                loop {
-                    ctx.check_cancel()?;
-                    let (hits, _) = text::search_bmw_with_prefix(
-                        ctx.txn,
-                        db,
-                        effective_query,
-                        None,
-                        fetch_k,
-                        effective_require_all,
-                        effective_prefix,
-                        candidates,
-                    )?;
-                    let exhausted = hits.len() < fetch_k;
-                    let mut verified = Vec::new();
-                    for h in hits {
-                        ctx.check_cancel()?;
-                        if text::matches_phrase_positions(ctx.txn, db, h.key, &phrase_terms)? {
-                            verified.push((h.key, h.score));
-                            if verified.len() > max_charged_verified {
-                                ctx.charge_heap(16)?;
-                                max_charged_verified = verified.len();
-                            }
-                            if verified.len() >= k {
-                                return Ok(verified);
-                            }
-                        }
-                    }
-                    if exhausted || fetch_k == usize::MAX {
-                        return Ok(verified);
-                    }
-                    fetch_k = fetch_k.saturating_mul(4);
-                }
+                // Single-pass BMW with inline zero-zstd `TAG_POS` phrase verification (zero widening retries!).
+                ctx.check_cancel()?;
+                let (hits, _) = text::search_bmw_full(
+                    ctx.txn,
+                    db,
+                    effective_query,
+                    None,
+                    k,
+                    effective_require_all,
+                    effective_prefix,
+                    Some(&phrase_terms),
+                    candidates,
+                )?;
+                ctx.charge_heap(hits.len().saturating_mul(16))?;
+                Ok(hits.into_iter().map(|h| (h.key, h.score)).collect())
             } else {
                 let (hits, _) =
                     text::search_bmw_with_prefix(ctx.txn, db, query, None, k, *require_all, *prefix, candidates)?;

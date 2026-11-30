@@ -3,9 +3,10 @@
 //! Table tags inside the index's pooled `SubDbSlot`:
 //! - `0x00` -> `TextStats { doc_count: u64, total_weighted_len: u64, field_len_totals: Vec<u64> }`
 //! - `0x01 || term_utf8` -> `TermDictEntry { doc_freq: u32, max_weighted_tf: u32, min_weighted_doc_len: u64 }`
-//! - `0x02 || term_utf8 || 0x00 || bucket(u64 BE)` -> `BlockMaxHeader(max_weighted_tf: u32, min_weighted_doc_len: u64, count: u16)` + delta-varint postings
-//! - `0x03 || EntityKey(8B BE)` -> bounded-zstd binary `StoredDoc` (positions for phrase match & exact incremental delta)
+//! - `0x02 || term_utf8 || 0x00 || bucket(u64 BE)` -> BP128 fixed-128-doc bitpacked frame (`BlockMaxHeader(18B)` + bitpacked deltas, weighted TFs, weighted doc lengths)
+//! - `0x03 || EntityKey(8B BE)` -> bounded-zstd binary `StoredDoc` (exact incremental delta & exhaustive reference)
 //! - `0x04 || bucket(u64 BE)` -> compact `(offset: u8, weighted_doc_len: u64)` table for O(1) length lookup
+//! - `0x05 || term_utf8 || 0x00 || bucket(u64 BE)` -> `PosBlock` with O(log count) binary-searchable offset directory for zero-zstd phrase verification
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap};
@@ -25,6 +26,7 @@ const TAG_DICT: u8 = 0x01;
 const TAG_BLOCK: u8 = 0x02;
 const TAG_DOCS: u8 = 0x03;
 const TAG_LENGTHS: u8 = 0x04;
+const TAG_POS: u8 = 0x05;
 
 const DOC_RAW: u8 = 0x00;
 const DOC_ZSTD: u8 = 0x01;
@@ -261,6 +263,99 @@ struct PostingBlock {
     postings: Vec<Posting>,
 }
 
+const BP128_HEADER_BYTES: usize = 18;
+
+#[inline]
+fn bit_width(max_val: u64) -> u8 {
+    if max_val == 0 { 0 } else { (64 - max_val.leading_zeros()) as u8 }
+}
+
+#[inline]
+fn packed_byte_len(count: usize, width: u8) -> usize {
+    (count * (width as usize)).div_ceil(8)
+}
+
+fn pack_bits(values: &[u64], width: u8, out: &mut Vec<u8>) {
+    if width == 0 || values.is_empty() {
+        return;
+    }
+    let mut acc: u128 = 0;
+    let mut bits: u32 = 0;
+    for &v in values {
+        acc |= (v as u128) << bits;
+        bits += width as u32;
+        while bits >= 8 {
+            out.push(acc as u8);
+            acc >>= 8;
+            bits -= 8;
+        }
+    }
+    if bits > 0 {
+        out.push(acc as u8);
+    }
+}
+
+fn unpack_bits_slice(src: &[u8], out: &mut [u64], width: u8) -> Result<()> {
+    let count = out.len();
+    if count == 0 {
+        if !src.is_empty() {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "unexpected bytes in empty bitpacked stream"));
+        }
+        return Ok(());
+    }
+    if width == 0 {
+        if !src.is_empty() {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "unexpected bytes in zero-width bitpacked stream"));
+        }
+        out.fill(0);
+        return Ok(());
+    }
+    let expected = packed_byte_len(count, width);
+    if src.len() != expected {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "bitpacked stream length mismatch"));
+    }
+    let w = width as u32;
+    if width <= 32 {
+        // Fast 64-bit accumulator path (covers all `bw_delta <= 7`, `bw_tf <= 32`, and typical `bw_len <= 32`).
+        let mask: u64 = (1u64 << w) - 1;
+        let mut acc: u64 = 0;
+        let mut bits: u32 = 0;
+        let mut byte_idx = 0usize;
+        for slot in out.iter_mut() {
+            while bits < w {
+                acc |= (src[byte_idx] as u64) << bits;
+                byte_idx += 1;
+                bits += 8;
+            }
+            *slot = acc & mask;
+            acc >>= w;
+            bits -= w;
+        }
+        if byte_idx != src.len() || acc != 0 {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "non-zero trailing padding bits in BP128 frame"));
+        }
+        return Ok(());
+    }
+    let mask: u128 = (1u128 << w) - 1;
+    let mut acc: u128 = 0;
+    let mut bits: u32 = 0;
+    let mut byte_idx = 0usize;
+    for slot in out.iter_mut() {
+        while bits < w {
+            acc |= (src[byte_idx] as u128) << bits;
+            byte_idx += 1;
+            bits += 8;
+        }
+        *slot = (acc & mask) as u64;
+        acc >>= w;
+        bits -= w;
+    }
+    if byte_idx != src.len() || acc != 0 {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "non-zero trailing padding bits in BP128 frame"));
+    }
+    Ok(())
+}
+
 impl PostingBlock {
     fn recompute_bounds(&mut self) {
         self.max_weighted_tf = 0;
@@ -272,63 +367,280 @@ impl PostingBlock {
     }
 
     fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(14 + self.postings.len() * 6);
+        debug_assert!(!self.postings.is_empty() && self.postings.len() <= (1usize << BLOCK_SHIFT));
+        let count = self.postings.len();
+        let first_offset = self.postings[0].offset;
+        let max_doc_offset = self.postings[count - 1].offset;
+
+        let mut deltas = [0u64; 128];
+        let mut tfs = [0u64; 128];
+        let mut lens = [0u64; 128];
+        let mut max_delta = 0u64;
+        let mut max_tf = 0u64;
+        let mut max_len = 0u64;
+
+        let mut prev_off = first_offset;
+        for (i, p) in self.postings.iter().enumerate() {
+            if i > 0 {
+                let d = (p.offset - prev_off) as u64;
+                deltas[i - 1] = d;
+                max_delta = max_delta.max(d);
+                prev_off = p.offset;
+            }
+            let tf = p.weighted_tf as u64;
+            tfs[i] = tf;
+            max_tf = max_tf.max(tf);
+            lens[i] = p.weighted_doc_len;
+            max_len = max_len.max(p.weighted_doc_len);
+        }
+
+        let bw_delta = if count > 1 { bit_width(max_delta) } else { 0 };
+        let bw_tf = bit_width(max_tf);
+        let bw_len = bit_width(max_len);
+
+        let body_len =
+            packed_byte_len(count - 1, bw_delta) + packed_byte_len(count, bw_tf) + packed_byte_len(count, bw_len);
+        let mut out = Vec::with_capacity(BP128_HEADER_BYTES + body_len);
         out.extend_from_slice(&self.max_weighted_tf.to_le_bytes());
         out.extend_from_slice(&self.min_weighted_doc_len.to_le_bytes());
-        out.extend_from_slice(&(self.postings.len() as u16).to_le_bytes());
-        let mut prev_off = 0u8;
-        for p in &self.postings {
-            let delta = p.offset - prev_off;
-            prev_off = p.offset;
-            out.push(delta);
-            write_varint(p.weighted_tf as u64, &mut out);
-            write_varint(p.weighted_doc_len, &mut out);
-        }
+        out.push(max_doc_offset);
+        out.push(count as u8);
+        out.push(first_offset);
+        out.push(bw_delta);
+        out.push(bw_tf);
+        out.push(bw_len);
+        pack_bits(&deltas[..count - 1], bw_delta, &mut out);
+        pack_bits(&tfs[..count], bw_tf, &mut out);
+        pack_bits(&lens[..count], bw_len, &mut out);
         out
     }
 
-    fn decode_header(raw: &[u8]) -> Result<(u32, u64, u16)> {
-        if raw.len() < 14 {
-            return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated posting block header"));
+    /// Reads ONLY the fixed 18-byte BP128 block header `(max_weighted_tf, min_weighted_doc_len, max_doc_offset, count)`.
+    #[inline]
+    fn decode_header(raw: &[u8]) -> Result<(u32, u64, u8, u8)> {
+        if raw.len() < BP128_HEADER_BYTES {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated BP128 posting block header"));
         }
         let max_tf = u32::from_le_bytes(raw[0..4].try_into().expect("4"));
         let min_len = u64::from_le_bytes(raw[4..12].try_into().expect("8"));
-        let count = u16::from_le_bytes([raw[12], raw[13]]);
-        Ok((max_tf, min_len, count))
+        let max_doc_offset = raw[12];
+        let count = raw[13];
+        let max_per_block = 1usize << BLOCK_SHIFT;
+        if count == 0 || (count as usize) > max_per_block || (max_doc_offset as usize) >= max_per_block {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "BP128 posting block header out of bounds"));
+        }
+        Ok((max_tf, min_len, max_doc_offset, count))
     }
 
     fn decode(raw: &[u8]) -> Result<Self> {
-        let (max_weighted_tf, min_weighted_doc_len, count) = Self::decode_header(raw)?;
+        let mut postings = Vec::new();
+        let (max_weighted_tf, min_weighted_doc_len) = Self::decode_into(raw, &mut postings)?;
+        Ok(Self { max_weighted_tf, min_weighted_doc_len, postings })
+    }
+
+    /// Zero-allocation BP128 block decode directly into a caller-reused `postings` buffer.
+    fn decode_into(raw: &[u8], postings: &mut Vec<Posting>) -> Result<(u32, u64)> {
+        let (max_weighted_tf, min_weighted_doc_len, max_doc_offset, count_u8) = Self::decode_header(raw)?;
+        let count = count_u8 as usize;
         let max_per_block = 1usize << BLOCK_SHIFT;
-        if (count as usize) > max_per_block {
-            return Err(ElmdbError::new(ErrorCode::Corrupted, "posting block count exceeds block capacity"));
+        let first_offset = raw[14];
+        let bw_delta = raw[15];
+        let bw_tf = raw[16];
+        let bw_len = raw[17];
+        if (first_offset as usize) >= max_per_block
+            || first_offset > max_doc_offset
+            || bw_delta > 7
+            || bw_tf > 32
+            || bw_len > 64
+        {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid BP128 bit widths or offsets"));
         }
-        let mut pos = 14usize;
-        let mut postings = Vec::with_capacity(count as usize);
-        let mut cur_off = 0u8;
-        for i in 0..count {
-            if pos >= raw.len() {
-                return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated posting block body"));
-            }
-            let delta = raw[pos];
-            if i > 0 && delta == 0 {
-                return Err(ElmdbError::new(ErrorCode::Corrupted, "non-monotonic posting offset delta"));
+        let d_bytes = packed_byte_len(count - 1, bw_delta);
+        let tf_bytes = packed_byte_len(count, bw_tf);
+        let len_bytes = packed_byte_len(count, bw_len);
+        let total = BP128_HEADER_BYTES + d_bytes + tf_bytes + len_bytes;
+        if raw.len() != total {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "BP128 posting block byte length mismatch"));
+        }
+        let mut pos = BP128_HEADER_BYTES;
+        let mut deltas = [0u64; 128];
+        unpack_bits_slice(&raw[pos..pos + d_bytes], &mut deltas[..count - 1], bw_delta)?;
+        pos += d_bytes;
+        let mut tfs = [0u64; 128];
+        unpack_bits_slice(&raw[pos..pos + tf_bytes], &mut tfs[..count], bw_tf)?;
+        pos += tf_bytes;
+        let mut lens = [0u64; 128];
+        unpack_bits_slice(&raw[pos..pos + len_bytes], &mut lens[..count], bw_len)?;
+
+        postings.clear();
+        postings.reserve(count);
+        let mut cur_off = first_offset;
+        postings.push(Posting { offset: cur_off, weighted_tf: tfs[0] as u32, weighted_doc_len: lens[0] });
+        for i in 1..count {
+            let delta = deltas[i - 1];
+            if delta == 0 {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "non-monotonic BP128 posting offset delta"));
             }
             cur_off = cur_off
-                .checked_add(delta)
-                .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "posting offset overflow"))?;
+                .checked_add(delta as u8)
+                .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "BP128 posting offset overflow"))?;
             if (cur_off as usize) >= max_per_block {
-                return Err(ElmdbError::new(ErrorCode::Corrupted, "posting offset out of block bounds"));
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "BP128 posting offset out of block bounds"));
             }
+            postings.push(Posting { offset: cur_off, weighted_tf: tfs[i] as u32, weighted_doc_len: lens[i] });
+        }
+        if cur_off != max_doc_offset {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "BP128 max_doc_offset mismatch"));
+        }
+        Ok((max_weighted_tf, min_weighted_doc_len))
+    }
+}
+
+/// Per-term per-bucket positional skip block (`TAG_POS`) with an O(log count) offset directory so
+/// phrase verification decodes ONLY the candidate document's positions with zero `StoredDoc` zstd decompression!
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PosBlock {
+    entries: Vec<(u8, TermFieldPositions)>,
+}
+
+impl PosBlock {
+    fn encode(&self) -> Vec<u8> {
+        debug_assert!(!self.entries.is_empty() && self.entries.len() <= (1usize << BLOCK_SHIFT));
+        let count = self.entries.len();
+        let mut payload = Vec::with_capacity(count * 8);
+        let mut dir = Vec::with_capacity(count * 5);
+        for (offset, fpos) in &self.entries {
+            let start = payload.len() as u32;
+            dir.push(*offset);
+            dir.extend_from_slice(&start.to_le_bytes());
+            write_varint(fpos.len() as u64, &mut payload);
+            for (fi, positions) in fpos {
+                payload.push(*fi);
+                write_varint(positions.len() as u64, &mut payload);
+                let mut prev = 0u32;
+                for &p in positions {
+                    write_varint((p - prev) as u64, &mut payload);
+                    prev = p;
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(1 + dir.len() + payload.len());
+        out.push(count as u8);
+        out.extend_from_slice(&dir);
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    fn decode_payload_slice(slice: &[u8]) -> Result<TermFieldPositions> {
+        let mut pos = 0usize;
+        let fcount = read_varint(slice, &mut pos)? as usize;
+        let mut fpos = Vec::with_capacity(fcount.min(32));
+        for _ in 0..fcount {
+            if pos >= slice.len() {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated field idx in pos block"));
+            }
+            let fi = slice[pos];
             pos += 1;
-            let tf = read_varint(raw, &mut pos)? as u32;
-            let doc_len = read_varint(raw, &mut pos)?;
-            postings.push(Posting { offset: cur_off, weighted_tf: tf, weighted_doc_len: doc_len });
+            let pcount = read_varint(slice, &mut pos)? as usize;
+            let mut positions = Vec::with_capacity(pcount.min(256));
+            let mut cur = 0u32;
+            for _ in 0..pcount {
+                cur = cur.saturating_add(read_varint(slice, &mut pos)? as u32);
+                positions.push(cur);
+            }
+            fpos.push((fi, positions));
         }
-        if pos != raw.len() {
-            return Err(ElmdbError::new(ErrorCode::Corrupted, "trailing bytes in posting block"));
+        if pos != slice.len() {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "trailing bytes in pos block entry"));
         }
-        Ok(Self { max_weighted_tf, min_weighted_doc_len, postings })
+        Ok(fpos)
+    }
+
+    fn decode(raw: &[u8]) -> Result<Self> {
+        if raw.is_empty() {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "empty pos block"));
+        }
+        let count = raw[0] as usize;
+        let max_per_block = 1usize << BLOCK_SHIFT;
+        if count == 0 || count > max_per_block {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid pos block count"));
+        }
+        let dir_end = 1 + count * 5;
+        if raw.len() < dir_end {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated pos block directory"));
+        }
+        let payload = &raw[dir_end..];
+        let mut entries = Vec::with_capacity(count);
+        let mut prev_off: Option<u8> = None;
+        for i in 0..count {
+            let d = 1 + i * 5;
+            let off = raw[d];
+            if (off as usize) >= max_per_block || prev_off.is_some_and(|p| off <= p) {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "non-monotonic or invalid pos block offset"));
+            }
+            prev_off = Some(off);
+            let start = u32::from_le_bytes(raw[d + 1..d + 5].try_into().expect("4")) as usize;
+            if i == 0 && start != 0 {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "pos block entry 0 must start at offset 0"));
+            }
+            let end = if i + 1 < count {
+                let nd = 1 + (i + 1) * 5;
+                u32::from_le_bytes(raw[nd + 1..nd + 5].try_into().expect("4")) as usize
+            } else {
+                payload.len()
+            };
+            if start > end || end > payload.len() {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt pos block directory span"));
+            }
+            let fpos = Self::decode_payload_slice(&payload[start..end])?;
+            entries.push((off, fpos));
+        }
+        Ok(Self { entries })
+    }
+
+    /// O(log count) binary search inside the raw `PosBlock` directory decoding ONLY `target_offset`!
+    fn find_doc_positions(raw: &[u8], target_offset: u8) -> Result<Option<TermFieldPositions>> {
+        if raw.is_empty() {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "empty pos block"));
+        }
+        let count = raw[0] as usize;
+        let max_per_block = 1usize << BLOCK_SHIFT;
+        if count == 0 || count > max_per_block {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid pos block count"));
+        }
+        let dir_end = 1 + count * 5;
+        if raw.len() < dir_end {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated pos block directory"));
+        }
+        let mut lo = 0usize;
+        let mut hi = count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let off = raw[1 + mid * 5];
+            match off.cmp(&target_offset) {
+                Ordering::Less => lo = mid + 1,
+                Ordering::Greater => hi = mid,
+                Ordering::Equal => {
+                    let payload = &raw[dir_end..];
+                    let d = 1 + mid * 5;
+                    let start = u32::from_le_bytes(raw[d + 1..d + 5].try_into().expect("4")) as usize;
+                    if mid == 0 && start != 0 {
+                        return Err(ElmdbError::new(ErrorCode::Corrupted, "pos block entry 0 must start at offset 0"));
+                    }
+                    let end = if mid + 1 < count {
+                        let nd = 1 + (mid + 1) * 5;
+                        u32::from_le_bytes(raw[nd + 1..nd + 5].try_into().expect("4")) as usize
+                    } else {
+                        payload.len()
+                    };
+                    if start > end || end > payload.len() {
+                        return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt pos block directory span"));
+                    }
+                    return Ok(Some(Self::decode_payload_slice(&payload[start..end])?));
+                }
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -509,6 +821,15 @@ fn block_key(term: &str, bucket: u64) -> Vec<u8> {
     k
 }
 
+fn pos_key(term: &str, bucket: u64) -> Vec<u8> {
+    let mut k = Vec::with_capacity(1 + term.len() + 1 + 8);
+    k.push(TAG_POS);
+    k.extend_from_slice(term.as_bytes());
+    k.push(0x00);
+    k.extend_from_slice(&bucket.to_be_bytes());
+    k
+}
+
 fn doc_key(key: EntityKey) -> [u8; 9] {
     let mut k = [0u8; 9];
     k[0] = TAG_DOCS;
@@ -624,7 +945,7 @@ fn recompute_dict_bounds_from_blocks<R: KvRead>(txn: &R, db: SubDbHandle, term: 
         if k.len() != prefix.len() + 8 || !k.starts_with(&prefix) {
             break;
         }
-        let (btf, blen, _) = PostingBlock::decode_header(v)?;
+        let (btf, blen, _, _) = PostingBlock::decode_header(v)?;
         max_tf = max_tf.max(btf);
         min_len = min_len.min(blen);
         step = cur.next()?;
@@ -662,7 +983,7 @@ fn remove_stored_doc<W: KvMut>(
         }
     }
 
-    // Remove postings & update dict.
+    // Remove postings, positional skip entries & update dict.
     for (term, old_wtf, _) in &old_doc.terms {
         let bk = block_key(term, bucket);
         if let Some(raw) = txn.get(db, &bk)?.map(ToOwned::to_owned) {
@@ -674,6 +995,18 @@ fn remove_stored_doc<W: KvMut>(
                 } else {
                     blk.recompute_bounds();
                     txn.put(db, &bk, &blk.encode())?;
+                }
+            }
+        }
+        let pk = pos_key(term, bucket);
+        if let Some(raw) = txn.get(db, &pk)?.map(ToOwned::to_owned) {
+            let mut pblk = PosBlock::decode(&raw)?;
+            if let Ok(idx) = pblk.entries.binary_search_by_key(&offset, |&(o, _)| o) {
+                pblk.entries.remove(idx);
+                if pblk.entries.is_empty() {
+                    txn.del(db, &pk)?;
+                } else {
+                    txn.put(db, &pk, &pblk.encode())?;
                 }
             }
         }
@@ -726,8 +1059,8 @@ fn insert_stored_doc<W: KvMut>(
     }
     txn.put(db, &lk, &encode_length_block(&entries))?;
 
-    // Insert postings & update dict.
-    for (term, wtf, _) in &doc.terms {
+    // Insert postings, positional skip entries & update dict.
+    for (term, wtf, fpos) in &doc.terms {
         let bk = block_key(term, bucket);
         let mut blk = match txn.get(db, &bk)?.map(ToOwned::to_owned) {
             Some(raw) => PostingBlock::decode(&raw)?,
@@ -740,6 +1073,17 @@ fn insert_stored_doc<W: KvMut>(
         }
         blk.recompute_bounds();
         txn.put(db, &bk, &blk.encode())?;
+
+        let pk = pos_key(term, bucket);
+        let mut pblk = match txn.get(db, &pk)?.map(ToOwned::to_owned) {
+            Some(raw) => PosBlock::decode(&raw)?,
+            None => PosBlock { entries: Vec::new() },
+        };
+        match pblk.entries.binary_search_by_key(&offset, |&(o, _)| o) {
+            Ok(idx) => pblk.entries[idx].1 = fpos.clone(),
+            Err(idx) => pblk.entries.insert(idx, (offset, fpos.clone())),
+        }
+        txn.put(db, &pk, &pblk.encode())?;
 
         let dk = dict_key(term);
         let mut entry = match txn.get(db, &dk)?.map(ToOwned::to_owned) {
@@ -929,7 +1273,137 @@ pub fn matches_phrase<R: KvRead>(txn: &R, db: SubDbHandle, key: EntityKey, phras
     matches_phrase_positions(txn, db, key, &positioned)
 }
 
-/// Checks whether document `key` contains `(term, relative_position)` phrase terms within the same field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PhraseCheck {
+    Matched,
+    NotMatched,
+    /// At least one phrase term has no `TAG_POS` block in this 128-doc bucket, so NO doc in this bucket can match.
+    BucketEmpty,
+}
+
+type CachedPosBucket<'a> = Option<(u64, Option<&'a [u8]>)>;
+
+/// Zero-zstd positional phrase verifier backed by per-term per-bucket `TAG_POS` skip blocks
+/// with a single-slot borrowed-slice cache per unique phrase term.
+struct PhraseVerifier<'a> {
+    unique_terms: Vec<String>,
+    /// `(unique_term_idx, relative_position)` in phrase order.
+    slots: Vec<(usize, u32)>,
+    /// Per-unique-term `(cached_bucket, borrowed TAG_POS slice)` cache.
+    cache: Vec<CachedPosBucket<'a>>,
+}
+
+impl<'a> PhraseVerifier<'a> {
+    /// Returns `Ok(None)` if any phrase term is absent from `TAG_DICT` (`doc_freq == 0`), proving zero matches!
+    fn open<R: KvRead>(txn: &'a R, db: SubDbHandle, phrase_terms: &[(String, u32)]) -> Result<Option<Self>> {
+        let mut unique_terms: Vec<String> = Vec::new();
+        let mut index_by_term: FxHashMap<&str, usize> = FxHashMap::default();
+        let mut slots: Vec<(usize, u32)> = Vec::with_capacity(phrase_terms.len());
+        for (term, rel_pos) in phrase_terms {
+            let idx = if let Some(&existing) = index_by_term.get(term.as_str()) {
+                existing
+            } else {
+                let Some(raw) = txn.get(db, &dict_key(term))? else {
+                    return Ok(None);
+                };
+                if TermDictEntry::decode(raw)?.doc_freq == 0 {
+                    return Ok(None);
+                }
+                let idx = unique_terms.len();
+                unique_terms.push(term.clone());
+                index_by_term.insert(term.as_str(), idx);
+                idx
+            };
+            slots.push((idx, *rel_pos));
+        }
+        let cache = vec![None; unique_terms.len()];
+        Ok(Some(Self { unique_terms, slots, cache }))
+    }
+
+    fn check_doc<R: KvRead>(&mut self, txn: &'a R, db: SubDbHandle, key: EntityKey) -> Result<PhraseCheck> {
+        if self.slots.is_empty() {
+            return Ok(PhraseCheck::Matched);
+        }
+        let bucket = key.0 >> BLOCK_SHIFT;
+        let offset = (key.0 & ((1u64 << BLOCK_SHIFT) - 1)) as u8;
+
+        // 1. Ensure every unique phrase term has a `TAG_POS` block in `bucket` (zero-copy cached!).
+        for i in 0..self.unique_terms.len() {
+            let raw_opt = match self.cache[i] {
+                Some((cached_b, cached_raw)) if cached_b == bucket => cached_raw,
+                _ => {
+                    let fetched = txn.get(db, &pos_key(&self.unique_terms[i], bucket))?;
+                    self.cache[i] = Some((bucket, fetched));
+                    fetched
+                }
+            };
+            if raw_opt.is_none() {
+                return Ok(PhraseCheck::BucketEmpty);
+            }
+        }
+
+        // 2. Single-term phrase: just check presence in `PosBlock` via O(log count) binary search.
+        if self.slots.len() == 1 {
+            let raw0 = self.cache[self.slots[0].0].expect("populated").1.expect("non-empty");
+            return Ok(if PosBlock::find_doc_positions(raw0, offset)?.is_some() {
+                PhraseCheck::Matched
+            } else {
+                PhraseCheck::NotMatched
+            });
+        }
+
+        // 3. Decode positions ONLY for `offset` across each unique phrase term (aborting early on miss!).
+        let mut decoded_unique: Vec<TermFieldPositions> = Vec::with_capacity(self.unique_terms.len());
+        for i in 0..self.unique_terms.len() {
+            let raw = self.cache[i].expect("populated").1.expect("non-empty");
+            let Some(fpos) = PosBlock::find_doc_positions(raw, offset)? else {
+                return Ok(PhraseCheck::NotMatched);
+            };
+            decoded_unique.push(fpos);
+        }
+
+        let (first_u, first_rel) = self.slots[0];
+        for (fi, first_positions) in &decoded_unique[first_u] {
+            let mut field_pos_lists: Vec<(u32, &[u32])> = Vec::with_capacity(self.slots.len());
+            field_pos_lists.push((first_rel, first_positions.as_slice()));
+            let mut all_in_field = true;
+            for &(u_idx, rel_pos) in &self.slots[1..] {
+                if let Some((_, ps)) = decoded_unique[u_idx].iter().find(|(f, _)| f == fi) {
+                    field_pos_lists.push((rel_pos, ps.as_slice()));
+                } else {
+                    all_in_field = false;
+                    break;
+                }
+            }
+            if !all_in_field {
+                continue;
+            }
+            for &start_pos in field_pos_lists[0].1 {
+                let Some(anchor) = start_pos.checked_sub(first_rel) else {
+                    continue;
+                };
+                let mut matched = true;
+                for &(rel_pos, ps) in &field_pos_lists[1..] {
+                    let Some(target) = anchor.checked_add(rel_pos) else {
+                        matched = false;
+                        break;
+                    };
+                    if ps.binary_search(&target).is_err() {
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched {
+                    return Ok(PhraseCheck::Matched);
+                }
+            }
+        }
+        Ok(PhraseCheck::NotMatched)
+    }
+}
+
+/// Checks whether document `key` contains `(term, relative_position)` phrase terms within the same field
+/// using `TAG_POS` O(log count) positional skip blocks (zero `StoredDoc` zstd decompression!).
 pub fn matches_phrase_positions<R: KvRead>(
     txn: &R,
     db: SubDbHandle,
@@ -939,57 +1413,10 @@ pub fn matches_phrase_positions<R: KvRead>(
     if phrase_terms.is_empty() {
         return Ok(true);
     }
-    let Some(raw) = txn.get(db, &doc_key(key))? else {
+    let Some(mut verifier) = PhraseVerifier::open(txn, db, phrase_terms)? else {
         return Ok(false);
     };
-    let doc = StoredDoc::decode(raw)?;
-    if phrase_terms.len() == 1 {
-        return Ok(doc.terms.binary_search_by(|(t, _, _)| t.as_str().cmp(phrase_terms[0].0.as_str())).is_ok());
-    }
-    // Map each phrase term to its `(rel_pos, per-field position lists)`.
-    type FieldPosSlice<'a> = &'a [(u8, Vec<u32>)];
-    let mut lists: Vec<(u32, FieldPosSlice<'_>)> = Vec::with_capacity(phrase_terms.len());
-    for (pt, rel_pos) in phrase_terms {
-        let Ok(idx) = doc.terms.binary_search_by(|(t, _, _)| t.as_str().cmp(pt.as_str())) else {
-            return Ok(false);
-        };
-        lists.push((*rel_pos, &doc.terms[idx].2));
-    }
-    let first_rel = lists[0].0;
-    // Check each field present in the first term.
-    for (fi, first_positions) in lists[0].1 {
-        let mut field_pos_lists: Vec<(u32, &[u32])> = Vec::with_capacity(lists.len());
-        field_pos_lists.push((first_rel, first_positions.as_slice()));
-        let mut all_in_field = true;
-        for &(rel_pos, other) in &lists[1..] {
-            if let Some((_, ps)) = other.iter().find(|(f, _)| f == fi) {
-                field_pos_lists.push((rel_pos, ps.as_slice()));
-            } else {
-                all_in_field = false;
-                break;
-            }
-        }
-        if !all_in_field {
-            continue;
-        }
-        for &start_pos in field_pos_lists[0].1 {
-            let Some(anchor) = start_pos.checked_sub(first_rel) else {
-                continue;
-            };
-            let mut matched = true;
-            for &(rel_pos, ps) in &field_pos_lists[1..] {
-                let target = anchor.saturating_add(rel_pos);
-                if ps.binary_search(&target).is_err() {
-                    matched = false;
-                    break;
-                }
-            }
-            if matched {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
+    Ok(verifier.check_doc(txn, db, key)? == PhraseCheck::Matched)
 }
 
 /// Scored BM25F search hit.
@@ -1029,13 +1456,14 @@ const MAX_VALID_BUCKET: u64 = 1u64 << (64 - BLOCK_SHIFT);
 /// Maximum number of dictionary terms expanded per query token when `prefix: true`.
 pub const MAX_PREFIX_EXPANSIONS: usize = 64;
 
-/// Block-Max WAND cursor over a single term's posting blocks.
+/// Block-Max WAND cursor over a single term's BP128 posting blocks.
 struct BmwTermCursor {
-    term: String,
+    /// Reusable LMDB lookup key buffer `[TAG_BLOCK, term..., 0x00, bucket(8B BE)]` (zero alloc per block!).
+    key_buf: Vec<u8>,
     idf: f64,
     term_ub: f64,
-    /// `(bucket, max_weighted_tf, min_weighted_doc_len)` — raw block payloads are fetched lazily from `txn`!
-    blocks: Vec<(u64, u32, u64)>,
+    /// `(bucket, max_weighted_tf, min_weighted_doc_len, max_doc_offset)` — raw BP128 frames are fetched lazily!
+    blocks: Vec<(u64, u32, u64, u8)>,
     block_idx: usize,
     decoded_block_idx: Option<usize>,
     decoded: Vec<Posting>,
@@ -1076,22 +1504,25 @@ impl BmwTermCursor {
                 if bucket >= MAX_VALID_BUCKET {
                     return Err(ElmdbError::new(ErrorCode::Corrupted, "posting block bucket out of u64 key range"));
                 }
-                let (max_tf, min_len, _) = PostingBlock::decode_header(v)?;
-                blocks.push((bucket, max_tf, min_len));
+                let (max_tf, min_len, max_doc_offset, _) = PostingBlock::decode_header(v)?;
+                blocks.push((bucket, max_tf, min_len, max_doc_offset));
                 step = cur.next()?;
             }
         }
         if blocks.is_empty() {
             return Ok(None);
         }
+        let mut key_buf = Vec::with_capacity(prefix.len() + 8);
+        key_buf.extend_from_slice(&prefix);
+        key_buf.extend_from_slice(&0u64.to_be_bytes());
         let mut c = Self {
-            term: term.to_owned(),
+            key_buf,
             idf,
             term_ub,
             blocks,
             block_idx: 0,
             decoded_block_idx: None,
-            decoded: Vec::new(),
+            decoded: Vec::with_capacity(128),
             post_idx: 0,
             cur_doc: None,
             cur_posting: None,
@@ -1115,30 +1546,37 @@ impl BmwTermCursor {
 
     fn block_ub_at(&self, target: EntityKey, avgdl: f64) -> f64 {
         let target_bucket = target.0 >> BLOCK_SHIFT;
-        let idx = self.blocks[self.block_idx..].partition_point(|(b, _, _)| *b < target_bucket) + self.block_idx;
+        let idx = self.blocks[self.block_idx..].partition_point(|(b, _, _, _)| *b < target_bucket) + self.block_idx;
         if idx >= self.blocks.len() || self.blocks[idx].0 != target_bucket {
             return 0.0;
         }
-        let (_, max_tf, min_len) = self.blocks[idx];
+        let (_, max_tf, min_len, _) = self.blocks[idx];
         bm25_term_score(self.idf, max_tf, min_len, avgdl)
     }
 
     fn block_end_covering(&self, target: EntityKey) -> u64 {
         let target_bucket = target.0 >> BLOCK_SHIFT;
-        let idx = self.blocks[self.block_idx..].partition_point(|(b, _, _)| *b < target_bucket) + self.block_idx;
+        let idx = self.blocks[self.block_idx..].partition_point(|(b, _, _, _)| *b < target_bucket) + self.block_idx;
         if idx >= self.blocks.len() {
             return u64::MAX;
         }
-        let b = self.blocks[idx].0;
+        let (b, _, _, max_off) = self.blocks[idx];
         if b == target_bucket {
-            (b << BLOCK_SHIFT) | ((1u64 << BLOCK_SHIFT) - 1)
+            let end_in_block = (b << BLOCK_SHIFT) | (max_off as u64);
+            if end_in_block >= target.0 {
+                end_in_block
+            } else if idx + 1 < self.blocks.len() {
+                (self.blocks[idx + 1].0 << BLOCK_SHIFT).saturating_sub(1)
+            } else {
+                u64::MAX
+            }
         } else {
             // Next block starts strictly after target_bucket; safe to jump to start of that block - 1.
             (b << BLOCK_SHIFT).saturating_sub(1)
         }
     }
 
-    /// Advances cursor to the smallest `EntityKey >= target`, skipping entire blocks without decoding or reading them.
+    /// Advances cursor to the smallest `EntityKey >= target`, skipping entire BP128 blocks without decoding them.
     fn advance_to<R: KvRead>(&mut self, txn: &R, db: SubDbHandle, target: EntityKey) -> Result<()> {
         if let Some(cur) = self.cur_doc
             && cur >= target
@@ -1148,7 +1586,7 @@ impl BmwTermCursor {
         let target_bucket = target.0 >> BLOCK_SHIFT;
         if self.block_idx < self.blocks.len() && self.blocks[self.block_idx].0 < target_bucket {
             let new_idx =
-                self.blocks[self.block_idx..].partition_point(|(b, _, _)| *b < target_bucket) + self.block_idx;
+                self.blocks[self.block_idx..].partition_point(|(b, _, _, _)| *b < target_bucket) + self.block_idx;
             if new_idx > self.block_idx {
                 let skipped = new_idx - self.block_idx - usize::from(self.decoded_block_idx == Some(self.block_idx));
                 self.blocks_pruned += skipped;
@@ -1159,26 +1597,39 @@ impl BmwTermCursor {
         }
 
         while self.block_idx < self.blocks.len() {
-            let bucket = self.blocks[self.block_idx].0;
+            let (bucket, _, _, max_off) = self.blocks[self.block_idx];
+            if bucket == target_bucket && ((bucket << BLOCK_SHIFT) | (max_off as u64)) < target.0 {
+                // Header `max_doc_offset` proves no doc >= target exists in this block — skip without decoding!
+                if self.decoded_block_idx != Some(self.block_idx) {
+                    self.blocks_pruned += 1;
+                }
+                self.block_idx += 1;
+                self.decoded_block_idx = None;
+                self.post_idx = 0;
+                continue;
+            }
             if self.decoded_block_idx != Some(self.block_idx) {
+                let klen = self.key_buf.len();
+                self.key_buf[klen - 8..].copy_from_slice(&bucket.to_be_bytes());
                 let raw = txn
-                    .get(db, &block_key(&self.term, bucket))?
+                    .get(db, &self.key_buf)?
                     .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing posting block during BMW scan"))?;
-                let blk = PostingBlock::decode(raw)?;
-                self.decoded = blk.postings;
+                PostingBlock::decode_into(raw, &mut self.decoded)?;
                 self.decoded_block_idx = Some(self.block_idx);
                 self.post_idx = 0;
             }
             let base = bucket << BLOCK_SHIFT;
-            while self.post_idx < self.decoded.len() {
+            if bucket == target_bucket {
+                let target_off = (target.0 & ((1u64 << BLOCK_SHIFT) - 1)) as u8;
+                let idx = self.decoded[self.post_idx..].partition_point(|p| p.offset < target_off) + self.post_idx;
+                self.post_idx = idx;
+            }
+            if self.post_idx < self.decoded.len() {
                 let p = self.decoded[self.post_idx];
                 let ek = EntityKey(base | (p.offset as u64));
-                if ek >= target {
-                    self.cur_doc = Some(ek);
-                    self.cur_posting = Some(p);
-                    return Ok(());
-                }
-                self.post_idx += 1;
+                self.cur_doc = Some(ek);
+                self.cur_posting = Some(p);
+                return Ok(());
             }
             self.block_idx += 1;
             self.decoded_block_idx = None;
@@ -1409,6 +1860,23 @@ pub fn search_bmw_with_prefix<R: KvRead>(
     prefix: bool,
     candidates: Option<&FxHashSet<EntityKey>>,
 ) -> Result<(Vec<TextHit>, BmwSearchStats)> {
+    search_bmw_full(txn, db, query, stem_lang, top_k, require_all, prefix, None, candidates)
+}
+
+/// Single-pass Block-Max WAND BM25F search supporting optional dictionary prefix expansion (`prefix: true`)
+/// AND inline zero-zstd positional phrase verification via `TAG_POS` skip blocks (zero widening retries!).
+#[allow(clippy::too_many_arguments)]
+pub fn search_bmw_full<R: KvRead>(
+    txn: &R,
+    db: SubDbHandle,
+    query: &str,
+    stem_lang: Option<&str>,
+    top_k: usize,
+    require_all: bool,
+    prefix: bool,
+    phrase: Option<&[(String, u32)]>,
+    candidates: Option<&FxHashSet<EntityKey>>,
+) -> Result<(Vec<TextHit>, BmwSearchStats)> {
     if top_k == 0 {
         return Ok((Vec::new(), BmwSearchStats::default()));
     }
@@ -1420,6 +1888,14 @@ pub fn search_bmw_with_prefix<R: KvRead>(
         return Ok((Vec::new(), BmwSearchStats::default()));
     }
     let avgdl = (stats.total_weighted_len as f64 / stats.doc_count as f64).max(1.0);
+
+    let mut phrase_verifier = match phrase {
+        Some(pt) if !pt.is_empty() => match PhraseVerifier::open(txn, db, pt)? {
+            Some(v) => Some(v),
+            None => return Ok((Vec::new(), BmwSearchStats::default())),
+        },
+        _ => None,
+    };
 
     let (analyzed, had_oversized) = analyze_query_terms(query, stem_lang);
     if require_all && had_oversized {
@@ -1578,31 +2054,59 @@ pub fn search_bmw_with_prefix<R: KvRead>(
 
         if cursors[0].cur_doc() == Some(pivot_doc) {
             // All cursors in `0..=pivot_idx` are aligned on `pivot_doc`!
+            let mut skip_bucket = false;
             let allowed = candidates.is_none_or(|set| set.contains(&pivot_doc));
             if allowed {
-                let mut score = 0.0;
-                for c in &cursors[..=pivot_idx] {
-                    score += c.score_at(pivot_doc, avgdl);
-                }
-                search_stats.docs_scored += 1;
-                let candidate = HeapHit { score, key: pivot_doc };
-                if heap.len() < top_k {
-                    heap.push(candidate);
-                } else if candidate.cmp(heap.peek().unwrap()) == Ordering::Less {
-                    heap.pop();
-                    heap.push(candidate);
-                }
-            }
-            match pivot_doc.0.checked_add(1) {
-                Some(next_id) => {
-                    let next_doc = EntityKey(next_id);
-                    for c in &mut cursors[..=pivot_idx] {
-                        c.advance_to(txn, db, next_doc)?;
+                let phrase_ok = match &mut phrase_verifier {
+                    Some(v) => match v.check_doc(txn, db, pivot_doc)? {
+                        PhraseCheck::Matched => true,
+                        PhraseCheck::NotMatched => false,
+                        PhraseCheck::BucketEmpty => {
+                            skip_bucket = true;
+                            false
+                        }
+                    },
+                    None => true,
+                };
+                if phrase_ok {
+                    let mut score = 0.0;
+                    for c in &cursors[..=pivot_idx] {
+                        score += c.score_at(pivot_doc, avgdl);
+                    }
+                    search_stats.docs_scored += 1;
+                    let candidate = HeapHit { score, key: pivot_doc };
+                    if heap.len() < top_k {
+                        heap.push(candidate);
+                    } else if candidate.cmp(heap.peek().unwrap()) == Ordering::Less {
+                        heap.pop();
+                        heap.push(candidate);
                     }
                 }
-                None => {
-                    for c in &mut cursors[..=pivot_idx] {
+            }
+            if skip_bucket {
+                let next_bucket = (pivot_doc.0 >> BLOCK_SHIFT) + 1;
+                if next_bucket < MAX_VALID_BUCKET {
+                    let next_doc = EntityKey(next_bucket << BLOCK_SHIFT);
+                    for c in &mut cursors {
+                        c.advance_to(txn, db, next_doc)?;
+                    }
+                } else {
+                    for c in &mut cursors {
                         c.exhaust();
+                    }
+                }
+            } else {
+                match pivot_doc.0.checked_add(1) {
+                    Some(next_id) => {
+                        let next_doc = EntityKey(next_id);
+                        for c in &mut cursors[..=pivot_idx] {
+                            c.advance_to(txn, db, next_doc)?;
+                        }
+                    }
+                    None => {
+                        for c in &mut cursors[..=pivot_idx] {
+                            c.exhaust();
+                        }
                     }
                 }
             }
@@ -1866,28 +2370,124 @@ mod tests {
         let err = StoredDoc::decode(&bad_doc).unwrap_err();
         assert_eq!(err.code, ErrorCode::Corrupted);
 
-        // 2. PostingBlock with offset >= 128 must fail closed!
+        // 2. BP128 PostingBlock with max_doc_offset >= 128 must fail closed!
         let mut bad_blk = Vec::new();
         bad_blk.extend_from_slice(&1u32.to_le_bytes()); // max_tf
         bad_blk.extend_from_slice(&1u64.to_le_bytes()); // min_len
-        bad_blk.extend_from_slice(&1u16.to_le_bytes()); // count = 1
-        bad_blk.push(128u8); // out-of-bounds offset (>= 1 << BLOCK_SHIFT)
-        write_varint(1, &mut bad_blk);
-        write_varint(1, &mut bad_blk);
+        bad_blk.push(128u8); // out-of-bounds max_doc_offset (>= 1 << BLOCK_SHIFT)
+        bad_blk.push(1u8); // count = 1
+        bad_blk.push(0u8); // first_offset
+        bad_blk.push(0u8); // bw_delta
+        bad_blk.push(1u8); // bw_tf
+        bad_blk.push(1u8); // bw_len
+        bad_blk.push(1u8); // tf = 1
+        bad_blk.push(1u8); // len = 1
         assert_eq!(PostingBlock::decode(&bad_blk).unwrap_err().code, ErrorCode::Corrupted);
 
-        // 3. PostingBlock with duplicate offset (delta == 0 on i > 0) must fail closed!
+        // 3. BP128 PostingBlock with duplicate offset (delta == 0 on i > 0) must fail closed!
         let mut dup_blk = Vec::new();
         dup_blk.extend_from_slice(&1u32.to_le_bytes());
         dup_blk.extend_from_slice(&1u64.to_le_bytes());
-        dup_blk.extend_from_slice(&2u16.to_le_bytes());
-        dup_blk.push(5u8);
-        write_varint(1, &mut dup_blk);
-        write_varint(1, &mut dup_blk);
-        dup_blk.push(0u8); // zero delta on 2nd entry
-        write_varint(1, &mut dup_blk);
-        write_varint(1, &mut dup_blk);
+        dup_blk.push(5u8); // max_doc_offset
+        dup_blk.push(2u8); // count = 2
+        dup_blk.push(5u8); // first_offset = 5
+        dup_blk.push(0u8); // bw_delta = 0 => delta[0] == 0 (duplicate!)
+        dup_blk.push(1u8); // bw_tf = 1
+        dup_blk.push(1u8); // bw_len = 1
+        dup_blk.push(0b11u8); // tfs = [1, 1]
+        dup_blk.push(0b11u8); // lens = [1, 1]
         assert_eq!(PostingBlock::decode(&dup_blk).unwrap_err().code, ErrorCode::Corrupted);
+
+        // 4. BP128 round-trip, compression density, and trailing padding rejection!
+        let mut dense = PostingBlock {
+            max_weighted_tf: 0,
+            min_weighted_doc_len: u64::MAX,
+            postings: (0u8..128)
+                .map(|i| Posting { offset: i, weighted_tf: (i as u32 % 15) + 1, weighted_doc_len: 40 + (i as u64) })
+                .collect(),
+        };
+        dense.recompute_bounds();
+        let encoded = dense.encode();
+        assert!(encoded.len() <= 240, "BP128 128-doc block should be <= 240 B, got {}", encoded.len());
+        assert_eq!(PostingBlock::decode(&encoded).unwrap(), dense);
+        // Flip unused high padding bit in a non-byte-aligned block -> must fail closed!
+        // `lens = [10, 17]` uses `bw_len = 5` -> 10 bits in 2 bytes (6 unused trailing padding bits).
+        let mut padded = PostingBlock {
+            max_weighted_tf: 3,
+            min_weighted_doc_len: 10,
+            postings: vec![
+                Posting { offset: 2, weighted_tf: 3, weighted_doc_len: 10 },
+                Posting { offset: 5, weighted_tf: 2, weighted_doc_len: 17 },
+            ],
+        };
+        padded.recompute_bounds();
+        let mut bad_pad = padded.encode();
+        *bad_pad.last_mut().unwrap() |= 0x80;
+        assert_eq!(PostingBlock::decode(&bad_pad).unwrap_err().code, ErrorCode::Corrupted);
+
+        // 5. PosBlock binary-search lookup & corruption rejection!
+        let pblk = PosBlock {
+            entries: vec![
+                (3, vec![(0, vec![1, 5, 12]), (1, vec![0])]),
+                (47, vec![(0, vec![2, 9])]),
+                (127, vec![(2, vec![100, 101])]),
+            ],
+        };
+        let praw = pblk.encode();
+        assert_eq!(PosBlock::decode(&praw).unwrap(), pblk);
+        assert_eq!(PosBlock::find_doc_positions(&praw, 47).unwrap(), Some(vec![(0, vec![2, 9])]));
+        assert_eq!(PosBlock::find_doc_positions(&praw, 48).unwrap(), None);
+        assert_eq!(PosBlock::find_doc_positions(&praw, 127).unwrap(), Some(vec![(2, vec![100, 101])]));
+        // Empty, truncated, non-zero-start, or non-monotonic PosBlock must fail closed.
+        assert_eq!(PosBlock::decode(&[]).unwrap_err().code, ErrorCode::Corrupted);
+        assert_eq!(PosBlock::find_doc_positions(&praw[..3], 3).unwrap_err().code, ErrorCode::Corrupted);
+        let mut bad_start = praw.clone();
+        bad_start[2..6].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(PosBlock::decode(&bad_start).unwrap_err().code, ErrorCode::Corrupted);
+        let mut bad_mono = praw.clone();
+        bad_mono[6] = 3; // duplicate offset == entry 0's offset 3
+        assert_eq!(PosBlock::decode(&bad_mono).unwrap_err().code, ErrorCode::Corrupted);
+        let mut bad_span = praw.clone();
+        bad_span[7..11].copy_from_slice(&999u32.to_le_bytes());
+        assert_eq!(PosBlock::decode(&bad_span).unwrap_err().code, ErrorCode::Corrupted);
+
+        // 6. `unpack_bits_slice` edge widths (`0, 7, 32, 33, 64`) & corruption checks + BP128 header bounds.
+        let mut out = [0u64; 4];
+        unpack_bits_slice(&[], &mut out[..0], 7).unwrap();
+        assert_eq!(unpack_bits_slice(&[1], &mut out[..0], 7).unwrap_err().code, ErrorCode::Corrupted);
+        unpack_bits_slice(&[], &mut out[..2], 0).unwrap();
+        assert_eq!(&out[..2], &[0, 0]);
+        assert_eq!(unpack_bits_slice(&[0], &mut out[..2], 0).unwrap_err().code, ErrorCode::Corrupted);
+        assert_eq!(unpack_bits_slice(&[0], &mut out[..2], 8).unwrap_err().code, ErrorCode::Corrupted);
+
+        for (w, vals) in [
+            (7u8, [0u64, 1, 63, 127]),
+            (32u8, [0u64, 1, 0x1234_5678, u32::MAX as u64]),
+            (33u8, [0u64, 1, 1u64 << 32, (1u64 << 33) - 1]),
+            (64u8, [0u64, 1, 0x0123_4567_89AB_CDEF, u64::MAX]),
+        ] {
+            let mut packed = Vec::new();
+            pack_bits(&vals, w, &mut packed);
+            let mut dec = [0u64; 4];
+            unpack_bits_slice(&packed, &mut dec, w).unwrap();
+            assert_eq!(dec, vals, "width={w}");
+        }
+        // Invalid BP128 headers: count=0, bw_delta>7, bw_tf>32, bw_len>64, max_doc_offset mismatch.
+        let mut h_bad = padded.encode();
+        h_bad[13] = 0;
+        assert_eq!(PostingBlock::decode(&h_bad).unwrap_err().code, ErrorCode::Corrupted);
+        let mut h_bwd = padded.encode();
+        h_bwd[15] = 8;
+        assert_eq!(PostingBlock::decode(&h_bwd).unwrap_err().code, ErrorCode::Corrupted);
+        let mut h_bwt = padded.encode();
+        h_bwt[16] = 33;
+        assert_eq!(PostingBlock::decode(&h_bwt).unwrap_err().code, ErrorCode::Corrupted);
+        let mut h_bwl = padded.encode();
+        h_bwl[17] = 65;
+        assert_eq!(PostingBlock::decode(&h_bwl).unwrap_err().code, ErrorCode::Corrupted);
+        let mut h_max = padded.encode();
+        h_max[12] = 6; // actual last offset is 5
+        assert_eq!(PostingBlock::decode(&h_max).unwrap_err().code, ErrorCode::Corrupted);
     }
 
     #[test]

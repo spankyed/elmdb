@@ -650,8 +650,8 @@ impl CompiledSchema {
                             errors.push(format!("{path}: dims must be 1..=16384"));
                             continue;
                         }
-                        if !matches!(quantization.as_str(), "sq8" | "f16" | "f32") {
-                            errors.push(format!("{path}: quantization must be sq8, f16, or f32"));
+                        if !matches!(quantization.as_str(), "sq8" | "sq4" | "f16" | "f32") {
+                            errors.push(format!("{path}: quantization must be sq8, sq4, f16, or f32"));
                             continue;
                         }
                         let mut fids = Vec::with_capacity(fields.len());

@@ -61,6 +61,10 @@ pub trait KvRead {
     fn is_read_only(&self) -> bool {
         false
     }
+    /// Returns the count of un-reclaimed freelist pages visible to this snapshot (`0` for non-LMDB backends).
+    fn freelist_pages(&self) -> Result<u64, StorageError> {
+        Ok(0)
+    }
     /// Opens an already-existing named sub-DB visible in this transaction (`Ok(None)` if absent).
     fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError>;
 }
@@ -283,5 +287,6 @@ mod kv_read_default_tests {
     #[test]
     fn default_kv_read_is_read_only_is_false() {
         assert!(!DummyRw.is_read_only());
+        assert_eq!(DummyRw.freelist_pages().unwrap(), 0);
     }
 }

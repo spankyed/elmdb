@@ -53,6 +53,14 @@ export interface AfterClock {
 // @public
 export function asEntityId<TName extends string>(id: string): EARS.EntityId<TName>;
 
+// @public
+export interface AutoMaintainOptions {
+    readonly activeDelayMs?: number;
+    readonly idleIntervalMs?: number;
+    readonly maxEntities?: number;
+    readonly onError?: (error: EarsError) => void;
+}
+
 export { BatchResult }
 
 export { BatchSlot }
@@ -107,6 +115,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine;
 
 // @public
 export interface CreateEarsEngineOptions {
+    readonly autoMaintain?: AutoMaintainOptions;
     // (undocumented)
     readonly clock?: EarsClock | AfterClock;
     // (undocumented)

@@ -13,9 +13,12 @@ pub mod quant;
 
 pub use hnsw::{
     BackpressureHint, COMPACT_MIN_NODES, DEFAULT_DRAIN_BATCH, DrainResult, EXACT_SCAN_THRESHOLD, HNSW_EF_CONSTRUCTION,
-    HNSW_M, HNSW_M0, HNSW_MAX_LEVEL, HnswMeta, PENDING_BACKPRESSURE_THRESHOLD, SearchNearOpts, VectorHit,
+    HNSW_M, HNSW_M0, HNSW_MAX_LEVEL, HnswMeta, PENDING_BACKPRESSURE_THRESHOLD, SearchNearOpts, VectorHealth, VectorHit,
     VectorProjection, VectorStats, compact_now, compact_now_with_receipt, delete_entity_embeddings,
     deterministic_level, drain_pending_batch, drain_pending_batch_with_receipt, flush, read_entity_embeddings,
-    search_like, search_near, set_entity_embeddings, set_entity_embeddings_by_ext_id, stats,
+    search_like, search_near, set_entity_embeddings, set_entity_embeddings_by_ext_id, stats, vector_health_in_txn,
 };
-pub use quant::{QuantVec, Quantization, cosine_distance_f32, cosine_similarity_f32, f16_to_f32, f32_to_f16};
+pub use quant::{
+    PreparedQuery, QuantVec, QuantVecRef, Quantization, cosine_distance_f32, cosine_similarity_f32, f16_to_f32,
+    f32_to_f16,
+};
