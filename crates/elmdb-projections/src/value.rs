@@ -1239,6 +1239,8 @@ impl ValueIndexChunkCursor {
     /// active main key.
     #[inline]
     pub fn current_payload(&self) -> &[u8] {
+        // When `cur_main_key.len() == 1`, `&cur_main_key[1..]` is `&[]`, identical to the `else` branch.
+        // mutant-skip: replace > with >= in ValueIndexChunkCursor::current_payload
         if self.cur_main_key.len() > 1 { &self.cur_main_key[1..] } else { &[] }
     }
 
@@ -1722,6 +1724,61 @@ mod phase2_unit_tests {
         assert_eq!(encode_value_part(&ts_val, &mut ts_buf), ValuePartStatus::Ok);
         assert_eq!(ts_buf.len(), 13);
         assert_eq!(decode_value_part_with_hint(&ts_buf, ValueDecodeHint::Timestamp).unwrap(), (Some(ts_val), 13));
+
+        // Exact-length, truncated, and consumed-length checks (kills lines 232, 248, 258, 264, 294).
+        assert!(decode_value_part_with_hint(&[PART_NUMERIC; 10], ValueDecodeHint::Int).is_err());
+        assert!(decode_compound_numeric_pair(&[PART_NUMERIC; 10], 0).is_err());
+        assert!(decode_value_part_with_hint(&[PART_ENTITY_REF; 8], ValueDecodeHint::Ref).is_err());
+        let ref_9 = [PART_ENTITY_REF, 0, 0, 0, 0, 0, 0, 0, 7];
+        assert_eq!(
+            decode_value_part_with_hint(&ref_9, ValueDecodeHint::Ref).unwrap(),
+            (Some(CanonicalValue::EntityRef(7)), 9)
+        );
+        let mut s_buf = Vec::new();
+        assert_eq!(encode_value_part(&CanonicalValue::String("abc".into()), &mut s_buf), ValuePartStatus::Ok);
+        assert_eq!(
+            decode_value_part_with_hint(&s_buf, ValueDecodeHint::String).unwrap(),
+            (Some(CanonicalValue::String("abc".into())), 6)
+        );
+        let mut dr_buf = Vec::new();
+        assert_eq!(encode_value_part(&CanonicalValue::DanglingRef("abc".into()), &mut dr_buf), ValuePartStatus::Ok);
+        assert_eq!(
+            decode_value_part_with_hint(&dr_buf, ValueDecodeHint::Ref).unwrap(),
+            (Some(CanonicalValue::DanglingRef("abc".into())), 6)
+        );
+
+        // `compute_compound_bounds` exact 503-byte boundaries (kills lines 1087, 1105, 1115, 1184).
+        let s246 = CanonicalValue::String("a".repeat(246));
+        let s250 = CanonicalValue::String("b".repeat(250));
+        let s260 = CanonicalValue::String("c".repeat(260));
+        let s300 = CanonicalValue::String("d".repeat(300));
+        // `prefix.len() = 1 + (1+250+2) + (1+246+2) = 503` exact -> Range; `> 503` -> Unindexable.
+        assert!(matches!(compute_compound_bounds(&[&s250, &s246], TrailingBound::None), CompoundBounds::Range(_, _)));
+        assert_eq!(compute_compound_bounds(&[&s300, &s300], TrailingBound::None), CompoundBounds::Unindexable);
+        // Trailing Range `low`/`high`: `254 + 249 = 503` exact -> Range; `> 503` -> Unindexable.
+        assert!(matches!(
+            compute_compound_bounds(
+                &[&s250],
+                TrailingBound::Range { low: Some((&s246, true)), high: Some((&s246, true)) }
+            ),
+            CompoundBounds::Range(_, _)
+        ));
+        assert_eq!(
+            compute_compound_bounds(&[&s260], TrailingBound::Range { low: Some((&s260, true)), high: None }),
+            CompoundBounds::Unindexable
+        );
+        assert_eq!(
+            compute_compound_bounds(&[&s260], TrailingBound::Range { low: None, high: Some((&s260, true)) }),
+            CompoundBounds::Unindexable
+        );
+        // Trailing StartsWith: `254 + 1 + 248 = 503` exact -> Range; `> 503` -> Empty.
+        let p248 = "e".repeat(248);
+        let p260 = "f".repeat(260);
+        assert!(matches!(
+            compute_compound_bounds(&[&s250], TrailingBound::StartsWith(&p248)),
+            CompoundBounds::Range(_, _)
+        ));
+        assert_eq!(compute_compound_bounds(&[&s260], TrailingBound::StartsWith(&p260)), CompoundBounds::Empty);
     }
 
     #[test]
@@ -1868,5 +1925,16 @@ mod phase2_unit_tests {
         // Exhausting cursor flips `is_done()` to true.
         assert_eq!(cur.next_covered(&ro, db, 4, &mut out).unwrap(), 0);
         assert!(cur.is_done());
+
+        // Same boundary checks for `next_keys` with pre-populated `out` (`start_len == 2`, kills lines 1253-1265!).
+        let mut kcur = ValueIndexChunkCursor::new(vec![TAG_MAIN], vec![TAG_MAIN + 1], false);
+        assert_eq!(kcur.current_payload(), &[] as &[u8]);
+        let mut kout = vec![EntityKey(998), EntityKey(999)];
+        assert_eq!(kcur.next_keys(&ro, db, 1, &mut kout).unwrap(), 1);
+        assert_eq!(kout.len(), 3);
+        assert_eq!(kcur.next_keys(&ro, db, 5, &mut kout).unwrap(), 2);
+        assert_eq!(kout, vec![EntityKey(998), EntityKey(999), EntityKey(1), EntityKey(2), EntityKey(3)]);
+        assert_eq!(kcur.next_keys(&ro, db, 4, &mut kout).unwrap(), 0);
+        assert!(kcur.is_done());
     }
 }
