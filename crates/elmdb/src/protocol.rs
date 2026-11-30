@@ -1098,10 +1098,10 @@ pub struct Hit {
     pub score: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional))]
-    pub row: Option<Row>,
+    pub row: Option<Box<Row>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional, type = "Record<string, Array<[number, number, number]>>"))]
-    pub highlights: Option<SearchHighlights>,
+    pub highlights: Option<Box<SearchHighlights>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1852,8 +1852,8 @@ where
         QueryResult::Hits(hs) => {
             let mut hits = Vec::with_capacity(hs.len());
             for h in hs {
-                let row = h.row.map(|r| materialize_projected_row(schema, r, &mut lookup)).transpose()?;
-                hits.push(Hit { id: lookup(h.key)?, score: h.score, row, highlights: h.highlights });
+                let row = h.row.map(|r| materialize_projected_row(schema, r, &mut lookup).map(Box::new)).transpose()?;
+                hits.push(Hit { id: lookup(h.key)?, score: h.score, row, highlights: h.highlights.map(Box::new) });
             }
             QueryAnswerBody::Hits { hits }
         }

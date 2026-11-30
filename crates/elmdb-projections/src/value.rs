@@ -12,7 +12,10 @@
 
 use elmdb_engine::{EntityKey, FieldId, PackedRow, SystemDbs, read_packed_row};
 use elmdb_storage::{KvCursor, KvRead, SubDbHandle};
-use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode, Result, encode_numeric_index_key};
+use elmdb_wire::{
+    CanonicalValue, ElmdbError, ErrorCode, NUMERIC_INDEX_KEY_LEN, Result, decode_numeric_index_key,
+    decode_numeric_index_key_as_int, encode_numeric_index_key,
+};
 
 use crate::state::KvMut;
 
@@ -117,6 +120,182 @@ pub(crate) fn encode_order_preserving_bytes(bytes: &[u8], out: &mut Vec<u8>) {
     }
     out.push(0x00);
     out.push(0x00);
+}
+
+/// Decodes one order-preserving, zero-escaped byte sequence (`0x00 0xFF -> 0x00`, terminated by `0x00 0x00`).
+pub(crate) fn decode_order_preserving_bytes(bytes: &[u8]) -> Result<(Vec<u8>, usize)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x00 {
+            if i + 1 >= bytes.len() {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated escaped byte sequence"));
+            }
+            match bytes[i + 1] {
+                0x00 => return Ok((out, i + 2)),
+                0xFF => {
+                    out.push(0x00);
+                    i += 2;
+                }
+                other => {
+                    return Err(ElmdbError::new(
+                        ErrorCode::Corrupted,
+                        format!("invalid escape byte 0x{other:02x} in value index key"),
+                    ));
+                }
+            }
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    Err(ElmdbError::new(ErrorCode::Corrupted, "unterminated escaped byte sequence"))
+}
+
+/// Skips one self-delimiting encoded value part, returning the byte length consumed.
+fn skip_value_part(bytes: &[u8]) -> Result<usize> {
+    let Some(&tag) = bytes.first() else {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "empty value index part"));
+    };
+    match tag {
+        PART_BOOL => {
+            if bytes.len() < 2 {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated bool value part"));
+            }
+            Ok(2)
+        }
+        PART_NUMERIC => {
+            if bytes.len() < 1 + NUMERIC_INDEX_KEY_LEN {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated numeric value part"));
+            }
+            Ok(1 + NUMERIC_INDEX_KEY_LEN)
+        }
+        PART_TIMESTAMP => {
+            if bytes.len() < 13 {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated timestamp value part"));
+            }
+            Ok(13)
+        }
+        PART_ENTITY_REF => {
+            if bytes.len() < 9 {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated ref value part"));
+            }
+            Ok(9)
+        }
+        PART_STRING | PART_DANGLING_REF => {
+            let mut i = 1usize;
+            while i < bytes.len() {
+                if bytes[i] == 0x00 {
+                    if i + 1 >= bytes.len() {
+                        return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated string value part"));
+                    }
+                    match bytes[i + 1] {
+                        0x00 => return Ok(i + 2),
+                        0xFF => i += 2,
+                        _ => return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid string escape")),
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            Err(ElmdbError::new(ErrorCode::Corrupted, "unterminated string value part"))
+        }
+        other => Err(ElmdbError::new(ErrorCode::Corrupted, format!("unknown value part tag 0x{other:02x}"))),
+    }
+}
+
+/// Static scalar type hint used for lossless covering-index key decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueDecodeHint {
+    Bool,
+    Int,
+    Timestamp,
+    Ref,
+    String,
+}
+
+/// Decodes a single self-delimiting value part starting at `bytes[0]` given its concrete schema `hint`.
+/// Returns `Ok(None)` if the encoded tag does not match `hint` (e.g. unexpected variant).
+pub fn decode_value_part_with_hint(bytes: &[u8], hint: ValueDecodeHint) -> Result<(Option<CanonicalValue>, usize)> {
+    let Some(&tag) = bytes.first() else {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "empty value index part"));
+    };
+    match (tag, hint) {
+        (PART_BOOL, ValueDecodeHint::Bool) => {
+            if bytes.len() < 2 {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated bool value part"));
+            }
+            Ok((Some(CanonicalValue::Bool(bytes[1] != 0)), 2))
+        }
+        (PART_NUMERIC, ValueDecodeHint::Int) => {
+            if bytes.len() < 1 + NUMERIC_INDEX_KEY_LEN {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated numeric value part"));
+            }
+            let arr: [u8; NUMERIC_INDEX_KEY_LEN] = bytes[1..1 + NUMERIC_INDEX_KEY_LEN].try_into().expect("10");
+            Ok((decode_numeric_index_key_as_int(&arr).map(CanonicalValue::Int), 1 + NUMERIC_INDEX_KEY_LEN))
+        }
+        (PART_TIMESTAMP, ValueDecodeHint::Timestamp) => {
+            if bytes.len() < 13 {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated timestamp value part"));
+            }
+            let ordered_ms = u64::from_be_bytes(bytes[1..9].try_into().expect("8"));
+            let ms = (ordered_ms ^ (1u64 << 63)) as i64;
+            let ns = u32::from_be_bytes(bytes[9..13].try_into().expect("4"));
+            Ok((Some(CanonicalValue::Timestamp { ms, ns }), 13))
+        }
+        (PART_ENTITY_REF, ValueDecodeHint::Ref) => {
+            if bytes.len() < 9 {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated ref value part"));
+            }
+            let k = u64::from_be_bytes(bytes[1..9].try_into().expect("8"));
+            Ok((Some(CanonicalValue::EntityRef(k)), 9))
+        }
+        (PART_DANGLING_REF, ValueDecodeHint::Ref) => {
+            let (raw, consumed) = decode_order_preserving_bytes(&bytes[1..])?;
+            let s = String::from_utf8(raw)
+                .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid utf8 in dangling ref key"))?;
+            Ok((Some(CanonicalValue::DanglingRef(s)), 1 + consumed))
+        }
+        (PART_STRING, ValueDecodeHint::String) => {
+            let (raw, consumed) = decode_order_preserving_bytes(&bytes[1..])?;
+            let s = String::from_utf8(raw)
+                .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid utf8 in string value key"))?;
+            Ok((Some(CanonicalValue::String(s)), 1 + consumed))
+        }
+        _ => {
+            let len = skip_value_part(bytes)?;
+            Ok((None, len))
+        }
+    }
+}
+
+/// Decodes column `col_idx` from a `TAG_MAIN` key payload (without the leading `TAG_MAIN` byte).
+pub fn decode_compound_column(payload: &[u8], col_idx: usize, hint: ValueDecodeHint) -> Result<Option<CanonicalValue>> {
+    let mut off = 0usize;
+    for _ in 0..col_idx {
+        off += skip_value_part(&payload[off..])?;
+    }
+    let (val, _) = decode_value_part_with_hint(&payload[off..], hint)?;
+    Ok(val)
+}
+
+/// Decodes a numeric column `col_idx` from a `TAG_MAIN` key payload as `(base_f64, int_delta)`
+/// for lossless `ExactSum` accumulation (even on `Number`/`Any` fields!).
+pub fn decode_compound_numeric_pair(payload: &[u8], col_idx: usize) -> Result<Option<(f64, i32)>> {
+    let mut off = 0usize;
+    for _ in 0..col_idx {
+        off += skip_value_part(&payload[off..])?;
+    }
+    let slice = &payload[off..];
+    if slice.first() != Some(&PART_NUMERIC) {
+        return Ok(None);
+    }
+    if slice.len() < 1 + NUMERIC_INDEX_KEY_LEN {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated numeric value part"));
+    }
+    let arr: [u8; NUMERIC_INDEX_KEY_LEN] = slice[1..1 + NUMERIC_INDEX_KEY_LEN].try_into().expect("10");
+    Ok(Some(decode_numeric_index_key(&arr)))
 }
 
 /// Encodes a compound tuple of values into the canonical index payload bytes (without table tag).
@@ -651,6 +830,24 @@ pub fn scan_without_keys<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<Vec<Enti
     scan_aux_partition(txn, db, TAG_WITHOUT)
 }
 
+/// Counts entries in `TAG_WITHOUT` in O(1) memory without allocating a `Vec<EntityKey>`.
+pub fn count_without_keys<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<u64> {
+    let mut cur = txn.cursor(db)?;
+    let mut count = 0u64;
+    let mut step = cur.seek_ge(&[TAG_WITHOUT])?;
+    while let Some((k, _)) = step {
+        if k.first() != Some(&TAG_WITHOUT) {
+            break;
+        }
+        if k.len() != 9 {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt aux partition key length"));
+        }
+        count += 1;
+        step = cur.next()?;
+    }
+    Ok(count)
+}
+
 /// Returns all `EntityKey`s stored in `TAG_UNORDERED`.
 pub fn scan_unordered_keys<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<Vec<EntityKey>> {
     scan_aux_partition(txn, db, TAG_UNORDERED)
@@ -855,4 +1052,908 @@ pub fn scan_prefix_string<R: KvRead>(
         }
     }
     Ok(out)
+}
+
+/// Trailing range or string-prefix constraint on column `m` immediately following an equality
+/// prefix `eq_prefix[0..m]` in a compound `Value` index.
+#[derive(Debug, Clone, Copy)]
+pub enum TrailingBound<'a> {
+    None,
+    Range { low: Option<(&'a CanonicalValue, bool)>, high: Option<(&'a CanonicalValue, bool)> },
+    StartsWith(&'a str),
+}
+
+/// Result of computing compound `TAG_MAIN` byte boundaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompoundBounds {
+    /// Non-empty half-open `[start_inc, end_exc)` byte range over `TAG_MAIN`.
+    Range(Vec<u8>, Vec<u8>),
+    /// Bounds are valid but provably match zero `TAG_MAIN` keys (e.g. `low > high`).
+    Empty,
+    /// At least one bound cannot be represented in `TAG_MAIN` (null, unordered, or > 503 B).
+    Unindexable,
+}
+
+/// Computes exact half-open `[start_inc, end_exc)` byte boundaries over `TAG_MAIN` for a compound
+/// prefix `eq_prefix[0..m]` plus an optional [`TrailingBound`] on column `m`.
+pub fn compute_compound_bounds(eq_prefix: &[&CanonicalValue], trailing: TrailingBound<'_>) -> CompoundBounds {
+    let mut prefix = Vec::with_capacity(1 + eq_prefix.len() * 16);
+    prefix.push(TAG_MAIN);
+    for v in eq_prefix {
+        match encode_value_part(v, &mut prefix) {
+            ValuePartStatus::Ok => {}
+            _ => return CompoundBounds::Unindexable,
+        }
+        if prefix.len() > 503 {
+            return CompoundBounds::Unindexable;
+        }
+    }
+
+    let (start_inc, end_exc) = match trailing {
+        TrailingBound::None => {
+            if eq_prefix.is_empty() {
+                (vec![TAG_MAIN], vec![TAG_MAIN + 1])
+            } else {
+                let end = next_prefix(&prefix).unwrap_or_else(|| vec![TAG_MAIN + 1]);
+                (prefix, end)
+            }
+        }
+        TrailingBound::Range { low, high } => {
+            let low_part = match low {
+                Some((v, inc)) => {
+                    let mut buf = Vec::with_capacity(16);
+                    if encode_value_part(v, &mut buf) != ValuePartStatus::Ok || prefix.len() + buf.len() > 503 {
+                        return CompoundBounds::Unindexable;
+                    }
+                    Some((buf, inc))
+                }
+                None => None,
+            };
+            let high_part = match high {
+                Some((v, inc)) => {
+                    let mut buf = Vec::with_capacity(16);
+                    if encode_value_part(v, &mut buf) != ValuePartStatus::Ok || prefix.len() + buf.len() > 503 {
+                        return CompoundBounds::Unindexable;
+                    }
+                    Some((buf, inc))
+                }
+                None => None,
+            };
+            if let (Some((lp, _)), Some((hp, _))) = (&low_part, &high_part)
+                && lp[0] != hp[0]
+            {
+                // Cross-type bounds (distinct `PART_*` scalar tags) can never satisfy both bounds!
+                return CompoundBounds::Empty;
+            }
+            let start = match (&low_part, &high_part) {
+                (Some((lp, true)), _) => {
+                    let mut k = prefix.clone();
+                    k.extend_from_slice(lp);
+                    k
+                }
+                (Some((lp, false)), _) => {
+                    let mut k = prefix.clone();
+                    k.extend_from_slice(lp);
+                    match next_prefix(&k) {
+                        Some(np) => np,
+                        None => return CompoundBounds::Empty,
+                    }
+                }
+                (None, Some((hp, _))) => {
+                    // Clamp open lower bound to the same `PART_*` tag as `high` within `prefix`!
+                    let mut k = prefix.clone();
+                    k.push(hp[0]);
+                    k
+                }
+                (None, None) => prefix.clone(),
+            };
+            let end = match (&high_part, &low_part) {
+                (Some((hp, true)), _) => {
+                    let mut k = prefix.clone();
+                    k.extend_from_slice(hp);
+                    next_prefix(&k).unwrap_or_else(|| vec![TAG_MAIN + 1])
+                }
+                (Some((hp, false)), _) => {
+                    let mut k = prefix.clone();
+                    k.extend_from_slice(hp);
+                    k
+                }
+                (None, Some((lp, _))) => {
+                    // Clamp open upper bound to the same `PART_*` tag as `low` within `prefix`!
+                    let mut k = prefix.clone();
+                    k.push(lp[0]);
+                    next_prefix(&k).unwrap_or_else(|| vec![TAG_MAIN + 1])
+                }
+                (None, None) => next_prefix(&prefix).unwrap_or_else(|| vec![TAG_MAIN + 1]),
+            };
+            (start, end)
+        }
+        TrailingBound::StartsWith(s) => {
+            if s.len() > MAX_INDEXED_STRING {
+                return CompoundBounds::Empty;
+            }
+            let mut start = prefix;
+            start.push(PART_STRING);
+            for &b in s.as_bytes() {
+                if b == 0x00 {
+                    start.push(0x00);
+                    start.push(0xFF);
+                } else {
+                    start.push(b);
+                }
+                if start.len() > 503 {
+                    return CompoundBounds::Empty;
+                }
+            }
+            let end = next_prefix(&start).unwrap_or_else(|| vec![TAG_MAIN + 1]);
+            (start, end)
+        }
+    };
+
+    if start_inc >= end_exc {
+        return CompoundBounds::Empty;
+    }
+    CompoundBounds::Range(start_inc, end_exc)
+}
+
+/// Resumable, pull-based forward/reverse cursor over a `TAG_MAIN` byte range `[start_inc, end_exc)`.
+///
+/// Streams keys (and optionally their `TAG_MAIN` key payload bytes for covering scans) in bounded
+/// batches without materializing large posting lists or holding an LMDB cursor open across calls.
+#[derive(Debug, Clone)]
+pub struct ValueIndexChunkCursor {
+    start_inc: Vec<u8>,
+    end_exc: Vec<u8>,
+    reverse: bool,
+    started: bool,
+    done: bool,
+    cur_main_key: Vec<u8>,
+    in_bucketed: bool,
+    last_bucket: Option<u64>,
+    buf: Vec<EntityKey>,
+    buf_pos: usize,
+}
+
+impl ValueIndexChunkCursor {
+    pub fn new(start_inc: Vec<u8>, end_exc: Vec<u8>, reverse: bool) -> Self {
+        let done = start_inc >= end_exc;
+        Self {
+            start_inc,
+            end_exc,
+            reverse,
+            started: false,
+            done,
+            cur_main_key: Vec::new(),
+            in_bucketed: false,
+            last_bucket: None,
+            buf: Vec::new(),
+            buf_pos: 0,
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// Current `TAG_MAIN` payload (without leading `TAG_MAIN` byte) for keys just yielded from the
+    /// active main key.
+    #[inline]
+    pub fn current_payload(&self) -> &[u8] {
+        // When `cur_main_key.len() == 1`, `&cur_main_key[1..]` is `&[]`, identical to the `else` branch.
+        // mutant-skip: replace > with >= in ValueIndexChunkCursor::current_payload
+        if self.cur_main_key.len() > 1 { &self.cur_main_key[1..] } else { &[] }
+    }
+
+    /// Pulls up to `demand` matching `EntityKey`s into `out`, returning the number of keys pushed.
+    pub fn next_keys<R: KvRead>(
+        &mut self,
+        txn: &R,
+        db: SubDbHandle,
+        demand: usize,
+        out: &mut Vec<EntityKey>,
+    ) -> Result<usize> {
+        let start_len = out.len();
+        while !self.done && (out.len() - start_len) < demand {
+            if self.buf_pos < self.buf.len() {
+                let take = (demand - (out.len() - start_len)).min(self.buf.len() - self.buf_pos);
+                out.extend_from_slice(&self.buf[self.buf_pos..self.buf_pos + take]);
+                self.buf_pos += take;
+                continue;
+            }
+            if !self.refill(txn, db)? {
+                break;
+            }
+        }
+        Ok(out.len() - start_len)
+    }
+
+    /// Pulls up to `demand` matching `(EntityKey, payload_bytes)` pairs for covering-index scans.
+    pub fn next_covered<R: KvRead>(
+        &mut self,
+        txn: &R,
+        db: SubDbHandle,
+        demand: usize,
+        out: &mut Vec<(EntityKey, Vec<u8>)>,
+    ) -> Result<usize> {
+        let start_len = out.len();
+        while !self.done && (out.len() - start_len) < demand {
+            if self.buf_pos < self.buf.len() {
+                let take = (demand - (out.len() - start_len)).min(self.buf.len() - self.buf_pos);
+                let payload = self.current_payload();
+                for &ek in &self.buf[self.buf_pos..self.buf_pos + take] {
+                    out.push((ek, payload.to_vec()));
+                }
+                self.buf_pos += take;
+                continue;
+            }
+            if !self.refill(txn, db)? {
+                break;
+            }
+        }
+        Ok(out.len() - start_len)
+    }
+
+    fn refill<R: KvRead>(&mut self, txn: &R, db: SubDbHandle) -> Result<bool> {
+        loop {
+            if self.in_bucketed {
+                if self.refill_next_bucket(txn, db)? {
+                    return Ok(true);
+                }
+                self.in_bucketed = false;
+                self.last_bucket = None;
+            }
+            if !self.advance_main_key(txn, db)? {
+                self.done = true;
+                return Ok(false);
+            }
+            // Returning Ok(true) with an empty buffer simply re-enters refill on the next iteration to load the first bucket.
+            // mutant-skip: replace < with <= in ValueIndexChunkCursor::refill
+            if self.buf_pos < self.buf.len() {
+                return Ok(true);
+            }
+        }
+    }
+
+    fn refill_next_bucket<R: KvRead>(&mut self, txn: &R, db: SubDbHandle) -> Result<bool> {
+        let payload = &self.cur_main_key[1..];
+        let mut prefix = Vec::with_capacity(1 + payload.len());
+        prefix.push(TAG_BUCKET);
+        prefix.extend_from_slice(payload);
+        let expected_len = prefix.len() + 8;
+
+        let mut cur = txn.cursor(db)?;
+        let step = if !self.reverse {
+            match self.last_bucket {
+                None => cur.seek_ge(&prefix)?,
+                Some(lb) => {
+                    let Some(next_b) = lb.checked_add(1) else {
+                        return Ok(false);
+                    };
+                    cur.seek_ge(&bucket_key(payload, next_b))?
+                }
+            }
+        } else {
+            match self.last_bucket {
+                None => match next_prefix(&prefix) {
+                    Some(upper) => match cur.seek_ge(&upper)? {
+                        Some(_) => cur.prev()?,
+                        None => cur.last()?,
+                    },
+                    None => cur.last()?,
+                },
+                Some(lb) => match cur.seek_ge(&bucket_key(payload, lb))? {
+                    Some(_) => cur.prev()?,
+                    None => cur.last()?,
+                },
+            }
+        };
+
+        let Some((k, v)) = step else {
+            return Ok(false);
+        };
+        if k.len() != expected_len || !k.starts_with(&prefix) {
+            return Ok(false);
+        }
+        let bucket = u64::from_be_bytes(k[prefix.len()..expected_len].try_into().expect("8"));
+        let base = bucket << 8;
+        self.buf.clear();
+        self.buf_pos = 0;
+        if !self.reverse {
+            for &off in v {
+                // `base = bucket << 8` has disjoint bits from `off: u8`, so `|` and `^` are identical.
+                // mutant-skip: replace \| with \^ in ValueIndexChunkCursor::refill_next_bucket
+                self.buf.push(EntityKey(base | (off as u64)));
+            }
+        } else {
+            for &off in v.iter().rev() {
+                // `base = bucket << 8` has disjoint bits from `off: u8`, so `|` and `^` are identical.
+                // mutant-skip: replace \| with \^ in ValueIndexChunkCursor::refill_next_bucket
+                self.buf.push(EntityKey(base | (off as u64)));
+            }
+        }
+        self.last_bucket = Some(bucket);
+        Ok(!self.buf.is_empty())
+    }
+
+    fn advance_main_key<R: KvRead>(&mut self, txn: &R, db: SubDbHandle) -> Result<bool> {
+        let mut cur = txn.cursor(db)?;
+        let step = if !self.started {
+            self.started = true;
+            if !self.reverse {
+                cur.seek_ge(&self.start_inc)?
+            } else {
+                match cur.seek_ge(&self.end_exc)? {
+                    Some(_) => cur.prev()?,
+                    None => cur.last()?,
+                }
+            }
+        } else if !self.reverse {
+            match cur.seek_ge(&self.cur_main_key)? {
+                // Within a single immutable MVCC snapshot, `cur_main_key` always exists so seek_ge lands on it.
+                // mutant-skip: replace match guard k == self\.cur_main_key\.as_slice\(\) with true in ValueIndexChunkCursor::advance_main_key
+                Some((k, _)) if k == self.cur_main_key.as_slice() => cur.next()?,
+                other => other,
+            }
+        } else {
+            match cur.seek_ge(&self.cur_main_key)? {
+                Some(_) => cur.prev()?,
+                None => cur.last()?,
+            }
+        };
+
+        let Some((k, v)) = step else {
+            return Ok(false);
+        };
+        if k < self.start_inc.as_slice() || k >= self.end_exc.as_slice() {
+            return Ok(false);
+        }
+        self.cur_main_key.clear();
+        self.cur_main_key.extend_from_slice(k);
+        self.buf.clear();
+        self.buf_pos = 0;
+        match decode_posting_head(v)? {
+            PostingHead::Inline(mut ks) => {
+                if self.reverse {
+                    ks.reverse();
+                }
+                self.buf = ks;
+                self.in_bucketed = false;
+                self.last_bucket = None;
+            }
+            PostingHead::Bucketed(_) => {
+                self.in_bucketed = true;
+                self.last_bucket = None;
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Counts total matching entities across `[start_inc, end_exc)` in `TAG_MAIN` using ONLY posting
+/// headers (zero `TAG_BUCKET` or `entities` reads!).
+pub fn count_range_headers<R: KvRead>(txn: &R, db: SubDbHandle, start_inc: &[u8], end_exc: &[u8]) -> Result<u64> {
+    if start_inc >= end_exc {
+        return Ok(0);
+    }
+    let mut cur = txn.cursor(db)?;
+    let mut step = cur.seek_ge(start_inc)?;
+    let mut total = 0u64;
+    while let Some((k, v)) = step {
+        if k >= end_exc {
+            break;
+        }
+        let n = match decode_posting_head(v)? {
+            PostingHead::Inline(ks) => ks.len() as u64,
+            PostingHead::Bucketed(t) => t,
+        };
+        total = total.saturating_add(n);
+        step = cur.next()?;
+    }
+    Ok(total)
+}
+
+/// Visits every `(payload, count)` entry in `[start_inc, end_exc)` over `TAG_MAIN` using ONLY
+/// posting headers — ideal for zero-entity covering `Sum`, `MinMax`, and `GroupBy(counts_only)`!
+pub fn for_each_range_header<R: KvRead, F>(
+    txn: &R,
+    db: SubDbHandle,
+    start_inc: &[u8],
+    end_exc: &[u8],
+    mut f: F,
+) -> Result<()>
+where
+    F: FnMut(&[u8], u64) -> Result<()>,
+{
+    if start_inc >= end_exc {
+        return Ok(());
+    }
+    let mut cur = txn.cursor(db)?;
+    let mut step = cur.seek_ge(start_inc)?;
+    while let Some((k, v)) = step {
+        if k >= end_exc {
+            break;
+        }
+        let n = match decode_posting_head(v)? {
+            PostingHead::Inline(ks) => ks.len() as u64,
+            PostingHead::Bucketed(t) => t,
+        };
+        f(&k[1..], n)?;
+        step = cur.next()?;
+    }
+    Ok(())
+}
+
+/// Bounded O(1) cardinality probe over `[start_inc, end_exc)` sampling at most `max_probe_keys`
+/// distinct `TAG_MAIN` keys. Returns `(count_seen, exact)` where `exact == true` iff the entire
+/// range was exhausted within `max_probe_keys`.
+pub fn probe_range_cardinality<R: KvRead>(
+    txn: &R,
+    db: SubDbHandle,
+    start_inc: &[u8],
+    end_exc: &[u8],
+    max_probe_keys: usize,
+) -> Result<(u64, bool)> {
+    if start_inc >= end_exc || max_probe_keys == 0 {
+        return Ok((0, start_inc >= end_exc));
+    }
+    let mut cur = txn.cursor(db)?;
+    let mut step = cur.seek_ge(start_inc)?;
+    let mut total = 0u64;
+    let mut keys_seen = 0usize;
+    while let Some((k, v)) = step {
+        if k >= end_exc {
+            return Ok((total, true));
+        }
+        if keys_seen >= max_probe_keys {
+            return Ok((total, false));
+        }
+        let n = match decode_posting_head(v)? {
+            PostingHead::Inline(ks) => ks.len() as u64,
+            PostingHead::Bucketed(t) => t,
+        };
+        total = total.saturating_add(n);
+        keys_seen += 1;
+        step = cur.next()?;
+    }
+    Ok((total, true))
+}
+
+/// Control decision returned by a caller's DFA/automaton during [`scan_string_keys_guided`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum GuidedAction {
+    Accept(f64),
+    Skip,
+    SeekTo(Vec<u8>),
+    Stop,
+}
+
+/// DFA-guided sorted B+Tree scan over the `PART_STRING` partition of a single-field `Value` index.
+///
+/// The caller's `decide(&str)` callback can accept a key, skip it, stop scanning, or jump the
+/// LMDB cursor directly to the next lexicographically viable UTF-8 key via `GuidedAction::SeekTo`.
+/// Strictly enforces forward cursor progress so no callback can ever cause an infinite loop.
+pub fn scan_string_keys_guided<R: KvRead, F>(txn: &R, db: SubDbHandle, mut decide: F) -> Result<Vec<(EntityKey, f64)>>
+where
+    F: FnMut(&str) -> Result<GuidedAction>,
+{
+    let mut accepted: Vec<(Vec<u8>, PostingHead, f64)> = Vec::new();
+    {
+        let mut cur = txn.cursor(db)?;
+        let mut step = cur.seek_ge(&[TAG_MAIN, PART_STRING])?;
+        while let Some((k, v)) = step {
+            if k.len() < 2 || k[0] != TAG_MAIN || k[1] != PART_STRING {
+                break;
+            }
+            let (raw_str, _) = decode_order_preserving_bytes(&k[2..])?;
+            let s = String::from_utf8(raw_str)
+                .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid utf8 in string value index key"))?;
+            match decide(&s)? {
+                GuidedAction::Accept(score) => {
+                    accepted.push((k[1..].to_vec(), decode_posting_head(v)?, score));
+                    step = cur.next()?;
+                }
+                GuidedAction::Skip => {
+                    step = cur.next()?;
+                }
+                GuidedAction::SeekTo(target_bytes) => {
+                    let mut seek_key = Vec::with_capacity(2 + target_bytes.len());
+                    seek_key.push(TAG_MAIN);
+                    seek_key.push(PART_STRING);
+                    for &b in &target_bytes {
+                        if b == 0x00 {
+                            seek_key.push(0x00);
+                            seek_key.push(0xFF);
+                        } else {
+                            seek_key.push(b);
+                        }
+                        if seek_key.len() >= 503 {
+                            break;
+                        }
+                    }
+                    // Encoded PART_STRING keys always end with 0x00 0x00 while seek_key omits the terminator, so seek_key == k is unreachable.
+                    // mutant-skip: replace > with >= in scan_string_keys_guided
+                    if seek_key.as_slice() > k {
+                        step = cur.seek_ge(&seek_key)?;
+                    } else {
+                        step = cur.next()?;
+                    }
+                }
+                GuidedAction::Stop => break,
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (payload, head, score) in accepted {
+        match head {
+            PostingHead::Inline(ks) => {
+                for ek in ks {
+                    out.push((ek, score));
+                }
+            }
+            PostingHead::Bucketed(_) => {
+                for ek in read_all_bucketed_keys(txn, db, &payload)? {
+                    out.push((ek, score));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod phase2_unit_tests {
+    use super::*;
+
+    #[test]
+    fn decode_compound_columns_roundtrips_all_scalar_hints() {
+        let vals = [
+            CanonicalValue::Bool(true),
+            CanonicalValue::Int(i64::MIN + 3),
+            CanonicalValue::Timestamp { ms: -123_456, ns: 987_654_321 },
+            CanonicalValue::EntityRef(0x0102_0304_0506_0708),
+            CanonicalValue::String("a\0b\0c".into()),
+            CanonicalValue::DanglingRef("ext-99".into()),
+        ];
+        let refs: Vec<&CanonicalValue> = vals.iter().collect();
+        let ValueKeyClass::Indexed(payload) = encode_compound_values(&refs) else {
+            panic!("expected Indexed");
+        };
+
+        assert_eq!(decode_compound_column(&payload, 0, ValueDecodeHint::Bool).unwrap(), Some(vals[0].clone()));
+        assert_eq!(decode_compound_column(&payload, 1, ValueDecodeHint::Int).unwrap(), Some(vals[1].clone()));
+        assert_eq!(decode_compound_column(&payload, 2, ValueDecodeHint::Timestamp).unwrap(), Some(vals[2].clone()));
+        assert_eq!(decode_compound_column(&payload, 3, ValueDecodeHint::Ref).unwrap(), Some(vals[3].clone()));
+        assert_eq!(decode_compound_column(&payload, 4, ValueDecodeHint::String).unwrap(), Some(vals[4].clone()));
+        assert_eq!(decode_compound_column(&payload, 5, ValueDecodeHint::Ref).unwrap(), Some(vals[5].clone()));
+        // Hint mismatch returns Ok(None) cleanly without error.
+        assert_eq!(decode_compound_column(&payload, 0, ValueDecodeHint::Int).unwrap(), None);
+        // Numeric pair decoder round-trips exact i64 > 2^53.
+        let (hi, delta) = decode_compound_numeric_pair(&payload, 1).unwrap().unwrap();
+        assert_eq!((hi as i128) + i128::from(delta), i128::from(i64::MIN + 3));
+        assert_eq!(decode_compound_numeric_pair(&payload, 0).unwrap(), None);
+    }
+
+    #[test]
+    fn compute_compound_bounds_handles_ranges_prefixes_and_empty_cases() {
+        let p0 = CanonicalValue::String("t01".into());
+        let lo = CanonicalValue::Int(10);
+        let hi = CanonicalValue::Int(20);
+
+        let CompoundBounds::Range(s1, e1) =
+            compute_compound_bounds(&[&p0], TrailingBound::Range { low: Some((&lo, true)), high: Some((&hi, false)) })
+        else {
+            panic!("expected Range");
+        };
+        assert!(s1 < e1);
+
+        // Inverted range is Empty.
+        assert_eq!(
+            compute_compound_bounds(&[&p0], TrailingBound::Range { low: Some((&hi, true)), high: Some((&lo, true)) }),
+            CompoundBounds::Empty
+        );
+        // Exclusive equal bounds are Empty.
+        assert_eq!(
+            compute_compound_bounds(&[&p0], TrailingBound::Range { low: Some((&lo, false)), high: Some((&lo, true)) }),
+            CompoundBounds::Empty
+        );
+        // Cross-type bounds (Int vs String -> distinct PART_* tags) are Empty.
+        let s_hi = CanonicalValue::String("z".into());
+        assert_eq!(
+            compute_compound_bounds(&[&p0], TrailingBound::Range { low: Some((&lo, true)), high: Some((&s_hi, true)) }),
+            CompoundBounds::Empty
+        );
+        // Null prefix is Unindexable.
+        assert_eq!(compute_compound_bounds(&[&CanonicalValue::Null], TrailingBound::None), CompoundBounds::Unindexable);
+        // StartsWith with NUL byte produces valid non-empty range with exact 0x00 0xFF escaping.
+        let CompoundBounds::Range(sp_s, sp_e) = compute_compound_bounds(&[], TrailingBound::StartsWith("a\0b")) else {
+            panic!("expected StartsWith Range");
+        };
+        assert_eq!(sp_s, vec![TAG_MAIN, PART_STRING, b'a', 0x00, 0xFF, b'b']);
+        assert!(sp_s < sp_e);
+
+        // Exact boundary: `prefix.len() + high_buf.len() == 503` must remain Range (not Unindexable).
+        let p400 = CanonicalValue::String("p".repeat(400)); // prefix len = 1 + (1 + 400 + 2) = 404
+        let h96 = CanonicalValue::String("h".repeat(96)); // buf len = 1 + 96 + 2 = 99 -> 404 + 99 = 503
+        assert!(matches!(
+            compute_compound_bounds(&[&p400], TrailingBound::Range { low: None, high: Some((&h96, true)) }),
+            CompoundBounds::Range(_, _)
+        ));
+
+        // Exact boundary: `StartsWith` of length `MAX_INDEXED_STRING` must remain Range (not Empty).
+        let max_prefix = "x".repeat(MAX_INDEXED_STRING);
+        assert!(matches!(
+            compute_compound_bounds(&[], TrailingBound::StartsWith(&max_prefix)),
+            CompoundBounds::Range(_, _)
+        ));
+    }
+
+    #[test]
+    fn value_part_decoders_and_skip_exact_boundaries() {
+        // `i = 1`: `i + 2 = 3 != i * 2 = 2`.
+        assert_eq!(decode_order_preserving_bytes(b"a\0\0").unwrap(), (b"a".to_vec(), 3));
+
+        // Exact-length and truncated checks for `skip_value_part`.
+        let num_exact = [PART_NUMERIC; 1 + NUMERIC_INDEX_KEY_LEN];
+        assert_eq!(skip_value_part(&num_exact).unwrap(), 1 + NUMERIC_INDEX_KEY_LEN);
+        assert!(skip_value_part(&num_exact[..NUMERIC_INDEX_KEY_LEN]).is_err());
+
+        let ts_exact = [PART_TIMESTAMP; 13];
+        assert_eq!(skip_value_part(&ts_exact).unwrap(), 13);
+        assert!(skip_value_part(&ts_exact[..12]).is_err());
+
+        let ref_exact = [PART_ENTITY_REF; 9];
+        assert_eq!(skip_value_part(&ref_exact).unwrap(), 9);
+        assert!(skip_value_part(&ref_exact[..7]).is_err());
+
+        // Exact-length and truncated checks for `decode_value_part_with_hint`.
+        assert_eq!(
+            decode_value_part_with_hint(&[PART_BOOL, 1], ValueDecodeHint::Bool).unwrap(),
+            (Some(CanonicalValue::Bool(true)), 2)
+        );
+        let mut num_buf = Vec::new();
+        assert_eq!(encode_value_part(&CanonicalValue::Int(42), &mut num_buf), ValuePartStatus::Ok);
+        assert_eq!(
+            decode_value_part_with_hint(&num_buf, ValueDecodeHint::Int).unwrap(),
+            (Some(CanonicalValue::Int(42)), 1 + NUMERIC_INDEX_KEY_LEN)
+        );
+        assert!(decode_value_part_with_hint(&[PART_TIMESTAMP, 0, 0, 0, 0], ValueDecodeHint::Timestamp).is_err());
+        // Exact 13-byte positive timestamp roundtrip (kills `<` -> `<=` at line 239 and `^` -> `|` at line 243).
+        let mut ts_buf = Vec::new();
+        let ts_val = CanonicalValue::Timestamp { ms: 1_700_000_000_000, ns: 42 };
+        assert_eq!(encode_value_part(&ts_val, &mut ts_buf), ValuePartStatus::Ok);
+        assert_eq!(ts_buf.len(), 13);
+        assert_eq!(decode_value_part_with_hint(&ts_buf, ValueDecodeHint::Timestamp).unwrap(), (Some(ts_val), 13));
+
+        // Exact-length, truncated, and consumed-length checks (kills lines 132, 163, 188, 190, 232, 248, 258, 264, 294).
+        assert!(decode_order_preserving_bytes(&[b'a', 0x00]).is_err());
+        assert!(skip_value_part(&[PART_BOOL]).is_err());
+        assert_eq!(skip_value_part(&[PART_BOOL, 1]).unwrap(), 2);
+        assert!(skip_value_part(&[PART_STRING, b'a']).is_err());
+        assert!(skip_value_part(&[PART_STRING, b'a', 0x00]).is_err());
+        assert!(decode_value_part_with_hint(&[PART_NUMERIC; 10], ValueDecodeHint::Int).is_err());
+        assert!(decode_compound_numeric_pair(&[PART_NUMERIC; 10], 0).is_err());
+        assert!(decode_value_part_with_hint(&[PART_ENTITY_REF; 8], ValueDecodeHint::Ref).is_err());
+        let ref_9 = [PART_ENTITY_REF, 0, 0, 0, 0, 0, 0, 0, 7];
+        assert_eq!(
+            decode_value_part_with_hint(&ref_9, ValueDecodeHint::Ref).unwrap(),
+            (Some(CanonicalValue::EntityRef(7)), 9)
+        );
+        let mut s_buf = Vec::new();
+        assert_eq!(encode_value_part(&CanonicalValue::String("abc".into()), &mut s_buf), ValuePartStatus::Ok);
+        assert_eq!(
+            decode_value_part_with_hint(&s_buf, ValueDecodeHint::String).unwrap(),
+            (Some(CanonicalValue::String("abc".into())), 6)
+        );
+        let mut dr_buf = Vec::new();
+        assert_eq!(encode_value_part(&CanonicalValue::DanglingRef("abc".into()), &mut dr_buf), ValuePartStatus::Ok);
+        assert_eq!(
+            decode_value_part_with_hint(&dr_buf, ValueDecodeHint::Ref).unwrap(),
+            (Some(CanonicalValue::DanglingRef("abc".into())), 6)
+        );
+
+        // `compute_compound_bounds` exact 503-byte boundaries (kills lines 1087, 1105, 1115, 1184).
+        let s246 = CanonicalValue::String("a".repeat(246));
+        let s250 = CanonicalValue::String("b".repeat(250));
+        let s260 = CanonicalValue::String("c".repeat(260));
+        let s300 = CanonicalValue::String("d".repeat(300));
+        // `prefix.len() = 1 + (1+250+2) + (1+246+2) = 503` exact -> Range; `> 503` -> Unindexable.
+        assert!(matches!(compute_compound_bounds(&[&s250, &s246], TrailingBound::None), CompoundBounds::Range(_, _)));
+        assert_eq!(compute_compound_bounds(&[&s300, &s300], TrailingBound::None), CompoundBounds::Unindexable);
+        // Trailing Range `low`/`high`: `254 + 249 = 503` exact -> Range; `> 503` -> Unindexable.
+        assert!(matches!(
+            compute_compound_bounds(
+                &[&s250],
+                TrailingBound::Range { low: Some((&s246, true)), high: Some((&s246, true)) }
+            ),
+            CompoundBounds::Range(_, _)
+        ));
+        assert_eq!(
+            compute_compound_bounds(&[&s260], TrailingBound::Range { low: Some((&s260, true)), high: None }),
+            CompoundBounds::Unindexable
+        );
+        assert_eq!(
+            compute_compound_bounds(&[&s260], TrailingBound::Range { low: None, high: Some((&s260, true)) }),
+            CompoundBounds::Unindexable
+        );
+        // Trailing StartsWith: `254 + 1 + 248 = 503` exact -> Range; `> 503` -> Empty.
+        let p248 = "e".repeat(248);
+        let p260 = "f".repeat(260);
+        assert!(matches!(
+            compute_compound_bounds(&[&s250], TrailingBound::StartsWith(&p248)),
+            CompoundBounds::Range(_, _)
+        ));
+        assert_eq!(compute_compound_bounds(&[&s260], TrailingBound::StartsWith(&p260)), CompoundBounds::Empty);
+    }
+
+    #[test]
+    fn probe_range_cardinality_and_scan_string_keys_guided_boundaries() {
+        use elmdb_sim::{SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DbFlags, DurabilityGate, DurabilityMode};
+        use std::path::Path;
+
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x22; 16]));
+        let (gate, _) = DurabilityGate::open(store, vfs, Path::new("/vidx_probe"), DurabilityMode::Unsafe).unwrap();
+        let mut rw = gate.begin_write().unwrap();
+        let db = rw.open_subdb("vidx_probe_test", DbFlags::DEFAULT).unwrap();
+        for i in 0u64..5 {
+            let ValueKeyClass::Indexed(p) = encode_compound_values(&[&CanonicalValue::String(format!("s{i}"))]) else {
+                panic!("indexed");
+            };
+            insert_posting(&mut rw, db, &p, EntityKey(i + 1), false, "vidx_probe_test").unwrap();
+        }
+        // Add a `PART_DANGLING_REF` entry (`[TAG_MAIN, 0x06, ...]`) directly after `PART_STRING` (`0x05`)
+        // to test `k[0] == TAG_MAIN && k[1] != PART_STRING` (kills second `|| -> &&` in `scan_string_keys_guided`).
+        let ValueKeyClass::Indexed(dr) = encode_compound_values(&[&CanonicalValue::DanglingRef("dangling".into())])
+        else {
+            panic!("indexed");
+        };
+        insert_posting(&mut rw, db, &dr, EntityKey(99), false, "vidx_probe_test").unwrap();
+        rw.commit().unwrap();
+
+        let ro = gate.begin_read().unwrap();
+        // Empty range (`start_inc >= end_exc`) with `max_probe_keys > 0` returns `(0, true)`,
+        // while valid range with `max_probe_keys == 0` returns `(0, false)` (kills 1486 `|| -> &&` & 1487 `>= -> <`).
+        assert_eq!(
+            probe_range_cardinality(&ro, db, &[TAG_MAIN, PART_STRING], &[TAG_MAIN, PART_STRING], 4).unwrap(),
+            (0, true)
+        );
+        assert_eq!(
+            probe_range_cardinality(&ro, db, &[TAG_MAIN, PART_STRING], &[TAG_MAIN, PART_STRING + 1], 0).unwrap(),
+            (0, false)
+        );
+        // `max_probe_keys = 2` on 5 distinct keys must stop early (`exact == false`, kills `+=` -> `*=`).
+        let (count, exact) =
+            probe_range_cardinality(&ro, db, &[TAG_MAIN, PART_STRING], &[TAG_MAIN, PART_STRING + 1], 2).unwrap();
+        assert!(!exact, "probe must stop after max_probe_keys=2");
+        assert_eq!(count, 2);
+
+        let hits = scan_string_keys_guided(&ro, db, |_s| Ok(GuidedAction::Accept(1.0))).unwrap();
+        assert_eq!(hits.len(), 5, "DanglingRef partition must not be scanned as PART_STRING");
+        drop(ro);
+
+        // Second sub-DB with ONLY a string key + raw `[TAG_BUCKET, PART_STRING, 0xFF]` (invalid UTF-8)
+        // so `k[0] != TAG_MAIN && k[1] == PART_STRING` kills first `|| -> &&` in `scan_string_keys_guided`!
+        let mut rw2 = gate.begin_write().unwrap();
+        let db2 = rw2.open_subdb("vidx_probe_test2", DbFlags::DEFAULT).unwrap();
+        let ValueKeyClass::Indexed(p0) = encode_compound_values(&[&CanonicalValue::String("only".into())]) else {
+            panic!("indexed");
+        };
+        insert_posting(&mut rw2, db2, &p0, EntityKey(1), false, "vidx_probe_test2").unwrap();
+        rw2.put(db2, &[TAG_BUCKET, PART_STRING, 0xFF, 0x00, 0x00], &[0u8; 4]).unwrap();
+        rw2.commit().unwrap();
+
+        let ro2 = gate.begin_read().unwrap();
+        let hits2 = scan_string_keys_guided(&ro2, db2, |_s| Ok(GuidedAction::Accept(1.0))).unwrap();
+        assert_eq!(hits2, vec![(EntityKey(1), 1.0)]);
+        assert_eq!(count_without_keys(&ro2, db2).unwrap(), 0);
+        drop(ro2);
+
+        // `count_without_keys` with 2 TAG_WITHOUT keys + 1 TAG_MAIN key (kills lines 835, 842, 845).
+        let mut rw2b = gate.begin_write().unwrap();
+        let mut wk1 = vec![TAG_WITHOUT];
+        wk1.extend_from_slice(&EntityKey(10).to_be_bytes());
+        let mut wk2 = vec![TAG_WITHOUT];
+        wk2.extend_from_slice(&EntityKey(20).to_be_bytes());
+        rw2b.put(db2, &wk1, &[]).unwrap();
+        rw2b.put(db2, &wk2, &[]).unwrap();
+        rw2b.commit().unwrap();
+        let ro2b = gate.begin_read().unwrap();
+        assert_eq!(count_without_keys(&ro2b, db2).unwrap(), 2);
+        drop(ro2b);
+
+        // Third sub-DB: corrupt 2-byte `[TAG_MAIN, PART_STRING]` key kills `< -> ==` and `< -> <=` at line 1534!
+        let mut rw3 = gate.begin_write().unwrap();
+        let db3 = rw3.open_subdb("vidx_probe_test3", DbFlags::DEFAULT).unwrap();
+        rw3.put(db3, &[TAG_MAIN, PART_STRING], &[0u8; 4]).unwrap();
+        rw3.commit().unwrap();
+        let ro3 = gate.begin_read().unwrap();
+        assert_eq!(
+            scan_string_keys_guided(&ro3, db3, |_| Ok(GuidedAction::Accept(1.0))).unwrap_err().code,
+            ErrorCode::Corrupted
+        );
+        drop(ro3);
+
+        // Fourth sub-DB: `GuidedAction::SeekTo` forward jump (skipping `"ab"`), embedded NUL (`"b\0c"`),
+        // backward seek (`"a"` -> `cur.next()`), and >503-byte target truncation (kills 1553, 1559, 1565)!
+        let mut rw4 = gate.begin_write().unwrap();
+        let db4 = rw4.open_subdb("vidx_probe_test4", DbFlags::DEFAULT).unwrap();
+        for (i, s) in ["aa", "ab", "az", "b\0c", "zz"].into_iter().enumerate() {
+            let ValueKeyClass::Indexed(p) = encode_compound_values(&[&CanonicalValue::String(s.into())]) else {
+                panic!("indexed");
+            };
+            insert_posting(&mut rw4, db4, &p, EntityKey((i + 1) as u64), false, "vidx_probe_test4").unwrap();
+        }
+        rw4.commit().unwrap();
+        let ro4 = gate.begin_read().unwrap();
+        let mut visited = Vec::new();
+        let hits4 = scan_string_keys_guided(&ro4, db4, |s| {
+            visited.push(s.to_string());
+            match s {
+                "aa" => Ok(GuidedAction::SeekTo(b"az".to_vec())),
+                "az" => Ok(GuidedAction::SeekTo(b"b\0c".to_vec())),
+                "b\0c" => Ok(GuidedAction::SeekTo(b"a".to_vec())), // backward -> must use cur.next() to "zz"
+                "zz" => Ok(GuidedAction::SeekTo(vec![b'z'; 600])), // >503 bytes -> breaks cleanly at cap
+                _ => Ok(GuidedAction::Accept(1.0)),
+            }
+        })
+        .unwrap();
+        assert!(hits4.is_empty());
+        assert_eq!(visited, vec!["aa", "az", "b\0c", "zz"], "SeekTo must skip \"ab\", handle NUL, and advance cleanly");
+    }
+
+    #[test]
+    fn value_index_chunk_cursor_next_covered_tracks_buf_pos_and_is_done() {
+        use elmdb_sim::{SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DbFlags, DurabilityGate, DurabilityMode};
+        use std::path::Path;
+
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x11; 16]));
+        let (gate, _) = DurabilityGate::open(store, vfs, Path::new("/vidx_cov"), DurabilityMode::Unsafe).unwrap();
+        let mut rw = gate.begin_write().unwrap();
+        let db = rw.open_subdb("vidx_cov_test", DbFlags::DEFAULT).unwrap();
+        let ValueKeyClass::Indexed(payload) = encode_compound_values(&[&CanonicalValue::Int(7)]) else {
+            panic!("indexed");
+        };
+        for k in 1u64..=3 {
+            insert_posting(&mut rw, db, &payload, EntityKey(k), false, "vidx_cov_test").unwrap();
+        }
+        rw.commit().unwrap();
+
+        let ro = gate.begin_read().unwrap();
+        let mut cur = ValueIndexChunkCursor::new(vec![TAG_MAIN], vec![TAG_MAIN + 1], false);
+        assert!(!cur.is_done());
+
+        // Pre-populate `out` with 1 sentinel entry so `start_len > 0` tests `out.len() - start_len`.
+        let mut out = vec![(EntityKey(999), Vec::new())];
+        let n1 = cur.next_covered(&ro, db, 1, &mut out).unwrap();
+        assert_eq!(n1, 1);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1].0, EntityKey(1));
+        assert!(!cur.is_done());
+
+        // Pull remaining 2 entries with `demand = 5 > buf.len() - buf_pos` (kills `-` -> `+` at line 1279!).
+        let n2 = cur.next_covered(&ro, db, 5, &mut out).unwrap();
+        assert_eq!(n2, 2);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[2].0, EntityKey(2));
+        assert_eq!(out[3].0, EntityKey(3));
+
+        // Exhausting cursor flips `is_done()` to true.
+        assert_eq!(cur.next_covered(&ro, db, 4, &mut out).unwrap(), 0);
+        assert!(cur.is_done());
+
+        // Same boundary checks for `next_keys` with pre-populated `out` (`start_len == 2`, kills lines 1253-1265!).
+        let mut kcur = ValueIndexChunkCursor::new(vec![TAG_MAIN], vec![TAG_MAIN + 1], false);
+        assert_eq!(kcur.current_payload(), &[] as &[u8]);
+        let mut kout = vec![EntityKey(998), EntityKey(999)];
+        assert_eq!(kcur.next_keys(&ro, db, 1, &mut kout).unwrap(), 1);
+        assert_eq!(kout.len(), 3);
+        assert_eq!(kcur.next_keys(&ro, db, 5, &mut kout).unwrap(), 2);
+        assert_eq!(kout, vec![EntityKey(998), EntityKey(999), EntityKey(1), EntityKey(2), EntityKey(3)]);
+        assert_eq!(kcur.next_keys(&ro, db, 4, &mut kout).unwrap(), 0);
+        assert!(kcur.is_done());
+    }
 }

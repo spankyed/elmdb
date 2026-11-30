@@ -6,11 +6,14 @@
 //! `Leiden` (`leiden-rs 0.8.1`), `Jaccard`, and `AdamicAdar` (`libm::log`).
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::BinaryHeap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrd};
 
-use elmdb_engine::{EntityKey, RelKindId, SystemDbs, row::decode_row_header, scan_adj_in_raw, scan_adj_out_raw};
-use elmdb_storage::KvRead;
+use elmdb_engine::{
+    EntityKey, RelKindId, SystemDbs, TypeId, row::decode_row_header, scan_adj_in_raw, scan_adj_out_raw,
+};
+use elmdb_storage::{KvRead, LockScopeId, MetaLock};
 use elmdb_wire::{ElmdbError, ErrorCode, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -171,8 +174,8 @@ impl ExactSum {
 
 #[derive(Debug, Clone)]
 pub struct CsrGraph {
+    /// Sorted ascending `EntityKey`s (use [`Self::idx_of`] for O(log V) lookup with zero map heap overhead).
     pub keys: Vec<EntityKey>,
-    pub key_to_idx: FxHashMap<EntityKey, u32>,
     pub offsets: Vec<u32>,
     pub targets: Vec<u32>,
     pub weights: Option<Vec<f64>>,
@@ -195,11 +198,16 @@ impl CsrGraph {
     /// Approximate heap footprint of this CSR graph in bytes (for `ExecBudgets::max_heap_bytes`).
     pub fn heap_bytes(&self) -> usize {
         let keys_b = self.keys.len().saturating_mul(8);
-        let map_b = self.key_to_idx.len().saturating_mul(24);
         let off_b = self.offsets.len().saturating_mul(4);
         let tgt_b = self.targets.len().saturating_mul(4);
         let wt_b = self.weights.as_ref().map_or(0, |w| w.len().saturating_mul(8));
-        keys_b.saturating_add(map_b).saturating_add(off_b).saturating_add(tgt_b).saturating_add(wt_b)
+        keys_b.saturating_add(off_b).saturating_add(tgt_b).saturating_add(wt_b)
+    }
+
+    /// O(log V) index lookup on sorted `keys` with zero hash-table heap overhead.
+    #[inline]
+    pub fn idx_of(&self, k: EntityKey) -> Option<usize> {
+        self.keys.binary_search(&k).ok()
     }
 
     /// Builds a deterministic CSR subgraph induced by `nodes` (sorted ascending by `EntityKey`)
@@ -241,24 +249,22 @@ impl CsrGraph {
         nodes.sort_unstable();
         nodes.dedup();
         if !opts.include_trashed {
-            let mut live = Vec::with_capacity(nodes.len());
-            for k in nodes {
+            let mut write = 0usize;
+            for read in 0..nodes.len() {
                 check_cancel(opts.cancel)?;
+                let k = nodes[read];
                 if is_entity_live(txn, dbs, k, false, on_entity_read)? {
-                    live.push(k);
+                    nodes[write] = k;
+                    write += 1;
                 }
             }
-            nodes = live;
+            nodes.truncate(write);
+            nodes.shrink_to_fit();
         }
         let n = nodes.len();
-        let mut approx_bytes = n.saturating_mul(32);
+        let mut approx_bytes = n.saturating_mul(12);
         if approx_bytes > opts.max_heap_bytes {
             return Err(ElmdbError::new(ErrorCode::ResourceLimit, "graph projection exceeds memory budget"));
-        }
-        let mut key_to_idx = FxHashMap::default();
-        key_to_idx.reserve(n);
-        for (i, &k) in nodes.iter().enumerate() {
-            key_to_idx.insert(k, i as u32);
         }
 
         let mut offsets = Vec::with_capacity(n + 1);
@@ -275,12 +281,12 @@ impl CsrGraph {
             // Deterministic edge ordering by target EntityKey ascending.
             edges.sort_by_key(|(dst, _, _)| *dst);
             for (dst, w, _) in edges {
-                if let Some(&v_idx) = key_to_idx.get(&dst) {
+                if let Ok(v_idx) = nodes.binary_search(&dst) {
                     let ew = if weighted { if w.is_finite() && w > 0.0 { w } else { 0.0 } } else { 1.0 };
                     if weighted && ew <= 0.0 {
                         continue;
                     }
-                    targets.push(v_idx);
+                    targets.push(v_idx as u32);
                     if let Some(ref mut ws) = weights {
                         ws.push(ew);
                     }
@@ -299,7 +305,11 @@ impl CsrGraph {
             );
         }
 
-        Ok(Self { keys: nodes, key_to_idx, offsets, targets, weights })
+        targets.shrink_to_fit();
+        if let Some(ref mut ws) = weights {
+            ws.shrink_to_fit();
+        }
+        Ok(Self { keys: nodes, offsets, targets, weights })
     }
 
     pub fn node_count(&self) -> usize {
@@ -312,6 +322,122 @@ impl CsrGraph {
 
     pub fn out_weights(&self, v: usize) -> Option<&[f64]> {
         self.weights.as_ref().map(|ws| &ws[self.offsets[v] as usize..self.offsets[v + 1] as usize])
+    }
+}
+
+/// Identifies the node set for an epoch-cached immutable [`CsrGraph`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CsrSourceKey {
+    Type { type_id: TypeId, include_trashed: bool },
+    Nodes { include_trashed: bool, nodes: Vec<EntityKey> },
+}
+
+/// Full structural + snapshot key for [`CsrCache`] (exact equality, zero hash-only collisions).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CsrCacheKey {
+    pub schema_epoch: u64,
+    pub commit_seq: u64,
+    pub txnid: u64,
+    pub source: CsrSourceKey,
+    pub rel_kinds: Vec<RelKindId>,
+    pub weighted: bool,
+}
+
+const DEFAULT_CSR_CACHE_MAX_ENTRIES: usize = 8;
+const DEFAULT_CSR_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+struct CsrCacheInner {
+    max_entries: usize,
+    max_bytes: usize,
+    version: (u64, u64, u64),
+    total_bytes: usize,
+    /// LRU-ordered entries (back = most recently used); avoids storing `CsrCacheKey` twice.
+    entries: Vec<(CsrCacheKey, Arc<CsrGraph>, usize)>,
+}
+
+/// Thread-safe, memory-bounded immutable `Arc<CsrGraph>` cache keyed by committed MVCC snapshot
+/// `(schema_epoch, commit_seq, txnid)`. Automatically clears whenever the snapshot advances.
+pub struct CsrCache {
+    inner: MetaLock<CsrCacheInner>,
+}
+
+impl Default for CsrCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_CSR_CACHE_MAX_ENTRIES, DEFAULT_CSR_CACHE_MAX_BYTES)
+    }
+}
+
+impl CsrCache {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            inner: MetaLock::new_in_scope(
+                LockScopeId::fresh(),
+                CsrCacheInner {
+                    max_entries: max_entries.max(1),
+                    max_bytes,
+                    version: (0, 0, 0),
+                    total_bytes: 0,
+                    entries: Vec::new(),
+                },
+            ),
+        }
+    }
+
+    pub fn get(&self, key: &CsrCacheKey) -> Option<Arc<CsrGraph>> {
+        let mut guard = self.inner.lock();
+        let ver = (key.schema_epoch, key.commit_seq, key.txnid);
+        if ver > guard.version {
+            guard.entries.clear();
+            guard.total_bytes = 0;
+            guard.version = ver;
+            return None;
+        }
+        if ver != guard.version {
+            return None;
+        }
+        if let Some(pos) = guard.entries.iter().position(|(k, _, _)| k == key) {
+            let entry = guard.entries.remove(pos);
+            let arc = Arc::clone(&entry.1);
+            guard.entries.push(entry);
+            return Some(arc);
+        }
+        None
+    }
+
+    pub fn put(&self, key: CsrCacheKey, graph: Arc<CsrGraph>) {
+        let bytes = graph.heap_bytes();
+        let mut guard = self.inner.lock();
+        if bytes > guard.max_bytes {
+            return;
+        }
+        let ver = (key.schema_epoch, key.commit_seq, key.txnid);
+        if ver < guard.version {
+            return;
+        }
+        if ver > guard.version {
+            guard.entries.clear();
+            guard.total_bytes = 0;
+            guard.version = ver;
+        }
+        if let Some(pos) = guard.entries.iter().position(|(k, _, _)| k == &key) {
+            let (_, _, old_bytes) = guard.entries.remove(pos);
+            guard.total_bytes = guard.total_bytes.saturating_sub(old_bytes);
+        }
+        while guard.entries.len() >= guard.max_entries || guard.total_bytes.saturating_add(bytes) > guard.max_bytes {
+            if guard.entries.is_empty() {
+                break;
+            }
+            let (_, _, ev_bytes) = guard.entries.remove(0);
+            guard.total_bytes = guard.total_bytes.saturating_sub(ev_bytes);
+        }
+        guard.total_bytes = guard.total_bytes.saturating_add(bytes);
+        guard.entries.push((key, graph, bytes));
+    }
+
+    pub fn clear(&self) {
+        let mut guard = self.inner.lock();
+        guard.entries.clear();
+        guard.total_bytes = 0;
     }
 }
 
@@ -338,51 +464,63 @@ pub fn weak_components(graph: &CsrGraph) -> Vec<Vec<EntityKey>> {
     weak_components_cancellable(graph, None).expect("uncancellable weak_components cannot fail")
 }
 
-/// Cancellable Weakly Connected Components (undirected BFS over CSR).
+/// Cancellable Weakly Connected Components (disjoint-set union with path halving over CSR —
+/// zero per-node adjacency `Vec` allocations).
 pub fn weak_components_cancellable(graph: &CsrGraph, cancel: Option<&AtomicBool>) -> Result<Vec<Vec<EntityKey>>> {
     check_cancel(cancel)?;
     let n = graph.node_count();
     if n == 0 {
         return Ok(Vec::new());
     }
-    let mut undir: Vec<Vec<u32>> = vec![Vec::new(); n];
-    for (u, u_adj) in undir.iter_mut().enumerate() {
-        if u & 0x3FF == 0 {
-            check_cancel(cancel)?;
+    let mut parent: Vec<u32> = (0..n as u32).collect();
+    let mut rank: Vec<u8> = vec![0u8; n];
+
+    #[inline]
+    fn find(parent: &mut [u32], mut x: u32) -> u32 {
+        while parent[x as usize] != x {
+            let p = parent[x as usize];
+            parent[x as usize] = parent[p as usize];
+            x = parent[x as usize];
         }
-        u_adj.extend_from_slice(graph.out(u));
+        x
     }
+
     for u in 0..n {
         if u & 0x3FF == 0 {
             check_cancel(cancel)?;
         }
+        let ru_base = find(&mut parent, u as u32);
+        let mut ru = ru_base;
         for &v in graph.out(u) {
-            undir[v as usize].push(u as u32);
-        }
-    }
-    let mut labels = vec![u32::MAX; n];
-    let mut next_lbl = 0u32;
-    let mut q = VecDeque::new();
-    let mut steps = 0usize;
-    for start in 0..n {
-        if labels[start] != u32::MAX {
-            continue;
-        }
-        labels[start] = next_lbl;
-        q.push_back(start as u32);
-        while let Some(u) = q.pop_front() {
-            steps += 1;
-            if steps & 0x3FF == 0 {
-                check_cancel(cancel)?;
-            }
-            for &v in &undir[u as usize] {
-                if labels[v as usize] == u32::MAX {
-                    labels[v as usize] = next_lbl;
-                    q.push_back(v);
+            let rv = find(&mut parent, v);
+            if ru != rv {
+                match rank[ru as usize].cmp(&rank[rv as usize]) {
+                    std::cmp::Ordering::Less => {
+                        parent[ru as usize] = rv;
+                        ru = rv;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        parent[rv as usize] = ru;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        parent[rv as usize] = ru;
+                        rank[ru as usize] = rank[ru as usize].saturating_add(1);
+                    }
                 }
             }
         }
-        next_lbl += 1;
+    }
+
+    let mut labels = vec![0u32; n];
+    for (i, slot) in labels.iter_mut().enumerate() {
+        // mutant-skip: replace & with \^ in weak_components_cancellable
+        // mutant-skip: replace & with \| in weak_components_cancellable
+        // mutant-skip: replace == with != in weak_components_cancellable
+        // Periodic cancellation-poll cadence (`every 1024 nodes`); loop 1 already checks `cancel` at `u == 0`.
+        if i & 0x3FF == 0 {
+            check_cancel(cancel)?;
+        }
+        *slot = find(&mut parent, i as u32);
     }
     Ok(canonical_groups(&graph.keys, &labels))
 }
@@ -481,7 +619,7 @@ pub fn topo_sort_cancellable(graph: &CsrGraph, cancel: Option<&AtomicBool>) -> R
     let mut comp_of = vec![0u32; n];
     for (ci, members) in comps.iter().enumerate() {
         for &k in members {
-            let idx = graph.key_to_idx[&k] as usize;
+            let idx = graph.idx_of(k).expect("member key exists in graph");
             comp_of[idx] = ci as u32;
         }
     }
@@ -495,7 +633,7 @@ pub fn topo_sort_cancellable(graph: &CsrGraph, cancel: Option<&AtomicBool>) -> R
         }
         let mut has_cycle = members.len() > 1;
         for &k in members {
-            let u = graph.key_to_idx[&k] as usize;
+            let u = graph.idx_of(k).expect("member key exists in graph");
             for &v in graph.out(u) {
                 let to = comp_of[v as usize];
                 if to as usize == ci {
@@ -574,43 +712,49 @@ pub fn ppr_cancellable(
     if n == 0 {
         return Ok(PprResult { scores: Vec::new(), converged: true, iterations: 0 });
     }
-    let mut teleport = vec![0.0f64; n];
-    if seeds.is_empty() {
-        let uniform = 1.0 / (n as f64);
-        teleport.fill(uniform);
+    let uniform = 1.0 / (n as f64);
+    let teleport: Option<Vec<f64>> = if seeds.is_empty() {
+        None
     } else {
         // Max-weight normalization prevents `seed_sum` overflow (e.g. `[1e308, 1e308]`)!
         let mut max_seed_w = 0.0f64;
         for &(sk, w) in seeds {
-            if w > 0.0 && graph.key_to_idx.contains_key(&sk) {
+            // 0.0 is the identity for max_seed_w.max(w), so w >= 0.0 leaves max_seed_w unchanged.
+            // mutant-skip: replace > with >= in ppr_cancellable
+            if w > 0.0 && graph.idx_of(sk).is_some() {
                 max_seed_w = max_seed_w.max(w);
             }
         }
         if max_seed_w <= 0.0 {
             return Ok(PprResult { scores: Vec::new(), converged: true, iterations: 0 });
         }
+        let mut tele = vec![0.0f64; n];
         let mut seed_sum = 0.0f64;
         for &(sk, w) in seeds {
+            // nw = 0.0 / max_seed_w adds 0.0 to tele[idx] and seed_sum, leaving normalized teleport unchanged.
+            // mutant-skip: replace > with >= in ppr_cancellable
             if w > 0.0
-                && let Some(&idx) = graph.key_to_idx.get(&sk)
+                && let Some(idx) = graph.idx_of(sk)
             {
                 let nw = w / max_seed_w;
-                teleport[idx as usize] += nw;
+                tele[idx] += nw;
                 seed_sum += nw;
             }
         }
         if seed_sum <= 0.0 {
             return Ok(PprResult { scores: Vec::new(), converged: true, iterations: 0 });
         }
-        for t in &mut teleport {
+        for t in &mut tele {
             *t /= seed_sum;
         }
-    }
+        Some(tele)
+    };
 
-    // Precompute max-weight normalized out-weights per node to avoid overflow/underflow.
-    let norm_out: Vec<(f64, f64)> = (0..n)
-        .map(|u| match graph.out_weights(u) {
-            Some(ws) => {
+    // Precompute max-weight normalized out-weights ONLY for weighted graphs (saves 16 B/node unweighted!).
+    let norm_out: Option<Vec<(f64, f64)>> = graph.weights.as_ref().map(|_| {
+        (0..n)
+            .map(|u| {
+                let ws = graph.out_weights(u).expect("weighted");
                 let max_w = ws.iter().copied().fold(0.0f64, f64::max);
                 if max_w <= 0.0 {
                     (0.0, 0.0)
@@ -618,12 +762,14 @@ pub fn ppr_cancellable(
                     let s: f64 = ws.iter().map(|&w| w / max_w).sum();
                     (max_w, s)
                 }
-            }
-            None => (1.0, graph.out(u).len() as f64),
-        })
-        .collect();
+            })
+            .collect()
+    });
 
-    let mut scores = teleport.clone();
+    let mut scores = match &teleport {
+        Some(tele) => tele.clone(),
+        None => vec![uniform; n],
+    };
     let mut next = vec![0.0f64; n];
     let mut converged = false;
     let mut ran = 0u32;
@@ -635,15 +781,20 @@ pub fn ppr_cancellable(
         let mut dangling = 0.0f64;
         for (u, &sc) in scores.iter().enumerate() {
             let out = graph.out(u);
-            let (max_w, sum_w) = norm_out[u];
-            if out.is_empty() || sum_w <= 0.0 {
-                dangling += sc;
-            } else if let Some(ws) = graph.out_weights(u) {
-                for (&v, &w) in out.iter().zip(ws.iter()) {
-                    next[v as usize] += sc * ((w / max_w) / sum_w);
+            if let Some(ref no) = norm_out {
+                let (max_w, sum_w) = no[u];
+                if out.is_empty() || sum_w <= 0.0 {
+                    dangling += sc;
+                } else {
+                    let ws = graph.out_weights(u).expect("weighted");
+                    for (&v, &w) in out.iter().zip(ws.iter()) {
+                        next[v as usize] += sc * ((w / max_w) / sum_w);
+                    }
                 }
+            } else if out.is_empty() {
+                dangling += sc;
             } else {
-                let share = sc / sum_w;
+                let share = sc / (out.len() as f64);
                 for &v in out {
                     next[v as usize] += share;
                 }
@@ -651,10 +802,19 @@ pub fn ppr_cancellable(
         }
         let tele_weight = (1.0 - damping) + damping * dangling;
         let mut l1 = 0.0f64;
-        for i in 0..n {
-            let val = damping * next[i] + tele_weight * teleport[i];
-            l1 += (val - scores[i]).abs();
-            scores[i] = val;
+        if let Some(ref tele) = teleport {
+            for i in 0..n {
+                let val = damping * next[i] + tele_weight * tele[i];
+                l1 += (val - scores[i]).abs();
+                scores[i] = val;
+            }
+        } else {
+            let base = tele_weight * uniform;
+            for i in 0..n {
+                let val = damping * next[i] + base;
+                l1 += (val - scores[i]).abs();
+                scores[i] = val;
+            }
         }
         if l1 <= tolerance {
             converged = true;
@@ -662,6 +822,9 @@ pub fn ppr_cancellable(
         }
     }
 
+    drop(next);
+    drop(norm_out);
+    drop(teleport);
     let mut out: Vec<(EntityKey, f64)> = graph.keys.iter().copied().zip(scores).collect();
     out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     Ok(PprResult { scores: out, converged, iterations: ran })
@@ -944,4 +1107,146 @@ pub fn adamic_adar_similar_tracked<R: KvRead>(
     out.sort_by(|x, y| y.1.total_cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
     out.truncate(top_k);
     Ok(out)
+}
+
+#[cfg(test)]
+mod phase2_graph_tests {
+    use super::*;
+
+    fn tiny_graph(n: usize) -> Arc<CsrGraph> {
+        let keys: Vec<EntityKey> = (1..=n as u64).map(EntityKey).collect();
+        let offsets: Vec<u32> = (0..=n as u32).collect();
+        let targets: Vec<u32> = (0..n as u32).map(|i| (i + 1) % (n.max(1) as u32)).collect();
+        Arc::new(CsrGraph { keys, offsets, targets, weights: None })
+    }
+
+    fn cache_key(ver: (u64, u64, u64), tid: u16) -> CsrCacheKey {
+        CsrCacheKey {
+            schema_epoch: ver.0,
+            commit_seq: ver.1,
+            txnid: ver.2,
+            source: CsrSourceKey::Type { type_id: TypeId(tid), include_trashed: false },
+            rel_kinds: vec![RelKindId(1)],
+            weighted: false,
+        }
+    }
+
+    #[test]
+    fn csr_graph_idx_of_and_weak_components_cancellable() {
+        let g = tiny_graph(4);
+        assert_eq!(g.idx_of(EntityKey(1)), Some(0));
+        assert_eq!(g.idx_of(EntityKey(4)), Some(3));
+        assert_eq!(g.idx_of(EntityKey(99)), None);
+        assert!(g.heap_bytes() > 0);
+
+        let comps = weak_components_cancellable(&g, None).unwrap();
+        assert_eq!(comps, vec![vec![EntityKey(1), EntityKey(2), EntityKey(3), EntityKey(4)]]);
+
+        let cancel = AtomicBool::new(true);
+        assert_eq!(weak_components_cancellable(&g, Some(&cancel)).unwrap_err().code, ErrorCode::Cancelled);
+    }
+
+    #[test]
+    fn csr_cache_versioning_lru_eviction_byte_cap_and_clear() {
+        assert_eq!(DEFAULT_CSR_CACHE_MAX_BYTES, 67_108_864);
+        let g1 = tiny_graph(4);
+        let entry_bytes = g1.heap_bytes();
+        // Allow up to 2 entries and exact 2 * entry_bytes.
+        let cache = CsrCache::new(2, entry_bytes * 2);
+
+        let k1 = cache_key((1, 1, 1), 1);
+        let k2 = cache_key((1, 1, 1), 2);
+        let k3 = cache_key((1, 1, 1), 3);
+
+        // Oversized graph is ignored cleanly.
+        let huge = tiny_graph(100);
+        assert!(huge.heap_bytes() > entry_bytes * 2);
+        cache.put(k1.clone(), huge);
+        assert!(cache.get(&k1).is_none());
+
+        // Insert k1, k2; touch k1 so k2 is LRU, then insert k3 -> k2 evicted, k1 & k3 remain.
+        cache.put(k1.clone(), Arc::clone(&g1));
+        cache.put(k2.clone(), Arc::clone(&g1));
+        assert!(cache.get(&k1).is_some());
+        cache.put(k3.clone(), Arc::clone(&g1));
+        assert!(cache.get(&k1).is_some());
+        assert!(cache.get(&k2).is_none());
+        assert!(cache.get(&k3).is_some());
+
+        // Updating existing key k1 does not double-count total_bytes or evict k3.
+        cache.put(k1.clone(), Arc::clone(&g1));
+        assert!(cache.get(&k1).is_some());
+        assert!(cache.get(&k3).is_some());
+
+        // Stale version get/put are rejected without clearing current entries.
+        let stale = cache_key((1, 0, 1), 1);
+        assert!(cache.get(&stale).is_none());
+        cache.put(stale.clone(), Arc::clone(&g1));
+        assert!(cache.get(&stale).is_none());
+        assert!(cache.get(&k1).is_some());
+
+        // Newer version put clears older snapshot entries.
+        let newer = cache_key((1, 2, 2), 1);
+        cache.put(newer.clone(), Arc::clone(&g1));
+        assert!(cache.get(&k1).is_none());
+        assert!(cache.get(&newer).is_some());
+
+        // Newer version get advances version and clears prior snapshot entries.
+        let newest = cache_key((2, 0, 3), 1);
+        assert!(cache.get(&newest).is_none());
+        assert!(cache.get(&newer).is_none());
+
+        // Clear empties cache.
+        cache.put(newest.clone(), Arc::clone(&g1));
+        assert!(cache.get(&newest).is_some());
+        cache.clear();
+        assert!(cache.get(&newest).is_none());
+
+        // Exact byte-limit fit (`bytes == max_bytes`) MUST be cached (kills `>` -> `>=` at line 410),
+        // and inserting a 2nd entry with `max_entries = 10, max_bytes = entry_bytes` MUST evict the 1st
+        // by byte budget alone (kills `||` -> `&&` and `>` -> `<` at line 426)!
+        let tight = CsrCache::new(10, entry_bytes);
+        tight.put(k1.clone(), Arc::clone(&g1));
+        assert!(tight.get(&k1).is_some(), "exact max_bytes fit must be cached");
+        tight.put(k2.clone(), Arc::clone(&g1));
+        assert!(tight.get(&k1).is_none(), "byte-budget eviction must evict oldest entry");
+        assert!(tight.get(&k2).is_some());
+    }
+
+    #[test]
+    fn ppr_weighted_unweighted_dangling_and_zero_weight_seeds() {
+        let keys = vec![EntityKey(1), EntityKey(2), EntityKey(3), EntityKey(4)];
+        // 1 -> 2 (w=1.0), 1 -> 3 (w=3.0); 2 -> 1 (w=2.0); 3 has zero-weight edge 3 -> 4 (w=0.0); 4 is a sink!
+        let g_weighted = CsrGraph {
+            keys: keys.clone(),
+            offsets: vec![0, 2, 3, 4, 4],
+            targets: vec![1, 2, 0, 3],
+            weights: Some(vec![1.0, 3.0, 2.0, 0.0]),
+        };
+        // Seed includes valid positive weight (EntityKey(1), 2.0), zero weight (EntityKey(2), 0.0),
+        // and unknown node (EntityKey(99), 10.0) so `w > 0.0 && graph.idx_of(sk).is_some()` is tested!
+        let w_res =
+            ppr(&g_weighted, &[(EntityKey(1), 2.0), (EntityKey(2), 0.0), (EntityKey(99), 10.0)], 0.85, 200, 1e-10)
+                .unwrap();
+        assert!(w_res.converged);
+        let w_map: std::collections::HashMap<EntityKey, f64> = w_res.scores.iter().copied().collect();
+        let w_sum: f64 = w_map.values().sum();
+        assert!((w_sum - 1.0).abs() < 1e-6, "weighted PPR scores must sum to 1.0, got {w_sum}");
+        // Node 3 gets 3x more transition mass from node 1 than node 2, and node 3's 0-weight edge makes it dangling!
+        assert!(w_map[&EntityKey(3)] > w_map[&EntityKey(2)] * 1.5);
+        assert!(w_map[&EntityKey(4)].abs() < 1e-9, "unreachable sink gets 0 mass under seeded teleport");
+        assert!(w_map[&EntityKey(1)] > 0.3);
+
+        // Unweighted PPR (`seeds = &[]`) with dangling sink node 4!
+        let g_unweighted = CsrGraph { keys, offsets: vec![0, 1, 2, 3, 3], targets: vec![1, 2, 3], weights: None };
+        let u_res = ppr(&g_unweighted, &[], 0.85, 200, 1e-10).unwrap();
+        assert!(u_res.converged);
+        let u_map: std::collections::HashMap<EntityKey, f64> = u_res.scores.iter().copied().collect();
+        let u_sum: f64 = u_map.values().sum();
+        assert!((u_sum - 1.0).abs() < 1e-6, "unweighted PPR scores must sum to 1.0, got {u_sum}");
+        // In a directed chain 1 -> 2 -> 3 -> 4, steady-state PageRank strictly increases along the chain!
+        assert!(u_map[&EntityKey(1)] < u_map[&EntityKey(2)]);
+        assert!(u_map[&EntityKey(2)] < u_map[&EntityKey(3)]);
+        assert!(u_map[&EntityKey(3)] < u_map[&EntityKey(4)]);
+    }
 }

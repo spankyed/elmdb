@@ -142,26 +142,28 @@ fn maintenance_heap_bounds() {
     drop(vectors);
 
     // Reuse the immutable 5k and 10k graph fixtures across all read-only graph queries.
+    // Run `assert_graph_read` AFTER `measure_growth_on` so both 5k and 10k fixtures start in the
+    // exact same CSR-cache state (cold-vs-cold on the first read, warm-vs-warm on subsequent reads).
     let graphs = [Fixture::graph(5_000, 5), Fixture::graph(10_000, 5)];
     for read in
         ["rank", "rankCounted", "weakComponents", "strongComponents", "topological", "similar", "similarAdamicAdar"]
     {
-        graphs[0].assert_graph_read(read);
         measure_growth_on(read, 256, [5_000, 10_000], &graphs, |fixture| {
             black_box(fixture.db.execute_query_spec(&fixture.graph_read(read), ExecBudgets::default()).unwrap());
         });
+        graphs[0].assert_graph_read(read);
     }
-    graphs[0].assert_graph_read("communities");
     measure_growth_on("communities", 1024, [5_000, 10_000], &graphs, |fixture| {
         black_box(fixture.db.execute_query_spec(&fixture.graph_read("communities"), ExecBudgets::default()).unwrap());
     });
+    graphs[0].assert_graph_read("communities");
     drop(graphs);
 
     let weighted = [Fixture::weighted_graph(5_000, 5), Fixture::weighted_graph(10_000, 5)];
-    weighted[0].assert_graph_read("rankWeighted");
     measure_growth_on("rankWeighted", 256, [5_000, 10_000], &weighted, |fixture| {
         black_box(fixture.db.execute_query_spec(&fixture.graph_read("rankWeighted"), ExecBudgets::default()).unwrap());
     });
+    weighted[0].assert_graph_read("rankWeighted");
     drop(weighted);
 
     let ranked_fixtures = [Fixture::ranked_graph(5_000, 5), Fixture::ranked_graph(10_000, 5)];

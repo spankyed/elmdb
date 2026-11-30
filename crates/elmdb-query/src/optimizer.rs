@@ -4,9 +4,14 @@
 use elmdb_engine::{
     CompiledSchema, EntityKey, FieldId, IndexDef, IndexId, IndexKind, SystemDbs, TypeId, read_maint_seq,
 };
-use elmdb_projections::{BuildState, state::read_build_state, trigram};
+use elmdb_projections::{
+    BuildState,
+    state::read_build_state,
+    trigram,
+    value::{self, TrailingBound, ValueKeyClass},
+};
 use elmdb_storage::KvRead;
-use elmdb_wire::Result;
+use elmdb_wire::{CanonicalValue, Result, compare_numeric};
 use regex_syntax::hir::{Hir, HirKind};
 use serde::{Deserialize, Serialize};
 
@@ -60,6 +65,200 @@ pub fn find_ready_value_index<'a, R: KvRead>(
         }
     }
     Ok(fallback)
+}
+
+/// Matched compound (or single-column) `Value` index access plan over flattened `AND` conjuncts
+/// and an optional aligned `OrderSpec::Field { field, locale: None, .. }`.
+#[derive(Debug, Clone)]
+pub struct CompoundIndexMatch {
+    pub index_id: IndexId,
+    pub index_name: String,
+    pub slot: u16,
+    pub index_fields: Vec<FieldId>,
+    /// Indices into `conjuncts` matched as contiguous equality prefix `index_fields[0..m]`.
+    pub eq_conjuncts: Vec<usize>,
+    /// Optional index into `conjuncts` matched as trailing `Range` or `StartsWith` on `index_fields[m]`.
+    pub trailing_conjunct: Option<usize>,
+    /// True iff scanning this index in forward/reverse order produces exact `OrderSpec` + `EntityKey` tie-break order.
+    pub order_aligned: bool,
+    /// Exact half-open `TAG_MAIN` byte range `[start_inc, end_exc)`, or `None` when provably empty.
+    pub byte_range: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+impl CompoundIndexMatch {
+    pub fn bound_cols(&self) -> usize {
+        self.eq_conjuncts.len() + usize::from(self.trailing_conjunct.is_some())
+    }
+
+    /// True iff every conjunct index `0..total_conjuncts` is consumed by this compound match
+    /// (zero residual filters remaining — safe even if a schema defines duplicate index fields).
+    pub fn covers_all_conjuncts(&self, total_conjuncts: usize) -> bool {
+        (0..total_conjuncts).all(|ci| self.eq_conjuncts.contains(&ci) || self.trailing_conjunct == Some(ci))
+    }
+
+    /// True when every column of the index is bound by an equality or trailing range/prefix predicate,
+    /// guaranteeing matching rows cannot spill into `TAG_WITHOUT` or `TAG_UNORDERED`.
+    pub fn binds_all_columns(&self) -> bool {
+        self.bound_cols() == self.index_fields.len()
+    }
+}
+
+fn bounds_comparable(a: &CanonicalValue, b: &CanonicalValue) -> bool {
+    if compare_numeric(a, b).is_some() {
+        return true;
+    }
+    matches!(
+        (a, b),
+        (CanonicalValue::Bool(_), CanonicalValue::Bool(_))
+            | (CanonicalValue::Timestamp { .. }, CanonicalValue::Timestamp { .. })
+            | (CanonicalValue::EntityRef(_), CanonicalValue::EntityRef(_))
+            | (CanonicalValue::String(_), CanonicalValue::String(_))
+            | (CanonicalValue::DanglingRef(_), CanonicalValue::DanglingRef(_))
+    )
+}
+
+/// Selects the highest-scoring ready `Value` index for `conjuncts` and optional `order_field`
+/// (with `locale: None`), maximizing order alignment, bound column prefix length, and exact arity.
+pub fn find_best_compound_value_index<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    schema: &CompiledSchema,
+    type_id: TypeId,
+    conjuncts: &[FilterExpr],
+    order_field: Option<FieldId>,
+) -> Result<Option<CompoundIndexMatch>> {
+    type MatchScore = (bool, usize, usize, bool, std::cmp::Reverse<usize>);
+    let mut best: Option<(MatchScore, CompoundIndexMatch)> = None;
+
+    for def in &schema.indexes {
+        if def.type_id != type_id {
+            continue;
+        }
+        let IndexKind::Value { fields, .. } = &def.kind else {
+            continue;
+        };
+        if fields.is_empty() || !is_index_ready(txn, dbs, def.id)? {
+            continue;
+        }
+
+        // 1. Match longest contiguous equality prefix `fields[0..m]` (never binding the same
+        //    conjunct index twice if a schema declares duplicate field names in an index).
+        let mut eq_conjuncts: Vec<usize> = Vec::new();
+        let mut eq_vals: Vec<&CanonicalValue> = Vec::new();
+        for &col_fid in fields {
+            let found = conjuncts.iter().enumerate().find_map(|(ci, expr)| {
+                if !eq_conjuncts.contains(&ci)
+                    && let FilterExpr::Eq(f, v) = expr
+                    && *f == col_fid
+                    && !matches!(v, CanonicalValue::Null)
+                    && matches!(value::encode_compound_values(&[v]), ValueKeyClass::Indexed(_))
+                {
+                    Some((ci, v))
+                } else {
+                    None
+                }
+            });
+            if let Some((ci, v)) = found {
+                eq_conjuncts.push(ci);
+                eq_vals.push(v);
+            } else {
+                break;
+            }
+        }
+
+        let m = eq_conjuncts.len();
+
+        // 2. Match optional trailing `Range` or `StartsWith` on `fields[m]`.
+        let mut trailing_conjunct: Option<usize> = None;
+        let mut trailing_bound = TrailingBound::None;
+        let mut cross_type_empty = false;
+        if m < fields.len() {
+            let trail_fid = fields[m];
+            for (ci, expr) in conjuncts.iter().enumerate() {
+                if eq_conjuncts.contains(&ci) {
+                    continue;
+                }
+                match expr {
+                    FilterExpr::Range { field, low, high }
+                        if *field == trail_fid && (low.is_some() || high.is_some()) =>
+                    {
+                        if let (Some((lv, _)), Some((hv, _))) = (low, high)
+                            && !bounds_comparable(lv, hv)
+                        {
+                            trailing_conjunct = Some(ci);
+                            cross_type_empty = true;
+                            break;
+                        }
+                        let lo_ok = low.as_ref().is_none_or(|(v, _)| {
+                            matches!(value::encode_compound_values(&[v]), ValueKeyClass::Indexed(_))
+                        });
+                        let hi_ok = high.as_ref().is_none_or(|(v, _)| {
+                            matches!(value::encode_compound_values(&[v]), ValueKeyClass::Indexed(_))
+                        });
+                        if lo_ok && hi_ok {
+                            trailing_conjunct = Some(ci);
+                            trailing_bound = TrailingBound::Range {
+                                low: low.as_ref().map(|(v, inc)| (v, *inc)),
+                                high: high.as_ref().map(|(v, inc)| (v, *inc)),
+                            };
+                            break;
+                        }
+                    }
+                    FilterExpr::StartsWith(field, prefix) if *field == trail_fid => {
+                        trailing_conjunct = Some(ci);
+                        trailing_bound = TrailingBound::StartsWith(prefix.as_str());
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if eq_conjuncts.is_empty() && trailing_conjunct.is_none() {
+            continue;
+        }
+
+        let byte_range = if cross_type_empty {
+            None
+        } else {
+            match value::compute_compound_bounds(&eq_vals, trailing_bound) {
+                value::CompoundBounds::Range(lo, hi) => Some((lo, hi)),
+                value::CompoundBounds::Empty => None,
+                value::CompoundBounds::Unindexable => continue,
+            }
+        };
+
+        // 3. Verify exact order alignment including `EntityKey` tie-break preservation:
+        //    - `order_field == fields[m]` AND `m + 1 == fields.len()` (last column of index -> exact `(field, EntityKey)` order!)
+        //    - OR `m == fields.len()` AND `fields.contains(order_field)` (constant bound -> single posting list in exact `EntityKey` order!).
+        let order_aligned = match order_field {
+            Some(of) => {
+                (m < fields.len() && fields[m] == of && m + 1 == fields.len())
+                    || (m == fields.len() && fields.contains(&of))
+            }
+            None => false,
+        };
+
+        let bound_cols = eq_conjuncts.len() + usize::from(trailing_conjunct.is_some());
+        let exact_arity = bound_cols == fields.len();
+        let score = (order_aligned, bound_cols, eq_conjuncts.len(), exact_arity, std::cmp::Reverse(fields.len()));
+
+        let candidate = CompoundIndexMatch {
+            index_id: def.id,
+            index_name: def.name.clone(),
+            slot: def.slot,
+            index_fields: fields.clone(),
+            eq_conjuncts,
+            trailing_conjunct,
+            order_aligned,
+            byte_range,
+        };
+        if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
+            best = Some((score, candidate));
+        }
+    }
+
+    Ok(best.map(|(_, m)| m))
 }
 
 /// Finds a ready `Order` index on `(type_id, field, locale)`.
@@ -399,6 +598,7 @@ fn compute_strategy<R: KvRead>(
                 use_count_pushdown: true,
                 use_index_order: None,
                 use_trigram_index: None,
+                compound_bound_cols: 1,
             },
             any_not_ready,
         ));
@@ -409,6 +609,7 @@ fn compute_strategy<R: KvRead>(
     let mut chosen_index: Option<IndexId> = None;
     let mut use_index_order: Option<IndexId> = None;
     let mut use_trigram_index: Option<IndexId> = None;
+    let mut compound_bound_cols = 0usize;
     let mut access_label = "PrimaryScan".to_owned();
 
     // Find source type first.
@@ -450,6 +651,25 @@ fn compute_strategy<R: KvRead>(
                         {
                             use_index_order = Some(idx.id);
                         }
+                    } else if locale.is_none()
+                        && let LogicalNode::Filter { input: src, expr } = input.as_ref()
+                        && matches!(
+                            src.as_ref(),
+                            LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) if *type_id == tid
+                        )
+                    {
+                        let mut conjuncts = Vec::new();
+                        flatten_and(expr, &mut conjuncts);
+                        if let Some(m) =
+                            find_best_compound_value_index(txn, dbs, schema, tid, &conjuncts, Some(*field))?
+                        {
+                            chosen_index = Some(m.index_id);
+                            compound_bound_cols = m.bound_cols();
+                            access_label = format!("ValueIndex({})", m.index_name);
+                            if after.is_none() && m.order_aligned {
+                                use_index_order = Some(m.index_id);
+                            }
+                        }
                     }
                     walk = input.as_ref();
                 }
@@ -461,6 +681,13 @@ fn compute_strategy<R: KvRead>(
                     if direct_live_source {
                         let mut conjuncts = Vec::new();
                         flatten_and(expr, &mut conjuncts);
+                        if chosen_index.is_none()
+                            && let Some(m) = find_best_compound_value_index(txn, dbs, schema, tid, &conjuncts, None)?
+                        {
+                            chosen_index = Some(m.index_id);
+                            compound_bound_cols = m.bound_cols();
+                            access_label = format!("ValueIndex({})", m.index_name);
+                        }
                         for c in &conjuncts {
                             match c {
                                 FilterExpr::Eq(f, _)
@@ -471,6 +698,7 @@ fn compute_strategy<R: KvRead>(
                                         && let Some(idx) = find_ready_value_index(txn, dbs, schema, tid, *f)?
                                     {
                                         chosen_index = Some(idx.id);
+                                        compound_bound_cols = 1;
                                         access_label = format!("ValueIndex({})", idx.name);
                                     }
                                 }
@@ -506,7 +734,42 @@ fn compute_strategy<R: KvRead>(
         None => false,
     };
     Ok((
-        CachedStrategy { access_label, chosen_index, use_count_pushdown: false, use_index_order, use_trigram_index },
+        CachedStrategy {
+            access_label,
+            chosen_index,
+            use_count_pushdown: false,
+            use_index_order,
+            use_trigram_index,
+            compound_bound_cols,
+        },
         any_not_ready,
     ))
+}
+
+#[cfg(test)]
+mod phase2_optimizer_tests {
+    use super::*;
+
+    #[test]
+    fn bounds_comparable_and_binds_all_columns() {
+        assert!(bounds_comparable(&CanonicalValue::Int(1), &CanonicalValue::Float(2.0)));
+        assert!(bounds_comparable(&CanonicalValue::Bool(false), &CanonicalValue::Bool(true)));
+        assert!(!bounds_comparable(&CanonicalValue::Int(1), &CanonicalValue::String("a".into())));
+        assert!(!bounds_comparable(&CanonicalValue::Null, &CanonicalValue::Null));
+
+        let m_full = CompoundIndexMatch {
+            index_id: IndexId(1),
+            index_name: "idx".into(),
+            slot: 0,
+            index_fields: vec![FieldId(1), FieldId(2)],
+            eq_conjuncts: vec![0],
+            trailing_conjunct: Some(1),
+            order_aligned: true,
+            byte_range: None,
+        };
+        assert!(m_full.binds_all_columns());
+        let mut m_part = m_full;
+        m_part.trailing_conjunct = None;
+        assert!(!m_part.binds_all_columns());
+    }
 }

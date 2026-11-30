@@ -57,6 +57,10 @@ pub trait KvRead {
     fn entries(&self, db: SubDbHandle) -> Result<u64, StorageError>;
     /// Returns the MVCC snapshot transaction ID of this transaction (`mdb_txn_id` on LMDB).
     fn txnid(&self) -> u64;
+    /// Returns `true` iff this transaction is an immutable MVCC read-only snapshot (never a RW txn).
+    fn is_read_only(&self) -> bool {
+        false
+    }
     /// Opens an already-existing named sub-DB visible in this transaction (`Ok(None)` if absent).
     fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError>;
 }
@@ -227,5 +231,57 @@ where
             }
             Err(err)
         }
+    }
+}
+
+#[cfg(test)]
+mod kv_read_default_tests {
+    use super::*;
+
+    struct DummyCursor;
+    impl<'a> KvCursor<'a> for DummyCursor {
+        fn first(&mut self) -> Result<Option<KvEntry<'a>>, StorageError> {
+            Ok(None)
+        }
+        fn last(&mut self) -> Result<Option<KvEntry<'a>>, StorageError> {
+            Ok(None)
+        }
+        fn next(&mut self) -> Result<Option<KvEntry<'a>>, StorageError> {
+            Ok(None)
+        }
+        fn prev(&mut self) -> Result<Option<KvEntry<'a>>, StorageError> {
+            Ok(None)
+        }
+        fn seek_ge(&mut self, _key: &[u8]) -> Result<Option<KvEntry<'a>>, StorageError> {
+            Ok(None)
+        }
+        fn seek_exact(&mut self, _key: &[u8]) -> Result<Option<&'a [u8]>, StorageError> {
+            Ok(None)
+        }
+    }
+
+    struct DummyRw;
+    impl KvRead for DummyRw {
+        type Cursor<'a> = DummyCursor;
+        fn get(&self, _db: SubDbHandle, _key: &[u8]) -> Result<Option<&[u8]>, StorageError> {
+            Ok(None)
+        }
+        fn cursor(&self, _db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
+            Ok(DummyCursor)
+        }
+        fn entries(&self, _db: SubDbHandle) -> Result<u64, StorageError> {
+            Ok(0)
+        }
+        fn txnid(&self) -> u64 {
+            0
+        }
+        fn open_subdb_existing(&self, _name: &str, _flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn default_kv_read_is_read_only_is_false() {
+        assert!(!DummyRw.is_read_only());
     }
 }

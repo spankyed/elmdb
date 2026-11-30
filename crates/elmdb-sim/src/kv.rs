@@ -551,6 +551,10 @@ impl KvRead for SimRoTxn {
         self.snapshot.txnid
     }
 
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
     fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
         if self.tree_corrupted {
             return Err(StorageError::Corrupted("freelist reused pages of durable snapshot before power loss".into()));
@@ -1017,7 +1021,11 @@ mod tests {
 
         // Subsequent commit succeeds once the 1 injected Corrupted fault is consumed.
         let mut w4 = gate.begin_write().unwrap();
+        assert!(!elmdb_storage::KvRead::is_read_only(&w4));
         w4.put(db, b"b", b"2").unwrap();
         assert!(w4.commit().is_ok());
+
+        let ro = gate.begin_read().unwrap();
+        assert!(elmdb_storage::KvRead::is_read_only(&ro));
     }
 }

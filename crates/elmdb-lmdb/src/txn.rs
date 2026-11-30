@@ -72,6 +72,10 @@ impl KvRead for LmdbRoTxn<'_> {
         unsafe { ffi::mdb_txn_id(self.txn.as_ptr()) as u64 }
     }
 
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
     fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
         open_subdb_existing_raw(&self.inner, self.txn.as_ptr(), &[], name, flags)
     }
@@ -1188,6 +1192,12 @@ mod tests {
         for _ in 0..6 {
             small_gate.sync().unwrap();
         }
+        let ro = small_gate.begin_read().unwrap();
+        assert!(KvRead::is_read_only(&ro));
+        drop(ro);
+        let rw = small_gate.begin_write().unwrap();
+        assert!(!KvRead::is_read_only(&rw));
+        rw.abort();
         // `sync_under_write` fails closed when `map_broken == true`.
         small.inner().map_broken.store(true, Ordering::Release);
         {
