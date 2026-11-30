@@ -1195,3 +1195,90 @@ fn batch_d_bm25f_unbounded_top_k_does_not_overflow_or_oom() {
         text::search_bmw_with_prefix(&txn, db, "quantum", None, 1_000_000_000, false, false, None).unwrap();
     assert_eq!(hits_huge.len(), 2);
 }
+
+#[test]
+fn phase3_bp128_and_pos_skip_phrase_bmw_exact_equivalence() {
+    let (engine, reg) = open_sim_engine(BuildPolicy::EagerInSchemaChange);
+    engine.set_schema(&full_schema()).unwrap();
+
+    // Create 420 docs spanning 4 BP128 buckets (128 docs/bucket) with >200 high-scoring non-phrase
+    // distractors ("rust rust rust ... lmdb lmdb lmdb" separated by filler) and sparse true phrase matches.
+    let mut ops = Vec::with_capacity(420);
+    for i in 0..420usize {
+        let title = if i % 37 == 0 {
+            format!("rust lmdb storage engine {i}")
+        } else if i % 2 == 0 {
+            format!("rust rust rust distributed systems lmdb lmdb {i}")
+        } else {
+            format!("graph vector query optimizer {i}")
+        };
+        let body = if i % 53 == 1 {
+            "exact rust lmdb phrase inside body".to_owned()
+        } else {
+            "background text without the target sequence".to_owned()
+        };
+        let tags = CanonicalValue::Array(vec![
+            CanonicalValue::String("rust".into()),
+            CanonicalValue::String("lmdb".into()), // ELEMENT_GAP separates array items -> must NOT match phrase!
+        ]);
+        ops.push(WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some(format!("d{i}")),
+            fields: make_fields(&[
+                ("title", CanonicalValue::String(title)),
+                ("body", CanonicalValue::String(body)),
+                ("tags", tags),
+            ]),
+        });
+    }
+    engine.execute_batch(&ops).unwrap();
+
+    // Perform a position-only edit (swap "rust lmdb" -> "lmdb rust", keeping exact same term counts!)
+    // and delete a doc to test incremental `TAG_POS` and BP128 `TAG_BLOCK` maintenance.
+    engine
+        .execute_batch(&[
+            WireOp::Patch {
+                target: EntityTarget::ExternalId("d0".into()),
+                fields: make_fields(&[("title", CanonicalValue::String("lmdb rust storage engine 0".into()))]),
+            },
+            WireOp::Destroy { target: EntityTarget::ExternalId("d37".into()) },
+        ])
+        .unwrap();
+
+    // Differential check verifies every BP128 `TAG_BLOCK` and every `TAG_POS` entry byte-for-byte!
+    assert!(reg.check(&engine, None).unwrap().is_ok());
+
+    let (txn, schema) = engine.begin_read_pinned().unwrap();
+    let fts_idx = schema.indexes.iter().find(|i| matches!(i.kind, IndexKind::Text { .. })).unwrap();
+    let db = engine.gate().open_subdb_ro(&txn, &fts_idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+
+    let phrase = text::analyze_phrase(&["rust".into(), "lmdb".into()], None);
+    for (q, req_all, top_k) in [
+        ("rust lmdb", true, 5usize),
+        ("rust lmdb", true, 25),
+        ("storage systems", false, 10),
+        ("rust", true, 15),
+    ] {
+        let (bmw_hits, _) = text::search_bmw_full(&txn, db, q, None, top_k, req_all, false, Some(&phrase), None).unwrap();
+        let all_ref = text::search_exhaustive_reference(&txn, db, q, None, 1000, req_all, None).unwrap();
+        let mut expected: Vec<text::TextHit> = Vec::new();
+        for h in all_ref {
+            if text::matches_phrase_positions(&txn, db, h.key, &phrase).unwrap() {
+                expected.push(h);
+                if expected.len() == top_k {
+                    break;
+                }
+            }
+        }
+        assert_eq!(bmw_hits.len(), expected.len(), "q={q} req_all={req_all} top_k={top_k}");
+        for (a, b) in bmw_hits.iter().zip(expected.iter()) {
+            assert_eq!(a.key, b.key, "q={q} req_all={req_all}");
+            assert!((a.score - b.score).abs() < 1e-12, "q={q} score mismatch: {} vs {}", a.score, b.score);
+        }
+    }
+
+    // Verify position-only swap on d0 no longer matches "rust lmdb" (and DOES match "lmdb rust")!
+    let k0 = elmdb_engine::lookup_ext_id_in_txn(&txn, &engine.dbs(), "d0").unwrap().unwrap();
+    assert!(!text::matches_phrase(&txn, db, k0, &["rust".into(), "lmdb".into()]).unwrap());
+    assert!(text::matches_phrase(&txn, db, k0, &["lmdb".into(), "rust".into()]).unwrap());
+}

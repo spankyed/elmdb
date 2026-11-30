@@ -4,7 +4,7 @@ use std::ptr::{self, NonNull};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use elmdb_storage::{CommitReceipt, DbFlags, KvRead, KvWrite, OrderedArcReadGuard, StorageError, SubDbHandle};
+use elmdb_storage::{CommitReceipt, DbFlags, KvCursor, KvRead, KvWrite, OrderedArcReadGuard, StorageError, SubDbHandle};
 use lmdb_master_sys as ffi;
 
 use crate::cursor::{LmdbCursor, mdb_val_to_slice};
@@ -74,6 +74,34 @@ impl KvRead for LmdbRoTxn<'_> {
 
     fn is_read_only(&self) -> bool {
         true
+    }
+
+    fn freelist_pages(&self) -> Result<u64, StorageError> {
+        // LMDB `FREE_DBI` is always DBI 0 with `MDB_INTEGERKEY` txnid keys and `MDB_IDL` values
+        // whose first native `usize` word is the count of freed page numbers for that transaction.
+        // SAFETY: `self.txn` is a live read-only `MDB_txn` valid for `&self`, and DBI `0` (`FREE_DBI`)
+        // is always open in every LMDB environment.
+        let mut cur = unsafe {
+            LmdbCursor::open(
+                self.txn.as_ptr(),
+                0,
+                DbFlags::INTEGER_KEY,
+                self.inner.current_map_size(),
+                self.inner.max_dbs,
+            )?
+        };
+        let word = std::mem::size_of::<usize>();
+        let mut pages = 0u64;
+        let mut step = cur.first()?;
+        while let Some((_, val)) = step {
+            if let Some(head) = val.get(..word) {
+                let mut arr = [0u8; std::mem::size_of::<usize>()];
+                arr.copy_from_slice(head);
+                pages = pages.saturating_add(usize::from_ne_bytes(arr) as u64);
+            }
+            step = cur.next()?;
+        }
+        Ok(pages)
     }
 
     fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {

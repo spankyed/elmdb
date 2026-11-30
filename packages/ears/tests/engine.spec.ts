@@ -866,4 +866,92 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
       expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
     );
   });
+
+  it('autoMaintain cooperatively drains background work on clock ticks and stops cleanly on close()', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ears-automaintain-'));
+    const nativeDb = openDatabase({ path: dir, durability: 'unsafe' });
+    let now = 1_000;
+    const timers = new Map<number, { due: number; fn: () => void }>();
+    let nextId = 1;
+    const clock = {
+      now: () => now,
+      after: (ms: number, run: () => void) => {
+        const id = nextId++;
+        timers.set(id, { due: now + ms, fn: run });
+        return () => {
+          timers.delete(id);
+        };
+      },
+    };
+    const advance = (ms: number): void => {
+      now += ms;
+      for (const [id, entry] of [...timers.entries()]) {
+        if (entry.due <= now && timers.has(id)) {
+          timers.delete(id);
+          entry.fn();
+        }
+      }
+    };
+
+    const errors: unknown[] = [];
+    const engine = createEarsEngine({
+      database: nativeDb,
+      clock,
+      autoMaintain: {
+        activeDelayMs: 10,
+        maxEntities: 64,
+        onError: (err) => errors.push(err),
+      },
+    });
+    try {
+      engine.admin.setSchema({
+        types: {
+          Note: {
+            fields: {
+              title: { type: 'string' },
+            },
+            indexes: {
+              emb: { kind: 'vector', fields: ['title'], dims: 4, quantization: 'sq4' },
+            },
+          },
+        },
+        relations: {},
+      });
+      const id1 = engine.create('Note', { title: 'first' }, 'n1');
+      const id2 = engine.create('Note', { title: 'second' }, 'n2');
+      engine.setEmbeddings('emb', id1, [[1, 0, 0, 0]]);
+      engine.setEmbeddings('emb', id2, [[0, 1, 0, 0]]);
+
+      const beforeStats = engine.admin.stats();
+      expect(beforeStats.hnswPendingCount).toBe(2);
+      expect(beforeStats.hnswTombstoneRatio).toBe(0);
+      expect(beforeStats.rankResidualL1).toBe(0);
+      expect(typeof beforeStats.freelistPages).toBe('number');
+      const beforeIdx = engine.admin.indexStatus().find((s) => s.name === 'emb');
+      expect(beforeIdx?.pendingCount).toBe(2);
+      expect(beforeIdx?.tombstoneRatio).toBe(0);
+
+      // Cooperative ticks drain the pending queue cleanly with zero errors.
+      advance(10);
+      advance(10);
+      const afterStats = engine.admin.stats();
+      expect(afterStats.hnswPendingCount).toBe(0);
+      expect(errors).toEqual([]);
+
+      // Closing cancels any pending maintenance timers cleanly.
+      engine.setEmbeddings('emb', id1, [[0.5, 0.5, 0, 0]]);
+      expect(timers.size).toBeGreaterThan(0);
+      engine.admin.close();
+      expect(timers.size).toBe(0);
+      advance(100);
+      expect(errors).toEqual([]);
+    } finally {
+      try {
+        engine.admin.close();
+      } catch {
+        // already closed
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

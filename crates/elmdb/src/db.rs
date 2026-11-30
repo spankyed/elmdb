@@ -22,8 +22,11 @@ use elmdb_lmdb::{LmdbConfig, LmdbStore};
 use elmdb_projections::{BuildPolicy, ProjectionRegistry, rank};
 use elmdb_query::{EdgeDir, ExecBudgets, LogicalPlan, QueryEngine, QueryOutput};
 use elmdb_storage::locks::sync::{AtomicU64, Mutex, Ordering};
-use elmdb_storage::{DurabilityMode, KvCursor, KvRead, OsVfs, SystemClock};
-use elmdb_vec::{DEFAULT_DRAIN_BATCH, VectorProjection, drain_pending_batch_with_receipt, read_entity_embeddings};
+use elmdb_storage::{DbFlags, DurabilityMode, KvCursor, KvRead, OsVfs, SystemClock};
+use elmdb_vec::{
+    DEFAULT_DRAIN_BATCH, PENDING_BACKPRESSURE_THRESHOLD, VectorProjection, drain_pending_batch_with_receipt,
+    read_entity_embeddings, vector_health_in_txn,
+};
 use elmdb_wire::{CanonicalValue, ElmdbError, EntityTarget, ErrorCode, Result, WireOp, decode_batch};
 
 use crate::lifecycle::{DbLifecycle, LifecycleGuard};
@@ -1222,7 +1225,22 @@ impl Database {
         for def in &schema.indexes {
             match &def.kind {
                 IndexKind::Vector { .. } => {
-                    let (dr, receipt) = drain_pending_batch_with_receipt(&eng, def.id, DEFAULT_DRAIN_BATCH)?;
+                    // Churn-aware adaptive drain batch: scale up smoothly under pending backpressure
+                    // while staying strictly bounded so interactive commits are never starved.
+                    let adaptive_batch = {
+                        let (ro, _) = eng.begin_read_pinned()?;
+                        if let Some(db) = eng.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                            let h = vector_health_in_txn(&ro, db, def)?;
+                            if h.pending_count > PENDING_BACKPRESSURE_THRESHOLD {
+                                max_entities.clamp(DEFAULT_DRAIN_BATCH, 256)
+                            } else {
+                                DEFAULT_DRAIN_BATCH
+                            }
+                        } else {
+                            DEFAULT_DRAIN_BATCH
+                        }
+                    };
+                    let (dr, receipt) = drain_pending_batch_with_receipt(&eng, def.id, adaptive_batch)?;
                     if let Some((slot, mr)) = receipt {
                         self.hub.notify_subdb_write_with_maint(
                             mr.seq,
@@ -1325,9 +1343,37 @@ impl Database {
     pub fn index_status(&self) -> Result<Vec<IndexStatus>> {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("indexStatus")?;
-        let schema = self.fresh_schema(&eng)?;
         let raw = self.registry.index_status(&eng)?;
-        Ok(raw.iter().map(|st| IndexStatus::from_proj(&schema, st)).collect())
+        let (ro, schema) = eng.begin_read_pinned()?;
+        let mut out = Vec::with_capacity(raw.len());
+        for st in &raw {
+            let mut item = IndexStatus::from_proj(&schema, st);
+            if let Some(def) = schema.index_by_id(st.index_id) {
+                match &def.kind {
+                    IndexKind::Vector { .. } => {
+                        if let Some(db) = eng.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                            let h = vector_health_in_txn(&ro, db, def)?;
+                            item.pending_count = Some(h.pending_count);
+                            item.tombstone_ratio = Some(h.tombstone_ratio);
+                        } else {
+                            item.pending_count = Some(0);
+                            item.tombstone_ratio = Some(0.0);
+                        }
+                    }
+                    IndexKind::Rank { .. } => {
+                        if let Some(db) = eng.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                            let h = rank::rank_health_in_txn(&ro, db)?;
+                            item.rank_residual_l1 = Some(h.residual_l1);
+                        } else {
+                            item.rank_residual_l1 = Some(0.0);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out.push(item);
+        }
+        Ok(out)
     }
 
     pub fn check(&self, index_name: Option<&str>) -> Result<CheckReport> {
@@ -1417,10 +1463,32 @@ impl Database {
         let dbs = eng.dbs();
         let commit_seq = read_commit_seq(&ro, &dbs)?;
         let txnid = ro.txnid();
+        let freelist_pages = ro.freelist_pages()?;
         let mut type_counts = BTreeMap::new();
         for td in &schema.types {
             let cnt = scan_type_keys(&ro, &dbs, td.id)?.len() as u64;
             type_counts.insert(td.name.clone(), cnt);
+        }
+        let mut hnsw_pending_count = 0u64;
+        let mut hnsw_tombstone_ratio = 0.0f64;
+        let mut rank_residual_l1 = 0.0f64;
+        for def in &schema.indexes {
+            match &def.kind {
+                IndexKind::Vector { .. } => {
+                    if let Some(db) = eng.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                        let h = vector_health_in_txn(&ro, db, def)?;
+                        hnsw_pending_count = hnsw_pending_count.saturating_add(h.pending_count);
+                        hnsw_tombstone_ratio = hnsw_tombstone_ratio.max(h.tombstone_ratio);
+                    }
+                }
+                IndexKind::Rank { .. } => {
+                    if let Some(db) = eng.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                        let h = rank::rank_health_in_txn(&ro, db)?;
+                        rank_residual_l1 += h.residual_l1;
+                    }
+                }
+                _ => {}
+            }
         }
         drop(ro);
         let inv = self.hub.stats();
@@ -1439,6 +1507,10 @@ impl Database {
             plan_cache_misses: pc.misses,
             map_size_bytes: gate.map_size() as u64,
             page_size_bytes: gate.page_size() as u64,
+            hnsw_pending_count,
+            hnsw_tombstone_ratio,
+            rank_residual_l1,
+            freelist_pages,
         })
     }
 

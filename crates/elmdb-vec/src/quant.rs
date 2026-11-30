@@ -1,9 +1,11 @@
-//! Vector quantization (`SQ8` default, `F16`, `F32`) and cosine similarity/distance kernels.
+//! Vector quantization (`SQ8` default, `SQ4`, `F16`, `F32`) and safe auto-vectorized
+//! cosine similarity/distance kernels (`#![forbid(unsafe_code)]`).
 //!
-//! Per-vector SQ8 stores `(min: f32, scale: f32, data: Vec<u8>)`:
-//! - A 1536-dim SQ8 vector is 1,544 bytes -> full HNSW node + neighbors fits in `< 2 KiB`
-//!   (2 nodes per 4 KiB LMDB leaf page, zero overflow pages, zero global calibration drift!).
-//! - Both `Sq8` and `F16` unit-normalize finite non-zero inputs in `f64` before quantization so
+//! - Per-vector `SQ8` stores `(min: f32, scale: f32, data: Vec<u8>)`:
+//!   1536-dim SQ8 vector is 1,549 bytes -> full HNSW node + neighbors fits in `< 2 KiB`.
+//! - Per-vector `SQ4` stores `(min: f32, scale: f32, dims: u32, packed_nibbles: Vec<u8>)` (2 dims/byte):
+//!   384-dim is 205 bytes and 1536-dim is 781 bytes (~50% smaller than SQ8, 4+ nodes per 4 KiB page!).
+//! - `Sq4`, `Sq8`, and `F16` unit-normalize finite non-zero inputs in `f64` before quantization so
 //!   cosine distance stays exact and overflow/underflow-free across the entire finite `f32` range.
 
 use elmdb_wire::{ElmdbError, ErrorCode, Result};
@@ -14,6 +16,7 @@ use serde::{Deserialize, Serialize};
 pub enum Quantization {
     #[default]
     Sq8,
+    Sq4,
     F16,
     F32,
 }
@@ -22,11 +25,12 @@ impl Quantization {
     pub fn parse(s: &str) -> Result<Self> {
         match s {
             "sq8" | "SQ8" => Ok(Self::Sq8),
+            "sq4" | "SQ4" => Ok(Self::Sq4),
             "f16" | "F16" => Ok(Self::F16),
             "f32" | "F32" => Ok(Self::F32),
             other => Err(ElmdbError::new(
                 ErrorCode::InvalidSchema,
-                format!("unsupported vector quantization '{other}'; expected 'sq8', 'f16', or 'f32'"),
+                format!("unsupported vector quantization '{other}'; expected 'sq8', 'sq4', 'f16', or 'f32'"),
             )),
         }
     }
@@ -36,6 +40,7 @@ impl Quantization {
             Self::Sq8 => 1,
             Self::F16 => 2,
             Self::F32 => 3,
+            Self::Sq4 => 4,
         }
     }
 
@@ -44,6 +49,7 @@ impl Quantization {
             1 => Ok(Self::Sq8),
             2 => Ok(Self::F16),
             3 => Ok(Self::F32),
+            4 => Ok(Self::Sq4),
             other => Err(ElmdbError::new(ErrorCode::Corrupted, format!("unknown quantization tag {other}"))),
         }
     }
@@ -52,8 +58,49 @@ impl Quantization {
 #[derive(Debug, Clone, PartialEq)]
 pub enum QuantVec {
     Sq8 { min: f32, scale: f32, data: Vec<u8> },
+    Sq4 { min: f32, scale: f32, dims: u32, data: Vec<u8> },
     F16(Vec<u16>),
     F32(Vec<f32>),
+}
+
+/// Zero-copy borrowed view of an encoded `QuantVec` directly inside an LMDB mmap page.
+#[derive(Debug, Clone, Copy)]
+pub enum QuantVecRef<'a> {
+    Sq8 { min: f32, scale: f32, data: &'a [u8] },
+    Sq4 { min: f32, scale: f32, dims: usize, data: &'a [u8] },
+    F16 { dims: usize, raw_le: &'a [u8] },
+    F32 { dims: usize, raw_le: &'a [u8] },
+}
+
+/// Pre-normalized query vector for zero-overflow, 8-lane auto-vectorized asymmetric scoring.
+#[derive(Debug, Clone)]
+pub struct PreparedQuery {
+    pub unit: Vec<f32>,
+    pub sum: f64,
+    pub valid: bool,
+}
+
+impl PreparedQuery {
+    pub fn new(vec: &[f32]) -> Self {
+        let norm = l2_norm(vec);
+        if norm <= 0.0 || !norm.is_finite() {
+            return Self { unit: vec![0.0; vec.len()], sum: 0.0, valid: false };
+        }
+        let unit_f64 = normalize_f64(vec);
+        let mut unit = Vec::with_capacity(vec.len());
+        let mut sum = 0.0f64;
+        for v in unit_f64 {
+            let f = v as f32;
+            unit.push(f);
+            sum += f as f64;
+        }
+        Self { unit, sum, valid: true }
+    }
+
+    #[inline]
+    pub fn dims(&self) -> usize {
+        self.unit.len()
+    }
 }
 
 /// Unit-normalizes a finite `f32` slice in `f64` (immune to `f32` norm overflow/underflow).
@@ -106,6 +153,39 @@ impl QuantVec {
                 }
                 Self::Sq8 { min: min as f32, scale: scale as f32, data }
             }
+            Quantization::Sq4 => {
+                let dims = vec.len() as u32;
+                let packed_len = vec.len().div_ceil(2);
+                if vec.is_empty() || vec.iter().any(|x| !x.is_finite()) {
+                    return Self::Sq4 { min: 0.0, scale: 0.0, dims, data: vec![0u8; packed_len] };
+                }
+                let unit = normalize_f64(vec);
+                let mut min = f64::INFINITY;
+                let mut max = f64::NEG_INFINITY;
+                for &v in &unit {
+                    min = min.min(v);
+                    max = max.max(v);
+                }
+                let span = max - min;
+                if span <= 0.0 || !span.is_finite() {
+                    return Self::Sq4 { min: min as f32, scale: 0.0, dims, data: vec![0u8; packed_len] };
+                }
+                let scale = span / 15.0;
+                let inv_scale = 15.0 / span;
+                let mut data = Vec::with_capacity(packed_len);
+                let mut idx = 0usize;
+                while idx + 1 < unit.len() {
+                    let q0 = ((unit[idx] - min) * inv_scale).round().clamp(0.0, 15.0) as u8;
+                    let q1 = ((unit[idx + 1] - min) * inv_scale).round().clamp(0.0, 15.0) as u8;
+                    data.push(q0 | (q1 << 4));
+                    idx += 2;
+                }
+                if idx < unit.len() {
+                    let q0 = ((unit[idx] - min) * inv_scale).round().clamp(0.0, 15.0) as u8;
+                    data.push(q0);
+                }
+                Self::Sq4 { min: min as f32, scale: scale as f32, dims, data }
+            }
             Quantization::F16 => {
                 if vec.iter().any(|x| !x.is_finite()) {
                     return Self::F16(vec![0u16; vec.len()]);
@@ -124,8 +204,18 @@ impl QuantVec {
     pub fn dims(&self) -> usize {
         match self {
             Self::Sq8 { data, .. } => data.len(),
+            Self::Sq4 { dims, .. } => *dims as usize,
             Self::F16(v) => v.len(),
             Self::F32(v) => v.len(),
+        }
+    }
+
+    pub fn encoded_len(&self) -> usize {
+        match self {
+            Self::Sq8 { data, .. } => 13 + data.len(),
+            Self::Sq4 { data, .. } => 13 + data.len(),
+            Self::F16(v) => 5 + v.len() * 2,
+            Self::F32(v) => 5 + v.len() * 4,
         }
     }
 
@@ -136,6 +226,13 @@ impl QuantVec {
                 out.extend_from_slice(&min.to_le_bytes());
                 out.extend_from_slice(&scale.to_le_bytes());
                 out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(data);
+            }
+            Self::Sq4 { min, scale, dims, data } => {
+                out.push(Quantization::Sq4.tag());
+                out.extend_from_slice(&min.to_le_bytes());
+                out.extend_from_slice(&scale.to_le_bytes());
+                out.extend_from_slice(&dims.to_le_bytes());
                 out.extend_from_slice(data);
             }
             Self::F16(vals) => {
@@ -156,6 +253,35 @@ impl QuantVec {
     }
 
     pub fn decode(raw: &[u8], pos: &mut usize, expected_dims: usize) -> Result<Self> {
+        let view = QuantVecRef::decode(raw, pos, expected_dims)?;
+        Ok(view.to_owned_quant())
+    }
+
+    pub fn to_f32(&self) -> Vec<f32> {
+        match self {
+            Self::Sq8 { min, scale, data } => data.iter().map(|&q| *min + (*scale) * (q as f32)).collect(),
+            Self::Sq4 { min, scale, dims, data } => {
+                let d = *dims as usize;
+                let mut out = Vec::with_capacity(d);
+                for &byte in data {
+                    if out.len() < d {
+                        out.push(*min + (*scale) * ((byte & 0x0F) as f32));
+                    }
+                    if out.len() < d {
+                        out.push(*min + (*scale) * ((byte >> 4) as f32));
+                    }
+                }
+                out
+            }
+            Self::F16(vals) => vals.iter().map(|&h| f16_to_f32(h)).collect(),
+            Self::F32(vals) => vals.clone(),
+        }
+    }
+}
+
+impl<'a> QuantVecRef<'a> {
+    /// Zero-copy bounds-checked decoder returning a borrowed view into `raw` and advancing `pos`.
+    pub fn decode(raw: &'a [u8], pos: &mut usize, expected_dims: usize) -> Result<Self> {
         if *pos >= raw.len() {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated quant vec tag"));
         }
@@ -179,9 +305,34 @@ impl QuantVec {
                 if end > raw.len() {
                     return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated sq8 payload"));
                 }
-                let data = raw[*pos..end].to_vec();
+                let data = &raw[*pos..end];
                 *pos = end;
                 Ok(Self::Sq8 { min, scale, data })
+            }
+            Quantization::Sq4 => {
+                if *pos + 12 > raw.len() {
+                    return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated sq4 header"));
+                }
+                let min = f32::from_le_bytes(raw[*pos..*pos + 4].try_into().expect("4"));
+                let scale = f32::from_le_bytes(raw[*pos + 4..*pos + 8].try_into().expect("4"));
+                let dims = u32::from_le_bytes(raw[*pos + 8..*pos + 12].try_into().expect("4")) as usize;
+                *pos += 12;
+                if dims != expected_dims || !min.is_finite() || !scale.is_finite() || scale < 0.0 {
+                    return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid sq4 metadata"));
+                }
+                let packed_len = dims.div_ceil(2);
+                let end = pos
+                    .checked_add(packed_len)
+                    .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "sq4 length overflow"))?;
+                if end > raw.len() {
+                    return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated sq4 payload"));
+                }
+                let data = &raw[*pos..end];
+                if (dims & 1) == 1 && (data[packed_len - 1] & 0xF0) != 0 {
+                    return Err(ElmdbError::new(ErrorCode::Corrupted, "non-zero trailing sq4 nibble"));
+                }
+                *pos = end;
+                Ok(Self::Sq4 { min, scale, dims, data })
             }
             Quantization::F16 => {
                 if *pos + 4 > raw.len() {
@@ -200,16 +351,15 @@ impl QuantVec {
                 if end > raw.len() {
                     return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated f16 payload"));
                 }
-                let mut vals = Vec::with_capacity(dims);
-                for &chunk in raw[*pos..end].as_chunks::<2>().0 {
+                let raw_le = &raw[*pos..end];
+                for &chunk in raw_le.as_chunks::<2>().0 {
                     let h = u16::from_le_bytes(chunk);
                     if (h & 0x7C00) == 0x7C00 {
                         return Err(ElmdbError::new(ErrorCode::Corrupted, "non-finite f16 in vector"));
                     }
-                    vals.push(h);
                 }
                 *pos = end;
-                Ok(Self::F16(vals))
+                Ok(Self::F16 { dims, raw_le })
             }
             Quantization::F32 => {
                 if *pos + 4 > raw.len() {
@@ -228,39 +378,138 @@ impl QuantVec {
                 if end > raw.len() {
                     return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated f32 payload"));
                 }
-                let mut vals = Vec::with_capacity(dims);
-                for &chunk in raw[*pos..end].as_chunks::<4>().0 {
+                let raw_le = &raw[*pos..end];
+                for &chunk in raw_le.as_chunks::<4>().0 {
                     let f = f32::from_le_bytes(chunk);
                     if !f.is_finite() {
                         return Err(ElmdbError::new(ErrorCode::Corrupted, "non-finite f32 in vector"));
                     }
-                    vals.push(f);
                 }
                 *pos = end;
-                Ok(Self::F32(vals))
+                Ok(Self::F32 { dims, raw_le })
             }
         }
     }
 
-    pub fn to_f32(&self) -> Vec<f32> {
+    pub fn to_owned_quant(self) -> QuantVec {
         match self {
-            Self::Sq8 { min, scale, data } => data.iter().map(|&q| *min + (*scale) * (q as f32)).collect(),
-            Self::F16(vals) => vals.iter().map(|&h| f16_to_f32(h)).collect(),
-            Self::F32(vals) => vals.clone(),
+            Self::Sq8 { min, scale, data } => QuantVec::Sq8 { min, scale, data: data.to_vec() },
+            Self::Sq4 { min, scale, dims, data } => {
+                QuantVec::Sq4 { min, scale, dims: dims as u32, data: data.to_vec() }
+            }
+            Self::F16 { dims, raw_le } => {
+                let mut vals = Vec::with_capacity(dims);
+                for &chunk in raw_le.as_chunks::<2>().0 {
+                    vals.push(u16::from_le_bytes(chunk));
+                }
+                QuantVec::F16(vals)
+            }
+            Self::F32 { dims, raw_le } => {
+                let mut vals = Vec::with_capacity(dims);
+                for &chunk in raw_le.as_chunks::<4>().0 {
+                    vals.push(f32::from_le_bytes(chunk));
+                }
+                QuantVec::F32(vals)
+            }
+        }
+    }
+
+    pub fn to_f32(self) -> Vec<f32> {
+        match self {
+            Self::Sq8 { min, scale, data } => data.iter().map(|&q| min + scale * (q as f32)).collect(),
+            Self::Sq4 { min, scale, dims, data } => {
+                let mut out = Vec::with_capacity(dims);
+                for &byte in data {
+                    if out.len() < dims {
+                        out.push(min + scale * ((byte & 0x0F) as f32));
+                    }
+                    if out.len() < dims {
+                        out.push(min + scale * ((byte >> 4) as f32));
+                    }
+                }
+                out
+            }
+            Self::F16 { dims, raw_le } => {
+                let mut out = Vec::with_capacity(dims);
+                for &chunk in raw_le.as_chunks::<2>().0 {
+                    out.push(f16_to_f32(u16::from_le_bytes(chunk)));
+                }
+                out
+            }
+            Self::F32 { dims, raw_le } => {
+                let mut out = Vec::with_capacity(dims);
+                for &chunk in raw_le.as_chunks::<4>().0 {
+                    out.push(f32::from_le_bytes(chunk));
+                }
+                out
+            }
         }
     }
 }
 
-/// Exact cosine similarity in `[-1.0, 1.0]` accumulated in `f64` (immune to `f32` overflow/underflow).
+/// 8-lane unrolled safe auto-vectorized cosine similarity in `[-1.0, 1.0]`.
+///
+/// Uses an 8-lane `f32` fast path guarded by a Cauchy-Schwarz finite/non-underflow range check
+/// (`na, nb in (1e-20, 1e20)`), falling back to exact `f64` accumulation for extreme scales
+/// (`1e25`, `1e-25`, or zero/non-finite vectors).
 #[inline]
 pub fn cosine_similarity_f32(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
+    let n = a.len().min(b.len());
+    let (a_chunks, a_rem) = a[..n].as_chunks::<8>();
+    let (b_chunks, b_rem) = b[..n].as_chunks::<8>();
+
+    let mut dot = [0.0f32; 8];
+    let mut na = [0.0f32; 8];
+    let mut nb = [0.0f32; 8];
+    for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
+        for i in 0..8 {
+            let x = ac[i];
+            let y = bc[i];
+            dot[i] += x * y;
+            na[i] += x * x;
+            nb[i] += y * y;
+        }
+    }
+    let mut dot_s = (dot[0] + dot[1]) + (dot[2] + dot[3]) + (dot[4] + dot[5]) + (dot[6] + dot[7]);
+    let mut na_s = (na[0] + na[1]) + (na[2] + na[3]) + (na[4] + na[5]) + (na[6] + na[7]);
+    let mut nb_s = (nb[0] + nb[1]) + (nb[2] + nb[3]) + (nb[4] + nb[5]) + (nb[6] + nb[7]);
+    for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
+        dot_s += x * y;
+        na_s += x * x;
+        nb_s += y * y;
+    }
+
+    // By Cauchy-Schwarz, `|dot| <= sqrt(na * nb)`. When both squared norms are strictly inside
+    // `(1e-20, 1e20)` and finite, neither norm nor dot can have overflowed or underflowed `f32`.
+    if na_s.is_finite()
+        && nb_s.is_finite()
+        && dot_s.is_finite()
+        && na_s > 1e-20
+        && nb_s > 1e-20
+        && na_s < 1e20
+        && nb_s < 1e20
+    {
+        let denom = (na_s as f64).sqrt() * (nb_s as f64).sqrt();
+        return ((dot_s as f64) / denom).clamp(-1.0, 1.0) as f32;
+    }
+
+    cosine_similarity_f32_exact_f64(&a[..n], &b[..n])
+}
+
+#[cold]
+fn cosine_similarity_f32_exact_f64(a: &[f32], b: &[f32]) -> f32 {
+    let max_a = a.iter().map(|&x| (x as f64).abs()).fold(0.0f64, f64::max);
+    let max_b = b.iter().map(|&y| (y as f64).abs()).fold(0.0f64, f64::max);
+    if max_a <= 0.0 || !max_a.is_finite() || max_b <= 0.0 || !max_b.is_finite() {
+        return 0.0;
+    }
     let mut dot = 0.0f64;
     let mut na = 0.0f64;
     let mut nb = 0.0f64;
     for (&x, &y) in a.iter().zip(b.iter()) {
-        let xf = x as f64;
-        let yf = y as f64;
+        let xf = (x as f64) / max_a;
+        let yf = (y as f64) / max_b;
         dot += xf * yf;
         na += xf * xf;
         nb += yf * yf;
@@ -275,54 +524,441 @@ pub fn cosine_distance_f32(a: &[f32], b: &[f32]) -> f32 {
     (1.0 - cosine_similarity_f32(a, b)).clamp(0.0, 2.0)
 }
 
+/// Zero-copy 8-lane unrolled cosine similarity between a `PreparedQuery` and a raw LE `f32` byte slice
+/// directly inside LMDB `dbs.embeddings`.
+#[inline]
+pub fn cosine_similarity_prepared_vs_f32_le(q: &PreparedQuery, raw_le: &[u8]) -> f32 {
+    if !q.valid {
+        return 0.0;
+    }
+    let n = q.unit.len();
+    debug_assert_eq!(raw_le.len(), n * 4);
+    let (q_chunks, q_rem) = q.unit.as_chunks::<8>();
+    let (r_chunks, r_rem) = raw_le.as_chunks::<32>();
+
+    let mut dot = [0.0f32; 8];
+    let mut nb = [0.0f32; 8];
+    for (qc, rc) in q_chunks.iter().zip(r_chunks.iter()) {
+        for i in 0..8 {
+            let off = i * 4;
+            let y = f32::from_le_bytes([rc[off], rc[off + 1], rc[off + 2], rc[off + 3]]);
+            dot[i] += qc[i] * y;
+            nb[i] += y * y;
+        }
+    }
+    let mut dot_s = (dot[0] + dot[1]) + (dot[2] + dot[3]) + (dot[4] + dot[5]) + (dot[6] + dot[7]);
+    let mut nb_s = (nb[0] + nb[1]) + (nb[2] + nb[3]) + (nb[4] + nb[5]) + (nb[6] + nb[7]);
+    for (&qx, chunk) in q_rem.iter().zip(r_rem.as_chunks::<4>().0.iter()) {
+        let y = f32::from_le_bytes(*chunk);
+        dot_s += qx * y;
+        nb_s += y * y;
+    }
+
+    if nb_s.is_finite() && dot_s.is_finite() && nb_s > 1e-20 && nb_s < 1e20 {
+        let denom = (nb_s as f64).sqrt();
+        return ((dot_s as f64) / denom).clamp(-1.0, 1.0) as f32;
+    }
+
+    // Extreme scale fallback in exact f64.
+    let mut max_b = 0.0f64;
+    for chunk in raw_le.as_chunks::<4>().0 {
+        let y = f32::from_le_bytes(*chunk) as f64;
+        max_b = max_b.max(y.abs());
+    }
+    if max_b <= 0.0 || !max_b.is_finite() {
+        return 0.0;
+    }
+    let mut dot64 = 0.0f64;
+    let mut nb64 = 0.0f64;
+    for (&qx, chunk) in q.unit.iter().zip(raw_le.as_chunks::<4>().0.iter()) {
+        let yf = (f32::from_le_bytes(*chunk) as f64) / max_b;
+        dot64 += (qx as f64) * yf;
+        nb64 += yf * yf;
+    }
+    let denom = nb64.sqrt();
+    if denom <= 0.0 || !denom.is_finite() { 0.0 } else { (dot64 / denom).clamp(-1.0, 1.0) as f32 }
+}
+
+/// 8-lane unrolled asymmetric cosine distance between a pre-normalized `PreparedQuery` and a borrowed `QuantVecRef`.
+#[inline]
+pub fn cosine_distance_prepared_vs_quant_ref(q: &PreparedQuery, target: QuantVecRef<'_>) -> f32 {
+    if !q.valid {
+        return 1.0;
+    }
+    match target {
+        QuantVecRef::Sq8 { min, scale, data } => {
+            let n = q.unit.len().min(data.len());
+            let (q_chunks, q_rem) = q.unit[..n].as_chunks::<8>();
+            let (d_chunks, d_rem) = data[..n].as_chunks::<8>();
+
+            let mut dot_qb = [0.0f32; 8];
+            let mut sum_b = [0u32; 8];
+            let mut sum_b2 = [0u32; 8];
+            for (qc, dc) in q_chunks.iter().zip(d_chunks.iter()) {
+                for i in 0..8 {
+                    let b = dc[i] as u32;
+                    dot_qb[i] += qc[i] * (b as f32);
+                    sum_b[i] += b;
+                    sum_b2[i] += b * b;
+                }
+            }
+            let mut dot_qb_s =
+                (dot_qb[0] + dot_qb[1]) + (dot_qb[2] + dot_qb[3]) + (dot_qb[4] + dot_qb[5]) + (dot_qb[6] + dot_qb[7]);
+            let mut sum_b_s = (sum_b[0] as u64)
+                + (sum_b[1] as u64)
+                + (sum_b[2] as u64)
+                + (sum_b[3] as u64)
+                + (sum_b[4] as u64)
+                + (sum_b[5] as u64)
+                + (sum_b[6] as u64)
+                + (sum_b[7] as u64);
+            let mut sum_b2_s = (sum_b2[0] as u64)
+                + (sum_b2[1] as u64)
+                + (sum_b2[2] as u64)
+                + (sum_b2[3] as u64)
+                + (sum_b2[4] as u64)
+                + (sum_b2[5] as u64)
+                + (sum_b2[6] as u64)
+                + (sum_b2[7] as u64);
+            for (&qx, &tb) in q_rem.iter().zip(d_rem.iter()) {
+                let b = tb as u32;
+                dot_qb_s += qx * (b as f32);
+                sum_b_s += b as u64;
+                sum_b2_s += (b * b) as u64;
+            }
+            let m = min as f64;
+            let s = scale as f64;
+            let dot = m * q.sum + s * (dot_qb_s as f64);
+            let nt = (n as f64) * m * m + 2.0 * m * s * (sum_b_s as f64) + s * s * (sum_b2_s as f64);
+            if nt <= 0.0 || !nt.is_finite() {
+                1.0
+            } else {
+                (1.0 - (dot / nt.sqrt()).clamp(-1.0, 1.0)).clamp(0.0, 2.0) as f32
+            }
+        }
+        QuantVecRef::Sq4 { min, scale, dims, data } => {
+            let n = q.unit.len().min(dims);
+            let full_octets = n / 8;
+            let mut dot_qb = [0.0f32; 8];
+            let mut sum_b = [0u32; 8];
+            let mut sum_b2 = [0u32; 8];
+            let (q_chunks, _) = q.unit[..full_octets * 8].as_chunks::<8>();
+            let (d_chunks, _) = data[..full_octets * 4].as_chunks::<4>();
+            for (qc, dc) in q_chunks.iter().zip(d_chunks.iter()) {
+                for j in 0..4 {
+                    let byte = dc[j];
+                    let lo = (byte & 0x0F) as u32;
+                    let hi = (byte >> 4) as u32;
+                    let i0 = j * 2;
+                    let i1 = i0 + 1;
+                    dot_qb[i0] += qc[i0] * (lo as f32);
+                    sum_b[i0] += lo;
+                    sum_b2[i0] += lo * lo;
+                    dot_qb[i1] += qc[i1] * (hi as f32);
+                    sum_b[i1] += hi;
+                    sum_b2[i1] += hi * hi;
+                }
+            }
+            let mut dot_qb_s =
+                (dot_qb[0] + dot_qb[1]) + (dot_qb[2] + dot_qb[3]) + (dot_qb[4] + dot_qb[5]) + (dot_qb[6] + dot_qb[7]);
+            let mut sum_b_s = (sum_b[0] as u64)
+                + (sum_b[1] as u64)
+                + (sum_b[2] as u64)
+                + (sum_b[3] as u64)
+                + (sum_b[4] as u64)
+                + (sum_b[5] as u64)
+                + (sum_b[6] as u64)
+                + (sum_b[7] as u64);
+            let mut sum_b2_s = (sum_b2[0] as u64)
+                + (sum_b2[1] as u64)
+                + (sum_b2[2] as u64)
+                + (sum_b2[3] as u64)
+                + (sum_b2[4] as u64)
+                + (sum_b2[5] as u64)
+                + (sum_b2[6] as u64)
+                + (sum_b2[7] as u64);
+            let mut idx = full_octets * 8;
+            let mut byte_idx = full_octets * 4;
+            while idx < n {
+                let byte = data[byte_idx];
+                byte_idx += 1;
+                let lo = (byte & 0x0F) as u32;
+                dot_qb_s += q.unit[idx] * (lo as f32);
+                sum_b_s += lo as u64;
+                sum_b2_s += (lo * lo) as u64;
+                idx += 1;
+                if idx < n {
+                    let hi = (byte >> 4) as u32;
+                    dot_qb_s += q.unit[idx] * (hi as f32);
+                    sum_b_s += hi as u64;
+                    sum_b2_s += (hi * hi) as u64;
+                    idx += 1;
+                }
+            }
+            let m = min as f64;
+            let s = scale as f64;
+            let dot = m * q.sum + s * (dot_qb_s as f64);
+            let nt = (n as f64) * m * m + 2.0 * m * s * (sum_b_s as f64) + s * s * (sum_b2_s as f64);
+            if nt <= 0.0 || !nt.is_finite() {
+                1.0
+            } else {
+                (1.0 - (dot / nt.sqrt()).clamp(-1.0, 1.0)).clamp(0.0, 2.0) as f32
+            }
+        }
+        QuantVecRef::F16 { dims, raw_le } => {
+            let n = q.unit.len().min(dims);
+            let (q_chunks, q_rem) = q.unit[..n].as_chunks::<8>();
+            let (r_chunks, r_rem) = raw_le[..n * 2].as_chunks::<16>();
+            let mut dot = [0.0f32; 8];
+            let mut nt = [0.0f32; 8];
+            for (qc, rc) in q_chunks.iter().zip(r_chunks.iter()) {
+                for i in 0..8 {
+                    let tv = f16_to_f32(u16::from_le_bytes([rc[i * 2], rc[i * 2 + 1]]));
+                    dot[i] += qc[i] * tv;
+                    nt[i] += tv * tv;
+                }
+            }
+            let mut dot_s = (dot[0] + dot[1]) + (dot[2] + dot[3]) + (dot[4] + dot[5]) + (dot[6] + dot[7]);
+            let mut nt_s = (nt[0] + nt[1]) + (nt[2] + nt[3]) + (nt[4] + nt[5]) + (nt[6] + nt[7]);
+            for (&qx, chunk) in q_rem.iter().zip(r_rem.as_chunks::<2>().0.iter()) {
+                let tv = f16_to_f32(u16::from_le_bytes(*chunk));
+                dot_s += qx * tv;
+                nt_s += tv * tv;
+            }
+            let nt64 = nt_s as f64;
+            if nt64 <= 0.0 || !nt64.is_finite() {
+                1.0
+            } else {
+                (1.0 - ((dot_s as f64) / nt64.sqrt()).clamp(-1.0, 1.0)).clamp(0.0, 2.0) as f32
+            }
+        }
+        QuantVecRef::F32 { raw_le, .. } => (1.0 - cosine_similarity_prepared_vs_f32_le(q, raw_le)).clamp(0.0, 2.0),
+    }
+}
+
 /// Fast cosine distance between an `f32` query vector (with precomputed `f64` `q_norm`) and a `QuantVec`.
 #[inline]
 pub fn cosine_distance_query_vs_quant(query: &[f32], q_norm: f64, target: &QuantVec) -> f32 {
     if q_norm <= 0.0 || !q_norm.is_finite() {
         return 1.0;
     }
+    let pq = PreparedQuery::new(query);
     match target {
         QuantVec::Sq8 { min, scale, data } => {
-            let mut dot = 0.0f64;
-            let mut nt = 0.0f64;
-            let m = *min as f64;
-            let s = *scale as f64;
-            for (&qx, &tb) in query.iter().zip(data.iter()) {
-                let tv = m + s * (tb as f64);
-                dot += (qx as f64) * tv;
-                nt += tv * tv;
-            }
-            let denom = q_norm * nt.sqrt();
-            if denom <= 0.0 || !denom.is_finite() {
-                1.0
-            } else {
-                (1.0 - (dot / denom).clamp(-1.0, 1.0)).clamp(0.0, 2.0) as f32
-            }
+            cosine_distance_prepared_vs_quant_ref(&pq, QuantVecRef::Sq8 { min: *min, scale: *scale, data })
         }
+        QuantVec::Sq4 { min, scale, dims, data } => cosine_distance_prepared_vs_quant_ref(
+            &pq,
+            QuantVecRef::Sq4 { min: *min, scale: *scale, dims: *dims as usize, data },
+        ),
         QuantVec::F16(vals) => {
             let mut dot = 0.0f64;
             let mut nt = 0.0f64;
-            for (&qx, &th) in query.iter().zip(vals.iter()) {
+            for (&qx, &th) in pq.unit.iter().zip(vals.iter()) {
                 let tv = f16_to_f32(th) as f64;
                 dot += (qx as f64) * tv;
                 nt += tv * tv;
             }
-            let denom = q_norm * nt.sqrt();
-            if denom <= 0.0 || !denom.is_finite() {
+            if nt <= 0.0 || !nt.is_finite() {
                 1.0
             } else {
-                (1.0 - (dot / denom).clamp(-1.0, 1.0)).clamp(0.0, 2.0) as f32
+                (1.0 - (dot / nt.sqrt()).clamp(-1.0, 1.0)).clamp(0.0, 2.0) as f32
             }
         }
         QuantVec::F32(vals) => cosine_distance_f32(query, vals),
     }
 }
 
-/// Cosine distance between two `QuantVec`s (used during HNSW neighbor pruning).
+/// Zero-allocation cosine distance between two borrowed `QuantVecRef`s (used heavily during HNSW
+/// neighbor diversity pruning!). Uses pure integer (`u32`/`u64`) 8-lane unrolled inner loops for
+/// `Sq8`-vs-`Sq8` and `Sq4`-vs-`Sq4`.
+#[inline]
+pub fn cosine_distance_quant_ref(a: QuantVecRef<'_>, b: QuantVecRef<'_>) -> f32 {
+    match (a, b) {
+        (
+            QuantVecRef::Sq8 { min: ma, scale: sa, data: da },
+            QuantVecRef::Sq8 { min: mb, scale: sb, data: db },
+        ) => sq8_vs_sq8_distance(ma, sa, da, mb, sb, db),
+        (
+            QuantVecRef::Sq4 { min: ma, scale: sa, dims: dims_a, data: da },
+            QuantVecRef::Sq4 { min: mb, scale: sb, dims: dims_b, data: db },
+        ) => sq4_vs_sq4_distance(ma, sa, da, mb, sb, db, dims_a.min(dims_b)),
+        _ => {
+            let af = a.to_f32();
+            let pq = PreparedQuery::new(&af);
+            cosine_distance_prepared_vs_quant_ref(&pq, b)
+        }
+    }
+}
+
+/// Zero-allocation cosine distance between an owned `QuantVec` and a borrowed `QuantVecRef`.
+#[inline]
+pub fn cosine_distance_owned_vs_ref(a: &QuantVec, b: QuantVecRef<'_>) -> f32 {
+    match (a, b) {
+        (
+            QuantVec::Sq8 { min: ma, scale: sa, data: da },
+            QuantVecRef::Sq8 { min: mb, scale: sb, data: db },
+        ) => sq8_vs_sq8_distance(*ma, *sa, da, mb, sb, db),
+        (
+            QuantVec::Sq4 { min: ma, scale: sa, dims: dims_a, data: da },
+            QuantVecRef::Sq4 { min: mb, scale: sb, dims: dims_b, data: db },
+        ) => sq4_vs_sq4_distance(*ma, *sa, da, mb, sb, db, (*dims_a as usize).min(dims_b)),
+        _ => {
+            let af = a.to_f32();
+            let pq = PreparedQuery::new(&af);
+            cosine_distance_prepared_vs_quant_ref(&pq, b)
+        }
+    }
+}
+
+/// Cosine distance between two `QuantVec`s (zero-allocation fast path for SQ8/SQ4).
+#[inline]
 pub fn cosine_distance_quant(a: &QuantVec, b: &QuantVec) -> f32 {
-    let af = a.to_f32();
-    let norm = l2_norm(&af);
-    cosine_distance_query_vs_quant(&af, norm, b)
+    match (a, b) {
+        (
+            QuantVec::Sq8 { min: ma, scale: sa, data: da },
+            QuantVec::Sq8 { min: mb, scale: sb, data: db },
+        ) => sq8_vs_sq8_distance(*ma, *sa, da, *mb, *sb, db),
+        (
+            QuantVec::Sq4 { min: ma, scale: sa, dims: dims_a, data: da },
+            QuantVec::Sq4 { min: mb, scale: sb, dims: dims_b, data: db },
+        ) => sq4_vs_sq4_distance(*ma, *sa, da, *mb, *sb, db, (*dims_a).min(*dims_b) as usize),
+        _ => {
+            let af = a.to_f32();
+            let norm = l2_norm(&af);
+            cosine_distance_query_vs_quant(&af, norm, b)
+        }
+    }
+}
+
+#[inline]
+fn sq8_vs_sq8_distance(ma: f32, sa: f32, da: &[u8], mb: f32, sb: f32, db: &[u8]) -> f32 {
+    let n = da.len().min(db.len());
+    let (ac, ar) = da[..n].as_chunks::<8>();
+    let (bc, br) = db[..n].as_chunks::<8>();
+    let mut sum_a = [0u32; 8];
+    let mut sum_b = [0u32; 8];
+    let mut sum_a2 = [0u32; 8];
+    let mut sum_b2 = [0u32; 8];
+    let mut sum_ab = [0u32; 8];
+    for (a8, b8) in ac.iter().zip(bc.iter()) {
+        for i in 0..8 {
+            let av = a8[i] as u32;
+            let bv = b8[i] as u32;
+            sum_a[i] += av;
+            sum_b[i] += bv;
+            sum_a2[i] += av * av;
+            sum_b2[i] += bv * bv;
+            sum_ab[i] += av * bv;
+        }
+    }
+    let mut sa_tot = sum_a.iter().map(|&v| v as u64).sum::<u64>();
+    let mut sb_tot = sum_b.iter().map(|&v| v as u64).sum::<u64>();
+    let mut sa2_tot = sum_a2.iter().map(|&v| v as u64).sum::<u64>();
+    let mut sb2_tot = sum_b2.iter().map(|&v| v as u64).sum::<u64>();
+    let mut sab_tot = sum_ab.iter().map(|&v| v as u64).sum::<u64>();
+    for (&av8, &bv8) in ar.iter().zip(br.iter()) {
+        let av = av8 as u64;
+        let bv = bv8 as u64;
+        sa_tot += av;
+        sb_tot += bv;
+        sa2_tot += av * av;
+        sb2_tot += bv * bv;
+        sab_tot += av * bv;
+    }
+    finish_quant_pair_distance(n, ma, sa, mb, sb, sa_tot, sb_tot, sa2_tot, sb2_tot, sab_tot)
+}
+
+#[inline]
+fn sq4_vs_sq4_distance(ma: f32, sa: f32, da: &[u8], mb: f32, sb: f32, db: &[u8], dims: usize) -> f32 {
+    let full_octets = dims / 8;
+    let (ac, _) = da[..full_octets * 4].as_chunks::<4>();
+    let (bc, _) = db[..full_octets * 4].as_chunks::<4>();
+    let mut sum_a = [0u32; 8];
+    let mut sum_b = [0u32; 8];
+    let mut sum_a2 = [0u32; 8];
+    let mut sum_b2 = [0u32; 8];
+    let mut sum_ab = [0u32; 8];
+    for (a4, b4) in ac.iter().zip(bc.iter()) {
+        for j in 0..4 {
+            let a0 = (a4[j] & 0x0F) as u32;
+            let a1 = (a4[j] >> 4) as u32;
+            let b0 = (b4[j] & 0x0F) as u32;
+            let b1 = (b4[j] >> 4) as u32;
+            let i0 = j * 2;
+            let i1 = i0 + 1;
+            sum_a[i0] += a0;
+            sum_b[i0] += b0;
+            sum_a2[i0] += a0 * a0;
+            sum_b2[i0] += b0 * b0;
+            sum_ab[i0] += a0 * b0;
+            sum_a[i1] += a1;
+            sum_b[i1] += b1;
+            sum_a2[i1] += a1 * a1;
+            sum_b2[i1] += b1 * b1;
+            sum_ab[i1] += a1 * b1;
+        }
+    }
+    let mut sa_tot = sum_a.iter().map(|&v| v as u64).sum::<u64>();
+    let mut sb_tot = sum_b.iter().map(|&v| v as u64).sum::<u64>();
+    let mut sa2_tot = sum_a2.iter().map(|&v| v as u64).sum::<u64>();
+    let mut sb2_tot = sum_b2.iter().map(|&v| v as u64).sum::<u64>();
+    let mut sab_tot = sum_ab.iter().map(|&v| v as u64).sum::<u64>();
+    let mut idx = full_octets * 8;
+    let mut byte_idx = full_octets * 4;
+    while idx < dims {
+        let ab = da[byte_idx];
+        let bb = db[byte_idx];
+        byte_idx += 1;
+        let a0 = (ab & 0x0F) as u64;
+        let b0 = (bb & 0x0F) as u64;
+        sa_tot += a0;
+        sb_tot += b0;
+        sa2_tot += a0 * a0;
+        sb2_tot += b0 * b0;
+        sab_tot += a0 * b0;
+        idx += 1;
+        if idx < dims {
+            let a1 = (ab >> 4) as u64;
+            let b1 = (bb >> 4) as u64;
+            sa_tot += a1;
+            sb_tot += b1;
+            sa2_tot += a1 * a1;
+            sb2_tot += b1 * b1;
+            sab_tot += a1 * b1;
+            idx += 1;
+        }
+    }
+    finish_quant_pair_distance(dims, ma, sa, mb, sb, sa_tot, sb_tot, sa2_tot, sb2_tot, sab_tot)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn finish_quant_pair_distance(
+    dims: usize,
+    ma: f32,
+    sa: f32,
+    mb: f32,
+    sb: f32,
+    sum_a: u64,
+    sum_b: u64,
+    sum_a2: u64,
+    sum_b2: u64,
+    sum_ab: u64,
+) -> f32 {
+    let d = dims as f64;
+    let ma = ma as f64;
+    let sa = sa as f64;
+    let mb = mb as f64;
+    let sb = sb as f64;
+    let dot = d * ma * mb + ma * sb * (sum_b as f64) + sa * mb * (sum_a as f64) + sa * sb * (sum_ab as f64);
+    let na = d * ma * ma + 2.0 * ma * sa * (sum_a as f64) + sa * sa * (sum_a2 as f64);
+    let nb = d * mb * mb + 2.0 * mb * sb * (sum_b as f64) + sb * sb * (sum_b2 as f64);
+    if na <= 0.0 || nb <= 0.0 || !na.is_finite() || !nb.is_finite() {
+        return 1.0;
+    }
+    let denom = na.sqrt() * nb.sqrt();
+    if denom <= 0.0 || !denom.is_finite() { 1.0 } else { (1.0 - (dot / denom).clamp(-1.0, 1.0)).clamp(0.0, 2.0) as f32 }
 }
 
 /// Overflow- and underflow-safe `f64` L2 norm of an `f32` vector.
@@ -385,6 +1021,7 @@ pub fn f32_to_f16(val: f32) -> u16 {
 }
 
 /// Pure-Rust IEEE-754 binary16 -> binary32 conversion.
+#[inline]
 pub fn f16_to_f32(h: u16) -> f32 {
     let sign = ((h as u32) & 0x8000) << 16;
     let exp = ((h >> 10) & 0x1F) as u32;
@@ -419,41 +1056,107 @@ mod tests {
     use super::*;
 
     #[test]
-    fn f16_roundtrip_extreme_scales_and_sq8_1536_dim_fits_under_2kb() {
+    fn f16_roundtrip_extreme_scales_and_sq8_sq4_payloads() {
         for &v in &[0.0f32, -0.0, 1.0, -1.0, 0.5, -0.125, 3.25, 1e-4, 65504.0] {
             let h = f32_to_f16(v);
             let back = f16_to_f32(h);
             assert!((back - v).abs() <= v.abs() * 1e-3 + 1e-4, "v={v} back={back}");
         }
-        // Round-to-nearest-even subnormal above 2^-25 rounds to 0x0001!
         assert_eq!(f32_to_f16(2.0f32.powi(-25) * 1.5), 0x0001);
 
-        // Extreme scale vectors (1e25 and 1e-25) must NOT overflow/underflow in F16, SQ8, or F32 cosine!
+        // Extreme scale vectors (1e25 and 1e-25) must NOT overflow/underflow in F16, SQ8, SQ4, or F32 cosine!
         for scale in [1e25f32, 1e-25f32] {
             let v = vec![scale, 2.0 * scale, -scale, 0.5 * scale];
             assert!((cosine_similarity_f32(&v, &v) - 1.0).abs() < 1e-5);
-            for mode in [Quantization::Sq8, Quantization::F16, Quantization::F32] {
+            for mode in [Quantization::Sq8, Quantization::Sq4, Quantization::F16, Quantization::F32] {
                 let q = QuantVec::from_f32(&v, mode);
-                assert!(cosine_distance_query_vs_quant(&v, l2_norm(&v), &q) < 1e-2, "scale={scale} mode={mode:?}");
+                assert!(cosine_distance_query_vs_quant(&v, l2_norm(&v), &q) < 2e-2, "scale={scale} mode={mode:?}");
             }
         }
 
-        // Verify 1536-dim SQ8 vector payload is strictly < 1.6 KiB (so node + neighbors < 2 KiB!).
+        // Verify 1536-dim SQ8 (< 1.6 KiB) and SQ4 (< 800 B, ~50% smaller than SQ8!).
         let v: Vec<f32> = (0..1536).map(|i| ((i as f32) * 0.013).sin()).collect();
-        let q = QuantVec::from_f32(&v, Quantization::Sq8);
-        let mut buf = Vec::new();
-        q.encode(&mut buf);
-        assert!(buf.len() < 1600, "1536-dim SQ8 payload {} B must stay < 1600 B", buf.len());
-        let mut pos = 0;
-        let dec = QuantVec::decode(&buf, &mut pos, 1536).unwrap();
-        assert_eq!(dec, q);
-        assert!(cosine_distance_query_vs_quant(&v, l2_norm(&v), &dec) < 1e-3);
+        let w: Vec<f32> = (0..1536).map(|i| ((i as f32) * 0.017 + 0.4).cos()).collect();
+        let exact_dist = cosine_distance_f32(&v, &w);
+
+        let q8 = QuantVec::from_f32(&v, Quantization::Sq8);
+        let q8_w = QuantVec::from_f32(&w, Quantization::Sq8);
+        let mut buf8 = Vec::new();
+        q8.encode(&mut buf8);
+        assert!(buf8.len() < 1600, "1536-dim SQ8 payload {} B must stay < 1600 B", buf8.len());
+        let mut pos8 = 0;
+        let dec8 = QuantVec::decode(&buf8, &mut pos8, 1536).unwrap();
+        assert_eq!(dec8, q8);
+        assert!(cosine_distance_query_vs_quant(&v, l2_norm(&v), &dec8) < 1e-3);
+        assert!((cosine_distance_quant(&q8, &q8_w) - exact_dist).abs() < 2e-3);
+
+        let q4 = QuantVec::from_f32(&v, Quantization::Sq4);
+        let q4_w = QuantVec::from_f32(&w, Quantization::Sq4);
+        let mut buf4 = Vec::new();
+        q4.encode(&mut buf4);
+        assert!(buf4.len() < 800, "1536-dim SQ4 payload {} B must stay < 800 B", buf4.len());
+        assert!(buf4.len() * 2 <= buf8.len() + 32, "SQ4 must be ~50% smaller than SQ8");
+        let mut pos4 = 0;
+        let dec4 = QuantVec::decode(&buf4, &mut pos4, 1536).unwrap();
+        assert_eq!(dec4, q4);
+        assert!(cosine_distance_query_vs_quant(&v, l2_norm(&v), &dec4) < 1e-2);
+        assert!((cosine_distance_quant(&q4, &q4_w) - exact_dist).abs() < 2e-2);
+
+        // Odd-dimension SQ4 round-trip and non-zero trailing nibble rejection!
+        let odd: Vec<f32> = (0..13).map(|i| (i as f32) * 0.25 - 1.5).collect();
+        let q4_odd = QuantVec::from_f32(&odd, Quantization::Sq4);
+        let mut buf_odd = Vec::new();
+        q4_odd.encode(&mut buf_odd);
+        let mut pos_odd = 0;
+        assert_eq!(QuantVec::decode(&buf_odd, &mut pos_odd, 13).unwrap(), q4_odd);
+        assert!(cosine_distance_query_vs_quant(&odd, l2_norm(&odd), &q4_odd) < 2e-2);
+        // Corrupt high nibble of final byte -> must fail closed!
+        *buf_odd.last_mut().unwrap() |= 0x10;
+        let mut bad_pos = 0;
+        assert_eq!(QuantVec::decode(&buf_odd, &mut bad_pos, 13).unwrap_err().code, ErrorCode::Corrupted);
 
         // Malformed F16 NaN/Inf bit patterns must be rejected on decode!
         let mut bad_f16 = vec![Quantization::F16.tag()];
         bad_f16.extend_from_slice(&1u32.to_le_bytes());
-        bad_f16.extend_from_slice(&0x7C00u16.to_le_bytes()); // +Inf
+        bad_f16.extend_from_slice(&0x7C00u16.to_le_bytes());
         let mut p = 0;
         assert_eq!(QuantVec::decode(&bad_f16, &mut p, 1).unwrap_err().code, ErrorCode::Corrupted);
+    }
+
+    #[test]
+    fn fast_kernels_match_reference_across_unaligned_lengths_and_quant_pairs() {
+        for dims in [1usize, 3, 7, 8, 9, 15, 16, 17, 63, 64, 65, 384] {
+            let a: Vec<f32> = (0..dims).map(|i| ((i as f32) * 0.37 + 0.1).sin()).collect();
+            let b: Vec<f32> = (0..dims).map(|i| ((i as f32) * 0.53 - 0.2).cos()).collect();
+            let ref_sim = cosine_similarity_f32_exact_f64(&a, &b);
+            let fast_sim = cosine_similarity_f32(&a, &b);
+            assert!((ref_sim - fast_sim).abs() < 1e-5, "dims={dims}: ref={ref_sim} fast={fast_sim}");
+
+            let pq = PreparedQuery::new(&a);
+            let mut b_le = Vec::with_capacity(dims * 4);
+            for &f in &b {
+                b_le.extend_from_slice(&f.to_le_bytes());
+            }
+            let le_sim = cosine_similarity_prepared_vs_f32_le(&pq, &b_le);
+            assert!((ref_sim - le_sim).abs() < 1e-5, "dims={dims}: le_sim={le_sim}");
+
+            for mode in [Quantization::Sq8, Quantization::Sq4, Quantization::F16, Quantization::F32] {
+                let qa = QuantVec::from_f32(&a, mode);
+                let qb = QuantVec::from_f32(&b, mode);
+                let mut ba = Vec::new();
+                let mut bb = Vec::new();
+                qa.encode(&mut ba);
+                qb.encode(&mut bb);
+                let mut pa = 0;
+                let mut pb = 0;
+                let ra = QuantVecRef::decode(&ba, &mut pa, dims).unwrap();
+                let rb = QuantVecRef::decode(&bb, &mut pb, dims).unwrap();
+                let d_ref = cosine_distance_quant_ref(ra, rb);
+                let d_owned = cosine_distance_quant(&qa, &qb);
+                let d_f32 = cosine_distance_f32(&qa.to_f32(), &qb.to_f32());
+                assert!((d_ref - d_owned).abs() < 1e-5, "dims={dims} mode={mode:?}");
+                assert!((d_ref - d_f32).abs() < 1e-4, "dims={dims} mode={mode:?}: ref={d_ref} f32={d_f32}");
+            }
+        }
     }
 }

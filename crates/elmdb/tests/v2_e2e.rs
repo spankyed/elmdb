@@ -3730,3 +3730,89 @@ fn pr273_adversarial_surface4_regressions() {
     assert_eq!(ro.purge_archived("User").unwrap_err().code, ErrorCode::ReadOnly);
     ro.close().unwrap();
 }
+
+#[test]
+fn phase3_health_telemetry_sq4_and_freelist_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+
+    let mut fields = BTreeMap::new();
+    fields.insert("title".into(), FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false });
+    let mut indexes = BTreeMap::new();
+    indexes.insert(
+        "emb".into(),
+        IndexDefinition::Vector { fields: vec!["title".into()], dims: 8, quantization: "sq4".into() },
+    );
+    indexes.insert("pagerank".into(), IndexDefinition::Rank { relations: vec!["cites".into()], weighted: false });
+    let mut types = BTreeMap::new();
+    types.insert("Doc".into(), TypeDefinition { fields, indexes, ..Default::default() });
+    let mut relations = BTreeMap::new();
+    relations.insert(
+        "cites".into(),
+        RelationDefinition {
+            cardinality: elmdb::protocol::ProtocolCardinality::ManyToMany,
+            acyclic: false,
+            weighted: false,
+            endpoints: vec![RelationEndpoint { source: "Doc".into(), target: "Doc".into() }],
+            declared_by: None,
+        },
+    );
+    db.set_schema(&Schema { dollar_schema: None, types, relations }).unwrap();
+
+    db.execute_batch(&[
+        WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("a".into()),
+            fields: vec![("title".into(), CanonicalValue::String("alpha".into()))],
+        },
+        WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("b".into()),
+            fields: vec![("title".into(), CanonicalValue::String("beta".into()))],
+        },
+        WireOp::Link {
+            source: EntityTarget::ExternalId("a".into()),
+            rel_kind: "cites".into(),
+            target: EntityTarget::ExternalId("b".into()),
+            weight: None,
+            info: None,
+        },
+    ])
+    .unwrap();
+
+    db.set_embeddings("emb", "a", &[vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]).unwrap();
+    db.set_embeddings("emb", "b", &[vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]).unwrap();
+
+    let st_before = db.stats().unwrap();
+    assert_eq!(st_before.hnsw_pending_count, 2);
+    assert_eq!(st_before.hnsw_tombstone_ratio, 0.0);
+    assert!(st_before.rank_residual_l1 > 0.0, "unconverged rank index must report positive residual L1");
+
+    let idx_before = db.index_status().unwrap();
+    let vec_st = idx_before.iter().find(|s| s.name == "emb").unwrap();
+    assert_eq!(vec_st.pending_count, Some(2));
+    assert_eq!(vec_st.tombstone_ratio, Some(0.0));
+    let rank_st = idx_before.iter().find(|s| s.name == "pagerank").unwrap();
+    assert!(rank_st.rank_residual_l1.unwrap() > 0.0);
+
+    // Flush drains HNSW pending queue and converges PageRank cleanly.
+    db.flush().unwrap();
+    let st_after = db.stats().unwrap();
+    assert_eq!(st_after.hnsw_pending_count, 0);
+    assert_eq!(st_after.rank_residual_l1, 0.0);
+
+    // Create a tombstone on `a` and churn pages to verify tombstone_ratio & freelist_pages telemetry!
+    db.execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("a".into()) }]).unwrap();
+    for i in 0..8 {
+        db.execute_batch(&[WireOp::Patch {
+            target: EntityTarget::ExternalId("b".into()),
+            fields: vec![("title".into(), CanonicalValue::String(format!("beta-rev-{i}")))],
+        }])
+        .unwrap();
+    }
+    let st_churn = db.stats().unwrap();
+    assert!((st_churn.hnsw_tombstone_ratio - 0.5).abs() < 1e-6);
+    assert!(st_churn.freelist_pages > 0, "LMDB freelist_pages should reflect freed MVCC pages after write churn");
+    assert!(db.check(None).unwrap().is_clean());
+    db.close().unwrap();
+}
