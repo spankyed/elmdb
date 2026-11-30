@@ -275,7 +275,7 @@ impl<T> DbLifecycle<T> {
 }
 
 #[cfg(any(loom, shuttle))]
-#[path = "lifecycle_budget.rs"]
+#[path = "lifecycle_budget_model.rs"]
 mod lifecycle_budget;
 
 #[cfg(all(test, any(loom, shuttle)))]
