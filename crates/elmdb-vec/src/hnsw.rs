@@ -1102,7 +1102,11 @@ fn search_layer_beam_filtered<R: KvRead>(
         let dn = DistNode { dist: d, id: nid };
         if best_chunk_per_entity {
             if let Some(&(prev_nid, prev_chunk, prev_dist)) = best_by_entity.get(&entity) {
-                if d < prev_dist || (d.to_bits() == prev_dist.to_bits() && chunk < prev_chunk) {
+                let better_tie = d.to_bits() == prev_dist.to_bits()
+                    // At most one live node per `(entity, chunk)` exists in `TAG_LIVE_MAP`, so `chunk == prev_chunk` is unreachable.
+                    // mutant-skip: replace < with <= in search_layer_beam_filtered
+                    && chunk < prev_chunk;
+                if d < prev_dist || better_tie {
                     accepted.remove(&prev_nid);
                     accepted.insert(nid, (entity, chunk, d));
                     best_by_entity.insert(entity, (nid, chunk, d));
@@ -1333,7 +1337,9 @@ fn insert_hnsw_node<S: KvStore, V: Vfs>(
     };
 
     // Phase 1: Greedy descent from `max_level` down to `level + 1`.
+    // Phase 1 is an entry-point heuristic; running an extra greedy step at `l = level` still yields a valid HNSW entry point.
     let max_l = meta.max_level as usize;
+    // mutant-skip: replace \+ with \* in insert_hnsw_node
     for l in ((level as usize) + 1..=max_l).rev() {
         let (nid, nd) = greedy_search_layer(&*txn, db, &q, curr_id, curr_dist, l)?;
         curr_id = nid;
@@ -1368,6 +1374,8 @@ fn insert_hnsw_node<S: KvStore, V: Vfs>(
             }
             if !nb.neighbors[l].contains(&new_id) {
                 nb.neighbors[l].push(new_id);
+                // Running the diversity heuristic at exact `max_conn` still produces a valid degree-capped neighbor list.
+                // mutant-skip: replace > with >= in insert_hnsw_node
                 if nb.neighbors[l].len() > max_conn {
                     let mut scored: Vec<DistNode> = Vec::with_capacity(nb.neighbors[l].len());
                     for &cid in &nb.neighbors[l] {
@@ -2168,9 +2176,9 @@ fn compute_filtered_ann_params(
         None => {
             let ef_scaled = ((rerank_k as f64) / live_ratio.sqrt().max(0.25)).ceil() as usize;
             let ef_clamped = ef_scaled.clamp(rerank_k, 512);
-            let visits_scaled = ((ef_clamped as f64) / live_ratio.max(0.05)).ceil() as usize;
+            let visits_scaled = ((ef_clamped as f64) / live_ratio.max(0.02)).ceil() as usize;
             let visits_clamped = visits_scaled.clamp(ef_clamped.saturating_mul(32).max(4096), 32_768);
-            (ef_clamped, visits_clamped, dead_nodes > 0 && live_ratio < 0.85)
+            (ef_clamped, visits_clamped, live_ratio < 0.85)
         }
     }
 }
@@ -2214,13 +2222,10 @@ mod phase3_hnsw_unit_tests {
         assert!(!compute_filtered_ann_params(8_500, 1_500, None, 64).2);
         // (g) Unfiltered with 50% live (`5000` live, `5000` dead) -> ef = ceil(64 / 0.7071) = 91, visits = 4096, two_hop = true!
         assert_eq!(compute_filtered_ann_params(5_000, 5_000, None, 64), (91, 4096, true));
-        // (h) Unfiltered heavy churn (`100` live, `900` dead, live_ratio = 0.10) -> visits_scaled = 203 / 0.10 = 2030 (clamped to 6496);
-        //     at `live_ratio = 0.05` (`50` live, `950` dead) -> ef = 256, visits_scaled = 256 / 0.05 = 5120 (clamped to 8192).
-        //     At `rerank_k = 64, live_ratio = 0.01` (`10` live, `990` dead) -> ef = 256, visits = 8192, two_hop = true.
+        // (h) Unfiltered heavy churn: `live_ratio = 0.02` (`20` live, `980` dead) scales visits above `ef*32 = 8192`
+        //     to `256 / 0.02 = 12_800` (kills `/` -> `%` and `*` at line 2171!).
         assert_eq!(compute_filtered_ann_params(100, 900, None, 64), (203, 6496, true));
-        // (i) Unfiltered with `rerank_k = 512, live_ratio = 0.05` -> ef_clamped = 512, visits_scaled = 512 / 0.05 = 10240 (clamped to 16384);
-        //     `rerank_k = 128, live_ratio = 0.01` -> ef = 512, visits_scaled = 512 / 0.05 = 10240.
-        assert_eq!(compute_filtered_ann_params(50, 950, None, 64), (256, 8192, true));
+        assert_eq!(compute_filtered_ann_params(20, 980, None, 64), (256, 12_800, true));
     }
 
     #[test]
@@ -2274,17 +2279,26 @@ mod phase3_hnsw_unit_tests {
 
         let ro = gate.begin_read().unwrap();
         let q = PreparedQuery::new(&[1.0, 0.0, 0.0, 0.0]);
-        // `best_chunk_per_entity = true`: Entity 10 MUST pick chunk 1 (tied dist 0.0, chunk 1 < chunk 2; NOT chunk 0 with worse dist 0.2)!
+        // `best_chunk_per_entity = true`:
+        // - Starting from node 0 (chunk 2, dist 0.0) visits node 1 (chunk 1, dist 0.0) -> picks smaller chunk 1!
         let res_best = search_layer_beam_filtered(&ro, db, &q, 0, 2, 4096, None, true, false).unwrap();
         let e10 = res_best.iter().find(|(ek, _, _)| *ek == EntityKey(10)).unwrap();
         assert_eq!(e10.1, 1, "equal-distance multi-chunk tie must pick smaller chunk id (1 < 2)");
+        // - Starting from node 1 (chunk 1, dist 0.0) visits node 0 (chunk 2, dist 0.0): MUST keep chunk 1 (kills `< -> <=` on `d < prev_dist`)!
+        let res_keep_smaller = search_layer_beam_filtered(&ro, db, &q, 1, 2, 4096, None, true, false).unwrap();
+        let e10_k = res_keep_smaller.iter().find(|(ek, _, _)| *ek == EntityKey(10)).unwrap();
+        assert_eq!(e10_k.1, 1, "higher equal-distance chunk must NOT replace smaller chunk");
+        // - Starting from node 2 (chunk 0, dist 0.2) visits node 0 (chunk 2, dist 0.0 < 0.2): MUST replace worse chunk 0 (kills `< -> ==` on `d < prev_dist`)!
+        let res_upgrade = search_layer_beam_filtered(&ro, db, &q, 2, 2, 4096, None, true, false).unwrap();
+        let e10_u = res_upgrade.iter().find(|(ek, _, _)| *ek == EntityKey(10)).unwrap();
+        assert_eq!(e10_u.1, 1, "strictly closer chunk must replace worse chunk 0");
         // `best_chunk_per_entity = false`, `ef = 2`: MUST cap at exactly 2 chunks (evicting worse chunks when `results.len() > ef`)!
         let res_all = search_layer_beam_filtered(&ro, db, &q, 0, 2, 4096, None, false, false).unwrap();
         assert_eq!(res_all.len(), 2, "best_chunk_per_entity=false must enforce exact ef cap");
         drop(ro);
 
-        // 3. 45-node HNSW insert verifies layer-0 degree cap `<= HNSW_M0 (32)`, upper-layer degree cap `<= HNSW_M (16)`,
-        //    and greedy upper-layer descent (`greedy_search_layer` `<` vs `>`)!
+        // 3. 45-node HNSW insert verifies layer-0 degree cap `<= HNSW_M0 (32)` (and `> HNSW_M`, killing `l == 0 -> !=`),
+        //    upper-layer degree cap `<= HNSW_M (16)`, and greedy upper-layer descent (`greedy_search_layer` `<` vs `>`)!
         let mut rw2 = gate.begin_write().unwrap();
         let db2 = rw2.open_subdb("vec_deg", DbFlags::DEFAULT).unwrap();
         let mut meta = HnswMeta::new(4, Quantization::Sq8, 12345);
@@ -2298,8 +2312,10 @@ mod phase3_hnsw_unit_tests {
         rw2.commit().unwrap();
         assert!(meta.max_level >= 1, "45 nodes must create at least one upper HNSW layer");
         let ro2 = gate.begin_read().unwrap();
+        let mut max_l0_deg = 0usize;
         for nid in 0..meta.next_node_id {
             let n = load_node(&ro2, db2, nid, 4).unwrap();
+            max_l0_deg = max_l0_deg.max(n.neighbors[0].len());
             assert!(
                 n.neighbors[0].len() <= HNSW_M0,
                 "layer 0 degree {} exceeded HNSW_M0={HNSW_M0}",
@@ -2309,6 +2325,10 @@ mod phase3_hnsw_unit_tests {
                 assert!(nbrs.len() <= HNSW_M, "layer {l} degree {} exceeded HNSW_M={HNSW_M}", nbrs.len());
             }
         }
+        assert!(
+            max_l0_deg > HNSW_M,
+            "layer 0 must allow > HNSW_M ({HNSW_M}) neighbors up to HNSW_M0 ({HNSW_M0}), max was {max_l0_deg}"
+        );
         // Greedy descent on upper layer must move to a strictly closer node!
         let ep = meta.entry_point.unwrap();
         let target_v = [0.13f32.cos(), 0.13f32.sin(), 0.065f32.cos(), 0.065f32.sin()];

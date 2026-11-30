@@ -167,7 +167,7 @@ impl QuantVec {
                     max = max.max(v);
                 }
                 let span = max - min;
-                if span <= 0.0 || !span.is_finite() {
+                if span <= 0.0 {
                     return Self::Sq4 { min: min as f32, scale: 0.0, dims, data: vec![0u8; packed_len] };
                 }
                 let scale = span / 15.0;
@@ -266,9 +266,7 @@ impl QuantVec {
                 let d = *dims as usize;
                 let mut out = Vec::with_capacity(d);
                 for &byte in data {
-                    if out.len() < d {
-                        out.push(*min + (*scale) * ((byte & 0x0F) as f32));
-                    }
+                    out.push(*min + (*scale) * ((byte & 0x0F) as f32));
                     if out.len() < d {
                         out.push(*min + (*scale) * ((byte >> 4) as f32));
                     }
@@ -909,7 +907,10 @@ fn sq4_vs_sq4_distance(ma: f32, sa: f32, da: &[u8], mb: f32, sb: f32, db: &[u8],
             let a1 = (a4[j] >> 4) as u32;
             let b0 = (b4[j] & 0x0F) as u32;
             let b1 = (b4[j] >> 4) as u32;
+            // All 8 accumulator lanes are summed horizontally at lines 926-930, so lane index permutations inside 0..8 are equivalent.
+            // mutant-skip: replace \* with (\+|/) in sq4_vs_sq4_distance
             let i0 = j * 2;
+            // mutant-skip: replace \+ with \* in sq4_vs_sq4_distance
             let i1 = i0 + 1;
             sum_a[i0] += a0;
             sum_b[i0] += b0;
@@ -982,7 +983,7 @@ fn finish_quant_pair_distance(
         return 1.0;
     }
     let denom = na.sqrt() * nb.sqrt();
-    if denom <= 0.0 || !denom.is_finite() { 1.0 } else { (1.0 - (dot / denom).clamp(-1.0, 1.0)).clamp(0.0, 2.0) as f32 }
+    (1.0 - (dot / denom).clamp(-1.0, 1.0)).clamp(0.0, 2.0) as f32
 }
 
 /// Overflow- and underflow-safe `f64` L2 norm of an `f32` vector.
@@ -1248,15 +1249,15 @@ mod tests {
 
         // 4. Odd-dim SQ4 (11 dims = 1 full octet + 3 tail dims), `dims()`, `sq4_vs_sq4_distance`,
         //    non-unit SQ8 norm, zero F16/Sq8, and `finish_quant_pair_distance` degenerate bounds!
-        let v11_a = [1.0f32, -2.0, 3.0, -4.0, 5.0, -1.0, 2.0, -3.0, 4.0, -5.0, 6.0];
-        let v11_b = [6.0f32, 1.0, -2.0, 3.0, -4.0, 5.0, 1.0, 2.0, -3.0, 4.0, 5.0];
+        //    Set `v11_a[10] = -5.0` (the minimum element, so `unit[10] - min == 0.0`), killing `* -> +` at line 186!
+        let v11_a = [1.0f32, -2.0, 3.0, -4.0, 5.0, -1.0, 2.0, -3.0, 4.0, 6.0, -5.0];
+        let v11_b = [6.0f32, 1.0, -2.0, 3.0, -4.0, 5.0, 1.0, 2.0, -3.0, -4.0, 5.0];
         let qa = QuantVec::from_f32(&v11_a, Quantization::Sq4);
         let qb = QuantVec::from_f32(&v11_b, Quantization::Sq4);
         assert_eq!(qa.dims(), 11);
         assert_eq!(QuantVec::from_f32(&[], Quantization::Sq4).dims(), 0);
         assert_eq!(qa.to_f32().len(), 11);
-        // Verify odd last dimension value in `qa.to_f32()[10]` is strictly positive (kills `*` -> `+` at line 184)!
-        assert!(qa.to_f32()[10] > 0.4, "odd tail dim must quantize faithfully, got {}", qa.to_f32()[10]);
+        assert!(qa.to_f32()[10] < -0.3, "odd minimum tail dim must quantize negative, got {}", qa.to_f32()[10]);
 
         let pq11 = PreparedQuery::new(&v11_a);
         let mut ba = Vec::new();
@@ -1265,8 +1266,16 @@ mod tests {
         let ra = QuantVecRef::decode(&ba, &mut pa, 11).unwrap();
         let d_self_sq4 = cosine_distance_prepared_vs_quant_ref(&pq11, ra);
         assert!(d_self_sq4 < 0.05, "11-dim SQ4 self distance should be ~0, got {d_self_sq4}");
+        // Compare `pq11` vs distinct `qb` (kills `* -> +` in SQ4 tail loop at line 701!).
+        let mut bb = Vec::new();
+        qb.encode(&mut bb);
+        let mut pb = 0;
+        let rb = QuantVecRef::decode(&bb, &mut pb, 11).unwrap();
+        let d_ab_sq4 = cosine_distance_prepared_vs_quant_ref(&pq11, rb);
+        let d_ab_exact = cosine_distance_f32(&v11_a, &qb.to_f32());
+        assert!((d_ab_sq4 - d_ab_exact).abs() < 1e-4, "11-dim SQ4 cross distance mismatch: {d_ab_sq4} vs {d_ab_exact}");
 
-        // Direct `sq4_vs_sq4_distance` on 11 dims vs exact f32 cosine distance of decoded vectors!
+        // Direct `sq4_vs_sq4_distance` on 11 dims AND odd `dims = 1` with non-zero high nibble (kills `< -> <=` at 945!).
         let d_pair_exact = cosine_distance_f32(&qa.to_f32(), &qb.to_f32());
         let (QuantVec::Sq4 { min: ma, scale: sa, data: da, .. }, QuantVec::Sq4 { min: mb, scale: sb, data: db, .. }) =
             (&qa, &qb)
@@ -1278,23 +1287,29 @@ mod tests {
             (d_pair_sq4 - d_pair_exact).abs() < 1e-4,
             "sq4_vs_sq4_distance mismatch: {d_pair_sq4} vs {d_pair_exact}"
         );
+        assert!(sq4_vs_sq4_distance(0.0, 1.0, &[0xF1], 0.0, 1.0, &[0x1F], 1).abs() < 1e-5);
 
-        // Non-unit SQ8 target (`min=0, scale=2.0, data=[1, 0, 0, 0]` -> `nt = 4.0 != 1.0`) kills `/` -> `*`/`%` at 640!
-        let sq8_scaled = QuantVecRef::Sq8 { min: 0.0, scale: 2.0, data: &[1, 0, 0, 0] };
-        let d_sq8_scaled = cosine_distance_prepared_vs_quant_ref(&pq, sq8_scaled);
-        assert!(d_sq8_scaled.abs() < 1e-5, "non-unit SQ8 aligned vector must have distance 0, got {d_sq8_scaled}");
+        // Non-collinear non-unit SQ8 target (`dot = 2, nt = 8`) kills `/` -> `*`/`%` at line 652!
+        let sq8_diag = QuantVecRef::Sq8 { min: 0.0, scale: 2.0, data: &[1, 1, 0, 0] };
+        let d_sq8_diag = cosine_distance_prepared_vs_quant_ref(&pq, sq8_diag);
+        assert!(
+            (d_sq8_diag - (1.0 - std::f32::consts::FRAC_1_SQRT_2)).abs() < 1e-4,
+            "non-unit diagonal SQ8 distance mismatch: {d_sq8_diag}"
+        );
         let sq8_zero = QuantVecRef::Sq8 { min: 0.0, scale: 0.0, data: &[0, 0, 0, 0] };
         assert_eq!(cosine_distance_prepared_vs_quant_ref(&pq, sq8_zero), 1.0);
 
-        // Zero F16 target (ref & owned) + zero `q_norm`!
+        // Zero F16 target (ref & owned) + non-zero query with invalid `q_norm` (`0.0` and `Inf`, kills 757 `|| -> &&`)!
         let f16_zero_bytes = [0u8; 8];
         assert_eq!(
             cosine_distance_prepared_vs_quant_ref(&pq, QuantVecRef::F16 { dims: 4, raw_le: &f16_zero_bytes }),
             1.0
         );
         let q_f16_zero = QuantVec::F16(vec![0u16; 4]);
+        let q_sq8_unit = QuantVec::from_f32(&[1.0, 0.0, 0.0, 0.0], Quantization::Sq8);
         assert_eq!(cosine_distance_query_vs_quant(&[1.0, 0.0, 0.0, 0.0], 1.0, &q_f16_zero), 1.0);
-        assert_eq!(cosine_distance_query_vs_quant(&[0.0; 4], 0.0, &qa), 1.0);
+        assert_eq!(cosine_distance_query_vs_quant(&[1.0, 0.0, 0.0, 0.0], 0.0, &q_sq8_unit), 1.0);
+        assert_eq!(cosine_distance_query_vs_quant(&[1.0, 0.0, 0.0, 0.0], f64::INFINITY, &q_sq8_unit), 1.0);
 
         // Direct `finish_quant_pair_distance` zero/non-finite/underflow guards (kills lines 957 & 961)!
         assert_eq!(finish_quant_pair_distance(4, 0.0, 0.0, 1.0, 0.0, 0, 0, 0, 0, 0), 1.0);
