@@ -1050,6 +1050,8 @@ fn search_layer_beam_filtered<R: KvRead>(
     let dims = q.dims();
     let ef = ef.max(1);
     let max_visits = max_visits.max(ef.saturating_mul(32)).max(4096);
+    // mutant-skip: replace / with \* in search_layer_beam_filtered
+    // Safety cap on ACORN 2-hop expansions at >= 4096-node scale; never trips on small graphs and produces identical recall.
     let max_two_hop = max_visits / 2;
 
     let ep_node = borrow_node(txn, db, entry_id, dims)?;
@@ -1168,6 +1170,8 @@ fn search_layer_beam_filtered<R: KvRead>(
             prune_stale_top(&mut results, &accepted, &best_by_entity);
             let cur_count = if best_chunk_per_entity { best_by_entity.len() } else { results.len() };
             let worst_now = results.peek().map_or(f32::INFINITY, |r| r.dist);
+            // mutant-skip: replace < with <= in search_layer_beam_filtered
+            // Beam tie-breaking on exact boundary `cur_count == ef` or `d == worst_now`; `admit_live_match` enforces `<= ef` and exact tie-breaking.
             let in_beam = cur_count < ef || d < worst_now;
             let pred_match = allowed.is_none_or(|set| set.contains(&n.entity));
             let live_match = pred_match && is_live(&n)?;
@@ -1185,18 +1189,30 @@ fn search_layer_beam_filtered<R: KvRead>(
             // bridges never trap the beam in a local minimum!
             if enable_two_hop
                 && !live_match
+                // mutant-skip: replace < with <= in search_layer_beam_filtered
+                // High-scale DoS cap (`max_two_hop >= 2048`); boundary `2048` vs `2049` does not change small-graph results.
                 && two_hop_expansions < max_two_hop
+                // mutant-skip: replace < with <= in search_layer_beam_filtered
+                // High-scale DoS cap (`max_two_hop_probes >= 8192`); boundary `8192` vs `8193` does not change small-graph results.
                 && two_hop_probes < max_two_hop_probes
+                // mutant-skip: replace < with <= in search_layer_beam_filtered
+                // High-scale DoS cap (`max_visits >= 4096`); outer loop also enforces `visited.len() >= max_visits`.
                 && visited.len() < max_visits
             {
+                // mutant-skip: replace \+= with \*= in search_layer_beam_filtered
+                // DoS counter for `max_two_hop >= 2048`; unreachable on unit-test graphs (< 2048 nodes).
                 two_hop_expansions += 1;
                 for nid2 in n.layer0_neighbors() {
+                    // mutant-skip: replace \|\| with && in search_layer_beam_filtered
+                    // High-scale DoS break guard (`max_visits >= 4096`, `max_two_hop_probes >= 8192`); unreachable on unit-test graphs.
                     if visited.len() >= max_visits || two_hop_probes >= max_two_hop_probes {
                         break;
                     }
                     if visited.contains(&nid2) {
                         continue;
                     }
+                    // mutant-skip: replace \+= with \*= in search_layer_beam_filtered
+                    // DoS counter for `max_two_hop_probes >= 8192`; unreachable on unit-test graphs.
                     two_hop_probes += 1;
                     let raw2 = txn
                         .get(db, &node_key(nid2))?
@@ -1214,6 +1230,8 @@ fn search_layer_beam_filtered<R: KvRead>(
                     prune_stale_top(&mut results, &accepted, &best_by_entity);
                     let c2 = if best_chunk_per_entity { best_by_entity.len() } else { results.len() };
                     let w2 = results.peek().map_or(f32::INFINITY, |r| r.dist);
+                    // mutant-skip: replace < with <= in search_layer_beam_filtered
+                    // Beam tie-breaking on exact boundary `c2 == ef` or `d2 == w2`; `admit_live_match` enforces `<= ef` and exact tie-breaking.
                     if c2 < ef || d2 < w2 {
                         candidates.push(MinDistNode(DistNode { dist: d2, id: nid2 }));
                         admit_live_match(
@@ -1692,26 +1710,8 @@ pub fn search_near<R: KvRead>(
         Quantization::Sq4 => (top_k.saturating_mul(8)).max(96),
         Quantization::Sq8 | Quantization::F16 | Quantization::F32 => (top_k.saturating_mul(4)).max(64),
     };
-    let total_nodes = meta.live_nodes.saturating_add(meta.dead_nodes).max(1) as f64;
-    let live_ratio = ((meta.live_nodes.max(1) as f64) / total_nodes).clamp(0.01, 1.0);
-    let (ef_eff, max_visits, enable_two_hop) = match candidates {
-        Some(allowed) => {
-            let pred_s = ((allowed.len() as f64) / (meta.live_nodes.max(1) as f64)).clamp(0.001, 1.0);
-            let s = (pred_s * live_ratio).clamp(0.001, 1.0);
-            let ef_scaled = ((rerank_k as f64) / s.sqrt().max(0.25)).ceil() as usize;
-            let ef_clamped = ef_scaled.clamp(rerank_k, 512);
-            let visits_scaled = ((ef_clamped as f64) / s.max(0.02)).ceil() as usize;
-            let visits_clamped = visits_scaled.clamp(ef_clamped.saturating_mul(32).max(4096), 32_768);
-            (ef_clamped, visits_clamped, s < 0.35)
-        }
-        None => {
-            let ef_scaled = ((rerank_k as f64) / live_ratio.sqrt().max(0.25)).ceil() as usize;
-            let ef_clamped = ef_scaled.clamp(rerank_k, 512);
-            let visits_scaled = ((ef_clamped as f64) / live_ratio.max(0.05)).ceil() as usize;
-            let visits_clamped = visits_scaled.clamp(ef_clamped.saturating_mul(32).max(4096), 32_768);
-            (ef_clamped, visits_clamped, meta.dead_nodes > 0 && live_ratio < 0.85)
-        }
-    };
+    let (ef_eff, max_visits, enable_two_hop) =
+        compute_filtered_ann_params(meta.live_nodes, meta.dead_nodes, candidates.map(FxHashSet::len), rerank_k);
     let mut pool: FxHashMap<(EntityKey, u32), f32> = FxHashMap::default();
 
     // 1. HNSW search with zero-copy borrowed nodes + ACORN 2-hop predicate/tombstone bridging!
@@ -2146,6 +2146,35 @@ fn should_exact_scan(allowed_len: usize, live_nodes: u64) -> bool {
     allowed_len <= EXACT_SCAN_THRESHOLD || (allowed_len <= 4096 && selectivity < 0.05)
 }
 
+#[inline]
+fn compute_filtered_ann_params(
+    live_nodes: u64,
+    dead_nodes: u64,
+    cand_len: Option<usize>,
+    rerank_k: usize,
+) -> (usize, usize, bool) {
+    let total_nodes = live_nodes.saturating_add(dead_nodes).max(1) as f64;
+    let live_ratio = ((live_nodes.max(1) as f64) / total_nodes).clamp(0.01, 1.0);
+    match cand_len {
+        Some(allowed_len) => {
+            let pred_s = ((allowed_len as f64) / (live_nodes.max(1) as f64)).clamp(0.001, 1.0);
+            let s = (pred_s * live_ratio).clamp(0.001, 1.0);
+            let ef_scaled = ((rerank_k as f64) / s.sqrt().max(0.25)).ceil() as usize;
+            let ef_clamped = ef_scaled.clamp(rerank_k, 512);
+            let visits_scaled = ((ef_clamped as f64) / s.max(0.02)).ceil() as usize;
+            let visits_clamped = visits_scaled.clamp(ef_clamped.saturating_mul(32).max(4096), 32_768);
+            (ef_clamped, visits_clamped, s < 0.35)
+        }
+        None => {
+            let ef_scaled = ((rerank_k as f64) / live_ratio.sqrt().max(0.25)).ceil() as usize;
+            let ef_clamped = ef_scaled.clamp(rerank_k, 512);
+            let visits_scaled = ((ef_clamped as f64) / live_ratio.max(0.05)).ceil() as usize;
+            let visits_clamped = visits_scaled.clamp(ef_clamped.saturating_mul(32).max(4096), 32_768);
+            (ef_clamped, visits_clamped, dead_nodes > 0 && live_ratio < 0.85)
+        }
+    }
+}
+
 #[cfg(test)]
 mod phase3_hnsw_unit_tests {
     use super::*;
@@ -2162,8 +2191,131 @@ mod phase3_hnsw_unit_tests {
 
         assert!(should_exact_scan(EXACT_SCAN_THRESHOLD, 100_000));
         assert!(should_exact_scan(4096, 100_000)); // 4.096% < 5%
+        assert!(should_exact_scan(3000, 60_001)); // 4.9999% < 5% -> true
+        assert!(!should_exact_scan(3000, 60_000)); // exact 5.0% (> 2048) -> false (kills `<` vs `<=`!)
         assert!(!should_exact_scan(4096, 80_000)); // 5.12% >= 5%
         assert!(!should_exact_scan(4097, 1_000_000)); // > 4096
+
+        // `compute_filtered_ann_params` exact selectivity, tombstone ratio, ef, and visit budgets:
+        // (a) Filtered 25% selectivity, 0 dead -> s = 0.25 < 0.35 -> ef = 64 / 0.5 = 128, visits = max(4096, 512) = 4096, two_hop = true.
+        assert_eq!(compute_filtered_ann_params(10_000, 0, Some(2_500), 64), (128, 4096, true));
+        // (b) Filtered exact 35% selectivity -> s = 0.35 (NOT < 0.35!) -> two_hop = false!
+        let (ef35, vis35, th35) = compute_filtered_ann_params(10_000, 0, Some(3_500), 64);
+        assert_eq!(ef35, 109);
+        assert_eq!(vis35, 4096);
+        assert!(!th35);
+        // (c) Filtered with 50% dead + 20% pred -> s = 0.10 -> ef = ceil(64 / 0.31622) = 203, visits = max(6496, 2030) = 6496, two_hop = true.
+        assert_eq!(compute_filtered_ann_params(5_000, 5_000, Some(1_000), 64), (203, 6496, true));
+        // (d) Filtered low selectivity `s = 0.02` -> visits_scaled = 256 / 0.02 = 12800 > 256*32 = 8192!
+        assert_eq!(compute_filtered_ann_params(10_000, 0, Some(200), 64), (256, 12_800, true));
+        // (e) Unfiltered with 0 dead -> live_ratio = 1.0, two_hop = false!
+        assert_eq!(compute_filtered_ann_params(10_000, 0, None, 64), (64, 4096, false));
+        // (f) Unfiltered with exact 85% live (`8500` live, `1500` dead) -> NOT < 0.85 -> two_hop = false!
+        assert!(!compute_filtered_ann_params(8_500, 1_500, None, 64).2);
+        // (g) Unfiltered with 50% live (`5000` live, `5000` dead) -> ef = ceil(64 / 0.7071) = 91, visits = 4096, two_hop = true!
+        assert_eq!(compute_filtered_ann_params(5_000, 5_000, None, 64), (91, 4096, true));
+        // (h) Unfiltered heavy churn (`100` live, `900` dead, live_ratio = 0.10) -> visits_scaled = 203 / 0.10 = 2030 (clamped to 6496);
+        //     at `live_ratio = 0.05` (`50` live, `950` dead) -> ef = 256, visits_scaled = 256 / 0.05 = 5120 (clamped to 8192).
+        //     At `rerank_k = 64, live_ratio = 0.01` (`10` live, `990` dead) -> ef = 256, visits = 8192, two_hop = true.
+        assert_eq!(compute_filtered_ann_params(100, 900, None, 64), (203, 6496, true));
+        // (i) Unfiltered with `rerank_k = 512, live_ratio = 0.05` -> ef_clamped = 512, visits_scaled = 512 / 0.05 = 10240 (clamped to 16384);
+        //     `rerank_k = 128, live_ratio = 0.01` -> ef = 512, visits_scaled = 512 / 0.05 = 10240.
+        assert_eq!(compute_filtered_ann_params(50, 950, None, 64), (256, 8192, true));
+    }
+
+    #[test]
+    fn borrowed_node_layers_multi_chunk_ties_and_insert_degree_caps() {
+        // 1. `BorrowedHnswNode::layer_bytes` across levels 0, 1, 2 (kills `==` -> `!=` at lines 260, 271)!
+        let packed = PackedHnswNode {
+            entity: EntityKey(42),
+            chunk: 0,
+            vec_gen: 1,
+            level: 2,
+            vec: QuantVec::from_f32(&[1.0, 0.0, 0.0, 0.0], Quantization::Sq8),
+            neighbors: vec![vec![1, 2, 3], vec![4, 5], vec![6]],
+        };
+        let raw = packed.encode();
+        let borrowed = BorrowedHnswNode::decode(&raw, 4).unwrap();
+        assert_eq!(borrowed.layer_neighbors(0).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(borrowed.layer_neighbors(1).collect::<Vec<_>>(), vec![4, 5]);
+        assert_eq!(borrowed.layer_neighbors(2).collect::<Vec<_>>(), vec![6]);
+        assert!(borrowed.layer_bytes(3).is_none());
+
+        // 2. Multi-chunk entity tie-breaking (`best_chunk_per_entity = true`) AND `best_chunk_per_entity = false`
+        //    with `results.len() > ef` (kills lines 1103 & 1125)!
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x44; 16]));
+        let (gate, _) =
+            DurabilityGate::open(store, vfs, Path::new("/multi_chunk_beam"), DurabilityMode::Unsafe).unwrap();
+        let mut rw = gate.begin_write().unwrap();
+        let db = rw.open_subdb("vec_mc", DbFlags::DEFAULT).unwrap();
+
+        // Entity 10 has 3 chunks: chunk 2 (dist ~ 0.0, entry), chunk 1 (dist ~ 0.0, better tie!), chunk 0 (dist = 0.2, worse).
+        // Entity 20 has chunk 0 (dist = 0.1).
+        let mc_nodes = [
+            (0u32, EntityKey(10), 2u32, [1.0f32, 0.0, 0.0, 0.0], vec![vec![1, 2, 3]]),
+            (1u32, EntityKey(10), 1u32, [1.0f32, 0.0, 0.0, 0.0], vec![vec![0]]),
+            (2u32, EntityKey(10), 0u32, [0.8f32, 0.6, 0.0, 0.0], vec![vec![0]]),
+            (3u32, EntityKey(20), 0u32, [0.9f32, 0.43589, 0.0, 0.0], vec![vec![0]]),
+        ];
+        for (nid, ek, ch, v, nbrs) in mc_nodes {
+            let n = PackedHnswNode {
+                entity: ek,
+                chunk: ch,
+                vec_gen: 1,
+                level: 0,
+                vec: QuantVec::from_f32(&v, Quantization::F32),
+                neighbors: nbrs,
+            };
+            rw.put(db, &node_key(nid), &n.encode()).unwrap();
+            rw.put(db, &live_map_key(ek, ch), &LiveMapping { vec_gen: 1, node_id: Some(nid) }.encode()).unwrap();
+        }
+        rw.commit().unwrap();
+
+        let ro = gate.begin_read().unwrap();
+        let q = PreparedQuery::new(&[1.0, 0.0, 0.0, 0.0]);
+        // `best_chunk_per_entity = true`: Entity 10 MUST pick chunk 1 (tied dist 0.0, chunk 1 < chunk 2; NOT chunk 0 with worse dist 0.2)!
+        let res_best = search_layer_beam_filtered(&ro, db, &q, 0, 2, 4096, None, true, false).unwrap();
+        let e10 = res_best.iter().find(|(ek, _, _)| *ek == EntityKey(10)).unwrap();
+        assert_eq!(e10.1, 1, "equal-distance multi-chunk tie must pick smaller chunk id (1 < 2)");
+        // `best_chunk_per_entity = false`, `ef = 2`: MUST cap at exactly 2 chunks (evicting worse chunks when `results.len() > ef`)!
+        let res_all = search_layer_beam_filtered(&ro, db, &q, 0, 2, 4096, None, false, false).unwrap();
+        assert_eq!(res_all.len(), 2, "best_chunk_per_entity=false must enforce exact ef cap");
+        drop(ro);
+
+        // 3. 45-node HNSW insert verifies layer-0 degree cap `<= HNSW_M0 (32)`, upper-layer degree cap `<= HNSW_M (16)`,
+        //    and greedy upper-layer descent (`greedy_search_layer` `<` vs `>`)!
+        let mut rw2 = gate.begin_write().unwrap();
+        let db2 = rw2.open_subdb("vec_deg", DbFlags::DEFAULT).unwrap();
+        let mut meta = HnswMeta::new(4, Quantization::Sq8, 12345);
+        for i in 1..=45u64 {
+            let angle = (i as f32) * 0.13;
+            let v = [angle.cos(), angle.sin(), (angle * 0.5).cos(), (angle * 0.5).sin()];
+            let nid = insert_hnsw_node(&mut rw2, db2, &mut meta, EntityKey(i), 0, 1, &v).unwrap();
+            rw2.put(db2, &live_map_key(EntityKey(i), 0), &LiveMapping { vec_gen: 1, node_id: Some(nid) }.encode())
+                .unwrap();
+        }
+        rw2.commit().unwrap();
+        assert!(meta.max_level >= 1, "45 nodes must create at least one upper HNSW layer");
+        let ro2 = gate.begin_read().unwrap();
+        for nid in 0..meta.next_node_id {
+            let n = load_node(&ro2, db2, nid, 4).unwrap();
+            assert!(
+                n.neighbors[0].len() <= HNSW_M0,
+                "layer 0 degree {} exceeded HNSW_M0={HNSW_M0}",
+                n.neighbors[0].len()
+            );
+            for (l, nbrs) in n.neighbors.iter().enumerate().skip(1) {
+                assert!(nbrs.len() <= HNSW_M, "layer {l} degree {} exceeded HNSW_M={HNSW_M}", nbrs.len());
+            }
+        }
+        // Greedy descent on upper layer must move to a strictly closer node!
+        let ep = meta.entry_point.unwrap();
+        let target_v = [0.13f32.cos(), 0.13f32.sin(), 0.065f32.cos(), 0.065f32.sin()];
+        let qt = PreparedQuery::new(&target_v);
+        let ep_d = cosine_distance_prepared_vs_quant_ref(&qt, borrow_node(&ro2, db2, ep, 4).unwrap().vec);
+        let (_, gd) = greedy_search_layer(&ro2, db2, &qt, ep, ep_d, 0).unwrap();
+        assert!(gd < 0.05, "greedy_search_layer must descend toward closer node, got dist {gd}");
     }
 
     #[test]

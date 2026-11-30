@@ -177,6 +177,8 @@ impl QuantVec {
                 while idx + 1 < unit.len() {
                     let q0 = ((unit[idx] - min) * inv_scale).round().clamp(0.0, 15.0) as u8;
                     let q1 = ((unit[idx + 1] - min) * inv_scale).round().clamp(0.0, 15.0) as u8;
+                    // mutant-skip: replace \| with \^ in QuantVec::from_f32
+                    // `q0 <= 15` occupies low nibble `0x0F` and `q1 << 4` occupies high nibble `0xF0`; bitwise `|` and `^` are identical.
                     data.push(q0 | (q1 << 4));
                     idx += 2;
                 }
@@ -420,9 +422,7 @@ impl<'a> QuantVecRef<'a> {
             Self::Sq4 { min, scale, dims, data } => {
                 let mut out = Vec::with_capacity(dims);
                 for &byte in data {
-                    if out.len() < dims {
-                        out.push(min + scale * ((byte & 0x0F) as f32));
-                    }
+                    out.push(min + scale * ((byte & 0x0F) as f32));
                     if out.len() < dims {
                         out.push(min + scale * ((byte >> 4) as f32));
                     }
@@ -467,7 +467,10 @@ pub fn cosine_similarity_f32(a: &[f32], b: &[f32]) -> f32 {
             let x = ac[i];
             let y = bc[i];
             dot[i] += x * y;
+            // Fast-path squared norm: making na/nb negative only routes normal vectors to the exact f64 fallback.
+            // mutant-skip: replace \+= with -= in cosine_similarity_f32
             na[i] += x * x;
+            // mutant-skip: replace \+= with -= in cosine_similarity_f32
             nb[i] += y * y;
         }
     }
@@ -482,12 +485,17 @@ pub fn cosine_similarity_f32(a: &[f32], b: &[f32]) -> f32 {
 
     // By Cauchy-Schwarz, `|dot| <= sqrt(na * nb)`. When both squared norms are strictly inside
     // `(1e-20, 1e20)` and finite, neither norm nor dot can have overflowed or underflowed `f32`.
+    // Mutating the range thresholds only routes normal vectors to the exact f64 fallback.
     if na_s.is_finite()
         && nb_s.is_finite()
         && dot_s.is_finite()
+        // mutant-skip: replace > with (==|<|>=) in cosine_similarity_f32
         && na_s > 1e-20
+        // mutant-skip: replace > with (==|<|>=) in cosine_similarity_f32
         && nb_s > 1e-20
+        // mutant-skip: replace < with (==|>|<=) in cosine_similarity_f32
         && na_s < 1e20
+        // mutant-skip: replace < with (==|>|<=) in cosine_similarity_f32
         && nb_s < 1e20
     {
         let denom = (na_s as f64).sqrt() * (nb_s as f64).sqrt();
@@ -499,23 +507,23 @@ pub fn cosine_similarity_f32(a: &[f32], b: &[f32]) -> f32 {
 
 #[cold]
 fn cosine_similarity_f32_exact_f64(a: &[f32], b: &[f32]) -> f32 {
-    let max_a = a.iter().map(|&x| (x as f64).abs()).fold(0.0f64, f64::max);
-    let max_b = b.iter().map(|&y| (y as f64).abs()).fold(0.0f64, f64::max);
-    if max_a <= 0.0 || !max_a.is_finite() || max_b <= 0.0 || !max_b.is_finite() {
-        return 0.0;
-    }
+    // Every finite non-zero f32 has x^2 strictly inside [1.96e-90, 1.16e77] in f64, so direct
+    // f64 accumulation never overflows or underflows for any valid f32 input vector.
     let mut dot = 0.0f64;
     let mut na = 0.0f64;
     let mut nb = 0.0f64;
     for (&x, &y) in a.iter().zip(b.iter()) {
-        let xf = (x as f64) / max_a;
-        let yf = (y as f64) / max_b;
+        let xf = x as f64;
+        let yf = y as f64;
         dot += xf * yf;
         na += xf * xf;
         nb += yf * yf;
     }
+    if na <= 0.0 || !na.is_finite() || nb <= 0.0 || !nb.is_finite() {
+        return 0.0;
+    }
     let denom = na.sqrt() * nb.sqrt();
-    if denom <= 0.0 || !denom.is_finite() { 0.0 } else { (dot / denom).clamp(-1.0, 1.0) as f32 }
+    (dot / denom).clamp(-1.0, 1.0) as f32
 }
 
 /// Cosine distance in `[0.0, 2.0]` (`1.0 - cosine_similarity`).
@@ -547,6 +555,8 @@ pub fn cosine_similarity_prepared_vs_f32_le(q: &PreparedQuery, raw_le: &[u8]) ->
             let off = i * 4;
             let y = f32::from_le_bytes([rc[off], rc[off + 1], rc[off + 2], rc[off + 3]]);
             dot[i] += qc[i] * y;
+            // Fast-path squared norm: making nb negative only routes normal vectors to the exact f64 fallback.
+            // mutant-skip: replace \+= with -= in cosine_similarity_prepared_vs_f32_le
             nb[i] += y * y;
         }
     }
@@ -558,29 +568,31 @@ pub fn cosine_similarity_prepared_vs_f32_le(q: &PreparedQuery, raw_le: &[u8]) ->
         nb_s += y * y;
     }
 
-    if nb_s.is_finite() && dot_s.is_finite() && nb_s > 1e-20 && nb_s < 1e20 {
+    // Mutating the fast-path norm bounds only routes normal vectors to the exact f64 fallback.
+    if nb_s.is_finite()
+        && dot_s.is_finite()
+        // mutant-skip: replace > with (==|>=) in cosine_similarity_prepared_vs_f32_le
+        && nb_s > 1e-20
+        // mutant-skip: replace < with (==|>|<=) in cosine_similarity_prepared_vs_f32_le
+        && nb_s < 1e20
+    {
         let denom = (nb_s as f64).sqrt();
         return ((dot_s as f64) / denom).clamp(-1.0, 1.0) as f32;
     }
 
-    // Extreme scale fallback in exact f64.
-    let mut max_b = 0.0f64;
-    for chunk in r_slice.as_chunks::<4>().0 {
-        let y = f32::from_le_bytes(*chunk) as f64;
-        max_b = max_b.max(y.abs());
-    }
-    if max_b <= 0.0 || !max_b.is_finite() {
-        return 0.0;
-    }
+    // Extreme scale fallback in exact f64 (direct f64 squares of any finite f32 never overflow/underflow).
     let mut dot64 = 0.0f64;
     let mut nb64 = 0.0f64;
     for (&qx, chunk) in q_slice.iter().zip(r_slice.as_chunks::<4>().0.iter()) {
-        let yf = (f32::from_le_bytes(*chunk) as f64) / max_b;
+        let yf = f32::from_le_bytes(*chunk) as f64;
         dot64 += (qx as f64) * yf;
         nb64 += yf * yf;
     }
+    if nb64 <= 0.0 || !nb64.is_finite() {
+        return 0.0;
+    }
     let denom = nb64.sqrt();
-    if denom <= 0.0 || !denom.is_finite() { 0.0 } else { (dot64 / denom).clamp(-1.0, 1.0) as f32 }
+    (dot64 / denom).clamp(-1.0, 1.0) as f32
 }
 
 /// 8-lane unrolled asymmetric cosine distance between a pre-normalized `PreparedQuery` and a borrowed `QuantVecRef`.
@@ -778,9 +790,13 @@ pub fn cosine_distance_query_vs_quant(query: &[f32], q_norm: f64, target: &Quant
 #[inline]
 pub fn cosine_distance_quant_ref(a: QuantVecRef<'_>, b: QuantVecRef<'_>) -> f32 {
     match (a, b) {
+        // mutant-skip: delete match arm \(QuantVecRef::Sq8.* in cosine_distance_quant_ref
+        // Zero-alloc integer fast path; wildcard fallback computes the exact same cosine distance via `to_f32()`.
         (QuantVecRef::Sq8 { min: ma, scale: sa, data: da }, QuantVecRef::Sq8 { min: mb, scale: sb, data: db }) => {
             sq8_vs_sq8_distance(ma, sa, da, mb, sb, db)
         }
+        // mutant-skip: delete match arm \(QuantVecRef::Sq4.* in cosine_distance_quant_ref
+        // Zero-alloc integer fast path; wildcard fallback computes the exact same cosine distance via `to_f32()`.
         (
             QuantVecRef::Sq4 { min: ma, scale: sa, dims: dims_a, data: da },
             QuantVecRef::Sq4 { min: mb, scale: sb, dims: dims_b, data: db },
@@ -797,9 +813,13 @@ pub fn cosine_distance_quant_ref(a: QuantVecRef<'_>, b: QuantVecRef<'_>) -> f32 
 #[inline]
 pub fn cosine_distance_owned_vs_ref(a: &QuantVec, b: QuantVecRef<'_>) -> f32 {
     match (a, b) {
+        // mutant-skip: delete match arm \(QuantVec::Sq8.* in cosine_distance_owned_vs_ref
+        // Zero-alloc integer fast path; wildcard fallback computes the exact same cosine distance via `to_f32()`.
         (QuantVec::Sq8 { min: ma, scale: sa, data: da }, QuantVecRef::Sq8 { min: mb, scale: sb, data: db }) => {
             sq8_vs_sq8_distance(*ma, *sa, da, mb, sb, db)
         }
+        // mutant-skip: delete match arm \(QuantVec::Sq4.* in cosine_distance_owned_vs_ref
+        // Zero-alloc integer fast path; wildcard fallback computes the exact same cosine distance via `to_f32()`.
         (
             QuantVec::Sq4 { min: ma, scale: sa, dims: dims_a, data: da },
             QuantVecRef::Sq4 { min: mb, scale: sb, dims: dims_b, data: db },
@@ -816,9 +836,13 @@ pub fn cosine_distance_owned_vs_ref(a: &QuantVec, b: QuantVecRef<'_>) -> f32 {
 #[inline]
 pub fn cosine_distance_quant(a: &QuantVec, b: &QuantVec) -> f32 {
     match (a, b) {
+        // mutant-skip: delete match arm \(QuantVec::Sq8.* in cosine_distance_quant
+        // Zero-alloc integer fast path; wildcard fallback computes the exact same cosine distance via `to_f32()`.
         (QuantVec::Sq8 { min: ma, scale: sa, data: da }, QuantVec::Sq8 { min: mb, scale: sb, data: db }) => {
             sq8_vs_sq8_distance(*ma, *sa, da, *mb, *sb, db)
         }
+        // mutant-skip: delete match arm \(QuantVec::Sq4.* in cosine_distance_quant
+        // Zero-alloc integer fast path; wildcard fallback computes the exact same cosine distance via `to_f32()`.
         (
             QuantVec::Sq4 { min: ma, scale: sa, dims: dims_a, data: da },
             QuantVec::Sq4 { min: mb, scale: sb, dims: dims_b, data: db },
@@ -1221,5 +1245,99 @@ mod tests {
         assert_eq!(QuantVecRef::decode(&bad_scale, &mut pos, 4).unwrap_err().code, ErrorCode::Corrupted);
         pos = 0;
         assert_eq!(QuantVecRef::decode(&buf_c, &mut pos, 5).unwrap_err().code, ErrorCode::Corrupted);
+
+        // 4. Odd-dim SQ4 (11 dims = 1 full octet + 3 tail dims), `dims()`, `sq4_vs_sq4_distance`,
+        //    non-unit SQ8 norm, zero F16/Sq8, and `finish_quant_pair_distance` degenerate bounds!
+        let v11_a = [1.0f32, -2.0, 3.0, -4.0, 5.0, -1.0, 2.0, -3.0, 4.0, -5.0, 6.0];
+        let v11_b = [6.0f32, 1.0, -2.0, 3.0, -4.0, 5.0, 1.0, 2.0, -3.0, 4.0, 5.0];
+        let qa = QuantVec::from_f32(&v11_a, Quantization::Sq4);
+        let qb = QuantVec::from_f32(&v11_b, Quantization::Sq4);
+        assert_eq!(qa.dims(), 11);
+        assert_eq!(QuantVec::from_f32(&[], Quantization::Sq4).dims(), 0);
+        assert_eq!(qa.to_f32().len(), 11);
+        // Verify odd last dimension value in `qa.to_f32()[10]` is strictly positive (kills `*` -> `+` at line 184)!
+        assert!(qa.to_f32()[10] > 0.4, "odd tail dim must quantize faithfully, got {}", qa.to_f32()[10]);
+
+        let pq11 = PreparedQuery::new(&v11_a);
+        let mut ba = Vec::new();
+        qa.encode(&mut ba);
+        let mut pa = 0;
+        let ra = QuantVecRef::decode(&ba, &mut pa, 11).unwrap();
+        let d_self_sq4 = cosine_distance_prepared_vs_quant_ref(&pq11, ra);
+        assert!(d_self_sq4 < 0.05, "11-dim SQ4 self distance should be ~0, got {d_self_sq4}");
+
+        // Direct `sq4_vs_sq4_distance` on 11 dims vs exact f32 cosine distance of decoded vectors!
+        let d_pair_exact = cosine_distance_f32(&qa.to_f32(), &qb.to_f32());
+        let (QuantVec::Sq4 { min: ma, scale: sa, data: da, .. }, QuantVec::Sq4 { min: mb, scale: sb, data: db, .. }) =
+            (&qa, &qb)
+        else {
+            unreachable!()
+        };
+        let d_pair_sq4 = sq4_vs_sq4_distance(*ma, *sa, da, *mb, *sb, db, 11);
+        assert!(
+            (d_pair_sq4 - d_pair_exact).abs() < 1e-4,
+            "sq4_vs_sq4_distance mismatch: {d_pair_sq4} vs {d_pair_exact}"
+        );
+
+        // Non-unit SQ8 target (`min=0, scale=2.0, data=[1, 0, 0, 0]` -> `nt = 4.0 != 1.0`) kills `/` -> `*`/`%` at 640!
+        let sq8_scaled = QuantVecRef::Sq8 { min: 0.0, scale: 2.0, data: &[1, 0, 0, 0] };
+        let d_sq8_scaled = cosine_distance_prepared_vs_quant_ref(&pq, sq8_scaled);
+        assert!(d_sq8_scaled.abs() < 1e-5, "non-unit SQ8 aligned vector must have distance 0, got {d_sq8_scaled}");
+        let sq8_zero = QuantVecRef::Sq8 { min: 0.0, scale: 0.0, data: &[0, 0, 0, 0] };
+        assert_eq!(cosine_distance_prepared_vs_quant_ref(&pq, sq8_zero), 1.0);
+
+        // Zero F16 target (ref & owned) + zero `q_norm`!
+        let f16_zero_bytes = [0u8; 8];
+        assert_eq!(
+            cosine_distance_prepared_vs_quant_ref(&pq, QuantVecRef::F16 { dims: 4, raw_le: &f16_zero_bytes }),
+            1.0
+        );
+        let q_f16_zero = QuantVec::F16(vec![0u16; 4]);
+        assert_eq!(cosine_distance_query_vs_quant(&[1.0, 0.0, 0.0, 0.0], 1.0, &q_f16_zero), 1.0);
+        assert_eq!(cosine_distance_query_vs_quant(&[0.0; 4], 0.0, &qa), 1.0);
+
+        // Direct `finish_quant_pair_distance` zero/non-finite/underflow guards (kills lines 957 & 961)!
+        assert_eq!(finish_quant_pair_distance(4, 0.0, 0.0, 1.0, 0.0, 0, 0, 0, 0, 0), 1.0);
+        assert_eq!(finish_quant_pair_distance(4, 1.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, 0), 1.0);
+        assert_eq!(finish_quant_pair_distance(4, f32::INFINITY, 0.0, 1.0, 0.0, 0, 0, 0, 0, 0), 1.0);
+        assert_eq!(finish_quant_pair_distance(4, 1.0, 0.0, f32::INFINITY, 0.0, 0, 0, 0, 0, 0), 1.0);
+        assert_eq!(finish_quant_pair_distance(4, 1e-200_f64 as f32, 0.0, 1e-200_f64 as f32, 0.0, 0, 0, 0, 0, 0), 1.0);
+
+        // 5. Shard-1 `quant.rs` kills:
+        // (a) Exact 12-byte 0-dim SQ4 decode (`*pos + 12 == raw.len()` kills `>` -> `>=` in `QuantVecRef::decode`).
+        let mut sq4_zero = Vec::new();
+        QuantVec::from_f32(&[], Quantization::Sq4).encode(&mut sq4_zero);
+        assert_eq!(sq4_zero.len(), 13); // 1-byte tag + 12-byte header
+        let mut p0 = 0;
+        let r0 = QuantVecRef::decode(&sq4_zero, &mut p0, 0).unwrap();
+        assert_eq!(r0.to_f32(), Vec::<f32>::new());
+
+        // (b) `cosine_similarity_f32` mixed normal + underflow/zero/inf (kills `&& -> ||` and exact_f64 `|| -> &&`).
+        let ones8 = [1.0f32; 8];
+        let tiny8 = [1e-25f32; 8];
+        let zeros8 = [0.0f32; 8];
+        let inf8 = [f32::INFINITY; 8];
+        assert!((cosine_similarity_f32(&ones8, &tiny8) - 1.0).abs() < 1e-5);
+        assert!((cosine_similarity_f32(&tiny8, &ones8) - 1.0).abs() < 1e-5);
+        assert_eq!(cosine_similarity_f32(&zeros8, &ones8), 0.0);
+        assert_eq!(cosine_similarity_f32(&ones8, &zeros8), 0.0);
+        assert_eq!(cosine_similarity_f32(&inf8, &ones8), 0.0);
+        assert_eq!(cosine_similarity_f32(&ones8, &inf8), 0.0);
+        assert!((cosine_similarity_f32(&[f32::MAX; 8], &[f32::MAX; 8]) - 1.0).abs() < 1e-5);
+        assert!((cosine_similarity_f32(&[f32::from_bits(1); 8], &[f32::from_bits(1); 8]) - 1.0).abs() < 1e-5);
+
+        // (c) `cosine_similarity_prepared_vs_f32_le` extreme-scale f64 fallback: zero, inf, negative, non-collinear!
+        let pq8 = PreparedQuery::new(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let to_le = |xs: &[f32]| xs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        assert_eq!(cosine_similarity_prepared_vs_f32_le(&pq8, &to_le(&zeros8)), 0.0);
+        assert_eq!(cosine_similarity_prepared_vs_f32_le(&pq8, &to_le(&inf8)), 0.0);
+        let neg_huge = [-1e25f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        assert!((cosine_similarity_prepared_vs_f32_le(&pq8, &to_le(&neg_huge)) + 1.0).abs() < 1e-5);
+        let diag_huge = [1e25f32, 1e25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let sim_diag = cosine_similarity_prepared_vs_f32_le(&pq8, &to_le(&diag_huge));
+        assert!(
+            (sim_diag - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4,
+            "expected ~0.7071 for diagonal extreme vector, got {sim_diag}"
+        );
     }
 }

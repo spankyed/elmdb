@@ -287,5 +287,6 @@ mod kv_read_default_tests {
     #[test]
     fn default_kv_read_is_read_only_is_false() {
         assert!(!DummyRw.is_read_only());
+        assert_eq!(DummyRw.freelist_pages().unwrap(), 0);
     }
 }
