@@ -15,8 +15,8 @@ use elmdb_engine::{
 };
 use elmdb_projections::{BuildPolicy, BuildState, ProjectionRegistry, state::write_build_state};
 use elmdb_query::{
-    Cursor, EdgeDir, ExecBudgets, ExecMode, FilterExpr, LogicalNode, LogicalPlan, OrderDir, OrderSpec, QueryEngine,
-    QueryResult, SourceSpec, TerminalSpec,
+    Cursor, EdgeDir, ExecBudgets, ExecMode, FilterExpr, FuseMethod, LogicalNode, LogicalPlan, OrderDir, OrderSpec,
+    QueryEngine, QueryResult, ScoreSpec, SourceSpec, TerminalSpec,
 };
 use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimRng, SimVfs};
 use elmdb_storage::{BootId, DurabilityMode};
@@ -491,6 +491,8 @@ fn randomized_optimizer_equivalence_oracle() {
                 .execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
                 .expect("unopt");
 
+            assert_eq!(unopt.explain.access_path, "ForceUnoptimizedScan");
+            assert!(!opt_cold.explain.access_path.is_empty());
             assert_results_equivalent(seed, q_idx, &plan, &opt_cold.result, &unopt.result);
             assert_results_equivalent(seed, q_idx, &plan, &opt_warm.result, &unopt.result);
             total_queries += 1;
@@ -543,4 +545,75 @@ fn randomized_optimizer_equivalence_oracle() {
     }
 
     assert!(total_queries >= (seeds as usize) * 8);
+}
+
+#[test]
+fn exec_mode_controls_explain_and_score_limit_pushdown() {
+    let mut fields = BTreeMap::new();
+    fields.insert("ts".into(), RawField { kind: RawFieldKind::Int64, optional: false, nullable: false });
+    let mut indexes = BTreeMap::new();
+    indexes
+        .insert("idx_ts".into(), RawIndex { kind: RawIndexKind::Value { fields: vec!["ts".into()], unique: false } });
+    let mut types = BTreeMap::new();
+    types.insert("Doc".into(), RawType { fields, indexes, ..Default::default() });
+    let raw = RawSchema { types, relations: BTreeMap::new() };
+
+    let store = SimKvStore::new(SimKvConfig::default());
+    let vfs = SimVfs::new(BootId([0xB2; 16]));
+    let clock = SimClock::default();
+    let registry = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+    let (engine, _) =
+        Engine::open_with_options(store, vfs, clock, "/sim-exec-mode", DurabilityMode::Unsafe, registry as _, false)
+            .expect("open");
+    engine.set_schema(&raw).expect("set schema");
+
+    let mut ops = Vec::new();
+    for i in 0..300i64 {
+        ops.push(WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some(format!("doc-{i:04}")),
+            fields: vec![("ts".into(), CanonicalValue::Int(1_700_000_000_000 - i * 1_000))],
+        });
+    }
+    engine.execute_batch(&ops).expect("seed");
+
+    let schema = engine.schema();
+    let tdef = schema.type_by_name("Doc").unwrap();
+    let f_ts = tdef.field_by_name("ts").unwrap().id;
+    let qe = QueryEngine::default();
+
+    let plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Score {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tdef.id, include_trashed: false })),
+                spec: ScoreSpec::Fuse {
+                    inputs: vec![(
+                        ScoreSpec::RecencyDecay { field: f_ts, now_ms: 1_700_000_000_000, half_life_ms: 86_400_000.0 },
+                        1.0,
+                    )],
+                    method: FuseMethod::Rrf { k: 60.0 },
+                },
+            }),
+            order: OrderSpec::Score(OrderDir::Desc),
+            after: None,
+            limit: Some(2),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+
+    let opt = qe.execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::Optimized).expect("opt");
+    let unopt =
+        qe.execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).expect("unopt");
+
+    assert_eq!(opt.result, unopt.result);
+    assert_eq!(opt.explain.access_path, "PrimaryScan");
+    assert_eq!(unopt.explain.access_path, "ForceUnoptimizedScan");
+    // Optimized pushes `limit = 2` into `ScoreSpec::Fuse`, pulling fewer stream batches than ForceUnoptimizedScan
+    // (300 items > BATCH_SIZE=256 requires an extra batch in ForceUnoptimizedScan).
+    assert!(
+        opt.explain.batches_pulled < unopt.explain.batches_pulled,
+        "expected Optimized ({}) to pull fewer batches than ForceUnoptimizedScan ({})",
+        opt.explain.batches_pulled,
+        unopt.explain.batches_pulled
+    );
 }
