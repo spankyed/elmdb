@@ -716,18 +716,32 @@ fn is_ro_open_lock_ignorable(kind: std::io::ErrorKind, allow_not_found: bool) ->
         || (allow_not_found && kind == std::io::ErrorKind::NotFound)
 }
 
+fn map_ro_lock_io<T>(res: Result<T, std::io::Error>, allow_not_found: bool) -> Result<Option<T>, StorageError> {
+    match res {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if is_ro_open_lock_ignorable(e.kind(), allow_not_found) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn ignore_ro_lock_err<T>(
+    res: Result<Option<T>, StorageError>,
+    allow_not_found: bool,
+) -> Result<Option<T>, StorageError> {
+    match res {
+        Ok(v) => Ok(v),
+        Err(StorageError::Io(ref e)) if is_ro_open_lock_ignorable(e.kind(), allow_not_found) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn acquire_open_lock_shared(dir: &Path, read_only: bool) -> Result<Option<fs::File>, StorageError> {
     let lock_path = dir.join(OPEN_LOCK_NAME);
     if read_only {
-        match fs::File::open(&lock_path) {
-            Ok(file) => match file.lock_shared() {
-                Ok(()) => Ok(Some(file)),
-                Err(e) if is_ro_open_lock_ignorable(e.kind(), false) => Ok(None),
-                Err(e) => Err(e.into()),
-            },
-            Err(e) if is_ro_open_lock_ignorable(e.kind(), true) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        let Some(file) = map_ro_lock_io(fs::File::open(&lock_path), true)? else {
+            return Ok(None);
+        };
+        Ok(map_ro_lock_io(file.lock_shared(), false)?.map(|()| file))
     } else {
         let file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&lock_path)?;
         file.lock_shared()?;
@@ -784,15 +798,10 @@ fn evaluate_pre_open_meta_rollback(
             }
         }
     };
-    // Trigger rollback if fsync failed OR either meta page is torn/ahead/past-EOF OR active doesn't match seal.
-    let active_matches_seal = match (m0, m1) {
-        (Some(a), Some(b)) => {
-            let active = if b.txnid > a.txnid { b } else { a };
-            active.txnid == durable.txnid && active.roots_sha256 == durable.roots_sha256
-        }
-        _ => false,
-    };
-    Ok(fsync_failed || meta_bad_or_ahead(m0) || meta_bad_or_ahead(m1) || !active_matches_seal)
+    // Trigger rollback if fsync failed OR either meta page is torn/ahead/mismatched/past-EOF.
+    // (When both meta pages exist and neither is bad/ahead, the earlier `max < durable.txnid` check
+    // guarantees the higher-txnid slot equals `durable.txnid` with matching `roots_sha256`.)
+    Ok(fsync_failed || meta_bad_or_ahead(m0) || meta_bad_or_ahead(m1))
 }
 
 /// Checks `synced.v2` and `.elmdb-fsync-failed` *before* `mdb_env_open` so that if a reboot or
@@ -808,18 +817,17 @@ fn maybe_pre_open_rollback(
         return Ok(false);
     }
     let data_mdb = dir.join("data.mdb");
-    if !data_mdb.exists() || fs::metadata(&data_mdb).map_or(0, |m| m.len()) == 0 {
+    let Ok(meta) = fs::metadata(&data_mdb) else {
+        return Ok(false);
+    };
+    if meta.len() == 0 {
         return Ok(false);
     }
 
     let vfs = OsVfs::with_boot_id(boot_id);
     let sidecar_lock_path = dir.join(SYNC_LOCK_NAME);
     let _sidecar_lock = if read_only {
-        match vfs.lock_file_shared_if_exists(&sidecar_lock_path) {
-            Ok(g) => g,
-            Err(StorageError::Io(ref e)) if is_ro_open_lock_ignorable(e.kind(), false) => None,
-            Err(e) => return Err(e),
-        }
+        ignore_ro_lock_err(vfs.lock_file_shared_if_exists(&sidecar_lock_path), false)?
     } else {
         Some(vfs.lock_file(&sidecar_lock_path)?)
     };
@@ -2640,12 +2648,27 @@ mod tests {
         }
         let ro_store =
             LmdbStore::open(src_dir.path(), LmdbConfig { read_only: true, ..LmdbConfig::default() }).unwrap();
-        // Simulate a newly discovered sub-DB by clearing `s1` from `ro_store`'s cache before backup.
+        // Case A: `s1` already cached, ONLY a plain non-subdb key is missing -> `opened == 0, non_subdb_keys.len() == 1`.
+        let dst_dir_a = tempfile::tempdir().unwrap();
+        assert!(ro_store.copy_logical_snapshot_ro(dst_dir_a.path()).unwrap().txnid >= 1);
+
+        // Case B: clear `s1` from cache in a DB WITHOUT non-subdb keys -> `opened == 1, non_subdb_keys.is_empty()`.
+        let src_dir_b = tempfile::tempdir().unwrap();
         {
-            let mut cache = ro_store.inner.dbis.write();
+            let rw = LmdbStore::open(src_dir_b.path(), LmdbConfig::default()).unwrap();
+            let (gate, _) = DurabilityGate::open(rw, OsVfs::new(), src_dir_b.path(), DurabilityMode::Strict).unwrap();
+            let mut w = gate.begin_write().unwrap();
+            let s1 = w.open_subdb("s1", DbFlags::DEFAULT).unwrap();
+            w.put(s1, b"k1", b"v1").unwrap();
+            w.commit().unwrap();
+        }
+        let ro_store_b =
+            LmdbStore::open(src_dir_b.path(), LmdbConfig { read_only: true, ..LmdbConfig::default() }).unwrap();
+        {
+            let mut cache = ro_store_b.inner.dbis.write();
             cache.by_name.remove("s1");
         }
-        let receipt = ro_store.copy_logical_snapshot_ro(dst_dir.path()).unwrap();
+        let receipt = ro_store_b.copy_logical_snapshot_ro(dst_dir.path()).unwrap();
         assert!(receipt.txnid >= 1);
 
         let verify = LmdbStore::open(dst_dir.path(), LmdbConfig { read_only: true, ..LmdbConfig::default() }).unwrap();
@@ -2661,12 +2684,36 @@ mod tests {
         use elmdb_storage::{BootId, DbFlags, DurabilityMode, KvRead, KvStore, SEALED_META_BYTES, SyncSlot};
         use lmdb_master_sys as ffi;
 
-        // 1. `is_ro_open_lock_ignorable` & `should_retry_copy_after_reader_check`.
+        // 1. `is_ro_open_lock_ignorable`, `map_ro_lock_io`, `ignore_ro_lock_err`, & `should_retry_copy_after_reader_check`.
         assert!(super::is_ro_open_lock_ignorable(ErrorKind::PermissionDenied, false));
         assert!(super::is_ro_open_lock_ignorable(ErrorKind::ReadOnlyFilesystem, false));
         assert!(!super::is_ro_open_lock_ignorable(ErrorKind::NotFound, false));
         assert!(super::is_ro_open_lock_ignorable(ErrorKind::NotFound, true));
         assert!(!super::is_ro_open_lock_ignorable(ErrorKind::BrokenPipe, true));
+
+        assert_eq!(super::map_ro_lock_io(Ok(7u32), false).unwrap(), Some(7));
+        assert_eq!(
+            super::map_ro_lock_io::<u32>(Err(std::io::Error::from(ErrorKind::PermissionDenied)), false).unwrap(),
+            None
+        );
+        assert_eq!(super::map_ro_lock_io::<u32>(Err(std::io::Error::from(ErrorKind::NotFound)), true).unwrap(), None);
+        assert!(super::map_ro_lock_io::<u32>(Err(std::io::Error::from(ErrorKind::NotFound)), false).is_err());
+        assert!(super::map_ro_lock_io::<u32>(Err(std::io::Error::from(ErrorKind::BrokenPipe)), true).is_err());
+
+        assert_eq!(super::ignore_ro_lock_err(Ok(Some(9u32)), false).unwrap(), Some(9));
+        assert_eq!(
+            super::ignore_ro_lock_err::<u32>(
+                Err(StorageError::Io(std::io::Error::from(ErrorKind::PermissionDenied))),
+                false
+            )
+            .unwrap(),
+            None
+        );
+        assert!(
+            super::ignore_ro_lock_err::<u32>(Err(StorageError::Io(std::io::Error::from(ErrorKind::BrokenPipe))), false)
+                .is_err()
+        );
+        assert!(super::ignore_ro_lock_err::<u32>(Err(StorageError::Corrupted("x".into())), false).is_err());
 
         assert!(super::should_retry_copy_after_reader_check(ffi::MDB_SUCCESS, 1));
         assert!(!super::should_retry_copy_after_reader_check(ffi::MDB_SUCCESS, 0));

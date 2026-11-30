@@ -829,5 +829,13 @@ mod tests {
         rollback_displaced_backup(&rb_old2, &rb_dst2);
         assert!(!rb_old2.exists());
         assert_eq!(fs::read(rb_dst2.join("f.txt")).unwrap(), b"restored");
+
+        // When rename fails AND target_dir does NOT exist (missing parent), old_aside MUST be preserved!
+        let rb_old3 = rb_root.path().join("old3");
+        let rb_missing_parent_dst = rb_root.path().join("no-such-parent").join("dst3");
+        fs::create_dir(&rb_old3).unwrap();
+        fs::write(rb_old3.join("f.txt"), b"keep").unwrap();
+        rollback_displaced_backup(&rb_old3, &rb_missing_parent_dst);
+        assert!(rb_old3.exists(), "failed rename without an existing target_dir must NOT delete old_aside");
     }
 }

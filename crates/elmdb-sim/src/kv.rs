@@ -222,9 +222,13 @@ impl StoreInner {
         [self.active_readers.keys().next().copied(), self.pinned_txnid].into_iter().flatten().min()
     }
 
+    fn pick_active_slot(metas: &[SimMeta; 2]) -> usize {
+        usize::from(metas[1].txnid > metas[0].txnid)
+    }
+
     fn pick_active_meta(metas: &[SimMeta; 2]) -> Result<SimMeta, StorageError> {
         match (!metas[0].torn, !metas[1].torn) {
-            (true, true) => Ok(if metas[1].txnid > metas[0].txnid { metas[1] } else { metas[0] }),
+            (true, true) => Ok(metas[Self::pick_active_slot(metas)]),
             (true, false) => Ok(metas[0]),
             (false, true) => Ok(metas[1]),
             (false, false) => Err(StorageError::Corrupted("both simulated LMDB meta pages are torn".into())),
@@ -432,7 +436,7 @@ impl SimKvStore {
             }
             CrashReorderPlan::TornNewerMeta => {
                 inner.disk_metas = inner.cache_metas;
-                let newer = usize::from(inner.disk_metas[1].txnid > inner.disk_metas[0].txnid);
+                let newer = StoreInner::pick_active_slot(&inner.disk_metas);
                 inner.disk_metas[newer].torn = true;
             }
             CrashReorderPlan::TornUnsyncedDataPage => {
@@ -508,7 +512,7 @@ impl SimKvStore {
             }
         }
         let new_hash = snap.roots_sha256();
-        let slot = usize::from(inner.cache_metas[1].txnid > inner.cache_metas[0].txnid);
+        let slot = StoreInner::pick_active_slot(&inner.cache_metas);
         inner.cache_pages.insert(meta.root_page, SimPage::Valid(Arc::new(snap)));
         inner.cache_metas[slot].roots_sha256 = new_hash;
         if inner.disk_metas[slot].txnid == meta.txnid {
@@ -1288,6 +1292,10 @@ mod tests {
         use super::{SimMeta, StoreInner};
         let m0 = SimMeta { txnid: 5, root_page: 2, roots_sha256: [0x11; 32], torn: false };
         let m1 = SimMeta { txnid: 5, root_page: 3, roots_sha256: [0x22; 32], torn: false };
+        let m2 = SimMeta { txnid: 6, root_page: 4, roots_sha256: [0x33; 32], torn: false };
+        assert_eq!(StoreInner::pick_active_slot(&[m0, m1]), 0);
+        assert_eq!(StoreInner::pick_active_slot(&[m0, m2]), 1);
+        assert_eq!(StoreInner::pick_active_slot(&[m2, m0]), 0);
         let picked = StoreInner::pick_active_meta(&[m0, m1]).unwrap();
         assert_eq!(picked.root_page, 2, "equal txnid tie-break must pick slot 0 (strict >)");
 
@@ -1334,5 +1342,34 @@ mod tests {
         s2.simulate_silent_bitflip("kv", b"k");
         s2.crash_power_loss();
         assert_eq!(s2.active_receipt().unwrap().roots_sha256, disk_hash_before);
+
+        // `approx_file_bytes` reports >= 2 * page_size (kills replace with 0/1).
+        let mg = s2.lock_map_read();
+        let (_, file_bytes) = s2.freelist_bytes_for_backpressure(&mg).unwrap();
+        assert!(file_bytes >= 8192, "expected approx_file_bytes >= 8192, got {file_bytes}");
+        drop(mg);
+
+        // `rollback_to_sealed_meta` verifies BOTH `snap.txnid == meta.txnid` AND `snap.roots_sha256() == meta.roots_sha256`
+        // when `meta.root_page` exists as `SimPage::Valid(snap)` in `disk_pages`!
+        let synced_meta = s2.inner.lock().active_disk_meta().unwrap();
+        let bad_roots_meta = SimMeta { roots_sha256: [0xEE; 32], ..synced_meta };
+        let bad_txnid_meta = SimMeta { txnid: synced_meta.txnid + 7, ..synced_meta };
+        let wg = s2.lock_map_write();
+        let mk_slot = |meta: SimMeta| elmdb_storage::SyncSlot {
+            seq: 9,
+            txnid: meta.txnid,
+            boot_id: BootId([2; 16]),
+            roots_sha256: meta.roots_sha256,
+            sealed_meta: Some(meta.encode_sealed(4096)),
+        };
+        assert!(
+            matches!(s2.rollback_to_sealed_meta(&wg, &mk_slot(bad_roots_meta)), Err(StorageError::Corrupted(_))),
+            "same txnid with mismatched roots_sha256 must be rejected"
+        );
+        assert!(
+            matches!(s2.rollback_to_sealed_meta(&wg, &mk_slot(bad_txnid_meta)), Err(StorageError::Corrupted(_))),
+            "same roots_sha256 with mismatched txnid must be rejected"
+        );
+        drop(wg);
     }
 }
