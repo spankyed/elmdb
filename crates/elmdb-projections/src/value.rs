@@ -1725,7 +1725,12 @@ mod phase2_unit_tests {
         assert_eq!(ts_buf.len(), 13);
         assert_eq!(decode_value_part_with_hint(&ts_buf, ValueDecodeHint::Timestamp).unwrap(), (Some(ts_val), 13));
 
-        // Exact-length, truncated, and consumed-length checks (kills lines 232, 248, 258, 264, 294).
+        // Exact-length, truncated, and consumed-length checks (kills lines 132, 163, 188, 190, 232, 248, 258, 264, 294).
+        assert!(decode_order_preserving_bytes(&[b'a', 0x00]).is_err());
+        assert!(skip_value_part(&[PART_BOOL]).is_err());
+        assert_eq!(skip_value_part(&[PART_BOOL, 1]).unwrap(), 2);
+        assert!(skip_value_part(&[PART_STRING, b'a']).is_err());
+        assert!(skip_value_part(&[PART_STRING, b'a', 0x00]).is_err());
         assert!(decode_value_part_with_hint(&[PART_NUMERIC; 10], ValueDecodeHint::Int).is_err());
         assert!(decode_compound_numeric_pair(&[PART_NUMERIC; 10], 0).is_err());
         assert!(decode_value_part_with_hint(&[PART_ENTITY_REF; 8], ValueDecodeHint::Ref).is_err());
@@ -1842,7 +1847,21 @@ mod phase2_unit_tests {
         let ro2 = gate.begin_read().unwrap();
         let hits2 = scan_string_keys_guided(&ro2, db2, |_s| Ok(GuidedAction::Accept(1.0))).unwrap();
         assert_eq!(hits2, vec![(EntityKey(1), 1.0)]);
+        assert_eq!(count_without_keys(&ro2, db2).unwrap(), 0);
         drop(ro2);
+
+        // `count_without_keys` with 2 TAG_WITHOUT keys + 1 TAG_MAIN key (kills lines 835, 842, 845).
+        let mut rw2b = gate.begin_write().unwrap();
+        let mut wk1 = vec![TAG_WITHOUT];
+        wk1.extend_from_slice(&EntityKey(10).to_be_bytes());
+        let mut wk2 = vec![TAG_WITHOUT];
+        wk2.extend_from_slice(&EntityKey(20).to_be_bytes());
+        rw2b.put(db2, &wk1, &[]).unwrap();
+        rw2b.put(db2, &wk2, &[]).unwrap();
+        rw2b.commit().unwrap();
+        let ro2b = gate.begin_read().unwrap();
+        assert_eq!(count_without_keys(&ro2b, db2).unwrap(), 2);
+        drop(ro2b);
 
         // Third sub-DB: corrupt 2-byte `[TAG_MAIN, PART_STRING]` key kills `< -> ==` and `< -> <=` at line 1534!
         let mut rw3 = gate.begin_write().unwrap();
