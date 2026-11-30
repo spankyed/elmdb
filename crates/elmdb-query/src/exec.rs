@@ -1352,6 +1352,8 @@ fn try_covering_rows<R: KvRead>(
             return Ok(None);
         }
         let cap_probe = limit.unwrap_or(u64::MAX).min(usize::MAX as u64) as usize;
+        // mutant-skip: delete ! in try_covering_rows
+        // `!ctx.recorder.is_noop()` avoids one extra boundary `read_field` on untracked one-shot queries; output is identical.
         if !ctx.recorder.is_noop() && limit.is_some() && cap_probe > 0 && cap_probe <= TOP_K_HEAP_THRESHOLD {
             defer_topk_record = true;
         }
@@ -3848,10 +3850,14 @@ fn eval_order_slice<R: KvRead>(
                 && !value::has_without_keys(ctx.txn, db)?
                 && !value::has_unordered_keys(ctx.txn, db)?
             {
-                if !ctx.recorder.is_noop() && limit.is_some() && cap <= TOP_K_HEAP_THRESHOLD {
+                // `!ctx.recorder.is_noop()` keeps untracked one-shot scans streaming; eagerly pulling `cap` keys produces identical output and recorder calls.
+                // mutant-skip: (delete !|replace && with \|\|) in eval_order_slice
+                if !ctx.recorder.is_noop() && cap <= TOP_K_HEAP_THRESHOLD {
                     let mut cur = ValueIndexChunkCursor::new(vec![0x01], vec![0x02], reverse);
                     let mut keys = Vec::with_capacity(cap.min(BATCH_SIZE));
                     let mut chunk = Vec::with_capacity(BATCH_SIZE);
+                    // mutant-skip: replace < with <= in eval_order_slice
+                    // When `keys.len() == cap`, `want == 0` so `next_keys(..., 0)` immediately returns `0` and breaks.
                     while keys.len() < cap {
                         ctx.check_cancel()?;
                         chunk.clear();

@@ -1964,7 +1964,8 @@ mod ring_budget_tests {
 
         let mut idx = InvalidationIndex::new(0, schema.epoch);
 
-        // Register 3 Asc watermarks (boundaries 10@ek10, 20@ek20, 30@ek30) and 2 Desc watermarks (boundaries 50@ek50, 80@ek80).
+        // Register 3 Asc watermarks OUT OF ORDER (30, 10, 20) and 2 Desc watermarks OUT OF ORDER (80, 50)
+        // so `TopKWatchIndex::ensure_sorted` is genuinely required for binary search!
         let register_wm = |idx: &mut InvalidationIndex, wid: u64, dir: OrderDir, val: CanonicalValue, key: u64| {
             let mut rs = ReadSet::new();
             rs.record_topk_watermark(tid, f_seq, dir, &val, EntityKey(key));
@@ -1976,11 +1977,11 @@ mod ring_budget_tests {
             rs.record_topk_watermark(tid, f_seq, dir, &tighter, EntityKey(1));
             assert!(!idx.register_after_read(WatchId(wid), 0, schema.epoch, &rs, &schema).0);
         };
+        register_wm(&mut idx, 3, OrderDir::Asc, CanonicalValue::Int(30), 30);
         register_wm(&mut idx, 1, OrderDir::Asc, CanonicalValue::Int(10), 10);
         register_wm(&mut idx, 2, OrderDir::Asc, CanonicalValue::Int(20), 20);
-        register_wm(&mut idx, 3, OrderDir::Asc, CanonicalValue::Int(30), 30);
-        register_wm(&mut idx, 4, OrderDir::Desc, CanonicalValue::Int(50), 50);
         register_wm(&mut idx, 5, OrderDir::Desc, CanonicalValue::Int(80), 80);
+        register_wm(&mut idx, 4, OrderDir::Desc, CanonicalValue::Int(50), 50);
 
         let make_row = |key: u64, seq_val: Option<CanonicalValue>| -> PackedRow {
             let mut fm = BTreeMap::new();
@@ -2132,7 +2133,9 @@ mod ring_budget_tests {
         assert_eq!(rs_desc.topk_watermarks[0].boundary_val, CanonicalValue::Int(20));
         assert_eq!(rs_desc.topk_watermarks[0].boundary_key, EntityKey(99));
 
-        // CommitRing replay with non-order-field edit (liveness_changed=false) and wrong type_id stays clean!
+        // CommitRing replay with non-order-field edit (liveness_changed=false) and wrong type_id stays clean,
+        // while an in-place order-field update (`liveness_changed=false`, `changed_fields` contains `f_seq`)
+        // MUST mark both Asc and Desc watermarks stale!
         let c10 = make_commit(
             10,
             1,
@@ -2162,6 +2165,34 @@ mod ring_budget_tests {
         };
         idx.notify_commit(&schema, &c11);
         assert!(!idx.register_after_read(WatchId(20), 9, schema.epoch, &rs_only, &schema).0);
+
+        // In-place update (`liveness_changed=false`) moving `seq` from 100 -> 200 matches Desc(20@99)
+        // via CommitRing replay (kills `matches_candidate` Desc `!=` -> `==` AND `entry_matches_local_commit` `&&` -> `||`)!
+        let c12 = make_commit(
+            12,
+            200,
+            Some(make_row(200, Some(CanonicalValue::Int(100)))),
+            Some(make_row(200, Some(CanonicalValue::Int(200)))),
+            &seq_mask,
+            false,
+        );
+        idx.notify_commit(&schema, &c12);
+        assert!(
+            idx.register_after_read(WatchId(21), 11, schema.epoch, &rs_desc, &schema).0,
+            "Desc watermark must be stale on > boundary in-place order-field update"
+        );
+        assert!(
+            !idx.register_after_read(WatchId(22), 11, schema.epoch, &rs_only, &schema).0,
+            "Asc(30@5) must stay clean on 100->200 update"
+        );
+
+        // Verify `record_topk_watermark` does NOT collapse distinct `(field_id)` or `(dir)` entries on one ReadSet!
+        let mut rs_multi = ReadSet::new();
+        rs_multi.record_topk_watermark(tid, f_seq, OrderDir::Asc, &CanonicalValue::Int(10), EntityKey(1));
+        rs_multi.record_topk_watermark(tid, f_seq, OrderDir::Desc, &CanonicalValue::Int(50), EntityKey(2));
+        rs_multi.record_topk_watermark(tid, f_note, OrderDir::Asc, &CanonicalValue::String("m".into()), EntityKey(3));
+        assert_eq!(rs_multi.topk_watermarks.len(), 3, "distinct (field_id, dir) watermarks must not merge");
+
         assert!(!idx.by_topk.is_empty());
         idx.clear_all_watches();
         assert!(idx.by_topk.is_empty(), "clear_all_watches must clear by_topk");
@@ -2169,15 +2200,44 @@ mod ring_budget_tests {
 
     #[test]
     fn interval_tree_empty_default_pruning_cost_and_exact_compaction_threshold() {
-        // P2-1: stabbing a fresh Default arena must never panic!
+        // P2-1: stabbing a fresh Default arena must never panic, and is_empty / slab_bytes match!
         let mut empty = SlotRangeArena::default();
+        assert!(empty.is_empty());
+        assert_eq!(empty.slab_bytes(), 0);
         let mut touched = BitSet::default();
         let mut out = Vec::new();
         empty.stab_key(b"\x01abc", &mut touched, &mut out);
         empty.stab_tag(0x01, &mut touched, &mut out);
         assert!(out.is_empty());
 
-        // Exact compaction threshold: 64 unique entries, removing 31 does NOT compact, removing 32nd DOES!
+        // Shared interval owner removal (`remove_watch` arithmetic & `u.owners.is_empty() &&` check) + `slab_bytes`:
+        let mut shared = SlotRangeArena::default();
+        shared.insert(0, WatchId(1), &[0x04], &[0x05]);
+        shared.insert(1, WatchId(2), &[0x04], &[0x05]);
+        assert!(!shared.is_empty());
+        assert_eq!(shared.slab_bytes(), 2);
+        shared.remove_watch(WatchId(1));
+        assert_eq!(shared.live_count(), 1, "removing 1 of 2 shared owners must leave live_count == 1");
+        assert_eq!(shared.dead_count(), 0, "still-live shared interval must not be marked dead");
+        assert!(!shared.is_empty());
+        shared.insert(2, WatchId(3), &[0x04], &[0x05]);
+        assert_eq!(shared.unique.len(), 1, "shared interval must remain in by_bounds for reuse");
+        shared.remove_watch(WatchId(2));
+        shared.remove_watch(WatchId(3));
+        assert!(shared.is_empty());
+
+        // Exact compaction threshold:
+        // (a) 100 unique entries, removing 32 (`32 >= 32` but `32 * 2 = 64 < 100`) MUST NOT compact!
+        let mut no_comp = SlotRangeArena::default();
+        for i in 0..100u32 {
+            no_comp.insert(i, WatchId(i as u64 + 1), &[0x01, i as u8], &[0x01, i as u8 + 1]);
+        }
+        for i in 0..32u32 {
+            no_comp.remove_watch(WatchId(i as u64 + 1));
+        }
+        assert_eq!(no_comp.dead_count(), 32, "32/100 dead (< 50%) must not trigger compaction");
+
+        // (b) 64 unique entries, removing 31 does NOT compact, removing 32nd DOES!
         let mut comp = SlotRangeArena::default();
         for i in 0..64u32 {
             comp.insert(i, WatchId(i as u64 + 1), &[0x01, i as u8], &[0x01, i as u8 + 1]);
@@ -2189,6 +2249,60 @@ mod ring_budget_tests {
         comp.remove_watch(WatchId(32));
         assert_eq!(comp.dead_count(), 0, "exactly 32 dead out of 64 must trigger compaction");
         assert_eq!(comp.live_count(), 32);
+
+        // Exact boundary checks on 3-node balanced tree: `[0x01, 0x02)`, `[0x03, 0x04)`, `[0x05, 0x06)`!
+        // Root is `[0x03, 0x04)`, left is `[0x01, 0x02)`, right is `[0x05, 0x06)`.
+        let mut tri = SlotRangeArena::default();
+        tri.insert(0, WatchId(1), &[0x01], &[0x02]);
+        tri.insert(1, WatchId(2), &[0x03], &[0x04]);
+        tri.insert(2, WatchId(3), &[0x05], &[0x06]);
+        tri.ensure_tree();
+        assert_eq!(tri.tree_nodes.len(), 3, "balanced tree of 3 unique intervals must have exact 3 nodes");
+
+        // Half-open upper boundary `key == high` must NOT match AND must prune left/right subtrees cleanly!
+        for (probe, max_visits) in [(&[0x02u8][..], 1usize), (&[0x04][..], 2), (&[0x06][..], 1)] {
+            touched.reset(10);
+            out.clear();
+            tri.stab_key(probe, &mut touched, &mut out);
+            assert!(out.is_empty(), "half-open exclusive upper bound {probe:?} must not match");
+            assert!(
+                tri.last_nodes_visited <= max_visits,
+                "probe {probe:?} visited {} nodes (expected <= {max_visits})",
+                tri.last_nodes_visited
+            );
+        }
+
+        // Exact `stab_tag` boundaries:
+        // - `tag = 0x02` (`[0x02, 0x03)`) sits strictly between `[0x01, 0x02)` (high == tag_lo) and `[0x03, 0x04)` (low == tag_hi):
+        //   MUST return empty and visit only root (1 node, pruning left because `l_max == [0x02] <= tag_lo` and pruning right because `root.low == [0x03] >= tag_hi`)!
+        touched.reset(10);
+        out.clear();
+        tri.stab_tag(0x02, &mut touched, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(tri.last_nodes_visited, 1, "tag 0x02 must prune both left (l_max==tag_lo) and right (low==tag_hi)");
+
+        // - `tag = 0x04` (`[0x04, 0x05)`): root has `high == [0x04] == tag_lo` (must NOT match!), left pruned (`l_max < [0x04]`), right has `low == [0x05] == tag_hi` (must NOT match!):
+        touched.reset(10);
+        out.clear();
+        tri.stab_tag(0x04, &mut touched, &mut out);
+        assert!(out.is_empty());
+
+        // - `tag = 0x03` (`[0x03, 0x04)`): matches ONLY WatchId(2), visits root + right? No, right has `low == [0x05] >= [0x04]` -> wait root.low == [0x03] < [0x04] so right is pushed ONLY if `r_max > [0x03]`.
+        // Also test right child whose `r_max == tag_lo`: tree with `[0x01, 0x02)`, `[0x02, 0x05)`, `[0x03, 0x04)` probed at `tag = 0x04`!
+        let mut tri_r = SlotRangeArena::default();
+        tri_r.insert(0, WatchId(1), &[0x01], &[0x02]);
+        tri_r.insert(1, WatchId(2), &[0x02], &[0x05]);
+        tri_r.insert(2, WatchId(3), &[0x03], &[0x04]);
+        touched.reset(10);
+        out.clear();
+        tri_r.stab_tag(0x04, &mut touched, &mut out);
+        assert_eq!(out, vec![WatchId(2)]);
+        assert_eq!(tri_r.last_nodes_visited, 1, "right child with r_max == tag_lo must be pruned at root");
+        touched.reset(10);
+        out.clear();
+        tri_r.stab_key(&[0x04], &mut touched, &mut out);
+        assert_eq!(out, vec![WatchId(2)]);
+        assert_eq!(tri_r.last_nodes_visited, 1, "right child with r_max == key must be pruned at root");
 
         // O(log U) pruning verification across 128 disjoint intervals: stabbing far-left, middle, and far-right
         // must visit strictly fewer than 20 nodes (proving both left/right and max_high pruning are active!).

@@ -3832,6 +3832,9 @@ fn strict_group_commit_coalesces_concurrent_writers_with_savepoint_and_hook_isol
     indexes.insert("uniq_code".into(), IndexDefinition::Value { fields: vec!["code".into()], unique: true });
     let mut types = BTreeMap::new();
     types.insert("Item".into(), TypeDefinition { fields, indexes, ..Default::default() });
+    let mut bulk_fields = BTreeMap::new();
+    bulk_fields.insert("payload".into(), FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false });
+    types.insert("Bulk".into(), TypeDefinition { fields: bulk_fields, indexes: BTreeMap::new(), ..Default::default() });
     let schema = Schema { dollar_schema: None, types, relations: BTreeMap::new() };
 
     let db = Arc::new(
@@ -3898,6 +3901,59 @@ fn strict_group_commit_coalesces_concurrent_writers_with_savepoint_and_hook_isol
     })
     .unwrap();
 
+    let initial_map_size = db.stats().unwrap().map_size_bytes;
+    let make_incompressible = |seed: u64, len: usize| -> String {
+        let mut x = seed ^ 0x9e37_79b9_7f4a_7c15;
+        let mut s = String::with_capacity(len);
+        for _ in 0..len {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            // Printable ASCII range `0x21..=0x7E` (94 symbols -> ~6.55 bits/byte entropy, incompressible by zstd!)
+            s.push((0x21u8 + ((x as u8) % 94)) as char);
+        }
+        s
+    };
+
+    // Phase A (hookless `Bulk` type): 8 concurrent Strict writers push >600 KiB of incompressible
+    // payloads into a 512 KiB map with ZERO caller retry loops! `execute_coalesced_strict_batches`
+    // MUST catch `MDB_MAP_FULL` on `batch_res`, grow the map, and retry all non-hook batches internally
+    // (kills `replace match guard err.is_map_full() with false` at db.rs:1017!).
+    {
+        let bulk_threads = 8usize;
+        let bulk_barrier = Arc::new(Barrier::new(bulk_threads));
+        let mut bulk_handles = Vec::with_capacity(bulk_threads);
+        for t in 0..bulk_threads {
+            let db = Arc::clone(&db);
+            let b = Arc::clone(&bulk_barrier);
+            let p1 = make_incompressible(0xB01C_0000 ^ (t as u64), 48 * 1024);
+            let p2 = make_incompressible(0xB01C_1000 ^ (t as u64), 48 * 1024);
+            bulk_handles.push(std::thread::spawn(move || {
+                b.wait();
+                db.execute_batch(&[
+                    WireOp::Create {
+                        type_name: "Bulk".into(),
+                        external_id: Some(format!("bulk-{t}-a")),
+                        fields: vec![("payload".into(), CanonicalValue::String(p1))],
+                    },
+                    WireOp::Create {
+                        type_name: "Bulk".into(),
+                        external_id: Some(format!("bulk-{t}-b")),
+                        fields: vec![("payload".into(), CanonicalValue::String(p2))],
+                    },
+                ])
+                .expect("hookless coalesced strict batch must auto-grow internally without surfacing StorageFull");
+            }));
+        }
+        for h in bulk_handles {
+            h.join().unwrap();
+        }
+        assert!(
+            db.stats().unwrap().map_size_bytes > initial_map_size,
+            "hookless coalesced strict payloads must trigger real MapFull auto-grow"
+        );
+    }
+
     let threads = 16usize;
     let rounds = 4usize;
     let barrier = Arc::new(Barrier::new(threads));
@@ -3911,6 +3967,7 @@ fn strict_group_commit_coalesces_concurrent_writers_with_savepoint_and_hook_isol
         handles.push(std::thread::spawn(move || {
             let mut committed = 0usize;
             for r in 0..rounds {
+                let payload = make_incompressible(((t as u64 + 1) << 16) ^ (r as u64 + 1), 32 * 1024);
                 barrier.wait();
                 if t % 4 == 1 && r == 1 {
                     // Two-op batch whose 2nd op violates unique index: its 1st op MUST roll back cleanly
@@ -3962,7 +4019,7 @@ fn strict_group_commit_coalesces_concurrent_writers_with_savepoint_and_hook_isol
                             external_id: Some(format!("ok-{t}-{r}")),
                             fields: vec![
                                 ("code".into(), CanonicalValue::String(format!("cascade-{t}-{r}"))),
-                                ("payload".into(), CanonicalValue::String("x".repeat(4096))),
+                                ("payload".into(), CanonicalValue::String(payload.clone())),
                             ],
                         }]);
                         match res {
@@ -3984,7 +4041,7 @@ fn strict_group_commit_coalesces_concurrent_writers_with_savepoint_and_hook_isol
                             external_id: Some(format!("ok-{t}-{r}")),
                             fields: vec![
                                 ("code".into(), CanonicalValue::String(format!("ok-code-{t}-{r}"))),
-                                ("payload".into(), CanonicalValue::String("p".repeat(8192))),
+                                ("payload".into(), CanonicalValue::String(payload.clone())),
                             ],
                         }]);
                         match res {
@@ -4007,6 +4064,11 @@ fn strict_group_commit_coalesces_concurrent_writers_with_savepoint_and_hook_isol
     for h in handles {
         expected_created += h.join().unwrap();
     }
+
+    assert!(
+        db.stats().unwrap().map_size_bytes > initial_map_size,
+        "incompressible coalesced strict payloads must trigger real MapFull auto-grow"
+    );
 
     // 4 threads (t = 3, 7, 11, 15) triggered cascade once on r = 0.
     // Hook must run at most once per explicit call (never silently re-run inside execute_batch on MapFull!).
