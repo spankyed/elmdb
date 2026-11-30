@@ -18,29 +18,6 @@ use elmdb_wire::{ElmdbError, ErrorCode};
 
 use super::DbLifecycle;
 
-/// Model-only bounded yield stand-in for `Condvar::wait_timeout` under Loom/Shuttle,
-/// which have no simulated wall-clock timers.
-pub(super) struct ModelTimeoutBudget(usize);
-
-impl ModelTimeoutBudget {
-    pub(super) fn new(timeout: Option<Duration>) -> Self {
-        Self(match timeout {
-            None => 0,
-            Some(d) if d.is_zero() => 0,
-            Some(_) => 2,
-        })
-    }
-
-    pub(super) fn take_yield(&mut self) -> bool {
-        if self.0 == 0 {
-            false
-        } else {
-            self.0 -= 1;
-            true
-        }
-    }
-}
-
 struct TrackedHandle {
     dropped: AtomicBool,
 }
@@ -223,6 +200,34 @@ fn close_bounded_timeout_wakes_unbounded_waiter_without_hanging() {
         assert_eq!(t1.join().unwrap().expect_err("ro close timeout").code, ErrorCode::DatabaseLocked);
         t2.join().unwrap().expect("close_at_exit suppresses timeout error");
         drop(ro_guard);
+
+        // Zero-timeout concurrent waiter arriving while winner is still in progress (`!st.done`)
+        // must immediately return `DurabilityFailed` instead of looping without a yield budget.
+        let zw_lc = Arc::new(DbLifecycle::new(TrackedHandle::new()));
+        let zw_lc_cb = Arc::clone(&zw_lc);
+        zw_lc
+            .close(
+                None,
+                true,
+                false,
+                false,
+                || {
+                    let r = zw_lc_cb.close(
+                        Some(Duration::ZERO),
+                        true,
+                        false,
+                        false,
+                        || {},
+                        |_| panic!("on_drained_close must not run for waiter"),
+                    );
+                    assert_eq!(
+                        r.expect_err("zero-timeout waiter must fail immediately").code,
+                        ErrorCode::DurabilityFailed
+                    );
+                },
+                |_| Ok(()),
+            )
+            .expect("winner close must succeed");
     });
 }
 

@@ -109,12 +109,12 @@ impl<T> DbLifecycle<T> {
     ) -> Result<()> {
         if self.closed.swap(true, Ordering::SeqCst) {
             let mut st = self.close_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            #[cfg(not(all(test, any(loom, shuttle))))]
+            #[cfg(not(any(loom, shuttle)))]
             let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
-            #[cfg(all(test, any(loom, shuttle)))]
-            let mut budget = model::ModelTimeoutBudget::new(timeout);
+            #[cfg(any(loom, shuttle))]
+            let mut budget = lifecycle_budget::ModelTimeoutBudget::new(timeout);
             while !st.done {
-                #[cfg(not(all(test, any(loom, shuttle))))]
+                #[cfg(not(any(loom, shuttle)))]
                 match deadline {
                     Some(dl) => {
                         let now = std::time::Instant::now();
@@ -143,7 +143,7 @@ impl<T> DbLifecycle<T> {
                         st = self.close_cv.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
                     }
                 }
-                #[cfg(all(test, any(loom, shuttle)))]
+                #[cfg(any(loom, shuttle))]
                 match timeout {
                     Some(_) => {
                         if !budget.take_yield() {
@@ -207,15 +207,15 @@ impl<T> DbLifecycle<T> {
             false
         } else {
             let mut lock = self.drain_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            #[cfg(not(all(test, any(loom, shuttle))))]
+            #[cfg(not(any(loom, shuttle)))]
             let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
-            #[cfg(all(test, any(loom, shuttle)))]
-            let mut budget = model::ModelTimeoutBudget::new(timeout);
+            #[cfg(any(loom, shuttle))]
+            let mut budget = lifecycle_budget::ModelTimeoutBudget::new(timeout);
             loop {
                 if self.active_ops.load(Ordering::SeqCst) == 0 {
                     break true;
                 }
-                #[cfg(not(all(test, any(loom, shuttle))))]
+                #[cfg(not(any(loom, shuttle)))]
                 match deadline {
                     Some(dl) => {
                         let now = std::time::Instant::now();
@@ -232,7 +232,7 @@ impl<T> DbLifecycle<T> {
                         lock = self.drain_cv.wait(lock).unwrap_or_else(std::sync::PoisonError::into_inner);
                     }
                 }
-                #[cfg(all(test, any(loom, shuttle)))]
+                #[cfg(any(loom, shuttle))]
                 match timeout {
                     Some(_) => {
                         if !budget.take_yield() {
@@ -273,6 +273,10 @@ impl<T> DbLifecycle<T> {
         if propagate_sync_err { outcome } else { Ok(()) }
     }
 }
+
+#[cfg(any(loom, shuttle))]
+#[path = "lifecycle_budget.rs"]
+mod lifecycle_budget;
 
 #[cfg(all(test, any(loom, shuttle)))]
 #[path = "db_lifecycle_model.rs"]
