@@ -176,6 +176,24 @@ jobs:
           # The container writes as root; the cache is saved by the runner's user
           sudo chown -R "$(id -u):$(id -g)" "$cache" target
 
+  oracle-deep:
+    name: deep equivalence & watch soundness oracles (Linux)
+    needs: scope
+    if: needs.scope.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: 5,000-seed optimizer equivalence & 500-seed watch soundness oracles
+        env:
+          ELMDB_ORACLE_SEEDS: "5000"
+          ELMDB_WATCH_ORACLE_SEEDS: "500"
+        run: |
+          cargo test --release -p elmdb-query --test optimizer_equivalence
+          cargo test --release -p elmdb-invalidation --test watch_soundness_oracle
+
   # The check a merge waits on: every job above passed or was skipped (a documentation-only change). Only a run for a
   # pull request ready for review reports under that name. A draft's run, where every job above is skipped, would
   # otherwise leave a passing `full-pass` on the head, and that one would stand from the moment the pull request is
@@ -183,7 +201,7 @@ jobs:
   full-pass:
     name: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && 'full-pass' || 'full tier (not a merge gate)' }}
     if: always()
-    needs: [scope, instructions, diagnostics, platforms, musl]
+    needs: [scope, instructions, diagnostics, platforms, musl, oracle-deep]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
