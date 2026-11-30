@@ -357,9 +357,10 @@ impl LiveQueryHub {
 
     pub fn unregister_watch(&self, watch_id: WatchId) -> bool {
         let mut guard = self.state.lock().expect("hub lock poisoned");
-        let a = guard.index.unregister_watch(watch_id);
-        let b = guard.scheduler.unregister(watch_id);
-        a || b
+        let removed_index = guard.index.unregister_watch(watch_id);
+        let removed_sched = guard.scheduler.unregister(watch_id);
+        debug_assert_eq!(removed_index, removed_sched);
+        removed_sched
     }
 
     pub fn notify_commit(&self, schema: &CompiledSchema, summary: &CommitDeltaSummary, now_ms: u64) -> Vec<WatchId> {

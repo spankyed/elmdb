@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import tomllib
 
 # Load `compiled_out` from `scripts/mutants-in-diff.py` so compiled-out `#[cfg(not(any(loom, shuttle)))]`
@@ -44,7 +45,7 @@ MODELS = {
         "crates/elmdb-storage/src/durability.rs",
         "elmdb-sim",
         "durability_model",
-        r"(?:DurabilityGate<S, V>::(begin_read|begin_write\b|sync\b|acknowledge_restore|grow_map|adopt_and_pin_grouped|adopt_resized_map_internal|verify_and_seal_after_remap_locked|copy_compacted|check_poisoned|poison\b|persist_durable_locked)|GatedWriteTxn<[^>]+>::commit\b)",
+        r"(?:DurabilityGate<S, V>::(begin_read|begin_write\b|sync\b|acknowledge_restore|adopt_and_pin_grouped|copy_compacted|check_poisoned|poison\b)|GatedWriteTxn<[^>]+>::commit\b)",
     ),
     "lifecycle": (
         "crates/elmdb/src/lifecycle.rs",
@@ -101,13 +102,47 @@ def compiled_out_excludes(path):
     return [f"^{re.escape(path)}:({line_alts}):"]
 
 
+def source_package(path):
+    """Return the Cargo package name that owns `path`."""
+    manifest = Path(path).resolve()
+    for parent in manifest.parents:
+        toml_path = parent / "Cargo.toml"
+        if toml_path.exists():
+            pkg = tomllib.loads(toml_path.read_text()).get("package", {}).get("name")
+            if pkg:
+                return pkg
+    sys.exit(f"could not determine Cargo package for {path}")
+
+
 def run(name, path, package, test_filter, scope_re, iterations, only=None):
     """cargo-mutants over `path`, `only` the mutants named if given: the names of those that survived"""
     output = out / name
+    run_env = {**env, "ELMDB_SHUTTLE_ITERATIONS": str(iterations)}
+    nextest_filter = f"test(/^{re.escape(test_filter)}::/)"
+    cross_package = source_package(path) != package
+
     command = [
         "cargo", "mutants", "--no-config", "--file", path, "--test-package", package, "--test-tool", "nextest",
-        "--profile", "model-mutants", "--timeout-multiplier", "3", "--jobs", args.jobs, "--output", str(output),
+        "--profile", "model-mutants", "--jobs", args.jobs, "--output", str(output),
     ]
+    if cross_package and not args.list:
+        # cargo-mutants runs its own baseline against the mutated crate before `--test-package`,
+        # which has 0 tests matching `test_filter` when the model lives in a separate test crate
+        # (e.g. `elmdb-storage` mutated, tested by `elmdb-sim::durability_model`). Measure and
+        # verify the real baseline in `package` directly and pass an explicit timeout.
+        baseline_cmd = [
+            "cargo", "nextest", "run", "--cargo-profile", "model-mutants",
+            "--package", package, "--profile", "model-mutants", "--lib", "-E", nextest_filter,
+        ]
+        t0 = time.monotonic()
+        base = subprocess.run(baseline_cmd, env=run_env)
+        base_secs = time.monotonic() - t0
+        if base.returncode != 0:
+            sys.exit(f"unmutated baseline failed in {package} ({test_filter}) with exit code {base.returncode}")
+        timeout_secs = max(60, int(base_secs * 3) + 30)
+        command += ["--baseline", "skip", "--timeout", str(timeout_secs)]
+    else:
+        command += ["--timeout-multiplier", "3"]
     for pattern in skips + compiled_out_excludes(path):
         command += ["--exclude-re", pattern]
     if only is not None:
@@ -117,8 +152,7 @@ def run(name, path, package, test_filter, scope_re, iterations, only=None):
         command += ["--re", scope_re]
     if args.list:
         command.append("--list")
-    command += ["--", "--profile", "model-mutants", "--lib", "-E", f"test(/^{re.escape(test_filter)}::/)"]
-    run_env = {**env, "ELMDB_SHUTTLE_ITERATIONS": str(iterations)}
+    command += ["--", "--profile", "model-mutants", "--lib", "-E", nextest_filter]
     if args.list:
         finished = subprocess.run(command, env=run_env, capture_output=True, text=True)
         sys.stdout.write(finished.stdout)

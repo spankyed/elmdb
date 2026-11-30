@@ -112,11 +112,7 @@ impl<T> DbLifecycle<T> {
             #[cfg(not(any(loom, shuttle)))]
             let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
             #[cfg(any(loom, shuttle))]
-            let mut remaining_yields: usize = match timeout {
-                None => 0,
-                Some(d) if d.is_zero() => 0,
-                Some(_) => 2,
-            };
+            let mut budget = model::ModelTimeoutBudget::new(timeout);
             while !st.done {
                 #[cfg(not(any(loom, shuttle)))]
                 match deadline {
@@ -150,7 +146,7 @@ impl<T> DbLifecycle<T> {
                 #[cfg(any(loom, shuttle))]
                 match timeout {
                     Some(_) => {
-                        if remaining_yields == 0 {
+                        if !budget.take_yield() {
                             return if !propagate_sync_err {
                                 Ok(())
                             } else if read_only {
@@ -165,7 +161,6 @@ impl<T> DbLifecycle<T> {
                                 ))
                             };
                         }
-                        remaining_yields -= 1;
                         drop(st);
                         elmdb_storage::locks::model::thread::yield_now();
                         st = self.close_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -215,11 +210,7 @@ impl<T> DbLifecycle<T> {
             #[cfg(not(any(loom, shuttle)))]
             let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
             #[cfg(any(loom, shuttle))]
-            let mut remaining_yields: usize = match timeout {
-                None => 0,
-                Some(d) if d.is_zero() => 0,
-                Some(_) => 2,
-            };
+            let mut budget = model::ModelTimeoutBudget::new(timeout);
             loop {
                 if self.active_ops.load(Ordering::SeqCst) == 0 {
                     break true;
@@ -244,10 +235,9 @@ impl<T> DbLifecycle<T> {
                 #[cfg(any(loom, shuttle))]
                 match timeout {
                     Some(_) => {
-                        if remaining_yields == 0 {
+                        if !budget.take_yield() {
                             break false;
                         }
-                        remaining_yields -= 1;
                         drop(lock);
                         elmdb_storage::locks::model::thread::yield_now();
                         lock = self.drain_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

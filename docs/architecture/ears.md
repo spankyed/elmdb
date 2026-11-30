@@ -1,5 +1,9 @@
 # EARS
 
+> [!WARNING]
+> **Historical v1 reference — superseded by [`v2-design.md`](v2-design.md).**
+> Retained at this path to preserve historical cross-links from `docs/archive/` and `docs/roadmap/`. Consult [`v2-design.md`](v2-design.md) and `packages/ears/` for the current `@elmdb/ears` v2 API and watch contracts.
+
 EARS, the entity-attribute-relation system, is the fluent TypeScript API over an elmdb database: what a program holds
 (`createEarsEngine({ database })`), its query and write builders, which compile to plans and batches (`engine.md`),
 its watches, and its typed facades. It is the npm package `@elmdb/ears`, in `packages/ears`, beside the binding it

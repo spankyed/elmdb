@@ -545,4 +545,84 @@ mod tests {
             assert!(msg.contains("lock order violation"), "unexpected panic message: {msg:?}");
         });
     }
+
+    /// Model 1f: Verifies tracker bitmask accumulation, release cleanup, partial-release retention,
+    /// multi-scope release isolation, and `DbiPublishGate::new_in_scope` scope binding.
+    #[test]
+    fn tracker_acquire_release_and_scope_binding_exact() {
+        fn assert_violation(f: impl FnOnce()) {
+            let payload =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).expect_err("expected lock order violation");
+            let msg = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("");
+            assert!(msg.contains("lock order violation"), "unexpected panic message: {msg:?}");
+        }
+
+        explore(|| {
+            let scope_a = LockScopeId::fresh();
+            let scope_b = LockScopeId::fresh();
+            assert_ne!(scope_a, scope_b);
+
+            let l1_a = Arc::new(SchemaEpochLock::new_in_scope(scope_a, ()));
+            let l2_a = Arc::new(MapGate::new_in_scope(scope_a, ()));
+            let l4_a = Arc::new(DbiPublishGate::new_in_scope(scope_a));
+            let l1_b = Arc::new(SchemaEpochLock::new_in_scope(scope_b, ()));
+
+            let sibling = {
+                let l1_a = Arc::clone(&l1_a);
+                let l1_b = Arc::clone(&l1_b);
+                thread::spawn(move || {
+                    let _ga = l1_a.read();
+                    let _gb = l1_b.read();
+                })
+            };
+
+            // 1. Holding L1 + L2 must retain L2 (catches `|=` -> `&=`) and dropping L2 while still
+            // holding L1 must keep L1 tracked (catches `*mask == 0` -> `*mask != 0`).
+            {
+                let _g1 = l1_a.read();
+                {
+                    let _g2 = l2_a.read();
+                    assert_violation(|| {
+                        let _dup2 = l2_a.read();
+                    });
+                }
+                assert_violation(|| {
+                    let _dup1 = l1_a.read();
+                });
+            }
+
+            // 2. Dropping L1 must release its bit so re-acquiring L1 succeeds (catches noop release/drop
+            // and missing `!` on `*mask &= !bit`).
+            {
+                let _g1_again = l1_a.read();
+            }
+
+            // 3. Releasing scope_a while also holding scope_b must clear only scope_a (catches `==` -> `!=`).
+            {
+                let _gb = l1_b.read();
+                {
+                    let _ga = l1_a.read();
+                }
+                // scope_a was released; scope_b is still held.
+                let _ga_reacquired = l1_a.read();
+                assert_violation(|| {
+                    let _gb_dup = l1_b.read();
+                });
+            }
+
+            // 4. DbiPublishGate::new_in_scope(scope_a) must bind to scope_a, not LockScopeId(0).
+            {
+                let _g4 = l4_a.read_txn();
+                assert_violation(|| {
+                    let _inv2 = l2_a.read();
+                });
+            }
+
+            sibling.join().unwrap();
+        });
+    }
 }
