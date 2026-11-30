@@ -981,3 +981,37 @@ impl SimKvStore {
         Ok(SimStagedPin { txnid: inner.committed.txnid, _marker: PhantomData })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use elmdb_storage::{DbFlags, KvStore, KvWrite, StorageError};
+
+    use super::{SimKvConfig, SimKvStore};
+
+    #[test]
+    fn commit_fault_injections_decrement_and_recover_cleanly() {
+        let store = SimKvStore::new(SimKvConfig::default());
+
+        store.inject_commit_io_failures(1);
+        let mut w1 = store.begin_write(store.lock_map_read()).unwrap();
+        let db = w1.open_subdb("d", DbFlags::DEFAULT).unwrap();
+        w1.put(db, b"a", b"1").unwrap();
+        assert!(matches!(w1.commit_raw(), Err(StorageError::Io(_))));
+
+        // Second commit succeeds once the 1 injected Io fault is consumed.
+        let mut w2 = store.begin_write(store.lock_map_read()).unwrap();
+        let db = w2.open_subdb("d", DbFlags::DEFAULT).unwrap();
+        w2.put(db, b"a", b"1").unwrap();
+        assert!(w2.commit_raw().is_ok());
+
+        store.inject_commit_corruption_failures(1);
+        let mut w3 = store.begin_write(store.lock_map_read()).unwrap();
+        w3.put(db, b"b", b"2").unwrap();
+        assert!(matches!(w3.commit_raw(), Err(StorageError::Corrupted(_))));
+
+        // Subsequent commit succeeds once the 1 injected Corrupted fault is consumed.
+        let mut w4 = store.begin_write(store.lock_map_read()).unwrap();
+        w4.put(db, b"b", b"2").unwrap();
+        assert!(w4.commit_raw().is_ok());
+    }
+}
