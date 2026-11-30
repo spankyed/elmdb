@@ -4278,3 +4278,202 @@ fn phase2_round2_mutant_kill_coverage() {
         ErrorCode::ResourceLimit
     );
 }
+
+#[test]
+fn phase4_topk_watermark_recording_and_covering_paths() {
+    #[derive(Default)]
+    struct TopKRec {
+        ranges: Vec<(u16, Vec<u8>, Vec<u8>)>,
+        watermarks: Vec<(TypeId, FieldId, OrderDir, CanonicalValue, EntityKey)>,
+    }
+    impl QueryReadRecorder for TopKRec {
+        fn record_subdb_range(&mut self, slot: u16, low: &[u8], high: &[u8]) {
+            self.ranges.push((slot, low.to_vec(), high.to_vec()));
+        }
+        fn record_topk_watermark(
+            &mut self,
+            type_id: TypeId,
+            field_id: FieldId,
+            dir: OrderDir,
+            boundary_val: &CanonicalValue,
+            boundary_key: EntityKey,
+        ) {
+            self.watermarks.push((type_id, field_id, dir, boundary_val.clone(), boundary_key));
+        }
+    }
+
+    let mut fields = BTreeMap::new();
+    fields.insert("seq".into(), RawField { kind: RawFieldKind::Int64, optional: false, nullable: false });
+    fields.insert("tag".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+    let mut indexes = BTreeMap::new();
+    indexes
+        .insert("by_seq".into(), RawIndex { kind: RawIndexKind::Value { fields: vec!["seq".into()], unique: false } });
+    indexes
+        .insert("by_tag".into(), RawIndex { kind: RawIndexKind::Value { fields: vec!["tag".into()], unique: false } });
+    let mut types = BTreeMap::new();
+    types.insert("Item".into(), RawType { fields, indexes, ..Default::default() });
+    let raw = RawSchema { types, relations: BTreeMap::new() };
+
+    let store = SimKvStore::new(SimKvConfig::default());
+    let vfs = SimVfs::new(BootId([0x91; 16]));
+    let clock = SimClock::default();
+    let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+    let (engine, _) =
+        Engine::open_with_options(store, vfs, clock, "/sim-p4-topk", DurabilityMode::Unsafe, reg as _, false).unwrap();
+    engine.set_schema(&raw).unwrap();
+
+    // Seed 280 rows (> BATCH_SIZE=256!) so `eval_order_slice` Top-K loop pulls multiple chunks!
+    let ops: Vec<WireOp> = (1..=280i64)
+        .map(|k| WireOp::Create {
+            type_name: "Item".into(),
+            external_id: Some(format!("it-{k:04}")),
+            fields: vec![
+                ("seq".into(), CanonicalValue::Int(k)),
+                ("tag".into(), CanonicalValue::String(if k % 2 == 0 { "even".into() } else { "odd".into() })),
+            ],
+        })
+        .collect();
+    engine.execute_batch(&ops).unwrap();
+
+    let schema = engine.schema();
+    let td = schema.type_by_name("Item").unwrap();
+    let tid = td.id;
+    let f_seq = td.field_by_name("seq").unwrap().id;
+    let f_tag = td.field_by_name("tag").unwrap().id;
+    let mut seq_mask = FieldMask::empty();
+    seq_mask.insert(f_seq);
+    let mut tag_mask = FieldMask::empty();
+    tag_mask.insert(f_tag);
+    let qe = QueryEngine::new(32);
+
+    let (ro, _) = engine.begin_read_pinned().unwrap();
+
+    // 1. `eval_order_slice` multi-chunk full Top-K (`limit = 270 > BATCH_SIZE=256`):
+    //    MUST pull 2 chunks, emit 1 TopKWatermark at seq=270, and 0 subdb ranges!
+    let ids_270 = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+            order: OrderSpec::Field { field: f_seq, dir: OrderDir::Asc, locale: None },
+            after: None,
+            limit: Some(270),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let mut rec = TopKRec::default();
+    let out = qe.execute_in_txn(&engine, &ro, &schema, &ids_270, ExecBudgets::default(), &mut rec).unwrap();
+    assert_eq!(
+        out.explain.batches_pulled, 4,
+        "270 rows must pull 2 ValueIndex chunks (256+14) + 2 StreamOp::from_vec batches = 4"
+    );
+    assert_eq!(rec.watermarks.len(), 1);
+    assert_eq!(rec.watermarks[0].3, CanonicalValue::Int(270));
+    assert!(rec.ranges.is_empty());
+    let QueryResult::Ids(ids) = out.result else { panic!("expected Ids") };
+    assert_eq!(ids.len(), 270);
+
+    // 2. `eval_order_slice` partial (`limit = 400`), unbounded (`limit = None`), and huge (`limit = 20_000`):
+    //    ALL MUST omit TopKWatermark and record `[0x01, 0x05)`!
+    for lim in [Some(400u64), None, Some(20_000)] {
+        let p = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+                order: OrderSpec::Field { field: f_seq, dir: OrderDir::Desc, locale: None },
+                after: None,
+                limit: lim,
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let mut r = TopKRec::default();
+        qe.execute_in_txn(&engine, &ro, &schema, &p, ExecBudgets::default(), &mut r).unwrap();
+        assert!(r.watermarks.is_empty(), "limit={lim:?} must not emit TopKWatermark");
+        assert!(r.ranges.iter().any(|(_, lo, hi)| lo == &[0x01] && hi == &[0x05]));
+    }
+
+    // 3. `try_covering_rows` (`Rows { fields: Some(seq_mask) }`):
+    //    - full `limit = Some(5)` -> TopKWatermark at seq=276 (Desc), 0 ranges!
+    //    - partial `limit = Some(400)` -> 0 watermarks, `[0x01, 0x05)` range!
+    //    - `limit = Some(0)` -> 0 rows, 0 watermarks, `[0x01, 0x05)` range!
+    //    - unbounded `limit = None` & huge `limit = Some(20_000)` -> 0 watermarks, `[0x01, 0x05)` range!
+    let cov_full = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+            order: OrderSpec::Field { field: f_seq, dir: OrderDir::Desc, locale: None },
+            after: None,
+            limit: Some(5),
+        }),
+        terminal: TerminalSpec::Rows { fields: Some(seq_mask.clone()) },
+    });
+    let mut r_cf = TopKRec::default();
+    let out_cf = qe.execute_in_txn(&engine, &ro, &schema, &cov_full, ExecBudgets::default(), &mut r_cf).unwrap();
+    assert!(out_cf.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
+    assert_eq!(r_cf.watermarks.len(), 1);
+    assert_eq!(r_cf.watermarks[0].3, CanonicalValue::Int(276));
+    assert!(r_cf.ranges.is_empty());
+
+    for lim in [Some(400u64), Some(0), None, Some(20_000)] {
+        let p = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+                order: OrderSpec::Field { field: f_seq, dir: OrderDir::Asc, locale: None },
+                after: None,
+                limit: lim,
+            }),
+            terminal: TerminalSpec::Rows { fields: Some(seq_mask.clone()) },
+        });
+        let mut r = TopKRec::default();
+        qe.execute_in_txn(&engine, &ro, &schema, &p, ExecBudgets::default(), &mut r).unwrap();
+        assert!(r.watermarks.is_empty(), "covering limit={lim:?} must not emit TopKWatermark");
+        assert!(r.ranges.iter().any(|(_, lo, hi)| lo == &[0x01] && hi == &[0x05]));
+    }
+
+    // 4. Filtered covering rows (`Filter(Eq(tag, "even"))` WITH `OrderSlice(tag, Asc)` so
+    //    `conjuncts.is_empty() == false && order_field.is_some() == true`!) records tight range (NOT `[0x01, 0x05)`!)
+    let cov_filt = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+                expr: FilterExpr::Eq(f_tag, CanonicalValue::String("even".into())),
+            }),
+            order: OrderSpec::Field { field: f_tag, dir: OrderDir::Asc, locale: None },
+            after: None,
+            limit: Some(5),
+        }),
+        terminal: TerminalSpec::Rows { fields: Some(tag_mask) },
+    });
+    let mut r_filt = TopKRec::default();
+    let out_filt = qe.execute_in_txn(&engine, &ro, &schema, &cov_filt, ExecBudgets::default(), &mut r_filt).unwrap();
+    assert!(out_filt.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
+    assert!(r_filt.watermarks.is_empty());
+    assert!(
+        !r_filt.ranges.iter().any(|(_, lo, hi)| lo == &[0x01] && hi == &[0x05]),
+        "filtered covering rows must record tight equality prefix, not full [0x01, 0x05)"
+    );
+    drop(ro);
+
+    // 5. `TAG_LONG` spillover on `by_tag`: `eval_order_slice` on `tag` must NOT use ValueIndex TopK fast path!
+    engine
+        .execute_batch(&[WireOp::Create {
+            type_name: "Item".into(),
+            external_id: Some("it-long".into()),
+            fields: vec![
+                ("seq".into(), CanonicalValue::Int(999)),
+                ("tag".into(), CanonicalValue::String("a".repeat(480))),
+            ],
+        }])
+        .unwrap();
+    let (ro2, _) = engine.begin_read_pinned().unwrap();
+    let long_ord = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+            order: OrderSpec::Field { field: f_tag, dir: OrderDir::Asc, locale: None },
+            after: None,
+            limit: Some(5),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let mut r_long = TopKRec::default();
+    let out_long = qe.execute_in_txn(&engine, &ro2, &schema, &long_ord, ExecBudgets::default(), &mut r_long).unwrap();
+    assert!(r_long.watermarks.is_empty(), "TAG_LONG spillover must fall back to TopKHeap without ValueIndex TopK");
+    let QueryResult::Ids(long_ids) = out_long.result else { panic!("expected Ids") };
+    assert_eq!(long_ids[0], engine.get_row("it-long").unwrap().unwrap().key);
+}

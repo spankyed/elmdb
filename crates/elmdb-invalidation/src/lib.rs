@@ -17,7 +17,7 @@ use elmdb_storage::{Clock, KvStore, Vfs};
 use elmdb_wire::Result;
 
 pub use index::{COMMIT_RING_CAP, InvalidationIndex, InvalidationStats};
-pub use read_set::{CoalescedRange, EdgeAdjWatch, PointWatch, ReadSet, WatchId};
+pub use read_set::{CoalescedRange, EdgeAdjWatch, PointWatch, ReadSet, TopKWatermark, WatchId};
 pub use scheduler::{
     DEFAULT_ADAPTIVE_MULTIPLIER, DEFAULT_FAILURE_BACKOFF_BASE_MS, DEFAULT_FAILURE_BACKOFF_MAX_MS, DEFAULT_MIN_GAP_MS,
     DEFAULT_TURN_SLICE_MS, NextDue, TickResult, WatchMode, WatchPolicy, WatchScheduler, hash_result_128,

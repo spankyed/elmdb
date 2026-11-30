@@ -4,10 +4,12 @@
 //! - **Tier 2 (Sub-DB Byte Ranges):** `[low, high)` intervals per pooled `SubDbSlot`, sorted and coalesced
 //!   (merging overlapping or adjacent intervals) before registration into `InvalidationIndex`'s flat byte slab.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use elmdb_engine::{EntityKey, FieldMask, IndexId, RelKindId, TypeId};
-use elmdb_query::{EdgeDir, QueryReadRecorder};
+use elmdb_engine::{EntityKey, FieldId, FieldMask, IndexId, RelKindId, TypeId};
+use elmdb_query::{EdgeDir, OrderDir, QueryReadRecorder, compare_values_total};
+use elmdb_wire::CanonicalValue;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Opaque handle identifying an active live watch or tracked query subscription.
@@ -68,6 +70,32 @@ impl EdgeAdjWatch {
     }
 }
 
+/// Exact Top-K boundary watermark for unfiltered live
+/// `OrderSlice(Source(Type), OrderSpec::Field { locale: None }, after: None, limit: Some(K))`
+/// when execution returned a full `K`-row window whose worst (boundary) element is
+/// `(boundary_val, boundary_key)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopKWatermark {
+    pub type_id: TypeId,
+    pub field_id: FieldId,
+    pub dir: OrderDir,
+    pub boundary_val: CanonicalValue,
+    pub boundary_key: EntityKey,
+}
+
+impl TopKWatermark {
+    /// Returns `true` if a live row with `(val, key)` can affect this Top-K window
+    /// (i.e. sorts better than or equal to the current worst boundary element).
+    #[inline]
+    pub fn matches_candidate(&self, val: &CanonicalValue, key: EntityKey) -> bool {
+        let cmp = compare_values_total(val, &self.boundary_val).then_with(|| key.cmp(&self.boundary_key));
+        match self.dir {
+            OrderDir::Asc => cmp != Ordering::Greater,
+            OrderDir::Desc => cmp != Ordering::Less,
+        }
+    }
+}
+
 /// Coalesced half-open `[low, high)` byte interval on a pooled `SubDbSlot`.
 /// An empty `high` represents unbounded upper (`+inf`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +117,7 @@ pub struct ReadSet {
     pub point_entities: FxHashMap<EntityKey, PointWatch>,
     pub indexed_eqs: FxHashSet<(IndexId, u64)>,
     pub edge_adjs: Vec<EdgeAdjWatch>,
+    pub topk_watermarks: Vec<TopKWatermark>,
     raw_ranges: BTreeMap<u16, RawRangeList>,
 }
 
@@ -103,6 +132,7 @@ impl ReadSet {
             && self.point_entities.is_empty()
             && self.indexed_eqs.is_empty()
             && self.edge_adjs.is_empty()
+            && self.topk_watermarks.is_empty()
             && self.raw_ranges.is_empty()
     }
 
@@ -208,5 +238,39 @@ impl QueryReadRecorder for ReadSet {
             return;
         }
         self.raw_ranges.entry(slot).or_default().push((low.to_vec(), high.to_vec()));
+    }
+
+    fn record_topk_watermark(
+        &mut self,
+        type_id: TypeId,
+        field_id: FieldId,
+        dir: OrderDir,
+        boundary_val: &CanonicalValue,
+        boundary_key: EntityKey,
+    ) {
+        // Merge duplicate `(type_id, field_id, dir)` watermarks by keeping the more conservative
+        // (wider) boundary so a single watch never drops coverage if two subplans touch the same field.
+        if let Some(existing) =
+            self.topk_watermarks.iter_mut().find(|wm| wm.type_id == type_id && wm.field_id == field_id && wm.dir == dir)
+        {
+            let cmp = compare_values_total(boundary_val, &existing.boundary_val)
+                .then_with(|| boundary_key.cmp(&existing.boundary_key));
+            let wider = match dir {
+                OrderDir::Asc => cmp == Ordering::Greater,
+                OrderDir::Desc => cmp == Ordering::Less,
+            };
+            if wider {
+                existing.boundary_val = boundary_val.clone();
+                existing.boundary_key = boundary_key;
+            }
+            return;
+        }
+        self.topk_watermarks.push(TopKWatermark {
+            type_id,
+            field_id,
+            dir,
+            boundary_val: boundary_val.clone(),
+            boundary_key,
+        });
     }
 }

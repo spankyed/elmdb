@@ -2,19 +2,20 @@
 //! short-circuit, lock-free MVCC `CommitRing` catch-up (1,024-commit window with fail-safe overflow),
 //! and selective cross-process `commit_log` catch-up (4,096-commit window with fail-safe overflow).
 
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 
 use elmdb_engine::{
-    CommitDeltaSummary, CompiledSchema, CrossProcCommitSummary, EdgeDelta, Engine, EntityKey, IndexId, IndexKind,
-    PackedRow, RelKindId, TypeId,
+    CommitDeltaSummary, CompiledSchema, CrossProcCommitSummary, EdgeDelta, Engine, EntityKey, FieldId, IndexId,
+    IndexKind, PackedRow, RelKindId, TypeId,
 };
 use elmdb_projections::value::{self, ValueKeyClass};
-use elmdb_query::{EdgeDir, hash_canonical_value};
+use elmdb_query::{EdgeDir, OrderDir, compare_values_total, hash_canonical_value};
 use elmdb_storage::{Clock, KvStore, Vfs};
 use elmdb_wire::{CanonicalValue, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::read_set::{CoalescedRange, EdgeAdjWatch, PointWatch, ReadSet, WatchId};
+use crate::read_set::{CoalescedRange, EdgeAdjWatch, PointWatch, ReadSet, TopKWatermark, WatchId, cmp_upper};
 
 /// Capacity of the in-process `CommitRing` used to catch up lock-free MVCC readers after query completion.
 pub const COMMIT_RING_CAP: usize = 1024;
@@ -65,163 +66,405 @@ impl BitSet {
 }
 
 // ---------------------------------------------------------------------------
-// Tier 2: Flat Segmented-Arena Range Index per pooled SubDbSlot
+// Tier 2: Deduplicated Augmented Binary Interval Tree per pooled SubDbSlot
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
-struct IntervalEntry {
-    owner_idx: u32,
-    watch_id: WatchId,
-    low_off: u32,
-    low_len: u32,
-    high_off: u32,
-    high_len: u32,
-    alive: bool,
+#[derive(Debug)]
+struct UniqueInterval {
+    low: Vec<u8>,
+    /// Exclusive upper bound; empty means unbounded (`+inf`).
+    high: Vec<u8>,
+    owners: Vec<(u32, WatchId)>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy)]
+struct IntervalTreeNode {
+    unique_idx: usize,
+    left: u32,
+    right: u32,
+    /// Index into `SlotRangeArena::unique` with the maximum exclusive upper bound in this subtree.
+    max_high_idx: usize,
+}
+
+#[derive(Debug)]
 struct SlotRangeArena {
-    slab: Vec<u8>,
-    entries: Vec<IntervalEntry>,
-    dead_count: usize,
+    unique: Vec<UniqueInterval>,
+    by_bounds: FxHashMap<(Vec<u8>, Vec<u8>), usize>,
+    watch_intervals: FxHashMap<WatchId, Vec<usize>>,
+    live_owners: usize,
+    dead_unique: usize,
+    slab_bytes: usize,
+    tree_nodes: Vec<IntervalTreeNode>,
+    tree_root: u32,
+    tree_dirty: bool,
+    #[cfg(test)]
+    last_nodes_visited: usize,
+}
+
+impl Default for SlotRangeArena {
+    fn default() -> Self {
+        Self {
+            unique: Vec::new(),
+            by_bounds: FxHashMap::default(),
+            watch_intervals: FxHashMap::default(),
+            live_owners: 0,
+            dead_unique: 0,
+            slab_bytes: 0,
+            tree_nodes: Vec::new(),
+            tree_root: u32::MAX,
+            tree_dirty: false,
+            #[cfg(test)]
+            last_nodes_visited: 0,
+        }
+    }
+}
+
+fn build_interval_tree(unique: &[UniqueInterval], sorted: &[usize], nodes: &mut Vec<IntervalTreeNode>) -> (u32, usize) {
+    let mid = sorted.len() / 2;
+    let unique_idx = sorted[mid];
+    let my_idx = u32::try_from(nodes.len()).expect("interval tree exceeds u32::MAX unique intervals");
+    nodes.push(IntervalTreeNode { unique_idx, left: u32::MAX, right: u32::MAX, max_high_idx: unique_idx });
+    let mut max_high_idx = unique_idx;
+    if mid > 0 {
+        let (l, l_max) = build_interval_tree(unique, &sorted[..mid], nodes);
+        nodes[my_idx as usize].left = l;
+        if cmp_upper(&unique[l_max].high, &unique[max_high_idx].high) == Ordering::Greater {
+            max_high_idx = l_max;
+        }
+    }
+    if mid + 1 < sorted.len() {
+        let (r, r_max) = build_interval_tree(unique, &sorted[mid + 1..], nodes);
+        nodes[my_idx as usize].right = r;
+        if cmp_upper(&unique[r_max].high, &unique[max_high_idx].high) == Ordering::Greater {
+            max_high_idx = r_max;
+        }
+    }
+    nodes[my_idx as usize].max_high_idx = max_high_idx;
+    (my_idx, max_high_idx)
 }
 
 impl SlotRangeArena {
-    #[inline]
-    fn slice_range(&self, off: u32, len: u32) -> &[u8] {
-        let start = off as usize;
-        let end = start + (len as usize);
-        &self.slab[start..end]
-    }
-
     fn insert(&mut self, owner_idx: u32, watch_id: WatchId, low: &[u8], high: &[u8]) {
-        // Compact dead slab bytes first if appending would overflow 32-bit offsets.
-        let needed = self.slab.len().saturating_add(low.len()).saturating_add(high.len());
-        if needed > u32::MAX as usize && self.dead_count > 0 {
-            self.compact();
-        }
-        let low_off = u32::try_from(self.slab.len()).expect("tier-2 range slab exceeds 4 GiB");
-        let low_len = u32::try_from(low.len()).expect("range low key exceeds 4 GiB");
-        self.slab.extend_from_slice(low);
-        let high_off = u32::try_from(self.slab.len()).expect("tier-2 range slab exceeds 4 GiB");
-        let high_len = u32::try_from(high.len()).expect("range high key exceeds 4 GiB");
-        self.slab.extend_from_slice(high);
-        self.entries.push(IntervalEntry { owner_idx, watch_id, low_off, low_len, high_off, high_len, alive: true });
+        let key = (low.to_vec(), high.to_vec());
+        let unique_idx = if let Some(&idx) = self.by_bounds.get(&key) {
+            self.unique[idx].owners.push((owner_idx, watch_id));
+            idx
+        } else {
+            let idx = self.unique.len();
+            self.slab_bytes = self.slab_bytes.saturating_add(low.len()).saturating_add(high.len());
+            self.unique.push(UniqueInterval {
+                low: key.0.clone(),
+                high: key.1.clone(),
+                owners: vec![(owner_idx, watch_id)],
+            });
+            self.by_bounds.insert(key, idx);
+            self.tree_dirty = true;
+            idx
+        };
+        self.watch_intervals.entry(watch_id).or_default().push(unique_idx);
+        self.live_owners += 1;
     }
 
     fn remove_watch(&mut self, watch_id: WatchId) {
-        for e in &mut self.entries {
-            if e.alive && e.watch_id == watch_id {
-                e.alive = false;
-                self.dead_count += 1;
+        let Some(indices) = self.watch_intervals.remove(&watch_id) else {
+            return;
+        };
+        for idx in indices {
+            if let Some(u) = self.unique.get_mut(idx) {
+                let before = u.owners.len();
+                u.owners.retain(|&(_, wid)| wid != watch_id);
+                let removed = before - u.owners.len();
+                self.live_owners = self.live_owners.saturating_sub(removed);
+                if u.owners.is_empty() && self.by_bounds.remove(&(u.low.clone(), u.high.clone())).is_some() {
+                    self.dead_unique += 1;
+                    self.tree_dirty = true;
+                }
             }
         }
-        // Compact slab when >= 50% of entries are dead and at least 64 entries exist.
-        if self.dead_count >= 32 && self.dead_count * 2 >= self.entries.len() {
+        // Compact dead unique interval slots when >= 50% are dead and at least 64 slots exist.
+        if self.dead_unique >= 32 && self.dead_unique * 2 >= self.unique.len() {
             self.compact();
         }
     }
 
     fn compact(&mut self) {
-        let mut new_slab = Vec::with_capacity(self.slab.len() / 2);
-        let mut new_entries = Vec::with_capacity(self.entries.len().saturating_sub(self.dead_count));
-        for e in &self.entries {
-            if !e.alive {
+        let mut new_unique = Vec::with_capacity(self.unique.len().saturating_sub(self.dead_unique));
+        let mut new_by_bounds = FxHashMap::default();
+        let mut new_watch_intervals: FxHashMap<WatchId, Vec<usize>> = FxHashMap::default();
+        let mut new_slab_bytes = 0usize;
+        for u in self.unique.drain(..) {
+            if u.owners.is_empty() {
                 continue;
             }
-            let low = self.slice_range(e.low_off, e.low_len);
-            let high = self.slice_range(e.high_off, e.high_len);
-            let low_off = u32::try_from(new_slab.len()).expect("compacted slab exceeds 4 GiB");
-            new_slab.extend_from_slice(low);
-            let high_off = u32::try_from(new_slab.len()).expect("compacted slab exceeds 4 GiB");
-            new_slab.extend_from_slice(high);
-            new_entries.push(IntervalEntry {
-                owner_idx: e.owner_idx,
-                watch_id: e.watch_id,
-                low_off,
-                low_len: e.low_len,
-                high_off,
-                high_len: e.high_len,
-                alive: true,
-            });
+            let new_idx = new_unique.len();
+            new_slab_bytes = new_slab_bytes.saturating_add(u.low.len()).saturating_add(u.high.len());
+            new_by_bounds.insert((u.low.clone(), u.high.clone()), new_idx);
+            for &(_, wid) in &u.owners {
+                new_watch_intervals.entry(wid).or_default().push(new_idx);
+            }
+            new_unique.push(u);
         }
-        self.slab = new_slab;
-        self.entries = new_entries;
-        self.dead_count = 0;
+        self.unique = new_unique;
+        self.by_bounds = new_by_bounds;
+        self.watch_intervals = new_watch_intervals;
+        self.slab_bytes = new_slab_bytes;
+        self.dead_unique = 0;
+        self.tree_dirty = true;
     }
 
-    /// Exact point stab: marks every live owner whose `[low, high)` contains `key`,
-    /// short-circuiting immediately when `touched.get(owner_idx)` is already true!
-    fn stab_key(&self, key: &[u8], touched: &mut BitSet, out: &mut Vec<WatchId>) {
-        for e in &self.entries {
-            if !e.alive || touched.get(e.owner_idx) {
-                continue;
-            }
-            let low = self.slice_range(e.low_off, e.low_len);
-            if key < low {
-                continue;
-            }
-            if e.high_len > 0 {
-                let high = self.slice_range(e.high_off, e.high_len);
-                if key >= high {
-                    continue;
-                }
-            }
-            if touched.set(e.owner_idx) {
-                out.push(e.watch_id);
-            }
+    fn ensure_tree(&mut self) {
+        if !self.tree_dirty {
+            return;
         }
+        self.tree_dirty = false;
+        self.tree_nodes.clear();
+        self.tree_root = u32::MAX;
+        let mut active: Vec<usize> =
+            self.unique.iter().enumerate().filter_map(|(i, u)| (!u.owners.is_empty()).then_some(i)).collect();
+        if active.is_empty() {
+            return;
+        }
+        active.sort_unstable_by(|&a, &b| {
+            self.unique[a]
+                .low
+                .cmp(&self.unique[b].low)
+                .then_with(|| cmp_upper(&self.unique[a].high, &self.unique[b].high))
+        });
+        self.tree_nodes.reserve(active.len());
+        let (root, _) = build_interval_tree(&self.unique, &active, &mut self.tree_nodes);
+        self.tree_root = root;
     }
 
-    /// Coarse tag-range stab: marks every live owner whose `[low, high)` overlaps `[[tag], [tag + 1])`.
-    fn stab_tag(&self, tag: u8, touched: &mut BitSet, out: &mut Vec<WatchId>) {
-        let tag_lo = [tag];
-        let tag_hi_byte = tag.checked_add(1);
-        for e in &self.entries {
-            if !e.alive || touched.get(e.owner_idx) {
-                continue;
-            }
-            let low = self.slice_range(e.low_off, e.low_len);
-            if let Some(hi_b) = tag_hi_byte
-                && low >= [hi_b].as_slice()
+    /// Exact point stab in `O(log U + k_matched_intervals + m_matched_owners)` time:
+    /// marks every live owner whose `[low, high)` contains `key`.
+    fn stab_key(&mut self, key: &[u8], touched: &mut BitSet, out: &mut Vec<WatchId>) {
+        #[cfg(test)]
+        {
+            self.last_nodes_visited = 0;
+        }
+        self.ensure_tree();
+        if self.tree_root == u32::MAX {
+            return;
+        }
+        let mut stack = [0u32; 64];
+        let mut sp = 1usize;
+        stack[0] = self.tree_root;
+        while sp > 0 {
+            sp -= 1;
+            #[cfg(test)]
             {
+                self.last_nodes_visited += 1;
+            }
+            let node = self.tree_nodes[stack[sp] as usize];
+            let max_high = self.unique[node.max_high_idx].high.as_slice();
+            if !max_high.is_empty() && key >= max_high {
                 continue;
             }
-            if e.high_len > 0 {
-                let high = self.slice_range(e.high_off, e.high_len);
-                if high <= tag_lo.as_slice() {
-                    continue;
+            let u = &self.unique[node.unique_idx];
+            let key_ge_low = key >= u.low.as_slice();
+            if key_ge_low && (u.high.is_empty() || key < u.high.as_slice()) {
+                for &(owner_idx, watch_id) in &u.owners {
+                    if touched.set(owner_idx) {
+                        out.push(watch_id);
+                    }
                 }
             }
-            if touched.set(e.owner_idx) {
-                out.push(e.watch_id);
+            if node.right != u32::MAX && key_ge_low {
+                let r_max = self.unique[self.tree_nodes[node.right as usize].max_high_idx].high.as_slice();
+                if r_max.is_empty() || key < r_max {
+                    stack[sp] = node.right;
+                    sp += 1;
+                }
+            }
+            if node.left != u32::MAX {
+                let l_max = self.unique[self.tree_nodes[node.left as usize].max_high_idx].high.as_slice();
+                if l_max.is_empty() || key < l_max {
+                    stack[sp] = node.left;
+                    sp += 1;
+                }
+            }
+        }
+    }
+
+    /// Coarse tag-range stab in `O(log U + k_matched_intervals + m_matched_owners)` time:
+    /// marks every live owner whose `[low, high)` overlaps `[[tag], [tag + 1])`.
+    fn stab_tag(&mut self, tag: u8, touched: &mut BitSet, out: &mut Vec<WatchId>) {
+        #[cfg(test)]
+        {
+            self.last_nodes_visited = 0;
+        }
+        self.ensure_tree();
+        if self.tree_root == u32::MAX {
+            return;
+        }
+        let tag_lo = [tag];
+        let tag_hi = tag.checked_add(1).map(|b| [b]);
+        let mut stack = [0u32; 64];
+        let mut sp = 1usize;
+        stack[0] = self.tree_root;
+        while sp > 0 {
+            sp -= 1;
+            #[cfg(test)]
+            {
+                self.last_nodes_visited += 1;
+            }
+            let node = self.tree_nodes[stack[sp] as usize];
+            let max_high = self.unique[node.max_high_idx].high.as_slice();
+            if !max_high.is_empty() && max_high <= tag_lo.as_slice() {
+                continue;
+            }
+            let u = &self.unique[node.unique_idx];
+            let low_before_hi = tag_hi.is_none_or(|hi| u.low.as_slice() < hi.as_slice());
+            if low_before_hi && (u.high.is_empty() || u.high.as_slice() > tag_lo.as_slice()) {
+                for &(owner_idx, watch_id) in &u.owners {
+                    if touched.set(owner_idx) {
+                        out.push(watch_id);
+                    }
+                }
+            }
+            if node.right != u32::MAX && low_before_hi {
+                let r_max = self.unique[self.tree_nodes[node.right as usize].max_high_idx].high.as_slice();
+                if r_max.is_empty() || r_max > tag_lo.as_slice() {
+                    stack[sp] = node.right;
+                    sp += 1;
+                }
+            }
+            if node.left != u32::MAX {
+                let l_max = self.unique[self.tree_nodes[node.left as usize].max_high_idx].high.as_slice();
+                if l_max.is_empty() || l_max > tag_lo.as_slice() {
+                    stack[sp] = node.left;
+                    sp += 1;
+                }
             }
         }
     }
 
     /// Marks ALL live owners watching any range in this sub-DB slot (used for cross-process & multi-tag projections).
     fn stab_all(&self, touched: &mut BitSet, out: &mut Vec<WatchId>) {
-        for e in &self.entries {
-            if e.alive && touched.set(e.owner_idx) {
-                out.push(e.watch_id);
+        for u in &self.unique {
+            for &(owner_idx, watch_id) in &u.owners {
+                if touched.set(owner_idx) {
+                    out.push(watch_id);
+                }
             }
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.entries.len() == self.dead_count
+        self.live_owners == 0
     }
 
     fn live_count(&self) -> usize {
-        self.entries.len().saturating_sub(self.dead_count)
+        self.live_owners
     }
 
     fn dead_count(&self) -> usize {
-        self.dead_count
+        self.dead_unique
     }
 
     fn slab_bytes(&self) -> usize {
-        self.slab.len()
+        self.slab_bytes
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tier 1b: Sorted Top-K Boundary Watermark Index per (TypeId, FieldId)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct TopKWatchSlot {
+    watch_id: WatchId,
+    owner_idx: u32,
+    boundary_val: CanonicalValue,
+    boundary_key: EntityKey,
+}
+
+#[derive(Debug, Default)]
+struct TopKWatchIndex {
+    /// Asc watches sorted ascending by `(boundary_val, boundary_key)`.
+    /// A candidate `(v, ek)` matches suffix `asc[idx..]` where `(boundary_val, boundary_key) >= (v, ek)`.
+    asc: Vec<TopKWatchSlot>,
+    /// Desc watches sorted ascending by `(boundary_val, boundary_key)`.
+    /// A candidate `(v, ek)` matches prefix `desc[..idx]` where `(boundary_val, boundary_key) <= (v, ek)`.
+    desc: Vec<TopKWatchSlot>,
+    asc_dirty: bool,
+    desc_dirty: bool,
+}
+
+impl TopKWatchIndex {
+    fn insert(&mut self, dir: OrderDir, slot: TopKWatchSlot) {
+        match dir {
+            OrderDir::Asc => {
+                self.asc.push(slot);
+                self.asc_dirty = true;
+            }
+            OrderDir::Desc => {
+                self.desc.push(slot);
+                self.desc_dirty = true;
+            }
+        }
+    }
+
+    fn remove_watch(&mut self, watch_id: WatchId) {
+        self.asc.retain(|s| s.watch_id != watch_id);
+        self.desc.retain(|s| s.watch_id != watch_id);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.asc.is_empty() && self.desc.is_empty()
+    }
+
+    fn ensure_sorted(&mut self) {
+        if self.asc_dirty {
+            self.asc.sort_unstable_by(|a, b| {
+                compare_values_total(&a.boundary_val, &b.boundary_val).then_with(|| a.boundary_key.cmp(&b.boundary_key))
+            });
+            self.asc_dirty = false;
+        }
+        if self.desc_dirty {
+            self.desc.sort_unstable_by(|a, b| {
+                compare_values_total(&a.boundary_val, &b.boundary_val).then_with(|| a.boundary_key.cmp(&b.boundary_key))
+            });
+            self.desc_dirty = false;
+        }
+    }
+
+    /// Binary-searches `asc` and `desc` watermarks in `O(log W + k_matched)` time!
+    fn stab_candidate(&mut self, val: &CanonicalValue, key: EntityKey, touched: &mut BitSet, out: &mut Vec<WatchId>) {
+        self.ensure_sorted();
+        if !self.asc.is_empty() {
+            let idx = self.asc.partition_point(|w| {
+                compare_values_total(&w.boundary_val, val).then_with(|| w.boundary_key.cmp(&key)) == Ordering::Less
+            });
+            for w in &self.asc[idx..] {
+                if touched.set(w.owner_idx) {
+                    out.push(w.watch_id);
+                }
+            }
+        }
+        if !self.desc.is_empty() {
+            let idx = self.desc.partition_point(|w| {
+                compare_values_total(&w.boundary_val, val).then_with(|| w.boundary_key.cmp(&key)) != Ordering::Greater
+            });
+            for w in &self.desc[..idx] {
+                if touched.set(w.owner_idx) {
+                    out.push(w.watch_id);
+                }
+            }
+        }
+    }
+
+    fn stab_all(&self, touched: &mut BitSet, out: &mut Vec<WatchId>) {
+        for w in &self.asc {
+            if touched.set(w.owner_idx) {
+                out.push(w.watch_id);
+            }
+        }
+        for w in &self.desc {
+            if touched.set(w.owner_idx) {
+                out.push(w.watch_id);
+            }
+        }
     }
 }
 
@@ -237,6 +480,7 @@ struct WatchEntry {
     point_entities: Vec<(EntityKey, PointWatch)>,
     indexed_eqs: Vec<(IndexId, u64)>,
     edge_adjs: Vec<EdgeAdjWatch>,
+    topk_watermarks: Vec<TopKWatermark>,
     ranges: Vec<CoalescedRange>,
 }
 
@@ -292,7 +536,10 @@ pub struct InvalidationIndex {
     by_rel_kind_adj: FxHashMap<RelKindId, FxHashSet<WatchId>>,
     wildcard_rel_adj: FxHashSet<WatchId>,
 
-    // Tier 2 flat segmented-arena range slabs per `SubDbSlot`.
+    // Tier 1b sorted Top-K boundary watermarks per `(TypeId, FieldId)` for O(log W + k_matched) fanout.
+    by_topk: FxHashMap<TypeId, FxHashMap<FieldId, TopKWatchIndex>>,
+
+    // Tier 2 deduplicated interval trees per `SubDbSlot`.
     slot_arenas: FxHashMap<u16, SlotRangeArena>,
 
     // Lock-free MVCC CommitRing (last `COMMIT_RING_CAP` entries) over three orthogonal logical clocks.
@@ -416,6 +663,19 @@ impl InvalidationIndex {
                 }
             }
         }
+        for wm in &entry.topk_watermarks {
+            if let Some(field_map) = self.by_topk.get_mut(&wm.type_id) {
+                if let Some(tk) = field_map.get_mut(&wm.field_id) {
+                    tk.remove_watch(watch_id);
+                    if tk.is_empty() {
+                        field_map.remove(&wm.field_id);
+                    }
+                }
+                if field_map.is_empty() {
+                    self.by_topk.remove(&wm.type_id);
+                }
+            }
+        }
         let mut touched_slots = FxHashSet::default();
         for r in &entry.ranges {
             touched_slots.insert(r.slot);
@@ -485,6 +745,7 @@ impl InvalidationIndex {
             read_set.point_entities.iter().map(|(&k, pw)| (k, pw.clone())).collect();
         let indexed_eqs: Vec<(IndexId, u64)> = read_set.indexed_eqs.iter().copied().collect();
         let edge_adjs = read_set.coalesce_edge_adjs();
+        let topk_watermarks = read_set.topk_watermarks.clone();
         let ranges = read_set.coalesce_ranges();
 
         if read_set.all_entities {
@@ -510,6 +771,17 @@ impl InvalidationIndex {
                 }
             }
         }
+        for wm in &topk_watermarks {
+            self.by_topk.entry(wm.type_id).or_default().entry(wm.field_id).or_default().insert(
+                wm.dir,
+                TopKWatchSlot {
+                    watch_id,
+                    owner_idx,
+                    boundary_val: wm.boundary_val.clone(),
+                    boundary_key: wm.boundary_key,
+                },
+            );
+        }
         for r in &ranges {
             self.slot_arenas.entry(r.slot).or_default().insert(owner_idx, watch_id, &r.low, &r.high);
         }
@@ -521,6 +793,7 @@ impl InvalidationIndex {
             point_entities,
             indexed_eqs,
             edge_adjs,
+            topk_watermarks,
             ranges,
         };
 
@@ -743,6 +1016,25 @@ impl InvalidationIndex {
             }
         }
 
+        // 4b. `TopKWatermark(type_id, field_id, dir, boundary)` watchers — O(log W + k_matched)!
+        if !self.by_topk.is_empty() {
+            for delta in &summary.entity_deltas {
+                let Some(field_map) = self.by_topk.get_mut(&delta.type_id) else {
+                    continue;
+                };
+                for (&field_id, tk_idx) in field_map.iter_mut() {
+                    if !delta.liveness_changed && !delta.changed_fields.contains(field_id) {
+                        continue;
+                    }
+                    for row_opt in [live_row(delta.before.as_ref()), live_row(delta.after.as_ref())] {
+                        let Some(row) = row_opt else { continue };
+                        let v = row.fields.get(&field_id).unwrap_or(&CanonicalValue::Null);
+                        tk_idx.stab_candidate(v, delta.key, &mut self.scratch_touched, &mut out);
+                    }
+                }
+            }
+        }
+
         // 5. `IndexedEq(index_id, hash)` + Tier 2 `SubDbRange(slot, [low, high))` per affected index!
         for def in &schema.indexes {
             match &def.kind {
@@ -773,7 +1065,7 @@ impl InvalidationIndex {
                                     }
                                 }
                             }
-                            if let Some(arena) = self.slot_arenas.get(&def.slot) {
+                            if let Some(arena) = self.slot_arenas.get_mut(&def.slot) {
                                 let key_bytes = value_index_stab_key(row, fields, delta.key);
                                 arena.stab_key(&key_bytes, &mut self.scratch_touched, &mut out);
                             }
@@ -784,7 +1076,7 @@ impl InvalidationIndex {
                     if !summary.touched_types.contains(def.type_id) {
                         continue;
                     }
-                    let Some(arena) = self.slot_arenas.get(&def.slot) else { continue };
+                    let Some(arena) = self.slot_arenas.get_mut(&def.slot) else { continue };
                     for delta in &summary.entity_deltas {
                         if delta.type_id != def.type_id {
                             continue;
@@ -882,7 +1174,7 @@ impl InvalidationIndex {
         self.push_ring(seq, effective_maint, 1, CommitRingPayload::SubDbWrite { slot, key: key.to_vec() });
 
         let mut out = Vec::new();
-        if let Some(arena) = self.slot_arenas.get(&slot) {
+        if let Some(arena) = self.slot_arenas.get_mut(&slot) {
             self.scratch_touched.reset(self.next_owner_idx as usize);
             arena.stab_key(key, &mut self.scratch_touched, &mut out);
         }
@@ -1007,7 +1299,7 @@ impl InvalidationIndex {
             }
         }
 
-        // 2. Type-level invalidations: TypeScan, IndexedEq on type's indexes, and Tier 2 SubDbRange on type's indexes.
+        // 2. Type-level invalidations: TypeScan, TopKWatermark, IndexedEq on type's indexes, and Tier 2 SubDbRange on type's indexes.
         for &tid in &cp.touched_types {
             if let Some(set) = self.by_type.get(&tid) {
                 for &wid in set {
@@ -1016,6 +1308,11 @@ impl InvalidationIndex {
                     {
                         out.push(wid);
                     }
+                }
+            }
+            if let Some(field_map) = self.by_topk.get(&tid) {
+                for tk in field_map.values() {
+                    tk.stab_all(&mut self.scratch_touched, &mut out);
                 }
             }
             for def in &schema.indexes {
@@ -1105,6 +1402,7 @@ impl InvalidationIndex {
         self.by_edge_adj.clear();
         self.by_rel_kind_adj.clear();
         self.wildcard_rel_adj.clear();
+        self.by_topk.clear();
         self.slot_arenas.clear();
         self.free_owner_idxs.clear();
         self.next_owner_idx = 0;
@@ -1206,6 +1504,26 @@ fn entry_matches_local_commit(entry: &WatchEntry, schema: &CompiledSchema, summa
             return true;
         }
     }
+    for wm in &entry.topk_watermarks {
+        if !summary.touched_types.contains(wm.type_id) {
+            continue;
+        }
+        for delta in &summary.entity_deltas {
+            if delta.type_id != wm.type_id {
+                continue;
+            }
+            if !delta.liveness_changed && !delta.changed_fields.contains(wm.field_id) {
+                continue;
+            }
+            for row_opt in [live_row(delta.before.as_ref()), live_row(delta.after.as_ref())] {
+                let Some(row) = row_opt else { continue };
+                let v = row.fields.get(&wm.field_id).unwrap_or(&CanonicalValue::Null);
+                if wm.matches_candidate(v, delta.key) {
+                    return true;
+                }
+            }
+        }
+    }
     for def in &schema.indexes {
         match &def.kind {
             IndexKind::Value { fields, .. } => {
@@ -1296,6 +1614,9 @@ fn entry_matches_cross_proc(entry: &WatchEntry, schema: &CompiledSchema, cp: &Cr
         return true;
     }
     if entry.type_scans.iter().any(|tid| cp.touched_types.contains(tid)) {
+        return true;
+    }
+    if entry.topk_watermarks.iter().any(|wm| cp.touched_types.contains(&wm.type_id)) {
         return true;
     }
     match &cp.touched_entities {
@@ -1537,5 +1858,601 @@ mod ring_budget_tests {
         assert_eq!(idx.stats().ring_len, 0);
         assert_eq!(idx.ring_deltas, 0);
         assert_eq!(idx.ring_dropped_seq_up_to, 5);
+    }
+
+    #[test]
+    fn interval_tree_dedup_stab_key_stab_tag_and_compaction_match_brute_force() {
+        let mut arena = SlotRangeArena::default();
+        // Insert 40 identical spillover intervals `[0x04, 0x05)` + 80 distinct bounded & unbounded intervals.
+        for i in 0..40u32 {
+            arena.insert(i, WatchId(i as u64 + 1), &[0x04], &[0x05]);
+        }
+        assert_eq!(arena.by_bounds.len(), 1, "identical intervals must deduplicate to 1 unique node");
+        assert_eq!(arena.live_count(), 40);
+
+        let mut expected_intervals: Vec<(u32, WatchId, Vec<u8>, Vec<u8>)> =
+            (0..40u32).map(|i| (i, WatchId(i as u64 + 1), vec![0x04], vec![0x05])).collect();
+
+        for i in 0..80u32 {
+            let oid = 40 + i;
+            let wid = WatchId(oid as u64 + 1);
+            let low = vec![0x01, (i * 3) as u8];
+            let high = if i % 11 == 0 { Vec::new() } else { vec![0x01, ((i * 3).saturating_add(7)).min(255) as u8] };
+            arena.insert(oid, wid, &low, &high);
+            expected_intervals.push((oid, wid, low, high));
+        }
+
+        // Remove 65 distinct watches to trigger compaction (>= 32 dead & >= 50%).
+        for i in 0..65u32 {
+            let wid = WatchId((40 + i) as u64 + 1);
+            arena.remove_watch(wid);
+            expected_intervals.retain(|(_, w, _, _)| *w != wid);
+        }
+        assert!(arena.dead_count() < 32, "compaction should have reclaimed dead unique interval slots");
+        assert_eq!(arena.live_count(), expected_intervals.len());
+
+        // Verify stab_key against brute force across every byte value & boundary!
+        let mut touched = BitSet::default();
+        for probe in [
+            vec![0x00u8],
+            vec![0x01, 0x00],
+            vec![0x01, 195],
+            vec![0x01, 200],
+            vec![0x01, 230],
+            vec![0x01, 255],
+            vec![0x02],
+            vec![0x04],
+            vec![0x04, 0x99],
+            vec![0x05],
+            vec![0xFF],
+        ] {
+            touched.reset(200);
+            let mut got = Vec::new();
+            arena.stab_key(&probe, &mut touched, &mut got);
+            got.sort_unstable();
+
+            let mut want: Vec<WatchId> = expected_intervals
+                .iter()
+                .filter(|(_, _, lo, hi)| {
+                    probe.as_slice() >= lo.as_slice() && (hi.is_empty() || probe.as_slice() < hi.as_slice())
+                })
+                .map(|(_, w, _, _)| *w)
+                .collect();
+            want.sort_unstable();
+            want.dedup();
+            assert_eq!(got, want, "stab_key mismatch for probe {probe:?}");
+        }
+
+        // Verify stab_tag across tags 0x00, 0x01, 0x02, 0x04, 0x05, 0xFF!
+        for tag in [0x00u8, 0x01, 0x02, 0x04, 0x05, 0xFF] {
+            touched.reset(200);
+            let mut got = Vec::new();
+            arena.stab_tag(tag, &mut touched, &mut got);
+            got.sort_unstable();
+
+            let mut want: Vec<WatchId> = expected_intervals
+                .iter()
+                .filter(|(_, _, lo, hi)| {
+                    range_overlaps_tag(&CoalescedRange { slot: 0, low: lo.clone(), high: hi.clone() }, tag)
+                })
+                .map(|(_, w, _, _)| *w)
+                .collect();
+            want.sort_unstable();
+            want.dedup();
+            assert_eq!(got, want, "stab_tag mismatch for tag 0x{tag:02x}");
+        }
+    }
+
+    #[test]
+    fn topk_watermark_binary_search_handles_asc_desc_ties_null_ring_and_cross_proc() {
+        use std::collections::BTreeMap;
+
+        use elmdb_engine::{RawField, RawFieldKind, RawType, RowHeader};
+
+        let mut fields = BTreeMap::new();
+        fields.insert("seq".into(), RawField { kind: RawFieldKind::Any, optional: true, nullable: true });
+        fields.insert("note".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+        let mut types = BTreeMap::new();
+        types.insert("Item".into(), RawType { fields, ..Default::default() });
+        let raw = RawSchema { types, relations: BTreeMap::new() };
+        let mut pool = SubDbPool::default();
+        let (schema, _) = CompiledSchema::compile(&raw, None, &mut pool).unwrap();
+        let td = schema.type_by_name("Item").unwrap();
+        let tid = td.id;
+        let f_seq = td.field_by_name("seq").unwrap().id;
+        let f_note = td.field_by_name("note").unwrap().id;
+
+        let mut idx = InvalidationIndex::new(0, schema.epoch);
+
+        // Register 3 Asc watermarks OUT OF ORDER (30, 10, 20) and 2 Desc watermarks OUT OF ORDER (80, 50)
+        // so `TopKWatchIndex::ensure_sorted` is genuinely required for binary search!
+        let register_wm = |idx: &mut InvalidationIndex, wid: u64, dir: OrderDir, val: CanonicalValue, key: u64| {
+            let mut rs = ReadSet::new();
+            rs.record_topk_watermark(tid, f_seq, dir, &val, EntityKey(key));
+            // Also verify duplicate watermark merge keeps the wider boundary!
+            let tighter = match dir {
+                OrderDir::Asc => CanonicalValue::Int(0),
+                OrderDir::Desc => CanonicalValue::Int(999),
+            };
+            rs.record_topk_watermark(tid, f_seq, dir, &tighter, EntityKey(1));
+            assert!(!idx.register_after_read(WatchId(wid), 0, schema.epoch, &rs, &schema).0);
+        };
+        register_wm(&mut idx, 3, OrderDir::Asc, CanonicalValue::Int(30), 30);
+        register_wm(&mut idx, 1, OrderDir::Asc, CanonicalValue::Int(10), 10);
+        register_wm(&mut idx, 2, OrderDir::Asc, CanonicalValue::Int(20), 20);
+        register_wm(&mut idx, 5, OrderDir::Desc, CanonicalValue::Int(80), 80);
+        register_wm(&mut idx, 4, OrderDir::Desc, CanonicalValue::Int(50), 50);
+
+        let make_row = |key: u64, seq_val: Option<CanonicalValue>| -> PackedRow {
+            let mut fm = BTreeMap::new();
+            if let Some(v) = seq_val {
+                fm.insert(f_seq, v);
+            }
+            PackedRow {
+                header: RowHeader {
+                    type_id: tid,
+                    flags: 0,
+                    field_count: fm.len() as u16,
+                    created_at_ms: 0,
+                    updated_at_ms: 0,
+                    updated_seq: 0,
+                    trashed_at_ms: 0,
+                    ext_id: format!("e-{key}"),
+                },
+                fields: fm,
+                extra: BTreeMap::new(),
+            }
+        };
+
+        let make_commit = |seq: u64,
+                           key: u64,
+                           before: Option<PackedRow>,
+                           after: Option<PackedRow>,
+                           changed: &FieldMask,
+                           liveness: bool| {
+            let mut touched_types = TypeMask::default();
+            touched_types.insert(tid);
+            CommitDeltaSummary {
+                seq,
+                maint_seq: 0,
+                schema_epoch: schema.epoch,
+                touched_types,
+                touched_rel_kinds: Vec::new(),
+                entity_deltas: vec![EntityDelta {
+                    key: EntityKey(key),
+                    type_id: tid,
+                    before,
+                    after,
+                    changed_fields: changed.clone(),
+                    liveness_changed: liveness,
+                }],
+                edge_deltas: Vec::new(),
+            }
+        };
+
+        let mut seq_mask = FieldMask::empty();
+        seq_mask.insert(f_seq);
+        let mut note_mask = FieldMask::empty();
+        note_mask.insert(f_note);
+
+        // 1. Insert strictly between Asc(30) and Desc(50): value 40@ek99 -> ZERO watches dirtied!
+        let c1 = make_commit(1, 99, None, Some(make_row(99, Some(CanonicalValue::Int(40)))), &seq_mask, true);
+        assert!(idx.notify_commit(&schema, &c1).is_empty());
+
+        // 2. Non-order-field edit (`note`) on value 5@ek5 (inside Asc top-K!) -> ZERO TopK watermarks dirtied!
+        let c2 = make_commit(
+            2,
+            5,
+            Some(make_row(5, Some(CanonicalValue::Int(5)))),
+            Some(make_row(5, Some(CanonicalValue::Int(5)))),
+            &note_mask,
+            false,
+        );
+        assert!(idx.notify_commit(&schema, &c2).is_empty());
+
+        // 3. Insert value 20.0 (Float tie with Int(20)) at ek=21 (> boundary_key=20):
+        //    Asc(20@20) is strictly BETTER than (20.0, 21) -> NOT dirtied; Asc(30@30) IS dirtied!
+        let c3 = make_commit(3, 21, None, Some(make_row(21, Some(CanonicalValue::Float(20.0)))), &seq_mask, true);
+        let mut d3 = idx.notify_commit(&schema, &c3);
+        d3.sort_unstable();
+        assert_eq!(d3, vec![WatchId(3)]);
+
+        // 4. Insert value 20.0 at ek=19 (< boundary_key=20): dirties Asc(20@20) AND Asc(30@30)!
+        let c4 = make_commit(4, 19, None, Some(make_row(19, Some(CanonicalValue::Float(20.0)))), &seq_mask, true);
+        let mut d4 = idx.notify_commit(&schema, &c4);
+        d4.sort_unstable();
+        assert_eq!(d4, vec![WatchId(2), WatchId(3)]);
+
+        // 5. Insert Null (smallest in total order): dirties ALL Asc watches (1, 2, 3), ZERO Desc watches!
+        let c5 = make_commit(5, 100, None, Some(make_row(100, None)), &seq_mask, true);
+        let mut d5 = idx.notify_commit(&schema, &c5);
+        d5.sort_unstable();
+        assert_eq!(d5, vec![WatchId(1), WatchId(2), WatchId(3)]);
+
+        // 6. Insert value 50@ek50 (exact Desc boundary tie): dirties Desc(50@50), NOT Desc(80@80)!
+        let c6 = make_commit(6, 50, None, Some(make_row(50, Some(CanonicalValue::Int(50)))), &seq_mask, true);
+        let mut d6 = idx.notify_commit(&schema, &c6);
+        d6.sort_unstable();
+        assert_eq!(d6, vec![WatchId(4)]);
+
+        // 7. Insert value 50@ek49 (smaller key than Desc boundary 50@50 -> worse in Desc!): ZERO watches dirtied!
+        let c7 = make_commit(7, 49, None, Some(make_row(49, Some(CanonicalValue::Int(50)))), &seq_mask, true);
+        assert!(idx.notify_commit(&schema, &c7).is_empty());
+
+        // 8. Delete an entity that WAS inside Desc(80@80) (`before = 90@ek90`, `after = None`): dirties BOTH Desc watches (4, 5)!
+        let c8 = make_commit(8, 90, Some(make_row(90, Some(CanonicalValue::Int(90)))), None, &seq_mask, true);
+        let mut d8 = idx.notify_commit(&schema, &c8);
+        d8.sort_unstable();
+        assert_eq!(d8, vec![WatchId(4), WatchId(5)]);
+
+        // 9. CommitRing catch-up: a reader pinned at seq 5 registering Asc(15@15) stays CLEAN across commits 6..=8,
+        //    while a reader pinned at seq 4 registering Asc(15@15) is STALE due to Null insert at seq 5!
+        let mut rs_ring = ReadSet::new();
+        rs_ring.record_topk_watermark(tid, f_seq, OrderDir::Asc, &CanonicalValue::Int(15), EntityKey(15));
+        assert!(!idx.register_after_read(WatchId(10), 5, schema.epoch, &rs_ring, &schema).0);
+        assert!(idx.register_after_read(WatchId(11), 4, schema.epoch, &rs_ring, &schema).0);
+
+        // 10. Cross-process commit touching `tid` fail-safely dirties ALL TopK watches on `tid`!
+        let cp = CrossProcCommitSummary {
+            seq: 9,
+            schema_epoch: schema.epoch,
+            touched_types: vec![tid],
+            touched_rel_kinds: vec![],
+            touched_entities: Some(vec![EntityKey(999)]),
+        };
+        let mut d_cp = idx.apply_cross_proc_summary(&schema, &cp);
+        d_cp.sort_unstable();
+        assert_eq!(d_cp, vec![WatchId(1), WatchId(2), WatchId(3), WatchId(4), WatchId(5), WatchId(10), WatchId(11)]);
+
+        // Unregistering cleans up `by_topk` completely.
+        for wid in [1, 2, 3, 4, 5, 10, 11] {
+            assert!(idx.unregister_watch(WatchId(wid)));
+        }
+        assert!(idx.by_topk.is_empty());
+
+        // Verify ReadSet::is_empty, wider duplicate watermark merge (value & boundary_key ties),
+        // clear_all_watches clearing `by_topk`, and CommitRing non-order-field / wrong-type replay!
+        let mut rs_only = ReadSet::new();
+        assert!(rs_only.is_empty());
+        rs_only.record_topk_watermark(tid, f_seq, OrderDir::Asc, &CanonicalValue::Int(10), EntityKey(10));
+        assert!(!rs_only.is_empty(), "ReadSet with only a TopKWatermark must not be empty");
+        // Wider by boundary_key tie (`10@20 > 10@10`) must replace boundary_key!
+        rs_only.record_topk_watermark(tid, f_seq, OrderDir::Asc, &CanonicalValue::Int(10), EntityKey(20));
+        assert_eq!(rs_only.topk_watermarks[0].boundary_key, EntityKey(20));
+        // Wider by value (`30@5 > 10@20`) must replace both!
+        rs_only.record_topk_watermark(tid, f_seq, OrderDir::Asc, &CanonicalValue::Int(30), EntityKey(5));
+        assert_eq!(rs_only.topk_watermarks[0].boundary_val, CanonicalValue::Int(30));
+        assert_eq!(rs_only.topk_watermarks[0].boundary_key, EntityKey(5));
+
+        let mut rs_desc = ReadSet::new();
+        rs_desc.record_topk_watermark(tid, f_seq, OrderDir::Desc, &CanonicalValue::Int(50), EntityKey(50));
+        // Wider for Desc means SMALLER `(val, key)` (`50@40 < 50@50`)!
+        rs_desc.record_topk_watermark(tid, f_seq, OrderDir::Desc, &CanonicalValue::Int(50), EntityKey(40));
+        assert_eq!(rs_desc.topk_watermarks[0].boundary_key, EntityKey(40));
+        rs_desc.record_topk_watermark(tid, f_seq, OrderDir::Desc, &CanonicalValue::Int(20), EntityKey(99));
+        assert_eq!(rs_desc.topk_watermarks[0].boundary_val, CanonicalValue::Int(20));
+        assert_eq!(rs_desc.topk_watermarks[0].boundary_key, EntityKey(99));
+
+        // CommitRing replay with non-order-field edit (liveness_changed=false) and wrong type_id stays clean,
+        // while an in-place order-field update (`liveness_changed=false`, `changed_fields` contains `f_seq`)
+        // MUST mark both Asc and Desc watermarks stale!
+        let c10 = make_commit(
+            10,
+            1,
+            Some(make_row(1, Some(CanonicalValue::Int(1)))),
+            Some(make_row(1, Some(CanonicalValue::Int(1)))),
+            &note_mask,
+            false,
+        );
+        idx.notify_commit(&schema, &c10);
+        let mut wrong_type_touched = TypeMask::default();
+        wrong_type_touched.insert(TypeId(tid.0 + 1));
+        let c11 = CommitDeltaSummary {
+            seq: 11,
+            maint_seq: 0,
+            schema_epoch: schema.epoch,
+            touched_types: wrong_type_touched,
+            touched_rel_kinds: Vec::new(),
+            entity_deltas: vec![EntityDelta {
+                key: EntityKey(1),
+                type_id: TypeId(tid.0 + 1),
+                before: None,
+                after: Some(make_row(1, Some(CanonicalValue::Int(1)))),
+                changed_fields: seq_mask.clone(),
+                liveness_changed: true,
+            }],
+            edge_deltas: Vec::new(),
+        };
+        idx.notify_commit(&schema, &c11);
+        assert!(!idx.register_after_read(WatchId(20), 9, schema.epoch, &rs_only, &schema).0);
+
+        // In-place update (`liveness_changed=false`) moving `seq` from 100 -> 200 matches Desc(20@99)
+        // via CommitRing replay (kills `matches_candidate` Desc `!=` -> `==` AND `entry_matches_local_commit` `&&` -> `||`)!
+        let c12 = make_commit(
+            12,
+            200,
+            Some(make_row(200, Some(CanonicalValue::Int(100)))),
+            Some(make_row(200, Some(CanonicalValue::Int(200)))),
+            &seq_mask,
+            false,
+        );
+        idx.notify_commit(&schema, &c12);
+        assert!(
+            idx.register_after_read(WatchId(21), 11, schema.epoch, &rs_desc, &schema).0,
+            "Desc watermark must be stale on > boundary in-place order-field update"
+        );
+        assert!(
+            !idx.register_after_read(WatchId(22), 11, schema.epoch, &rs_only, &schema).0,
+            "Asc(30@5) must stay clean on 100->200 update"
+        );
+
+        // Verify `record_topk_watermark` does NOT collapse distinct `(field_id)` or `(dir)` entries on one ReadSet!
+        let mut rs_multi = ReadSet::new();
+        rs_multi.record_topk_watermark(tid, f_seq, OrderDir::Asc, &CanonicalValue::Int(10), EntityKey(1));
+        rs_multi.record_topk_watermark(tid, f_seq, OrderDir::Desc, &CanonicalValue::Int(50), EntityKey(2));
+        rs_multi.record_topk_watermark(tid, f_note, OrderDir::Asc, &CanonicalValue::String("m".into()), EntityKey(3));
+        assert_eq!(rs_multi.topk_watermarks.len(), 3, "distinct (field_id, dir) watermarks must not merge");
+
+        assert!(!idx.by_topk.is_empty());
+        idx.clear_all_watches();
+        assert!(idx.by_topk.is_empty(), "clear_all_watches must clear by_topk");
+    }
+
+    #[test]
+    fn interval_tree_empty_default_pruning_cost_and_exact_compaction_threshold() {
+        // P2-1: stabbing a fresh Default arena must never panic, and is_empty / slab_bytes match!
+        let mut empty = SlotRangeArena::default();
+        assert!(empty.is_empty());
+        assert_eq!(empty.slab_bytes(), 0);
+        let mut touched = BitSet::default();
+        let mut out = Vec::new();
+        empty.stab_key(b"\x01abc", &mut touched, &mut out);
+        empty.stab_tag(0x01, &mut touched, &mut out);
+        assert!(out.is_empty());
+
+        // Shared interval owner removal (`remove_watch` arithmetic & `u.owners.is_empty() &&` check) + `slab_bytes`:
+        let mut shared = SlotRangeArena::default();
+        shared.insert(0, WatchId(1), &[0x04], &[0x05]);
+        shared.insert(1, WatchId(2), &[0x04], &[0x05]);
+        assert!(!shared.is_empty());
+        assert_eq!(shared.slab_bytes(), 2);
+        shared.remove_watch(WatchId(1));
+        assert_eq!(shared.live_count(), 1, "removing 1 of 2 shared owners must leave live_count == 1");
+        assert_eq!(shared.dead_count(), 0, "still-live shared interval must not be marked dead");
+        assert!(!shared.is_empty());
+        shared.insert(2, WatchId(3), &[0x04], &[0x05]);
+        assert_eq!(shared.unique.len(), 1, "shared interval must remain in by_bounds for reuse");
+        shared.remove_watch(WatchId(2));
+        shared.remove_watch(WatchId(3));
+        assert!(shared.is_empty());
+
+        // Exact compaction threshold:
+        // (a) 100 unique entries, removing 32 (`32 >= 32` but `32 * 2 = 64 < 100`) MUST NOT compact!
+        let mut no_comp = SlotRangeArena::default();
+        for i in 0..100u32 {
+            no_comp.insert(i, WatchId(i as u64 + 1), &[0x01, i as u8], &[0x01, i as u8 + 1]);
+        }
+        for i in 0..32u32 {
+            no_comp.remove_watch(WatchId(i as u64 + 1));
+        }
+        assert_eq!(no_comp.dead_count(), 32, "32/100 dead (< 50%) must not trigger compaction");
+
+        // (b) 64 unique entries, removing 31 does NOT compact, removing 32nd DOES!
+        let mut comp = SlotRangeArena::default();
+        for i in 0..64u32 {
+            comp.insert(i, WatchId(i as u64 + 1), &[0x01, i as u8], &[0x01, i as u8 + 1]);
+        }
+        for i in 0..31u32 {
+            comp.remove_watch(WatchId(i as u64 + 1));
+        }
+        assert_eq!(comp.dead_count(), 31);
+        comp.remove_watch(WatchId(32));
+        assert_eq!(comp.dead_count(), 0, "exactly 32 dead out of 64 must trigger compaction");
+        assert_eq!(comp.live_count(), 32);
+
+        // Exact boundary checks on 3-node balanced tree: `[0x01, 0x02)`, `[0x03, 0x04)`, `[0x05, 0x06)`!
+        // Root is `[0x03, 0x04)`, left is `[0x01, 0x02)`, right is `[0x05, 0x06)`.
+        let mut tri = SlotRangeArena::default();
+        tri.insert(0, WatchId(1), &[0x01], &[0x02]);
+        tri.insert(1, WatchId(2), &[0x03], &[0x04]);
+        tri.insert(2, WatchId(3), &[0x05], &[0x06]);
+        tri.ensure_tree();
+        assert_eq!(tri.tree_nodes.len(), 3, "balanced tree of 3 unique intervals must have exact 3 nodes");
+
+        // Half-open upper boundary `key == high` must NOT match AND must prune left/right subtrees cleanly!
+        for (probe, max_visits) in [(&[0x02u8][..], 1usize), (&[0x04][..], 2), (&[0x06][..], 1)] {
+            touched.reset(10);
+            out.clear();
+            tri.stab_key(probe, &mut touched, &mut out);
+            assert!(out.is_empty(), "half-open exclusive upper bound {probe:?} must not match");
+            assert!(
+                tri.last_nodes_visited <= max_visits,
+                "probe {probe:?} visited {} nodes (expected <= {max_visits})",
+                tri.last_nodes_visited
+            );
+        }
+
+        // Exact `stab_tag` boundaries:
+        // - `tag = 0x02` (`[0x02, 0x03)`) sits strictly between `[0x01, 0x02)` (high == tag_lo) and `[0x03, 0x04)` (low == tag_hi):
+        //   MUST return empty and visit only root (1 node, pruning left because `l_max == [0x02] <= tag_lo` and pruning right because `root.low == [0x03] >= tag_hi`)!
+        touched.reset(10);
+        out.clear();
+        tri.stab_tag(0x02, &mut touched, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(tri.last_nodes_visited, 1, "tag 0x02 must prune both left (l_max==tag_lo) and right (low==tag_hi)");
+
+        // - `tag = 0x04` (`[0x04, 0x05)`): root has `high == [0x04] == tag_lo` (must NOT match!), left pruned (`l_max < [0x04]`), right has `low == [0x05] == tag_hi` (must NOT match!):
+        touched.reset(10);
+        out.clear();
+        tri.stab_tag(0x04, &mut touched, &mut out);
+        assert!(out.is_empty());
+
+        // - `tag = 0x03` (`[0x03, 0x04)`): matches ONLY WatchId(2), visits root + right? No, right has `low == [0x05] >= [0x04]` -> wait root.low == [0x03] < [0x04] so right is pushed ONLY if `r_max > [0x03]`.
+        // Also test right child whose `r_max == tag_lo`: tree with `[0x01, 0x02)`, `[0x02, 0x05)`, `[0x03, 0x04)` probed at `tag = 0x04`!
+        let mut tri_r = SlotRangeArena::default();
+        tri_r.insert(0, WatchId(1), &[0x01], &[0x02]);
+        tri_r.insert(1, WatchId(2), &[0x02], &[0x05]);
+        tri_r.insert(2, WatchId(3), &[0x03], &[0x04]);
+        touched.reset(10);
+        out.clear();
+        tri_r.stab_tag(0x04, &mut touched, &mut out);
+        assert_eq!(out, vec![WatchId(2)]);
+        assert_eq!(tri_r.last_nodes_visited, 1, "right child with r_max == tag_lo must be pruned at root");
+        touched.reset(10);
+        out.clear();
+        tri_r.stab_key(&[0x04], &mut touched, &mut out);
+        assert_eq!(out, vec![WatchId(2)]);
+        assert_eq!(tri_r.last_nodes_visited, 1, "right child with r_max == key must be pruned at root");
+
+        // O(log U) pruning verification across 128 disjoint intervals: stabbing far-left, middle, and far-right
+        // must visit strictly fewer than 20 nodes (proving both left/right and max_high pruning are active!).
+        let mut tree = SlotRangeArena::default();
+        for i in 0..128u32 {
+            let lo = [0x01, (i * 2) as u8];
+            let hi = [0x01, (i * 2 + 1) as u8];
+            tree.insert(i, WatchId(i as u64 + 1), &lo, &hi);
+        }
+        touched.reset(200);
+        out.clear();
+        tree.stab_key(&[0x00], &mut touched, &mut out);
+        assert!(out.is_empty());
+        assert!(tree.last_nodes_visited <= 10, "far-left stab visited {} nodes", tree.last_nodes_visited);
+
+        touched.reset(200);
+        out.clear();
+        tree.stab_key(&[0x02], &mut touched, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(tree.last_nodes_visited, 1, "far-right stab past root max_high must prune at root");
+
+        touched.reset(200);
+        out.clear();
+        tree.stab_key(&[0x01, 100], &mut touched, &mut out);
+        assert_eq!(out, vec![WatchId(51)]);
+        assert!(tree.last_nodes_visited <= 12, "mid-point stab visited {} nodes", tree.last_nodes_visited);
+
+        touched.reset(200);
+        out.clear();
+        tree.stab_tag(0x00, &mut touched, &mut out);
+        assert!(out.is_empty());
+        assert!(tree.last_nodes_visited <= 10, "tag 0x00 stab visited {} nodes", tree.last_nodes_visited);
+
+        touched.reset(200);
+        out.clear();
+        tree.stab_tag(0x02, &mut touched, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(tree.last_nodes_visited, 1, "tag 0x02 stab past root max_high must prune at root");
+    }
+
+    #[test]
+    fn query_engine_emits_topk_watermark_on_both_eval_order_slice_and_covering_rows() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        use elmdb_engine::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawType};
+        use elmdb_projections::{BuildPolicy, ProjectionRegistry};
+        use elmdb_query::{ExecBudgets, LogicalNode, LogicalPlan, OrderSpec, QueryEngine, SourceSpec, TerminalSpec};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DurabilityMode};
+        use elmdb_wire::WireOp;
+
+        let mut fields = BTreeMap::new();
+        fields.insert("seq".into(), RawField { kind: RawFieldKind::Int64, optional: false, nullable: false });
+        let mut indexes = BTreeMap::new();
+        indexes.insert(
+            "by_seq".into(),
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["seq".into()], unique: false } },
+        );
+        let mut types = BTreeMap::new();
+        types.insert("Row".into(), RawType { fields, indexes, ..Default::default() });
+        let raw = RawSchema { types, relations: BTreeMap::new() };
+
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x77; 16]));
+        let clock = SimClock::default();
+        let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+        let (engine, _) =
+            Engine::open_with_options(store, vfs, clock, "/sim-topk-emit", DurabilityMode::Unsafe, reg as _, false)
+                .unwrap();
+        engine.set_schema(&raw).unwrap();
+
+        let schema = engine.schema();
+        let td = schema.type_by_name("Row").unwrap();
+        let tid = td.id;
+        let f_seq = td.field_by_name("seq").unwrap().id;
+        let mut seq_mask = FieldMask::empty();
+        seq_mask.insert(f_seq);
+
+        let qe = QueryEngine::new(16);
+
+        // 1. With only 2 rows (< limit=5), NEITHER `Ids` NOR covering `Rows` may emit a TopKWatermark
+        //    (must fall back to Tier-2 `[0x01, 0x05)` range!).
+        engine
+            .execute_batch(&[
+                WireOp::Create {
+                    type_name: "Row".into(),
+                    external_id: Some("r1".into()),
+                    fields: vec![("seq".into(), CanonicalValue::Int(1))],
+                },
+                WireOp::Create {
+                    type_name: "Row".into(),
+                    external_id: Some("r2".into()),
+                    fields: vec![("seq".into(), CanonicalValue::Int(2))],
+                },
+            ])
+            .unwrap();
+
+        let ids_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+                order: OrderSpec::Field { field: f_seq, dir: OrderDir::Asc, locale: None },
+                after: None,
+                limit: Some(5),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let cov_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+                order: OrderSpec::Field { field: f_seq, dir: OrderDir::Desc, locale: None },
+                after: None,
+                limit: Some(5),
+            }),
+            terminal: TerminalSpec::Rows { fields: Some(seq_mask.clone()) },
+        });
+
+        let (_, _, _, _, rs_ids_partial) =
+            crate::run_tracked_snapshot(&engine, &qe, &ids_plan, ExecBudgets::default()).unwrap();
+        assert!(rs_ids_partial.topk_watermarks.is_empty(), "partial window must not emit TopKWatermark");
+        assert!(!rs_ids_partial.coalesce_ranges().is_empty(), "partial window must record fallback subdb range");
+
+        let (_, _, _, _, rs_cov_partial) =
+            crate::run_tracked_snapshot(&engine, &qe, &cov_plan, ExecBudgets::default()).unwrap();
+        assert!(rs_cov_partial.topk_watermarks.is_empty());
+        assert!(!rs_cov_partial.coalesce_ranges().is_empty());
+
+        // 2. Seed rows 3..=10 (full window >= 5): BOTH `eval_order_slice` (Ids) AND `try_covering_rows` (Rows)
+        //    MUST emit an exact `TopKWatermark` with ZERO Tier-2 subdb ranges!
+        let more: Vec<WireOp> = (3..=10i64)
+            .map(|k| WireOp::Create {
+                type_name: "Row".into(),
+                external_id: Some(format!("r{k}")),
+                fields: vec![("seq".into(), CanonicalValue::Int(k))],
+            })
+            .collect();
+        engine.execute_batch(&more).unwrap();
+
+        let (_, _, _, _, rs_ids_full) =
+            crate::run_tracked_snapshot(&engine, &qe, &ids_plan, ExecBudgets::default()).unwrap();
+        assert_eq!(rs_ids_full.topk_watermarks.len(), 1);
+        assert_eq!(rs_ids_full.topk_watermarks[0].dir, OrderDir::Asc);
+        assert_eq!(rs_ids_full.topk_watermarks[0].boundary_val, CanonicalValue::Int(5));
+        assert!(rs_ids_full.coalesce_ranges().is_empty(), "full Top-K Ids watch must omit full-index subdb range");
+
+        let (_, _, _, _, rs_cov_full) =
+            crate::run_tracked_snapshot(&engine, &qe, &cov_plan, ExecBudgets::default()).unwrap();
+        assert_eq!(rs_cov_full.topk_watermarks.len(), 1);
+        assert_eq!(rs_cov_full.topk_watermarks[0].dir, OrderDir::Desc);
+        assert_eq!(rs_cov_full.topk_watermarks[0].boundary_val, CanonicalValue::Int(6));
+        assert!(rs_cov_full.coalesce_ranges().is_empty(), "full Top-K CoveringRows watch must omit subdb range");
     }
 }

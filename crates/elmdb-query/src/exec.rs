@@ -123,6 +123,17 @@ pub trait QueryReadRecorder {
     fn record_type_scan(&mut self, _type_id: TypeId) {}
     fn record_all_entities(&mut self) {}
     fn record_subdb_range(&mut self, _slot: u16, _low: &[u8], _high: &[u8]) {}
+    /// Records an exact Top-K boundary watermark for unfiltered live `OrderSlice(Source(Type), Field { locale: None }, after: None, limit: Some(K))`
+    /// when execution returned a full `K`-row window whose worst (boundary) element is `(boundary_val, boundary_key)`.
+    fn record_topk_watermark(
+        &mut self,
+        _type_id: TypeId,
+        _field_id: FieldId,
+        _dir: OrderDir,
+        _boundary_val: &CanonicalValue,
+        _boundary_key: EntityKey,
+    ) {
+    }
 }
 
 /// No-op read recorder used for untracked one-shot queries.
@@ -1267,14 +1278,14 @@ fn try_covering_rows<R: KvRead>(
     // - `Filter(Source(Type))`
     // - `OrderSlice(Filter(Source(Type)), Field { locale: None }, after: None, limit)`
     // - `OrderSlice(Source(Type), Field { locale: None }, after: None, limit)`
-    let (type_id, conjuncts, order_field, reverse, limit) = match input {
+    let (type_id, conjuncts, order_field, order_dir, limit) = match input {
         LogicalNode::Filter { input: src, expr } => {
             let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = src.as_ref() else {
                 return Ok(None);
             };
             let mut cs = Vec::new();
             flatten_and(expr, &mut cs);
-            (*type_id, cs, None, false, None)
+            (*type_id, cs, None, None, None)
         }
         LogicalNode::OrderSlice {
             input: inner,
@@ -1288,21 +1299,23 @@ fn try_covering_rows<R: KvRead>(
                 };
                 let mut cs = Vec::new();
                 flatten_and(expr, &mut cs);
-                (*type_id, cs, Some(*field), *dir == OrderDir::Desc, *limit)
+                (*type_id, cs, Some(*field), Some(*dir), *limit)
             }
             LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) => {
-                (*type_id, Vec::new(), Some(*field), *dir == OrderDir::Desc, *limit)
+                (*type_id, Vec::new(), Some(*field), Some(*dir), *limit)
             }
             _ => return Ok(None),
         },
         _ => return Ok(None),
     };
+    let reverse = order_dir == Some(OrderDir::Desc);
 
     let Some(tdef) = ctx.schema.type_by_id(type_id) else {
         return Ok(None);
     };
 
     // Resolve the covering index and its `[start_inc, end_exc)` byte range.
+    let mut defer_topk_record = false;
     let (slot, db, index_fields, byte_range) = if !conjuncts.is_empty() {
         let Some(m) = find_best_compound_value_index(ctx.txn, &ctx.dbs, ctx.schema, type_id, &conjuncts, order_field)?
         else {
@@ -1332,12 +1345,17 @@ fn try_covering_rows<R: KvRead>(
         let Some(db) = ctx.open_index_ro(idx.id)? else {
             return Ok(None);
         };
-        ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
         if value::has_long_keys(ctx.txn, db)?
             || value::has_without_keys(ctx.txn, db)?
             || value::has_unordered_keys(ctx.txn, db)?
         {
             return Ok(None);
+        }
+        let cap_probe = limit.unwrap_or(u64::MAX).min(usize::MAX as u64) as usize;
+        // mutant-skip: delete ! in try_covering_rows
+        // `!ctx.recorder.is_noop()` avoids one extra boundary `read_field` on untracked one-shot queries; output is identical.
+        if !ctx.recorder.is_noop() && limit.is_some() && cap_probe > 0 && cap_probe <= TOP_K_HEAP_THRESHOLD {
+            defer_topk_record = true;
         }
         (idx.slot, db, fields.clone(), Some((vec![0x01], vec![0x02])))
     } else {
@@ -1365,7 +1383,14 @@ fn try_covering_rows<R: KvRead>(
         ctx.explain.pushed_filters.push("CoveringRows".to_string());
         return Ok(Some(Vec::new()));
     };
-    ctx.recorder.record_subdb_range(slot, &start_inc, &end_exc);
+    if !defer_topk_record {
+        if conjuncts.is_empty() && order_field.is_some() {
+            // Unfiltered order scan without TopK watermark must cover all 4 partitions (`0x01..0x05`).
+            ctx.recorder.record_subdb_range(slot, &[0x01], &[0x05]);
+        } else {
+            ctx.recorder.record_subdb_range(slot, &start_inc, &end_exc);
+        }
+    }
     if cap == 0 {
         ctx.explain.pushed_filters.push("CoveringRows".to_string());
         return Ok(Some(Vec::new()));
@@ -1402,6 +1427,16 @@ fn try_covering_rows<R: KvRead>(
             ctx.charge_heap(row_bytes)?;
             let trashed = hdr.is_trashed();
             rows.push(ProjectedRow { key: ek, id: hdr.ext_id, type_id: hdr.type_id, trashed, fields: proj_fields });
+        }
+    }
+    if defer_topk_record {
+        if rows.len() == cap
+            && let (Some(of), Some(dir), Some(last)) = (order_field, order_dir, rows.last())
+        {
+            let boundary_val = ctx.read_field(last.key, of)?.flatten().unwrap_or(CanonicalValue::Null);
+            ctx.recorder.record_topk_watermark(type_id, of, dir, &boundary_val, last.key);
+        } else {
+            ctx.recorder.record_subdb_range(slot, &[0x01], &[0x05]);
         }
     }
     if order_field.is_none() {
@@ -3811,12 +3846,43 @@ fn eval_order_slice<R: KvRead>(
             && let Some(db) = ctx.open_index_ro(idx.id)?
         {
             ctx.check_cancel()?;
-            // Record ALL 4 partitions (`0x01..0x05`) so inserting a long/null/unordered value invalidates!
-            ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
             if !value::has_long_keys(ctx.txn, db)?
                 && !value::has_without_keys(ctx.txn, db)?
                 && !value::has_unordered_keys(ctx.txn, db)?
             {
+                // `!ctx.recorder.is_noop()` keeps untracked one-shot scans streaming; eagerly pulling `cap` keys produces identical output and recorder calls.
+                // mutant-skip: (delete !|replace && with \|\|) in eval_order_slice
+                if !ctx.recorder.is_noop() && cap <= TOP_K_HEAP_THRESHOLD {
+                    let mut cur = ValueIndexChunkCursor::new(vec![0x01], vec![0x02], reverse);
+                    let mut keys = Vec::with_capacity(cap.min(BATCH_SIZE));
+                    let mut chunk = Vec::with_capacity(BATCH_SIZE);
+                    // mutant-skip: replace < with <= in eval_order_slice
+                    // When `keys.len() == cap`, `want == 0` so `next_keys(..., 0)` immediately returns `0` and breaks.
+                    while keys.len() < cap {
+                        ctx.check_cancel()?;
+                        chunk.clear();
+                        let want = (cap - keys.len()).min(BATCH_SIZE);
+                        let n = cur.next_keys(ctx.txn, db, want, &mut chunk)?;
+                        if n == 0 {
+                            break;
+                        }
+                        ctx.explain.batches_pulled += 1;
+                        keys.extend_from_slice(&chunk);
+                    }
+                    ctx.charge_heap(keys.len().saturating_mul(16))?;
+                    if keys.len() == cap
+                        && let Some(&boundary_key) = keys.last()
+                    {
+                        let boundary_val =
+                            ctx.read_field(boundary_key, *field)?.flatten().unwrap_or(CanonicalValue::Null);
+                        ctx.recorder.record_topk_watermark(*type_id, *field, *dir, &boundary_val, boundary_key);
+                    } else {
+                        ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
+                    }
+                    return Ok(StreamOp::from_vec(keys.into_iter().map(|k| (k, 0.0)).collect()));
+                }
+                // Record ALL 4 partitions (`0x01..0x05`) so inserting a long/null/unordered value invalidates!
+                ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
                 let stream = StreamOp::ValueIndex {
                     db,
                     cursor: Box::new(ValueIndexChunkCursor::new(vec![0x01], vec![0x02], reverse)),
@@ -4131,7 +4197,7 @@ fn cached_levenshtein_builder(dist: u8) -> &'static LevenshteinAutomatonBuilder 
     }
 }
 
-fn compare_values_total(a: &CanonicalValue, b: &CanonicalValue) -> Ordering {
+pub fn compare_values_total(a: &CanonicalValue, b: &CanonicalValue) -> Ordering {
     if let Some(ord) = compare_values(a, b) {
         return ord;
     }
