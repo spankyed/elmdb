@@ -332,4 +332,149 @@ mod kv_read_default_tests {
         assert!(!DummyRw.is_read_only());
         assert_eq!(DummyRw.freelist_pages().unwrap(), 0);
     }
+
+    struct DummyStore;
+    impl KvWrite for DummyRw {
+        type MapReadGuard = ();
+        fn open_subdb(&mut self, _name: &str, _flags: DbFlags) -> Result<SubDbHandle, StorageError> {
+            Ok(SubDbHandle::from_raw(0))
+        }
+        fn put(&mut self, _db: SubDbHandle, _key: &[u8], _val: &[u8]) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn put_no_overwrite(&mut self, _db: SubDbHandle, _key: &[u8], _val: &[u8]) -> Result<bool, StorageError> {
+            Ok(true)
+        }
+        fn del(&mut self, _db: SubDbHandle, _key: &[u8]) -> Result<bool, StorageError> {
+            Ok(false)
+        }
+        fn truncate(&mut self, _db: SubDbHandle) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn begin_savepoint(&mut self) -> Result<u32, StorageError> {
+            Ok(0)
+        }
+        fn commit_savepoint(&mut self, _depth: u32) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn abort_savepoint(&mut self, _depth: u32) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn savepoint_depth(&self) -> u32 {
+            0
+        }
+        fn commit_raw(self) -> Result<(CommitReceipt, Self::MapReadGuard), StorageError> {
+            Ok((CommitReceipt { txnid: 0, roots_sha256: [0; 32] }, ()))
+        }
+        fn abort(self) {}
+    }
+
+    impl KvStore for DummyStore {
+        type RoTxn<'a>
+            = DummyRw
+        where
+            Self: 'a;
+        type RwTxn<'a>
+            = DummyRw
+        where
+            Self: 'a;
+        type OwnedRwTxn = DummyRw;
+        type MapReadGuard = ();
+        type MapWriteGuard<'a>
+            = ()
+        where
+            Self: 'a;
+        type DurablePinToken<'a>
+            = ()
+        where
+            Self: 'a;
+        fn lock_map_read(&self) -> Self::MapReadGuard {}
+        fn lock_map_write(&self) -> Self::MapWriteGuard<'_> {}
+        fn prepare_durable_pin<'a>(
+            &'a self,
+            _map_guard: &'a Self::MapReadGuard,
+        ) -> Result<Self::DurablePinToken<'a>, StorageError> {
+            Ok(())
+        }
+        fn prepare_durable_pin_under_write<'a>(
+            &'a self,
+            _map_guard: &'a Self::MapWriteGuard<'_>,
+        ) -> Result<Self::DurablePinToken<'a>, StorageError> {
+            Ok(())
+        }
+        fn pin_txnid(_token: &Self::DurablePinToken<'_>) -> u64 {
+            0
+        }
+        fn install_durable_pin<'a>(&'a self, _token: Self::DurablePinToken<'a>) {}
+        fn lock_scope_id(&self) -> crate::locks::LockScopeId {
+            crate::locks::LockScopeId::DEFAULT
+        }
+        fn begin_read(&self) -> Result<Self::RoTxn<'_>, StorageError> {
+            Ok(DummyRw)
+        }
+        fn open_subdb_ro(
+            &self,
+            _txn: &Self::RoTxn<'_>,
+            _name: &str,
+            _flags: DbFlags,
+        ) -> Result<Option<SubDbHandle>, StorageError> {
+            Ok(None)
+        }
+        fn begin_write(&self, _map_guard: Self::MapReadGuard) -> Result<Self::RwTxn<'_>, StorageError> {
+            Ok(DummyRw)
+        }
+        fn begin_write_owned(&self, _map_guard: Self::MapReadGuard) -> Result<Self::OwnedRwTxn, StorageError> {
+            Ok(DummyRw)
+        }
+        fn sync(&self, _map_guard: &Self::MapReadGuard) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn sync_under_write(&self, _map_guard: &Self::MapWriteGuard<'_>) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn grow_map_locked(
+            &self,
+            _map_guard: &Self::MapWriteGuard<'_>,
+            _new_size: Option<usize>,
+            _pin_after: bool,
+        ) -> Result<usize, StorageError> {
+            Ok(4096)
+        }
+        fn adopt_resized_map_locked(
+            &self,
+            _map_guard: &Self::MapWriteGuard<'_>,
+            _pin_after: bool,
+        ) -> Result<usize, StorageError> {
+            Ok(4096)
+        }
+        fn last_txnid(&self) -> Result<u64, StorageError> {
+            Ok(0)
+        }
+        fn roots_sha256(&self) -> Result<[u8; 32], StorageError> {
+            Ok([0; 32])
+        }
+        fn map_size(&self) -> usize {
+            4096
+        }
+        fn page_size(&self) -> usize {
+            4096
+        }
+    }
+
+    #[test]
+    fn default_kv_store_rollback_and_backpressure_methods() {
+        let store = DummyStore;
+        let slot = crate::durability::SyncSlot {
+            seq: 0,
+            txnid: 0,
+            boot_id: crate::vfs::BootId([0; 16]),
+            roots_sha256: [0; 32],
+            sealed_meta: None,
+        };
+        assert!(matches!(
+            store.rollback_to_sealed_meta(&(), &slot),
+            Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::Unsupported
+        ));
+        assert_eq!(store.freelist_bytes_for_backpressure(&()).unwrap(), (0, 0));
+    }
 }

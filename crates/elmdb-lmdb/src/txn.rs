@@ -982,6 +982,16 @@ mod tests {
 
             let recovered_ro = store.begin_read().expect("stale reader slot must be reclaimed on MDB_READERS_FULL");
             drop(recovered_ro);
+
+            // Also verify `LmdbStore::reader_check()` directly reclaims 1 stale slot (kills `Ok(0)`/`Ok(-1)` mutants).
+            let status2 = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "txn::tests::batch_a_stale_reader_child_helper", "--ignored", "--nocapture"])
+                .env("ELMDB_STALE_READER_DIR", tmp.path())
+                .status()
+                .unwrap();
+            assert!(status2.success(), "second stale reader child helper failed");
+            assert_eq!(store.reader_check().unwrap(), 1, "reader_check must report 1 reclaimed stale slot");
+            assert_eq!(store.reader_check().unwrap(), 0, "second reader_check must report 0 stale slots");
         }
     }
 

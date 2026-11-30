@@ -1269,6 +1269,14 @@ fn dst_strict_commit_returns_own_txnid_not_peer_txnid() {
     let r2 = w2.commit().unwrap();
     assert_eq!(r2.txnid, 2, "Strict receipt must carry committing txn's OWN txnid (2), not peer's txnid (3)");
     assert_eq!(store.durable_txnid(), 3, "sidecar/sync still durably sealed through peer txnid 3");
+    // Own-txnid receipt must carry txn 2's own `roots_sha256`, NOT peer txn 3's `roots_sha256`!
+    assert_ne!(r2.roots_sha256, elmdb_storage::KvStore::active_receipt(&store).unwrap().roots_sha256);
+    // Clean commit without peer overtaking returns receipt matching active `roots_sha256`.
+    let mut w3 = gate.begin_write().unwrap();
+    w3.put(db, b"k3", b"v3").unwrap();
+    let r3 = w3.commit().unwrap();
+    assert_eq!(r3.txnid, 4);
+    assert_eq!(r3.roots_sha256, elmdb_storage::KvStore::active_receipt(&store).unwrap().roots_sha256);
 }
 
 #[test]
@@ -1299,4 +1307,102 @@ fn dst_grouped_freelist_backpressure_triggers_auto_sync_and_advances_pin() {
         "Grouped freelist backpressure must auto-sync once retained freelist exceeds ceiling"
     );
     assert!(store.pinned_txnid().unwrap() > pin_before, "auto-sync must advance durable pin");
+
+    // Setting `min_bytes == 0` disables freelist backpressure auto-sync (kills `min_bytes > 0` -> `>=`).
+    gate.set_freelist_backpressure_min_bytes(0);
+    let syncs_disabled = store.sync_count();
+    for i in 10..18u8 {
+        let mut w = gate.begin_write().unwrap();
+        w.put(db, b"blob", &vec![i; 16 * 1024]).unwrap();
+        w.commit().unwrap();
+    }
+    assert_eq!(store.sync_count(), syncs_disabled, "min_bytes == 0 must disable backpressure auto-sync");
+}
+
+#[test]
+fn dst_stack1_mutant_kills_gate_accessors_unsafe_status_and_sim_kv() {
+    use elmdb_sim::CrashReorderPlan;
+    use elmdb_storage::{KvRead, KvStore, SyncSlot};
+
+    let dir = Path::new("/sim/mutant-kills");
+    let store = SimKvStore::default();
+    let vfs = SimVfs::new(BootId([0x77; 16]));
+
+    // 1. `UnrecoveredDurabilityGate::is_read_only()`, `has_durable_seal()`, `has_unsynced_commits()`.
+    let unrec_ro =
+        DurabilityGate::new_unrecovered_with_options(store.clone(), vfs.clone(), dir, DurabilityMode::Grouped, true);
+    assert!(unrec_ro.is_read_only());
+    drop(unrec_ro);
+    let unrec_rw = DurabilityGate::new_unrecovered(store.clone(), vfs.clone(), dir, DurabilityMode::Grouped);
+    assert!(!unrec_rw.is_read_only());
+    let (gate, _) = unrec_rw.recover().unwrap();
+    assert!(!gate.has_durable_seal());
+    assert!(!gate.has_unsynced_commits().unwrap());
+
+    let db = {
+        let mut w = gate.begin_write().unwrap();
+        assert_eq!(w.txnid(), 1);
+        let db = w.open_subdb("kv", DbFlags::DEFAULT).unwrap();
+        w.put(db, b"k", b"v1").unwrap();
+        w.commit().unwrap();
+        db
+    };
+    assert!(gate.has_unsynced_commits().unwrap());
+    gate.sync().unwrap();
+    assert!(gate.has_durable_seal());
+    assert!(!gate.has_unsynced_commits().unwrap());
+
+    // 2. `SimRwTxn::txnid()` >= 2 and `SimKvStore::roots_sha256()`.
+    {
+        let mut w2 = gate.begin_write().unwrap();
+        assert_eq!(w2.txnid(), 2);
+        w2.put(db, b"k", b"v2").unwrap();
+        w2.commit().unwrap();
+    }
+    let root_h = store.roots_sha256().unwrap();
+    assert_eq!(root_h, store.active_receipt().unwrap().roots_sha256);
+    assert_ne!(root_h, [0u8; 32]);
+    assert_ne!(root_h, [1u8; 32]);
+
+    // 3. `Unsafe` mode recovery status: Fresh (`txnid == 0, best == None`) vs Clean (`txnid > 0, best == None`).
+    let store_u = SimKvStore::default();
+    let vfs_u = SimVfs::new(BootId([0x88; 16]));
+    let dir_u = Path::new("/sim/unsafe-status");
+    let (ug, rep_fresh) = DurabilityGate::open(store_u.clone(), vfs_u.clone(), dir_u, DurabilityMode::Unsafe).unwrap();
+    assert_eq!(rep_fresh.status, RecoveryStatus::Fresh);
+    {
+        let mut w = ug.begin_write().unwrap();
+        let udb = w.open_subdb("kv", DbFlags::DEFAULT).unwrap();
+        w.put(udb, b"x", b"1").unwrap();
+        w.commit().unwrap();
+    }
+    drop(ug);
+    let (_ug2, rep_clean) =
+        DurabilityGate::open(store_u.clone(), vfs_u.clone(), dir_u, DurabilityMode::Unsafe).unwrap();
+    assert_eq!(rep_clean.status, RecoveryStatus::Clean);
+    // Unsafe mode never writes `.elmdb-fsync-failed` even on sync failure.
+    assert!(!vfs_u.exists(&dir_u.join(elmdb_storage::FSYNC_FAILED_MARKER)));
+
+    // 4. `SimKvStore::rollback_to_sealed_meta` rejects mismatched roots even when txnid matches!
+    let (rec2, meta2) = store.active_receipt_with_meta().unwrap();
+    let bad_slot = SyncSlot {
+        seq: 9,
+        txnid: rec2.txnid,
+        boot_id: BootId([0x77; 16]),
+        roots_sha256: [0xFF; 32],
+        sealed_meta: meta2,
+    };
+    let wg = store.lock_map_write();
+    assert!(matches!(store.rollback_to_sealed_meta(&wg, &bad_slot), Err(StorageError::Corrupted(_))));
+    drop(wg);
+
+    // 5. `TornNewerMeta` on EVEN newer slot (txnid == 2 -> slot 0 newer than slot 1!) AND `simulate_silent_bitflip`
+    //    on unsynced slot 0, plus `simulate_corrupt_rollback` resetting txnid back to 0!
+    store.simulate_silent_bitflip("kv", b"k");
+    assert_ne!(store.roots_sha256().unwrap(), root_h);
+    store.crash_power_loss_reordered(CrashReorderPlan::TornNewerMeta);
+    // Slot 0 (txnid 2) was torn -> active falls back to slot 1 (txnid 1)!
+    assert_eq!(store.active_receipt().unwrap().txnid, 1);
+    store.simulate_corrupt_rollback();
+    assert_eq!(store.active_receipt().unwrap().txnid, 0);
 }

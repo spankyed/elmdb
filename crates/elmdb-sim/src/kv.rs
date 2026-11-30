@@ -1280,4 +1280,59 @@ mod tests {
         let ro = gate.begin_read().unwrap();
         assert!(elmdb_storage::KvRead::is_read_only(&ro));
     }
+
+    #[test]
+    fn sim_kv_pick_active_meta_tiebreak_and_peer_commit_freelist_and_bitflip_boundaries() {
+        use elmdb_storage::KvStore;
+
+        use super::{SimMeta, StoreInner};
+        let m0 = SimMeta { txnid: 5, root_page: 2, roots_sha256: [0x11; 32], torn: false };
+        let m1 = SimMeta { txnid: 5, root_page: 3, roots_sha256: [0x22; 32], torn: false };
+        let picked = StoreInner::pick_active_meta(&[m0, m1]).unwrap();
+        assert_eq!(picked.root_page, 2, "equal txnid tie-break must pick slot 0 (strict >)");
+
+        // Peer commit on txnid == 0 must NOT enqueue txnid 0 into freelist, whereas peer commit on txnid > 0 MUST.
+        let store = SimKvStore::default();
+        {
+            let mut inner = store.inner.lock();
+            SimKvStore::apply_peer_commit_locked(&mut inner);
+            assert!(inner.freelist.is_empty(), "peer commit from txnid 0 must not push txnid 0 into freelist");
+            SimKvStore::apply_peer_commit_locked(&mut inner);
+            assert_eq!(
+                inner.freelist.len(),
+                1,
+                "peer commit from txnid > 0 must push previous root page into freelist"
+            );
+        }
+
+        // `simulate_silent_bitflip` on an unsynced commit must NOT corrupt synced `disk_metas`!
+        let s2 = SimKvStore::default();
+        let (g2, _) = DurabilityGate::open(
+            s2.clone(),
+            SimVfs::new(BootId([2; 16])),
+            Path::new("/sim-kv-bitflip"),
+            DurabilityMode::Grouped,
+        )
+        .unwrap();
+        let db = {
+            let mut rw = g2.begin_write().unwrap();
+            let db = rw.open_subdb("kv", DbFlags::DEFAULT).unwrap();
+            rw.put(db, b"k", b"v1").unwrap();
+            rw.commit().unwrap();
+            g2.sync().unwrap();
+            db
+        };
+        let disk_hash_before = s2.active_receipt().unwrap().roots_sha256;
+        {
+            let mut rw2 = g2.begin_write().unwrap();
+            rw2.put(db, b"k", b"v2").unwrap();
+            rw2.commit().unwrap();
+            let mut rw3 = g2.begin_write().unwrap();
+            rw3.put(db, b"k", b"v3").unwrap();
+            rw3.commit().unwrap();
+        }
+        s2.simulate_silent_bitflip("kv", b"k");
+        s2.crash_power_loss();
+        assert_eq!(s2.active_receipt().unwrap().roots_sha256, disk_hash_before);
+    }
 }

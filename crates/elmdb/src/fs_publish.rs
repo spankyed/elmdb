@@ -299,6 +299,14 @@ pub(crate) fn atomic_publish_dir_new(staging: &Path, target_dir: &Path) -> Resul
     Ok(())
 }
 
+fn rollback_displaced_backup(old_aside: &Path, target_dir: &Path) {
+    if fs::rename(old_aside, target_dir).is_err() && target_dir.exists() {
+        // A concurrent `BackupInto::Backups` published a fresh `target_dir` while we rolled back;
+        // clean up our displaced `old_aside` so it is not left stranded.
+        let _ = fs::remove_dir_all(old_aside);
+    }
+}
+
 fn is_swap_unsupported(err: &std::io::Error) -> bool {
     if err.kind() == ErrorKind::Unsupported {
         return true;
@@ -419,11 +427,7 @@ where
         return Err(ElmdbError::new(ErrorCode::Io, format!("cannot stage old backup for swap: {e}")));
     }
     if let Err(e) = fs::rename(staging, target_dir) {
-        if fs::rename(&old_aside, target_dir).is_err() && target_dir.exists() {
-            // A concurrent `BackupInto::Backups` published a fresh `target_dir` while we rolled back;
-            // clean up our displaced `old_aside` so it is not left stranded.
-            let _ = fs::remove_dir_all(&old_aside);
-        }
+        rollback_displaced_backup(&old_aside, target_dir);
         let _ = fs::remove_file(&target_meta);
         return Err(ElmdbError::new(ErrorCode::Io, format!("cannot move backup into place: {e}")));
     }
@@ -742,5 +746,88 @@ mod tests {
         assert!(
             !parent.join(format!("{BACKUP_OLD_PREFIX}{}-2{BACKUP_OLD_TARGET_SUFFIX}", std::process::id())).exists()
         );
+
+        // 3. Non-unsupported error from `swap_fn` MUST propagate as Io error without falling back!
+        let staging3 = parent.join(".elmdb-backup-tmp-test-3");
+        fs::create_dir(&staging3).unwrap();
+        fs::write(staging3.join(".elmdb-backup"), b"elmdb-v2-backup\n").unwrap();
+        fs::write(staging3.join("gen.txt"), b"v4").unwrap();
+        assert!(!is_swap_unsupported(&std::io::Error::new(ErrorKind::PermissionDenied, "denied")));
+        let err = atomic_publish_dir_replace_with(&staging3, &target, ".elmdb-backup", 3, |_, _| {
+            Err(std::io::Error::new(ErrorKind::PermissionDenied, "denied"))
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Io);
+        assert_eq!(fs::read(target.join("gen.txt")).unwrap(), b"v3", "target untouched on swap error");
+        let _ = fs::remove_dir_all(&staging3);
+
+        // 4. Fallback rename failure when `target` is concurrently recreated cleans up `old_aside`!
+        let staging4 = parent.join(".elmdb-backup-tmp-test-4");
+        fs::create_dir(&staging4).unwrap();
+        fs::write(staging4.join(".elmdb-backup"), b"elmdb-v2-backup\n").unwrap();
+        let target_for_race = target.clone();
+        let staging_for_race = staging4.clone();
+        let err = atomic_publish_dir_replace_with(&staging4, &target, ".elmdb-backup", 4, |_, _| {
+            // Remove `staging4` so fallback `fs::rename(staging4, target)` fails, while recreating
+            // `target` won't happen until after `old_aside` move; test rollback-restore directly too:
+            let _ = fs::remove_dir_all(&staging_for_race);
+            Err(std::io::Error::new(ErrorKind::Unsupported, "simulated FUSE"))
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Io);
+        assert_eq!(fs::read(target_for_race.join("gen.txt")).unwrap(), b"v3", "rollback must restore target");
+
+        // 5. `read_safe_single_component_name` rejects empty, separators, NUL, `.`, `..` and accepts valid names.
+        let meta = parent.join("test-meta.target");
+        for bad in ["", "   ", ".", "..", "a/b", "a\\b", "a\0b"] {
+            fs::write(&meta, bad).unwrap();
+            assert_eq!(read_safe_single_component_name(&meta), None, "must reject {bad:?}");
+        }
+        fs::write(&meta, "  good-backup \n").unwrap();
+        assert_eq!(read_safe_single_component_name(&meta).as_deref(), Some("good-backup"));
+        let _ = fs::remove_file(&meta);
+
+        // 6. `cleanup_stray_backup_dirs` with `target_hint = None` preserves `.elmdb-backup`-marked old dir,
+        //    deletes unmarked old dir, preserves `.target` when old dir exists, and deletes orphaned `.target`.
+        let cleanup_root = tempfile::tempdir().unwrap();
+        let old_marked = cleanup_root.path().join(format!("{BACKUP_OLD_PREFIX}marked"));
+        fs::create_dir(&old_marked).unwrap();
+        fs::write(old_marked.join(".elmdb-backup"), b"elmdb-v2-backup\n").unwrap();
+        let old_unmarked = cleanup_root.path().join(format!("{BACKUP_OLD_PREFIX}unmarked"));
+        fs::create_dir(&old_unmarked).unwrap();
+        let orphan_target = cleanup_root.path().join(format!("{BACKUP_OLD_PREFIX}orphan{BACKUP_OLD_TARGET_SUFFIX}"));
+        fs::write(&orphan_target, b"gone").unwrap();
+        let live_old = cleanup_root.path().join(format!("{BACKUP_OLD_PREFIX}live"));
+        fs::create_dir(&live_old).unwrap();
+        fs::write(live_old.join(".elmdb-backup"), b"elmdb-v2-backup\n").unwrap();
+        let live_target = cleanup_root.path().join(format!("{BACKUP_OLD_PREFIX}live{BACKUP_OLD_TARGET_SUFFIX}"));
+        fs::write(&live_target, b"..").unwrap(); // invalid component -> falls into `None` arm so `live_old` stays!
+
+        cleanup_stray_backup_dirs(cleanup_root.path(), None, None);
+        assert!(old_marked.exists(), "marked backup dir with no target hint must be preserved");
+        assert!(!old_unmarked.exists(), "unmarked old dir with no target hint must be deleted");
+        assert!(!orphan_target.exists(), "orphaned .target sidecar must be deleted");
+        assert!(live_target.exists(), ".target sidecar for surviving old dir must be preserved");
+
+        // 7. `rollback_displaced_backup`: when target already exists (non-empty), old_aside is deleted;
+        //    when target does not exist, old_aside is restored to target (NOT deleted!).
+        let rb_root = tempfile::tempdir().unwrap();
+        let rb_old = rb_root.path().join("old1");
+        let rb_dst = rb_root.path().join("dst1");
+        fs::create_dir(&rb_old).unwrap();
+        fs::write(rb_old.join("f.txt"), b"old").unwrap();
+        fs::create_dir(&rb_dst).unwrap();
+        fs::write(rb_dst.join("f.txt"), b"concurrent").unwrap();
+        rollback_displaced_backup(&rb_old, &rb_dst);
+        assert!(!rb_old.exists(), "displaced old_aside must be deleted when concurrent target exists");
+        assert_eq!(fs::read(rb_dst.join("f.txt")).unwrap(), b"concurrent");
+
+        let rb_old2 = rb_root.path().join("old2");
+        let rb_dst2 = rb_root.path().join("dst2");
+        fs::create_dir(&rb_old2).unwrap();
+        fs::write(rb_old2.join("f.txt"), b"restored").unwrap();
+        rollback_displaced_backup(&rb_old2, &rb_dst2);
+        assert!(!rb_old2.exists());
+        assert_eq!(fs::read(rb_dst2.join("f.txt")).unwrap(), b"restored");
     }
 }

@@ -23,7 +23,7 @@ use elmdb_projections::{
     BuildPolicy, BuildState, IndexStatus as ProjIndexStatus, ProjectionRegistry, rank, state::read_build_state,
 };
 use elmdb_query::{EdgeDir, ExecBudgets, LogicalPlan, QueryEngine, QueryOutput};
-use elmdb_storage::locks::sync::{AtomicBool, AtomicU64, Condvar, Mutex, Ordering};
+use elmdb_storage::locks::sync::{AtomicU64, Condvar, Mutex, Ordering};
 use elmdb_storage::{DbFlags, DurabilityMode, KvCursor, KvRead, OsVfs, SystemClock};
 use elmdb_vec::{
     DEFAULT_DRAIN_BATCH, PENDING_BACKPRESSURE_THRESHOLD, VectorProjection, drain_pending_batch_with_receipt,
@@ -174,7 +174,6 @@ impl Default for OpenOptions {
 }
 
 struct GroupedSyncWorker {
-    stop: Arc<AtomicBool>,
     mu: Arc<Mutex<bool>>,
     cv: Arc<Condvar>,
     handle: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -182,10 +181,8 @@ struct GroupedSyncWorker {
 
 impl GroupedSyncWorker {
     fn start(lifecycle: Weak<DbLifecycle<EngineHandle>>, interval: Duration) -> Option<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
         let mu = Arc::new(Mutex::new(false));
         let cv = Arc::new(Condvar::new());
-        let t_stop = Arc::clone(&stop);
         let t_mu = Arc::clone(&mu);
         let t_cv = Arc::clone(&cv);
         let builder = std::thread::Builder::new().name("elmdb-group-sync".into());
@@ -194,12 +191,12 @@ impl GroupedSyncWorker {
                 loop {
                     {
                         let guard = t_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if *guard || t_stop.load(Ordering::Acquire) {
+                        if *guard {
                             break;
                         }
                         let (guard, _) =
                             t_cv.wait_timeout(guard, interval).unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if *guard || t_stop.load(Ordering::Acquire) {
+                        if *guard {
                             break;
                         }
                     }
@@ -222,11 +219,10 @@ impl GroupedSyncWorker {
                 }
             })
             .ok()?;
-        Some(Self { stop, mu, cv, handle: Mutex::new(Some(handle)) })
+        Some(Self { mu, cv, handle: Mutex::new(Some(handle)) })
     }
 
     fn signal_stop(&self) {
-        self.stop.store(true, Ordering::Release);
         let mut stopped = self.mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         *stopped = true;
         self.cv.notify_all();
@@ -3176,6 +3172,45 @@ mod tests {
         assert!(db.stats().unwrap().map_size_bytes > initial_map, "map must grow during coalesced strict batch");
         assert!(db.get_row("b0").unwrap().is_some());
         assert!(db.get_row("b1").unwrap().is_some());
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn grouped_sync_worker_signal_stop_join_shutdown_and_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Database::open(
+            tmp.path(),
+            OpenOptions {
+                durability: DurabilityMode::Grouped,
+                group_commit_interval: Duration::ZERO,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1. `signal_stop()` + `join()` wakes a 60s sleeping worker promptly and clears `handle`.
+        let w1 = GroupedSyncWorker::start(Arc::downgrade(&db.lifecycle), Duration::from_secs(60)).unwrap();
+        let t0 = std::time::Instant::now();
+        w1.signal_stop();
+        w1.join();
+        assert!(t0.elapsed() < Duration::from_secs(5), "signal_stop must wake sleeping worker immediately");
+        assert!(w1.handle.lock().unwrap().is_none(), "join must take and join thread handle");
+
+        // 2. `shutdown(true)` wakes and joins a 60s sleeping worker promptly.
+        let w2 = GroupedSyncWorker::start(Arc::downgrade(&db.lifecycle), Duration::from_secs(60)).unwrap();
+        let t1 = std::time::Instant::now();
+        w2.shutdown(true);
+        assert!(t1.elapsed() < Duration::from_secs(5), "shutdown(true) must wake and join worker");
+        assert!(w2.handle.lock().unwrap().is_none());
+
+        // 3. `Drop` wakes and joins a 60s sleeping worker promptly (verified via `Arc::strong_count` on `mu`).
+        let w3 = GroupedSyncWorker::start(Arc::downgrade(&db.lifecycle), Duration::from_secs(60)).unwrap();
+        let mu_probe = Arc::downgrade(&w3.mu);
+        let t2 = std::time::Instant::now();
+        drop(w3);
+        assert!(t2.elapsed() < Duration::from_secs(5), "Drop must wake and join worker");
+        assert_eq!(mu_probe.strong_count(), 0, "worker thread must have exited before Drop returned");
+
         db.close().unwrap();
     }
 }

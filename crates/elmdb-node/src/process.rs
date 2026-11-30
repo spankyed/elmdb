@@ -1,7 +1,8 @@
 //! One elmdb binary per process. Claims are kernel-owned and disappear at process exit or `SIGKILL`:
-//! - Unix (macOS & Linux): a per-open-file-description `flock(LOCK_EX | LOCK_NB)` lock on a
-//!   process-identity-scoped claim file (derived from kernel process start time on macOS and
-//!   `AT_RANDOM` on Linux), with zero Mach port collisions and zero binary-loader symbol hacks.
+//! - Linux: an abstract Unix socket derived from `AT_RANDOM` + PID (zero filesystem dependencies).
+//! - macOS / other Unix: a per-open-file-description `flock(LOCK_EX | LOCK_NB)` lock on a
+//!   process-identity-scoped claim file derived from kernel process start time (`proc_pidinfo`),
+//!   with zero Mach port collisions and zero binary-loader symbol hacks.
 //! - Windows: a per-process named event (`CreateEventW`) scoped by PID + kernel process creation time.
 
 use std::io;
@@ -11,21 +12,58 @@ use napi::Result;
 
 use crate::Code;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+type Claim = std::os::unix::net::UnixDatagram;
+#[cfg(all(unix, not(target_os = "linux")))]
 type Claim = UnixFlockClaim;
 #[cfg(windows)]
 type Claim = std::os::windows::io::OwnedHandle;
 #[cfg(not(any(unix, windows)))]
 type Claim = ();
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+fn claim_address() -> io::Result<std::os::unix::net::SocketAddr> {
+    use std::os::linux::net::SocketAddrExt;
+
+    use sha2::{Digest, Sha256};
+    // AT_RANDOM is installed by the ELF loader and shared by every binary in this process. Hash its 16 bytes:
+    // publishing them directly would expose random material also used by libc's stack protector. Including the PID
+    // distinguishes forked children; fresh exec randomness distinguishes equal PIDs in containers sharing a netns.
+    // SAFETY: getauxval has no pointer arguments. A nonzero AT_RANDOM points to 16 loader-owned bytes that remain
+    // live for the process lifetime. No environment variable or /proc read supplies this address.
+    let random = unsafe { libc::getauxval(libc::AT_RANDOM) } as *const u8;
+    if random.is_null() {
+        return Err(io::Error::other("the ELF loader did not supply process identity randomness"));
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"elmdb-binding-process-claim-v2");
+    // SAFETY: the non-null loader-owned AT_RANDOM region contains exactly 16 readable bytes, as specified above.
+    digest.update(unsafe { std::slice::from_raw_parts(random, 16) });
+    digest.update(std::process::id().to_ne_bytes());
+    let mut name = b"elmdb-binding-".to_vec();
+    name.extend_from_slice(&digest.finalize());
+    std::os::unix::net::SocketAddr::from_abstract_name(name)
+}
+
+#[cfg(target_os = "linux")]
+fn acquire_claim() -> io::Result<Claim> {
+    Claim::bind_addr(&claim_address()?).map_err(|error| {
+        if error.kind() == io::ErrorKind::AddrInUse {
+            io::Error::new(io::ErrorKind::WouldBlock, "the process is already claimed")
+        } else {
+            error
+        }
+    })
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
 #[derive(Debug)]
 struct UnixFlockClaim {
     file: std::fs::File,
     path: std::path::PathBuf,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn same_file_inode(file: &std::fs::File, path: &std::path::Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     match (file.metadata(), std::fs::metadata(path)) {
@@ -34,7 +72,7 @@ fn same_file_inode(file: &std::fs::File, path: &std::path::Path) -> bool {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 impl Drop for UnixFlockClaim {
     fn drop(&mut self) {
         // Unlink strictly BEFORE releasing `flock` / closing `fd` (and only if the path still points
@@ -45,7 +83,7 @@ impl Drop for UnixFlockClaim {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn unix_claim_dir() -> std::path::PathBuf {
     #[cfg(target_os = "macos")]
     {
@@ -62,13 +100,6 @@ fn unix_claim_dir() -> std::path::PathBuf {
             if p.is_dir() {
                 return p;
             }
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let tmp = std::path::Path::new("/tmp");
-        if tmp.is_dir() {
-            return tmp.to_path_buf();
         }
     }
     std::env::temp_dir()
@@ -93,29 +124,12 @@ fn process_identity_bytes() -> io::Result<Vec<u8>> {
     Ok(pid.to_ne_bytes().to_vec())
 }
 
-#[cfg(target_os = "linux")]
-fn process_identity_bytes() -> io::Result<Vec<u8>> {
-    // AT_RANDOM is installed by the ELF loader and shared by every binary in this process. Including
-    // PID distinguishes forked children; fresh exec randomness distinguishes equal PIDs across runs.
-    // SAFETY: getauxval has no pointer arguments. A nonzero AT_RANDOM points to 16 loader-owned bytes
-    // that remain live for the process lifetime.
-    let random = unsafe { libc::getauxval(libc::AT_RANDOM) } as *const u8;
-    if random.is_null() {
-        return Err(io::Error::other("the ELF loader did not supply process identity randomness"));
-    }
-    let mut out = Vec::with_capacity(20);
-    // SAFETY: the non-null loader-owned AT_RANDOM region contains exactly 16 readable bytes.
-    out.extend_from_slice(unsafe { std::slice::from_raw_parts(random, 16) });
-    out.extend_from_slice(&std::process::id().to_ne_bytes());
-    Ok(out)
-}
-
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 fn process_identity_bytes() -> io::Result<Vec<u8>> {
     Ok(std::process::id().to_ne_bytes().to_vec())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn claim_file_path() -> io::Result<std::path::PathBuf> {
     use sha2::{Digest, Sha256};
 
@@ -133,7 +147,7 @@ fn claim_file_path() -> io::Result<std::path::PathBuf> {
     Ok(dir.join(format!("elmdb-claim-{}-{hex}.lock", std::process::id())))
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn sweep_dead_pid_claim_files(dir: &std::path::Path, my_pid: u32) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -167,7 +181,7 @@ fn sweep_dead_pid_claim_files(dir: &std::path::Path, my_pid: u32) {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn acquire_claim() -> io::Result<Claim> {
     use std::os::fd::AsRawFd;
 

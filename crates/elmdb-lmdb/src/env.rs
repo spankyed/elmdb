@@ -656,11 +656,7 @@ impl Drop for LmdbEnvInner {
         // LMDB leaves `env->me_map` non-null; calling `mdb_env_close` would `UnmapViewOfFile`
         // that freed VA a second time (potentially unmapping a live unrelated view). Skip closing
         // the broken handle on fatal Windows remap failure rather than risking process-wide UAF.
-        #[cfg(windows)]
-        let skip_close = self.map_broken.load(Ordering::Acquire);
-        #[cfg(not(windows))]
-        let skip_close = false;
-        if !skip_close {
+        let close_env = || {
             let ptr = self.env.swap(ptr::null_mut(), Ordering::AcqRel);
             if !ptr.is_null() {
                 // SAFETY: `LmdbEnvInner` is held inside `Arc`, so `Drop` only runs after every
@@ -669,7 +665,13 @@ impl Drop for LmdbEnvInner {
                     ffi::mdb_env_close(ptr);
                 }
             }
+        };
+        #[cfg(windows)]
+        if !self.map_broken.load(Ordering::Acquire) {
+            close_env();
         }
+        #[cfg(not(windows))]
+        close_env();
         // Close the macOS write semaphore and `lock.mdb` descriptor strictly AFTER `mdb_env_close`
         // so `close(fd)` can never strip LMDB's live `fcntl(F_RDLCK)` on `lock.mdb`.
         #[cfg(target_os = "macos")]
@@ -708,32 +710,22 @@ struct OpenedRawEnv {
     ro_mapped_len: u64,
 }
 
+#[inline]
+fn is_ro_open_lock_ignorable(kind: std::io::ErrorKind, allow_not_found: bool) -> bool {
+    matches!(kind, std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem)
+        || (allow_not_found && kind == std::io::ErrorKind::NotFound)
+}
+
 fn acquire_open_lock_shared(dir: &Path, read_only: bool) -> Result<Option<fs::File>, StorageError> {
     let lock_path = dir.join(OPEN_LOCK_NAME);
     if read_only {
         match fs::File::open(&lock_path) {
             Ok(file) => match file.lock_shared() {
                 Ok(()) => Ok(Some(file)),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-                    ) =>
-                {
-                    Ok(None)
-                }
+                Err(e) if is_ro_open_lock_ignorable(e.kind(), false) => Ok(None),
                 Err(e) => Err(e.into()),
             },
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound
-                        | std::io::ErrorKind::PermissionDenied
-                        | std::io::ErrorKind::ReadOnlyFilesystem
-                ) =>
-            {
-                Ok(None)
-            }
+            Err(e) if is_ro_open_lock_ignorable(e.kind(), true) => Ok(None),
             Err(e) => Err(e.into()),
         }
     } else {
@@ -754,6 +746,53 @@ fn try_open_lock_exclusive(dir: &Path) -> Result<fs::File, StorageError> {
         ))),
         Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
     }
+}
+
+fn evaluate_pre_open_meta_rollback(
+    m0: Option<crate::meta::MetaPageInfo>,
+    m1: Option<crate::meta::MetaPageInfo>,
+    len: u64,
+    durable: &elmdb_storage::SyncSlot,
+    psize: u64,
+    fsync_failed: bool,
+) -> Result<bool, StorageError> {
+    // Never mask total meta-page destruction (`(None, None)`) or genuine storage rollback
+    // (`max(m0, m1) < durable.txnid` with both meta pages intact) by stamping `sealed_meta`
+    // over a corrupted or stale-snapshot `data.mdb`!
+    match (m0, m1) {
+        (None, None) => {
+            return Err(StorageError::Corrupted("neither LMDB meta page 0 nor page 1 is valid".into()));
+        }
+        (Some(a), Some(b)) if a.txnid.max(b.txnid) < durable.txnid => {
+            return Err(StorageError::Corrupted(format!(
+                "storage rollback detected: observed txnid {} < durable txnid {}",
+                a.txnid.max(b.txnid),
+                durable.txnid
+            )));
+        }
+        _ => {}
+    }
+    let max_pgno = len.checked_div(psize).unwrap_or(0);
+    let meta_bad_or_ahead = |m: Option<crate::meta::MetaPageInfo>| -> bool {
+        match m {
+            None => true,
+            Some(info) => {
+                info.txnid > durable.txnid
+                    || (info.txnid == durable.txnid && info.roots_sha256 != durable.roots_sha256)
+                    || (info.main_root != u64::MAX && info.main_root >= max_pgno)
+                    || (info.free_root != u64::MAX && info.free_root >= max_pgno)
+            }
+        }
+    };
+    // Trigger rollback if fsync failed OR either meta page is torn/ahead/past-EOF OR active doesn't match seal.
+    let active_matches_seal = match (m0, m1) {
+        (Some(a), Some(b)) => {
+            let active = if b.txnid > a.txnid { b } else { a };
+            active.txnid == durable.txnid && active.roots_sha256 == durable.roots_sha256
+        }
+        _ => false,
+    };
+    Ok(fsync_failed || meta_bad_or_ahead(m0) || meta_bad_or_ahead(m1) || !active_matches_seal)
 }
 
 /// Checks `synced.v2` and `.elmdb-fsync-failed` *before* `mdb_env_open` so that if a reboot or
@@ -778,14 +817,7 @@ fn maybe_pre_open_rollback(
     let _sidecar_lock = if read_only {
         match vfs.lock_file_shared_if_exists(&sidecar_lock_path) {
             Ok(g) => g,
-            Err(StorageError::Io(ref e))
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-                ) =>
-            {
-                None
-            }
+            Err(StorageError::Io(ref e)) if is_ro_open_lock_ignorable(e.kind(), false) => None,
             Err(e) => return Err(e),
         }
     } else {
@@ -818,44 +850,8 @@ fn maybe_pre_open_rollback(
     }
 
     let (m0, m1, len) = read_both_meta_pages(&data_mdb)?;
-    // Never mask total meta-page destruction (`(None, None)`) or genuine storage rollback
-    // (`max(m0, m1) < durable.txnid` with both meta pages intact) by stamping `sealed_meta`
-    // over a corrupted or stale-snapshot `data.mdb`!
-    match (m0, m1) {
-        (None, None) => {
-            return Err(StorageError::Corrupted("neither LMDB meta page 0 nor page 1 is valid".into()));
-        }
-        (Some(a), Some(b)) if a.txnid.max(b.txnid) < durable.txnid => {
-            return Err(StorageError::Corrupted(format!(
-                "storage rollback detected: observed txnid {} < durable txnid {}",
-                a.txnid.max(b.txnid),
-                durable.txnid
-            )));
-        }
-        _ => {}
-    }
     let psize = u64::from(sealed_meta.page_size);
-    let max_pgno = len.checked_div(psize).unwrap_or(0);
-    let meta_bad_or_ahead = |m: Option<crate::meta::MetaPageInfo>| -> bool {
-        match m {
-            None => true,
-            Some(info) => {
-                info.txnid > durable.txnid
-                    || (info.txnid == durable.txnid && info.roots_sha256 != durable.roots_sha256)
-                    || (info.main_root != u64::MAX && info.main_root >= max_pgno)
-                    || (info.free_root != u64::MAX && info.free_root >= max_pgno)
-            }
-        }
-    };
-    // Trigger rollback if fsync failed OR either meta page is torn/ahead/past-EOF OR active doesn't match seal.
-    let active_matches_seal = match (m0, m1) {
-        (Some(a), Some(b)) => {
-            let active = if b.txnid > a.txnid { b } else { a };
-            active.txnid == durable.txnid && active.roots_sha256 == durable.roots_sha256
-        }
-        _ => false,
-    };
-    let need_rollback = fsync_failed || meta_bad_or_ahead(m0) || meta_bad_or_ahead(m1) || !active_matches_seal;
+    let need_rollback = evaluate_pre_open_meta_rollback(m0, m1, len, &durable, psize, fsync_failed)?;
     if !need_rollback {
         return Ok(false);
     }
@@ -1142,7 +1138,8 @@ impl LmdbStore {
             if rc == ffi::MDB_READERS_FULL {
                 let mut dead: libc::c_int = 0;
                 // SAFETY: Reclaim stale reader slots and retry once after removing any partial `data.mdb`.
-                if unsafe { ffi::mdb_reader_check(self.inner.env_ptr(), &mut dead) } == ffi::MDB_SUCCESS && dead > 0 {
+                let check_rc = unsafe { ffi::mdb_reader_check(self.inner.env_ptr(), &mut dead) };
+                if should_retry_copy_after_reader_check(check_rc, dead) {
                     let _ = fs::remove_file(&copied_data);
                     rc = unsafe { ffi::mdb_env_copy2(self.inner.env_ptr(), c_path.as_ptr(), ffi::MDB_CP_COMPACT) };
                 }
@@ -1420,8 +1417,8 @@ impl LmdbStore {
             // another L2 acquisition or `DbiPublishGate::write()`.
             drop(ro);
             let outcome = self.discover_subdbs_from_main(&missing)?;
-            known_non_subdbs.extend(outcome.non_subdb_keys);
-            if outcome.opened == 0 && missing.iter().all(|m| !known_non_subdbs.contains(m)) {
+            known_non_subdbs.extend(outcome.non_subdb_keys.iter().cloned());
+            if outcome.opened == 0 && outcome.non_subdb_keys.is_empty() {
                 return Err(StorageError::InvalidState(format!(
                     "could not resolve sub-DBs during RO logical snapshot backup: {missing:?}"
                 )));
@@ -1891,13 +1888,12 @@ impl KvStore for LmdbStore {
         // Re-read `me_mapsize` in case LMDB clamped `aligned` upward to `minsize`.
         let mut after_info = std::mem::MaybeUninit::<ffi::MDB_envinfo>::uninit();
         // SAFETY: `self.inner.env_ptr()` is open and remapped.
-        let actual = if unsafe { ffi::mdb_env_info(self.inner.env_ptr(), after_info.as_mut_ptr()) } == ffi::MDB_SUCCESS
-        {
-            // SAFETY: `mdb_env_info` succeeded.
-            unsafe { after_info.assume_init() }.me_mapsize
-        } else {
-            aligned
-        };
+        let info_rc = unsafe { ffi::mdb_env_info(self.inner.env_ptr(), after_info.as_mut_ptr()) };
+        if info_rc != ffi::MDB_SUCCESS {
+            return Err(map_mdb_err(info_rc, aligned, self.inner.max_dbs));
+        }
+        // SAFETY: `mdb_env_info` succeeded.
+        let actual = unsafe { after_info.assume_init() }.me_mapsize;
         self.inner.map_size.store(actual, Ordering::Release);
         if pin_after {
             self.inner.acquire_pin_retrying_resize_under_write()?;
@@ -2145,6 +2141,11 @@ impl KvStore for LmdbStore {
     fn copy_compacted_with_meta(&self, target_dir: &Path) -> Result<(CommitReceipt, Option<SealedMeta>), StorageError> {
         LmdbStore::copy_compacted_with_meta(self, target_dir)
     }
+}
+
+#[inline]
+fn should_retry_copy_after_reader_check(check_rc: libc::c_int, dead: libc::c_int) -> bool {
+    check_rc == ffi::MDB_SUCCESS && dead > 0
 }
 
 fn path_to_cstring(path: &Path) -> Result<CString, StorageError> {
@@ -2612,6 +2613,7 @@ mod tests {
     #[test]
     fn copy_logical_snapshot_ro_discovers_new_subdbs_and_skips_non_subdb_main_keys() {
         use elmdb_storage::{DbFlags, DurabilityGate, DurabilityMode, KvRead, OsVfs};
+        use lmdb_master_sys as ffi;
 
         let src_dir = tempfile::tempdir().unwrap();
         let dst_dir = tempfile::tempdir().unwrap();
@@ -2622,6 +2624,19 @@ mod tests {
             let s1 = w.open_subdb("s1", DbFlags::DEFAULT).unwrap();
             w.put(s1, b"k1", b"v1").unwrap();
             w.commit().unwrap();
+            // Insert a plain non-subdb key directly into MAIN_DBI to exercise non-subdb skipping in discovery!
+            let _mg = gate.store().lock_map_read();
+            let mut raw_txn: *mut ffi::MDB_txn = std::ptr::null_mut();
+            let mut k = ffi::MDB_val { mv_size: 14, mv_data: b"plain_main_key".as_ptr().cast_mut().cast() };
+            let mut v = ffi::MDB_val { mv_size: 11, mv_data: b"not-a-subdb".as_ptr().cast_mut().cast() };
+            // SAFETY: live env pointer guarded by `_mg`, single-threaded test.
+            unsafe {
+                assert_eq!(ffi::mdb_txn_begin(gate.store().inner.env_ptr(), std::ptr::null_mut(), 0, &mut raw_txn), 0);
+                assert_eq!(ffi::mdb_put(raw_txn, gate.store().inner.main_dbi(), &mut k, &mut v, 0), 0);
+                assert_eq!(ffi::mdb_txn_commit(raw_txn), 0);
+            }
+            drop(_mg);
+            gate.sync().unwrap();
         }
         let ro_store =
             LmdbStore::open(src_dir.path(), LmdbConfig { read_only: true, ..LmdbConfig::default() }).unwrap();
@@ -2637,5 +2652,188 @@ mod tests {
         let tx = verify.begin_read().unwrap();
         let s1 = verify.open_subdb_ro(&tx, "s1", DbFlags::DEFAULT).unwrap().expect("s1 discovered and copied");
         assert_eq!(tx.get(s1, b"k1").unwrap(), Some(b"v1".as_slice()));
+    }
+
+    #[test]
+    fn stack1_lmdb_mutant_kill_open_lock_pre_open_rollback_reader_check_and_roots() {
+        use std::io::ErrorKind;
+
+        use elmdb_storage::{BootId, DbFlags, DurabilityMode, KvRead, KvStore, SEALED_META_BYTES, SyncSlot};
+        use lmdb_master_sys as ffi;
+
+        // 1. `is_ro_open_lock_ignorable` & `should_retry_copy_after_reader_check`.
+        assert!(super::is_ro_open_lock_ignorable(ErrorKind::PermissionDenied, false));
+        assert!(super::is_ro_open_lock_ignorable(ErrorKind::ReadOnlyFilesystem, false));
+        assert!(!super::is_ro_open_lock_ignorable(ErrorKind::NotFound, false));
+        assert!(super::is_ro_open_lock_ignorable(ErrorKind::NotFound, true));
+        assert!(!super::is_ro_open_lock_ignorable(ErrorKind::BrokenPipe, true));
+
+        assert!(super::should_retry_copy_after_reader_check(ffi::MDB_SUCCESS, 1));
+        assert!(!super::should_retry_copy_after_reader_check(ffi::MDB_SUCCESS, 0));
+        assert!(!super::should_retry_copy_after_reader_check(ffi::MDB_SUCCESS, -1));
+        assert!(!super::should_retry_copy_after_reader_check(ffi::MDB_INVALID, 1));
+
+        // 2. `evaluate_pre_open_meta_rollback` boundary matrix.
+        let mk = |slot: u8, txnid: u64, roots: [u8; 32], main_root: u64, free_root: u64| crate::meta::MetaPageInfo {
+            slot,
+            page_size: 4096,
+            map_size: 16384,
+            free_root,
+            main_root,
+            last_pg: 3,
+            txnid,
+            roots_sha256: roots,
+            raw_meta: [0u8; SEALED_META_BYTES],
+        };
+        let seal =
+            SyncSlot { seq: 1, txnid: 5, boot_id: BootId([0x11; 16]), roots_sha256: [0xAA; 32], sealed_meta: None };
+        assert!(matches!(
+            super::evaluate_pre_open_meta_rollback(None, None, 16384, &seal, 4096, false),
+            Err(StorageError::Corrupted(_))
+        ));
+        let m_old0 = mk(0, 3, [0x01; 32], 2, u64::MAX);
+        let m_old1 = mk(1, 4, [0x02; 32], 2, u64::MAX);
+        assert!(matches!(
+            super::evaluate_pre_open_meta_rollback(Some(m_old0), Some(m_old1), 16384, &seal, 4096, false),
+            Err(StorageError::Corrupted(_))
+        ));
+        let m_match0 = mk(0, 4, [0x02; 32], 2, u64::MAX);
+        let m_match1 = mk(1, 5, [0xAA; 32], 2, u64::MAX);
+        assert!(
+            !super::evaluate_pre_open_meta_rollback(Some(m_match0), Some(m_match1), 16384, &seal, 4096, false).unwrap()
+        );
+        assert!(
+            super::evaluate_pre_open_meta_rollback(Some(m_match0), Some(m_match1), 16384, &seal, 4096, true).unwrap()
+        );
+        // Ahead txnid with same roots -> needs rollback!
+        let m_ahead = mk(0, 6, [0xAA; 32], 2, u64::MAX);
+        assert!(
+            super::evaluate_pre_open_meta_rollback(Some(m_ahead), Some(m_match1), 16384, &seal, 4096, false).unwrap()
+        );
+        // Same txnid with mismatched roots -> needs rollback!
+        let m_bad_roots = mk(1, 5, [0xBB; 32], 2, u64::MAX);
+        assert!(
+            super::evaluate_pre_open_meta_rollback(Some(m_match0), Some(m_bad_roots), 16384, &seal, 4096, false)
+                .unwrap()
+        );
+        // Past-EOF main_root (4 >= max_pgno=4) and past-EOF free_root (4 >= max_pgno=4) -> needs rollback!
+        let m_eof_main = mk(0, 4, [0x02; 32], 4, u64::MAX);
+        assert!(
+            super::evaluate_pre_open_meta_rollback(Some(m_eof_main), Some(m_match1), 16384, &seal, 4096, false)
+                .unwrap()
+        );
+        let m_eof_free = mk(0, 4, [0x02; 32], 2, 4);
+        assert!(
+            super::evaluate_pre_open_meta_rollback(Some(m_eof_free), Some(m_match1), 16384, &seal, 4096, false)
+                .unwrap()
+        );
+        // Torn slot 0 (`(None, Some(m_match1))`) -> needs rollback!
+        assert!(super::evaluate_pre_open_meta_rollback(None, Some(m_match1), 16384, &seal, 4096, false).unwrap());
+        // Active slot is 0 (`m0.txnid > m1.txnid`) matching seal -> clean!
+        let m_a0 = mk(0, 5, [0xAA; 32], 2, u64::MAX);
+        let m_a1 = mk(1, 4, [0x02; 32], 2, u64::MAX);
+        assert!(!super::evaluate_pre_open_meta_rollback(Some(m_a0), Some(m_a1), 16384, &seal, 4096, false).unwrap());
+
+        // 3. `open_lock` held shared while open (`try_open_lock_exclusive` -> `DatabaseLocked`), released on drop,
+        //    `roots_sha256` matches active receipt, `reader_check()` returns 0 when clean, `rollback_to_sealed_meta` works,
+        //    and `maybe_pre_open_rollback` returns false on empty file & Err(Corrupted) on corrupt sidecar!
+        let dir = tempfile::tempdir().unwrap();
+        // Empty `data.mdb` (exists with 0 bytes) -> `maybe_pre_open_rollback` returns Ok(false).
+        std::fs::write(dir.path().join("data.mdb"), b"").unwrap();
+        assert!(!super::maybe_pre_open_rollback(dir.path(), BootId([1; 16]), DurabilityMode::Grouped, false).unwrap());
+        std::fs::remove_file(dir.path().join("data.mdb")).unwrap();
+
+        let store = LmdbStore::open(dir.path(), LmdbConfig::default()).unwrap();
+        let (gate, _) =
+            elmdb_storage::DurabilityGate::open(store, elmdb_storage::OsVfs::new(), dir.path(), DurabilityMode::Unsafe)
+                .unwrap();
+        let store = gate.store();
+        assert!(
+            matches!(super::try_open_lock_exclusive(dir.path()), Err(StorageError::DatabaseLocked(_))),
+            "live LmdbStore must hold elmdb.open.lock shared"
+        );
+        let db = {
+            let mut rw = gate.begin_write().unwrap();
+            let db = rw.open_subdb("kv", DbFlags::DEFAULT).unwrap();
+            rw.put(db, b"k", b"v1").unwrap();
+            rw.commit().unwrap();
+            db
+        };
+        let (r1, meta1) = store.active_receipt_with_meta().unwrap();
+        assert_eq!(store.roots_sha256().unwrap(), r1.roots_sha256);
+        assert_ne!(r1.roots_sha256, [0u8; 32]);
+        assert_ne!(r1.roots_sha256, [1u8; 32]);
+        assert_eq!(store.reader_check().unwrap(), 0);
+
+        {
+            let mut rw2 = gate.begin_write().unwrap();
+            rw2.put(db, b"k", b"v2").unwrap();
+            rw2.commit().unwrap();
+        }
+        let slot1 = SyncSlot {
+            seq: 1,
+            txnid: r1.txnid,
+            boot_id: BootId([1; 16]),
+            roots_sha256: r1.roots_sha256,
+            sealed_meta: meta1,
+        };
+        // Hardlink `lock.mdb` before rollback so we can verify `mdb_env_close(old_env)` released its fcntl lock!
+        #[cfg(unix)]
+        let old_lock_link = dir.path().join("old_lock_check.mdb");
+        #[cfg(unix)]
+        std::fs::hard_link(dir.path().join("lock.mdb"), &old_lock_link).unwrap();
+        {
+            let wg = store.lock_map_write();
+            store.rollback_to_sealed_meta(&wg, &slot1).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "env::tests::child_verify_lock_mdb_unlocked_helper", "--ignored", "--nocapture"])
+                .env("ELMDB_LOCK_CHECK_PATH", &old_lock_link)
+                .status()
+                .unwrap();
+            assert!(status.success(), "rollback_to_sealed_meta must close old MDB_env and release its lock.mdb");
+            let _ = std::fs::remove_file(&old_lock_link);
+        }
+        let ro = store.begin_read().unwrap();
+        let db_ro = store.open_subdb_ro(&ro, "kv", DbFlags::DEFAULT).unwrap().unwrap();
+        assert_eq!(ro.get(db_ro, b"k").unwrap(), Some(b"v1".as_slice()));
+        drop(ro);
+        drop(gate);
+
+        // Once dropped, `elmdb.open.lock` AND LMDB's `fcntl` lock on `lock.mdb` are released cleanly!
+        let _excl = super::try_open_lock_exclusive(dir.path()).expect("open_lock released on drop");
+        drop(_excl);
+        #[cfg(unix)]
+        {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "env::tests::child_verify_lock_mdb_unlocked_helper", "--ignored", "--nocapture"])
+                .env("ELMDB_LOCK_CHECK_PATH", dir.path().join("lock.mdb"))
+                .status()
+                .unwrap();
+            assert!(status.success(), "mdb_env_close must release LMDB's fcntl lock on lock.mdb during Drop");
+        }
+
+        // Corrupt non-empty sidecar -> `maybe_pre_open_rollback` fails closed with Corrupted.
+        std::fs::write(dir.path().join(elmdb_storage::SYNC_SIDECAR_NAME), vec![0xFFu8; 8192]).unwrap();
+        assert!(matches!(
+            super::maybe_pre_open_rollback(dir.path(), BootId([2; 16]), DurabilityMode::Grouped, false),
+            Err(StorageError::Corrupted(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "child process helper invoked by stack1_lmdb_mutant_kill_open_lock_pre_open_rollback_reader_check_and_roots"]
+    fn child_verify_lock_mdb_unlocked_helper() {
+        use std::os::fd::AsRawFd;
+        let path = std::env::var("ELMDB_LOCK_CHECK_PATH").expect("ELMDB_LOCK_CHECK_PATH");
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).expect("open lock.mdb");
+        let fl =
+            libc::flock { l_start: 0, l_len: 0, l_pid: 0, l_type: libc::F_WRLCK as _, l_whence: libc::SEEK_SET as _ };
+        // SAFETY: `file` is open and `fl` is a valid initialized `libc::flock`.
+        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &fl) };
+        assert_eq!(rc, 0, "expected exclusive fcntl lock on lock.mdb to succeed after parent dropped LmdbStore");
     }
 }

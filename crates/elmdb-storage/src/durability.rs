@@ -114,20 +114,17 @@ pub fn read_best_sync_slot(bytes: &[u8]) -> (u8, Option<SyncSlot>, bool) {
     if bytes.is_empty() {
         return (0, None, true);
     }
-    let mut valid_slots = 0u8;
-    let mut best: Option<SyncSlot> = None;
-    for slot_idx in 0..2 {
+    let decode_at = |slot_idx: usize| -> Option<SyncSlot> {
         let start = slot_idx * SYNC_SLOT_BYTES;
-        if bytes.len() >= start + SLOT_DIGEST_END
-            && let Some(slot) = SyncSlot::decode(&bytes[start..bytes.len().min(start + SYNC_SLOT_BYTES)])
-            && slot.seq % 2 == slot_idx as u64
-        {
-            valid_slots += 1;
-            if best.is_none_or(|prev| slot.seq > prev.seq) {
-                best = Some(slot);
-            }
-        }
-    }
+        (bytes.len() >= start + SLOT_DIGEST_END)
+            .then(|| SyncSlot::decode(&bytes[start..bytes.len().min(start + SYNC_SLOT_BYTES)]))
+            .flatten()
+            .filter(|slot| slot.seq % 2 == slot_idx as u64)
+    };
+    let s0 = decode_at(0);
+    let s1 = decode_at(1);
+    let valid_slots = u8::from(s0.is_some()) + u8::from(s1.is_some());
+    let best = [s0, s1].into_iter().flatten().max_by_key(|s| s.seq);
     (valid_slots, best, false)
 }
 
@@ -212,6 +209,61 @@ pub struct DurabilityGate<S: KvStore, V: Vfs> {
     has_durable: AtomicBool,
     poisoned: AtomicBool,
     poison_reason: MetaLock<Option<String>>,
+}
+
+#[inline]
+fn should_skip_fsync_failed_marker(read_only: bool, mode: DurabilityMode) -> bool {
+    read_only || mode == DurabilityMode::Unsafe
+}
+
+#[inline]
+fn has_unsynced_tip(tip: u64, durable: u64, has_durable: bool) -> bool {
+    tip > durable || (tip > 0 && !has_durable)
+}
+
+#[inline]
+fn is_corrupt_sidecar_for_recover(
+    mode: DurabilityMode,
+    sidecar_exists: bool,
+    empty_file: bool,
+    valid_slots: u8,
+) -> bool {
+    mode != DurabilityMode::Unsafe && sidecar_exists && !empty_file && valid_slots == 0
+}
+
+#[inline]
+fn evaluate_rollback_needed(
+    observed_txnid: u64,
+    observed_roots: [u8; 32],
+    durable: &SyncSlot,
+    current_boot: BootId,
+    fsync_failed: bool,
+) -> Result<bool, StorageError> {
+    if observed_txnid < durable.txnid {
+        return Err(StorageError::Corrupted(format!(
+            "storage rollback detected: observed txnid {observed_txnid} < durable txnid {}",
+            durable.txnid
+        )));
+    }
+    let boot_changed = durable.boot_id != current_boot;
+    let ahead_or_mismatched = observed_txnid > durable.txnid || observed_roots != durable.roots_sha256;
+    Ok(fsync_failed || (boot_changed && ahead_or_mismatched))
+}
+
+#[inline]
+fn receipt_matches_slot(receipt: &CommitReceipt, slot: &SyncSlot) -> bool {
+    receipt.txnid == slot.txnid && receipt.roots_sha256 == slot.roots_sha256
+}
+
+#[inline]
+fn next_alternating_slot_seq(best_seq: u64, next_seq: u64) -> u64 {
+    let candidate = best_seq.saturating_add(1).max(next_seq);
+    if candidate % 2 == best_seq % 2 { candidate.saturating_add(1) } else { candidate }
+}
+
+#[inline]
+fn freelist_backpressure_ceiling(min_bytes: u64, file_size: u64) -> u64 {
+    min_bytes.max(file_size / 4)
 }
 
 impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
@@ -309,7 +361,7 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
         }
         let tip = self.store.last_txnid()?;
         let durable = self.last_durable_txnid.load(Ordering::Acquire);
-        Ok(tip > durable || (tip > 0 && !self.has_durable.load(Ordering::Acquire)))
+        Ok(has_unsynced_tip(tip, durable, self.has_durable.load(Ordering::Acquire)))
     }
 
     /// Configures the minimum retained freelist bytes ceiling in `Grouped` mode
@@ -544,7 +596,7 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
 
         // Read the sidecar and fsync-failure marker strictly BEFORE `active_receipt()`.
         let (sidecar_exists, valid_slots, best, empty_file) = self.read_sidecar_best()?;
-        if self.mode != DurabilityMode::Unsafe && sidecar_exists && !empty_file && valid_slots == 0 {
+        if is_corrupt_sidecar_for_recover(self.mode, sidecar_exists, empty_file, valid_slots) {
             return Err(StorageError::Corrupted(
                 "durability sidecar exists but neither 4 KiB slot has a valid checksum".into(),
             ));
@@ -607,16 +659,9 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
             ));
         };
 
-        if observed_txnid < durable.txnid {
-            return Err(StorageError::Corrupted(format!(
-                "storage rollback detected: observed txnid {observed_txnid} < durable txnid {}",
-                durable.txnid
-            )));
-        }
-
         let boot_changed = durable.boot_id != current_boot;
-        let ahead_or_mismatched = observed_txnid > durable.txnid || observed_roots != durable.roots_sha256;
-        let need_rollback = fsync_failed || (boot_changed && ahead_or_mismatched);
+        let need_rollback =
+            evaluate_rollback_needed(observed_txnid, observed_roots, &durable, current_boot, fsync_failed)?;
 
         if need_rollback {
             if self.read_only {
@@ -643,16 +688,13 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
             let still_fsync_failed = self.vfs.exists(&self.fsync_failed_path);
             let seal = disk_best.unwrap_or(durable);
             let cur_receipt = self.store.active_receipt()?;
-            let still_boot_changed = seal.boot_id != current_boot;
-            let still_ahead_or_mismatched =
-                cur_receipt.txnid > seal.txnid || cur_receipt.roots_sha256 != seal.roots_sha256;
-            if cur_receipt.txnid < seal.txnid {
-                return Err(StorageError::Corrupted(format!(
-                    "storage rollback detected: observed txnid {} < durable txnid {}",
-                    cur_receipt.txnid, seal.txnid
-                )));
-            }
-            let still_need_rollback = still_fsync_failed || (still_boot_changed && still_ahead_or_mismatched);
+            let still_need_rollback = evaluate_rollback_needed(
+                cur_receipt.txnid,
+                cur_receipt.roots_sha256,
+                &seal,
+                current_boot,
+                still_fsync_failed,
+            )?;
             if !still_need_rollback {
                 // A peer process already rolled back and re-stamped `current_boot` in the gap;
                 // release L2 write and finish normal recovery cleanly under the updated state.
@@ -667,7 +709,7 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
 
             self.store.rollback_to_sealed_meta(&map_write, &seal)?;
             let post_receipt = self.store.active_receipt()?;
-            if post_receipt.txnid != seal.txnid || post_receipt.roots_sha256 != seal.roots_sha256 {
+            if !receipt_matches_slot(&post_receipt, &seal) {
                 return Err(StorageError::Corrupted(format!(
                     "rollback verification failed: expected txnid {}, got {}",
                     seal.txnid, post_receipt.txnid
@@ -894,7 +936,7 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
     }
 
     fn persist_fsync_failed_marker(&self, reason: &str) {
-        if self.read_only || self.mode == DurabilityMode::Unsafe {
+        if should_skip_fsync_failed_marker(self.read_only, self.mode) {
             return;
         }
         let payload = format!("fsync-failed: {reason}\n");
@@ -1002,10 +1044,7 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
         }
 
         let seq = match disk_best {
-            Some(best) => {
-                let candidate = best.seq.saturating_add(1).max(state.next_seq);
-                if candidate % 2 == best.seq % 2 { candidate.saturating_add(1) } else { candidate }
-            }
+            Some(best) => next_alternating_slot_seq(best.seq, state.next_seq),
             None => state.next_seq,
         };
         let slot = SyncSlot {
@@ -1385,17 +1424,15 @@ impl<'a, S: KvStore + 'a, V: Vfs> GatedWriteTxn<'a, S, V> {
             let min_bytes = gate.freelist_backpressure_min_bytes.load(Ordering::Acquire);
             if min_bytes > 0
                 && let Ok((retained_bytes, file_size)) = gate.store.freelist_bytes_for_backpressure(&map_guard)
+                && retained_bytes >= freelist_backpressure_ceiling(min_bytes, file_size)
             {
-                let ceiling = min_bytes.max(file_size / 4);
-                if retained_bytes >= ceiling {
-                    let (_, adopt) = gate.persist_durable_locked(
-                        self.writer_guard.state_mut(),
-                        MapWitness::Read(&map_guard),
-                        Some(receipt.txnid),
-                        true,
-                    )?;
-                    need_grouped_adopt = adopt;
-                }
+                let (_, adopt) = gate.persist_durable_locked(
+                    self.writer_guard.state_mut(),
+                    MapWitness::Read(&map_guard),
+                    Some(receipt.txnid),
+                    true,
+                )?;
+                need_grouped_adopt = adopt;
             }
             receipt
         } else {
@@ -1524,5 +1561,80 @@ mod tests {
         // Flip 1 bit in sealed_meta payload -> digest rejects it.
         encoded[SLOT_RAW_META_OFF + 17] ^= 0x01;
         assert_eq!(SyncSlot::decode(&encoded), None);
+
+        // `DEFAULT_FREELIST_BACKPRESSURE_MIN_BYTES` exact value and ceiling boundary matrix.
+        assert_eq!(DEFAULT_FREELIST_BACKPRESSURE_MIN_BYTES, 16 * 1024 * 1024);
+        assert_eq!(freelist_backpressure_ceiling(4096, 4096), 4096);
+        assert_eq!(freelist_backpressure_ceiling(4096, 40960), 10240);
+        assert_eq!(freelist_backpressure_ceiling(4096, 16384), 4096);
+
+        // `read_best_sync_slot`: parity enforcement, slot selection both ways, and exact `SLOT_DIGEST_END` boundary.
+        let s_even = SyncSlot { seq: 6, txnid: 10, boot_id: BootId([1; 16]), roots_sha256: [1; 32], sealed_meta: None };
+        let s_odd = SyncSlot { seq: 5, txnid: 20, boot_id: BootId([1; 16]), roots_sha256: [2; 32], sealed_meta: None };
+        let mut two = vec![0u8; SYNC_FILE_BYTES];
+        two[..SYNC_SLOT_BYTES].copy_from_slice(&s_even.encode());
+        two[SYNC_SLOT_BYTES..].copy_from_slice(&s_odd.encode());
+        let (valid, best, empty) = read_best_sync_slot(&two);
+        assert_eq!((valid, empty), (2, false));
+        assert_eq!(best.unwrap().seq, 6);
+        // Flip so slot 1 has higher seq (7 > 6).
+        let s_odd_hi = SyncSlot { seq: 7, ..s_odd };
+        two[SYNC_SLOT_BYTES..].copy_from_slice(&s_odd_hi.encode());
+        let (valid2, best2, empty2) = read_best_sync_slot(&two);
+        assert_eq!((valid2, empty2), (2, false));
+        assert_eq!(best2.unwrap().seq, 7);
+        // Wrong parity in slot 0 is rejected.
+        let mut bad_parity = vec![0u8; SYNC_SLOT_BYTES];
+        bad_parity.copy_from_slice(&s_odd.encode());
+        assert_eq!(read_best_sync_slot(&bad_parity), (0, None, false));
+        // Exact `SLOT_DIGEST_END` parses v2 slot; `SLOT_DIGEST_END - 1` rejects.
+        assert_eq!(read_best_sync_slot(&s_even.encode()[..SLOT_DIGEST_END]).0, 1);
+        assert_eq!(read_best_sync_slot(&s_even.encode()[..SLOT_DIGEST_END - 1]).0, 0);
+
+        // `has_unsynced_tip` covers all boundary combinations.
+        assert!(!has_unsynced_tip(0, 0, false));
+        assert!(!has_unsynced_tip(5, 5, true));
+        assert!(has_unsynced_tip(6, 5, true));
+        assert!(has_unsynced_tip(1, 1, false));
+        assert!(!has_unsynced_tip(0, 0, true));
+
+        // `is_corrupt_sidecar_for_recover` covers Unsafe, empty_file, sidecar_exists, valid_slots.
+        assert!(!is_corrupt_sidecar_for_recover(DurabilityMode::Unsafe, true, false, 0));
+        assert!(!is_corrupt_sidecar_for_recover(DurabilityMode::Grouped, true, true, 0));
+        assert!(is_corrupt_sidecar_for_recover(DurabilityMode::Grouped, true, false, 0));
+        assert!(!is_corrupt_sidecar_for_recover(DurabilityMode::Grouped, false, false, 0));
+        assert!(!is_corrupt_sidecar_for_recover(DurabilityMode::Grouped, true, false, 1));
+
+        // `evaluate_rollback_needed` covers rollback error, clean, same-roots ahead, diff-roots same-txnid, fsync_failed.
+        let boot1 = BootId([0x11; 16]);
+        let boot2 = BootId([0x22; 16]);
+        let seal = SyncSlot { seq: 1, txnid: 5, boot_id: boot1, roots_sha256: [0xAA; 32], sealed_meta: None };
+        assert!(matches!(
+            evaluate_rollback_needed(4, [0xAA; 32], &seal, boot2, false),
+            Err(StorageError::Corrupted(_))
+        ));
+        assert!(!evaluate_rollback_needed(5, [0xAA; 32], &seal, boot2, false).unwrap());
+        assert!(!evaluate_rollback_needed(6, [0xBB; 32], &seal, boot1, false).unwrap());
+        assert!(evaluate_rollback_needed(6, [0xAA; 32], &seal, boot2, false).unwrap());
+        assert!(evaluate_rollback_needed(5, [0xBB; 32], &seal, boot2, false).unwrap());
+        assert!(evaluate_rollback_needed(5, [0xAA; 32], &seal, boot1, true).unwrap());
+
+        // `receipt_matches_slot` checks BOTH txnid and roots_sha256.
+        assert!(receipt_matches_slot(&CommitReceipt { txnid: 5, roots_sha256: [0xAA; 32] }, &seal));
+        assert!(!receipt_matches_slot(&CommitReceipt { txnid: 6, roots_sha256: [0xAA; 32] }, &seal));
+        assert!(!receipt_matches_slot(&CommitReceipt { txnid: 5, roots_sha256: [0xBB; 32] }, &seal));
+
+        // `next_alternating_slot_seq` always chooses opposite parity strictly above `best_seq`.
+        assert_eq!(next_alternating_slot_seq(0, 1), 1);
+        assert_eq!(next_alternating_slot_seq(0, 2), 3);
+        assert_eq!(next_alternating_slot_seq(1, 3), 4);
+        assert_eq!(next_alternating_slot_seq(2, 1), 3);
+        assert_eq!(next_alternating_slot_seq(3, 5), 6);
+
+        // `should_skip_fsync_failed_marker` skips read-only OR Unsafe, writes for writable Strict/Grouped.
+        assert!(should_skip_fsync_failed_marker(true, DurabilityMode::Strict));
+        assert!(should_skip_fsync_failed_marker(false, DurabilityMode::Unsafe));
+        assert!(!should_skip_fsync_failed_marker(false, DurabilityMode::Strict));
+        assert!(!should_skip_fsync_failed_marker(false, DurabilityMode::Grouped));
     }
 }

@@ -268,6 +268,10 @@ mod tests {
             assert!(matches!(vfs.lock_file_shared_if_exists(&bad_path), Err(StorageError::Io(_))));
         }
 
+        // `sync_dir` succeeds on existing directory and fails on a missing directory (kills `sync_dir -> Ok(())`).
+        vfs.sync_dir(&base).unwrap();
+        assert!(vfs.sync_dir(&base.join("does-not-exist")).is_err());
+
         let _ = fs::remove_dir_all(&base);
     }
 }

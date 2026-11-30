@@ -105,3 +105,58 @@ pub fn close_at_exit(env: &Env, db: &Arc<elmdb::Database>) -> Result<()> {
     prepare_close_at_exit(env)?.register(db);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use elmdb::{DurabilityMode, OpenOptions};
+
+    use super::{ExitRegistrar, Opened};
+
+    #[test]
+    fn exit_registrar_tracks_live_handles_and_prunes_dropped_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let opened: Opened = Arc::default();
+        let registrar = ExitRegistrar { opened: Arc::clone(&opened) };
+
+        let db1 = Arc::new(
+            elmdb::Database::open(
+                tmp.path().join("d1"),
+                OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() },
+            )
+            .unwrap(),
+        );
+        registrar.register(&db1);
+        assert_eq!(opened.lock().unwrap().len(), 1);
+
+        // Drop `db1` (strong_count -> 0), keep `db2` with strong_count == 2 and `db3` with strong_count == 1.
+        db1.close().unwrap();
+        drop(db1);
+
+        let db2 = Arc::new(
+            elmdb::Database::open(
+                tmp.path().join("d2"),
+                OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() },
+            )
+            .unwrap(),
+        );
+        let db2_extra = Arc::clone(&db2);
+        registrar.register(&db2);
+        assert_eq!(opened.lock().unwrap().len(), 1, "dropped handle must be pruned");
+
+        let db3 = Arc::new(
+            elmdb::Database::open(
+                tmp.path().join("d3"),
+                OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() },
+            )
+            .unwrap(),
+        );
+        registrar.register(&db3);
+        assert_eq!(opened.lock().unwrap().len(), 2, "both strong_count==2 and strong_count==1 handles must stay");
+
+        db2.close().unwrap();
+        db3.close().unwrap();
+        drop(db2_extra);
+    }
+}
