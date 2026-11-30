@@ -80,6 +80,15 @@ impl KeyBatch {
     }
 }
 
+/// Execution mode selecting between the full index/plan optimizer (`Optimized`) and a
+/// brute-force primary-scan reference path (`ForceUnoptimizedScan`) used by equivalence oracles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExecMode {
+    #[default]
+    Optimized,
+    ForceUnoptimizedScan,
+}
+
 /// Hard execution resource and cancellation budgets enforced at every 256-key batch boundary.
 #[derive(Debug, Clone, Copy)]
 pub struct ExecBudgets<'a> {
@@ -211,6 +220,7 @@ struct ExecCtx<'a, R: KvRead> {
     heap_used: usize,
     row_cache: FxHashMap<EntityKey, PackedRow>,
     regex_cache: FxHashMap<String, Regex>,
+    force_unoptimized: bool,
 }
 
 impl<'a, R: KvRead> ExecCtx<'a, R> {
@@ -357,6 +367,19 @@ impl QueryEngine {
         self.execute_tracked(engine, plan, budgets, &mut noop)
     }
 
+    /// Executes `plan` on a fresh MVCC snapshot under an explicit [`ExecMode`].
+    pub fn execute_with_mode<S: KvStore, V: Vfs, C: Clock>(
+        &self,
+        engine: &Engine<S, V, C>,
+        plan: &LogicalPlan,
+        budgets: ExecBudgets<'_>,
+        mode: ExecMode,
+    ) -> Result<QueryOutput> {
+        let mut noop = NoopReadRecorder;
+        let (txn, schema) = engine.begin_read_pinned()?;
+        self.execute_in_txn_with_mode(engine, &txn, &schema, plan, budgets, &mut noop, mode)
+    }
+
     /// Executes `plan` while recording fine-grained read dependencies into `recorder` (Phase 3b seam!).
     pub fn execute_tracked<S: KvStore, V: Vfs, C: Clock>(
         &self,
@@ -379,29 +402,50 @@ impl QueryEngine {
         budgets: ExecBudgets<'_>,
         recorder: &mut dyn QueryReadRecorder,
     ) -> Result<QueryOutput> {
+        self.execute_in_txn_with_mode(engine, txn, schema, plan, budgets, recorder, ExecMode::Optimized)
+    }
+
+    /// Executes `plan` inside an already-open MVCC `RoTxn` or active `GatedWriteTxn` under an explicit [`ExecMode`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_in_txn_with_mode<S: KvStore, V: Vfs, C: Clock, R: KvRead>(
+        &self,
+        engine: &Engine<S, V, C>,
+        txn: &R,
+        schema: &CompiledSchema,
+        plan: &LogicalPlan,
+        budgets: ExecBudgets<'_>,
+        recorder: &mut dyn QueryReadRecorder,
+        mode: ExecMode,
+    ) -> Result<QueryOutput> {
         let dbs = engine.dbs();
-        let (strategy, cache_hit) = optimize_plan(txn, &dbs, schema, plan, Some(&self.plan_cache))?;
-        let mut explain = ExplainPlan {
-            access_path: strategy.access_label.clone(),
-            count_pushdown: strategy.use_count_pushdown,
-            plan_cache_hit: cache_hit,
-            ..Default::default()
+        let force_unoptimized = mode == ExecMode::ForceUnoptimizedScan;
+        let (strategy_opt, explain) = if force_unoptimized {
+            (None, ExplainPlan { access_path: "ForceUnoptimizedScan".into(), ..Default::default() })
+        } else {
+            let (strategy, cache_hit) = optimize_plan(txn, &dbs, schema, plan, Some(&self.plan_cache))?;
+            let mut explain = ExplainPlan {
+                access_path: strategy.access_label.clone(),
+                count_pushdown: strategy.use_count_pushdown,
+                plan_cache_hit: cache_hit,
+                ..Default::default()
+            };
+            if let Some(id) = strategy.chosen_index
+                && let Some(def) = schema.index_by_id(id)
+            {
+                explain.chosen_indexes.push(def.name.clone());
+            }
+            if let Some(id) = strategy.use_trigram_index
+                && let Some(def) = schema.index_by_id(id)
+            {
+                explain.chosen_indexes.push(def.name.clone());
+            }
+            if let Some(id) = strategy.use_index_order
+                && let Some(def) = schema.index_by_id(id)
+            {
+                explain.order_pushdown = Some(def.name.clone());
+            }
+            (Some(strategy), explain)
         };
-        if let Some(id) = strategy.chosen_index
-            && let Some(def) = schema.index_by_id(id)
-        {
-            explain.chosen_indexes.push(def.name.clone());
-        }
-        if let Some(id) = strategy.use_trigram_index
-            && let Some(def) = schema.index_by_id(id)
-        {
-            explain.chosen_indexes.push(def.name.clone());
-        }
-        if let Some(id) = strategy.use_index_order
-            && let Some(def) = schema.index_by_id(id)
-        {
-            explain.order_pushdown = Some(def.name.clone());
-        }
 
         let mut regex_cache = FxHashMap::default();
         precompile_plan_regexes(&plan.root, &mut regex_cache)?;
@@ -417,12 +461,14 @@ impl QueryEngine {
             heap_used: 0,
             row_cache: FxHashMap::default(),
             regex_cache,
+            force_unoptimized,
         };
         ctx.check_cancel()?;
 
         // Fast path: O(1) exact Count pushdown without reading a single row!
         // Defense in depth: verify single-field Value index AND `ValueKeyClass::Indexed`.
-        if strategy.use_count_pushdown
+        if let Some(strategy) = &strategy_opt
+            && strategy.use_count_pushdown
             && let LogicalNode::Terminal { input, terminal: TerminalSpec::Count } = &plan.root
             && let LogicalNode::Filter { expr: FilterExpr::Eq(_, val), .. } = input.as_ref()
             && matches!(value::encode_compound_values(&[val]), ValueKeyClass::Indexed(_))
@@ -1240,7 +1286,9 @@ fn eval_filter<R: KvRead>(
     limit_hint: Option<u64>,
 ) -> Result<VecStreamOp> {
     // Attempt index/trigram/HasLink pushdown when sitting directly above a live single-type Source!
-    if let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = input {
+    if !ctx.force_unoptimized
+        && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = input
+    {
         let mut conjuncts = Vec::new();
         flatten_and(expr, &mut conjuncts);
 
@@ -2396,7 +2444,8 @@ fn eval_order_slice<R: KvRead>(
     }
 
     // Fast path #1: Direct Order/Value index scan on unfiltered single-type live Source with no cursor!
-    if after.is_none()
+    if !ctx.force_unoptimized
+        && after.is_none()
         && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = input
         && let OrderSpec::Field { field, dir, locale } = order
     {
@@ -2443,7 +2492,8 @@ fn eval_order_slice<R: KvRead>(
 
     // Fast path #2: Push `limit` directly into `Score` ONLY when `input` is a `Score` node
     // (which produces descending-score output) and ordering by `Score(Desc)` with no cursor!
-    let score_hint = if after.is_none()
+    let score_hint = if !ctx.force_unoptimized
+        && after.is_none()
         && matches!(order, OrderSpec::Score(OrderDir::Desc))
         && matches!(input, LogicalNode::Score { .. })
     {

@@ -142,6 +142,7 @@ jobs:
       - run: cargo xtask check-leiden-serial
       - run: cargo xtask check-sync
       - run: cargo xtask check-commits
+      - run: cargo xtask check-fuzz-compile
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-mutants@27.1.0

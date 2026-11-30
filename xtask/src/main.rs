@@ -75,6 +75,8 @@ fn main() -> ExitCode {
         Some("check-commits") => check_commits(&workspace_root()),
         Some("mutant-exclusions") => mutant_exclusions(&workspace_root()),
         Some("check-mutant-exclusions") => check_mutant_exclusions(&workspace_root()),
+        Some("check-fuzz-compile") => check_fuzz_compile(&workspace_root()),
+        Some("bench-scale") => bench_scale(&workspace_root(), &std::env::args().skip(2).collect::<Vec<_>>()),
         Some("pre-push") => {
             let root = workspace_root();
             pre_push::pre_push(
@@ -98,7 +100,7 @@ fn main() -> ExitCode {
             )
         }
         _ => Err(
-            "usage: cargo xtask <generate | check-generated | notices | check-notices | check-versions | check-workspace-deps | check-one-lmdb | check-exact | check-diagnostics-off | check-failpoints-off | check-leiden-serial | check-sync | check-commits | mutant-exclusions | check-mutant-exclusions | compare | sweep | scratch-target | pre-push>"
+            "usage: cargo xtask <generate | check-generated | notices | check-notices | check-versions | check-workspace-deps | check-one-lmdb | check-exact | check-diagnostics-off | check-failpoints-off | check-leiden-serial | check-sync | check-commits | check-fuzz-compile | bench-scale | mutant-exclusions | check-mutant-exclusions | compare | sweep | scratch-target | pre-push>"
                 .to_owned(),
         ),
     };
@@ -1907,6 +1909,37 @@ fn check_leiden_serial(root: &Path) -> Result<(), String> {
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+/// Verifies every fuzz harness in `fuzz/` compiles cleanly so fuzz targets never bit-rot.
+fn check_fuzz_compile(root: &Path) -> Result<(), String> {
+    let manifest = root.join("fuzz/Cargo.toml");
+    if !manifest.exists() {
+        return Err(format!("missing fuzz manifest: {}", manifest.display()));
+    }
+    let status = Command::new(env!("CARGO"))
+        .args(["check", "--manifest-path"])
+        .arg(&manifest)
+        .arg("--bins")
+        .current_dir(root)
+        .status()
+        .map_err(|e| format!("failed to run cargo check on fuzz/: {e}"))?;
+    if !status.success() {
+        return Err(format!("cargo check on fuzz/ failed with {status}"));
+    }
+    Ok(())
+}
+
+/// Runs the Phase 1 real-scale & churn benchmark suite (`crates/elmdb/examples/bench_scale.rs`).
+fn bench_scale(root: &Path, args: &[String]) -> Result<(), String> {
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.args(["run", "--release", "-p", "elmdb", "--example", "bench_scale", "--"]);
+    cmd.args(args);
+    let status = cmd.current_dir(root).status().map_err(|e| format!("failed to run bench_scale: {e}"))?;
+    if !status.success() {
+        return Err(format!("bench_scale failed with {status}"));
     }
     Ok(())
 }
