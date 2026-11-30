@@ -1021,7 +1021,11 @@ mod tests {
 
         // Subsequent commit succeeds once the 1 injected Corrupted fault is consumed.
         let mut w4 = gate.begin_write().unwrap();
+        assert!(!elmdb_storage::KvRead::is_read_only(&w4));
         w4.put(db, b"b", b"2").unwrap();
         assert!(w4.commit().is_ok());
+
+        let ro = gate.begin_read().unwrap();
+        assert!(elmdb_storage::KvRead::is_read_only(&ro));
     }
 }

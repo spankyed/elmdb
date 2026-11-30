@@ -1192,6 +1192,12 @@ mod tests {
         for _ in 0..6 {
             small_gate.sync().unwrap();
         }
+        let ro = small_gate.begin_read().unwrap();
+        assert!(KvRead::is_read_only(&ro));
+        drop(ro);
+        let rw = small_gate.begin_write().unwrap();
+        assert!(!KvRead::is_read_only(&rw));
+        rw.abort();
         // `sync_under_write` fails closed when `map_broken == true`.
         small.inner().map_broken.store(true, Ordering::Release);
         {

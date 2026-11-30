@@ -745,3 +745,31 @@ fn compute_strategy<R: KvRead>(
         any_not_ready,
     ))
 }
+
+#[cfg(test)]
+mod phase2_optimizer_tests {
+    use super::*;
+
+    #[test]
+    fn bounds_comparable_and_binds_all_columns() {
+        assert!(bounds_comparable(&CanonicalValue::Int(1), &CanonicalValue::Float(2.0)));
+        assert!(bounds_comparable(&CanonicalValue::Bool(false), &CanonicalValue::Bool(true)));
+        assert!(!bounds_comparable(&CanonicalValue::Int(1), &CanonicalValue::String("a".into())));
+        assert!(!bounds_comparable(&CanonicalValue::Null, &CanonicalValue::Null));
+
+        let m_full = CompoundIndexMatch {
+            index_id: IndexId(1),
+            index_name: "idx".into(),
+            slot: 0,
+            index_fields: vec![FieldId(1), FieldId(2)],
+            eq_conjuncts: vec![0],
+            trailing_conjunct: Some(1),
+            order_aligned: true,
+            byte_range: None,
+        };
+        assert!(m_full.binds_all_columns());
+        let mut m_part = m_full;
+        m_part.trailing_conjunct = None;
+        assert!(!m_part.binds_all_columns());
+    }
+}

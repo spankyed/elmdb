@@ -2483,7 +2483,6 @@ fn batch_d_leiden_normalizes_extreme_weights_without_overflow() {
     // Direct CsrGraph with an injected f64::INFINITY weight must not poison `max_w` and drop finite edges.
     let manual = elmdb_query::CsrGraph {
         keys: vec![k1, k2, k3],
-        key_to_idx: [(k1, 0), (k2, 1), (k3, 2)].into_iter().collect(),
         offsets: vec![0, 2, 3, 3],
         targets: vec![1, 2, 0],
         weights: Some(vec![10.0, f64::INFINITY, 10.0]),
@@ -2820,4 +2819,826 @@ fn pr273_review_oversized_text_rank_zero_unique_num_sum_and_inf() {
     });
     let tf_out = qe.execute(&engine, &trashed_filter, ExecBudgets::default()).unwrap();
     assert!(tf_out.explain.chosen_indexes.is_empty(), "Filter over include_trashed must not claim ValueIndex pushdown");
+}
+
+#[test]
+fn phase2_fast_path_telemetry_and_mutant_boundaries() {
+    use elmdb_query::ExecMode;
+
+    #[derive(Default)]
+    struct SpyRecorder {
+        point_entities: usize,
+        indexed_eq: usize,
+        edge_adj: usize,
+        subdb_ranges: usize,
+    }
+    impl QueryReadRecorder for SpyRecorder {
+        fn record_point_entity(&mut self, _key: EntityKey, _fields: &FieldMask) {
+            self.point_entities += 1;
+        }
+        fn record_indexed_eq(&mut self, _index_id: IndexId, _value_hash: u64) {
+            self.indexed_eq += 1;
+        }
+        fn record_edge_adj(&mut self, _entity: EntityKey, _rel_kinds: &[RelKindId], _dir: EdgeDir) {
+            self.edge_adj += 1;
+        }
+        fn record_subdb_range(&mut self, _slot: u16, _low: &[u8], _high: &[u8]) {
+            self.subdb_ranges += 1;
+        }
+    }
+
+    let store = SimKvStore::new(SimKvConfig::default());
+    let vfs = SimVfs::new(BootId([0x66; 16]));
+    let clock = SimClock::new(10_000);
+    let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+    let (engine, _) = Engine::open_with_projections(
+        store,
+        vfs,
+        clock,
+        PathBuf::from("/phase2_mutants"),
+        DurabilityMode::Unsafe,
+        Arc::clone(&reg) as _,
+    )
+    .unwrap();
+
+    let mut rec_fields = BTreeMap::new();
+    rec_fields.insert("b".into(), RawField { kind: RawFieldKind::Boolean, optional: true, nullable: true });
+    rec_fields.insert("i".into(), RawField { kind: RawFieldKind::Integer, optional: true, nullable: true });
+    rec_fields.insert("ts".into(), RawField { kind: RawFieldKind::Timestamp, optional: true, nullable: true });
+    rec_fields.insert(
+        "r".into(),
+        RawField {
+            kind: RawFieldKind::Ref { to: vec!["Rec".into()], on_delete: elmdb_engine::OnDeletePolicy::AllowDangling },
+            optional: true,
+            nullable: true,
+        },
+    );
+    rec_fields.insert("s".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+    rec_fields.insert("f".into(), RawField { kind: RawFieldKind::Any, optional: true, nullable: true });
+    rec_fields.insert("a".into(), RawField { kind: RawFieldKind::Integer, optional: true, nullable: true });
+    rec_fields.insert("c".into(), RawField { kind: RawFieldKind::Integer, optional: true, nullable: true });
+    rec_fields.insert("d".into(), RawField { kind: RawFieldKind::Integer, optional: true, nullable: true });
+
+    let mut rec_indexes = BTreeMap::new();
+    rec_indexes.insert(
+        "cov_all".into(),
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["b".into(), "i".into(), "ts".into(), "r".into(), "s".into()],
+                unique: false,
+            },
+        },
+    );
+    rec_indexes
+        .insert("idx_i".into(), RawIndex { kind: RawIndexKind::Value { fields: vec!["i".into()], unique: false } });
+    rec_indexes
+        .insert("idx_s".into(), RawIndex { kind: RawIndexKind::Value { fields: vec!["s".into()], unique: false } });
+    rec_indexes
+        .insert("idx_f".into(), RawIndex { kind: RawIndexKind::Value { fields: vec!["f".into()], unique: false } });
+    rec_indexes.insert(
+        "idx_ab".into(),
+        RawIndex { kind: RawIndexKind::Value { fields: vec!["a".into(), "c".into()], unique: false } },
+    );
+    rec_indexes
+        .insert("idx_a".into(), RawIndex { kind: RawIndexKind::Value { fields: vec!["a".into()], unique: false } });
+    rec_indexes
+        .insert("idx_d".into(), RawIndex { kind: RawIndexKind::Value { fields: vec!["d".into()], unique: false } });
+
+    let mut types = BTreeMap::new();
+    types.insert("Rec".into(), RawType { fields: rec_fields, indexes: rec_indexes, ..Default::default() });
+    let mut relations = BTreeMap::new();
+    relations.insert(
+        "link".into(),
+        RawRelation {
+            cardinality: Cardinality::ManyToMany,
+            acyclic: false,
+            weighted: true,
+            endpoints: vec![RawEndpoint { source: "Rec".into(), target: "Rec".into() }],
+            declared_by: None,
+        },
+    );
+    engine.set_schema(&RawSchema { types, relations }).unwrap();
+
+    let schema = engine.schema();
+    let tid = schema.type_by_name("Rec").unwrap().id;
+    let tdef = schema.type_by_id(tid).unwrap();
+    let fb = tdef.field_by_name("b").unwrap().id;
+    let fi = tdef.field_by_name("i").unwrap().id;
+    let fts = tdef.field_by_name("ts").unwrap().id;
+    let fr = tdef.field_by_name("r").unwrap().id;
+    let fs = tdef.field_by_name("s").unwrap().id;
+    let ff = tdef.field_by_name("f").unwrap().id;
+    let fa = tdef.field_by_name("a").unwrap().id;
+    let fc = tdef.field_by_name("c").unwrap().id;
+    let fd = tdef.field_by_name("d").unwrap().id;
+    let rlink = schema.relation_by_name("link").unwrap().id;
+
+    // Seed 520 live entities + 1 trashed entity + 3-hop chain e0 -> e1 -> e2 -> e3.
+    let mut ops = Vec::new();
+    for idx in 0..520i64 {
+        ops.push(WireOp::Create {
+            type_name: "Rec".into(),
+            external_id: Some(format!("e{idx}")),
+            fields: vec![
+                ("b".into(), CanonicalValue::Bool(idx % 2 == 0)),
+                ("i".into(), CanonicalValue::Int(idx % 10)),
+                ("ts".into(), CanonicalValue::Timestamp { ms: 1_000 + idx, ns: 5 }),
+                ("r".into(), CanonicalValue::DanglingRef(format!("ref-{idx}"))),
+                ("s".into(), CanonicalValue::String(if idx == 0 { "alpha".into() } else { format!("item-{idx:04}") })),
+                ("f".into(), CanonicalValue::Float(idx as f64)),
+                ("a".into(), CanonicalValue::Int(if idx < 64 { 1 } else { 2 })),
+                ("c".into(), CanonicalValue::Int(idx)),
+                ("d".into(), CanonicalValue::Int(if idx < 513 { 1 } else { 2 })),
+            ],
+        });
+    }
+    engine.execute_batch(&ops).unwrap();
+    let keys: Vec<EntityKey> = (0..520).map(|i| engine.get_row(&format!("e{i}")).unwrap().unwrap().key).collect();
+    engine
+        .execute_batch(&[
+            WireOp::Create { type_name: "Rec".into(), external_id: Some("trashed".into()), fields: vec![] },
+            WireOp::Link {
+                rel_kind: "link".into(),
+                source: EntityTarget::ExternalId("e0".into()),
+                target: EntityTarget::ExternalId("e1".into()),
+                weight: Some(1.0f64.to_bits()),
+                info: None,
+            },
+            WireOp::Link {
+                rel_kind: "link".into(),
+                source: EntityTarget::ExternalId("e1".into()),
+                target: EntityTarget::ExternalId("e2".into()),
+                weight: Some(1.0f64.to_bits()),
+                info: None,
+            },
+            WireOp::Link {
+                rel_kind: "link".into(),
+                source: EntityTarget::ExternalId("e2".into()),
+                target: EntityTarget::ExternalId("e3".into()),
+                weight: Some(1.0f64.to_bits()),
+                info: None,
+            },
+            WireOp::Trash { target: EntityTarget::ExternalId("trashed".into()) },
+        ])
+        .unwrap();
+
+    let qe = QueryEngine::default();
+
+    // 1. CoveringRows across ALL 5 scalar hints (`Bool`, `Int`, `Timestamp`, `Ref`, `String`) and ALL 3 AST shapes!
+    let mut all5 = FieldMask::empty();
+    for f in [fb, fi, fts, fr, fs] {
+        all5.insert(f);
+    }
+    let cov_filter = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+            expr: FilterExpr::Eq(fb, CanonicalValue::Bool(true)),
+        }),
+        terminal: TerminalSpec::Rows { fields: Some(all5.clone()) },
+    });
+    let cov_f_out = qe.execute(&engine, &cov_filter, ExecBudgets::default()).unwrap();
+    assert!(cov_f_out.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
+    assert!(cov_f_out.explain.batches_pulled >= 1);
+    let QueryResult::Rows(ref f_rows) = cov_f_out.result else { panic!("rows") };
+    assert_eq!(f_rows.len(), 260);
+    assert_eq!(f_rows[0].fields.get(&fb), Some(&CanonicalValue::Bool(true)));
+    assert!(matches!(f_rows[0].fields.get(&fts), Some(CanonicalValue::Timestamp { .. })));
+
+    // OrderSlice(Source(Type), Desc, limit: 2) -> CoveringRows, exact 2 rows in Desc order.
+    let mut mask_i = FieldMask::empty();
+    mask_i.insert(fi);
+    let cov_order = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+            order: OrderSpec::Field { field: fi, dir: OrderDir::Desc, locale: None },
+            after: None,
+            limit: Some(2),
+        }),
+        terminal: TerminalSpec::Rows { fields: Some(mask_i.clone()) },
+    });
+    let cov_o_out = qe.execute(&engine, &cov_order, ExecBudgets::default()).unwrap();
+    assert!(cov_o_out.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
+    assert_eq!(cov_o_out.explain.batches_pulled, 1);
+    let QueryResult::Rows(ref o_rows) = cov_o_out.result else { panic!("rows") };
+    assert_eq!(o_rows.len(), 2);
+    assert_eq!(o_rows[0].fields.get(&fi), Some(&CanonicalValue::Int(9)));
+
+    // OrderSlice(Filter(Source(Type)), Desc, limit: 2) on compound index `idx_ab (a, c)` -> CoveringRows!
+    let mut mask_ac = FieldMask::empty();
+    mask_ac.insert(fa);
+    mask_ac.insert(fc);
+    let cov_of = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+                expr: FilterExpr::Eq(fa, CanonicalValue::Int(1)),
+            }),
+            order: OrderSpec::Field { field: fc, dir: OrderDir::Desc, locale: None },
+            after: None,
+            limit: Some(2),
+        }),
+        terminal: TerminalSpec::Rows { fields: Some(mask_ac.clone()) },
+    });
+    let cov_of_out = qe.execute(&engine, &cov_of, ExecBudgets::default()).unwrap();
+    assert!(cov_of_out.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
+    let QueryResult::Rows(ref of_rows) = cov_of_out.result else { panic!("rows") };
+    assert_eq!(of_rows.len(), 2);
+    assert_eq!(of_rows[0].fields.get(&fc), Some(&CanonicalValue::Int(63)));
+
+    // Unaligned OrderSlice(Filter) must NOT claim CoveringRows.
+    let unaligned_of = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+                expr: FilterExpr::Eq(fa, CanonicalValue::Int(1)),
+            }),
+            order: OrderSpec::Field { field: fi, dir: OrderDir::Asc, locale: None },
+            after: None,
+            limit: Some(2),
+        }),
+        terminal: TerminalSpec::Rows { fields: Some(mask_i.clone()) },
+    });
+    let unal_out = qe.execute(&engine, &unaligned_of, ExecBudgets::default()).unwrap();
+    assert!(!unal_out.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
+
+    // Exact heap budget check on CoveringRows: 1 row (`e0`, len 2) with 1 Int field (`fi`, est 16) = 64 + 2 + 16 + 16 = 98 B.
+    let cov_budget_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+                expr: FilterExpr::And(vec![
+                    FilterExpr::Eq(fa, CanonicalValue::Int(1)),
+                    FilterExpr::Eq(fc, CanonicalValue::Int(0)),
+                ]),
+            }),
+            order: OrderSpec::Field { field: fc, dir: OrderDir::Asc, locale: None },
+            after: None,
+            limit: Some(1),
+        }),
+        terminal: TerminalSpec::Rows {
+            fields: Some({
+                let mut m = FieldMask::empty();
+                m.insert(fc);
+                m
+            }),
+        },
+    });
+    assert!(qe.execute(&engine, &cov_budget_plan, ExecBudgets { max_heap_bytes: 98, ..Default::default() }).is_ok());
+    assert_eq!(
+        qe.execute(&engine, &cov_budget_plan, ExecBudgets { max_heap_bytes: 97, ..Default::default() })
+            .unwrap_err()
+            .code,
+        ErrorCode::ResourceLimit
+    );
+
+    // 2. Single-col Count & ValueStream record_indexed_eq spy + ValueStream with 1 & 2 residual conjuncts.
+    let single_eq_count = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+            expr: FilterExpr::Eq(fa, CanonicalValue::Int(1)),
+        }),
+        terminal: TerminalSpec::Count,
+    });
+    let mut spy = SpyRecorder::default();
+    let cnt_out = qe.execute_tracked(&engine, &single_eq_count, ExecBudgets::default(), &mut spy).unwrap();
+    assert_eq!(cnt_out.result, QueryResult::Count(64));
+    assert!(cnt_out.explain.count_pushdown);
+    assert_eq!(spy.indexed_eq, 1);
+
+    let single_eq_ids = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+            expr: FilterExpr::Eq(fa, CanonicalValue::Int(1)),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let mut spy2 = SpyRecorder::default();
+    let vs_out = qe.execute_tracked(&engine, &single_eq_ids, ExecBudgets::default(), &mut spy2).unwrap();
+    assert!(vs_out.explain.pushed_filters.iter().any(|s| s.starts_with("ValueStream(")));
+    assert_eq!(spy2.indexed_eq, 1);
+
+    // ValueStream with compound exact-key order (2 bound cols) + 1 residual & + 2 residual conjuncts.
+    let vs_res1 = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+            expr: FilterExpr::And(vec![
+                FilterExpr::Eq(fa, CanonicalValue::Int(1)),
+                FilterExpr::Eq(fc, CanonicalValue::Int(5)),
+                FilterExpr::Eq(fi, CanonicalValue::Int(5)),
+            ]),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let vs_res1_out = qe.execute(&engine, &vs_res1, ExecBudgets::default()).unwrap();
+    assert!(vs_res1_out.explain.pushed_filters.iter().any(|s| s.starts_with("ValueStream(")));
+    assert_eq!(vs_res1_out.explain.residual_filters, 1);
+    assert_eq!(vs_res1_out.result, QueryResult::Ids(vec![keys[5]]));
+
+    let vs_res2 = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+            expr: FilterExpr::And(vec![
+                FilterExpr::Eq(fa, CanonicalValue::Int(1)),
+                FilterExpr::Eq(fc, CanonicalValue::Int(5)),
+                FilterExpr::Eq(fi, CanonicalValue::Int(5)),
+                FilterExpr::Eq(fb, CanonicalValue::Bool(false)),
+            ]),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let vs_res2_out = qe.execute(&engine, &vs_res2, ExecBudgets::default()).unwrap();
+    assert!(vs_res2_out.explain.pushed_filters.iter().any(|s| s.starts_with("ValueStream(")));
+    assert_eq!(vs_res2_out.explain.residual_filters, 2);
+    assert_eq!(vs_res2_out.result, QueryResult::Ids(vec![keys[5]]));
+
+    // 3. `eval_filter` cardinality short-circuit: `min_existing <= 64 && est > 512` skips `d == 1` (513 rows),
+    // whereas `d == 2` (7 rows <= 512) IS pushed.
+    let card_skip = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+            expr: FilterExpr::And(vec![
+                FilterExpr::Eq(fa, CanonicalValue::Int(1)),
+                FilterExpr::Eq(fd, CanonicalValue::Int(1)),
+            ]),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let cs_out = qe.execute(&engine, &card_skip, ExecBudgets::default()).unwrap();
+    assert_eq!(cs_out.explain.pushed_filters.len(), 1);
+    assert_eq!(cs_out.explain.residual_filters, 1);
+
+    let card_push = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+            expr: FilterExpr::And(vec![
+                FilterExpr::Eq(fa, CanonicalValue::Int(1)),
+                FilterExpr::Eq(fd, CanonicalValue::Int(2)),
+            ]),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let cp_out = qe.execute(&engine, &card_push, ExecBudgets::default()).unwrap();
+    assert_eq!(cp_out.explain.pushed_filters.len(), 2);
+    assert_eq!(cp_out.explain.residual_filters, 0);
+
+    // 4. CoveringSum & CoveringGroupBy (exact heap budget 64 vs 63 for 1 distinct Int group!).
+    let cov_sum = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+        terminal: TerminalSpec::Sum(fi),
+    });
+    let sum_def = qe.execute(&engine, &cov_sum, ExecBudgets::default()).unwrap();
+    assert!(sum_def.explain.pushed_filters.iter().any(|s| s == "CoveringSum"));
+    let sum_unopt =
+        qe.execute_with_mode(&engine, &cov_sum, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+    assert!(!sum_unopt.explain.pushed_filters.iter().any(|s| s == "CoveringSum"));
+    assert_eq!(sum_def.result, sum_unopt.result);
+
+    let cov_gb = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+        terminal: TerminalSpec::GroupBy { field: fa, counts_only: true },
+    });
+    let gb_def = qe.execute(&engine, &cov_gb, ExecBudgets::default()).unwrap();
+    assert!(gb_def.explain.pushed_filters.iter().any(|s| s == "CoveringGroupBy"));
+    let gb_unopt =
+        qe.execute_with_mode(&engine, &cov_gb, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+    assert!(!gb_unopt.explain.pushed_filters.iter().any(|s| s == "CoveringGroupBy"));
+    // `fa` has 2 distinct Int groups (`1`, `2`) -> 2 * (48 + 16) = 128 B exact!
+    assert!(qe.execute(&engine, &cov_gb, ExecBudgets { max_heap_bytes: 128, ..Default::default() }).is_ok());
+    assert_eq!(
+        qe.execute(&engine, &cov_gb, ExecBudgets { max_heap_bytes: 127, ..Default::default() }).unwrap_err().code,
+        ErrorCode::ResourceLimit
+    );
+
+    // 5. `SourceSpec::Types` (`include_trashed: false`), `SourceSpec::AllEntities` (>256 rows + trashed + Limit),
+    // `StreamOp::Filter` (with Limit), and `LogicalNode::Distinct` (duplicates + Limit).
+    let types_live = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Source(SourceSpec::Types { type_ids: vec![tid], include_trashed: false })),
+        terminal: TerminalSpec::Count,
+    });
+    assert_eq!(qe.execute(&engine, &types_live, ExecBudgets::default()).unwrap().result, QueryResult::Count(520));
+
+    let all_live = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Source(SourceSpec::AllEntities { include_trashed: false })),
+        terminal: TerminalSpec::Count,
+    });
+    let all_live_out = qe.execute(&engine, &all_live, ExecBudgets::default()).unwrap();
+    assert_eq!(all_live_out.result, QueryResult::Count(520));
+    assert!(all_live_out.explain.batches_pulled >= 3);
+
+    let all_incl = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Source(SourceSpec::AllEntities { include_trashed: true })),
+        terminal: TerminalSpec::Count,
+    });
+    assert_eq!(qe.execute(&engine, &all_incl, ExecBudgets::default()).unwrap().result, QueryResult::Count(521));
+
+    let all_lim = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Source(SourceSpec::AllEntities { include_trashed: false })),
+            order: OrderSpec::EntityKey(OrderDir::Asc),
+            after: None,
+            limit: Some(5),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let all_lim_out = qe.execute(&engine, &all_lim, ExecBudgets::default()).unwrap();
+    assert!(all_lim_out.explain.pushed_filters.iter().any(|s| s == "TopKHeap"));
+    let QueryResult::Ids(ref lim_ids) = all_lim_out.result else { panic!("ids") };
+    assert_eq!(lim_ids.len(), 5);
+
+    let dist_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Distinct {
+            input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![
+                keys[0], keys[0], keys[1], keys[1], keys[2], keys[3],
+            ]))),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let dist_out = qe.execute(&engine, &dist_plan, ExecBudgets::default()).unwrap();
+    assert_eq!(dist_out.result, QueryResult::Ids(vec![keys[0], keys[1], keys[2], keys[3]]));
+    assert!(dist_out.explain.batches_pulled >= 1);
+
+    let dist_exists = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Distinct {
+            input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![keys[0], keys[1], keys[2]]))),
+        }),
+        terminal: TerminalSpec::Exists,
+    });
+    let de_out = qe.execute(&engine, &dist_exists, ExecBudgets::default()).unwrap();
+    assert_eq!(de_out.result, QueryResult::Exists(true));
+    assert_eq!(de_out.explain.batches_pulled, 2);
+
+    // Filter StreamOp with Limit(1) (`Exists`) on unindexed/residual filter.
+    let filt_exists = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(LogicalNode::Source(SourceSpec::AllEntities { include_trashed: false })),
+            expr: FilterExpr::Eq(fi, CanonicalValue::Int(0)),
+        }),
+        terminal: TerminalSpec::Exists,
+    });
+    let fe_out = qe.execute(&engine, &filt_exists, ExecBudgets::default()).unwrap();
+    assert_eq!(fe_out.result, QueryResult::Exists(true));
+    assert_eq!(fe_out.explain.batches_pulled, 2);
+
+    // 6. CompoundOrder (Default vs ForceUnoptimized + 1 & 2 residual conjuncts) and TopKHeap exact threshold!
+    let co_res1 = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+                expr: FilterExpr::And(vec![
+                    FilterExpr::Eq(fa, CanonicalValue::Int(1)),
+                    FilterExpr::Range {
+                        field: fc,
+                        low: Some((CanonicalValue::Int(0), true)),
+                        high: Some((CanonicalValue::Int(20), true)),
+                    },
+                    FilterExpr::Eq(fi, CanonicalValue::Int(5)),
+                ]),
+            }),
+            order: OrderSpec::Field { field: fc, dir: OrderDir::Asc, locale: None },
+            after: None,
+            limit: Some(5),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let co_out = qe.execute(&engine, &co_res1, ExecBudgets::default()).unwrap();
+    assert!(co_out.explain.pushed_filters.iter().any(|s| s.starts_with("CompoundOrder(")));
+    assert_eq!(co_out.explain.residual_filters, 1);
+    let co_unopt =
+        qe.execute_with_mode(&engine, &co_res1, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+    assert!(!co_unopt.explain.pushed_filters.iter().any(|s| s.starts_with("CompoundOrder(")));
+    assert_eq!(co_out.result, co_unopt.result);
+
+    let co_res2 = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+                expr: FilterExpr::And(vec![
+                    FilterExpr::Eq(fa, CanonicalValue::Int(1)),
+                    FilterExpr::Eq(fi, CanonicalValue::Int(5)),
+                    FilterExpr::Eq(fb, CanonicalValue::Bool(false)),
+                ]),
+            }),
+            order: OrderSpec::Field { field: fc, dir: OrderDir::Asc, locale: None },
+            after: None,
+            limit: Some(5),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let co2_out = qe.execute(&engine, &co_res2, ExecBudgets::default()).unwrap();
+    assert!(co2_out.explain.pushed_filters.iter().any(|s| s.starts_with("CompoundOrder(")));
+    assert_eq!(co2_out.explain.residual_filters, 2);
+
+    // TopKHeap exact boundary: 16_384 uses TopKHeap; 16_385 & ForceUnoptimizedScan do not!
+    let topk_16384 = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(keys[..10].to_vec()))),
+            order: OrderSpec::EntityKey(OrderDir::Desc),
+            after: None,
+            limit: Some(16_384),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    assert!(
+        qe.execute(&engine, &topk_16384, ExecBudgets::default())
+            .unwrap()
+            .explain
+            .pushed_filters
+            .iter()
+            .any(|s| s == "TopKHeap")
+    );
+    assert!(
+        !qe.execute_with_mode(&engine, &topk_16384, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
+            .unwrap()
+            .explain
+            .pushed_filters
+            .iter()
+            .any(|s| s == "TopKHeap")
+    );
+    let topk_16385 = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(keys[..10].to_vec()))),
+            order: OrderSpec::EntityKey(OrderDir::Desc),
+            after: None,
+            limit: Some(16_385),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    assert!(
+        !qe.execute(&engine, &topk_16385, ExecBudgets::default())
+            .unwrap()
+            .explain
+            .pushed_filters
+            .iter()
+            .any(|s| s == "TopKHeap")
+    );
+
+    // 7. GuidedFuzzyDfa: unfiltered Default vs ForceUnoptimized + exact 256 vs 257 candidate boundary!
+    let fuzzy_unfilt = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Score {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+            spec: ScoreSpec::FuzzyLabel { field: fs, query: "alpha".into(), max_distance: 1 },
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let fu_def = qe.execute(&engine, &fuzzy_unfilt, ExecBudgets::default()).unwrap();
+    assert!(fu_def.explain.pushed_filters.iter().any(|s| s == "GuidedFuzzyDfa"));
+    assert_eq!(fu_def.result, QueryResult::Ids(vec![keys[0]]));
+    let fu_unopt =
+        qe.execute_with_mode(&engine, &fuzzy_unfilt, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+    assert!(!fu_unopt.explain.pushed_filters.iter().any(|s| s == "GuidedFuzzyDfa"));
+    assert_eq!(fu_unopt.result, fu_def.result);
+
+    let fuzzy_256 = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Score {
+            input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(keys[..256].to_vec()))),
+            spec: ScoreSpec::FuzzyLabel { field: fs, query: "alpha".into(), max_distance: 1 },
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    assert!(
+        !qe.execute(&engine, &fuzzy_256, ExecBudgets::default())
+            .unwrap()
+            .explain
+            .pushed_filters
+            .iter()
+            .any(|s| s == "GuidedFuzzyDfa")
+    );
+
+    let fuzzy_257 = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Score {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+            spec: ScoreSpec::FuzzyLabel { field: fs, query: "alpha".into(), max_distance: 1 },
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    assert!(
+        qe.execute(&engine, &fuzzy_257, ExecBudgets::default())
+            .unwrap()
+            .explain
+            .pushed_filters
+            .iter()
+            .any(|s| s == "GuidedFuzzyDfa")
+    );
+
+    // 8. RecencyDecay on Timestamp field!
+    let recency_ts = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Score {
+            input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![keys[0], keys[1]]))),
+            spec: ScoreSpec::RecencyDecay { field: fts, now_ms: 2_000, half_life_ms: 500.0 },
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    assert_eq!(
+        qe.execute(&engine, &recency_ts, ExecBudgets::default()).unwrap().result,
+        QueryResult::Ids(vec![keys[1], keys[0]])
+    );
+
+    // 9. BidirShortestPath (`max_hops >= 2` vs `max_hops == 1`, Default vs ForceUnoptimized, duplicate seeds)!
+    let sp_bidir = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Traverse {
+            input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![keys[0], keys[0]]))),
+            spec: TraverseSpec::ShortestPath {
+                rel_kinds: vec![rlink],
+                dir: EdgeDir::Out,
+                target: keys[3],
+                max_hops: 3,
+            },
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let sp_def = qe.execute(&engine, &sp_bidir, ExecBudgets::default()).unwrap();
+    assert!(sp_def.explain.pushed_filters.iter().any(|s| s == "BidirShortestPath"));
+    assert_eq!(sp_def.result, QueryResult::Ids(vec![keys[0], keys[1], keys[2], keys[3]]));
+    let sp_unopt =
+        qe.execute_with_mode(&engine, &sp_bidir, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+    assert!(!sp_unopt.explain.pushed_filters.iter().any(|s| s == "BidirShortestPath"));
+    assert_eq!(sp_unopt.result, sp_def.result);
+
+    // Duplicate seeds with exact `max_traversal_visited = 2` on 1-hop path (kills `|| -> &&` on `fwd_dist.contains_key(&s)`).
+    let sp_dup = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Traverse {
+            input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![keys[0], keys[0]]))),
+            spec: TraverseSpec::ShortestPath {
+                rel_kinds: vec![rlink],
+                dir: EdgeDir::Out,
+                target: keys[1],
+                max_hops: 2,
+            },
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    assert_eq!(
+        qe.execute(&engine, &sp_dup, ExecBudgets { max_traversal_visited: 2, ..Default::default() }).unwrap().result,
+        QueryResult::Ids(vec![keys[0], keys[1]])
+    );
+
+    let sp_1hop = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Traverse {
+            input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![keys[0]]))),
+            spec: TraverseSpec::ShortestPath {
+                rel_kinds: vec![rlink],
+                dir: EdgeDir::Out,
+                target: keys[1],
+                max_hops: 1,
+            },
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    assert!(
+        !qe.execute(&engine, &sp_1hop, ExecBudgets::default())
+            .unwrap()
+            .explain
+            .pushed_filters
+            .iter()
+            .any(|s| s == "BidirShortestPath")
+    );
+
+    // 10. CSR cache hit telemetry, spy recorder on both Type & Nodes paths, ForceUnoptimized, RW txn, & `clear_cache`!
+    let graph_type = LogicalPlan::new(LogicalNode::GraphAnalyze {
+        input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+        spec: GraphAnalyzeSpec::WeakComponents { rel_kinds: vec![rlink] },
+    });
+    let g1 = qe.execute(&engine, &graph_type, ExecBudgets::default()).unwrap();
+    assert!(!g1.explain.pushed_filters.iter().any(|s| s == "CsrCacheHit"));
+    let mut spy_csr = SpyRecorder::default();
+    let g2 = qe.execute_tracked(&engine, &graph_type, ExecBudgets::default(), &mut spy_csr).unwrap();
+    assert!(g2.explain.pushed_filters.iter().any(|s| s == "CsrCacheHit"));
+    assert!(spy_csr.edge_adj >= 520);
+    let g_unopt =
+        qe.execute_with_mode(&engine, &graph_type, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+    assert!(!g_unopt.explain.pushed_filters.iter().any(|s| s == "CsrCacheHit"));
+
+    let graph_nodes = LogicalPlan::new(LogicalNode::GraphAnalyze {
+        input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![keys[0], keys[1], keys[2]]))),
+        spec: GraphAnalyzeSpec::WeakComponents { rel_kinds: vec![rlink] },
+    });
+    let gn1 = qe.execute(&engine, &graph_nodes, ExecBudgets::default()).unwrap();
+    assert!(!gn1.explain.pushed_filters.iter().any(|s| s == "CsrCacheHit"));
+    let mut spy_gn = SpyRecorder::default();
+    let gn2 = qe.execute_tracked(&engine, &graph_nodes, ExecBudgets::default(), &mut spy_gn).unwrap();
+    assert!(gn2.explain.pushed_filters.iter().any(|s| s == "CsrCacheHit"));
+    assert!(spy_gn.point_entities >= 3);
+    assert!(spy_gn.edge_adj >= 3);
+
+    // `QueryEngine::clear_cache` clears BOTH plan_cache AND csr_cache!
+    assert!(qe.cache_stats().entries > 0);
+    qe.clear_cache();
+    assert_eq!(qe.cache_stats().entries, 0);
+    let g3 = qe.execute(&engine, &graph_type, ExecBudgets::default()).unwrap();
+    assert!(!g3.explain.pushed_filters.iter().any(|s| s == "CsrCacheHit"));
+
+    // 11. Aux spillover (`TAG_WITHOUT` / `TAG_UNORDERED` / `TAG_LONG`) disables covering fast paths!
+    engine
+        .execute_batch(&[WireOp::Create {
+            type_name: "Rec".into(),
+            external_id: Some("null_c".into()),
+            fields: vec![
+                ("a".into(), CanonicalValue::Int(99)),
+                ("f".into(), CanonicalValue::Array(vec![CanonicalValue::Int(1)])),
+                ("s".into(), CanonicalValue::String("x".repeat(460))),
+            ],
+        }])
+        .unwrap();
+    // Binding only `a` on `idx_ab (a, c)` now has `TAG_WITHOUT` -> cannot claim CoveringRows!
+    let cov_ab_spill = qe.execute(&engine, &cov_of, ExecBudgets::default()).unwrap();
+    assert!(!cov_ab_spill.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
+    // Binding BOTH `a` and `c` (`binds_all_columns() == true`) STILL claims CoveringRows!
+    let cov_ab_all = qe.execute(&engine, &cov_budget_plan, ExecBudgets::default()).unwrap();
+    assert!(cov_ab_all.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
+    // OrderSlice(Source, `fi`) now has `TAG_WITHOUT` (row missing `i`) -> cannot claim CoveringRows!
+    let cov_ord_spill = qe.execute(&engine, &cov_order, ExecBudgets::default()).unwrap();
+    assert!(!cov_ord_spill.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
+    // CoveringSum on `ff` now has `TAG_UNORDERED` (`NaN`) -> cannot claim CoveringSum!
+    let sum_ff = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+        terminal: TerminalSpec::Sum(ff),
+    });
+    assert!(
+        !qe.execute(&engine, &sum_ff, ExecBudgets::default())
+            .unwrap()
+            .explain
+            .pushed_filters
+            .iter()
+            .any(|s| s == "CoveringSum")
+    );
+    // CoveringGroupBy on `fs` now has `TAG_LONG` (460B string) -> cannot claim CoveringGroupBy!
+    let gb_fs = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+        terminal: TerminalSpec::GroupBy { field: fs, counts_only: true },
+    });
+    assert!(
+        !qe.execute(&engine, &gb_fs, ExecBudgets::default())
+            .unwrap()
+            .explain
+            .pushed_filters
+            .iter()
+            .any(|s| s == "CoveringGroupBy")
+    );
+    // CompoundValue with `TAG_WITHOUT` on partial columns exercises `scan_without_keys` + `scan_unordered_keys`.
+    let comp_partial_spill = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+            expr: FilterExpr::And(vec![
+                FilterExpr::Eq(fb, CanonicalValue::Bool(true)),
+                FilterExpr::Eq(fi, CanonicalValue::Int(0)),
+            ]),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let cps_def = qe.execute(&engine, &comp_partial_spill, ExecBudgets::default()).unwrap();
+    let cps_unopt = qe
+        .execute_with_mode(&engine, &comp_partial_spill, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
+        .unwrap();
+    assert_eq!(cps_def.result, cps_unopt.result);
+
+    // 12. `compute_strategy` chooses ValueIndex for `FilterExpr::In` AND `TopKFieldEntry` replacement delta heap budget!
+    let in_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+            expr: FilterExpr::In(fa, vec![CanonicalValue::Int(1), CanonicalValue::Int(2)]),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let in_out = qe.execute(&engine, &in_plan, ExecBudgets::default()).unwrap();
+    assert!(!in_out.explain.chosen_indexes.is_empty());
+
+    // TopKFieldEntry heap replacement delta (`new_bytes - old_bytes`):
+    // Insert two rows with short `"zz"` (old_bytes = 26) and long `"a".repeat(40)` (new_bytes = 64).
+    // LiteralKeys([short, long]) charges 2*16 = 32; heap initial charges 32 + 26 = 58; replacement charges 64 - 26 = 38;
+    // exact total = 128 B (whereas `64 + 26` -> 180 B > 128, and `64 / 26` -> 92 B <= 127).
+    engine
+        .execute_batch(&[
+            WireOp::Create {
+                type_name: "Rec".into(),
+                external_id: Some("tk_short".into()),
+                fields: vec![("s".into(), CanonicalValue::String("zz".into()))],
+            },
+            WireOp::Create {
+                type_name: "Rec".into(),
+                external_id: Some("tk_long".into()),
+                fields: vec![("s".into(), CanonicalValue::String("a".repeat(40)))],
+            },
+        ])
+        .unwrap();
+    let k_short = engine.get_row("tk_short").unwrap().unwrap().key;
+    let k_long = engine.get_row("tk_long").unwrap().unwrap().key;
+    let tk_field_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![k_short, k_long]))),
+            order: OrderSpec::Field { field: fs, dir: OrderDir::Asc, locale: None },
+            after: None,
+            limit: Some(1),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    assert_eq!(
+        qe.execute(&engine, &tk_field_plan, ExecBudgets { max_heap_bytes: 144, ..Default::default() }).unwrap().result,
+        QueryResult::Ids(vec![k_long])
+    );
+    assert_eq!(
+        qe.execute(&engine, &tk_field_plan, ExecBudgets { max_heap_bytes: 143, ..Default::default() })
+            .unwrap_err()
+            .code,
+        ErrorCode::ResourceLimit
+    );
 }

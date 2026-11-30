@@ -1653,11 +1653,101 @@ mod phase2_unit_tests {
         );
         // Null prefix is Unindexable.
         assert_eq!(compute_compound_bounds(&[&CanonicalValue::Null], TrailingBound::None), CompoundBounds::Unindexable);
-        // StartsWith with NUL byte produces valid non-empty range.
-        let CompoundBounds::Range(sp_s, sp_e) = compute_compound_bounds(&[&p0], TrailingBound::StartsWith("ab\0cd"))
-        else {
+        // StartsWith with NUL byte produces valid non-empty range with exact 0x00 0xFF escaping.
+        let CompoundBounds::Range(sp_s, sp_e) = compute_compound_bounds(&[], TrailingBound::StartsWith("a\0b")) else {
             panic!("expected StartsWith Range");
         };
+        assert_eq!(sp_s, vec![TAG_MAIN, PART_STRING, b'a', 0x00, 0xFF, b'b']);
         assert!(sp_s < sp_e);
+
+        // Exact boundary: `prefix.len() + high_buf.len() == 503` must remain Range (not Unindexable).
+        let p400 = CanonicalValue::String("p".repeat(400)); // prefix len = 1 + (1 + 400 + 2) = 404
+        let h96 = CanonicalValue::String("h".repeat(96)); // buf len = 1 + 96 + 2 = 99 -> 404 + 99 = 503
+        assert!(matches!(
+            compute_compound_bounds(&[&p400], TrailingBound::Range { low: None, high: Some((&h96, true)) }),
+            CompoundBounds::Range(_, _)
+        ));
+
+        // Exact boundary: `StartsWith` of length `MAX_INDEXED_STRING` must remain Range (not Empty).
+        let max_prefix = "x".repeat(MAX_INDEXED_STRING);
+        assert!(matches!(
+            compute_compound_bounds(&[], TrailingBound::StartsWith(&max_prefix)),
+            CompoundBounds::Range(_, _)
+        ));
+    }
+
+    #[test]
+    fn value_part_decoders_and_skip_exact_boundaries() {
+        // `i = 1`: `i + 2 = 3 != i * 2 = 2`.
+        assert_eq!(decode_order_preserving_bytes(b"a\0\0").unwrap(), (b"a".to_vec(), 3));
+
+        // Exact-length and truncated checks for `skip_value_part`.
+        let num_exact = [PART_NUMERIC; 1 + NUMERIC_INDEX_KEY_LEN];
+        assert_eq!(skip_value_part(&num_exact).unwrap(), 1 + NUMERIC_INDEX_KEY_LEN);
+        assert!(skip_value_part(&num_exact[..NUMERIC_INDEX_KEY_LEN]).is_err());
+
+        let ts_exact = [PART_TIMESTAMP; 13];
+        assert_eq!(skip_value_part(&ts_exact).unwrap(), 13);
+        assert!(skip_value_part(&ts_exact[..12]).is_err());
+
+        let ref_exact = [PART_ENTITY_REF; 9];
+        assert_eq!(skip_value_part(&ref_exact).unwrap(), 9);
+        assert!(skip_value_part(&ref_exact[..7]).is_err());
+
+        // Exact-length and truncated checks for `decode_value_part_with_hint`.
+        assert_eq!(
+            decode_value_part_with_hint(&[PART_BOOL, 1], ValueDecodeHint::Bool).unwrap(),
+            (Some(CanonicalValue::Bool(true)), 2)
+        );
+        let mut num_buf = Vec::new();
+        assert_eq!(encode_value_part(&CanonicalValue::Int(42), &mut num_buf), ValuePartStatus::Ok);
+        assert_eq!(
+            decode_value_part_with_hint(&num_buf, ValueDecodeHint::Int).unwrap(),
+            (Some(CanonicalValue::Int(42)), 1 + NUMERIC_INDEX_KEY_LEN)
+        );
+        assert!(decode_value_part_with_hint(&[PART_TIMESTAMP, 0, 0, 0, 0], ValueDecodeHint::Timestamp).is_err());
+    }
+
+    #[test]
+    fn value_index_chunk_cursor_next_covered_tracks_buf_pos_and_is_done() {
+        use elmdb_sim::{SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DbFlags, DurabilityGate, DurabilityMode};
+        use std::path::Path;
+
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x11; 16]));
+        let (gate, _) = DurabilityGate::open(store, vfs, Path::new("/vidx_cov"), DurabilityMode::Unsafe).unwrap();
+        let mut rw = gate.begin_write().unwrap();
+        let db = rw.open_subdb("vidx_cov_test", DbFlags::DEFAULT).unwrap();
+        let ValueKeyClass::Indexed(payload) = encode_compound_values(&[&CanonicalValue::Int(7)]) else {
+            panic!("indexed");
+        };
+        for k in 1u64..=3 {
+            insert_posting(&mut rw, db, &payload, EntityKey(k), false, "vidx_cov_test").unwrap();
+        }
+        rw.commit().unwrap();
+
+        let ro = gate.begin_read().unwrap();
+        let mut cur = ValueIndexChunkCursor::new(vec![TAG_MAIN], vec![TAG_MAIN + 1], false);
+        assert!(!cur.is_done());
+
+        // Pre-populate `out` with 1 sentinel entry so `start_len > 0` tests `out.len() - start_len`.
+        let mut out = vec![(EntityKey(999), Vec::new())];
+        let n1 = cur.next_covered(&ro, db, 1, &mut out).unwrap();
+        assert_eq!(n1, 1);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1].0, EntityKey(1));
+        assert!(!cur.is_done());
+
+        // Pull remaining 2 entries starting from `buf_pos == 1` into non-empty `out`.
+        let n2 = cur.next_covered(&ro, db, 2, &mut out).unwrap();
+        assert_eq!(n2, 2);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[2].0, EntityKey(2));
+        assert_eq!(out[3].0, EntityKey(3));
+
+        // Exhausting cursor flips `is_done()` to true.
+        assert_eq!(cur.next_covered(&ro, db, 4, &mut out).unwrap(), 0);
+        assert!(cur.is_done());
     }
 }
