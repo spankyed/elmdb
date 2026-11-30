@@ -756,6 +756,7 @@ fn batch3_multichunk_hnsw_beam_dedup_prevents_entity_starvation() {
     for expected in [ka, kb, kc, kd, ke] {
         assert!(hit_keys.contains(&expected), "missing entity {expected:?} in HNSW hits {hits:?}");
     }
+    drop(ro);
 
     // P2-10: `drain_pending_batch_with_receipt(..., 0)` must be a pure no-op without bumping `maint_seq`!
     set_entity_embeddings(&engine, idx_id, ke, &[vec![0.1, 0.9, 0.0, 0.0]]).unwrap();

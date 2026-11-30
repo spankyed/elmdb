@@ -611,28 +611,44 @@ test('transact() and beforeCommit direct writes auto-grow map on STORAGE_FULL ac
   assert.ok(db.query({ source: { kind: 'type', typeName: 'Blob' }, steps: [], terminal: { kind: 'ids' } }).ids.includes('hook-big-node'));
   db.unregisterBeforeCommit(hReal);
 
-  // 4. `db.transact()` MUST propagate a `grow_map` failure (e.g. `DURABILITY_FAILED` on an
-  //    unacknowledged reboot Grouped DB) instead of rethrowing the inner JS `STORAGE_FULL`!
+  // 4. Removing `synced.v2` on a non-empty Grouped DB MUST fail closed with `CORRUPTED` on open,
+  //    and `sync()` / `syncAsync()` + `groupCommitIntervalMs` work cleanly in Grouped mode.
   const grpDir = join(tmp, 'grouped-grow-err');
-  const g1 = Database.open(grpDir, { durability: 'grouped', mapSizeBytes: 512 * 1024 });
+  const g1 = Database.open(grpDir, { durability: 'grouped', mapSizeBytes: 512 * 1024, groupCommitIntervalMs: 50 });
   g1.setSchema(blobSchema);
+  g1.sync();
   g1.close();
   rmSync(join(grpDir, 'synced.v2'));
-  const g2 = Database.open(grpDir, { durability: 'grouped', mapSizeBytes: 512 * 1024 });
+  assert.throws(
+    () => Database.open(grpDir, { durability: 'grouped', mapSizeBytes: 512 * 1024 }),
+    (err) => err.code === 'CORRUPTED',
+  );
+});
+
+test('Stack 1: Grouped sync/syncAsync, periodic group commit, and openAsync exit safety', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-node-stack1-'));
+  const db = await Database.openAsync(dir, {
+    durability: 'grouped',
+    groupCommitIntervalMs: 50,
+    mapSizeBytes: 4 * 1024 * 1024,
+  });
   try {
-    assert.equal(g2.openReport().status, 'unsyncedAfterReboot');
-    const unackedWire = buildWireBatch((b) => {
-      b.create('Blob', { body: incompressibleBytes(g2.stats().mapSizeBytes + 8 * 1024, 5) }, 'unacked-big-node');
+    db.setSchema({
+      types: {
+        Item: { fields: { name: { type: 'string' } }, indexes: {} },
+      },
+      relations: {},
     });
-    assert.throws(
-      () =>
-        g2.transact(() => {
-          g2.executeWireBatch(unackedWire);
-        }),
-      (err) => err.code === 'DURABILITY_FAILED',
-    );
+    const wire = buildWireBatch((b) => {
+      b.create('Item', { name: 'grouped-sync-test' }, 'i1');
+    });
+    db.executeWireBatch(wire);
+    db.sync();
+    await db.syncAsync();
+    const res = db.query({ source: { kind: 'type', typeName: 'Item' }, steps: [], terminal: { kind: 'ids' } });
+    assert.deepEqual(res.ids, ['i1']);
   } finally {
-    g2.close();
+    db.close();
   }
 });
 

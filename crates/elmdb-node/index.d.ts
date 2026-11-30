@@ -33,7 +33,6 @@ export declare class Database {
   get path(): string
   get readOnly(): boolean
   openReport(): OpenReport
-  acknowledgeRestore(): void
   setSchema(schema: Schema): SchemaChange
   getSchema(): Schema
   renameType(oldType: string, newType: string, rewriteIds?: boolean | undefined | null): number
@@ -101,6 +100,8 @@ export declare class Database {
   watchesSettled(): boolean
   stopWatches(): void
   driveBackgroundWork(maxEntities?: number | undefined | null): boolean
+  sync(): void
+  syncAsync(): Promise<void>
   flush(): void
   flushAsync(): Promise<void>
   check(indexName?: string | null | undefined): CheckReport
@@ -135,6 +136,8 @@ export interface OpenOptions {
   maxReaders?: number
   planCacheCapacity?: number
   watchTurnSliceMs?: number
+  /** Periodic durability sync interval in milliseconds for `durability: "grouped"` (default 250; `0` disables timer). */
+  groupCommitIntervalMs?: number
 }
 
 /** Options for `Database.transact`. */

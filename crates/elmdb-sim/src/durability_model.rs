@@ -104,7 +104,7 @@ fn grouped_concurrent_writes_sync_and_remap_preserve_pin_and_crash_safety() {
 }
 
 #[test]
-fn unacked_reboot_blocks_sidecar_sealing_and_backup_until_acknowledged() {
+fn reboot_auto_rollback_restores_sealed_snapshot_and_allows_concurrent_ops() {
     explore(|| {
         let store = SimKvStore::new(SimKvConfig::default());
         let vfs = SimVfs::new(BootId([0x11; 16]));
@@ -115,81 +115,50 @@ fn unacked_reboot_blocks_sidecar_sealing_and_backup_until_acknowledged() {
             let db = w.open_subdb("data", DbFlags::DEFAULT).expect("subdb");
             w.put(db, b"a", b"1").expect("put");
             w.commit().expect("commit");
-            // Intentionally skip sync and simulate reboot with a different BootId while unsynced tail remains!
+            gate.sync().expect("seal a");
+
+            // Unsynced tail commit before reboot: must be automatically rolled back!
+            let mut w2 = gate.begin_write().expect("write2");
+            w2.put(db, b"unsynced", b"dropped").expect("put2");
+            w2.commit().expect("commit2");
         }
         let mut rng = SimRng::seeded(19);
         let _ = vfs.crash_power_loss(&mut rng, true);
 
         let (gate, report) =
             DurabilityGate::open(store.clone(), vfs.clone(), "/sim-db", DurabilityMode::Grouped).expect("reopen");
-        assert_eq!(report.status, RecoveryStatus::UnsyncedAfterReboot);
-        assert!(gate.has_unacked_reboot());
-        // Before acknowledgment, backup (`copy_compacted`) MUST fail closed!
-        assert!(matches!(gate.copy_compacted(Path::new("/sim-bak")), Err(StorageError::DurabilityFailed(_))));
+        assert_eq!(report.status, RecoveryStatus::RebootRolledBack);
 
         let gate = Arc::new(gate);
-
+        let t_reader = {
+            let gate = Arc::clone(&gate);
+            thread::spawn(move || {
+                let ro = gate.begin_read().expect("read after auto rollback");
+                let db = gate.open_subdb_ro(&ro, "data", DbFlags::DEFAULT).expect("open ro").expect("exists");
+                assert_eq!(ro.get(db, b"a").expect("get a"), Some(b"1".as_slice()));
+                assert_eq!(ro.get(db, b"unsynced").expect("get unsynced"), None);
+            })
+        };
         let t_writer = {
             let gate = Arc::clone(&gate);
             thread::spawn(move || {
-                let mut w = gate.begin_write().expect("write during unacked reboot");
+                let mut w = gate.begin_write().expect("write after auto rollback");
                 let db = w.open_subdb("data", DbFlags::DEFAULT).expect("subdb");
                 w.put(db, b"b", b"2").expect("put");
                 w.commit().expect("commit");
             })
         };
-
         let t_syncer = {
             let gate = Arc::clone(&gate);
             thread::spawn(move || {
-                let slot = gate.sync().expect("sync during unacked reboot must flush without failing");
-                if slot.is_some() {
-                    // `sync()` may ONLY seal `synced.v2` (`Some(slot)`) once `acknowledge_restore()`
-                    // has cleared `unacked_reboot`!
-                    assert!(!gate.has_unacked_reboot(), "sync() sealed sidecar while unacked_reboot was still set");
-                }
+                let slot = gate.sync().expect("sync after auto rollback");
+                assert!(slot.is_some(), "post-rollback sync must seal sidecar");
             })
         };
 
-        let t_ack = {
-            let gate = Arc::clone(&gate);
-            thread::spawn(move || {
-                let slot = gate.acknowledge_restore().expect("acknowledge_restore");
-                assert!(slot.is_some(), "acknowledge_restore in Grouped mode must seal a SyncSlot");
-            })
-        };
-
-        let t_backup = {
-            let gate = Arc::clone(&gate);
-            thread::spawn(move || match gate.copy_compacted(Path::new("/sim-bak-concurrent")) {
-                Ok(_) => {
-                    assert!(!gate.has_unacked_reboot(), "copy_compacted succeeded while unacked_reboot was still set");
-                }
-                Err(StorageError::DurabilityFailed(_)) => {}
-                Err(StorageError::Io(ref e)) if e.kind() == std::io::ErrorKind::Unsupported => {
-                    // `SimEnv` does not implement `copy_compacted`; reaching the backend proves
-                    // `DurabilityGate` only let backup proceed after `acknowledge_restore` cleared the flag.
-                    assert!(
-                        !gate.has_unacked_reboot(),
-                        "copy_compacted reached backend while unacked_reboot was still set"
-                    );
-                }
-                Err(other) => panic!("unexpected copy_compacted error under unacked_reboot: {other:?}"),
-            })
-        };
-
+        t_reader.join().unwrap();
         t_writer.join().unwrap();
         t_syncer.join().unwrap();
-        t_ack.join().unwrap();
-        t_backup.join().unwrap();
-
-        assert!(!gate.has_unacked_reboot());
-        // After acknowledgment, writes and syncs must seal cleanly.
-        let mut w = gate.begin_write().expect("post-ack write");
-        let db = w.open_subdb("data", DbFlags::DEFAULT).expect("subdb");
-        w.put(db, b"c", b"3").expect("put");
-        w.commit().expect("commit");
-        assert!(gate.sync().expect("post-ack sync").is_some(), "post-ack sync must seal sidecar");
     });
 }
 

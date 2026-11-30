@@ -17,11 +17,15 @@ pub mod vfs;
 
 pub use clock::{Clock, SystemClock};
 pub use durability::{
-    DurabilityGate, DurabilityMode, GatedWriteTxn, RecoveryReport, RecoveryStatus, SYNC_FILE_BYTES, SYNC_SIDECAR_NAME,
-    SYNC_SLOT_BYTES, SyncSlot,
+    DEFAULT_FREELIST_BACKPRESSURE_MIN_BYTES, DurabilityGate, DurabilityMode, FSYNC_FAILED_MARKER, GatedWriteTxn,
+    RecoveryReport, RecoveryStatus, SYNC_FILE_BYTES, SYNC_LOCK_NAME, SYNC_SIDECAR_NAME, SYNC_SLOT_BYTES, SyncSlot,
+    UnrecoveredDurabilityGate, read_best_sync_slot,
 };
 pub use error::StorageError;
-pub use kv::{CommitReceipt, DbFlags, KvCursor, KvEntry, KvRead, KvStore, KvWrite, SubDbHandle, with_savepoint};
+pub use kv::{
+    CommitReceipt, DbFlags, KvCursor, KvEntry, KvRead, KvStore, KvWrite, SEALED_META_BYTES, SealedMeta, SubDbHandle,
+    with_savepoint,
+};
 pub use locks::{
     DbiPublishGate, LockDomain, LockScopeId, MapGate, MetaLock, MetaRwLock, OrderedArcReadGuard, OrderedReadGuard,
     OrderedWriteGuard, SchemaEpochLock, WriterLock,

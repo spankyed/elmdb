@@ -527,12 +527,9 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                     txn.put(dbs.meta, META_MAINT_SEQ_KEY, &0u64.to_le_bytes())?;
                 }
                 txn.commit()?;
-                if gate.mode() == elmdb_storage::DurabilityMode::Grouped
-                    && report.status == elmdb_storage::RecoveryStatus::Fresh
-                {
-                    // Seal the initial bootstrap commit so a same-boot crash before the first user sync
-                    // recovers as `SameBootUnsyncedTail` (unblocking `grow_map` and `backup_into`), while
-                    // a real reboot or missing-sidecar recovery still fails closed as `UnsyncedAfterReboot`.
+                if gate.mode() != elmdb_storage::DurabilityMode::Unsafe && !gate.has_durable_seal() {
+                    // Seal the initial bootstrap commit in both Grouped and Strict modes so a
+                    // fresh DB always has a verified `synced.v2` seal on disk immediately after open.
                     gate.sync()?;
                 }
                 (dbs, schema, pool)
@@ -592,12 +589,6 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
     /// Flushes LMDB and writes the verified 4 KiB durability sidecar slot.
     pub fn sync(&self) -> Result<()> {
         self.gate.sync()?;
-        Ok(())
-    }
-
-    /// Explicitly acknowledges an `UnsyncedAfterReboot` state and seals `synced.v2`.
-    pub fn acknowledge_restore(&self) -> Result<()> {
-        self.gate.acknowledge_restore()?;
         Ok(())
     }
 

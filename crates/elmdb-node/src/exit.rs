@@ -67,8 +67,28 @@ fn opened(env: &Env) -> Result<Opened> {
     Ok(opened)
 }
 
-/// Keeps `db` to be closed as its environment or the process ends, if it is still open then
-pub fn close_at_exit(env: &Env, db: &Arc<elmdb::Database>) -> Result<()> {
+/// Handle pre-registered on the JS thread when an open starts (including `openAsync`),
+/// allowing the worker thread to register the newly opened `Database` immediately upon open
+/// rather than waiting for Promise resolution.
+pub struct ExitRegistrar {
+    opened: Opened,
+}
+
+impl ExitRegistrar {
+    pub fn register(&self, db: &Arc<elmdb::Database>) {
+        for list in [
+            &mut *self.opened.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            &mut *PROCESS.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        ] {
+            list.retain(|held| held.strong_count() > 0);
+            list.push(Arc::downgrade(db));
+        }
+    }
+}
+
+/// Ensures the process `atexit` handler and environment cleanup hook are registered up front
+/// and returns a `Send` registrar handle for synchronous or async database opens.
+pub fn prepare_close_at_exit(env: &Env) -> Result<ExitRegistrar> {
     AT_EXIT.call_once(|| {
         // SAFETY: `close_at_process_exit` is a plain function that catches what would unwind, and doesn't call back
         // into the runtime `exit` is tearing down; registering it has no other effect
@@ -77,12 +97,11 @@ pub fn close_at_exit(env: &Env, db: &Arc<elmdb::Database>) -> Result<()> {
         }
     });
     let opened = opened(env)?;
-    for list in [
-        &mut *opened.lock().expect("the opened list's lock is never poisoned"),
-        &mut *PROCESS.lock().expect("the process list's lock is never poisoned"),
-    ] {
-        list.retain(|held| held.strong_count() > 0);
-        list.push(Arc::downgrade(db));
-    }
+    Ok(ExitRegistrar { opened })
+}
+
+/// Keeps `db` to be closed as its environment or the process ends, if it is still open then
+pub fn close_at_exit(env: &Env, db: &Arc<elmdb::Database>) -> Result<()> {
+    prepare_close_at_exit(env)?.register(db);
     Ok(())
 }

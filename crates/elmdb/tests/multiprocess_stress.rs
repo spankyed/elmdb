@@ -12,7 +12,6 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-#[cfg(not(target_os = "macos"))]
 use elmdb::TransactOptions;
 use elmdb::protocol::{QueryAnswerBody, QueryFilter, QuerySource, QuerySpec, QueryStep, QueryTerminal, Schema};
 use elmdb::{
@@ -428,9 +427,8 @@ fn child_killed_holding_reader_and_flock() {
     std::thread::sleep(Duration::from_secs(60));
 }
 
-#[cfg(not(target_os = "macos"))]
 #[test]
-#[ignore = "child helper for process_claim_collision_and_killed_writer_lock_recovery (Linux/Windows robust mutex)"]
+#[ignore = "child helper for process_claim_collision_and_killed_writer_lock_recovery"]
 fn child_killed_mid_write() {
     let dir = std::env::var("ELMDB_MP_DIR").expect("ELMDB_MP_DIR");
     let db = Database::open(&dir, OpenOptions::default()).unwrap();
@@ -490,11 +488,10 @@ fn process_claim_collision_and_killed_writer_lock_recovery() {
         assert!(db.get_row("after-flock-kill").unwrap().is_some());
     }
 
-    // 4. On Linux (`PTHREAD_MUTEX_ROBUST`) and Windows (`WAIT_ABANDONED`), hard-killing a child while
-    //    it holds LMDB's inter-process write mutex must also auto-recover cleanly without wedging
-    //    or persisting uncommitted data. (macOS LMDB uses POSIX named semaphores which kernels do not
-    //    auto-post on SIGKILL.)
-    #[cfg(not(target_os = "macos"))]
+    // 4. On all platforms (Linux `PTHREAD_MUTEX_ROBUST`, Windows `WAIT_ABANDONED`, and macOS
+    //    `writer.lock` flock + POSIX semaphore dead-owner recovery), hard-killing a child while
+    //    it holds LMDB's inter-process write mutex must auto-recover cleanly without wedging
+    //    or persisting uncommitted data.
     {
         let mut doomed = spawn_helper("child_killed_mid_write", dir.path(), &[]);
         let mut stdout = BufReader::new(doomed.child_mut().stdout.take().unwrap());

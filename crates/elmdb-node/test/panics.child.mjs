@@ -90,7 +90,7 @@ if (!caught || caught.code !== 'PANICKED') {
 if (db && name !== 'Database.close') {
   assert.throws(() => db.stats(), (err) => err.code === 'PANICKED');
   db.close();
-  const reopened = Database.open(dir, { readOnly: true });
+  const reopened = Database.open(dir, { readOnly: true, durability: 'unsafe' });
   assert.equal(reopened.get('Note-kept').fields.title, 'kept');
   assert.equal(reopened.get('Note-leaked'), null);
   reopened.close();

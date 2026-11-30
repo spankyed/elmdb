@@ -544,22 +544,22 @@ fn sim_and_lmdb_recovery_status_transitions_match() {
         sw.commit().unwrap();
     }
 
-    // 4. Simulate reboot (new BootId) with unsynced tail -> UnsyncedAfterReboot on both,
-    //    then acknowledge_restore() clears unacked_reboot and seals -> next same-boot open is Clean!
+    // 4. Simulate reboot (new BootId) with unsynced tail -> automatic `RebootRolledBack` on BOTH
+    //    LmdbStore and SimKvStore (rolling back to the last durable seal with zero manual ack!).
     {
         let mut rng = elmdb_sim::SimRng::seeded(99);
         let _ = s_vfs.crash_power_loss(&mut rng, true);
-        // Align SimVfs rebooted boot_id with BootSwitchOsVfs (both changed != 0x10).
         let (lg, sg, status) = open_pair(0x20, DurabilityMode::Grouped);
-        assert_eq!(status, RecoveryStatus::UnsyncedAfterReboot);
-        assert!(lg.has_unacked_reboot() && sg.has_unacked_reboot());
-
-        lg.acknowledge_restore().unwrap();
-        sg.acknowledge_restore().unwrap();
-        assert!(!lg.has_unacked_reboot() && !sg.has_unacked_reboot());
+        assert_eq!(status, RecoveryStatus::RebootRolledBack);
+        let lro = lg.begin_read().unwrap();
+        let sro = sg.begin_read().unwrap();
+        let ldb = lg.open_subdb_ro(&lro, "d", DbFlags::DEFAULT).unwrap().unwrap();
+        let sdb = sg.open_subdb_ro(&sro, "d", DbFlags::DEFAULT).unwrap().unwrap();
+        assert_eq!(lro.get(ldb, b"k3").unwrap(), None, "LMDB must roll back unsynced tail after reboot");
+        assert_eq!(sro.get(sdb, b"k3").unwrap(), None, "SimKvStore must roll back unsynced tail after reboot");
     }
 
-    // 5. Reopen on same post-ack boot -> Clean on both; reopen on another new boot -> RebootVerified on both!
+    // 5. Reopen on same post-rollback boot -> Clean on both; reopen on another new boot -> RebootVerified on both!
     {
         let (_lg, _sg, status) = open_pair(0x20, DurabilityMode::Grouped);
         assert_eq!(status, RecoveryStatus::Clean);

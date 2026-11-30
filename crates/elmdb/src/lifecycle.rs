@@ -250,7 +250,17 @@ impl<T> DbLifecycle<T> {
         };
 
         let outcome = if !drained {
-            drop(taken);
+            if skip_drain
+                && !propagate_sync_err
+                && !read_only
+                && let Some(handle) = taken
+            {
+                // `close_at_exit` while the calling thread's own write transaction was just aborted:
+                // flush previously committed writes safely without blocking on our own stack OpGuard.
+                let _ = on_drained_close(handle);
+            } else {
+                drop(taken);
+            }
             if read_only {
                 Err(ElmdbError::new(
                     ErrorCode::DatabaseLocked,

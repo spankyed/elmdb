@@ -241,7 +241,12 @@ fn child_writes_until_it_dies() {
 
     let db = Database::open(
         &path,
-        OpenOptions { durability: mode, build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
+        OpenOptions {
+            durability: mode,
+            build_policy: BuildPolicy::EagerInSchemaChange,
+            group_commit_interval: std::time::Duration::ZERO,
+            ..Default::default()
+        },
     )
     .unwrap();
     db.set_schema(&schema()).unwrap();
@@ -379,6 +384,7 @@ fn child_writes_torn_seq() {
             durability: DurabilityMode::Grouped,
             build_policy: BuildPolicy::EagerInSchemaChange,
             map_size: Some(32 * 1024 * 1024),
+            group_commit_interval: std::time::Duration::ZERO,
             ..Default::default()
         },
     )
@@ -618,4 +624,81 @@ fn a_filesystem_that_tears_a_write_leaves_each_database_at_its_last_sync() {
             (synced + 1).min(COMMITS)
         );
     }
+}
+
+/// Child writer verifying Grouped periodic timer sync over LazyFS without calling `sync()`/`flush()`.
+#[test]
+#[ignore = "run only by the LazyFS Grouped periodic-timer test as a child process"]
+fn child_writes_with_grouped_periodic_timer() {
+    let Ok(path) = std::env::var("ELMDB_LOSSY_DB") else {
+        return;
+    };
+    let db = Database::open(
+        &path,
+        OpenOptions {
+            durability: DurabilityMode::Grouped,
+            build_policy: BuildPolicy::EagerInSchemaChange,
+            group_commit_interval: std::time::Duration::from_millis(50),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.set_schema(&schema()).unwrap();
+
+    let mut model = Model::new();
+    for n in 0..8 {
+        commit(&db, &mut model, n);
+    }
+    let target_txnid = db.stats().unwrap().txnid;
+    // Wait strictly for the Rust periodic timer (never calling sync()/flush()) to seal commit 8.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let sidecar = Path::new(&path).join("synced.v2");
+    let mut sealed = false;
+    while std::time::Instant::now() < deadline {
+        if let Ok(bytes) = std::fs::read(&sidecar)
+            && let (_, Some(slot), _) = elmdb_storage::read_best_sync_slot(&bytes)
+            && slot.txnid >= target_txnid
+        {
+            sealed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(sealed, "Grouped periodic timer did not seal commits within 5s");
+    println!("timer-synced 8");
+    let _ = std::io::stdout().flush();
+
+    // Write 2 more commits and abort immediately before the next timer tick can seal them.
+    commit(&db, &mut model, 8);
+    commit(&db, &mut model, 9);
+    std::process::abort();
+}
+
+/// Run over LazyFS (`.github/workflows/lossy-filesystem.yml`): verifies Grouped periodic timer sync
+/// persists a consistent prefix across LazyFS `clear-cache` without manual `sync()`/`flush()`.
+#[test]
+#[ignore = "run by the lossy-filesystem job over LazyFS"]
+fn a_filesystem_that_drops_what_was_not_synced_with_grouped_periodic_timer() {
+    let dir = std::path::PathBuf::from(std::env::var("ELMDB_LOSSY_DIR").expect("ELMDB_LOSSY_DIR"));
+    let lose = std::env::var("ELMDB_LOSSY_LOSE").expect("ELMDB_LOSSY_LOSE");
+    let path = dir.join("grouped-timer");
+
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "child_writes_with_grouped_periodic_timer", "--nocapture"])
+        .env("ELMDB_LOSSY_DB", &path)
+        .output()
+        .unwrap();
+    assert!(!child.status.success(), "child should have aborted");
+    let said = String::from_utf8_lossy(&child.stdout);
+    assert!(said.contains("timer-synced 8"), "periodic timer never sealed prefix: {said}");
+
+    let dropped = Command::new("sh").arg(&lose).status().unwrap();
+    assert!(dropped.success(), "lose.sh failed");
+
+    let (actual, open_report) = held_at(&path, 10)
+        .unwrap_or_else(|e| panic!("failed to reopen/check after Grouped periodic timer cache drop: {e}"));
+    // Must hold an exact consistent prefix >= 8 (8, 9, or 10 if timer fired before abort).
+    let matches_prefix = (8..=10).any(|k| actual == model_after(k));
+    assert!(matches_prefix, "reopened DB does not match any consistent prefix 8..=10 (report={open_report:?})");
+    assert!(open_report.valid_slots >= 1);
 }

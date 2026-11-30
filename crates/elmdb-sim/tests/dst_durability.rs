@@ -153,14 +153,16 @@ fn dst_grouped_unsynced_tail_reverts_cleanly_on_power_loss_and_survives_torn_slo
     // Corrupt slot 1 -> slot 0 still decodes cleanly!
     let sidecar = dir.join(SYNC_SIDECAR_NAME);
     vfs.corrupt_byte(&sidecar, SYNC_SLOT_BYTES + 20, 0xFF);
-    let report = gate.recover().unwrap();
+    drop(gate);
+    let (gate, report) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Grouped).unwrap();
     assert_eq!(report.valid_slots, 1);
     assert_eq!(report.durable.unwrap().seq, 0);
 
     // Repair by syncing twice.
     gate.sync().unwrap();
     gate.sync().unwrap();
-    let report = gate.recover().unwrap();
+    drop(gate);
+    let (gate, report) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Grouped).unwrap();
     assert_eq!(report.valid_slots, 2);
     assert_eq!(report.status, RecoveryStatus::Clean);
 
@@ -187,10 +189,12 @@ fn dst_recover_detects_corrupt_sidecar_missing_sidecar_rollback_and_bitflip() {
     let vfs = SimVfs::new(BootId([0x77; 16]));
     let (gate, _) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Strict).unwrap();
 
-    // Unrecovered gate must refuse writes & syncs.
+    // UnrecoveredDurabilityGate typestate only exposes metadata + `.recover()` (reads/writes/sync
+    // before recovery are compile errors).
     let unrecovered = DurabilityGate::new_unrecovered(store.clone(), vfs.clone(), dir, DurabilityMode::Strict);
-    assert!(matches!(unrecovered.begin_write(), Err(StorageError::InvalidState(_))));
-    assert!(matches!(unrecovered.sync(), Err(StorageError::InvalidState(_))));
+    assert_eq!(unrecovered.mode(), DurabilityMode::Strict);
+    assert!(!unrecovered.is_read_only());
+    let (_recovered_gate, _) = unrecovered.recover().unwrap();
 
     let mut txn = gate.begin_write().unwrap();
     let db = txn.open_subdb("meta", DbFlags::DEFAULT).unwrap();
@@ -209,10 +213,10 @@ fn dst_recover_detects_corrupt_sidecar_missing_sidecar_rollback_and_bitflip() {
     let res = DurabilityGate::open(store.clone(), vfs_corrupt, dir, DurabilityMode::Strict);
     assert!(matches!(res, Err(StorageError::Corrupted(_))));
 
-    // 2. Missing sidecar when observed_txnid > 0 -> UnsyncedAfterReboot (NOT Fresh).
+    // 2. Missing sidecar when observed_txnid > 0 -> fail closed with Corrupted (no seal to roll back to).
     let vfs_missing = SimVfs::new(BootId([0x77; 16]));
-    let (_, report) = DurabilityGate::open(store.clone(), vfs_missing, dir, DurabilityMode::Strict).unwrap();
-    assert_eq!(report.status, RecoveryStatus::UnsyncedAfterReboot);
+    let res = DurabilityGate::open(store.clone(), vfs_missing, dir, DurabilityMode::Strict);
+    assert!(matches!(res, Err(StorageError::Corrupted(_))));
 
     // 3. Same-txnid silent bitflip -> Corrupted.
     store.simulate_silent_bitflip("meta", b"k");
@@ -250,7 +254,6 @@ fn dst_sync_failure_permanently_poisons_reads_writes_sync_and_recover() {
     assert!(matches!(gate.begin_write(), Err(StorageError::Poisoned(_))));
     assert!(matches!(gate.begin_read(), Err(StorageError::Poisoned(_))));
     assert!(matches!(gate.sync(), Err(StorageError::Poisoned(_))));
-    assert!(matches!(gate.recover(), Err(StorageError::Poisoned(_))));
 }
 
 #[test]
@@ -268,28 +271,37 @@ fn dst_mvcc_reader_survives_ping_pong_slot_truncate() {
     txn.put(db_a, b"term", b"old_postings").unwrap();
     txn.commit().unwrap();
 
-    let reader = gate.begin_read().unwrap();
-    assert_eq!(reader.get(db_a, b"term").unwrap(), Some(b"old_postings".as_slice()));
+    // Hold MVCC reader on a separate thread while writer truncates `db_a` (exact L2 MapGate parity with LMDB).
+    let (tx_ready, rx_ready) = std::sync::mpsc::channel();
+    let (tx_done, rx_done) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        let gate_ref = &gate;
+        let reader_thread = s.spawn(move || {
+            let reader = gate_ref.begin_read().unwrap();
+            assert_eq!(reader.get(db_a, b"term").unwrap(), Some(b"old_postings".as_slice()));
+            tx_ready.send(()).unwrap();
+            rx_done.recv().unwrap();
+            assert_eq!(reader.get(db_a, b"term").unwrap(), Some(b"old_postings".as_slice()));
+        });
+        rx_ready.recv().unwrap();
+        let slot_b = pool.allocate().unwrap();
+        let mut txn = gate.begin_write().unwrap();
+        let db_b = txn.open_subdb(&slot_b.name(), DbFlags::DEFAULT).unwrap();
+        txn.put(db_b, b"term", b"new_postings").unwrap();
+        txn.truncate(db_a).unwrap();
+        txn.commit().unwrap();
+        pool.recycle(slot_a).unwrap();
+        tx_done.send(()).unwrap();
+        reader_thread.join().unwrap();
 
-    let slot_b = pool.allocate().unwrap();
-    let mut txn = gate.begin_write().unwrap();
-    let db_b = txn.open_subdb(&slot_b.name(), DbFlags::DEFAULT).unwrap();
-    txn.put(db_b, b"term", b"new_postings").unwrap();
-    txn.truncate(db_a).unwrap();
-    txn.commit().unwrap();
-    pool.recycle(slot_a).unwrap();
-
-    assert_eq!(reader.get(db_a, b"term").unwrap(), Some(b"old_postings".as_slice()));
-
-    let reader2 = gate.begin_read().unwrap();
-    assert_eq!(reader2.get(db_a, b"term").unwrap(), None);
-    assert_eq!(reader2.get(db_b, b"term").unwrap(), Some(b"new_postings".as_slice()));
+        let reader2 = gate.begin_read().unwrap();
+        assert_eq!(reader2.get(db_a, b"term").unwrap(), None);
+        assert_eq!(reader2.get(db_b, b"term").unwrap(), Some(b"new_postings".as_slice()));
+    });
 }
 
 #[test]
-fn dst_zero_byte_sidecar_recovers_as_unsynced_and_grouped_sync_failure_poisons() {
-    // P0-6: A 0-byte `synced.v2` (from a crash right after initial file creation before rename)
-    // must recover as `UnsyncedAfterReboot` instead of permanently bricking with `Corrupted`.
+fn dst_zero_byte_sidecar_fails_closed_and_readonly_and_grouped_sync_failure_poison() {
     let dir = Path::new("/sim/zero_sidecar");
     let store = SimKvStore::default();
     let vfs = SimVfs::default();
@@ -301,83 +313,34 @@ fn dst_zero_byte_sidecar_recovers_as_unsynced_and_grouped_sync_failure_poisons()
     txn.commit().unwrap();
     drop(gate);
 
-    // Simulate a 0-byte truncated initial sidecar on disk and reboot.
+    // 0-byte truncated sidecar with non-empty DB has no seal to roll back to -> fails closed!
     vfs.write_all(&dir.join(SYNC_SIDECAR_NAME), &[]).unwrap();
     vfs.sync_file(&dir.join(SYNC_SIDECAR_NAME)).unwrap();
     vfs.crash_power_loss(&mut rng, true);
-
-    let (reopened, report) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Grouped).unwrap();
-    assert_eq!(report.status, RecoveryStatus::UnsyncedAfterReboot);
-    assert_eq!(report.valid_slots, 0);
-    assert!(reopened.has_unacked_reboot());
-
-    // B1: Routine `sync()` in Grouped mode flushes `data.mdb` (`store.sync`) WITHOUT overwriting `synced.v2`!
-    assert_eq!(reopened.sync().unwrap(), None);
-    assert!(reopened.has_unacked_reboot());
+    assert!(matches!(
+        DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Grouped),
+        Err(StorageError::Corrupted(_))
+    ));
+    // Unsafe mode ignores sidecar and opens cleanly.
     {
-        let (re_sync_fail, _) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Grouped).unwrap();
-        assert!(re_sync_fail.has_unacked_reboot());
-        store.inject_sync_failures(1);
-        assert!(matches!(re_sync_fail.sync(), Err(StorageError::DurabilityFailed(_))));
-        assert!(re_sync_fail.is_poisoned());
-    }
-    // B1: Unsafe mode `acknowledge_restore()` clears an actual `unacked_reboot == true` and returns `Ok(None)`.
-    {
-        let (unsafe_unacked, u_rep) =
-            DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Unsafe).unwrap();
-        assert_eq!(u_rep.status, RecoveryStatus::UnsyncedAfterReboot);
-        assert!(unsafe_unacked.has_unacked_reboot());
-        assert_eq!(unsafe_unacked.acknowledge_restore().unwrap(), None);
-        assert!(!unsafe_unacked.has_unacked_reboot());
-    }
-    drop(reopened);
-    let (still_unacked, report_still) =
-        DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Strict).unwrap();
-    assert_eq!(report_still.status, RecoveryStatus::UnsyncedAfterReboot);
-    assert!(still_unacked.has_unacked_reboot());
-
-    // B1: Even a Strict commit while `unacked_reboot` is set flushes `data.mdb` without sealing `synced.v2`.
-    {
-        let mut txn = still_unacked.begin_write().unwrap();
-        txn.put(db, b"k_unacked", b"v_unacked").unwrap();
-        txn.commit().unwrap();
-    }
-    assert!(still_unacked.has_unacked_reboot());
-    // Injecting a sync failure on a Strict commit while unacked_reboot is set must still poison the gate!
-    {
-        let (re_strict, rep_s) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Strict).unwrap();
-        assert_eq!(rep_s.status, RecoveryStatus::UnsyncedAfterReboot);
-        let mut txn = re_strict.begin_write().unwrap();
-        txn.put(db, b"k_fail_strict", b"v").unwrap();
-        store.inject_sync_failures(1);
-        assert!(matches!(txn.commit(), Err(StorageError::DurabilityFailed(_))));
-        assert!(re_strict.is_poisoned());
+        let (unsafe_gate, _) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Unsafe).unwrap();
+        assert_eq!(unsafe_gate.sync().unwrap(), None);
     }
 
-    // B1: Injecting a sync failure during `acknowledge_restore()` must keep `unacked_reboot` true and poison the gate!
-    {
-        let (re_ack_fail, _) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Grouped).unwrap();
-        assert!(re_ack_fail.has_unacked_reboot());
-        store.inject_sync_failures(1);
-        assert!(matches!(re_ack_fail.acknowledge_restore(), Err(StorageError::DurabilityFailed(_))));
-        assert!(re_ack_fail.has_unacked_reboot());
-        assert!(re_ack_fail.is_poisoned());
-        assert!(matches!(re_ack_fail.acknowledge_restore(), Err(StorageError::Poisoned(_))));
-    }
+    // Fresh sealed DB to test read-only rejections, grow_map, and Grouped sync failure poisoning.
+    let dir2 = Path::new("/sim/ro_and_poison");
+    let store2 = SimKvStore::default();
+    let vfs2 = SimVfs::default();
+    let (healed, _) = DurabilityGate::open(store2.clone(), vfs2.clone(), dir2, DurabilityMode::Grouped).unwrap();
+    let mut txn = healed.begin_write().unwrap();
+    let db2 = txn.open_subdb("meta", DbFlags::DEFAULT).unwrap();
+    txn.put(db2, b"k", b"v").unwrap();
+    txn.commit().unwrap();
+    healed.sync().unwrap();
 
-    // B1: Explicit `acknowledge_restore()` seals `synced.v2` and clears `unacked_reboot` so next open is Clean!
-    assert!(still_unacked.acknowledge_restore().unwrap().is_some());
-    assert!(!still_unacked.has_unacked_reboot());
-    drop(still_unacked);
-    let (healed, report2) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Grouped).unwrap();
-    assert_eq!(report2.status, RecoveryStatus::Clean);
-    assert_eq!(report2.valid_slots, 1);
-    assert!(!healed.has_unacked_reboot());
-    assert!(!healed.is_read_only());
-
-    // B3: Read-only gate refuses writes, sync, grow_map, and acknowledge_restore with `StorageError::ReadOnly`.
+    // Read-only gate refuses writes, sync, and grow_map with `StorageError::ReadOnly`.
     let (ro_gate, ro_rep) =
-        DurabilityGate::open_with_options(store.clone(), vfs.clone(), dir, DurabilityMode::Strict, true).unwrap();
+        DurabilityGate::open_with_options(store2.clone(), vfs2.clone(), dir2, DurabilityMode::Strict, true).unwrap();
     assert!(ro_gate.is_read_only());
     assert_eq!(ro_rep.status, RecoveryStatus::Clean);
     assert!(matches!(ro_gate.begin_write(), Err(StorageError::ReadOnly)));
@@ -385,31 +348,27 @@ fn dst_zero_byte_sidecar_recovers_as_unsynced_and_grouped_sync_failure_poisons()
     let ro_arc = std::sync::Arc::new(ro_gate);
     assert!(matches!(ro_arc.begin_write_owned(), Err(StorageError::ReadOnly)));
     assert!(matches!(ro_arc.sync(), Err(StorageError::ReadOnly)));
-    assert!(matches!(ro_arc.acknowledge_restore(), Err(StorageError::ReadOnly)));
     drop(ro_arc);
-
-    // B1: Calling `acknowledge_restore()` on an unrecovered gate fails with InvalidState.
-    let unrec = DurabilityGate::new_unrecovered(store.clone(), vfs.clone(), dir, DurabilityMode::Strict);
-    assert!(matches!(unrec.acknowledge_restore(), Err(StorageError::InvalidState(_))));
 
     // Verify SimKvStore::grow_map never shrinks, respects explicit larger target, and doubles cleanly on `None`.
     {
         use elmdb_storage::KvStore;
-        let orig_map = store.map_size();
-        assert_eq!(store.grow_map(Some(1)).unwrap(), orig_map);
-        assert_eq!(store.grow_map(Some(orig_map + 4096)).unwrap(), orig_map + 4096);
-        assert_eq!(store.grow_map(None).unwrap(), (orig_map + 4096) * 2);
+        let orig_map = store2.map_size();
+        assert_eq!(store2.grow_map(Some(1)).unwrap(), orig_map);
+        assert_eq!(store2.grow_map(Some(orig_map + 4096)).unwrap(), orig_map + 4096);
+        assert_eq!(store2.grow_map(None).unwrap(), (orig_map + 4096) * 2);
     }
 
-    // P2-3: Post-commit I/O failure in Grouped `sync()` permanently poisons the gate!
+    // Post-commit I/O failure in Grouped `sync()` permanently poisons the gate and persists the fsync-failed marker!
     let mut txn = healed.begin_write().unwrap();
-    txn.put(db, b"k2", b"v2").unwrap();
+    txn.put(db2, b"k2", b"v2").unwrap();
     txn.commit().unwrap();
-    store.inject_sync_failures(1);
+    store2.inject_sync_failures(1);
     let err = healed.sync().unwrap_err();
     assert!(matches!(err, StorageError::DurabilityFailed(_)));
     assert!(healed.is_poisoned());
     assert!(matches!(healed.begin_read(), Err(StorageError::Poisoned(_))));
+    assert!(vfs2.exists(&dir2.join(elmdb_storage::FSYNC_FAILED_MARKER)));
 }
 
 #[test]
@@ -461,17 +420,38 @@ fn dst_pr268_grouped_durable_pin_prevents_freelist_reuse_corruption_and_guards_u
         store.crash_power_loss();
         assert_eq!(store.begin_read().unwrap().get(db, b"k").unwrap(), Some(b"durable_v1".as_slice()));
 
-        // Holding TWO simultaneous `SimRoTxn`s at D: dropping ONE leaves the second still protecting D
-        // across D+1..D+3 so a power loss STILL reads D intact!
-        let ro_guard1 = store.begin_read().unwrap();
-        let ro_guard2 = store.begin_read().unwrap();
-        drop(ro_guard1);
-        for i in 2..=4 {
-            let mut rw = store.begin_write(store.lock_map_read()).unwrap();
-            rw.put(db, b"k", format!("v{i}").as_bytes()).unwrap();
-            let _ = rw.commit_raw().unwrap();
-        }
-        drop(ro_guard2);
+        // Holding TWO simultaneous `SimRoTxn`s at D on separate threads: dropping ONE leaves the second
+        // still protecting D across D+1..D+3 so a power loss STILL reads D intact!
+        std::thread::scope(|s| {
+            let (tx1_ready, rx1_ready) = std::sync::mpsc::channel();
+            let (tx1_drop, rx1_drop) = std::sync::mpsc::channel();
+            let (tx2_ready, rx2_ready) = std::sync::mpsc::channel();
+            let (tx2_drop, rx2_drop) = std::sync::mpsc::channel();
+            let store_ref = &store;
+            let t1 = s.spawn(move || {
+                let ro_guard1 = store_ref.begin_read().unwrap();
+                tx1_ready.send(()).unwrap();
+                rx1_drop.recv().unwrap();
+                drop(ro_guard1);
+            });
+            let t2 = s.spawn(move || {
+                let ro_guard2 = store_ref.begin_read().unwrap();
+                tx2_ready.send(()).unwrap();
+                rx2_drop.recv().unwrap();
+                drop(ro_guard2);
+            });
+            rx1_ready.recv().unwrap();
+            rx2_ready.recv().unwrap();
+            tx1_drop.send(()).unwrap();
+            t1.join().unwrap();
+            for i in 2..=4 {
+                let mut rw = store.begin_write(store.lock_map_read()).unwrap();
+                rw.put(db, b"k", format!("v{i}").as_bytes()).unwrap();
+                let _ = rw.commit_raw().unwrap();
+            }
+            tx2_drop.send(()).unwrap();
+            t2.join().unwrap();
+        });
         store.crash_power_loss();
         assert_eq!(
             store.begin_read().unwrap().get(db, b"k").unwrap(),
@@ -493,25 +473,49 @@ fn dst_pr268_grouped_durable_pin_prevents_freelist_reuse_corruption_and_guards_u
             "D+1..D+2 without D+3 must not recycle D's pages"
         );
 
-        // Open TWO readers at D and drop BOTH (WITHOUT crashing in between) so refcount goes 0 -> 1 -> 2 -> 1 -> 0;
-        // kills `SimRoTxn::drop` `*count -= 1` -> `+=` / `/=` mutants when D+1..D+3 then recycles D's pages!
-        let r_a = store.begin_read().unwrap();
-        let r_b = store.begin_read().unwrap();
-        drop(r_a);
-        drop(r_b);
+        // Open TWO concurrent readers at D on separate threads (matching L2 MapGate parity with LMDB)
+        // so refcount goes 0 -> 1 -> 2 -> 1 -> 0; kills `SimRoTxn::drop` `*count -= 1` mutants!
+        std::thread::scope(|s| {
+            let (tx1, rx1) = std::sync::mpsc::channel();
+            let (tx2, rx2) = std::sync::mpsc::channel();
+            let store_ref = &store;
+            let t = s.spawn(move || {
+                let r_b = store_ref.begin_read().unwrap();
+                tx1.send(()).unwrap();
+                rx2.recv().unwrap();
+                drop(r_b);
+            });
+            let r_a = store.begin_read().unwrap();
+            rx1.recv().unwrap();
+            drop(r_a);
+            tx2.send(()).unwrap();
+            t.join().unwrap();
+        });
 
-        // Now with ZERO readers at <= D (even with a newer reader at D+1!), D+1..D+3 recycles D's pages!
+        // Now with ZERO readers at <= D (even with a newer reader at D+1 on another thread!), D+1..D+3 recycles D's pages!
         let mut rw = store.begin_write(store.lock_map_read()).unwrap();
         rw.put(db, b"k", b"d_plus_1").unwrap();
         let _ = rw.commit_raw().unwrap();
-        let newer_reader = store.begin_read().unwrap();
-        assert!(newer_reader.txnid() > r1.txnid);
-        for i in 2..=3 {
-            let mut rw = store.begin_write(store.lock_map_read()).unwrap();
-            rw.put(db, b"k", format!("recycled_{i}").as_bytes()).unwrap();
-            let _ = rw.commit_raw().unwrap();
-        }
-        drop(newer_reader);
+        std::thread::scope(|s| {
+            let (tx1, rx1) = std::sync::mpsc::channel();
+            let (tx2, rx2) = std::sync::mpsc::channel();
+            let store_ref = &store;
+            let t = s.spawn(move || {
+                let newer_reader = store_ref.begin_read().unwrap();
+                assert!(newer_reader.txnid() > r1.txnid);
+                tx1.send(()).unwrap();
+                rx2.recv().unwrap();
+                drop(newer_reader);
+            });
+            rx1.recv().unwrap();
+            for i in 2..=3 {
+                let mut rw = store.begin_write(store.lock_map_read()).unwrap();
+                rw.put(db, b"k", format!("recycled_{i}").as_bytes()).unwrap();
+                let _ = rw.commit_raw().unwrap();
+            }
+            tx2.send(()).unwrap();
+            t.join().unwrap();
+        });
 
         store.crash_power_loss();
         // Meta page STILL matches D, while reading the tree fails with `Corrupted`!
@@ -600,25 +604,27 @@ fn dst_pr268_grouped_durable_pin_prevents_freelist_reuse_corruption_and_guards_u
     assert_eq!(ro.get(db, b"k").unwrap(), Some(b"tail_2".as_slice()));
     drop(ro);
 
-    // Part D: `unacked_reboot` blocks BOTH `copy_compacted` (Item 1.3) and `grow_map` (Item 1.1 trap 3) until `acknowledge_restore()`.
+    // Part D: Reboot with unsynced tail automatically rolls back to the last durable seal,
+    // re-stamps the new boot ID, acquires the Grouped durable pin, and allows `grow_map` immediately!
     let mut tx = after_tail_reboot.begin_write().unwrap();
-    tx.put(db, b"k", b"unacked_tail").unwrap();
+    tx.put(db, b"k", b"unsynced_tail_before_reboot").unwrap();
     tx.commit().unwrap();
     drop(after_tail_reboot);
-    // Reboot WITHOUT losing page cache (simulating OS flushed dirty pages past sidecar before reboot).
-    store.crash_process_same_boot();
+    // Simulate OS flushing meta page before reboot without syncing sidecar.
+    store.crash_power_loss_reordered(elmdb_sim::CrashReorderPlan::MetaBeforeData);
     vfs.crash_power_loss(&mut rng, true);
-    let (unacked, rep) = DurabilityGate::open(store.clone(), vfs.clone(), &dir, DurabilityMode::Grouped).unwrap();
-    assert_eq!(rep.status, RecoveryStatus::UnsyncedAfterReboot);
-    assert!(unacked.has_unacked_reboot());
-    assert_eq!(store.pinned_txnid(), None, "unacked_reboot must NOT silently seal or pin");
-    assert!(matches!(unacked.copy_compacted(&PathBuf::from("/sim-bak")), Err(StorageError::DurabilityFailed(_))));
-    assert!(matches!(unacked.grow_map(Some(128 * 1024 * 1024)), Err(StorageError::DurabilityFailed(_))));
-    // After explicit `acknowledge_restore()`, pin is acquired and `grow_map` succeeds!
-    let ack_slot = unacked.acknowledge_restore().unwrap().expect("acknowledge seals sidecar");
-    assert!(!unacked.has_unacked_reboot());
-    assert_eq!(store.pinned_txnid(), Some(ack_slot.txnid));
-    assert!(unacked.grow_map(Some(128 * 1024 * 1024)).is_ok());
+    // Read-only open before writable rollback must fail closed with DurabilityFailed.
+    assert!(matches!(
+        DurabilityGate::open_with_options(store.clone(), vfs.clone(), &dir, DurabilityMode::Grouped, true),
+        Err(StorageError::DurabilityFailed(_))
+    ));
+    let (rolled_back, rep) = DurabilityGate::open(store.clone(), vfs.clone(), &dir, DurabilityMode::Grouped).unwrap();
+    assert_eq!(rep.status, RecoveryStatus::RebootRolledBack);
+    assert_eq!(store.pinned_txnid(), Some(rep.observed_txnid));
+    let ro = rolled_back.begin_read().unwrap();
+    assert_eq!(ro.get(db, b"k").unwrap(), Some(b"tail_2".as_slice()), "unsynced tail rolled back automatically");
+    drop(ro);
+    assert!(rolled_back.grow_map(Some(128 * 1024 * 1024)).is_ok());
 
     // Sanity check `clear_durable_pin_for_test` + `lock_scope_id` distinctiveness.
     store.clear_durable_pin_for_test();
@@ -711,25 +717,23 @@ fn dst_pr268_grouped_durable_pin_prevents_freelist_reuse_corruption_and_guards_u
         assert!(!strict_gate.is_poisoned(), "Strict non-Corrupted grow_map error must NOT poison gate");
         // `begin_read` hitting `MapResized` in Strict mode adopts cleanly without pinning, and non-Corrupted adopt error does not poison.
         store_s.inject_read_map_resized(1);
-        let _ro = strict_gate.begin_read().unwrap();
+        let ro = strict_gate.begin_read().unwrap();
+        drop(ro);
         assert_eq!(store_s.pinned_txnid(), None);
         store_s.inject_read_map_resized(1);
         store_s.inject_remap_failures(1);
         assert!(matches!(strict_gate.begin_read(), Err(StorageError::ReadersFull)));
         assert!(!strict_gate.is_poisoned(), "Strict non-Corrupted adopt error must NOT poison gate");
 
-        // 2. Unrecovered Grouped gate `grow_map()` does NOT pin or seal; read-only Grouped open & adopt do NOT pin or seal!
-        let unrec_g = DurabilityGate::new_unrecovered(store_s.clone(), vfs_s.clone(), &dir_s, DurabilityMode::Grouped);
-        unrec_g.grow_map(None).unwrap();
-        assert_eq!(store_s.pinned_txnid(), None, "unrecovered Grouped grow_map must not acquire pin");
-
+        // 2. Read-only Grouped open & adopt do NOT pin or seal!
         let (ro_g, rep_ro) =
             DurabilityGate::open_with_options(store_s.clone(), vfs_s.clone(), &dir_s, DurabilityMode::Grouped, true)
                 .unwrap();
         assert_eq!(rep_ro.status, RecoveryStatus::Clean);
         assert_eq!(store_s.pinned_txnid(), None, "read-only Grouped recover must not acquire pin");
         store_s.inject_read_map_resized(1);
-        let _ro2 = ro_g.begin_read().unwrap();
+        let ro2 = ro_g.begin_read().unwrap();
+        drop(ro2);
         assert_eq!(store_s.pinned_txnid(), None, "read-only Grouped adopt must not acquire pin");
         drop(ro_g);
 
@@ -1099,8 +1103,13 @@ fn pr273_adversarial_surface1_regressions() {
         }
         let receipt = store.active_receipt().unwrap();
         drop(gate);
-        let bad_slot =
-            SyncSlot { seq: 1, txnid: receipt.txnid, boot_id: vfs.boot_id(), roots_sha256: receipt.roots_sha256 };
+        let bad_slot = SyncSlot {
+            seq: 1,
+            txnid: receipt.txnid,
+            boot_id: vfs.boot_id(),
+            roots_sha256: receipt.roots_sha256,
+            sealed_meta: None,
+        };
         let mut raw = vec![0u8; SYNC_FILE_BYTES];
         // Put odd seq=1 into slot 0 (even slot) and leave slot 1 zeroed -> neither slot valid -> Corrupted!
         raw[0..SYNC_SLOT_BYTES].copy_from_slice(&bad_slot.encode());
@@ -1136,4 +1145,158 @@ fn pr273_adversarial_surface1_regressions() {
         }
         assert!(saw_absent && saw_full, "atomic crash must observe both absent and full outcomes");
     }
+}
+
+#[test]
+fn dst_page_level_crash_reorderings_recover_automatically_to_sealed_prefix() {
+    use elmdb_sim::CrashReorderPlan;
+    use elmdb_storage::KvStore;
+
+    for plan in [
+        CrashReorderPlan::DropAllUnsynced,
+        CrashReorderPlan::DataBeforeMeta,
+        CrashReorderPlan::MetaBeforeData,
+        CrashReorderPlan::TornNewerMeta,
+        CrashReorderPlan::TornUnsyncedDataPage,
+    ] {
+        let dir = Path::new("/sim/reordered");
+        let store = SimKvStore::default();
+        let vfs = SimVfs::new(BootId([0x10; 16]));
+        let mut rng = SimRng::seeded(77);
+
+        let (gate, _) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Grouped).unwrap();
+        let mut w = gate.begin_write().unwrap();
+        let db = w.open_subdb("kv", DbFlags::DEFAULT).unwrap();
+        w.put(db, b"sealed", b"v1").unwrap();
+        w.commit().unwrap();
+        let seal = gate.sync().unwrap().unwrap();
+
+        // Write 3 unsynced commits on top of the sealed durable pin.
+        for i in 1..=3u8 {
+            let mut w = gate.begin_write().unwrap();
+            w.put(db, b"sealed", &[b'u', i]).unwrap();
+            w.put(db, &[b'k', i], b"unsynced").unwrap();
+            w.commit().unwrap();
+        }
+        drop(gate);
+
+        store.crash_power_loss_reordered(plan);
+        vfs.crash_power_loss(&mut rng, true);
+
+        // Without rollback, `MetaBeforeData` and `TornUnsyncedDataPage` MUST fail reads with Corrupted!
+        if matches!(plan, CrashReorderPlan::MetaBeforeData | CrashReorderPlan::TornUnsyncedDataPage) {
+            let raw_ro = store.begin_read().unwrap();
+            assert!(
+                matches!(raw_ro.get(db, b"sealed"), Err(StorageError::Corrupted(_))),
+                "plan={plan:?}: raw read before rollback must detect missing/torn data page"
+            );
+            drop(raw_ro);
+        }
+
+        // Opening through DurabilityGate MUST automatically recover to exact sealed snapshot `seal`!
+        let (reopened, rep) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Grouped).unwrap();
+        assert_eq!(rep.observed_txnid, seal.txnid, "plan={plan:?}: must recover to exact sealed txnid");
+        assert!(
+            matches!(rep.status, RecoveryStatus::RebootVerified | RecoveryStatus::RebootRolledBack),
+            "plan={plan:?}: unexpected recovery status {:?}",
+            rep.status
+        );
+        let ro = reopened.begin_read().unwrap();
+        let db_ro = reopened.open_subdb_ro(&ro, "kv", DbFlags::DEFAULT).unwrap().unwrap();
+        assert_eq!(ro.get(db_ro, b"sealed").unwrap(), Some(b"v1".as_slice()), "plan={plan:?}");
+        assert_eq!(ro.get(db_ro, b"k1").unwrap(), None, "plan={plan:?}");
+        assert_eq!(ro.get(db_ro, b"k3").unwrap(), None, "plan={plan:?}");
+    }
+}
+
+#[test]
+fn dst_fsync_failure_marker_prevents_same_boot_auto_seal_and_rolls_back() {
+    let dir = Path::new("/sim/fsync-marker");
+    let store = SimKvStore::default();
+    let vfs = SimVfs::new(BootId([0x44; 16]));
+
+    let (gate, _) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Grouped).unwrap();
+    let mut w = gate.begin_write().unwrap();
+    let db = w.open_subdb("kv", DbFlags::DEFAULT).unwrap();
+    w.put(db, b"a", b"durable").unwrap();
+    w.commit().unwrap();
+    let seal = gate.sync().unwrap().unwrap();
+
+    // Write unsynced commit, then inject fsync failure -> persists `.elmdb-fsync-failed`!
+    let mut w2 = gate.begin_write().unwrap();
+    w2.put(db, b"a", b"failed-writeback").unwrap();
+    w2.commit().unwrap();
+    store.inject_sync_failures(1);
+    assert!(matches!(gate.sync(), Err(StorageError::DurabilityFailed(_))));
+    assert!(vfs.exists(&dir.join(elmdb_storage::FSYNC_FAILED_MARKER)));
+    drop(gate);
+
+    // Same-boot read-only reopen must fail closed while fsync-failed marker is present.
+    assert!(matches!(
+        DurabilityGate::open_with_options(store.clone(), vfs.clone(), dir, DurabilityMode::Grouped, true),
+        Err(StorageError::DurabilityFailed(_))
+    ));
+
+    // Same-boot writable reopen MUST NOT auto-seal the failed tail as `SameBootUnsyncedTail`;
+    // instead it rolls back to `seal` and clears the marker!
+    let (reopened, rep) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Grouped).unwrap();
+    assert_eq!(rep.status, RecoveryStatus::RebootRolledBack);
+    assert_eq!(rep.observed_txnid, seal.txnid);
+    assert!(!vfs.exists(&dir.join(elmdb_storage::FSYNC_FAILED_MARKER)));
+    let ro = reopened.begin_read().unwrap();
+    let db_ro = reopened.open_subdb_ro(&ro, "kv", DbFlags::DEFAULT).unwrap().unwrap();
+    assert_eq!(ro.get(db_ro, b"a").unwrap(), Some(b"durable".as_slice()));
+}
+
+#[test]
+fn dst_strict_commit_returns_own_txnid_not_peer_txnid() {
+    let dir = Path::new("/sim/strict-own-txnid");
+    let store = SimKvStore::default();
+    let vfs = SimVfs::new(BootId([0x55; 16]));
+    let (gate, _) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Strict).unwrap();
+
+    let mut w1 = gate.begin_write().unwrap();
+    let db = w1.open_subdb("kv", DbFlags::DEFAULT).unwrap();
+    w1.put(db, b"k1", b"v1").unwrap();
+    let r1 = w1.commit().unwrap();
+    assert_eq!(r1.txnid, 1);
+
+    // Simulate a cross-process peer committing txnid=3 right after our txnid=2 commits and before
+    // `persist_durable_locked` reads `active_receipt_with_meta`.
+    store.inject_peer_commit_on_receipt(1);
+    let mut w2 = gate.begin_write().unwrap();
+    w2.put(db, b"k2", b"v2").unwrap();
+    let r2 = w2.commit().unwrap();
+    assert_eq!(r2.txnid, 2, "Strict receipt must carry committing txn's OWN txnid (2), not peer's txnid (3)");
+    assert_eq!(store.durable_txnid(), 3, "sidecar/sync still durably sealed through peer txnid 3");
+}
+
+#[test]
+fn dst_grouped_freelist_backpressure_triggers_auto_sync_and_advances_pin() {
+    let dir = Path::new("/sim/freelist-bp");
+    let store = SimKvStore::default();
+    let vfs = SimVfs::new(BootId([0x66; 16]));
+    let (gate, _) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Grouped).unwrap();
+    // Set a low minimum ceiling so a handful of 4 KiB overwrites exceed `max(min, file_size / 4)`.
+    gate.set_freelist_backpressure_min_bytes(8 * 1024);
+
+    let mut w = gate.begin_write().unwrap();
+    let db = w.open_subdb("kv", DbFlags::DEFAULT).unwrap();
+    w.put(db, b"blob", &vec![0xABu8; 16 * 1024]).unwrap();
+    w.commit().unwrap();
+    gate.sync().unwrap();
+    let syncs_before = store.sync_count();
+    let pin_before = store.pinned_txnid().unwrap();
+
+    // Overwrite repeatedly without calling `sync()`: freelist backpressure MUST trigger auto-sync!
+    for i in 0..8u8 {
+        let mut w = gate.begin_write().unwrap();
+        w.put(db, b"blob", &vec![i; 16 * 1024]).unwrap();
+        w.commit().unwrap();
+    }
+    assert!(
+        store.sync_count() > syncs_before,
+        "Grouped freelist backpressure must auto-sync once retained freelist exceeds ceiling"
+    );
+    assert!(store.pinned_txnid().unwrap() > pin_before, "auto-sync must advance durable pin");
 }

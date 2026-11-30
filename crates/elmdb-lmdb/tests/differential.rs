@@ -352,7 +352,7 @@ fn lmdb_ping_pong_subdb_pool_never_hits_dbs_full_and_preserves_mvcc() {
     let lmdb =
         LmdbStore::open(tmp.path(), LmdbConfig { map_size: 8 * 1024 * 1024, max_dbs: 8, ..LmdbConfig::default() })
             .unwrap();
-    let (gate, _) = DurabilityGate::open(lmdb, OsVfs::new(), tmp.path(), DurabilityMode::Strict).unwrap();
+    let (gate, _) = DurabilityGate::open(lmdb.clone(), OsVfs::new(), tmp.path(), DurabilityMode::Strict).unwrap();
 
     let mut pool = SubDbPool::new(4);
     let mut active_slot = pool.allocate().unwrap();
@@ -397,7 +397,8 @@ fn lmdb_ping_pong_subdb_pool_never_hits_dbs_full_and_preserves_mvcc() {
     }
 
     assert_eq!(pool.high_water(), 2);
-    let report = gate.recover().unwrap();
+    drop(gate);
+    let (_, report) = DurabilityGate::open(lmdb, OsVfs::new(), tmp.path(), DurabilityMode::Strict).unwrap();
     assert_eq!(report.status, RecoveryStatus::Clean);
 }
 

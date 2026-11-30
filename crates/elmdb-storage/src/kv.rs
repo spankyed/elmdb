@@ -26,6 +26,17 @@ impl SubDbHandle {
     }
 }
 
+/// Exact byte length of a 64-bit LMDB `MDB_meta` struct (excluding the 16-byte `MDB_page` header).
+pub const SEALED_META_BYTES: usize = 136;
+
+/// Complete LMDB meta-page payload sealed inside `synced.v2` so post-reboot recovery can
+/// automatically rewrite both LMDB meta pages back to the exact last durable snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SealedMeta {
+    pub page_size: u32,
+    pub raw_meta: [u8; SEALED_META_BYTES],
+}
+
 /// Metadata returned when a write transaction commits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommitReceipt {
@@ -202,6 +213,31 @@ pub trait KvStore: Send + Sync {
     fn active_receipt(&self) -> Result<CommitReceipt, StorageError> {
         Ok(CommitReceipt { txnid: self.last_txnid()?, roots_sha256: self.roots_sha256()? })
     }
+    /// Reads a torn-safe `(CommitReceipt, Option<SealedMeta>)` for sealing into `synced.v2`.
+    fn active_receipt_with_meta(&self) -> Result<(CommitReceipt, Option<SealedMeta>), StorageError> {
+        Ok((self.active_receipt()?, None))
+    }
+    /// Rolls back both on-disk LMDB meta pages (or simulated store meta pages) to `slot` under
+    /// exclusive L2 `MapWriteGuard`, fsyncing `data.mdb` and reopening/refreshing the store view.
+    fn rollback_to_sealed_meta(
+        &self,
+        _map_guard: &Self::MapWriteGuard<'_>,
+        _slot: &crate::durability::SyncSlot,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "rollback_to_sealed_meta is not supported by this storage backend",
+        )))
+    }
+    /// Returns `true` if the store already rolled back `data.mdb` meta pages to the durable seal
+    /// prior to opening the environment (e.g., to repair a torn newer meta page or past-EOF root).
+    fn was_pre_open_rolled_back(&self) -> bool {
+        false
+    }
+    /// Returns `(retained_freelist_bytes, file_size_bytes)` for `Grouped`-mode freelist backpressure.
+    fn freelist_bytes_for_backpressure(&self, _map_guard: &Self::MapReadGuard) -> Result<(u64, u64), StorageError> {
+        Ok((0, 0))
+    }
     fn map_size(&self) -> usize;
     fn page_size(&self) -> usize;
     /// Writes a consistent compacted copy of the store into `target_dir` and returns the copied file's receipt.
@@ -210,6 +246,13 @@ pub trait KvStore: Send + Sync {
             std::io::ErrorKind::Unsupported,
             "copy_compacted is not supported by this storage backend",
         )))
+    }
+    /// Writes a consistent compacted copy into `target_dir` and returns both receipt and `SealedMeta`.
+    fn copy_compacted_with_meta(
+        &self,
+        target_dir: &std::path::Path,
+    ) -> Result<(CommitReceipt, Option<SealedMeta>), StorageError> {
+        Ok((self.copy_compacted(target_dir)?, None))
     }
 }
 

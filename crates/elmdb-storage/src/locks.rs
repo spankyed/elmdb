@@ -127,7 +127,7 @@ mod tracker {
     }
 
     pub fn acquire(scope: LockScopeId, domain: LockDomain) {
-        HELD_SCOPES.with(|cell| {
+        let f = |cell: &RefCell<Vec<(LockScopeId, u8)>>| {
             let mut scopes = cell.borrow_mut();
             let bit = domain.bit();
             if let Some((_, mask)) = scopes.iter_mut().find(|(id, _)| *id == scope) {
@@ -142,11 +142,16 @@ mod tracker {
             } else {
                 scopes.push((scope, bit));
             }
-        });
+        };
+        // Use `try_with` outside Loom/Shuttle so process-exit (`atexit`) handlers never panic on destroyed TLS.
+        #[cfg(not(any(loom, shuttle)))]
+        let _ = HELD_SCOPES.try_with(f);
+        #[cfg(any(loom, shuttle))]
+        HELD_SCOPES.with(f);
     }
 
     pub fn release(scope: LockScopeId, domain: LockDomain) {
-        HELD_SCOPES.with(|cell| {
+        let f = |cell: &RefCell<Vec<(LockScopeId, u8)>>| {
             let mut scopes = cell.borrow_mut();
             let bit = domain.bit();
             let idx = scopes.iter().position(|(id, _)| *id == scope);
@@ -159,7 +164,11 @@ mod tracker {
                     scopes.swap_remove(i);
                 }
             }
-        });
+        };
+        #[cfg(not(any(loom, shuttle)))]
+        let _ = HELD_SCOPES.try_with(f);
+        #[cfg(any(loom, shuttle))]
+        HELD_SCOPES.with(f);
     }
 }
 

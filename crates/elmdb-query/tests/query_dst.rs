@@ -4475,5 +4475,6 @@ fn phase4_topk_watermark_recording_and_covering_paths() {
     let out_long = qe.execute_in_txn(&engine, &ro2, &schema, &long_ord, ExecBudgets::default(), &mut r_long).unwrap();
     assert!(r_long.watermarks.is_empty(), "TAG_LONG spillover must fall back to TopKHeap without ValueIndex TopK");
     let QueryResult::Ids(long_ids) = out_long.result else { panic!("expected Ids") };
+    drop(ro2);
     assert_eq!(long_ids[0], engine.get_row("it-long").unwrap().unwrap().key);
 }

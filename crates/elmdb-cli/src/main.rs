@@ -40,8 +40,6 @@ enum Command {
     Dump { dir: PathBuf, target: PathBuf },
     /// Loads a dump file into a new database and rebuilds all derived indexes
     Load { dump: PathBuf, target: PathBuf },
-    /// Syncs and updates the dual-slot durability sidecar to acknowledge an unsynced tail
-    AcknowledgeRestore { dir: PathBuf },
     /// Permanently destroys all entities of an archived type
     Purge { dir: PathBuf, type_name: String },
 }
@@ -57,10 +55,10 @@ fn existing(dir: &PathBuf) -> elmdb::Result<Database> {
 
 fn told(db: Database) -> elmdb::Result<Database> {
     let report = db.open_report();
-    if report.status == "unsyncedAfterReboot" {
+    if report.status == "rebootRolledBack" {
         eprintln!(
-            "Warning: database opened with status '{}' at txnid {}; run `elmdb acknowledge-restore DIR` after verifying state.",
-            report.status, report.observed_txnid
+            "Notice: database automatically rolled back unsynced commits to sealed txnid {} after reboot.",
+            report.observed_txnid
         );
     }
     Ok(db)
@@ -106,13 +104,6 @@ fn run(command: Command) -> elmdb::Result<bool> {
         Command::Load { dump, target } => {
             let report = elmdb::dump::load(&dump, &target)?;
             println!("{}", serde_json::to_string_pretty(&report).expect("report serializes"));
-            Ok(true)
-        }
-        Command::AcknowledgeRestore { dir } => {
-            let db = existing(&dir)?;
-            db.acknowledge_restore()?;
-            db.close()?;
-            println!("Durability sidecar synced for {}", dir.display());
             Ok(true)
         }
         Command::Purge { dir, type_name } => {

@@ -66,7 +66,6 @@ export interface EarsDatabase {
   readonly path: string;
   readonly readOnly: boolean;
   openReport(): OpenReport;
-  acknowledgeRestore(): void;
   setSchema(schema: Schema): SchemaChange;
   getSchema(): Schema;
   renameType(oldType: string, newType: string, rewriteIds?: boolean | undefined | null): number;
@@ -117,6 +116,8 @@ export interface EarsDatabase {
   watchesSettled(): boolean;
   stopWatches(): void;
   driveBackgroundWork(maxEntities?: number | undefined | null): boolean;
+  sync(): void;
+  syncAsync(): Promise<void>;
   flush(): void;
   flushAsync(): Promise<void>;
   check(indexName?: string | undefined | null): CheckReport;

@@ -1304,7 +1304,7 @@ fn phase0a_rust_hook_no_rerun_on_map_full_savepoint_panic_guard_and_archived_tie
         Engine::open(store.clone(), vfs.clone(), SimClock::new(2000), dir, DurabilityMode::Grouped).unwrap();
     assert_eq!(rep2.status, RecoveryStatus::SameBootUnsyncedTail);
 
-    // Real reboot with unsynced write still reports `UnsyncedAfterReboot`!
+    // Real reboot with unsynced write automatically rolls back to the last durable seal!
     engine2
         .execute_batch(&[WireOp::Create {
             type_name: "Blob".into(),
@@ -1316,8 +1316,9 @@ fn phase0a_rust_hook_no_rerun_on_map_full_savepoint_panic_guard_and_archived_tie
     vfs.crash_power_loss(&mut SimRng::seeded(7), true);
     let (engine3, rep3) =
         Engine::open(store.clone(), vfs.clone(), SimClock::new(3000), dir, DurabilityMode::Grouped).unwrap();
-    assert_eq!(rep3.status, RecoveryStatus::UnsyncedAfterReboot);
-    engine3.acknowledge_restore().unwrap();
+    assert_eq!(rep3.status, RecoveryStatus::RebootRolledBack);
+    assert!(engine3.get_row("seed-1").unwrap().is_some(), "sealed row survives rollback");
+    assert!(engine3.get_row("seed-2").unwrap().is_none(), "unsynced tail rolled back automatically on reboot");
 
     // Rust `beforeCommit` hook hitting real `MapFull` on `Engine::execute_batch`:
     let before_map = store.map_size();

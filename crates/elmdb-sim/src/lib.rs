@@ -11,6 +11,6 @@ pub mod rng;
 pub mod vfs;
 
 pub use clock::SimClock;
-pub use kv::{SimKvConfig, SimKvStore};
+pub use kv::{CrashReorderPlan, SimKvConfig, SimKvStore};
 pub use rng::SimRng;
 pub use vfs::{SimVfs, SimVfsFaults};

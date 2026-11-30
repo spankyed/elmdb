@@ -167,7 +167,33 @@ impl Vfs for OsVfs {
             let handle = File::open(dir)?;
             handle.sync_all()?;
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // `FILE_FLAG_BACKUP_SEMANTICS` (0x0200_0000) opens a directory handle on Windows so we
+            // can invoke `FlushFileBuffers` (`File::sync_all`). NTFS rejects directory
+            // `FlushFileBuffers` with `ERROR_ACCESS_DENIED` / `ERROR_INVALID_FUNCTION` /
+            // `ERROR_NOT_SUPPORTED` on non-elevated handles or non-supporting filesystems; tolerate
+            // those specific OS error codes while still propagating genuine I/O errors.
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            const ERROR_INVALID_FUNCTION: i32 = 1;
+            const ERROR_ACCESS_DENIED: i32 = 5;
+            const ERROR_NOT_SUPPORTED: i32 = 50;
+            match OpenOptions::new().read(true).write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir) {
+                Ok(handle) => match handle.sync_all() {
+                    Ok(()) => {}
+                    Err(e)
+                        if matches!(
+                            e.raw_os_error(),
+                            Some(ERROR_INVALID_FUNCTION | ERROR_ACCESS_DENIED | ERROR_NOT_SUPPORTED)
+                        ) => {}
+                    Err(e) => return Err(e.into()),
+                },
+                Err(e) if matches!(e.raw_os_error(), Some(ERROR_ACCESS_DENIED)) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         let _ = dir;
         Ok(())
     }

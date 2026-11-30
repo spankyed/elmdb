@@ -7,12 +7,14 @@ use std::sync::Arc;
 use elmdb_storage::locks::sync::{AtomicU32, Ordering as AtomicOrdering, PlainMutex as Mutex};
 use elmdb_storage::{
     CommitReceipt, DbFlags, KvCursor, KvEntry, KvRead, KvStore, KvWrite, LockScopeId, MapGate, OrderedArcReadGuard,
-    OrderedWriteGuard, StorageError, SubDbHandle,
+    OrderedWriteGuard, SEALED_META_BYTES, SealedMeta, StorageError, SubDbHandle, SyncSlot,
 };
 use sha2::{Digest, Sha256};
 
 /// Maximum key size matching LMDB's 511-byte default key ceiling.
 pub const MAX_KEY_BYTES: usize = 511;
+
+const SIM_META_MAGIC: [u8; 8] = *b"SIMMETA2";
 
 /// Configuration for `SimKvStore` limits.
 #[derive(Debug, Clone, Copy)]
@@ -26,6 +28,23 @@ impl Default for SimKvConfig {
     fn default() -> Self {
         Self { max_dbs: 512, map_size: 64 * 1024 * 1024, page_size: 4096 }
     }
+}
+
+/// Write-reordering crash profile for `SimKvStore::crash_power_loss_reordered`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrashReorderPlan {
+    /// Drops all unflushed page-cache writes (both data and meta pages).
+    DropAllUnsynced,
+    /// Flushes dirty data pages from unsynced commits to disk while dropping their meta pages
+    /// (models OS writeback flushing data before meta; exposes unpinned freelist reuse corruption).
+    DataBeforeMeta,
+    /// Flushes dirty meta pages to disk while dropping their dirty data pages
+    /// (models meta-before-data write reordering; requires automatic rollback to sealed meta).
+    MetaBeforeData,
+    /// Flushes dirty meta pages, then tears the newer meta slot while leaving the older slot intact.
+    TornNewerMeta,
+    /// Flushes dirty meta pages and writes a torn (corrupted) data page for the active tip.
+    TornUnsyncedDataPage,
 }
 
 /// Ordered key wrapper implementing exact LMDB byte vs. fixed 8-byte native `u64` integer comparison.
@@ -129,24 +148,71 @@ impl KvSnapshot {
     }
 }
 
+#[derive(Debug, Clone)]
+enum SimPage {
+    Valid(Arc<KvSnapshot>),
+    Torn,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SimMeta {
+    txnid: u64,
+    root_page: u64,
+    roots_sha256: [u8; 32],
+    torn: bool,
+}
+
+impl SimMeta {
+    fn encode_sealed(&self, page_size: u32) -> SealedMeta {
+        let mut raw_meta = [0u8; SEALED_META_BYTES];
+        raw_meta[0..8].copy_from_slice(&SIM_META_MAGIC);
+        raw_meta[8..16].copy_from_slice(&self.txnid.to_le_bytes());
+        raw_meta[16..24].copy_from_slice(&self.root_page.to_le_bytes());
+        raw_meta[24..56].copy_from_slice(&self.roots_sha256);
+        SealedMeta { page_size, raw_meta }
+    }
+
+    fn decode_sealed(sealed: &SealedMeta) -> Option<Self> {
+        let m = &sealed.raw_meta;
+        if m[0..8] != SIM_META_MAGIC {
+            return None;
+        }
+        let txnid = u64::from_le_bytes(m[8..16].try_into().ok()?);
+        let root_page = u64::from_le_bytes(m[16..24].try_into().ok()?);
+        let mut roots_sha256 = [0u8; 32];
+        roots_sha256.copy_from_slice(&m[24..56]);
+        Some(Self { txnid, root_page, roots_sha256, torn: false })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FreedPage {
+    freed_at_txnid: u64,
+    owner_txnid: u64,
+    page_id: u64,
+    bytes: u64,
+}
+
 struct StoreInner {
     config: SimKvConfig,
     lock_scope: LockScopeId,
-    committed: Arc<KvSnapshot>,
-    durable: Arc<KvSnapshot>,
+    /// Pages persisted to stable storage.
+    disk_pages: BTreeMap<u64, SimPage>,
+    /// Dirty page-cache pages written since the last `sync()`.
+    cache_pages: BTreeMap<u64, SimPage>,
+    /// Two meta slots persisted on stable storage (matching LMDB's ping-pong meta pages 0 & 1).
+    disk_metas: [SimMeta; 2],
+    /// Two meta slots visible in the OS page cache.
+    cache_metas: [SimMeta; 2],
+    /// Next never-allocated logical page ID (`0` and `1` are meta pages; `2` is initial empty root).
+    next_page_id: u64,
+    /// LMDB-faithful freelist of replaced pages with their `freed_at_txnid` and `owner_txnid`.
+    freelist: Vec<FreedPage>,
     writer_active: bool,
     /// Active `SimRoTxn` reader counts keyed by snapshot `txnid` (models LMDB `lock.mdb` reader slots).
     active_readers: BTreeMap<u64, usize>,
-    /// Active `Grouped`-mode durable snapshot pin `txnid` (set by `refresh_durable_pin`, cleared on crash).
+    /// Active `Grouped`-mode durable snapshot pin `txnid` (cleared on crash).
     pinned_txnid: Option<u64>,
-    /// First mutating `txnid > durable.txnid` that freed pages belonging to `durable` (when `durable.txnid > 0`).
-    durable_freed_at: Option<u64>,
-    /// Set to `true` when an unsynced commit >= `durable_freed_at + 2` runs with no active reader or pin
-    /// at `<= durable.txnid` (exact LMDB `mdb_find_oldest` freelist page reuse semantics).
-    durable_tree_corrupted: bool,
-    /// Set on `crash_power_loss()` if `durable_tree_corrupted` was `true`: meta page still reports
-    /// `durable`'s `txnid`/`roots_sha256`, while reading tree pages fails with `StorageError::Corrupted`.
-    tree_corrupted_after_crash: bool,
     fail_next_commit_io: u32,
     fail_next_commit_corrupted: u32,
 }
@@ -155,10 +221,75 @@ impl StoreInner {
     fn oldest_reader_or_pin(&self) -> Option<u64> {
         [self.active_readers.keys().next().copied(), self.pinned_txnid].into_iter().flatten().min()
     }
+
+    fn pick_active_meta(metas: &[SimMeta; 2]) -> Result<SimMeta, StorageError> {
+        match (!metas[0].torn, !metas[1].torn) {
+            (true, true) => Ok(if metas[1].txnid > metas[0].txnid { metas[1] } else { metas[0] }),
+            (true, false) => Ok(metas[0]),
+            (false, true) => Ok(metas[1]),
+            (false, false) => Err(StorageError::Corrupted("both simulated LMDB meta pages are torn".into())),
+        }
+    }
+
+    fn active_cache_meta(&self) -> Result<SimMeta, StorageError> {
+        Self::pick_active_meta(&self.cache_metas)
+    }
+
+    fn active_disk_meta(&self) -> Result<SimMeta, StorageError> {
+        Self::pick_active_meta(&self.disk_metas)
+    }
+
+    fn read_page_visible(&self, meta: SimMeta) -> Result<Arc<KvSnapshot>, StorageError> {
+        let page = self.cache_pages.get(&meta.root_page).or_else(|| self.disk_pages.get(&meta.root_page));
+        match page {
+            Some(SimPage::Valid(snap)) => {
+                if snap.txnid != meta.txnid {
+                    return Err(StorageError::Corrupted(format!(
+                        "page {} overwritten by freelist reuse: meta expects txnid {}, page holds txnid {}",
+                        meta.root_page, meta.txnid, snap.txnid
+                    )));
+                }
+                Ok(Arc::clone(snap))
+            }
+            Some(SimPage::Torn) => Err(StorageError::Corrupted(format!(
+                "data page {} for txnid {} is torn on disk",
+                meta.root_page, meta.txnid
+            ))),
+            None => Err(StorageError::Corrupted(format!(
+                "meta page for txnid {} points to unflushed missing data page {}",
+                meta.txnid, meta.root_page
+            ))),
+        }
+    }
+
+    /// Allocates a page for commit `new_txnid`, reusing a freed page when LMDB's 2-meta-page age
+    /// and reader/pin rules permit (`freed_at + 2 <= new_txnid && oldest_reader_or_pin > owner_txnid`).
+    fn alloc_page(&mut self, new_txnid: u64) -> u64 {
+        let oldest = self.oldest_reader_or_pin();
+        if let Some(pos) = self
+            .freelist
+            .iter()
+            .position(|f| new_txnid >= f.freed_at_txnid.saturating_add(2) && oldest.is_none_or(|r| r > f.owner_txnid))
+        {
+            return self.freelist.swap_remove(pos).page_id;
+        }
+        let id = self.next_page_id;
+        self.next_page_id = self.next_page_id.saturating_add(1);
+        id
+    }
+
+    fn retained_freelist_bytes(&self) -> u64 {
+        self.freelist.iter().fold(0u64, |acc, f| acc.saturating_add(f.bytes))
+    }
+
+    fn approx_file_bytes(&self) -> u64 {
+        self.next_page_id.saturating_mul(self.config.page_size as u64)
+    }
 }
 
-/// Pure-Rust CoW snapshot KV store mirroring LMDB MVCC, nested savepoints, `MDB_INTEGERKEY`,
-/// O(1) sub-DB truncation, freelist page reuse vs active reader/pin txnid, and unsynced-vs-durable crash semantics.
+/// Pure-Rust page-level CoW KV store mirroring LMDB MVCC, nested savepoints, `MDB_INTEGERKEY`,
+/// O(1) sub-DB truncation, L2 `MapGate` locking, freelist page reuse vs active reader/pin txnid,
+/// and page-level write-reordering crash semantics (`MetaBeforeData`, `DataBeforeMeta`, torn pages).
 #[derive(Clone)]
 pub struct SimKvStore {
     inner: Arc<Mutex<StoreInner>>,
@@ -185,19 +316,23 @@ pub struct SimStagedPin<'a> {
 impl SimKvStore {
     pub fn new(config: SimKvConfig) -> Self {
         let empty = Arc::new(KvSnapshot::empty());
+        let empty_meta = SimMeta { txnid: 0, root_page: 2, roots_sha256: empty.roots_sha256(), torn: false };
+        let mut disk_pages = BTreeMap::new();
+        disk_pages.insert(2, SimPage::Valid(empty));
         let lock_scope = LockScopeId::fresh();
         Self {
             inner: Arc::new(Mutex::new(StoreInner {
                 config,
                 lock_scope,
-                committed: Arc::clone(&empty),
-                durable: empty,
+                disk_pages,
+                cache_pages: BTreeMap::new(),
+                disk_metas: [empty_meta, empty_meta],
+                cache_metas: [empty_meta, empty_meta],
+                next_page_id: 3,
+                freelist: Vec::new(),
                 writer_active: false,
                 active_readers: BTreeMap::new(),
                 pinned_txnid: None,
-                durable_freed_at: None,
-                durable_tree_corrupted: false,
-                tree_corrupted_after_crash: false,
                 fail_next_commit_io: 0,
                 fail_next_commit_corrupted: 0,
             })),
@@ -215,57 +350,46 @@ impl SimKvStore {
         }
     }
 
-    /// Injects `count` upcoming `sync()` failures to verify `DurabilityGate` poisoning.
     pub fn inject_sync_failures(&self, count: u32) {
         self.fail_next_sync.store(count, AtomicOrdering::Release);
     }
 
-    /// Injects `count` upcoming `refresh_durable_pin` / post-remap re-pin failures (e.g. `ReadersFull`).
     pub fn inject_pin_failures(&self, count: u32) {
         self.fail_next_pin.store(count, AtomicOrdering::Release);
     }
 
-    /// Injects `count` upcoming `MapResized` errors on `begin_read()`.
     pub fn inject_read_map_resized(&self, count: u32) {
         self.fail_next_read_map_resized.store(count, AtomicOrdering::Release);
     }
 
-    /// Injects `count` upcoming `MapResized` errors on `refresh_durable_pin()`.
     pub fn inject_pin_map_resized(&self, count: u32) {
         self.fail_next_pin_map_resized.store(count, AtomicOrdering::Release);
     }
 
-    /// Injects `count` upcoming non-Corrupted `ReadersFull` errors on `grow_map_locked` / `adopt_resized_map_locked`.
     pub fn inject_remap_failures(&self, count: u32) {
         self.fail_next_grow_io.store(count, AtomicOrdering::Release);
     }
 
-    /// Simulates a cross-process peer commit landing during the next `adopt_resized_map_locked`.
     pub fn inject_peer_commit_on_adopt(&self, count: u32) {
         self.peer_commit_on_next_adopt.store(count, AtomicOrdering::Release);
     }
 
-    /// Simulates a cross-process peer commit landing just before the next `prepare_durable_pin`.
     pub fn inject_peer_commit_on_pin(&self, count: u32) {
         self.peer_commit_on_next_pin.store(count, AtomicOrdering::Release);
     }
 
-    /// Simulates a cross-process peer commit landing just before the next `active_receipt`.
     pub fn inject_peer_commit_on_receipt(&self, count: u32) {
         self.peer_commit_on_next_receipt.store(count, AtomicOrdering::Release);
     }
 
-    /// Injects `count` upcoming `StorageError::Io` failures on `commit_raw()`.
     pub fn inject_commit_io_failures(&self, count: u32) {
         self.inner.lock().fail_next_commit_io = count;
     }
 
-    /// Injects `count` upcoming `StorageError::Corrupted` failures on `commit_raw()`.
     pub fn inject_commit_corruption_failures(&self, count: u32) {
         self.inner.lock().fail_next_commit_corrupted = count;
     }
 
-    /// Number of successful `sync` / `sync_under_write` flushes executed on this store.
     pub fn sync_count(&self) -> u32 {
         self.sync_calls.load(AtomicOrdering::Acquire)
     }
@@ -274,25 +398,66 @@ impl SimKvStore {
         self.sync_under_write_calls.load(AtomicOrdering::Acquire)
     }
 
-    /// Simulates power loss: drops all uncommitted and unsynced commits, reverting the store
-    /// back to the last `sync()`ed snapshot. If LMDB's freelist recycled pages of the durable
-    /// snapshot because no reader/pin held `<= durable.txnid`, post-crash reads fail with `Corrupted`
-    /// even though the meta page still reports `durable`'s `txnid` and `roots_sha256`.
-    pub fn crash_power_loss(&self) {
+    /// Simulates power loss under a specific page-level write-reordering plan.
+    ///
+    /// Unlike an idealized `committed = durable` rollback, this directly applies dirty page-cache
+    /// entries (`cache_pages`, `cache_metas`) to `disk_pages` / `disk_metas` according to `plan`,
+    /// then drops all remaining volatile cache state, readers, locks, and pins.
+    pub fn crash_power_loss_reordered(&self, plan: CrashReorderPlan) {
         let mut inner = self.inner.lock();
-        inner.committed = Arc::clone(&inner.durable);
+        match plan {
+            CrashReorderPlan::DropAllUnsynced => {
+                // Realistic worst-case data-before-meta writeback on overwritten durable pages:
+                // any dirty cache page whose `page_id` already existed on disk (freelist reuse!)
+                // may have been flushed before power failed, while new pages and meta pages are lost.
+                let overwritten_disk_pages: Vec<(u64, SimPage)> = inner
+                    .cache_pages
+                    .iter()
+                    .filter(|(pg, _)| inner.disk_pages.contains_key(pg))
+                    .map(|(pg, p)| (*pg, p.clone()))
+                    .collect();
+                for (pg, p) in overwritten_disk_pages {
+                    inner.disk_pages.insert(pg, p);
+                }
+            }
+            CrashReorderPlan::DataBeforeMeta => {
+                let dirty_pages = std::mem::take(&mut inner.cache_pages);
+                for (pg, p) in dirty_pages {
+                    inner.disk_pages.insert(pg, p);
+                }
+            }
+            CrashReorderPlan::MetaBeforeData => {
+                inner.disk_metas = inner.cache_metas;
+                // Dirty data pages are dropped — `disk_metas` now points to unflushed/missing pages!
+            }
+            CrashReorderPlan::TornNewerMeta => {
+                inner.disk_metas = inner.cache_metas;
+                let newer = usize::from(inner.disk_metas[1].txnid > inner.disk_metas[0].txnid);
+                inner.disk_metas[newer].torn = true;
+            }
+            CrashReorderPlan::TornUnsyncedDataPage => {
+                inner.disk_metas = inner.cache_metas;
+                if let Ok(active) = inner.active_disk_meta() {
+                    inner.disk_pages.insert(active.root_page, SimPage::Torn);
+                }
+            }
+        }
+        inner.cache_pages.clear();
+        inner.cache_metas = inner.disk_metas;
+        inner.freelist.clear();
         inner.writer_active = false;
         inner.active_readers.clear();
         inner.pinned_txnid = None;
-        inner.durable_freed_at = None;
-        if inner.durable_tree_corrupted {
-            inner.tree_corrupted_after_crash = true;
-            inner.durable_tree_corrupted = false;
-        }
     }
 
-    /// Simulates a process crash *without* an OS reboot: page cache (`committed`) survives,
-    /// while all in-process locks, readers, and durable pins are lost.
+    /// Simulates power loss (dropping unflushed meta pages while exposing any unpinned freelist
+    /// overwrites of durable disk pages).
+    pub fn crash_power_loss(&self) {
+        self.crash_power_loss_reordered(CrashReorderPlan::DropAllUnsynced);
+    }
+
+    /// Simulates a process crash *without* an OS reboot: page cache survives, while all
+    /// in-process locks, readers, and durable pins are lost.
     pub fn crash_process_same_boot(&self) {
         let mut inner = self.inner.lock();
         inner.writer_active = false;
@@ -300,12 +465,10 @@ impl SimKvStore {
         inner.pinned_txnid = None;
     }
 
-    /// Returns the currently pinned durable snapshot `txnid`, if any.
     pub fn pinned_txnid(&self) -> Option<u64> {
         self.inner.lock().pinned_txnid
     }
 
-    /// Drops the durable snapshot pin without syncing (for testing unpinned freelist corruption).
     pub fn clear_durable_pin_for_test(&self) {
         self.inner.lock().pinned_txnid = None;
     }
@@ -314,14 +477,25 @@ impl SimKvStore {
     pub fn simulate_corrupt_rollback(&self) {
         let mut inner = self.inner.lock();
         let empty = Arc::new(KvSnapshot::empty());
-        inner.committed = Arc::clone(&empty);
-        inner.durable = empty;
+        let empty_meta = SimMeta { txnid: 0, root_page: 2, roots_sha256: empty.roots_sha256(), torn: false };
+        inner.disk_pages.clear();
+        inner.cache_pages.clear();
+        inner.disk_pages.insert(2, SimPage::Valid(empty));
+        inner.disk_metas = [empty_meta, empty_meta];
+        inner.cache_metas = [empty_meta, empty_meta];
+        inner.freelist.clear();
     }
 
     /// Corrupts an entry in-place without incrementing `txnid` (for same-txnid hash mismatch tests).
     pub fn simulate_silent_bitflip(&self, subdb_name: &str, key: &[u8]) {
         let mut inner = self.inner.lock();
-        let mut snap = (*inner.committed).clone();
+        let Ok(meta) = inner.active_cache_meta() else {
+            return;
+        };
+        let Ok(cur) = inner.read_page_visible(meta) else {
+            return;
+        };
+        let mut snap = (*cur).clone();
         if let Some(&handle) = snap.by_name.get(subdb_name)
             && let Some(db) = snap.dbs.get_mut(&handle)
             && let Ok(parsed) = SimKey::from_slice(db.flags, key)
@@ -333,12 +507,43 @@ impl SimKvStore {
                 val.push(0xFF);
             }
         }
-        inner.committed = Arc::new(snap);
+        let new_hash = snap.roots_sha256();
+        let slot = usize::from(inner.cache_metas[1].txnid > inner.cache_metas[0].txnid);
+        inner.cache_pages.insert(meta.root_page, SimPage::Valid(Arc::new(snap)));
+        inner.cache_metas[slot].roots_sha256 = new_hash;
+        if inner.disk_metas[slot].txnid == meta.txnid {
+            inner.disk_metas[slot].roots_sha256 = new_hash;
+        }
     }
 
-    /// Returns the `txnid` currently persisted in the durable snapshot.
+    /// Returns the `txnid` currently persisted on the active durable disk meta page.
     pub fn durable_txnid(&self) -> u64 {
-        self.inner.lock().durable.txnid
+        self.inner.lock().active_disk_meta().map_or(0, |m| m.txnid)
+    }
+
+    fn apply_peer_commit_locked(inner: &mut StoreInner) {
+        let Ok(active) = inner.active_cache_meta() else {
+            return;
+        };
+        let Ok(cur) = inner.read_page_visible(active) else {
+            return;
+        };
+        let mut next = (*cur).clone();
+        next.txnid = next.txnid.saturating_add(1);
+        next.dirty = false;
+        let new_page = inner.alloc_page(next.txnid);
+        if active.txnid > 0 {
+            inner.freelist.push(FreedPage {
+                freed_at_txnid: next.txnid,
+                owner_txnid: active.txnid,
+                page_id: active.root_page,
+                bytes: (inner.config.page_size as u64).max(cur.approx_bytes as u64),
+            });
+        }
+        let new_meta =
+            SimMeta { txnid: next.txnid, root_page: new_page, roots_sha256: next.roots_sha256(), torn: false };
+        inner.cache_pages.insert(new_page, SimPage::Valid(Arc::new(next)));
+        inner.cache_metas[(new_meta.txnid & 1) as usize] = new_meta;
     }
 }
 
@@ -350,16 +555,18 @@ impl Default for SimKvStore {
 
 pub struct SimRoTxn {
     inner: Arc<Mutex<StoreInner>>,
-    snapshot: Arc<KvSnapshot>,
-    tree_corrupted: bool,
+    snapshot: Result<Arc<KvSnapshot>, StorageError>,
+    txnid: u64,
+    // Field drop order: drop reader slot before releasing L2 `MapGate::read_arc()`.
+    _map_guard: OrderedArcReadGuard<()>,
 }
 
 impl Drop for SimRoTxn {
     fn drop(&mut self) {
         let mut inner = self.inner.lock();
-        if let Some(count) = inner.active_readers.get_mut(&self.snapshot.txnid) {
+        if let Some(count) = inner.active_readers.get_mut(&self.txnid) {
             if *count <= 1 {
-                inner.active_readers.remove(&self.snapshot.txnid);
+                inner.active_readers.remove(&self.txnid);
             } else {
                 *count -= 1;
             }
@@ -520,6 +727,16 @@ fn read_open_subdb_existing(
     Ok(Some(handle))
 }
 
+impl SimRoTxn {
+    fn snap(&self) -> Result<&KvSnapshot, StorageError> {
+        match &self.snapshot {
+            Ok(s) => Ok(s),
+            Err(StorageError::Corrupted(msg)) => Err(StorageError::Corrupted(msg.clone())),
+            Err(err) => Err(StorageError::Corrupted(err.to_string())),
+        }
+    }
+}
+
 impl KvRead for SimRoTxn {
     type Cursor<'a>
         = SimCursor<'a>
@@ -527,28 +744,19 @@ impl KvRead for SimRoTxn {
         Self: 'a;
 
     fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<&[u8]>, StorageError> {
-        if self.tree_corrupted {
-            return Err(StorageError::Corrupted("freelist reused pages of durable snapshot before power loss".into()));
-        }
-        read_get(&self.snapshot, db, key)
+        read_get(self.snap()?, db, key)
     }
 
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
-        if self.tree_corrupted {
-            return Err(StorageError::Corrupted("freelist reused pages of durable snapshot before power loss".into()));
-        }
-        read_cursor(&self.snapshot, db)
+        read_cursor(self.snap()?, db)
     }
 
     fn entries(&self, db: SubDbHandle) -> Result<u64, StorageError> {
-        if self.tree_corrupted {
-            return Err(StorageError::Corrupted("freelist reused pages of durable snapshot before power loss".into()));
-        }
-        read_entries(&self.snapshot, db)
+        read_entries(self.snap()?, db)
     }
 
     fn txnid(&self) -> u64 {
-        self.snapshot.txnid
+        self.txnid
     }
 
     fn is_read_only(&self) -> bool {
@@ -556,10 +764,7 @@ impl KvRead for SimRoTxn {
     }
 
     fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
-        if self.tree_corrupted {
-            return Err(StorageError::Corrupted("freelist reused pages of durable snapshot before power loss".into()));
-        }
-        read_open_subdb_existing(&self.snapshot, name, flags)
+        read_open_subdb_existing(self.snap()?, name, flags)
     }
 }
 
@@ -592,7 +797,6 @@ impl KvRead for SimRwTxn {
     }
 
     fn txnid(&self) -> u64 {
-        // Match LMDB (`mdb_txn_begin` sets `mt_txnid = mti_txnid + 1` for write transactions).
         self.top().txnid.saturating_add(1)
     }
 
@@ -603,6 +807,7 @@ impl KvRead for SimRwTxn {
 
 impl KvWrite for SimRwTxn {
     type MapReadGuard = OrderedArcReadGuard<()>;
+
     fn open_subdb(&mut self, name: &str, flags: DbFlags) -> Result<SubDbHandle, StorageError> {
         validate_subdb_name(name)?;
         let max_dbs = self.inner.lock().config.max_dbs;
@@ -688,7 +893,6 @@ impl KvWrite for SimRwTxn {
             sub.entries.clear();
             snap.approx_bytes = snap.approx_bytes.saturating_sub(freed);
         }
-        // Match LMDB's `mdb_drop(txn, dbi, 0)`, which marks the write txn dirty even on an empty sub-DB.
         snap.dirty = true;
         Ok(())
     }
@@ -747,17 +951,29 @@ impl KvWrite for SimRwTxn {
             self.finished = true;
             return Err(StorageError::Io(std::io::Error::other("injected commit io failure")));
         }
-        if was_dirty && inner.durable.txnid > 0 {
-            let freed_at = *inner.durable_freed_at.get_or_insert(final_snap.txnid);
-            // LMDB keeps 2 meta slots, so pages freed at `freed_at` become eligible for freelist
-            // reuse on commit `freed_at + 2` unless an active reader or durable pin holds `<= durable.txnid`.
-            if final_snap.txnid >= freed_at.saturating_add(2)
-                && inner.oldest_reader_or_pin().is_none_or(|r| r > inner.durable.txnid)
-            {
-                inner.durable_tree_corrupted = true;
+        if was_dirty {
+            let prev_meta = inner.active_cache_meta()?;
+            let prev_bytes = inner
+                .read_page_visible(prev_meta)
+                .map_or(inner.config.page_size as u64, |s| (inner.config.page_size as u64).max(s.approx_bytes as u64));
+            let new_page = inner.alloc_page(final_snap.txnid);
+            if prev_meta.txnid > 0 {
+                inner.freelist.push(FreedPage {
+                    freed_at_txnid: final_snap.txnid,
+                    owner_txnid: prev_meta.txnid,
+                    page_id: prev_meta.root_page,
+                    bytes: prev_bytes,
+                });
             }
+            let new_meta = SimMeta {
+                txnid: final_snap.txnid,
+                root_page: new_page,
+                roots_sha256: receipt.roots_sha256,
+                torn: false,
+            };
+            inner.cache_pages.insert(new_page, SimPage::Valid(Arc::new(final_snap)));
+            inner.cache_metas[(new_meta.txnid & 1) as usize] = new_meta;
         }
-        inner.committed = Arc::new(final_snap);
         inner.writer_active = false;
         self.finished = true;
         let map_guard = self.map_guard.take().expect("map_guard live until commit or Drop");
@@ -797,22 +1013,18 @@ impl KvStore for SimKvStore {
         self.map_gate.write()
     }
 
-    /// Begins a read-only MVCC snapshot transaction.
-    ///
-    /// Note: unlike `LmdbStore::begin_read`, `SimRoTxn` intentionally does not acquire L2
-    /// `MapGate::read_arc()` so single-thread DST tests (`dst_durability.rs`) can hold multiple
-    /// concurrent `SimRoTxn`s alongside `SimRwTxn` on the same thread without triggering the
-    /// non-recursive L2 debug tracker. L2 `MapGate` read/write exclusion is modeled directly in
-    /// `elmdb-storage::locks::model` (`locks_model.rs`).
+    /// Begins a read-only MVCC snapshot transaction while acquiring L2 `MapGate::read_arc()`
+    /// (exact lock-hierarchy parity with `LmdbStore::begin_read()`).
     fn begin_read(&self) -> Result<Self::RoTxn<'_>, StorageError> {
+        let map_guard = self.map_gate.read_arc();
         if take_fault_u32(&self.fail_next_read_map_resized) {
             return Err(StorageError::MapResized);
         }
         let mut inner = self.inner.lock();
-        let snapshot = Arc::clone(&inner.committed);
-        *inner.active_readers.entry(snapshot.txnid).or_insert(0) += 1;
-        let tree_corrupted = inner.tree_corrupted_after_crash;
-        Ok(SimRoTxn { inner: Arc::clone(&self.inner), snapshot, tree_corrupted })
+        let meta = inner.active_cache_meta()?;
+        let snapshot = inner.read_page_visible(meta);
+        *inner.active_readers.entry(meta.txnid).or_insert(0) += 1;
+        Ok(SimRoTxn { inner: Arc::clone(&self.inner), snapshot, txnid: meta.txnid, _map_guard: map_guard })
     }
 
     fn begin_write(&self, map_guard: Self::MapReadGuard) -> Result<Self::RwTxn<'_>, StorageError> {
@@ -824,8 +1036,10 @@ impl KvStore for SimKvStore {
         if inner.writer_active {
             return Err(StorageError::InvalidState("concurrent write transaction already active".into()));
         }
+        let meta = inner.active_cache_meta()?;
+        let cur = inner.read_page_visible(meta)?;
         inner.writer_active = true;
-        let mut root = (*inner.committed).clone();
+        let mut root = (*cur).clone();
         root.dirty = false;
         Ok(SimRwTxn { inner: Arc::clone(&self.inner), stack: vec![root], finished: false, map_guard: Some(map_guard) })
     }
@@ -875,21 +1089,65 @@ impl KvStore for SimKvStore {
     }
 
     fn last_txnid(&self) -> Result<u64, StorageError> {
-        Ok(self.inner.lock().committed.txnid)
+        Ok(self.inner.lock().active_cache_meta()?.txnid)
     }
 
     fn roots_sha256(&self) -> Result<[u8; 32], StorageError> {
-        Ok(self.inner.lock().committed.roots_sha256())
+        Ok(self.inner.lock().active_cache_meta()?.roots_sha256)
     }
 
     fn active_receipt(&self) -> Result<CommitReceipt, StorageError> {
+        Ok(self.active_receipt_with_meta()?.0)
+    }
+
+    fn active_receipt_with_meta(&self) -> Result<(CommitReceipt, Option<SealedMeta>), StorageError> {
         let mut inner = self.inner.lock();
         if take_fault_u32(&self.peer_commit_on_next_receipt) {
-            let mut next = (*inner.committed).clone();
-            next.txnid = next.txnid.saturating_add(1);
-            inner.committed = Arc::new(next);
+            Self::apply_peer_commit_locked(&mut inner);
         }
-        Ok(CommitReceipt { txnid: inner.committed.txnid, roots_sha256: inner.committed.roots_sha256() })
+        let meta = inner.active_cache_meta()?;
+        let page_size = inner.config.page_size as u32;
+        Ok((CommitReceipt { txnid: meta.txnid, roots_sha256: meta.roots_sha256 }, Some(meta.encode_sealed(page_size))))
+    }
+
+    fn rollback_to_sealed_meta(
+        &self,
+        _map_guard: &Self::MapWriteGuard<'_>,
+        slot: &SyncSlot,
+    ) -> Result<(), StorageError> {
+        let Some(ref sealed) = slot.sealed_meta else {
+            return Err(StorageError::Corrupted("SimKvStore rollback missing sealed_meta".into()));
+        };
+        let Some(meta) = SimMeta::decode_sealed(sealed) else {
+            return Err(StorageError::Corrupted("SimKvStore rollback malformed sealed_meta".into()));
+        };
+        let mut inner = self.inner.lock();
+        // Verify the sealed root page is intact on disk (not overwritten by unpinned freelist reuse).
+        match inner.disk_pages.get(&meta.root_page) {
+            Some(SimPage::Valid(snap)) if snap.txnid == meta.txnid && snap.roots_sha256() == meta.roots_sha256 => {}
+            Some(SimPage::Valid(snap)) => {
+                return Err(StorageError::Corrupted(format!(
+                    "sealed root page {} was overwritten on disk (expected txnid {}, found {})",
+                    meta.root_page, meta.txnid, snap.txnid
+                )));
+            }
+            Some(SimPage::Torn) => {
+                return Err(StorageError::Corrupted(format!("sealed root page {} is torn on disk", meta.root_page)));
+            }
+            None => {
+                return Err(StorageError::Corrupted(format!("sealed root page {} is missing on disk", meta.root_page)));
+            }
+        }
+        inner.disk_metas = [meta, meta];
+        inner.cache_metas = [meta, meta];
+        inner.cache_pages.clear();
+        inner.freelist.clear();
+        Ok(())
+    }
+
+    fn freelist_bytes_for_backpressure(&self, _map_guard: &Self::MapReadGuard) -> Result<(u64, u64), StorageError> {
+        let inner = self.inner.lock();
+        Ok((inner.retained_freelist_bytes(), inner.approx_file_bytes()))
     }
 
     fn map_size(&self) -> usize {
@@ -931,9 +1189,7 @@ impl KvStore for SimKvStore {
             let mut inner = self.inner.lock();
             inner.pinned_txnid = None;
             if take_fault_u32(&self.peer_commit_on_next_adopt) {
-                let mut next = (*inner.committed).clone();
-                next.txnid = next.txnid.saturating_add(1);
-                inner.committed = Arc::new(next);
+                Self::apply_peer_commit_locked(&mut inner);
             }
             inner.config.map_size
         };
@@ -962,9 +1218,11 @@ impl SimKvStore {
             return Err(StorageError::DurabilityFailed("injected sim store sync failure".into()));
         }
         let mut inner = self.inner.lock();
-        inner.durable = Arc::clone(&inner.committed);
-        inner.durable_freed_at = None;
-        inner.durable_tree_corrupted = false;
+        let dirty_pages = std::mem::take(&mut inner.cache_pages);
+        for (pg, p) in dirty_pages {
+            inner.disk_pages.insert(pg, p);
+        }
+        inner.disk_metas = inner.cache_metas;
         self.sync_calls.fetch_add(1, AtomicOrdering::AcqRel);
         Ok(())
     }
@@ -978,11 +1236,10 @@ impl SimKvStore {
         }
         let mut inner = self.inner.lock();
         if take_fault_u32(&self.peer_commit_on_next_pin) {
-            let mut next = (*inner.committed).clone();
-            next.txnid = next.txnid.saturating_add(1);
-            inner.committed = Arc::new(next);
+            Self::apply_peer_commit_locked(&mut inner);
         }
-        Ok(SimStagedPin { txnid: inner.committed.txnid, _marker: PhantomData })
+        let txnid = inner.active_cache_meta()?.txnid;
+        Ok(SimStagedPin { txnid, _marker: PhantomData })
     }
 }
 
@@ -998,30 +1255,25 @@ mod tests {
     #[test]
     fn commit_fault_injections_decrement_and_recover_cleanly() {
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x77; 16]));
+        let vfs = SimVfs::new(BootId([1; 16]));
         let (gate, _) =
             DurabilityGate::open(store.clone(), vfs, Path::new("/sim-kv-faults"), DurabilityMode::Unsafe).unwrap();
 
-        store.inject_commit_io_failures(1);
-        let mut w1 = gate.begin_write().unwrap();
-        let db = w1.open_subdb("d", DbFlags::DEFAULT).unwrap();
-        w1.put(db, b"a", b"1").unwrap();
-        assert!(matches!(w1.commit(), Err(StorageError::Io(_))));
+        let mut w = gate.begin_write().unwrap();
+        let db = w.open_subdb("kv", DbFlags::DEFAULT).unwrap();
+        w.commit().unwrap();
 
-        // Second commit succeeds once the 1 injected Io fault is consumed.
+        store.inject_commit_io_failures(1);
         let mut w2 = gate.begin_write().unwrap();
-        let db = w2.open_subdb("d", DbFlags::DEFAULT).unwrap();
         w2.put(db, b"a", b"1").unwrap();
-        assert!(w2.commit().is_ok());
+        assert!(matches!(w2.commit(), Err(StorageError::Io(_))));
 
         store.inject_commit_corruption_failures(1);
         let mut w3 = gate.begin_write().unwrap();
-        w3.put(db, b"b", b"2").unwrap();
+        w3.put(db, b"a", b"2").unwrap();
         assert!(matches!(w3.commit(), Err(StorageError::Corrupted(_))));
 
-        // Subsequent commit succeeds once the 1 injected Corrupted fault is consumed.
         let mut w4 = gate.begin_write().unwrap();
-        assert!(!elmdb_storage::KvRead::is_read_only(&w4));
         w4.put(db, b"b", b"2").unwrap();
         assert!(w4.commit().is_ok());
 

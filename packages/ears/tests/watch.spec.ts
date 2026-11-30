@@ -954,7 +954,7 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     // Cross-batch P2: if a sibling watch is dirtied during `registerWatch` (by a real cross-process
     // `setSchema` bump) and the new watch's `observer.finish` throws, the sibling watch MUST still be
     // scheduled and rerun cleanly without requiring a manual `flushSync()`!
-    const handle5 = temps.open({ schema: watchSchema });
+    const handle5 = temps.open({ schema: watchSchema, durability: 'strict' });
     const clock5 = createFakeClock(100_000);
     let failSecondRegisterFinish = false;
     const siblingCounts: number[] = [];

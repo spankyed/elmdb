@@ -542,6 +542,8 @@ pub struct OpenOptions<'env> {
     pub max_readers: Option<f64>,
     pub plan_cache_capacity: Option<f64>,
     pub watch_turn_slice_ms: Option<f64>,
+    /// Periodic durability sync interval in milliseconds for `durability: "grouped"` (default 250; `0` disables timer).
+    pub group_commit_interval_ms: Option<f64>,
 }
 
 /// Watch throttling & delivery mode policy for `registerWatch`.
@@ -798,6 +800,9 @@ fn parse_open_options(env: &Env, opts: Option<OpenOptions<'_>>) -> Result<(elmdb
         if let Some(ts) = whole("watchTurnSliceMs", o.watch_turn_slice_ms, 1.0)? {
             out.watch_turn_slice_ms = ts;
         }
+        if let Some(gc) = whole("groupCommitIntervalMs", o.group_commit_interval_ms, 0.0)? {
+            out.group_commit_interval = std::time::Duration::from_millis(gc);
+        }
         if let Some(s) = o.schema {
             if out.read_only {
                 return Err(to_js(ElmdbError::new(ErrorCode::ReadOnly, "cannot apply schema when opening read-only")));
@@ -855,6 +860,7 @@ pub struct OpenTask {
     dir: PathBuf,
     opts: elmdb::OpenOptions,
     schema: Option<Schema>,
+    exit_registrar: exit::ExitRegistrar,
     failed: Option<elmdb::Error>,
 }
 
@@ -864,14 +870,17 @@ impl Task for OpenTask {
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
         let ran = panics::caught("Database.openAsync", || {
-            let db = elmdb::Database::open(&self.dir, self.opts.clone())?;
+            let db = Arc::new(elmdb::Database::open(&self.dir, self.opts.clone())?);
+            // Register for `close_at_exit` immediately upon opening (not only in `resolve()`),
+            // so a process exit while the worker task is completing still syncs and closes `db`.
+            self.exit_registrar.register(&db);
             if let Some(ref s) = self.schema {
                 if self.opts.read_only {
                     return Err(ElmdbError::new(ErrorCode::ReadOnly, "cannot apply schema when opening read-only"));
                 }
                 db.set_schema(s)?;
             }
-            Ok(Arc::new(db))
+            Ok(db)
         });
         ran.and_then(|res| res).map_err(|err| {
             let reason = err.message.clone();
@@ -880,8 +889,7 @@ impl Task for OpenTask {
         })
     }
 
-    fn resolve(&mut self, env: Env, db: Self::Output) -> napi::Result<Self::JsValue> {
-        exit::close_at_exit(&env, &db)?;
+    fn resolve(&mut self, _env: Env, db: Self::Output) -> napi::Result<Self::JsValue> {
         Ok(Database { inner: Held::new(db), health: Health::default(), js_hooks: RefCell::new(Vec::new()) })
     }
 
@@ -933,7 +941,9 @@ impl Database {
             process::claim()?;
             let dir = strict_str(dir)?;
             let (opts, schema) = parse_open_options(&env, options)?;
-            Ok(AsyncTask::new(OpenTask { dir: PathBuf::from(dir), opts, schema, failed: None }))
+            let exit_registrar = exit::prepare_close_at_exit(&env)
+                .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))?;
+            Ok(AsyncTask::new(OpenTask { dir: PathBuf::from(dir), opts, schema, exit_registrar, failed: None }))
         })
     }
 
@@ -966,11 +976,6 @@ impl Database {
     #[napi(ts_return_type = "OpenReport")]
     pub fn open_report(&self, env: Env) -> Result<Unknown<'static>, Code> {
         self.health.unrefused("Database.openReport", || to_js_json(&env, self.inner.open_report()))
-    }
-
-    #[napi]
-    pub fn acknowledge_restore(&self) -> Result<(), Code> {
-        self.health.guarded("Database.acknowledgeRestore", || self.inner.acknowledge_restore().map_err(to_js))
     }
 
     #[napi(ts_return_type = "SchemaChange")]
@@ -1598,6 +1603,24 @@ impl Database {
         self.health.guarded("Database.driveBackgroundWork", || {
             let max = whole("maxEntities", max_entities, 1.0)?.unwrap_or(1024) as usize;
             self.inner.drive_background_work(max).map_err(to_js)
+        })
+    }
+
+    #[napi]
+    pub fn sync(&self) -> Result<(), Code> {
+        self.health.guarded("Database.sync", || self.inner.sync().map_err(to_js))
+    }
+
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn sync_async(&self) -> Result<AsyncTask<Job<(), ()>>, Code> {
+        self.health.guarded("Database.syncAsync", || {
+            Ok(AsyncTask::new(Job::new(
+                self.inner.again(),
+                self.health.clone(),
+                "Database.syncAsync",
+                |db| db.sync(),
+                jobs::nothing,
+            )))
         })
     }
 
