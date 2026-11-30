@@ -1304,6 +1304,8 @@ impl ValueIndexChunkCursor {
                 self.done = true;
                 return Ok(false);
             }
+            // Returning Ok(true) with an empty buffer simply re-enters refill on the next iteration to load the first bucket.
+            // mutant-skip: replace < with <= in ValueIndexChunkCursor::refill
             if self.buf_pos < self.buf.len() {
                 return Ok(true);
             }
@@ -1356,10 +1358,14 @@ impl ValueIndexChunkCursor {
         self.buf_pos = 0;
         if !self.reverse {
             for &off in v {
+                // `base = bucket << 8` has disjoint bits from `off: u8`, so `|` and `^` are identical.
+                // mutant-skip: replace \| with \^ in ValueIndexChunkCursor::refill_next_bucket
                 self.buf.push(EntityKey(base | (off as u64)));
             }
         } else {
             for &off in v.iter().rev() {
+                // `base = bucket << 8` has disjoint bits from `off: u8`, so `|` and `^` are identical.
+                // mutant-skip: replace \| with \^ in ValueIndexChunkCursor::refill_next_bucket
                 self.buf.push(EntityKey(base | (off as u64)));
             }
         }
@@ -1381,6 +1387,8 @@ impl ValueIndexChunkCursor {
             }
         } else if !self.reverse {
             match cur.seek_ge(&self.cur_main_key)? {
+                // Within a single immutable MVCC snapshot, `cur_main_key` always exists so seek_ge lands on it.
+                // mutant-skip: replace match guard k == self\.cur_main_key\.as_slice\(\) with true in ValueIndexChunkCursor::advance_main_key
                 Some((k, _)) if k == self.cur_main_key.as_slice() => cur.next()?,
                 other => other,
             }
@@ -1743,6 +1751,16 @@ mod phase2_unit_tests {
         rw.commit().unwrap();
 
         let ro = gate.begin_read().unwrap();
+        // Empty range (`start_inc >= end_exc`) with `max_probe_keys > 0` returns `(0, true)`,
+        // while valid range with `max_probe_keys == 0` returns `(0, false)` (kills 1486 `|| -> &&` & 1487 `>= -> <`).
+        assert_eq!(
+            probe_range_cardinality(&ro, db, &[TAG_MAIN, PART_STRING], &[TAG_MAIN, PART_STRING], 4).unwrap(),
+            (0, true)
+        );
+        assert_eq!(
+            probe_range_cardinality(&ro, db, &[TAG_MAIN, PART_STRING], &[TAG_MAIN, PART_STRING + 1], 0).unwrap(),
+            (0, false)
+        );
         // `max_probe_keys = 2` on 5 distinct keys must stop early (`exact == false`, kills `+=` -> `*=`).
         let (count, exact) =
             probe_range_cardinality(&ro, db, &[TAG_MAIN, PART_STRING], &[TAG_MAIN, PART_STRING + 1], 2).unwrap();
@@ -1767,6 +1785,46 @@ mod phase2_unit_tests {
         let ro2 = gate.begin_read().unwrap();
         let hits2 = scan_string_keys_guided(&ro2, db2, |_s| Ok(GuidedAction::Accept(1.0))).unwrap();
         assert_eq!(hits2, vec![(EntityKey(1), 1.0)]);
+        drop(ro2);
+
+        // Third sub-DB: corrupt 2-byte `[TAG_MAIN, PART_STRING]` key kills `< -> ==` and `< -> <=` at line 1534!
+        let mut rw3 = gate.begin_write().unwrap();
+        let db3 = rw3.open_subdb("vidx_probe_test3", DbFlags::DEFAULT).unwrap();
+        rw3.put(db3, &[TAG_MAIN, PART_STRING], &[0u8; 4]).unwrap();
+        rw3.commit().unwrap();
+        let ro3 = gate.begin_read().unwrap();
+        assert_eq!(
+            scan_string_keys_guided(&ro3, db3, |_| Ok(GuidedAction::Accept(1.0))).unwrap_err().code,
+            ErrorCode::Corrupted
+        );
+        drop(ro3);
+
+        // Fourth sub-DB: `GuidedAction::SeekTo` forward jump (skipping `"ab"`), embedded NUL (`"b\0c"`),
+        // backward seek (`"a"` -> `cur.next()`), and >503-byte target truncation (kills 1553, 1559, 1565)!
+        let mut rw4 = gate.begin_write().unwrap();
+        let db4 = rw4.open_subdb("vidx_probe_test4", DbFlags::DEFAULT).unwrap();
+        for (i, s) in ["aa", "ab", "az", "b\0c", "zz"].into_iter().enumerate() {
+            let ValueKeyClass::Indexed(p) = encode_compound_values(&[&CanonicalValue::String(s.into())]) else {
+                panic!("indexed");
+            };
+            insert_posting(&mut rw4, db4, &p, EntityKey((i + 1) as u64), false, "vidx_probe_test4").unwrap();
+        }
+        rw4.commit().unwrap();
+        let ro4 = gate.begin_read().unwrap();
+        let mut visited = Vec::new();
+        let hits4 = scan_string_keys_guided(&ro4, db4, |s| {
+            visited.push(s.to_string());
+            match s {
+                "aa" => Ok(GuidedAction::SeekTo(b"az".to_vec())),
+                "az" => Ok(GuidedAction::SeekTo(b"b\0c".to_vec())),
+                "b\0c" => Ok(GuidedAction::SeekTo(b"a".to_vec())), // backward -> must use cur.next() to "zz"
+                "zz" => Ok(GuidedAction::SeekTo(vec![b'z'; 600])), // >503 bytes -> breaks cleanly at cap
+                _ => Ok(GuidedAction::Accept(1.0)),
+            }
+        })
+        .unwrap();
+        assert!(hits4.is_empty());
+        assert_eq!(visited, vec!["aa", "az", "b\0c", "zz"], "SeekTo must skip \"ab\", handle NUL, and advance cleanly");
     }
 
     #[test]
@@ -1800,8 +1858,8 @@ mod phase2_unit_tests {
         assert_eq!(out[1].0, EntityKey(1));
         assert!(!cur.is_done());
 
-        // Pull remaining 2 entries starting from `buf_pos == 1` into non-empty `out`.
-        let n2 = cur.next_covered(&ro, db, 2, &mut out).unwrap();
+        // Pull remaining 2 entries with `demand = 5 > buf.len() - buf_pos` (kills `-` -> `+` at line 1279!).
+        let n2 = cur.next_covered(&ro, db, 5, &mut out).unwrap();
         assert_eq!(n2, 2);
         assert_eq!(out.len(), 4);
         assert_eq!(out[2].0, EntityKey(2));
