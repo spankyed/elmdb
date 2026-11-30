@@ -2329,6 +2329,14 @@ mod phase3_hnsw_unit_tests {
             max_l0_deg > HNSW_M,
             "layer 0 must allow > HNSW_M ({HNSW_M}) neighbors up to HNSW_M0 ({HNSW_M0}), max was {max_l0_deg}"
         );
+        // The very last inserted node receives ZERO reciprocal back-links, so its outgoing layer-0 degree
+        // directly proves Phase 2 uses `HNSW_M0` (32) rather than `HNSW_M` (16) (kills `l == 0 -> !=` at line 1357!).
+        let last_node = load_node(&ro2, db2, meta.next_node_id - 1, 4).unwrap();
+        assert!(
+            last_node.neighbors[0].len() > HNSW_M,
+            "last inserted node's own layer-0 outgoing degree ({}) must exceed HNSW_M={HNSW_M}",
+            last_node.neighbors[0].len()
+        );
         // Greedy descent on upper layer must move to a strictly closer node!
         let ep = meta.entry_point.unwrap();
         let target_v = [0.13f32.cos(), 0.13f32.sin(), 0.065f32.cos(), 0.065f32.sin()];
