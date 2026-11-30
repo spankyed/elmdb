@@ -925,7 +925,7 @@ fn terminals_count_pushdown_shewchuk_sum_icu_order_and_cursor_pagination() {
     assert_eq!(proj_out.explain.rows_scanned, 4);
     assert!(proj_rows.iter().all(|r| r.fields.len() == 1 && r.fields.contains_key(&ids.tag)));
 
-    // Filtered + projected path reuses `row_cache` and retains only projected fields.
+    // Filtered + projected path reads only `score` in Filter and only `tag` in Rows (never decoding full rows).
     let filtered_proj = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::Filter {
             input: Box::new(src()),
@@ -935,8 +935,8 @@ fn terminals_count_pushdown_shewchuk_sum_icu_order_and_cursor_pagination() {
     });
     let fp_out = qe.execute(&engine, &filtered_proj, ExecBudgets::default()).unwrap();
     let QueryResult::Rows(fp_rows) = fp_out.result else { panic!("expected Rows") };
-    assert!(!fp_rows.is_empty());
-    assert_eq!(fp_out.explain.rows_scanned, 4);
+    assert_eq!(fp_rows.len(), 4);
+    assert_eq!(fp_out.explain.rows_scanned, 8);
     assert!(fp_rows.iter().all(|r| r.fields.len() == 1 && r.fields.contains_key(&ids.tag)));
 
     // Indexed + projected path bypasses `row_cache` (direct `read_packed_row_projected`) and must
@@ -2290,6 +2290,7 @@ fn batch_d_plan_cache_skips_failed_index_and_invalidates_on_maint_seq() {
         use_count_pushdown: false,
         use_index_order: None,
         use_trigram_index: None,
+        compound_bound_cols: 0,
     };
     let strat_b = elmdb_query::CachedStrategy {
         access_label: "B".into(),
@@ -2297,6 +2298,7 @@ fn batch_d_plan_cache_skips_failed_index_and_invalidates_on_maint_seq() {
         use_count_pushdown: false,
         use_index_order: None,
         use_trigram_index: None,
+        compound_bound_cols: 0,
     };
     let ka_m0 = elmdb_query::PlanShapeKey::from_plan(1, 0, &plan_a);
     let kb_m0 = elmdb_query::PlanShapeKey::from_plan(1, 0, &plan_b);

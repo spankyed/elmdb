@@ -337,6 +337,29 @@ pub fn encode_numeric_index_key(val: &CanonicalValue) -> Option<[u8; NUMERIC_IND
     }
 }
 
+/// Exact inverse of [`encode_numeric_index_key`], returning `(base_f64, int_delta)` where the
+/// exact mathematical value is `base_f64 + int_delta` (`int_delta` is in `-512..=512` and is `0`
+/// for all finite floats and all integers with `|i| <= 2^53`).
+pub fn decode_numeric_index_key(bytes: &[u8; NUMERIC_INDEX_KEY_LEN]) -> (f64, i32) {
+    let ordered = u64::from_be_bytes(bytes[0..8].try_into().expect("8"));
+    let bits = if (ordered >> 63) != 0 { ordered ^ (1u64 << 63) } else { !ordered };
+    let f = f64::from_bits(bits);
+    let norm_f = if f == 0.0 { 0.0 } else { f };
+    let biased = u16::from_be_bytes([bytes[8], bytes[9]]);
+    let delta = (biased as i32) - 0x8000;
+    (norm_f, delta)
+}
+
+/// Decodes a 10-byte numeric index key into an exact `i64` when the field is typed `Integer`/`Int64`.
+pub fn decode_numeric_index_key_as_int(bytes: &[u8; NUMERIC_INDEX_KEY_LEN]) -> Option<i64> {
+    let (f, delta) = decode_numeric_index_key(bytes);
+    if !f.is_finite() || f.fract() != 0.0 {
+        return None;
+    }
+    let val = (f as i128).checked_add(i128::from(delta))?;
+    i64::try_from(val).ok()
+}
+
 /// Appends the canonical binary encoding of `val` onto `out`.
 pub fn encode_value(val: &CanonicalValue, out: &mut Vec<u8>) {
     match val {
@@ -703,5 +726,20 @@ mod tests {
         assert_eq!(k_eq[8..10], 0x8000u16.to_be_bytes());
         assert_eq!(k_plus1[8..10], 0x8001u16.to_be_bytes());
         assert!(k_eq < k_plus1 && k_plus1 < k_plus2);
+
+        // Exact inverse decoding for Int (including extremes & > 2^53) and Float.
+        for i in [i64::MIN, i64::MIN + 1, -(1i64 << 53) - 7, -1, 0, 1, 42, (1i64 << 53) + 1, i64::MAX - 1, i64::MAX] {
+            let k = encode_numeric_index_key(&CanonicalValue::Int(i)).unwrap();
+            assert_eq!(decode_numeric_index_key_as_int(&k), Some(i));
+        }
+        for f in [-1e100, -1.5, -0.0, 0.0, f64::MIN_POSITIVE, 1.5, 1e100] {
+            let k = encode_numeric_index_key(&CanonicalValue::Float(f)).unwrap();
+            let (df, delta) = decode_numeric_index_key(&k);
+            assert_eq!(delta, 0);
+            let expected = if f == 0.0 { 0.0 } else { f };
+            assert_eq!(df.to_bits(), expected.to_bits());
+        }
+        let k_frac = encode_numeric_index_key(&CanonicalValue::Float(1.5)).unwrap();
+        assert_eq!(decode_numeric_index_key_as_int(&k_frac), None);
     }
 }

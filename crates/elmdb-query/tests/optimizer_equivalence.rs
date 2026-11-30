@@ -15,8 +15,8 @@ use elmdb_engine::{
 };
 use elmdb_projections::{BuildPolicy, BuildState, ProjectionRegistry, state::write_build_state};
 use elmdb_query::{
-    Cursor, EdgeDir, ExecBudgets, ExecMode, FilterExpr, FuseMethod, LogicalNode, LogicalPlan, OrderDir, OrderSpec,
-    QueryEngine, QueryResult, ScoreSpec, SourceSpec, TerminalSpec,
+    Cursor, EdgeDir, ExecBudgets, ExecMode, FilterExpr, FuseMethod, GraphAnalyzeSpec, LogicalNode, LogicalPlan,
+    OrderDir, OrderSpec, QueryEngine, QueryResult, ScoreSpec, SourceSpec, TerminalSpec, TraverseSpec,
 };
 use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimRng, SimVfs};
 use elmdb_storage::{BootId, DurabilityMode};
@@ -616,4 +616,358 @@ fn exec_mode_controls_explain_and_score_limit_pushdown() {
         opt.explain.batches_pulled,
         unopt.explain.batches_pulled
     );
+}
+
+#[test]
+fn phase2_fuzzy_label_dfa_guided_unicode_and_long_equivalence() {
+    let mut fields = BTreeMap::new();
+    fields.insert("label".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+    let mut indexes = BTreeMap::new();
+    indexes.insert(
+        "idx_label".into(),
+        RawIndex { kind: RawIndexKind::Value { fields: vec!["label".into()], unique: false } },
+    );
+    let mut types = BTreeMap::new();
+    types.insert("Word".into(), RawType { fields, indexes, ..Default::default() });
+    let raw = RawSchema { types, relations: BTreeMap::new() };
+
+    let store = SimKvStore::new(SimKvConfig::default());
+    let vfs = SimVfs::new(BootId([0xC3; 16]));
+    let clock = SimClock::default();
+    let registry = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+    let (engine, _) =
+        Engine::open_with_options(store, vfs, clock, "/sim-fuzzy-p2", DurabilityMode::Unsafe, registry as _, false)
+            .expect("open");
+    engine.set_schema(&raw).expect("set schema");
+
+    let samples: Vec<String> = vec![
+        "".into(),
+        "a".into(),
+        "Alpha".into(),
+        "alpha".into(),
+        "ALPHA".into(),
+        "alhpa".into(),
+        "alpa".into(),
+        "alhpaa".into(),
+        "beta".into(),
+        "Hello".into(),
+        "hElLo".into(),
+        "hxllo".into(),
+        "helo".into(),
+        "helloo".into(),
+        "jello".into(),
+        "world".into(),
+        "Äpfel".into(),
+        "äpfel".into(),
+        "apfel".into(),
+        "café".into(),
+        "CAFÉ".into(),
+        "cafe".into(),
+        "\u{212A}elvin".into(), // Kelvin sign lowercases to ASCII 'k'
+        "kelvin".into(),
+        "Kelvin".into(),
+        "kelvim".into(),
+        "straße".into(),
+        "zz_tail".into(),
+        "long_fuzzy_".to_owned() + &"x".repeat(480),
+        "long_fuzzi_".to_owned() + &"x".repeat(480),
+    ];
+    let mut ops: Vec<WireOp> = samples
+        .iter()
+        .enumerate()
+        .map(|(i, s)| WireOp::Create {
+            type_name: "Word".into(),
+            external_id: Some(format!("w-{i:03}")),
+            fields: vec![("label".into(), CanonicalValue::String(s.clone()))],
+        })
+        .collect();
+    // Also add 400 distractor words spanning ASCII & Unicode to force many DFA B+Tree skips + bucketed postings!
+    for i in 0..400 {
+        ops.push(WireOp::Create {
+            type_name: "Word".into(),
+            external_id: Some(format!("d-{i:04}")),
+            fields: vec![(
+                "label".into(),
+                CanonicalValue::String(if i < 300 { "distractor_bucket".into() } else { format!("m_{i:04}_word") }),
+            )],
+        });
+    }
+    engine.execute_batch(&ops).expect("seed words");
+
+    let schema = engine.schema();
+    let td = schema.type_by_name("Word").unwrap();
+    let f_label = td.field_by_name("label").unwrap().id;
+    let qe = QueryEngine::default();
+
+    let queries = [
+        "hello",
+        "HELLO",
+        "alpha",
+        "äpfel",
+        "café",
+        "kelvin",
+        "distractor_bucket",
+        "",
+        "a",
+        &("long_fuzzy_".to_owned() + &"x".repeat(480)),
+    ];
+    for q in queries {
+        for dist in [0u8, 1, 2] {
+            let plan = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::Score {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
+                    spec: ScoreSpec::FuzzyLabel { field: f_label, query: q.to_owned(), max_distance: dist },
+                }),
+                terminal: TerminalSpec::Hits { fields: None, highlights: false },
+            });
+            let opt = qe.execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::Optimized).expect("opt");
+            let unopt = qe
+                .execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
+                .expect("unopt");
+            assert_eq!(opt.result, unopt.result, "FuzzyLabel mismatch for query={q:?} dist={dist}");
+        }
+    }
+}
+
+#[test]
+fn phase2_covering_compound_order_csr_cache_ryow_and_bidir_shortest_path() {
+    let mut fields = BTreeMap::new();
+    fields.insert("tenant".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+    fields.insert("status".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+    fields.insert("ts".into(), RawField { kind: RawFieldKind::Int64, optional: false, nullable: false });
+    fields.insert("bucket".into(), RawField { kind: RawFieldKind::Integer, optional: false, nullable: false });
+    let mut indexes = BTreeMap::new();
+    indexes.insert(
+        "by_tsc".into(),
+        RawIndex {
+            kind: RawIndexKind::Value { fields: vec!["tenant".into(), "status".into(), "ts".into()], unique: false },
+        },
+    );
+    indexes.insert(
+        "by_bucket".into(),
+        RawIndex { kind: RawIndexKind::Value { fields: vec!["bucket".into()], unique: false } },
+    );
+    let mut types = BTreeMap::new();
+    types.insert("Row".into(), RawType { fields, indexes, ..Default::default() });
+    let mut relations = BTreeMap::new();
+    relations.insert(
+        "edge".into(),
+        RawRelation {
+            cardinality: Cardinality::ManyToMany,
+            acyclic: false,
+            weighted: false,
+            endpoints: vec![RawEndpoint { source: "Row".into(), target: "Row".into() }],
+            declared_by: None,
+        },
+    );
+    let raw = RawSchema { types, relations };
+
+    let store = SimKvStore::new(SimKvConfig::default());
+    let vfs = SimVfs::new(BootId([0xD4; 16]));
+    let clock = SimClock::default();
+    let registry = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+    let (engine_raw, _) =
+        Engine::open_with_options(store, vfs, clock, "/sim-p2-full", DurabilityMode::Unsafe, registry as _, false)
+            .expect("open");
+    let engine = Arc::new(engine_raw);
+    engine.set_schema(&raw).expect("set schema");
+
+    // Seed 650 rows so bucketed postings (>256) are exercised for BOTH forward and reverse ValueIndexChunkCursor!
+    let mut ops = Vec::new();
+    for i in 0..650i64 {
+        ops.push(WireOp::Create {
+            type_name: "Row".into(),
+            external_id: Some(format!("r-{i:04}")),
+            fields: vec![
+                ("tenant".into(), CanonicalValue::String(format!("t{}", i % 3))),
+                ("status".into(), CanonicalValue::String(if i % 2 == 0 { "open".into() } else { "closed".into() })),
+                ("ts".into(), CanonicalValue::Int(1_000 + i)),
+                ("bucket".into(), CanonicalValue::Int(i % 2)),
+            ],
+        });
+    }
+    engine.execute_batch(&ops).expect("seed rows");
+
+    let schema = engine.schema();
+    let td = schema.type_by_name("Row").unwrap();
+    let f_tenant = td.field_by_name("tenant").unwrap().id;
+    let f_status = td.field_by_name("status").unwrap().id;
+    let f_ts = td.field_by_name("ts").unwrap().id;
+    let f_bucket = td.field_by_name("bucket").unwrap().id;
+    let r_edge = schema.relation_by_name("edge").unwrap().id;
+    let qe = QueryEngine::default();
+
+    // 1. Compound Filter + Order DESC + Limit 15 (Ids & Covering Rows & Compound Count)
+    let mut cov_mask = FieldMask::empty();
+    cov_mask.insert(f_tenant);
+    cov_mask.insert(f_ts);
+    for dir in [OrderDir::Asc, OrderDir::Desc] {
+        let comp_filter = LogicalNode::Filter {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
+            expr: FilterExpr::And(vec![
+                FilterExpr::Eq(f_tenant, CanonicalValue::String("t1".into())),
+                FilterExpr::Eq(f_status, CanonicalValue::String("open".into())),
+                FilterExpr::Range { field: f_ts, low: Some((CanonicalValue::Int(1_100), false)), high: None },
+            ]),
+        };
+        let ordered = LogicalNode::OrderSlice {
+            input: Box::new(comp_filter.clone()),
+            order: OrderSpec::Field { field: f_ts, dir, locale: None },
+            after: None,
+            limit: Some(15),
+        };
+        for term in [TerminalSpec::Ids, TerminalSpec::Rows { fields: Some(cov_mask.clone()) }] {
+            let plan = LogicalPlan::new(LogicalNode::Terminal { input: Box::new(ordered.clone()), terminal: term });
+            let opt = qe.execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::Optimized).unwrap();
+            let unopt =
+                qe.execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+            assert_eq!(opt.result, unopt.result);
+            assert_eq!(opt.explain.order_pushdown.as_deref(), Some("by_tsc"));
+        }
+        // Compound Count pushdown (header-only!)
+        let count_plan =
+            LogicalPlan::new(LogicalNode::Terminal { input: Box::new(comp_filter), terminal: TerminalSpec::Count });
+        let opt_c = qe.execute_with_mode(&engine, &count_plan, ExecBudgets::default(), ExecMode::Optimized).unwrap();
+        let unopt_c =
+            qe.execute_with_mode(&engine, &count_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+        assert_eq!(opt_c.result, unopt_c.result);
+        assert!(opt_c.explain.count_pushdown);
+    }
+
+    // 2. Bucketed (>256) forward & reverse ValueIndexChunkCursor + Exists early stop (pulls 1 batch!)
+    let exists_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Filter {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
+            expr: FilterExpr::Eq(f_bucket, CanonicalValue::Int(0)),
+        }),
+        terminal: TerminalSpec::Exists,
+    });
+    let ex_opt = qe.execute_with_mode(&engine, &exists_plan, ExecBudgets::default(), ExecMode::Optimized).unwrap();
+    assert_eq!(ex_opt.result, QueryResult::Exists(true));
+    assert_eq!(ex_opt.explain.batches_pulled, 1);
+
+    let ord_bucket_desc = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
+            order: OrderSpec::Field { field: f_bucket, dir: OrderDir::Desc, locale: None },
+            after: None,
+            limit: Some(400),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    assert_eq!(
+        qe.execute_with_mode(&engine, &ord_bucket_desc, ExecBudgets::default(), ExecMode::Optimized).unwrap().result,
+        qe.execute_with_mode(&engine, &ord_bucket_desc, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
+            .unwrap()
+            .result
+    );
+
+    // 3. Covering Sum & GroupBy(counts_only) over bucketed index
+    for term in [TerminalSpec::Sum(f_bucket), TerminalSpec::GroupBy { field: f_bucket, counts_only: true }] {
+        let plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
+            terminal: term,
+        });
+        assert_eq!(
+            qe.execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::Optimized).unwrap().result,
+            qe.execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
+                .unwrap()
+                .result
+        );
+    }
+
+    // 4. Bidirectional ShortestPath vs forward BFS across 100 random directed/undirected graphs + trashed nodes!
+    let mut rng = SimRng::seeded(0xB1D1_7E57);
+    let mut edge_ops = Vec::new();
+    for _ in 0..180 {
+        let u = rng.gen_range(60);
+        let v = rng.gen_range(60);
+        edge_ops.push(WireOp::Link {
+            source: EntityTarget::ExternalId(format!("r-{u:04}")),
+            target: EntityTarget::ExternalId(format!("r-{v:04}")),
+            rel_kind: "edge".into(),
+            weight: None,
+            info: None,
+        });
+    }
+    // Soft-trash a few intermediate nodes
+    for t in [7, 19, 31, 43] {
+        edge_ops.push(WireOp::Trash { target: EntityTarget::ExternalId(format!("r-{t:04}")) });
+    }
+    engine.execute_batch(&edge_ops).expect("seed graph");
+
+    let mut keys = Vec::new();
+    {
+        let (ro, _) = engine.begin_read_pinned().unwrap();
+        let dbs = engine.dbs();
+        for i in 0..60 {
+            keys.push(lookup_ext_id_in_txn(&ro, &dbs, &format!("r-{i:04}")).unwrap().unwrap());
+        }
+    }
+
+    for trial in 0..100 {
+        let s = keys[rng.gen_range(keys.len())];
+        let t = keys[rng.gen_range(keys.len())];
+        let dir = match trial % 3 {
+            0 => EdgeDir::Out,
+            1 => EdgeDir::In,
+            _ => EdgeDir::Both,
+        };
+        let max_hops = 2 + (trial % 5) as u32;
+        let plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Traverse {
+                input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![s]))),
+                spec: TraverseSpec::ShortestPath { rel_kinds: vec![r_edge], dir, target: t, max_hops },
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let opt = qe.execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::Optimized).unwrap();
+        let unopt =
+            qe.execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+        assert_eq!(opt.result, unopt.result, "bidir ShortestPath mismatch on trial={trial} dir={dir:?}");
+    }
+
+    // 5. CsrCache hit, commit invalidation, AND RYOW safety (uncommitted edge inside RW txn must be visible!)
+    let wc_plan = LogicalPlan::new(LogicalNode::GraphAnalyze {
+        input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
+        spec: GraphAnalyzeSpec::WeakComponents { rel_kinds: vec![r_edge] },
+    });
+    let wc1 = qe.execute(&engine, &wc_plan, ExecBudgets::default()).unwrap().result;
+    let wc2 = qe.execute(&engine, &wc_plan, ExecBudgets::default()).unwrap().result;
+    assert_eq!(wc1, wc2);
+
+    // Connect two previously disconnected high-numbered nodes (`r-0648` -> `r-0649`) in a fresh commit;
+    // CsrCache MUST invalidate and reflect the merged component!
+    engine
+        .execute_batch(&[WireOp::Link {
+            source: EntityTarget::ExternalId("r-0648".into()),
+            target: EntityTarget::ExternalId("r-0649".into()),
+            rel_kind: "edge".into(),
+            weight: None,
+            info: None,
+        }])
+        .unwrap();
+    let wc3 = qe.execute(&engine, &wc_plan, ExecBudgets::default()).unwrap().result;
+    assert_ne!(wc1, wc3);
+    assert_eq!(
+        wc3,
+        qe.execute_with_mode(&engine, &wc_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap().result
+    );
+
+    // Verify RYOW: inside an active write txn adding `r-0647 -> r-0648`, `execute_in_txn` MUST NOT
+    // serve the cached RO `CsrGraph`!
+    let mut wtxn = engine.begin_owned_txn().unwrap();
+    wtxn.exec(&WireOp::Link {
+        source: EntityTarget::ExternalId("r-0647".into()),
+        target: EntityTarget::ExternalId("r-0648".into()),
+        rel_kind: "edge".into(),
+        weight: None,
+        info: None,
+    })
+    .unwrap();
+    let mut noop = elmdb_query::NoopReadRecorder;
+    let wc_ryow =
+        qe.execute_in_txn(&engine, wtxn.txn(), &schema, &wc_plan, ExecBudgets::default(), &mut noop).unwrap().result;
+    assert_ne!(wc_ryow, wc3, "CsrCache must not serve stale graph inside an uncommitted RW txn");
+    drop(wtxn);
 }

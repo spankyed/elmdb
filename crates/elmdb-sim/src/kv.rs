@@ -551,6 +551,10 @@ impl KvRead for SimRoTxn {
         self.snapshot.txnid
     }
 
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
     fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
         if self.tree_corrupted {
             return Err(StorageError::Corrupted("freelist reused pages of durable snapshot before power loss".into()));

@@ -3462,6 +3462,33 @@ pub fn max_type_key<R: KvRead>(txn: &R, dbs: &SystemDbs, type_id: TypeId) -> Res
     Ok(None)
 }
 
+/// Reads only the un-decompressed `RowHeader` (`type_id`, `ext_id`, `trashed` flags) directly
+/// from `dbs.entities` without decompressing the row payload or decoding any fields.
+pub fn read_row_header<R: KvRead>(txn: &R, dbs: &SystemDbs, key: EntityKey) -> Result<Option<RowHeader>> {
+    let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
+        return Ok(None);
+    };
+    let (hdr, _) = decode_row_header(raw)?;
+    Ok(Some(hdr))
+}
+
+/// Decodes a single declared `FieldId` from primary storage via O(log F) `FieldDir` binary search,
+/// skipping sibling fields, `ExtraFields`, and unrelated spilled blobs.
+/// Returns `Ok(None)` if the entity does not exist, `Ok(Some(None))` if the field is absent.
+pub fn read_packed_field<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    key: EntityKey,
+    field: FieldId,
+) -> Result<Option<Option<CanonicalValue>>> {
+    let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
+        return Ok(None);
+    };
+    let val =
+        decode_single_field(raw, field, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned)))?;
+    Ok(Some(val))
+}
+
 /// Decodes a `PackedRow` (resolving any spilled blobs) directly from primary storage.
 pub fn read_packed_row<R: KvRead>(txn: &R, dbs: &SystemDbs, key: EntityKey) -> Result<Option<PackedRow>> {
     let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {

@@ -72,6 +72,10 @@ impl KvRead for LmdbRoTxn<'_> {
         unsafe { ffi::mdb_txn_id(self.txn.as_ptr()) as u64 }
     }
 
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
     fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
         open_subdb_existing_raw(&self.inner, self.txn.as_ptr(), &[], name, flags)
     }

@@ -64,3 +64,18 @@ Measured via `cargo xtask bench-scale --scale full` (`crates/elmdb/examples/benc
 | `watch_notify_100_active` | 24.6 us | 55.8 us | 494.1 us | 100 active watches |
 | `watch_notify_1000_active` | 36.4 us | 68.7 us | 85.4 us | 1,000 active watches |
 | `watch_notify_2000_active` | 74.0 us | 160.9 us | 178.9 us | 2,000 active watches (Phase 4 sub-linear watch fanout target) |
+
+---
+
+## Phase 2 Measurements (Query Engine, Covering Scans & Graph Cache)
+
+Measured via `cargo xtask bench-scale -- --scale full` on the same machine after Phase 2 (`feat/elmdb-v2-p2-query-covering-graph`):
+
+| Workload | Phase 1 p50 | Phase 2 p50 | Phase 2 p99 | Speedup (p50) | Optimization |
+|---|---:|---:|---:|---:|---|
+| `compound_eq2_range_order_desc_limit20` | 6,215.2 us | **11.3 us** | 18.2 us | **550×** | Compound `Value` prefix + trailing range + aligned reverse order pushdown |
+| `exists_50pct_early_stop` | 84.3 us | **3.9 us** | 4.8 us | **21.6×** | Pull-based `ValueIndexChunkCursor` + `demand=1` early stop |
+| `fuzzy_label_dist1` | 51,517.6 us | **33.1 us** | 38.3 us | **1,556×** | Case-aware Levenshtein DFA B+Tree guided cursor seek (`TAG_MAIN` + `TAG_LONG`) |
+| `graph_weak_components_repeated` | 192,089.6 us | **1,295.9 us** | 2,258.6 us | **148×** | Epoch-cached immutable `Arc<CsrGraph>` + zero-alloc Union-Find |
+| `graph_scc_repeated` | 180,573.1 us | **3,679.4 us** | 5,402.3 us | **49×** | Epoch-cached immutable `Arc<CsrGraph>` |
+

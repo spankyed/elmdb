@@ -7,10 +7,13 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrd};
 
-use elmdb_engine::{EntityKey, RelKindId, SystemDbs, row::decode_row_header, scan_adj_in_raw, scan_adj_out_raw};
-use elmdb_storage::KvRead;
+use elmdb_engine::{
+    EntityKey, RelKindId, SystemDbs, TypeId, row::decode_row_header, scan_adj_in_raw, scan_adj_out_raw,
+};
+use elmdb_storage::{KvRead, LockScopeId, MetaLock};
 use elmdb_wire::{ElmdbError, ErrorCode, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -315,6 +318,132 @@ impl CsrGraph {
     }
 }
 
+/// Identifies the node set for an epoch-cached immutable [`CsrGraph`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CsrSourceKey {
+    Type { type_id: TypeId, include_trashed: bool },
+    Nodes { include_trashed: bool, nodes: Vec<EntityKey> },
+}
+
+/// Full structural + snapshot key for [`CsrCache`] (exact equality, zero hash-only collisions).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CsrCacheKey {
+    pub schema_epoch: u64,
+    pub commit_seq: u64,
+    pub txnid: u64,
+    pub source: CsrSourceKey,
+    pub rel_kinds: Vec<RelKindId>,
+    pub weighted: bool,
+}
+
+const DEFAULT_CSR_CACHE_MAX_ENTRIES: usize = 8;
+const DEFAULT_CSR_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+struct CsrCacheInner {
+    max_entries: usize,
+    max_bytes: usize,
+    version: (u64, u64, u64),
+    total_bytes: usize,
+    entries: FxHashMap<CsrCacheKey, (Arc<CsrGraph>, usize)>,
+    lru: VecDeque<CsrCacheKey>,
+}
+
+/// Thread-safe, memory-bounded immutable `Arc<CsrGraph>` cache keyed by committed MVCC snapshot
+/// `(schema_epoch, commit_seq, txnid)`. Automatically clears whenever the snapshot advances.
+pub struct CsrCache {
+    inner: MetaLock<CsrCacheInner>,
+}
+
+impl Default for CsrCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_CSR_CACHE_MAX_ENTRIES, DEFAULT_CSR_CACHE_MAX_BYTES)
+    }
+}
+
+impl CsrCache {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            inner: MetaLock::new_in_scope(
+                LockScopeId::fresh(),
+                CsrCacheInner {
+                    max_entries: max_entries.max(1),
+                    max_bytes,
+                    version: (0, 0, 0),
+                    total_bytes: 0,
+                    entries: FxHashMap::default(),
+                    lru: VecDeque::new(),
+                },
+            ),
+        }
+    }
+
+    pub fn get(&self, key: &CsrCacheKey) -> Option<Arc<CsrGraph>> {
+        let mut guard = self.inner.lock();
+        let ver = (key.schema_epoch, key.commit_seq, key.txnid);
+        if ver > guard.version {
+            guard.entries.clear();
+            guard.lru.clear();
+            guard.total_bytes = 0;
+            guard.version = ver;
+            return None;
+        }
+        if ver != guard.version {
+            return None;
+        }
+        if let Some((graph, _)) = guard.entries.get(key) {
+            let arc = Arc::clone(graph);
+            if let Some(pos) = guard.lru.iter().position(|k| k == key) {
+                guard.lru.remove(pos);
+            }
+            guard.lru.push_back(key.clone());
+            return Some(arc);
+        }
+        None
+    }
+
+    pub fn put(&self, key: CsrCacheKey, graph: Arc<CsrGraph>) {
+        let bytes = graph.heap_bytes();
+        let mut guard = self.inner.lock();
+        if bytes > guard.max_bytes {
+            return;
+        }
+        let ver = (key.schema_epoch, key.commit_seq, key.txnid);
+        if ver < guard.version {
+            return;
+        }
+        if ver > guard.version {
+            guard.entries.clear();
+            guard.lru.clear();
+            guard.total_bytes = 0;
+            guard.version = ver;
+        }
+        if let Some((_, old_bytes)) = guard.entries.remove(&key) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(old_bytes);
+            if let Some(pos) = guard.lru.iter().position(|k| k == &key) {
+                guard.lru.remove(pos);
+            }
+        }
+        while guard.entries.len() >= guard.max_entries || guard.total_bytes.saturating_add(bytes) > guard.max_bytes {
+            let Some(evicted) = guard.lru.pop_front() else {
+                break;
+            };
+            if let Some((_, ev_bytes)) = guard.entries.remove(&evicted) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(ev_bytes);
+            }
+        }
+        guard.total_bytes = guard.total_bytes.saturating_add(bytes);
+        guard.lru.push_back(key.clone());
+        guard.entries.insert(key, (graph, bytes));
+    }
+
+    pub fn clear(&self) {
+        let mut guard = self.inner.lock();
+        guard.entries.clear();
+        guard.lru.clear();
+        guard.total_bytes = 0;
+    }
+}
+
 /// Deterministic canonical community / component grouping:
 /// groups ordered largest first, ties by lowest `EntityKey`; members sorted ascending.
 pub fn canonical_groups(keys: &[EntityKey], labels: &[u32]) -> Vec<Vec<EntityKey>> {
@@ -338,51 +467,59 @@ pub fn weak_components(graph: &CsrGraph) -> Vec<Vec<EntityKey>> {
     weak_components_cancellable(graph, None).expect("uncancellable weak_components cannot fail")
 }
 
-/// Cancellable Weakly Connected Components (undirected BFS over CSR).
+/// Cancellable Weakly Connected Components (disjoint-set union with path halving over CSR —
+/// zero per-node adjacency `Vec` allocations).
 pub fn weak_components_cancellable(graph: &CsrGraph, cancel: Option<&AtomicBool>) -> Result<Vec<Vec<EntityKey>>> {
     check_cancel(cancel)?;
     let n = graph.node_count();
     if n == 0 {
         return Ok(Vec::new());
     }
-    let mut undir: Vec<Vec<u32>> = vec![Vec::new(); n];
-    for (u, u_adj) in undir.iter_mut().enumerate() {
-        if u & 0x3FF == 0 {
-            check_cancel(cancel)?;
+    let mut parent: Vec<u32> = (0..n as u32).collect();
+    let mut rank: Vec<u8> = vec![0u8; n];
+
+    #[inline]
+    fn find(parent: &mut [u32], mut x: u32) -> u32 {
+        while parent[x as usize] != x {
+            let p = parent[x as usize];
+            parent[x as usize] = parent[p as usize];
+            x = parent[x as usize];
         }
-        u_adj.extend_from_slice(graph.out(u));
+        x
     }
+
     for u in 0..n {
         if u & 0x3FF == 0 {
             check_cancel(cancel)?;
         }
+        let ru_base = find(&mut parent, u as u32);
+        let mut ru = ru_base;
         for &v in graph.out(u) {
-            undir[v as usize].push(u as u32);
-        }
-    }
-    let mut labels = vec![u32::MAX; n];
-    let mut next_lbl = 0u32;
-    let mut q = VecDeque::new();
-    let mut steps = 0usize;
-    for start in 0..n {
-        if labels[start] != u32::MAX {
-            continue;
-        }
-        labels[start] = next_lbl;
-        q.push_back(start as u32);
-        while let Some(u) = q.pop_front() {
-            steps += 1;
-            if steps & 0x3FF == 0 {
-                check_cancel(cancel)?;
-            }
-            for &v in &undir[u as usize] {
-                if labels[v as usize] == u32::MAX {
-                    labels[v as usize] = next_lbl;
-                    q.push_back(v);
+            let rv = find(&mut parent, v);
+            if ru != rv {
+                match rank[ru as usize].cmp(&rank[rv as usize]) {
+                    std::cmp::Ordering::Less => {
+                        parent[ru as usize] = rv;
+                        ru = rv;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        parent[rv as usize] = ru;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        parent[rv as usize] = ru;
+                        rank[ru as usize] = rank[ru as usize].saturating_add(1);
+                    }
                 }
             }
         }
-        next_lbl += 1;
+    }
+
+    let mut labels = vec![0u32; n];
+    for (i, slot) in labels.iter_mut().enumerate() {
+        if i & 0x3FF == 0 {
+            check_cancel(cancel)?;
+        }
+        *slot = find(&mut parent, i as u32);
     }
     Ok(canonical_groups(&graph.keys, &labels))
 }
