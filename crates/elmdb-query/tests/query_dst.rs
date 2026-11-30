@@ -3675,6 +3675,10 @@ fn phase2_round2_mutant_kill_coverage() {
         "idx_acd".into(),
         RawIndex { kind: RawIndexKind::Value { fields: vec!["a".into(), "c".into(), "d".into()], unique: false } },
     );
+    indexes.insert(
+        "idx_bdc".into(),
+        RawIndex { kind: RawIndexKind::Value { fields: vec!["b".into(), "d".into(), "c".into()], unique: false } },
+    );
     let mut types = BTreeMap::new();
     types.insert("M".into(), RawType { fields, indexes, ..Default::default() });
     let mut relations = BTreeMap::new();
@@ -3749,6 +3753,19 @@ fn phase2_round2_mutant_kill_coverage() {
             ("lbl".into(), CanonicalValue::String("q".repeat(480))),
         ],
     });
+    // Row with `b = 7, d = 7, c = Null` (in `TAG_WITHOUT` of 3-col `idx_bdc`, with no 2-col `(b, d)` prefix index)
+    // so partial-prefix lookup on `idx_bdc` MUST scan `TAG_WITHOUT` (kills `delete !` on `!m.binds_all_columns()`)!
+    ops.push(WireOp::Create {
+        type_name: "M".into(),
+        external_id: Some("m-bdc-null".into()),
+        fields: vec![
+            ("a".into(), CanonicalValue::String("g2".into())),
+            ("b".into(), CanonicalValue::Int(7)),
+            ("c".into(), CanonicalValue::Null),
+            ("d".into(), CanonicalValue::Int(7)),
+            ("lbl".into(), CanonicalValue::String("bdc-null".into())),
+        ],
+    });
     engine.execute_batch(&ops).unwrap();
 
     // Link m-000 -> m-001 -> m-002 and trash m-004 for shortest-path duplicate-seed / CSR cache tests!
@@ -3786,24 +3803,24 @@ fn phase2_round2_mutant_kill_coverage() {
     let k1 = engine.get_row("m-001").unwrap().unwrap().key;
     let k2 = engine.get_row("m-002").unwrap().unwrap().key;
     let k4_trashed = engine.get_row("m-004").unwrap().unwrap().key;
-    let k5 = engine.get_row("m-005").unwrap().unwrap().key;
     let qe = QueryEngine::new(32);
 
     // 1. Optimizer mutants (lines 198, 207, 242, 256, 669):
     {
         let (ro, _) = engine.begin_read_pinned().unwrap();
         let dbs = engine.dbs();
-        // Line 198 (`lo_ok && hi_ok`): comparable short string low (`lo_ok=true`) + >448B long string high (`hi_ok=false`)
-        // must NOT set `trailing_conjunct`!
+        // Line 198 (`lo_ok && hi_ok`): `idx_ba` is the ONLY index starting on `b` (no `idx_b`!).
+        // With `lo_ok=true` and `hi_ok=false`, `&&` keeps `idx_ba` with `trailing_conjunct: None`,
+        // whereas `||` tries to compute bounds with an unindexable 480B string and skips `idx_ba` completely!
         let m_unidx = find_best_compound_value_index(
             &ro,
             &dbs,
             &schema,
             tid,
             &[
-                FilterExpr::Eq(fa, CanonicalValue::String("g1".into())),
+                FilterExpr::Eq(fb, CanonicalValue::Int(1)),
                 FilterExpr::Range {
-                    field: fb,
+                    field: fa,
                     low: Some((CanonicalValue::String("a".into()), true)),
                     high: Some((CanonicalValue::String("x".repeat(480)), true)),
                 },
@@ -3811,10 +3828,11 @@ fn phase2_round2_mutant_kill_coverage() {
             None,
         )
         .unwrap()
-        .unwrap();
+        .expect("idx_ba must still be chosen when trailing range is unindexable");
+        assert_eq!(m_unidx.index_name, "idx_ba");
         assert!(m_unidx.trailing_conjunct.is_none(), "unindexable upper bound must not produce trailing_conjunct");
 
-        // Line 207 (`StartsWith(field, prefix) if *field == trail_fid`) & Line 242 (`eq + trailing`):
+        // Line 207 (`StartsWith(field, prefix) if *field == trail_fid`):
         let m_sw = find_best_compound_value_index(
             &ro,
             &dbs,
@@ -3828,6 +3846,25 @@ fn phase2_round2_mutant_kill_coverage() {
         assert_eq!(m_sw.index_name, "idx_ac");
         assert_eq!(m_sw.trailing_conjunct, Some(1));
         assert_eq!(m_sw.bound_cols(), 2);
+
+        // Line 242 (`bound_cols = eq_conjuncts.len() + usize::from(trailing_conjunct.is_some())`):
+        // Compare `idx_ab` (2 eq, 0 trailing -> 2+0=2 vs 2*0=0) against `idx_ac` (1 eq, 1 trailing -> 1+1=2 vs 1*1=1):
+        // with `+`, `idx_ab` wins on more eq conjuncts; with `*`, `idx_ac` wrongly wins (`1 > 0`)!
+        let m_plus = find_best_compound_value_index(
+            &ro,
+            &dbs,
+            &schema,
+            tid,
+            &[
+                FilterExpr::Eq(fa, CanonicalValue::String("g1".into())),
+                FilterExpr::Eq(fb, CanonicalValue::Int(1)),
+                FilterExpr::StartsWith(fc, "pre-".into()),
+            ],
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(m_plus.index_name, "idx_ab", "2-eq index must beat 1-eq+1-trailing index (kills + -> *)");
 
         // Line 256 (`score > *best_score` deterministic first-index tie break between `idx_ab` and `idx_ba`):
         let m_tie = find_best_compound_value_index(
@@ -3865,14 +3902,15 @@ fn phase2_round2_mutant_kill_coverage() {
         terminal: TerminalSpec::Ids,
     });
     let type_all_out = qe.execute(&engine, &type_all_plan, ExecBudgets::default()).unwrap();
-    assert!(type_all_out.explain.batches_pulled >= 2, "270+ rows must pull >= 2 batches");
+    // 272 live rows / BATCH_SIZE(256) = exactly 2 batches (kills `>=` -> `<` at exec.rs:319 which pulls 272 batches!).
+    assert_eq!(type_all_out.explain.batches_pulled, 2, "272 live rows must pull exactly 2 batches");
 
     let all_ent_plan = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::Source(SourceSpec::AllEntities { include_trashed: false })),
         terminal: TerminalSpec::Ids,
     });
     let all_ent_out = qe.execute(&engine, &all_ent_plan, ExecBudgets::default()).unwrap();
-    assert!(all_ent_out.explain.batches_pulled >= 2);
+    assert_eq!(all_ent_out.explain.batches_pulled, 2);
 
     // Filter over > 256 matching rows (non-indexed residual on `d` + Distinct over > 256 rows):
     let filt_dist_plan = LogicalPlan::new(LogicalNode::Terminal {
@@ -3889,7 +3927,10 @@ fn phase2_round2_mutant_kill_coverage() {
     let QueryResult::Ids(fd_ids) = fd_out.result else { panic!("expected Ids") };
     assert!(fd_ids.len() > 256);
 
-    // 3. `eval_filter` lines 2049 & `eval_order_slice` line 3882 (`residual.len() == 1` with 2 residuals!):
+    // 3. `eval_filter` line 2051 & `eval_order_slice` line 3888 (`residual.len() == 1` with 2 residuals!):
+    // `TerminalSpec::Exists` passes `limit_hint = Some(1)` directly into `eval_filter` Fast Path A (`ValueStream`).
+    // `r0` (`d in 999..=1000`) rejects all `other-001*` rows (`d in 10..=19`), so `Exists` is `false`;
+    // mutating `residual.len() == 1` to `!=` pops only `r1` and drops `r0`, flipping `Exists` to `true`!
     let two_res_val_plan = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::Filter {
             input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
@@ -3898,19 +3939,21 @@ fn phase2_round2_mutant_kill_coverage() {
                 FilterExpr::Eq(fb, CanonicalValue::Int(1)),
                 FilterExpr::Range {
                     field: fd,
-                    low: Some((CanonicalValue::Int(0), true)),
-                    high: Some((CanonicalValue::Int(10), true)),
+                    low: Some((CanonicalValue::Int(999), true)),
+                    high: Some((CanonicalValue::Int(1000), true)),
                 },
-                FilterExpr::StartsWith(flbl, "fuzzy".into()),
+                FilterExpr::StartsWith(flbl, "other-001".into()),
             ]),
         }),
-        terminal: TerminalSpec::Ids,
+        terminal: TerminalSpec::Exists,
     });
     let trv_opt = qe.execute(&engine, &two_res_val_plan, ExecBudgets::default()).unwrap();
-    let trv_unopt = qe
-        .execute_with_mode(&engine, &two_res_val_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
-        .unwrap();
-    assert_eq!(trv_opt.result, trv_unopt.result);
+    assert!(
+        trv_opt.explain.pushed_filters.iter().any(|s| s.starts_with("ValueStream(")),
+        "Exists+Eq+2 residuals must hit Fast Path A ValueStream (kills exec.rs:2051), got {:?}",
+        trv_opt.explain.pushed_filters
+    );
+    assert_eq!(trv_opt.result, QueryResult::Exists(false));
 
     let two_res_ord_plan = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::OrderSlice {
@@ -3921,37 +3964,48 @@ fn phase2_round2_mutant_kill_coverage() {
                     FilterExpr::Range {
                         field: fd,
                         low: Some((CanonicalValue::Int(0), true)),
-                        high: Some((CanonicalValue::Int(50), true)),
+                        high: Some((CanonicalValue::Int(14), true)),
                     },
                     FilterExpr::StartsWith(flbl, "other-001".into()),
                 ]),
             }),
             order: OrderSpec::Field { field: fb, dir: OrderDir::Asc, locale: None },
             after: None,
-            limit: Some(10),
+            limit: Some(100),
         }),
         terminal: TerminalSpec::Ids,
     });
     let tro_opt = qe.execute(&engine, &two_res_ord_plan, ExecBudgets::default()).unwrap();
+    assert!(
+        tro_opt.explain.pushed_filters.iter().any(|s| s.starts_with("CompoundOrder(")),
+        "OrderSlice+Eq+2 residuals must hit CompoundOrder (kills exec.rs:3888)"
+    );
     let tro_unopt = qe
         .execute_with_mode(&engine, &two_res_ord_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
         .unwrap();
     assert_eq!(tro_opt.result, tro_unopt.result);
 
-    // 4. `eval_filter` line 2101 (`if !m.binds_all_columns()`): `idx_acd` has 3 cols, bind `a` + `c` while `d` is Null on `k5`!
+    // 4. `eval_filter` line 2103 (`if !m.binds_all_columns()`): `idx_bdc` has 3 cols `(b, d, c)` with NO `(b, d)`
+    // prefix index; `m-bdc-null` has `b=7, d=7, c=Null` (in `TAG_WITHOUT` of `idx_bdc`), so Path B MUST scan `TAG_WITHOUT`!
+    let k_bdc_null = engine.get_row("m-bdc-null").unwrap().unwrap().key;
     let part_aux_plan = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::Filter {
             input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
             expr: FilterExpr::And(vec![
-                FilterExpr::Eq(fa, CanonicalValue::String("g1".into())),
-                FilterExpr::Eq(fc, CanonicalValue::String("pre-005".into())),
-                FilterExpr::IsNull(fd),
+                FilterExpr::Eq(fb, CanonicalValue::Int(7)),
+                FilterExpr::Eq(fd, CanonicalValue::Int(7)),
+                FilterExpr::IsNull(fc),
             ]),
         }),
         terminal: TerminalSpec::Ids,
     });
-    let pa_res = qe.execute(&engine, &part_aux_plan, ExecBudgets::default()).unwrap().result;
-    assert_eq!(pa_res, QueryResult::Ids(vec![k5]));
+    let pa_out = qe.execute(&engine, &part_aux_plan, ExecBudgets::default()).unwrap();
+    assert!(
+        pa_out.explain.pushed_filters.iter().any(|s| s == "CompoundValue(idx_bdc)"),
+        "partial prefix on idx_bdc must use CompoundValue(idx_bdc), got {:?}",
+        pa_out.explain.pushed_filters
+    );
+    assert_eq!(pa_out.result, QueryResult::Ids(vec![k_bdc_null]));
 
     // 5. `try_covering_rows` line 1312 (`!covers_all || (order_field.is_some() && !order_aligned)`):
     let mut a_mask = FieldMask::empty();
@@ -3995,16 +4049,20 @@ fn phase2_round2_mutant_kill_coverage() {
     }
     {
         let (ro, _) = engine.begin_read_pinned().unwrap();
+        // Wrap single Eq in `FilterExpr::And([Eq])` so it enters `eval_terminal` Count pushdown (exec.rs:1448-1449)
+        // rather than the top-level single-Eq fast path!
         let single_cnt = LogicalPlan::new(LogicalNode::Terminal {
             input: Box::new(LogicalNode::Filter {
                 input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
-                expr: FilterExpr::Eq(fa, CanonicalValue::String("g1".into())),
+                expr: FilterExpr::And(vec![FilterExpr::Eq(fa, CanonicalValue::String("g1".into()))]),
             }),
             terminal: TerminalSpec::Count,
         });
         let mut rec1 = CountAudit::default();
-        qe.execute_in_txn(&engine, &ro, &schema, &single_cnt, ExecBudgets::default(), &mut rec1).unwrap();
-        assert_eq!(rec1.indexed_eqs, 1, "single-col Eq count must use record_indexed_eq");
+        let out1 = qe.execute_in_txn(&engine, &ro, &schema, &single_cnt, ExecBudgets::default(), &mut rec1).unwrap();
+        assert!(out1.explain.count_pushdown);
+        assert_eq!(rec1.indexed_eqs, 1, "single-col Eq count in eval_terminal must use record_indexed_eq");
+        assert_eq!(rec1.ranges, 1, "only aux-check range (not main-key range) must be recorded for single-col Eq");
 
         let comp_cnt = LogicalPlan::new(LogicalNode::Terminal {
             input: Box::new(LogicalNode::Filter {
@@ -4022,6 +4080,7 @@ fn phase2_round2_mutant_kill_coverage() {
         assert!(rec2.ranges >= 1);
 
         // 7. `get_or_build_csr` line 1082 (`if !opts.include_trashed` on CSR cache hit):
+        // `LiteralKeys([k0, k1, k2])` records 3 points during stream eval + 3 points on CSR cache hit = 6!
         let csr_plan = LogicalPlan::new(LogicalNode::GraphAnalyze {
             input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![k0, k1, k2]))),
             spec: GraphAnalyzeSpec::WeakComponents { rel_kinds: vec![r_rel] },
@@ -4032,7 +4091,10 @@ fn phase2_round2_mutant_kill_coverage() {
         let hit_out =
             qe.execute_in_txn(&engine, &ro, &schema, &csr_plan, ExecBudgets::default(), &mut rec_hit).unwrap();
         assert!(hit_out.explain.pushed_filters.iter().any(|s| s == "CsrCacheHit"));
-        assert!(rec_hit.points >= 3, "CSR cache hit with include_trashed=false must record point_entity for nodes");
+        assert_eq!(
+            rec_hit.points, 6,
+            "CSR cache hit with include_trashed=false must replay point_entity for all 3 nodes"
+        );
     }
 
     // 8. `eval_score` line 2671 + `eval_score_signal` lines 3050 & 3080 (`GuidedFuzzyDfa` thresholds & TAG_LONG filter):
@@ -4078,24 +4140,49 @@ fn phase2_round2_mutant_kill_coverage() {
         "TAG_LONG match inside allowed candidate set must be retained (kills delete ! at line 3080)"
     );
 
-    // Trash 15 rows so live count of `M` is EXACTLY 256 (<= 256 -> Fuse(FuzzyLabel) MUST NOT use GuidedFuzzyDfa!),
-    // killing `<`, `==`, and `>=` on `c.len() > 256`!
-    let mut trash_15 = Vec::new();
-    for i in 240..255usize {
-        trash_15.push(WireOp::Trash { target: EntityTarget::ExternalId(format!("m-{i:03}")) });
+    // Trash 16 rows so live count of `M` is EXACTLY 256 (<= 256):
+    // - `Fuse(FuzzyLabel)` has `cand_set = Some(256)` -> MUST NOT use `GuidedFuzzyDfa` (kills `>` vs `>=`)
+    // - Direct `FuzzyLabel` over `Source(Type(M))` has `cand_set = None` -> MUST STILL use `GuidedFuzzyDfa`
+    //   (kills `replace guard with false` and `delete !` at exec.rs:2675!)
+    let mut trash_16 = Vec::new();
+    for i in 240..256usize {
+        trash_16.push(WireOp::Trash { target: EntityTarget::ExternalId(format!("m-{i:03}")) });
     }
-    engine.execute_batch(&trash_15).unwrap();
+    engine.execute_batch(&trash_16).unwrap();
     let fz_fuse_256 = qe.execute(&engine, &fuzzy_fuse_big, ExecBudgets::default()).unwrap();
     assert!(
         !fz_fuse_256.explain.pushed_filters.iter().any(|s| s == "GuidedFuzzyDfa"),
         "Fuse(FuzzyLabel) with exact 256 candidates must NOT use GuidedFuzzyDfa (kills > vs >=)"
     );
-    // Restore the 15 rows so subsequent assertions see the full dataset.
-    let mut restore_15 = Vec::new();
-    for i in 240..255usize {
-        restore_15.push(WireOp::Restore { target: EntityTarget::ExternalId(format!("m-{i:03}")) });
+    let fz_direct_256 = qe.execute(&engine, &fuzzy_src, ExecBudgets::default()).unwrap();
+    assert!(
+        fz_direct_256.explain.pushed_filters.iter().any(|s| s == "GuidedFuzzyDfa"),
+        "Direct FuzzyLabel over unfiltered Source(Type) must set cand_set=None and use GuidedFuzzyDfa even at <=256 rows"
+    );
+    // Restore the 16 rows so subsequent assertions see the full dataset.
+    let mut restore_16 = Vec::new();
+    for i in 240..256usize {
+        restore_16.push(WireOp::Restore { target: EntityTarget::ExternalId(format!("m-{i:03}")) });
     }
-    engine.execute_batch(&restore_15).unwrap();
+    engine.execute_batch(&restore_16).unwrap();
+
+    // 11. `ppr_cancellable` line 722 (`w > 0.0 && graph.idx_of(sk).is_some()`):
+    // A missing seed with `f64::MAX` weight must NOT inflate `max_seed_w` and underflow a live seed's `1e-300` weight!
+    let csr_small =
+        elmdb_query::graph::CsrGraph { keys: vec![k0, k1], offsets: vec![0, 1, 2], targets: vec![1, 0], weights: None };
+    let ppr_extreme = elmdb_query::graph::ppr_cancellable(
+        &csr_small,
+        &[(EntityKey(999_999), f64::MAX), (k0, 1e-300)],
+        0.85,
+        20,
+        1e-9,
+        None,
+    )
+    .unwrap();
+    assert!(
+        !ppr_extreme.scores.is_empty(),
+        "missing seed with f64::MAX must not taint max_seed_w and underflow live seed (kills && -> || at graph.rs:722)"
+    );
 
     // Filtered FuzzyLabel with `a = "g1"` excludes `m-long-fuzzy-g2` (`a = "g2"`, TAG_LONG)!
     let fuzzy_big = LogicalPlan::new(LogicalNode::Terminal {

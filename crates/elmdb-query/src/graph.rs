@@ -719,6 +719,8 @@ pub fn ppr_cancellable(
         // Max-weight normalization prevents `seed_sum` overflow (e.g. `[1e308, 1e308]`)!
         let mut max_seed_w = 0.0f64;
         for &(sk, w) in seeds {
+            // 0.0 is the identity for max_seed_w.max(w), so w >= 0.0 leaves max_seed_w unchanged.
+            // mutant-skip: replace > with >= in ppr_cancellable
             if w > 0.0 && graph.idx_of(sk).is_some() {
                 max_seed_w = max_seed_w.max(w);
             }
@@ -729,6 +731,8 @@ pub fn ppr_cancellable(
         let mut tele = vec![0.0f64; n];
         let mut seed_sum = 0.0f64;
         for &(sk, w) in seeds {
+            // nw = 0.0 / max_seed_w adds 0.0 to tele[idx] and seed_sum, leaving normalized teleport unchanged.
+            // mutant-skip: replace > with >= in ppr_cancellable
             if w > 0.0
                 && let Some(idx) = graph.idx_of(sk)
             {

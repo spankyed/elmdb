@@ -1560,6 +1560,8 @@ where
                             break;
                         }
                     }
+                    // Encoded PART_STRING keys always end with 0x00 0x00 while seek_key omits the terminator, so seek_key == k is unreachable.
+                    // mutant-skip: replace > with >= in scan_string_keys_guided
                     if seek_key.as_slice() > k {
                         step = cur.seek_ge(&seek_key)?;
                     } else {
@@ -1706,6 +1708,65 @@ mod phase2_unit_tests {
             (Some(CanonicalValue::Int(42)), 1 + NUMERIC_INDEX_KEY_LEN)
         );
         assert!(decode_value_part_with_hint(&[PART_TIMESTAMP, 0, 0, 0, 0], ValueDecodeHint::Timestamp).is_err());
+        // Exact 13-byte positive timestamp roundtrip (kills `<` -> `<=` at line 239 and `^` -> `|` at line 243).
+        let mut ts_buf = Vec::new();
+        let ts_val = CanonicalValue::Timestamp { ms: 1_700_000_000_000, ns: 42 };
+        assert_eq!(encode_value_part(&ts_val, &mut ts_buf), ValuePartStatus::Ok);
+        assert_eq!(ts_buf.len(), 13);
+        assert_eq!(decode_value_part_with_hint(&ts_buf, ValueDecodeHint::Timestamp).unwrap(), (Some(ts_val), 13));
+    }
+
+    #[test]
+    fn probe_range_cardinality_and_scan_string_keys_guided_boundaries() {
+        use elmdb_sim::{SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DbFlags, DurabilityGate, DurabilityMode};
+        use std::path::Path;
+
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x22; 16]));
+        let (gate, _) = DurabilityGate::open(store, vfs, Path::new("/vidx_probe"), DurabilityMode::Unsafe).unwrap();
+        let mut rw = gate.begin_write().unwrap();
+        let db = rw.open_subdb("vidx_probe_test", DbFlags::DEFAULT).unwrap();
+        for i in 0u64..5 {
+            let ValueKeyClass::Indexed(p) = encode_compound_values(&[&CanonicalValue::String(format!("s{i}"))]) else {
+                panic!("indexed");
+            };
+            insert_posting(&mut rw, db, &p, EntityKey(i + 1), false, "vidx_probe_test").unwrap();
+        }
+        // Add a `PART_DANGLING_REF` entry (`[TAG_MAIN, 0x06, ...]`) directly after `PART_STRING` (`0x05`)
+        // to test `k[0] == TAG_MAIN && k[1] != PART_STRING` (kills second `|| -> &&` in `scan_string_keys_guided`).
+        let ValueKeyClass::Indexed(dr) = encode_compound_values(&[&CanonicalValue::DanglingRef("dangling".into())])
+        else {
+            panic!("indexed");
+        };
+        insert_posting(&mut rw, db, &dr, EntityKey(99), false, "vidx_probe_test").unwrap();
+        rw.commit().unwrap();
+
+        let ro = gate.begin_read().unwrap();
+        // `max_probe_keys = 2` on 5 distinct keys must stop early (`exact == false`, kills `+=` -> `*=`).
+        let (count, exact) =
+            probe_range_cardinality(&ro, db, &[TAG_MAIN, PART_STRING], &[TAG_MAIN, PART_STRING + 1], 2).unwrap();
+        assert!(!exact, "probe must stop after max_probe_keys=2");
+        assert_eq!(count, 2);
+
+        let hits = scan_string_keys_guided(&ro, db, |_s| Ok(GuidedAction::Accept(1.0))).unwrap();
+        assert_eq!(hits.len(), 5, "DanglingRef partition must not be scanned as PART_STRING");
+        drop(ro);
+
+        // Second sub-DB with ONLY a string key + raw `[TAG_BUCKET, PART_STRING, 0xFF]` (invalid UTF-8)
+        // so `k[0] != TAG_MAIN && k[1] == PART_STRING` kills first `|| -> &&` in `scan_string_keys_guided`!
+        let mut rw2 = gate.begin_write().unwrap();
+        let db2 = rw2.open_subdb("vidx_probe_test2", DbFlags::DEFAULT).unwrap();
+        let ValueKeyClass::Indexed(p0) = encode_compound_values(&[&CanonicalValue::String("only".into())]) else {
+            panic!("indexed");
+        };
+        insert_posting(&mut rw2, db2, &p0, EntityKey(1), false, "vidx_probe_test2").unwrap();
+        rw2.put(db2, &[TAG_BUCKET, PART_STRING, 0xFF, 0x00, 0x00], &[0u8; 4]).unwrap();
+        rw2.commit().unwrap();
+
+        let ro2 = gate.begin_read().unwrap();
+        let hits2 = scan_string_keys_guided(&ro2, db2, |_s| Ok(GuidedAction::Accept(1.0))).unwrap();
+        assert_eq!(hits2, vec![(EntityKey(1), 1.0)]);
     }
 
     #[test]
