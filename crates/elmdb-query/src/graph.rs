@@ -513,6 +513,10 @@ pub fn weak_components_cancellable(graph: &CsrGraph, cancel: Option<&AtomicBool>
 
     let mut labels = vec![0u32; n];
     for (i, slot) in labels.iter_mut().enumerate() {
+        // mutant-skip: replace & with \^ in weak_components_cancellable
+        // mutant-skip: replace & with \| in weak_components_cancellable
+        // mutant-skip: replace == with != in weak_components_cancellable
+        // Periodic cancellation-poll cadence (`every 1024 nodes`); loop 1 already checks `cancel` at `u == 0`.
         if i & 0x3FF == 0 {
             check_cancel(cancel)?;
         }
@@ -1193,5 +1197,52 @@ mod phase2_graph_tests {
         assert!(cache.get(&newest).is_some());
         cache.clear();
         assert!(cache.get(&newest).is_none());
+
+        // Exact byte-limit fit (`bytes == max_bytes`) MUST be cached (kills `>` -> `>=` at line 410),
+        // and inserting a 2nd entry with `max_entries = 10, max_bytes = entry_bytes` MUST evict the 1st
+        // by byte budget alone (kills `||` -> `&&` and `>` -> `<` at line 426)!
+        let tight = CsrCache::new(10, entry_bytes);
+        tight.put(k1.clone(), Arc::clone(&g1));
+        assert!(tight.get(&k1).is_some(), "exact max_bytes fit must be cached");
+        tight.put(k2.clone(), Arc::clone(&g1));
+        assert!(tight.get(&k1).is_none(), "byte-budget eviction must evict oldest entry");
+        assert!(tight.get(&k2).is_some());
+    }
+
+    #[test]
+    fn ppr_weighted_unweighted_dangling_and_zero_weight_seeds() {
+        let keys = vec![EntityKey(1), EntityKey(2), EntityKey(3), EntityKey(4)];
+        // 1 -> 2 (w=1.0), 1 -> 3 (w=3.0); 2 -> 1 (w=2.0); 3 has zero-weight edge 3 -> 4 (w=0.0); 4 is a sink!
+        let g_weighted = CsrGraph {
+            keys: keys.clone(),
+            offsets: vec![0, 2, 3, 4, 4],
+            targets: vec![1, 2, 0, 3],
+            weights: Some(vec![1.0, 3.0, 2.0, 0.0]),
+        };
+        // Seed includes valid positive weight (EntityKey(1), 2.0), zero weight (EntityKey(2), 0.0),
+        // and unknown node (EntityKey(99), 10.0) so `w > 0.0 && graph.idx_of(sk).is_some()` is tested!
+        let w_res =
+            ppr(&g_weighted, &[(EntityKey(1), 2.0), (EntityKey(2), 0.0), (EntityKey(99), 10.0)], 0.85, 200, 1e-10)
+                .unwrap();
+        assert!(w_res.converged);
+        let w_map: std::collections::HashMap<EntityKey, f64> = w_res.scores.iter().copied().collect();
+        let w_sum: f64 = w_map.values().sum();
+        assert!((w_sum - 1.0).abs() < 1e-6, "weighted PPR scores must sum to 1.0, got {w_sum}");
+        // Node 3 gets 3x more transition mass from node 1 than node 2, and node 3's 0-weight edge makes it dangling!
+        assert!(w_map[&EntityKey(3)] > w_map[&EntityKey(2)] * 1.5);
+        assert!(w_map[&EntityKey(4)].abs() < 1e-9, "unreachable sink gets 0 mass under seeded teleport");
+        assert!(w_map[&EntityKey(1)] > 0.3);
+
+        // Unweighted PPR (`seeds = &[]`) with dangling sink node 4!
+        let g_unweighted = CsrGraph { keys, offsets: vec![0, 1, 2, 3, 3], targets: vec![1, 2, 3], weights: None };
+        let u_res = ppr(&g_unweighted, &[], 0.85, 200, 1e-10).unwrap();
+        assert!(u_res.converged);
+        let u_map: std::collections::HashMap<EntityKey, f64> = u_res.scores.iter().copied().collect();
+        let u_sum: f64 = u_map.values().sum();
+        assert!((u_sum - 1.0).abs() < 1e-6, "unweighted PPR scores must sum to 1.0, got {u_sum}");
+        // In a directed chain 1 -> 2 -> 3 -> 4, steady-state PageRank strictly increases along the chain!
+        assert!(u_map[&EntityKey(1)] < u_map[&EntityKey(2)]);
+        assert!(u_map[&EntityKey(2)] < u_map[&EntityKey(3)]);
+        assert!(u_map[&EntityKey(3)] < u_map[&EntityKey(4)]);
     }
 }

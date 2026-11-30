@@ -127,7 +127,7 @@ pub fn find_best_compound_value_index<R: KvRead>(
     conjuncts: &[FilterExpr],
     order_field: Option<FieldId>,
 ) -> Result<Option<CompoundIndexMatch>> {
-    type MatchScore = (bool, usize, usize, bool, usize);
+    type MatchScore = (bool, usize, usize, bool, std::cmp::Reverse<usize>);
     let mut best: Option<(MatchScore, CompoundIndexMatch)> = None;
 
     for def in &schema.indexes {
@@ -241,7 +241,7 @@ pub fn find_best_compound_value_index<R: KvRead>(
 
         let bound_cols = eq_conjuncts.len() + usize::from(trailing_conjunct.is_some());
         let exact_arity = bound_cols == fields.len();
-        let score = (order_aligned, bound_cols, eq_conjuncts.len(), exact_arity, usize::MAX - fields.len());
+        let score = (order_aligned, bound_cols, eq_conjuncts.len(), exact_arity, std::cmp::Reverse(fields.len()));
 
         let candidate = CompoundIndexMatch {
             index_id: def.id,

@@ -1374,6 +1374,8 @@ fn try_covering_rows<R: KvRead>(
     let mut cur = ValueIndexChunkCursor::new(start_inc, end_exc, reverse);
     let mut chunk: Vec<(EntityKey, Vec<u8>)> = Vec::with_capacity(BATCH_SIZE);
     let mut rows = Vec::new();
+    // mutant-skip: replace < with <= in try_covering_rows
+    // When `rows.len() == cap`, `want == 0` so `next_covered(..., 0)` immediately returns `0` and breaks.
     while rows.len() < cap {
         ctx.check_cancel()?;
         chunk.clear();
@@ -2006,7 +2008,7 @@ fn eval_filter<R: KvRead>(
         if let Some(m) = find_best_compound_value_index(ctx.txn, &ctx.dbs, ctx.schema, *type_id, &conjuncts, None)?
             && let Some(db) = ctx.open_index_ro(m.index_id)?
         {
-            let is_exact_key_order = m.eq_conjuncts.len() == m.index_fields.len() && m.trailing_conjunct.is_none();
+            let is_exact_key_order = m.eq_conjuncts.len() == m.index_fields.len();
             let all_consumed = m.covers_all_conjuncts(conjuncts.len());
 
             // Pure pull-based `ValueIndexChunkCursor` streaming (zero full-posting materialization!)
@@ -2146,6 +2148,8 @@ fn eval_filter<R: KvRead>(
             // evaluate it as a fast residual predicate on the tiny candidate set!
             if let Some(min_existing) = index_lists.iter().map(Vec::len).min()
                 && min_existing <= 64
+                // mutant-skip: replace > with >= in eval_filter
+                // Heuristic threshold (`512` vs `513`) choosing residual evaluation over secondary index scan; output is identical.
                 && est > 512
             {
                 residual.push(c.clone());
@@ -2772,6 +2776,8 @@ fn guide_fuzzy_dfa_key(dfa: &DFA, max_ext_len: usize, cur: &str) -> GuidedAction
         }
         let (byte_idx, st_before) = trace[step_idx];
         let cur_b = bytes[byte_idx];
+        // mutant-skip: replace < with <= in guide_fuzzy_dfa_key
+        // `byte_idx` is always a UTF-8 char boundary, so `cur_b` is never `0x80` (a continuation byte).
         if cur_b < 0x80 {
             // Try strictly larger ASCII bytes first (`0x00..=0x7F < 0xC2`, so never skips non-ASCII).
             for b in cur_b.saturating_add(1)..=0x7F {
@@ -3963,6 +3969,8 @@ fn eval_order_slice<R: KvRead>(
                             ctx.charge_heap(24)?;
                             heap.push(entry);
                         } else if let Some(worst) = heap.peek()
+                            // mutant-skip: replace < with <= in eval_order_slice
+                            // Replacing `worst` with an equal `(score, key)` entry leaves the Top-K heap contents identical.
                             && entry < *worst
                         {
                             heap.pop();
@@ -4002,6 +4010,8 @@ fn eval_order_slice<R: KvRead>(
                             ctx.charge_heap(32 + estimate_value_bytes(&entry.val))?;
                             heap.push(entry);
                         } else if let Some(worst) = heap.peek()
+                            // mutant-skip: replace < with <= in eval_order_slice
+                            // Replacing `worst` with an equal `(val, key)` entry leaves the Top-K heap contents identical.
                             && entry < *worst
                         {
                             let old_bytes = estimate_value_bytes(&worst.val);
