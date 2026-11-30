@@ -830,6 +830,24 @@ pub fn scan_without_keys<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<Vec<Enti
     scan_aux_partition(txn, db, TAG_WITHOUT)
 }
 
+/// Counts entries in `TAG_WITHOUT` in O(1) memory without allocating a `Vec<EntityKey>`.
+pub fn count_without_keys<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<u64> {
+    let mut cur = txn.cursor(db)?;
+    let mut count = 0u64;
+    let mut step = cur.seek_ge(&[TAG_WITHOUT])?;
+    while let Some((k, _)) = step {
+        if k.first() != Some(&TAG_WITHOUT) {
+            break;
+        }
+        if k.len() != 9 {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt aux partition key length"));
+        }
+        count += 1;
+        step = cur.next()?;
+    }
+    Ok(count)
+}
+
 /// Returns all `EntityKey`s stored in `TAG_UNORDERED`.
 pub fn scan_unordered_keys<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<Vec<EntityKey>> {
     scan_aux_partition(txn, db, TAG_UNORDERED)
@@ -1101,6 +1119,12 @@ pub fn compute_compound_bounds(eq_prefix: &[&CanonicalValue], trailing: Trailing
                 }
                 None => None,
             };
+            if let (Some((lp, _)), Some((hp, _))) = (&low_part, &high_part)
+                && lp[0] != hp[0]
+            {
+                // Cross-type bounds (distinct `PART_*` scalar tags) can never satisfy both bounds!
+                return CompoundBounds::Empty;
+            }
             let start = match (&low_part, &high_part) {
                 (Some((lp, true)), _) => {
                     let mut k = prefix.clone();
@@ -1619,6 +1643,12 @@ mod phase2_unit_tests {
         // Exclusive equal bounds are Empty.
         assert_eq!(
             compute_compound_bounds(&[&p0], TrailingBound::Range { low: Some((&lo, false)), high: Some((&lo, true)) }),
+            CompoundBounds::Empty
+        );
+        // Cross-type bounds (Int vs String -> distinct PART_* tags) are Empty.
+        let s_hi = CanonicalValue::String("z".into());
+        assert_eq!(
+            compute_compound_bounds(&[&p0], TrailingBound::Range { low: Some((&lo, true)), high: Some((&s_hi, true)) }),
             CompoundBounds::Empty
         );
         // Null prefix is Unindexable.

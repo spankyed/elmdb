@@ -1214,15 +1214,18 @@ fn index_has_aux_spillover<R: KvRead>(
     db: SubDbHandle,
     m: &CompoundIndexMatch,
 ) -> Result<bool> {
+    // Always record ALL potentially relevant aux partitions BEFORE any early return so callers
+    // that proceed to scan `TAG_WITHOUT`/`TAG_UNORDERED` (e.g. `eval_filter` General Path B)
+    // never miss a watch invalidation dependency!
     ctx.recorder.record_subdb_range(m.slot, &[0x04], &[0x05]);
+    if !m.binds_all_columns() {
+        ctx.recorder.record_subdb_range(m.slot, &[0x02], &[0x04]);
+    }
     if value::has_long_keys(ctx.txn, db)? {
         return Ok(true);
     }
-    if !m.binds_all_columns() {
-        ctx.recorder.record_subdb_range(m.slot, &[0x02], &[0x04]);
-        if value::has_without_keys(ctx.txn, db)? || value::has_unordered_keys(ctx.txn, db)? {
-            return Ok(true);
-        }
+    if !m.binds_all_columns() && (value::has_without_keys(ctx.txn, db)? || value::has_unordered_keys(ctx.txn, db)?) {
+        return Ok(true);
     }
     Ok(false)
 }
@@ -1285,7 +1288,7 @@ fn try_covering_rows<R: KvRead>(
             return Ok(None);
         };
         // Must consume EVERY conjunct (zero residual) and preserve order if OrderSlice is present.
-        if m.bound_cols() != conjuncts.len() || (order_field.is_some() && !m.order_aligned) {
+        if !m.covers_all_conjuncts(conjuncts.len()) || (order_field.is_some() && !m.order_aligned) {
             return Ok(None);
         }
         let Some(db) = ctx.open_index_ro(m.index_id)? else {
@@ -1406,7 +1409,7 @@ fn eval_terminal<R: KvRead>(
                 flatten_and(expr, &mut conjuncts);
                 if let Some(m) =
                     find_best_compound_value_index(ctx.txn, &ctx.dbs, ctx.schema, *type_id, &conjuncts, None)?
-                    && m.bound_cols() == conjuncts.len()
+                    && m.covers_all_conjuncts(conjuncts.len())
                     && let Some(db) = ctx.open_index_ro(m.index_id)?
                     && !index_has_aux_spillover(ctx, db, &m)?
                 {
@@ -1538,7 +1541,13 @@ fn eval_terminal<R: KvRead>(
                         }
                         if let Some((hi, delta)) = value::decode_compound_numeric_pair(payload, 0)? {
                             let lo = delta as f64;
-                            for _ in 0..count {
+                            for step in 0..count {
+                                if step & 0x3FF == 0
+                                    && let Some(flag) = cancel
+                                    && flag.load(AtomicOrd::Relaxed)
+                                {
+                                    return Err(ElmdbError::new(ErrorCode::Cancelled, "query cancelled"));
+                                }
                                 if !acc.add(hi) || (lo != 0.0 && !acc.add(lo)) {
                                     overflowed = true;
                                     break;
@@ -1631,9 +1640,11 @@ fn eval_terminal<R: KvRead>(
             {
                 ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
                 if !value::has_long_keys(ctx.txn, db)? && !value::has_unordered_keys(ctx.txn, db)? {
+                    ctx.check_cancel()?;
                     let mut counts: Vec<(CanonicalValue, u64)> = Vec::new();
-                    let without_n = value::scan_without_keys(ctx.txn, db)?.len() as u64;
+                    let without_n = value::count_without_keys(ctx.txn, db)?;
                     if without_n > 0 {
+                        ctx.charge_heap(64)?;
                         counts.push((CanonicalValue::Null, without_n));
                     }
                     let cancel = ctx.budgets.cancel;
@@ -1968,7 +1979,7 @@ fn eval_filter<R: KvRead>(
             && let Some(db) = ctx.open_index_ro(m.index_id)?
         {
             let is_exact_key_order = m.eq_conjuncts.len() == m.index_fields.len() && m.trailing_conjunct.is_none();
-            let all_consumed = m.bound_cols() == conjuncts.len();
+            let all_consumed = m.covers_all_conjuncts(conjuncts.len());
 
             // Pure pull-based `ValueIndexChunkCursor` streaming (zero full-posting materialization!)
             // when no aux spillover exists AND either:
@@ -2055,10 +2066,19 @@ fn eval_filter<R: KvRead>(
                 }
             };
             if has_aux {
-                keys.extend(value::scan_long_keys(ctx.txn, db)?);
+                ctx.check_cancel()?;
+                let long_ks = value::scan_long_keys(ctx.txn, db)?;
+                ctx.charge_heap(long_ks.len().saturating_mul(8))?;
+                keys.extend(long_ks);
                 if !m.binds_all_columns() {
-                    keys.extend(value::scan_without_keys(ctx.txn, db)?);
-                    keys.extend(value::scan_unordered_keys(ctx.txn, db)?);
+                    ctx.check_cancel()?;
+                    let without_ks = value::scan_without_keys(ctx.txn, db)?;
+                    ctx.charge_heap(without_ks.len().saturating_mul(8))?;
+                    keys.extend(without_ks);
+                    ctx.check_cancel()?;
+                    let unordered_ks = value::scan_unordered_keys(ctx.txn, db)?;
+                    ctx.charge_heap(unordered_ks.len().saturating_mul(8))?;
+                    keys.extend(unordered_ks);
                 }
             }
             ctx.explain.pushed_filters.push(format!("CompoundValue({})", m.index_name));
@@ -2663,6 +2683,11 @@ fn guide_fuzzy_dfa_key(dfa: &DFA, max_ext_len: usize, cur: &str) -> GuidedAction
         if ch.is_ascii() {
             let lb = (ch as u8).to_ascii_lowercase();
             st = dfa.transition(st, lb);
+        } else if ch == '\u{03A3}' {
+            // Greek Capital Sigma (`Σ`) has context-sensitive Unicode `Final_Sigma` lowering
+            // (`str::to_lowercase()` -> `ς` vs `σ`), which `char::to_lowercase()` cannot predict
+            // from a prefix alone; fall back to conservative sequential stepping here.
+            return GuidedAction::Skip;
         } else {
             for lc in ch.to_lowercase() {
                 let mut utf8 = [0u8; 4];
@@ -3010,10 +3035,10 @@ fn eval_score_signal<R: KvRead>(
                     }
                     Ok(guide_fuzzy_dfa_key(&dfa, max_ext_len, s))
                 })?;
+                ctx.charge_heap(hits.len().saturating_mul(16))?;
                 if let Some(allowed) = candidates {
                     hits.retain(|(ek, _)| allowed.contains(ek));
                 }
-                ctx.charge_heap(hits.len().saturating_mul(16))?;
 
                 // Exact `TAG_LONG` fallback for strings > 448 B (typically empty -> O(1) seek check!).
                 if value::has_long_keys(ctx.txn, db)? {
@@ -3407,15 +3432,17 @@ fn eval_shortest_path_bidir<R: KvRead>(
     };
 
     let mut hidden: FxHashSet<EntityKey> = FxHashSet::default();
-    let mut fwd_parent: FxHashMap<EntityKey, Option<EntityKey>> = FxHashMap::default();
+    let mut fwd_dist: FxHashMap<EntityKey, u32> = FxHashMap::default();
+    let mut fwd_preds: FxHashMap<EntityKey, Vec<EntityKey>> = FxHashMap::default();
+    let mut seed_order: Vec<EntityKey> = Vec::new();
     let mut fwd_frontier: Vec<EntityKey> = Vec::new();
     for s in seeds {
         ctx.check_cancel()?;
-        if fwd_parent.contains_key(&s) || hidden.contains(&s) {
+        if fwd_dist.contains_key(&s) || hidden.contains(&s) {
             continue;
         }
         if !is_entity_visible(ctx, s, include_trashed)? {
-            if fwd_parent.len().saturating_add(hidden.len()) >= ctx.budgets.max_traversal_visited {
+            if fwd_dist.len().saturating_add(hidden.len()) >= ctx.budgets.max_traversal_visited {
                 return Err(ElmdbError::new(
                     ErrorCode::ResourceLimit,
                     "shortest-path exceeded max_traversal_visited budget",
@@ -3428,54 +3455,37 @@ fn eval_shortest_path_bidir<R: KvRead>(
         if s == target {
             return Ok(StreamOp::from_vec(vec![(s, 0.0)]));
         }
-        if fwd_parent.len().saturating_add(hidden.len()) >= ctx.budgets.max_traversal_visited {
+        if fwd_dist.len().saturating_add(hidden.len()) >= ctx.budgets.max_traversal_visited {
             return Err(ElmdbError::new(
                 ErrorCode::ResourceLimit,
                 "shortest-path exceeded max_traversal_visited budget",
             ));
         }
-        fwd_parent.insert(s, None);
+        fwd_dist.insert(s, 0);
         ctx.charge_heap(32)?;
+        seed_order.push(s);
         fwd_frontier.push(s);
     }
     if fwd_frontier.is_empty() {
         return Ok(StreamOp::empty());
     }
 
-    let mut bwd_parent: FxHashMap<EntityKey, Option<EntityKey>> = FxHashMap::default();
-    bwd_parent.insert(target, None);
+    let mut bwd_dist: FxHashMap<EntityKey, u32> = FxHashMap::default();
+    let mut bwd_succs: FxHashMap<EntityKey, Vec<EntityKey>> = FxHashMap::default();
+    bwd_dist.insert(target, 0);
     ctx.charge_heap(32)?;
     let mut bwd_frontier: Vec<EntityKey> = vec![target];
 
     let mut d_fwd = 0u32;
     let mut d_bwd = 0u32;
-    let mut best_path: Option<Vec<EntityKey>> = None;
-
-    let build_candidate_path = |meet_u: EntityKey,
-                                meet_v: EntityKey,
-                                fwd_p: &FxHashMap<EntityKey, Option<EntityKey>>,
-                                bwd_p: &FxHashMap<EntityKey, Option<EntityKey>>|
-     -> Vec<EntityKey> {
-        let mut left = Vec::new();
-        let mut cur = Some(meet_u);
-        while let Some(k) = cur {
-            left.push(k);
-            cur = fwd_p.get(&k).copied().flatten();
-        }
-        left.reverse();
-        let mut cur_r = Some(meet_v);
-        while let Some(k) = cur_r {
-            left.push(k);
-            cur_r = bwd_p.get(&k).copied().flatten();
-        }
-        left
-    };
 
     while !fwd_frontier.is_empty() && !bwd_frontier.is_empty() && d_fwd.saturating_add(d_bwd) < max_hops {
         let expand_fwd = fwd_frontier.len() <= bwd_frontier.len();
         let mut next_frontier = Vec::new();
+        let mut meeting_edges: Vec<(EntityKey, EntityKey)> = Vec::new();
+
         if expand_fwd {
-            // Preserve deterministic sorted expansion order within each level.
+            let next_d = d_fwd + 1;
             for u in std::mem::take(&mut fwd_frontier) {
                 ctx.check_cancel()?;
                 ctx.recorder.record_edge_adj(u, rel_kinds, dir);
@@ -3493,17 +3503,19 @@ fn eval_shortest_path_bidir<R: KvRead>(
                 nexts.sort_unstable();
                 nexts.dedup();
                 for v in nexts {
-                    if bwd_parent.contains_key(&v) {
-                        let cand = build_candidate_path(u, v, &fwd_parent, &bwd_parent);
-                        if best_path.as_ref().is_none_or(|cur| cand < *cur) {
-                            best_path = Some(cand);
-                        }
+                    if bwd_dist.get(&v) == Some(&d_bwd) {
+                        meeting_edges.push((u, v));
                         continue;
                     }
-                    if fwd_parent.contains_key(&v) || hidden.contains(&v) {
+                    if fwd_dist.get(&v) == Some(&next_d) {
+                        ctx.charge_heap(8)?;
+                        fwd_preds.entry(v).or_default().push(u);
                         continue;
                     }
-                    let total_vis = fwd_parent.len().saturating_add(bwd_parent.len()).saturating_add(hidden.len());
+                    if fwd_dist.contains_key(&v) || hidden.contains(&v) {
+                        continue;
+                    }
+                    let total_vis = fwd_dist.len().saturating_add(bwd_dist.len()).saturating_add(hidden.len());
                     if total_vis >= ctx.budgets.max_traversal_visited {
                         return Err(ElmdbError::new(
                             ErrorCode::ResourceLimit,
@@ -3515,14 +3527,16 @@ fn eval_shortest_path_bidir<R: KvRead>(
                         hidden.insert(v);
                         continue;
                     }
-                    fwd_parent.insert(v, Some(u));
-                    ctx.charge_heap(32)?;
+                    fwd_dist.insert(v, next_d);
+                    fwd_preds.insert(v, vec![u]);
+                    ctx.charge_heap(40)?;
                     next_frontier.push(v);
                 }
             }
-            d_fwd += 1;
+            d_fwd = next_d;
             fwd_frontier = next_frontier;
         } else {
+            let next_d = d_bwd + 1;
             for u in std::mem::take(&mut bwd_frontier) {
                 ctx.check_cancel()?;
                 ctx.recorder.record_edge_adj(u, rel_kinds, rev_dir);
@@ -3540,17 +3554,20 @@ fn eval_shortest_path_bidir<R: KvRead>(
                 nexts.sort_unstable();
                 nexts.dedup();
                 for v in nexts {
-                    if fwd_parent.contains_key(&v) {
-                        let cand = build_candidate_path(v, u, &fwd_parent, &bwd_parent);
-                        if best_path.as_ref().is_none_or(|cur| cand < *cur) {
-                            best_path = Some(cand);
-                        }
+                    if fwd_dist.get(&v) == Some(&d_fwd) {
+                        // In forward graph direction, edge is `v -> u`.
+                        meeting_edges.push((v, u));
                         continue;
                     }
-                    if bwd_parent.contains_key(&v) || hidden.contains(&v) {
+                    if bwd_dist.get(&v) == Some(&next_d) {
+                        ctx.charge_heap(8)?;
+                        bwd_succs.entry(v).or_default().push(u);
                         continue;
                     }
-                    let total_vis = fwd_parent.len().saturating_add(bwd_parent.len()).saturating_add(hidden.len());
+                    if bwd_dist.contains_key(&v) || hidden.contains(&v) {
+                        continue;
+                    }
+                    let total_vis = fwd_dist.len().saturating_add(bwd_dist.len()).saturating_add(hidden.len());
                     if total_vis >= ctx.budgets.max_traversal_visited {
                         return Err(ElmdbError::new(
                             ErrorCode::ResourceLimit,
@@ -3562,15 +3579,68 @@ fn eval_shortest_path_bidir<R: KvRead>(
                         hidden.insert(v);
                         continue;
                     }
-                    bwd_parent.insert(v, Some(u));
-                    ctx.charge_heap(32)?;
+                    bwd_dist.insert(v, next_d);
+                    bwd_succs.insert(v, vec![u]);
+                    ctx.charge_heap(40)?;
                     next_frontier.push(v);
                 }
             }
-            d_bwd += 1;
+            d_bwd = next_d;
             bwd_frontier = next_frontier;
         }
-        if let Some(path) = best_path {
+
+        if !meeting_edges.is_empty() {
+            // Reconstruct the exact shortest-path DAG (`sp_adj`) from ALL meeting edges so we
+            // select the unique path minimizing `(seed_input_rank, v_1, v_2, ..., target)` —
+            // 100% identical to single-direction FIFO forward BFS!
+            let mut sp_adj: FxHashMap<EntityKey, Vec<EntityKey>> = FxHashMap::default();
+            let mut back_seen: FxHashSet<EntityKey> = FxHashSet::default();
+            let mut back_q: VecDeque<EntityKey> = VecDeque::new();
+            let mut fwd_seen: FxHashSet<EntityKey> = FxHashSet::default();
+            let mut fwd_q: VecDeque<EntityKey> = VecDeque::new();
+
+            for (u, v) in meeting_edges {
+                sp_adj.entry(u).or_default().push(v);
+                if back_seen.insert(u) {
+                    back_q.push_back(u);
+                }
+                if fwd_seen.insert(v) {
+                    fwd_q.push_back(v);
+                }
+            }
+            while let Some(x) = back_q.pop_front() {
+                if let Some(preds) = fwd_preds.get(&x) {
+                    for &p in preds {
+                        sp_adj.entry(p).or_default().push(x);
+                        if back_seen.insert(p) {
+                            back_q.push_back(p);
+                        }
+                    }
+                }
+            }
+            while let Some(x) = fwd_q.pop_front() {
+                if let Some(succs) = bwd_succs.get(&x) {
+                    for &s in succs {
+                        sp_adj.entry(x).or_default().push(s);
+                        if fwd_seen.insert(s) {
+                            fwd_q.push_back(s);
+                        }
+                    }
+                }
+            }
+
+            let start = seed_order
+                .iter()
+                .copied()
+                .find(|s| sp_adj.contains_key(s))
+                .expect("at least one seed lies on a shortest path");
+            let mut path = vec![start];
+            let mut cur = start;
+            while cur != target {
+                let next = *sp_adj.get(&cur).and_then(|ns| ns.iter().min()).expect("shortest-path DAG reaches target");
+                path.push(next);
+                cur = next;
+            }
             let out: Vec<(EntityKey, f64)> = path.into_iter().enumerate().map(|(i, k)| (k, i as f64)).collect();
             return Ok(StreamOp::from_vec(out));
         }

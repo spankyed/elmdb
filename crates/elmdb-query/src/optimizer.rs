@@ -90,6 +90,12 @@ impl CompoundIndexMatch {
         self.eq_conjuncts.len() + usize::from(self.trailing_conjunct.is_some())
     }
 
+    /// True iff every conjunct index `0..total_conjuncts` is consumed by this compound match
+    /// (zero residual filters remaining — safe even if a schema defines duplicate index fields).
+    pub fn covers_all_conjuncts(&self, total_conjuncts: usize) -> bool {
+        (0..total_conjuncts).all(|ci| self.eq_conjuncts.contains(&ci) || self.trailing_conjunct == Some(ci))
+    }
+
     /// True when every column of the index is bound by an equality or trailing range/prefix predicate,
     /// guaranteeing matching rows cannot spill into `TAG_WITHOUT` or `TAG_UNORDERED`.
     pub fn binds_all_columns(&self) -> bool {
@@ -135,12 +141,14 @@ pub fn find_best_compound_value_index<R: KvRead>(
             continue;
         }
 
-        // 1. Match longest contiguous equality prefix `fields[0..m]`.
+        // 1. Match longest contiguous equality prefix `fields[0..m]` (never binding the same
+        //    conjunct index twice if a schema declares duplicate field names in an index).
         let mut eq_conjuncts: Vec<usize> = Vec::new();
         let mut eq_vals: Vec<&CanonicalValue> = Vec::new();
         for &col_fid in fields {
             let found = conjuncts.iter().enumerate().find_map(|(ci, expr)| {
-                if let FilterExpr::Eq(f, v) = expr
+                if !eq_conjuncts.contains(&ci)
+                    && let FilterExpr::Eq(f, v) = expr
                     && *f == col_fid
                     && !matches!(v, CanonicalValue::Null)
                     && matches!(value::encode_compound_values(&[v]), ValueKeyClass::Indexed(_))
@@ -167,6 +175,9 @@ pub fn find_best_compound_value_index<R: KvRead>(
         if m < fields.len() {
             let trail_fid = fields[m];
             for (ci, expr) in conjuncts.iter().enumerate() {
+                if eq_conjuncts.contains(&ci) {
+                    continue;
+                }
                 match expr {
                     FilterExpr::Range { field, low, high }
                         if *field == trail_fid && (low.is_some() || high.is_some()) =>
@@ -655,7 +666,7 @@ fn compute_strategy<R: KvRead>(
                             chosen_index = Some(m.index_id);
                             compound_bound_cols = m.bound_cols();
                             access_label = format!("ValueIndex({})", m.index_name);
-                            if m.order_aligned {
+                            if after.is_none() && m.order_aligned {
                                 use_index_order = Some(m.index_id);
                             }
                         }
