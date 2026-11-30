@@ -197,7 +197,7 @@ impl QuantVec {
                 }
                 Self::F16(out)
             }
-            Quantization::F32 => Self::F32(vec.to_vec()),
+            Quantization::F32 => Self::F32(vec.iter().map(|&v| if v.is_finite() { v } else { 0.0 }).collect()),
         }
     }
 
@@ -531,10 +531,14 @@ pub fn cosine_similarity_prepared_vs_f32_le(q: &PreparedQuery, raw_le: &[u8]) ->
     if !q.valid {
         return 0.0;
     }
-    let n = q.unit.len();
-    debug_assert_eq!(raw_le.len(), n * 4);
-    let (q_chunks, q_rem) = q.unit.as_chunks::<8>();
-    let (r_chunks, r_rem) = raw_le.as_chunks::<32>();
+    let n = q.unit.len().min(raw_le.len() / 4);
+    if n == 0 {
+        return 0.0;
+    }
+    let q_slice = &q.unit[..n];
+    let r_slice = &raw_le[..n * 4];
+    let (q_chunks, q_rem) = q_slice.as_chunks::<8>();
+    let (r_chunks, r_rem) = r_slice.as_chunks::<32>();
 
     let mut dot = [0.0f32; 8];
     let mut nb = [0.0f32; 8];
@@ -561,7 +565,7 @@ pub fn cosine_similarity_prepared_vs_f32_le(q: &PreparedQuery, raw_le: &[u8]) ->
 
     // Extreme scale fallback in exact f64.
     let mut max_b = 0.0f64;
-    for chunk in raw_le.as_chunks::<4>().0 {
+    for chunk in r_slice.as_chunks::<4>().0 {
         let y = f32::from_le_bytes(*chunk) as f64;
         max_b = max_b.max(y.abs());
     }
@@ -570,7 +574,7 @@ pub fn cosine_similarity_prepared_vs_f32_le(q: &PreparedQuery, raw_le: &[u8]) ->
     }
     let mut dot64 = 0.0f64;
     let mut nb64 = 0.0f64;
-    for (&qx, chunk) in q.unit.iter().zip(raw_le.as_chunks::<4>().0.iter()) {
+    for (&qx, chunk) in q_slice.iter().zip(r_slice.as_chunks::<4>().0.iter()) {
         let yf = (f32::from_le_bytes(*chunk) as f64) / max_b;
         dot64 += (qx as f64) * yf;
         nb64 += yf * yf;
@@ -645,8 +649,7 @@ pub fn cosine_distance_prepared_vs_quant_ref(q: &PreparedQuery, target: QuantVec
             let (q_chunks, _) = q.unit[..full_octets * 8].as_chunks::<8>();
             let (d_chunks, _) = data[..full_octets * 4].as_chunks::<4>();
             for (qc, dc) in q_chunks.iter().zip(d_chunks.iter()) {
-                for j in 0..4 {
-                    let byte = dc[j];
+                for (j, &byte) in dc.iter().enumerate() {
                     let lo = (byte & 0x0F) as u32;
                     let hi = (byte >> 4) as u32;
                     let i0 = j * 2;
@@ -775,10 +778,9 @@ pub fn cosine_distance_query_vs_quant(query: &[f32], q_norm: f64, target: &Quant
 #[inline]
 pub fn cosine_distance_quant_ref(a: QuantVecRef<'_>, b: QuantVecRef<'_>) -> f32 {
     match (a, b) {
-        (
-            QuantVecRef::Sq8 { min: ma, scale: sa, data: da },
-            QuantVecRef::Sq8 { min: mb, scale: sb, data: db },
-        ) => sq8_vs_sq8_distance(ma, sa, da, mb, sb, db),
+        (QuantVecRef::Sq8 { min: ma, scale: sa, data: da }, QuantVecRef::Sq8 { min: mb, scale: sb, data: db }) => {
+            sq8_vs_sq8_distance(ma, sa, da, mb, sb, db)
+        }
         (
             QuantVecRef::Sq4 { min: ma, scale: sa, dims: dims_a, data: da },
             QuantVecRef::Sq4 { min: mb, scale: sb, dims: dims_b, data: db },
@@ -795,10 +797,9 @@ pub fn cosine_distance_quant_ref(a: QuantVecRef<'_>, b: QuantVecRef<'_>) -> f32 
 #[inline]
 pub fn cosine_distance_owned_vs_ref(a: &QuantVec, b: QuantVecRef<'_>) -> f32 {
     match (a, b) {
-        (
-            QuantVec::Sq8 { min: ma, scale: sa, data: da },
-            QuantVecRef::Sq8 { min: mb, scale: sb, data: db },
-        ) => sq8_vs_sq8_distance(*ma, *sa, da, mb, sb, db),
+        (QuantVec::Sq8 { min: ma, scale: sa, data: da }, QuantVecRef::Sq8 { min: mb, scale: sb, data: db }) => {
+            sq8_vs_sq8_distance(*ma, *sa, da, mb, sb, db)
+        }
         (
             QuantVec::Sq4 { min: ma, scale: sa, dims: dims_a, data: da },
             QuantVecRef::Sq4 { min: mb, scale: sb, dims: dims_b, data: db },
@@ -815,10 +816,9 @@ pub fn cosine_distance_owned_vs_ref(a: &QuantVec, b: QuantVecRef<'_>) -> f32 {
 #[inline]
 pub fn cosine_distance_quant(a: &QuantVec, b: &QuantVec) -> f32 {
     match (a, b) {
-        (
-            QuantVec::Sq8 { min: ma, scale: sa, data: da },
-            QuantVec::Sq8 { min: mb, scale: sb, data: db },
-        ) => sq8_vs_sq8_distance(*ma, *sa, da, *mb, *sb, db),
+        (QuantVec::Sq8 { min: ma, scale: sa, data: da }, QuantVec::Sq8 { min: mb, scale: sb, data: db }) => {
+            sq8_vs_sq8_distance(*ma, *sa, da, *mb, *sb, db)
+        }
         (
             QuantVec::Sq4 { min: ma, scale: sa, dims: dims_a, data: da },
             QuantVec::Sq4 { min: mb, scale: sb, dims: dims_b, data: db },
@@ -1153,10 +1153,73 @@ mod tests {
                 let rb = QuantVecRef::decode(&bb, &mut pb, dims).unwrap();
                 let d_ref = cosine_distance_quant_ref(ra, rb);
                 let d_owned = cosine_distance_quant(&qa, &qb);
+                let d_owned_ref = cosine_distance_owned_vs_ref(&qa, rb);
                 let d_f32 = cosine_distance_f32(&qa.to_f32(), &qb.to_f32());
+                assert_eq!(qa.encoded_len(), ba.len(), "encoded_len mismatch for {mode:?}");
+                assert_eq!(ra.to_f32(), qa.to_f32(), "QuantVecRef::to_f32 mismatch for {mode:?}");
                 assert!((d_ref - d_owned).abs() < 1e-5, "dims={dims} mode={mode:?}");
+                assert!((d_ref - d_owned_ref).abs() < 1e-5, "dims={dims} mode={mode:?}");
                 assert!((d_ref - d_f32).abs() < 1e-4, "dims={dims} mode={mode:?}: ref={d_ref} f32={d_f32}");
             }
         }
+    }
+
+    #[test]
+    fn phase3_quant_edge_cases_extreme_scales_and_corrupt_sq4_decode() {
+        // 1. `cosine_similarity_prepared_vs_f32_le`: invalid query, zero target, extreme scales (`1e25`/`1e-25`),
+        //    and mismatched lengths (must align from index 0, never index remainder offset!).
+        let invalid_q = PreparedQuery::new(&[0.0, 0.0, 0.0, 0.0]);
+        assert!(!invalid_q.valid);
+        let one_le: Vec<u8> = [1.0f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(cosine_similarity_prepared_vs_f32_le(&invalid_q, &one_le), 0.0);
+
+        let pq = PreparedQuery::new(&[1.0, 0.0, 0.0, 0.0]);
+        let zero_le: Vec<u8> = [0.0f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(cosine_similarity_prepared_vs_f32_le(&pq, &zero_le), 0.0);
+        let huge_le: Vec<u8> = [1e25f32, 0.0, 0.0, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert!((cosine_similarity_prepared_vs_f32_le(&pq, &huge_le) - 1.0).abs() < 1e-5);
+        let tiny_le: Vec<u8> = [1e-25f32, 0.0, 0.0, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert!((cosine_similarity_prepared_vs_f32_le(&pq, &tiny_le) - 1.0).abs() < 1e-5);
+
+        // Mismatched length: 10-dim query vs 2-dim raw_le (`[1.0, 0.0]`): must compare q[0..2] vs b[0..2]!
+        let q10 = PreparedQuery::new(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let b2_le: Vec<u8> = [1.0f32, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert!((cosine_similarity_prepared_vs_f32_le(&q10, &b2_le) - 1.0).abs() < 1e-5);
+
+        // 2. SQ4 constant non-zero vector, zero vector, and non-finite sanitization (including F32).
+        let const_v = [1.0f32; 4];
+        let q4_const = QuantVec::from_f32(&const_v, Quantization::Sq4);
+        let mut buf_c = Vec::new();
+        q4_const.encode(&mut buf_c);
+        let mut pc = 0;
+        let rc = QuantVecRef::decode(&buf_c, &mut pc, 4).unwrap();
+        assert!((cosine_distance_prepared_vs_quant_ref(&PreparedQuery::new(&const_v), rc)).abs() < 1e-5);
+        assert_eq!(cosine_distance_prepared_vs_quant_ref(&invalid_q, rc), 1.0);
+
+        let q4_zero = QuantVec::from_f32(&[0.0; 4], Quantization::Sq4);
+        let mut buf_z = Vec::new();
+        q4_zero.encode(&mut buf_z);
+        let mut pz = 0;
+        let rz = QuantVecRef::decode(&buf_z, &mut pz, 4).unwrap();
+        assert_eq!(cosine_distance_prepared_vs_quant_ref(&PreparedQuery::new(&const_v), rz), 1.0);
+
+        let q4_nan = QuantVec::from_f32(&[f32::NAN, 1.0, 0.0, 0.0], Quantization::Sq4);
+        assert_eq!(q4_nan.to_f32(), vec![0.0; 4]);
+        let q32_nan = QuantVec::from_f32(&[f32::NAN, 1.0, f32::INFINITY, 2.0], Quantization::F32);
+        assert_eq!(q32_nan.to_f32(), vec![0.0, 1.0, 0.0, 2.0]);
+
+        // 3. `QuantVecRef::decode` SQ4 corruption checks: truncated, NaN min, negative scale, dims mismatch.
+        let mut pos = 0;
+        assert_eq!(QuantVecRef::decode(&buf_c[..5], &mut pos, 4).unwrap_err().code, ErrorCode::Corrupted);
+        let mut bad_min = buf_c.clone();
+        bad_min[1..5].copy_from_slice(&f32::NAN.to_le_bytes());
+        pos = 0;
+        assert_eq!(QuantVecRef::decode(&bad_min, &mut pos, 4).unwrap_err().code, ErrorCode::Corrupted);
+        let mut bad_scale = buf_c.clone();
+        bad_scale[5..9].copy_from_slice(&(-1.0f32).to_le_bytes());
+        pos = 0;
+        assert_eq!(QuantVecRef::decode(&bad_scale, &mut pos, 4).unwrap_err().code, ErrorCode::Corrupted);
+        pos = 0;
+        assert_eq!(QuantVecRef::decode(&buf_c, &mut pos, 5).unwrap_err().code, ErrorCode::Corrupted);
     }
 }

@@ -1045,7 +1045,7 @@ fn search_layer_beam_filtered<R: KvRead>(
     max_visits: usize,
     allowed: Option<&FxHashSet<EntityKey>>,
     best_chunk_per_entity: bool,
-    has_tombstones: bool,
+    enable_two_hop: bool,
 ) -> Result<Vec<(EntityKey, u32, f32)>> {
     let dims = q.dims();
     let ef = ef.max(1);
@@ -1145,7 +1145,8 @@ fn search_layer_beam_filtered<R: KvRead>(
     }
 
     let mut two_hop_expansions = 0usize;
-    let enable_two_hop = allowed.is_some() || has_tombstones;
+    let mut two_hop_probes = 0usize;
+    let max_two_hop_probes = max_visits.saturating_mul(2);
 
     while let Some(MinDistNode(curr)) = candidates.pop() {
         prune_stale_top(&mut results, &accepted, &best_by_entity);
@@ -1179,17 +1180,24 @@ fn search_layer_beam_filtered<R: KvRead>(
             }
 
             // ACORN-style bounded 2-hop Layer-0 expansion: when a 1-hop neighbor is filtered out or
-            // tombstoned, inspect its Layer-0 neighbors by 8-byte `EntityKey` header first and score
-            // only predicate-matching 2-hop nodes to preserve connectivity across filtered/churned regions!
-            if enable_two_hop && !live_match && two_hop_expansions < max_two_hop && visited.len() < max_visits {
+            // tombstoned under low effective selectivity, inspect its Layer-0 neighbors by 8-byte
+            // `EntityKey` header first and score only predicate-matching 2-hop nodes so filtered
+            // bridges never trap the beam in a local minimum!
+            if enable_two_hop
+                && !live_match
+                && two_hop_expansions < max_two_hop
+                && two_hop_probes < max_two_hop_probes
+                && visited.len() < max_visits
+            {
                 two_hop_expansions += 1;
                 for nid2 in n.layer0_neighbors() {
-                    if visited.len() >= max_visits {
+                    if visited.len() >= max_visits || two_hop_probes >= max_two_hop_probes {
                         break;
                     }
                     if visited.contains(&nid2) {
                         continue;
                     }
+                    two_hop_probes += 1;
                     let raw2 = txn
                         .get(db, &node_key(nid2))?
                         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("missing hnsw node {nid2}")))?;
@@ -1674,12 +1682,10 @@ pub fn search_near<R: KvRead>(
 
     // Fast path: tight predicate filter (`|allowed| <= 2048`) OR ultra-low selectivity where
     // 2-hop filtered HNSW visits would exceed scanning `allowed` directly!
-    if let Some(allowed) = candidates {
-        let total_live = meta.live_nodes.max(1) as f64;
-        let selectivity = (allowed.len() as f64) / total_live;
-        if allowed.len() <= EXACT_SCAN_THRESHOLD || (allowed.len() <= 4096 && selectivity < 0.05) {
-            return exact_scan_allowed(txn, dbs, db, def.id, &q, allowed, opts);
-        }
+    if let Some(allowed) = candidates
+        && should_exact_scan(allowed.len(), meta.live_nodes)
+    {
+        return exact_scan_allowed(txn, dbs, db, def.id, &q, allowed, opts);
     }
 
     let rerank_k = match meta.quantization {
@@ -1688,7 +1694,7 @@ pub fn search_near<R: KvRead>(
     };
     let total_nodes = meta.live_nodes.saturating_add(meta.dead_nodes).max(1) as f64;
     let live_ratio = ((meta.live_nodes.max(1) as f64) / total_nodes).clamp(0.01, 1.0);
-    let (ef_eff, max_visits) = match candidates {
+    let (ef_eff, max_visits, enable_two_hop) = match candidates {
         Some(allowed) => {
             let pred_s = ((allowed.len() as f64) / (meta.live_nodes.max(1) as f64)).clamp(0.001, 1.0);
             let s = (pred_s * live_ratio).clamp(0.001, 1.0);
@@ -1696,14 +1702,14 @@ pub fn search_near<R: KvRead>(
             let ef_clamped = ef_scaled.clamp(rerank_k, 512);
             let visits_scaled = ((ef_clamped as f64) / s.max(0.02)).ceil() as usize;
             let visits_clamped = visits_scaled.clamp(ef_clamped.saturating_mul(32).max(4096), 32_768);
-            (ef_clamped, visits_clamped)
+            (ef_clamped, visits_clamped, s < 0.35)
         }
         None => {
             let ef_scaled = ((rerank_k as f64) / live_ratio.sqrt().max(0.25)).ceil() as usize;
             let ef_clamped = ef_scaled.clamp(rerank_k, 512);
             let visits_scaled = ((ef_clamped as f64) / live_ratio.max(0.05)).ceil() as usize;
             let visits_clamped = visits_scaled.clamp(ef_clamped.saturating_mul(32).max(4096), 32_768);
-            (ef_clamped, visits_clamped)
+            (ef_clamped, visits_clamped, meta.dead_nodes > 0 && live_ratio < 0.85)
         }
     };
     let mut pool: FxHashMap<(EntityKey, u32), f32> = FxHashMap::default();
@@ -1727,7 +1733,7 @@ pub fn search_near<R: KvRead>(
             max_visits,
             candidates,
             best_chunk_per_entity,
-            meta.dead_nodes > 0,
+            enable_two_hop,
         )?;
         for (entity, chunk, dist) in beam {
             pool.entry((entity, chunk))
@@ -2130,5 +2136,74 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
             });
         }
         Ok(mismatches)
+    }
+}
+
+#[inline]
+fn should_exact_scan(allowed_len: usize, live_nodes: u64) -> bool {
+    let total_live = live_nodes.max(1) as f64;
+    let selectivity = (allowed_len as f64) / total_live;
+    allowed_len <= EXACT_SCAN_THRESHOLD || (allowed_len <= 4096 && selectivity < 0.05)
+}
+
+#[cfg(test)]
+mod phase3_hnsw_unit_tests {
+    use super::*;
+    use elmdb_sim::{SimKvConfig, SimKvStore, SimVfs};
+    use elmdb_storage::{BootId, DurabilityGate, DurabilityMode};
+    use std::path::Path;
+
+    #[test]
+    fn peek_node_entity_and_should_exact_scan_boundaries() {
+        assert_eq!(peek_node_entity(&[0u8; 20]).unwrap_err().code, ErrorCode::Corrupted);
+        let mut raw = vec![0u8; 21];
+        raw[0..8].copy_from_slice(&0x1234_5678u64.to_le_bytes());
+        assert_eq!(peek_node_entity(&raw).unwrap(), EntityKey(0x1234_5678));
+
+        assert!(should_exact_scan(EXACT_SCAN_THRESHOLD, 100_000));
+        assert!(should_exact_scan(4096, 100_000)); // 4.096% < 5%
+        assert!(!should_exact_scan(4096, 80_000)); // 5.12% >= 5%
+        assert!(!should_exact_scan(4097, 1_000_000)); // > 4096
+    }
+
+    #[test]
+    fn acorn_two_hop_bridges_through_filtered_neighbor_when_beam_is_full() {
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x33; 16]));
+        let (gate, _) = DurabilityGate::open(store, vfs, Path::new("/acorn_2hop"), DurabilityMode::Unsafe).unwrap();
+        let mut rw = gate.begin_write().unwrap();
+        let db = rw.open_subdb("vec_acorn", DbFlags::DEFAULT).unwrap();
+
+        // Graph: entry (id=0, entity=10, dist=0.4, allowed) -> bridge (id=1, entity=20, dist=1.0, NOT allowed)
+        //        -> target (id=2, entity=30, dist=0.0, allowed).
+        // With `ef = 1`, `entry` fills `ef` with `worst = 0.4`. `bridge` has `dist = 1.0 > 0.4` (`in_beam = false`),
+        // so plain 1-hop (`enable_two_hop = false`) prunes `bridge` and misses `target`, while ACORN 2-hop
+        // (`enable_two_hop = true`) peeks past `bridge` and discovers `target`!
+        let nodes = [
+            (0u32, EntityKey(10), [0.6f32, 0.8, 0.0, 0.0], vec![vec![1u32]]),
+            (1u32, EntityKey(20), [0.0f32, 1.0, 0.0, 0.0], vec![vec![0u32, 2u32]]),
+            (2u32, EntityKey(30), [1.0f32, 0.0, 0.0, 0.0], vec![vec![1u32]]),
+        ];
+        for (nid, ek, v, nbrs) in nodes {
+            let n = PackedHnswNode {
+                entity: ek,
+                chunk: 0,
+                vec_gen: 1,
+                level: 0,
+                vec: QuantVec::from_f32(&v, Quantization::Sq4),
+                neighbors: nbrs,
+            };
+            rw.put(db, &node_key(nid), &n.encode()).unwrap();
+            rw.put(db, &live_map_key(ek, 0), &LiveMapping { vec_gen: 1, node_id: Some(nid) }.encode()).unwrap();
+        }
+        rw.commit().unwrap();
+
+        let ro = gate.begin_read().unwrap();
+        let q = PreparedQuery::new(&[1.0, 0.0, 0.0, 0.0]);
+        let allowed: FxHashSet<EntityKey> = [EntityKey(10), EntityKey(30)].into_iter().collect();
+        let res_1hop = search_layer_beam_filtered(&ro, db, &q, 0, 1, 4096, Some(&allowed), true, false).unwrap();
+        assert_eq!(res_1hop[0].0, EntityKey(10), "1-hop alone must be trapped behind high-dist filtered bridge");
+        let res_2hop = search_layer_beam_filtered(&ro, db, &q, 0, 1, 4096, Some(&allowed), true, true).unwrap();
+        assert_eq!(res_2hop[0].0, EntityKey(30), "ACORN 2-hop must bridge past filtered node to exact target");
     }
 }

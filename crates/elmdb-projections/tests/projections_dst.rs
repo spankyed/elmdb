@@ -1253,13 +1253,11 @@ fn phase3_bp128_and_pos_skip_phrase_bmw_exact_equivalence() {
     let db = engine.gate().open_subdb_ro(&txn, &fts_idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
 
     let phrase = text::analyze_phrase(&["rust".into(), "lmdb".into()], None);
-    for (q, req_all, top_k) in [
-        ("rust lmdb", true, 5usize),
-        ("rust lmdb", true, 25),
-        ("storage systems", false, 10),
-        ("rust", true, 15),
-    ] {
-        let (bmw_hits, _) = text::search_bmw_full(&txn, db, q, None, top_k, req_all, false, Some(&phrase), None).unwrap();
+    for (q, req_all, top_k) in
+        [("rust lmdb", true, 5usize), ("rust lmdb", true, 25), ("storage systems", false, 10), ("rust", true, 15)]
+    {
+        let (bmw_hits, _) =
+            text::search_bmw_full(&txn, db, q, None, top_k, req_all, false, Some(&phrase), None).unwrap();
         let all_ref = text::search_exhaustive_reference(&txn, db, q, None, 1000, req_all, None).unwrap();
         let mut expected: Vec<text::TextHit> = Vec::new();
         for h in all_ref {
@@ -1281,4 +1279,39 @@ fn phase3_bp128_and_pos_skip_phrase_bmw_exact_equivalence() {
     let k0 = elmdb_engine::lookup_ext_id_in_txn(&txn, &engine.dbs(), "d0").unwrap().unwrap();
     assert!(!text::matches_phrase(&txn, db, k0, &["rust".into(), "lmdb".into()]).unwrap());
     assert!(text::matches_phrase(&txn, db, k0, &["lmdb".into(), "rust".into()]).unwrap());
+    drop(txn);
+
+    // Multi-bucket `BucketEmpty` skip & repeated phrase term (`"echo echo"`):
+    // Insert docs across buckets 3..6 where ONLY bucket 5 has `"beacon"`, and one doc has `"echo echo"`.
+    let mut extra_ops = Vec::new();
+    for j in 0..400usize {
+        let title = if j == 300 { "rust beacon echo echo".to_string() } else { format!("rust echo doc {j}") };
+        extra_ops.push(WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some(format!("ex{j}")),
+            fields: make_fields(&[
+                ("title", CanonicalValue::String(title)),
+                ("body", CanonicalValue::String("body".into())),
+            ]),
+        });
+    }
+    engine.execute_batch(&extra_ops).unwrap();
+    let (txn2, schema2) = engine.begin_read_pinned().unwrap();
+    let fts2 = schema2.indexes.iter().find(|i| matches!(i.kind, IndexKind::Text { .. })).unwrap();
+    let db2 = engine.gate().open_subdb_ro(&txn2, &fts2.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+    let k_ex300 = elmdb_engine::lookup_ext_id_in_txn(&txn2, &engine.dbs(), "ex300").unwrap().unwrap();
+
+    // Phrase `"rust beacon"` must skip buckets lacking `"beacon"` (`BucketEmpty`) and find `k_ex300`!
+    let ph_beacon = text::analyze_phrase(&["rust".into(), "beacon".into()], None);
+    let (hits_beacon, _) =
+        text::search_bmw_full(&txn2, db2, "rust", None, 10, true, false, Some(&ph_beacon), None).unwrap();
+    assert_eq!(hits_beacon.len(), 1);
+    assert_eq!(hits_beacon[0].key, k_ex300);
+
+    // Repeated phrase term `"echo echo"` exercises PhraseVerifier duplicate-term deduplication cache!
+    let ph_echo = text::analyze_phrase(&["echo".into(), "echo".into()], None);
+    let (hits_echo, _) =
+        text::search_bmw_full(&txn2, db2, "echo", None, 10, true, false, Some(&ph_echo), None).unwrap();
+    assert_eq!(hits_echo.len(), 1);
+    assert_eq!(hits_echo[0].key, k_ex300);
 }

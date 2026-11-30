@@ -212,14 +212,26 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
   const query = createQueryRoot(db, pump, observer, isInWriteTxn);
 
   const autoCfg = options.autoMaintain;
-  const activeDelayMs = Math.max(0, Math.floor(autoCfg?.activeDelayMs ?? 16));
-  const idleIntervalMs = Math.max(0, Math.floor(autoCfg?.idleIntervalMs ?? 0));
-  const maintMaxEntities = Math.max(1, Math.floor(autoCfg?.maxEntities ?? 64));
+  const activeDelayMs =
+    autoCfg?.activeDelayMs !== undefined && Number.isFinite(autoCfg.activeDelayMs)
+      ? Math.max(0, Math.floor(autoCfg.activeDelayMs))
+      : 16;
+  const idleIntervalMs =
+    autoCfg?.idleIntervalMs !== undefined && Number.isFinite(autoCfg.idleIntervalMs)
+      ? Math.max(0, Math.floor(autoCfg.idleIntervalMs))
+      : 0;
+  const maintMaxEntities =
+    autoCfg?.maxEntities !== undefined && Number.isFinite(autoCfg.maxEntities)
+      ? Math.max(1, Math.floor(autoCfg.maxEntities))
+      : 64;
   let maintClosed = false;
+  let maintRunning = false;
+  let maintWorkQueued = false;
+  let maintTimerKind: 'active' | 'idle' | null = null;
   let cancelMaintTimer: (() => void) | null = null;
 
-  const stopMaintainer = (): void => {
-    maintClosed = true;
+  const cancelPendingMaintTimer = (): void => {
+    maintTimerKind = null;
     if (cancelMaintTimer !== null) {
       const cancel = cancelMaintTimer;
       cancelMaintTimer = null;
@@ -227,20 +239,50 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     }
   };
 
-  const scheduleMaintSlice = (delayMs: number): void => {
-    if (autoCfg === undefined || maintClosed || db.readOnly || cancelMaintTimer !== null) {
+  const stopMaintainer = (): void => {
+    maintClosed = true;
+    maintWorkQueued = false;
+    cancelPendingMaintTimer();
+  };
+
+  const scheduleMaintSlice = (kind: 'active' | 'idle'): void => {
+    if (autoCfg === undefined || maintClosed || db.readOnly) {
       return;
     }
-    cancelMaintTimer = scheduleClockTimer(clock, delayMs, () => {
+    if (maintRunning) {
+      if (kind === 'active') {
+        maintWorkQueued = true;
+      }
+      return;
+    }
+    // An active mutation always preempts a longer pending idle timer so drain is never starved!
+    if (maintTimerKind === 'active') {
+      return;
+    }
+    if (maintTimerKind === 'idle') {
+      if (kind === 'idle') {
+        return;
+      }
+      cancelPendingMaintTimer();
+    }
+    const delayMs = kind === 'active' ? activeDelayMs : idleIntervalMs;
+    maintTimerKind = kind;
+    let firedSync = false;
+    const cancel = scheduleClockTimer(clock, delayMs, () => {
+      firedSync = true;
       cancelMaintTimer = null;
+      maintTimerKind = null;
       if (maintClosed || db.readOnly) {
         return;
       }
       if (isInWriteTxn()) {
-        scheduleMaintSlice(activeDelayMs);
+        scheduleMaintSlice('active');
         return;
       }
+      maintRunning = true;
+      maintWorkQueued = false;
       let more = false;
+      let transientError = false;
       try {
         more = db.driveBackgroundWork(maintMaxEntities);
       } catch (error) {
@@ -249,29 +291,45 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
           stopMaintainer();
           return;
         }
-        autoCfg.onError?.(earsErr);
-        return;
+        transientError = true;
+        try {
+          autoCfg.onError?.(earsErr);
+        } catch {
+          // Never allow user error handler exceptions to escape the timer callback or kill idle polling.
+        }
       } finally {
+        maintRunning = false;
         if (!maintClosed) {
           pump.notifyMutation();
         }
       }
-      if (more) {
-        scheduleMaintSlice(activeDelayMs);
+      if (maintClosed || db.readOnly) {
+        return;
+      }
+      if (transientError) {
+        if (idleIntervalMs > 0) {
+          scheduleMaintSlice('idle');
+        }
+      } else if (more || maintWorkQueued) {
+        maintWorkQueued = false;
+        scheduleMaintSlice('active');
       } else if (idleIntervalMs > 0) {
-        scheduleMaintSlice(idleIntervalMs);
+        scheduleMaintSlice('idle');
       }
     });
+    if (!firedSync && !maintClosed && maintTimerKind === kind) {
+      cancelMaintTimer = cancel;
+    }
   };
 
   const notifyMaintenanceWork = (): void => {
     if (autoCfg !== undefined && !maintClosed && !db.readOnly) {
-      scheduleMaintSlice(activeDelayMs);
+      scheduleMaintSlice('active');
     }
   };
 
   if (autoCfg !== undefined && !db.readOnly && idleIntervalMs > 0) {
-    scheduleMaintSlice(idleIntervalMs);
+    scheduleMaintSlice('idle');
   }
 
   const runBatchPayload = (payload: Uint8Array, ops = 1): BatchResult => {
@@ -390,6 +448,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         throw toEarsError(error);
       } finally {
         pump.notifyMutation();
+        notifyMaintenanceWork();
       }
     },
     driveBackgroundWork(maxEntities?: number): boolean {

@@ -19,7 +19,9 @@ use elmdb_engine::{
 };
 use elmdb_invalidation::{LiveQueryHub, NextDue, TickResult, WatchId, WatchPolicy, hash_result_128};
 use elmdb_lmdb::{LmdbConfig, LmdbStore};
-use elmdb_projections::{BuildPolicy, ProjectionRegistry, rank};
+use elmdb_projections::{
+    BuildPolicy, BuildState, IndexStatus as ProjIndexStatus, ProjectionRegistry, rank, state::read_build_state,
+};
 use elmdb_query::{EdgeDir, ExecBudgets, LogicalPlan, QueryEngine, QueryOutput};
 use elmdb_storage::locks::sync::{AtomicU64, Mutex, Ordering};
 use elmdb_storage::{DbFlags, DurabilityMode, KvCursor, KvRead, OsVfs, SystemClock};
@@ -1225,17 +1227,18 @@ impl Database {
         for def in &schema.indexes {
             match &def.kind {
                 IndexKind::Vector { .. } => {
-                    // Churn-aware adaptive drain batch: scale up smoothly under pending backpressure
-                    // while staying strictly bounded so interactive commits are never starved.
+                    // Churn-aware adaptive drain batch: read health from a pinned RO snapshot so
+                    // concurrent slot swaps (`compact_now` + `set_schema`) never read a recycled slot.
                     let adaptive_batch = {
-                        let (ro, _) = eng.begin_read_pinned()?;
-                        if let Some(db) = eng.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
-                            let h = vector_health_in_txn(&ro, db, def)?;
-                            if h.pending_count > PENDING_BACKPRESSURE_THRESHOLD {
-                                max_entities.clamp(DEFAULT_DRAIN_BATCH, 256)
-                            } else {
-                                DEFAULT_DRAIN_BATCH
-                            }
+                        let (ro, ro_schema) = eng.begin_read_pinned()?;
+                        let Some(ro_def) = ro_schema.index_by_id(def.id) else {
+                            continue;
+                        };
+                        if let Some(db) =
+                            eng.gate().open_subdb_ro(&ro, &ro_def.subdb_slot().name(), DbFlags::DEFAULT)?
+                        {
+                            let h = vector_health_in_txn(&ro, db, ro_def)?;
+                            adaptive_vec_drain_batch(h.pending_count, max_entities)
                         } else {
                             DEFAULT_DRAIN_BATCH
                         }
@@ -1343,33 +1346,35 @@ impl Database {
     pub fn index_status(&self) -> Result<Vec<IndexStatus>> {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("indexStatus")?;
-        let raw = self.registry.index_status(&eng)?;
+        // Read `BuildState` and live vector/rank health inside ONE pinned RO MVCC snapshot so
+        // concurrent `set_schema` / `drive_background_work` commits can never produce a torn status!
         let (ro, schema) = eng.begin_read_pinned()?;
-        let mut out = Vec::with_capacity(raw.len());
-        for st in &raw {
-            let mut item = IndexStatus::from_proj(&schema, st);
-            if let Some(def) = schema.index_by_id(st.index_id) {
-                match &def.kind {
-                    IndexKind::Vector { .. } => {
-                        if let Some(db) = eng.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
-                            let h = vector_health_in_txn(&ro, db, def)?;
-                            item.pending_count = Some(h.pending_count);
-                            item.tombstone_ratio = Some(h.tombstone_ratio);
-                        } else {
-                            item.pending_count = Some(0);
-                            item.tombstone_ratio = Some(0.0);
-                        }
+        let dbs = eng.dbs();
+        let mut out = Vec::with_capacity(schema.indexes.len());
+        for def in &schema.indexes {
+            let state = read_build_state(&ro, &dbs, def.id)?.unwrap_or(BuildState::Ready);
+            let st = ProjIndexStatus { index_id: def.id, name: def.name.clone(), slot: def.slot, state };
+            let mut item = IndexStatus::from_proj(&schema, &st);
+            match &def.kind {
+                IndexKind::Vector { .. } => {
+                    if let Some(db) = eng.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                        let h = vector_health_in_txn(&ro, db, def)?;
+                        item.pending_count = Some(h.pending_count);
+                        item.tombstone_ratio = Some(h.tombstone_ratio);
+                    } else {
+                        item.pending_count = Some(0);
+                        item.tombstone_ratio = Some(0.0);
                     }
-                    IndexKind::Rank { .. } => {
-                        if let Some(db) = eng.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
-                            let h = rank::rank_health_in_txn(&ro, db)?;
-                            item.rank_residual_l1 = Some(h.residual_l1);
-                        } else {
-                            item.rank_residual_l1 = Some(0.0);
-                        }
-                    }
-                    _ => {}
                 }
+                IndexKind::Rank { .. } => {
+                    if let Some(db) = eng.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                        let h = rank::rank_health_in_txn(&ro, db)?;
+                        item.rank_residual_l1 = Some(h.residual_l1);
+                    } else {
+                        item.rank_residual_l1 = Some(0.0);
+                    }
+                }
+                _ => {}
             }
             out.push(item);
         }
@@ -1938,6 +1943,16 @@ fn lookup_key_ext_id_in_txn<R: KvRead>(
     };
     let (hdr, _) = decode_row_header(raw)?;
     Ok(Some(hdr.ext_id))
+}
+
+/// Computes bounded adaptive HNSW drain batch size under pending backpressure.
+#[inline]
+fn adaptive_vec_drain_batch(pending_count: u64, max_entities: usize) -> usize {
+    if pending_count > PENDING_BACKPRESSURE_THRESHOLD {
+        max_entities.clamp(DEFAULT_DRAIN_BATCH, 256)
+    } else {
+        DEFAULT_DRAIN_BATCH
+    }
 }
 
 #[cfg(test)]
@@ -2731,5 +2746,14 @@ mod tests {
         db.backup_into(&bak_target, BackupInto::Backups).unwrap();
         assert!(!active_tmp.exists(), "previously active -tmp- dir must be cleaned up after lock release");
         db.close().unwrap();
+    }
+
+    #[test]
+    fn adaptive_vec_drain_batch_scales_only_above_backpressure_threshold() {
+        assert_eq!(adaptive_vec_drain_batch(0, 512), DEFAULT_DRAIN_BATCH);
+        assert_eq!(adaptive_vec_drain_batch(PENDING_BACKPRESSURE_THRESHOLD, 512), DEFAULT_DRAIN_BATCH);
+        assert_eq!(adaptive_vec_drain_batch(PENDING_BACKPRESSURE_THRESHOLD + 1, 512), 256);
+        assert_eq!(adaptive_vec_drain_batch(PENDING_BACKPRESSURE_THRESHOLD + 1, 100), 100);
+        assert_eq!(adaptive_vec_drain_batch(PENDING_BACKPRESSURE_THRESHOLD + 1, 10), DEFAULT_DRAIN_BATCH);
     }
 }

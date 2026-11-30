@@ -295,8 +295,8 @@ fn pack_bits(values: &[u64], width: u8, out: &mut Vec<u8>) {
     }
 }
 
-fn unpack_bits(src: &[u8], count: usize, width: u8, out: &mut Vec<u64>) -> Result<()> {
-    out.clear();
+fn unpack_bits_slice(src: &[u8], out: &mut [u64], width: u8) -> Result<()> {
+    let count = out.len();
     if count == 0 {
         if !src.is_empty() {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "unexpected bytes in empty bitpacked stream"));
@@ -307,27 +307,48 @@ fn unpack_bits(src: &[u8], count: usize, width: u8, out: &mut Vec<u64>) -> Resul
         if !src.is_empty() {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "unexpected bytes in zero-width bitpacked stream"));
         }
-        out.resize(count, 0);
+        out.fill(0);
         return Ok(());
     }
     let expected = packed_byte_len(count, width);
     if src.len() != expected {
         return Err(ElmdbError::new(ErrorCode::Corrupted, "bitpacked stream length mismatch"));
     }
-    out.reserve(count);
-    let mask: u128 = if width == 64 { u64::MAX as u128 } else { (1u128 << width) - 1 };
+    let w = width as u32;
+    if width <= 32 {
+        // Fast 64-bit accumulator path (covers all `bw_delta <= 7`, `bw_tf <= 32`, and typical `bw_len <= 32`).
+        let mask: u64 = (1u64 << w) - 1;
+        let mut acc: u64 = 0;
+        let mut bits: u32 = 0;
+        let mut byte_idx = 0usize;
+        for slot in out.iter_mut() {
+            while bits < w {
+                acc |= (src[byte_idx] as u64) << bits;
+                byte_idx += 1;
+                bits += 8;
+            }
+            *slot = acc & mask;
+            acc >>= w;
+            bits -= w;
+        }
+        if byte_idx != src.len() || acc != 0 {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "non-zero trailing padding bits in BP128 frame"));
+        }
+        return Ok(());
+    }
+    let mask: u128 = (1u128 << w) - 1;
     let mut acc: u128 = 0;
     let mut bits: u32 = 0;
     let mut byte_idx = 0usize;
-    for _ in 0..count {
-        while bits < width as u32 {
+    for slot in out.iter_mut() {
+        while bits < w {
             acc |= (src[byte_idx] as u128) << bits;
             byte_idx += 1;
             bits += 8;
         }
-        out.push((acc & mask) as u64);
-        acc >>= width as u32;
-        bits -= width as u32;
+        *slot = (acc & mask) as u64;
+        acc >>= w;
+        bits -= w;
     }
     if byte_idx != src.len() || acc != 0 {
         return Err(ElmdbError::new(ErrorCode::Corrupted, "non-zero trailing padding bits in BP128 frame"));
@@ -412,6 +433,13 @@ impl PostingBlock {
     }
 
     fn decode(raw: &[u8]) -> Result<Self> {
+        let mut postings = Vec::new();
+        let (max_weighted_tf, min_weighted_doc_len) = Self::decode_into(raw, &mut postings)?;
+        Ok(Self { max_weighted_tf, min_weighted_doc_len, postings })
+    }
+
+    /// Zero-allocation BP128 block decode directly into a caller-reused `postings` buffer.
+    fn decode_into(raw: &[u8], postings: &mut Vec<Posting>) -> Result<(u32, u64)> {
         let (max_weighted_tf, min_weighted_doc_len, max_doc_offset, count_u8) = Self::decode_header(raw)?;
         let count = count_u8 as usize;
         let max_per_block = 1usize << BLOCK_SHIFT;
@@ -435,16 +463,17 @@ impl PostingBlock {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "BP128 posting block byte length mismatch"));
         }
         let mut pos = BP128_HEADER_BYTES;
-        let mut deltas = Vec::with_capacity(count - 1);
-        unpack_bits(&raw[pos..pos + d_bytes], count - 1, bw_delta, &mut deltas)?;
+        let mut deltas = [0u64; 128];
+        unpack_bits_slice(&raw[pos..pos + d_bytes], &mut deltas[..count - 1], bw_delta)?;
         pos += d_bytes;
-        let mut tfs = Vec::with_capacity(count);
-        unpack_bits(&raw[pos..pos + tf_bytes], count, bw_tf, &mut tfs)?;
+        let mut tfs = [0u64; 128];
+        unpack_bits_slice(&raw[pos..pos + tf_bytes], &mut tfs[..count], bw_tf)?;
         pos += tf_bytes;
-        let mut lens = Vec::with_capacity(count);
-        unpack_bits(&raw[pos..pos + len_bytes], count, bw_len, &mut lens)?;
+        let mut lens = [0u64; 128];
+        unpack_bits_slice(&raw[pos..pos + len_bytes], &mut lens[..count], bw_len)?;
 
-        let mut postings = Vec::with_capacity(count);
+        postings.clear();
+        postings.reserve(count);
         let mut cur_off = first_offset;
         postings.push(Posting { offset: cur_off, weighted_tf: tfs[0] as u32, weighted_doc_len: lens[0] });
         for i in 1..count {
@@ -463,7 +492,7 @@ impl PostingBlock {
         if cur_off != max_doc_offset {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "BP128 max_doc_offset mismatch"));
         }
-        Ok(Self { max_weighted_tf, min_weighted_doc_len, postings })
+        Ok((max_weighted_tf, min_weighted_doc_len))
     }
 }
 
@@ -551,6 +580,9 @@ impl PosBlock {
             }
             prev_off = Some(off);
             let start = u32::from_le_bytes(raw[d + 1..d + 5].try_into().expect("4")) as usize;
+            if i == 0 && start != 0 {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "pos block entry 0 must start at offset 0"));
+            }
             let end = if i + 1 < count {
                 let nd = 1 + (i + 1) * 5;
                 u32::from_le_bytes(raw[nd + 1..nd + 5].try_into().expect("4")) as usize
@@ -592,6 +624,9 @@ impl PosBlock {
                     let payload = &raw[dir_end..];
                     let d = 1 + mid * 5;
                     let start = u32::from_le_bytes(raw[d + 1..d + 5].try_into().expect("4")) as usize;
+                    if mid == 0 && start != 0 {
+                        return Err(ElmdbError::new(ErrorCode::Corrupted, "pos block entry 0 must start at offset 0"));
+                    }
                     let end = if mid + 1 < count {
                         let nd = 1 + (mid + 1) * 5;
                         u32::from_le_bytes(raw[nd + 1..nd + 5].try_into().expect("4")) as usize
@@ -1246,6 +1281,8 @@ enum PhraseCheck {
     BucketEmpty,
 }
 
+type CachedPosBucket<'a> = Option<(u64, Option<&'a [u8]>)>;
+
 /// Zero-zstd positional phrase verifier backed by per-term per-bucket `TAG_POS` skip blocks
 /// with a single-slot borrowed-slice cache per unique phrase term.
 struct PhraseVerifier<'a> {
@@ -1253,7 +1290,7 @@ struct PhraseVerifier<'a> {
     /// `(unique_term_idx, relative_position)` in phrase order.
     slots: Vec<(usize, u32)>,
     /// Per-unique-term `(cached_bucket, borrowed TAG_POS slice)` cache.
-    cache: Vec<Option<(u64, Option<&'a [u8]>)>>,
+    cache: Vec<CachedPosBucket<'a>>,
 }
 
 impl<'a> PhraseVerifier<'a> {
@@ -1347,7 +1384,10 @@ impl<'a> PhraseVerifier<'a> {
                 };
                 let mut matched = true;
                 for &(rel_pos, ps) in &field_pos_lists[1..] {
-                    let target = anchor.saturating_add(rel_pos);
+                    let Some(target) = anchor.checked_add(rel_pos) else {
+                        matched = false;
+                        break;
+                    };
                     if ps.binary_search(&target).is_err() {
                         matched = false;
                         break;
@@ -1418,7 +1458,8 @@ pub const MAX_PREFIX_EXPANSIONS: usize = 64;
 
 /// Block-Max WAND cursor over a single term's BP128 posting blocks.
 struct BmwTermCursor {
-    term: String,
+    /// Reusable LMDB lookup key buffer `[TAG_BLOCK, term..., 0x00, bucket(8B BE)]` (zero alloc per block!).
+    key_buf: Vec<u8>,
     idf: f64,
     term_ub: f64,
     /// `(bucket, max_weighted_tf, min_weighted_doc_len, max_doc_offset)` — raw BP128 frames are fetched lazily!
@@ -1471,14 +1512,17 @@ impl BmwTermCursor {
         if blocks.is_empty() {
             return Ok(None);
         }
+        let mut key_buf = Vec::with_capacity(prefix.len() + 8);
+        key_buf.extend_from_slice(&prefix);
+        key_buf.extend_from_slice(&0u64.to_be_bytes());
         let mut c = Self {
-            term: term.to_owned(),
+            key_buf,
             idf,
             term_ub,
             blocks,
             block_idx: 0,
             decoded_block_idx: None,
-            decoded: Vec::new(),
+            decoded: Vec::with_capacity(128),
             post_idx: 0,
             cur_doc: None,
             cur_posting: None,
@@ -1565,24 +1609,27 @@ impl BmwTermCursor {
                 continue;
             }
             if self.decoded_block_idx != Some(self.block_idx) {
+                let klen = self.key_buf.len();
+                self.key_buf[klen - 8..].copy_from_slice(&bucket.to_be_bytes());
                 let raw = txn
-                    .get(db, &block_key(&self.term, bucket))?
+                    .get(db, &self.key_buf)?
                     .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing posting block during BMW scan"))?;
-                let blk = PostingBlock::decode(raw)?;
-                self.decoded = blk.postings;
+                PostingBlock::decode_into(raw, &mut self.decoded)?;
                 self.decoded_block_idx = Some(self.block_idx);
                 self.post_idx = 0;
             }
             let base = bucket << BLOCK_SHIFT;
-            while self.post_idx < self.decoded.len() {
+            if bucket == target_bucket {
+                let target_off = (target.0 & ((1u64 << BLOCK_SHIFT) - 1)) as u8;
+                let idx = self.decoded[self.post_idx..].partition_point(|p| p.offset < target_off) + self.post_idx;
+                self.post_idx = idx;
+            }
+            if self.post_idx < self.decoded.len() {
                 let p = self.decoded[self.post_idx];
                 let ek = EntityKey(base | (p.offset as u64));
-                if ek >= target {
-                    self.cur_doc = Some(ek);
-                    self.cur_posting = Some(p);
-                    return Ok(());
-                }
-                self.post_idx += 1;
+                self.cur_doc = Some(ek);
+                self.cur_posting = Some(p);
+                return Ok(());
             }
             self.block_idx += 1;
             self.decoded_block_idx = None;
@@ -2391,9 +2438,56 @@ mod tests {
         assert_eq!(PosBlock::find_doc_positions(&praw, 47).unwrap(), Some(vec![(0, vec![2, 9])]));
         assert_eq!(PosBlock::find_doc_positions(&praw, 48).unwrap(), None);
         assert_eq!(PosBlock::find_doc_positions(&praw, 127).unwrap(), Some(vec![(2, vec![100, 101])]));
-        // Empty or truncated PosBlock must fail closed.
+        // Empty, truncated, non-zero-start, or non-monotonic PosBlock must fail closed.
         assert_eq!(PosBlock::decode(&[]).unwrap_err().code, ErrorCode::Corrupted);
         assert_eq!(PosBlock::find_doc_positions(&praw[..3], 3).unwrap_err().code, ErrorCode::Corrupted);
+        let mut bad_start = praw.clone();
+        bad_start[2..6].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(PosBlock::decode(&bad_start).unwrap_err().code, ErrorCode::Corrupted);
+        let mut bad_mono = praw.clone();
+        bad_mono[6] = 3; // duplicate offset == entry 0's offset 3
+        assert_eq!(PosBlock::decode(&bad_mono).unwrap_err().code, ErrorCode::Corrupted);
+        let mut bad_span = praw.clone();
+        bad_span[7..11].copy_from_slice(&999u32.to_le_bytes());
+        assert_eq!(PosBlock::decode(&bad_span).unwrap_err().code, ErrorCode::Corrupted);
+
+        // 6. `unpack_bits_slice` edge widths (`0, 7, 32, 33, 64`) & corruption checks + BP128 header bounds.
+        let mut out = [0u64; 4];
+        unpack_bits_slice(&[], &mut out[..0], 7).unwrap();
+        assert_eq!(unpack_bits_slice(&[1], &mut out[..0], 7).unwrap_err().code, ErrorCode::Corrupted);
+        unpack_bits_slice(&[], &mut out[..2], 0).unwrap();
+        assert_eq!(&out[..2], &[0, 0]);
+        assert_eq!(unpack_bits_slice(&[0], &mut out[..2], 0).unwrap_err().code, ErrorCode::Corrupted);
+        assert_eq!(unpack_bits_slice(&[0], &mut out[..2], 8).unwrap_err().code, ErrorCode::Corrupted);
+
+        for (w, vals) in [
+            (7u8, [0u64, 1, 63, 127]),
+            (32u8, [0u64, 1, 0x1234_5678, u32::MAX as u64]),
+            (33u8, [0u64, 1, 1u64 << 32, (1u64 << 33) - 1]),
+            (64u8, [0u64, 1, 0x0123_4567_89AB_CDEF, u64::MAX]),
+        ] {
+            let mut packed = Vec::new();
+            pack_bits(&vals, w, &mut packed);
+            let mut dec = [0u64; 4];
+            unpack_bits_slice(&packed, &mut dec, w).unwrap();
+            assert_eq!(dec, vals, "width={w}");
+        }
+        // Invalid BP128 headers: count=0, bw_delta>7, bw_tf>32, bw_len>64, max_doc_offset mismatch.
+        let mut h_bad = padded.encode();
+        h_bad[13] = 0;
+        assert_eq!(PostingBlock::decode(&h_bad).unwrap_err().code, ErrorCode::Corrupted);
+        let mut h_bwd = padded.encode();
+        h_bwd[15] = 8;
+        assert_eq!(PostingBlock::decode(&h_bwd).unwrap_err().code, ErrorCode::Corrupted);
+        let mut h_bwt = padded.encode();
+        h_bwt[16] = 33;
+        assert_eq!(PostingBlock::decode(&h_bwt).unwrap_err().code, ErrorCode::Corrupted);
+        let mut h_bwl = padded.encode();
+        h_bwl[17] = 65;
+        assert_eq!(PostingBlock::decode(&h_bwl).unwrap_err().code, ErrorCode::Corrupted);
+        let mut h_max = padded.encode();
+        h_max[12] = 6; // actual last offset is 5
+        assert_eq!(PostingBlock::decode(&h_max).unwrap_err().code, ErrorCode::Corrupted);
     }
 
     #[test]

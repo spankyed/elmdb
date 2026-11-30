@@ -815,7 +815,7 @@ fn phase3_sq4_vs_sq8_size_and_acorn_filtered_recall_pre_and_post_50pct_churn() {
             store,
             OsVfs::new(),
             SystemClock::new(),
-            dir.path().to_path_buf(),
+            dir.path(),
             DurabilityMode::Unsafe,
             Arc::clone(&reg) as Arc<dyn elmdb_engine::ProjectionSink<_, _>>,
         )
@@ -885,13 +885,9 @@ fn phase3_sq4_vs_sq8_size_and_acorn_filtered_recall_pre_and_post_50pct_churn() {
         let r_unfiltered = measure_recall(None, &all_live);
         assert!(r_unfiltered >= 0.92, "{quant} unfiltered recall@10 {r_unfiltered:.3} < 0.92");
 
-        for (label, stride, keep_mod) in [
-            ("0.5%", 200usize, 1usize),
-            ("5%", 20, 1),
-            ("10%", 10, 1),
-            ("50%", 2, 1),
-            ("90%_acorn", 10, 9),
-        ] {
+        for (label, stride, keep_mod) in
+            [("0.5%", 200usize, 1usize), ("5%", 20, 1), ("10%", 10, 1), ("50%", 2, 1), ("90%_acorn", 10, 9)]
+        {
             let allowed: FxHashSet<EntityKey> =
                 keys.iter().enumerate().filter(|&(i, _)| (i % stride) < keep_mod).map(|(_, &ek)| ek).collect();
             let r = measure_recall(Some(&allowed), &all_live);
@@ -908,11 +904,7 @@ fn phase3_sq4_vs_sq8_size_and_acorn_filtered_recall_pre_and_post_50pct_churn() {
 
         let (ro_h, schema_h) = engine.begin_read_pinned().unwrap();
         let def_h = schema_h.index_by_id(idx_id).unwrap();
-        let db_h = engine
-            .gate()
-            .open_subdb_ro(&ro_h, &def_h.subdb_slot().name(), DbFlags::DEFAULT)
-            .unwrap()
-            .unwrap();
+        let db_h = engine.gate().open_subdb_ro(&ro_h, &def_h.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
         let health = elmdb_vec::vector_health_in_txn(&ro_h, db_h, def_h).unwrap();
         assert_eq!(health.live_nodes, (n / 2) as u64);
         assert_eq!(health.dead_nodes, (n / 2) as u64);
@@ -924,7 +916,8 @@ fn phase3_sq4_vs_sq8_size_and_acorn_filtered_recall_pre_and_post_50pct_churn() {
         assert!(r_post_unfiltered >= 0.92, "{quant} post-50%-churn unfiltered recall@10 {r_post_unfiltered:.3} < 0.92");
 
         // Also test filtered recall with 50% tombstones!
-        let allowed_post: FxHashSet<EntityKey> = keys.iter().enumerate().filter(|&(i, _)| i % 4 == 0).map(|(_, &ek)| ek).collect();
+        let allowed_post: FxHashSet<EntityKey> =
+            keys.iter().enumerate().filter(|&(i, _)| i % 4 == 0).map(|(_, &ek)| ek).collect();
         let r_post_filt = measure_recall(Some(&allowed_post), &half_live);
         assert!(r_post_filt >= 0.92, "{quant} post-50%-churn filtered recall@10 {r_post_filt:.3} < 0.92");
 

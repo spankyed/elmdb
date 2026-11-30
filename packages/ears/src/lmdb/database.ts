@@ -4,7 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { Database, type DumpReport, type OpenOptions, type Schema } from 'elmdb';
 import type { BuildPolicy, DurabilityMode, EarsDatabase } from '../database.ts';
-import { createEarsEngine, type EarsEngine } from '../engine.ts';
+import { createEarsEngine, type AutoMaintainOptions, type EarsEngine } from '../engine.ts';
 import { toEarsError, type EarsError } from '../errors.ts';
 import type { EarsOperationObserver } from '../observer.ts';
 import type { AfterClock, EarsClock } from '../watch.ts';
@@ -36,6 +36,8 @@ export interface OpenEngineOptions extends DatabaseOptions {
   readonly clock?: EarsClock | AfterClock;
   readonly onWatchError?: (error: EarsError) => void;
   readonly observer?: EarsOperationObserver;
+  /** Optional cooperative background maintenance scheduler configuration. */
+  readonly autoMaintain?: AutoMaintainOptions;
 }
 
 function toNativeOpenOptions(options: DatabaseOptions): OpenOptions {
@@ -84,6 +86,7 @@ export function openEngine(options: OpenEngineOptions): EarsEngine {
       ...(options.onWatchError !== undefined && { onWatchError: options.onWatchError }),
       ...(options.observer !== undefined && { observer: options.observer }),
       ...(options.watchTurnSliceMs !== undefined && { watchTurnSliceMs: options.watchTurnSliceMs }),
+      ...(options.autoMaintain !== undefined && { autoMaintain: options.autoMaintain }),
     });
   } catch (error) {
     try {
@@ -105,6 +108,7 @@ export async function openEngineAsync(options: OpenEngineOptions): Promise<EarsE
       ...(options.onWatchError !== undefined && { onWatchError: options.onWatchError }),
       ...(options.observer !== undefined && { observer: options.observer }),
       ...(options.watchTurnSliceMs !== undefined && { watchTurnSliceMs: options.watchTurnSliceMs }),
+      ...(options.autoMaintain !== undefined && { autoMaintain: options.autoMaintain }),
     });
   } catch (error) {
     try {

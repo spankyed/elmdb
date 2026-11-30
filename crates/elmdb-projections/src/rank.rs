@@ -1483,5 +1483,20 @@ mod rebuild_tests {
         assert_eq!(drain_rank_chunk_with_receipt(&engine, def.id, 0).unwrap(), (0, None));
         let (ro, _) = engine.begin_read_pinned().unwrap();
         assert_eq!(elmdb_engine::read_maint_seq(&ro, &engine.dbs()).unwrap(), maint_before);
+        let db = engine.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let health_dirty = rank_health_in_txn(&ro, db).unwrap();
+        assert_eq!(health_dirty.node_count, 3);
+        assert!(health_dirty.dirty_count > 0);
+        assert!(health_dirty.residual_l1 > 0.0);
+        drop(ro);
+
+        // After draining to convergence, `dirty_count == 0` and `residual_l1 == 0.0`.
+        flush_rank(&engine, def.id).unwrap();
+        let (ro2, _) = engine.begin_read_pinned().unwrap();
+        let db2 = engine.gate().open_subdb_ro(&ro2, &def.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let health_clean = rank_health_in_txn(&ro2, db2).unwrap();
+        assert_eq!(health_clean.node_count, 3);
+        assert_eq!(health_clean.dirty_count, 0);
+        assert_eq!(health_clean.residual_l1, 0.0);
     }
 }

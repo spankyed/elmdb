@@ -954,4 +954,151 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('autoMaintain preempts long idle timers on mutation, handles sync clocks, transient errors, and non-finite opts', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ears-automaint-p1-'));
+    try {
+      // 1. Idle timer preemption + transient error survival + throwing onError containment + non-finite fallback.
+      let now = 0;
+      let nextId = 1;
+      const timers = new Map<number, { due: number; fn: () => void }>();
+      const clock = {
+        now: () => now,
+        after: (ms: number, fn: () => void) => {
+          const id = nextId++;
+          timers.set(id, { due: now + ms, fn });
+          return () => timers.delete(id);
+        },
+      };
+      const advance = (ms: number) => {
+        now += ms;
+        while (true) {
+          let earliestId: number | null = null;
+          let earliestDue = Infinity;
+          for (const [id, t] of timers.entries()) {
+            if (t.due <= now && t.due < earliestDue) {
+              earliestDue = t.due;
+              earliestId = id;
+            }
+          }
+          if (earliestId === null) break;
+          const entry = timers.get(earliestId)!;
+          timers.delete(earliestId);
+          entry.fn();
+        }
+      };
+
+      const rawDb = openDatabase({ path: dir, durability: 'unsafe' });
+      let failOnce = true;
+      let driveCalls = 0;
+      const wrappedDb = new Proxy(rawDb, {
+        get(target, prop) {
+          if (prop === 'driveBackgroundWork') {
+            return (max?: number) => {
+              driveCalls += 1;
+              if (failOnce) {
+                failOnce = false;
+                throw new Error('DATABASE_LOCKED: transient busy');
+              }
+              return target.driveBackgroundWork(max);
+            };
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+
+      const seenErrors: string[] = [];
+      const engine = createEarsEngine({
+        database: wrappedDb,
+        clock,
+        autoMaintain: {
+          activeDelayMs: 10,
+          idleIntervalMs: 60_000,
+          maxEntities: Number.NaN, // must sanitize to default 64
+          onError: (err) => {
+            seenErrors.push(err.code);
+            throw new Error('user callback threw');
+          },
+        },
+      });
+      // Startup scheduled 60s idle timer.
+      expect(timers.size).toBe(1);
+      expect([...timers.values()][0]!.due).toBe(60_000);
+
+      // Active mutation MUST preempt the 60s idle timer with a 10ms active timer!
+      engine.admin.setSchema({
+        types: {
+          Note: {
+            fields: { title: { type: 'string' } },
+            indexes: { emb: { kind: 'vector', fields: ['title'], dims: 4, quantization: 'sq4' } },
+          },
+        },
+        relations: {},
+      });
+      expect(timers.size).toBe(1);
+      expect([...timers.values()][0]!.due).toBe(10);
+
+      // First tick throws transient error & throwing onError is contained; idle timer is rescheduled!
+      advance(10);
+      expect(seenErrors.length).toBe(1);
+      expect(timers.size).toBe(1);
+      expect([...timers.values()][0]!.due).toBe(60_010);
+
+      // Next mutation preempts idle timer again and succeeds cleanly!
+      const id = engine.create('Note', { title: 'hi' }, 'n1');
+      engine.setEmbeddings('emb', id, [[1, 0, 0, 0]]);
+      expect([...timers.values()][0]!.due).toBe(20);
+      advance(10);
+      advance(10);
+      expect(engine.admin.stats().hnswPendingCount).toBe(0);
+      expect(driveCalls).toBeGreaterThanOrEqual(2);
+
+      // Archiving then `purgeArchived` also wakes maintenance (preempts idle timer).
+      engine.admin.setSchema({ types: {}, relations: {} });
+      advance(10);
+      expect([...timers.values()][0]!.due).toBe(now + 60_000);
+      expect(engine.admin.purgeArchived('Note')).toBe(1);
+      expect([...timers.values()][0]!.due).toBe(now + 10);
+      engine.admin.close();
+
+      // 2. Synchronous clock firing must never deadlock/wedge future maintenance ticks!
+      const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'ears-automaint-sync-'));
+      try {
+        const syncClock = {
+          now: () => 0,
+          after: (_ms: number, fn: () => void) => {
+            fn();
+            return () => {};
+          },
+        };
+        const db2 = openDatabase({ path: dir2, durability: 'unsafe' });
+        const eng2 = createEarsEngine({
+          database: db2,
+          clock: syncClock,
+          autoMaintain: { activeDelayMs: 0, idleIntervalMs: Number.POSITIVE_INFINITY },
+        });
+        eng2.admin.setSchema({
+          types: {
+            Note: {
+              fields: { title: { type: 'string' } },
+              indexes: { emb: { kind: 'vector', fields: ['title'], dims: 4, quantization: 'sq4' } },
+            },
+          },
+          relations: {},
+        });
+        const idA = eng2.create('Note', { title: 'a' }, 'a');
+        eng2.setEmbeddings('emb', idA, [[1, 0, 0, 0]]);
+        expect(eng2.admin.stats().hnswPendingCount).toBe(0);
+        const idB = eng2.create('Note', { title: 'b' }, 'b');
+        eng2.setEmbeddings('emb', idB, [[0, 1, 0, 0]]);
+        expect(eng2.admin.stats().hnswPendingCount).toBe(0);
+        eng2.admin.close();
+      } finally {
+        fs.rmSync(dir2, { recursive: true, force: true });
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
