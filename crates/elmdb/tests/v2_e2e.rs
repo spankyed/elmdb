@@ -3816,3 +3816,345 @@ fn phase3_health_telemetry_sq4_and_freelist_pages() {
     assert!(db.check(None).unwrap().is_clean());
     db.close().unwrap();
 }
+
+#[test]
+fn strict_group_commit_coalesces_concurrent_writers_with_savepoint_and_hook_isolation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    let tmp = tempdir().unwrap();
+    let db_dir = tmp.path().join("strict_gc_db");
+
+    let mut fields = BTreeMap::new();
+    fields.insert("code".into(), FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false });
+    fields.insert("payload".into(), FieldDefinition { kind: FieldSpec::String, optional: true, nullable: true });
+    let mut indexes = BTreeMap::new();
+    indexes.insert("uniq_code".into(), IndexDefinition::Value { fields: vec!["code".into()], unique: true });
+    let mut types = BTreeMap::new();
+    types.insert("Item".into(), TypeDefinition { fields, indexes, ..Default::default() });
+    let schema = Schema { dollar_schema: None, types, relations: BTreeMap::new() };
+
+    let db = Arc::new(
+        Database::open(
+            &db_dir,
+            OpenOptions {
+                durability: DurabilityMode::Strict,
+                build_policy: BuildPolicy::EagerInSchemaChange,
+                // Small initial map forces at least one MapFull auto-grow during concurrent coalesced commits!
+                map_size: Some(512 * 1024),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    db.set_schema(&schema).unwrap();
+
+    // Seed one conflicting code so failing batches deterministically hit UniqueViolation on their 2nd op!
+    db.execute_batch(&[WireOp::Create {
+        type_name: "Item".into(),
+        external_id: Some("seed-conflict".into()),
+        fields: vec![("code".into(), CanonicalValue::String("taken-code".into()))],
+    }])
+    .unwrap();
+
+    // Register a Rust beforeCommit hook:
+    // - Rejects any batch creating `code == "hook-reject"`
+    // - Cascades a companion entity `cascaded-<suffix>` for `code` starting with `"cascade-"`
+    // - Counts exact invocations (verifies no silent re-run on MapFull!)
+    let hook_runs_for_cascade = Arc::new(AtomicUsize::new(0));
+    let hook_runs_clone = Arc::clone(&hook_runs_for_cascade);
+    let compiled = db.schema().unwrap();
+    let item_td = compiled.type_by_name("Item").unwrap();
+    let item_tid = item_td.id;
+    let code_fid = item_td.field_by_name("code").unwrap().id;
+    let mut wants = elmdb::TypeMask::empty();
+    wants.insert(item_tid);
+    db.register_before_commit(elmdb::BeforeCommitHook {
+        wants,
+        callback: Arc::new(move |ctx| {
+            let mut extra = Vec::new();
+            for d in ctx.entity_deltas() {
+                if let Some(after) = d.after.as_ref()
+                    && let Some(CanonicalValue::String(code)) = after.fields.get(&code_fid)
+                {
+                    if code == "hook-reject" {
+                        return Err(elmdb_wire::ElmdbError::new(ErrorCode::InvalidArgument, "hook rejected item"));
+                    }
+                    if let Some(suffix) = code.strip_prefix("cascade-") {
+                        hook_runs_clone.fetch_add(1, Ordering::SeqCst);
+                        extra.push(WireOp::Create {
+                            type_name: "Item".into(),
+                            external_id: Some(format!("cascaded-{suffix}")),
+                            fields: vec![("code".into(), CanonicalValue::String(format!("cascaded-code-{suffix}")))],
+                        });
+                    }
+                }
+            }
+            if !extra.is_empty() {
+                ctx.exec_batch(&extra)?;
+            }
+            Ok(())
+        }),
+    })
+    .unwrap();
+
+    let threads = 16usize;
+    let rounds = 4usize;
+    let barrier = Arc::new(Barrier::new(threads));
+    let storage_full_retries = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::with_capacity(threads);
+
+    for t in 0..threads {
+        let db = Arc::clone(&db);
+        let barrier = Arc::clone(&barrier);
+        let retries = Arc::clone(&storage_full_retries);
+        handles.push(std::thread::spawn(move || {
+            let mut committed = 0usize;
+            for r in 0..rounds {
+                barrier.wait();
+                if t % 4 == 1 && r == 1 {
+                    // Two-op batch whose 2nd op violates unique index: its 1st op MUST roll back cleanly
+                    // via nested savepoint without affecting sibling threads in the same coalesced commit!
+                    loop {
+                        let res = db.execute_batch(&[
+                            WireOp::Create {
+                                type_name: "Item".into(),
+                                external_id: Some(format!("rolled-back-{t}-{r}")),
+                                fields: vec![("code".into(), CanonicalValue::String(format!("rb-{t}-{r}")))],
+                            },
+                            WireOp::Create {
+                                type_name: "Item".into(),
+                                external_id: Some(format!("dup-{t}-{r}")),
+                                fields: vec![("code".into(), CanonicalValue::String("taken-code".into()))],
+                            },
+                        ]);
+                        match res {
+                            Err(e) if e.code == ErrorCode::StorageFull => continue,
+                            Err(e) => {
+                                assert_eq!(e.code, ErrorCode::UniqueViolation);
+                                break;
+                            }
+                            Ok(_) => panic!("duplicate code batch unexpectedly succeeded"),
+                        }
+                    }
+                } else if t % 4 == 2 && r == 2 {
+                    // Batch rejected by beforeCommit hook: MUST roll back cleanly without affecting siblings!
+                    loop {
+                        let res = db.execute_batch(&[WireOp::Create {
+                            type_name: "Item".into(),
+                            external_id: Some(format!("hook-aborted-{t}-{r}")),
+                            fields: vec![("code".into(), CanonicalValue::String("hook-reject".into()))],
+                        }]);
+                        match res {
+                            Err(e) if e.code == ErrorCode::StorageFull => continue,
+                            Err(e) => {
+                                assert_eq!(e.code, ErrorCode::InvalidArgument);
+                                break;
+                            }
+                            Ok(_) => panic!("hook-rejected batch unexpectedly succeeded"),
+                        }
+                    }
+                } else if t % 4 == 3 && r == 0 {
+                    // Batch triggering a beforeCommit hook cascade!
+                    loop {
+                        let res = db.execute_batch(&[WireOp::Create {
+                            type_name: "Item".into(),
+                            external_id: Some(format!("ok-{t}-{r}")),
+                            fields: vec![
+                                ("code".into(), CanonicalValue::String(format!("cascade-{t}-{r}"))),
+                                ("payload".into(), CanonicalValue::String("x".repeat(4096))),
+                            ],
+                        }]);
+                        match res {
+                            Ok(o) => {
+                                assert_eq!(o.created_ids.len(), 1);
+                                committed += 2; // primary + cascaded entity
+                                break;
+                            }
+                            Err(e) if e.code == ErrorCode::StorageFull => {
+                                retries.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Err(e) => panic!("unexpected error on cascade batch: {e:?}"),
+                        }
+                    }
+                } else {
+                    loop {
+                        let res = db.execute_batch(&[WireOp::Create {
+                            type_name: "Item".into(),
+                            external_id: Some(format!("ok-{t}-{r}")),
+                            fields: vec![
+                                ("code".into(), CanonicalValue::String(format!("ok-code-{t}-{r}"))),
+                                ("payload".into(), CanonicalValue::String("p".repeat(8192))),
+                            ],
+                        }]);
+                        match res {
+                            Ok(o) => {
+                                assert_eq!(o.created_ids.len(), 1);
+                                committed += 1;
+                                break;
+                            }
+                            Err(e) if e.code == ErrorCode::StorageFull => continue,
+                            Err(e) => panic!("unexpected error on normal batch: {e:?}"),
+                        }
+                    }
+                }
+            }
+            committed
+        }));
+    }
+
+    let mut expected_created = 1usize; // seed-conflict
+    for h in handles {
+        expected_created += h.join().unwrap();
+    }
+
+    // 4 threads (t = 3, 7, 11, 15) triggered cascade once on r = 0.
+    // Hook must run at most once per explicit call (never silently re-run inside execute_batch on MapFull!).
+    assert_eq!(hook_runs_for_cascade.load(Ordering::SeqCst), 4 + storage_full_retries.load(Ordering::SeqCst));
+    for t in [3usize, 7, 11, 15] {
+        assert!(db.get_row(&format!("cascaded-{t}-0")).unwrap().is_some(), "cascaded entity must exist");
+    }
+    assert!(db.check(None).unwrap().is_clean());
+
+    let count_spec: QuerySpec = serde_json::from_value(serde_json::json!({
+        "source": { "kind": "type", "typeName": "Item" },
+        "terminal": { "kind": "count" }
+    }))
+    .unwrap();
+    let total = match db.execute_query_spec(&count_spec, ExecBudgets::default()).unwrap().body {
+        elmdb::protocol::QueryAnswerBody::Count { count } => count as usize,
+        other => panic!("expected Count, got {other:?}"),
+    };
+    assert_eq!(total, expected_created);
+
+    // Rolled-back and hook-aborted entities must NOT exist!
+    for t in [1usize, 5, 9, 13] {
+        assert!(db.get_row(&format!("rolled-back-{t}-1")).unwrap().is_none());
+    }
+    for t in [2usize, 6, 10, 14] {
+        assert!(db.get_row(&format!("hook-aborted-{t}-2")).unwrap().is_none());
+    }
+
+    // Close and reopen in Strict mode to verify every single coalesced commit survived durably!
+    db.close().unwrap();
+    drop(db);
+    let reopened = Database::open(
+        &db_dir,
+        OpenOptions {
+            durability: DurabilityMode::Strict,
+            build_policy: BuildPolicy::EagerInSchemaChange,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let total_after_reopen = match reopened.execute_query_spec(&count_spec, ExecBudgets::default()).unwrap().body {
+        elmdb::protocol::QueryAnswerBody::Count { count } => count as usize,
+        other => panic!("expected Count, got {other:?}"),
+    };
+    assert_eq!(total_after_reopen, expected_created);
+    assert!(reopened.check(None).unwrap().is_clean());
+    reopened.close().unwrap();
+
+    // P1-1 & HookCycleLimit regression on coalesced strict path:
+    // Re-entering `&Database` inside a Rust beforeCommit hook during a coalesced strict commit
+    // MUST return InvalidArgument (zero self-deadlock) and expose `pending_commit_seq() == Some(_)`,
+    // and an infinite cascade MUST fail closed with `HookCycleLimit` without harming sibling batches!
+    let tmp2 = tempdir().unwrap();
+    let db2 = Arc::new(
+        Database::open(
+            tmp2.path(),
+            OpenOptions {
+                durability: DurabilityMode::Strict,
+                build_policy: BuildPolicy::EagerInSchemaChange,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    db2.set_schema(&schema).unwrap();
+    let db2_hook = Arc::clone(&db2);
+    let c2 = db2.schema().unwrap();
+    let td2 = c2.type_by_name("Item").unwrap();
+    let code_fid2 = td2.field_by_name("code").unwrap().id;
+    let mut wants2 = elmdb::TypeMask::empty();
+    wants2.insert(td2.id);
+    let reenter_checked = Arc::new(AtomicUsize::new(0));
+    let reenter_checked_c = Arc::clone(&reenter_checked);
+    db2.register_before_commit(elmdb::BeforeCommitHook {
+        wants: wants2,
+        callback: Arc::new(move |ctx| {
+            // Re-entering `&Database` must fail cleanly with InvalidArgument (never deadlock!),
+            // and `pending_commit_seq()` must match the active transaction!
+            assert_eq!(db2_hook.get_row("any").unwrap_err().code, ErrorCode::InvalidArgument);
+            assert_eq!(
+                db2_hook
+                    .execute_batch(&[WireOp::Create {
+                        type_name: "Item".into(),
+                        external_id: Some("nested".into()),
+                        fields: vec![("code".into(), CanonicalValue::String("nested".into()))],
+                    }])
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidArgument
+            );
+            assert!(db2_hook.pending_commit_seq().is_some());
+            reenter_checked_c.fetch_add(1, Ordering::SeqCst);
+
+            let mut cycle_ops = Vec::new();
+            for d in ctx.entity_deltas() {
+                if let Some(after) = d.after.as_ref()
+                    && let Some(CanonicalValue::String(code)) = after.fields.get(&code_fid2)
+                    && code.starts_with("cycle-")
+                {
+                    cycle_ops.push(WireOp::Create {
+                        type_name: "Item".into(),
+                        external_id: None,
+                        fields: vec![("code".into(), CanonicalValue::String(format!("{code}-next")))],
+                    });
+                }
+            }
+            if !cycle_ops.is_empty() {
+                ctx.exec_batch(&cycle_ops)?;
+            }
+            Ok(())
+        }),
+    })
+    .unwrap();
+
+    let b2 = Arc::new(Barrier::new(8));
+    let mut h2 = Vec::new();
+    for t in 0..8usize {
+        let db2 = Arc::clone(&db2);
+        let b2 = Arc::clone(&b2);
+        h2.push(std::thread::spawn(move || {
+            b2.wait();
+            if t == 3 {
+                let err = db2
+                    .execute_batch(&[WireOp::Create {
+                        type_name: "Item".into(),
+                        external_id: Some("cycle-root".into()),
+                        fields: vec![("code".into(), CanonicalValue::String("cycle-0".into()))],
+                    }])
+                    .unwrap_err();
+                assert_eq!(err.code, ErrorCode::HookCycleLimit);
+            } else {
+                db2.execute_batch(&[WireOp::Create {
+                    type_name: "Item".into(),
+                    external_id: Some(format!("safe-{t}")),
+                    fields: vec![("code".into(), CanonicalValue::String(format!("safe-code-{t}")))],
+                }])
+                .unwrap();
+            }
+        }));
+    }
+    for h in h2 {
+        h.join().unwrap();
+    }
+    assert!(reenter_checked.load(Ordering::SeqCst) >= 7);
+    assert!(db2.get_row("cycle-root").unwrap().is_none());
+    for t in [0usize, 1, 2, 4, 5, 6, 7] {
+        assert!(db2.get_row(&format!("safe-{t}")).unwrap().is_some());
+    }
+    assert!(db2.check(None).unwrap().is_clean());
+    db2.close().unwrap();
+}

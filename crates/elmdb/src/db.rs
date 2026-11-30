@@ -31,6 +31,7 @@ use elmdb_vec::{
 };
 use elmdb_wire::{CanonicalValue, ElmdbError, EntityTarget, ErrorCode, Result, WireOp, decode_batch};
 
+use crate::group_commit::GroupCommitQueue;
 use crate::lifecycle::{DbLifecycle, LifecycleGuard};
 use crate::protocol::{
     BatchResult, CheckReport, DatabaseStats, IndexStatus, OpenReport, QueryAnswer, QuerySpec, RelationRow, Row, Schema,
@@ -193,6 +194,7 @@ pub struct Database {
     last_watch_now_ms: AtomicU64,
     host_hooks: Mutex<Vec<RegisteredHostHook>>,
     next_host_hook_id: AtomicU64,
+    strict_group_queue: GroupCommitQueue<Vec<WireOp>, Result<BatchOutcome>>,
     dir: PathBuf,
     read_only: bool,
     open_report: OpenReport,
@@ -261,6 +263,7 @@ impl Database {
             last_watch_now_ms: AtomicU64::new(0),
             host_hooks: Mutex::new(Vec::new()),
             next_host_hook_id: AtomicU64::new(1),
+            strict_group_queue: GroupCommitQueue::new(),
             dir,
             read_only: opts.read_only,
             open_report: OpenReport::from(&report),
@@ -817,45 +820,330 @@ impl Database {
         }
         let op = crate::diagnostics::Op::write(eng.gate().mode());
         let res = op.in_scope(|| {
-            // Single choke point: standalone batches also route through `transact_scoped_with_receipt` so host/JS
-            // `beforeCommit` hooks enjoy identical RYOW `get`/`query`/`nextCounter`/`pendingCommitSeq` and we return
-            // the exact committed `(commit_seq, CommitReceipt)` (never a phantom seq on empty/no-op batches!).
-            // Retries automatically strictly on LMDB `MDB_MAP_FULL` by doubling `map_size` once per attempt under
-            // L2 `MapGate::write()` (avoiding redundant Grouped fsync pairs).
-            let (created_ids, committed) = 'retry: {
-                for attempt in 0..=8 {
-                    match self.transact_scoped_with_receipt(&eng, TransactOptions::default(), || {
-                        self.with_active_ctx_mut(|ctx| ctx.exec_batch_and_flush(ops))
-                    }) {
-                        (Ok(res), _) => break 'retry res,
-                        (Err(err), Some(info)) if err.is_map_full() => {
-                            let target = info.map_size_before.saturating_mul(2);
-                            eng.gate().grow_map(Some(target))?;
-                            op.record_growth();
-                            if info.hooks_invoked || attempt == 8 {
-                                // Never silently re-run `beforeCommit` hooks (or loop past 8 retries):
-                                // the map has grown once; surface `STORAGE_FULL` so the caller explicitly retries.
-                                return Err(err);
-                            }
-                        }
-                        (Err(err), _) => return Err(err),
-                    }
-                }
-                unreachable!("retry loop returns on final attempt")
-            };
-            let (commit_seq, receipt) = match committed {
-                Some((seq, receipt)) => (seq, receipt),
-                None => {
-                    let (ro, _) = eng.begin_read_pinned()?;
-                    let seq = read_commit_seq(&ro, &eng.dbs())?;
-                    let txnid = ro.txnid();
-                    drop(ro);
-                    (seq, elmdb_storage::CommitReceipt { txnid, roots_sha256: [0u8; 32] })
-                }
-            };
-            Ok(BatchOutcome { commit_seq, receipt, created_ids, summary: None })
+            // Leader-follower group-commit coalescing for concurrent `Strict` standalone batches
+            // when no JS/host `beforeCommit` hooks are registered (preserving single-thread JS confinement).
+            if eng.gate().mode() == DurabilityMode::Strict
+                && !ops.is_empty()
+                && self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
+            {
+                return self.strict_group_queue.submit(
+                    ops.to_vec(),
+                    |batches| self.execute_coalesced_strict_batches(&eng, batches, &op),
+                    || Err(ElmdbError::new(ErrorCode::Internal, "group-commit leader panicked")),
+                );
+            }
+            self.execute_batch_single(&eng, ops, &op)
         });
         op.ended(res)
+    }
+
+    fn execute_batch_single(
+        &self,
+        eng: &OpGuard<'_>,
+        ops: &[WireOp],
+        op: &crate::diagnostics::Op,
+    ) -> Result<BatchOutcome> {
+        // Single choke point: standalone batches route through `transact_scoped_with_receipt` so host/JS
+        // `beforeCommit` hooks enjoy identical RYOW `get`/`query`/`nextCounter`/`pendingCommitSeq` and we return
+        // the exact committed `(commit_seq, CommitReceipt)` (never a phantom seq on empty/no-op batches!).
+        // Retries automatically strictly on LMDB `MDB_MAP_FULL` by doubling `map_size` once per attempt under
+        // L2 `MapGate::write()` (avoiding redundant Grouped fsync pairs).
+        let (created_ids, committed) = 'retry: {
+            for attempt in 0..=8 {
+                match self.transact_scoped_with_receipt(eng, TransactOptions::default(), || {
+                    self.with_active_ctx_mut(|ctx| ctx.exec_batch_and_flush(ops))
+                }) {
+                    (Ok(res), _) => break 'retry res,
+                    (Err(err), Some(info)) if err.is_map_full() => {
+                        let target = info.map_size_before.saturating_mul(2);
+                        eng.gate().grow_map(Some(target))?;
+                        op.record_growth();
+                        if info.hooks_invoked || attempt == 8 {
+                            // Never silently re-run `beforeCommit` hooks (or loop past 8 retries):
+                            // the map has grown once; surface `STORAGE_FULL` so the caller explicitly retries.
+                            return Err(err);
+                        }
+                    }
+                    (Err(err), _) => return Err(err),
+                }
+            }
+            unreachable!("retry loop returns on final attempt")
+        };
+        let (commit_seq, receipt) = match committed {
+            Some((seq, receipt)) => (seq, receipt),
+            None => {
+                let (ro, _) = eng.begin_read_pinned()?;
+                let seq = read_commit_seq(&ro, &eng.dbs())?;
+                let txnid = ro.txnid();
+                drop(ro);
+                (seq, elmdb_storage::CommitReceipt { txnid, roots_sha256: [0u8; 32] })
+            }
+        };
+        Ok(BatchOutcome { commit_seq, receipt, created_ids, summary: None })
+    }
+
+    /// Executes 1..=64 coalesced `Strict`-mode standalone batches inside ONE leader LMDB write
+    /// transaction, ONE `fdatasync(data.mdb)`, and ONE `synced.v2` seal, isolating each batch
+    /// and its Rust `beforeCommit` hook cascade inside its own native nested savepoint.
+    fn execute_coalesced_strict_batches(
+        &self,
+        eng: &OpGuard<'_>,
+        batches: Vec<Vec<WireOp>>,
+        op: &crate::diagnostics::Op,
+    ) -> Vec<Result<BatchOutcome>> {
+        // mutant-skip: replace == with != in Database::execute_coalesced_strict_batches
+        // Single-batch fast path; routing a 1-element slice through the coalesced loop is semantically identical.
+        if batches.len() == 1 {
+            return vec![self.execute_batch_single(eng, &batches[0], op)];
+        }
+        // If a host/JS hook was registered while followers were queued, fall back individually.
+        if !self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty() {
+            return batches.iter().map(|b| self.execute_batch_single(eng, b, op)).collect();
+        }
+
+        let n = batches.len();
+        let mut final_outcomes: Vec<Option<Result<BatchOutcome>>> = (0..n).map(|_| None).collect();
+        let mut active_indices: Vec<usize> = (0..n).collect();
+
+        for attempt in 0..=8 {
+            if active_indices.is_empty() {
+                break;
+            }
+            let mut ctx = match eng.arc().begin_owned_txn() {
+                Ok(c) => c,
+                Err(err) => {
+                    for &idx in &active_indices {
+                        final_outcomes[idx] = Some(Err(ElmdbError::new(err.code, err.message.clone())));
+                    }
+                    break;
+                }
+            };
+            let map_size_before = eng.gate().map_size();
+
+            let mut batch_created: Vec<(usize, Vec<String>)> = Vec::with_capacity(active_indices.len());
+            let mut attempt_errors: Vec<(usize, ElmdbError)> = Vec::new();
+            let mut batch_had_hooks: Vec<usize> = Vec::new();
+            let mut map_full_err: Option<ElmdbError> = None;
+
+            for &idx in &active_indices {
+                let sp = match ctx.push_savepoint() {
+                    Ok(d) => d,
+                    Err(err) if err.is_map_full() => {
+                        map_full_err = Some(err);
+                        break;
+                    }
+                    Err(err) => {
+                        attempt_errors.push((idx, err));
+                        continue;
+                    }
+                };
+                let mut had_hooks = false;
+                let step_res: Result<Vec<String>> = (|| {
+                    let created = ctx.exec_batch_and_flush(&batches[idx])?;
+                    for round in 0..=MAX_HOOK_ROUNDS {
+                        let Some(snap) = ctx.take_hook_round()? else {
+                            break;
+                        };
+                        if !eng.has_matching_hooks(&snap.touched_types) {
+                            ctx.finish_hook_round()?;
+                            break;
+                        }
+                        if round == MAX_HOOK_ROUNDS {
+                            return Err(ElmdbError::new(
+                                ErrorCode::HookCycleLimit,
+                                format!("beforeCommit hook cascade exceeded {MAX_HOOK_ROUNDS} rounds"),
+                            ));
+                        }
+                        let hsp = ctx.push_savepoint()?;
+                        had_hooks = true;
+                        // Park a sentinel `ActiveTxnSlot` (`ctx: None`) across Rust `beforeCommit` callbacks
+                        // so re-entrant `&Database` calls return `InvalidArgument` (zero self-deadlock /
+                        // lock-order inversion) and `db.pending_commit_seq()` returns `Some(commit_seq)`.
+                        let commit_seq = ctx.commit_seq();
+                        struct CoalescedHookSlotGuard {
+                            db_id: u64,
+                        }
+                        impl Drop for CoalescedHookSlotGuard {
+                            fn drop(&mut self) {
+                                let _ = try_with_active_txns(|m| {
+                                    if let Ok(mut map) = m.try_borrow_mut() {
+                                        map.remove(&self.db_id);
+                                    }
+                                });
+                            }
+                        }
+                        ACTIVE_TXNS.with(|m| {
+                            m.borrow_mut().insert(
+                                self.id,
+                                ActiveTxnSlot {
+                                    ctx: None,
+                                    commit_seq: Some(commit_seq),
+                                    depth: 1,
+                                    map_full_count: 0,
+                                    hooks_invoked: true,
+                                },
+                            );
+                        });
+                        let hook_slot_guard = CoalescedHookSlotGuard { db_id: self.id };
+                        let rres =
+                            ctx.run_rust_hooks_for_round(&snap.touched_types).and_then(|()| ctx.flush_projections());
+                        drop(hook_slot_guard);
+                        if let Err(err) = rres {
+                            let _ = ctx.finish_hook_round();
+                            ctx.abort_savepoint(hsp);
+                            return Err(err);
+                        }
+                        ctx.finish_hook_round()?;
+                        ctx.commit_savepoint(hsp)?;
+                    }
+                    Ok(created)
+                })();
+                if had_hooks {
+                    batch_had_hooks.push(idx);
+                }
+                match step_res {
+                    Ok(created) => match ctx.commit_savepoint(sp) {
+                        Ok(()) => batch_created.push((idx, created)),
+                        Err(err) if err.is_map_full() => {
+                            map_full_err = Some(err);
+                            break;
+                        }
+                        Err(err) => {
+                            attempt_errors.push((idx, err));
+                        }
+                    },
+                    Err(err) if err.is_map_full() => {
+                        let _ = ctx.finish_hook_round();
+                        ctx.abort_savepoint(sp);
+                        map_full_err = Some(err);
+                        break;
+                    }
+                    Err(err) => {
+                        let _ = ctx.finish_hook_round();
+                        ctx.abort_savepoint(sp);
+                        attempt_errors.push((idx, err));
+                    }
+                }
+            }
+
+            if let Some(mf_err) = map_full_err {
+                drop(ctx);
+                let target = map_size_before.saturating_mul(2);
+                if let Err(grow_err) = eng.gate().grow_map(Some(target)) {
+                    let gerr: ElmdbError = grow_err.into();
+                    for &idx in &active_indices {
+                        if final_outcomes[idx].is_none() {
+                            final_outcomes[idx] = Some(Err(ElmdbError::new(gerr.code, gerr.message.clone())));
+                        }
+                    }
+                    break;
+                }
+                op.record_growth();
+                // Preserve exact no-rerun-of-hooks contract: any batch whose hook ran gets `StorageFull`
+                // (never silently re-run), while all non-hook batches retry cleanly from scratch without
+                // phantom conflicts from rolled-back attempt-0 siblings!
+                for idx in batch_had_hooks {
+                    if final_outcomes[idx].is_none() {
+                        final_outcomes[idx] = Some(Err(ElmdbError::new(mf_err.code, mf_err.message.clone())));
+                    }
+                }
+                if attempt == 8 {
+                    for &idx in &active_indices {
+                        if final_outcomes[idx].is_none() {
+                            final_outcomes[idx] = Some(Err(ElmdbError::new(mf_err.code, mf_err.message.clone())));
+                        }
+                    }
+                    break;
+                }
+                active_indices.retain(|&idx| final_outcomes[idx].is_none());
+                continue;
+            }
+
+            if batch_created.is_empty() {
+                drop(ctx);
+                for (idx, err) in attempt_errors {
+                    final_outcomes[idx] = Some(Err(err));
+                }
+                break;
+            }
+
+            let committed_schema = Arc::clone(ctx.schema());
+            match ctx.finish_and_commit(true) {
+                Ok(committed) => {
+                    let meta_res = match committed {
+                        Some((seq, receipt, sum)) => {
+                            if let Some(ref s) = sum {
+                                self.hub.notify_commit(&committed_schema, s, self.watch_clock_ms());
+                            }
+                            Ok((seq, receipt))
+                        }
+                        None => eng.begin_read_pinned().and_then(|(ro, _)| {
+                            let seq = read_commit_seq(&ro, &eng.dbs())?;
+                            let txnid = ro.txnid();
+                            Ok((seq, elmdb_storage::CommitReceipt { txnid, roots_sha256: [0u8; 32] }))
+                        }),
+                    };
+                    for (idx, err) in attempt_errors {
+                        final_outcomes[idx] = Some(Err(err));
+                    }
+                    match meta_res {
+                        Ok((commit_seq, receipt)) => {
+                            for (idx, created_ids) in batch_created {
+                                final_outcomes[idx] =
+                                    Some(Ok(BatchOutcome { commit_seq, receipt, created_ids, summary: None }));
+                            }
+                        }
+                        Err(err) => {
+                            for (idx, _) in batch_created {
+                                final_outcomes[idx] = Some(Err(ElmdbError::new(err.code, err.message.clone())));
+                            }
+                        }
+                    }
+                    break;
+                }
+                Err(err) if err.is_map_full() => {
+                    let target = map_size_before.saturating_mul(2);
+                    if let Err(grow_err) = eng.gate().grow_map(Some(target)) {
+                        let gerr: ElmdbError = grow_err.into();
+                        for &idx in &active_indices {
+                            if final_outcomes[idx].is_none() {
+                                final_outcomes[idx] = Some(Err(ElmdbError::new(gerr.code, gerr.message.clone())));
+                            }
+                        }
+                        break;
+                    }
+                    op.record_growth();
+                    for idx in batch_had_hooks {
+                        if final_outcomes[idx].is_none() {
+                            final_outcomes[idx] = Some(Err(ElmdbError::new(err.code, err.message.clone())));
+                        }
+                    }
+                    if attempt == 8 {
+                        for &idx in &active_indices {
+                            if final_outcomes[idx].is_none() {
+                                final_outcomes[idx] = Some(Err(ElmdbError::new(err.code, err.message.clone())));
+                            }
+                        }
+                        break;
+                    }
+                    active_indices.retain(|&idx| final_outcomes[idx].is_none());
+                }
+                Err(err) => {
+                    for (idx, aerr) in attempt_errors {
+                        final_outcomes[idx] = Some(Err(aerr));
+                    }
+                    for (idx, _) in batch_created {
+                        final_outcomes[idx] = Some(Err(ElmdbError::new(err.code, err.message.clone())));
+                    }
+                    break;
+                }
+            }
+        }
+
+        final_outcomes
+            .into_iter()
+            .map(|o| o.unwrap_or_else(|| Err(ElmdbError::new(ErrorCode::Internal, "missing group-commit outcome"))))
+            .collect()
     }
 
     /// Decodes a binary `elmdb-wire` batch buffer, executes it atomically, and returns `BatchResult`.

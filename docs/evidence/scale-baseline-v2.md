@@ -112,4 +112,29 @@ Measured via `cargo run --release -p elmdb --example bench_scale -- --scale full
 | `bm25f_and_2terms_top20` | 1,355.0 us | 1,517.7 us | 1,543.0 us | BP128 bitpacked 128-doc blocks (<= 240 B/block) |
 | `bm25f_or_3terms_top20` | 1,976.8 us | 2,354.0 us | 2,417.6 us | BP128 bitpacked 128-doc blocks |
 
+---
+
+## Phase 4 Measurements (Strict Group-Commit & Sub-Linear Watch Fanout)
+
+Measured via `cargo run --release -p elmdb --example bench_scale -- --scale full --only writes` on the same machine after Phase 4 (`feat/elmdb-v2-p4-groupcommit-watches`):
+
+### Concurrent `Strict` Group-Commit Coalescing
+| Workload | Phase 1 Throughput | Phase 4 Throughput | Phase 1 p95 / p99 | Phase 4 p95 / p99 | Speedup |
+|---|---:|---:|---:|---:|---:|
+| `write_strict_1threads` | 91.1 commits/s | 78.9 commits/s | 13.1 ms / 16.4 ms | 16.0 ms / 16.9 ms | single-thread fsync floor |
+| `write_strict_4threads` | 77.5 commits/s | **169.6 commits/s** | 193.9 ms / 246.9 ms | **27.9 ms / 30.9 ms** | **2.19× throughput, 8.0× lower p99** |
+| `write_strict_16threads` | 74.8 commits/s | **563.9 commits/s** | 769.0 ms / 1,154.0 ms | **35.6 ms / 45.9 ms** | **7.54× throughput, 25.1× lower p99** |
+| `write_grouped_1threads` | 20,762 commits/s | 19,288 commits/s | 0.08 ms / 0.14 ms | 0.05 ms / 0.51 ms | parity |
+
+### Sub-Linear Watch Fanout (`SlotRangeArena` Interval Tree + `TopKWatermark`)
+| Workload | Phase 1 p50 / p95 | Phase 4 p50 / p95 | Notes |
+|---|---:|---:|---|
+| `watch_notify_100_active` (cold empty DB) | 24.6 us / 55.8 us | **23.7 us / 51.7 us** | 50 `Eq` + 50 empty Top-10 |
+| `watch_notify_1000_active` (cold empty DB) | 36.4 us / 68.7 us | **28.7 us / 40.0 us** | 500 deduped `[0x04,0x05)` + 500 empty Top-10 |
+| `watch_notify_2000_active` (cold empty DB) | 74.0 us / 160.9 us | **59.0 us / 65.5 us** | **2.46× faster p95** even when all 1,000 empty Top-10 watches must dirty |
+| `watch_notify_100_steady` (Top-K watermark) | — | **21.8 us / 25.2 us** | 50 `Eq` + 50 seeded Top-10 (`total_due_after_50=25`, 0 Top-10 false positives) |
+| `watch_notify_1000_steady` (Top-K watermark) | — | **21.5 us / 49.1 us** | 500 `Eq` + 500 seeded Top-10 (`total_due_after_50=25`, flat O(log W) scaling) |
+| `watch_notify_2000_steady` (Top-K watermark) | — | **20.8 us / 25.9 us** | **3.56× faster p50, 6.21× faster p95** vs Phase 1; watch overhead `< 1 us` at 2,000 watches |
+
+
 

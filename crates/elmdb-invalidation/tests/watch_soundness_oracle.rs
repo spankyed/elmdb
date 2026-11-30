@@ -196,7 +196,7 @@ fn randomized_watch_soundness_oracle_zero_false_negatives() {
                         },
                     ]),
                 }),
-                terminal: TerminalSpec::Rows { fields: Some(score_mask) },
+                terminal: TerminalSpec::Rows { fields: Some(score_mask.clone()) },
             }),
             // 3. ICU Order index + Limit(4)
             LogicalPlan::new(LogicalNode::Terminal {
@@ -233,6 +233,26 @@ fn randomized_watch_soundness_oracle_zero_false_negatives() {
                     limit: Some(3),
                 }),
                 terminal: TerminalSpec::Ids,
+            }),
+            // 7. Value index Order Asc + Limit(3) + Covering projected Rows (Top-K watermark on covering path)
+            LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::OrderSlice {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+                    order: OrderSpec::Field { field: f_score, dir: OrderDir::Asc, locale: None },
+                    after: None,
+                    limit: Some(3),
+                }),
+                terminal: TerminalSpec::Rows { fields: Some(score_mask.clone()) },
+            }),
+            // 8. Value index Order Desc on string `cat` + Limit(4) + unprojected Rows (TAG_LONG + Null + non-order fields)
+            LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::OrderSlice {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+                    order: OrderSpec::Field { field: f_cat, dir: OrderDir::Desc, locale: None },
+                    after: None,
+                    limit: Some(4),
+                }),
+                terminal: TerminalSpec::Rows { fields: None },
             }),
         ];
 

@@ -63,6 +63,12 @@ tracing.workspace = true
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 gungraun.workspace = true
 
+[target.'cfg(loom)'.dev-dependencies]
+loom.workspace = true
+
+[target.'cfg(shuttle)'.dev-dependencies]
+shuttle.workspace = true
+
 [lints]
 workspace = true
 

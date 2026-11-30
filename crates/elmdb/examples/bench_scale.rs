@@ -966,6 +966,70 @@ fn bench_writes_and_watches(cfg: ScaleConfig) {
             }
         });
         print_row(&format!("watch_notify_{w_count}_active"), &st, &format!("dirtied={last_dirty}"));
+
+        // Steady-state Top-K + Eq watch fanout: pre-seed 20 rows so all OrderSlice(limit=10)
+        // watches hold exact TopKWatermark boundaries, then append rows strictly beyond top-10.
+        let tmp_steady = tempfile::tempdir().unwrap();
+        let db_s = Database::open(
+            tmp_steady.path(),
+            OpenOptions {
+                durability: DurabilityMode::Unsafe,
+                build_policy: BuildPolicy::EagerInSchemaChange,
+                map_size: Some(64 * 1024 * 1024),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db_s.set_raw_schema(&schema).unwrap();
+        let seed_ops: Vec<WireOp> = (1..=20i64)
+            .map(|k| WireOp::Create {
+                type_name: "Msg".into(),
+                external_id: Some(format!("seed-{k}")),
+                fields: vec![
+                    ("room".into(), CanonicalValue::String(format!("seed-room-{k}"))),
+                    ("seq".into(), CanonicalValue::Int(k)),
+                ],
+            })
+            .collect();
+        db_s.execute_batch(&seed_ops).unwrap();
+
+        for w in 0..w_count {
+            let spec_json = if w % 2 == 0 {
+                serde_json::json!({
+                    "source": { "kind": "type", "typeName": "Msg" },
+                    "steps": [
+                        { "kind": "filter", "expr": { "op": "eq", "field": "room", "value": format!("room-{w}") } }
+                    ],
+                    "terminal": { "kind": "ids" }
+                })
+            } else {
+                serde_json::json!({
+                    "source": { "kind": "type", "typeName": "Msg" },
+                    "steps": [
+                        { "kind": "orderSlice", "by": "field", "field": "seq", "dir": "asc", "limit": 10 }
+                    ],
+                    "terminal": { "kind": "ids" }
+                })
+            };
+            let spec: QuerySpec = serde_json::from_value(spec_json).unwrap();
+            db_s.register_query_watch(&spec, WatchPolicy::default(), 0).unwrap();
+        }
+
+        let mut j = 1_000i64;
+        let st_steady = measure_latency(50, || {
+            j += 1;
+            db_s.execute_batch(&[WireOp::Create {
+                type_name: "Msg".into(),
+                external_id: Some(format!("ms-{j}")),
+                fields: vec![
+                    ("room".into(), CanonicalValue::String(format!("room-{}", (j as usize) % w_count))),
+                    ("seq".into(), CanonicalValue::Int(j)),
+                ],
+            }])
+            .unwrap();
+        });
+        let due_after = db_s.hub().tick(10_000).due_ids.len();
+        print_row(&format!("watch_notify_{w_count}_steady"), &st_steady, &format!("total_due_after_50={due_after}"));
     }
 }
 
