@@ -918,13 +918,40 @@ impl LmdbStore {
         Ok(())
     }
 
+    /// Default chunk limits for Windows RO logical snapshot streaming.
+    #[cfg(any(windows, test))]
+    const LOGICAL_COPY_MAX_CHUNK_KEYS: usize = 16_384;
+    #[cfg(any(windows, test))]
+    const LOGICAL_COPY_MAX_CHUNK_BYTES: usize = 33_554_432;
+
     /// Creates a consistent logical snapshot copy into `target_dir` by streaming every committed
-    /// sub-DB through a view-checked `LmdbRoTxn` into a freshly created `LmdbStore`.
+    /// sub-DB through a view-checked `LmdbRoTxn` into a freshly created `LmdbStore` in bounded chunks.
     #[cfg(any(windows, test))]
     pub(crate) fn copy_logical_snapshot_ro(
         &self,
         target_dir: &Path,
     ) -> Result<elmdb_storage::CommitReceipt, StorageError> {
+        self.copy_logical_snapshot_ro_with_limits(
+            target_dir,
+            Self::LOGICAL_COPY_MAX_CHUNK_KEYS,
+            Self::LOGICAL_COPY_MAX_CHUNK_BYTES,
+            self.inner.current_map_size().max(4_194_304),
+        )
+    }
+
+    /// Streams every committed sub-DB through a single view-checked `LmdbRoTxn` into a freshly
+    /// created `LmdbStore`, committing in chunks bounded by `max_chunk_keys` and `max_chunk_bytes`
+    /// so large backups do not accumulate unbounded dirty pages or repeat full-copy `MapFull` retries.
+    #[cfg(any(windows, test))]
+    pub(crate) fn copy_logical_snapshot_ro_with_limits(
+        &self,
+        target_dir: &Path,
+        max_chunk_keys: usize,
+        max_chunk_bytes: usize,
+        initial_map_size: usize,
+    ) -> Result<elmdb_storage::CommitReceipt, StorageError> {
+        let max_chunk_keys = max_chunk_keys.max(1);
+        let max_chunk_bytes = max_chunk_bytes.max(1);
         let copied_data = target_dir.join("data.mdb");
         if copied_data.exists() {
             return Err(StorageError::Io(std::io::Error::new(
@@ -968,7 +995,7 @@ impl LmdbStore {
         let dst_store = LmdbStore::open(
             target_dir,
             LmdbConfig {
-                map_size: self.inner.current_map_size().max(4 * 1024 * 1024),
+                map_size: initial_map_size,
                 max_dbs: self.inner.max_dbs,
                 max_readers: 16,
                 no_sync: true,
@@ -978,28 +1005,75 @@ impl LmdbStore {
         )?;
         let copy_res = (|| -> Result<(), StorageError> {
             let (dst_gate, _) = DurabilityGate::open(dst_store, OsVfs::new(), target_dir, DurabilityMode::Unsafe)?;
-            if !subdbs.is_empty() {
-                for attempt in 0..8 {
-                    let mut wtx = dst_gate.begin_write()?;
-                    let write_res = (|| -> Result<(), StorageError> {
-                        for (name, src_handle, flags) in &subdbs {
-                            let dst_handle = wtx.open_subdb(name, *flags)?;
-                            let mut cur = ro.cursor(*src_handle)?;
-                            if let Some((k, v)) = cur.first()? {
+            let commit_chunk =
+                |name: &str, flags: DbFlags, entries: &[(Vec<u8>, Vec<u8>)]| -> Result<(), StorageError> {
+                    let mut last_map_full = None;
+                    for _ in 0..16 {
+                        let mut wtx = dst_gate.begin_write()?;
+                        let write_res = (|| -> Result<(), StorageError> {
+                            let dst_handle = wtx.open_subdb(name, flags)?;
+                            for (k, v) in entries {
                                 wtx.put(dst_handle, k, v)?;
-                                while let Some((k, v)) = cur.next()? {
-                                    wtx.put(dst_handle, k, v)?;
+                            }
+                            Ok(())
+                        })();
+                        match write_res.and_then(|()| wtx.commit().map(|_| ())) {
+                            Ok(()) => return Ok(()),
+                            Err(err @ StorageError::MapFull { .. }) => {
+                                last_map_full = Some(err);
+                                dst_gate.grow_map(None)?;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    Err(last_map_full.unwrap_or(StorageError::MapFull { map_size: 0 }))
+                };
+
+            for (name, src_handle, flags) in &subdbs {
+                let mut resume_after: Option<Vec<u8>> = None;
+                let mut created_subdb = false;
+                loop {
+                    let mut batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+                    let mut batch_bytes = 0usize;
+                    let mut has_more = false;
+                    {
+                        let mut cur = ro.cursor(*src_handle)?;
+                        let first = match &resume_after {
+                            None => cur.first()?,
+                            Some(last_k) => {
+                                // `ro` is an immutable MVCC snapshot, so `last_k` is guaranteed present.
+                                let _ = cur.seek_ge(last_k)?;
+                                cur.next()?
+                            }
+                        };
+                        if let Some((k, v)) = first {
+                            batch_bytes = batch_bytes.saturating_add(k.len()).saturating_add(v.len());
+                            batch.push((k.to_vec(), v.to_vec()));
+                            loop {
+                                if batch.len() >= max_chunk_keys || batch_bytes >= max_chunk_bytes {
+                                    has_more = true;
+                                    break;
                                 }
+                                let Some((nk, nv)) = cur.next()? else {
+                                    break;
+                                };
+                                batch_bytes = batch_bytes.saturating_add(nk.len()).saturating_add(nv.len());
+                                batch.push((nk.to_vec(), nv.to_vec()));
                             }
                         }
-                        Ok(())
-                    })();
-                    match write_res.and_then(|()| wtx.commit().map(|_| ())) {
-                        Ok(()) => break,
-                        Err(StorageError::MapFull { .. }) if attempt + 1 < 8 => {
-                            dst_gate.grow_map(None)?;
+                    }
+                    if batch.is_empty() {
+                        if !created_subdb {
+                            commit_chunk(name, *flags, &[])?;
                         }
-                        Err(err) => return Err(err),
+                        break;
+                    }
+                    created_subdb = true;
+                    let next_resume = if has_more { batch.last().map(|(k, _)| k.clone()) } else { None };
+                    commit_chunk(name, *flags, &batch)?;
+                    match next_resume {
+                        Some(last_k) => resume_after = Some(last_k),
+                        None => break,
                     }
                 }
             }
@@ -1758,6 +1832,61 @@ mod tests {
         let ints = verify.open_subdb_ro(&ro, "ints", DbFlags::INTEGER_KEY).unwrap().expect("ints subdb");
         assert_eq!(ro.get(kv, b"alpha").unwrap(), Some(b"one".as_slice()));
         assert_eq!(ro.get(ints, &42u64.to_ne_bytes()).unwrap(), Some(b"answer".as_slice()));
+    }
+
+    #[test]
+    fn copy_logical_snapshot_ro_chunks_standard_integer_and_empty_subdbs() {
+        use elmdb_storage::{DbFlags, DurabilityGate, DurabilityMode, KvCursor, KvRead, OsVfs};
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        {
+            let rw = LmdbStore::open(src_dir.path(), LmdbConfig::default()).unwrap();
+            let (gate, _) = DurabilityGate::open(rw, OsVfs::new(), src_dir.path(), DurabilityMode::Strict).unwrap();
+            let mut w = gate.begin_write().unwrap();
+            let kv = w.open_subdb("kv", DbFlags::DEFAULT).unwrap();
+            let ints = w.open_subdb("ints", DbFlags::INTEGER_KEY).unwrap();
+            let _empty = w.open_subdb("empty", DbFlags::DEFAULT).unwrap();
+            for i in 0u32..25 {
+                let k = format!("key-{i:03}");
+                let v = format!("payload-{i:03}-{}", "x".repeat(48));
+                w.put(kv, k.as_bytes(), v.as_bytes()).unwrap();
+            }
+            for i in [0u64, 1, 7, 42, 100, 1000, u64::MAX - 1] {
+                w.put(ints, &i.to_ne_bytes(), format!("int-{i}").as_bytes()).unwrap();
+            }
+            w.commit().unwrap();
+        }
+        let ro_store =
+            LmdbStore::open(src_dir.path(), LmdbConfig { read_only: true, ..LmdbConfig::default() }).unwrap();
+        // 1. Key-count chunking alone (max 3 keys, unlimited bytes) + tiny initial map (64 KiB) to exercise MapFull grow.
+        let receipt = ro_store.copy_logical_snapshot_ro_with_limits(dst_dir.path(), 3, usize::MAX, 64 * 1024).unwrap();
+        // 25 kv keys -> 9 chunks + 7 int keys -> 3 chunks + 1 empty sub-DB = 13 commits!
+        assert_eq!(receipt.txnid, 13, "expected exact key-chunked commits, got txnid {}", receipt.txnid);
+        assert!(!dst_dir.path().join("lock.mdb").exists());
+
+        // 2. Byte-size chunking alone (unlimited keys, max 120 bytes) must also split into many commits.
+        let dst_bytes_dir = tempfile::tempdir().unwrap();
+        let receipt_bytes = ro_store
+            .copy_logical_snapshot_ro_with_limits(dst_bytes_dir.path(), usize::MAX, 120, 4 * 1024 * 1024)
+            .unwrap();
+        assert!(receipt_bytes.txnid >= 12, "expected byte-chunked commits, got txnid {}", receipt_bytes.txnid);
+
+        let verify = LmdbStore::open(dst_dir.path(), LmdbConfig { read_only: true, ..LmdbConfig::default() }).unwrap();
+        let ro = verify.begin_read().unwrap();
+        let kv = verify.open_subdb_ro(&ro, "kv", DbFlags::DEFAULT).unwrap().expect("kv subdb");
+        let ints = verify.open_subdb_ro(&ro, "ints", DbFlags::INTEGER_KEY).unwrap().expect("ints subdb");
+        let empty = verify.open_subdb_ro(&ro, "empty", DbFlags::DEFAULT).unwrap().expect("empty subdb");
+        assert!(ro.cursor(empty).unwrap().first().unwrap().is_none(), "empty subdb must remain empty");
+        for i in 0u32..25 {
+            let k = format!("key-{i:03}");
+            let expected = format!("payload-{i:03}-{}", "x".repeat(48));
+            assert_eq!(ro.get(kv, k.as_bytes()).unwrap(), Some(expected.as_bytes()));
+        }
+        for i in [0u64, 1, 7, 42, 100, 1000, u64::MAX - 1] {
+            let expected = format!("int-{i}");
+            assert_eq!(ro.get(ints, &i.to_ne_bytes()).unwrap(), Some(expected.as_bytes()));
+        }
     }
 
     #[test]

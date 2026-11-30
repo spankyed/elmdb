@@ -367,12 +367,13 @@ fn concurrent_unregister_and_schema_bump_never_resurrect_unregistered_watch() {
             let hub = Arc::clone(&hub);
             thread::spawn(move || {
                 let st = hub.stats();
-                hub.notify_schema_change_with_maint(
+                let dirtied = hub.notify_schema_change_with_maint(
                     st.latest_seq,
                     st.latest_schema_epoch + 1,
                     st.latest_maint_seq + 1,
                     25,
                 );
+                assert!(dirtied.contains(&w_keep), "notify_schema_change_with_maint must return affected WatchIds");
             })
         };
 
@@ -385,5 +386,64 @@ fn concurrent_unregister_and_schema_bump_never_resurrect_unregistered_watch() {
         let tick = hub.tick(10_000);
         assert!(tick.due_ids.contains(&w_keep), "schema bump must dirty surviving watch");
         assert!(!tick.due_ids.contains(&w_drop), "unregistered watch must never appear in tick.due_ids");
+    });
+}
+
+#[test]
+fn failed_rerun_clears_running_state_and_allows_recovery() {
+    explore(|| {
+        let (engine, qe, hub, plan) = setup_env();
+        let (wid, _) = hub
+            .register_query_watch(
+                &engine,
+                &qe,
+                &plan,
+                ExecBudgets::default(),
+                WatchPolicy::default(),
+                0,
+                1,
+                hash_output,
+            )
+            .expect("register query watch");
+        put_note(&engine, &hub, "n1", "a", 10);
+
+        // Failing `run_tracked_snapshot` (via zero row-scan budget) drops `RerunAbortGuard` while armed,
+        // which must clear `running` and leave the watch dirty so subsequent ticks + reruns recover cleanly.
+        let t_fail = {
+            let engine = Arc::clone(&engine);
+            let qe = Arc::clone(&qe);
+            let hub = Arc::clone(&hub);
+            let plan = plan.clone();
+            thread::spawn(move || {
+                let cancelled = std::sync::atomic::AtomicBool::new(true);
+                let tight = ExecBudgets { cancel: Some(&cancelled), ..ExecBudgets::default() };
+                let err = hub
+                    .rerun_query_watch(wid, &engine, &qe, &plan, tight, 20, 1, hash_output)
+                    .expect_err("cancelled rerun must return Err");
+                assert_eq!(err.code, ErrorCode::Cancelled);
+            })
+        };
+        let t_commit = {
+            let engine = Arc::clone(&engine);
+            let hub = Arc::clone(&hub);
+            thread::spawn(move || {
+                put_note(&engine, &hub, "n2", "b", 20);
+            })
+        };
+        t_fail.join().unwrap();
+        t_commit.join().unwrap();
+
+        let tick = hub.tick(10_000);
+        assert!(tick.due_ids.contains(&wid), "RerunAbortGuard must unstick watch after failed rerun");
+        let (out, deliver) = hub
+            .rerun_query_watch(wid, &engine, &qe, &plan, ExecBudgets::default(), 10_000, 1, hash_output)
+            .expect("recovery rerun after error must succeed");
+        assert!(deliver);
+        match out.result {
+            QueryResult::Ids(ids) => assert_eq!(ids.len(), 2),
+            other => panic!("unexpected result: {other:?}"),
+        }
+        assert!(hub.unregister_watch(wid), "unregister_watch must return true once");
+        assert!(!hub.unregister_watch(wid), "second unregister_watch must return false");
     });
 }

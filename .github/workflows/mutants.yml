@@ -28,6 +28,9 @@ on:
       shard:
         description: The one share of four to run (0 to 3), or none for all four
         required: false
+      files:
+        description: Optional space-separated Rust file paths or globs forwarded as --file filters
+        required: false
 
 permissions:
   contents: read
@@ -73,7 +76,17 @@ jobs:
         with:
           tool: cargo-mutants@27.1.0,cargo-nextest@0.9.148
       - if: steps.scope.outputs.code == 'true'
-        run: python3 scripts/mutants-in-diff.py "$BASE" 2 --shard ${{ matrix.shard }}/4
+        env:
+          MUTANT_FILES: ${{ inputs.files }}
+        run: |
+          args=("$BASE" 2 --shard "${{ matrix.shard }}/4")
+          if [ -n "$MUTANT_FILES" ]; then
+            read -ra file_globs <<< "$MUTANT_FILES"
+            for glob in "${file_globs[@]}"; do
+              args+=(--file "$glob")
+            done
+          fi
+          python3 scripts/mutants-in-diff.py "${args[@]}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always() && steps.scope.outputs.code == 'true'
         with:

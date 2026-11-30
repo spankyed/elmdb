@@ -411,3 +411,89 @@ fn strict_commit_and_adopt_resized_map_maintain_linearizability() {
         assert_eq!(store.durable_txnid(), gate.last_txnid().unwrap());
     });
 }
+
+#[test]
+fn commit_io_and_corruption_poisoning_respects_durability_mode() {
+    explore(|| {
+        // 1. Strict mode poisons on StorageError::Io and StorageError::Corrupted during commit_raw.
+        for inject_corrupted in [false, true] {
+            let store = SimKvStore::new(SimKvConfig::default());
+            let vfs = SimVfs::new(BootId([0x91; 16]));
+            let (gate, _) =
+                DurabilityGate::open(store.clone(), vfs, Path::new("/sim-commit-poison"), DurabilityMode::Strict)
+                    .expect("strict open");
+            let gate = Arc::new(gate);
+
+            let db = {
+                let mut w = gate.begin_write().expect("init");
+                let db = w.open_subdb("d", DbFlags::DEFAULT).expect("subdb");
+                w.put(db, b"a", b"1").expect("put");
+                w.commit().expect("commit");
+                db
+            };
+
+            if inject_corrupted {
+                store.inject_commit_corruption_failures(1);
+            } else {
+                store.inject_commit_io_failures(1);
+            }
+
+            let t_fail = {
+                let gate = Arc::clone(&gate);
+                thread::spawn(move || {
+                    let mut w = gate.begin_write().expect("begin write");
+                    w.put(db, b"b", b"2").expect("put");
+                    let err = w.commit().expect_err("injected commit failure must error");
+                    if inject_corrupted {
+                        assert!(matches!(err, StorageError::Corrupted(_)), "expected Corrupted, got {err:?}");
+                    } else {
+                        assert!(
+                            matches!(err, StorageError::DurabilityFailed(_)),
+                            "expected DurabilityFailed, got {err:?}"
+                        );
+                    }
+                })
+            };
+            let t_probe = {
+                let gate = Arc::clone(&gate);
+                thread::spawn(move || {
+                    let _ = gate.begin_read();
+                })
+            };
+            t_fail.join().unwrap();
+            t_probe.join().unwrap();
+
+            assert!(gate.is_poisoned(), "Strict gate must be poisoned after commit error");
+            assert!(gate.begin_read().is_err(), "poisoned gate must reject reads");
+        }
+
+        // 2. Unsafe mode surfaces the error WITHOUT poisoning the gate.
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x92; 16]));
+        let (gate, _) =
+            DurabilityGate::open(store.clone(), vfs, Path::new("/sim-unsafe-commit"), DurabilityMode::Unsafe)
+                .expect("unsafe open");
+        let gate = Arc::new(gate);
+        let db = {
+            let mut w = gate.begin_write().expect("init");
+            let db = w.open_subdb("d", DbFlags::DEFAULT).expect("subdb");
+            w.commit().expect("commit");
+            db
+        };
+        store.inject_commit_io_failures(1);
+        let t_err = {
+            let gate = Arc::clone(&gate);
+            thread::spawn(move || {
+                let mut w = gate.begin_write().expect("begin");
+                w.put(db, b"x", b"1").expect("put");
+                let err = w.commit().expect_err("injected io error");
+                assert!(matches!(err, StorageError::Io(_)));
+            })
+        };
+        t_err.join().unwrap();
+        assert!(!gate.is_poisoned(), "Unsafe gate must not poison on commit error");
+        let mut w = gate.begin_write().expect("subsequent write must succeed");
+        w.put(db, b"y", b"2").expect("put");
+        w.commit().expect("subsequent commit must succeed");
+    });
+}

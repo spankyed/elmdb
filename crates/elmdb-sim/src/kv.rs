@@ -147,6 +147,8 @@ struct StoreInner {
     /// Set on `crash_power_loss()` if `durable_tree_corrupted` was `true`: meta page still reports
     /// `durable`'s `txnid`/`roots_sha256`, while reading tree pages fails with `StorageError::Corrupted`.
     tree_corrupted_after_crash: bool,
+    fail_next_commit_io: u32,
+    fail_next_commit_corrupted: u32,
 }
 
 impl StoreInner {
@@ -196,6 +198,8 @@ impl SimKvStore {
                 durable_freed_at: None,
                 durable_tree_corrupted: false,
                 tree_corrupted_after_crash: false,
+                fail_next_commit_io: 0,
+                fail_next_commit_corrupted: 0,
             })),
             map_gate: Arc::new(MapGate::new_in_scope(lock_scope, ())),
             fail_next_sync: Arc::new(AtomicU32::new(0)),
@@ -249,6 +253,16 @@ impl SimKvStore {
     /// Simulates a cross-process peer commit landing just before the next `active_receipt`.
     pub fn inject_peer_commit_on_receipt(&self, count: u32) {
         self.peer_commit_on_next_receipt.store(count, AtomicOrdering::Release);
+    }
+
+    /// Injects `count` upcoming `StorageError::Io` failures on `commit_raw()`.
+    pub fn inject_commit_io_failures(&self, count: u32) {
+        self.inner.lock().fail_next_commit_io = count;
+    }
+
+    /// Injects `count` upcoming `StorageError::Corrupted` failures on `commit_raw()`.
+    pub fn inject_commit_corruption_failures(&self, count: u32) {
+        self.inner.lock().fail_next_commit_corrupted = count;
     }
 
     /// Number of successful `sync` / `sync_under_write` flushes executed on this store.
@@ -717,6 +731,18 @@ impl KvWrite for SimRwTxn {
         }
         let receipt = CommitReceipt { txnid: final_snap.txnid, roots_sha256: final_snap.roots_sha256() };
         let mut inner = self.inner.lock();
+        if inner.fail_next_commit_corrupted > 0 {
+            inner.fail_next_commit_corrupted -= 1;
+            inner.writer_active = false;
+            self.finished = true;
+            return Err(StorageError::Corrupted("injected commit corruption".into()));
+        }
+        if inner.fail_next_commit_io > 0 {
+            inner.fail_next_commit_io -= 1;
+            inner.writer_active = false;
+            self.finished = true;
+            return Err(StorageError::Io(std::io::Error::other("injected commit io failure")));
+        }
         if was_dirty && inner.durable.txnid > 0 {
             let freed_at = *inner.durable_freed_at.get_or_insert(final_snap.txnid);
             // LMDB keeps 2 meta slots, so pages freed at `freed_at` become eligible for freelist
@@ -953,5 +979,45 @@ impl SimKvStore {
             inner.committed = Arc::new(next);
         }
         Ok(SimStagedPin { txnid: inner.committed.txnid, _marker: PhantomData })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use elmdb_storage::{BootId, DbFlags, DurabilityGate, DurabilityMode, StorageError};
+
+    use super::{SimKvConfig, SimKvStore};
+    use crate::SimVfs;
+
+    #[test]
+    fn commit_fault_injections_decrement_and_recover_cleanly() {
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x77; 16]));
+        let (gate, _) =
+            DurabilityGate::open(store.clone(), vfs, Path::new("/sim-kv-faults"), DurabilityMode::Unsafe).unwrap();
+
+        store.inject_commit_io_failures(1);
+        let mut w1 = gate.begin_write().unwrap();
+        let db = w1.open_subdb("d", DbFlags::DEFAULT).unwrap();
+        w1.put(db, b"a", b"1").unwrap();
+        assert!(matches!(w1.commit(), Err(StorageError::Io(_))));
+
+        // Second commit succeeds once the 1 injected Io fault is consumed.
+        let mut w2 = gate.begin_write().unwrap();
+        let db = w2.open_subdb("d", DbFlags::DEFAULT).unwrap();
+        w2.put(db, b"a", b"1").unwrap();
+        assert!(w2.commit().is_ok());
+
+        store.inject_commit_corruption_failures(1);
+        let mut w3 = gate.begin_write().unwrap();
+        w3.put(db, b"b", b"2").unwrap();
+        assert!(matches!(w3.commit(), Err(StorageError::Corrupted(_))));
+
+        // Subsequent commit succeeds once the 1 injected Corrupted fault is consumed.
+        let mut w4 = gate.begin_write().unwrap();
+        w4.put(db, b"b", b"2").unwrap();
+        assert!(w4.commit().is_ok());
     }
 }
