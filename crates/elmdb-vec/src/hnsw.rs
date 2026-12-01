@@ -2720,14 +2720,39 @@ mod phase3_hnsw_unit_tests {
         //    whereas plain `Trash` -> `Restore` WITHOUT source edit preserves and restores them!
         {
             let (eng, reg, idx_id, k1, k2, k3) = make_vec_engine();
-            // d1: editing non-source field `"note"` on a drained live entity MUST preserve its primary embedding
-            // AND leave `pending_count == 0` (kills `!was_live && before.is_some()` and `was_live && source_changed` mutants!).
-            eng.execute_batch(&[WireOp::Patch {
-                target: EntityTarget::ExternalId("d1".into()),
-                fields: vec![("note".into(), CanonicalValue::String("unrelated-edit".into()))],
-            }])
-            .unwrap();
+            // d1: directly invoke `VectorProjection::apply_entity_delta` for a live entity with a non-source
+            // field edit (`changed_fields` = `"note"`, NOT `"title"`) so `ProjectionRegistry`'s field-mask filter
+            // cannot short-circuit the call — MUST preserve primary embedding AND keep `pending_count == 0`
+            // (kills `!was_live && before.is_some()` and `was_live && source_changed` mutants at lines 1949 & 1958)!
             {
+                let (ro, sc) = eng.begin_read_pinned().unwrap();
+                let before_row = elmdb_engine::read_packed_row(&ro, &eng.dbs(), k1).unwrap().unwrap();
+                let note_fid = sc.type_by_name("Doc").unwrap().field_by_name("note").unwrap().id;
+                drop(ro);
+                let mut non_source_mask = elmdb_engine::FieldMask::empty();
+                non_source_mask.insert(note_fid);
+                let delta = elmdb_engine::EntityDelta {
+                    key: k1,
+                    type_id: before_row.header.type_id,
+                    before: Some(before_row.clone()),
+                    after: Some(before_row),
+                    changed_fields: non_source_mask,
+                    liveness_changed: false,
+                };
+                eng.run_maintenance_write(|txn, sc, dbs| {
+                    let def = &sc.indexes[0];
+                    let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                    <VectorProjection as ExternalProjection<SimKvStore, SimVfs>>::apply_entity_delta(
+                        &VectorProjection,
+                        txn,
+                        sc,
+                        dbs,
+                        def,
+                        db,
+                        &delta,
+                    )
+                })
+                .unwrap();
                 let (ro, sc) = eng.begin_read_pinned().unwrap();
                 let db = eng
                     .gate()
@@ -3077,12 +3102,20 @@ mod phase3_hnsw_unit_tests {
                 .is_empty()
             );
         }
-        // b) >16 corruptions cap strictly at MAX_MISMATCHES = 16 (kills `< -> <=` at line 2059).
+        // b) >16 corruptions cap strictly at MAX_MISMATCHES = 16 even when a single node triggers
+        //    multiple `push_mismatch` calls right across the 15 -> 16 -> 17 boundary (kills `< -> <=` at line 2059).
         assert_eq!(
             check_corrupt(&|t, db, _, _, _| {
-                for i in 100u32..120u32 {
+                // 15 corrupt nodes -> 15 mismatches; then node 115 has BOTH `nid >= next_node_id` (16th)
+                // AND `quantization mismatch` (would be 17th if `<` mutated to `<=`) in the SAME iteration!
+                for i in 100u32..115u32 {
                     t.put(db, &node_key(i), b"bad").unwrap();
                 }
+                let mut multi_bad = load_node(t, db, 0, 4).unwrap();
+                multi_bad.vec = QuantVec::from_f32(&[1.0, 0.0, 0.0, 0.0], Quantization::Sq4);
+                multi_bad.level = 9;
+                multi_bad.neighbors = vec![vec![]; 10];
+                t.put(db, &node_key(115), &multi_bad.encode()).unwrap();
             })
             .len(),
             16

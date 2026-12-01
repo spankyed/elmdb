@@ -5638,6 +5638,17 @@ mod projected_read_tests {
             .iter()
             .any(|m| m.contains("corrupt adj_out/in"))
         );
+        // Valid 19-byte key with short value (kills `k.len() != 19 || v.len() != 16 -> &&` at line 4867).
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.put(d.adj, &adj_key(TAG_ADJ_IN, EntityKey(2), RelKindId(1), RelKey(1)), b"x").unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("corrupt adj_out/in"))
+        );
         assert!(
             check_with(
                 &|t, _, d| {
@@ -5658,13 +5669,31 @@ mod projected_read_tests {
             .iter()
             .any(|m| m.contains("adj entry mismatches rel"))
         );
-        // Same kind and same `(node, peer)` pair, differing ONLY in weight (kills `|| -> &&` at line 4885).
+        // Same kind and same `(node, peer)` pair, differing ONLY in weight (kills outer `|| -> &&`).
         assert!(
             check_with(
                 &|t, _, d| {
                     let mut val = [0u8; 16];
                     val[0..8].copy_from_slice(&EntityKey(1).to_be_bytes());
                     val[8..16].copy_from_slice(&9.5f64.to_bits().to_le_bytes());
+                    t.put(d.adj, &adj_key(TAG_ADJ_IN, EntityKey(2), RelKindId(1), RelKey(1)), &val).unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("adj entry mismatches rel"))
+        );
+        // Same kind and same weight, differing ONLY in `peer` (kills `edge.kind != kind || expected_pair != ... -> &&` at 4885).
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    let orig = t
+                        .get(d.adj, &adj_key(TAG_ADJ_IN, EntityKey(2), RelKindId(1), RelKey(1)))
+                        .unwrap()
+                        .unwrap()
+                        .to_vec();
+                    let mut val = orig;
+                    val[0..8].copy_from_slice(&EntityKey(99).to_be_bytes());
                     t.put(d.adj, &adj_key(TAG_ADJ_IN, EntityKey(2), RelKindId(1), RelKey(1)), &val).unwrap();
                 },
                 16
@@ -5758,13 +5787,12 @@ mod projected_read_tests {
             .any(|m| m.contains("unknown tag"))
         );
 
-        // `max_mismatches` cap honored cleanly across sections!
+        // `max_mismatches` cap honored cleanly even when ONE entity triggers TWO `push` calls in the
+        // same loop iteration before the loop's `>= max_mismatches` check (kills `< -> <=` at line 4681)!
         let capped = check_with(
             &|t, _, d| {
-                t.put(d.ext_id, b"g1", &901u64.to_le_bytes()).unwrap();
-                t.put(d.ext_id, b"g2", &902u64.to_le_bytes()).unwrap();
-                t.put(d.blobs, &blob_key(EntityKey(99), FieldId(1)), b"x").unwrap();
-                t.put(d.adj, &[0xFE, 1], b"").unwrap();
+                t.del(d.ext_id, b"a").unwrap();
+                t.del(d.adj, &type_list_key(TypeId(1), EntityKey(1))).unwrap();
             },
             1,
         );
