@@ -3979,10 +3979,10 @@ fn write_commit_summary<S: KvStore, V: Vfs>(
             let mut cur = txn.cursor(dbs.commit_log)?;
             let mut entry = cur.seek_ge(&[TAG_COMMIT_SUMMARY])?;
             while let Some((k, _)) = entry {
-                if k.first() != Some(&TAG_COMMIT_SUMMARY) || k.len() < 9 {
+                let Some(seq_bytes) = k.get(1..9) else {
                     break;
-                }
-                let s = u64::from_be_bytes(k[1..9].try_into().expect("8"));
+                };
+                let s = u64::from_be_bytes(seq_bytes.try_into().expect("8"));
                 if s >= cutoff {
                     break;
                 }
@@ -4789,5 +4789,104 @@ mod projected_read_tests {
         let txnid_before = gate.last_txnid().unwrap();
         let (_dbs2, _schema2, _pool2) = finish_open_under_write_lock(&gate).unwrap();
         assert_eq!(gate.last_txnid().unwrap(), txnid_before, "concurrent open must not commit a redundant write txn");
+
+        // 4. `validate_field_kind_with_resolver`: Timestamp-from-Int, Integer safe-range Int & Float guards, Enum membership!
+        let mut no_ref = |_targets: &[TypeId], _ext: &str| -> Result<EntityKey> {
+            Err(ElmdbError::new(ErrorCode::EntityNotFound, "unused"))
+        };
+        assert_eq!(
+            validate_field_kind_with_resolver(
+                &FieldKind::Timestamp,
+                &CanonicalValue::Int(12_345),
+                "ts",
+                false,
+                &mut no_ref
+            )
+            .unwrap(),
+            CanonicalValue::Timestamp { ms: 12_345, ns: 0 }
+        );
+        assert_eq!(
+            validate_field_kind_with_resolver(
+                &FieldKind::Integer,
+                &CanonicalValue::Int(9_007_199_254_740_992),
+                "i",
+                false,
+                &mut no_ref
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ValidationFailed
+        );
+        assert_eq!(
+            validate_field_kind_with_resolver(
+                &FieldKind::Integer,
+                &CanonicalValue::Int(-9_007_199_254_740_992),
+                "i",
+                false,
+                &mut no_ref
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ValidationFailed
+        );
+        assert_eq!(
+            validate_field_kind_with_resolver(
+                &FieldKind::Integer,
+                &CanonicalValue::Float(-42.0),
+                "i",
+                false,
+                &mut no_ref
+            )
+            .unwrap(),
+            CanonicalValue::Int(-42)
+        );
+        assert_eq!(
+            validate_field_kind_with_resolver(
+                &FieldKind::Integer,
+                &CanonicalValue::Float(1.5),
+                "i",
+                false,
+                &mut no_ref
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ValidationFailed
+        );
+        assert_eq!(
+            validate_field_kind_with_resolver(
+                &FieldKind::Integer,
+                &CanonicalValue::Float(9_007_199_254_740_992.0),
+                "i",
+                false,
+                &mut no_ref
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ValidationFailed
+        );
+        assert_eq!(
+            validate_field_kind_with_resolver(
+                &FieldKind::Integer,
+                &CanonicalValue::Float(-9_007_199_254_740_992.0),
+                "i",
+                false,
+                &mut no_ref
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ValidationFailed
+        );
+        let en = FieldKind::Enum(vec!["open".into(), "closed".into()]);
+        assert_eq!(
+            validate_field_kind_with_resolver(&en, &CanonicalValue::String("open".into()), "st", false, &mut no_ref)
+                .unwrap(),
+            CanonicalValue::String("open".into())
+        );
+        assert_eq!(
+            validate_field_kind_with_resolver(&en, &CanonicalValue::String("other".into()), "st", false, &mut no_ref)
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationFailed
+        );
     }
 }

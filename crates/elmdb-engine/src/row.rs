@@ -151,12 +151,12 @@ pub fn encode_row(row: &PackedRow) -> Result<EncodedRow> {
             .collect();
         order.sort_by_key(|a| std::cmp::Reverse(a.1));
         for (idx, len) in order {
-            if inline_total <= MAX_INLINE_ROW_BYTES {
-                break;
-            }
             if let Some(slot) = encoded_fields.get_mut(idx) {
                 inline_total = inline_total.saturating_sub(len);
                 slot.2 = true;
+            }
+            if inline_total <= MAX_INLINE_ROW_BYTES {
+                break;
             }
         }
         if inline_total > MAX_INLINE_ROW_BYTES && !extra_buf.is_empty() && !extra_spilled {
