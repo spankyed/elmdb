@@ -1151,7 +1151,7 @@ impl Database {
     pub fn next_counter(&self, #[napi(ts_arg_type = "string")] name: napi::JsString<'_>) -> Result<f64, Code> {
         self.health.guarded("Database.nextCounter", || {
             let name = strict_str(name)?;
-            let val = self.inner.next_counter(&name).map_err(to_js)?;
+            let val = self.inner.next_counter_bounded(&name, MAX_SAFE_JS_U64).map_err(to_js)?;
             counter_to_js_safe(val)
         })
     }

@@ -50,6 +50,7 @@ pub enum ErrorCode {
     AlreadyExists = 39,
     Panicked = 40,
     AlreadyLoaded = 41,
+    TxnFull = 42,
 }
 
 impl ErrorCode {
@@ -95,6 +96,7 @@ impl ErrorCode {
         Self::AlreadyExists,
         Self::Panicked,
         Self::AlreadyLoaded,
+        Self::TxnFull,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -140,6 +142,7 @@ impl ErrorCode {
             Self::AlreadyExists => "ALREADY_EXISTS",
             Self::Panicked => "PANICKED",
             Self::AlreadyLoaded => "ALREADY_LOADED",
+            Self::TxnFull => "TXN_FULL",
         }
     }
 
@@ -194,9 +197,8 @@ impl From<StorageError> for ElmdbError {
         let code = match &err {
             StorageError::NotFound => ErrorCode::EntityNotFound,
             StorageError::KeyExist => ErrorCode::EntityAlreadyExists,
-            StorageError::MapFull { .. } | StorageError::DbsFull { .. } | StorageError::TxnFull => {
-                ErrorCode::StorageFull
-            }
+            StorageError::MapFull { .. } | StorageError::DbsFull { .. } => ErrorCode::StorageFull,
+            StorageError::TxnFull => ErrorCode::TxnFull,
             StorageError::DatabaseLocked(_) => ErrorCode::DatabaseLocked,
             StorageError::ReadOnly => ErrorCode::ReadOnly,
             StorageError::ReadersFull => ErrorCode::ResourceLimit,
@@ -224,6 +226,10 @@ mod tests {
     fn error_code_as_str_matches_protocol_names() {
         assert_eq!(ErrorCode::InvalidArgument.as_str(), "INVALID_ARGUMENT");
         assert_eq!(ErrorCode::AlreadyLoaded.as_str(), "ALREADY_LOADED");
+        assert_eq!(ErrorCode::TxnFull.as_str(), "TXN_FULL");
+        let txn_full = super::ElmdbError::from(elmdb_storage::StorageError::TxnFull);
+        assert_eq!(txn_full.code, ErrorCode::TxnFull);
+        assert!(!txn_full.is_map_full());
         let ts = ErrorCode::ts_type_definition();
         for code in ErrorCode::ALL {
             assert!(!code.as_str().is_empty());

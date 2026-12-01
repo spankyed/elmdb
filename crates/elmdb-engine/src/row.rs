@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 //! Hybrid Packed-Row + 4 KiB out-of-line blob encoding (`PackedRow`) and `PackedEdge`.
 //!
 //! Layout guarantees:
@@ -15,6 +17,7 @@ use std::collections::BTreeMap;
 
 use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode, Result, decode_value, encode_value};
 
+use crate::catalog::TypeDef;
 use crate::ids::{EntityKey, FieldId, RelKey, RelKindId, TypeId};
 
 /// Maximum UTF-8 byte length of an external entity ID (`ext_id` sub-DB ceiling).
@@ -140,15 +143,21 @@ pub fn encode_row(row: &PackedRow) -> Result<EncodedRow> {
 
     // 3. Enforce 16 KiB total inline row cap by spilling largest inline declared fields first.
     if inline_total > MAX_INLINE_ROW_BYTES {
-        let mut order: Vec<usize> =
-            encoded_fields.iter().enumerate().filter(|(_, (_, _, spilled))| !*spilled).map(|(i, _)| i).collect();
-        order.sort_by(|&a, &b| encoded_fields[b].1.len().cmp(&encoded_fields[a].1.len()));
-        for idx in order {
+        let mut order: Vec<(usize, usize)> = encoded_fields
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, _, spilled))| !*spilled)
+            .map(|(i, (_, bytes, _))| (i, bytes.len()))
+            .collect();
+        order.sort_by_key(|a| std::cmp::Reverse(a.1));
+        for (idx, len) in order {
             if inline_total <= MAX_INLINE_ROW_BYTES {
                 break;
             }
-            inline_total = inline_total.saturating_sub(encoded_fields[idx].1.len());
-            encoded_fields[idx].2 = true;
+            if let Some(slot) = encoded_fields.get_mut(idx) {
+                inline_total = inline_total.saturating_sub(len);
+                slot.2 = true;
+            }
         }
         if inline_total > MAX_INLINE_ROW_BYTES && !extra_buf.is_empty() && !extra_spilled {
             extra_spilled = true;
@@ -246,37 +255,91 @@ pub fn encode_row(row: &PackedRow) -> Result<EncodedRow> {
     Ok(EncodedRow { row_bytes, blobs, blob_field_ids })
 }
 
+/// Checked cursor over untrusted row/edge/blob bytes (zero raw slice indexing).
+struct ByteCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ByteCursor<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn take(&mut self, n: usize, err_msg: &'static str) -> Result<&'a [u8]> {
+        let end = self.pos.checked_add(n).ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, err_msg))?;
+        let slice = self.buf.get(self.pos..end).ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, err_msg))?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn take_array<const N: usize>(&mut self, err_msg: &'static str) -> Result<[u8; N]> {
+        self.take(N, err_msg)?.try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, err_msg))
+    }
+
+    fn read_u8(&mut self, err_msg: &'static str) -> Result<u8> {
+        let [b] = self.take_array::<1>(err_msg)?;
+        Ok(b)
+    }
+
+    fn read_u16(&mut self, err_msg: &'static str) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.take_array::<2>(err_msg)?))
+    }
+
+    fn read_u32(&mut self, err_msg: &'static str) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.take_array::<4>(err_msg)?))
+    }
+
+    fn read_u64(&mut self, err_msg: &'static str) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.take_array::<8>(err_msg)?))
+    }
+
+    fn read_i64(&mut self, err_msg: &'static str) -> Result<i64> {
+        Ok(i64::from_le_bytes(self.take_array::<8>(err_msg)?))
+    }
+
+    fn remaining(&self) -> &'a [u8] {
+        self.buf.get(self.pos..).unwrap_or(&[])
+    }
+}
+
+fn read_dir_entry(dir: &[u8], idx: usize) -> Result<(FieldId, u8, usize)> {
+    let off = idx.checked_mul(8).ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "FieldDir offset overflow"))?;
+    let entry: [u8; 8] = dir
+        .get(off..off.saturating_add(8))
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated FieldDir"))?;
+    let fid = FieldId(u16::from_le_bytes([entry[0], entry[1]]));
+    let fflags = entry[3];
+    let val_off = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]) as usize;
+    Ok((fid, fflags, val_off))
+}
+
 /// Decodes ONLY the fixed header + `ext_id` of a `PackedRow` (zero decompression, zero field decoding!).
 pub fn decode_row_header(bytes: &[u8]) -> Result<(RowHeader, usize)> {
-    if bytes.len() < 40 {
-        return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated PackedRow header"));
-    }
-    let type_id = TypeId(u16::from_le_bytes([bytes[0], bytes[1]]));
-    let flags = u16::from_le_bytes([bytes[2], bytes[3]]);
-    let field_count = u16::from_le_bytes([bytes[4], bytes[5]]);
-    let ext_len = usize::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+    let mut cur = ByteCursor::new(bytes);
+    let type_id = TypeId(cur.read_u16("truncated PackedRow header")?);
+    let flags = cur.read_u16("truncated PackedRow header")?;
+    let field_count = cur.read_u16("truncated PackedRow header")?;
+    let ext_len = usize::from(cur.read_u16("truncated PackedRow header")?);
     if ext_len == 0 || ext_len > MAX_EXT_ID_BYTES {
         return Err(ElmdbError::new(
             ErrorCode::Corrupted,
             format!("corrupt external_id length {ext_len} in PackedRow"),
         ));
     }
-    let updated_seq = u64::from_le_bytes(bytes[8..16].try_into().expect("8 bytes"));
-    let created_at_ms = i64::from_le_bytes(bytes[16..24].try_into().expect("8 bytes"));
-    let updated_at_ms = i64::from_le_bytes(bytes[24..32].try_into().expect("8 bytes"));
-    let trashed_at_ms = i64::from_le_bytes(bytes[32..40].try_into().expect("8 bytes"));
-
-    let payload_offset = 40 + ext_len;
-    if bytes.len() < payload_offset {
-        return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated PackedRow external_id"));
-    }
-    let ext_id = std::str::from_utf8(&bytes[40..payload_offset])
+    let updated_seq = cur.read_u64("truncated PackedRow header")?;
+    let created_at_ms = cur.read_i64("truncated PackedRow header")?;
+    let updated_at_ms = cur.read_i64("truncated PackedRow header")?;
+    let trashed_at_ms = cur.read_i64("truncated PackedRow header")?;
+    let ext_bytes = cur.take(ext_len, "truncated PackedRow external_id")?;
+    let ext_id = std::str::from_utf8(ext_bytes)
         .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid UTF-8 external_id in PackedRow"))?
         .to_owned();
 
     Ok((
         RowHeader { type_id, flags, field_count, ext_id, updated_seq, created_at_ms, updated_at_ms, trashed_at_ms },
-        payload_offset,
+        cur.pos,
     ))
 }
 
@@ -329,7 +392,10 @@ fn decompress_zstd_bounded(compressed: &[u8], expected_len: usize, max_bytes: us
             // (and rejecting any extra decompressed byte via the no-progress guard below).
             let step = (expected_len - out.len()).min(ZSTD_CHUNK_CAP);
             out.reserve_exact(step);
-            let mut input = InBuffer::around(&compressed[in_pos..]);
+            let in_slice = compressed
+                .get(in_pos..)
+                .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "zstd input offset out of bounds"))?;
+            let mut input = InBuffer::around(in_slice);
             let mut output = OutBuffer::around_pos(&mut out, before.1);
             let remaining = dec
                 .run(&mut input, &mut output)
@@ -356,11 +422,9 @@ fn decompress_payload(flags: u16, raw: &[u8]) -> Result<std::borrow::Cow<'_, [u8
     if (flags & FLAG_ROW_ZSTD) == 0 {
         return Ok(std::borrow::Cow::Borrowed(raw));
     }
-    if raw.len() < 4 {
-        return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated zstd row payload"));
-    }
-    let orig_len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
-    let decompressed = decompress_zstd_bounded(&raw[4..], orig_len, MAX_DECOMPRESSED_BYTES)?;
+    let mut cur = ByteCursor::new(raw);
+    let orig_len = cur.read_u32("truncated zstd row payload")? as usize;
+    let decompressed = decompress_zstd_bounded(cur.remaining(), orig_len, MAX_DECOMPRESSED_BYTES)?;
     Ok(std::borrow::Cow::Owned(decompressed))
 }
 
@@ -370,25 +434,22 @@ where
     F: FnMut(FieldId) -> Result<Option<Vec<u8>>>,
 {
     let (header, payload_offset) = decode_row_header(bytes)?;
-    let payload = decompress_payload(header.flags, &bytes[payload_offset..])?;
+    let raw_payload = bytes
+        .get(payload_offset..)
+        .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated PackedRow payload"))?;
+    let payload = decompress_payload(header.flags, raw_payload)?;
     let count = usize::from(header.field_count);
     let dir_end = count * 8;
-    if payload.len() < dir_end {
-        return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated FieldDir"));
-    }
-    let dir = &payload[..dir_end];
+    let dir = payload.get(..dir_end).ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated FieldDir"))?;
     let mut lo = 0usize;
     let mut hi = count;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let off = mid * 8;
-        let fid = u16::from_le_bytes([dir[off], dir[off + 1]]);
-        match fid.cmp(&target.0) {
+        let (fid, fflags, val_off) = read_dir_entry(dir, mid)?;
+        match fid.0.cmp(&target.0) {
             std::cmp::Ordering::Less => lo = mid + 1,
             std::cmp::Ordering::Greater => hi = mid,
             std::cmp::Ordering::Equal => {
-                let fflags = dir[off + 3];
-                let val_off = u32::from_le_bytes([dir[off + 4], dir[off + 5], dir[off + 6], dir[off + 7]]) as usize;
                 if (fflags & FIELD_FLAG_BLOB) != 0 {
                     let raw_blob = load_blob(target)?.ok_or_else(|| {
                         ElmdbError::new(ErrorCode::Corrupted, format!("missing blob for field {target:?}"))
@@ -400,10 +461,14 @@ where
                     }
                     return Ok(Some(val));
                 }
-                if val_off < dir_end || val_off >= payload.len() {
+                if val_off < dir_end {
                     return Err(ElmdbError::new(ErrorCode::Corrupted, "FieldDir offset out of bounds"));
                 }
-                let (val, _) = decode_value(&payload[val_off..])?;
+                let val_slice = payload
+                    .get(val_off..)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "FieldDir offset out of bounds"))?;
+                let (val, _) = decode_value(val_slice)?;
                 return Ok(Some(val));
             }
         }
@@ -434,12 +499,13 @@ where
     P: Fn(FieldId) -> bool,
 {
     let (header, payload_offset) = decode_row_header(bytes)?;
-    let payload = decompress_payload(header.flags, &bytes[payload_offset..])?;
+    let raw_payload = bytes
+        .get(payload_offset..)
+        .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated PackedRow payload"))?;
+    let payload = decompress_payload(header.flags, raw_payload)?;
     let count = usize::from(header.field_count);
     let dir_end = count * 8;
-    if payload.len() < dir_end {
-        return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated FieldDir"));
-    }
+    let dir = payload.get(..dir_end).ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated FieldDir"))?;
 
     let mut extra = BTreeMap::new();
     let values_base = if header.has_extra() {
@@ -452,23 +518,18 @@ where
             }
             dir_end
         } else {
-            let len_end = dir_end
-                .checked_add(4)
-                .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "extra len offset overflow"))?;
-            if payload.len() < len_end {
-                return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated ExtraFields length"));
-            }
-            let extra_len = u32::from_le_bytes(payload[dir_end..len_end].try_into().expect("4")) as usize;
-            let extra_end = len_end
-                .checked_add(extra_len)
-                .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "extra payload offset overflow"))?;
-            let extra_slice = payload
-                .get(len_end..extra_end)
-                .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated ExtraFields payload"))?;
+            let extra_tail = payload
+                .get(dir_end..)
+                .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated ExtraFields length"))?;
+            let mut ecur = ByteCursor::new(extra_tail);
+            let extra_len = ecur.read_u32("truncated ExtraFields length")? as usize;
+            let extra_slice = ecur.take(extra_len, "truncated ExtraFields payload")?;
             if include_extra {
                 decode_extra_slice(extra_slice, &mut extra)?;
             }
-            extra_end
+            dir_end
+                .checked_add(ecur.pos)
+                .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "extra payload offset overflow"))?
         }
     } else {
         dir_end
@@ -476,14 +537,10 @@ where
 
     let mut fields = BTreeMap::new();
     for i in 0..count {
-        let off = i * 8;
-        let fid = FieldId(u16::from_le_bytes([payload[off], payload[off + 1]]));
+        let (fid, fflags, val_off) = read_dir_entry(dir, i)?;
         if !include(fid) {
             continue;
         }
-        let fflags = payload[off + 3];
-        let val_off =
-            u32::from_le_bytes([payload[off + 4], payload[off + 5], payload[off + 6], payload[off + 7]]) as usize;
         let val = if (fflags & FIELD_FLAG_BLOB) != 0 {
             let raw_blob = load_blob(fid)?
                 .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("missing blob for field {fid:?}")))?;
@@ -494,10 +551,14 @@ where
             }
             v
         } else {
-            if val_off < values_base || val_off >= payload.len() {
+            if val_off < values_base {
                 return Err(ElmdbError::new(ErrorCode::Corrupted, "FieldDir offset out of bounds"));
             }
-            decode_value(&payload[val_off..])?.0
+            let val_slice = payload
+                .get(val_off..)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "FieldDir offset out of bounds"))?;
+            decode_value(val_slice)?.0
         };
         fields.insert(fid, val);
     }
@@ -506,35 +567,22 @@ where
 }
 
 fn decode_extra_slice(extra_slice: &[u8], out: &mut BTreeMap<String, CanonicalValue>) -> Result<()> {
-    if extra_slice.len() < 4 {
-        return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated ExtraFields count"));
-    }
-    let extra_count = u32::from_le_bytes(extra_slice[0..4].try_into().expect("4")) as usize;
-    let mut pos = 4usize;
+    let mut cur = ByteCursor::new(extra_slice);
+    let extra_count = cur.read_u32("truncated ExtraFields count")? as usize;
     for _ in 0..extra_count {
-        let klen_end =
-            pos.checked_add(4).ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "extra key len overflow"))?;
-        if klen_end > extra_slice.len() {
-            return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated extra key len"));
-        }
-        let klen = u32::from_le_bytes(extra_slice[pos..klen_end].try_into().expect("4")) as usize;
-        pos = klen_end;
-        let key_end =
-            pos.checked_add(klen).ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "extra key end overflow"))?;
-        let key_bytes = extra_slice
-            .get(pos..key_end)
-            .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated extra key"))?;
+        let klen = cur.read_u32("truncated extra key len")? as usize;
+        let key_bytes = cur.take(klen, "truncated extra key")?;
         let key = std::str::from_utf8(key_bytes)
             .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid UTF-8 extra key"))?
             .to_owned();
-        pos = key_end;
-        let (val, consumed) = decode_value(&extra_slice[pos..])?;
-        pos = pos
+        let (val, consumed) = decode_value(cur.remaining())?;
+        cur.pos = cur
+            .pos
             .checked_add(consumed)
             .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "extra value offset overflow"))?;
         out.insert(key, val);
     }
-    if pos != extra_slice.len() {
+    if cur.pos != extra_slice.len() {
         return Err(ElmdbError::new(ErrorCode::Corrupted, "trailing bytes in ExtraFields"));
     }
     Ok(())
@@ -546,29 +594,30 @@ pub fn blob_field_ids_of(bytes: &[u8]) -> Result<Vec<FieldId>> {
     if !header.has_blobs() {
         return Ok(Vec::new());
     }
-    let payload = decompress_payload(header.flags, &bytes[payload_offset..])?;
+    let raw_payload = bytes
+        .get(payload_offset..)
+        .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated PackedRow payload"))?;
+    let payload = decompress_payload(header.flags, raw_payload)?;
     let count = usize::from(header.field_count);
+    let dir_end = count * 8;
+    let dir = payload.get(..dir_end).ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated FieldDir"))?;
     let mut out = Vec::new();
     if header.extra_spilled() {
         out.push(EXTRA_BLOB_FIELD_ID);
     }
     for i in 0..count {
-        let off = i * 8;
-        if off + 8 > payload.len() {
-            return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated FieldDir"));
-        }
-        if (payload[off + 3] & FIELD_FLAG_BLOB) != 0 {
-            out.push(FieldId(u16::from_le_bytes([payload[off], payload[off + 1]])));
+        let (fid, fflags, _) = read_dir_entry(dir, i)?;
+        if (fflags & FIELD_FLAG_BLOB) != 0 {
+            out.push(fid);
         }
     }
     Ok(out)
 }
 
 pub fn blob_key(entity: EntityKey, field: FieldId) -> [u8; 10] {
-    let mut k = [0u8; 10];
-    k[0..8].copy_from_slice(&entity.to_be_bytes());
-    k[8..10].copy_from_slice(&field.0.to_be_bytes());
-    k
+    let e = entity.to_be_bytes();
+    let f = field.0.to_be_bytes();
+    [e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], f[0], f[1]]
 }
 
 fn compress_blob(raw: &[u8]) -> Result<Vec<u8>> {
@@ -590,25 +639,21 @@ fn compress_blob(raw: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn decompress_blob(stored: &[u8]) -> Result<Vec<u8>> {
-    if stored.is_empty() {
-        return Err(ElmdbError::new(ErrorCode::Corrupted, "empty blob record"));
-    }
-    match stored[0] {
+    let mut cur = ByteCursor::new(stored);
+    match cur.read_u8("empty blob record")? {
         0x00 => {
-            if stored.len() - 1 > MAX_DECOMPRESSED_BYTES {
+            let body = cur.remaining();
+            if body.len() > MAX_DECOMPRESSED_BYTES {
                 return Err(ElmdbError::new(
                     ErrorCode::Corrupted,
-                    format!("uncompressed blob length {} exceeds max {MAX_DECOMPRESSED_BYTES}", stored.len() - 1),
+                    format!("uncompressed blob length {} exceeds max {MAX_DECOMPRESSED_BYTES}", body.len()),
                 ));
             }
-            Ok(stored[1..].to_vec())
+            Ok(body.to_vec())
         }
         0x01 => {
-            if stored.len() < 5 {
-                return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated compressed blob"));
-            }
-            let orig_len = u32::from_le_bytes([stored[1], stored[2], stored[3], stored[4]]) as usize;
-            decompress_zstd_bounded(&stored[5..], orig_len, MAX_DECOMPRESSED_BYTES)
+            let orig_len = cur.read_u32("truncated compressed blob")? as usize;
+            decompress_zstd_bounded(cur.remaining(), orig_len, MAX_DECOMPRESSED_BYTES)
         }
         other => Err(ElmdbError::new(ErrorCode::Corrupted, format!("unknown blob tag {other}"))),
     }
@@ -646,27 +691,26 @@ impl PackedEdge {
     }
 
     pub fn decode(key: RelKey, bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 35 {
-            return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated PackedEdge"));
-        }
-        let kind = RelKindId(u16::from_le_bytes([bytes[0], bytes[1]]));
-        let src = EntityKey(u64::from_le_bytes(bytes[2..10].try_into().expect("8")));
-        let dst = EntityKey(u64::from_le_bytes(bytes[10..18].try_into().expect("8")));
-        let weight = f64::from_bits(u64::from_le_bytes(bytes[18..26].try_into().expect("8")));
+        let mut cur = ByteCursor::new(bytes);
+        let kind = RelKindId(cur.read_u16("truncated PackedEdge")?);
+        let src = EntityKey(cur.read_u64("truncated PackedEdge")?);
+        let dst = EntityKey(cur.read_u64("truncated PackedEdge")?);
+        let weight = f64::from_bits(cur.read_u64("truncated PackedEdge")?);
         if !weight.is_finite() {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "non-finite weight in PackedEdge"));
         }
-        let created_at_ms = i64::from_le_bytes(bytes[26..34].try_into().expect("8"));
-        let info = match bytes[34] {
+        let created_at_ms = cur.read_i64("truncated PackedEdge")?;
+        let info = match cur.read_u8("truncated PackedEdge")? {
             0 => {
-                if bytes.len() != 35 {
+                if !cur.remaining().is_empty() {
                     return Err(ElmdbError::new(ErrorCode::Corrupted, "trailing bytes in PackedEdge"));
                 }
                 None
             }
             1 => {
-                let (v, consumed) = decode_value(&bytes[35..])?;
-                if 35 + consumed != bytes.len() {
+                let tail = cur.remaining();
+                let (v, consumed) = decode_value(tail)?;
+                if consumed != tail.len() {
                     return Err(ElmdbError::new(ErrorCode::Corrupted, "trailing bytes in PackedEdge info"));
                 }
                 Some(v)
@@ -677,6 +721,74 @@ impl PackedEdge {
         };
         Ok(Self { key, kind, src, dst, weight, created_at_ms, info })
     }
+}
+
+/// Single authoritative 3-tier field resolution across engine, query, and protocol layers.
+///
+/// Precedence: **Active Declared (exclusively owns its name) > Extra > Archived Declared (highest `FieldId`)**.
+/// When a field name is actively declared on `tdef`, only its active `FieldId` value is visible
+/// (so `get()`, `getField()`, `query(Rows)`, filters, and indexes always agree 100% and an unset
+/// declared field never resurrects a stale shadowed `extra` or archived entry). When no active
+/// declared field owns a name, `extra` beats archived declared fields, and among archived declared
+/// fields the highest `FieldId` wins.
+pub fn resolve_row_fields_parts(
+    tdef: &TypeDef,
+    packed_fields: &BTreeMap<FieldId, CanonicalValue>,
+    extra: &BTreeMap<String, CanonicalValue>,
+) -> BTreeMap<String, CanonicalValue> {
+    let mut out = BTreeMap::new();
+    // Tier 3 (lowest): Archived declared fields, ascending by `FieldId` so higher `FieldId` wins,
+    // excluding names owned by an active declared field.
+    for fdef in &tdef.fields {
+        if fdef.archived
+            && tdef.field_by_name(&fdef.name).is_none()
+            && let Some(v) = packed_fields.get(&fdef.id)
+        {
+            out.insert(fdef.name.clone(), v.clone());
+        }
+    }
+    // Tier 2: Extra fields (override archived fields of the same name; excluded if an active
+    // declared field owns the name).
+    for (k, v) in extra {
+        if tdef.field_by_name(k).is_none() {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    // Tier 1 (highest): Active declared fields.
+    for fdef in &tdef.fields {
+        if !fdef.archived
+            && let Some(v) = packed_fields.get(&fdef.id)
+        {
+            out.insert(fdef.name.clone(), v.clone());
+        }
+    }
+    out
+}
+
+/// Resolves all fields of a `PackedRow` using the canonical 3-tier precedence
+/// (`Active Declared > Extra > Archived`).
+pub fn resolve_row_fields(tdef: &TypeDef, packed: &PackedRow) -> BTreeMap<String, CanonicalValue> {
+    resolve_row_fields_parts(tdef, &packed.fields, &packed.extra)
+}
+
+/// Resolves a single named field of a `PackedRow` using the canonical 3-tier precedence
+/// (`Active Declared > Extra > Archived Declared (highest FieldId)`).
+pub fn resolve_single_field(tdef: &TypeDef, packed: &PackedRow, name: &str) -> Option<CanonicalValue> {
+    if let Some(fdef) = tdef.field_by_name(name) {
+        return packed.fields.get(&fdef.id).cloned();
+    }
+    if let Some(v) = packed.extra.get(name) {
+        return Some(v.clone());
+    }
+    for fdef in tdef.fields.iter().rev() {
+        if fdef.archived
+            && fdef.name == name
+            && let Some(v) = packed.fields.get(&fdef.id)
+        {
+            return Some(v.clone());
+        }
+    }
+    None
 }
 
 pub fn make_trashed_flags(trashed: bool) -> u16 {
@@ -826,5 +938,64 @@ mod tests {
         assert!(cksum_out.capacity() <= cksum_plain.len());
         // Empty compressed payload.
         assert_eq!(decompress_zstd_bounded(&[], 0, MAX_DECOMPRESSED_BYTES).unwrap_err().code, ErrorCode::Corrupted);
+    }
+
+    #[test]
+    fn golden_bytes_packed_row_and_edge_v2() {
+        let mut fields = BTreeMap::new();
+        fields.insert(FieldId(1), CanonicalValue::Int(42));
+        let row = PackedRow {
+            header: RowHeader {
+                type_id: TypeId(2),
+                flags: 0,
+                field_count: 1,
+                ext_id: "e1".into(),
+                updated_seq: 3,
+                created_at_ms: 100,
+                updated_at_ms: 200,
+                trashed_at_ms: 0,
+            },
+            fields,
+            extra: BTreeMap::new(),
+        };
+        let encoded = encode_row(&row).unwrap();
+        let expected_row: &[u8] = &[
+            2, 0, // type_id = 2
+            0, 0, // flags = 0
+            1, 0, // field_count = 1
+            2, 0, // ext_len = 2
+            3, 0, 0, 0, 0, 0, 0, 0, // updated_seq = 3
+            100, 0, 0, 0, 0, 0, 0, 0, // created_at_ms = 100
+            200, 0, 0, 0, 0, 0, 0, 0, // updated_at_ms = 200
+            0, 0, 0, 0, 0, 0, 0, 0, // trashed_at_ms = 0
+            b'e', b'1', // ext_id = "e1"
+            1, 0, 0, 0, 8, 0, 0, 0, // FieldDir[0]: fid=1, res=0, fflags=0, val_off=8
+            0x03, 42, 0, 0, 0, 0, 0, 0, 0, // Int(42)
+        ];
+        assert_eq!(encoded.row_bytes.as_slice(), expected_row);
+        let decoded = decode_row(expected_row, |_| Ok(None)).unwrap();
+        assert_eq!(decoded, row);
+
+        let edge = PackedEdge {
+            key: RelKey(5),
+            kind: RelKindId(1),
+            src: EntityKey(10),
+            dst: EntityKey(20),
+            weight: 1.5,
+            created_at_ms: 300,
+            info: Some(CanonicalValue::Bool(true)),
+        };
+        let edge_bytes = edge.encode();
+        let expected_edge: &[u8] = &[
+            1, 0, // kind = 1
+            10, 0, 0, 0, 0, 0, 0, 0, // src = 10
+            20, 0, 0, 0, 0, 0, 0, 0, // dst = 20
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x3F, // weight = 1.5
+            0x2C, 0x01, 0, 0, 0, 0, 0, 0,    // created_at_ms = 300
+            1,    // has_info = 1
+            0x02, // Bool(true)
+        ];
+        assert_eq!(edge_bytes.as_slice(), expected_edge);
+        assert_eq!(PackedEdge::decode(RelKey(5), expected_edge).unwrap(), edge);
     }
 }

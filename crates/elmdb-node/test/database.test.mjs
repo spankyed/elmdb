@@ -704,6 +704,19 @@ test('PR #273 review: strict UTF-16 surrogates, large bytes round-trip, Proxy th
     assert.equal(row.fields.payload[0], 0x12);
     assert.equal(row.fields.payload[bigBytes.length - 1], 0x34);
 
+    // 3b. Stack 2: nextCounter at MAX_SAFE_INTEGER fails BEFORE mutating/committing LMDB (standalone & in transact)
+    db.setCounter('safe_cap', Number.MAX_SAFE_INTEGER);
+    assert.throws(
+      () => db.nextCounter('safe_cap'),
+      (err) => err.code === 'RESOURCE_LIMIT',
+    );
+    assert.equal(db.getCounter('safe_cap'), Number.MAX_SAFE_INTEGER);
+    assert.throws(
+      () => db.transact(() => db.nextCounter('safe_cap')),
+      (err) => err.code === 'RESOURCE_LIMIT',
+    );
+    assert.equal(db.getCounter('safe_cap'), Number.MAX_SAFE_INTEGER);
+
     // 4. Proxy hiding `then` from `has` trap is still rejected with ASYNC_CALLBACK_FORBIDDEN
     const sneakyThenable = new Proxy({}, {
       has: () => false,

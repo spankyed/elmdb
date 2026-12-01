@@ -631,28 +631,34 @@ impl<'a> SliceReader<'a> {
             .pos
             .checked_add(n)
             .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidWireFrame, "wire offset overflow"))?;
-        if end > self.buf.len() {
-            return Err(ElmdbError::new(ErrorCode::InvalidWireFrame, "unexpected EOF in wire frame"));
-        }
-        let s = &self.buf[self.pos..end];
+        let s = self
+            .buf
+            .get(self.pos..end)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidWireFrame, "unexpected EOF in wire frame"))?;
         self.pos = end;
         Ok(s)
     }
 
+    fn take_array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let s = self.take(N)?;
+        s.try_into().map_err(|_| ElmdbError::new(ErrorCode::InvalidWireFrame, "unexpected EOF in wire frame"))
+    }
+
     fn read_u8(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
+        let [b] = self.take_array::<1>()?;
+        Ok(b)
     }
 
     fn read_u16(&mut self) -> Result<u16> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().expect("2 bytes")))
+        Ok(u16::from_le_bytes(self.take_array::<2>()?))
     }
 
     fn read_u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
+        Ok(u32::from_le_bytes(self.take_array::<4>()?))
     }
 
     fn read_u64(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8 bytes")))
+        Ok(u64::from_le_bytes(self.take_array::<8>()?))
     }
 
     fn read_str(&mut self) -> Result<&'a str> {
@@ -663,8 +669,15 @@ impl<'a> SliceReader<'a> {
     }
 
     fn read_value(&mut self) -> Result<CanonicalValue> {
-        let (val, consumed) = decode_value(&self.buf[self.pos..])?;
-        self.pos += consumed;
+        let tail = self
+            .buf
+            .get(self.pos..)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidWireFrame, "unexpected EOF in wire frame"))?;
+        let (val, consumed) = decode_value(tail)?;
+        self.pos = self
+            .pos
+            .checked_add(consumed)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidWireFrame, "wire offset overflow"))?;
         Ok(val)
     }
 }
@@ -784,5 +797,53 @@ mod tests {
         assert_eq!(dec_refs.rows.len(), 66_001);
         assert_eq!(dec_refs.rows[65_999].fields[0], ("parent".into(), CanonicalValue::String("target-66000".into())));
         assert_eq!(dec_refs.rows[66_000].fields[0], ("late_field".into(), CanonicalValue::String("after_cap".into())));
+    }
+
+    #[test]
+    fn golden_bytes_ewb2_and_ewr2_frames() {
+        let ops = vec![WireOp::Create {
+            type_name: "T".into(),
+            external_id: Some("t1".into()),
+            fields: vec![("n".into(), CanonicalValue::Int(7))],
+        }];
+        let batch_bytes = encode_batch(CommitReturnFlags::NONE, &ops);
+        let expected_batch: &[u8] = &[
+            b'E', b'W', b'B', b'2', // magic
+            0,    // return flags (u8)
+            1, 0, 0, 0, // op count
+            1, // OpTag::Create
+            1, 0, 0, 0, b'T', // type_name
+            1, 2, 0, 0, 0, b't', b'1', // Some("t1")
+            1, 0, 0, 0, // field count
+            1, 0, 0, 0, b'n', // field name
+            0x03, 7, 0, 0, 0, 0, 0, 0, 0, // Int(7)
+        ];
+        assert_eq!(batch_bytes.as_slice(), expected_batch);
+        let decoded_batch = decode_batch(expected_batch).unwrap();
+        assert_eq!(decoded_batch.ops, ops);
+
+        let mut enc = ResultEncoder::new();
+        let v = CanonicalValue::Int(7);
+        enc.push_row("t1", "T", &[("n", &v)], |_| unreachable!()).unwrap();
+        let res_bytes = enc.finish();
+        let expected_res: &[u8] = &[
+            b'E', b'W', b'R', b'2', // magic
+            2, 0, // dict_len = 2 ("T", "n")
+            1, 0, 0, 0, b'T', // dict[0]
+            1, 0, 0, 0, b'n', // dict[1]
+            1, 0, 0, 0, // row_count = 1
+            2, 0, 0, 0, b't', b'1', // row id
+            0, 0, // type_sym = 0
+            1, 0, // field_count = 1
+            1, 0,    // field_sym = 1
+            0xFF, // raw canonical value
+            0x03, 7, 0, 0, 0, 0, 0, 0, 0, // Int(7)
+        ];
+        assert_eq!(res_bytes.as_slice(), expected_res);
+        let decoded_res = ResultDecoder::decode(expected_res).unwrap();
+        assert_eq!(decoded_res.rows.len(), 1);
+        assert_eq!(decoded_res.rows[0].id, "t1");
+        assert_eq!(decoded_res.rows[0].type_name, "T");
+        assert_eq!(decoded_res.rows[0].fields, vec![("n".into(), CanonicalValue::Int(7))]);
     }
 }

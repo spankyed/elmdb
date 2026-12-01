@@ -2934,6 +2934,13 @@ fn phase2_fast_path_telemetry_and_mutant_boundaries() {
     let rlink = schema.relation_by_name("link").unwrap().id;
 
     // Seed 520 live entities + 1 trashed entity + 3-hop chain e0 -> e1 -> e2 -> e3.
+    engine
+        .execute_batch(&[WireOp::Create {
+            type_name: "Rec".into(),
+            external_id: Some("ref-seed".into()),
+            fields: vec![],
+        }])
+        .unwrap();
     let mut ops = Vec::new();
     for idx in 0..520i64 {
         ops.push(WireOp::Create {
@@ -2943,7 +2950,7 @@ fn phase2_fast_path_telemetry_and_mutant_boundaries() {
                 ("b".into(), CanonicalValue::Bool(idx % 2 == 0)),
                 ("i".into(), CanonicalValue::Int(idx % 10)),
                 ("ts".into(), CanonicalValue::Timestamp { ms: 1_000 + idx, ns: 5 }),
-                ("r".into(), CanonicalValue::DanglingRef(format!("ref-{idx}"))),
+                ("r".into(), CanonicalValue::String("ref-seed".into())),
                 ("s".into(), CanonicalValue::String(if idx == 0 { "alpha".into() } else { format!("item-{idx:04}") })),
                 ("f".into(), CanonicalValue::Float(idx as f64)),
                 ("a".into(), CanonicalValue::Int(if idx < 64 { 1 } else { 2 })),
@@ -2952,6 +2959,7 @@ fn phase2_fast_path_telemetry_and_mutant_boundaries() {
             ],
         });
     }
+    ops.push(WireOp::Destroy { target: EntityTarget::ExternalId("ref-seed".into()) });
     engine.execute_batch(&ops).unwrap();
     let keys: Vec<EntityKey> = (0..520).map(|i| engine.get_row(&format!("e{i}")).unwrap().unwrap().key).collect();
     engine

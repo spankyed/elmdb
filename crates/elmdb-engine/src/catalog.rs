@@ -13,6 +13,35 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{FieldId, FieldMask, IndexId, RelKindId, TypeId};
 
+/// Maximum UTF-8 byte length of a declared entity type name.
+pub const MAX_TYPE_NAME_LEN: usize = 64;
+/// Maximum UTF-8 byte length of a declared field, relation, or index name.
+pub const MAX_DECLARED_NAME_LEN: usize = 128;
+/// Maximum UTF-8 byte length of a compiler-synthesized retired archived field name
+/// (`__archived_<u16>_<u32>_<declared_name>`).
+pub const MAX_SYNTHETIC_ARCHIVED_NAME_LEN: usize = 11 + 5 + 1 + 10 + 1 + MAX_DECLARED_NAME_LEN;
+
+fn is_valid_type_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_TYPE_NAME_LEN
+        && !name.contains('-')
+        && !name.contains('\0')
+        && name != "__proto__"
+        && !name.starts_with("__deleted:")
+}
+
+fn is_valid_field_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_DECLARED_NAME_LEN
+        && !name.contains('\0')
+        && name != "__proto__"
+        && !name.starts_with("__archived_")
+}
+
+fn is_valid_declared_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_DECLARED_NAME_LEN && !name.contains('\0') && name != "__proto__"
+}
+
 /// Referential-integrity action enforced atomically via `ref_in` when a referenced entity is destroyed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -380,8 +409,10 @@ impl CompiledSchema {
             .unwrap_or_default();
 
         for (name, raw_ty) in &raw.types {
-            if name.is_empty() || name.contains('-') || name.len() > 64 || name == "__proto__" {
-                errors.push(format!("types.{name}: invalid type name (must be 1..=64 chars, no '-', not '__proto__')"));
+            if !is_valid_type_name(name) {
+                errors.push(format!(
+                    "types.{name}: invalid type name (must be 1..={MAX_TYPE_NAME_LEN} chars, no '-' or NUL, not '__proto__' or '__deleted:*')"
+                ));
                 continue;
             }
             if let Some(existing) = types.iter_mut().find(|t| t.name == *name) {
@@ -419,7 +450,7 @@ impl CompiledSchema {
             let tdef = types.iter_mut().find(|t| t.id == type_id).expect("type exists");
             let mut seen_field_ids: BTreeSet<FieldId> = BTreeSet::new();
             for (fname, rfield) in &raw_ty.fields {
-                if fname.is_empty() || fname.len() > 128 || fname == "__proto__" || fname.starts_with("__archived_") {
+                if !is_valid_field_name(fname) {
                     errors.push(format!("types.{type_name}.fields.{fname}: invalid or reserved field name"));
                     continue;
                 }
@@ -522,7 +553,7 @@ impl CompiledSchema {
             .unwrap_or_default();
 
         for (rname, rrel) in &raw.relations {
-            if rname.is_empty() || rname.len() > 128 || rname == "__proto__" {
+            if !is_valid_declared_name(rname) {
                 errors.push(format!("relations.{rname}: invalid relation kind name"));
                 continue;
             }
@@ -572,7 +603,7 @@ impl CompiledSchema {
             let tdef = types.iter().find(|t| t.id == type_id).expect("type exists");
             for (iname, ridx) in &raw_ty.indexes {
                 let path = format!("types.{type_name}.indexes.{iname}");
-                if iname.is_empty() || iname.len() > 128 || iname == "__proto__" {
+                if !is_valid_declared_name(iname) {
                     errors.push(format!("{path}: invalid index name"));
                     continue;
                 }
@@ -744,11 +775,7 @@ impl CompiledSchema {
 
     /// O(1) metadata rename of a field on an active type (0 rows rewritten, 0 indexes rebuilt).
     pub fn rename_field(&self, type_name: &str, old_field: &str, new_field: &str) -> Result<Self> {
-        if new_field.is_empty()
-            || new_field.len() > 128
-            || new_field == "__proto__"
-            || new_field.starts_with("__archived_")
-        {
+        if !is_valid_field_name(new_field) {
             return Err(ElmdbError::new(ErrorCode::InvalidArgument, "invalid or reserved new field name"));
         }
         let mut next = self.clone();
@@ -773,7 +800,7 @@ impl CompiledSchema {
 
     /// O(1) metadata rename of a relation kind (0 edges rewritten).
     pub fn rename_relation(&self, old_rel: &str, new_rel: &str) -> Result<Self> {
-        if new_rel.is_empty() || new_rel.len() > 128 || new_rel == "__proto__" {
+        if !is_valid_declared_name(new_rel) {
             return Err(ElmdbError::new(ErrorCode::InvalidArgument, "invalid new relation name"));
         }
         let mut next = self.clone();
@@ -795,7 +822,7 @@ impl CompiledSchema {
 
     /// O(1) metadata rename of an entity type (0 rows rewritten; external IDs stay immutable by default).
     pub fn rename_type(&self, old_type: &str, new_type: &str) -> Result<Self> {
-        if new_type.is_empty() || new_type.contains('-') || new_type.len() > 64 || new_type == "__proto__" {
+        if !is_valid_type_name(new_type) {
             return Err(ElmdbError::new(ErrorCode::InvalidArgument, "invalid new type name"));
         }
         let mut next = self.clone();

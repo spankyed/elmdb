@@ -185,6 +185,7 @@ pub struct ProjectedRow {
     pub type_id: TypeId,
     pub trashed: bool,
     pub fields: BTreeMap<FieldId, CanonicalValue>,
+    pub extra: BTreeMap<String, CanonicalValue>,
 }
 
 /// Complete execution output carrying both the typed `QueryResult` and `ExplainPlan`.
@@ -554,7 +555,9 @@ fn estimate_value_bytes(v: &CanonicalValue) -> usize {
 }
 
 fn estimate_row_bytes(row: &PackedRow) -> usize {
-    64 + row.header.ext_id.len() + row.fields.values().map(|v| 16 + estimate_value_bytes(v)).sum::<usize>()
+    64 + row.header.ext_id.len()
+        + row.fields.values().map(|v| 16 + estimate_value_bytes(v)).sum::<usize>()
+        + row.extra.iter().map(|(k, v)| 24 + k.len() + estimate_value_bytes(v)).sum::<usize>()
 }
 
 fn precompile_plan_regexes(node: &LogicalNode, cache: &mut FxHashMap<String, Regex>) -> Result<()> {
@@ -890,6 +893,7 @@ fn materialize_hits<R: KvRead>(
                         type_id: row.header.type_id,
                         trashed: row.header.is_trashed(),
                         fields: proj_fields,
+                        extra: BTreeMap::new(),
                     })
                 } else {
                     None
@@ -1426,7 +1430,14 @@ fn try_covering_rows<R: KvRead>(
                 64 + hdr.ext_id.len() + proj_fields.values().map(|v| 16 + estimate_value_bytes(v)).sum::<usize>();
             ctx.charge_heap(row_bytes)?;
             let trashed = hdr.is_trashed();
-            rows.push(ProjectedRow { key: ek, id: hdr.ext_id, type_id: hdr.type_id, trashed, fields: proj_fields });
+            rows.push(ProjectedRow {
+                key: ek,
+                id: hdr.ext_id,
+                type_id: hdr.type_id,
+                trashed,
+                fields: proj_fields,
+                extra: BTreeMap::new(),
+            });
         }
     }
     if defer_topk_record {
@@ -1563,9 +1574,11 @@ fn eval_terminal<R: KvRead>(
                     }
                     if let Some(row) = row_opt {
                         let proj_fields = row.fields;
+                        let proj_extra = if fields.is_none() { row.extra } else { BTreeMap::new() };
                         let row_bytes = 64
                             + row.header.ext_id.len()
-                            + proj_fields.values().map(|v| 16 + estimate_value_bytes(v)).sum::<usize>();
+                            + proj_fields.values().map(|v| 16 + estimate_value_bytes(v)).sum::<usize>()
+                            + proj_extra.iter().map(|(k, v)| 24 + k.len() + estimate_value_bytes(v)).sum::<usize>();
                         ctx.charge_heap(row_bytes)?;
                         let trashed = row.header.is_trashed();
                         rows.push(ProjectedRow {
@@ -1574,6 +1587,7 @@ fn eval_terminal<R: KvRead>(
                             type_id: row.header.type_id,
                             trashed,
                             fields: proj_fields,
+                            extra: proj_extra,
                         });
                     }
                 }

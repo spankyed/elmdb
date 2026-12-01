@@ -1217,7 +1217,7 @@ fn json_to_canonical_depth(v: &serde_json::Value, depth: usize) -> Result<Canoni
                 if !f.is_finite() {
                     return Err(ElmdbError::new(ErrorCode::InvalidArgument, "non-finite float"));
                 }
-                Ok(CanonicalValue::Float(f))
+                Ok(CanonicalValue::Float(if f == 0.0 { 0.0 } else { f }))
             } else {
                 Err(ElmdbError::new(ErrorCode::InvalidArgument, "unsupported JSON number"))
             }
@@ -1948,10 +1948,19 @@ where
     let tdef = schema.type_by_id(r.type_id);
     let type_name = tdef.map(|t| t.name.clone()).unwrap_or_default();
     let mut fields = BTreeMap::new();
-    for (fid, val) in &r.fields {
-        let fname =
-            tdef.and_then(|t| t.field_by_id(*fid)).map(|f| f.name.clone()).unwrap_or_else(|| format!("f{}", fid.0));
-        fields.insert(fname, canonical_to_json_resolved(val, lookup)?);
+    if let Some(td) = tdef {
+        // Use the single authoritative 3-tier resolution rule (`Active Declared > Extra > Archived`).
+        let resolved = elmdb_engine::resolve_row_fields_parts(td, &r.fields, &r.extra);
+        for (fname, val) in &resolved {
+            fields.insert(fname.clone(), canonical_to_json_resolved(val, lookup)?);
+        }
+    } else {
+        for (fid, val) in &r.fields {
+            fields.insert(format!("f{}", fid.0), canonical_to_json_resolved(val, lookup)?);
+        }
+        for (k, val) in &r.extra {
+            fields.insert(k.clone(), canonical_to_json_resolved(val, lookup)?);
+        }
     }
     Ok(Row { id: r.id, type_name, trashed: r.trashed, fields })
 }

@@ -1636,5 +1636,24 @@ mod tests {
         assert!(should_skip_fsync_failed_marker(false, DurabilityMode::Unsafe));
         assert!(!should_skip_fsync_failed_marker(false, DurabilityMode::Strict));
         assert!(!should_skip_fsync_failed_marker(false, DurabilityMode::Grouped));
+
+        // Frozen golden-byte layout verification for `SyncSlot` v3 (magic, version, fields, sealed_meta, digest).
+        let golden_slot = SyncSlot {
+            seq: 1,
+            txnid: 2,
+            boot_id: BootId([0x10; 16]),
+            roots_sha256: [0x20; 32],
+            sealed_meta: Some(SealedMeta { page_size: 4096, raw_meta: [0x30; SEALED_META_BYTES] }),
+        };
+        let golden_enc = golden_slot.encode();
+        assert_eq!(&golden_enc[0..8], b"ELMDBV2S");
+        assert_eq!(&golden_enc[8..12], &3u32.to_le_bytes());
+        assert_eq!(&golden_enc[12..20], &1u64.to_le_bytes());
+        assert_eq!(&golden_enc[20..28], &2u64.to_le_bytes());
+        assert_eq!(&golden_enc[28..44], &[0x10; 16]);
+        assert_eq!(&golden_enc[44..76], &[0x20; 32]);
+        assert_eq!(&golden_enc[SLOT_PAGE_SIZE_OFF..SLOT_RAW_META_OFF], &4096u32.to_le_bytes());
+        assert_eq!(&golden_enc[SLOT_RAW_META_OFF..SLOT_RAW_META_OFF + SEALED_META_BYTES], &[0x30; SEALED_META_BYTES]);
+        assert_eq!(SyncSlot::decode(&golden_enc), Some(golden_slot));
     }
 }

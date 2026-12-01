@@ -798,6 +798,22 @@ impl Database {
                 ));
             }
             let sp = self.with_active_ctx_mut(|ctx| ctx.push_savepoint())?;
+            struct ActiveSavepointGuard<'a> {
+                db: &'a Database,
+                depth: u32,
+                armed: bool,
+            }
+            impl Drop for ActiveSavepointGuard<'_> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        let _ = self.db.with_active_ctx_mut(|ctx| {
+                            ctx.abort_savepoint(self.depth);
+                            Ok(())
+                        });
+                    }
+                }
+            }
+            let mut sp_guard = ActiveSavepointGuard { db: self, depth: sp, armed: true };
             let host_delta = if !matching_host.is_empty() {
                 Some(self.with_active_ctx(|ctx| build_host_hook_delta(ctx, &snap))?)
             } else {
@@ -832,13 +848,7 @@ impl Database {
                         }
                     });
                 }
-                if let Err(err) = rust_res {
-                    let _ = self.with_active_ctx_mut(|ctx| {
-                        ctx.abort_savepoint(sp);
-                        Ok(())
-                    });
-                    return Err(err);
-                }
+                rust_res?;
             }
             if let Some(ref delta) = host_delta {
                 for cb in matching_host {
@@ -856,16 +866,9 @@ impl Database {
                     // `get`, `query`, `nextCounter`, `pendingCommitSeq`, `executeWireBatch`, and nested `transact`!
                     match cb(delta) {
                         Ok(Some(wire_bytes)) => {
-                            let apply_res = decode_batch(&wire_bytes).and_then(|dec| {
+                            decode_batch(&wire_bytes).and_then(|dec| {
                                 self.with_active_ctx_mut(|ctx| ctx.exec_batch_and_flush(&dec.ops).map(|_| ()))
-                            });
-                            if let Err(err) = apply_res {
-                                let _ = self.with_active_ctx_mut(|ctx| {
-                                    ctx.abort_savepoint(sp);
-                                    Ok(())
-                                });
-                                return Err(err);
-                            }
+                            })?;
                         }
                         Ok(None) => {}
                         Err(mut err) => {
@@ -874,10 +877,6 @@ impl Database {
                                 // actually hit `MDB_MAP_FULL` on this database (never on a spoofed or foreign error).
                                 err = ElmdbError::new(ErrorCode::HookAborted, err.message);
                             }
-                            let _ = self.with_active_ctx_mut(|ctx| {
-                                ctx.abort_savepoint(sp);
-                                Ok(())
-                            });
                             return Err(err);
                         }
                     }
@@ -887,6 +886,7 @@ impl Database {
                 ctx.finish_hook_round()?;
                 ctx.commit_savepoint(sp)
             })?;
+            sp_guard.armed = false;
         }
         Ok(())
     }
@@ -1024,79 +1024,67 @@ impl Database {
             for &idx in &active_indices {
                 let mut had_hooks = false;
                 let batch_res: Result<Vec<String>> = (|| {
-                    let sp = ctx.push_savepoint()?;
-                    let step_res: Result<Vec<String>> = (|| {
-                        let created = ctx.exec_batch_and_flush(&batches[idx])?;
-                        for round in 0..=MAX_HOOK_ROUNDS {
-                            let Some(snap) = ctx.take_hook_round()? else {
-                                break;
-                            };
-                            if !eng.has_matching_hooks(&snap.touched_types) {
-                                ctx.finish_hook_round()?;
-                                break;
-                            }
-                            if round == MAX_HOOK_ROUNDS {
-                                return Err(ElmdbError::new(
-                                    ErrorCode::HookCycleLimit,
-                                    format!("beforeCommit hook cascade exceeded {MAX_HOOK_ROUNDS} rounds"),
-                                ));
-                            }
-                            let hsp = ctx.push_savepoint()?;
-                            had_hooks = true;
-                            // Park a sentinel `ActiveTxnSlot` (`ctx: None`) across Rust `beforeCommit` callbacks
-                            // so re-entrant `&Database` calls return `InvalidArgument` (zero self-deadlock /
-                            // lock-order inversion) and `db.pending_commit_seq()` returns `Some(commit_seq)`.
-                            let commit_seq = ctx.commit_seq();
-                            struct CoalescedHookSlotGuard {
-                                db_id: u64,
-                            }
-                            impl Drop for CoalescedHookSlotGuard {
-                                fn drop(&mut self) {
-                                    let _ = try_with_active_txns(|m| {
-                                        if let Ok(mut map) = m.try_borrow_mut() {
-                                            map.remove(&self.db_id);
-                                        }
-                                    });
-                                }
-                            }
-                            ACTIVE_TXNS.with(|m| {
-                                m.borrow_mut().insert(
-                                    self.id,
-                                    ActiveTxnSlot {
-                                        ctx: None,
-                                        commit_seq: Some(commit_seq),
-                                        depth: 1,
-                                        map_full_count: 0,
-                                        hooks_invoked: true,
-                                    },
-                                );
-                            });
-                            let hook_slot_guard = CoalescedHookSlotGuard { db_id: self.id };
-                            let rres = ctx
-                                .run_rust_hooks_for_round(&snap.touched_types)
-                                .and_then(|()| ctx.flush_projections());
-                            drop(hook_slot_guard);
-                            if let Err(err) = rres {
-                                let _ = ctx.finish_hook_round();
-                                ctx.abort_savepoint(hsp);
-                                return Err(err);
-                            }
-                            ctx.finish_hook_round()?;
-                            ctx.commit_savepoint(hsp)?;
+                    let mut sp_guard = ctx.begin_savepoint_guard()?;
+                    let created = sp_guard.exec_batch_and_flush(&batches[idx])?;
+                    for round in 0..=MAX_HOOK_ROUNDS {
+                        let Some(snap) = sp_guard.take_hook_round()? else {
+                            break;
+                        };
+                        if !eng.has_matching_hooks(&snap.touched_types) {
+                            sp_guard.finish_hook_round()?;
+                            break;
                         }
-                        Ok(created)
-                    })();
-                    match step_res {
-                        Ok(created) => {
-                            ctx.commit_savepoint(sp)?;
-                            Ok(created)
+                        if round == MAX_HOOK_ROUNDS {
+                            let _ = sp_guard.finish_hook_round();
+                            return Err(ElmdbError::new(
+                                ErrorCode::HookCycleLimit,
+                                format!("beforeCommit hook cascade exceeded {MAX_HOOK_ROUNDS} rounds"),
+                            ));
                         }
-                        Err(err) => {
-                            let _ = ctx.finish_hook_round();
-                            ctx.abort_savepoint(sp);
-                            Err(err)
+                        let mut hsp_guard = sp_guard.begin_savepoint_guard()?;
+                        had_hooks = true;
+                        // Park a sentinel `ActiveTxnSlot` (`ctx: None`) across Rust `beforeCommit` callbacks
+                        // so re-entrant `&Database` calls return `InvalidArgument` (zero self-deadlock /
+                        // lock-order inversion) and `db.pending_commit_seq()` returns `Some(commit_seq)`.
+                        let commit_seq = hsp_guard.commit_seq();
+                        struct CoalescedHookSlotGuard {
+                            db_id: u64,
                         }
+                        impl Drop for CoalescedHookSlotGuard {
+                            fn drop(&mut self) {
+                                let _ = try_with_active_txns(|m| {
+                                    if let Ok(mut map) = m.try_borrow_mut() {
+                                        map.remove(&self.db_id);
+                                    }
+                                });
+                            }
+                        }
+                        ACTIVE_TXNS.with(|m| {
+                            m.borrow_mut().insert(
+                                self.id,
+                                ActiveTxnSlot {
+                                    ctx: None,
+                                    commit_seq: Some(commit_seq),
+                                    depth: 1,
+                                    map_full_count: 0,
+                                    hooks_invoked: true,
+                                },
+                            );
+                        });
+                        let hook_slot_guard = CoalescedHookSlotGuard { db_id: self.id };
+                        let rres = hsp_guard
+                            .run_rust_hooks_for_round(&snap.touched_types)
+                            .and_then(|()| hsp_guard.flush_projections());
+                        drop(hook_slot_guard);
+                        if let Err(err) = rres {
+                            let _ = hsp_guard.finish_hook_round();
+                            return Err(err);
+                        }
+                        hsp_guard.finish_hook_round()?;
+                        hsp_guard.commit()?;
                     }
+                    sp_guard.commit()?;
+                    Ok(created)
                 })();
                 if had_hooks {
                     batch_had_hooks.push(idx);
@@ -1225,12 +1213,18 @@ impl Database {
     /// Atomically increments generic transactional counter `name` (`1, 2, ...`).
     /// Joins active `transact_scoped` / `beforeCommit` savepoints and rolls back cleanly on abort.
     pub fn next_counter(&self, name: &str) -> Result<u64> {
+        self.next_counter_bounded(name, u64::MAX)
+    }
+
+    /// Atomically increments generic transactional counter `name` iff the new value is `<= max_value`
+    /// (never mutating or committing LMDB when the bound would be exceeded).
+    pub fn next_counter_bounded(&self, name: &str, max_value: u64) -> Result<u64> {
         let eng = self.enter_op()?;
         self.require_writable()?;
         if self.has_active_txn() {
-            return self.with_active_ctx_mut(|ctx| ctx.next_counter(name));
+            return self.with_active_ctx_mut(|ctx| ctx.next_counter_bounded(name, max_value));
         }
-        eng.next_counter(name)
+        eng.next_counter_bounded(name, max_value)
     }
 
     /// Reads generic transactional counter `name` (`0` if unset), seeing uncommitted writes inside `transact`.
@@ -2031,15 +2025,42 @@ impl Database {
     }
 
     /// Restores retired `__archived_*` declared field definitions and values during lossless `dump::load`.
+    /// Restores primary entities with exact `EntityKey`s and `SEQ_ENTITY_KEY` HWM during `dump::load`.
+    pub(crate) fn restore_loaded_entities(
+        &self,
+        entities: &[elmdb_engine::LoadedEntitySpec],
+        next_entity_key_hwm: u64,
+    ) -> Result<()> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_inside_txn("restore_loaded_entities")?;
+        eng.restore_loaded_entities(entities, next_entity_key_hwm)
+    }
+
+    /// Restores primary relations with exact `RelKey`s and `SEQ_REL_KEY` HWM during `dump::load`.
+    pub(crate) fn restore_loaded_relations(
+        &self,
+        relations: &[elmdb_engine::LoadedRelationSpec],
+        next_rel_key_hwm: u64,
+    ) -> Result<()> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_inside_txn("restore_loaded_relations")?;
+        eng.restore_loaded_relations(relations, next_rel_key_hwm)
+    }
+
+    /// Restores retired `__archived_*` declared field definitions, values, and per-field archived
+    /// flags on archived types during lossless `dump::load`.
     pub(crate) fn restore_loaded_retired_fields(
         &self,
         retired_defs: &[(String, String, elmdb_engine::RawField)],
         retired_values: &[(String, Vec<(String, CanonicalValue)>)],
+        archived_type_fields: &[(String, String)],
     ) -> Result<()> {
         let eng = self.enter_op()?;
         self.require_writable()?;
         self.forbid_inside_txn("restore_loaded_retired_fields")?;
-        eng.restore_loaded_retired_fields(retired_defs, retired_values)
+        eng.restore_loaded_retired_fields(retired_defs, retired_values, archived_type_fields)
     }
 
     /// Restores persisted entity and relation timestamps during lossless `dump::load`.
@@ -2052,18 +2073,6 @@ impl Database {
         self.require_writable()?;
         self.forbid_inside_txn("restore_loaded_timestamps")?;
         eng.restore_loaded_timestamps(entity_timestamps, edge_timestamps)
-    }
-
-    /// Single-snapshot scan of schema, raw primary rows (preserving `EntityRef` vs `DanglingRef`),
-    /// outgoing edges, embeddings, and named counters (used by `dump`).
-    pub(crate) fn restore_loaded_extra_fields(
-        &self,
-        extras: &[(String, BTreeMap<String, CanonicalValue>)],
-    ) -> Result<()> {
-        let eng = self.enter_op()?;
-        self.require_writable()?;
-        self.forbid_inside_txn("restoreLoadedExtraFields")?;
-        eng.restore_loaded_extra_fields(extras)
     }
 
     /// Streams all primary entities and outgoing relations from a single pinned MVCC read snapshot
@@ -2132,7 +2141,8 @@ impl Database {
             }
         }
         let counters = list_counters_in_txn(&ro, &dbs)?;
-        Ok(DumpSnapshot { schema, rows, edges, embeddings, counters })
+        let (next_entity_key, next_rel_key) = elmdb_engine::read_sequence_hwms_in_txn(&ro, &dbs)?;
+        Ok(DumpSnapshot { schema, rows, edges, embeddings, counters, next_entity_key, next_rel_key })
     }
 }
 
@@ -2142,6 +2152,8 @@ pub(crate) struct DumpSnapshot {
     pub edges: Vec<StoredEdge>,
     pub embeddings: Vec<(String, String, Vec<Vec<f32>>)>,
     pub counters: BTreeMap<String, u64>,
+    pub next_entity_key: u64,
+    pub next_rel_key: u64,
 }
 
 fn read_row_resolved_in_txn<R: KvRead>(
