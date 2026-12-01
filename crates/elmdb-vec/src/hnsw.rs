@@ -3103,19 +3103,20 @@ mod phase3_hnsw_unit_tests {
             );
         }
         // b) >16 corruptions cap strictly at MAX_MISMATCHES = 16 even when a single node triggers
-        //    multiple `push_mismatch` calls right across the 15 -> 16 -> 17 boundary (kills `< -> <=` at line 2059).
+        //    multiple `push_mismatch` calls right across the 14 -> 15 -> 16 -> 17 boundary (kills `< -> <=` at line 2059).
         assert_eq!(
             check_corrupt(&|t, db, _, _, _| {
-                // 15 corrupt nodes -> 15 mismatches; then node 115 has BOTH `nid >= next_node_id` (16th)
-                // AND `quantization mismatch` (would be 17th if `<` mutated to `<=`) in the SAME iteration!
-                for i in 100u32..115u32 {
+                // 7 corrupt nodes >= next_node_id -> 2 mismatches each = 14 mismatches; then node 107 triggers
+                // `nid >= next_node_id` (15th), `quantization mismatch` (16th), AND `level > max_level`
+                // (would be 17th if `<` mutated to `<=`) in the SAME loop iteration!
+                for i in 100u32..107u32 {
                     t.put(db, &node_key(i), b"bad").unwrap();
                 }
                 let mut multi_bad = load_node(t, db, 0, 4).unwrap();
                 multi_bad.vec = QuantVec::from_f32(&[1.0, 0.0, 0.0, 0.0], Quantization::Sq4);
                 multi_bad.level = 9;
                 multi_bad.neighbors = vec![vec![]; 10];
-                t.put(db, &node_key(115), &multi_bad.encode()).unwrap();
+                t.put(db, &node_key(107), &multi_bad.encode()).unwrap();
             })
             .len(),
             16
