@@ -1080,19 +1080,81 @@ fn check_commits(root: &Path) -> Result<(), String> {
 /// `"#[cfg(test)]"` in string literals can never mask production code, and skipping balanced
 /// item blocks guarantees a mid-file `#[cfg(test)] fn helper()` never hides production code below it.
 fn strip_cfg_test_items(code: &str) -> String {
-    let cfg_re =
-        regex::Regex::new(r"#\s*\[\s*cfg\s*\(\s*(?:test|all\s*\([^)]*\btest\b[^)]*\))\s*\)\s*\]").expect("valid regex");
+    let cfg_start_re = regex::Regex::new(r"#\s*\[\s*cfg\s*\(").expect("valid regex");
+    let test_tok_re = regex::Regex::new(r"\btest\b").expect("valid regex");
     let bytes = code.as_bytes();
     let len = bytes.len();
     let mut mask = vec![false; len];
 
     let mut pos = 0usize;
     while pos < len {
-        let Some(m) = cfg_re.find(&code[pos..]) else {
+        let Some(m) = cfg_start_re.find(&code[pos..]) else {
             break;
         };
         let start = pos + m.start();
-        let mut i = pos + m.end();
+        let inner_start = pos + m.end();
+        // Scan balanced `(...)` for `cfg(...)` so nested `#[cfg(all(test, any(loom, shuttle)))]` matches cleanly.
+        let mut i = inner_start;
+        let mut cdepth = 1usize;
+        while i < len && cdepth > 0 {
+            match bytes[i] {
+                b'(' => cdepth += 1,
+                b')' => cdepth -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        if cdepth != 0 {
+            break;
+        }
+        let inner = code[inner_start..i - 1].trim();
+        // Skip whitespace and closing `]` of `#[cfg(...)]`.
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b']' {
+            pos = inner_start;
+            continue;
+        }
+        i += 1;
+
+        // Only match `cfg(test)` or `cfg(all(..., test, ...))` where `test` is a direct argument (not `not(test)`).
+        let is_cfg_test = if inner == "test" {
+            true
+        } else if let Some(rest) = inner.strip_prefix("all") {
+            let rest = rest.trim_start();
+            if let Some(body) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+                // Check top-level comma-separated arguments of `all(...)` for bare `test`.
+                let mut depth = 0usize;
+                let mut arg_start = 0usize;
+                let mut found_test = false;
+                for (bidx, ch) in body.char_indices() {
+                    match ch {
+                        '(' => depth += 1,
+                        ')' => depth = depth.saturating_sub(1),
+                        ',' if depth == 0 => {
+                            if body[arg_start..bidx].trim() == "test" {
+                                found_test = true;
+                            }
+                            arg_start = bidx + 1;
+                        }
+                        _ => {}
+                    }
+                }
+                if body[arg_start..].trim() == "test" {
+                    found_test = true;
+                }
+                found_test && test_tok_re.is_match(body)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !is_cfg_test {
+            pos = i;
+            continue;
+        }
         // Skip whitespace and any chained `#[...]` attributes attached to the same item.
         loop {
             while i < len && bytes[i].is_ascii_whitespace() {
@@ -2295,6 +2357,12 @@ fn check_model_parity(root: &Path) -> Result<(), String> {
 fn verify_model_parity(ci: &str, models: &str, model_mutants: &str, script: &str) -> Result<(), String> {
     use std::collections::BTreeSet;
 
+    // Normalize CRLF -> LF so Windows checkouts parse identically to Unix.
+    let ci = ci.replace("\r\n", "\n");
+    let models = models.replace("\r\n", "\n");
+    let model_mutants = model_mutants.replace("\r\n", "\n");
+    let script = script.replace("\r\n", "\n");
+
     // 1. Parse `(package, filter)` from ci.yml `shuttle:` job.
     let shuttle_start = ci.find("\n  shuttle:\n").ok_or("ci.yml missing shuttle job")?;
     let shuttle_rest = &ci[shuttle_start + 1..];
@@ -2311,7 +2379,7 @@ fn verify_model_parity(ci: &str, models: &str, model_mutants: &str, script: &str
             .expect("valid regex");
     let mut models_pairs = BTreeSet::new();
     let mut models_names = BTreeSet::new();
-    for cap in matrix_re.captures_iter(models) {
+    for cap in matrix_re.captures_iter(&models) {
         models_names.insert(cap[1].replace('-', "_"));
         models_pairs.insert((cap[2].to_owned(), cap[3].to_owned()));
     }
@@ -2332,18 +2400,18 @@ fn verify_model_parity(ci: &str, models: &str, model_mutants: &str, script: &str
     // 4. Parse `options: [...]` and `model: [...]` from `.github/workflows/model-mutants.yml`.
     let opt_re = regex::Regex::new(r"options:\s*\[([^\]]+)\]").expect("valid regex");
     let mm_opts: BTreeSet<String> =
-        opt_re.captures(model_mutants).ok_or("model-mutants.yml missing workflow_dispatch options")?[1]
+        opt_re.captures(&model_mutants).ok_or("model-mutants.yml missing workflow_dispatch options")?[1]
             .split(',')
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty() && s != "all")
             .collect();
     let mat_re = regex::Regex::new(r"model:\s*\[([^\]]+)\]").expect("valid regex");
-    let mm_matrix: BTreeSet<String> = mat_re.captures(model_mutants).ok_or("model-mutants.yml missing matrix.model")?
-        [1]
-    .split(',')
-    .map(|s| s.trim().to_owned())
-    .filter(|s| !s.is_empty())
-    .collect();
+    let mm_matrix: BTreeSet<String> =
+        mat_re.captures(&model_mutants).ok_or("model-mutants.yml missing matrix.model")?[1]
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
 
     if ci_pairs.is_empty() {
         return Err("ci.yml shuttle job parsed 0 models".to_owned());
@@ -2453,9 +2521,11 @@ fn check_docs(root: &Path) -> Result<(), String> {
 fn find_broken_doc_refs(root: &Path, doc_rel: &str, text: &str) -> Vec<String> {
     let mut problems = Vec::new();
     let code_span_re = regex::Regex::new(r"`([^`\n]+)`").expect("valid regex");
+    let md_link_re = regex::Regex::new(r"\[[^\]]+\]\(([^)\s]+)\)").expect("valid regex");
     let xtask_cmd_re = regex::Regex::new(r"\bcargo\s+xtask\s+([a-z][a-z0-9-]*)").expect("valid regex");
     let path_re = regex::Regex::new(r"^(crates|packages|scripts|docs|xtask|fuzz|\.github|\.cargo)/[A-Za-z0-9_./\-]+$")
         .expect("valid regex");
+    let doc_dir = root.join(doc_rel).parent().map_or_else(|| root.to_path_buf(), Path::to_path_buf);
 
     let mut in_fence = false;
     for (idx, line) in text.lines().enumerate() {
@@ -2484,6 +2554,23 @@ fn find_broken_doc_refs(root: &Path, doc_rel: &str, text: &str) -> Vec<String> {
             }
             if path_re.is_match(candidate) && !root.join(candidate).exists() {
                 problems.push(format!("{doc_rel}:{line_no}: referenced path `{candidate}` does not exist"));
+            }
+        }
+        for cap in md_link_re.captures_iter(line) {
+            let target = cap[1].trim();
+            if target.starts_with("http://")
+                || target.starts_with("https://")
+                || target.starts_with("mailto:")
+                || target.starts_with('#')
+            {
+                continue;
+            }
+            let file_part = target.split('#').next().unwrap_or(target).trim_end_matches('/');
+            if file_part.is_empty() || file_part.contains('*') || file_part.contains('<') {
+                continue;
+            }
+            if !doc_dir.join(file_part).exists() {
+                problems.push(format!("{doc_rel}:{line_no}: broken relative link `{target}`"));
             }
         }
     }
@@ -2999,12 +3086,20 @@ const S: &str = "#[cfg(test)]";
 fn helper_only() {
     txn.commit_raw();
 }
+#[cfg(all(test, any(loom, shuttle)))]
+mod nested_model_tests {
+    fn model() { txn.commit_raw(); }
+}
+#[cfg(not(test))]
+fn prod_not_test() {
+    txn.commit_raw();
+}
 fn prod_after_helper() {
     txn.commit_raw();
 }
 "##;
         let stripped = super::strip_cfg_test_items(&super::strip_comments_and_strings(src));
-        assert_eq!(super::commit_lines(&stripped), vec![9]);
+        assert_eq!(super::commit_lines(&stripped), vec![14, 17]);
     }
 
     #[test]
@@ -3026,16 +3121,28 @@ fn prod_after_helper() {
         let ci = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
         let models = std::fs::read_to_string(root.join(".github/workflows/models.yml")).unwrap();
         let mm = std::fs::read_to_string(root.join(".github/workflows/model-mutants.yml")).unwrap();
+        let script = std::fs::read_to_string(root.join("scripts/mutants-models.py")).unwrap();
+        // Verify Windows CRLF checkouts pass identically to Unix LF.
+        assert!(
+            super::verify_model_parity(
+                &ci.replace('\n', "\r\n"),
+                &models.replace('\n', "\r\n"),
+                &mm.replace('\n', "\r\n"),
+                &script.replace('\n', "\r\n"),
+            )
+            .is_ok()
+        );
         assert!(super::verify_model_parity(&ci, &models, &mm, bad_script).is_err());
     }
 
     #[test]
     fn find_broken_doc_refs_catches_missing_paths_and_unknown_xtask_commands() {
         let root = super::workspace_root();
-        let doc = "See `crates/elmdb/src/db.rs` and `crates/elmdb/src/does_not_exist.rs` and `cargo xtask nope-cmd`.\n";
-        let probs = super::find_broken_doc_refs(&root, "test.md", doc);
-        assert_eq!(probs.len(), 2, "{probs:?}");
+        let doc = "See `crates/elmdb/src/db.rs`, `crates/elmdb/src/does_not_exist.rs`, [missing](missing-doc.md), and `cargo xtask nope-cmd`.\n";
+        let probs = super::find_broken_doc_refs(&root, "docs/architecture/test.md", doc);
+        assert_eq!(probs.len(), 3, "{probs:?}");
         assert!(probs.iter().any(|p| p.contains("does_not_exist.rs")));
+        assert!(probs.iter().any(|p| p.contains("missing-doc.md")));
         assert!(probs.iter().any(|p| p.contains("nope-cmd")));
     }
 

@@ -47,7 +47,7 @@ Maintains **20,000 live vectors** across all three states (fresh → 25% delete 
 | `vec_sq4_fresh_sel_10pct` | 2,054.3 µs | 3,256.1 µs | 3,340.1 µs | 100.0% |
 | `vec_sq4_fresh_sel_50pct` | 1,333.0 µs | 1,807.6 µs | 2,898.4 µs | 100.0% |
 
-> **Honest churn takeaway:** At 0.5%–10% selectivity (`<= 2,048` filtered candidates), exact F32 scanning holds `100.0%` recall regardless of tombstones. At 50% selectivity (10,000 candidates entering the HNSW beam), leaving 50% of graph nodes tombstoned without compaction degrades recall to `10.0%` and inflates latency to `5.36 ms`; running `compact_now` (triggered automatically by `drive_background_work` / `flush` at the 30% tombstone threshold) restores `100.0%` recall@10 at `972.9 µs` p50.
+> **Honest churn takeaway:** At 0.5%–10% selectivity (`<= 2,048` filtered candidates), exact F32 scanning holds `100.0%` recall regardless of tombstones. At 50% selectivity (10,000 candidates entering the HNSW beam), leaving 50% of graph nodes tombstoned without compaction degrades recall to `10.0%` and inflates latency to `5.36 ms`; running `compact_now` (triggered automatically by `drive_background_work` / `flush` at the 25% tombstone threshold) restores `100.0%` recall@10 at `972.9 µs` p50.
 
 ## 3. Full-Text (BM25F) & FuzzyLabel Scale (50,000 docs)
 

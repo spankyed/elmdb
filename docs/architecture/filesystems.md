@@ -10,7 +10,7 @@ Keep a writable open database on a local filesystem that provides coherent share
 
 Unlike v1, **elmdb v2 supports opening databases on genuinely read-only filesystems (`EROFS`) without writing any lock or sidecar file**:
 
-- Opening with `read_only: true` passes `MDB_RDONLY | MDB_NOLOCK` when the directory or `lock.mdb` is unwritable (or already on a read-only mount), and skips creating `lock.mdb` and `synced.v2.lock` (`crates/elmdb-storage/src/durability.rs`, `crates/elmdb-lmdb/src/env.rs`, `crates/elmdb-storage/src/vfs.rs`).
+- Opening with `read_only: true` passes `MDB_NOTLS | MDB_RDONLY` (without `MDB_NOLOCK`, relying on LMDB 0.9.70's built-in read-only mount support together with `durability.rs`'s `EROFS`/`EACCES` lock-file fallback) and skips creating `lock.mdb` and `synced.v2.lock` (`crates/elmdb-storage/src/durability.rs`, `crates/elmdb-lmdb/src/env.rs`, `crates/elmdb-storage/src/vfs.rs`).
 - All read queries, point lookups, `stats()`, `check()`, `backup_into()`, and `dump()` work on read-only mounts; any write attempt is refused immediately with `ErrorCode::ReadOnly`.
 - If a database on a read-only mount has an unsealed post-reboot tail in `data.mdb` relative to `synced.v2`, open refuses rather than silently serving unsealed pages (`crates/elmdb-storage/src/durability.rs`); copy or mount writable so automatic meta-page rollback can heal the database first.
 - Real Linux read-only bind-mount verification runs in CI via `scripts/check-read-only-mount.py` and `crates/elmdb/tests/read_only_mount.rs`.

@@ -132,4 +132,47 @@ mod shuttle_models {
             assert_eq!(queue.submit(42, |reqs| reqs.into_iter().map(Ok).collect(), || Err("panic")), Ok(42));
         });
     }
+
+    #[test]
+    fn group_commit_max_batch_cap_enforced_with_four_threads() {
+        elmdb_storage::locks::model::explore(|| {
+            let queue = Arc::new(GroupCommitQueue::<(usize, usize), (usize, usize)>::with_max_batch(2));
+            let in_leader = Arc::new(AtomicUsize::new(0));
+            let total_processed = Arc::new(AtomicUsize::new(0));
+
+            let mut handles = Vec::new();
+            for tid in 0..4usize {
+                let q = Arc::clone(&queue);
+                let active = Arc::clone(&in_leader);
+                let proc = Arc::clone(&total_processed);
+                handles.push(shuttle::thread::spawn(move || {
+                    for round in 0..2usize {
+                        let out = q.submit(
+                            (tid, round),
+                            |reqs| {
+                                let prev = active.fetch_add(1, Ordering::SeqCst);
+                                assert_eq!(prev, 0, "leader mutual exclusion violated");
+                                assert!(
+                                    !reqs.is_empty() && reqs.len() <= 2,
+                                    "max_batch=2 must cap every leader batch, got {}",
+                                    reqs.len()
+                                );
+                                shuttle::thread::yield_now();
+                                proc.fetch_add(reqs.len(), Ordering::SeqCst);
+                                active.fetch_sub(1, Ordering::SeqCst);
+                                reqs
+                            },
+                            || (usize::MAX, usize::MAX),
+                        );
+                        assert_eq!(out, (tid, round), "1-to-1 ticket linearizability under max_batch cap");
+                    }
+                }));
+            }
+
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(total_processed.load(Ordering::SeqCst), 8);
+        });
+    }
 }

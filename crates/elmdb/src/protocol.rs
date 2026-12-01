@@ -2732,6 +2732,7 @@ where
 
 /// Builds a representative compiled schema covering every `FieldKind`, relation, and index kind
 /// for protocol/coercion fuzzing and testing.
+#[doc(hidden)]
 pub fn fuzz_representative_schema() -> CompiledSchema {
     let proto: Schema = serde_json::from_value(serde_json::json!({
         "types": {
@@ -2785,6 +2786,7 @@ pub fn fuzz_representative_schema() -> CompiledSchema {
 /// schema compilation (`RawSchema` and protocol `Schema`), and `compile_query_spec` against `schema`.
 ///
 /// Returns `(coercion_attempts, compiled_query_ok)` for reachability verification in tests.
+#[doc(hidden)]
 pub fn fuzz_protocol_coerce_input(schema: &CompiledSchema, data: &[u8]) -> (usize, bool) {
     let mut coercions = 0usize;
     if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(data) {

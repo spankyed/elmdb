@@ -147,8 +147,8 @@ fn run(command: Command) -> elmdb::Result<Outcome> {
 /// - `1`: integrity check found mismatches
 /// - `2`: CLI usage / argument error (matches clap's default) or missing `--yes` confirmation
 /// - `3`: runtime / database / I/O error
-fn main() -> ExitCode {
-    match run(Cli::parse().command) {
+fn outcome_exit_code(res: elmdb::Result<Outcome>) -> ExitCode {
+    match res {
         Ok(Outcome::Ok) => ExitCode::SUCCESS,
         Ok(Outcome::CheckFailed) => ExitCode::from(1),
         Ok(Outcome::UsageError) => ExitCode::from(2),
@@ -159,9 +159,15 @@ fn main() -> ExitCode {
     }
 }
 
+fn main() -> ExitCode {
+    outcome_exit_code(run(Cli::parse().command))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::rollback_notice;
+    use std::process::ExitCode;
+
+    use super::{Outcome, outcome_exit_code, rollback_notice};
 
     #[test]
     fn rollback_notice_fires_only_for_reboot_rolled_back() {
@@ -175,5 +181,13 @@ mod tests {
         let clean =
             elmdb::OpenReport { status: "clean".into(), durable_txnid: Some(7), observed_txnid: 7, valid_slots: 2 };
         assert!(rollback_notice(&clean).is_none());
+    }
+
+    #[test]
+    fn exit_codes_distinguish_ok_check_failed_usage_and_runtime_errors() {
+        assert_eq!(outcome_exit_code(Ok(Outcome::Ok)), ExitCode::SUCCESS);
+        assert_eq!(outcome_exit_code(Ok(Outcome::CheckFailed)), ExitCode::from(1));
+        assert_eq!(outcome_exit_code(Ok(Outcome::UsageError)), ExitCode::from(2));
+        assert_eq!(outcome_exit_code(Err(elmdb::Error::new(elmdb::ErrorCode::Io, "boom"))), ExitCode::from(3));
     }
 }

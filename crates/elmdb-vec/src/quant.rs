@@ -1400,28 +1400,29 @@ mod tests {
             "prepared 9-dim remainder-dominant target must not subtract chunk norm"
         );
 
-        // Large-scale catastrophic f32 cancellation (`na_s = nb_s = 2e30 > 1e20`):
-        // fast path cancels `(1e30 + 1e24) - 1e30 == 0.0` in f32, whereas exact f64 yields `5e-7`!
-        let cancel_a = [1e15f32, 1e12, 1e15, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let cancel_b = [1e15f32, 1e12, -1e15, 0.0, 0.0, 0.0, 0.0, 0.0];
+        // Large-scale catastrophic f32 cancellation (`na_s = nb_s = 2e30 > 1e20`, ratio `1e-8 < 2^-24`):
+        // fast path cancels `(1e30 + 1e22) - 1e30 == 0.0` (and `(1e15 + 1e7) - 1e15 == 0.0`) in f32,
+        // whereas exact f64 yields `5e-9`!
+        let cancel_a = [1e15f32, 1e11, 1e15, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let cancel_b = [1e15f32, 1e11, -1e15, 0.0, 0.0, 0.0, 0.0, 0.0];
         let sim_cancel = cosine_similarity_f32(&cancel_a, &cancel_b);
-        assert!((sim_cancel - 5e-7).abs() < 1e-8, "large norm (> 1e20) must use exact f64 fallback, got {sim_cancel}");
+        assert!((sim_cancel - 5e-9).abs() < 1e-10, "large norm (> 1e20) must use exact f64 fallback, got {sim_cancel}");
         // Asymmetric large norms (`na_s > 1e20` only, and `nb_s > 1e20` only) kill both `< 1e20 -> >` sites!
-        let small_b = [1.0f32, 1e-3, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let small_b = [1.0f32, 1e-4, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let sim_cancel_a_only = cosine_similarity_f32(&cancel_a, &small_b);
         assert!(
-            (sim_cancel_a_only - 5e-7).abs() < 1e-8,
+            (sim_cancel_a_only - 5e-9).abs() < 1e-10,
             "large na_s (> 1e20) alone must use exact f64 fallback, got {sim_cancel_a_only}"
         );
         let sim_cancel_b_only = cosine_similarity_f32(&small_b, &cancel_a);
         assert!(
-            (sim_cancel_b_only - 5e-7).abs() < 1e-8,
+            (sim_cancel_b_only - 5e-9).abs() < 1e-10,
             "large nb_s (> 1e20) alone must use exact f64 fallback, got {sim_cancel_b_only}"
         );
         let pq_small_b = PreparedQuery::new(&small_b);
         let sim_prep_cancel = cosine_similarity_prepared_vs_f32_le(&pq_small_b, &to_le(&cancel_a));
         assert!(
-            (sim_prep_cancel - 5e-7).abs() < 1e-8,
+            (sim_prep_cancel - 5e-9).abs() < 1e-10,
             "prepared large nb_s (> 1e20) must use exact f64 fallback, got {sim_prep_cancel}"
         );
     }

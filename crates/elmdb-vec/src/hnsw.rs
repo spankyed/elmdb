@@ -1139,7 +1139,7 @@ fn search_layer_beam_filtered_with_caps<R: KvRead>(
             if let Some(&(prev_nid, prev_chunk, prev_dist)) = best_by_entity.get(&entity) {
                 let better_tie = d.to_bits() == prev_dist.to_bits()
                     // At most one live node per `(entity, chunk)` exists in `TAG_LIVE_MAP`, so `chunk == prev_chunk` is unreachable.
-                    // mutant-skip: replace < with <= in search_layer_beam_filtered
+                    // mutant-skip: replace < with <= in search_layer_beam_filtered_with_caps
                     && chunk < prev_chunk;
                 if d < prev_dist || better_tie {
                     accepted.remove(&prev_nid);
@@ -1208,7 +1208,7 @@ fn search_layer_beam_filtered_with_caps<R: KvRead>(
             prune_stale_top(&mut results, &accepted, &best_by_entity);
             let cur_count = if best_chunk_per_entity { best_by_entity.len() } else { results.len() };
             let worst_now = results.peek().map_or(f32::INFINITY, |r| r.dist);
-            // mutant-skip: replace < with <= in search_layer_beam_filtered
+            // mutant-skip: replace < with <= in search_layer_beam_filtered_with_caps
             // Beam tie-breaking on exact boundary `cur_count == ef` or `d == worst_now`; `admit_live_match` enforces `<= ef` and exact tie-breaking.
             let in_beam = cur_count < ef || d < worst_now;
             let pred_match = allowed.is_none_or(|set| set.contains(&n.entity));
@@ -1225,12 +1225,7 @@ fn search_layer_beam_filtered_with_caps<R: KvRead>(
             // tombstoned under low effective selectivity, inspect its Layer-0 neighbors by 8-byte
             // `EntityKey` header first and score only predicate-matching 2-hop nodes so filtered
             // bridges never trap the beam in a local minimum!
-            if enable_two_hop
-                && !live_match
-                && two_hop_expansions < max_two_hop
-                && two_hop_probes < max_two_hop_probes
-                && visited.len() < max_visits
-            {
+            if enable_two_hop && !live_match && two_hop_expansions < max_two_hop {
                 two_hop_expansions += 1;
                 for nid2 in n.layer0_neighbors() {
                     if visited.len() >= max_visits || two_hop_probes >= max_two_hop_probes {
@@ -1256,7 +1251,7 @@ fn search_layer_beam_filtered_with_caps<R: KvRead>(
                     prune_stale_top(&mut results, &accepted, &best_by_entity);
                     let c2 = if best_chunk_per_entity { best_by_entity.len() } else { results.len() };
                     let w2 = results.peek().map_or(f32::INFINITY, |r| r.dist);
-                    // mutant-skip: replace < with <= in search_layer_beam_filtered
+                    // mutant-skip: replace < with <= in search_layer_beam_filtered_with_caps
                     // Beam tie-breaking on exact boundary `c2 == ef` or `d2 == w2`; `admit_live_match` enforces `<= ef` and exact tie-breaking.
                     if c2 < ef || d2 < w2 {
                         candidates.push(MinDistNode(DistNode { dist: d2, id: nid2 }));
