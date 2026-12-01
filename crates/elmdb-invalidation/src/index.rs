@@ -2521,6 +2521,8 @@ mod ring_budget_tests {
         assert!(idx.apply_cross_process_snapshot(&schema1, 15, 1, Some(vec![])).is_empty());
 
         // 3. Overlapping summaries (`seq 9, 10, 11, 12` when `latest_seq == 10`) filter out `<= 10` and apply `11..=12`.
+        //    Crucially, `seq 9` and `10` touch `tid` while `11` and `12` do NOT: if `cp.seq > self.latest_seq` mutates
+        //    to `>=`, `tail` includes `10` (breaking contiguity `11..=12` and forcing full invalidation of `WatchId(1)`).
         let mk_cp = |seq: u64, epoch: u64, touched: bool| CrossProcCommitSummary {
             seq,
             schema_epoch: epoch,
@@ -2536,15 +2538,18 @@ mod ring_budget_tests {
                 mk_cp(9, schema2.epoch, true),
                 mk_cp(10, schema2.epoch, true),
                 mk_cp(11, schema2.epoch, false),
-                mk_cp(12, schema2.epoch, true),
+                mk_cp(12, schema2.epoch, false),
             ]),
         );
-        assert_eq!(dirty, vec![WatchId(1)]);
+        assert!(dirty.is_empty(), "overlapping <= latest_seq summaries must be filtered without full invalidation");
         assert_eq!(idx.latest_seq(), 12);
+        let dirty_hit = idx.apply_cross_process_snapshot(&schema2, 13, 1, Some(vec![mk_cp(13, schema2.epoch, true)]));
+        assert_eq!(dirty_hit, vec![WatchId(1)]);
+        assert_eq!(idx.latest_seq(), 13);
 
-        // 4. Same seq (12) with advanced schema epoch (`schema3.epoch > schema2.epoch`) + trailing data summary
+        // 4. Advanced schema epoch (`schema3.epoch > schema2.epoch`) + trailing data summary
         //    at old epoch triggers schema-change invalidation!
-        let dirty_ep = idx.apply_cross_process_snapshot(&schema3, 13, 1, Some(vec![mk_cp(13, schema2.epoch, false)]));
+        let dirty_ep = idx.apply_cross_process_snapshot(&schema3, 14, 1, Some(vec![mk_cp(14, schema2.epoch, false)]));
         assert_eq!(dirty_ep, vec![WatchId(1)]);
         assert_eq!(idx.latest_schema_epoch, schema3.epoch);
 

@@ -3221,15 +3221,16 @@ mod stack3_protocol_tests {
         assert_ne!(h_a, mk_ans(CanonicalQueryAnswerBody::Rows { rows: vec![row_field_b] }, None).watch_hash_128());
 
         // `exact_f64_to_i64` boundary tests for BOTH Integer and Timestamp:
-        assert_eq!(
+        // Use `matches!` (not `assert_eq!`) because `CanonicalValue::PartialEq` equates `Float(7.0) == Int(7)`.
+        assert!(matches!(
             coerce_canonical_for_field(&CanonicalValue::Float(7.0), &FieldKind::Integer, &mut res_id).unwrap(),
             CanonicalValue::Int(7)
-        );
-        assert_eq!(
+        ));
+        assert!(matches!(
             coerce_canonical_for_field(&CanonicalValue::Float(i64::MIN as f64), &FieldKind::Integer, &mut res_id)
                 .unwrap(),
-            CanonicalValue::Int(i64::MIN)
-        );
+            CanonicalValue::Int(v) if v == i64::MIN
+        ));
         for bad in [7.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -1e20, i64::MAX as f64, 1e20] {
             let v = CanonicalValue::Float(bad);
             assert!(matches!(
