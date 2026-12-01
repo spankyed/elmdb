@@ -2720,6 +2720,25 @@ mod phase3_hnsw_unit_tests {
         //    whereas plain `Trash` -> `Restore` WITHOUT source edit preserves and restores them!
         {
             let (eng, reg, idx_id, k1, k2, k3) = make_vec_engine();
+            // d1: editing non-source field `"note"` on a drained live entity MUST preserve its primary embedding
+            // AND leave `pending_count == 0` (kills `!was_live && before.is_some()` and `was_live && source_changed` mutants!).
+            eng.execute_batch(&[WireOp::Patch {
+                target: EntityTarget::ExternalId("d1".into()),
+                fields: vec![("note".into(), CanonicalValue::String("unrelated-edit".into()))],
+            }])
+            .unwrap();
+            {
+                let (ro, sc) = eng.begin_read_pinned().unwrap();
+                let db = eng
+                    .gate()
+                    .open_subdb_ro(&ro, &sc.indexes[0].subdb_slot().name(), DbFlags::DEFAULT)
+                    .unwrap()
+                    .unwrap();
+                let h = vector_health_in_txn(&ro, db, &sc.indexes[0]).unwrap();
+                assert_eq!(h.pending_count, 0, "non-source edit must not re-enqueue drained embedding");
+                assert!(!crate::read_entity_embeddings(&ro, &eng.dbs(), idx_id, k1, 4).unwrap().is_empty());
+            }
+
             // d1: plain Trash -> Restore preserves primary embedding!
             eng.execute_batch(&[WireOp::Trash { target: EntityTarget::ExternalId("d1".into()) }]).unwrap();
             eng.execute_batch(&[WireOp::Restore { target: EntityTarget::ExternalId("d1".into()) }]).unwrap();
@@ -3018,6 +3037,122 @@ mod phase3_hnsw_unit_tests {
             })
             .iter()
             .any(|m| m.detail.contains("conflicts with undrained"))
+        );
+
+        // Additional mutant-killing checks for `check_index` caps, empty sub-DB, and layer-level invariant:
+        // a) Empty vector sub-DB (0 entries, no TAG_META) is valid (kills `txn.entries(db)? > 0 -> >=`).
+        {
+            let (eng, _, _, _, _, _) = make_vec_engine();
+            eng.run_maintenance_write(|txn, sc, _dbs| {
+                let db = txn.open_subdb(&sc.indexes[0].subdb_slot().name(), DbFlags::DEFAULT)?;
+                for target in [db, eng.dbs().embeddings] {
+                    let mut keys = Vec::new();
+                    {
+                        let mut cur = txn.cursor(target)?;
+                        let mut step = cur.first()?;
+                        while let Some((k, _)) = step {
+                            keys.push(k.to_vec());
+                            step = cur.next()?;
+                        }
+                    }
+                    for k in keys {
+                        txn.del(target, &k)?;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+            let (ro, sc) = eng.begin_read_pinned().unwrap();
+            let db = eng.gate().open_subdb_ro(&ro, &sc.indexes[0].subdb_slot().name(), DbFlags::DEFAULT).unwrap();
+            assert!(
+                <VectorProjection as ExternalProjection<SimKvStore, SimVfs>>::check_index(
+                    &VectorProjection,
+                    &ro,
+                    &sc,
+                    &eng.dbs(),
+                    &sc.indexes[0],
+                    db,
+                )
+                .unwrap()
+                .is_empty()
+            );
+        }
+        // b) >16 corruptions cap strictly at MAX_MISMATCHES = 16 (kills `< -> <=` at line 2059).
+        assert_eq!(
+            check_corrupt(&|t, db, _, _, _| {
+                for i in 100u32..120u32 {
+                    t.put(db, &node_key(i), b"bad").unwrap();
+                }
+            })
+            .len(),
+            16
+        );
+        // c) 2 corrupt TAG_NODES records return >= 2 mismatches (kills `>= -> <` at line 2203).
+        assert!(
+            check_corrupt(&|t, db, _, _, _| {
+                t.put(db, &node_key(0), b"bad0").unwrap();
+                t.put(db, &node_key(1), b"bad1").unwrap();
+            })
+            .len()
+                >= 2
+        );
+        // d) Layer-1 edge pointing to a level-0 neighbor (kills `(nb_level as usize) < l -> false` at line 2296).
+        assert!(
+            check_corrupt(&|t, db, def, _, _| {
+                let mut m = load_meta_or_init(t, db, def).unwrap();
+                m.max_level = 1;
+                m.entry_point = Some(0);
+                t.put(db, &[TAG_META], &m.encode()).unwrap();
+                let mut n0 = load_node(t, db, 0, 4).unwrap();
+                n0.level = 1;
+                n0.neighbors = vec![vec![1], vec![1]];
+                t.put(db, &node_key(0), &n0.encode()).unwrap();
+                let mut n1 = load_node(t, db, 1, 4).unwrap();
+                n1.level = 0;
+                n1.neighbors = vec![vec![0]];
+                t.put(db, &node_key(1), &n1.encode()).unwrap();
+            })
+            .iter()
+            .any(|m| m.detail.contains("with level 0"))
+        );
+        // e) 2 isolated nodes (empty layer 0) return >= 2 mismatches (kills `>= -> <` at line 2338).
+        assert!(
+            check_corrupt(&|t, db, _, _, _| {
+                for nid in [0u32, 1u32] {
+                    let mut n = load_node(t, db, nid, 4).unwrap();
+                    n.neighbors[0].clear();
+                    t.put(db, &node_key(nid), &n.encode()).unwrap();
+                }
+            })
+            .iter()
+            .filter(|m| m.detail.contains("isolated"))
+            .count()
+                >= 2
+        );
+        // f) 2 corrupt TAG_PENDING values return >= 2 mismatches (kills `>= -> <` at line 2388).
+        assert!(
+            check_corrupt(&|t, db, _, k1, k2| {
+                t.put(db, &pending_key(k1, 0), &[0xFF]).unwrap();
+                t.put(db, &pending_key(k2, 0), &[0xFF]).unwrap();
+            })
+            .iter()
+            .filter(|m| m.detail.contains("corrupt vec_pending value"))
+            .count()
+                >= 2
+        );
+        // g) 2 undrained live_map entries missing from TAG_PENDING return >= 2 mismatches (kills `>= -> <` at line 2397).
+        assert!(
+            check_corrupt(&|t, db, _, k1, k2| {
+                for k in [k1, k2] {
+                    let mut lm = LiveMapping::decode(t.get(db, &live_map_key(k, 0)).unwrap().unwrap()).unwrap();
+                    lm.node_id = None;
+                    t.put(db, &live_map_key(k, 0), &lm.encode()).unwrap();
+                }
+            })
+            .iter()
+            .filter(|m| m.detail.contains("missing from vec_pending"))
+            .count()
+                >= 2
         );
     }
 }

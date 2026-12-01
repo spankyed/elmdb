@@ -136,20 +136,18 @@ impl ExactSum {
         }
         let mut rem = count;
         if (x * EXACT_SCALE_UP).is_infinite() {
-            // `|x| >= 2^512`: `x * 2^-512` has exponent <= 511, so doubling up to 63 times
-            // stays <= 2^575 << f64::MAX with zero rounding error.
+            // `|x| >= 2^512`: `x * 2^-512` has exponent <= 511, so doubling up to 64 times
+            // stays < 2^576 << f64::MAX with zero rounding error.
             let mut scaled = x * EXACT_SCALE_DOWN;
             while rem > 0 {
                 if (rem & 1) == 1 {
                     self.high.add(scaled);
                 }
                 rem >>= 1;
-                if rem > 0 {
-                    scaled *= 2.0;
-                }
+                scaled *= 2.0;
             }
         } else {
-            // `|x| < 2^512`: doubling up to 63 times stays < 2^575 << f64::MAX with zero
+            // `|x| < 2^512`: doubling up to 64 times stays < 2^576 << f64::MAX with zero
             // rounding error; `self.add(cur)` routes bits that cross `2^512` into `self.high`.
             let mut cur = x;
             while rem > 0 {
@@ -157,9 +155,7 @@ impl ExactSum {
                     let _ = self.add(cur);
                 }
                 rem >>= 1;
-                if rem > 0 {
-                    cur *= 2.0;
-                }
+                cur *= 2.0;
             }
         }
         true
@@ -930,12 +926,7 @@ pub fn leiden_communities(
     let mut partition = leiden_rs::Partition::new(n);
     for step in 0..max_iters {
         check_cancel(cancel)?;
-        let config = leiden_rs::LeidenConfig {
-            max_iterations: 1,
-            resolution,
-            seed: Some(seed.wrapping_add(step as u64)),
-            ..leiden_rs::LeidenConfig::default()
-        };
+        let config = leiden_step_config(resolution, seed, step);
         let found = leiden_rs::Leiden::new(config)
             .run_with_initial_partition(&data, partition)
             .map_err(|e| ElmdbError::new(ErrorCode::Internal, format!("leiden run error: {e}")))?;
@@ -943,6 +934,15 @@ pub fn leiden_communities(
     }
     let labels: Vec<u32> = (0..n).map(|v| partition.community_of(v) as u32).collect();
     Ok(canonical_groups(&graph.keys, &labels))
+}
+
+fn leiden_step_config(resolution: f64, seed: u64, step: usize) -> leiden_rs::LeidenConfig {
+    leiden_rs::LeidenConfig {
+        max_iterations: 1,
+        resolution,
+        seed: Some(seed.wrapping_add(step as u64)),
+        ..leiden_rs::LeidenConfig::default()
+    }
 }
 
 fn is_entity_live<R: KvRead>(
@@ -1315,5 +1315,54 @@ mod phase2_graph_tests {
         assert!(u_map[&EntityKey(1)] < u_map[&EntityKey(2)]);
         assert!(u_map[&EntityKey(2)] < u_map[&EntityKey(3)]);
         assert!(u_map[&EntityKey(3)] < u_map[&EntityKey(4)]);
+    }
+
+    #[test]
+    fn stack3_leiden_resolution_validation_and_step_config() {
+        // 1. Validate both sides of `!resolution.is_finite() || resolution <= 0.0` (kills `|| -> &&`).
+        let tiny = CsrGraph {
+            keys: vec![EntityKey(1), EntityKey(2)],
+            offsets: vec![0, 1, 2],
+            targets: vec![1, 0],
+            weights: None,
+        };
+        assert_eq!(leiden_communities(&tiny, f64::INFINITY, 1, 1, None).unwrap_err().code, ErrorCode::InvalidArgument);
+        assert_eq!(leiden_communities(&tiny, 0.0, 1, 1, None).unwrap_err().code, ErrorCode::InvalidArgument);
+
+        // 2. Verify `leiden_step_config` explicitly binds `max_iterations = 1` and `resolution`.
+        let cfg = leiden_step_config(2.5, 42, 3);
+        assert_eq!(cfg.max_iterations, 1);
+        assert_eq!(cfg.resolution, 2.5);
+        assert_eq!(cfg.seed, Some(45));
+
+        // 3. End-to-end barbell graph: low resolution yields fewer communities than high resolution (`resolution = 10.0`).
+        let keys: Vec<EntityKey> = (1..=8).map(EntityKey).collect();
+        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); 8];
+        for clique in [0..4usize, 4..8usize] {
+            for u in clique.clone() {
+                for v in clique.clone() {
+                    if u != v {
+                        adj[u].push(v as u32);
+                    }
+                }
+            }
+        }
+        adj[3].push(4);
+        adj[4].push(3);
+        let mut offsets = vec![0u32];
+        let mut targets = Vec::new();
+        for nbs in adj {
+            targets.extend(nbs);
+            offsets.push(targets.len() as u32);
+        }
+        let barbell = CsrGraph { keys, offsets, targets, weights: None };
+        let low_res = leiden_communities(&barbell, 0.001, 7, 10, None).unwrap();
+        let high_res = leiden_communities(&barbell, 10.0, 7, 10, None).unwrap();
+        assert!(
+            low_res.len() < high_res.len(),
+            "higher resolution must produce finer communities (low={:?}, high={:?})",
+            low_res,
+            high_res
+        );
     }
 }

@@ -4582,6 +4582,14 @@ mod budget_tests {
         assert_eq!(guide_fuzzy_dfa_key(&dfa_sigma, 32, "ΟΔΥΣΣΕΥΣ"), GuidedAction::Accept(1.0));
         assert_eq!(guide_fuzzy_dfa_key(&dfa_sigma, 32, "οδυσσευς"), GuidedAction::Accept(1.0));
         assert_eq!(guide_fuzzy_dfa_key(&dfa_sigma, 32, "οδυσσευσ"), GuidedAction::Accept(1.0));
+        // Non-accepting Greek string with final sigma 'ς' exercises the `char_indices()` fold branch (kills `== -> !=`).
+        let GuidedAction::SeekTo(greek_seek) = guide_fuzzy_dfa_key(&dfa_sigma, 32, "οδυσσευςzzzz") else {
+            panic!("expected SeekTo for non-matching Greek suffix");
+        };
+        assert!(
+            greek_seek.starts_with("οδυσσευς".as_bytes()),
+            "final sigma must stay viable through prefix before 'zzzz', got {greek_seek:?}"
+        );
     }
 
     #[test]
@@ -4984,5 +4992,35 @@ mod budget_tests {
         assert!(!o3.explain.plan_cache_hit, "corrupted Order stamp must invalidate cached Order strategy");
         assert_eq!(o3.explain.order_pushdown, None);
         assert_eq!(o3.result, o1.result);
+
+        // 7. Verify `try_pushdown_conjunct` actually pushes down In, Range, StartsWith, Contains, and Regex!
+        for (filter, expected_tag) in [
+            (FilterExpr::In(fk, vec![CanonicalValue::String("pre00 hello".into())]), "ValueIn("),
+            (
+                FilterExpr::Range {
+                    field: fk,
+                    low: Some((CanonicalValue::String("pre00".into()), true)),
+                    high: Some((CanonicalValue::String("pre02".into()), true)),
+                },
+                "ValueRange(",
+            ),
+            (FilterExpr::StartsWith(fk, "pre00".into()), "ValuePrefix("),
+            (FilterExpr::Contains(fk, "hello".into()), "TrigramContains("),
+            (FilterExpr::Regex(fk, "hello".into()), "TrigramRegex("),
+        ] {
+            let p = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+                    expr: filter,
+                }),
+                terminal: TerminalSpec::Ids,
+            });
+            let ans = qe.execute(&eng, &p, ExecBudgets::default()).unwrap();
+            assert!(
+                ans.explain.pushed_filters.iter().any(|s| s.contains(expected_tag)),
+                "expected pushed filter tag {expected_tag} in {:?}",
+                ans.explain.pushed_filters
+            );
+        }
     }
 }

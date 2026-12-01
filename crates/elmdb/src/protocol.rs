@@ -1952,7 +1952,7 @@ fn decode_hex_cursor(hex: &str) -> Result<Vec<u8>> {
         let lo = (pair[1] as char)
             .to_digit(16)
             .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidArgument, "malformed cursor hex"))?;
-        out.push(((hi << 4) | lo) as u8);
+        out.push(((hi * 16) + lo) as u8);
     }
     Ok(out)
 }
@@ -2360,6 +2360,22 @@ mod stack3_protocol_tests {
             )
             .is_ok()
         );
+        // FuzzyLabel `max_distance` boundary: 0, 1, 2 accepted; 3 rejected (kills `> 2` mutants at compile_score).
+        for (dist, expect_ok) in [(0u8, true), (1, true), (2, true), (3, false)] {
+            let res = compile_query_spec(
+                &schema,
+                &QuerySpec {
+                    source: QuerySource::Type { type_name: "D".into(), include_trashed: false },
+                    steps: vec![QueryStep::Score {
+                        spec: QueryScore::FuzzyLabel { field: "t".into(), query: "abc".into(), max_distance: dist },
+                    }],
+                    terminal: Some(QueryTerminal::Ids),
+                    explain: false,
+                },
+                noop_res,
+            );
+            assert_eq!(res.is_ok(), expect_ok, "fuzzy max_distance={dist} expect_ok={expect_ok}");
+        }
         let _ = IndexId(0);
     }
 }

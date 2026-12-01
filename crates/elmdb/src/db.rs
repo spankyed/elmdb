@@ -1584,10 +1584,13 @@ impl Database {
                             DEFAULT_DRAIN_BATCH
                         }
                     };
-                    let (dr, receipt) = match drain_pending_batch_with_receipt(&eng, def.id, adaptive_batch) {
-                        Ok(v) => v,
-                        Err(e) if is_stale_index_race(&eng, snap_epoch, &e) => continue,
-                        Err(e) => return Err(e),
+                    let Some((dr, receipt)) = ignore_stale_index_race(
+                        &eng,
+                        snap_epoch,
+                        drain_pending_batch_with_receipt(&eng, def.id, adaptive_batch),
+                    )?
+                    else {
+                        continue;
                     };
                     if let Some((slot, mr)) = receipt {
                         self.hub.notify_subdb_write_with_maint(
@@ -1602,20 +1605,26 @@ impl Database {
                     if dr.processed > 0 || dr.needs_compaction {
                         more = true;
                         if dr.needs_compaction {
-                            let (_, cmr) = match elmdb_vec::compact_now_with_receipt(&eng, def.id) {
-                                Ok(v) => v,
-                                Err(e) if is_stale_index_race(&eng, snap_epoch, &e) => continue,
-                                Err(e) => return Err(e),
+                            let Some((_, cmr)) = ignore_stale_index_race(
+                                &eng,
+                                snap_epoch,
+                                elmdb_vec::compact_now_with_receipt(&eng, def.id),
+                            )?
+                            else {
+                                continue;
                             };
                             self.hub.notify_schema_change_with_maint(cmr.seq, cmr.schema_epoch, cmr.maint_seq, now_ms);
                         }
                     }
                 }
                 IndexKind::Rank { .. } => {
-                    let (pushes, receipt) = match rank::drain_rank_chunk_with_receipt(&eng, def.id, 1024) {
-                        Ok(v) => v,
-                        Err(e) if is_stale_index_race(&eng, snap_epoch, &e) => continue,
-                        Err(e) => return Err(e),
+                    let Some((pushes, receipt)) = ignore_stale_index_race(
+                        &eng,
+                        snap_epoch,
+                        rank::drain_rank_chunk_with_receipt(&eng, def.id, 1024),
+                    )?
+                    else {
+                        continue;
                     };
                     if let Some((slot, mr)) = receipt {
                         self.hub.notify_subdb_write_with_maint(
@@ -1662,15 +1671,14 @@ impl Database {
         for def in &schema.indexes {
             match &def.kind {
                 IndexKind::Vector { .. } => {
-                    let mut dropped = false;
                     let needs_compact = loop {
-                        let (dr, receipt) = match drain_pending_batch_with_receipt(&eng, def.id, DEFAULT_DRAIN_BATCH) {
-                            Ok(v) => v,
-                            Err(e) if is_stale_index_race(&eng, snap_epoch, &e) => {
-                                dropped = true;
-                                break false;
-                            }
-                            Err(e) => return Err(e),
+                        let Some((dr, receipt)) = ignore_stale_index_race(
+                            &eng,
+                            snap_epoch,
+                            drain_pending_batch_with_receipt(&eng, def.id, DEFAULT_DRAIN_BATCH),
+                        )?
+                        else {
+                            break false;
                         };
                         if let Some((slot, mr)) = receipt {
                             self.hub.notify_subdb_write_with_maint(
@@ -1686,36 +1694,39 @@ impl Database {
                             break dr.needs_compaction;
                         }
                     };
-                    if !dropped && needs_compact {
-                        let (_, cmr) = match elmdb_vec::compact_now_with_receipt(&eng, def.id) {
-                            Ok(v) => v,
-                            Err(e) if is_stale_index_race(&eng, snap_epoch, &e) => continue,
-                            Err(e) => return Err(e),
+                    if needs_compact {
+                        let Some((_, cmr)) = ignore_stale_index_race(
+                            &eng,
+                            snap_epoch,
+                            elmdb_vec::compact_now_with_receipt(&eng, def.id),
+                        )?
+                        else {
+                            continue;
                         };
                         self.hub.notify_schema_change_with_maint(cmr.seq, cmr.schema_epoch, cmr.maint_seq, now_ms);
                     }
                 }
-                IndexKind::Rank { .. } => loop {
-                    let (pushes, receipt) =
-                        match rank::drain_rank_chunk_with_receipt(&eng, def.id, rank::DEFAULT_PUSH_BUDGET) {
-                            Ok(v) => v,
-                            Err(e) if is_stale_index_race(&eng, snap_epoch, &e) => break,
-                            Err(e) => return Err(e),
-                        };
-                    if let Some((slot, mr)) = receipt {
-                        self.hub.notify_subdb_write_with_maint(
-                            mr.seq,
-                            mr.schema_epoch,
-                            mr.maint_seq,
-                            slot,
-                            &[0x01],
-                            now_ms,
-                        );
+                IndexKind::Rank { .. } => {
+                    while let Some((pushes, receipt)) = ignore_stale_index_race(
+                        &eng,
+                        snap_epoch,
+                        rank::drain_rank_chunk_with_receipt(&eng, def.id, rank::DEFAULT_PUSH_BUDGET),
+                    )? {
+                        if let Some((slot, mr)) = receipt {
+                            self.hub.notify_subdb_write_with_maint(
+                                mr.seq,
+                                mr.schema_epoch,
+                                mr.maint_seq,
+                                slot,
+                                &[0x01],
+                                now_ms,
+                            );
+                        }
+                        if pushes == 0 {
+                            break;
+                        }
                     }
-                    if pushes == 0 {
-                        break;
-                    }
-                },
+                }
                 _ => {}
             }
         }
@@ -2369,6 +2380,14 @@ fn lookup_key_ext_id_in_txn<R: KvRead>(
 #[inline]
 fn is_stale_index_race(eng: &EngineHandle, snap_epoch: u64, err: &ElmdbError) -> bool {
     err.code == ErrorCode::UnknownIndex && eng.schema().epoch != snap_epoch
+}
+
+fn ignore_stale_index_race<T>(eng: &EngineHandle, snap_epoch: u64, res: Result<T>) -> Result<Option<T>> {
+    match res {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if is_stale_index_race(eng, snap_epoch, &e) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Computes bounded adaptive HNSW drain batch size under pending backpressure.
@@ -3274,6 +3293,10 @@ mod tests {
         assert!(!is_stale_index_race(&eng, epoch0, &unk), "same epoch must NOT swallow UnknownIndex");
         assert!(is_stale_index_race(&eng, epoch0 + 1, &unk), "differing epoch with UnknownIndex is stale race");
         assert!(!is_stale_index_race(&eng, epoch0 + 1, &io), "non-UnknownIndex must NOT be swallowed");
+        assert_eq!(ignore_stale_index_race(&eng, epoch0, Ok(7u32)).unwrap(), Some(7u32));
+        assert_eq!(ignore_stale_index_race::<u32>(&eng, epoch0 + 1, Err(unk.clone())).unwrap(), None);
+        assert_eq!(ignore_stale_index_race::<u32>(&eng, epoch0, Err(unk)).unwrap_err().code, ErrorCode::UnknownIndex);
+        assert_eq!(ignore_stale_index_race::<u32>(&eng, epoch0 + 1, Err(io)).unwrap_err().code, ErrorCode::Io);
         drop(eng);
         db.close().unwrap();
     }

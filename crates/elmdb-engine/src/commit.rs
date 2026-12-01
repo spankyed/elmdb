@@ -5501,6 +5501,28 @@ mod projected_read_tests {
             .iter()
             .any(|m| m.contains("missing/mismatched in ext_id"))
         );
+        // ext_id value with len == 8 pointing to a DIFFERENT EntityKey (kills `&& -> ||` and `-> true` at line 4750),
+        // and ext_id value with len != 8 (verifies length check prevents panic).
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.put(d.ext_id, b"a", &2u64.to_le_bytes()).unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("missing/mismatched in ext_id"))
+        );
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.put(d.ext_id, b"a", b"bad").unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("missing/mismatched in ext_id"))
+        );
         assert!(
             check_with(
                 &|t, _, d| {
@@ -5630,6 +5652,20 @@ mod projected_read_tests {
             check_with(
                 &|t, _, d| {
                     t.put(d.adj, &adj_key(TAG_ADJ_IN, EntityKey(2), RelKindId(1), RelKey(1)), &[0xFFu8; 16]).unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("adj entry mismatches rel"))
+        );
+        // Same kind and same `(node, peer)` pair, differing ONLY in weight (kills `|| -> &&` at line 4885).
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    let mut val = [0u8; 16];
+                    val[0..8].copy_from_slice(&EntityKey(1).to_be_bytes());
+                    val[8..16].copy_from_slice(&9.5f64.to_bits().to_le_bytes());
+                    t.put(d.adj, &adj_key(TAG_ADJ_IN, EntityKey(2), RelKindId(1), RelKey(1)), &val).unwrap();
                 },
                 16
             )
