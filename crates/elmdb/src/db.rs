@@ -797,23 +797,6 @@ impl Database {
                     format!("beforeCommit hook cascade exceeded {MAX_HOOK_ROUNDS} rounds"),
                 ));
             }
-            let sp = self.with_active_ctx_mut(|ctx| ctx.push_savepoint())?;
-            struct ActiveSavepointGuard<'a> {
-                db: &'a Database,
-                depth: u32,
-                armed: bool,
-            }
-            impl Drop for ActiveSavepointGuard<'_> {
-                fn drop(&mut self) {
-                    if self.armed {
-                        let _ = self.db.with_active_ctx_mut(|ctx| {
-                            ctx.abort_savepoint(self.depth);
-                            Ok(())
-                        });
-                    }
-                }
-            }
-            let mut sp_guard = ActiveSavepointGuard { db: self, depth: sp, armed: true };
             let host_delta = if !matching_host.is_empty() {
                 Some(self.with_active_ctx(|ctx| build_host_hook_delta(ctx, &snap))?)
             } else {
@@ -882,11 +865,7 @@ impl Database {
                     }
                 }
             }
-            self.with_active_ctx_mut(|ctx| {
-                ctx.finish_hook_round()?;
-                ctx.commit_savepoint(sp)
-            })?;
-            sp_guard.armed = false;
+            self.with_active_ctx_mut(|ctx| ctx.finish_hook_round())?;
         }
         Ok(())
     }

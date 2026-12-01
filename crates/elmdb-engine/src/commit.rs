@@ -469,13 +469,6 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> SavepointGuard<'_, 'a, S, V, C> {
         }
         res
     }
-
-    /// Explicitly aborts this savepoint now.
-    pub fn abort(mut self) {
-        let depth = self.depth;
-        self.armed = false;
-        self.ctx.abort_savepoint(depth);
-    }
 }
 
 impl<'a, S: KvStore, V: Vfs, C: Clock> std::ops::Deref for SavepointGuard<'_, 'a, S, V, C> {
@@ -591,50 +584,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                         "database directory is not initialized and cannot be initialized in read-only mode",
                     ));
                 }
-                let mut txn = gate.begin_write()?;
-                if txn.txnid() > 1 {
-                    // Another opener (or a foreign LMDB app) committed between our RO check and
-                    // `begin_write()`. Drop the write txn untouched so we neither stamp elmdb
-                    // metadata into a foreign environment nor perform a redundant write commit,
-                    // then refresh DBI handles and validate read-only.
-                    drop(txn);
-                    match gate.ensure_subdbs_open(SYSTEM_SUBDB_SPECS) {
-                        Ok(()) => {}
-                        Err(StorageError::InvalidState(msg)) => {
-                            return Err(ElmdbError::new(
-                                ErrorCode::Corrupted,
-                                format!("incompatible or non-elmdb system sub-DB on concurrent open: {msg}"),
-                            ));
-                        }
-                        Err(err) => return Err(err.into()),
-                    }
-                    open_existing_db_ro(&gate)?.ok_or_else(|| {
-                        ElmdbError::new(
-                            ErrorCode::Corrupted,
-                            "concurrently initialized LMDB environment is missing elmdb metadata",
-                        )
-                    })?
-                } else {
-                    let dbs = SystemDbs::open_or_create(&mut txn)?;
-                    txn.put(dbs.meta, META_FORMAT_MAGIC_KEY, DB_FORMAT_MAGIC)?;
-                    txn.put(dbs.meta, META_FORMAT_VERSION_KEY, &DB_FORMAT_VERSION.to_le_bytes())?;
-                    let empty = CompiledSchema::empty();
-                    let encoded =
-                        serde_json::to_vec(&empty).map_err(|e| ElmdbError::new(ErrorCode::Internal, e.to_string()))?;
-                    txn.put(dbs.meta, META_SCHEMA_KEY, &encoded)?;
-                    txn.put(dbs.meta, META_SCHEMA_EPOCH_KEY, &empty.epoch.to_le_bytes())?;
-                    let fresh = SubDbPool::default();
-                    txn.put(dbs.meta, META_POOL_KEY, &fresh.encode())?;
-                    txn.put(dbs.meta, META_COMMIT_SEQ_KEY, &0u64.to_le_bytes())?;
-                    txn.put(dbs.meta, META_MAINT_SEQ_KEY, &0u64.to_le_bytes())?;
-                    txn.commit()?;
-                    if gate.mode() != elmdb_storage::DurabilityMode::Unsafe && !gate.has_durable_seal() {
-                        // Seal the initial bootstrap commit in both Grouped and Strict modes so a
-                        // fresh DB always has a verified `synced.v2` seal on disk immediately after open.
-                        gate.sync()?;
-                    }
-                    (dbs, empty, fresh)
-                }
+                finish_open_under_write_lock(&gate)?
             }
         };
 
@@ -1234,13 +1184,16 @@ fn validate_external_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_and_resolve_loaded_field<R: KvRead>(
-    txn: &R,
-    dbs: &SystemDbs,
+fn validate_field_kind_with_resolver<F>(
     kind: &FieldKind,
     val: &CanonicalValue,
     path: &str,
-) -> Result<CanonicalValue> {
+    allow_dangling: bool,
+    resolve_ref: &mut F,
+) -> Result<CanonicalValue>
+where
+    F: FnMut(&[TypeId], &str) -> Result<EntityKey>,
+{
     match (kind, val) {
         (FieldKind::String, CanonicalValue::String(_))
         | (FieldKind::Boolean, CanonicalValue::Bool(_))
@@ -1250,7 +1203,7 @@ fn validate_and_resolve_loaded_field<R: KvRead>(
             if val.contains_internal_ref() {
                 return Err(ElmdbError::new(
                     ErrorCode::ValidationFailed,
-                    format!("loaded field '{path}' cannot contain internal EntityRef/DanglingRef"),
+                    format!("field '{path}' cannot contain internal EntityRef/DanglingRef"),
                 ));
             }
             Ok(val.clone())
@@ -1273,34 +1226,55 @@ fn validate_and_resolve_loaded_field<R: KvRead>(
             Ok(CanonicalValue::String(s.clone()))
         }
         (FieldKind::Ref { to, .. }, CanonicalValue::String(ext_id)) => {
-            let target_key = lookup_ext_id_in_txn(txn, dbs, ext_id)?.ok_or_else(|| {
-                ElmdbError::new(ErrorCode::EntityNotFound, format!("loaded ref target '{ext_id}' not found"))
-            })?;
-            let raw = txn
-                .get(dbs.entities, &target_key.to_ne_bytes())?
-                .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing entity row for ext_id"))?;
-            let (hdr, _) = decode_row_header(raw)?;
-            if !to.contains(&hdr.type_id) {
-                return Err(ElmdbError::new(
-                    ErrorCode::ValidationFailed,
-                    format!("loaded ref target '{ext_id}' has disallowed type"),
-                ));
-            }
+            let target_key = resolve_ref(to, ext_id)?;
             Ok(CanonicalValue::EntityRef(target_key.0))
         }
-        (FieldKind::Ref { .. }, CanonicalValue::DanglingRef(ext)) => Ok(CanonicalValue::DanglingRef(ext.clone())),
-        (FieldKind::List(inner), CanonicalValue::Array(items)) => {
+        (FieldKind::Ref { .. }, CanonicalValue::DanglingRef(ext)) if allow_dangling => {
+            Ok(CanonicalValue::DanglingRef(ext.clone()))
+        }
+        (FieldKind::Ref { .. }, CanonicalValue::EntityRef(_) | CanonicalValue::DanglingRef(_)) => Err(ElmdbError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "field '{path}' does not accept raw internal EntityRef/DanglingRef in client writes; pass an external ID string"
+            ),
+        )),
+        (FieldKind::List(elem_kind), CanonicalValue::Array(items)) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(validate_and_resolve_loaded_field(txn, dbs, inner, item, path)?);
+                out.push(validate_field_kind_with_resolver(elem_kind, item, path, allow_dangling, resolve_ref)?);
             }
             Ok(CanonicalValue::Array(out))
         }
         _ => Err(ElmdbError::new(
             ErrorCode::ValidationFailed,
-            format!("loaded value does not match declared field type for '{path}'"),
+            format!("value does not match declared field type for '{path}'"),
         )),
     }
+}
+
+fn validate_and_resolve_loaded_field<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    kind: &FieldKind,
+    val: &CanonicalValue,
+    path: &str,
+) -> Result<CanonicalValue> {
+    validate_field_kind_with_resolver(kind, val, path, true, &mut |to, ext_id| {
+        let target_key = lookup_ext_id_in_txn(txn, dbs, ext_id)?.ok_or_else(|| {
+            ElmdbError::new(ErrorCode::EntityNotFound, format!("loaded ref target '{ext_id}' not found"))
+        })?;
+        let raw = txn
+            .get(dbs.entities, &target_key.to_ne_bytes())?
+            .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing entity row for ext_id"))?;
+        let (hdr, _) = decode_row_header(raw)?;
+        if !to.contains(&hdr.type_id) {
+            return Err(ElmdbError::new(
+                ErrorCode::ValidationFailed,
+                format!("loaded ref target '{ext_id}' has disallowed type"),
+            ));
+        }
+        Ok(target_key)
+    })
 }
 
 /// Reads the persisted `(next_entity_key, next_rel_key)` sequence high-water marks in `txn`.
@@ -1435,9 +1409,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 None => 0,
             };
             let final_hwm = cur_hwm.max(max_key);
-            if final_hwm > 0 {
-                txn.put(dbs.sequences, SEQ_ENTITY_KEY, &final_hwm.to_le_bytes())?;
-            }
+            txn.put(dbs.sequences, SEQ_ENTITY_KEY, &final_hwm.to_le_bytes())?;
             Ok(())
         })?;
         Ok(())
@@ -1510,9 +1482,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 None => 0,
             };
             let final_hwm = cur_hwm.max(max_rel_key);
-            if final_hwm > 0 {
-                txn.put(dbs.sequences, SEQ_REL_KEY, &final_hwm.to_le_bytes())?;
-            }
+            txn.put(dbs.sequences, SEQ_REL_KEY, &final_hwm.to_le_bytes())?;
             Ok(())
         })?;
         Ok(())
@@ -3070,22 +3040,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
 
         // Only rewrite blobs whose value actually changed (exact representation, not unified numeric ==) or newly spilled!
         for (fid, blob_bytes) in enc.blobs {
-            let unchanged = old.is_some_and(|o| {
-                prev_blobs.contains(&fid)
-                    && if fid == crate::row::EXTRA_BLOB_FIELD_ID {
-                        o.extra.len() == next.extra.len()
-                            && o.extra
-                                .iter()
-                                .zip(next.extra.iter())
-                                .all(|((k1, v1), (k2, v2))| k1 == k2 && v1.identical_repr(v2))
-                    } else {
-                        match (o.fields.get(&fid), next.fields.get(&fid)) {
-                            (Some(a), Some(b)) => a.identical_repr(b),
-                            (None, None) => true,
-                            _ => false,
-                        }
-                    }
-            });
+            let unchanged = old.is_some_and(|o| prev_blobs.contains(&fid) && blob_unchanged(o, next, fid));
             if !unchanged {
                 self.txn.put(self.engine.dbs.blobs, &blob_key(key, fid), &blob_bytes)?;
             }
@@ -3122,68 +3077,17 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
         path: &str,
         slots: &[(EntityKey, String)],
     ) -> Result<CanonicalValue> {
-        match (kind, val) {
-            (FieldKind::String, CanonicalValue::String(_))
-            | (FieldKind::Boolean, CanonicalValue::Bool(_))
-            | (FieldKind::Bytes, CanonicalValue::Bytes(_))
-            | (FieldKind::Timestamp, CanonicalValue::Timestamp { .. }) => Ok(val.clone()),
-            (FieldKind::Object, CanonicalValue::Object(_)) | (FieldKind::Any, _) => {
-                if val.contains_internal_ref() {
-                    return Err(ElmdbError::new(
-                        ErrorCode::ValidationFailed,
-                        format!("field '{path}' cannot contain internal EntityRef/DanglingRef"),
-                    ));
-                }
-                Ok(val.clone())
+        validate_field_kind_with_resolver(kind, val, path, false, &mut |to, ext_id| {
+            let target_key = self.resolve_target(&EntityTarget::ExternalId(ext_id.to_owned()), slots)?;
+            let hdr = self.load_row_header(target_key)?;
+            if !to.contains(&hdr.type_id) {
+                return Err(ElmdbError::new(
+                    ErrorCode::ValidationFailed,
+                    format!("field '{path}' cannot reference entity '{ext_id}' of disallowed type"),
+                ));
             }
-            (FieldKind::Timestamp, CanonicalValue::Int(ms)) => Ok(CanonicalValue::Timestamp { ms: *ms, ns: 0 }),
-            (FieldKind::Number, CanonicalValue::Int(i)) => Ok(CanonicalValue::Int(*i)),
-            (FieldKind::Number, CanonicalValue::Float(f)) => CanonicalValue::float(*f),
-            (FieldKind::Int64, CanonicalValue::Int(_)) => Ok(val.clone()),
-            (FieldKind::Integer, CanonicalValue::Int(i))
-                if (-9_007_199_254_740_991..=9_007_199_254_740_991).contains(i) =>
-            {
-                Ok(CanonicalValue::Int(*i))
-            }
-            (FieldKind::Integer, CanonicalValue::Float(f))
-                if f.fract() == 0.0 && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(f) =>
-            {
-                Ok(CanonicalValue::Int(*f as i64))
-            }
-            (FieldKind::Enum(allowed), CanonicalValue::String(s)) if allowed.iter().any(|a| a == s) => {
-                Ok(CanonicalValue::String(s.clone()))
-            }
-            (FieldKind::Ref { to, .. }, CanonicalValue::String(ext_id)) => {
-                let target_key = self.resolve_target(&EntityTarget::ExternalId(ext_id.clone()), slots)?;
-                let hdr = self.load_row_header(target_key)?;
-                if !to.contains(&hdr.type_id) {
-                    return Err(ElmdbError::new(
-                        ErrorCode::ValidationFailed,
-                        format!("field '{path}' cannot reference entity '{ext_id}' of disallowed type"),
-                    ));
-                }
-                Ok(CanonicalValue::EntityRef(target_key.0))
-            }
-            (FieldKind::Ref { .. }, CanonicalValue::EntityRef(_) | CanonicalValue::DanglingRef(_)) => {
-                Err(ElmdbError::new(
-                    ErrorCode::InvalidArgument,
-                    format!(
-                        "field '{path}' does not accept raw internal EntityRef/DanglingRef in client writes; pass an external ID string"
-                    ),
-                ))
-            }
-            (FieldKind::List(elem_kind), CanonicalValue::Array(items)) => {
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    out.push(self.validate_kind(elem_kind, item, path, slots)?);
-                }
-                Ok(CanonicalValue::Array(out))
-            }
-            _ => Err(ElmdbError::new(
-                ErrorCode::ValidationFailed,
-                format!("value does not match declared field type for '{path}'"),
-            )),
-        }
+            Ok(target_key)
+        })
     }
 
     fn update_ref_in_for_row(
@@ -3764,6 +3668,58 @@ fn open_subdb_ro_or_corrupt<S: KvStore, V: Vfs>(
         )),
         Err(err) => Err(err.into()),
     }
+}
+
+fn blob_unchanged(old: &PackedRow, next: &PackedRow, fid: FieldId) -> bool {
+    if fid == crate::row::EXTRA_BLOB_FIELD_ID {
+        old.extra.len() == next.extra.len()
+            && old.extra.iter().zip(next.extra.iter()).all(|((k1, v1), (k2, v2))| k1 == k2 && v1.identical_repr(v2))
+    } else {
+        old.fields.get(&fid).zip(next.fields.get(&fid)).is_some_and(|(a, b)| a.identical_repr(b))
+    }
+}
+
+fn finish_open_under_write_lock<S: KvStore, V: Vfs>(
+    gate: &DurabilityGate<S, V>,
+) -> Result<(SystemDbs, CompiledSchema, SubDbPool)> {
+    let mut txn = gate.begin_write()?;
+    if txn.txnid() > 1 {
+        // Another opener (or a foreign LMDB app) committed between our RO check and `begin_write()`.
+        // Drop the write txn untouched so we neither stamp elmdb metadata into a foreign environment
+        // nor perform a redundant write commit, then refresh DBI handles and validate read-only.
+        drop(txn);
+        match gate.ensure_subdbs_open(SYSTEM_SUBDB_SPECS) {
+            Ok(()) => {}
+            Err(StorageError::InvalidState(msg)) => {
+                return Err(ElmdbError::new(
+                    ErrorCode::Corrupted,
+                    format!("incompatible or non-elmdb system sub-DB on concurrent open: {msg}"),
+                ));
+            }
+            Err(err) => return Err(err.into()),
+        }
+        return open_existing_db_ro(gate)?.ok_or_else(|| {
+            ElmdbError::new(ErrorCode::Corrupted, "concurrently initialized LMDB environment is missing elmdb metadata")
+        });
+    }
+    let dbs = SystemDbs::open_or_create(&mut txn)?;
+    txn.put(dbs.meta, META_FORMAT_MAGIC_KEY, DB_FORMAT_MAGIC)?;
+    txn.put(dbs.meta, META_FORMAT_VERSION_KEY, &DB_FORMAT_VERSION.to_le_bytes())?;
+    let empty = CompiledSchema::empty();
+    let encoded = serde_json::to_vec(&empty).map_err(|e| ElmdbError::new(ErrorCode::Internal, e.to_string()))?;
+    txn.put(dbs.meta, META_SCHEMA_KEY, &encoded)?;
+    txn.put(dbs.meta, META_SCHEMA_EPOCH_KEY, &empty.epoch.to_le_bytes())?;
+    let fresh = SubDbPool::default();
+    txn.put(dbs.meta, META_POOL_KEY, &fresh.encode())?;
+    txn.put(dbs.meta, META_COMMIT_SEQ_KEY, &0u64.to_le_bytes())?;
+    txn.put(dbs.meta, META_MAINT_SEQ_KEY, &0u64.to_le_bytes())?;
+    txn.commit()?;
+    if gate.mode() != elmdb_storage::DurabilityMode::Unsafe && !gate.has_durable_seal() {
+        // Seal the initial bootstrap commit in both Grouped and Strict modes so a
+        // fresh DB always has a verified `synced.v2` seal on disk immediately after open.
+        gate.sync()?;
+    }
+    Ok((dbs, empty, fresh))
 }
 
 fn open_existing_db_ro<S: KvStore, V: Vfs>(
@@ -4757,5 +4713,81 @@ mod projected_read_tests {
         assert_eq!(row.fields.len(), 1);
         assert_eq!(row.fields.get(&keep_id), Some(&CanonicalValue::Bytes(big_keep)));
         assert!(row.extra.is_empty());
+    }
+
+    #[test]
+    fn commit_internal_helpers_blob_unchanged_log_pruning_and_concurrent_open_write_lock() {
+        // 1. `blob_unchanged`: extra key-rename & declared-field identical_repr checks.
+        let mk_row = |f1: CanonicalValue, ek: &str, ev: CanonicalValue| PackedRow {
+            header: RowHeader {
+                type_id: TypeId(1),
+                flags: 0,
+                field_count: 1,
+                ext_id: "r".into(),
+                updated_seq: 1,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                trashed_at_ms: 0,
+            },
+            fields: BTreeMap::from([(FieldId(1), f1)]),
+            extra: BTreeMap::from([(ek.into(), ev)]),
+        };
+        let r_int = mk_row(CanonicalValue::Int(5), "a", CanonicalValue::Int(5));
+        let r_same = mk_row(CanonicalValue::Int(5), "a", CanonicalValue::Int(5));
+        let r_flt = mk_row(CanonicalValue::Float(5.0), "a", CanonicalValue::Float(5.0));
+        let r_key = mk_row(CanonicalValue::Int(5), "b", CanonicalValue::Int(5));
+        assert!(blob_unchanged(&r_int, &r_same, FieldId(1)));
+        assert!(!blob_unchanged(&r_int, &r_flt, FieldId(1)));
+        assert!(blob_unchanged(&r_int, &r_same, crate::row::EXTRA_BLOB_FIELD_ID));
+        assert!(!blob_unchanged(&r_int, &r_flt, crate::row::EXTRA_BLOB_FIELD_ID));
+        assert!(!blob_unchanged(&r_int, &r_key, crate::row::EXTRA_BLOB_FIELD_ID));
+
+        // 2. `write_commit_summary` pruning window at `COMMIT_LOG_WINDOW` boundary + foreign key safety.
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([10; 16]));
+        let dir = std::path::PathBuf::from("/sim-commit-log-prune");
+        let (gate, _) = DurabilityGate::open(store.clone(), vfs.clone(), &dir, DurabilityMode::Unsafe).unwrap();
+        let (dbs, _, _) = finish_open_under_write_lock(&gate).unwrap();
+        {
+            let mut w = gate.begin_write().unwrap();
+            // Insert a non-summary key (`0x02`) and a short summary key (`len < 9`) to verify prune stops cleanly.
+            w.put(dbs.commit_log, &[0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01], b"other").unwrap();
+            for seq in [1u64, 2, COMMIT_LOG_WINDOW + 2] {
+                write_commit_summary(
+                    &mut w,
+                    &dbs,
+                    CrossProcCommitSummary {
+                        seq,
+                        schema_epoch: 1,
+                        touched_types: Vec::new(),
+                        touched_rel_kinds: Vec::new(),
+                        touched_entities: None,
+                    },
+                )
+                .unwrap();
+            }
+            w.commit().unwrap();
+        }
+        {
+            let ro = gate.begin_read().unwrap();
+            let mut k1 = [0u8; 9];
+            k1[0] = TAG_COMMIT_SUMMARY;
+            k1[1..9].copy_from_slice(&1u64.to_be_bytes());
+            let mut k2 = [0u8; 9];
+            k2[0] = TAG_COMMIT_SUMMARY;
+            k2[1..9].copy_from_slice(&2u64.to_be_bytes());
+            assert!(ro.get(dbs.commit_log, &k1).unwrap().is_none(), "seq=1 (< cutoff=2) must be pruned");
+            assert!(ro.get(dbs.commit_log, &k2).unwrap().is_some(), "seq=2 (== cutoff=2) must be retained");
+            assert!(
+                ro.get(dbs.commit_log, &[0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]).unwrap().is_some(),
+                "non-summary key must remain untouched"
+            );
+        }
+
+        // 3. `finish_open_under_write_lock` when `txn.txnid() > 1` (concurrent opener already initialized):
+        //    succeeds without committing a redundant write txn (`last_txnid` unchanged)!
+        let txnid_before = gate.last_txnid().unwrap();
+        let (_dbs2, _schema2, _pool2) = finish_open_under_write_lock(&gate).unwrap();
+        assert_eq!(gate.last_txnid().unwrap(), txnid_before, "concurrent open must not commit a redundant write txn");
     }
 }

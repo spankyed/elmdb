@@ -18,8 +18,8 @@ pub const MAX_TYPE_NAME_LEN: usize = 64;
 /// Maximum UTF-8 byte length of a declared field, relation, or index name.
 pub const MAX_DECLARED_NAME_LEN: usize = 128;
 /// Maximum UTF-8 byte length of a compiler-synthesized retired archived field name
-/// (`__archived_<u16>_<u32>_<declared_name>`).
-pub const MAX_SYNTHETIC_ARCHIVED_NAME_LEN: usize = 11 + 5 + 1 + 10 + 1 + MAX_DECLARED_NAME_LEN;
+/// (`__archived_<u16>_<u32>_<declared_name>`: `11 + 5 + 1 + 10 + 1 + 128 = 156`).
+pub const MAX_SYNTHETIC_ARCHIVED_NAME_LEN: usize = 156;
 
 fn is_valid_type_name(name: &str) -> bool {
     !name.is_empty()

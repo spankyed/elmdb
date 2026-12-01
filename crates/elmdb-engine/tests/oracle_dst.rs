@@ -2037,7 +2037,7 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
     use elmdb_engine::{
         BeforeCommitHook, EntityKey, LoadedEntitySpec, LoadedRelationSpec, RawEndpoint, RawRelation, RelKey, TypeMask,
     };
-    use elmdb_storage::{DbFlags, DurabilityGate, DurabilityMode};
+    use elmdb_storage::{DbFlags, DurabilityGate, DurabilityMode, KvCursor, KvRead};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     // 1. Format validation edge cases & incompatible system sub-DB -> ErrorCode::Corrupted.
@@ -2345,7 +2345,93 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
 
     let eng = Arc::new(eng_raw);
 
-    // 6a. `round_removed`: create `User` + flush, then destroy `User` + flush in same txn -> User hook MUST NOT fire!
+    // 5b. Exercise `Engine::next_counter`, `TxnCtx::next_counter`, `next_counter_in_txn`,
+    //     `restore_loaded_entities` reserved extra names (`__proto__`, `__archived_*`), and
+    //     `restore_loaded_retired_fields` validation/guards/blob-cleanup!
+    assert_eq!(elmdb_engine::MAX_SYNTHETIC_ARCHIVED_NAME_LEN, 156);
+    assert_eq!(eng.next_counter("m_cnt").unwrap(), 1);
+    assert_eq!(eng.next_counter("m_cnt").unwrap(), 2);
+    {
+        let mut ctx = eng.begin_owned_txn().unwrap();
+        assert_eq!(ctx.next_counter("m_cnt").unwrap(), 3);
+        let dbs = ctx.dbs();
+        assert_eq!(elmdb_engine::next_counter_in_txn(ctx.txn_mut(), &dbs, "m_cnt").unwrap(), 4);
+        ctx.finish_and_commit(false).unwrap();
+    }
+    assert_eq!(eng.get_counter("m_cnt").unwrap(), 4);
+    for bad_extra in ["__proto__", "__archived_1_x"] {
+        let err = eng
+            .restore_loaded_entities(
+                &[LoadedEntitySpec {
+                    key: EntityKey(501),
+                    id: "bad-ex".into(),
+                    type_name: "Task".into(),
+                    trashed: false,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    trashed_at_ms: 0,
+                    fields: vec![("title".into(), CanonicalValue::String("ok".into()))],
+                    extra: BTreeMap::from([(bad_extra.into(), CanonicalValue::Int(1))]),
+                }],
+                501,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+    }
+    // `restore_loaded_retired_fields`: reject missing prefix, > 156 bytes, NUL byte; accept exact 156 bytes;
+    // do not archive active type's field; do not overwrite active field; delete orphaned retired blob when shrunk!
+    let rf_str = RawField { kind: RawFieldKind::String, optional: true, nullable: false };
+    assert_eq!(
+        eng.restore_loaded_retired_fields(&[("Task".into(), "not_archived".into(), rf_str.clone())], &[], &[])
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidSchema
+    );
+    let len_158 = format!("__archived_{}", "a".repeat(147));
+    assert_eq!(len_158.len(), 158);
+    assert_eq!(
+        eng.restore_loaded_retired_fields(&[("Task".into(), len_158, rf_str.clone())], &[], &[]).unwrap_err().code,
+        ErrorCode::InvalidSchema
+    );
+    assert_eq!(
+        eng.restore_loaded_retired_fields(&[("Task".into(), "__archived_\0x".into(), rf_str.clone())], &[], &[])
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidSchema
+    );
+    let len_156 = format!("__archived_{}", "a".repeat(145));
+    assert_eq!(len_156.len(), 156);
+    eng.restore_loaded_retired_fields(
+        &[("Task".into(), len_156.clone(), rf_str)],
+        &[(
+            "extra-unset".into(),
+            vec![
+                ("title".into(), CanonicalValue::String("must-not-clobber".into())),
+                (len_156.clone(), CanonicalValue::String("B".repeat(5000))),
+            ],
+        )],
+        &[("Task".into(), "title".into())],
+    )
+    .unwrap();
+    assert!(!eng.schema().type_by_name("Task").unwrap().field_by_name("title").unwrap().archived);
+    assert_eq!(eng.get_field("extra-unset", "title").unwrap(), Some(CanonicalValue::String("t".into())));
+    // Shrink spilled 5 KiB retired blob to tiny inline value -> must delete old blob!
+    eng.restore_loaded_retired_fields(
+        &[],
+        &[("extra-unset".into(), vec![(len_156.clone(), CanonicalValue::String("tiny".into()))])],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(eng.get_field("extra-unset", &len_156).unwrap(), Some(CanonicalValue::String("tiny".into())));
+    {
+        let (ro, _) = eng.begin_read_pinned().unwrap();
+        let dbs = eng.dbs();
+        let mut cur = ro.cursor(dbs.blobs).unwrap();
+        assert!(cur.first().unwrap().is_none(), "shrinking spilled retired field must delete orphaned blob");
+    }
+
+    // 6a. `round_removed`: create + flush, then destroy + flush in same txn -> `take_hook_round()` MUST be None
+    //     for BOTH an entity AND an edge!
     {
         let mut ctx = eng.begin_owned_txn().unwrap();
         ctx.exec_batch_and_flush(&[WireOp::Create {
@@ -2355,11 +2441,28 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
         }])
         .unwrap();
         ctx.exec_batch_and_flush(&[WireOp::Destroy { target: EntityTarget::ExternalId("u-cancel".into()) }]).unwrap();
+        assert!(ctx.take_hook_round().unwrap().is_none(), "create+destroy entity must clear round_touched_types");
+        ctx.exec_batch_and_flush(&[WireOp::Link {
+            rel_kind: "dep".into(),
+            source: EntityTarget::ExternalId("edge-dst".into()),
+            target: EntityTarget::ExternalId("extra-unset".into()),
+            weight: Some(1.0f64.to_bits()),
+            info: None,
+        }])
+        .unwrap();
+        ctx.exec_batch_and_flush(&[WireOp::Unlink {
+            rel_kind: Some("dep".into()),
+            source: EntityTarget::ExternalId("edge-dst".into()),
+            target: Some(EntityTarget::ExternalId("extra-unset".into())),
+        }])
+        .unwrap();
+        assert!(ctx.take_hook_round().unwrap().is_none(), "link+unlink edge must clear round_touched_types");
         ctx.finish_and_commit(false).unwrap();
         assert_eq!(user_hook_calls.load(Ordering::SeqCst), 0, "create+destroy in same txn must not trigger hook");
     }
 
-    // 6b. `round_touched_dirty` + `Pending/Round/Total Entity & Edge Some/None` + `SavepointGuard::depth()/abort()`:
+    // 6b. `round_touched_dirty` + `Pending/Round/Total Entity & Edge Some/None` + `SavepointGuard::depth()` (1 & 2)
+    //     + unflushed `PendingEdge` rollback:
     {
         let mut ctx = eng.begin_owned_txn().unwrap();
         // Outer flushed entity + edge:
@@ -2398,8 +2501,29 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
         })
         .unwrap();
 
+        // Unflushed `PendingEdge` inside savepoint dropped WITHOUT flushing (kills `record_pending_edge` `!`):
+        {
+            let mut g_unflushed = ctx.begin_savepoint_guard().unwrap();
+            assert_eq!(g_unflushed.depth(), 1);
+            g_unflushed
+                .exec(&WireOp::Link {
+                    rel_kind: "dep".into(),
+                    source: EntityTarget::ExternalId("sp-b".into()),
+                    target: EntityTarget::ExternalId("edge-dst".into()),
+                    weight: Some(4.0f64.to_bits()),
+                    info: None,
+                })
+                .unwrap();
+            {
+                let g2 = g_unflushed.begin_savepoint_guard().unwrap();
+                assert_eq!(g2.depth(), 2);
+                drop(g2);
+            }
+            drop(g_unflushed);
+        }
+
         // Nested savepoint mutates PendingEntity(Some), PendingEdge(None), then flushes RoundEntity/TotalEntity(Some),
-        // RoundEdge/TotalEdge(Some/None), touches `User` (sets round_touched_dirty), and explicitly calls `abort()`!
+        // RoundEdge/TotalEdge(Some/None), touches `User` (sets round_touched_dirty), and drops to roll back!
         {
             let mut g = ctx.begin_savepoint_guard().unwrap();
             assert_eq!(g.depth(), 1);
@@ -2429,7 +2553,7 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
             })
             .unwrap();
             g.flush_projections().unwrap();
-            g.abort();
+            drop(g);
         }
 
         // Also test `RoundReplaced` undo when a savepoint aborts after `take_hook_round`:
@@ -2438,7 +2562,7 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
             let round = g.take_hook_round().unwrap();
             assert!(round.is_some());
             assert_eq!(g.entity_deltas().len(), 2);
-            g.abort();
+            drop(g);
         }
         // `RoundReplaced` undo restored `round_deltas` AND cleared `active_hook_deltas`!
         let restored_round = ctx.take_hook_round().unwrap().expect("RoundReplaced undo must restore round_deltas");
@@ -2452,6 +2576,6 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
         assert!(eng.get_row("u-aborted").unwrap().is_none());
         let sp_a = eng.get_row("sp-a").unwrap().unwrap();
         assert_eq!(sp_a.fields.get("title"), Some(&CanonicalValue::String("outer-a-pending".into())));
-        assert_eq!(sum.edge_deltas.len(), 2, "both outer edges preserved and inner edge aborted");
+        assert_eq!(sum.edge_deltas.len(), 2, "both outer edges preserved and inner edges aborted");
     }
 }

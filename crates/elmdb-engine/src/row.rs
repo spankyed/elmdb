@@ -998,4 +998,74 @@ mod tests {
         assert_eq!(edge_bytes.as_slice(), expected_edge);
         assert_eq!(PackedEdge::decode(RelKey(5), expected_edge).unwrap(), edge);
     }
+
+    #[test]
+    fn inline_row_cap_spilling_blob_field_ids_and_uncompressed_blob_limit() {
+        // 1. Row with total inline <= MAX_INLINE_ROW_BYTES spills nothing; > MAX_INLINE_ROW_BYTES
+        //    spills only the largest inline fields (skipping already-spilled fields).
+        let mut fields = BTreeMap::new();
+        fields.insert(FieldId(1), CanonicalValue::String("a".repeat(3500)));
+        fields.insert(FieldId(2), CanonicalValue::String("b".repeat(3500)));
+        fields.insert(FieldId(3), CanonicalValue::String("c".repeat(3500)));
+        fields.insert(FieldId(4), CanonicalValue::String("d".repeat(3500)));
+        fields.insert(FieldId(5), CanonicalValue::String("e".repeat(3500)));
+        fields.insert(FieldId(6), CanonicalValue::String("f".repeat(5000))); // individually spilled > 4 KiB
+        fields.insert(FieldId(7), CanonicalValue::Int(7)); // small inline
+        let row = PackedRow {
+            header: RowHeader {
+                type_id: TypeId(1),
+                flags: 0,
+                field_count: fields.len() as u16,
+                ext_id: "r1".into(),
+                updated_seq: 1,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                trashed_at_ms: 0,
+            },
+            fields,
+            extra: BTreeMap::new(),
+        };
+        let enc = encode_row(&row).unwrap();
+        // Field 6 was already spilled, plus at least one 3500-byte inline field spilled to stay <= 16 KiB,
+        // while small inline Field 7 remained inline!
+        let blob_ids = blob_field_ids_of(&enc.row_bytes).unwrap();
+        assert!(blob_ids.contains(&FieldId(6)));
+        assert!(blob_ids.len() >= 2 && blob_ids.len() < 7);
+        assert!(!blob_ids.contains(&FieldId(7)));
+        let blob_map: BTreeMap<FieldId, Vec<u8>> = enc.blobs.into_iter().collect();
+        let dec = decode_row(&enc.row_bytes, |fid| Ok(blob_map.get(&fid).cloned())).unwrap();
+        assert_eq!(dec.fields, row.fields);
+        assert_eq!(dec.extra, row.extra);
+
+        // Exact boundary check for `inline_total == MAX_INLINE_ROW_BYTES`: must NOT spill!
+        let mut exact_fields = BTreeMap::new();
+        // 4 fields * 4096 bytes each = 16384 == MAX_INLINE_ROW_BYTES (no individual field > 4096).
+        // Each String has 5-byte wire header -> 4091-byte string encodes to 4096 bytes.
+        for i in 1..=4u16 {
+            exact_fields.insert(FieldId(i), CanonicalValue::String("x".repeat(4091)));
+        }
+        let exact_row = PackedRow {
+            header: RowHeader {
+                type_id: TypeId(1),
+                flags: 0,
+                field_count: 4,
+                ext_id: "exact".into(),
+                updated_seq: 1,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                trashed_at_ms: 0,
+            },
+            fields: exact_fields,
+            extra: BTreeMap::new(),
+        };
+        let exact_enc = encode_row(&exact_row).unwrap();
+        assert!(exact_enc.blobs.is_empty(), "inline_total == MAX_INLINE_ROW_BYTES must not spill");
+
+        // 2. Uncompressed blob length limit: exact MAX_DECOMPRESSED_BYTES ok, > MAX_DECOMPRESSED_BYTES rejected!
+        let mut at_max = vec![0u8; 1 + MAX_DECOMPRESSED_BYTES];
+        at_max[0] = 0x00;
+        assert_eq!(decompress_blob(&at_max).unwrap().len(), MAX_DECOMPRESSED_BYTES);
+        at_max.extend_from_slice(&[0u8; 2]);
+        assert_eq!(decompress_blob(&at_max).unwrap_err().code, ErrorCode::Corrupted);
+    }
 }

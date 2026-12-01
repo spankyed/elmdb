@@ -841,6 +841,13 @@ mod tests {
         assert!(!obj_i.identical_repr(&obj_k));
         assert!(!obj_i.identical_repr(&obj_2));
         assert!(obj_i.identical_repr(&obj_i));
+        assert_eq!(obj_i.object_get("n"), Some(&CanonicalValue::Int(2)));
+        assert_eq!(obj_i.object_get("missing"), None);
+        let bad_nan_obj = CanonicalValue::Object(vec![("a".into(), CanonicalValue::Float(f64::NAN))]);
+        assert!(bad_nan_obj.validate_canonical().is_err());
+        let bad_unsorted =
+            CanonicalValue::Object(vec![("b".into(), CanonicalValue::Int(1)), ("a".into(), CanonicalValue::Int(2))]);
+        assert!(bad_unsorted.validate_canonical().is_err());
     }
 
     #[test]

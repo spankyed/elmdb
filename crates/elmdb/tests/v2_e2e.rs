@@ -3872,6 +3872,16 @@ fn strict_group_commit_coalesces_concurrent_writers_with_savepoint_and_hook_isol
     })
     .unwrap();
 
+    // Single-threaded Strict hook batch clears `ACTIVE_TXNS` immediately on exit (`CoalescedHookSlotGuard::drop`).
+    db.execute_batch(&[WireOp::Create {
+        type_name: "Item".into(),
+        external_id: Some("hook-slot-check".into()),
+        fields: vec![("code".into(), CanonicalValue::String("slot-check-code".into()))],
+    }])
+    .unwrap();
+    assert_eq!(db.pending_commit_seq(), None, "CoalescedHookSlotGuard must clear ACTIVE_TXNS on drop");
+    db.execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("hook-slot-check".into()) }]).unwrap();
+
     let initial_map_size = db.stats().unwrap().map_size_bytes;
     let make_incompressible = |seed: u64, len: usize| -> String {
         let mut x = seed ^ 0x9e37_79b9_7f4a_7c15;

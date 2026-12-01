@@ -492,33 +492,29 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
     db.set_schema(&payload.schema)?;
 
     // Pass 6: Restore retired `__archived_*` declared field definitions/values AND exact per-field
-    // `archived: true` flags on archived types losslessly.
+    // `archived: true` flags on archived types losslessly (`restore_loaded_retired_fields` is a no-op
+    // when all three inputs are empty).
     let mut archived_type_fields_flat = Vec::new();
     for (tname, fnames) in &payload.archived_type_fields {
         for fname in fnames {
             archived_type_fields_flat.push((tname.clone(), fname.clone()));
         }
     }
-    if !payload.retired_archived_fields.is_empty()
-        || !retired_values.is_empty()
-        || !archived_type_fields_flat.is_empty()
-    {
-        let mut retired_defs = Vec::new();
-        for (tname, fdefs) in &payload.retired_archived_fields {
-            for (fname, fdef) in fdefs {
-                retired_defs.push((
-                    tname.clone(),
-                    fname.clone(),
-                    elmdb_engine::RawField {
-                        kind: elmdb_engine::RawFieldKind::from(&fdef.kind),
-                        optional: fdef.optional,
-                        nullable: fdef.nullable,
-                    },
-                ));
-            }
+    let mut retired_defs = Vec::new();
+    for (tname, fdefs) in &payload.retired_archived_fields {
+        for (fname, fdef) in fdefs {
+            retired_defs.push((
+                tname.clone(),
+                fname.clone(),
+                elmdb_engine::RawField {
+                    kind: elmdb_engine::RawFieldKind::from(&fdef.kind),
+                    optional: fdef.optional,
+                    nullable: fdef.nullable,
+                },
+            ));
         }
-        db.restore_loaded_retired_fields(&retired_defs, &retired_values, &archived_type_fields_flat)?;
     }
+    db.restore_loaded_retired_fields(&retired_defs, &retired_values, &archived_type_fields_flat)?;
 
     // Pass 7: Rebuild all derived projections cleanly and flush + fsync durability sidecar!
     db.rebuild(None)?;
