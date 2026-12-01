@@ -22,6 +22,33 @@ pub const DEFAULT_TURN_SLICE_MS: u64 = 8;
 pub const DEFAULT_FAILURE_BACKOFF_BASE_MS: u64 = 50;
 /// Maximum exponential backoff delay for repeatedly failing watches (`30_000ms`).
 pub const DEFAULT_FAILURE_BACKOFF_MAX_MS: u64 = 30_000;
+/// Maximum valid watch clock ceiling (`2200-01-01T00:00:00Z` in epoch ms).
+/// Clamping outlier timestamps (e.g. `u64::MAX` or `Number.MAX_SAFE_INTEGER`) prevents a single
+/// bogus call from latching cooldowns centuries into the future.
+pub const MAX_WATCH_NOW_MS: u64 = 7_258_118_400_000;
+/// Maximum backward clock step (`1 hour` in ms) preserved monotonically by `last_run_ms`.
+/// Larger apparent regressions indicate a previously latched far-future outlier and re-anchor cleanly.
+pub const MAX_BACKWARD_CLOCK_STEP_MS: u64 = 3_600_000;
+
+/// Clamps an untrusted watch clock timestamp to `[0, MAX_WATCH_NOW_MS]`.
+#[inline]
+pub fn clamp_watch_now_ms(now_ms: u64) -> u64 {
+    now_ms.min(MAX_WATCH_NOW_MS)
+}
+
+/// Updates a previously latched `last_run_ms` with `now_ms`: preserves monotonic clamping across
+/// normal small NTP backward steps (`<= MAX_BACKWARD_CLOCK_STEP_MS`), while recovering cleanly
+/// from a previously latched far-future outlier timestamp.
+#[inline]
+fn update_last_run_ms(prev: Option<u64>, now_ms: u64) -> u64 {
+    let clamped = clamp_watch_now_ms(now_ms);
+    match prev {
+        None => clamped,
+        Some(p) if clamped > p => clamped,
+        Some(p) if p.saturating_sub(clamped) > MAX_BACKWARD_CLOCK_STEP_MS => clamped,
+        Some(p) => p,
+    }
+}
 
 /// Watch delivery semantics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,17 +112,33 @@ impl WatchSlot {
         adaptive.max(backoff)
     }
 
-    fn ready_at_ms(&self) -> u64 {
+    fn wait_ms_at(&self, now_ms: u64) -> u64 {
+        let now_ms = clamp_watch_now_ms(now_ms);
         match self.last_run_ms {
             None => 0,
-            Some(last) => last.saturating_add(self.gap_ms()),
+            Some(last) => {
+                let gap = self.gap_ms();
+                let anchor = self.dirty_since_ms.map_or(now_ms, |d| d.min(now_ms));
+                if last.saturating_sub(anchor) > MAX_BACKWARD_CLOCK_STEP_MS {
+                    // `last` was a far-future outlier relative to this dirty cycle: anchor recovery
+                    // cooldown to `dirty_since_ms` (when `dirty_since_ms` itself is not an outlier)
+                    // so advancing the real clock by `gap` monotonically reaches `wait == 0`.
+                    match self.dirty_since_ms {
+                        Some(d) if d.saturating_sub(now_ms) <= MAX_BACKWARD_CLOCK_STEP_MS => {
+                            d.saturating_add(gap).saturating_sub(now_ms)
+                        }
+                        _ => 0,
+                    }
+                } else {
+                    last.saturating_add(gap).saturating_sub(now_ms)
+                }
+            }
         }
     }
 
     fn record_completion(&mut self, now_ms: u64, cost_ms: u64, new_result_hash: Option<[u8; 16]>) -> bool {
         self.consecutive_failures = 0;
-        // Clamp `last_run_ms` monotonically so a backward host clock step cannot shorten cooldowns.
-        self.last_run_ms = Some(self.last_run_ms.map_or(now_ms, |prev| prev.max(now_ms)));
+        self.last_run_ms = Some(update_last_run_ms(self.last_run_ms, now_ms));
         self.last_cost_ms = cost_ms;
         match self.policy.mode {
             WatchMode::Declarative => {
@@ -191,6 +234,7 @@ impl WatchScheduler {
         if self.stopped {
             return;
         }
+        let now_ms = clamp_watch_now_ms(now_ms);
         self.watches.insert(
             id,
             WatchSlot {
@@ -266,7 +310,7 @@ impl WatchScheduler {
         if slot.active_reruns != 0 {
             if requeue_dirty && !slot.dirty {
                 slot.dirty = true;
-                slot.dirty_since_ms = Some(now_ms);
+                slot.dirty_since_ms = Some(clamp_watch_now_ms(now_ms));
             }
             return true;
         }
@@ -294,6 +338,7 @@ impl WatchScheduler {
         slot.accepted_run_id = slot.accepted_run_id.max(run_id);
         slot.active_reruns = slot.active_reruns.saturating_sub(1);
         slot.running = slot.active_reruns != 0;
+        let now_ms = clamp_watch_now_ms(now_ms);
         if stale {
             if !slot.dirty {
                 slot.dirty = true;
@@ -316,6 +361,7 @@ impl WatchScheduler {
         if self.stopped {
             return;
         }
+        let now_ms = clamp_watch_now_ms(now_ms);
         for id in ids {
             if let Some(slot) = self.watches.get_mut(id)
                 && !slot.dirty
@@ -331,6 +377,7 @@ impl WatchScheduler {
         if self.stopped {
             return;
         }
+        let now_ms = clamp_watch_now_ms(now_ms);
         for slot in self.watches.values_mut() {
             if !slot.dirty {
                 slot.dirty = true;
@@ -357,11 +404,10 @@ impl WatchScheduler {
                 continue;
             }
             any_pending = true;
-            let ready_at = slot.ready_at_ms();
-            if now_ms >= ready_at {
+            let wait = slot.wait_ms_at(now_ms);
+            if wait == 0 {
                 due.push((slot.dirty_since_ms.unwrap_or(0), id));
             } else {
-                let wait = ready_at.saturating_sub(now_ms);
                 min_delay = Some(min_delay.map_or(wait, |cur| cur.min(wait)));
             }
         }
@@ -396,15 +442,14 @@ impl WatchScheduler {
                 continue;
             }
             any_pending = true;
-            let ready_at = slot.ready_at_ms();
-            if now_ms >= ready_at {
+            let wait = slot.wait_ms_at(now_ms);
+            if wait == 0 {
                 due_count += 1;
                 let key = (slot.dirty_since_ms.unwrap_or(0), id);
                 if best_due.is_none_or(|cur| key < cur) {
                     best_due = Some(key);
                 }
             } else {
-                let wait = ready_at.saturating_sub(now_ms);
                 min_delay = Some(min_delay.map_or(wait, |cur| cur.min(wait)));
             }
         }
@@ -455,10 +500,11 @@ impl WatchScheduler {
         let Some(slot) = self.watches.get_mut(&id) else {
             return false;
         };
+        let now_ms = clamp_watch_now_ms(now_ms);
         let was_running = slot.running;
         slot.running = false;
         if was_running {
-            slot.last_run_ms = Some(slot.last_run_ms.map_or(now_ms, |prev| prev.max(now_ms)));
+            slot.last_run_ms = Some(update_last_run_ms(slot.last_run_ms, now_ms));
             slot.consecutive_failures = slot.consecutive_failures.saturating_add(1);
         }
         if requeue_dirty && !slot.dirty {
@@ -493,7 +539,7 @@ impl WatchScheduler {
             if slot.running || !slot.dirty {
                 continue;
             }
-            let wait = slot.ready_at_ms().saturating_sub(now_ms);
+            let wait = slot.wait_ms_at(now_ms);
             min_delay = Some(min_delay.map_or(wait, |cur| cur.min(wait)));
         }
         min_delay
@@ -510,7 +556,7 @@ impl WatchScheduler {
             if slot.running {
                 return false;
             }
-            if slot.dirty && (!soon || now_ms >= slot.ready_at_ms()) {
+            if slot.dirty && (!soon || slot.wait_ms_at(now_ms) == 0) {
                 return false;
             }
         }
@@ -529,5 +575,69 @@ impl WatchScheduler {
     pub fn stop_watches(&mut self) {
         self.stopped = true;
         self.watches.clear();
+    }
+}
+
+#[cfg(test)]
+mod stack4_scheduler_tests {
+    use super::*;
+
+    #[test]
+    fn stack4_exact_backward_boundary_and_outlier_tick_next_due_recovery() {
+        let base = 10_000_000u64;
+        // Exact boundary `MAX_BACKWARD_CLOCK_STEP_MS`: preserved monotonically; `+ 1`: re-anchored!
+        assert_eq!(update_last_run_ms(Some(base), base - MAX_BACKWARD_CLOCK_STEP_MS), base);
+        assert_eq!(
+            update_last_run_ms(Some(base), base - MAX_BACKWARD_CLOCK_STEP_MS - 1),
+            base - MAX_BACKWARD_CLOCK_STEP_MS - 1
+        );
+        assert_eq!(update_last_run_ms(Some(base), base), base);
+        assert_eq!(update_last_run_ms(Some(base), base + 5), base + 5);
+
+        // Outlier recovery strictly via `tick` and `next_due` (P0 #2 regression):
+        let mut sched = WatchScheduler::new(8);
+        let wid = WatchId(1);
+        let pol = WatchPolicy { mode: WatchMode::Imperative, min_gap_ms: 25, adaptive_multiplier: 1 };
+        sched.register(wid, pol, u64::MAX, 1, true, None);
+        let real_now = 1_700_000_000_000u64;
+        sched.mark_dirty(&[wid], real_now);
+        assert_eq!(sched.tick(real_now).due_ids, Vec::<WatchId>::new());
+        assert_eq!(sched.tick(real_now).next_wake_delay_ms, Some(25));
+        assert_eq!(sched.tick(real_now + 24).due_ids, Vec::<WatchId>::new());
+        assert_eq!(sched.tick(real_now + 24).next_wake_delay_ms, Some(1));
+        assert_eq!(sched.tick(real_now + 25).due_ids, vec![wid]);
+        assert_eq!(sched.next_due(real_now + 25, 0).watch_id, Some(wid));
+        assert!(sched.finish_run(wid, real_now + 25, 1, None));
+
+        // Exact `MAX_BACKWARD_CLOCK_STEP_MS` step in `wait_ms_at` still enforces monotonic wait,
+        // while `MAX_BACKWARD_CLOCK_STEP_MS + 1` switches to dirty_since_ms-anchored recovery.
+        let mut sched2 = WatchScheduler::new(8);
+        let w2 = WatchId(2);
+        sched2.register(w2, pol, base, 1, true, None);
+        let exact_back = base - MAX_BACKWARD_CLOCK_STEP_MS;
+        sched2.mark_dirty(&[w2], exact_back);
+        assert_eq!(sched2.next_wake_delay_ms(exact_back), Some(MAX_BACKWARD_CLOCK_STEP_MS + 25));
+        let over_back = base - MAX_BACKWARD_CLOCK_STEP_MS - 1;
+        sched2.unregister(w2);
+        sched2.register(w2, pol, base, 1, true, None);
+        sched2.mark_dirty(&[w2], over_back);
+        assert_eq!(sched2.next_wake_delay_ms(over_back), Some(25));
+        assert_eq!(sched2.tick(over_back + 25).due_ids, vec![w2]);
+
+        // `abort_rerun` with overlapping active_reruns clamps outlier `now_ms`.
+        let r1 = sched2.enter_rerun(w2).unwrap();
+        let _r2 = sched2.enter_rerun(w2).unwrap();
+        assert!(sched2.abort_rerun(w2, true, u64::MAX));
+        assert_eq!(sched2.watches.get(&w2).unwrap().dirty_since_ms, Some(MAX_WATCH_NOW_MS));
+        let _ = r1;
+
+        // If BOTH `last_run_ms` and `dirty_since_ms` are far-future outliers, real-clock `tick`
+        // recovers immediately (`wait == 0`) instead of hanging until `MAX_WATCH_NOW_MS`.
+        let mut sched3 = WatchScheduler::new(8);
+        let w3 = WatchId(3);
+        sched3.register(w3, pol, u64::MAX, 1, true, None);
+        sched3.mark_dirty(&[w3], u64::MAX);
+        assert_eq!(sched3.next_wake_delay_ms(real_now), Some(0));
+        assert_eq!(sched3.tick(real_now).due_ids, vec![w3]);
     }
 }

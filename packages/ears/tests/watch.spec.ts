@@ -1,8 +1,11 @@
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { afterEach, describe, expect, it } from 'vitest';
-import { EarsError, createEarsEngine, createSystemClock, type EarsClock, type Schema } from '../src/index.ts';
-import { createTemporaryDatabases } from '../src/lmdb/index.ts';
+import { EarsError, createEarsEngine, createSystemClock, type AfterClock, type EarsClock, type Schema } from '../src/index.ts';
+import { createTemporaryDatabases, openEngine } from '../src/lmdb/index.ts';
 
 const require = createRequire(import.meta.url);
 const nativeElmdbPath = require.resolve('elmdb');
@@ -1265,5 +1268,130 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     expect(errors6).toContain('IO');
     expect(counts6).toEqual([0, 1]);
     w6.stop();
+  });
+
+  it('Stack 4: per-handle watch ownership isolates sibling engines, TimerSlot survives sync clocks, and openEngine wakes cross-process automatically', async () => {
+    // 1. Two `createEarsEngine` instances sharing ONE `Database`: second engine draining or stopping
+    //    MUST NEVER unregister or disturb the first engine's watches!
+    const { database } = temps.open({ schema: watchSchema, durability: 'unsafe', buildPolicy: 'eager' });
+    const clockA = createFakeClock(10_000);
+    const clockB = createFakeClock(10_000);
+    const engA = createEarsEngine({ database, clock: clockA });
+    const engB = createEarsEngine({ database, clock: clockB });
+
+    const seenA: number[] = [];
+    const seenB: number[] = [];
+    const wA = engA.query.of('Task').watchCount((c) => seenA.push(c), { minGapMs: 0, adaptiveMultiplier: 0 });
+    const wB = engB.query.of('Task').watchCount((c) => seenB.push(c), { minGapMs: 0, adaptiveMultiplier: 0 });
+    expect(seenA).toEqual([0]);
+    expect(seenB).toEqual([0]);
+
+    engB.create('Task', { title: 'shared-1', done: false }, 'sh-1');
+    // Engine B drains its own watch ONLY — Engine A's watch must stay registered and receive the update!
+    expect(engB.watches.flushSync(10_100)).toBe(1);
+    expect(seenB).toEqual([0, 1]);
+    expect(seenA).toEqual([0]);
+
+    // Stopping all watches on Engine B leaves Engine A's watch alive!
+    engB.watches.stopAll();
+    expect(engB.watches.activeCount).toBe(0);
+    expect(engA.watches.activeCount).toBe(1);
+
+    expect(engA.watches.flushSync(10_200)).toBe(1);
+    expect(seenA).toEqual([0, 1]);
+
+    engA.create('Task', { title: 'shared-2', done: false }, 'sh-2');
+    expect(engA.watches.flushSync(10_300)).toBe(1);
+    expect(seenA).toEqual([0, 1, 2]);
+    wA.stop();
+    wB.stop();
+
+    // 2. Shared TimerSlot sync-clock safety: a synchronous `AfterClock` firing `run()` inline before
+    //    returning `cancel` MUST NOT overwrite a re-armed cancel handle!
+    const { database: dbSync } = temps.open({ schema: watchSchema, durability: 'unsafe', buildPolicy: 'eager' });
+    let syncNow = 1000;
+    let firstCancelCalls = 0;
+    let secondCancelCalls = 0;
+    let callIdx = 0;
+    const syncAfterClock: AfterClock = {
+      now: () => syncNow,
+      after: (_ms, run) => {
+        const idx = ++callIdx;
+        if (idx === 1) {
+          syncNow += 50;
+          run(); // fires inline before returning cancel!
+          return () => {
+            firstCancelCalls += 1;
+          };
+        }
+        return () => {
+          secondCancelCalls += 1;
+        };
+      },
+    };
+    const engSync = createEarsEngine({ database: dbSync, clock: syncAfterClock });
+    const seenSync: number[] = [];
+    const wSync = engSync.query.of('Task').watchCount((c) => {
+      seenSync.push(c);
+      if (c === 1) {
+        // Trigger a second mutation inside callback so TimerSlot re-arms inside inline `run()`.
+        syncNow += 5;
+        engSync.create('Task', { title: 'rearm-2', done: false }, 'ra-2');
+      }
+    }, { minGapMs: 20, adaptiveMultiplier: 0 });
+    syncNow += 30;
+    engSync.create('Task', { title: 'rearm-1', done: false }, 'ra-1');
+    // Stopping must cancel the SECOND (live) timer, NOT the stale first cancel handle!
+    wSync.stop();
+    expect(firstCancelCalls).toBe(0);
+    expect(secondCancelCalls).toBe(1);
+
+    // 3. Built-in cross-process wake via `openEngine`: Process B writes -> Process A's watch fires
+    //    automatically WITHOUT Process A manually calling `watches.catchUpCrossProcess()`!
+    const xpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ears-stack4-xpwake-'));
+    const engXp = openEngine({ path: xpDir, schema: watchSchema, durability: 'strict', buildPolicy: 'eager' });
+    try {
+      const seenXp: number[] = [];
+      let resolveWake!: () => void;
+      const woke = new Promise<void>((resolve) => {
+        resolveWake = resolve;
+      });
+      const wXp = engXp.query.of('Task').watchCount(
+        (c) => {
+          seenXp.push(c);
+          if (c >= 1) resolveWake();
+        },
+        { minGapMs: 0, adaptiveMultiplier: 0 },
+      );
+      expect(seenXp).toEqual([0]);
+
+      execFileSync(
+        process.execPath,
+        [
+          '-e',
+          `const { Database } = require(${JSON.stringify(nativeElmdbPath)});
+           const { buildWireBatch } = require(${JSON.stringify(clientElmdbPath)});
+           const db2 = Database.open(${JSON.stringify(xpDir)}, { durability: 'strict' });
+           try {
+             db2.executeWireBatch(buildWireBatch((b) => { b.create('Task', { title: 'auto-wake', done: false }, 'xp-1'); }));
+           } finally {
+             db2.close();
+           }`,
+        ],
+        { stdio: 'inherit' },
+      );
+
+      await Promise.race([
+        woke,
+        new Promise<never>((_, reject) => {
+          setTimeout(() => reject(new Error('timed out waiting for automatic cross-process wake')), 5_000);
+        }),
+      ]);
+      expect(seenXp).toEqual([0, 1]);
+      wXp.stop();
+    } finally {
+      engXp.admin.close();
+      fs.rmSync(xpDir, { recursive: true, force: true });
+    }
   });
 });

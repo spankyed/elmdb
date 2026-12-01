@@ -303,16 +303,16 @@ function normalizeQueryValue(
   }
   const realBytes = asRealUint8Array(value);
   if (realBytes !== null) {
-    // Rust protocol `coerce_json_for_field` decodes `Bytes` fields from JSON `number[]` (0..=255).
-    return Array.from(realBytes);
+    // Pass a clean same-realm Uint8Array copy directly into the lossless canonical query codec.
+    return new Uint8Array(realBytes);
   }
   const dateMs = asRealDateMs(value);
   if (dateMs !== null) {
     if (!Number.isFinite(dateMs)) {
       throw new EarsError('INVALID_ARGUMENT', 'Invalid Date passed to query filter or cursor');
     }
-    // Rust protocol `coerce_json_for_field` accepts epoch milliseconds for `Timestamp` fields.
-    return dateMs;
+    // Pass a genuine Date directly into the lossless canonical query codec.
+    return new Date(Math.trunc(dateMs));
   }
   if (Array.isArray(value)) {
     if (depth >= MAX_QUERY_VALUE_DEPTH) {

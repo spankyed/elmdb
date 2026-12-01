@@ -760,11 +760,35 @@ impl Row {
     where
         F: FnMut(EntityKey) -> Result<String>,
     {
+        CanonicalRow::from_stored_resolved(r, resolve_key).map(CanonicalRow::into_json)
+    }
+}
+
+/// Lossless canonical row preserving `Timestamp`, `Bytes`, exact `i64` integers, and resolved `EntityRef`s
+/// without ever converting `Bytes` into a JSON number array or collapsing `Timestamp` into an integer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CanonicalRow {
+    pub id: String,
+    pub type_name: String,
+    pub trashed: bool,
+    pub fields: BTreeMap<String, CanonicalValue>,
+}
+
+impl CanonicalRow {
+    pub fn from_stored_resolved<F>(r: &StoredRow, resolve_key: &mut F) -> Result<Self>
+    where
+        F: FnMut(EntityKey) -> Result<String>,
+    {
         let mut fields = BTreeMap::new();
         for (k, v) in &r.fields {
-            fields.insert(k.clone(), canonical_to_json_resolved(v, resolve_key)?);
+            fields.insert(k.clone(), resolve_canonical_refs(v, resolve_key)?);
         }
         Ok(Self { id: r.id.clone(), type_name: r.type_name.clone(), trashed: r.trashed, fields })
+    }
+
+    pub fn into_json(self) -> Row {
+        let fields = self.fields.into_iter().map(|(k, v)| (k, canonical_to_json(&v))).collect();
+        Row { id: self.id, type_name: self.type_name, trashed: self.trashed, fields }
     }
 }
 
@@ -789,6 +813,41 @@ impl RelationRow {
             target_id,
             weight: e.weight,
             info: e.info.as_ref().map(canonical_to_json),
+        }
+    }
+}
+
+/// Lossless canonical relation edge preserving `Timestamp`/`Bytes` in `info`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CanonicalRelationRow {
+    pub rel_kind: String,
+    pub source_id: String,
+    pub target_id: String,
+    pub weight: f64,
+    pub info: Option<CanonicalValue>,
+}
+
+impl CanonicalRelationRow {
+    pub fn from_stored_resolved<F>(
+        e: &StoredEdge,
+        source_id: String,
+        target_id: String,
+        resolve_key: &mut F,
+    ) -> Result<Self>
+    where
+        F: FnMut(EntityKey) -> Result<String>,
+    {
+        let info = e.info.as_ref().map(|v| resolve_canonical_refs(v, resolve_key)).transpose()?;
+        Ok(Self { rel_kind: e.kind_name.clone(), source_id, target_id, weight: e.weight, info })
+    }
+
+    pub fn into_json(self) -> RelationRow {
+        RelationRow {
+            rel_kind: self.rel_kind,
+            source_id: self.source_id,
+            target_id: self.target_id,
+            weight: self.weight,
+            info: self.info.as_ref().map(canonical_to_json),
         }
     }
 }
@@ -1197,6 +1256,276 @@ pub struct QueryAnswer {
     pub next_cursor: Option<String>,
 }
 
+/// Lossless query specification paired with positional canonical literal values
+/// (populated by binary/N-API callers so `Date`/`Uint8Array`/`BigInt` never flatten through JSON).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CanonicalQuerySpec {
+    pub spec: QuerySpec,
+    pub literals: Vec<CanonicalValue>,
+}
+
+impl CanonicalQuerySpec {
+    pub fn from_json_spec(spec: QuerySpec) -> Self {
+        Self { spec, literals: Vec::new() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CanonicalHit {
+    pub id: String,
+    pub score: f64,
+    pub row: Option<Box<CanonicalRow>>,
+    pub highlights: Option<Box<SearchHighlights>>,
+}
+
+impl CanonicalHit {
+    pub fn into_json(self) -> Hit {
+        Hit {
+            id: self.id,
+            score: self.score,
+            row: self.row.map(|r| Box::new(r.into_json())),
+            highlights: self.highlights,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CanonicalQueryAnswerBody {
+    Ids { ids: Vec<String> },
+    Rows { rows: Vec<CanonicalRow> },
+    Hits { hits: Vec<CanonicalHit> },
+    Count { count: u64 },
+    Exists { exists: bool },
+    Sum { sum: f64 },
+    MinMax { min: Option<CanonicalValue>, max: Option<CanonicalValue> },
+    GroupCounts { groups: Vec<(CanonicalValue, u64)> },
+    Groups { groups: Vec<(CanonicalValue, Vec<String>)> },
+    Degrees { degrees: Vec<(String, u64)> },
+    GraphGroups { groups: Vec<Vec<String>> },
+    GraphTopo { order: Vec<String>, cycles: u32 },
+    GraphPpr { scores: Vec<CanonicalHit>, converged: bool, iterations: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CanonicalQueryAnswer {
+    pub body: CanonicalQueryAnswerBody,
+    pub explain: Option<serde_json::Value>,
+    pub next_cursor: Option<String>,
+}
+
+impl CanonicalQueryAnswer {
+    pub fn into_json(self) -> QueryAnswer {
+        let body = match self.body {
+            CanonicalQueryAnswerBody::Ids { ids } => QueryAnswerBody::Ids { ids },
+            CanonicalQueryAnswerBody::Rows { rows } => {
+                QueryAnswerBody::Rows { rows: rows.into_iter().map(CanonicalRow::into_json).collect() }
+            }
+            CanonicalQueryAnswerBody::Hits { hits } => {
+                QueryAnswerBody::Hits { hits: hits.into_iter().map(CanonicalHit::into_json).collect() }
+            }
+            CanonicalQueryAnswerBody::Count { count } => QueryAnswerBody::Count { count },
+            CanonicalQueryAnswerBody::Exists { exists } => QueryAnswerBody::Exists { exists },
+            CanonicalQueryAnswerBody::Sum { sum } => QueryAnswerBody::Sum { sum },
+            CanonicalQueryAnswerBody::MinMax { min, max } => QueryAnswerBody::MinMax {
+                min: min.as_ref().map(canonical_to_json),
+                max: max.as_ref().map(canonical_to_json),
+            },
+            CanonicalQueryAnswerBody::GroupCounts { groups } => QueryAnswerBody::GroupCounts {
+                groups: groups.into_iter().map(|(v, c)| (canonical_to_json(&v), c)).collect(),
+            },
+            CanonicalQueryAnswerBody::Groups { groups } => QueryAnswerBody::Groups {
+                groups: groups.into_iter().map(|(v, ids)| (canonical_to_json(&v), ids)).collect(),
+            },
+            CanonicalQueryAnswerBody::Degrees { degrees } => QueryAnswerBody::Degrees { degrees },
+            CanonicalQueryAnswerBody::GraphGroups { groups } => QueryAnswerBody::GraphGroups { groups },
+            CanonicalQueryAnswerBody::GraphTopo { order, cycles } => QueryAnswerBody::GraphTopo { order, cycles },
+            CanonicalQueryAnswerBody::GraphPpr { scores, converged, iterations } => QueryAnswerBody::GraphPpr {
+                scores: scores.into_iter().map(CanonicalHit::into_json).collect(),
+                converged,
+                iterations,
+            },
+        };
+        QueryAnswer { body, explain: self.explain, next_cursor: self.next_cursor }
+    }
+
+    /// Computes a deterministic 128-bit watch dedup digest directly over the canonical binary
+    /// representation (`elmdb_wire::encode_value`) without ever serializing `Bytes` as JSON arrays
+    /// and while distinguishing `Timestamp` from `Int` and `Bytes` from `Array`.
+    pub fn watch_hash_128(&self) -> [u8; 16] {
+        use sha2::{Digest, Sha256};
+
+        fn hash_str(h: &mut Sha256, s: &str) {
+            h.update((s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+        fn hash_val(h: &mut Sha256, v: &CanonicalValue) {
+            let mut buf = Vec::new();
+            elmdb_wire::encode_value(v, &mut buf);
+            h.update((buf.len() as u64).to_le_bytes());
+            h.update(&buf);
+        }
+        fn hash_row(h: &mut Sha256, r: &CanonicalRow) {
+            hash_str(h, &r.id);
+            hash_str(h, &r.type_name);
+            h.update([u8::from(r.trashed)]);
+            h.update((r.fields.len() as u64).to_le_bytes());
+            for (k, v) in &r.fields {
+                hash_str(h, k);
+                hash_val(h, v);
+            }
+        }
+        fn hash_hit(h: &mut Sha256, hit: &CanonicalHit) {
+            hash_str(h, &hit.id);
+            let norm_score = if hit.score == 0.0 { 0.0f64 } else { hit.score };
+            h.update(norm_score.to_bits().to_le_bytes());
+            match &hit.row {
+                None => h.update([0u8]),
+                Some(r) => {
+                    h.update([1u8]);
+                    hash_row(h, r);
+                }
+            }
+            match &hit.highlights {
+                None => h.update([0u8]),
+                Some(hl) => {
+                    h.update([1u8]);
+                    h.update((hl.len() as u64).to_le_bytes());
+                    for (k, spans) in hl.as_ref() {
+                        hash_str(h, k);
+                        h.update((spans.len() as u64).to_le_bytes());
+                        for &(el, s, e) in spans {
+                            h.update(el.to_le_bytes());
+                            h.update((s as u64).to_le_bytes());
+                            h.update((e as u64).to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut h = Sha256::new();
+        h.update(b"elmdb-watch-canonical-v1");
+        match &self.body {
+            CanonicalQueryAnswerBody::Ids { ids } => {
+                h.update([1u8]);
+                h.update((ids.len() as u64).to_le_bytes());
+                for id in ids {
+                    hash_str(&mut h, id);
+                }
+            }
+            CanonicalQueryAnswerBody::Rows { rows } => {
+                h.update([2u8]);
+                h.update((rows.len() as u64).to_le_bytes());
+                for r in rows {
+                    hash_row(&mut h, r);
+                }
+            }
+            CanonicalQueryAnswerBody::Hits { hits } => {
+                h.update([3u8]);
+                h.update((hits.len() as u64).to_le_bytes());
+                for hit in hits {
+                    hash_hit(&mut h, hit);
+                }
+            }
+            CanonicalQueryAnswerBody::Count { count } => {
+                h.update([4u8]);
+                h.update(count.to_le_bytes());
+            }
+            CanonicalQueryAnswerBody::Exists { exists } => {
+                h.update([5u8]);
+                h.update([u8::from(*exists)]);
+            }
+            CanonicalQueryAnswerBody::Sum { sum } => {
+                h.update([6u8]);
+                let s = if *sum == 0.0 { 0.0f64 } else { *sum };
+                h.update(s.to_bits().to_le_bytes());
+            }
+            CanonicalQueryAnswerBody::MinMax { min, max } => {
+                h.update([7u8]);
+                match min {
+                    None => h.update([0u8]),
+                    Some(v) => {
+                        h.update([1u8]);
+                        hash_val(&mut h, v);
+                    }
+                }
+                match max {
+                    None => h.update([0u8]),
+                    Some(v) => {
+                        h.update([1u8]);
+                        hash_val(&mut h, v);
+                    }
+                }
+            }
+            CanonicalQueryAnswerBody::GroupCounts { groups } => {
+                h.update([8u8]);
+                h.update((groups.len() as u64).to_le_bytes());
+                for (v, c) in groups {
+                    hash_val(&mut h, v);
+                    h.update(c.to_le_bytes());
+                }
+            }
+            CanonicalQueryAnswerBody::Groups { groups } => {
+                h.update([9u8]);
+                h.update((groups.len() as u64).to_le_bytes());
+                for (v, ids) in groups {
+                    hash_val(&mut h, v);
+                    h.update((ids.len() as u64).to_le_bytes());
+                    for id in ids {
+                        hash_str(&mut h, id);
+                    }
+                }
+            }
+            CanonicalQueryAnswerBody::Degrees { degrees } => {
+                h.update([10u8]);
+                h.update((degrees.len() as u64).to_le_bytes());
+                for (id, d) in degrees {
+                    hash_str(&mut h, id);
+                    h.update(d.to_le_bytes());
+                }
+            }
+            CanonicalQueryAnswerBody::GraphGroups { groups } => {
+                h.update([11u8]);
+                h.update((groups.len() as u64).to_le_bytes());
+                for g in groups {
+                    h.update((g.len() as u64).to_le_bytes());
+                    for id in g {
+                        hash_str(&mut h, id);
+                    }
+                }
+            }
+            CanonicalQueryAnswerBody::GraphTopo { order, cycles } => {
+                h.update([12u8]);
+                h.update((order.len() as u64).to_le_bytes());
+                for id in order {
+                    hash_str(&mut h, id);
+                }
+                h.update(cycles.to_le_bytes());
+            }
+            CanonicalQueryAnswerBody::GraphPpr { scores, converged, iterations } => {
+                h.update([13u8]);
+                h.update([u8::from(*converged)]);
+                h.update(iterations.to_le_bytes());
+                h.update((scores.len() as u64).to_le_bytes());
+                for hit in scores {
+                    hash_hit(&mut h, hit);
+                }
+            }
+        }
+        match &self.next_cursor {
+            None => h.update([0u8]),
+            Some(c) => {
+                h.update([1u8]);
+                hash_str(&mut h, c);
+            }
+        }
+        let full = h.finalize();
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&full[..16]);
+        out
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Value & Plan Boundary Conversion Helpers ("Parse, don't validate")
 // ---------------------------------------------------------------------------
@@ -1472,11 +1801,198 @@ where
     }
 }
 
-/// Parses a string-named `QuerySpec` into a typed integer-ID `LogicalPlan` once at the boundary!
-pub fn compile_query_spec<F>(schema: &CompiledSchema, spec: &QuerySpec, mut resolve_ext_id: F) -> Result<LogicalPlan>
+/// Coerces a native `CanonicalValue` filter/cursor literal according to the target field's `FieldKind`.
+/// Preserves `Timestamp`, `Bytes`, `Int`, `Float`, and nested values losslessly (including on `FieldKind::Any`),
+/// while still supporting convenience coercions (`Int` -> `Timestamp` on `Timestamp` fields, `String` -> `EntityRef`
+/// on `Ref` fields, `Array<u8>` -> `Bytes` on `Bytes` fields).
+fn coerce_canonical_for_field<F>(v: &CanonicalValue, kind: &FieldKind, resolve_ext_id: &mut F) -> Result<CanonicalValue>
 where
     F: FnMut(&str) -> Result<Option<EntityKey>>,
 {
+    coerce_canonical_for_field_depth(v, kind, resolve_ext_id, 0)
+}
+
+fn coerce_canonical_for_field_depth<F>(
+    v: &CanonicalValue,
+    kind: &FieldKind,
+    resolve_ext_id: &mut F,
+    depth: usize,
+) -> Result<CanonicalValue>
+where
+    F: FnMut(&str) -> Result<Option<EntityKey>>,
+{
+    if depth > elmdb_wire::MAX_VALUE_DEPTH {
+        return Err(ElmdbError::new(
+            ErrorCode::ValidationFailed,
+            format!("value nesting exceeds max depth {}", elmdb_wire::MAX_VALUE_DEPTH),
+        ));
+    }
+    if matches!(v, CanonicalValue::Null) {
+        return Ok(CanonicalValue::Null);
+    }
+    match kind {
+        FieldKind::Integer | FieldKind::Int64 => match v {
+            CanonicalValue::Int(i) => Ok(CanonicalValue::Int(*i)),
+            CanonicalValue::Float(f)
+                if f.is_finite() && f.fract() == 0.0 && *f >= (i64::MIN as f64) && *f < (i64::MAX as f64) =>
+            {
+                Ok(CanonicalValue::Int(*f as i64))
+            }
+            other => Ok(other.clone()),
+        },
+        FieldKind::Timestamp => match v {
+            CanonicalValue::Timestamp { ms, ns } => Ok(CanonicalValue::Timestamp { ms: *ms, ns: *ns }),
+            CanonicalValue::Int(ms) => Ok(CanonicalValue::Timestamp { ms: *ms, ns: 0 }),
+            CanonicalValue::Float(f)
+                if f.is_finite() && f.fract() == 0.0 && *f >= (i64::MIN as f64) && *f < (i64::MAX as f64) =>
+            {
+                Ok(CanonicalValue::Timestamp { ms: *f as i64, ns: 0 })
+            }
+            CanonicalValue::Object(entries) => {
+                if let Some(CanonicalValue::Int(ms)) = entries.iter().find_map(|(k, val)| (k == "ms").then_some(val)) {
+                    let ns_raw = match entries.iter().find_map(|(k, val)| (k == "ns").then_some(val)) {
+                        None => 0i64,
+                        Some(CanonicalValue::Int(n)) => *n,
+                        Some(_) => {
+                            return Err(ElmdbError::new(
+                                ErrorCode::ValidationFailed,
+                                "timestamp ns must be a whole integer",
+                            ));
+                        }
+                    };
+                    if !(0..1_000_000_000).contains(&ns_raw) {
+                        return Err(ElmdbError::new(ErrorCode::ValidationFailed, "timestamp ns must be in 0..1e9"));
+                    }
+                    return Ok(CanonicalValue::Timestamp { ms: *ms, ns: ns_raw as u32 });
+                }
+                Ok(v.clone())
+            }
+            other => Ok(other.clone()),
+        },
+        FieldKind::Ref { .. } => match v {
+            CanonicalValue::String(ext_id) => match resolve_ext_id(ext_id)? {
+                Some(k) => Ok(CanonicalValue::EntityRef(k.0)),
+                None => Ok(CanonicalValue::DanglingRef(ext_id.clone())),
+            },
+            other => Ok(other.clone()),
+        },
+        FieldKind::Bytes => match v {
+            CanonicalValue::Bytes(b) => Ok(CanonicalValue::Bytes(b.clone())),
+            CanonicalValue::Array(arr) => {
+                let mut bytes = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let b = match item {
+                        CanonicalValue::Int(n) => u8::try_from(*n).ok(),
+                        _ => None,
+                    }
+                    .ok_or_else(|| {
+                        ElmdbError::new(ErrorCode::ValidationFailed, "bytes filter elements must be 0..=255")
+                    })?;
+                    bytes.push(b);
+                }
+                Ok(CanonicalValue::Bytes(bytes))
+            }
+            other => Ok(other.clone()),
+        },
+        FieldKind::List(elem_kind) => match v {
+            CanonicalValue::Array(arr) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    out.push(coerce_canonical_for_field_depth(item, elem_kind, resolve_ext_id, depth + 1)?);
+                }
+                Ok(CanonicalValue::Array(out))
+            }
+            other => Ok(other.clone()),
+        },
+        _ => Ok(v.clone()),
+    }
+}
+
+struct LiteralCursor<'a> {
+    literals: &'a [CanonicalValue],
+    pos: usize,
+}
+
+impl<'a> LiteralCursor<'a> {
+    fn new(literals: &'a [CanonicalValue]) -> Self {
+        Self { literals, pos: 0 }
+    }
+
+    fn coerce<F>(
+        &mut self,
+        json_val: &serde_json::Value,
+        kind: Option<&FieldKind>,
+        resolve_ext_id: &mut F,
+    ) -> Result<CanonicalValue>
+    where
+        F: FnMut(&str) -> Result<Option<EntityKey>>,
+    {
+        if !self.literals.is_empty() {
+            let val = self
+                .literals
+                .get(self.pos)
+                .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "canonical query literal count mismatch"))?;
+            self.pos += 1;
+            return match kind {
+                Some(k) => coerce_canonical_for_field(val, k, resolve_ext_id),
+                None => Ok(val.clone()),
+            };
+        }
+        match kind {
+            Some(k) => coerce_json_for_field(json_val, k, resolve_ext_id),
+            None => json_to_canonical(json_val),
+        }
+    }
+
+    fn skip_one(&mut self) -> Result<()> {
+        if !self.literals.is_empty() {
+            if self.pos >= self.literals.len() {
+                return Err(ElmdbError::new(ErrorCode::Internal, "canonical query literal count mismatch"));
+            }
+            self.pos += 1;
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<()> {
+        if !self.literals.is_empty() && self.pos != self.literals.len() {
+            return Err(ElmdbError::new(ErrorCode::Internal, "unconsumed canonical query literals"));
+        }
+        Ok(())
+    }
+}
+
+/// Parses a string-named `QuerySpec` into a typed integer-ID `LogicalPlan` once at the boundary!
+pub fn compile_query_spec<F>(schema: &CompiledSchema, spec: &QuerySpec, resolve_ext_id: F) -> Result<LogicalPlan>
+where
+    F: FnMut(&str) -> Result<Option<EntityKey>>,
+{
+    compile_query_spec_with_literals(schema, spec, &[], resolve_ext_id)
+}
+
+/// Parses a `CanonicalQuerySpec` (preserving native `Date`/`Uint8Array`/`BigInt` literals)
+/// into a typed integer-ID `LogicalPlan`.
+pub fn compile_query_spec_canonical<F>(
+    schema: &CompiledSchema,
+    spec: &CanonicalQuerySpec,
+    resolve_ext_id: F,
+) -> Result<LogicalPlan>
+where
+    F: FnMut(&str) -> Result<Option<EntityKey>>,
+{
+    compile_query_spec_with_literals(schema, &spec.spec, &spec.literals, resolve_ext_id)
+}
+
+fn compile_query_spec_with_literals<F>(
+    schema: &CompiledSchema,
+    spec: &QuerySpec,
+    literals: &[CanonicalValue],
+    mut resolve_ext_id: F,
+) -> Result<LogicalPlan>
+where
+    F: FnMut(&str) -> Result<Option<EntityKey>>,
+{
+    let mut lit = LiteralCursor::new(literals);
     let (mut active_type, mut node) = match &spec.source {
         QuerySource::Type { type_name, include_trashed } => {
             let td = schema
@@ -1512,7 +2028,7 @@ where
     for step in &spec.steps {
         match step {
             QueryStep::Filter { expr } => {
-                let compiled = compile_filter(schema, active_type, expr, &mut resolve_ext_id)?;
+                let compiled = compile_filter(schema, active_type, expr, &mut lit, &mut resolve_ext_id)?;
                 node = LogicalNode::Filter { input: Box::new(node), expr: compiled };
             }
             QueryStep::Score { spec: score_spec } => {
@@ -1575,6 +2091,7 @@ where
                         "OrderSlice cannot combine afterCursor with afterId, afterScore, or afterValue",
                     ));
                 }
+                let mut consumed_after_value = false;
                 let after = if let Some(token) = after_cursor {
                     let expected_hash = plan_cursor_fingerprint(&node, &order);
                     Some(decode_opaque_cursor(token, &expected_hash, &order)?)
@@ -1597,10 +2114,12 @@ where
                             Some(Cursor::Score { score, key })
                         }
                         OrderSpec::Field { .. } => {
-                            let val = match (after_value.as_ref(), order_field_kind) {
-                                (Some(v), Some(k)) => coerce_json_for_field(v, k, &mut resolve_ext_id)?,
-                                (Some(v), None) => json_to_canonical(v)?,
-                                (None, _) => CanonicalValue::Null,
+                            let val = match after_value.as_ref() {
+                                Some(v) => {
+                                    consumed_after_value = true;
+                                    lit.coerce(v, order_field_kind, &mut resolve_ext_id)?
+                                }
+                                None => CanonicalValue::Null,
                             };
                             Some(Cursor::Field { value: val, key })
                         }
@@ -1608,6 +2127,9 @@ where
                 } else {
                     None
                 };
+                if after_value.is_some() && !consumed_after_value {
+                    lit.skip_one()?;
+                }
                 node = LogicalNode::OrderSlice { input: Box::new(node), order, after, limit: *limit };
             }
             QueryStep::GraphPpr { rel_kinds, weighted, seeds, damping, iterations, tolerance } => {
@@ -1745,6 +2267,7 @@ where
         node = LogicalNode::Terminal { input: Box::new(node), terminal };
     }
 
+    lit.finish()?;
     Ok(LogicalPlan::new(node))
 }
 
@@ -1752,6 +2275,7 @@ fn compile_filter<F>(
     schema: &CompiledSchema,
     active_type: Option<elmdb_engine::TypeId>,
     expr: &QueryFilter,
+    lit: &mut LiteralCursor<'_>,
     resolve_ext_id: &mut F,
 ) -> Result<FilterExpr>
 where
@@ -1760,17 +2284,17 @@ where
     Ok(match expr {
         QueryFilter::Eq { field, value } => {
             let (fid, fkind) = resolve_field_def(schema, active_type, field)?;
-            FilterExpr::Eq(fid, coerce_json_for_field(value, fkind, resolve_ext_id)?)
+            FilterExpr::Eq(fid, lit.coerce(value, Some(fkind), resolve_ext_id)?)
         }
         QueryFilter::Ne { field, value } => {
             let (fid, fkind) = resolve_field_def(schema, active_type, field)?;
-            FilterExpr::Ne(fid, coerce_json_for_field(value, fkind, resolve_ext_id)?)
+            FilterExpr::Ne(fid, lit.coerce(value, Some(fkind), resolve_ext_id)?)
         }
         QueryFilter::In { field, values } => {
             let (fid, fkind) = resolve_field_def(schema, active_type, field)?;
             let mut vs = Vec::with_capacity(values.len());
             for v in values {
-                vs.push(coerce_json_for_field(v, fkind, resolve_ext_id)?);
+                vs.push(lit.coerce(v, Some(fkind), resolve_ext_id)?);
             }
             FilterExpr::In(fid, vs)
         }
@@ -1779,11 +2303,11 @@ where
             FilterExpr::Range {
                 field: fid,
                 low: match low {
-                    Some((v, inc)) => Some((coerce_json_for_field(v, fkind, resolve_ext_id)?, *inc)),
+                    Some((v, inc)) => Some((lit.coerce(v, Some(fkind), resolve_ext_id)?, *inc)),
                     None => None,
                 },
                 high: match high {
-                    Some((v, inc)) => Some((coerce_json_for_field(v, fkind, resolve_ext_id)?, *inc)),
+                    Some((v, inc)) => Some((lit.coerce(v, Some(fkind), resolve_ext_id)?, *inc)),
                     None => None,
                 },
             }
@@ -1809,19 +2333,19 @@ where
         QueryFilter::And { filters } => {
             let mut out = Vec::with_capacity(filters.len());
             for f in filters {
-                out.push(compile_filter(schema, active_type, f, resolve_ext_id)?);
+                out.push(compile_filter(schema, active_type, f, lit, resolve_ext_id)?);
             }
             FilterExpr::And(out)
         }
         QueryFilter::Or { filters } => {
             let mut out = Vec::with_capacity(filters.len());
             for f in filters {
-                out.push(compile_filter(schema, active_type, f, resolve_ext_id)?);
+                out.push(compile_filter(schema, active_type, f, lit, resolve_ext_id)?);
             }
             FilterExpr::Or(out)
         }
         QueryFilter::Not { filter } => {
-            FilterExpr::Not(Box::new(compile_filter(schema, active_type, filter, resolve_ext_id)?))
+            FilterExpr::Not(Box::new(compile_filter(schema, active_type, filter, lit, resolve_ext_id)?))
         }
     })
 }
@@ -2023,8 +2547,25 @@ pub fn materialize_query_answer<F>(
     result: QueryResult,
     explain: Option<&ExplainPlan>,
     next_cursor: Option<&Cursor>,
-    mut resolve_key: F,
+    resolve_key: F,
 ) -> Result<QueryAnswer>
+where
+    F: FnMut(EntityKey) -> Result<Option<String>>,
+{
+    materialize_query_answer_canonical(schema, plan, result, explain, next_cursor, resolve_key)
+        .map(CanonicalQueryAnswer::into_json)
+}
+
+/// Lossless canonical materializer: resolves `EntityRef`s while keeping `Timestamp`, `Bytes`,
+/// and exact 64-bit integers as native `CanonicalValue`s without JSON expansion.
+pub fn materialize_query_answer_canonical<F>(
+    schema: &CompiledSchema,
+    plan: &LogicalPlan,
+    result: QueryResult,
+    explain: Option<&ExplainPlan>,
+    next_cursor: Option<&Cursor>,
+    mut resolve_key: F,
+) -> Result<CanonicalQueryAnswer>
 where
     F: FnMut(EntityKey) -> Result<Option<String>>,
 {
@@ -2044,36 +2585,44 @@ where
             for k in keys {
                 ids.push(lookup(k)?);
             }
-            QueryAnswerBody::Ids { ids }
+            CanonicalQueryAnswerBody::Ids { ids }
         }
         QueryResult::Rows(rows) => {
             let mut out = Vec::with_capacity(rows.len());
             for r in rows {
-                out.push(materialize_projected_row(schema, r, &mut lookup)?);
+                out.push(materialize_projected_canonical_row(schema, r, &mut lookup)?);
             }
-            QueryAnswerBody::Rows { rows: out }
+            CanonicalQueryAnswerBody::Rows { rows: out }
         }
         QueryResult::Hits(hs) => {
             let mut hits = Vec::with_capacity(hs.len());
             for h in hs {
-                let row = h.row.map(|r| materialize_projected_row(schema, r, &mut lookup).map(Box::new)).transpose()?;
-                hits.push(Hit { id: lookup(h.key)?, score: h.score, row, highlights: h.highlights.map(Box::new) });
+                let row = h
+                    .row
+                    .map(|r| materialize_projected_canonical_row(schema, r, &mut lookup).map(Box::new))
+                    .transpose()?;
+                hits.push(CanonicalHit {
+                    id: lookup(h.key)?,
+                    score: h.score,
+                    row,
+                    highlights: h.highlights.map(Box::new),
+                });
             }
-            QueryAnswerBody::Hits { hits }
+            CanonicalQueryAnswerBody::Hits { hits }
         }
-        QueryResult::Count(count) => QueryAnswerBody::Count { count },
-        QueryResult::Exists(exists) => QueryAnswerBody::Exists { exists },
-        QueryResult::Sum(sum) => QueryAnswerBody::Sum { sum },
-        QueryResult::MinMax { min, max } => QueryAnswerBody::MinMax {
-            min: min.as_ref().map(|v| canonical_to_json_resolved(v, &mut lookup)).transpose()?,
-            max: max.as_ref().map(|v| canonical_to_json_resolved(v, &mut lookup)).transpose()?,
+        QueryResult::Count(count) => CanonicalQueryAnswerBody::Count { count },
+        QueryResult::Exists(exists) => CanonicalQueryAnswerBody::Exists { exists },
+        QueryResult::Sum(sum) => CanonicalQueryAnswerBody::Sum { sum },
+        QueryResult::MinMax { min, max } => CanonicalQueryAnswerBody::MinMax {
+            min: min.as_ref().map(|v| resolve_canonical_refs(v, &mut lookup)).transpose()?,
+            max: max.as_ref().map(|v| resolve_canonical_refs(v, &mut lookup)).transpose()?,
         },
         QueryResult::GroupCounts(gc) => {
             let mut groups = Vec::with_capacity(gc.len());
             for (v, c) in gc {
-                groups.push((canonical_to_json_resolved(&v, &mut lookup)?, c));
+                groups.push((resolve_canonical_refs(&v, &mut lookup)?, c));
             }
-            QueryAnswerBody::GroupCounts { groups }
+            CanonicalQueryAnswerBody::GroupCounts { groups }
         }
         QueryResult::Groups(gs) => {
             let mut groups = Vec::with_capacity(gs.len());
@@ -2082,16 +2631,16 @@ where
                 for k in ks {
                     ids.push(lookup(k)?);
                 }
-                groups.push((canonical_to_json_resolved(&v, &mut lookup)?, ids));
+                groups.push((resolve_canonical_refs(&v, &mut lookup)?, ids));
             }
-            QueryAnswerBody::Groups { groups }
+            CanonicalQueryAnswerBody::Groups { groups }
         }
         QueryResult::Degrees(ds) => {
             let mut degrees = Vec::with_capacity(ds.len());
             for (k, d) in ds {
                 degrees.push((lookup(k)?, d));
             }
-            QueryAnswerBody::Degrees { degrees }
+            CanonicalQueryAnswerBody::Degrees { degrees }
         }
         QueryResult::GraphGroups(gs) => {
             let mut groups = Vec::with_capacity(gs.len());
@@ -2102,21 +2651,21 @@ where
                 }
                 groups.push(ids);
             }
-            QueryAnswerBody::GraphGroups { groups }
+            CanonicalQueryAnswerBody::GraphGroups { groups }
         }
         QueryResult::GraphTopo(t) => {
             let mut order = Vec::with_capacity(t.order.len());
             for k in t.order {
                 order.push(lookup(k)?);
             }
-            QueryAnswerBody::GraphTopo { order, cycles: t.cycles }
+            CanonicalQueryAnswerBody::GraphTopo { order, cycles: t.cycles }
         }
         QueryResult::GraphPpr(p) => {
             let mut scores = Vec::with_capacity(p.scores.len());
             for (k, score) in p.scores {
-                scores.push(Hit { id: lookup(k)?, score, row: None, highlights: None });
+                scores.push(CanonicalHit { id: lookup(k)?, score, row: None, highlights: None });
             }
-            QueryAnswerBody::GraphPpr { scores, converged: p.converged, iterations: p.iterations }
+            CanonicalQueryAnswerBody::GraphPpr { scores, converged: p.converged, iterations: p.iterations }
         }
     };
 
@@ -2126,10 +2675,14 @@ where
         .map_err(|e| ElmdbError::new(ErrorCode::Internal, e.to_string()))?;
 
     let next_cursor = encode_plan_next_cursor(&plan.root, next_cursor);
-    Ok(QueryAnswer { body, explain: explain_json, next_cursor })
+    Ok(CanonicalQueryAnswer { body, explain: explain_json, next_cursor })
 }
 
-fn materialize_projected_row<F>(schema: &CompiledSchema, r: elmdb_query::ProjectedRow, lookup: &mut F) -> Result<Row>
+fn materialize_projected_canonical_row<F>(
+    schema: &CompiledSchema,
+    r: elmdb_query::ProjectedRow,
+    lookup: &mut F,
+) -> Result<CanonicalRow>
 where
     F: FnMut(EntityKey) -> Result<String>,
 {
@@ -2140,40 +2693,41 @@ where
         // Use the single authoritative 3-tier resolution rule (`Active Declared > Extra > Archived`).
         let resolved = elmdb_engine::resolve_row_fields_parts(td, &r.fields, &r.extra);
         for (fname, val) in &resolved {
-            fields.insert(fname.clone(), canonical_to_json_resolved(val, lookup)?);
+            fields.insert(fname.clone(), resolve_canonical_refs(val, lookup)?);
         }
     } else {
         for (fid, val) in &r.fields {
-            fields.insert(format!("f{}", fid.0), canonical_to_json_resolved(val, lookup)?);
+            fields.insert(format!("f{}", fid.0), resolve_canonical_refs(val, lookup)?);
         }
         for (k, val) in &r.extra {
-            fields.insert(k.clone(), canonical_to_json_resolved(val, lookup)?);
+            fields.insert(k.clone(), resolve_canonical_refs(val, lookup)?);
         }
     }
-    Ok(Row { id: r.id, type_name, trashed: r.trashed, fields })
+    Ok(CanonicalRow { id: r.id, type_name, trashed: r.trashed, fields })
 }
 
-fn canonical_to_json_resolved<F>(v: &CanonicalValue, lookup: &mut F) -> Result<serde_json::Value>
+fn resolve_canonical_refs<F>(v: &CanonicalValue, lookup: &mut F) -> Result<CanonicalValue>
 where
     F: FnMut(EntityKey) -> Result<String>,
 {
     Ok(match v {
-        CanonicalValue::EntityRef(k) => serde_json::Value::String(lookup(EntityKey(*k))?),
+        CanonicalValue::EntityRef(k) => CanonicalValue::String(lookup(EntityKey(*k))?),
+        CanonicalValue::DanglingRef(s) => CanonicalValue::String(s.clone()),
         CanonicalValue::Array(xs) => {
             let mut out = Vec::with_capacity(xs.len());
             for x in xs {
-                out.push(canonical_to_json_resolved(x, lookup)?);
+                out.push(resolve_canonical_refs(x, lookup)?);
             }
-            serde_json::Value::Array(out)
+            CanonicalValue::Array(out)
         }
-        CanonicalValue::Object(map) => {
-            let mut out = serde_json::Map::new();
-            for (k, val) in map {
-                out.insert(k.clone(), canonical_to_json_resolved(val, lookup)?);
+        CanonicalValue::Object(entries) => {
+            let mut out = Vec::with_capacity(entries.len());
+            for (k, val) in entries {
+                out.push((k.clone(), resolve_canonical_refs(val, lookup)?));
             }
-            serde_json::Value::Object(out)
+            CanonicalValue::Object(out)
         }
-        other => canonical_to_json(other),
+        other => other.clone(),
     })
 }
 
@@ -2377,5 +2931,277 @@ mod stack3_protocol_tests {
             assert_eq!(res.is_ok(), expect_ok, "fuzzy max_distance={dist} expect_ok={expect_ok}");
         }
         let _ = IndexId(0);
+    }
+
+    #[test]
+    fn stack4_canonical_coercion_literal_cursor_and_watch_hash_all_variants() {
+        use elmdb_engine::FieldKind;
+        use elmdb_storage::SubDbPool;
+
+        // 1. `coerce_canonical_for_field_depth` covers every FieldKind, bounds, depth limit, and ref lookup:
+        let mut res_id =
+            |ext: &str| -> Result<Option<EntityKey>> { Ok(if ext == "known" { Some(EntityKey(77)) } else { None }) };
+        assert_eq!(
+            coerce_canonical_for_field(&CanonicalValue::Null, &FieldKind::Integer, &mut res_id).unwrap(),
+            CanonicalValue::Null
+        );
+        assert_eq!(
+            coerce_canonical_for_field(&CanonicalValue::Float(42.0), &FieldKind::Integer, &mut res_id).unwrap(),
+            CanonicalValue::Int(42)
+        );
+        assert_eq!(
+            coerce_canonical_for_field(&CanonicalValue::Float(42.5), &FieldKind::Int64, &mut res_id).unwrap(),
+            CanonicalValue::Float(42.5)
+        );
+        assert_eq!(
+            coerce_canonical_for_field(&CanonicalValue::Int(1234), &FieldKind::Timestamp, &mut res_id).unwrap(),
+            CanonicalValue::Timestamp { ms: 1234, ns: 0 }
+        );
+        assert_eq!(
+            coerce_canonical_for_field(&CanonicalValue::Float(1234.0), &FieldKind::Timestamp, &mut res_id).unwrap(),
+            CanonicalValue::Timestamp { ms: 1234, ns: 0 }
+        );
+        assert_eq!(
+            coerce_canonical_for_field(
+                &CanonicalValue::Timestamp { ms: 50, ns: 9 },
+                &FieldKind::Timestamp,
+                &mut res_id
+            )
+            .unwrap(),
+            CanonicalValue::Timestamp { ms: 50, ns: 9 }
+        );
+        let ts_obj =
+            CanonicalValue::object(vec![("ms".into(), CanonicalValue::Int(99)), ("ns".into(), CanonicalValue::Int(5))])
+                .unwrap();
+        assert_eq!(
+            coerce_canonical_for_field(&ts_obj, &FieldKind::Timestamp, &mut res_id).unwrap(),
+            CanonicalValue::Timestamp { ms: 99, ns: 5 }
+        );
+        let ts_bad_ns = CanonicalValue::object(vec![
+            ("ms".into(), CanonicalValue::Int(99)),
+            ("ns".into(), CanonicalValue::Int(1_000_000_000)),
+        ])
+        .unwrap();
+        assert_eq!(
+            coerce_canonical_for_field(&ts_bad_ns, &FieldKind::Timestamp, &mut res_id).unwrap_err().code,
+            ErrorCode::ValidationFailed
+        );
+        let ts_str_ns = CanonicalValue::object(vec![
+            ("ms".into(), CanonicalValue::Int(99)),
+            ("ns".into(), CanonicalValue::String("x".into())),
+        ])
+        .unwrap();
+        assert_eq!(
+            coerce_canonical_for_field(&ts_str_ns, &FieldKind::Timestamp, &mut res_id).unwrap_err().code,
+            ErrorCode::ValidationFailed
+        );
+        let ref_kind = FieldKind::Ref { to: vec![TypeId(1)], on_delete: elmdb_engine::OnDeletePolicy::Restrict };
+        assert_eq!(
+            coerce_canonical_for_field(&CanonicalValue::String("known".into()), &ref_kind, &mut res_id).unwrap(),
+            CanonicalValue::EntityRef(77)
+        );
+        assert_eq!(
+            coerce_canonical_for_field(&CanonicalValue::String("missing".into()), &ref_kind, &mut res_id).unwrap(),
+            CanonicalValue::DanglingRef("missing".into())
+        );
+        assert_eq!(
+            coerce_canonical_for_field(&CanonicalValue::Bytes(vec![1, 2]), &FieldKind::Bytes, &mut res_id).unwrap(),
+            CanonicalValue::Bytes(vec![1, 2])
+        );
+        assert_eq!(
+            coerce_canonical_for_field(
+                &CanonicalValue::Array(vec![CanonicalValue::Int(1), CanonicalValue::Int(255)]),
+                &FieldKind::Bytes,
+                &mut res_id
+            )
+            .unwrap(),
+            CanonicalValue::Bytes(vec![1, 255])
+        );
+        assert_eq!(
+            coerce_canonical_for_field(
+                &CanonicalValue::Array(vec![CanonicalValue::Int(256)]),
+                &FieldKind::Bytes,
+                &mut res_id
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ValidationFailed
+        );
+        assert_eq!(
+            coerce_canonical_for_field(
+                &CanonicalValue::Array(vec![CanonicalValue::Int(10)]),
+                &FieldKind::List(Box::new(FieldKind::Timestamp)),
+                &mut res_id
+            )
+            .unwrap(),
+            CanonicalValue::Array(vec![CanonicalValue::Timestamp { ms: 10, ns: 0 }])
+        );
+        // Depth > MAX_VALUE_DEPTH rejected:
+        assert_eq!(
+            coerce_canonical_for_field_depth(
+                &CanonicalValue::Int(1),
+                &FieldKind::Integer,
+                &mut res_id,
+                elmdb_wire::MAX_VALUE_DEPTH + 1
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ValidationFailed
+        );
+
+        // 2. `LiteralCursor` + `OrderSlice` consumed, skipped, and mismatch error cases:
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "ts".into(),
+            elmdb_engine::RawField { kind: elmdb_engine::RawFieldKind::Timestamp, optional: false, nullable: false },
+        );
+        let mut types = BTreeMap::new();
+        types.insert("D".into(), elmdb_engine::RawType { fields, indexes: BTreeMap::new(), ..Default::default() });
+        let mut pool = SubDbPool::default();
+        let (schema, _) = elmdb_engine::CompiledSchema::compile(
+            &elmdb_engine::RawSchema { types, relations: BTreeMap::new() },
+            None,
+            &mut pool,
+        )
+        .unwrap();
+        let order_consumed = CanonicalQuerySpec {
+            spec: QuerySpec {
+                source: QuerySource::Type { type_name: "D".into(), include_trashed: false },
+                steps: vec![QueryStep::OrderSlice {
+                    by: "field".into(),
+                    field: Some("ts".into()),
+                    dir: "asc".into(),
+                    locale: None,
+                    after_cursor: None,
+                    after_id: Some("known".into()),
+                    after_score: None,
+                    after_value: Some(serde_json::Value::Bool(true)),
+                    limit: Some(5),
+                }],
+                terminal: Some(QueryTerminal::Ids),
+                explain: false,
+            },
+            literals: vec![CanonicalValue::Timestamp { ms: 500, ns: 0 }],
+        };
+        assert!(compile_query_spec_canonical(&schema, &order_consumed, &mut res_id).is_ok());
+
+        // Skipped `after_value` (no `after_id`) still consumes the literal cleanly via `skip_one`!
+        let mut order_skipped = order_consumed.clone();
+        if let QueryStep::OrderSlice { ref mut after_id, .. } = order_skipped.spec.steps[0] {
+            *after_id = None;
+        }
+        assert!(compile_query_spec_canonical(&schema, &order_skipped, &mut res_id).is_ok());
+
+        // Extra unconsumed literal fails `LiteralCursor::finish` cleanly!
+        let mut extra_lit = order_consumed.clone();
+        extra_lit.literals.push(CanonicalValue::Int(1));
+        assert_eq!(
+            compile_query_spec_canonical(&schema, &extra_lit, &mut res_id).unwrap_err().code,
+            ErrorCode::Internal
+        );
+
+        // Missing literal in `skip_one` fails cleanly!
+        let mut bad_skip = order_skipped;
+        bad_skip.literals = vec![CanonicalValue::Int(1)];
+        bad_skip.spec.steps.push(bad_skip.spec.steps[0].clone());
+        assert_eq!(
+            compile_query_spec_canonical(&schema, &bad_skip, &mut res_id).unwrap_err().code,
+            ErrorCode::Internal
+        );
+
+        // 3. `watch_hash_128` covers EVERY `CanonicalQueryAnswerBody` variant + `-0.0`/`+0.0` +
+        //    `Timestamp` vs `Int` + `Bytes` vs `Array` + `highlights` + `next_cursor`!
+        let mk_ans = |body: CanonicalQueryAnswerBody, cur: Option<&str>| CanonicalQueryAnswer {
+            body,
+            explain: None,
+            next_cursor: cur.map(str::to_owned),
+        };
+        let row_ts = CanonicalRow {
+            id: "r1".into(),
+            type_name: "D".into(),
+            trashed: false,
+            fields: BTreeMap::from([("v".into(), CanonicalValue::Timestamp { ms: 1000, ns: 0 })]),
+        };
+        let row_int = CanonicalRow {
+            id: "r1".into(),
+            type_name: "D".into(),
+            trashed: false,
+            fields: BTreeMap::from([("v".into(), CanonicalValue::Int(1000))]),
+        };
+        let row_bytes = CanonicalRow {
+            id: "r1".into(),
+            type_name: "D".into(),
+            trashed: false,
+            fields: BTreeMap::from([("v".into(), CanonicalValue::Bytes(vec![1, 2]))]),
+        };
+        let row_arr = CanonicalRow {
+            id: "r1".into(),
+            type_name: "D".into(),
+            trashed: false,
+            fields: BTreeMap::from([(
+                "v".into(),
+                CanonicalValue::Array(vec![CanonicalValue::Int(1), CanonicalValue::Int(2)]),
+            )]),
+        };
+        assert_ne!(
+            mk_ans(CanonicalQueryAnswerBody::Rows { rows: vec![row_ts.clone()] }, None).watch_hash_128(),
+            mk_ans(CanonicalQueryAnswerBody::Rows { rows: vec![row_int] }, None).watch_hash_128(),
+        );
+        assert_ne!(
+            mk_ans(CanonicalQueryAnswerBody::Rows { rows: vec![row_bytes] }, None).watch_hash_128(),
+            mk_ans(CanonicalQueryAnswerBody::Rows { rows: vec![row_arr] }, None).watch_hash_128(),
+        );
+        // `-0.0` and `+0.0` normalize identically in `Sum` and `Hit.score`, while `1.0` differs!
+        assert_eq!(
+            mk_ans(CanonicalQueryAnswerBody::Sum { sum: -0.0 }, None).watch_hash_128(),
+            mk_ans(CanonicalQueryAnswerBody::Sum { sum: 0.0 }, None).watch_hash_128(),
+        );
+        assert_ne!(
+            mk_ans(CanonicalQueryAnswerBody::Sum { sum: 0.0 }, None).watch_hash_128(),
+            mk_ans(CanonicalQueryAnswerBody::Sum { sum: 1.0 }, None).watch_hash_128(),
+        );
+        let hit_pos0 = CanonicalHit { id: "a".into(), score: 0.0, row: None, highlights: None };
+        let hit_neg0 = CanonicalHit { id: "a".into(), score: -0.0, row: None, highlights: None };
+        let hit_hl = CanonicalHit {
+            id: "a".into(),
+            score: 1.5,
+            row: Some(Box::new(row_ts)),
+            highlights: Some(Box::new(BTreeMap::from([("f".into(), vec![(0, 1, 3)])]))),
+        };
+        assert_eq!(
+            mk_ans(CanonicalQueryAnswerBody::Hits { hits: vec![hit_pos0.clone()] }, None).watch_hash_128(),
+            mk_ans(CanonicalQueryAnswerBody::Hits { hits: vec![hit_neg0] }, None).watch_hash_128(),
+        );
+        assert_ne!(
+            mk_ans(CanonicalQueryAnswerBody::Hits { hits: vec![hit_pos0] }, None).watch_hash_128(),
+            mk_ans(CanonicalQueryAnswerBody::Hits { hits: vec![hit_hl.clone()] }, None).watch_hash_128(),
+        );
+        // Distinct hashes across every remaining `CanonicalQueryAnswerBody` variant + `next_cursor`:
+        let variants = vec![
+            mk_ans(CanonicalQueryAnswerBody::Ids { ids: vec!["a".into()] }, None).watch_hash_128(),
+            mk_ans(CanonicalQueryAnswerBody::Ids { ids: vec!["a".into()] }, Some("ec1:aa")).watch_hash_128(),
+            mk_ans(CanonicalQueryAnswerBody::Count { count: 1 }, None).watch_hash_128(),
+            mk_ans(CanonicalQueryAnswerBody::Exists { exists: true }, None).watch_hash_128(),
+            mk_ans(
+                CanonicalQueryAnswerBody::MinMax {
+                    min: Some(CanonicalValue::Int(1)),
+                    max: Some(CanonicalValue::Int(2)),
+                },
+                None,
+            )
+            .watch_hash_128(),
+            mk_ans(CanonicalQueryAnswerBody::MinMax { min: None, max: None }, None).watch_hash_128(),
+            mk_ans(CanonicalQueryAnswerBody::GroupCounts { groups: vec![(CanonicalValue::Int(1), 2)] }, None)
+                .watch_hash_128(),
+            mk_ans(CanonicalQueryAnswerBody::Groups { groups: vec![(CanonicalValue::Int(1), vec!["a".into()])] }, None)
+                .watch_hash_128(),
+            mk_ans(CanonicalQueryAnswerBody::Degrees { degrees: vec![("a".into(), 3)] }, None).watch_hash_128(),
+            mk_ans(CanonicalQueryAnswerBody::GraphGroups { groups: vec![vec!["a".into()]] }, None).watch_hash_128(),
+            mk_ans(CanonicalQueryAnswerBody::GraphTopo { order: vec!["a".into()], cycles: 1 }, None).watch_hash_128(),
+            mk_ans(CanonicalQueryAnswerBody::GraphPpr { scores: vec![hit_hl], converged: true, iterations: 4 }, None)
+                .watch_hash_128(),
+        ];
+        let unique_hashes: std::collections::HashSet<[u8; 16]> = variants.iter().copied().collect();
+        assert_eq!(unique_hashes.len(), variants.len(), "every answer variant + cursor must produce a distinct hash");
     }
 }

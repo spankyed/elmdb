@@ -1975,3 +1975,63 @@ fn pr268_batch2_cross_proc_schema_epoch_self_advances_and_dirties_sibling_watche
         .unwrap();
     assert_eq!(pw_idx.notify_commit(&engine.schema(), &sum_arch_unset), vec![WatchId(501)]);
 }
+
+#[test]
+fn stack4_scheduler_clamps_far_future_now_ms_outlier_and_reconciles_unlocked_catchup() {
+    use elmdb_invalidation::{
+        MAX_BACKWARD_CLOCK_STEP_MS, MAX_WATCH_NOW_MS, WatchMode, WatchPolicy, WatchScheduler, clamp_watch_now_ms,
+    };
+
+    assert_eq!(clamp_watch_now_ms(u64::MAX), MAX_WATCH_NOW_MS);
+    assert_eq!(clamp_watch_now_ms(9_007_199_254_740_991), MAX_WATCH_NOW_MS);
+    assert_eq!(clamp_watch_now_ms(1_700_000_000_000), 1_700_000_000_000);
+
+    let mut sched = WatchScheduler::new(8);
+    let wid = WatchId(77);
+    let policy = WatchPolicy { mode: WatchMode::Imperative, min_gap_ms: 25, adaptive_multiplier: 1 };
+    // Poisoned registration with `u64::MAX` MUST NOT stall real clock timestamps for centuries!
+    sched.register(wid, policy, u64::MAX, 1, true, None);
+    let real_now = 1_700_000_000_000u64;
+    sched.mark_dirty(&[wid], real_now);
+    let delay = sched.next_wake_delay_ms(real_now).expect("dirty watch has bounded delay");
+    assert!(delay <= 25, "far-future outlier must not stall watch beyond gap (got {delay}ms)");
+    // After a completion at real_now, last_run_ms re-anchors to real_now cleanly!
+    assert!(sched.begin_run(wid));
+    assert!(sched.finish_run(wid, real_now, 1, None));
+    sched.mark_dirty(&[wid], real_now + 25);
+    assert_eq!(sched.tick(real_now + 25).due_ids, vec![wid]);
+
+    // Poisoning via `abort_run` with a far-future timestamp also recovers on normal clock!
+    assert!(sched.begin_run(wid));
+    assert!(sched.abort_run(wid, true, real_now + MAX_BACKWARD_CLOCK_STEP_MS + 10_000_000));
+    let delay_after_abort = sched.next_wake_delay_ms(real_now + 100).expect("bounded backoff delay");
+    assert!(
+        delay_after_abort <= elmdb_invalidation::DEFAULT_FAILURE_BACKOFF_MAX_MS,
+        "far-future abort timestamp must not exceed bounded backoff (got {delay_after_abort}ms)"
+    );
+
+    // Concurrent unlocked `LiveQueryHub::catch_up_cross_process` reconciles cleanly against
+    // already-applied local commits without false invalidation or panics.
+    let (engine, _reg, _ids) = open_sim();
+    let hub = LiveQueryHub::new(0, engine.schema().epoch, 8);
+    let qe = QueryEngine::new(16);
+    let note_tid = engine.schema().type_by_name("Note").unwrap().id;
+    let plan = LogicalPlan::new(LogicalNode::Source(SourceSpec::Type { type_id: note_tid, include_trashed: false }));
+    let (w, _) = hub
+        .register_query_watch(&engine, &qe, &plan, ExecBudgets::default(), WatchPolicy::default(), 1000, 1, |_| None)
+        .unwrap();
+    let sum = engine
+        .execute_batch(&[WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some("n-local".into()),
+            fields: vec![("title".into(), CanonicalValue::String("hi".into()))],
+        }])
+        .unwrap()
+        .summary
+        .unwrap();
+    // Apply locally first, then run catch_up_cross_process -> already caught up, returns empty!
+    let d1 = hub.notify_commit(&engine.schema(), &sum, 1050);
+    assert_eq!(d1, vec![w]);
+    let d2 = hub.catch_up_cross_process(&engine, 1060).unwrap();
+    assert!(d2.is_empty());
+}

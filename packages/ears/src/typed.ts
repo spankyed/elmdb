@@ -46,6 +46,26 @@ export type RelationKindName<TSchema extends EarsSchemaShape> =
   TSchema['relations'] extends string ? TSchema['relations'] : string;
 
 /**
+ * Runtime decoded value type produced by the symmetric `elmdb-wire` / N-API canonical codec:
+ * - `Date` (`Timestamp`) round-trips losslessly as `Date`
+ * - `Uint8Array` (`Bytes`) round-trips losslessly as `Uint8Array`
+ * - `bigint` (`Int64`) decodes as `number` within JS safe integers and `bigint` outside
+ * - arrays and plain objects decode recursively
+ */
+export type DecodedValue<T> =
+  T extends Date ? Date
+  : T extends Uint8Array ? Uint8Array
+  : T extends bigint ? number | bigint
+  : T extends readonly (infer U)[] ? readonly DecodedValue<U>[]
+  : T extends object ? { readonly [K in keyof T]: DecodedValue<T[K]> }
+  : T;
+
+/** Decoded row field record derived directly from `DecodedValue` over entity schema fields. */
+export type DecodedFields<TFields extends object> = {
+  readonly [K in keyof TFields]: DecodedValue<TFields[K]>;
+};
+
+/**
  * Strongly typed entity row for entity type `TName` in `TSchema`.
  * Distributive over union `TName` so `ofTypes(['Project', 'Issue'])` narrows cleanly on `row.typeName`.
  */
@@ -57,7 +77,7 @@ export type TypedEntityRow<
       readonly id: EARS.EntityId<TName>;
       readonly typeName: TName;
       readonly trashed: boolean;
-      readonly fields: Readonly<TSchema['entities'][TName]>;
+      readonly fields: DecodedFields<TSchema['entities'][TName]>;
     }
   : never;
 

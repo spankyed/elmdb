@@ -70,8 +70,14 @@ impl<T: Send + 'static, V: ToNapiValue + TypeName> Task for Job<T, V> {
 }
 
 /// A job's answer of JSON, made JavaScript's value via the unified JSON-to-JS converter
+#[allow(dead_code)]
 pub fn value(env: &Env, answer: serde_json::Value) -> napi::Result<Unknown<'static>> {
     crate::json_value_to_js(env, answer)
+}
+
+/// A job's lossless canonical query answer, converted directly to native JS `Date` / `Uint8Array` / objects
+pub fn canonical_answer(env: &Env, answer: elmdb::protocol::CanonicalQueryAnswer) -> napi::Result<Unknown<'static>> {
+    crate::canonical_answer_to_js(env, &answer)
 }
 
 /// A job that answers nothing

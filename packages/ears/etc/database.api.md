@@ -98,6 +98,12 @@ export interface CommitDelta {
 export function createTemporaryDatabases(): TemporaryDatabases;
 
 // @public
+export interface CrossProcessWakeSource {
+    // (undocumented)
+    subscribe(onWake: () => void): () => void;
+}
+
+// @public
 export const DATABASE_FORMAT = "elmdb/2";
 
 // @public
@@ -577,6 +583,7 @@ export interface OpenEngineOptions extends DatabaseOptions {
     readonly autoMaintain?: AutoMaintainOptions;
     // (undocumented)
     readonly clock?: EarsClock | AfterClock;
+    readonly crossProcessWake?: CrossProcessWakeSource | false;
     // (undocumented)
     readonly observer?: EarsOperationObserver;
     // (undocumented)

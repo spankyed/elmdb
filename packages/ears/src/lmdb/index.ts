@@ -74,6 +74,7 @@ export type {
 export type { BatchSlot, BatchWriter, EntityTarget, LinkOptions } from '../batch.ts';
 export type {
   AfterClock,
+  CrossProcessWakeSource,
   EarsClock,
   WatchController,
   WatchHandle,

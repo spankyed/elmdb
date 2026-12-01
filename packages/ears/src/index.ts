@@ -11,6 +11,7 @@
 export {
   EarsError,
   isEarsError,
+  isFatalHandleError,
   toEarsError,
   RESERVED_ENTITY_TYPES,
   RESERVED_FIELDS,
@@ -41,6 +42,7 @@ export {
 export {
   createSystemClock,
   type AfterClock,
+  type CrossProcessWakeSource,
   type EarsClock,
   type WatchController,
   type WatchHandle,
@@ -96,6 +98,8 @@ export {
 export {
   asEntityId,
   defineEars,
+  type DecodedFields,
+  type DecodedValue,
   type EARS,
   type EarsSchemaShape,
   type EntityTypeName,

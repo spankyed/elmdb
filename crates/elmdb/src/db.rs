@@ -17,7 +17,9 @@ use elmdb_engine::{
     lookup_ext_id_in_txn, read_commit_seq, read_maint_seq, read_relations_in_in_txn, read_relations_out_in_txn,
     read_stored_row, row::decode_row_header, scan_type_keys,
 };
-use elmdb_invalidation::{LiveQueryHub, NextDue, TickResult, WatchId, WatchPolicy, hash_result_128};
+use elmdb_invalidation::{
+    LiveQueryHub, MAX_BACKWARD_CLOCK_STEP_MS, NextDue, TickResult, WatchId, WatchPolicy, clamp_watch_now_ms,
+};
 use elmdb_lmdb::{LmdbConfig, LmdbStore};
 use elmdb_projections::{BuildPolicy, IndexStatus as ProjIndexStatus, ProjectionRegistry, rank};
 use elmdb_query::{EdgeDir, ExecBudgets, LogicalPlan, QueryEngine, QueryOutput};
@@ -32,8 +34,9 @@ use elmdb_wire::{CanonicalValue, ElmdbError, EntityTarget, ErrorCode, Result, Wi
 use crate::group_commit::GroupCommitQueue;
 use crate::lifecycle::{DbLifecycle, LifecycleGuard};
 use crate::protocol::{
-    BatchResult, CheckReport, DatabaseStats, IndexStatus, OpenReport, QueryAnswer, QuerySpec, RelationRow, Row, Schema,
-    SchemaChange, compile_query_spec, materialize_query_answer,
+    BatchResult, CanonicalQueryAnswer, CanonicalQuerySpec, CanonicalRelationRow, CanonicalRow, CheckReport,
+    DatabaseStats, IndexStatus, OpenReport, QueryAnswer, QuerySpec, RelationRow, Row, Schema, SchemaChange,
+    compile_query_spec_canonical, materialize_query_answer_canonical,
 };
 
 type EngineHandle = Engine<LmdbStore, OsVfs, SystemClock>;
@@ -375,7 +378,14 @@ impl Database {
 
     #[inline]
     fn observe_watch_clock(&self, now_ms: u64) {
-        self.last_watch_now_ms.fetch_max(now_ms, Ordering::Relaxed);
+        let clamped = clamp_watch_now_ms(now_ms);
+        let mut prev = self.last_watch_now_ms.load(Ordering::Relaxed);
+        while clamped > prev || prev.saturating_sub(clamped) > MAX_BACKWARD_CLOCK_STEP_MS {
+            match self.last_watch_now_ms.compare_exchange_weak(prev, clamped, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
+        }
     }
 
     #[inline]
@@ -402,6 +412,25 @@ impl Database {
     }
 
     #[inline]
+    fn has_other_active_txn(&self) -> bool {
+        try_with_active_txns(|m| m.try_borrow().is_ok_and(|map| map.keys().any(|&other_id| other_id != self.id)))
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    fn forbid_cross_db_write(&self, op_name: &str) -> Result<()> {
+        if self.has_other_active_txn() {
+            return Err(ElmdbError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "'{op_name}' cannot write to a different Database while an active transact() or beforeCommit hook is open on this thread"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
     fn forbid_inside_txn(&self, op_name: &str) -> Result<()> {
         if self.has_active_txn() {
             return Err(ElmdbError::new(
@@ -409,7 +438,7 @@ impl Database {
                 format!("'{op_name}' cannot be called inside an active transact() or beforeCommit hook"),
             ));
         }
-        Ok(())
+        self.forbid_cross_db_write(op_name)
     }
 
     fn with_active_ctx<R>(
@@ -582,6 +611,7 @@ impl Database {
     pub fn transact_scoped<R>(&self, opts: TransactOptions, f: impl FnOnce() -> Result<R>) -> Result<R> {
         let eng = self.enter_op()?;
         self.require_writable()?;
+        self.forbid_cross_db_write("transact")?;
         if self.has_active_txn() {
             let (result, _) = self.transact_scoped_with_receipt(&eng, opts, f);
             return Ok(result?.0);
@@ -881,6 +911,7 @@ impl Database {
     pub fn execute_batch(&self, ops: &[WireOp]) -> Result<BatchOutcome> {
         let eng = self.enter_op()?;
         self.require_writable()?;
+        self.forbid_cross_db_write("executeBatch")?;
         if self.has_active_txn() {
             return self.with_active_ctx_mut(|ctx| {
                 let created_ids = ctx.exec_batch_and_flush(ops)?;
@@ -963,7 +994,12 @@ impl Database {
 
     /// Executes 1..=64 coalesced `Strict`-mode standalone batches inside ONE leader LMDB write
     /// transaction, ONE `fdatasync(data.mdb)`, and ONE `synced.v2` seal, isolating each batch
-    /// and its Rust `beforeCommit` hook cascade inside its own native nested savepoint.
+    /// inside its own native nested savepoint.
+    ///
+    /// **Caller Isolation Guarantee:** Any batch that may trigger a registered Rust `beforeCommit`
+    /// hook is NEVER coalesced into a shared transaction with unrelated sibling batches — it runs
+    /// solo in its own transaction wrapped in `catch_unwind` so neither a sibling's `MDB_MAP_FULL`
+    /// nor a panicking Rust hook can fail innocent sibling callers.
     fn execute_coalesced_strict_batches(
         &self,
         eng: &OpGuard<'_>,
@@ -984,7 +1020,28 @@ impl Database {
 
         let n = batches.len();
         let mut final_outcomes: Vec<Option<Result<BatchOutcome>>> = (0..n).map(|_| None).collect();
-        let mut active_indices: Vec<usize> = (0..n).collect();
+
+        // Partition batches into definitely-hookless batches (safe to coalesce in one Strict leader txn)
+        // vs potentially-hook-matching batches (executed solo with per-batch `catch_unwind` isolation).
+        let hook_mask = eng.hook_type_mask();
+        let mut active_indices: Vec<usize> = Vec::with_capacity(n);
+        let mut solo_indices: Vec<usize> = Vec::new();
+        if hook_mask.is_empty() {
+            active_indices.extend(0..n);
+        } else {
+            let schema = eng.schema();
+            for (idx, ops) in batches.iter().enumerate() {
+                if batch_is_definitely_hookless(&schema, ops, &hook_mask) {
+                    active_indices.push(idx);
+                } else {
+                    solo_indices.push(idx);
+                }
+            }
+        }
+
+        if active_indices.len() == 1 {
+            solo_indices.push(active_indices.pop().expect("len == 1"));
+        }
 
         for attempt in 0..=8 {
             if active_indices.is_empty() {
@@ -1003,88 +1060,58 @@ impl Database {
 
             let mut batch_created: Vec<(usize, Vec<String>)> = Vec::with_capacity(active_indices.len());
             let mut attempt_errors: Vec<(usize, ElmdbError)> = Vec::new();
-            let mut batch_had_hooks: Vec<usize> = Vec::new();
+            let mut deferred_solo: Vec<usize> = Vec::new();
             let mut map_full_err: Option<ElmdbError> = None;
 
             for &idx in &active_indices {
-                let mut had_hooks = false;
-                let batch_res: Result<Vec<String>> = (|| {
-                    let mut sp_guard = ctx.begin_savepoint_guard()?;
-                    let created = sp_guard.exec_batch_and_flush(&batches[idx])?;
-                    for round in 0..=MAX_HOOK_ROUNDS {
-                        let Some(snap) = sp_guard.take_hook_round()? else {
-                            break;
-                        };
-                        if !eng.has_matching_hooks(&snap.touched_types) {
-                            sp_guard.finish_hook_round()?;
-                            break;
-                        }
-                        if round == MAX_HOOK_ROUNDS {
-                            let _ = sp_guard.finish_hook_round();
-                            return Err(ElmdbError::new(
-                                ErrorCode::HookCycleLimit,
-                                format!("beforeCommit hook cascade exceeded {MAX_HOOK_ROUNDS} rounds"),
-                            ));
-                        }
-                        let mut hsp_guard = sp_guard.begin_savepoint_guard()?;
-                        had_hooks = true;
-                        // Park a sentinel `ActiveTxnSlot` (`ctx: None`) across Rust `beforeCommit` callbacks
-                        // so re-entrant `&Database` calls return `InvalidArgument` (zero self-deadlock /
-                        // lock-order inversion) and `db.pending_commit_seq()` returns `Some(commit_seq)`.
-                        let commit_seq = hsp_guard.commit_seq();
-                        struct CoalescedHookSlotGuard {
-                            db_id: u64,
-                        }
-                        impl Drop for CoalescedHookSlotGuard {
-                            fn drop(&mut self) {
-                                let _ = try_with_active_txns(|m| {
-                                    if let Ok(mut map) = m.try_borrow_mut() {
-                                        map.remove(&self.db_id);
-                                    }
-                                });
+                enum CoalescedStep {
+                    Ok(Vec<String>),
+                    NeedsSoloHook,
+                    Err(ElmdbError),
+                }
+                let step: CoalescedStep = (|| {
+                    let mut sp_guard = match ctx.begin_savepoint_guard() {
+                        Ok(g) => g,
+                        Err(e) => return CoalescedStep::Err(e),
+                    };
+                    let created = match sp_guard.exec_batch_and_flush(&batches[idx]) {
+                        Ok(c) => c,
+                        Err(e) => return CoalescedStep::Err(e),
+                    };
+                    match sp_guard.take_hook_round() {
+                        Ok(Some(snap)) => {
+                            if eng.has_matching_hooks(&snap.touched_types) {
+                                // A Rust hook registered concurrently while this coalesced txn started:
+                                // roll back ONLY this batch's savepoint (dropping `sp_guard`) and run it
+                                // solo after the hookless coalesced txn commits.
+                                let _ = sp_guard.finish_hook_round();
+                                return CoalescedStep::NeedsSoloHook;
+                            }
+                            if let Err(e) = sp_guard.finish_hook_round() {
+                                return CoalescedStep::Err(e);
                             }
                         }
-                        ACTIVE_TXNS.with(|m| {
-                            m.borrow_mut().insert(
-                                self.id,
-                                ActiveTxnSlot {
-                                    ctx: None,
-                                    commit_seq: Some(commit_seq),
-                                    depth: 1,
-                                    map_full_count: 0,
-                                    hooks_invoked: true,
-                                },
-                            );
-                        });
-                        let hook_slot_guard = CoalescedHookSlotGuard { db_id: self.id };
-                        let rres = hsp_guard
-                            .run_rust_hooks_for_round(&snap.touched_types)
-                            .and_then(|()| hsp_guard.flush_projections());
-                        drop(hook_slot_guard);
-                        if let Err(err) = rres {
-                            let _ = hsp_guard.finish_hook_round();
-                            return Err(err);
-                        }
-                        hsp_guard.finish_hook_round()?;
-                        hsp_guard.commit()?;
+                        Ok(None) => {}
+                        Err(e) => return CoalescedStep::Err(e),
                     }
-                    sp_guard.commit()?;
-                    Ok(created)
+                    match sp_guard.commit() {
+                        Ok(()) => CoalescedStep::Ok(created),
+                        Err(e) => CoalescedStep::Err(e),
+                    }
                 })();
-                if had_hooks {
-                    batch_had_hooks.push(idx);
-                }
-                match batch_res {
-                    Ok(created) => batch_created.push((idx, created)),
-                    Err(err) if err.is_map_full() => {
+                match step {
+                    CoalescedStep::Ok(created) => batch_created.push((idx, created)),
+                    CoalescedStep::NeedsSoloHook => deferred_solo.push(idx),
+                    CoalescedStep::Err(err) if err.is_map_full() => {
                         map_full_err = Some(err);
                         break;
                     }
-                    Err(err) => attempt_errors.push((idx, err)),
+                    CoalescedStep::Err(err) => attempt_errors.push((idx, err)),
                 }
             }
 
             if map_full_err.is_none() {
+                solo_indices.extend(deferred_solo);
                 if batch_created.is_empty() {
                     drop(ctx);
                     for (idx, err) in attempt_errors {
@@ -1157,14 +1184,6 @@ impl Database {
                 break;
             }
             op.record_growth();
-            // Preserve exact no-rerun-of-hooks contract: any batch whose hook ran gets `StorageFull`
-            // (never silently re-run), while all non-hook batches retry cleanly from scratch without
-            // phantom conflicts from rolled-back attempt-0 siblings!
-            for idx in batch_had_hooks {
-                if final_outcomes[idx].is_none() {
-                    final_outcomes[idx] = Some(Err(ElmdbError::new(mf_err.code, mf_err.message.clone())));
-                }
-            }
             // mutant-skip: replace == with != in Database::execute_coalesced_strict_batches
             // 8 consecutive map-size doublings (256x growth) exhausts available address space before attempt 8.
             if attempt == 8 {
@@ -1176,6 +1195,30 @@ impl Database {
                 break;
             }
             active_indices.retain(|&idx| final_outcomes[idx].is_none());
+        }
+
+        // Execute every potentially-hook-matching batch solo with `catch_unwind` isolation so a
+        // panicking Rust `beforeCommit` hook ONLY fails its own caller and never aborts siblings.
+        for idx in solo_indices {
+            if final_outcomes[idx].is_some() {
+                continue;
+            }
+            let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.execute_batch_single(eng, &batches[idx], op)
+            })) {
+                Ok(res) => res,
+                Err(payload) => {
+                    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                        format!("beforeCommit hook panicked: {s}")
+                    } else if let Some(s) = payload.downcast_ref::<String>() {
+                        format!("beforeCommit hook panicked: {s}")
+                    } else {
+                        "beforeCommit hook panicked".to_owned()
+                    };
+                    Err(ElmdbError::new(ErrorCode::HookAborted, msg))
+                }
+            };
+            final_outcomes[idx] = Some(outcome);
         }
 
         final_outcomes
@@ -1206,6 +1249,7 @@ impl Database {
     pub fn next_counter_bounded(&self, name: &str, max_value: u64) -> Result<u64> {
         let eng = self.enter_op()?;
         self.require_writable()?;
+        self.forbid_cross_db_write("nextCounter")?;
         if self.has_active_txn() {
             return self.with_active_ctx_mut(|ctx| ctx.next_counter_bounded(name, max_value));
         }
@@ -1225,6 +1269,7 @@ impl Database {
     pub fn set_counter(&self, name: &str, value: u64) -> Result<()> {
         let eng = self.enter_op()?;
         self.require_writable()?;
+        self.forbid_cross_db_write("setCounter")?;
         if self.has_active_txn() {
             return self.with_active_ctx_mut(|ctx| ctx.set_counter(name, value));
         }
@@ -1279,10 +1324,14 @@ impl Database {
 
     pub fn unregister_before_commit(&self, id: u64) -> bool {
         if (id & HOST_HOOK_ID_FLAG) != 0 {
-            let mut guard = self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let before = guard.len();
-            guard.retain(|h| h.id != id);
-            return guard.len() != before;
+            let removed = {
+                let mut guard = self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.iter().position(|h| h.id == id).map(|pos| guard.remove(pos))
+            };
+            let found = removed.is_some();
+            // Drop hook closure strictly outside `self.host_hooks` mutex (no re-entrant drop deadlock).
+            drop(removed);
+            return found;
         }
         let Ok(eng) = self.enter_op() else {
             return false;
@@ -1300,12 +1349,19 @@ impl Database {
 
     /// Reads one entity row and resolves all `EntityRef` fields inside ONE single pinned snapshot (or active txn).
     pub fn get_row_resolved(&self, ext_id: &str) -> Result<Option<Row>> {
+        self.get_canonical_row_resolved(ext_id).map(|opt| opt.map(CanonicalRow::into_json))
+    }
+
+    /// Reads one lossless canonical entity row (preserving `Timestamp`/`Bytes`/`i64`) inside ONE pinned snapshot.
+    pub fn get_canonical_row_resolved(&self, ext_id: &str) -> Result<Option<CanonicalRow>> {
         let eng = self.enter_op()?;
         if self.has_active_txn() {
-            return self.with_active_ctx(|ctx| read_row_resolved_in_txn(ctx.txn(), ctx.schema(), &ctx.dbs(), ext_id));
+            return self.with_active_ctx(|ctx| {
+                read_canonical_row_resolved_in_txn(ctx.txn(), ctx.schema(), &ctx.dbs(), ext_id)
+            });
         }
         let (ro, schema) = eng.begin_read_pinned()?;
-        read_row_resolved_in_txn(&ro, &schema, &eng.dbs(), ext_id)
+        read_canonical_row_resolved_in_txn(&ro, &schema, &eng.dbs(), ext_id)
     }
 
     /// Reads and resolves a single field of `ext_id` via O(log F) `FieldDir` binary search
@@ -1348,14 +1404,25 @@ impl Database {
 
     /// Reads edges for `ext_id` and resolves all endpoint `EntityKey -> ext_id` inside ONE single pinned snapshot (or active txn).
     pub fn get_edges_resolved(&self, ext_id: &str, rel_kind: Option<&str>, dir: EdgeDir) -> Result<Vec<RelationRow>> {
+        self.get_canonical_edges_resolved(ext_id, rel_kind, dir)
+            .map(|edges| edges.into_iter().map(CanonicalRelationRow::into_json).collect())
+    }
+
+    /// Reads edges for `ext_id` with lossless canonical `info` payloads inside ONE pinned snapshot (or active txn).
+    pub fn get_canonical_edges_resolved(
+        &self,
+        ext_id: &str,
+        rel_kind: Option<&str>,
+        dir: EdgeDir,
+    ) -> Result<Vec<CanonicalRelationRow>> {
         let eng = self.enter_op()?;
         if self.has_active_txn() {
             return self.with_active_ctx(|ctx| {
-                read_edges_resolved_in_txn(ctx.txn(), ctx.schema(), &ctx.dbs(), ext_id, rel_kind, dir)
+                read_canonical_edges_resolved_in_txn(ctx.txn(), ctx.schema(), &ctx.dbs(), ext_id, rel_kind, dir)
             });
         }
         let (ro, schema) = eng.begin_read_pinned()?;
-        read_edges_resolved_in_txn(&ro, &schema, &eng.dbs(), ext_id, rel_kind, dir)
+        read_canonical_edges_resolved_in_txn(&ro, &schema, &eng.dbs(), ext_id, rel_kind, dir)
     }
 
     /// Sets primary vector embeddings for `ext_id` on `index_name` (O(1) commit into `embeddings` + `vec_pending`),
@@ -1392,28 +1459,40 @@ impl Database {
     /// Parses a string-named `QuerySpec` once at the boundary, executes it inside a single pinned MVCC
     /// snapshot (or active `transact()` for full RYOW), and materializes the external string-ID `QueryAnswer`.
     pub fn execute_query_spec(&self, spec: &QuerySpec, budgets: ExecBudgets<'_>) -> Result<QueryAnswer> {
+        let canonical = CanonicalQuerySpec::from_json_spec(spec.clone());
+        self.execute_query_spec_canonical(&canonical, budgets).map(CanonicalQueryAnswer::into_json)
+    }
+
+    /// Executes a lossless `CanonicalQuerySpec` (preserving native `Date`/`Uint8Array`/`BigInt` literals
+    /// and returning lossless `CanonicalQueryAnswer` without JSON expansion).
+    pub fn execute_query_spec_canonical(
+        &self,
+        spec: &CanonicalQuerySpec,
+        budgets: ExecBudgets<'_>,
+    ) -> Result<CanonicalQueryAnswer> {
         let eng = self.enter_op()?;
         if self.has_active_txn() {
             return self.with_active_ctx(|ctx| {
                 let dbs = ctx.dbs();
                 let schema = ctx.schema();
                 let txn = ctx.txn();
-                let plan = compile_query_spec(schema, spec, |ext_id| lookup_ext_id_in_txn(txn, &dbs, ext_id))?;
+                let plan =
+                    compile_query_spec_canonical(schema, spec, |ext_id| lookup_ext_id_in_txn(txn, &dbs, ext_id))?;
                 let mut noop = elmdb_query::NoopReadRecorder;
                 let out = self.query_engine.execute_in_txn(&eng, txn, schema, &plan, budgets, &mut noop)?;
-                let explain = spec.explain.then_some(&out.explain);
-                materialize_query_answer(schema, &plan, out.result, explain, out.next_cursor.as_ref(), |ek| {
+                let explain = spec.spec.explain.then_some(&out.explain);
+                materialize_query_answer_canonical(schema, &plan, out.result, explain, out.next_cursor.as_ref(), |ek| {
                     lookup_key_ext_id_in_txn(txn, &dbs, ek)
                 })
             });
         }
         let (ro, schema) = eng.begin_read_pinned()?;
         let dbs = eng.dbs();
-        let plan = compile_query_spec(&schema, spec, |ext_id| lookup_ext_id_in_txn(&ro, &dbs, ext_id))?;
+        let plan = compile_query_spec_canonical(&schema, spec, |ext_id| lookup_ext_id_in_txn(&ro, &dbs, ext_id))?;
         let mut noop = elmdb_query::NoopReadRecorder;
         let out = self.query_engine.execute_in_txn(&eng, &ro, &schema, &plan, budgets, &mut noop)?;
-        let explain = spec.explain.then_some(&out.explain);
-        materialize_query_answer(&schema, &plan, out.result, explain, out.next_cursor.as_ref(), |ek| {
+        let explain = spec.spec.explain.then_some(&out.explain);
+        materialize_query_answer_canonical(&schema, &plan, out.result, explain, out.next_cursor.as_ref(), |ek| {
             lookup_key_ext_id_in_txn(&ro, &dbs, ek)
         })
     }
@@ -1428,6 +1507,17 @@ impl Database {
         policy: WatchPolicy,
         now_ms: u64,
     ) -> Result<(WatchId, QueryAnswer)> {
+        let canonical = CanonicalQuerySpec::from_json_spec(spec.clone());
+        let (wid, ans) = self.register_query_watch_canonical(&canonical, policy, now_ms)?;
+        Ok((wid, ans.into_json()))
+    }
+
+    pub fn register_query_watch_canonical(
+        &self,
+        spec: &CanonicalQuerySpec,
+        policy: WatchPolicy,
+        now_ms: u64,
+    ) -> Result<(WatchId, CanonicalQueryAnswer)> {
         self.observe_watch_clock(now_ms);
         let eng = self.enter_op()?;
         self.forbid_inside_txn("registerWatch")?;
@@ -1440,7 +1530,7 @@ impl Database {
             now_ms,
             1,
             |ro, schema, exec, notes| {
-                let plan = compile_query_spec(schema, spec, |ext_id| {
+                let plan = compile_query_spec_canonical(schema, spec, |ext_id| {
                     let found = lookup_ext_id_in_txn(ro, &dbs, ext_id)?;
                     match found {
                         Some(key) => notes.resolved_ext_ids.push(key),
@@ -1449,14 +1539,16 @@ impl Database {
                     Ok(found)
                 })?;
                 let out = exec(&plan)?;
-                let explain = spec.explain.then_some(&out.explain);
-                let ans =
-                    materialize_query_answer(schema, &plan, out.result, explain, out.next_cursor.as_ref(), |ek| {
-                        lookup_key_ext_id_in_txn(ro, &dbs, ek)
-                    })?;
-                let bytes = serde_json::to_vec(&ans)
-                    .map_err(|e| ElmdbError::new(ErrorCode::Internal, format!("serialize watch answer: {e}")))?;
-                let h = hash_result_128(&bytes);
+                let explain = spec.spec.explain.then_some(&out.explain);
+                let ans = materialize_query_answer_canonical(
+                    schema,
+                    &plan,
+                    out.result,
+                    explain,
+                    out.next_cursor.as_ref(),
+                    |ek| lookup_key_ext_id_in_txn(ro, &dbs, ek),
+                )?;
+                let h = ans.watch_hash_128();
                 Ok((ans, Some(h)))
             },
         )
@@ -1469,6 +1561,18 @@ impl Database {
         now_ms: u64,
         cost_ms: u64,
     ) -> Result<(QueryAnswer, bool)> {
+        let canonical = CanonicalQuerySpec::from_json_spec(spec.clone());
+        let (ans, changed) = self.rerun_query_watch_canonical(watch_id, &canonical, now_ms, cost_ms)?;
+        Ok((ans.into_json(), changed))
+    }
+
+    pub fn rerun_query_watch_canonical(
+        &self,
+        watch_id: WatchId,
+        spec: &CanonicalQuerySpec,
+        now_ms: u64,
+        cost_ms: u64,
+    ) -> Result<(CanonicalQueryAnswer, bool)> {
         self.observe_watch_clock(now_ms);
         let eng = self.enter_op()?;
         self.forbid_inside_txn("rerunWatch")?;
@@ -1481,7 +1585,7 @@ impl Database {
             now_ms,
             cost_ms,
             |ro, schema, exec, notes| {
-                let plan = compile_query_spec(schema, spec, |ext_id| {
+                let plan = compile_query_spec_canonical(schema, spec, |ext_id| {
                     let found = lookup_ext_id_in_txn(ro, &dbs, ext_id)?;
                     match found {
                         Some(key) => notes.resolved_ext_ids.push(key),
@@ -1490,14 +1594,16 @@ impl Database {
                     Ok(found)
                 })?;
                 let out = exec(&plan)?;
-                let explain = spec.explain.then_some(&out.explain);
-                let ans =
-                    materialize_query_answer(schema, &plan, out.result, explain, out.next_cursor.as_ref(), |ek| {
-                        lookup_key_ext_id_in_txn(ro, &dbs, ek)
-                    })?;
-                let bytes = serde_json::to_vec(&ans)
-                    .map_err(|e| ElmdbError::new(ErrorCode::Internal, format!("serialize watch answer: {e}")))?;
-                let h = hash_result_128(&bytes);
+                let explain = spec.spec.explain.then_some(&out.explain);
+                let ans = materialize_query_answer_canonical(
+                    schema,
+                    &plan,
+                    out.result,
+                    explain,
+                    out.next_cursor.as_ref(),
+                    |ek| lookup_key_ext_id_in_txn(ro, &dbs, ek),
+                )?;
+                let h = ans.watch_hash_128();
                 Ok((ans, Some(h)))
             },
         )
@@ -2032,7 +2138,11 @@ impl Database {
         struct ClearHostHooksOnDrop<'a>(&'a Mutex<Vec<RegisteredHostHook>>);
         impl Drop for ClearHostHooksOnDrop<'_> {
             fn drop(&mut self) {
-                self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+                let taken = {
+                    let mut guard = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    std::mem::take(&mut *guard)
+                };
+                drop(taken);
             }
         }
         // Release host hook closures even on panic unwind to break any
@@ -2199,12 +2309,25 @@ pub(crate) struct DumpSnapshot {
     pub next_rel_key: u64,
 }
 
-fn read_row_resolved_in_txn<R: KvRead>(
+fn batch_is_definitely_hookless(schema: &CompiledSchema, ops: &[WireOp], hook_mask: &TypeMask) -> bool {
+    if hook_mask.is_empty() {
+        return true;
+    }
+    if hook_mask.is_all() {
+        return false;
+    }
+    ops.iter().all(|op| match op {
+        WireOp::Create { type_name, .. } => schema.type_by_name(type_name).is_some_and(|td| !hook_mask.contains(td.id)),
+        _ => false,
+    })
+}
+
+fn read_canonical_row_resolved_in_txn<R: KvRead>(
     ro: &R,
     schema: &CompiledSchema,
     dbs: &elmdb_engine::SystemDbs,
     ext_id: &str,
-) -> Result<Option<Row>> {
+) -> Result<Option<CanonicalRow>> {
     let Some(ek) = lookup_ext_id_in_txn(ro, dbs, ext_id)? else {
         return Ok(None);
     };
@@ -2220,17 +2343,17 @@ fn read_row_resolved_in_txn<R: KvRead>(
         cache.insert(k, resolved.clone());
         Ok(resolved)
     };
-    Ok(Some(Row::from_stored_resolved(&stored, &mut resolve_key)?))
+    Ok(Some(CanonicalRow::from_stored_resolved(&stored, &mut resolve_key)?))
 }
 
-fn read_edges_resolved_in_txn<R: KvRead>(
+fn read_canonical_edges_resolved_in_txn<R: KvRead>(
     ro: &R,
     schema: &CompiledSchema,
     dbs: &elmdb_engine::SystemDbs,
     ext_id: &str,
     rel_kind: Option<&str>,
     dir: EdgeDir,
-) -> Result<Vec<RelationRow>> {
+) -> Result<Vec<CanonicalRelationRow>> {
     let mut raw = Vec::new();
     if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
         raw.extend(read_relations_out_in_txn(ro, schema, dbs, ext_id, rel_kind)?);
@@ -2255,7 +2378,15 @@ fn read_edges_resolved_in_txn<R: KvRead>(
             cache.insert(e.dst, s.clone());
             s
         };
-        out.push(RelationRow::from_stored(e, src_id, dst_id));
+        let mut resolve_key = |k: EntityKey| -> Result<String> {
+            if let Some(cached) = cache.get(&k) {
+                return Ok(cached.clone());
+            }
+            let resolved = lookup_key_ext_id_in_txn(ro, dbs, k)?.unwrap_or_else(|| format!("__deleted:{}", k.0));
+            cache.insert(k, resolved.clone());
+            Ok(resolved)
+        };
+        out.push(CanonicalRelationRow::from_stored_resolved(e, src_id, dst_id, &mut resolve_key)?);
     }
     Ok(out)
 }
@@ -3297,6 +3428,73 @@ mod tests {
         assert_eq!(ignore_stale_index_race::<u32>(&eng, epoch0 + 1, Err(unk.clone())).unwrap(), None);
         assert_eq!(ignore_stale_index_race::<u32>(&eng, epoch0, Err(unk)).unwrap_err().code, ErrorCode::UnknownIndex);
         assert_eq!(ignore_stale_index_race::<u32>(&eng, epoch0 + 1, Err(io)).unwrap_err().code, ErrorCode::Io);
+        drop(eng);
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn stack4_observe_watch_clock_boundaries_and_batch_hookless_partition() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "types": {
+                "Hooked": { "fields": { "x": { "type": "string" } }, "indexes": {} },
+                "Plain": { "fields": { "x": { "type": "string" } }, "indexes": {} }
+            },
+            "relations": {}
+        }))
+        .unwrap();
+        db.set_schema(&schema).unwrap();
+
+        // 1. `observe_watch_clock` exact forward + `MAX_BACKWARD_CLOCK_STEP_MS` boundary + outlier recovery:
+        let base = 10_000_000u64;
+        db.observe_watch_clock(base);
+        assert_eq!(db.watch_clock_ms(), base);
+        db.observe_watch_clock(base - MAX_BACKWARD_CLOCK_STEP_MS);
+        assert_eq!(db.watch_clock_ms(), base, "exact MAX_BACKWARD_CLOCK_STEP_MS must stay monotonic");
+        db.observe_watch_clock(base - MAX_BACKWARD_CLOCK_STEP_MS - 1);
+        assert_eq!(
+            db.watch_clock_ms(),
+            base - MAX_BACKWARD_CLOCK_STEP_MS - 1,
+            "beyond MAX_BACKWARD_CLOCK_STEP_MS must re-anchor"
+        );
+        db.observe_watch_clock(u64::MAX);
+        assert_eq!(db.watch_clock_ms(), elmdb_invalidation::MAX_WATCH_NOW_MS);
+
+        // 2. `batch_is_definitely_hookless` covers empty mask, TypeMask::all, non-matching Create,
+        //    matching Create, and Patch (unknown TypeId -> conservative false):
+        let compiled = db.schema().unwrap();
+        let hooked_tid = compiled.type_by_name("Hooked").unwrap().id;
+        let mut hmask = TypeMask::empty();
+        hmask.insert(hooked_tid);
+        let create_plain = vec![WireOp::Create {
+            type_name: "Plain".into(),
+            external_id: Some("p1".into()),
+            fields: vec![("x".into(), CanonicalValue::String("a".into()))],
+        }];
+        let create_hooked = vec![WireOp::Create {
+            type_name: "Hooked".into(),
+            external_id: Some("h1".into()),
+            fields: vec![("x".into(), CanonicalValue::String("a".into()))],
+        }];
+        let patch_any = vec![WireOp::Patch {
+            target: EntityTarget::ExternalId("p1".into()),
+            fields: vec![("x".into(), CanonicalValue::String("b".into()))],
+        }];
+        assert!(batch_is_definitely_hookless(&compiled, &create_hooked, &TypeMask::empty()));
+        assert!(!batch_is_definitely_hookless(&compiled, &create_plain, &TypeMask::all()));
+        assert!(batch_is_definitely_hookless(&compiled, &create_plain, &hmask));
+        assert!(!batch_is_definitely_hookless(&compiled, &create_hooked, &hmask));
+        assert!(!batch_is_definitely_hookless(&compiled, &patch_any, &hmask));
+
+        // 3. `execute_coalesced_strict_batches` with 1 Plain + 1 Hooked batch routes both cleanly:
+        let eng = db.enter_op().unwrap();
+        let _hid = eng.register_before_commit(BeforeCommitHook { wants: hmask, callback: Arc::new(|_| Ok(())) });
+        let op = crate::diagnostics::Op::write(DurabilityMode::Strict);
+        let outcomes = db.execute_coalesced_strict_batches(&eng, vec![create_plain, create_hooked], &op);
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes[0].is_ok());
+        assert!(outcomes[1].is_ok());
         drop(eng);
         db.close().unwrap();
     }
