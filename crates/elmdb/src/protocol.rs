@@ -1812,6 +1812,11 @@ where
     coerce_canonical_for_field_depth(v, kind, resolve_ext_id, 0)
 }
 
+#[inline]
+fn exact_f64_to_i64(f: f64) -> Option<i64> {
+    (f.is_finite() && f.fract() == 0.0 && f >= (i64::MIN as f64) && f < (i64::MAX as f64)).then_some(f as i64)
+}
+
 fn coerce_canonical_for_field_depth<F>(
     v: &CanonicalValue,
     kind: &FieldKind,
@@ -1833,20 +1838,14 @@ where
     match kind {
         FieldKind::Integer | FieldKind::Int64 => match v {
             CanonicalValue::Int(i) => Ok(CanonicalValue::Int(*i)),
-            CanonicalValue::Float(f)
-                if f.is_finite() && f.fract() == 0.0 && *f >= (i64::MIN as f64) && *f < (i64::MAX as f64) =>
-            {
-                Ok(CanonicalValue::Int(*f as i64))
-            }
+            CanonicalValue::Float(f) => Ok(exact_f64_to_i64(*f).map_or_else(|| v.clone(), CanonicalValue::Int)),
             other => Ok(other.clone()),
         },
         FieldKind::Timestamp => match v {
             CanonicalValue::Timestamp { ms, ns } => Ok(CanonicalValue::Timestamp { ms: *ms, ns: *ns }),
             CanonicalValue::Int(ms) => Ok(CanonicalValue::Timestamp { ms: *ms, ns: 0 }),
-            CanonicalValue::Float(f)
-                if f.is_finite() && f.fract() == 0.0 && *f >= (i64::MIN as f64) && *f < (i64::MAX as f64) =>
-            {
-                Ok(CanonicalValue::Timestamp { ms: *f as i64, ns: 0 })
+            CanonicalValue::Float(f) => {
+                Ok(exact_f64_to_i64(*f).map_or_else(|| v.clone(), |ms| CanonicalValue::Timestamp { ms, ns: 0 }))
             }
             CanonicalValue::Object(entries) => {
                 if let Some(CanonicalValue::Int(ms)) = entries.iter().find_map(|(k, val)| (k == "ms").then_some(val)) {
@@ -3203,5 +3202,63 @@ mod stack3_protocol_tests {
         ];
         let unique_hashes: std::collections::HashSet<[u8; 16]> = variants.iter().copied().collect();
         assert_eq!(unique_hashes.len(), variants.len(), "every answer variant + cursor must produce a distinct hash");
+
+        // 4. `hash_str` sensitivity (kills `hash_str -> ()`), `exact_f64_to_i64` bounds on both Integer & Timestamp,
+        //    and exact `MAX_VALUE_DEPTH` nesting boundary (kills `depth > 64 -> >=` and `depth + 1 -> *`)!
+        let row_id_a = CanonicalRow {
+            id: "a".into(),
+            type_name: "T".into(),
+            trashed: false,
+            fields: BTreeMap::from([("k".into(), CanonicalValue::Int(1))]),
+        };
+        let row_id_b = CanonicalRow { id: "b".into(), ..row_id_a.clone() };
+        let row_type_b = CanonicalRow { type_name: "U".into(), ..row_id_a.clone() };
+        let row_field_b =
+            CanonicalRow { fields: BTreeMap::from([("k2".into(), CanonicalValue::Int(1))]), ..row_id_a.clone() };
+        let h_a = mk_ans(CanonicalQueryAnswerBody::Rows { rows: vec![row_id_a] }, None).watch_hash_128();
+        assert_ne!(h_a, mk_ans(CanonicalQueryAnswerBody::Rows { rows: vec![row_id_b] }, None).watch_hash_128());
+        assert_ne!(h_a, mk_ans(CanonicalQueryAnswerBody::Rows { rows: vec![row_type_b] }, None).watch_hash_128());
+        assert_ne!(h_a, mk_ans(CanonicalQueryAnswerBody::Rows { rows: vec![row_field_b] }, None).watch_hash_128());
+
+        // `exact_f64_to_i64` boundary tests for BOTH Integer and Timestamp:
+        assert_eq!(
+            coerce_canonical_for_field(&CanonicalValue::Float(7.0), &FieldKind::Integer, &mut res_id).unwrap(),
+            CanonicalValue::Int(7)
+        );
+        assert_eq!(
+            coerce_canonical_for_field(&CanonicalValue::Float(i64::MIN as f64), &FieldKind::Integer, &mut res_id)
+                .unwrap(),
+            CanonicalValue::Int(i64::MIN)
+        );
+        for bad in [7.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -1e20, i64::MAX as f64, 1e20] {
+            let v = CanonicalValue::Float(bad);
+            assert!(matches!(
+                coerce_canonical_for_field(&v, &FieldKind::Integer, &mut res_id).unwrap(),
+                CanonicalValue::Float(_)
+            ));
+            assert!(matches!(
+                coerce_canonical_for_field(&v, &FieldKind::Timestamp, &mut res_id).unwrap(),
+                CanonicalValue::Float(_)
+            ));
+        }
+        assert_eq!(
+            coerce_canonical_for_field(&CanonicalValue::Float(42.0), &FieldKind::Timestamp, &mut res_id).unwrap(),
+            CanonicalValue::Timestamp { ms: 42, ns: 0 }
+        );
+
+        // Exact nesting depth boundary: depth == MAX_VALUE_DEPTH (64) succeeds, depth == 65 fails!
+        let mut kind_ok = FieldKind::Integer;
+        let mut val_ok = CanonicalValue::Int(1);
+        for _ in 0..elmdb_wire::MAX_VALUE_DEPTH {
+            kind_ok = FieldKind::List(Box::new(kind_ok));
+            val_ok = CanonicalValue::Array(vec![val_ok]);
+        }
+        assert!(coerce_canonical_for_field(&val_ok, &kind_ok, &mut res_id).is_ok());
+        let kind_too_deep = FieldKind::List(Box::new(kind_ok));
+        let val_too_deep = CanonicalValue::Array(vec![val_ok]);
+        assert_eq!(
+            coerce_canonical_for_field(&val_too_deep, &kind_too_deep, &mut res_id).unwrap_err().code,
+            ErrorCode::ValidationFailed
+        );
     }
 }

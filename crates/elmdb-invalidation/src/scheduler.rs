@@ -43,10 +43,8 @@ pub fn clamp_watch_now_ms(now_ms: u64) -> u64 {
 fn update_last_run_ms(prev: Option<u64>, now_ms: u64) -> u64 {
     let clamped = clamp_watch_now_ms(now_ms);
     match prev {
-        None => clamped,
-        Some(p) if clamped > p => clamped,
-        Some(p) if p.saturating_sub(clamped) > MAX_BACKWARD_CLOCK_STEP_MS => clamped,
-        Some(p) => p,
+        Some(p) if p.saturating_sub(clamped) <= MAX_BACKWARD_CLOCK_STEP_MS => p.max(clamped),
+        _ => clamped,
     }
 }
 

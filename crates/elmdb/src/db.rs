@@ -380,8 +380,13 @@ impl Database {
     fn observe_watch_clock(&self, now_ms: u64) {
         let clamped = clamp_watch_now_ms(now_ms);
         let mut prev = self.last_watch_now_ms.load(Ordering::Relaxed);
-        while clamped > prev || prev.saturating_sub(clamped) > MAX_BACKWARD_CLOCK_STEP_MS {
-            match self.last_watch_now_ms.compare_exchange_weak(prev, clamped, Ordering::Relaxed, Ordering::Relaxed) {
+        loop {
+            let next =
+                if prev.saturating_sub(clamped) <= MAX_BACKWARD_CLOCK_STEP_MS { prev.max(clamped) } else { clamped };
+            if next == prev {
+                break;
+            }
+            match self.last_watch_now_ms.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(_) => break,
                 Err(actual) => prev = actual,
             }
@@ -3487,14 +3492,28 @@ mod tests {
         assert!(!batch_is_definitely_hookless(&compiled, &create_hooked, &hmask));
         assert!(!batch_is_definitely_hookless(&compiled, &patch_any, &hmask));
 
-        // 3. `execute_coalesced_strict_batches` with 1 Plain + 1 Hooked batch routes both cleanly:
+        // 3. `execute_coalesced_strict_batches` with 1 Plain + 1 Hooked batch routes both cleanly,
+        //    and a non-MapFull error (AlreadyExists) in batch 0 MUST NOT trigger MapFull retry or fail sibling batch 1
+        //    (kills `CoalescedStep::Err(err) if err.is_map_full() -> true` at line 1105!):
         let eng = db.enter_op().unwrap();
         let _hid = eng.register_before_commit(BeforeCommitHook { wants: hmask, callback: Arc::new(|_| Ok(())) });
         let op = crate::diagnostics::Op::write(DurabilityMode::Strict);
-        let outcomes = db.execute_coalesced_strict_batches(&eng, vec![create_plain, create_hooked], &op);
+        let outcomes = db.execute_coalesced_strict_batches(&eng, vec![create_plain.clone(), create_hooked], &op);
         assert_eq!(outcomes.len(), 2);
         assert!(outcomes[0].is_ok());
         assert!(outcomes[1].is_ok());
+
+        let map_before = eng.gate().map_size();
+        let create_plain2 = vec![WireOp::Create {
+            type_name: "Plain".into(),
+            external_id: Some("p2".into()),
+            fields: vec![("x".into(), CanonicalValue::String("c".into()))],
+        }];
+        let mixed = db.execute_coalesced_strict_batches(&eng, vec![create_plain, create_plain2], &op);
+        assert_eq!(mixed.len(), 2);
+        assert_eq!(mixed[0].as_ref().unwrap_err().code, ErrorCode::EntityAlreadyExists);
+        assert!(mixed[1].is_ok(), "sibling batch must commit cleanly despite batch 0 AlreadyExists");
+        assert_eq!(eng.gate().map_size(), map_before, "non-MapFull batch error must not grow map");
         drop(eng);
         db.close().unwrap();
     }

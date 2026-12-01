@@ -2512,8 +2512,10 @@ mod ring_budget_tests {
         rs.type_scans.insert(tid);
         let _ = idx.register_after_read_with_maint(WatchId(1), 10, 1, schema2.epoch, &rs, &schema2);
 
-        // 1. Snapshot behind `latest_seq` (`tip_seq < 10`) at same epoch -> no-op.
+        // 1. Snapshot behind `latest_seq` (`tip_seq < 10`) or equal (`tip_seq == 10` even with `summaries: None`
+        //    ring-overflow) at same epoch -> no-op (kills `tip_seq > self.latest_seq -> >=` at line 1264!).
         assert!(idx.apply_cross_process_snapshot(&schema2, 9, 1, Some(vec![])).is_empty());
+        assert!(idx.apply_cross_process_snapshot(&schema2, 10, 1, None).is_empty());
 
         // 2. Stale schema snapshot (`tip_epoch < latest_schema_epoch`) even with `tip_seq > latest_seq` -> no-op.
         assert!(idx.apply_cross_process_snapshot(&schema1, 15, 1, Some(vec![])).is_empty());
@@ -2545,5 +2547,41 @@ mod ring_budget_tests {
         let dirty_ep = idx.apply_cross_process_snapshot(&schema3, 13, 1, Some(vec![mk_cp(13, schema2.epoch, false)]));
         assert_eq!(dirty_ep, vec![WatchId(1)]);
         assert_eq!(idx.latest_schema_epoch, schema3.epoch);
+
+        // 5. Direct `InvalidationIndex::catch_up_cross_process` against a live `Engine` detects commits
+        //    beyond `latest_seq` and returns dirtied watch IDs (kills `-> Ok(vec![])` at line 1220!).
+        let (eng, _) = elmdb_engine::Engine::open(
+            elmdb_sim::SimKvStore::new(elmdb_sim::SimKvConfig::default()),
+            elmdb_sim::SimVfs::new(elmdb_storage::BootId([0x66; 16])),
+            elmdb_sim::SimClock::new(1_700_000_000_000),
+            std::path::PathBuf::from("/sim-cp-catchup"),
+            elmdb_storage::DurabilityMode::Unsafe,
+        )
+        .unwrap();
+        let mut e_fields = BTreeMap::new();
+        e_fields.insert(
+            "t".into(),
+            elmdb_engine::RawField { kind: elmdb_engine::RawFieldKind::String, optional: false, nullable: false },
+        );
+        let mut e_types = BTreeMap::new();
+        e_types.insert(
+            "N".into(),
+            elmdb_engine::RawType { fields: e_fields, indexes: BTreeMap::new(), ..Default::default() },
+        );
+        eng.set_schema(&elmdb_engine::RawSchema { types: e_types, relations: BTreeMap::new() }).unwrap();
+        let sc = eng.schema();
+        let e_tid = sc.type_by_name("N").unwrap().id;
+        let mut idx2 = InvalidationIndex::new(0, sc.epoch);
+        let mut rs2 = ReadSet::default();
+        rs2.type_scans.insert(e_tid);
+        let _ = idx2.register_after_read(WatchId(7), 0, sc.epoch, &rs2, &sc);
+        eng.execute_batch(&[elmdb_wire::WireOp::Create {
+            type_name: "N".into(),
+            external_id: Some("n1".into()),
+            fields: vec![("t".into(), elmdb_wire::CanonicalValue::String("hi".into()))],
+        }])
+        .unwrap();
+        let caught = idx2.catch_up_cross_process(&eng).unwrap();
+        assert_eq!(caught, vec![WatchId(7)]);
     }
 }

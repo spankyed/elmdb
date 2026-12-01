@@ -176,26 +176,25 @@ fn strict_raw_str(raw_env: napi::sys::napi_env, raw_val: napi::sys::napi_value) 
 /// objects (`Date`, `TypedArray`, `DataView`, `ArrayBuffer`, `Promise`, `RegExp`, `Map`, `Set`, class
 /// instances, prototype-spoofed objects) without invoking any JS getters or user methods.
 fn is_plain_js_object(raw_env: napi::sys::napi_env, raw_val: napi::sys::napi_value) -> Result<bool, Code> {
-    let mut flag = false;
-    // SAFETY: `raw_env` and `raw_val` are valid on the current JS thread.
-    let checks: [unsafe extern "C" fn(napi::sys::napi_env, napi::sys::napi_value, *mut bool) -> napi::sys::napi_status;
-        5] = [
-        napi::sys::napi_is_date,
-        napi::sys::napi_is_typedarray,
-        napi::sys::napi_is_dataview,
-        napi::sys::napi_is_arraybuffer,
-        napi::sys::napi_is_promise,
-    ];
-    for check in checks {
-        let st = unsafe { check(raw_env, raw_val, &mut flag) };
-        if st != napi::sys::Status::napi_ok {
-            clear_pending_exception(raw_env);
-            return Err(bad_arg("failed to inspect JS object brand"));
-        }
-        if flag {
-            return Ok(false);
-        }
+    macro_rules! reject_brand {
+        ($check:path) => {{
+            let mut flag = false;
+            // SAFETY: `raw_env` and `raw_val` are valid on the current JS thread.
+            let st = unsafe { $check(raw_env, raw_val, &mut flag) };
+            if st != napi::sys::Status::napi_ok {
+                clear_pending_exception(raw_env);
+                return Err(bad_arg("failed to inspect JS object brand"));
+            }
+            if flag {
+                return Ok(false);
+            }
+        }};
     }
+    reject_brand!(napi::sys::napi_is_date);
+    reject_brand!(napi::sys::napi_is_typedarray);
+    reject_brand!(napi::sys::napi_is_dataview);
+    reject_brand!(napi::sys::napi_is_arraybuffer);
+    reject_brand!(napi::sys::napi_is_promise);
 
     let mut proto = std::ptr::null_mut();
     // SAFETY: `raw_val` is a JS object.
