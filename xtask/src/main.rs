@@ -74,6 +74,8 @@ fn main() -> ExitCode {
         Some("check-sync") => check_sync(&workspace_root()),
         Some("check-commits") => check_commits(&workspace_root()),
         Some("check-napi-vecs") => check_napi_vecs(&workspace_root()),
+        Some("check-model-parity") => check_model_parity(&workspace_root()),
+        Some("check-docs") => check_docs(&workspace_root()),
         Some("mutant-exclusions") => mutant_exclusions(&workspace_root()),
         Some("check-mutant-exclusions") => check_mutant_exclusions(&workspace_root()),
         Some("check-fuzz-compile") => check_fuzz_compile(&workspace_root()),
@@ -95,6 +97,9 @@ fn main() -> ExitCode {
                     ("elmdb-storage::locks", &|| check_sync(&root)),
                     ("one place commits", &|| check_commits(&root)),
                     ("bounded N-API array extraction", &|| check_napi_vecs(&root)),
+                    ("model parity across CI and scripts", &|| check_model_parity(&root)),
+                    ("docs path and command integrity", &|| check_docs(&root)),
+                    ("fuzz targets compile (--locked)", &|| check_fuzz_compile(&root)),
                     ("third-party notices", &|| check_notices(&root)),
                     ("bans, sources and advisories", &|| check_deny(env!("CARGO"), &root)),
                     ("mutant exclusions", &|| check_mutant_exclusions(&root)),
@@ -102,7 +107,7 @@ fn main() -> ExitCode {
             )
         }
         _ => Err(
-            "usage: cargo xtask <generate | check-generated | notices | check-notices | check-versions | check-workspace-deps | check-one-lmdb | check-exact | check-diagnostics-off | check-failpoints-off | check-leiden-serial | check-sync | check-commits | check-fuzz-compile | bench-scale | mutant-exclusions | check-mutant-exclusions | compare | sweep | scratch-target | pre-push>"
+            "usage: cargo xtask <generate | check-generated | notices | check-notices | check-versions | check-workspace-deps | check-one-lmdb | check-exact | check-diagnostics-off | check-failpoints-off | check-leiden-serial | check-sync | check-commits | check-napi-vecs | check-model-parity | check-docs | check-fuzz-compile | bench-scale | mutant-exclusions | check-mutant-exclusions | compare | sweep | scratch-target | pre-push>"
                 .to_owned(),
         ),
     };
@@ -129,62 +134,119 @@ const SYNC_CHECKED_CRATES: &[&str] = &[
     "elmdb-wire",
 ];
 
-/// The engine's files (prefixed `<crate>/src/<rel>`) that lock, wait, use raw std/core atomics, or keep
-/// per-thread/process-global state outside `elmdb-storage::locks`, each with why. A listed file that no
-/// longer does is flagged as stale.
-const UNMODELLED: &[(&str, &str)] = &[
+/// Explicit allowlist of production `(file, allowed_primitives, why)` entries permitted to reference
+/// raw `std`/`core` sync or thread-local primitives outside `elmdb-storage::locks`.
+///
+/// Unlike a whole-file exemption, any unlisted primitive added to one of these files (e.g. a new
+/// `std::sync::Mutex` in `elmdb/src/db.rs`) fails `check-sync`, and any allowlisted primitive no
+/// longer referenced in that file is flagged as stale.
+const UNMODELLED: &[(&str, &[&str], &str)] = &[
     (
         "elmdb/src/db.rs",
+        &["std::sync::atomic::AtomicU64"],
         "process-global monotonic NEXT_DB_ID / NEXT_STAGING_NONCE StdAtomicU64 counters (outside concurrency models)",
     ),
     (
         "elmdb/src/diagnostics.rs",
+        &["std::sync::Mutex", "std::sync::atomic::AtomicU64", "std::sync::atomic::Ordering", "thread_local!"],
         "optional tracing span collector installed by host program, outside engine concurrency",
     ),
-    ("elmdb/src/dump.rs", "process-global monotonic NEXT_DUMP_NONCE AtomicU64 counter for unique staging filenames"),
+    (
+        "elmdb/src/dump.rs",
+        &["std::sync::atomic::AtomicU64", "std::sync::atomic::Ordering"],
+        "process-global monotonic NEXT_DUMP_NONCE AtomicU64 counter for unique staging filenames",
+    ),
     (
         "elmdb-lmdb/src/env.rs",
-        "LMDB FFI wrapper: process-wide OPEN_ENVS Mutex, BootId OnceLock, and map_size/map_broken/active_rw_txns atomics",
+        &[
+            "std::sync::LazyLock",
+            "std::sync::Mutex",
+            "std::sync::OnceLock",
+            "std::sync::atomic::AtomicBool",
+            "std::sync::atomic::AtomicPtr",
+            "std::sync::atomic::AtomicU32",
+            "std::sync::atomic::AtomicU64",
+            "std::sync::atomic::AtomicUsize",
+            "std::sync::atomic::Ordering",
+        ],
+        "LMDB FFI wrapper: process-wide OPEN_ENVS Mutex, BootId OnceLock, wsem Mutex, and map_size/map_broken/active_rw_txns atomics",
     ),
-    (
-        "elmdb-lmdb/src/txn.rs",
-        "LMDB FFI write-txn active_rw_txns atomic ordering and unit-test synchronization channels",
-    ),
+    ("elmdb-lmdb/src/txn.rs", &["std::sync::atomic::Ordering"], "LMDB FFI write-txn active_rw_txns atomic ordering"),
     (
         "elmdb-query/src/exec.rs",
+        &["std::sync::OnceLock", "std::sync::atomic::AtomicBool", "std::sync::atomic::Ordering"],
         "process-global LevenshteinAutomatonBuilder OnceLock cache and caller-owned query cancellation AtomicBool",
     ),
     (
         "elmdb-query/src/graph.rs",
+        &["std::sync::atomic::AtomicBool", "std::sync::atomic::Ordering"],
         "caller-owned query cancellation AtomicBool checked inside iterative graph algorithms",
     ),
     (
         "elmdb-storage/src/failpoints.rs",
+        &[
+            "std::sync::Mutex",
+            "std::sync::OnceLock",
+            "std::sync::atomic::AtomicU64",
+            "std::sync::atomic::Ordering",
+            "thread_local!",
+        ],
         "test-only failpoint harness registry (compiled out in default builds; must stay std so OnceLock stays valid across Loom/Shuttle runs)",
     ),
-    ("elmdb-storage/src/vfs.rs", "OsVfs::boot_id process-global OnceLock<BootId> cache (outside simulated VFS models)"),
+    (
+        "elmdb-storage/src/vfs.rs",
+        &["std::sync::OnceLock"],
+        "OsVfs::boot_id process-global OnceLock<BootId> cache (outside simulated VFS models)",
+    ),
 ];
 
-/// Fails on a v2 engine file that locks outside `elmdb-storage::locks` and isn't in `UNMODELLED`, or on a listed file
-/// that no longer locks outside `elmdb-storage::locks`.
+/// Fails on any production engine file referencing an unmodelled sync primitive not explicitly listed
+/// for that file in `UNMODELLED`, or on any listed file/primitive that is now stale.
 fn check_sync(root: &Path) -> Result<(), String> {
-    let mut found = std::collections::BTreeSet::new();
+    let mut found: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
     for crate_name in SYNC_CHECKED_CRATES {
         let source = root.join("crates").join(crate_name).join("src");
         if !source.is_dir() {
             continue;
         }
-        for rel in unmodelled_files(&source)? {
+        for (rel, prims) in unmodelled_primitives_by_file(&source)? {
             let full = format!("{crate_name}/src/{rel}");
             if full == "elmdb-storage/src/locks.rs" {
                 continue;
             }
-            found.insert(full);
+            found.insert(full, prims);
         }
     }
-    let listed: std::collections::BTreeSet<String> = UNMODELLED.iter().map(|(file, _)| (*file).to_owned()).collect();
-    let unlisted: Vec<_> = found.difference(&listed).collect();
-    let stale: Vec<_> = listed.difference(&found).collect();
+    let mut listed: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for (file, prims, _) in UNMODELLED {
+        listed.insert((*file).to_owned(), prims.iter().map(|s| (*s).to_owned()).collect());
+    }
+    let mut unlisted: Vec<String> = Vec::new();
+    let mut stale: Vec<String> = Vec::new();
+    for (file, prims) in &found {
+        match listed.get(file) {
+            None => unlisted.push(format!("{file} ({:?})", prims.iter().collect::<Vec<_>>())),
+            Some(allowed) => {
+                let extra: Vec<_> = prims.difference(allowed).collect();
+                if !extra.is_empty() {
+                    unlisted.push(format!("{file} adds unallowlisted {extra:?}"));
+                }
+            }
+        }
+    }
+    for (file, allowed) in &listed {
+        match found.get(file) {
+            None => stale.push(file.clone()),
+            Some(prims) => {
+                let unused: Vec<_> = allowed.difference(prims).collect();
+                if !unused.is_empty() {
+                    stale.push(format!("{file} no longer uses {unused:?}"));
+                }
+            }
+        }
+    }
     if unlisted.is_empty() && stale.is_empty() {
         return Ok(());
     }
@@ -192,12 +254,12 @@ fn check_sync(root: &Path) -> Result<(), String> {
     if !unlisted.is_empty() {
         message += &format!(
             "these lock, wait or keep per-thread state outside elmdb-storage::locks: \
-             {unlisted:?}; use elmdb-storage::locks primitives, or list the file in xtask's UNMODELLED with why\n"
+             {unlisted:?}; use elmdb-storage::locks primitives, or list the exact primitive in xtask's UNMODELLED with why\n"
         );
     }
     if !stale.is_empty() {
         message += &format!(
-            "UNMODELLED lists files that no longer lock outside elmdb-storage::locks: {stale:?}; remove them\n"
+            "UNMODELLED lists files/primitives that no longer lock outside elmdb-storage::locks: {stale:?}; remove them\n"
         );
     }
     Err(message.trim_end().to_owned())
@@ -723,16 +785,24 @@ fn exclude_res(text: &str) -> Result<Vec<String>, String> {
     Ok(patterns)
 }
 
-/// The engine files, relative to `source`, holding a lock, a condition variable or a thread-local of `std`'s or
-/// parking_lot's: their tests, `sync/` itself and the models excepted
-fn unmodelled_files(source: &Path) -> Result<std::collections::BTreeSet<String>, String> {
-    let mut found = std::collections::BTreeSet::new();
+/// Maps each engine file (relative to `source`) with unmodelled sync/thread-local primitives to the
+/// exact set of primitives found in its non-test code.
+fn unmodelled_primitives_by_file(
+    source: &Path,
+) -> Result<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>, String> {
+    let mut found = std::collections::BTreeMap::new();
     for (relative, text) in engine_sync_files(source)? {
-        if locks_outside_sync(&text) {
-            found.insert(relative);
+        let prims = unmodelled_sync_primitives(&text);
+        if !prims.is_empty() {
+            found.insert(relative, prims);
         }
     }
     Ok(found)
+}
+
+#[cfg(test)]
+fn unmodelled_files(source: &Path) -> Result<std::collections::BTreeSet<String>, String> {
+    Ok(unmodelled_primitives_by_file(source)?.into_keys().collect())
 }
 
 /// Engine source files scanned by `check-sync`: `tests/` directories, `*tests.rs` and `*model.rs` excepted
@@ -1002,12 +1072,94 @@ fn check_commits(root: &Path) -> Result<(), String> {
     Err(msg.trim_end().to_owned())
 }
 
-/// Returns only the non-test portion of `source` (up to the first `#[cfg(test)]` module).
-fn non_test_prefix(source: &str) -> &str {
-    match source.find("#[cfg(test)]") {
-        Some(idx) => &source[..idx],
-        None => source,
+/// Strips ONLY `#[cfg(test)]`-annotated items/blocks from already comment- and string-stripped Rust
+/// source, replacing their bytes with spaces while preserving every newline so byte offsets map
+/// 1-to-1 to original line numbers.
+///
+/// Running `strip_comments_and_strings` FIRST guarantees `// #[cfg(test)]` in comments or
+/// `"#[cfg(test)]"` in string literals can never mask production code, and skipping balanced
+/// item blocks guarantees a mid-file `#[cfg(test)] fn helper()` never hides production code below it.
+fn strip_cfg_test_items(code: &str) -> String {
+    let cfg_re =
+        regex::Regex::new(r"#\s*\[\s*cfg\s*\(\s*(?:test|all\s*\([^)]*\btest\b[^)]*\))\s*\)\s*\]").expect("valid regex");
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut mask = vec![false; len];
+
+    let mut pos = 0usize;
+    while pos < len {
+        let Some(m) = cfg_re.find(&code[pos..]) else {
+            break;
+        };
+        let start = pos + m.start();
+        let mut i = pos + m.end();
+        // Skip whitespace and any chained `#[...]` attributes attached to the same item.
+        loop {
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i + 1 < len && bytes[i] == b'#' && bytes[i + 1] == b'[' {
+                i += 2;
+                let mut bdepth = 1usize;
+                while i < len && bdepth > 0 {
+                    match bytes[i] {
+                        b'[' => bdepth += 1,
+                        b']' => bdepth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        // Advance to either item-terminating `;` or item-opening `{ ... }` (ignoring `;` inside parens/brackets).
+        let mut pdepth = 0usize;
+        while i < len {
+            match bytes[i] {
+                b'(' | b'[' => {
+                    pdepth += 1;
+                    i += 1;
+                }
+                b')' | b']' => {
+                    pdepth = pdepth.saturating_sub(1);
+                    i += 1;
+                }
+                b';' if pdepth == 0 => {
+                    i += 1;
+                    break;
+                }
+                b'{' if pdepth == 0 => {
+                    i += 1;
+                    let mut depth = 1usize;
+                    while i < len && depth > 0 {
+                        match bytes[i] {
+                            b'{' => depth += 1,
+                            b'}' => depth -= 1,
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    break;
+                }
+                _ => i += 1,
+            }
+        }
+        for slot in &mut mask[start..i.min(len)] {
+            *slot = true;
+        }
+        pos = i;
     }
+
+    let mut out = String::with_capacity(len);
+    for (idx, ch) in code.char_indices() {
+        if mask[idx] && ch != '\n' {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Lines across `crates/` (tests aside) that invoke `.commit_raw(` or `::commit_raw` outside `COMMITS`.
@@ -1028,8 +1180,9 @@ fn commits_outside(crates_dir: &Path) -> Result<Vec<String>, String> {
                 continue;
             }
             let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let scanned = if relative == "elmdb-lmdb/src/txn.rs" { non_test_prefix(&text) } else { text.as_str() };
-            for line in commit_lines(scanned) {
+            let stripped = strip_comments_and_strings(&text);
+            let scanned = if relative == "elmdb-lmdb/src/txn.rs" { strip_cfg_test_items(&stripped) } else { stripped };
+            for line in commit_lines(&scanned) {
                 found.push(format!("{relative}:{line}"));
             }
         }
@@ -1059,7 +1212,7 @@ fn mdb_txn_commit_outside(crates_dir: &Path) -> Result<Vec<String>, String> {
                 continue;
             }
             let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let code = strip_comments_and_strings(non_test_prefix(&text));
+            let code = strip_cfg_test_items(&strip_comments_and_strings(&text));
             if relative == "elmdb-lmdb/src/env.rs" {
                 // `env.rs` may only commit `MDB_RDONLY` DBI-publication transactions; fail if any
                 // `mdb_txn_begin` call in `env.rs` omits `MDB_RDONLY`.
@@ -1248,11 +1401,15 @@ fn commit_lines(source: &str) -> Vec<usize> {
 
 /// Whether `source` reaches a lock, condition variable, one-shot/channel, raw std/core atomic, or
 /// thread-local directly, across both single-line and multiline `use` statements, aliases, and direct paths.
-fn locks_outside_sync(source: &str) -> bool {
-    let code = strip_comments_and_strings(source);
+/// Returns the exact set of unmodelled `std`/`core`/`parking_lot`/TLS synchronization primitives
+/// referenced in the production (non-`#[cfg(test)]`) code of `source`.
+fn unmodelled_sync_primitives(source: &str) -> std::collections::BTreeSet<String> {
+    let code = strip_cfg_test_items(&strip_comments_and_strings(source));
     let uses = expand_use_trees(&code);
-    let std_sync_use = uses.iter().any(|p| {
-        matches!(
+    let mut found = std::collections::BTreeSet::new();
+
+    for p in &uses {
+        if matches!(
             p.as_str(),
             "std::sync::Mutex"
                 | "std::sync::Condvar"
@@ -1268,35 +1425,68 @@ fn locks_outside_sync(source: &str) -> bool {
         ) || p.starts_with("std::sync::mpsc::")
             || p.starts_with("std::sync::atomic::")
             || p.starts_with("core::sync::atomic::")
-    });
-    let std_sync_mod_use = uses.iter().any(|p| p == "std::sync" || p == "core::sync")
-        && regex::Regex::new(r"\bsync\s*::\s*(?:Mutex|Condvar|RwLock|Barrier|Once|OnceLock|LazyLock|mpsc|atomic)\b")
-            .expect("valid regex")
-            .is_match(&code);
+            || p == "parking_lot"
+            || p.starts_with("parking_lot::")
+        {
+            found.insert(p.clone());
+        } else if p == "std::thread_local" {
+            found.insert("thread_local!".to_owned());
+        }
+    }
+
+    if uses.iter().any(|p| p == "std::sync" || p == "core::sync") {
+        let mod_re = regex::Regex::new(
+            r"\bsync\s*::\s*(Mutex|Condvar|RwLock|Barrier|Once|OnceLock|LazyLock|mpsc|atomic(?:\s*::\s*[A-Za-z0-9_]+)?)\b",
+        )
+        .expect("valid regex");
+        for cap in mod_re.captures_iter(&code) {
+            let item: String = cap[1].chars().filter(|c| !c.is_whitespace()).collect();
+            found.insert(format!("std::sync::{item}"));
+        }
+    }
+
     let alias_re = regex::Regex::new(r"\buse\s+(?:::\s*)?(?:std|core)\s*::\s*sync\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b")
         .expect("valid regex");
-    let alias_sync_use = alias_re.captures_iter(&code).any(|cap| {
+    for cap in alias_re.captures_iter(&code) {
         let alias = regex::escape(&cap[1]);
-        let pat = format!(r"\b{alias}\s*::\s*(?:Mutex|Condvar|RwLock|Barrier|Once|OnceLock|LazyLock|mpsc|atomic)\b");
-        regex::Regex::new(&pat).expect("valid regex").is_match(&code)
-    });
-    let parking_lot_use = uses.iter().any(|p| p == "parking_lot" || p.starts_with("parking_lot::"));
-    let thread_local_use = uses.iter().any(|p| p == "std::thread_local");
-    if std_sync_use || std_sync_mod_use || alias_sync_use || parking_lot_use || thread_local_use {
-        return true;
+        let pat = format!(
+            r"\b{alias}\s*::\s*(Mutex|Condvar|RwLock|Barrier|Once|OnceLock|LazyLock|mpsc|atomic(?:\s*::\s*[A-Za-z0-9_]+)?)\b"
+        );
+        for m in regex::Regex::new(&pat).expect("valid regex").captures_iter(&code) {
+            let item: String = m[1].chars().filter(|c| !c.is_whitespace()).collect();
+            found.insert(format!("std::sync::{item}"));
+        }
     }
-    let std_lock_direct = regex::Regex::new(
-        r"\b(?:std|core)\s*::\s*sync\s*::\s*(?:Mutex|Condvar|RwLock|Barrier|Once|OnceLock|LazyLock|mpsc|atomic)\b",
+
+    let direct_re = regex::Regex::new(
+        r"\b(std|core)\s*::\s*sync\s*::\s*(Mutex|Condvar|RwLock|Barrier|Once|OnceLock|LazyLock|mpsc|atomic\s*::\s*[A-Za-z0-9_]+)\b",
     )
-    .expect("valid regex")
-    .is_match(&code);
-    let parking_lot_direct = regex::Regex::new(r"\bparking_lot\s*::").expect("valid regex").is_match(&code);
+    .expect("valid regex");
+    for cap in direct_re.captures_iter(&code) {
+        let root = &cap[1];
+        let item: String = cap[2].chars().filter(|c| !c.is_whitespace()).collect();
+        found.insert(format!("{root}::sync::{item}"));
+    }
+
+    let parking_lot_re = regex::Regex::new(r"\bparking_lot\s*::\s*([A-Za-z0-9_]+)\b").expect("valid regex");
+    for cap in parking_lot_re.captures_iter(&code) {
+        found.insert(format!("parking_lot::{}", &cap[1]));
+    }
+
     let thread_local_re = regex::Regex::new(r"\bthread_local\s*!").expect("valid regex");
     let sync_prefix_re =
         regex::Regex::new(r"(?:\belmdb_storage\s*::\s*locks\s*::\s*sync|\bcrate\s*::\s*locks\s*::\s*sync)\s*::\s*$")
             .expect("valid regex");
-    let thread_local_direct = thread_local_re.find_iter(&code).any(|m| !sync_prefix_re.is_match(&code[..m.start()]));
-    std_lock_direct || parking_lot_direct || thread_local_direct
+    if thread_local_re.find_iter(&code).any(|m| !sync_prefix_re.is_match(&code[..m.start()])) {
+        found.insert("thread_local!".to_owned());
+    }
+
+    found
+}
+
+#[cfg(test)]
+fn locks_outside_sync(source: &str) -> bool {
+    !unmodelled_sync_primitives(source).is_empty()
 }
 
 /// `cargo xtask scratch-target`: the scratch target, made, its path printed for a copy to build into with
@@ -2070,23 +2260,234 @@ fn check_leiden_serial(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Verifies every fuzz harness in `fuzz/` compiles cleanly so fuzz targets never bit-rot.
+/// Verifies every fuzz harness in `fuzz/` compiles cleanly with `--locked` so fuzz targets never bit-rot.
 fn check_fuzz_compile(root: &Path) -> Result<(), String> {
     let manifest = root.join("fuzz/Cargo.toml");
     if !manifest.exists() {
         return Err(format!("missing fuzz manifest: {}", manifest.display()));
     }
     let status = Command::new(env!("CARGO"))
-        .args(["check", "--manifest-path"])
+        .args(["check", "--locked", "--manifest-path"])
         .arg(&manifest)
         .arg("--bins")
         .current_dir(root)
         .status()
         .map_err(|e| format!("failed to run cargo check on fuzz/: {e}"))?;
     if !status.success() {
-        return Err(format!("cargo check on fuzz/ failed with {status}"));
+        return Err(format!("cargo check --locked on fuzz/ failed with {status}"));
     }
     Ok(())
+}
+
+/// Verifies that the exact same Shuttle concurrency model set appears in `.github/workflows/ci.yml`,
+/// `.github/workflows/models.yml`, `.github/workflows/model-mutants.yml`, and `scripts/mutants-models.py`.
+fn check_model_parity(root: &Path) -> Result<(), String> {
+    let ci = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).map_err(|e| format!("ci.yml: {e}"))?;
+    let models =
+        std::fs::read_to_string(root.join(".github/workflows/models.yml")).map_err(|e| format!("models.yml: {e}"))?;
+    let model_mutants = std::fs::read_to_string(root.join(".github/workflows/model-mutants.yml"))
+        .map_err(|e| format!("model-mutants.yml: {e}"))?;
+    let script = std::fs::read_to_string(root.join("scripts/mutants-models.py"))
+        .map_err(|e| format!("scripts/mutants-models.py: {e}"))?;
+    verify_model_parity(&ci, &models, &model_mutants, &script)
+}
+
+fn verify_model_parity(ci: &str, models: &str, model_mutants: &str, script: &str) -> Result<(), String> {
+    use std::collections::BTreeSet;
+
+    // 1. Parse `(package, filter)` from ci.yml `shuttle:` job.
+    let shuttle_start = ci.find("\n  shuttle:\n").ok_or("ci.yml missing shuttle job")?;
+    let shuttle_rest = &ci[shuttle_start + 1..];
+    let next_job_re = regex::Regex::new(r"\n  [a-zA-Z0-9_-]+:").expect("valid regex");
+    let shuttle_end = next_job_re.find(&shuttle_rest[1..]).map_or(shuttle_rest.len(), |m| m.start() + 1);
+    let shuttle_sec = &shuttle_rest[..shuttle_end];
+    let cmd_re = regex::Regex::new(r"cargo test -p (\S+) --release --lib (\S+)").expect("valid regex");
+    let ci_pairs: BTreeSet<(String, String)> =
+        cmd_re.captures_iter(shuttle_sec).map(|c| (c[1].to_owned(), c[2].to_owned())).collect();
+
+    // 2. Parse `(package, filter)` and normalized names from models.yml `shuttle:` matrix.
+    let matrix_re =
+        regex::Regex::new(r"\{\s*name:\s*([a-z0-9_-]+),\s*package:\s*([a-z0-9_-]+),\s*filter:\s*([a-z0-9_:]+)\s*\}")
+            .expect("valid regex");
+    let mut models_pairs = BTreeSet::new();
+    let mut models_names = BTreeSet::new();
+    for cap in matrix_re.captures_iter(models) {
+        models_names.insert(cap[1].replace('-', "_"));
+        models_pairs.insert((cap[2].to_owned(), cap[3].to_owned()));
+    }
+
+    // 3. Parse `(package, filter)` and keys from `scripts/mutants-models.py` `MODELS = { ... }`.
+    let py_start = script.find("MODELS = {").ok_or("mutants-models.py missing MODELS dict")?;
+    let py_end = script[py_start..].find("\n}\n").ok_or("mutants-models.py missing closing } for MODELS")?;
+    let py_block = &script[py_start..py_start + py_end];
+    let py_re = regex::Regex::new(r#""([a-z0-9_]+)"\s*:\s*\(\s*"[^"]+"\s*,\s*"([a-z0-9_-]+)"\s*,\s*"([a-z0-9_:]+)""#)
+        .expect("valid regex");
+    let mut py_pairs = BTreeSet::new();
+    let mut py_names = BTreeSet::new();
+    for cap in py_re.captures_iter(py_block) {
+        py_names.insert(cap[1].to_owned());
+        py_pairs.insert((cap[2].to_owned(), cap[3].to_owned()));
+    }
+
+    // 4. Parse `options: [...]` and `model: [...]` from `.github/workflows/model-mutants.yml`.
+    let opt_re = regex::Regex::new(r"options:\s*\[([^\]]+)\]").expect("valid regex");
+    let mm_opts: BTreeSet<String> =
+        opt_re.captures(model_mutants).ok_or("model-mutants.yml missing workflow_dispatch options")?[1]
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && s != "all")
+            .collect();
+    let mat_re = regex::Regex::new(r"model:\s*\[([^\]]+)\]").expect("valid regex");
+    let mm_matrix: BTreeSet<String> = mat_re.captures(model_mutants).ok_or("model-mutants.yml missing matrix.model")?
+        [1]
+    .split(',')
+    .map(|s| s.trim().to_owned())
+    .filter(|s| !s.is_empty())
+    .collect();
+
+    if ci_pairs.is_empty() {
+        return Err("ci.yml shuttle job parsed 0 models".to_owned());
+    }
+    let mut errs = Vec::new();
+    if ci_pairs != models_pairs {
+        errs.push(format!("ci.yml ({ci_pairs:?}) != models.yml ({models_pairs:?})"));
+    }
+    if ci_pairs != py_pairs {
+        errs.push(format!("ci.yml ({ci_pairs:?}) != scripts/mutants-models.py ({py_pairs:?})"));
+    }
+    if py_names != models_names {
+        errs.push(format!("mutants-models.py names ({py_names:?}) != models.yml names ({models_names:?})"));
+    }
+    if py_names != mm_opts {
+        errs.push(format!("mutants-models.py ({py_names:?}) != model-mutants.yml options ({mm_opts:?})"));
+    }
+    if py_names != mm_matrix {
+        errs.push(format!("mutants-models.py ({py_names:?}) != model-mutants.yml matrix ({mm_matrix:?})"));
+    }
+    if errs.is_empty() { Ok(()) } else { Err(format!("concurrency model list mismatch:\n  {}", errs.join("\n  "))) }
+}
+
+/// Known `cargo xtask <subcommand>` names accepted by `xtask/src/main.rs` (checked against docs).
+const XTASK_SUBCOMMANDS: &[&str] = &[
+    "generate",
+    "check-generated",
+    "notices",
+    "check-notices",
+    "check-versions",
+    "check-workspace-deps",
+    "check-one-lmdb",
+    "check-exact",
+    "check-diagnostics-off",
+    "check-failpoints-off",
+    "check-leiden-serial",
+    "check-sync",
+    "check-commits",
+    "check-napi-vecs",
+    "check-model-parity",
+    "check-docs",
+    "check-fuzz-compile",
+    "bench-scale",
+    "mutant-exclusions",
+    "check-mutant-exclusions",
+    "compare",
+    "sweep",
+    "scratch-target",
+    "pre-push",
+];
+
+/// Verifies every repo-relative file path and `cargo xtask <cmd>` cited in active v2 documentation
+/// (`CLAUDE.md` and `docs/**/*.md` excluding legacy v1 archives/roadmaps/evidence/design logs)
+/// actually exists in the repository.
+fn check_docs(root: &Path) -> Result<(), String> {
+    const LEGACY_V1_DOCS: &[&str] = &[
+        "docs/architecture/design.md",
+        "docs/architecture/engine.md",
+        "docs/architecture/format.md",
+        "docs/architecture/schema.md",
+        "docs/architecture/search.md",
+    ];
+    let mut files = Vec::new();
+    let claude = root.join("CLAUDE.md");
+    if claude.is_file() {
+        files.push(claude);
+    }
+    let docs_dir = root.join("docs");
+    if docs_dir.is_dir() {
+        let mut pending = vec![docs_dir];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+                let p = entry.map_err(|e| e.to_string())?.path();
+                let rel = p.strip_prefix(root).expect("under root").to_string_lossy().replace('\\', "/");
+                if p.is_dir() {
+                    if matches!(rel.as_str(), "docs/archive" | "docs/roadmap" | "docs/reviews") {
+                        continue;
+                    }
+                    pending.push(p);
+                } else if p.extension().is_some_and(|e| e == "md") {
+                    if LEGACY_V1_DOCS.contains(&rel.as_str()) {
+                        continue;
+                    }
+                    if rel.starts_with("docs/evidence/")
+                        && rel != "docs/evidence/scale-baseline-v2.md"
+                        && rel != "docs/evidence/v1-vs-v2-performance.md"
+                    {
+                        continue;
+                    }
+                    files.push(p);
+                }
+            }
+        }
+    }
+    files.sort();
+    let mut problems = Vec::new();
+    for path in files {
+        let rel = path.strip_prefix(root).expect("under root").to_string_lossy().replace('\\', "/");
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{rel}: {e}"))?;
+        for prob in find_broken_doc_refs(root, &rel, &text) {
+            problems.push(prob);
+        }
+    }
+    if problems.is_empty() { Ok(()) } else { Err(format!("stale doc references found:\n  {}", problems.join("\n  "))) }
+}
+
+fn find_broken_doc_refs(root: &Path, doc_rel: &str, text: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let code_span_re = regex::Regex::new(r"`([^`\n]+)`").expect("valid regex");
+    let xtask_cmd_re = regex::Regex::new(r"\bcargo\s+xtask\s+([a-z][a-z0-9-]*)").expect("valid regex");
+    let path_re = regex::Regex::new(r"^(crates|packages|scripts|docs|xtask|fuzz|\.github|\.cargo)/[A-Za-z0-9_./\-]+$")
+        .expect("valid regex");
+
+    let mut in_fence = false;
+    for (idx, line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        // Check `cargo xtask <cmd>` both inside and outside fenced code blocks.
+        for cap in xtask_cmd_re.captures_iter(line) {
+            let cmd = &cap[1];
+            if !XTASK_SUBCOMMANDS.contains(&cmd) {
+                problems.push(format!("{doc_rel}:{line_no}: unknown `cargo xtask {cmd}`"));
+            }
+        }
+        if in_fence {
+            continue;
+        }
+        for cap in code_span_re.captures_iter(line) {
+            let span = cap[1].trim();
+            // Strip optional `:line` / `:line-line` suffix (e.g. `crates/elmdb/src/db.rs:42`).
+            let candidate = span.split(':').next().unwrap_or(span).trim_end_matches('/');
+            if candidate.contains('*') || candidate.contains('{') || candidate.contains('<') {
+                continue;
+            }
+            if path_re.is_match(candidate) && !root.join(candidate).exists() {
+                problems.push(format!("{doc_rel}:{line_no}: referenced path `{candidate}` does not exist"));
+            }
+        }
+    }
+    problems
 }
 
 /// Runs the Phase 1 real-scale & churn benchmark suite (`crates/elmdb/examples/bench_scale.rs`).
@@ -2584,7 +2985,58 @@ jobs:
 
     #[test]
     fn every_unmodelled_file_says_why() {
-        assert!(UNMODELLED.iter().all(|(file, why)| file.ends_with(".rs") && !why.is_empty()));
+        assert!(
+            UNMODELLED.iter().all(|(file, prims, why)| file.ends_with(".rs") && !prims.is_empty() && !why.is_empty())
+        );
+    }
+
+    #[test]
+    fn strip_cfg_test_items_respects_comments_strings_and_mid_file_test_helpers() {
+        let src = r##"
+// #[cfg(test)] should not hide production code below
+const S: &str = "#[cfg(test)]";
+#[cfg(test)]
+fn helper_only() {
+    txn.commit_raw();
+}
+fn prod_after_helper() {
+    txn.commit_raw();
+}
+"##;
+        let stripped = super::strip_cfg_test_items(&super::strip_comments_and_strings(src));
+        assert_eq!(super::commit_lines(&stripped), vec![9]);
+    }
+
+    #[test]
+    fn unmodelled_sync_primitives_detects_added_mutex_in_atomic_only_file() {
+        let src = "use std::sync::atomic::AtomicU64;\nuse std::sync::Mutex;\n";
+        let prims = super::unmodelled_sync_primitives(src);
+        assert!(prims.contains("std::sync::atomic::AtomicU64"));
+        assert!(prims.contains("std::sync::Mutex"));
+        // Test-only sync uses inside `#[cfg(test)]` are ignored.
+        let test_only = "fn ok() {}\n#[cfg(test)]\nmod tests { use std::sync::mpsc; }\n";
+        assert!(super::unmodelled_sync_primitives(test_only).is_empty());
+    }
+
+    #[test]
+    fn verify_model_parity_catches_missing_model_in_any_file() {
+        let root = super::workspace_root();
+        assert!(super::check_model_parity(&root).is_ok());
+        let bad_script = "MODELS = {\n    \"locks\": (\"a\", \"elmdb-storage\", \"locks::model\", None),\n}\n";
+        let ci = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+        let models = std::fs::read_to_string(root.join(".github/workflows/models.yml")).unwrap();
+        let mm = std::fs::read_to_string(root.join(".github/workflows/model-mutants.yml")).unwrap();
+        assert!(super::verify_model_parity(&ci, &models, &mm, bad_script).is_err());
+    }
+
+    #[test]
+    fn find_broken_doc_refs_catches_missing_paths_and_unknown_xtask_commands() {
+        let root = super::workspace_root();
+        let doc = "See `crates/elmdb/src/db.rs` and `crates/elmdb/src/does_not_exist.rs` and `cargo xtask nope-cmd`.\n";
+        let probs = super::find_broken_doc_refs(&root, "test.md", doc);
+        assert_eq!(probs.len(), 2, "{probs:?}");
+        assert!(probs.iter().any(|p| p.contains("does_not_exist.rs")));
+        assert!(probs.iter().any(|p| p.contains("nope-cmd")));
     }
 
     #[test]

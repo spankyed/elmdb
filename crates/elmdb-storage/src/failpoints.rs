@@ -11,8 +11,10 @@
 
 /// Named failpoint sites shared between production injection seams and tests.
 pub mod points {
-    /// Before `mdb_txn_commit` in `LmdbRwTxn::commit_raw`.
+    /// Before `mdb_txn_commit` in `LmdbRwTxn::commit_raw` (injects `StorageError::Io`).
     pub const LMDB_TXN_COMMIT: &str = "lmdb::txn_commit";
+    /// Before `mdb_txn_commit` in `LmdbRwTxn::commit_raw` (injects `StorageError::MapFull`).
+    pub const LMDB_TXN_COMMIT_MAP_FULL: &str = "lmdb::txn_commit_map_full";
     /// Before `mdb_env_sync` in `LmdbStore::sync` / `sync_under_write`.
     pub const LMDB_ENV_SYNC: &str = "lmdb::env_sync";
     /// Before `mdb_env_set_mapsize` in `LmdbStore::grow_map_locked`.

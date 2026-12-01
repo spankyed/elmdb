@@ -256,6 +256,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
+ "sha2",
  "unicode-normalization",
  "whatlang",
 ]
@@ -322,6 +323,7 @@ dependencies = [
  "elmdb-wire",
  "icu_collator",
  "icu_locale_core",
+ "libm",
  "roaring",
  "rust-stemmers",
  "rustc-hash",

@@ -488,6 +488,10 @@ impl KvWrite for LmdbRwTxn<'_> {
             return Err(StorageError::SavepointMismatch { expected: 0, actual: depth });
         }
         elmdb_storage::failure_point!(
+            LMDB_TXN_COMMIT_MAP_FULL at self.inner.data_mdb.parent().unwrap_or(self.inner.data_mdb.as_path()),
+            StorageError::MapFull { map_size: self.inner.current_map_size() }
+        );
+        elmdb_storage::failure_point!(
             LMDB_TXN_COMMIT at self.inner.data_mdb.parent().unwrap_or(self.inner.data_mdb.as_path()),
             StorageError::Io(std::io::Error::other("injected mdb_txn_commit failure"))
         );

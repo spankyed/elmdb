@@ -1,12 +1,12 @@
-# Concurrency models with deeper bounds than a pull request's run (dispatched on demand via
-# `workflow_dispatch`; cron schedule commented out until enabled on `main`): Loom one preemption
-# further (`LOOM_MAX_PREEMPTIONS=4`), Shuttle a hundred times the schedules (`10_000_000`) across
-# all four v2 models, sharded across 4 parallel Shuttle runners (`docs/architecture/testing.md`).
+# Concurrency models with deeper bounds than a pull request's run (daily schedule + `workflow_dispatch`):
+# Loom one preemption further (`LOOM_MAX_PREEMPTIONS=4`), Shuttle a hundred times the schedules
+# (`10_000_000`) across all five v2 models, sharded across 5 parallel Shuttle runners
+# (`docs/architecture/testing.md`).
 name: models
 
 on:
-  # schedule:
-  #   - cron: "17 7 * * *"
+  schedule:
+    - cron: "17 7 * * *"
   workflow_dispatch:
 
 permissions:

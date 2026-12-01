@@ -30,17 +30,18 @@ Vocabulary).
 - **`elmdb` is a peer, at exactly the version EARS was built with** (`0.1.0`, the workspace's, which `cargo xtask
   check-versions` holds both manifests to), since one
   process holds one binding (`design.md`, principle 5) and a peer is installed once, beside its dependents. In this
-  repository the workspace links it to `crates/elmdb-node`. `msgpackr`, which encodes what crosses to the database,
-  is EARS' one dependency; the manifest names no tooling, which is the root `package.json`'s.
+  repository the workspace links it to `crates/elmdb-node`. `@elmdb/ears` v2 ships with **zero runtime npm
+  dependencies** (binary EWB2/EWR2 frames and canonical `Date`/`Uint8Array` codecs live in `elmdb/client`); the
+  manifest names no tooling, which is the root `package.json`'s.
 - **Relative imports name the `.ts` source**, and `tsc` (`rewriteRelativeImportExtensions`) writes `.js` in the
   emitted JavaScript. `sideEffects: false`, and no module does anything on import.
-- **The build** (`scripts/build.mjs`, `npm run build:ears` at the root) emits `dist/` from `tsconfig.package.json`
+- **The build** (`packages/ears/scripts/build.mjs`, `npm run build:ears` at the root) emits `dist/` from `tsconfig.package.json`
   into a staging directory, rewrites the declarations' relative `.ts` imports to `.js` (which `tsc` rewrites in
   JavaScript only), refuses a bare import a shipped module makes of a package the manifest doesn't declare, checks
   every export target was built, and only then renames the staged tree over `dist`, so a reader never finds a
   half-built one. It runs on the TypeScript the root installs and supports TypeScript 5.7 and later as a consumer's
   compiler.
-- **Whether `dist` is current** is `scripts/dist-current.mjs`'s answer. The build writes a stamp when it succeeds
+- **Whether `dist` is current** is `packages/ears/scripts/dist-current.mjs`'s answer. The build writes a stamp when it succeeds
   (the tree id of `packages/ears` at `HEAD`, whether `git status -- packages/ears` was clean, and the TypeScript
   version) and clears it before it touches `dist`; `node packages/ears/scripts/dist-current.mjs` exits 0 when the
   stamp matches the checkout now and 1, saying why, when it doesn't. A build of a tree with uncommitted changes is

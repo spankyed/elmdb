@@ -53,6 +53,12 @@ MODELS = {
         "lifecycle::model",
         None,
     ),
+    "group_commit": (
+        "crates/elmdb/src/group_commit.rs",
+        "elmdb",
+        "group_commit::model",
+        None,
+    ),
     "invalidation": (
         "crates/elmdb-invalidation/src/lib.rs",
         "elmdb-invalidation",

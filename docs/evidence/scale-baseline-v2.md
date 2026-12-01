@@ -1,140 +1,92 @@
-# elmdb v2 — Scale & Churn Performance Baseline (Phase 1)
+# elmdb v2 Real-Scale & Churn Benchmark Evidence
 
-Measured via `cargo xtask bench-scale --scale full` (`crates/elmdb/examples/bench_scale.rs`, `--release`) on macOS (Apple Silicon) against the Phase 1 baseline before Phases 2–4 algorithmic optimizations.
+Measured on macOS arm64 (`--release`) via `cargo xtask bench-scale --scale full` (`crates/elmdb/examples/bench_scale.rs`), post Stack 1–5 hardening. All comparisons are strictly apples-to-apples within a single benchmark run on the hardened v2 engine.
 
-## Phase 1 Baseline Measurements
+## 1. Relational / Filter Scale (100,000 rows)
 
-### 1. Relational / Filter Scale (`100,000` rows)
-- Bulk load: `609.7 ms` | `data.mdb = 44.48 MiB` | `RSS = 66.8 MiB`
+Loaded 100,000 rows in `663.5 ms` | `data.mdb = 44.48 MiB` | `RSS = 75.0 MiB`.
 
-| Workload | Phase 1 p50 | Phase 1 p95 | Phase 1 p99 | Notes |
+| Workload | p50 | p95 | p99 | Notes |
 |---|---:|---:|---:|---|
-| `eq_selectivity_0.01pct_ids` | 2.9 us | 5.5 us | 6.1 us | `rows=8` |
-| `eq_selectivity_1pct_ids` | 17.9 us | 19.0 us | 21.8 us | `rows=986` |
-| `eq_selectivity_10pct_ids` | 95.4 us | 99.6 us | 117.1 us | `rows=10,024` |
-| `eq_selectivity_50pct_ids` | 405.2 us | 422.3 us | 461.2 us | `rows=49,708` |
-| `compound_eq2_range_order_desc_limit20` | 6,215.2 us | 6,711.9 us | 6,735.3 us | `rows=20` (Phase 2 compound + order pushdown target) |
-| `projected_1field_1pct_rows` | 442.2 us | 749.6 us | 770.8 us | `rows=986` (Phase 2 covering-index target) |
-| `exists_50pct_early_stop` | 84.3 us | 87.4 us | 90.6 us | `exists=true` (Phase 2 pipelined `BatchStream` target) |
+| `eq_selectivity_0.01pct_ids` | 3.4 µs | 7.7 µs | 8.2 µs | rows=8 |
+| `eq_selectivity_1pct_ids` | 108.5 µs | 118.9 µs | 119.8 µs | rows=986 |
+| `eq_selectivity_10pct_ids` | 156.6 µs | 176.5 µs | 184.2 µs | rows=10024 |
+| `eq_selectivity_50pct_ids` | 328.5 µs | 355.9 µs | 369.2 µs | rows=49708 |
+| `compound_eq2_range_order_desc_limit20` | 11.5 µs | 12.9 µs | 14.2 µs | rows=20 |
+| `covering_compound_3fields_limit20_rows` | 20.1 µs | 22.5 µs | 26.2 µs | rows=20, path=`CoveringRows` |
+| `non_covering_compound_full_limit20_rows` | 21.8 µs | 22.8 µs | 24.2 µs | rows=20, path=`PrimaryDecode` |
+| `projected_1field_1pct_rows` | 496.8 µs | 615.8 µs | 634.1 µs | rows=986 |
+| `exists_50pct_early_stop` | 3.8 µs | 4.0 µs | 4.6 µs | exists=true |
 
-### 2. Vector Scale & Churn (`20,000 x 384d` clustered embeddings)
-- Load + index: `190.3 s` | `data.mdb = 77.36 MiB` | `RSS = 93.9 MiB`
+## 2. Vector Scale & Churn (20,000 × 384d Clustered)
 
-| Workload | Phase 1 p50 | Phase 1 p95 | Phase 1 p99 | Recall@10 |
+Maintains **20,000 live vectors** across all three states (fresh → 25% delete + 25% replacement insert + 75% update producing an exact **50.0% tombstone ratio** with 20,000 live + 20,000 dead HNSW nodes → explicit `compact_vector_index` / `compact_now` back to `0.0%` tombstones).
+
+- **SQ8 Fresh:** loaded & indexed 20,000 × 384d in `62,789.6 ms` | `data.mdb = 81.84 MiB` | `RSS = 100.9 MiB`.
+- **Uncompacted 50% Tombstones:** `live = 20,000` | `tombstone_ratio = 50.0%` | `data.mdb = 122.66 MiB`.
+- **Post `compact_now`:** compacted in `64,789.5 ms` | `live = 20,000` | `tombstone_ratio = 0.0%` | `data.mdb = 122.66 MiB` (freelist pages retained for reuse).
+- **SQ4 Fresh:** loaded & indexed 20,000 × 384d in `42,942.0 ms` | `data.mdb = 63.92 MiB` | `RSS = 264.7 MiB`.
+
+| Workload | p50 | p95 | p99 | Recall@10 |
 |---|---:|---:|---:|---|
-| `vec_fresh_sel_0.5pct` | 142.1 us | 146.7 us | 153.4 us | 100.0% |
-| `vec_fresh_sel_2pct` | 509.8 us | 514.3 us | 521.4 us | 100.0% |
-| `vec_fresh_sel_5pct` | 1,238.9 us | 1,312.4 us | 1,372.4 us | 100.0% |
-| `vec_fresh_sel_10pct` | 2,991.9 us | 3,612.6 us | 3,631.3 us | 100.0% |
-| `vec_fresh_sel_50pct` | 1,737.3 us | 1,820.2 us | 1,880.7 us | 100.0% |
-| `vec_post_churn_sel_0.5pct` | 99.0 us | 101.2 us | 105.0 us | 100.0% |
-| `vec_post_churn_sel_2pct` | 386.0 us | 394.2 us | 403.2 us | 100.0% |
-| `vec_post_churn_sel_5pct` | 891.8 us | 901.0 us | 906.5 us | 100.0% |
-| `vec_post_churn_sel_10pct` | 1,805.6 us | 1,953.1 us | 2,028.2 us | 100.0% |
-| `vec_post_churn_sel_50pct` | 1,117.1 us | 1,186.5 us | 1,269.7 us | 100.0% |
+| `vec_fresh_sel_0.5pct` | 106.3 µs | 110.0 µs | 117.1 µs | 100.0% |
+| `vec_fresh_sel_2pct` | 350.4 µs | 361.5 µs | 364.1 µs | 100.0% |
+| `vec_fresh_sel_5pct` | 889.0 µs | 1,037.5 µs | 1,174.0 µs | 100.0% |
+| `vec_fresh_sel_10pct` | 2,028.9 µs | 2,627.0 µs | 9,531.5 µs | 100.0% |
+| `vec_fresh_sel_50pct` | 1,190.8 µs | 1,474.0 µs | 1,587.8 µs | 100.0% |
+| `vec_uncompacted_50pct_tombstones_sel_0.5pct` | 130.6 µs | 888.5 µs | 1,070.7 µs | 100.0% |
+| `vec_uncompacted_50pct_tombstones_sel_2pct` | 589.9 µs | 1,419.2 µs | 1,839.5 µs | 100.0% |
+| `vec_uncompacted_50pct_tombstones_sel_5pct` | 989.2 µs | 1,080.5 µs | 1,151.5 µs | 100.0% |
+| `vec_uncompacted_50pct_tombstones_sel_10pct` | 2,071.2 µs | 2,210.0 µs | 2,300.2 µs | 100.0% |
+| `vec_uncompacted_50pct_tombstones_sel_50pct` | 5,357.7 µs | 6,545.8 µs | 15,612.2 µs | 10.0% |
+| `vec_post_compact_now_sel_0.5pct` | 105.2 µs | 114.1 µs | 114.3 µs | 100.0% |
+| `vec_post_compact_now_sel_2pct` | 361.4 µs | 385.2 µs | 450.9 µs | 100.0% |
+| `vec_post_compact_now_sel_5pct` | 869.0 µs | 970.1 µs | 1,118.0 µs | 100.0% |
+| `vec_post_compact_now_sel_10pct` | 1,839.3 µs | 2,028.2 µs | 2,396.2 µs | 100.0% |
+| `vec_post_compact_now_sel_50pct` | 972.9 µs | 1,504.1 µs | 1,900.4 µs | 100.0% |
+| `vec_sq4_fresh_sel_10pct` | 2,054.3 µs | 3,256.1 µs | 3,340.1 µs | 100.0% |
+| `vec_sq4_fresh_sel_50pct` | 1,333.0 µs | 1,807.6 µs | 2,898.4 µs | 100.0% |
 
-### 3. Full-Text (BM25F) & FuzzyLabel Scale (`50,000` docs)
-- Load + index: `1,487.8 ms` | `data.mdb = 36.03 MiB` | `RSS = 141.0 MiB`
+> **Honest churn takeaway:** At 0.5%–10% selectivity (`<= 2,048` filtered candidates), exact F32 scanning holds `100.0%` recall regardless of tombstones. At 50% selectivity (10,000 candidates entering the HNSW beam), leaving 50% of graph nodes tombstoned without compaction degrades recall to `10.0%` and inflates latency to `5.36 ms`; running `compact_now` (triggered automatically by `drive_background_work` / `flush` at the 30% tombstone threshold) restores `100.0%` recall@10 at `972.9 µs` p50.
 
-| Workload | Phase 1 p50 | Phase 1 p95 | Phase 1 p99 | Notes |
+## 3. Full-Text (BM25F) & FuzzyLabel Scale (50,000 docs)
+
+Indexed 50,000 docs in `3,177.2 ms` | `data.mdb = 46.48 MiB` | `RSS = 155.8 MiB`.
+
+| Workload | p50 | p95 | p99 | Notes |
 |---|---:|---:|---:|---|
-| `bm25f_and_2terms_top20` | 1,355.0 us | 1,400.0 us | 1,415.3 us | `hits=20` |
-| `bm25f_or_3terms_top20` | 1,976.8 us | 2,055.2 us | 2,158.6 us | `hits=20` |
-| `bm25f_phrase_top20` | 4,563.8 us | 4,718.7 us | 4,862.4 us | `hits=20` (Phase 3 BP128 + positional skip target) |
-| `fuzzy_label_dist1` | 51,517.6 us | 54,164.5 us | 59,150.1 us | `hits=1` (Phase 2 Levenshtein DFA B+Tree seek target) |
+| `bm25f_and_2terms_top20` | 1,588.8 µs | 1,667.8 µs | 2,194.8 µs | hits=20 |
+| `bm25f_or_3terms_top20` | 2,446.2 µs | 2,834.8 µs | 6,475.6 µs | hits=20 |
+| `bm25f_phrase_top20` | 3,029.6 µs | 3,272.8 µs | 3,297.5 µs | hits=20 |
+| `fuzzy_label_dist1` | 32.6 µs | 34.7 µs | 38.8 µs | hits=1 |
 
-### 4. Graph Scale (`50,000` nodes, `250,000` edges)
-- Build: `1,548.1 ms` | `data.mdb = 132.55 MiB` | `RSS = 273.0 MiB`
+## 4. Graph Scale (50,000 nodes, 250,000 edges)
 
-| Workload | Phase 1 p50 | Phase 1 p95 | Phase 1 p99 | Notes |
+Built graph in `2,042.1 ms` | `data.mdb = 132.55 MiB` | `RSS = 478.2 MiB`.
+
+| Workload | p50 | p95 | p99 | Notes |
 |---|---:|---:|---:|---|
-| `graph_weak_components_repeated` | 192,089.6 us | 205,850.3 us | 205,850.3 us | `components=3` (Phase 2 epoch-cached CSR target) |
-| `graph_scc_repeated` | 180,573.1 us | 195,866.8 us | 195,866.8 us | `sccs=708` (Phase 2 epoch-cached CSR target) |
+| `graph_weak_components_repeated` | 1,305.1 µs | 1,495.2 µs | 1,495.2 µs | components=3 |
+| `graph_scc_repeated` | 4,056.6 µs | 35,847.3 µs | 35,847.3 µs | sccs=708 |
 
-### 5. Concurrent Write & Watch Fanout Scale
+## 5. Concurrent Write & Watch Fanout Scale
 
-| Workload | Phase 1 p50 | Phase 1 p95 | Phase 1 p99 | Throughput / Notes |
+| Workload | p50 | p95 | p99 | Throughput / Notes |
 |---|---:|---:|---:|---|
-| `write_strict_1threads` | 10,072.3 us | 13,085.4 us | 16,417.0 us | `91.1 commits/s` |
-| `write_strict_4threads` | 14,953.6 us | 193,939.8 us | 246,883.2 us | `77.5 commits/s` |
-| `write_strict_16threads` | 20,997.8 us | 768,973.6 us | 1,154,042.7 us | `74.8 commits/s` (Phase 4 Strict group-commit target) |
-| `write_grouped_1threads` | 53.8 us | 78.5 us | 777.8 us | `13,729.8 commits/s` |
-| `write_grouped_4threads` | 49.2 us | 825.8 us | 2,827.6 us | `12,330.3 commits/s` |
-| `write_grouped_16threads` | 49.5 us | 6,156.0 us | 76,657.5 us | `5,547.2 commits/s` |
-| `watch_notify_100_active` | 24.6 us | 55.8 us | 494.1 us | 100 active watches |
-| `watch_notify_1000_active` | 36.4 us | 68.7 us | 85.4 us | 1,000 active watches |
-| `watch_notify_2000_active` | 74.0 us | 160.9 us | 178.9 us | 2,000 active watches (Phase 4 sub-linear watch fanout target) |
+| `write_strict_1threads` | 11,968.1 µs | 16,688.9 µs | 20,239.4 µs | 81.4 commits/s |
+| `write_strict_4threads` | 21,874.8 µs | 29,002.1 µs | 31,986.4 µs | 180.0 commits/s |
+| `write_strict_16threads` | 24,837.3 µs | 31,948.6 µs | 36,619.9 µs | 630.9 commits/s |
+| `write_grouped_1threads` | 60.7 µs | 99.8 µs | 549.8 µs | 12,776.0 commits/s |
+| `write_grouped_4threads` | 77.7 µs | 18,000.7 µs | 39,196.2 µs | 550.1 commits/s |
+| `write_grouped_16threads` | 7,595.2 µs | 364,342.0 µs | 685,739.1 µs | 190.3 commits/s |
+| `watch_notify_100_active` | 42.0 µs | 52.1 µs | 83.7 µs | total_due_after_50=75 |
+| `watch_notify_100_steady` | 42.7 µs | 51.5 µs | 58.9 µs | total_due_after_50=25 |
+| `watch_notify_1000_active` | 51.3 µs | 66.9 µs | 104.0 µs | total_due_after_50=525 |
+| `watch_notify_1000_steady` | 49.5 µs | 62.2 µs | 82.2 µs | total_due_after_50=25 |
+| `watch_notify_2000_active` | 84.2 µs | 124.9 µs | 300.3 µs | total_due_after_50=1025 |
+| `watch_notify_2000_steady` | 42.3 µs | 57.8 µs | 85.2 µs | total_due_after_50=25 |
 
----
-
-## Phase 2 Measurements (Query Engine, Covering Scans & Graph Cache)
-
-Measured via `cargo xtask bench-scale -- --scale full` on the same machine after Phase 2 (`feat/elmdb-v2-p2-query-covering-graph`):
-
-| Workload | Phase 1 p50 | Phase 2 p50 | Phase 2 p99 | Speedup (p50) | Optimization |
-|---|---:|---:|---:|---:|---|
-| `compound_eq2_range_order_desc_limit20` | 6,215.2 us | **11.3 us** | 18.2 us | **550×** | Compound `Value` prefix + trailing range + aligned reverse order pushdown |
-| `exists_50pct_early_stop` | 84.3 us | **3.9 us** | 4.8 us | **21.6×** | Pull-based `ValueIndexChunkCursor` + `demand=1` early stop |
-| `fuzzy_label_dist1` | 51,517.6 us | **33.1 us** | 38.3 us | **1,556×** | Case-aware Levenshtein DFA B+Tree guided cursor seek (`TAG_MAIN` + `TAG_LONG`) |
-| `graph_weak_components_repeated` | 192,089.6 us | **1,295.9 us** | 2,258.6 us | **148×** | Epoch-cached immutable `Arc<CsrGraph>` + zero-alloc Union-Find |
-| `graph_scc_repeated` | 180,573.1 us | **3,679.4 us** | 5,402.3 us | **49×** | Epoch-cached immutable `Arc<CsrGraph>` |
-
----
-
-## Phase 3 Measurements (SIMD/SQ4 Vectors, ACORN Filtered ANN, BP128 + `TAG_POS` Phrase Search, Health Telemetry)
-
-Measured via `cargo run --release -p elmdb --example bench_scale -- --scale full` on the same machine after Phase 3 (`feat/elmdb-v2-p3-vec-text-maintenance`):
-
-### Vector Scale & Churn (`20,000 × 384d` clustered)
-- **SQ8 build (`20k × 384d`):** `190.3 s` → **`58.4 s`** (**3.26× faster** via 8-lane pure-Rust auto-vectorized integer kernels + zero-alloc `BorrowedHnswNode`)
-- **SQ4 build (`20k × 384d`):** `190.3 s` → **`39.0 s`** (**4.88× faster**), `data.mdb = 63.92 MiB` vs `81.84 MiB` (**22% smaller DB, ~50% smaller HNSW vector payload**; `1536d` payload `< 800 B`)
-
-| Workload | Phase 1 p50 | Phase 3 p50 | Phase 3 p99 | Speedup (p50) | Recall@10 |
-|---|---:|---:|---:|---:|---:|
-| `vec_fresh_sel_0.5pct` | 142.1 us | **105.2 us** | 154.5 us | **1.35×** | 100.0% |
-| `vec_fresh_sel_2pct` | 509.8 us | **342.9 us** | 350.7 us | **1.49×** | 100.0% |
-| `vec_fresh_sel_5pct` | 1,238.9 us | **925.9 us** | 1,073.4 us | **1.34×** | 100.0% |
-| `vec_fresh_sel_10pct` | 2,991.9 us | **1,824.5 us** | 2,545.0 us | **1.64×** | 100.0% |
-| `vec_fresh_sel_50pct` | 1,737.3 us | **1,062.0 us** | 1,584.4 us | **1.64×** | 100.0% |
-| `vec_post_churn_sel_0.5pct` | 99.0 us | **79.0 us** | 87.0 us | **1.25×** | 100.0% |
-| `vec_post_churn_sel_2pct` | 386.0 us | **254.5 us** | 328.3 us | **1.52×** | 100.0% |
-| `vec_post_churn_sel_5pct` | 891.8 us | **698.3 us** | 908.3 us | **1.28×** | 100.0% |
-| `vec_post_churn_sel_10pct` | 1,805.6 us | **1,407.7 us** | 1,955.7 us | **1.28×** | 100.0% |
-| `vec_post_churn_sel_50pct` | 1,117.1 us | **1,016.5 us** | 1,310.7 us | **1.10×** | 100.0% |
-| `vec_sq4_fresh_sel_10pct` | — | **1,906.8 us** | 2,519.4 us | — | 100.0% |
-| `vec_sq4_fresh_sel_50pct` | — | **1,364.7 us** | 1,865.7 us | **1.27× vs Ph1 SQ8** | 100.0% |
-
-### Full-Text (BM25F BP128 + `TAG_POS` Positional Skip Blocks, `50,000` docs)
-
-| Workload | Phase 1 p50 | Phase 3 p50 | Phase 3 p99 | Notes |
-|---|---:|---:|---:|---|
-| `bm25f_phrase_top20` | 4,563.8 us | **2,964.3 us** | 2,996.9 us | **1.54× faster** (zero `StoredDoc` zstd decompression via `TAG_POS` + single-pass `search_bmw_full`) |
-| `bm25f_and_2terms_top20` | 1,355.0 us | 1,517.7 us | 1,543.0 us | BP128 bitpacked 128-doc blocks (<= 240 B/block) |
-| `bm25f_or_3terms_top20` | 1,976.8 us | 2,354.0 us | 2,417.6 us | BP128 bitpacked 128-doc blocks |
-
----
-
-## Phase 4 Measurements (Strict Group-Commit & Sub-Linear Watch Fanout)
-
-Measured via `cargo run --release -p elmdb --example bench_scale -- --scale full --only writes` on the same machine after Phase 4 (`feat/elmdb-v2-p4-groupcommit-watches`):
-
-### Concurrent `Strict` Group-Commit Coalescing
-| Workload | Phase 1 Throughput | Phase 4 Throughput | Phase 1 p95 / p99 | Phase 4 p95 / p99 | Speedup |
-|---|---:|---:|---:|---:|---:|
-| `write_strict_1threads` | 91.1 commits/s | 78.9 commits/s | 13.1 ms / 16.4 ms | 16.0 ms / 16.9 ms | single-thread fsync floor |
-| `write_strict_4threads` | 77.5 commits/s | **169.6 commits/s** | 193.9 ms / 246.9 ms | **27.9 ms / 30.9 ms** | **2.19× throughput, 8.0× lower p99** |
-| `write_strict_16threads` | 74.8 commits/s | **563.9 commits/s** | 769.0 ms / 1,154.0 ms | **35.6 ms / 45.9 ms** | **7.54× throughput, 25.1× lower p99** |
-| `write_grouped_1threads` | 20,762 commits/s | 19,288 commits/s | 0.08 ms / 0.14 ms | 0.05 ms / 0.51 ms | parity |
-
-### Sub-Linear Watch Fanout (`SlotRangeArena` Interval Tree + `TopKWatermark`)
-| Workload | Phase 1 p50 / p95 | Phase 4 p50 / p95 | Notes |
-|---|---:|---:|---|
-| `watch_notify_100_active` (cold empty DB) | 24.6 us / 55.8 us | **23.7 us / 51.7 us** | 50 `Eq` + 50 empty Top-10 |
-| `watch_notify_1000_active` (cold empty DB) | 36.4 us / 68.7 us | **28.7 us / 40.0 us** | 500 deduped `[0x04,0x05)` + 500 empty Top-10 |
-| `watch_notify_2000_active` (cold empty DB) | 74.0 us / 160.9 us | **59.0 us / 65.5 us** | **2.46× faster p95** even when all 1,000 empty Top-10 watches must dirty |
-| `watch_notify_100_steady` (Top-K watermark) | — | **21.8 us / 25.2 us** | 50 `Eq` + 50 seeded Top-10 (`total_due_after_50=25`, 0 Top-10 false positives) |
-| `watch_notify_1000_steady` (Top-K watermark) | — | **21.5 us / 49.1 us** | 500 `Eq` + 500 seeded Top-10 (`total_due_after_50=25`, flat O(log W) scaling) |
-| `watch_notify_2000_steady` (Top-K watermark) | — | **20.8 us / 25.9 us** | **3.56× faster p50, 6.21× faster p95** vs Phase 1; watch overhead `< 1 us` at 2,000 watches |
-
-
-
+> **Notes:**
+> - `Strict` throughput scales **7.75×** from 1 thread (`81.4 commits/s`) to 16 threads (`630.9 commits/s`) via leader-follower group-commit coalescing (`crates/elmdb/src/group_commit.rs`).
+> - `Grouped` throughput under 4–16 concurrent writers reflects the bounded periodic sync worker and retained-freelist backpressure cap preventing unbounded unsynced growth.
+> - `watch_notify_*_steady` holds flat at `42.3–49.5 µs` p50 from 100 to 2,000 watches because `TopKWatermark` skips invalidating out-of-window `OrderSlice(limit=10)` watches (`total_due_after_50=25` independent of watch count).
