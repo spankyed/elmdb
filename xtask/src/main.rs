@@ -2358,10 +2358,10 @@ fn verify_model_parity(ci: &str, models: &str, model_mutants: &str, script: &str
     use std::collections::BTreeSet;
 
     // Normalize CRLF -> LF so Windows checkouts parse identically to Unix.
-    let ci = ci.replace("\r\n", "\n");
-    let models = models.replace("\r\n", "\n");
-    let model_mutants = model_mutants.replace("\r\n", "\n");
-    let script = script.replace("\r\n", "\n");
+    let ci = ci.replace('\r', "");
+    let models = models.replace('\r', "");
+    let model_mutants = model_mutants.replace('\r', "");
+    let script = script.replace('\r', "");
 
     // 1. Parse `(package, filter)` from ci.yml `shuttle:` job.
     let shuttle_start = ci.find("\n  shuttle:\n").ok_or("ci.yml missing shuttle job")?;
@@ -3122,16 +3122,9 @@ fn prod_after_helper() {
         let models = std::fs::read_to_string(root.join(".github/workflows/models.yml")).unwrap();
         let mm = std::fs::read_to_string(root.join(".github/workflows/model-mutants.yml")).unwrap();
         let script = std::fs::read_to_string(root.join("scripts/mutants-models.py")).unwrap();
-        // Verify Windows CRLF checkouts pass identically to Unix LF.
-        assert!(
-            super::verify_model_parity(
-                &ci.replace('\n', "\r\n"),
-                &models.replace('\n', "\r\n"),
-                &mm.replace('\n', "\r\n"),
-                &script.replace('\n', "\r\n"),
-            )
-            .is_ok()
-        );
+        // Verify Windows CRLF checkouts pass identically to Unix LF (idempotent on Windows CRLF files too).
+        let to_crlf = |s: &str| s.replace('\r', "").replace('\n', "\r\n");
+        assert!(super::verify_model_parity(&to_crlf(&ci), &to_crlf(&models), &to_crlf(&mm), &to_crlf(&script)).is_ok());
         assert!(super::verify_model_parity(&ci, &models, &mm, bad_script).is_err());
     }
 
