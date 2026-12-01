@@ -13,15 +13,13 @@ use rustc_hash::FxHashMap;
 
 use elmdb_engine::{
     BatchOutcome, BeforeCommitHook, CompiledSchema, Engine, EntityKey, HookRoundSnapshot, IndexId, IndexKind,
-    MAX_HOOK_ROUNDS, RawSchema, StoredEdge, StoredRow, TxnCtx, TypeMask, list_counters_in_txn, lookup_ext_id_in_txn,
-    read_commit_seq, read_maint_seq, read_relations_in_in_txn, read_relations_out_in_txn, read_stored_row,
-    row::decode_row_header, scan_type_keys,
+    MAX_HOOK_ROUNDS, RawSchema, StoredEdge, StoredRow, TxnCtx, TypeMask, check_primary_integrity, list_counters_in_txn,
+    lookup_ext_id_in_txn, read_commit_seq, read_maint_seq, read_relations_in_in_txn, read_relations_out_in_txn,
+    read_stored_row, row::decode_row_header, scan_type_keys,
 };
 use elmdb_invalidation::{LiveQueryHub, NextDue, TickResult, WatchId, WatchPolicy, hash_result_128};
 use elmdb_lmdb::{LmdbConfig, LmdbStore};
-use elmdb_projections::{
-    BuildPolicy, BuildState, IndexStatus as ProjIndexStatus, ProjectionRegistry, rank, state::read_build_state,
-};
+use elmdb_projections::{BuildPolicy, IndexStatus as ProjIndexStatus, ProjectionRegistry, rank};
 use elmdb_query::{EdgeDir, ExecBudgets, LogicalPlan, QueryEngine, QueryOutput};
 use elmdb_storage::locks::sync::{AtomicU64, Condvar, Mutex, Ordering};
 use elmdb_storage::{DbFlags, DurabilityMode, KvCursor, KvRead, OsVfs, SystemClock};
@@ -39,6 +37,11 @@ use crate::protocol::{
 };
 
 type EngineHandle = Engine<LmdbStore, OsVfs, SystemClock>;
+
+const _: () = assert!(
+    elmdb_engine::SYSTEM_DB_COUNT + (elmdb_storage::MAX_POOLED_SLOTS as usize) < (elmdb_lmdb::DEFAULT_MAX_DBS as usize),
+    "LMDB DEFAULT_MAX_DBS must leave headroom above SYSTEM_DB_COUNT + MAX_POOLED_SLOTS"
+);
 
 const BACKUP_MARKER: &str = ".elmdb-backup";
 
@@ -340,6 +343,9 @@ impl Database {
         )?;
         if let Some(min_bytes) = opts.freelist_backpressure_min_bytes {
             engine.gate().set_freelist_backpressure_min_bytes(min_bytes);
+        }
+        if !opts.read_only {
+            registry.mark_mismatched_order_indexes_rebuilding(&engine)?;
         }
         let hub = LiveQueryHub::from_engine(&engine, opts.watch_turn_slice_ms)?;
         let lifecycle = Arc::new(DbLifecycle::new(engine));
@@ -1396,7 +1402,9 @@ impl Database {
                 let mut noop = elmdb_query::NoopReadRecorder;
                 let out = self.query_engine.execute_in_txn(&eng, txn, schema, &plan, budgets, &mut noop)?;
                 let explain = spec.explain.then_some(&out.explain);
-                materialize_query_answer(schema, out.result, explain, |ek| lookup_key_ext_id_in_txn(txn, &dbs, ek))
+                materialize_query_answer(schema, &plan, out.result, explain, out.next_cursor.as_ref(), |ek| {
+                    lookup_key_ext_id_in_txn(txn, &dbs, ek)
+                })
             });
         }
         let (ro, schema) = eng.begin_read_pinned()?;
@@ -1405,7 +1413,9 @@ impl Database {
         let mut noop = elmdb_query::NoopReadRecorder;
         let out = self.query_engine.execute_in_txn(&eng, &ro, &schema, &plan, budgets, &mut noop)?;
         let explain = spec.explain.then_some(&out.explain);
-        materialize_query_answer(&schema, out.result, explain, |ek| lookup_key_ext_id_in_txn(&ro, &dbs, ek))
+        materialize_query_answer(&schema, &plan, out.result, explain, out.next_cursor.as_ref(), |ek| {
+            lookup_key_ext_id_in_txn(&ro, &dbs, ek)
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -1441,7 +1451,9 @@ impl Database {
                 let out = exec(&plan)?;
                 let explain = spec.explain.then_some(&out.explain);
                 let ans =
-                    materialize_query_answer(schema, out.result, explain, |ek| lookup_key_ext_id_in_txn(ro, &dbs, ek))?;
+                    materialize_query_answer(schema, &plan, out.result, explain, out.next_cursor.as_ref(), |ek| {
+                        lookup_key_ext_id_in_txn(ro, &dbs, ek)
+                    })?;
                 let bytes = serde_json::to_vec(&ans)
                     .map_err(|e| ElmdbError::new(ErrorCode::Internal, format!("serialize watch answer: {e}")))?;
                 let h = hash_result_128(&bytes);
@@ -1480,7 +1492,9 @@ impl Database {
                 let out = exec(&plan)?;
                 let explain = spec.explain.then_some(&out.explain);
                 let ans =
-                    materialize_query_answer(schema, out.result, explain, |ek| lookup_key_ext_id_in_txn(ro, &dbs, ek))?;
+                    materialize_query_answer(schema, &plan, out.result, explain, out.next_cursor.as_ref(), |ek| {
+                        lookup_key_ext_id_in_txn(ro, &dbs, ek)
+                    })?;
                 let bytes = serde_json::to_vec(&ans)
                     .map_err(|e| ElmdbError::new(ErrorCode::Internal, format!("serialize watch answer: {e}")))?;
                 let h = hash_result_128(&bytes);
@@ -1550,6 +1564,7 @@ impl Database {
             self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, now_ms);
         }
         let schema = self.fresh_schema(&eng)?;
+        let snap_epoch = schema.epoch;
         for def in &schema.indexes {
             match &def.kind {
                 IndexKind::Vector { .. } => {
@@ -1569,7 +1584,11 @@ impl Database {
                             DEFAULT_DRAIN_BATCH
                         }
                     };
-                    let (dr, receipt) = drain_pending_batch_with_receipt(&eng, def.id, adaptive_batch)?;
+                    let (dr, receipt) = match drain_pending_batch_with_receipt(&eng, def.id, adaptive_batch) {
+                        Ok(v) => v,
+                        Err(e) if is_stale_index_race(&eng, snap_epoch, &e) => continue,
+                        Err(e) => return Err(e),
+                    };
                     if let Some((slot, mr)) = receipt {
                         self.hub.notify_subdb_write_with_maint(
                             mr.seq,
@@ -1583,13 +1602,21 @@ impl Database {
                     if dr.processed > 0 || dr.needs_compaction {
                         more = true;
                         if dr.needs_compaction {
-                            let (_, cmr) = elmdb_vec::compact_now_with_receipt(&eng, def.id)?;
+                            let (_, cmr) = match elmdb_vec::compact_now_with_receipt(&eng, def.id) {
+                                Ok(v) => v,
+                                Err(e) if is_stale_index_race(&eng, snap_epoch, &e) => continue,
+                                Err(e) => return Err(e),
+                            };
                             self.hub.notify_schema_change_with_maint(cmr.seq, cmr.schema_epoch, cmr.maint_seq, now_ms);
                         }
                     }
                 }
                 IndexKind::Rank { .. } => {
-                    let (pushes, receipt) = rank::drain_rank_chunk_with_receipt(&eng, def.id, 1024)?;
+                    let (pushes, receipt) = match rank::drain_rank_chunk_with_receipt(&eng, def.id, 1024) {
+                        Ok(v) => v,
+                        Err(e) if is_stale_index_race(&eng, snap_epoch, &e) => continue,
+                        Err(e) => return Err(e),
+                    };
                     if let Some((slot, mr)) = receipt {
                         self.hub.notify_subdb_write_with_maint(
                             mr.seq,
@@ -1631,11 +1658,20 @@ impl Database {
             self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, now_ms);
         }
         let schema = self.fresh_schema(&eng)?;
+        let snap_epoch = schema.epoch;
         for def in &schema.indexes {
             match &def.kind {
                 IndexKind::Vector { .. } => {
+                    let mut dropped = false;
                     let needs_compact = loop {
-                        let (dr, receipt) = drain_pending_batch_with_receipt(&eng, def.id, DEFAULT_DRAIN_BATCH)?;
+                        let (dr, receipt) = match drain_pending_batch_with_receipt(&eng, def.id, DEFAULT_DRAIN_BATCH) {
+                            Ok(v) => v,
+                            Err(e) if is_stale_index_race(&eng, snap_epoch, &e) => {
+                                dropped = true;
+                                break false;
+                            }
+                            Err(e) => return Err(e),
+                        };
                         if let Some((slot, mr)) = receipt {
                             self.hub.notify_subdb_write_with_maint(
                                 mr.seq,
@@ -1650,14 +1686,22 @@ impl Database {
                             break dr.needs_compaction;
                         }
                     };
-                    if needs_compact {
-                        let (_, cmr) = elmdb_vec::compact_now_with_receipt(&eng, def.id)?;
+                    if !dropped && needs_compact {
+                        let (_, cmr) = match elmdb_vec::compact_now_with_receipt(&eng, def.id) {
+                            Ok(v) => v,
+                            Err(e) if is_stale_index_race(&eng, snap_epoch, &e) => continue,
+                            Err(e) => return Err(e),
+                        };
                         self.hub.notify_schema_change_with_maint(cmr.seq, cmr.schema_epoch, cmr.maint_seq, now_ms);
                     }
                 }
                 IndexKind::Rank { .. } => loop {
                     let (pushes, receipt) =
-                        rank::drain_rank_chunk_with_receipt(&eng, def.id, rank::DEFAULT_PUSH_BUDGET)?;
+                        match rank::drain_rank_chunk_with_receipt(&eng, def.id, rank::DEFAULT_PUSH_BUDGET) {
+                            Ok(v) => v,
+                            Err(e) if is_stale_index_race(&eng, snap_epoch, &e) => break,
+                            Err(e) => return Err(e),
+                        };
                     if let Some((slot, mr)) = receipt {
                         self.hub.notify_subdb_write_with_maint(
                             mr.seq,
@@ -1688,7 +1732,7 @@ impl Database {
         let dbs = eng.dbs();
         let mut out = Vec::with_capacity(schema.indexes.len());
         for def in &schema.indexes {
-            let state = read_build_state(&ro, &dbs, def.id)?.unwrap_or(BuildState::Ready);
+            let state = self.registry.effective_build_state(&ro, &eng, &dbs, def)?;
             let st = ProjIndexStatus { index_id: def.id, name: def.name.clone(), slot: def.slot, state };
             let mut item = IndexStatus::from_proj(&schema, &st);
             match &def.kind {
@@ -1725,8 +1769,17 @@ impl Database {
             Some(name) => Some(resolve_unique_index_id(&schema, name)?),
             None => None,
         };
-        let report = self.registry.check(&eng, idx_id)?;
-        Ok(CheckReport::from_proj(report))
+        let proj_report = self.registry.check(&eng, idx_id)?;
+        let mut report = CheckReport::from_proj(proj_report);
+        if idx_id.is_none() {
+            let (ro, ro_schema) = eng.begin_read_pinned()?;
+            let primary_mismatches = check_primary_integrity(&ro, &ro_schema, &eng.dbs(), 16)?;
+            if !primary_mismatches.is_empty() {
+                report.clean = false;
+                report.mismatches.extend(primary_mismatches);
+            }
+        }
+        Ok(report)
     }
 
     pub fn rebuild(&self, index_name: Option<&str>) -> Result<()> {
@@ -2311,6 +2364,11 @@ fn lookup_key_ext_id_in_txn<R: KvRead>(
     };
     let (hdr, _) = decode_row_header(raw)?;
     Ok(Some(hdr.ext_id))
+}
+
+#[inline]
+fn is_stale_index_race(eng: &EngineHandle, snap_epoch: u64, err: &ElmdbError) -> bool {
+    err.code == ErrorCode::UnknownIndex && eng.schema().epoch != snap_epoch
 }
 
 /// Computes bounded adaptive HNSW drain batch size under pending backpressure.
@@ -3202,6 +3260,21 @@ mod tests {
         assert!(t2.elapsed() < Duration::from_secs(5), "Drop must wake and join worker");
         assert_eq!(mu_probe.strong_count(), 0, "worker thread must have exited before Drop returned");
 
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn stack3_is_stale_index_race_checks_code_and_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        let eng = db.enter_op().unwrap();
+        let epoch0 = eng.schema().epoch;
+        let unk = ElmdbError::new(ErrorCode::UnknownIndex, "gone");
+        let io = ElmdbError::new(ErrorCode::Io, "io");
+        assert!(!is_stale_index_race(&eng, epoch0, &unk), "same epoch must NOT swallow UnknownIndex");
+        assert!(is_stale_index_race(&eng, epoch0 + 1, &unk), "differing epoch with UnknownIndex is stale race");
+        assert!(!is_stale_index_race(&eng, epoch0 + 1, &io), "non-UnknownIndex must NOT be swallowed");
+        drop(eng);
         db.close().unwrap();
     }
 }

@@ -652,6 +652,10 @@ impl IndexStatus {
             BuildState::Building { built_up_to, high_water } => {
                 ("building".to_owned(), Some(built_up_to.0), Some(high_water.0), None)
             }
+            BuildState::Rebuilding { built_up_to, high_water } => {
+                ("rebuilding".to_owned(), Some(built_up_to.0), Some(high_water.0), None)
+            }
+            BuildState::Degraded { message, .. } => ("degraded".to_owned(), None, None, Some(message.clone())),
             BuildState::Failed { message, .. } => ("failed".to_owned(), None, None, Some(message.clone())),
         };
         Self {
@@ -921,6 +925,7 @@ pub enum QueryScore {
     FuzzyLabel {
         field: String,
         query: String,
+        #[cfg_attr(feature = "codegen", ts(type = "0 | 1 | 2"))]
         max_distance: u8,
     },
     RecencyDecay {
@@ -975,6 +980,9 @@ pub enum QueryStep {
         #[serde(default)]
         #[cfg_attr(feature = "codegen", ts(optional))]
         locale: Option<String>,
+        #[serde(default)]
+        #[cfg_attr(feature = "codegen", ts(optional))]
+        after_cursor: Option<String>,
         #[serde(default)]
         #[cfg_attr(feature = "codegen", ts(optional))]
         after_id: Option<String>,
@@ -1184,6 +1192,9 @@ pub struct QueryAnswer {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(type = "unknown | null"))]
     pub explain: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional))]
+    pub next_cursor: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1530,7 +1541,17 @@ where
             QueryStep::Distinct => {
                 node = LogicalNode::Distinct { input: Box::new(node) };
             }
-            QueryStep::OrderSlice { by, field, dir, locale, after_id, after_score, after_value, limit } => {
+            QueryStep::OrderSlice {
+                by,
+                field,
+                dir,
+                locale,
+                after_cursor,
+                after_id,
+                after_score,
+                after_value,
+                limit,
+            } => {
                 let odir = parse_order_dir(dir)?;
                 let mut order_field_kind: Option<&FieldKind> = None;
                 let order = match by.as_str() {
@@ -1548,18 +1569,33 @@ where
                         return Err(ElmdbError::new(ErrorCode::InvalidArgument, format!("invalid order by '{other}'")));
                     }
                 };
-                let after = if let Some(aid) = after_id {
+                if after_cursor.is_some() && (after_id.is_some() || after_score.is_some() || after_value.is_some()) {
+                    return Err(ElmdbError::new(
+                        ErrorCode::InvalidArgument,
+                        "OrderSlice cannot combine afterCursor with afterId, afterScore, or afterValue",
+                    ));
+                }
+                let after = if let Some(token) = after_cursor {
+                    let expected_hash = plan_cursor_fingerprint(&node, &order);
+                    Some(decode_opaque_cursor(token, &expected_hash, &order)?)
+                } else if let Some(aid) = after_id {
                     let key = resolve_ext_id(aid)?.ok_or_else(|| {
                         ElmdbError::new(ErrorCode::EntityNotFound, format!("cursor entity '{aid}' not found"))
                     })?;
                     match &order {
                         OrderSpec::EntityKey(_) => Some(Cursor::EntityKey(key)),
-                        OrderSpec::Score(_) => Some(Cursor::Score {
-                            score: after_score.ok_or_else(|| {
+                        OrderSpec::Score(_) => {
+                            let score = after_score.ok_or_else(|| {
                                 ElmdbError::new(ErrorCode::InvalidArgument, "score cursor requires afterScore")
-                            })?,
-                            key,
-                        }),
+                            })?;
+                            if !score.is_finite() {
+                                return Err(ElmdbError::new(
+                                    ErrorCode::InvalidArgument,
+                                    "score cursor afterScore must be finite",
+                                ));
+                            }
+                            Some(Cursor::Score { score, key })
+                        }
                         OrderSpec::Field { .. } => {
                             let val = match (after_value.as_ref(), order_field_kind) {
                                 (Some(v), Some(k)) => coerce_json_for_field(v, k, &mut resolve_ext_id)?,
@@ -1575,6 +1611,15 @@ where
                 node = LogicalNode::OrderSlice { input: Box::new(node), order, after, limit: *limit };
             }
             QueryStep::GraphPpr { rel_kinds, weighted, seeds, damping, iterations, tolerance } => {
+                if *iterations > elmdb_query::graph::MAX_GRAPH_ITERATIONS {
+                    return Err(ElmdbError::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "PPR iterations {iterations} exceeds maximum {}",
+                            elmdb_query::graph::MAX_GRAPH_ITERATIONS
+                        ),
+                    ));
+                }
                 let rks = resolve_rel_kinds(schema, rel_kinds)?;
                 let mut resolved_seeds = Vec::with_capacity(seeds.len());
                 for (id, w) in seeds {
@@ -1614,6 +1659,15 @@ where
                 };
             }
             QueryStep::GraphLeiden { rel_kinds, weighted, resolution, seed, iterations } => {
+                if *iterations > elmdb_query::graph::MAX_GRAPH_ITERATIONS {
+                    return Err(ElmdbError::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "Leiden iterations {iterations} exceeds maximum {}",
+                            elmdb_query::graph::MAX_GRAPH_ITERATIONS
+                        ),
+                    ));
+                }
                 let rks = resolve_rel_kinds(schema, rel_kinds)?;
                 node = LogicalNode::GraphAnalyze {
                     input: Box::new(node),
@@ -1803,11 +1857,19 @@ where
         QueryScore::RankIndex { index } => {
             ScoreSpec::RankIndex { index_id: resolve_index_id(schema, active_type, index)? }
         }
-        QueryScore::FuzzyLabel { field, query, max_distance } => ScoreSpec::FuzzyLabel {
-            field: resolve_field_id(schema, active_type, field)?,
-            query: query.clone(),
-            max_distance: *max_distance,
-        },
+        QueryScore::FuzzyLabel { field, query, max_distance } => {
+            if *max_distance > 2 {
+                return Err(ElmdbError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("fuzzyLabel maxDistance must be 0, 1, or 2 (got {max_distance})"),
+                ));
+            }
+            ScoreSpec::FuzzyLabel {
+                field: resolve_field_id(schema, active_type, field)?,
+                query: query.clone(),
+                max_distance: *max_distance,
+            }
+        }
         QueryScore::RecencyDecay { field, now_ms, half_life_ms } => ScoreSpec::RecencyDecay {
             field: resolve_field_id(schema, active_type, field)?,
             now_ms: *now_ms,
@@ -1830,12 +1892,137 @@ where
     })
 }
 
+const OPAQUE_CURSOR_PREFIX: &str = "ec1:";
+const CURSOR_KIND_ENTITY_KEY: u8 = 1;
+const CURSOR_KIND_SCORE: u8 = 2;
+const CURSOR_KIND_FIELD: u8 = 3;
+
+fn plan_cursor_fingerprint(input: &LogicalNode, order: &OrderSpec) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"elmdb-cursor-v1");
+    h.update(format!("{input:?}").as_bytes());
+    h.update(b"\x00");
+    h.update(format!("{order:?}").as_bytes());
+    let digest = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
+fn encode_opaque_cursor(plan_hash: &[u8; 16], cursor: &Cursor) -> String {
+    let mut raw = Vec::with_capacity(48);
+    raw.extend_from_slice(plan_hash);
+    match cursor {
+        Cursor::EntityKey(k) => {
+            raw.push(CURSOR_KIND_ENTITY_KEY);
+            raw.extend_from_slice(&k.0.to_le_bytes());
+        }
+        Cursor::Score { score, key } => {
+            raw.push(CURSOR_KIND_SCORE);
+            raw.extend_from_slice(&key.0.to_le_bytes());
+            raw.extend_from_slice(&score.to_bits().to_le_bytes());
+        }
+        Cursor::Field { value, key } => {
+            raw.push(CURSOR_KIND_FIELD);
+            raw.extend_from_slice(&key.0.to_le_bytes());
+            elmdb_wire::encode_value(value, &mut raw);
+        }
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(OPAQUE_CURSOR_PREFIX.len() + raw.len() * 2);
+    out.push_str(OPAQUE_CURSOR_PREFIX);
+    for b in raw {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex_cursor(hex: &str) -> Result<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return Err(ElmdbError::new(ErrorCode::InvalidArgument, "malformed cursor encoding"));
+    }
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidArgument, "malformed cursor hex"))?;
+        let lo = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidArgument, "malformed cursor hex"))?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Ok(out)
+}
+
+fn decode_opaque_cursor(token: &str, expected_plan_hash: &[u8; 16], expected_order: &OrderSpec) -> Result<Cursor> {
+    let Some(hex) = token.strip_prefix(OPAQUE_CURSOR_PREFIX) else {
+        return Err(ElmdbError::new(ErrorCode::InvalidArgument, "invalid opaque cursor prefix"));
+    };
+    let raw = decode_hex_cursor(hex)?;
+    if raw.len() < 25 {
+        return Err(ElmdbError::new(ErrorCode::InvalidArgument, "truncated opaque cursor"));
+    }
+    if &raw[0..16] != expected_plan_hash {
+        return Err(ElmdbError::new(
+            ErrorCode::InvalidArgument,
+            "opaque cursor does not match this query plan, order, or schema epoch",
+        ));
+    }
+    let kind = raw[16];
+    let key = EntityKey(u64::from_le_bytes(raw[17..25].try_into().expect("8")));
+    match (kind, expected_order) {
+        (CURSOR_KIND_ENTITY_KEY, OrderSpec::EntityKey(_)) => {
+            if raw.len() != 25 {
+                return Err(ElmdbError::new(ErrorCode::InvalidArgument, "corrupt entityKey cursor length"));
+            }
+            Ok(Cursor::EntityKey(key))
+        }
+        (CURSOR_KIND_SCORE, OrderSpec::Score(_)) => {
+            if raw.len() != 33 {
+                return Err(ElmdbError::new(ErrorCode::InvalidArgument, "corrupt score cursor length"));
+            }
+            let score = f64::from_bits(u64::from_le_bytes(raw[25..33].try_into().expect("8")));
+            if !score.is_finite() {
+                return Err(ElmdbError::new(ErrorCode::InvalidArgument, "score cursor contains non-finite score"));
+            }
+            Ok(Cursor::Score { score, key })
+        }
+        (CURSOR_KIND_FIELD, OrderSpec::Field { .. }) => {
+            let (value, consumed) = elmdb_wire::decode_value(&raw[25..])
+                .map_err(|_| ElmdbError::new(ErrorCode::InvalidArgument, "corrupt field cursor value"))?;
+            if 25 + consumed != raw.len() {
+                return Err(ElmdbError::new(ErrorCode::InvalidArgument, "trailing bytes in field cursor"));
+            }
+            Ok(Cursor::Field { value, key })
+        }
+        _ => Err(ElmdbError::new(ErrorCode::InvalidArgument, "opaque cursor kind does not match OrderSlice")),
+    }
+}
+
+fn encode_plan_next_cursor(root: &LogicalNode, cursor: Option<&Cursor>) -> Option<String> {
+    let cursor = cursor?;
+    let order_node = match root {
+        LogicalNode::Terminal { input, .. } => input.as_ref(),
+        other => other,
+    };
+    let LogicalNode::OrderSlice { input, order, .. } = order_node else {
+        return None;
+    };
+    let hash = plan_cursor_fingerprint(input, order);
+    Some(encode_opaque_cursor(&hash, cursor))
+}
+
 /// Converts an internal integer-ID `QueryResult` into an external string-ID `QueryAnswer`,
 /// using a per-response `EntityKey -> ext_id` cache so repeated `EntityRef` lookups do 1 LMDB read instead of N!
 pub fn materialize_query_answer<F>(
     schema: &CompiledSchema,
+    plan: &LogicalPlan,
     result: QueryResult,
     explain: Option<&ExplainPlan>,
+    next_cursor: Option<&Cursor>,
     mut resolve_key: F,
 ) -> Result<QueryAnswer>
 where
@@ -1938,7 +2125,8 @@ where
         .transpose()
         .map_err(|e| ElmdbError::new(ErrorCode::Internal, e.to_string()))?;
 
-    Ok(QueryAnswer { body, explain: explain_json })
+    let next_cursor = encode_plan_next_cursor(&plan.root, next_cursor);
+    Ok(QueryAnswer { body, explain: explain_json, next_cursor })
 }
 
 fn materialize_projected_row<F>(schema: &CompiledSchema, r: elmdb_query::ProjectedRow, lookup: &mut F) -> Result<Row>
@@ -1987,4 +2175,191 @@ where
         }
         other => canonical_to_json(other),
     })
+}
+
+#[cfg(test)]
+mod stack3_protocol_tests {
+    use super::*;
+    use elmdb_engine::{FieldId, IndexId, TypeId};
+    use elmdb_projections::{BuildState, IndexStatus as ProjIndexStatus};
+    use elmdb_query::{LogicalNode, OrderDir, OrderSpec, SourceSpec, TerminalSpec};
+    use elmdb_storage::SubDbPool;
+
+    #[test]
+    fn stack3_protocol_cursor_codec_index_status_and_bounds() {
+        // 1. `IndexStatus::from_proj` covers all 5 `BuildState` variants!
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "t".into(),
+            elmdb_engine::RawField { kind: elmdb_engine::RawFieldKind::String, optional: false, nullable: false },
+        );
+        let mut indexes = BTreeMap::new();
+        indexes.insert(
+            "i".into(),
+            elmdb_engine::RawIndex {
+                kind: elmdb_engine::RawIndexKind::Value { fields: vec!["t".into()], unique: false },
+            },
+        );
+        let mut types = BTreeMap::new();
+        types.insert("D".into(), elmdb_engine::RawType { fields, indexes, ..Default::default() });
+        let mut relations = BTreeMap::new();
+        relations.insert(
+            "r".into(),
+            elmdb_engine::RawRelation {
+                cardinality: elmdb_engine::Cardinality::ManyToMany,
+                acyclic: false,
+                weighted: false,
+                endpoints: vec![elmdb_engine::RawEndpoint { source: "D".into(), target: "D".into() }],
+                declared_by: None,
+            },
+        );
+        let mut pool = SubDbPool::default();
+        let (schema, _) =
+            elmdb_engine::CompiledSchema::compile(&elmdb_engine::RawSchema { types, relations }, None, &mut pool)
+                .unwrap();
+        let idx_id = schema.indexes[0].id;
+        let mk = |state: BuildState| {
+            IndexStatus::from_proj(&schema, &ProjIndexStatus { index_id: idx_id, name: "i".into(), slot: 0, state })
+        };
+        assert_eq!(mk(BuildState::Ready).state, "ready");
+        assert_eq!(mk(BuildState::Building { built_up_to: EntityKey(1), high_water: EntityKey(9) }).state, "building");
+        let reb = mk(BuildState::Rebuilding { built_up_to: EntityKey(2), high_water: EntityKey(10) });
+        assert_eq!(reb.state, "rebuilding");
+        assert_eq!(reb.built_up_to, Some(2));
+        assert_eq!(reb.high_water, Some(10));
+        let deg = mk(BuildState::Degraded { code: ErrorCode::Io, message: "disk".into() });
+        assert_eq!(deg.state, "degraded");
+        assert_eq!(deg.error.as_deref(), Some("disk"));
+        assert_eq!(mk(BuildState::Failed { code: ErrorCode::UniqueViolation, message: "dup".into() }).state, "failed");
+
+        // 2. Opaque cursor encode/decode/verify across EntityKey, Score, Field + all malformed cases!
+        let src = LogicalNode::Source(SourceSpec::Type { type_id: TypeId(1), include_trashed: false });
+        let ord_ek = OrderSpec::EntityKey(OrderDir::Asc);
+        let ord_sc = OrderSpec::Score(OrderDir::Desc);
+        let ord_f = OrderSpec::Field { field: FieldId(1), dir: OrderDir::Asc, locale: None };
+
+        let h_ek = plan_cursor_fingerprint(&src, &ord_ek);
+        let h_sc = plan_cursor_fingerprint(&src, &ord_sc);
+        let h_f = plan_cursor_fingerprint(&src, &ord_f);
+        assert_ne!(h_ek, h_sc);
+
+        let t_ek = encode_opaque_cursor(&h_ek, &Cursor::EntityKey(EntityKey(42)));
+        assert_eq!(decode_opaque_cursor(&t_ek, &h_ek, &ord_ek).unwrap(), Cursor::EntityKey(EntityKey(42)));
+        let t_sc = encode_opaque_cursor(&h_sc, &Cursor::Score { score: 1.25, key: EntityKey(7) });
+        assert_eq!(
+            decode_opaque_cursor(&t_sc, &h_sc, &ord_sc).unwrap(),
+            Cursor::Score { score: 1.25, key: EntityKey(7) }
+        );
+        let t_f = encode_opaque_cursor(
+            &h_f,
+            &Cursor::Field { value: CanonicalValue::String("hi".into()), key: EntityKey(3) },
+        );
+        assert_eq!(
+            decode_opaque_cursor(&t_f, &h_f, &ord_f).unwrap(),
+            Cursor::Field { value: CanonicalValue::String("hi".into()), key: EntityKey(3) }
+        );
+
+        // Malformed prefix, odd hex, bad hi/lo hex, truncated (<25B), wrong plan hash, wrong len, NaN score, corrupt field, trailing bytes, kind mismatch!
+        assert!(decode_opaque_cursor("bad:00", &h_ek, &ord_ek).is_err());
+        assert!(decode_hex_cursor("abc").is_err());
+        assert!(decode_hex_cursor("g0").is_err());
+        assert!(decode_hex_cursor("0g").is_err());
+        assert!(decode_opaque_cursor("ec1:001122", &h_ek, &ord_ek).is_err());
+        assert!(decode_opaque_cursor(&t_ek, &h_sc, &ord_ek).is_err());
+        assert!(decode_opaque_cursor(&format!("{t_ek}00"), &h_ek, &ord_ek).is_err());
+        assert!(decode_opaque_cursor(&format!("{t_sc}00"), &h_sc, &ord_sc).is_err());
+        let t_nan = encode_opaque_cursor(&h_sc, &Cursor::Score { score: f64::NAN, key: EntityKey(1) });
+        assert!(decode_opaque_cursor(&t_nan, &h_sc, &ord_sc).is_err());
+        assert!(decode_opaque_cursor(&format!("{t_f}ff"), &h_f, &ord_f).is_err());
+        // Corrupt field value tag (0xFE)
+        let mut bad_field_hex = t_f[..OPAQUE_CURSOR_PREFIX.len() + 25 * 2].to_string();
+        bad_field_hex.push_str("fe");
+        assert!(decode_opaque_cursor(&bad_field_hex, &h_f, &ord_f).is_err());
+        // Kind mismatch (entityKey token decoded with Score order, matching hash)
+        assert!(decode_opaque_cursor(&t_ek, &h_ek, &ord_sc).is_err());
+
+        // `encode_plan_next_cursor`: Terminal(OrderSlice), bare OrderSlice, non-OrderSlice, None!
+        let bare_os = LogicalNode::OrderSlice {
+            input: Box::new(src.clone()),
+            order: ord_ek.clone(),
+            after: None,
+            limit: Some(5),
+        };
+        let term_os = LogicalNode::Terminal { input: Box::new(bare_os.clone()), terminal: TerminalSpec::Ids };
+        let c = Cursor::EntityKey(EntityKey(5));
+        assert!(encode_plan_next_cursor(&term_os, Some(&c)).is_some());
+        assert!(encode_plan_next_cursor(&bare_os, Some(&c)).is_some());
+        assert!(encode_plan_next_cursor(&src, Some(&c)).is_none());
+        assert!(encode_plan_next_cursor(&term_os, None).is_none());
+
+        // 3. `compile_query_spec`: afterCursor combined with afterId / afterScore / afterValue rejected,
+        //    and exact boundary `iterations == 10_000` accepted!
+        let noop_res = |_: &str| Ok(Some(EntityKey(1)));
+        for (aid, asc, aval) in
+            [(Some("x".into()), None, None), (None, Some(1.0), None), (None, None, Some(serde_json::json!("v")))]
+        {
+            let err = compile_query_spec(
+                &schema,
+                &QuerySpec {
+                    source: QuerySource::Type { type_name: "D".into(), include_trashed: false },
+                    steps: vec![QueryStep::OrderSlice {
+                        by: "id".into(),
+                        field: None,
+                        dir: "asc".into(),
+                        locale: None,
+                        after_id: aid,
+                        after_score: asc,
+                        after_value: aval,
+                        after_cursor: Some(t_ek.clone()),
+                        limit: Some(5),
+                    }],
+                    terminal: Some(QueryTerminal::Ids),
+                    explain: false,
+                },
+                noop_res,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgument);
+        }
+        assert!(
+            compile_query_spec(
+                &schema,
+                &QuerySpec {
+                    source: QuerySource::Type { type_name: "D".into(), include_trashed: false },
+                    steps: vec![QueryStep::GraphPpr {
+                        rel_kinds: vec!["r".into()],
+                        weighted: false,
+                        seeds: vec![("x".into(), 1.0)],
+                        damping: 0.85,
+                        iterations: 10_000,
+                        tolerance: 1e-6,
+                    }],
+                    terminal: Some(QueryTerminal::Ids),
+                    explain: false,
+                },
+                noop_res,
+            )
+            .is_ok()
+        );
+        assert!(
+            compile_query_spec(
+                &schema,
+                &QuerySpec {
+                    source: QuerySource::Type { type_name: "D".into(), include_trashed: false },
+                    steps: vec![QueryStep::GraphLeiden {
+                        rel_kinds: vec!["r".into()],
+                        weighted: false,
+                        resolution: 1.0,
+                        seed: 1,
+                        iterations: 10_000,
+                    }],
+                    terminal: Some(QueryTerminal::Ids),
+                    explain: false,
+                },
+                noop_res,
+            )
+            .is_ok()
+        );
+        let _ = IndexId(0);
+    }
 }

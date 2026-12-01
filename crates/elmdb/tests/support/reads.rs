@@ -77,7 +77,7 @@ impl Workload {
     }
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, clippy::large_enum_variant)]
 pub enum RawReadOutput {
     Field(Option<CanonicalValue>),
     Query(elmdb::QueryAnswer),
@@ -158,6 +158,7 @@ impl Messages {
                         after_id: None,
                         after_score: None,
                         after_value: None,
+                        after_cursor: None,
                         limit: Some(50),
                     },
                 ],

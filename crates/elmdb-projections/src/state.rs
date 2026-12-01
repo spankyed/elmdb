@@ -53,8 +53,13 @@ pub enum BuildState {
     /// Background build is walking `(built_up_to, high_water]` in chunks.
     /// Foreground writes apply ONLY for `key <= built_up_to || key > high_water` (zero double-work!).
     Building { built_up_to: EntityKey, high_water: EntityKey },
+    /// Index requires a clean ping-pong rebuild (e.g., ICU collator/CLDR version stamp change).
+    /// Queries fall back to primary scan and foreground writes skip this index until rebuild swaps it in.
+    Rebuilding { built_up_to: EntityKey, high_water: EntityKey },
     /// Projection is fully caught up and maintained synchronously on every commit.
     Ready,
+    /// Build encountered repeated non-deterministic failures and was paused to avoid wedging maintenance.
+    Degraded { code: ErrorCode, message: String },
     /// Build encountered a fatal constraint violation (e.g., `UniqueViolation` on existing data).
     Failed { code: ErrorCode, message: String },
 }
@@ -66,7 +71,7 @@ impl BuildState {
         match *self {
             Self::Ready => true,
             Self::Building { built_up_to, high_water } => key <= built_up_to || key > high_water,
-            Self::Failed { .. } => false,
+            Self::Rebuilding { .. } | Self::Degraded { .. } | Self::Failed { .. } => false,
         }
     }
 
@@ -375,7 +380,8 @@ impl<'a, R: KvRead> KvMut for MemCheckTxn<'a, R> {
     }
 }
 
-/// Compares a live sub-DB cursor byte-for-byte against an expected rebuilt `BTreeMap`.
+/// Compares a live sub-DB cursor byte-for-byte against an expected rebuilt `BTreeMap` using
+/// constant-memory streaming merge-compare (never materializes the actual sub-DB into RAM!).
 pub(crate) fn diff_subdb_against_expected<R: KvRead>(
     txn: &R,
     db: Option<SubDbHandle>,
@@ -385,23 +391,20 @@ pub(crate) fn diff_subdb_against_expected<R: KvRead>(
     max_mismatches: usize,
 ) -> Result<Vec<IndexMismatch>> {
     let mut mismatches = Vec::new();
-    let mut actual_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    if let Some(handle) = db {
-        let mut cur = txn.cursor(handle)?;
-        let mut step = cur.first()?;
-        while let Some((k, v)) = step {
-            actual_entries.push((k.to_vec(), v.to_vec()));
-            step = cur.next()?;
-        }
-    }
-
+    let mut cur_opt = match db {
+        Some(handle) => Some(txn.cursor(handle)?),
+        None => None,
+    };
+    let mut act_cur = match cur_opt.as_mut() {
+        Some(cur) => cur.first()?,
+        None => None,
+    };
     let mut exp_iter = expected.iter().peekable();
-    let mut act_iter = actual_entries.iter().peekable();
 
     while mismatches.len() < max_mismatches {
-        match (exp_iter.peek(), act_iter.peek()) {
+        match (exp_iter.peek().copied(), act_cur) {
             (None, None) => break,
-            (Some(&(ek, _)), None) => {
+            (Some((ek, _)), None) => {
                 mismatches.push(IndexMismatch {
                     index_id,
                     index_name: index_name.to_owned(),
@@ -413,7 +416,7 @@ pub(crate) fn diff_subdb_against_expected<R: KvRead>(
                 });
                 exp_iter.next();
             }
-            (None, Some(&(ak, _))) => {
+            (None, Some((ak, _))) => {
                 mismatches.push(IndexMismatch {
                     index_id,
                     index_name: index_name.to_owned(),
@@ -423,11 +426,14 @@ pub(crate) fn diff_subdb_against_expected<R: KvRead>(
                         ak.first().copied().unwrap_or(0)
                     ),
                 });
-                act_iter.next();
+                act_cur = match cur_opt.as_mut() {
+                    Some(cur) => cur.next()?,
+                    None => None,
+                };
             }
-            (Some(&(ek, ev)), Some(&(ak, av))) => match ek.cmp(ak) {
+            (Some((ek, ev)), Some((ak, av))) => match ek.as_slice().cmp(ak) {
                 std::cmp::Ordering::Equal => {
-                    if ev != av {
+                    if ev.as_slice() != av {
                         mismatches.push(IndexMismatch {
                             index_id,
                             index_name: index_name.to_owned(),
@@ -440,7 +446,10 @@ pub(crate) fn diff_subdb_against_expected<R: KvRead>(
                         });
                     }
                     exp_iter.next();
-                    act_iter.next();
+                    act_cur = match cur_opt.as_mut() {
+                        Some(cur) => cur.next()?,
+                        None => None,
+                    };
                 }
                 std::cmp::Ordering::Less => {
                     mismatches.push(IndexMismatch {
@@ -464,7 +473,10 @@ pub(crate) fn diff_subdb_against_expected<R: KvRead>(
                             ak.first().copied().unwrap_or(0)
                         ),
                     });
-                    act_iter.next();
+                    act_cur = match cur_opt.as_mut() {
+                        Some(cur) => cur.next()?,
+                        None => None,
+                    };
                 }
             },
         }

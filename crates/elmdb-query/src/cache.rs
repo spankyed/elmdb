@@ -297,7 +297,6 @@ pub struct CachedStrategy {
     pub use_count_pushdown: bool,
     pub use_index_order: Option<IndexId>,
     pub use_trigram_index: Option<IndexId>,
-    pub compound_bound_cols: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

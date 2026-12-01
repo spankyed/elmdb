@@ -707,6 +707,7 @@ dependencies = [
  "elmdb-wire",
  "icu_collator",
  "icu_locale_core",
+ "libm",
  "proptest",
  "roaring",
  "rust-stemmers",

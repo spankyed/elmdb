@@ -1935,18 +1935,30 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
         delta: &EntityDelta,
     ) -> Result<()> {
         let was_live = delta.before.as_ref().is_some_and(|r| !r.header.is_trashed());
+        let source_changed = delta.before.is_some() && def.field_mask().intersects(&delta.changed_fields);
         match &delta.after {
             None => {
                 // Entity permanently destroyed -> delete both primary embeddings and derived HNSW entries.
                 remove_all_chunks_for_entity(txn, dbs, db, def, delta.key, true)?;
             }
             Some(row) if row.header.is_trashed() => {
-                // Entity soft-trashed -> tombstone HNSW/live_map while PRESERVING `dbs.embeddings` for Restore!
-                remove_all_chunks_for_entity(txn, dbs, db, def, delta.key, false)?;
+                // Entity soft-trashed -> preserve `dbs.embeddings` for Restore ONLY when declared source
+                // fields did not also change in this batch (or while already trashed).
+                remove_all_chunks_for_entity(txn, dbs, db, def, delta.key, source_changed)?;
             }
             Some(_) if !was_live && delta.before.is_some() => {
-                // Entity restored from trash -> re-enqueue preserved primary embeddings!
-                restore_chunks_for_entity(txn, dbs, db, def, delta.key)?;
+                if source_changed {
+                    // Restored from trash AND source field edited in same batch -> retire stale embeddings!
+                    remove_all_chunks_for_entity(txn, dbs, db, def, delta.key, true)?;
+                } else {
+                    // Entity restored from trash unchanged -> re-enqueue preserved primary embeddings!
+                    restore_chunks_for_entity(txn, dbs, db, def, delta.key)?;
+                }
+            }
+            Some(_) if was_live && source_changed => {
+                // Declared vector source field changed on a live entity -> retire stale embeddings
+                // and tombstone HNSW/live_map entries until the caller supplies fresh embeddings.
+                remove_all_chunks_for_entity(txn, dbs, db, def, delta.key, true)?;
             }
             Some(_) => {}
         }
@@ -2041,16 +2053,48 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
         def: &IndexDef,
         db: Option<SubDbHandle>,
     ) -> Result<Vec<IndexMismatch>> {
+        const MAX_MISMATCHES: usize = 16;
         let mut mismatches = Vec::new();
+        let push_mismatch = |mismatches: &mut Vec<IndexMismatch>, detail: String| {
+            if mismatches.len() < MAX_MISMATCHES {
+                mismatches.push(IndexMismatch { index_id: def.id, index_name: def.name.clone(), detail });
+            }
+        };
         let Some(db) = db else {
-            mismatches.push(IndexMismatch {
-                index_id: def.id,
-                index_name: def.name.clone(),
-                detail: "vector sub-DB missing".into(),
-            });
+            push_mismatch(&mut mismatches, "vector sub-DB missing".into());
             return Ok(mismatches);
         };
-        let meta = load_meta_or_init(txn, db, def)?;
+        let IndexKind::Vector { dims: schema_dims, quantization: schema_quant, .. } = &def.kind else {
+            push_mismatch(&mut mismatches, "index kind is not Vector".into());
+            return Ok(mismatches);
+        };
+        let expected_quant = Quantization::parse(schema_quant)?;
+        let meta = match txn.get(db, &[TAG_META])? {
+            Some(raw) => match HnswMeta::decode(raw) {
+                Ok(m) => m,
+                Err(e) => {
+                    push_mismatch(&mut mismatches, format!("corrupt HNSW meta: {}", e.message));
+                    return Ok(mismatches);
+                }
+            },
+            None => {
+                if txn.entries(db)? > 0 {
+                    push_mismatch(&mut mismatches, "HNSW TAG_META missing in non-empty sub-DB".into());
+                    return Ok(mismatches);
+                }
+                HnswMeta::new(*schema_dims, expected_quant, 0)
+            }
+        };
+        if meta.dims != *schema_dims || meta.quantization != expected_quant {
+            push_mismatch(
+                &mut mismatches,
+                format!(
+                    "HNSW meta mismatch: got ({}, {:?}), schema expects ({}, {:?})",
+                    meta.dims, meta.quantization, schema_dims, expected_quant
+                ),
+            );
+            return Ok(mismatches);
+        }
         let dims = meta.dims as usize;
 
         // 1. Collect all primary embeddings for LIVE entities of `def.type_id` under `def.id`.
@@ -2076,9 +2120,10 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
             }
         }
 
-        // 2. Verify `TAG_LIVE_MAP` matches `primary` 1-to-1 and every drained `node_id` resolves cleanly!
+        // 2. Verify `TAG_LIVE_MAP` matches `primary` 1-to-1 and track drained vs pending mappings.
         let mut live_map_count = 0usize;
-        let mut drained_count = 0u64;
+        let mut live_nodes_by_id: FxHashMap<u32, (EntityKey, u32, u64)> = FxHashMap::default();
+        let mut expected_pending: FxHashMap<(EntityKey, u32), u64> = FxHashMap::default();
         {
             let mut cur = txn.cursor(db)?;
             let mut step = cur.seek_ge(&[TAG_LIVE_MAP])?;
@@ -2087,42 +2132,33 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
                     break;
                 }
                 if k.len() != 13 {
-                    mismatches.push(IndexMismatch {
-                        index_id: def.id,
-                        index_name: def.name.clone(),
-                        detail: "corrupt live_map key".into(),
-                    });
+                    push_mismatch(&mut mismatches, "corrupt live_map key".into());
                     return Ok(mismatches);
                 }
                 let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
                 let chunk = u32::from_be_bytes(k[9..13].try_into().expect("4"));
-                let lm = LiveMapping::decode(v)?;
+                let lm = match LiveMapping::decode(v) {
+                    Ok(lm) => lm,
+                    Err(e) => {
+                        push_mismatch(&mut mismatches, format!("corrupt live_map value: {}", e.message));
+                        return Ok(mismatches);
+                    }
+                };
                 live_map_count += 1;
                 if primary.get(&(ek, chunk)) != Some(&lm.vec_gen) {
-                    mismatches.push(IndexMismatch {
-                        index_id: def.id,
-                        index_name: def.name.clone(),
-                        detail: format!("live_map generation mismatch for ({ek:?}, {chunk})"),
-                    });
+                    push_mismatch(&mut mismatches, format!("live_map generation mismatch for ({ek:?}, {chunk})"));
                 }
                 if let Some(nid) = lm.node_id {
-                    drained_count += 1;
-                    let node = load_node(txn, db, nid, dims)?;
-                    if node.entity != ek || node.chunk != chunk || node.vec_gen != lm.vec_gen {
-                        mismatches.push(IndexMismatch {
-                            index_id: def.id,
-                            index_name: def.name.clone(),
-                            detail: format!("HNSW node {nid} metadata mismatch for ({ek:?}, {chunk})"),
-                        });
+                    if let Some(prev) = live_nodes_by_id.insert(nid, (ek, chunk, lm.vec_gen)) {
+                        push_mismatch(
+                            &mut mismatches,
+                            format!("duplicate live_map reference to HNSW node {nid} ({prev:?} vs ({ek:?}, {chunk}))"),
+                        );
                     }
-                } else if txn.get(db, &pending_key(ek, chunk))?.is_none() {
-                    mismatches.push(IndexMismatch {
-                        index_id: def.id,
-                        index_name: def.name.clone(),
-                        detail: format!("un-drained vector ({ek:?}, {chunk}) missing from vec_pending"),
-                    });
+                } else {
+                    expected_pending.insert((ek, chunk), lm.vec_gen);
                 }
-                if mismatches.len() >= 16 {
+                if mismatches.len() >= MAX_MISMATCHES {
                     return Ok(mismatches);
                 }
                 step = cur.next()?;
@@ -2130,19 +2166,246 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
         }
 
         if live_map_count != primary.len() {
-            mismatches.push(IndexMismatch {
-                index_id: def.id,
-                index_name: def.name.clone(),
-                detail: format!("live_map count {live_map_count} != primary embeddings count {}", primary.len()),
-            });
+            push_mismatch(
+                &mut mismatches,
+                format!("live_map count {live_map_count} != primary embeddings count {}", primary.len()),
+            );
         }
-        if drained_count != meta.live_nodes {
-            mismatches.push(IndexMismatch {
-                index_id: def.id,
-                index_name: def.name.clone(),
-                detail: format!("meta.live_nodes {} != actual drained count {drained_count}", meta.live_nodes),
-            });
+
+        // 3. Scan every `TAG_NODES` entry: validate payload/quantization/level/degree/self-loops,
+        //    live/dead counts, neighbor target existence & layer bounds, and entry-point reachability.
+        let mut all_node_levels: FxHashMap<u32, u8> = FxHashMap::default();
+        let mut all_neighbors: FxHashMap<u32, Vec<Vec<u32>>> = FxHashMap::default();
+        let mut actual_live_nodes = 0u64;
+        let mut actual_dead_nodes = 0u64;
+        {
+            let mut cur = txn.cursor(db)?;
+            let mut step = cur.seek_ge(&[TAG_NODES])?;
+            while let Some((k, v)) = step {
+                if k.first() != Some(&TAG_NODES) {
+                    break;
+                }
+                if k.len() != 5 {
+                    push_mismatch(&mut mismatches, format!("corrupt HNSW node key len {}", k.len()));
+                    return Ok(mismatches);
+                }
+                let nid = u32::from_be_bytes(k[1..5].try_into().expect("4"));
+                if nid >= meta.next_node_id {
+                    push_mismatch(
+                        &mut mismatches,
+                        format!("HNSW node {nid} >= meta.next_node_id {}", meta.next_node_id),
+                    );
+                }
+                let node = match PackedHnswNode::decode(v, dims) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        push_mismatch(&mut mismatches, format!("corrupt HNSW node {nid}: {}", e.message));
+                        if mismatches.len() >= MAX_MISMATCHES {
+                            return Ok(mismatches);
+                        }
+                        step = cur.next()?;
+                        continue;
+                    }
+                };
+                let quant_matches = matches!(
+                    (&node.vec, meta.quantization),
+                    (QuantVec::Sq8 { .. }, Quantization::Sq8)
+                        | (QuantVec::Sq4 { .. }, Quantization::Sq4)
+                        | (QuantVec::F16(_), Quantization::F16)
+                        | (QuantVec::F32(_), Quantization::F32)
+                );
+                if !quant_matches {
+                    push_mismatch(&mut mismatches, format!("HNSW node {nid} quantization mismatch"));
+                }
+                if node.level > meta.max_level {
+                    push_mismatch(
+                        &mut mismatches,
+                        format!("HNSW node {nid} level {} > meta.max_level {}", node.level, meta.max_level),
+                    );
+                }
+                if let Some(&(ek, chunk, vec_gen)) = live_nodes_by_id.get(&nid) {
+                    if node.entity != ek || node.chunk != chunk || node.vec_gen != vec_gen {
+                        push_mismatch(
+                            &mut mismatches,
+                            format!("HNSW node {nid} metadata mismatch for ({ek:?}, {chunk})"),
+                        );
+                    } else {
+                        actual_live_nodes += 1;
+                    }
+                } else {
+                    actual_dead_nodes += 1;
+                }
+                for (l, layer) in node.neighbors.iter().enumerate() {
+                    let max_deg = if l == 0 { HNSW_M0 } else { HNSW_M };
+                    if layer.len() > max_deg {
+                        push_mismatch(
+                            &mut mismatches,
+                            format!("HNSW node {nid} layer {l} degree {} exceeds cap {max_deg}", layer.len()),
+                        );
+                    }
+                    let mut seen_nb = FxHashSet::default();
+                    for &nb in layer {
+                        if nb == nid {
+                            push_mismatch(&mut mismatches, format!("HNSW node {nid} has self-loop at layer {l}"));
+                        }
+                        if !seen_nb.insert(nb) {
+                            push_mismatch(
+                                &mut mismatches,
+                                format!("HNSW node {nid} has duplicate neighbor {nb} at layer {l}"),
+                            );
+                        }
+                    }
+                }
+                all_node_levels.insert(nid, node.level);
+                all_neighbors.insert(nid, node.neighbors);
+                if mismatches.len() >= MAX_MISMATCHES {
+                    return Ok(mismatches);
+                }
+                step = cur.next()?;
+            }
         }
+
+        // Verify every live_map node_id actually existed in TAG_NODES.
+        for (&nid, &(ek, chunk, _)) in &live_nodes_by_id {
+            if !all_node_levels.contains_key(&nid) {
+                push_mismatch(&mut mismatches, format!("live_map ({ek:?}, {chunk}) points to missing HNSW node {nid}"));
+            }
+        }
+        if actual_live_nodes != meta.live_nodes {
+            push_mismatch(
+                &mut mismatches,
+                format!("meta.live_nodes {} != actual live nodes {actual_live_nodes}", meta.live_nodes),
+            );
+        }
+        if actual_dead_nodes != meta.dead_nodes {
+            push_mismatch(
+                &mut mismatches,
+                format!("meta.dead_nodes {} != actual dead nodes {actual_dead_nodes}", meta.dead_nodes),
+            );
+        }
+
+        // Verify all neighbor pointers resolve to existing nodes with `target_level >= layer`.
+        'edges: for (&nid, layers) in &all_neighbors {
+            for (l, layer) in layers.iter().enumerate() {
+                for &nb in layer {
+                    match all_node_levels.get(&nb) {
+                        None => push_mismatch(
+                            &mut mismatches,
+                            format!("HNSW node {nid} layer {l} has dangling neighbor {nb}"),
+                        ),
+                        Some(&nb_level) if (nb_level as usize) < l => push_mismatch(
+                            &mut mismatches,
+                            format!("HNSW node {nid} layer {l} points to neighbor {nb} with level {nb_level}"),
+                        ),
+                        Some(_) => {}
+                    }
+                    if mismatches.len() >= MAX_MISMATCHES {
+                        break 'edges;
+                    }
+                }
+            }
+        }
+
+        // Verify entry point & Layer-0 structural connectivity invariant:
+        // `insert_hnsw_node` connects every newly inserted node to at least one existing Layer-0 neighbor,
+        // so in any graph with >1 node every node has out-degree >= 1 on Layer 0 (while asymmetric
+        // diversity pruning can legitimately drop a node's incoming edges).
+        match meta.entry_point {
+            None => {
+                if !all_node_levels.is_empty() {
+                    push_mismatch(
+                        &mut mismatches,
+                        format!("meta.entry_point is None but {} HNSW nodes exist", all_node_levels.len()),
+                    );
+                }
+            }
+            Some(ep) => match all_node_levels.get(&ep) {
+                None => push_mismatch(&mut mismatches, format!("meta.entry_point {ep} missing from TAG_NODES")),
+                Some(&ep_level) => {
+                    if ep_level != meta.max_level {
+                        push_mismatch(
+                            &mut mismatches,
+                            format!("meta.entry_point {ep} level {ep_level} != meta.max_level {}", meta.max_level),
+                        );
+                    }
+                    if all_node_levels.len() > 1 {
+                        for (&nid, layers) in &all_neighbors {
+                            if layers.first().is_none_or(Vec::is_empty) {
+                                push_mismatch(
+                                    &mut mismatches,
+                                    format!("HNSW node {nid} is isolated (empty layer 0) in multi-node graph"),
+                                );
+                                if mismatches.len() >= MAX_MISMATCHES {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        }
+
+        // 4. Scan ALL `TAG_PENDING` entries and verify exact parity with `meta.pending_count` and `TAG_LIVE_MAP`.
+        let mut actual_pending_count = 0u64;
+        let mut seen_pending_upserts: FxHashSet<(EntityKey, u32)> = FxHashSet::default();
+        {
+            let mut cur = txn.cursor(db)?;
+            let mut step = cur.seek_ge(&[TAG_PENDING])?;
+            while let Some((k, v)) = step {
+                if k.first() != Some(&TAG_PENDING) {
+                    break;
+                }
+                if k.len() != 13 {
+                    push_mismatch(&mut mismatches, format!("corrupt vec_pending key len {}", k.len()));
+                    return Ok(mismatches);
+                }
+                let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
+                let chunk = u32::from_be_bytes(k[9..13].try_into().expect("4"));
+                actual_pending_count += 1;
+                match PendingOp::decode(v) {
+                    Ok(PendingOp::Upsert(gen_id)) => {
+                        if expected_pending.get(&(ek, chunk)) != Some(&gen_id) {
+                            push_mismatch(
+                                &mut mismatches,
+                                format!("vec_pending upsert ({ek:?}, {chunk}, gen={gen_id}) does not match live_map"),
+                            );
+                        } else {
+                            seen_pending_upserts.insert((ek, chunk));
+                        }
+                    }
+                    Ok(PendingOp::Delete) => {
+                        if expected_pending.contains_key(&(ek, chunk)) {
+                            push_mismatch(
+                                &mut mismatches,
+                                format!("vec_pending delete ({ek:?}, {chunk}) conflicts with undrained live_map"),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        push_mismatch(&mut mismatches, format!("corrupt vec_pending value: {}", e.message));
+                    }
+                }
+                if mismatches.len() >= MAX_MISMATCHES {
+                    return Ok(mismatches);
+                }
+                step = cur.next()?;
+            }
+        }
+        for &(ek, chunk) in expected_pending.keys() {
+            if !seen_pending_upserts.contains(&(ek, chunk)) {
+                push_mismatch(&mut mismatches, format!("un-drained vector ({ek:?}, {chunk}) missing from vec_pending"));
+                if mismatches.len() >= MAX_MISMATCHES {
+                    break;
+                }
+            }
+        }
+        if actual_pending_count != meta.pending_count {
+            push_mismatch(
+                &mut mismatches,
+                format!("meta.pending_count {} != actual pending entries {actual_pending_count}", meta.pending_count),
+            );
+        }
+
         Ok(mismatches)
     }
 }
@@ -2385,5 +2648,376 @@ mod phase3_hnsw_unit_tests {
         assert_eq!(res_1hop[0].0, EntityKey(10), "1-hop alone must be trapped behind high-dist filtered bridge");
         let res_2hop = search_layer_beam_filtered(&ro, db, &q, 0, 1, 4096, Some(&allowed), true, true).unwrap();
         assert_eq!(res_2hop[0].0, EntityKey(30), "ACORN 2-hop must bridge past filtered node to exact target");
+    }
+
+    #[test]
+    fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
+        use elmdb_engine::{Engine, RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
+        use elmdb_projections::{BuildPolicy, ProjectionRegistry};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DbFlags, DurabilityMode, KvRead};
+        use elmdb_wire::{CanonicalValue, EntityTarget, WireOp};
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        let make_vec_engine = || {
+            let reg = Arc::new(
+                ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange).with_external(Arc::new(VectorProjection)),
+            );
+            let (eng, _) = Engine::open_with_projections(
+                SimKvStore::new(SimKvConfig::default()),
+                SimVfs::new(BootId([0x88; 16])),
+                SimClock::new(1_700_000_000_000),
+                PathBuf::from("/sim-hnsw-check"),
+                DurabilityMode::Unsafe,
+                Arc::clone(&reg) as _,
+            )
+            .unwrap();
+            let mut fields = BTreeMap::new();
+            fields.insert("title".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+            fields.insert("note".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+            let mut indexes = BTreeMap::new();
+            indexes.insert(
+                "emb".into(),
+                RawIndex {
+                    kind: RawIndexKind::Vector { fields: vec!["title".into()], dims: 4, quantization: "sq8".into() },
+                },
+            );
+            let mut types = BTreeMap::new();
+            types.insert("Doc".into(), RawType { fields, indexes, ..Default::default() });
+            eng.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+            eng.execute_batch(&[
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("d1".into()),
+                    fields: vec![("title".into(), CanonicalValue::String("one".into()))],
+                },
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("d2".into()),
+                    fields: vec![("title".into(), CanonicalValue::String("two".into()))],
+                },
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("d3".into()),
+                    fields: vec![("title".into(), CanonicalValue::String("three".into()))],
+                },
+            ])
+            .unwrap();
+            let idx_id = eng.schema().indexes[0].id;
+            let k1 = eng.get_row("d1").unwrap().unwrap().key;
+            let k2 = eng.get_row("d2").unwrap().unwrap().key;
+            let k3 = eng.get_row("d3").unwrap().unwrap().key;
+            set_entity_embeddings(&eng, idx_id, k1, &[vec![1.0, 0.0, 0.0, 0.0]]).unwrap();
+            set_entity_embeddings(&eng, idx_id, k2, &[vec![0.0, 1.0, 0.0, 0.0]]).unwrap();
+            set_entity_embeddings(&eng, idx_id, k3, &[vec![0.0, 0.0, 1.0, 0.0]]).unwrap();
+            crate::flush(&eng, idx_id).unwrap();
+            (eng, reg, idx_id, k1, k2, k3)
+        };
+
+        // 1. P1 #2: `[Patch(source), Trash]` + later `Restore`, and `[Restore, Patch(source)]` retire stale embeddings,
+        //    whereas plain `Trash` -> `Restore` WITHOUT source edit preserves and restores them!
+        {
+            let (eng, reg, idx_id, k1, k2, k3) = make_vec_engine();
+            // d1: plain Trash -> Restore preserves primary embedding!
+            eng.execute_batch(&[WireOp::Trash { target: EntityTarget::ExternalId("d1".into()) }]).unwrap();
+            eng.execute_batch(&[WireOp::Restore { target: EntityTarget::ExternalId("d1".into()) }]).unwrap();
+            crate::flush(&eng, idx_id).unwrap();
+            let (ro, _) = eng.begin_read_pinned().unwrap();
+            assert!(!crate::read_entity_embeddings(&ro, &eng.dbs(), idx_id, k1, 4).unwrap().is_empty());
+            drop(ro);
+
+            // d2: `[Patch(title), Trash]` in one batch -> deletes stale primary embedding so Restore does NOT bring it back!
+            eng.execute_batch(&[
+                WireOp::Patch {
+                    target: EntityTarget::ExternalId("d2".into()),
+                    fields: vec![("title".into(), CanonicalValue::String("two-edited".into()))],
+                },
+                WireOp::Trash { target: EntityTarget::ExternalId("d2".into()) },
+            ])
+            .unwrap();
+            eng.execute_batch(&[WireOp::Restore { target: EntityTarget::ExternalId("d2".into()) }]).unwrap();
+            crate::flush(&eng, idx_id).unwrap();
+            let (ro, _) = eng.begin_read_pinned().unwrap();
+            assert!(crate::read_entity_embeddings(&ro, &eng.dbs(), idx_id, k2, 4).unwrap().is_empty());
+            drop(ro);
+
+            // d3: `Trash`, then `[Restore, Patch(title)]` in one batch -> retires stale pre-trash embedding!
+            eng.execute_batch(&[WireOp::Trash { target: EntityTarget::ExternalId("d3".into()) }]).unwrap();
+            eng.execute_batch(&[
+                WireOp::Restore { target: EntityTarget::ExternalId("d3".into()) },
+                WireOp::Patch {
+                    target: EntityTarget::ExternalId("d3".into()),
+                    fields: vec![("title".into(), CanonicalValue::String("three-edited".into()))],
+                },
+            ])
+            .unwrap();
+            crate::flush(&eng, idx_id).unwrap();
+            let (ro, _) = eng.begin_read_pinned().unwrap();
+            assert!(crate::read_entity_embeddings(&ro, &eng.dbs(), idx_id, k3, 4).unwrap().is_empty());
+            drop(ro);
+            assert!(reg.check(&eng, None).unwrap().is_ok());
+        }
+
+        // 2. Comprehensive `VectorProjection::check_index` corruption sensitivity!
+        type HnswMutateFn<'a> = &'a dyn Fn(
+            &mut elmdb_storage::GatedWriteTxn<'_, SimKvStore, SimVfs>,
+            SubDbHandle,
+            &elmdb_engine::IndexDef,
+            EntityKey,
+            EntityKey,
+        );
+        let check_corrupt = |mutate: HnswMutateFn<'_>| -> Vec<elmdb_projections::IndexMismatch> {
+            let (eng, reg, _, k1, k2, _) = make_vec_engine();
+            assert!(reg.check(&eng, None).unwrap().is_ok());
+            eng.run_maintenance_write(|txn, sc, _dbs| {
+                let def = &sc.indexes[0];
+                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                mutate(txn, db, def, k1, k2);
+                Ok(())
+            })
+            .unwrap();
+            reg.check(&eng, None).unwrap().mismatches
+        };
+
+        // db == None and non-Vector kind directly on VectorProjection::check_index
+        {
+            let (eng, _, _, _, _, _) = make_vec_engine();
+            let (ro, sc) = eng.begin_read_pinned().unwrap();
+            let mut bad_def = sc.indexes[0].clone();
+            assert!(
+                <VectorProjection as ExternalProjection<SimKvStore, SimVfs>>::check_index(
+                    &VectorProjection,
+                    &ro,
+                    &sc,
+                    &eng.dbs(),
+                    &bad_def,
+                    None
+                )
+                .unwrap()[0]
+                    .detail
+                    .contains("missing")
+            );
+            bad_def.kind = elmdb_engine::IndexKind::Value { fields: vec![elmdb_engine::FieldId(1)], unique: false };
+            let db = eng.gate().open_subdb_ro(&ro, &sc.indexes[0].subdb_slot().name(), DbFlags::DEFAULT).unwrap();
+            assert!(
+                <VectorProjection as ExternalProjection<SimKvStore, SimVfs>>::check_index(
+                    &VectorProjection,
+                    &ro,
+                    &sc,
+                    &eng.dbs(),
+                    &bad_def,
+                    db
+                )
+                .unwrap()[0]
+                    .detail
+                    .contains("not Vector")
+            );
+        }
+
+        // Corrupt meta, missing meta in non-empty sub-DB, meta dims mismatch
+        assert!(
+            check_corrupt(&|t, db, _, _, _| {
+                t.put(db, &[TAG_META], b"short").unwrap();
+            })[0]
+                .detail
+                .contains("corrupt HNSW meta")
+        );
+        assert!(
+            check_corrupt(&|t, db, _, _, _| {
+                t.del(db, &[TAG_META]).unwrap();
+            })[0]
+                .detail
+                .contains("TAG_META missing")
+        );
+        assert!(
+            check_corrupt(&|t, db, def, _, _| {
+                let mut m = load_meta_or_init(t, db, def).unwrap();
+                m.dims = 8;
+                t.put(db, &[TAG_META], &m.encode()).unwrap();
+            })[0]
+                .detail
+                .contains("HNSW meta mismatch")
+        );
+
+        // Corrupt live_map key/value, duplicate node_id reference, missing target node
+        assert!(
+            check_corrupt(&|t, db, _, _, _| {
+                t.put(db, &[TAG_LIVE_MAP, 1, 2], b"x").unwrap();
+            })[0]
+                .detail
+                .contains("corrupt live_map key")
+        );
+        assert!(
+            check_corrupt(&|t, db, _, k1, _| {
+                t.put(db, &live_map_key(k1, 0), b"x").unwrap();
+            })[0]
+                .detail
+                .contains("corrupt live_map value")
+        );
+        assert!(
+            check_corrupt(&|t, db, _, k1, k2| {
+                let lm1 = LiveMapping::decode(t.get(db, &live_map_key(k1, 0)).unwrap().unwrap()).unwrap();
+                let mut lm2 = LiveMapping::decode(t.get(db, &live_map_key(k2, 0)).unwrap().unwrap()).unwrap();
+                lm2.node_id = lm1.node_id;
+                t.put(db, &live_map_key(k2, 0), &lm2.encode()).unwrap();
+            })
+            .iter()
+            .any(|m| m.detail.contains("duplicate live_map"))
+        );
+        assert!(
+            check_corrupt(&|t, db, _, k1, _| {
+                let mut lm1 = LiveMapping::decode(t.get(db, &live_map_key(k1, 0)).unwrap().unwrap()).unwrap();
+                lm1.node_id = Some(999);
+                t.put(db, &live_map_key(k1, 0), &lm1.encode()).unwrap();
+            })
+            .iter()
+            .any(|m| m.detail.contains("missing HNSW node"))
+        );
+
+        // Corrupt TAG_NODES key/value, nid >= next_node_id, quantization mismatch, level > max_level, metadata mismatch
+        assert!(
+            check_corrupt(&|t, db, _, _, _| {
+                t.put(db, &[TAG_NODES, 1], b"x").unwrap();
+            })[0]
+                .detail
+                .contains("corrupt HNSW node key")
+        );
+        assert!(
+            check_corrupt(&|t, db, _, _, _| {
+                t.put(db, &node_key(0), b"bad").unwrap();
+            })
+            .iter()
+            .any(|m| m.detail.contains("corrupt HNSW node 0"))
+        );
+        assert!(
+            check_corrupt(&|t, db, def, _, _| {
+                let mut m = load_meta_or_init(t, db, def).unwrap();
+                m.next_node_id = 1;
+                t.put(db, &[TAG_META], &m.encode()).unwrap();
+            })
+            .iter()
+            .any(|m| m.detail.contains("next_node_id"))
+        );
+        assert!(
+            check_corrupt(&|t, db, _, _, _| {
+                let mut n = load_node(t, db, 0, 4).unwrap();
+                n.vec = QuantVec::from_f32(&[1.0, 0.0, 0.0, 0.0], Quantization::Sq4);
+                t.put(db, &node_key(0), &n.encode()).unwrap();
+            })
+            .iter()
+            .any(|m| m.detail.contains("quantization mismatch"))
+        );
+        assert!(
+            check_corrupt(&|t, db, _, _, _| {
+                let mut n = load_node(t, db, 0, 4).unwrap();
+                n.level = 5;
+                n.neighbors = vec![vec![1], vec![], vec![], vec![], vec![], vec![]];
+                t.put(db, &node_key(0), &n.encode()).unwrap();
+            })
+            .iter()
+            .any(|m| m.detail.contains("meta.max_level"))
+        );
+        assert!(
+            check_corrupt(&|t, db, _, _, _| {
+                let mut n = load_node(t, db, 0, 4).unwrap();
+                n.chunk = 77;
+                t.put(db, &node_key(0), &n.encode()).unwrap();
+            })
+            .iter()
+            .any(|m| m.detail.contains("metadata mismatch"))
+        );
+
+        // Degree cap exceeded, self-loop, duplicate neighbor, dangling neighbor, isolated node, entry_point corruptions
+        assert!(
+            check_corrupt(&|t, db, _, _, _| {
+                let mut n = load_node(t, db, 0, 4).unwrap();
+                n.neighbors[0] = (0..=(HNSW_M0 as u32)).collect();
+                t.put(db, &node_key(0), &n.encode()).unwrap();
+            })
+            .iter()
+            .any(|m| m.detail.contains("exceeds cap"))
+        );
+        assert!(
+            check_corrupt(&|t, db, _, _, _| {
+                let mut n = load_node(t, db, 0, 4).unwrap();
+                n.neighbors[0] = vec![0, 1, 1, 777];
+                t.put(db, &node_key(0), &n.encode()).unwrap();
+            })
+            .len()
+                >= 3
+        );
+        assert!(
+            check_corrupt(&|t, db, _, _, _| {
+                let mut n = load_node(t, db, 0, 4).unwrap();
+                n.neighbors[0].clear();
+                t.put(db, &node_key(0), &n.encode()).unwrap();
+            })
+            .iter()
+            .any(|m| m.detail.contains("isolated"))
+        );
+        assert!(
+            check_corrupt(&|t, db, def, _, _| {
+                let mut m = load_meta_or_init(t, db, def).unwrap();
+                m.entry_point = None;
+                t.put(db, &[TAG_META], &m.encode()).unwrap();
+            })
+            .iter()
+            .any(|m| m.detail.contains("entry_point is None"))
+        );
+        assert!(
+            check_corrupt(&|t, db, def, _, _| {
+                let mut m = load_meta_or_init(t, db, def).unwrap();
+                m.entry_point = Some(999);
+                t.put(db, &[TAG_META], &m.encode()).unwrap();
+            })
+            .iter()
+            .any(|m| m.detail.contains("entry_point 999 missing"))
+        );
+        assert!(
+            check_corrupt(&|t, db, def, _, _| {
+                let mut m = load_meta_or_init(t, db, def).unwrap();
+                m.max_level = 7;
+                t.put(db, &[TAG_META], &m.encode()).unwrap();
+            })
+            .iter()
+            .any(|m| m.detail.contains("!= meta.max_level"))
+        );
+
+        // TAG_PENDING corruptions: bad key, bad value, missing pending for undrained live_map, Delete conflict, count mismatch
+        assert!(
+            check_corrupt(&|t, db, _, _, _| {
+                t.put(db, &[TAG_PENDING, 1], b"x").unwrap();
+            })[0]
+                .detail
+                .contains("corrupt vec_pending key")
+        );
+        assert!(
+            check_corrupt(&|t, db, _, k1, _| {
+                t.put(db, &pending_key(k1, 0), &[0xFF]).unwrap();
+            })
+            .iter()
+            .any(|m| m.detail.contains("corrupt vec_pending value"))
+        );
+        assert!(
+            check_corrupt(&|t, db, _, k1, _| {
+                let mut lm = LiveMapping::decode(t.get(db, &live_map_key(k1, 0)).unwrap().unwrap()).unwrap();
+                lm.node_id = None;
+                t.put(db, &live_map_key(k1, 0), &lm.encode()).unwrap();
+            })
+            .iter()
+            .any(|m| m.detail.contains("missing from vec_pending"))
+        );
+        assert!(
+            check_corrupt(&|t, db, _, k1, _| {
+                let mut lm = LiveMapping::decode(t.get(db, &live_map_key(k1, 0)).unwrap().unwrap()).unwrap();
+                lm.node_id = None;
+                t.put(db, &live_map_key(k1, 0), &lm.encode()).unwrap();
+                t.put(db, &pending_key(k1, 0), &PendingOp::Delete.encode()).unwrap();
+            })
+            .iter()
+            .any(|m| m.detail.contains("conflicts with undrained"))
+        );
     }
 }

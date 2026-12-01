@@ -9,6 +9,8 @@
 //! - `0x02 || EntityKey(8B BE)` -> `()` (`Without`: missing/null indexed field)
 //! - `0x03 || EntityKey(8B BE)` -> `()` (`Unordered`: unorderable type like Object/Array/Bytes)
 //! - `0x04 || EntityKey(8B BE)` -> `()` (`Long`: string field > `MAX_INDEXED_STRING` = 448 B)
+//! - `0x06 || sha256(canonical_tuple)(32B) || EntityKey(8B BE)` -> `()` (`UniqueHash`: O(1) uniqueness
+//!   enforcement on `Unordered` and `Long` values, backed by exact primary-row equality verification)
 
 use elmdb_engine::{EntityKey, FieldId, PackedRow, SystemDbs, read_packed_row};
 use elmdb_storage::{KvCursor, KvRead, SubDbHandle};
@@ -16,6 +18,7 @@ use elmdb_wire::{
     CanonicalValue, ElmdbError, ErrorCode, NUMERIC_INDEX_KEY_LEN, Result, decode_numeric_index_key,
     decode_numeric_index_key_as_int, encode_numeric_index_key,
 };
+use sha2::{Digest, Sha256};
 
 use crate::state::KvMut;
 
@@ -29,6 +32,7 @@ const TAG_WITHOUT: u8 = 0x02;
 const TAG_UNORDERED: u8 = 0x03;
 const TAG_LONG: u8 = 0x04;
 const TAG_BUCKET: u8 = 0x05;
+const TAG_UNIQUE_HASH: u8 = 0x06;
 
 const POSTING_INLINE: u8 = 0x00;
 const POSTING_BUCKETED: u8 = 0x01;
@@ -417,6 +421,12 @@ fn decode_posting_head(raw: &[u8]) -> Result<PostingHead> {
                 return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt bucketed posting header"));
             }
             let total = u64::from_le_bytes(raw[1..9].try_into().expect("8"));
+            if total <= INLINE_POSTING_LIMIT as u64 {
+                return Err(ElmdbError::new(
+                    ErrorCode::Corrupted,
+                    format!("corrupt bucketed posting total {total} <= {INLINE_POSTING_LIMIT}"),
+                ));
+            }
             Ok(PostingHead::Bucketed(total))
         }
         other => Err(ElmdbError::new(ErrorCode::Corrupted, format!("unknown posting mode {other}"))),
@@ -587,9 +597,10 @@ pub fn remove_row<W: KvMut>(
     key: EntityKey,
     before: Option<&PackedRow>,
 ) -> Result<()> {
-    let Some(old) = before.map(|r| classify_row(r, spec.fields)) else {
+    let Some(row) = before else {
         return Ok(());
     };
+    let old = classify_row(row, spec.fields);
     match old {
         ValueKeyClass::Indexed(p) => remove_posting(txn, spec.db, &p, key)?,
         ValueKeyClass::Without => {
@@ -597,9 +608,15 @@ pub fn remove_row<W: KvMut>(
         }
         ValueKeyClass::Unordered => {
             txn.del(spec.db, &aux_key(TAG_UNORDERED, key))?;
+            if spec.unique {
+                remove_unique_hash(txn, spec.db, spec.fields, key, row)?;
+            }
         }
         ValueKeyClass::Long => {
             txn.del(spec.db, &aux_key(TAG_LONG, key))?;
+            if spec.unique {
+                remove_unique_hash(txn, spec.db, spec.fields, key, row)?;
+            }
         }
     }
     Ok(())
@@ -613,22 +630,24 @@ pub fn insert_row<W: KvMut>(
     key: EntityKey,
     after: Option<&PackedRow>,
 ) -> Result<()> {
-    let Some(new) = after.map(|r| classify_row(r, spec.fields)) else {
+    let Some(row) = after else {
         return Ok(());
     };
+    let new = classify_row(row, spec.fields);
     match new {
         ValueKeyClass::Indexed(p) => insert_posting(txn, spec.db, &p, key, spec.unique, spec.index_name)?,
         ValueKeyClass::Without => {
             txn.put(spec.db, &aux_key(TAG_WITHOUT, key), &[])?;
         }
         ValueKeyClass::Unordered => {
+            if spec.unique {
+                check_and_insert_unique_hash(txn, dbs, spec.db, spec.index_name, spec.fields, key, row)?;
+            }
             txn.put(spec.db, &aux_key(TAG_UNORDERED, key), &[])?;
         }
         ValueKeyClass::Long => {
-            if spec.unique
-                && let Some(row) = after
-            {
-                check_long_unique(txn, dbs, spec.db, spec.index_name, spec.fields, key, row)?;
+            if spec.unique {
+                check_and_insert_unique_hash(txn, dbs, spec.db, spec.index_name, spec.fields, key, row)?;
             }
             txn.put(spec.db, &aux_key(TAG_LONG, key), &[])?;
         }
@@ -647,7 +666,7 @@ pub fn apply_delta<W: KvMut>(
 ) -> Result<()> {
     let old_cls = before.map(|r| classify_row(r, spec.fields));
     let new_cls = after.map(|r| classify_row(r, spec.fields));
-    if old_cls == new_cls && !matches!(new_cls, Some(ValueKeyClass::Long)) {
+    if old_cls == new_cls && !(spec.unique && matches!(new_cls, Some(ValueKeyClass::Long | ValueKeyClass::Unordered))) {
         return Ok(());
     }
     remove_row(txn, spec, key, before)?;
@@ -655,9 +674,102 @@ pub fn apply_delta<W: KvMut>(
     Ok(())
 }
 
-/// Ensures uniqueness is never bypassed by strings longer than `MAX_INDEXED_STRING` (448 B).
-fn check_long_unique<R: KvRead>(
-    txn: &R,
+fn unique_hash_key(hash: &[u8; 32], key: EntityKey) -> [u8; 41] {
+    let mut k = [0u8; 41];
+    k[0] = TAG_UNIQUE_HASH;
+    k[1..33].copy_from_slice(hash);
+    k[33..41].copy_from_slice(&key.to_be_bytes());
+    k
+}
+
+fn hash_canonical_value_for_unique(hasher: &mut Sha256, val: &CanonicalValue) {
+    match val {
+        CanonicalValue::Null => hasher.update([0x00]),
+        CanonicalValue::Bool(b) => hasher.update([0x01, u8::from(*b)]),
+        CanonicalValue::Int(_) | CanonicalValue::Float(_) => {
+            if let Some(nk) = encode_numeric_index_key(val) {
+                hasher.update([0x02]);
+                hasher.update(nk);
+            } else {
+                // Non-finite floats (rejected at write boundaries) canonicalize to a single hash tag.
+                hasher.update([0x03]);
+            }
+        }
+        CanonicalValue::Timestamp { ms, ns } => {
+            hasher.update([0x04]);
+            hasher.update(ms.to_le_bytes());
+            hasher.update(ns.to_le_bytes());
+        }
+        CanonicalValue::EntityRef(k) => {
+            hasher.update([0x05]);
+            hasher.update(k.to_le_bytes());
+        }
+        CanonicalValue::DanglingRef(s) => {
+            hasher.update([0x06]);
+            hasher.update((s.len() as u64).to_le_bytes());
+            hasher.update(s.as_bytes());
+        }
+        CanonicalValue::String(s) => {
+            hasher.update([0x07]);
+            hasher.update((s.len() as u64).to_le_bytes());
+            hasher.update(s.as_bytes());
+        }
+        CanonicalValue::Bytes(b) => {
+            hasher.update([0x08]);
+            hasher.update((b.len() as u64).to_le_bytes());
+            hasher.update(b);
+        }
+        CanonicalValue::Array(items) => {
+            hasher.update([0x09]);
+            hasher.update((items.len() as u64).to_le_bytes());
+            for item in items {
+                hash_canonical_value_for_unique(hasher, item);
+            }
+        }
+        CanonicalValue::Object(entries) => {
+            hasher.update([0x0A]);
+            hasher.update((entries.len() as u64).to_le_bytes());
+            for (k, v) in entries {
+                hasher.update((k.len() as u64).to_le_bytes());
+                hasher.update(k.as_bytes());
+                hash_canonical_value_for_unique(hasher, v);
+            }
+        }
+    }
+}
+
+fn hash_row_unique_tuple(row: &PackedRow, fields: &[FieldId]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for fid in fields {
+        let val = row.fields.get(fid).unwrap_or(&CanonicalValue::Null);
+        hash_canonical_value_for_unique(&mut hasher, val);
+    }
+    hasher.finalize().into()
+}
+
+fn rows_equal_on_fields(a: &PackedRow, b: &PackedRow, fields: &[FieldId]) -> bool {
+    fields.iter().all(|fid| {
+        a.fields.get(fid).unwrap_or(&CanonicalValue::Null) == b.fields.get(fid).unwrap_or(&CanonicalValue::Null)
+    })
+}
+
+fn remove_unique_hash<W: KvMut>(
+    txn: &mut W,
+    db: SubDbHandle,
+    fields: &[FieldId],
+    key: EntityKey,
+    row: &PackedRow,
+) -> Result<()> {
+    let h = hash_row_unique_tuple(row, fields);
+    txn.del(db, &unique_hash_key(&h, key))?;
+    Ok(())
+}
+
+/// O(1)-amortized uniqueness check & index insertion for `Unordered` (`Bytes`/`List`/`Object`)
+/// and `Long` (strings > 448 B / compound keys > 502 B) values, backed by exact primary-row
+/// equality verification so hash collisions can never cause false conflicts.
+fn check_and_insert_unique_hash<W: KvMut>(
+    txn: &mut W,
     dbs: &SystemDbs,
     db: SubDbHandle,
     index_name: &str,
@@ -665,36 +777,33 @@ fn check_long_unique<R: KvRead>(
     key: EntityKey,
     row: &PackedRow,
 ) -> Result<()> {
-    let mut long_keys = Vec::new();
+    let h = hash_row_unique_tuple(row, fields);
+    let mut prefix = [0u8; 33];
+    prefix[0] = TAG_UNIQUE_HASH;
+    prefix[1..33].copy_from_slice(&h);
+    let mut candidates = Vec::new();
     {
         let mut cur = txn.cursor(db)?;
-        let mut entry = cur.seek_ge(&[TAG_LONG])?;
+        let mut entry = cur.seek_ge(&prefix)?;
         while let Some((k, _)) = entry {
-            if k.len() != 9 || k[0] != TAG_LONG {
+            if k.len() != 41 || !k.starts_with(&prefix) {
                 break;
             }
-            let other = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
+            let other = EntityKey::from_be_bytes(k[33..41].try_into().expect("8"));
             if other != key {
-                long_keys.push(other);
+                candidates.push(other);
             }
             entry = cur.next()?;
         }
     }
-    for other in long_keys {
-        if let Some(other_row) = read_packed_row(txn, dbs, other)? {
-            let same = fields.iter().all(|fid| match (row.fields.get(fid), other_row.fields.get(fid)) {
-                (Some(a), Some(b)) => elmdb_wire::compare_numeric(a, b) == Some(std::cmp::Ordering::Equal) || a == b,
-                (None, None) => true,
-                _ => false,
-            });
-            if same {
-                return Err(ElmdbError::new(
-                    ErrorCode::UniqueViolation,
-                    format!("unique index '{index_name}' violation on long string value"),
-                ));
-            }
+    for other in candidates {
+        if let Some(other_row) = read_packed_row(txn, dbs, other)?
+            && rows_equal_on_fields(row, &other_row, fields)
+        {
+            return Err(ElmdbError::new(ErrorCode::UniqueViolation, format!("unique index '{index_name}' violation")));
         }
     }
+    txn.put(db, &unique_hash_key(&h, key), &[])?;
     Ok(())
 }
 
@@ -1955,5 +2064,117 @@ mod phase2_unit_tests {
         assert_eq!(kout, vec![EntityKey(998), EntityKey(999), EntityKey(1), EntityKey(2), EntityKey(3)]);
         assert_eq!(kcur.next_keys(&ro, db, 4, &mut kout).unwrap(), 0);
         assert!(kcur.is_done());
+    }
+
+    #[test]
+    fn stack3_unique_hash_apply_delta_collision_and_all_value_variants() {
+        use elmdb_engine::{RowHeader, SystemDbs, TypeId};
+        use elmdb_sim::{SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DbFlags, DurabilityGate, DurabilityMode};
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        // 1. `hash_canonical_value_for_unique` exercises every `CanonicalValue` variant & Int/Float parity!
+        let h_of = |v: &CanonicalValue| {
+            let mut h = Sha256::new();
+            hash_canonical_value_for_unique(&mut h, v);
+            let out: [u8; 32] = h.finalize().into();
+            out
+        };
+        assert_eq!(h_of(&CanonicalValue::Int(5)), h_of(&CanonicalValue::Float(5.0)));
+        assert_ne!(h_of(&CanonicalValue::Null), h_of(&CanonicalValue::Bool(false)));
+        assert_ne!(h_of(&CanonicalValue::Bool(false)), h_of(&CanonicalValue::Bool(true)));
+        assert_ne!(h_of(&CanonicalValue::Float(f64::NAN)), h_of(&CanonicalValue::Float(1.0)));
+        assert_ne!(
+            h_of(&CanonicalValue::Timestamp { ms: 100, ns: 1 }),
+            h_of(&CanonicalValue::Timestamp { ms: 100, ns: 2 })
+        );
+        assert_ne!(h_of(&CanonicalValue::EntityRef(7)), h_of(&CanonicalValue::Int(7)));
+        assert_ne!(h_of(&CanonicalValue::DanglingRef("a".into())), h_of(&CanonicalValue::String("a".into())));
+        assert_ne!(h_of(&CanonicalValue::Bytes(vec![1, 2])), h_of(&CanonicalValue::String("\x01\x02".into())));
+        assert_ne!(
+            h_of(&CanonicalValue::Array(vec![CanonicalValue::String("ab".into()), CanonicalValue::String("c".into())])),
+            h_of(&CanonicalValue::Array(vec![CanonicalValue::String("a".into()), CanonicalValue::String("bc".into())]))
+        );
+
+        // 2. Direct `apply_delta` on unique `Long -> Long` & `Unordered -> Unordered` (non-short-circuit!)
+        //    + `remove_row` freeing a unique `Long` string + synthetic `TAG_UNIQUE_HASH` collision proving
+        //    `rows_equal_on_fields` rejects false hash-prefix collisions!
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x44; 16]));
+        let (gate, _) =
+            DurabilityGate::open(store, vfs, PathBuf::from("/sim-val-uniq"), DurabilityMode::Unsafe).unwrap();
+        let mut txn = gate.begin_write().unwrap();
+        let dbs = SystemDbs::open_or_create(&mut txn).unwrap();
+        let db = txn.open_subdb("idx_uniq_test", DbFlags::DEFAULT).unwrap();
+        let fid = FieldId(1);
+        let spec = ValueIndexSpec { db, index_name: "u_test", fields: &[fid], unique: true };
+
+        let mk_row = |ext: &str, v: CanonicalValue| PackedRow {
+            header: RowHeader {
+                type_id: TypeId(1),
+                flags: 0,
+                field_count: 1,
+                ext_id: ext.into(),
+                updated_seq: 1,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                trashed_at_ms: 0,
+            },
+            fields: BTreeMap::from([(fid, v)]),
+            extra: BTreeMap::new(),
+        };
+        let store_row =
+            |txn: &mut elmdb_storage::GatedWriteTxn<'_, SimKvStore, SimVfs>, ek: EntityKey, row: &PackedRow| {
+                let enc = elmdb_engine::row::encode_row(row).unwrap();
+                for (bfid, b) in enc.blobs {
+                    txn.put(dbs.blobs, &elmdb_engine::row::blob_key(ek, bfid), &b).unwrap();
+                }
+                txn.put(dbs.entities, &ek.to_ne_bytes(), &enc.row_bytes).unwrap();
+            };
+
+        let long_a = "A".repeat(500);
+        let long_b = "B".repeat(500);
+        let r1_a = mk_row("r1", CanonicalValue::String(long_a.clone()));
+        let r2_b = mk_row("r2", CanonicalValue::String(long_b.clone()));
+        store_row(&mut txn, EntityKey(1), &r1_a);
+        store_row(&mut txn, EntityKey(2), &r2_b);
+        apply_delta(&mut txn, &dbs, spec, EntityKey(1), None, Some(&r1_a)).unwrap();
+        apply_delta(&mut txn, &dbs, spec, EntityKey(2), None, Some(&r2_b)).unwrap();
+
+        // Direct `apply_delta` Long -> Long colliding with r2 fails UniqueViolation!
+        let r1_b = mk_row("r1", CanonicalValue::String(long_b.clone()));
+        assert_eq!(
+            apply_delta(&mut txn, &dbs, spec, EntityKey(1), Some(&r1_a), Some(&r1_b)).unwrap_err().code,
+            ErrorCode::UniqueViolation
+        );
+        // Updating r1 to `long_c` removes old `long_a` hash so r3 can now take `long_a`!
+        let r1_c = mk_row("r1", CanonicalValue::String("C".repeat(500)));
+        store_row(&mut txn, EntityKey(1), &r1_c);
+        apply_delta(&mut txn, &dbs, spec, EntityKey(1), Some(&r1_a), Some(&r1_c)).unwrap();
+        let r3_a = mk_row("r3", CanonicalValue::String(long_a));
+        store_row(&mut txn, EntityKey(3), &r3_a);
+        apply_delta(&mut txn, &dbs, spec, EntityKey(3), None, Some(&r3_a)).unwrap();
+
+        // Direct `apply_delta` Unordered -> Unordered colliding fails, non-colliding succeeds!
+        let u1 = mk_row("u1", CanonicalValue::Bytes(vec![1, 2]));
+        let u2 = mk_row("u2", CanonicalValue::Bytes(vec![3, 4]));
+        store_row(&mut txn, EntityKey(4), &u1);
+        store_row(&mut txn, EntityKey(5), &u2);
+        apply_delta(&mut txn, &dbs, spec, EntityKey(4), None, Some(&u1)).unwrap();
+        apply_delta(&mut txn, &dbs, spec, EntityKey(5), None, Some(&u2)).unwrap();
+        assert_eq!(
+            apply_delta(&mut txn, &dbs, spec, EntityKey(4), Some(&u1), Some(&u2)).unwrap_err().code,
+            ErrorCode::UniqueViolation
+        );
+
+        // Synthetic hash-collision test: inject a fake `TAG_UNIQUE_HASH` pointing to `EntityKey(5)` (`[3,4]`)
+        // under the exact hash of `[9, 9]` -> inserting `EntityKey(6)` with `[9, 9]` MUST succeed because
+        // `rows_equal_on_fields` compares actual primary rows!
+        let u6 = mk_row("u6", CanonicalValue::Bytes(vec![9, 9]));
+        let fake_hash = hash_row_unique_tuple(&u6, &[fid]);
+        txn.put(db, &unique_hash_key(&fake_hash, EntityKey(5)), &[]).unwrap();
+        store_row(&mut txn, EntityKey(6), &u6);
+        insert_row(&mut txn, &dbs, spec, EntityKey(6), Some(&u6)).unwrap();
     }
 }

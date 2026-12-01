@@ -2290,7 +2290,6 @@ fn batch_d_plan_cache_skips_failed_index_and_invalidates_on_maint_seq() {
         use_count_pushdown: false,
         use_index_order: None,
         use_trigram_index: None,
-        compound_bound_cols: 0,
     };
     let strat_b = elmdb_query::CachedStrategy {
         access_label: "B".into(),
@@ -2298,7 +2297,6 @@ fn batch_d_plan_cache_skips_failed_index_and_invalidates_on_maint_seq() {
         use_count_pushdown: false,
         use_index_order: None,
         use_trigram_index: None,
-        compound_bound_cols: 0,
     };
     let ka_m0 = elmdb_query::PlanShapeKey::from_plan(1, 0, &plan_a);
     let kb_m0 = elmdb_query::PlanShapeKey::from_plan(1, 0, &plan_b);
@@ -2487,7 +2485,7 @@ fn batch_d_leiden_normalizes_extreme_weights_without_overflow() {
         targets: vec![1, 2, 0],
         weights: Some(vec![10.0, f64::INFINITY, 10.0]),
     };
-    let manual_groups = elmdb_query::leiden_communities(&manual, 1.0, 7, 5).unwrap();
+    let manual_groups = elmdb_query::leiden_communities(&manual, 1.0, 7, 5, None).unwrap();
     assert_eq!(manual_groups, vec![vec![k1, k2], vec![k3]]);
 }
 
@@ -2520,8 +2518,9 @@ fn batch_d_order_index_checks_collator_stamp_when_limit_within_missing_keys() {
         })
         .unwrap();
 
-    // Asc order with `limit: Some(2)` (<= 3 missing keys) never invokes `scan_ordered`,
-    // yet MUST still reject the corrupted collator stamp with `IndexNotReady`!
+    // Asc order with `limit: Some(2)` (<= 3 missing keys) MUST NOT trust the corrupted collator
+    // stamp: optimizer skips the stale Order index (`order_pushdown == None`) and falls back cleanly
+    // to primary scan + live ICU collation!
     let plan = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::OrderSlice {
             input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: ids.note_type, include_trashed: false })),
@@ -2531,8 +2530,10 @@ fn batch_d_order_index_checks_collator_stamp_when_limit_within_missing_keys() {
         }),
         terminal: TerminalSpec::Ids,
     });
-    let err = qe.execute(&engine, &plan, ExecBudgets::default()).unwrap_err();
-    assert_eq!(err.code, ErrorCode::IndexNotReady);
+    let out = qe.execute(&engine, &plan, ExecBudgets::default()).unwrap();
+    assert_eq!(out.explain.order_pushdown, None, "corrupted stamp must prevent Order index pushdown");
+    assert_eq!(out.explain.access_path, "PrimaryScan");
+    assert_eq!(out.result, QueryResult::Ids(vec![EntityKey(1), EntityKey(2)]));
 }
 
 #[test]
@@ -3900,7 +3901,8 @@ fn phase2_round2_mutant_kill_coverage() {
             }),
             terminal: TerminalSpec::Ids,
         });
-        let (strat, _) = optimize_plan(&ro, &dbs, &schema, &plan_with_cursor, None).unwrap();
+        let collators = elmdb_projections::CollatorCache::default();
+        let (strat, _) = optimize_plan(&ro, &dbs, &schema, &collators, &plan_with_cursor, None).unwrap();
         assert!(strat.use_index_order.is_none(), "cursor present must leave use_index_order None");
     }
 
@@ -4485,4 +4487,192 @@ fn phase4_topk_watermark_recording_and_covering_paths() {
     let QueryResult::Ids(long_ids) = out_long.result else { panic!("expected Ids") };
     drop(ro2);
     assert_eq!(long_ids[0], engine.get_row("it-long").unwrap().unwrap().key);
+}
+
+#[test]
+fn stack3_exact_sum_covering_overflow_leiden_cancel_limits_and_plan_cache_consumption() {
+    use elmdb_query::ExecMode;
+    use elmdb_query::graph::{CsrGraph, ExactSum, MAX_GRAPH_ITERATIONS, leiden_communities, ppr_cancellable};
+    use std::sync::atomic::AtomicBool;
+
+    // 1. ExactSum::add_repeated overflow-cancellation exactness (`4 * 1e308` overflows f64::MAX,
+    //    yet `+4*1e308 - 4*1e308 == 0.0` and `+5*1e308 - 4*1e308 == 1e308` bit-identical to plain scan!).
+    let mut sum0 = ExactSum::default();
+    assert!(sum0.add_repeated(1e308, 4));
+    assert!(sum0.add_repeated(-1e308, 4));
+    assert_eq!(sum0.try_total(), Some(0.0));
+
+    let mut sum1 = ExactSum::default();
+    assert!(sum1.add_repeated(1e308, 5));
+    assert!(sum1.add_repeated(-1e308, 4));
+    assert_eq!(sum1.try_total(), Some(1e308));
+
+    let mut sum_small = ExactSum::default();
+    assert!(sum_small.add_repeated(0.1, 10));
+    assert!(sum_small.add_repeated(1.5, 0));
+    let mut ref_small = ExactSum::default();
+    for _ in 0..10 {
+        assert!(ref_small.add(0.1));
+    }
+    assert_eq!(sum_small.try_total().map(f64::to_bits), ref_small.try_total().map(f64::to_bits));
+
+    // Differential CoveringSum vs unoptimized PrimaryScan with cancelling `1e308` values!
+    let (engine, _reg, ids) = open_sim(BuildPolicy::EagerInSchemaChange);
+    let qe = QueryEngine::default();
+    let mut ops = Vec::new();
+    for i in 0..4 {
+        ops.push(WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some(format!("pos_{i}")),
+            fields: vec![
+                ("title".into(), CanonicalValue::String(format!("pos {i}"))),
+                ("score".into(), CanonicalValue::Float(1e308)),
+            ],
+        });
+        ops.push(WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some(format!("neg_{i}")),
+            fields: vec![
+                ("title".into(), CanonicalValue::String(format!("neg {i}"))),
+                ("score".into(), CanonicalValue::Float(-1e308)),
+            ],
+        });
+    }
+    ops.push(WireOp::Create {
+        type_name: "Note".into(),
+        external_id: Some("rem".into()),
+        fields: vec![
+            ("title".into(), CanonicalValue::String("rem".into())),
+            ("score".into(), CanonicalValue::Float(42.5)),
+        ],
+    });
+    engine.execute_batch(&ops).unwrap();
+
+    let sum_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: ids.note_type, include_trashed: false })),
+        terminal: TerminalSpec::Sum(ids.score),
+    });
+    let opt_out = qe.execute(&engine, &sum_plan, ExecBudgets::default()).unwrap();
+    let raw_out =
+        qe.execute_with_mode(&engine, &sum_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+    assert!(opt_out.explain.pushed_filters.iter().any(|s| s == "CoveringSum"));
+    assert_eq!(opt_out.result, QueryResult::Sum(42.5));
+    assert_eq!(opt_out.result, raw_out.result);
+
+    // Non-cancelling overflow returns ResourceLimit identically on BOTH CoveringSum and PrimaryScan!
+    engine
+        .execute_batch(&[
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("ov1".into()),
+                fields: vec![
+                    ("title".into(), CanonicalValue::String("ov1".into())),
+                    ("score".into(), CanonicalValue::Float(1e308)),
+                ],
+            },
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("ov2".into()),
+                fields: vec![
+                    ("title".into(), CanonicalValue::String("ov2".into())),
+                    ("score".into(), CanonicalValue::Float(1e308)),
+                ],
+            },
+        ])
+        .unwrap();
+    assert_eq!(qe.execute(&engine, &sum_plan, ExecBudgets::default()).unwrap_err().code, ErrorCode::ResourceLimit);
+    assert_eq!(
+        qe.execute_with_mode(&engine, &sum_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
+            .unwrap_err()
+            .code,
+        ErrorCode::ResourceLimit
+    );
+
+    // 2. Graph iteration ceiling (`MAX_GRAPH_ITERATIONS = 10_000`) & Leiden mid-run cancellation!
+    let g = CsrGraph {
+        keys: vec![EntityKey(1), EntityKey(2), EntityKey(3), EntityKey(4)],
+        offsets: vec![0, 1, 2, 3, 4],
+        targets: vec![1, 2, 3, 0],
+        weights: Some(vec![1.0, 1.0, 1.0, 1.0]),
+    };
+    assert_eq!(
+        ppr_cancellable(&g, &[(EntityKey(1), 1.0)], 0.85, MAX_GRAPH_ITERATIONS + 1, 1e-6, None).unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        leiden_communities(&g, 1.0, 42, MAX_GRAPH_ITERATIONS + 1, None).unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+    let cancelled = AtomicBool::new(true);
+    assert_eq!(leiden_communities(&g, 1.0, 42, 10, Some(&cancelled)).unwrap_err().code, ErrorCode::Cancelled);
+    let not_cancelled = AtomicBool::new(false);
+    assert!(!leiden_communities(&g, 1.0, 42, 10, Some(&not_cancelled)).unwrap().is_empty());
+
+    // 3. FuzzyLabel `max_distance > 2` rejected + Greek final sigma equivalence across DFA & PrimaryScan!
+    let bad_fuzzy = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::Score {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: ids.note_type, include_trashed: false })),
+            spec: ScoreSpec::FuzzyLabel { field: ids.title, query: "hello".into(), max_distance: 3 },
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    assert_eq!(qe.execute(&engine, &bad_fuzzy, ExecBudgets::default()).unwrap_err().code, ErrorCode::InvalidArgument);
+
+    engine
+        .execute_batch(&[
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("gr1".into()),
+                fields: vec![("title".into(), CanonicalValue::String("ΟΔΥΣΣΕΥΣ".into()))],
+            },
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("gr2".into()),
+                fields: vec![("title".into(), CanonicalValue::String("οδυσσευς".into()))],
+            },
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("gr3".into()),
+                fields: vec![("title".into(), CanonicalValue::String("οδυσσευσ".into()))],
+            },
+        ])
+        .unwrap();
+    let gr_fuzzy = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Score {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                    type_id: ids.note_type,
+                    include_trashed: false,
+                })),
+                spec: ScoreSpec::FuzzyLabel { field: ids.title, query: "οδυσσευς".into(), max_distance: 0 },
+            }),
+            order: OrderSpec::Score(OrderDir::Desc),
+            after: None,
+            limit: Some(10),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let gr_opt = qe.execute(&engine, &gr_fuzzy, ExecBudgets::default()).unwrap();
+    let gr_raw =
+        qe.execute_with_mode(&engine, &gr_fuzzy, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+    let QueryResult::Ids(ref gr_ids) = gr_opt.result else { panic!("expected Ids") };
+    assert_eq!(gr_ids.len(), 3, "all three Greek sigma forms must match at max_distance=0");
+    assert_eq!(gr_opt.result, gr_raw.result);
+
+    // 4. PlanCache hit actually consumed by executor (Value, Trigram, Order)!
+    let cache_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: ids.note_type, include_trashed: false })),
+            order: OrderSpec::Field { field: ids.title, dir: OrderDir::Asc, locale: Some("en-US".into()) },
+            after: None,
+            limit: Some(5),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let r1 = qe.execute(&engine, &cache_plan, ExecBudgets::default()).unwrap();
+    let r2 = qe.execute(&engine, &cache_plan, ExecBudgets::default()).unwrap();
+    assert!(!r1.explain.plan_cache_hit);
+    assert!(r2.explain.plan_cache_hit);
+    assert_eq!(r1.result, r2.result);
+    assert!(qe.cache_stats().hits >= 1);
 }

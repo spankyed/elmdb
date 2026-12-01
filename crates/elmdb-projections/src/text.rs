@@ -63,7 +63,7 @@ pub fn analyze_query_terms(text: &str, stem_lang: Option<&str>) -> (Vec<Analyzed
             continue;
         }
         words.push(AnalyzedToken {
-            term: token.lemma().to_owned(),
+            term: crate::trigram::fold_case(token.lemma()),
             position: words.len() as u32,
             byte_start: token.byte_start,
             byte_end: token.byte_end,
@@ -1149,7 +1149,7 @@ pub fn apply_delta<W: KvMut>(
 pub fn bm25_idf(doc_count: u64, doc_freq: u32) -> f64 {
     let n = doc_count as f64;
     let df = doc_freq as f64;
-    (((n - df + 0.5) / (df + 0.5)) + 1.0).ln().max(0.0)
+    libm::log(((n - df + 0.5) / (df + 0.5)) + 1.0).max(0.0)
 }
 
 #[inline]
@@ -1235,10 +1235,15 @@ pub fn analyze_phrase(terms: &[String], stem_lang: Option<&str>) -> Vec<(String,
             if !token.is_word() || token.lemma().is_empty() {
                 continue;
             }
-            words.push((token.lemma().to_owned(), words.len() as u32, token.byte_start, token.byte_end));
+            words.push((
+                crate::trigram::fold_case(token.lemma()),
+                words.len() as u32,
+                token.byte_start,
+                token.byte_end,
+            ));
         }
         if words.is_empty() {
-            let lower = t.to_lowercase();
+            let lower = crate::trigram::fold_case(t);
             if !lower.is_empty() {
                 out.push((lower, base_pos));
                 base_pos = base_pos.saturating_add(1);
@@ -1655,18 +1660,29 @@ struct PrefixGroupCursor {
     blocks_pruned: usize,
 }
 
+/// Expands `prefix` using the exact top-`MAX_PREFIX_EXPANSIONS` (64) dictionary terms plus
+/// the exact `prefix` term itself if present — shared by both `PrefixGroupCursor` and highlights.
+pub fn expanded_prefix_terms<R: KvRead>(
+    txn: &R,
+    db: SubDbHandle,
+    prefix: &str,
+) -> Result<Vec<(String, TermDictEntry)>> {
+    let mut expanded = prefix_terms(txn, db, prefix, MAX_PREFIX_EXPANSIONS)?;
+    // Guarantee the exact term itself is never dropped by top-N truncation.
+    if !expanded.iter().any(|(t, _)| t == prefix)
+        && let Some(raw) = txn.get(db, &dict_key(prefix))?
+    {
+        let entry = TermDictEntry::decode(raw)?;
+        if entry.doc_freq > 0 {
+            expanded.push((prefix.to_owned(), entry));
+        }
+    }
+    Ok(expanded)
+}
+
 impl PrefixGroupCursor {
     fn open<R: KvRead>(txn: &R, db: SubDbHandle, prefix: &str, stats: &TextStats) -> Result<Option<Self>> {
-        let mut expanded = prefix_terms(txn, db, prefix, MAX_PREFIX_EXPANSIONS)?;
-        // Guarantee the exact term itself is never dropped by top-N truncation.
-        if !expanded.iter().any(|(t, _)| t == prefix)
-            && let Some(raw) = txn.get(db, &dict_key(prefix))?
-        {
-            let entry = TermDictEntry::decode(raw)?;
-            if entry.doc_freq > 0 {
-                expanded.push((prefix.to_owned(), entry));
-            }
-        }
+        let expanded = expanded_prefix_terms(txn, db, prefix)?;
         if expanded.is_empty() {
             return Ok(None);
         }
@@ -1912,8 +1928,8 @@ pub fn search_bmw_full<R: KvRead>(
         return Ok((Vec::new(), BmwSearchStats::default()));
     }
 
-    let mut cursors: Vec<QueryTermCursor> = Vec::with_capacity(terms.len());
-    for t in &terms {
+    let mut cursors: Vec<(usize, QueryTermCursor)> = Vec::with_capacity(terms.len());
+    for (qidx, t) in terms.iter().enumerate() {
         let opened = if prefix {
             PrefixGroupCursor::open(txn, db, t, &stats)?.map(|mut g| {
                 if g.children.len() == 1 {
@@ -1926,7 +1942,7 @@ pub fn search_bmw_full<R: KvRead>(
             BmwTermCursor::open(txn, db, t, &stats)?.map(QueryTermCursor::Single)
         };
         match opened {
-            Some(c) => cursors.push(c),
+            Some(c) => cursors.push((qidx, c)),
             None => {
                 if require_all {
                     return Ok((Vec::new(), BmwSearchStats::default()));
@@ -1938,18 +1954,19 @@ pub fn search_bmw_full<R: KvRead>(
         return Ok((Vec::new(), BmwSearchStats::default()));
     }
 
+    let mut term_scores: Vec<f64> = vec![0.0; terms.len()];
     let mut heap: BinaryHeap<HeapHit> = BinaryHeap::with_capacity(top_k.min(4096));
     let mut search_stats = BmwSearchStats::default();
 
     loop {
         // Drop exhausted cursors (accounting for their pruned blocks before dropping!).
-        if require_all && cursors.iter().any(|c| c.cur_doc().is_none()) {
+        if require_all && cursors.iter().any(|(_, c)| c.cur_doc().is_none()) {
             break;
         }
         let mut i = 0;
         while i < cursors.len() {
-            if cursors[i].cur_doc().is_none() {
-                search_stats.blocks_pruned += cursors[i].total_blocks_pruned();
+            if cursors[i].1.cur_doc().is_none() {
+                search_stats.blocks_pruned += cursors[i].1.total_blocks_pruned();
                 cursors.swap_remove(i);
             } else {
                 i += 1;
@@ -1960,14 +1977,14 @@ pub fn search_bmw_full<R: KvRead>(
         }
 
         // Sort active cursors by current doc ID ascending.
-        cursors.sort_by_key(|c| c.cur_doc().unwrap());
+        cursors.sort_by_key(|(_, c)| c.cur_doc().unwrap());
 
         let threshold = if heap.len() == top_k { heap.peek().unwrap().score } else { 0.0 };
         let eps = 1e-12 * threshold.abs().max(1.0);
 
         // Pick pivot term.
         let mut pivot_idx = if require_all {
-            let total_ub: f64 = cursors.iter().map(QueryTermCursor::term_ub).sum();
+            let total_ub: f64 = cursors.iter().map(|(_, c)| c.term_ub()).sum();
             if heap.len() == top_k && total_ub + eps < threshold {
                 break;
             }
@@ -1975,7 +1992,7 @@ pub fn search_bmw_full<R: KvRead>(
         } else {
             let mut acc = 0.0;
             let mut found = None;
-            for (idx, c) in cursors.iter().enumerate() {
+            for (idx, (_, c)) in cursors.iter().enumerate() {
                 acc += c.term_ub();
                 if heap.len() < top_k || acc + eps >= threshold {
                     found = Some(idx);
@@ -1988,17 +2005,17 @@ pub fn search_bmw_full<R: KvRead>(
             }
         };
 
-        let pivot_doc = cursors[pivot_idx].cur_doc().unwrap();
+        let pivot_doc = cursors[pivot_idx].1.cur_doc().unwrap();
         // Extend `pivot_idx` past any additional cursors tied at `pivot_doc` so `cursors[pivot_idx + 1]`
         // (if present) is strictly greater than `pivot_doc`.
-        while pivot_idx + 1 < cursors.len() && cursors[pivot_idx + 1].cur_doc() == Some(pivot_doc) {
+        while pivot_idx + 1 < cursors.len() && cursors[pivot_idx + 1].1.cur_doc() == Some(pivot_doc) {
             pivot_idx += 1;
         }
 
         // Block-Max upper-bound check before scoring or aligning!
         if heap.len() == top_k {
             let mut block_sum = 0.0;
-            for c in &cursors[..=pivot_idx] {
+            for (_, c) in &cursors[..=pivot_idx] {
                 block_sum += c.block_ub_at(pivot_doc, avgdl);
             }
             if block_sum + eps < threshold {
@@ -2006,7 +2023,7 @@ pub fn search_bmw_full<R: KvRead>(
                 // next cursor strictly after `pivot_doc` in OR mode so we never skip a doc where
                 // trailing terms enter and combine to beat `threshold`!
                 let mut next_target = u64::MAX;
-                for c in &cursors[..=pivot_idx] {
+                for (_, c) in &cursors[..=pivot_idx] {
                     next_target = next_target.min(c.block_end_covering(pivot_doc));
                 }
                 let next_after_block = next_target.checked_add(1);
@@ -2016,7 +2033,7 @@ pub fn search_bmw_full<R: KvRead>(
                     (None, Some(_)) => None, // Block reaches u64::MAX -> nothing left in block
                     (_, None) => None,       // pivot_doc == u64::MAX -> exhaust!
                 };
-                if !require_all && let Some(next_c) = cursors.get(pivot_idx + 1) {
+                if !require_all && let Some((_, next_c)) = cursors.get(pivot_idx + 1) {
                     let next_c_doc = next_c.cur_doc().unwrap().0;
                     jump_opt = Some(match jump_opt {
                         Some(j) => j.min(next_c_doc),
@@ -2027,12 +2044,12 @@ pub fn search_bmw_full<R: KvRead>(
                 if require_all {
                     match jump_opt {
                         Some(j) => {
-                            for c in &mut cursors {
+                            for (_, c) in &mut cursors {
                                 c.advance_to(txn, db, EntityKey(j))?;
                             }
                         }
                         None => {
-                            for c in &mut cursors {
+                            for (_, c) in &mut cursors {
                                 c.exhaust();
                             }
                         }
@@ -2041,18 +2058,18 @@ pub fn search_bmw_full<R: KvRead>(
                     let target_cursor = cursors[..=pivot_idx]
                         .iter()
                         .enumerate()
-                        .max_by(|(_, a), (_, b)| a.term_ub().total_cmp(&b.term_ub()))
+                        .max_by(|(_, (_, a)), (_, (_, b))| a.term_ub().total_cmp(&b.term_ub()))
                         .map_or(0, |(idx, _)| idx);
                     match jump_opt {
-                        Some(j) => cursors[target_cursor].advance_to(txn, db, EntityKey(j))?,
-                        None => cursors[target_cursor].exhaust(),
+                        Some(j) => cursors[target_cursor].1.advance_to(txn, db, EntityKey(j))?,
+                        None => cursors[target_cursor].1.exhaust(),
                     }
                 }
                 continue;
             }
         }
 
-        if cursors[0].cur_doc() == Some(pivot_doc) {
+        if cursors[0].1.cur_doc() == Some(pivot_doc) {
             // All cursors in `0..=pivot_idx` are aligned on `pivot_doc`!
             let mut skip_bucket = false;
             let allowed = candidates.is_none_or(|set| set.contains(&pivot_doc));
@@ -2069,9 +2086,16 @@ pub fn search_bmw_full<R: KvRead>(
                     None => true,
                 };
                 if phrase_ok {
+                    // Sum term contributions in fixed ascending query-term order (never cursor-pivot
+                    // order!) so BM25F scores are 100% bit-identical across every `top_k`, cursor
+                    // page, and platform!
+                    for (qidx, c) in &cursors[..=pivot_idx] {
+                        term_scores[*qidx] = c.score_at(pivot_doc, avgdl);
+                    }
                     let mut score = 0.0;
-                    for c in &cursors[..=pivot_idx] {
-                        score += c.score_at(pivot_doc, avgdl);
+                    for s in &mut term_scores {
+                        score += *s;
+                        *s = 0.0;
                     }
                     search_stats.docs_scored += 1;
                     let candidate = HeapHit { score, key: pivot_doc };
@@ -2087,11 +2111,11 @@ pub fn search_bmw_full<R: KvRead>(
                 let next_bucket = (pivot_doc.0 >> BLOCK_SHIFT) + 1;
                 if next_bucket < MAX_VALID_BUCKET {
                     let next_doc = EntityKey(next_bucket << BLOCK_SHIFT);
-                    for c in &mut cursors {
+                    for (_, c) in &mut cursors {
                         c.advance_to(txn, db, next_doc)?;
                     }
                 } else {
-                    for c in &mut cursors {
+                    for (_, c) in &mut cursors {
                         c.exhaust();
                     }
                 }
@@ -2099,12 +2123,12 @@ pub fn search_bmw_full<R: KvRead>(
                 match pivot_doc.0.checked_add(1) {
                     Some(next_id) => {
                         let next_doc = EntityKey(next_id);
-                        for c in &mut cursors[..=pivot_idx] {
+                        for (_, c) in &mut cursors[..=pivot_idx] {
                             c.advance_to(txn, db, next_doc)?;
                         }
                     }
                     None => {
-                        for c in &mut cursors[..=pivot_idx] {
+                        for (_, c) in &mut cursors[..=pivot_idx] {
                             c.exhaust();
                         }
                     }
@@ -2112,7 +2136,7 @@ pub fn search_bmw_full<R: KvRead>(
             }
         } else {
             // Align preceding cursors up to `pivot_doc`.
-            for c in &mut cursors[..pivot_idx] {
+            for (_, c) in &mut cursors[..pivot_idx] {
                 if c.cur_doc().unwrap() < pivot_doc {
                     c.advance_to(txn, db, pivot_doc)?;
                 }
@@ -2120,7 +2144,7 @@ pub fn search_bmw_full<R: KvRead>(
         }
     }
 
-    for c in &mut cursors {
+    for (_, c) in &mut cursors {
         c.exhaust();
         search_stats.blocks_pruned += c.total_blocks_pruned();
     }
@@ -2141,6 +2165,7 @@ pub fn compute_highlights(
     query: &str,
     phrase: Option<&[String]>,
     prefix: bool,
+    expanded_prefix_terms: Option<&FxHashSet<String>>,
 ) -> BTreeMap<String, Vec<(u32, usize, usize)>> {
     let mut query_terms: Vec<String> = Vec::new();
     let mut seen: FxHashSet<String> = FxHashSet::default();
@@ -2181,10 +2206,13 @@ pub fn compute_highlights(
             }
             let mut byte_spans: Vec<(usize, usize)> = Vec::new();
 
-            // 1. Term matches (exact or prefix).
+            // 1. Term matches (exact or top-64 expanded prefix).
             for tok in &tokens {
                 let matched = if prefix {
-                    query_terms.iter().any(|qt| tok.term.starts_with(qt.as_str()))
+                    match expanded_prefix_terms {
+                        Some(expanded) => expanded.contains(&tok.term),
+                        None => query_terms.iter().any(|qt| tok.term.starts_with(qt.as_str())),
+                    }
                 } else {
                     query_terms.contains(&tok.term)
                 };
