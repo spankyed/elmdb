@@ -118,7 +118,7 @@ mod shuttle_models {
             for tid in 0..3usize {
                 let q = Arc::clone(&queue);
                 handles.push(shuttle::thread::spawn(move || {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    elmdb_storage::locks::model::catch_expected_panic("injected shuttle leader panic", || {
                         q.submit(
                             tid,
                             |reqs| {
@@ -129,7 +129,7 @@ mod shuttle_models {
                             },
                             || Err("leader_panicked"),
                         )
-                    }))
+                    })
                 }));
             }
             for (tid, h) in handles.into_iter().enumerate() {
@@ -215,6 +215,56 @@ mod shuttle_models {
         assert!(
             saw_promoted_coalesce.load(StdOrdering::Relaxed),
             "expected follower-promotion coalescing (reqs.len() == 2 with self first) across schedules"
+        );
+    }
+
+    #[test]
+    fn group_commit_fast_leader_coalesces_waiting_pending_item() {
+        let saw_fast_path_pop = StdArc::new(StdAtomicBool::new(false));
+        let saw_in = StdArc::clone(&saw_fast_path_pop);
+        elmdb_storage::locks::model::explore(move || {
+            let queue = Arc::new(GroupCommitQueue::<usize, usize>::with_max_batch(2));
+            let h0 = {
+                let q = Arc::clone(&queue);
+                shuttle::thread::spawn(move || {
+                    q.submit(
+                        0,
+                        |reqs| {
+                            shuttle::thread::yield_now();
+                            reqs
+                        },
+                        || usize::MAX,
+                    )
+                })
+            };
+            let h1 = {
+                let q = Arc::clone(&queue);
+                shuttle::thread::spawn(move || q.submit(1, |reqs| reqs, || usize::MAX))
+            };
+            // Wait until thread 0 has completely exited `submit(0)` (so `leader_active` was released
+            // by thread 0). If thread 1 queued in `pending` while thread 0 was leader and has not
+            // yet woken from `cv.wait`, this main-thread `submit(2)` enters the `!leader_active`
+            // fast-leader path and pops thread 1 from `pending`, yielding `reqs == [1, 2]`.
+            // If thread 1 already woke and became leader, it already popped `1`, so `submit(2)`
+            // can never see `reqs == [1, 2]` via follower promotion.
+            assert_eq!(h0.join().unwrap(), 0);
+            let saw = StdArc::clone(&saw_in);
+            let r2 = queue.submit(
+                2,
+                |reqs| {
+                    if reqs == [1, 2] {
+                        saw.store(true, StdOrdering::Relaxed);
+                    }
+                    reqs
+                },
+                || usize::MAX,
+            );
+            assert_eq!(r2, 2);
+            assert_eq!(h1.join().unwrap(), 1);
+        });
+        assert!(
+            saw_fast_path_pop.load(StdOrdering::Relaxed),
+            "expected fast-leader path to pop waiting pending item [1, 2] across schedules"
         );
     }
 }

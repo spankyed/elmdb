@@ -30,7 +30,7 @@ export class TimerSlot {
     if (this.#disposed) return;
     this.cancel();
     const myGen = ++this.#gen;
-    const safeDelay = Math.max(0, Math.floor(delayMs));
+    const safeDelay = Number.isFinite(delayMs) ? Math.max(0, Math.floor(delayMs)) : 0;
     let firedSync = false;
 
     const run = (): void => {

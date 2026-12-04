@@ -1115,8 +1115,12 @@ impl LmdbStore {
     /// Returns whether this LMDB environment was opened with `MDB_NOSYNC`.
     pub fn is_no_sync(&self) -> bool {
         let _map_guard = self.inner.map_gate.read();
+        if self.inner.check_map_ok().is_err() {
+            return false;
+        }
         let mut flags: libc::c_uint = 0;
-        // SAFETY: `self.inner.env_ptr()` is an open `MDB_env` and `flags` is a valid out-pointer.
+        // SAFETY: `check_map_ok()` verified `self.inner.env_ptr()` is a live open `MDB_env`
+        // (protected by L2 `MapGate`) and `flags` is a valid out-pointer.
         let rc = unsafe { ffi::mdb_env_get_flags(self.inner.env_ptr(), &mut flags) };
         rc == ffi::MDB_SUCCESS && (flags & ffi::MDB_NOSYNC) != 0
     }
@@ -2882,5 +2886,14 @@ mod tests {
         // SAFETY: `file` is open and `fl` is a valid initialized `libc::flock`.
         let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &fl) };
         assert_eq!(rc, 0, "expected exclusive fcntl lock on lock.mdb to succeed after parent dropped LmdbStore");
+    }
+
+    #[test]
+    fn is_no_sync_returns_false_when_map_broken() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LmdbStore::open(dir.path(), LmdbConfig { no_sync: true, ..Default::default() }).unwrap();
+        assert!(store.is_no_sync());
+        store.inner.map_broken.store(true, super::Ordering::Release);
+        assert!(!store.is_no_sync(), "is_no_sync must not read flags from a broken map");
     }
 }

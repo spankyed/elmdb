@@ -44,6 +44,46 @@ pub fn explore(model: impl Fn() + Send + Sync + 'static) {
     shuttle::check_pct(run(&model), each, 3);
 }
 
+/// Runs `f` under `catch_unwind` while suppressing the panic hook (including Shuttle's schedule
+/// dumper) when the panic payload contains `expected_substr`.
+///
+/// Without suppression, a model test that intentionally triggers `catch_unwind` across 10M Shuttle
+/// iterations prints gigabytes of expected-panic diagnostics into `libtest`'s in-memory capture
+/// buffer and OOM-kills the runner. Matching `expected_substr` ensures any unexpected panic (or
+/// assertion failure in a sibling Shuttle task) still prints full schedule diagnostics.
+pub fn catch_expected_panic<R>(expected_substr: &'static str, f: impl FnOnce() -> R) -> std::thread::Result<R> {
+    std::thread_local! {
+        static EXPECTED: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    static HOOK_INSTALLED: std::sync::Once = std::sync::Once::new();
+    HOOK_INSTALLED.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let msg = info
+                .payload()
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("");
+            let suppressed = EXPECTED.with(|e| e.borrow().iter().any(|s| msg.contains(s)));
+            if !suppressed {
+                prev(info);
+            }
+        }));
+    });
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            EXPECTED.with(|e| {
+                let _ = e.borrow_mut().pop();
+            });
+        }
+    }
+    EXPECTED.with(|e| e.borrow_mut().push(expected_substr));
+    let _guard = Guard;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+}
+
 /// Non-poisoning mutex wrapper over Loom/Shuttle `Mutex`, matching `parking_lot::Mutex` ergonomics
 /// for simulator & internal locks (`elmdb-sim`, etc.).
 #[derive(Debug, Default)]
@@ -530,10 +570,10 @@ mod tests {
                 })
             };
 
-            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let caught = super::catch_expected_panic("lock order violation", || {
                 let _g3 = l3.lock();
                 let _g2 = l2.read();
-            }));
+            });
             sibling.join().unwrap();
 
             let payload = caught.expect_err("lock inversion must panic");
@@ -552,7 +592,7 @@ mod tests {
     fn tracker_acquire_release_and_scope_binding_exact() {
         fn assert_violation(f: impl FnOnce()) {
             let payload =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).expect_err("expected lock order violation");
+                super::catch_expected_panic("lock order violation", f).expect_err("expected lock order violation");
             let msg = payload
                 .downcast_ref::<String>()
                 .map(String::as_str)

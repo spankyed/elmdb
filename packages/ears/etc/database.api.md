@@ -110,6 +110,7 @@ export const DATABASE_FORMAT = "elmdb/2";
 export interface DatabaseOptions {
     readonly buildPolicy?: BuildPolicy;
     readonly durability?: DurabilityMode;
+    readonly groupCommitIntervalMs?: number;
     // (undocumented)
     readonly mapSizeBytes?: number;
     // (undocumented)

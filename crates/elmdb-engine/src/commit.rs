@@ -3760,6 +3760,13 @@ fn open_existing_db_ro<S: KvStore, V: Vfs>(
         let dbs = try_open_system_dbs_ro(gate, &ro)?
             .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "database is missing required elmdb system tables"))?;
         let (schema, pool) = load_schema_and_pool(&ro, &dbs)?;
+        // Drop `ro` (L2 read) before pre-opening any index sub-DBs created by a peer between
+        // `LmdbStore::open_for_durability` and `Engine::open_with_options`, so `begin_read_pinned`
+        // at the cached initial epoch never sees an un-preopened `p_*` sub-DB.
+        drop(ro);
+        let slot_names: Vec<String> = schema.indexes.iter().map(|i| i.subdb_slot().name()).collect();
+        let slot_refs: Vec<(&str, DbFlags)> = slot_names.iter().map(|s| (s.as_str(), DbFlags::DEFAULT)).collect();
+        gate.ensure_subdbs_open(&slot_refs)?;
         Ok(Some((dbs, schema, pool)))
     } else if ro.txnid() > 0 {
         Err(ElmdbError::new(
@@ -5223,6 +5230,7 @@ mod projected_read_tests {
         struct DeferredPreopenStore {
             inner: SimKvStore,
             preopened: AtomicBool,
+            preopened_index: AtomicBool,
             flag_mismatch: bool,
         }
         impl KvStore for DeferredPreopenStore {
@@ -5254,7 +5262,9 @@ mod projected_read_tests {
                 name: &str,
                 flags: DbFlags,
             ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
-                if !self.preopened.load(Ordering::Acquire) {
+                if !self.preopened.load(Ordering::Acquire)
+                    || (name.starts_with("p_") && !self.preopened_index.load(Ordering::Acquire))
+                {
                     return Err(StorageError::InvalidState(format!(
                         "sub-DB '{name}' exists on disk but is not pre-opened"
                     )));
@@ -5269,7 +5279,12 @@ mod projected_read_tests {
                 if self.flag_mismatch {
                     return Err(StorageError::InvalidState("flag mismatch".into()));
                 }
-                self.preopened.store(true, Ordering::Release);
+                if names.iter().any(|(n, _)| *n == "meta") {
+                    self.preopened.store(true, Ordering::Release);
+                }
+                if names.iter().any(|(n, _)| n.starts_with("p_")) {
+                    self.preopened_index.store(true, Ordering::Release);
+                }
                 self.inner.ensure_subdbs_open(g, names)
             }
             fn sync(&self, g: &Self::MapReadGuard) -> std::result::Result<(), StorageError> {
@@ -5325,27 +5340,52 @@ mod projected_read_tests {
             false,
         )
         .unwrap();
+        use crate::catalog::{RawIndex, RawIndexKind};
+        let mut fields = BTreeMap::new();
+        fields.insert("k".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+        let mut indexes = BTreeMap::new();
+        indexes
+            .insert("by_k".into(), RawIndex { kind: RawIndexKind::Value { fields: vec!["k".into()], unique: false } });
+        let mut types = BTreeMap::new();
+        types.insert("Doc".into(), RawType { fields, indexes, ..Default::default() });
+        eng.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
         drop(eng);
 
-        // Concurrent RO opener that started before system sub-DBs were pre-opened succeeds cleanly.
-        let racing_ro =
-            DeferredPreopenStore { inner: seed_store.clone(), preopened: AtomicBool::new(false), flag_mismatch: false };
-        assert!(
-            Engine::open_with_options(
-                racing_ro,
-                vfs.clone(),
-                SimClock::new(1_000),
-                Path::new("/sim-race"),
-                DurabilityMode::Strict,
-                Arc::new(NoopProjectionSink),
-                true,
-            )
-            .is_ok()
-        );
+        // Concurrent RO opener that started before system OR index sub-DBs were pre-opened succeeds
+        // cleanly and immediately reads the index sub-DB at the cached initial schema_epoch.
+        let racing_ro = DeferredPreopenStore {
+            inner: seed_store.clone(),
+            preopened: AtomicBool::new(false),
+            preopened_index: AtomicBool::new(false),
+            flag_mismatch: false,
+        };
+        let (eng_ro, _) = Engine::open_with_options(
+            racing_ro,
+            vfs.clone(),
+            SimClock::new(1_000),
+            Path::new("/sim-race"),
+            DurabilityMode::Strict,
+            Arc::new(NoopProjectionSink),
+            true,
+        )
+        .expect("racing RO open must pre-open system and index sub-DBs");
+        let (ro, schema) = eng_ro.begin_read_pinned().unwrap();
+        assert!(!schema.indexes.is_empty());
+        let idx_slot = schema.indexes[0].subdb_slot().name();
+        eng_ro
+            .gate()
+            .open_subdb_ro(&ro, &idx_slot, DbFlags::DEFAULT)
+            .expect("index sub-DB must already be pre-opened at initial schema_epoch");
+        drop(ro);
+        drop(eng_ro);
 
         // Genuine incompatible flags in `ensure_subdbs_open` still fail closed as `Corrupted`.
-        let mismatched =
-            DeferredPreopenStore { inner: seed_store, preopened: AtomicBool::new(false), flag_mismatch: true };
+        let mismatched = DeferredPreopenStore {
+            inner: seed_store,
+            preopened: AtomicBool::new(false),
+            preopened_index: AtomicBool::new(false),
+            flag_mismatch: true,
+        };
         let err = match Engine::open_with_options(
             mismatched,
             vfs,

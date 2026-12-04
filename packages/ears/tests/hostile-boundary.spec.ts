@@ -145,4 +145,58 @@ describe('@elmdb/ears hostile JS boundary & close-race stress', () => {
     ).toThrowError(expect.objectContaining({ code: 'INVALID_ARGUMENT' }));
     expect(engine.get('i-then')).toBeNull();
   });
+
+  it('rejects sparse 0xffffffff arrays across batch/query wrappers, prototype-spoofed binary views, and forwards groupCommitIntervalMs', () => {
+    const { database } = temps.open({ schema, durability: 'grouped', groupCommitIntervalMs: 50 });
+    const engine = createEarsEngine({ database });
+    engine.create('Item', { title: 'seed', score: 1 }, 'id-seed');
+
+    const sparse4g = new Array<unknown>(0xffffffff);
+    expect(() =>
+      engine.batch((b) => {
+        b.unset('id-seed', sparse4g as unknown as string[]);
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'INVALID_ARGUMENT' }));
+
+    expect(() => engine.query.ids(sparse4g as unknown as string[])).toThrowError(
+      expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+    );
+    expect(() => engine.query.ofTypes(sparse4g as unknown as string[])).toThrowError(
+      expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+    );
+    expect(() => engine.query.of('Item').whereAny(sparse4g as never)).toThrowError(
+      expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+    );
+    expect(() => engine.query.of('Item').near('v', sparse4g as unknown as number[], 5)).toThrowError(
+      expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+    );
+    expect(() => engine.query.of('Item').all(sparse4g as unknown as string[])).toThrowError(
+      expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+    );
+    expect(() => engine.query.of('Item').where('meta', { eq: sparse4g }).all()).toThrowError(
+      expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+    );
+
+    // Prototype-spoofed exotic binary buffers must be rejected, never laundered into plain objects.
+    const spoofedF32 = Object.setPrototypeOf(new Float32Array([1, 2]), Object.prototype) as unknown;
+    const spoofedAb = Object.setPrototypeOf(new ArrayBuffer(8), Object.prototype) as unknown;
+    expect(() => engine.query.of('Item').where('meta', { eq: spoofedF32 }).all()).toThrowError(
+      expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+    );
+    expect(() => engine.query.of('Item').where('meta', { eq: spoofedAb }).all()).toThrowError(
+      expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+    );
+    if (typeof SharedArrayBuffer === 'function') {
+      const spoofedSab = Object.setPrototypeOf(new SharedArrayBuffer(8), Object.prototype) as unknown;
+      expect(() => engine.query.of('Item').where('meta', { eq: spoofedSab }).all()).toThrowError(
+        expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+      );
+      expect(() => engine.create('Item', { title: 'bad', meta: spoofedSab }, 'id-sab')).toThrowError(
+        expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+      );
+    }
+
+    // Engine remains completely healthy after hostile calls.
+    expect(engine.get('id-seed')?.fields.title).toBe('seed');
+  });
 });

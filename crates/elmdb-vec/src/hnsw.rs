@@ -2195,6 +2195,8 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
         let mut all_neighbors: FxHashMap<u32, Vec<Vec<u32>>> = FxHashMap::default();
         let mut actual_live_nodes = 0u64;
         let mut actual_dead_nodes = 0u64;
+        let mut expected_vec_buf: Vec<u8> = Vec::new();
+        let mut actual_vec_buf: Vec<u8> = Vec::new();
         {
             let mut cur = txn.cursor(db)?;
             let mut step = cur.seek_ge(&[TAG_NODES])?;
@@ -2224,6 +2226,12 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
                         continue;
                     }
                 };
+                if node.vec_gen >= meta.next_vec_gen {
+                    push_mismatch(
+                        &mut mismatches,
+                        format!("HNSW node {nid} vec_gen {} >= meta.next_vec_gen {}", node.vec_gen, meta.next_vec_gen),
+                    );
+                }
                 let quant_matches = matches!(
                     (&node.vec, meta.quantization),
                     (QuantVec::Sq8 { .. }, Quantization::Sq8)
@@ -2248,6 +2256,19 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
                         );
                     } else {
                         actual_live_nodes += 1;
+                        if let Some(raw_emb) = txn.get(dbs.embeddings, &primary_emb_key(def.id, ek, chunk))? {
+                            let (_, primary_vec) = decode_primary_emb(raw_emb, dims)?;
+                            expected_vec_buf.clear();
+                            actual_vec_buf.clear();
+                            QuantVec::from_f32(&primary_vec, meta.quantization).encode(&mut expected_vec_buf);
+                            node.vec.encode(&mut actual_vec_buf);
+                            if actual_vec_buf != expected_vec_buf {
+                                push_mismatch(
+                                    &mut mismatches,
+                                    format!("HNSW node {nid} stored vector mismatch for ({ek:?}, {chunk})"),
+                                );
+                            }
+                        }
                     }
                 } else {
                     actual_dead_nodes += 1;
@@ -2357,6 +2378,42 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
                                 }
                             }
                         }
+                        // Weak (undirected) reachability from `ep` across all layers: every valid HNSW
+                        // insertion links into the existing connected component (while asymmetric M0
+                        // diversity pruning may drop incoming edges), so disconnected components are
+                        // always corrupt.
+                        let mut undirected: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+                        for (&nid, layers) in &all_neighbors {
+                            for layer in layers {
+                                for &nb in layer {
+                                    if all_node_levels.contains_key(&nb) {
+                                        undirected.entry(nid).or_default().push(nb);
+                                        undirected.entry(nb).or_default().push(nid);
+                                    }
+                                }
+                            }
+                        }
+                        let mut visited: FxHashSet<u32> = FxHashSet::default();
+                        let mut stack = vec![ep];
+                        visited.insert(ep);
+                        while let Some(u) = stack.pop() {
+                            if let Some(adj) = undirected.get(&u) {
+                                for &v in adj {
+                                    if visited.insert(v) {
+                                        stack.push(v);
+                                    }
+                                }
+                            }
+                        }
+                        if visited.len() < all_node_levels.len() {
+                            push_mismatch(
+                                &mut mismatches,
+                                format!(
+                                    "HNSW graph has {} node(s) unreachable from entry_point {ep}",
+                                    all_node_levels.len() - visited.len()
+                                ),
+                            );
+                        }
                     }
                 }
             },
@@ -2391,12 +2448,10 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
                         }
                     }
                     Ok(PendingOp::Delete) => {
-                        if expected_pending.contains_key(&(ek, chunk)) {
-                            push_mismatch(
-                                &mut mismatches,
-                                format!("vec_pending delete ({ek:?}, {chunk}) conflicts with undrained live_map"),
-                            );
-                        }
+                        push_mismatch(
+                            &mut mismatches,
+                            format!("unexpected vec_pending delete entry for ({ek:?}, {chunk})"),
+                        );
                     }
                     Err(e) => {
                         push_mismatch(&mut mismatches, format!("corrupt vec_pending value: {}", e.message));
@@ -2421,6 +2476,14 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
                 &mut mismatches,
                 format!("meta.pending_count {} != actual pending entries {actual_pending_count}", meta.pending_count),
             );
+        }
+
+        // 5. Reject any unknown table tags (> TAG_LIVE_MAP) in the vector sub-DB.
+        {
+            let mut cur = txn.cursor(db)?;
+            if let Some((k, _)) = cur.seek_ge(&[TAG_LIVE_MAP + 1])? {
+                push_mismatch(&mut mismatches, format!("unknown HNSW table tag 0x{:02x}", k[0]));
+            }
         }
 
         Ok(mismatches)
@@ -3072,13 +3135,10 @@ mod phase3_hnsw_unit_tests {
         );
         assert!(
             check_corrupt(&|t, db, _, k1, _| {
-                let mut lm = LiveMapping::decode(t.get(db, &live_map_key(k1, 0)).unwrap().unwrap()).unwrap();
-                lm.node_id = None;
-                t.put(db, &live_map_key(k1, 0), &lm.encode()).unwrap();
                 t.put(db, &pending_key(k1, 0), &PendingOp::Delete.encode()).unwrap();
             })
             .iter()
-            .any(|m| m.detail.contains("conflicts with undrained"))
+            .any(|m| m.detail.contains("unexpected vec_pending delete"))
         );
 
         // Additional mutant-killing checks for `check_index` caps, empty sub-DB, and layer-level invariant:
@@ -3205,6 +3265,113 @@ mod phase3_hnsw_unit_tests {
             .count()
                 >= 2
         );
+        // h) Stored quantized vector mismatch (valid SQ8 framing & matching quantization tag, but swapped/corrupted
+        //    vector data vs primary `dbs.embeddings`) MUST be caught by `check_index`.
+        assert!(
+            check_corrupt(&|t, db, _, _, _| {
+                let mut n0 = load_node(t, db, 0, 4).unwrap();
+                n0.vec = QuantVec::from_f32(&[0.0, 0.0, 1.0, 0.0], Quantization::Sq8);
+                t.put(db, &node_key(0), &n0.encode()).unwrap();
+            })
+            .iter()
+            .any(|m| m.detail.contains("stored vector mismatch"))
+        );
+        // i) `node.vec_gen >= meta.next_vec_gen` MUST be caught.
+        assert!(
+            check_corrupt(&|t, db, def, _, _| {
+                let m = load_meta_or_init(t, db, def).unwrap();
+                let mut n0 = load_node(t, db, 0, 4).unwrap();
+                n0.vec_gen = m.next_vec_gen;
+                t.put(db, &node_key(0), &n0.encode()).unwrap();
+            })
+            .iter()
+            .any(|m| m.detail.contains("meta.next_vec_gen"))
+        );
+        // j) Unknown table tag (> TAG_LIVE_MAP) MUST be caught.
+        assert!(
+            check_corrupt(&|t, db, _, _, _| {
+                t.put(db, &[TAG_LIVE_MAP + 1, 0xAA], b"stray").unwrap();
+            })
+            .iter()
+            .any(|m| m.detail.contains("unknown HNSW table tag 0x04"))
+        );
+        // k) Disconnected component (`{0 <-> 1}` with `entry_point = 0` and `{2 <-> 3}` unreachable) MUST be
+        //    caught with exact unreachable count, while valid asymmetric M0 pruning (`2 -> [1]`, `1 -> [0]`)
+        //    passes cleanly with 0 mismatches.
+        {
+            let (eng, _, idx_id, _, _, _) = make_vec_engine();
+            // Add one more entity (node 3) and drain so we have a 4-node graph.
+            eng.execute_batch(&[WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("d4".into()),
+                fields: vec![("title".into(), CanonicalValue::String("four".into()))],
+            }])
+            .unwrap();
+            let k4 = eng.get_row("d4").unwrap().unwrap().key;
+            set_entity_embeddings(&eng, idx_id, k4, &[vec![0.0, 0.0, 0.0, 1.0]]).unwrap();
+            crate::flush(&eng, idx_id).unwrap();
+
+            // Rewrite neighbor lists into a valid asymmetric graph: 0<->1, 2->[1], 3->[2] (weakly connected).
+            eng.run_maintenance_write(|txn, sc, _dbs| {
+                let db = txn.open_subdb(&sc.indexes[0].subdb_slot().name(), DbFlags::DEFAULT)?;
+                let mut m = load_meta_or_init(txn, db, &sc.indexes[0])?;
+                m.entry_point = Some(0);
+                m.max_level = 0;
+                txn.put(db, &[TAG_META], &m.encode())?;
+                for (nid, nb) in [(0u32, vec![1u32]), (1, vec![0]), (2, vec![1]), (3, vec![2])] {
+                    let mut n = load_node(txn, db, nid, 4)?;
+                    n.level = 0;
+                    n.neighbors = vec![nb];
+                    txn.put(db, &node_key(nid), &n.encode())?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            {
+                let (ro, sc) = eng.begin_read_pinned().unwrap();
+                let db = eng.gate().open_subdb_ro(&ro, &sc.indexes[0].subdb_slot().name(), DbFlags::DEFAULT).unwrap();
+                let ok_mismatches = <VectorProjection as ExternalProjection<SimKvStore, SimVfs>>::check_index(
+                    &VectorProjection,
+                    &ro,
+                    &sc,
+                    &eng.dbs(),
+                    &sc.indexes[0],
+                    db,
+                )
+                .unwrap();
+                assert!(ok_mismatches.is_empty(), "valid asymmetric graph must pass check(): {ok_mismatches:?}");
+            }
+
+            // Split into two disconnected components: `{0 <-> 1}` and `{2 <-> 3}` (every node has degree >= 1!).
+            eng.run_maintenance_write(|txn, sc, _dbs| {
+                let db = txn.open_subdb(&sc.indexes[0].subdb_slot().name(), DbFlags::DEFAULT)?;
+                for (nid, nb) in [(0u32, vec![1u32]), (1, vec![0]), (2, vec![3]), (3, vec![2])] {
+                    let mut n = load_node(txn, db, nid, 4)?;
+                    n.level = 0;
+                    n.neighbors = vec![nb];
+                    txn.put(db, &node_key(nid), &n.encode())?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            {
+                let (ro, sc) = eng.begin_read_pinned().unwrap();
+                let db = eng.gate().open_subdb_ro(&ro, &sc.indexes[0].subdb_slot().name(), DbFlags::DEFAULT).unwrap();
+                let bad_mismatches = <VectorProjection as ExternalProjection<SimKvStore, SimVfs>>::check_index(
+                    &VectorProjection,
+                    &ro,
+                    &sc,
+                    &eng.dbs(),
+                    &sc.indexes[0],
+                    db,
+                )
+                .unwrap();
+                assert!(
+                    bad_mismatches.iter().any(|m| m.detail.contains("2 node(s) unreachable from entry_point 0")),
+                    "disconnected components must be flagged with exact count: {bad_mismatches:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -107,6 +107,8 @@ export interface DatabaseOptions {
   readonly maxReaders?: number;
   readonly planCacheCapacity?: number;
   readonly watchTurnSliceMs?: number;
+  /** Periodic background fsync interval in milliseconds for `'grouped'` durability (`0` disables). */
+  readonly groupCommitIntervalMs?: number;
 }
 
 /** Options for opening an `EarsEngine` directly in one call. */
@@ -134,6 +136,7 @@ function toNativeOpenOptions(options: DatabaseOptions): OpenOptions {
   if (options.maxReaders !== undefined) out.maxReaders = options.maxReaders;
   if (options.planCacheCapacity !== undefined) out.planCacheCapacity = options.planCacheCapacity;
   if (options.watchTurnSliceMs !== undefined) out.watchTurnSliceMs = options.watchTurnSliceMs;
+  if (options.groupCommitIntervalMs !== undefined) out.groupCommitIntervalMs = options.groupCommitIntervalMs;
   return out;
 }
 

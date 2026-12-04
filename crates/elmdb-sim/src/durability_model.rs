@@ -5,8 +5,8 @@
 //! - Concurrent Grouped commits, `sync()`, and `grow_map()` / `adopt_resized_map()` preserve
 //!   monotonic `txnid`, durable-pin protection (`pinned_txnid <= durable_txnid`), and crash safety
 //!   across 3+ post-remap unsynced commits (`D+1..D+3`, triggering `SimKvStore`'s freelist-reuse check).
-//! - `unacked_reboot` blocks sidecar sealing (`sync()` returns `Ok(None)`) and `copy_compacted()`
-//!   across concurrent threads until `acknowledge_restore()` succeeds.
+//! - Automatic reboot meta-page rollback restores the last sealed snapshot cleanly without any
+//!   manual acknowledgement step.
 //! - Permanent fail-stop poisoning on sync failure blocks all subsequent concurrent readers,
 //!   writers, and syncers with `StorageError::Poisoned`.
 //! - Concurrent peer commits between `prepare_durable_pin` and `active_receipt`, plus `MapResized`
@@ -15,7 +15,7 @@
 use std::path::Path;
 
 use elmdb_storage::locks::model::{Arc, AtomicBool, Ordering, explore, thread};
-use elmdb_storage::{BootId, DbFlags, DurabilityGate, DurabilityMode, KvRead, RecoveryStatus, StorageError};
+use elmdb_storage::{BootId, DbFlags, DurabilityGate, DurabilityMode, KvRead, KvStore, RecoveryStatus, StorageError};
 
 use crate::{SimKvConfig, SimKvStore, SimRng, SimVfs};
 
@@ -464,5 +464,90 @@ fn commit_io_and_corruption_poisoning_respects_durability_mode() {
         let mut w = gate.begin_write().expect("subsequent write must succeed");
         w.put(db, b"y", b"2").expect("put");
         w.commit().expect("subsequent commit must succeed");
+    });
+}
+
+#[test]
+fn copy_compacted_strict_peer_receipt_and_grouped_freelist_backpressure() {
+    explore(|| {
+        // 1. `copy_compacted` forwards to `store.copy_compacted_with_meta` under concurrent
+        //    reader activity (kills `copy_compacted -> Ok(())` at durability.rs:385).
+        let (_store, _vfs, gate) = fresh_grouped_gate();
+        let t_copy = {
+            let gate = Arc::clone(&gate);
+            thread::spawn(move || {
+                let err = gate.copy_compacted(Path::new("/sim-backup")).expect_err("SimKvStore returns Unsupported");
+                assert!(matches!(err, StorageError::Io(_)), "expected Unsupported Io error, got {err:?}");
+            })
+        };
+        let t_read = {
+            let gate = Arc::clone(&gate);
+            thread::spawn(move || {
+                let _ = gate.begin_read().expect("concurrent read during copy_compacted");
+            })
+        };
+        t_copy.join().unwrap();
+        t_read.join().unwrap();
+
+        // 2. Strict commit with concurrent peer commit between `commit_raw` and `persist_durable_locked`:
+        //    returned receipt MUST carry THIS transaction's own `txnid` and `roots_sha256` (not peer's),
+        //    killing `if slot.txnid == receipt.txnid -> !=` at durability.rs:1405.
+        let s_strict = SimKvStore::new(SimKvConfig::default());
+        let v_strict = SimVfs::new(BootId([0xA2; 16]));
+        let (g_strict, _) =
+            DurabilityGate::open(s_strict.clone(), v_strict, Path::new("/sim-strict-peer"), DurabilityMode::Strict)
+                .expect("strict open");
+        let db = {
+            let mut w = g_strict.begin_write().expect("init");
+            let db = w.open_subdb("d", DbFlags::DEFAULT).expect("subdb");
+            w.put(db, b"a", b"1").expect("put");
+            w.commit().expect("commit");
+            db
+        };
+        s_strict.inject_peer_commit_on_receipt(1);
+        let committed = {
+            let mut w = g_strict.begin_write().expect("w");
+            w.put(db, b"b", b"2").expect("put");
+            w.commit().expect("strict commit with peer race")
+        };
+        let peer_roots = s_strict.roots_sha256().expect("peer roots");
+        assert_ne!(
+            committed.roots_sha256, peer_roots,
+            "Strict commit must return its own roots_sha256, not the concurrent peer's"
+        );
+
+        // 3. Grouped freelist backpressure:
+        //    - enabled (`min_bytes = 1`): overwrites cross ceiling and trigger auto-sync (`durable == committed`).
+        //    - disabled (`min_bytes = 0`): overwrites do NOT trigger auto-sync (`durable < committed`).
+        //    - Unsafe mode (`min_bytes = 1`): overwrites do NOT trigger auto-sync (`durable == 0`).
+        let run_churn = |mode: DurabilityMode, min_bytes: u64| -> (u64, u64) {
+            let st = SimKvStore::new(SimKvConfig::default());
+            let vf = SimVfs::new(BootId([0xA3; 16]));
+            let (g, _) = DurabilityGate::open(st.clone(), vf, Path::new("/sim-bp"), mode).expect("open");
+            g.set_freelist_backpressure_min_bytes(min_bytes);
+            let db = {
+                let mut w = g.begin_write().expect("init");
+                let db = w.open_subdb("d", DbFlags::DEFAULT).expect("subdb");
+                w.put(db, b"k", b"v0").expect("put");
+                w.commit().expect("commit");
+                db
+            };
+            if mode == DurabilityMode::Grouped {
+                g.sync().expect("pin");
+            }
+            let mut last_txnid = 0;
+            for i in 1u8..=2 {
+                let mut w = g.begin_write().expect("ow");
+                w.put(db, b"k", &[i; 64]).expect("put");
+                last_txnid = w.commit().expect("commit").txnid;
+            }
+            (st.durable_txnid(), last_txnid)
+        };
+        let (dur_on, tip_on) = run_churn(DurabilityMode::Grouped, 1);
+        assert_eq!(dur_on, tip_on, "Grouped backpressure (min_bytes=1) must auto-sync on retained freelist");
+        let (dur_off, tip_off) = run_churn(DurabilityMode::Grouped, 0);
+        assert!(dur_off < tip_off, "Grouped backpressure (min_bytes=0) must not auto-sync");
+        let (dur_unsafe, tip_unsafe) = run_churn(DurabilityMode::Unsafe, 1);
+        assert_eq!(dur_unsafe, 0, "Unsafe mode must never run Grouped freelist backpressure (tip={tip_unsafe})");
     });
 }

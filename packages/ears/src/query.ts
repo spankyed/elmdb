@@ -262,12 +262,60 @@ const GRAPH_ANALYZE_STEP_KINDS: Readonly<Record<string, true>> = Object.freeze({
   graphAdamicAdar: true,
 });
 
+const MAX_INPUT_ARRAY_LEN = 1_000_000;
+
+const arrayBufferByteLengthGetter = Object.getOwnPropertyDescriptor(
+  ArrayBuffer.prototype,
+  'byteLength',
+)?.get;
+
+const sharedArrayBufferByteLengthGetter =
+  typeof SharedArrayBuffer === 'function'
+    ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')?.get
+    : undefined;
+
+function isRealBinaryBuffer(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  if (ArrayBuffer.isView(value)) return true;
+  if (arrayBufferByteLengthGetter !== undefined) {
+    try {
+      arrayBufferByteLengthGetter.call(value);
+      return true;
+    } catch {
+      // Not an ArrayBuffer instance.
+    }
+  }
+  if (sharedArrayBufferByteLengthGetter !== undefined) {
+    try {
+      sharedArrayBufferByteLengthGetter.call(value);
+      return true;
+    } catch {
+      // Not a SharedArrayBuffer instance.
+    }
+  }
+  return false;
+}
+
+function copyBoundedArray<T>(values: readonly T[], label: string): T[] {
+  if (!Array.isArray(values)) {
+    throw new EarsError('INVALID_ARGUMENT', `${label} must be an array`);
+  }
+  if (values.length > MAX_INPUT_ARRAY_LEN) {
+    throw new EarsError('INVALID_ARGUMENT', `${label} exceeds maximum length (${MAX_INPUT_ARRAY_LEN})`);
+  }
+  const out = new Array<T>(values.length);
+  for (let i = 0; i < values.length; i += 1) {
+    out[i] = values[i] as T;
+  }
+  return out;
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (
     typeof value !== 'object'
     || value === null
     || Array.isArray(value)
-    || asRealUint8Array(value) !== null
+    || isRealBinaryBuffer(value)
     || asRealDateMs(value) !== null
   ) {
     return false;
@@ -315,6 +363,12 @@ function normalizeQueryValue(
     return new Date(Math.trunc(dateMs));
   }
   if (Array.isArray(value)) {
+    if (value.length > MAX_INPUT_ARRAY_LEN) {
+      throw new EarsError(
+        'INVALID_ARGUMENT',
+        `Query value array exceeds maximum length (${MAX_INPUT_ARRAY_LEN})`,
+      );
+    }
     if (depth >= MAX_QUERY_VALUE_DEPTH) {
       throw new EarsError(
         'INVALID_ARGUMENT',
@@ -850,11 +904,11 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   whereAny(filters: readonly QueryFilter[]): QueryBuilder<TResult> {
-    return this.#withStep({ kind: 'filter', expr: { op: 'or', filters: [...filters] } });
+    return this.#withStep({ kind: 'filter', expr: { op: 'or', filters: copyBoundedArray(filters, 'whereAny() filters') } });
   }
 
   whereAll(filters: readonly QueryFilter[]): QueryBuilder<TResult> {
-    return this.#withStep({ kind: 'filter', expr: { op: 'and', filters: [...filters] } });
+    return this.#withStep({ kind: 'filter', expr: { op: 'and', filters: copyBoundedArray(filters, 'whereAll() filters') } });
   }
 
   hasLink(opts?: HasLinkOptions): QueryBuilder<TResult> {
@@ -863,7 +917,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
       expr: {
         op: 'hasLink',
         dir: opts?.dir ?? 'out',
-        ...(opts?.relKinds !== undefined && { relKinds: [...opts.relKinds] }),
+        ...(opts?.relKinds !== undefined && { relKinds: copyBoundedArray(opts.relKinds, 'hasLink() relKinds') }),
         ...(opts?.targetId !== undefined && { targetId: opts.targetId }),
       },
     });
@@ -876,13 +930,13 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
       query,
       ...(opts?.requireAll !== undefined && { requireAll: opts.requireAll }),
       ...(opts?.prefix !== undefined && { prefix: opts.prefix }),
-      ...(opts?.phrase !== undefined && { phrase: [...opts.phrase] }),
+      ...(opts?.phrase !== undefined && { phrase: copyBoundedArray(opts.phrase, 'search() phrase') }),
       ...(opts?.topK !== undefined && { topK: opts.topK }),
     });
   }
 
   near(index: string, vector: readonly number[], topK: number): QueryBuilder<TResult> {
-    return this.score({ kind: 'vectorNear', index, vector: [...vector], topK });
+    return this.score({ kind: 'vectorNear', index, vector: copyBoundedArray(vector, 'near() vector'), topK });
   }
 
   like(index: string, seedId: string, topK: number): QueryBuilder<TResult> {
@@ -907,9 +961,10 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   fuse(inputs: ReadonlyArray<readonly [QueryScore, number]>, opts?: FuseOptions): QueryBuilder<TResult> {
+    const bounded = copyBoundedArray(inputs, 'fuse() inputs');
     return this.score({
       kind: 'fuse',
-      inputs: inputs.map(([s, w]) => [s, w]),
+      inputs: bounded.map(([s, w]) => [s, w]),
       ...(opts?.method !== undefined && { method: opts.method }),
       ...(opts?.rrfK !== undefined && { rrfK: opts.rrfK }),
     });
@@ -925,7 +980,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
       dir: opts.dir ?? 'out',
       minHops: opts.minHops ?? 1,
       maxHops: opts.maxHops,
-      ...(opts.relKinds !== undefined && { relKinds: [...opts.relKinds] }),
+      ...(opts.relKinds !== undefined && { relKinds: copyBoundedArray(opts.relKinds, 'hops() relKinds') }),
     });
   }
 
@@ -935,7 +990,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
       dir: opts.dir ?? 'out',
       targetId,
       maxHops: opts.maxHops,
-      ...(opts.relKinds !== undefined && { relKinds: [...opts.relKinds] }),
+      ...(opts.relKinds !== undefined && { relKinds: copyBoundedArray(opts.relKinds, 'shortestPath() relKinds') }),
     });
   }
 
@@ -944,13 +999,14 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   ppr(seeds: ReadonlyArray<readonly [string, number]>, opts?: PprOptions): QueryBuilder<EntityRow> {
+    const bounded = copyBoundedArray(seeds, 'ppr() seeds');
     return this.#withUntypedStep({
       kind: 'graphPpr',
-      seeds: seeds.map(([id, w]) => [id, w]),
+      seeds: bounded.map(([id, w]) => [id, w]),
       damping: opts?.damping ?? 0.85,
       iterations: opts?.iterations ?? 50,
       tolerance: opts?.tolerance ?? 1e-6,
-      ...(opts?.relKinds !== undefined && { relKinds: [...opts.relKinds] }),
+      ...(opts?.relKinds !== undefined && { relKinds: copyBoundedArray(opts.relKinds, 'ppr() relKinds') }),
       ...(opts?.weighted !== undefined && { weighted: opts.weighted }),
     });
   }
@@ -958,21 +1014,21 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   weakComponents(relKinds?: readonly string[]): QueryBuilder<EntityRow> {
     return this.#withUntypedStep({
       kind: 'graphWeakComponents',
-      ...(relKinds !== undefined && { relKinds: [...relKinds] }),
+      ...(relKinds !== undefined && { relKinds: copyBoundedArray(relKinds, 'weakComponents() relKinds') }),
     });
   }
 
   scc(relKinds?: readonly string[]): QueryBuilder<EntityRow> {
     return this.#withUntypedStep({
       kind: 'graphScc',
-      ...(relKinds !== undefined && { relKinds: [...relKinds] }),
+      ...(relKinds !== undefined && { relKinds: copyBoundedArray(relKinds, 'scc() relKinds') }),
     });
   }
 
   topoSort(relKinds?: readonly string[]): QueryBuilder<EntityRow> {
     return this.#withUntypedStep({
       kind: 'graphTopoSort',
-      ...(relKinds !== undefined && { relKinds: [...relKinds] }),
+      ...(relKinds !== undefined && { relKinds: copyBoundedArray(relKinds, 'topoSort() relKinds') }),
     });
   }
 
@@ -982,7 +1038,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
       resolution: opts?.resolution ?? 1.0,
       seed: opts?.seed ?? 42,
       iterations: opts?.iterations ?? 10,
-      ...(opts?.relKinds !== undefined && { relKinds: [...opts.relKinds] }),
+      ...(opts?.relKinds !== undefined && { relKinds: copyBoundedArray(opts.relKinds, 'leiden() relKinds') }),
       ...(opts?.weighted !== undefined && { weighted: opts.weighted }),
     });
   }
@@ -993,7 +1049,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
       dir: opts?.dir ?? 'both',
       seedId,
       topK,
-      ...(opts?.relKinds !== undefined && { relKinds: [...opts.relKinds] }),
+      ...(opts?.relKinds !== undefined && { relKinds: copyBoundedArray(opts.relKinds, 'jaccard() relKinds') }),
     });
   }
 
@@ -1003,7 +1059,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
       dir: opts?.dir ?? 'both',
       seedId,
       topK,
-      ...(opts?.relKinds !== undefined && { relKinds: [...opts.relKinds] }),
+      ...(opts?.relKinds !== undefined && { relKinds: copyBoundedArray(opts.relKinds, 'adamicAdar() relKinds') }),
     });
   }
 
@@ -1104,7 +1160,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     }
     return {
       kind: 'hits',
-      ...(opts?.fields !== undefined && { fields: [...opts.fields] }),
+      ...(opts?.fields !== undefined && { fields: copyBoundedArray(opts.fields, 'hits() fields') }),
       ...(opts?.highlights !== undefined && { highlights: opts.highlights }),
     };
   }
@@ -1119,7 +1175,8 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   all<const TKey extends string>(fields: readonly TKey[]): ProjectedEntityRow<TResult, TKey>[];
   all(fields?: readonly string[]): ProjectedEntityRow<TResult>[];
   all(fields?: readonly string[]): TResult[] | ProjectedEntityRow<TResult>[] {
-    const term: QueryTerminal = fields === undefined ? { kind: 'rows' } : { kind: 'rows', fields: [...fields] };
+    const term: QueryTerminal =
+      fields === undefined ? { kind: 'rows' } : { kind: 'rows', fields: copyBoundedArray(fields, 'all() fields') };
     const ans = this.#run(term);
     if (ans.kind !== 'rows') {
       throw new EarsError('INTERNAL', `Expected 'rows' query answer, got '${ans.kind}'`);
@@ -1131,7 +1188,10 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   allAsync<const TKey extends string>(fields: readonly TKey[]): Promise<ProjectedEntityRow<TResult, TKey>[]>;
   allAsync(fields?: readonly string[]): Promise<ProjectedEntityRow<TResult>[]>;
   async allAsync(fields?: readonly string[]): Promise<TResult[] | ProjectedEntityRow<TResult>[]> {
-    const term: QueryTerminal = fields === undefined ? { kind: 'rows' } : { kind: 'rows', fields: [...fields] };
+    const term: QueryTerminal =
+      fields === undefined
+        ? { kind: 'rows' }
+        : { kind: 'rows', fields: copyBoundedArray(fields, 'allAsync() fields') };
     const ans = await this.#runAsync(term);
     if (ans.kind !== 'rows') {
       throw new EarsError('INTERNAL', `Expected 'rows' query answer, got '${ans.kind}'`);
@@ -1310,7 +1370,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     const ans = this.#run({
       kind: 'degrees',
       dir: opts?.dir ?? 'both',
-      ...(opts?.relKinds !== undefined && { relKinds: [...opts.relKinds] }),
+      ...(opts?.relKinds !== undefined && { relKinds: copyBoundedArray(opts.relKinds, 'degrees() relKinds') }),
     });
     if (ans.kind !== 'degrees') {
       throw new EarsError('INTERNAL', `Expected 'degrees' query answer, got '${ans.kind}'`);
@@ -1323,7 +1383,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     const ans = await this.#runAsync({
       kind: 'degrees',
       dir: opts?.dir ?? 'both',
-      ...(opts?.relKinds !== undefined && { relKinds: [...opts.relKinds] }),
+      ...(opts?.relKinds !== undefined && { relKinds: copyBoundedArray(opts.relKinds, 'degreesAsync() relKinds') }),
     });
     if (ans.kind !== 'degrees') {
       throw new EarsError('INTERNAL', `Expected 'degrees' query answer, got '${ans.kind}'`);
@@ -1396,7 +1456,10 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   watch(callback: (rows: ProjectedEntityRow<TResult>[]) => void, opts?: WatchRowsOptions): WatchHandle;
   watch(callback: (rows: never[]) => void, opts?: WatchRowsOptions): WatchHandle {
     const deliver = callback as unknown as (rows: TResult[]) => void;
-    const term: QueryTerminal = opts?.fields === undefined ? { kind: 'rows' } : { kind: 'rows', fields: [...opts.fields] };
+    const term: QueryTerminal =
+      opts?.fields === undefined
+        ? { kind: 'rows' }
+        : { kind: 'rows', fields: copyBoundedArray(opts.fields, 'watch() fields') };
     const spec = this.toSpec(term);
     const localFilters = this.#localFilters;
     const dedupPostFilter = localFilters.length > 0 && opts?.mode !== 'imperative';
@@ -1538,7 +1601,7 @@ export function createQueryRoot(
         pump,
         {
           kind: 'types',
-          typeNames: [...typeNames],
+          typeNames: copyBoundedArray(typeNames, 'ofTypes() typeNames'),
           ...(opts?.includeTrashed !== undefined && { includeTrashed: opts.includeTrashed }),
         },
         [],
@@ -1564,7 +1627,16 @@ export function createQueryRoot(
       );
     },
     ids(ids) {
-      return new QueryBuilderImpl(db, pump, { kind: 'ids', ids: [...ids] }, [], [], false, observer, inUnit);
+      return new QueryBuilderImpl(
+        db,
+        pump,
+        { kind: 'ids', ids: copyBoundedArray(ids, 'ids()') },
+        [],
+        [],
+        false,
+        observer,
+        inUnit,
+      );
     },
     raw(spec) {
       const finish = observer?.start({ kind: 'read', ops: 1, watch: false, inUnit: inUnit() });

@@ -5,7 +5,7 @@
 //!    overwrites, while unpinned commits overwrite `D`'s pages (matching `SimKvStore`'s corruption model).
 //! 3. External `MAP_RESIZED` adoption on `begin_read` followed by post-resize writes.
 //! 4. Crash & reboot `DurabilityGate` `RecoveryStatus` transitions (`Fresh`, `Clean`,
-//!    `SameBootUnsyncedTail`, `RebootVerified`, `UnsyncedAfterReboot` + `acknowledge_restore()`).
+//!    `SameBootUnsyncedTail`, `RebootVerified`, `RebootRolledBack`).
 
 use std::path::Path;
 use std::process::Command;

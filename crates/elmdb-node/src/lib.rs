@@ -615,22 +615,8 @@ fn json_value_to_raw(
                 let mut processed = 0usize;
                 for (k, v) in iter.by_ref().take(HANDLE_SCOPE_CHUNK) {
                     processed += 1;
-                    let mut key_val = std::ptr::null_mut();
-                    // SAFETY: `k` is valid UTF-8 and `raw_env` is active.
-                    let st = unsafe {
-                        napi::sys::napi_create_string_utf8(raw_env, k.as_ptr().cast(), k.len() as isize, &mut key_val)
-                    };
-                    if st != napi::sys::Status::napi_ok {
-                        clear_pending_exception(raw_env);
-                        return Err(napi::Error::from_reason("failed to allocate JS property key"));
-                    }
                     let prop_val = json_value_to_raw(raw_env, v, depth + 1)?;
-                    // SAFETY: `out` is a JS object in the outer scope; `key_val` and `prop_val` are valid.
-                    let st = unsafe { napi::sys::napi_set_property(raw_env, out, key_val, prop_val) };
-                    if st != napi::sys::Status::napi_ok {
-                        clear_pending_exception(raw_env);
-                        return Err(napi::Error::from_reason("failed to set JS object property"));
-                    }
+                    set_own_prop_utf8(raw_env, out, k, prop_val)?;
                 }
                 if processed < HANDLE_SCOPE_CHUNK {
                     break;

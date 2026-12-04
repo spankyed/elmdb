@@ -24,6 +24,8 @@ export interface BatchWriter {
   encode(returnFlags?: number): Uint8Array;
 }
 
+const MAX_BATCH_INPUT_ARRAY_LEN = 1_000_000;
+
 function wrapBuilderOp<T>(fn: () => T): T {
   try {
     return fn();
@@ -55,7 +57,14 @@ class WireBatchWriterImpl implements BatchWriter {
       if (!Array.isArray(fields)) {
         throw new TypeError('unset() fields must be an array of field names');
       }
-      this.#inner.unset(target, [...fields]);
+      if (fields.length > MAX_BATCH_INPUT_ARRAY_LEN) {
+        throw new RangeError(`unset() fields exceeds maximum length (${MAX_BATCH_INPUT_ARRAY_LEN})`);
+      }
+      const copy = new Array<string>(fields.length);
+      for (let i = 0; i < fields.length; i += 1) {
+        copy[i] = fields[i] as string;
+      }
+      this.#inner.unset(target, copy);
     });
     return this;
   }

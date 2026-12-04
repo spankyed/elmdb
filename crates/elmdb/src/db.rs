@@ -1038,7 +1038,7 @@ impl Database {
             solo_indices.push(active_indices.pop().expect("len == 1"));
         }
 
-        for attempt in 0..=8 {
+        for _attempt in 0..=8 {
             if active_indices.is_empty() {
                 break;
             }
@@ -1105,9 +1105,12 @@ impl Database {
                 }
             }
 
+            // Preserve any hook-bearing batches discovered mid-loop BEFORE branching on `MapFull`
+            // so retries never re-execute them and retry exhaustion never turns them into `STORAGE_FULL`.
+            move_deferred_to_solo(&mut active_indices, &mut solo_indices, deferred_solo);
+
             if map_full_err.is_none() {
                 if batch_created.is_empty() {
-                    solo_indices.extend(deferred_solo);
                     drop(ctx);
                     for (idx, err) in attempt_errors {
                         final_outcomes[idx] = Some(Err(err));
@@ -1117,7 +1120,6 @@ impl Database {
                 let committed_schema = Arc::clone(ctx.schema());
                 match classify_coalesced_commit_result(ctx.finish_and_commit(true)) {
                     CoalescedCommitAction::Committed(committed) => {
-                        solo_indices.extend(deferred_solo);
                         let meta_res = match committed {
                             Some((seq, receipt, sum)) => {
                                 if let Some(ref s) = sum {
@@ -1153,7 +1155,6 @@ impl Database {
                         map_full_err = Some(err);
                     }
                     CoalescedCommitAction::Fail(err) => {
-                        solo_indices.extend(deferred_solo);
                         for (idx, aerr) in attempt_errors {
                             final_outcomes[idx] = Some(Err(aerr));
                         }
@@ -1167,28 +1168,19 @@ impl Database {
                 drop(ctx);
             }
 
-            let mf_err = map_full_err.expect("only MapFull reaches retry path");
+            let _mf_err = map_full_err.expect("only MapFull reaches retry path");
             let target = map_size_before.saturating_mul(2);
-            if let Err(grow_err) = eng.gate().grow_map(Some(target)) {
-                let gerr: ElmdbError = grow_err.into();
-                for &idx in &active_indices {
-                    if final_outcomes[idx].is_none() {
-                        final_outcomes[idx] = Some(Err(ElmdbError::new(gerr.code, gerr.message.clone())));
-                    }
-                }
+            if eng.gate().grow_map(Some(target)).is_err() {
                 break;
             }
             op.record_growth();
-            if attempt == 8 {
-                for &idx in &active_indices {
-                    if final_outcomes[idx].is_none() {
-                        final_outcomes[idx] = Some(Err(ElmdbError::new(mf_err.code, mf_err.message.clone())));
-                    }
-                }
-                break;
-            }
             active_indices.retain(|&idx| final_outcomes[idx].is_none());
         }
+
+        // Any batch still unresolved in `active_indices` (after exhausting coalesced `MapFull`
+        // retries or a `grow_map` failure) falls back to solo execution so innocent siblings
+        // commit or receive their real per-batch error while only an oversized batch returns `STORAGE_FULL`.
+        solo_indices.append(&mut active_indices);
 
         // Execute every potentially-hook-matching batch solo with `catch_unwind` isolation so a
         // panicking Rust `beforeCommit` hook ONLY fails its own caller and never aborts siblings.
@@ -2555,6 +2547,13 @@ enum CoalescedCommitAction<T> {
     Fail(ElmdbError),
 }
 
+fn move_deferred_to_solo(active: &mut Vec<usize>, solo: &mut Vec<usize>, deferred: Vec<usize>) {
+    for idx in deferred {
+        active.retain(|&a| a != idx);
+        solo.push(idx);
+    }
+}
+
 fn classify_coalesced_commit_result<T>(res: Result<T>) -> CoalescedCommitAction<T> {
     match res {
         Ok(v) => CoalescedCommitAction::Committed(v),
@@ -3425,6 +3424,40 @@ mod tests {
         assert!(db.stats().unwrap().map_size_bytes > initial_map, "map must grow during coalesced strict batch");
         assert!(db.get_row("b0").unwrap().is_some());
         assert!(db.get_row("b1").unwrap().is_some());
+
+        // Verify `move_deferred_to_solo` removes deferred indices from `active` and appends to `solo`.
+        let mut active = vec![0, 1, 2];
+        let mut solo = vec![9];
+        move_deferred_to_solo(&mut active, &mut solo, vec![1]);
+        assert_eq!(active, vec![0, 2]);
+        assert_eq!(solo, vec![9, 1]);
+
+        // Verify an invalid duplicate sibling coalesced alongside a valid batch and a MapFull-triggering
+        // batch preserves its exact non-MapFull error while valid siblings auto-grow and commit.
+        let dup_b = vec![WireOp::Create {
+            type_name: "Bulk".into(),
+            external_id: Some("b0".into()),
+            fields: vec![("payload".into(), CanonicalValue::String("dup".into()))],
+        }];
+        let small_ok = vec![WireOp::Create {
+            type_name: "Bulk".into(),
+            external_id: Some("b_small".into()),
+            fields: vec![("payload".into(), CanonicalValue::String("ok".into()))],
+        }];
+        let big_grow = vec![WireOp::Create {
+            type_name: "Bulk".into(),
+            external_id: Some("b_big".into()),
+            fields: vec![("payload".into(), CanonicalValue::String(make_incompressible(0x5555_6666, 900 * 1024)))],
+        }];
+        let mix = {
+            let eng = db.enter_op().unwrap();
+            let op = crate::diagnostics::Op::write(eng.gate().mode());
+            db.execute_coalesced_strict_batches(&eng, vec![dup_b, small_ok, big_grow], &op)
+        };
+        assert_eq!(mix.len(), 3);
+        assert_eq!(mix[0].as_ref().unwrap_err().code, ErrorCode::EntityAlreadyExists);
+        assert!(mix[1].is_ok(), "innocent small sibling must succeed: {:?}", mix[1]);
+        assert!(mix[2].is_ok(), "large sibling must auto-grow and succeed: {:?}", mix[2]);
         db.close().unwrap();
     }
 

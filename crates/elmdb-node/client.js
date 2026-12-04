@@ -98,16 +98,32 @@ class BatchSlot {
 
 const MAX_WIRE_ARRAY_LEN = 1_000_000;
 const ARRAY_BUFFER_BYTE_LENGTH = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')?.get;
+const SHARED_ARRAY_BUFFER_BYTE_LENGTH =
+  typeof SharedArrayBuffer === 'function'
+    ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')?.get
+    : undefined;
 
 /** @param {unknown} v */
 function isRealArrayBuffer(v) {
-  if (!ARRAY_BUFFER_BYTE_LENGTH) return v instanceof ArrayBuffer;
-  try {
-    ARRAY_BUFFER_BYTE_LENGTH.call(v);
+  if (ARRAY_BUFFER_BYTE_LENGTH) {
+    try {
+      ARRAY_BUFFER_BYTE_LENGTH.call(v);
+      return true;
+    } catch {
+      // Not an ArrayBuffer instance.
+    }
+  } else if (v instanceof ArrayBuffer) {
     return true;
-  } catch {
-    return false;
   }
+  if (SHARED_ARRAY_BUFFER_BYTE_LENGTH) {
+    try {
+      SHARED_ARRAY_BUFFER_BYTE_LENGTH.call(v);
+      return true;
+    } catch {
+      // Not a SharedArrayBuffer instance.
+    }
+  }
+  return false;
 }
 
 /** @param {unknown} v */

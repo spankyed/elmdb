@@ -239,7 +239,7 @@ fn close_panic_wakes_concurrent_waiter_with_error() {
         let c1 = {
             let lifecycle = Arc::clone(&lifecycle);
             thread::spawn(move || {
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let res = elmdb_storage::locks::model::catch_expected_panic("simulated close sync panic", || {
                     lifecycle.close(
                         None,
                         true,
@@ -250,7 +250,7 @@ fn close_panic_wakes_concurrent_waiter_with_error() {
                             panic!("simulated close sync panic");
                         },
                     )
-                }));
+                });
                 match res {
                     Err(_) => {} // c1 won and panicked; MarkCloseDone must have woken c2
                     Ok(Err(err)) => assert_eq!(err.code, ErrorCode::DurabilityFailed),
@@ -262,7 +262,7 @@ fn close_panic_wakes_concurrent_waiter_with_error() {
         let c2 = {
             let lifecycle = Arc::clone(&lifecycle);
             thread::spawn(move || {
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let res = elmdb_storage::locks::model::catch_expected_panic("simulated close sync panic", || {
                     lifecycle.close(
                         None,
                         true,
@@ -273,7 +273,7 @@ fn close_panic_wakes_concurrent_waiter_with_error() {
                             panic!("simulated close sync panic");
                         },
                     )
-                }));
+                });
                 match res {
                     Err(_) => {} // c2 won and panicked; MarkCloseDone must have woken c1
                     Ok(Err(err)) => assert_eq!(err.code, ErrorCode::DurabilityFailed),
@@ -334,5 +334,43 @@ fn two_concurrent_ops_drain_completely_before_close() {
         op2.join().unwrap();
         closer.join().unwrap();
         assert!(closed_ok.load(Ordering::SeqCst));
+    });
+}
+
+#[test]
+fn close_skip_drain_flushes_only_writable_exit() {
+    explore(|| {
+        for (propagate_sync_err, read_only, expect_called) in
+            [(false, false, true), (true, false, false), (false, true, false)]
+        {
+            let lc = Arc::new(DbLifecycle::new(TrackedHandle::new()));
+            let _active = lc.enter_op().expect("enter_op");
+            let called = Arc::new(AtomicBool::new(false));
+            let closer = {
+                let lc = Arc::clone(&lc);
+                let called = Arc::clone(&called);
+                thread::spawn(move || {
+                    let _ = lc.close(
+                        Some(Duration::ZERO),
+                        propagate_sync_err,
+                        read_only,
+                        true,
+                        || {},
+                        move |_| {
+                            called.store(true, Ordering::SeqCst);
+                            Ok(())
+                        },
+                    );
+                })
+            };
+            // Exercise concurrent scheduling against the closing thread.
+            let _ = lc.enter_op();
+            closer.join().unwrap();
+            assert_eq!(
+                called.load(Ordering::SeqCst),
+                expect_called,
+                "skip_drain=true, propagate_sync_err={propagate_sync_err}, read_only={read_only}"
+            );
+        }
     });
 }
