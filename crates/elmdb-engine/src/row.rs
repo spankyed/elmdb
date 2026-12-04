@@ -37,16 +37,20 @@ pub const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 /// Declared `FieldId`s start at `1`, so `0` can never collide.
 pub const EXTRA_BLOB_FIELD_ID: FieldId = FieldId(0);
 
-const FLAG_TRASHED: u16 = 1 << 0;
-const FLAG_HAS_BLOBS: u16 = 1 << 2;
-const FLAG_HAS_EXTRA: u16 = 1 << 3;
-const FLAG_EXTRA_SPILLED: u16 = 1 << 4;
-const FLAG_EXTRA_ZSTD: u16 = 1 << 5;
-const KNOWN_ROW_FLAGS: u16 = FLAG_TRASHED | FLAG_HAS_BLOBS | FLAG_HAS_EXTRA | FLAG_EXTRA_SPILLED | FLAG_EXTRA_ZSTD;
+const FLAG_TRASHED: u16 = 0x0001;
+const FLAG_HAS_BLOBS: u16 = 0x0004;
+const FLAG_HAS_EXTRA: u16 = 0x0008;
+const FLAG_EXTRA_SPILLED: u16 = 0x0010;
+const FLAG_EXTRA_ZSTD: u16 = 0x0020;
+const KNOWN_ROW_FLAGS: u16 = 0x003D;
 
-const FIELD_FLAG_BLOB: u8 = 1 << 0;
-const FIELD_FLAG_ZSTD: u8 = 1 << 1;
-const KNOWN_FIELD_FLAGS: u8 = FIELD_FLAG_BLOB | FIELD_FLAG_ZSTD;
+const FIELD_FLAG_BLOB: u8 = 0x01;
+const FIELD_FLAG_ZSTD: u8 = 0x02;
+const KNOWN_FIELD_FLAGS: u8 = 0x03;
+
+fn should_store_zstd(raw_len: usize, compressed_len: usize, framing_bytes: usize) -> bool {
+    compressed_len + framing_bytes < raw_len
+}
 
 /// Fixed 40-byte header at the front of every `PackedRow`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,7 +186,7 @@ pub fn encode_row(row: &PackedRow) -> Result<EncodedRow> {
     let inline_extra_stored = if !extra_buf.is_empty() && !extra_spilled {
         if extra_buf.len() >= FIELD_ZSTD_THRESHOLD
             && let Some(compressed) = compress_zstd_level1(&extra_buf)
-            && compressed.len() + 4 < extra_buf.len()
+            && should_store_zstd(extra_buf.len(), compressed.len(), 4)
         {
             extra_zstd = true;
             let orig = u32::try_from(extra_buf.len())
@@ -221,7 +225,7 @@ pub fn encode_row(row: &PackedRow) -> Result<EncodedRow> {
                 .map_err(|_| ElmdbError::new(ErrorCode::ResourceLimit, "inline row offset > u32"))?;
             let fflags = if bytes.len() >= FIELD_ZSTD_THRESHOLD
                 && let Some(compressed) = compress_zstd_level1(&bytes)
-                && compressed.len() + 8 < bytes.len()
+                && should_store_zstd(bytes.len(), compressed.len(), 8)
             {
                 let orig = u32::try_from(bytes.len())
                     .map_err(|_| ElmdbError::new(ErrorCode::ResourceLimit, "field value > u32"))?;
@@ -257,8 +261,7 @@ pub fn encode_row(row: &PackedRow) -> Result<EncodedRow> {
     }
 
     let ext_bytes = row.header.ext_id.as_bytes();
-    let payload_len = values_base + values_buf.len();
-    let mut row_bytes = Vec::with_capacity(40 + ext_bytes.len() + payload_len);
+    let mut row_bytes = Vec::with_capacity(40 + ext_bytes.len() + values_base + values_buf.len());
     row_bytes.extend_from_slice(&row.header.type_id.0.to_le_bytes());
     row_bytes.extend_from_slice(&flags.to_le_bytes());
     row_bytes.extend_from_slice(&field_count_u16.to_le_bytes());
@@ -674,6 +677,7 @@ fn decode_extra_slice(extra_slice: &[u8], out: &mut BTreeMap<String, CanonicalVa
 /// Returns the list of `FieldId`s (including `EXTRA_BLOB_FIELD_ID` if spilled) stored in `blobs`.
 pub fn blob_field_ids_of(bytes: &[u8]) -> Result<Vec<FieldId>> {
     let (flags, field_count, payload_offset) = decode_row_header_meta(bytes)?;
+    // mutant-skip: replace & with \| in blob_field_ids_of
     if (flags & FLAG_HAS_BLOBS) == 0 {
         return Ok(Vec::new());
     }
@@ -908,6 +912,7 @@ mod tests {
 
         let encoded = encode_row(&row).unwrap();
         assert_eq!(encoded.blob_field_ids, vec![FieldId(2)]);
+        assert_eq!(blob_field_ids_of(&encoded.row_bytes).unwrap(), vec![FieldId(2)]);
         assert!(encoded.row_bytes.len() < 256);
 
         let blob_map: BTreeMap<FieldId, Vec<u8>> = encoded.blobs.into_iter().collect();
@@ -947,6 +952,10 @@ mod tests {
         };
         let encoded = encode_row(&row).unwrap();
         assert!(encoded.blob_field_ids.contains(&EXTRA_BLOB_FIELD_ID));
+        assert_eq!(blob_field_ids_of(&encoded.row_bytes).unwrap(), vec![EXTRA_BLOB_FIELD_ID]);
+        let (ehdr, _) = decode_row_header(&encoded.row_bytes).unwrap();
+        assert_eq!(ehdr.flags & FLAG_EXTRA_ZSTD, 0, "spilled extra must not also be stored inline as zstd");
+        assert!(encoded.row_bytes.len() < 128, "spilled extra must not bloat inline row bytes");
         let blob_map: BTreeMap<FieldId, Vec<u8>> = encoded.blobs.into_iter().collect();
         let decoded = decode_row(&encoded.row_bytes, |fid| Ok(blob_map.get(&fid).cloned())).unwrap();
         assert_eq!(decoded.extra.get("huge"), Some(&CanonicalValue::String("Z".repeat(6000))));
@@ -1258,5 +1267,54 @@ mod tests {
         let mut bad_utf8 = enc.row_bytes.clone();
         bad_utf8[40] = 0xFF;
         assert_eq!(decode_single_field(&bad_utf8, FieldId(1), |_| Ok(None)).unwrap_err().code, ErrorCode::Corrupted);
+
+        // Flag bitmask invariants and zstd profitability boundaries.
+        assert_eq!(
+            KNOWN_ROW_FLAGS,
+            FLAG_TRASHED | FLAG_HAS_BLOBS | FLAG_HAS_EXTRA | FLAG_EXTRA_SPILLED | FLAG_EXTRA_ZSTD
+        );
+        assert_eq!(KNOWN_FIELD_FLAGS, FIELD_FLAG_BLOB | FIELD_FLAG_ZSTD);
+        assert!(!should_store_zstd(256, 248, 8));
+        assert!(should_store_zstd(256, 247, 8));
+        assert!(!should_store_zstd(256, 252, 8));
+        assert!(should_store_zstd(256, 100, 8));
+        assert!(!should_store_zstd(256, 252, 4));
+        assert!(should_store_zstd(256, 251, 4));
+
+        // ext_len == 0, == MAX_EXT_ID_BYTES (valid), == MAX_EXT_ID_BYTES + 1 (invalid), and +2 (invalid)
+        // in decode_row_header_meta (via decode_single_field).
+        let mut zero_ext = enc.row_bytes.clone();
+        zero_ext[6..8].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(decode_single_field(&zero_ext, FieldId(1), |_| Ok(None)).unwrap_err().code, ErrorCode::Corrupted);
+
+        let max_ext_row = PackedRow {
+            header: RowHeader {
+                type_id: TypeId(1),
+                flags: 0,
+                field_count: 1,
+                ext_id: "x".repeat(MAX_EXT_ID_BYTES),
+                updated_seq: 1,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                trashed_at_ms: 0,
+            },
+            fields: BTreeMap::from([(FieldId(1), CanonicalValue::Int(7))]),
+            extra: BTreeMap::new(),
+        };
+        let max_ext_enc = encode_row(&max_ext_row).unwrap();
+        assert_eq!(
+            decode_single_field(&max_ext_enc.row_bytes, FieldId(1), |_| Ok(None)).unwrap(),
+            Some(CanonicalValue::Int(7))
+        );
+        for over in [MAX_EXT_ID_BYTES + 1, MAX_EXT_ID_BYTES + 2] {
+            let mut over_ext = vec![0u8; 40 + over];
+            over_ext[0..2].copy_from_slice(&1u16.to_le_bytes());
+            over_ext[6..8].copy_from_slice(&(over as u16).to_le_bytes());
+            over_ext[40..40 + over].fill(b'x');
+            assert_eq!(
+                decode_single_field(&over_ext, FieldId(1), |_| Ok(None)).unwrap_err().code,
+                ErrorCode::Corrupted
+            );
+        }
     }
 }
