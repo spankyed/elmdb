@@ -4159,9 +4159,8 @@ pub fn read_packed_row_projected<R: KvRead, P: Fn(FieldId) -> bool>(
     Ok(Some(packed))
 }
 
-fn visit_adj_raw<R: KvRead, F>(
-    txn: &R,
-    dbs: &SystemDbs,
+fn visit_adj_raw_with_cursor<'a, C: KvCursor<'a>, F>(
+    cur: &mut C,
     tag: u8,
     node: EntityKey,
     kinds: &[RelKindId],
@@ -4170,7 +4169,6 @@ fn visit_adj_raw<R: KvRead, F>(
 where
     F: FnMut(EntityKey, f64, RelKindId) -> Result<()>,
 {
-    let mut cur = txn.cursor(dbs.adj)?;
     if kinds.is_empty() {
         let mut prefix = [0u8; 9];
         prefix[0] = tag;
@@ -4216,6 +4214,32 @@ where
     Ok(())
 }
 
+/// Visits outgoing edges `(target_entity, weight, kind)` from `src` using a caller-owned cursor on `dbs.adj`.
+pub fn visit_adj_out_with_cursor<'a, C: KvCursor<'a>, F>(
+    cur: &mut C,
+    src: EntityKey,
+    kinds: &[RelKindId],
+    f: F,
+) -> Result<()>
+where
+    F: FnMut(EntityKey, f64, RelKindId) -> Result<()>,
+{
+    visit_adj_raw_with_cursor(cur, TAG_ADJ_OUT, src, kinds, f)
+}
+
+/// Visits incoming edges `(source_entity, weight, kind)` into `dst` using a caller-owned cursor on `dbs.adj`.
+pub fn visit_adj_in_with_cursor<'a, C: KvCursor<'a>, F>(
+    cur: &mut C,
+    dst: EntityKey,
+    kinds: &[RelKindId],
+    f: F,
+) -> Result<()>
+where
+    F: FnMut(EntityKey, f64, RelKindId) -> Result<()>,
+{
+    visit_adj_raw_with_cursor(cur, TAG_ADJ_IN, dst, kinds, f)
+}
+
 /// Visits outgoing edges `(target_entity, weight, kind)` from `src` filtered to `kinds` (empty = all kinds)
 /// directly from `adj_out` values with zero `relations` lookups and zero allocations.
 pub fn visit_adj_out_raw<R: KvRead, F>(
@@ -4228,7 +4252,8 @@ pub fn visit_adj_out_raw<R: KvRead, F>(
 where
     F: FnMut(EntityKey, f64, RelKindId) -> Result<()>,
 {
-    visit_adj_raw(txn, dbs, TAG_ADJ_OUT, src, kinds, f)
+    let mut cur = txn.cursor(dbs.adj)?;
+    visit_adj_out_with_cursor(&mut cur, src, kinds, f)
 }
 
 /// Visits incoming edges `(source_entity, weight, kind)` into `dst` filtered to `kinds` (empty = all kinds)
@@ -4237,7 +4262,8 @@ pub fn visit_adj_in_raw<R: KvRead, F>(txn: &R, dbs: &SystemDbs, dst: EntityKey, 
 where
     F: FnMut(EntityKey, f64, RelKindId) -> Result<()>,
 {
-    visit_adj_raw(txn, dbs, TAG_ADJ_IN, dst, kinds, f)
+    let mut cur = txn.cursor(dbs.adj)?;
+    visit_adj_in_with_cursor(&mut cur, dst, kinds, f)
 }
 
 /// Scans outgoing edges `(target_entity, weight, kind)` from `src` filtered to `kinds` (empty = all kinds)

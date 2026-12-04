@@ -11,10 +11,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrd};
 
 use elmdb_engine::{
-    EntityKey, RelKindId, SystemDbs, TypeId, row::decode_row_header, scan_adj_out_raw, visit_adj_in_raw,
-    visit_adj_out_raw,
+    EntityKey, RelKindId, SystemDbs, TypeId, row::decode_row_header, scan_adj_out_raw, visit_adj_in_with_cursor,
+    visit_adj_out_with_cursor,
 };
-use elmdb_storage::{KvRead, LockScopeId, MetaLock};
+use elmdb_storage::{KvCursor, KvRead, LockScopeId, MetaLock};
 use elmdb_wire::{ElmdbError, ErrorCode, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -44,38 +44,92 @@ const EXACT_SCALE_UP: f64 = f64::from_bits(0x5ff0_0000_0000_0000);
 /// strictly `256x` larger than `f64::MIN_POSITIVE = 2^-1022`).
 const EXACT_LOW_GUARD: f64 = f64::from_bits(0x1c30_0000_0000_0000);
 
+#[derive(Debug, Clone)]
+enum ShewchukParts {
+    Inline { buf: [f64; 2], len: u8 },
+    Heap(Vec<f64>),
+}
+
+impl Default for ShewchukParts {
+    fn default() -> Self {
+        Self::Inline { buf: [0.0; 2], len: 0 }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 struct ShewchukBand {
-    parts: Vec<f64>,
+    parts: ShewchukParts,
 }
 
 impl ShewchukBand {
+    #[inline]
+    fn as_slice(&self) -> &[f64] {
+        match &self.parts {
+            ShewchukParts::Inline { buf, len } => &buf[..usize::from(*len)],
+            ShewchukParts::Heap(v) => v.as_slice(),
+        }
+    }
+
     fn add(&mut self, mut x: f64) {
         if x == 0.0 {
             return;
         }
-        let mut write = 0usize;
-        for read in 0..self.parts.len() {
-            let mut y = self.parts[read];
-            if x.abs() < y.abs() {
-                std::mem::swap(&mut x, &mut y);
+        match &mut self.parts {
+            ShewchukParts::Inline { buf, len } => {
+                let n = usize::from(*len);
+                let mut write = 0usize;
+                for read in 0..n {
+                    let mut y = buf[read];
+                    if x.abs() < y.abs() {
+                        std::mem::swap(&mut x, &mut y);
+                    }
+                    let sum = x + y;
+                    let lost = y - (sum - x);
+                    if lost != 0.0 {
+                        buf[write] = lost;
+                        write += 1;
+                    }
+                    x = sum;
+                }
+                if x != 0.0 {
+                    if write < 2 {
+                        buf[write] = x;
+                        *len = (write + 1) as u8;
+                    } else {
+                        let mut v = Vec::with_capacity(4);
+                        v.extend_from_slice(&buf[..2]);
+                        v.push(x);
+                        self.parts = ShewchukParts::Heap(v);
+                    }
+                } else {
+                    *len = write as u8;
+                }
             }
-            let sum = x + y;
-            let lost = y - (sum - x);
-            if lost != 0.0 {
-                self.parts[write] = lost;
-                write += 1;
+            ShewchukParts::Heap(v) => {
+                let mut write = 0usize;
+                for read in 0..v.len() {
+                    let mut y = v[read];
+                    if x.abs() < y.abs() {
+                        std::mem::swap(&mut x, &mut y);
+                    }
+                    let sum = x + y;
+                    let lost = y - (sum - x);
+                    if lost != 0.0 {
+                        v[write] = lost;
+                        write += 1;
+                    }
+                    x = sum;
+                }
+                v.truncate(write);
+                if x != 0.0 {
+                    v.push(x);
+                }
             }
-            x = sum;
-        }
-        self.parts.truncate(write);
-        if x != 0.0 {
-            self.parts.push(x);
         }
     }
 
     fn total(&self) -> f64 {
-        let mut parts = self.parts.iter().rev();
+        let mut parts = self.as_slice().iter().rev();
         let mut total = parts.next().copied().unwrap_or(0.0);
         let mut lost = 0.0;
         for &part in parts.by_ref() {
@@ -164,12 +218,12 @@ impl ExactSum {
     }
 
     fn try_total_raw(&self) -> f64 {
-        if self.high.parts.is_empty() {
+        if self.high.as_slice().is_empty() {
             return self.low.total();
         }
         let mut combined = self.high.clone();
         let mut tiny = ShewchukBand::default();
-        for &p in &self.low.parts {
+        for &p in self.low.as_slice() {
             if (p * EXACT_LOW_GUARD).is_normal() {
                 combined.add(p * EXACT_SCALE_DOWN);
             } else {
@@ -180,8 +234,8 @@ impl ExactSum {
         if mid == 0.0 {
             return tiny.total();
         }
-        if combined.parts.iter().all(|&p| (p * EXACT_SCALE_UP).is_finite()) {
-            for &p in &combined.parts {
+        if combined.as_slice().iter().all(|&p| (p * EXACT_SCALE_UP).is_finite()) {
+            for &p in combined.as_slice() {
                 tiny.add(p * EXACT_SCALE_UP);
             }
             return tiny.total();
@@ -985,9 +1039,10 @@ fn is_entity_live_cached<R: KvRead>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fill_neighbors_set_tracked<R: KvRead>(
+fn fill_neighbors_set_tracked<'a, R: KvRead, C: KvCursor<'a>>(
     txn: &R,
     dbs: &SystemDbs,
+    adj_cur: &mut C,
     node: EntityKey,
     rel_kinds: &[RelKindId],
     dir: EdgeDir,
@@ -1001,7 +1056,7 @@ fn fill_neighbors_set_tracked<R: KvRead>(
     on_adj_read(node, dir);
     out.clear();
     if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
-        visit_adj_out_raw(txn, dbs, node, rel_kinds, |dst, _, _| {
+        visit_adj_out_with_cursor(adj_cur, node, rel_kinds, |dst, _, _| {
             if is_entity_live_cached(txn, dbs, dst, opts.include_trashed, live_cache, on_entity_read)? {
                 out.insert(dst);
             }
@@ -1009,7 +1064,7 @@ fn fill_neighbors_set_tracked<R: KvRead>(
         })?;
     }
     if matches!(dir, EdgeDir::In | EdgeDir::Both) {
-        visit_adj_in_raw(txn, dbs, node, rel_kinds, |src, _, _| {
+        visit_adj_in_with_cursor(adj_cur, node, rel_kinds, |src, _, _| {
             if is_entity_live_cached(txn, dbs, src, opts.include_trashed, live_cache, on_entity_read)? {
                 out.insert(src);
             }
@@ -1063,10 +1118,12 @@ pub fn jaccard_similar_tracked<R: KvRead>(
     if !is_entity_live_cached(txn, dbs, seed, opts.include_trashed, &mut live_cache, on_entity_read)? {
         return Ok(Vec::new());
     }
+    let mut adj_cur = txn.cursor(dbs.adj)?;
     let mut seed_nbrs = FxHashSet::default();
     fill_neighbors_set_tracked(
         txn,
         dbs,
+        &mut adj_cur,
         seed,
         rel_kinds,
         dir,
@@ -1094,6 +1151,7 @@ pub fn jaccard_similar_tracked<R: KvRead>(
         fill_neighbors_set_tracked(
             txn,
             dbs,
+            &mut adj_cur,
             mid,
             rel_kinds,
             rev_dir,
@@ -1126,6 +1184,7 @@ pub fn jaccard_similar_tracked<R: KvRead>(
         fill_neighbors_set_tracked(
             txn,
             dbs,
+            &mut adj_cur,
             other,
             rel_kinds,
             dir,
@@ -1190,10 +1249,12 @@ pub fn adamic_adar_similar_tracked<R: KvRead>(
     if !is_entity_live_cached(txn, dbs, seed, opts.include_trashed, &mut live_cache, on_entity_read)? {
         return Ok(Vec::new());
     }
+    let mut adj_cur = txn.cursor(dbs.adj)?;
     let mut scratch_nbrs = FxHashSet::default();
     fill_neighbors_set_tracked(
         txn,
         dbs,
+        &mut adj_cur,
         seed,
         rel_kinds,
         dir,
@@ -1223,6 +1284,7 @@ pub fn adamic_adar_similar_tracked<R: KvRead>(
         fill_neighbors_set_tracked(
             txn,
             dbs,
+            &mut adj_cur,
             mid,
             rel_kinds,
             rev_dir,
@@ -1455,32 +1517,56 @@ mod phase2_graph_tests {
 
     #[test]
     fn shewchuk_band_in_place_add_is_exact_and_reuses_capacity() {
-        // Multi-scale cancellation: 1e16 + 1.0 + 1e-16 - 1e16 - 1.0 == 1e-16 exactly!
+        // Inline fast path stays stack-allocated for 1-2 non-overlapping parts (and cancels cleanly).
+        let tiny = 0.5_f64.powi(60);
+        let mut small = ShewchukBand::default();
+        small.add(1.0);
+        small.add(tiny);
+        assert!(matches!(small.parts, ShewchukParts::Inline { len: 2, .. }));
+        small.add(-1.0);
+        assert_eq!(small.total(), tiny);
+        assert!(matches!(small.parts, ShewchukParts::Inline { len: 1, .. }));
+        small.add(-tiny);
+        assert_eq!(small.total(), 0.0);
+        assert!(matches!(small.parts, ShewchukParts::Inline { len: 0, .. }));
+
+        // Spill to heap on 3rd non-overlapping scale and exact multi-scale cancellation:
+        // 1e16 + 1.0 + 1e-16 + 2.5e-16 - 1e16 - 1.0 + 1e-16 == 4.5e-16 exactly!
         let mut band = ShewchukBand::default();
         let terms = [1e16, 1.0, 1e-16, 2.5e-16, -1e16, -1.0, 0.0, 1e-16];
         for &t in &terms {
             band.add(t);
         }
+        assert!(matches!(band.parts, ShewchukParts::Heap(_)));
         assert_eq!(band.total(), 4.5e-16);
 
-        // Order independence across alternating signs and many repeated small terms without reallocating
-        // once capacity reaches steady state.
+        // Order independence across 64 real Adamic-Adar terms (stays inline with zero heap allocs
+        // for the first pass, and once spilled to Heap reuses its buffer without reallocating).
         let mut a = ExactSum::default();
         let mut b = ExactSum::default();
         let seq: Vec<f64> = (1..=64).map(|i| 1.0 / libm::log((i + 1) as f64)).collect();
         for &v in &seq {
             assert!(a.add(v));
         }
-        let ptr_after_warmup = a.low.parts.as_ptr();
-        let cap_after_warmup = a.low.parts.capacity();
+        assert!(matches!(a.low.parts, ShewchukParts::Inline { .. }));
         for &v in &seq {
             assert!(a.add(v));
         }
-        assert_eq!(a.low.parts.capacity(), cap_after_warmup);
-        assert_eq!(a.low.parts.as_ptr(), ptr_after_warmup);
         for &v in seq.iter().rev().chain(seq.iter().rev()) {
             assert!(b.add(v));
         }
         assert_eq!(a.try_total().map(f64::to_bits), b.try_total().map(f64::to_bits));
+
+        let ptr_before = match &band.parts {
+            ShewchukParts::Heap(v) => v.as_ptr(),
+            ShewchukParts::Inline { .. } => panic!("expected heap band"),
+        };
+        band.add(1.0);
+        band.add(-1.0);
+        let ptr_after = match &band.parts {
+            ShewchukParts::Heap(v) => v.as_ptr(),
+            ShewchukParts::Inline { .. } => panic!("expected heap band"),
+        };
+        assert_eq!(ptr_before, ptr_after, "heap ShewchukBand must update in-place without reallocating");
     }
 }
