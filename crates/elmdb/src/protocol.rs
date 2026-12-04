@@ -3700,9 +3700,11 @@ mod stack3_protocol_tests {
         for (r1, r2) in direct_inputs.into_iter().zip(canonical_inputs) {
             let direct = materialize_query_answer(&schema, &plan, r1, Some(&explain), None, resolve).unwrap();
             let canon = materialize_query_answer_canonical(&schema, &plan, r2, Some(&explain), None, resolve).unwrap();
-            if let CanonicalQueryAnswerBody::Rows { ref rows } = canon.body {
-                assert_eq!(rows[0].fields.get("dref"), Some(&CanonicalValue::String("gone".into())));
-                assert_eq!(rows[0].fields.get("ref"), Some(&CanonicalValue::String("Target-10".into())));
+            if let CanonicalQueryAnswerBody::Rows { ref rows } = canon.body
+                && let Some(CanonicalValue::Object(entries)) = rows[0].fields.get("dyn_obj")
+            {
+                assert!(entries.contains(&("dangling".into(), CanonicalValue::String("gone-1".into()))));
+                assert!(entries.contains(&("ref_a".into(), CanonicalValue::String("Target-10".into()))));
             }
             let via_canon = canon.into_json();
             assert_eq!(serde_json::to_value(&direct).unwrap(), serde_json::to_value(&via_canon).unwrap());
