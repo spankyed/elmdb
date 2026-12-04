@@ -1314,6 +1314,7 @@ pub struct ValueIndexChunkCursor {
     start_inc: Vec<u8>,
     end_exc: Vec<u8>,
     reverse: bool,
+    keyset_skip: Option<(Vec<u8>, EntityKey)>,
     started: bool,
     done: bool,
     cur_main_key: Vec<u8>,
@@ -1330,8 +1331,38 @@ impl ValueIndexChunkCursor {
             start_inc,
             end_exc,
             reverse,
+            keyset_skip: None,
             started: false,
             done,
+            cur_main_key: Vec::new(),
+            in_bucketed: false,
+            last_bucket: None,
+            buf: Vec::new(),
+            buf_pos: 0,
+        }
+    }
+
+    /// Creates a cursor over the full `TAG_MAIN` partition strictly after `(enc_val, after_key)`
+    /// in ascending (`reverse = false`) or descending (`reverse = true`) order.
+    pub fn new_after_value(enc_val: &[u8], after_key: EntityKey, reverse: bool) -> Self {
+        let mut cursor_main_key = Vec::with_capacity(1 + enc_val.len());
+        cursor_main_key.push(TAG_MAIN);
+        cursor_main_key.extend_from_slice(enc_val);
+        let (start_inc, end_exc) = if !reverse {
+            (cursor_main_key.clone(), vec![TAG_MAIN + 1])
+        } else {
+            let mut end = Vec::with_capacity(cursor_main_key.len() + 1);
+            end.extend_from_slice(&cursor_main_key);
+            end.push(0x00);
+            (vec![TAG_MAIN], end)
+        };
+        Self {
+            start_inc,
+            end_exc,
+            reverse,
+            keyset_skip: Some((cursor_main_key, after_key)),
+            started: false,
+            done: false,
             cur_main_key: Vec::new(),
             in_bucketed: false,
             last_bucket: None,
@@ -1430,58 +1461,98 @@ impl ValueIndexChunkCursor {
         prefix.extend_from_slice(payload);
         let expected_len = prefix.len() + 8;
 
-        let mut cur = txn.cursor(db)?;
-        let step = if !self.reverse {
-            match self.last_bucket {
-                None => cur.seek_ge(&prefix)?,
-                Some(lb) => {
-                    let Some(next_b) = lb.checked_add(1) else {
-                        return Ok(false);
-                    };
-                    cur.seek_ge(&bucket_key(payload, next_b))?
-                }
-            }
+        let active_skip = if self.last_bucket.is_none()
+            && let Some((ref mk, after_ek)) = self.keyset_skip
+            && mk.as_slice() == self.cur_main_key.as_slice()
+        {
+            Some(after_ek)
         } else {
-            match self.last_bucket {
-                None => match next_prefix(&prefix) {
-                    Some(upper) => match cur.seek_ge(&upper)? {
+            None
+        };
+
+        let mut cur = txn.cursor(db)?;
+        loop {
+            let step = if !self.reverse {
+                match self.last_bucket {
+                    None => match active_skip {
+                        None => cur.seek_ge(&prefix)?,
+                        Some(after_ek) => {
+                            let Some(min_ek) = after_ek.0.checked_add(1) else {
+                                return Ok(false);
+                            };
+                            cur.seek_ge(&bucket_key(payload, min_ek >> 8))?
+                        }
+                    },
+                    Some(lb) => {
+                        let Some(next_b) = lb.checked_add(1) else {
+                            return Ok(false);
+                        };
+                        cur.seek_ge(&bucket_key(payload, next_b))?
+                    }
+                }
+            } else {
+                match self.last_bucket {
+                    None => match active_skip {
+                        None => match next_prefix(&prefix) {
+                            Some(upper) => match cur.seek_ge(&upper)? {
+                                Some(_) => cur.prev()?,
+                                None => cur.last()?,
+                            },
+                            None => cur.last()?,
+                        },
+                        Some(after_ek) => {
+                            let Some(max_ek) = after_ek.0.checked_sub(1) else {
+                                return Ok(false);
+                            };
+                            let seek = bucket_key(payload, max_ek >> 8);
+                            match cur.seek_ge(&seek)? {
+                                Some((k, v)) if k == seek.as_slice() => Some((k, v)),
+                                Some(_) => cur.prev()?,
+                                None => cur.last()?,
+                            }
+                        }
+                    },
+                    Some(lb) => match cur.seek_ge(&bucket_key(payload, lb))? {
                         Some(_) => cur.prev()?,
                         None => cur.last()?,
                     },
-                    None => cur.last()?,
-                },
-                Some(lb) => match cur.seek_ge(&bucket_key(payload, lb))? {
-                    Some(_) => cur.prev()?,
-                    None => cur.last()?,
-                },
-            }
-        };
+                }
+            };
 
-        let Some((k, v)) = step else {
-            return Ok(false);
-        };
-        if k.len() != expected_len || !k.starts_with(&prefix) {
-            return Ok(false);
-        }
-        let bucket = u64::from_be_bytes(k[prefix.len()..expected_len].try_into().expect("8"));
-        let base = bucket << 8;
-        self.buf.clear();
-        self.buf_pos = 0;
-        if !self.reverse {
-            for &off in v {
-                // `base = bucket << 8` has disjoint bits from `off: u8`, so `|` and `^` are identical.
-                // mutant-skip: replace \| with \^ in ValueIndexChunkCursor::refill_next_bucket
-                self.buf.push(EntityKey(base | (off as u64)));
+            let Some((k, v)) = step else {
+                return Ok(false);
+            };
+            if k.len() != expected_len || !k.starts_with(&prefix) {
+                return Ok(false);
             }
-        } else {
-            for &off in v.iter().rev() {
-                // `base = bucket << 8` has disjoint bits from `off: u8`, so `|` and `^` are identical.
-                // mutant-skip: replace \| with \^ in ValueIndexChunkCursor::refill_next_bucket
-                self.buf.push(EntityKey(base | (off as u64)));
+            let bucket = u64::from_be_bytes(k[prefix.len()..expected_len].try_into().expect("8"));
+            let base = bucket << 8;
+            self.buf.clear();
+            self.buf_pos = 0;
+            if !self.reverse {
+                for &off in v {
+                    // `base = bucket << 8` has disjoint bits from `off: u8`, so `|` and `^` are identical.
+                    // mutant-skip: replace \| with \^ in ValueIndexChunkCursor::refill_next_bucket
+                    let ek = EntityKey(base | (off as u64));
+                    if active_skip.is_none_or(|after_ek| ek > after_ek) {
+                        self.buf.push(ek);
+                    }
+                }
+            } else {
+                for &off in v.iter().rev() {
+                    // `base = bucket << 8` has disjoint bits from `off: u8`, so `|` and `^` are identical.
+                    // mutant-skip: replace \| with \^ in ValueIndexChunkCursor::refill_next_bucket
+                    let ek = EntityKey(base | (off as u64));
+                    if active_skip.is_none_or(|after_ek| ek < after_ek) {
+                        self.buf.push(ek);
+                    }
+                }
+            }
+            self.last_bucket = Some(bucket);
+            if !self.buf.is_empty() {
+                return Ok(true);
             }
         }
-        self.last_bucket = Some(bucket);
-        Ok(!self.buf.is_empty())
     }
 
     fn advance_main_key<R: KvRead>(&mut self, txn: &R, db: SubDbHandle) -> Result<bool> {
@@ -1525,7 +1596,19 @@ impl ValueIndexChunkCursor {
                 if self.reverse {
                     ks.reverse();
                 }
+                let skip_pos = if let Some((ref mk, after_ek)) = self.keyset_skip
+                    && mk.as_slice() == self.cur_main_key.as_slice()
+                {
+                    if !self.reverse {
+                        ks.partition_point(|&ek| ek <= after_ek)
+                    } else {
+                        ks.partition_point(|&ek| ek >= after_ek)
+                    }
+                } else {
+                    0
+                };
                 self.buf = ks;
+                self.buf_pos = skip_pos;
                 self.in_bucketed = false;
                 self.last_bucket = None;
             }
@@ -2176,5 +2259,128 @@ mod phase2_unit_tests {
         txn.put(db, &unique_hash_key(&fake_hash, EntityKey(5)), &[]).unwrap();
         store_row(&mut txn, EntityKey(6), &u6);
         insert_row(&mut txn, &dbs, spec, EntityKey(6), Some(&u6)).unwrap();
+    }
+
+    #[test]
+    fn value_index_chunk_cursor_keyset_seek_inline_and_bucketed_asc_desc() {
+        use elmdb_engine::{RowHeader, SystemDbs, TypeId};
+        use elmdb_sim::{SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DbFlags, DurabilityGate, DurabilityMode};
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x45; 16]));
+        let (gate, _) =
+            DurabilityGate::open(store, vfs, PathBuf::from("/sim-val-keyset"), DurabilityMode::Unsafe).unwrap();
+        let mut txn = gate.begin_write().unwrap();
+        let dbs = SystemDbs::open_or_create(&mut txn).unwrap();
+        let db = txn.open_subdb("idx_keyset", DbFlags::DEFAULT).unwrap();
+        let fid = FieldId(1);
+        let spec = ValueIndexSpec { db, index_name: "idx_keyset", fields: &[fid], unique: false };
+
+        let mk_row = |id: &str, v: i64| PackedRow {
+            header: RowHeader {
+                type_id: TypeId(1),
+                flags: 0,
+                field_count: 1,
+                ext_id: id.into(),
+                updated_seq: 1,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                trashed_at_ms: 0,
+            },
+            fields: BTreeMap::from([(fid, CanonicalValue::Int(v))]),
+            extra: BTreeMap::new(),
+        };
+
+        // Value 10: inline duplicates (3 keys: 1, 5, 9).
+        // Value 20: bucketed duplicates spanning bucket 0 (keys 10..60), bucket 2 (keys 520..560)
+        //           with bucket 1 intentionally absent to test gap-bucket reverse seeks!
+        // Value 30: inline duplicates (2 keys: 1000, 1005).
+        let mut expected_asc: Vec<(i64, EntityKey)> = Vec::new();
+        for &ek_u64 in &[1u64, 5, 9] {
+            let ek = EntityKey(ek_u64);
+            let r = mk_row(&format!("a{ek_u64}"), 10);
+            insert_row(&mut txn, &dbs, spec, ek, Some(&r)).unwrap();
+            expected_asc.push((10, ek));
+        }
+        for ek_u64 in (10u64..60).chain(520u64..560) {
+            let ek = EntityKey(ek_u64);
+            let r = mk_row(&format!("b{ek_u64}"), 20);
+            insert_row(&mut txn, &dbs, spec, ek, Some(&r)).unwrap();
+            expected_asc.push((20, ek));
+        }
+        for &ek_u64 in &[1000u64, 1005] {
+            let ek = EntityKey(ek_u64);
+            let r = mk_row(&format!("c{ek_u64}"), 30);
+            insert_row(&mut txn, &dbs, spec, ek, Some(&r)).unwrap();
+            expected_asc.push((30, ek));
+        }
+        txn.commit().unwrap();
+
+        let rtxn = gate.begin_read().unwrap();
+        let drain_after = |val: i64, after_ek: EntityKey, reverse: bool| -> Vec<EntityKey> {
+            let ValueKeyClass::Indexed(enc) = encode_compound_values(&[&CanonicalValue::Int(val)]) else {
+                panic!("expected indexed");
+            };
+            let mut cur = ValueIndexChunkCursor::new_after_value(&enc, after_ek, reverse);
+            let mut out = Vec::new();
+            let mut tmp = Vec::new();
+            while cur.next_keys(&rtxn, db, 17, &mut tmp).unwrap() > 0 {
+                out.extend_from_slice(&tmp);
+                tmp.clear();
+            }
+            out
+        };
+
+        let ref_after = |val: i64, after_ek: EntityKey, reverse: bool| -> Vec<EntityKey> {
+            let mut v = expected_asc.clone();
+            if reverse {
+                v.reverse();
+            }
+            v.into_iter()
+                .filter(|&(x, ek)| if !reverse { (x, ek) > (val, after_ek) } else { (x, ek) < (val, after_ek) })
+                .map(|(_, ek)| ek)
+                .collect()
+        };
+
+        let probes: &[(i64, u64)] = &[
+            (5, 0),         // before all values
+            (10, 0),        // inline exact value, before first key
+            (10, 1),        // inline exact key (first)
+            (10, 5),        // inline exact key (middle)
+            (10, 9),        // inline exact key (last -> advances to next value)
+            (10, 50),       // inline past last key
+            (15, 100),      // nonexistent value between 10 and 20
+            (20, 0),        // bucketed exact value, key 0 (tests checked_sub(1) None in Desc!)
+            (20, 10),       // bucketed first key of bucket 0
+            (20, 35),       // bucketed middle of bucket 0
+            (20, 59),       // bucketed last key of bucket 0 (tests empty-bucket loop in Asc!)
+            (20, 255),      // bucketed offset 255 -> skips directly to bucket 1+
+            (20, 300),      // bucketed gap bucket 1 (nonexistent -> tests k != seek in Desc!)
+            (20, 520),      // bucketed first key of bucket 2 (tests empty-bucket loop in Desc!)
+            (20, 540),      // bucketed middle of bucket 2
+            (20, 559),      // bucketed last key of bucket 2
+            (20, 900),      // bucketed past all buckets (tests seek_ge == None / last in Desc!)
+            (20, u64::MAX), // bucketed u64::MAX (tests checked_add(1) None in Asc!)
+            (30, 1000),     // last value inline exact
+            (30, 1005),     // very last entry
+            (40, 9999),     // past all values
+        ];
+
+        for &(val, ek_u64) in probes {
+            let ek = EntityKey(ek_u64);
+            assert_eq!(
+                drain_after(val, ek, false),
+                ref_after(val, ek, false),
+                "Asc keyset mismatch at ({val}, {ek_u64})"
+            );
+            assert_eq!(
+                drain_after(val, ek, true),
+                ref_after(val, ek, true),
+                "Desc keyset mismatch at ({val}, {ek_u64})"
+            );
+        }
     }
 }

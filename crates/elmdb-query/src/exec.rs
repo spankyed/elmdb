@@ -3926,15 +3926,40 @@ fn eval_order_slice<R: KvRead>(
         return Ok(StreamOp::empty());
     }
 
-    // Fast path #1a: Direct Order/Value index scan on unfiltered single-type live Source with no cursor!
+    // Fast path #0: Direct `TAG_TYPE_LIST` scan for `OrderSpec::EntityKey(Asc)` on single-type Source
+    // (supports both `after: None` and `after: Some(Cursor::EntityKey(ck))` in O(log N + K)!).
     if !ctx.force_unoptimized
-        && after.is_none()
+        && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed }) = input
+        && let OrderSpec::EntityKey(OrderDir::Asc) = order
+    {
+        let after_key = match after {
+            None => None,
+            Some(Cursor::EntityKey(ck)) => Some(*ck),
+            Some(_) => None,
+        };
+        ctx.recorder.record_type_scan(*type_id);
+        ctx.explain.pushed_filters.push("TypeKeyOrder".to_string());
+        let stream = StreamOp::TypeScan {
+            type_id: *type_id,
+            include_trashed: *include_trashed,
+            after: after_key,
+            pending: Vec::new(),
+            pending_pos: 0,
+            done: false,
+        };
+        return Ok(stream.with_limit(limit));
+    }
+
+    // Fast path #1a: Direct Order/Value index scan on unfiltered single-type live Source
+    // (supports `after: None`, plus keyset `Cursor::Field` seeks on single-field Value indexes!).
+    if !ctx.force_unoptimized
         && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = input
         && let OrderSpec::Field { field, dir, locale } = order
     {
         let reverse = *dir == OrderDir::Desc;
         if let Some(loc) = locale {
-            if let Some(idx) = ctx.find_ready_order_index_cached(*type_id, *field, loc)?
+            if after.is_none()
+                && let Some(idx) = ctx.find_ready_order_index_cached(*type_id, *field, loc)?
                 && let Some(db) = ctx.open_index_ro(idx.id)?
             {
                 let cached = ctx.collators.get_or_build(loc)?;
@@ -3966,43 +3991,61 @@ fn eval_order_slice<R: KvRead>(
                 && !value::has_without_keys(ctx.txn, db)?
                 && !value::has_unordered_keys(ctx.txn, db)?
             {
-                if !ctx.recorder.is_noop() && cap <= TOP_K_HEAP_THRESHOLD {
-                    let mut cur = ValueIndexChunkCursor::new(vec![0x01], vec![0x02], reverse);
-                    let mut keys = Vec::with_capacity(cap.min(BATCH_SIZE));
-                    let mut chunk = Vec::with_capacity(BATCH_SIZE);
-                    // mutant-skip: replace < with <= in eval_order_slice
-                    // When `keys.len() == cap`, `want == 0` so `next_keys(..., 0)` immediately returns `0` and breaks.
-                    while keys.len() < cap {
-                        ctx.check_cancel()?;
-                        chunk.clear();
-                        let want = (cap - keys.len()).min(BATCH_SIZE);
-                        let n = cur.next_keys(ctx.txn, db, want, &mut chunk)?;
-                        if n == 0 {
-                            break;
+                match after {
+                    None => {
+                        if !ctx.recorder.is_noop() && cap <= TOP_K_HEAP_THRESHOLD {
+                            let mut cur = ValueIndexChunkCursor::new(vec![0x01], vec![0x02], reverse);
+                            let mut keys = Vec::with_capacity(cap.min(BATCH_SIZE));
+                            let mut chunk = Vec::with_capacity(BATCH_SIZE);
+                            // mutant-skip: replace < with <= in eval_order_slice
+                            // When `keys.len() == cap`, `want == 0` so `next_keys(..., 0)` immediately returns `0` and breaks.
+                            while keys.len() < cap {
+                                ctx.check_cancel()?;
+                                chunk.clear();
+                                let want = (cap - keys.len()).min(BATCH_SIZE);
+                                let n = cur.next_keys(ctx.txn, db, want, &mut chunk)?;
+                                if n == 0 {
+                                    break;
+                                }
+                                ctx.explain.batches_pulled += 1;
+                                keys.extend_from_slice(&chunk);
+                            }
+                            ctx.charge_heap(keys.len().saturating_mul(16))?;
+                            if keys.len() == cap
+                                && let Some(&boundary_key) = keys.last()
+                            {
+                                let boundary_val =
+                                    ctx.read_field(boundary_key, *field)?.flatten().unwrap_or(CanonicalValue::Null);
+                                ctx.recorder.record_topk_watermark(*type_id, *field, *dir, &boundary_val, boundary_key);
+                            } else {
+                                ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
+                            }
+                            return Ok(StreamOp::from_vec(keys.into_iter().map(|k| (k, 0.0)).collect()));
                         }
-                        ctx.explain.batches_pulled += 1;
-                        keys.extend_from_slice(&chunk);
-                    }
-                    ctx.charge_heap(keys.len().saturating_mul(16))?;
-                    if keys.len() == cap
-                        && let Some(&boundary_key) = keys.last()
-                    {
-                        let boundary_val =
-                            ctx.read_field(boundary_key, *field)?.flatten().unwrap_or(CanonicalValue::Null);
-                        ctx.recorder.record_topk_watermark(*type_id, *field, *dir, &boundary_val, boundary_key);
-                    } else {
+                        // Record ALL 4 partitions (`0x01..0x05`) so inserting a long/null/unordered value invalidates!
                         ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
+                        let stream = StreamOp::ValueIndex {
+                            db,
+                            cursor: Box::new(ValueIndexChunkCursor::new(vec![0x01], vec![0x02], reverse)),
+                            tmp: Vec::with_capacity(BATCH_SIZE),
+                        };
+                        return Ok(stream.with_limit(limit));
                     }
-                    return Ok(StreamOp::from_vec(keys.into_iter().map(|k| (k, 0.0)).collect()));
+                    Some(Cursor::Field { value: cv, key: ck }) => {
+                        if let value::ValueKeyClass::Indexed(enc_val) = value::encode_compound_values(&[cv]) {
+                            // Record ALL 4 partitions (`0x01..0x05`) so inserting a long/null/unordered value invalidates!
+                            ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
+                            ctx.explain.pushed_filters.push(format!("ValueKeysetOrder({})", idx.name));
+                            let stream = StreamOp::ValueIndex {
+                                db,
+                                cursor: Box::new(ValueIndexChunkCursor::new_after_value(&enc_val, *ck, reverse)),
+                                tmp: Vec::with_capacity(BATCH_SIZE),
+                            };
+                            return Ok(stream.with_limit(limit));
+                        }
+                    }
+                    Some(_) => {}
                 }
-                // Record ALL 4 partitions (`0x01..0x05`) so inserting a long/null/unordered value invalidates!
-                ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
-                let stream = StreamOp::ValueIndex {
-                    db,
-                    cursor: Box::new(ValueIndexChunkCursor::new(vec![0x01], vec![0x02], reverse)),
-                    tmp: Vec::with_capacity(BATCH_SIZE),
-                };
-                return Ok(stream.with_limit(limit));
             }
         }
     }
