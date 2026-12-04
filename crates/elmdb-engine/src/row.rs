@@ -873,7 +873,8 @@ pub fn resolve_row_fields_parts(
     let mut out = BTreeMap::new();
     let Ok(()) =
         visit_resolved_fields_impl::<_, _, _, std::convert::Infallible>(tdef, packed_fields, extra, |name, val| {
-            out.insert(name, val.clone());
+            let prev = out.insert(name, val.clone());
+            debug_assert!(prev.is_none(), "visit_resolved_fields_impl must emit each winning field name at most once");
             Ok(())
         });
     out
@@ -1181,5 +1182,81 @@ mod tests {
         assert_eq!(decompress_blob(&at_max).unwrap().len(), MAX_DECOMPRESSED_BYTES);
         at_max.extend_from_slice(&[0u8; 2]);
         assert_eq!(decompress_blob(&at_max).unwrap_err().code, ErrorCode::Corrupted);
+    }
+
+    #[test]
+    fn three_tier_field_resolution_owned_and_borrowed_match_and_skip_losers() {
+        use crate::catalog::{FieldDef, FieldKind};
+
+        let mk_fdef = |id: u16, name: &str, archived: bool| FieldDef {
+            id: FieldId(id),
+            name: name.into(),
+            kind: FieldKind::String,
+            optional: true,
+            nullable: true,
+            archived,
+        };
+        let tdef = TypeDef {
+            id: TypeId(1),
+            name: "Item".into(),
+            fields: vec![
+                mk_fdef(1, "s", false),
+                mk_fdef(2, "unset_active", false),
+                mk_fdef(3, "s", true),
+                mk_fdef(4, "unset_active", true),
+                mk_fdef(5, "extra_wins", true),
+                mk_fdef(6, "only_archived", true),
+                mk_fdef(7, "dup_both", true),
+                mk_fdef(8, "dup_both", true),
+                mk_fdef(9, "dup_lower_only", true),
+                mk_fdef(10, "dup_lower_only", true),
+            ],
+            next_field_id: 11,
+            archived: false,
+            additional_fields: true,
+            short_code: None,
+            change_order: false,
+            declared_by: None,
+        };
+
+        let mut fields = BTreeMap::new();
+        fields.insert(FieldId(1), CanonicalValue::String("active-s".into()));
+        fields.insert(FieldId(3), CanonicalValue::String("archived-s".into()));
+        fields.insert(FieldId(4), CanonicalValue::String("archived-unset".into()));
+        fields.insert(FieldId(5), CanonicalValue::String("archived-extra-wins".into()));
+        fields.insert(FieldId(6), CanonicalValue::String("archived-only".into()));
+        fields.insert(FieldId(7), CanonicalValue::String("dup-low".into()));
+        fields.insert(FieldId(8), CanonicalValue::String("dup-high".into()));
+        // Only lower FieldId(9) is present while higher FieldId(10) is absent.
+        fields.insert(FieldId(9), CanonicalValue::String("lower-present".into()));
+
+        let mut extra = BTreeMap::new();
+        extra.insert("s".into(), CanonicalValue::String("extra-s".into()));
+        extra.insert("unset_active".into(), CanonicalValue::String("extra-unset".into()));
+        extra.insert("extra_wins".into(), CanonicalValue::String("extra-val".into()));
+        extra.insert("only_extra".into(), CanonicalValue::String("extra-only".into()));
+
+        let borrowed = resolve_row_fields_parts(&tdef, &fields, &extra);
+
+        let mut owned = BTreeMap::new();
+        let mut emit_count = 0usize;
+        visit_resolved_row_fields_owned(&tdef, fields.clone(), extra.clone(), |k, v| {
+            emit_count += 1;
+            assert!(owned.insert(k, v).is_none(), "owned visitor must never emit shadowed duplicate names");
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+
+        let expected = BTreeMap::from([
+            ("s".into(), CanonicalValue::String("active-s".into())),
+            ("extra_wins".into(), CanonicalValue::String("extra-val".into())),
+            ("only_extra".into(), CanonicalValue::String("extra-only".into())),
+            ("only_archived".into(), CanonicalValue::String("archived-only".into())),
+            ("dup_both".into(), CanonicalValue::String("dup-high".into())),
+            ("dup_lower_only".into(), CanonicalValue::String("lower-present".into())),
+        ]);
+        assert_eq!(borrowed, expected);
+        assert_eq!(owned, expected);
+        assert_eq!(emit_count, expected.len());
     }
 }
