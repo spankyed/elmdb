@@ -1260,7 +1260,9 @@ fn set_own_prop_utf8(
             getter: None,
             setter: None,
             value: val,
-            attributes: napi::sys::PropertyAttributes::default,
+            attributes: napi::sys::PropertyAttributes::writable
+                | napi::sys::PropertyAttributes::enumerable
+                | napi::sys::PropertyAttributes::configurable,
             data: std::ptr::null_mut(),
         };
         let st = unsafe { napi::sys::napi_define_properties(raw_env, obj, 1, &desc) };

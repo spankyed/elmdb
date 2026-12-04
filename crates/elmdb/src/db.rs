@@ -1016,30 +1016,31 @@ impl Database {
         if batches.len() == 1 {
             return vec![self.execute_batch_single(eng, &batches[0], op)];
         }
-        // If a host/JS hook was registered while followers were queued, fall back individually.
-        // mutant-skip: delete ! in Database::execute_coalesced_strict_batches
-        // Defense-in-depth fallback when a host hook registers concurrently while followers wait; `execute_batch_single` is semantically equivalent.
-        if !self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty() {
-            return batches.iter().map(|b| self.execute_batch_single(eng, b, op)).collect();
-        }
-
         let n = batches.len();
         let mut final_outcomes: Vec<Option<Result<BatchOutcome>>> = (0..n).map(|_| None).collect();
 
         // Partition batches into definitely-hookless batches (safe to coalesce in one Strict leader txn)
         // vs potentially-hook-matching batches (executed solo with per-batch `catch_unwind` isolation).
-        let hook_mask = eng.hook_type_mask();
+        // If a host/JS hook was registered while followers were queued, route all batches through the
+        // `solo_indices` `catch_unwind` loop so a panicking hook still cannot fail innocent siblings.
         let mut active_indices: Vec<usize> = Vec::with_capacity(n);
         let mut solo_indices: Vec<usize> = Vec::new();
-        if hook_mask.is_empty() {
-            active_indices.extend(0..n);
+        // mutant-skip: delete ! in Database::execute_coalesced_strict_batches
+        // Defense-in-depth fallback when a host hook registers concurrently while followers wait; `solo_indices` is semantically equivalent.
+        if !self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty() {
+            solo_indices.extend(0..n);
         } else {
-            let schema = eng.schema();
-            for (idx, ops) in batches.iter().enumerate() {
-                if batch_is_definitely_hookless(&schema, ops, &hook_mask) {
-                    active_indices.push(idx);
-                } else {
-                    solo_indices.push(idx);
+            let hook_mask = eng.hook_type_mask();
+            if hook_mask.is_empty() {
+                active_indices.extend(0..n);
+            } else {
+                let schema = eng.schema();
+                for (idx, ops) in batches.iter().enumerate() {
+                    if batch_is_definitely_hookless(&schema, ops, &hook_mask) {
+                        active_indices.push(idx);
+                    } else {
+                        solo_indices.push(idx);
+                    }
                 }
             }
         }
@@ -1116,8 +1117,8 @@ impl Database {
             }
 
             if map_full_err.is_none() {
-                solo_indices.extend(deferred_solo);
                 if batch_created.is_empty() {
+                    solo_indices.extend(deferred_solo);
                     drop(ctx);
                     for (idx, err) in attempt_errors {
                         final_outcomes[idx] = Some(Err(err));
@@ -1127,6 +1128,7 @@ impl Database {
                 let committed_schema = Arc::clone(ctx.schema());
                 match ctx.finish_and_commit(true) {
                     Ok(committed) => {
+                        solo_indices.extend(deferred_solo);
                         let meta_res = match committed {
                             Some((seq, receipt, sum)) => {
                                 if let Some(ref s) = sum {
@@ -1164,6 +1166,7 @@ impl Database {
                         map_full_err = Some(err);
                     }
                     Err(err) => {
+                        solo_indices.extend(deferred_solo);
                         for (idx, aerr) in attempt_errors {
                             final_outcomes[idx] = Some(Err(aerr));
                         }
@@ -3514,6 +3517,35 @@ mod tests {
         assert_eq!(mixed[0].as_ref().unwrap_err().code, ErrorCode::EntityAlreadyExists);
         assert!(mixed[1].is_ok(), "sibling batch must commit cleanly despite batch 0 AlreadyExists");
         assert_eq!(eng.gate().map_size(), map_before, "non-MapFull batch error must not grow map");
+
+        // 4. Host-hook fallback inside `execute_coalesced_strict_batches` MUST still isolate a
+        //    panicking hook to its own batch so sibling callers succeed cleanly (never unwinding into GroupCommitQueue).
+        let _host_id = db
+            .register_host_before_commit(
+                TypeMask::all(),
+                Arc::new(|delta| {
+                    if delta.entities.iter().any(|e| e.type_name == "Hooked") {
+                        panic!("injected host hook panic");
+                    }
+                    Ok(None)
+                }),
+            )
+            .unwrap();
+        let create_hooked2 = vec![WireOp::Create {
+            type_name: "Hooked".into(),
+            external_id: Some("h2".into()),
+            fields: vec![("x".into(), CanonicalValue::String("boom".into()))],
+        }];
+        let create_plain3 = vec![WireOp::Create {
+            type_name: "Plain".into(),
+            external_id: Some("p3".into()),
+            fields: vec![("x".into(), CanonicalValue::String("safe".into()))],
+        }];
+        let host_outcomes = db.execute_coalesced_strict_batches(&eng, vec![create_hooked2, create_plain3], &op);
+        assert_eq!(host_outcomes.len(), 2);
+        assert_eq!(host_outcomes[0].as_ref().unwrap_err().code, ErrorCode::HookAborted);
+        assert!(host_outcomes[1].is_ok(), "sibling batch must succeed when host hook panics on batch 0");
+
         drop(eng);
         db.close().unwrap();
     }

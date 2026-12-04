@@ -96,10 +96,24 @@ class BatchSlot {
   }
 }
 
+const MAX_WIRE_ARRAY_LEN = 1_000_000;
+const ARRAY_BUFFER_BYTE_LENGTH = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')?.get;
+
+/** @param {unknown} v */
+function isRealArrayBuffer(v) {
+  if (!ARRAY_BUFFER_BYTE_LENGTH) return v instanceof ArrayBuffer;
+  try {
+    ARRAY_BUFFER_BYTE_LENGTH.call(v);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** @param {unknown} v */
 function isPlainObject(v) {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
-  if (asRealUint8Array(v) !== null || asRealDateMs(v) !== null) return false;
+  if (ArrayBuffer.isView(v) || isRealArrayBuffer(v) || asRealDateMs(v) !== null) return false;
   const proto = Object.getPrototypeOf(v);
   if (proto === Object.prototype || proto === null) return true;
   // Accept cross-realm plain objects whose prototype is another realm's `Object.prototype`.
@@ -261,6 +275,9 @@ class WireWriter {
       return;
     }
     if (Array.isArray(value)) {
+      if (value.length > MAX_WIRE_ARRAY_LEN) {
+        throw new RangeError(`Array length ${value.length} exceeds maximum ${MAX_WIRE_ARRAY_LEN}`);
+      }
       this.u8(10); // Array
       const lenPos = this.len;
       this.u32(0);
