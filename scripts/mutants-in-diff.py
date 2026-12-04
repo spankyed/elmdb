@@ -1,6 +1,6 @@
 """Mutate what a change touches, each crate against its own suite, and fail on a survivor.
 
-`python3 scripts/mutants-in-diff.py BASE [JOBS] [--shard K/N] [--windows-only] [--resume] [--file GLOB ...] [--re PATTERN ...] [--test-filter EXPR]`:
+`python3 scripts/mutants-in-diff.py BASE [JOBS] [--shard K/N] [--windows-only] [--resume] [--file GLOB ...] [--re PATTERN ...] [--test-filter EXPR] [--plan] [--max-mutants N] [--seed STR] [--per-shard N] [--max-shards N] [--copy-target] [--single-stage] [--mutants-file PATH]`:
 cargo-mutants over `git diff BASE...HEAD`, what HEAD changed since it left BASE, once per workspace crate, testing each
 crate against its own suite (plus downstream integration/DST test packages for internal v2 layered crates). Exits
 nonzero when a mutant is missed, or when cargo-mutants itself fails (a bad diff, a baseline that doesn't pass): a
@@ -48,6 +48,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 
 try:
     import fcntl
@@ -945,12 +946,71 @@ def supports_two_stage(crate_name, target_kinds):
     return "lib" in kinds and ("test" in kinds or bool(LAYERED_TEST_PACKAGES.get(crate_name)))
 
 
+def parse_mutant_loc(mutant_name):
+    """Parse `(rel_path, line_number)` from a cargo-mutants listing entry, or `(None, None)`."""
+    parts = mutant_name.split(":", 3)
+    if len(parts) >= 2 and parts[1].isdigit():
+        return parts[0].replace("\\", "/"), int(parts[1])
+    return None, None
+
+
+def filter_listed_mutants(
+    mutants,
+    *,
+    include_lines=None,
+    exclude_lines=None,
+    include_patterns=(),
+    exclude_patterns=(),
+):
+    """Post-filter `cargo mutants --list` output in Python.
+
+    Works around `cargo-mutants@27.1.0` where `StructField` (`delete field ...`) mutants ignore
+    `--re`/`examine_re` and `--exclude-re`/`exclude_re`, preventing cross-platform leaks in
+    `--windows-only`/Linux runs, `--re` leaks, and `exclude_re` bypasses.
+    """
+    inc_compiled = [re.compile(p) for p in include_patterns]
+    exc_compiled = [re.compile(p) for p in exclude_patterns]
+    out = []
+    for m in mutants:
+        rel, lineno = parse_mutant_loc(m)
+        if include_lines is not None:
+            if rel is None or lineno not in include_lines.get(rel, ()):
+                continue
+        if exclude_lines and rel is not None and lineno in exclude_lines.get(rel, ()):
+            continue
+        if inc_compiled and not any(p.search(m) for p in inc_compiled):
+            continue
+        if exc_compiled and any(p.search(m) for p in exc_compiled):
+            continue
+        out.append(m)
+    return out
+
+
+def filter_to_expected(items, expected_set):
+    """Keep only mutant names present in `expected_set` (drops shared-line `StructField` leaks)."""
+    return [m for m in items if m in expected_set]
+
+
 def write_examine_config(base_config_text, mutants, dest_path):
-    """Write a cargo-mutants TOML config combining `base_config_text` with exact `examine_re` entries."""
+    """Write a cargo-mutants TOML config combining `base_config_text` with top-level `examine_re` entries."""
+    parsed = tomllib.loads(base_config_text) if base_config_text.strip() else {}
+    if "examine_re" in parsed:
+        raise ValueError("base cargo-mutants config must not already define examine_re")
     patterns = ",\n".join(f"    {json.dumps('^' + re.escape(m) + '$')}" for m in mutants)
+    block = f"examine_re = [\n{patterns}\n]\n"
+    # Insert at top-level before any `[table]` header so `examine_re` is always a root key.
+    lines = base_config_text.splitlines(keepends=True)
+    insert_at = len(lines)
+    for idx, line in enumerate(lines):
+        if line.lstrip().startswith("["):
+            insert_at = idx
+            break
+    head = "".join(lines[:insert_at])
+    if head and not head.endswith("\n"):
+        head += "\n"
+    tail = "".join(lines[insert_at:])
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    text = base_config_text.rstrip() + f"\nexamine_re = [\n{patterns}\n]\n"
-    dest_path.write_text(text, encoding="utf-8")
+    dest_path.write_text(head + block + tail, encoding="utf-8")
     return dest_path
 
 
@@ -962,9 +1022,9 @@ def write_scoped_diff(root, mutants, dest_path):
     """
     by_file = {}
     for m in mutants:
-        parts = m.split(":", 3)
-        if len(parts) >= 2 and parts[1].isdigit():
-            by_file.setdefault(parts[0], set()).add(int(parts[1]))
+        rel, lineno = parse_mutant_loc(m)
+        if rel is not None and lineno is not None:
+            by_file.setdefault(rel, set()).add(lineno)
     chunks = []
     for rel in sorted(by_file):
         src_path = Path(root) / rel
@@ -1066,9 +1126,13 @@ def parse_args(argv=None):
                         help="pass --copy-target true to cargo-mutants to reuse a pre-warmed target/ directory")
     parser.add_argument("--single-stage", action="store_true",
                         help="run full crate + layered suites on every mutant instead of two-stage (--lib then survivors)")
+    parser.add_argument("--mutants-file",
+                        help="verify only the exact mutant names listed in PATH (one per line) against HEAD")
     args = parser.parse_args(argv)
     if args.windows_only and args.patterns:
         parser.error("--re cannot be combined with --windows-only (cargo-mutants ORs multiple --re filters)")
+    if args.mutants_file and (args.files or args.patterns or args.windows_only):
+        parser.error("--mutants-file cannot be combined with --file, --re, or --windows-only")
     if any(not item.strip() for item in args.files):
         parser.error("--file must not be empty")
     if any(not item.strip() for item in args.patterns):
@@ -1089,12 +1153,26 @@ def parse_args(argv=None):
     return args
 
 
-def _list_crate_mutants(base_config_path, diff_path, files, platform_args, re_args, with_features, env):
+def _list_crate_mutants(
+    base_config_path,
+    diff_path,
+    files,
+    platform_args,
+    re_args,
+    with_features,
+    env,
+    *,
+    include_lines=None,
+    exclude_lines=None,
+    include_patterns=(),
+    exclude_patterns=(),
+):
+    diff_args = ["--in-diff", str(diff_path)] if diff_path is not None else []
     res = subprocess.run(
         [
             "cargo", "mutants", "--colors", "never", "--list",
             "--config", str(base_config_path),
-            "--in-diff", str(diff_path),
+            *diff_args,
             *(arg for file in files for arg in ("--file", file)),
             *platform_args, *re_args, *with_features,
         ],
@@ -1105,7 +1183,14 @@ def _list_crate_mutants(base_config_path, diff_path, files, platform_args, re_ar
     if res.returncode != 0:
         sys.stderr.write(res.stderr)
         sys.exit(f"cargo-mutants --list failed with exit code {res.returncode}")
-    return [line for line in res.stdout.splitlines() if line.strip()]
+    listed = [line for line in res.stdout.splitlines() if line.strip()]
+    return filter_listed_mutants(
+        listed,
+        include_lines=include_lines,
+        exclude_lines=exclude_lines,
+        include_patterns=include_patterns,
+        exclude_patterns=exclude_patterns,
+    )
 
 
 def main(argv=None):
@@ -1114,34 +1199,6 @@ def main(argv=None):
     root = Path.cwd()
     out = root / "target/mutants-in-diff"
     out.mkdir(parents=True, exist_ok=True)
-    diff = out / "branch.diff"
-    change = subprocess.check_output(["git", "diff", f"{args.base}...HEAD"])
-    # What an earlier run caught holds only for the diff it was caught in
-    same_change = diff.exists() and diff.read_bytes() == change
-    if not same_change and not args.plan:
-        # Forgotten before the diff is written: a run of the new diff that is stopped before it has kept anything would
-        # otherwise find the diff its own on a resume, and the last diff's catches beside it
-        for kept in out.glob("*/caught.txt"):
-            kept.unlink()
-        for results in out.glob("*/mutants.out"):
-            shutil.rmtree(results, ignore_errors=True)
-        for stage1 in out.glob("*/stage1"):
-            shutil.rmtree(stage1, ignore_errors=True)
-    diff.write_bytes(change)
-    changed = subprocess.check_output(["git", "diff", "--name-only", f"{args.base}...HEAD"], text=True).split()
-
-    rust = [path for path in changed if path.endswith(".rs") and (root / path).exists()]
-    if args.windows_only:
-        # Only what compiles on Windows and not on Linux
-        only_windows = {path: compiled_out(root, path, "linux") - compiled_out(root, path, "windows") for path in rust}
-        only_windows = {path: numbers for path, numbers in only_windows.items() if numbers}
-        scope = sorted(only_windows)
-        platform_args = [arg for path, numbers in only_windows.items() for arg in ("--re", lines_pattern(path, numbers))]
-    else:
-        scope = None
-        host_platform = "macos" if sys.platform == "darwin" else "linux"
-        elsewhere = {path: numbers for path in rust if (numbers := compiled_out(root, path, host_platform))}
-        platform_args = [arg for path, numbers in elsewhere.items() for arg in ("--exclude-re", lines_pattern(path, numbers))]
 
     metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"]))
     crates = sorted(
@@ -1154,13 +1211,78 @@ def main(argv=None):
         for p in metadata["packages"]
     )
     assert crates, "the workspace names no crate"
-
     crates_3 = [(name, path, features) for name, path, features, _ in crates]
-    try:
-        crate_files = select_crate_files(crates_3, rust, scope, args.files, root=root)
-        validate_test_filter_scope(crate_files, args.test_filter)
-    except ValueError as error:
-        sys.exit(str(error))
+
+    same_change = False
+    diff = None
+    include_lines = None
+    exclude_lines = {}
+    platform_args = []
+    target_mutants_set = None
+
+    if args.mutants_file:
+        raw_lines = [
+            ln.strip()
+            for ln in Path(args.mutants_file).read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        target_mutants_set = set(raw_lines)
+        rust = sorted({
+            rel
+            for m in raw_lines
+            if (rel := parse_mutant_loc(m)[0]) is not None and (root / rel).exists()
+        })
+        host_platform = "windows" if sys.platform == "win32" else ("macos" if sys.platform == "darwin" else "linux")
+        exclude_lines = {path: numbers for path in rust if (numbers := compiled_out(root, path, host_platform))}
+        platform_args = [arg for path, numbers in exclude_lines.items() for arg in ("--exclude-re", lines_pattern(path, numbers))]
+        crates_by_spec = sorted(crates_3, key=lambda item: len(item[1]), reverse=True)
+        crate_files = {name: [] for name, _, _ in crates_3}
+        for rel in rust:
+            owner = _owner_crate(rel, crates_by_spec)
+            if owner is not None and rel not in crate_files[owner]:
+                crate_files[owner].append(rel)
+    else:
+        change = subprocess.check_output(["git", "diff", f"{args.base}...HEAD"])
+        if args.plan:
+            # Never touch `branch.diff` or cached catches during `--plan` (prevents stale `--resume`).
+            diff = out / "plan.diff"
+            diff.write_bytes(change)
+        else:
+            diff = out / "branch.diff"
+            # What an earlier run caught holds only for the diff it was caught in
+            same_change = diff.exists() and diff.read_bytes() == change
+            if not same_change:
+                # Forgotten before the diff is written: a run of the new diff that is stopped before it has kept anything would
+                # otherwise find the diff its own on a resume, and the last diff's catches beside it
+                for kept in out.glob("*/caught.txt"):
+                    kept.unlink()
+                for results in out.glob("*/mutants.out"):
+                    shutil.rmtree(results, ignore_errors=True)
+                for stage1 in out.glob("*/stage1"):
+                    shutil.rmtree(stage1, ignore_errors=True)
+            diff.write_bytes(change)
+        changed = subprocess.check_output(["git", "diff", "--name-only", f"{args.base}...HEAD"], text=True).split()
+
+        rust = [path for path in changed if path.endswith(".rs") and (root / path).exists()]
+        if args.windows_only:
+            # Only what compiles on Windows and not on Linux
+            only_windows = {path: compiled_out(root, path, "linux") - compiled_out(root, path, "windows") for path in rust}
+            only_windows = {path: numbers for path, numbers in only_windows.items() if numbers}
+            scope = sorted(only_windows)
+            include_lines = only_windows
+            platform_args = [arg for path, numbers in only_windows.items() for arg in ("--re", lines_pattern(path, numbers))]
+        else:
+            scope = None
+            host_platform = "windows" if sys.platform == "win32" else ("macos" if sys.platform == "darwin" else "linux")
+            exclude_lines = {path: numbers for path in rust if (numbers := compiled_out(root, path, host_platform))}
+            platform_args = [arg for path, numbers in exclude_lines.items() for arg in ("--exclude-re", lines_pattern(path, numbers))]
+
+        try:
+            crate_files = select_crate_files(crates_3, rust, scope, args.files, root=root)
+            validate_test_filter_scope(crate_files, args.test_filter)
+        except ValueError as error:
+            sys.exit(str(error))
+
     has_work = any(crate_files.values())
 
     if args.plan and not has_work:
@@ -1180,12 +1302,20 @@ def main(argv=None):
     # cargo-mutants builds each job's copy of the tree in a directory of its own; a CARGO_TARGET_DIR from the caller would
     # put every copy's build in one, where a job can run another's test binary and report a caught mutant as missed
     env = {key: value for key, value in os.environ.items() if key != "CARGO_TARGET_DIR"}
+    # Keep xtask's debug build artifacts outside `<repo>/target/` when `--copy-target` is active so workers
+    # never copy bloated `target/debug/` directories.
+    xtask_env = (
+        {**env, "CARGO_TARGET_DIR": str(Path(tempfile.gettempdir()) / "elmdb-xtask-target")}
+        if args.copy_target
+        else env
+    )
     base_config_path = (
-        Path(subprocess.check_output(["cargo", "xtask", "mutant-exclusions"], text=True).strip())
+        Path(subprocess.check_output(["cargo", "xtask", "mutant-exclusions"], env=xtask_env, text=True).strip())
         if has_work
         else None
     )
     base_config_text = base_config_path.read_text(encoding="utf-8") if base_config_path is not None else ""
+    base_exclude_re = tomllib.loads(base_config_text).get("exclude_re", []) if base_config_text.strip() else []
     re_args = [arg for pattern in args.patterns for arg in ("--re", pattern)]
 
     crate_features_args = {}
@@ -1205,9 +1335,22 @@ def main(argv=None):
             files = crate_files[name]
             if not files:
                 continue
-            per_crate_all[name] = _list_crate_mutants(
-                base_config_path, diff, files, platform_args, re_args, crate_features_args[name], env
+            listed = _list_crate_mutants(
+                base_config_path,
+                diff,
+                files,
+                platform_args,
+                re_args,
+                crate_features_args[name],
+                env,
+                include_lines=include_lines,
+                exclude_lines=exclude_lines,
+                include_patterns=args.patterns,
+                exclude_patterns=base_exclude_re,
             )
+            if target_mutants_set is not None:
+                listed = [m for m in listed if m in target_mutants_set]
+            per_crate_all[name] = listed
 
     if args.plan:
         plan = compute_plan(
@@ -1246,7 +1389,15 @@ def main(argv=None):
         results = out / name / "mutants.out"
         stage1_dir = out / name / "stage1"
         kept = out / name / "caught.txt"
-        caught = set(lines_of(kept) + lines_of(results / "caught.txt")) if same_change else set()
+        caught = (
+            set(
+                lines_of(kept)
+                + lines_of(results / "caught.txt")
+                + lines_of(stage1_dir / "mutants.out" / "caught.txt")
+            )
+            if same_change
+            else set()
+        )
         if args.resume and caught:
             assigned = [m for m in assigned if m not in caught]
             print(f"{name}: {len(assigned)} mutants left", flush=True)
@@ -1262,6 +1413,7 @@ def main(argv=None):
             and supports_two_stage(name, target_kinds)
         )
         file_args = [arg for file in files for arg in ("--file", file)]
+        assigned_set = set(assigned)
 
         if use_two_stage:
             # Stage 1: fast owning-crate `--lib` unit tests only (kills ~85-90% without compiling downstream suites).
@@ -1274,18 +1426,22 @@ def main(argv=None):
             )
             print(f"[{name}] Stage 1 (--lib unit tests): {len(assigned)} mutant(s)", flush=True)
             run1 = subprocess.run(cmd1, env=env)
+            s1_out = stage1_dir / "mutants.out"
+            s1_caught = set(filter_to_expected(lines_of(s1_out / "caught.txt"), assigned_set))
+            # Persist Stage-1 catches immediately so `--resume` never loses them if Stage 1/2 stops early.
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            kept.write_text("".join(f"{mutant}\n" for mutant in sorted(caught | s1_caught)))
             if run1.returncode not in TESTED:
                 sys.exit(f"cargo-mutants Stage 1 failed for {name} with exit code {run1.returncode}")
-            s1_out = stage1_dir / "mutants.out"
-            s1_caught = set(lines_of(s1_out / "caught.txt"))
-            s1_missed = lines_of(s1_out / "missed.txt")
-            s1_timeouts = lines_of(s1_out / "timeout.txt")
-            s1_damaged = _collect_damaged(s1_out)
+            s1_missed = filter_to_expected(lines_of(s1_out / "missed.txt"), assigned_set)
+            s1_timeouts = filter_to_expected(lines_of(s1_out / "timeout.txt"), assigned_set)
+            s1_damaged = filter_to_expected(_collect_damaged(s1_out), assigned_set)
             timeouts += s1_timeouts
             damaged += s1_damaged
 
             if s1_missed:
                 # Stage 2: run full crate + LAYERED_TEST_PACKAGES ONLY on Stage-1 survivors.
+                s1_missed_set = set(s1_missed)
                 stage2_cfg = write_examine_config(base_config_text, s1_missed, out / name / "stage2.toml")
                 stage2_diff = write_scoped_diff(root, s1_missed, out / name / "stage2.diff")
                 stage2_sel = ["--config", str(stage2_cfg), "--in-diff", str(stage2_diff), *file_args]
@@ -1299,21 +1455,20 @@ def main(argv=None):
                     flush=True,
                 )
                 run2 = subprocess.run(cmd2, env=env)
+                s2_caught = set(filter_to_expected(lines_of(results / "caught.txt"), s1_missed_set))
+                all_caught = caught | s1_caught | s2_caught
+                kept.write_text("".join(f"{mutant}\n" for mutant in sorted(all_caught)))
                 if run2.returncode not in TESTED:
                     sys.exit(f"cargo-mutants Stage 2 failed for {name} with exit code {run2.returncode}")
-                s2_caught = set(lines_of(results / "caught.txt"))
-                missed += lines_of(results / "missed.txt")
-                timeouts += lines_of(results / "timeout.txt")
-                damaged += _collect_damaged(results)
-                all_caught = caught | s1_caught | s2_caught
+                missed += filter_to_expected(lines_of(results / "missed.txt"), s1_missed_set)
+                timeouts += filter_to_expected(lines_of(results / "timeout.txt"), s1_missed_set)
+                damaged += filter_to_expected(_collect_damaged(results), s1_missed_set)
             else:
                 print(
-                    f"[{name}] Stage 1 caught all {len(s1_caught)} viable mutant(s); skipping Stage 2",
+                    f"[{name}] Stage 1 finished ({len(s1_caught)} caught, {len(s1_timeouts)} timeout(s), "
+                    f"{len(s1_damaged)} untested); skipping Stage 2",
                     flush=True,
                 )
-                all_caught = caught | s1_caught
-            kept.parent.mkdir(parents=True, exist_ok=True)
-            kept.write_text("".join(f"{mutant}\n" for mutant in sorted(all_caught)))
         else:
             run_cfg = write_examine_config(base_config_text, assigned, out / name / "run.toml")
             run_diff = write_scoped_diff(root, assigned, out / name / "run.diff")
@@ -1323,13 +1478,19 @@ def main(argv=None):
                 lib_only=False, copy_target=args.copy_target,
             )
             run = subprocess.run(cmd, env=env)
+            s_caught = set(filter_to_expected(lines_of(results / "caught.txt"), assigned_set))
             kept.parent.mkdir(parents=True, exist_ok=True)
-            kept.write_text("".join(f"{mutant}\n" for mutant in sorted(caught | set(lines_of(results / "caught.txt")))))
+            kept.write_text("".join(f"{mutant}\n" for mutant in sorted(caught | s_caught)))
             if run.returncode not in TESTED:
                 sys.exit(f"cargo-mutants failed for {name} with exit code {run.returncode}")
-            for found, file in ((missed, "missed.txt"), (timeouts, "timeout.txt")):
-                found += lines_of(results / file)
-            damaged += _collect_damaged(results)
+            missed += filter_to_expected(lines_of(results / "missed.txt"), assigned_set)
+            timeouts += filter_to_expected(lines_of(results / "timeout.txt"), assigned_set)
+            damaged += filter_to_expected(_collect_damaged(results), assigned_set)
+
+    (out / "summary.json").write_text(
+        json.dumps({"missed": missed, "timeouts": timeouts, "damaged": damaged}, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
     what = format_scope_summary(args, sampled_info=plan_info)
     if not has_work and args.windows_only:

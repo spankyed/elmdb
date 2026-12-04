@@ -158,7 +158,9 @@ jobs:
           set -eu
           bad=""
           for label in mutants mutants-model; do
-            nums=$(gh issue list --label "$label" --state open --json number -q '.[].number' || true)
+            # Fail closed: `gh issue list` returns exit 0 with empty output when a label has no open issues
+            # (or does not exist yet), so any non-zero exit indicates an API/auth/network error.
+            nums=$(gh issue list --label "$label" --state open --json number -q '.[].number')
             if [ -n "$nums" ]; then
               for n in $nums; do
                 bad="${bad} #${n}(${label})"

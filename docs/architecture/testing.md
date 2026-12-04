@@ -181,10 +181,13 @@ workspace target directory.
   stratified sample of 150 mutants across every touched crate so PR CI never hangs. Exclusions live in
   `.cargo/mutants.toml` (file-wide, never line-numbered) or inline `// mutant-skip: PATTERN` comments checked by
   `cargo xtask check-mutant-exclusions`.
-- **Post-merge & weekly exhaustive sweep (`.github/workflows/mutants-main.yml`):** runs exhaustive (`--max-mutants 0`)
-  two-stage mutation testing on every push to `main` and on a weekly schedule, filing/updating a single tracked GitHub
-  issue labelled `mutants` for any survivor and auto-closing it once caught. `.github/workflows/release.yml` blocks
-  `v*` release tags while any `mutants` or `mutants-model` issue remains open.
+- **Post-merge & weekly exhaustive sweep (`.github/workflows/mutants-main.yml`):** runs exhaustive (`--max-mutants 0`,
+  Linux up to 20 shards + Windows-only) two-stage mutation testing on every push to `main` (per-commit concurrency
+  group so back-to-back merges are never evicted) and on a weekly schedule. Failing sweeps open a commit-scoped GitHub
+  issue labelled `mutants` with a machine-readable survivor list; `verify-open-issues` re-tests open `mutants` issues'
+  exact recorded survivors against `HEAD` via `--mutants-file` and closes an issue only once every recorded survivor is
+  verified killed or removed. `.github/workflows/release.yml` fails closed on `v*` release tags while any `mutants` or
+  `mutants-model` issue remains open.
 - **Concurrency-model mutants (`.github/workflows/model-mutants.yml`, `scripts/mutants-models.py`):** runs on a weekly
   cron schedule and on demand (`workflow_dispatch`); mutates each file guarded by the five Shuttle models (`locks`,
   `durability`, `lifecycle`, `group_commit`, `invalidation`) under `--cfg shuttle` and tests each mutant against its

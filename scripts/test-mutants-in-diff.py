@@ -702,6 +702,52 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
             self.assertTrue(parsed["examine_re"][0].startswith("^"))
             self.assertTrue(parsed["examine_re"][0].endswith("$"))
 
+            # Inserts top-level `examine_re` before any `[table]` section and rejects duplicates.
+            with_section = mid.write_examine_config(
+                'test_tool = "nextest"\n\n[profile]\nname = "x"\n',
+                ["crates/a/src/lib.rs:1:1: replace f with ()"],
+                Path(d) / "sec.toml",
+            )
+            parsed_sec = tomllib.loads(with_section.read_text(encoding="utf-8"))
+            self.assertEqual(len(parsed_sec["examine_re"]), 1)
+            self.assertEqual(parsed_sec["profile"]["name"], "x")
+            with self.assertRaises(ValueError):
+                mid.write_examine_config('examine_re = ["a"]\n', ["m"], Path(d) / "dup.toml")
+
+    def test_filter_listed_mutants_and_expected_block_struct_field_leaks(self):
+        # Exact reproduction of cargo-mutants 27.1.0 StructField leak on db.rs and main.rs:61.
+        raw = [
+            "crates/elmdb/src/db.rs:322:13: delete field read_only from struct LmdbConfig expression in Database::open",
+            "crates/elmdb/src/db.rs:2776:5: replace win_only with ()",
+            "crates/elmdb/src/db.rs:2800:5: replace skipped_fn with ()",
+        ]
+        # --windows-only include_lines drops cross-platform StructField on line 322
+        win = mid.filter_listed_mutants(raw, include_lines={"crates/elmdb/src/db.rs": {2776}})
+        self.assertEqual(win, ["crates/elmdb/src/db.rs:2776:5: replace win_only with ()"])
+
+        # Linux exclude_lines drops Windows line 2776, and exclude_patterns drops skipped_fn
+        lin = mid.filter_listed_mutants(
+            raw,
+            exclude_lines={"crates/elmdb/src/db.rs": {2776}},
+            exclude_patterns=[r"skipped_fn"],
+        )
+        self.assertEqual(
+            lin,
+            ["crates/elmdb/src/db.rs:322:13: delete field read_only from struct LmdbConfig expression in Database::open"],
+        )
+
+        # --re include_patterns drops non-matching StructField
+        re_only = mid.filter_listed_mutants(raw, include_patterns=[r"win_only"])
+        self.assertEqual(re_only, ["crates/elmdb/src/db.rs:2776:5: replace win_only with ()"])
+
+        # Shared-line StructField leak filtered strictly against assigned set
+        assigned = {"crates/elmdb-cli/src/main.rs:61:5: replace read_only with false"}
+        leaked_out = [
+            "crates/elmdb-cli/src/main.rs:61:5: replace read_only with false",
+            "crates/elmdb-cli/src/main.rs:61:44: delete field read_only from struct OpenOptions expression in main",
+        ]
+        self.assertEqual(mid.filter_to_expected(leaked_out, assigned), list(assigned))
+
     def test_write_scoped_diff_targets_only_assigned_lines(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -730,6 +776,13 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
         self.assertTrue(parsed.copy_target)
         self.assertTrue(parsed.single_stage)
         self.assertEqual(parsed.shard, "1/4")
+
+        mf = mid.parse_args(["HEAD", "2", "--mutants-file", "list.txt"])
+        self.assertEqual(mf.mutants_file, "list.txt")
+        with self.assertRaises(SystemExit):
+            mid.parse_args(["HEAD", "--mutants-file", "list.txt", "--windows-only"])
+        with self.assertRaises(SystemExit):
+            mid.parse_args(["HEAD", "--mutants-file", "list.txt", "--file", "crates/a/**"])
 
 
 if __name__ == "__main__":

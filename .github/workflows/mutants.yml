@@ -3,15 +3,17 @@ name: mutants
 # Fast, bounded mutation testing for every pull request (`docs/architecture/testing.md`, Mutation testing).
 #
 # Architecture (pit of success):
-#   1. `plan` counts exact in-scope mutants in ~10s (no builds) and dynamically sizes Linux shards (`0..8`)
-#      so doc/TS-only PRs spawn 0 mutant runners and small PRs spawn only what they need.
-#   2. Every runner uses `mold` + pre-warmed `--copy-target true` + two-stage execution (owning crate `--lib`
-#      unit tests first, then integration + `LAYERED_TEST_PACKAGES` only for Stage-1 survivors).
+#   1. `plan` counts exact in-scope Linux and Windows-only mutants (respecting `.cargo/mutants.toml`,
+#      inline `// mutant-skip:` comments, and diff line ranges) and dynamically sizes Linux shards (`0..8`)
+#      so doc/TS-only PRs spawn 0 mutant runners and non-Windows PRs spawn 0 Windows runners.
+#   2. Every runner uses `mold` + matching-feature pre-warmed `--copy-target true` (keeping xtask debug
+#      builds out of `<repo>/target/`) + two-stage execution (owning crate `--lib` unit tests first, then
+#      integration + `LAYERED_TEST_PACKAGES` only for Stage-1 survivors).
 #   3. Normal PRs (<= 150 mutants) run 100% exhaustively in ~4-12 minutes. Oversized PRs (> 150 mutants, e.g.
 #      multi-crate rewrites) run a deterministic stratified sample of 150 mutants across every touched crate
 #      so the PR gate stays under 25 minutes without ever normalizing `--admin` bypasses; the full exhaustive
 #      sweep runs asynchronously post-merge in `.github/workflows/mutants-main.yml` and gates `v*` releases.
-#   4. Manual `workflow_dispatch` supports `exhaustive: true` for on-demand full branch sweeps.
+#   4. Manual `workflow_dispatch` supports `exhaustive: true` for on-demand full branch sweeps (Linux + Windows).
 on:
   pull_request:
   workflow_dispatch:
@@ -41,6 +43,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  PREWARM_FEATURES: elmdb/diagnostics,elmdb/failpoints,elmdb-storage/failpoints,elmdb-lmdb/failpoints,elmdb-sim/failpoints,elmdb-node/diagnostics
 
 jobs:
   plan:
@@ -96,20 +99,23 @@ jobs:
             exit 0
           fi
 
-          args=("$BASE" --plan --max-mutants "$MAX_MUTANTS" --per-shard 20 --max-shards "$MAX_SHARDS" --seed "$SEED")
+          file_flags=()
           if [ -n "$MUTANT_FILES" ]; then
             read -ra file_globs <<< "$MUTANT_FILES"
             for glob in "${file_globs[@]}"; do
-              args+=(--file "$glob")
+              file_flags+=(--file "$glob")
             done
           fi
-          plan_json=$(python3 scripts/mutants-in-diff.py "${args[@]}")
-          echo "Plan: $plan_json"
+          plan_json=$(python3 scripts/mutants-in-diff.py "$BASE" --plan --max-mutants "$MAX_MUTANTS" --per-shard 20 --max-shards "$MAX_SHARDS" --seed "$SEED" "${file_flags[@]}")
+          win_plan_json=$(python3 scripts/mutants-in-diff.py "$BASE" --windows-only --plan --max-mutants "$MAX_MUTANTS" --seed "$SEED" "${file_flags[@]}")
+          echo "Linux plan: $plan_json"
+          echo "Windows plan: $win_plan_json"
 
-          PLAN_JSON="$plan_json" python3 - <<'PY'
-          import importlib.util, json, os, pathlib, subprocess
+          PLAN_JSON="$plan_json" WIN_PLAN_JSON="$win_plan_json" python3 - <<'PY'
+          import json, os
 
           plan = json.loads(os.environ["PLAN_JSON"])
+          win_plan = json.loads(os.environ["WIN_PLAN_JSON"])
           only_shard = os.environ.get("ONLY_SHARD", "").strip()
           shards = plan["shards"]
           if only_shard:
@@ -121,16 +127,7 @@ jobs:
               # GitHub Actions rejects empty matrix vectors even when job `if:` skips the job.
               matrix_shards = shards if shards else [0]
 
-          root = pathlib.Path(".")
-          base = os.environ["BASE"]
-          files = subprocess.check_output(
-              ["git", "diff", "--name-only", "--diff-filter=d", f"{base}...HEAD", "--", "*.rs"],
-              text=True,
-          ).splitlines()
-          spec = importlib.util.spec_from_file_location("mid", root / "scripts/mutants-in-diff.py")
-          mod = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(mod)
-          has_win = any(mod.compiled_out(root, f, "linux") - mod.compiled_out(root, f, "windows") for f in files)
+          has_win = win_plan["total"] > 0
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"shards={json.dumps(matrix_shards)}\n")
@@ -144,13 +141,13 @@ jobs:
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
               mode = f"sampled {plan['effective']}/{plan['total']}" if plan["sampled"] else f"exhaustive ({plan['total']})"
+              win_note = f" + Windows ({win_plan['effective']}/{win_plan['total']})" if has_win else ""
               summary.write(
-                  f"## Mutation plan: {mode} mutants across {plan['shard_count']} Linux shard(s)"
-                  f"{' + Windows' if has_win else ''}\n"
+                  f"## Mutation plan: {mode} Linux mutants across {plan['shard_count']} shard(s){win_note}\n"
               )
-              if plan["sampled"]:
+              if plan["sampled"] or win_plan["sampled"]:
                   summary.write(
-                      f"\n> Oversized PR capped at {plan['effective']} stratified mutants (seed `{os.environ['SEED']}`) "
+                      f"\n> Oversized PR capped at {os.environ['MAX_MUTANTS']} stratified mutants (seed `{os.environ['SEED']}`) "
                       "to keep PR CI fast; full exhaustive sweep runs asynchronously post-merge on `main` and gates `v*` releases.\n"
                   )
           PY
@@ -179,8 +176,10 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-mutants@27.1.0,cargo-nextest@0.9.148
-      - name: pre-warm mutants target directory for --copy-target
-        run: cargo nextest run --cargo-profile mutants --no-run --workspace --lib
+      - name: pre-warm mutants target directory with matching features for --copy-target
+        run: |
+          rm -rf target/debug
+          cargo nextest run --cargo-profile mutants --no-run --workspace --lib --features "$PREWARM_FEATURES"
       - env:
           MUTANT_FILES: ${{ inputs.files }}
         run: |
@@ -208,29 +207,44 @@ jobs:
   windows:
     name: mutants in the change (Windows-only code)
     needs: [plan]
-    if: github.event_name == 'pull_request' && needs.plan.outputs.has_windows == 'true'
+    if: (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.exhaustive == true)) && needs.plan.outputs.has_windows == 'true'
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' && inputs.exhaustive == true) && 350 || 30 }}
+    env:
+      BASE: ${{ inputs.base || 'HEAD^1' }}
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 2
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '2' }}
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-mutants@27.1.0,cargo-nextest@0.9.148
-      - name: pre-warm mutants target directory for --copy-target
-        run: cargo nextest run --cargo-profile mutants --no-run --workspace --lib
-      - run: |
-          python scripts/mutants-in-diff.py HEAD^1 2 \
-            --windows-only \
-            --copy-target \
-            --max-mutants "${{ needs.plan.outputs.max_mutants }}" \
+      - name: pre-warm mutants target directory with matching features for --copy-target
+        run: |
+          rm -rf target/debug
+          cargo nextest run --cargo-profile mutants --no-run --workspace --lib --features "$PREWARM_FEATURES"
+      - env:
+          MUTANT_FILES: ${{ inputs.files }}
+        run: |
+          args=(
+            "$BASE" 2
+            --windows-only
+            --copy-target
+            --max-mutants "${{ needs.plan.outputs.max_mutants }}"
             --seed "${{ needs.plan.outputs.seed }}"
+          )
+          if [ -n "$MUTANT_FILES" ]; then
+            read -ra file_globs <<< "$MUTANT_FILES"
+            for glob in "${file_globs[@]}"; do
+              args+=(--file "$glob")
+            done
+          fi
+          python scripts/mutants-in-diff.py "${args[@]}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
