@@ -65,26 +65,26 @@ with tempfile.TemporaryDirectory(prefix="elmdb-erofs-mutation-") as temporary:
         archive.extractall(root)
     source = root / "crates/elmdb-storage/src/durability.rs"
     code = source.read_text()
-    target = """            let lock_res = if self.read_only {
-                self.vfs.lock_file_shared_if_exists(&self.sidecar_lock_path)
-            } else {
-                self.vfs.lock_file(&self.sidecar_lock_path).map(Some)
-            };
-            match lock_res {
-                Ok(guard) => guard,
-                Err(StorageError::Io(ref e))
-                    if self.read_only
-                        && matches!(
-                            e.kind(),
-                            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-                        ) =>
-                {
-                    None
-                }
-                Err(err) => return Err(err),
-            }"""
-    replacement = """            // Deliberate negative-control mutation: force writable sidecar lock creation on read_only opens.
-            self.vfs.lock_file(&self.sidecar_lock_path).map(Some)?"""
+    target = """        let lock_res = if self.read_only {
+            self.vfs.lock_file_shared_if_exists(&self.sidecar_lock_path)
+        } else {
+            self.vfs.lock_file(&self.sidecar_lock_path).map(Some)
+        };
+        match lock_res {
+            Ok(guard) => Ok(guard),
+            Err(StorageError::Io(ref e))
+                if self.read_only
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                    ) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }"""
+    replacement = """        // Deliberate negative-control mutation: force writable sidecar lock creation on read_only opens.
+        self.vfs.lock_file(&self.sidecar_lock_path).map(Some)"""
     assert code.count(target) == 1, "expected exact sidecar lock block in durability.rs"
     source.write_text(code.replace(target, replacement))
     negative = mounted(executable(root, {**os.environ, "CARGO_TARGET_DIR": scratch_target}))

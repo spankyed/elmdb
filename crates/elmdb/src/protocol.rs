@@ -340,7 +340,7 @@ impl From<&RecoveryReport> for OpenReport {
             RecoveryStatus::Clean => "clean",
             RecoveryStatus::SameBootUnsyncedTail => "sameBootUnsyncedTail",
             RecoveryStatus::RebootVerified => "rebootVerified",
-            RecoveryStatus::UnsyncedAfterReboot => "unsyncedAfterReboot",
+            RecoveryStatus::RebootRolledBack => "rebootRolledBack",
         };
         Self {
             status: status.to_owned(),

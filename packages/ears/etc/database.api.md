@@ -137,8 +137,6 @@ export type DurabilityMode = 'strict' | 'grouped' | 'unsafe';
 // @public
 export interface EarsAdmin {
     // (undocumented)
-    acknowledgeRestore(): void;
-    // (undocumented)
     backup(targetDir: string, overwriteBackup?: boolean): void;
     // (undocumented)
     backupAsync(targetDir: string, overwriteBackup?: boolean): Promise<void>;
@@ -182,6 +180,10 @@ export interface EarsAdmin {
     setSchema(schema: Schema): SchemaChange;
     // (undocumented)
     stats(): DatabaseStats;
+    // (undocumented)
+    sync(): void;
+    // (undocumented)
+    syncAsync(): Promise<void>;
 }
 
 // @public
@@ -198,8 +200,6 @@ export interface EarsClock {
 export interface EarsDatabase {
     // (undocumented)
     abortWatchRun(watchId: number, requeueDirty: boolean, nowMs?: number | undefined | null): boolean;
-    // (undocumented)
-    acknowledgeRestore(): void;
     // (undocumented)
     backup(targetDir: string, overwriteBackup?: boolean | undefined | null): void;
     // (undocumented)
@@ -280,6 +280,10 @@ export interface EarsDatabase {
     stats(): DatabaseStats;
     // (undocumented)
     stopWatches(): void;
+    // (undocumented)
+    sync(): void;
+    // (undocumented)
+    syncAsync(): Promise<void>;
     // (undocumented)
     tickWatches(nowMs?: number | undefined | null): WatchTick;
     // (undocumented)

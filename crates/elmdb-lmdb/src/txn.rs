@@ -79,31 +79,7 @@ impl KvRead for LmdbRoTxn<'_> {
     }
 
     fn freelist_pages(&self) -> Result<u64, StorageError> {
-        // LMDB `FREE_DBI` is always DBI 0 with `MDB_INTEGERKEY` txnid keys and `MDB_IDL` values
-        // whose first native `usize` word is the count of freed page numbers for that transaction.
-        // SAFETY: `self.txn` is a live read-only `MDB_txn` valid for `&self`, and DBI `0` (`FREE_DBI`)
-        // is always open in every LMDB environment.
-        let mut cur = unsafe {
-            LmdbCursor::open(
-                self.txn.as_ptr(),
-                0,
-                DbFlags::INTEGER_KEY,
-                self.inner.current_map_size(),
-                self.inner.max_dbs,
-            )?
-        };
-        let word = std::mem::size_of::<usize>();
-        let mut pages = 0u64;
-        let mut step = cur.first()?;
-        while let Some((_, val)) = step {
-            if let Some(head) = val.get(..word) {
-                let mut arr = [0u8; std::mem::size_of::<usize>()];
-                arr.copy_from_slice(head);
-                pages = pages.saturating_add(usize::from_ne_bytes(arr) as u64);
-            }
-            step = cur.next()?;
-        }
-        Ok(pages)
+        count_freelist_pages_raw(self.txn.as_ptr(), self.inner.current_map_size(), self.inner.max_dbs)
     }
 
     fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
@@ -111,13 +87,38 @@ impl KvRead for LmdbRoTxn<'_> {
     }
 }
 
+/// Scans LMDB's built-in `FREE_DBI` (DBI 0) inside a live `MDB_txn` and sums all freed page counts.
+pub(crate) fn count_freelist_pages_raw(
+    raw_txn: *mut ffi::MDB_txn,
+    map_size: usize,
+    max_dbs: u32,
+) -> Result<u64, StorageError> {
+    // LMDB `FREE_DBI` is always DBI 0 with `MDB_INTEGERKEY` txnid keys and `MDB_IDL` values
+    // whose first native `usize` word is the count of freed page numbers for that transaction.
+    // SAFETY: Caller passes a live `MDB_txn`, and DBI `0` (`FREE_DBI`) is always open in LMDB.
+    let mut cur = unsafe { LmdbCursor::open(raw_txn, 0, DbFlags::INTEGER_KEY, map_size, max_dbs)? };
+    let word = std::mem::size_of::<usize>();
+    let mut pages = 0u64;
+    let mut step = cur.first()?;
+    while let Some((_, val)) = step {
+        if let Some(head) = val.get(..word) {
+            let mut arr = [0u8; std::mem::size_of::<usize>()];
+            arr.copy_from_slice(head);
+            pages = pages.saturating_add(usize::from_ne_bytes(arr) as u64);
+        }
+        step = cur.next()?;
+    }
+    Ok(pages)
+}
+
 /// Exclusive read-write LMDB transaction supporting native LIFO nested savepoints
 /// without `transmute` to `'static`.
 ///
 /// Field drop order ensures:
 /// 1. `Drop::drop` aborts all `MDB_txn` handles and decrements `active_rw_txns`,
-/// 2. `map_guard` releases L2 `MapGate`,
-/// 3. `inner` drops the `Arc<LmdbEnvInner>` last (matching `LmdbRoTxn`).
+/// 2. `_macos_writer_lock` releases `writer.lock` `flock` strictly AFTER LMDB releases `me_wmutex`,
+/// 3. `map_guard` releases L2 `MapGate`,
+/// 4. `inner` drops the `Arc<LmdbEnvInner>` last (matching `LmdbRoTxn`).
 pub struct LmdbRwTxn<'env> {
     /// Index 0 is the root `MDB_txn`; indices `1..` are active nested savepoint child txns.
     /// Every operation targets `*stack.last().unwrap()`.
@@ -132,6 +133,10 @@ pub struct LmdbRwTxn<'env> {
     pending_dbis: Vec<(String, ffi::MDB_dbi, DbFlags)>,
     /// Whether this transaction currently holds an `inner.active_rw_txns` count.
     counted_active_rw: bool,
+    /// On macOS, holds kernel-released `flock(LOCK_EX)` on `writer.lock` for the full write txn
+    /// so `SIGKILL` mid-write releases the lock and lets the next writer reset LMDB's POSIX semaphore.
+    #[cfg(target_os = "macos")]
+    macos_writer_lock: Option<std::fs::File>,
     /// L2 `MapGate` read guard proving the env mmap cannot be unmapped while this txn is live.
     map_guard: Option<LmdbMapReadGuard>,
     inner: Arc<LmdbEnvInner>,
@@ -153,6 +158,9 @@ impl<'env> LmdbRwTxn<'env> {
     fn begin_from_inner(inner: Arc<LmdbEnvInner>, map_guard: LmdbMapReadGuard) -> Result<Self, StorageError> {
         inner.assert_map_guard(&map_guard)?;
         inner.check_map_ok()?;
+        if inner.config.read_only {
+            return Err(StorageError::ReadOnly);
+        }
         // Briefly acquire L4 `dbis.write()` (valid L2 -> L3 -> L4 order) to wait for any in-flight
         // `ensure_subdbs_open()` and mark `active_rw_txns` before releasing L4 so readers are never
         // blocked while waiting on LMDB's writer lock in `mdb_txn_begin(..., 0)`.
@@ -160,9 +168,17 @@ impl<'env> LmdbRwTxn<'env> {
             let _dbi_guard = inner.dbis.write();
             inner.active_rw_txns.fetch_add(1, Ordering::AcqRel);
         }
+        #[cfg(target_os = "macos")]
+        let macos_writer_lock = match crate::env::acquire_macos_writer_flock_and_recover(&inner) {
+            Ok(lock) => Some(lock),
+            Err(err) => {
+                inner.active_rw_txns.fetch_sub(1, Ordering::Release);
+                return Err(err);
+            }
+        };
         let mut raw: *mut ffi::MDB_txn = ptr::null_mut();
-        // SAFETY: `inner.env` is open and protected by L2 `map_guard`; `parent = null` opens a root RW txn.
-        let rc = unsafe { ffi::mdb_txn_begin(inner.env.as_ptr(), ptr::null_mut(), 0, &mut raw) };
+        // SAFETY: `inner.env_ptr()` is open and protected by L2 `map_guard`; `parent = null` opens a root RW txn.
+        let rc = unsafe { ffi::mdb_txn_begin(inner.env_ptr(), ptr::null_mut(), 0, &mut raw) };
         if rc != ffi::MDB_SUCCESS {
             inner.active_rw_txns.fetch_sub(1, Ordering::Release);
             return Err(map_mdb_err(rc, inner.current_map_size(), inner.max_dbs));
@@ -176,6 +192,8 @@ impl<'env> LmdbRwTxn<'env> {
             dirty_stack: vec![false],
             pending_dbis: Vec::new(),
             counted_active_rw: true,
+            #[cfg(target_os = "macos")]
+            macos_writer_lock,
             map_guard: Some(map_guard),
             inner,
             _env: PhantomData,
@@ -262,8 +280,8 @@ pub(crate) fn open_subdb_existing_raw(
     // Check exact MVCC visibility in `raw_txn`'s snapshot via `MAIN_DBI` before touching DBI handles.
     let mut k = ffi::MDB_val { mv_size: name.len(), mv_data: name.as_ptr() as *mut libc::c_void };
     let mut v = ffi::MDB_val { mv_size: 0, mv_data: ptr::null_mut() };
-    // SAFETY: `raw_txn` and `inner.main_dbi` are live; `k` points to readable UTF-8 bytes.
-    let rc = unsafe { ffi::mdb_get(raw_txn, inner.main_dbi, &mut k, &mut v) };
+    // SAFETY: `raw_txn` and `inner.main_dbi()` are live; `k` points to readable UTF-8 bytes.
+    let rc = unsafe { ffi::mdb_get(raw_txn, inner.main_dbi(), &mut k, &mut v) };
     match rc {
         ffi::MDB_SUCCESS => {}
         ffi::MDB_NOTFOUND => return Ok(None),
@@ -312,8 +330,8 @@ impl KvWrite for LmdbRwTxn<'_> {
 
         let mut existed_k = ffi::MDB_val { mv_size: name.len(), mv_data: name.as_ptr() as *mut libc::c_void };
         let mut existed_v = ffi::MDB_val { mv_size: 0, mv_data: ptr::null_mut() };
-        // SAFETY: `active_raw()` and `self.inner.main_dbi` are live; `existed_k` points to readable UTF-8 bytes.
-        let existed = unsafe { ffi::mdb_get(self.active_raw(), self.inner.main_dbi, &mut existed_k, &mut existed_v) }
+        // SAFETY: `active_raw()` and `self.inner.main_dbi()` are live; `existed_k` points to readable UTF-8 bytes.
+        let existed = unsafe { ffi::mdb_get(self.active_raw(), self.inner.main_dbi(), &mut existed_k, &mut existed_v) }
             == ffi::MDB_SUCCESS;
 
         let cname =
@@ -416,8 +434,8 @@ impl KvWrite for LmdbRwTxn<'_> {
     fn begin_savepoint(&mut self) -> Result<u32, StorageError> {
         let parent = self.active_raw();
         let mut child: *mut ffi::MDB_txn = ptr::null_mut();
-        // SAFETY: `self.inner.env` is open and `parent` is the currently active write `MDB_txn`.
-        let rc = unsafe { ffi::mdb_txn_begin(self.inner.env.as_ptr(), parent, 0, &mut child) };
+        // SAFETY: `self.inner.env_ptr()` is open and `parent` is the currently active write `MDB_txn`.
+        let rc = unsafe { ffi::mdb_txn_begin(self.inner.env_ptr(), parent, 0, &mut child) };
         if rc != ffi::MDB_SUCCESS {
             return Err(map_mdb_err(rc, self.inner.current_map_size(), self.inner.max_dbs));
         }
@@ -514,6 +532,8 @@ impl KvWrite for LmdbRwTxn<'_> {
                 cache.insert_id(dbi, flags);
             }
         }
+        #[cfg(target_os = "macos")]
+        drop(self.macos_writer_lock.take());
         let map_guard = self.map_guard.take().expect("map_guard present until commit");
         Ok((CommitReceipt { txnid, roots_sha256: [0u8; 32] }, map_guard))
     }
@@ -779,7 +799,7 @@ mod tests {
             let mut raw_v = to_mdb_val(b"not_a_subdb");
             // SAFETY: `rw.active_raw()` is an active LMDB write transaction on this thread and
             // `raw_k`/`raw_v` point to valid local byte slices for the duration of `mdb_put`.
-            let rc = unsafe { ffi::mdb_put(rw.active_raw(), store.inner().main_dbi, &mut raw_k, &mut raw_v, 0) };
+            let rc = unsafe { ffi::mdb_put(rw.active_raw(), store.inner().main_dbi(), &mut raw_k, &mut raw_v, 0) };
             assert_eq!(rc, ffi::MDB_SUCCESS);
             let (_, mg) = rw.commit_raw().unwrap();
             drop(mg);
@@ -962,6 +982,16 @@ mod tests {
 
             let recovered_ro = store.begin_read().expect("stale reader slot must be reclaimed on MDB_READERS_FULL");
             drop(recovered_ro);
+
+            // Also verify `LmdbStore::reader_check()` directly reclaims 1 stale slot (kills `Ok(0)`/`Ok(-1)` mutants).
+            let status2 = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "txn::tests::batch_a_stale_reader_child_helper", "--ignored", "--nocapture"])
+                .env("ELMDB_STALE_READER_DIR", tmp.path())
+                .status()
+                .unwrap();
+            assert!(status2.success(), "second stale reader child helper failed");
+            assert_eq!(store.reader_check().unwrap(), 1, "reader_check must report 1 reclaimed stale slot");
+            assert_eq!(store.reader_check().unwrap(), 0, "second reader_check must report 0 stale slots");
         }
     }
 

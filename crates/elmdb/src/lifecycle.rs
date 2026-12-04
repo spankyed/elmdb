@@ -250,7 +250,17 @@ impl<T> DbLifecycle<T> {
         };
 
         let outcome = if !drained {
-            drop(taken);
+            if skip_drain
+                && !propagate_sync_err
+                && !read_only
+                && let Some(handle) = taken
+            {
+                // `close_at_exit` while the calling thread's own write transaction was just aborted:
+                // flush previously committed writes safely without blocking on our own stack OpGuard.
+                let _ = on_drained_close(handle);
+            } else {
+                drop(taken);
+            }
             if read_only {
                 Err(ElmdbError::new(
                     ErrorCode::DatabaseLocked,
@@ -328,5 +338,31 @@ mod unit_tests {
             lc_max.close(Some(Duration::MAX), true, false, false, || {}, |_| Ok(())).unwrap();
         });
         lc_max.close(Some(Duration::MAX), true, false, false, || {}, |_| Ok(())).unwrap();
+
+        // `skip_drain == true` invokes `on_drained_close` ONLY when `!propagate_sync_err && !read_only`.
+        for (propagate_sync_err, read_only, expect_called) in
+            [(false, false, true), (true, false, false), (false, true, false)]
+        {
+            let lc = DbLifecycle::new(99usize);
+            let _active = lc.enter_op().unwrap();
+            let called = Arc::new(elmdb_storage::locks::sync::AtomicBool::new(false));
+            let c = Arc::clone(&called);
+            let _ = lc.close(
+                Some(Duration::ZERO),
+                propagate_sync_err,
+                read_only,
+                true,
+                || {},
+                move |_| {
+                    c.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                called.load(Ordering::SeqCst),
+                expect_called,
+                "propagate_sync_err={propagate_sync_err}, read_only={read_only}"
+            );
+        }
     }
 }

@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use rustc_hash::FxHashMap;
@@ -23,7 +23,7 @@ use elmdb_projections::{
     BuildPolicy, BuildState, IndexStatus as ProjIndexStatus, ProjectionRegistry, rank, state::read_build_state,
 };
 use elmdb_query::{EdgeDir, ExecBudgets, LogicalPlan, QueryEngine, QueryOutput};
-use elmdb_storage::locks::sync::{AtomicU64, Mutex, Ordering};
+use elmdb_storage::locks::sync::{AtomicU64, Condvar, Mutex, Ordering};
 use elmdb_storage::{DbFlags, DurabilityMode, KvCursor, KvRead, OsVfs, SystemClock};
 use elmdb_vec::{
     DEFAULT_DRAIN_BATCH, PENDING_BACKPRESSURE_THRESHOLD, VectorProjection, drain_pending_batch_with_receipt,
@@ -136,6 +136,9 @@ fn try_with_active_txns<R>(f: impl FnOnce(&RefCell<FxHashMap<u64, ActiveTxnSlot>
     Some(ACTIVE_TXNS.with(f))
 }
 
+/// Default periodic sync interval for `DurabilityMode::Grouped` (`250 ms`).
+pub const DEFAULT_GROUP_COMMIT_INTERVAL: Duration = Duration::from_millis(250);
+
 /// Options for opening a `Database`.
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
@@ -147,6 +150,10 @@ pub struct OpenOptions {
     pub max_readers: Option<u32>,
     pub plan_cache_capacity: usize,
     pub watch_turn_slice_ms: u64,
+    /// Periodic durability sync interval when `durability == DurabilityMode::Grouped` (`Duration::ZERO` disables timer).
+    pub group_commit_interval: Duration,
+    /// Optional minimum retained freelist bytes ceiling in `Grouped` mode (`max(min, file_size / 4)`).
+    pub freelist_backpressure_min_bytes: Option<u64>,
 }
 
 impl Default for OpenOptions {
@@ -160,7 +167,84 @@ impl Default for OpenOptions {
             max_readers: None,
             plan_cache_capacity: elmdb_query::DEFAULT_PLAN_CACHE_CAP,
             watch_turn_slice_ms: elmdb_invalidation::DEFAULT_TURN_SLICE_MS,
+            group_commit_interval: DEFAULT_GROUP_COMMIT_INTERVAL,
+            freelist_backpressure_min_bytes: None,
         }
+    }
+}
+
+struct GroupedSyncWorker {
+    mu: Arc<Mutex<bool>>,
+    cv: Arc<Condvar>,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl GroupedSyncWorker {
+    fn start(lifecycle: Weak<DbLifecycle<EngineHandle>>, interval: Duration) -> Option<Self> {
+        let mu = Arc::new(Mutex::new(false));
+        let cv = Arc::new(Condvar::new());
+        let t_mu = Arc::clone(&mu);
+        let t_cv = Arc::clone(&cv);
+        let builder = std::thread::Builder::new().name("elmdb-group-sync".into());
+        let handle = builder
+            .spawn(move || {
+                loop {
+                    {
+                        let guard = t_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if *guard {
+                            break;
+                        }
+                        let (guard, _) =
+                            t_cv.wait_timeout(guard, interval).unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if *guard {
+                            break;
+                        }
+                    }
+                    let Some(lc) = lifecycle.upgrade() else {
+                        break;
+                    };
+                    let Ok(eng) = lc.enter_op() else {
+                        break;
+                    };
+                    match eng.gate().has_unsynced_commits() {
+                        Ok(true) => {
+                            if eng.sync().is_err() {
+                                // Gate is now poisoned; stop periodic syncs cleanly.
+                                break;
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(_) => break,
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { mu, cv, handle: Mutex::new(Some(handle)) })
+    }
+
+    fn signal_stop(&self) {
+        let mut stopped = self.mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *stopped = true;
+        self.cv.notify_all();
+    }
+
+    fn join(&self) {
+        if let Some(handle) = self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn shutdown(&self, join: bool) {
+        self.signal_stop();
+        if join {
+            self.join();
+        }
+    }
+}
+
+impl Drop for GroupedSyncWorker {
+    fn drop(&mut self) {
+        self.shutdown(true);
     }
 }
 
@@ -187,7 +271,8 @@ pub enum PrimaryRecord {
 /// once active operations drain, releasing macOS LMDB named POSIX semaphores.
 pub struct Database {
     id: u64,
-    lifecycle: DbLifecycle<EngineHandle>,
+    lifecycle: Arc<DbLifecycle<EngineHandle>>,
+    grouped_sync: Option<GroupedSyncWorker>,
     registry: Arc<ProjectionRegistry<LmdbStore, OsVfs>>,
     query_engine: QueryEngine,
     hub: LiveQueryHub,
@@ -241,22 +326,34 @@ impl Database {
         if let Some(mr) = opts.max_readers {
             lmdb_cfg.max_readers = mr;
         }
-        let store = LmdbStore::open(&dir, lmdb_cfg)?;
+        let boot_id = elmdb_lmdb::platform_boot_id();
+        let store = LmdbStore::open_for_durability(&dir, lmdb_cfg, boot_id, opts.durability)?;
         let registry = Arc::new(ProjectionRegistry::new(opts.build_policy).with_external(Arc::new(VectorProjection)));
         let (engine, report) = Engine::open_with_options(
             store,
-            OsVfs::with_boot_id(elmdb_lmdb::platform_boot_id()),
+            OsVfs::with_boot_id(boot_id),
             SystemClock::default(),
             dir.clone(),
             opts.durability,
             Arc::clone(&registry) as _,
             opts.read_only,
         )?;
+        if let Some(min_bytes) = opts.freelist_backpressure_min_bytes {
+            engine.gate().set_freelist_backpressure_min_bytes(min_bytes);
+        }
         let hub = LiveQueryHub::from_engine(&engine, opts.watch_turn_slice_ms)?;
+        let lifecycle = Arc::new(DbLifecycle::new(engine));
+        let grouped_sync =
+            if !opts.read_only && opts.durability == DurabilityMode::Grouped && !opts.group_commit_interval.is_zero() {
+                GroupedSyncWorker::start(Arc::downgrade(&lifecycle), opts.group_commit_interval)
+            } else {
+                None
+            };
 
         Ok(Self {
             id: NEXT_DB_ID.fetch_add(1, Ordering::Relaxed),
-            lifecycle: DbLifecycle::new(engine),
+            lifecycle,
+            grouped_sync,
             registry,
             query_engine: QueryEngine::new(opts.plan_cache_capacity),
             hub,
@@ -377,14 +474,6 @@ impl Database {
 
     pub fn open_report(&self) -> &OpenReport {
         &self.open_report
-    }
-
-    pub fn acknowledge_restore(&self) -> Result<()> {
-        let eng = self.enter_op()?;
-        self.require_writable()?;
-        self.forbid_inside_txn("acknowledgeRestore")?;
-        eng.acknowledge_restore()?;
-        Ok(())
     }
 
     pub fn registry(&self) -> &Arc<ProjectionRegistry<LmdbStore, OsVfs>> {
@@ -1548,6 +1637,16 @@ impl Database {
         Ok(more)
     }
 
+    /// Flushes LMDB pages and seals `synced.v2` durably WITHOUT draining deferred index builds,
+    /// HNSW pending queues, or PageRank push queues — cheap, predictable durability sync.
+    pub fn sync(&self) -> Result<()> {
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("sync")?;
+        self.require_writable()?;
+        eng.sync()?;
+        Ok(())
+    }
+
     /// Completes all pending deferred index builds, HNSW pending queues, PageRank push queues, notifies watches
     /// immediately per committed maintenance chunk, and fsyncs cleanly.
     pub fn flush(&self) -> Result<()> {
@@ -1835,7 +1934,7 @@ impl Database {
         // Acquire sibling run-lock FIRST so `cleanup` drops BEFORE `_run_lock` (reverse drop order)
         // and no concurrent backup's stray sweep can ever touch our in-flight `-tmp`/`-old` dirs.
         let run_lock = crate::fs_publish::BackupRunLock::acquire(parent, pid, nonce)?;
-        crate::fs_publish::cleanup_stray_backup_dirs(parent, Some(run_lock.run_key()));
+        crate::fs_publish::cleanup_stray_backup_dirs(parent, Some(target), Some(run_lock.run_key()));
 
         let staging = parent.join(format!(".elmdb-backup-tmp-{pid}-{nonce}"));
         let mut cleanup = DirCleanupGuard(Some(staging.clone()));
@@ -1902,8 +2001,15 @@ impl Database {
         // Release host hook closures even on panic unwind to break any
         // `Database -> host_hooks -> Arc<Database>` reference cycles on closed handles.
         let _clear_hooks = ClearHostHooksOnDrop(&self.host_hooks);
+        // Signal the periodic Grouped sync worker to stop without blocking so `close_within(Some(timeout))`
+        // strictly honors `timeout` even if the worker is currently blocked inside `eng.sync()` waiting
+        // on an active writer; `lifecycle.close` drains the worker's `OpGuard` within `timeout`, and we
+        // only join the thread after drain succeeds (and never during `close_at_exit`).
+        if let Some(ref worker) = self.grouped_sync {
+            worker.signal_stop();
+        }
         let read_only = self.read_only;
-        self.lifecycle.close(
+        let close_res = self.lifecycle.close(
             timeout,
             propagate_sync_err,
             read_only,
@@ -1914,7 +2020,14 @@ impl Database {
                 drop(eng);
                 sync_res
             },
-        )
+        );
+        if close_res.is_ok()
+            && propagate_sync_err
+            && let Some(ref worker) = self.grouped_sync
+        {
+            worker.join();
+        }
+        close_res
     }
 
     /// Restores retired `__archived_*` declared field definitions and values during lossless `dump::load`.
@@ -2741,7 +2854,7 @@ mod tests {
         assert_eq!(read_body, "from_db2");
         assert!(db1.get_row("copied").unwrap().is_some());
 
-        // 3. Item 1.3: `Database::backup_into` refuses to seal a Clean backup over an `UnsyncedAfterReboot` DB!
+        // 3. Removing `synced.v2` on a non-empty DB fails closed with `Corrupted` (zero silent laundering).
         let dir3 = tempfile::tempdir().unwrap();
         {
             let db3 = Database::open(
@@ -2753,22 +2866,12 @@ mod tests {
             db3.flush().unwrap();
             db3.close().unwrap();
         }
-        // Simulate unacknowledged reboot by removing sidecar while DB has committed txns.
         fs::remove_file(dir3.path().join(elmdb_storage::SYNC_SIDECAR_NAME)).unwrap();
-        let db3 =
+        let err =
             Database::open(dir3.path(), OpenOptions { durability: DurabilityMode::Grouped, ..OpenOptions::default() })
-                .unwrap();
-        assert_eq!(db3.open_report().status, "unsyncedAfterReboot");
-        let bak_dir = tempfile::tempdir().unwrap();
-        let bak_target = bak_dir.path().join("bak");
-        let bak_err = db3.backup_into(&bak_target, BackupInto::New).unwrap_err();
-        assert_eq!(bak_err.code, ErrorCode::DurabilityFailed);
-        assert!(!bak_target.exists(), "failed backup must not publish target directory");
-
-        // After `acknowledge_restore()`, `backup_into` succeeds!
-        db3.acknowledge_restore().unwrap();
-        db3.backup_into(&bak_target, BackupInto::New).unwrap();
-        assert!(bak_target.join("data.mdb").exists());
+                .err()
+                .expect("missing sidecar on non-empty DB must fail closed");
+        assert_eq!(err.code, ErrorCode::Corrupted);
     }
 
     #[test]
@@ -3069,6 +3172,45 @@ mod tests {
         assert!(db.stats().unwrap().map_size_bytes > initial_map, "map must grow during coalesced strict batch");
         assert!(db.get_row("b0").unwrap().is_some());
         assert!(db.get_row("b1").unwrap().is_some());
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn grouped_sync_worker_signal_stop_join_shutdown_and_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Database::open(
+            tmp.path(),
+            OpenOptions {
+                durability: DurabilityMode::Grouped,
+                group_commit_interval: Duration::ZERO,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1. `signal_stop()` + `join()` wakes a 60s sleeping worker promptly and clears `handle`.
+        let w1 = GroupedSyncWorker::start(Arc::downgrade(&db.lifecycle), Duration::from_secs(60)).unwrap();
+        let t0 = std::time::Instant::now();
+        w1.signal_stop();
+        w1.join();
+        assert!(t0.elapsed() < Duration::from_secs(5), "signal_stop must wake sleeping worker immediately");
+        assert!(w1.handle.lock().unwrap().is_none(), "join must take and join thread handle");
+
+        // 2. `shutdown(true)` wakes and joins a 60s sleeping worker promptly.
+        let w2 = GroupedSyncWorker::start(Arc::downgrade(&db.lifecycle), Duration::from_secs(60)).unwrap();
+        let t1 = std::time::Instant::now();
+        w2.shutdown(true);
+        assert!(t1.elapsed() < Duration::from_secs(5), "shutdown(true) must wake and join worker");
+        assert!(w2.handle.lock().unwrap().is_none());
+
+        // 3. `Drop` wakes and joins a 60s sleeping worker promptly (verified via `Arc::strong_count` on `mu`).
+        let w3 = GroupedSyncWorker::start(Arc::downgrade(&db.lifecycle), Duration::from_secs(60)).unwrap();
+        let mu_probe = Arc::downgrade(&w3.mu);
+        let t2 = std::time::Instant::now();
+        drop(w3);
+        assert!(t2.elapsed() < Duration::from_secs(5), "Drop must wake and join worker");
+        assert_eq!(mu_probe.strong_count(), 0, "worker thread must have exited before Drop returned");
+
         db.close().unwrap();
     }
 }

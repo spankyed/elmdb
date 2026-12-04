@@ -26,6 +26,17 @@ impl SubDbHandle {
     }
 }
 
+/// Exact byte length of a 64-bit LMDB `MDB_meta` struct (excluding the 16-byte `MDB_page` header).
+pub const SEALED_META_BYTES: usize = 136;
+
+/// Complete LMDB meta-page payload sealed inside `synced.v2` so post-reboot recovery can
+/// automatically rewrite both LMDB meta pages back to the exact last durable snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SealedMeta {
+    pub page_size: u32,
+    pub raw_meta: [u8; SEALED_META_BYTES],
+}
+
 /// Metadata returned when a write transaction commits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommitReceipt {
@@ -202,6 +213,31 @@ pub trait KvStore: Send + Sync {
     fn active_receipt(&self) -> Result<CommitReceipt, StorageError> {
         Ok(CommitReceipt { txnid: self.last_txnid()?, roots_sha256: self.roots_sha256()? })
     }
+    /// Reads a torn-safe `(CommitReceipt, Option<SealedMeta>)` for sealing into `synced.v2`.
+    fn active_receipt_with_meta(&self) -> Result<(CommitReceipt, Option<SealedMeta>), StorageError> {
+        Ok((self.active_receipt()?, None))
+    }
+    /// Rolls back both on-disk LMDB meta pages (or simulated store meta pages) to `slot` under
+    /// exclusive L2 `MapWriteGuard`, fsyncing `data.mdb` and reopening/refreshing the store view.
+    fn rollback_to_sealed_meta(
+        &self,
+        _map_guard: &Self::MapWriteGuard<'_>,
+        _slot: &crate::durability::SyncSlot,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "rollback_to_sealed_meta is not supported by this storage backend",
+        )))
+    }
+    /// Returns `true` if the store already rolled back `data.mdb` meta pages to the durable seal
+    /// prior to opening the environment (e.g., to repair a torn newer meta page or past-EOF root).
+    fn was_pre_open_rolled_back(&self) -> bool {
+        false
+    }
+    /// Returns `(retained_freelist_bytes, file_size_bytes)` for `Grouped`-mode freelist backpressure.
+    fn freelist_bytes_for_backpressure(&self, _map_guard: &Self::MapReadGuard) -> Result<(u64, u64), StorageError> {
+        Ok((0, 0))
+    }
     fn map_size(&self) -> usize;
     fn page_size(&self) -> usize;
     /// Writes a consistent compacted copy of the store into `target_dir` and returns the copied file's receipt.
@@ -210,6 +246,13 @@ pub trait KvStore: Send + Sync {
             std::io::ErrorKind::Unsupported,
             "copy_compacted is not supported by this storage backend",
         )))
+    }
+    /// Writes a consistent compacted copy into `target_dir` and returns both receipt and `SealedMeta`.
+    fn copy_compacted_with_meta(
+        &self,
+        target_dir: &std::path::Path,
+    ) -> Result<(CommitReceipt, Option<SealedMeta>), StorageError> {
+        Ok((self.copy_compacted(target_dir)?, None))
     }
 }
 
@@ -288,5 +331,150 @@ mod kv_read_default_tests {
     fn default_kv_read_is_read_only_is_false() {
         assert!(!DummyRw.is_read_only());
         assert_eq!(DummyRw.freelist_pages().unwrap(), 0);
+    }
+
+    struct DummyStore;
+    impl KvWrite for DummyRw {
+        type MapReadGuard = ();
+        fn open_subdb(&mut self, _name: &str, _flags: DbFlags) -> Result<SubDbHandle, StorageError> {
+            Ok(SubDbHandle::from_raw(0))
+        }
+        fn put(&mut self, _db: SubDbHandle, _key: &[u8], _val: &[u8]) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn put_no_overwrite(&mut self, _db: SubDbHandle, _key: &[u8], _val: &[u8]) -> Result<bool, StorageError> {
+            Ok(true)
+        }
+        fn del(&mut self, _db: SubDbHandle, _key: &[u8]) -> Result<bool, StorageError> {
+            Ok(false)
+        }
+        fn truncate(&mut self, _db: SubDbHandle) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn begin_savepoint(&mut self) -> Result<u32, StorageError> {
+            Ok(0)
+        }
+        fn commit_savepoint(&mut self, _depth: u32) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn abort_savepoint(&mut self, _depth: u32) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn savepoint_depth(&self) -> u32 {
+            0
+        }
+        fn commit_raw(self) -> Result<(CommitReceipt, Self::MapReadGuard), StorageError> {
+            Ok((CommitReceipt { txnid: 0, roots_sha256: [0; 32] }, ()))
+        }
+        fn abort(self) {}
+    }
+
+    impl KvStore for DummyStore {
+        type RoTxn<'a>
+            = DummyRw
+        where
+            Self: 'a;
+        type RwTxn<'a>
+            = DummyRw
+        where
+            Self: 'a;
+        type OwnedRwTxn = DummyRw;
+        type MapReadGuard = ();
+        type MapWriteGuard<'a>
+            = ()
+        where
+            Self: 'a;
+        type DurablePinToken<'a>
+            = ()
+        where
+            Self: 'a;
+        fn lock_map_read(&self) -> Self::MapReadGuard {}
+        fn lock_map_write(&self) -> Self::MapWriteGuard<'_> {}
+        fn prepare_durable_pin<'a>(
+            &'a self,
+            _map_guard: &'a Self::MapReadGuard,
+        ) -> Result<Self::DurablePinToken<'a>, StorageError> {
+            Ok(())
+        }
+        fn prepare_durable_pin_under_write<'a>(
+            &'a self,
+            _map_guard: &'a Self::MapWriteGuard<'_>,
+        ) -> Result<Self::DurablePinToken<'a>, StorageError> {
+            Ok(())
+        }
+        fn pin_txnid(_token: &Self::DurablePinToken<'_>) -> u64 {
+            0
+        }
+        fn install_durable_pin<'a>(&'a self, _token: Self::DurablePinToken<'a>) {}
+        fn lock_scope_id(&self) -> crate::locks::LockScopeId {
+            crate::locks::LockScopeId::DEFAULT
+        }
+        fn begin_read(&self) -> Result<Self::RoTxn<'_>, StorageError> {
+            Ok(DummyRw)
+        }
+        fn open_subdb_ro(
+            &self,
+            _txn: &Self::RoTxn<'_>,
+            _name: &str,
+            _flags: DbFlags,
+        ) -> Result<Option<SubDbHandle>, StorageError> {
+            Ok(None)
+        }
+        fn begin_write(&self, _map_guard: Self::MapReadGuard) -> Result<Self::RwTxn<'_>, StorageError> {
+            Ok(DummyRw)
+        }
+        fn begin_write_owned(&self, _map_guard: Self::MapReadGuard) -> Result<Self::OwnedRwTxn, StorageError> {
+            Ok(DummyRw)
+        }
+        fn sync(&self, _map_guard: &Self::MapReadGuard) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn sync_under_write(&self, _map_guard: &Self::MapWriteGuard<'_>) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn grow_map_locked(
+            &self,
+            _map_guard: &Self::MapWriteGuard<'_>,
+            _new_size: Option<usize>,
+            _pin_after: bool,
+        ) -> Result<usize, StorageError> {
+            Ok(4096)
+        }
+        fn adopt_resized_map_locked(
+            &self,
+            _map_guard: &Self::MapWriteGuard<'_>,
+            _pin_after: bool,
+        ) -> Result<usize, StorageError> {
+            Ok(4096)
+        }
+        fn last_txnid(&self) -> Result<u64, StorageError> {
+            Ok(0)
+        }
+        fn roots_sha256(&self) -> Result<[u8; 32], StorageError> {
+            Ok([0; 32])
+        }
+        fn map_size(&self) -> usize {
+            4096
+        }
+        fn page_size(&self) -> usize {
+            4096
+        }
+    }
+
+    #[test]
+    fn default_kv_store_rollback_and_backpressure_methods() {
+        let store = DummyStore;
+        let slot = crate::durability::SyncSlot {
+            seq: 0,
+            txnid: 0,
+            boot_id: crate::vfs::BootId([0; 16]),
+            roots_sha256: [0; 32],
+            sealed_meta: None,
+        };
+        assert!(matches!(
+            store.rollback_to_sealed_meta(&(), &slot),
+            Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::Unsupported
+        ));
+        assert_eq!(store.freelist_bytes_for_backpressure(&()).unwrap(), (0, 0));
     }
 }

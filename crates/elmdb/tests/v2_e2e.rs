@@ -939,7 +939,7 @@ fn review_regressions_atomic_batch_in_transact_lock_guards_noop_seq_cross_proc_a
     let dump_tmp = tmp.path().join("nope.json");
     db.transact_scoped(elmdb::TransactOptions::default(), || {
         // Forbidden methods inside transact must fail with InvalidArgument (zero deadlock / lock-order panic!)
-        assert_eq!(db.acknowledge_restore().unwrap_err().code, ErrorCode::InvalidArgument);
+        assert_eq!(db.sync().unwrap_err().code, ErrorCode::InvalidArgument);
         assert_eq!(db.stats().unwrap_err().code, ErrorCode::InvalidArgument);
         assert_eq!(db.check(None).unwrap_err().code, ErrorCode::InvalidArgument);
         assert_eq!(db.index_status().unwrap_err().code, ErrorCode::InvalidArgument);
@@ -2483,7 +2483,8 @@ fn batch_b_durability_close_readonly_and_atomic_publish() {
     let tmp = tempfile::tempdir().unwrap();
     let db_dir = tmp.path().join("db");
 
-    // 1. Create a DB with data in Grouped mode, flush, and remove `synced.v2` so reopen sees `unsyncedAfterReboot`.
+    // 1. Create a DB with data in Grouped mode, sync, and verify removing `synced.v2` on a non-empty
+    //    DB fails closed with `Corrupted` (and that a sealed copy recovers cleanly).
     {
         let db =
             Database::open(&db_dir, OpenOptions { durability: DurabilityMode::Grouped, ..Default::default() }).unwrap();
@@ -2494,31 +2495,19 @@ fn batch_b_durability_close_readonly_and_atomic_publish() {
             fields: vec![("title".into(), CanonicalValue::String("hello".into()))],
         }])
         .unwrap();
-        db.flush().unwrap();
+        db.sync().unwrap();
         db.close().unwrap();
     }
+    let saved_sidecar = std::fs::read(db_dir.join("synced.v2")).unwrap();
     std::fs::remove_file(db_dir.join("synced.v2")).unwrap();
 
-    // B1: Reopen observes `unsyncedAfterReboot`; `flush()` + `close()` MUST NOT silently seal `synced.v2`!
     {
-        let db =
-            Database::open(&db_dir, OpenOptions { durability: DurabilityMode::Grouped, ..Default::default() }).unwrap();
-        assert_eq!(db.open_report().status, "unsyncedAfterReboot");
-        db.flush().unwrap();
-        db.close().unwrap();
+        let err = Database::open(&db_dir, OpenOptions { durability: DurabilityMode::Grouped, ..Default::default() })
+            .err()
+            .expect("missing sidecar on non-empty DB must fail closed");
+        assert_eq!(err.code, ErrorCode::Corrupted);
     }
-    {
-        let db =
-            Database::open(&db_dir, OpenOptions { durability: DurabilityMode::Grouped, ..Default::default() }).unwrap();
-        assert_eq!(
-            db.open_report().status,
-            "unsyncedAfterReboot",
-            "close()/flush() without acknowledge_restore() must preserve unsyncedAfterReboot"
-        );
-        db.acknowledge_restore().unwrap();
-        db.close().unwrap();
-    }
-    // After explicit `acknowledge_restore()`, next open is `clean`!
+    std::fs::write(db_dir.join("synced.v2"), &saved_sidecar).unwrap();
     {
         let db =
             Database::open(&db_dir, OpenOptions { durability: DurabilityMode::Grouped, ..Default::default() }).unwrap();
@@ -3509,39 +3498,15 @@ fn pr268_cross_batch_transact_scoped_and_host_hook_map_full_autogrow() {
     g2.backup_into(&bak, BackupInto::New).unwrap();
     g2.close().unwrap();
 
-    // 9. `transact_scoped` MUST propagate a `grow_map` failure (e.g. `DurabilityFailed` when Grouped DB
-    //    has an unacknowledged reboot) instead of swallowing it and returning a misleading `Cancelled`!
+    // 9. Removing `synced.v2` on a non-empty Grouped DB fails closed with `Corrupted`.
     std::fs::remove_file(grp_dir.join("synced.v2")).unwrap();
-    let g3 = Database::open(
+    let err = Database::open(
         &grp_dir,
         OpenOptions { durability: DurabilityMode::Grouped, map_size: Some(512 * 1024), ..OpenOptions::default() },
     )
-    .unwrap();
-    assert_eq!(g3.open_report().status, "unsyncedAfterReboot");
-    let g3_big_len = usize::try_from(g3.stats().unwrap().map_size_bytes).unwrap() + 8 * 1024;
-    let g3_big_ops = vec![WireOp::Create {
-        type_name: "Blob".into(),
-        external_id: Some("unacked-big".into()),
-        fields: vec![("body".into(), CanonicalValue::Bytes(incompressible(g3_big_len, 5)))],
-    }];
-    let grow_err = g3
-        .transact_scoped(TransactOptions::default(), || -> Result<()> {
-            match g3.execute_batch(&g3_big_ops) {
-                Ok(_) => Ok(()),
-                Err(e) => {
-                    assert!(e.is_map_full(), "expected MapFull inside unacked transact, got {e:?}");
-                    Err(ElmdbError::new(ErrorCode::Cancelled, "host callback rethrew MapFull"))
-                }
-            }
-        })
-        .unwrap_err();
-    assert_eq!(
-        grow_err.code,
-        ErrorCode::DurabilityFailed,
-        "transact_scoped must propagate grow_map DurabilityFailed instead of swallowing it; got {grow_err:?}"
-    );
-    g3.acknowledge_restore().unwrap();
-    g3.close().unwrap();
+    .err()
+    .expect("missing sidecar on non-empty DB must fail closed");
+    assert_eq!(err.code, ErrorCode::Corrupted);
 }
 
 #[test]

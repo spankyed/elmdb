@@ -172,9 +172,7 @@ impl Op {
     #[inline(always)]
     pub(crate) fn in_scope<T>(&self, f: impl FnOnce() -> T) -> T {
         #[cfg(feature = "diagnostics")]
-        if let Some(live) = &self.live {
-            return live.span.in_scope(f);
-        }
+        let _entered = self.live.as_ref().map(|live| live.span.enter());
         f()
     }
 

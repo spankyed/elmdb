@@ -66,7 +66,6 @@ export interface EarsAdmin {
   readonly path: string;
   readonly readOnly: boolean;
   openReport(): OpenReport;
-  acknowledgeRestore(): void;
   setSchema(schema: Schema): SchemaChange;
   getSchema(): Schema;
   renameType(oldType: string, newType: string, rewriteIds?: boolean): number;
@@ -74,6 +73,8 @@ export interface EarsAdmin {
   renameRelation(oldRel: string, newRel: string): number;
   purgeArchived(typeName: string): number;
   driveBackgroundWork(maxEntities?: number): boolean;
+  sync(): void;
+  syncAsync(): Promise<void>;
   flush(): void;
   flushAsync(): Promise<void>;
   check(indexName?: string): CheckReport;
@@ -390,13 +391,6 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         throw toEarsError(error);
       }
     },
-    acknowledgeRestore(): void {
-      try {
-        db.acknowledgeRestore();
-      } catch (error) {
-        throw toEarsError(error);
-      }
-    },
     setSchema(schema: Schema): SchemaChange {
       try {
         return db.setSchema(schema);
@@ -461,6 +455,20 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         pump.notifyMutation();
       }
       return more;
+    },
+    sync(): void {
+      try {
+        db.sync();
+      } catch (error) {
+        throw toEarsError(error);
+      }
+    },
+    async syncAsync(): Promise<void> {
+      try {
+        await db.syncAsync();
+      } catch (error) {
+        throw toEarsError(error);
+      }
     },
     flush(): void {
       try {

@@ -43,7 +43,7 @@ def main() -> None:
         durability = root / "crates/elmdb-storage/src/durability.rs"
         code = durability.read_text()
         target = "self.store.install_durable_pin(tok);"
-        assert code.count(target) == 2, f"expected 2 install_durable_pin call sites, found {code.count(target)}"
+        assert code.count(target) == 3, f"expected 3 install_durable_pin call sites, found {code.count(target)}"
         durability.write_text(code.replace(target, "drop(tok); // deliberate negative-control mutation"))
 
         negative = run_test(

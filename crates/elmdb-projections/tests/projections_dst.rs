@@ -162,6 +162,8 @@ fn value_unique_unified_numeric_spill_and_long_string_uniqueness() {
 
     // Verify Int(5) and Float(5.0) live in the same posting bucket and range scan preserves 2^53 ordering.
     {
+        let k0 = engine.get_row("n-p53-0").unwrap().unwrap().key;
+        let k1 = engine.get_row("n-p53-1").unwrap().unwrap().key;
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let score_idx = schema.indexes.iter().find(|i| i.name == "by_score").unwrap();
         let db = engine.gate().open_subdb_ro(&txn, &score_idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
@@ -172,8 +174,6 @@ fn value_unique_unified_numeric_spill_and_long_string_uniqueness() {
 
         let range = value::scan_range(&txn, db, Some((&[&CanonicalValue::Int(p53)], true)), None, false, None).unwrap();
         assert_eq!(range.len(), 2);
-        let k0 = engine.get_row("n-p53-0").unwrap().unwrap().key;
-        let k1 = engine.get_row("n-p53-1").unwrap().unwrap().key;
         assert_eq!(range, vec![k0, k1]);
     }
 
@@ -245,19 +245,21 @@ fn icu_order_sv_locale_and_long_cut_tie_resolution() {
         ])
         .unwrap();
 
-    let (txn, schema) = engine.begin_read_pinned().unwrap();
-    let idx = schema.indexes.iter().find(|i| i.name == "title_order_sv").unwrap();
-    let IndexKind::Order { field, locale } = &idx.kind else { panic!("expected order") };
-    let db = engine.gate().open_subdb_ro(&txn, &idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
-    let cached = reg.collators().get_or_build(locale).unwrap();
-    assert!(order::stamp_matches(&txn, db, &cached).unwrap());
+    let (ordered, rev2) = {
+        let (txn, schema) = engine.begin_read_pinned().unwrap();
+        let idx = schema.indexes.iter().find(|i| i.name == "title_order_sv").unwrap();
+        let IndexKind::Order { field, locale } = &idx.kind else { panic!("expected order") };
+        let db = engine.gate().open_subdb_ro(&txn, &idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let cached = reg.collators().get_or_build(locale).unwrap();
+        assert!(order::stamp_matches(&txn, db, &cached).unwrap());
 
-    let ordered = order::scan_ordered(&txn, &engine.dbs(), db, &cached, *field, false, None).unwrap();
+        let ordered = order::scan_ordered(&txn, &engine.dbs(), db, &cached, *field, false, None).unwrap();
+        // Reverse top-2: should return n-oe, n-z!
+        let rev2 = order::scan_ordered(&txn, &engine.dbs(), db, &cached, *field, true, Some(2)).unwrap();
+        (ordered, rev2)
+    };
     let names: Vec<String> = ordered.iter().map(|&k| engine.resolve_ext_id(k).unwrap().unwrap()).collect();
     assert_eq!(names, vec!["n-a", "n-long-a", "n-long-b", "n-z", "n-oe"]);
-
-    // Reverse top-2: should return n-oe, n-z!
-    let rev2 = order::scan_ordered(&txn, &engine.dbs(), db, &cached, *field, true, Some(2)).unwrap();
     let rev_names: Vec<String> = rev2.iter().map(|&k| engine.resolve_ext_id(k).unwrap().unwrap()).collect();
     assert_eq!(rev_names, vec!["n-oe", "n-z"]);
 
@@ -304,52 +306,57 @@ fn bmw_full_text_matches_exhaustive_reference_and_prunes_blocks() {
     }
     engine.execute_batch(&ops).unwrap();
 
-    let (txn, schema) = engine.begin_read_pinned().unwrap();
-    let idx = schema.indexes.iter().find(|i| i.name == "search_text").unwrap();
-    let db = engine.gate().open_subdb_ro(&txn, &idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
-
-    for (q, require_all, top_k) in [
-        ("common rust", false, 10),
-        ("common rust", true, 5),
-        ("common alpha beta", false, 8),
-        ("THR-42", true, 5),
-        ("common", false, 3),
-    ] {
-        let (bmw_hits, stats) = text::search_bmw(&txn, db, q, None, top_k, require_all, None).unwrap();
-        let ref_hits = text::search_exhaustive_reference(&txn, db, q, None, top_k, require_all, None).unwrap();
-        assert_eq!(bmw_hits.len(), ref_hits.len(), "query '{q}' require_all={require_all}");
-        for (a, b) in bmw_hits.iter().zip(ref_hits.iter()) {
-            assert_eq!(a.key, b.key, "top-k key mismatch for '{q}'");
-            assert!((a.score - b.score).abs() < 1e-11, "score mismatch: {} vs {}", a.score, b.score);
-        }
-        if q == "common rust" && require_all {
-            assert!(stats.docs_scored < 650, "expected BMW/AND to skip non-matching docs");
-        }
-    }
-
-    // Verify candidate filter pushdown matches reference!
     let mut allowed = FxHashSet::default();
     for i in (0..650).step_by(7) {
         allowed.insert(engine.get_row(&format!("doc-{i}")).unwrap().unwrap().key);
     }
-    let (bmw_f, _) = text::search_bmw(&txn, db, "common alpha", false_or_none(), 10, false, Some(&allowed)).unwrap();
-    let ref_f = text::search_exhaustive_reference(&txn, db, "common alpha", None, 10, false, Some(&allowed)).unwrap();
-    assert_eq!(bmw_f.len(), ref_f.len());
-    for (a, b) in bmw_f.iter().zip(ref_f.iter()) {
-        assert_eq!(a.key, b.key);
-        assert!((a.score - b.score).abs() < 1e-11);
-    }
-
-    // Verify prefix expansion reads dict in O(matched) and phrase match respects ELEMENT_GAP!
-    let pref = text::prefix_terms(&txn, db, "com", 10).unwrap();
-    assert_eq!(pref[0].0, "common");
-    assert_eq!(pref[0].1.doc_freq, 650);
-
     let k17 = engine.get_row("doc-17").unwrap().unwrap().key;
-    assert!(text::matches_phrase(&txn, db, k17, &["rust".into(), "lmdb".into()]).unwrap());
-    // "tag" + "second" spans two separate list elements separated by ELEMENT_GAP -> must NOT match!
-    assert!(!text::matches_phrase(&txn, db, k17, &["tag".into(), "second".into()]).unwrap());
-    assert!(text::matches_phrase(&txn, db, k17, &["first".into(), "tag".into()]).unwrap());
+
+    {
+        let (txn, schema) = engine.begin_read_pinned().unwrap();
+        let idx = schema.indexes.iter().find(|i| i.name == "search_text").unwrap();
+        let db = engine.gate().open_subdb_ro(&txn, &idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+
+        for (q, require_all, top_k) in [
+            ("common rust", false, 10),
+            ("common rust", true, 5),
+            ("common alpha beta", false, 8),
+            ("THR-42", true, 5),
+            ("common", false, 3),
+        ] {
+            let (bmw_hits, stats) = text::search_bmw(&txn, db, q, None, top_k, require_all, None).unwrap();
+            let ref_hits = text::search_exhaustive_reference(&txn, db, q, None, top_k, require_all, None).unwrap();
+            assert_eq!(bmw_hits.len(), ref_hits.len(), "query '{q}' require_all={require_all}");
+            for (a, b) in bmw_hits.iter().zip(ref_hits.iter()) {
+                assert_eq!(a.key, b.key, "top-k key mismatch for '{q}'");
+                assert!((a.score - b.score).abs() < 1e-11, "score mismatch: {} vs {}", a.score, b.score);
+            }
+            if q == "common rust" && require_all {
+                assert!(stats.docs_scored < 650, "expected BMW/AND to skip non-matching docs");
+            }
+        }
+
+        // Verify candidate filter pushdown matches reference!
+        let (bmw_f, _) =
+            text::search_bmw(&txn, db, "common alpha", false_or_none(), 10, false, Some(&allowed)).unwrap();
+        let ref_f =
+            text::search_exhaustive_reference(&txn, db, "common alpha", None, 10, false, Some(&allowed)).unwrap();
+        assert_eq!(bmw_f.len(), ref_f.len());
+        for (a, b) in bmw_f.iter().zip(ref_f.iter()) {
+            assert_eq!(a.key, b.key);
+            assert!((a.score - b.score).abs() < 1e-11);
+        }
+
+        // Verify prefix expansion reads dict in O(matched) and phrase match respects ELEMENT_GAP!
+        let pref = text::prefix_terms(&txn, db, "com", 10).unwrap();
+        assert_eq!(pref[0].0, "common");
+        assert_eq!(pref[0].1.doc_freq, 650);
+
+        assert!(text::matches_phrase(&txn, db, k17, &["rust".into(), "lmdb".into()]).unwrap());
+        // "tag" + "second" spans two separate list elements separated by ELEMENT_GAP -> must NOT match!
+        assert!(!text::matches_phrase(&txn, db, k17, &["tag".into(), "second".into()]).unwrap());
+        assert!(text::matches_phrase(&txn, db, k17, &["first".into(), "tag".into()]).unwrap());
+    }
 
     assert!(reg.check(&engine, None).unwrap().is_ok());
 }
@@ -380,6 +387,7 @@ fn trigram_rarest_first_intersection_and_incremental_updates() {
     }
     engine.execute_batch(&ops).unwrap();
 
+    let k77 = engine.get_row("t-77").unwrap().unwrap().key;
     let (txn, schema) = engine.begin_read_pinned().unwrap();
     let idx = schema.indexes.iter().find(|i| i.name == "title_trigram").unwrap();
     let db = engine.gate().open_subdb_ro(&txn, &idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
@@ -389,7 +397,6 @@ fn trigram_rarest_first_intersection_and_incremental_updates() {
 
     let required = trigram::extract_trigrams("PostgreSQL Xylophone");
     let hits = trigram::intersect_trigrams(&txn, db, &required).unwrap();
-    let k77 = engine.get_row("t-77").unwrap().unwrap().key;
     assert_eq!(hits, vec![k77]);
 
     // Missing trigram exits in O(1).
@@ -786,25 +793,27 @@ fn review_regression_bmw_or_three_term_no_false_pruning() {
     });
     engine.execute_batch(&ops).unwrap();
 
-    let (txn, schema) = engine.begin_read_pinned().unwrap();
-    let idx = schema.indexes.iter().find(|i| i.name == "search_text").unwrap();
-    let db = engine.gate().open_subdb_ro(&txn, &idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+    {
+        let (txn, schema) = engine.begin_read_pinned().unwrap();
+        let idx = schema.indexes.iter().find(|i| i.name == "search_text").unwrap();
+        let db = engine.gate().open_subdb_ro(&txn, &idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
 
-    for top_k in [1, 2, 3, 5] {
-        let (bmw, _) = text::search_bmw(&txn, db, "alpha beta gamma", None, top_k, false, None).unwrap();
-        let ref_hits =
-            text::search_exhaustive_reference(&txn, db, "alpha beta gamma", None, top_k, false, None).unwrap();
-        assert_eq!(bmw.len(), ref_hits.len(), "top_k={top_k}");
-        for (a, b) in bmw.iter().zip(ref_hits.iter()) {
-            assert_eq!(a.key, b.key, "BMW OR false pruning at top_k={top_k}!");
-            assert!((a.score - b.score).abs() < 1e-11);
+        for top_k in [1, 2, 3, 5] {
+            let (bmw, _) = text::search_bmw(&txn, db, "alpha beta gamma", None, top_k, false, None).unwrap();
+            let ref_hits =
+                text::search_exhaustive_reference(&txn, db, "alpha beta gamma", None, top_k, false, None).unwrap();
+            assert_eq!(bmw.len(), ref_hits.len(), "top_k={top_k}");
+            for (a, b) in bmw.iter().zip(ref_hits.iter()) {
+                assert_eq!(a.key, b.key, "BMW OR false pruning at top_k={top_k}!");
+                assert!((a.score - b.score).abs() < 1e-11);
+            }
+            assert_eq!(bmw[0].key, EntityKey(150));
         }
-        assert_eq!(bmw[0].key, EntityKey(150));
-    }
 
-    // Also verify 1-term matches_phrase checks term presence (P2 #6).
-    assert!(text::matches_phrase(&txn, db, EntityKey(150), &["gamma".into()]).unwrap());
-    assert!(!text::matches_phrase(&txn, db, EntityKey(150), &["nonexistent".into()]).unwrap());
+        // Also verify 1-term matches_phrase checks term presence (P2 #6).
+        assert!(text::matches_phrase(&txn, db, EntityKey(150), &["gamma".into()]).unwrap());
+        assert!(!text::matches_phrase(&txn, db, EntityKey(150), &["nonexistent".into()]).unwrap());
+    }
     assert!(reg.check(&engine, None).unwrap().is_ok());
 }
 
@@ -888,6 +897,7 @@ fn review_regression_compound_unique_long_plus_null_and_prefix_range_and_stamp_m
         let num_only =
             value::scan_range(&txn, sdb, Some((&[&CanonicalValue::Int(0)], true)), None, false, None).unwrap();
         assert_eq!(num_only.len(), 1);
+        drop(txn);
         assert_eq!(engine.resolve_ext_id(num_only[0]).unwrap().as_deref(), Some("cp-1"));
     }
 

@@ -13,11 +13,16 @@ mod cursor;
 mod env;
 mod error;
 pub mod meta;
+pub mod os;
 mod txn;
 
 pub use cursor::LmdbCursor;
 pub use env::{
     DEFAULT_MAP_SIZE, DEFAULT_MAX_DBS, DEFAULT_MAX_READERS, LmdbConfig, LmdbMapReadGuard, LmdbStore, platform_boot_id,
 };
-pub use meta::{MetaPageInfo, read_active_meta_page, verify_data_file_headers};
+pub use meta::{
+    MetaPageInfo, read_active_meta_page, read_active_meta_page_stable, read_both_meta_pages,
+    rewrite_meta_pages_to_seal, verify_data_file_headers,
+};
+pub use os::swap_dirs_atomic;
 pub use txn::{LmdbRoTxn, LmdbRwTxn};

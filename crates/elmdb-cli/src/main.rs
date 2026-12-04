@@ -40,8 +40,6 @@ enum Command {
     Dump { dir: PathBuf, target: PathBuf },
     /// Loads a dump file into a new database and rebuilds all derived indexes
     Load { dump: PathBuf, target: PathBuf },
-    /// Syncs and updates the dual-slot durability sidecar to acknowledge an unsynced tail
-    AcknowledgeRestore { dir: PathBuf },
     /// Permanently destroys all entities of an archived type
     Purge { dir: PathBuf, type_name: String },
 }
@@ -55,13 +53,20 @@ fn existing(dir: &PathBuf) -> elmdb::Result<Database> {
     told(Database::open(dir, OpenOptions::default())?)
 }
 
+fn rollback_notice(report: &elmdb::OpenReport) -> Option<String> {
+    if report.status == "rebootRolledBack" {
+        Some(format!(
+            "Notice: database automatically rolled back unsynced commits to sealed txnid {} after reboot.",
+            report.observed_txnid
+        ))
+    } else {
+        None
+    }
+}
+
 fn told(db: Database) -> elmdb::Result<Database> {
-    let report = db.open_report();
-    if report.status == "unsyncedAfterReboot" {
-        eprintln!(
-            "Warning: database opened with status '{}' at txnid {}; run `elmdb acknowledge-restore DIR` after verifying state.",
-            report.status, report.observed_txnid
-        );
+    if let Some(msg) = rollback_notice(db.open_report()) {
+        eprintln!("{msg}");
     }
     Ok(db)
 }
@@ -108,13 +113,6 @@ fn run(command: Command) -> elmdb::Result<bool> {
             println!("{}", serde_json::to_string_pretty(&report).expect("report serializes"));
             Ok(true)
         }
-        Command::AcknowledgeRestore { dir } => {
-            let db = existing(&dir)?;
-            db.acknowledge_restore()?;
-            db.close()?;
-            println!("Durability sidecar synced for {}", dir.display());
-            Ok(true)
-        }
         Command::Purge { dir, type_name } => {
             let db = existing(&dir)?;
             let count = db.purge_archived(&type_name)?;
@@ -133,5 +131,24 @@ fn main() -> ExitCode {
             eprintln!("{error}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rollback_notice;
+
+    #[test]
+    fn rollback_notice_fires_only_for_reboot_rolled_back() {
+        let rb = elmdb::OpenReport {
+            status: "rebootRolledBack".into(),
+            durable_txnid: Some(7),
+            observed_txnid: 7,
+            valid_slots: 2,
+        };
+        assert!(rollback_notice(&rb).is_some_and(|s| s.contains("7")));
+        let clean =
+            elmdb::OpenReport { status: "clean".into(), durable_txnid: Some(7), observed_txnid: 7, valid_slots: 2 };
+        assert!(rollback_notice(&clean).is_none());
     }
 }
