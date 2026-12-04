@@ -1104,24 +1104,22 @@ describe('apack contract: open report and unreadable files (apack-host/src/datab
       const database = openDatabase({ path: dir, schema: apackContractSchema });
       openedDbs.push(database);
 
-      // `apack-host/src/database/open.ts:27-38` reads `restored` (with `.sequence`) and `notBorneOut`
-      // from `openReport`, and calls `database.acknowledgeRestore()` on a writable open.
-      const rawReport = (
-        typeof database.openReport === 'function' ? database.openReport() : database.openReport
-      ) as OpenReportConsumer & Record<string, unknown>;
-      assertOwed(
-        'restored' in rawReport && 'notBorneOut' in rawReport,
-        'openReport does not expose restored / notBorneOut fields that apack-host/src/database/open.ts reads',
-      );
+      // `apack-host/src/database/open.ts:27-38` reads `database.openReport` as a property
+      // (`const { restored, notBorneOut } = database.openReport`) and calls
+      // `database.acknowledgeRestore()` on a writable open.
       const acknowledgeRestore = requireMethod<AcknowledgeRestoreDatabase['acknowledgeRestore']>(
         database,
         'acknowledgeRestore',
         'apack-host/src/database/open.ts calls acknowledgeRestore() after reporting a restore on a writable open',
       );
+      const rawReport = Reflect.get(database, 'openReport') as unknown;
+      expect(typeof rawReport, 'openReport must be a readable object property, not a method').toBe('object');
+      expect(rawReport).not.toBeNull();
+      const report = rawReport as OpenReportConsumer;
 
-      // On a clean fresh open, neither restored nor notBorneOut is set.
-      expect(rawReport.restored).toBeFalsy();
-      expect(rawReport.notBorneOut).toBeFalsy();
+      // On a clean fresh open, neither restored nor notBorneOut is set (whether omitted or falsy).
+      expect(report.restored).toBeFalsy();
+      expect(report.notBorneOut).toBeFalsy();
       expect(() => acknowledgeRestore()).not.toThrow();
     },
   );
@@ -1366,7 +1364,7 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
 
       const seen: Array<{ readonly count: number; readonly commit: number }> = [];
       const watching = watchFn(
-        () => engine.admin.stats().typeCounts['Thread'] ?? 0,
+        () => engine.query.of('Thread').count(),
         (count: number, commit: number) => {
           seen.push({ count, commit });
         },
