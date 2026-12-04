@@ -151,8 +151,8 @@ test('sparse arrays, deep nesting, oversized node graphs, BigInt, Symbol, TypedA
     }));
   }
 
-  // In-range BigInt and TypedArrays must convert or reject cleanly without crashing.
-  for (const edgeVal of [123n, -42n, new Uint8Array([1, 2, 3]), new Float32Array([1, 2, 3])]) {
+  // In-range BigInt and Uint8Array convert cleanly; non-Uint8Array TypedArrays reject cleanly with INVALID_ARGUMENT.
+  for (const edgeVal of [123n, -42n, new Uint8Array([1, 2, 3])]) {
     const res = db.query({
       source: { kind: 'type', typeName: 'Note' },
       steps: [{ kind: 'filter', expr: { op: 'eq', field: 'meta', value: edgeVal } }],
@@ -160,6 +160,53 @@ test('sparse arrays, deep nesting, oversized node graphs, BigInt, Symbol, TypedA
     });
     assert.deepEqual(res.ids, []);
   }
+  assert.throws(
+    () => db.query({
+      source: { kind: 'type', typeName: 'Note' },
+      steps: [{ kind: 'filter', expr: { op: 'eq', field: 'meta', value: new Float32Array([1, 2, 3]) } }],
+      terminal: { kind: 'ids' },
+    }),
+    (err) => err.code === 'INVALID_ARGUMENT',
+  );
+
+  // Stack 4: sparse `new Array(0xffffffff)` rejected BEFORE allocation on EVERY collection N-API method (zero SIGABRT OOM)!
+  const sparse4g = new Array(0xffffffff);
+  assert.throws(() => db.setEmbeddings('v', 'n1', sparse4g), (err) => err.code === 'INVALID_ARGUMENT');
+  assert.throws(() => db.setEmbeddings('v', 'n1', [sparse4g]), (err) => err.code === 'INVALID_ARGUMENT');
+  assert.throws(() => db.registerBeforeCommit(sparse4g, () => null), (err) => err.code === 'INVALID_ARGUMENT');
+  assert.throws(
+    () => db.query({
+      source: { kind: 'type', typeName: 'Note' },
+      steps: [{ kind: 'filter', expr: { op: 'in', field: 'title', values: sparse4g } }],
+      terminal: { kind: 'ids' },
+    }),
+    (err) => err.code === 'INVALID_ARGUMENT',
+  );
+
+  // Depth strictly beyond MAX_JS_JSON_DEPTH (128) rejected cleanly on structural JSON path.
+  let deep135 = { op: 'eq', field: 'title', value: 'x' };
+  for (let i = 0; i < 135; i += 1) deep135 = { op: 'not', filter: deep135 };
+  assert.throws(
+    () => db.query({
+      source: { kind: 'type', typeName: 'Note' },
+      steps: [{ kind: 'filter', expr: deep135 }],
+      terminal: { kind: 'ids' },
+    }),
+    (err) => err.code === 'INVALID_ARGUMENT',
+  );
+
+  // Throwing `.then` getter on transact return value rolls back all writes (`i-then` absent).
+  assert.throws(() => {
+    db.transact(() => {
+      db.executeWireBatch(buildWireBatch((b) => { b.create('Note', { title: 'rollback-me', score: 1 }, 'i-then'); }));
+      return {
+        get then() {
+          throw new Error('hostile .then getter');
+        },
+      };
+    });
+  });
+  assert.equal(db.get('i-then'), null, 'i-then must be completely rolled back on hostile .then getter');
 
   // Lone UTF-16 surrogates in strings are strictly rejected with INVALID_ARGUMENT without poisoning N-API.
   for (const s of ['\uD800', '\uDFFF', 'pre-\uD800-mid-\uDFFF-post']) {

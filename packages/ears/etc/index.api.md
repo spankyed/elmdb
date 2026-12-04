@@ -118,6 +118,7 @@ export interface CreateEarsEngineOptions {
     readonly autoMaintain?: AutoMaintainOptions;
     // (undocumented)
     readonly clock?: EarsClock | AfterClock;
+    readonly crossProcessWake?: CrossProcessWakeSource;
     // (undocumented)
     readonly database: EarsDatabase;
     readonly observer?: EarsOperationObserver;
@@ -128,7 +129,23 @@ export interface CreateEarsEngineOptions {
 // @public
 export function createSystemClock(): EarsClock & AfterClock;
 
+// @public
+export interface CrossProcessWakeSource {
+    // (undocumented)
+    subscribe(onWake: () => void): () => void;
+}
+
 export { DatabaseStats }
+
+// @public
+export type DecodedFields<TFields extends object> = {
+    readonly [K in keyof TFields]: DecodedValue<TFields[K]>;
+};
+
+// @public
+export type DecodedValue<T> = T extends Date ? Date : T extends Uint8Array ? Uint8Array : T extends bigint ? number | bigint : T extends readonly (infer U)[] ? readonly DecodedValue<U>[] : T extends object ? {
+    readonly [K in keyof T]: DecodedValue<T[K]>;
+} : T;
 
 // @public
 export function defineEars<TSchema extends EarsSchemaShape>(getEngine: () => EarsEngine): TypedEars<TSchema>;
@@ -574,6 +591,9 @@ export { IndexStatus }
 export function isEarsError(error: unknown): error is EarsError;
 
 // @public
+export function isFatalHandleError(code: EarsErrorCode): boolean;
+
+// @public
 export interface KeysetCursor {
     // (undocumented)
     readonly id: string;
@@ -918,7 +938,7 @@ export type TypedEntityRow<TSchema extends EarsSchemaShape, TName extends Entity
     readonly id: EARS.EntityId<TName>;
     readonly typeName: TName;
     readonly trashed: boolean;
-    readonly fields: Readonly<TSchema['entities'][TName]>;
+    readonly fields: DecodedFields<TSchema['entities'][TName]>;
 } : never;
 
 // @public

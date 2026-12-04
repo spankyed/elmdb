@@ -638,6 +638,17 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         reg.hooks.iter().any(|h| h.hook.wants.intersects(touched))
     }
 
+    /// Returns the union of all `TypeMask`s registered across Rust `beforeCommit` hooks
+    /// (`TypeMask::empty()` when no Rust hooks are registered).
+    pub fn hook_type_mask(&self) -> TypeMask {
+        let reg = self.hooks.lock();
+        let mut mask = TypeMask::empty();
+        for h in &reg.hooks {
+            mask.union_with(&h.hook.wants);
+        }
+        mask
+    }
+
     /// Flushes LMDB and writes the verified 4 KiB durability sidecar slot.
     pub fn sync(&self) -> Result<()> {
         self.gate.sync()?;
@@ -5797,5 +5808,38 @@ mod projected_read_tests {
             1,
         );
         assert_eq!(capped.len(), 1);
+    }
+
+    #[test]
+    fn stack4_hook_type_mask_unions_and_tracks_unregistration() {
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x44; 16]));
+        let (eng, _) = Engine::open_with_options(
+            store,
+            vfs,
+            SimClock::default(),
+            std::path::PathBuf::from("/sim-hook-mask"),
+            DurabilityMode::Unsafe,
+            Arc::new(NoopProjectionSink),
+            false,
+        )
+        .unwrap();
+        assert!(eng.hook_type_mask().is_empty());
+        let mut m1 = TypeMask::empty();
+        m1.insert(TypeId(1));
+        let mut m2 = TypeMask::empty();
+        m2.insert(TypeId(2));
+        let h1 = eng.register_before_commit(BeforeCommitHook { wants: m1, callback: Arc::new(|_| Ok(())) });
+        let h2 = eng.register_before_commit(BeforeCommitHook { wants: m2, callback: Arc::new(|_| Ok(())) });
+        let combined = eng.hook_type_mask();
+        assert!(combined.contains(TypeId(1)));
+        assert!(combined.contains(TypeId(2)));
+        assert!(!combined.contains(TypeId(3)));
+        assert!(eng.unregister_before_commit(h1));
+        let after = eng.hook_type_mask();
+        assert!(!after.contains(TypeId(1)));
+        assert!(after.contains(TypeId(2)));
+        assert!(eng.unregister_before_commit(h2));
+        assert!(eng.hook_type_mask().is_empty());
     }
 }

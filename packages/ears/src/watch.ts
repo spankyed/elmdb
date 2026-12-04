@@ -1,7 +1,16 @@
 import type { QueryAnswer, QuerySpec, WatchPolicyOptions } from 'elmdb';
 import type { EarsDatabase } from './database.ts';
-import { EarsError, toEarsError, type EarsErrorCode } from './errors.ts';
+import { EarsError, isFatalHandleError, toEarsError, type EarsErrorCode } from './errors.ts';
 import type { EarsOperationObserver } from './observer.ts';
+import { TimerSlot } from './timer.ts';
+
+/**
+ * Pure cross-process change notification source subscribed lazily by `WatchPump` whenever at least
+ * one watch is active, and unsubscribed immediately when the last watch stops or the engine closes.
+ */
+export interface CrossProcessWakeSource {
+  subscribe(onWake: () => void): () => void;
+}
 
 /**
  * Clock interface matching `@apackdev/clock` / `@apackdev/state` (`now()` + `after(ms, run) => cancel`).
@@ -185,9 +194,11 @@ export class WatchPump implements WatchController {
   readonly #observer: EarsOperationObserver | undefined;
   readonly #turnSliceMs: number;
   readonly #isInWriteTxn: (() => boolean) | undefined;
+  readonly #crossProcessWake: CrossProcessWakeSource | undefined;
+  readonly #timer: TimerSlot;
   readonly #entries = new Map<number, WatchEntry>();
   readonly #settledListeners = new Set<{ readonly run: () => void }>();
-  #cancelTimer: (() => void) | undefined = undefined;
+  #unsubscribeWake: (() => void) | undefined = undefined;
   #pumping = false;
   #rescheduleAfterPump = false;
   #stopped = false;
@@ -200,6 +211,7 @@ export class WatchPump implements WatchController {
     observer?: EarsOperationObserver,
     turnSliceMs = DEFAULT_TURN_SLICE_MS,
     isInWriteTxn?: () => boolean,
+    crossProcessWake?: CrossProcessWakeSource,
   ) {
     if (!Number.isSafeInteger(turnSliceMs) || turnSliceMs < 1) {
       throw new EarsError(
@@ -209,10 +221,52 @@ export class WatchPump implements WatchController {
     }
     this.#db = db;
     this.#clock = clock;
+    this.#timer = new TimerSlot(clock);
     this.#onWatchError = onWatchError;
     this.#observer = observer;
     this.#turnSliceMs = turnSliceMs;
     this.#isInWriteTxn = isInWriteTxn;
+    this.#crossProcessWake = crossProcessWake;
+  }
+
+  #ensureWakeSubscribed(): void {
+    if (this.#stopped || this.#entries.size === 0 || this.#crossProcessWake === undefined || this.#unsubscribeWake !== undefined) {
+      return;
+    }
+    try {
+      const unsub = this.#crossProcessWake.subscribe(() => {
+        if (this.#stopped || this.#entries.size === 0) return;
+        if (this.#isInWriteTxn?.()) return;
+        try {
+          this.catchUpCrossProcess();
+        } catch (err) {
+          this.#handlePumpReadError(err);
+        }
+      });
+      if (this.#stopped || this.#entries.size === 0) {
+        try {
+          unsub();
+        } catch {
+          // Isolate throwing unsubscribe on synchronously stopped pump.
+        }
+      } else {
+        this.#unsubscribeWake = unsub;
+      }
+    } catch {
+      // Never fail watch registration if optional OS watcher cannot attach.
+    }
+  }
+
+  #teardownWakeSubscription(): void {
+    if (this.#unsubscribeWake !== undefined) {
+      const unsub = this.#unsubscribeWake;
+      this.#unsubscribeWake = undefined;
+      try {
+        unsub();
+      } catch {
+        // Isolate throwing wake unsubscribe.
+      }
+    }
   }
 
   #nowMs(): number {
@@ -283,6 +337,7 @@ export class WatchPump implements WatchController {
         backoffUntilMs: 0,
       };
       this.#entries.set(reg.watchId, entry);
+      this.#ensureWakeSubscribed();
 
       if (immediate) {
         try {
@@ -405,7 +460,7 @@ export class WatchPump implements WatchController {
   }
 
   settled(): boolean {
-    if (this.#stopped) return true;
+    if (this.#stopped || this.#entries.size === 0) return true;
     try {
       return this.#db.watchesSettled();
     } catch (error) {
@@ -414,7 +469,7 @@ export class WatchPump implements WatchController {
   }
 
   caughtUp(soon?: boolean): boolean {
-    if (this.#stopped) return true;
+    if (this.#stopped || this.#entries.size === 0) return true;
     try {
       return this.#db.caughtUp(this.#nowMs(), soon ?? false);
     } catch (error) {
@@ -436,6 +491,7 @@ export class WatchPump implements WatchController {
 
   stopAll(): void {
     this.#clearTimer();
+    this.#teardownWakeSubscription();
     const watchIds = [...this.#entries.keys()];
     for (const watchId of watchIds) {
       this.#unregister(watchId);
@@ -445,12 +501,8 @@ export class WatchPump implements WatchController {
 
   markClosed(): void {
     this.#stopped = true;
+    this.#timer.dispose();
     this.stopAll();
-    try {
-      this.#db.stopWatches();
-    } catch {
-      // Best-effort if the underlying database is already closed.
-    }
     if (!this.#pumping) this.#notifySettledIfReady();
   }
 
@@ -484,27 +536,19 @@ export class WatchPump implements WatchController {
     } catch {
       // Ignore if DB was already closed.
     }
-    if (this.#entries.size === 0) this.#clearTimer();
+    if (this.#entries.size === 0) {
+      this.#clearTimer();
+      this.#teardownWakeSubscription();
+    }
     if (!this.#pumping) this.#notifySettledIfReady();
   }
 
   #clearTimer(): void {
-    if (this.#cancelTimer !== undefined) {
-      const cancel = this.#cancelTimer;
-      this.#cancelTimer = undefined;
-      try {
-        cancel();
-      } catch {
-        // Never let a throwing custom clock cancel function mask errors or wedge cleanup/settlement.
-      }
-    }
+    this.#timer.cancel();
   }
 
   #armTimer(delayMs: number): void {
-    this.#clearTimer();
-    const delay = Math.max(0, delayMs);
-    const run = (): void => {
-      this.#cancelTimer = undefined;
+    this.#timer.arm(delayMs, () => {
       if (this.#stopped) return;
       let fireNow = this.#lastNowMs;
       try {
@@ -519,16 +563,7 @@ export class WatchPump implements WatchController {
         }
       }
       this.#drain(fireNow, true);
-    };
-    if ('after' in this.#clock && typeof this.#clock.after === 'function') {
-      this.#cancelTimer = this.#clock.after(delay, run);
-    } else {
-      const clock = this.#clock as EarsClock;
-      const handle = clock.setTimeout(run, delay);
-      this.#cancelTimer = () => {
-        clock.clearTimeout(handle);
-      };
-    }
+    });
   }
 
   #computeNextDelay(nowMs: number): number | undefined {
@@ -544,11 +579,12 @@ export class WatchPump implements WatchController {
     }
     let delayMs: number | undefined;
     if (tick.dueIds.length > 0) {
-      // Respect per-watch transient failure backoff so failing watches never spin at 0ms.
+      // Only consider due watches owned by THIS pump (never spin for sibling engines' watches!).
       let earliestReadyDelay = Infinity;
       for (const id of tick.dueIds) {
         const entry = this.#entries.get(id);
-        const wait = entry && entry.backoffUntilMs > nowMs ? entry.backoffUntilMs - nowMs : 0;
+        if (!entry || !entry.active) continue;
+        const wait = entry.backoffUntilMs > nowMs ? entry.backoffUntilMs - nowMs : 0;
         if (wait < earliestReadyDelay) earliestReadyDelay = wait;
       }
       if (Number.isFinite(earliestReadyDelay)) {
@@ -579,7 +615,8 @@ export class WatchPump implements WatchController {
 
   #failStopHandle(error: EarsError, firstEntry?: WatchEntry): void {
     this.#stopped = true;
-    this.#clearTimer();
+    this.#timer.dispose();
+    this.#teardownWakeSubscription();
     const remaining = [...this.#entries.values()];
     this.#entries.clear();
     if (firstEntry !== undefined) {
@@ -600,7 +637,7 @@ export class WatchPump implements WatchController {
 
   #handlePumpReadError(err: unknown): boolean {
     const earsErr = toEarsError(err);
-    if (WATCH_ERROR_POLICY[earsErr.code] === 'fatal_handle' || earsErr.code === 'CLOSED') {
+    if (earsErr.code !== 'READ_ONLY' && isFatalHandleError(earsErr.code)) {
       this.#failStopHandle(earsErr);
       if (!this.#pumping) {
         this.#notifySettledIfReady();
@@ -670,25 +707,47 @@ export class WatchPump implements WatchController {
         }
         let watchId: number | undefined;
 
-        if (this.#hasBlockedEntries(nowMs, failedThisTurn)) {
-          let tick;
+        // Peek read-only via `tickWatches` when needed to detect sibling engines' watches on a shared
+        // `EarsDatabase` handle so we NEVER claim, abort, or unregister another engine's watches!
+        let useOwnerFiltered = this.#hasBlockedEntries(nowMs, failedThisTurn);
+        let peekedTick: ReturnType<EarsDatabase['tickWatches']> | undefined;
+        if (!useOwnerFiltered) {
           try {
-            tick = this.#db.tickWatches(nowMs);
-          } catch (tickErr) {
-            if (!this.#handlePumpReadError(tickErr)) {
-              nextWakeDelayMs =
-                nextWakeDelayMs === undefined
-                  ? INITIAL_TRANSIENT_BACKOFF_MS
-                  : Math.min(nextWakeDelayMs, INITIAL_TRANSIENT_BACKOFF_MS);
+            peekedTick = this.#db.tickWatches(nowMs);
+            for (const candidate of peekedTick.dueIds) {
+              const e = this.#entries.get(candidate);
+              if (!e || !e.active) {
+                useOwnerFiltered = true;
+                break;
+              }
             }
-            break;
+          } catch {
+            // Fall through to `nextDueWatch` so single-engine error handling / mock traps remain identical.
+            peekedTick = undefined;
+          }
+        }
+
+        if (useOwnerFiltered) {
+          let tick = peekedTick;
+          if (tick === undefined) {
+            try {
+              tick = this.#db.tickWatches(nowMs);
+            } catch (tickErr) {
+              if (!this.#handlePumpReadError(tickErr)) {
+                nextWakeDelayMs =
+                  nextWakeDelayMs === undefined
+                    ? INITIAL_TRANSIENT_BACKOFF_MS
+                    : Math.min(nextWakeDelayMs, INITIAL_TRANSIENT_BACKOFF_MS);
+              }
+              break;
+            }
           }
           let dbFailed = false;
           for (const candidate of tick.dueIds) {
             const candidateEntry = this.#entries.get(candidate);
+            // Skip watches owned by sibling `EarsEngine` instances on the same `Database` handle!
             if (!candidateEntry || !candidateEntry.active) {
-              watchId = candidate;
-              break;
+              continue;
             }
             if (!failedThisTurn.has(candidate) && candidateEntry.backoffUntilMs <= nowMs) {
               // Mark running & clear dirty atomically (matching nextDueWatch) so rerunWatch
@@ -748,10 +807,9 @@ export class WatchPump implements WatchController {
 
         const entry = this.#entries.get(watchId);
         if (!entry || !entry.active) {
-          try {
-            this.#db.unregisterWatch(watchId);
-          } catch {
-            // Already gone.
+          // Never unregister a watch we don't own; release its `running` slot if claimed via fallback `nextDueWatch`.
+          if (!useOwnerFiltered) {
+            this.#safeAbortWatchRun(watchId, nowMs);
           }
           continue;
         }
@@ -904,9 +962,11 @@ export class WatchPump implements WatchController {
       const tick = this.#db.tickWatches(nowMs);
       if (tick.dueIds.length === 0) return true;
       return tick.dueIds.every((id) => {
-        if (failedThisTurn.has(id)) return true;
         const entry = this.#entries.get(id);
-        return entry !== undefined && entry.backoffUntilMs > nowMs;
+        // Ignore watches owned by sibling engines on the same `Database` handle.
+        if (!entry || !entry.active) return true;
+        if (failedThisTurn.has(id)) return true;
+        return entry.backoffUntilMs > nowMs;
       });
     } catch (err) {
       this.#handlePumpReadError(err);

@@ -20,7 +20,8 @@ pub use index::{COMMIT_RING_CAP, InvalidationIndex, InvalidationStats};
 pub use read_set::{CoalescedRange, EdgeAdjWatch, PointWatch, ReadSet, TopKWatermark, WatchId};
 pub use scheduler::{
     DEFAULT_ADAPTIVE_MULTIPLIER, DEFAULT_FAILURE_BACKOFF_BASE_MS, DEFAULT_FAILURE_BACKOFF_MAX_MS, DEFAULT_MIN_GAP_MS,
-    DEFAULT_TURN_SLICE_MS, NextDue, TickResult, WatchMode, WatchPolicy, WatchScheduler, hash_result_128,
+    DEFAULT_TURN_SLICE_MS, MAX_BACKWARD_CLOCK_STEP_MS, MAX_WATCH_NOW_MS, NextDue, TickResult, WatchMode, WatchPolicy,
+    WatchScheduler, clamp_watch_now_ms, hash_result_128,
 };
 
 struct HubState {
@@ -431,8 +432,17 @@ impl LiveQueryHub {
         engine: &Engine<S, V, C>,
         now_ms: u64,
     ) -> Result<Vec<WatchId>> {
+        // Read `from_seq` briefly under the lock, then release the hub mutex BEFORE opening
+        // an LMDB read snapshot or scanning persisted `commit_log` entries so concurrent
+        // `notify_commit` / `tick` / `next_due` callers are never blocked behind LMDB I/O.
+        let from_seq = self.state.lock().expect("hub lock poisoned").index.latest_seq();
+        let (ro, schema) = engine.begin_read_pinned()?;
+        let tip_maint = read_maint_seq(&ro, &engine.dbs())?;
+        let (tip_seq, summaries_opt) = elmdb_engine::read_commit_summaries_in_txn(&ro, &engine.dbs(), from_seq)?;
+        drop(ro);
+
         let mut guard = self.state.lock().expect("hub lock poisoned");
-        let dirty = guard.index.catch_up_cross_process(engine)?;
+        let dirty = guard.index.apply_cross_process_snapshot(&schema, tip_seq, tip_maint, summaries_opt);
         guard.scheduler.mark_dirty(&dirty, now_ms);
         Ok(dirty)
     }

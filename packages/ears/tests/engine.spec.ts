@@ -1101,4 +1101,101 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('Stack 4: autoMaintain startup O(1) convergence (idleIntervalMs: 0), fatal handle error stop, maxEntities clamp, and throwing-cancel close', () => {
+    // 1. Pre-existing pending HNSW work written in session 1 converges on startup in session 2
+    //    even with `idleIntervalMs: 0` and ZERO new mutations!
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ears-stack4-startup-maint-'));
+    try {
+      const vecSchema: Schema = {
+        types: {
+          Doc: {
+            fields: { title: { type: 'string' } },
+            indexes: { emb: { kind: 'vector', fields: ['title'], dims: 4, quantization: 'sq4' } },
+          },
+        },
+        relations: {},
+      };
+      const db1 = openDatabase({ path: dir, schema: vecSchema, durability: 'unsafe' });
+      const eng1 = createEarsEngine({ database: db1 });
+      const id = eng1.create('Doc', { title: 'pending-on-disk' }, 'd-1');
+      eng1.setEmbeddings('emb', id, [[1, 0, 0, 0]]);
+      expect(eng1.admin.stats().hnswPendingCount).toBe(1);
+      eng1.admin.close();
+
+      // Reopen with `idleIntervalMs: 0` AND extreme `maxEntities: 1e20` (must clamp safely to MAX_SAFE_INTEGER!)
+      const timers: Array<() => void> = [];
+      let cancelThrows = false;
+      const clock = {
+        now: () => 1000,
+        after: (_ms: number, run: () => void) => {
+          timers.push(run);
+          return () => {
+            if (cancelThrows) throw new Error('hostile timer cancel');
+          };
+        },
+      };
+      const db2 = openDatabase({ path: dir, durability: 'unsafe' });
+      const eng2 = createEarsEngine({
+        database: db2,
+        clock,
+        autoMaintain: { activeDelayMs: 5, idleIntervalMs: 0, maxEntities: 1e20 },
+      });
+      // Startup O(1) indexStatus() check must have armed an active slice immediately!
+      expect(timers.length).toBeGreaterThan(0);
+      while (timers.length > 0) {
+        const fn = timers.shift()!;
+        fn();
+      }
+      expect(eng2.admin.stats().hnswPendingCount).toBe(0);
+
+      // Throwing cancel() during `admin.close()` must NOT abort database close!
+      eng2.setEmbeddings('emb', id, [[0, 1, 0, 0]]);
+      cancelThrows = true;
+      expect(() => eng2.admin.close()).not.toThrow();
+      expect(() => db2.stats()).toThrow();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+
+    // 2. autoMaintain stops permanently on ALL fatal handle errors (e.g. PANICKED, CORRUPTED)
+    for (const fatalCode of ['PANICKED', 'POISONED', 'CORRUPTED', 'DURABILITY_FAILED'] as const) {
+      const { database } = temps.open({ schema: baseSchema });
+      const timers: Array<() => void> = [];
+      const maintErrors: string[] = [];
+      const clock = {
+        now: () => 1000,
+        after: (_ms: number, run: () => void) => {
+          timers.push(run);
+          return () => {};
+        },
+      };
+      const proxyDb = new Proxy(database, {
+        get(target, prop, receiver) {
+          if (prop === 'driveBackgroundWork') {
+            return () => {
+              throw new EarsError(fatalCode, `injected ${fatalCode}`);
+            };
+          }
+          const value = Reflect.get(target, prop, target) as unknown;
+          return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+        },
+      });
+      const eng = createEarsEngine({
+        database: proxyDb,
+        clock,
+        autoMaintain: {
+          activeDelayMs: 5,
+          idleIntervalMs: 50,
+          onError: (e) => maintErrors.push(e.code),
+        },
+      });
+      expect(timers.length).toBe(1);
+      timers.shift()!();
+      // Fatal handle error MUST notify onError and stop maintainer immediately (no further rescheduling!)
+      expect(timers.length).toBe(0);
+      expect(maintErrors).toEqual([fatalCode]);
+      eng.admin.close();
+    }
+  });
 });

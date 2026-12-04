@@ -390,34 +390,38 @@ test('PR #268 Batch 3: unified JSON-to-JS numbers (> u32::MAX, no BigInt) and be
   }));
   db.unregisterBeforeCommit(hid);
 
-  // Every single N-API surface emits JS `number` (NEVER `BigInt`) and passes `JSON.stringify` cleanly!
+  // Every single N-API surface preserves safe JS `number` (NEVER `BigInt` for <= 2^53-1),
+  // round-trips `Timestamp` losslessly as genuine `Date`, and passes `JSON.stringify` cleanly!
   const row = db.get('m-1');
   assert.equal(typeof row.fields.bigPos, 'number');
   assert.equal(typeof row.fields.bigNeg, 'number');
   assert.equal(typeof row.fields.maxSafe, 'number');
-  assert.equal(typeof row.fields.ts, 'number');
+  assert.ok(row.fields.ts instanceof Date);
   assert.equal(row.fields.bigPos, bigPos);
   assert.equal(row.fields.bigNeg, bigNeg);
   assert.equal(row.fields.maxSafe, maxSafe);
-  assert.equal(row.fields.ts, nowTs);
+  assert.equal(row.fields.ts.getTime(), nowTs);
   assert.doesNotThrow(() => JSON.stringify(row));
 
   const edges = db.getEdges('m-1', 'link', 'out');
   assert.equal(edges.length, 1);
   assert.equal(typeof edges[0].info.big, 'number');
-  assert.equal(typeof edges[0].info.ts, 'number');
+  assert.ok(edges[0].info.ts instanceof Date);
+  assert.equal(edges[0].info.ts.getTime(), nowTs);
   assert.equal(edges[0].info.big, bigPos);
   assert.doesNotThrow(() => JSON.stringify(edges));
 
   const qSpec = { source: { kind: 'type', typeName: 'Metric' }, steps: [], terminal: { kind: 'rows' } };
   const qSync = db.query(qSpec);
   assert.equal(typeof qSync.rows[0].fields.bigPos, 'number');
-  assert.equal(typeof qSync.rows[0].fields.ts, 'number');
+  assert.ok(qSync.rows[0].fields.ts instanceof Date);
+  assert.equal(qSync.rows[0].fields.ts.getTime(), nowTs);
   assert.doesNotThrow(() => JSON.stringify(qSync));
 
   const qAsync = await db.queryAsync(qSpec);
   assert.equal(typeof qAsync.rows[0].fields.bigPos, 'number');
-  assert.equal(typeof qAsync.rows[0].fields.ts, 'number');
+  assert.ok(qAsync.rows[0].fields.ts instanceof Date);
+  assert.equal(qAsync.rows[0].fields.ts.getTime(), nowTs);
   assert.doesNotThrow(() => JSON.stringify(qAsync));
 
   const st = db.stats();
@@ -691,7 +695,7 @@ test('PR #273 review: strict UTF-16 surrogates, large bytes round-trip, Proxy th
       (err) => /surrogate/i.test(String(err.message)),
     );
 
-    // 3. >= 1 MB bytes payload round-trips via db.get() and db.query() (not hit by removed 1M JSON node limit)
+    // 3. >= 1 MB bytes payload round-trips losslessly as Uint8Array via db.get() and db.query()
     const bigBytes = new Uint8Array(1_100_000);
     bigBytes[0] = 0x12;
     bigBytes[bigBytes.length - 1] = 0x34;
@@ -699,8 +703,8 @@ test('PR #273 review: strict UTF-16 surrogates, large bytes round-trip, Proxy th
       b.create('Item', { title: 'big', payload: bigBytes }, 'big-blob');
     }));
     const row = db.get('big-blob');
-    assert.ok(row && Array.isArray(row.fields.payload));
-    assert.equal(row.fields.payload.length, bigBytes.length);
+    assert.ok(row && row.fields.payload instanceof Uint8Array);
+    assert.equal(row.fields.payload.byteLength, bigBytes.length);
     assert.equal(row.fields.payload[0], 0x12);
     assert.equal(row.fields.payload[bigBytes.length - 1], 0x34);
 
@@ -740,4 +744,192 @@ test('PR #273 review: strict UTF-16 surrogates, large bytes round-trip, Proxy th
   } finally {
     db.close();
   }
+});
+
+test('Stack 4: lossless Date/Uint8Array queries, 16 MiB Bytes bounded memory, non-plain rejection, and fast-check round-trip', async (t) => {
+  const fc = (await import('fast-check')).default;
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-node-stack4-'));
+  const db = Database.open(dir, {
+    durability: 'unsafe',
+    buildPolicy: 'eager',
+    schema: {
+      types: {
+        Record: {
+          fields: {
+            ts: { type: 'timestamp', optional: true },
+            raw: { type: 'bytes', optional: true },
+            dyn: { type: 'any', optional: true, nullable: true },
+          },
+          indexes: {
+            byTs: { kind: 'value', fields: ['ts'] },
+          },
+        },
+      },
+      relations: {
+        links: { cardinality: 'manyToMany', endpoints: [{ source: 'Record', target: 'Record' }] },
+      },
+    },
+  });
+  t.after(() => {
+    try { db.close(); } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // 1. 16 MiB Bytes round-trip stays proportional in memory (nowhere near old 2.68 GB JSON blowup)
+  const payload16 = new Uint8Array(16 * 1024 * 1024);
+  for (let i = 0; i < payload16.length; i += 4093) payload16[i] = (i * 31) & 0xff;
+  payload16[0] = 0xab;
+  payload16[payload16.length - 1] = 0xcd;
+  db.executeWireBatch(buildWireBatch((b) => {
+    b.create('Record', { raw: payload16 }, 'blob-16m');
+  }));
+  const rssBefore = process.memoryUsage().rss;
+  const got16 = db.get('blob-16m');
+  const rssAfter = process.memoryUsage().rss;
+  assert.ok(got16 && got16.fields.raw instanceof Uint8Array);
+  assert.equal(got16.fields.raw.byteLength, payload16.byteLength);
+  assert.equal(got16.fields.raw[0], 0xab);
+  assert.equal(got16.fields.raw[payload16.length - 1], 0xcd);
+  assert.ok(rssAfter - rssBefore < 256 * 1024 * 1024, `16 MiB Bytes read RSS delta too large: ${rssAfter - rssBefore}`);
+
+  // 2. Lossless Date & Uint8Array query filters on BOTH typed fields AND `any` fields (sync, async, watch)
+  const d1 = new Date(1_700_000_000_000);
+  const d2 = new Date(1_700_000_500_000);
+  const b1 = new Uint8Array([1, 2, 3, 255]);
+  const b2 = new Uint8Array([9, 8, 7]);
+  db.executeWireBatch(buildWireBatch((b) => {
+    const r1 = b.create('Record', { ts: d1, raw: b1, dyn: d1 }, 'r-ts');
+    const r2 = b.create('Record', { ts: d2, raw: b2, dyn: b1 }, 'r-bytes');
+    b.create('Record', { ts: d2, raw: b2, dyn: 1_700_000_000_000 }, 'r-int');
+    b.link(r1, 'links', r2, { info: { at: d1, sig: b1 } });
+  }));
+  assert.deepEqual(
+    db.query({
+      source: { kind: 'type', typeName: 'Record' },
+      steps: [{ kind: 'filter', expr: { op: 'eq', field: 'ts', value: d1 } }],
+      terminal: { kind: 'ids' },
+    }).ids,
+    ['r-ts'],
+  );
+  assert.deepEqual(
+    db.query({
+      source: { kind: 'type', typeName: 'Record' },
+      steps: [{ kind: 'filter', expr: { op: 'eq', field: 'raw', value: b1 } }],
+      terminal: { kind: 'ids' },
+    }).ids,
+    ['r-ts'],
+  );
+  // On `any` field, Date matches Date ONLY (not Int with same epoch ms!) and Uint8Array matches Uint8Array ONLY!
+  assert.deepEqual(
+    db.query({
+      source: { kind: 'type', typeName: 'Record' },
+      steps: [{ kind: 'filter', expr: { op: 'eq', field: 'dyn', value: d1 } }],
+      terminal: { kind: 'ids' },
+    }).ids,
+    ['r-ts'],
+  );
+  assert.deepEqual(
+    db.query({
+      source: { kind: 'type', typeName: 'Record' },
+      steps: [{ kind: 'filter', expr: { op: 'eq', field: 'dyn', value: b1 } }],
+      terminal: { kind: 'ids' },
+    }).ids,
+    ['r-bytes'],
+  );
+  const asyncRes = await db.queryAsync({
+    source: { kind: 'type', typeName: 'Record' },
+    steps: [{ kind: 'filter', expr: { op: 'eq', field: 'dyn', value: d1 } }],
+    terminal: { kind: 'rows' },
+  });
+  assert.ok(asyncRes.rows[0].fields.ts instanceof Date);
+  assert.ok(asyncRes.rows[0].fields.raw instanceof Uint8Array);
+  const edge0 = db.getEdges('r-ts', 'links', 'out')[0];
+  assert.ok(edge0.info.at instanceof Date && edge0.info.at.getTime() === d1.getTime());
+  assert.ok(edge0.info.sig instanceof Uint8Array && Buffer.compare(edge0.info.sig, b1) === 0);
+
+  // 3. Non-plain objects are cleanly rejected with INVALID_ARGUMENT in query filters & schema
+  class CustomBox { constructor() { this.x = 1; } }
+  for (const bad of [
+    new RegExp('abc'),
+    new Map([['a', 1]]),
+    new Set([1]),
+    new CustomBox(),
+    new Float32Array([1, 2]),
+    new Int32Array([1, 2]),
+    new Date(Number.NaN),
+    Object.create(Date.prototype),
+    Object.create(Uint8Array.prototype),
+  ]) {
+    assert.throws(
+      () => db.query({
+        source: { kind: 'type', typeName: 'Record' },
+        steps: [{ kind: 'filter', expr: { op: 'eq', field: 'dyn', value: bad } }],
+        terminal: { kind: 'ids' },
+      }),
+      (err) => err.code === 'INVALID_ARGUMENT',
+    );
+  }
+
+  // 4. fast-check round-trip property across write, read, query, watch, and hook paths
+  const arbCanonical = fc.letrec((tie) => ({
+    leaf: fc.oneof(
+      fc.constant(null),
+      fc.boolean(),
+      fc.integer({ min: -1_000_000, max: 1_000_000 }),
+      fc.double({ min: -1e6, max: 1e6, noNaN: true, noDefaultInfinity: true }).map((n) => (Object.is(n, -0) ? 0 : n)),
+      fc.string({ maxLength: 24 }),
+      fc.integer({ min: 0, max: 2_000_000_000_000 }).map((ms) => new Date(ms)),
+      fc.uint8Array({ maxLength: 32 }),
+    ),
+    val: fc.oneof(
+      { depthSize: 'small' },
+      tie('leaf'),
+      fc.array(tie('val'), { maxLength: 4 }),
+      fc.dictionary(
+        fc.string({ minLength: 1, maxLength: 8 }).filter((k) => k !== '__proto__'),
+        tie('val'),
+        { maxKeys: 4 },
+      ),
+    ),
+  })).val;
+
+  let hookObserved = 0;
+  const hid = db.registerBeforeCommit(['Record'], () => {
+    hookObserved += 1;
+    return null;
+  });
+  let seq = 0;
+  fc.assert(
+    fc.property(arbCanonical, (sample) => {
+      const id = `fc-${seq++}`;
+      db.executeWireBatch(buildWireBatch((b) => {
+        b.create('Record', { dyn: sample }, id);
+      }));
+      const got = db.get(id);
+      assert.ok(got);
+      assert.deepStrictEqual(got.fields.dyn, sample);
+      const q = db.query({
+        source: { kind: 'ids', ids: [id] },
+        steps: [{ kind: 'filter', expr: { op: 'eq', field: 'dyn', value: sample } }],
+        terminal: { kind: 'rows' },
+      });
+      assert.equal(q.rows.length, 1);
+      assert.deepStrictEqual(q.rows[0].fields.dyn, sample);
+      const w = db.registerWatch(
+        {
+          source: { kind: 'ids', ids: [id] },
+          steps: [],
+          terminal: { kind: 'rows' },
+        },
+        { mode: 'declarative', minGapMs: 0 },
+        1000 + seq,
+      );
+      assert.deepStrictEqual(w.answer.rows[0].fields.dyn, sample);
+      db.unregisterWatch(w.watchId);
+    }),
+    { numRuns: 40, seed: 20261130 },
+  );
+  db.unregisterBeforeCommit(hid);
+  assert.equal(hookObserved, 40);
 });

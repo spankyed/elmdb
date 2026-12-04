@@ -52,7 +52,7 @@ function message(i) {
 
 function expectedFields(i) {
   const fields = {
-    attachment: Array.from({ length: 64 }, (_, j) => (i * 31 + j) % 251),
+    attachment: new Uint8Array(Array.from({ length: 64 }, (_, j) => (i * 31 + j) % 251)),
     body: body(i),
     channel: `channel-${String(Math.floor(i / PER_CHANNEL)).padStart(4, '0')}`,
     meta: { depth: i % 4, labels: ['inbox', `l${i % 5}`], thread: `thread-${Math.floor(i / 10)}` },
@@ -210,7 +210,10 @@ try {
   for (const w of workloads) {
     const answer = w.exec();
     w.check(answer);
-    const canonical = Buffer.from(JSON.stringify(answer), 'utf8');
+    const canonical = Buffer.from(
+      JSON.stringify(answer, (_k, v) => (v instanceof Uint8Array ? Array.from(v) : v)),
+      'utf8',
+    );
     const answerBytes = canonical.length;
     const answerSha256 = createHash('sha256').update(canonical).digest('hex');
 

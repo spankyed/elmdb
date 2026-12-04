@@ -12,10 +12,18 @@ import type {
 } from 'elmdb';
 import { createBatchWriter, encodeBatch, isThenable, runSyncCallback, type BatchWriter, type LinkOptions } from './batch.ts';
 import type { CommitDelta, EarsDatabase, EdgeDirection } from './database.ts';
-import { EarsError, isEarsError, toEarsError } from './errors.ts';
+import { EarsError, isEarsError, isFatalHandleError, toEarsError } from './errors.ts';
 import type { EarsOperationObserver } from './observer.ts';
 import { createQueryRoot, type EntityRow, type QueryRoot } from './query.ts';
-import { createSystemClock, WatchPump, type AfterClock, type EarsClock, type WatchController } from './watch.ts';
+import { TimerSlot } from './timer.ts';
+import {
+  createSystemClock,
+  WatchPump,
+  type AfterClock,
+  type CrossProcessWakeSource,
+  type EarsClock,
+  type WatchController,
+} from './watch.ts';
 
 /**
  * Synchronous hook invoked inside a native LMDB nested savepoint before a commit finalizes.
@@ -59,6 +67,8 @@ export interface CreateEarsEngineOptions {
   readonly watchTurnSliceMs?: number;
   /** Optional cooperative background maintenance scheduler (disabled by default; stops cleanly on `close()`). */
   readonly autoMaintain?: AutoMaintainOptions;
+  /** Optional cross-process change notification source subscribed lazily while watches are active. */
+  readonly crossProcessWake?: CrossProcessWakeSource;
 }
 
 /** Administrative, schema evolution, and maintenance operations on an `EarsEngine`. */
@@ -188,16 +198,16 @@ function wireBatchOpCount(payload: Uint8Array): number {
   return view.getUint32(5, true);
 }
 
-function scheduleClockTimer(clock: EarsClock | AfterClock, delayMs: number, run: () => void): () => void {
-  const safeDelay = Math.max(0, Math.floor(delayMs));
-  if ('after' in clock && typeof clock.after === 'function') {
-    return clock.after(safeDelay, run);
+const HNSW_COMPACT_TOMBSTONE_RATIO = 0.25;
+
+function hasPendingIndexMaintenance(statuses: readonly IndexStatus[]): boolean {
+  for (const st of statuses) {
+    if (st.state === 'building' || st.state === 'rebuilding') return true;
+    if (st.pendingCount !== null && st.pendingCount > 0) return true;
+    if (st.tombstoneRatio !== null && st.tombstoneRatio >= HNSW_COMPACT_TOMBSTONE_RATIO) return true;
+    if (st.rankResidualL1 !== null && st.rankResidualL1 > 0) return true;
   }
-  const earsClock = clock as EarsClock;
-  const handle = earsClock.setTimeout(run, safeDelay);
-  return () => {
-    earsClock.clearTimeout(handle);
-  };
+  return false;
 }
 
 /** Creates an instance-scoped EARS v2 engine over an open `EarsDatabase`. */
@@ -209,7 +219,15 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
   let hookDepth = 0;
   let outerTxnMutated = false;
   const isInWriteTxn = (): boolean => txnDepth > 0 || hookDepth > 0;
-  const pump = new WatchPump(db, clock, options.onWatchError, observer, options.watchTurnSliceMs, isInWriteTxn);
+  const pump = new WatchPump(
+    db,
+    clock,
+    options.onWatchError,
+    observer,
+    options.watchTurnSliceMs,
+    isInWriteTxn,
+    options.crossProcessWake,
+  );
   const query = createQueryRoot(db, pump, observer, isInWriteTxn);
 
   const autoCfg = options.autoMaintain;
@@ -223,27 +241,24 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       : 0;
   const maintMaxEntities =
     autoCfg?.maxEntities !== undefined && Number.isFinite(autoCfg.maxEntities)
-      ? Math.max(1, Math.floor(autoCfg.maxEntities))
+      ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(1, Math.floor(autoCfg.maxEntities)))
       : 64;
   let maintClosed = false;
   let maintRunning = false;
   let maintWorkQueued = false;
   let maintTimerKind: 'active' | 'idle' | null = null;
-  let cancelMaintTimer: (() => void) | null = null;
+  const maintTimer = new TimerSlot(clock);
 
   const cancelPendingMaintTimer = (): void => {
     maintTimerKind = null;
-    if (cancelMaintTimer !== null) {
-      const cancel = cancelMaintTimer;
-      cancelMaintTimer = null;
-      cancel();
-    }
+    maintTimer.cancel();
   };
 
   const stopMaintainer = (): void => {
     maintClosed = true;
     maintWorkQueued = false;
-    cancelPendingMaintTimer();
+    maintTimerKind = null;
+    maintTimer.dispose();
   };
 
   const scheduleMaintSlice = (kind: 'active' | 'idle'): void => {
@@ -268,10 +283,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     }
     const delayMs = kind === 'active' ? activeDelayMs : idleIntervalMs;
     maintTimerKind = kind;
-    let firedSync = false;
-    const cancel = scheduleClockTimer(clock, delayMs, () => {
-      firedSync = true;
-      cancelMaintTimer = null;
+    maintTimer.arm(delayMs, () => {
       maintTimerKind = null;
       if (maintClosed || db.readOnly) {
         return;
@@ -288,8 +300,15 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         more = db.driveBackgroundWork(maintMaxEntities);
       } catch (error) {
         const earsErr = toEarsError(error);
-        if (earsErr.code === 'CLOSED' || earsErr.code === 'READ_ONLY') {
+        if (isFatalHandleError(earsErr.code)) {
           stopMaintainer();
+          if (earsErr.code !== 'CLOSED' && earsErr.code !== 'READ_ONLY') {
+            try {
+              autoCfg.onError?.(earsErr);
+            } catch {
+              // Isolate throwing user error handler.
+            }
+          }
           return;
         }
         transientError = true;
@@ -318,9 +337,6 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         scheduleMaintSlice('idle');
       }
     });
-    if (!firedSync && !maintClosed && maintTimerKind === kind) {
-      cancelMaintTimer = cancel;
-    }
   };
 
   const notifyMaintenanceWork = (): void => {
@@ -329,8 +345,39 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     }
   };
 
-  if (autoCfg !== undefined && !db.readOnly && idleIntervalMs > 0) {
-    scheduleMaintSlice('idle');
+  // On startup, perform an O(1) `indexStatus()` check so pre-existing deferred builds, pending HNSW
+  // queues, compaction backlog, or dirty PageRank residuals begin converging immediately — even when
+  // `idleIntervalMs === 0`!
+  if (autoCfg !== undefined && !db.readOnly) {
+    let needsImmediate = false;
+    try {
+      needsImmediate = hasPendingIndexMaintenance(db.indexStatus());
+    } catch (error) {
+      const earsErr = toEarsError(error);
+      if (isFatalHandleError(earsErr.code)) {
+        stopMaintainer();
+        if (earsErr.code !== 'CLOSED' && earsErr.code !== 'READ_ONLY') {
+          try {
+            autoCfg.onError?.(earsErr);
+          } catch {
+            // Isolate user error handler.
+          }
+        }
+      } else {
+        try {
+          autoCfg.onError?.(earsErr);
+        } catch {
+          // Isolate user error handler.
+        }
+      }
+    }
+    if (!maintClosed) {
+      if (needsImmediate) {
+        scheduleMaintSlice('active');
+      } else if (idleIntervalMs > 0) {
+        scheduleMaintSlice('idle');
+      }
+    }
   }
 
   const runBatchPayload = (payload: Uint8Array, ops = 1): BatchResult => {
@@ -653,11 +700,9 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     setEmbeddings(indexName: string, id: string, vectors: ReadonlyArray<ReadonlyArray<number>>): void {
       const finish = observer?.start({ kind: 'write', ops: 1, watch: false, inUnit: isInWriteTxn() });
       try {
-        db.setEmbeddings(
-          indexName,
-          id,
-          vectors.map((v) => [...v]),
-        );
+        // Pass `vectors` directly into the binding's bounded array extractor without allocating
+        // intermediate JS copies (defeating sparse `new Array(0xffffffff)` V8 OOM attacks).
+        db.setEmbeddings(indexName, id, vectors as Array<Array<number>>);
       } catch (error) {
         const earsErr = toEarsError(error);
         finish?.({ outcome: 'error', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });
@@ -794,7 +839,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       let hookId: number;
       try {
         hookId = db.registerBeforeCommit(
-          typeNames === null ? null : [...typeNames],
+          typeNames === null ? null : (typeNames as Array<string>),
           (delta: CommitDelta): unknown => {
             hookDepth++;
             try {

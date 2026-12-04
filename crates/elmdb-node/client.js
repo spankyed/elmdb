@@ -4,6 +4,9 @@
 'use strict';
 
 const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder('utf-8', { fatal: true });
+const MAX_SAFE_I64_BIGINT = 9007199254740991n;
+const MIN_SAFE_I64_BIGINT = -9007199254740991n;
 const TYPED_ARRAY_PROTO = Object.getPrototypeOf(Uint8Array.prototype);
 const TYPED_ARRAY_TAG_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, Symbol.toStringTag)?.get;
 const TYPED_ARRAY_BUFFER_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'buffer')?.get;
@@ -93,11 +96,28 @@ class BatchSlot {
   }
 }
 
+const MAX_WIRE_ARRAY_LEN = 1_000_000;
+const ARRAY_BUFFER_BYTE_LENGTH = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')?.get;
+
+/** @param {unknown} v */
+function isRealArrayBuffer(v) {
+  if (!ARRAY_BUFFER_BYTE_LENGTH) return v instanceof ArrayBuffer;
+  try {
+    ARRAY_BUFFER_BYTE_LENGTH.call(v);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** @param {unknown} v */
 function isPlainObject(v) {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
+  if (ArrayBuffer.isView(v) || isRealArrayBuffer(v) || asRealDateMs(v) !== null) return false;
   const proto = Object.getPrototypeOf(v);
-  return proto === Object.prototype || proto === null;
+  if (proto === Object.prototype || proto === null) return true;
+  // Accept cross-realm plain objects whose prototype is another realm's `Object.prototype`.
+  return Object.getPrototypeOf(proto) === null && Object.prototype.hasOwnProperty.call(proto, 'hasOwnProperty');
 }
 
 class WireWriter {
@@ -255,6 +275,9 @@ class WireWriter {
       return;
     }
     if (Array.isArray(value)) {
+      if (value.length > MAX_WIRE_ARRAY_LEN) {
+        throw new RangeError(`Array length ${value.length} exceeds maximum ${MAX_WIRE_ARRAY_LEN}`);
+      }
       this.u8(10); // Array
       const lenPos = this.len;
       this.u32(0);
@@ -540,4 +563,262 @@ function buildWireBatch(fn) {
   return b.encode();
 }
 
-module.exports = { BatchSlot, WireBatchBuilder, buildWireBatch };
+/**
+ * Encodes a single JS value into `elmdb-wire` canonical binary format (tags `0..=11`).
+ * Rejects non-plain objects, lone UTF-16 surrogates, non-finite numbers, and `__proto__` keys.
+ * @param {unknown} value
+ * @returns {Uint8Array}
+ */
+function encodeWireValue(value) {
+  const w = new WireWriter(64);
+  w.value(value, 0);
+  return w.finish();
+}
+
+class WireReader {
+  /** @param {Uint8Array} buf */
+  constructor(buf) {
+    const real = asRealUint8Array(buf);
+    if (real === null) {
+      throw new TypeError('Wire buffer must be a Uint8Array');
+    }
+    this.buf = real;
+    this.view = new DataView(real.buffer, real.byteOffset, real.byteLength);
+    this.pos = 0;
+  }
+
+  /** @param {number} n */
+  need(n) {
+    if (n < 0 || this.pos + n > this.buf.byteLength) {
+      throw new RangeError('Unexpected end of elmdb wire frame');
+    }
+  }
+
+  u8() {
+    this.need(1);
+    return this.buf[this.pos++];
+  }
+
+  u16() {
+    this.need(2);
+    const v = this.view.getUint16(this.pos, true);
+    this.pos += 2;
+    return v;
+  }
+
+  u32() {
+    this.need(4);
+    const v = this.view.getUint32(this.pos, true);
+    this.pos += 4;
+    return v;
+  }
+
+  i64() {
+    this.need(8);
+    const v = this.view.getBigInt64(this.pos, true);
+    this.pos += 8;
+    return v;
+  }
+
+  f64() {
+    this.need(8);
+    const v = this.view.getFloat64(this.pos, true);
+    this.pos += 8;
+    return v;
+  }
+
+  /** @param {number} n */
+  sliceCopy(n) {
+    this.need(n);
+    const out = this.buf.slice(this.pos, this.pos + n);
+    this.pos += n;
+    return out;
+  }
+
+  str() {
+    const len = this.u32();
+    this.need(len);
+    const s = TEXT_DECODER.decode(this.buf.subarray(this.pos, this.pos + len));
+    this.pos += len;
+    return s;
+  }
+
+  /**
+   * @param {number} depth
+   * @returns {unknown}
+   */
+  value(depth = 0) {
+    if (depth > 64) {
+      throw new RangeError('Wire value nesting depth exceeds 64');
+    }
+    const tag = this.u8();
+    switch (tag) {
+      case 0:
+        return null;
+      case 1:
+        return false;
+      case 2:
+        return true;
+      case 3: {
+        const bi = this.i64();
+        return bi >= MIN_SAFE_I64_BIGINT && bi <= MAX_SAFE_I64_BIGINT ? Number(bi) : bi;
+      }
+      case 4: {
+        const f = this.f64();
+        if (!Number.isFinite(f)) {
+          throw new RangeError('Non-finite float in elmdb wire value');
+        }
+        return f;
+      }
+      case 5: {
+        const ms = this.i64();
+        const ns = this.u32();
+        if (ns >= 1_000_000_000) {
+          throw new RangeError('Timestamp nanoseconds out of range in elmdb wire value');
+        }
+        return new Date(Number(ms));
+      }
+      case 6: {
+        // EntityRef (unresolved internal u64 key fallback)
+        this.need(8);
+        const key = this.view.getBigUint64(this.pos, true);
+        this.pos += 8;
+        return `__entity_key:${key.toString()}`;
+      }
+      case 7:
+      case 8:
+        return this.str();
+      case 9: {
+        const len = this.u32();
+        return this.sliceCopy(len);
+      }
+      case 10: {
+        const byteLen = this.u32();
+        if (byteLen < 4 || this.pos + byteLen > this.buf.byteLength) {
+          throw new RangeError('Array wire length invalid or exceeds buffer');
+        }
+        const endPos = this.pos + byteLen;
+        const count = this.u32();
+        const out = [];
+        for (let i = 0; i < count; i++) {
+          out.push(this.value(depth + 1));
+        }
+        if (this.pos !== endPos) {
+          throw new RangeError('Array wire byte length mismatch');
+        }
+        return out;
+      }
+      case 11: {
+        const byteLen = this.u32();
+        if (byteLen < 4 || this.pos + byteLen > this.buf.byteLength) {
+          throw new RangeError('Object wire length invalid or exceeds buffer');
+        }
+        const endPos = this.pos + byteLen;
+        const count = this.u32();
+        /** @type {Record<string, unknown>} */
+        const out = {};
+        for (let i = 0; i < count; i++) {
+          const k = this.str();
+          const v = this.value(depth + 1);
+          if (k === '__proto__') {
+            Object.defineProperty(out, k, { value: v, writable: true, enumerable: true, configurable: true });
+          } else {
+            out[k] = v;
+          }
+        }
+        if (this.pos !== endPos) {
+          throw new RangeError('Object wire byte length mismatch');
+        }
+        return out;
+      }
+      default:
+        throw new RangeError(`Unknown elmdb wire value tag ${tag}`);
+    }
+  }
+}
+
+/**
+ * Decodes a single `elmdb-wire` canonical binary value into a native JS value
+ * (`Date` for `Timestamp`, `Uint8Array` for `Bytes`, safe `number` / `BigInt` for `Int`).
+ * @param {Uint8Array} bytes
+ * @returns {unknown}
+ */
+function decodeWireValue(bytes) {
+  const r = new WireReader(bytes);
+  const val = r.value(0);
+  if (r.pos !== r.buf.byteLength) {
+    throw new RangeError('Trailing bytes in elmdb wire value');
+  }
+  return val;
+}
+
+/**
+ * Decodes an `elmdb-wire` (`EWR2`) binary result frame produced by `ResultEncoder`.
+ * @param {Uint8Array} bytes
+ * @returns {Array<{ id: string, typeName: string, fields: Record<string, unknown> }>}
+ */
+function decodeResultFrame(bytes) {
+  const r = new WireReader(bytes);
+  if (r.u8() !== 0x45 || r.u8() !== 0x57 || r.u8() !== 0x52 || r.u8() !== 0x32) {
+    throw new RangeError('Invalid EWR2 result frame magic');
+  }
+  const dictLen = r.u16();
+  if (dictLen * 4 > r.buf.byteLength - r.pos) {
+    throw new RangeError('EWR2 dictionary length exceeds remaining frame bytes');
+  }
+  /** @type {string[]} */
+  const dict = [];
+  for (let i = 0; i < dictLen; i++) {
+    dict.push(r.str());
+  }
+  const rowCount = r.u32();
+  if (rowCount * 8 > r.buf.byteLength - r.pos) {
+    throw new RangeError('EWR2 row count exceeds remaining frame bytes');
+  }
+  /** @type {Array<{ id: string, typeName: string, fields: Record<string, unknown> }>} */
+  const rows = [];
+  for (let i = 0; i < rowCount; i++) {
+    const id = r.str();
+    const typeSym = r.u16();
+    if (typeSym >= dictLen) {
+      throw new RangeError('Invalid type dictionary index in EWR2 frame');
+    }
+    const typeName = dict[typeSym];
+    const fieldCount = r.u16();
+    /** @type {Record<string, unknown>} */
+    const fields = {};
+    for (let j = 0; j < fieldCount; j++) {
+      const nameSym = r.u16();
+      if (nameSym >= dictLen) {
+        throw new RangeError('Invalid field dictionary index in EWR2 frame');
+      }
+      const fieldName = dict[nameSym];
+      const mode = r.u8();
+      /** @type {unknown} */
+      let val;
+      if (mode === 0xfe) {
+        const refSym = r.u16();
+        if (refSym >= dictLen) {
+          throw new RangeError('Invalid ref dictionary index in EWR2 frame');
+        }
+        val = dict[refSym];
+      } else if (mode === 0xff) {
+        val = r.value(0);
+      } else {
+        throw new RangeError(`Invalid EWR2 field value mode ${mode}`);
+      }
+      if (fieldName === '__proto__') {
+        Object.defineProperty(fields, fieldName, { value: val, writable: true, enumerable: true, configurable: true });
+      } else {
+        fields[fieldName] = val;
+      }
+    }
+    rows.push({ id, typeName, fields });
+  }
+  if (r.pos !== r.buf.byteLength) {
+    throw new RangeError('Trailing bytes in EWR2 result frame');
+  }
+  return rows;
+}
+
+module.exports = { BatchSlot, WireBatchBuilder, buildWireBatch, encodeWireValue, decodeWireValue, decodeResultFrame };

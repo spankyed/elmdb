@@ -158,4 +158,62 @@ describe('@elmdb/ears defineEars typed facade', () => {
     };
     expect(typeof _typeChecks).toBe('function');
   });
+
+  it('Stack 4: derives TypedEntityRow fields from DecodedValue and matches runtime Date / Uint8Array / BigInt decoding', () => {
+    const richSchema: Schema = {
+      types: {
+        BlobDoc: {
+          fields: {
+            createdAt: { type: 'timestamp' },
+            payload: { type: 'bytes' },
+            big: { type: 'int64' },
+            meta: { type: 'object', optional: true },
+          },
+        },
+      },
+      relations: {},
+    };
+    interface RichSchemaShape {
+      entities: {
+        BlobDoc: {
+          createdAt: Date;
+          payload: Uint8Array;
+          big: bigint;
+          meta?: { at: Date; raw: Uint8Array };
+        };
+      };
+    }
+    const { database } = temps.open({ schema: richSchema });
+    const engine = createEarsEngine({ database });
+    const rich = defineEars<RichSchemaShape>(() => engine);
+
+    const createdAt = new Date(1_700_000_000_000);
+    const payload = new Uint8Array([1, 2, 3, 255]);
+    const big = (1n << 60n) + 9n;
+    const id = rich.create('BlobDoc', { createdAt, payload, big, meta: { at: createdAt, raw: payload } }, 'bd-1');
+
+    const row = rich.get(id);
+    expect(row).not.toBeNull();
+    // Compile-time type equality check against DecodedValue output
+    const _dateCheck: Date = row!.fields.createdAt;
+    const _bytesCheck: Uint8Array = row!.fields.payload;
+    const _bigCheck: number | bigint = row!.fields.big;
+    const _nestedDate: Date | undefined = row!.fields.meta?.at;
+    const _nestedBytes: Uint8Array | undefined = row!.fields.meta?.raw;
+    void [_dateCheck, _bytesCheck, _bigCheck, _nestedDate, _nestedBytes];
+
+    // Runtime fidelity check
+    expect(row!.fields.createdAt).toBeInstanceOf(Date);
+    expect(row!.fields.createdAt.getTime()).toBe(createdAt.getTime());
+    expect(row!.fields.payload).toBeInstanceOf(Uint8Array);
+    expect(Array.from(row!.fields.payload)).toEqual([1, 2, 3, 255]);
+    expect(row!.fields.big).toBe(big);
+    expect(row!.fields.meta?.at).toBeInstanceOf(Date);
+    expect(row!.fields.meta?.raw).toBeInstanceOf(Uint8Array);
+
+    const queried = rich.query.of('BlobDoc').where('createdAt', createdAt).where('payload', payload).all();
+    expect(queried).toHaveLength(1);
+    expect(queried[0]?.fields.createdAt).toBeInstanceOf(Date);
+    expect(queried[0]?.fields.payload).toBeInstanceOf(Uint8Array);
+  });
 });

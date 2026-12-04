@@ -1217,47 +1217,72 @@ impl InvalidationIndex {
         &mut self,
         engine: &Engine<S, V, C>,
     ) -> Result<Vec<WatchId>> {
+        let from_seq = self.latest_seq;
         let (ro, schema) = engine.begin_read_pinned()?;
         let tip_maint = elmdb_engine::read_maint_seq(&ro, &engine.dbs())?;
-        let (tip_seq, summaries_opt) = elmdb_engine::read_commit_summaries_in_txn(&ro, &engine.dbs(), self.latest_seq)?;
-        let tip_epoch = schema.epoch;
+        let (tip_seq, summaries_opt) = elmdb_engine::read_commit_summaries_in_txn(&ro, &engine.dbs(), from_seq)?;
         drop(ro);
+        Ok(self.apply_cross_process_snapshot(&schema, tip_seq, tip_maint, summaries_opt))
+    }
+
+    /// Applies a cross-process `commit_log` snapshot that was captured *outside* the hub mutex,
+    /// reconciling safely against any concurrent local commits or catch-ups that advanced
+    /// `self.latest_seq` / `self.latest_maint_seq` / `self.latest_schema_epoch` in the meantime.
+    pub fn apply_cross_process_snapshot(
+        &mut self,
+        schema: &CompiledSchema,
+        tip_seq: u64,
+        tip_maint: u64,
+        summaries_opt: Option<Vec<CrossProcCommitSummary>>,
+    ) -> Vec<WatchId> {
+        let tip_epoch = schema.epoch;
 
         if tip_maint > self.latest_maint_seq {
-            self.record_full_invalidation(tip_seq, tip_maint, tip_epoch);
-            return Ok(self.all_watch_ids());
+            self.record_full_invalidation(
+                tip_seq.max(self.latest_seq),
+                tip_maint,
+                tip_epoch.max(self.latest_schema_epoch),
+            );
+            return self.all_watch_ids();
         }
 
-        if tip_seq <= self.latest_seq && tip_epoch == self.latest_schema_epoch {
-            return Ok(Vec::new());
+        if tip_seq <= self.latest_seq && tip_epoch <= self.latest_schema_epoch {
+            return Vec::new();
+        }
+
+        if tip_epoch < self.latest_schema_epoch {
+            // Snapshot predates a newer local schema change already applied under the lock.
+            return Vec::new();
         }
 
         let Some(summaries) = summaries_opt else {
             // > 4,096 commits elapsed cross-process: fail strictly safe!
-            self.record_full_invalidation(tip_seq, tip_maint, tip_epoch);
-            return Ok(self.all_watch_ids());
+            self.record_full_invalidation(tip_seq.max(self.latest_seq), tip_maint, tip_epoch);
+            return self.all_watch_ids();
         };
 
-        if !summaries.iter().map(|cp| cp.seq).eq(self.latest_seq.saturating_add(1)..=tip_seq) {
+        let tail: Vec<CrossProcCommitSummary> = summaries.into_iter().filter(|cp| cp.seq > self.latest_seq).collect();
+
+        if !tail.iter().map(|cp| cp.seq).eq(self.latest_seq.saturating_add(1)..=tip_seq) {
             // P0-2: Non-contiguous cross-process commit_log window -> fail strictly safe!
-            self.record_full_invalidation(tip_seq, tip_maint, tip_epoch);
-            return Ok(self.all_watch_ids());
+            self.record_full_invalidation(tip_seq.max(self.latest_seq), tip_maint, tip_epoch);
+            return self.all_watch_ids();
         }
 
-        if summaries.is_empty() {
-            return Ok(self.notify_schema_change_at_maint(tip_seq, tip_epoch, tip_maint));
+        if tail.is_empty() {
+            return self.notify_schema_change_at_maint(tip_seq.max(self.latest_seq), tip_epoch, tip_maint);
         }
 
         let mut all_dirty: FxHashSet<WatchId> = FxHashSet::default();
-        for cp in summaries {
-            let dirty = self.apply_cross_proc_summary_at_maint(&schema, &cp, tip_maint);
+        for cp in tail {
+            let dirty = self.apply_cross_proc_summary_at_maint(schema, &cp, tip_maint);
             all_dirty.extend(dirty);
         }
         // If `tip_epoch` advanced (e.g. schema change didn't emit a data commit summary), fail safe!
-        if tip_epoch != self.latest_schema_epoch {
-            all_dirty.extend(self.notify_schema_change_at_maint(tip_seq, tip_epoch, tip_maint));
+        if tip_epoch > self.latest_schema_epoch {
+            all_dirty.extend(self.notify_schema_change_at_maint(tip_seq.max(self.latest_seq), tip_epoch, tip_maint));
         }
-        Ok(all_dirty.into_iter().collect())
+        all_dirty.into_iter().collect()
     }
 
     /// Applies one `CrossProcCommitSummary` selectively (public for deterministic unit testing).
@@ -2454,5 +2479,114 @@ mod ring_budget_tests {
         assert_eq!(rs_cov_full.topk_watermarks[0].dir, OrderDir::Desc);
         assert_eq!(rs_cov_full.topk_watermarks[0].boundary_val, CanonicalValue::Int(6));
         assert!(rs_cov_full.coalesce_ranges().is_empty(), "full Top-K CoveringRows watch must omit subdb range");
+    }
+
+    #[test]
+    fn stack4_apply_cross_process_snapshot_reconciles_stale_overlapping_and_epoch_advance() {
+        use elmdb_engine::CrossProcCommitSummary;
+        use elmdb_storage::SubDbPool;
+        use std::collections::BTreeMap;
+
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "t".into(),
+            elmdb_engine::RawField { kind: elmdb_engine::RawFieldKind::String, optional: false, nullable: false },
+        );
+        let mut types = BTreeMap::new();
+        types.insert("N".into(), elmdb_engine::RawType { fields, indexes: BTreeMap::new(), ..Default::default() });
+        let mut pool = SubDbPool::default();
+        let (schema1, _) = elmdb_engine::CompiledSchema::compile(
+            &elmdb_engine::RawSchema { types, relations: BTreeMap::new() },
+            None,
+            &mut pool,
+        )
+        .unwrap();
+        let mut schema2 = schema1.clone();
+        schema2.epoch = schema1.epoch + 1;
+        let mut schema3 = schema1.clone();
+        schema3.epoch = schema1.epoch + 2;
+        let tid = schema1.type_by_name("N").unwrap().id;
+
+        let mut idx = InvalidationIndex::new_with_maint_seq(10, schema2.epoch, 1);
+        let mut rs = ReadSet::default();
+        rs.type_scans.insert(tid);
+        let _ = idx.register_after_read_with_maint(WatchId(1), 10, 1, schema2.epoch, &rs, &schema2);
+
+        // 1. Snapshot behind `latest_seq` (`tip_seq < 10`) or equal (`tip_seq == 10` even with `summaries: None`
+        //    ring-overflow) at same epoch -> no-op (kills `tip_seq > self.latest_seq -> >=` at line 1264!).
+        assert!(idx.apply_cross_process_snapshot(&schema2, 9, 1, Some(vec![])).is_empty());
+        assert!(idx.apply_cross_process_snapshot(&schema2, 10, 1, None).is_empty());
+
+        // 2. Stale schema snapshot (`tip_epoch < latest_schema_epoch`) even with `tip_seq > latest_seq` -> no-op.
+        assert!(idx.apply_cross_process_snapshot(&schema1, 15, 1, Some(vec![])).is_empty());
+
+        // 3. Overlapping summaries (`seq 9, 10, 11, 12` when `latest_seq == 10`) filter out `<= 10` and apply `11..=12`.
+        //    Crucially, `seq 9` and `10` touch `tid` while `11` and `12` do NOT: if `cp.seq > self.latest_seq` mutates
+        //    to `>=`, `tail` includes `10` (breaking contiguity `11..=12` and forcing full invalidation of `WatchId(1)`).
+        let mk_cp = |seq: u64, epoch: u64, touched: bool| CrossProcCommitSummary {
+            seq,
+            schema_epoch: epoch,
+            touched_types: if touched { vec![tid] } else { vec![] },
+            touched_rel_kinds: vec![],
+            touched_entities: None,
+        };
+        let dirty = idx.apply_cross_process_snapshot(
+            &schema2,
+            12,
+            1,
+            Some(vec![
+                mk_cp(9, schema2.epoch, true),
+                mk_cp(10, schema2.epoch, true),
+                mk_cp(11, schema2.epoch, false),
+                mk_cp(12, schema2.epoch, false),
+            ]),
+        );
+        assert!(dirty.is_empty(), "overlapping <= latest_seq summaries must be filtered without full invalidation");
+        assert_eq!(idx.latest_seq(), 12);
+        let dirty_hit = idx.apply_cross_process_snapshot(&schema2, 13, 1, Some(vec![mk_cp(13, schema2.epoch, true)]));
+        assert_eq!(dirty_hit, vec![WatchId(1)]);
+        assert_eq!(idx.latest_seq(), 13);
+
+        // 4. Advanced schema epoch (`schema3.epoch > schema2.epoch`) + trailing data summary
+        //    at old epoch triggers schema-change invalidation!
+        let dirty_ep = idx.apply_cross_process_snapshot(&schema3, 14, 1, Some(vec![mk_cp(14, schema2.epoch, false)]));
+        assert_eq!(dirty_ep, vec![WatchId(1)]);
+        assert_eq!(idx.latest_schema_epoch, schema3.epoch);
+
+        // 5. Direct `InvalidationIndex::catch_up_cross_process` against a live `Engine` detects commits
+        //    beyond `latest_seq` and returns dirtied watch IDs (kills `-> Ok(vec![])` at line 1220!).
+        let (eng, _) = elmdb_engine::Engine::open(
+            elmdb_sim::SimKvStore::new(elmdb_sim::SimKvConfig::default()),
+            elmdb_sim::SimVfs::new(elmdb_storage::BootId([0x66; 16])),
+            elmdb_sim::SimClock::new(1_700_000_000_000),
+            std::path::PathBuf::from("/sim-cp-catchup"),
+            elmdb_storage::DurabilityMode::Unsafe,
+        )
+        .unwrap();
+        let mut e_fields = BTreeMap::new();
+        e_fields.insert(
+            "t".into(),
+            elmdb_engine::RawField { kind: elmdb_engine::RawFieldKind::String, optional: false, nullable: false },
+        );
+        let mut e_types = BTreeMap::new();
+        e_types.insert(
+            "N".into(),
+            elmdb_engine::RawType { fields: e_fields, indexes: BTreeMap::new(), ..Default::default() },
+        );
+        eng.set_schema(&elmdb_engine::RawSchema { types: e_types, relations: BTreeMap::new() }).unwrap();
+        let sc = eng.schema();
+        let e_tid = sc.type_by_name("N").unwrap().id;
+        let mut idx2 = InvalidationIndex::new(0, sc.epoch);
+        let mut rs2 = ReadSet::default();
+        rs2.type_scans.insert(e_tid);
+        let _ = idx2.register_after_read(WatchId(7), 0, sc.epoch, &rs2, &sc);
+        eng.execute_batch(&[elmdb_wire::WireOp::Create {
+            type_name: "N".into(),
+            external_id: Some("n1".into()),
+            fields: vec![("t".into(), elmdb_wire::CanonicalValue::String("hi".into()))],
+        }])
+        .unwrap();
+        let caught = idx2.catch_up_cross_process(&eng).unwrap();
+        assert_eq!(caught, vec![WatchId(7)]);
     }
 }

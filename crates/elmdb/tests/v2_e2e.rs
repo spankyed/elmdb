@@ -5352,3 +5352,384 @@ fn stack3_opaque_cursor_pagination_oracle_icu_open_hnsw_and_primary_check_corrup
     );
     corrupt_db.close().unwrap();
 }
+
+#[test]
+fn stack4_group_commit_hook_isolation_proactive_growth_cross_db_write_and_canonical_queries() {
+    use elmdb::protocol::{CanonicalQueryAnswerBody, CanonicalQuerySpec};
+    use elmdb::{BeforeCommitHook, EdgeDir, TransactOptions, TypeMask};
+    use serde_json::json;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Cross-DB nested-write rejection (prevents AB-BA deadlock across two Databases) while cross-DB reads stay allowed.
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let schema_ab: Schema = serde_json::from_value(json!({
+        "types": {
+            "Item": { "fields": { "v": { "type": "string" } }, "indexes": {} }
+        },
+        "relations": {}
+    }))
+    .unwrap();
+    let db_a =
+        Database::open(dir_a.path(), OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() }).unwrap();
+    db_a.set_schema(&schema_ab).unwrap();
+    let db_b =
+        Database::open(dir_b.path(), OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() }).unwrap();
+    db_b.set_schema(&schema_ab).unwrap();
+    db_b.execute_batch(&[WireOp::Create {
+        type_name: "Item".into(),
+        external_id: Some("b-1".into()),
+        fields: vec![("v".into(), CanonicalValue::String("seed".into()))],
+    }])
+    .unwrap();
+
+    db_a.transact_scoped(TransactOptions::default(), || {
+        // Cross-DB read inside db_a's write txn MUST succeed (lock-free MVCC).
+        let got_b = db_b.get_canonical_row_resolved("b-1")?.expect("b-1 visible");
+        assert_eq!(got_b.fields.get("v"), Some(&CanonicalValue::String("seed".into())));
+        // Every cross-DB write entrypoint on db_b MUST fail cleanly with InvalidArgument!
+        assert_eq!(
+            db_b.transact_scoped(TransactOptions::default(), || Ok(())).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            db_b.execute_batch(&[WireOp::Create {
+                type_name: "Item".into(),
+                external_id: Some("b-bad".into()),
+                fields: vec![("v".into(), CanonicalValue::String("x".into()))],
+            }])
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(db_b.next_counter("c").unwrap_err().code, ErrorCode::InvalidArgument);
+        assert_eq!(db_b.set_counter("c", 1).unwrap_err().code, ErrorCode::InvalidArgument);
+        assert_eq!(db_b.sync().unwrap_err().code, ErrorCode::InvalidArgument);
+        Ok(())
+    })
+    .unwrap();
+    db_a.close().unwrap();
+    db_b.close().unwrap();
+
+    // 2. Group-commit caller isolation:
+    //    (a) Panicking Rust `beforeCommit` hook on `Hooked` MUST NOT fail concurrent `Plain` callers!
+    //    (b) Sibling `MDB_MAP_FULL` on `Blob` MUST NOT turn an innocent `Hooked` caller into `STORAGE_FULL`!
+    let dir_gc = tempfile::tempdir().unwrap();
+    let gc_schema: Schema = serde_json::from_value(json!({
+        "types": {
+            "Hooked": { "fields": { "tag": { "type": "string" } }, "indexes": {} },
+            "Plain": { "fields": { "tag": { "type": "string" } }, "indexes": {} },
+            "Blob": { "fields": { "body": { "type": "bytes" } }, "indexes": {} }
+        },
+        "relations": {}
+    }))
+    .unwrap();
+    let db_gc = Arc::new(
+        Database::open(
+            dir_gc.path(),
+            OpenOptions { durability: DurabilityMode::Strict, map_size: Some(512 * 1024), ..Default::default() },
+        )
+        .unwrap(),
+    );
+    db_gc.set_schema(&gc_schema).unwrap();
+    let hooked_tid = db_gc.schema().unwrap().type_by_name("Hooked").unwrap().id;
+    let mut hooked_mask = TypeMask::empty();
+    hooked_mask.insert(hooked_tid);
+
+    // (a) Panicking Rust hook on `Hooked` isolated from concurrent `Plain` writers:
+    let panic_hid = db_gc
+        .register_before_commit(BeforeCommitHook {
+            wants: hooked_mask.clone(),
+            callback: Arc::new(|_ctx| panic!("intentional hook panic")),
+        })
+        .unwrap();
+    let barrier = Arc::new(std::sync::Barrier::new(5));
+    let mut handles = Vec::new();
+    for i in 0..4usize {
+        let db = Arc::clone(&db_gc);
+        let bar = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            bar.wait();
+            db.execute_batch(&[WireOp::Create {
+                type_name: "Plain".into(),
+                external_id: Some(format!("plain-{i}")),
+                fields: vec![("tag".into(), CanonicalValue::String("ok".into()))],
+            }])
+        }));
+    }
+    let db_p = Arc::clone(&db_gc);
+    let bar_p = Arc::clone(&barrier);
+    let panic_handle = std::thread::spawn(move || {
+        bar_p.wait();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            db_p.execute_batch(&[WireOp::Create {
+                type_name: "Hooked".into(),
+                external_id: Some("hooked-panic".into()),
+                fields: vec![("tag".into(), CanonicalValue::String("boom".into()))],
+            }])
+        }))
+    });
+    for h in handles {
+        let res = h.join().unwrap();
+        assert!(res.is_ok(), "Plain sibling batch must succeed despite concurrent Hooked panic: {res:?}");
+    }
+    match panic_handle.join().unwrap() {
+        Ok(Err(e)) => assert_eq!(e.code, ErrorCode::HookAborted),
+        Err(_) => {} // solo non-coalesced leader path may unwind directly
+        Ok(Ok(_)) => panic!("panicking hook must not commit"),
+    }
+    assert!(db_gc.get_canonical_row_resolved("hooked-panic").unwrap().is_none());
+    assert!(db_gc.unregister_before_commit(panic_hid));
+
+    // (b) Healthy Rust hook on `Hooked` isolated from concurrent huge `Blob` sibling hitting `MDB_MAP_FULL`:
+    let hook_runs = Arc::new(AtomicUsize::new(0));
+    let hook_runs_c = Arc::clone(&hook_runs);
+    let ok_hid = db_gc
+        .register_before_commit(BeforeCommitHook {
+            wants: hooked_mask,
+            callback: Arc::new(move |_ctx| {
+                hook_runs_c.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        })
+        .unwrap();
+    // Pseudo-random incompressible bytes exceeding initial 512 KiB map
+    let mut x = 0x1234_5678u32;
+    let big_blob: Vec<u8> = (0..(600 * 1024))
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x >> 16) as u8
+        })
+        .collect();
+    let bar2 = Arc::new(std::sync::Barrier::new(3));
+    let db_h = Arc::clone(&db_gc);
+    let b_h = Arc::clone(&bar2);
+    let t_hook = std::thread::spawn(move || {
+        b_h.wait();
+        db_h.execute_batch(&[WireOp::Create {
+            type_name: "Hooked".into(),
+            external_id: Some("hooked-innocent".into()),
+            fields: vec![("tag".into(), CanonicalValue::String("clean".into()))],
+        }])
+    });
+    let db_big = Arc::clone(&db_gc);
+    let b_big = Arc::clone(&bar2);
+    let blob_c = big_blob.clone();
+    let t_big = std::thread::spawn(move || {
+        b_big.wait();
+        db_big.execute_batch(&[WireOp::Create {
+            type_name: "Blob".into(),
+            external_id: Some("big-sibling".into()),
+            fields: vec![("body".into(), CanonicalValue::Bytes(blob_c))],
+        }])
+    });
+    let db_p2 = Arc::clone(&db_gc);
+    let b_p2 = Arc::clone(&bar2);
+    let t_plain2 = std::thread::spawn(move || {
+        b_p2.wait();
+        db_p2.execute_batch(&[WireOp::Create {
+            type_name: "Plain".into(),
+            external_id: Some("plain-sibling".into()),
+            fields: vec![("tag".into(), CanonicalValue::String("clean".into()))],
+        }])
+    });
+    assert!(t_hook.join().unwrap().is_ok(), "innocent Hooked batch must NOT get StorageFull from sibling Blob!");
+    assert!(t_big.join().unwrap().is_ok(), "big Blob batch must auto-grow and succeed");
+    assert!(t_plain2.join().unwrap().is_ok(), "Plain sibling batch must succeed");
+    assert_eq!(hook_runs.load(Ordering::SeqCst), 1, "Hooked beforeCommit must run exactly once");
+    assert!(db_gc.unregister_before_commit(ok_hid));
+
+    // 3. Proactive map-size watermark growth between transactions:
+    //    Fill a fresh small DB past 75% in txn 1, then run a hook-bearing txn 2 writing ~20% more ->
+    //    proactive growth doubles the map BEFORE txn 2 opens, so txn 2 succeeds on attempt 1!
+    let dir_pro = tempfile::tempdir().unwrap();
+    let pro_schema: Schema = serde_json::from_value(json!({
+        "types": { "Chunk": { "fields": { "data": { "type": "bytes" } }, "indexes": {} } },
+        "relations": {}
+    }))
+    .unwrap();
+    let db_pro = Database::open(
+        dir_pro.path(),
+        OpenOptions { durability: DurabilityMode::Strict, map_size: Some(512 * 1024), ..Default::default() },
+    )
+    .unwrap();
+    db_pro.set_schema(&pro_schema).unwrap();
+    let initial_map = db_pro.stats().unwrap().map_size_bytes;
+    let fill_bytes: Vec<u8> = big_blob[..(initial_map as usize * 3 / 4)].to_vec();
+    db_pro
+        .execute_batch(&[WireOp::Create {
+            type_name: "Chunk".into(),
+            external_id: Some("c-1".into()),
+            fields: vec![("data".into(), CanonicalValue::Bytes(fill_bytes))],
+        }])
+        .unwrap();
+    let pro_hooks = Arc::new(AtomicUsize::new(0));
+    let pro_hooks_c = Arc::clone(&pro_hooks);
+    db_pro
+        .register_before_commit(BeforeCommitHook {
+            wants: TypeMask::all(),
+            callback: Arc::new(move |_ctx| {
+                pro_hooks_c.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        })
+        .unwrap();
+    let next_bytes: Vec<u8> = big_blob[..(initial_map as usize / 3)].to_vec();
+    db_pro
+        .execute_batch(&[WireOp::Create {
+            type_name: "Chunk".into(),
+            external_id: Some("c-2".into()),
+            fields: vec![("data".into(), CanonicalValue::Bytes(next_bytes))],
+        }])
+        .unwrap();
+    assert_eq!(pro_hooks.load(Ordering::SeqCst), 1, "proactive map growth avoids STORAGE_FULL on hook-bearing txn");
+    assert!(db_pro.stats().unwrap().map_size_bytes > initial_map);
+    db_pro.close().unwrap();
+
+    // 4. ClearHostHooksOnDrop drops closures OUTSIDE `host_hooks` lock (no self-deadlock on close!).
+    let dir_drop = tempfile::tempdir().unwrap();
+    let db_drop = Arc::new(
+        Database::open(dir_drop.path(), OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() })
+            .unwrap(),
+    );
+    struct ReentrantDropGuard {
+        db: Arc<Database>,
+        dropped: Arc<AtomicUsize>,
+    }
+    impl Drop for ReentrantDropGuard {
+        fn drop(&mut self) {
+            // Re-acquires `host_hooks` lock during close() teardown — would deadlock if cleared under lock!
+            let _ = self.db.unregister_before_commit((1u64 << 48) + 999);
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let dropped_flag = Arc::new(AtomicUsize::new(0));
+    let guard_obj = ReentrantDropGuard { db: Arc::clone(&db_drop), dropped: Arc::clone(&dropped_flag) };
+    let _host_id = db_drop
+        .register_host_before_commit(
+            TypeMask::all(),
+            Arc::new(move |_delta| {
+                let _keep = &guard_obj;
+                Ok(None)
+            }),
+        )
+        .unwrap();
+    db_drop.close().unwrap();
+    assert_eq!(dropped_flag.load(Ordering::SeqCst), 1);
+
+    // 5. Canonical reads, edges, queries (`Timestamp`/`Bytes` on typed & `Any` fields), watch_hash_128,
+    //    and outlier watch clock clamping on `Database`.
+    let dir_can = tempfile::tempdir().unwrap();
+    let can_schema: Schema = serde_json::from_value(json!({
+        "types": {
+            "Doc": {
+                "fields": {
+                    "ts": { "type": "timestamp" },
+                    "raw": { "type": "bytes" },
+                    "dyn": { "type": "any" }
+                },
+                "indexes": {
+                    "byTs": { "kind": "value", "fields": ["ts"] }
+                }
+            }
+        },
+        "relations": {
+            "ref": { "cardinality": "manyToMany", "endpoints": [{ "source": "Doc", "target": "Doc" }] }
+        }
+    }))
+    .unwrap();
+    let db_can = Database::open(
+        dir_can.path(),
+        OpenOptions {
+            durability: DurabilityMode::Unsafe,
+            build_policy: BuildPolicy::EagerInSchemaChange,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db_can.set_schema(&can_schema).unwrap();
+    let ts_val = CanonicalValue::Timestamp { ms: 1_700_000_000_123, ns: 0 };
+    let bytes_val = CanonicalValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef]);
+    db_can
+        .execute_batch(&[
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("d-ts".into()),
+                fields: vec![
+                    ("ts".into(), ts_val.clone()),
+                    ("raw".into(), bytes_val.clone()),
+                    ("dyn".into(), ts_val.clone()),
+                ],
+            },
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("d-int".into()),
+                fields: vec![
+                    ("ts".into(), CanonicalValue::Timestamp { ms: 1_700_000_000_999, ns: 0 }),
+                    ("raw".into(), CanonicalValue::Bytes(vec![1, 2])),
+                    ("dyn".into(), CanonicalValue::Int(1_700_000_000_123)),
+                ],
+            },
+            WireOp::Link {
+                source: EntityTarget::ExternalId("d-ts".into()),
+                rel_kind: "ref".into(),
+                target: EntityTarget::ExternalId("d-int".into()),
+                weight: Some(1.0f64.to_bits()),
+                info: Some(bytes_val.clone()),
+            },
+        ])
+        .unwrap();
+    let row = db_can.get_canonical_row_resolved("d-ts").unwrap().unwrap();
+    assert_eq!(row.fields.get("ts"), Some(&ts_val));
+    assert_eq!(row.fields.get("raw"), Some(&bytes_val));
+    let edges = db_can.get_canonical_edges_resolved("d-ts", Some("ref"), EdgeDir::Out).unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].info.as_ref(), Some(&bytes_val));
+
+    // Canonical query on `Any` field distinguishes `Timestamp(ms)` from `Int(ms)`!
+    let spec_dyn_ts = CanonicalQuerySpec {
+        spec: QuerySpec {
+            source: QuerySource::Type { type_name: "Doc".into(), include_trashed: false },
+            steps: vec![QueryStep::Filter {
+                expr: QueryFilter::Eq { field: "dyn".into(), value: serde_json::Value::Null },
+            }],
+            terminal: Some(QueryTerminal::Rows { fields: None }),
+            explain: false,
+        },
+        literals: vec![ts_val.clone()],
+    };
+    let ans = db_can.execute_query_spec_canonical(&spec_dyn_ts, ExecBudgets::default()).unwrap();
+    let CanonicalQueryAnswerBody::Rows { rows } = &ans.body else { panic!("expected rows") };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, "d-ts");
+    assert_eq!(rows[0].fields.get("ts"), Some(&ts_val));
+    assert_eq!(rows[0].fields.get("raw"), Some(&bytes_val));
+
+    // Watch clock outlier clamping on Database: u64::MAX does not stall subsequent real timestamps!
+    let (wid, init_ans) = db_can
+        .register_query_watch_canonical(
+            &spec_dyn_ts,
+            WatchPolicy { mode: elmdb::WatchMode::Declarative, min_gap_ms: 20, adaptive_multiplier: 1 },
+            u64::MAX,
+        )
+        .unwrap();
+    assert_eq!(init_ans.watch_hash_128(), ans.watch_hash_128());
+    let real_t = 1_700_000_000_000u64;
+    let _ = db_can.tick_watches(real_t);
+    db_can
+        .execute_batch(&[WireOp::Patch {
+            target: EntityTarget::ExternalId("d-ts".into()),
+            fields: vec![("raw".into(), CanonicalValue::Bytes(vec![9, 9]))],
+        }])
+        .unwrap();
+    let tick = db_can.tick_watches(real_t);
+    assert!(tick.next_wake_delay_ms.unwrap_or(0) <= 20, "outlier clock must not stall watch: {tick:?}");
+    let (_rerun_ans, changed) = db_can.rerun_query_watch_canonical(wid, &spec_dyn_ts, real_t + 25, 1).unwrap();
+    assert!(changed, "canonical watch hash must detect Bytes field mutation");
+
+    db_can.close().unwrap();
+    db_gc.close().unwrap();
+}

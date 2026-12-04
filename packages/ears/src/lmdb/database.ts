@@ -7,10 +7,88 @@ import type { BuildPolicy, DurabilityMode, EarsDatabase } from '../database.ts';
 import { createEarsEngine, type AutoMaintainOptions, type EarsEngine } from '../engine.ts';
 import { toEarsError, type EarsError } from '../errors.ts';
 import type { EarsOperationObserver } from '../observer.ts';
-import type { AfterClock, EarsClock } from '../watch.ts';
+import type { AfterClock, CrossProcessWakeSource, EarsClock } from '../watch.ts';
 
 /** Canonical elmdb v2 on-disk format identifier. */
 export const DATABASE_FORMAT = 'elmdb/2';
+
+const DEFAULT_FALLBACK_POLL_MS = 250;
+
+/**
+ * Built-in OS filesystem cross-process wake source using non-persistent `fs.watch(dir)`
+ * (instant kqueue/inotify/ReadDirectoryChangesW wake on cross-process commits) paired with
+ * a low-frequency `.unref()` fallback poll for exotic filesystems. Lazily attached ONLY while
+ * watches are active and torn down immediately on last unregister / `close()`.
+ */
+function createFsCrossProcessWake(dir: string, fallbackPollMs = DEFAULT_FALLBACK_POLL_MS): CrossProcessWakeSource {
+  return {
+    subscribe(onWake: () => void): () => void {
+      let closed = false;
+      let scheduled = false;
+      let coalesceTimer: ReturnType<typeof setTimeout> | undefined;
+      let pollTimer: ReturnType<typeof setInterval> | undefined;
+      let watcher: fs.FSWatcher | undefined;
+
+      const trigger = (): void => {
+        if (closed || scheduled) return;
+        scheduled = true;
+        coalesceTimer = setTimeout(() => {
+          coalesceTimer = undefined;
+          scheduled = false;
+          if (!closed) onWake();
+        }, 4);
+        coalesceTimer.unref?.();
+      };
+
+      try {
+        watcher = fs.watch(dir, { persistent: false }, (_eventType, filename) => {
+          if (closed) return;
+          if (
+            filename === null
+            || filename === undefined
+            || filename === 'data.mdb'
+            || filename === 'synced.v2'
+            || String(filename).endsWith('.mdb')
+          ) {
+            trigger();
+          }
+        });
+        watcher.on('error', () => {
+          // Fallback poll continues seamlessly if OS watcher emits an error.
+        });
+      } catch {
+        // Fallback poll handles filesystems where fs.watch is unavailable.
+      }
+
+      if (fallbackPollMs > 0) {
+        pollTimer = setInterval(() => {
+          if (!closed) onWake();
+        }, fallbackPollMs);
+        pollTimer.unref?.();
+      }
+
+      return () => {
+        closed = true;
+        if (coalesceTimer !== undefined) {
+          clearTimeout(coalesceTimer);
+          coalesceTimer = undefined;
+        }
+        if (pollTimer !== undefined) {
+          clearInterval(pollTimer);
+          pollTimer = undefined;
+        }
+        if (watcher !== undefined) {
+          try {
+            watcher.close();
+          } catch {
+            // Ignore close errors.
+          }
+          watcher = undefined;
+        }
+      };
+    },
+  };
+}
 
 /** Options for opening an elmdb v2 database via `@elmdb/ears/database`. */
 export interface DatabaseOptions {
@@ -38,6 +116,11 @@ export interface OpenEngineOptions extends DatabaseOptions {
   readonly observer?: EarsOperationObserver;
   /** Optional cooperative background maintenance scheduler configuration. */
   readonly autoMaintain?: AutoMaintainOptions;
+  /**
+   * Optional cross-process wake source override. Defaults to the built-in OS directory watcher
+   * with fallback polling; pass `false` to disable automatic cross-process wake.
+   */
+  readonly crossProcessWake?: CrossProcessWakeSource | false;
 }
 
 function toNativeOpenOptions(options: DatabaseOptions): OpenOptions {
@@ -80,6 +163,10 @@ export async function openDatabaseAsync(options: DatabaseOptions): Promise<EarsD
 export function openEngine(options: OpenEngineOptions): EarsEngine {
   const database = openDatabase(options);
   try {
+    const crossProcessWake =
+      options.crossProcessWake === false
+        ? undefined
+        : (options.crossProcessWake ?? createFsCrossProcessWake(database.path));
     return createEarsEngine({
       database,
       ...(options.clock !== undefined && { clock: options.clock }),
@@ -87,6 +174,7 @@ export function openEngine(options: OpenEngineOptions): EarsEngine {
       ...(options.observer !== undefined && { observer: options.observer }),
       ...(options.watchTurnSliceMs !== undefined && { watchTurnSliceMs: options.watchTurnSliceMs }),
       ...(options.autoMaintain !== undefined && { autoMaintain: options.autoMaintain }),
+      ...(crossProcessWake !== undefined && { crossProcessWake }),
     });
   } catch (error) {
     try {
@@ -102,6 +190,10 @@ export function openEngine(options: OpenEngineOptions): EarsEngine {
 export async function openEngineAsync(options: OpenEngineOptions): Promise<EarsEngine> {
   const database = await openDatabaseAsync(options);
   try {
+    const crossProcessWake =
+      options.crossProcessWake === false
+        ? undefined
+        : (options.crossProcessWake ?? createFsCrossProcessWake(database.path));
     return createEarsEngine({
       database,
       ...(options.clock !== undefined && { clock: options.clock }),
@@ -109,6 +201,7 @@ export async function openEngineAsync(options: OpenEngineOptions): Promise<EarsE
       ...(options.observer !== undefined && { observer: options.observer }),
       ...(options.watchTurnSliceMs !== undefined && { watchTurnSliceMs: options.watchTurnSliceMs }),
       ...(options.autoMaintain !== undefined && { autoMaintain: options.autoMaintain }),
+      ...(crossProcessWake !== undefined && { crossProcessWake }),
     });
   } catch (error) {
     try {

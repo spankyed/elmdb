@@ -106,4 +106,43 @@ describe('@elmdb/ears hostile JS boundary & close-race stress', () => {
       expect(() => engine.get('id-0')).toThrow();
     }
   });
+
+  it('Stack 4: rejects sparse 0xffffffff arrays on setEmbeddings/beforeCommit, depth > 128, and rolls back i-then cleanly', () => {
+    const { database } = temps.open({ schema });
+    const engine = createEarsEngine({ database });
+    engine.create('Item', { title: 'seed', score: 1 }, 'id-seed');
+
+    const sparse4g = new Array<unknown>(0xffffffff);
+    expect(() => engine.setEmbeddings('v', 'id-seed', sparse4g as unknown as number[][])).toThrowError(
+      expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+    );
+    expect(() => engine.setEmbeddings('v', 'id-seed', [sparse4g] as unknown as number[][])).toThrowError(
+      expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+    );
+    expect(() => engine.beforeCommit(sparse4g as unknown as string[], () => undefined)).toThrowError(
+      expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+    );
+
+    let deep135: Record<string, unknown> = { op: 'eq', field: 'title', value: 'x' };
+    for (let i = 0; i < 135; i += 1) deep135 = { op: 'not', filter: deep135 };
+    expect(() =>
+      engine.query.raw({
+        source: { kind: 'type', typeName: 'Item' },
+        steps: [{ kind: 'filter', expr: deep135 as never }],
+        terminal: { kind: 'ids' },
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'INVALID_ARGUMENT' }));
+
+    expect(() =>
+      engine.transact(() => {
+        engine.create('Item', { title: 'rollback-me', score: 2 }, 'i-then');
+        return {
+          get then() {
+            throw new Error('hostile .then getter');
+          },
+        };
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'INVALID_ARGUMENT' }));
+    expect(engine.get('i-then')).toBeNull();
+  });
 });

@@ -73,6 +73,7 @@ fn main() -> ExitCode {
         Some("scratch-target") => scratch_target(&workspace_root()),
         Some("check-sync") => check_sync(&workspace_root()),
         Some("check-commits") => check_commits(&workspace_root()),
+        Some("check-napi-vecs") => check_napi_vecs(&workspace_root()),
         Some("mutant-exclusions") => mutant_exclusions(&workspace_root()),
         Some("check-mutant-exclusions") => check_mutant_exclusions(&workspace_root()),
         Some("check-fuzz-compile") => check_fuzz_compile(&workspace_root()),
@@ -93,6 +94,7 @@ fn main() -> ExitCode {
                     ("serial Leiden", &|| check_leiden_serial(&root)),
                     ("elmdb-storage::locks", &|| check_sync(&root)),
                     ("one place commits", &|| check_commits(&root)),
+                    ("bounded N-API array extraction", &|| check_napi_vecs(&root)),
                     ("third-party notices", &|| check_notices(&root)),
                     ("bans, sources and advisories", &|| check_deny(env!("CARGO"), &root)),
                     ("mutant exclusions", &|| check_mutant_exclusions(&root)),
@@ -1077,6 +1079,161 @@ fn mdb_txn_commit_outside(crates_dir: &Path) -> Result<Vec<String>, String> {
     }
     found.sort();
     Ok(found)
+}
+
+/// Bans bare `Vec<...>` parameter types in `#[napi]`-annotated functions inside `crates/elmdb-node/src/`
+/// because napi-rs auto-extracts `Vec<T>` before panic/health guards and without sparse-array /
+/// `new Array(0xffffffff)` OOM protection. All collection parameters must use `Unknown<'_>` + `extract_bounded_array`.
+fn check_napi_vecs(root: &Path) -> Result<(), String> {
+    let dir = root.join("crates/elmdb-node/src");
+    let mut violations = Vec::new();
+    let mut pending = vec![dir];
+    while let Some(cur) = pending.pop() {
+        for entry in std::fs::read_dir(&cur).map_err(|e| format!("{}: {e}", cur.display()))? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            for line in napi_vec_param_lines(&source) {
+                violations.push(format!("{relative}:{line}"));
+            }
+        }
+    }
+    violations.sort();
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "bare `Vec<...>` parameter in `#[napi]` function (use `Unknown<'_>` + `extract_bounded_array`):\n  {}",
+            violations.join("\n  ")
+        ))
+    }
+}
+
+fn napi_vec_param_lines(source: &str) -> Vec<usize> {
+    let code = strip_comments_and_strings(source);
+    let napi_re = regex::Regex::new(r"#\s*\[\s*napi\b").expect("valid regex");
+    let fn_re = regex::Regex::new(r"\bfn\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]*>\s*)?\(").expect("valid regex");
+    let vec_re = regex::Regex::new(r"\bVec\s*<").expect("valid regex");
+    let bytes = code.as_bytes();
+    let mut found = Vec::new();
+
+    for m in napi_re.find_iter(&code) {
+        // Advance past the `#[napi...]` attribute brackets.
+        let mut i = m.start();
+        let mut depth = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'[' => depth += 1,
+                b']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        // Skip whitespace, additional attributes (`#[...]`), `pub(...)`, `async`, `unsafe`.
+        let rest = &code[i..];
+        let mut j = 0usize;
+        loop {
+            while j < rest.len() && rest.as_bytes()[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if rest[j..].starts_with('#') {
+                let mut d = 0usize;
+                while j < rest.len() {
+                    match rest.as_bytes()[j] {
+                        b'[' => d += 1,
+                        b']' => {
+                            d = d.saturating_sub(1);
+                            if d == 0 {
+                                j += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                continue;
+            }
+            if rest[j..].starts_with("pub") {
+                j += 3;
+                while j < rest.len() && rest.as_bytes()[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if rest[j..].starts_with('(') {
+                    let mut d = 0usize;
+                    while j < rest.len() {
+                        match rest.as_bytes()[j] {
+                            b'(' => d += 1,
+                            b')' => {
+                                d = d.saturating_sub(1);
+                                if d == 0 {
+                                    j += 1;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                }
+                continue;
+            }
+            if rest[j..].starts_with("async") && rest.as_bytes().get(j + 5).is_some_and(u8::is_ascii_whitespace) {
+                j += 5;
+                continue;
+            }
+            if rest[j..].starts_with("unsafe") && rest.as_bytes().get(j + 6).is_some_and(u8::is_ascii_whitespace) {
+                j += 6;
+                continue;
+            }
+            break;
+        }
+        let Some(fn_m) = fn_re.find(&rest[j..]) else {
+            continue;
+        };
+        if fn_m.start() != 0 {
+            continue;
+        }
+        // Scan balanced parameter list `(...)`.
+        let open_paren = i + j + fn_m.end() - 1;
+        let mut p = open_paren;
+        let mut pdepth = 0usize;
+        let mut close_paren = open_paren;
+        while p < bytes.len() {
+            match bytes[p] {
+                b'(' => pdepth += 1,
+                b')' => {
+                    pdepth = pdepth.saturating_sub(1);
+                    if pdepth == 0 {
+                        close_paren = p;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            p += 1;
+        }
+        let params = &code[open_paren..=close_paren];
+        if let Some(vm) = vec_re.find(params) {
+            let abs = open_paren + vm.start();
+            let line = 1 + code[..abs].bytes().filter(|&b| b == b'\n').count();
+            found.push(line);
+        }
+    }
+    found
 }
 
 /// 1-based line numbers in `source` that invoke `.commit_raw(` or reference `::commit_raw`.
@@ -2449,6 +2606,21 @@ jobs:
     fn counts_two_versions_and_two_crates_apart() {
         let tree = "lmdb-master-sys v0.2.6\nlmdb-master-sys v0.2.5\nlmdb-master3-sys v0.2.6\nlmdb-rkv v0.14.0\n";
         assert_eq!(lmdb_sys_crates(tree).len(), 3);
+    }
+
+    #[test]
+    fn napi_vec_param_lint_catches_bare_vec_params_and_allows_unknown_and_return_vecs() {
+        let src = r#"
+#[napi]
+pub fn bad_a(&self, xs: Vec<f64>) -> Result<(), Code> { Ok(()) }
+
+#[napi(catch_unwind)]
+pub fn bad_b(&self, names: Option<Vec<napi::JsString<'_>>>) -> Result<Vec<f64>, Code> { Ok(vec![]) }
+
+#[napi]
+pub fn good(&self, raw: Unknown<'_>) -> Result<Vec<f64>, Code> { Ok(vec![]) }
+"#;
+        assert_eq!(super::napi_vec_param_lines(src), vec![3, 6]);
     }
 
     #[test]
