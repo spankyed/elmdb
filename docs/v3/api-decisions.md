@@ -62,7 +62,7 @@ Decisions for every consumer-facing API where `elmdb` v2 (`feat/elmdb-v2` @ `999
        - **Common case (`tx.reads_from() == S`):** Nothing committed in between. The check costs a single integer comparison; proceed directly with the mutation.
        - **Concurrent commit (`tx.reads_from() > S`):** Intersect the unit's recorded read ranges against `db.changes(S)` (or fall back to tree stamps `changed_since` if `S` fell past the journal retention cap).
        - **No overlap:** Every value the unit read before writing is unchanged at `tx.reads_from()`; proceed.
-       - **Overlap:** Abort immediately before writing anything and throw retryable `EarsError('WRITE_CONFLICT')`. `apack-state` catches `WRITE_CONFLICT` and re-runs the step cleanly on fresh state.
+       - **Overlap:** Abort immediately before writing anything and throw retryable `EarsError('WRITE_CONFLICT')`. Handling `WRITE_CONFLICT` by re-running the step on fresh state is work `apack-state` owes when moving onto v3 (`apack-state` has no conflict-retry loop today).
 - **Reason:**
   - `database.begin()` has **0 production call sites** across `monorepo` and `apack-state`; its only caller is the test wrapper `apack-state/checks/store-elmdb.mts`, which proxied `begin()` solely to count writer acquisitions and inject commit failures. Scoped `transact()` prevents leaked open transactions across JS/FFI exceptions.
   - Lazy writer acquisition is required by `apack-state` (`rows-check.mts`: *"a step that writes nothing never takes the writer"*). As measured on `feat/elmdb-v3` (`packages/ears/tests/apack-contract.spec.ts`), v2's eager writer lock blocks a zero-write `transact()` for the full duration of a concurrent writer (~604 ms against a 600 ms holder).
@@ -177,7 +177,7 @@ Decisions for every consumer-facing API where `elmdb` v2 (`feat/elmdb-v2` @ `999
   - `read()` runs **synchronously inside a single tracked hardwood snapshot** (so all reads inside `read()` observe one consistent commit sequence `commit` and record their exact touched key ranges in the kernel).
   - A `read()` closure that returns a Promise / thenable is **refused synchronously** with `EarsError('ASYNC_CALLBACK_FORBIDDEN')`, matching `transact()` and `beforeCommit()`.
   - `heard(value, commit)` is delivered asynchronously after commit with the snapshot's `commit` sequence.
-- **Dependency status:** Tracked reads are hardwood's **Stage 3** (`hardwood/docs/design.md`, *"Change detection — Tracked reads"*), which is implemented in `hardwood/crates/kernel` (`kernel/tracked`) and not yet exposed through the door (`hardwood/crates/hardwood/src/lib.rs`).
+- **Hardwood backing:** Backed directly by hardwood's Stage 3 tracked reads (`db.read_tracked`, `db.changes`, `changed_since`), already exposed on hardwood's door (`hardwood/crates/hardwood/src/lib.rs`).
 - **Reason:** `apack-host/src/views/index.ts` and `20` files (`34` call sites) subscribe to multi-query JS view closures, and `apack-state` + `apack-host` (`18` call sites) depend on per-watch `caughtUp({ soon: true })` to hold step outputs until subscribed views show the commit. Tracked reads eliminate the per-operator `ReadSet` proof burden that prevented closure watches on LMDB.
 
 ### 14. Change Feed (`changedSince`), Checkpoints, and History Retention
@@ -188,12 +188,12 @@ Decisions for every consumer-facing API where `elmdb` v2 (`feat/elmdb-v2` @ `999
 - **Critical hardwood cursor protocol (preventing premature journal trim):**
   - Checkpoints **must NOT** be stored solely in an `elmdb`-owned `meta` tree: if hardwood does not know a projection's cursor, hardwood's background checkpointer will trim journal segments as soon as two checkpoints pass, causing `changedSince` to answer `complete: false` long before any retention cap is reached.
   - Instead:
-    1. `admin.setCheckpoint(name, value)` calls hardwood's **`Tx::advance(name, after, seq)`** inside the same write commit (recording the cursor sequence natively with hardwood so segment trimming holds back segments needed by `name`, up to `feed_cap`), and stores any structured projection envelope (`version`, `pass`, in-commit continuation `key`) alongside it in the same commit.
-    2. `admin.checkpoint(name)` reads the cursor sequence from hardwood's **`Snap::cursor(name)`** paired with its structured envelope.
-    3. **Error handling for `Tx::advance` (`hardwood/crates/kernel/src/tree.rs`):**
-       - `tree::Error::CursorMoved` → surfaced as `EarsError('CURSOR_MOVED')` (another writer/process advanced the same projection cursor concurrently; the projection catch-up runner re-reads its cursor and retries cleanly in the next unit).
-       - `tree::Error::NotInHistory { seq }` → surfaced as `EarsError('CURSOR_EXPIRED')` (the cursor fell behind retained history; the projection triggers a full rebuild pass).
-    4. **Full-pass cursor placement:** When a projection finishes a full rebuild pass over the primary tree, it **must** place its hardwood cursor at **`Tx::reads_from()`** (the exact commit sequence the write transaction reads from), never an earlier or estimated sequence, so the subsequent incremental catch-up begins cleanly from the exact snapshot the pass derived.
+    1. `admin.checkpoint(name)` reads the cursor sequence from hardwood's **`Snap::cursor(name)`** paired with its structured envelope (`version`, `pass`, in-commit continuation `key`). Inside `transact()`, this read executes in the unit's tracked snapshot, so the lazy-writer OCC check (§2) also catches a cursor moved before the first write.
+    2. `admin.setCheckpoint(name, value)` takes `after` from the `checkpoint(name)` value read earlier in the same unit (or `None` when initializing a brand-new cursor) and calls hardwood's **`Tx::advance(name, after, seq)`** inside the same write commit (so segment trimming holds back segments needed by `name`, up to `feed_cap`), writing the structured envelope alongside it in the same commit.
+    3. **Error handling for `Tx::advance` (`hardwood/crates/kernel/src/tree.rs`, `hardwood/crates/hardwood/src/lib.rs`):**
+       - Both `tree::Error::CursorMoved` (another writer moved the cursor, or a recovery lost it) and `tree::Error::NotInHistory { seq }` (the target commit was lost by a recovery or has not been made yet) map to a single retryable code: **`EarsError('CURSOR_MOVED')`**. Neither indicates falling behind retained history, and neither triggers a rebuild: the remedy for both is to abandon the write, re-read the cursor, and retry in a fresh catch-up unit.
+    4. **Falling behind retained history (`complete: false`):** Falling behind `feed_cap` is reported by hardwood when **`db.changes(after)` answers nothing (`None`)**. `elmdb` translates that into `changedSince(...)` returning `complete: false`, which triggers the projection's full rebuild pass over the primary tree.
+    5. **Full-pass cursor placement:** When a projection finishes a full rebuild pass over the primary tree, it **must** place its hardwood cursor at **`Tx::reads_from()`** (the exact commit sequence the write transaction reads from), never an earlier or estimated sequence, so the subsequent incremental catch-up begins cleanly from the exact snapshot the pass derived.
 - **How `feed_cap` works (and why there is no per-open `journalRetentionBytes`):**
   - Hardwood's journal retention cap is `feed_cap`, measured in **journal segments** (default `64` segments, `FEED_CAP` in `hardwood/crates/kernel/src/commit.rs`), not bytes.
   - Because trimming is performed by whichever process runs a checkpoint using its own `feed_cap`, a per-open `DatabaseOptions` knob would let two processes open the same database with different caps and trim to conflicting points.
@@ -224,15 +224,12 @@ Decisions for every consumer-facing API where `elmdb` v2 (`feat/elmdb-v2` @ `999
 
 ## What v3 Asks of Hardwood's Door
 
-While §16's replace fence lives purely in `elmdb` once planted builds land, v3 as a whole depends on the following additions to hardwood's public door (`hardwood/crates/hardwood/src/lib.rs`). Nothing in hardwood will be changed without main-agent review/approval:
+Hardwood master already exposes `read_tracked`, `changes`, `changed_since`, `Tx::reads_from`, `Tx::advance`, `Snap::cursor`, and `wait_for_commit` on the door (`hardwood/crates/hardwood/src/lib.rs`), and planted builds for `replaceWith` are already in flight (`hardwood#183`). Beyond those, v3 asks for four additions to hardwood's door. Nothing in hardwood will be changed without main-agent review/approval:
 
 1. **Open options (read-only mode and test `feed_cap`):** Today `hardwood::Db::open(path)` takes only a path. v3 needs a read-only open option (`readOnly: true`, never creating files or writing), and a test-only way to configure `feed_cap` (which exists on `Hold::set_feed_cap` in `hardwood/crates/kernel/src/commit.rs`) without exposing conflicting per-process production caps.
 2. **Open recovery report:** Today `Db::open` returns `Result<Db, Error>` with no recovery metadata. v3 needs `Db::open` to report whether recovery rolled back an unsynced tail and the durable `Seq` recovered to, so `database.openReport.restored` (§4) can report it accurately.
 3. **Distinct header / unreadable errors:** Today `attach()` in `hardwood/crates/hardwood/src/lib.rs` collapses `Header::from_bytes(...).ok()?` into `None` and falls through to `Hold::make`, losing the distinction that `hardwood/crates/format/src/file.rs` already computes. v3 needs the door to propagate `Malformed::NotADataFile` (`NOT_A_DATABASE`), `Malformed::UnknownVersion` (`WRONG_FORMAT`), and `Malformed::Checksum` / `TooShort` / `PageSize` / identity mismatch (`CORRUPTED`).
 4. **Named test-only no-sync mode:** `hardwood/docs/design.md` (*"Principles"*, rule 5) reserves an explicitly named test mode for ephemeral fixtures (`unsafeTestNoSync` in §5); it is not yet implemented on the door.
-5. **In-flight Stage 3 / Stage 4 door exposures:**
-   - **Stage 3 (already in `hardwood/crates/kernel`):** tracked read snapshots, `db.changes(seq)`, tree stamps `changed_since`, `Tx::reads_from()`, `Tx::advance(name, after, seq)` + `Snap::cursor(name)` (with `CursorMoved` and `NotInHistory` errors), and cross-process lock-file wake (needed by §2 lazy OCC, §13 closure watches, §14 `changedSince`/checkpoints, and §15 `onFoundElsewhere`/`changedElsewhere`).
-   - **Stage 4 (`hardwood#183`):** planted builds for staging whole subtrees in leased extents and linking by root swap (needed by §16 `replaceWith`/`clear`/`reset`).
 
 ---
 
