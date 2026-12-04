@@ -172,10 +172,22 @@ workspace target directory.
 
 ## Mutation testing
 
-- **Per-PR diff gate (`.github/workflows/mutants.yml`, `scripts/mutants-in-diff.py`):** mutates changed Rust files
-  against their crate's test suite (`cargo-mutants` + `cargo-nextest`), sharded across 4 Linux runners plus a dedicated
-  Windows job for `#[cfg(windows)]`-only code. Exclusions live in `.cargo/mutants.toml` (file-wide, never line-numbered)
-  or inline `// mutant-skip: PATTERN` comments checked by `cargo xtask check-mutant-exclusions`.
+- **Per-PR diff gate (`.github/workflows/mutants.yml`, `scripts/mutants-in-diff.py`):** runs a fast `plan` job to
+  count exact in-scope mutants and dynamically size Linux shards (`0..8`, spawning 0 runners when no Rust changed),
+  plus a dedicated Windows job when `#[cfg(windows)]`-only code changed. Each runner uses `mold`, pre-warms
+  `target/mutants` for `--copy-target true`, and executes **two-stage mutation testing** (owning crate `--lib` unit
+  tests first, then integration + `LAYERED_TEST_PACKAGES` only for Stage-1 survivors) under a 25-minute PR SLA.
+  Normal PRs (`<= 150` mutants) run 100% exhaustively; oversized PRs (`> 150` mutants) run a deterministic
+  stratified sample of 150 mutants across every touched crate so PR CI never hangs. Exclusions live in
+  `.cargo/mutants.toml` (file-wide, never line-numbered) or inline `// mutant-skip: PATTERN` comments checked by
+  `cargo xtask check-mutant-exclusions`.
+- **Post-merge & weekly exhaustive sweep (`.github/workflows/mutants-main.yml`):** runs exhaustive (`--max-mutants 0`,
+  Linux up to 20 shards + Windows-only) two-stage mutation testing on every push to `main` (per-commit concurrency
+  group so back-to-back merges are never evicted) and on a weekly schedule. Failing sweeps open a commit-scoped GitHub
+  issue labelled `mutants` with a machine-readable survivor list; `verify-open-issues` re-tests open `mutants` issues'
+  exact recorded survivors against `HEAD` via `--mutants-file` and closes an issue only once every recorded survivor is
+  verified killed or removed. `.github/workflows/release.yml` fails closed on `v*` release tags while any `mutants` or
+  `mutants-model` issue remains open.
 - **Concurrency-model mutants (`.github/workflows/model-mutants.yml`, `scripts/mutants-models.py`):** runs on a weekly
   cron schedule and on demand (`workflow_dispatch`); mutates each file guarded by the five Shuttle models (`locks`,
   `durability`, `lifecycle`, `group_commit`, `invalidation`) under `--cfg shuttle` and tests each mutant against its
@@ -183,8 +195,11 @@ workspace target directory.
   enforces exact model-list parity across `ci.yml`, `models.yml`, `model-mutants.yml`, and `scripts/mutants-models.py`.
 
 ```sh
-# Test diff mutants against a base ref
+# Test diff mutants against a base ref (two-stage by default)
 python3 scripts/mutants-in-diff.py origin/main
+
+# Print dynamic sharding / sampling plan without building
+python3 scripts/mutants-in-diff.py origin/main --plan --max-mutants 150
 
 # Test Shuttle model mutants for one model
 python3 scripts/mutants-models.py durability
