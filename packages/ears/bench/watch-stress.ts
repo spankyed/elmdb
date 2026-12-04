@@ -120,7 +120,11 @@ try {
     setImmediate(step);
   });
   const writing = performance.now() - started;
-  engine.watches.flushSync();
+  if (!NO_VIEWS && !engine.watches.settled()) {
+    await new Promise<void>((resolve) => {
+      engine.watches.onSettled(resolve);
+    });
+  }
   const settledMs = performance.now() - started - writing;
   delay.disable();
   const used = process.cpuUsage(cpu);

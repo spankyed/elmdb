@@ -1198,4 +1198,77 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
       eng.admin.close();
     }
   });
+
+  it('invalidates filtered + ordered projected watches on sort-field patch and converges once settled', async () => {
+    const orderedSchema: Schema = {
+      types: {
+        Task: {
+          fields: {
+            title: { type: 'string' },
+            status: { type: 'string' },
+            rank: { type: 'integer' },
+          },
+          indexes: {
+            byStatus: { kind: 'value', fields: ['status'] },
+            byRank: { kind: 'value', fields: ['rank'] },
+          },
+        },
+      },
+      relations: {},
+    };
+    const { database } = temps.open({ schema: orderedSchema });
+    const engine = createEarsEngine({ database });
+    engine.batch((b) => {
+      for (let i = 0; i < 60; i++) {
+        b.create('Task', { title: `T${i}`, status: i % 3 === 0 ? 'open' : 'done', rank: i }, `Task-${i}`);
+      }
+    });
+
+    let lastRows: Array<{ id: string; fields: { rank?: unknown } }> = [];
+    let deliveries = 0;
+    const handle = engine.query
+      .of('Task')
+      .where('status', 'open')
+      .orderBy('rank')
+      .limit(50)
+      .watch(
+        (rows) => {
+          deliveries++;
+          lastRows = rows;
+        },
+        { fields: ['rank'] },
+      );
+
+    expect(deliveries).toBe(1);
+    expect(lastRows[0]?.id).toBe('Task-0');
+    expect(lastRows[0]?.fields.rank).toBe(0);
+    expect(engine.watches.settled()).toBe(true);
+
+    // Patching the sort field marks the filtered+ordered watch dirty immediately.
+    engine.patch('Task-0', { rank: -1 });
+    expect(engine.watches.settled()).toBe(false);
+
+    // Waiting for `onSettled` drains past the adaptive debounce gap and converges to the latest read.
+    await new Promise<void>((resolve) => {
+      engine.watches.onSettled(resolve);
+    });
+    expect(engine.watches.settled()).toBe(true);
+    expect(deliveries).toBe(2);
+    expect(lastRows).toEqual(
+      engine.query.of('Task').where('status', 'open').orderBy('rank').limit(50).all(['rank']),
+    );
+    expect(lastRows[0]?.fields.rank).toBe(-1);
+
+    // Patching the filter field out of the predicate also invalidates and removes the row.
+    engine.patch('Task-0', { status: 'done' });
+    expect(engine.watches.settled()).toBe(false);
+    await new Promise<void>((resolve) => {
+      engine.watches.onSettled(resolve);
+    });
+    expect(engine.watches.settled()).toBe(true);
+    expect(deliveries).toBe(3);
+    expect(lastRows[0]?.id).toBe('Task-3');
+
+    handle.stop();
+  });
 });
