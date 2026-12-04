@@ -36,7 +36,7 @@ use crate::lifecycle::{DbLifecycle, LifecycleGuard};
 use crate::protocol::{
     BatchResult, CanonicalQueryAnswer, CanonicalQuerySpec, CanonicalRelationRow, CanonicalRow, CheckReport,
     DatabaseStats, IndexStatus, OpenReport, QueryAnswer, QuerySpec, RelationRow, Row, Schema, SchemaChange,
-    compile_query_spec_canonical, materialize_query_answer_canonical,
+    compile_query_spec, compile_query_spec_canonical, materialize_query_answer, materialize_query_answer_canonical,
 };
 
 type EngineHandle = Engine<LmdbStore, OsVfs, SystemClock>;
@@ -1442,10 +1442,33 @@ impl Database {
     }
 
     /// Parses a string-named `QuerySpec` once at the boundary, executes it inside a single pinned MVCC
-    /// snapshot (or active `transact()` for full RYOW), and materializes the external string-ID `QueryAnswer`.
+    /// snapshot (or active `transact()` for full RYOW), and materializes the external string-ID `QueryAnswer`
+    /// in a single pass without cloning `spec` or building an intermediate `CanonicalQueryAnswer`.
     pub fn execute_query_spec(&self, spec: &QuerySpec, budgets: ExecBudgets<'_>) -> Result<QueryAnswer> {
-        let canonical = CanonicalQuerySpec::from_json_spec(spec.clone());
-        self.execute_query_spec_canonical(&canonical, budgets).map(CanonicalQueryAnswer::into_json)
+        let eng = self.enter_op()?;
+        if self.has_active_txn() {
+            return self.with_active_ctx(|ctx| {
+                let dbs = ctx.dbs();
+                let schema = ctx.schema();
+                let txn = ctx.txn();
+                let plan = compile_query_spec(schema, spec, |ext_id| lookup_ext_id_in_txn(txn, &dbs, ext_id))?;
+                let mut noop = elmdb_query::NoopReadRecorder;
+                let out = self.query_engine.execute_in_txn(&eng, txn, schema, &plan, budgets, &mut noop)?;
+                let explain = spec.explain.then_some(&out.explain);
+                materialize_query_answer(schema, &plan, out.result, explain, out.next_cursor.as_ref(), |ek| {
+                    lookup_key_ext_id_in_txn(txn, &dbs, ek)
+                })
+            });
+        }
+        let (ro, schema) = eng.begin_read_pinned()?;
+        let dbs = eng.dbs();
+        let plan = compile_query_spec(&schema, spec, |ext_id| lookup_ext_id_in_txn(&ro, &dbs, ext_id))?;
+        let mut noop = elmdb_query::NoopReadRecorder;
+        let out = self.query_engine.execute_in_txn(&eng, &ro, &schema, &plan, budgets, &mut noop)?;
+        let explain = spec.explain.then_some(&out.explain);
+        materialize_query_answer(&schema, &plan, out.result, explain, out.next_cursor.as_ref(), |ek| {
+            lookup_key_ext_id_in_txn(&ro, &dbs, ek)
+        })
     }
 
     /// Executes a lossless `CanonicalQuerySpec` (preserving native `Date`/`Uint8Array`/`BigInt` literals
