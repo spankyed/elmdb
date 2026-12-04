@@ -954,6 +954,34 @@ def write_examine_config(base_config_text, mutants, dest_path):
     return dest_path
 
 
+def write_scoped_diff(root, mutants, dest_path):
+    """Write a minimal unified diff touching only the exact `(file, line)` pairs in `mutants`.
+
+    Workaround for `cargo-mutants@27.1.0` where `StructField` (`delete field ...`) mutants bypass
+    `--re`/`examine_re` filtering unless narrowed via `--in-diff`.
+    """
+    by_file = {}
+    for m in mutants:
+        parts = m.split(":", 3)
+        if len(parts) >= 2 and parts[1].isdigit():
+            by_file.setdefault(parts[0], set()).add(int(parts[1]))
+    chunks = []
+    for rel in sorted(by_file):
+        src_path = Path(root) / rel
+        if not src_path.is_file():
+            continue
+        lines = src_path.read_text(encoding="utf-8").splitlines()
+        file_hunks = []
+        for lineno in sorted(by_file[rel]):
+            if 1 <= lineno <= len(lines):
+                file_hunks.append(f"@@ -{lineno},0 +{lineno},1 @@\n+{lines[lineno - 1]}\n")
+        if file_hunks:
+            chunks.append(f"--- a/{rel}\n+++ b/{rel}\n" + "".join(file_hunks))
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    dest_path.write_text("".join(chunks), encoding="utf-8")
+    return dest_path
+
+
 def build_mutants_command(
     jobs,
     out_dir,
@@ -1238,7 +1266,8 @@ def main(argv=None):
         if use_two_stage:
             # Stage 1: fast owning-crate `--lib` unit tests only (kills ~85-90% without compiling downstream suites).
             stage1_cfg = write_examine_config(base_config_text, assigned, out / name / "stage1.toml")
-            stage1_sel = ["--config", str(stage1_cfg), "--in-diff", str(diff), *file_args]
+            stage1_diff = write_scoped_diff(root, assigned, out / name / "stage1.diff")
+            stage1_sel = ["--config", str(stage1_cfg), "--in-diff", str(stage1_diff), *file_args]
             cmd1 = build_mutants_command(
                 args.jobs, stage1_dir, stage1_sel, [], name, with_features,
                 lib_only=True, copy_target=args.copy_target,
@@ -1258,7 +1287,8 @@ def main(argv=None):
             if s1_missed:
                 # Stage 2: run full crate + LAYERED_TEST_PACKAGES ONLY on Stage-1 survivors.
                 stage2_cfg = write_examine_config(base_config_text, s1_missed, out / name / "stage2.toml")
-                stage2_sel = ["--config", str(stage2_cfg), "--in-diff", str(diff), *file_args]
+                stage2_diff = write_scoped_diff(root, s1_missed, out / name / "stage2.diff")
+                stage2_sel = ["--config", str(stage2_cfg), "--in-diff", str(stage2_diff), *file_args]
                 cmd2 = build_mutants_command(
                     args.jobs, out / name, stage2_sel, [], name, with_features,
                     lib_only=False, copy_target=args.copy_target,
@@ -1286,7 +1316,8 @@ def main(argv=None):
             kept.write_text("".join(f"{mutant}\n" for mutant in sorted(all_caught)))
         else:
             run_cfg = write_examine_config(base_config_text, assigned, out / name / "run.toml")
-            selection = ["--config", str(run_cfg), "--in-diff", str(diff), *file_args]
+            run_diff = write_scoped_diff(root, assigned, out / name / "run.diff")
+            selection = ["--config", str(run_cfg), "--in-diff", str(run_diff), *file_args]
             cmd = build_mutants_command(
                 args.jobs, out / name, selection, [], name, with_features, args.test_filter,
                 lib_only=False, copy_target=args.copy_target,

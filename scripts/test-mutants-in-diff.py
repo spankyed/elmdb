@@ -702,6 +702,21 @@ class TwoStageSamplingAndPlanTests(unittest.TestCase):
             self.assertTrue(parsed["examine_re"][0].startswith("^"))
             self.assertTrue(parsed["examine_re"][0].endswith("$"))
 
+    def test_write_scoped_diff_targets_only_assigned_lines(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "crates/a/src").mkdir(parents=True)
+            (root / "crates/a/src/lib.rs").write_text("fn a() {}\nfn b() {}\nfn c() {}\n", encoding="utf-8")
+            diff_path = mid.write_scoped_diff(
+                root,
+                ["crates/a/src/lib.rs:2:5: replace b with ()"],
+                root / "out/stage1.diff",
+            )
+            diff_text = diff_path.read_text(encoding="utf-8")
+            self.assertIn("@@ -2,0 +2,1 @@\n+fn b() {}\n", diff_text)
+            self.assertNotIn("fn a()", diff_text)
+            self.assertNotIn("fn c()", diff_text)
+
     def test_parse_args_new_flags(self):
         parsed = mid.parse_args([
             "origin/main", "2", "--plan", "--max-mutants", "150", "--seed", "abc",
