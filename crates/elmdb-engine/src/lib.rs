@@ -11,17 +11,23 @@ pub mod ids;
 pub mod row;
 
 pub use catalog::{
-    Cardinality, CompiledSchema, FieldDef, FieldKind, IndexDef, IndexKind, OnDeletePolicy, RawEndpoint, RawField,
-    RawFieldKind, RawIndex, RawIndexKind, RawRelation, RawSchema, RawType, RelKindDef, SchemaDiff, TypeDef,
+    Cardinality, CompiledSchema, FieldDef, FieldKind, IndexDef, IndexKind, MAX_DECLARED_NAME_LEN,
+    MAX_SYNTHETIC_ARCHIVED_NAME_LEN, MAX_TYPE_NAME_LEN, OnDeletePolicy, RawEndpoint, RawField, RawFieldKind, RawIndex,
+    RawIndexKind, RawRelation, RawSchema, RawType, RelKindDef, SchemaDiff, TypeDef,
 };
 pub use commit::{
-    BatchOutcome, BeforeCommitHook, CommitDeltaSummary, CrossProcCommitSummary, EdgeDelta, Engine, EntityDelta,
-    HookCtx, HookRoundSnapshot, MAX_HOOK_ROUNDS, MaintReceipt, ProjectionSink, StoredEdge, StoredRow, SystemDbs,
-    TxnCtx, get_counter_in_txn, list_counters_in_txn, lookup_ext_id_in_txn, max_type_key, next_counter_in_txn,
+    BatchOutcome, BeforeCommitHook, CommitDeltaSummary, CrossProcCommitSummary, DB_FORMAT_MAGIC, DB_FORMAT_VERSION,
+    EdgeDelta, Engine, EntityDelta, HookCtx, HookRoundSnapshot, LoadedEntitySpec, LoadedRelationSpec, MAX_HOOK_ROUNDS,
+    MaintReceipt, ProjectionSink, SavepointGuard, StoredEdge, StoredRow, SystemDbs, TxnCtx, get_counter_in_txn,
+    list_counters_in_txn, lookup_ext_id_in_txn, max_type_key, next_counter_bounded_in_txn, next_counter_in_txn,
     read_commit_seq, read_commit_summaries_in_txn, read_maint_seq, read_packed_field, read_packed_row,
     read_packed_row_projected, read_raw_dump_row, read_raw_stored_row, read_relations_in_in_txn,
-    read_relations_out_in_txn, read_row_header, read_schema_epoch, read_single_field, read_stored_row, scan_adj_in_raw,
-    scan_adj_out_raw, scan_edges_by_kind, scan_type_keys, scan_type_keys_in_range, set_counter_in_txn,
+    read_relations_out_in_txn, read_row_header, read_schema_epoch, read_sequence_hwms_in_txn, read_single_field,
+    read_stored_row, scan_adj_in_raw, scan_adj_out_raw, scan_edges_by_kind, scan_type_keys, scan_type_keys_in_range,
+    set_counter_in_txn,
 };
 pub use ids::{EntityKey, FieldId, FieldMask, IndexId, RelKey, RelKindId, RoleId, TypeId, TypeMask};
-pub use row::{INLINE_BLOB_THRESHOLD, MAX_EXT_ID_BYTES, MAX_INLINE_ROW_BYTES, PackedEdge, PackedRow, RowHeader};
+pub use row::{
+    INLINE_BLOB_THRESHOLD, MAX_EXT_ID_BYTES, MAX_INLINE_ROW_BYTES, PackedEdge, PackedRow, RowHeader,
+    resolve_row_fields, resolve_row_fields_parts, resolve_single_field,
+};

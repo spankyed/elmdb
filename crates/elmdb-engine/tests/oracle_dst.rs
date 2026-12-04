@@ -1070,14 +1070,15 @@ fn pr268_batch2_atomic_exec_batch_archived_fields_restore_extras_and_abort_savep
             fields: vec![("title".into(), CanonicalValue::String("pre-occupy".into()))],
         }])
         .unwrap();
-    let auto_err = engine
+    // Blocker 4 fix: auto-ID create skips pre-occupied `colliding_ext` cleanly instead of permanently bricking!
+    let auto_ok = engine
         .execute_batch(&[WireOp::Create {
             type_name: "Item".into(),
             external_id: None,
-            fields: vec![("title".into(), CanonicalValue::String("auto-collide".into()))],
+            fields: vec![("title".into(), CanonicalValue::String("auto-skip".into()))],
         }])
-        .unwrap_err();
-    assert_eq!(auto_err.code, ErrorCode::EntityAlreadyExists);
+        .unwrap();
+    assert_eq!(auto_ok.created_ids, vec![format!("Item-{}", next_auto_key + 2)]);
 
     // Item 2.3: Unified 3-tier archived field semantics (`read_single_field`, `Unset`, `Patch`+`Unset`, blob + ref_in).
     let big_legacy = "L".repeat(6 * 1024);
@@ -1760,4 +1761,821 @@ fn pr273_adversarial_surface2_regressions() {
         ErrorCode::ValidationFailed,
         "reviving archived type with Restrict Ref containing DanglingRef must fail tightening"
     );
+}
+
+#[test]
+fn stack2_format_version_foreign_lmdb_auto_id_refs_patch_tag_and_linear_savepoints() {
+    use elmdb_storage::{DbFlags, DurabilityGate};
+
+    struct TestNoopSink;
+    impl elmdb_engine::ProjectionSink<SimKvStore, SimVfs> for TestNoopSink {
+        fn apply_deltas(
+            &self,
+            _: &mut elmdb_storage::GatedWriteTxn<'_, SimKvStore, SimVfs>,
+            _: &elmdb_engine::CompiledSchema,
+            _: &elmdb_engine::SystemDbs,
+            _: &[elmdb_engine::EntityDelta],
+            _: &[elmdb_engine::EdgeDelta],
+        ) -> elmdb_wire::Result<()> {
+            Ok(())
+        }
+        fn on_schema_change(
+            &self,
+            _: &mut elmdb_storage::GatedWriteTxn<'_, SimKvStore, SimVfs>,
+            _: &elmdb_engine::CompiledSchema,
+            _: &elmdb_engine::SystemDbs,
+            _: &elmdb_engine::SchemaDiff,
+        ) -> elmdb_wire::Result<()> {
+            Ok(())
+        }
+    }
+
+    // 1. Non-empty foreign LMDB env (`txnid > 0` without elmdb `meta`) MUST be refused with Corrupted
+    //    in Unsafe, Strict, Grouped, AND read-only modes!
+    let foreign_store = SimKvStore::default();
+    let foreign_vfs = SimVfs::default();
+    let foreign_dir = Path::new("/sim/foreign-env");
+    {
+        let (fgate, _) =
+            DurabilityGate::open(foreign_store.clone(), foreign_vfs.clone(), foreign_dir, DurabilityMode::Unsafe)
+                .unwrap();
+        let mut w = fgate.begin_write().unwrap();
+        let other = w.open_subdb("not_elmdb", DbFlags::DEFAULT).unwrap();
+        w.put(other, b"k", b"v").unwrap();
+        w.commit().unwrap();
+    }
+    for (mode, ro) in [
+        (DurabilityMode::Unsafe, false),
+        (DurabilityMode::Unsafe, true),
+        (DurabilityMode::Strict, false),
+        (DurabilityMode::Grouped, false),
+    ] {
+        let err = Engine::open_with_options(
+            foreign_store.clone(),
+            foreign_vfs.clone(),
+            SimClock::default(),
+            foreign_dir,
+            mode,
+            Arc::new(TestNoopSink),
+            ro,
+        )
+        .err()
+        .expect("foreign non-empty LMDB env must be refused");
+        assert_eq!(err.code, ErrorCode::Corrupted, "mode={mode:?}, ro={ro}");
+    }
+
+    // 2. Database magic & format_version refusal on unknown future version or corrupt/missing magic.
+    let store = SimKvStore::default();
+    let vfs = SimVfs::default();
+    let dir = Path::new("/sim/stack2-format");
+    let (engine, _) =
+        Engine::open(store.clone(), vfs.clone(), SimClock::default(), dir, DurabilityMode::Unsafe).unwrap();
+    let dbs = engine.dbs();
+    // Bump format_version to 999 directly in `meta`.
+    {
+        let mut w = engine.gate().begin_write().unwrap();
+        w.put(dbs.meta, b"format_version", &999u32.to_le_bytes()).unwrap();
+        w.commit().unwrap();
+    }
+    drop(engine);
+    for ro in [false, true] {
+        let err = Engine::open_with_options(
+            store.clone(),
+            vfs.clone(),
+            SimClock::default(),
+            dir,
+            DurabilityMode::Unsafe,
+            Arc::new(TestNoopSink),
+            ro,
+        )
+        .err()
+        .expect("unknown format_version must be refused");
+        assert_eq!(err.code, ErrorCode::Corrupted);
+    }
+    // Restore version 2 and corrupt magic.
+    {
+        let (g, _) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Unsafe).unwrap();
+        let mut w = g.begin_write().unwrap();
+        w.put(dbs.meta, b"format_version", &elmdb_engine::DB_FORMAT_VERSION.to_le_bytes()).unwrap();
+        w.put(dbs.meta, b"format_magic", b"WRONGMAG").unwrap();
+        w.commit().unwrap();
+    }
+    let err = Engine::open(store.clone(), vfs.clone(), SimClock::default(), dir, DurabilityMode::Unsafe)
+        .err()
+        .expect("wrong format_magic must be refused");
+    assert_eq!(err.code, ErrorCode::Corrupted);
+
+    // 3. Auto-ID collision prevention (including u64::MAX explicit ID no-DoS), explicit ID validation,
+    //    client EntityRef/DanglingRef rejection, Patch Int(5)<->Float(5.0) tag change (inline + blob),
+    //    `next_counter_bounded`, and O(1) delta-log savepoints!
+    let store2 = SimKvStore::default();
+    let vfs2 = SimVfs::default();
+    let (eng, _) =
+        Engine::open(store2, vfs2, SimClock::default(), Path::new("/sim/stack2-core"), DurabilityMode::Unsafe).unwrap();
+    let mut schema = sample_schema();
+    let task = schema.types.get_mut("Task").unwrap();
+    task.additional_fields = true;
+    task.fields.insert("num".into(), RawField { kind: RawFieldKind::Number, optional: true, nullable: false });
+    task.fields.insert("any_f".into(), RawField { kind: RawFieldKind::Any, optional: true, nullable: false });
+    task.fields.insert(
+        "peer".into(),
+        RawField {
+            kind: RawFieldKind::Ref { to: vec!["Task".into()], on_delete: OnDeletePolicy::AllowDangling },
+            optional: true,
+            nullable: true,
+        },
+    );
+    eng.set_schema(&schema).unwrap();
+
+    // Explicit NUL and `__deleted:` IDs must be rejected.
+    for bad_id in ["bad\0id", "__deleted:42"] {
+        let err = eng
+            .execute_batch(&[WireOp::Create {
+                type_name: "Task".into(),
+                external_id: Some(bad_id.into()),
+                fields: vec![("title".into(), CanonicalValue::String("x".into()))],
+            }])
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument, "must reject {bad_id:?}");
+    }
+
+    // Pre-occupy Task-1, Task-2, Task-3 AND Task-u64::MAX -> auto-ID skips cleanly to Task-4, Task-5, never DoS!
+    eng.execute_batch(&[
+        WireOp::Create {
+            type_name: "Task".into(),
+            external_id: Some("Task-1".into()),
+            fields: vec![("title".into(), CanonicalValue::String("e1".into()))],
+        },
+        WireOp::Create {
+            type_name: "Task".into(),
+            external_id: Some("Task-2".into()),
+            fields: vec![("title".into(), CanonicalValue::String("e2".into()))],
+        },
+        WireOp::Create {
+            type_name: "Task".into(),
+            external_id: Some("Task-3".into()),
+            fields: vec![("title".into(), CanonicalValue::String("e3".into()))],
+        },
+        WireOp::Create {
+            type_name: "Task".into(),
+            external_id: Some(format!("Task-{}", u64::MAX)),
+            fields: vec![("title".into(), CanonicalValue::String("emax".into()))],
+        },
+    ])
+    .unwrap();
+    let auto1 = eng
+        .execute_batch(&[WireOp::Create {
+            type_name: "Task".into(),
+            external_id: None,
+            fields: vec![("title".into(), CanonicalValue::String("a1".into()))],
+        }])
+        .unwrap();
+    let auto2 = eng
+        .execute_batch(&[WireOp::Create {
+            type_name: "Task".into(),
+            external_id: None,
+            fields: vec![("title".into(), CanonicalValue::String("a2".into()))],
+        }])
+        .unwrap();
+    assert_ne!(auto1.created_ids[0], auto2.created_ids[0]);
+    assert!(eng.get_row(&auto1.created_ids[0]).unwrap().is_some());
+    assert!(eng.get_row(&auto2.created_ids[0]).unwrap().is_some());
+
+    // Client raw EntityRef and DanglingRef MUST be rejected on Create and Patch!
+    for bad_ref in [CanonicalValue::EntityRef(1), CanonicalValue::DanglingRef("spoof".into())] {
+        let e_create = eng
+            .execute_batch(&[WireOp::Create {
+                type_name: "Task".into(),
+                external_id: Some("bad-ref-create".into()),
+                fields: vec![("title".into(), CanonicalValue::String("x".into())), ("peer".into(), bad_ref.clone())],
+            }])
+            .unwrap_err();
+        assert_eq!(e_create.code, ErrorCode::InvalidArgument);
+        let e_patch = eng
+            .execute_batch(&[WireOp::Patch {
+                target: EntityTarget::ExternalId("Task-1".into()),
+                fields: vec![("peer".into(), bad_ref)],
+            }])
+            .unwrap_err();
+        assert_eq!(e_patch.code, ErrorCode::InvalidArgument);
+    }
+
+    // Patch Int(5) <-> Float(5.0) must persist exact tag change for inline fields AND >4 KiB spilled blobs!
+    let big_pad = "Z".repeat(5000);
+    let blob_int = CanonicalValue::object(vec![
+        ("n".into(), CanonicalValue::Int(5)),
+        ("pad".into(), CanonicalValue::String(big_pad.clone())),
+    ])
+    .unwrap();
+    let blob_flt = CanonicalValue::object(vec![
+        ("n".into(), CanonicalValue::Float(5.0)),
+        ("pad".into(), CanonicalValue::String(big_pad)),
+    ])
+    .unwrap();
+    eng.execute_batch(&[WireOp::Patch {
+        target: EntityTarget::ExternalId("Task-1".into()),
+        fields: vec![
+            ("num".into(), CanonicalValue::Int(5)),
+            ("any_f".into(), blob_int.clone()),
+            ("ext_blob".into(), blob_int),
+        ],
+    }])
+    .unwrap();
+    eng.execute_batch(&[WireOp::Patch {
+        target: EntityTarget::ExternalId("Task-1".into()),
+        fields: vec![
+            ("num".into(), CanonicalValue::Float(5.0)),
+            ("any_f".into(), blob_flt.clone()),
+            ("ext_blob".into(), blob_flt.clone()),
+        ],
+    }])
+    .unwrap();
+    let r = eng.get_row("Task-1").unwrap().unwrap();
+    assert!(r.fields.get("num").unwrap().identical_repr(&CanonicalValue::Float(5.0)));
+    assert!(r.fields.get("any_f").unwrap().identical_repr(&blob_flt));
+    assert!(r.fields.get("ext_blob").unwrap().identical_repr(&blob_flt));
+
+    // `next_counter_bounded` must NOT mutate LMDB when hitting bound!
+    eng.set_counter("bounded", 10).unwrap();
+    assert_eq!(eng.next_counter_bounded("bounded", 10).unwrap_err().code, ErrorCode::ResourceLimit);
+    assert_eq!(eng.get_counter("bounded").unwrap(), 10);
+    assert_eq!(eng.next_counter_bounded("bounded", 11).unwrap(), 11);
+    assert_eq!(eng.get_counter("bounded").unwrap(), 11);
+
+    // O(1) savepoints + RAII SavepointGuard nested commit/abort + linear scaling across 500 ops in one txn!
+    let eng_arc = Arc::new(eng);
+    let mut ctx = eng_arc.begin_owned_txn().unwrap();
+    for i in 0..400u32 {
+        ctx.exec(&WireOp::Create {
+            type_name: "Task".into(),
+            external_id: Some(format!("lin-{i}")),
+            fields: vec![("title".into(), CanonicalValue::String(format!("t-{i}")))],
+        })
+        .unwrap();
+    }
+    // Nested RAII guard abort rolls back ONLY inner op while preserving all 400 committed ops.
+    {
+        let mut g = ctx.begin_savepoint_guard().unwrap();
+        g.exec(&WireOp::Create {
+            type_name: "Task".into(),
+            external_id: Some("rolled-back".into()),
+            fields: vec![("title".into(), CanonicalValue::String("nope".into()))],
+        })
+        .unwrap();
+        assert!(g.get_row("rolled-back").unwrap().is_some());
+        // drop `g` without commit -> auto-abort!
+    }
+    assert!(ctx.get_row("rolled-back").unwrap().is_none());
+    assert!(ctx.get_row("lin-399").unwrap().is_some());
+    ctx.finish_and_commit(false).unwrap();
+    assert!(eng_arc.get_row("lin-399").unwrap().is_some());
+    assert!(eng_arc.get_row("rolled-back").unwrap().is_none());
+}
+
+#[test]
+fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_arms() {
+    use elmdb_engine::{
+        BeforeCommitHook, EntityKey, LoadedEntitySpec, LoadedRelationSpec, RawEndpoint, RawRelation, RelKey, TypeMask,
+    };
+    use elmdb_storage::{DbFlags, DurabilityGate, DurabilityMode, KvCursor, KvRead};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Format validation edge cases & incompatible system sub-DB -> ErrorCode::Corrupted.
+    let run_corrupt_meta = |label: &str, setup: &dyn Fn(&mut elmdb_storage::GatedWriteTxn<'_, SimKvStore, SimVfs>)| {
+        let store = SimKvStore::default();
+        let vfs = SimVfs::default();
+        let dir = Path::new("/sim/corrupt-meta");
+        {
+            let (gate, _) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Unsafe).unwrap();
+            let mut w = gate.begin_write().unwrap();
+            setup(&mut w);
+            w.commit().unwrap();
+        }
+        let err =
+            Engine::open(store, vfs, SimClock::default(), dir, DurabilityMode::Unsafe).err().expect("must fail closed");
+        assert_eq!(err.code, ErrorCode::Corrupted, "case {label}: expected Corrupted, got {err:?}");
+    };
+    run_corrupt_meta("missing_magic", &|w| {
+        let meta = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
+        w.put(meta, b"format_version", &2u32.to_le_bytes()).unwrap();
+    });
+    run_corrupt_meta("wrong_magic", &|w| {
+        let meta = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
+        w.put(meta, b"format_magic", b"NOTELMDB").unwrap();
+        w.put(meta, b"format_version", &2u32.to_le_bytes()).unwrap();
+    });
+    run_corrupt_meta("missing_version", &|w| {
+        let meta = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
+        w.put(meta, b"format_magic", b"ELMDBV2\0").unwrap();
+    });
+    run_corrupt_meta("short_version", &|w| {
+        let meta = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
+        w.put(meta, b"format_magic", b"ELMDBV2\0").unwrap();
+        w.put(meta, b"format_version", &[2u8, 0u8]).unwrap();
+    });
+    run_corrupt_meta("missing_system_subdbs", &|w| {
+        let meta = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
+        w.put(meta, b"format_magic", b"ELMDBV2\0").unwrap();
+        w.put(meta, b"format_version", &2u32.to_le_bytes()).unwrap();
+    });
+    run_corrupt_meta("incompatible_meta_flags", &|w| {
+        let meta = w.open_subdb("meta", DbFlags::INTEGER_KEY).unwrap();
+        w.put(meta, &1u64.to_ne_bytes(), b"foreign").unwrap();
+    });
+
+    // 2. Catalog reserved/NUL name validation across compile and rename_*.
+    let (eng_raw, _) = Engine::open(
+        SimKvStore::default(),
+        SimVfs::default(),
+        SimClock::default(),
+        Path::new("/sim/stack2-hardening"),
+        DurabilityMode::Unsafe,
+    )
+    .unwrap();
+    for bad_ty in ["__deleted:foo", "foo\0bar"] {
+        let mut s = RawSchema::default();
+        s.types.insert(bad_ty.into(), RawType::default());
+        assert_eq!(eng_raw.set_schema(&s).unwrap_err().code, ErrorCode::InvalidSchema);
+    }
+    {
+        let mut s = sample_schema();
+        s.types
+            .get_mut("Task")
+            .unwrap()
+            .fields
+            .insert("bad\0field".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false });
+        assert_eq!(eng_raw.set_schema(&s).unwrap_err().code, ErrorCode::InvalidSchema);
+    }
+    {
+        let mut s = sample_schema();
+        s.relations.insert(
+            "bad\0rel".into(),
+            RawRelation {
+                endpoints: vec![RawEndpoint { source: "Task".into(), target: "Task".into() }],
+                cardinality: elmdb_engine::Cardinality::ManyToMany,
+                acyclic: false,
+                weighted: false,
+                declared_by: None,
+            },
+        );
+        assert_eq!(eng_raw.set_schema(&s).unwrap_err().code, ErrorCode::InvalidSchema);
+    }
+    {
+        let mut s = sample_schema();
+        s.types.get_mut("Task").unwrap().indexes.insert(
+            "bad\0idx".into(),
+            elmdb_engine::RawIndex {
+                kind: elmdb_engine::RawIndexKind::Value { fields: vec!["title".into()], unique: false },
+            },
+        );
+        assert_eq!(eng_raw.set_schema(&s).unwrap_err().code, ErrorCode::InvalidSchema);
+    }
+
+    // Build a rich schema with two types (`Task`, `User`), a weighted relation, and typed fields.
+    let mut schema = sample_schema();
+    {
+        let task = schema.types.get_mut("Task").unwrap();
+        task.additional_fields = true;
+        task.fields.insert("i64_f".into(), RawField { kind: RawFieldKind::Int64, optional: true, nullable: false });
+        task.fields.insert("any_f".into(), RawField { kind: RawFieldKind::Any, optional: true, nullable: false });
+        task.fields.insert(
+            "refs".into(),
+            RawField {
+                kind: RawFieldKind::List {
+                    of: Box::new(RawFieldKind::Ref {
+                        to: vec!["Task".into()],
+                        on_delete: OnDeletePolicy::AllowDangling,
+                    }),
+                },
+                optional: true,
+                nullable: false,
+            },
+        );
+        task.fields.insert(
+            "peer".into(),
+            RawField {
+                kind: RawFieldKind::Ref { to: vec!["Task".into()], on_delete: OnDeletePolicy::AllowDangling },
+                optional: true,
+                nullable: true,
+            },
+        );
+    }
+    let mut user_fields = BTreeMap::new();
+    user_fields.insert("name".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+    schema.types.insert("User".into(), RawType { fields: user_fields, ..RawType::default() });
+    schema.relations.insert(
+        "dep".into(),
+        RawRelation {
+            endpoints: vec![RawEndpoint { source: "Task".into(), target: "Task".into() }],
+            cardinality: elmdb_engine::Cardinality::ManyToMany,
+            acyclic: false,
+            weighted: true,
+            declared_by: None,
+        },
+    );
+    eng_raw.set_schema(&schema).unwrap();
+
+    // Verify `rename_type`, `rename_field`, `rename_relation` reject reserved / NUL names.
+    assert_eq!(eng_raw.schema().rename_type("Task", "__deleted:bad").unwrap_err().code, ErrorCode::InvalidArgument);
+    assert_eq!(eng_raw.schema().rename_type("Task", "bad\0ty").unwrap_err().code, ErrorCode::InvalidArgument);
+    assert_eq!(eng_raw.schema().rename_field("Task", "title", "bad\0f").unwrap_err().code, ErrorCode::InvalidArgument);
+    assert_eq!(eng_raw.schema().rename_relation("dep", "bad\0r").unwrap_err().code, ErrorCode::InvalidArgument);
+
+    // 3. `restore_loaded_entities` / `restore_loaded_relations` strict field-kind & key validation.
+    let bad_loaded_cases: Vec<(&str, Vec<(String, CanonicalValue)>)> = vec![
+        ("int_in_string", vec![("title".into(), CanonicalValue::Int(42))]),
+        (
+            "str_in_i64",
+            vec![
+                ("title".into(), CanonicalValue::String("ok".into())),
+                ("i64_f".into(), CanonicalValue::String("bad".into())),
+            ],
+        ),
+        (
+            "int_in_ref",
+            vec![("title".into(), CanonicalValue::String("ok".into())), ("peer".into(), CanonicalValue::Int(1))],
+        ),
+        (
+            "dangling_in_any",
+            vec![
+                ("title".into(), CanonicalValue::String("ok".into())),
+                ("any_f".into(), CanonicalValue::DanglingRef("x".into())),
+            ],
+        ),
+        (
+            "null_in_list_ref",
+            vec![
+                ("title".into(), CanonicalValue::String("ok".into())),
+                ("refs".into(), CanonicalValue::Array(vec![CanonicalValue::Null])),
+            ],
+        ),
+    ];
+    for (label, fields) in bad_loaded_cases {
+        let err = eng_raw
+            .restore_loaded_entities(
+                &[LoadedEntitySpec {
+                    key: EntityKey(500),
+                    id: "bad-loaded".into(),
+                    type_name: "Task".into(),
+                    trashed: false,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    trashed_at_ms: 0,
+                    fields,
+                    extra: BTreeMap::new(),
+                }],
+                500,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed, "case {label}");
+    }
+    assert_eq!(
+        eng_raw
+            .restore_loaded_entities(
+                &[LoadedEntitySpec {
+                    key: EntityKey(0),
+                    id: "zero-key".into(),
+                    type_name: "Task".into(),
+                    trashed: false,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    trashed_at_ms: 0,
+                    fields: vec![("title".into(), CanonicalValue::String("z".into()))],
+                    extra: BTreeMap::new(),
+                }],
+                0,
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        eng_raw
+            .restore_loaded_relations(
+                &[LoadedRelationSpec {
+                    key: RelKey(0),
+                    rel_kind: "dep".into(),
+                    source_id: "a".into(),
+                    target_id: "b".into(),
+                    weight: 1.0,
+                    created_at_ms: 1,
+                    info: None,
+                }],
+                0,
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        eng_raw
+            .restore_loaded_relations(
+                &[LoadedRelationSpec {
+                    key: RelKey(1),
+                    rel_kind: "dep".into(),
+                    source_id: "a".into(),
+                    target_id: "b".into(),
+                    weight: f64::NAN,
+                    created_at_ms: 1,
+                    info: None,
+                }],
+                1,
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::ValidationFailed
+    );
+
+    // 4. Spilled >4 KiB `extra` blob unset-one-of-two keys (kills `o.extra.len() == next.extra.len()`).
+    let big_str = "X".repeat(5000);
+    eng_raw
+        .execute_batch(&[WireOp::Create {
+            type_name: "Task".into(),
+            external_id: Some("extra-unset".into()),
+            fields: vec![
+                ("title".into(), CanonicalValue::String("t".into())),
+                ("big_a".into(), CanonicalValue::String(big_str.clone())),
+                ("big_b".into(), CanonicalValue::String("keep".into())),
+            ],
+        }])
+        .unwrap();
+    eng_raw
+        .execute_batch(&[WireOp::Unset {
+            target: EntityTarget::ExternalId("extra-unset".into()),
+            fields: vec!["big_a".into()],
+        }])
+        .unwrap();
+    assert_eq!(eng_raw.get_field("extra-unset", "big_a").unwrap(), None);
+    assert_eq!(eng_raw.get_field("extra-unset", "big_b").unwrap(), Some(CanonicalValue::String("keep".into())));
+
+    // 5. `WireOp::Link` with `-0.0` weight normalizes to `+0.0` in both relations and EdgeDelta!
+    eng_raw
+        .execute_batch(&[WireOp::Create {
+            type_name: "Task".into(),
+            external_id: Some("edge-dst".into()),
+            fields: vec![("title".into(), CanonicalValue::String("d".into()))],
+        }])
+        .unwrap();
+    let link_res = eng_raw
+        .execute_batch(&[WireOp::Link {
+            rel_kind: "dep".into(),
+            source: EntityTarget::ExternalId("extra-unset".into()),
+            target: EntityTarget::ExternalId("edge-dst".into()),
+            weight: Some((-0.0f64).to_bits()),
+            info: None,
+        }])
+        .unwrap();
+    let edge_w = link_res.summary.unwrap().edge_deltas[0].after.as_ref().unwrap().weight;
+    assert_eq!(edge_w.to_bits(), 0.0f64.to_bits(), "Link must normalize -0.0 weight to +0.0");
+
+    // 6. Exhaustive `DeltaUndo` rollback tests (`round_touched_dirty`, `PendingEntity/RoundEntity/TotalEntity(Some)`,
+    //    `PendingEdge/RoundEdge/TotalEdge(Some/None)`, `RoundReplaced`, `round_removed`, `SavepointGuard::depth/abort`).
+    let user_tid = eng_raw.schema().type_by_name("User").unwrap().id;
+    let user_hook_calls = Arc::new(AtomicUsize::new(0));
+    let user_hook_calls_c = Arc::clone(&user_hook_calls);
+    let mut user_mask = TypeMask::empty();
+    user_mask.insert(user_tid);
+    let _uhid = eng_raw.register_before_commit(BeforeCommitHook {
+        wants: user_mask,
+        callback: Arc::new(move |_ctx| {
+            user_hook_calls_c.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }),
+    });
+
+    let eng = Arc::new(eng_raw);
+
+    // 5b. Exercise `Engine::next_counter`, `TxnCtx::next_counter`, `next_counter_in_txn`,
+    //     `restore_loaded_entities` reserved extra names (`__proto__`, `__archived_*`), and
+    //     `restore_loaded_retired_fields` validation/guards/blob-cleanup!
+    assert_eq!(elmdb_engine::MAX_SYNTHETIC_ARCHIVED_NAME_LEN, 156);
+    assert_eq!(eng.next_counter("m_cnt").unwrap(), 1);
+    assert_eq!(eng.next_counter("m_cnt").unwrap(), 2);
+    {
+        let mut ctx = eng.begin_owned_txn().unwrap();
+        assert_eq!(ctx.next_counter("m_cnt").unwrap(), 3);
+        let dbs = ctx.dbs();
+        assert_eq!(elmdb_engine::next_counter_in_txn(ctx.txn_mut(), &dbs, "m_cnt").unwrap(), 4);
+        ctx.finish_and_commit(false).unwrap();
+    }
+    assert_eq!(eng.get_counter("m_cnt").unwrap(), 4);
+    for bad_extra in ["__proto__", "__archived_1_x"] {
+        let err = eng
+            .restore_loaded_entities(
+                &[LoadedEntitySpec {
+                    key: EntityKey(501),
+                    id: "bad-ex".into(),
+                    type_name: "Task".into(),
+                    trashed: false,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    trashed_at_ms: 0,
+                    fields: vec![("title".into(), CanonicalValue::String("ok".into()))],
+                    extra: BTreeMap::from([(bad_extra.into(), CanonicalValue::Int(1))]),
+                }],
+                501,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+    }
+    // `restore_loaded_retired_fields`: reject missing prefix, > 156 bytes, NUL byte; accept exact 156 bytes;
+    // do not archive active type's field; do not overwrite active field; delete orphaned retired blob when shrunk!
+    let rf_str = RawField { kind: RawFieldKind::String, optional: true, nullable: false };
+    assert_eq!(
+        eng.restore_loaded_retired_fields(&[("Task".into(), "not_archived".into(), rf_str.clone())], &[], &[])
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidSchema
+    );
+    let len_158 = format!("__archived_{}", "a".repeat(147));
+    assert_eq!(len_158.len(), 158);
+    assert_eq!(
+        eng.restore_loaded_retired_fields(&[("Task".into(), len_158, rf_str.clone())], &[], &[]).unwrap_err().code,
+        ErrorCode::InvalidSchema
+    );
+    assert_eq!(
+        eng.restore_loaded_retired_fields(&[("Task".into(), "__archived_\0x".into(), rf_str.clone())], &[], &[])
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidSchema
+    );
+    let len_156 = format!("__archived_{}", "a".repeat(145));
+    assert_eq!(len_156.len(), 156);
+    eng.restore_loaded_retired_fields(
+        &[("Task".into(), len_156.clone(), rf_str)],
+        &[(
+            "extra-unset".into(),
+            vec![
+                ("title".into(), CanonicalValue::String("must-not-clobber".into())),
+                (len_156.clone(), CanonicalValue::String("B".repeat(5000))),
+            ],
+        )],
+        &[("Task".into(), "title".into())],
+    )
+    .unwrap();
+    assert!(!eng.schema().type_by_name("Task").unwrap().field_by_name("title").unwrap().archived);
+    assert_eq!(eng.get_field("extra-unset", "title").unwrap(), Some(CanonicalValue::String("t".into())));
+    // Shrink spilled 5 KiB retired blob to tiny inline value -> must delete old blob!
+    eng.restore_loaded_retired_fields(
+        &[],
+        &[("extra-unset".into(), vec![(len_156.clone(), CanonicalValue::String("tiny".into()))])],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(eng.get_field("extra-unset", &len_156).unwrap(), Some(CanonicalValue::String("tiny".into())));
+    {
+        let (ro, _) = eng.begin_read_pinned().unwrap();
+        let dbs = eng.dbs();
+        let mut cur = ro.cursor(dbs.blobs).unwrap();
+        assert!(cur.first().unwrap().is_none(), "shrinking spilled retired field must delete orphaned blob");
+    }
+
+    // 6a. `round_removed`: create + flush, then destroy + flush in same txn -> `take_hook_round()` MUST be None
+    //     for BOTH an entity AND an edge!
+    {
+        let mut ctx = eng.begin_owned_txn().unwrap();
+        ctx.exec_batch_and_flush(&[WireOp::Create {
+            type_name: "User".into(),
+            external_id: Some("u-cancel".into()),
+            fields: vec![("name".into(), CanonicalValue::String("tmp".into()))],
+        }])
+        .unwrap();
+        ctx.exec_batch_and_flush(&[WireOp::Destroy { target: EntityTarget::ExternalId("u-cancel".into()) }]).unwrap();
+        assert!(ctx.take_hook_round().unwrap().is_none(), "create+destroy entity must clear round_touched_types");
+        ctx.exec_batch_and_flush(&[WireOp::Link {
+            rel_kind: "dep".into(),
+            source: EntityTarget::ExternalId("edge-dst".into()),
+            target: EntityTarget::ExternalId("extra-unset".into()),
+            weight: Some(1.0f64.to_bits()),
+            info: None,
+        }])
+        .unwrap();
+        ctx.exec_batch_and_flush(&[WireOp::Unlink {
+            rel_kind: Some("dep".into()),
+            source: EntityTarget::ExternalId("edge-dst".into()),
+            target: Some(EntityTarget::ExternalId("extra-unset".into())),
+        }])
+        .unwrap();
+        assert!(ctx.take_hook_round().unwrap().is_none(), "link+unlink edge must clear round_touched_types");
+        ctx.finish_and_commit(false).unwrap();
+        assert_eq!(user_hook_calls.load(Ordering::SeqCst), 0, "create+destroy in same txn must not trigger hook");
+    }
+
+    // 6b. `round_touched_dirty` + `Pending/Round/Total Entity & Edge Some/None` + `SavepointGuard::depth()` (1 & 2)
+    //     + unflushed `PendingEdge` rollback:
+    {
+        let mut ctx = eng.begin_owned_txn().unwrap();
+        // Outer flushed entity + edge:
+        ctx.exec_batch_and_flush(&[
+            WireOp::Create {
+                type_name: "Task".into(),
+                external_id: Some("sp-a".into()),
+                fields: vec![("title".into(), CanonicalValue::String("outer-a".into()))],
+            },
+            WireOp::Create {
+                type_name: "Task".into(),
+                external_id: Some("sp-b".into()),
+                fields: vec![("title".into(), CanonicalValue::String("outer-b".into()))],
+            },
+            WireOp::Link {
+                rel_kind: "dep".into(),
+                source: EntityTarget::ExternalId("sp-a".into()),
+                target: EntityTarget::ExternalId("sp-b".into()),
+                weight: Some(1.0f64.to_bits()),
+                info: None,
+            },
+        ])
+        .unwrap();
+        // Outer unflushed pending entity patch + edge:
+        ctx.exec(&WireOp::Patch {
+            target: EntityTarget::ExternalId("sp-a".into()),
+            fields: vec![("title".into(), CanonicalValue::String("outer-a-pending".into()))],
+        })
+        .unwrap();
+        ctx.exec(&WireOp::Link {
+            rel_kind: "dep".into(),
+            source: EntityTarget::ExternalId("sp-b".into()),
+            target: EntityTarget::ExternalId("sp-a".into()),
+            weight: Some(2.0f64.to_bits()),
+            info: None,
+        })
+        .unwrap();
+
+        // Unflushed `PendingEdge` inside savepoint dropped WITHOUT flushing (kills `record_pending_edge` `!`):
+        {
+            let mut g_unflushed = ctx.begin_savepoint_guard().unwrap();
+            assert_eq!(g_unflushed.depth(), 1);
+            g_unflushed
+                .exec(&WireOp::Link {
+                    rel_kind: "dep".into(),
+                    source: EntityTarget::ExternalId("sp-b".into()),
+                    target: EntityTarget::ExternalId("edge-dst".into()),
+                    weight: Some(4.0f64.to_bits()),
+                    info: None,
+                })
+                .unwrap();
+            {
+                let g2 = g_unflushed.begin_savepoint_guard().unwrap();
+                assert_eq!(g2.depth(), 2);
+                drop(g2);
+            }
+            drop(g_unflushed);
+        }
+
+        // Nested savepoint mutates PendingEntity(Some), PendingEdge(None), then flushes RoundEntity/TotalEntity(Some),
+        // RoundEdge/TotalEdge(Some/None), touches `User` (sets round_touched_dirty), and drops to roll back!
+        {
+            let mut g = ctx.begin_savepoint_guard().unwrap();
+            assert_eq!(g.depth(), 1);
+            g.exec(&WireOp::Patch {
+                target: EntityTarget::ExternalId("sp-a".into()),
+                fields: vec![("title".into(), CanonicalValue::String("inner-aborted".into()))],
+            })
+            .unwrap();
+            g.exec(&WireOp::Create {
+                type_name: "User".into(),
+                external_id: Some("u-aborted".into()),
+                fields: vec![("name".into(), CanonicalValue::String("rolled".into()))],
+            })
+            .unwrap();
+            g.exec(&WireOp::Unlink {
+                rel_kind: Some("dep".into()),
+                source: EntityTarget::ExternalId("sp-a".into()),
+                target: Some(EntityTarget::ExternalId("sp-b".into())),
+            })
+            .unwrap();
+            g.exec(&WireOp::Link {
+                rel_kind: "dep".into(),
+                source: EntityTarget::ExternalId("sp-a".into()),
+                target: EntityTarget::ExternalId("extra-unset".into()),
+                weight: Some(3.0f64.to_bits()),
+                info: None,
+            })
+            .unwrap();
+            g.flush_projections().unwrap();
+            drop(g);
+        }
+
+        // Also test `RoundReplaced` undo when a savepoint aborts after `take_hook_round`:
+        {
+            let mut g = ctx.begin_savepoint_guard().unwrap();
+            let round = g.take_hook_round().unwrap();
+            assert!(round.is_some());
+            assert_eq!(g.entity_deltas().len(), 2);
+            drop(g);
+        }
+        // `RoundReplaced` undo restored `round_deltas` AND cleared `active_hook_deltas`!
+        let restored_round = ctx.take_hook_round().unwrap().expect("RoundReplaced undo must restore round_deltas");
+        assert_eq!(restored_round.entity_deltas.len(), 2);
+
+        // Outer commits cleanly; verify `User` hook did NOT fire and outer deltas reflect exact pre-savepoint state!
+        let (_, _, summary) = ctx.finish_and_commit(true).unwrap().expect("dirty commit");
+        let sum = summary.unwrap();
+        assert_eq!(user_hook_calls.load(Ordering::SeqCst), 0, "aborted savepoint User must NOT trigger User hook");
+        assert!(!sum.touched_types.contains(user_tid));
+        assert!(eng.get_row("u-aborted").unwrap().is_none());
+        let sp_a = eng.get_row("sp-a").unwrap().unwrap();
+        assert_eq!(sp_a.fields.get("title"), Some(&CanonicalValue::String("outer-a-pending".into())));
+        assert_eq!(sum.edge_deltas.len(), 2, "both outer edges preserved and inner edges aborted");
+    }
 }

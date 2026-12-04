@@ -139,6 +139,7 @@ const WATCH_ERROR_POLICY: Readonly<Record<EarsErrorCode, WatchErrorPolicy>> = Ob
   RESOURCE_LIMIT: 'transient',
   CANCELLED: 'transient',
   STORAGE_FULL: 'transient',
+  TXN_FULL: 'transient',
   CORRUPTED: 'fatal_handle',
   DURABILITY_FAILED: 'fatal_handle',
   POISONED: 'fatal_handle',

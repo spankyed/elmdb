@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 
 //! Single-pass canonical binary wire protocol, canonical typed values, unified numeric
 //! index key encoding, per-response string dictionary, and single authoritative `ErrorCode`

@@ -88,11 +88,10 @@ impl CanonicalValue {
     pub fn object(mut entries: Vec<(String, CanonicalValue)>) -> Result<Self> {
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         for pair in entries.windows(2) {
-            if pair[0].0 == pair[1].0 {
-                return Err(ElmdbError::new(
-                    ErrorCode::InvalidWireFrame,
-                    format!("duplicate object key '{}'", pair[0].0),
-                ));
+            if let [a, b] = pair
+                && a.0 == b.0
+            {
+                return Err(ElmdbError::new(ErrorCode::InvalidWireFrame, format!("duplicate object key '{}'", a.0)));
             }
         }
         Ok(Self::Object(entries))
@@ -100,9 +99,11 @@ impl CanonicalValue {
 
     pub fn object_get(&self, key: &str) -> Option<&CanonicalValue> {
         match self {
-            Self::Object(entries) => {
-                entries.binary_search_by(|(k, _)| k.as_str().cmp(key)).ok().map(|idx| &entries[idx].1)
-            }
+            Self::Object(entries) => entries
+                .binary_search_by(|(k, _)| k.as_str().cmp(key))
+                .ok()
+                .and_then(|idx| entries.get(idx))
+                .map(|(_, v)| v),
             _ => None,
         }
     }
@@ -162,7 +163,9 @@ impl CanonicalValue {
                     }
                 }
                 for pair in entries.windows(2) {
-                    if pair[0].0 >= pair[1].0 {
+                    if let [a, b] = pair
+                        && a.0 >= b.0
+                    {
                         return Err(ElmdbError::new(
                             ErrorCode::ValidationFailed,
                             "object keys must be strictly sorted and unique",
@@ -193,6 +196,37 @@ impl CanonicalValue {
         match self {
             Self::Array(items) => items.iter().any(Self::contains_proto_key),
             Self::Object(entries) => entries.iter().any(|(k, v)| k == "__proto__" || v.contains_proto_key()),
+            _ => false,
+        }
+    }
+
+    /// Exact structural representation equality (unlike `PartialEq`, distinguishes `Int(5)` from
+    /// `Float(5.0)` and compares every nested element/entry strictly by variant and canonical bits).
+    pub fn identical_repr(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Null, Self::Null) => true,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::Float(a), Self::Float(b)) => {
+                if a.is_nan() && b.is_nan() {
+                    return true;
+                }
+                let na = if *a == 0.0 { 0.0 } else { *a };
+                let nb = if *b == 0.0 { 0.0 } else { *b };
+                na.to_bits() == nb.to_bits()
+            }
+            (Self::Timestamp { ms: m1, ns: n1 }, Self::Timestamp { ms: m2, ns: n2 }) => m1 == m2 && n1 == n2,
+            (Self::EntityRef(a), Self::EntityRef(b)) => a == b,
+            (Self::DanglingRef(a), Self::DanglingRef(b)) => a == b,
+            (Self::String(a), Self::String(b)) => a == b,
+            (Self::Bytes(a), Self::Bytes(b)) => a == b,
+            (Self::Array(a), Self::Array(b)) => {
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.identical_repr(y))
+            }
+            (Self::Object(a), Self::Object(b)) => {
+                a.len() == b.len()
+                    && a.iter().zip(b.iter()).all(|((k1, v1), (k2, v2))| k1 == k2 && v1.identical_repr(v2))
+            }
             _ => false,
         }
     }
@@ -341,11 +375,12 @@ pub fn encode_numeric_index_key(val: &CanonicalValue) -> Option<[u8; NUMERIC_IND
 /// exact mathematical value is `base_f64 + int_delta` (`int_delta` is in `-512..=512` and is `0`
 /// for all finite floats and all integers with `|i| <= 2^53`).
 pub fn decode_numeric_index_key(bytes: &[u8; NUMERIC_INDEX_KEY_LEN]) -> (f64, i32) {
-    let ordered = u64::from_be_bytes(bytes[0..8].try_into().expect("8"));
+    let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9] = *bytes;
+    let ordered = u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
     let bits = if (ordered >> 63) != 0 { ordered ^ (1u64 << 63) } else { !ordered };
     let f = f64::from_bits(bits);
     let norm_f = if f == 0.0 { 0.0 } else { f };
-    let biased = u16::from_be_bytes([bytes[8], bytes[9]]);
+    let biased = u16::from_be_bytes([b8, b9]);
     let delta = (biased as i32) - 0x8000;
     (norm_f, delta)
 }
@@ -409,7 +444,7 @@ pub fn encode_value(val: &CanonicalValue, out: &mut Vec<u8>) {
                 encode_value(item, out);
             }
             let payload_len = u32::try_from(out.len() - payload_start + 4).expect("wire array payload fits u32");
-            out[len_pos..len_pos + 4].copy_from_slice(&payload_len.to_le_bytes());
+            patch_u32_le(out, len_pos, payload_len);
         }
         CanonicalValue::Object(entries) => {
             out.push(ValueTag::Object as u8);
@@ -423,8 +458,14 @@ pub fn encode_value(val: &CanonicalValue, out: &mut Vec<u8>) {
                 encode_value(v, out);
             }
             let payload_len = u32::try_from(out.len() - payload_start + 4).expect("wire object payload fits u32");
-            out[len_pos..len_pos + 4].copy_from_slice(&payload_len.to_le_bytes());
+            patch_u32_le(out, len_pos, payload_len);
         }
+    }
+}
+
+fn patch_u32_le(out: &mut [u8], pos: usize, val: u32) {
+    if let Some(dst) = out.get_mut(pos..pos + 4) {
+        dst.copy_from_slice(&val.to_le_bytes());
     }
 }
 
@@ -448,28 +489,33 @@ impl<'a> Reader<'a> {
             .pos
             .checked_add(n)
             .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidWireFrame, "wire offset overflow"))?;
-        if end > self.buf.len() {
-            return Err(ElmdbError::new(ErrorCode::InvalidWireFrame, "unexpected EOF in canonical value"));
-        }
-        let slice = &self.buf[self.pos..end];
+        let slice = self
+            .buf
+            .get(self.pos..end)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidWireFrame, "unexpected EOF in canonical value"))?;
         self.pos = end;
         Ok(slice)
     }
 
+    fn take_array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let slice = self.take(N)?;
+        slice.try_into().map_err(|_| ElmdbError::new(ErrorCode::InvalidWireFrame, "unexpected EOF in canonical value"))
+    }
+
     fn read_u8(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
+        Ok(self.take_array::<1>()?[0])
     }
 
     fn read_u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
+        Ok(u32::from_le_bytes(self.take_array::<4>()?))
     }
 
     fn read_u64(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8 bytes")))
+        Ok(u64::from_le_bytes(self.take_array::<8>()?))
     }
 
     fn read_i64(&mut self) -> Result<i64> {
-        Ok(i64::from_le_bytes(self.take(8)?.try_into().expect("8 bytes")))
+        Ok(i64::from_le_bytes(self.take_array::<8>()?))
     }
 
     fn read_str(&mut self) -> Result<&'a str> {
@@ -741,5 +787,105 @@ mod tests {
         }
         let k_frac = encode_numeric_index_key(&CanonicalValue::Float(1.5)).unwrap();
         assert_eq!(decode_numeric_index_key_as_int(&k_frac), None);
+    }
+
+    #[test]
+    fn identical_repr_distinguishes_int_and_float_and_matches_canonical_values() {
+        assert_eq!(CanonicalValue::Int(5), CanonicalValue::Float(5.0));
+        assert!(!CanonicalValue::Int(5).identical_repr(&CanonicalValue::Float(5.0)));
+        assert!(!CanonicalValue::Float(5.0).identical_repr(&CanonicalValue::Int(5)));
+        assert!(CanonicalValue::Int(5).identical_repr(&CanonicalValue::Int(5)));
+        assert!(!CanonicalValue::Int(5).identical_repr(&CanonicalValue::Int(6)));
+        assert!(CanonicalValue::Float(-0.0).identical_repr(&CanonicalValue::Float(0.0)));
+        assert!(CanonicalValue::Float(f64::NAN).identical_repr(&CanonicalValue::Float(f64::NAN)));
+        assert!(!CanonicalValue::Float(f64::NAN).identical_repr(&CanonicalValue::Float(1.0)));
+        assert!(!CanonicalValue::Float(1.0).identical_repr(&CanonicalValue::Float(f64::NAN)));
+        assert!(!CanonicalValue::Float(1.5).identical_repr(&CanonicalValue::Float(2.5)));
+        assert!(CanonicalValue::Null.identical_repr(&CanonicalValue::Null));
+        assert!(CanonicalValue::Bool(true).identical_repr(&CanonicalValue::Bool(true)));
+        assert!(!CanonicalValue::Bool(true).identical_repr(&CanonicalValue::Bool(false)));
+        assert!(
+            CanonicalValue::Timestamp { ms: 10, ns: 5 }.identical_repr(&CanonicalValue::Timestamp { ms: 10, ns: 5 })
+        );
+        assert!(
+            !CanonicalValue::Timestamp { ms: 10, ns: 5 }.identical_repr(&CanonicalValue::Timestamp { ms: 10, ns: 6 })
+        );
+        assert!(
+            !CanonicalValue::Timestamp { ms: 10, ns: 5 }.identical_repr(&CanonicalValue::Timestamp { ms: 11, ns: 5 })
+        );
+        assert!(CanonicalValue::EntityRef(7).identical_repr(&CanonicalValue::EntityRef(7)));
+        assert!(!CanonicalValue::EntityRef(7).identical_repr(&CanonicalValue::EntityRef(8)));
+        assert!(CanonicalValue::DanglingRef("x".into()).identical_repr(&CanonicalValue::DanglingRef("x".into())));
+        assert!(!CanonicalValue::DanglingRef("x".into()).identical_repr(&CanonicalValue::DanglingRef("y".into())));
+        assert!(CanonicalValue::String("a".into()).identical_repr(&CanonicalValue::String("a".into())));
+        assert!(!CanonicalValue::String("a".into()).identical_repr(&CanonicalValue::String("b".into())));
+        assert!(CanonicalValue::Bytes(vec![1, 2]).identical_repr(&CanonicalValue::Bytes(vec![1, 2])));
+        assert!(!CanonicalValue::Bytes(vec![1, 2]).identical_repr(&CanonicalValue::Bytes(vec![1, 3])));
+
+        let arr_i = CanonicalValue::Array(vec![CanonicalValue::Int(1)]);
+        let arr_f = CanonicalValue::Array(vec![CanonicalValue::Float(1.0)]);
+        let arr_2 = CanonicalValue::Array(vec![CanonicalValue::Int(1), CanonicalValue::Int(2)]);
+        assert_eq!(arr_i, arr_f);
+        assert!(!arr_i.identical_repr(&arr_f));
+        assert!(!arr_i.identical_repr(&arr_2));
+        assert!(arr_i.identical_repr(&arr_i));
+
+        let obj_i = CanonicalValue::object(vec![("n".into(), CanonicalValue::Int(2))]).unwrap();
+        let obj_f = CanonicalValue::object(vec![("n".into(), CanonicalValue::Float(2.0))]).unwrap();
+        let obj_k = CanonicalValue::object(vec![("m".into(), CanonicalValue::Int(2))]).unwrap();
+        let obj_2 =
+            CanonicalValue::object(vec![("n".into(), CanonicalValue::Int(2)), ("z".into(), CanonicalValue::Int(3))])
+                .unwrap();
+        assert_eq!(obj_i, obj_f);
+        assert!(!obj_i.identical_repr(&obj_f));
+        assert!(!obj_i.identical_repr(&obj_k));
+        assert!(!obj_i.identical_repr(&obj_2));
+        assert!(obj_i.identical_repr(&obj_i));
+        assert_eq!(obj_i.object_get("n"), Some(&CanonicalValue::Int(2)));
+        assert_eq!(obj_i.object_get("missing"), None);
+        let bad_nan_obj = CanonicalValue::Object(vec![("a".into(), CanonicalValue::Float(f64::NAN))]);
+        assert!(bad_nan_obj.validate_canonical().is_err());
+        let bad_unsorted =
+            CanonicalValue::Object(vec![("b".into(), CanonicalValue::Int(1)), ("a".into(), CanonicalValue::Int(2))]);
+        assert!(bad_unsorted.validate_canonical().is_err());
+    }
+
+    #[test]
+    fn golden_bytes_canonical_value_v2() {
+        let cases: &[(&str, CanonicalValue, &[u8])] = &[
+            ("null", CanonicalValue::Null, &[0x00]),
+            ("false", CanonicalValue::Bool(false), &[0x01]),
+            ("true", CanonicalValue::Bool(true), &[0x02]),
+            ("int_42", CanonicalValue::Int(42), &[0x03, 42, 0, 0, 0, 0, 0, 0, 0]),
+            ("float_neg_zero_norm", CanonicalValue::Float(-0.0), &[0x04, 0, 0, 0, 0, 0, 0, 0, 0]),
+            ("float_1_5", CanonicalValue::Float(1.5), &[0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x3F]),
+            (
+                "timestamp",
+                CanonicalValue::Timestamp { ms: 1_700_000_000_000, ns: 123_456 },
+                &[0x05, 0x00, 0x68, 0xE5, 0xCF, 0x8B, 0x01, 0x00, 0x00, 0x40, 0xE2, 0x01, 0x00],
+            ),
+            ("entity_ref", CanonicalValue::EntityRef(9), &[0x06, 9, 0, 0, 0, 0, 0, 0, 0]),
+            ("dangling_ref", CanonicalValue::DanglingRef("d1".into()), &[0x07, 2, 0, 0, 0, b'd', b'1']),
+            ("string", CanonicalValue::String("hi".into()), &[0x08, 2, 0, 0, 0, b'h', b'i']),
+            ("bytes", CanonicalValue::Bytes(vec![0xDE, 0xAD]), &[0x09, 2, 0, 0, 0, 0xDE, 0xAD]),
+            (
+                "array",
+                CanonicalValue::Array(vec![CanonicalValue::Bool(true), CanonicalValue::Null]),
+                &[0x0A, 6, 0, 0, 0, 2, 0, 0, 0, 0x02, 0x00],
+            ),
+            (
+                "object",
+                CanonicalValue::object(vec![("a".into(), CanonicalValue::Bool(false))]).unwrap(),
+                &[0x0B, 10, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, b'a', 0x01],
+            ),
+        ];
+        for (name, val, expected) in cases {
+            let mut buf = Vec::new();
+            encode_value(val, &mut buf);
+            assert_eq!(buf.as_slice(), *expected, "golden encode mismatch for {name}");
+            let (decoded, consumed) = decode_value(expected).expect(name);
+            assert_eq!(consumed, expected.len(), "consumed mismatch for {name}");
+            assert!(decoded.identical_repr(val), "golden decode mismatch for {name}");
+        }
     }
 }

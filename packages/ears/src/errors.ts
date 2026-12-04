@@ -49,6 +49,7 @@ const KNOWN_ERROR_CODES: Readonly<Record<ErrorCode, true>> = Object.freeze({
   RESOURCE_LIMIT: true,
   CANCELLED: true,
   STORAGE_FULL: true,
+  TXN_FULL: true,
   CORRUPTED: true,
   DURABILITY_FAILED: true,
   POISONED: true,

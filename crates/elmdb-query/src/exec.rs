@@ -185,6 +185,7 @@ pub struct ProjectedRow {
     pub type_id: TypeId,
     pub trashed: bool,
     pub fields: BTreeMap<FieldId, CanonicalValue>,
+    pub extra: BTreeMap<String, CanonicalValue>,
 }
 
 /// Complete execution output carrying both the typed `QueryResult` and `ExplainPlan`.
@@ -553,8 +554,18 @@ fn estimate_value_bytes(v: &CanonicalValue) -> usize {
     }
 }
 
+fn estimate_projected_row_bytes(
+    ext_id: &str,
+    fields: &BTreeMap<FieldId, CanonicalValue>,
+    extra: &BTreeMap<String, CanonicalValue>,
+) -> usize {
+    64 + ext_id.len()
+        + fields.values().map(|v| 16 + estimate_value_bytes(v)).sum::<usize>()
+        + extra.iter().map(|(k, v)| 24 + k.len() + estimate_value_bytes(v)).sum::<usize>()
+}
+
 fn estimate_row_bytes(row: &PackedRow) -> usize {
-    64 + row.header.ext_id.len() + row.fields.values().map(|v| 16 + estimate_value_bytes(v)).sum::<usize>()
+    estimate_projected_row_bytes(&row.header.ext_id, &row.fields, &row.extra)
 }
 
 fn precompile_plan_regexes(node: &LogicalNode, cache: &mut FxHashMap<String, Regex>) -> Result<()> {
@@ -890,6 +901,7 @@ fn materialize_hits<R: KvRead>(
                         type_id: row.header.type_id,
                         trashed: row.header.is_trashed(),
                         fields: proj_fields,
+                        extra: BTreeMap::new(),
                     })
                 } else {
                     None
@@ -1426,7 +1438,14 @@ fn try_covering_rows<R: KvRead>(
                 64 + hdr.ext_id.len() + proj_fields.values().map(|v| 16 + estimate_value_bytes(v)).sum::<usize>();
             ctx.charge_heap(row_bytes)?;
             let trashed = hdr.is_trashed();
-            rows.push(ProjectedRow { key: ek, id: hdr.ext_id, type_id: hdr.type_id, trashed, fields: proj_fields });
+            rows.push(ProjectedRow {
+                key: ek,
+                id: hdr.ext_id,
+                type_id: hdr.type_id,
+                trashed,
+                fields: proj_fields,
+                extra: BTreeMap::new(),
+            });
         }
     }
     if defer_topk_record {
@@ -1563,9 +1582,8 @@ fn eval_terminal<R: KvRead>(
                     }
                     if let Some(row) = row_opt {
                         let proj_fields = row.fields;
-                        let row_bytes = 64
-                            + row.header.ext_id.len()
-                            + proj_fields.values().map(|v| 16 + estimate_value_bytes(v)).sum::<usize>();
+                        let proj_extra = if fields.is_none() { row.extra } else { BTreeMap::new() };
+                        let row_bytes = estimate_projected_row_bytes(&row.header.ext_id, &proj_fields, &proj_extra);
                         ctx.charge_heap(row_bytes)?;
                         let trashed = row.header.is_trashed();
                         rows.push(ProjectedRow {
@@ -1574,6 +1592,7 @@ fn eval_terminal<R: KvRead>(
                             type_id: row.header.type_id,
                             trashed,
                             fields: proj_fields,
+                            extra: proj_extra,
                         });
                     }
                 }
@@ -4607,5 +4626,27 @@ mod budget_tests {
         assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::Contains(fk, "hi".into())).unwrap(), 512);
         assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::Regex(fk, "hi".into())).unwrap(), 512);
         assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::IsNull(fk)).unwrap(), u64::MAX / 2);
+
+        // Exact row-bytes estimator test (covering ext_id, declared fields, and extra fields).
+        let mut f = BTreeMap::new();
+        f.insert(FieldId(1), CanonicalValue::String("abcd".into())); // 16 + (24 + 4) = 44
+        f.insert(FieldId(2), CanonicalValue::Int(7)); // 16 + 16 = 32
+        let mut ex = BTreeMap::new();
+        ex.insert("ex".into(), CanonicalValue::String("123".into())); // 24 + 2 + (24 + 3) = 53
+        let sample_row = PackedRow {
+            header: RowHeader {
+                type_id: tid,
+                flags: 0,
+                field_count: 2,
+                ext_id: "id123".into(), // len 5
+                updated_seq: 1,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                trashed_at_ms: 0,
+            },
+            fields: f,
+            extra: ex,
+        };
+        assert_eq!(estimate_row_bytes(&sample_row), 64 + 5 + 44 + 32 + 53);
     }
 }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use elmdb_storage::{
     Clock, CommitReceipt, DbFlags, DurabilityGate, DurabilityMode, GatedWriteTxn, KvCursor, KvRead, KvStore, MetaLock,
-    RecoveryReport, SchemaEpochLock, SubDbHandle, SubDbPool, Vfs,
+    RecoveryReport, SchemaEpochLock, StorageError, SubDbHandle, SubDbPool, Vfs,
 };
 use elmdb_wire::{
     CanonicalValue, CommitReturnFlags, ElmdbError, EntityTarget, ErrorCode, Result, WireOp, decode_batch,
@@ -27,6 +27,13 @@ pub const COMMIT_LOG_WINDOW: u64 = 4096;
 pub const CROSS_PROC_ENTITY_CAP: usize = 64;
 
 // `meta` sub-DB keys
+/// Magic bytes stored in `meta["format_magic"]` identifying a native elmdb v2 database.
+pub const DB_FORMAT_MAGIC: &[u8; 8] = b"ELMDBV2\0";
+/// On-disk database format version stored in `meta["format_version"]`.
+pub const DB_FORMAT_VERSION: u32 = 2;
+
+const META_FORMAT_MAGIC_KEY: &[u8] = b"format_magic";
+const META_FORMAT_VERSION_KEY: &[u8] = b"format_version";
 const META_SCHEMA_KEY: &[u8] = b"schema";
 const META_POOL_KEY: &[u8] = b"subdb_pool";
 const META_COMMIT_SEQ_KEY: &[u8] = b"commit_seq";
@@ -37,6 +44,7 @@ const META_SCHEMA_EPOCH_KEY: &[u8] = b"schema_epoch";
 const SEQ_ENTITY_KEY: &[u8] = b"\x01entity";
 const SEQ_REL_KEY: &[u8] = b"\x01rel";
 const SEQ_COUNTER_PREFIX: u8 = 0x02;
+const SEQ_AUTO_ID_PREFIX: u8 = 0x03;
 const MAX_COUNTER_NAME_BYTES: usize = 128;
 
 // `adj` sub-DB 1-byte table tags
@@ -48,7 +56,6 @@ const TAG_TYPE_LIST: u8 = 0x05;
 
 // `commit_log` 1-byte table tags
 const TAG_COMMIT_SUMMARY: u8 = 0x01;
-const TAG_TOMBSTONE: u8 = 0x02;
 
 /// Fixed primary & system LMDB sub-database handles.
 #[derive(Debug, Clone, Copy)]
@@ -268,7 +275,6 @@ struct DeltaBatch {
     edge_endpoint_types: FxHashMap<RelKey, (Option<TypeId>, Option<TypeId>)>,
     touched_types: TypeMask,
     touched_rel_kinds: BTreeSet<RelKindId>,
-    tombstones: Vec<(EntityKey, TypeId, String)>,
 }
 
 impl DeltaBatch {
@@ -279,10 +285,10 @@ impl DeltaBatch {
             edge_endpoint_types: FxHashMap::default(),
             touched_types: TypeMask::empty(),
             touched_rel_kinds: BTreeSet::new(),
-            tombstones: Vec::new(),
         }
     }
 
+    /// Returns `true` if a create+destroy net no-op removed an entry (so `touched_types` may need recomputation).
     fn record_entity(
         &mut self,
         key: EntityKey,
@@ -291,28 +297,33 @@ impl DeltaBatch {
         after: Option<PackedRow>,
         changed_fields: FieldMask,
         liveness_changed: bool,
-    ) {
+    ) -> bool {
         match self.entities.get_mut(&key) {
             Some(existing) => {
                 if existing.before.is_none() && after.is_none() {
                     // Created and destroyed in the same transaction -> net no-op.
                     self.entities.remove(&key);
-                    self.tombstones.retain(|(k, _, _)| *k != key);
+                    true
                 } else {
                     existing.changed_fields.union_with(&changed_fields);
                     existing.liveness_changed |= liveness_changed;
                     existing.after = after;
+                    self.touched_types.insert(type_id);
+                    false
                 }
             }
             None => {
                 if before.is_some() || after.is_some() {
                     self.entities
                         .insert(key, EntityDelta { key, type_id, before, after, changed_fields, liveness_changed });
+                    self.touched_types.insert(type_id);
                 }
+                false
             }
         }
     }
 
+    /// Returns `true` if a link+unlink net no-op removed an entry.
     fn record_edge(
         &mut self,
         key: RelKey,
@@ -320,29 +331,42 @@ impl DeltaBatch {
         before: Option<PackedEdge>,
         after: Option<PackedEdge>,
         endpoint_types: (Option<TypeId>, Option<TypeId>),
-    ) {
+    ) -> bool {
         match self.edges.get_mut(&key) {
             Some(existing) => {
                 if existing.before.is_none() && after.is_none() {
                     // Linked and unlinked in the same transaction -> net no-op.
                     self.edges.remove(&key);
                     self.edge_endpoint_types.remove(&key);
+                    true
                 } else {
                     existing.after = after;
                     let entry = self.edge_endpoint_types.entry(key).or_insert((None, None));
-                    if endpoint_types.0.is_some() {
-                        entry.0 = endpoint_types.0;
+                    if let Some(t) = endpoint_types.0 {
+                        entry.0 = Some(t);
+                        self.touched_types.insert(t);
                     }
-                    if endpoint_types.1.is_some() {
-                        entry.1 = endpoint_types.1;
+                    if let Some(t) = endpoint_types.1 {
+                        entry.1 = Some(t);
+                        self.touched_types.insert(t);
                     }
+                    self.touched_rel_kinds.insert(kind);
+                    false
                 }
             }
             None => {
                 if before.is_some() || after.is_some() {
                     self.edges.insert(key, EdgeDelta { key, kind, before, after });
                     self.edge_endpoint_types.insert(key, endpoint_types);
+                    self.touched_rel_kinds.insert(kind);
+                    if let Some(t) = endpoint_types.0 {
+                        self.touched_types.insert(t);
+                    }
+                    if let Some(t) = endpoint_types.1 {
+                        self.touched_types.insert(t);
+                    }
                 }
+                false
             }
         }
     }
@@ -389,14 +413,84 @@ impl<S: KvStore, V: Vfs, C: Clock> std::ops::Deref for EngineRef<'_, S, V, C> {
     }
 }
 
-#[derive(Clone)]
-struct SavedDeltaFrame {
+/// Append-only undo entry enabling O(1) savepoint push and O(ops_in_savepoint) abort without
+/// deep-cloning accumulated `DeltaBatch` maps across `transact()` statements.
+enum DeltaUndo {
+    PendingEntity(EntityKey, Option<EntityDelta>),
+    PendingEdge(RelKey, Option<EdgeDelta>, Option<(Option<TypeId>, Option<TypeId>)>),
+    RoundEntity(EntityKey, Option<EntityDelta>),
+    RoundEdge(RelKey, Option<EdgeDelta>, Option<(Option<TypeId>, Option<TypeId>)>),
+    TotalEntity(EntityKey, Option<EntityDelta>),
+    TotalEdge(RelKey, Option<EdgeDelta>, Option<(Option<TypeId>, Option<TypeId>)>),
+    PendingReplaced(DeltaBatch),
+    RoundReplaced(DeltaBatch),
+}
+
+struct SavepointMark {
     depth: u32,
-    total_deltas: DeltaBatch,
-    round_deltas: DeltaBatch,
-    round_touched_types: TypeMask,
-    pending_deltas: DeltaBatch,
+    undo_len: usize,
     dirty: bool,
+    round_touched_types: TypeMask,
+}
+
+/// Panic-safe RAII guard for a native LMDB nested savepoint on [`TxnCtx`].
+///
+/// Automatically rolls back BOTH LMDB mutations and in-memory delta/hook accumulators on drop
+/// unless [`commit`](Self::commit) or [`commit_no_flush`](Self::commit_no_flush) succeeds.
+pub struct SavepointGuard<'b, 'a, S: KvStore, V: Vfs, C: Clock> {
+    ctx: &'b mut TxnCtx<'a, S, V, C>,
+    depth: u32,
+    armed: bool,
+}
+
+impl<'a, S: KvStore, V: Vfs, C: Clock> SavepointGuard<'_, 'a, S, V, C> {
+    pub fn depth(&self) -> u32 {
+        self.depth
+    }
+
+    /// Flushes projections and merges this savepoint into its parent. On error, the savepoint is
+    /// rolled back cleanly before returning.
+    pub fn commit(mut self) -> Result<()> {
+        let depth = self.depth;
+        let res = self.ctx.commit_savepoint(depth);
+        if res.is_ok() {
+            self.armed = false;
+        }
+        res
+    }
+
+    /// Merges this savepoint into its parent without flushing projections (for callers that batch
+    /// multiple ops before one projection flush). On error, rolls back cleanly.
+    pub fn commit_no_flush(mut self) -> Result<()> {
+        let depth = self.depth;
+        let res = self.ctx.commit_savepoint_no_flush(depth);
+        if res.is_ok() {
+            self.armed = false;
+        }
+        res
+    }
+}
+
+impl<'a, S: KvStore, V: Vfs, C: Clock> std::ops::Deref for SavepointGuard<'_, 'a, S, V, C> {
+    type Target = TxnCtx<'a, S, V, C>;
+
+    fn deref(&self) -> &Self::Target {
+        self.ctx
+    }
+}
+
+impl<S: KvStore, V: Vfs, C: Clock> std::ops::DerefMut for SavepointGuard<'_, '_, S, V, C> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.ctx
+    }
+}
+
+impl<S: KvStore, V: Vfs, C: Clock> Drop for SavepointGuard<'_, '_, S, V, C> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.ctx.abort_savepoint(self.depth);
+        }
+    }
 }
 
 /// Snapshot of one `beforeCommit` round's deltas (used by host/JS hook runners).
@@ -427,8 +521,10 @@ pub struct TxnCtx<'a, S: KvStore, V: Vfs, C: Clock> {
     round_touched_types: TypeMask,
     /// Pending un-flushed deltas (flushed to `ProjectionSink` after every statement / batch).
     pending_deltas: DeltaBatch,
-    /// Stack of saved delta frames for explicit nested savepoints (`push_savepoint` / `abort_savepoint`).
-    saved_frames: Vec<SavedDeltaFrame>,
+    /// O(1) savepoint watermark stack referencing `delta_undo`.
+    saved_marks: Vec<SavepointMark>,
+    /// Append-only delta undo log populated only while at least one savepoint is active.
+    delta_undo: Vec<DeltaUndo>,
     /// True once any `beforeCommit` hook callback has actually been invoked in this attempt.
     hooks_invoked: bool,
 }
@@ -474,20 +570,10 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
 
         // Try read-only fast path first so reopening an existing DB never performs an
         // unnecessary write transaction / Strict-mode fsync on startup.
-        let existing = {
-            let ro = gate.begin_read()?;
-            if let Some(dbs) = try_open_system_dbs_ro(&gate, &ro)?
-                && let (Some(schema_bytes), Some(pool_bytes)) =
-                    (ro.get(dbs.meta, META_SCHEMA_KEY)?, ro.get(dbs.meta, META_POOL_KEY)?)
-            {
-                let schema: CompiledSchema = serde_json::from_slice(schema_bytes)
-                    .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("corrupt meta schema: {e}")))?;
-                let pool = SubDbPool::decode(pool_bytes)?;
-                Some((dbs, schema, pool))
-            } else {
-                None
-            }
-        };
+        // Also fail closed on unknown/corrupt `format_magic`/`format_version`, incompatible
+        // system sub-DBs, or a non-empty foreign LMDB environment (`ro.txnid() > 0` without elmdb
+        // `meta`) even in `Unsafe` or RO mode!
+        let existing = open_existing_db_ro(&gate)?;
 
         let (dbs, schema, pool) = match existing {
             Some(loaded) => loaded,
@@ -498,41 +584,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                         "database directory is not initialized and cannot be initialized in read-only mode",
                     ));
                 }
-                let mut txn = gate.begin_write()?;
-                let dbs = SystemDbs::open_or_create(&mut txn)?;
-                let schema = match txn.get(dbs.meta, META_SCHEMA_KEY)? {
-                    Some(bytes) => serde_json::from_slice::<CompiledSchema>(bytes)
-                        .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("corrupt meta schema: {e}")))?,
-                    None => {
-                        let empty = CompiledSchema::empty();
-                        let encoded = serde_json::to_vec(&empty)
-                            .map_err(|e| ElmdbError::new(ErrorCode::Internal, e.to_string()))?;
-                        txn.put(dbs.meta, META_SCHEMA_KEY, &encoded)?;
-                        txn.put(dbs.meta, META_SCHEMA_EPOCH_KEY, &empty.epoch.to_le_bytes())?;
-                        empty
-                    }
-                };
-                let pool = match txn.get(dbs.meta, META_POOL_KEY)? {
-                    Some(bytes) => SubDbPool::decode(bytes)?,
-                    None => {
-                        let fresh = SubDbPool::default();
-                        txn.put(dbs.meta, META_POOL_KEY, &fresh.encode())?;
-                        fresh
-                    }
-                };
-                if txn.get(dbs.meta, META_COMMIT_SEQ_KEY)?.is_none() {
-                    txn.put(dbs.meta, META_COMMIT_SEQ_KEY, &0u64.to_le_bytes())?;
-                }
-                if txn.get(dbs.meta, META_MAINT_SEQ_KEY)?.is_none() {
-                    txn.put(dbs.meta, META_MAINT_SEQ_KEY, &0u64.to_le_bytes())?;
-                }
-                txn.commit()?;
-                if gate.mode() != elmdb_storage::DurabilityMode::Unsafe && !gate.has_durable_seal() {
-                    // Seal the initial bootstrap commit in both Grouped and Strict modes so a
-                    // fresh DB always has a verified `synced.v2` seal on disk immediately after open.
-                    gate.sync()?;
-                }
-                (dbs, schema, pool)
+                finish_open_under_write_lock(&gate)?
             }
         };
 
@@ -669,7 +721,6 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                     touched_rel_kinds: Vec::new(),
                     touched_entities: None,
                 },
-                &[],
             )?;
             txn.commit()?;
             Ok((compiled, next_pool, diff))
@@ -748,7 +799,6 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                     touched_rel_kinds: Vec::new(),
                     touched_entities: None,
                 },
-                &[],
             )?;
             txn.commit()?;
             Ok((next, pool))
@@ -779,7 +829,6 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                     touched_rel_kinds: Vec::new(),
                     touched_entities: None,
                 },
-                &[],
             )?;
             txn.commit()?;
             Ok((next, pool))
@@ -881,7 +930,6 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                     touched_rel_kinds: Vec::new(),
                     touched_entities: None,
                 },
-                &[],
             )?;
             let schema_epoch = schema.epoch;
             let receipt = txn.commit()?;
@@ -965,7 +1013,8 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                     active_hook_deltas: None,
                     round_touched_types: TypeMask::empty(),
                     pending_deltas: DeltaBatch::new(),
-                    saved_frames: Vec::new(),
+                    saved_marks: Vec::new(),
+                    delta_undo: Vec::new(),
                     hooks_invoked: false,
                 };
 
@@ -1047,7 +1096,8 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             active_hook_deltas: None,
             round_touched_types: TypeMask::empty(),
             pending_deltas: DeltaBatch::new(),
-            saved_frames: Vec::new(),
+            saved_marks: Vec::new(),
+            delta_undo: Vec::new(),
             hooks_invoked: false,
         })
     }
@@ -1085,131 +1135,488 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             state.pool = pool;
         }
     }
+}
 
-    /// Restores retired `__archived_*` declared field definitions and their per-entity values
-    /// during lossless `dump::load` without exposing `__archived_*` names through public `set_schema`.
+/// Specification for one primary entity restored internally by `dump::load`.
+#[derive(Debug, Clone)]
+pub struct LoadedEntitySpec {
+    pub key: EntityKey,
+    pub id: String,
+    pub type_name: String,
+    pub trashed: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub trashed_at_ms: i64,
+    /// Declared field values (may include `String(ext_id)` for live `EntityRef`s or `DanglingRef(ext_id)`
+    /// for explicitly dangling refs; retired `__archived_*` fields are restored in `restore_loaded_retired_fields`).
+    pub fields: Vec<(String, CanonicalValue)>,
+    pub extra: BTreeMap<String, CanonicalValue>,
+}
+
+/// Specification for one primary relation restored internally by `dump::load`.
+#[derive(Debug, Clone)]
+pub struct LoadedRelationSpec {
+    pub key: RelKey,
+    pub rel_kind: String,
+    pub source_id: String,
+    pub target_id: String,
+    pub weight: f64,
+    pub created_at_ms: i64,
+    pub info: Option<CanonicalValue>,
+}
+
+fn validate_external_id(id: &str) -> Result<()> {
+    if id.is_empty() || id.len() > MAX_EXT_ID_BYTES {
+        return Err(ElmdbError::new(
+            ErrorCode::InvalidArgument,
+            format!("external ID length {} out of 1..={MAX_EXT_ID_BYTES}", id.len()),
+        ));
+    }
+    if id.contains('\0') {
+        return Err(ElmdbError::new(ErrorCode::InvalidArgument, "external ID cannot contain NUL byte"));
+    }
+    if id.starts_with("__deleted:") {
+        return Err(ElmdbError::new(
+            ErrorCode::InvalidArgument,
+            "external ID cannot start with reserved prefix '__deleted:'",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_field_kind_with_resolver<F>(
+    kind: &FieldKind,
+    val: &CanonicalValue,
+    path: &str,
+    allow_dangling: bool,
+    resolve_ref: &mut F,
+) -> Result<CanonicalValue>
+where
+    F: FnMut(&[TypeId], &str) -> Result<EntityKey>,
+{
+    match (kind, val) {
+        (FieldKind::String, CanonicalValue::String(_))
+        | (FieldKind::Boolean, CanonicalValue::Bool(_))
+        | (FieldKind::Bytes, CanonicalValue::Bytes(_))
+        | (FieldKind::Timestamp, CanonicalValue::Timestamp { .. }) => Ok(val.clone()),
+        (FieldKind::Object, CanonicalValue::Object(_)) | (FieldKind::Any, _) => {
+            if val.contains_internal_ref() {
+                return Err(ElmdbError::new(
+                    ErrorCode::ValidationFailed,
+                    format!("field '{path}' cannot contain internal EntityRef/DanglingRef"),
+                ));
+            }
+            Ok(val.clone())
+        }
+        (FieldKind::Timestamp, CanonicalValue::Int(ms)) => Ok(CanonicalValue::Timestamp { ms: *ms, ns: 0 }),
+        (FieldKind::Number, CanonicalValue::Int(i)) => Ok(CanonicalValue::Int(*i)),
+        (FieldKind::Number, CanonicalValue::Float(f)) => CanonicalValue::float(*f),
+        (FieldKind::Int64, CanonicalValue::Int(_)) => Ok(val.clone()),
+        (FieldKind::Integer, CanonicalValue::Int(i))
+            if (-9_007_199_254_740_991..=9_007_199_254_740_991).contains(i) =>
+        {
+            Ok(CanonicalValue::Int(*i))
+        }
+        (FieldKind::Integer, CanonicalValue::Float(f))
+            if f.fract() == 0.0 && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(f) =>
+        {
+            Ok(CanonicalValue::Int(*f as i64))
+        }
+        (FieldKind::Enum(allowed), CanonicalValue::String(s)) if allowed.iter().any(|a| a == s) => {
+            Ok(CanonicalValue::String(s.clone()))
+        }
+        (FieldKind::Ref { to, .. }, CanonicalValue::String(ext_id)) => {
+            let target_key = resolve_ref(to, ext_id)?;
+            Ok(CanonicalValue::EntityRef(target_key.0))
+        }
+        (FieldKind::Ref { .. }, CanonicalValue::DanglingRef(ext)) if allow_dangling => {
+            Ok(CanonicalValue::DanglingRef(ext.clone()))
+        }
+        (FieldKind::Ref { .. }, CanonicalValue::EntityRef(_) | CanonicalValue::DanglingRef(_)) => Err(ElmdbError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "field '{path}' does not accept raw internal EntityRef/DanglingRef in client writes; pass an external ID string"
+            ),
+        )),
+        (FieldKind::List(elem_kind), CanonicalValue::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(validate_field_kind_with_resolver(elem_kind, item, path, allow_dangling, resolve_ref)?);
+            }
+            Ok(CanonicalValue::Array(out))
+        }
+        _ => Err(ElmdbError::new(
+            ErrorCode::ValidationFailed,
+            format!("value does not match declared field type for '{path}'"),
+        )),
+    }
+}
+
+fn validate_and_resolve_loaded_field<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    kind: &FieldKind,
+    val: &CanonicalValue,
+    path: &str,
+) -> Result<CanonicalValue> {
+    validate_field_kind_with_resolver(kind, val, path, true, &mut |to, ext_id| {
+        let target_key = lookup_ext_id_in_txn(txn, dbs, ext_id)?.ok_or_else(|| {
+            ElmdbError::new(ErrorCode::EntityNotFound, format!("loaded ref target '{ext_id}' not found"))
+        })?;
+        let raw = txn
+            .get(dbs.entities, &target_key.to_ne_bytes())?
+            .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing entity row for ext_id"))?;
+        let (hdr, _) = decode_row_header(raw)?;
+        if !to.contains(&hdr.type_id) {
+            return Err(ElmdbError::new(
+                ErrorCode::ValidationFailed,
+                format!("loaded ref target '{ext_id}' has disallowed type"),
+            ));
+        }
+        Ok(target_key)
+    })
+}
+
+/// Reads the persisted `(next_entity_key, next_rel_key)` sequence high-water marks in `txn`.
+pub fn read_sequence_hwms_in_txn<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<(u64, u64)> {
+    let entity_hwm = match txn.get(dbs.sequences, SEQ_ENTITY_KEY)? {
+        Some(bytes) => decode_u64_le(bytes, "SEQ_ENTITY_KEY")?,
+        None => 0,
+    };
+    let rel_hwm = match txn.get(dbs.sequences, SEQ_REL_KEY)? {
+        Some(bytes) => decode_u64_le(bytes, "SEQ_REL_KEY")?,
+        None => 0,
+    };
+    Ok((entity_hwm, rel_hwm))
+}
+
+impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
+    /// Restores primary entities with their exact `EntityKey`s, `SEQ_ENTITY_KEY` high-water mark,
+    /// `ext_id`, `type_list`, live `EntityRef`s, preserved `DanglingRef`s (never re-bound to reused IDs),
+    /// `ref_in`, `extra`, trashed flags, and timestamps inside `retry_on_map_full`.
+    ///
+    /// Used exclusively by `dump::load` (which subsequently runs `db.rebuild(None)`).
+    pub fn restore_loaded_entities(&self, entities: &[LoadedEntitySpec], next_entity_key_hwm: u64) -> Result<()> {
+        for e in entities {
+            validate_external_id(&e.id)?;
+            if e.key.0 == 0 {
+                return Err(ElmdbError::new(ErrorCode::InvalidArgument, "loaded EntityKey must be >= 1"));
+            }
+            for (k, v) in &e.extra {
+                if k == "__proto__" || k.starts_with("__archived_") {
+                    return Err(ElmdbError::new(
+                        ErrorCode::ValidationFailed,
+                        format!("reserved field name '{k}' is not permitted"),
+                    ));
+                }
+                v.validate_canonical()?;
+                if v.contains_internal_ref() {
+                    return Err(ElmdbError::new(
+                        ErrorCode::ValidationFailed,
+                        format!("extra field '{k}' cannot contain internal EntityRef/DanglingRef"),
+                    ));
+                }
+            }
+        }
+        let (_, _) = self.run_maintenance_write(|txn, schema, dbs| {
+            let seq = read_commit_seq(txn, dbs)?;
+            let mut max_key = next_entity_key_hwm;
+            // Pass 1: register `ext_id`, `type_list`, and stub entity headers so forward/cyclic refs
+            // resolve cleanly in Pass 2.
+            for e in entities {
+                let tdef = schema.type_by_name_any(&e.type_name).ok_or_else(|| {
+                    ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{}' in dump", e.type_name))
+                })?;
+                max_key = max_key.max(e.key.0);
+                if !txn.put_no_overwrite(dbs.ext_id, e.id.as_bytes(), &e.key.0.to_le_bytes())? {
+                    return Err(ElmdbError::new(
+                        ErrorCode::EntityAlreadyExists,
+                        format!("duplicate external ID '{}' in dump", e.id),
+                    ));
+                }
+                let stub = PackedRow {
+                    header: RowHeader {
+                        type_id: tdef.id,
+                        flags: make_trashed_flags(e.trashed),
+                        field_count: 0,
+                        ext_id: e.id.clone(),
+                        updated_seq: seq,
+                        created_at_ms: e.created_at_ms,
+                        updated_at_ms: e.updated_at_ms,
+                        trashed_at_ms: e.trashed_at_ms,
+                    },
+                    fields: BTreeMap::new(),
+                    extra: BTreeMap::new(),
+                };
+                let enc_stub = encode_row(&stub)?;
+                if !txn.put_no_overwrite(dbs.entities, &e.key.to_ne_bytes(), &enc_stub.row_bytes)? {
+                    return Err(ElmdbError::new(
+                        ErrorCode::EntityAlreadyExists,
+                        format!("duplicate EntityKey {} in dump", e.key.0),
+                    ));
+                }
+                txn.put(dbs.adj, &type_list_key(tdef.id, e.key), &[])?;
+            }
+
+            // Pass 2: validate/resolve declared fields (including live EntityRef & preserved DanglingRef),
+            // write `ref_in`, blobs, and final packed rows.
+            for e in entities {
+                let tdef = schema.type_by_name_any(&e.type_name).expect("type validated in pass 1");
+                let mut declared = BTreeMap::new();
+                for (fname, raw_val) in &e.fields {
+                    raw_val.validate_canonical()?;
+                    let fdef = tdef.fields.iter().find(|f| f.name == *fname).ok_or_else(|| {
+                        ElmdbError::new(
+                            ErrorCode::UnknownField,
+                            format!("unknown field '{fname}' on type '{}'", e.type_name),
+                        )
+                    })?;
+                    let resolved = if matches!(raw_val, CanonicalValue::Null) {
+                        CanonicalValue::Null
+                    } else {
+                        validate_and_resolve_loaded_field(txn, dbs, &fdef.kind, raw_val, fname)?
+                    };
+                    let mut refs = FxHashSet::default();
+                    collect_entity_refs(&resolved, fdef.id, &mut refs);
+                    for (target_key, fid) in refs {
+                        txn.put(dbs.adj, &ref_in_key(target_key, e.key, fid), &[])?;
+                    }
+                    declared.insert(fdef.id, resolved);
+                }
+                let row = PackedRow {
+                    header: RowHeader {
+                        type_id: tdef.id,
+                        flags: make_trashed_flags(e.trashed),
+                        field_count: declared.len() as u16,
+                        ext_id: e.id.clone(),
+                        updated_seq: seq,
+                        created_at_ms: e.created_at_ms,
+                        updated_at_ms: e.updated_at_ms,
+                        trashed_at_ms: e.trashed_at_ms,
+                    },
+                    fields: declared,
+                    extra: e.extra.clone(),
+                };
+                let enc = encode_row(&row)?;
+                for (fid, blob_bytes) in enc.blobs {
+                    txn.put(dbs.blobs, &blob_key(e.key, fid), &blob_bytes)?;
+                }
+                txn.put(dbs.entities, &e.key.to_ne_bytes(), &enc.row_bytes)?;
+            }
+
+            let cur_hwm = match txn.get(dbs.sequences, SEQ_ENTITY_KEY)? {
+                Some(bytes) => decode_u64_le(bytes, "SEQ_ENTITY_KEY")?,
+                None => 0,
+            };
+            let final_hwm = cur_hwm.max(max_key);
+            txn.put(dbs.sequences, SEQ_ENTITY_KEY, &final_hwm.to_le_bytes())?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Restores primary relations with their exact `RelKey`s, `SEQ_REL_KEY` high-water mark,
+    /// `adj` out/in/by_kind entries, and timestamps inside `retry_on_map_full`.
+    pub fn restore_loaded_relations(&self, relations: &[LoadedRelationSpec], next_rel_key_hwm: u64) -> Result<()> {
+        for r in relations {
+            if r.key.0 == 0 {
+                return Err(ElmdbError::new(ErrorCode::InvalidArgument, "loaded RelKey must be >= 1"));
+            }
+            if !r.weight.is_finite() {
+                return Err(ElmdbError::new(ErrorCode::ValidationFailed, "relation weight must be finite"));
+            }
+            if let Some(ref info) = r.info {
+                info.validate_canonical()?;
+                if info.contains_internal_ref() {
+                    return Err(ElmdbError::new(
+                        ErrorCode::ValidationFailed,
+                        "relation info cannot contain internal EntityRef/DanglingRef",
+                    ));
+                }
+            }
+        }
+        let (_, _) = self.run_maintenance_write(|txn, schema, dbs| {
+            let mut max_rel_key = next_rel_key_hwm;
+            for r in relations {
+                let rdef = schema.relations.iter().find(|d| d.name == r.rel_kind).ok_or_else(|| {
+                    ElmdbError::new(ErrorCode::UnknownRelation, format!("unknown relation '{}' in dump", r.rel_kind))
+                })?;
+                let src = lookup_ext_id_in_txn(txn, dbs, &r.source_id)?.ok_or_else(|| {
+                    ElmdbError::new(
+                        ErrorCode::EntityNotFound,
+                        format!("loaded relation source '{}' not found", r.source_id),
+                    )
+                })?;
+                let dst = lookup_ext_id_in_txn(txn, dbs, &r.target_id)?.ok_or_else(|| {
+                    ElmdbError::new(
+                        ErrorCode::EntityNotFound,
+                        format!("loaded relation target '{}' not found", r.target_id),
+                    )
+                })?;
+                max_rel_key = max_rel_key.max(r.key.0);
+                let edge = PackedEdge {
+                    key: r.key,
+                    kind: rdef.id,
+                    src,
+                    dst,
+                    weight: if r.weight == 0.0 { 0.0 } else { r.weight },
+                    created_at_ms: r.created_at_ms,
+                    info: r.info.clone(),
+                };
+                if !txn.put_no_overwrite(dbs.relations, &r.key.to_ne_bytes(), &edge.encode())? {
+                    return Err(ElmdbError::new(
+                        ErrorCode::RelationAlreadyExists,
+                        format!("duplicate RelKey {} in dump", r.key.0),
+                    ));
+                }
+                let mut val = [0u8; 16];
+                val[0..8].copy_from_slice(&edge.dst.to_be_bytes());
+                val[8..16].copy_from_slice(&edge.weight.to_bits().to_le_bytes());
+                txn.put(dbs.adj, &adj_key(TAG_ADJ_OUT, edge.src, edge.kind, edge.key), &val)?;
+                val[0..8].copy_from_slice(&edge.src.to_be_bytes());
+                txn.put(dbs.adj, &adj_key(TAG_ADJ_IN, edge.dst, edge.kind, edge.key), &val)?;
+                txn.put(dbs.adj, &adj_by_kind_key(edge.kind, edge.key), &[])?;
+            }
+            let cur_hwm = match txn.get(dbs.sequences, SEQ_REL_KEY)? {
+                Some(bytes) => decode_u64_le(bytes, "SEQ_REL_KEY")?,
+                None => 0,
+            };
+            let final_hwm = cur_hwm.max(max_rel_key);
+            txn.put(dbs.sequences, SEQ_REL_KEY, &final_hwm.to_le_bytes())?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Restores retired `__archived_*` declared field definitions, their per-entity values, and
+    /// per-field `archived: true` flags on archived types during lossless `dump::load` inside
+    /// `retry_on_map_full` with fresh on-disk schema reads and monotonic schema publication.
     pub fn restore_loaded_retired_fields(
         &self,
         retired_defs: &[(String, String, crate::catalog::RawField)],
         retired_values: &[(String, Vec<(String, CanonicalValue)>)],
+        archived_type_fields: &[(String, String)],
     ) -> Result<()> {
-        if retired_defs.is_empty() && retired_values.is_empty() {
+        if retired_defs.is_empty() && retired_values.is_empty() && archived_type_fields.is_empty() {
             return Ok(());
         }
         for (tname, fname, _) in retired_defs {
-            if !fname.starts_with("__archived_") || fname.len() > 128 {
+            if !fname.starts_with("__archived_")
+                || fname.len() > crate::catalog::MAX_SYNTHETIC_ARCHIVED_NAME_LEN
+                || fname.contains('\0')
+            {
                 return Err(ElmdbError::new(
                     ErrorCode::InvalidSchema,
                     format!("invalid retired archived field name '{tname}.{fname}'"),
                 ));
             }
         }
-        fn resolve_loaded_refs<R: KvRead>(
-            txn: &R,
-            dbs: &SystemDbs,
-            kind: &FieldKind,
-            val: &CanonicalValue,
-        ) -> Result<CanonicalValue> {
-            match (kind, val) {
-                (FieldKind::Ref { .. }, CanonicalValue::String(ext_id)) => {
-                    match lookup_ext_id_in_txn(txn, dbs, ext_id)? {
-                        Some(k) => Ok(CanonicalValue::EntityRef(k.0)),
-                        None => Ok(CanonicalValue::DanglingRef(ext_id.clone())),
+        let (next_schema, pool) = self.retry_on_map_full(|| {
+            let (mut txn, _) = self.begin_write_with_fresh_schema()?;
+            let (mut next_schema, pool) = load_schema_and_pool(&txn, &self.dbs)?;
+            let type_name_to_id: BTreeMap<String, TypeId> =
+                next_schema.types.iter().map(|t| (t.name.clone(), t.id)).collect();
+            for (type_name, retired_name, rfield) in retired_defs {
+                let td = next_schema.types.iter_mut().find(|t| t.name == *type_name).ok_or_else(|| {
+                    ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}' for retired field"))
+                })?;
+                if td.fields.iter().any(|f| f.name == *retired_name) {
+                    continue;
+                }
+                let kind = crate::catalog::compile_detached_field_kind(
+                    &rfield.kind,
+                    &type_name_to_id,
+                    true,
+                    &format!("types.{type_name}.fields.{retired_name}"),
+                )?;
+                let fid = FieldId(td.next_field_id);
+                td.next_field_id = td
+                    .next_field_id
+                    .checked_add(1)
+                    .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidSchema, "FieldId u16 space exhausted"))?;
+                td.fields.push(FieldDef {
+                    id: fid,
+                    name: retired_name.clone(),
+                    kind,
+                    optional: rfield.optional,
+                    nullable: rfield.nullable,
+                    archived: true,
+                });
+            }
+            for (type_name, fname) in archived_type_fields {
+                if let Some(td) = next_schema.types.iter_mut().find(|t| t.archived && t.name == *type_name) {
+                    for f in &mut td.fields {
+                        if f.name == *fname {
+                            f.archived = true;
+                        }
                     }
                 }
-                (FieldKind::List(inner), CanonicalValue::Array(items)) => {
-                    let mut out = Vec::with_capacity(items.len());
-                    for item in items {
-                        out.push(resolve_loaded_refs(txn, dbs, inner, item)?);
-                    }
-                    Ok(CanonicalValue::Array(out))
-                }
-                _ => Ok(val.clone()),
             }
-        }
-
-        let mut schema_guard = self.schema_state.write();
-        let mut txn = self.gate.begin_write()?;
-        let mut next_schema = (*schema_guard.schema).clone();
-        let type_name_to_id: BTreeMap<String, TypeId> =
-            next_schema.types.iter().map(|t| (t.name.clone(), t.id)).collect();
-        for (type_name, retired_name, rfield) in retired_defs {
-            let td = next_schema.types.iter_mut().find(|t| t.name == *type_name).ok_or_else(|| {
-                ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}' for retired field"))
-            })?;
-            if td.fields.iter().any(|f| f.name == *retired_name) {
-                continue;
-            }
-            let kind = crate::catalog::compile_detached_field_kind(
-                &rfield.kind,
-                &type_name_to_id,
-                true,
-                &format!("types.{type_name}.fields.{retired_name}"),
+            next_schema.epoch = next_schema.epoch.saturating_add(1);
+            let seq = self.next_commit_seq(&txn)?;
+            persist_schema_and_pool(&mut txn, &self.dbs, &next_schema, &pool, seq)?;
+            let next_maint = read_maint_seq(&txn, &self.dbs)?.saturating_add(1);
+            txn.put(self.dbs.meta, META_MAINT_SEQ_KEY, &next_maint.to_le_bytes())?;
+            write_commit_summary(
+                &mut txn,
+                &self.dbs,
+                CrossProcCommitSummary {
+                    seq,
+                    schema_epoch: next_schema.epoch,
+                    touched_types: Vec::new(),
+                    touched_rel_kinds: Vec::new(),
+                    touched_entities: None,
+                },
             )?;
-            let fid = FieldId(td.next_field_id);
-            td.next_field_id = td
-                .next_field_id
-                .checked_add(1)
-                .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidSchema, "FieldId u16 space exhausted"))?;
-            td.fields.push(FieldDef {
-                id: fid,
-                name: retired_name.clone(),
-                kind,
-                optional: rfield.optional,
-                nullable: rfield.nullable,
-                archived: true,
-            });
-        }
-        next_schema.epoch = next_schema.epoch.saturating_add(1);
-        let schema_bytes = serde_json::to_vec(&next_schema)
-            .map_err(|e| ElmdbError::new(ErrorCode::Internal, format!("serialize schema: {e}")))?;
-        txn.put(self.dbs.meta, META_SCHEMA_KEY, &schema_bytes)?;
-        txn.put(self.dbs.meta, META_SCHEMA_EPOCH_KEY, &next_schema.epoch.to_le_bytes())?;
-        let next_maint = read_maint_seq(&txn, &self.dbs)?.saturating_add(1);
-        txn.put(self.dbs.meta, META_MAINT_SEQ_KEY, &next_maint.to_le_bytes())?;
 
-        for (ext_id, field_vals) in retired_values {
-            let Some(key) = lookup_ext_id_in_txn(&txn, &self.dbs, ext_id)? else {
-                continue;
-            };
-            let Some(raw) = txn.get(self.dbs.entities, &key.to_ne_bytes())? else {
-                continue;
-            };
-            let prev_blobs: FxHashSet<FieldId> = blob_field_ids_of(raw)?.into_iter().collect();
-            let mut packed =
-                decode_row(raw, |fid| Ok(txn.get(self.dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned)))?;
-            let Some(td) = next_schema.type_by_id(packed.header.type_id) else {
-                continue;
-            };
-            for (fname, raw_val) in field_vals {
-                raw_val.validate_canonical()?;
-                let Some(fdef) = td.fields.iter().find(|f| f.archived && f.name == *fname) else {
+            for (ext_id, field_vals) in retired_values {
+                let Some(key) = lookup_ext_id_in_txn(&txn, &self.dbs, ext_id)? else {
                     continue;
                 };
-                let resolved = resolve_loaded_refs(&txn, &self.dbs, &fdef.kind, raw_val)?;
-                let mut refs = FxHashSet::default();
-                collect_entity_refs(&resolved, fdef.id, &mut refs);
-                for (target_key, fid) in refs {
-                    txn.put(self.dbs.adj, &ref_in_key(target_key, key, fid), &[])?;
+                let Some(raw) = txn.get(self.dbs.entities, &key.to_ne_bytes())? else {
+                    continue;
+                };
+                let prev_blobs: FxHashSet<FieldId> = blob_field_ids_of(raw)?.into_iter().collect();
+                let mut packed =
+                    decode_row(raw, |fid| Ok(txn.get(self.dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned)))?;
+                let Some(td) = next_schema.type_by_id(packed.header.type_id) else {
+                    continue;
+                };
+                for (fname, raw_val) in field_vals {
+                    raw_val.validate_canonical()?;
+                    let Some(fdef) = td.fields.iter().find(|f| f.archived && f.name == *fname) else {
+                        continue;
+                    };
+                    let resolved = if matches!(raw_val, CanonicalValue::Null) {
+                        CanonicalValue::Null
+                    } else {
+                        validate_and_resolve_loaded_field(&txn, &self.dbs, &fdef.kind, raw_val, fname)?
+                    };
+                    let mut refs = FxHashSet::default();
+                    collect_entity_refs(&resolved, fdef.id, &mut refs);
+                    for (target_key, fid) in refs {
+                        txn.put(self.dbs.adj, &ref_in_key(target_key, key, fid), &[])?;
+                    }
+                    packed.fields.insert(fdef.id, resolved);
                 }
-                packed.fields.insert(fdef.id, resolved);
-            }
-            packed.header.field_count = packed.fields.len() as u16;
-            let enc = encode_row(&packed)?;
-            let new_blob_set: FxHashSet<FieldId> = enc.blob_field_ids.iter().copied().collect();
-            for (fid, blob_bytes) in enc.blobs {
-                txn.put(self.dbs.blobs, &blob_key(key, fid), &blob_bytes)?;
-            }
-            for old_fid in prev_blobs {
-                if !new_blob_set.contains(&old_fid) {
-                    txn.del(self.dbs.blobs, &blob_key(key, old_fid))?;
+                packed.header.field_count = packed.fields.len() as u16;
+                let enc = encode_row(&packed)?;
+                let new_blob_set: FxHashSet<FieldId> = enc.blob_field_ids.iter().copied().collect();
+                for (fid, blob_bytes) in enc.blobs {
+                    txn.put(self.dbs.blobs, &blob_key(key, fid), &blob_bytes)?;
                 }
+                for old_fid in prev_blobs {
+                    if !new_blob_set.contains(&old_fid) {
+                        txn.del(self.dbs.blobs, &blob_key(key, old_fid))?;
+                    }
+                }
+                txn.put(self.dbs.entities, &key.to_ne_bytes(), &enc.row_bytes)?;
             }
-            txn.put(self.dbs.entities, &key.to_ne_bytes(), &enc.row_bytes)?;
-        }
 
-        txn.commit()?;
-        schema_guard.schema = Arc::new(next_schema);
+            txn.commit()?;
+            Ok((next_schema, pool))
+        })?;
+        self.publish_schema_monotonic(Arc::new(next_schema), pool);
         Ok(())
     }
 
@@ -1361,7 +1768,8 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             active_hook_deltas: None,
             round_touched_types: TypeMask::empty(),
             pending_deltas: DeltaBatch::new(),
-            saved_frames: Vec::new(),
+            saved_marks: Vec::new(),
+            delta_undo: Vec::new(),
             hooks_invoked: false,
         };
 
@@ -1381,9 +1789,15 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
 
     /// Atomically increments named transactional counter `name` by 1 and returns the new value (`1, 2, ...`).
     pub fn next_counter(&self, name: &str) -> Result<u64> {
+        self.next_counter_bounded(name, u64::MAX)
+    }
+
+    /// Atomically increments named transactional counter `name` by 1 iff the resulting value is
+    /// `<= max_value` (never mutating or committing LMDB if the bound would be exceeded).
+    pub fn next_counter_bounded(&self, name: &str, max_value: u64) -> Result<u64> {
         self.retry_on_map_full(|| {
             let mut txn = self.gate.begin_write()?;
-            let next = next_counter_in_txn(&mut txn, &self.dbs, name)?;
+            let next = next_counter_bounded_in_txn(&mut txn, &self.dbs, name, max_value)?;
             txn.commit()?;
             Ok(next)
         })
@@ -1582,7 +1996,13 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
 
     /// Atomically increments named counter `name` inside this transaction (rolls back on savepoint/txn abort).
     pub fn next_counter(&mut self, name: &str) -> Result<u64> {
-        let next = next_counter_in_txn(&mut self.txn, &self.engine.dbs, name)?;
+        self.next_counter_bounded(name, u64::MAX)
+    }
+
+    /// Atomically increments named counter `name` inside this transaction iff the resulting value
+    /// is `<= max_value` (never mutating LMDB or marking dirty when the bound would be exceeded).
+    pub fn next_counter_bounded(&mut self, name: &str, max_value: u64) -> Result<u64> {
+        let next = next_counter_bounded_in_txn(&mut self.txn, &self.engine.dbs, name, max_value)?;
         self.dirty = true;
         Ok(next)
     }
@@ -1613,18 +2033,55 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
         })
     }
 
-    /// Opens an explicit native LMDB nested savepoint and snapshots in-memory delta state.
+    fn record_pending_entity(
+        &mut self,
+        key: EntityKey,
+        type_id: TypeId,
+        before: Option<PackedRow>,
+        after: Option<PackedRow>,
+        changed_fields: FieldMask,
+        liveness_changed: bool,
+    ) {
+        if !self.saved_marks.is_empty() {
+            self.delta_undo.push(DeltaUndo::PendingEntity(key, self.pending_deltas.entities.get(&key).cloned()));
+        }
+        let _ = self.pending_deltas.record_entity(key, type_id, before, after, changed_fields, liveness_changed);
+    }
+
+    fn record_pending_edge(
+        &mut self,
+        key: RelKey,
+        kind: RelKindId,
+        before: Option<PackedEdge>,
+        after: Option<PackedEdge>,
+        endpoint_types: (Option<TypeId>, Option<TypeId>),
+    ) {
+        if !self.saved_marks.is_empty() {
+            self.delta_undo.push(DeltaUndo::PendingEdge(
+                key,
+                self.pending_deltas.edges.get(&key).cloned(),
+                self.pending_deltas.edge_endpoint_types.get(&key).copied(),
+            ));
+        }
+        let _ = self.pending_deltas.record_edge(key, kind, before, after, endpoint_types);
+    }
+
+    /// Opens an explicit native LMDB nested savepoint and pushes an O(1) watermark onto the delta undo log.
     pub fn push_savepoint(&mut self) -> Result<u32> {
         let depth = self.txn.begin_savepoint()?;
-        self.saved_frames.push(SavedDeltaFrame {
+        self.saved_marks.push(SavepointMark {
             depth,
-            total_deltas: self.total_deltas.clone(),
-            round_deltas: self.round_deltas.clone(),
-            round_touched_types: self.round_touched_types.clone(),
-            pending_deltas: self.pending_deltas.clone(),
+            undo_len: self.delta_undo.len(),
             dirty: self.dirty,
+            round_touched_types: self.round_touched_types.clone(),
         });
         Ok(depth)
+    }
+
+    /// Opens a panic-safe RAII [`SavepointGuard`] that automatically rolls back LMDB and delta state on drop.
+    pub fn begin_savepoint_guard(&mut self) -> Result<SavepointGuard<'_, 'a, S, V, C>> {
+        let depth = self.push_savepoint()?;
+        Ok(SavepointGuard { ctx: self, depth, armed: true })
     }
 
     fn commit_savepoint_no_flush(&mut self, depth: u32) -> Result<()> {
@@ -1636,8 +2093,11 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
             self.abort_savepoint(depth);
             return Err(err.into());
         }
-        if let Some(pos) = self.saved_frames.iter().rposition(|f| f.depth == depth) {
-            self.saved_frames.truncate(pos);
+        if let Some(pos) = self.saved_marks.iter().rposition(|m| m.depth == depth) {
+            self.saved_marks.truncate(pos);
+            if self.saved_marks.is_empty() {
+                self.delta_undo.clear();
+            }
         }
         Ok(())
     }
@@ -1656,7 +2116,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
         self.commit_savepoint_no_flush(depth)
     }
 
-    /// Aborts (rolls back) the top-most explicit nested savepoint and restores delta/dirty state cleanly.
+    /// Aborts (rolls back) the top-most explicit nested savepoint and replays the delta undo log in O(ops).
     pub fn abort_savepoint(&mut self, depth: u32) {
         if depth == 0 {
             return;
@@ -1665,14 +2125,112 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
             let d = self.txn.savepoint_depth();
             let _ = self.txn.abort_savepoint(d);
         }
-        if let Some(pos) = self.saved_frames.iter().rposition(|f| f.depth == depth) {
-            let frame = self.saved_frames[pos].clone();
-            self.saved_frames.truncate(pos);
-            self.total_deltas = frame.total_deltas;
-            self.round_deltas = frame.round_deltas;
-            self.round_touched_types = frame.round_touched_types;
-            self.pending_deltas = frame.pending_deltas;
-            self.dirty = frame.dirty;
+        if let Some(pos) = self.saved_marks.iter().rposition(|m| m.depth == depth) {
+            let mark = self.saved_marks.swap_remove(pos);
+            self.saved_marks.truncate(pos);
+            let mut round_touched_dirty = false;
+            for entry in self.delta_undo.drain(mark.undo_len..).rev() {
+                match entry {
+                    DeltaUndo::PendingEntity(k, prev) => match prev {
+                        Some(d) => {
+                            self.pending_deltas.entities.insert(k, d);
+                        }
+                        None => {
+                            self.pending_deltas.entities.remove(&k);
+                        }
+                    },
+                    DeltaUndo::PendingEdge(k, prev, prev_ep) => {
+                        match prev {
+                            Some(e) => {
+                                self.pending_deltas.edges.insert(k, e);
+                            }
+                            None => {
+                                self.pending_deltas.edges.remove(&k);
+                            }
+                        }
+                        match prev_ep {
+                            Some(ep) => {
+                                self.pending_deltas.edge_endpoint_types.insert(k, ep);
+                            }
+                            None => {
+                                self.pending_deltas.edge_endpoint_types.remove(&k);
+                            }
+                        }
+                    }
+                    DeltaUndo::RoundEntity(k, prev) => {
+                        round_touched_dirty = true;
+                        match prev {
+                            Some(d) => {
+                                self.round_deltas.entities.insert(k, d);
+                            }
+                            None => {
+                                self.round_deltas.entities.remove(&k);
+                            }
+                        }
+                    }
+                    DeltaUndo::RoundEdge(k, prev, prev_ep) => {
+                        round_touched_dirty = true;
+                        match prev {
+                            Some(e) => {
+                                self.round_deltas.edges.insert(k, e);
+                            }
+                            None => {
+                                self.round_deltas.edges.remove(&k);
+                            }
+                        }
+                        match prev_ep {
+                            Some(ep) => {
+                                self.round_deltas.edge_endpoint_types.insert(k, ep);
+                            }
+                            None => {
+                                self.round_deltas.edge_endpoint_types.remove(&k);
+                            }
+                        }
+                    }
+                    DeltaUndo::TotalEntity(k, prev) => match prev {
+                        Some(d) => {
+                            self.total_deltas.entities.insert(k, d);
+                        }
+                        None => {
+                            self.total_deltas.entities.remove(&k);
+                        }
+                    },
+                    DeltaUndo::TotalEdge(k, prev, prev_ep) => {
+                        match prev {
+                            Some(e) => {
+                                self.total_deltas.edges.insert(k, e);
+                            }
+                            None => {
+                                self.total_deltas.edges.remove(&k);
+                            }
+                        }
+                        match prev_ep {
+                            Some(ep) => {
+                                self.total_deltas.edge_endpoint_types.insert(k, ep);
+                            }
+                            None => {
+                                self.total_deltas.edge_endpoint_types.remove(&k);
+                            }
+                        }
+                    }
+                    DeltaUndo::PendingReplaced(batch) => {
+                        self.pending_deltas = batch;
+                    }
+                    DeltaUndo::RoundReplaced(batch) => {
+                        round_touched_dirty = false;
+                        self.round_deltas = batch;
+                        self.active_hook_deltas = None;
+                    }
+                }
+            }
+            if round_touched_dirty {
+                self.round_deltas.touched_types = mark.round_touched_types.clone();
+            }
+            self.round_touched_types = mark.round_touched_types;
+            self.dirty = mark.dirty;
+            if self.saved_marks.is_empty() {
+                self.delta_undo.clear();
+            }
         }
     }
 
@@ -1685,6 +2243,9 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
         }
         let touched_types = std::mem::replace(&mut self.round_touched_types, TypeMask::empty());
         let deltas = std::mem::replace(&mut self.round_deltas, DeltaBatch::new());
+        if !self.saved_marks.is_empty() {
+            self.delta_undo.push(DeltaUndo::RoundReplaced(deltas.clone()));
+        }
         let entity_deltas: Vec<EntityDelta> = deltas.entities.values().cloned().collect();
         let edge_deltas: Vec<EdgeDelta> = deltas.edges.values().cloned().collect();
         self.active_hook_deltas = Some(deltas);
@@ -1738,17 +2299,14 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
 
     /// Executes a batch of wire ops inside an atomic nested savepoint (without eagerly flushing
     /// projections), supporting intra-batch `BatchSlot` refs. Any failing op rolls back the entire
-    /// batch (LMDB writes and delta accumulators) atomically.
+    /// batch (LMDB writes and delta accumulators) atomically, including on panic unwind.
     pub fn exec_batch(&mut self, ops: &[WireOp]) -> Result<Vec<String>> {
-        let depth = self.push_savepoint()?;
+        let mut guard = self.begin_savepoint_guard()?;
         let mut slots = Vec::new();
         for op in ops {
-            if let Err(err) = self.apply_op(op, &mut slots) {
-                self.abort_savepoint(depth);
-                return Err(err);
-            }
+            guard.apply_op(op, &mut slots)?;
         }
-        self.commit_savepoint_no_flush(depth)?;
+        guard.commit_no_flush()?;
         Ok(slots.into_iter().map(|(_, ext_id)| ext_id).collect())
     }
 
@@ -1806,64 +2364,45 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
     where
         F: FnOnce(&mut Self) -> Result<T>,
     {
-        let depth = self.push_savepoint()?;
-        struct SavepointGuard<'b, 'a, S: KvStore, V: Vfs, C: Clock> {
-            ctx: &'b mut TxnCtx<'a, S, V, C>,
-            depth: u32,
-            armed: bool,
-        }
-        impl<S: KvStore, V: Vfs, C: Clock> Drop for SavepointGuard<'_, '_, S, V, C> {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.ctx.abort_savepoint(self.depth);
-                }
-            }
-        }
-        let mut guard = SavepointGuard { ctx: self, depth, armed: true };
-        match f(guard.ctx) {
-            Ok(v) => {
-                guard.ctx.commit_savepoint(depth)?;
-                guard.armed = false;
-                Ok(v)
-            }
-            Err(err) => {
-                // `guard` drops with `armed == true` and aborts savepoint `depth`.
-                Err(err)
-            }
-        }
+        let mut guard = self.begin_savepoint_guard()?;
+        let value = f(&mut guard)?;
+        guard.commit()?;
+        Ok(value)
     }
 
     /// Flushes all pending entity and edge deltas into derived projections for RYOW visibility.
-    /// Runs `apply_deltas` inside a nested savepoint so any projection error (e.g. `UniqueViolation`)
-    /// rolls back partial index updates and preserves `self.pending_deltas` intact.
+    /// Runs `apply_deltas` inside a panic-safe nested savepoint so any projection error (e.g.
+    /// `UniqueViolation`) or unwind rolls back partial index updates and preserves `pending_deltas`.
     pub fn flush_projections(&mut self) -> Result<()> {
         if self.pending_deltas.is_empty() {
-            self.pending_deltas = DeltaBatch::new();
             return Ok(());
         }
         let entity_vec: Vec<EntityDelta> = self.pending_deltas.entities.values().cloned().collect();
         let edge_vec: Vec<EdgeDelta> = self.pending_deltas.edges.values().cloned().collect();
 
-        let sp = self.txn.begin_savepoint()?;
-        let apply_res =
-            self.engine.projections.apply_deltas(&mut self.txn, &self.schema, &self.engine.dbs, &entity_vec, &edge_vec);
-        match apply_res {
-            Ok(()) => {
-                if let Err(err) = self.txn.commit_savepoint(sp) {
-                    let _ = self.txn.abort_savepoint(sp);
-                    return Err(err.into());
-                }
-            }
-            Err(err) => {
-                let _ = self.txn.abort_savepoint(sp);
-                return Err(err);
-            }
-        }
+        let projections = &self.engine.projections;
+        let schema = &self.schema;
+        let dbs = &self.engine.dbs;
+        self.txn.with_savepoint(|txn| projections.apply_deltas(txn, schema, dbs, &entity_vec, &edge_vec))?;
 
         self.dirty = true;
+        let track_undo = !self.saved_marks.is_empty();
         let batch = std::mem::replace(&mut self.pending_deltas, DeltaBatch::new());
+        let ep_map = if track_undo {
+            let map = batch.edge_endpoint_types.clone();
+            self.delta_undo.push(DeltaUndo::PendingReplaced(batch));
+            map
+        } else {
+            batch.edge_endpoint_types
+        };
+
+        let mut round_removed = false;
         for d in entity_vec {
-            self.round_deltas.record_entity(
+            if track_undo {
+                self.delta_undo.push(DeltaUndo::RoundEntity(d.key, self.round_deltas.entities.get(&d.key).cloned()));
+                self.delta_undo.push(DeltaUndo::TotalEntity(d.key, self.total_deltas.entities.get(&d.key).cloned()));
+            }
+            round_removed |= self.round_deltas.record_entity(
                 d.key,
                 d.type_id,
                 d.before.clone(),
@@ -1871,16 +2410,35 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                 d.changed_fields.clone(),
                 d.liveness_changed,
             );
-            self.total_deltas.record_entity(d.key, d.type_id, d.before, d.after, d.changed_fields, d.liveness_changed);
+            let _ = self.total_deltas.record_entity(
+                d.key,
+                d.type_id,
+                d.before,
+                d.after,
+                d.changed_fields,
+                d.liveness_changed,
+            );
         }
         for e in edge_vec {
-            let ep = batch.edge_endpoint_types.get(&e.key).copied().unwrap_or((None, None));
-            self.round_deltas.record_edge(e.key, e.kind, e.before.clone(), e.after.clone(), ep);
-            self.total_deltas.record_edge(e.key, e.kind, e.before, e.after, ep);
+            let ep = ep_map.get(&e.key).copied().unwrap_or((None, None));
+            if track_undo {
+                self.delta_undo.push(DeltaUndo::RoundEdge(
+                    e.key,
+                    self.round_deltas.edges.get(&e.key).cloned(),
+                    self.round_deltas.edge_endpoint_types.get(&e.key).copied(),
+                ));
+                self.delta_undo.push(DeltaUndo::TotalEdge(
+                    e.key,
+                    self.total_deltas.edges.get(&e.key).cloned(),
+                    self.total_deltas.edge_endpoint_types.get(&e.key).copied(),
+                ));
+            }
+            round_removed |= self.round_deltas.record_edge(e.key, e.kind, e.before.clone(), e.after.clone(), ep);
+            let _ = self.total_deltas.record_edge(e.key, e.kind, e.before, e.after, ep);
         }
-        self.total_deltas.tombstones.extend(batch.tombstones);
-        self.round_deltas.recompute_touched();
-        self.total_deltas.recompute_touched();
+        if round_removed {
+            self.round_deltas.recompute_touched();
+        }
         self.round_touched_types = self.round_deltas.touched_types.clone();
         Ok(())
     }
@@ -1910,28 +2468,26 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                     format!("beforeCommit hook cascade exceeded {MAX_HOOK_ROUNDS} rounds"),
                 ));
             }
-            self.round_touched_types = TypeMask::empty();
-            self.active_hook_deltas = Some(std::mem::replace(&mut self.round_deltas, DeltaBatch::new()));
-            let depth = self.txn.begin_savepoint()?;
+            let mut guard = self.begin_savepoint_guard()?;
+            guard.round_touched_types = TypeMask::empty();
+            let deltas = std::mem::replace(&mut guard.round_deltas, DeltaBatch::new());
+            guard.delta_undo.push(DeltaUndo::RoundReplaced(deltas.clone()));
+            guard.active_hook_deltas = Some(deltas);
             for cb in matching {
-                self.hooks_invoked = true;
-                if let Err(err) = cb(self) {
-                    self.active_hook_deltas = None;
-                    while self.txn.savepoint_depth() >= depth {
-                        let d = self.txn.savepoint_depth();
-                        let _ = self.txn.abort_savepoint(d);
-                    }
+                guard.hooks_invoked = true;
+                if let Err(err) = cb(&mut guard) {
+                    guard.active_hook_deltas = None;
                     return Err(err);
                 }
             }
-            self.active_hook_deltas = None;
-            self.flush_projections()?;
-            self.txn.commit_savepoint(depth)?;
+            guard.active_hook_deltas = None;
+            guard.commit()?;
         }
         Ok(())
     }
 
     fn finalize_commit_log(&mut self) -> Result<CrossProcCommitSummary> {
+        self.total_deltas.recompute_touched();
         self.txn.put(self.engine.dbs.meta, META_COMMIT_SEQ_KEY, &self.commit_seq.to_le_bytes())?;
         let touched_entities = if self.total_deltas.entities.len() <= CROSS_PROC_ENTITY_CAP {
             Some(self.total_deltas.entities.keys().copied().collect())
@@ -1945,7 +2501,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
             touched_rel_kinds: self.total_deltas.touched_rel_kinds.iter().copied().collect(),
             touched_entities,
         };
-        write_commit_summary(&mut self.txn, &self.engine.dbs, summary.clone(), &self.total_deltas.tombstones)?;
+        write_commit_summary(&mut self.txn, &self.engine.dbs, summary.clone())?;
         Ok(summary)
     }
 
@@ -1979,6 +2535,31 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                     bytes.try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt ext_id entry"))?,
                 )))
             }
+        }
+    }
+
+    fn alloc_auto_ext_id(&mut self, tdef: &crate::catalog::TypeDef, key: EntityKey) -> Result<String> {
+        let mut seq_key = [0u8; 3];
+        seq_key[0] = SEQ_AUTO_ID_PREFIX;
+        seq_key[1..3].copy_from_slice(&tdef.id.0.to_be_bytes());
+        let prev_auto = match self.txn.get(self.engine.dbs.sequences, &seq_key)? {
+            Some(bytes) => decode_u64_le(bytes, "SEQ_AUTO_ID")?,
+            None => 0,
+        };
+        let mut cand = prev_auto
+            .checked_add(1)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::ResourceLimit, "auto external ID u64 space exhausted"))?
+            .max(key.0);
+        loop {
+            let candidate = format!("{}-{cand}", tdef.name);
+            validate_external_id(&candidate)?;
+            if self.txn.get(self.engine.dbs.ext_id, candidate.as_bytes())?.is_none() {
+                self.txn.put(self.engine.dbs.sequences, &seq_key, &cand.to_le_bytes())?;
+                return Ok(candidate);
+            }
+            cand = cand
+                .checked_add(1)
+                .ok_or_else(|| ElmdbError::new(ErrorCode::ResourceLimit, "auto external ID u64 space exhausted"))?;
         }
     }
 
@@ -2021,12 +2602,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                 };
 
                 if let Some(id) = external_id {
-                    if id.is_empty() || id.len() > MAX_EXT_ID_BYTES {
-                        return Err(ElmdbError::new(
-                            ErrorCode::InvalidArgument,
-                            format!("external ID length {} out of 1..={MAX_EXT_ID_BYTES}", id.len()),
-                        ));
-                    }
+                    validate_external_id(id)?;
                     if self.txn.get(self.engine.dbs.ext_id, id.as_bytes())?.is_some() {
                         return Err(ElmdbError::new(
                             ErrorCode::EntityAlreadyExists,
@@ -2080,7 +2656,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                 let key = self.alloc_entity_key()?;
                 let ext_id = match external_id {
                     Some(id) => id.clone(),
-                    None => format!("{}-{}", tdef.name, key.0),
+                    None => self.alloc_auto_ext_id(&tdef, key)?,
                 };
 
                 if !self.txn.put_no_overwrite(self.engine.dbs.ext_id, ext_id.as_bytes(), &key.0.to_le_bytes())? {
@@ -2109,7 +2685,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                 self.txn.put(self.engine.dbs.adj, &type_list_key(tdef.id, key), &[])?;
                 self.update_ref_in_for_row(key, None, Some(&row))?;
 
-                self.pending_deltas.record_entity(key, tdef.id, None, Some(row), changed_fields, true);
+                self.record_pending_entity(key, tdef.id, None, Some(row), changed_fields, true);
                 slots.push((key, ext_id));
                 Ok(())
             }
@@ -2138,7 +2714,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                         let resolved = self.validate_and_resolve_field(fdef, raw_val, slots)?;
                         // Scrub any stale extra entry shadowed by a schema-evolved/renamed declared field.
                         next.extra.remove(fname);
-                        if next.fields.get(&fdef.id) != Some(&resolved) {
+                        if !next.fields.get(&fdef.id).is_some_and(|cur| cur.identical_repr(&resolved)) {
                             changed_fields.insert(fdef.id);
                             next.fields.insert(fdef.id, resolved);
                         }
@@ -2155,7 +2731,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                                 changed_fields.insert(f.id);
                             }
                         }
-                        if next.extra.get(fname) != Some(raw_val) {
+                        if !next.extra.get(fname).is_some_and(|cur| cur.identical_repr(raw_val)) {
                             changed_fields.insert(crate::row::EXTRA_BLOB_FIELD_ID);
                             next.extra.insert(fname.clone(), raw_val.clone());
                         }
@@ -2172,7 +2748,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
 
                 self.write_row_and_blobs(key, Some(&old_row), &next)?;
                 self.update_ref_in_for_row(key, Some(&old_row), Some(&next))?;
-                self.pending_deltas.record_entity(key, tdef.id, Some(old_row), Some(next), changed_fields, false);
+                self.record_pending_entity(key, tdef.id, Some(old_row), Some(next), changed_fields, false);
                 Ok(())
             }
             WireOp::Unset { target, fields } => {
@@ -2229,7 +2805,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
 
                 self.write_row_and_blobs(key, Some(&old_row), &next)?;
                 self.update_ref_in_for_row(key, Some(&old_row), Some(&next))?;
-                self.pending_deltas.record_entity(key, tdef.id, Some(old_row), Some(next), changed_fields, false);
+                self.record_pending_entity(key, tdef.id, Some(old_row), Some(next), changed_fields, false);
                 Ok(())
             }
             WireOp::Trash { target } => {
@@ -2249,7 +2825,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                 next.header.updated_at_ms = self.now_ms;
 
                 self.write_row_and_blobs(key, Some(&old_row), &next)?;
-                self.pending_deltas.record_entity(key, tdef.id, Some(old_row), Some(next), FieldMask::empty(), true);
+                self.record_pending_entity(key, tdef.id, Some(old_row), Some(next), FieldMask::empty(), true);
                 Ok(())
             }
             WireOp::Restore { target } => {
@@ -2269,7 +2845,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                 next.header.updated_at_ms = self.now_ms;
 
                 self.write_row_and_blobs(key, Some(&old_row), &next)?;
-                self.pending_deltas.record_entity(key, tdef.id, Some(old_row), Some(next), FieldMask::empty(), true);
+                self.record_pending_entity(key, tdef.id, Some(old_row), Some(next), FieldMask::empty(), true);
                 Ok(())
             }
             WireOp::Destroy { target } => {
@@ -2299,12 +2875,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                 self.txn.del(self.engine.dbs.adj, &type_list_key(type_id, key))?;
                 self.txn.del(self.engine.dbs.entities, &key.to_ne_bytes())?;
 
-                let created_in_txn = self.pending_deltas.entities.get(&key).is_some_and(|e| e.before.is_none())
-                    || self.total_deltas.entities.get(&key).is_some_and(|e| e.before.is_none());
-                if !created_in_txn {
-                    self.pending_deltas.tombstones.push((key, type_id, old_row.header.ext_id.clone()));
-                }
-                self.pending_deltas.record_entity(key, type_id, Some(old_row), None, FieldMask::empty(), true);
+                self.record_pending_entity(key, type_id, Some(old_row), None, FieldMask::empty(), true);
                 Ok(())
             }
             WireOp::Link { source, rel_kind, target, weight, info } => {
@@ -2382,7 +2953,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                 };
                 self.txn.put(self.engine.dbs.relations, &rel_key.to_ne_bytes(), &edge.encode())?;
                 self.write_adj_entries(&edge)?;
-                self.pending_deltas.record_edge(
+                self.record_pending_edge(
                     rel_key,
                     rdef.id,
                     None,
@@ -2467,16 +3038,9 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
         let enc = encode_row(next)?;
         let new_blob_set: FxHashSet<FieldId> = enc.blob_field_ids.iter().copied().collect();
 
-        // Only rewrite blobs whose value actually changed or newly spilled!
+        // Only rewrite blobs whose value actually changed (exact representation, not unified numeric ==) or newly spilled!
         for (fid, blob_bytes) in enc.blobs {
-            let unchanged = old.is_some_and(|o| {
-                prev_blobs.contains(&fid)
-                    && if fid == crate::row::EXTRA_BLOB_FIELD_ID {
-                        o.extra == next.extra
-                    } else {
-                        o.fields.get(&fid) == next.fields.get(&fid)
-                    }
-            });
+            let unchanged = old.is_some_and(|o| prev_blobs.contains(&fid) && blob_unchanged(o, next, fid));
             if !unchanged {
                 self.txn.put(self.engine.dbs.blobs, &blob_key(key, fid), &blob_bytes)?;
             }
@@ -2513,73 +3077,17 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
         path: &str,
         slots: &[(EntityKey, String)],
     ) -> Result<CanonicalValue> {
-        match (kind, val) {
-            (FieldKind::String, CanonicalValue::String(_))
-            | (FieldKind::Boolean, CanonicalValue::Bool(_))
-            | (FieldKind::Bytes, CanonicalValue::Bytes(_))
-            | (FieldKind::Timestamp, CanonicalValue::Timestamp { .. }) => Ok(val.clone()),
-            (FieldKind::Object, CanonicalValue::Object(_)) | (FieldKind::Any, _) => {
-                if val.contains_internal_ref() {
-                    return Err(ElmdbError::new(
-                        ErrorCode::ValidationFailed,
-                        format!("field '{path}' cannot contain internal EntityRef/DanglingRef"),
-                    ));
-                }
-                Ok(val.clone())
+        validate_field_kind_with_resolver(kind, val, path, false, &mut |to, ext_id| {
+            let target_key = self.resolve_target(&EntityTarget::ExternalId(ext_id.to_owned()), slots)?;
+            let hdr = self.load_row_header(target_key)?;
+            if !to.contains(&hdr.type_id) {
+                return Err(ElmdbError::new(
+                    ErrorCode::ValidationFailed,
+                    format!("field '{path}' cannot reference entity '{ext_id}' of disallowed type"),
+                ));
             }
-            (FieldKind::Timestamp, CanonicalValue::Int(ms)) => Ok(CanonicalValue::Timestamp { ms: *ms, ns: 0 }),
-            (FieldKind::Number, CanonicalValue::Int(i)) => Ok(CanonicalValue::Int(*i)),
-            (FieldKind::Number, CanonicalValue::Float(f)) => CanonicalValue::float(*f),
-            (FieldKind::Int64, CanonicalValue::Int(_)) => Ok(val.clone()),
-            (FieldKind::Integer, CanonicalValue::Int(i))
-                if (-9_007_199_254_740_991..=9_007_199_254_740_991).contains(i) =>
-            {
-                Ok(CanonicalValue::Int(*i))
-            }
-            (FieldKind::Integer, CanonicalValue::Float(f))
-                if f.fract() == 0.0 && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(f) =>
-            {
-                Ok(CanonicalValue::Int(*f as i64))
-            }
-            (FieldKind::Enum(allowed), CanonicalValue::String(s)) if allowed.iter().any(|a| a == s) => {
-                Ok(CanonicalValue::String(s.clone()))
-            }
-            (FieldKind::Ref { to, .. }, CanonicalValue::String(ext_id)) => {
-                let target_key = self.resolve_target(&EntityTarget::ExternalId(ext_id.clone()), slots)?;
-                let hdr = self.load_row_header(target_key)?;
-                if !to.contains(&hdr.type_id) {
-                    return Err(ElmdbError::new(
-                        ErrorCode::ValidationFailed,
-                        format!("field '{path}' cannot reference entity '{ext_id}' of disallowed type"),
-                    ));
-                }
-                Ok(CanonicalValue::EntityRef(target_key.0))
-            }
-            (FieldKind::Ref { to, .. }, CanonicalValue::EntityRef(raw_key)) => {
-                let hdr = self.load_row_header(EntityKey(*raw_key))?;
-                if !to.contains(&hdr.type_id) {
-                    return Err(ElmdbError::new(
-                        ErrorCode::ValidationFailed,
-                        format!("field '{path}' cannot reference entity key {raw_key} of disallowed type"),
-                    ));
-                }
-                Ok(CanonicalValue::EntityRef(*raw_key))
-            }
-            (FieldKind::Ref { on_delete: OnDeletePolicy::AllowDangling, .. }, CanonicalValue::DanglingRef(ext)) => {
-                Ok(CanonicalValue::DanglingRef(ext.clone()))
-            }
-            (FieldKind::List(elem_kind), CanonicalValue::Array(items)) => {
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    out.push(self.validate_kind(elem_kind, item, path, slots)?);
-                }
-                Ok(CanonicalValue::Array(out))
-            }
-            _ => Err(ElmdbError::new(
-                ErrorCode::ValidationFailed,
-                format!("value does not match declared field type for '{path}'"),
-            )),
-        }
+            Ok(target_key)
+        })
     }
 
     fn update_ref_in_for_row(
@@ -2724,14 +3232,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                 next.header.field_count = next.fields.len() as u16;
                 self.write_row_and_blobs(referrer_key, Some(&old_row), &next)?;
                 self.update_ref_in_for_row(referrer_key, Some(&old_row), Some(&next))?;
-                self.pending_deltas.record_entity(
-                    referrer_key,
-                    tdef.id,
-                    Some(old_row),
-                    Some(next),
-                    changed_fields,
-                    false,
-                );
+                self.record_pending_entity(referrer_key, tdef.id, Some(old_row), Some(next), changed_fields, false);
             }
         }
         Ok(())
@@ -2763,7 +3264,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
         // Track endpoint types so `beforeCommit` hooks watching those types see the unlink!
         let src_ty = self.load_row_header(edge.src).ok().map(|h| h.type_id);
         let dst_ty = self.load_row_header(edge.dst).ok().map(|h| h.type_id);
-        self.pending_deltas.record_edge(rel_key, edge.kind, Some(edge), None, (src_ty, dst_ty));
+        self.record_pending_edge(rel_key, edge.kind, Some(edge), None, (src_ty, dst_ty));
         Ok(())
     }
 
@@ -2951,6 +3452,17 @@ pub fn next_counter_in_txn<S: KvStore, V: Vfs>(
     dbs: &SystemDbs,
     name: &str,
 ) -> Result<u64> {
+    next_counter_bounded_in_txn(txn, dbs, name, u64::MAX)
+}
+
+/// Atomically increments named transactional counter `name` inside `txn` iff the resulting value
+/// is `<= max_value` (returning `ErrorCode::ResourceLimit` without mutating `sequences` otherwise).
+pub fn next_counter_bounded_in_txn<S: KvStore, V: Vfs>(
+    txn: &mut GatedWriteTxn<'_, S, V>,
+    dbs: &SystemDbs,
+    name: &str,
+    max_value: u64,
+) -> Result<u64> {
     validate_counter_name(name)?;
     let key = counter_key(name);
     let next = match txn.get(dbs.sequences, &key)? {
@@ -2959,6 +3471,12 @@ pub fn next_counter_in_txn<S: KvStore, V: Vfs>(
             .ok_or_else(|| ElmdbError::new(ErrorCode::ResourceLimit, format!("counter '{name}' u64 exhausted")))?,
         None => 1,
     };
+    if next > max_value {
+        return Err(ElmdbError::new(
+            ErrorCode::ResourceLimit,
+            format!("counter '{name}' would exceed maximum safe value {max_value}"),
+        ));
+    }
     txn.put(dbs.sequences, &key, &next.to_le_bytes())?;
     Ok(next)
 }
@@ -3097,6 +3615,148 @@ fn decode_u64_be(bytes: &[u8], label: &str) -> Result<u64> {
     Ok(u64::from_be_bytes(arr))
 }
 
+fn validate_meta_format<R: KvRead>(txn: &R, meta_db: SubDbHandle) -> Result<()> {
+    let magic = txn
+        .get(meta_db, META_FORMAT_MAGIC_KEY)?
+        .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "database meta is missing elmdb format_magic"))?;
+    if magic != DB_FORMAT_MAGIC {
+        return Err(ElmdbError::new(
+            ErrorCode::Corrupted,
+            format!("unrecognized elmdb format_magic ({} bytes)", magic.len()),
+        ));
+    }
+    let ver_bytes = txn
+        .get(meta_db, META_FORMAT_VERSION_KEY)?
+        .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "database meta is missing elmdb format_version"))?;
+    let ver_arr: [u8; 4] = ver_bytes
+        .try_into()
+        .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt elmdb format_version length"))?;
+    let ver = u32::from_le_bytes(ver_arr);
+    if ver != DB_FORMAT_VERSION {
+        return Err(ElmdbError::new(
+            ErrorCode::Corrupted,
+            format!("unsupported elmdb database format_version {ver} (expected {DB_FORMAT_VERSION})"),
+        ));
+    }
+    Ok(())
+}
+
+const SYSTEM_SUBDB_SPECS: &[(&str, DbFlags)] = &[
+    ("meta", DbFlags::DEFAULT),
+    ("ext_id", DbFlags::DEFAULT),
+    ("entities", DbFlags::INTEGER_KEY),
+    ("blobs", DbFlags::DEFAULT),
+    ("relations", DbFlags::INTEGER_KEY),
+    ("rel_blobs", DbFlags::DEFAULT),
+    ("embeddings", DbFlags::DEFAULT),
+    ("sequences", DbFlags::DEFAULT),
+    ("commit_log", DbFlags::DEFAULT),
+    ("adj", DbFlags::DEFAULT),
+];
+
+fn open_subdb_ro_or_corrupt<S: KvStore, V: Vfs>(
+    gate: &DurabilityGate<S, V>,
+    ro: &S::RoTxn<'_>,
+    name: &str,
+    flags: DbFlags,
+) -> Result<Option<SubDbHandle>> {
+    match gate.open_subdb_ro(ro, name, flags) {
+        Ok(handle) => Ok(handle),
+        Err(StorageError::InvalidState(msg)) => Err(ElmdbError::new(
+            ErrorCode::Corrupted,
+            format!("incompatible or non-elmdb system sub-DB '{name}': {msg}"),
+        )),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn blob_unchanged(old: &PackedRow, next: &PackedRow, fid: FieldId) -> bool {
+    if fid == crate::row::EXTRA_BLOB_FIELD_ID {
+        old.extra.len() == next.extra.len()
+            && old.extra.iter().zip(next.extra.iter()).all(|((k1, v1), (k2, v2))| k1 == k2 && v1.identical_repr(v2))
+    } else {
+        old.fields.get(&fid).zip(next.fields.get(&fid)).is_some_and(|(a, b)| a.identical_repr(b))
+    }
+}
+
+fn ensure_system_subdbs_open_or_corrupt<S: KvStore, V: Vfs>(gate: &DurabilityGate<S, V>) -> Result<()> {
+    match gate.ensure_subdbs_open(SYSTEM_SUBDB_SPECS) {
+        Ok(()) => Ok(()),
+        Err(StorageError::InvalidState(msg)) => Err(ElmdbError::new(
+            ErrorCode::Corrupted,
+            format!("incompatible or non-elmdb system sub-DB on open: {msg}"),
+        )),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn finish_open_under_write_lock<S: KvStore, V: Vfs>(
+    gate: &DurabilityGate<S, V>,
+) -> Result<(SystemDbs, CompiledSchema, SubDbPool)> {
+    let mut txn = gate.begin_write()?;
+    if txn.txnid() > 1 {
+        // Another opener (or a foreign LMDB app) committed between our RO check and `begin_write()`.
+        // Drop the write txn untouched so we neither stamp elmdb metadata into a foreign environment
+        // nor perform a redundant write commit, then refresh DBI handles and validate read-only.
+        drop(txn);
+        ensure_system_subdbs_open_or_corrupt(gate)?;
+        return open_existing_db_ro(gate)?.ok_or_else(|| {
+            ElmdbError::new(ErrorCode::Corrupted, "concurrently initialized LMDB environment is missing elmdb metadata")
+        });
+    }
+    let dbs = SystemDbs::open_or_create(&mut txn)?;
+    txn.put(dbs.meta, META_FORMAT_MAGIC_KEY, DB_FORMAT_MAGIC)?;
+    txn.put(dbs.meta, META_FORMAT_VERSION_KEY, &DB_FORMAT_VERSION.to_le_bytes())?;
+    let empty = CompiledSchema::empty();
+    let encoded = serde_json::to_vec(&empty).map_err(|e| ElmdbError::new(ErrorCode::Internal, e.to_string()))?;
+    txn.put(dbs.meta, META_SCHEMA_KEY, &encoded)?;
+    txn.put(dbs.meta, META_SCHEMA_EPOCH_KEY, &empty.epoch.to_le_bytes())?;
+    let fresh = SubDbPool::default();
+    txn.put(dbs.meta, META_POOL_KEY, &fresh.encode())?;
+    txn.put(dbs.meta, META_COMMIT_SEQ_KEY, &0u64.to_le_bytes())?;
+    txn.put(dbs.meta, META_MAINT_SEQ_KEY, &0u64.to_le_bytes())?;
+    txn.commit()?;
+    if gate.mode() != elmdb_storage::DurabilityMode::Unsafe && !gate.has_durable_seal() {
+        // Seal the initial bootstrap commit in both Grouped and Strict modes so a
+        // fresh DB always has a verified `synced.v2` seal on disk immediately after open.
+        gate.sync()?;
+    }
+    Ok((dbs, empty, fresh))
+}
+
+fn open_existing_db_ro<S: KvStore, V: Vfs>(
+    gate: &DurabilityGate<S, V>,
+) -> Result<Option<(SystemDbs, CompiledSchema, SubDbPool)>> {
+    let mut ro = gate.begin_read()?;
+    let meta_db_opt = match gate.open_subdb_ro(&ro, "meta", DbFlags::DEFAULT) {
+        Ok(handle) => handle,
+        Err(StorageError::InvalidState(_)) => {
+            // A peer may have initialized system sub-DBs concurrently after our store's
+            // initial pre-open saw `txnid == 0`. Refresh system DBIs once and re-check so
+            // racing initial RW/RO opens succeed while genuine flag mismatches still fail closed.
+            drop(ro);
+            ensure_system_subdbs_open_or_corrupt(gate)?;
+            ro = gate.begin_read()?;
+            open_subdb_ro_or_corrupt(gate, &ro, "meta", DbFlags::DEFAULT)?
+        }
+        Err(err) => return Err(err.into()),
+    };
+    if let Some(meta_db) = meta_db_opt {
+        validate_meta_format(&ro, meta_db)?;
+        let dbs = try_open_system_dbs_ro(gate, &ro)?
+            .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "database is missing required elmdb system tables"))?;
+        let (schema, pool) = load_schema_and_pool(&ro, &dbs)?;
+        Ok(Some((dbs, schema, pool)))
+    } else if ro.txnid() > 0 {
+        Err(ElmdbError::new(
+            ErrorCode::Corrupted,
+            "directory contains a non-empty foreign LMDB environment, not an elmdb database",
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
 fn try_open_system_dbs_ro<S: KvStore, V: Vfs>(
     gate: &DurabilityGate<S, V>,
     ro: &S::RoTxn<'_>,
@@ -3113,16 +3773,16 @@ fn try_open_system_dbs_ro<S: KvStore, V: Vfs>(
         Some(commit_log),
         Some(adj),
     ) = (
-        gate.open_subdb_ro(ro, "meta", DbFlags::DEFAULT)?,
-        gate.open_subdb_ro(ro, "ext_id", DbFlags::DEFAULT)?,
-        gate.open_subdb_ro(ro, "entities", DbFlags::INTEGER_KEY)?,
-        gate.open_subdb_ro(ro, "blobs", DbFlags::DEFAULT)?,
-        gate.open_subdb_ro(ro, "relations", DbFlags::INTEGER_KEY)?,
-        gate.open_subdb_ro(ro, "rel_blobs", DbFlags::DEFAULT)?,
-        gate.open_subdb_ro(ro, "embeddings", DbFlags::DEFAULT)?,
-        gate.open_subdb_ro(ro, "sequences", DbFlags::DEFAULT)?,
-        gate.open_subdb_ro(ro, "commit_log", DbFlags::DEFAULT)?,
-        gate.open_subdb_ro(ro, "adj", DbFlags::DEFAULT)?,
+        open_subdb_ro_or_corrupt(gate, ro, "meta", DbFlags::DEFAULT)?,
+        open_subdb_ro_or_corrupt(gate, ro, "ext_id", DbFlags::DEFAULT)?,
+        open_subdb_ro_or_corrupt(gate, ro, "entities", DbFlags::INTEGER_KEY)?,
+        open_subdb_ro_or_corrupt(gate, ro, "blobs", DbFlags::DEFAULT)?,
+        open_subdb_ro_or_corrupt(gate, ro, "relations", DbFlags::INTEGER_KEY)?,
+        open_subdb_ro_or_corrupt(gate, ro, "rel_blobs", DbFlags::DEFAULT)?,
+        open_subdb_ro_or_corrupt(gate, ro, "embeddings", DbFlags::DEFAULT)?,
+        open_subdb_ro_or_corrupt(gate, ro, "sequences", DbFlags::DEFAULT)?,
+        open_subdb_ro_or_corrupt(gate, ro, "commit_log", DbFlags::DEFAULT)?,
+        open_subdb_ro_or_corrupt(gate, ro, "adj", DbFlags::DEFAULT)?,
     )
     else {
         return Ok(None);
@@ -3162,7 +3822,8 @@ pub fn read_single_field<R: KvRead>(
         .type_by_id(hdr.type_id)
         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "row references unknown TypeId"))?;
     let mut ref_cache = FxHashMap::default();
-    // Tier 1: Active Declared exclusively owns its name.
+    // Delegate to the single canonical 3-tier resolution rule (`resolve_single_field`), keeping the
+    // O(log F) single-field fast path when the requested name is an active declared field.
     if let Some(fdef) = tdef.field_by_name(field_name) {
         let Some(val) = decode_single_field(raw, fdef.id, |fid| {
             Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned))
@@ -3172,26 +3833,11 @@ pub fn read_single_field<R: KvRead>(
         };
         return Ok(Some(resolve_refs_to_strings(txn, dbs, val, &mut ref_cache)?));
     }
-    // Tier 2: Schemaless `extra` overrides archived declared fields.
-    if hdr.has_extra() {
-        let mut full = decode_row(raw, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned)))?;
-        if let Some(val) = full.extra.remove(field_name) {
-            return Ok(Some(val));
-        }
+    let packed = decode_row(raw, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned)))?;
+    match crate::row::resolve_single_field(tdef, &packed, field_name) {
+        Some(val) => Ok(Some(resolve_refs_to_strings(txn, dbs, val, &mut ref_cache)?)),
+        None => Ok(None),
     }
-    // Tier 3: Archived Declared fallback (iterating in reverse FieldId order to match `merge_row_fields`,
-    // where ascending `BTreeMap<FieldId, _>` insertion lets the highest `FieldId` win if names collide).
-    for fdef in tdef.fields.iter().rev() {
-        if fdef.archived
-            && fdef.name == field_name
-            && let Some(val) = decode_single_field(raw, fdef.id, |fid| {
-                Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned))
-            })?
-        {
-            return Ok(Some(resolve_refs_to_strings(txn, dbs, val, &mut ref_cache)?));
-        }
-    }
-    Ok(None)
 }
 
 /// Looks up an entity's internal `EntityKey` by external ID within an active transaction.
@@ -3333,7 +3979,6 @@ fn write_commit_summary<S: KvStore, V: Vfs>(
     txn: &mut GatedWriteTxn<'_, S, V>,
     dbs: &SystemDbs,
     summary: CrossProcCommitSummary,
-    tombstones: &[(EntityKey, TypeId, String)],
 ) -> Result<()> {
     let mut sum_key = [0u8; 9];
     sum_key[0] = TAG_COMMIT_SUMMARY;
@@ -3341,40 +3986,27 @@ fn write_commit_summary<S: KvStore, V: Vfs>(
     let encoded = serde_json::to_vec(&summary).map_err(|e| ElmdbError::new(ErrorCode::Internal, e.to_string()))?;
     txn.put(dbs.commit_log, &sum_key, &encoded)?;
 
-    for (key, tid, ext_id) in tombstones {
-        let mut tk = [0u8; 17];
-        tk[0] = TAG_TOMBSTONE;
-        tk[1..9].copy_from_slice(&summary.seq.to_be_bytes());
-        tk[9..17].copy_from_slice(&key.to_be_bytes());
-        let mut tv = Vec::with_capacity(2 + ext_id.len());
-        tv.extend_from_slice(&tid.0.to_le_bytes());
-        tv.extend_from_slice(ext_id.as_bytes());
-        txn.put(dbs.commit_log, &tk, &tv)?;
-    }
-
     // Prune entries older than COMMIT_LOG_WINDOW.
     if summary.seq > COMMIT_LOG_WINDOW {
         let cutoff = summary.seq - COMMIT_LOG_WINDOW;
-        for tag in [TAG_COMMIT_SUMMARY, TAG_TOMBSTONE] {
-            let mut to_del = Vec::new();
-            {
-                let mut cur = txn.cursor(dbs.commit_log)?;
-                let mut entry = cur.seek_ge(&[tag])?;
-                while let Some((k, _)) = entry {
-                    if k.first() != Some(&tag) || k.len() < 9 {
-                        break;
-                    }
-                    let s = u64::from_be_bytes(k[1..9].try_into().expect("8"));
-                    if s >= cutoff {
-                        break;
-                    }
-                    to_del.push(k.to_vec());
-                    entry = cur.next()?;
+        let mut to_del = Vec::new();
+        {
+            let mut cur = txn.cursor(dbs.commit_log)?;
+            let mut entry = cur.seek_ge(&[TAG_COMMIT_SUMMARY])?;
+            while let Some((k, _)) = entry {
+                let Some(seq_bytes) = k.get(1..9) else {
+                    break;
+                };
+                let s = u64::from_be_bytes(seq_bytes.try_into().expect("8"));
+                if s >= cutoff {
+                    break;
                 }
+                to_del.push(k.to_vec());
+                entry = cur.next()?;
             }
-            for k in to_del {
-                txn.del(dbs.commit_log, &k)?;
-            }
+        }
+        for k in to_del {
+            txn.del(dbs.commit_log, &k)?;
         }
     }
     Ok(())
@@ -3868,26 +4500,12 @@ fn merge_row_fields<F>(
 where
     F: FnMut(CanonicalValue) -> Result<CanonicalValue>,
 {
-    let mut fields = BTreeMap::new();
-    let mut active_declared = Vec::new();
-    for (fid, val) in packed_fields {
-        if let Some(fdef) = tdef.field_by_id(fid) {
-            if fdef.archived {
-                fields.insert(fdef.name.clone(), transform_declared(val)?);
-            } else {
-                active_declared.push((fdef.name.clone(), val));
-            }
-        }
+    let resolved = crate::row::resolve_row_fields_parts(tdef, &packed_fields, &packed_extra);
+    let mut out = BTreeMap::new();
+    for (k, v) in resolved {
+        out.insert(k, transform_declared(v)?);
     }
-    for (k, v) in packed_extra {
-        if tdef.field_by_name(&k).is_none() {
-            fields.insert(k, v);
-        }
-    }
-    for (name, val) in active_declared {
-        fields.insert(name, transform_declared(val)?);
-    }
-    Ok(fields)
+    Ok(out)
 }
 
 pub fn read_raw_stored_row<R: KvRead>(
@@ -3904,7 +4522,7 @@ pub fn read_raw_stored_row<R: KvRead>(
         .type_by_id(packed.header.type_id)
         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "row references unknown TypeId"))?;
 
-    let fields = merge_row_fields(tdef, packed.fields, packed.extra, Ok)?;
+    let fields = crate::row::resolve_row_fields(tdef, &packed);
 
     let trashed = packed.header.is_trashed();
     Ok(Some(StoredRow {
@@ -4110,5 +4728,329 @@ mod projected_read_tests {
         assert_eq!(row.fields.len(), 1);
         assert_eq!(row.fields.get(&keep_id), Some(&CanonicalValue::Bytes(big_keep)));
         assert!(row.extra.is_empty());
+    }
+
+    #[test]
+    fn commit_internal_helpers_blob_unchanged_log_pruning_and_concurrent_open_write_lock() {
+        // 1. `blob_unchanged`: extra key-rename & declared-field identical_repr checks.
+        let mk_row = |f1: CanonicalValue, ek: &str, ev: CanonicalValue| PackedRow {
+            header: RowHeader {
+                type_id: TypeId(1),
+                flags: 0,
+                field_count: 1,
+                ext_id: "r".into(),
+                updated_seq: 1,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                trashed_at_ms: 0,
+            },
+            fields: BTreeMap::from([(FieldId(1), f1)]),
+            extra: BTreeMap::from([(ek.into(), ev)]),
+        };
+        let r_int = mk_row(CanonicalValue::Int(5), "a", CanonicalValue::Int(5));
+        let r_same = mk_row(CanonicalValue::Int(5), "a", CanonicalValue::Int(5));
+        let r_flt = mk_row(CanonicalValue::Float(5.0), "a", CanonicalValue::Float(5.0));
+        let r_key = mk_row(CanonicalValue::Int(5), "b", CanonicalValue::Int(5));
+        assert!(blob_unchanged(&r_int, &r_same, FieldId(1)));
+        assert!(!blob_unchanged(&r_int, &r_flt, FieldId(1)));
+        assert!(blob_unchanged(&r_int, &r_same, crate::row::EXTRA_BLOB_FIELD_ID));
+        assert!(!blob_unchanged(&r_int, &r_flt, crate::row::EXTRA_BLOB_FIELD_ID));
+        assert!(!blob_unchanged(&r_int, &r_key, crate::row::EXTRA_BLOB_FIELD_ID));
+
+        // 2. `write_commit_summary` pruning window at `COMMIT_LOG_WINDOW` boundary + foreign key safety.
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([10; 16]));
+        let dir = std::path::PathBuf::from("/sim-commit-log-prune");
+        let (gate, _) = DurabilityGate::open(store.clone(), vfs.clone(), &dir, DurabilityMode::Unsafe).unwrap();
+        let (dbs, _, _) = finish_open_under_write_lock(&gate).unwrap();
+        {
+            let mut w = gate.begin_write().unwrap();
+            // Insert a non-summary key (`0x02`) and a short summary key (`len < 9`) to verify prune stops cleanly.
+            w.put(dbs.commit_log, &[0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01], b"other").unwrap();
+            for seq in [1u64, 2, COMMIT_LOG_WINDOW + 2] {
+                write_commit_summary(
+                    &mut w,
+                    &dbs,
+                    CrossProcCommitSummary {
+                        seq,
+                        schema_epoch: 1,
+                        touched_types: Vec::new(),
+                        touched_rel_kinds: Vec::new(),
+                        touched_entities: None,
+                    },
+                )
+                .unwrap();
+            }
+            w.commit().unwrap();
+        }
+        {
+            let ro = gate.begin_read().unwrap();
+            let mut k1 = [0u8; 9];
+            k1[0] = TAG_COMMIT_SUMMARY;
+            k1[1..9].copy_from_slice(&1u64.to_be_bytes());
+            let mut k2 = [0u8; 9];
+            k2[0] = TAG_COMMIT_SUMMARY;
+            k2[1..9].copy_from_slice(&2u64.to_be_bytes());
+            assert!(ro.get(dbs.commit_log, &k1).unwrap().is_none(), "seq=1 (< cutoff=2) must be pruned");
+            assert!(ro.get(dbs.commit_log, &k2).unwrap().is_some(), "seq=2 (== cutoff=2) must be retained");
+            assert!(
+                ro.get(dbs.commit_log, &[0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]).unwrap().is_some(),
+                "non-summary key must remain untouched"
+            );
+        }
+
+        // 3. `finish_open_under_write_lock` when `txn.txnid() > 1` (concurrent opener already initialized):
+        //    succeeds without committing a redundant write txn (`last_txnid` unchanged)!
+        let txnid_before = gate.last_txnid().unwrap();
+        let (_dbs2, _schema2, _pool2) = finish_open_under_write_lock(&gate).unwrap();
+        assert_eq!(gate.last_txnid().unwrap(), txnid_before, "concurrent open must not commit a redundant write txn");
+
+        // 4. `validate_field_kind_with_resolver`: Timestamp-from-Int, Integer safe-range Int & Float guards, Enum membership!
+        let mut no_ref = |_targets: &[TypeId], _ext: &str| -> Result<EntityKey> {
+            Err(ElmdbError::new(ErrorCode::EntityNotFound, "unused"))
+        };
+        assert_eq!(
+            validate_field_kind_with_resolver(
+                &FieldKind::Timestamp,
+                &CanonicalValue::Int(12_345),
+                "ts",
+                false,
+                &mut no_ref
+            )
+            .unwrap(),
+            CanonicalValue::Timestamp { ms: 12_345, ns: 0 }
+        );
+        assert_eq!(
+            validate_field_kind_with_resolver(
+                &FieldKind::Integer,
+                &CanonicalValue::Int(9_007_199_254_740_992),
+                "i",
+                false,
+                &mut no_ref
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ValidationFailed
+        );
+        assert_eq!(
+            validate_field_kind_with_resolver(
+                &FieldKind::Integer,
+                &CanonicalValue::Int(-9_007_199_254_740_992),
+                "i",
+                false,
+                &mut no_ref
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ValidationFailed
+        );
+        assert_eq!(
+            validate_field_kind_with_resolver(
+                &FieldKind::Integer,
+                &CanonicalValue::Float(-42.0),
+                "i",
+                false,
+                &mut no_ref
+            )
+            .unwrap(),
+            CanonicalValue::Int(-42)
+        );
+        assert_eq!(
+            validate_field_kind_with_resolver(
+                &FieldKind::Integer,
+                &CanonicalValue::Float(1.5),
+                "i",
+                false,
+                &mut no_ref
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ValidationFailed
+        );
+        assert_eq!(
+            validate_field_kind_with_resolver(
+                &FieldKind::Integer,
+                &CanonicalValue::Float(9_007_199_254_740_992.0),
+                "i",
+                false,
+                &mut no_ref
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ValidationFailed
+        );
+        assert_eq!(
+            validate_field_kind_with_resolver(
+                &FieldKind::Integer,
+                &CanonicalValue::Float(-9_007_199_254_740_992.0),
+                "i",
+                false,
+                &mut no_ref
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ValidationFailed
+        );
+        let en = FieldKind::Enum(vec!["open".into(), "closed".into()]);
+        assert_eq!(
+            validate_field_kind_with_resolver(&en, &CanonicalValue::String("open".into()), "st", false, &mut no_ref)
+                .unwrap(),
+            CanonicalValue::String("open".into())
+        );
+        assert_eq!(
+            validate_field_kind_with_resolver(&en, &CanonicalValue::String("other".into()), "st", false, &mut no_ref)
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationFailed
+        );
+    }
+
+    #[test]
+    fn open_existing_db_ro_refreshes_unpreopened_subdbs_after_concurrent_initial_open() {
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::locks::sync::{AtomicBool, Ordering};
+        use elmdb_storage::{BootId, DurabilityMode, LockScopeId};
+
+        // Wrapper simulating an opener whose `LmdbStore::open` pre-opened zero sub-DBs at txnid=0
+        // before a peer process concurrently committed the initial 10 system sub-DBs at txnid=1.
+        struct DeferredPreopenStore {
+            inner: SimKvStore,
+            preopened: AtomicBool,
+            flag_mismatch: bool,
+        }
+        impl KvStore for DeferredPreopenStore {
+            type RoTxn<'a> = <SimKvStore as KvStore>::RoTxn<'a>;
+            type RwTxn<'a> = <SimKvStore as KvStore>::RwTxn<'a>;
+            type OwnedRwTxn = <SimKvStore as KvStore>::OwnedRwTxn;
+            type MapReadGuard = <SimKvStore as KvStore>::MapReadGuard;
+            type MapWriteGuard<'a> = <SimKvStore as KvStore>::MapWriteGuard<'a>;
+            type DurablePinToken<'a> = <SimKvStore as KvStore>::DurablePinToken<'a>;
+
+            fn begin_read(&self) -> std::result::Result<Self::RoTxn<'_>, StorageError> {
+                self.inner.begin_read()
+            }
+            fn begin_write(&self, g: Self::MapReadGuard) -> std::result::Result<Self::RwTxn<'_>, StorageError> {
+                self.inner.begin_write(g)
+            }
+            fn begin_write_owned(&self, g: Self::MapReadGuard) -> std::result::Result<Self::OwnedRwTxn, StorageError> {
+                self.inner.begin_write_owned(g)
+            }
+            fn lock_map_read(&self) -> Self::MapReadGuard {
+                self.inner.lock_map_read()
+            }
+            fn lock_map_write(&self) -> Self::MapWriteGuard<'_> {
+                self.inner.lock_map_write()
+            }
+            fn open_subdb_ro(
+                &self,
+                txn: &Self::RoTxn<'_>,
+                name: &str,
+                flags: DbFlags,
+            ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+                if !self.preopened.load(Ordering::Acquire) {
+                    return Err(StorageError::InvalidState(format!(
+                        "sub-DB '{name}' exists on disk but is not pre-opened"
+                    )));
+                }
+                self.inner.open_subdb_ro(txn, name, flags)
+            }
+            fn ensure_subdbs_open(
+                &self,
+                g: &Self::MapReadGuard,
+                names: &[(&str, DbFlags)],
+            ) -> std::result::Result<(), StorageError> {
+                if self.flag_mismatch {
+                    return Err(StorageError::InvalidState("flag mismatch".into()));
+                }
+                self.preopened.store(true, Ordering::Release);
+                self.inner.ensure_subdbs_open(g, names)
+            }
+            fn sync(&self, g: &Self::MapReadGuard) -> std::result::Result<(), StorageError> {
+                self.inner.sync(g)
+            }
+            fn sync_under_write(&self, g: &Self::MapWriteGuard<'_>) -> std::result::Result<(), StorageError> {
+                self.inner.sync_under_write(g)
+            }
+            fn prepare_durable_pin<'a>(
+                &'a self,
+                g: &'a Self::MapReadGuard,
+            ) -> std::result::Result<Self::DurablePinToken<'a>, StorageError> {
+                self.inner.prepare_durable_pin(g)
+            }
+            fn prepare_durable_pin_under_write<'a>(
+                &'a self,
+                g: &'a Self::MapWriteGuard<'_>,
+            ) -> std::result::Result<Self::DurablePinToken<'a>, StorageError> {
+                self.inner.prepare_durable_pin_under_write(g)
+            }
+            fn pin_txnid(token: &Self::DurablePinToken<'_>) -> u64 {
+                SimKvStore::pin_txnid(token)
+            }
+            fn install_durable_pin<'a>(&'a self, token: Self::DurablePinToken<'a>) {
+                self.inner.install_durable_pin(token);
+            }
+            fn lock_scope_id(&self) -> LockScopeId {
+                self.inner.lock_scope_id()
+            }
+            fn last_txnid(&self) -> std::result::Result<u64, StorageError> {
+                self.inner.last_txnid()
+            }
+            fn roots_sha256(&self) -> std::result::Result<[u8; 32], StorageError> {
+                self.inner.roots_sha256()
+            }
+            fn map_size(&self) -> usize {
+                self.inner.map_size()
+            }
+            fn page_size(&self) -> usize {
+                self.inner.page_size()
+            }
+        }
+
+        let seed_store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x42; 16]));
+        let (eng, _) = Engine::open_with_options(
+            seed_store.clone(),
+            vfs.clone(),
+            SimClock::new(1_000),
+            Path::new("/sim-race"),
+            DurabilityMode::Strict,
+            Arc::new(NoopProjectionSink),
+            false,
+        )
+        .unwrap();
+        drop(eng);
+
+        // Concurrent RO opener that started before system sub-DBs were pre-opened succeeds cleanly.
+        let racing_ro =
+            DeferredPreopenStore { inner: seed_store.clone(), preopened: AtomicBool::new(false), flag_mismatch: false };
+        assert!(
+            Engine::open_with_options(
+                racing_ro,
+                vfs.clone(),
+                SimClock::new(1_000),
+                Path::new("/sim-race"),
+                DurabilityMode::Strict,
+                Arc::new(NoopProjectionSink),
+                true,
+            )
+            .is_ok()
+        );
+
+        // Genuine incompatible flags in `ensure_subdbs_open` still fail closed as `Corrupted`.
+        let mismatched =
+            DeferredPreopenStore { inner: seed_store, preopened: AtomicBool::new(false), flag_mismatch: true };
+        let err = match Engine::open_with_options(
+            mismatched,
+            vfs,
+            SimClock::new(1_000),
+            Path::new("/sim-race"),
+            DurabilityMode::Strict,
+            Arc::new(NoopProjectionSink),
+            true,
+        ) {
+            Ok(_) => panic!("expected Corrupted for mismatched system sub-DB flags"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code, ErrorCode::Corrupted);
     }
 }

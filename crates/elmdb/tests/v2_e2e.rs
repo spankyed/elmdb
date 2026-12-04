@@ -404,15 +404,21 @@ fn review_regressions_lossless_dump_load_backup_sidecar_readonly_and_typed_queri
             external_id: Some("i-live".into()),
             fields: vec![("slug".into(), CanonicalValue::String("shared-slug".into()))],
         },
-        // Cyclic ref i-a -> i-b & dangling ref on i-live
+        // Cyclic ref i-a -> i-b & legitimate AllowDangling ref on i-live via create+destroy
+        WireOp::Create {
+            type_name: "Item".into(),
+            external_id: Some("gone-entity".into()),
+            fields: vec![("slug".into(), CanonicalValue::String("gone-slug".into()))],
+        },
         WireOp::Patch {
             target: EntityTarget::ExternalId("i-a".into()),
             fields: vec![("peer".into(), CanonicalValue::String("i-b".into()))],
         },
         WireOp::Patch {
             target: EntityTarget::ExternalId("i-live".into()),
-            fields: vec![("peer".into(), CanonicalValue::DanglingRef("gone-entity".into()))],
+            fields: vec![("peer".into(), CanonicalValue::String("gone-entity".into()))],
         },
+        WireOp::Destroy { target: EntityTarget::ExternalId("gone-entity".into()) },
     ])
     .unwrap();
 
@@ -3866,6 +3872,16 @@ fn strict_group_commit_coalesces_concurrent_writers_with_savepoint_and_hook_isol
     })
     .unwrap();
 
+    // Single-threaded Strict hook batch clears `ACTIVE_TXNS` immediately on exit (`CoalescedHookSlotGuard::drop`).
+    db.execute_batch(&[WireOp::Create {
+        type_name: "Item".into(),
+        external_id: Some("hook-slot-check".into()),
+        fields: vec![("code".into(), CanonicalValue::String("slot-check-code".into()))],
+    }])
+    .unwrap();
+    assert_eq!(db.pending_commit_seq(), None, "CoalescedHookSlotGuard must clear ACTIVE_TXNS on drop");
+    db.execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("hook-slot-check".into()) }]).unwrap();
+
     let initial_map_size = db.stats().unwrap().map_size_bytes;
     let make_incompressible = |seed: u64, len: usize| -> String {
         let mut x = seed ^ 0x9e37_79b9_7f4a_7c15;
@@ -4184,4 +4200,474 @@ fn strict_group_commit_coalesces_concurrent_writers_with_savepoint_and_hook_isol
     }
     assert!(db2.check(None).unwrap().is_clean());
     db2.close().unwrap();
+}
+
+#[test]
+fn stack2_unified_resolve_field_oracle_and_lossless_dump_load_entity_keys_hwm_archived_and_neg_zero() {
+    use elmdb::protocol::{ProtocolOnDelete, QueryAnswerBody, json_to_canonical};
+    use elmdb_lmdb::{LmdbConfig, LmdbStore};
+    use elmdb_storage::{DbFlags, DurabilityGate, DurabilityMode, OsVfs};
+
+    // 1. `-0.0` in `json_to_canonical` normalizes to `+0.0`.
+    let neg_zero_json: serde_json::Value = serde_json::from_str("-0.0").unwrap();
+    let cv_zero = json_to_canonical(&neg_zero_json).unwrap();
+    match cv_zero {
+        CanonicalValue::Float(f) => assert_eq!(f.to_bits(), 0.0f64.to_bits(), "-0.0 must normalize to +0.0"),
+        other => panic!("expected Float(0.0), got {other:?}"),
+    }
+
+    // 2. Real LMDB non-empty foreign env refused in Unsafe, Strict, Grouped, AND read-only modes!
+    let foreign_dir = tempfile::tempdir().unwrap();
+    {
+        let store = LmdbStore::open(foreign_dir.path(), LmdbConfig::default()).unwrap();
+        let (gate, _) = DurabilityGate::open(store, OsVfs::new(), foreign_dir.path(), DurabilityMode::Unsafe).unwrap();
+        let mut w = gate.begin_write().unwrap();
+        let sub = w.open_subdb("foreign_app_table", DbFlags::DEFAULT).unwrap();
+        w.put(sub, b"a", b"b").unwrap();
+        w.commit().unwrap();
+    }
+    for (durability, read_only) in [
+        (DurabilityMode::Unsafe, false),
+        (DurabilityMode::Unsafe, true),
+        (DurabilityMode::Strict, false),
+        (DurabilityMode::Grouped, false),
+    ] {
+        let err = Database::open(foreign_dir.path(), OpenOptions { durability, read_only, ..Default::default() })
+            .err()
+            .expect("foreign non-empty LMDB env must be refused");
+        assert_eq!(err.code, ErrorCode::Corrupted);
+    }
+
+    // 3. Three-tier field resolution + 128-byte retired field + archived type per-field `archived: true`
+    //    preservation + exact `EntityKey` gap & `SEQ_ENTITY_KEY` HWM preservation in `dump -> load`!
+    let dir = tempfile::tempdir().unwrap();
+    let db =
+        Database::open(dir.path(), OpenOptions { durability: DurabilityMode::Grouped, ..Default::default() }).unwrap();
+
+    let long_fname = "f".repeat(elmdb_engine::MAX_DECLARED_NAME_LEN); // 128 bytes -> retired name > 128 bytes!
+    let mk_schema = |declare_x: bool, x_is_int: bool, include_arch_type: bool, arch_type_has_b: bool| {
+        let mut types = BTreeMap::new();
+        let mut f = BTreeMap::new();
+        f.insert("title".into(), FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false });
+        f.insert(
+            "peer".into(),
+            FieldDefinition {
+                kind: FieldSpec::Ref { to: vec!["Doc".into()], on_delete: ProtocolOnDelete::AllowDangling },
+                optional: true,
+                nullable: true,
+            },
+        );
+        if declare_x {
+            f.insert(
+                long_fname.clone(),
+                FieldDefinition {
+                    kind: if x_is_int { FieldSpec::Integer } else { FieldSpec::String },
+                    optional: true,
+                    nullable: false,
+                },
+            );
+        }
+        types.insert(
+            "Doc".into(),
+            TypeDefinition {
+                additional_fields: true,
+                short_code: None,
+                change_order: false,
+                declared_by: None,
+                fields: f,
+                indexes: BTreeMap::new(),
+            },
+        );
+        if include_arch_type {
+            let mut af = BTreeMap::new();
+            af.insert("a".into(), FieldDefinition { kind: FieldSpec::String, optional: true, nullable: false });
+            if arch_type_has_b {
+                af.insert("b".into(), FieldDefinition { kind: FieldSpec::Integer, optional: true, nullable: false });
+            }
+            types.insert(
+                "OldType".into(),
+                TypeDefinition {
+                    additional_fields: false,
+                    short_code: None,
+                    change_order: false,
+                    declared_by: None,
+                    fields: af,
+                    indexes: BTreeMap::new(),
+                },
+            );
+        }
+        Schema { dollar_schema: None, types, relations: BTreeMap::new() }
+    };
+
+    // Start with OldType(a, b) active, then archive `OldType.b`, then archive `OldType` itself!
+    db.set_schema(&mk_schema(false, false, true, true)).unwrap();
+    db.execute_batch(&[
+        WireOp::Create {
+            type_name: "OldType".into(),
+            external_id: Some("old-1".into()),
+            fields: vec![
+                ("a".into(), CanonicalValue::String("alive-before-archive".into())),
+                ("b".into(), CanonicalValue::Int(77)),
+            ],
+        },
+        WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d-gap-1".into()),
+            fields: vec![("title".into(), CanonicalValue::String("will-delete".into()))],
+        },
+        WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d-target".into()),
+            fields: vec![("title".into(), CanonicalValue::String("target".into()))],
+        },
+        WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d-main".into()),
+            fields: vec![
+                ("title".into(), CanonicalValue::String("main".into())),
+                ("peer".into(), CanonicalValue::String("d-target".into())),
+                ("extra_only".into(), CanonicalValue::String("keep-me".into())),
+                (long_fname.clone(), CanonicalValue::String("from-extra".into())),
+            ],
+        },
+    ])
+    .unwrap();
+    // Create a gap in EntityKeys AND a genuine DanglingRef whose ext_id ("d-target") is later reused!
+    db.execute_batch(&[
+        WireOp::Destroy { target: EntityTarget::ExternalId("d-gap-1".into()) },
+        WireOp::Destroy { target: EntityTarget::ExternalId("d-target".into()) },
+        WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d-target".into()),
+            fields: vec![("title".into(), CanonicalValue::String("reused-live".into()))],
+        },
+    ])
+    .unwrap();
+
+    // Archive OldType.b first, then archive OldType!
+    db.set_schema(&mk_schema(true, false, true, false)).unwrap();
+    db.execute_batch(&[WireOp::Patch {
+        target: EntityTarget::ExternalId("d-main".into()),
+        fields: vec![(long_fname.clone(), CanonicalValue::String("declared-str".into()))],
+    }])
+    .unwrap();
+    // Archive long_fname (String), then revive long_fname as Integer -> retires 128-byte field to >128-byte `__archived_*`!
+    db.set_schema(&mk_schema(false, false, false, false)).unwrap();
+    db.set_schema(&mk_schema(true, true, false, false)).unwrap();
+    db.execute_batch(&[WireOp::Patch {
+        target: EntityTarget::ExternalId("d-main".into()),
+        fields: vec![(long_fname.clone(), CanonicalValue::Int(999))],
+    }])
+    .unwrap();
+
+    let verify_three_surfaces = |d: &Database| {
+        let got = d.get_row("d-main").unwrap().expect("d-main");
+        let q = d
+            .execute_query_spec(
+                &QuerySpec {
+                    source: QuerySource::Type { type_name: "Doc".into(), include_trashed: false },
+                    steps: vec![],
+                    terminal: Some(QueryTerminal::Rows { fields: None }),
+                    explain: false,
+                },
+                ExecBudgets::default(),
+            )
+            .unwrap();
+        let QueryAnswerBody::Rows { rows } = q.body else { panic!("expected Rows") };
+        let q_main = rows.iter().find(|r| r.id == "d-main").expect("d-main in query rows");
+        assert_eq!(q_main.fields.get("extra_only"), Some(&serde_json::json!("keep-me")));
+        assert_eq!(q_main.fields.get(&long_fname), Some(&serde_json::json!(999)));
+        // Projected `Rows { fields: Some(...) }` MUST exclude undeclared `extra` fields!
+        let q_proj = d
+            .execute_query_spec(
+                &QuerySpec {
+                    source: QuerySource::Type { type_name: "Doc".into(), include_trashed: false },
+                    steps: vec![],
+                    terminal: Some(QueryTerminal::Rows { fields: Some(vec!["title".into()]) }),
+                    explain: false,
+                },
+                ExecBudgets::default(),
+            )
+            .unwrap();
+        let QueryAnswerBody::Rows { rows: proj_rows } = q_proj.body else { panic!("expected Rows") };
+        let qp_main = proj_rows.iter().find(|r| r.id == "d-main").expect("d-main in projected rows");
+        assert_eq!(qp_main.fields.get("title"), Some(&serde_json::json!("main")));
+        assert!(!qp_main.fields.contains_key("extra_only"), "projected Rows must exclude extra fields");
+        assert_eq!(d.get_field("d-main", "extra_only").unwrap(), Some(CanonicalValue::String("keep-me".into())));
+        assert_eq!(d.get_field("d-main", &long_fname).unwrap(), Some(CanonicalValue::Int(999)));
+        assert_eq!(got.fields.get("extra_only"), Some(&CanonicalValue::String("keep-me".into())));
+        assert_eq!(got.fields.get(&long_fname), Some(&CanonicalValue::Int(999)));
+        assert_eq!(got.fields.get("peer"), Some(&CanonicalValue::String("d-target".into())));
+        // Tightening `peer` to Restrict MUST fail with ValidationFailed, proving `d-main.peer` is STILL a
+        // `DanglingRef("d-target")` and did NOT falsely re-bind to the newly created live `"d-target"`!
+        let mut strict_peer = mk_schema(true, true, false, false);
+        strict_peer.types.get_mut("Doc").unwrap().fields.get_mut("peer").unwrap().kind =
+            FieldSpec::Ref { to: vec!["Doc".into()], on_delete: ProtocolOnDelete::Restrict };
+        assert_eq!(d.set_schema(&strict_peer).unwrap_err().code, ErrorCode::ValidationFailed);
+    };
+    verify_three_surfaces(&db);
+
+    let main_key_before = db.get_row("d-main").unwrap().unwrap().key;
+    let target_key_before = db.get_row("d-target").unwrap().unwrap().key;
+
+    // Dump -> Load!
+    let dump_path = dir.path().parent().unwrap().join(format!("stack2-dump-{}.json", std::process::id()));
+    let loaded_dir = tempfile::tempdir().unwrap();
+    let loaded_target = loaded_dir.path().join("loaded-db");
+    elmdb::dump::dump(&db, &dump_path).unwrap();
+    elmdb::dump::load(&dump_path, &loaded_target).unwrap();
+    let _ = std::fs::remove_file(&dump_path);
+
+    let loaded = Database::open(&loaded_target, OpenOptions::default()).unwrap();
+    verify_three_surfaces(&loaded);
+    assert_eq!(loaded.get_row("d-main").unwrap().unwrap().key, main_key_before);
+    assert_eq!(loaded.get_row("d-target").unwrap().unwrap().key, target_key_before);
+    let loaded_schema = loaded.schema().unwrap();
+    let old_td = loaded_schema.type_by_name_any("OldType").expect("OldType archived preserved");
+    assert!(old_td.archived);
+    assert!(!old_td.fields.iter().find(|f| f.name == "a").unwrap().archived);
+    assert!(old_td.fields.iter().find(|f| f.name == "b").unwrap().archived);
+    let doc_td = loaded_schema.type_by_name("Doc").unwrap();
+    assert!(doc_td.fields.iter().any(|f| f.archived && f.name.starts_with("__archived_") && f.name.len() > 128));
+    let post_auto = loaded
+        .execute_batch(&[WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: None,
+            fields: vec![("title".into(), CanonicalValue::String("after-load".into()))],
+        }])
+        .unwrap();
+    let post_row = loaded.get_row(&post_auto.created_ids[0]).unwrap().unwrap();
+    assert!(post_row.key.0 > target_key_before.0);
+
+    // 4. Randomized map-of-maps differential oracle across 60 steps of schema evolution + extra/declared/archived writes:
+    //    `db.get_row()`, `db.get_field()`, and `db.query(Rows)` MUST agree 100% on every row and field at every step!
+    let oracle_dir = tempfile::tempdir().unwrap();
+    let odb =
+        Database::open(oracle_dir.path(), OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() })
+            .unwrap();
+    let fnames = ["alpha", "beta", "gamma"];
+    let mut active_set = [false, false, false];
+    let apply_oracle_schema = |db: &Database, active: &[bool; 3]| {
+        let mut fields = BTreeMap::new();
+        fields.insert("k".into(), FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false });
+        for (i, &is_act) in active.iter().enumerate() {
+            if is_act {
+                fields.insert(
+                    fnames[i].into(),
+                    FieldDefinition { kind: FieldSpec::String, optional: true, nullable: false },
+                );
+            }
+        }
+        let mut types = BTreeMap::new();
+        types.insert(
+            "Rec".into(),
+            TypeDefinition {
+                additional_fields: true,
+                short_code: None,
+                change_order: false,
+                declared_by: None,
+                fields,
+                indexes: BTreeMap::new(),
+            },
+        );
+        db.set_schema(&Schema { dollar_schema: None, types, relations: BTreeMap::new() }).unwrap();
+    };
+    apply_oracle_schema(&odb, &active_set);
+    for r in 0..4 {
+        odb.execute_batch(&[WireOp::Create {
+            type_name: "Rec".into(),
+            external_id: Some(format!("r{r}")),
+            fields: vec![("k".into(), CanonicalValue::String(format!("k{r}")))],
+        }])
+        .unwrap();
+    }
+    let mut rng = 0x5A17_9E37_79B9_7F4Au64;
+    let mut next_u64 = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    for step in 0..60u64 {
+        let action = next_u64() % 4;
+        let row_id = format!("r{}", next_u64() % 4);
+        let fi = (next_u64() % 3) as usize;
+        let fname = fnames[fi];
+        match action {
+            0 => {
+                // Toggle schema declaration of `fname` (declare <-> archive)
+                active_set[fi] = !active_set[fi];
+                apply_oracle_schema(&odb, &active_set);
+            }
+            1 | 2 => {
+                // Patch `fname`
+                odb.execute_batch(&[WireOp::Patch {
+                    target: EntityTarget::ExternalId(row_id),
+                    fields: vec![(fname.into(), CanonicalValue::String(format!("v{step}")))],
+                }])
+                .unwrap();
+            }
+            _ => {
+                // Unset `fname`
+                odb.execute_batch(&[WireOp::Unset {
+                    target: EntityTarget::ExternalId(row_id),
+                    fields: vec![fname.into()],
+                }])
+                .unwrap();
+            }
+        }
+        // Assert all 3 read surfaces (`get_row`, `get_field`, `query(Rows)`) agree 100% on every row & field!
+        let q = odb
+            .execute_query_spec(
+                &QuerySpec {
+                    source: QuerySource::Type { type_name: "Rec".into(), include_trashed: false },
+                    steps: vec![],
+                    terminal: Some(QueryTerminal::Rows { fields: None }),
+                    explain: false,
+                },
+                ExecBudgets::default(),
+            )
+            .unwrap();
+        let QueryAnswerBody::Rows { rows } = q.body else { panic!("Rows") };
+        assert_eq!(rows.len(), 4);
+        for r in 0..4 {
+            let id = format!("r{r}");
+            let got = odb.get_row(&id).unwrap().unwrap();
+            let qrow = rows.iter().find(|qr| qr.id == id).unwrap();
+            for &fnm in &fnames {
+                let gf = odb.get_field(&id, fnm).unwrap();
+                let gr = got.fields.get(fnm).cloned();
+                let qr = qrow.fields.get(fnm).and_then(|v| v.as_str()).map(|s| CanonicalValue::String(s.to_owned()));
+                assert_eq!(gf, gr, "step={step} id={id} field={fnm}: get_field vs get_row");
+                assert_eq!(qr, gr, "step={step} id={id} field={fnm}: query(Rows) vs get_row");
+            }
+        }
+    }
+
+    // 5. `RelKey` gap + `next_rel_key` HWM preservation + `archived_type_fields`-only dump/load
+    //    (no active-type retired fields, ONLY an archived type with an archived field!).
+    let rel_dir = tempfile::tempdir().unwrap();
+    let rdb = Database::open(rel_dir.path(), OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() })
+        .unwrap();
+    let mk_rel_schema = |include_ghost: bool, include_ghost_b: bool| {
+        let mut types = BTreeMap::new();
+        types.insert(
+            "Node".into(),
+            TypeDefinition {
+                additional_fields: false,
+                short_code: None,
+                change_order: false,
+                declared_by: None,
+                fields: BTreeMap::from([(
+                    "name".into(),
+                    FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false },
+                )]),
+                indexes: BTreeMap::new(),
+            },
+        );
+        if include_ghost {
+            let mut gfields = BTreeMap::new();
+            gfields.insert("a".into(), FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false });
+            if include_ghost_b {
+                gfields
+                    .insert("b".into(), FieldDefinition { kind: FieldSpec::String, optional: true, nullable: false });
+            }
+            types.insert(
+                "Ghost".into(),
+                TypeDefinition {
+                    additional_fields: false,
+                    short_code: None,
+                    change_order: false,
+                    declared_by: None,
+                    fields: gfields,
+                    indexes: BTreeMap::new(),
+                },
+            );
+        }
+        let mut relations = BTreeMap::new();
+        relations.insert(
+            "edge".into(),
+            RelationDefinition {
+                endpoints: vec![RelationEndpoint { source: "Node".into(), target: "Node".into() }],
+                ..Default::default()
+            },
+        );
+        Schema { dollar_schema: None, types, relations }
+    };
+    rdb.set_schema(&mk_rel_schema(true, true)).unwrap();
+    // Archive Ghost.b first, then archive Ghost itself (Node has zero retired fields!).
+    rdb.set_schema(&mk_rel_schema(true, false)).unwrap();
+    rdb.set_schema(&mk_rel_schema(false, false)).unwrap();
+
+    rdb.execute_batch(&[
+        WireOp::Create {
+            type_name: "Node".into(),
+            external_id: Some("n1".into()),
+            fields: vec![("name".into(), CanonicalValue::String("one".into()))],
+        },
+        WireOp::Create {
+            type_name: "Node".into(),
+            external_id: Some("n2".into()),
+            fields: vec![("name".into(), CanonicalValue::String("two".into()))],
+        },
+        WireOp::Link {
+            rel_kind: "edge".into(),
+            source: EntityTarget::ExternalId("n1".into()),
+            target: EntityTarget::ExternalId("n2".into()),
+            weight: None,
+            info: None,
+        },
+        WireOp::Link {
+            rel_kind: "edge".into(),
+            source: EntityTarget::ExternalId("n2".into()),
+            target: EntityTarget::ExternalId("n1".into()),
+            weight: None,
+            info: None,
+        },
+    ])
+    .unwrap();
+    // Delete edge #2 to create a gap below `next_rel_key == 2`!
+    rdb.execute_batch(&[WireOp::Unlink {
+        rel_kind: Some("edge".into()),
+        source: EntityTarget::ExternalId("n2".into()),
+        target: Some(EntityTarget::ExternalId("n1".into())),
+    }])
+    .unwrap();
+
+    let rel_dump = rel_dir.path().parent().unwrap().join(format!("stack2-rel-dump-{}.json", std::process::id()));
+    let rel_loaded_dir = tempfile::tempdir().unwrap();
+    let rel_loaded_target = rel_loaded_dir.path().join("loaded");
+    elmdb::dump::dump(&rdb, &rel_dump).unwrap();
+    elmdb::dump::load(&rel_dump, &rel_loaded_target).unwrap();
+    let _ = std::fs::remove_file(&rel_dump);
+
+    let rloaded = Database::open(&rel_loaded_target, OpenOptions::default()).unwrap();
+    let rs = rloaded.schema().unwrap();
+    let ghost_td = rs.type_by_name_any("Ghost").expect("Ghost preserved");
+    assert!(ghost_td.archived);
+    assert!(!ghost_td.fields.iter().find(|f| f.name == "a").unwrap().archived);
+    assert!(ghost_td.fields.iter().find(|f| f.name == "b").unwrap().archived);
+    // Next Link after load MUST allocate RelKey >= 3 (strictly above preserved HWM 2)!
+    rloaded
+        .execute_batch(&[WireOp::Link {
+            rel_kind: "edge".into(),
+            source: EntityTarget::ExternalId("n2".into()),
+            target: EntityTarget::ExternalId("n1".into()),
+            weight: None,
+            info: None,
+        }])
+        .unwrap();
+    let rel_dump2 = rel_dir.path().parent().unwrap().join(format!("stack2-rel-dump2-{}.json", std::process::id()));
+    elmdb::dump::dump(&rloaded, &rel_dump2).unwrap();
+    let dump_json: serde_json::Value = serde_json::from_slice(&std::fs::read(&rel_dump2).unwrap()).unwrap();
+    let _ = std::fs::remove_file(&rel_dump2);
+    assert!(dump_json["nextRelKey"].as_u64().unwrap() >= 3);
+    let new_edge = dump_json["relations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["sourceId"] == "n2" && r["targetId"] == "n1")
+        .expect("new edge present");
+    let new_rel_key = new_edge["key"].as_u64().unwrap();
+    assert!(new_rel_key >= 3, "loaded next_rel_key HWM must advance past deleted RelKey 2, got {new_rel_key}");
 }

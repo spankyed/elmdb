@@ -43,5 +43,6 @@ export type ErrorCode =
   | 'ALREADY_EXISTS'
   | 'PANICKED'
   | 'ALREADY_LOADED'
+  | 'TXN_FULL'
 ;
 
