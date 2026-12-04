@@ -3062,14 +3062,16 @@ fn eval_score_signal<R: KvRead>(
             let Some(db) = ctx.open_index_ro(*index_id)? else {
                 return Ok(Vec::new());
             };
-            let k = (*top_k).min(limit_hint.map_or(usize::MAX, |l| l.min(usize::MAX as u64) as usize));
+            // Do NOT clamp `top_k` by `limit_hint`: `search_near`'s HNSW beam width (`ef_eff` / `rerank_k`)
+            // scales with `top_k`, so clamping Page 1 (`limit_hint = Some(L)`) while Page 2 has `limit_hint = None`
+            // would widen the approximate search on Page 2 and silently drop higher-scoring hits across pages.
             let hits = search_near(
                 ctx.txn,
                 &ctx.dbs,
                 def,
                 db,
                 vector,
-                SearchNearOpts { top_k: k, candidates, best_chunk_per_entity: true },
+                SearchNearOpts { top_k: *top_k, candidates, best_chunk_per_entity: true },
             )?;
             ctx.charge_heap(hits.len().saturating_mul(16))?;
             Ok(hits.into_iter().map(|h| (h.key, h.score as f64)).collect())

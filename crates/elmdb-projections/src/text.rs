@@ -1917,13 +1917,11 @@ pub fn search_bmw_full<R: KvRead>(
     if require_all && had_oversized {
         return Ok((Vec::new(), BmwSearchStats::default()));
     }
-    let mut terms: Vec<String> = Vec::new();
-    let mut seen: FxHashSet<String> = FxHashSet::default();
-    for tok in analyzed {
-        if seen.insert(tok.term.clone()) {
-            terms.push(tok.term);
-        }
-    }
+    let mut terms: Vec<String> = analyzed.into_iter().map(|tok| tok.term).collect();
+    // Canonical lexicographic order makes BM25F floating-point summation bit-identical across
+    // any permutation of the query terms (independent of input term order and cursor pivot order).
+    terms.sort();
+    terms.dedup();
     if terms.is_empty() {
         return Ok((Vec::new(), BmwSearchStats::default()));
     }
@@ -2328,6 +2326,7 @@ pub fn search_exhaustive_reference<R: KvRead>(
             terms.push((tok.term, bm25_idf(stats.doc_count, df)));
         }
     }
+    terms.sort_by(|a, b| a.0.cmp(&b.0));
     if terms.is_empty() {
         return Ok(Vec::new());
     }
@@ -2533,5 +2532,58 @@ mod tests {
             analyze_phrase(&code_and_long, None),
             vec![("thr".to_owned(), 0), ("thr-12".to_owned(), 0), ("12".to_owned(), 1), (long_word, 2)]
         );
+    }
+
+    #[test]
+    fn bm25f_scores_are_bit_identical_across_query_term_permutations() {
+        use elmdb_engine::{FieldId, PackedRow, RowHeader, TypeId};
+        use elmdb_sim::{SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DbFlags, DurabilityGate, DurabilityMode};
+        use elmdb_wire::CanonicalValue;
+        use std::collections::BTreeMap;
+
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x31; 16]));
+        let (gate, _) = DurabilityGate::open(store, vfs, "/sim-bm25-perm", DurabilityMode::Unsafe).unwrap();
+        let mut rw = gate.begin_write().unwrap();
+        let db = rw.open_subdb("txt", DbFlags::DEFAULT).unwrap();
+        // Index 20 docs where "alpha" appears in 1 doc, "beta" in 4 docs, "gamma" in 17 docs
+        // so the 3 term scores have distinct exponents and `(a + b) + c != (c + b) + a` in IEEE-754 f64.
+        let fields = [(FieldId(1), 1u16)];
+        for i in 1u64..=20 {
+            let mut text = String::from("filler");
+            if i == 1 {
+                text.push_str(" alpha beta gamma");
+            } else if i <= 4 {
+                text.push_str(" beta gamma");
+            } else if i <= 17 {
+                text.push_str(" gamma");
+            }
+            let row = PackedRow {
+                header: RowHeader {
+                    type_id: TypeId(1),
+                    flags: 0,
+                    field_count: 1,
+                    ext_id: format!("d{i}"),
+                    updated_seq: 1,
+                    created_at_ms: 0,
+                    updated_at_ms: 0,
+                    trashed_at_ms: 0,
+                },
+                fields: BTreeMap::from([(FieldId(1), CanonicalValue::String(text))]),
+                extra: BTreeMap::new(),
+            };
+            apply_delta(&mut rw, db, &fields, None, EntityKey(i), None, Some(&row)).unwrap();
+        }
+        rw.commit().unwrap();
+
+        let ro = gate.begin_read().unwrap();
+        let (hits_abc, _) = search_bmw_full(&ro, db, "alpha beta gamma", None, 20, false, false, None, None).unwrap();
+        let (hits_cba, _) = search_bmw_full(&ro, db, "gamma beta alpha", None, 20, false, false, None, None).unwrap();
+        let (hits_bca, _) = search_bmw_full(&ro, db, "beta gamma alpha", None, 20, false, false, None, None).unwrap();
+        assert!(!hits_abc.is_empty());
+        let to_bits = |v: &[TextHit]| v.iter().map(|h| (h.key, h.score.to_bits())).collect::<Vec<_>>();
+        assert_eq!(to_bits(&hits_abc), to_bits(&hits_cba), "permuted query terms must produce bit-identical scores");
+        assert_eq!(to_bits(&hits_abc), to_bits(&hits_bca), "permuted query terms must produce bit-identical scores");
     }
 }
