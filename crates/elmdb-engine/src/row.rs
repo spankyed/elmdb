@@ -723,6 +723,140 @@ impl PackedEdge {
     }
 }
 
+trait FieldMapAccess {
+    type Value;
+    fn contains_id(&self, id: FieldId) -> bool;
+    fn take_id(&mut self, id: FieldId) -> Option<Self::Value>;
+}
+
+impl FieldMapAccess for BTreeMap<FieldId, CanonicalValue> {
+    type Value = CanonicalValue;
+    fn contains_id(&self, id: FieldId) -> bool {
+        self.contains_key(&id)
+    }
+    fn take_id(&mut self, id: FieldId) -> Option<CanonicalValue> {
+        self.remove(&id)
+    }
+}
+
+impl<'a> FieldMapAccess for &'a BTreeMap<FieldId, CanonicalValue> {
+    type Value = &'a CanonicalValue;
+    fn contains_id(&self, id: FieldId) -> bool {
+        self.contains_key(&id)
+    }
+    fn take_id(&mut self, id: FieldId) -> Option<&'a CanonicalValue> {
+        self.get(&id)
+    }
+}
+
+trait ExtraMapAccess {
+    type Key;
+    type Value;
+    fn contains_name(&self, name: &str) -> bool;
+    fn key_str(k: &Self::Key) -> &str;
+    fn key_into_string(k: Self::Key) -> String;
+    fn into_entries(self) -> impl Iterator<Item = (Self::Key, Self::Value)>;
+}
+
+impl ExtraMapAccess for BTreeMap<String, CanonicalValue> {
+    type Key = String;
+    type Value = CanonicalValue;
+    fn contains_name(&self, name: &str) -> bool {
+        self.contains_key(name)
+    }
+    fn key_str(k: &String) -> &str {
+        k.as_str()
+    }
+    fn key_into_string(k: String) -> String {
+        k
+    }
+    fn into_entries(self) -> impl Iterator<Item = (String, CanonicalValue)> {
+        self.into_iter()
+    }
+}
+
+impl<'a> ExtraMapAccess for &'a BTreeMap<String, CanonicalValue> {
+    type Key = &'a String;
+    type Value = &'a CanonicalValue;
+    fn contains_name(&self, name: &str) -> bool {
+        self.contains_key(name)
+    }
+    fn key_str(k: &&'a String) -> &'a str {
+        k.as_str()
+    }
+    fn key_into_string(k: &'a String) -> String {
+        k.clone()
+    }
+    fn into_entries(self) -> impl Iterator<Item = (&'a String, &'a CanonicalValue)> {
+        self.iter()
+    }
+}
+
+/// Single authoritative 3-tier field resolution engine shared by `resolve_row_fields_parts`
+/// and `visit_resolved_row_fields_owned`.
+///
+/// Precedence: **Active Declared (exclusively owns its name) > Extra > Archived Declared (highest `FieldId`)**.
+/// Emits only winning `(name, value)` pairs — shadowed archived or extra values are never emitted.
+fn visit_resolved_fields_impl<FMap, EMap, V, E>(
+    tdef: &TypeDef,
+    mut packed_fields: FMap,
+    extra: EMap,
+    mut emit: impl FnMut(String, V) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E>
+where
+    FMap: FieldMapAccess<Value = V>,
+    EMap: ExtraMapAccess<Value = V>,
+{
+    // Tier 3 (lowest): Archived declared fields (highest `FieldId` wins), skipping any name
+    // owned by an active declared field, shadowed by `extra`, or shadowed by a higher-`FieldId`
+    // present archived field with the same name.
+    for fdef in &tdef.fields {
+        if !fdef.archived || tdef.field_by_name(&fdef.name).is_some() || extra.contains_name(&fdef.name) {
+            continue;
+        }
+        let shadowed_by_higher_archived = tdef.fields.iter().any(|other| {
+            other.archived && other.name == fdef.name && other.id > fdef.id && packed_fields.contains_id(other.id)
+        });
+        if shadowed_by_higher_archived {
+            continue;
+        }
+        if let Some(v) = packed_fields.take_id(fdef.id) {
+            emit(fdef.name.clone(), v)?;
+        }
+    }
+    // Tier 2: Extra fields (override archived fields of the same name; excluded if an active
+    // declared field owns the name).
+    for (k, v) in extra.into_entries() {
+        if tdef.field_by_name(EMap::key_str(&k)).is_none() {
+            emit(EMap::key_into_string(k), v)?;
+        }
+    }
+    // Tier 1 (highest): Active declared fields.
+    for fdef in &tdef.fields {
+        if !fdef.archived
+            && let Some(v) = packed_fields.take_id(fdef.id)
+        {
+            emit(fdef.name.clone(), v)?;
+        }
+    }
+    Ok(())
+}
+
+/// Visits only the winning `(name, value)` pairs of an owned row using the canonical 3-tier
+/// precedence (`Active Declared > Extra > Archived Declared (highest FieldId)`), moving values
+/// out of `packed_fields` and `extra` without cloning and without touching shadowed losers.
+pub fn visit_resolved_row_fields_owned<F, E>(
+    tdef: &TypeDef,
+    packed_fields: BTreeMap<FieldId, CanonicalValue>,
+    extra: BTreeMap<String, CanonicalValue>,
+    emit: F,
+) -> std::result::Result<(), E>
+where
+    F: FnMut(String, CanonicalValue) -> std::result::Result<(), E>,
+{
+    visit_resolved_fields_impl(tdef, packed_fields, extra, emit)
+}
+
 /// Single authoritative 3-tier field resolution across engine, query, and protocol layers.
 ///
 /// Precedence: **Active Declared (exclusively owns its name) > Extra > Archived Declared (highest `FieldId`)**.
@@ -737,31 +871,11 @@ pub fn resolve_row_fields_parts(
     extra: &BTreeMap<String, CanonicalValue>,
 ) -> BTreeMap<String, CanonicalValue> {
     let mut out = BTreeMap::new();
-    // Tier 3 (lowest): Archived declared fields, ascending by `FieldId` so higher `FieldId` wins,
-    // excluding names owned by an active declared field.
-    for fdef in &tdef.fields {
-        if fdef.archived
-            && tdef.field_by_name(&fdef.name).is_none()
-            && let Some(v) = packed_fields.get(&fdef.id)
-        {
-            out.insert(fdef.name.clone(), v.clone());
-        }
-    }
-    // Tier 2: Extra fields (override archived fields of the same name; excluded if an active
-    // declared field owns the name).
-    for (k, v) in extra {
-        if tdef.field_by_name(k).is_none() {
-            out.insert(k.clone(), v.clone());
-        }
-    }
-    // Tier 1 (highest): Active declared fields.
-    for fdef in &tdef.fields {
-        if !fdef.archived
-            && let Some(v) = packed_fields.get(&fdef.id)
-        {
-            out.insert(fdef.name.clone(), v.clone());
-        }
-    }
+    let Ok(()) =
+        visit_resolved_fields_impl::<_, _, _, std::convert::Infallible>(tdef, packed_fields, extra, |name, val| {
+            out.insert(name, val.clone());
+            Ok(())
+        });
     out
 }
 

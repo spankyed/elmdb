@@ -2777,46 +2777,6 @@ where
     Ok(CanonicalQueryAnswer { body, explain: explain_json, next_cursor })
 }
 
-/// Resolves an owned row's declared and extra fields using the canonical 3-tier precedence
-/// (`Active Declared > Extra > Archived Declared (highest FieldId)`) by moving values out of
-/// `packed_fields` and `extra` without cloning them.
-fn visit_resolved_row_fields_owned<F>(
-    td: &elmdb_engine::TypeDef,
-    mut packed_fields: BTreeMap<FieldId, CanonicalValue>,
-    extra: BTreeMap<String, CanonicalValue>,
-    mut emit: F,
-) -> Result<()>
-where
-    F: FnMut(String, CanonicalValue) -> Result<()>,
-{
-    // Tier 3 (lowest): Archived declared fields, ascending by `FieldId` so higher `FieldId` wins,
-    // excluding names owned by an active declared field.
-    for fdef in &td.fields {
-        if fdef.archived
-            && td.field_by_name(&fdef.name).is_none()
-            && let Some(v) = packed_fields.remove(&fdef.id)
-        {
-            emit(fdef.name.clone(), v)?;
-        }
-    }
-    // Tier 2: Extra fields (override archived fields of the same name; excluded if an active
-    // declared field owns the name).
-    for (k, v) in extra {
-        if td.field_by_name(&k).is_none() {
-            emit(k, v)?;
-        }
-    }
-    // Tier 1 (highest): Active declared fields.
-    for fdef in &td.fields {
-        if !fdef.archived
-            && let Some(v) = packed_fields.remove(&fdef.id)
-        {
-            emit(fdef.name.clone(), v)?;
-        }
-    }
-    Ok(())
-}
-
 fn materialize_projected_canonical_row<F>(
     schema: &CompiledSchema,
     r: elmdb_query::ProjectedRow,
@@ -2829,10 +2789,10 @@ where
     let type_name = tdef.map(|t| t.name.clone()).unwrap_or_default();
     let mut fields = BTreeMap::new();
     if let Some(td) = tdef {
-        visit_resolved_row_fields_owned(td, r.fields, r.extra, |fname, mut val| {
+        elmdb_engine::visit_resolved_row_fields_owned(td, r.fields, r.extra, |fname, mut val| {
             resolve_canonical_refs_in_place(&mut val, lookup)?;
             fields.insert(fname, val);
-            Ok(())
+            Ok::<(), ElmdbError>(())
         })?;
     } else {
         for (fid, mut val) in r.fields {
@@ -2859,9 +2819,9 @@ where
     let type_name = tdef.map(|t| t.name.clone()).unwrap_or_default();
     let mut fields = BTreeMap::new();
     if let Some(td) = tdef {
-        visit_resolved_row_fields_owned(td, r.fields, r.extra, |fname, val| {
+        elmdb_engine::visit_resolved_row_fields_owned(td, r.fields, r.extra, |fname, val| {
             fields.insert(fname, canonical_into_json_resolved(val, lookup)?);
-            Ok(())
+            Ok::<(), ElmdbError>(())
         })?;
     } else {
         for (fid, val) in r.fields {
@@ -3599,18 +3559,39 @@ mod stack3_protocol_tests {
     fn single_pass_materialize_query_answer_matches_canonical_into_json_across_all_variants() {
         let mut schema = fuzz_representative_schema();
         let item_tid = schema.type_by_name("Item").unwrap().id;
-        // Add an archived field to exercise 3-tier resolution (Active > Extra > Archived).
-        let archived_fid = FieldId(99);
+        // Exercise full 3-tier resolution (Active > Extra > Archived(highest FieldId)), including:
+        // - an unset active field (`unset_active`) with shadowed archived & extra values,
+        // - an active field (`s`) shadowing both extra & archived entries of the same name,
+        // - an extra field (`extra_wins`) shadowing an archived field,
+        // - two archived fields with the same name (`dup_archived`), where higher FieldId wins,
+        // - an unshadowed archived field (`old_field`).
+        let archived_old_fid = FieldId(95);
+        let archived_dup_low_fid = FieldId(96);
+        let archived_dup_high_fid = FieldId(97);
+        let archived_extra_wins_fid = FieldId(98);
+        let archived_unset_active_fid = FieldId(99);
+        let archived_s_fid = FieldId(100);
+        let unset_active_fid = FieldId(101);
         let active_s_fid = schema.type_by_name("Item").unwrap().field_by_name("s").unwrap().id;
         if let Some(td) = schema.types.iter_mut().find(|t| t.id == item_tid) {
-            td.fields.push(elmdb_engine::FieldDef {
-                id: archived_fid,
-                name: "old_field".into(),
-                kind: FieldKind::String,
-                optional: true,
-                nullable: true,
-                archived: true,
-            });
+            for (id, name, archived) in [
+                (archived_old_fid, "old_field", true),
+                (archived_dup_low_fid, "dup_archived", true),
+                (archived_dup_high_fid, "dup_archived", true),
+                (archived_extra_wins_fid, "extra_wins", true),
+                (archived_unset_active_fid, "unset_active", true),
+                (archived_s_fid, "s", true),
+                (unset_active_fid, "unset_active", false),
+            ] {
+                td.fields.push(elmdb_engine::FieldDef {
+                    id,
+                    name: name.into(),
+                    kind: FieldKind::String,
+                    optional: true,
+                    nullable: true,
+                    archived,
+                });
+            }
         }
 
         let plan = compile_query_spec(
@@ -3628,9 +3609,17 @@ mod stack3_protocol_tests {
         let make_row = |tid: TypeId| {
             let mut fields = BTreeMap::new();
             fields.insert(active_s_fid, CanonicalValue::String("active-val".into()));
-            fields.insert(archived_fid, CanonicalValue::String("archived-val".into()));
+            fields.insert(archived_old_fid, CanonicalValue::String("archived-val".into()));
+            // Poison refs (777..=781) on every shadowed tier: lookup errors if any loser is ever resolved!
+            fields.insert(archived_dup_low_fid, CanonicalValue::EntityRef(777));
+            fields.insert(archived_dup_high_fid, CanonicalValue::String("higher-archived".into()));
+            fields.insert(archived_extra_wins_fid, CanonicalValue::EntityRef(778));
+            fields.insert(archived_unset_active_fid, CanonicalValue::EntityRef(779));
+            fields.insert(archived_s_fid, CanonicalValue::EntityRef(780));
             let mut extra = BTreeMap::new();
-            extra.insert("s".into(), CanonicalValue::String("shadowed-by-active".into()));
+            extra.insert("s".into(), CanonicalValue::EntityRef(781));
+            extra.insert("unset_active".into(), CanonicalValue::EntityRef(782));
+            extra.insert("extra_wins".into(), CanonicalValue::String("from-extra".into()));
             extra.insert(
                 "dyn_obj".into(),
                 CanonicalValue::Object(vec![
@@ -3656,10 +3645,26 @@ mod stack3_protocol_tests {
             }
         };
 
+        // Unknown-type fallback row without poison refs (unknown types have no schema shadowing).
+        let make_unknown_type_row = || {
+            let mut fields = BTreeMap::new();
+            fields.insert(active_s_fid, CanonicalValue::EntityRef(10));
+            let mut extra = BTreeMap::new();
+            extra.insert("k".into(), CanonicalValue::DanglingRef("d-unk".into()));
+            elmdb_query::ProjectedRow {
+                key: EntityKey(2),
+                id: "Unknown-2".into(),
+                type_id: TypeId(999),
+                trashed: false,
+                fields,
+                extra,
+            }
+        };
+
         let make_variants = || -> Vec<QueryResult> {
             vec![
                 QueryResult::Ids(vec![EntityKey(10), EntityKey(10), EntityKey(999)]),
-                QueryResult::Rows(vec![make_row(item_tid), make_row(TypeId(999))]),
+                QueryResult::Rows(vec![make_row(item_tid), make_unknown_type_row()]),
                 QueryResult::Hits(vec![elmdb_query::HitOutput {
                     key: EntityKey(10),
                     score: 1.25,
@@ -3691,20 +3696,46 @@ mod stack3_protocol_tests {
             match ek.0 {
                 10 => Ok(Some("Target-10".into())),
                 20 => Ok(Some("Target-20".into())),
+                777..=782 => Err(ElmdbError::new(
+                    ErrorCode::Internal,
+                    format!("shadowed field ref {} must never be resolved", ek.0),
+                )),
                 _ => Ok(None),
             }
         };
+
+        // Direct parity check against `elmdb_engine::resolve_row_fields_parts`.
+        let sample = make_row(item_tid);
+        let item_td = schema.type_by_id(item_tid).unwrap();
+        let expected_canonical_fields = elmdb_engine::resolve_row_fields_parts(item_td, &sample.fields, &sample.extra);
+        assert_eq!(expected_canonical_fields.get("s"), Some(&CanonicalValue::String("active-val".into())));
+        assert_eq!(expected_canonical_fields.get("old_field"), Some(&CanonicalValue::String("archived-val".into())));
+        assert_eq!(expected_canonical_fields.get("extra_wins"), Some(&CanonicalValue::String("from-extra".into())));
+        assert_eq!(
+            expected_canonical_fields.get("dup_archived"),
+            Some(&CanonicalValue::String("higher-archived".into()))
+        );
+        assert!(
+            !expected_canonical_fields.contains_key("unset_active"),
+            "unset active field must not be resurrected from archived or extra"
+        );
 
         let direct_inputs = make_variants();
         let canonical_inputs = make_variants();
         for (r1, r2) in direct_inputs.into_iter().zip(canonical_inputs) {
             let direct = materialize_query_answer(&schema, &plan, r1, Some(&explain), None, resolve).unwrap();
             let canon = materialize_query_answer_canonical(&schema, &plan, r2, Some(&explain), None, resolve).unwrap();
-            if let CanonicalQueryAnswerBody::Rows { ref rows } = canon.body
-                && let Some(CanonicalValue::Object(entries)) = rows[0].fields.get("dyn_obj")
-            {
-                assert!(entries.contains(&("dangling".into(), CanonicalValue::String("gone-1".into()))));
-                assert!(entries.contains(&("ref_a".into(), CanonicalValue::String("Target-10".into()))));
+            if let CanonicalQueryAnswerBody::Rows { ref rows } = canon.body {
+                assert_eq!(rows[0].fields.get("s"), Some(&CanonicalValue::String("active-val".into())));
+                assert_eq!(rows[0].fields.get("old_field"), Some(&CanonicalValue::String("archived-val".into())));
+                assert_eq!(rows[0].fields.get("extra_wins"), Some(&CanonicalValue::String("from-extra".into())));
+                assert_eq!(rows[0].fields.get("dup_archived"), Some(&CanonicalValue::String("higher-archived".into())));
+                assert!(!rows[0].fields.contains_key("unset_active"));
+                assert_eq!(rows[0].fields.len(), expected_canonical_fields.len());
+                if let Some(CanonicalValue::Object(entries)) = rows[0].fields.get("dyn_obj") {
+                    assert!(entries.contains(&("dangling".into(), CanonicalValue::String("gone-1".into()))));
+                    assert!(entries.contains(&("ref_a".into(), CanonicalValue::String("Target-10".into()))));
+                }
             }
             let via_canon = canon.into_json();
             assert_eq!(serde_json::to_value(&direct).unwrap(), serde_json::to_value(&via_canon).unwrap());
