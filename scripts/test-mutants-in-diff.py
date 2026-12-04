@@ -595,5 +595,127 @@ class CfgParsingTests(unittest.TestCase):
         self.assertEqual(mid.compiled_out_text(src, "windows"), {2, 3, 4, 6})
 
 
+class TwoStageSamplingAndPlanTests(unittest.TestCase):
+    def test_build_mutants_command_lib_only_and_copy_target(self):
+        cmd_s1 = mid.build_mutants_command(
+            "2", Path("out/elmdb-storage/stage1"), ["--config", "s1.toml"], [],
+            "elmdb-storage", ["--features", "elmdb-storage/diagnostics"],
+            lib_only=True, copy_target=True,
+        )
+        self.assertIn("--copy-target", cmd_s1)
+        self.assertEqual(cmd_s1[cmd_s1.index("--copy-target") + 1], "true")
+        self.assertEqual(cmd_s1.count("--test-package"), 1)
+        self.assertIn("elmdb-storage", cmd_s1)
+        self.assertNotIn("elmdb-sim", cmd_s1)
+        self.assertEqual(cmd_s1[-3:], ["--", "--lib", "--no-tests=pass"])
+
+        cmd_s2 = mid.build_mutants_command(
+            "2", Path("out/elmdb-storage"), ["--config", "s2.toml"], [],
+            "elmdb-storage", [], lib_only=False, copy_target=True,
+        )
+        self.assertIn("elmdb-sim", cmd_s2)
+        self.assertIn("elmdb", cmd_s2)
+        self.assertNotIn("--lib", cmd_s2)
+
+    def test_supports_two_stage(self):
+        self.assertTrue(mid.supports_two_stage("elmdb-storage", ["lib"]))
+        self.assertTrue(mid.supports_two_stage("elmdb-vec", ["lib", "test"]))
+        self.assertTrue(mid.supports_two_stage("elmdb", ["bench", "lib", "test"]))
+        self.assertFalse(mid.supports_two_stage("elmdb-cli", ["bin", "test"]))
+        self.assertFalse(mid.supports_two_stage("elmdb-node", ["cdylib", "custom-build"]))
+        self.assertFalse(mid.supports_two_stage("unknown-leaf", ["lib"]))
+
+    def test_stratified_sample_preserves_every_crate_and_determinism(self):
+        per_crate = {
+            "elmdb-a": [f"a:{i}" for i in range(100)],
+            "elmdb-b": [f"b:{i}" for i in range(20)],
+            "elmdb-c": ["c:0"],
+            "elmdb-empty": [],
+        }
+        # Exhaustive when max_mutants == 0 or total <= max_mutants
+        self.assertEqual(mid.stratified_sample(per_crate, 0, seed="s1"), per_crate)
+        self.assertEqual(mid.stratified_sample(per_crate, 200, seed="s1"), per_crate)
+
+        # Capped sampling: exact total, every non-empty crate >= 1, deterministic per seed
+        s1 = mid.stratified_sample(per_crate, 15, seed="deadbeef")
+        s2 = mid.stratified_sample(per_crate, 15, seed="deadbeef")
+        self.assertEqual(s1, s2)
+        self.assertEqual(sum(len(v) for v in s1.values()), 15)
+        self.assertGreaterEqual(len(s1["elmdb-a"]), 1)
+        self.assertGreaterEqual(len(s1["elmdb-b"]), 1)
+        self.assertEqual(s1["elmdb-c"], ["c:0"])
+        self.assertEqual(s1["elmdb-empty"], [])
+
+        # Fewer slots than touched crates still yields exact count deterministically
+        tiny = mid.stratified_sample(per_crate, 2, seed="deadbeef")
+        self.assertEqual(sum(len(v) for v in tiny.values()), 2)
+
+    def test_assign_global_shard_balances_across_single_mutant_crates(self):
+        per_crate = {"c0": ["m0"], "c1": ["m1"], "c2": ["m2"], "c3": ["m3"]}
+        shards = [mid.assign_global_shard(per_crate, f"{k}/4") for k in range(4)]
+        counts = [sum(len(v) for v in sh.values()) for sh in shards]
+        self.assertEqual(counts, [1, 1, 1, 1])
+        combined = sorted(m for sh in shards for v in sh.values() for m in v)
+        self.assertEqual(combined, ["m0", "m1", "m2", "m3"])
+
+        for bad in ("1", "-1/4", "4/4", "0/0", "x/y"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    mid.parse_shard_spec(bad)
+
+    def test_compute_plan_dynamic_sharding_and_sampling(self):
+        empty = mid.compute_plan({"a": []}, max_mutants=150, per_shard=20, max_shards=8)
+        self.assertEqual(empty["shard_count"], 0)
+        self.assertEqual(empty["shards"], [])
+        self.assertFalse(empty["sampled"])
+
+        small = mid.compute_plan({"a": [f"a:{i}" for i in range(35)]}, max_mutants=150, per_shard=20, max_shards=8)
+        self.assertEqual(small["total"], 35)
+        self.assertEqual(small["effective"], 35)
+        self.assertFalse(small["sampled"])
+        self.assertEqual(small["shard_count"], 2)
+        self.assertEqual(small["shards"], [0, 1])
+
+        huge = mid.compute_plan(
+            {"a": [f"a:{i}" for i in range(600)], "b": [f"b:{i}" for i in range(400)]},
+            max_mutants=150, per_shard=20, max_shards=8, seed="abc",
+        )
+        self.assertEqual(huge["total"], 1000)
+        self.assertEqual(huge["effective"], 150)
+        self.assertTrue(huge["sampled"])
+        self.assertEqual(huge["shard_count"], 8)
+        self.assertEqual(huge["shards"], list(range(8)))
+        self.assertEqual(sum(huge["crates"].values()), 150)
+
+    def test_write_examine_config_valid_toml(self):
+        import tomllib
+        with tempfile.TemporaryDirectory() as d:
+            dest = mid.write_examine_config(
+                'test_tool = "nextest"\nexclude_re = ["foo"]\n',
+                ["crates/elmdb-vec/src/hnsw.rs:42:9: replace fn(a) -> Result<Vec<u8>> with Ok(vec![])"],
+                Path(d) / "run.toml",
+            )
+            parsed = tomllib.loads(dest.read_text(encoding="utf-8"))
+            self.assertEqual(parsed["test_tool"], "nextest")
+            self.assertEqual(parsed["exclude_re"], ["foo"])
+            self.assertEqual(len(parsed["examine_re"]), 1)
+            self.assertTrue(parsed["examine_re"][0].startswith("^"))
+            self.assertTrue(parsed["examine_re"][0].endswith("$"))
+
+    def test_parse_args_new_flags(self):
+        parsed = mid.parse_args([
+            "origin/main", "2", "--plan", "--max-mutants", "150", "--seed", "abc",
+            "--per-shard", "20", "--max-shards", "8", "--copy-target", "--single-stage", "--shard", "1/4",
+        ])
+        self.assertTrue(parsed.plan)
+        self.assertEqual(parsed.max_mutants, 150)
+        self.assertEqual(parsed.seed, "abc")
+        self.assertEqual(parsed.per_shard, 20)
+        self.assertEqual(parsed.max_shards, 8)
+        self.assertTrue(parsed.copy_target)
+        self.assertTrue(parsed.single_stage)
+        self.assertEqual(parsed.shard, "1/4")
+
+
 if __name__ == "__main__":
     unittest.main()

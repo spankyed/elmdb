@@ -36,9 +36,12 @@ platform, and a Windows run takes only code compiled on Windows alone. macOS-onl
 (`docs/architecture/testing.md`, Mutation testing).
 """
 import argparse
+import hashlib
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
+import random
 import re
 import shutil
 import subprocess
@@ -820,22 +823,172 @@ def validate_test_filter_scope(crate_files, test_filter):
         )
 
 
-def build_mutants_command(jobs, out_dir, selection, chosen, crate_name, with_features, test_filter=None):
+def parse_shard_spec(shard_spec):
+    """Parse `K/N` shard syntax (0-indexed `0 <= K < N`) into `(k, n)`."""
+    parts = shard_spec.split("/")
+    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        raise ValueError(f"--shard {shard_spec!r} must have the form K/N with 0 <= K < N")
+    k, n = int(parts[0]), int(parts[1])
+    if n <= 0 or k < 0 or k >= n:
+        raise ValueError(f"--shard {shard_spec!r} must have 0 <= K < N and N > 0")
+    return k, n
+
+
+def stratified_sample(per_crate, max_mutants, seed="default"):
+    """Deterministically sample up to `max_mutants` across crates in `per_crate`.
+
+    When `total <= max_mutants` or `max_mutants <= 0`, returns a shallow copy of all mutants
+    (exhaustive). Otherwise allocates proportional per-crate quotas (guaranteeing at least 1 mutant
+    from every non-empty crate whenever `max_mutants >= len(non_empty)`) and samples deterministically
+    using `seed`.
+    """
+    ordered_crates = sorted(per_crate)
+    non_empty = [c for c in ordered_crates if per_crate[c]]
+    total = sum(len(per_crate[c]) for c in non_empty)
+    if max_mutants <= 0 or total <= max_mutants:
+        return {c: list(per_crate[c]) for c in ordered_crates}
+
+    quotas = {c: 0 for c in non_empty}
+    if max_mutants < len(non_empty):
+        # Fewer slots than touched crates: pick `max_mutants` crates deterministically by hash(seed, crate).
+        ranked = sorted(
+            non_empty,
+            key=lambda c: hashlib.sha256(f"{seed}:{c}".encode("utf-8")).hexdigest(),
+        )
+        for c in ranked[:max_mutants]:
+            quotas[c] = 1
+    else:
+        # Proportional floor with minimum 1 per non-empty crate, then distribute remainder by largest fraction.
+        remainders = []
+        allocated = 0
+        for c in non_empty:
+            exact = max_mutants * len(per_crate[c]) / total
+            base = max(1, min(len(per_crate[c]), int(math.floor(exact))))
+            quotas[c] = base
+            allocated += base
+            remainders.append((exact - base, len(per_crate[c]), c))
+        # If the minimum-1 floor pushed `allocated` above `max_mutants`, trim from the largest quotas (> 1).
+        while allocated > max_mutants:
+            trimmable = sorted((quotas[c], c) for c in non_empty if quotas[c] > 1)
+            if not trimmable:
+                break
+            _, c = trimmable[-1]
+            quotas[c] -= 1
+            allocated -= 1
+        # Distribute remaining slots to crates with highest fractional remainder and remaining capacity.
+        remainders.sort(key=lambda item: (-item[0], -item[1], item[2]))
+        while allocated < max_mutants:
+            progressed = False
+            for _, _, c in remainders:
+                if allocated >= max_mutants:
+                    break
+                if quotas[c] < len(per_crate[c]):
+                    quotas[c] += 1
+                    allocated += 1
+                    progressed = True
+            if not progressed:
+                break
+
+    sampled = {}
+    for c in ordered_crates:
+        items = list(per_crate[c])
+        q = quotas.get(c, 0)
+        if q <= 0:
+            sampled[c] = []
+        elif q >= len(items):
+            sampled[c] = items
+        else:
+            rng_seed = hashlib.sha256(f"{seed}:{c}".encode("utf-8")).digest()
+            rng = random.Random(rng_seed)
+            indices = sorted(rng.sample(range(len(items)), q))
+            sampled[c] = [items[i] for i in indices]
+    return sampled
+
+
+def assign_global_shard(per_crate, shard_spec):
+    """Distribute `(crate, mutant)` globally round-robin across `N` shards and return shard `K`'s map."""
+    if not shard_spec:
+        return {c: list(mutants) for c, mutants in per_crate.items()}
+    k, n = parse_shard_spec(shard_spec)
+    out = {c: [] for c in per_crate}
+    idx = 0
+    for c in sorted(per_crate):
+        for mutant in per_crate[c]:
+            if idx % n == k:
+                out[c].append(mutant)
+            idx += 1
+    return out
+
+
+def compute_plan(per_crate, max_mutants=0, per_shard=20, max_shards=8, seed="default"):
+    """Compute a dynamic sharding and sampling plan for CI without running builds."""
+    total = sum(len(v) for v in per_crate.values())
+    selected = stratified_sample(per_crate, max_mutants, seed=seed)
+    effective = sum(len(v) for v in selected.values())
+    if effective == 0:
+        shard_count = 0
+    else:
+        shard_count = max(1, min(max_shards, math.ceil(effective / max(1, per_shard))))
+    return {
+        "total": total,
+        "effective": effective,
+        "sampled": total > effective,
+        "shard_count": shard_count,
+        "shards": list(range(shard_count)),
+        "crates": {c: len(v) for c, v in sorted(selected.items()) if v},
+    }
+
+
+def supports_two_stage(crate_name, target_kinds):
+    """Whether `crate_name` benefits from a fast `--lib` Stage 1 before running integration/downstream suites."""
+    kinds = set(target_kinds)
+    return "lib" in kinds and ("test" in kinds or bool(LAYERED_TEST_PACKAGES.get(crate_name)))
+
+
+def write_examine_config(base_config_text, mutants, dest_path):
+    """Write a cargo-mutants TOML config combining `base_config_text` with exact `examine_re` entries."""
+    patterns = ",\n".join(f"    {json.dumps('^' + re.escape(m) + '$')}" for m in mutants)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    text = base_config_text.rstrip() + f"\nexamine_re = [\n{patterns}\n]\n"
+    dest_path.write_text(text, encoding="utf-8")
+    return dest_path
+
+
+def build_mutants_command(
+    jobs,
+    out_dir,
+    selection,
+    chosen,
+    crate_name,
+    with_features,
+    test_filter=None,
+    *,
+    lib_only=False,
+    copy_target=False,
+):
     """Assemble the `cargo mutants` argv for one crate."""
-    suite_args = ["--", "-E", test_filter] if test_filter is not None else SUITE_ARGS.get(crate_name, [])
-    test_packages = ["--test-package", crate_name]
-    for extra_pkg in LAYERED_TEST_PACKAGES.get(crate_name, ()):
-        test_packages.extend(["--test-package", extra_pkg])
+    if lib_only:
+        suite_args = ["--", "--lib", "--no-tests=pass"]
+        test_packages = ["--test-package", crate_name]
+    else:
+        suite_args = ["--", "-E", test_filter] if test_filter is not None else SUITE_ARGS.get(crate_name, [])
+        test_packages = ["--test-package", crate_name]
+        for extra_pkg in LAYERED_TEST_PACKAGES.get(crate_name, ()):
+            test_packages.extend(["--test-package", extra_pkg])
+    copy_args = ["--copy-target", "true"] if copy_target else []
     return [
         "cargo", "mutants", "-j", jobs, "-o", str(out_dir),
+        *copy_args,
         *selection, *chosen,
         *test_packages, *with_features, *suite_args,
     ]
 
 
-def format_scope_summary(args):
+def format_scope_summary(args, *, sampled_info=None):
     """Describe what a run mutated for console output and the GitHub Actions step summary."""
     parts = ["Windows-only code" if args.windows_only else "the change"]
+    if sampled_info and sampled_info.get("sampled"):
+        parts.append(f"sampled {sampled_info['effective']}/{sampled_info['total']}")
     if args.shard:
         parts.append(f"shard {args.shard}")
     if args.files:
@@ -851,6 +1004,17 @@ def lines_of(path):
     return path.read_text().splitlines() if path.exists() else []
 
 
+def _collect_damaged(results_dir):
+    found = []
+    outcomes_path = results_dir / "outcomes.json"
+    if outcomes_path.exists():
+        for outcome in json.loads(outcomes_path.read_text())["outcomes"]:
+            log = results_dir / outcome.get("log_path", "")
+            if outcome["summary"] == "Unviable" and log.is_file() and DAMAGED.search(log.read_text(errors="replace")):
+                found.append(outcome["scenario"]["Mutant"]["name"])
+    return found
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("base")
@@ -863,6 +1027,17 @@ def parse_args(argv=None):
     parser.add_argument("--re", dest="patterns", action="append", default=[],
                         help="pass --re PATTERN to cargo-mutants (cannot be combined with --windows-only)")
     parser.add_argument("--test-filter", help="cargo-nextest -E filter expression to run instead of the default suite filter")
+    parser.add_argument("--plan", action="store_true",
+                        help="list in-scope mutants, print dynamic sharding/sampling JSON plan, and exit without building")
+    parser.add_argument("--max-mutants", type=int, default=0,
+                        help="cap total mutants via deterministic stratified sampling across crates (0 = exhaustive)")
+    parser.add_argument("--seed", default="default", help="deterministic seed for --max-mutants stratified sampling")
+    parser.add_argument("--per-shard", type=int, default=20, help="target mutants per runner shard in --plan mode")
+    parser.add_argument("--max-shards", type=int, default=8, help="maximum runner shards in --plan mode")
+    parser.add_argument("--copy-target", action="store_true",
+                        help="pass --copy-target true to cargo-mutants to reuse a pre-warmed target/ directory")
+    parser.add_argument("--single-stage", action="store_true",
+                        help="run full crate + layered suites on every mutant instead of two-stage (--lib then survivors)")
     args = parser.parse_args(argv)
     if args.windows_only and args.patterns:
         parser.error("--re cannot be combined with --windows-only (cargo-mutants ORs multiple --re filters)")
@@ -872,7 +1047,37 @@ def parse_args(argv=None):
         parser.error("--re must not be empty")
     if args.test_filter is not None and not args.test_filter.strip():
         parser.error("--test-filter must not be empty")
+    if args.max_mutants < 0:
+        parser.error("--max-mutants must be >= 0")
+    if args.per_shard <= 0:
+        parser.error("--per-shard must be > 0")
+    if args.max_shards <= 0:
+        parser.error("--max-shards must be > 0")
+    if args.shard:
+        try:
+            parse_shard_spec(args.shard)
+        except ValueError as err:
+            parser.error(str(err))
     return args
+
+
+def _list_crate_mutants(base_config_path, diff_path, files, platform_args, re_args, with_features, env):
+    res = subprocess.run(
+        [
+            "cargo", "mutants", "--colors", "never", "--list",
+            "--config", str(base_config_path),
+            "--in-diff", str(diff_path),
+            *(arg for file in files for arg in ("--file", file)),
+            *platform_args, *re_args, *with_features,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        sys.stderr.write(res.stderr)
+        sys.exit(f"cargo-mutants --list failed with exit code {res.returncode}")
+    return [line for line in res.stdout.splitlines() if line.strip()]
 
 
 def main(argv=None):
@@ -885,13 +1090,15 @@ def main(argv=None):
     change = subprocess.check_output(["git", "diff", f"{args.base}...HEAD"])
     # What an earlier run caught holds only for the diff it was caught in
     same_change = diff.exists() and diff.read_bytes() == change
-    if not same_change:
+    if not same_change and not args.plan:
         # Forgotten before the diff is written: a run of the new diff that is stopped before it has kept anything would
         # otherwise find the diff its own on a resume, and the last diff's catches beside it
         for kept in out.glob("*/caught.txt"):
             kept.unlink()
         for results in out.glob("*/mutants.out"):
             shutil.rmtree(results, ignore_errors=True)
+        for stage1 in out.glob("*/stage1"):
+            shutil.rmtree(stage1, ignore_errors=True)
     diff.write_bytes(change)
     changed = subprocess.check_output(["git", "diff", "--name-only", f"{args.base}...HEAD"], text=True).split()
 
@@ -909,18 +1116,30 @@ def main(argv=None):
         platform_args = [arg for path, numbers in elsewhere.items() for arg in ("--exclude-re", lines_pattern(path, numbers))]
 
     metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"]))
-    crates = sorted((p["name"], Path(p["manifest_path"]).parent.relative_to(root).as_posix(), p["features"])
-                    for p in metadata["packages"])
+    crates = sorted(
+        (
+            p["name"],
+            Path(p["manifest_path"]).parent.relative_to(root).as_posix(),
+            p["features"],
+            sorted({k for t in p.get("targets", []) for k in t.get("kind", [])}),
+        )
+        for p in metadata["packages"]
+    )
     assert crates, "the workspace names no crate"
 
+    crates_3 = [(name, path, features) for name, path, features, _ in crates]
     try:
-        crate_files = select_crate_files(crates, rust, scope, args.files, root=root)
+        crate_files = select_crate_files(crates_3, rust, scope, args.files, root=root)
         validate_test_filter_scope(crate_files, args.test_filter)
     except ValueError as error:
         sys.exit(str(error))
     has_work = any(crate_files.values())
 
-    if has_work and not os.environ.get("CI"):
+    if args.plan and not has_work:
+        print(json.dumps({"total": 0, "effective": 0, "sampled": False, "shard_count": 0, "shards": [], "crates": {}}))
+        return
+
+    if has_work and not args.plan and not os.environ.get("CI"):
         tmp_dir = tempfile.gettempdir()
         swept = sweep_orphaned_copies(Path(tmp_dir))
         if swept:
@@ -933,64 +1152,155 @@ def main(argv=None):
     # cargo-mutants builds each job's copy of the tree in a directory of its own; a CARGO_TARGET_DIR from the caller would
     # put every copy's build in one, where a job can run another's test binary and report a caught mutant as missed
     env = {key: value for key, value in os.environ.items() if key != "CARGO_TARGET_DIR"}
-    # The committed configuration with the exclusions the source's `// mutant-skip:` comments make, which are in no file
-    # cargo-mutants reads by itself; the task prints where it wrote it. A change with nothing in scope runs nothing below,
-    # and doesn't build the task to find that out
-    configuration = [] if not has_work else [
-        "--config", subprocess.check_output(["cargo", "xtask", "mutant-exclusions"], text=True).strip()]
-    sharding = ["--shard", args.shard] if args.shard else []
+    base_config_path = (
+        Path(subprocess.check_output(["cargo", "xtask", "mutant-exclusions"], text=True).strip())
+        if has_work
+        else None
+    )
+    base_config_text = base_config_path.read_text(encoding="utf-8") if base_config_path is not None else ""
     re_args = [arg for pattern in args.patterns for arg in ("--re", pattern)]
 
-    missed, timeouts, damaged = [], [], []
-    for name, _, features in crates:
-        files = crate_files[name]
-        if not files:
-            continue
-        # A crate's optional diagnostics/failpoints code is compiled only with its feature enabled, so
-        # mutants of those crates build and test with the feature(s) turned on.
+    crate_features_args = {}
+    for name, _, features, _ in crates:
         feat_args = []
         if "diagnostics" in features:
             feat_args.append(f"{name}/diagnostics")
         if "failpoints" in features:
             feat_args.append("failpoints")
-        with_features = ["--features", ",".join(feat_args)] if feat_args else []
+        crate_features_args[name] = ["--features", ",".join(feat_args)] if feat_args else []
+
+    # List exact in-scope mutants per touched crate (~0.2s/crate, zero compilation) so planning,
+    # stratified sampling, global round-robin sharding, and two-stage execution all operate over one exact list.
+    per_crate_all = {}
+    if has_work:
+        for name, _, _, _ in crates:
+            files = crate_files[name]
+            if not files:
+                continue
+            per_crate_all[name] = _list_crate_mutants(
+                base_config_path, diff, files, platform_args, re_args, crate_features_args[name], env
+            )
+
+    if args.plan:
+        plan = compute_plan(
+            per_crate_all,
+            max_mutants=args.max_mutants,
+            per_shard=args.per_shard,
+            max_shards=args.max_shards,
+            seed=args.seed,
+        )
+        print(json.dumps(plan))
+        return
+
+    plan_info = compute_plan(
+        per_crate_all,
+        max_mutants=args.max_mutants,
+        per_shard=args.per_shard,
+        max_shards=args.max_shards,
+        seed=args.seed,
+    )
+    selected_by_crate = stratified_sample(per_crate_all, args.max_mutants, seed=args.seed)
+    assigned_by_crate = assign_global_shard(selected_by_crate, args.shard)
+    if plan_info["sampled"]:
+        print(
+            f"Sampled {plan_info['effective']} of {plan_info['total']} mutants "
+            f"(seed {args.seed}; full exhaustive sweep runs post-merge on main)",
+            flush=True,
+        )
+
+    missed, timeouts, damaged = [], [], []
+    for name, _, _, target_kinds in crates:
+        files = crate_files[name]
+        assigned = assigned_by_crate.get(name, [])
+        if not files or not assigned:
+            continue
+        with_features = crate_features_args[name]
         results = out / name / "mutants.out"
-        # Every mutant a run of this diff caught, the last run's among them, which a run that was stopped never added
+        stage1_dir = out / name / "stage1"
         kept = out / name / "caught.txt"
         caught = set(lines_of(kept) + lines_of(results / "caught.txt")) if same_change else set()
-        selection = [*configuration, "--in-diff", str(diff), *(arg for file in files for arg in ("--file", file))]
-        chosen = [*sharding, *platform_args, *re_args]
         if args.resume and caught:
-            # The mutants this run would test, less those caught: named one by one, since a share of what is left is not
-            # what is left of a share
-            listed = subprocess.check_output(
-                ["cargo", "mutants", "--colors", "never", "--list", *selection, *chosen, *with_features],
-                env=env,
-                text=True,
-            )
-            left = [mutant for mutant in listed.splitlines() if mutant not in caught]
-            print(f"{name}: {len(left)} mutants left of {len(listed.splitlines())}")
-            if not left:
+            assigned = [m for m in assigned if m not in caught]
+            print(f"{name}: {len(assigned)} mutants left", flush=True)
+            if not assigned:
                 continue
-            chosen = [arg for mutant in left for arg in ("--re", f"^{re.escape(mutant)}$")]
-        # A change that holds no mutant of the crate has cargo-mutants write no results, and those an earlier run left
-        # would be read as this one's: what that run caught is already taken, above
-        shutil.rmtree(results, ignore_errors=True)
-        cmd = build_mutants_command(args.jobs, out / name, selection, chosen, name, with_features, args.test_filter)
-        run = subprocess.run(cmd, env=env)
-        kept.parent.mkdir(parents=True, exist_ok=True)
-        kept.write_text("".join(f"{mutant}\n" for mutant in sorted(caught | set(lines_of(results / "caught.txt")))))
-        if run.returncode not in TESTED:
-            sys.exit(f"cargo-mutants failed for {name} with exit code {run.returncode}")
-        for found, file in ((missed, "missed.txt"), (timeouts, "timeout.txt")):
-            found += lines_of(results / file)
-        if (results / "outcomes.json").exists():
-            for outcome in json.loads((results / "outcomes.json").read_text())["outcomes"]:
-                log = results / outcome.get("log_path", "")
-                if outcome["summary"] == "Unviable" and log.is_file() and DAMAGED.search(log.read_text(errors="replace")):
-                    damaged.append(outcome["scenario"]["Mutant"]["name"])
 
-    what = format_scope_summary(args)
+        shutil.rmtree(results, ignore_errors=True)
+        shutil.rmtree(stage1_dir, ignore_errors=True)
+
+        use_two_stage = (
+            not args.single_stage
+            and args.test_filter is None
+            and supports_two_stage(name, target_kinds)
+        )
+        file_args = [arg for file in files for arg in ("--file", file)]
+
+        if use_two_stage:
+            # Stage 1: fast owning-crate `--lib` unit tests only (kills ~85-90% without compiling downstream suites).
+            stage1_cfg = write_examine_config(base_config_text, assigned, out / name / "stage1.toml")
+            stage1_sel = ["--config", str(stage1_cfg), "--in-diff", str(diff), *file_args]
+            cmd1 = build_mutants_command(
+                args.jobs, stage1_dir, stage1_sel, [], name, with_features,
+                lib_only=True, copy_target=args.copy_target,
+            )
+            print(f"[{name}] Stage 1 (--lib unit tests): {len(assigned)} mutant(s)", flush=True)
+            run1 = subprocess.run(cmd1, env=env)
+            if run1.returncode not in TESTED:
+                sys.exit(f"cargo-mutants Stage 1 failed for {name} with exit code {run1.returncode}")
+            s1_out = stage1_dir / "mutants.out"
+            s1_caught = set(lines_of(s1_out / "caught.txt"))
+            s1_missed = lines_of(s1_out / "missed.txt")
+            s1_timeouts = lines_of(s1_out / "timeout.txt")
+            s1_damaged = _collect_damaged(s1_out)
+            timeouts += s1_timeouts
+            damaged += s1_damaged
+
+            if s1_missed:
+                # Stage 2: run full crate + LAYERED_TEST_PACKAGES ONLY on Stage-1 survivors.
+                stage2_cfg = write_examine_config(base_config_text, s1_missed, out / name / "stage2.toml")
+                stage2_sel = ["--config", str(stage2_cfg), "--in-diff", str(diff), *file_args]
+                cmd2 = build_mutants_command(
+                    args.jobs, out / name, stage2_sel, [], name, with_features,
+                    lib_only=False, copy_target=args.copy_target,
+                )
+                print(
+                    f"[{name}] Stage 2 (full + layered suites): {len(s1_missed)} Stage-1 survivor(s) "
+                    f"(Stage 1 caught {len(s1_caught)})",
+                    flush=True,
+                )
+                run2 = subprocess.run(cmd2, env=env)
+                if run2.returncode not in TESTED:
+                    sys.exit(f"cargo-mutants Stage 2 failed for {name} with exit code {run2.returncode}")
+                s2_caught = set(lines_of(results / "caught.txt"))
+                missed += lines_of(results / "missed.txt")
+                timeouts += lines_of(results / "timeout.txt")
+                damaged += _collect_damaged(results)
+                all_caught = caught | s1_caught | s2_caught
+            else:
+                print(
+                    f"[{name}] Stage 1 caught all {len(s1_caught)} viable mutant(s); skipping Stage 2",
+                    flush=True,
+                )
+                all_caught = caught | s1_caught
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            kept.write_text("".join(f"{mutant}\n" for mutant in sorted(all_caught)))
+        else:
+            run_cfg = write_examine_config(base_config_text, assigned, out / name / "run.toml")
+            selection = ["--config", str(run_cfg), "--in-diff", str(diff), *file_args]
+            cmd = build_mutants_command(
+                args.jobs, out / name, selection, [], name, with_features, args.test_filter,
+                lib_only=False, copy_target=args.copy_target,
+            )
+            run = subprocess.run(cmd, env=env)
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            kept.write_text("".join(f"{mutant}\n" for mutant in sorted(caught | set(lines_of(results / "caught.txt")))))
+            if run.returncode not in TESTED:
+                sys.exit(f"cargo-mutants failed for {name} with exit code {run.returncode}")
+            for found, file in ((missed, "missed.txt"), (timeouts, "timeout.txt")):
+                found += lines_of(results / file)
+            damaged += _collect_damaged(results)
+
+    what = format_scope_summary(args, sampled_info=plan_info)
     if not has_work and args.windows_only:
         print("No Windows-only code matched the --file filter" if args.files
               else "The change holds no Windows-only code to mutate")
@@ -1015,6 +1325,11 @@ def main(argv=None):
             written.write(
                 f"## Mutants in {what}\n\n{len(missed)} missed, {len(timeouts)} timeouts, {len(damaged)} untested\n\n"
             )
+            if plan_info["sampled"]:
+                written.write(
+                    f"> Deterministic stratified sample of **{plan_info['effective']} / {plan_info['total']}** mutants "
+                    f"(seed `{args.seed}`). Exhaustive mutation sweep runs asynchronously on `main`.\n\n"
+                )
             for heading, lines in (("Missed", missed), ("Untested", damaged), ("Timeouts", timeouts)):
                 if lines:
                     written.write(f"### {heading}\n\n" + "".join(f"- `{line}`\n" for line in lines) + "\n")

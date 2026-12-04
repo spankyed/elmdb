@@ -1,0 +1,208 @@
+name: main mutants
+
+# Asynchronous exhaustive mutation sweep on `main` (push + weekly schedule + manual dispatch).
+#
+# Oversized PRs (> 150 mutants) run a fast deterministic stratified sample on the PR gate so PR CI stays
+# under ~15 minutes; this workflow runs the full exhaustive diff sweep off the critical path, attributes
+# any survivor to the exact commit in a single tracked GitHub issue labelled `mutants`, auto-closes that
+# issue once every mutant is caught, and `.github/workflows/release.yml` blocks `v*` release tags while
+# any `mutants` or `mutants-model` issue remains open.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '37 5 * * 0'
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Base ref or commit to diff against HEAD (defaults to HEAD~1)
+        required: false
+        default: ''
+      files:
+        description: Optional space-separated Rust file paths or globs forwarded as --file filters
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-main-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    name: plan exhaustive main mutants
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      base: ${{ steps.plan.outputs.base }}
+      shards: ${{ steps.plan.outputs.shards }}
+      shard_count: ${{ steps.plan.outputs.shard_count }}
+      total: ${{ steps.plan.outputs.total }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - id: base
+        env:
+          INPUT_BASE: ${{ inputs.base }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_BASE" ]; then
+            base="$INPUT_BASE"
+          elif [ "$GITHUB_EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            base="$PUSH_BEFORE"
+          elif [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+            week_ago=$(git rev-list -n 1 --before="7 days ago" HEAD || true)
+            base="${week_ago:-HEAD~1}"
+          else
+            base="HEAD~1"
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          if git diff --name-only "$base...HEAD" -- '*.rs' | grep -q .; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.base.outputs.rust == 'true'
+        run: rustup show active-toolchain
+      - if: steps.base.outputs.rust == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - if: steps.base.outputs.rust == 'true'
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        with:
+          tool: cargo-mutants@27.1.0
+      - id: plan
+        env:
+          BASE: ${{ steps.base.outputs.base }}
+          MUTANT_FILES: ${{ inputs.files }}
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.base.outputs.rust }}" != "true" ]; then
+            echo "base=$BASE" >> "$GITHUB_OUTPUT"
+            echo "shards=[0]" >> "$GITHUB_OUTPUT"
+            echo "shard_count=0" >> "$GITHUB_OUTPUT"
+            echo "total=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          args=("$BASE" --plan --max-mutants 0 --per-shard 30 --max-shards 12)
+          if [ -n "$MUTANT_FILES" ]; then
+            read -ra file_globs <<< "$MUTANT_FILES"
+            for glob in "${file_globs[@]}"; do
+              args+=(--file "$glob")
+            done
+          fi
+          plan_json=$(python3 scripts/mutants-in-diff.py "${args[@]}")
+          echo "Plan: $plan_json"
+          PLAN_JSON="$plan_json" BASE="$BASE" python3 - <<'PY'
+          import json, os
+          plan = json.loads(os.environ["PLAN_JSON"])
+          matrix_shards = plan["shards"] if plan["shards"] else [0]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"base={os.environ['BASE']}\n")
+              out.write(f"shards={json.dumps(matrix_shards)}\n")
+              out.write(f"shard_count={plan['shard_count']}\n")
+              out.write(f"total={plan['total']}\n")
+          PY
+
+  sweep:
+    name: exhaustive main mutants (shard ${{ matrix.shard }} of ${{ needs.plan.outputs.shard_count }})
+    needs: [plan]
+    if: needs.plan.outputs.shard_count != '0'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.shards) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      BASE: ${{ needs.plan.outputs.base }}
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: install mold linker
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mold
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        with:
+          tool: cargo-mutants@27.1.0,cargo-nextest@0.9.148
+      - name: pre-warm mutants target directory for --copy-target
+        run: cargo nextest run --cargo-profile mutants --no-run --workspace --lib
+      - env:
+          MUTANT_FILES: ${{ inputs.files }}
+        run: |
+          args=(
+            "$BASE" 2
+            --copy-target
+            --shard "${{ matrix.shard }}/${{ needs.plan.outputs.shard_count }}"
+            --max-mutants 0
+          )
+          if [ -n "$MUTANT_FILES" ]; then
+            read -ra file_globs <<< "$MUTANT_FILES"
+            for glob in "${file_globs[@]}"; do
+              args+=(--file "$glob")
+            done
+          fi
+          python3 scripts/mutants-in-diff.py "${args[@]}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: mutants-main-shard-${{ matrix.shard }}
+          path: target/mutants-in-diff
+          if-no-files-found: ignore
+
+  report:
+    name: main mutants' issue
+    needs: [plan, sweep]
+    if: always() && !cancelled() && needs.plan.outputs.shard_count != '0' && inputs.files == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: mutants-main-shard-*
+          path: reports
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RESULT: ${{ needs.sweep.result }}
+          COMMIT: ${{ github.sha }}
+          BASE: ${{ needs.plan.outputs.base }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -eu
+          open=$(gh issue list --label mutants --state open --json number -q '.[0].number')
+          if [ "$RESULT" = success ]; then
+            if [ -n "$open" ]; then
+              gh issue close "$open" --comment "Every mutant caught on \`$COMMIT\` ($BASE..HEAD): $RUN"
+            fi
+            exit 0
+          fi
+          {
+            echo "Exhaustive main mutation sweep on \`$COMMIT\` (\`$BASE...HEAD\`) found surviving mutants or failed: $RUN"
+            echo
+            for missed in reports/mutants-main-shard-*/*/mutants.out/missed.txt; do
+              if [ -s "$missed" ]; then
+                crate=$(basename "$(dirname "$(dirname "$missed")")")
+                echo "### \`$crate\`"
+                sed 's/^/- `/' "$missed" | sed 's/$/`/'
+                echo
+              fi
+            done
+            echo "A shard that failed with no missed.txt entry ended for another reason; inspect its log in the run."
+          } > body.md
+          gh label create mutants --color B60205 --description "Surviving mutants detected by main mutation sweep" 2>/dev/null || true
+          if [ -n "$open" ]; then
+            gh issue edit "$open" --body-file body.md
+            gh issue comment "$open" --body "Updated on \`$COMMIT\`: $RUN"
+          else
+            gh issue create --label mutants --title "Surviving mutants on main" --body-file body.md
+          fi
