@@ -3,22 +3,24 @@
  *
  * Each test states what an apack consumer actually needs — derived from the live call sites in:
  *   1. `apack-sdk/src/runtime/projections.ts` (`changedSince`, cursors, checkpoints)
- *   2. `apack-host/src/services/index.ts` (`onFoundElsewhere`, `changedElsewhere`, `committedElsewhere`)
- *   3. `apack-host/src/backup/index.ts` (`backup`, `replaceWith`, `reset`, `bulkLoad`)
- *   4. `apack-host/src/database/open.ts` (the open report & open lifecycle)
- *   5. `apack-state/checks/store-elmdb.mts` (`units`, `upsert`, `getRow`, `write`, `findRelations`, `catalog`, `lastCommit`)
+ *   2. `apack-host/src/services/index.ts` (`onFoundElsewhere`, `changedElsewhere`, `replacedElsewhere`)
+ *   3. `apack-host/src/backup/index.ts` & `apack-host/src/services/app-data.ts` (`backup`, `replaceWith`, `clear`, `reset`)
+ *   4. `apack-host/src/database/open.ts` (the open report & unreadable/incompatible files)
+ *   5. `apack-state/checks/store-elmdb.mts` (`units`, `upsert`, `getRow`, `write`, `findRelations`, `catalog`, `lastCommit`, `watch`/`caughtUp`)
  *
  * Contracts satisfied by the current `feat/elmdb-v3` branch run as regular `it(...)` specs.
- * Contracts not yet implemented on `feat/elmdb-v3` are kept active in the suite as
- * `it.fails('[owed to v3] ...')`: they execute against a real `@elmdb/ears` database, fail today
- * for the exact missing capability, and Vitest will require promoting them to `it(...)` as soon
- * as v3 satisfies them.
+ * Contracts owed to v3 use `owed(name, body)`:
+ *   - Missing v3 capabilities throw `OwedToV3` (via `requireMethod` or `assertOwed`).
+ *   - `owed` passes ONLY when `OwedToV3` is thrown.
+ *   - Any real assertion failure, runtime error, or child-process error FAILS the spec loudly.
+ *   - Once v3 satisfies the contract and the body completes cleanly, `owed` FAILS with a prompt
+ *     to promote `owed(...)` to `it(...)`.
  */
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { execFileSync } from 'node:child_process';
-import { createRequire } from 'node:module';
+import { execFileSync, spawn } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   EarsError,
@@ -29,15 +31,68 @@ import {
   type EarsEngine,
   type Schema,
 } from '../src/index.ts';
+import { hasKnownErrorCode } from '../src/errors.ts';
 import {
   createTemporaryDatabases,
   openDatabase,
   openEngine,
 } from '../src/lmdb/index.ts';
 
-const require = createRequire(import.meta.url);
-const nativeElmdbPath = require.resolve('elmdb');
-const clientElmdbPath = require.resolve('elmdb/client');
+/**
+ * Built `@elmdb/ears/database` entrypoint used by child processes, matching how apack's own
+ * external tools (`apack db`, backup helpers) open databases — never coupling to native bindings.
+ */
+const earsDatabaseModuleUrl = pathToFileURL(
+  path.resolve(import.meta.dirname, '..', 'dist', 'lmdb', 'index.js'),
+).href;
+
+// ---------------------------------------------------------------------------
+// Owed-to-v3 harness: passes ONLY on explicit OwedToV3 marker errors
+// ---------------------------------------------------------------------------
+
+class OwedToV3 extends Error {
+  constructor(reason: string) {
+    super(`Owed to v3: ${reason}`);
+    this.name = 'OwedToV3';
+  }
+}
+
+/**
+ * Registers a contract spec that is expected to be owed to v3 today.
+ *
+ * - Passes ONLY if `fn` throws `OwedToV3`.
+ * - Fails with the real error if any assertion, helper, or newly-implemented method throws anything else.
+ * - Fails with a promotion error if `fn` completes cleanly without throwing `OwedToV3`.
+ */
+function owed(name: string, fn: () => void | Promise<void>): void {
+  it(`[owed to v3] ${name}`, async () => {
+    try {
+      await fn();
+    } catch (error) {
+      if (error instanceof OwedToV3) return;
+      throw error;
+    }
+    throw new Error(`Owed contract "${name}" now passes — promote owed(...) to it(...)`);
+  });
+}
+
+function requireMethod<T extends (...args: never[]) => unknown>(
+  surface: object,
+  name: string,
+  reason: string,
+): T {
+  const fn = Reflect.get(surface, name) as unknown;
+  if (typeof fn !== 'function') {
+    throw new OwedToV3(`${reason} (missing ${name})`);
+  }
+  return (fn as (...args: unknown[]) => unknown).bind(surface) as unknown as T;
+}
+
+function assertOwed(condition: boolean, reason: string): void {
+  if (!condition) {
+    throw new OwedToV3(reason);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Minimal consumer capability shapes for contracts owed to v3
@@ -69,39 +124,43 @@ interface CheckpointAdmin {
 interface ElsewhereAdmin {
   onFoundElsewhere(listener: () => void): () => void;
   changedElsewhere(): boolean;
-  committedElsewhere(): boolean;
-  replacedElsewhere(): number | undefined;
-  adoptReplacement(epoch: number): boolean;
+  replacedElsewhere(): unknown;
+  adoptReplacement(token?: unknown): boolean;
 }
 
 interface LiveLifecycleAdmin {
   replaceWith(sourceDir: string): void;
+  clear(): void;
+}
+
+interface ResettableDatabase {
   reset(): void;
-  bulkLoad(rows: ReadonlyArray<{ readonly typeName: string; readonly id: string; readonly fields: Record<string, unknown> }>): void;
 }
 
 interface UpsertEngine {
-  upsert(typeName: string, externalId: string, fields: Record<string, unknown>): string;
+  upsert(typeName: string, row: Record<string, unknown>): unknown;
 }
 
-interface WatchCatchUpHandle {
+interface ClosureWatchHandle {
+  stop(): void;
   caughtUp(options?: { readonly soon?: boolean }): Promise<void>;
 }
 
-/**
- * Probes an `@elmdb/ears` surface for a consumer capability owed to v3.
- * Fails cleanly inside `it.fails(...)` when absent; once v3 implements the method,
- * returns the bound function so the full behavioral contract below executes live.
- */
-function requireMethod<T extends (...args: never[]) => unknown>(
-  surface: object,
-  name: string,
-  reason: string,
-): T {
-  const fn = Reflect.get(surface, name) as unknown;
-  expect(typeof fn, `Owed to v3: ${reason} (missing ${name})`).toBe('function');
-  return (fn as (...args: unknown[]) => unknown).bind(surface) as unknown as T;
+interface ClosureWatchEngine {
+  watch<T>(read: () => T, heard: (value: T, commit: number) => void): ClosureWatchHandle;
 }
+
+interface OpenReportConsumer {
+  readonly restored?: { readonly sequence: number | null } | null;
+  readonly notBorneOut?: boolean;
+}
+
+interface AcknowledgeRestoreDatabase {
+  acknowledgeRestore(): void;
+}
+
+/** Codes apack-host's `openRunHistory` treats as unreadable database files (`open.ts:91`). */
+const UNREADABLE_CODES: readonly string[] = ['NOT_A_DATABASE', 'WRONG_FORMAT', 'CORRUPTED'];
 
 // ---------------------------------------------------------------------------
 // Shared test fixtures & helpers
@@ -175,6 +234,7 @@ function makeFakeClock(initialMs = 1_000): EarsClock & { advance(ms: number): vo
   };
 }
 
+/** Runs a child Node process that opens the database through `@elmdb/ears/database` and commits a row. */
 function commitFromChildProcess(
   dbPath: string,
   typeName: string,
@@ -184,20 +244,105 @@ function commitFromChildProcess(
   execFileSync(
     process.execPath,
     [
+      '--input-type=module',
       '-e',
-      `const { Database } = require(${JSON.stringify(nativeElmdbPath)});
-       const { buildWireBatch } = require(${JSON.stringify(clientElmdbPath)});
-       const db = Database.open(${JSON.stringify(dbPath)}, { durability: 'strict' });
+      `import { openEngine } from ${JSON.stringify(earsDatabaseModuleUrl)};
+       const engine = openEngine({ path: ${JSON.stringify(dbPath)}, durability: 'strict', crossProcessWake: false });
        try {
-         db.executeWireBatch(buildWireBatch((b) => {
-           b.create(${JSON.stringify(typeName)}, ${JSON.stringify(fields)}, ${JSON.stringify(externalId)});
-         }));
+         engine.create(${JSON.stringify(typeName)}, ${JSON.stringify(fields)}, ${JSON.stringify(externalId)});
        } finally {
-         db.close();
+         engine.admin.close();
        }`,
     ],
     { stdio: 'pipe' },
   );
+}
+
+/** Runs a child Node process that opens the database through `@elmdb/ears/database` and calls `database.reset()`. */
+function resetFromChildProcess(dbPath: string): void {
+  execFileSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `import { openDatabase } from ${JSON.stringify(earsDatabaseModuleUrl)};
+       const database = openDatabase({ path: ${JSON.stringify(dbPath)}, durability: 'strict' });
+       try {
+         database.reset();
+       } finally {
+         database.close();
+       }`,
+    ],
+    { stdio: 'pipe' },
+  );
+}
+
+/**
+ * Spawns a child process via `@elmdb/ears/database` that takes the writer lock inside `transact()`,
+ * prints `HELD` once the write transaction is open, holds it for `holdMs`, then commits and exits.
+ */
+async function withChildHoldingWriterLock(
+  dbPath: string,
+  holdMs: number,
+  whileHeld: () => void,
+): Promise<void> {
+  const script = `
+    import { openEngine } from ${JSON.stringify(earsDatabaseModuleUrl)};
+    const engine = openEngine({ path: ${JSON.stringify(dbPath)}, durability: 'strict', crossProcessWake: false });
+    try {
+      engine.transact(() => {
+        engine.create('Thread', { topic: 'from-lock-holder' }, 'Thread-holder');
+        process.stdout.write('HELD\\n');
+        const until = Date.now() + ${holdMs};
+        while (Date.now() < until) {}
+      });
+    } finally {
+      engine.admin.close();
+    }
+  `;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stderr = '';
+  child.stderr.on('data', (chunk: Buffer) => {
+    stderr += chunk.toString('utf8');
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    let stdout = '';
+    const onData = (chunk: Buffer): void => {
+      stdout += chunk.toString('utf8');
+      if (stdout.includes('HELD')) {
+        child.stdout.off('data', onData);
+        resolve();
+      }
+    };
+    child.stdout.on('data', onData);
+    child.once('error', reject);
+    child.once('exit', (code) => {
+      if (!stdout.includes('HELD')) {
+        reject(new Error(`writer-lock child exited (${String(code)}) before signaling HELD: ${stderr}`));
+      }
+    });
+  });
+
+  let callbackError: unknown;
+  try {
+    whileHeld();
+  } catch (err) {
+    callbackError = err;
+  }
+
+  const exitCode = await new Promise<number | null>((resolve, reject) => {
+    if (child.exitCode !== null) {
+      resolve(child.exitCode);
+      return;
+    }
+    child.once('error', reject);
+    child.once('exit', (code) => resolve(code));
+  });
+  expect(exitCode, `writer-lock child failed: ${stderr}`).toBe(0);
+  if (callbackError !== undefined) throw callbackError;
 }
 
 const apackContractSchema: Schema = {
@@ -229,6 +374,7 @@ const apackContractSchema: Schema = {
     Thread: {
       fields: {
         topic: { type: 'string' },
+        summary: { type: 'string', optional: true },
       },
     },
     Link: {
@@ -359,7 +505,7 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
     unsub();
   });
 
-  it.fails('[owed to v3] stores and reads structured projection checkpoints atomically inside the write unit', () => {
+  owed('stores and reads structured projection checkpoints atomically inside the write unit', () => {
     const dir = makeTempDir('elmdb-contract-checkpoint-');
     const engine = openEngine({ path: dir, schema: apackContractSchema, crossProcessWake: false });
     openedEngines.push(engine);
@@ -377,9 +523,6 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
 
     const name = 'projection:test/derived';
     expect(checkpoint(name)).toBeUndefined();
-
-    // Setting a checkpoint outside a unit is refused so cursor and derived rows cannot drift.
-    expect(() => setCheckpoint(name, { position: { sequence: 1 }, version: 1 })).toThrow();
 
     // Written in the same unit as derived rows: RYOW inside unit, persisted on commit.
     engine.transact(() => {
@@ -411,8 +554,8 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
     expect(readReopened(name)).toEqual({ position: { sequence: 1 }, version: 1 });
   });
 
-  it.fails(
-    '[owed to v3] reads chunked changedSince in change order with cursors, commit sequences for self-write filtering, relation endpoints, and destroys',
+  owed(
+    'reads chunked changedSince in change order with cursors, commit sequences for self-write filtering, relation endpoints, and destroys',
     () => {
       const handle = temps.open({ schema: apackContractSchema });
       const engine = createEarsEngine({ database: handle.database });
@@ -423,7 +566,8 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
         'projections catch up on missed commits, backlogs, destroys, and relation endpoints in bounded chunks',
       );
 
-      // Seed 5 entities in a hook-bypassed unit (as an external process or bulk load would).
+      // Record a known cursor before seeding a backlog in one hook-bypassed unit.
+      const beforeBacklog = engine.admin.stats().commitSeq;
       engine.transact(
         () => {
           for (let i = 1; i <= 5; i++) {
@@ -433,21 +577,17 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
         { runBeforeCommit: false },
       );
 
-      // A fresh cursor ({ sequence: 0 }) signals complete: false so the projection knows to do a full pass,
-      // and pages through every entity in bounded chunks of 2.
+      // Pages within one commit in bounded chunks of 2 until done: true.
       const seen: string[] = [];
-      let cursor: ChangedPosition = { sequence: 0 };
-      const firstPage = changedSince(['Collection'], cursor, 2);
-      expect(firstPage.complete).toBe(false);
-      expect(firstPage.ids.length).toBeLessThanOrEqual(2);
-      expect(firstPage.sequences).toHaveLength(firstPage.ids.length);
-      seen.push(...firstPage.ids);
-      cursor = firstPage.next;
-
+      let cursor: ChangedPosition = { sequence: beforeBacklog };
       let guard = 0;
-      while (!firstPage.done && guard < 10) {
+      for (;;) {
         guard++;
+        expect(guard).toBeLessThanOrEqual(10);
         const page = changedSince(['Collection'], cursor, 2);
+        expect(page.complete).toBe(true);
+        expect(page.ids.length).toBeLessThanOrEqual(2);
+        expect(page.sequences).toHaveLength(page.ids.length);
         seen.push(...page.ids);
         cursor = page.next;
         if (page.done) break;
@@ -492,11 +632,38 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
       expect(nonOwn).toEqual([]);
     },
   );
+
+  owed(
+    'reports complete: false from changedSince when the cursor predates retained change history',
+    () => {
+      const handle = temps.open({ schema: apackContractSchema });
+      const engine = createEarsEngine({ database: handle.database });
+
+      const changedSince = requireMethod<ChangeFeedAdmin['changedSince']>(
+        engine.admin,
+        'changedSince',
+        'projections rely on complete: false when a cursor falls behind retained history so they trigger a full pass instead of missing destroys',
+      );
+      const trimHistory = requireMethod<() => void>(
+        engine.admin,
+        'compactChangeHistory',
+        'test needs a way to trim/compact retained change history past a cursor to verify complete: false',
+      );
+
+      const oldSeq = engine.admin.stats().commitSeq;
+      engine.create('Collection', { name: 'Before trim' }, 'Collection-old');
+      engine.destroy('Collection-old');
+      trimHistory();
+
+      const result = changedSince(['Collection'], { sequence: oldSeq }, 1);
+      expect(result.complete).toBe(false);
+    },
+  );
 });
 
 // ===========================================================================
 // 2. apack-host/src/services/index.ts
-//    onFoundElsewhere, changedElsewhere, committedElsewhere
+//    onFoundElsewhere, changedElsewhere, replacedElsewhere
 // ===========================================================================
 
 describe('apack contract: cross-process awareness (apack-host/src/services/index.ts)', () => {
@@ -520,7 +687,7 @@ describe('apack contract: cross-process awareness (apack-host/src/services/index
 
     expect(seen).toEqual([[]]);
 
-    // Process B commits while Process A stays open with an active watch.
+    // Process B commits through `@elmdb/ears` while Process A stays open with an active watch.
     commitFromChildProcess(dir, 'Note', 'Note-external', { title: 'From external process' });
 
     await woke;
@@ -554,8 +721,8 @@ describe('apack contract: cross-process awareness (apack-host/src/services/index
     handle.stop();
   });
 
-  it.fails(
-    '[owed to v3] notifies the host via onFoundElsewhere when another process commits even with zero live watches registered',
+  owed(
+    'notifies the host via onFoundElsewhere when another process commits even with zero live watches registered',
     async () => {
       const dir = makeTempDir('elmdb-contract-on-found-elsewhere-');
       const engine = openEngine({ path: dir, schema: apackContractSchema });
@@ -585,11 +752,12 @@ describe('apack contract: cross-process awareness (apack-host/src/services/index
     },
   );
 
-  it.fails(
-    '[owed to v3] distinguishes external commits from local commits via changedElsewhere and committedElsewhere',
+  owed(
+    'reports external commits via changedElsewhere and re-runs active watches while ignoring local commits',
     () => {
       const dir = makeTempDir('elmdb-contract-changed-elsewhere-');
-      const engine = openEngine({ path: dir, schema: apackContractSchema, crossProcessWake: false });
+      const clock = makeFakeClock();
+      const engine = openEngine({ path: dir, schema: apackContractSchema, clock, crossProcessWake: false });
       openedEngines.push(engine);
 
       const changedElsewhere = requireMethod<ElsewhereAdmin['changedElsewhere']>(
@@ -597,33 +765,38 @@ describe('apack contract: cross-process awareness (apack-host/src/services/index
         'changedElsewhere',
         'host refreshes watches and broadcasts DATA_CHANGED_ELSEWHERE only when another process actually committed',
       );
-      const committedElsewhere = requireMethod<ElsewhereAdmin['committedElsewhere']>(
-        engine.admin,
-        'committedElsewhere',
-        'host inspects whether external commits occurred since its last check',
-      );
+
+      const seen: string[][] = [];
+      const watch = engine.query.of('Note').orderById('asc').watchIds((ids) => {
+        seen.push(ids);
+      });
+      expect(seen).toEqual([[]]);
 
       // Fresh open and local commits must NOT report external changes.
-      expect(committedElsewhere()).toBe(false);
       expect(changedElsewhere()).toBe(false);
       engine.create('Note', { title: 'Local only' }, 'Note-local');
-      expect(committedElsewhere()).toBe(false);
+      clock.advance(50);
+      expect(seen.at(-1)).toEqual(['Note-local']);
       expect(changedElsewhere()).toBe(false);
 
-      // Another process's commit IS reported once, then cleared.
+      // Another process's commit IS reported once, re-runs active watches, and clears afterwards.
       commitFromChildProcess(dir, 'Note', 'Note-remote', { title: 'Remote write' });
-      expect(committedElsewhere()).toBe(true);
       expect(changedElsewhere()).toBe(true);
+      clock.advance(50);
+      expect(seen.at(-1)).toEqual(['Note-local', 'Note-remote']);
       expect(changedElsewhere()).toBe(false);
+
+      watch.stop();
     },
   );
 
-  it.fails(
-    '[owed to v3] detects whole-database replacement from another process via replacedElsewhere and fences writes until adoptReplacement',
+  owed(
+    'detects whole-database replacement from another process and fences local writes until adopted',
     () => {
       const dir = makeTempDir('elmdb-contract-replaced-elsewhere-');
       const engine = openEngine({ path: dir, schema: apackContractSchema, crossProcessWake: false });
       openedEngines.push(engine);
+      engine.create('Note', { title: 'Before external reset' }, 'Note-before');
 
       const replacedElsewhere = requireMethod<ElsewhereAdmin['replacedElsewhere']>(
         engine.admin,
@@ -638,29 +811,19 @@ describe('apack contract: cross-process awareness (apack-host/src/services/index
 
       expect(replacedElsewhere()).toBeUndefined();
 
-      // Another process resets the database in place while Process A holds it open.
-      execFileSync(
-        process.execPath,
-        [
-          '-e',
-          `const { Database } = require(${JSON.stringify(nativeElmdbPath)});
-           const db = Database.open(${JSON.stringify(dir)}, { durability: 'strict' });
-           try {
-             db.reset();
-           } finally {
-             db.close();
-           }`,
-        ],
-        { stdio: 'pipe' },
-      );
+      // Another process resets the database through `@elmdb/ears`, as `apack db reset` does.
+      resetFromChildProcess(dir);
 
-      const epoch = replacedElsewhere();
-      expect(epoch).toBeTypeOf('number');
-      // Local writes are refused until the host runs shutdown hooks and adopts the replacement.
+      const token = replacedElsewhere();
+      expect(token).toBeDefined();
+
+      // A stopping pack's last writes are refused rather than landing on the replaced data.
       expect(() => engine.create('Note', { title: 'Stale write' }, 'Note-stale')).toThrow();
-      expect(adoptReplacement(epoch!)).toBe(true);
+
+      // Once this process takes the replacement in, writes are accepted again.
+      expect(adoptReplacement(token)).toBe(true);
       expect(replacedElsewhere()).toBeUndefined();
-      // Once adopted, writes succeed again.
+      expect(engine.get('Note-before')).toBeNull();
       engine.create('Note', { title: 'After adopt' }, 'Note-adopted');
       expect(engine.get('Note-adopted')?.fields['title']).toBe('After adopt');
     },
@@ -668,11 +831,11 @@ describe('apack contract: cross-process awareness (apack-host/src/services/index
 });
 
 // ===========================================================================
-// 3. apack-host/src/backup/index.ts
-//    backup, replaceWith, reset, bulkLoad
+// 3. apack-host/src/backup/index.ts & apack-host/src/services/app-data.ts
+//    backup, replaceWith, clear, reset
 // ===========================================================================
 
-describe('apack contract: backup, restore, reset, and bulkLoad (apack-host/src/backup/index.ts)', () => {
+describe('apack contract: backup, replaceWith, clear, and reset (apack-host/src/backup/index.ts)', () => {
   it('creates a consistent online backup while open that can be inspected read-only without mutating it', async () => {
     const liveDir = makeTempDir('elmdb-contract-backup-live-');
     const backupDir = path.join(makeTempDir('elmdb-contract-backup-out-'), 'snapshot');
@@ -720,8 +883,8 @@ describe('apack contract: backup, restore, reset, and bulkLoad (apack-host/src/b
     expect((writeErr as EarsError).code).toBe('READ_ONLY');
   });
 
-  it.fails(
-    '[owed to v3] replaces an open database atomically via replaceWith, refreshes live watches, and rolls back cleanly',
+  owed(
+    'replaces an open database atomically via replaceWith, refreshes live watches, and rolls back cleanly',
     async () => {
       const liveDir = makeTempDir('elmdb-contract-replace-live-');
       const candidateDir = makeTempDir('elmdb-contract-replace-candidate-');
@@ -769,8 +932,8 @@ describe('apack contract: backup, restore, reset, and bulkLoad (apack-host/src/b
     },
   );
 
-  it.fails(
-    '[owed to v3] resets an open database in place via reset while preserving its schema and notifying watches',
+  owed(
+    'empties an open app database in place via engine.admin.clear() while preserving its schema and notifying watches',
     () => {
       const clock = makeFakeClock();
       const handle = temps.open({ schema: apackContractSchema });
@@ -784,71 +947,69 @@ describe('apack contract: backup, restore, reset, and bulkLoad (apack-host/src/b
         engine.nextCounter('seq');
       });
 
-      const reset = requireMethod<LiveLifecycleAdmin['reset']>(
+      const clear = requireMethod<LiveLifecycleAdmin['clear']>(
         engine.admin,
-        'reset',
-        'appData.reset() and resetRunHistoryInPlace() empty an open database in place while preserving its schema',
+        'clear',
+        'appData.reset() empties the open app database via engine.admin.clear() while preserving its schema',
       );
 
       const counts: number[] = [];
       const watch = engine.query.of('Note').watchCount((count) => counts.push(count));
       expect(counts).toEqual([1]);
 
-      reset();
+      clear();
 
       expect(engine.query.of('Note').count()).toBe(0);
       expect(engine.query.of('Thread').count()).toBe(0);
       expect(engine.getEdges('Thread-1')).toEqual([]);
       expect(engine.getCounter('seq')).toBe(0);
-      // Schema stays intact so new writes succeed immediately without re-declaring.
       expect(Object.keys(engine.admin.getSchema().types ?? {})).toContain('Note');
       clock.advance(50);
       expect(counts.at(-1)).toBe(0);
 
-      engine.create('Note', { title: 'Fresh after reset' }, 'Note-after');
-      expect(engine.get('Note-after')?.fields['title']).toBe('Fresh after reset');
+      engine.create('Note', { title: 'Fresh after clear' }, 'Note-after');
+      expect(engine.get('Note-after')?.fields['title']).toBe('Fresh after clear');
       watch.stop();
     },
   );
 
-  it.fails(
-    '[owed to v3] bulkLoads rows into an open database bypassing beforeCommit hooks while keeping indexes consistent',
+  owed(
+    'empties an open database in place via database.reset(), including from another process while held open',
     () => {
-      const handle = temps.open({ schema: apackContractSchema });
-      const engine = createEarsEngine({ database: handle.database });
+      const dir = makeTempDir('elmdb-contract-db-reset-');
+      const database = openDatabase({ path: dir, schema: apackContractSchema });
+      openedDbs.push(database);
+      const engine = createEarsEngine({ database });
 
-      let hookCalls = 0;
-      const unsub = engine.beforeCommit(['Note'], () => {
-        hookCalls++;
-      });
+      engine.create('Note', { title: 'Run entry 1' }, 'Note-1');
+      expect(engine.query.of('Note').count()).toBe(1);
 
-      const bulkLoad = requireMethod<LiveLifecycleAdmin['bulkLoad']>(
-        engine.admin,
-        'bulkLoad',
-        'bulk seeding and migration load rows into an open database bypassing beforeCommit while keeping indexes consistent',
+      // Path 1: `history.database.reset()` in-process (`app-data.ts:55`).
+      const reset = requireMethod<ResettableDatabase['reset']>(
+        database,
+        'reset',
+        'appData.reset() and resetRunHistoryInPlace() empty a database via database.reset() while open',
       );
+      reset();
+      expect(engine.query.of('Note').count()).toBe(0);
+      expect(Object.keys(engine.admin.getSchema().types ?? {})).toContain('Note');
 
-      bulkLoad([
-        { typeName: 'Note', id: 'Note-b1', fields: { title: 'Bulk 1' } },
-        { typeName: 'Note', id: 'Note-b2', fields: { title: 'Bulk 2' } },
-      ]);
-
-      expect(hookCalls).toBe(0);
-      expect(engine.get('Note-b1')?.fields['title']).toBe('Bulk 1');
-      expect(engine.query.of('Note').where('title', 'Bulk 2').ids()).toEqual(['Note-b2']);
-      expect(engine.admin.check().clean).toBe(true);
-      unsub();
+      // Path 2: `resetRunHistoryInPlace` from another process while the first holds it open (`open.ts:124-127`).
+      engine.create('Note', { title: 'Run entry 2' }, 'Note-2');
+      expect(engine.query.of('Note').count()).toBe(1);
+      resetFromChildProcess(dir);
+      expect(engine.query.of('Note').count()).toBe(0);
     },
   );
 });
 
 // ===========================================================================
 // 4. apack-host/src/database/open.ts
-//    the open report and open lifecycle
+//    the open report and unreadable / incompatible files
 // ===========================================================================
 
-describe('apack contract: open report and open lifecycle (apack-host/src/database/open.ts)', () => {
-  it('reports fresh on initial open, clean on normal reopen, and fails with NO_DATABASE on uninitialized readOnly open', () => {
+describe('apack contract: open report and unreadable files (apack-host/src/database/open.ts)', () => {
+  it('fails with NO_DATABASE on an uninitialized readOnly open and preserves schema across reopen', () => {
     const emptyDir = makeTempDir('elmdb-contract-open-empty-');
     let missingErr: unknown;
     try {
@@ -858,25 +1019,36 @@ describe('apack contract: open report and open lifecycle (apack-host/src/databas
     }
     expect(isEarsError(missingErr)).toBe(true);
     expect((missingErr as EarsError).code).toBe('NO_DATABASE');
+    expect(fs.readdirSync(emptyDir)).toEqual([]);
 
     const dir = makeTempDir('elmdb-contract-open-life-');
     const first = openEngine({ path: dir, schema: apackContractSchema, crossProcessWake: false });
-    expect(first.admin.openReport().status).toBe('fresh');
     first.create('Note', { title: 'Persisted' }, 'Note-1');
     first.admin.close();
 
     const reopened = openEngine({ path: dir, crossProcessWake: false });
     openedEngines.push(reopened);
-    expect(reopened.admin.openReport().status).toBe('clean');
     expect(reopened.get('Note-1')?.fields['title']).toBe('Persisted');
     expect(Object.keys(reopened.admin.getSchema().types ?? {})).toContain('Note');
   });
 
-  it('fails closed with a structured CORRUPTED error on damaged database files without mutating them on readOnly open', () => {
+  it('refuses damaged database files with an unreadable error code without mutating them on readOnly open', () => {
     const dir = makeTempDir('elmdb-contract-open-corrupt-');
-    const dataFile = path.join(dir, 'data.mdb');
-    const garbage = Buffer.from('not-an-elmdb-database-file-at-all');
-    fs.writeFileSync(dataFile, garbage);
+    const setup = openEngine({ path: dir, schema: apackContractSchema, crossProcessWake: false });
+    setup.create('Note', { title: 'Will be damaged' }, 'Note-1');
+    setup.admin.close();
+
+    // Damage whatever files the database actually wrote (no storage-specific filename assumed).
+    const writtenFiles = fs
+      .readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map((entry) => path.join(dir, entry.name));
+    expect(writtenFiles.length).toBeGreaterThan(0);
+
+    const garbage = Buffer.from('damaged-non-database-bytes-for-contract-test');
+    for (const file of writtenFiles) {
+      fs.writeFileSync(file, garbage);
+    }
 
     let roErr: unknown;
     try {
@@ -885,9 +1057,10 @@ describe('apack contract: open report and open lifecycle (apack-host/src/databas
       roErr = err;
     }
     expect(isEarsError(roErr)).toBe(true);
-    expect((roErr as EarsError).code).toBe('CORRUPTED');
-    // Read-only open must leave the files untouched.
-    expect(fs.readFileSync(dataFile)).toEqual(garbage);
+    expect(UNREADABLE_CODES).toContain((roErr as EarsError).code);
+    for (const file of writtenFiles) {
+      expect(fs.readFileSync(file)).toEqual(garbage);
+    }
 
     let rwErr: unknown;
     try {
@@ -896,27 +1069,67 @@ describe('apack contract: open report and open lifecycle (apack-host/src/databas
       rwErr = err;
     }
     expect(isEarsError(rwErr)).toBe(true);
-    expect((rwErr as EarsError).code).toBe('CORRUPTED');
+    expect(UNREADABLE_CODES).toContain((rwErr as EarsError).code);
   });
 
-  it.fails(
-    '[owed to v3] reports recovery in commit-sequence terms without leaking LMDB internals or requiring manual acknowledgeRestore',
+  owed(
+    'refuses a backup or database in an incompatible storage format with WRONG_FORMAT',
+    () => {
+      // `backup/index.ts:52` and `open.ts:91` distinguish an incompatible storage format (`WRONG_FORMAT`)
+      // from disk corruption (`CORRUPTED`) and non-database files (`NOT_A_DATABASE`).
+      assertOwed(
+        hasKnownErrorCode('WRONG_FORMAT'),
+        'EarsErrorCode does not distinguish WRONG_FORMAT from CORRUPTED yet',
+      );
+
+      // Once v3 distinguishes WRONG_FORMAT, opening a directory carrying an unsupported format version
+      // in readOnly mode must fail with EarsError('WRONG_FORMAT') without mutating the directory.
+      const dir = makeTempDir('elmdb-contract-wrong-format-');
+      fs.writeFileSync(path.join(dir, 'FORMAT'), 'elmdb/999\n');
+      let formatErr: unknown;
+      try {
+        openDatabase({ path: dir, readOnly: true });
+      } catch (err) {
+        formatErr = err;
+      }
+      expect(isEarsError(formatErr)).toBe(true);
+      expect((formatErr as EarsError).code).toBe('WRONG_FORMAT');
+    },
+  );
+
+  owed(
+    'exposes restored (with sequence) and notBorneOut on openReport and acknowledges restores on writable opens',
     () => {
       const dir = makeTempDir('elmdb-contract-open-report-');
-      const engine = openEngine({ path: dir, schema: apackContractSchema, crossProcessWake: false });
-      openedEngines.push(engine);
+      const database = openDatabase({ path: dir, schema: apackContractSchema });
+      openedDbs.push(database);
 
-      const report = engine.admin.openReport() as Record<string, unknown>;
-      // Consumer needs storage-agnostic commit-sequence recovery reporting (not raw LMDB txnid / ping-pong validSlots).
-      expect('recoveredCommitSeq' in report || 'restored' in report).toBe(true);
-      expect('validSlots' in report).toBe(false);
+      // `apack-host/src/database/open.ts:27-38` reads `restored` (with `.sequence`) and `notBorneOut`
+      // from `openReport`, and calls `database.acknowledgeRestore()` on a writable open.
+      const rawReport = (
+        typeof database.openReport === 'function' ? database.openReport() : database.openReport
+      ) as OpenReportConsumer & Record<string, unknown>;
+      assertOwed(
+        'restored' in rawReport && 'notBorneOut' in rawReport,
+        'openReport does not expose restored / notBorneOut fields that apack-host/src/database/open.ts reads',
+      );
+      const acknowledgeRestore = requireMethod<AcknowledgeRestoreDatabase['acknowledgeRestore']>(
+        database,
+        'acknowledgeRestore',
+        'apack-host/src/database/open.ts calls acknowledgeRestore() after reporting a restore on a writable open',
+      );
+
+      // On a clean fresh open, neither restored nor notBorneOut is set.
+      expect(rawReport.restored).toBeFalsy();
+      expect(rawReport.notBorneOut).toBeFalsy();
+      expect(() => acknowledgeRestore()).not.toThrow();
     },
   );
 });
 
 // ===========================================================================
 // 5. apack-state/checks/store-elmdb.mts
-//    units, upsert, getRow, write, findRelations, catalog, lastCommit
+//    units, upsert, getRow, write, findRelations, catalog, lastCommit, watch
 // ===========================================================================
 
 describe('apack contract: state store semantics (apack-state/checks/store-elmdb.mts)', () => {
@@ -1048,7 +1261,7 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
     expect(joined('Thread-a', 'Thread-b')).toBe(false);
     expect(engine.get('Thread-b')?.fields['topic']).toBe('created-after');
 
-    // Once both endpoints exist, link succeeds and findRelations / getEdges sees it with RYOW.
+    // Once both endpoints exist, link succeeds and getEdges sees it with RYOW.
     engine.transact(() => {
       engine.link('Thread-a', 'parent_of', 'Thread-b');
       expect(joined('Thread-a', 'Thread-b')).toBe(true);
@@ -1097,58 +1310,78 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
     watch.stop();
   });
 
-  it.fails('[owed to v3] supports idempotent upsert (create-or-update by external ID in one operation)', () => {
-    const handle = temps.open({ schema: apackContractSchema });
-    const engine = createEarsEngine({ database: handle.database });
+  owed(
+    'supports merging upsert(type, { id, ...fields }) leaving omitted and undefined fields intact',
+    () => {
+      const handle = temps.open({ schema: apackContractSchema });
+      const engine = createEarsEngine({ database: handle.database });
 
-    const upsert = requireMethod<UpsertEngine['upsert']>(
-      engine,
-      'upsert',
-      'apack-state store.put() writes rows by (type, id) without branching on prior existence',
-    );
+      const upsert = requireMethod<UpsertEngine['upsert']>(
+        engine,
+        'upsert',
+        'apack-state, settings store, and app-state write rows via upsert(type, { id, ...fields }) with merge semantics',
+      );
 
-    // Creates when absent, updates in place when present, and participates in nested savepoint rollback.
-    engine.transact(() => {
-      upsert('Thread', 'Thread-a', { topic: 'v1' });
-      expect(engine.get('Thread-a')?.fields['topic']).toBe('v1');
+      // Creates when absent, merges when present (preserving fields not passed AND fields passed as undefined),
+      // and participates in nested savepoint rollback.
+      engine.transact(() => {
+        upsert('Thread', { id: 'Thread-a', topic: 'v1', summary: 'initial summary' });
+        expect(engine.get('Thread-a')?.fields).toEqual({ topic: 'v1', summary: 'initial summary' });
 
-      upsert('Thread', 'Thread-a', { topic: 'v2' });
-      expect(engine.get('Thread-a')?.fields['topic']).toBe('v2');
+        // Updating only `topic` keeps `summary` intact; passing `summary: undefined` also leaves it alone.
+        upsert('Thread', { id: 'Thread-a', topic: 'v2', summary: undefined });
+        expect(engine.get('Thread-a')?.fields).toEqual({ topic: 'v2', summary: 'initial summary' });
 
-      expect(() =>
-        engine.transact(() => {
-          upsert('Thread', 'Thread-a', { topic: 'rolled-back' });
-          expect(engine.get('Thread-a')?.fields['topic']).toBe('rolled-back');
-          throw new Error('rollback upsert');
-        }),
-      ).toThrow('rollback upsert');
+        // Omitting `topic` keeps `topic` intact while updating `summary`.
+        upsert('Thread', { id: 'Thread-a', summary: 'updated summary' });
+        expect(engine.get('Thread-a')?.fields).toEqual({ topic: 'v2', summary: 'updated summary' });
 
-      expect(engine.get('Thread-a')?.fields['topic']).toBe('v2');
-    });
+        expect(() =>
+          engine.transact(() => {
+            upsert('Thread', { id: 'Thread-a', topic: 'rolled-back' });
+            expect(engine.get('Thread-a')?.fields['topic']).toBe('rolled-back');
+            throw new Error('rollback upsert');
+          }),
+        ).toThrow('rollback upsert');
 
-    expect(engine.get('Thread-a')?.fields['topic']).toBe('v2');
-  });
+        expect(engine.get('Thread-a')?.fields).toEqual({ topic: 'v2', summary: 'updated summary' });
+      });
 
-  it.fails(
-    '[owed to v3] supports per-watch caughtUp({ soon }) Promise and delivers the commit sequence with each watch update',
+      expect(engine.get('Thread-a')?.fields).toEqual({ topic: 'v2', summary: 'updated summary' });
+    },
+  );
+
+  owed(
+    'supports engine.watch(read, heard) delivering (value, commit) and per-watch caughtUp({ soon }) Promise',
     async () => {
       const clock = makeFakeClock();
       const handle = temps.open({ schema: apackContractSchema });
       const engine = createEarsEngine({ database: handle.database, clock });
 
-      const seen: Array<{ readonly count: number; readonly commit: unknown }> = [];
-      const watch = engine.query.of('Thread').watchCount(
-        ((count: number, commit?: unknown) => {
-          seen.push({ count, commit });
-        }) as (count: number) => void,
-        { minGapMs: 200 },
+      const watchFn = requireMethod<ClosureWatchEngine['watch']>(
+        engine,
+        'watch',
+        'apack-state and apack-host views subscribe via engine.watch(read, heard) with (value, commit) and per-watch caughtUp({ soon })',
       );
 
-      const caughtUp = requireMethod<WatchCatchUpHandle['caughtUp']>(
-        watch,
+      const seen: Array<{ readonly count: number; readonly commit: number }> = [];
+      const watching = watchFn(
+        () => engine.admin.stats().typeCounts['Thread'] ?? 0,
+        (count: number, commit: number) => {
+          seen.push({ count, commit });
+        },
+      );
+
+      const caughtUp = requireMethod<ClosureWatchHandle['caughtUp']>(
+        watching,
         'caughtUp',
         'apack-state and apack-host view subscriptions wait on per-watch caughtUp({ soon }) before releasing a step output',
       );
+
+      const initial = caughtUp({ soon: true });
+      clock.advance(10);
+      await initial;
+      expect(seen.at(-1)?.count).toBe(0);
 
       engine.create('Thread', { topic: 'first' }, 'Thread-1');
       const expectedCommit = engine.admin.stats().commitSeq;
@@ -1157,27 +1390,36 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
       clock.advance(10);
       await waiting;
 
-      expect(seen.at(-1)?.count).toBe(1);
-      expect(seen.at(-1)?.commit).toBe(expectedCommit);
-      watch.stop();
+      expect(seen.at(-1)).toEqual({ count: 1, commit: expectedCommit });
+      watching.stop();
     },
   );
 
-  it.fails(
-    '[owed to v3] does not acquire the writer lock on a unit that performs zero writes (lazy writer acquisition)',
-    () => {
+  owed(
+    'does not acquire the writer lock on a writable handle when a unit performs zero writes (lazy writer acquisition)',
+    async () => {
       const dir = makeTempDir('elmdb-contract-lazy-writer-');
-      const setup = openEngine({ path: dir, schema: apackContractSchema, crossProcessWake: false });
-      setup.create('Thread', { topic: 'existing' }, 'Thread-a');
-      setup.admin.close();
+      const engine = openEngine({ path: dir, schema: apackContractSchema, crossProcessWake: false });
+      openedEngines.push(engine);
+      engine.create('Thread', { topic: 'existing' }, 'Thread-a');
 
-      // A pure read-only step wrapped in transact() must never take the writer lock —
-      // proven directly by running a zero-write transact() on a readOnly handle.
-      const ro = openEngine({ path: dir, readOnly: true, crossProcessWake: false });
-      openedEngines.push(ro);
+      // While another process holds the writer lock for 600 ms, a zero-write transact() on this
+      // writable handle must complete immediately without blocking on the writer lock.
+      let topic: unknown;
+      let waitedMs = 0;
+      await withChildHoldingWriterLock(dir, 600, () => {
+        const started = performance.now();
+        topic = engine.transact(() => engine.get('Thread-a')?.fields['topic']);
+        waitedMs = performance.now() - started;
+      });
 
-      const topic = ro.transact(() => ro.get('Thread-a')?.fields['topic']);
+      // Real invariant: the read succeeded and returned the committed row.
       expect(topic).toBe('existing');
+      // Owed gap: today transact() acquires the writer lock eagerly on entry, so it blocks ~600 ms.
+      assertOwed(
+        waitedMs < 200,
+        `zero-write transact() on a writable handle blocked ${Math.round(waitedMs)}ms behind another writer (writer acquired eagerly)`,
+      );
     },
   );
 });
