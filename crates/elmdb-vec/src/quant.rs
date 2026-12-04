@@ -280,6 +280,16 @@ impl QuantVec {
 }
 
 impl<'a> QuantVecRef<'a> {
+    #[inline]
+    pub fn dims(&self) -> usize {
+        match self {
+            Self::Sq8 { data, .. } => data.len(),
+            Self::Sq4 { dims, .. } => *dims,
+            Self::F16 { dims, .. } => *dims,
+            Self::F32 { dims, .. } => *dims,
+        }
+    }
+
     /// Zero-copy bounds-checked decoder returning a borrowed view into `raw` and advancing `pos`.
     pub fn decode(raw: &'a [u8], pos: &mut usize, expected_dims: usize) -> Result<Self> {
         if *pos >= raw.len() {
@@ -452,8 +462,8 @@ impl<'a> QuantVecRef<'a> {
 /// (`1e25`, `1e-25`, or zero/non-finite vectors).
 #[inline]
 pub fn cosine_similarity_f32(a: &[f32], b: &[f32]) -> f32 {
-    debug_assert_eq!(a.len(), b.len());
-    let n = a.len().min(b.len());
+    assert_eq!(a.len(), b.len(), "cosine_similarity_f32: vector dimension mismatch");
+    let n = a.len();
     let (a_chunks, a_rem) = a[..n].as_chunks::<8>();
     let (b_chunks, b_rem) = b[..n].as_chunks::<8>();
 
@@ -534,10 +544,15 @@ pub fn cosine_distance_f32(a: &[f32], b: &[f32]) -> f32 {
 /// directly inside LMDB `dbs.embeddings`.
 #[inline]
 pub fn cosine_similarity_prepared_vs_f32_le(q: &PreparedQuery, raw_le: &[u8]) -> f32 {
+    assert_eq!(
+        raw_le.len(),
+        q.unit.len().checked_mul(4).expect("f32 byte length overflow"),
+        "cosine_similarity_prepared_vs_f32_le: vector dimension mismatch"
+    );
     if !q.valid {
         return 0.0;
     }
-    let n = q.unit.len().min(raw_le.len() / 4);
+    let n = q.unit.len();
     if n == 0 {
         return 0.0;
     }
@@ -596,12 +611,13 @@ pub fn cosine_similarity_prepared_vs_f32_le(q: &PreparedQuery, raw_le: &[u8]) ->
 /// 8-lane unrolled asymmetric cosine distance between a pre-normalized `PreparedQuery` and a borrowed `QuantVecRef`.
 #[inline]
 pub fn cosine_distance_prepared_vs_quant_ref(q: &PreparedQuery, target: QuantVecRef<'_>) -> f32 {
+    assert_eq!(q.dims(), target.dims(), "cosine_distance_prepared_vs_quant_ref: vector dimension mismatch");
     if !q.valid {
         return 1.0;
     }
     match target {
         QuantVecRef::Sq8 { min, scale, data } => {
-            let n = q.unit.len().min(data.len());
+            let n = q.unit.len();
             let (q_chunks, q_rem) = q.unit[..n].as_chunks::<8>();
             let (d_chunks, d_rem) = data[..n].as_chunks::<8>();
 
@@ -651,7 +667,7 @@ pub fn cosine_distance_prepared_vs_quant_ref(q: &PreparedQuery, target: QuantVec
             }
         }
         QuantVecRef::Sq4 { min, scale, dims, data } => {
-            let n = q.unit.len().min(dims);
+            let n = dims;
             let full_octets = n / 8;
             let mut dot_qb = [0.0f32; 8];
             let mut sum_b = [0u32; 8];
@@ -719,7 +735,7 @@ pub fn cosine_distance_prepared_vs_quant_ref(q: &PreparedQuery, target: QuantVec
             }
         }
         QuantVecRef::F16 { dims, raw_le } => {
-            let n = q.unit.len().min(dims);
+            let n = dims;
             let (q_chunks, q_rem) = q.unit[..n].as_chunks::<8>();
             let (r_chunks, r_rem) = raw_le[..n * 2].as_chunks::<16>();
             let mut dot = [0.0f32; 8];
@@ -752,6 +768,7 @@ pub fn cosine_distance_prepared_vs_quant_ref(q: &PreparedQuery, target: QuantVec
 /// Fast cosine distance between an `f32` query vector (with precomputed `f64` `q_norm`) and a `QuantVec`.
 #[inline]
 pub fn cosine_distance_query_vs_quant(query: &[f32], q_norm: f64, target: &QuantVec) -> f32 {
+    assert_eq!(query.len(), target.dims(), "cosine_distance_query_vs_quant: vector dimension mismatch");
     if q_norm <= 0.0 || !q_norm.is_finite() {
         return 1.0;
     }
@@ -787,6 +804,7 @@ pub fn cosine_distance_query_vs_quant(query: &[f32], q_norm: f64, target: &Quant
 /// `Sq8`-vs-`Sq8` and `Sq4`-vs-`Sq4`.
 #[inline]
 pub fn cosine_distance_quant_ref(a: QuantVecRef<'_>, b: QuantVecRef<'_>) -> f32 {
+    assert_eq!(a.dims(), b.dims(), "cosine_distance_quant_ref: vector dimension mismatch");
     match (a, b) {
         // mutant-skip: delete match arm \(QuantVecRef::Sq8.* in cosine_distance_quant_ref
         // Zero-alloc integer fast path; wildcard fallback computes the exact same cosine distance via `to_f32()`.
@@ -797,8 +815,8 @@ pub fn cosine_distance_quant_ref(a: QuantVecRef<'_>, b: QuantVecRef<'_>) -> f32 
         // Zero-alloc integer fast path; wildcard fallback computes the exact same cosine distance via `to_f32()`.
         (
             QuantVecRef::Sq4 { min: ma, scale: sa, dims: dims_a, data: da },
-            QuantVecRef::Sq4 { min: mb, scale: sb, dims: dims_b, data: db },
-        ) => sq4_vs_sq4_distance(ma, sa, da, mb, sb, db, dims_a.min(dims_b)),
+            QuantVecRef::Sq4 { min: mb, scale: sb, dims: _, data: db },
+        ) => sq4_vs_sq4_distance(ma, sa, da, mb, sb, db, dims_a),
         _ => {
             let af = a.to_f32();
             let pq = PreparedQuery::new(&af);
@@ -810,6 +828,7 @@ pub fn cosine_distance_quant_ref(a: QuantVecRef<'_>, b: QuantVecRef<'_>) -> f32 
 /// Zero-allocation cosine distance between an owned `QuantVec` and a borrowed `QuantVecRef`.
 #[inline]
 pub fn cosine_distance_owned_vs_ref(a: &QuantVec, b: QuantVecRef<'_>) -> f32 {
+    assert_eq!(a.dims(), b.dims(), "cosine_distance_owned_vs_ref: vector dimension mismatch");
     match (a, b) {
         // mutant-skip: delete match arm \(QuantVec::Sq8.* in cosine_distance_owned_vs_ref
         // Zero-alloc integer fast path; wildcard fallback computes the exact same cosine distance via `to_f32()`.
@@ -820,8 +839,8 @@ pub fn cosine_distance_owned_vs_ref(a: &QuantVec, b: QuantVecRef<'_>) -> f32 {
         // Zero-alloc integer fast path; wildcard fallback computes the exact same cosine distance via `to_f32()`.
         (
             QuantVec::Sq4 { min: ma, scale: sa, dims: dims_a, data: da },
-            QuantVecRef::Sq4 { min: mb, scale: sb, dims: dims_b, data: db },
-        ) => sq4_vs_sq4_distance(*ma, *sa, da, mb, sb, db, (*dims_a as usize).min(dims_b)),
+            QuantVecRef::Sq4 { min: mb, scale: sb, dims: _, data: db },
+        ) => sq4_vs_sq4_distance(*ma, *sa, da, mb, sb, db, *dims_a as usize),
         _ => {
             let af = a.to_f32();
             let pq = PreparedQuery::new(&af);
@@ -833,6 +852,7 @@ pub fn cosine_distance_owned_vs_ref(a: &QuantVec, b: QuantVecRef<'_>) -> f32 {
 /// Cosine distance between two `QuantVec`s (zero-allocation fast path for SQ8/SQ4).
 #[inline]
 pub fn cosine_distance_quant(a: &QuantVec, b: &QuantVec) -> f32 {
+    assert_eq!(a.dims(), b.dims(), "cosine_distance_quant: vector dimension mismatch");
     match (a, b) {
         // mutant-skip: delete match arm \(QuantVec::Sq8.* in cosine_distance_quant
         // Zero-alloc integer fast path; wildcard fallback computes the exact same cosine distance via `to_f32()`.
@@ -843,8 +863,8 @@ pub fn cosine_distance_quant(a: &QuantVec, b: &QuantVec) -> f32 {
         // Zero-alloc integer fast path; wildcard fallback computes the exact same cosine distance via `to_f32()`.
         (
             QuantVec::Sq4 { min: ma, scale: sa, dims: dims_a, data: da },
-            QuantVec::Sq4 { min: mb, scale: sb, dims: dims_b, data: db },
-        ) => sq4_vs_sq4_distance(*ma, *sa, da, *mb, *sb, db, (*dims_a).min(*dims_b) as usize),
+            QuantVec::Sq4 { min: mb, scale: sb, dims: _, data: db },
+        ) => sq4_vs_sq4_distance(*ma, *sa, da, *mb, *sb, db, *dims_a as usize),
         _ => {
             let af = a.to_f32();
             let norm = l2_norm(&af);
@@ -855,7 +875,8 @@ pub fn cosine_distance_quant(a: &QuantVec, b: &QuantVec) -> f32 {
 
 #[inline]
 fn sq8_vs_sq8_distance(ma: f32, sa: f32, da: &[u8], mb: f32, sb: f32, db: &[u8]) -> f32 {
-    let n = da.len().min(db.len());
+    debug_assert_eq!(da.len(), db.len(), "sq8_vs_sq8_distance: vector dimension mismatch");
+    let n = da.len();
     let (ac, ar) = da[..n].as_chunks::<8>();
     let (bc, br) = db[..n].as_chunks::<8>();
     let mut sum_a = [0u32; 8];
@@ -1206,10 +1227,20 @@ mod tests {
         let tiny_le: Vec<u8> = [1e-25f32, 0.0, 0.0, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect();
         assert!((cosine_similarity_prepared_vs_f32_le(&pq, &tiny_le) - 1.0).abs() < 1e-5);
 
-        // Mismatched length: 10-dim query vs 2-dim raw_le (`[1.0, 0.0]`): must compare q[0..2] vs b[0..2]!
+        // Mismatched dimensions MUST panic loudly across every similarity/distance kernel (never silently truncate)!
         let q10 = PreparedQuery::new(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         let b2_le: Vec<u8> = [1.0f32, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect();
-        assert!((cosine_similarity_prepared_vs_f32_le(&q10, &b2_le) - 1.0).abs() < 1e-5);
+        assert!(std::panic::catch_unwind(|| cosine_similarity_prepared_vs_f32_le(&q10, &b2_le)).is_err());
+        assert!(std::panic::catch_unwind(|| cosine_similarity_f32(&[1.0, 0.0, 0.0], &[1.0, 0.0])).is_err());
+        let qv2 = QuantVec::from_f32(&[1.0, 0.0], Quantization::Sq8);
+        let qv4 = QuantVec::from_f32(&[1.0, 0.0, 0.0, 0.0], Quantization::Sq8);
+        assert!(std::panic::catch_unwind(|| cosine_distance_quant(&qv2, &qv4)).is_err());
+        assert!(std::panic::catch_unwind(|| cosine_distance_query_vs_quant(&[1.0, 0.0, 0.0], 1.0, &qv2)).is_err());
+        let sq8_2 = QuantVecRef::Sq8 { min: 0.0, scale: 1.0, data: &[1, 0] };
+        let sq8_4 = QuantVecRef::Sq8 { min: 0.0, scale: 1.0, data: &[1, 0, 0, 0] };
+        assert!(std::panic::catch_unwind(|| cosine_distance_prepared_vs_quant_ref(&q10, sq8_2)).is_err());
+        assert!(std::panic::catch_unwind(|| cosine_distance_quant_ref(sq8_2, sq8_4)).is_err());
+        assert!(std::panic::catch_unwind(|| cosine_distance_owned_vs_ref(&qv4, sq8_2)).is_err());
 
         // 2. SQ4 constant non-zero vector, zero vector, and non-finite sanitization (including F32).
         let const_v = [1.0f32; 4];

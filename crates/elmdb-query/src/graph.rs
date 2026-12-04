@@ -123,6 +123,44 @@ impl ExactSum {
         true
     }
 
+    /// Adds `count` exact copies of `x` in `O(log count)` time (at most 64 exact power-of-two
+    /// doublings), routing large values through `self.high` (`2^-512`-scaled) so `count * x`
+    /// overflowing `f64::MAX` while the overall sum cancels to finite remains bit-identical to
+    /// calling `add(x)` `count` times!
+    pub fn add_repeated(&mut self, x: f64, count: u64) -> bool {
+        if !x.is_finite() {
+            return false;
+        }
+        if count == 0 {
+            return true;
+        }
+        let mut rem = count;
+        if (x * EXACT_SCALE_UP).is_infinite() {
+            // `|x| >= 2^512`: `x * 2^-512` has exponent <= 511, so doubling up to 64 times
+            // stays < 2^576 << f64::MAX with zero rounding error.
+            let mut scaled = x * EXACT_SCALE_DOWN;
+            while rem > 0 {
+                if (rem & 1) == 1 {
+                    self.high.add(scaled);
+                }
+                rem >>= 1;
+                scaled *= 2.0;
+            }
+        } else {
+            // `|x| < 2^512`: doubling up to 64 times stays < 2^576 << f64::MAX with zero
+            // rounding error; `self.add(cur)` routes bits that cross `2^512` into `self.high`.
+            let mut cur = x;
+            while rem > 0 {
+                if (rem & 1) == 1 {
+                    let _ = self.add(cur);
+                }
+                rem >>= 1;
+                cur *= 2.0;
+            }
+        }
+        true
+    }
+
     fn try_total_raw(&self) -> f64 {
         if self.high.parts.is_empty() {
             return self.low.total();
@@ -671,6 +709,9 @@ pub fn topo_sort_cancellable(graph: &CsrGraph, cancel: Option<&AtomicBool>) -> R
     Ok(TopoResult { order, cycles })
 }
 
+/// Upper bound on iterative graph analytics rounds (`Ppr`, `Leiden`) to prevent runaway queries.
+pub const MAX_GRAPH_ITERATIONS: u32 = 10_000;
+
 /// #4 Personalized PageRank by deterministic power iteration (scores sum to 1.0).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PprResult {
@@ -699,6 +740,12 @@ pub fn ppr_cancellable(
 ) -> Result<PprResult> {
     if !damping.is_finite() || !(0.0..1.0).contains(&damping) {
         return Err(ElmdbError::new(ErrorCode::InvalidArgument, "PPR damping must be in [0, 1)"));
+    }
+    if iterations > MAX_GRAPH_ITERATIONS {
+        return Err(ElmdbError::new(
+            ErrorCode::InvalidArgument,
+            format!("PPR iterations {iterations} exceeds maximum {MAX_GRAPH_ITERATIONS}"),
+        ));
     }
     if !tolerance.is_finite() || tolerance < 0.0 {
         return Err(ElmdbError::new(ErrorCode::InvalidArgument, "PPR tolerance must be finite and >= 0"));
@@ -830,19 +877,28 @@ pub fn ppr_cancellable(
     Ok(PprResult { scores: out, converged, iterations: ran })
 }
 
-/// #5 Leiden community detection (`leiden-rs 0.8.1`, deterministic single-threaded by `seed`).
+/// #5 Leiden community detection (`leiden-rs 0.8.1`, deterministic single-threaded by `seed`,
+/// with per-iteration cancellation checks and bounded iteration count).
 pub fn leiden_communities(
     graph: &CsrGraph,
     resolution: f64,
     seed: u64,
     iterations: u32,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<Vec<EntityKey>>> {
+    if !resolution.is_finite() || resolution <= 0.0 {
+        return Err(ElmdbError::new(ErrorCode::InvalidArgument, "Leiden resolution must be > 0"));
+    }
+    if iterations > MAX_GRAPH_ITERATIONS {
+        return Err(ElmdbError::new(
+            ErrorCode::InvalidArgument,
+            format!("Leiden iterations {iterations} exceeds maximum {MAX_GRAPH_ITERATIONS}"),
+        ));
+    }
+    check_cancel(cancel)?;
     let n = graph.node_count();
     if n == 0 {
         return Ok(Vec::new());
-    }
-    if !resolution.is_finite() || resolution <= 0.0 {
-        return Err(ElmdbError::new(ErrorCode::InvalidArgument, "Leiden resolution must be > 0"));
     }
     let max_w = (0..n)
         .filter_map(|u| graph.out_weights(u))
@@ -852,6 +908,7 @@ pub fn leiden_communities(
     let scale = if max_w > 0.0 { max_w } else { 1.0 };
     let mut builder = leiden_rs::GraphDataBuilder::new(n);
     for u in 0..n {
+        check_cancel(cancel)?;
         let ws = graph.out_weights(u);
         for (idx, &v) in graph.out(u).iter().enumerate() {
             let w = ws.map_or(1.0, |weights| weights[idx]) / scale;
@@ -865,17 +922,27 @@ pub fn leiden_communities(
         }
     }
     let data = builder.build().map_err(|e| ElmdbError::new(ErrorCode::Internal, format!("leiden build error: {e}")))?;
-    let config = leiden_rs::LeidenConfig {
-        max_iterations: iterations.max(1) as usize,
-        resolution,
-        seed: Some(seed),
-        ..leiden_rs::LeidenConfig::default()
-    };
-    let found = leiden_rs::Leiden::new(config)
-        .run(&data)
-        .map_err(|e| ElmdbError::new(ErrorCode::Internal, format!("leiden run error: {e}")))?;
-    let labels: Vec<u32> = (0..n).map(|v| found.partition.community_of(v) as u32).collect();
+    let max_iters = iterations.max(1) as usize;
+    let mut partition = leiden_rs::Partition::new(n);
+    for step in 0..max_iters {
+        check_cancel(cancel)?;
+        let config = leiden_step_config(resolution, seed, step);
+        let found = leiden_rs::Leiden::new(config)
+            .run_with_initial_partition(&data, partition)
+            .map_err(|e| ElmdbError::new(ErrorCode::Internal, format!("leiden run error: {e}")))?;
+        partition = found.partition;
+    }
+    let labels: Vec<u32> = (0..n).map(|v| partition.community_of(v) as u32).collect();
     Ok(canonical_groups(&graph.keys, &labels))
+}
+
+fn leiden_step_config(resolution: f64, seed: u64, step: usize) -> leiden_rs::LeidenConfig {
+    leiden_rs::LeidenConfig {
+        max_iterations: 1,
+        resolution,
+        seed: Some(seed.wrapping_add(step as u64)),
+        ..leiden_rs::LeidenConfig::default()
+    }
 }
 
 fn is_entity_live<R: KvRead>(
@@ -1248,5 +1315,54 @@ mod phase2_graph_tests {
         assert!(u_map[&EntityKey(1)] < u_map[&EntityKey(2)]);
         assert!(u_map[&EntityKey(2)] < u_map[&EntityKey(3)]);
         assert!(u_map[&EntityKey(3)] < u_map[&EntityKey(4)]);
+    }
+
+    #[test]
+    fn stack3_leiden_resolution_validation_and_step_config() {
+        // 1. Validate both sides of `!resolution.is_finite() || resolution <= 0.0` (kills `|| -> &&`).
+        let tiny = CsrGraph {
+            keys: vec![EntityKey(1), EntityKey(2)],
+            offsets: vec![0, 1, 2],
+            targets: vec![1, 0],
+            weights: None,
+        };
+        assert_eq!(leiden_communities(&tiny, f64::INFINITY, 1, 1, None).unwrap_err().code, ErrorCode::InvalidArgument);
+        assert_eq!(leiden_communities(&tiny, 0.0, 1, 1, None).unwrap_err().code, ErrorCode::InvalidArgument);
+
+        // 2. Verify `leiden_step_config` explicitly binds `max_iterations = 1` and `resolution`.
+        let cfg = leiden_step_config(2.5, 42, 3);
+        assert_eq!(cfg.max_iterations, 1);
+        assert_eq!(cfg.resolution, 2.5);
+        assert_eq!(cfg.seed, Some(45));
+
+        // 3. End-to-end barbell graph: low resolution yields fewer communities than high resolution (`resolution = 10.0`).
+        let keys: Vec<EntityKey> = (1..=8).map(EntityKey).collect();
+        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); 8];
+        for clique in [0..4usize, 4..8usize] {
+            for u in clique.clone() {
+                for v in clique.clone() {
+                    if u != v {
+                        adj[u].push(v as u32);
+                    }
+                }
+            }
+        }
+        adj[3].push(4);
+        adj[4].push(3);
+        let mut offsets = vec![0u32];
+        let mut targets = Vec::new();
+        for nbs in adj {
+            targets.extend(nbs);
+            offsets.push(targets.len() as u32);
+        }
+        let barbell = CsrGraph { keys, offsets, targets, weights: None };
+        let low_res = leiden_communities(&barbell, 0.001, 7, 10, None).unwrap();
+        let high_res = leiden_communities(&barbell, 10.0, 7, 10, None).unwrap();
+        assert!(
+            low_res.len() < high_res.len(),
+            "higher resolution must produce finer communities (low={:?}, high={:?})",
+            low_res,
+            high_res
+        );
     }
 }

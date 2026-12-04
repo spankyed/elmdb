@@ -10,8 +10,11 @@ use elmdb_engine::{
     CompiledSchema, EdgeDelta, Engine, EntityDelta, EntityKey, IndexDef, IndexId, IndexKind, MaintReceipt, PackedRow,
     ProjectionSink, SchemaDiff, SystemDbs, max_type_key, read_packed_row, scan_type_keys, scan_type_keys_in_range,
 };
-use elmdb_storage::{Clock, DbFlags, GatedWriteTxn, KvCursor, KvRead, KvStore, SubDbHandle, Vfs};
+use elmdb_storage::{
+    Clock, DbFlags, GatedWriteTxn, KvCursor, KvRead, KvStore, LockScopeId, MetaLock, SubDbHandle, Vfs,
+};
 use elmdb_wire::{ElmdbError, ErrorCode, Result};
+use rustc_hash::FxHashMap;
 
 use crate::order::{self, CollatorCache};
 use crate::state::{
@@ -19,6 +22,10 @@ use crate::state::{
     delete_build_state, diff_subdb_against_expected, list_persisted_state_ids, read_build_state, write_build_state,
 };
 use crate::{rank, text, trigram, value};
+
+/// Consecutive non-deterministic, non-`MapFull` build failures on the same cursor position before
+/// an index transitions to `BuildState::Degraded` so background maintenance never wedges forever.
+pub const MAX_NON_DETERMINISTIC_BUILD_RETRIES: u8 = 3;
 
 /// Optional extension hook allowing sibling crates (`elmdb-vec`, Push PageRank) to register
 /// directly into `ProjectionRegistry` under the exact same `BuildState` / `check()` / `rebuild()` lifecycle.
@@ -87,6 +94,7 @@ pub struct ProjectionRegistry<S: KvStore, V: Vfs> {
     collators: Arc<CollatorCache>,
     build_policy: BuildPolicy,
     externals: Vec<Arc<dyn ExternalProjection<S, V>>>,
+    build_failures: MetaLock<FxHashMap<(IndexId, EntityKey), u8>>,
 }
 
 impl<S: KvStore, V: Vfs> Default for ProjectionRegistry<S, V> {
@@ -97,7 +105,12 @@ impl<S: KvStore, V: Vfs> Default for ProjectionRegistry<S, V> {
 
 impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
     pub fn new(build_policy: BuildPolicy) -> Self {
-        Self { collators: Arc::new(CollatorCache::default()), build_policy, externals: Vec::new() }
+        Self {
+            collators: Arc::new(CollatorCache::default()),
+            build_policy,
+            externals: Vec::new(),
+            build_failures: MetaLock::new_in_scope(LockScopeId::fresh(), FxHashMap::default()),
+        }
     }
 
     pub fn with_external(mut self, ext: Arc<dyn ExternalProjection<S, V>>) -> Self {
@@ -107,6 +120,99 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
 
     pub fn collators(&self) -> &Arc<CollatorCache> {
         &self.collators
+    }
+
+    fn clear_build_failures(&self, index_id: IndexId) {
+        self.build_failures.lock().retain(|&(id, _), _| id != index_id);
+    }
+
+    fn record_non_deterministic_failure(&self, index_id: IndexId, cursor: EntityKey) -> u8 {
+        let mut map = self.build_failures.lock();
+        let entry = map.entry((index_id, cursor)).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    /// Computes the effective `BuildState` for `def` in snapshot `txn`, deriving
+    /// `BuildState::Rebuilding` whenever an `Order` index's persisted ICU collator stamp no longer
+    /// matches the current binary's ICU/CLDR stamp (even on read-only handles!).
+    pub fn effective_build_state<C: Clock>(
+        &self,
+        txn: &S::RoTxn<'_>,
+        engine: &Engine<S, V, C>,
+        dbs: &SystemDbs,
+        def: &IndexDef,
+    ) -> Result<BuildState> {
+        let state = read_build_state(txn, dbs, def.id)?.unwrap_or(BuildState::Ready);
+        if let IndexKind::Order { locale, .. } = &def.kind
+            && matches!(state, BuildState::Ready | BuildState::Building { .. })
+        {
+            let cached = self.collators.get_or_build(locale)?;
+            let matched = match engine.gate().open_subdb_ro(txn, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                Some(db) => order::stamp_matches(txn, db, &cached)?,
+                None => false,
+            };
+            if !matched {
+                let hw = max_type_key(txn, dbs, def.type_id)?.unwrap_or(EntityKey(0));
+                return Ok(BuildState::Rebuilding { built_up_to: EntityKey(0), high_water: hw });
+            }
+        }
+        Ok(state)
+    }
+
+    /// Scans `Order` indexes on writable DB open and transitions any index whose persisted ICU
+    /// collator stamp no longer matches to `BuildState::Rebuilding` (zero write lock / fsync when
+    /// all stamps already match!).
+    pub fn mark_mismatched_order_indexes_rebuilding<C: Clock>(&self, engine: &Engine<S, V, C>) -> Result<()> {
+        let mut any_mismatched = false;
+        {
+            let (ro, schema) = engine.begin_read_pinned()?;
+            let dbs = engine.dbs();
+            for def in &schema.indexes {
+                if let IndexKind::Order { locale, .. } = &def.kind {
+                    let state = read_build_state(&ro, &dbs, def.id)?.unwrap_or(BuildState::Ready);
+                    if matches!(state, BuildState::Ready | BuildState::Building { .. }) {
+                        let cached = self.collators.get_or_build(locale)?;
+                        let matched =
+                            match engine.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                                Some(db) => order::stamp_matches(&ro, db, &cached)?,
+                                None => false,
+                            };
+                        if !matched {
+                            any_mismatched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !any_mismatched {
+            return Ok(());
+        }
+        let _ = engine.run_maintenance_write_opt(|txn, schema, dbs| {
+            let mut changed = false;
+            for def in &schema.indexes {
+                if let IndexKind::Order { locale, .. } = &def.kind {
+                    let state = read_build_state(txn, dbs, def.id)?.unwrap_or(BuildState::Ready);
+                    if matches!(state, BuildState::Ready | BuildState::Building { .. }) {
+                        let cached = self.collators.get_or_build(locale)?;
+                        let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                        if !order::stamp_matches(txn, db, &cached)? {
+                            let hw = max_type_key(txn, dbs, def.type_id)?.unwrap_or(EntityKey(0));
+                            write_build_state(
+                                txn,
+                                dbs,
+                                def.id,
+                                &BuildState::Rebuilding { built_up_to: EntityKey(0), high_water: hw },
+                            )?;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed { Ok(Some(())) } else { Ok(None) }
+        })?;
+        Ok(())
     }
 
     fn find_external(&self, kind: &IndexKind) -> Option<&Arc<dyn ExternalProjection<S, V>>> {
@@ -151,33 +257,122 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
         }
     }
 
-    /// Advances watermark-bounded builds by up to `chunk_size` entities across the first `Building` index.
-    /// Returns `true` if work was performed (caller can loop until `false` to finish all builds).
+    fn rebuild_into_subdb(
+        &self,
+        txn: &mut GatedWriteTxn<'_, S, V>,
+        schema: &CompiledSchema,
+        dbs: &SystemDbs,
+        def: &IndexDef,
+        db: SubDbHandle,
+    ) -> Result<()> {
+        if let Some(ext) = self.find_external(&def.kind) {
+            ext.rebuild_index(txn, schema, dbs, def, db)?;
+        } else if let IndexKind::Rank { relations, weighted } = &def.kind {
+            rank::rebuild_in_txn(txn, dbs, db, def.type_id, relations, *weighted, true)?;
+        } else {
+            if let IndexKind::Order { locale, .. } = &def.kind {
+                let cached = self.collators.get_or_build(locale)?;
+                order::write_stamp(txn, db, &cached)?;
+            }
+            let keys = scan_type_keys(txn, dbs, def.type_id)?;
+            for ek in keys {
+                if let Some(row) = read_packed_row(txn, dbs, ek)? {
+                    self.apply_builtin_delta(txn, dbs, def, db, ek, (None, Some(&row)))?;
+                }
+            }
+        }
+        write_build_state(txn, dbs, def.id, &BuildState::Ready)?;
+        Ok(())
+    }
+
+    fn rebuild_single_ping_pong<C: Clock>(&self, engine: &Engine<S, V, C>, index_id: IndexId) -> Result<MaintReceipt> {
+        let ((), mr) = engine.swap_index_slot(index_id, |txn, schema, dbs, _old_db, staging_db| {
+            let def = schema
+                .index_by_id(index_id)
+                .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0)))?;
+            self.rebuild_into_subdb(txn, schema, dbs, def, staging_db)
+        })?;
+        self.clear_build_failures(index_id);
+        Ok(mr)
+    }
+
+    fn transition_index_state_if_active<C: Clock>(
+        &self,
+        engine: &Engine<S, V, C>,
+        index_id: IndexId,
+        new_state: &BuildState,
+    ) -> Result<Option<MaintReceipt>> {
+        let committed = engine.run_maintenance_write_opt(|txn, schema, dbs| {
+            if schema.index_by_id(index_id).is_none() {
+                return Ok(None);
+            }
+            write_build_state(txn, dbs, index_id, new_state)?;
+            Ok(Some(()))
+        })?;
+        Ok(committed.map(|((), mr)| mr))
+    }
+
+    /// Advances watermark-bounded builds (or ping-pong rebuilds) by up to `chunk_size` entities across
+    /// the first `Rebuilding` or `Building` index. Returns `true` if work was performed.
     pub fn drive_build_chunk<C: Clock>(&self, engine: &Engine<S, V, C>, chunk_size: usize) -> Result<bool> {
         Ok(self.drive_build_chunk_with_receipt(engine, chunk_size)?.is_some())
     }
 
-    /// Like `drive_build_chunk`, returning `Some(maint_receipt)` when a chunk committed and `None`
-    /// without bumping `maint_seq` if no `Building` index remains (including under concurrent races!).
+    /// Like `drive_build_chunk`, returning `Some(maint_receipt)` when a chunk or ping-pong rebuild
+    /// committed and `None` without bumping `maint_seq` if no `Building`/`Rebuilding` index remains.
     pub fn drive_build_chunk_with_receipt<C: Clock>(
         &self,
         engine: &Engine<S, V, C>,
         chunk_size: usize,
     ) -> Result<Option<MaintReceipt>> {
         // Fast lock-free RO pre-check so idle calls never acquire the write lock or fsync!
+        let mut rebuilding_ids: Vec<IndexId> = Vec::new();
+        let mut has_building = false;
         {
             let (ro, schema) = engine.begin_read_pinned()?;
             let dbs = engine.dbs();
-            let mut has_building = false;
             for def in &schema.indexes {
-                if matches!(read_build_state(&ro, &dbs, def.id)?, Some(BuildState::Building { .. })) {
-                    has_building = true;
-                    break;
+                match self.effective_build_state(&ro, engine, &dbs, def)? {
+                    BuildState::Rebuilding { .. } => rebuilding_ids.push(def.id),
+                    BuildState::Building { .. } => {
+                        has_building = true;
+                    }
+                    BuildState::Ready | BuildState::Degraded { .. } | BuildState::Failed { .. } => {}
                 }
             }
-            if !has_building {
-                return Ok(None);
+        }
+        for idx_id in rebuilding_ids {
+            match self.rebuild_single_ping_pong(engine, idx_id) {
+                Ok(mr) => return Ok(Some(mr)),
+                Err(err) if err.code == ErrorCode::UnknownIndex => {
+                    // Index was concurrently dropped by `set_schema`; continue to the next rebuilding index!
+                    continue;
+                }
+                Err(err) if is_deterministic_build_failure(err.code) => {
+                    self.clear_build_failures(idx_id);
+                    return self.transition_index_state_if_active(
+                        engine,
+                        idx_id,
+                        &BuildState::Failed { code: err.code, message: err.message },
+                    );
+                }
+                Err(err) if err.is_map_full() => return Err(err),
+                Err(err) => {
+                    let failures = self.record_non_deterministic_failure(idx_id, EntityKey(0));
+                    if failures >= MAX_NON_DETERMINISTIC_BUILD_RETRIES {
+                        self.clear_build_failures(idx_id);
+                        return self.transition_index_state_if_active(
+                            engine,
+                            idx_id,
+                            &BuildState::Degraded { code: err.code, message: err.message },
+                        );
+                    }
+                    return Err(err);
+                }
             }
+        }
+        if !has_building {
+            return Ok(None);
         }
         let chunk = chunk_size.max(1);
         let committed = engine.run_maintenance_write_opt(|txn, schema, dbs| {
@@ -189,6 +384,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
                     continue;
                 };
                 if built_up_to >= high_water {
+                    self.clear_build_failures(def.id);
                     write_build_state(txn, dbs, def.id, &BuildState::Ready)?;
                     return Ok(Some(()));
                 }
@@ -197,13 +393,14 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
                 let after = if built_up_to.0 == 0 { None } else { Some(built_up_to) };
                 let batch_keys = scan_type_keys_in_range(txn, dbs, def.type_id, after, Some(high_water), chunk)?;
                 if batch_keys.is_empty() {
+                    self.clear_build_failures(def.id);
                     write_build_state(txn, dbs, def.id, &BuildState::Ready)?;
                     return Ok(Some(()));
                 }
 
                 let last_key = *batch_keys.last().expect("non-empty");
-                // Run the chunk inside a savepoint so a UniqueViolation rolls back cleanly and transitions
-                // the index to `BuildState::Failed` rather than corrupting partial state!
+                // Run the chunk inside a savepoint so a UniqueViolation or transient failure rolls
+                // back partial writes cleanly before updating `BuildState`.
                 let chunk_res: Result<()> = txn.with_savepoint(|sp| {
                     for &ek in &batch_keys {
                         if let Some(row) = read_packed_row(sp, dbs, ek)? {
@@ -230,6 +427,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
 
                 match chunk_res {
                     Ok(()) => {
+                        self.clear_build_failures(def.id);
                         let next_state = if batch_keys.len() < chunk || last_key >= high_water {
                             BuildState::Ready
                         } else {
@@ -238,6 +436,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
                         write_build_state(txn, dbs, def.id, &next_state)?;
                     }
                     Err(err) if is_deterministic_build_failure(err.code) => {
+                        self.clear_build_failures(def.id);
                         write_build_state(
                             txn,
                             dbs,
@@ -245,10 +444,23 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
                             &BuildState::Failed { code: err.code, message: err.message },
                         )?;
                     }
-                    // Propagate infrastructure/transient errors (`StorageFull`/`MapFull`, `Io`,
-                    // `ResourceLimit`, `DurabilityFailed`, `Cancelled`, `Poisoned`, etc.) so
-                    // `retry_on_map_full()` can auto-grow and healthy indexes are never poisoned.
-                    Err(err) => return Err(err),
+                    // Propagate `MapFull` / `StorageFull` immediately so `retry_on_map_full()` can
+                    // auto-grow without counting against the non-deterministic retry budget.
+                    Err(err) if err.is_map_full() => return Err(err),
+                    Err(err) => {
+                        let failures = self.record_non_deterministic_failure(def.id, built_up_to);
+                        if failures >= MAX_NON_DETERMINISTIC_BUILD_RETRIES {
+                            self.clear_build_failures(def.id);
+                            write_build_state(
+                                txn,
+                                dbs,
+                                def.id,
+                                &BuildState::Degraded { code: err.code, message: err.message },
+                            )?;
+                        } else {
+                            return Err(err);
+                        }
+                    }
                 }
                 return Ok(Some(()));
             }
@@ -266,55 +478,47 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
         Ok(chunks)
     }
 
-    /// Rebuilds one index (or all indexes when `target == None`) from scratch from primary storage
-    /// using O(1) `truncate` on the pooled `SubDbSlot` (zero DBI leak!).
+    /// Rebuilds one index (or all indexes when `target == None`) from scratch into a fresh staging
+    /// `SubDbSlot` via atomic ping-pong `swap_index_slot` (leaving the live slot intact on failure!).
     pub fn rebuild<C: Clock>(&self, engine: &Engine<S, V, C>, target: Option<IndexId>) -> Result<usize> {
         Ok(self.rebuild_with_receipt(engine, target)?.0)
     }
 
-    /// Like `rebuild`, also returning the atomic `MaintReceipt` captured inside the rebuild write txn.
+    /// Like `rebuild`, also returning the atomic `MaintReceipt` captured inside the final slot-swap txn.
     pub fn rebuild_with_receipt<C: Clock>(
         &self,
         engine: &Engine<S, V, C>,
         target: Option<IndexId>,
     ) -> Result<(usize, MaintReceipt)> {
-        engine.run_maintenance_write(|txn, schema, dbs| {
-            let mut count = 0usize;
-            for def in &schema.indexes {
-                if let Some(tid) = target
-                    && def.id != tid
-                {
+        if let Some(tid) = target {
+            let mr = self.rebuild_single_ping_pong(engine, tid)?;
+            return Ok((1, mr));
+        }
+        let (snap_epoch, index_ids): (u64, Vec<IndexId>) = {
+            let (_ro, schema) = engine.begin_read_pinned()?;
+            (schema.epoch, schema.indexes.iter().map(|d| d.id).collect())
+        };
+        let mut count = 0usize;
+        let mut last_mr: Option<MaintReceipt> = None;
+        for id in index_ids {
+            match self.rebuild_single_ping_pong(engine, id) {
+                Ok(mr) => {
+                    count += 1;
+                    last_mr = Some(mr);
+                }
+                Err(err) if err.code == ErrorCode::UnknownIndex && engine.schema().epoch != snap_epoch => {
+                    // Index was concurrently dropped by `set_schema` during a full rebuild.
                     continue;
                 }
-                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
-                txn.truncate(db)?;
-
-                if let Some(ext) = self.find_external(&def.kind) {
-                    ext.rebuild_index(txn, schema, dbs, def, db)?;
-                } else if let IndexKind::Rank { relations, weighted } = &def.kind {
-                    rank::rebuild_in_txn(txn, dbs, db, def.type_id, relations, *weighted, true)?;
-                } else {
-                    if let IndexKind::Order { locale, .. } = &def.kind {
-                        let cached = self.collators.get_or_build(locale)?;
-                        order::write_stamp(txn, db, &cached)?;
-                    }
-                    let keys = scan_type_keys(txn, dbs, def.type_id)?;
-                    for ek in keys {
-                        if let Some(row) = read_packed_row(txn, dbs, ek)? {
-                            self.apply_builtin_delta(txn, dbs, def, db, ek, (None, Some(&row)))?;
-                        }
-                    }
-                }
-                write_build_state(txn, dbs, def.id, &BuildState::Ready)?;
-                count += 1;
+                Err(err) => return Err(err),
             }
-            if let Some(tid) = target
-                && count == 0
-            {
-                return Err(ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", tid.0)));
-            }
-            Ok(count)
-        })
+        }
+        if let Some(mr) = last_mr {
+            Ok((count, mr))
+        } else {
+            let ((), mr) = engine.run_maintenance_write(|_, _, _| Ok(()))?;
+            Ok((0, mr))
+        }
     }
 
     /// Differential verifier proving `derived == rebuild(primary)` byte-for-byte for every Ready index!
@@ -331,7 +535,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
                 continue;
             }
             found_target = true;
-            let state = read_build_state(&txn, &dbs, def.id)?.unwrap_or(BuildState::Ready);
+            let state = self.effective_build_state(&txn, engine, &dbs, def)?;
             if !state.is_ready() {
                 report.mismatches.push(IndexMismatch {
                     index_id: def.id,
@@ -357,6 +561,12 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
                 continue;
             }
             if matches!(def.kind, IndexKind::Vector { .. }) {
+                report.mismatches.push(IndexMismatch {
+                    index_id: def.id,
+                    index_name: def.name.clone(),
+                    detail: "vector index cannot be verified: no ExternalProjection registered for Vector".into(),
+                });
+                report.checked_indexes += 1;
                 continue;
             }
 
@@ -386,13 +596,13 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
         Ok(report)
     }
 
-    /// Returns the `BuildState` status of every declared index.
+    /// Returns the effective `BuildState` status of every declared index.
     pub fn index_status<C: Clock>(&self, engine: &Engine<S, V, C>) -> Result<Vec<IndexStatus>> {
         let (txn, schema) = engine.begin_read_pinned()?;
         let dbs = engine.dbs();
         let mut out = Vec::with_capacity(schema.indexes.len());
         for def in &schema.indexes {
-            let state = read_build_state(&txn, &dbs, def.id)?.unwrap_or(BuildState::Ready);
+            let state = self.effective_build_state(&txn, engine, &dbs, def)?;
             out.push(IndexStatus { index_id: def.id, name: def.name.clone(), slot: def.slot, state });
         }
         Ok(out)
@@ -483,6 +693,20 @@ impl<S: KvStore, V: Vfs> ProjectionSink<S, V> for ProjectionRegistry<S, V> {
                 continue;
             }
             let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+
+            if let IndexKind::Order { locale, .. } = &def.kind {
+                let cached = self.collators.get_or_build(locale)?;
+                if !order::stamp_matches(txn, db, &cached)? {
+                    let hw = max_type_key(txn, dbs, def.type_id)?.unwrap_or(EntityKey(0));
+                    write_build_state(
+                        txn,
+                        dbs,
+                        def.id,
+                        &BuildState::Rebuilding { built_up_to: EntityKey(0), high_water: hw },
+                    )?;
+                    continue;
+                }
+            }
 
             if let IndexKind::Value { fields, unique: true } = &def.kind {
                 let spec = value::ValueIndexSpec { db, index_name: &def.name, fields, unique: true };

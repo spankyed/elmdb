@@ -261,11 +261,13 @@ pub fn find_best_compound_value_index<R: KvRead>(
     Ok(best.map(|(_, m)| m))
 }
 
-/// Finds a ready `Order` index on `(type_id, field, locale)`.
+/// Finds a ready `Order` index on `(type_id, field, locale)` whose persisted ICU collator stamp
+/// matches the current binary's collator.
 pub fn find_ready_order_index<'a, R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
     schema: &'a CompiledSchema,
+    collators: &elmdb_projections::CollatorCache,
     type_id: TypeId,
     field: FieldId,
     locale: &str,
@@ -278,11 +280,25 @@ pub fn find_ready_order_index<'a, R: KvRead>(
             && *f == field
             && loc == locale
             && is_index_ready(txn, dbs, def.id)?
+            && order_index_stamp_matches(txn, collators, def, loc)?
         {
             return Ok(Some(def));
         }
     }
     Ok(None)
+}
+
+fn order_index_stamp_matches<R: KvRead>(
+    txn: &R,
+    collators: &elmdb_projections::CollatorCache,
+    def: &IndexDef,
+    locale: &str,
+) -> Result<bool> {
+    let Some(db) = txn.open_subdb_existing(&def.subdb_slot().name(), elmdb_storage::DbFlags::DEFAULT)? else {
+        return Ok(false);
+    };
+    let cached = collators.get_or_build(locale)?;
+    elmdb_projections::order::stamp_matches(txn, db, &cached)
 }
 
 /// Finds a ready `Trigram` index on `type_id` covering `field`.
@@ -532,6 +548,7 @@ pub fn optimize_plan<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
     schema: &CompiledSchema,
+    collators: &elmdb_projections::CollatorCache,
     plan: &LogicalPlan,
     cache: Option<&PlanCache>,
 ) -> Result<(CachedStrategy, bool)> {
@@ -540,16 +557,26 @@ pub fn optimize_plan<R: KvRead>(
     if let Some(c) = cache
         && let Some(hit) = c.get(&shape_key)
     {
-        // Verify any cached index is still Ready (e.g., after a rebuild/failure within same epoch).
+        // Verify any cached index is still Ready (and stamp-valid for Order indexes).
         let valid = hit.chosen_index.is_none_or(|id| is_index_ready(txn, dbs, id).unwrap_or(false))
-            && hit.use_index_order.is_none_or(|id| is_index_ready(txn, dbs, id).unwrap_or(false))
+            && hit.use_index_order.is_none_or(|id| {
+                if !is_index_ready(txn, dbs, id).unwrap_or(false) {
+                    return false;
+                }
+                if let Some(def) = schema.index_by_id(id)
+                    && let IndexKind::Order { locale, .. } = &def.kind
+                {
+                    return order_index_stamp_matches(txn, collators, def, locale).unwrap_or(false);
+                }
+                true
+            })
             && hit.use_trigram_index.is_none_or(|id| is_index_ready(txn, dbs, id).unwrap_or(false));
         if valid {
             return Ok((hit, true));
         }
     }
 
-    let (strategy, any_not_ready) = compute_strategy(txn, dbs, schema, &plan.root)?;
+    let (strategy, any_not_ready) = compute_strategy(txn, dbs, schema, collators, &plan.root)?;
     if let Some(c) = cache
         && !any_not_ready
     {
@@ -562,11 +589,19 @@ fn any_index_not_ready_for_type<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
     schema: &CompiledSchema,
+    collators: &elmdb_projections::CollatorCache,
     type_id: TypeId,
 ) -> Result<bool> {
     for idx in &schema.indexes {
-        if idx.type_id == type_id && !is_index_ready(txn, dbs, idx.id)? {
-            return Ok(true);
+        if idx.type_id == type_id {
+            if !is_index_ready(txn, dbs, idx.id)? {
+                return Ok(true);
+            }
+            if let IndexKind::Order { locale, .. } = &idx.kind
+                && !order_index_stamp_matches(txn, collators, idx, locale)?
+            {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -576,6 +611,7 @@ fn compute_strategy<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
     schema: &CompiledSchema,
+    collators: &elmdb_projections::CollatorCache,
     root: &LogicalNode,
 ) -> Result<(CachedStrategy, bool)> {
     // Detect `Terminal(Count)` over `Filter(Eq)` over `Source(Type { include_trashed: false })` -> O(1) count pushdown!
@@ -590,7 +626,7 @@ fn compute_strategy<R: KvRead>(
         && let Some(idx) = find_ready_value_index(txn, dbs, schema, *type_id, *field)?
         && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
     {
-        let any_not_ready = any_index_not_ready_for_type(txn, dbs, schema, *type_id)?;
+        let any_not_ready = any_index_not_ready_for_type(txn, dbs, schema, collators, *type_id)?;
         return Ok((
             CachedStrategy {
                 access_label: format!("O1CountPushdown({})", idx.name),
@@ -598,7 +634,6 @@ fn compute_strategy<R: KvRead>(
                 use_count_pushdown: true,
                 use_index_order: None,
                 use_trigram_index: None,
-                compound_bound_cols: 1,
             },
             any_not_ready,
         ));
@@ -609,7 +644,6 @@ fn compute_strategy<R: KvRead>(
     let mut chosen_index: Option<IndexId> = None;
     let mut use_index_order: Option<IndexId> = None;
     let mut use_trigram_index: Option<IndexId> = None;
-    let mut compound_bound_cols = 0usize;
     let mut access_label = "PrimaryScan".to_owned();
 
     // Find source type first.
@@ -643,7 +677,7 @@ fn compute_strategy<R: KvRead>(
                     );
                     if after.is_none() && direct_live_source {
                         if let Some(loc) = locale {
-                            if let Some(idx) = find_ready_order_index(txn, dbs, schema, tid, *field, loc)? {
+                            if let Some(idx) = find_ready_order_index(txn, dbs, schema, collators, tid, *field, loc)? {
                                 use_index_order = Some(idx.id);
                             }
                         } else if let Some(idx) = find_ready_value_index(txn, dbs, schema, tid, *field)?
@@ -664,7 +698,6 @@ fn compute_strategy<R: KvRead>(
                             find_best_compound_value_index(txn, dbs, schema, tid, &conjuncts, Some(*field))?
                         {
                             chosen_index = Some(m.index_id);
-                            compound_bound_cols = m.bound_cols();
                             access_label = format!("ValueIndex({})", m.index_name);
                             if after.is_none() && m.order_aligned {
                                 use_index_order = Some(m.index_id);
@@ -685,7 +718,6 @@ fn compute_strategy<R: KvRead>(
                             && let Some(m) = find_best_compound_value_index(txn, dbs, schema, tid, &conjuncts, None)?
                         {
                             chosen_index = Some(m.index_id);
-                            compound_bound_cols = m.bound_cols();
                             access_label = format!("ValueIndex({})", m.index_name);
                         }
                         for c in &conjuncts {
@@ -698,7 +730,6 @@ fn compute_strategy<R: KvRead>(
                                         && let Some(idx) = find_ready_value_index(txn, dbs, schema, tid, *f)?
                                     {
                                         chosen_index = Some(idx.id);
-                                        compound_bound_cols = 1;
                                         access_label = format!("ValueIndex({})", idx.name);
                                     }
                                 }
@@ -730,18 +761,11 @@ fn compute_strategy<R: KvRead>(
     }
 
     let any_not_ready = match base_type {
-        Some(tid) => any_index_not_ready_for_type(txn, dbs, schema, tid)?,
+        Some(tid) => any_index_not_ready_for_type(txn, dbs, schema, collators, tid)?,
         None => false,
     };
     Ok((
-        CachedStrategy {
-            access_label,
-            chosen_index,
-            use_count_pushdown: false,
-            use_index_order,
-            use_trigram_index,
-            compound_bound_cols,
-        },
+        CachedStrategy { access_label, chosen_index, use_count_pushdown: false, use_index_order, use_trigram_index },
         any_not_ready,
     ))
 }

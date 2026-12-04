@@ -211,7 +211,64 @@ pub enum FieldKind {
     Any,
 }
 
+/// Compile-time capability table for a `FieldKind`, shared across schema compilation,
+/// index projections, and the query optimizer/executor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldCapabilities {
+    /// Whether values of this field encode into ordered `Value` index keys (`TAG_MAIN`)
+    /// rather than `TAG_UNORDERED` (+ `TAG_UNIQUE_HASH` when unique).
+    pub ordered_value_key: bool,
+    /// Whether this field can be used in an ICU `Order` index.
+    pub order_index: bool,
+    /// Whether this field can be indexed by a BM25F `Text` index.
+    pub text_index: bool,
+    /// Whether this field can be indexed by a `Trigram` substring/regex index.
+    pub trigram_index: bool,
+}
+
 impl FieldKind {
+    /// Authoritative capability lookup for every `FieldKind` variant.
+    pub fn capabilities(&self) -> FieldCapabilities {
+        match self {
+            Self::String => {
+                FieldCapabilities { ordered_value_key: true, order_index: true, text_index: true, trigram_index: true }
+            }
+            Self::Enum(_) => {
+                FieldCapabilities { ordered_value_key: true, order_index: false, text_index: true, trigram_index: true }
+            }
+            Self::Number | Self::Integer | Self::Int64 | Self::Boolean | Self::Timestamp | Self::Ref { .. } => {
+                FieldCapabilities {
+                    ordered_value_key: true,
+                    order_index: false,
+                    text_index: false,
+                    trigram_index: false,
+                }
+            }
+            Self::List(inner) => {
+                // `text` and `trigram` extractors descend exactly one list level (`List<String|Enum|Any>`).
+                let one_level_text = matches!(inner.as_ref(), Self::String | Self::Enum(_) | Self::Any);
+                FieldCapabilities {
+                    ordered_value_key: false,
+                    order_index: false,
+                    text_index: one_level_text,
+                    trigram_index: one_level_text,
+                }
+            }
+            Self::Bytes | Self::Object => FieldCapabilities {
+                ordered_value_key: false,
+                order_index: false,
+                text_index: false,
+                trigram_index: false,
+            },
+            Self::Any => FieldCapabilities {
+                ordered_value_key: false,
+                order_index: false,
+                text_index: true,
+                trigram_index: true,
+            },
+        }
+    }
+
     pub fn contains_ref(&self) -> bool {
         match self {
             Self::Ref { .. } => true,
@@ -628,7 +685,7 @@ impl CompiledSchema {
                             continue;
                         }
                         match tdef.field_by_name(field) {
-                            Some(fd) if matches!(fd.kind, FieldKind::String) => {
+                            Some(fd) if fd.kind.capabilities().order_index => {
                                 IndexKind::Order { field: fd.id, locale: locale.clone() }
                             }
                             Some(fd) => {
@@ -652,7 +709,11 @@ impl CompiledSchema {
                         let mut fids = Vec::with_capacity(fields.len());
                         for (f, w) in fields {
                             match tdef.field_by_name(f) {
-                                Some(fd) => fids.push((fd.id, (*w).max(1))),
+                                Some(fd) if fd.kind.capabilities().text_index => fids.push((fd.id, (*w).max(1))),
+                                Some(fd) => errors.push(format!(
+                                    "{path}: text index field '{f}' does not support text indexing (got {:?})",
+                                    fd.kind
+                                )),
                                 None => errors.push(format!("{path}: unknown field '{f}'")),
                             }
                         }
@@ -666,7 +727,11 @@ impl CompiledSchema {
                         let mut fids = Vec::with_capacity(fields.len());
                         for f in fields {
                             match tdef.field_by_name(f) {
-                                Some(fd) => fids.push(fd.id),
+                                Some(fd) if fd.kind.capabilities().trigram_index => fids.push(fd.id),
+                                Some(fd) => errors.push(format!(
+                                    "{path}: trigram index field '{f}' does not support trigram indexing (got {:?})",
+                                    fd.kind
+                                )),
                                 None => errors.push(format!("{path}: unknown field '{f}'")),
                             }
                         }
@@ -924,5 +989,124 @@ fn field_kind_compatible(old: &FieldKind, new: &FieldKind) -> bool {
         (FieldKind::Enum(old_vals), FieldKind::Enum(new_vals)) => old_vals.iter().all(|v| new_vals.contains(v)),
         (FieldKind::List(a), FieldKind::List(b)) => field_kind_compatible(a, b),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+
+    #[test]
+    fn field_capabilities_cover_all_field_kinds() {
+        let s = FieldKind::String.capabilities();
+        assert_eq!(
+            s,
+            FieldCapabilities { ordered_value_key: true, order_index: true, text_index: true, trigram_index: true }
+        );
+
+        let en = FieldKind::Enum(vec!["a".into()]).capabilities();
+        assert_eq!(
+            en,
+            FieldCapabilities { ordered_value_key: true, order_index: false, text_index: true, trigram_index: true }
+        );
+
+        for kind in [
+            FieldKind::Number,
+            FieldKind::Integer,
+            FieldKind::Int64,
+            FieldKind::Boolean,
+            FieldKind::Timestamp,
+            FieldKind::Ref { to: vec![TypeId(1)], on_delete: OnDeletePolicy::Restrict },
+        ] {
+            assert_eq!(
+                kind.capabilities(),
+                FieldCapabilities {
+                    ordered_value_key: true,
+                    order_index: false,
+                    text_index: false,
+                    trigram_index: false
+                },
+                "unexpected caps for {kind:?}"
+            );
+        }
+
+        for kind in [
+            FieldKind::Bytes,
+            FieldKind::Object,
+            FieldKind::List(Box::new(FieldKind::Int64)),
+            FieldKind::List(Box::new(FieldKind::List(Box::new(FieldKind::String)))),
+        ] {
+            assert_eq!(
+                kind.capabilities(),
+                FieldCapabilities {
+                    ordered_value_key: false,
+                    order_index: false,
+                    text_index: false,
+                    trigram_index: false
+                },
+                "unexpected caps for {kind:?}"
+            );
+        }
+
+        for inner in [FieldKind::String, FieldKind::Enum(vec!["x".into()]), FieldKind::Any] {
+            assert_eq!(
+                FieldKind::List(Box::new(inner.clone())).capabilities(),
+                FieldCapabilities {
+                    ordered_value_key: false,
+                    order_index: false,
+                    text_index: true,
+                    trigram_index: true
+                },
+                "unexpected List<{inner:?}> caps"
+            );
+        }
+
+        assert_eq!(
+            FieldKind::Any.capabilities(),
+            FieldCapabilities { ordered_value_key: false, order_index: false, text_index: true, trigram_index: true }
+        );
+
+        // Compile-time rejection of Text/Trigram on nested List<List<String>> vs acceptance on List<String>!
+        let mk_list_schema = |list_kind: RawFieldKind, idx_kind: RawIndexKind| {
+            let mut fields = BTreeMap::new();
+            fields.insert("tags".into(), RawField { kind: list_kind, optional: false, nullable: false });
+            let mut indexes = BTreeMap::new();
+            indexes.insert("idx".into(), RawIndex { kind: idx_kind });
+            let mut types = BTreeMap::new();
+            types.insert("T".into(), RawType { fields, indexes, ..Default::default() });
+            RawSchema { types, relations: BTreeMap::new() }
+        };
+        let nested_list =
+            RawFieldKind::List { of: Box::new(RawFieldKind::List { of: Box::new(RawFieldKind::String) }) };
+        let flat_list = RawFieldKind::List { of: Box::new(RawFieldKind::String) };
+        let mut pool = SubDbPool::default();
+        assert_eq!(
+            CompiledSchema::compile(
+                &mk_list_schema(nested_list.clone(), RawIndexKind::Text { fields: vec![("tags".into(), 1)] }),
+                None,
+                &mut pool
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidSchema
+        );
+        assert_eq!(
+            CompiledSchema::compile(
+                &mk_list_schema(nested_list, RawIndexKind::Trigram { fields: vec!["tags".into()] }),
+                None,
+                &mut pool
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidSchema
+        );
+        assert!(
+            CompiledSchema::compile(
+                &mk_list_schema(flat_list, RawIndexKind::Trigram { fields: vec!["tags".into()] }),
+                None,
+                &mut pool
+            )
+            .is_ok()
+        );
     }
 }

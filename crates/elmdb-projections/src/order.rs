@@ -120,12 +120,18 @@ pub fn sort_key(collator: &CollatorBorrowed<'static>, text: &str, room: usize) -
     SortKey { bytes: sink.bytes, cut }
 }
 
+/// Explicit ICU4X crate + CLDR data version included in `CollatorStamp` so any ICU/CLDR upgrade
+/// deterministically invalidates stale persisted sort keys even if the 24 probe strings happen
+/// to collate identically.
+pub const ICU_COLLATOR_STAMP_VERSION: &str = "icu_collator-2.4.0-cldr-46";
+
 pub fn compute_stamp(locale: &str, collator: &CollatorBorrowed<'static>) -> CollatorStamp {
     let mut hash = Sha256::new();
     let mut part = |b: &[u8]| {
         hash.update((b.len() as u64).to_be_bytes());
         hash.update(b);
     };
+    part(ICU_COLLATOR_STAMP_VERSION.as_bytes());
     part(locale.as_bytes());
     part(&LAYOUT_VERSION.to_be_bytes());
     part(&(MAX_SORT_KEY_BYTES as u64).to_be_bytes());

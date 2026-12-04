@@ -512,7 +512,7 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   /** Materialized rank projection scoring step. */
   ranked(index: string): QueryBuilder<TResult>;
   /** Trigram + Levenshtein fuzzy label scoring step. */
-  fuzzy(field: string, query: string, maxDistance: number): QueryBuilder<TResult>;
+  fuzzy(field: string, query: string, maxDistance: 0 | 1 | 2): QueryBuilder<TResult>;
   /** Exponential recency decay scoring step over a timestamp/numeric field. */
   recency(field: string, opts: RecencyOptions): QueryBuilder<TResult>;
   /** Multi-signal score fusion (Reciprocal Rank Fusion or normalized linear blend). */
@@ -893,7 +893,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return this.score({ kind: 'rankIndex', index });
   }
 
-  fuzzy(field: string, query: string, maxDistance: number): QueryBuilder<TResult> {
+  fuzzy(field: string, query: string, maxDistance: 0 | 1 | 2): QueryBuilder<TResult> {
     return this.score({ kind: 'fuzzyLabel', field, query, maxDistance });
   }
 

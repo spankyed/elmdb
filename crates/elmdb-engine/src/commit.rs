@@ -918,7 +918,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             pool.recycle(old_slot)?;
 
             let seq = self.next_commit_seq(&txn)?;
-            let maint_seq = read_maint_seq(&txn, &self.dbs)?;
+            let maint_seq = bump_maint_seq(&mut txn, &self.dbs)?;
             persist_schema_and_pool(&mut txn, &self.dbs, &schema, &pool, seq)?;
             write_commit_summary(
                 &mut txn,
@@ -3654,6 +3654,9 @@ const SYSTEM_SUBDB_SPECS: &[(&str, DbFlags)] = &[
     ("adj", DbFlags::DEFAULT),
 ];
 
+/// Number of fixed LMDB system sub-DBs opened by `SystemDbs` (10).
+pub const SYSTEM_DB_COUNT: usize = SYSTEM_SUBDB_SPECS.len();
+
 fn open_subdb_ro_or_corrupt<S: KvStore, V: Vfs>(
     gate: &DurabilityGate<S, V>,
     ro: &S::RoTxn<'_>,
@@ -4679,6 +4682,299 @@ fn read_adj_edges<R: KvRead>(
     Ok(out)
 }
 
+/// Streaming O(1)-working-memory integrity verifier across primary and system tables:
+/// verifies bidirectional consistency of `ext_id <-> entities`, `entities <-> blobs`,
+/// `entities <-> adj(TAG_TYPE_LIST, TAG_REF_IN)`, and `relations <-> adj(TAG_ADJ_OUT, TAG_ADJ_IN, TAG_ADJ_BY_KIND)`.
+pub fn check_primary_integrity<R: KvRead>(
+    ro: &R,
+    schema: &CompiledSchema,
+    dbs: &SystemDbs,
+    max_mismatches: usize,
+) -> Result<Vec<String>> {
+    let mut mismatches = Vec::new();
+    let push = |mismatches: &mut Vec<String>, msg: String| {
+        if mismatches.len() < max_mismatches {
+            mismatches.push(msg);
+        }
+    };
+
+    // 1. `ext_id` -> `entities`
+    {
+        let mut cur = ro.cursor(dbs.ext_id)?;
+        let mut step = cur.first()?;
+        while let Some((k, v)) = step {
+            if mismatches.len() >= max_mismatches {
+                return Ok(mismatches);
+            }
+            let ext_id = match std::str::from_utf8(k) {
+                Ok(s) => s,
+                Err(_) => {
+                    push(&mut mismatches, "primary(ext_id): non-UTF8 key".into());
+                    step = cur.next()?;
+                    continue;
+                }
+            };
+            if v.len() != 8 {
+                push(&mut mismatches, format!("primary(ext_id): key '{ext_id}' has invalid value len {}", v.len()));
+                step = cur.next()?;
+                continue;
+            }
+            let ek = EntityKey(u64::from_le_bytes(v.try_into().expect("8")));
+            match ro.get(dbs.entities, &ek.to_ne_bytes())? {
+                None => push(&mut mismatches, format!("primary(ext_id): '{ext_id}' points to missing entity {ek:?}")),
+                Some(raw) => match decode_row_header(raw) {
+                    Err(e) => push(
+                        &mut mismatches,
+                        format!("primary(ext_id): '{ext_id}' points to corrupt entity {ek:?}: {}", e.message),
+                    ),
+                    Ok((hdr, _)) if hdr.ext_id != ext_id => push(
+                        &mut mismatches,
+                        format!("primary(ext_id): '{ext_id}' maps to {ek:?} whose header ext_id is '{}'", hdr.ext_id),
+                    ),
+                    Ok(_) => {}
+                },
+            }
+            step = cur.next()?;
+        }
+    }
+
+    // 2. `entities` -> `ext_id`, `type_list`, `blobs`, `ref_in`
+    {
+        let mut cur = ro.cursor(dbs.entities)?;
+        let mut step = cur.first()?;
+        while let Some((k, raw)) = step {
+            if mismatches.len() >= max_mismatches {
+                return Ok(mismatches);
+            }
+            let ek = EntityKey::from_ne_bytes(k.try_into().expect("INTEGER_KEY 8B"));
+            let row = match decode_row(raw, |fid| Ok(ro.get(dbs.blobs, &blob_key(ek, fid))?.map(ToOwned::to_owned))) {
+                Ok(r) => r,
+                Err(e) => {
+                    push(&mut mismatches, format!("primary(entities): corrupt row {ek:?}: {}", e.message));
+                    step = cur.next()?;
+                    continue;
+                }
+            };
+            if schema.type_by_id(row.header.type_id).is_none() {
+                push(
+                    &mut mismatches,
+                    format!("primary(entities): entity {ek:?} has unknown type_id {}", row.header.type_id.0),
+                );
+            }
+            match ro.get(dbs.ext_id, row.header.ext_id.as_bytes())? {
+                Some(v) if v.len() == 8 && EntityKey(u64::from_le_bytes(v.try_into().expect("8"))) == ek => {}
+                _ => push(
+                    &mut mismatches,
+                    format!("primary(entities): entity {ek:?} ('{}') missing/mismatched in ext_id", row.header.ext_id),
+                ),
+            }
+            if ro.get(dbs.adj, &type_list_key(row.header.type_id, ek))?.is_none() {
+                push(
+                    &mut mismatches,
+                    format!(
+                        "primary(entities): entity {ek:?} missing from type_list for type {}",
+                        row.header.type_id.0
+                    ),
+                );
+            }
+            let mut refs: FxHashSet<(EntityKey, FieldId)> = FxHashSet::default();
+            for (&fid, val) in &row.fields {
+                collect_entity_refs(val, fid, &mut refs);
+            }
+            for (target, fid) in refs {
+                if ro.get(dbs.adj, &ref_in_key(target, ek, fid))?.is_none() {
+                    push(
+                        &mut mismatches,
+                        format!("primary(entities): entity {ek:?} field {} -> {target:?} missing from ref_in", fid.0),
+                    );
+                }
+            }
+            step = cur.next()?;
+        }
+    }
+
+    // 3. `blobs` -> `entities` (detect orphan blobs)
+    {
+        let mut cur = ro.cursor(dbs.blobs)?;
+        let mut step = cur.first()?;
+        while let Some((k, _)) = step {
+            if mismatches.len() >= max_mismatches {
+                return Ok(mismatches);
+            }
+            if k.len() != 10 {
+                push(&mut mismatches, format!("primary(blobs): invalid key len {}", k.len()));
+                step = cur.next()?;
+                continue;
+            }
+            let ek = EntityKey::from_be_bytes(k[0..8].try_into().expect("8"));
+            let fid = FieldId(u16::from_be_bytes(k[8..10].try_into().expect("2")));
+            match ro.get(dbs.entities, &ek.to_ne_bytes())? {
+                None => push(&mut mismatches, format!("primary(blobs): orphan blob ({ek:?}, field {})", fid.0)),
+                Some(raw) => match blob_field_ids_of(raw) {
+                    Ok(fids) if fids.contains(&fid) => {}
+                    Ok(_) => {
+                        push(&mut mismatches, format!("primary(blobs): unreferenced blob ({ek:?}, field {})", fid.0))
+                    }
+                    Err(e) => {
+                        push(&mut mismatches, format!("primary(blobs): owner entity {ek:?} corrupt: {}", e.message))
+                    }
+                },
+            }
+            step = cur.next()?;
+        }
+    }
+
+    // 4. `relations` -> `entities` & `adj` (`TAG_ADJ_OUT`, `TAG_ADJ_IN`, `TAG_ADJ_BY_KIND`)
+    {
+        let mut cur = ro.cursor(dbs.relations)?;
+        let mut step = cur.first()?;
+        while let Some((k, v)) = step {
+            if mismatches.len() >= max_mismatches {
+                return Ok(mismatches);
+            }
+            let rk = RelKey::from_ne_bytes(k.try_into().expect("INTEGER_KEY 8B"));
+            let edge = match PackedEdge::decode(rk, v) {
+                Ok(e) => e,
+                Err(e) => {
+                    push(&mut mismatches, format!("primary(relations): corrupt edge {rk:?}: {}", e.message));
+                    step = cur.next()?;
+                    continue;
+                }
+            };
+            if schema.relation_by_id(edge.kind).is_none() {
+                push(&mut mismatches, format!("primary(relations): edge {rk:?} has unknown kind {}", edge.kind.0));
+            }
+            if ro.get(dbs.entities, &edge.src.to_ne_bytes())?.is_none() {
+                push(&mut mismatches, format!("primary(relations): edge {rk:?} missing src {:?}", edge.src));
+            }
+            if ro.get(dbs.entities, &edge.dst.to_ne_bytes())?.is_none() {
+                push(&mut mismatches, format!("primary(relations): edge {rk:?} missing dst {:?}", edge.dst));
+            }
+            let mut expected_out = [0u8; 16];
+            expected_out[0..8].copy_from_slice(&edge.dst.to_be_bytes());
+            expected_out[8..16].copy_from_slice(&edge.weight.to_bits().to_le_bytes());
+            if ro.get(dbs.adj, &adj_key(TAG_ADJ_OUT, edge.src, edge.kind, rk))? != Some(&expected_out[..]) {
+                push(&mut mismatches, format!("primary(relations): edge {rk:?} missing/mismatched in adj_out"));
+            }
+            let mut expected_in = [0u8; 16];
+            expected_in[0..8].copy_from_slice(&edge.src.to_be_bytes());
+            expected_in[8..16].copy_from_slice(&edge.weight.to_bits().to_le_bytes());
+            if ro.get(dbs.adj, &adj_key(TAG_ADJ_IN, edge.dst, edge.kind, rk))? != Some(&expected_in[..]) {
+                push(&mut mismatches, format!("primary(relations): edge {rk:?} missing/mismatched in adj_in"));
+            }
+            if ro.get(dbs.adj, &adj_by_kind_key(edge.kind, rk))?.is_none() {
+                push(&mut mismatches, format!("primary(relations): edge {rk:?} missing in adj_by_kind"));
+            }
+            step = cur.next()?;
+        }
+    }
+
+    // 5. `adj` reverse check (detect orphan `adj_out`, `adj_in`, `adj_by_kind`, `ref_in`, `type_list` entries)
+    {
+        let mut cur = ro.cursor(dbs.adj)?;
+        let mut step = cur.first()?;
+        while let Some((k, v)) = step {
+            if mismatches.len() >= max_mismatches {
+                return Ok(mismatches);
+            }
+            match k.first().copied() {
+                Some(TAG_ADJ_OUT) | Some(TAG_ADJ_IN) => {
+                    if k.len() != 19 || v.len() != 16 {
+                        push(&mut mismatches, format!("primary(adj): corrupt adj_out/in entry len {}", k.len()));
+                    } else {
+                        let node = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
+                        let kind = RelKindId(u16::from_be_bytes(k[9..11].try_into().expect("2")));
+                        let rk = RelKey::from_be_bytes(k[11..19].try_into().expect("8"));
+                        let peer = EntityKey::from_be_bytes(v[0..8].try_into().expect("8"));
+                        let wbits = u64::from_le_bytes(v[8..16].try_into().expect("8"));
+                        match ro.get(dbs.relations, &rk.to_ne_bytes())? {
+                            None => push(&mut mismatches, format!("primary(adj): orphan adj entry for {rk:?}")),
+                            Some(raw) => match PackedEdge::decode(rk, raw) {
+                                Err(e) => {
+                                    push(&mut mismatches, format!("primary(adj): corrupt rel {rk:?}: {}", e.message))
+                                }
+                                Ok(edge) => {
+                                    let expected_pair =
+                                        if k[0] == TAG_ADJ_OUT { (edge.src, edge.dst) } else { (edge.dst, edge.src) };
+                                    if edge.kind != kind
+                                        || expected_pair != (node, peer)
+                                        || edge.weight.to_bits() != wbits
+                                    {
+                                        push(&mut mismatches, format!("primary(adj): adj entry mismatches rel {rk:?}"));
+                                    }
+                                }
+                            },
+                        }
+                    }
+                }
+                Some(TAG_ADJ_BY_KIND) => {
+                    if k.len() != 11 {
+                        push(&mut mismatches, format!("primary(adj): corrupt adj_by_kind key len {}", k.len()));
+                    } else {
+                        let kind = RelKindId(u16::from_be_bytes(k[1..3].try_into().expect("2")));
+                        let rk = RelKey::from_be_bytes(k[3..11].try_into().expect("8"));
+                        match ro.get(dbs.relations, &rk.to_ne_bytes())? {
+                            None => push(&mut mismatches, format!("primary(adj): orphan adj_by_kind for {rk:?}")),
+                            Some(raw) => match PackedEdge::decode(rk, raw) {
+                                Ok(edge) if edge.kind == kind => {}
+                                _ => push(&mut mismatches, format!("primary(adj): adj_by_kind mismatch for {rk:?}")),
+                            },
+                        }
+                    }
+                }
+                Some(TAG_REF_IN) => {
+                    if k.len() != 19 {
+                        push(&mut mismatches, format!("primary(adj): corrupt ref_in key len {}", k.len()));
+                    } else {
+                        let target = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
+                        let referrer = EntityKey::from_be_bytes(k[9..17].try_into().expect("8"));
+                        let fid = FieldId(u16::from_be_bytes(k[17..19].try_into().expect("2")));
+                        match read_packed_field(ro, dbs, referrer, fid) {
+                            Ok(Some(Some(val))) => {
+                                let mut refs = FxHashSet::default();
+                                collect_entity_refs(&val, fid, &mut refs);
+                                if !refs.contains(&(target, fid)) {
+                                    push(
+                                        &mut mismatches,
+                                        format!("primary(adj): stale ref_in ({referrer:?}.{} -> {target:?})", fid.0),
+                                    );
+                                }
+                            }
+                            Ok(_) => push(
+                                &mut mismatches,
+                                format!("primary(adj): orphan ref_in ({referrer:?}.{} -> {target:?})", fid.0),
+                            ),
+                            Err(e) => push(
+                                &mut mismatches,
+                                format!("primary(adj): corrupt referrer row {referrer:?} for ref_in: {}", e.message),
+                            ),
+                        }
+                    }
+                }
+                Some(TAG_TYPE_LIST) => {
+                    if k.len() != 11 {
+                        push(&mut mismatches, format!("primary(adj): corrupt type_list key len {}", k.len()));
+                    } else {
+                        let tid = TypeId(u16::from_be_bytes(k[1..3].try_into().expect("2")));
+                        let ek = EntityKey::from_be_bytes(k[3..11].try_into().expect("8"));
+                        match ro.get(dbs.entities, &ek.to_ne_bytes())? {
+                            None => push(&mut mismatches, format!("primary(adj): orphan type_list entry {ek:?}")),
+                            Some(raw) => match decode_row_header(raw) {
+                                Ok((hdr, _)) if hdr.type_id == tid => {}
+                                _ => push(&mut mismatches, format!("primary(adj): type_list type mismatch for {ek:?}")),
+                            },
+                        }
+                    }
+                }
+                other => push(&mut mismatches, format!("primary(adj): unknown tag {other:?}")),
+            }
+            step = cur.next()?;
+        }
+    }
+
+    Ok(mismatches)
+}
+
 #[cfg(test)]
 mod projected_read_tests {
     use super::*;
@@ -5052,5 +5348,454 @@ mod projected_read_tests {
             Err(e) => e,
         };
         assert_eq!(err.code, ErrorCode::Corrupted);
+    }
+
+    #[test]
+    fn check_primary_integrity_detects_all_table_corruptions() {
+        use crate::catalog::{Cardinality, OnDeletePolicy, RawEndpoint, RawRelation};
+        use elmdb_wire::{EntityTarget, WireOp};
+
+        let make_clean_engine = || {
+            let store = SimKvStore::new(SimKvConfig::default());
+            let vfs = SimVfs::new(BootId([0x61; 16]));
+            let clock = SimClock::new(1_700_000_000_000);
+            let (eng, _) =
+                Engine::open(store, vfs, clock, std::path::PathBuf::from("/sim-primary-check"), DurabilityMode::Unsafe)
+                    .unwrap();
+            let mut fields = BTreeMap::new();
+            fields.insert("big".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+            fields.insert(
+                "parent".into(),
+                RawField {
+                    kind: RawFieldKind::Ref { to: vec!["Doc".into()], on_delete: OnDeletePolicy::AllowDangling },
+                    optional: true,
+                    nullable: true,
+                },
+            );
+            let mut types = BTreeMap::new();
+            types.insert("Doc".into(), RawType { fields, indexes: BTreeMap::new(), ..Default::default() });
+            let mut relations = BTreeMap::new();
+            relations.insert(
+                "links".into(),
+                RawRelation {
+                    cardinality: Cardinality::ManyToMany,
+                    acyclic: false,
+                    weighted: true,
+                    endpoints: vec![RawEndpoint { source: "Doc".into(), target: "Doc".into() }],
+                    declared_by: None,
+                },
+            );
+            eng.set_schema(&RawSchema { types, relations }).unwrap();
+            eng.execute_batch(&[
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("a".into()),
+                    fields: vec![("big".into(), CanonicalValue::String("Z".repeat(5000)))],
+                },
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("b".into()),
+                    fields: vec![("parent".into(), CanonicalValue::String("a".into()))],
+                },
+                WireOp::Link {
+                    source: EntityTarget::ExternalId("a".into()),
+                    rel_kind: "links".into(),
+                    target: EntityTarget::ExternalId("b".into()),
+                    weight: Some(2.5f64.to_bits()),
+                    info: None,
+                },
+            ])
+            .unwrap();
+            eng
+        };
+
+        type MutateFn<'a> = &'a dyn Fn(&mut GatedWriteTxn<'_, SimKvStore, SimVfs>, &CompiledSchema, &SystemDbs);
+        let check_with = |mutate: MutateFn<'_>, max_m: usize| -> Vec<String> {
+            let eng = make_clean_engine();
+            {
+                let (ro, sc) = eng.begin_read_pinned().unwrap();
+                assert!(check_primary_integrity(&ro, &sc, &eng.dbs(), 16).unwrap().is_empty());
+            }
+            eng.run_maintenance_write(|txn, sc, dbs| {
+                mutate(txn, sc, dbs);
+                Ok(())
+            })
+            .unwrap();
+            let (ro, sc) = eng.begin_read_pinned().unwrap();
+            check_primary_integrity(&ro, &sc, &eng.dbs(), max_m).unwrap()
+        };
+
+        // Step 1: `ext_id` corruptions
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.put(d.ext_id, &[0xFF, 0xFE], &1u64.to_le_bytes()).unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("non-UTF8"))
+        );
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.put(d.ext_id, b"badlen", &[1, 2, 3]).unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("invalid value len"))
+        );
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.put(d.ext_id, b"ghost", &999u64.to_le_bytes()).unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("missing entity"))
+        );
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.put(d.ext_id, b"alias_a", &1u64.to_le_bytes()).unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("header ext_id"))
+        );
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.put(d.entities, &EntityKey(1).to_ne_bytes(), b"bad").unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("corrupt entity"))
+        );
+
+        // Step 2: `entities` corruptions
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    let mut row = read_packed_row(t, d, EntityKey(2)).unwrap().unwrap();
+                    row.header.type_id = TypeId(99);
+                    let enc = encode_row(&row).unwrap();
+                    t.put(d.entities, &EntityKey(2).to_ne_bytes(), &enc.row_bytes).unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("unknown type_id"))
+        );
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.del(d.ext_id, b"a").unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("missing/mismatched in ext_id"))
+        );
+        // ext_id value with len == 8 pointing to a DIFFERENT EntityKey (kills `&& -> ||` and `-> true` at line 4750),
+        // and ext_id value with len != 8 (verifies length check prevents panic).
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.put(d.ext_id, b"a", &2u64.to_le_bytes()).unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("missing/mismatched in ext_id"))
+        );
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.put(d.ext_id, b"a", b"bad").unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("missing/mismatched in ext_id"))
+        );
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.del(d.adj, &type_list_key(TypeId(1), EntityKey(1))).unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("missing from type_list"))
+        );
+        assert!(
+            check_with(
+                &|t, sc, d| {
+                    let p_fid = sc.type_by_name("Doc").unwrap().field_by_name("parent").unwrap().id;
+                    t.del(d.adj, &ref_in_key(EntityKey(1), EntityKey(2), p_fid)).unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("missing from ref_in"))
+        );
+
+        // Step 3: `blobs` corruptions
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.put(d.blobs, &[1, 2], b"x").unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("primary(blobs): invalid key len"))
+        );
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.put(d.blobs, &blob_key(EntityKey(99), FieldId(1)), b"x").unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("orphan blob"))
+        );
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.put(d.blobs, &blob_key(EntityKey(2), FieldId(99)), b"x").unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("unreferenced blob"))
+        );
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.put(d.entities, &EntityKey(1).to_ne_bytes(), b"bad").unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("owner entity"))
+        );
+
+        // Step 4: `relations` corruptions
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.put(d.relations, &RelKey(1).to_ne_bytes(), b"bad").unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("corrupt edge"))
+        );
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    let mut e =
+                        PackedEdge::decode(RelKey(1), t.get(d.relations, &RelKey(1).to_ne_bytes()).unwrap().unwrap())
+                            .unwrap();
+                    e.kind = RelKindId(99);
+                    e.src = EntityKey(88);
+                    e.dst = EntityKey(89);
+                    t.put(d.relations, &RelKey(1).to_ne_bytes(), &e.encode()).unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("unknown kind") || m.contains("missing src"))
+        );
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.del(d.adj, &adj_key(TAG_ADJ_OUT, EntityKey(1), RelKindId(1), RelKey(1))).unwrap();
+                    t.del(d.adj, &adj_key(TAG_ADJ_IN, EntityKey(2), RelKindId(1), RelKey(1))).unwrap();
+                    t.del(d.adj, &adj_by_kind_key(RelKindId(1), RelKey(1))).unwrap();
+                },
+                16
+            )
+            .len()
+                >= 3
+        );
+
+        // Step 5: `adj` reverse orphan / corrupt / mismatch / unknown-tag checks
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.put(d.adj, &[TAG_ADJ_OUT, 1, 2], b"x").unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("corrupt adj_out/in"))
+        );
+        // Valid 19-byte key with short value (kills `k.len() != 19 || v.len() != 16 -> &&` at line 4867).
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.put(d.adj, &adj_key(TAG_ADJ_IN, EntityKey(2), RelKindId(1), RelKey(1)), b"x").unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("corrupt adj_out/in"))
+        );
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.put(d.adj, &adj_key(TAG_ADJ_OUT, EntityKey(1), RelKindId(1), RelKey(99)), &[0u8; 16]).unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("orphan adj entry"))
+        );
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.put(d.adj, &adj_key(TAG_ADJ_IN, EntityKey(2), RelKindId(1), RelKey(1)), &[0xFFu8; 16]).unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("adj entry mismatches rel"))
+        );
+        // Same kind and same `(node, peer)` pair, differing ONLY in weight (kills outer `|| -> &&`).
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    let mut val = [0u8; 16];
+                    val[0..8].copy_from_slice(&EntityKey(1).to_be_bytes());
+                    val[8..16].copy_from_slice(&9.5f64.to_bits().to_le_bytes());
+                    t.put(d.adj, &adj_key(TAG_ADJ_IN, EntityKey(2), RelKindId(1), RelKey(1)), &val).unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("adj entry mismatches rel"))
+        );
+        // Same kind and same weight, differing ONLY in `peer` (kills `edge.kind != kind || expected_pair != ... -> &&` at 4885).
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    let orig = t
+                        .get(d.adj, &adj_key(TAG_ADJ_IN, EntityKey(2), RelKindId(1), RelKey(1)))
+                        .unwrap()
+                        .unwrap()
+                        .to_vec();
+                    let mut val = orig;
+                    val[0..8].copy_from_slice(&EntityKey(99).to_be_bytes());
+                    t.put(d.adj, &adj_key(TAG_ADJ_IN, EntityKey(2), RelKindId(1), RelKey(1)), &val).unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("adj entry mismatches rel"))
+        );
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.put(d.adj, &[TAG_ADJ_BY_KIND, 1], b"").unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("corrupt adj_by_kind"))
+        );
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.put(d.adj, &adj_by_kind_key(RelKindId(1), RelKey(99)), b"").unwrap();
+                    t.put(d.adj, &adj_by_kind_key(RelKindId(2), RelKey(1)), b"").unwrap();
+                },
+                16
+            )
+            .len()
+                >= 2
+        );
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.put(d.adj, &[TAG_REF_IN, 1], b"").unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("corrupt ref_in"))
+        );
+        assert!(
+            check_with(
+                &|t, sc, d| {
+                    let p_fid = sc.type_by_name("Doc").unwrap().field_by_name("parent").unwrap().id;
+                    t.put(d.adj, &ref_in_key(EntityKey(2), EntityKey(2), p_fid), b"").unwrap(); // stale
+                    t.put(d.adj, &ref_in_key(EntityKey(1), EntityKey(99), p_fid), b"").unwrap(); // orphan
+                },
+                16
+            )
+            .len()
+                >= 2
+        );
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    // Corrupt entity 2 so `TAG_REF_IN` referrer lookup fails with Err(Corrupted) and records mismatch!
+                    t.put(d.entities, &EntityKey(2).to_ne_bytes(), b"bad").unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("corrupt referrer row"))
+        );
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.put(d.adj, &[TAG_TYPE_LIST, 1], b"").unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("corrupt type_list"))
+        );
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.put(d.adj, &type_list_key(TypeId(1), EntityKey(99)), b"").unwrap();
+                    t.put(d.adj, &type_list_key(TypeId(2), EntityKey(1)), b"").unwrap();
+                },
+                16
+            )
+            .len()
+                >= 2
+        );
+        assert!(
+            check_with(
+                &|t, _, d| {
+                    t.put(d.adj, &[0xFE, 1, 2], b"").unwrap();
+                },
+                16
+            )
+            .iter()
+            .any(|m| m.contains("unknown tag"))
+        );
+
+        // `max_mismatches` cap honored cleanly even when ONE entity triggers TWO `push` calls in the
+        // same loop iteration before the loop's `>= max_mismatches` check (kills `< -> <=` at line 4681)!
+        let capped = check_with(
+            &|t, _, d| {
+                t.del(d.ext_id, b"a").unwrap();
+                t.del(d.adj, &type_list_key(TypeId(1), EntityKey(1))).unwrap();
+            },
+            1,
+        );
+        assert_eq!(capped.len(), 1);
     }
 }

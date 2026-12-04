@@ -904,8 +904,14 @@ fn review_regression_compound_unique_long_plus_null_and_prefix_range_and_stamp_m
     // P2 #2: check() with unknown IndexId returns UnknownIndex!
     assert_eq!(reg.check(&engine, Some(elmdb_engine::IndexId(9999))).unwrap_err().code, ErrorCode::UnknownIndex);
 
-    // P1 #7: Corrupt/mismatch collator stamp in Order index -> both read and write reject with IndexNotReady!
+    // Corrupt/mismatch collator stamp in Order index:
+    // - Low-level direct `order::scan_*` still rejects with `IndexNotReady`
+    // - `index_status` derives `BuildState::Rebuilding` (never falsely reports Ready)
+    // - `check()` reports not-ready mismatch
+    // - Foreground writes SUCCEED and transition persisted state to `BuildState::Rebuilding`
+    // - Background maintenance (`drive_build_chunk`) ping-pong rebuilds into a new slot and restores Ready!
     let order_idx = engine.schema().indexes.iter().find(|i| i.name == "title_order_sv").unwrap().clone();
+    let old_slot = order_idx.slot;
     engine
         .run_maintenance_write(|txn, _schema, _dbs| {
             let db = txn.open_subdb(&order_idx.subdb_slot().name(), DbFlags::DEFAULT)?;
@@ -923,17 +929,25 @@ fn review_regression_compound_unique_long_plus_null_and_prefix_range_and_stamp_m
         let missing_err = order::scan_missing_keys(&txn, db, &cached, false, Some(1)).unwrap_err();
         assert_eq!(missing_err.code, ErrorCode::IndexNotReady);
     }
-    let write_err = engine
+    let st_before = reg.index_status(&engine).unwrap();
+    let ord_st = st_before.iter().find(|s| s.index_id == order_idx.id).unwrap();
+    assert!(matches!(ord_st.state, BuildState::Rebuilding { .. }), "expected Rebuilding, got {:?}", ord_st.state);
+    assert!(!reg.check(&engine, Some(order_idx.id)).unwrap().is_ok());
+
+    // Foreground write MUST succeed (never refuse writes on ICU stamp mismatch!) and persist Rebuilding.
+    engine
         .execute_batch(&[WireOp::Create {
             type_name: "Note".into(),
             external_id: Some("post-stamp-mismatch".into()),
-            fields: make_fields(&[("title", CanonicalValue::String("Fail".into()))]),
+            fields: make_fields(&[("title", CanonicalValue::String("Recovered".into()))]),
         }])
-        .unwrap_err();
-    assert_eq!(write_err.code, ErrorCode::IndexNotReady);
-
-    // Rebuilding restores the stamp and check() passes!
-    reg.rebuild(&engine, Some(order_idx.id)).unwrap();
+        .unwrap();
+    // Background build chunk auto-rebuilds via ping-pong slot swap and restores Ready + clean check()!
+    assert!(reg.drive_build_chunk(&engine, 100).unwrap());
+    let new_slot = engine.schema().index_by_id(order_idx.id).unwrap().slot;
+    assert_ne!(new_slot, old_slot, "ping-pong rebuild must swap to a fresh SubDbSlot");
+    let st_after = reg.index_status(&engine).unwrap();
+    assert_eq!(st_after.iter().find(|s| s.index_id == order_idx.id).unwrap().state, BuildState::Ready);
     assert!(reg.check(&engine, None).unwrap().is_ok());
 }
 
@@ -1324,4 +1338,537 @@ fn phase3_bp128_and_pos_skip_phrase_bmw_exact_equivalence() {
         text::search_bmw_full(&txn2, db2, "echo", None, 10, true, false, Some(&ph_echo), None).unwrap();
     assert_eq!(hits_echo.len(), 1);
     assert_eq!(hits_echo[0].key, k_ex300);
+}
+
+#[test]
+fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong() {
+    use elmdb_engine::{CompiledSchema, EdgeDelta, EntityDelta, EntityKey, FieldId, IndexDef, SystemDbs};
+    use elmdb_projections::ExternalProjection;
+    use elmdb_storage::{GatedWriteTxn, KvRead, SubDbPool};
+    use rustc_hash::FxHashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrd};
+
+    // 1. Compile-time FieldCapabilities enforcement: reject Text/Trigram/Order on Int64 & Bytes!
+    for (bad_kind_name, idx_kind) in [
+        ("text_on_int", RawIndexKind::Text { fields: vec![("n".into(), 1)] }),
+        ("trigram_on_int", RawIndexKind::Trigram { fields: vec!["n".into()] }),
+        ("order_on_int", RawIndexKind::Order { field: "n".into(), locale: "en".into() }),
+        ("text_on_bytes", RawIndexKind::Text { fields: vec![("raw".into(), 1)] }),
+        ("trigram_on_bytes", RawIndexKind::Trigram { fields: vec!["raw".into()] }),
+        ("order_on_bytes", RawIndexKind::Order { field: "raw".into(), locale: "en".into() }),
+    ] {
+        let mut fields = BTreeMap::new();
+        fields.insert("n".into(), RawField { kind: RawFieldKind::Int64, optional: false, nullable: false });
+        fields.insert("raw".into(), RawField { kind: RawFieldKind::Bytes, optional: false, nullable: false });
+        let mut indexes = BTreeMap::new();
+        indexes.insert(bad_kind_name.into(), RawIndex { kind: idx_kind });
+        let mut types = BTreeMap::new();
+        types.insert("Bad".into(), RawType { fields, indexes, ..Default::default() });
+        let mut pool = SubDbPool::default();
+        let err =
+            CompiledSchema::compile(&RawSchema { types, relations: BTreeMap::new() }, None, &mut pool).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSchema, "expected InvalidSchema for {bad_kind_name}");
+    }
+
+    // 2. [Blocker 5] Unique index enforcement on Bytes, List, Object, long strings (>448B),
+    //    compound (String, Bytes), Int(5) == Float(5.0) inside List/Object, and Unordered->Unordered patches!
+    let (engine, reg) = open_sim_engine(BuildPolicy::EagerInSchemaChange);
+    let mut fields = BTreeMap::new();
+    fields.insert("raw".into(), RawField { kind: RawFieldKind::Bytes, optional: true, nullable: true });
+    fields.insert(
+        "items".into(),
+        RawField { kind: RawFieldKind::List { of: Box::new(RawFieldKind::Any) }, optional: true, nullable: true },
+    );
+    fields.insert("meta".into(), RawField { kind: RawFieldKind::Object, optional: true, nullable: true });
+    fields.insert("long_s".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+    fields.insert("tag".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+    fields.insert("text".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+    let mut indexes = BTreeMap::new();
+    indexes.insert("u_raw".into(), RawIndex { kind: RawIndexKind::Value { fields: vec!["raw".into()], unique: true } });
+    indexes.insert(
+        "u_items".into(),
+        RawIndex { kind: RawIndexKind::Value { fields: vec!["items".into()], unique: true } },
+    );
+    indexes
+        .insert("u_meta".into(), RawIndex { kind: RawIndexKind::Value { fields: vec!["meta".into()], unique: true } });
+    indexes.insert(
+        "u_long".into(),
+        RawIndex { kind: RawIndexKind::Value { fields: vec!["long_s".into()], unique: true } },
+    );
+    indexes.insert(
+        "u_comp".into(),
+        RawIndex { kind: RawIndexKind::Value { fields: vec!["tag".into(), "raw".into()], unique: true } },
+    );
+    indexes.insert("fts".into(), RawIndex { kind: RawIndexKind::Text { fields: vec![("text".into(), 2)] } });
+    let mut types = BTreeMap::new();
+    types.insert("Rec".into(), RawType { fields, indexes, ..Default::default() });
+    engine.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+
+    let long_prefix = "L".repeat(500);
+    let long_a = format!("{long_prefix}-A");
+    let long_b = format!("{long_prefix}-B");
+    engine
+        .execute_batch(&[
+            WireOp::Create {
+                type_name: "Rec".into(),
+                external_id: Some("r1".into()),
+                fields: make_fields(&[
+                    ("raw", CanonicalValue::Bytes(vec![1, 2, 3])),
+                    ("items", CanonicalValue::Array(vec![CanonicalValue::Int(5), CanonicalValue::String("x".into())])),
+                    (
+                        "meta",
+                        CanonicalValue::object(vec![
+                            ("a".into(), CanonicalValue::Int(1)),
+                            ("b".into(), CanonicalValue::Float(2.0)),
+                        ])
+                        .unwrap(),
+                    ),
+                    ("long_s", CanonicalValue::String(long_a.clone())),
+                    ("tag", CanonicalValue::String("k".into())),
+                    ("text", CanonicalValue::String("ΟΔΥΣΣΕΥΣ alpha beta gamma delta".into())),
+                ]),
+            },
+            WireOp::Create {
+                type_name: "Rec".into(),
+                external_id: Some("r2".into()),
+                fields: make_fields(&[
+                    ("raw", CanonicalValue::Bytes(vec![1, 2, 4])),
+                    ("items", CanonicalValue::Array(vec![CanonicalValue::Int(5), CanonicalValue::String("y".into())])),
+                    (
+                        "meta",
+                        CanonicalValue::object(vec![
+                            ("a".into(), CanonicalValue::Int(1)),
+                            ("b".into(), CanonicalValue::Float(3.0)),
+                        ])
+                        .unwrap(),
+                    ),
+                    ("long_s", CanonicalValue::String(long_b.clone())),
+                    ("tag", CanonicalValue::String("k".into())),
+                    ("text", CanonicalValue::String("οδυσσευς beta delta".into())),
+                ]),
+            },
+        ])
+        .unwrap();
+
+    // Duplicate Bytes rejected
+    assert_eq!(
+        engine
+            .execute_batch(&[WireOp::Create {
+                type_name: "Rec".into(),
+                external_id: Some("dup_bytes".into()),
+                fields: make_fields(&[("raw", CanonicalValue::Bytes(vec![1, 2, 3]))]),
+            }])
+            .unwrap_err()
+            .code,
+        ErrorCode::UniqueViolation
+    );
+    // Unordered -> Unordered patch colliding with sibling r2 MUST fail UniqueViolation (never short-circuit!)
+    assert_eq!(
+        engine
+            .execute_batch(&[WireOp::Patch {
+                target: EntityTarget::ExternalId("r1".into()),
+                fields: make_fields(&[("raw", CanonicalValue::Bytes(vec![1, 2, 4]))]),
+            }])
+            .unwrap_err()
+            .code,
+        ErrorCode::UniqueViolation
+    );
+    // Atomic two-row swap of Bytes succeeds!
+    engine
+        .execute_batch(&[
+            WireOp::Patch {
+                target: EntityTarget::ExternalId("r1".into()),
+                fields: make_fields(&[("raw", CanonicalValue::Bytes(vec![1, 2, 4]))]),
+            },
+            WireOp::Patch {
+                target: EntityTarget::ExternalId("r2".into()),
+                fields: make_fields(&[("raw", CanonicalValue::Bytes(vec![1, 2, 3]))]),
+            },
+        ])
+        .unwrap();
+    // Duplicate List with Int(5) == Float(5.0) rejected!
+    assert_eq!(
+        engine
+            .execute_batch(&[WireOp::Create {
+                type_name: "Rec".into(),
+                external_id: Some("dup_list".into()),
+                fields: make_fields(&[(
+                    "items",
+                    CanonicalValue::Array(vec![CanonicalValue::Float(5.0), CanonicalValue::String("x".into())]),
+                )]),
+            }])
+            .unwrap_err()
+            .code,
+        ErrorCode::UniqueViolation
+    );
+    // Duplicate Object with swapped Int/Float numeric equivalence rejected!
+    assert_eq!(
+        engine
+            .execute_batch(&[WireOp::Create {
+                type_name: "Rec".into(),
+                external_id: Some("dup_obj".into()),
+                fields: make_fields(&[(
+                    "meta",
+                    CanonicalValue::object(vec![
+                        ("b".into(), CanonicalValue::Int(2)),
+                        ("a".into(), CanonicalValue::Float(1.0)),
+                    ])
+                    .unwrap(),
+                )]),
+            }])
+            .unwrap_err()
+            .code,
+        ErrorCode::UniqueViolation
+    );
+    // Duplicate long string (>448B) rejected via O(1) TAG_UNIQUE_HASH!
+    assert_eq!(
+        engine
+            .execute_batch(&[WireOp::Create {
+                type_name: "Rec".into(),
+                external_id: Some("dup_long".into()),
+                fields: make_fields(&[("long_s", CanonicalValue::String(long_a.clone()))]),
+            }])
+            .unwrap_err()
+            .code,
+        ErrorCode::UniqueViolation
+    );
+    // Compound (String, Bytes) allows NULL in either column without collision!
+    engine
+        .execute_batch(&[
+            WireOp::Create {
+                type_name: "Rec".into(),
+                external_id: Some("null_comp_1".into()),
+                fields: make_fields(&[("tag", CanonicalValue::String("k".into()))]),
+            },
+            WireOp::Create {
+                type_name: "Rec".into(),
+                external_id: Some("null_comp_2".into()),
+                fields: make_fields(&[("tag", CanonicalValue::String("k".into()))]),
+            },
+        ])
+        .unwrap();
+    assert!(reg.check(&engine, None).unwrap().is_ok());
+
+    // 3. `decode_posting_head` rejects `POSTING_BUCKETED` (`0x01`) with `total <= INLINE_POSTING_LIMIT` (256),
+    //    while accepting `total == 257`!
+    {
+        let u_comp_idx = engine.schema().indexes.iter().find(|i| i.name == "u_comp").unwrap().clone();
+        engine
+            .run_maintenance_write(|txn, _schema, _dbs| {
+                let db = txn.open_subdb(&u_comp_idx.subdb_slot().name(), DbFlags::DEFAULT)?;
+                // Write a malformed bucketed posting head (flag=0x01 POSTING_BUCKETED, total=256 == INLINE_POSTING_LIMIT)
+                let mut bad_head = [0u8; 9];
+                bad_head[0] = 0x01;
+                bad_head[1..9].copy_from_slice(&256u64.to_le_bytes());
+                let mut key = vec![0x01];
+                key.extend_from_slice(b"corrupt_bucketed_key");
+                txn.put(db, &key, &bad_head)?;
+                Ok(())
+            })
+            .unwrap();
+        let (txn, _) = engine.begin_read_pinned().unwrap();
+        let db = engine.gate().open_subdb_ro(&txn, &u_comp_idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let err = elmdb_projections::value::count_range_headers(&txn, db, &[0x01], &[0x02]).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Corrupted);
+        drop(txn);
+        // Boundary `total == 257` (`> INLINE_POSTING_LIMIT`) decodes cleanly!
+        engine
+            .run_maintenance_write(|txn, _schema, _dbs| {
+                let db = txn.open_subdb(&u_comp_idx.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let mut ok_head = [0u8; 9];
+                ok_head[0] = 0x01;
+                ok_head[1..9].copy_from_slice(&257u64.to_le_bytes());
+                let mut key = vec![0x01];
+                key.extend_from_slice(b"corrupt_bucketed_key");
+                txn.put(db, &key, &ok_head)?;
+                Ok(())
+            })
+            .unwrap();
+        let (txn_ok, _) = engine.begin_read_pinned().unwrap();
+        let db_ok =
+            engine.gate().open_subdb_ro(&txn_ok, &u_comp_idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        assert!(elmdb_projections::value::count_range_headers(&txn_ok, db_ok, &[0x01], &[0x02]).unwrap() >= 257);
+        drop(txn_ok);
+        // Ping-pong rebuild cleans the injected entry!
+        reg.rebuild(&engine, Some(u_comp_idx.id)).unwrap();
+        assert!(reg.check(&engine, None).unwrap().is_ok());
+    }
+
+    // 4. [Blocker 6] BM25F bitwise determinism across `top_k` & vs `search_exhaustive_reference`,
+    //    unified Greek final sigma (`ΟΔΥΣΣΕΥΣ` == `οδυσσευς` == `οδυσσευσ`), and top-64 prefix highlight cap!
+    let mut bulk = Vec::new();
+    for i in 0..80usize {
+        let mut words = Vec::new();
+        if i % 2 == 0 {
+            words.push("alpha");
+        }
+        if i % 3 == 0 {
+            words.push("beta");
+        }
+        if i % 5 == 0 {
+            words.push("gamma");
+        }
+        if i % 7 == 0 {
+            words.push("delta");
+        }
+        if i < 70 {
+            // 70 distinct terms sharing prefix `"pre"` (`pre00`..`pre69`).
+            bulk.push(WireOp::Create {
+                type_name: "Rec".into(),
+                external_id: Some(format!("bm{i}")),
+                fields: make_fields(&[(
+                    "text",
+                    CanonicalValue::String(format!("{} pre{:02} filler", words.join(" "), i)),
+                )]),
+            });
+        } else {
+            bulk.push(WireOp::Create {
+                type_name: "Rec".into(),
+                external_id: Some(format!("bm{i}")),
+                fields: make_fields(&[("text", CanonicalValue::String(format!("{} extra", words.join(" "))))]),
+            });
+        }
+    }
+    engine.execute_batch(&bulk).unwrap();
+    {
+        let (txn, schema) = engine.begin_read_pinned().unwrap();
+        let fts = schema.indexes.iter().find(|i| i.name == "fts").unwrap();
+        let db = engine.gate().open_subdb_ro(&txn, &fts.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let q = "delta gamma beta alpha";
+        let exhaustive = text::search_exhaustive_reference(&txn, db, q, None, 200, false, None).unwrap();
+        assert!(exhaustive.len() > 20);
+        for top_k in [1, 3, 5, 10, 25, 100] {
+            let (bmw, _) = text::search_bmw_full(&txn, db, q, None, top_k, false, false, None, None).unwrap();
+            assert_eq!(bmw.len(), top_k.min(exhaustive.len()));
+            for (a, b) in bmw.iter().zip(exhaustive.iter()) {
+                assert_eq!(a.key, b.key);
+                assert_eq!(
+                    a.score.to_bits(),
+                    b.score.to_bits(),
+                    "BM25F score must be bit-identical across top_k={top_k} and exhaustive oracle"
+                );
+            }
+        }
+        // Greek final sigma unified across query, phrase, and indexed terms!
+        let (qt1, _) = text::analyze_query_terms("ΟΔΥΣΣΕΥΣ", None);
+        let (qt2, _) = text::analyze_query_terms("οδυσσευς", None);
+        assert_eq!(qt1.iter().map(|t| t.term.as_str()).collect::<Vec<_>>(), vec!["οδυσσευσ"]);
+        assert_eq!(qt2.iter().map(|t| t.term.as_str()).collect::<Vec<_>>(), vec!["οδυσσευσ"]);
+        assert_eq!(text::analyze_phrase(&["ΟΔΥΣΣΕΥΣ".into()], None), vec![("οδυσσευσ".to_string(), 0)]);
+        let (gr_hits, _) = text::search_bmw_full(&txn, db, "οδυσσευσ", None, 10, false, false, None, None).unwrap();
+        assert_eq!(gr_hits.len(), 2, "both ΟΔΥΣΣΕΥΣ and οδυσσευς must match query οδυσσευσ");
+
+        // Prefix highlights restricted strictly to top-64 expanded terms!
+        let expanded_entries = text::expanded_prefix_terms(&txn, db, "pre").unwrap();
+        assert_eq!(expanded_entries.len(), 64, "prefix expansion must cap at 64 terms");
+        let expanded_set: FxHashSet<String> = expanded_entries.into_iter().map(|(t, _)| t).collect();
+        let excluded_idx = (0..70usize).find(|i| !expanded_set.contains(&format!("pre{i:02}"))).unwrap();
+        let included_idx = (0..70usize).find(|i| expanded_set.contains(&format!("pre{i:02}"))).unwrap();
+        let text_fid = schema.type_by_name("Rec").unwrap().field_by_name("text").unwrap().id;
+        let k_ex =
+            elmdb_engine::lookup_ext_id_in_txn(&txn, &engine.dbs(), &format!("bm{excluded_idx}")).unwrap().unwrap();
+        let k_in =
+            elmdb_engine::lookup_ext_id_in_txn(&txn, &engine.dbs(), &format!("bm{included_idx}")).unwrap().unwrap();
+        let row_ex = elmdb_engine::read_packed_row(&txn, &engine.dbs(), k_ex).unwrap().unwrap();
+        let row_in = elmdb_engine::read_packed_row(&txn, &engine.dbs(), k_in).unwrap().unwrap();
+        let hl_ex =
+            text::compute_highlights(&row_ex, &[(text_fid, "text")], None, "pre", None, true, Some(&expanded_set));
+        assert!(hl_ex.is_empty(), "term 'pre{excluded_idx:02}' outside top-64 expansion must NOT be highlighted");
+        let hl_in =
+            text::compute_highlights(&row_in, &[(text_fid, "text")], None, "pre", None, true, Some(&expanded_set));
+        assert!(!hl_in.is_empty(), "term 'pre{included_idx:02}' inside top-64 expansion MUST be highlighted");
+        let _ = FieldId(0);
+    }
+
+    // 5. Fail-closed `check()` when `IndexKind::Vector` has no registered `ExternalProjection`.
+    {
+        let (eng_v, reg_v) = open_sim_engine(BuildPolicy::EagerInSchemaChange);
+        let mut f = BTreeMap::new();
+        f.insert("t".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+        let mut idx = BTreeMap::new();
+        idx.insert(
+            "vec_unreg".into(),
+            RawIndex { kind: RawIndexKind::Vector { fields: vec!["t".into()], dims: 4, quantization: "sq8".into() } },
+        );
+        let mut ts = BTreeMap::new();
+        ts.insert("V".into(), RawType { fields: f, indexes: idx, ..Default::default() });
+        eng_v.set_schema(&RawSchema { types: ts, relations: BTreeMap::new() }).unwrap();
+        let rep = reg_v.check(&eng_v, None).unwrap();
+        assert!(!rep.is_ok(), "check() MUST fail closed for Vector index without registered ExternalProjection");
+        assert!(rep.mismatches[0].detail.contains("no ExternalProjection"));
+    }
+
+    // 6. Non-wedging `BuildState::Degraded` after 3 consecutive non-deterministic build errors,
+    //    and ping-pong `rebuild()` leaves live index slot untouched on failure!
+    struct FailingVectorExt {
+        fail_apply: bool,
+        fail_rebuild: bool,
+        calls: AtomicUsize,
+    }
+    impl ExternalProjection<SimKvStore, SimVfs> for FailingVectorExt {
+        fn handles(&self, kind: &IndexKind) -> bool {
+            matches!(kind, IndexKind::Vector { .. })
+        }
+        fn apply_entity_delta(
+            &self,
+            _txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>,
+            _schema: &CompiledSchema,
+            _dbs: &SystemDbs,
+            _def: &IndexDef,
+            _db: elmdb_storage::SubDbHandle,
+            _delta: &EntityDelta,
+        ) -> elmdb_wire::Result<()> {
+            if self.fail_apply {
+                self.calls.fetch_add(1, AtomicOrd::SeqCst);
+                return Err(elmdb_wire::ElmdbError::new(ErrorCode::Io, "injected persistent io error"));
+            }
+            Ok(())
+        }
+        fn apply_edge_delta(
+            &self,
+            _txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>,
+            _schema: &CompiledSchema,
+            _dbs: &SystemDbs,
+            _def: &IndexDef,
+            _db: elmdb_storage::SubDbHandle,
+            _delta: &EdgeDelta,
+        ) -> elmdb_wire::Result<()> {
+            Ok(())
+        }
+        fn on_index_added(
+            &self,
+            _txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>,
+            _schema: &CompiledSchema,
+            _dbs: &SystemDbs,
+            _def: &IndexDef,
+            _db: elmdb_storage::SubDbHandle,
+        ) -> elmdb_wire::Result<BuildState> {
+            Ok(BuildState::Building { built_up_to: EntityKey(0), high_water: EntityKey(10) })
+        }
+        fn rebuild_index(
+            &self,
+            _txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>,
+            _schema: &CompiledSchema,
+            _dbs: &SystemDbs,
+            _def: &IndexDef,
+            _db: elmdb_storage::SubDbHandle,
+        ) -> elmdb_wire::Result<()> {
+            if self.fail_rebuild {
+                return Err(elmdb_wire::ElmdbError::new(ErrorCode::Io, "injected rebuild failure"));
+            }
+            Ok(())
+        }
+        fn check_index(
+            &self,
+            _txn: &<SimKvStore as elmdb_storage::KvStore>::RoTxn<'_>,
+            _schema: &CompiledSchema,
+            _dbs: &SystemDbs,
+            _def: &IndexDef,
+            _db: Option<elmdb_storage::SubDbHandle>,
+        ) -> elmdb_wire::Result<Vec<elmdb_projections::IndexMismatch>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let ext = Arc::new(FailingVectorExt { fail_apply: true, fail_rebuild: true, calls: AtomicUsize::new(0) });
+    let reg_deg =
+        Arc::new(ProjectionRegistry::new(BuildPolicy::DeferredWatermark).with_external(Arc::clone(&ext) as _));
+    let (eng_deg, _) = Engine::open_with_projections(
+        SimKvStore::new(SimKvConfig::default()),
+        SimVfs::new(BootId([0x77; 16])),
+        SimClock::new(1_700_000_000_000),
+        PathBuf::from("/sim-degraded"),
+        DurabilityMode::Strict,
+        Arc::clone(&reg_deg) as _,
+    )
+    .unwrap();
+    let mut f = BTreeMap::new();
+    f.insert("t".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+    let mut ts = BTreeMap::new();
+    ts.insert("D".into(), RawType { fields: f.clone(), indexes: BTreeMap::new(), ..Default::default() });
+    eng_deg.set_schema(&RawSchema { types: ts, relations: BTreeMap::new() }).unwrap();
+    eng_deg
+        .execute_batch(&[WireOp::Create {
+            type_name: "D".into(),
+            external_id: Some("d1".into()),
+            fields: make_fields(&[("t", CanonicalValue::String("hello".into()))]),
+        }])
+        .unwrap();
+    // Add both the failing Vector index AND a healthy Value index; verify the failing build degrades after 3
+    // attempts and NEVER wedges the healthy index behind it!
+    let mut idx = BTreeMap::new();
+    idx.insert(
+        "a_bad_vec".into(),
+        RawIndex { kind: RawIndexKind::Vector { fields: vec!["t".into()], dims: 4, quantization: "sq8".into() } },
+    );
+    idx.insert("b_good_val".into(), RawIndex { kind: RawIndexKind::Value { fields: vec!["t".into()], unique: false } });
+    let mut ts2 = BTreeMap::new();
+    ts2.insert("D".into(), RawType { fields: f, indexes: idx, ..Default::default() });
+    eng_deg.set_schema(&RawSchema { types: ts2, relations: BTreeMap::new() }).unwrap();
+
+    // Attempts 1 & 2 propagate transient Io error; attempt 3 transitions `a_bad_vec` to `Degraded` and returns Ok(true)!
+    assert_eq!(reg_deg.drive_build_chunk(&eng_deg, 10).unwrap_err().code, ErrorCode::Io);
+    assert_eq!(reg_deg.drive_build_chunk(&eng_deg, 10).unwrap_err().code, ErrorCode::Io);
+    assert!(reg_deg.drive_build_chunk(&eng_deg, 10).unwrap(), "3rd failure must transition to Degraded");
+    let sts = reg_deg.index_status(&eng_deg).unwrap();
+    let bad_st = sts.iter().find(|s| s.name == "a_bad_vec").unwrap();
+    assert!(matches!(bad_st.state, BuildState::Degraded { code: ErrorCode::Io, .. }));
+    // Next chunk builds `b_good_val` cleanly (unwedged!)
+    assert!(reg_deg.drive_build_chunk(&eng_deg, 10).unwrap());
+    assert!(!reg_deg.drive_build_chunk(&eng_deg, 10).unwrap());
+    let sts2 = reg_deg.index_status(&eng_deg).unwrap();
+    assert_eq!(sts2.iter().find(|s| s.name == "b_good_val").unwrap().state, BuildState::Ready);
+
+    // Ping-pong rebuild failure leaves live slot & sentinel bytes untouched!
+    let bad_idx = eng_deg.schema().indexes.iter().find(|i| i.name == "a_bad_vec").unwrap().clone();
+    let orig_slot = bad_idx.slot;
+    eng_deg
+        .run_maintenance_write(|txn, _schema, _dbs| {
+            let db = txn.open_subdb(&bad_idx.subdb_slot().name(), DbFlags::DEFAULT)?;
+            txn.put(db, b"live_sentinel", b"intact")?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(reg_deg.rebuild(&eng_deg, Some(bad_idx.id)).unwrap_err().code, ErrorCode::Io);
+    assert_eq!(eng_deg.schema().index_by_id(bad_idx.id).unwrap().slot, orig_slot);
+    let (ro, _) = eng_deg.begin_read_pinned().unwrap();
+    let db = eng_deg.gate().open_subdb_ro(&ro, &bad_idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+    assert_eq!(ro.get(db, b"live_sentinel").unwrap(), Some(b"intact".as_slice()));
+    drop(ro);
+
+    // Foreground write while `a_bad_vec` is `Degraded` skips `a_bad_vec` cleanly without calling `apply_entity_delta`!
+    let calls_before = ext.calls.load(AtomicOrd::SeqCst);
+    eng_deg
+        .execute_batch(&[WireOp::Create {
+            type_name: "D".into(),
+            external_id: Some("d_while_degraded".into()),
+            fields: make_fields(&[("t", CanonicalValue::String("ok".into()))]),
+        }])
+        .unwrap();
+    assert_eq!(ext.calls.load(AtomicOrd::SeqCst), calls_before, "Degraded index must be skipped on foreground writes");
+
+    // `Rebuilding` -> `Degraded` after 3 non-deterministic rebuild errors!
+    eng_deg
+        .run_maintenance_write(|txn, _sc, dbs| {
+            elmdb_projections::state::write_build_state(
+                txn,
+                dbs,
+                bad_idx.id,
+                &BuildState::Rebuilding { built_up_to: EntityKey(0), high_water: EntityKey(10) },
+            )
+        })
+        .unwrap();
+    assert_eq!(reg_deg.drive_build_chunk(&eng_deg, 10).unwrap_err().code, ErrorCode::Io);
+    assert_eq!(reg_deg.drive_build_chunk(&eng_deg, 10).unwrap_err().code, ErrorCode::Io);
+    assert!(reg_deg.drive_build_chunk(&eng_deg, 10).unwrap(), "3rd Rebuilding failure must transition to Degraded");
+    let sts3 = reg_deg.index_status(&eng_deg).unwrap();
+    assert!(matches!(
+        sts3.iter().find(|s| s.name == "a_bad_vec").unwrap().state,
+        BuildState::Degraded { code: ErrorCode::Io, .. }
+    ));
+
+    // `rebuild_with_receipt(None)` on a 0-index schema succeeds cleanly returning (0, receipt)!
+    let (eng_empty, reg_empty) = open_sim_engine(BuildPolicy::EagerInSchemaChange);
+    let (rebuilt_cnt, _) = reg_empty.rebuild_with_receipt(&eng_empty, None).unwrap();
+    assert_eq!(rebuilt_cnt, 0);
 }

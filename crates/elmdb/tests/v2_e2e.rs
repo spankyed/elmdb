@@ -147,6 +147,7 @@ fn full_v2_e2e_lifecycle_queries_watches_hooks_backup_dump_load() {
                 after_id: None,
                 after_score: None,
                 after_value: None,
+                after_cursor: None,
                 limit: None,
             },
         ],
@@ -469,6 +470,7 @@ fn review_regressions_lossless_dump_load_backup_sidecar_readonly_and_typed_queri
             after_id: Some("does-not-exist".into()),
             after_score: None,
             after_value: None,
+            after_cursor: None,
             limit: Some(10),
         }],
         terminal: Some(QueryTerminal::Ids),
@@ -3709,6 +3711,7 @@ fn phase3_health_telemetry_sq4_and_freelist_pages() {
 
     let mut fields = BTreeMap::new();
     fields.insert("title".into(), FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false });
+    fields.insert("note".into(), FieldDefinition { kind: FieldSpec::String, optional: true, nullable: true });
     let mut indexes = BTreeMap::new();
     indexes.insert(
         "emb".into(),
@@ -3772,18 +3775,27 @@ fn phase3_health_telemetry_sq4_and_freelist_pages() {
     assert_eq!(st_after.hnsw_pending_count, 0);
     assert_eq!(st_after.rank_residual_l1, 0.0);
 
-    // Create a tombstone on `a` and churn pages to verify tombstone_ratio & freelist_pages telemetry!
+    // Create a tombstone on `a` and churn pages on an UNRELATED field (`note`) to verify
+    // tombstone_ratio stays 0.5 (unrelated field edits do NOT retire `b`'s embedding) and freelist_pages > 0!
     db.execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("a".into()) }]).unwrap();
     for i in 0..8 {
         db.execute_batch(&[WireOp::Patch {
             target: EntityTarget::ExternalId("b".into()),
-            fields: vec![("title".into(), CanonicalValue::String(format!("beta-rev-{i}")))],
+            fields: vec![("note".into(), CanonicalValue::String(format!("beta-rev-{i}")))],
         }])
         .unwrap();
     }
     let st_churn = db.stats().unwrap();
     assert!((st_churn.hnsw_tombstone_ratio - 0.5).abs() < 1e-6);
     assert!(st_churn.freelist_pages > 0, "LMDB freelist_pages should reflect freed MVCC pages after write churn");
+    // Editing the declared vector source field (`title`) MUST retire `b`'s stale embedding!
+    db.execute_batch(&[WireOp::Patch {
+        target: EntityTarget::ExternalId("b".into()),
+        fields: vec![("title".into(), CanonicalValue::String("beta-edited-title".into()))],
+    }])
+    .unwrap();
+    let st_retired = db.stats().unwrap();
+    assert!((st_retired.hnsw_tombstone_ratio - 1.0).abs() < 1e-6);
     assert!(db.check(None).unwrap().is_clean());
     db.close().unwrap();
 }
@@ -4670,4 +4682,673 @@ fn stack2_unified_resolve_field_oracle_and_lossless_dump_load_entity_keys_hwm_ar
         .expect("new edge present");
     let new_rel_key = new_edge["key"].as_u64().unwrap();
     assert!(new_rel_key >= 3, "loaded next_rel_key HWM must advance past deleted RelKey 2, got {new_rel_key}");
+}
+
+#[test]
+fn stack3_opaque_cursor_pagination_oracle_icu_open_hnsw_and_primary_check_corruption() {
+    use elmdb::protocol::{
+        IndexDefinition, ProtocolCardinality, ProtocolOnDelete, QueryAnswerBody, QueryScore, QuerySource, QuerySpec,
+        QueryStep, QueryTerminal, RelationDefinition, RelationEndpoint,
+    };
+    use elmdb_storage::{DbFlags, KvStore, KvWrite};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+
+    let mut fields = BTreeMap::new();
+    fields.insert("title".into(), FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false });
+    fields.insert("body".into(), FieldDefinition { kind: FieldSpec::String, optional: true, nullable: true });
+    fields.insert("ts".into(), FieldDefinition { kind: FieldSpec::Int64, optional: true, nullable: true });
+    fields.insert(
+        "parent".into(),
+        FieldDefinition {
+            kind: FieldSpec::Ref { to: vec!["Doc".into()], on_delete: ProtocolOnDelete::AllowDangling },
+            optional: true,
+            nullable: true,
+        },
+    );
+    let mut indexes = BTreeMap::new();
+    indexes.insert("fts".into(), IndexDefinition::Text { fields: vec![("title".into(), 2), ("body".into(), 1)] });
+    indexes.insert("ord_title".into(), IndexDefinition::Order { field: "title".into(), locale: "en".into() });
+    indexes.insert("by_title".into(), IndexDefinition::Value { fields: vec!["title".into()], unique: false });
+    indexes.insert(
+        "emb".into(),
+        IndexDefinition::Vector { fields: vec!["title".into()], dims: 4, quantization: "sq8".into() },
+    );
+    indexes.insert("pr".into(), IndexDefinition::Rank { relations: vec!["links".into()], weighted: false });
+    let mut types = BTreeMap::new();
+    types.insert("Doc".into(), TypeDefinition { fields, indexes, ..Default::default() });
+    let mut relations = BTreeMap::new();
+    relations.insert(
+        "links".into(),
+        RelationDefinition {
+            cardinality: ProtocolCardinality::ManyToMany,
+            acyclic: false,
+            weighted: false,
+            endpoints: vec![RelationEndpoint { source: "Doc".into(), target: "Doc".into() }],
+            declared_by: None,
+        },
+    );
+    db.set_schema(&Schema { dollar_schema: None, types, relations }).unwrap();
+
+    // Seed 24 docs with varied BM25F terms, prefixes, phrases, timestamps, links, and embeddings.
+    let mut ops = Vec::new();
+    for i in 0..24usize {
+        let title = match i % 4 {
+            0 => format!("rust engine query alpha {:02}", i),
+            1 => format!("rust query beta {:02}", i),
+            2 => format!("engine alpha gamma {:02}", i),
+            _ => format!("rust engine alpha beta gamma {:02}", i),
+        };
+        let body = format!("search prefix{:02} rust engine doc {}", i, i % 5);
+        let mut f = vec![
+            ("title".into(), CanonicalValue::String(title)),
+            ("body".into(), CanonicalValue::String(body)),
+            ("ts".into(), CanonicalValue::Int(1_700_000_000_000 + (i as i64) * 3_600_000)),
+        ];
+        if i > 0 {
+            f.push(("parent".into(), CanonicalValue::String(format!("d{:02}", i - 1))));
+        }
+        ops.push(WireOp::Create { type_name: "Doc".into(), external_id: Some(format!("d{i:02}")), fields: f });
+    }
+    for i in 0..23usize {
+        ops.push(WireOp::Link {
+            source: EntityTarget::ExternalId(format!("d{i:02}")),
+            rel_kind: "links".into(),
+            target: EntityTarget::ExternalId(format!("d{:02}", i + 1)),
+            weight: None,
+            info: None,
+        });
+    }
+    db.execute_batch(&ops).unwrap();
+    for i in 0..24usize {
+        let angle = (i as f32) * 0.13;
+        db.set_embeddings("emb", &format!("d{i:02}"), &[vec![angle.cos(), angle.sin(), 0.25, 0.1]]).unwrap();
+    }
+    db.flush().unwrap();
+
+    // Helper: exhaustively page via `after_cursor` at `page_size` and prove ZERO duplicates & ZERO skips!
+    let assert_cursor_paging_exact =
+        |name: &str, base_steps: Vec<QueryStep>, by: &str, field: Option<&str>, dir_s: &str, locale: Option<&str>| {
+            let mut full_steps = base_steps.clone();
+            full_steps.push(QueryStep::OrderSlice {
+                by: by.into(),
+                field: field.map(str::to_owned),
+                dir: dir_s.into(),
+                locale: locale.map(str::to_owned),
+                after_id: None,
+                after_score: None,
+                after_value: None,
+                after_cursor: None,
+                limit: Some(100),
+            });
+            let full_ans = db
+                .execute_query_spec(
+                    &QuerySpec {
+                        source: QuerySource::Type { type_name: "Doc".into(), include_trashed: false },
+                        steps: full_steps,
+                        terminal: Some(QueryTerminal::Ids),
+                        explain: false,
+                    },
+                    ExecBudgets::default(),
+                )
+                .unwrap();
+            let QueryAnswerBody::Ids { ids: expected_ids } = full_ans.body else { panic!("expected Ids") };
+            assert!(expected_ids.len() >= 10, "{name}: expected >= 10 hits, got {}", expected_ids.len());
+
+            for page_size in [1u64, 3, 7] {
+                let mut collected = Vec::new();
+                let mut cursor: Option<String> = None;
+                loop {
+                    let mut steps = base_steps.clone();
+                    steps.push(QueryStep::OrderSlice {
+                        by: by.into(),
+                        field: field.map(str::to_owned),
+                        dir: dir_s.into(),
+                        locale: locale.map(str::to_owned),
+                        after_id: None,
+                        after_score: None,
+                        after_value: None,
+                        after_cursor: cursor.clone(),
+                        limit: Some(page_size),
+                    });
+                    let ans = db
+                        .execute_query_spec(
+                            &QuerySpec {
+                                source: QuerySource::Type { type_name: "Doc".into(), include_trashed: false },
+                                steps,
+                                terminal: Some(QueryTerminal::Ids),
+                                explain: false,
+                            },
+                            ExecBudgets::default(),
+                        )
+                        .unwrap();
+                    let QueryAnswerBody::Ids { ids } = ans.body else { panic!("expected Ids") };
+                    if ids.is_empty() {
+                        break;
+                    }
+                    collected.extend(ids);
+                    assert!(
+                        collected.len() <= expected_ids.len() + 1,
+                        "{name} page_size={page_size}: infinite loop / duplicate rows detected"
+                    );
+                    cursor = ans.next_cursor;
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    collected, expected_ids,
+                    "{name} page_size={page_size}: paged output diverged from full query"
+                );
+            }
+        };
+
+    // 1. [Blocker 6] Differential pagination oracle across ALL scoring & ordering modes!
+    assert_cursor_paging_exact(
+        "bm25f",
+        vec![QueryStep::Score {
+            spec: QueryScore::Bm25f {
+                index: "fts".into(),
+                query: "rust engine alpha beta gamma".into(),
+                require_all: false,
+                prefix: false,
+                top_k: None,
+                phrase: None,
+            },
+        }],
+        "score",
+        None,
+        "desc",
+        None,
+    );
+    assert_cursor_paging_exact(
+        "bm25f_phrase",
+        vec![QueryStep::Score {
+            spec: QueryScore::Bm25f {
+                index: "fts".into(),
+                query: "rust engine".into(),
+                require_all: true,
+                prefix: false,
+                top_k: None,
+                phrase: Some(vec!["rust".into(), "engine".into()]),
+            },
+        }],
+        "score",
+        None,
+        "desc",
+        None,
+    );
+    assert_cursor_paging_exact(
+        "bm25f_prefix",
+        vec![QueryStep::Score {
+            spec: QueryScore::Bm25f {
+                index: "fts".into(),
+                query: "prefix".into(),
+                require_all: false,
+                prefix: true,
+                top_k: None,
+                phrase: None,
+            },
+        }],
+        "score",
+        None,
+        "desc",
+        None,
+    );
+    assert_cursor_paging_exact(
+        "vector_near",
+        vec![QueryStep::Score {
+            spec: QueryScore::VectorNear { index: "emb".into(), vector: vec![1.0, 0.0, 0.25, 0.1], top_k: 24 },
+        }],
+        "score",
+        None,
+        "desc",
+        None,
+    );
+    assert_cursor_paging_exact(
+        "rank",
+        vec![QueryStep::Score { spec: QueryScore::RankIndex { index: "pr".into() } }],
+        "score",
+        None,
+        "desc",
+        None,
+    );
+    assert_cursor_paging_exact(
+        "recency",
+        vec![QueryStep::Score {
+            spec: QueryScore::RecencyDecay {
+                field: "ts".into(),
+                now_ms: 1_700_100_000_000,
+                half_life_ms: 86_400_000.0,
+            },
+        }],
+        "score",
+        None,
+        "desc",
+        None,
+    );
+    assert_cursor_paging_exact(
+        "rrf_fusion",
+        vec![QueryStep::Score {
+            spec: QueryScore::Fuse {
+                method: "rrf".into(),
+                rrf_k: Some(60.0),
+                inputs: vec![
+                    (
+                        QueryScore::Bm25f {
+                            index: "fts".into(),
+                            query: "rust engine".into(),
+                            require_all: false,
+                            prefix: false,
+                            top_k: None,
+                            phrase: None,
+                        },
+                        1.0,
+                    ),
+                    (QueryScore::RankIndex { index: "pr".into() }, 0.5),
+                ],
+            },
+        }],
+        "score",
+        None,
+        "desc",
+        None,
+    );
+    assert_cursor_paging_exact(
+        "linear_normalized_fusion",
+        vec![QueryStep::Score {
+            spec: QueryScore::Fuse {
+                method: "linearNormalized".into(),
+                rrf_k: None,
+                inputs: vec![
+                    (
+                        QueryScore::Bm25f {
+                            index: "fts".into(),
+                            query: "rust engine".into(),
+                            require_all: false,
+                            prefix: false,
+                            top_k: None,
+                            phrase: None,
+                        },
+                        0.7,
+                    ),
+                    (QueryScore::VectorNear { index: "emb".into(), vector: vec![1.0, 0.0, 0.25, 0.1], top_k: 24 }, 0.3),
+                ],
+            },
+        }],
+        "score",
+        None,
+        "desc",
+        None,
+    );
+    assert_cursor_paging_exact("icu_order_en", vec![], "field", Some("title"), "asc", Some("en"));
+
+    // 2. Opaque cursor survives deletion of the cursor entity AND rejects plan mismatch & malformed strings!
+    let bm25_step = QueryStep::Score {
+        spec: QueryScore::Bm25f {
+            index: "fts".into(),
+            query: "rust engine alpha".into(),
+            require_all: false,
+            prefix: false,
+            top_k: None,
+            phrase: None,
+        },
+    };
+    let page1 = db
+        .execute_query_spec(
+            &QuerySpec {
+                source: QuerySource::Type { type_name: "Doc".into(), include_trashed: false },
+                steps: vec![
+                    bm25_step.clone(),
+                    QueryStep::OrderSlice {
+                        by: "score".into(),
+                        field: None,
+                        dir: "desc".into(),
+                        locale: None,
+                        after_id: None,
+                        after_score: None,
+                        after_value: None,
+                        after_cursor: None,
+                        limit: Some(3),
+                    },
+                ],
+                terminal: Some(QueryTerminal::Ids),
+                explain: false,
+            },
+            ExecBudgets::default(),
+        )
+        .unwrap();
+    let QueryAnswerBody::Ids { ids: p1_ids } = page1.body else { panic!("expected page 1 Ids") };
+    let p1_cursor = page1.next_cursor.expect("expected page 1 next_cursor");
+    // Plan mismatch (different sort direction) MUST reject cursor with InvalidArgument!
+    assert_eq!(
+        db.execute_query_spec(
+            &QuerySpec {
+                source: QuerySource::Type { type_name: "Doc".into(), include_trashed: false },
+                steps: vec![
+                    bm25_step.clone(),
+                    QueryStep::OrderSlice {
+                        by: "score".into(),
+                        field: None,
+                        dir: "asc".into(),
+                        locale: None,
+                        after_id: None,
+                        after_score: None,
+                        after_value: None,
+                        after_cursor: Some(p1_cursor.clone()),
+                        limit: Some(3),
+                    },
+                ],
+                terminal: Some(QueryTerminal::Ids),
+                explain: false,
+            },
+            ExecBudgets::default(),
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::InvalidArgument
+    );
+    // Malformed cursor string MUST reject with InvalidArgument!
+    assert_eq!(
+        db.execute_query_spec(
+            &QuerySpec {
+                source: QuerySource::Type { type_name: "Doc".into(), include_trashed: false },
+                steps: vec![QueryStep::OrderSlice {
+                    by: "id".into(),
+                    field: None,
+                    dir: "asc".into(),
+                    locale: None,
+                    after_id: None,
+                    after_score: None,
+                    after_value: None,
+                    after_cursor: Some("ec1:corrupted!".into()),
+                    limit: Some(3),
+                }],
+                terminal: Some(QueryTerminal::Ids),
+                explain: false,
+            },
+            ExecBudgets::default(),
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::InvalidArgument
+    );
+    // Trash the last entity of page 1 -> page 2 with `p1_cursor` STILL works cleanly!
+    db.execute_batch(&[WireOp::Trash { target: EntityTarget::ExternalId(p1_ids[2].clone()) }]).unwrap();
+    let page2 = db
+        .execute_query_spec(
+            &QuerySpec {
+                source: QuerySource::Type { type_name: "Doc".into(), include_trashed: false },
+                steps: vec![
+                    bm25_step,
+                    QueryStep::OrderSlice {
+                        by: "score".into(),
+                        field: None,
+                        dir: "desc".into(),
+                        locale: None,
+                        after_id: None,
+                        after_score: None,
+                        after_value: None,
+                        after_cursor: Some(p1_cursor),
+                        limit: Some(3),
+                    },
+                ],
+                terminal: Some(QueryTerminal::Ids),
+                explain: false,
+            },
+            ExecBudgets::default(),
+        )
+        .unwrap();
+    let QueryAnswerBody::Ids { ids: p2_ids } = page2.body else { panic!("expected page 2 Ids") };
+    assert!(!p2_ids.is_empty());
+    assert!(!p2_ids.contains(&p1_ids[2]));
+
+    // 3. Protocol boundary guards: FuzzyLabel maxDistance > 2, GraphPpr/Leiden iterations > 10_000, non-finite afterScore!
+    assert_eq!(
+        db.execute_query_spec(
+            &QuerySpec {
+                source: QuerySource::Type { type_name: "Doc".into(), include_trashed: false },
+                steps: vec![QueryStep::Score {
+                    spec: QueryScore::FuzzyLabel { field: "title".into(), query: "rust".into(), max_distance: 3 },
+                }],
+                terminal: Some(QueryTerminal::Ids),
+                explain: false,
+            },
+            ExecBudgets::default(),
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        db.execute_query_spec(
+            &QuerySpec {
+                source: QuerySource::Type { type_name: "Doc".into(), include_trashed: false },
+                steps: vec![QueryStep::GraphPpr {
+                    rel_kinds: vec!["links".into()],
+                    weighted: false,
+                    seeds: vec![("d00".into(), 1.0)],
+                    damping: 0.85,
+                    iterations: 10_001,
+                    tolerance: 1e-6,
+                }],
+                terminal: Some(QueryTerminal::Ids),
+                explain: false,
+            },
+            ExecBudgets::default(),
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        db.execute_query_spec(
+            &QuerySpec {
+                source: QuerySource::Type { type_name: "Doc".into(), include_trashed: false },
+                steps: vec![QueryStep::GraphLeiden {
+                    rel_kinds: vec!["links".into()],
+                    weighted: false,
+                    resolution: 1.0,
+                    seed: 1,
+                    iterations: 10_001,
+                }],
+                terminal: Some(QueryTerminal::Ids),
+                explain: false,
+            },
+            ExecBudgets::default(),
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        db.execute_query_spec(
+            &QuerySpec {
+                source: QuerySource::Type { type_name: "Doc".into(), include_trashed: false },
+                steps: vec![QueryStep::OrderSlice {
+                    by: "score".into(),
+                    field: None,
+                    dir: "desc".into(),
+                    locale: None,
+                    after_id: Some("d00".into()),
+                    after_score: Some(f64::NAN),
+                    after_value: None,
+                    after_cursor: None,
+                    limit: Some(5),
+                }],
+                terminal: Some(QueryTerminal::Ids),
+                explain: false,
+            },
+            ExecBudgets::default(),
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::InvalidArgument
+    );
+
+    // 4. ICU collator stamp mismatch across `Database::open` (read-only & writable):
+    //    Corrupt the Order index stamp directly in LMDB, reopen RO (must report "rebuilding", NOT "ready",
+    //    and ICU order query succeeds via fallback), then reopen RW (auto-marks Rebuilding, writes succeed,
+    //    flush() ping-pong rebuilds back to "ready" & check() clean!).
+    let ord_slot = db.schema().unwrap().indexes.iter().find(|i| i.name == "ord_title").unwrap().subdb_slot().name();
+    let emb_slot = db.schema().unwrap().indexes.iter().find(|i| i.name == "emb").unwrap().subdb_slot().name();
+    db.close().unwrap();
+    {
+        let raw_store = elmdb_lmdb::LmdbStore::open(dir.path(), elmdb_lmdb::LmdbConfig::default()).unwrap();
+        let mg = raw_store.lock_map_read();
+        let mut wtxn = raw_store.begin_write(mg).unwrap();
+        let ord_db = wtxn.open_subdb(&ord_slot, DbFlags::DEFAULT).unwrap();
+        wtxn.put(ord_db, &[0x00], &[0xCC; 32]).unwrap();
+        wtxn.commit_raw().unwrap();
+        drop(raw_store);
+    }
+    // Reopen read-only: status MUST be "rebuilding", check() MUST report not clean, ICU query MUST succeed!
+    {
+        let ro_db = Database::open(dir.path(), OpenOptions { read_only: true, ..Default::default() }).unwrap();
+        let statuses = ro_db.index_status().unwrap();
+        let ord_st = statuses.iter().find(|s| s.name == "ord_title").unwrap();
+        assert_eq!(ord_st.state, "rebuilding", "RO handle must report 'rebuilding' on ICU stamp mismatch");
+        assert!(!ro_db.check(Some("ord_title")).unwrap().is_clean());
+        let q_ro = ro_db
+            .execute_query_spec(
+                &QuerySpec {
+                    source: QuerySource::Type { type_name: "Doc".into(), include_trashed: false },
+                    steps: vec![QueryStep::OrderSlice {
+                        by: "field".into(),
+                        field: Some("title".into()),
+                        dir: "asc".into(),
+                        locale: Some("en".into()),
+                        after_id: None,
+                        after_score: None,
+                        after_value: None,
+                        after_cursor: None,
+                        limit: Some(5),
+                    }],
+                    terminal: Some(QueryTerminal::Ids),
+                    explain: false,
+                },
+                ExecBudgets::default(),
+            )
+            .unwrap();
+        assert!(matches!(q_ro.body, QueryAnswerBody::Ids { ref ids } if ids.len() == 5));
+        ro_db.close().unwrap();
+    }
+    // Reopen writable: open() MUST persist `BuildState::Rebuilding` into `dbs.meta` (not just derive in memory),
+    // foreground writes SUCCEED, flush() rebuilds back to Ready!
+    {
+        let rw_db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        let ord_id = rw_db.schema().unwrap().indexes.iter().find(|i| i.name == "ord_title").unwrap().id;
+        assert_eq!(rw_db.index_status().unwrap().iter().find(|s| s.name == "ord_title").unwrap().state, "rebuilding");
+        rw_db.close().unwrap();
+        // Inspect raw `meta` table to prove `Database::open` actually persisted `BuildState::Rebuilding`!
+        {
+            let raw_store = elmdb_lmdb::LmdbStore::open(dir.path(), elmdb_lmdb::LmdbConfig::default()).unwrap();
+            let ro = raw_store.begin_read().unwrap();
+            let meta_db = elmdb_storage::KvRead::open_subdb_existing(&ro, "meta", DbFlags::DEFAULT).unwrap().unwrap();
+            let raw_state = elmdb_storage::KvRead::get(&ro, meta_db, &elmdb_projections::state::idx_state_key(ord_id))
+                .unwrap()
+                .expect("Database::open must persist BuildState::Rebuilding in meta");
+            let persisted: elmdb_projections::BuildState = serde_json::from_slice(raw_state).unwrap();
+            assert!(matches!(persisted, elmdb_projections::BuildState::Rebuilding { .. }));
+        }
+        let rw_db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        rw_db
+            .execute_batch(&[WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("post_icu_write".into()),
+                fields: vec![("title".into(), CanonicalValue::String("after icu upgrade".into()))],
+            }])
+            .unwrap();
+        rw_db.flush().unwrap();
+        assert_eq!(rw_db.index_status().unwrap().iter().find(|s| s.name == "ord_title").unwrap().state, "ready");
+        assert!(rw_db.check(None).unwrap().is_clean());
+
+        // Verify an `"ec1:"` cursor survives an unrelated ping-pong `rebuild()` (schema_epoch bump)!
+        let c_p1 = rw_db
+            .execute_query_spec(
+                &QuerySpec {
+                    source: QuerySource::Type { type_name: "Doc".into(), include_trashed: false },
+                    steps: vec![QueryStep::OrderSlice {
+                        by: "id".into(),
+                        field: None,
+                        dir: "asc".into(),
+                        locale: None,
+                        after_id: None,
+                        after_score: None,
+                        after_value: None,
+                        after_cursor: None,
+                        limit: Some(2),
+                    }],
+                    terminal: Some(QueryTerminal::Ids),
+                    explain: false,
+                },
+                ExecBudgets::default(),
+            )
+            .unwrap();
+        rw_db.rebuild(Some("by_title")).unwrap();
+        let c_p2 = rw_db
+            .execute_query_spec(
+                &QuerySpec {
+                    source: QuerySource::Type { type_name: "Doc".into(), include_trashed: false },
+                    steps: vec![QueryStep::OrderSlice {
+                        by: "id".into(),
+                        field: None,
+                        dir: "asc".into(),
+                        locale: None,
+                        after_id: None,
+                        after_score: None,
+                        after_value: None,
+                        after_cursor: c_p1.next_cursor,
+                        limit: Some(2),
+                    }],
+                    terminal: Some(QueryTerminal::Ids),
+                    explain: false,
+                },
+                ExecBudgets::default(),
+            )
+            .unwrap();
+        assert!(matches!(c_p2.body, QueryAnswerBody::Ids { ref ids } if ids.len() == 2));
+        rw_db.close().unwrap();
+    }
+
+    // 5. HNSW `check()` corruption sensitivity (orphan TAG_PENDING) &
+    //    Primary/system table `check(None)` corruption sensitivity (`ext_id`, `blobs`)!
+    {
+        let raw_store = elmdb_lmdb::LmdbStore::open(dir.path(), elmdb_lmdb::LmdbConfig::default()).unwrap();
+        let mg = raw_store.lock_map_read();
+        let mut wtxn = raw_store.begin_write(mg).unwrap();
+        // Inject an orphan TAG_PENDING entry in HNSW sub-DB!
+        let emb_db = wtxn.open_subdb(&emb_slot, DbFlags::DEFAULT).unwrap();
+        let mut fake_pk = [0u8; 13];
+        fake_pk[0] = 0x02;
+        fake_pk[1..9].copy_from_slice(&99999u64.to_be_bytes());
+        let mut fake_pv = [0u8; 9];
+        fake_pv[0] = 0x01;
+        fake_pv[1..9].copy_from_slice(&1u64.to_le_bytes());
+        wtxn.put(emb_db, &fake_pk, &fake_pv).unwrap();
+        // Inject a dangling `ext_id` entry AND an orphan `blobs` entry in primary system tables!
+        let ext_db = wtxn.open_subdb("ext_id", DbFlags::DEFAULT).unwrap();
+        wtxn.put(ext_db, b"ghost-ext-id", &999_999u64.to_le_bytes()).unwrap();
+        let blobs_db = wtxn.open_subdb("blobs", DbFlags::DEFAULT).unwrap();
+        wtxn.put(blobs_db, &[0xFF; 10], b"orphan").unwrap();
+        wtxn.commit_raw().unwrap();
+        drop(raw_store);
+    }
+    let corrupt_db = Database::open(dir.path(), OpenOptions { read_only: true, ..Default::default() }).unwrap();
+    let vec_rep = corrupt_db.check(Some("emb")).unwrap();
+    assert!(!vec_rep.is_clean(), "HNSW check must catch orphan TAG_PENDING / meta.pending_count mismatch");
+    let full_rep = corrupt_db.check(None).unwrap();
+    assert!(!full_rep.is_clean());
+    assert!(
+        full_rep.mismatches.iter().any(|m| m.contains("primary(ext_id)")),
+        "check(None) must catch dangling ext_id: {:?}",
+        full_rep.mismatches
+    );
+    assert!(
+        full_rep.mismatches.iter().any(|m| m.contains("primary(blobs)")),
+        "check(None) must catch orphan blob: {:?}",
+        full_rep.mismatches
+    );
+    corrupt_db.close().unwrap();
 }

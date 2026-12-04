@@ -678,7 +678,7 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
     // (undocumented)
     firstAsync(fields?: readonly string[]): Promise<ProjectedEntityRow<TResult> | null>;
     fuse(inputs: ReadonlyArray<readonly [QueryScore, number]>, opts?: FuseOptions): QueryBuilder<TResult>;
-    fuzzy(field: string, query: string, maxDistance: number): QueryBuilder<TResult>;
+    fuzzy(field: string, query: string, maxDistance: 0 | 1 | 2): QueryBuilder<TResult>;
     graphGroups(): string[][];
     graphGroupsAsync(): Promise<string[][]>;
     graphPpr(): GraphPprResult;
