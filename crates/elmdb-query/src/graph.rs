@@ -80,6 +80,8 @@ impl ShewchukBand {
                 let mut write = 0usize;
                 for read in 0..n {
                     let mut y = buf[read];
+                    // When `|x| == |y|`, IEEE-754 `x + y` is exact (`lost == 0.0`) regardless of swap order.
+                    // mutant-skip: replace < with <= in ShewchukBand::add
                     if x.abs() < y.abs() {
                         std::mem::swap(&mut x, &mut y);
                     }
@@ -109,6 +111,8 @@ impl ShewchukBand {
                 let mut write = 0usize;
                 for read in 0..v.len() {
                     let mut y = v[read];
+                    // When `|x| == |y|`, IEEE-754 `x + y` is exact (`lost == 0.0`) regardless of swap order.
+                    // mutant-skip: replace < with <= in ShewchukBand::add
                     if x.abs() < y.abs() {
                         std::mem::swap(&mut x, &mut y);
                     }
@@ -1813,7 +1817,45 @@ mod phase2_graph_tests {
         .unwrap();
         assert_eq!(aa.iter().map(|&(k, _)| k).collect::<Vec<_>>(), vec![EntityKey(3)]);
 
-        // Tight heap budget: 48 B allows 1 meta_cache entry (32 B) but fails on the 2nd (64 B).
+        // Exact boundary checks for `entity_meta_cached` (32 B), neighborhood (16 B), and candidate maps (32/48 B):
+        // Isolated seed 4 (0 outgoing edges) inserts exactly 1 meta_cache entry = 32 B.
+        let exact_meta = GraphBuildOpts { max_heap_bytes: 32, ..GraphBuildOpts::default() };
+        assert!(
+            jaccard_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Any,
+                &[],
+                EdgeDir::Out,
+                EntityKey(4),
+                10,
+                &exact_meta,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let under_meta = GraphBuildOpts { max_heap_bytes: 31, ..GraphBuildOpts::default() };
+        assert_eq!(
+            jaccard_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Any,
+                &[],
+                EdgeDir::Out,
+                EntityKey(4),
+                10,
+                &under_meta,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ResourceLimit
+        );
+
+        // Tight heap budget on multi-hop seed 1: 48 B allows 1 meta_cache entry (32 B) but fails on the 2nd (64 B).
         let tight = GraphBuildOpts { max_heap_bytes: 48, ..GraphBuildOpts::default() };
         assert_eq!(
             jaccard_similar_tracked(
@@ -1842,6 +1884,153 @@ mod phase2_graph_tests {
                 EntityKey(1),
                 10,
                 &tight,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ResourceLimit
+        );
+
+        // Exact neighborhood (16 B) and candidate map (32 B Jaccard / 48 B Adamic-Adar) boundaries
+        // with `include_trashed: true` + `SimilarityCandidates::Set` (0 meta_cache entries).
+        let empty_set: FxHashSet<EntityKey> = FxHashSet::default();
+        let cand_set: FxHashSet<EntityKey> = FxHashSet::from_iter([EntityKey(3)]);
+        let nb_ok = GraphBuildOpts { include_trashed: true, max_heap_bytes: 16, ..GraphBuildOpts::default() };
+        let nb_err = GraphBuildOpts { include_trashed: true, max_heap_bytes: 15, ..GraphBuildOpts::default() };
+        assert!(
+            jaccard_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Set(&empty_set),
+                &[],
+                EdgeDir::Out,
+                EntityKey(1),
+                10,
+                &nb_ok,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(
+            jaccard_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Set(&empty_set),
+                &[],
+                EdgeDir::Out,
+                EntityKey(1),
+                10,
+                &nb_err,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ResourceLimit
+        );
+        assert!(
+            adamic_adar_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Set(&empty_set),
+                &[],
+                EdgeDir::Out,
+                EntityKey(1),
+                10,
+                &nb_ok,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(
+            adamic_adar_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Set(&empty_set),
+                &[],
+                EdgeDir::Out,
+                EntityKey(1),
+                10,
+                &nb_err,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ResourceLimit
+        );
+
+        let j_ok = GraphBuildOpts { include_trashed: true, max_heap_bytes: 48, ..GraphBuildOpts::default() };
+        let j_err = GraphBuildOpts { include_trashed: true, max_heap_bytes: 47, ..GraphBuildOpts::default() };
+        assert_eq!(
+            jaccard_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Set(&cand_set),
+                &[],
+                EdgeDir::Out,
+                EntityKey(1),
+                10,
+                &j_ok,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        assert_eq!(
+            jaccard_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Set(&cand_set),
+                &[],
+                EdgeDir::Out,
+                EntityKey(1),
+                10,
+                &j_err,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ResourceLimit
+        );
+
+        let aa_ok = GraphBuildOpts { include_trashed: true, max_heap_bytes: 64, ..GraphBuildOpts::default() };
+        let aa_err = GraphBuildOpts { include_trashed: true, max_heap_bytes: 63, ..GraphBuildOpts::default() };
+        assert_eq!(
+            adamic_adar_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Set(&cand_set),
+                &[],
+                EdgeDir::Out,
+                EntityKey(1),
+                10,
+                &aa_ok,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        assert_eq!(
+            adamic_adar_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Set(&cand_set),
+                &[],
+                EdgeDir::Out,
+                EntityKey(1),
+                10,
+                &aa_err,
                 &mut |_, _| {},
                 &mut |_| {},
             )
