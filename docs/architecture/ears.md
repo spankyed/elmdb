@@ -17,15 +17,15 @@ For storage internals, LMDB durability, indexing, and the Rust query engine, see
 
 | File | Responsibility |
 |---|---|
-| `packages/ears/src/index.ts` | Pure root entrypoint re-exporting engine, query, batch, watch, typed facade, timer, observer, and error symbols |
-| `packages/ears/src/engine.ts` | `createEarsEngine({ database, warn?, freeze?, clock?, autoMaintain? })`: lifecycle (`close`, `dispose`), `transact` (with savepoint nesting), `admin` (`setSchema`, `declare`, `stats`, `check`, `rebuild`, `backup`, `dump`, `purge`, `flush`, `driveMaintenance`, `observe`), and read/write entrypoints |
+| `packages/ears/src/index.ts` | Pure root entrypoint re-exporting engine, query, batch, watch, typed facade, observer, and error symbols |
+| `packages/ears/src/engine.ts` | `createEarsEngine({ database, clock?, onWatchError?, observer?, watchTurnSliceMs?, autoMaintain?, crossProcessWake? })`: lifecycle (`close()`), `transact` (with savepoint nesting), `admin` (`setSchema`, `stats`, `check`, `rebuild`, `backup`, `dump`, `purgeArchived`, `flush`, `driveBackgroundWork`), and read/write entrypoints |
 | `packages/ears/src/database.ts` | Pure `EarsDatabase` port interface and canonical value/delta types (`CommitDelta`, `EntityDeltaEvent`, `EdgeDeltaEvent`, `BuildPolicy`, `DurabilityMode`, `FusionMethod`, `SortDirection`) |
-| `packages/ears/src/query.ts` | Immutable algebraic query builder (`query(type)`, `query.ids`, `query.all`, `query.withTrashed`, `query.trashed`), filter predicates, full-text/fuzzy/vector/hybrid/graph stages, opaque cursor pagination, and single-crossing `EWR2` decode |
-| `packages/ears/src/batch.ts` | Single-crossing `EWB2` binary write batch builder (`BatchSlot`, `createBatchWriter`, `encodeBatch`) for entity creates/upserts/updates/deletes/trash/restore and relation link/unlink |
-| `packages/ears/src/watch.ts` | Sans-I/O `WatchPump` and `createWatchController`: engine-scoped watch ownership (multiple engines on the same `Database` never unregister each other's watches), bounded clock-driven scheduling (with `MAX_BACKWARD_CLOCK_STEP_MS` guard), error-isolated `cancel()`, and cross-process wake integration |
-| `packages/ears/src/timer.ts` | Injectable `EarsClock` / `AfterClock` / `CrossProcessWakeSource` abstractions and `createSystemClock()` (timers `.unref()`'d so idle watches never pin the Node event loop) |
+| `packages/ears/src/query.ts` | Immutable algebraic query builder (`query.of`, `query.ofTypes`, `query.allEntities`, `query.ids`, `query.raw`, `query.rawAsync`), filter predicates, full-text/fuzzy/vector/hybrid/graph stages, opaque cursor pagination, and single-crossing `db.query(spec)` execution |
+| `packages/ears/src/batch.ts` | Single-crossing `EWB2` binary write batch builder (`BatchSlot`, `createBatchWriter`, `encodeBatch`) for entity `create`/`patch`/`unset`/`trash`/`restore`/`destroy` and relation `link`/`unlink` |
+| `packages/ears/src/watch.ts` | Sans-I/O `WatchPump`, `createSystemClock()`, and clock/wake interfaces (`EarsClock`, `AfterClock`, `CrossProcessWakeSource`): engine-scoped watch ownership (multiple engines on the same `Database` never unregister each other's watches), bounded clock-driven scheduling (with `MAX_BACKWARD_CLOCK_STEP_MS` guard), and cross-process wake integration |
+| `packages/ears/src/timer.ts` | Generation-tagged `TimerSlot` preventing synchronous-clock cancel clobbering and isolating `cancel()` exceptions |
 | `packages/ears/src/typed.ts` | Compile-time typed facade generator (`defineEars`) mapping declared entity shapes and relation endpoints onto `EarsEngine` with zero runtime overhead |
-| `packages/ears/src/observer.ts` | Lightweight operation observer hook types (`admin.observe`) exposing operation kind, counts, and timings without exposing entity payloads |
+| `packages/ears/src/observer.ts` | Lightweight operation observer hook types (`createEarsEngine({ observer })`) exposing operation kind, counts, and timings without exposing entity payloads |
 | `packages/ears/src/errors.ts` | `EarsError`, `EarsErrorCode`, `isEarsError`, `isFatalHandleError`, `toEarsError`, `RESERVED_ENTITY_TYPES`, and `RESERVED_FIELDS` |
 | `packages/ears/src/lmdb/index.ts` | `@elmdb/ears/database` entrypoint |
 | `packages/ears/src/lmdb/database.ts` | Native `elmdb` adapter: `openDatabase`, `createTemporaryDatabases`, lossless canonical `Date`/`Uint8Array` bridge, `fs.watch` + `.unref()` fallback poll cross-process wake source, and `DATABASE_FORMAT` (`elmdb/2`) |
@@ -34,7 +34,7 @@ For storage internals, LMDB durability, indexing, and the Rust query engine, see
 ## Key runtime contracts
 
 - **Lossless JS ↔ Rust canonical boundary:** `Date` values encode as lossless `CanonicalValue::Timestamp` (`ms`/`ns`), `Uint8Array` values encode as `CanonicalValue::Bytes` without JSON array expansion, and non-plain/hostile JS objects (`Map`, `Set`, `RegExp`, `Promise`, `DataView`, `ArrayBuffer`, sparse arrays, getters) are rejected cleanly at the N-API boundary (`packages/ears/tests/hostile-boundary.spec.ts`).
-- **One crossing per query or batch:** Every query compiles to a single Rust execution returning an `EWR2` binary frame; every `batch` or `transact` write group encodes to a single `EWB2` binary frame.
+- **One crossing per query or batch:** Every query compiles to a single Rust `db.query(spec)` execution returning a lossless canonical `QueryAnswer` (and `elmdb/client`'s `decodeResultFrame` decodes `EWR2` binary frames); every `batch` or `transact` write group encodes to a single `EWB2` binary frame.
 - **Per-engine watch isolation:** Each `EarsEngine` owns its own registered watch IDs; closing or disposing one engine unregisters only its own watches via `unregisterWatch(id)` and never invokes global `stopWatches()` on a shared `Database` (`packages/ears/tests/watch.spec.ts`).
 - **Auto-maintenance & watch liveness:** When `autoMaintain` is enabled, `createEarsEngine` schedules background index maintenance cooperatively without blocking initial reads/writes and yields cleanly on close (`packages/ears/tests/engine.spec.ts`).
 - **Zero module-level mutable state:** Importing `@elmdb/ears` allocates no global registries or timers (`packages/ears/tests/no-module-state.spec.ts`).

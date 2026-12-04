@@ -3716,8 +3716,12 @@ mod tests {
         assert_eq!(st.tombstone_ratio, Some(0.0));
         vdb.close().unwrap();
     }
+}
 
-    #[cfg(feature = "failpoints")]
+#[cfg(all(test, feature = "failpoints"))]
+mod failpoints {
+    use super::*;
+
     #[test]
     fn stack5_coalesced_commit_time_map_full_retries_while_io_fails() {
         let dir = tempfile::tempdir().unwrap();
