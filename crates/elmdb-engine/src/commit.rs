@@ -4242,13 +4242,7 @@ where
 
 /// Visits outgoing edges `(target_entity, weight, kind)` from `src` filtered to `kinds` (empty = all kinds)
 /// directly from `adj_out` values with zero `relations` lookups and zero allocations.
-pub fn visit_adj_out_raw<R: KvRead, F>(
-    txn: &R,
-    dbs: &SystemDbs,
-    src: EntityKey,
-    kinds: &[RelKindId],
-    f: F,
-) -> Result<()>
+fn visit_adj_out_raw<R: KvRead, F>(txn: &R, dbs: &SystemDbs, src: EntityKey, kinds: &[RelKindId], f: F) -> Result<()>
 where
     F: FnMut(EntityKey, f64, RelKindId) -> Result<()>,
 {
@@ -4258,7 +4252,7 @@ where
 
 /// Visits incoming edges `(source_entity, weight, kind)` into `dst` filtered to `kinds` (empty = all kinds)
 /// directly from `adj_in` values with zero `relations` lookups and zero allocations.
-pub fn visit_adj_in_raw<R: KvRead, F>(txn: &R, dbs: &SystemDbs, dst: EntityKey, kinds: &[RelKindId], f: F) -> Result<()>
+fn visit_adj_in_raw<R: KvRead, F>(txn: &R, dbs: &SystemDbs, dst: EntityKey, kinds: &[RelKindId], f: F) -> Result<()>
 where
     F: FnMut(EntityKey, f64, RelKindId) -> Result<()>,
 {
@@ -5932,6 +5926,10 @@ mod projected_read_tests {
         txn.put(dbs.adj, &adj_key(TAG_ADJ_IN, EntityKey(20), RelKindId(3), RelKey(1)), &val).unwrap();
         txn.commit().unwrap();
 
+        // Intentional behaviour change from the previous relations-lookup scan:
+        // `scan_adj_*_raw` reads peer and weight directly from the 16-byte `adj` payload without
+        // looking up `dbs.relations`, so an `adj` entry with no relation row is still yielded
+        // (integrity `check()` forbids dangling `adj` entries in any valid database).
         let ro = gate.begin_read().unwrap();
         assert_eq!(scan_adj_out_raw(&ro, &dbs, EntityKey(10), &[]).unwrap(), vec![(EntityKey(20), 2.5, RelKindId(3))]);
         assert_eq!(
