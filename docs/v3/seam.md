@@ -85,41 +85,50 @@ Once `elmdb` cuts over to `hardwood`, the following v2 LMDB-specific subsystems 
 
 ---
 
-## 4. Asks of `hardwood`'s Door
+## 4. Asks of `hardwood`'s Door (Settled in `spankyed/hardwood#202`)
 
-Each ask below states **what `elmdb` needs at the door** to implement [api-decisions.md](api-decisions.md) without regressing Step 5 performance, referencing what exists on `hardwood` `master` at `a1f0d697cf5a`.
+Each item below states **what `elmdb` needs at the door** to implement [api-decisions.md](api-decisions.md) without regressing Step 5 performance, referencing `hardwood` `master` at `a1f0d697cf5a`, together with the `hardwood` session's settled answers recorded in [spankyed/hardwood#202](https://github.com/spankyed/hardwood/pull/202) (*"What v3 asks of the door"*, in `hardwood/docs/plan.md`, Owed; all stage 5 unless noted).
 
 ### Ask 1 — Lazy Read-to-Write Unit Upgrade with Range-Precise Conflict Check (`api-decisions.md` §2)
 - **What `a1f0d697cf5a` provides:** `Db::read_tracked(|snap| ...)` returns `(T, Seq, Ranges)` inside a closure, `Db::changes(after)` returns changed `Ranges` per commit since `after`, `Snap::changed_since` checks stamps when behind the journal, and `Db::write(|tx| ...)` takes the writer lock.
 - **What `elmdb` needs:**
   1. A way for a scoped imperative unit (`transact(fn)`) — whose body re-enters across the Rust/N-API/JS boundary — to hold one tracked snapshot `S` across multiple reads (including reads of absent keys and range scans) **without** taking the writer lock, so a read-only unit never blocks on or acquires the writer.
-  2. When that unit issues its first write, an atomic upgrade to the writer lock at head `W` that checks **only** whether any commit in `(S, W]` modified a range intersecting the unit's tracked read `Ranges` (including absent keys and scanned gaps, and handling the case where `(S, W]` exceeded journal retention via stamps). If no tracked range changed, the write proceeds under the writer lock; if any tracked range changed, the upgrade refuses with a distinct conflict error so `elmdb` throws `WRITE_CONFLICT` and poisons the unit.
-  3. An explicit contract for what happens when a second `Db::open` handle on the same path exists in the same process during a `transact()` (matching §2 item 4's no-escape-hatch requirement on `elmdb`'s side).
+  2. When that unit issues its first write, an atomic upgrade to the writer lock at head `W` that checks **only** whether any commit in `(S, W]` modified a range intersecting the unit's tracked read `Ranges` (including absent keys and scanned gaps, and falling back to stamps once `(S, W]` is past what the journal holds). If no tracked range changed, the write proceeds under the writer lock; if any tracked range changed, the upgrade refuses with a distinct conflict error so `elmdb` throws `WRITE_CONFLICT` and poisons the unit.
+- **Same-process second handle (already answered by `hardwood`, enforced by `elmdb`):** `hardwood/docs/design.md` (`Db::open`, and *"One environment per file per process"*) already specifies that a second open of the same directory in the same process is handed the same database. Because a second `openDatabase()` handle reaches the same `Db`, keeping reads inside `transact()` bound to the active unit's snapshot — or refusing reads through a second handle — is `elmdb`'s own responsibility under [api-decisions.md](api-decisions.md) §2 item 4 (not a `hardwood` ask).
+- **Settled (`spankyed/hardwood#202`, stage 5):** The read that upgrades to a write is built in the door from `read_tracked` + `changes`, falling back to stamps once `(S, W]` is past what the journal holds, with a refusal error of its own (no kernel change).
 
-### Ask 2 — Multi-Thread Concurrency & Cancellable `wait_for_commit` (`api-decisions.md` §2, §13, §15)
-- **What `a1f0d697cf5a` provides:** `Db` is explicitly single-threaded (`!Send`, `Rc<RefCell<...>>`), and `Db::wait_for_commit(after)` blocks until a commit after `after` is published with no timeout or cancellation argument.
+### Ask 2 — Multi-Thread Concurrency & Bounded `wait_for_commit` (`api-decisions.md` §2, §13, §15)
+- **What `a1f0d697cf5a` provides:** `Db` is currently single-threaded (`!Send`, `Rc<RefCell<...>>`), and `Db::wait_for_commit(after)` blocks until a commit after `after` is published with no deadline.
 - **What `elmdb` needs:**
-  1. Safe concurrent access from `elmdb`'s main thread plus worker threads (`queryAsync`, `checkAsync`, background HNSW/Rank/build maintenance, and cross-process watch wake) — either thread-safe handle cloning / `Send + Sync` reader handles, or documented semantics and reader-slot budgeting for opening multiple `Db` handles to the same path within one process.
-  2. A cancellable or timed `wait_for_commit` (or an explicit wake/close hook) so `Database::close()` can terminate its cross-process wake thread promptly without leaking a permanently blocked OS thread.
+  1. **Multi-thread access (already owed in `hardwood`):** `hardwood/docs/plan.md`'s decision row *"A door database is one thread's"* already names the code index's worker thread at stage 5 as what changes this. `elmdb`'s worker threads (`queryAsync`, `checkAsync`, background HNSW/Rank/build maintenance, and cross-process watch wake) are a second consumer of that same stage 5 change.
+  2. **Bounded `wait_for_commit`:** A deadline on `wait_for_commit` so `Database::close()` can stop its cross-process wake thread promptly without leaking a permanently blocked OS thread.
+- **Settled (`spankyed/hardwood#202`, stage 5):** `elmdb` v3 is recorded as a second consumer of *"A door database is one thread's"*. `wait_for_commit` gets a deadline; an immediate interrupt is declined because it would require a second wake mechanism.
 
-### Ask 3 — Borrowing / Streaming Reads Without Per-Row `Vec<u8>` Cloning (Step 4 & Step 5 Performance)
+### Ask 3 — Closure/Visitor Reads Without Per-Row `Vec<u8>` Cloning (Step 4 & Step 5 Performance)
 - **What `a1f0d697cf5a` provides:** `Snap::get` and `Tx::get` allocate and return `Option<Vec<u8>>`; `Snap::scan` and `Tx::scan` allocate and return `Vec<(Vec<u8>, Vec<u8>)>`.
 - **What `elmdb` needs:**
-  1. A borrowing/visitor or cursor read path on `Snap` and `Tx` for point lookups (visiting `&[u8]` without cloning the full row when decoding a 40-byte header or a single field from `PackedRow`) and forward/reverse range scans (streaming `(&[u8], &[u8])` with early stop and seek-past-keyset without materializing a `Vec<Row>`).
+  1. A closure/visitor read path on `Snap` and `Tx` that hands `&[u8]` (borrowed from `hardwood`'s page copy for the duration of the call, never outliving the call — fitting `hardwood/docs/plan.md`, Decisions, *"A read is answered from a page's bytes"*, and [spankyed/hardwood#192](https://github.com/spankyed/hardwood/pull/192)) for point lookups and forward/reverse range scans with early stop and a seek.
   2. Preserves the Step 5 allocation wins (`field`: 2,700 B / 100 reads; `page_projected`: 17.5 MB / 100 reads; `graph/similarAdamicAdar`: ~30 µs; `pageByNumberNearEnd`: ~0.05 ms).
+- **Settled (`spankyed/hardwood#202`, stage 5):** Closure reads are in — the page copy is borrowed for the length of the call, with early stop and a seek. A borrow that outlives the call is declined (`spankyed/hardwood#192`).
 
 ### Ask 4 — Cursor Lifecycle & Change-Feed Retention Semantics (`api-decisions.md` §14)
 - **What `a1f0d697cf5a` provides:** `Snap::cursor(name) -> Option<Seq>`, `Tx::advance(name, after: Option<Seq>, seq: Seq)` (returning `Error::CursorMoved` or `Error::NotInHistory`), `Tx::reads_from() -> Seq`, `Tx::holds(seq) -> bool`, and `Db::changes(after) -> Option<Vec<(Seq, Ranges)>>`.
 - **What `elmdb` needs:**
-  1. Confirmation (or door support) for cursor reset / deletion when a caller explicitly resets a projection cursor (`admin.resetCursor(name)` / explicit create-or-reset path per §14) versus normal CAS advance (`after = Some(read_seq)`).
-  2. Confirmation of whether `hardwood`'s journal retains only `(Seq, Ranges)` (in which case `elmdb` stores compact entity/relation delta records in an `elmdb`-owned `feed` tree pruned against `feed_cap` and `Snap::cursor`, using `Tx::reads_from()` + `Tx::advance` for crash-safe cursor CAS) or whether `hardwood` exposes an app-payload feed hook.
+  1. Explicit cursor deletion/reset support for `admin.resetCursor(name)` alongside normal CAS advance (`after = Some(read_seq)`).
+  2. Clarity on journal payload scope so `elmdb` knows whether to store compact entity/relation delta records in its own `feed` tree.
+- **Settled (`spankyed/hardwood#202`, stage 5):** Cursor delete is in. The journal keeps `(Seq, Ranges)` only, and a payload hook is declined; `elmdb` keeps its own `feed` tree written in the same commit as the change it records and pruned against `feed_cap`.
 
 ### Ask 5 — Read-Only Open, Storage Telemetry, Vacuum, and Hot Backup (`api-decisions.md` §10, §16)
 - **What `a1f0d697cf5a` provides:** `Db::open(path)`, `Db::read_kept` (non-expiring snapshot suitable for backup reads), `Db::load()` + `Tx::plant()` (atomic tree replacement), and `Db::checkpoint_failed()`.
 - **What `elmdb` needs:**
-  1. **Read-only open mode** (`open({ readOnly: true })`) that never creates files, never writes recovery/lock state on read-only mounts, and refuses writes cleanly (`read_only_mount.rs`).
-  2. **Physical storage telemetry** for `admin.stats()` (data file size, live/free pages, journal length, active reader count) — or explicit agreement on any v2 LMDB-only stats fields to retire in v3.
-  3. **On-demand space reclamation / vacuum trigger** (`admin.compact()`) once `hardwood`'s vacuum lands, and a documented **hot-backup contract** (either a door-level backup primitive or documented safe use of `Db::read_kept` for consistent snapshot export).
+  1. **Read-only open mode** (`open({ readOnly: true })`) that refuses writes cleanly and works on both writable and unwritable/read-only mounts (`read_only_mount.rs`).
+  2. **Physical storage telemetry** for `admin.stats()`.
+  3. **On-demand space reclamation / vacuum trigger** (`admin.compact()`) and a documented **hot-backup contract**.
+- **Settled (`spankyed/hardwood#202`, stage 5 unless noted):**
+  - Read-only open: on a writable directory it attaches, refuses writes, and writes only reader slots; on an unwritable directory it recovers into memory with no slot.
+  - `stat` provides the numbers for `admin.stats()`.
+  - `Db::vacuum` comes once [spankyed/hardwood#194](https://github.com/spankyed/hardwood/pull/194) lands.
+  - Hot backup is `Db::read_kept` + export.
 
 ---
 
