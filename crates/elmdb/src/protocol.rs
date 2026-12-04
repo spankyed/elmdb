@@ -3699,9 +3699,12 @@ mod stack3_protocol_tests {
         let canonical_inputs = make_variants();
         for (r1, r2) in direct_inputs.into_iter().zip(canonical_inputs) {
             let direct = materialize_query_answer(&schema, &plan, r1, Some(&explain), None, resolve).unwrap();
-            let via_canon = materialize_query_answer_canonical(&schema, &plan, r2, Some(&explain), None, resolve)
-                .unwrap()
-                .into_json();
+            let canon = materialize_query_answer_canonical(&schema, &plan, r2, Some(&explain), None, resolve).unwrap();
+            if let CanonicalQueryAnswerBody::Rows { ref rows } = canon.body {
+                assert_eq!(rows[0].fields.get("dref"), Some(&CanonicalValue::String("gone".into())));
+                assert_eq!(rows[0].fields.get("ref"), Some(&CanonicalValue::String("Target-10".into())));
+            }
+            let via_canon = canon.into_json();
             assert_eq!(serde_json::to_value(&direct).unwrap(), serde_json::to_value(&via_canon).unwrap());
         }
     }
