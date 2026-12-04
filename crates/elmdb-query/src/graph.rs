@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrd};
 
 use elmdb_engine::{
-    EntityKey, RelKindId, SystemDbs, TypeId, row::decode_row_header, scan_adj_in_raw, scan_adj_out_raw,
+    EntityKey, RelKindId, SystemDbs, TypeId, row::decode_row_header, scan_adj_out_raw, visit_adj_in_raw,
+    visit_adj_out_raw,
 };
 use elmdb_storage::{KvRead, LockScopeId, MetaLock};
 use elmdb_wire::{ElmdbError, ErrorCode, Result};
@@ -53,23 +54,24 @@ impl ShewchukBand {
         if x == 0.0 {
             return;
         }
-        let mut next = Vec::with_capacity(self.parts.len() + 1);
-        for &part in &self.parts {
-            let mut y = part;
+        let mut write = 0usize;
+        for read in 0..self.parts.len() {
+            let mut y = self.parts[read];
             if x.abs() < y.abs() {
                 std::mem::swap(&mut x, &mut y);
             }
             let sum = x + y;
             let lost = y - (sum - x);
             if lost != 0.0 {
-                next.push(lost);
+                self.parts[write] = lost;
+                write += 1;
             }
             x = sum;
         }
+        self.parts.truncate(write);
         if x != 0.0 {
-            next.push(x);
+            self.parts.push(x);
         }
-        self.parts = next;
     }
 
     fn total(&self) -> f64 {
@@ -963,35 +965,58 @@ fn is_entity_live<R: KvRead>(
     Ok(!hdr.is_trashed())
 }
 
+fn is_entity_live_cached<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    key: EntityKey,
+    include_trashed: bool,
+    live_cache: &mut FxHashMap<EntityKey, bool>,
+    on_entity_read: &mut dyn FnMut(EntityKey),
+) -> Result<bool> {
+    if include_trashed {
+        return Ok(true);
+    }
+    if let Some(&live) = live_cache.get(&key) {
+        return Ok(live);
+    }
+    let live = is_entity_live(txn, dbs, key, false, on_entity_read)?;
+    live_cache.insert(key, live);
+    Ok(live)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn neighbors_set_tracked<R: KvRead>(
+fn fill_neighbors_set_tracked<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
     node: EntityKey,
     rel_kinds: &[RelKindId],
     dir: EdgeDir,
     opts: &GraphBuildOpts<'_>,
+    live_cache: &mut FxHashMap<EntityKey, bool>,
     on_adj_read: &mut dyn FnMut(EntityKey, EdgeDir),
     on_entity_read: &mut dyn FnMut(EntityKey),
-) -> Result<FxHashSet<EntityKey>> {
+    out: &mut FxHashSet<EntityKey>,
+) -> Result<()> {
     check_cancel(opts.cancel)?;
     on_adj_read(node, dir);
-    let mut set = FxHashSet::default();
+    out.clear();
     if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
-        for (dst, _, _) in scan_adj_out_raw(txn, dbs, node, rel_kinds)? {
-            if is_entity_live(txn, dbs, dst, opts.include_trashed, on_entity_read)? {
-                set.insert(dst);
+        visit_adj_out_raw(txn, dbs, node, rel_kinds, |dst, _, _| {
+            if is_entity_live_cached(txn, dbs, dst, opts.include_trashed, live_cache, on_entity_read)? {
+                out.insert(dst);
             }
-        }
+            Ok(())
+        })?;
     }
     if matches!(dir, EdgeDir::In | EdgeDir::Both) {
-        for (src, _, _) in scan_adj_in_raw(txn, dbs, node, rel_kinds)? {
-            if is_entity_live(txn, dbs, src, opts.include_trashed, on_entity_read)? {
-                set.insert(src);
+        visit_adj_in_raw(txn, dbs, node, rel_kinds, |src, _, _| {
+            if is_entity_live_cached(txn, dbs, src, opts.include_trashed, live_cache, on_entity_read)? {
+                out.insert(src);
             }
-        }
+            Ok(())
+        })?;
     }
-    Ok(set)
+    Ok(())
 }
 
 /// #6 Jaccard similarity of `seed`'s neighborhood against every candidate entity sharing >= 1 neighbor.
@@ -1034,10 +1059,23 @@ pub fn jaccard_similar_tracked<R: KvRead>(
     if top_k == 0 {
         return Ok(Vec::new());
     }
-    if !is_entity_live(txn, dbs, seed, opts.include_trashed, on_entity_read)? {
+    let mut live_cache: FxHashMap<EntityKey, bool> = FxHashMap::default();
+    if !is_entity_live_cached(txn, dbs, seed, opts.include_trashed, &mut live_cache, on_entity_read)? {
         return Ok(Vec::new());
     }
-    let seed_nbrs = neighbors_set_tracked(txn, dbs, seed, rel_kinds, dir, opts, on_adj_read, on_entity_read)?;
+    let mut seed_nbrs = FxHashSet::default();
+    fill_neighbors_set_tracked(
+        txn,
+        dbs,
+        seed,
+        rel_kinds,
+        dir,
+        opts,
+        &mut live_cache,
+        on_adj_read,
+        on_entity_read,
+        &mut seed_nbrs,
+    )?;
     if seed_nbrs.is_empty() {
         return Ok(Vec::new());
     }
@@ -1051,8 +1089,21 @@ pub fn jaccard_similar_tracked<R: KvRead>(
         return Err(ElmdbError::new(ErrorCode::ResourceLimit, "jaccard neighborhood exceeds memory budget"));
     }
     let mut shared_counts: FxHashMap<EntityKey, usize> = FxHashMap::default();
+    let mut scratch_nbrs: FxHashSet<EntityKey> = FxHashSet::default();
     for &mid in &seed_nbrs {
-        for other in neighbors_set_tracked(txn, dbs, mid, rel_kinds, rev_dir, opts, on_adj_read, on_entity_read)? {
+        fill_neighbors_set_tracked(
+            txn,
+            dbs,
+            mid,
+            rel_kinds,
+            rev_dir,
+            opts,
+            &mut live_cache,
+            on_adj_read,
+            on_entity_read,
+            &mut scratch_nbrs,
+        )?;
+        for &other in &scratch_nbrs {
             if other == seed {
                 continue;
             }
@@ -1072,7 +1123,19 @@ pub fn jaccard_similar_tracked<R: KvRead>(
     let mut out = Vec::with_capacity(shared_counts.len());
     let a = seed_nbrs.len();
     for (other, shared) in shared_counts {
-        let b = neighbors_set_tracked(txn, dbs, other, rel_kinds, dir, opts, on_adj_read, on_entity_read)?.len();
+        fill_neighbors_set_tracked(
+            txn,
+            dbs,
+            other,
+            rel_kinds,
+            dir,
+            opts,
+            &mut live_cache,
+            on_adj_read,
+            on_entity_read,
+            &mut scratch_nbrs,
+        )?;
+        let b = scratch_nbrs.len();
         let union = a.saturating_add(b).saturating_sub(shared);
         if union > 0 {
             out.push((other, (shared as f64) / (union as f64)));
@@ -1123,15 +1186,28 @@ pub fn adamic_adar_similar_tracked<R: KvRead>(
     if top_k == 0 {
         return Ok(Vec::new());
     }
-    if !is_entity_live(txn, dbs, seed, opts.include_trashed, on_entity_read)? {
+    let mut live_cache: FxHashMap<EntityKey, bool> = FxHashMap::default();
+    if !is_entity_live_cached(txn, dbs, seed, opts.include_trashed, &mut live_cache, on_entity_read)? {
         return Ok(Vec::new());
     }
-    let seed_nbrs = neighbors_set_tracked(txn, dbs, seed, rel_kinds, dir, opts, on_adj_read, on_entity_read)?;
-    if seed_nbrs.is_empty() {
+    let mut scratch_nbrs = FxHashSet::default();
+    fill_neighbors_set_tracked(
+        txn,
+        dbs,
+        seed,
+        rel_kinds,
+        dir,
+        opts,
+        &mut live_cache,
+        on_adj_read,
+        on_entity_read,
+        &mut scratch_nbrs,
+    )?;
+    if scratch_nbrs.is_empty() {
         return Ok(Vec::new());
     }
     // Sort `seed_nbrs` ascending by EntityKey so floating-point accumulation order is 100% deterministic!
-    let mut sorted_mids: Vec<EntityKey> = seed_nbrs.into_iter().collect();
+    let mut sorted_mids: Vec<EntityKey> = scratch_nbrs.iter().copied().collect();
     sorted_mids.sort_unstable();
     let rev_dir = match dir {
         EdgeDir::Out => EdgeDir::In,
@@ -1144,13 +1220,24 @@ pub fn adamic_adar_similar_tracked<R: KvRead>(
     }
     let mut scores: FxHashMap<EntityKey, ExactSum> = FxHashMap::default();
     for mid in sorted_mids {
-        let peers = neighbors_set_tracked(txn, dbs, mid, rel_kinds, rev_dir, opts, on_adj_read, on_entity_read)?;
-        let deg = peers.len();
+        fill_neighbors_set_tracked(
+            txn,
+            dbs,
+            mid,
+            rel_kinds,
+            rev_dir,
+            opts,
+            &mut live_cache,
+            on_adj_read,
+            on_entity_read,
+            &mut scratch_nbrs,
+        )?;
+        let deg = scratch_nbrs.len();
         if deg < 2 {
             continue;
         }
         let contrib = 1.0 / libm::log(deg as f64);
-        for other in peers {
+        for &other in &scratch_nbrs {
             if other == seed {
                 continue;
             }
@@ -1364,5 +1451,36 @@ mod phase2_graph_tests {
             low_res,
             high_res
         );
+    }
+
+    #[test]
+    fn shewchuk_band_in_place_add_is_exact_and_reuses_capacity() {
+        // Multi-scale cancellation: 1e16 + 1.0 + 1e-16 - 1e16 - 1.0 == 1e-16 exactly!
+        let mut band = ShewchukBand::default();
+        let terms = [1e16, 1.0, 1e-16, 2.5e-16, -1e16, -1.0, 0.0, 1e-16];
+        for &t in &terms {
+            band.add(t);
+        }
+        assert_eq!(band.total(), 4.5e-16);
+
+        // Order independence across alternating signs and many repeated small terms without reallocating
+        // once capacity reaches steady state.
+        let mut a = ExactSum::default();
+        let mut b = ExactSum::default();
+        let seq: Vec<f64> = (1..=64).map(|i| 1.0 / libm::log((i + 1) as f64)).collect();
+        for &v in &seq {
+            assert!(a.add(v));
+        }
+        let ptr_after_warmup = a.low.parts.as_ptr();
+        let cap_after_warmup = a.low.parts.capacity();
+        for &v in &seq {
+            assert!(a.add(v));
+        }
+        assert_eq!(a.low.parts.capacity(), cap_after_warmup);
+        assert_eq!(a.low.parts.as_ptr(), ptr_after_warmup);
+        for &v in seq.iter().rev().chain(seq.iter().rev()) {
+            assert!(b.add(v));
+        }
+        assert_eq!(a.try_total().map(f64::to_bits), b.try_total().map(f64::to_bits));
     }
 }
