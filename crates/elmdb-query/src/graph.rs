@@ -1001,6 +1001,39 @@ fn leiden_step_config(resolution: f64, seed: u64, step: usize) -> leiden_rs::Lei
     }
 }
 
+/// Candidate set filter for similarity analytics (`Jaccard` / `AdamicAdar`).
+#[derive(Debug, Clone, Copy)]
+pub enum SimilarityCandidates<'a> {
+    /// All entities in the store (respecting `GraphBuildOpts::include_trashed`).
+    Any,
+    /// All entities of a single `TypeId` (respecting `GraphBuildOpts::include_trashed`).
+    Type(TypeId),
+    /// An explicit pre-filtered set of candidate `EntityKey`s.
+    Set(&'a FxHashSet<EntityKey>),
+}
+
+fn entity_meta_cached<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    key: EntityKey,
+    meta_cache: &mut FxHashMap<EntityKey, Option<(bool, TypeId)>>,
+    on_entity_read: &mut dyn FnMut(EntityKey),
+) -> Result<Option<(bool, TypeId)>> {
+    if let Some(&cached) = meta_cache.get(&key) {
+        return Ok(cached);
+    }
+    on_entity_read(key);
+    let meta = match txn.get(dbs.entities, &key.to_ne_bytes())? {
+        None => None,
+        Some(raw) => {
+            let (hdr, _) = decode_row_header(raw)?;
+            Some((!hdr.is_trashed(), hdr.type_id))
+        }
+    };
+    meta_cache.insert(key, meta);
+    Ok(meta)
+}
+
 fn is_entity_live<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
@@ -1024,18 +1057,36 @@ fn is_entity_live_cached<R: KvRead>(
     dbs: &SystemDbs,
     key: EntityKey,
     include_trashed: bool,
-    live_cache: &mut FxHashMap<EntityKey, bool>,
+    meta_cache: &mut FxHashMap<EntityKey, Option<(bool, TypeId)>>,
     on_entity_read: &mut dyn FnMut(EntityKey),
 ) -> Result<bool> {
     if include_trashed {
         return Ok(true);
     }
-    if let Some(&live) = live_cache.get(&key) {
-        return Ok(live);
+    Ok(entity_meta_cached(txn, dbs, key, meta_cache, on_entity_read)?.is_some_and(|(live, _)| live))
+}
+
+fn candidate_matches<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    key: EntityKey,
+    candidates: SimilarityCandidates<'_>,
+    include_trashed: bool,
+    meta_cache: &mut FxHashMap<EntityKey, Option<(bool, TypeId)>>,
+    on_entity_read: &mut dyn FnMut(EntityKey),
+) -> Result<bool> {
+    match candidates {
+        SimilarityCandidates::Any => {
+            if !include_trashed {
+                Ok(true)
+            } else {
+                Ok(entity_meta_cached(txn, dbs, key, meta_cache, on_entity_read)?.is_some())
+            }
+        }
+        SimilarityCandidates::Type(tid) => Ok(entity_meta_cached(txn, dbs, key, meta_cache, on_entity_read)?
+            .is_some_and(|(live, t)| t == tid && (include_trashed || live))),
+        SimilarityCandidates::Set(set) => Ok(set.contains(&key)),
     }
-    let live = is_entity_live(txn, dbs, key, false, on_entity_read)?;
-    live_cache.insert(key, live);
-    Ok(live)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1047,7 +1098,7 @@ fn fill_neighbors_set_tracked<'a, R: KvRead, C: KvCursor<'a>>(
     rel_kinds: &[RelKindId],
     dir: EdgeDir,
     opts: &GraphBuildOpts<'_>,
-    live_cache: &mut FxHashMap<EntityKey, bool>,
+    meta_cache: &mut FxHashMap<EntityKey, Option<(bool, TypeId)>>,
     on_adj_read: &mut dyn FnMut(EntityKey, EdgeDir),
     on_entity_read: &mut dyn FnMut(EntityKey),
     out: &mut FxHashSet<EntityKey>,
@@ -1057,7 +1108,7 @@ fn fill_neighbors_set_tracked<'a, R: KvRead, C: KvCursor<'a>>(
     out.clear();
     if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
         visit_adj_out_with_cursor(adj_cur, node, rel_kinds, |dst, _, _| {
-            if is_entity_live_cached(txn, dbs, dst, opts.include_trashed, live_cache, on_entity_read)? {
+            if is_entity_live_cached(txn, dbs, dst, opts.include_trashed, meta_cache, on_entity_read)? {
                 out.insert(dst);
             }
             Ok(())
@@ -1065,7 +1116,7 @@ fn fill_neighbors_set_tracked<'a, R: KvRead, C: KvCursor<'a>>(
     }
     if matches!(dir, EdgeDir::In | EdgeDir::Both) {
         visit_adj_in_with_cursor(adj_cur, node, rel_kinds, |src, _, _| {
-            if is_entity_live_cached(txn, dbs, src, opts.include_trashed, live_cache, on_entity_read)? {
+            if is_entity_live_cached(txn, dbs, src, opts.include_trashed, meta_cache, on_entity_read)? {
                 out.insert(src);
             }
             Ok(())
@@ -1084,10 +1135,14 @@ pub fn jaccard_similar<R: KvRead>(
     seed: EntityKey,
     top_k: usize,
 ) -> Result<Vec<(EntityKey, f64)>> {
+    let filter = match candidates {
+        Some(set) => SimilarityCandidates::Set(set),
+        None => SimilarityCandidates::Any,
+    };
     jaccard_similar_tracked(
         txn,
         dbs,
-        candidates,
+        filter,
         rel_kinds,
         dir,
         seed,
@@ -1102,7 +1157,7 @@ pub fn jaccard_similar<R: KvRead>(
 pub fn jaccard_similar_tracked<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
-    candidates: Option<&FxHashSet<EntityKey>>,
+    candidates: SimilarityCandidates<'_>,
     rel_kinds: &[RelKindId],
     dir: EdgeDir,
     seed: EntityKey,
@@ -1114,8 +1169,8 @@ pub fn jaccard_similar_tracked<R: KvRead>(
     if top_k == 0 {
         return Ok(Vec::new());
     }
-    let mut live_cache: FxHashMap<EntityKey, bool> = FxHashMap::default();
-    if !is_entity_live_cached(txn, dbs, seed, opts.include_trashed, &mut live_cache, on_entity_read)? {
+    let mut meta_cache: FxHashMap<EntityKey, Option<(bool, TypeId)>> = FxHashMap::default();
+    if !is_entity_live_cached(txn, dbs, seed, opts.include_trashed, &mut meta_cache, on_entity_read)? {
         return Ok(Vec::new());
     }
     let mut adj_cur = txn.cursor(dbs.adj)?;
@@ -1128,7 +1183,7 @@ pub fn jaccard_similar_tracked<R: KvRead>(
         rel_kinds,
         dir,
         opts,
-        &mut live_cache,
+        &mut meta_cache,
         on_adj_read,
         on_entity_read,
         &mut seed_nbrs,
@@ -1156,7 +1211,7 @@ pub fn jaccard_similar_tracked<R: KvRead>(
             rel_kinds,
             rev_dir,
             opts,
-            &mut live_cache,
+            &mut meta_cache,
             on_adj_read,
             on_entity_read,
             &mut scratch_nbrs,
@@ -1165,7 +1220,7 @@ pub fn jaccard_similar_tracked<R: KvRead>(
             if other == seed {
                 continue;
             }
-            if candidates.is_some_and(|c| !c.contains(&other)) {
+            if !candidate_matches(txn, dbs, other, candidates, opts.include_trashed, &mut meta_cache, on_entity_read)? {
                 continue;
             }
             let prev_len = shared_counts.len();
@@ -1189,7 +1244,7 @@ pub fn jaccard_similar_tracked<R: KvRead>(
             rel_kinds,
             dir,
             opts,
-            &mut live_cache,
+            &mut meta_cache,
             on_adj_read,
             on_entity_read,
             &mut scratch_nbrs,
@@ -1215,10 +1270,14 @@ pub fn adamic_adar_similar<R: KvRead>(
     seed: EntityKey,
     top_k: usize,
 ) -> Result<Vec<(EntityKey, f64)>> {
+    let filter = match candidates {
+        Some(set) => SimilarityCandidates::Set(set),
+        None => SimilarityCandidates::Any,
+    };
     adamic_adar_similar_tracked(
         txn,
         dbs,
-        candidates,
+        filter,
         rel_kinds,
         dir,
         seed,
@@ -1233,7 +1292,7 @@ pub fn adamic_adar_similar<R: KvRead>(
 pub fn adamic_adar_similar_tracked<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
-    candidates: Option<&FxHashSet<EntityKey>>,
+    candidates: SimilarityCandidates<'_>,
     rel_kinds: &[RelKindId],
     dir: EdgeDir,
     seed: EntityKey,
@@ -1245,8 +1304,8 @@ pub fn adamic_adar_similar_tracked<R: KvRead>(
     if top_k == 0 {
         return Ok(Vec::new());
     }
-    let mut live_cache: FxHashMap<EntityKey, bool> = FxHashMap::default();
-    if !is_entity_live_cached(txn, dbs, seed, opts.include_trashed, &mut live_cache, on_entity_read)? {
+    let mut meta_cache: FxHashMap<EntityKey, Option<(bool, TypeId)>> = FxHashMap::default();
+    if !is_entity_live_cached(txn, dbs, seed, opts.include_trashed, &mut meta_cache, on_entity_read)? {
         return Ok(Vec::new());
     }
     let mut adj_cur = txn.cursor(dbs.adj)?;
@@ -1259,7 +1318,7 @@ pub fn adamic_adar_similar_tracked<R: KvRead>(
         rel_kinds,
         dir,
         opts,
-        &mut live_cache,
+        &mut meta_cache,
         on_adj_read,
         on_entity_read,
         &mut scratch_nbrs,
@@ -1289,7 +1348,7 @@ pub fn adamic_adar_similar_tracked<R: KvRead>(
             rel_kinds,
             rev_dir,
             opts,
-            &mut live_cache,
+            &mut meta_cache,
             on_adj_read,
             on_entity_read,
             &mut scratch_nbrs,
@@ -1303,7 +1362,7 @@ pub fn adamic_adar_similar_tracked<R: KvRead>(
             if other == seed {
                 continue;
             }
-            if candidates.is_some_and(|c| !c.contains(&other)) {
+            if !candidate_matches(txn, dbs, other, candidates, opts.include_trashed, &mut meta_cache, on_entity_read)? {
                 continue;
             }
             let prev_len = scores.len();
