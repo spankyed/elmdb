@@ -175,7 +175,9 @@ fn align_up_to_page(len: u64, psize: u64) -> u64 {
 fn meta_rewrite_first_slot_is_one(m0_txnid: Option<u64>, m1_txnid: Option<u64>) -> bool {
     match (m0_txnid, m1_txnid) {
         (Some(a), Some(b)) => b > a,
-        (None, Some(_)) => true,
+        // When only one meta slot is valid, repair the already-torn sibling slot FIRST so the
+        // sole surviving valid meta page stays intact on disk until the repaired slot is fsynced.
+        (Some(_), None) => true,
         _ => false,
     }
 }
@@ -253,8 +255,9 @@ pub fn rewrite_meta_pages_to_seal(data_mdb: &Path, sealed: &SealedMeta) -> Resul
     let page0 = build_meta_page(0);
     let page1 = build_meta_page(1);
 
-    // Overwrite the higher-txnid slot first so even a crash mid-rollback leaves a meta page that
-    // still triggers rollback on the next boot, then overwrite the remaining slot and fsync.
+    // Overwrite the already-torn slot (or higher-txnid slot when both are valid) FIRST and fsync
+    // before touching the remaining slot, so at least one valid meta page is always durable on disk
+    // even if power fails mid-rollback.
     let first_slot_is_one = meta_rewrite_first_slot_is_one(m0.map(|m| m.txnid), m1.map(|m| m.txnid));
 
     let mut file = OpenOptions::new().read(true).write(true).open(data_mdb)?;
@@ -262,11 +265,13 @@ pub fn rewrite_meta_pages_to_seal(data_mdb: &Path, sealed: &SealedMeta) -> Resul
     if first_slot_is_one {
         file.seek(SeekFrom::Start(psize))?;
         file.write_all(&page1)?;
+        file.sync_all()?;
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&page0)?;
     } else {
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&page0)?;
+        file.sync_all()?;
         file.seek(SeekFrom::Start(psize))?;
         file.write_all(&page1)?;
     }
@@ -364,12 +369,12 @@ mod tests {
         assert_eq!(align_up_to_page(8193, 4096), 12288);
         assert_eq!(align_up_to_page(1, 4096), 4096);
 
-        // `meta_rewrite_first_slot_is_one` covers all 5 ordering cases.
+        // `meta_rewrite_first_slot_is_one` covers all 6 ordering cases (repair torn slot first!).
         assert!(meta_rewrite_first_slot_is_one(Some(5), Some(6)));
         assert!(!meta_rewrite_first_slot_is_one(Some(6), Some(5)));
         assert!(!meta_rewrite_first_slot_is_one(Some(5), Some(5)));
-        assert!(meta_rewrite_first_slot_is_one(None, Some(5)));
-        assert!(!meta_rewrite_first_slot_is_one(Some(5), None));
+        assert!(!meta_rewrite_first_slot_is_one(None, Some(5)));
+        assert!(meta_rewrite_first_slot_is_one(Some(5), None));
         assert!(!meta_rewrite_first_slot_is_one(None, None));
 
         let tmp = tempfile::tempdir().unwrap();
