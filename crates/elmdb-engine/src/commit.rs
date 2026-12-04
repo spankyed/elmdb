@@ -3679,6 +3679,17 @@ fn blob_unchanged(old: &PackedRow, next: &PackedRow, fid: FieldId) -> bool {
     }
 }
 
+fn ensure_system_subdbs_open_or_corrupt<S: KvStore, V: Vfs>(gate: &DurabilityGate<S, V>) -> Result<()> {
+    match gate.ensure_subdbs_open(SYSTEM_SUBDB_SPECS) {
+        Ok(()) => Ok(()),
+        Err(StorageError::InvalidState(msg)) => Err(ElmdbError::new(
+            ErrorCode::Corrupted,
+            format!("incompatible or non-elmdb system sub-DB on open: {msg}"),
+        )),
+        Err(err) => Err(err.into()),
+    }
+}
+
 fn finish_open_under_write_lock<S: KvStore, V: Vfs>(
     gate: &DurabilityGate<S, V>,
 ) -> Result<(SystemDbs, CompiledSchema, SubDbPool)> {
@@ -3688,16 +3699,7 @@ fn finish_open_under_write_lock<S: KvStore, V: Vfs>(
         // Drop the write txn untouched so we neither stamp elmdb metadata into a foreign environment
         // nor perform a redundant write commit, then refresh DBI handles and validate read-only.
         drop(txn);
-        match gate.ensure_subdbs_open(SYSTEM_SUBDB_SPECS) {
-            Ok(()) => {}
-            Err(StorageError::InvalidState(msg)) => {
-                return Err(ElmdbError::new(
-                    ErrorCode::Corrupted,
-                    format!("incompatible or non-elmdb system sub-DB on concurrent open: {msg}"),
-                ));
-            }
-            Err(err) => return Err(err.into()),
-        }
+        ensure_system_subdbs_open_or_corrupt(gate)?;
         return open_existing_db_ro(gate)?.ok_or_else(|| {
             ElmdbError::new(ErrorCode::Corrupted, "concurrently initialized LMDB environment is missing elmdb metadata")
         });
@@ -3725,8 +3727,21 @@ fn finish_open_under_write_lock<S: KvStore, V: Vfs>(
 fn open_existing_db_ro<S: KvStore, V: Vfs>(
     gate: &DurabilityGate<S, V>,
 ) -> Result<Option<(SystemDbs, CompiledSchema, SubDbPool)>> {
-    let ro = gate.begin_read()?;
-    if let Some(meta_db) = open_subdb_ro_or_corrupt(gate, &ro, "meta", DbFlags::DEFAULT)? {
+    let mut ro = gate.begin_read()?;
+    let meta_db_opt = match gate.open_subdb_ro(&ro, "meta", DbFlags::DEFAULT) {
+        Ok(handle) => handle,
+        Err(StorageError::InvalidState(_)) => {
+            // A peer may have initialized system sub-DBs concurrently after our store's
+            // initial pre-open saw `txnid == 0`. Refresh system DBIs once and re-check so
+            // racing initial RW/RO opens succeed while genuine flag mismatches still fail closed.
+            drop(ro);
+            ensure_system_subdbs_open_or_corrupt(gate)?;
+            ro = gate.begin_read()?;
+            open_subdb_ro_or_corrupt(gate, &ro, "meta", DbFlags::DEFAULT)?
+        }
+        Err(err) => return Err(err.into()),
+    };
+    if let Some(meta_db) = meta_db_opt {
         validate_meta_format(&ro, meta_db)?;
         let dbs = try_open_system_dbs_ro(gate, &ro)?
             .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "database is missing required elmdb system tables"))?;
@@ -4888,5 +4903,154 @@ mod projected_read_tests {
                 .code,
             ErrorCode::ValidationFailed
         );
+    }
+
+    #[test]
+    fn open_existing_db_ro_refreshes_unpreopened_subdbs_after_concurrent_initial_open() {
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::locks::sync::{AtomicBool, Ordering};
+        use elmdb_storage::{BootId, DurabilityMode, LockScopeId};
+
+        // Wrapper simulating an opener whose `LmdbStore::open` pre-opened zero sub-DBs at txnid=0
+        // before a peer process concurrently committed the initial 10 system sub-DBs at txnid=1.
+        struct DeferredPreopenStore {
+            inner: SimKvStore,
+            preopened: AtomicBool,
+            flag_mismatch: bool,
+        }
+        impl KvStore for DeferredPreopenStore {
+            type RoTxn<'a> = <SimKvStore as KvStore>::RoTxn<'a>;
+            type RwTxn<'a> = <SimKvStore as KvStore>::RwTxn<'a>;
+            type OwnedRwTxn = <SimKvStore as KvStore>::OwnedRwTxn;
+            type MapReadGuard = <SimKvStore as KvStore>::MapReadGuard;
+            type MapWriteGuard<'a> = <SimKvStore as KvStore>::MapWriteGuard<'a>;
+            type DurablePinToken<'a> = <SimKvStore as KvStore>::DurablePinToken<'a>;
+
+            fn begin_read(&self) -> std::result::Result<Self::RoTxn<'_>, StorageError> {
+                self.inner.begin_read()
+            }
+            fn begin_write(&self, g: Self::MapReadGuard) -> std::result::Result<Self::RwTxn<'_>, StorageError> {
+                self.inner.begin_write(g)
+            }
+            fn begin_write_owned(&self, g: Self::MapReadGuard) -> std::result::Result<Self::OwnedRwTxn, StorageError> {
+                self.inner.begin_write_owned(g)
+            }
+            fn lock_map_read(&self) -> Self::MapReadGuard {
+                self.inner.lock_map_read()
+            }
+            fn lock_map_write(&self) -> Self::MapWriteGuard<'_> {
+                self.inner.lock_map_write()
+            }
+            fn open_subdb_ro(
+                &self,
+                txn: &Self::RoTxn<'_>,
+                name: &str,
+                flags: DbFlags,
+            ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+                if !self.preopened.load(Ordering::Acquire) {
+                    return Err(StorageError::InvalidState(format!(
+                        "sub-DB '{name}' exists on disk but is not pre-opened"
+                    )));
+                }
+                self.inner.open_subdb_ro(txn, name, flags)
+            }
+            fn ensure_subdbs_open(
+                &self,
+                g: &Self::MapReadGuard,
+                names: &[(&str, DbFlags)],
+            ) -> std::result::Result<(), StorageError> {
+                if self.flag_mismatch {
+                    return Err(StorageError::InvalidState("flag mismatch".into()));
+                }
+                self.preopened.store(true, Ordering::Release);
+                self.inner.ensure_subdbs_open(g, names)
+            }
+            fn sync(&self, g: &Self::MapReadGuard) -> std::result::Result<(), StorageError> {
+                self.inner.sync(g)
+            }
+            fn sync_under_write(&self, g: &Self::MapWriteGuard<'_>) -> std::result::Result<(), StorageError> {
+                self.inner.sync_under_write(g)
+            }
+            fn prepare_durable_pin<'a>(
+                &'a self,
+                g: &'a Self::MapReadGuard,
+            ) -> std::result::Result<Self::DurablePinToken<'a>, StorageError> {
+                self.inner.prepare_durable_pin(g)
+            }
+            fn prepare_durable_pin_under_write<'a>(
+                &'a self,
+                g: &'a Self::MapWriteGuard<'_>,
+            ) -> std::result::Result<Self::DurablePinToken<'a>, StorageError> {
+                self.inner.prepare_durable_pin_under_write(g)
+            }
+            fn pin_txnid(token: &Self::DurablePinToken<'_>) -> u64 {
+                SimKvStore::pin_txnid(token)
+            }
+            fn install_durable_pin<'a>(&'a self, token: Self::DurablePinToken<'a>) {
+                self.inner.install_durable_pin(token);
+            }
+            fn lock_scope_id(&self) -> LockScopeId {
+                self.inner.lock_scope_id()
+            }
+            fn last_txnid(&self) -> std::result::Result<u64, StorageError> {
+                self.inner.last_txnid()
+            }
+            fn roots_sha256(&self) -> std::result::Result<[u8; 32], StorageError> {
+                self.inner.roots_sha256()
+            }
+            fn map_size(&self) -> usize {
+                self.inner.map_size()
+            }
+            fn page_size(&self) -> usize {
+                self.inner.page_size()
+            }
+        }
+
+        let seed_store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x42; 16]));
+        let (eng, _) = Engine::open_with_options(
+            seed_store.clone(),
+            vfs.clone(),
+            SimClock::new(1_000),
+            Path::new("/sim-race"),
+            DurabilityMode::Strict,
+            Arc::new(NoopProjectionSink),
+            false,
+        )
+        .unwrap();
+        drop(eng);
+
+        // Concurrent RO opener that started before system sub-DBs were pre-opened succeeds cleanly.
+        let racing_ro =
+            DeferredPreopenStore { inner: seed_store.clone(), preopened: AtomicBool::new(false), flag_mismatch: false };
+        assert!(
+            Engine::open_with_options(
+                racing_ro,
+                vfs.clone(),
+                SimClock::new(1_000),
+                Path::new("/sim-race"),
+                DurabilityMode::Strict,
+                Arc::new(NoopProjectionSink),
+                true,
+            )
+            .is_ok()
+        );
+
+        // Genuine incompatible flags in `ensure_subdbs_open` still fail closed as `Corrupted`.
+        let mismatched =
+            DeferredPreopenStore { inner: seed_store, preopened: AtomicBool::new(false), flag_mismatch: true };
+        let err = match Engine::open_with_options(
+            mismatched,
+            vfs,
+            SimClock::new(1_000),
+            Path::new("/sim-race"),
+            DurabilityMode::Strict,
+            Arc::new(NoopProjectionSink),
+            true,
+        ) {
+            Ok(_) => panic!("expected Corrupted for mismatched system sub-DB flags"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code, ErrorCode::Corrupted);
     }
 }
