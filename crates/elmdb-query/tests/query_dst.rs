@@ -4676,3 +4676,161 @@ fn stack3_exact_sum_covering_overflow_leiden_cancel_limits_and_plan_cache_consum
     assert_eq!(r1.result, r2.result);
     assert!(qe.cache_stats().hits >= 1);
 }
+
+#[test]
+fn similarity_type_and_all_entities_fast_paths_match_unoptimized_and_record_reads() {
+    use elmdb_query::ExecMode;
+
+    let (engine, _reg, ids) = open_sim(BuildPolicy::EagerInSchemaChange);
+    let qe = QueryEngine::default();
+    engine
+        .execute_batch(&[
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("n1".into()),
+                fields: vec![("title".into(), CanonicalValue::String("n1".into()))],
+            },
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("n2".into()),
+                fields: vec![("title".into(), CanonicalValue::String("n2".into()))],
+            },
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("n3".into()),
+                fields: vec![("title".into(), CanonicalValue::String("n3".into()))],
+            },
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("n_trash".into()),
+                fields: vec![("title".into(), CanonicalValue::String("nt".into()))],
+            },
+            WireOp::Create {
+                type_name: "Author".into(),
+                external_id: Some("a1".into()),
+                fields: vec![("name".into(), CanonicalValue::String("Ada".into()))],
+            },
+            WireOp::Create {
+                type_name: "Author".into(),
+                external_id: Some("a2".into()),
+                fields: vec![("name".into(), CanonicalValue::String("Grace".into()))],
+            },
+            // n1, n2, n_trash all link to a1 (AUTHORED_BY), and n1, n2, n3 cite each other.
+            WireOp::Link {
+                rel_kind: "AUTHORED_BY".into(),
+                source: EntityTarget::ExternalId("n1".into()),
+                target: EntityTarget::ExternalId("a1".into()),
+                weight: None,
+                info: None,
+            },
+            WireOp::Link {
+                rel_kind: "AUTHORED_BY".into(),
+                source: EntityTarget::ExternalId("n2".into()),
+                target: EntityTarget::ExternalId("a1".into()),
+                weight: None,
+                info: None,
+            },
+            WireOp::Link {
+                rel_kind: "AUTHORED_BY".into(),
+                source: EntityTarget::ExternalId("n_trash".into()),
+                target: EntityTarget::ExternalId("a1".into()),
+                weight: None,
+                info: None,
+            },
+            WireOp::Link {
+                rel_kind: "AUTHORED_BY".into(),
+                source: EntityTarget::ExternalId("n2".into()),
+                target: EntityTarget::ExternalId("a2".into()),
+                weight: None,
+                info: None,
+            },
+            WireOp::Link {
+                rel_kind: "CITES".into(),
+                source: EntityTarget::ExternalId("n1".into()),
+                target: EntityTarget::ExternalId("n3".into()),
+                weight: None,
+                info: None,
+            },
+            WireOp::Link {
+                rel_kind: "CITES".into(),
+                source: EntityTarget::ExternalId("n2".into()),
+                target: EntityTarget::ExternalId("n3".into()),
+                weight: None,
+                info: None,
+            },
+            WireOp::Trash { target: EntityTarget::ExternalId("n_trash".into()) },
+        ])
+        .unwrap();
+
+    let n1 = engine.get_row("n1").unwrap().unwrap().key;
+    let a1 = engine.get_row("a1").unwrap().unwrap().key;
+    let author_type = engine.schema().type_by_name("Author").unwrap().id;
+
+    let sources = vec![
+        SourceSpec::Type { type_id: ids.note_type, include_trashed: false },
+        SourceSpec::Type { type_id: ids.note_type, include_trashed: true },
+        SourceSpec::Type { type_id: author_type, include_trashed: false },
+        SourceSpec::AllEntities { include_trashed: false },
+        SourceSpec::AllEntities { include_trashed: true },
+    ];
+    for src in &sources {
+        for seed in [n1, a1] {
+            for spec in [
+                GraphAnalyzeSpec::Jaccard { rel_kinds: vec![], dir: EdgeDir::Both, seed, top_k: 10 },
+                GraphAnalyzeSpec::AdamicAdar { rel_kinds: vec![], dir: EdgeDir::Both, seed, top_k: 10 },
+            ] {
+                let plan = LogicalPlan::new(LogicalNode::GraphAnalyze {
+                    input: Box::new(LogicalNode::Source(src.clone())),
+                    spec,
+                });
+                let opt = qe.execute(&engine, &plan, ExecBudgets::default()).unwrap();
+                let raw = qe
+                    .execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
+                    .unwrap();
+                assert_eq!(opt.result, raw.result, "mismatch for src={src:?} seed={seed:?}");
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct SimRec {
+        type_scans: Vec<TypeId>,
+        all_entities: usize,
+        adjs: usize,
+        entities: usize,
+    }
+    impl QueryReadRecorder for SimRec {
+        fn is_noop(&self) -> bool {
+            false
+        }
+        fn record_type_scan(&mut self, type_id: TypeId) {
+            self.type_scans.push(type_id);
+        }
+        fn record_all_entities(&mut self) {
+            self.all_entities += 1;
+        }
+        fn record_edge_adj(&mut self, _node: EntityKey, _rel_kinds: &[RelKindId], _dir: EdgeDir) {
+            self.adjs += 1;
+        }
+        fn record_point_entity(&mut self, _key: EntityKey, _fields: &elmdb_engine::FieldMask) {
+            self.entities += 1;
+        }
+    }
+    let mut rec_type = SimRec::default();
+    let p_type = LogicalPlan::new(LogicalNode::GraphAnalyze {
+        input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: ids.note_type, include_trashed: false })),
+        spec: GraphAnalyzeSpec::AdamicAdar { rel_kinds: vec![], dir: EdgeDir::Both, seed: n1, top_k: 10 },
+    });
+    qe.execute_tracked(&engine, &p_type, ExecBudgets::default(), &mut rec_type).unwrap();
+    assert_eq!(rec_type.type_scans, vec![ids.note_type]);
+    assert!(rec_type.adjs > 0 && rec_type.entities > 0);
+
+    let mut rec_all = SimRec::default();
+    let p_all = LogicalPlan::new(LogicalNode::GraphAnalyze {
+        input: Box::new(LogicalNode::Source(SourceSpec::AllEntities { include_trashed: false })),
+        spec: GraphAnalyzeSpec::Jaccard { rel_kinds: vec![], dir: EdgeDir::Both, seed: n1, top_k: 10 },
+    });
+    qe.execute_tracked(&engine, &p_all, ExecBudgets::default(), &mut rec_all).unwrap();
+    assert_eq!(rec_all.all_entities, 1);
+    assert!(rec_all.adjs > 0 && rec_all.entities > 0);
+}
