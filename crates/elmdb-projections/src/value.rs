@@ -2295,8 +2295,9 @@ mod phase2_unit_tests {
         };
 
         // Value 10: inline duplicates (3 keys: 1, 5, 9).
-        // Value 20: bucketed duplicates spanning bucket 0 (keys 10..60), bucket 2 (keys 520..560)
-        //           with bucket 1 intentionally absent to test gap-bucket reverse seeks!
+        // Value 20: bucketed duplicates (300 keys > INLINE_POSTING_LIMIT = 256) spanning
+        //           bucket 0 (keys 10..110), bucket 2 (keys 520..620), and bucket 3 (keys 780..880),
+        //           with bucket 1 intentionally absent to test gap-bucket seeks!
         // Value 30: inline duplicates (2 keys: 1000, 1005).
         let mut expected_asc: Vec<(i64, EntityKey)> = Vec::new();
         for &ek_u64 in &[1u64, 5, 9] {
@@ -2305,7 +2306,7 @@ mod phase2_unit_tests {
             insert_row(&mut txn, &dbs, spec, ek, Some(&r)).unwrap();
             expected_asc.push((10, ek));
         }
-        for ek_u64 in (10u64..60).chain(520u64..560) {
+        for ek_u64 in (10u64..110).chain(520u64..620).chain(780u64..880) {
             let ek = EntityKey(ek_u64);
             let r = mk_row(&format!("b{ek_u64}"), 20);
             insert_row(&mut txn, &dbs, spec, ek, Some(&r)).unwrap();
@@ -2320,6 +2321,12 @@ mod phase2_unit_tests {
         txn.commit().unwrap();
 
         let rtxn = gate.begin_read().unwrap();
+        let ValueKeyClass::Indexed(enc20) = encode_compound_values(&[&CanonicalValue::Int(20)]) else {
+            panic!("expected indexed");
+        };
+        let main20 = rtxn.get(db, &main_key(&enc20)).unwrap().expect("value 20 main key");
+        assert_eq!(main20[0], POSTING_BUCKETED, "value 20 must spill into TAG_BUCKET postings");
+
         let drain_after = |val: i64, after_ek: EntityKey, reverse: bool| -> Vec<EntityKey> {
             let ValueKeyClass::Indexed(enc) = encode_compound_values(&[&CanonicalValue::Int(val)]) else {
                 panic!("expected indexed");
@@ -2355,13 +2362,16 @@ mod phase2_unit_tests {
             (15, 100),      // nonexistent value between 10 and 20
             (20, 0),        // bucketed exact value, key 0 (tests checked_sub(1) None in Desc!)
             (20, 10),       // bucketed first key of bucket 0
-            (20, 35),       // bucketed middle of bucket 0
-            (20, 59),       // bucketed last key of bucket 0 (tests empty-bucket loop in Asc!)
+            (20, 55),       // bucketed middle of bucket 0
+            (20, 109),      // bucketed last key of bucket 0 (tests empty-bucket loop in Asc!)
             (20, 255),      // bucketed offset 255 -> skips directly to bucket 1+
             (20, 300),      // bucketed gap bucket 1 (nonexistent -> tests k != seek in Desc!)
             (20, 520),      // bucketed first key of bucket 2 (tests empty-bucket loop in Desc!)
-            (20, 540),      // bucketed middle of bucket 2
-            (20, 559),      // bucketed last key of bucket 2
+            (20, 570),      // bucketed middle of bucket 2
+            (20, 619),      // bucketed last key of bucket 2 (tests crossing to bucket 3 in Asc!)
+            (20, 780),      // bucketed first key of bucket 3
+            (20, 830),      // bucketed middle of bucket 3
+            (20, 879),      // bucketed last key of bucket 3
             (20, 900),      // bucketed past all buckets (tests seek_ge == None / last in Desc!)
             (20, u64::MAX), // bucketed u64::MAX (tests checked_add(1) None in Asc!)
             (30, 1000),     // last value inline exact
