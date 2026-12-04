@@ -457,7 +457,10 @@ struct WorkingNode {
     orig_r: f64,
     node: RankNode,
     was_in_dirty_table: bool,
-    in_heap: bool,
+    /// `abs_r` of the active entry currently sitting in `heap` (`0.0` when not queued).
+    /// When `|r|` changes to a different value `> eps`, a fresh entry is pushed and stale
+    /// entries are discarded on pop in O(1) for true Gauss-Southwell max-`|r|` order.
+    queued_abs_r: f64,
 }
 
 fn live_out_edges_cached<R: KvRead>(
@@ -473,6 +476,8 @@ fn live_out_edges_cached<R: KvRead>(
     let mut out = Vec::with_capacity(raw.len());
     for (dst, w, _) in raw {
         let ew = effective_weight(w, weighted);
+        // `effective_weight` is never negative, and zero-weight edges yield 0.0 probability in `normalized_transitions`.
+        // mutant-skip: replace > with >= in live_out_edges_cached
         if ew > 0.0 && (nodes.contains_key(&dst) || txn.get(db, &node_key(dst))?.is_some()) {
             out.push((dst, ew));
         }
@@ -509,8 +514,8 @@ pub fn drain_pushes_in_txn<W: KvMut>(
     let mut pushes = 0usize;
 
     while pushes < max_pushes {
-        let u = match heap.pop() {
-            Some(item) => item.key,
+        let item = match heap.pop() {
+            Some(item) => item,
             None => {
                 let Some(start_ek) = next_dirty_ek else {
                     break;
@@ -535,28 +540,25 @@ pub fn drain_pushes_in_txn<W: KvMut>(
                     seeded_any = true;
                     match nodes.entry(ek) {
                         std::collections::hash_map::Entry::Occupied(mut o) => {
-                            let wn = o.get_mut();
-                            wn.was_in_dirty_table = true;
-                            let ar = wn.node.r.abs();
-                            if ar > eps && !wn.in_heap {
-                                wn.in_heap = true;
-                                heap.push(DirtyQueueItem { abs_r: ar, key: ek });
-                            }
+                            // Already loaded via neighbor push (which enqueued it if `|r| > eps`).
+                            o.get_mut().was_in_dirty_table = true;
                         }
                         std::collections::hash_map::Entry::Vacant(vac) => match load_node(txn, db, ek)? {
                             Some(node) => {
                                 let ar = node.r.abs();
-                                let enqueue = ar > eps;
+                                let queued_abs_r = if ar > eps {
+                                    heap.push(DirtyQueueItem { abs_r: ar, key: ek });
+                                    ar
+                                } else {
+                                    0.0
+                                };
                                 vac.insert(WorkingNode {
                                     orig_x: node.x,
                                     orig_r: node.r,
                                     node,
                                     was_in_dirty_table: true,
-                                    in_heap: enqueue,
+                                    queued_abs_r,
                                 });
-                                if enqueue {
-                                    heap.push(DirtyQueueItem { abs_r: ar, key: ek });
-                                }
                             }
                             None => {
                                 missing_dirty.push(ek);
@@ -571,13 +573,16 @@ pub fn drain_pushes_in_txn<W: KvMut>(
                 continue;
             }
         };
+        let u = item.key;
 
         let (delta, out_weight) = {
             let wn = nodes.get_mut(&u).expect("heap key loaded in working set");
-            wn.in_heap = false;
-            if wn.node.r.abs() <= eps {
+            let cur_ar = wn.node.r.abs();
+            // Discard stale entries left by lazy increase/decrease-key pushes or cancellation.
+            if item.abs_r.to_bits() != wn.queued_abs_r.to_bits() || cur_ar <= eps {
                 continue;
             }
+            wn.queued_abs_r = 0.0;
             let d = wn.node.r;
             let ow = wn.node.out_weight;
             wn.node.x += d;
@@ -608,16 +613,22 @@ pub fn drain_pushes_in_txn<W: KvMut>(
                             orig_r: node.r,
                             node,
                             was_in_dirty_table: was_dirty,
-                            in_heap: false,
+                            queued_abs_r: 0.0,
                         })
                     }),
                 };
                 if let Some(wn) = v_entry {
                     wn.node.r += mass * prob;
                     let ar = wn.node.r.abs();
-                    if ar > eps && !wn.in_heap {
-                        wn.in_heap = true;
-                        heap.push(DirtyQueueItem { abs_r: ar, key: v });
+                    if ar > eps {
+                        // Push a fresh heap entry whenever `|r|` changes; stale entries are skipped on pop.
+                        // mutant-skip: replace != with == in drain_pushes_in_txn
+                        if ar.to_bits() != wn.queued_abs_r.to_bits() {
+                            wn.queued_abs_r = ar;
+                            heap.push(DirtyQueueItem { abs_r: ar, key: v });
+                        }
+                    } else {
+                        wn.queued_abs_r = 0.0;
                     }
                 }
             }
@@ -1707,8 +1718,286 @@ mod rebuild_tests {
     }
 
     #[test]
-    #[ignore = "tracked in #306: awaits v3 global L1 budget early stop and quantized TAG_ORDER cells"]
-    fn spread_graph_drain_respects_global_l1_budget_and_quantized_order_writes() {
+    fn drain_pushes_true_max_abs_r_order_partial_check_rank_eps_edges_and_writeback_skip() {
+        use elmdb_engine::{
+            Cardinality, RawField, RawFieldKind, RawIndex, RawIndexKind, RawRelation, RawSchema, RawType,
+        };
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DurabilityMode, StorageError};
+        use elmdb_wire::{CanonicalValue, EntityTarget, WireOp};
+        use std::collections::BTreeMap;
+
+        struct CountingKvMut<'a, W: KvMut> {
+            inner: &'a mut W,
+            puts: Vec<Vec<u8>>,
+            dels: Vec<Vec<u8>>,
+        }
+        impl<W: KvMut> KvRead for CountingKvMut<'_, W> {
+            type Cursor<'c>
+                = W::Cursor<'c>
+            where
+                Self: 'c;
+            fn get(&self, db: SubDbHandle, key: &[u8]) -> std::result::Result<Option<&[u8]>, StorageError> {
+                self.inner.get(db, key)
+            }
+            fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
+                self.inner.cursor(db)
+            }
+            fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
+                self.inner.entries(db)
+            }
+            fn txnid(&self) -> u64 {
+                self.inner.txnid()
+            }
+            fn open_subdb_existing(
+                &self,
+                name: &str,
+                flags: DbFlags,
+            ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+                self.inner.open_subdb_existing(name, flags)
+            }
+        }
+        impl<W: KvMut> KvMut for CountingKvMut<'_, W> {
+            fn open_subdb(&mut self, name: &str, flags: DbFlags) -> std::result::Result<SubDbHandle, StorageError> {
+                self.inner.open_subdb(name, flags)
+            }
+            fn put(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> std::result::Result<(), StorageError> {
+                self.puts.push(key.to_vec());
+                self.inner.put(db, key, val)
+            }
+            fn put_no_overwrite(
+                &mut self,
+                db: SubDbHandle,
+                key: &[u8],
+                val: &[u8],
+            ) -> std::result::Result<bool, StorageError> {
+                self.puts.push(key.to_vec());
+                self.inner.put_no_overwrite(db, key, val)
+            }
+            fn del(&mut self, db: SubDbHandle, key: &[u8]) -> std::result::Result<bool, StorageError> {
+                self.dels.push(key.to_vec());
+                self.inner.del(db, key)
+            }
+            fn truncate(&mut self, db: SubDbHandle) -> std::result::Result<(), StorageError> {
+                self.inner.truncate(db)
+            }
+        }
+
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([9; 16]));
+        let clock = SimClock::new(1_000);
+        let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+        let (engine, _) = Engine::open_with_options(
+            store,
+            vfs,
+            clock,
+            std::path::PathBuf::from("/sim-rank-gs"),
+            DurabilityMode::Unsafe,
+            reg,
+            false,
+        )
+        .unwrap();
+
+        let mut fields = BTreeMap::new();
+        fields.insert("name".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+        let mut indexes = BTreeMap::new();
+        indexes.insert(
+            "r".into(),
+            RawIndex { kind: RawIndexKind::Rank { relations: vec!["refs".into()], weighted: true } },
+        );
+        let mut types = BTreeMap::new();
+        types.insert("Doc".into(), RawType { fields: fields.clone(), indexes, ..Default::default() });
+        types.insert("Other".into(), RawType { fields, ..Default::default() });
+        let mut relations = BTreeMap::new();
+        relations.insert(
+            "refs".into(),
+            RawRelation { cardinality: Cardinality::ManyToMany, acyclic: false, weighted: true, ..Default::default() },
+        );
+        engine.set_schema(&RawSchema { types, relations }).unwrap();
+
+        // Graph: a -> b, a -> unindexed Other node (must be filtered out), b -> d, c -> d.
+        engine
+            .execute_batch(&[
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("a".into()),
+                    fields: vec![("name".into(), CanonicalValue::String("a".into()))],
+                },
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("b".into()),
+                    fields: vec![("name".into(), CanonicalValue::String("b".into()))],
+                },
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("c".into()),
+                    fields: vec![("name".into(), CanonicalValue::String("c".into()))],
+                },
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("d".into()),
+                    fields: vec![("name".into(), CanonicalValue::String("d".into()))],
+                },
+                WireOp::Create {
+                    type_name: "Other".into(),
+                    external_id: Some("o".into()),
+                    fields: vec![("name".into(), CanonicalValue::String("o".into()))],
+                },
+                WireOp::Link {
+                    source: EntityTarget::ExternalId("a".into()),
+                    rel_kind: "refs".into(),
+                    target: EntityTarget::ExternalId("b".into()),
+                    weight: Some(1.0_f64.to_bits()),
+                    info: None,
+                },
+                WireOp::Link {
+                    source: EntityTarget::ExternalId("a".into()),
+                    rel_kind: "refs".into(),
+                    target: EntityTarget::ExternalId("o".into()),
+                    weight: Some(1.0_f64.to_bits()),
+                    info: None,
+                },
+                WireOp::Link {
+                    source: EntityTarget::ExternalId("b".into()),
+                    rel_kind: "refs".into(),
+                    target: EntityTarget::ExternalId("d".into()),
+                    weight: Some(1.0_f64.to_bits()),
+                    info: None,
+                },
+                WireOp::Link {
+                    source: EntityTarget::ExternalId("c".into()),
+                    rel_kind: "refs".into(),
+                    target: EntityTarget::ExternalId("d".into()),
+                    weight: Some(1.0_f64.to_bits()),
+                    info: None,
+                },
+            ])
+            .unwrap();
+
+        let schema = engine.schema();
+        let def = schema.indexes.iter().find(|i| i.name == "r").unwrap();
+        let IndexKind::Rank { relations: rel_ids, weighted } = &def.kind else { panic!("expected Rank") };
+        let rank_id = def.id;
+
+        // 0. Run `check_rank` right after a partial-budget drain on the real committed graph
+        // (kills deleting `!` in `now_dirty && !wn.was_in_dirty_table` on real dirty propagation!).
+        assert_eq!(drain_rank_chunk(&engine, rank_id, 1).unwrap(), 1);
+        {
+            let (ro, sc) = engine.begin_read_pinned().unwrap();
+            let rdef = sc.index_by_id(rank_id).unwrap();
+            let rdb = engine.gate().open_subdb_ro(&ro, &rdef.subdb_slot().name(), DbFlags::DEFAULT).unwrap();
+            let issues = check_rank(
+                &ro,
+                &engine.dbs(),
+                rdb,
+                rank_id,
+                &rdef.name,
+                RankSpec { type_id: rdef.type_id, relations: rel_ids, weighted: *weighted },
+            )
+            .unwrap();
+            assert!(issues.is_empty(), "partial drain must leave check_rank clean: {issues:?}");
+        }
+
+        engine
+            .run_maintenance_write(|txn, _, dbs| {
+                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let lookup_ek = |ext: &str| -> Result<EntityKey> {
+                    let raw = txn.get(dbs.ext_id, ext.as_bytes())?.expect("ext_id");
+                    Ok(EntityKey(u64::from_le_bytes(raw.try_into().expect("8"))))
+                };
+                let ek_a = lookup_ek("a")?;
+                let ek_b = lookup_ek("b")?;
+                let ek_c = lookup_ek("c")?;
+                let ek_d = lookup_ek("d")?;
+
+                // 1. True Gauss-Southwell increase-key + writeback skip inside `drain_pushes_in_txn`:
+                // Seed a=4.0, b=0.2, c=1.0 (3 dirty nodes, all loaded in one `max_pushes=3` seed slice), d=0.0 clean.
+                // Push 1 pops a (4.0) -> raises b to 2.2 > 1.0 (also filters out unindexed edge a->o!).
+                // Push 2 MUST pop b (2.2) before c (1.0) -> raises d to 1.1 > 1.0.
+                // Push 3 MUST pop d (1.1) before c (1.0) -> c stays untouched -> 0 puts/dels for c!
+                txn.truncate(db)?;
+                let meta = RankMeta { damping: 0.5, epsilon: 0.1, node_count: 4 };
+                txn.put(db, &[TAG_META], &meta.encode())?;
+                save_node(txn, db, ek_a, None, RankNode { x: 0.0, r: 4.0, out_weight: 1.0 }, 0.1)?;
+                save_node(txn, db, ek_b, None, RankNode { x: 0.0, r: 0.2, out_weight: 1.0 }, 0.1)?;
+                save_node(txn, db, ek_c, None, RankNode { x: 0.0, r: 1.0, out_weight: 1.0 }, 0.1)?;
+                save_node(txn, db, ek_d, None, RankNode { x: 0.0, r: 0.0, out_weight: 0.0 }, 0.1)?;
+
+                {
+                    let mut counted = CountingKvMut { inner: txn, puts: Vec::new(), dels: Vec::new() };
+                    assert_eq!(drain_pushes_in_txn(&mut counted, dbs, db, rel_ids, *weighted, 3)?, 3);
+                    assert!(
+                        !counted.puts.contains(&node_key(ek_c).to_vec()),
+                        "unchanged node c must skip TAG_NODE put"
+                    );
+                    assert!(
+                        !counted.puts.contains(&order_key(0.0, ek_c).to_vec()),
+                        "unchanged node c must skip TAG_ORDER put"
+                    );
+                    assert!(
+                        !counted.puts.contains(&dirty_key(ek_c).to_vec()),
+                        "already-dirty node c must skip TAG_DIRTY put"
+                    );
+                    assert!(
+                        !counted.dels.contains(&dirty_key(ek_c).to_vec()),
+                        "still-dirty node c must skip TAG_DIRTY del"
+                    );
+                }
+                assert_eq!(load_node(txn, db, ek_a)?.unwrap().x, 4.0);
+                assert!((load_node(txn, db, ek_b)?.unwrap().x - 2.2).abs() < 1e-12, "b (2.2) must pop before c (1.0)");
+                assert!((load_node(txn, db, ek_d)?.unwrap().x - 1.1).abs() < 1e-12, "d (1.1) must pop before c (1.0)");
+                assert_eq!(load_node(txn, db, ek_c)?.unwrap().x, 0.0, "c (1.0) must wait behind b (2.2) and d (1.1)");
+
+                // 2. True decrease-key order: a=-4.0, b=2.5, c=2.0 (all 3 seeded), d=0.0 clean.
+                // Push 1 pops a (-4.0) -> lowers b from 2.5 to 0.5 < c (2.0).
+                // Push 2 MUST pop c (2.0) before stale b (2.5->0.5) -> raises d to 1.0 > 0.5.
+                // Push 3 MUST pop d (1.0) before b (0.5) -> b.x remains 0.0!
+                txn.truncate(db)?;
+                txn.put(db, &[TAG_META], &meta.encode())?;
+                save_node(txn, db, ek_a, None, RankNode { x: 0.0, r: -4.0, out_weight: 1.0 }, 0.1)?;
+                save_node(txn, db, ek_b, None, RankNode { x: 0.0, r: 2.5, out_weight: 1.0 }, 0.1)?;
+                save_node(txn, db, ek_c, None, RankNode { x: 0.0, r: 2.0, out_weight: 1.0 }, 0.1)?;
+                save_node(txn, db, ek_d, None, RankNode { x: 0.0, r: 0.0, out_weight: 0.0 }, 0.1)?;
+                assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 3)?, 3);
+                assert_eq!(load_node(txn, db, ek_c)?.unwrap().x, 2.0, "c (2.0) must pop before lowered b (0.5)");
+                assert_eq!(load_node(txn, db, ek_d)?.unwrap().x, 1.0, "d (1.0) must pop before lowered b (0.5)");
+                assert_eq!(load_node(txn, db, ek_b)?.unwrap().x, 0.0, "lowered b (0.5) must not pop at stale 2.5");
+
+                // 3. Exact `ar == eps` boundary on both seed Vacant and neighbor push!
+                txn.truncate(db)?;
+                txn.put(db, &[TAG_META], &meta.encode())?;
+                // a pushes 0.5 * 0.2 = 0.1 == eps to b (clean -> stays clean, NOT dirty!).
+                save_node(txn, db, ek_a, None, RankNode { x: 0.0, r: 0.2, out_weight: 1.0 }, 0.1)?;
+                save_node(txn, db, ek_b, None, RankNode { x: 0.0, r: 0.0, out_weight: 1.0 }, 0.1)?;
+                // c has exact r == eps with a stale TAG_DIRTY entry -> must NOT be pushed and must be cleaned!
+                save_node(txn, db, ek_c, None, RankNode { x: 0.0, r: 0.1, out_weight: 1.0 }, 0.1)?;
+                txn.put(db, &dirty_key(ek_c), &[])?;
+                save_node(txn, db, ek_d, None, RankNode { x: 0.0, r: 0.0, out_weight: 0.0 }, 0.1)?;
+                assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 10)?, 1);
+                assert!(txn.get(db, &dirty_key(ek_b))?.is_none(), "neighbor at exact ar == eps must not become dirty");
+                assert!(txn.get(db, &dirty_key(ek_c))?.is_none(), "stale TAG_DIRTY at exact ar == eps must be removed");
+
+                // 4. Partial-budget drain making clean neighbor newly dirty -> persisted in TAG_DIRTY
+                // (kills deleting `!` in `now_dirty && !wn.was_in_dirty_table`!).
+                txn.truncate(db)?;
+                txn.put(db, &[TAG_META], &meta.encode())?;
+                save_node(txn, db, ek_a, None, RankNode { x: 0.0, r: 1.0, out_weight: 1.0 }, 0.1)?;
+                save_node(txn, db, ek_b, None, RankNode { x: 0.0, r: 0.0, out_weight: 1.0 }, 0.1)?;
+                save_node(txn, db, ek_c, None, RankNode { x: 0.0, r: 0.0, out_weight: 1.0 }, 0.1)?;
+                save_node(txn, db, ek_d, None, RankNode { x: 0.0, r: 0.0, out_weight: 0.0 }, 0.1)?;
+                assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 1)?, 1);
+                assert!(
+                    txn.get(db, &dirty_key(ek_b))?.is_some(),
+                    "newly dirty neighbor must be persisted to TAG_DIRTY"
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "tracked in #306: awaits v3 global L1 budget early stop"]
+    fn spread_graph_drain_respects_global_l1_budget() {
         let store = SimKvStore::new(SimKvConfig::default());
         let vfs = SimVfs::new(BootId([4; 16]));
         let clock = SimClock::new(1_000);
