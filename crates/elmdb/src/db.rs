@@ -1709,10 +1709,11 @@ impl Database {
                     }
                 }
                 IndexKind::Rank { .. } => {
+                    let push_budget = max_entities.clamp(rank::DEFAULT_PUSH_BUDGET, rank::FLUSH_PUSH_BUDGET);
                     let Some((pushes, receipt)) = ignore_stale_index_race(
                         &eng,
                         snap_epoch,
-                        rank::drain_rank_chunk_with_receipt(&eng, def.id, 1024),
+                        rank::drain_rank_chunk_with_receipt(&eng, def.id, push_budget),
                     )?
                     else {
                         continue;
@@ -1844,7 +1845,7 @@ impl Database {
                     while let Some((pushes, receipt)) = ignore_stale_index_race(
                         &eng,
                         snap_epoch,
-                        rank::drain_rank_chunk_with_receipt(&eng, def.id, rank::DEFAULT_PUSH_BUDGET),
+                        rank::drain_rank_chunk_with_receipt(&eng, def.id, rank::FLUSH_PUSH_BUDGET),
                     )? {
                         if let Some((slot, mr)) = receipt {
                             self.hub.notify_subdb_write_with_maint(

@@ -11,7 +11,8 @@
 //! - `0x02 || inv_sortable_f64(x)(8B BE) || EntityKey(8B BE)` -> `()` (descending score order!)
 //! - `0x03 || EntityKey(8B BE)` -> `()` (dirty nodes with `|r(v)| > epsilon` queued for bounded push drain)
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 
 use elmdb_engine::{
     EdgeDelta, Engine, EntityDelta, EntityKey, IndexId, IndexKind, MaintReceipt, RelKindId, SystemDbs, TypeId,
@@ -31,6 +32,7 @@ const TAG_DIRTY: u8 = 0x03;
 pub const DEFAULT_DAMPING: f64 = 0.85;
 pub const DEFAULT_EPSILON: f64 = 1e-6;
 pub const DEFAULT_PUSH_BUDGET: usize = 512;
+pub const FLUSH_PUSH_BUDGET: usize = 65_536;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RankMeta {
@@ -424,6 +426,60 @@ pub fn apply_deltas<W: KvMut>(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DirtyQueueItem {
+    abs_r: f64,
+    key: EntityKey,
+}
+
+impl PartialEq for DirtyQueueItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.abs_r.to_bits() == other.abs_r.to_bits() && self.key == other.key
+    }
+}
+
+impl Eq for DirtyQueueItem {}
+
+impl PartialOrd for DirtyQueueItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DirtyQueueItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.abs_r.total_cmp(&other.abs_r).then_with(|| other.key.cmp(&self.key))
+    }
+}
+
+struct WorkingNode {
+    orig_x: f64,
+    orig_r: f64,
+    node: RankNode,
+    was_in_dirty_table: bool,
+    in_heap: bool,
+}
+
+fn live_out_edges_cached<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    db: SubDbHandle,
+    src: EntityKey,
+    relations: &[RelKindId],
+    weighted: bool,
+    nodes: &FxHashMap<EntityKey, WorkingNode>,
+) -> Result<Vec<(EntityKey, f64)>> {
+    let raw = scan_adj_out_raw(txn, dbs, src, relations)?;
+    let mut out = Vec::with_capacity(raw.len());
+    for (dst, w, _) in raw {
+        let ew = effective_weight(w, weighted);
+        if ew > 0.0 && (nodes.contains_key(&dst) || txn.get(db, &node_key(dst))?.is_some()) {
+            out.push((dst, ew));
+        }
+    }
+    Ok(out)
+}
+
 /// Runs up to `max_pushes` Zhang-Lofgren-Goel residual pushes on dirty nodes inside the given write txn.
 /// Returns the number of pushes executed (`0` means fully converged within `epsilon`).
 pub fn drain_pushes_in_txn<W: KvMut>(
@@ -440,26 +496,26 @@ pub fn drain_pushes_in_txn<W: KvMut>(
     let meta = load_meta(txn, db)?;
     let alpha = meta.damping;
     let eps = meta.epsilon;
-    // Lazily seed the in-memory work queue from `TAG_DIRTY` in `O(max_pushes)` slices so bounded
-    // chunked drains never scan the entire dirty set on every call.
-    let mut queue: VecDeque<EntityKey> = VecDeque::new();
-    let mut in_queue: FxHashSet<EntityKey> = FxHashSet::default();
+    // Lazily seed the Gauss-Southwell max-|r| heap from `TAG_DIRTY` in bounded `O(max_pushes)` slices
+    // so chunked drains never scan the entire dirty set on every call.
+    let mut heap: BinaryHeap<DirtyQueueItem> = BinaryHeap::new();
     let mut next_dirty_ek: Option<u64> = Some(0);
 
     // Read-through / write-back working set: each touched vertex and out-edge list is loaded from
     // LMDB at most once and persisted back once after all pushes complete.
-    let mut nodes: FxHashMap<EntityKey, (f64, RankNode)> = FxHashMap::default();
+    let mut nodes: FxHashMap<EntityKey, WorkingNode> = FxHashMap::default();
     let mut missing_dirty: Vec<EntityKey> = Vec::new();
     let mut adj_cache: FxHashMap<EntityKey, Vec<(EntityKey, f64)>> = FxHashMap::default();
     let mut pushes = 0usize;
 
     while pushes < max_pushes {
-        let u = match queue.pop_front() {
-            Some(u) => u,
+        let u = match heap.pop() {
+            Some(item) => item.key,
             None => {
                 let Some(start_ek) = next_dirty_ek else {
                     break;
                 };
+                let mut seeded_any = false;
                 let mut cur = txn.cursor(db)?;
                 let mut step = cur.seek_ge(&dirty_key(EntityKey(start_ek)))?;
                 for _ in 0..max_pushes {
@@ -476,39 +532,58 @@ pub fn drain_pushes_in_txn<W: KvMut>(
                     }
                     let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
                     next_dirty_ek = ek.0.checked_add(1);
-                    if !nodes.contains_key(&ek) {
-                        in_queue.insert(ek);
-                        queue.push_back(ek);
+                    seeded_any = true;
+                    match nodes.entry(ek) {
+                        std::collections::hash_map::Entry::Occupied(mut o) => {
+                            let wn = o.get_mut();
+                            wn.was_in_dirty_table = true;
+                            let ar = wn.node.r.abs();
+                            if ar > eps && !wn.in_heap {
+                                wn.in_heap = true;
+                                heap.push(DirtyQueueItem { abs_r: ar, key: ek });
+                            }
+                        }
+                        std::collections::hash_map::Entry::Vacant(vac) => match load_node(txn, db, ek)? {
+                            Some(node) => {
+                                let ar = node.r.abs();
+                                let enqueue = ar > eps;
+                                vac.insert(WorkingNode {
+                                    orig_x: node.x,
+                                    orig_r: node.r,
+                                    node,
+                                    was_in_dirty_table: true,
+                                    in_heap: enqueue,
+                                });
+                                if enqueue {
+                                    heap.push(DirtyQueueItem { abs_r: ar, key: ek });
+                                }
+                            }
+                            None => {
+                                missing_dirty.push(ek);
+                            }
+                        },
                     }
                     step = cur.next()?;
+                }
+                if !seeded_any {
+                    break;
                 }
                 continue;
             }
         };
-        in_queue.remove(&u);
 
-        let unode = match nodes.entry(u) {
-            std::collections::hash_map::Entry::Occupied(o) => o.get().1,
-            std::collections::hash_map::Entry::Vacant(vac) => match load_node(txn, db, u)? {
-                Some(node) => {
-                    vac.insert((node.x, node));
-                    node
-                }
-                None => {
-                    missing_dirty.push(u);
-                    continue;
-                }
-            },
+        let (delta, out_weight) = {
+            let wn = nodes.get_mut(&u).expect("heap key loaded in working set");
+            wn.in_heap = false;
+            if wn.node.r.abs() <= eps {
+                continue;
+            }
+            let d = wn.node.r;
+            let ow = wn.node.out_weight;
+            wn.node.x += d;
+            wn.node.r = 0.0;
+            (d, ow)
         };
-        if unode.r.abs() <= eps {
-            continue;
-        }
-
-        let delta = unode.r;
-        let out_weight = unode.out_weight;
-        let (_, entry) = nodes.get_mut(&u).expect("loaded above");
-        entry.x += delta;
-        entry.r = 0.0;
         pushes += 1;
 
         // mutant-skip: replace > with >= in drain_pushes_in_txn
@@ -517,7 +592,7 @@ pub fn drain_pushes_in_txn<W: KvMut>(
             let probs = match adj_cache.entry(u) {
                 std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
                 std::collections::hash_map::Entry::Vacant(vac) => {
-                    let edges = live_out_edges(txn, dbs, db, u, relations, weighted)?;
+                    let edges = live_out_edges_cached(txn, dbs, db, u, relations, weighted, &nodes)?;
                     let (probs, _) = normalized_transitions(&edges);
                     vac.insert(probs)
                 }
@@ -526,17 +601,23 @@ pub fn drain_pushes_in_txn<W: KvMut>(
             for &(v, prob) in probs.iter() {
                 let v_entry = match nodes.entry(v) {
                     std::collections::hash_map::Entry::Occupied(o) => Some(o.into_mut()),
-                    std::collections::hash_map::Entry::Vacant(vac) => {
-                        load_node(txn, db, v)?.map(|node| vac.insert((node.x, node)))
-                    }
+                    std::collections::hash_map::Entry::Vacant(vac) => load_node(txn, db, v)?.map(|node| {
+                        let was_dirty = node.r.abs() > eps;
+                        vac.insert(WorkingNode {
+                            orig_x: node.x,
+                            orig_r: node.r,
+                            node,
+                            was_in_dirty_table: was_dirty,
+                            in_heap: false,
+                        })
+                    }),
                 };
-                if let Some((_, vnode)) = v_entry {
-                    vnode.r += mass * prob;
-                    if vnode.r.abs() > eps && !in_queue.contains(&v) {
-                        debug_assert!(vnode.r.abs() > eps, "sub-epsilon node enqueued in drain");
-                        debug_assert!(!in_queue.contains(&v), "duplicate node enqueued in drain");
-                        in_queue.insert(v);
-                        queue.push_back(v);
+                if let Some(wn) = v_entry {
+                    wn.node.r += mass * prob;
+                    let ar = wn.node.r.abs();
+                    if ar > eps && !wn.in_heap {
+                        wn.in_heap = true;
+                        heap.push(DirtyQueueItem { abs_r: ar, key: v });
                     }
                 }
             }
@@ -546,11 +627,28 @@ pub fn drain_pushes_in_txn<W: KvMut>(
     for u in missing_dirty {
         txn.del(db, &dirty_key(u))?;
     }
-    let mut dirty_nodes: Vec<(EntityKey, f64, RankNode)> =
-        nodes.into_iter().map(|(ek, (orig_x, node))| (ek, orig_x, node)).collect();
-    dirty_nodes.sort_unstable_by_key(|(ek, _, _)| *ek);
-    for (ek, orig_x, node) in dirty_nodes {
-        save_node(txn, db, ek, Some(orig_x), node, eps)?;
+    let mut dirty_nodes: Vec<(EntityKey, WorkingNode)> = nodes.into_iter().collect();
+    dirty_nodes.sort_unstable_by_key(|(ek, _)| *ek);
+    for (ek, wn) in dirty_nodes {
+        let node = wn.node;
+        if !node.x.is_finite() || !node.r.is_finite() || !node.out_weight.is_finite() || node.out_weight < 0.0 {
+            return Err(ElmdbError::new(ErrorCode::Internal, "non-finite Push PageRank node state"));
+        }
+        let x_changed = wn.orig_x.to_bits() != node.x.to_bits();
+        let r_changed = wn.orig_r.to_bits() != node.r.to_bits();
+        if x_changed {
+            txn.del(db, &order_key(wn.orig_x, ek))?;
+            txn.put(db, &order_key(node.x, ek), &[])?;
+        }
+        if x_changed || r_changed {
+            txn.put(db, &node_key(ek), &node.encode())?;
+        }
+        let now_dirty = node.r.abs() > eps;
+        if now_dirty && !wn.was_in_dirty_table {
+            txn.put(db, &dirty_key(ek), &[])?;
+        } else if !now_dirty && wn.was_in_dirty_table {
+            txn.del(db, &dirty_key(ek))?;
+        }
     }
 
     Ok(pushes)
@@ -625,7 +723,7 @@ pub fn drain_rank_chunk_with_receipt<S: KvStore, V: Vfs, C: Clock>(
 pub fn flush_rank<S: KvStore, V: Vfs, C: Clock>(engine: &Engine<S, V, C>, index_id: IndexId) -> Result<usize> {
     let mut total = 0usize;
     loop {
-        let n = drain_rank_chunk(engine, index_id, DEFAULT_PUSH_BUDGET)?;
+        let n = drain_rank_chunk(engine, index_id, FLUSH_PUSH_BUDGET)?;
         total += n;
         if n == 0 {
             break;
