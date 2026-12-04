@@ -1469,8 +1469,6 @@ fn try_covering_rows<R: KvRead>(
             return Ok(None);
         }
         let cap_probe = limit.unwrap_or(u64::MAX).min(usize::MAX as u64) as usize;
-        // mutant-skip: delete ! in try_covering_rows
-        // `!ctx.recorder.is_noop()` avoids one extra boundary `read_field` on untracked one-shot queries; output is identical.
         if !ctx.recorder.is_noop() && limit.is_some() && cap_probe > 0 && cap_probe <= TOP_K_HEAP_THRESHOLD {
             defer_topk_record = true;
         }
@@ -3968,8 +3966,6 @@ fn eval_order_slice<R: KvRead>(
                 && !value::has_without_keys(ctx.txn, db)?
                 && !value::has_unordered_keys(ctx.txn, db)?
             {
-                // `!ctx.recorder.is_noop()` keeps untracked one-shot scans streaming; eagerly pulling `cap` keys produces identical output and recorder calls.
-                // mutant-skip: (delete !|replace && with \|\|) in eval_order_slice
                 if !ctx.recorder.is_noop() && cap <= TOP_K_HEAP_THRESHOLD {
                     let mut cur = ValueIndexChunkCursor::new(vec![0x01], vec![0x02], reverse);
                     let mut keys = Vec::with_capacity(cap.min(BATCH_SIZE));
@@ -5024,5 +5020,81 @@ mod budget_tests {
                 ans.explain.pushed_filters
             );
         }
+
+        // 8. Stack 5: Top-K watermark recording on BOTH `try_covering_rows` and `eval_order_slice`,
+        //    plus unbounded watched-scan streaming heap-budget check (kills non-equivalent skips at 1472 & 3970)!
+        #[derive(Default)]
+        struct CaptureRecorder {
+            watermarks: usize,
+            subdb_ranges: usize,
+        }
+        impl QueryReadRecorder for CaptureRecorder {
+            fn record_subdb_range(&mut self, _slot: u16, _low: &[u8], _high: &[u8]) {
+                self.subdb_ranges += 1;
+            }
+            fn record_topk_watermark(
+                &mut self,
+                _type_id: TypeId,
+                _field_id: FieldId,
+                _dir: OrderDir,
+                _boundary_val: &CanonicalValue,
+                _boundary_key: EntityKey,
+            ) {
+                self.watermarks += 1;
+            }
+        }
+
+        let mut cov_fm = FieldMask::empty();
+        cov_fm.insert(fk);
+        let cov_topk = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+                order: OrderSpec::Field { field: fk, dir: OrderDir::Asc, locale: None },
+                after: None,
+                limit: Some(2),
+            }),
+            terminal: TerminalSpec::Rows { fields: Some(cov_fm) },
+        });
+        let (ro, snap_sc) = eng.begin_read_pinned().unwrap();
+        let mut rec_cov = CaptureRecorder::default();
+        let cov_ans = qe.execute_in_txn(&eng, &ro, &snap_sc, &cov_topk, ExecBudgets::default(), &mut rec_cov).unwrap();
+        assert!(cov_ans.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
+        assert_eq!(rec_cov.watermarks, 1, "watched covering Top-K must record watermark (kills try_covering_rows !)");
+        assert_eq!(rec_cov.subdb_ranges, 0, "watched covering Top-K must defer full subdb range");
+
+        let ids_topk = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+                order: OrderSpec::Field { field: fk, dir: OrderDir::Asc, locale: None },
+                after: None,
+                limit: Some(2),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let mut rec_ids = CaptureRecorder::default();
+        let _ = qe.execute_in_txn(&eng, &ro, &snap_sc, &ids_topk, ExecBudgets::default(), &mut rec_ids).unwrap();
+        assert_eq!(
+            rec_ids.watermarks, 1,
+            "watched non-covering Top-K must record watermark (kills eval_order_slice !)"
+        );
+        assert_eq!(rec_ids.subdb_ranges, 0);
+
+        // Unbounded (`limit: None`) watched OrderSlice with tiny heap budget (`max_heap_bytes = 64`):
+        // must stream without charging eager Vec (`10 * 16 = 160 > 64`) -> kills `&& -> ||` in eval_order_slice!
+        let unbounded_ord = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+                order: OrderSpec::Field { field: fk, dir: OrderDir::Asc, locale: None },
+                after: None,
+                limit: None,
+            }),
+            terminal: TerminalSpec::Count,
+        });
+        let mut rec_unb = CaptureRecorder::default();
+        let tiny_budget = ExecBudgets { max_heap_bytes: 64, ..ExecBudgets::default() };
+        let cnt_ans = qe.execute_in_txn(&eng, &ro, &snap_sc, &unbounded_ord, tiny_budget, &mut rec_unb).unwrap();
+        assert_eq!(cnt_ans.result, QueryResult::Count(70));
+        assert_eq!(rec_unb.watermarks, 0);
+        assert!(rec_unb.subdb_ranges >= 1);
     }
 }

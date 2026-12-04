@@ -272,6 +272,68 @@ fn bench_relational(cfg: ScaleConfig) {
     });
     print_row("compound_eq2_range_order_desc_limit20", &st, &format!("rows={comp_n}"));
 
+    // True covering-index scan: projects ONLY indexed columns `(tenant, status, created_at)` straight
+    // from `TAG_MAIN` key payloads with zero zstd decompression or FieldDir parsing!
+    let mut cov_mask = FieldMask::empty();
+    cov_mask.insert(f_tenant);
+    cov_mask.insert(f_status);
+    cov_mask.insert(f_created);
+    let covering_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+                expr: FilterExpr::And(vec![
+                    FilterExpr::Eq(f_tenant, CanonicalValue::String("t05".into())),
+                    FilterExpr::Eq(f_status, CanonicalValue::String("open".into())),
+                    FilterExpr::Range { field: f_created, low: Some((CanonicalValue::Int(cutoff), false)), high: None },
+                ]),
+            }),
+            order: OrderSpec::Field { field: f_created, dir: OrderDir::Desc, locale: None },
+            after: None,
+            limit: Some(20),
+        }),
+        terminal: TerminalSpec::Rows { fields: Some(cov_mask) },
+    });
+    let mut cov_n = 0usize;
+    let st = measure_latency(cfg.iters, || {
+        let out = db.execute_query(&covering_plan, ExecBudgets::default()).unwrap();
+        assert!(
+            out.explain.pushed_filters.iter().any(|s| s == "CoveringRows"),
+            "covering benchmark must execute CoveringRows path: {:?}",
+            out.explain.pushed_filters
+        );
+        if let QueryResult::Rows(rows) = out.result {
+            cov_n = rows.len();
+        }
+    });
+    print_row("covering_compound_3fields_limit20_rows", &st, &format!("rows={cov_n}, path=CoveringRows"));
+
+    // Non-covering full-row comparison on the exact same compound filter + order + limit
+    let non_cov_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
+                expr: FilterExpr::And(vec![
+                    FilterExpr::Eq(f_tenant, CanonicalValue::String("t05".into())),
+                    FilterExpr::Eq(f_status, CanonicalValue::String("open".into())),
+                    FilterExpr::Range { field: f_created, low: Some((CanonicalValue::Int(cutoff), false)), high: None },
+                ]),
+            }),
+            order: OrderSpec::Field { field: f_created, dir: OrderDir::Desc, locale: None },
+            after: None,
+            limit: Some(20),
+        }),
+        terminal: TerminalSpec::Rows { fields: None },
+    });
+    let mut non_cov_n = 0usize;
+    let st = measure_latency(cfg.iters, || {
+        let out = db.execute_query(&non_cov_plan, ExecBudgets::default()).unwrap();
+        if let QueryResult::Rows(rows) = out.result {
+            non_cov_n = rows.len();
+        }
+    });
+    print_row("non_covering_compound_full_limit20_rows", &st, &format!("rows={non_cov_n}, path=PrimaryDecode"));
+
     // Single-field projected rows on 1% selectivity
     let mut proj_mask = FieldMask::empty();
     proj_mask.insert(f_created);
@@ -456,23 +518,71 @@ fn bench_vector(cfg: ScaleConfig) {
 
     eval_selectivities("fresh", &vecs);
 
-    // 50% churn: delete 25%, update 25%, insert 25% replacement, drain + compact.
+    // True 50%-tombstone churn maintaining exact `cfg.vec_rows` live vectors:
+    // 1. Delete 25% (`quarter` dead nodes)
+    // 2. Insert 25% replacement entities (`cfg.vec_rows` live restored!)
+    // 3. Update 75% of live vectors (`3 * quarter` dead nodes -> total `4 * quarter = cfg.vec_rows`
+    //    tombstones alongside `cfg.vec_rows` live nodes = exact 50.0% tombstone ratio!)
+    // 4. Drain pending WITHOUT compaction to benchmark uncompacted 50%-tombstone ACORN!
+    // 5. Run `compact_vector_index` (`compact_now`, NOT `rebuild`) and benchmark post-compaction!
     let quarter = cfg.vec_rows / 4;
     let mut del_ops = Vec::with_capacity(quarter);
     for (eid, _, _) in &vecs[..quarter] {
         del_ops.push(WireOp::Destroy { target: EntityTarget::ExternalId(eid.clone()) });
     }
     db.execute_batch(&del_ops).unwrap();
+
     let mut live_after: Vec<(String, i64, Vec<f32>)> = vecs[quarter..].to_vec();
-    for (eid, _, v) in &mut live_after[..quarter] {
+    for chunk_start in (0..quarter).step_by(500) {
+        let chunk_end = (chunk_start + 500).min(quarter);
+        let mut ops = Vec::with_capacity(chunk_end - chunk_start);
+        let base_len = live_after.len();
+        for offset in chunk_start..chunk_end {
+            let i = cfg.vec_rows + offset;
+            let sel = (i % 200) as i64;
+            let eid = format!("v-repl-{i:06}");
+            let v = make_clustered_vec(&mut rng, &centers, i % num_clusters, cfg.vec_dims);
+            live_after.push((eid.clone(), sel, v));
+            ops.push(WireOp::Create {
+                type_name: "VecDoc".into(),
+                external_id: Some(eid),
+                fields: vec![("sel".into(), CanonicalValue::Int(sel))],
+            });
+        }
+        db.execute_batch(&ops).unwrap();
+        for (eid, _, v) in &live_after[base_len..] {
+            db.set_embeddings("emb", eid, std::slice::from_ref(v)).unwrap();
+        }
+    }
+    assert_eq!(live_after.len(), cfg.vec_rows, "25% replacement must maintain exact live vector count");
+
+    // Update 75% (`3 * quarter`) of surviving live vectors so dead_nodes == live_nodes (~50% tombstones).
+    for (eid, _, v) in &mut live_after[..(quarter * 3)] {
         let cluster = rng.gen_range(num_clusters);
         *v = make_clustered_vec(&mut rng, &centers, cluster, cfg.vec_dims);
         db.set_embeddings("emb", eid, std::slice::from_ref(v)).unwrap();
     }
-    while db.drive_background_work(4_096).unwrap() {}
-    db.rebuild(Some("emb")).unwrap();
+    while db.drain_vector_pending("emb", 4_096).unwrap() > 0 {}
+    let uncomp_status = db.index_status().unwrap().into_iter().find(|s| s.name == "emb").unwrap();
+    println!(
+        "Uncompacted churn state: live={} | tombstone_ratio={:.1}% | data.mdb={:.2} MiB",
+        live_after.len(),
+        uncomp_status.tombstone_ratio.unwrap_or(0.0) * 100.0,
+        data_mdb_mib(tmp.path())
+    );
+    eval_selectivities("uncompacted_50pct_tombstones", &live_after);
 
-    eval_selectivities("post_churn", &live_after);
+    let t_compact = Instant::now();
+    db.compact_vector_index("emb").unwrap();
+    let comp_status = db.index_status().unwrap().into_iter().find(|s| s.name == "emb").unwrap();
+    println!(
+        "Post compact_now ({:.1} ms): live={} | tombstone_ratio={:.1}% | data.mdb={:.2} MiB",
+        t_compact.elapsed().as_secs_f64() * 1000.0,
+        live_after.len(),
+        comp_status.tombstone_ratio.unwrap_or(0.0) * 100.0,
+        data_mdb_mib(tmp.path())
+    );
+    eval_selectivities("post_compact_now", &live_after);
 
     // Also benchmark SQ4 quantization head-to-head (50% smaller HNSW vector payload + exact F32 rerank!).
     let tmp_sq4 = tempfile::tempdir().unwrap();
@@ -947,25 +1057,20 @@ fn bench_writes_and_watches(cfg: ScaleConfig) {
         }
 
         let mut i = 0i64;
-        let mut last_dirty = 0usize;
         let st = measure_latency(50, || {
             i += 1;
-            let outcome = db
-                .execute_batch(&[WireOp::Create {
-                    type_name: "Msg".into(),
-                    external_id: Some(format!("m-{i}")),
-                    fields: vec![
-                        ("room".into(), CanonicalValue::String(format!("room-{}", (i as usize) % w_count))),
-                        ("seq".into(), CanonicalValue::Int(i)),
-                    ],
-                }])
-                .unwrap();
-            let s = db.schema().unwrap();
-            if let Some(summary) = outcome.summary.as_ref() {
-                last_dirty = db.hub().notify_commit(&s, summary, i as u64 * 10).len();
-            }
+            db.execute_batch(&[WireOp::Create {
+                type_name: "Msg".into(),
+                external_id: Some(format!("m-{i}")),
+                fields: vec![
+                    ("room".into(), CanonicalValue::String(format!("room-{}", (i as usize) % w_count))),
+                    ("seq".into(), CanonicalValue::Int(i)),
+                ],
+            }])
+            .unwrap();
         });
-        print_row(&format!("watch_notify_{w_count}_active"), &st, &format!("dirtied={last_dirty}"));
+        let due_active = db.hub().tick(10_000).due_ids.len();
+        print_row(&format!("watch_notify_{w_count}_active"), &st, &format!("total_due_after_50={due_active}"));
 
         // Steady-state Top-K + Eq watch fanout: pre-seed 20 rows so all OrderSlice(limit=10)
         // watches hold exact TopKWatermark boundaries, then append rows strictly beyond top-10.

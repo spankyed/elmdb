@@ -932,15 +932,8 @@ impl Database {
         let res = op.in_scope(|| {
             // Leader-follower group-commit coalescing for concurrent `Strict` standalone batches
             // when no JS/host `beforeCommit` hooks are registered (preserving single-thread JS confinement).
-            // Routing optimization: `execute_coalesced_strict_batches` falls back to `execute_batch_single` for `batches.len() == 1` or registered host hooks, and preserves exact per-batch semantics across durability modes.
-            // mutant-skip: replace == with != in Database::execute_batch
-            if eng.gate().mode() == DurabilityMode::Strict
-                // mutant-skip: replace && with \|\| in Database::execute_batch
-                // mutant-skip: delete ! in Database::execute_batch
-                && !ops.is_empty()
-                // mutant-skip: replace && with \|\| in Database::execute_batch
-                && self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
-            {
+            let host_hooks_empty = self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty();
+            if should_coalesce_strict_batch(eng.gate().mode(), ops.is_empty(), host_hooks_empty) {
                 return self.strict_group_queue.submit(
                     ops.to_vec(),
                     |batches| self.execute_coalesced_strict_batches(&eng, batches, &op),
@@ -1011,8 +1004,6 @@ impl Database {
         batches: Vec<Vec<WireOp>>,
         op: &crate::diagnostics::Op,
     ) -> Vec<Result<BatchOutcome>> {
-        // mutant-skip: replace == with != in Database::execute_coalesced_strict_batches
-        // Single-batch fast path; routing a 1-element slice through the coalesced loop is semantically identical.
         if batches.len() == 1 {
             return vec![self.execute_batch_single(eng, &batches[0], op)];
         }
@@ -1025,8 +1016,6 @@ impl Database {
         // `solo_indices` `catch_unwind` loop so a panicking hook still cannot fail innocent siblings.
         let mut active_indices: Vec<usize> = Vec::with_capacity(n);
         let mut solo_indices: Vec<usize> = Vec::new();
-        // mutant-skip: delete ! in Database::execute_coalesced_strict_batches
-        // Defense-in-depth fallback when a host hook registers concurrently while followers wait; `solo_indices` is semantically equivalent.
         if !self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty() {
             solo_indices.extend(0..n);
         } else {
@@ -1126,8 +1115,8 @@ impl Database {
                     break;
                 }
                 let committed_schema = Arc::clone(ctx.schema());
-                match ctx.finish_and_commit(true) {
-                    Ok(committed) => {
+                match classify_coalesced_commit_result(ctx.finish_and_commit(true)) {
+                    CoalescedCommitAction::Committed(committed) => {
                         solo_indices.extend(deferred_solo);
                         let meta_res = match committed {
                             Some((seq, receipt, sum)) => {
@@ -1160,12 +1149,10 @@ impl Database {
                         }
                         break;
                     }
-                    // Commit-time `MDB_MAP_FULL` (freelist page writeback) and commit-time OS I/O errors cannot be deterministically injected on live `LmdbStore` without failpoints.
-                    // mutant-skip: replace match guard err\.is_map_full\(\) with (true|false) in Database::execute_coalesced_strict_batches
-                    Err(err) if err.is_map_full() => {
+                    CoalescedCommitAction::RetryMapFull(err) => {
                         map_full_err = Some(err);
                     }
-                    Err(err) => {
+                    CoalescedCommitAction::Fail(err) => {
                         solo_indices.extend(deferred_solo);
                         for (idx, aerr) in attempt_errors {
                             final_outcomes[idx] = Some(Err(aerr));
@@ -1192,8 +1179,6 @@ impl Database {
                 break;
             }
             op.record_growth();
-            // mutant-skip: replace == with != in Database::execute_coalesced_strict_batches
-            // 8 consecutive map-size doublings (256x growth) exhausts available address space before attempt 8.
             if attempt == 8 {
                 for &idx in &active_indices {
                     if final_outcomes[idx].is_none() {
@@ -1758,6 +1743,49 @@ impl Database {
             }
         }
         Ok(more)
+    }
+
+    /// Drains up to `max_batch` pending vector index entries for `index_name` WITHOUT triggering
+    /// automatic HNSW compaction. Returns the number of drained entries.
+    pub fn drain_vector_pending(&self, index_name: &str, max_batch: usize) -> Result<usize> {
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("drain_vector_pending")?;
+        self.require_writable()?;
+        let schema = self.fresh_schema(&eng)?;
+        let def = schema
+            .indexes
+            .iter()
+            .find(|i| i.name == index_name && matches!(i.kind, IndexKind::Vector { .. }))
+            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown vector index '{index_name}'")))?;
+        let (dr, receipt) = drain_pending_batch_with_receipt(&eng, def.id, max_batch.max(1))?;
+        if let Some((slot, mr)) = receipt {
+            self.hub.notify_subdb_write_with_maint(
+                mr.seq,
+                mr.schema_epoch,
+                mr.maint_seq,
+                slot,
+                &[0x01],
+                self.watch_clock_ms(),
+            );
+        }
+        Ok(dr.processed)
+    }
+
+    /// Explicitly compacts a vector index in-place via shadow HNSW slot swap (`compact_now`),
+    /// reclaiming tombstoned nodes without rebuilding from scratch.
+    pub fn compact_vector_index(&self, index_name: &str) -> Result<()> {
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("compact_vector_index")?;
+        self.require_writable()?;
+        let schema = self.fresh_schema(&eng)?;
+        let def = schema
+            .indexes
+            .iter()
+            .find(|i| i.name == index_name && matches!(i.kind, IndexKind::Vector { .. }))
+            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown vector index '{index_name}'")))?;
+        let (_, cmr) = elmdb_vec::compact_now_with_receipt(&eng, def.id)?;
+        self.hub.notify_schema_change_with_maint(cmr.seq, cmr.schema_epoch, cmr.maint_seq, self.watch_clock_ms());
+        Ok(())
     }
 
     /// Flushes LMDB pages and seals `synced.v2` durably WITHOUT draining deferred index builds,
@@ -2517,6 +2545,24 @@ fn lookup_key_ext_id_in_txn<R: KvRead>(
 }
 
 #[inline]
+fn should_coalesce_strict_batch(mode: DurabilityMode, ops_empty: bool, host_hooks_empty: bool) -> bool {
+    mode == DurabilityMode::Strict && !ops_empty && host_hooks_empty
+}
+
+enum CoalescedCommitAction<T> {
+    Committed(T),
+    RetryMapFull(ElmdbError),
+    Fail(ElmdbError),
+}
+
+fn classify_coalesced_commit_result<T>(res: Result<T>) -> CoalescedCommitAction<T> {
+    match res {
+        Ok(v) => CoalescedCommitAction::Committed(v),
+        Err(err) if err.is_map_full() => CoalescedCommitAction::RetryMapFull(err),
+        Err(err) => CoalescedCommitAction::Fail(err),
+    }
+}
+
 fn is_stale_index_race(eng: &EngineHandle, snap_epoch: u64, err: &ElmdbError) -> bool {
     err.code == ErrorCode::UnknownIndex && eng.schema().epoch != snap_epoch
 }
@@ -3548,5 +3594,176 @@ mod tests {
 
         drop(eng);
         db.close().unwrap();
+    }
+
+    #[test]
+    fn stack5_strict_coalescing_routing_host_hook_fallback_and_commit_err_classification() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Exhaustive routing predicate check (`should_coalesce_strict_batch`):
+        assert!(should_coalesce_strict_batch(DurabilityMode::Strict, false, true));
+        assert!(!should_coalesce_strict_batch(DurabilityMode::Grouped, false, true));
+        assert!(!should_coalesce_strict_batch(DurabilityMode::Unsafe, false, true));
+        assert!(!should_coalesce_strict_batch(DurabilityMode::Strict, true, true));
+        assert!(!should_coalesce_strict_batch(DurabilityMode::Strict, false, false));
+
+        // 2. Commit error classification (`classify_coalesced_commit_result`):
+        assert!(matches!(classify_coalesced_commit_result(Ok(1u32)), CoalescedCommitAction::Committed(1)));
+        assert!(matches!(
+            classify_coalesced_commit_result::<u32>(
+                Err(elmdb_storage::StorageError::MapFull { map_size: 4096 }.into())
+            ),
+            CoalescedCommitAction::RetryMapFull(_)
+        ));
+        assert!(matches!(
+            classify_coalesced_commit_result::<u32>(Err(ElmdbError::new(ErrorCode::StorageFull, "disk full"))),
+            CoalescedCommitAction::Fail(_)
+        ));
+        assert!(matches!(
+            classify_coalesced_commit_result::<u32>(Err(ElmdbError::new(ErrorCode::Io, "io"))),
+            CoalescedCommitAction::Fail(_)
+        ));
+
+        // 3. Host hook registered while `execute_coalesced_strict_batches` runs multi-batch slice MUST
+        //    fall back to `execute_batch_single` and fire the host hook for EVERY batch (kills `delete !` at 1015)!
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions { durability: DurabilityMode::Strict, ..Default::default() })
+            .unwrap();
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "types": { "Item": { "fields": { "v": { "type": "string" } }, "indexes": {} } },
+            "relations": {}
+        }))
+        .unwrap();
+        db.set_schema(&schema).unwrap();
+
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hc = Arc::clone(&hook_calls);
+        let hid = db
+            .register_host_before_commit(
+                TypeMask::all(),
+                Arc::new(move |_snap| {
+                    hc.fetch_add(1, Ordering::SeqCst);
+                    Ok(None)
+                }),
+            )
+            .unwrap();
+        let eng = db.enter_op().unwrap();
+        let op = crate::diagnostics::Op::write(DurabilityMode::Strict);
+        let b0 = vec![WireOp::Create {
+            type_name: "Item".into(),
+            external_id: Some("i0".into()),
+            fields: vec![("v".into(), CanonicalValue::String("a".into()))],
+        }];
+        let b1 = vec![WireOp::Create {
+            type_name: "Item".into(),
+            external_id: Some("i1".into()),
+            fields: vec![("v".into(), CanonicalValue::String("b".into()))],
+        }];
+        let outcomes = db.execute_coalesced_strict_batches(&eng, vec![b0, b1], &op);
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes[0].is_ok());
+        assert!(outcomes[1].is_ok());
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 2, "host hook must run for every batch");
+        drop(eng);
+        db.unregister_before_commit(hid);
+        db.close().unwrap();
+
+        // 4. `drain_vector_pending` + `compact_vector_index` exercise unknown-index rejection,
+        //    pending drain without auto-compaction, and explicit shadow-slot compaction!
+        let vdir = tempfile::tempdir().unwrap();
+        let vdb = Database::open(vdir.path(), OpenOptions::default()).unwrap();
+        let vschema: Schema = serde_json::from_value(serde_json::json!({
+            "types": {
+                "V": {
+                    "fields": { "t": { "type": "string" } },
+                    "indexes": {
+                        "val_t": { "kind": "value", "fields": ["t"] },
+                        "emb": { "kind": "vector", "fields": ["t"], "dims": 4, "quantization": "sq8" }
+                    }
+                }
+            },
+            "relations": {}
+        }))
+        .unwrap();
+        vdb.set_schema(&vschema).unwrap();
+        assert_eq!(vdb.drain_vector_pending("missing", 8).unwrap_err().code, ErrorCode::UnknownIndex);
+        assert_eq!(vdb.drain_vector_pending("val_t", 8).unwrap_err().code, ErrorCode::UnknownIndex);
+        assert_eq!(vdb.compact_vector_index("missing").unwrap_err().code, ErrorCode::UnknownIndex);
+        assert_eq!(vdb.compact_vector_index("val_t").unwrap_err().code, ErrorCode::UnknownIndex);
+        vdb.execute_batch(&[
+            WireOp::Create {
+                type_name: "V".into(),
+                external_id: Some("v1".into()),
+                fields: vec![("t".into(), CanonicalValue::String("a".into()))],
+            },
+            WireOp::Create {
+                type_name: "V".into(),
+                external_id: Some("v2".into()),
+                fields: vec![("t".into(), CanonicalValue::String("b".into()))],
+            },
+        ])
+        .unwrap();
+        vdb.set_embeddings("emb", "v1", &[vec![1.0, 0.0, 0.0, 0.0]]).unwrap();
+        vdb.set_embeddings("emb", "v2", &[vec![0.0, 1.0, 0.0, 0.0]]).unwrap();
+        assert_eq!(vdb.drain_vector_pending("emb", 1).unwrap(), 1);
+        assert_eq!(vdb.drain_vector_pending("emb", 10).unwrap(), 1);
+        assert_eq!(vdb.drain_vector_pending("emb", 10).unwrap(), 0);
+        // Destroy v1 to leave a tombstone, drain without compact, then compact explicitly.
+        vdb.execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("v1".into()) }]).unwrap();
+        let _ = vdb.drain_vector_pending("emb", 10).unwrap();
+        vdb.compact_vector_index("emb").unwrap();
+        let st = vdb.index_status().unwrap().into_iter().find(|s| s.name == "emb").unwrap();
+        assert_eq!(st.tombstone_ratio, Some(0.0));
+        vdb.close().unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "failpoints"))]
+mod failpoints {
+    use super::*;
+
+    #[test]
+    fn stack5_coalesced_commit_time_map_full_retries_while_io_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions { durability: DurabilityMode::Strict, ..Default::default() })
+            .unwrap();
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "types": { "Item": { "fields": { "v": { "type": "string" } }, "indexes": {} } },
+            "relations": {}
+        }))
+        .unwrap();
+        db.set_schema(&schema).unwrap();
+
+        let mk = |id: &str| {
+            vec![WireOp::Create {
+                type_name: "Item".into(),
+                external_id: Some(id.into()),
+                fields: vec![("v".into(), CanonicalValue::String(id.into()))],
+            }]
+        };
+        let eng = db.enter_op().unwrap();
+        let op = crate::diagnostics::Op::write(DurabilityMode::Strict);
+
+        // 1. Commit-time `MapFull` failpoint triggers auto-grow + retry and succeeds!
+        let map_before = db.stats().unwrap().map_size_bytes;
+        let _fp_mf = elmdb_storage::failpoints::fail_once_at(
+            elmdb_storage::failpoints::points::LMDB_TXN_COMMIT_MAP_FULL,
+            dir.path(),
+        );
+        let ok_res = db.execute_coalesced_strict_batches(&eng, vec![mk("mf0"), mk("mf1")], &op);
+        assert_eq!(ok_res.len(), 2);
+        assert!(ok_res[0].is_ok() && ok_res[1].is_ok(), "commit-time MapFull must auto-grow and retry: {ok_res:?}");
+        assert!(db.stats().unwrap().map_size_bytes > map_before);
+
+        // 2. Commit-time `Io` failpoint MUST fail immediately without growing the map!
+        let map_mid = eng.gate().map_size();
+        let _fp_io =
+            elmdb_storage::failpoints::fail_once_at(elmdb_storage::failpoints::points::LMDB_TXN_COMMIT, dir.path());
+        let err_res = db.execute_coalesced_strict_batches(&eng, vec![mk("io0"), mk("io1")], &op);
+        assert_eq!(err_res.len(), 2);
+        assert!(err_res[0].is_err() && err_res[1].is_err(), "commit-time Io must fail without retry");
+        assert_eq!(eng.gate().map_size(), map_mid, "non-MapFull commit error must not grow map");
+        drop(eng);
+        let _ = db.close();
     }
 }

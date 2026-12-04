@@ -1,23 +1,22 @@
 # The code the Shuttle models hold, mutated and tested against those models, which the pull request's
-# mutation gate (mutants.yml) doesn't run: dispatched on demand (`workflow_dispatch`, with weekly
-# cron ready to enable on `main`). It gates nothing. Where a model lets a mutant through, the run
-# fails and the issue labelled `mutants-model` lists it, opened or brought up to date; a run that
-# catches them all closes that issue (`scripts/mutants-models.py`, `docs/architecture/testing.md`).
+# mutation gate (mutants.yml) doesn't run: runs on a weekly schedule and via `workflow_dispatch`.
+# It gates nothing. Where a model lets a mutant through, the run fails and the issue labelled
+# `mutants-model` lists it, opened or brought up to date; a run that catches them all closes that
+# issue (`scripts/mutants-models.py`, `docs/architecture/testing.md`).
 #
 #   gh workflow run model-mutants.yml                 # every model
 #   gh workflow run model-mutants.yml -f model=durability
 name: model mutants
 
 on:
-  # Enable weekly schedule after initial workflow_dispatch validation passes cleanly:
-  # schedule:
-  #   - cron: "23 4 * * 1"
+  schedule:
+    - cron: "23 4 * * 1"
   workflow_dispatch:
     inputs:
       model:
-        description: "One model (locks, durability, lifecycle, invalidation), or all"
+        description: "One model (locks, durability, lifecycle, group_commit, invalidation), or all"
         type: choice
-        options: [all, locks, durability, lifecycle, invalidation]
+        options: [all, locks, durability, lifecycle, group_commit, invalidation]
         required: false
         default: all
 
@@ -37,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: [locks, durability, lifecycle, invalidation]
+        model: [locks, durability, lifecycle, group_commit, invalidation]
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:

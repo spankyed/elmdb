@@ -45,12 +45,18 @@ MODELS = {
         "crates/elmdb-storage/src/durability.rs",
         "elmdb-sim",
         "durability_model",
-        r"(?:DurabilityGate<S, V>::(begin_read|begin_write\b|sync\b|acknowledge_restore|adopt_and_pin_grouped|copy_compacted|check_poisoned|poison\b)|GatedWriteTxn<[^>]+>::commit\b)",
+        r"(?:DurabilityGate<S, V>::(begin_read|begin_write\b|sync\b|adopt_and_pin_grouped|copy_compacted|check_poisoned|poison\b)|GatedWriteTxn<[^>]+>::commit\b)",
     ),
     "lifecycle": (
         "crates/elmdb/src/lifecycle.rs",
         "elmdb",
         "lifecycle::model",
+        None,
+    ),
+    "group_commit": (
+        "crates/elmdb/src/group_commit.rs",
+        "elmdb",
+        "group_commit::model",
         None,
     ),
     "invalidation": (

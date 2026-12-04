@@ -475,10 +475,7 @@ pub fn cosine_similarity_f32(a: &[f32], b: &[f32]) -> f32 {
             let x = ac[i];
             let y = bc[i];
             dot[i] += x * y;
-            // Fast-path squared norm: making na/nb negative only routes normal vectors to the exact f64 fallback.
-            // mutant-skip: replace \+= with -= in cosine_similarity_f32
             na[i] += x * x;
-            // mutant-skip: replace \+= with -= in cosine_similarity_f32
             nb[i] += y * y;
         }
     }
@@ -493,17 +490,16 @@ pub fn cosine_similarity_f32(a: &[f32], b: &[f32]) -> f32 {
 
     // By Cauchy-Schwarz, `|dot| <= sqrt(na * nb)`. When both squared norms are strictly inside
     // `(1e-20, 1e20)` and finite, neither norm nor dot can have overflowed or underflowed `f32`.
-    // Mutating the range thresholds only routes normal vectors to the exact f64 fallback.
     if na_s.is_finite()
         && nb_s.is_finite()
         && dot_s.is_finite()
-        // mutant-skip: replace > with (==|<|>=) in cosine_similarity_f32
+        // mutant-skip: replace > with (==|>=) in cosine_similarity_f32
         && na_s > 1e-20
-        // mutant-skip: replace > with (==|<|>=) in cosine_similarity_f32
+        // mutant-skip: replace > with (==|>=) in cosine_similarity_f32
         && nb_s > 1e-20
-        // mutant-skip: replace < with (==|>|<=) in cosine_similarity_f32
+        // mutant-skip: replace < with (==|<=) in cosine_similarity_f32
         && na_s < 1e20
-        // mutant-skip: replace < with (==|>|<=) in cosine_similarity_f32
+        // mutant-skip: replace < with (==|<=) in cosine_similarity_f32
         && nb_s < 1e20
     {
         let denom = (na_s as f64).sqrt() * (nb_s as f64).sqrt();
@@ -568,8 +564,6 @@ pub fn cosine_similarity_prepared_vs_f32_le(q: &PreparedQuery, raw_le: &[u8]) ->
             let off = i * 4;
             let y = f32::from_le_bytes([rc[off], rc[off + 1], rc[off + 2], rc[off + 3]]);
             dot[i] += qc[i] * y;
-            // Fast-path squared norm: making nb negative only routes normal vectors to the exact f64 fallback.
-            // mutant-skip: replace \+= with -= in cosine_similarity_prepared_vs_f32_le
             nb[i] += y * y;
         }
     }
@@ -581,12 +575,12 @@ pub fn cosine_similarity_prepared_vs_f32_le(q: &PreparedQuery, raw_le: &[u8]) ->
         nb_s += y * y;
     }
 
-    // Mutating the fast-path norm bounds only routes normal vectors to the exact f64 fallback.
+    // Mutating `>` to `==`/`>=` or `<` to `==`/`<=` only routes normal vectors to the exact f64 fallback.
     if nb_s.is_finite()
         && dot_s.is_finite()
         // mutant-skip: replace > with (==|>=) in cosine_similarity_prepared_vs_f32_le
         && nb_s > 1e-20
-        // mutant-skip: replace < with (==|>|<=) in cosine_similarity_prepared_vs_f32_le
+        // mutant-skip: replace < with (==|<=) in cosine_similarity_prepared_vs_f32_le
         && nb_s < 1e20
     {
         let denom = (nb_s as f64).sqrt();
@@ -1384,6 +1378,52 @@ mod tests {
         assert!(
             (sim_diag - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4,
             "expected ~0.7071 for diagonal extreme vector, got {sim_diag}"
+        );
+
+        // (d) Stack 5 kills for non-equivalent fast-path mutants (`+= -> -=`, `> -> <`, `< -> >`):
+        // 9-dim remainder-dominant vectors keep `na_s`/`nb_s` positive even if chunk `+=` mutates to `-=`,
+        // causing the fast path to return the wrong cosine instead of falling back to f64!
+        let rem_dom = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0];
+        let rem_only = [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0];
+        let expected_rem = (4.0f64 / 20.0f64.sqrt()) as f32;
+        assert!(
+            (cosine_similarity_f32(&rem_dom, &rem_only) - expected_rem).abs() < 1e-5,
+            "9-dim remainder-dominant a must not subtract chunk norm"
+        );
+        assert!(
+            (cosine_similarity_f32(&rem_only, &rem_dom) - expected_rem).abs() < 1e-5,
+            "9-dim remainder-dominant b must not subtract chunk norm"
+        );
+        let pq9 = PreparedQuery::new(&rem_only);
+        assert!(
+            (cosine_similarity_prepared_vs_f32_le(&pq9, &to_le(&rem_dom)) - expected_rem).abs() < 1e-5,
+            "prepared 9-dim remainder-dominant target must not subtract chunk norm"
+        );
+
+        // Large-scale catastrophic f32 cancellation (`na_s = nb_s = 2e30 > 1e20`, ratio `1e-8 < 2^-24`):
+        // fast path cancels `(1e30 + 1e22) - 1e30 == 0.0` (and `(1e15 + 1e7) - 1e15 == 0.0`) in f32,
+        // whereas exact f64 yields `5e-9`!
+        let cancel_a = [1e15f32, 1e11, 1e15, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let cancel_b = [1e15f32, 1e11, -1e15, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let sim_cancel = cosine_similarity_f32(&cancel_a, &cancel_b);
+        assert!((sim_cancel - 5e-9).abs() < 1e-10, "large norm (> 1e20) must use exact f64 fallback, got {sim_cancel}");
+        // Asymmetric large norms (`na_s > 1e20` only, and `nb_s > 1e20` only) kill both `< 1e20 -> >` sites!
+        let small_b = [1.0f32, 1e-4, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let sim_cancel_a_only = cosine_similarity_f32(&cancel_a, &small_b);
+        assert!(
+            (sim_cancel_a_only - 5e-9).abs() < 1e-10,
+            "large na_s (> 1e20) alone must use exact f64 fallback, got {sim_cancel_a_only}"
+        );
+        let sim_cancel_b_only = cosine_similarity_f32(&small_b, &cancel_a);
+        assert!(
+            (sim_cancel_b_only - 5e-9).abs() < 1e-10,
+            "large nb_s (> 1e20) alone must use exact f64 fallback, got {sim_cancel_b_only}"
+        );
+        let pq_small_b = PreparedQuery::new(&small_b);
+        let sim_prep_cancel = cosine_similarity_prepared_vs_f32_le(&pq_small_b, &to_le(&cancel_a));
+        assert!(
+            (sim_prep_cancel - 5e-9).abs() < 1e-10,
+            "prepared large nb_s (> 1e20) must use exact f64 fallback, got {sim_prep_cancel}"
         );
     }
 }

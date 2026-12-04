@@ -2730,6 +2730,90 @@ where
     })
 }
 
+/// Builds a representative compiled schema covering every `FieldKind`, relation, and index kind
+/// for protocol/coercion fuzzing and testing.
+#[doc(hidden)]
+pub fn fuzz_representative_schema() -> CompiledSchema {
+    let proto: Schema = serde_json::from_value(serde_json::json!({
+        "types": {
+            "Target": {
+                "fields": { "label": { "type": "string" } },
+                "indexes": {}
+            },
+            "Item": {
+                "fields": {
+                    "s": { "type": "string" },
+                    "i": { "type": "integer" },
+                    "i64": { "type": "int64" },
+                    "f": { "type": "number" },
+                    "b": { "type": "boolean" },
+                    "ts": { "type": "timestamp" },
+                    "bin": { "type": "bytes" },
+                    "en": { "type": "enum", "values": ["a", "b", "c"] },
+                    "rf": { "type": "ref", "to": ["Target"] },
+                    "lst": { "type": "list", "of": { "type": "integer" } },
+                    "obj": { "type": "object", "fields": { "k": { "type": "string" } } },
+                    "any": { "type": "any" }
+                },
+                "indexes": {
+                    "by_s": { "kind": "value", "fields": ["s"] },
+                    "ord_s": { "kind": "order", "field": "s", "locale": "en" },
+                    "trig_s": { "kind": "trigram", "fields": ["s"] },
+                    "txt_s": { "kind": "text", "fields": [["s", 1]] },
+                    "vec_s": { "kind": "vector", "fields": ["s"], "dims": 4, "quantization": "sq8" },
+                    "rk": { "kind": "rank", "relations": ["links"], "weighted": true }
+                }
+            }
+        },
+        "relations": {
+            "links": {
+                "cardinality": "manyToMany",
+                "weighted": true,
+                "endpoints": [
+                    { "source": "Item", "target": "Item" },
+                    { "source": "Item", "target": "Target" }
+                ]
+            }
+        }
+    }))
+    .expect("representative fuzz schema JSON must be valid");
+    let raw: RawSchema = (&proto).into();
+    let mut pool = elmdb_storage::SubDbPool::default();
+    CompiledSchema::compile(&raw, None, &mut pool).expect("representative fuzz schema must compile").0
+}
+
+/// Exercises JSON-to-canonical conversion, direct field coercion across every `FieldKind` of `schema`,
+/// schema compilation (`RawSchema` and protocol `Schema`), and `compile_query_spec` against `schema`.
+///
+/// Returns `(coercion_attempts, compiled_query_ok)` for reachability verification in tests.
+#[doc(hidden)]
+pub fn fuzz_protocol_coerce_input(schema: &CompiledSchema, data: &[u8]) -> (usize, bool) {
+    let mut coercions = 0usize;
+    if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(data) {
+        let _ = json_to_canonical(&json_val);
+        let mut resolve_stub = |_ext: &str| Ok(Some(EntityKey(1)));
+        for tdef in &schema.types {
+            for fdef in &tdef.fields {
+                let _ = coerce_json_for_field(&json_val, &fdef.kind, &mut resolve_stub);
+                coercions += 1;
+            }
+        }
+    }
+    if let Ok(raw) = serde_json::from_slice::<RawSchema>(data) {
+        let mut pool = elmdb_storage::SubDbPool::default();
+        let _ = CompiledSchema::compile(&raw, None, &mut pool);
+    }
+    if let Ok(proto_schema) = serde_json::from_slice::<Schema>(data) {
+        let raw: RawSchema = (&proto_schema).into();
+        let mut pool = elmdb_storage::SubDbPool::default();
+        let _ = CompiledSchema::compile(&raw, None, &mut pool);
+    }
+    let query_ok = serde_json::from_slice::<QuerySpec>(data)
+        .ok()
+        .is_some_and(|spec| compile_query_spec(schema, &spec, |_ext| Ok(Some(EntityKey(1)))).is_ok());
+    (coercions, query_ok)
+}
+
 #[cfg(test)]
 mod stack3_protocol_tests {
     use super::*;
@@ -3261,5 +3345,42 @@ mod stack3_protocol_tests {
             coerce_canonical_for_field(&val_too_deep, &kind_too_deep, &mut res_id).unwrap_err().code,
             ErrorCode::ValidationFailed
         );
+    }
+
+    #[test]
+    fn stack5_fuzz_protocol_coerce_reaches_all_field_kinds_and_query_compile() {
+        let schema = fuzz_representative_schema();
+        let item = schema.type_by_name("Item").expect("Item type present");
+        assert_eq!(item.fields.len(), 12, "representative schema must cover all 12 FieldKinds");
+        assert_eq!(schema.indexes.len(), 6, "representative schema must cover all 6 IndexKinds");
+        assert_eq!(schema.relations.len(), 1, "representative schema must include relation");
+
+        // Arbitrary JSON input exercises direct `coerce_json_for_field` across every field of every type.
+        let (coercions, q_ok_val) = fuzz_protocol_coerce_input(&schema, br#"42"#);
+        assert_eq!(coercions, 13, "1 Target field + 12 Item fields must be coerced");
+        assert!(!q_ok_val);
+
+        // Valid `QuerySpec` targeting `"Item"` compiles through `compile_query_spec` -> `coerce_json_for_field`.
+        let spec_json = serde_json::to_vec(&QuerySpec {
+            source: QuerySource::Type { type_name: "Item".into(), include_trashed: false },
+            steps: vec![QueryStep::Filter {
+                expr: QueryFilter::And {
+                    filters: vec![
+                        QueryFilter::Eq { field: "i".into(), value: serde_json::json!(7) },
+                        QueryFilter::Eq { field: "en".into(), value: serde_json::json!("a") },
+                        QueryFilter::Eq { field: "rf".into(), value: serde_json::json!("target-1") },
+                    ],
+                },
+            }],
+            terminal: Some(QueryTerminal::Ids),
+            explain: false,
+        })
+        .unwrap();
+        let (spec_coercions, q_ok) = fuzz_protocol_coerce_input(&schema, &spec_json);
+        assert_eq!(spec_coercions, 13);
+        assert!(q_ok, "QuerySpec against representative schema must compile and reach coerce_json_for_field");
+
+        // Invalid UTF-8 / non-JSON bytes do not panic and report 0 coercions.
+        assert_eq!(fuzz_protocol_coerce_input(&schema, b"\xff\xfe"), (0, false));
     }
 }

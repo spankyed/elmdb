@@ -40,8 +40,21 @@ enum Command {
     Dump { dir: PathBuf, target: PathBuf },
     /// Loads a dump file into a new database and rebuilds all derived indexes
     Load { dump: PathBuf, target: PathBuf },
-    /// Permanently destroys all entities of an archived type
-    Purge { dir: PathBuf, type_name: String },
+    /// Permanently destroys all entities of an archived type (requires --yes)
+    Purge {
+        dir: PathBuf,
+        type_name: String,
+        /// Confirm permanent destruction of archived entities
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Ok,
+    CheckFailed,
+    UsageError,
 }
 
 fn read_only(dir: &PathBuf) -> elmdb::Result<Database> {
@@ -71,72 +84,90 @@ fn told(db: Database) -> elmdb::Result<Database> {
     Ok(db)
 }
 
-fn run(command: Command) -> elmdb::Result<bool> {
+fn run(command: Command) -> elmdb::Result<Outcome> {
     match command {
         Command::Inspect { dir } => {
             let db = read_only(&dir)?;
             let stats = db.stats()?;
             db.close()?;
             println!("{}", serde_json::to_string_pretty(&stats).expect("stats serialize"));
-            Ok(true)
+            Ok(Outcome::Ok)
         }
         Command::Check { dir, index } => {
             let db = read_only(&dir)?;
             let report = db.check(index.as_deref())?;
             db.close()?;
             println!("{}", serde_json::to_string_pretty(&report).expect("report serializes"));
-            Ok(report.is_clean())
+            Ok(if report.is_clean() { Outcome::Ok } else { Outcome::CheckFailed })
         }
         Command::Rebuild { dir, index } => {
             let db = existing(&dir)?;
             db.rebuild(index.as_deref())?;
             db.close()?;
             println!("Rebuilt indexes of {}", dir.display());
-            Ok(true)
+            Ok(Outcome::Ok)
         }
         Command::Backup { dir, target } => {
             let db = read_only(&dir)?;
             db.backup_into(&target, elmdb::BackupInto::Backups)?;
             db.close()?;
             println!("{} copied to {}", dir.display(), target.display());
-            Ok(true)
+            Ok(Outcome::Ok)
         }
         Command::Dump { dir, target } => {
             let db = read_only(&dir)?;
             let report = elmdb::dump::dump(&db, &target)?;
             db.close()?;
             println!("{}", serde_json::to_string_pretty(&report).expect("report serializes"));
-            Ok(true)
+            Ok(Outcome::Ok)
         }
         Command::Load { dump, target } => {
             let report = elmdb::dump::load(&dump, &target)?;
             println!("{}", serde_json::to_string_pretty(&report).expect("report serializes"));
-            Ok(true)
+            Ok(Outcome::Ok)
         }
-        Command::Purge { dir, type_name } => {
+        Command::Purge { dir, type_name, yes } => {
+            if !yes {
+                eprintln!(
+                    "Refusing to permanently destroy archived '{type_name}' entities without --yes confirmation."
+                );
+                return Ok(Outcome::UsageError);
+            }
             let db = existing(&dir)?;
             let count = db.purge_archived(&type_name)?;
             db.close()?;
             println!("Purged {count} archived '{type_name}' entities");
-            Ok(true)
+            Ok(Outcome::Ok)
+        }
+    }
+}
+
+/// Exit codes:
+/// - `0`: success
+/// - `1`: integrity check found mismatches
+/// - `2`: CLI usage / argument error (matches clap's default) or missing `--yes` confirmation
+/// - `3`: runtime / database / I/O error
+fn outcome_exit_code(res: elmdb::Result<Outcome>) -> ExitCode {
+    match res {
+        Ok(Outcome::Ok) => ExitCode::SUCCESS,
+        Ok(Outcome::CheckFailed) => ExitCode::from(1),
+        Ok(Outcome::UsageError) => ExitCode::from(2),
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::from(3)
         }
     }
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse().command) {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::from(1),
-        Err(error) => {
-            eprintln!("{error}");
-            ExitCode::from(2)
-        }
-    }
+    outcome_exit_code(run(Cli::parse().command))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::rollback_notice;
+    use std::process::ExitCode;
+
+    use super::{Outcome, outcome_exit_code, rollback_notice};
 
     #[test]
     fn rollback_notice_fires_only_for_reboot_rolled_back() {
@@ -150,5 +181,13 @@ mod tests {
         let clean =
             elmdb::OpenReport { status: "clean".into(), durable_txnid: Some(7), observed_txnid: 7, valid_slots: 2 };
         assert!(rollback_notice(&clean).is_none());
+    }
+
+    #[test]
+    fn exit_codes_distinguish_ok_check_failed_usage_and_runtime_errors() {
+        assert_eq!(outcome_exit_code(Ok(Outcome::Ok)), ExitCode::SUCCESS);
+        assert_eq!(outcome_exit_code(Ok(Outcome::CheckFailed)), ExitCode::from(1));
+        assert_eq!(outcome_exit_code(Ok(Outcome::UsageError)), ExitCode::from(2));
+        assert_eq!(outcome_exit_code(Err(elmdb::Error::new(elmdb::ErrorCode::Io, "boom"))), ExitCode::from(3));
     }
 }

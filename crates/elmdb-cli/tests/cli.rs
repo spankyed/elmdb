@@ -68,8 +68,28 @@ fn cli_inspect_check_rebuild_backup_dump_load_and_missing_db() {
     let out = cli().args(["check"]).arg(&loaded_dir).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 
-    // missing dir refuses with exit code 2
+    // Usage error (bad CLI arg) exits with code 2 (distinct from runtime error code 3).
+    let out = cli().args(["--unknown-flag"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+
+    // Missing dir (runtime/DB error) refuses with exit code 3.
     let missing = tmp.path().join("does-not-exist");
     let out = cli().args(["inspect"]).arg(&missing).output().unwrap();
-    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.status.code(), Some(3));
+
+    // Destructive `purge` requires `--yes`: without it, exits 2 and preserves archived entities;
+    // with `--yes`, exits 0 and destroys them.
+    {
+        let db = Database::open(&db_dir, OpenOptions::default()).unwrap();
+        // Remove `doc` from schema to archive it.
+        db.set_schema(&Schema { dollar_schema: None, types: BTreeMap::new(), relations: BTreeMap::new() }).unwrap();
+        db.close().unwrap();
+    }
+    let out = cli().args(["purge"]).arg(&db_dir).arg("doc").output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "purge without --yes must exit with usage error 2");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--yes"));
+
+    let out = cli().args(["purge"]).arg(&db_dir).arg("doc").arg("--yes").output().unwrap();
+    assert!(out.status.success(), "purge --yes must succeed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Purged 1 archived 'doc' entities"));
 }

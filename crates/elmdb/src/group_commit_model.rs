@@ -50,13 +50,18 @@ mod loom_models {
     }
 }
 
-#[cfg(shuttle)]
+#[cfg(all(test, shuttle))]
 mod shuttle_models {
+    use std::sync::Arc as StdArc;
+    use std::sync::atomic::{AtomicBool as StdAtomicBool, Ordering as StdOrdering};
+
     use super::*;
 
     #[test]
     fn group_commit_five_threads_multi_round_linearizable() {
-        elmdb_storage::locks::model::explore(|| {
+        let saw_coalesced = StdArc::new(StdAtomicBool::new(false));
+        let saw_coalesced_in = StdArc::clone(&saw_coalesced);
+        elmdb_storage::locks::model::explore(move || {
             let queue = Arc::new(GroupCommitQueue::<(usize, usize), Result<(usize, usize), ()>>::new());
             let in_leader = Arc::new(AtomicUsize::new(0));
             let commits = Arc::new(AtomicUsize::new(0));
@@ -66,6 +71,7 @@ mod shuttle_models {
                 let q = Arc::clone(&queue);
                 let active = Arc::clone(&in_leader);
                 let cm = Arc::clone(&commits);
+                let coal = StdArc::clone(&saw_coalesced_in);
                 handles.push(shuttle::thread::spawn(move || {
                     for round in 0..3usize {
                         let res = q.submit(
@@ -73,6 +79,9 @@ mod shuttle_models {
                             |reqs| {
                                 let prev = active.fetch_add(1, Ordering::SeqCst);
                                 assert_eq!(prev, 0, "leader mutual exclusion violated");
+                                if reqs.len() >= 2 {
+                                    coal.store(true, StdOrdering::Relaxed);
+                                }
                                 shuttle::thread::yield_now();
                                 cm.fetch_add(1, Ordering::SeqCst);
                                 active.fetch_sub(1, Ordering::SeqCst);
@@ -96,11 +105,14 @@ mod shuttle_models {
             }
             assert!(commits.load(Ordering::SeqCst) >= 1);
         });
+        assert!(saw_coalesced.load(StdOrdering::Relaxed), "expected coalesced batches (len >= 2) across schedules");
     }
 
     #[test]
     fn group_commit_leader_panic_delivers_fallback_and_recovers() {
-        elmdb_storage::locks::model::explore(|| {
+        let saw_follower_fallback = StdArc::new(StdAtomicBool::new(false));
+        let saw_fallback_in = StdArc::clone(&saw_follower_fallback);
+        elmdb_storage::locks::model::explore(move || {
             let queue = Arc::new(GroupCommitQueue::<usize, Result<usize, &'static str>>::new());
             let mut handles = Vec::new();
             for tid in 0..3usize {
@@ -123,7 +135,9 @@ mod shuttle_models {
             for (tid, h) in handles.into_iter().enumerate() {
                 match h.join().unwrap() {
                     Ok(Ok(v)) => assert_eq!(v, tid),
-                    Ok(Err("leader_panicked")) => {}
+                    Ok(Err("leader_panicked")) => {
+                        saw_fallback_in.store(true, StdOrdering::Relaxed);
+                    }
                     Err(_) => assert_eq!(tid, 1, "only thread 1 injects a panic"),
                     other => panic!("unexpected shuttle panic-recovery result: {other:?}"),
                 }
@@ -131,5 +145,76 @@ mod shuttle_models {
             // Subsequent submission always succeeds cleanly after any panic interleaving!
             assert_eq!(queue.submit(42, |reqs| reqs.into_iter().map(Ok).collect(), || Err("panic")), Ok(42));
         });
+        assert!(
+            saw_follower_fallback.load(StdOrdering::Relaxed),
+            "expected at least one schedule where a coalesced follower received the panic fallback"
+        );
+    }
+
+    #[test]
+    fn group_commit_max_batch_cap_enforced_with_four_threads() {
+        let saw_fast_coalesce = StdArc::new(StdAtomicBool::new(false));
+        let saw_promoted_coalesce = StdArc::new(StdAtomicBool::new(false));
+        let fast_in = StdArc::clone(&saw_fast_coalesce);
+        let prom_in = StdArc::clone(&saw_promoted_coalesce);
+        elmdb_storage::locks::model::explore(move || {
+            let queue = Arc::new(GroupCommitQueue::<(usize, usize), (usize, usize)>::with_max_batch(2));
+            let in_leader = Arc::new(AtomicUsize::new(0));
+            let total_processed = Arc::new(AtomicUsize::new(0));
+
+            let mut handles = Vec::new();
+            for tid in 0..4usize {
+                let q = Arc::clone(&queue);
+                let active = Arc::clone(&in_leader);
+                let proc = Arc::clone(&total_processed);
+                let fast_flag = StdArc::clone(&fast_in);
+                let prom_flag = StdArc::clone(&prom_in);
+                handles.push(shuttle::thread::spawn(move || {
+                    for round in 0..2usize {
+                        let out = q.submit(
+                            (tid, round),
+                            |reqs| {
+                                let prev = active.fetch_add(1, Ordering::SeqCst);
+                                assert_eq!(prev, 0, "leader mutual exclusion violated");
+                                assert!(
+                                    !reqs.is_empty() && reqs.len() <= 2,
+                                    "max_batch=2 must cap every leader batch, got {}",
+                                    reqs.len()
+                                );
+                                // On the fast-leader path (`!leader_active` with queued pending items),
+                                // the leader appends its own item LAST; on follower promotion when its
+                                // own item was at the front of `pending`, its own item is FIRST.
+                                if reqs.len() == 2 {
+                                    if reqs[0] == (tid, round) {
+                                        prom_flag.store(true, StdOrdering::Relaxed);
+                                    } else if reqs[1] == (tid, round) {
+                                        fast_flag.store(true, StdOrdering::Relaxed);
+                                    }
+                                }
+                                shuttle::thread::yield_now();
+                                proc.fetch_add(reqs.len(), Ordering::SeqCst);
+                                active.fetch_sub(1, Ordering::SeqCst);
+                                reqs
+                            },
+                            || (usize::MAX, usize::MAX),
+                        );
+                        assert_eq!(out, (tid, round), "1-to-1 ticket linearizability under max_batch cap");
+                    }
+                }));
+            }
+
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(total_processed.load(Ordering::SeqCst), 8);
+        });
+        assert!(
+            saw_fast_coalesce.load(StdOrdering::Relaxed),
+            "expected fast-leader coalescing (reqs.len() == 2 with self last) across schedules"
+        );
+        assert!(
+            saw_promoted_coalesce.load(StdOrdering::Relaxed),
+            "expected follower-promotion coalescing (reqs.len() == 2 with self first) across schedules"
+        );
     }
 }

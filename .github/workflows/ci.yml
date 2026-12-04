@@ -143,6 +143,8 @@ jobs:
       - run: cargo xtask check-sync
       - run: cargo xtask check-commits
       - run: cargo xtask check-napi-vecs
+      - run: cargo xtask check-model-parity
+      - run: cargo xtask check-docs
       - run: cargo xtask check-fuzz-compile
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:

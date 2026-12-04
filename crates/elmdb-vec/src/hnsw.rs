@@ -1035,6 +1035,14 @@ fn search_layer_beam<R: KvRead>(
 /// - Counts ONLY live, candidate-matching nodes (and, when `best_chunk_per_entity` is true, distinct
 ///   `EntityKey`s!) toward `ef` and `worst` termination so a single multi-chunk document can never
 ///   monopolize the HNSW beam!
+#[inline]
+fn acorn_two_hop_caps(ef: usize, max_visits: usize) -> (usize, usize, usize) {
+    let max_visits = max_visits.max(ef.saturating_mul(32)).max(4096);
+    let max_two_hop = max_visits / 2;
+    let max_two_hop_probes = max_visits.saturating_mul(2);
+    (max_visits, max_two_hop, max_two_hop_probes)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn search_layer_beam_filtered<R: KvRead>(
     txn: &R,
@@ -1047,12 +1055,39 @@ fn search_layer_beam_filtered<R: KvRead>(
     best_chunk_per_entity: bool,
     enable_two_hop: bool,
 ) -> Result<Vec<(EntityKey, u32, f32)>> {
+    let ef = ef.max(1);
+    let (max_visits, max_two_hop, max_two_hop_probes) = acorn_two_hop_caps(ef, max_visits);
+    search_layer_beam_filtered_with_caps(
+        txn,
+        db,
+        q,
+        entry_id,
+        ef,
+        max_visits,
+        max_two_hop,
+        max_two_hop_probes,
+        allowed,
+        best_chunk_per_entity,
+        enable_two_hop,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_layer_beam_filtered_with_caps<R: KvRead>(
+    txn: &R,
+    db: SubDbHandle,
+    q: &PreparedQuery,
+    entry_id: u32,
+    ef: usize,
+    max_visits: usize,
+    max_two_hop: usize,
+    max_two_hop_probes: usize,
+    allowed: Option<&FxHashSet<EntityKey>>,
+    best_chunk_per_entity: bool,
+    enable_two_hop: bool,
+) -> Result<Vec<(EntityKey, u32, f32)>> {
     let dims = q.dims();
     let ef = ef.max(1);
-    let max_visits = max_visits.max(ef.saturating_mul(32)).max(4096);
-    // mutant-skip: replace / with \* in search_layer_beam_filtered
-    // Safety cap on ACORN 2-hop expansions at >= 4096-node scale; never trips on small graphs and produces identical recall.
-    let max_two_hop = max_visits / 2;
 
     let ep_node = borrow_node(txn, db, entry_id, dims)?;
     let ep_dist = cosine_distance_prepared_vs_quant_ref(q, ep_node.vec);
@@ -1104,7 +1139,7 @@ fn search_layer_beam_filtered<R: KvRead>(
             if let Some(&(prev_nid, prev_chunk, prev_dist)) = best_by_entity.get(&entity) {
                 let better_tie = d.to_bits() == prev_dist.to_bits()
                     // At most one live node per `(entity, chunk)` exists in `TAG_LIVE_MAP`, so `chunk == prev_chunk` is unreachable.
-                    // mutant-skip: replace < with <= in search_layer_beam_filtered
+                    // mutant-skip: replace < with <= in search_layer_beam_filtered_with_caps
                     && chunk < prev_chunk;
                 if d < prev_dist || better_tie {
                     accepted.remove(&prev_nid);
@@ -1152,7 +1187,6 @@ fn search_layer_beam_filtered<R: KvRead>(
 
     let mut two_hop_expansions = 0usize;
     let mut two_hop_probes = 0usize;
-    let max_two_hop_probes = max_visits.saturating_mul(2);
 
     while let Some(MinDistNode(curr)) = candidates.pop() {
         prune_stale_top(&mut results, &accepted, &best_by_entity);
@@ -1174,7 +1208,7 @@ fn search_layer_beam_filtered<R: KvRead>(
             prune_stale_top(&mut results, &accepted, &best_by_entity);
             let cur_count = if best_chunk_per_entity { best_by_entity.len() } else { results.len() };
             let worst_now = results.peek().map_or(f32::INFINITY, |r| r.dist);
-            // mutant-skip: replace < with <= in search_layer_beam_filtered
+            // mutant-skip: replace < with <= in search_layer_beam_filtered_with_caps
             // Beam tie-breaking on exact boundary `cur_count == ef` or `d == worst_now`; `admit_live_match` enforces `<= ef` and exact tie-breaking.
             let in_beam = cur_count < ef || d < worst_now;
             let pred_match = allowed.is_none_or(|set| set.contains(&n.entity));
@@ -1191,32 +1225,15 @@ fn search_layer_beam_filtered<R: KvRead>(
             // tombstoned under low effective selectivity, inspect its Layer-0 neighbors by 8-byte
             // `EntityKey` header first and score only predicate-matching 2-hop nodes so filtered
             // bridges never trap the beam in a local minimum!
-            if enable_two_hop
-                && !live_match
-                // mutant-skip: replace < with <= in search_layer_beam_filtered
-                // High-scale DoS cap (`max_two_hop >= 2048`); boundary `2048` vs `2049` does not change small-graph results.
-                && two_hop_expansions < max_two_hop
-                // mutant-skip: replace < with <= in search_layer_beam_filtered
-                // High-scale DoS cap (`max_two_hop_probes >= 8192`); boundary `8192` vs `8193` does not change small-graph results.
-                && two_hop_probes < max_two_hop_probes
-                // mutant-skip: replace < with <= in search_layer_beam_filtered
-                // High-scale DoS cap (`max_visits >= 4096`); outer loop also enforces `visited.len() >= max_visits`.
-                && visited.len() < max_visits
-            {
-                // mutant-skip: replace \+= with \*= in search_layer_beam_filtered
-                // DoS counter for `max_two_hop >= 2048`; unreachable on unit-test graphs (< 2048 nodes).
+            if enable_two_hop && !live_match && two_hop_expansions < max_two_hop {
                 two_hop_expansions += 1;
                 for nid2 in n.layer0_neighbors() {
-                    // mutant-skip: replace \|\| with && in search_layer_beam_filtered
-                    // High-scale DoS break guard (`max_visits >= 4096`, `max_two_hop_probes >= 8192`); unreachable on unit-test graphs.
                     if visited.len() >= max_visits || two_hop_probes >= max_two_hop_probes {
                         break;
                     }
                     if visited.contains(&nid2) {
                         continue;
                     }
-                    // mutant-skip: replace \+= with \*= in search_layer_beam_filtered
-                    // DoS counter for `max_two_hop_probes >= 8192`; unreachable on unit-test graphs.
                     two_hop_probes += 1;
                     let raw2 = txn
                         .get(db, &node_key(nid2))?
@@ -1234,7 +1251,7 @@ fn search_layer_beam_filtered<R: KvRead>(
                     prune_stale_top(&mut results, &accepted, &best_by_entity);
                     let c2 = if best_chunk_per_entity { best_by_entity.len() } else { results.len() };
                     let w2 = results.peek().map_or(f32::INFINITY, |r| r.dist);
-                    // mutant-skip: replace < with <= in search_layer_beam_filtered
+                    // mutant-skip: replace < with <= in search_layer_beam_filtered_with_caps
                     // Beam tie-breaking on exact boundary `c2 == ef` or `d2 == w2`; `admit_live_match` enforces `<= ef` and exact tie-breaking.
                     if c2 < ef || d2 < w2 {
                         candidates.push(MinDistNode(DistNode { dist: d2, id: nid2 }));
@@ -3188,5 +3205,110 @@ mod phase3_hnsw_unit_tests {
             .count()
                 >= 2
         );
+    }
+
+    #[test]
+    fn stack5_acorn_two_hop_caps_enforce_expansion_probe_and_visit_bounds() {
+        // 1. Verify default `acorn_two_hop_caps` arithmetic (kills `/ -> *` and `saturating_mul(2)`).
+        assert_eq!(acorn_two_hop_caps(1, 0), (4096, 2048, 8192));
+        assert_eq!(acorn_two_hop_caps(200, 100), (6400, 3200, 12800));
+        assert_eq!(acorn_two_hop_caps(1, 10_000), (10_000, 5000, 20_000));
+
+        // 2. Build a small deterministic Layer-0 graph via `DurabilityGate` where `ef = 1` and
+        //    entry node 0 (allowed, `d = 0.4`) fills the beam so neither filtered bridge (`d = 1.0 > 0.4`)
+        //    enters `candidates` — targets 2 (`d = 0.05`) and 4 (`d = 0.0`) are ONLY reachable via ACORN 2-hop!
+        let (gate, _) = elmdb_storage::DurabilityGate::open(
+            SimKvStore::new(SimKvConfig::default()),
+            SimVfs::new(BootId([0x77; 16])),
+            std::path::PathBuf::from("/sim-acorn-caps"),
+            DurabilityMode::Unsafe,
+        )
+        .unwrap();
+        let mut w = gate.begin_write().unwrap();
+        let db = w.open_subdb("acorn_caps", DbFlags::DEFAULT).unwrap();
+        let put_node = |w: &mut elmdb_storage::GatedWriteTxn<'_, SimKvStore, SimVfs>,
+                        db: SubDbHandle,
+                        nid: u32,
+                        ek: u64,
+                        v: [f32; 4],
+                        neighbors: Vec<u32>| {
+            let node = PackedHnswNode {
+                entity: EntityKey(ek),
+                chunk: 0,
+                vec_gen: 1,
+                level: 0,
+                vec: QuantVec::F32(v.to_vec()),
+                neighbors: vec![neighbors],
+            };
+            w.put(db, &node_key(nid), &node.encode()).unwrap();
+            let lm = LiveMapping { vec_gen: 1, node_id: Some(nid) };
+            w.put(db, &live_map_key(EntityKey(ek), 0), &lm.encode()).unwrap();
+        };
+        put_node(&mut w, db, 0, 100, [0.6, 0.8, 0.0, 0.0], vec![1, 3]);
+        put_node(&mut w, db, 1, 101, [0.0, 1.0, 0.0, 0.0], vec![10, 11, 2]);
+        put_node(&mut w, db, 10, 110, [0.0, 0.0, 1.0, 0.0], vec![]);
+        put_node(&mut w, db, 11, 111, [0.0, 0.0, 0.0, 1.0], vec![]);
+        put_node(&mut w, db, 2, 2, [0.95, 0.31, 0.0, 0.0], vec![]);
+        put_node(&mut w, db, 3, 103, [0.0, 1.0, 0.0, 0.0], vec![4]);
+        put_node(&mut w, db, 4, 4, [1.0, 0.0, 0.0, 0.0], vec![]);
+        w.commit().unwrap();
+
+        let ro = gate.begin_read().unwrap();
+        let q = PreparedQuery::new(&[1.0, 0.0, 0.0, 0.0]);
+        let mut allowed = FxHashSet::default();
+        allowed.insert(EntityKey(100));
+        allowed.insert(EntityKey(2));
+        allowed.insert(EntityKey(4));
+
+        // Generous caps: both bridges expand and the strictly best 2-hop target `EntityKey(4)` wins.
+        let all =
+            search_layer_beam_filtered_with_caps(&ro, db, &q, 0, 1, 100, 10, 100, Some(&allowed), true, true).unwrap();
+        assert_eq!(all[0].0, EntityKey(4), "generous caps must find best 2-hop target EntityKey(4): {all:?}");
+
+        // (a) `max_two_hop = 1`: ONLY bridge 1 expands (winner is EntityKey(2), NOT EntityKey(4)).
+        //     Kills `two_hop_expansions < max_two_hop` (`< -> <=`) AND `two_hop_expansions += 1` (`+= -> *=`)!
+        let cap_exp =
+            search_layer_beam_filtered_with_caps(&ro, db, &q, 0, 1, 100, 1, 100, Some(&allowed), true, true).unwrap();
+        assert_eq!(cap_exp[0].0, EntityKey(2), "max_two_hop=1 must stop after bridge 1: {cap_exp:?}");
+
+        // (b) `max_two_hop_probes = 2` (with generous `max_visits = 100`): bridge 1 probes 10 & 11 and stops
+        //     BEFORE probing neighbor index 2 (EntityKey(2)), and bridge 3 cannot start either -> entry EntityKey(100) wins!
+        //     Kills `two_hop_probes < max_two_hop_probes` (`< -> <=`), `|| -> &&` (probe side), and `two_hop_probes += 1` (`+= -> *=`)!
+        let cap_probes =
+            search_layer_beam_filtered_with_caps(&ro, db, &q, 0, 1, 100, 10, 2, Some(&allowed), true, true).unwrap();
+        assert_eq!(
+            cap_probes[0].0,
+            EntityKey(100),
+            "max_two_hop_probes=2 must stop before 3rd neighbor: {cap_probes:?}"
+        );
+        // At `max_two_hop_probes = 3`, bridge 1 reaches EntityKey(2) on probe #3, then bridge 3 cannot expand (`3 < 3` false)!
+        let cap_probes3 =
+            search_layer_beam_filtered_with_caps(&ro, db, &q, 0, 1, 100, 10, 3, Some(&allowed), true, true).unwrap();
+        assert_eq!(
+            cap_probes3[0].0,
+            EntityKey(2),
+            "max_two_hop_probes=3 must stop after EntityKey(2): {cap_probes3:?}"
+        );
+
+        // (c) `max_visits = 2`: visited = {0, 1} (len 2 == max_visits) -> bridge 1 cannot start 2-hop!
+        //     Kills `visited.len() < max_visits` (`< -> <=`)!
+        let cap_vis2 =
+            search_layer_beam_filtered_with_caps(&ro, db, &q, 0, 1, 2, 10, 100, Some(&allowed), true, true).unwrap();
+        assert_eq!(cap_vis2[0].0, EntityKey(100), "max_visits=2 must stop 2-hop when visited.len()==2: {cap_vis2:?}");
+        drop(ro);
+
+        // For inner `visited.len() >= max_visits` break: bridge 1 has 2 allowed neighbors [2, 4] and `max_visits = 3`.
+        let mut w2 = gate.begin_write().unwrap();
+        let db2 = w2.open_subdb("acorn_caps2", DbFlags::DEFAULT).unwrap();
+        put_node(&mut w2, db2, 0, 100, [0.6, 0.8, 0.0, 0.0], vec![1]);
+        put_node(&mut w2, db2, 1, 101, [0.0, 1.0, 0.0, 0.0], vec![2, 4]);
+        put_node(&mut w2, db2, 2, 2, [0.95, 0.31, 0.0, 0.0], vec![]);
+        put_node(&mut w2, db2, 4, 4, [1.0, 0.0, 0.0, 0.0], vec![]);
+        w2.commit().unwrap();
+        let ro2 = gate.begin_read().unwrap();
+        // visited = {0} -> 1-hop adds 1 (len=2 < 3) -> inner 2-hop adds 2 (len=3 >= 3) -> inner break stops before 4!
+        let cap_vis3 =
+            search_layer_beam_filtered_with_caps(&ro2, db2, &q, 0, 1, 3, 10, 100, Some(&allowed), true, true).unwrap();
+        assert_eq!(cap_vis3[0].0, EntityKey(2), "inner visited.len() >= max_visits must break before 4: {cap_vis3:?}");
     }
 }

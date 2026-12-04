@@ -14,11 +14,21 @@ isolated inside `crates/elmdb-lmdb`, and N-API glue inside `crates/elmdb-node`.
 
 Repository-wide static checks run in `ci.yml`'s `repo` job and `cargo xtask pre-push`:
 
-- **`cargo xtask check-sync`**: verifies every lock, condition variable, and thread-local in the engine crates goes
-  through `elmdb-storage::locks` (except the three files explicitly justified in `xtask/src/main.rs`'s `UNMODELLED`:
-  `elmdb/src/diagnostics.rs`, `elmdb-lmdb/src/env.rs`, and the test-only `elmdb-storage/src/failpoints.rs`).
-- **`cargo xtask check-commits`**: verifies every raw LMDB write-transaction commit (`commit_raw()`) is confined to the
-  single durability choke point (`crates/elmdb-storage/src/durability.rs`).
+- **`cargo xtask check-sync`**: verifies every production lock, condition variable, atomic, and thread-local in the
+  engine crates goes through `elmdb-storage::locks` (except the explicit per-file primitive allowlist justified in
+  `xtask/src/main.rs`'s `UNMODELLED`, covering the 9 files with narrow process-global counters/FFI/cancel primitives;
+  adding any unlisted primitive or leaving a stale entry fails the gate).
+- **`cargo xtask check-commits`**: verifies every raw LMDB write-transaction commit (`commit_raw()` / `mdb_txn_commit`)
+  is confined to the single durability choke point (`crates/elmdb-storage/src/durability.rs`), stripping comments,
+  strings, and individual `#[cfg(test)]` items rather than naively truncating files.
+- **`cargo xtask check-napi-vecs`**: verifies `#[napi]` functions in `crates/elmdb-node/src/` never accept bare
+  `Vec<T>` parameters (forcing bounded `Unknown<'_>` extraction via `extract_bounded_array`).
+- **`cargo xtask check-model-parity`**: verifies `.github/workflows/ci.yml`, `.github/workflows/models.yml`,
+  `.github/workflows/model-mutants.yml`, and `scripts/mutants-models.py` declare the exact same Shuttle concurrency
+  model set.
+- **`cargo xtask check-docs`**: verifies live v2 documentation files (`CLAUDE.md`, `docs/architecture/{v2-design,testing,filesystems,ears}.md`, `docs/evidence/scale-baseline-v2.md`) cite only existing repository paths and valid `cargo xtask` subcommands.
+- **`cargo xtask check-fuzz-compile`**: verifies every fuzz target under `fuzz/` compiles cleanly with `--locked`.
+- **`cargo xtask check-mutant-exclusions`**: verifies `.cargo/mutants.toml` and inline `// mutant-skip:` comments match live mutants cleanly with zero stale or overly broad patterns.
 - **`cargo xtask check-one-lmdb`**: verifies the workspace builds exactly one `lmdb-master-sys` C library.
 - **`cargo xtask check-exact`**: verifies exact-pinned tokenizer/collator/graph dependency versions match `Cargo.lock`.
 - **`cargo xtask check-diagnostics-off`**: verifies default workspace builds do not pull `tracing` into `elmdb`.
@@ -87,19 +97,22 @@ In default/release builds these compile directly to `parking_lot` and `std::sync
 or `--cfg shuttle`, Loom/Shuttle replace the underlying mutexes, rwlocks, condvars, atomics, and thread-locals (with
 L1–L5 lock-order tracking active even in `--release` model builds).
 
-Four production concurrency models run in CI (`ci.yml` `loom` and `shuttle` jobs) and deep runs (`models.yml`):
+Five production concurrency models run in CI (`ci.yml` `loom` and `shuttle` jobs) and deep runs (`models.yml`):
 
 1. **Lock hierarchy & barriers (`crates/elmdb-storage/src/locks_model.rs` — Loom + Shuttle):** L1–L5 ordering, `MapGate`
    resize exclusion against `read_arc()`/writers, `DbiPublishGate` dual-lane `read_copy`/`read_txn`/`write` exclusion,
    and cross-database `LockScopeId` isolation.
 2. **Durability gate (`crates/elmdb-sim/src/durability_model.rs` — Shuttle):** real `DurabilityGate<SimKvStore, SimVfs>`
-   under concurrent Grouped writes, `sync()`, `grow_map()`, `unacked_reboot` + `acknowledge_restore()`, fail-stop
+   under concurrent Grouped writes, `sync()`, `grow_map()`, automatic reboot meta-page rollback, fail-stop
    poisoning, and `MapResized`/peer-commit pin retries.
-3. **Database close & drain lifecycle (`crates/elmdb/src/lifecycle.rs` & `db_lifecycle_model.rs` — Loom + Shuttle):**
+3. **Database close & drain lifecycle (`crates/elmdb/src/lifecycle.rs` & `crates/elmdb/src/db_lifecycle_model.rs` — Loom + Shuttle):**
    real `DbLifecycle<T>` `enter_op()`/`LifecycleGuard`/`close()` `SeqCst` + `Condvar` drain handshake guaranteeing
    `Arc::strong_count == 1` before handle teardown, concurrent `close()` waiter outcome sharing, zero-timeout &
    bounded-yield behavior, and `MarkCloseDone` panic safety.
-4. **Live-query hub & scheduler (`crates/elmdb-invalidation/src/model.rs` — Shuttle):** real `LiveQueryHub` +
+4. **Strict leader-follower group-commit queue (`crates/elmdb/src/group_commit.rs` & `crates/elmdb/src/group_commit_model.rs` — Loom + Shuttle):**
+   real `GroupCommitQueue<Req, Res>` verifying zero lost wakeups, non-overlapping leader windows, multi-round
+   linearizability under 5 threads, and leader panic fallback recovery.
+5. **Live-query hub & scheduler (`crates/elmdb-invalidation/src/model.rs` — Shuttle):** real `LiveQueryHub` +
    `Engine<SimKvStore, SimVfs, SimClock>` + `QueryEngine` verifying zero-false-negative concurrent registration/commit,
    overlapping `rerun_query_watch` `run_id` + 3-clock fencing, and race-free `stop_watches()` / `unregister_watch()`.
 
@@ -109,6 +122,8 @@ RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=3 CARGO_TARGET_DIR=target/loom \
   cargo test -p elmdb-storage --release --lib locks::model
 RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=3 CARGO_TARGET_DIR=target/loom \
   cargo test -p elmdb --release --lib lifecycle::model
+RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=3 CARGO_TARGET_DIR=target/loom \
+  cargo test -p elmdb --release --lib group_commit::model
 
 # Fast PR-tier Shuttle runs (100,000 schedules per case by default)
 RUSTFLAGS="--cfg shuttle" CARGO_TARGET_DIR=target/shuttle \
@@ -117,6 +132,8 @@ RUSTFLAGS="--cfg shuttle" CARGO_TARGET_DIR=target/shuttle \
   cargo test -p elmdb-sim --release --lib durability_model
 RUSTFLAGS="--cfg shuttle" CARGO_TARGET_DIR=target/shuttle \
   cargo test -p elmdb --release --lib lifecycle::model
+RUSTFLAGS="--cfg shuttle" CARGO_TARGET_DIR=target/shuttle \
+  cargo test -p elmdb --release --lib group_commit::model
 RUSTFLAGS="--cfg shuttle" CARGO_TARGET_DIR=target/shuttle \
   cargo test -p elmdb-invalidation --release --lib model
 ```
@@ -159,10 +176,11 @@ workspace target directory.
   against their crate's test suite (`cargo-mutants` + `cargo-nextest`), sharded across 4 Linux runners plus a dedicated
   Windows job for `#[cfg(windows)]`-only code. Exclusions live in `.cargo/mutants.toml` (file-wide, never line-numbered)
   or inline `// mutant-skip: PATTERN` comments checked by `cargo xtask check-mutant-exclusions`.
-- **Concurrency-model mutants (`.github/workflows/model-mutants.yml`, `scripts/mutants-models.py`):** dispatched on
-  demand (`workflow_dispatch`, with weekly schedule ready to enable); mutates each file guarded by the four Shuttle
-  models (`locks`, `durability`, `lifecycle`, `invalidation`) under `--cfg shuttle` and tests each mutant against its
-  Shuttle model alone (200,000 schedules, re-tested at 2,000,000 schedules if missed).
+- **Concurrency-model mutants (`.github/workflows/model-mutants.yml`, `scripts/mutants-models.py`):** runs on a weekly
+  cron schedule and on demand (`workflow_dispatch`); mutates each file guarded by the five Shuttle models (`locks`,
+  `durability`, `lifecycle`, `group_commit`, `invalidation`) under `--cfg shuttle` and tests each mutant against its
+  Shuttle model alone (200,000 schedules, re-tested at 2,000,000 schedules if missed). `cargo xtask check-model-parity`
+  enforces exact model-list parity across `ci.yml`, `models.yml`, `model-mutants.yml`, and `scripts/mutants-models.py`.
 
 ```sh
 # Test diff mutants against a base ref
@@ -210,6 +228,10 @@ produces a fast wrong number:
   backup, dump, and load latency/RSS/disk usage.
 - **`@elmdb/ears` benchmarks (`packages/ears/bench/{ears.bench.ts,text.bench.ts,heap.ts,watch-stress.ts}`):** run via
   `npm run bench -w @elmdb/ears`, `npm run bench:heap -w @elmdb/ears`, and `npm run bench:watch -w @elmdb/ears`.
+- **Real-scale & churn benchmark (`cargo xtask bench-scale`, `crates/elmdb/examples/bench_scale.rs`,
+  `docs/evidence/scale-baseline-v2.md`):** benchmarks relational selectivity + covering-index scans, 20k-vector SQ8/SQ4
+  filtered ANN across fresh, uncompacted 50%-tombstone ACORN, and post-`compact_now` states, BM25F/FuzzyLabel, graph
+  analytics, and concurrent Strict/Grouped writers + active/steady watch fanout.
 - **Head-to-head v1 vs. v2 evidence (`docs/evidence/v1-vs-v2-performance.md`):** reproducible Criterion `xtask compare`,
   Valgrind Callgrind, `dhat` heap, SQLite, recovery, and `@elmdb/ears` measurements comparing `main` against v2.
 
