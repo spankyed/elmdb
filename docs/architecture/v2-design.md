@@ -147,9 +147,9 @@ Lock Order (strict total order — never inverted):
 
 | Sub-DB | LMDB Flags | Key Layout | Value Layout | Role |
 |---|---|---|---|---|
-| `meta` | default | Fixed 1–2 B tag + optional ID | Canonical binary | Format v2, `CompiledSchema` + catalog counters + `SubDbSlot` pool, `CommitSeq`, `epoch`, `checkpoints`, `destroyed_floor` |
+| `meta` | default | Fixed 1–2 B tag + optional ID | Canonical binary | Format v3, `CompiledSchema` + catalog counters + `SubDbSlot` pool, `CommitSeq`, `epoch`, `checkpoints`, `destroyed_floor` |
 | `ext_id` | default | `UTF-8 external_id` (<= 256 B) | `EntityKey(u64)` (8 B LE) | External ID → internal key map (enforces global ID uniqueness in O(log N); 256 B ceiling accommodates path/slug IDs with zero overhead on short IDs) |
-| `entities` | `MDB_INTEGERKEY` | `EntityKey(u64)` (8 B native) | `PackedRow` (whole-row zstd if `>= 256 B`) | All entity metadata + inline fields (`<= 4 KiB` each) |
+| `entities` | `MDB_INTEGERKEY` | `EntityKey(u64)` (8 B native) | `PackedRow` (field-addressable `FieldDir`, per-field zstd if `>= 256 B`) | All entity metadata + inline fields (`<= 4 KiB` each) |
 | `blobs` | default | `EntityKey(8 B BE) \|\| FieldId(2 B BE)` (10 B) | `0x00 \|\| raw` or `0x01 \|\| zstd(<= 64 MiB)` | Out-of-line large field values (`> 4 KiB`) |
 | `relations` | `MDB_INTEGERKEY` | `RelKey(u64)` (8 B native) | `PackedEdge` (`kind: u16, src: u64, dst: u64, weight: f64, flags: u16, info...`) | All primary edges; `info > 4 KiB` spills to `rel_blobs` |
 | `embeddings` | default | `IndexId(4 B BE) \|\| EntityKey(8 B BE) \|\| chunk(4 B BE)` (16 B) | `model_hash(8 B) \|\| chunk_hash(32 B) \|\| prec(1 B) \|\| vec_bytes` | Content-addressed primary embeddings |
@@ -161,7 +161,7 @@ Lock Order (strict total order — never inverted):
 ```text
 Offset  Size    Field
 0       2       type_id: u16
-2       2       flags: u16 (bit0=trashed, bit1=row_zstd, bit2=has_blobs, bit3=has_extra_fields)
+2       2       flags: u16 (bit0=trashed, bit2=has_blobs, bit3=has_extra_fields, bit4=extra_spilled, bit5=extra_zstd)
 4       2       inline_field_count: u16
 6       2       ext_id_len: u16
 8       8       updated_seq: u64
@@ -169,10 +169,10 @@ Offset  Size    Field
 24      8       updated_at_ms: i64
 32      8       trashed_at_ms: i64 (0 when live)
 40      ext_len external_id: [u8; ext_id_len]
-...     payload (raw or zstd-decompressed into thread-local scratch arena):
-          [FieldDir; inline_field_count]  // sorted by field_id: (field_id: u16, tag: u8, flags: u8, offset: u32) — 8 B/entry
-          [ExtraFields?]                  // only if additionalFields == allow and undeclared keys exist
-          [InlineValues...]               // canonical binary encoded values (typed, zero-copy)
+...     uncompressed payload layout (field-addressable):
+          [FieldDir; inline_field_count]  // sorted by field_id: (field_id: u16, reserved: u8, flags: u8 [bit0=blob, bit1=zstd], offset: u32) — 8 B/entry
+          [ExtraFields?]                  // 4 B stored_len + raw or (4 B orig_len + zstd) if bit5=extra_zstd (omitted when spilled to blobs)
+          [InlineValues...]               // raw CanonicalValue bytes, or (4 B orig_len + 4 B comp_len + zstd) when FieldDir bit1=zstd
 ```
 
 - **Core invariant upheld:** One B-tree lookup reads an entire entity; any individual field is located via O(log F) binary search in `FieldDir` returning a zero-copy `ValueRef<'txn>` without decoding sibling fields; small writes never rewrite > 4 KiB blobs; LMDB leaf pages hold 10–50× more keys/entries than v1's EAV string-keyed layout.
@@ -192,7 +192,7 @@ Offset  Size    Field
   - Read whole row: **1 `MDB_INTEGERKEY` lookup** (vs. `F + 1` prefix-scanned EAV lookups in v1).
   - Read 1 field of an entity: **1 lookup + O(log F) directory probe** (0 heap allocations on uncompressed rows).
   - Write 1 small field on an entity with a 10 MiB blob: rewrites only the compact `PackedRow` (~100–500 B), **0 bytes of the 10 MiB blob touched**.
-  - Compression ratio: Whole-row zstd over entities >= 256 B captures cross-field redundancy (field names aren't even stored — only 2-byte `FieldId`s!), shrinking typical chat/note databases by **40–65%** compared to v1's per-field EAV + MsgPack.
+  - Compression trade-off: Keeping `FieldDir` uncompressed and applying level-1 zstd per individual field (and inline `ExtraFields`) `>= 256 B` allows single-field and projected reads to skip sibling decompression entirely (and avoids whole-row recompression on unrelated patches). Large fields (`>= 256 B`) still compress individually, while rows composed exclusively of many small fields (`< 256 B` each) are stored uncompressed rather than cross-field compressed.
 
 - **Serious alternatives rejected:**
   1. **Keep EAV (`p/v id field`):** Fast for patching a single tiny field on a 1,000-field wide row — *rejected* because `elmdb` entities (messages, notes, tasks, flows, tabs) typically have 5–25 fields averaging 14 bytes each. EAV explodes B-tree key count by ~12×, repeats string IDs 12×, defeats compression on small fields, and turns every row read into a prefix scan + N key decodes. Hybrid packed-row + 4 KiB blob spill gives the best of both worlds.

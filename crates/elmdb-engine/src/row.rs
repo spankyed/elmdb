@@ -46,7 +46,32 @@ const KNOWN_ROW_FLAGS: u16 = 0x003D;
 
 const FIELD_FLAG_BLOB: u8 = 0x01;
 const FIELD_FLAG_ZSTD: u8 = 0x02;
-const KNOWN_FIELD_FLAGS: u8 = 0x03;
+
+fn validate_row_flags(flags: u16) -> Result<()> {
+    if (flags & !KNOWN_ROW_FLAGS) != 0 {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, format!("unknown PackedRow flags 0x{flags:04x}")));
+    }
+    if (flags & FLAG_EXTRA_ZSTD) != 0 && ((flags & FLAG_HAS_EXTRA) == 0 || (flags & FLAG_EXTRA_SPILLED) != 0) {
+        return Err(ElmdbError::new(
+            ErrorCode::Corrupted,
+            format!("invalid PackedRow extra_zstd flag combination 0x{flags:04x}"),
+        ));
+    }
+    if (flags & FLAG_EXTRA_SPILLED) != 0 && ((flags & FLAG_HAS_EXTRA) == 0 || (flags & FLAG_HAS_BLOBS) == 0) {
+        return Err(ElmdbError::new(
+            ErrorCode::Corrupted,
+            format!("invalid PackedRow extra_spilled flag combination 0x{flags:04x}"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_field_flags(fflags: u8) -> Result<()> {
+    if fflags != 0 && fflags != FIELD_FLAG_BLOB && fflags != FIELD_FLAG_ZSTD {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, format!("invalid FieldDir flags 0x{fflags:02x}")));
+    }
+    Ok(())
+}
 
 fn should_store_zstd(raw_len: usize, compressed_len: usize, framing_bytes: usize) -> bool {
     compressed_len + framing_bytes < raw_len
@@ -339,6 +364,7 @@ fn read_dir_entry(dir: &[u8], idx: usize) -> Result<(FieldId, u8, usize)> {
         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated FieldDir"))?;
     let fid = FieldId(u16::from_le_bytes([entry[0], entry[1]]));
     let fflags = entry[3];
+    validate_field_flags(fflags)?;
     let val_off = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]) as usize;
     Ok((fid, fflags, val_off))
 }
@@ -348,9 +374,7 @@ pub fn decode_row_header(bytes: &[u8]) -> Result<(RowHeader, usize)> {
     let mut cur = ByteCursor::new(bytes);
     let type_id = TypeId(cur.read_u16("truncated PackedRow header")?);
     let flags = cur.read_u16("truncated PackedRow header")?;
-    if (flags & !KNOWN_ROW_FLAGS) != 0 {
-        return Err(ElmdbError::new(ErrorCode::Corrupted, format!("unknown PackedRow flags 0x{flags:04x}")));
-    }
+    validate_row_flags(flags)?;
     let field_count = cur.read_u16("truncated PackedRow header")?;
     let ext_len = usize::from(cur.read_u16("truncated PackedRow header")?);
     if ext_len == 0 || ext_len > MAX_EXT_ID_BYTES {
@@ -379,9 +403,7 @@ fn decode_row_header_meta(bytes: &[u8]) -> Result<(u16, u16, usize)> {
     let mut cur = ByteCursor::new(bytes);
     let _type_id = cur.read_u16("truncated PackedRow header")?;
     let flags = cur.read_u16("truncated PackedRow header")?;
-    if (flags & !KNOWN_ROW_FLAGS) != 0 {
-        return Err(ElmdbError::new(ErrorCode::Corrupted, format!("unknown PackedRow flags 0x{flags:04x}")));
-    }
+    validate_row_flags(flags)?;
     let field_count = cur.read_u16("truncated PackedRow header")?;
     let ext_len = usize::from(cur.read_u16("truncated PackedRow header")?);
     if ext_len == 0 || ext_len > MAX_EXT_ID_BYTES {
@@ -488,9 +510,6 @@ fn decompress_zstd_bounded(compressed: &[u8], expected_len: usize, max_bytes: us
 }
 
 fn decode_inline_field(payload: &[u8], fflags: u8, val_off: usize, min_off: usize) -> Result<CanonicalValue> {
-    if (fflags & !KNOWN_FIELD_FLAGS) != 0 {
-        return Err(ElmdbError::new(ErrorCode::Corrupted, format!("unknown FieldDir flags 0x{fflags:02x}")));
-    }
     if val_off < min_off {
         return Err(ElmdbError::new(ErrorCode::Corrupted, "FieldDir offset out of bounds"));
     }
@@ -536,12 +555,6 @@ where
             std::cmp::Ordering::Less => lo = mid + 1,
             std::cmp::Ordering::Greater => hi = mid,
             std::cmp::Ordering::Equal => {
-                if (fflags & !KNOWN_FIELD_FLAGS) != 0 {
-                    return Err(ElmdbError::new(
-                        ErrorCode::Corrupted,
-                        format!("unknown FieldDir flags 0x{fflags:02x}"),
-                    ));
-                }
                 if (fflags & FIELD_FLAG_BLOB) != 0 {
                     let raw_blob = load_blob(target)?.ok_or_else(|| {
                         ElmdbError::new(ErrorCode::Corrupted, format!("missing blob for field {target:?}"))
@@ -630,9 +643,6 @@ where
         let (fid, fflags, val_off) = read_dir_entry(dir, i)?;
         if !include(fid) {
             continue;
-        }
-        if (fflags & !KNOWN_FIELD_FLAGS) != 0 {
-            return Err(ElmdbError::new(ErrorCode::Corrupted, format!("unknown FieldDir flags 0x{fflags:02x}")));
         }
         let val = if (fflags & FIELD_FLAG_BLOB) != 0 {
             let raw_blob = load_blob(fid)?
@@ -1160,10 +1170,30 @@ mod tests {
         assert_eq!(decompress_blob(&at_max).unwrap_err().code, ErrorCode::Corrupted);
     }
 
+    fn make_row(
+        ext_id: &str,
+        fields: BTreeMap<FieldId, CanonicalValue>,
+        extra: BTreeMap<String, CanonicalValue>,
+    ) -> PackedRow {
+        PackedRow {
+            header: RowHeader {
+                type_id: TypeId(1),
+                flags: 0,
+                field_count: fields.len() as u16,
+                ext_id: ext_id.into(),
+                updated_seq: 9,
+                created_at_ms: 10,
+                updated_at_ms: 20,
+                trashed_at_ms: 0,
+            },
+            fields,
+            extra,
+        }
+    }
+
     #[test]
-    fn field_addressable_per_field_zstd_skips_compressed_siblings_and_rejects_corruption() {
+    fn per_field_zstd_skips_corrupted_siblings_on_single_and_projected_reads() {
         let big_body = "repeated sentence for zstd compression. ".repeat(30); // ~1200 B (< 4 KiB)
-        // High-entropy pseudo-random bytes (> FIELD_ZSTD_THRESHOLD) that do not shrink under zstd.
         let mut incompressible = Vec::with_capacity(300);
         let mut x: u32 = 0x1234_5678;
         for _ in 0..300 {
@@ -1175,33 +1205,18 @@ mod tests {
         let mut fields = BTreeMap::new();
         fields.insert(FieldId(1), CanonicalValue::String("short-title".into()));
         fields.insert(FieldId(2), CanonicalValue::String(big_body.clone()));
-        fields.insert(FieldId(3), CanonicalValue::Bytes(incompressible.clone()));
+        fields.insert(FieldId(3), CanonicalValue::Bytes(incompressible));
         let mut extra = BTreeMap::new();
         extra.insert("notes".into(), CanonicalValue::String("extra compressible text ".repeat(25)));
 
-        let row = PackedRow {
-            header: RowHeader {
-                type_id: TypeId(1),
-                flags: 0,
-                field_count: 3,
-                ext_id: "Msg-1".into(),
-                updated_seq: 9,
-                created_at_ms: 10,
-                updated_at_ms: 20,
-                trashed_at_ms: 0,
-            },
-            fields,
-            extra,
-        };
-
+        let row = make_row("Msg-1", fields, extra);
         let enc = encode_row(&row).unwrap();
         assert!(enc.blobs.is_empty());
         let (hdr, payload_off) = decode_row_header(&enc.row_bytes).unwrap();
         assert_ne!(hdr.flags & FLAG_EXTRA_ZSTD, 0, "large compressible inline extra must be zstd-compressed");
 
-        // Verify FieldDir flags: Field 1 uncompressed, Field 2 FIELD_FLAG_ZSTD, Field 3 uncompressed.
-        let payload = &enc.row_bytes[payload_off..];
-        let dir = &payload[..3 * 8];
+        // Field 1 uncompressed, Field 2 FIELD_FLAG_ZSTD, Field 3 uncompressed (incompressible).
+        let dir = &enc.row_bytes[payload_off..payload_off + 3 * 8];
         let (f1, fl1, _) = read_dir_entry(dir, 0).unwrap();
         let (f2, fl2, off2) = read_dir_entry(dir, 1).unwrap();
         let (f3, fl3, _) = read_dir_entry(dir, 2).unwrap();
@@ -1209,7 +1224,6 @@ mod tests {
         assert_eq!((f2, fl2), (FieldId(2), FIELD_FLAG_ZSTD));
         assert_eq!((f3, fl3), (FieldId(3), 0));
 
-        // Full round-trip matches identically.
         let dec = decode_row(&enc.row_bytes, |_| Ok(None)).unwrap();
         assert_eq!(dec.fields, row.fields);
         assert_eq!(dec.extra, row.extra);
@@ -1219,93 +1233,110 @@ mod tests {
         );
 
         // Corrupt Field 2's compressed bytes AND compressed inline ExtraFields:
-        // reading Field 1 via decode_single_field OR decode_row_projected MUST STILL SUCCEED
-        // without touching or decompressing either corrupted sibling!
-        let mut corrupted_body = enc.row_bytes.clone();
-        let comp_data_start = payload_off + off2 + 8;
-        corrupted_body[comp_data_start] ^= 0xFF;
-        corrupted_body[comp_data_start + 1] ^= 0xFF;
-        // Also corrupt compressed extra payload bytes (immediately after dir + 4B stored_len + 4B orig_len).
-        let extra_comp_start = payload_off + 3 * 8 + 8;
-        corrupted_body[extra_comp_start] ^= 0xFF;
+        // reading Field 1 via decode_single_field OR decode_row_projected MUST STILL SUCCEED!
+        let mut corrupted = enc.row_bytes.clone();
+        corrupted[payload_off + off2 + 8] ^= 0xFF;
+        corrupted[payload_off + off2 + 9] ^= 0xFF;
+        corrupted[payload_off + 3 * 8 + 8] ^= 0xFF;
 
         assert_eq!(
-            decode_single_field(&corrupted_body, FieldId(1), |_| Ok(None)).unwrap(),
+            decode_single_field(&corrupted, FieldId(1), |_| Ok(None)).unwrap(),
             Some(CanonicalValue::String("short-title".into()))
         );
-        let proj = decode_row_projected(&corrupted_body, |fid| fid == FieldId(1), |_| Ok(None)).unwrap();
+        let proj = decode_row_projected(&corrupted, |fid| fid == FieldId(1), |_| Ok(None)).unwrap();
         assert_eq!(proj.fields.get(&FieldId(1)), Some(&CanonicalValue::String("short-title".into())));
         assert!(proj.extra.is_empty());
 
-        // Reading the corrupted compressed field or full row fails closed with Corrupted.
-        assert_eq!(
-            decode_single_field(&corrupted_body, FieldId(2), |_| Ok(None)).unwrap_err().code,
-            ErrorCode::Corrupted
-        );
-        assert_eq!(decode_row(&corrupted_body, |_| Ok(None)).unwrap_err().code, ErrorCode::Corrupted);
+        // Reading corrupted sibling or full row fails closed.
+        assert_eq!(decode_single_field(&corrupted, FieldId(2), |_| Ok(None)).unwrap_err().code, ErrorCode::Corrupted);
+        assert_eq!(decode_row(&corrupted, |_| Ok(None)).unwrap_err().code, ErrorCode::Corrupted);
+    }
 
-        // Unknown row flag (e.g., legacy 1<<1 or 1<<15) fails closed in header, single-field, and blob_field_ids_of.
-        let mut bad_row_flag = enc.row_bytes.clone();
-        bad_row_flag[2] |= 1 << 1;
-        assert_eq!(decode_row_header(&bad_row_flag).unwrap_err().code, ErrorCode::Corrupted);
-        assert_eq!(
-            decode_single_field(&bad_row_flag, FieldId(1), |_| Ok(None)).unwrap_err().code,
-            ErrorCode::Corrupted
-        );
-        assert_eq!(blob_field_ids_of(&bad_row_flag).unwrap_err().code, ErrorCode::Corrupted);
+    #[test]
+    fn row_and_field_flags_reject_unknown_and_impossible_combinations() {
+        let mut fields = BTreeMap::new();
+        fields.insert(FieldId(1), CanonicalValue::String("short".into()));
+        let row = make_row("F-1", fields, BTreeMap::new());
+        let enc = encode_row(&row).unwrap();
+        let (_, payload_off) = decode_row_header(&enc.row_bytes).unwrap();
 
-        // Unknown FieldDir flag fails closed in both single-field and full/projected decode.
-        let mut bad_field_flag = enc.row_bytes.clone();
-        bad_field_flag[payload_off + 3] = 1 << 4;
-        assert_eq!(
-            decode_single_field(&bad_field_flag, FieldId(1), |_| Ok(None)).unwrap_err().code,
-            ErrorCode::Corrupted
-        );
-        assert_eq!(decode_row(&bad_field_flag, |_| Ok(None)).unwrap_err().code, ErrorCode::Corrupted);
+        // Unknown row flag (legacy bit 1) and impossible flag combinations all fail closed everywhere.
+        let bad_row_flags: &[u16] = &[
+            1 << 1,                                                                 // legacy FLAG_ROW_ZSTD
+            FLAG_EXTRA_ZSTD,                                                        // extra_zstd without has_extra
+            FLAG_EXTRA_ZSTD | FLAG_HAS_EXTRA | FLAG_EXTRA_SPILLED | FLAG_HAS_BLOBS, // extra_zstd + extra_spilled
+            FLAG_EXTRA_SPILLED | FLAG_HAS_BLOBS,                                    // extra_spilled without has_extra
+            FLAG_EXTRA_SPILLED | FLAG_HAS_EXTRA,                                    // extra_spilled without has_blobs
+        ];
+        for &bad_flags in bad_row_flags {
+            let mut bad = enc.row_bytes.clone();
+            bad[2..4].copy_from_slice(&bad_flags.to_le_bytes());
+            assert_eq!(decode_row_header(&bad).unwrap_err().code, ErrorCode::Corrupted, "flags=0x{bad_flags:04x}");
+            assert_eq!(
+                decode_single_field(&bad, FieldId(1), |_| Ok(None)).unwrap_err().code,
+                ErrorCode::Corrupted,
+                "flags=0x{bad_flags:04x}"
+            );
+            assert_eq!(blob_field_ids_of(&bad).unwrap_err().code, ErrorCode::Corrupted, "flags=0x{bad_flags:04x}");
+        }
 
-        // Invalid UTF-8 ext_id fails closed in decode_single_field (`decode_row_header_meta`).
-        let mut bad_utf8 = enc.row_bytes.clone();
-        bad_utf8[40] = 0xFF;
-        assert_eq!(decode_single_field(&bad_utf8, FieldId(1), |_| Ok(None)).unwrap_err().code, ErrorCode::Corrupted);
+        // FieldDir impossible combination (0x03 = BLOB | ZSTD) and unknown bit (0x10) fail closed.
+        for &bad_fflags in &[FIELD_FLAG_BLOB | FIELD_FLAG_ZSTD, 1u8 << 4] {
+            let mut bad = enc.row_bytes.clone();
+            bad[payload_off + 3] = bad_fflags;
+            assert_eq!(
+                decode_single_field(&bad, FieldId(1), |_| Ok(None)).unwrap_err().code,
+                ErrorCode::Corrupted,
+                "fflags=0x{bad_fflags:02x}"
+            );
+            assert_eq!(
+                decode_row(&bad, |_| Ok(None)).unwrap_err().code,
+                ErrorCode::Corrupted,
+                "fflags=0x{bad_fflags:02x}"
+            );
+            assert_eq!(
+                decode_row_projected(&bad, |_| true, |_| Ok(None)).unwrap_err().code,
+                ErrorCode::Corrupted,
+                "fflags=0x{bad_fflags:02x}"
+            );
+        }
 
-        // Flag bitmask invariants and zstd profitability boundaries.
         assert_eq!(
             KNOWN_ROW_FLAGS,
             FLAG_TRASHED | FLAG_HAS_BLOBS | FLAG_HAS_EXTRA | FLAG_EXTRA_SPILLED | FLAG_EXTRA_ZSTD
         );
-        assert_eq!(KNOWN_FIELD_FLAGS, FIELD_FLAG_BLOB | FIELD_FLAG_ZSTD);
         assert!(!should_store_zstd(256, 248, 8));
         assert!(should_store_zstd(256, 247, 8));
         assert!(!should_store_zstd(256, 252, 8));
         assert!(should_store_zstd(256, 100, 8));
         assert!(!should_store_zstd(256, 252, 4));
         assert!(should_store_zstd(256, 251, 4));
+    }
 
-        // ext_len == 0, == MAX_EXT_ID_BYTES (valid), == MAX_EXT_ID_BYTES + 1 (invalid), and +2 (invalid)
-        // in decode_row_header_meta (via decode_single_field).
+    #[test]
+    fn decode_row_header_meta_enforces_ext_id_utf8_and_length_bounds() {
+        let row = make_row("Meta-1", BTreeMap::from([(FieldId(1), CanonicalValue::Int(7))]), BTreeMap::new());
+        let enc = encode_row(&row).unwrap();
+
+        let mut bad_utf8 = enc.row_bytes.clone();
+        bad_utf8[40] = 0xFF;
+        assert_eq!(decode_single_field(&bad_utf8, FieldId(1), |_| Ok(None)).unwrap_err().code, ErrorCode::Corrupted);
+
         let mut zero_ext = enc.row_bytes.clone();
         zero_ext[6..8].copy_from_slice(&0u16.to_le_bytes());
         assert_eq!(decode_single_field(&zero_ext, FieldId(1), |_| Ok(None)).unwrap_err().code, ErrorCode::Corrupted);
 
-        let max_ext_row = PackedRow {
-            header: RowHeader {
-                type_id: TypeId(1),
-                flags: 0,
-                field_count: 1,
-                ext_id: "x".repeat(MAX_EXT_ID_BYTES),
-                updated_seq: 1,
-                created_at_ms: 0,
-                updated_at_ms: 0,
-                trashed_at_ms: 0,
-            },
-            fields: BTreeMap::from([(FieldId(1), CanonicalValue::Int(7))]),
-            extra: BTreeMap::new(),
-        };
-        let max_ext_enc = encode_row(&max_ext_row).unwrap();
+        let max_row = make_row(
+            &"x".repeat(MAX_EXT_ID_BYTES),
+            BTreeMap::from([(FieldId(1), CanonicalValue::Int(7))]),
+            BTreeMap::new(),
+        );
+        let max_enc = encode_row(&max_row).unwrap();
         assert_eq!(
-            decode_single_field(&max_ext_enc.row_bytes, FieldId(1), |_| Ok(None)).unwrap(),
+            decode_single_field(&max_enc.row_bytes, FieldId(1), |_| Ok(None)).unwrap(),
             Some(CanonicalValue::Int(7))
         );
+
         for over in [MAX_EXT_ID_BYTES + 1, MAX_EXT_ID_BYTES + 2] {
             let mut over_ext = vec![0u8; 40 + over];
             over_ext[0..2].copy_from_slice(&1u16.to_le_bytes());
@@ -1316,5 +1347,75 @@ mod tests {
                 ErrorCode::Corrupted
             );
         }
+    }
+
+    #[test]
+    fn roundtrip_empty_null_vs_absent_extra_only_threshold_edges_and_16k_cap() {
+        let roundtrip_all = |row: &PackedRow| {
+            let enc = encode_row(row).unwrap();
+            let blob_map: BTreeMap<FieldId, Vec<u8>> = enc.blobs.iter().cloned().collect();
+            let dec = decode_row(&enc.row_bytes, |fid| Ok(blob_map.get(&fid).cloned())).unwrap();
+            assert_eq!(dec.fields, row.fields);
+            assert_eq!(dec.extra, row.extra);
+            for (&fid, expected) in &row.fields {
+                let got = decode_single_field(&enc.row_bytes, fid, |b| Ok(blob_map.get(&b).cloned())).unwrap();
+                assert_eq!(got.as_ref(), Some(expected));
+                let proj =
+                    decode_row_projected(&enc.row_bytes, |f| f == fid, |b| Ok(blob_map.get(&b).cloned())).unwrap();
+                assert_eq!(proj.fields.get(&fid), Some(expected));
+                assert!(proj.extra.is_empty());
+            }
+            assert_eq!(decode_single_field(&enc.row_bytes, FieldId(999), |_| Ok(None)).unwrap(), None);
+            enc
+        };
+
+        // 1. Empty row (0 fields, 0 extra).
+        roundtrip_all(&make_row("empty", BTreeMap::new(), BTreeMap::new()));
+
+        // 2. Explicit Null field vs absent field.
+        let mut null_fields = BTreeMap::new();
+        null_fields.insert(FieldId(1), CanonicalValue::Null);
+        null_fields.insert(FieldId(2), CanonicalValue::String("héllo 🚀".into()));
+        let enc_null = roundtrip_all(&make_row("null-vs-absent", null_fields, BTreeMap::new()));
+        assert_eq!(
+            decode_single_field(&enc_null.row_bytes, FieldId(1), |_| Ok(None)).unwrap(),
+            Some(CanonicalValue::Null)
+        );
+        assert_eq!(decode_single_field(&enc_null.row_bytes, FieldId(3), |_| Ok(None)).unwrap(), None);
+
+        // 3. Compressed extra-only row (0 declared fields, compressible inline extra >= 256 B).
+        let extra_only = make_row(
+            "extra-only",
+            BTreeMap::new(),
+            BTreeMap::from([("payload".into(), CanonicalValue::String("compressible extra ".repeat(30)))]),
+        );
+        let enc_extra = roundtrip_all(&extra_only);
+        let (ehdr, _) = decode_row_header(&enc_extra.row_bytes).unwrap();
+        assert_ne!(ehdr.flags & FLAG_EXTRA_ZSTD, 0);
+
+        // 4. Exact 256 B (`FIELD_ZSTD_THRESHOLD`) and 4096 B (`INLINE_BLOB_THRESHOLD`) edges.
+        // String wire framing is 5 B (1 B tag + 4 B len), so 250 B -> 255 B, 251 B -> 256 B,
+        // 4091 B -> 4096 B (inline), 4092 B -> 4097 B (spilled to blob).
+        for len in [250usize, 251, 252, 4091, 4092] {
+            let r = make_row(
+                &format!("edge-{len}"),
+                BTreeMap::from([(FieldId(1), CanonicalValue::String("a".repeat(len)))]),
+                BTreeMap::new(),
+            );
+            let enc = roundtrip_all(&r);
+            if len >= 4092 {
+                assert_eq!(enc.blob_field_ids, vec![FieldId(1)]);
+            } else {
+                assert!(enc.blob_field_ids.is_empty());
+            }
+        }
+
+        // 5. 8 compressible fields (3 KiB each = 24 KiB > 16 KiB cap) spill cleanly and round-trip.
+        let mut many = BTreeMap::new();
+        for i in 1..=8u16 {
+            many.insert(FieldId(i), CanonicalValue::String(format!("field-{i}-").repeat(350)));
+        }
+        let enc_many = roundtrip_all(&make_row("many-16k", many, BTreeMap::new()));
+        assert!(!enc_many.blob_field_ids.is_empty());
     }
 }
