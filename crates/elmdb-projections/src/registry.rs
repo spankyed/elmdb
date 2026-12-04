@@ -1,0 +1,847 @@
+//! Unified `ProjectionRegistry` implementing `elmdb_engine::ProjectionSink<S, V>`.
+//!
+//! Dispatches coalesced per-entity & per-edge deltas by `FieldMask` / `liveness_changed`,
+//! enforces watermark-bounded chunked builds (`key <= built_up_to || key > high_water`),
+//! and drives unified `rebuild()`, `check()`, `index_status()`, and `stats()`.
+
+use std::sync::Arc;
+
+use elmdb_engine::{
+    CompiledSchema, EdgeDelta, Engine, EntityDelta, EntityKey, IndexDef, IndexId, IndexKind, MaintReceipt, PackedRow,
+    ProjectionSink, SchemaDiff, SystemDbs, max_type_key, read_packed_row, scan_type_keys, scan_type_keys_in_range,
+};
+use elmdb_storage::{
+    Clock, DbFlags, GatedWriteTxn, KvCursor, KvRead, KvStore, LockScopeId, MetaLock, SubDbHandle, Vfs,
+};
+use elmdb_wire::{ElmdbError, ErrorCode, Result};
+use rustc_hash::FxHashMap;
+
+use crate::order::{self, CollatorCache};
+use crate::state::{
+    BuildState, CheckReport, DEFAULT_BUILD_CHUNK, IndexMismatch, IndexStatus, KvMut, MemCheckTxn, ProjectionStats,
+    delete_build_state, diff_subdb_against_expected, list_persisted_state_ids, read_build_state, write_build_state,
+};
+use crate::{rank, text, trigram, value};
+
+/// Consecutive non-deterministic, non-`MapFull` build failures on the same cursor position before
+/// an index transitions to `BuildState::Degraded` so background maintenance never wedges forever.
+pub const MAX_NON_DETERMINISTIC_BUILD_RETRIES: u8 = 3;
+
+/// Optional extension hook allowing sibling crates (`elmdb-vec`, Push PageRank) to register
+/// directly into `ProjectionRegistry` under the exact same `BuildState` / `check()` / `rebuild()` lifecycle.
+pub trait ExternalProjection<S: KvStore, V: Vfs>: Send + Sync {
+    fn handles(&self, kind: &IndexKind) -> bool;
+
+    fn apply_entity_delta(
+        &self,
+        txn: &mut GatedWriteTxn<'_, S, V>,
+        schema: &CompiledSchema,
+        dbs: &SystemDbs,
+        def: &IndexDef,
+        db: SubDbHandle,
+        delta: &EntityDelta,
+    ) -> Result<()>;
+
+    fn apply_edge_delta(
+        &self,
+        txn: &mut GatedWriteTxn<'_, S, V>,
+        schema: &CompiledSchema,
+        dbs: &SystemDbs,
+        def: &IndexDef,
+        db: SubDbHandle,
+        delta: &EdgeDelta,
+    ) -> Result<()>;
+
+    fn on_index_added(
+        &self,
+        txn: &mut GatedWriteTxn<'_, S, V>,
+        schema: &CompiledSchema,
+        dbs: &SystemDbs,
+        def: &IndexDef,
+        db: SubDbHandle,
+    ) -> Result<BuildState>;
+
+    fn rebuild_index(
+        &self,
+        txn: &mut GatedWriteTxn<'_, S, V>,
+        schema: &CompiledSchema,
+        dbs: &SystemDbs,
+        def: &IndexDef,
+        db: SubDbHandle,
+    ) -> Result<()>;
+
+    fn check_index(
+        &self,
+        txn: &S::RoTxn<'_>,
+        schema: &CompiledSchema,
+        dbs: &SystemDbs,
+        def: &IndexDef,
+        db: Option<SubDbHandle>,
+    ) -> Result<Vec<IndexMismatch>>;
+}
+
+/// Controls whether newly added indexes over existing data initialize in watermark `Building` mode
+/// (default — zero `set_schema` write-lock stall!) or build synchronously inside `set_schema`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BuildPolicy {
+    #[default]
+    DeferredWatermark,
+    EagerInSchemaChange,
+}
+
+/// Single authoritative projection registry for elmdb v2.
+pub struct ProjectionRegistry<S: KvStore, V: Vfs> {
+    collators: Arc<CollatorCache>,
+    build_policy: BuildPolicy,
+    externals: Vec<Arc<dyn ExternalProjection<S, V>>>,
+    build_failures: MetaLock<FxHashMap<(IndexId, EntityKey), u8>>,
+}
+
+impl<S: KvStore, V: Vfs> Default for ProjectionRegistry<S, V> {
+    fn default() -> Self {
+        Self::new(BuildPolicy::DeferredWatermark)
+    }
+}
+
+impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
+    pub fn new(build_policy: BuildPolicy) -> Self {
+        Self {
+            collators: Arc::new(CollatorCache::default()),
+            build_policy,
+            externals: Vec::new(),
+            build_failures: MetaLock::new_in_scope(LockScopeId::fresh(), FxHashMap::default()),
+        }
+    }
+
+    pub fn with_external(mut self, ext: Arc<dyn ExternalProjection<S, V>>) -> Self {
+        self.externals.push(ext);
+        self
+    }
+
+    pub fn collators(&self) -> &Arc<CollatorCache> {
+        &self.collators
+    }
+
+    fn clear_build_failures(&self, index_id: IndexId) {
+        self.build_failures.lock().retain(|&(id, _), _| id != index_id);
+    }
+
+    fn record_non_deterministic_failure(&self, index_id: IndexId, cursor: EntityKey) -> u8 {
+        let mut map = self.build_failures.lock();
+        let entry = map.entry((index_id, cursor)).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    /// Computes the effective `BuildState` for `def` in snapshot `txn`, deriving
+    /// `BuildState::Rebuilding` whenever an `Order` index's persisted ICU collator stamp no longer
+    /// matches the current binary's ICU/CLDR stamp (even on read-only handles!).
+    pub fn effective_build_state<C: Clock>(
+        &self,
+        txn: &S::RoTxn<'_>,
+        engine: &Engine<S, V, C>,
+        dbs: &SystemDbs,
+        def: &IndexDef,
+    ) -> Result<BuildState> {
+        let state = read_build_state(txn, dbs, def.id)?.unwrap_or(BuildState::Ready);
+        if let IndexKind::Order { locale, .. } = &def.kind
+            && matches!(state, BuildState::Ready | BuildState::Building { .. })
+        {
+            let cached = self.collators.get_or_build(locale)?;
+            let matched = match engine.gate().open_subdb_ro(txn, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                Some(db) => order::stamp_matches(txn, db, &cached)?,
+                None => false,
+            };
+            if !matched {
+                let hw = max_type_key(txn, dbs, def.type_id)?.unwrap_or(EntityKey(0));
+                return Ok(BuildState::Rebuilding { built_up_to: EntityKey(0), high_water: hw });
+            }
+        }
+        Ok(state)
+    }
+
+    /// Scans `Order` indexes on writable DB open and transitions any index whose persisted ICU
+    /// collator stamp no longer matches to `BuildState::Rebuilding` (zero write lock / fsync when
+    /// all stamps already match!).
+    pub fn mark_mismatched_order_indexes_rebuilding<C: Clock>(&self, engine: &Engine<S, V, C>) -> Result<()> {
+        let mut any_mismatched = false;
+        {
+            let (ro, schema) = engine.begin_read_pinned()?;
+            let dbs = engine.dbs();
+            for def in &schema.indexes {
+                if let IndexKind::Order { locale, .. } = &def.kind {
+                    let state = read_build_state(&ro, &dbs, def.id)?.unwrap_or(BuildState::Ready);
+                    if matches!(state, BuildState::Ready | BuildState::Building { .. }) {
+                        let cached = self.collators.get_or_build(locale)?;
+                        let matched =
+                            match engine.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                                Some(db) => order::stamp_matches(&ro, db, &cached)?,
+                                None => false,
+                            };
+                        if !matched {
+                            any_mismatched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !any_mismatched {
+            return Ok(());
+        }
+        let _ = engine.run_maintenance_write_opt(|txn, schema, dbs| {
+            let mut changed = false;
+            for def in &schema.indexes {
+                if let IndexKind::Order { locale, .. } = &def.kind {
+                    let state = read_build_state(txn, dbs, def.id)?.unwrap_or(BuildState::Ready);
+                    if matches!(state, BuildState::Ready | BuildState::Building { .. }) {
+                        let cached = self.collators.get_or_build(locale)?;
+                        let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                        if !order::stamp_matches(txn, db, &cached)? {
+                            let hw = max_type_key(txn, dbs, def.type_id)?.unwrap_or(EntityKey(0));
+                            write_build_state(
+                                txn,
+                                dbs,
+                                def.id,
+                                &BuildState::Rebuilding { built_up_to: EntityKey(0), high_water: hw },
+                            )?;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed { Ok(Some(())) } else { Ok(None) }
+        })?;
+        Ok(())
+    }
+
+    fn find_external(&self, kind: &IndexKind) -> Option<&Arc<dyn ExternalProjection<S, V>>> {
+        self.externals.iter().find(|e| e.handles(kind))
+    }
+
+    fn live_view(row: Option<&PackedRow>) -> Option<&PackedRow> {
+        row.filter(|r| !r.header.is_trashed())
+    }
+
+    /// Applies one entity's `(before, after)` live-row delta to a built-in projection.
+    fn apply_builtin_delta<W: KvMut>(
+        &self,
+        txn: &mut W,
+        dbs: &SystemDbs,
+        def: &IndexDef,
+        db: SubDbHandle,
+        key: EntityKey,
+        pair: (Option<&PackedRow>, Option<&PackedRow>),
+    ) -> Result<()> {
+        let live_before = Self::live_view(pair.0);
+        let live_after = Self::live_view(pair.1);
+        if live_before.is_none() && live_after.is_none() {
+            return Ok(());
+        }
+        match &def.kind {
+            IndexKind::Value { fields, unique } => value::apply_delta(
+                txn,
+                dbs,
+                value::ValueIndexSpec { db, index_name: &def.name, fields, unique: *unique },
+                key,
+                live_before,
+                live_after,
+            ),
+            IndexKind::Order { field, locale } => {
+                let cached = self.collators.get_or_build(locale)?;
+                order::apply_delta(txn, db, &cached, *field, key, live_before, live_after)
+            }
+            IndexKind::Text { fields } => text::apply_delta(txn, db, fields, None, key, live_before, live_after),
+            IndexKind::Trigram { fields } => trigram::apply_delta(txn, db, fields, key, live_before, live_after),
+            IndexKind::Vector { .. } | IndexKind::Rank { .. } => Ok(()),
+        }
+    }
+
+    fn rebuild_into_subdb(
+        &self,
+        txn: &mut GatedWriteTxn<'_, S, V>,
+        schema: &CompiledSchema,
+        dbs: &SystemDbs,
+        def: &IndexDef,
+        db: SubDbHandle,
+    ) -> Result<()> {
+        if let Some(ext) = self.find_external(&def.kind) {
+            ext.rebuild_index(txn, schema, dbs, def, db)?;
+        } else if let IndexKind::Rank { relations, weighted } = &def.kind {
+            rank::rebuild_in_txn(txn, dbs, db, def.type_id, relations, *weighted, true)?;
+        } else {
+            if let IndexKind::Order { locale, .. } = &def.kind {
+                let cached = self.collators.get_or_build(locale)?;
+                order::write_stamp(txn, db, &cached)?;
+            }
+            let keys = scan_type_keys(txn, dbs, def.type_id)?;
+            for ek in keys {
+                if let Some(row) = read_packed_row(txn, dbs, ek)? {
+                    self.apply_builtin_delta(txn, dbs, def, db, ek, (None, Some(&row)))?;
+                }
+            }
+        }
+        write_build_state(txn, dbs, def.id, &BuildState::Ready)?;
+        Ok(())
+    }
+
+    fn rebuild_single_ping_pong<C: Clock>(&self, engine: &Engine<S, V, C>, index_id: IndexId) -> Result<MaintReceipt> {
+        let ((), mr) = engine.swap_index_slot(index_id, |txn, schema, dbs, _old_db, staging_db| {
+            let def = schema
+                .index_by_id(index_id)
+                .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0)))?;
+            self.rebuild_into_subdb(txn, schema, dbs, def, staging_db)
+        })?;
+        self.clear_build_failures(index_id);
+        Ok(mr)
+    }
+
+    fn transition_index_state_if_active<C: Clock>(
+        &self,
+        engine: &Engine<S, V, C>,
+        index_id: IndexId,
+        new_state: &BuildState,
+    ) -> Result<Option<MaintReceipt>> {
+        let committed = engine.run_maintenance_write_opt(|txn, schema, dbs| {
+            if schema.index_by_id(index_id).is_none() {
+                return Ok(None);
+            }
+            write_build_state(txn, dbs, index_id, new_state)?;
+            Ok(Some(()))
+        })?;
+        Ok(committed.map(|((), mr)| mr))
+    }
+
+    /// Advances watermark-bounded builds (or ping-pong rebuilds) by up to `chunk_size` entities across
+    /// the first `Rebuilding` or `Building` index. Returns `true` if work was performed.
+    pub fn drive_build_chunk<C: Clock>(&self, engine: &Engine<S, V, C>, chunk_size: usize) -> Result<bool> {
+        Ok(self.drive_build_chunk_with_receipt(engine, chunk_size)?.is_some())
+    }
+
+    /// Like `drive_build_chunk`, returning `Some(maint_receipt)` when a chunk or ping-pong rebuild
+    /// committed and `None` without bumping `maint_seq` if no `Building`/`Rebuilding` index remains.
+    pub fn drive_build_chunk_with_receipt<C: Clock>(
+        &self,
+        engine: &Engine<S, V, C>,
+        chunk_size: usize,
+    ) -> Result<Option<MaintReceipt>> {
+        // Fast lock-free RO pre-check so idle calls never acquire the write lock or fsync!
+        let mut rebuilding_ids: Vec<IndexId> = Vec::new();
+        let mut has_building = false;
+        {
+            let (ro, schema) = engine.begin_read_pinned()?;
+            let dbs = engine.dbs();
+            for def in &schema.indexes {
+                match self.effective_build_state(&ro, engine, &dbs, def)? {
+                    BuildState::Rebuilding { .. } => rebuilding_ids.push(def.id),
+                    BuildState::Building { .. } => {
+                        has_building = true;
+                    }
+                    BuildState::Ready | BuildState::Degraded { .. } | BuildState::Failed { .. } => {}
+                }
+            }
+        }
+        for idx_id in rebuilding_ids {
+            match self.rebuild_single_ping_pong(engine, idx_id) {
+                Ok(mr) => return Ok(Some(mr)),
+                Err(err) if err.code == ErrorCode::UnknownIndex => {
+                    // Index was concurrently dropped by `set_schema`; continue to the next rebuilding index!
+                    continue;
+                }
+                Err(err) if is_deterministic_build_failure(err.code) => {
+                    self.clear_build_failures(idx_id);
+                    return self.transition_index_state_if_active(
+                        engine,
+                        idx_id,
+                        &BuildState::Failed { code: err.code, message: err.message },
+                    );
+                }
+                Err(err) if err.is_map_full() => return Err(err),
+                Err(err) => {
+                    let failures = self.record_non_deterministic_failure(idx_id, EntityKey(0));
+                    if failures >= MAX_NON_DETERMINISTIC_BUILD_RETRIES {
+                        self.clear_build_failures(idx_id);
+                        return self.transition_index_state_if_active(
+                            engine,
+                            idx_id,
+                            &BuildState::Degraded { code: err.code, message: err.message },
+                        );
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        if !has_building {
+            return Ok(None);
+        }
+        let chunk = chunk_size.max(1);
+        let committed = engine.run_maintenance_write_opt(|txn, schema, dbs| {
+            for def in &schema.indexes {
+                let Some(state) = read_build_state(txn, dbs, def.id)? else {
+                    continue;
+                };
+                let BuildState::Building { built_up_to, high_water } = state else {
+                    continue;
+                };
+                if built_up_to >= high_water {
+                    self.clear_build_failures(def.id);
+                    write_build_state(txn, dbs, def.id, &BuildState::Ready)?;
+                    return Ok(Some(()));
+                }
+
+                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let after = if built_up_to.0 == 0 { None } else { Some(built_up_to) };
+                let batch_keys = scan_type_keys_in_range(txn, dbs, def.type_id, after, Some(high_water), chunk)?;
+                if batch_keys.is_empty() {
+                    self.clear_build_failures(def.id);
+                    write_build_state(txn, dbs, def.id, &BuildState::Ready)?;
+                    return Ok(Some(()));
+                }
+
+                let last_key = *batch_keys.last().expect("non-empty");
+                // Run the chunk inside a savepoint so a UniqueViolation or transient failure rolls
+                // back partial writes cleanly before updating `BuildState`.
+                let chunk_res: Result<()> = txn.with_savepoint(|sp| {
+                    for &ek in &batch_keys {
+                        if let Some(row) = read_packed_row(sp, dbs, ek)? {
+                            if row.header.is_trashed() {
+                                continue;
+                            }
+                            if let Some(ext) = self.find_external(&def.kind) {
+                                let delta = EntityDelta {
+                                    key: ek,
+                                    type_id: def.type_id,
+                                    before: None,
+                                    after: Some(row),
+                                    changed_fields: def.field_mask(),
+                                    liveness_changed: true,
+                                };
+                                ext.apply_entity_delta(sp, schema, dbs, def, db, &delta)?;
+                            } else {
+                                self.apply_builtin_delta(sp, dbs, def, db, ek, (None, Some(&row)))?;
+                            }
+                        }
+                    }
+                    Ok(())
+                });
+
+                match chunk_res {
+                    Ok(()) => {
+                        self.clear_build_failures(def.id);
+                        let next_state = if batch_keys.len() < chunk || last_key >= high_water {
+                            BuildState::Ready
+                        } else {
+                            BuildState::Building { built_up_to: last_key, high_water }
+                        };
+                        write_build_state(txn, dbs, def.id, &next_state)?;
+                    }
+                    Err(err) if is_deterministic_build_failure(err.code) => {
+                        self.clear_build_failures(def.id);
+                        write_build_state(
+                            txn,
+                            dbs,
+                            def.id,
+                            &BuildState::Failed { code: err.code, message: err.message },
+                        )?;
+                    }
+                    // Propagate `MapFull` / `StorageFull` immediately so `retry_on_map_full()` can
+                    // auto-grow without counting against the non-deterministic retry budget.
+                    Err(err) if err.is_map_full() => return Err(err),
+                    Err(err) => {
+                        let failures = self.record_non_deterministic_failure(def.id, built_up_to);
+                        if failures >= MAX_NON_DETERMINISTIC_BUILD_RETRIES {
+                            self.clear_build_failures(def.id);
+                            write_build_state(
+                                txn,
+                                dbs,
+                                def.id,
+                                &BuildState::Degraded { code: err.code, message: err.message },
+                            )?;
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
+                return Ok(Some(()));
+            }
+            Ok(None)
+        })?;
+        Ok(committed.map(|((), mr)| mr))
+    }
+
+    /// Drives all watermark-bounded background builds to completion (chunked by `DEFAULT_BUILD_CHUNK`).
+    pub fn drain_all_builds<C: Clock>(&self, engine: &Engine<S, V, C>) -> Result<usize> {
+        let mut chunks = 0usize;
+        while self.drive_build_chunk(engine, DEFAULT_BUILD_CHUNK)? {
+            chunks += 1;
+        }
+        Ok(chunks)
+    }
+
+    /// Rebuilds one index (or all indexes when `target == None`) from scratch into a fresh staging
+    /// `SubDbSlot` via atomic ping-pong `swap_index_slot` (leaving the live slot intact on failure!).
+    pub fn rebuild<C: Clock>(&self, engine: &Engine<S, V, C>, target: Option<IndexId>) -> Result<usize> {
+        Ok(self.rebuild_with_receipt(engine, target)?.0)
+    }
+
+    /// Like `rebuild`, also returning the atomic `MaintReceipt` captured inside the final slot-swap txn.
+    pub fn rebuild_with_receipt<C: Clock>(
+        &self,
+        engine: &Engine<S, V, C>,
+        target: Option<IndexId>,
+    ) -> Result<(usize, MaintReceipt)> {
+        if let Some(tid) = target {
+            let mr = self.rebuild_single_ping_pong(engine, tid)?;
+            return Ok((1, mr));
+        }
+        let (snap_epoch, index_ids): (u64, Vec<IndexId>) = {
+            let (_ro, schema) = engine.begin_read_pinned()?;
+            (schema.epoch, schema.indexes.iter().map(|d| d.id).collect())
+        };
+        let mut count = 0usize;
+        let mut last_mr: Option<MaintReceipt> = None;
+        for id in index_ids {
+            match self.rebuild_single_ping_pong(engine, id) {
+                Ok(mr) => {
+                    count += 1;
+                    last_mr = Some(mr);
+                }
+                Err(err) if err.code == ErrorCode::UnknownIndex && engine.schema().epoch != snap_epoch => {
+                    // Index was concurrently dropped by `set_schema` during a full rebuild.
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if let Some(mr) = last_mr {
+            Ok((count, mr))
+        } else {
+            let ((), mr) = engine.run_maintenance_write(|_, _, _| Ok(()))?;
+            Ok((0, mr))
+        }
+    }
+
+    /// Differential verifier proving `derived == rebuild(primary)` byte-for-byte for every Ready index!
+    pub fn check<C: Clock>(&self, engine: &Engine<S, V, C>, target: Option<IndexId>) -> Result<CheckReport> {
+        let (txn, schema) = engine.begin_read_pinned()?;
+        let dbs = engine.dbs();
+        let mut report = CheckReport::default();
+
+        let mut found_target = false;
+        for def in &schema.indexes {
+            if let Some(tid) = target
+                && def.id != tid
+            {
+                continue;
+            }
+            found_target = true;
+            let state = self.effective_build_state(&txn, engine, &dbs, def)?;
+            if !state.is_ready() {
+                report.mismatches.push(IndexMismatch {
+                    index_id: def.id,
+                    index_name: def.name.clone(),
+                    detail: format!("index not ready: {state:?}"),
+                });
+                report.checked_indexes += 1;
+                continue;
+            }
+
+            let actual_db = engine.gate().open_subdb_ro(&txn, &def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            if let Some(ext) = self.find_external(&def.kind) {
+                let mut m = ext.check_index(&txn, &schema, &dbs, def, actual_db)?;
+                report.mismatches.append(&mut m);
+                report.checked_indexes += 1;
+                continue;
+            }
+            if let IndexKind::Rank { relations, weighted } = &def.kind {
+                let spec = rank::RankSpec { type_id: def.type_id, relations, weighted: *weighted };
+                let mut m = rank::check_rank(&txn, &dbs, actual_db, def.id, &def.name, spec)?;
+                report.mismatches.append(&mut m);
+                report.checked_indexes += 1;
+                continue;
+            }
+            if matches!(def.kind, IndexKind::Vector { .. }) {
+                report.mismatches.push(IndexMismatch {
+                    index_id: def.id,
+                    index_name: def.name.clone(),
+                    detail: "vector index cannot be verified: no ExternalProjection registered for Vector".into(),
+                });
+                report.checked_indexes += 1;
+                continue;
+            }
+
+            // Rebuild into an isolated in-memory overlay using the exact same projection apply code.
+            let synth_handle = SubDbHandle::from_raw(u32::MAX);
+            let mut overlay = MemCheckTxn::new(&txn, synth_handle);
+            if let IndexKind::Order { locale, .. } = &def.kind {
+                let cached = self.collators.get_or_build(locale)?;
+                order::write_stamp(&mut overlay, synth_handle, &cached)?;
+            }
+            let keys = scan_type_keys(&txn, &dbs, def.type_id)?;
+            for ek in keys {
+                if let Some(row) = read_packed_row(&txn, &dbs, ek)? {
+                    self.apply_builtin_delta(&mut overlay, &dbs, def, synth_handle, ek, (None, Some(&row)))?;
+                }
+            }
+            let expected = overlay.into_map();
+            let mut m = diff_subdb_against_expected(&txn, actual_db, &expected, def.id, &def.name, 16)?;
+            report.mismatches.append(&mut m);
+            report.checked_indexes += 1;
+        }
+        if let Some(tid) = target
+            && !found_target
+        {
+            return Err(ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", tid.0)));
+        }
+        Ok(report)
+    }
+
+    /// Returns the effective `BuildState` status of every declared index.
+    pub fn index_status<C: Clock>(&self, engine: &Engine<S, V, C>) -> Result<Vec<IndexStatus>> {
+        let (txn, schema) = engine.begin_read_pinned()?;
+        let dbs = engine.dbs();
+        let mut out = Vec::with_capacity(schema.indexes.len());
+        for def in &schema.indexes {
+            let state = self.effective_build_state(&txn, engine, &dbs, def)?;
+            out.push(IndexStatus { index_id: def.id, name: def.name.clone(), slot: def.slot, state });
+        }
+        Ok(out)
+    }
+
+    /// Streaming sub-DB key/value byte statistics across every declared index (O(1) RAM!).
+    pub fn stats<C: Clock>(&self, engine: &Engine<S, V, C>) -> Result<Vec<ProjectionStats>> {
+        let (txn, schema) = engine.begin_read_pinned()?;
+        let mut out = Vec::with_capacity(schema.indexes.len());
+        for def in &schema.indexes {
+            let mut entry_count = 0u64;
+            let mut key_bytes = 0u64;
+            let mut value_bytes = 0u64;
+            if let Some(db) = engine.gate().open_subdb_ro(&txn, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                let mut cur = txn.cursor(db)?;
+                let mut step = cur.first()?;
+                while let Some((k, v)) = step {
+                    entry_count += 1;
+                    key_bytes += k.len() as u64;
+                    value_bytes += v.len() as u64;
+                    step = cur.next()?;
+                }
+            }
+            out.push(ProjectionStats {
+                index_id: def.id,
+                name: def.name.clone(),
+                slot: def.slot,
+                entry_count,
+                key_bytes,
+                value_bytes,
+            });
+        }
+        Ok(out)
+    }
+}
+
+impl<S: KvStore, V: Vfs> ProjectionSink<S, V> for ProjectionRegistry<S, V> {
+    fn apply_deltas(
+        &self,
+        txn: &mut GatedWriteTxn<'_, S, V>,
+        schema: &CompiledSchema,
+        dbs: &SystemDbs,
+        entity_deltas: &[EntityDelta],
+        edge_deltas: &[EdgeDelta],
+    ) -> Result<()> {
+        if entity_deltas.is_empty() && edge_deltas.is_empty() {
+            return Ok(());
+        }
+
+        // Dispatch coalesced entity deltas via `TypeId` + `FieldMask` / `liveness_changed`.
+        for def in &schema.indexes {
+            if let IndexKind::Rank { relations, weighted } = &def.kind {
+                let state = read_build_state(txn, dbs, def.id)?.unwrap_or(BuildState::Ready);
+                if state.is_ready() {
+                    let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                    let spec = rank::RankSpec { type_id: def.type_id, relations, weighted: *weighted };
+                    rank::apply_deltas(txn, dbs, db, spec, entity_deltas, edge_deltas)?;
+                }
+                continue;
+            }
+            let mask = def.field_mask();
+            let mut state_opt: Option<BuildState> = None;
+
+            // Collect matching deltas for this index so unique Value indexes can run two-pass
+            // (all removals before all insertions), making intra-batch swaps and destroy+restore order-independent!
+            let mut matched: Vec<&EntityDelta> = Vec::new();
+            for delta in entity_deltas {
+                if delta.type_id != def.type_id {
+                    continue;
+                }
+                if !delta.liveness_changed && !mask.intersects(&delta.changed_fields) {
+                    continue;
+                }
+                let state = match &state_opt {
+                    Some(s) => s,
+                    None => {
+                        let loaded = read_build_state(txn, dbs, def.id)?.unwrap_or(BuildState::Ready);
+                        state_opt = Some(loaded);
+                        state_opt.as_ref().expect("set")
+                    }
+                };
+                if !state.should_apply_foreground(delta.key) {
+                    continue;
+                }
+                matched.push(delta);
+            }
+            if matched.is_empty() {
+                continue;
+            }
+            let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+
+            if let IndexKind::Order { locale, .. } = &def.kind {
+                let cached = self.collators.get_or_build(locale)?;
+                if !order::stamp_matches(txn, db, &cached)? {
+                    let hw = max_type_key(txn, dbs, def.type_id)?.unwrap_or(EntityKey(0));
+                    write_build_state(
+                        txn,
+                        dbs,
+                        def.id,
+                        &BuildState::Rebuilding { built_up_to: EntityKey(0), high_water: hw },
+                    )?;
+                    continue;
+                }
+            }
+
+            if let IndexKind::Value { fields, unique: true } = &def.kind {
+                let spec = value::ValueIndexSpec { db, index_name: &def.name, fields, unique: true };
+                for delta in &matched {
+                    value::remove_row(txn, spec, delta.key, Self::live_view(delta.before.as_ref()))?;
+                }
+                for delta in &matched {
+                    value::insert_row(txn, dbs, spec, delta.key, Self::live_view(delta.after.as_ref()))?;
+                }
+                continue;
+            }
+
+            for delta in matched {
+                if let Some(ext) = self.find_external(&def.kind) {
+                    ext.apply_entity_delta(txn, schema, dbs, def, db, delta)?;
+                } else {
+                    self.apply_builtin_delta(
+                        txn,
+                        dbs,
+                        def,
+                        db,
+                        delta.key,
+                        (delta.before.as_ref(), delta.after.as_ref()),
+                    )?;
+                }
+            }
+        }
+
+        // Dispatch edge deltas to any external edge-driven projections (e.g. Push PageRank).
+        if !edge_deltas.is_empty() {
+            for def in &schema.indexes {
+                if let Some(ext) = self.find_external(&def.kind) {
+                    let state = read_build_state(txn, dbs, def.id)?.unwrap_or(BuildState::Ready);
+                    if !state.is_ready() {
+                        continue;
+                    }
+                    let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                    for ed in edge_deltas {
+                        ext.apply_edge_delta(txn, schema, dbs, def, db, ed)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn on_schema_change(
+        &self,
+        txn: &mut GatedWriteTxn<'_, S, V>,
+        schema: &CompiledSchema,
+        dbs: &SystemDbs,
+        diff: &SchemaDiff,
+    ) -> Result<()> {
+        // Remove persisted build states for dropped indexes.
+        let persisted = list_persisted_state_ids(txn, dbs)?;
+        for id in persisted {
+            if schema.index_by_id(id).is_none() {
+                delete_build_state(txn, dbs, id)?;
+            }
+        }
+
+        // Initialize newly added indexes.
+        for &idx_id in &diff.added_indexes {
+            let Some(def) = schema.index_by_id(idx_id) else {
+                continue;
+            };
+            let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            if let Some(ext) = self.find_external(&def.kind) {
+                let state = ext.on_index_added(txn, schema, dbs, def, db)?;
+                write_build_state(txn, dbs, def.id, &state)?;
+                continue;
+            }
+            if let IndexKind::Rank { relations, weighted } = &def.kind {
+                let converge_now = self.build_policy == BuildPolicy::EagerInSchemaChange;
+                rank::rebuild_in_txn(txn, dbs, db, def.type_id, relations, *weighted, converge_now)?;
+                write_build_state(txn, dbs, def.id, &BuildState::Ready)?;
+                continue;
+            }
+            if let IndexKind::Order { locale, .. } = &def.kind {
+                let cached = self.collators.get_or_build(locale)?;
+                order::write_stamp(txn, db, &cached)?;
+            }
+            let max_key = max_type_key(txn, dbs, def.type_id)?;
+            // Unique indexes enforce a write-time integrity constraint, not a read optimization:
+            // always build them eagerly inside `set_schema` so duplicates fail `set_schema` atomically
+            // and uniqueness is enforced immediately with zero DeferredWatermark bypass window.
+            let effective_policy = if matches!(&def.kind, IndexKind::Value { unique: true, .. }) {
+                BuildPolicy::EagerInSchemaChange
+            } else {
+                self.build_policy
+            };
+            match (max_key, effective_policy) {
+                (None, _) => {
+                    write_build_state(txn, dbs, def.id, &BuildState::Ready)?;
+                }
+                (Some(hw), BuildPolicy::DeferredWatermark) => {
+                    write_build_state(
+                        txn,
+                        dbs,
+                        def.id,
+                        &BuildState::Building { built_up_to: EntityKey(0), high_water: hw },
+                    )?;
+                }
+                (Some(_), BuildPolicy::EagerInSchemaChange) => {
+                    let keys = scan_type_keys(txn, dbs, def.type_id)?;
+                    for ek in keys {
+                        if let Some(row) = read_packed_row(txn, dbs, ek)? {
+                            self.apply_builtin_delta(txn, dbs, def, db, ek, (None, Some(&row)))?;
+                        }
+                    }
+                    write_build_state(txn, dbs, def.id, &BuildState::Ready)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Allowlist of deterministic data/schema errors that genuinely fail an index build.
+/// Infrastructure and transient errors (`StorageFull`/`MapFull`, `Io`, `ResourceLimit`,
+/// `DurabilityFailed`, `Cancelled`, `Poisoned`, etc.) are NOT in this allowlist and propagate
+/// so `retry_on_map_full()` can auto-grow and transient failures never poison healthy indexes.
+fn is_deterministic_build_failure(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::UniqueViolation
+            | ErrorCode::ValidationFailed
+            | ErrorCode::InvalidSchema
+            | ErrorCode::InvalidArgument
+            | ErrorCode::EndpointMismatch
+            | ErrorCode::CardinalityViolation
+            | ErrorCode::CycleDetected
+            | ErrorCode::UnknownType
+            | ErrorCode::UnknownField
+            | ErrorCode::UnknownRelation
+            | ErrorCode::UnknownIndex
+    )
+}

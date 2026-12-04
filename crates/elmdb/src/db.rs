@@ -1,0 +1,3802 @@
+//! Unified clean-room elmdb v2 `Database` facade composing:
+//! `elmdb-lmdb` + `elmdb-engine` + `elmdb-projections` + `elmdb-vec` + `elmdb-query` + `elmdb-invalidation`.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64 as StdAtomicU64;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use rustc_hash::FxHashMap;
+
+use elmdb_engine::{
+    BatchOutcome, BeforeCommitHook, CompiledSchema, Engine, EntityKey, HookRoundSnapshot, IndexId, IndexKind,
+    MAX_HOOK_ROUNDS, RawSchema, StoredEdge, StoredRow, TxnCtx, TypeMask, check_primary_integrity, list_counters_in_txn,
+    lookup_ext_id_in_txn, read_commit_seq, read_maint_seq, read_relations_in_in_txn, read_relations_out_in_txn,
+    read_stored_row, row::decode_row_header, scan_type_keys,
+};
+use elmdb_invalidation::{
+    LiveQueryHub, MAX_BACKWARD_CLOCK_STEP_MS, NextDue, TickResult, WatchId, WatchPolicy, clamp_watch_now_ms,
+};
+use elmdb_lmdb::{LmdbConfig, LmdbStore};
+use elmdb_projections::{BuildPolicy, IndexStatus as ProjIndexStatus, ProjectionRegistry, rank};
+use elmdb_query::{EdgeDir, ExecBudgets, LogicalPlan, QueryEngine, QueryOutput};
+use elmdb_storage::locks::sync::{AtomicU64, Condvar, Mutex, Ordering};
+use elmdb_storage::{DbFlags, DurabilityMode, KvCursor, KvRead, OsVfs, SystemClock};
+use elmdb_vec::{
+    DEFAULT_DRAIN_BATCH, PENDING_BACKPRESSURE_THRESHOLD, VectorProjection, drain_pending_batch_with_receipt,
+    read_entity_embeddings, vector_health_in_txn,
+};
+use elmdb_wire::{CanonicalValue, ElmdbError, EntityTarget, ErrorCode, Result, WireOp, decode_batch};
+
+use crate::group_commit::GroupCommitQueue;
+use crate::lifecycle::{DbLifecycle, LifecycleGuard};
+use crate::protocol::{
+    BatchResult, CanonicalQueryAnswer, CanonicalQuerySpec, CanonicalRelationRow, CanonicalRow, CheckReport,
+    DatabaseStats, IndexStatus, OpenReport, QueryAnswer, QuerySpec, RelationRow, Row, Schema, SchemaChange,
+    compile_query_spec_canonical, materialize_query_answer_canonical,
+};
+
+type EngineHandle = Engine<LmdbStore, OsVfs, SystemClock>;
+
+const _: () = assert!(
+    elmdb_engine::SYSTEM_DB_COUNT + (elmdb_storage::MAX_POOLED_SLOTS as usize) < (elmdb_lmdb::DEFAULT_MAX_DBS as usize),
+    "LMDB DEFAULT_MAX_DBS must leave headroom above SYSTEM_DB_COUNT + MAX_POOLED_SLOTS"
+);
+
+const BACKUP_MARKER: &str = ".elmdb-backup";
+
+static NEXT_STAGING_NONCE: StdAtomicU64 = StdAtomicU64::new(1);
+static NEXT_DB_ID: StdAtomicU64 = StdAtomicU64::new(1);
+/// High bit tag distinguishing host `beforeCommit` hook IDs from engine Rust hook IDs.
+/// Kept at bit 48 so every hook ID stays exact within IEEE-754 JS safe integers (`< 2^53`).
+const HOST_HOOK_ID_FLAG: u64 = 1u64 << 48;
+
+/// Options controlling `Database::transact_scoped`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransactOptions {
+    /// Whether `beforeCommit` hooks fire on the outermost commit (default `true`).
+    /// Pass `false` for projection catch-up chunks that must bypass hooks.
+    pub run_before_commit: bool,
+}
+
+impl Default for TransactOptions {
+    fn default() -> Self {
+        Self { run_before_commit: true }
+    }
+}
+
+/// Entity delta record delivered to host/JS `beforeCommit` hooks.
+#[derive(Debug, Clone)]
+pub struct HostEntityDelta {
+    pub id: String,
+    pub type_name: String,
+    pub op: &'static str,
+}
+
+/// Edge delta record delivered to host/JS `beforeCommit` hooks.
+#[derive(Debug, Clone)]
+pub struct HostEdgeDelta {
+    pub rel_kind: String,
+    pub op: &'static str,
+    pub source_id: String,
+    pub target_id: String,
+}
+
+/// Per-round delta payload delivered to host/JS `beforeCommit` hooks (with pending `commit_seq`).
+#[derive(Debug, Clone)]
+pub struct HostHookDelta {
+    pub commit_seq: u64,
+    pub entities: Vec<HostEntityDelta>,
+    pub edges: Vec<HostEdgeDelta>,
+}
+
+/// Host/JS synchronous `beforeCommit` callback invoked while the active transaction savepoint is parked
+/// on the calling thread, allowing full RYOW `get`, `query`, `next_counter`, and `pending_commit_seq`.
+pub type HostBeforeCommitFn = Arc<dyn Fn(&HostHookDelta) -> Result<Option<Vec<u8>>> + Send + Sync>;
+
+struct RegisteredHostHook {
+    id: u64,
+    wants: TypeMask,
+    callback: HostBeforeCommitFn,
+}
+
+type ScopedCommitMeta = (u64, elmdb_storage::CommitReceipt);
+
+#[derive(Debug, Clone, Copy)]
+struct MapFullGrowInfo {
+    map_size_before: usize,
+    hooks_invoked: bool,
+}
+
+struct ActiveTxnSlot {
+    ctx: Option<TxnCtx<'static, LmdbStore, OsVfs, SystemClock>>,
+    commit_seq: Option<u64>,
+    depth: usize,
+    map_full_count: u64,
+    hooks_invoked: bool,
+}
+
+impl ActiveTxnSlot {
+    fn record_result<T>(&mut self, res: Result<T>) -> Result<T> {
+        if let Err(ref err) = res
+            && err.is_map_full()
+        {
+            self.map_full_count = self.map_full_count.saturating_add(1);
+        }
+        res
+    }
+}
+
+elmdb_storage::locks::sync::thread_local! {
+    static ACTIVE_TXNS: RefCell<FxHashMap<u64, ActiveTxnSlot>> = RefCell::new(FxHashMap::default());
+}
+
+#[inline]
+fn try_with_active_txns<R>(f: impl FnOnce(&RefCell<FxHashMap<u64, ActiveTxnSlot>>) -> R) -> Option<R> {
+    #[cfg(not(any(loom, shuttle)))]
+    return ACTIVE_TXNS.try_with(f).ok();
+    #[cfg(any(loom, shuttle))]
+    Some(ACTIVE_TXNS.with(f))
+}
+
+/// Default periodic sync interval for `DurabilityMode::Grouped` (`250 ms`).
+pub const DEFAULT_GROUP_COMMIT_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Options for opening a `Database`.
+#[derive(Debug, Clone)]
+pub struct OpenOptions {
+    pub read_only: bool,
+    pub durability: DurabilityMode,
+    pub build_policy: BuildPolicy,
+    pub map_size: Option<usize>,
+    pub max_dbs: Option<u32>,
+    pub max_readers: Option<u32>,
+    pub plan_cache_capacity: usize,
+    pub watch_turn_slice_ms: u64,
+    /// Periodic durability sync interval when `durability == DurabilityMode::Grouped` (`Duration::ZERO` disables timer).
+    pub group_commit_interval: Duration,
+    /// Optional minimum retained freelist bytes ceiling in `Grouped` mode (`max(min, file_size / 4)`).
+    pub freelist_backpressure_min_bytes: Option<u64>,
+}
+
+impl Default for OpenOptions {
+    fn default() -> Self {
+        Self {
+            read_only: false,
+            durability: DurabilityMode::Strict,
+            build_policy: BuildPolicy::DeferredWatermark,
+            map_size: None,
+            max_dbs: None,
+            max_readers: None,
+            plan_cache_capacity: elmdb_query::DEFAULT_PLAN_CACHE_CAP,
+            watch_turn_slice_ms: elmdb_invalidation::DEFAULT_TURN_SLICE_MS,
+            group_commit_interval: DEFAULT_GROUP_COMMIT_INTERVAL,
+            freelist_backpressure_min_bytes: None,
+        }
+    }
+}
+
+struct GroupedSyncWorker {
+    mu: Arc<Mutex<bool>>,
+    cv: Arc<Condvar>,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl GroupedSyncWorker {
+    fn start(lifecycle: Weak<DbLifecycle<EngineHandle>>, interval: Duration) -> Option<Self> {
+        let mu = Arc::new(Mutex::new(false));
+        let cv = Arc::new(Condvar::new());
+        let t_mu = Arc::clone(&mu);
+        let t_cv = Arc::clone(&cv);
+        let builder = std::thread::Builder::new().name("elmdb-group-sync".into());
+        let handle = builder
+            .spawn(move || {
+                loop {
+                    {
+                        let guard = t_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if *guard {
+                            break;
+                        }
+                        let (guard, _) =
+                            t_cv.wait_timeout(guard, interval).unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if *guard {
+                            break;
+                        }
+                    }
+                    let Some(lc) = lifecycle.upgrade() else {
+                        break;
+                    };
+                    let Ok(eng) = lc.enter_op() else {
+                        break;
+                    };
+                    match eng.gate().has_unsynced_commits() {
+                        Ok(true) => {
+                            if eng.sync().is_err() {
+                                // Gate is now poisoned; stop periodic syncs cleanly.
+                                break;
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(_) => break,
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { mu, cv, handle: Mutex::new(Some(handle)) })
+    }
+
+    fn signal_stop(&self) {
+        let mut stopped = self.mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *stopped = true;
+        self.cv.notify_all();
+    }
+
+    fn join(&self) {
+        if let Some(handle) = self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn shutdown(&self, join: bool) {
+        self.signal_stop();
+        if join {
+            self.join();
+        }
+    }
+}
+
+impl Drop for GroupedSyncWorker {
+    fn drop(&mut self) {
+        self.shutdown(true);
+    }
+}
+
+/// Controls what target directories `backup_into` is permitted to overwrite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupInto {
+    /// Only into a non-existent or empty directory.
+    New,
+    /// Into a non-existent, empty, or previously created elmdb backup directory (`.elmdb-backup`).
+    Backups,
+}
+
+/// Primary entity or relation record yielded sequentially by [`Database::visit_primary`].
+#[derive(Debug, Clone)]
+pub enum PrimaryRecord {
+    Entity(StoredRow),
+    Relation(StoredEdge),
+}
+
+/// Unified embedded elmdb v2 database handle (thread-safe, MVCC lock-free reads, serialized writes).
+///
+/// Holding `engine` inside `DbLifecycle<EngineHandle>` with a `SeqCst` handshake + `Condvar` drain
+/// guarantees `close()` / `close_at_exit()` drops `LmdbStore` (`mdb_env_close`) deterministically
+/// once active operations drain, releasing macOS LMDB named POSIX semaphores.
+pub struct Database {
+    id: u64,
+    lifecycle: Arc<DbLifecycle<EngineHandle>>,
+    grouped_sync: Option<GroupedSyncWorker>,
+    registry: Arc<ProjectionRegistry<LmdbStore, OsVfs>>,
+    query_engine: QueryEngine,
+    hub: LiveQueryHub,
+    last_watch_now_ms: AtomicU64,
+    host_hooks: Mutex<Vec<RegisteredHostHook>>,
+    next_host_hook_id: AtomicU64,
+    strict_group_queue: GroupCommitQueue<Vec<WireOp>, Result<BatchOutcome>>,
+    dir: PathBuf,
+    read_only: bool,
+    open_report: OpenReport,
+}
+
+type OpGuard<'a> = LifecycleGuard<'a, EngineHandle>;
+
+struct DirCleanupGuard(Option<PathBuf>);
+impl DirCleanupGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for DirCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+impl Database {
+    /// Opens an existing database or creates a new one in `dir`.
+    pub fn open(dir: impl AsRef<Path>, opts: OpenOptions) -> Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        if opts.read_only && !dir.join("data.mdb").exists() {
+            return Err(ElmdbError::new(
+                ErrorCode::NoDatabase,
+                format!("no elmdb database found at '{}'", dir.display()),
+            ));
+        }
+
+        let mut lmdb_cfg = LmdbConfig {
+            read_only: opts.read_only,
+            no_sync: opts.durability != DurabilityMode::Strict,
+            ..Default::default()
+        };
+        if let Some(ms) = opts.map_size {
+            lmdb_cfg.map_size = ms;
+        }
+        if let Some(md) = opts.max_dbs {
+            lmdb_cfg.max_dbs = md;
+        }
+        if let Some(mr) = opts.max_readers {
+            lmdb_cfg.max_readers = mr;
+        }
+        let boot_id = elmdb_lmdb::platform_boot_id();
+        let store = LmdbStore::open_for_durability(&dir, lmdb_cfg, boot_id, opts.durability)?;
+        let registry = Arc::new(ProjectionRegistry::new(opts.build_policy).with_external(Arc::new(VectorProjection)));
+        let (engine, report) = Engine::open_with_options(
+            store,
+            OsVfs::with_boot_id(boot_id),
+            SystemClock::default(),
+            dir.clone(),
+            opts.durability,
+            Arc::clone(&registry) as _,
+            opts.read_only,
+        )?;
+        if let Some(min_bytes) = opts.freelist_backpressure_min_bytes {
+            engine.gate().set_freelist_backpressure_min_bytes(min_bytes);
+        }
+        if !opts.read_only {
+            registry.mark_mismatched_order_indexes_rebuilding(&engine)?;
+        }
+        let hub = LiveQueryHub::from_engine(&engine, opts.watch_turn_slice_ms)?;
+        let lifecycle = Arc::new(DbLifecycle::new(engine));
+        let grouped_sync =
+            if !opts.read_only && opts.durability == DurabilityMode::Grouped && !opts.group_commit_interval.is_zero() {
+                GroupedSyncWorker::start(Arc::downgrade(&lifecycle), opts.group_commit_interval)
+            } else {
+                None
+            };
+
+        Ok(Self {
+            id: NEXT_DB_ID.fetch_add(1, Ordering::Relaxed),
+            lifecycle,
+            grouped_sync,
+            registry,
+            query_engine: QueryEngine::new(opts.plan_cache_capacity),
+            hub,
+            last_watch_now_ms: AtomicU64::new(0),
+            host_hooks: Mutex::new(Vec::new()),
+            next_host_hook_id: AtomicU64::new(1),
+            strict_group_queue: GroupCommitQueue::new(),
+            dir,
+            read_only: opts.read_only,
+            open_report: OpenReport::from(&report),
+        })
+    }
+
+    #[inline]
+    fn observe_watch_clock(&self, now_ms: u64) {
+        let clamped = clamp_watch_now_ms(now_ms);
+        let mut prev = self.last_watch_now_ms.load(Ordering::Relaxed);
+        loop {
+            let next =
+                if prev.saturating_sub(clamped) <= MAX_BACKWARD_CLOCK_STEP_MS { prev.max(clamped) } else { clamped };
+            if next == prev {
+                break;
+            }
+            match self.last_watch_now_ms.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    #[inline]
+    fn watch_clock_ms(&self) -> u64 {
+        self.last_watch_now_ms.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn enter_op(&self) -> Result<OpGuard<'_>> {
+        self.lifecycle.enter_op()
+    }
+
+    #[inline]
+    fn require_writable(&self) -> Result<()> {
+        if self.read_only {
+            return Err(ElmdbError::new(ErrorCode::ReadOnly, "database was opened read-only"));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn has_active_txn(&self) -> bool {
+        try_with_active_txns(|m| m.try_borrow().map_or(true, |map| map.contains_key(&self.id))).unwrap_or(false)
+    }
+
+    #[inline]
+    fn has_other_active_txn(&self) -> bool {
+        try_with_active_txns(|m| m.try_borrow().is_ok_and(|map| map.keys().any(|&other_id| other_id != self.id)))
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    fn forbid_cross_db_write(&self, op_name: &str) -> Result<()> {
+        if self.has_other_active_txn() {
+            return Err(ElmdbError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "'{op_name}' cannot write to a different Database while an active transact() or beforeCommit hook is open on this thread"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn forbid_inside_txn(&self, op_name: &str) -> Result<()> {
+        if self.has_active_txn() {
+            return Err(ElmdbError::new(
+                ErrorCode::InvalidArgument,
+                format!("'{op_name}' cannot be called inside an active transact() or beforeCommit hook"),
+            ));
+        }
+        self.forbid_cross_db_write(op_name)
+    }
+
+    fn with_active_ctx<R>(
+        &self,
+        f: impl FnOnce(&TxnCtx<'static, LmdbStore, OsVfs, SystemClock>) -> Result<R>,
+    ) -> Result<R> {
+        ACTIVE_TXNS.with(|m| {
+            let map = m.try_borrow().map_err(|_| {
+                ElmdbError::new(
+                    ErrorCode::InvalidArgument,
+                    "cannot call Database methods re-entrantly inside a Rust beforeCommit hook; use the TxnCtx argument instead",
+                )
+            })?;
+            let slot = map
+                .get(&self.id)
+                .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "expected active transaction on calling thread"))?;
+            let ctx = slot.ctx.as_ref().ok_or_else(|| {
+                ElmdbError::new(
+                    ErrorCode::InvalidArgument,
+                    "cannot call Database methods re-entrantly while a Rust beforeCommit hook owns &mut TxnCtx; use the TxnCtx argument instead",
+                )
+            })?;
+            f(ctx)
+        })
+    }
+
+    fn with_active_ctx_mut<R>(
+        &self,
+        f: impl FnOnce(&mut TxnCtx<'static, LmdbStore, OsVfs, SystemClock>) -> Result<R>,
+    ) -> Result<R> {
+        ACTIVE_TXNS.with(|m| {
+            let mut map = m.try_borrow_mut().map_err(|_| {
+                ElmdbError::new(
+                    ErrorCode::InvalidArgument,
+                    "cannot call Database methods re-entrantly inside a Rust beforeCommit hook; use the TxnCtx argument instead",
+                )
+            })?;
+            let slot = map
+                .get_mut(&self.id)
+                .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "expected active transaction on calling thread"))?;
+            let res = {
+                let ctx = slot.ctx.as_mut().ok_or_else(|| {
+                    ElmdbError::new(
+                        ErrorCode::InvalidArgument,
+                        "cannot call Database methods re-entrantly while a Rust beforeCommit hook owns &mut TxnCtx; use the TxnCtx argument instead",
+                    )
+                })?;
+                f(ctx)
+            };
+            slot.record_result(res)
+        })
+    }
+
+    /// Returns the pending monotonic commit sequence number if currently inside `transact()` or `beforeCommit`,
+    /// or `None` outside an active write transaction.
+    pub fn pending_commit_seq(&self) -> Option<u64> {
+        try_with_active_txns(|m| m.try_borrow().ok().and_then(|map| map.get(&self.id).and_then(|slot| slot.commit_seq)))
+            .flatten()
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn open_report(&self) -> &OpenReport {
+        &self.open_report
+    }
+
+    pub fn registry(&self) -> &Arc<ProjectionRegistry<LmdbStore, OsVfs>> {
+        &self.registry
+    }
+
+    pub fn hub(&self) -> &LiveQueryHub {
+        &self.hub
+    }
+
+    fn fresh_schema(&self, eng: &EngineHandle) -> Result<Arc<CompiledSchema>> {
+        let (_ro, schema) = eng.begin_read_pinned()?;
+        Ok(schema)
+    }
+
+    pub fn schema(&self) -> Result<Arc<CompiledSchema>> {
+        let eng = self.enter_op()?;
+        if self.has_active_txn() {
+            return self.with_active_ctx(|ctx| Ok(Arc::clone(ctx.schema())));
+        }
+        self.fresh_schema(&eng)
+    }
+
+    /// Sets or evolves the database schema (O(1) type/field renames, `Archived` types, deferred index builds).
+    pub fn set_schema(&self, schema: &Schema) -> Result<SchemaChange> {
+        let raw = RawSchema::from(schema);
+        self.set_raw_schema(&raw)
+    }
+
+    pub fn set_raw_schema(&self, raw: &RawSchema) -> Result<SchemaChange> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_inside_txn("setSchema")?;
+        let (compiled, diff) = eng.set_schema(raw)?;
+        let (ro, ro_schema) = eng.begin_read_pinned()?;
+        let seq = read_commit_seq(&ro, &eng.dbs())?;
+        let maint_seq = read_maint_seq(&ro, &eng.dbs())?;
+        drop(ro);
+        self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, self.watch_clock_ms());
+        self.query_engine.clear_cache();
+        Ok(SchemaChange::from_diff(&compiled, &diff))
+    }
+
+    pub fn rename_type(&self, old_type: &str, new_type: &str, rewrite_ids: bool) -> Result<u64> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_inside_txn("renameType")?;
+        let compiled = eng.rename_type(old_type, new_type, rewrite_ids)?;
+        let (ro, ro_schema) = eng.begin_read_pinned()?;
+        let seq = read_commit_seq(&ro, &eng.dbs())?;
+        let maint_seq = read_maint_seq(&ro, &eng.dbs())?;
+        drop(ro);
+        self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, self.watch_clock_ms());
+        self.query_engine.clear_cache();
+        Ok(compiled.epoch)
+    }
+
+    pub fn rename_field(&self, type_name: &str, old_field: &str, new_field: &str) -> Result<u64> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_inside_txn("renameField")?;
+        let compiled = eng.rename_field(type_name, old_field, new_field)?;
+        let (ro, ro_schema) = eng.begin_read_pinned()?;
+        let seq = read_commit_seq(&ro, &eng.dbs())?;
+        let maint_seq = read_maint_seq(&ro, &eng.dbs())?;
+        drop(ro);
+        self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, self.watch_clock_ms());
+        self.query_engine.clear_cache();
+        Ok(compiled.epoch)
+    }
+
+    pub fn rename_relation(&self, old_rel: &str, new_rel: &str) -> Result<u64> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_inside_txn("renameRelation")?;
+        let compiled = eng.rename_relation(old_rel, new_rel)?;
+        let (ro, ro_schema) = eng.begin_read_pinned()?;
+        let seq = read_commit_seq(&ro, &eng.dbs())?;
+        let maint_seq = read_maint_seq(&ro, &eng.dbs())?;
+        drop(ro);
+        self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, self.watch_clock_ms());
+        self.query_engine.clear_cache();
+        Ok(compiled.epoch)
+    }
+
+    fn active_map_full_count(&self) -> u64 {
+        try_with_active_txns(|m| {
+            m.try_borrow().ok().and_then(|map| map.get(&self.id).map(|s| s.map_full_count)).unwrap_or(0)
+        })
+        .unwrap_or(0)
+    }
+
+    /// Runs a strictly-synchronous callback inside an atomic LMDB write transaction with native nested savepoints.
+    ///
+    /// - Outer `transact_scoped`: opens an LMDB `RwTxn`, runs `f()`, runs `beforeCommit` hooks ONCE on commit
+    ///   (unless `opts.run_before_commit == false`), commits atomically, and notifies `LiveQueryHub` once.
+    /// - Nested `transact_scoped` (called re-entrantly on the same thread & database): opens a native LMDB
+    ///   savepoint; returning `Err` rolls back ONLY the inner savepoint while outer writes stay visible via RYOW.
+    ///   `beforeCommit` never fires on inner savepoint release.
+    pub fn transact_scoped<R>(&self, opts: TransactOptions, f: impl FnOnce() -> Result<R>) -> Result<R> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_cross_db_write("transact")?;
+        if self.has_active_txn() {
+            let (result, _) = self.transact_scoped_with_receipt(&eng, opts, f);
+            return Ok(result?.0);
+        }
+        let op = crate::diagnostics::Op::transact(eng.gate().mode());
+        let res = op.in_scope(|| {
+            let (result, map_full) = self.transact_scoped_with_receipt(&eng, opts, f);
+            if let Some(info) = map_full {
+                // `OuterGuard` has dropped and released L2 + L3; grow idempotently and PROPAGATE any
+                // grow failure (e.g. DurabilityFailed/Poisoned/Corrupted) so callers never receive a
+                // misleadingly retryable STORAGE_FULL when growth cannot succeed.
+                eng.gate().grow_map(Some(info.map_size_before.saturating_mul(2)))?;
+                op.record_growth();
+            }
+            Ok(result?.0)
+        });
+        op.ended(res)
+    }
+
+    fn transact_scoped_with_receipt<R>(
+        &self,
+        eng: &OpGuard<'_>,
+        opts: TransactOptions,
+        f: impl FnOnce() -> Result<R>,
+    ) -> (Result<(R, Option<ScopedCommitMeta>)>, Option<MapFullGrowInfo>) {
+        if self.has_active_txn() {
+            let sp_depth = match ACTIVE_TXNS.with(|m| -> Result<u32> {
+                let mut map = m.try_borrow_mut().map_err(|_| {
+                    ElmdbError::new(
+                        ErrorCode::InvalidArgument,
+                        "cannot nest transact() inside a Rust beforeCommit hook; use the TxnCtx argument instead",
+                    )
+                })?;
+                let slot = map
+                    .get_mut(&self.id)
+                    .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "expected active transaction"))?;
+                let depth_res = {
+                    let ctx = slot.ctx.as_mut().ok_or_else(|| {
+                        ElmdbError::new(
+                            ErrorCode::InvalidArgument,
+                            "cannot nest transact() while a Rust beforeCommit hook owns &mut TxnCtx; use the TxnCtx argument instead",
+                        )
+                    })?;
+                    ctx.push_savepoint()
+                };
+                let depth = slot.record_result(depth_res)?;
+                slot.depth += 1;
+                Ok(depth)
+            }) {
+                Ok(d) => d,
+                Err(err) => return (Err(err), None),
+            };
+
+            struct NestedGuard {
+                db_id: u64,
+                sp_depth: u32,
+                armed: bool,
+            }
+            impl Drop for NestedGuard {
+                fn drop(&mut self) {
+                    if self.armed {
+                        let _ = try_with_active_txns(|m| {
+                            if let Ok(mut map) = m.try_borrow_mut()
+                                && let Some(slot) = map.get_mut(&self.db_id)
+                            {
+                                if let Some(ctx) = slot.ctx.as_mut() {
+                                    ctx.abort_savepoint(self.sp_depth);
+                                }
+                                slot.depth = slot.depth.saturating_sub(1);
+                            }
+                        });
+                    }
+                }
+            }
+
+            let mut guard = NestedGuard { db_id: self.id, sp_depth, armed: true };
+            let res = f();
+            guard.armed = false;
+            return match res {
+                Ok(val) => {
+                    let commit_res = ACTIVE_TXNS.with(|m| -> Result<()> {
+                        let mut map = m.borrow_mut();
+                        let Some(slot) = map.get_mut(&self.id) else {
+                            return Err(ElmdbError::new(ErrorCode::Closed, "active transaction was aborted"));
+                        };
+                        let commit_res = match slot.ctx.as_mut() {
+                            Some(ctx) => ctx.commit_savepoint(sp_depth),
+                            None => {
+                                Err(ElmdbError::new(ErrorCode::Internal, "active txn ctx missing on savepoint commit"))
+                            }
+                        };
+                        let commit_res = slot.record_result(commit_res);
+                        slot.depth = slot.depth.saturating_sub(1);
+                        commit_res
+                    });
+                    (commit_res.map(|()| (val, None)), None)
+                }
+                Err(err) => {
+                    ACTIVE_TXNS.with(|m| {
+                        let mut map = m.borrow_mut();
+                        if let Some(slot) = map.get_mut(&self.id) {
+                            if let Some(ctx) = slot.ctx.as_mut() {
+                                ctx.abort_savepoint(sp_depth);
+                            }
+                            slot.depth = slot.depth.saturating_sub(1);
+                        }
+                    });
+                    (Err(err), None)
+                }
+            };
+        }
+
+        // Outermost transaction on this thread: capture `map_size` right after `begin_owned_txn()`
+        // succeeds (capturing any proactive map growth) so if this attempt aborts with `MDB_MAP_FULL`,
+        // concurrent threads target the exact overflowed `before * 2` idempotently after `OuterGuard`
+        // drops and releases L2 + L3.
+        let mut map_size_before = eng.gate().map_size();
+        let mut saw_map_full = false;
+        let mut hooks_invoked = false;
+        let result = (|| -> Result<(R, Option<(u64, elmdb_storage::CommitReceipt)>)> {
+            let ctx = eng.arc().begin_owned_txn()?;
+            map_size_before = eng.gate().map_size();
+            let commit_seq = ctx.commit_seq();
+            ACTIVE_TXNS.with(|m| {
+                m.borrow_mut().insert(
+                    self.id,
+                    ActiveTxnSlot {
+                        ctx: Some(ctx),
+                        commit_seq: Some(commit_seq),
+                        depth: 1,
+                        map_full_count: 0,
+                        hooks_invoked: false,
+                    },
+                );
+            });
+
+            struct OuterGuard<'a> {
+                db_id: u64,
+                armed: bool,
+                saw_map_full: &'a mut bool,
+                hooks_invoked: &'a mut bool,
+            }
+            impl Drop for OuterGuard<'_> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        let _ = try_with_active_txns(|m| {
+                            if let Ok(mut map) = m.try_borrow_mut()
+                                && let Some(slot) = map.remove(&self.db_id)
+                            {
+                                // Dropping `ActiveTxnSlot` aborts the root LMDB RwTxn and releases WriterLock.
+                                *self.saw_map_full = slot.map_full_count != 0;
+                                *self.hooks_invoked = slot.hooks_invoked;
+                            }
+                        });
+                    }
+                }
+            }
+
+            let mut guard = OuterGuard {
+                db_id: self.id,
+                armed: true,
+                saw_map_full: &mut saw_map_full,
+                hooks_invoked: &mut hooks_invoked,
+            };
+            let value = f()?;
+            if opts.run_before_commit {
+                self.run_combined_hook_cascade(eng)?;
+            }
+            guard.armed = false;
+            drop(guard);
+            let slot = ACTIVE_TXNS
+                .with(|m| m.borrow_mut().remove(&self.id))
+                .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "active txn slot missing on commit"))?;
+            hooks_invoked = slot.hooks_invoked;
+            let ctx =
+                slot.ctx.ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "active txn ctx missing on commit"))?;
+            let committed_schema = Arc::clone(ctx.schema());
+            let committed = ctx.finish_and_commit(true)?;
+            let out_meta = match committed {
+                Some((seq, receipt, sum)) => {
+                    if let Some(ref s) = sum {
+                        self.hub.notify_commit(&committed_schema, s, self.watch_clock_ms());
+                    }
+                    Some((seq, receipt))
+                }
+                None => None,
+            };
+            Ok((value, out_meta))
+        })();
+        let map_full = match &result {
+            Err(err) if err.is_map_full() || saw_map_full => Some(MapFullGrowInfo { map_size_before, hooks_invoked }),
+            _ => None,
+        };
+        (result, map_full)
+    }
+
+    fn run_combined_hook_cascade(&self, eng: &EngineHandle) -> Result<()> {
+        for round in 0..=MAX_HOOK_ROUNDS {
+            let round_snap = self.with_active_ctx_mut(|ctx| ctx.take_hook_round())?;
+            let Some(snap) = round_snap else {
+                return Ok(());
+            };
+            let matching_host: Vec<HostBeforeCommitFn> = {
+                let guard = self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard
+                    .iter()
+                    .filter(|h| h.wants.intersects(&snap.touched_types))
+                    .map(|h| Arc::clone(&h.callback))
+                    .collect()
+            };
+            let has_rust = eng.has_matching_hooks(&snap.touched_types);
+            if matching_host.is_empty() && !has_rust {
+                self.with_active_ctx_mut(|ctx| ctx.finish_hook_round())?;
+                return Ok(());
+            }
+            if round == MAX_HOOK_ROUNDS {
+                return Err(ElmdbError::new(
+                    ErrorCode::HookCycleLimit,
+                    format!("beforeCommit hook cascade exceeded {MAX_HOOK_ROUNDS} rounds"),
+                ));
+            }
+            let host_delta = if !matching_host.is_empty() {
+                Some(self.with_active_ctx(|ctx| build_host_hook_delta(ctx, &snap))?)
+            } else {
+                None
+            };
+            if has_rust {
+                // Temporarily take `ctx` out of `ACTIVE_TXNS` so NO `RefCell` borrow is held across the
+                // Rust `beforeCommit` callback. Re-entering `&Database` from the callback sees the slot
+                // present (`has_active_txn() == true`) with `ctx == None`, returning `InvalidArgument`
+                // cleanly instead of panicking with `BorrowMutError` or deadlocking on `WriterLock`.
+                let taken_ctx = ACTIVE_TXNS.with(|m| -> Result<TxnCtx<'static, LmdbStore, OsVfs, SystemClock>> {
+                    let mut map = m.borrow_mut();
+                    map.get_mut(&self.id)
+                        .and_then(|slot| slot.ctx.take())
+                        .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "active txn ctx missing for rust hook"))
+                })?;
+                let mut restore = RestoreCtxGuard { db_id: self.id, ctx: Some(taken_ctx) };
+                let rust_res = restore
+                    .ctx
+                    .as_mut()
+                    .expect("taken_ctx")
+                    .run_rust_hooks_for_round(&snap.touched_types)
+                    .and_then(|()| restore.ctx.as_mut().expect("taken_ctx").flush_projections());
+                let rust_invoked = restore.ctx.as_ref().expect("taken_ctx").hooks_invoked();
+                drop(restore);
+                if rust_invoked {
+                    ACTIVE_TXNS.with(|m| {
+                        if let Ok(mut map) = m.try_borrow_mut()
+                            && let Some(slot) = map.get_mut(&self.id)
+                        {
+                            slot.hooks_invoked = true;
+                        }
+                    });
+                }
+                rust_res?;
+            }
+            if let Some(ref delta) = host_delta {
+                for cb in matching_host {
+                    ACTIVE_TXNS.with(|m| {
+                        if let Ok(mut map) = m.try_borrow_mut()
+                            && let Some(slot) = map.get_mut(&self.id)
+                        {
+                            slot.hooks_invoked = true;
+                        }
+                    });
+                    // Snapshot `map_full_count` per callback so a caught MapFull earlier in the transaction
+                    // cannot let a later hook spoof or forward a foreign database's `STORAGE_FULL`.
+                    let map_full_before = self.active_map_full_count();
+                    // No RefCell borrow is held while calling `cb`, so JS hooks can freely call
+                    // `get`, `query`, `nextCounter`, `pendingCommitSeq`, `executeWireBatch`, and nested `transact`!
+                    match cb(delta) {
+                        Ok(Some(wire_bytes)) => {
+                            decode_batch(&wire_bytes).and_then(|dec| {
+                                self.with_active_ctx_mut(|ctx| ctx.exec_batch_and_flush(&dec.ops).map(|_| ()))
+                            })?;
+                        }
+                        Ok(None) => {}
+                        Err(mut err) => {
+                            if err.is_map_full() && self.active_map_full_count() == map_full_before {
+                                // Only honor `StorageFull` from a host hook as `MapFull` if this callback
+                                // actually hit `MDB_MAP_FULL` on this database (never on a spoofed or foreign error).
+                                err = ElmdbError::new(ErrorCode::HookAborted, err.message);
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            self.with_active_ctx_mut(|ctx| ctx.finish_hook_round())?;
+        }
+        Ok(())
+    }
+
+    /// Executes an atomic batch of `WireOp` mutations, automatically joining an active `transact_scoped`
+    /// (with instant RYOW projection flushing) or running as its own atomic transaction.
+    pub fn execute_batch(&self, ops: &[WireOp]) -> Result<BatchOutcome> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_cross_db_write("executeBatch")?;
+        if self.has_active_txn() {
+            return self.with_active_ctx_mut(|ctx| {
+                let created_ids = ctx.exec_batch_and_flush(ops)?;
+                Ok(BatchOutcome {
+                    commit_seq: ctx.commit_seq(),
+                    receipt: elmdb_storage::CommitReceipt { txnid: 0, roots_sha256: [0u8; 32] },
+                    created_ids,
+                    summary: None,
+                })
+            });
+        }
+        let op = crate::diagnostics::Op::write(eng.gate().mode());
+        let res = op.in_scope(|| {
+            // Leader-follower group-commit coalescing for concurrent `Strict` standalone batches
+            // when no JS/host `beforeCommit` hooks are registered (preserving single-thread JS confinement).
+            let host_hooks_empty = self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty();
+            if should_coalesce_strict_batch(eng.gate().mode(), ops.is_empty(), host_hooks_empty) {
+                return self.strict_group_queue.submit(
+                    ops.to_vec(),
+                    |batches| self.execute_coalesced_strict_batches(&eng, batches, &op),
+                    || Err(ElmdbError::new(ErrorCode::Internal, "group-commit leader panicked")),
+                );
+            }
+            self.execute_batch_single(&eng, ops, &op)
+        });
+        op.ended(res)
+    }
+
+    fn execute_batch_single(
+        &self,
+        eng: &OpGuard<'_>,
+        ops: &[WireOp],
+        op: &crate::diagnostics::Op,
+    ) -> Result<BatchOutcome> {
+        // Single choke point: standalone batches route through `transact_scoped_with_receipt` so host/JS
+        // `beforeCommit` hooks enjoy identical RYOW `get`/`query`/`nextCounter`/`pendingCommitSeq` and we return
+        // the exact committed `(commit_seq, CommitReceipt)` (never a phantom seq on empty/no-op batches!).
+        // Retries automatically strictly on LMDB `MDB_MAP_FULL` by doubling `map_size` once per attempt under
+        // L2 `MapGate::write()` (avoiding redundant Grouped fsync pairs).
+        let (created_ids, committed) = 'retry: {
+            for attempt in 0..=8 {
+                match self.transact_scoped_with_receipt(eng, TransactOptions::default(), || {
+                    self.with_active_ctx_mut(|ctx| ctx.exec_batch_and_flush(ops))
+                }) {
+                    (Ok(res), _) => break 'retry res,
+                    (Err(err), Some(info)) if err.is_map_full() => {
+                        let target = info.map_size_before.saturating_mul(2);
+                        eng.gate().grow_map(Some(target))?;
+                        op.record_growth();
+                        if info.hooks_invoked || attempt == 8 {
+                            // Never silently re-run `beforeCommit` hooks (or loop past 8 retries):
+                            // the map has grown once; surface `STORAGE_FULL` so the caller explicitly retries.
+                            return Err(err);
+                        }
+                    }
+                    (Err(err), _) => return Err(err),
+                }
+            }
+            unreachable!("retry loop returns on final attempt")
+        };
+        let (commit_seq, receipt) = match committed {
+            Some((seq, receipt)) => (seq, receipt),
+            None => {
+                let (ro, _) = eng.begin_read_pinned()?;
+                let seq = read_commit_seq(&ro, &eng.dbs())?;
+                let txnid = ro.txnid();
+                drop(ro);
+                (seq, elmdb_storage::CommitReceipt { txnid, roots_sha256: [0u8; 32] })
+            }
+        };
+        Ok(BatchOutcome { commit_seq, receipt, created_ids, summary: None })
+    }
+
+    /// Executes 1..=64 coalesced `Strict`-mode standalone batches inside ONE leader LMDB write
+    /// transaction, ONE `fdatasync(data.mdb)`, and ONE `synced.v2` seal, isolating each batch
+    /// inside its own native nested savepoint.
+    ///
+    /// **Caller Isolation Guarantee:** Any batch that may trigger a registered Rust `beforeCommit`
+    /// hook is NEVER coalesced into a shared transaction with unrelated sibling batches — it runs
+    /// solo in its own transaction wrapped in `catch_unwind` so neither a sibling's `MDB_MAP_FULL`
+    /// nor a panicking Rust hook can fail innocent sibling callers.
+    fn execute_coalesced_strict_batches(
+        &self,
+        eng: &OpGuard<'_>,
+        batches: Vec<Vec<WireOp>>,
+        op: &crate::diagnostics::Op,
+    ) -> Vec<Result<BatchOutcome>> {
+        if batches.len() == 1 {
+            return vec![self.execute_batch_single(eng, &batches[0], op)];
+        }
+        let n = batches.len();
+        let mut final_outcomes: Vec<Option<Result<BatchOutcome>>> = (0..n).map(|_| None).collect();
+
+        // Partition batches into definitely-hookless batches (safe to coalesce in one Strict leader txn)
+        // vs potentially-hook-matching batches (executed solo with per-batch `catch_unwind` isolation).
+        // If a host/JS hook was registered while followers were queued, route all batches through the
+        // `solo_indices` `catch_unwind` loop so a panicking hook still cannot fail innocent siblings.
+        let mut active_indices: Vec<usize> = Vec::with_capacity(n);
+        let mut solo_indices: Vec<usize> = Vec::new();
+        if !self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty() {
+            solo_indices.extend(0..n);
+        } else {
+            let hook_mask = eng.hook_type_mask();
+            if hook_mask.is_empty() {
+                active_indices.extend(0..n);
+            } else {
+                let schema = eng.schema();
+                for (idx, ops) in batches.iter().enumerate() {
+                    if batch_is_definitely_hookless(&schema, ops, &hook_mask) {
+                        active_indices.push(idx);
+                    } else {
+                        solo_indices.push(idx);
+                    }
+                }
+            }
+        }
+
+        if active_indices.len() == 1 {
+            solo_indices.push(active_indices.pop().expect("len == 1"));
+        }
+
+        for _attempt in 0..=8 {
+            if active_indices.is_empty() {
+                break;
+            }
+            let mut ctx = match eng.arc().begin_owned_txn() {
+                Ok(c) => c,
+                Err(err) => {
+                    for &idx in &active_indices {
+                        final_outcomes[idx] = Some(Err(ElmdbError::new(err.code, err.message.clone())));
+                    }
+                    break;
+                }
+            };
+            let map_size_before = eng.gate().map_size();
+
+            let mut batch_created: Vec<(usize, Vec<String>)> = Vec::with_capacity(active_indices.len());
+            let mut attempt_errors: Vec<(usize, ElmdbError)> = Vec::new();
+            let mut deferred_solo: Vec<usize> = Vec::new();
+            let mut map_full_err: Option<ElmdbError> = None;
+
+            for &idx in &active_indices {
+                enum CoalescedStep {
+                    Ok(Vec<String>),
+                    NeedsSoloHook,
+                    Err(ElmdbError),
+                }
+                let step: CoalescedStep = (|| {
+                    let mut sp_guard = match ctx.begin_savepoint_guard() {
+                        Ok(g) => g,
+                        Err(e) => return CoalescedStep::Err(e),
+                    };
+                    let created = match sp_guard.exec_batch_and_flush(&batches[idx]) {
+                        Ok(c) => c,
+                        Err(e) => return CoalescedStep::Err(e),
+                    };
+                    match sp_guard.take_hook_round() {
+                        Ok(Some(snap)) => {
+                            if eng.has_matching_hooks(&snap.touched_types) {
+                                // A Rust hook registered concurrently while this coalesced txn started:
+                                // roll back ONLY this batch's savepoint (dropping `sp_guard`) and run it
+                                // solo after the hookless coalesced txn commits.
+                                let _ = sp_guard.finish_hook_round();
+                                return CoalescedStep::NeedsSoloHook;
+                            }
+                            if let Err(e) = sp_guard.finish_hook_round() {
+                                return CoalescedStep::Err(e);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => return CoalescedStep::Err(e),
+                    }
+                    match sp_guard.commit() {
+                        Ok(()) => CoalescedStep::Ok(created),
+                        Err(e) => CoalescedStep::Err(e),
+                    }
+                })();
+                match step {
+                    CoalescedStep::Ok(created) => batch_created.push((idx, created)),
+                    CoalescedStep::NeedsSoloHook => deferred_solo.push(idx),
+                    CoalescedStep::Err(err) if err.is_map_full() => {
+                        map_full_err = Some(err);
+                        break;
+                    }
+                    CoalescedStep::Err(err) => attempt_errors.push((idx, err)),
+                }
+            }
+
+            // Preserve any hook-bearing batches discovered mid-loop BEFORE branching on `MapFull`
+            // so retries never re-execute them and retry exhaustion never turns them into `STORAGE_FULL`.
+            move_deferred_to_solo(&mut active_indices, &mut solo_indices, deferred_solo);
+
+            if map_full_err.is_none() {
+                if batch_created.is_empty() {
+                    drop(ctx);
+                    for (idx, err) in attempt_errors {
+                        final_outcomes[idx] = Some(Err(err));
+                    }
+                    break;
+                }
+                let committed_schema = Arc::clone(ctx.schema());
+                match classify_coalesced_commit_result(ctx.finish_and_commit(true)) {
+                    CoalescedCommitAction::Committed(committed) => {
+                        let meta_res = match committed {
+                            Some((seq, receipt, sum)) => {
+                                if let Some(ref s) = sum {
+                                    self.hub.notify_commit(&committed_schema, s, self.watch_clock_ms());
+                                }
+                                Ok((seq, receipt))
+                            }
+                            None => eng.begin_read_pinned().and_then(|(ro, _)| {
+                                let seq = read_commit_seq(&ro, &eng.dbs())?;
+                                let txnid = ro.txnid();
+                                Ok((seq, elmdb_storage::CommitReceipt { txnid, roots_sha256: [0u8; 32] }))
+                            }),
+                        };
+                        for (idx, err) in attempt_errors {
+                            final_outcomes[idx] = Some(Err(err));
+                        }
+                        match meta_res {
+                            Ok((commit_seq, receipt)) => {
+                                for (idx, created_ids) in batch_created {
+                                    final_outcomes[idx] =
+                                        Some(Ok(BatchOutcome { commit_seq, receipt, created_ids, summary: None }));
+                                }
+                            }
+                            Err(err) => {
+                                for (idx, _) in batch_created {
+                                    final_outcomes[idx] = Some(Err(ElmdbError::new(err.code, err.message.clone())));
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    CoalescedCommitAction::RetryMapFull(err) => {
+                        map_full_err = Some(err);
+                    }
+                    CoalescedCommitAction::Fail(err) => {
+                        for (idx, aerr) in attempt_errors {
+                            final_outcomes[idx] = Some(Err(aerr));
+                        }
+                        for (idx, _) in batch_created {
+                            final_outcomes[idx] = Some(Err(ElmdbError::new(err.code, err.message.clone())));
+                        }
+                        break;
+                    }
+                }
+            } else {
+                drop(ctx);
+            }
+
+            let _mf_err = map_full_err.expect("only MapFull reaches retry path");
+            let target = map_size_before.saturating_mul(2);
+            if eng.gate().grow_map(Some(target)).is_err() {
+                break;
+            }
+            op.record_growth();
+            active_indices.retain(|&idx| final_outcomes[idx].is_none());
+        }
+
+        // Any batch still unresolved in `active_indices` (after exhausting coalesced `MapFull`
+        // retries or a `grow_map` failure) falls back to solo execution so innocent siblings
+        // commit or receive their real per-batch error while only an oversized batch returns `STORAGE_FULL`.
+        solo_indices.append(&mut active_indices);
+
+        // Execute every potentially-hook-matching batch solo with `catch_unwind` isolation so a
+        // panicking Rust `beforeCommit` hook ONLY fails its own caller and never aborts siblings.
+        for idx in solo_indices {
+            if final_outcomes[idx].is_some() {
+                continue;
+            }
+            let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.execute_batch_single(eng, &batches[idx], op)
+            })) {
+                Ok(res) => res,
+                Err(payload) => {
+                    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                        format!("beforeCommit hook panicked: {s}")
+                    } else if let Some(s) = payload.downcast_ref::<String>() {
+                        format!("beforeCommit hook panicked: {s}")
+                    } else {
+                        "beforeCommit hook panicked".to_owned()
+                    };
+                    Err(ElmdbError::new(ErrorCode::HookAborted, msg))
+                }
+            };
+            final_outcomes[idx] = Some(outcome);
+        }
+
+        final_outcomes
+            .into_iter()
+            .map(|o| o.unwrap_or_else(|| Err(ElmdbError::new(ErrorCode::Internal, "missing group-commit outcome"))))
+            .collect()
+    }
+
+    /// Decodes a binary `elmdb-wire` batch buffer, executes it atomically, and returns `BatchResult`.
+    pub fn execute_wire_batch(&self, payload: &[u8]) -> Result<BatchResult> {
+        let decoded = decode_batch(payload)?;
+        let outcome = self.execute_batch(&decoded.ops)?;
+        Ok(BatchResult {
+            commit_seq: outcome.commit_seq,
+            txnid: outcome.receipt.txnid,
+            created_ids: outcome.created_ids,
+        })
+    }
+
+    /// Atomically increments generic transactional counter `name` (`1, 2, ...`).
+    /// Joins active `transact_scoped` / `beforeCommit` savepoints and rolls back cleanly on abort.
+    pub fn next_counter(&self, name: &str) -> Result<u64> {
+        self.next_counter_bounded(name, u64::MAX)
+    }
+
+    /// Atomically increments generic transactional counter `name` iff the new value is `<= max_value`
+    /// (never mutating or committing LMDB when the bound would be exceeded).
+    pub fn next_counter_bounded(&self, name: &str, max_value: u64) -> Result<u64> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_cross_db_write("nextCounter")?;
+        if self.has_active_txn() {
+            return self.with_active_ctx_mut(|ctx| ctx.next_counter_bounded(name, max_value));
+        }
+        eng.next_counter_bounded(name, max_value)
+    }
+
+    /// Reads generic transactional counter `name` (`0` if unset), seeing uncommitted writes inside `transact`.
+    pub fn get_counter(&self, name: &str) -> Result<u64> {
+        let eng = self.enter_op()?;
+        if self.has_active_txn() {
+            return self.with_active_ctx(|ctx| ctx.get_counter(name));
+        }
+        eng.get_counter(name)
+    }
+
+    /// Sets generic transactional counter `name` to `value` (rolls back on savepoint/txn abort).
+    pub fn set_counter(&self, name: &str, value: u64) -> Result<()> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_cross_db_write("setCounter")?;
+        if self.has_active_txn() {
+            return self.with_active_ctx_mut(|ctx| ctx.set_counter(name, value));
+        }
+        eng.set_counter(name, value)
+    }
+
+    /// Runs an atomic read-write closure inside a single LMDB write transaction (Rust `&mut TxnCtx` API).
+    /// Routes through the unified `transact_scoped` hook/commit pipeline so both Rust and host/JS
+    /// `beforeCommit` hooks run, live watches receive direct delta notifications, and read-only/empty
+    /// closures abort cleanly without bumping `commit_seq`.
+    pub fn transact<R>(
+        &self,
+        f: impl FnOnce(&mut TxnCtx<'_, LmdbStore, OsVfs, SystemClock>) -> Result<R>,
+    ) -> Result<R> {
+        self.forbid_inside_txn("transact")?;
+        self.transact_scoped(TransactOptions::default(), || {
+            // Temporarily take `ctx` out of `ACTIVE_TXNS` while keeping the slot present (`ctx: None`),
+            // so any re-entrant `&Database` call inside `f` returns `InvalidArgument` cleanly instead
+            // of panicking with `BorrowMutError` or deadlocking on `WriterLock`.
+            let taken_ctx = ACTIVE_TXNS.with(|m| -> Result<TxnCtx<'static, LmdbStore, OsVfs, SystemClock>> {
+                let mut map = m.borrow_mut();
+                map.get_mut(&self.id)
+                    .and_then(|slot| slot.ctx.take())
+                    .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "active txn ctx missing for transact"))
+            })?;
+            let mut restore = RestoreCtxGuard { db_id: self.id, ctx: Some(taken_ctx) };
+            let res = f(restore.ctx.as_mut().expect("taken_ctx"));
+            drop(restore);
+            res
+        })
+    }
+
+    pub fn register_before_commit(&self, hook: BeforeCommitHook<LmdbStore, OsVfs, SystemClock>) -> Result<u64> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        Ok(eng.register_before_commit(hook))
+    }
+
+    /// Registers a host/JS `beforeCommit` hook that runs with the active transaction parked on the thread,
+    /// enabling full RYOW `get`, `query`, `next_counter`, and `pending_commit_seq` inside the callback.
+    pub fn register_host_before_commit(&self, wants: TypeMask, callback: HostBeforeCommitFn) -> Result<u64> {
+        let _eng = self.enter_op()?;
+        self.require_writable()?;
+        let id = HOST_HOOK_ID_FLAG | self.next_host_hook_id.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.lifecycle.closed.load(Ordering::SeqCst) {
+            return Err(ElmdbError::new(ErrorCode::Closed, "database is closed"));
+        }
+        guard.push(RegisteredHostHook { id, wants, callback });
+        Ok(id)
+    }
+
+    pub fn unregister_before_commit(&self, id: u64) -> bool {
+        if (id & HOST_HOOK_ID_FLAG) != 0 {
+            let removed = {
+                let mut guard = self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.iter().position(|h| h.id == id).map(|pos| guard.remove(pos))
+            };
+            let found = removed.is_some();
+            // Drop hook closure strictly outside `self.host_hooks` mutex (no re-entrant drop deadlock).
+            drop(removed);
+            return found;
+        }
+        let Ok(eng) = self.enter_op() else {
+            return false;
+        };
+        eng.unregister_before_commit(id)
+    }
+
+    pub fn get_row(&self, ext_id: &str) -> Result<Option<StoredRow>> {
+        let eng = self.enter_op()?;
+        if self.has_active_txn() {
+            return self.with_active_ctx(|ctx| ctx.get_row(ext_id));
+        }
+        eng.get_row(ext_id)
+    }
+
+    /// Reads one entity row and resolves all `EntityRef` fields inside ONE single pinned snapshot (or active txn).
+    pub fn get_row_resolved(&self, ext_id: &str) -> Result<Option<Row>> {
+        self.get_canonical_row_resolved(ext_id).map(|opt| opt.map(CanonicalRow::into_json))
+    }
+
+    /// Reads one lossless canonical entity row (preserving `Timestamp`/`Bytes`/`i64`) inside ONE pinned snapshot.
+    pub fn get_canonical_row_resolved(&self, ext_id: &str) -> Result<Option<CanonicalRow>> {
+        let eng = self.enter_op()?;
+        if self.has_active_txn() {
+            return self.with_active_ctx(|ctx| {
+                read_canonical_row_resolved_in_txn(ctx.txn(), ctx.schema(), &ctx.dbs(), ext_id)
+            });
+        }
+        let (ro, schema) = eng.begin_read_pinned()?;
+        read_canonical_row_resolved_in_txn(&ro, &schema, &eng.dbs(), ext_id)
+    }
+
+    /// Reads and resolves a single field of `ext_id` via O(log F) `FieldDir` binary search
+    /// without decoding sibling fields (joining an active transaction when present).
+    pub fn get_field(&self, ext_id: &str, field_name: &str) -> Result<Option<CanonicalValue>> {
+        let eng = self.enter_op()?;
+        if self.has_active_txn() {
+            return self.with_active_ctx(|ctx| ctx.get_field(ext_id, field_name));
+        }
+        eng.get_field(ext_id, field_name)
+    }
+
+    /// Reads edges for `ext_id` inside ONE single pinned snapshot (or active txn).
+    pub fn get_edges(&self, ext_id: &str, rel_kind: Option<&str>, dir: EdgeDir) -> Result<Vec<StoredEdge>> {
+        let eng = self.enter_op()?;
+        if self.has_active_txn() {
+            return self.with_active_ctx(|ctx| {
+                let dbs = ctx.dbs();
+                let mut out = Vec::new();
+                if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
+                    out.extend(read_relations_out_in_txn(ctx.txn(), ctx.schema(), &dbs, ext_id, rel_kind)?);
+                }
+                if matches!(dir, EdgeDir::In | EdgeDir::Both) {
+                    out.extend(read_relations_in_in_txn(ctx.txn(), ctx.schema(), &dbs, ext_id, rel_kind)?);
+                }
+                Ok(out)
+            });
+        }
+        let (ro, schema) = eng.begin_read_pinned()?;
+        let dbs = eng.dbs();
+        let mut out = Vec::new();
+        if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
+            out.extend(read_relations_out_in_txn(&ro, &schema, &dbs, ext_id, rel_kind)?);
+        }
+        if matches!(dir, EdgeDir::In | EdgeDir::Both) {
+            out.extend(read_relations_in_in_txn(&ro, &schema, &dbs, ext_id, rel_kind)?);
+        }
+        Ok(out)
+    }
+
+    /// Reads edges for `ext_id` and resolves all endpoint `EntityKey -> ext_id` inside ONE single pinned snapshot (or active txn).
+    pub fn get_edges_resolved(&self, ext_id: &str, rel_kind: Option<&str>, dir: EdgeDir) -> Result<Vec<RelationRow>> {
+        self.get_canonical_edges_resolved(ext_id, rel_kind, dir)
+            .map(|edges| edges.into_iter().map(CanonicalRelationRow::into_json).collect())
+    }
+
+    /// Reads edges for `ext_id` with lossless canonical `info` payloads inside ONE pinned snapshot (or active txn).
+    pub fn get_canonical_edges_resolved(
+        &self,
+        ext_id: &str,
+        rel_kind: Option<&str>,
+        dir: EdgeDir,
+    ) -> Result<Vec<CanonicalRelationRow>> {
+        let eng = self.enter_op()?;
+        if self.has_active_txn() {
+            return self.with_active_ctx(|ctx| {
+                read_canonical_edges_resolved_in_txn(ctx.txn(), ctx.schema(), &ctx.dbs(), ext_id, rel_kind, dir)
+            });
+        }
+        let (ro, schema) = eng.begin_read_pinned()?;
+        read_canonical_edges_resolved_in_txn(&ro, &schema, &eng.dbs(), ext_id, rel_kind, dir)
+    }
+
+    /// Sets primary vector embeddings for `ext_id` on `index_name` (O(1) commit into `embeddings` + `vec_pending`),
+    /// resolving `ext_id` and its type-scoped vector index atomically inside ONE write txn (zero TOCTOU / ambiguity)
+    /// and notifying live vector watches immediately using the exact atomic `MaintReceipt`.
+    pub fn set_embeddings(&self, index_name: &str, ext_id: &str, vectors: &[Vec<f32>]) -> Result<()> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_inside_txn("setEmbeddings")?;
+        let (_idx_id, slot, _hint, mr) = elmdb_vec::set_entity_embeddings_by_ext_id(&eng, index_name, ext_id, vectors)?;
+        self.hub.notify_subdb_write_with_maint(
+            mr.seq,
+            mr.schema_epoch,
+            mr.maint_seq,
+            slot,
+            &[0x01],
+            self.watch_clock_ms(),
+        );
+        Ok(())
+    }
+
+    /// Executes a typed integer-ID `LogicalPlan` directly (with full RYOW inside an active `transact_scoped`).
+    pub fn execute_query(&self, plan: &LogicalPlan, budgets: ExecBudgets<'_>) -> Result<QueryOutput> {
+        let eng = self.enter_op()?;
+        if self.has_active_txn() {
+            return self.with_active_ctx(|ctx| {
+                let mut noop = elmdb_query::NoopReadRecorder;
+                self.query_engine.execute_in_txn(&eng, ctx.txn(), ctx.schema(), plan, budgets, &mut noop)
+            });
+        }
+        self.query_engine.execute(&eng, plan, budgets)
+    }
+
+    /// Parses a string-named `QuerySpec` once at the boundary, executes it inside a single pinned MVCC
+    /// snapshot (or active `transact()` for full RYOW), and materializes the external string-ID `QueryAnswer`.
+    pub fn execute_query_spec(&self, spec: &QuerySpec, budgets: ExecBudgets<'_>) -> Result<QueryAnswer> {
+        let canonical = CanonicalQuerySpec::from_json_spec(spec.clone());
+        self.execute_query_spec_canonical(&canonical, budgets).map(CanonicalQueryAnswer::into_json)
+    }
+
+    /// Executes a lossless `CanonicalQuerySpec` (preserving native `Date`/`Uint8Array`/`BigInt` literals
+    /// and returning lossless `CanonicalQueryAnswer` without JSON expansion).
+    pub fn execute_query_spec_canonical(
+        &self,
+        spec: &CanonicalQuerySpec,
+        budgets: ExecBudgets<'_>,
+    ) -> Result<CanonicalQueryAnswer> {
+        let eng = self.enter_op()?;
+        if self.has_active_txn() {
+            return self.with_active_ctx(|ctx| {
+                let dbs = ctx.dbs();
+                let schema = ctx.schema();
+                let txn = ctx.txn();
+                let plan =
+                    compile_query_spec_canonical(schema, spec, |ext_id| lookup_ext_id_in_txn(txn, &dbs, ext_id))?;
+                let mut noop = elmdb_query::NoopReadRecorder;
+                let out = self.query_engine.execute_in_txn(&eng, txn, schema, &plan, budgets, &mut noop)?;
+                let explain = spec.spec.explain.then_some(&out.explain);
+                materialize_query_answer_canonical(schema, &plan, out.result, explain, out.next_cursor.as_ref(), |ek| {
+                    lookup_key_ext_id_in_txn(txn, &dbs, ek)
+                })
+            });
+        }
+        let (ro, schema) = eng.begin_read_pinned()?;
+        let dbs = eng.dbs();
+        let plan = compile_query_spec_canonical(&schema, spec, |ext_id| lookup_ext_id_in_txn(&ro, &dbs, ext_id))?;
+        let mut noop = elmdb_query::NoopReadRecorder;
+        let out = self.query_engine.execute_in_txn(&eng, &ro, &schema, &plan, budgets, &mut noop)?;
+        let explain = spec.spec.explain.then_some(&out.explain);
+        materialize_query_answer_canonical(&schema, &plan, out.result, explain, out.next_cursor.as_ref(), |ek| {
+            lookup_key_ext_id_in_txn(&ro, &dbs, ek)
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Sans-I/O Live Query & Watch Hub Methods (Single-Snapshot Atomic)
+    // -----------------------------------------------------------------------
+
+    pub fn register_query_watch(
+        &self,
+        spec: &QuerySpec,
+        policy: WatchPolicy,
+        now_ms: u64,
+    ) -> Result<(WatchId, QueryAnswer)> {
+        let canonical = CanonicalQuerySpec::from_json_spec(spec.clone());
+        let (wid, ans) = self.register_query_watch_canonical(&canonical, policy, now_ms)?;
+        Ok((wid, ans.into_json()))
+    }
+
+    pub fn register_query_watch_canonical(
+        &self,
+        spec: &CanonicalQuerySpec,
+        policy: WatchPolicy,
+        now_ms: u64,
+    ) -> Result<(WatchId, CanonicalQueryAnswer)> {
+        self.observe_watch_clock(now_ms);
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("registerWatch")?;
+        let dbs = eng.dbs();
+        self.hub.register_query_watch_in_snapshot(
+            &eng,
+            &self.query_engine,
+            ExecBudgets::default(),
+            policy,
+            now_ms,
+            1,
+            |ro, schema, exec, notes| {
+                let plan = compile_query_spec_canonical(schema, spec, |ext_id| {
+                    let found = lookup_ext_id_in_txn(ro, &dbs, ext_id)?;
+                    match found {
+                        Some(key) => notes.resolved_ext_ids.push(key),
+                        None => notes.unresolved_ext_id = true,
+                    }
+                    Ok(found)
+                })?;
+                let out = exec(&plan)?;
+                let explain = spec.spec.explain.then_some(&out.explain);
+                let ans = materialize_query_answer_canonical(
+                    schema,
+                    &plan,
+                    out.result,
+                    explain,
+                    out.next_cursor.as_ref(),
+                    |ek| lookup_key_ext_id_in_txn(ro, &dbs, ek),
+                )?;
+                let h = ans.watch_hash_128();
+                Ok((ans, Some(h)))
+            },
+        )
+    }
+
+    pub fn rerun_query_watch(
+        &self,
+        watch_id: WatchId,
+        spec: &QuerySpec,
+        now_ms: u64,
+        cost_ms: u64,
+    ) -> Result<(QueryAnswer, bool)> {
+        let canonical = CanonicalQuerySpec::from_json_spec(spec.clone());
+        let (ans, changed) = self.rerun_query_watch_canonical(watch_id, &canonical, now_ms, cost_ms)?;
+        Ok((ans.into_json(), changed))
+    }
+
+    pub fn rerun_query_watch_canonical(
+        &self,
+        watch_id: WatchId,
+        spec: &CanonicalQuerySpec,
+        now_ms: u64,
+        cost_ms: u64,
+    ) -> Result<(CanonicalQueryAnswer, bool)> {
+        self.observe_watch_clock(now_ms);
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("rerunWatch")?;
+        let dbs = eng.dbs();
+        self.hub.rerun_query_watch_in_snapshot(
+            watch_id,
+            &eng,
+            &self.query_engine,
+            ExecBudgets::default(),
+            now_ms,
+            cost_ms,
+            |ro, schema, exec, notes| {
+                let plan = compile_query_spec_canonical(schema, spec, |ext_id| {
+                    let found = lookup_ext_id_in_txn(ro, &dbs, ext_id)?;
+                    match found {
+                        Some(key) => notes.resolved_ext_ids.push(key),
+                        None => notes.unresolved_ext_id = true,
+                    }
+                    Ok(found)
+                })?;
+                let out = exec(&plan)?;
+                let explain = spec.spec.explain.then_some(&out.explain);
+                let ans = materialize_query_answer_canonical(
+                    schema,
+                    &plan,
+                    out.result,
+                    explain,
+                    out.next_cursor.as_ref(),
+                    |ek| lookup_key_ext_id_in_txn(ro, &dbs, ek),
+                )?;
+                let h = ans.watch_hash_128();
+                Ok((ans, Some(h)))
+            },
+        )
+    }
+
+    pub fn unregister_watch(&self, id: WatchId) -> bool {
+        self.hub.unregister_watch(id)
+    }
+
+    pub fn catch_up_cross_process(&self, now_ms: u64) -> Result<Vec<WatchId>> {
+        self.observe_watch_clock(now_ms);
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("catchUpCrossProcess")?;
+        self.hub.catch_up_cross_process(&eng, now_ms)
+    }
+
+    pub fn tick_watches(&self, now_ms: u64) -> TickResult {
+        self.observe_watch_clock(now_ms);
+        self.hub.tick(now_ms)
+    }
+
+    pub fn next_due_watch(&self, now_ms: u64, elapsed_turn_ms: u64) -> NextDue {
+        self.observe_watch_clock(now_ms);
+        self.hub.next_due(now_ms, elapsed_turn_ms)
+    }
+
+    pub fn begin_watch_run(&self, id: WatchId) -> bool {
+        self.hub.begin_run(id)
+    }
+
+    pub fn abort_watch_run(&self, id: WatchId, requeue_dirty: bool, now_ms: u64) -> bool {
+        self.observe_watch_clock(now_ms);
+        self.hub.abort_run(id, requeue_dirty, now_ms)
+    }
+
+    pub fn caught_up(&self, now_ms: u64, soon: bool) -> bool {
+        self.observe_watch_clock(now_ms);
+        self.hub.caught_up(now_ms, soon)
+    }
+
+    pub fn watches_settled(&self) -> bool {
+        self.hub.watches_settled()
+    }
+
+    pub fn stop_watches(&self) {
+        self.hub.stop_watches();
+    }
+
+    // -----------------------------------------------------------------------
+    // Maintenance, Integrity, Stats & Backup
+    // -----------------------------------------------------------------------
+
+    /// Drives one cooperative bounded chunk of deferred index builds, HNSW pending drains, and PageRank pushes,
+    /// notifying `LiveQueryHub` immediately per committed maintenance transaction!
+    pub fn drive_background_work(&self, max_entities: usize) -> Result<bool> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_inside_txn("driveBackgroundWork")?;
+        let mut more = false;
+        let now_ms = self.watch_clock_ms();
+
+        if let Some(mr) = self.registry.drive_build_chunk_with_receipt(&eng, max_entities.max(1))? {
+            more = true;
+            self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, now_ms);
+        }
+        let schema = self.fresh_schema(&eng)?;
+        let snap_epoch = schema.epoch;
+        for def in &schema.indexes {
+            match &def.kind {
+                IndexKind::Vector { .. } => {
+                    // Churn-aware adaptive drain batch: read health from a pinned RO snapshot so
+                    // concurrent slot swaps (`compact_now` + `set_schema`) never read a recycled slot.
+                    let adaptive_batch = {
+                        let (ro, ro_schema) = eng.begin_read_pinned()?;
+                        let Some(ro_def) = ro_schema.index_by_id(def.id) else {
+                            continue;
+                        };
+                        if let Some(db) =
+                            eng.gate().open_subdb_ro(&ro, &ro_def.subdb_slot().name(), DbFlags::DEFAULT)?
+                        {
+                            let h = vector_health_in_txn(&ro, db, ro_def)?;
+                            adaptive_vec_drain_batch(h.pending_count, max_entities)
+                        } else {
+                            DEFAULT_DRAIN_BATCH
+                        }
+                    };
+                    let Some((dr, receipt)) = ignore_stale_index_race(
+                        &eng,
+                        snap_epoch,
+                        drain_pending_batch_with_receipt(&eng, def.id, adaptive_batch),
+                    )?
+                    else {
+                        continue;
+                    };
+                    if let Some((slot, mr)) = receipt {
+                        self.hub.notify_subdb_write_with_maint(
+                            mr.seq,
+                            mr.schema_epoch,
+                            mr.maint_seq,
+                            slot,
+                            &[0x01],
+                            now_ms,
+                        );
+                    }
+                    if dr.processed > 0 || dr.needs_compaction {
+                        more = true;
+                        if dr.needs_compaction {
+                            let Some((_, cmr)) = ignore_stale_index_race(
+                                &eng,
+                                snap_epoch,
+                                elmdb_vec::compact_now_with_receipt(&eng, def.id),
+                            )?
+                            else {
+                                continue;
+                            };
+                            self.hub.notify_schema_change_with_maint(cmr.seq, cmr.schema_epoch, cmr.maint_seq, now_ms);
+                        }
+                    }
+                }
+                IndexKind::Rank { .. } => {
+                    let Some((pushes, receipt)) = ignore_stale_index_race(
+                        &eng,
+                        snap_epoch,
+                        rank::drain_rank_chunk_with_receipt(&eng, def.id, 1024),
+                    )?
+                    else {
+                        continue;
+                    };
+                    if let Some((slot, mr)) = receipt {
+                        self.hub.notify_subdb_write_with_maint(
+                            mr.seq,
+                            mr.schema_epoch,
+                            mr.maint_seq,
+                            slot,
+                            &[0x01],
+                            now_ms,
+                        );
+                    }
+                    if pushes > 0 {
+                        more = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(more)
+    }
+
+    /// Drains up to `max_batch` pending vector index entries for `index_name` WITHOUT triggering
+    /// automatic HNSW compaction. Returns the number of drained entries.
+    pub fn drain_vector_pending(&self, index_name: &str, max_batch: usize) -> Result<usize> {
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("drain_vector_pending")?;
+        self.require_writable()?;
+        let schema = self.fresh_schema(&eng)?;
+        let def = schema
+            .indexes
+            .iter()
+            .find(|i| i.name == index_name && matches!(i.kind, IndexKind::Vector { .. }))
+            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown vector index '{index_name}'")))?;
+        let (dr, receipt) = drain_pending_batch_with_receipt(&eng, def.id, max_batch.max(1))?;
+        if let Some((slot, mr)) = receipt {
+            self.hub.notify_subdb_write_with_maint(
+                mr.seq,
+                mr.schema_epoch,
+                mr.maint_seq,
+                slot,
+                &[0x01],
+                self.watch_clock_ms(),
+            );
+        }
+        Ok(dr.processed)
+    }
+
+    /// Explicitly compacts a vector index in-place via shadow HNSW slot swap (`compact_now`),
+    /// reclaiming tombstoned nodes without rebuilding from scratch.
+    pub fn compact_vector_index(&self, index_name: &str) -> Result<()> {
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("compact_vector_index")?;
+        self.require_writable()?;
+        let schema = self.fresh_schema(&eng)?;
+        let def = schema
+            .indexes
+            .iter()
+            .find(|i| i.name == index_name && matches!(i.kind, IndexKind::Vector { .. }))
+            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown vector index '{index_name}'")))?;
+        let (_, cmr) = elmdb_vec::compact_now_with_receipt(&eng, def.id)?;
+        self.hub.notify_schema_change_with_maint(cmr.seq, cmr.schema_epoch, cmr.maint_seq, self.watch_clock_ms());
+        Ok(())
+    }
+
+    /// Flushes LMDB pages and seals `synced.v2` durably WITHOUT draining deferred index builds,
+    /// HNSW pending queues, or PageRank push queues — cheap, predictable durability sync.
+    pub fn sync(&self) -> Result<()> {
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("sync")?;
+        self.require_writable()?;
+        eng.sync()?;
+        Ok(())
+    }
+
+    /// Completes all pending deferred index builds, HNSW pending queues, PageRank push queues, notifies watches
+    /// immediately per committed maintenance chunk, and fsyncs cleanly.
+    pub fn flush(&self) -> Result<()> {
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("flush")?;
+        self.require_writable()?;
+        let now_ms = self.watch_clock_ms();
+        while let Some(mr) = self.registry.drive_build_chunk_with_receipt(&eng, 2048)? {
+            self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, now_ms);
+        }
+        let schema = self.fresh_schema(&eng)?;
+        let snap_epoch = schema.epoch;
+        for def in &schema.indexes {
+            match &def.kind {
+                IndexKind::Vector { .. } => {
+                    let needs_compact = loop {
+                        let Some((dr, receipt)) = ignore_stale_index_race(
+                            &eng,
+                            snap_epoch,
+                            drain_pending_batch_with_receipt(&eng, def.id, DEFAULT_DRAIN_BATCH),
+                        )?
+                        else {
+                            break false;
+                        };
+                        if let Some((slot, mr)) = receipt {
+                            self.hub.notify_subdb_write_with_maint(
+                                mr.seq,
+                                mr.schema_epoch,
+                                mr.maint_seq,
+                                slot,
+                                &[0x01],
+                                now_ms,
+                            );
+                        }
+                        if dr.processed == 0 {
+                            break dr.needs_compaction;
+                        }
+                    };
+                    if needs_compact {
+                        let Some((_, cmr)) = ignore_stale_index_race(
+                            &eng,
+                            snap_epoch,
+                            elmdb_vec::compact_now_with_receipt(&eng, def.id),
+                        )?
+                        else {
+                            continue;
+                        };
+                        self.hub.notify_schema_change_with_maint(cmr.seq, cmr.schema_epoch, cmr.maint_seq, now_ms);
+                    }
+                }
+                IndexKind::Rank { .. } => {
+                    while let Some((pushes, receipt)) = ignore_stale_index_race(
+                        &eng,
+                        snap_epoch,
+                        rank::drain_rank_chunk_with_receipt(&eng, def.id, rank::DEFAULT_PUSH_BUDGET),
+                    )? {
+                        if let Some((slot, mr)) = receipt {
+                            self.hub.notify_subdb_write_with_maint(
+                                mr.seq,
+                                mr.schema_epoch,
+                                mr.maint_seq,
+                                slot,
+                                &[0x01],
+                                now_ms,
+                            );
+                        }
+                        if pushes == 0 {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        eng.sync()?;
+        Ok(())
+    }
+
+    pub fn index_status(&self) -> Result<Vec<IndexStatus>> {
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("indexStatus")?;
+        // Read `BuildState` and live vector/rank health inside ONE pinned RO MVCC snapshot so
+        // concurrent `set_schema` / `drive_background_work` commits can never produce a torn status!
+        let (ro, schema) = eng.begin_read_pinned()?;
+        let dbs = eng.dbs();
+        let mut out = Vec::with_capacity(schema.indexes.len());
+        for def in &schema.indexes {
+            let state = self.registry.effective_build_state(&ro, &eng, &dbs, def)?;
+            let st = ProjIndexStatus { index_id: def.id, name: def.name.clone(), slot: def.slot, state };
+            let mut item = IndexStatus::from_proj(&schema, &st);
+            match &def.kind {
+                IndexKind::Vector { .. } => {
+                    if let Some(db) = eng.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                        let h = vector_health_in_txn(&ro, db, def)?;
+                        item.pending_count = Some(h.pending_count);
+                        item.tombstone_ratio = Some(h.tombstone_ratio);
+                    } else {
+                        item.pending_count = Some(0);
+                        item.tombstone_ratio = Some(0.0);
+                    }
+                }
+                IndexKind::Rank { .. } => {
+                    if let Some(db) = eng.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                        let h = rank::rank_health_in_txn(&ro, db)?;
+                        item.rank_residual_l1 = Some(h.residual_l1);
+                    } else {
+                        item.rank_residual_l1 = Some(0.0);
+                    }
+                }
+                _ => {}
+            }
+            out.push(item);
+        }
+        Ok(out)
+    }
+
+    pub fn check(&self, index_name: Option<&str>) -> Result<CheckReport> {
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("check")?;
+        let schema = self.fresh_schema(&eng)?;
+        let idx_id = match index_name {
+            Some(name) => Some(resolve_unique_index_id(&schema, name)?),
+            None => None,
+        };
+        let proj_report = self.registry.check(&eng, idx_id)?;
+        let mut report = CheckReport::from_proj(proj_report);
+        if idx_id.is_none() {
+            let (ro, ro_schema) = eng.begin_read_pinned()?;
+            let primary_mismatches = check_primary_integrity(&ro, &ro_schema, &eng.dbs(), 16)?;
+            if !primary_mismatches.is_empty() {
+                report.clean = false;
+                report.mismatches.extend(primary_mismatches);
+            }
+        }
+        Ok(report)
+    }
+
+    pub fn rebuild(&self, index_name: Option<&str>) -> Result<()> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_inside_txn("rebuild")?;
+        let op = crate::diagnostics::Op::rebuild(eng.gate().mode());
+        let res = op.in_scope(|| {
+            let schema = self.fresh_schema(&eng)?;
+            let idx_id = match index_name {
+                Some(name) => {
+                    let id = resolve_unique_index_id(&schema, name)?;
+                    if let Some(def) = schema.index_by_id(id) {
+                        let type_name = schema.type_by_id(def.type_id).map_or("", |t| t.name.as_str());
+                        op.record_rebuild_target(type_name, &def.name);
+                    }
+                    Some(id)
+                }
+                None => None,
+            };
+            let (_, mr) = self.registry.rebuild_with_receipt(&eng, idx_id)?;
+            self.query_engine.clear_cache();
+            self.hub.notify_full_rebuild_with_maint(mr.seq, mr.schema_epoch, mr.maint_seq, self.watch_clock_ms());
+            Ok(())
+        });
+        op.ended(res)
+    }
+
+    /// Destroys all entities belonging to an archived type in a single atomic transaction.
+    /// Routes through `transact_scoped_with_receipt` so both Rust and host/JS `beforeCommit` hooks
+    /// run, live watches receive direct deltas, 0-row purges abort without bumping `commit_seq`,
+    /// and `MDB_MAP_FULL` grows and retries automatically when zero hooks were invoked.
+    pub fn purge_archived(&self, type_name: &str) -> Result<u64> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_inside_txn("purgeArchived")?;
+        for attempt in 0..=8 {
+            match self.transact_scoped_with_receipt(&eng, TransactOptions::default(), || {
+                self.with_active_ctx_mut(|tx| {
+                    let td = tx.schema().types.iter().find(|t| t.name == type_name).ok_or_else(|| {
+                        ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'"))
+                    })?;
+                    if !td.archived {
+                        return Err(ElmdbError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("type '{type_name}' is active; only archived types can be purged"),
+                        ));
+                    }
+                    let rows = tx.list_by_type(type_name, true)?;
+                    let count = rows.len() as u64;
+                    for row in rows {
+                        tx.exec(&WireOp::Destroy { target: EntityTarget::ExternalId(row.id) })?;
+                    }
+                    Ok(count)
+                })
+            }) {
+                (Ok((count, _)), _) => return Ok(count),
+                (Err(err), Some(info)) if err.is_map_full() => {
+                    let target = info.map_size_before.saturating_mul(2);
+                    eng.gate().grow_map(Some(target))?;
+                    if info.hooks_invoked || attempt == 8 {
+                        return Err(err);
+                    }
+                }
+                (Err(err), _) => return Err(err),
+            }
+        }
+        unreachable!("retry loop returns on final attempt")
+    }
+
+    pub fn stats(&self) -> Result<DatabaseStats> {
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("stats")?;
+        let (ro, schema) = eng.begin_read_pinned()?;
+        let dbs = eng.dbs();
+        let commit_seq = read_commit_seq(&ro, &dbs)?;
+        let txnid = ro.txnid();
+        let freelist_pages = ro.freelist_pages()?;
+        let mut type_counts = BTreeMap::new();
+        for td in &schema.types {
+            let cnt = scan_type_keys(&ro, &dbs, td.id)?.len() as u64;
+            type_counts.insert(td.name.clone(), cnt);
+        }
+        let mut hnsw_pending_count = 0u64;
+        let mut hnsw_tombstone_ratio = 0.0f64;
+        let mut rank_residual_l1 = 0.0f64;
+        for def in &schema.indexes {
+            match &def.kind {
+                IndexKind::Vector { .. } => {
+                    if let Some(db) = eng.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                        let h = vector_health_in_txn(&ro, db, def)?;
+                        hnsw_pending_count = hnsw_pending_count.saturating_add(h.pending_count);
+                        hnsw_tombstone_ratio = hnsw_tombstone_ratio.max(h.tombstone_ratio);
+                    }
+                }
+                IndexKind::Rank { .. } => {
+                    if let Some(db) = eng.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                        let h = rank::rank_health_in_txn(&ro, db)?;
+                        rank_residual_l1 += h.residual_l1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        drop(ro);
+        let inv = self.hub.stats();
+        let pc = self.query_engine.cache_stats();
+        let gate = eng.gate();
+        Ok(DatabaseStats {
+            schema_epoch: schema.epoch,
+            commit_seq,
+            txnid,
+            type_counts,
+            index_count: schema.indexes.len(),
+            active_watches: inv.active_watches,
+            tier2_live_ranges: inv.tier2_live_ranges,
+            tier2_slab_bytes: inv.tier2_slab_bytes,
+            plan_cache_hits: pc.hits,
+            plan_cache_misses: pc.misses,
+            map_size_bytes: gate.map_size() as u64,
+            page_size_bytes: gate.page_size() as u64,
+            hnsw_pending_count,
+            hnsw_tombstone_ratio,
+            rank_residual_l1,
+            freelist_pages,
+        })
+    }
+
+    /// Creates a consistent live compacted backup into `target` with a verified `synced.v2` durability sidecar,
+    /// swapping atomically when replacing an existing backup so crashes never destroy the previous backup.
+    pub fn backup_into(&self, target: impl AsRef<Path>, into: BackupInto) -> Result<()> {
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("backup")?;
+        let target = target.as_ref();
+        let (clean_target, existing) = crate::fs_publish::normalize_non_symlink_target_dir(target)?;
+        let target = clean_target.as_path();
+        crate::fs_publish::ensure_not_self_or_descendant(&self.dir, target)?;
+
+        if let Some(meta) = existing {
+            if !meta.is_dir() {
+                return Err(ElmdbError::new(
+                    ErrorCode::AlreadyExists,
+                    format!("backup target '{}' is not a directory", target.display()),
+                ));
+            }
+            let mut entries = fs::read_dir(target)
+                .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot read backup target: {e}")))?;
+            let is_empty = entries.next().is_none();
+            if !is_empty {
+                match into {
+                    BackupInto::New => {
+                        return Err(ElmdbError::new(
+                            ErrorCode::AlreadyExists,
+                            format!("backup target '{}' is not empty", target.display()),
+                        ));
+                    }
+                    BackupInto::Backups => {
+                        if !target.join(BACKUP_MARKER).exists() {
+                            return Err(ElmdbError::new(
+                                ErrorCode::AlreadyExists,
+                                format!(
+                                    "refusing to overwrite non-backup directory '{}' (missing {BACKUP_MARKER})",
+                                    target.display()
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        let parent = crate::fs_publish::parent_dir(target);
+        fs::create_dir_all(parent)
+            .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot create backup parent: {e}")))?;
+
+        let pid = std::process::id();
+        let nonce = NEXT_STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+        // Acquire sibling run-lock FIRST so `cleanup` drops BEFORE `_run_lock` (reverse drop order)
+        // and no concurrent backup's stray sweep can ever touch our in-flight `-tmp`/`-old` dirs.
+        let run_lock = crate::fs_publish::BackupRunLock::acquire(parent, pid, nonce)?;
+        crate::fs_publish::cleanup_stray_backup_dirs(parent, Some(target), Some(run_lock.run_key()));
+
+        let staging = parent.join(format!(".elmdb-backup-tmp-{pid}-{nonce}"));
+        let mut cleanup = DirCleanupGuard(Some(staging.clone()));
+
+        eng.gate().copy_compacted(&staging)?;
+        {
+            use std::io::Write;
+            let mut marker = fs::File::create(staging.join(BACKUP_MARKER))
+                .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot create backup marker: {e}")))?;
+            marker
+                .write_all(b"elmdb-v2-backup\n")
+                .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot write backup marker: {e}")))?;
+            marker.sync_all().map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot sync backup marker: {e}")))?;
+        }
+
+        // Re-validate self-overwrite right before publishing so a concurrent symlink/mount race cannot bypass it.
+        crate::fs_publish::ensure_not_self_or_descendant(&self.dir, target)?;
+        match into {
+            BackupInto::New => crate::fs_publish::atomic_publish_dir_new(&staging, target)?,
+            BackupInto::Backups => {
+                crate::fs_publish::atomic_publish_dir_replace(&staging, target, BACKUP_MARKER, nonce)?;
+            }
+        }
+        cleanup.disarm();
+        drop(run_lock);
+        Ok(())
+    }
+
+    pub fn close(&self) -> Result<()> {
+        self.close_inner(Some(Duration::from_secs(5)), true)
+    }
+
+    pub fn close_within(&self, timeout: Option<Duration>) -> Result<()> {
+        self.close_inner(timeout, true)
+    }
+
+    pub fn close_at_exit(&self, timeout: Duration) -> Result<()> {
+        self.close_inner(Some(timeout), false)
+    }
+
+    /// Marks the database closed, waits for active operations to drain (using `Condvar` + `SeqCst` handshake),
+    /// syncs if drained & writable, and immediately drops the underlying `Engine<LmdbStore>` (`mdb_env_close`).
+    /// Concurrent `close()` callers wait until closing finishes instead of returning prematurely.
+    fn close_inner(&self, timeout: Option<Duration>, propagate_sync_err: bool) -> Result<()> {
+        let in_self_txn = self.has_active_txn();
+        if propagate_sync_err && in_self_txn {
+            self.forbid_inside_txn("close")?;
+        }
+        if !propagate_sync_err && in_self_txn {
+            // Process exit while a transact() is still on the calling thread's stack:
+            // abort its thread-local RwTxn immediately and skip waiting on our own OpGuard.
+            let _ = try_with_active_txns(|m| {
+                if let Ok(mut map) = m.try_borrow_mut() {
+                    let _ = map.remove(&self.id);
+                }
+            });
+        }
+        struct ClearHostHooksOnDrop<'a>(&'a Mutex<Vec<RegisteredHostHook>>);
+        impl Drop for ClearHostHooksOnDrop<'_> {
+            fn drop(&mut self) {
+                let taken = {
+                    let mut guard = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    std::mem::take(&mut *guard)
+                };
+                drop(taken);
+            }
+        }
+        // Release host hook closures even on panic unwind to break any
+        // `Database -> host_hooks -> Arc<Database>` reference cycles on closed handles.
+        let _clear_hooks = ClearHostHooksOnDrop(&self.host_hooks);
+        // Signal the periodic Grouped sync worker to stop without blocking so `close_within(Some(timeout))`
+        // strictly honors `timeout` even if the worker is currently blocked inside `eng.sync()` waiting
+        // on an active writer; `lifecycle.close` drains the worker's `OpGuard` within `timeout`, and we
+        // only join the thread after drain succeeds (and never during `close_at_exit`).
+        if let Some(ref worker) = self.grouped_sync {
+            worker.signal_stop();
+        }
+        let read_only = self.read_only;
+        let close_res = self.lifecycle.close(
+            timeout,
+            propagate_sync_err,
+            read_only,
+            in_self_txn,
+            || self.hub.stop_watches(),
+            |eng| {
+                let sync_res = if read_only { Ok(()) } else { eng.sync() };
+                drop(eng);
+                sync_res
+            },
+        );
+        if close_res.is_ok()
+            && propagate_sync_err
+            && let Some(ref worker) = self.grouped_sync
+        {
+            worker.join();
+        }
+        close_res
+    }
+
+    /// Restores retired `__archived_*` declared field definitions and values during lossless `dump::load`.
+    /// Restores primary entities with exact `EntityKey`s and `SEQ_ENTITY_KEY` HWM during `dump::load`.
+    pub(crate) fn restore_loaded_entities(
+        &self,
+        entities: &[elmdb_engine::LoadedEntitySpec],
+        next_entity_key_hwm: u64,
+    ) -> Result<()> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_inside_txn("restore_loaded_entities")?;
+        eng.restore_loaded_entities(entities, next_entity_key_hwm)
+    }
+
+    /// Restores primary relations with exact `RelKey`s and `SEQ_REL_KEY` HWM during `dump::load`.
+    pub(crate) fn restore_loaded_relations(
+        &self,
+        relations: &[elmdb_engine::LoadedRelationSpec],
+        next_rel_key_hwm: u64,
+    ) -> Result<()> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_inside_txn("restore_loaded_relations")?;
+        eng.restore_loaded_relations(relations, next_rel_key_hwm)
+    }
+
+    /// Restores retired `__archived_*` declared field definitions, values, and per-field archived
+    /// flags on archived types during lossless `dump::load`.
+    pub(crate) fn restore_loaded_retired_fields(
+        &self,
+        retired_defs: &[(String, String, elmdb_engine::RawField)],
+        retired_values: &[(String, Vec<(String, CanonicalValue)>)],
+        archived_type_fields: &[(String, String)],
+    ) -> Result<()> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_inside_txn("restore_loaded_retired_fields")?;
+        eng.restore_loaded_retired_fields(retired_defs, retired_values, archived_type_fields)
+    }
+
+    /// Restores persisted entity and relation timestamps during lossless `dump::load`.
+    pub(crate) fn restore_loaded_timestamps(
+        &self,
+        entity_timestamps: &[(String, i64, i64, i64)],
+        edge_timestamps: &[(String, String, String, i64)],
+    ) -> Result<()> {
+        let eng = self.enter_op()?;
+        self.require_writable()?;
+        self.forbid_inside_txn("restore_loaded_timestamps")?;
+        eng.restore_loaded_timestamps(entity_timestamps, edge_timestamps)
+    }
+
+    /// Streams all primary entities and outgoing relations from a single pinned MVCC read snapshot
+    /// with O(out_degree) working memory per entity.
+    pub fn visit_primary(&self, mut on_record: impl FnMut(PrimaryRecord) -> Result<()>) -> Result<()> {
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("visit_primary")?;
+        let (ro, schema) = eng.begin_read_pinned()?;
+        let dbs = eng.dbs();
+        let mut cur = ro.cursor(dbs.entities)?;
+        let mut item = cur.first()?;
+        while let Some((k, _)) = item {
+            if k.len() == 8 {
+                let ek = EntityKey::from_ne_bytes(k.try_into().expect("8"));
+                if let Some(row) = read_stored_row(&ro, &schema, &dbs, ek)? {
+                    let ext_id = row.id.clone();
+                    on_record(PrimaryRecord::Entity(row))?;
+                    for edge in read_relations_out_in_txn(&ro, &schema, &dbs, &ext_id, None)? {
+                        on_record(PrimaryRecord::Relation(edge))?;
+                    }
+                }
+            }
+            item = cur.next()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn snapshot_for_dump(&self) -> Result<DumpSnapshot> {
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("dump")?;
+        let (ro, schema) = eng.begin_read_pinned()?;
+        let dbs = eng.dbs();
+
+        let mut rows = Vec::new();
+        {
+            let mut cur = ro.cursor(dbs.entities)?;
+            let mut item = cur.first()?;
+            while let Some((k, _)) = item {
+                if k.len() == 8 {
+                    let ek = EntityKey::from_ne_bytes(k.try_into().expect("8"));
+                    if let Some(row_and_extra) = elmdb_engine::read_raw_dump_row(&ro, &schema, &dbs, ek)? {
+                        rows.push(row_and_extra);
+                    }
+                }
+                item = cur.next()?;
+            }
+        }
+
+        let mut edges = Vec::new();
+        for (r, _) in &rows {
+            edges.extend(read_relations_out_in_txn(&ro, &schema, &dbs, &r.id, None)?);
+        }
+
+        let mut embeddings = Vec::new();
+        for def in &schema.indexes {
+            if let IndexKind::Vector { dims, .. } = &def.kind {
+                for (r, _) in &rows {
+                    if r.type_id != def.type_id {
+                        continue;
+                    }
+                    let vecs = read_entity_embeddings(&ro, &dbs, def.id, r.key, *dims as usize)?;
+                    if !vecs.is_empty() {
+                        embeddings.push((def.name.clone(), r.id.clone(), vecs));
+                    }
+                }
+            }
+        }
+        let counters = list_counters_in_txn(&ro, &dbs)?;
+        let (next_entity_key, next_rel_key) = elmdb_engine::read_sequence_hwms_in_txn(&ro, &dbs)?;
+        Ok(DumpSnapshot { schema, rows, edges, embeddings, counters, next_entity_key, next_rel_key })
+    }
+}
+
+pub(crate) struct DumpSnapshot {
+    pub schema: Arc<CompiledSchema>,
+    pub rows: Vec<(StoredRow, BTreeMap<String, CanonicalValue>)>,
+    pub edges: Vec<StoredEdge>,
+    pub embeddings: Vec<(String, String, Vec<Vec<f32>>)>,
+    pub counters: BTreeMap<String, u64>,
+    pub next_entity_key: u64,
+    pub next_rel_key: u64,
+}
+
+fn batch_is_definitely_hookless(schema: &CompiledSchema, ops: &[WireOp], hook_mask: &TypeMask) -> bool {
+    if hook_mask.is_empty() {
+        return true;
+    }
+    if hook_mask.is_all() {
+        return false;
+    }
+    ops.iter().all(|op| match op {
+        WireOp::Create { type_name, .. } => schema.type_by_name(type_name).is_some_and(|td| !hook_mask.contains(td.id)),
+        _ => false,
+    })
+}
+
+fn read_canonical_row_resolved_in_txn<R: KvRead>(
+    ro: &R,
+    schema: &CompiledSchema,
+    dbs: &elmdb_engine::SystemDbs,
+    ext_id: &str,
+) -> Result<Option<CanonicalRow>> {
+    let Some(ek) = lookup_ext_id_in_txn(ro, dbs, ext_id)? else {
+        return Ok(None);
+    };
+    let Some(stored) = read_stored_row(ro, schema, dbs, ek)? else {
+        return Ok(None);
+    };
+    let mut cache: FxHashMap<EntityKey, String> = FxHashMap::default();
+    let mut resolve_key = |k: EntityKey| -> Result<String> {
+        if let Some(cached) = cache.get(&k) {
+            return Ok(cached.clone());
+        }
+        let resolved = lookup_key_ext_id_in_txn(ro, dbs, k)?.unwrap_or_else(|| format!("__deleted:{}", k.0));
+        cache.insert(k, resolved.clone());
+        Ok(resolved)
+    };
+    Ok(Some(CanonicalRow::from_stored_resolved(&stored, &mut resolve_key)?))
+}
+
+fn read_canonical_edges_resolved_in_txn<R: KvRead>(
+    ro: &R,
+    schema: &CompiledSchema,
+    dbs: &elmdb_engine::SystemDbs,
+    ext_id: &str,
+    rel_kind: Option<&str>,
+    dir: EdgeDir,
+) -> Result<Vec<CanonicalRelationRow>> {
+    let mut raw = Vec::new();
+    if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
+        raw.extend(read_relations_out_in_txn(ro, schema, dbs, ext_id, rel_kind)?);
+    }
+    if matches!(dir, EdgeDir::In | EdgeDir::Both) {
+        raw.extend(read_relations_in_in_txn(ro, schema, dbs, ext_id, rel_kind)?);
+    }
+    let mut cache: FxHashMap<EntityKey, String> = FxHashMap::default();
+    let mut out = Vec::with_capacity(raw.len());
+    for e in &raw {
+        let src_id = if let Some(s) = cache.get(&e.src) {
+            s.clone()
+        } else {
+            let s = lookup_key_ext_id_in_txn(ro, dbs, e.src)?.unwrap_or_else(|| format!("__deleted:{}", e.src.0));
+            cache.insert(e.src, s.clone());
+            s
+        };
+        let dst_id = if let Some(s) = cache.get(&e.dst) {
+            s.clone()
+        } else {
+            let s = lookup_key_ext_id_in_txn(ro, dbs, e.dst)?.unwrap_or_else(|| format!("__deleted:{}", e.dst.0));
+            cache.insert(e.dst, s.clone());
+            s
+        };
+        let mut resolve_key = |k: EntityKey| -> Result<String> {
+            if let Some(cached) = cache.get(&k) {
+                return Ok(cached.clone());
+            }
+            let resolved = lookup_key_ext_id_in_txn(ro, dbs, k)?.unwrap_or_else(|| format!("__deleted:{}", k.0));
+            cache.insert(k, resolved.clone());
+            Ok(resolved)
+        };
+        out.push(CanonicalRelationRow::from_stored_resolved(e, src_id, dst_id, &mut resolve_key)?);
+    }
+    Ok(out)
+}
+
+fn build_host_hook_delta(
+    ctx: &TxnCtx<'static, LmdbStore, OsVfs, SystemClock>,
+    snap: &HookRoundSnapshot,
+) -> Result<HostHookDelta> {
+    let sc = ctx.schema();
+    let entities =
+        snap.entity_deltas
+            .iter()
+            .filter_map(|d| {
+                if d.before.is_none() && d.after.is_none() {
+                    return None;
+                }
+                let type_name = sc.type_by_id(d.type_id).map(|t| t.name.clone()).unwrap_or_default();
+                let id = d.after.as_ref().or(d.before.as_ref()).map(|r| r.header.ext_id.clone()).unwrap_or_default();
+                let op =
+                    match (&d.before, &d.after) {
+                        (None, Some(_)) => "create",
+                        (Some(_), None) => "destroy",
+                        (Some(b), Some(a)) if b.header.is_trashed() != a.header.is_trashed() => {
+                            if a.header.is_trashed() { "trash" } else { "restore" }
+                        }
+                        _ => "update",
+                    };
+                Some(HostEntityDelta { id, type_name, op })
+            })
+            .collect();
+    let mut edges = Vec::with_capacity(snap.edge_deltas.len());
+    for e in &snap.edge_deltas {
+        if e.before.is_none() && e.after.is_none() {
+            continue;
+        }
+        let rel_kind = sc.relation_by_id(e.kind).map(|r| r.name.clone()).unwrap_or_default();
+        let op = match (&e.before, &e.after) {
+            (None, Some(_)) => "link",
+            (Some(_), None) => "unlink",
+            _ => "update",
+        };
+        let endpoints = e.after.as_ref().or(e.before.as_ref()).map(|pe| (pe.src, pe.dst));
+        let (source_id, target_id) = match endpoints {
+            Some((src_key, dst_key)) => (
+                ctx.resolve_ext_id(src_key)?.unwrap_or_else(|| format!("__deleted:{}", src_key.0)),
+                ctx.resolve_ext_id(dst_key)?.unwrap_or_else(|| format!("__deleted:{}", dst_key.0)),
+            ),
+            None => (String::new(), String::new()),
+        };
+        edges.push(HostEdgeDelta { rel_kind, op, source_id, target_id });
+    }
+    Ok(HostHookDelta { commit_seq: snap.commit_seq, entities, edges })
+}
+
+struct RestoreCtxGuard {
+    db_id: u64,
+    ctx: Option<TxnCtx<'static, LmdbStore, OsVfs, SystemClock>>,
+}
+
+impl Drop for RestoreCtxGuard {
+    fn drop(&mut self) {
+        if let Some(ctx) = self.ctx.take() {
+            let _ = try_with_active_txns(|m| {
+                if let Ok(mut map) = m.try_borrow_mut()
+                    && let Some(slot) = map.get_mut(&self.db_id)
+                {
+                    slot.ctx = Some(ctx);
+                }
+            });
+        }
+    }
+}
+
+fn resolve_unique_index_id(schema: &CompiledSchema, name: &str) -> Result<IndexId> {
+    // Check exact unqualified matches first so dotted index names (e.g. `v1.emb`) resolve cleanly.
+    let exact: Vec<_> = schema.indexes.iter().filter(|i| i.name == name).collect();
+    if exact.len() == 1 {
+        return Ok(exact[0].id);
+    }
+    if exact.len() > 1 {
+        let qualified: Vec<String> = exact
+            .iter()
+            .map(|i| {
+                let tn = schema.type_by_id(i.type_id).map_or("?", |t| t.name.as_str());
+                format!("{tn}.{}", i.name)
+            })
+            .collect();
+        return Err(ElmdbError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "ambiguous index name '{name}' matches multiple types ({}); qualify as 'TypeName.{name}'",
+                qualified.join(", ")
+            ),
+        ));
+    }
+    if let Some((type_name, idx_name)) = name.split_once('.') {
+        let tdef = schema
+            .type_by_name_any(type_name)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'")))?;
+        return schema
+            .indexes
+            .iter()
+            .find(|i| i.type_id == tdef.id && i.name == idx_name)
+            .map(|i| i.id)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index '{name}'")));
+    }
+    Err(ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index '{name}'")))
+}
+
+fn lookup_key_ext_id_in_txn<R: KvRead>(
+    ro: &R,
+    dbs: &elmdb_engine::SystemDbs,
+    key: EntityKey,
+) -> Result<Option<String>> {
+    let Some(raw) = ro.get(dbs.entities, &key.to_ne_bytes())? else {
+        return Ok(None);
+    };
+    let (hdr, _) = decode_row_header(raw)?;
+    Ok(Some(hdr.ext_id))
+}
+
+#[inline]
+fn should_coalesce_strict_batch(mode: DurabilityMode, ops_empty: bool, host_hooks_empty: bool) -> bool {
+    mode == DurabilityMode::Strict && !ops_empty && host_hooks_empty
+}
+
+enum CoalescedCommitAction<T> {
+    Committed(T),
+    RetryMapFull(ElmdbError),
+    Fail(ElmdbError),
+}
+
+fn move_deferred_to_solo(active: &mut Vec<usize>, solo: &mut Vec<usize>, deferred: Vec<usize>) {
+    for idx in deferred {
+        active.retain(|&a| a != idx);
+        solo.push(idx);
+    }
+}
+
+fn classify_coalesced_commit_result<T>(res: Result<T>) -> CoalescedCommitAction<T> {
+    match res {
+        Ok(v) => CoalescedCommitAction::Committed(v),
+        Err(err) if err.is_map_full() => CoalescedCommitAction::RetryMapFull(err),
+        Err(err) => CoalescedCommitAction::Fail(err),
+    }
+}
+
+fn is_stale_index_race(eng: &EngineHandle, snap_epoch: u64, err: &ElmdbError) -> bool {
+    err.code == ErrorCode::UnknownIndex && eng.schema().epoch != snap_epoch
+}
+
+fn ignore_stale_index_race<T>(eng: &EngineHandle, snap_epoch: u64, res: Result<T>) -> Result<Option<T>> {
+    match res {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if is_stale_index_race(eng, snap_epoch, &e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Computes bounded adaptive HNSW drain batch size under pending backpressure.
+#[inline]
+fn adaptive_vec_drain_batch(pending_count: u64, max_entities: usize) -> usize {
+    if pending_count > PENDING_BACKPRESSURE_THRESHOLD {
+        max_entities.clamp(DEFAULT_DRAIN_BATCH, 256)
+    } else {
+        DEFAULT_DRAIN_BATCH
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_mode_clears_mdb_nosync_while_grouped_and_unsafe_set_it() {
+        for (mode, expect_no_sync) in
+            [(DurabilityMode::Strict, false), (DurabilityMode::Grouped, true), (DurabilityMode::Unsafe, true)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::open(dir.path(), OpenOptions { durability: mode, ..Default::default() }).unwrap();
+            let is_no_sync = db.lifecycle.handle.read().unwrap().as_ref().unwrap().gate().store().is_no_sync();
+            assert_eq!(is_no_sync, expect_no_sync, "unexpected MDB_NOSYNC state for {mode:?}");
+            db.close().unwrap();
+        }
+    }
+
+    #[test]
+    fn batch_b_close_within_timeout_reports_error_for_writable_readonly_and_concurrent_waiters() {
+        // 1. Writable DB: active op blocks drain -> `close_within` returns DurabilityFailed,
+        //    concurrent waiter with shorter timeout times out cleanly, concurrent waiter without
+        //    shorter timeout sees recorded DurabilityFailed, and `close_at_exit` returns Ok(()).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Arc::new(Database::open(dir.path(), OpenOptions::default()).unwrap());
+            let held_op = db.enter_op().unwrap();
+
+            let db_closer = Arc::clone(&db);
+            let closer = std::thread::spawn(move || db_closer.close_within(Some(Duration::from_millis(500))));
+            while !db.lifecycle.closed.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            // Waiter with shorter timeout fails immediately on waiter deadline (writable -> DurabilityFailed).
+            let waiter_err = db.close_within(Some(Duration::from_millis(15))).unwrap_err();
+            assert_eq!(waiter_err.code, ErrorCode::DurabilityFailed);
+            assert!(waiter_err.message.contains("concurrent close"), "got: {}", waiter_err.message);
+            // `close_at_exit` waiter timing out returns Ok(()).
+            db.close_at_exit(Duration::from_millis(15)).unwrap();
+            // Unbounded waiter waits for closer to finish and sees the recorded DurabilityFailed.
+            let db_waiter = Arc::clone(&db);
+            let waiter = std::thread::spawn(move || db_waiter.close());
+
+            let err1 = closer.join().unwrap().unwrap_err();
+            assert_eq!(err1.code, ErrorCode::DurabilityFailed);
+            let err2 = waiter.join().unwrap().unwrap_err();
+            assert_eq!(err2.code, ErrorCode::DurabilityFailed);
+            db.close_at_exit(Duration::from_millis(10)).unwrap();
+            drop(held_op);
+        }
+
+        // 1b. Concurrent waiter with generous timeout waits for a succeeding closer and returns Ok(()).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Arc::new(Database::open(dir.path(), OpenOptions::default()).unwrap());
+            let held_op = db.enter_op().unwrap();
+
+            let db_closer = Arc::clone(&db);
+            let closer = std::thread::spawn(move || db_closer.close_within(Some(Duration::from_millis(500))));
+            while !db.lifecycle.closed.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            let db_waiter = Arc::clone(&db);
+            let waiter = std::thread::spawn(move || db_waiter.close_within(Some(Duration::from_millis(500))));
+            std::thread::sleep(Duration::from_millis(25));
+            drop(held_op);
+
+            closer.join().unwrap().unwrap();
+            waiter.join().unwrap().unwrap();
+        }
+
+        // 2. First closer via `close_at_exit` on active-op drain timeout returns Ok(()) (does not propagate).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+            let held_op = db.enter_op().unwrap();
+            db.close_at_exit(Duration::from_millis(15)).unwrap();
+            assert_eq!(db.close().unwrap_err().code, ErrorCode::DurabilityFailed);
+            drop(held_op);
+        }
+
+        // 3. Read-only DB: active op blocks drain -> `close_within` and concurrent waiter return DatabaseLocked.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let rw = Database::open(dir.path(), OpenOptions::default()).unwrap();
+            rw.close().unwrap();
+
+            let ro =
+                Arc::new(Database::open(dir.path(), OpenOptions { read_only: true, ..Default::default() }).unwrap());
+            let held_op = ro.enter_op().unwrap();
+            let ro_closer = Arc::clone(&ro);
+            let closer = std::thread::spawn(move || ro_closer.close_within(Some(Duration::from_millis(500))));
+            while !ro.lifecycle.closed.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            let ro_waiter_err = ro.close_within(Some(Duration::from_millis(15))).unwrap_err();
+            assert_eq!(ro_waiter_err.code, ErrorCode::DatabaseLocked);
+            assert!(ro_waiter_err.message.contains("concurrent close"), "got: {}", ro_waiter_err.message);
+            let err = closer.join().unwrap().unwrap_err();
+            assert_eq!(err.code, ErrorCode::DatabaseLocked);
+            assert_eq!(ro.close().unwrap_err().code, ErrorCode::DatabaseLocked);
+            drop(held_op);
+        }
+
+        // 4. Clean drain on writable DB succeeds and second `close()` is idempotent Ok(()).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+            db.close().unwrap();
+            db.close().unwrap();
+        }
+    }
+
+    #[test]
+    fn batch_b_fs_publish_guards_self_descendant_and_atomic_file_no_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src_db");
+        let sibling = dir.path().join("sibling_backup");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+
+        // Self, descendant, lexical `..` into self, and ancestor rejected; sibling on same filesystem allowed.
+        assert_eq!(
+            crate::fs_publish::ensure_not_self_or_descendant(&src, &src).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            crate::fs_publish::ensure_not_self_or_descendant(&src, &src.join("nested/sub")).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            crate::fs_publish::ensure_not_self_or_descendant(&src, &src.join("missing/../sub")).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        // `..` starting OUTSIDE `src` and resolving INTO `src` (kills `normalize_absolute`/`ParentDir` mutants on Linux).
+        assert_eq!(
+            crate::fs_publish::ensure_not_self_or_descendant(&src, &dir.path().join("missing/../src_db"))
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            crate::fs_publish::ensure_not_self_or_descendant(&src, &dir.path().join("missing/../src_db/child"))
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            crate::fs_publish::ensure_not_self_or_descendant(&src, dir.path()).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        crate::fs_publish::ensure_not_self_or_descendant(&src, &sibling).unwrap();
+        crate::fs_publish::ensure_not_self_or_descendant(&src, &dir.path().join("nonexistent_sibling")).unwrap();
+
+        // `atomic_publish_file_no_overwrite` publishes into new path and refuses to overwrite existing file.
+        let tmp1 = dir.path().join(".tmp1");
+        let target = dir.path().join("out.json");
+        fs::write(&tmp1, b"first").unwrap();
+        crate::fs_publish::atomic_publish_file_no_overwrite(&tmp1, &target).unwrap();
+        assert!(!tmp1.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+
+        let tmp2 = dir.path().join(".tmp2");
+        fs::write(&tmp2, b"second").unwrap();
+        let err = crate::fs_publish::atomic_publish_file_no_overwrite(&tmp2, &target).unwrap_err();
+        assert_eq!(err.code, ErrorCode::AlreadyExists);
+        assert_eq!(fs::read(&target).unwrap(), b"first", "existing target file must remain intact");
+        let _ = fs::remove_file(&tmp2);
+
+        // Non-AlreadyExists errors map to Io (missing source file / missing target parent / regular file on Windows).
+        assert_eq!(
+            crate::fs_publish::atomic_publish_file_no_overwrite(&dir.path().join("no_such_tmp"), &dir.path().join("x"))
+                .unwrap_err()
+                .code,
+            ErrorCode::Io
+        );
+        let stage_io = dir.path().join("stage_io");
+        fs::create_dir_all(&stage_io).unwrap();
+        assert_eq!(
+            crate::fs_publish::atomic_publish_dir_new(&stage_io, &dir.path().join("no_such_parent/child"))
+                .unwrap_err()
+                .code,
+            ErrorCode::Io
+        );
+        let reg_file = dir.path().join("regular_file.txt");
+        fs::write(&reg_file, b"file").unwrap();
+        let reg_err = crate::fs_publish::atomic_publish_dir_new(&stage_io, &reg_file).unwrap_err();
+        #[cfg(unix)]
+        assert_eq!(reg_err.code, ErrorCode::AlreadyExists);
+        #[cfg(not(unix))]
+        assert_eq!(reg_err.code, ErrorCode::Io);
+
+        // `atomic_publish_dir_new` directly rejects non-empty target dir with AlreadyExists.
+        let non_empty = dir.path().join("non_empty_dir");
+        fs::create_dir_all(&non_empty).unwrap();
+        fs::write(non_empty.join("f.txt"), b"x").unwrap();
+        let stage_ne = dir.path().join("stage_ne");
+        fs::create_dir_all(&stage_ne).unwrap();
+        assert_eq!(
+            crate::fs_publish::atomic_publish_dir_new(&stage_ne, &non_empty).unwrap_err().code,
+            ErrorCode::AlreadyExists
+        );
+
+        // `atomic_publish_dir_replace` publishes into non-existent target, existing empty target,
+        // rejects non-backup non-empty target, and rejects symlink target.
+        let fresh_target = dir.path().join("fresh_replace_target");
+        crate::fs_publish::atomic_publish_dir_replace(&stage_ne, &fresh_target, BACKUP_MARKER, 1).unwrap();
+        assert!(fresh_target.exists());
+
+        let empty_replace_target = dir.path().join("empty_replace_target");
+        fs::create_dir_all(&empty_replace_target).unwrap();
+        let stage_empty = dir.path().join("stage_empty");
+        fs::create_dir_all(&stage_empty).unwrap();
+        fs::write(stage_empty.join("ok.txt"), b"ok").unwrap();
+        crate::fs_publish::atomic_publish_dir_replace(&stage_empty, &empty_replace_target, BACKUP_MARKER, 2).unwrap();
+        assert_eq!(fs::read(empty_replace_target.join("ok.txt")).unwrap(), b"ok");
+
+        assert_eq!(
+            crate::fs_publish::atomic_publish_dir_replace(&stage_io, &non_empty, BACKUP_MARKER, 3).unwrap_err().code,
+            ErrorCode::AlreadyExists
+        );
+
+        #[cfg(unix)]
+        {
+            let link_target = dir.path().join("symlink_backup");
+            std::os::unix::fs::symlink(&fresh_target, &link_target).unwrap();
+            assert_eq!(
+                crate::fs_publish::atomic_publish_dir_replace(&stage_io, &link_target, BACKUP_MARKER, 4)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidArgument
+            );
+            // Item 1.6 + P2-1: `atomic_publish_dir_new` & `atomic_publish_dir_replace` ALSO reject symlink
+            // targets WITH OR WITHOUT trailing path separators without removing or following the symlink!
+            let link_with_slash = PathBuf::from(format!("{}/", link_target.display()));
+            assert_eq!(
+                crate::fs_publish::atomic_publish_dir_new(&stage_io, &link_target).unwrap_err().code,
+                ErrorCode::InvalidArgument
+            );
+            assert_eq!(
+                crate::fs_publish::atomic_publish_dir_new(&stage_io, &link_with_slash).unwrap_err().code,
+                ErrorCode::InvalidArgument
+            );
+            assert_eq!(
+                crate::fs_publish::atomic_publish_dir_replace(&stage_io, &link_with_slash, BACKUP_MARKER, 5)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidArgument
+            );
+            assert_eq!(
+                crate::fs_publish::atomic_publish_dir_new(&stage_io, &dir.path().join(".")).unwrap_err().code,
+                ErrorCode::InvalidArgument
+            );
+            assert_eq!(
+                crate::fs_publish::atomic_publish_dir_new(&stage_io, Path::new("")).unwrap_err().code,
+                ErrorCode::InvalidArgument
+            );
+            assert_eq!(
+                crate::fs_publish::atomic_publish_dir_new(&stage_io, Path::new(".")).unwrap_err().code,
+                ErrorCode::InvalidArgument
+            );
+            // Non-NotFound error (`ENOTDIR` traversing through a regular file) maps to `ErrorCode::Io`!
+            assert_eq!(
+                crate::fs_publish::atomic_publish_dir_new(&stage_io, &reg_file.join("child")).unwrap_err().code,
+                ErrorCode::Io
+            );
+            assert_eq!(
+                crate::fs_publish::ensure_not_self_or_descendant(&src, &reg_file.join("child")).unwrap_err().code,
+                ErrorCode::Io
+            );
+            assert!(
+                fs::symlink_metadata(&link_target).unwrap().file_type().is_symlink(),
+                "symlink target must remain intact after failed atomic_publish_dir_new"
+            );
+
+            // Item 1.5: Symlink into `src/sub` + `../nonexistent_leaf` MUST be caught BEFORE lexical `..`!
+            let src_sub = src.join("sub");
+            fs::create_dir_all(&src_sub).unwrap();
+            let sym_into_src = dir.path().join("sym_to_src_sub");
+            std::os::unix::fs::symlink(&src_sub, &sym_into_src).unwrap();
+            assert_eq!(
+                crate::fs_publish::ensure_not_self_or_descendant(&src, &sym_into_src.join("../new_leaf"))
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidArgument
+            );
+            assert_eq!(
+                crate::fs_publish::ensure_not_self_or_descendant(&src, &sym_into_src.join("..")).unwrap_err().code,
+                ErrorCode::InvalidArgument
+            );
+            // Dangling symlink pointing into `src` must also be rejected fail-closed!
+            let dangling = dir.path().join("dangling_into_src");
+            std::os::unix::fs::symlink(src.join("nonexistent_child"), &dangling).unwrap();
+            assert_eq!(
+                crate::fs_publish::ensure_not_self_or_descendant(&src, &dangling).unwrap_err().code,
+                ErrorCode::InvalidArgument
+            );
+            // Symlink to a valid sibling + `../other_nonexistent` is ALLOWED.
+            let sib_sub = sibling.join("nested");
+            fs::create_dir_all(&sib_sub).unwrap();
+            let sym_sib = dir.path().join("sym_sib");
+            std::os::unix::fs::symlink(&sib_sub, &sym_sib).unwrap();
+            crate::fs_publish::ensure_not_self_or_descendant(&src, &sym_sib.join("../ok_leaf")).unwrap();
+        }
+
+        // `parent_dir` returns `.` for bare filenames and real parent for nested paths.
+        assert_eq!(crate::fs_publish::parent_dir(Path::new("dump.json")), Path::new("."));
+        assert_eq!(crate::fs_publish::parent_dir(&target), dir.path());
+
+        // Phase 0B: `ensure_paths_disjoint` & `publish_file_create_new_fallback` + `dump`/`load`/`backup` guards.
+        let dump_file = dir.path().join("export.json");
+        fs::write(&dump_file, b"{}").unwrap();
+        assert_eq!(
+            crate::fs_publish::ensure_paths_disjoint(&dump_file, &dump_file).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            crate::fs_publish::ensure_paths_disjoint(&dump_file, dir.path()).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        crate::fs_publish::ensure_paths_disjoint(&dump_file, &dir.path().join("other_dir")).unwrap();
+
+        let fb_tmp = dir.path().join("fb.tmp");
+        let fb_dst = dir.path().join("fb.dst");
+        fs::write(&fb_tmp, b"fallback-payload").unwrap();
+        crate::fs_publish::publish_file_create_new_fallback(&fb_tmp, &fb_dst).unwrap();
+        assert_eq!(fs::read(&fb_dst).unwrap(), b"fallback-payload");
+        assert!(!fb_tmp.exists());
+        let fb_tmp2 = dir.path().join("fb2.tmp");
+        fs::write(&fb_tmp2, b"second").unwrap();
+        assert_eq!(
+            crate::fs_publish::publish_file_create_new_fallback(&fb_tmp2, &fb_dst).unwrap_err().code,
+            ErrorCode::AlreadyExists
+        );
+        assert_eq!(fs::read(&fb_dst).unwrap(), b"fallback-payload");
+        // Missing source cleans up the newly created empty `target`!
+        let fb_clean = dir.path().join("fb_clean.dst");
+        assert_eq!(
+            crate::fs_publish::publish_file_create_new_fallback(&dir.path().join("missing.tmp"), &fb_clean)
+                .unwrap_err()
+                .code,
+            ErrorCode::Io
+        );
+        assert!(!fb_clean.exists(), "fallback must remove partial destination on copy failure");
+
+        // `atomic_publish_file_no_overwrite_with`: CrossesDevices falls back & succeeds (kills `false`),
+        // while non-fallback I/O errors fail without falling back (kills `true`).
+        let exdev_tmp = dir.path().join("exdev.tmp");
+        let exdev_dst = dir.path().join("exdev.dst");
+        fs::write(&exdev_tmp, b"exdev-ok").unwrap();
+        crate::fs_publish::atomic_publish_file_no_overwrite_with(&exdev_tmp, &exdev_dst, |_, _| {
+            Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
+        })
+        .unwrap();
+        assert_eq!(fs::read(&exdev_dst).unwrap(), b"exdev-ok");
+
+        let no_fb_tmp = dir.path().join("nofb.tmp");
+        let no_fb_dst = dir.path().join("nofb.dst");
+        fs::write(&no_fb_tmp, b"must-not-publish").unwrap();
+        assert_eq!(
+            crate::fs_publish::atomic_publish_file_no_overwrite_with(&no_fb_tmp, &no_fb_dst, |_, _| {
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            })
+            .unwrap_err()
+            .code,
+            ErrorCode::Io
+        );
+        assert!(!no_fb_dst.exists(), "non-EXDEV hard_link error must not silently fall back");
+
+        // Replacing an existing backup MUST clean up `.elmdb-backup-old-*` (kills `OldAsideCleanup::drop -> ()`).
+        let live_dir = dir.path().join("live_db_0b");
+        let live_db = Database::open(&live_dir, OpenOptions::default()).unwrap();
+        let bak_dir = dir.path().join("bak_replace_0b");
+        live_db.backup_into(&bak_dir, BackupInto::New).unwrap();
+        live_db.backup_into(&bak_dir, BackupInto::Backups).unwrap();
+        let stray_old = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().starts_with(".elmdb-backup-old-"));
+        assert!(!stray_old, "atomic_publish_dir_replace must clean up .elmdb-backup-old-*");
+
+        // `dump` refuses self/descendant target; `load` refuses overlapping or non-dir target; `backup_into` refuses regular file without leaking staging dir.
+        assert_eq!(
+            crate::dump::dump(&live_db, live_dir.join("inside.json")).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        let good_dump = dir.path().join("good_0b.json");
+        crate::dump::dump(&live_db, &good_dump).unwrap();
+        assert_eq!(crate::dump::load(&good_dump, dir.path()).unwrap_err().code, ErrorCode::InvalidArgument);
+        let file_as_backup = dir.path().join("regular_file_target");
+        fs::write(&file_as_backup, b"not a dir").unwrap();
+        assert_eq!(crate::dump::load(&good_dump, &file_as_backup).unwrap_err().code, ErrorCode::AlreadyExists);
+        assert_eq!(live_db.backup_into(&file_as_backup, BackupInto::New).unwrap_err().code, ErrorCode::AlreadyExists);
+        let stray_tmp = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().starts_with(".elmdb-backup-tmp-"));
+        assert!(!stray_tmp, "backup_into must validate target before creating .elmdb-backup-tmp-*");
+        live_db.close().unwrap();
+    }
+
+    #[test]
+    fn pr268_batch1_transact_map_full_grows_for_retry_and_cross_db_nested_locks_and_backup_unacked() {
+        use std::collections::BTreeMap;
+
+        use elmdb_wire::{CanonicalValue, WireOp};
+
+        use crate::protocol::{FieldDefinition, FieldSpec, Schema, TypeDefinition};
+
+        // 1. Item 1.4: `transact_scoped()` hitting `MDB_MAP_FULL` grows the map after aborting (without re-running
+        //    the closure) so an immediate caller retry succeeds cleanly!
+        let dir1 = tempfile::tempdir().unwrap();
+        let db1 = Database::open(
+            dir1.path(),
+            OpenOptions { map_size: Some(128 * 1024), durability: DurabilityMode::Grouped, ..OpenOptions::default() },
+        )
+        .unwrap();
+        let mut fields_def = BTreeMap::new();
+        fields_def.insert("body".into(), FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false });
+        let mut types = BTreeMap::new();
+        types.insert(
+            "doc".into(),
+            TypeDefinition {
+                fields: fields_def,
+                indexes: BTreeMap::new(),
+                additional_fields: false,
+                short_code: None,
+                change_order: false,
+                declared_by: None,
+            },
+        );
+        let schema = Schema { dollar_schema: None, types, relations: BTreeMap::new() };
+        db1.set_schema(&schema).unwrap();
+
+        let initial_map = db1.stats().unwrap().map_size_bytes;
+        // Generate genuinely incompressible ASCII payloads (8 * 32 KiB = 256 KiB) so zstd blob compression
+        // cannot shrink them and the first transact_scoped() deterministically hits MDB_MAP_FULL on 4/16/64 KiB pages.
+        let payloads: Vec<String> = (0..8u64)
+            .map(|i| {
+                let mut s = String::with_capacity(32 * 1024);
+                let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ (i.wrapping_add(1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                for _ in 0..(32 * 1024) {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    s.push((b'!' + (x % 93) as u8) as char);
+                }
+                s
+            })
+            .collect();
+        let mut calls = 0usize;
+        let first_err = db1
+            .transact_scoped(TransactOptions::default(), || {
+                calls += 1;
+                for (i, payload) in payloads.iter().enumerate() {
+                    db1.execute_batch(&[WireOp::Create {
+                        type_name: "doc".into(),
+                        external_id: Some(format!("doc_{i}")),
+                        fields: vec![("body".into(), CanonicalValue::String(payload.clone()))],
+                    }])?;
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(first_err.is_map_full(), "expected MapFull/StorageFull, got {first_err:?}");
+        assert_eq!(calls, 1, "transact_scoped() must NOT silently re-execute user closure on MapFull");
+        assert!(
+            db1.stats().unwrap().map_size_bytes > initial_map,
+            "transact_scoped() must grow map_size after outermost MapFull abort"
+        );
+
+        // Retry (growing further if needed on larger OS pages) now makes forward progress and succeeds!
+        let mut retries = 0usize;
+        loop {
+            match db1.transact_scoped(TransactOptions::default(), || {
+                for (i, payload) in payloads.iter().enumerate() {
+                    db1.execute_batch(&[WireOp::Create {
+                        type_name: "doc".into(),
+                        external_id: Some(format!("doc_{i}")),
+                        fields: vec![("body".into(), CanonicalValue::String(payload.clone()))],
+                    }])?;
+                }
+                Ok(())
+            }) {
+                Ok(()) => break,
+                Err(err) if err.is_map_full() && retries < 3 => {
+                    retries += 1;
+                    continue;
+                }
+                Err(err) => panic!("unexpected transact retry failure: {err:?}"),
+            }
+        }
+        assert!(db1.get_row("doc_7").unwrap().is_some());
+
+        // 2. Item 1.8: Cross-DB nested read inside `db1.transact_scoped()` works in debug builds without lock-tracker panic!
+        let dir2 = tempfile::tempdir().unwrap();
+        let db2 = Database::open(dir2.path(), OpenOptions::default()).unwrap();
+        db2.set_schema(&schema).unwrap();
+        db2.execute_batch(&[WireOp::Create {
+            type_name: "doc".into(),
+            external_id: Some("other".into()),
+            fields: vec![("body".into(), CanonicalValue::String("from_db2".into()))],
+        }])
+        .unwrap();
+
+        let read_body = db1
+            .transact_scoped(TransactOptions::default(), || {
+                let fetched = db2.get_row("other")?.expect("db2 row visible inside db1.transact_scoped()");
+                let text = match fetched.fields.get("body") {
+                    Some(CanonicalValue::String(s)) => s.clone(),
+                    other => panic!("unexpected value: {other:?}"),
+                };
+                db1.execute_batch(&[WireOp::Create {
+                    type_name: "doc".into(),
+                    external_id: Some("copied".into()),
+                    fields: vec![("body".into(), CanonicalValue::String(text.clone()))],
+                }])?;
+                Ok(text)
+            })
+            .unwrap();
+        assert_eq!(read_body, "from_db2");
+        assert!(db1.get_row("copied").unwrap().is_some());
+
+        // 3. Removing `synced.v2` on a non-empty DB fails closed with `Corrupted` (zero silent laundering).
+        let dir3 = tempfile::tempdir().unwrap();
+        {
+            let db3 = Database::open(
+                dir3.path(),
+                OpenOptions { durability: DurabilityMode::Grouped, ..OpenOptions::default() },
+            )
+            .unwrap();
+            db3.set_schema(&schema).unwrap();
+            db3.flush().unwrap();
+            db3.close().unwrap();
+        }
+        fs::remove_file(dir3.path().join(elmdb_storage::SYNC_SIDECAR_NAME)).unwrap();
+        let err =
+            Database::open(dir3.path(), OpenOptions { durability: DurabilityMode::Grouped, ..OpenOptions::default() })
+                .err()
+                .expect("missing sidecar on non-empty DB must fail closed");
+        assert_eq!(err.code, ErrorCode::Corrupted);
+    }
+
+    #[test]
+    fn nested_transact_panic_aborts_savepoint_and_restores_outer_txn() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "types": {
+                "Task": {
+                    "fields": { "title": { "type": "string", "optional": true } }
+                }
+            }
+        }))
+        .unwrap();
+        db.set_schema(&schema).unwrap();
+
+        db.transact_scoped(TransactOptions::default(), || {
+            db.execute_batch(&[WireOp::Create {
+                type_name: "Task".into(),
+                external_id: Some("outer".into()),
+                fields: vec![("title".into(), CanonicalValue::String("keep".into()))],
+            }])?;
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = db.transact_scoped(TransactOptions::default(), || -> Result<()> {
+                    db.execute_batch(&[WireOp::Create {
+                        type_name: "Task".into(),
+                        external_id: Some("inner".into()),
+                        fields: vec![("title".into(), CanonicalValue::String("abort".into()))],
+                    }])?;
+                    panic!("inner savepoint panic");
+                });
+            }));
+            assert!(caught.is_err());
+            // Outer transaction must still commit cleanly after NestedGuard::drop aborted the inner savepoint.
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(db.get_row("outer").unwrap().is_some());
+        assert!(db.get_row("inner").unwrap().is_none(), "panicking nested transact must roll back its savepoint");
+    }
+
+    #[test]
+    fn visit_primary_streams_entities_and_relations_and_enforces_contracts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "types": { "Doc": { "fields": { "title": { "type": "string" } } } },
+            "relations": { "refs": { "cardinality": "manyToMany" } }
+        }))
+        .unwrap();
+        db.set_schema(&schema).unwrap();
+        db.execute_batch(&[
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("d1".into()),
+                fields: vec![("title".into(), CanonicalValue::String("one".into()))],
+            },
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("d2".into()),
+                fields: vec![("title".into(), CanonicalValue::String("two".into()))],
+            },
+            WireOp::Link {
+                source: EntityTarget::ExternalId("d1".into()),
+                rel_kind: "refs".into(),
+                target: EntityTarget::ExternalId("d2".into()),
+                weight: None,
+                info: Some(CanonicalValue::String("payload".into())),
+            },
+        ])
+        .unwrap();
+
+        let mut entities = 0usize;
+        let mut relations = 0usize;
+        db.visit_primary(|rec| {
+            match rec {
+                PrimaryRecord::Entity(r) => {
+                    assert!(r.id == "d1" || r.id == "d2");
+                    entities += 1;
+                }
+                PrimaryRecord::Relation(e) => {
+                    assert_eq!(e.kind_name, "refs");
+                    relations += 1;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((entities, relations), (2, 1));
+
+        // Propagates callback error immediately from both Entity and Relation callbacks.
+        let err = db
+            .visit_primary(|_| Err(ElmdbError::new(ErrorCode::Cancelled, "stop entity")))
+            .expect_err("entity callback error must abort visit_primary");
+        assert_eq!(err.code, ErrorCode::Cancelled);
+
+        let rel_err = db
+            .visit_primary(|rec| match rec {
+                PrimaryRecord::Entity(_) => Ok(()),
+                PrimaryRecord::Relation(_) => Err(ElmdbError::new(ErrorCode::Cancelled, "stop relation")),
+            })
+            .expect_err("relation callback error must abort visit_primary");
+        assert_eq!(rel_err.code, ErrorCode::Cancelled);
+
+        // Forbidden inside an active transact_scoped.
+        let in_txn = db.transact_scoped(TransactOptions::default(), || db.visit_primary(|_| Ok(())));
+        assert!(in_txn.is_err());
+
+        // Forbidden after close().
+        db.close().unwrap();
+        assert_eq!(db.visit_primary(|_| Ok(())).unwrap_err().code, ErrorCode::Closed);
+    }
+
+    #[test]
+    fn open_read_only_propagates_flag_to_lmdb_store_and_get_field_works_in_and_out_of_txn() {
+        use elmdb_storage::KvStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "$schema": "https://elmdb.dev/schema/2.json",
+            "types": {
+                "Doc": {
+                    "fields": { "title": { "type": "string" } }
+                }
+            }
+        }))
+        .unwrap();
+        db.set_schema(&schema).unwrap();
+        db.execute_batch(&[WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d1".into()),
+            fields: vec![("title".into(), CanonicalValue::String("v1".into()))],
+        }])
+        .unwrap();
+        assert_eq!(db.get_field("d1", "title").unwrap(), Some(CanonicalValue::String("v1".into())));
+        assert_eq!(db.get_field("d1", "nonexistent").unwrap(), None);
+        assert_eq!(db.get_field("missing", "title").unwrap(), None);
+
+        // RYOW inside an active transaction sees uncommitted writes via `get_field`.
+        db.transact_scoped(TransactOptions::default(), || {
+            db.execute_batch(&[WireOp::Patch {
+                target: EntityTarget::ExternalId("d1".into()),
+                fields: vec![("title".into(), CanonicalValue::String("v2".into()))],
+            }])?;
+            assert_eq!(db.get_field("d1", "title")?, Some(CanonicalValue::String("v2".into())));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.get_field("d1", "title").unwrap(), Some(CanonicalValue::String("v2".into())));
+        db.flush().unwrap();
+        db.close().unwrap();
+
+        // Opening read-only must propagate `read_only: true` all the way to `LmdbStore`, not just `Database`.
+        let ro = Database::open(dir.path(), OpenOptions { read_only: true, ..Default::default() }).unwrap();
+        assert_eq!(ro.get_field("d1", "title").unwrap(), Some(CanonicalValue::String("v2".into())));
+        {
+            let eng = ro.enter_op().unwrap();
+            let store = eng.gate().store();
+            assert!(
+                store.begin_write(store.lock_map_read()).is_err(),
+                "LmdbStore opened with read_only: true must reject write transactions"
+            );
+        }
+        ro.close().unwrap();
+        assert_eq!(ro.get_field("d1", "title").unwrap_err().code, ErrorCode::Closed);
+    }
+
+    #[test]
+    fn read_only_open_propagates_to_lmdb_store_and_backup_cleans_stray_dirs() {
+        use elmdb_storage::KvStore;
+        let dir = tempfile::tempdir().unwrap();
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "types": {
+                "Note": {
+                    "fields": { "title": { "type": "string" } },
+                    "indexes": {}
+                }
+            },
+            "relations": {}
+        }))
+        .unwrap();
+
+        {
+            let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+            db.set_schema(&schema).unwrap();
+            db.execute_batch(&[WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("n1".into()),
+                fields: vec![("title".into(), CanonicalValue::String("hello".into()))],
+            }])
+            .unwrap();
+            db.close().unwrap();
+        }
+
+        // 1. `read_only: true` MUST propagate into `LmdbConfig` so the underlying `LmdbStore`
+        //    itself is opened `MDB_RDONLY` and rejects direct `begin_write` calls.
+        let ro_db = Database::open(dir.path(), OpenOptions { read_only: true, ..OpenOptions::default() }).unwrap();
+        assert!(ro_db.get_row("n1").unwrap().is_some());
+        {
+            let eng = ro_db.enter_op().unwrap();
+            let store = eng.gate().store();
+            assert!(
+                store.begin_write(store.lock_map_read()).is_err(),
+                "LmdbStore opened with read_only: true must reject write transactions"
+            );
+        }
+        ro_db.close().unwrap();
+
+        // 2. Stray `.elmdb-backup-{tmp,old}-*` directories (both unlocked and lockless) are reclaimed
+        //    on the next `backup_into`, while a locked in-flight run and unrelated directories survive.
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        let bak_parent = tempfile::tempdir().unwrap();
+        let stray_tmp = bak_parent.path().join(".elmdb-backup-tmp-999999-1");
+        let stray_old = bak_parent.path().join(".elmdb-backup-old-999999-2");
+        let stray_lock = bak_parent.path().join(".elmdb-backup-run-999999-1.lock");
+        let keep_other = bak_parent.path().join("unrelated-dir");
+        fs::create_dir(&stray_tmp).unwrap();
+        fs::create_dir(&stray_old).unwrap();
+        fs::write(&stray_lock, b"").unwrap();
+        fs::create_dir(&keep_other).unwrap();
+
+        let active_lock = crate::fs_publish::BackupRunLock::acquire(bak_parent.path(), 888_888, 7).unwrap();
+        let active_tmp = bak_parent.path().join(".elmdb-backup-tmp-888888-7");
+        fs::create_dir(&active_tmp).unwrap();
+
+        let bak_target = bak_parent.path().join("live-bak");
+        db.backup_into(&bak_target, BackupInto::New).unwrap();
+        assert!(bak_target.join("data.mdb").exists());
+        assert!(!stray_tmp.exists(), "stray -tmp- dir with unlocked lockfile must be cleaned up");
+        assert!(!stray_old.exists(), "lockless stray -old- dir must be cleaned up");
+        assert!(!stray_lock.exists(), "stale unlocked backup run lockfile must be cleaned up");
+        assert!(active_tmp.exists(), "in-flight backup protected by held BackupRunLock must NOT be deleted");
+        assert!(keep_other.exists(), "unrelated sibling directory must NOT be deleted");
+
+        drop(active_lock);
+        // Once the active run's lock is dropped (simulating a crash), the next replace cleans it up!
+        db.backup_into(&bak_target, BackupInto::Backups).unwrap();
+        assert!(!active_tmp.exists(), "previously active -tmp- dir must be cleaned up after lock release");
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn adaptive_vec_drain_batch_scales_only_above_backpressure_threshold() {
+        assert_eq!(adaptive_vec_drain_batch(0, 512), DEFAULT_DRAIN_BATCH);
+        assert_eq!(adaptive_vec_drain_batch(PENDING_BACKPRESSURE_THRESHOLD, 512), DEFAULT_DRAIN_BATCH);
+        assert_eq!(adaptive_vec_drain_batch(PENDING_BACKPRESSURE_THRESHOLD + 1, 512), 256);
+        assert_eq!(adaptive_vec_drain_batch(PENDING_BACKPRESSURE_THRESHOLD + 1, 100), 100);
+        assert_eq!(adaptive_vec_drain_batch(PENDING_BACKPRESSURE_THRESHOLD + 1, 10), DEFAULT_DRAIN_BATCH);
+    }
+
+    #[test]
+    fn execute_coalesced_strict_batches_autogrows_on_mid_batch_map_full() {
+        use crate::protocol::{FieldDefinition, FieldSpec, TypeDefinition};
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(
+            dir.path(),
+            OpenOptions { durability: DurabilityMode::Strict, map_size: Some(512 * 1024), ..OpenOptions::default() },
+        )
+        .unwrap();
+        let mut fields = BTreeMap::new();
+        fields.insert("payload".into(), FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false });
+        let mut types = BTreeMap::new();
+        types.insert("Bulk".into(), TypeDefinition { fields, indexes: BTreeMap::new(), ..Default::default() });
+        db.set_schema(&Schema { dollar_schema: None, types, relations: BTreeMap::new() }).unwrap();
+
+        let make_incompressible = |mut x: u64, len: usize| -> String {
+            let mut s = String::with_capacity(len);
+            for _ in 0..len {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                s.push((0x21u8 + ((x as u8) % 94)) as char);
+            }
+            s
+        };
+        let b0 = vec![WireOp::Create {
+            type_name: "Bulk".into(),
+            external_id: Some("b0".into()),
+            fields: vec![("payload".into(), CanonicalValue::String(make_incompressible(0x1111_2222, 240 * 1024)))],
+        }];
+        let b1 = vec![WireOp::Create {
+            type_name: "Bulk".into(),
+            external_id: Some("b1".into()),
+            fields: vec![("payload".into(), CanonicalValue::String(make_incompressible(0x3333_4444, 320 * 1024)))],
+        }];
+
+        let initial_map = db.stats().unwrap().map_size_bytes;
+        let outcomes = {
+            let eng = db.enter_op().unwrap();
+            let op = crate::diagnostics::Op::write(eng.gate().mode());
+            db.execute_coalesced_strict_batches(&eng, vec![b0, b1], &op)
+        };
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes[0].is_ok(), "batch 0 failed: {:?}", outcomes[0]);
+        assert!(outcomes[1].is_ok(), "batch 1 must auto-grow and succeed (kills db.rs:1017): {:?}", outcomes[1]);
+        assert!(db.stats().unwrap().map_size_bytes > initial_map, "map must grow during coalesced strict batch");
+        assert!(db.get_row("b0").unwrap().is_some());
+        assert!(db.get_row("b1").unwrap().is_some());
+
+        // Verify `move_deferred_to_solo` removes deferred indices from `active` and appends to `solo`.
+        let mut active = vec![0, 1, 2];
+        let mut solo = vec![9];
+        move_deferred_to_solo(&mut active, &mut solo, vec![1]);
+        assert_eq!(active, vec![0, 2]);
+        assert_eq!(solo, vec![9, 1]);
+
+        // Verify an invalid duplicate sibling coalesced alongside a valid batch and a MapFull-triggering
+        // batch preserves its exact non-MapFull error while valid siblings auto-grow and commit.
+        let dup_b = vec![WireOp::Create {
+            type_name: "Bulk".into(),
+            external_id: Some("b0".into()),
+            fields: vec![("payload".into(), CanonicalValue::String("dup".into()))],
+        }];
+        let small_ok = vec![WireOp::Create {
+            type_name: "Bulk".into(),
+            external_id: Some("b_small".into()),
+            fields: vec![("payload".into(), CanonicalValue::String("ok".into()))],
+        }];
+        let big_grow = vec![WireOp::Create {
+            type_name: "Bulk".into(),
+            external_id: Some("b_big".into()),
+            fields: vec![("payload".into(), CanonicalValue::String(make_incompressible(0x5555_6666, 900 * 1024)))],
+        }];
+        let mix = {
+            let eng = db.enter_op().unwrap();
+            let op = crate::diagnostics::Op::write(eng.gate().mode());
+            db.execute_coalesced_strict_batches(&eng, vec![dup_b, small_ok, big_grow], &op)
+        };
+        assert_eq!(mix.len(), 3);
+        assert_eq!(mix[0].as_ref().unwrap_err().code, ErrorCode::EntityAlreadyExists);
+        assert!(mix[1].is_ok(), "innocent small sibling must succeed: {:?}", mix[1]);
+        assert!(mix[2].is_ok(), "large sibling must auto-grow and succeed: {:?}", mix[2]);
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn grouped_sync_worker_signal_stop_join_shutdown_and_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Database::open(
+            tmp.path(),
+            OpenOptions {
+                durability: DurabilityMode::Grouped,
+                group_commit_interval: Duration::ZERO,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1. `signal_stop()` + `join()` wakes a 60s sleeping worker promptly and clears `handle`.
+        let w1 = GroupedSyncWorker::start(Arc::downgrade(&db.lifecycle), Duration::from_secs(60)).unwrap();
+        let t0 = std::time::Instant::now();
+        w1.signal_stop();
+        w1.join();
+        assert!(t0.elapsed() < Duration::from_secs(5), "signal_stop must wake sleeping worker immediately");
+        assert!(w1.handle.lock().unwrap().is_none(), "join must take and join thread handle");
+
+        // 2. `shutdown(true)` wakes and joins a 60s sleeping worker promptly.
+        let w2 = GroupedSyncWorker::start(Arc::downgrade(&db.lifecycle), Duration::from_secs(60)).unwrap();
+        let t1 = std::time::Instant::now();
+        w2.shutdown(true);
+        assert!(t1.elapsed() < Duration::from_secs(5), "shutdown(true) must wake and join worker");
+        assert!(w2.handle.lock().unwrap().is_none());
+
+        // 3. `Drop` wakes and joins a 60s sleeping worker promptly (verified via `Arc::strong_count` on `mu`).
+        let w3 = GroupedSyncWorker::start(Arc::downgrade(&db.lifecycle), Duration::from_secs(60)).unwrap();
+        let mu_probe = Arc::downgrade(&w3.mu);
+        let t2 = std::time::Instant::now();
+        drop(w3);
+        assert!(t2.elapsed() < Duration::from_secs(5), "Drop must wake and join worker");
+        assert_eq!(mu_probe.strong_count(), 0, "worker thread must have exited before Drop returned");
+
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn stack3_is_stale_index_race_checks_code_and_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        let eng = db.enter_op().unwrap();
+        let epoch0 = eng.schema().epoch;
+        let unk = ElmdbError::new(ErrorCode::UnknownIndex, "gone");
+        let io = ElmdbError::new(ErrorCode::Io, "io");
+        assert!(!is_stale_index_race(&eng, epoch0, &unk), "same epoch must NOT swallow UnknownIndex");
+        assert!(is_stale_index_race(&eng, epoch0 + 1, &unk), "differing epoch with UnknownIndex is stale race");
+        assert!(!is_stale_index_race(&eng, epoch0 + 1, &io), "non-UnknownIndex must NOT be swallowed");
+        assert_eq!(ignore_stale_index_race(&eng, epoch0, Ok(7u32)).unwrap(), Some(7u32));
+        assert_eq!(ignore_stale_index_race::<u32>(&eng, epoch0 + 1, Err(unk.clone())).unwrap(), None);
+        assert_eq!(ignore_stale_index_race::<u32>(&eng, epoch0, Err(unk)).unwrap_err().code, ErrorCode::UnknownIndex);
+        assert_eq!(ignore_stale_index_race::<u32>(&eng, epoch0 + 1, Err(io)).unwrap_err().code, ErrorCode::Io);
+        drop(eng);
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn stack4_observe_watch_clock_boundaries_and_batch_hookless_partition() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "types": {
+                "Hooked": { "fields": { "x": { "type": "string" } }, "indexes": {} },
+                "Plain": { "fields": { "x": { "type": "string" } }, "indexes": {} }
+            },
+            "relations": {}
+        }))
+        .unwrap();
+        db.set_schema(&schema).unwrap();
+
+        // 1. `observe_watch_clock` exact forward + `MAX_BACKWARD_CLOCK_STEP_MS` boundary + outlier recovery:
+        let base = 10_000_000u64;
+        db.observe_watch_clock(base);
+        assert_eq!(db.watch_clock_ms(), base);
+        db.observe_watch_clock(base - MAX_BACKWARD_CLOCK_STEP_MS);
+        assert_eq!(db.watch_clock_ms(), base, "exact MAX_BACKWARD_CLOCK_STEP_MS must stay monotonic");
+        db.observe_watch_clock(base - MAX_BACKWARD_CLOCK_STEP_MS - 1);
+        assert_eq!(
+            db.watch_clock_ms(),
+            base - MAX_BACKWARD_CLOCK_STEP_MS - 1,
+            "beyond MAX_BACKWARD_CLOCK_STEP_MS must re-anchor"
+        );
+        db.observe_watch_clock(u64::MAX);
+        assert_eq!(db.watch_clock_ms(), elmdb_invalidation::MAX_WATCH_NOW_MS);
+
+        // 2. `batch_is_definitely_hookless` covers empty mask, TypeMask::all, non-matching Create,
+        //    matching Create, and Patch (unknown TypeId -> conservative false):
+        let compiled = db.schema().unwrap();
+        let hooked_tid = compiled.type_by_name("Hooked").unwrap().id;
+        let mut hmask = TypeMask::empty();
+        hmask.insert(hooked_tid);
+        let create_plain = vec![WireOp::Create {
+            type_name: "Plain".into(),
+            external_id: Some("p1".into()),
+            fields: vec![("x".into(), CanonicalValue::String("a".into()))],
+        }];
+        let create_hooked = vec![WireOp::Create {
+            type_name: "Hooked".into(),
+            external_id: Some("h1".into()),
+            fields: vec![("x".into(), CanonicalValue::String("a".into()))],
+        }];
+        let patch_any = vec![WireOp::Patch {
+            target: EntityTarget::ExternalId("p1".into()),
+            fields: vec![("x".into(), CanonicalValue::String("b".into()))],
+        }];
+        assert!(batch_is_definitely_hookless(&compiled, &create_hooked, &TypeMask::empty()));
+        assert!(!batch_is_definitely_hookless(&compiled, &create_plain, &TypeMask::all()));
+        assert!(batch_is_definitely_hookless(&compiled, &create_plain, &hmask));
+        assert!(!batch_is_definitely_hookless(&compiled, &create_hooked, &hmask));
+        assert!(!batch_is_definitely_hookless(&compiled, &patch_any, &hmask));
+
+        // 3. `execute_coalesced_strict_batches` with 1 Plain + 1 Hooked batch routes both cleanly,
+        //    and a non-MapFull error (AlreadyExists) in batch 0 MUST NOT trigger MapFull retry or fail sibling batch 1
+        //    (kills `CoalescedStep::Err(err) if err.is_map_full() -> true` at line 1105!):
+        let eng = db.enter_op().unwrap();
+        let _hid = eng.register_before_commit(BeforeCommitHook { wants: hmask, callback: Arc::new(|_| Ok(())) });
+        let op = crate::diagnostics::Op::write(DurabilityMode::Strict);
+        let outcomes = db.execute_coalesced_strict_batches(&eng, vec![create_plain.clone(), create_hooked], &op);
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes[0].is_ok());
+        assert!(outcomes[1].is_ok());
+
+        let map_before = eng.gate().map_size();
+        let create_plain2 = vec![WireOp::Create {
+            type_name: "Plain".into(),
+            external_id: Some("p2".into()),
+            fields: vec![("x".into(), CanonicalValue::String("c".into()))],
+        }];
+        let mixed = db.execute_coalesced_strict_batches(&eng, vec![create_plain, create_plain2], &op);
+        assert_eq!(mixed.len(), 2);
+        assert_eq!(mixed[0].as_ref().unwrap_err().code, ErrorCode::EntityAlreadyExists);
+        assert!(mixed[1].is_ok(), "sibling batch must commit cleanly despite batch 0 AlreadyExists");
+        assert_eq!(eng.gate().map_size(), map_before, "non-MapFull batch error must not grow map");
+
+        // 4. Host-hook fallback inside `execute_coalesced_strict_batches` MUST still isolate a
+        //    panicking hook to its own batch so sibling callers succeed cleanly (never unwinding into GroupCommitQueue).
+        let _host_id = db
+            .register_host_before_commit(
+                TypeMask::all(),
+                Arc::new(|delta| {
+                    if delta.entities.iter().any(|e| e.type_name == "Hooked") {
+                        panic!("injected host hook panic");
+                    }
+                    Ok(None)
+                }),
+            )
+            .unwrap();
+        let create_hooked2 = vec![WireOp::Create {
+            type_name: "Hooked".into(),
+            external_id: Some("h2".into()),
+            fields: vec![("x".into(), CanonicalValue::String("boom".into()))],
+        }];
+        let create_plain3 = vec![WireOp::Create {
+            type_name: "Plain".into(),
+            external_id: Some("p3".into()),
+            fields: vec![("x".into(), CanonicalValue::String("safe".into()))],
+        }];
+        let host_outcomes = db.execute_coalesced_strict_batches(&eng, vec![create_hooked2, create_plain3], &op);
+        assert_eq!(host_outcomes.len(), 2);
+        assert_eq!(host_outcomes[0].as_ref().unwrap_err().code, ErrorCode::HookAborted);
+        assert!(host_outcomes[1].is_ok(), "sibling batch must succeed when host hook panics on batch 0");
+
+        drop(eng);
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn stack5_strict_coalescing_routing_host_hook_fallback_and_commit_err_classification() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Exhaustive routing predicate check (`should_coalesce_strict_batch`):
+        assert!(should_coalesce_strict_batch(DurabilityMode::Strict, false, true));
+        assert!(!should_coalesce_strict_batch(DurabilityMode::Grouped, false, true));
+        assert!(!should_coalesce_strict_batch(DurabilityMode::Unsafe, false, true));
+        assert!(!should_coalesce_strict_batch(DurabilityMode::Strict, true, true));
+        assert!(!should_coalesce_strict_batch(DurabilityMode::Strict, false, false));
+
+        // 2. Commit error classification (`classify_coalesced_commit_result`):
+        assert!(matches!(classify_coalesced_commit_result(Ok(1u32)), CoalescedCommitAction::Committed(1)));
+        assert!(matches!(
+            classify_coalesced_commit_result::<u32>(
+                Err(elmdb_storage::StorageError::MapFull { map_size: 4096 }.into())
+            ),
+            CoalescedCommitAction::RetryMapFull(_)
+        ));
+        assert!(matches!(
+            classify_coalesced_commit_result::<u32>(Err(ElmdbError::new(ErrorCode::StorageFull, "disk full"))),
+            CoalescedCommitAction::Fail(_)
+        ));
+        assert!(matches!(
+            classify_coalesced_commit_result::<u32>(Err(ElmdbError::new(ErrorCode::Io, "io"))),
+            CoalescedCommitAction::Fail(_)
+        ));
+
+        // 3. Host hook registered while `execute_coalesced_strict_batches` runs multi-batch slice MUST
+        //    fall back to `execute_batch_single` and fire the host hook for EVERY batch (kills `delete !` at 1015)!
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions { durability: DurabilityMode::Strict, ..Default::default() })
+            .unwrap();
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "types": { "Item": { "fields": { "v": { "type": "string" } }, "indexes": {} } },
+            "relations": {}
+        }))
+        .unwrap();
+        db.set_schema(&schema).unwrap();
+
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hc = Arc::clone(&hook_calls);
+        let hid = db
+            .register_host_before_commit(
+                TypeMask::all(),
+                Arc::new(move |_snap| {
+                    hc.fetch_add(1, Ordering::SeqCst);
+                    Ok(None)
+                }),
+            )
+            .unwrap();
+        let eng = db.enter_op().unwrap();
+        let op = crate::diagnostics::Op::write(DurabilityMode::Strict);
+        let b0 = vec![WireOp::Create {
+            type_name: "Item".into(),
+            external_id: Some("i0".into()),
+            fields: vec![("v".into(), CanonicalValue::String("a".into()))],
+        }];
+        let b1 = vec![WireOp::Create {
+            type_name: "Item".into(),
+            external_id: Some("i1".into()),
+            fields: vec![("v".into(), CanonicalValue::String("b".into()))],
+        }];
+        let outcomes = db.execute_coalesced_strict_batches(&eng, vec![b0, b1], &op);
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes[0].is_ok());
+        assert!(outcomes[1].is_ok());
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 2, "host hook must run for every batch");
+        drop(eng);
+        db.unregister_before_commit(hid);
+        db.close().unwrap();
+
+        // 4. `drain_vector_pending` + `compact_vector_index` exercise unknown-index rejection,
+        //    pending drain without auto-compaction, and explicit shadow-slot compaction!
+        let vdir = tempfile::tempdir().unwrap();
+        let vdb = Database::open(vdir.path(), OpenOptions::default()).unwrap();
+        let vschema: Schema = serde_json::from_value(serde_json::json!({
+            "types": {
+                "V": {
+                    "fields": { "t": { "type": "string" } },
+                    "indexes": {
+                        "val_t": { "kind": "value", "fields": ["t"] },
+                        "emb": { "kind": "vector", "fields": ["t"], "dims": 4, "quantization": "sq8" }
+                    }
+                }
+            },
+            "relations": {}
+        }))
+        .unwrap();
+        vdb.set_schema(&vschema).unwrap();
+        assert_eq!(vdb.drain_vector_pending("missing", 8).unwrap_err().code, ErrorCode::UnknownIndex);
+        assert_eq!(vdb.drain_vector_pending("val_t", 8).unwrap_err().code, ErrorCode::UnknownIndex);
+        assert_eq!(vdb.compact_vector_index("missing").unwrap_err().code, ErrorCode::UnknownIndex);
+        assert_eq!(vdb.compact_vector_index("val_t").unwrap_err().code, ErrorCode::UnknownIndex);
+        vdb.execute_batch(&[
+            WireOp::Create {
+                type_name: "V".into(),
+                external_id: Some("v1".into()),
+                fields: vec![("t".into(), CanonicalValue::String("a".into()))],
+            },
+            WireOp::Create {
+                type_name: "V".into(),
+                external_id: Some("v2".into()),
+                fields: vec![("t".into(), CanonicalValue::String("b".into()))],
+            },
+        ])
+        .unwrap();
+        vdb.set_embeddings("emb", "v1", &[vec![1.0, 0.0, 0.0, 0.0]]).unwrap();
+        vdb.set_embeddings("emb", "v2", &[vec![0.0, 1.0, 0.0, 0.0]]).unwrap();
+        assert_eq!(vdb.drain_vector_pending("emb", 1).unwrap(), 1);
+        assert_eq!(vdb.drain_vector_pending("emb", 10).unwrap(), 1);
+        assert_eq!(vdb.drain_vector_pending("emb", 10).unwrap(), 0);
+        // Destroy v1 to leave a tombstone, drain without compact, then compact explicitly.
+        vdb.execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("v1".into()) }]).unwrap();
+        let _ = vdb.drain_vector_pending("emb", 10).unwrap();
+        vdb.compact_vector_index("emb").unwrap();
+        let st = vdb.index_status().unwrap().into_iter().find(|s| s.name == "emb").unwrap();
+        assert_eq!(st.tombstone_ratio, Some(0.0));
+        vdb.close().unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "failpoints"))]
+mod failpoints {
+    use super::*;
+
+    #[test]
+    fn stack5_coalesced_commit_time_map_full_retries_while_io_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions { durability: DurabilityMode::Strict, ..Default::default() })
+            .unwrap();
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "types": { "Item": { "fields": { "v": { "type": "string" } }, "indexes": {} } },
+            "relations": {}
+        }))
+        .unwrap();
+        db.set_schema(&schema).unwrap();
+
+        let mk = |id: &str| {
+            vec![WireOp::Create {
+                type_name: "Item".into(),
+                external_id: Some(id.into()),
+                fields: vec![("v".into(), CanonicalValue::String(id.into()))],
+            }]
+        };
+        let eng = db.enter_op().unwrap();
+        let op = crate::diagnostics::Op::write(DurabilityMode::Strict);
+
+        // 1. Commit-time `MapFull` failpoint triggers auto-grow + retry and succeeds!
+        let map_before = db.stats().unwrap().map_size_bytes;
+        let _fp_mf = elmdb_storage::failpoints::fail_once_at(
+            elmdb_storage::failpoints::points::LMDB_TXN_COMMIT_MAP_FULL,
+            dir.path(),
+        );
+        let ok_res = db.execute_coalesced_strict_batches(&eng, vec![mk("mf0"), mk("mf1")], &op);
+        assert_eq!(ok_res.len(), 2);
+        assert!(ok_res[0].is_ok() && ok_res[1].is_ok(), "commit-time MapFull must auto-grow and retry: {ok_res:?}");
+        assert!(db.stats().unwrap().map_size_bytes > map_before);
+
+        // 2. Commit-time `Io` failpoint MUST fail immediately without growing the map!
+        let map_mid = eng.gate().map_size();
+        let _fp_io =
+            elmdb_storage::failpoints::fail_once_at(elmdb_storage::failpoints::points::LMDB_TXN_COMMIT, dir.path());
+        let err_res = db.execute_coalesced_strict_batches(&eng, vec![mk("io0"), mk("io1")], &op);
+        assert_eq!(err_res.len(), 2);
+        assert!(err_res[0].is_err() && err_res[1].is_err(), "commit-time Io must fail without retry");
+        assert_eq!(eng.gate().map_size(), map_mid, "non-MapFull commit error must not grow map");
+        drop(eng);
+        let _ = db.close();
+    }
+}

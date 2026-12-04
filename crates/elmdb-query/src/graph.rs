@@ -1,0 +1,1368 @@
+//! Deterministic graph analytics suite (zero-alloc `EntityKey(u64)` CSR projections)
+//! and Shewchuk's exact order-independent floating-point expansion `ExactSum`.
+//!
+//! Preserves all 7 v1 graph algorithms:
+//! `Ppr`, `WeakComponents`, `Scc` (iterative Tarjan), `TopoSort` (Kahn over condensation),
+//! `Leiden` (`leiden-rs 0.8.1`), `Jaccard`, and `AdamicAdar` (`libm::log`).
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrd};
+
+use elmdb_engine::{
+    EntityKey, RelKindId, SystemDbs, TypeId, row::decode_row_header, scan_adj_in_raw, scan_adj_out_raw,
+};
+use elmdb_storage::{KvRead, LockScopeId, MetaLock};
+use elmdb_wire::{ElmdbError, ErrorCode, Result};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::ir::EdgeDir;
+
+#[inline]
+fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
+    if let Some(flag) = cancel
+        && flag.load(AtomicOrd::Relaxed)
+    {
+        return Err(ElmdbError::new(ErrorCode::Cancelled, "query cancelled"));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Shewchuk's Exact Floating-Point Expansion (`ExactSum`)
+// ---------------------------------------------------------------------------
+
+/// `2^-512` (biased exponent `1023 - 512 = 0x1ff`): exact power-of-two downscale for large values
+/// (`|x| >= 2^512`), preventing intermediate `f64` overflow with zero rounding error.
+const EXACT_SCALE_DOWN: f64 = f64::from_bits(0x1ff0_0000_0000_0000);
+/// `2^+512` (biased exponent `1023 + 512 = 0x5ff`): exact inverse of `EXACT_SCALE_DOWN`.
+const EXACT_SCALE_UP: f64 = f64::from_bits(0x5ff0_0000_0000_0000);
+/// `2^-572` (biased exponent `1023 - 572 = 0x1c3`): `(p * EXACT_LOW_GUARD).is_normal()` iff
+/// `|p| >= 2^-450`, guaranteeing `|p * 2^-512| >= 2^-962` (all 53 mantissa bits `>= 2^-1014`,
+/// strictly `256x` larger than `f64::MIN_POSITIVE = 2^-1022`).
+const EXACT_LOW_GUARD: f64 = f64::from_bits(0x1c30_0000_0000_0000);
+
+#[derive(Debug, Default, Clone)]
+struct ShewchukBand {
+    parts: Vec<f64>,
+}
+
+impl ShewchukBand {
+    fn add(&mut self, mut x: f64) {
+        if x == 0.0 {
+            return;
+        }
+        let mut next = Vec::with_capacity(self.parts.len() + 1);
+        for &part in &self.parts {
+            let mut y = part;
+            if x.abs() < y.abs() {
+                std::mem::swap(&mut x, &mut y);
+            }
+            let sum = x + y;
+            let lost = y - (sum - x);
+            if lost != 0.0 {
+                next.push(lost);
+            }
+            x = sum;
+        }
+        if x != 0.0 {
+            next.push(x);
+        }
+        self.parts = next;
+    }
+
+    fn total(&self) -> f64 {
+        let mut parts = self.parts.iter().rev();
+        let mut total = parts.next().copied().unwrap_or(0.0);
+        let mut lost = 0.0;
+        for &part in parts.by_ref() {
+            let larger = total;
+            total = larger + part;
+            lost = part - (total - larger);
+            if lost != 0.0 {
+                break;
+            }
+        }
+        if let Some(&below) = parts.next()
+            && ((lost < 0.0 && below < 0.0) || (lost > 0.0 && below > 0.0))
+        {
+            let twice = lost * 2.0;
+            let other = total + twice;
+            if twice == other - total {
+                total = other;
+            }
+        }
+        total + 0.0
+    }
+}
+
+/// Order-independent exact floating-point accumulator (two-band scaled Shewchuk expansion),
+/// immune to intermediate `f64` overflow and rounding once to nearest-even.
+#[derive(Debug, Default, Clone)]
+pub struct ExactSum {
+    low: ShewchukBand,
+    high: ShewchukBand,
+}
+
+impl ExactSum {
+    /// Adds `x` to the expansion. Returns `false` (leaving the accumulator unchanged) only if `x` is
+    /// non-finite; finite inputs never fail from intermediate overflow.
+    pub fn add(&mut self, x: f64) -> bool {
+        if !x.is_finite() {
+            return false;
+        }
+        if x == 0.0 {
+            return true;
+        }
+        if (x * EXACT_SCALE_UP).is_infinite() {
+            self.high.add(x * EXACT_SCALE_DOWN);
+        } else {
+            self.low.add(x);
+        }
+        true
+    }
+
+    /// Adds `count` exact copies of `x` in `O(log count)` time (at most 64 exact power-of-two
+    /// doublings), routing large values through `self.high` (`2^-512`-scaled) so `count * x`
+    /// overflowing `f64::MAX` while the overall sum cancels to finite remains bit-identical to
+    /// calling `add(x)` `count` times!
+    pub fn add_repeated(&mut self, x: f64, count: u64) -> bool {
+        if !x.is_finite() {
+            return false;
+        }
+        if count == 0 {
+            return true;
+        }
+        let mut rem = count;
+        if (x * EXACT_SCALE_UP).is_infinite() {
+            // `|x| >= 2^512`: `x * 2^-512` has exponent <= 511, so doubling up to 64 times
+            // stays < 2^576 << f64::MAX with zero rounding error.
+            let mut scaled = x * EXACT_SCALE_DOWN;
+            while rem > 0 {
+                if (rem & 1) == 1 {
+                    self.high.add(scaled);
+                }
+                rem >>= 1;
+                scaled *= 2.0;
+            }
+        } else {
+            // `|x| < 2^512`: doubling up to 64 times stays < 2^576 << f64::MAX with zero
+            // rounding error; `self.add(cur)` routes bits that cross `2^512` into `self.high`.
+            let mut cur = x;
+            while rem > 0 {
+                if (rem & 1) == 1 {
+                    let _ = self.add(cur);
+                }
+                rem >>= 1;
+                cur *= 2.0;
+            }
+        }
+        true
+    }
+
+    fn try_total_raw(&self) -> f64 {
+        if self.high.parts.is_empty() {
+            return self.low.total();
+        }
+        let mut combined = self.high.clone();
+        let mut tiny = ShewchukBand::default();
+        for &p in &self.low.parts {
+            if (p * EXACT_LOW_GUARD).is_normal() {
+                combined.add(p * EXACT_SCALE_DOWN);
+            } else {
+                tiny.add(p);
+            }
+        }
+        let mid = combined.total();
+        if mid == 0.0 {
+            return tiny.total();
+        }
+        if combined.parts.iter().all(|&p| (p * EXACT_SCALE_UP).is_finite()) {
+            for &p in &combined.parts {
+                tiny.add(p * EXACT_SCALE_UP);
+            }
+            return tiny.total();
+        }
+        let tiny_total = tiny.total();
+        if tiny_total != 0.0 {
+            // `f64::MIN_POSITIVE` (`2^-1022`) is strictly smaller than the lowest mantissa bit
+            // (`2^-1014`) of any term in `combined`, so it breaks exact half-ULP ties without
+            // ever canceling or flipping any non-zero residual in `combined`.
+            combined.add(tiny_total.signum() * f64::MIN_POSITIVE);
+        }
+        combined.total() * EXACT_SCALE_UP
+    }
+
+    /// Returns the exact nearest-even finite `f64` sum, or `None` if the true mathematical sum
+    /// overflows finite `f64` (order-independent across all permutations).
+    pub fn try_total(&self) -> Option<f64> {
+        let v = self.try_total_raw();
+        v.is_finite().then_some(v)
+    }
+
+    pub fn total(&self) -> f64 {
+        self.try_total_raw()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc `EntityKey(u64)` CSR Graph Projection
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct CsrGraph {
+    /// Sorted ascending `EntityKey`s (use [`Self::idx_of`] for O(log V) lookup with zero map heap overhead).
+    pub keys: Vec<EntityKey>,
+    pub offsets: Vec<u32>,
+    pub targets: Vec<u32>,
+    pub weights: Option<Vec<f64>>,
+}
+
+/// Budgets and read-tracking callbacks for CSR builds and neighborhood similarity queries.
+pub struct GraphBuildOpts<'a> {
+    pub max_heap_bytes: usize,
+    pub cancel: Option<&'a AtomicBool>,
+    pub include_trashed: bool,
+}
+
+impl Default for GraphBuildOpts<'_> {
+    fn default() -> Self {
+        Self { max_heap_bytes: crate::exec::DEFAULT_MAX_HEAP_BYTES, cancel: None, include_trashed: false }
+    }
+}
+
+impl CsrGraph {
+    /// Approximate heap footprint of this CSR graph in bytes (for `ExecBudgets::max_heap_bytes`).
+    pub fn heap_bytes(&self) -> usize {
+        let keys_b = self.keys.len().saturating_mul(8);
+        let off_b = self.offsets.len().saturating_mul(4);
+        let tgt_b = self.targets.len().saturating_mul(4);
+        let wt_b = self.weights.as_ref().map_or(0, |w| w.len().saturating_mul(8));
+        keys_b.saturating_add(off_b).saturating_add(tgt_b).saturating_add(wt_b)
+    }
+
+    /// O(log V) index lookup on sorted `keys` with zero hash-table heap overhead.
+    #[inline]
+    pub fn idx_of(&self, k: EntityKey) -> Option<usize> {
+        self.keys.binary_search(&k).ok()
+    }
+
+    /// Builds a deterministic CSR subgraph induced by `nodes` (sorted ascending by `EntityKey`)
+    /// directly from `adj_out` with zero string allocations, respecting `max_heap_bytes` and `cancel`.
+    pub fn build<R: KvRead>(
+        txn: &R,
+        dbs: &SystemDbs,
+        nodes: Vec<EntityKey>,
+        rel_kinds: &[RelKindId],
+        weighted: bool,
+        max_heap_bytes: usize,
+    ) -> Result<Self> {
+        Self::build_tracked(
+            txn,
+            dbs,
+            nodes,
+            rel_kinds,
+            weighted,
+            &GraphBuildOpts { max_heap_bytes, cancel: None, include_trashed: true },
+            &mut |_| {},
+            &mut |_| {},
+        )
+    }
+
+    /// Tracked CSR subgraph builder invoking `on_adj_read(u)` for every node whose adjacency list is scanned
+    /// and `on_entity_read(u)` when checking live/trashed visibility (`!opts.include_trashed`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_tracked<R: KvRead>(
+        txn: &R,
+        dbs: &SystemDbs,
+        mut nodes: Vec<EntityKey>,
+        rel_kinds: &[RelKindId],
+        weighted: bool,
+        opts: &GraphBuildOpts<'_>,
+        on_adj_read: &mut dyn FnMut(EntityKey),
+        on_entity_read: &mut dyn FnMut(EntityKey),
+    ) -> Result<Self> {
+        check_cancel(opts.cancel)?;
+        nodes.sort_unstable();
+        nodes.dedup();
+        if !opts.include_trashed {
+            let mut write = 0usize;
+            for read in 0..nodes.len() {
+                check_cancel(opts.cancel)?;
+                let k = nodes[read];
+                if is_entity_live(txn, dbs, k, false, on_entity_read)? {
+                    nodes[write] = k;
+                    write += 1;
+                }
+            }
+            nodes.truncate(write);
+            nodes.shrink_to_fit();
+        }
+        let n = nodes.len();
+        let mut approx_bytes = n.saturating_mul(12);
+        if approx_bytes > opts.max_heap_bytes {
+            return Err(ElmdbError::new(ErrorCode::ResourceLimit, "graph projection exceeds memory budget"));
+        }
+
+        let mut offsets = Vec::with_capacity(n + 1);
+        offsets.push(0u32);
+        let mut targets = Vec::new();
+        let mut weights = weighted.then(Vec::new);
+
+        for (step_idx, &u_key) in nodes.iter().enumerate() {
+            if step_idx & 63 == 0 {
+                check_cancel(opts.cancel)?;
+            }
+            on_adj_read(u_key);
+            let mut edges = scan_adj_out_raw(txn, dbs, u_key, rel_kinds)?;
+            // Deterministic edge ordering by target EntityKey ascending.
+            edges.sort_by_key(|(dst, _, _)| *dst);
+            for (dst, w, _) in edges {
+                if let Ok(v_idx) = nodes.binary_search(&dst) {
+                    let ew = if weighted { if w.is_finite() && w > 0.0 { w } else { 0.0 } } else { 1.0 };
+                    if weighted && ew <= 0.0 {
+                        continue;
+                    }
+                    targets.push(v_idx as u32);
+                    if let Some(ref mut ws) = weights {
+                        ws.push(ew);
+                    }
+                    approx_bytes = approx_bytes.saturating_add(if weighted { 12 } else { 4 });
+                    if approx_bytes > opts.max_heap_bytes {
+                        return Err(ElmdbError::new(
+                            ErrorCode::ResourceLimit,
+                            "graph projection edges exceed memory budget",
+                        ));
+                    }
+                }
+            }
+            offsets.push(
+                u32::try_from(targets.len())
+                    .map_err(|_| ElmdbError::new(ErrorCode::ResourceLimit, "graph edge count exceeds u32"))?,
+            );
+        }
+
+        targets.shrink_to_fit();
+        if let Some(ref mut ws) = weights {
+            ws.shrink_to_fit();
+        }
+        Ok(Self { keys: nodes, offsets, targets, weights })
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub fn out(&self, v: usize) -> &[u32] {
+        &self.targets[self.offsets[v] as usize..self.offsets[v + 1] as usize]
+    }
+
+    pub fn out_weights(&self, v: usize) -> Option<&[f64]> {
+        self.weights.as_ref().map(|ws| &ws[self.offsets[v] as usize..self.offsets[v + 1] as usize])
+    }
+}
+
+/// Identifies the node set for an epoch-cached immutable [`CsrGraph`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CsrSourceKey {
+    Type { type_id: TypeId, include_trashed: bool },
+    Nodes { include_trashed: bool, nodes: Vec<EntityKey> },
+}
+
+/// Full structural + snapshot key for [`CsrCache`] (exact equality, zero hash-only collisions).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CsrCacheKey {
+    pub schema_epoch: u64,
+    pub commit_seq: u64,
+    pub txnid: u64,
+    pub source: CsrSourceKey,
+    pub rel_kinds: Vec<RelKindId>,
+    pub weighted: bool,
+}
+
+const DEFAULT_CSR_CACHE_MAX_ENTRIES: usize = 8;
+const DEFAULT_CSR_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+struct CsrCacheInner {
+    max_entries: usize,
+    max_bytes: usize,
+    version: (u64, u64, u64),
+    total_bytes: usize,
+    /// LRU-ordered entries (back = most recently used); avoids storing `CsrCacheKey` twice.
+    entries: Vec<(CsrCacheKey, Arc<CsrGraph>, usize)>,
+}
+
+/// Thread-safe, memory-bounded immutable `Arc<CsrGraph>` cache keyed by committed MVCC snapshot
+/// `(schema_epoch, commit_seq, txnid)`. Automatically clears whenever the snapshot advances.
+pub struct CsrCache {
+    inner: MetaLock<CsrCacheInner>,
+}
+
+impl Default for CsrCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_CSR_CACHE_MAX_ENTRIES, DEFAULT_CSR_CACHE_MAX_BYTES)
+    }
+}
+
+impl CsrCache {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            inner: MetaLock::new_in_scope(
+                LockScopeId::fresh(),
+                CsrCacheInner {
+                    max_entries: max_entries.max(1),
+                    max_bytes,
+                    version: (0, 0, 0),
+                    total_bytes: 0,
+                    entries: Vec::new(),
+                },
+            ),
+        }
+    }
+
+    pub fn get(&self, key: &CsrCacheKey) -> Option<Arc<CsrGraph>> {
+        let mut guard = self.inner.lock();
+        let ver = (key.schema_epoch, key.commit_seq, key.txnid);
+        if ver > guard.version {
+            guard.entries.clear();
+            guard.total_bytes = 0;
+            guard.version = ver;
+            return None;
+        }
+        if ver != guard.version {
+            return None;
+        }
+        if let Some(pos) = guard.entries.iter().position(|(k, _, _)| k == key) {
+            let entry = guard.entries.remove(pos);
+            let arc = Arc::clone(&entry.1);
+            guard.entries.push(entry);
+            return Some(arc);
+        }
+        None
+    }
+
+    pub fn put(&self, key: CsrCacheKey, graph: Arc<CsrGraph>) {
+        let bytes = graph.heap_bytes();
+        let mut guard = self.inner.lock();
+        if bytes > guard.max_bytes {
+            return;
+        }
+        let ver = (key.schema_epoch, key.commit_seq, key.txnid);
+        if ver < guard.version {
+            return;
+        }
+        if ver > guard.version {
+            guard.entries.clear();
+            guard.total_bytes = 0;
+            guard.version = ver;
+        }
+        if let Some(pos) = guard.entries.iter().position(|(k, _, _)| k == &key) {
+            let (_, _, old_bytes) = guard.entries.remove(pos);
+            guard.total_bytes = guard.total_bytes.saturating_sub(old_bytes);
+        }
+        while guard.entries.len() >= guard.max_entries || guard.total_bytes.saturating_add(bytes) > guard.max_bytes {
+            if guard.entries.is_empty() {
+                break;
+            }
+            let (_, _, ev_bytes) = guard.entries.remove(0);
+            guard.total_bytes = guard.total_bytes.saturating_sub(ev_bytes);
+        }
+        guard.total_bytes = guard.total_bytes.saturating_add(bytes);
+        guard.entries.push((key, graph, bytes));
+    }
+
+    pub fn clear(&self) {
+        let mut guard = self.inner.lock();
+        guard.entries.clear();
+        guard.total_bytes = 0;
+    }
+}
+
+/// Deterministic canonical community / component grouping:
+/// groups ordered largest first, ties by lowest `EntityKey`; members sorted ascending.
+pub fn canonical_groups(keys: &[EntityKey], labels: &[u32]) -> Vec<Vec<EntityKey>> {
+    let mut by_label: FxHashMap<u32, Vec<EntityKey>> = FxHashMap::default();
+    for (&k, &lbl) in keys.iter().zip(labels.iter()) {
+        by_label.entry(lbl).or_default().push(k);
+    }
+    let mut groups: Vec<Vec<EntityKey>> = by_label
+        .into_values()
+        .map(|mut members| {
+            members.sort_unstable();
+            members
+        })
+        .collect();
+    groups.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a[0].cmp(&b[0])));
+    groups
+}
+
+/// #1 Weakly Connected Components (undirected BFS over CSR).
+pub fn weak_components(graph: &CsrGraph) -> Vec<Vec<EntityKey>> {
+    weak_components_cancellable(graph, None).expect("uncancellable weak_components cannot fail")
+}
+
+/// Cancellable Weakly Connected Components (disjoint-set union with path halving over CSR —
+/// zero per-node adjacency `Vec` allocations).
+pub fn weak_components_cancellable(graph: &CsrGraph, cancel: Option<&AtomicBool>) -> Result<Vec<Vec<EntityKey>>> {
+    check_cancel(cancel)?;
+    let n = graph.node_count();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let mut parent: Vec<u32> = (0..n as u32).collect();
+    let mut rank: Vec<u8> = vec![0u8; n];
+
+    #[inline]
+    fn find(parent: &mut [u32], mut x: u32) -> u32 {
+        while parent[x as usize] != x {
+            let p = parent[x as usize];
+            parent[x as usize] = parent[p as usize];
+            x = parent[x as usize];
+        }
+        x
+    }
+
+    for u in 0..n {
+        if u & 0x3FF == 0 {
+            check_cancel(cancel)?;
+        }
+        let ru_base = find(&mut parent, u as u32);
+        let mut ru = ru_base;
+        for &v in graph.out(u) {
+            let rv = find(&mut parent, v);
+            if ru != rv {
+                match rank[ru as usize].cmp(&rank[rv as usize]) {
+                    std::cmp::Ordering::Less => {
+                        parent[ru as usize] = rv;
+                        ru = rv;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        parent[rv as usize] = ru;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        parent[rv as usize] = ru;
+                        rank[ru as usize] = rank[ru as usize].saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut labels = vec![0u32; n];
+    for (i, slot) in labels.iter_mut().enumerate() {
+        // mutant-skip: replace & with \^ in weak_components_cancellable
+        // mutant-skip: replace & with \| in weak_components_cancellable
+        // mutant-skip: replace == with != in weak_components_cancellable
+        // Periodic cancellation-poll cadence (`every 1024 nodes`); loop 1 already checks `cancel` at `u == 0`.
+        if i & 0x3FF == 0 {
+            check_cancel(cancel)?;
+        }
+        *slot = find(&mut parent, i as u32);
+    }
+    Ok(canonical_groups(&graph.keys, &labels))
+}
+
+/// #2 Strongly Connected Components (iterative Tarjan — zero recursion stack overflow!).
+pub fn scc(graph: &CsrGraph) -> Vec<Vec<EntityKey>> {
+    scc_cancellable(graph, None).expect("uncancellable scc cannot fail")
+}
+
+/// Cancellable Strongly Connected Components (iterative Tarjan).
+pub fn scc_cancellable(graph: &CsrGraph, cancel: Option<&AtomicBool>) -> Result<Vec<Vec<EntityKey>>> {
+    check_cancel(cancel)?;
+    let n = graph.node_count();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let mut index = vec![u32::MAX; n];
+    let mut lowlink = vec![0u32; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack: Vec<u32> = Vec::new();
+    let mut call_stack: Vec<(u32, usize)> = Vec::new();
+    let mut labels = vec![0u32; n];
+    let mut cur_index = 0u32;
+    let mut cur_comp = 0u32;
+    let mut steps = 0usize;
+
+    for start in 0..n {
+        if index[start] != u32::MAX {
+            continue;
+        }
+        index[start] = cur_index;
+        lowlink[start] = cur_index;
+        cur_index += 1;
+        tarjan_stack.push(start as u32);
+        on_stack[start] = true;
+        call_stack.push((start as u32, 0));
+
+        while let Some((v, next_i)) = call_stack.pop() {
+            steps += 1;
+            if steps & 0x3FF == 0 {
+                check_cancel(cancel)?;
+            }
+            let neighs = graph.out(v as usize);
+            if next_i < neighs.len() {
+                call_stack.push((v, next_i + 1));
+                let w = neighs[next_i];
+                if index[w as usize] == u32::MAX {
+                    index[w as usize] = cur_index;
+                    lowlink[w as usize] = cur_index;
+                    cur_index += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w as usize] = true;
+                    call_stack.push((w, 0));
+                } else if on_stack[w as usize] {
+                    lowlink[v as usize] = lowlink[v as usize].min(index[w as usize]);
+                }
+            } else {
+                if let Some(&(parent, _)) = call_stack.last() {
+                    lowlink[parent as usize] = lowlink[parent as usize].min(lowlink[v as usize]);
+                }
+                if lowlink[v as usize] == index[v as usize] {
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w as usize] = false;
+                        labels[w as usize] = cur_comp;
+                        if w == v {
+                            break;
+                        }
+                    }
+                    cur_comp += 1;
+                }
+            }
+        }
+    }
+    Ok(canonical_groups(&graph.keys, &labels))
+}
+
+/// #3 Topological sort over SCC condensation (Kahn's algorithm with deterministic tie-breaking + cycle count).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopoResult {
+    pub order: Vec<EntityKey>,
+    pub cycles: u32,
+}
+
+pub fn topo_sort(graph: &CsrGraph) -> TopoResult {
+    topo_sort_cancellable(graph, None).expect("uncancellable topo_sort cannot fail")
+}
+
+/// Cancellable topological sort over SCC condensation.
+pub fn topo_sort_cancellable(graph: &CsrGraph, cancel: Option<&AtomicBool>) -> Result<TopoResult> {
+    check_cancel(cancel)?;
+    let n = graph.node_count();
+    if n == 0 {
+        return Ok(TopoResult { order: Vec::new(), cycles: 0 });
+    }
+    let comps = scc_cancellable(graph, cancel)?;
+    let mut comp_of = vec![0u32; n];
+    for (ci, members) in comps.iter().enumerate() {
+        for &k in members {
+            let idx = graph.idx_of(k).expect("member key exists in graph");
+            comp_of[idx] = ci as u32;
+        }
+    }
+    let mut indeg = vec![0u32; comps.len()];
+    let mut comp_edges: Vec<Vec<u32>> = vec![Vec::new(); comps.len()];
+    let mut cycles = 0u32;
+
+    for (ci, members) in comps.iter().enumerate() {
+        if ci & 0x3FF == 0 {
+            check_cancel(cancel)?;
+        }
+        let mut has_cycle = members.len() > 1;
+        for &k in members {
+            let u = graph.idx_of(k).expect("member key exists in graph");
+            for &v in graph.out(u) {
+                let to = comp_of[v as usize];
+                if to as usize == ci {
+                    has_cycle = true;
+                } else {
+                    comp_edges[ci].push(to);
+                    indeg[to as usize] += 1;
+                }
+            }
+        }
+        cycles += u32::from(has_cycle);
+    }
+
+    let mut ready: BinaryHeap<Reverse<(EntityKey, u32)>> = BinaryHeap::new();
+    for (ci, &deg) in indeg.iter().enumerate() {
+        if deg == 0 {
+            ready.push(Reverse((comps[ci][0], ci as u32)));
+        }
+    }
+    let mut order = Vec::with_capacity(n);
+    let mut steps = 0usize;
+    while let Some(Reverse((_, ci))) = ready.pop() {
+        steps += 1;
+        if steps & 0x3FF == 0 {
+            check_cancel(cancel)?;
+        }
+        order.extend_from_slice(&comps[ci as usize]);
+        for &to in &comp_edges[ci as usize] {
+            indeg[to as usize] -= 1;
+            if indeg[to as usize] == 0 {
+                ready.push(Reverse((comps[to as usize][0], to)));
+            }
+        }
+    }
+    Ok(TopoResult { order, cycles })
+}
+
+/// Upper bound on iterative graph analytics rounds (`Ppr`, `Leiden`) to prevent runaway queries.
+pub const MAX_GRAPH_ITERATIONS: u32 = 10_000;
+
+/// #4 Personalized PageRank by deterministic power iteration (scores sum to 1.0).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PprResult {
+    pub scores: Vec<(EntityKey, f64)>,
+    pub converged: bool,
+    pub iterations: u32,
+}
+
+pub fn ppr(
+    graph: &CsrGraph,
+    seeds: &[(EntityKey, f64)],
+    damping: f64,
+    iterations: u32,
+    tolerance: f64,
+) -> Result<PprResult> {
+    ppr_cancellable(graph, seeds, damping, iterations, tolerance, None)
+}
+
+pub fn ppr_cancellable(
+    graph: &CsrGraph,
+    seeds: &[(EntityKey, f64)],
+    damping: f64,
+    iterations: u32,
+    tolerance: f64,
+    cancel: Option<&AtomicBool>,
+) -> Result<PprResult> {
+    if !damping.is_finite() || !(0.0..1.0).contains(&damping) {
+        return Err(ElmdbError::new(ErrorCode::InvalidArgument, "PPR damping must be in [0, 1)"));
+    }
+    if iterations > MAX_GRAPH_ITERATIONS {
+        return Err(ElmdbError::new(
+            ErrorCode::InvalidArgument,
+            format!("PPR iterations {iterations} exceeds maximum {MAX_GRAPH_ITERATIONS}"),
+        ));
+    }
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        return Err(ElmdbError::new(ErrorCode::InvalidArgument, "PPR tolerance must be finite and >= 0"));
+    }
+    for &(_, w) in seeds {
+        if !w.is_finite() || w < 0.0 {
+            return Err(ElmdbError::new(ErrorCode::InvalidArgument, "PPR seed weight must be finite and >= 0"));
+        }
+    }
+    let n = graph.node_count();
+    if n == 0 {
+        return Ok(PprResult { scores: Vec::new(), converged: true, iterations: 0 });
+    }
+    let uniform = 1.0 / (n as f64);
+    let teleport: Option<Vec<f64>> = if seeds.is_empty() {
+        None
+    } else {
+        // Max-weight normalization prevents `seed_sum` overflow (e.g. `[1e308, 1e308]`)!
+        let mut max_seed_w = 0.0f64;
+        for &(sk, w) in seeds {
+            // 0.0 is the identity for max_seed_w.max(w), so w >= 0.0 leaves max_seed_w unchanged.
+            // mutant-skip: replace > with >= in ppr_cancellable
+            if w > 0.0 && graph.idx_of(sk).is_some() {
+                max_seed_w = max_seed_w.max(w);
+            }
+        }
+        if max_seed_w <= 0.0 {
+            return Ok(PprResult { scores: Vec::new(), converged: true, iterations: 0 });
+        }
+        let mut tele = vec![0.0f64; n];
+        let mut seed_sum = 0.0f64;
+        for &(sk, w) in seeds {
+            // nw = 0.0 / max_seed_w adds 0.0 to tele[idx] and seed_sum, leaving normalized teleport unchanged.
+            // mutant-skip: replace > with >= in ppr_cancellable
+            if w > 0.0
+                && let Some(idx) = graph.idx_of(sk)
+            {
+                let nw = w / max_seed_w;
+                tele[idx] += nw;
+                seed_sum += nw;
+            }
+        }
+        if seed_sum <= 0.0 {
+            return Ok(PprResult { scores: Vec::new(), converged: true, iterations: 0 });
+        }
+        for t in &mut tele {
+            *t /= seed_sum;
+        }
+        Some(tele)
+    };
+
+    // Precompute max-weight normalized out-weights ONLY for weighted graphs (saves 16 B/node unweighted!).
+    let norm_out: Option<Vec<(f64, f64)>> = graph.weights.as_ref().map(|_| {
+        (0..n)
+            .map(|u| {
+                let ws = graph.out_weights(u).expect("weighted");
+                let max_w = ws.iter().copied().fold(0.0f64, f64::max);
+                if max_w <= 0.0 {
+                    (0.0, 0.0)
+                } else {
+                    let s: f64 = ws.iter().map(|&w| w / max_w).sum();
+                    (max_w, s)
+                }
+            })
+            .collect()
+    });
+
+    let mut scores = match &teleport {
+        Some(tele) => tele.clone(),
+        None => vec![uniform; n],
+    };
+    let mut next = vec![0.0f64; n];
+    let mut converged = false;
+    let mut ran = 0u32;
+
+    for round in 1..=iterations.max(1) {
+        check_cancel(cancel)?;
+        ran = round;
+        next.fill(0.0);
+        let mut dangling = 0.0f64;
+        for (u, &sc) in scores.iter().enumerate() {
+            let out = graph.out(u);
+            if let Some(ref no) = norm_out {
+                let (max_w, sum_w) = no[u];
+                if out.is_empty() || sum_w <= 0.0 {
+                    dangling += sc;
+                } else {
+                    let ws = graph.out_weights(u).expect("weighted");
+                    for (&v, &w) in out.iter().zip(ws.iter()) {
+                        next[v as usize] += sc * ((w / max_w) / sum_w);
+                    }
+                }
+            } else if out.is_empty() {
+                dangling += sc;
+            } else {
+                let share = sc / (out.len() as f64);
+                for &v in out {
+                    next[v as usize] += share;
+                }
+            }
+        }
+        let tele_weight = (1.0 - damping) + damping * dangling;
+        let mut l1 = 0.0f64;
+        if let Some(ref tele) = teleport {
+            for i in 0..n {
+                let val = damping * next[i] + tele_weight * tele[i];
+                l1 += (val - scores[i]).abs();
+                scores[i] = val;
+            }
+        } else {
+            let base = tele_weight * uniform;
+            for i in 0..n {
+                let val = damping * next[i] + base;
+                l1 += (val - scores[i]).abs();
+                scores[i] = val;
+            }
+        }
+        if l1 <= tolerance {
+            converged = true;
+            break;
+        }
+    }
+
+    drop(next);
+    drop(norm_out);
+    drop(teleport);
+    let mut out: Vec<(EntityKey, f64)> = graph.keys.iter().copied().zip(scores).collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(PprResult { scores: out, converged, iterations: ran })
+}
+
+/// #5 Leiden community detection (`leiden-rs 0.8.1`, deterministic single-threaded by `seed`,
+/// with per-iteration cancellation checks and bounded iteration count).
+pub fn leiden_communities(
+    graph: &CsrGraph,
+    resolution: f64,
+    seed: u64,
+    iterations: u32,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<Vec<EntityKey>>> {
+    if !resolution.is_finite() || resolution <= 0.0 {
+        return Err(ElmdbError::new(ErrorCode::InvalidArgument, "Leiden resolution must be > 0"));
+    }
+    if iterations > MAX_GRAPH_ITERATIONS {
+        return Err(ElmdbError::new(
+            ErrorCode::InvalidArgument,
+            format!("Leiden iterations {iterations} exceeds maximum {MAX_GRAPH_ITERATIONS}"),
+        ));
+    }
+    check_cancel(cancel)?;
+    let n = graph.node_count();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let max_w = (0..n)
+        .filter_map(|u| graph.out_weights(u))
+        .flat_map(|ws| ws.iter().copied())
+        .filter(|w| w.is_finite())
+        .fold(0.0f64, f64::max);
+    let scale = if max_w > 0.0 { max_w } else { 1.0 };
+    let mut builder = leiden_rs::GraphDataBuilder::new(n);
+    for u in 0..n {
+        check_cancel(cancel)?;
+        let ws = graph.out_weights(u);
+        for (idx, &v) in graph.out(u).iter().enumerate() {
+            let w = ws.map_or(1.0, |weights| weights[idx]) / scale;
+            if w > 0.0 && w.is_finite() {
+                // Canonicalize `(a <= b)` so mutual directed edges `u->v` & `v->u` merge cleanly in undirected CSR.
+                let (a, b) = if u <= v as usize { (u, v as usize) } else { (v as usize, u) };
+                builder
+                    .add_edge(a, b, w)
+                    .map_err(|e| ElmdbError::new(ErrorCode::Internal, format!("leiden graph error: {e}")))?;
+            }
+        }
+    }
+    let data = builder.build().map_err(|e| ElmdbError::new(ErrorCode::Internal, format!("leiden build error: {e}")))?;
+    let max_iters = iterations.max(1) as usize;
+    let mut partition = leiden_rs::Partition::new(n);
+    for step in 0..max_iters {
+        check_cancel(cancel)?;
+        let config = leiden_step_config(resolution, seed, step);
+        let found = leiden_rs::Leiden::new(config)
+            .run_with_initial_partition(&data, partition)
+            .map_err(|e| ElmdbError::new(ErrorCode::Internal, format!("leiden run error: {e}")))?;
+        partition = found.partition;
+    }
+    let labels: Vec<u32> = (0..n).map(|v| partition.community_of(v) as u32).collect();
+    Ok(canonical_groups(&graph.keys, &labels))
+}
+
+fn leiden_step_config(resolution: f64, seed: u64, step: usize) -> leiden_rs::LeidenConfig {
+    leiden_rs::LeidenConfig {
+        max_iterations: 1,
+        resolution,
+        seed: Some(seed.wrapping_add(step as u64)),
+        ..leiden_rs::LeidenConfig::default()
+    }
+}
+
+fn is_entity_live<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    key: EntityKey,
+    include_trashed: bool,
+    on_entity_read: &mut dyn FnMut(EntityKey),
+) -> Result<bool> {
+    if include_trashed {
+        return Ok(true);
+    }
+    on_entity_read(key);
+    let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
+        return Ok(false);
+    };
+    let (hdr, _) = decode_row_header(raw)?;
+    Ok(!hdr.is_trashed())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn neighbors_set_tracked<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    node: EntityKey,
+    rel_kinds: &[RelKindId],
+    dir: EdgeDir,
+    opts: &GraphBuildOpts<'_>,
+    on_adj_read: &mut dyn FnMut(EntityKey, EdgeDir),
+    on_entity_read: &mut dyn FnMut(EntityKey),
+) -> Result<FxHashSet<EntityKey>> {
+    check_cancel(opts.cancel)?;
+    on_adj_read(node, dir);
+    let mut set = FxHashSet::default();
+    if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
+        for (dst, _, _) in scan_adj_out_raw(txn, dbs, node, rel_kinds)? {
+            if is_entity_live(txn, dbs, dst, opts.include_trashed, on_entity_read)? {
+                set.insert(dst);
+            }
+        }
+    }
+    if matches!(dir, EdgeDir::In | EdgeDir::Both) {
+        for (src, _, _) in scan_adj_in_raw(txn, dbs, node, rel_kinds)? {
+            if is_entity_live(txn, dbs, src, opts.include_trashed, on_entity_read)? {
+                set.insert(src);
+            }
+        }
+    }
+    Ok(set)
+}
+
+/// #6 Jaccard similarity of `seed`'s neighborhood against every candidate entity sharing >= 1 neighbor.
+pub fn jaccard_similar<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    candidates: Option<&FxHashSet<EntityKey>>,
+    rel_kinds: &[RelKindId],
+    dir: EdgeDir,
+    seed: EntityKey,
+    top_k: usize,
+) -> Result<Vec<(EntityKey, f64)>> {
+    jaccard_similar_tracked(
+        txn,
+        dbs,
+        candidates,
+        rel_kinds,
+        dir,
+        seed,
+        top_k,
+        &GraphBuildOpts::default(),
+        &mut |_, _| {},
+        &mut |_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn jaccard_similar_tracked<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    candidates: Option<&FxHashSet<EntityKey>>,
+    rel_kinds: &[RelKindId],
+    dir: EdgeDir,
+    seed: EntityKey,
+    top_k: usize,
+    opts: &GraphBuildOpts<'_>,
+    on_adj_read: &mut dyn FnMut(EntityKey, EdgeDir),
+    on_entity_read: &mut dyn FnMut(EntityKey),
+) -> Result<Vec<(EntityKey, f64)>> {
+    if top_k == 0 {
+        return Ok(Vec::new());
+    }
+    if !is_entity_live(txn, dbs, seed, opts.include_trashed, on_entity_read)? {
+        return Ok(Vec::new());
+    }
+    let seed_nbrs = neighbors_set_tracked(txn, dbs, seed, rel_kinds, dir, opts, on_adj_read, on_entity_read)?;
+    if seed_nbrs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rev_dir = match dir {
+        EdgeDir::Out => EdgeDir::In,
+        EdgeDir::In => EdgeDir::Out,
+        EdgeDir::Both => EdgeDir::Both,
+    };
+    let mut approx_bytes = seed_nbrs.len().saturating_mul(16);
+    if approx_bytes > opts.max_heap_bytes {
+        return Err(ElmdbError::new(ErrorCode::ResourceLimit, "jaccard neighborhood exceeds memory budget"));
+    }
+    let mut shared_counts: FxHashMap<EntityKey, usize> = FxHashMap::default();
+    for &mid in &seed_nbrs {
+        for other in neighbors_set_tracked(txn, dbs, mid, rel_kinds, rev_dir, opts, on_adj_read, on_entity_read)? {
+            if other == seed {
+                continue;
+            }
+            if candidates.is_some_and(|c| !c.contains(&other)) {
+                continue;
+            }
+            let prev_len = shared_counts.len();
+            *shared_counts.entry(other).or_insert(0) += 1;
+            if shared_counts.len() > prev_len {
+                approx_bytes = approx_bytes.saturating_add(32);
+                if approx_bytes > opts.max_heap_bytes {
+                    return Err(ElmdbError::new(ErrorCode::ResourceLimit, "jaccard candidates exceed memory budget"));
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(shared_counts.len());
+    let a = seed_nbrs.len();
+    for (other, shared) in shared_counts {
+        let b = neighbors_set_tracked(txn, dbs, other, rel_kinds, dir, opts, on_adj_read, on_entity_read)?.len();
+        let union = a.saturating_add(b).saturating_sub(shared);
+        if union > 0 {
+            out.push((other, (shared as f64) / (union as f64)));
+        }
+    }
+    out.sort_by(|x, y| y.1.total_cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+    out.truncate(top_k);
+    Ok(out)
+}
+
+/// #7 Adamic-Adar similarity using cross-platform deterministic `libm::log(degree)` and `ExactSum`.
+pub fn adamic_adar_similar<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    candidates: Option<&FxHashSet<EntityKey>>,
+    rel_kinds: &[RelKindId],
+    dir: EdgeDir,
+    seed: EntityKey,
+    top_k: usize,
+) -> Result<Vec<(EntityKey, f64)>> {
+    adamic_adar_similar_tracked(
+        txn,
+        dbs,
+        candidates,
+        rel_kinds,
+        dir,
+        seed,
+        top_k,
+        &GraphBuildOpts::default(),
+        &mut |_, _| {},
+        &mut |_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn adamic_adar_similar_tracked<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    candidates: Option<&FxHashSet<EntityKey>>,
+    rel_kinds: &[RelKindId],
+    dir: EdgeDir,
+    seed: EntityKey,
+    top_k: usize,
+    opts: &GraphBuildOpts<'_>,
+    on_adj_read: &mut dyn FnMut(EntityKey, EdgeDir),
+    on_entity_read: &mut dyn FnMut(EntityKey),
+) -> Result<Vec<(EntityKey, f64)>> {
+    if top_k == 0 {
+        return Ok(Vec::new());
+    }
+    if !is_entity_live(txn, dbs, seed, opts.include_trashed, on_entity_read)? {
+        return Ok(Vec::new());
+    }
+    let seed_nbrs = neighbors_set_tracked(txn, dbs, seed, rel_kinds, dir, opts, on_adj_read, on_entity_read)?;
+    if seed_nbrs.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Sort `seed_nbrs` ascending by EntityKey so floating-point accumulation order is 100% deterministic!
+    let mut sorted_mids: Vec<EntityKey> = seed_nbrs.into_iter().collect();
+    sorted_mids.sort_unstable();
+    let rev_dir = match dir {
+        EdgeDir::Out => EdgeDir::In,
+        EdgeDir::In => EdgeDir::Out,
+        EdgeDir::Both => EdgeDir::Both,
+    };
+    let mut approx_bytes = sorted_mids.len().saturating_mul(16);
+    if approx_bytes > opts.max_heap_bytes {
+        return Err(ElmdbError::new(ErrorCode::ResourceLimit, "adamic-adar neighborhood exceeds memory budget"));
+    }
+    let mut scores: FxHashMap<EntityKey, ExactSum> = FxHashMap::default();
+    for mid in sorted_mids {
+        let peers = neighbors_set_tracked(txn, dbs, mid, rel_kinds, rev_dir, opts, on_adj_read, on_entity_read)?;
+        let deg = peers.len();
+        if deg < 2 {
+            continue;
+        }
+        let contrib = 1.0 / libm::log(deg as f64);
+        for other in peers {
+            if other == seed {
+                continue;
+            }
+            if candidates.is_some_and(|c| !c.contains(&other)) {
+                continue;
+            }
+            let prev_len = scores.len();
+            scores.entry(other).or_default().add(contrib);
+            if scores.len() > prev_len {
+                approx_bytes = approx_bytes.saturating_add(48);
+                if approx_bytes > opts.max_heap_bytes {
+                    return Err(ElmdbError::new(
+                        ErrorCode::ResourceLimit,
+                        "adamic-adar candidates exceed memory budget",
+                    ));
+                }
+            }
+        }
+    }
+    let mut out: Vec<(EntityKey, f64)> = scores.into_iter().map(|(k, sum)| (k, sum.total())).collect();
+    out.sort_by(|x, y| y.1.total_cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+    out.truncate(top_k);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod phase2_graph_tests {
+    use super::*;
+
+    fn tiny_graph(n: usize) -> Arc<CsrGraph> {
+        let keys: Vec<EntityKey> = (1..=n as u64).map(EntityKey).collect();
+        let offsets: Vec<u32> = (0..=n as u32).collect();
+        let targets: Vec<u32> = (0..n as u32).map(|i| (i + 1) % (n.max(1) as u32)).collect();
+        Arc::new(CsrGraph { keys, offsets, targets, weights: None })
+    }
+
+    fn cache_key(ver: (u64, u64, u64), tid: u16) -> CsrCacheKey {
+        CsrCacheKey {
+            schema_epoch: ver.0,
+            commit_seq: ver.1,
+            txnid: ver.2,
+            source: CsrSourceKey::Type { type_id: TypeId(tid), include_trashed: false },
+            rel_kinds: vec![RelKindId(1)],
+            weighted: false,
+        }
+    }
+
+    #[test]
+    fn csr_graph_idx_of_and_weak_components_cancellable() {
+        let g = tiny_graph(4);
+        assert_eq!(g.idx_of(EntityKey(1)), Some(0));
+        assert_eq!(g.idx_of(EntityKey(4)), Some(3));
+        assert_eq!(g.idx_of(EntityKey(99)), None);
+        assert!(g.heap_bytes() > 0);
+
+        let comps = weak_components_cancellable(&g, None).unwrap();
+        assert_eq!(comps, vec![vec![EntityKey(1), EntityKey(2), EntityKey(3), EntityKey(4)]]);
+
+        let cancel = AtomicBool::new(true);
+        assert_eq!(weak_components_cancellable(&g, Some(&cancel)).unwrap_err().code, ErrorCode::Cancelled);
+    }
+
+    #[test]
+    fn csr_cache_versioning_lru_eviction_byte_cap_and_clear() {
+        assert_eq!(DEFAULT_CSR_CACHE_MAX_BYTES, 67_108_864);
+        let g1 = tiny_graph(4);
+        let entry_bytes = g1.heap_bytes();
+        // Allow up to 2 entries and exact 2 * entry_bytes.
+        let cache = CsrCache::new(2, entry_bytes * 2);
+
+        let k1 = cache_key((1, 1, 1), 1);
+        let k2 = cache_key((1, 1, 1), 2);
+        let k3 = cache_key((1, 1, 1), 3);
+
+        // Oversized graph is ignored cleanly.
+        let huge = tiny_graph(100);
+        assert!(huge.heap_bytes() > entry_bytes * 2);
+        cache.put(k1.clone(), huge);
+        assert!(cache.get(&k1).is_none());
+
+        // Insert k1, k2; touch k1 so k2 is LRU, then insert k3 -> k2 evicted, k1 & k3 remain.
+        cache.put(k1.clone(), Arc::clone(&g1));
+        cache.put(k2.clone(), Arc::clone(&g1));
+        assert!(cache.get(&k1).is_some());
+        cache.put(k3.clone(), Arc::clone(&g1));
+        assert!(cache.get(&k1).is_some());
+        assert!(cache.get(&k2).is_none());
+        assert!(cache.get(&k3).is_some());
+
+        // Updating existing key k1 does not double-count total_bytes or evict k3.
+        cache.put(k1.clone(), Arc::clone(&g1));
+        assert!(cache.get(&k1).is_some());
+        assert!(cache.get(&k3).is_some());
+
+        // Stale version get/put are rejected without clearing current entries.
+        let stale = cache_key((1, 0, 1), 1);
+        assert!(cache.get(&stale).is_none());
+        cache.put(stale.clone(), Arc::clone(&g1));
+        assert!(cache.get(&stale).is_none());
+        assert!(cache.get(&k1).is_some());
+
+        // Newer version put clears older snapshot entries.
+        let newer = cache_key((1, 2, 2), 1);
+        cache.put(newer.clone(), Arc::clone(&g1));
+        assert!(cache.get(&k1).is_none());
+        assert!(cache.get(&newer).is_some());
+
+        // Newer version get advances version and clears prior snapshot entries.
+        let newest = cache_key((2, 0, 3), 1);
+        assert!(cache.get(&newest).is_none());
+        assert!(cache.get(&newer).is_none());
+
+        // Clear empties cache.
+        cache.put(newest.clone(), Arc::clone(&g1));
+        assert!(cache.get(&newest).is_some());
+        cache.clear();
+        assert!(cache.get(&newest).is_none());
+
+        // Exact byte-limit fit (`bytes == max_bytes`) MUST be cached (kills `>` -> `>=` at line 410),
+        // and inserting a 2nd entry with `max_entries = 10, max_bytes = entry_bytes` MUST evict the 1st
+        // by byte budget alone (kills `||` -> `&&` and `>` -> `<` at line 426)!
+        let tight = CsrCache::new(10, entry_bytes);
+        tight.put(k1.clone(), Arc::clone(&g1));
+        assert!(tight.get(&k1).is_some(), "exact max_bytes fit must be cached");
+        tight.put(k2.clone(), Arc::clone(&g1));
+        assert!(tight.get(&k1).is_none(), "byte-budget eviction must evict oldest entry");
+        assert!(tight.get(&k2).is_some());
+    }
+
+    #[test]
+    fn ppr_weighted_unweighted_dangling_and_zero_weight_seeds() {
+        let keys = vec![EntityKey(1), EntityKey(2), EntityKey(3), EntityKey(4)];
+        // 1 -> 2 (w=1.0), 1 -> 3 (w=3.0); 2 -> 1 (w=2.0); 3 has zero-weight edge 3 -> 4 (w=0.0); 4 is a sink!
+        let g_weighted = CsrGraph {
+            keys: keys.clone(),
+            offsets: vec![0, 2, 3, 4, 4],
+            targets: vec![1, 2, 0, 3],
+            weights: Some(vec![1.0, 3.0, 2.0, 0.0]),
+        };
+        // Seed includes valid positive weight (EntityKey(1), 2.0), zero weight (EntityKey(2), 0.0),
+        // and unknown node (EntityKey(99), 10.0) so `w > 0.0 && graph.idx_of(sk).is_some()` is tested!
+        let w_res =
+            ppr(&g_weighted, &[(EntityKey(1), 2.0), (EntityKey(2), 0.0), (EntityKey(99), 10.0)], 0.85, 200, 1e-10)
+                .unwrap();
+        assert!(w_res.converged);
+        let w_map: std::collections::HashMap<EntityKey, f64> = w_res.scores.iter().copied().collect();
+        let w_sum: f64 = w_map.values().sum();
+        assert!((w_sum - 1.0).abs() < 1e-6, "weighted PPR scores must sum to 1.0, got {w_sum}");
+        // Node 3 gets 3x more transition mass from node 1 than node 2, and node 3's 0-weight edge makes it dangling!
+        assert!(w_map[&EntityKey(3)] > w_map[&EntityKey(2)] * 1.5);
+        assert!(w_map[&EntityKey(4)].abs() < 1e-9, "unreachable sink gets 0 mass under seeded teleport");
+        assert!(w_map[&EntityKey(1)] > 0.3);
+
+        // Unweighted PPR (`seeds = &[]`) with dangling sink node 4!
+        let g_unweighted = CsrGraph { keys, offsets: vec![0, 1, 2, 3, 3], targets: vec![1, 2, 3], weights: None };
+        let u_res = ppr(&g_unweighted, &[], 0.85, 200, 1e-10).unwrap();
+        assert!(u_res.converged);
+        let u_map: std::collections::HashMap<EntityKey, f64> = u_res.scores.iter().copied().collect();
+        let u_sum: f64 = u_map.values().sum();
+        assert!((u_sum - 1.0).abs() < 1e-6, "unweighted PPR scores must sum to 1.0, got {u_sum}");
+        // In a directed chain 1 -> 2 -> 3 -> 4, steady-state PageRank strictly increases along the chain!
+        assert!(u_map[&EntityKey(1)] < u_map[&EntityKey(2)]);
+        assert!(u_map[&EntityKey(2)] < u_map[&EntityKey(3)]);
+        assert!(u_map[&EntityKey(3)] < u_map[&EntityKey(4)]);
+    }
+
+    #[test]
+    fn stack3_leiden_resolution_validation_and_step_config() {
+        // 1. Validate both sides of `!resolution.is_finite() || resolution <= 0.0` (kills `|| -> &&`).
+        let tiny = CsrGraph {
+            keys: vec![EntityKey(1), EntityKey(2)],
+            offsets: vec![0, 1, 2],
+            targets: vec![1, 0],
+            weights: None,
+        };
+        assert_eq!(leiden_communities(&tiny, f64::INFINITY, 1, 1, None).unwrap_err().code, ErrorCode::InvalidArgument);
+        assert_eq!(leiden_communities(&tiny, 0.0, 1, 1, None).unwrap_err().code, ErrorCode::InvalidArgument);
+
+        // 2. Verify `leiden_step_config` explicitly binds `max_iterations = 1` and `resolution`.
+        let cfg = leiden_step_config(2.5, 42, 3);
+        assert_eq!(cfg.max_iterations, 1);
+        assert_eq!(cfg.resolution, 2.5);
+        assert_eq!(cfg.seed, Some(45));
+
+        // 3. End-to-end barbell graph: low resolution yields fewer communities than high resolution (`resolution = 10.0`).
+        let keys: Vec<EntityKey> = (1..=8).map(EntityKey).collect();
+        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); 8];
+        for clique in [0..4usize, 4..8usize] {
+            for u in clique.clone() {
+                for v in clique.clone() {
+                    if u != v {
+                        adj[u].push(v as u32);
+                    }
+                }
+            }
+        }
+        adj[3].push(4);
+        adj[4].push(3);
+        let mut offsets = vec![0u32];
+        let mut targets = Vec::new();
+        for nbs in adj {
+            targets.extend(nbs);
+            offsets.push(targets.len() as u32);
+        }
+        let barbell = CsrGraph { keys, offsets, targets, weights: None };
+        let low_res = leiden_communities(&barbell, 0.001, 7, 10, None).unwrap();
+        let high_res = leiden_communities(&barbell, 10.0, 7, 10, None).unwrap();
+        assert!(
+            low_res.len() < high_res.len(),
+            "higher resolution must produce finer communities (low={:?}, high={:?})",
+            low_res,
+            high_res
+        );
+    }
+}

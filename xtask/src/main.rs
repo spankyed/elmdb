@@ -12,6 +12,8 @@
 //!   version, EARS' peer `elmdb` names exactly it, so the pair a release packs installs only together, the binding's
 //!   `optionalDependencies` name each of its `napi.targets`' platform package at exactly it, and `napi.targets` matches
 //!   the targets declared in `deny.toml` and `.github/workflows/release.yml`.
+//! - `check-workspace-deps`: fails when root `Cargo.toml`'s `[workspace.dependencies]` declares a dependency that no
+//!   workspace member crate references via `workspace = true`.
 //! - `check-one-lmdb`: fails unless the dependency tree holds exactly one LMDB `-sys` crate (one version of one).
 //! - `check-exact`: fails unless every ICU crate the lockfile holds, and each crate whose output an index stores
 //!   (`INDEXED`), is a dependency of `elmdb` required at exactly the locked version, so whoever builds elmdb builds the
@@ -20,11 +22,11 @@
 //!   which only its `diagnostics` feature may make it do.
 //! - `check-leiden-serial`: fails when the workspace builds `leiden-rs` with any feature, `rayon` among them, whose
 //!   parallel moves would make a partition depend on the threads' timing rather than on its seed alone.
-//! - `check-sync`: fails when engine code outside `src/sync/` locks, waits or keeps per-thread state through `std` or
-//!   parking_lot directly, rather than through `crate::sync`, which the concurrency models swap for Loom's and
-//!   Shuttle's, unless the file is listed in `UNMODELLED` with its reason; a listed file that no longer does is stale.
-//! - `check-commits`: fails when engine code outside `src/store/commits.rs` commits a write transaction, so every
-//!   commit passes the one module that holds what must be true of each.
+//! - `check-sync`: fails when v2 engine crate code outside `elmdb-storage/src/locks.rs` locks, waits or keeps per-thread
+//!   state through `std` or `parking_lot` directly rather than through `elmdb-storage::locks`, unless the file is listed
+//!   in `UNMODELLED` with its reason; a listed file that no longer does is stale.
+//! - `check-commits`: fails when engine code outside `elmdb-storage` / `elmdb-lmdb` commits a write transaction directly,
+//!   so every commit passes through the `DurabilityGate`.
 //! - `mutant-exclusions`: writes `target/mutants.toml`, the configuration a mutation run reads with `--config`, and
 //!   prints its path: `.cargo/mutants.toml` with an `exclude_re` for each `// mutant-skip:` comment in the source, which
 //!   sits above the line it excuses and holds the reason. Nothing it writes is committed, so the comment is the one
@@ -61,16 +63,23 @@ fn main() -> ExitCode {
         Some("notices") => write_notices(&workspace_root()),
         Some("check-notices") => check_notices(&workspace_root()),
         Some("check-versions") => check_versions(&workspace_root()),
+        Some("check-workspace-deps") => check_workspace_deps(&workspace_root()),
         Some("check-one-lmdb") => check_one_lmdb(&workspace_root()),
         Some("check-exact") => check_exact(&workspace_root()),
         Some("check-diagnostics-off") => check_diagnostics_off(&workspace_root()),
+        Some("check-failpoints-off") => check_failpoints_off(&workspace_root()),
         Some("check-leiden-serial") => check_leiden_serial(&workspace_root()),
         Some("sweep") => build_dir::sweep(&workspace_root()),
         Some("scratch-target") => scratch_target(&workspace_root()),
         Some("check-sync") => check_sync(&workspace_root()),
         Some("check-commits") => check_commits(&workspace_root()),
+        Some("check-napi-vecs") => check_napi_vecs(&workspace_root()),
+        Some("check-model-parity") => check_model_parity(&workspace_root()),
+        Some("check-docs") => check_docs(&workspace_root()),
         Some("mutant-exclusions") => mutant_exclusions(&workspace_root()),
         Some("check-mutant-exclusions") => check_mutant_exclusions(&workspace_root()),
+        Some("check-fuzz-compile") => check_fuzz_compile(&workspace_root()),
+        Some("bench-scale") => bench_scale(&workspace_root(), &std::env::args().skip(2).collect::<Vec<_>>()),
         Some("pre-push") => {
             let root = workspace_root();
             pre_push::pre_push(
@@ -79,12 +88,18 @@ fn main() -> ExitCode {
                 &[
                     ("generated protocol", &check_generated),
                     ("one version", &|| check_versions(&root)),
+                    ("workspace dependencies used", &|| check_workspace_deps(&root)),
                     ("one LMDB", &|| check_one_lmdb(&root)),
                     ("exact crates", &|| check_exact(&root)),
                     ("diagnostics off by default", &|| check_diagnostics_off(&root)),
+                    ("failpoints off by default", &|| check_failpoints_off(&root)),
                     ("serial Leiden", &|| check_leiden_serial(&root)),
-                    ("crate::sync", &|| check_sync(&root)),
+                    ("elmdb-storage::locks", &|| check_sync(&root)),
                     ("one place commits", &|| check_commits(&root)),
+                    ("bounded N-API array extraction", &|| check_napi_vecs(&root)),
+                    ("model parity across CI and scripts", &|| check_model_parity(&root)),
+                    ("docs path and command integrity", &|| check_docs(&root)),
+                    ("fuzz targets compile (--locked)", &|| check_fuzz_compile(&root)),
                     ("third-party notices", &|| check_notices(&root)),
                     ("bans, sources and advisories", &|| check_deny(env!("CARGO"), &root)),
                     ("mutant exclusions", &|| check_mutant_exclusions(&root)),
@@ -92,7 +107,7 @@ fn main() -> ExitCode {
             )
         }
         _ => Err(
-            "usage: cargo xtask <generate | check-generated | notices | check-notices | check-versions | check-one-lmdb | check-exact | check-diagnostics-off | check-leiden-serial | check-sync | check-commits | mutant-exclusions | check-mutant-exclusions | compare | sweep | scratch-target | pre-push>"
+            "usage: cargo xtask <generate | check-generated | notices | check-notices | check-versions | check-workspace-deps | check-one-lmdb | check-exact | check-diagnostics-off | check-failpoints-off | check-leiden-serial | check-sync | check-commits | check-napi-vecs | check-model-parity | check-docs | check-fuzz-compile | bench-scale | mutant-exclusions | check-mutant-exclusions | compare | sweep | scratch-target | pre-push>"
                 .to_owned(),
         ),
     };
@@ -105,70 +120,440 @@ fn main() -> ExitCode {
     }
 }
 
-/// The engine's files that lock, wait or keep per-thread state outside `crate::sync`, each with why: what isn't
-/// listed here goes through it, so the models can run it on their own threads. A model of one of these is how it
-/// leaves the list
-const UNMODELLED: &[(&str, &str)] = &[
+/// v2 engine crates scanned by `check-sync` to keep direct locking outside `elmdb-storage::locks` explicit and audited.
+const SYNC_CHECKED_CRATES: &[&str] = &[
+    "elmdb",
+    "elmdb-engine",
+    "elmdb-invalidation",
+    "elmdb-lmdb",
+    "elmdb-projections",
+    "elmdb-query",
+    "elmdb-sim",
+    "elmdb-storage",
+    "elmdb-vec",
+    "elmdb-wire",
+];
+
+/// Explicit allowlist of production `(file, allowed_primitives, why)` entries permitted to reference
+/// raw `std`/`core` sync or thread-local primitives outside `elmdb-storage::locks`.
+///
+/// Unlike a whole-file exemption, any unlisted primitive added to one of these files (e.g. a new
+/// `std::sync::Mutex` in `elmdb/src/db.rs`) fails `check-sync`, and any allowlisted primitive no
+/// longer referenced in that file is flagged as stale.
+const UNMODELLED: &[(&str, &[&str], &str)] = &[
     (
-        "database.rs",
-        "the open store, the schema and the index builder behind the handle, and the rebuild turn, a parking_lot \
-         ReentrantMutex no model provides: no model of opening yet",
+        "elmdb/src/db.rs",
+        &["std::sync::atomic::AtomicU64"],
+        "process-global monotonic NEXT_DB_ID / NEXT_STAGING_NONCE StdAtomicU64 counters (outside concurrency models)",
     ),
-    ("diagnostics/collector.rs", "a collector an embedding program installs, outside the engine's own concurrency"),
-    ("engine/derive/sorted.rs", "a test-only scratch budget per thread, no shared state"),
-    ("engine/mod.rs", "the schema read lock, a parking_lot RwLock no model provides"),
-    ("engine/order.rs", "a per-thread cache of each collation's collator and its stamp, no shared state"),
-    ("engine/values.rs", "a per-thread decompression buffer, no shared state"),
-    ("engine/watch.rs", "the schema read lock; the tracks and their delivery go through crate::sync"),
-    ("failpoints.rs", "test-only failure points, armed per thread"),
-    ("store/idle_reads.rs", "idle read snapshot release and its waiters: no model yet"),
     (
-        "store/kept.rs",
-        "the writer gate, a parking_lot RecursiveRwLock no model provides, held as the pin is moved and ended; the \
-         order of its steps between processes is modelled in store/synced_model.rs, and killed processes test it",
+        "elmdb/src/diagnostics.rs",
+        &["std::sync::Mutex", "std::sync::atomic::AtomicU64", "std::sync::atomic::Ordering", "thread_local!"],
+        "optional tracing span collector installed by host program, outside engine concurrency",
     ),
     (
-        "store/mod.rs",
-        "the writer gate, a parking_lot RecursiveRwLock no model provides, and the paths open in the process",
+        "elmdb/src/dump.rs",
+        &["std::sync::atomic::AtomicU64", "std::sync::atomic::Ordering"],
+        "process-global monotonic NEXT_DUMP_NONCE AtomicU64 counter for unique staging filenames",
     ),
-    ("store/sync.rs", "the group commit sync worker, tested by its own deterministic harness (store/sync/tests.rs)"),
     (
-        "store/writers.rs",
-        "a writer's turn, a mutex across this process's threads, tested with real threads \
-         (engine/tests/lifecycle.rs), and on macOS a file lock across processes, tested with real killed processes",
+        "elmdb-lmdb/src/env.rs",
+        &[
+            "std::sync::LazyLock",
+            "std::sync::Mutex",
+            "std::sync::OnceLock",
+            "std::sync::atomic::AtomicBool",
+            "std::sync::atomic::AtomicPtr",
+            "std::sync::atomic::AtomicU32",
+            "std::sync::atomic::AtomicU64",
+            "std::sync::atomic::AtomicUsize",
+            "std::sync::atomic::Ordering",
+        ],
+        "LMDB FFI wrapper: process-wide OPEN_ENVS Mutex, BootId OnceLock, wsem Mutex, and map_size/map_broken/active_rw_txns atomics",
+    ),
+    ("elmdb-lmdb/src/txn.rs", &["std::sync::atomic::Ordering"], "LMDB FFI write-txn active_rw_txns atomic ordering"),
+    (
+        "elmdb-query/src/exec.rs",
+        &["std::sync::OnceLock", "std::sync::atomic::AtomicBool", "std::sync::atomic::Ordering"],
+        "process-global LevenshteinAutomatonBuilder OnceLock cache and caller-owned query cancellation AtomicBool",
+    ),
+    (
+        "elmdb-query/src/graph.rs",
+        &["std::sync::atomic::AtomicBool", "std::sync::atomic::Ordering"],
+        "caller-owned query cancellation AtomicBool checked inside iterative graph algorithms",
+    ),
+    (
+        "elmdb-storage/src/failpoints.rs",
+        &[
+            "std::sync::Mutex",
+            "std::sync::OnceLock",
+            "std::sync::atomic::AtomicU64",
+            "std::sync::atomic::Ordering",
+            "thread_local!",
+        ],
+        "test-only failpoint harness registry (compiled out in default builds; must stay std so OnceLock stays valid across Loom/Shuttle runs)",
+    ),
+    (
+        "elmdb-storage/src/vfs.rs",
+        &["std::sync::OnceLock"],
+        "OsVfs::boot_id process-global OnceLock<BootId> cache (outside simulated VFS models)",
     ),
 ];
 
-/// Fails on an engine file that locks outside `crate::sync` and isn't in `UNMODELLED`, on a listed file that no
-/// longer does, or on a Shuttle/Loom-modelled file whose production code reaches `std::sync::atomic` (other than
-/// `Ordering`), `std::sync::OnceLock`/`Once`, or `std::thread::spawn` directly
+/// Fails on any production engine file referencing an unmodelled sync primitive not explicitly listed
+/// for that file in `UNMODELLED`, or on any listed file/primitive that is now stale.
 fn check_sync(root: &Path) -> Result<(), String> {
-    let source = root.join("crates/elmdb/src");
-    let found = unmodelled_files(&source)?;
-    let listed: std::collections::BTreeSet<String> = UNMODELLED.iter().map(|(file, _)| (*file).to_owned()).collect();
-    let unlisted: Vec<_> = found.difference(&listed).collect();
-    let stale: Vec<_> = listed.difference(&found).collect();
-    let modelled = unmodelled_in_modelled_files(&source)?;
-    if unlisted.is_empty() && stale.is_empty() && modelled.is_empty() {
+    let mut found: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for crate_name in SYNC_CHECKED_CRATES {
+        let source = root.join("crates").join(crate_name).join("src");
+        if !source.is_dir() {
+            continue;
+        }
+        for (rel, prims) in unmodelled_primitives_by_file(&source)? {
+            let full = format!("{crate_name}/src/{rel}");
+            if full == "elmdb-storage/src/locks.rs" {
+                continue;
+            }
+            found.insert(full, prims);
+        }
+    }
+    let mut listed: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for (file, prims, _) in UNMODELLED {
+        listed.insert((*file).to_owned(), prims.iter().map(|s| (*s).to_owned()).collect());
+    }
+    let mut unlisted: Vec<String> = Vec::new();
+    let mut stale: Vec<String> = Vec::new();
+    for (file, prims) in &found {
+        match listed.get(file) {
+            None => unlisted.push(format!("{file} ({:?})", prims.iter().collect::<Vec<_>>())),
+            Some(allowed) => {
+                let extra: Vec<_> = prims.difference(allowed).collect();
+                if !extra.is_empty() {
+                    unlisted.push(format!("{file} adds unallowlisted {extra:?}"));
+                }
+            }
+        }
+    }
+    for (file, allowed) in &listed {
+        match found.get(file) {
+            None => stale.push(file.clone()),
+            Some(prims) => {
+                let unused: Vec<_> = allowed.difference(prims).collect();
+                if !unused.is_empty() {
+                    stale.push(format!("{file} no longer uses {unused:?}"));
+                }
+            }
+        }
+    }
+    if unlisted.is_empty() && stale.is_empty() {
         return Ok(());
     }
     let mut message = String::new();
     if !unlisted.is_empty() {
         message += &format!(
-            "these lock, wait or keep per-thread state outside crate::sync, which the concurrency models can't run: \
-             {unlisted:?}; use crate::sync's primitives, or list the file in xtask's UNMODELLED with why\n"
+            "these lock, wait or keep per-thread state outside elmdb-storage::locks: \
+             {unlisted:?}; use elmdb-storage::locks primitives, or list the exact primitive in xtask's UNMODELLED with why\n"
         );
     }
     if !stale.is_empty() {
-        message += &format!("UNMODELLED lists files that no longer lock outside crate::sync: {stale:?}; remove them\n");
-    }
-    if !modelled.is_empty() {
         message += &format!(
-            "these Shuttle/Loom-modelled files use unmodelled concurrency primitives directly: {modelled:?}; route \
-             them through crate::sync so the concurrency models explore every interleaving\n"
+            "UNMODELLED lists files/primitives that no longer lock outside elmdb-storage::locks: {stale:?}; remove them\n"
         );
     }
     Err(message.trim_end().to_owned())
+}
+
+/// Fails when root `Cargo.toml`'s `[workspace.dependencies]` declares a dependency that no workspace member
+/// references via `workspace = true`.
+fn check_workspace_deps(root: &Path) -> Result<(), String> {
+    let root_manifest_path = root.join("Cargo.toml");
+    let root_text =
+        std::fs::read_to_string(&root_manifest_path).map_err(|e| format!("{}: {e}", root_manifest_path.display()))?;
+    let declared = parse_workspace_dependency_keys(&root_text);
+    let members = parse_workspace_members(&root_text);
+    if members.is_empty() {
+        return Err("root Cargo.toml lists no [workspace] members".to_owned());
+    }
+    let mut used = std::collections::BTreeSet::new();
+    for member in &members {
+        let member_manifest = root.join(member).join("Cargo.toml");
+        let text =
+            std::fs::read_to_string(&member_manifest).map_err(|e| format!("{}: {e}", member_manifest.display()))?;
+        collect_used_workspace_deps(&text, &mut used);
+    }
+    let unused: Vec<&String> = declared.difference(&used).collect();
+    if unused.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "unused [workspace.dependencies] in Cargo.toml: {unused:?}; remove dead entries or reference them from a member crate"
+    ))
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_single && !in_double => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+/// Joins multiline TOML arrays (`[...]`) and inline tables (`{...}`) into single logical statements,
+/// stripping `#` comments while respecting `'...'` and `"..."` string literals.
+fn toml_logical_lines(manifest: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut depth = 0usize;
+    for raw_line in manifest.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if depth == 0 && line.starts_with('[') && line.ends_with(']') {
+            if !buf.is_empty() {
+                out.push(std::mem::take(&mut buf));
+            }
+            out.push(line.to_owned());
+            continue;
+        }
+        if !buf.is_empty() {
+            buf.push(' ');
+        }
+        buf.push_str(line);
+
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut escaped = false;
+        for ch in line.chars() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' if in_double => escaped = true,
+                '"' if !in_single => in_double = !in_double,
+                '\'' if !in_double => in_single = !in_single,
+                '{' | '[' if !in_single && !in_double => depth += 1,
+                '}' | ']' if !in_single && !in_double => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        if depth == 0 && !buf.is_empty() {
+            out.push(std::mem::take(&mut buf));
+        }
+    }
+    if !buf.is_empty() {
+        out.push(buf);
+    }
+    out
+}
+
+/// Splits a dotted TOML key or table header body (without outer `[` / `]`) into unquoted segments,
+/// respecting `'...'` and `"..."` quoted segments that contain dots (e.g. `target.'cfg(unix)'.dependencies`).
+fn split_toml_key_segments(raw: &str) -> Vec<String> {
+    let mut segs = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '.' if !in_single && !in_double => {
+                let s = cur.trim().to_owned();
+                if !s.is_empty() {
+                    segs.push(s);
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let s = cur.trim().to_owned();
+    if !s.is_empty() {
+        segs.push(s);
+    }
+    segs
+}
+
+/// Extracts all single- or double-quoted TOML string literals from `text`.
+fn extract_toml_strings(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            let mut s = String::new();
+            let mut escaped = false;
+            for c in chars.by_ref() {
+                if escaped {
+                    s.push(c);
+                    escaped = false;
+                    continue;
+                }
+                if quote == '"' && c == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                if c == quote {
+                    break;
+                }
+                s.push(c);
+            }
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn parse_workspace_dependency_keys(manifest: &str) -> std::collections::BTreeSet<String> {
+    let mut keys = std::collections::BTreeSet::new();
+    let mut in_ws_deps = false;
+    for line in toml_logical_lines(manifest) {
+        if line.starts_with('[') && line.ends_with(']') {
+            let segs = split_toml_key_segments(&line[1..line.len() - 1]);
+            if segs.len() == 2 && segs[0] == "workspace" && segs[1] == "dependencies" {
+                in_ws_deps = true;
+            } else if segs.len() >= 3 && segs[0] == "workspace" && segs[1] == "dependencies" {
+                keys.insert(segs[2].clone());
+                in_ws_deps = false;
+            } else {
+                in_ws_deps = false;
+            }
+            continue;
+        }
+        if !in_ws_deps {
+            continue;
+        }
+        if let Some((lhs, _)) = line.split_once('=')
+            && let Some(first) = split_toml_key_segments(lhs).into_iter().next()
+        {
+            keys.insert(first);
+        }
+    }
+    keys
+}
+
+fn parse_workspace_members(manifest: &str) -> Vec<String> {
+    let mut in_ws = false;
+    for line in toml_logical_lines(manifest) {
+        if line.starts_with('[') && line.ends_with(']') {
+            let segs = split_toml_key_segments(&line[1..line.len() - 1]);
+            in_ws = segs.len() == 1 && segs[0] == "workspace";
+            continue;
+        }
+        if !in_ws {
+            continue;
+        }
+        if let Some((lhs, rhs)) = line.split_once('=')
+            && lhs.trim() == "members"
+        {
+            return extract_toml_strings(rhs);
+        }
+    }
+    Vec::new()
+}
+
+enum DepSection {
+    Other,
+    Table,
+    Subtable(String),
+}
+
+fn classify_dep_section(header: &str) -> DepSection {
+    let segs = split_toml_key_segments(&header[1..header.len() - 1]);
+    let is_dep_kind = |s: &str| matches!(s, "dependencies" | "dev-dependencies" | "build-dependencies");
+    match segs.as_slice() {
+        [kind] if is_dep_kind(kind) => DepSection::Table,
+        [kind, dep] if is_dep_kind(kind) => DepSection::Subtable(dep.clone()),
+        [target, _, kind] if target == "target" && is_dep_kind(kind) => DepSection::Table,
+        [target, _, kind, dep] if target == "target" && is_dep_kind(kind) => DepSection::Subtable(dep.clone()),
+        _ => DepSection::Other,
+    }
+}
+
+fn collect_used_workspace_deps(manifest: &str, used: &mut std::collections::BTreeSet<String>) {
+    let ws_true_re = regex::Regex::new(r"\bworkspace\s*=\s*true\b").expect("valid regex");
+    let pkg_re = regex::Regex::new(r#"\bpackage\s*=\s*(?:"([^"]+)"|'([^']+)')"#).expect("valid regex");
+    let mut section = DepSection::Other;
+    let mut sub_ws_true = false;
+    let mut sub_pkg: Option<String> = None;
+
+    let flush_subtable = |sec: &DepSection,
+                          ws_true: &mut bool,
+                          pkg: &mut Option<String>,
+                          used: &mut std::collections::BTreeSet<String>| {
+        if let DepSection::Subtable(dep_name) = sec
+            && *ws_true
+        {
+            used.insert(dep_name.clone());
+            if let Some(p) = pkg.take() {
+                used.insert(p);
+            }
+        }
+        *ws_true = false;
+        *pkg = None;
+    };
+
+    for line in toml_logical_lines(manifest) {
+        if line.starts_with('[') && line.ends_with(']') {
+            flush_subtable(&section, &mut sub_ws_true, &mut sub_pkg, used);
+            section = classify_dep_section(&line);
+            continue;
+        }
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        let rhs = rhs.trim();
+        match &section {
+            DepSection::Other => {}
+            DepSection::Table => {
+                let segs = split_toml_key_segments(lhs);
+                if segs.len() == 2 && segs[1] == "workspace" {
+                    if rhs == "true" {
+                        used.insert(segs[0].clone());
+                    }
+                } else if segs.len() == 1 && ws_true_re.is_match(rhs) {
+                    used.insert(segs[0].clone());
+                    if let Some(cap) = pkg_re.captures(rhs)
+                        && let Some(m) = cap.get(1).or_else(|| cap.get(2))
+                    {
+                        used.insert(m.as_str().to_owned());
+                    }
+                }
+            }
+            DepSection::Subtable(_) => {
+                let segs = split_toml_key_segments(lhs);
+                if segs.len() == 1 && segs[0] == "workspace" && rhs == "true" {
+                    sub_ws_true = true;
+                } else if segs.len() == 1 && segs[0] == "package" {
+                    sub_pkg = extract_toml_strings(rhs).into_iter().next();
+                }
+            }
+        }
+    }
+    flush_subtable(&section, &mut sub_ws_true, &mut sub_pkg, used);
 }
 
 /// A `// mutant-skip: PATTERN` comment, ` (as above)` for a reason given by the one before it. Its reason follows it, as a comment
@@ -400,38 +785,27 @@ fn exclude_res(text: &str) -> Result<Vec<String>, String> {
     Ok(patterns)
 }
 
-/// The engine files, relative to `source`, holding a lock, a condition variable or a thread-local of `std`'s or
-/// parking_lot's: their tests, `sync/` itself and the models excepted
+/// Maps each engine file (relative to `source`) with unmodelled sync/thread-local primitives to the
+/// exact set of primitives found in its non-test code.
+fn unmodelled_primitives_by_file(
+    source: &Path,
+) -> Result<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>, String> {
+    let mut found = std::collections::BTreeMap::new();
+    for (relative, text) in engine_sync_files(source)? {
+        let prims = unmodelled_sync_primitives(&text);
+        if !prims.is_empty() {
+            found.insert(relative, prims);
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
 fn unmodelled_files(source: &Path) -> Result<std::collections::BTreeSet<String>, String> {
-    let mut found = std::collections::BTreeSet::new();
-    for (relative, text) in engine_sync_files(source)? {
-        if locks_outside_sync(&text) {
-            found.insert(relative);
-        }
-    }
-    Ok(found)
+    Ok(unmodelled_primitives_by_file(source)?.into_keys().collect())
 }
 
-/// Shuttle/Loom-modelled engine files whose production code uses `std::sync::atomic` (other than `Ordering`),
-/// `std::sync::OnceLock`/`Once`, or `std::thread::spawn` directly rather than through `crate::sync`. Non-modelled
-/// files (such as `engine/text/search.rs`'s constant `OnceLock` caches or `store/wake.rs`'s OS mailbox flag) are
-/// outside this scope.
-fn unmodelled_in_modelled_files(source: &Path) -> Result<Vec<(String, Vec<&'static str>)>, String> {
-    let mut found = Vec::new();
-    for (relative, text) in engine_sync_files(source)? {
-        if !is_modelled_file(&text) {
-            continue;
-        }
-        let violations = modelled_sync_violations(&text);
-        if !violations.is_empty() {
-            found.push((relative, violations));
-        }
-    }
-    found.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(found)
-}
-
-/// Engine source files scanned by `check-sync`: `sync/`, `tests/` directories, `*tests.rs` and `*model.rs` excepted
+/// Engine source files scanned by `check-sync`: `tests/` directories, `*tests.rs` and `*model.rs` excepted
 fn engine_sync_files(source: &Path) -> Result<Vec<(String, String)>, String> {
     let mut files = Vec::new();
     let mut pending = vec![source.to_path_buf()];
@@ -440,7 +814,7 @@ fn engine_sync_files(source: &Path) -> Result<Vec<(String, String)>, String> {
             let path = entry.map_err(|e| e.to_string())?.path();
             let relative = path.strip_prefix(source).expect("under source").to_string_lossy().replace('\\', "/");
             if path.is_dir() {
-                if relative != "sync" && !relative.ends_with("tests") {
+                if relative != "tests" && !relative.ends_with("/tests") {
                     pending.push(path);
                 }
                 continue;
@@ -601,38 +975,6 @@ fn char_literal_end(source: &str, start: usize) -> Option<usize> {
     }
 }
 
-/// Removes inline `#[cfg(test)] mod ... { ... }` and `#[cfg(all(..., test, ...))] mod ... { ... }` blocks from
-/// comment- and string-stripped Rust code so real-thread unit tests inside a modelled file are not scanned as
-/// production code
-fn strip_cfg_test_modules(code: &str) -> String {
-    let attr_re = regex::Regex::new(
-        r"#\[cfg\(\s*(?:test|all\([^]]*\btest\b[^]]*)\)\s*\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{",
-    )
-    .expect("valid regex");
-    let mut result = code.to_owned();
-    while let Some(found) = attr_re.find(&result) {
-        let open = found.end() - 1;
-        let bytes = result.as_bytes();
-        let mut depth = 0usize;
-        let mut end = bytes.len();
-        for (offset, &b) in bytes[open..].iter().enumerate() {
-            if b == b'{' {
-                depth += 1;
-            } else if b == b'}' {
-                depth -= 1;
-                if depth == 0 {
-                    end = open + offset + 1;
-                    break;
-                }
-            }
-        }
-        let replacement: String =
-            result[found.start()..end].chars().map(|c| if c == '\n' { '\n' } else { ' ' }).collect();
-        result.replace_range(found.start()..end, &replacement);
-    }
-    result
-}
-
 /// Expands every `use ...;` statement in comment- and string-stripped Rust code into normalized full paths (such as
 /// `std::sync::Mutex`, `std::sync::atomic::AtomicBool`, `std::thread::spawn`), handling multiline braced groups
 fn expand_use_trees(code: &str) -> Vec<String> {
@@ -703,78 +1045,195 @@ fn expand_use_trees(code: &str) -> Vec<String> {
     paths
 }
 
-/// Whether `source` declares a Shuttle or Loom concurrency model (`#[cfg(...shuttle/loom...)] mod model`)
-fn is_modelled_file(source: &str) -> bool {
-    let code = strip_comments_and_strings(source);
-    let re = regex::Regex::new(r"#\[cfg\([^]]*\b(?:shuttle|loom)\b[^]]*\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+model\b")
-        .expect("valid regex");
-    re.is_match(&code)
-}
+/// The sole module allowed to call `commit_raw()`, relative to `crates/`.
+const COMMITS: &str = "elmdb-storage/src/durability.rs";
 
-/// Concurrency primitives in a Shuttle/Loom-modelled file's production code that bypass `crate::sync`
-fn modelled_sync_violations(source: &str) -> Vec<&'static str> {
-    let code = strip_cfg_test_modules(&strip_comments_and_strings(source));
-    let uses = expand_use_trees(&code);
-    let mut found = Vec::new();
-
-    // std::sync::atomic (other than `Ordering`, which is a pure enum identical across std, Loom and Shuttle)
-    let atomic_use = uses.iter().any(|p| {
-        p == "std::sync::atomic" || (p.starts_with("std::sync::atomic::") && p != "std::sync::atomic::Ordering")
-    });
-    let atomic_direct = regex::Regex::new(r"\bstd\s*::\s*sync\s*::\s*atomic\s*::\s*([A-Za-z_*][A-Za-z0-9_]*)")
-        .expect("valid regex")
-        .captures_iter(&code)
-        .any(|c| &c[1] != "Ordering");
-    if atomic_use || atomic_direct {
-        found.push("std::sync::atomic");
-    }
-
-    // std::sync::OnceLock / Once persist state across Shuttle schedules and can deadlock or leak between runs
-    let once_use = uses.iter().any(|p| p == "std::sync::OnceLock" || p == "std::sync::Once");
-    let once_direct =
-        regex::Regex::new(r"\bstd\s*::\s*sync\s*::\s*(?:OnceLock|Once)\b").expect("valid regex").is_match(&code);
-    if once_use || once_direct {
-        found.push("std::sync::OnceLock/Once");
-    }
-
-    // Direct `std::thread::spawn` bypasses Shuttle/Loom's scheduler (named worker threads using `thread::Builder` in
-    // outer wrappers such as `engine/builder.rs::Builder::start` are outside the modelled `Core` state machine)
-    let spawn_use = uses.iter().any(|p| p == "std::thread::spawn");
-    let spawn_direct = regex::Regex::new(r"\bstd\s*::\s*thread\s*::\s*spawn\b").expect("valid regex").is_match(&code);
-    if spawn_use || spawn_direct {
-        found.push("std::thread::spawn");
-    }
-
-    found
-}
-
-/// The engine's one module that commits a write transaction, relative to its source
-const COMMITS: &str = "store/commits.rs";
-
-/// Fails on engine code outside `COMMITS` that commits a write transaction, naming each line: a commit made
-/// elsewhere is one the store's rule for every commit never sees
+/// Fails on engine code outside `COMMITS` that calls `.commit_raw()` / `::commit_raw`, or invokes
+/// `mdb_txn_commit` on a write transaction outside `elmdb-lmdb/src/txn.rs`:
+/// every write transaction in elmdb v2 must commit exclusively through `DurabilityGate::commit`.
 fn check_commits(root: &Path) -> Result<(), String> {
-    let found = commits_outside(&root.join("crates/elmdb/src"))?;
-    if found.is_empty() {
+    let crates_dir = root.join("crates");
+    let found = commits_outside(&crates_dir)?;
+    let raw_ffi = mdb_txn_commit_outside(&crates_dir)?;
+    if found.is_empty() && raw_ffi.is_empty() {
         return Ok(());
     }
-    Err(format!(
-        "these commit a write transaction outside crates/elmdb/src/{COMMITS}: {found:?}; commit through that \
-         module's functions, which are where every commit is held to the store's rule"
-    ))
+    let mut msg = String::new();
+    if !found.is_empty() {
+        msg += &format!(
+            "these call commit_raw() outside crates/{COMMITS}: {found:?}; commit through DurabilityGate::commit\n"
+        );
+    }
+    if !raw_ffi.is_empty() {
+        msg += &format!(
+            "these invoke mdb_txn_commit outside approved LMDB internals: {raw_ffi:?}; write commits must go through LmdbRwTxn::commit_raw -> DurabilityGate::commit\n"
+        );
+    }
+    Err(msg.trim_end().to_owned())
 }
 
-/// The lines of the engine's source, tests aside, that commit a write transaction outside `COMMITS`, as
-/// `file:line`
-fn commits_outside(source: &Path) -> Result<Vec<String>, String> {
+/// Strips ONLY `#[cfg(test)]`-annotated items/blocks from already comment- and string-stripped Rust
+/// source, replacing their bytes with spaces while preserving every newline so byte offsets map
+/// 1-to-1 to original line numbers.
+///
+/// Running `strip_comments_and_strings` FIRST guarantees `// #[cfg(test)]` in comments or
+/// `"#[cfg(test)]"` in string literals can never mask production code, and skipping balanced
+/// item blocks guarantees a mid-file `#[cfg(test)] fn helper()` never hides production code below it.
+fn strip_cfg_test_items(code: &str) -> String {
+    let cfg_start_re = regex::Regex::new(r"#\s*\[\s*cfg\s*\(").expect("valid regex");
+    let test_tok_re = regex::Regex::new(r"\btest\b").expect("valid regex");
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut mask = vec![false; len];
+
+    let mut pos = 0usize;
+    while pos < len {
+        let Some(m) = cfg_start_re.find(&code[pos..]) else {
+            break;
+        };
+        let start = pos + m.start();
+        let inner_start = pos + m.end();
+        // Scan balanced `(...)` for `cfg(...)` so nested `#[cfg(all(test, any(loom, shuttle)))]` matches cleanly.
+        let mut i = inner_start;
+        let mut cdepth = 1usize;
+        while i < len && cdepth > 0 {
+            match bytes[i] {
+                b'(' => cdepth += 1,
+                b')' => cdepth -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        if cdepth != 0 {
+            break;
+        }
+        let inner = code[inner_start..i - 1].trim();
+        // Skip whitespace and closing `]` of `#[cfg(...)]`.
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b']' {
+            pos = inner_start;
+            continue;
+        }
+        i += 1;
+
+        // Only match `cfg(test)` or `cfg(all(..., test, ...))` where `test` is a direct argument (not `not(test)`).
+        let is_cfg_test = if inner == "test" {
+            true
+        } else if let Some(rest) = inner.strip_prefix("all") {
+            let rest = rest.trim_start();
+            if let Some(body) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+                // Check top-level comma-separated arguments of `all(...)` for bare `test`.
+                let mut depth = 0usize;
+                let mut arg_start = 0usize;
+                let mut found_test = false;
+                for (bidx, ch) in body.char_indices() {
+                    match ch {
+                        '(' => depth += 1,
+                        ')' => depth = depth.saturating_sub(1),
+                        ',' if depth == 0 => {
+                            if body[arg_start..bidx].trim() == "test" {
+                                found_test = true;
+                            }
+                            arg_start = bidx + 1;
+                        }
+                        _ => {}
+                    }
+                }
+                if body[arg_start..].trim() == "test" {
+                    found_test = true;
+                }
+                found_test && test_tok_re.is_match(body)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !is_cfg_test {
+            pos = i;
+            continue;
+        }
+        // Skip whitespace and any chained `#[...]` attributes attached to the same item.
+        loop {
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i + 1 < len && bytes[i] == b'#' && bytes[i + 1] == b'[' {
+                i += 2;
+                let mut bdepth = 1usize;
+                while i < len && bdepth > 0 {
+                    match bytes[i] {
+                        b'[' => bdepth += 1,
+                        b']' => bdepth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        // Advance to either item-terminating `;` or item-opening `{ ... }` (ignoring `;` inside parens/brackets).
+        let mut pdepth = 0usize;
+        while i < len {
+            match bytes[i] {
+                b'(' | b'[' => {
+                    pdepth += 1;
+                    i += 1;
+                }
+                b')' | b']' => {
+                    pdepth = pdepth.saturating_sub(1);
+                    i += 1;
+                }
+                b';' if pdepth == 0 => {
+                    i += 1;
+                    break;
+                }
+                b'{' if pdepth == 0 => {
+                    i += 1;
+                    let mut depth = 1usize;
+                    while i < len && depth > 0 {
+                        match bytes[i] {
+                            b'{' => depth += 1,
+                            b'}' => depth -= 1,
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    break;
+                }
+                _ => i += 1,
+            }
+        }
+        for slot in &mut mask[start..i.min(len)] {
+            *slot = true;
+        }
+        pos = i;
+    }
+
+    let mut out = String::with_capacity(len);
+    for (idx, ch) in code.char_indices() {
+        if mask[idx] && ch != '\n' {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Lines across `crates/` (tests aside) that invoke `.commit_raw(` or `::commit_raw` outside `COMMITS`.
+fn commits_outside(crates_dir: &Path) -> Result<Vec<String>, String> {
     let mut found = Vec::new();
-    let mut pending = vec![source.to_path_buf()];
+    let mut pending = vec![crates_dir.to_path_buf()];
     while let Some(dir) = pending.pop() {
         for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
             let path = entry.map_err(|e| e.to_string())?.path();
-            let relative = path.strip_prefix(source).expect("under source").to_string_lossy().replace('\\', "/");
+            let relative = path.strip_prefix(crates_dir).expect("under crates").to_string_lossy().replace('\\', "/");
             if path.is_dir() {
-                if !relative.ends_with("tests") {
+                if !relative.ends_with("/tests") && relative != "tests" {
                     pending.push(path);
                 }
                 continue;
@@ -783,7 +1242,9 @@ fn commits_outside(source: &Path) -> Result<Vec<String>, String> {
                 continue;
             }
             let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            for line in commit_lines(&text) {
+            let stripped = strip_comments_and_strings(&text);
+            let scanned = if relative == "elmdb-lmdb/src/txn.rs" { strip_cfg_test_items(&stripped) } else { stripped };
+            for line in commit_lines(&scanned) {
                 found.push(format!("{relative}:{line}"));
             }
         }
@@ -792,41 +1253,302 @@ fn commits_outside(source: &Path) -> Result<Vec<String>, String> {
     Ok(found)
 }
 
-/// 1-based line numbers in `source` that commit a write transaction: heed's own `.commit()` (taking no arguments,
-/// whether on one line or split across lines) or `create_databases_and_commit(...)`
+/// Verifies `mdb_txn_commit` never appears outside `elmdb-lmdb/src/txn.rs` (write commits) and
+/// `elmdb-lmdb/src/env.rs` (read-only DBI publication, which must never open a non-`MDB_RDONLY` txn).
+fn mdb_txn_commit_outside(crates_dir: &Path) -> Result<Vec<String>, String> {
+    let mut found = Vec::new();
+    let mut pending = vec![crates_dir.to_path_buf()];
+    let commit_re = regex::Regex::new(r"\bmdb_txn_commit\b").expect("valid regex");
+    let begin_re = regex::Regex::new(r"\bmdb_txn_begin\s*\(([^;]+)\)").expect("valid regex");
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            let relative = path.strip_prefix(crates_dir).expect("under crates").to_string_lossy().replace('\\', "/");
+            if path.is_dir() {
+                if !relative.ends_with("/tests") && relative != "tests" {
+                    pending.push(path);
+                }
+                continue;
+            }
+            if !relative.ends_with(".rs") || relative.ends_with("tests.rs") || relative == "elmdb-lmdb/src/txn.rs" {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let code = strip_cfg_test_items(&strip_comments_and_strings(&text));
+            if relative == "elmdb-lmdb/src/env.rs" {
+                // `env.rs` may only commit `MDB_RDONLY` DBI-publication transactions; fail if any
+                // `mdb_txn_begin` call in `env.rs` omits `MDB_RDONLY`.
+                for cap in begin_re.captures_iter(&code) {
+                    if !cap[1].contains("MDB_RDONLY") {
+                        let line = 1 + code[..cap.get(0).unwrap().start()].bytes().filter(|&b| b == b'\n').count();
+                        found.push(format!("{relative}:{line} (non-RDONLY mdb_txn_begin)"));
+                    }
+                }
+                continue;
+            }
+            for m in commit_re.find_iter(&code) {
+                let line = 1 + code[..m.start()].bytes().filter(|&b| b == b'\n').count();
+                found.push(format!("{relative}:{line}"));
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Bans bare `Vec<...>` parameter types in `#[napi]`-annotated functions inside `crates/elmdb-node/src/`
+/// because napi-rs auto-extracts `Vec<T>` before panic/health guards and without sparse-array /
+/// `new Array(0xffffffff)` OOM protection. All collection parameters must use `Unknown<'_>` + `extract_bounded_array`.
+fn check_napi_vecs(root: &Path) -> Result<(), String> {
+    let dir = root.join("crates/elmdb-node/src");
+    let mut violations = Vec::new();
+    let mut pending = vec![dir];
+    while let Some(cur) = pending.pop() {
+        for entry in std::fs::read_dir(&cur).map_err(|e| format!("{}: {e}", cur.display()))? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            for line in napi_vec_param_lines(&source) {
+                violations.push(format!("{relative}:{line}"));
+            }
+        }
+    }
+    violations.sort();
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "bare `Vec<...>` parameter in `#[napi]` function (use `Unknown<'_>` + `extract_bounded_array`):\n  {}",
+            violations.join("\n  ")
+        ))
+    }
+}
+
+fn napi_vec_param_lines(source: &str) -> Vec<usize> {
+    let code = strip_comments_and_strings(source);
+    let napi_re = regex::Regex::new(r"#\s*\[\s*napi\b").expect("valid regex");
+    let fn_re = regex::Regex::new(r"\bfn\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]*>\s*)?\(").expect("valid regex");
+    let vec_re = regex::Regex::new(r"\bVec\s*<").expect("valid regex");
+    let bytes = code.as_bytes();
+    let mut found = Vec::new();
+
+    for m in napi_re.find_iter(&code) {
+        // Advance past the `#[napi...]` attribute brackets.
+        let mut i = m.start();
+        let mut depth = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'[' => depth += 1,
+                b']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        // Skip whitespace, additional attributes (`#[...]`), `pub(...)`, `async`, `unsafe`.
+        let rest = &code[i..];
+        let mut j = 0usize;
+        loop {
+            while j < rest.len() && rest.as_bytes()[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if rest[j..].starts_with('#') {
+                let mut d = 0usize;
+                while j < rest.len() {
+                    match rest.as_bytes()[j] {
+                        b'[' => d += 1,
+                        b']' => {
+                            d = d.saturating_sub(1);
+                            if d == 0 {
+                                j += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                continue;
+            }
+            if rest[j..].starts_with("pub") {
+                j += 3;
+                while j < rest.len() && rest.as_bytes()[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if rest[j..].starts_with('(') {
+                    let mut d = 0usize;
+                    while j < rest.len() {
+                        match rest.as_bytes()[j] {
+                            b'(' => d += 1,
+                            b')' => {
+                                d = d.saturating_sub(1);
+                                if d == 0 {
+                                    j += 1;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                }
+                continue;
+            }
+            if rest[j..].starts_with("async") && rest.as_bytes().get(j + 5).is_some_and(u8::is_ascii_whitespace) {
+                j += 5;
+                continue;
+            }
+            if rest[j..].starts_with("unsafe") && rest.as_bytes().get(j + 6).is_some_and(u8::is_ascii_whitespace) {
+                j += 6;
+                continue;
+            }
+            break;
+        }
+        let Some(fn_m) = fn_re.find(&rest[j..]) else {
+            continue;
+        };
+        if fn_m.start() != 0 {
+            continue;
+        }
+        // Scan balanced parameter list `(...)`.
+        let open_paren = i + j + fn_m.end() - 1;
+        let mut p = open_paren;
+        let mut pdepth = 0usize;
+        let mut close_paren = open_paren;
+        while p < bytes.len() {
+            match bytes[p] {
+                b'(' => pdepth += 1,
+                b')' => {
+                    pdepth = pdepth.saturating_sub(1);
+                    if pdepth == 0 {
+                        close_paren = p;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            p += 1;
+        }
+        let params = &code[open_paren..=close_paren];
+        if let Some(vm) = vec_re.find(params) {
+            let abs = open_paren + vm.start();
+            let line = 1 + code[..abs].bytes().filter(|&b| b == b'\n').count();
+            found.push(line);
+        }
+    }
+    found
+}
+
+/// 1-based line numbers in `source` that invoke `.commit_raw(` or reference `::commit_raw`.
 fn commit_lines(source: &str) -> Vec<usize> {
     let code = strip_comments_and_strings(source);
-    let re = regex::Regex::new(r"\.\s*(commit)\s*\(\s*\)|\b(create_databases_and_commit)\s*\(").expect("valid regex");
+    let re = regex::Regex::new(r"(?:\.\s*(commit_raw)\s*\(|::\s*(commit_raw)\b)").expect("valid regex");
     re.captures_iter(&code)
         .filter_map(|cap| cap.get(1).or_else(|| cap.get(2)))
         .map(|m| 1 + code[..m.start()].bytes().filter(|&b| b == b'\n').count())
         .collect()
 }
 
-/// Whether `source` reaches a lock, a condition variable or a thread-local other than `crate::sync`'s, across both
-/// single-line and multiline `use` statements and direct paths
-fn locks_outside_sync(source: &str) -> bool {
-    let code = strip_comments_and_strings(source);
+/// Whether `source` reaches a lock, condition variable, one-shot/channel, raw std/core atomic, or
+/// thread-local directly, across both single-line and multiline `use` statements, aliases, and direct paths.
+/// Returns the exact set of unmodelled `std`/`core`/`parking_lot`/TLS synchronization primitives
+/// referenced in the production (non-`#[cfg(test)]`) code of `source`.
+fn unmodelled_sync_primitives(source: &str) -> std::collections::BTreeSet<String> {
+    let code = strip_cfg_test_items(&strip_comments_and_strings(source));
     let uses = expand_use_trees(&code);
-    let std_lock_use = uses.iter().any(|p| {
-        matches!(
+    let mut found = std::collections::BTreeSet::new();
+
+    for p in &uses {
+        if matches!(
             p.as_str(),
-            "std::sync::Mutex" | "std::sync::Condvar" | "std::sync::RwLock" | "std::sync::Barrier" | "std::sync::*"
-        )
-    });
-    let parking_lot_use = uses.iter().any(|p| p == "parking_lot" || p.starts_with("parking_lot::"));
-    let thread_local_use = uses.iter().any(|p| p == "std::thread_local");
-    if std_lock_use || parking_lot_use || thread_local_use {
-        return true;
+            "std::sync::Mutex"
+                | "std::sync::Condvar"
+                | "std::sync::RwLock"
+                | "std::sync::Barrier"
+                | "std::sync::Once"
+                | "std::sync::OnceLock"
+                | "std::sync::LazyLock"
+                | "std::sync::mpsc"
+                | "std::sync::*"
+                | "std::sync::atomic"
+                | "core::sync::atomic"
+        ) || p.starts_with("std::sync::mpsc::")
+            || p.starts_with("std::sync::atomic::")
+            || p.starts_with("core::sync::atomic::")
+            || p == "parking_lot"
+            || p.starts_with("parking_lot::")
+        {
+            found.insert(p.clone());
+        } else if p == "std::thread_local" {
+            found.insert("thread_local!".to_owned());
+        }
     }
-    let std_lock_direct = regex::Regex::new(r"\bstd\s*::\s*sync\s*::\s*(?:Mutex|Condvar|RwLock|Barrier)\b")
-        .expect("valid regex")
-        .is_match(&code);
-    let parking_lot_direct = regex::Regex::new(r"\bparking_lot\s*::").expect("valid regex").is_match(&code);
+
+    if uses.iter().any(|p| p == "std::sync" || p == "core::sync") {
+        let mod_re = regex::Regex::new(
+            r"\bsync\s*::\s*(Mutex|Condvar|RwLock|Barrier|Once|OnceLock|LazyLock|mpsc|atomic(?:\s*::\s*[A-Za-z0-9_]+)?)\b",
+        )
+        .expect("valid regex");
+        for cap in mod_re.captures_iter(&code) {
+            let item: String = cap[1].chars().filter(|c| !c.is_whitespace()).collect();
+            found.insert(format!("std::sync::{item}"));
+        }
+    }
+
+    let alias_re = regex::Regex::new(r"\buse\s+(?:::\s*)?(?:std|core)\s*::\s*sync\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+        .expect("valid regex");
+    for cap in alias_re.captures_iter(&code) {
+        let alias = regex::escape(&cap[1]);
+        let pat = format!(
+            r"\b{alias}\s*::\s*(Mutex|Condvar|RwLock|Barrier|Once|OnceLock|LazyLock|mpsc|atomic(?:\s*::\s*[A-Za-z0-9_]+)?)\b"
+        );
+        for m in regex::Regex::new(&pat).expect("valid regex").captures_iter(&code) {
+            let item: String = m[1].chars().filter(|c| !c.is_whitespace()).collect();
+            found.insert(format!("std::sync::{item}"));
+        }
+    }
+
+    let direct_re = regex::Regex::new(
+        r"\b(std|core)\s*::\s*sync\s*::\s*(Mutex|Condvar|RwLock|Barrier|Once|OnceLock|LazyLock|mpsc|atomic\s*::\s*[A-Za-z0-9_]+)\b",
+    )
+    .expect("valid regex");
+    for cap in direct_re.captures_iter(&code) {
+        let root = &cap[1];
+        let item: String = cap[2].chars().filter(|c| !c.is_whitespace()).collect();
+        found.insert(format!("{root}::sync::{item}"));
+    }
+
+    let parking_lot_re = regex::Regex::new(r"\bparking_lot\s*::\s*([A-Za-z0-9_]+)\b").expect("valid regex");
+    for cap in parking_lot_re.captures_iter(&code) {
+        found.insert(format!("parking_lot::{}", &cap[1]));
+    }
+
     let thread_local_re = regex::Regex::new(r"\bthread_local\s*!").expect("valid regex");
-    let sync_prefix_re = regex::Regex::new(r"\bcrate\s*::\s*sync\s*::\s*$").expect("valid regex");
-    let thread_local_direct = thread_local_re.find_iter(&code).any(|m| !sync_prefix_re.is_match(&code[..m.start()]));
-    std_lock_direct || parking_lot_direct || thread_local_direct
+    let sync_prefix_re =
+        regex::Regex::new(r"(?:\belmdb_storage\s*::\s*locks\s*::\s*sync|\bcrate\s*::\s*locks\s*::\s*sync)\s*::\s*$")
+            .expect("valid regex");
+    if thread_local_re.find_iter(&code).any(|m| !sync_prefix_re.is_match(&code[..m.start()])) {
+        found.insert("thread_local!".to_owned());
+    }
+
+    found
+}
+
+#[cfg(test)]
+fn locks_outside_sync(source: &str) -> bool {
+    !unmodelled_sync_primitives(source).is_empty()
 }
 
 /// `cargo xtask scratch-target`: the scratch target, made, its path printed for a copy to build into with
@@ -1376,13 +2098,13 @@ fn parse_release_smoke_matrix(release_yml: &str) -> std::collections::BTreeSet<S
 }
 
 /// Every LMDB `-sys` crate in the build, by name and version. Two copies of LMDB linked into one binary share no locks,
-/// and nothing at link time refuses them (heed's `lmdb-master-sys` declares no `links` key), so this does.
+/// and nothing at link time refuses them (`lmdb-master-sys` declares no `links` key), so this does.
 fn check_one_lmdb(root: &Path) -> Result<(), String> {
     let tree = dependency_tree(root)?;
     let found = lmdb_sys_crates(&tree);
     match found.len() {
         1 => Ok(()),
-        0 => Err("No LMDB -sys crate in the dependency tree; heed's lmdb-master-sys was expected".to_owned()),
+        0 => Err("No LMDB -sys crate in the dependency tree; lmdb-master-sys was expected".to_owned()),
         _ => Err(format!(
             "The dependency tree holds {} LMDB -sys crates, and a binary may link only one LMDB:\n  {}",
             found.len(),
@@ -1391,15 +2113,15 @@ fn check_one_lmdb(root: &Path) -> Result<(), String> {
     }
 }
 
-/// The crates besides ICU's whose output an index stores: charabia's tokens and rust-stemmers' stems in a text index's
-/// terms, with what charabia normalizes, detects a language and segments by, which it requires only as ranges, and
-/// hannoy's graph in a vector index's databases. A version that splits, stems or lays out differently would leave a
-/// stored index that a query no longer matches and `check()` reports as differing, or a graph read as another layout
-const INDEXED: [&str; 6] = ["charabia", "finl_unicode", "hannoy", "rust-stemmers", "unicode-normalization", "whatlang"];
+/// The crates besides ICU's whose output an index stores or whose exact determinism is part of the
+/// storage/query contract: charabia's tokens and rust-stemmers' stems (plus charabia's normalization,
+/// language detection, and segmentation), plus `leiden-rs` and `libm`.
+const INDEXED: [&str; 7] =
+    ["charabia", "finl_unicode", "leiden-rs", "libm", "rust-stemmers", "unicode-normalization", "whatlang"];
 
 /// Every ICU crate the lockfile holds, and each of `INDEXED`, required by the workspace at exactly its locked version
 /// and named among `elmdb`'s dependencies. A sort key is the collator's output: one stored under the stamp of these
-/// versions (`engine/order.rs`) is read as this collator's, so a build that resolved another version of any of them
+/// versions (`crates/elmdb-projections/src/order.rs`) is read as this collator's, so a build that resolved another version of any of them
 /// would read stale keys with no error; an index holds the others' output the same way. Required exactly, a consumer
 /// of the crate resolves these or fails to resolve
 fn check_exact(root: &Path) -> Result<(), String> {
@@ -1453,69 +2175,422 @@ fn table<'a>(manifest: &'a str, header: &'a str) -> impl Iterator<Item = &'a str
     manifest.lines().skip_while(move |line| line.trim() != header).skip(1).take_while(|line| !line.starts_with('['))
 }
 
-/// The workspace's crates at their default features and what they build with, one `<name> v<version>` a line;
-/// development dependencies are left out, being in no build a user gets
+/// Real production target triples checked by target-aware `cargo tree` gates (avoiding `--target all`
+/// falsely activating `[target.'cfg(loom|shuttle)'.dependencies]`).
+const TREE_TARGETS: [&str; 3] = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"];
+
+/// The workspace's crates at their default features across Linux, macOS, and Windows targets,
+/// one `<name> v<version>` a line; development dependencies are left out, being in no build a user gets.
 fn dependency_tree(root: &Path) -> Result<String, String> {
-    let output = Command::new(env!("CARGO"))
-        .args(["tree", "--workspace", "--edges", "normal,build", "--prefix", "none", "--format", "{p}"])
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("cargo tree didn't run: {e}"))?;
-    if !output.status.success() {
-        return Err(format!("cargo tree failed:\n{}", String::from_utf8_lossy(&output.stderr)));
+    let mut combined = String::new();
+    for target in TREE_TARGETS {
+        let output = Command::new(env!("CARGO"))
+            .args([
+                "tree",
+                "--workspace",
+                "--target",
+                target,
+                "--edges",
+                "normal,build",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ])
+            .current_dir(root)
+            .output()
+            .map_err(|e| format!("cargo tree didn't run: {e}"))?;
+        if !output.status.success() {
+            return Err(format!("cargo tree --target {target} failed:\n{}", String::from_utf8_lossy(&output.stderr)));
+        }
+        combined.push_str(&String::from_utf8_lossy(&output.stdout));
+        combined.push('\n');
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(combined)
 }
 
-/// Diagnostics are off by default (`crates/elmdb/src/diagnostics.rs`): without the `diagnostics` feature `elmdb` does
-/// not depend on `tracing`, so its spans compile to nothing. `tracing` is in the build regardless, through hannoy, whose
-/// own spans are its own; what this holds is that no workspace crate turns elmdb's on by default
+/// Diagnostics are off by default (`crates/elmdb/src/diagnostics.rs`): without the `diagnostics` feature,
+/// no crate in the default workspace dependency tree (across all targets) pulls in `tracing` or `tracing-core`.
 fn check_diagnostics_off(root: &Path) -> Result<(), String> {
-    let output = Command::new(env!("CARGO"))
-        .args(["tree", "--workspace", "--edges", "normal,build", "--prefix", "depth", "--format", "{p}"])
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("cargo tree didn't run: {e}"))?;
-    if !output.status.success() {
-        return Err(format!("cargo tree failed:\n{}", String::from_utf8_lossy(&output.stderr)));
+    let tree = dependency_tree(root)?;
+    if !tree.lines().any(|line| line.starts_with("elmdb ")) {
+        return Err(format!("cargo tree listed no elmdb, so check-diagnostics-off checked nothing:\n{tree}"));
     }
-    let tree = String::from_utf8_lossy(&output.stdout);
-    let direct = direct_dependencies(&tree, "elmdb");
-    if direct.is_empty() {
-        return Err(format!("cargo tree listed no dependency of elmdb, so this checked nothing:\n{tree}"));
+    if tree.lines().any(|line| line.starts_with("tracing ") || line.starts_with("tracing-core ")) {
+        return Err(
+            "A default workspace build pulls in `tracing` / `tracing-core`, which only the optional `diagnostics` feature may enable"
+                .to_owned(),
+        );
     }
-    match direct.iter().find(|name| name.as_str() == "tracing") {
-        None => Ok(()),
-        Some(_) => Err("A default build has elmdb depend on tracing, which only its `diagnostics` feature may: a \
-                        workspace crate enables that feature by default"
-            .to_owned()),
+    Ok(())
+}
+
+/// Failpoints are off by default (`crates/elmdb-storage/src/failpoints.rs`): neither default workspace builds nor
+/// `elmdb-node` (npm/release) builds may enable `failpoints` via feature unification.
+fn check_failpoints_off(root: &Path) -> Result<(), String> {
+    for scope in [&["--workspace"][..], &["-p", "elmdb-node"][..]] {
+        let output = Command::new(env!("CARGO"))
+            .arg("tree")
+            .args(scope)
+            .args([
+                "--target",
+                "all",
+                "--no-dedupe",
+                "--edges",
+                "normal,build",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}|{f}",
+            ])
+            .current_dir(root)
+            .output()
+            .map_err(|e| format!("cargo tree didn't run: {e}"))?;
+        if !output.status.success() {
+            return Err(format!("cargo tree failed:\n{}", String::from_utf8_lossy(&output.stderr)));
+        }
+        let tree = String::from_utf8_lossy(&output.stdout);
+        verify_no_failpoints_in_tree(&tree)?;
+    }
+    Ok(())
+}
+
+fn verify_no_failpoints_in_tree(tree: &str) -> Result<(), String> {
+    let mut saw_storage = false;
+    let mut violations = Vec::new();
+    for line in tree.lines() {
+        let Some((pkg_part, feats_part)) = line.split_once('|') else { continue };
+        let Some(pkg) = pkg_part.split_whitespace().next() else { continue };
+        if pkg == "elmdb-storage" {
+            saw_storage = true;
+        }
+        let cleaned_feats = feats_part.trim().strip_suffix(" (*)").unwrap_or(feats_part.trim());
+        if matches!(pkg, "elmdb-storage" | "elmdb-sim" | "elmdb-lmdb" | "elmdb")
+            && cleaned_feats.split(',').map(str::trim).any(|f| f == "failpoints")
+        {
+            violations.push(format!("{pkg} ({cleaned_feats})"));
+        }
+    }
+    if !saw_storage {
+        return Err(format!("cargo tree listed no elmdb-storage, so check-failpoints-off checked nothing:\n{tree}"));
+    }
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "default build enabled `failpoints` via feature unification: {violations:?}; failpoints must remain opt-in"
+        ))
     }
 }
 
 fn check_leiden_serial(root: &Path) -> Result<(), String> {
-    let output = Command::new(env!("CARGO"))
-        .args(["tree", "--workspace", "--edges", "features", "--invert", "leiden-rs", "--depth", "0"])
-        .args(["--prefix", "none", "--format", "{p}|{f}"])
+    for target in TREE_TARGETS {
+        let output = Command::new(env!("CARGO"))
+            .args([
+                "tree",
+                "--workspace",
+                "--target",
+                target,
+                "--edges",
+                "features",
+                "--invert",
+                "leiden-rs",
+                "--depth",
+                "0",
+            ])
+            .args(["--prefix", "none", "--format", "{p}|{f}"])
+            .current_dir(root)
+            .output()
+            .map_err(|e| format!("cargo tree didn't run: {e}"))?;
+        if !output.status.success() {
+            return Err(format!("cargo tree --target {target} failed:\n{}", String::from_utf8_lossy(&output.stderr)));
+        }
+        let tree = String::from_utf8_lossy(&output.stdout);
+        let Some(features) = tree.lines().find_map(|line| line.strip_prefix("leiden-rs ")) else {
+            return Err(format!("cargo tree --target {target} listed no leiden-rs, so this checked nothing:\n{tree}"));
+        };
+        match features.split_once('|').map(|(_, f)| f.trim()) {
+            Some("") => {}
+            enabled => {
+                return Err(format!(
+                    "The workspace builds leiden-rs on {target} with features {enabled:?}; communities need it with \
+                     none, its rayon feature making a partition depend on thread timing"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verifies every fuzz harness in `fuzz/` compiles cleanly with `--locked` so fuzz targets never bit-rot.
+fn check_fuzz_compile(root: &Path) -> Result<(), String> {
+    let manifest = root.join("fuzz/Cargo.toml");
+    if !manifest.exists() {
+        return Err(format!("missing fuzz manifest: {}", manifest.display()));
+    }
+    let status = Command::new(env!("CARGO"))
+        .args(["check", "--locked", "--manifest-path"])
+        .arg(&manifest)
+        .arg("--bins")
         .current_dir(root)
-        .output()
-        .map_err(|e| format!("cargo tree didn't run: {e}"))?;
-    if !output.status.success() {
-        return Err(format!("cargo tree failed:\n{}", String::from_utf8_lossy(&output.stderr)));
+        .status()
+        .map_err(|e| format!("failed to run cargo check on fuzz/: {e}"))?;
+    if !status.success() {
+        return Err(format!("cargo check --locked on fuzz/ failed with {status}"));
     }
-    let tree = String::from_utf8_lossy(&output.stdout);
-    let Some(features) = tree.lines().find_map(|line| line.strip_prefix("leiden-rs ")) else {
-        return Err(format!("cargo tree listed no leiden-rs, so this checked nothing:\n{tree}"));
-    };
-    match features.split_once('|').map(|(_, f)| f.trim()) {
-        Some("") => Ok(()),
-        enabled => Err(format!(
-            "The workspace builds leiden-rs with features {enabled:?}; communities need it with none, its rayon \
-             feature making a partition depend on thread timing"
-        )),
+    Ok(())
+}
+
+/// Verifies that the exact same Shuttle concurrency model set appears in `.github/workflows/ci.yml`,
+/// `.github/workflows/models.yml`, `.github/workflows/model-mutants.yml`, and `scripts/mutants-models.py`.
+fn check_model_parity(root: &Path) -> Result<(), String> {
+    let ci = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).map_err(|e| format!("ci.yml: {e}"))?;
+    let models =
+        std::fs::read_to_string(root.join(".github/workflows/models.yml")).map_err(|e| format!("models.yml: {e}"))?;
+    let model_mutants = std::fs::read_to_string(root.join(".github/workflows/model-mutants.yml"))
+        .map_err(|e| format!("model-mutants.yml: {e}"))?;
+    let script = std::fs::read_to_string(root.join("scripts/mutants-models.py"))
+        .map_err(|e| format!("scripts/mutants-models.py: {e}"))?;
+    verify_model_parity(&ci, &models, &model_mutants, &script)
+}
+
+fn verify_model_parity(ci: &str, models: &str, model_mutants: &str, script: &str) -> Result<(), String> {
+    use std::collections::BTreeSet;
+
+    // Normalize CRLF -> LF so Windows checkouts parse identically to Unix.
+    let ci = ci.replace('\r', "");
+    let models = models.replace('\r', "");
+    let model_mutants = model_mutants.replace('\r', "");
+    let script = script.replace('\r', "");
+
+    // 1. Parse `(package, filter)` from ci.yml `shuttle:` job.
+    let shuttle_start = ci.find("\n  shuttle:\n").ok_or("ci.yml missing shuttle job")?;
+    let shuttle_rest = &ci[shuttle_start + 1..];
+    let next_job_re = regex::Regex::new(r"\n  [a-zA-Z0-9_-]+:").expect("valid regex");
+    let shuttle_end = next_job_re.find(&shuttle_rest[1..]).map_or(shuttle_rest.len(), |m| m.start() + 1);
+    let shuttle_sec = &shuttle_rest[..shuttle_end];
+    let cmd_re = regex::Regex::new(r"cargo test -p (\S+) --release --lib (\S+)").expect("valid regex");
+    let ci_pairs: BTreeSet<(String, String)> =
+        cmd_re.captures_iter(shuttle_sec).map(|c| (c[1].to_owned(), c[2].to_owned())).collect();
+
+    // 2. Parse `(package, filter)` and normalized names from models.yml `shuttle:` matrix.
+    let matrix_re =
+        regex::Regex::new(r"\{\s*name:\s*([a-z0-9_-]+),\s*package:\s*([a-z0-9_-]+),\s*filter:\s*([a-z0-9_:]+)\s*\}")
+            .expect("valid regex");
+    let mut models_pairs = BTreeSet::new();
+    let mut models_names = BTreeSet::new();
+    for cap in matrix_re.captures_iter(&models) {
+        models_names.insert(cap[1].replace('-', "_"));
+        models_pairs.insert((cap[2].to_owned(), cap[3].to_owned()));
     }
+
+    // 3. Parse `(package, filter)` and keys from `scripts/mutants-models.py` `MODELS = { ... }`.
+    let py_start = script.find("MODELS = {").ok_or("mutants-models.py missing MODELS dict")?;
+    let py_end = script[py_start..].find("\n}\n").ok_or("mutants-models.py missing closing } for MODELS")?;
+    let py_block = &script[py_start..py_start + py_end];
+    let py_re = regex::Regex::new(r#""([a-z0-9_]+)"\s*:\s*\(\s*"[^"]+"\s*,\s*"([a-z0-9_-]+)"\s*,\s*"([a-z0-9_:]+)""#)
+        .expect("valid regex");
+    let mut py_pairs = BTreeSet::new();
+    let mut py_names = BTreeSet::new();
+    for cap in py_re.captures_iter(py_block) {
+        py_names.insert(cap[1].to_owned());
+        py_pairs.insert((cap[2].to_owned(), cap[3].to_owned()));
+    }
+
+    // 4. Parse `options: [...]` and `model: [...]` from `.github/workflows/model-mutants.yml`.
+    let opt_re = regex::Regex::new(r"options:\s*\[([^\]]+)\]").expect("valid regex");
+    let mm_opts: BTreeSet<String> =
+        opt_re.captures(&model_mutants).ok_or("model-mutants.yml missing workflow_dispatch options")?[1]
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && s != "all")
+            .collect();
+    let mat_re = regex::Regex::new(r"model:\s*\[([^\]]+)\]").expect("valid regex");
+    let mm_matrix: BTreeSet<String> =
+        mat_re.captures(&model_mutants).ok_or("model-mutants.yml missing matrix.model")?[1]
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+    if ci_pairs.is_empty() {
+        return Err("ci.yml shuttle job parsed 0 models".to_owned());
+    }
+    let mut errs = Vec::new();
+    if ci_pairs != models_pairs {
+        errs.push(format!("ci.yml ({ci_pairs:?}) != models.yml ({models_pairs:?})"));
+    }
+    if ci_pairs != py_pairs {
+        errs.push(format!("ci.yml ({ci_pairs:?}) != scripts/mutants-models.py ({py_pairs:?})"));
+    }
+    if py_names != models_names {
+        errs.push(format!("mutants-models.py names ({py_names:?}) != models.yml names ({models_names:?})"));
+    }
+    if py_names != mm_opts {
+        errs.push(format!("mutants-models.py ({py_names:?}) != model-mutants.yml options ({mm_opts:?})"));
+    }
+    if py_names != mm_matrix {
+        errs.push(format!("mutants-models.py ({py_names:?}) != model-mutants.yml matrix ({mm_matrix:?})"));
+    }
+    if errs.is_empty() { Ok(()) } else { Err(format!("concurrency model list mismatch:\n  {}", errs.join("\n  "))) }
+}
+
+/// Known `cargo xtask <subcommand>` names accepted by `xtask/src/main.rs` (checked against docs).
+const XTASK_SUBCOMMANDS: &[&str] = &[
+    "generate",
+    "check-generated",
+    "notices",
+    "check-notices",
+    "check-versions",
+    "check-workspace-deps",
+    "check-one-lmdb",
+    "check-exact",
+    "check-diagnostics-off",
+    "check-failpoints-off",
+    "check-leiden-serial",
+    "check-sync",
+    "check-commits",
+    "check-napi-vecs",
+    "check-model-parity",
+    "check-docs",
+    "check-fuzz-compile",
+    "bench-scale",
+    "mutant-exclusions",
+    "check-mutant-exclusions",
+    "compare",
+    "sweep",
+    "scratch-target",
+    "pre-push",
+];
+
+/// Verifies every repo-relative file path and `cargo xtask <cmd>` cited in active v2 documentation
+/// (`CLAUDE.md` and `docs/**/*.md` excluding legacy v1 archives/roadmaps/evidence/design logs)
+/// actually exists in the repository.
+fn check_docs(root: &Path) -> Result<(), String> {
+    const LEGACY_V1_DOCS: &[&str] = &[
+        "docs/architecture/design.md",
+        "docs/architecture/engine.md",
+        "docs/architecture/format.md",
+        "docs/architecture/schema.md",
+        "docs/architecture/search.md",
+    ];
+    let mut files = Vec::new();
+    let claude = root.join("CLAUDE.md");
+    if claude.is_file() {
+        files.push(claude);
+    }
+    let docs_dir = root.join("docs");
+    if docs_dir.is_dir() {
+        let mut pending = vec![docs_dir];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+                let p = entry.map_err(|e| e.to_string())?.path();
+                let rel = p.strip_prefix(root).expect("under root").to_string_lossy().replace('\\', "/");
+                if p.is_dir() {
+                    if matches!(rel.as_str(), "docs/archive" | "docs/roadmap" | "docs/reviews") {
+                        continue;
+                    }
+                    pending.push(p);
+                } else if p.extension().is_some_and(|e| e == "md") {
+                    if LEGACY_V1_DOCS.contains(&rel.as_str()) {
+                        continue;
+                    }
+                    if rel.starts_with("docs/evidence/")
+                        && rel != "docs/evidence/scale-baseline-v2.md"
+                        && rel != "docs/evidence/v1-vs-v2-performance.md"
+                    {
+                        continue;
+                    }
+                    files.push(p);
+                }
+            }
+        }
+    }
+    files.sort();
+    let mut problems = Vec::new();
+    for path in files {
+        let rel = path.strip_prefix(root).expect("under root").to_string_lossy().replace('\\', "/");
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{rel}: {e}"))?;
+        for prob in find_broken_doc_refs(root, &rel, &text) {
+            problems.push(prob);
+        }
+    }
+    if problems.is_empty() { Ok(()) } else { Err(format!("stale doc references found:\n  {}", problems.join("\n  "))) }
+}
+
+fn find_broken_doc_refs(root: &Path, doc_rel: &str, text: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let code_span_re = regex::Regex::new(r"`([^`\n]+)`").expect("valid regex");
+    let md_link_re = regex::Regex::new(r"\[[^\]]+\]\(([^)\s]+)\)").expect("valid regex");
+    let xtask_cmd_re = regex::Regex::new(r"\bcargo\s+xtask\s+([a-z][a-z0-9-]*)").expect("valid regex");
+    let path_re = regex::Regex::new(r"^(crates|packages|scripts|docs|xtask|fuzz|\.github|\.cargo)/[A-Za-z0-9_./\-]+$")
+        .expect("valid regex");
+    let doc_dir = root.join(doc_rel).parent().map_or_else(|| root.to_path_buf(), Path::to_path_buf);
+
+    let mut in_fence = false;
+    for (idx, line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        // Check `cargo xtask <cmd>` both inside and outside fenced code blocks.
+        for cap in xtask_cmd_re.captures_iter(line) {
+            let cmd = &cap[1];
+            if !XTASK_SUBCOMMANDS.contains(&cmd) {
+                problems.push(format!("{doc_rel}:{line_no}: unknown `cargo xtask {cmd}`"));
+            }
+        }
+        if in_fence {
+            continue;
+        }
+        for cap in code_span_re.captures_iter(line) {
+            let span = cap[1].trim();
+            // Strip optional `:line` / `:line-line` suffix (e.g. `crates/elmdb/src/db.rs:42`).
+            let candidate = span.split(':').next().unwrap_or(span).trim_end_matches('/');
+            if candidate.contains('*') || candidate.contains('{') || candidate.contains('<') {
+                continue;
+            }
+            if path_re.is_match(candidate) && !root.join(candidate).exists() {
+                problems.push(format!("{doc_rel}:{line_no}: referenced path `{candidate}` does not exist"));
+            }
+        }
+        for cap in md_link_re.captures_iter(line) {
+            let target = cap[1].trim();
+            if target.starts_with("http://")
+                || target.starts_with("https://")
+                || target.starts_with("mailto:")
+                || target.starts_with('#')
+            {
+                continue;
+            }
+            let file_part = target.split('#').next().unwrap_or(target).trim_end_matches('/');
+            if file_part.is_empty() || file_part.contains('*') || file_part.contains('<') {
+                continue;
+            }
+            if !doc_dir.join(file_part).exists() {
+                problems.push(format!("{doc_rel}:{line_no}: broken relative link `{target}`"));
+            }
+        }
+    }
+    problems
+}
+
+/// Runs the Phase 1 real-scale & churn benchmark suite (`crates/elmdb/examples/bench_scale.rs`).
+fn bench_scale(root: &Path, args: &[String]) -> Result<(), String> {
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.args(["run", "--release", "-p", "elmdb", "--example", "bench_scale", "--"]);
+    cmd.args(args);
+    let status = cmd.current_dir(root).status().map_err(|e| format!("failed to run bench_scale: {e}"))?;
+    if !status.success() {
+        return Err(format!("bench_scale failed with {status}"));
+    }
+    Ok(())
 }
 
 /// The names of `package`'s direct dependencies in a `cargo tree --prefix depth` listing of the workspace
+#[cfg(test)]
 fn direct_dependencies(tree: &str, package: &str) -> Vec<String> {
     let mut under = false;
     let mut found = Vec::new();
@@ -1549,8 +2624,7 @@ fn lmdb_sys_crates(tree: &str) -> Vec<String> {
 mod tests {
     use super::{Skip, exclude_res, skips_in, stale_exclusions, with_skips};
     use super::{
-        UNMODELLED, commit_lines, direct_dependencies, is_modelled_file, lmdb_sys_crates, locks_outside_sync,
-        modelled_sync_violations, unmodelled_files, unmodelled_in_modelled_files,
+        UNMODELLED, check_workspace_deps, direct_dependencies, lmdb_sys_crates, locks_outside_sync, unmodelled_files,
     };
     use super::{
         check_deny, platform_package_mismatches, target_parity_mismatches, version_mismatches, workspace_root,
@@ -1756,7 +2830,7 @@ fn a() {
         std::fs::write(src.join("engine/local.rs"), "thread_local! { static X: u8 = 0; }\n").unwrap();
         std::fs::write(
             src.join("engine/modelled.rs"),
-            "use crate::sync::{Mutex, PlainCondvar};\ncrate::sync::thread_local! {}\n",
+            "use elmdb_storage::locks::sync::{Mutex, Condvar};\nelmdb_storage::locks::sync::thread_local! {}\n",
         )
         .unwrap();
         std::fs::write(
@@ -1765,111 +2839,142 @@ fn a() {
         )
         .unwrap();
         std::fs::write(src.join("engine/tests/uses.rs"), "use std::sync::Mutex;\n").unwrap();
+        std::fs::write(src.join("engine/mod_use.rs"), "use std::sync;\nfn g() { let _ = sync::Mutex::new(()); }\n")
+            .unwrap();
         std::fs::write(src.join("sync/mod.rs"), "pub(crate) use std::sync::{Condvar, Mutex};\n").unwrap();
         let found: Vec<String> = unmodelled_files(src).unwrap().into_iter().collect();
         assert_eq!(
             found,
-            ["engine/local.rs", "engine/locked.rs", "engine/multiline.rs", "engine/nested.rs", "engine/parked.rs"]
+            [
+                "engine/local.rs",
+                "engine/locked.rs",
+                "engine/mod_use.rs",
+                "engine/multiline.rs",
+                "engine/nested.rs",
+                "engine/parked.rs",
+                "sync/mod.rs",
+            ]
         );
         assert!(!locks_outside_sync("    // parking_lot::Mutex"));
         assert!(!locks_outside_sync("fn f<'a>(_: &'a str) {}"));
+        assert_eq!(super::commit_lines("KvWrite::commit_raw(txn);"), [1]);
+        assert_eq!(super::commit_lines("txn.commit_raw();"), [1]);
     }
 
     #[test]
-    fn modelled_files_refuse_unmodelled_atomics_oncelock_and_spawn_outside_inline_tests() {
+    fn check_workspace_deps_passes_when_all_used_and_flags_dead_entries() {
         let dir = tempfile::tempdir().unwrap();
-        let src = dir.path();
-        std::fs::create_dir_all(src.join("store")).unwrap();
-        std::fs::create_dir_all(src.join("engine")).unwrap();
-        // Clean Shuttle-modelled file: Ordering alone + inline #[cfg(test)] mod tests using std atomics/spawn is fine
-        let clean = "\
-use std::sync::atomic::Ordering;
-use crate::sync::PlainMutex;
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("crates/a")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            r#"
+[workspace]
+members = [
+    'crates/a',
+]
 
-pub fn work(_: Ordering) {}
-
-#[cfg(all(test, shuttle))]
-mod model;
-
-#[cfg(all(test, not(shuttle), not(loom)))]
-mod tests {
-    use std::sync::atomic::AtomicBool;
-    #[test]
-    fn real_threads() {
-        let _ = AtomicBool::new(false);
-        std::thread::spawn(|| {});
-    }
+[workspace.dependencies]
+alpha = "1.0"
+beta = {
+    version = "2.0",
+    features = ["std"],
 }
-";
-        assert!(is_modelled_file(clean));
-        assert_eq!(modelled_sync_violations(clean), Vec::<&str>::new());
-        std::fs::write(src.join("engine/clean.rs"), clean).unwrap();
+gamma.version = "3.0"
+libc = "0.2"
 
-        // Modelled file using multiline std::sync::atomic import in production code
-        let bad_atomic = "\
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
-#[cfg(all(test, shuttle))]
-mod model;
-";
-        std::fs::write(src.join("store/bad_atomic.rs"), bad_atomic).unwrap();
+[workspace.dependencies.delta]
+version = "4.0"
 
-        // Modelled file using OnceLock and std::thread::spawn in production code
-        let bad_once_spawn = "\
-use std::sync::OnceLock;
-pub fn go() { std::thread::spawn(|| {}); }
-#[cfg(all(test, any(loom, shuttle)))]
-mod model { fn m() {} }
-";
-        std::fs::write(src.join("store/bad_once_spawn.rs"), bad_once_spawn).unwrap();
+[workspace.dependencies.epsilon]
+version = "5.0"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/a/Cargo.toml"),
+            r#"
+[package]
+name = "a"
 
-        // Non-modelled file using OnceLock and AtomicBool: outside the modelled-file scope
-        let non_modelled = "use std::sync::OnceLock;\nuse std::sync::atomic::AtomicBool;\n";
-        assert!(!is_modelled_file(non_modelled));
-        std::fs::write(src.join("engine/search.rs"), non_modelled).unwrap();
+[dependencies]
+alpha.workspace = true
+beta = {
+    optional = true,
+    workspace = true,
+}
 
-        let found = unmodelled_in_modelled_files(src).unwrap();
-        assert_eq!(
-            found,
-            vec![
-                ("store/bad_atomic.rs".to_owned(), vec!["std::sync::atomic"]),
-                ("store/bad_once_spawn.rs".to_owned(), vec!["std::sync::OnceLock/Once", "std::thread::spawn"]),
-            ]
-        );
+[dependencies.gamma]
+workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = {
+    features = ["extra_traits"],
+    workspace = true,
+}
+
+[target.'cfg(windows)'.dev-dependencies.delta]
+features = ["Win32"]
+workspace = true
+
+[build-dependencies.epsilon]
+workspace = true
+"#,
+        )
+        .unwrap();
+        check_workspace_deps(root).unwrap();
+
+        // Adding an unused workspace dependency (inline or subtable) fails cleanly and names it.
+        std::fs::write(
+            root.join("Cargo.toml"),
+            r#"
+[workspace]
+members = ["crates/a"]
+
+[workspace.dependencies]
+alpha = "1.0"
+beta = "2.0"
+gamma = "3.0"
+libc = "0.2"
+delta = "4.0"
+epsilon = "5.0"
+dead-crate = "0.1"
+
+[workspace.dependencies.dead-subtable]
+version = "0.2"
+"#,
+        )
+        .unwrap();
+        let err = check_workspace_deps(root).unwrap_err();
+        assert!(err.contains("dead-crate"), "{err}");
+        assert!(err.contains("dead-subtable"), "{err}");
     }
 
     #[test]
     fn a_commit_outside_the_one_module_is_found_and_one_in_it_or_in_a_test_is_not() {
         let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("crates/elmdb/src");
-        std::fs::create_dir_all(src.join("store")).unwrap();
-        std::fs::create_dir_all(src.join("engine/tests")).unwrap();
-        std::fs::write(src.join("store/commits.rs"), "fn commit(txn: RwTxn) { txn.commit() }\n").unwrap();
-        std::fs::write(src.join("store/tests.rs"), "fn t(txn: RwTxn) { txn.commit().unwrap(); }\n").unwrap();
-        std::fs::write(src.join("engine/tests/uses.rs"), "fn t(txn: RwTxn) { txn.commit().unwrap(); }\n").unwrap();
-        // A unit's commit takes whether it is durable, the mirror's its sequences, and comments/strings commit nothing
-        let unit = "fn f(unit: Unit) {\n    // txn.commit() is the store's\n    /* txn\n        .commit() */\n    let _ = \"txn.commit()\";\n    unit.commit(false);\n    mirror.commit(1, 2, None);\n}\n";
-        std::fs::write(src.join("engine/unit.rs"), unit).unwrap();
+        let storage_src = dir.path().join("crates/elmdb-storage/src");
+        let engine_src = dir.path().join("crates/elmdb-engine/src");
+        std::fs::create_dir_all(&storage_src).unwrap();
+        std::fs::create_dir_all(engine_src.join("tests")).unwrap();
+        std::fs::write(storage_src.join("durability.rs"), "fn commit(txn: RwTxn) { txn.commit_raw() }\n").unwrap();
+        std::fs::write(engine_src.join("tests.rs"), "fn t(txn: RwTxn) { txn.commit_raw().unwrap(); }\n").unwrap();
+        std::fs::write(engine_src.join("tests/uses.rs"), "fn t(txn: RwTxn) { txn.commit_raw().unwrap(); }\n").unwrap();
+        let ok = "fn f(txn: GatedWriteTxn) {\n    // txn.commit_raw() is gated\n    let _ = \"txn.commit_raw()\";\n    txn.commit();\n}\n";
+        std::fs::write(engine_src.join("commit.rs"), ok).unwrap();
         assert_eq!(super::check_commits(dir.path()), Ok(()));
-        std::fs::write(src.join("store/mod.rs"), "fn f(txn: RwTxn) {\n\n    txn.commit()?;\n}\n").unwrap();
-        let made = "fn f(env: &Env, wtxn: RwTxn) {\n    env.create_databases_and_commit(wtxn, |_, _| todo!());\n}\n";
-        std::fs::write(src.join("engine/made.rs"), made).unwrap();
-        let multi = "fn f(txn: RwTxn) {\n    txn\n        .commit()?;\n    txn\n        .\n        commit(\n            /* none */\n        )?;\n}\n";
-        std::fs::write(src.join("engine/multi.rs"), multi).unwrap();
+
+        std::fs::write(engine_src.join("bad.rs"), "fn f(txn: RwTxn) {\n\n    txn.commit_raw()?;\n}\n").unwrap();
+        let multi = "fn f(txn: RwTxn) {\n    txn\n        .commit_raw()?;\n    txn\n        .\n        commit_raw(\n            /* none */\n        )?;\n}\n";
+        std::fs::write(engine_src.join("multi.rs"), multi).unwrap();
         let refused = super::check_commits(dir.path()).unwrap_err();
         assert!(
-            refused.contains(r#"["engine/made.rs:2", "engine/multi.rs:3", "engine/multi.rs:6", "store/mod.rs:3"]"#),
+            refused.contains(
+                r#"["elmdb-engine/src/bad.rs:3", "elmdb-engine/src/multi.rs:3", "elmdb-engine/src/multi.rs:6"]"#
+            ),
             "{refused}"
         );
-        assert!(refused.contains("crates/elmdb/src/store/commits.rs"), "{refused}");
-        assert_eq!(
-            commit_lines(
-                "fn f(env: &Env, w: RwTxn) {\n    env.create_databases_and_commit\n        (w, |_, _| {});\n}"
-            ),
-            [2]
-        );
+        assert!(refused.contains("crates/elmdb-storage/src/durability.rs"), "{refused}");
     }
 
     #[test]
@@ -1951,25 +3056,101 @@ jobs:
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("crates/elmdb/src")).unwrap();
         let refused = super::check_sync(dir.path()).unwrap_err();
-        assert!(refused.contains("no longer lock") && refused.contains("store/sync.rs"), "{refused}");
+        assert!(
+            refused.contains("no longer lock")
+                && refused.contains("diagnostics.rs")
+                && refused.contains("env.rs")
+                && !refused.contains("protocol.rs"),
+            "{refused}"
+        );
+        // Verify extended P2-20 & P2-22 detections.
+        assert!(locks_outside_sync("use std::sync::OnceLock;"));
+        assert!(locks_outside_sync("use core::sync::atomic::AtomicBool;"));
+        assert!(locks_outside_sync("use std::sync as s; fn f() { let _ = s::Mutex::new(1); }"));
+        assert_eq!(super::commit_lines("let f = Txn::commit_raw;"), vec![1]);
     }
 
     #[test]
     fn every_unmodelled_file_says_why() {
-        assert!(UNMODELLED.iter().all(|(file, why)| file.ends_with(".rs") && !why.is_empty()));
+        assert!(
+            UNMODELLED.iter().all(|(file, prims, why)| file.ends_with(".rs") && !prims.is_empty() && !why.is_empty())
+        );
+    }
+
+    #[test]
+    fn strip_cfg_test_items_respects_comments_strings_and_mid_file_test_helpers() {
+        let src = r##"
+// #[cfg(test)] should not hide production code below
+const S: &str = "#[cfg(test)]";
+#[cfg(test)]
+fn helper_only() {
+    txn.commit_raw();
+}
+#[cfg(all(test, any(loom, shuttle)))]
+mod nested_model_tests {
+    fn model() { txn.commit_raw(); }
+}
+#[cfg(not(test))]
+fn prod_not_test() {
+    txn.commit_raw();
+}
+fn prod_after_helper() {
+    txn.commit_raw();
+}
+"##;
+        let stripped = super::strip_cfg_test_items(&super::strip_comments_and_strings(src));
+        assert_eq!(super::commit_lines(&stripped), vec![14, 17]);
+    }
+
+    #[test]
+    fn unmodelled_sync_primitives_detects_added_mutex_in_atomic_only_file() {
+        let src = "use std::sync::atomic::AtomicU64;\nuse std::sync::Mutex;\n";
+        let prims = super::unmodelled_sync_primitives(src);
+        assert!(prims.contains("std::sync::atomic::AtomicU64"));
+        assert!(prims.contains("std::sync::Mutex"));
+        // Test-only sync uses inside `#[cfg(test)]` are ignored.
+        let test_only = "fn ok() {}\n#[cfg(test)]\nmod tests { use std::sync::mpsc; }\n";
+        assert!(super::unmodelled_sync_primitives(test_only).is_empty());
+    }
+
+    #[test]
+    fn verify_model_parity_catches_missing_model_in_any_file() {
+        let root = super::workspace_root();
+        assert!(super::check_model_parity(&root).is_ok());
+        let bad_script = "MODELS = {\n    \"locks\": (\"a\", \"elmdb-storage\", \"locks::model\", None),\n}\n";
+        let ci = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+        let models = std::fs::read_to_string(root.join(".github/workflows/models.yml")).unwrap();
+        let mm = std::fs::read_to_string(root.join(".github/workflows/model-mutants.yml")).unwrap();
+        let script = std::fs::read_to_string(root.join("scripts/mutants-models.py")).unwrap();
+        // Verify Windows CRLF checkouts pass identically to Unix LF (idempotent on Windows CRLF files too).
+        let to_crlf = |s: &str| s.replace('\r', "").replace('\n', "\r\n");
+        assert!(super::verify_model_parity(&to_crlf(&ci), &to_crlf(&models), &to_crlf(&mm), &to_crlf(&script)).is_ok());
+        assert!(super::verify_model_parity(&ci, &models, &mm, bad_script).is_err());
+    }
+
+    #[test]
+    fn find_broken_doc_refs_catches_missing_paths_and_unknown_xtask_commands() {
+        let root = super::workspace_root();
+        let doc = "See `crates/elmdb/src/db.rs`, `crates/elmdb/src/does_not_exist.rs`, [missing](missing-doc.md), and `cargo xtask nope-cmd`.\n";
+        let probs = super::find_broken_doc_refs(&root, "docs/architecture/test.md", doc);
+        assert_eq!(probs.len(), 3, "{probs:?}");
+        assert!(probs.iter().any(|p| p.contains("does_not_exist.rs")));
+        assert!(probs.iter().any(|p| p.contains("missing-doc.md")));
+        assert!(probs.iter().any(|p| p.contains("nope-cmd")));
     }
 
     #[test]
     fn names_only_the_packages_own_direct_dependencies() {
-        let tree = "0elmdb v0.0.0 (/x)\n1hannoy v0.3.0\n2tracing v0.1.44\n1heed v0.23.0\n0elmdb-node v0.0.0 (/y)\n1tracing v0.1.44\n";
-        assert_eq!(direct_dependencies(tree, "elmdb"), ["hannoy", "heed"]);
+        let tree = "0elmdb v0.0.0 (/x)\n1elmdb-lmdb v0.1.0\n2lmdb-master-sys v0.2.6\n1elmdb-engine v0.1.0\n0elmdb-node v0.0.0 (/y)\n1tracing v0.1.44\n";
+        assert_eq!(direct_dependencies(tree, "elmdb"), ["elmdb-lmdb", "elmdb-engine"]);
         assert_eq!(direct_dependencies(tree, "elmdb-node"), ["tracing"]);
         assert!(direct_dependencies(tree, "elmdb-cli").is_empty());
     }
 
     #[test]
     fn finds_each_lmdb_sys_crate_once() {
-        let tree = "elmdb v0.0.0 (/x)\nheed v0.23.0\nlmdb-master-sys v0.2.6\nlmdb-master-sys v0.2.6 (*)\nlibc v0.2.1\n";
+        let tree =
+            "elmdb v0.0.0 (/x)\nelmdb-lmdb v0.1.0\nlmdb-master-sys v0.2.6\nlmdb-master-sys v0.2.6 (*)\nlibc v0.2.1\n";
         assert_eq!(lmdb_sys_crates(tree), ["lmdb-master-sys v0.2.6"]);
     }
 
@@ -1977,5 +3158,28 @@ jobs:
     fn counts_two_versions_and_two_crates_apart() {
         let tree = "lmdb-master-sys v0.2.6\nlmdb-master-sys v0.2.5\nlmdb-master3-sys v0.2.6\nlmdb-rkv v0.14.0\n";
         assert_eq!(lmdb_sys_crates(tree).len(), 3);
+    }
+
+    #[test]
+    fn napi_vec_param_lint_catches_bare_vec_params_and_allows_unknown_and_return_vecs() {
+        let src = r#"
+#[napi]
+pub fn bad_a(&self, xs: Vec<f64>) -> Result<(), Code> { Ok(()) }
+
+#[napi(catch_unwind)]
+pub fn bad_b(&self, names: Option<Vec<napi::JsString<'_>>>) -> Result<Vec<f64>, Code> { Ok(vec![]) }
+
+#[napi]
+pub fn good(&self, raw: Unknown<'_>) -> Result<Vec<f64>, Code> { Ok(vec![]) }
+"#;
+        assert_eq!(super::napi_vec_param_lines(src), vec![3, 6]);
+    }
+
+    #[test]
+    fn failpoints_off_check_rejects_unified_failpoints_feature_and_empty_tree() {
+        assert!(super::verify_no_failpoints_in_tree("elmdb v0.1.0|\nelmdb-storage v0.1.0|\n").is_ok());
+        assert!(super::verify_no_failpoints_in_tree("other v0.1.0|\n").is_err());
+        let err = super::verify_no_failpoints_in_tree("elmdb v0.1.0|\nelmdb-storage v0.1.0|failpoints\n").unwrap_err();
+        assert!(err.contains("elmdb-storage"), "{err}");
     }
 }
