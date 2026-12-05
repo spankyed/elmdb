@@ -1709,10 +1709,11 @@ impl Database {
                     }
                 }
                 IndexKind::Rank { .. } => {
+                    let push_budget = rank_drain_budget(max_entities);
                     let Some((pushes, receipt)) = ignore_stale_index_race(
                         &eng,
                         snap_epoch,
-                        rank::drain_rank_chunk_with_receipt(&eng, def.id, 1024),
+                        rank::drain_rank_chunk_with_receipt(&eng, def.id, push_budget),
                     )?
                     else {
                         continue;
@@ -1844,7 +1845,7 @@ impl Database {
                     while let Some((pushes, receipt)) = ignore_stale_index_race(
                         &eng,
                         snap_epoch,
-                        rank::drain_rank_chunk_with_receipt(&eng, def.id, rank::DEFAULT_PUSH_BUDGET),
+                        rank::drain_rank_chunk_with_receipt(&eng, def.id, rank::FLUSH_PUSH_BUDGET),
                     )? {
                         if let Some((slot, mr)) = receipt {
                             self.hub.notify_subdb_write_with_maint(
@@ -2582,6 +2583,10 @@ fn adaptive_vec_drain_batch(pending_count: u64, max_entities: usize) -> usize {
     } else {
         DEFAULT_DRAIN_BATCH
     }
+}
+
+fn rank_drain_budget(max_entities: usize) -> usize {
+    max_entities.clamp(1, rank::FLUSH_PUSH_BUDGET)
 }
 
 #[cfg(test)]
@@ -3748,6 +3753,69 @@ mod tests {
         let st = vdb.index_status().unwrap().into_iter().find(|s| s.name == "emb").unwrap();
         assert_eq!(st.tombstone_ratio, Some(0.0));
         vdb.close().unwrap();
+    }
+
+    #[test]
+    fn drive_background_work_honors_rank_push_budget() {
+        assert_eq!(rank_drain_budget(0), 1);
+        assert_eq!(rank_drain_budget(1), 1);
+        assert_eq!(rank_drain_budget(64), 64);
+        assert_eq!(rank_drain_budget(10_000), 10_000);
+        assert_eq!(rank_drain_budget(usize::MAX), rank::FLUSH_PUSH_BUDGET);
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() })
+            .unwrap();
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "types": {
+                "Doc": {
+                    "fields": { "name": { "type": "string" } },
+                    "indexes": { "r": { "kind": "rank", "relations": ["refs"], "weighted": false } }
+                }
+            },
+            "relations": {
+                "refs": { "cardinality": "manyToMany" }
+            }
+        }))
+        .unwrap();
+        db.set_schema(&schema).unwrap();
+
+        // Create 8 nodes in a ring so all 8 are initially dirty; `drive_background_work(1)` must
+        // execute at most 1 push per call (requiring > 4 calls to converge, not converging in 1 call).
+        let mut ops = Vec::new();
+        for i in 0..8 {
+            ops.push(WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some(format!("d{i}")),
+                fields: vec![("name".into(), CanonicalValue::String(format!("d{i}")))],
+            });
+        }
+        for i in 0..8 {
+            ops.push(WireOp::Link {
+                source: EntityTarget::ExternalId(format!("d{i}")),
+                rel_kind: "refs".into(),
+                target: EntityTarget::ExternalId(format!("d{}", (i + 1) % 8)),
+                weight: None,
+                info: None,
+            });
+        }
+        db.execute_batch(&ops).unwrap();
+
+        for step in 0..4 {
+            assert!(
+                db.drive_background_work(1).unwrap(),
+                "drive_background_work(1) converged too early on step {step}; push budget floor was raised"
+            );
+        }
+        // Now drain to convergence with a normal budget (64).
+        let mut ticks = 0;
+        while db.drive_background_work(64).unwrap() {
+            ticks += 1;
+            assert!(ticks < 64, "rank index failed to converge within 64 ticks");
+        }
+        assert!(ticks > 0);
+        assert!(!db.drive_background_work(64).unwrap());
+        db.close().unwrap();
     }
 }
 
