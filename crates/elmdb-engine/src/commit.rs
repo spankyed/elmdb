@@ -4159,8 +4159,109 @@ pub fn read_packed_row_projected<R: KvRead, P: Fn(FieldId) -> bool>(
     Ok(Some(packed))
 }
 
+fn visit_adj_raw_with_cursor<'a, C: KvCursor<'a>, F>(
+    cur: &mut C,
+    tag: u8,
+    node: EntityKey,
+    kinds: &[RelKindId],
+    mut f: F,
+) -> Result<()>
+where
+    F: FnMut(EntityKey, f64, RelKindId) -> Result<()>,
+{
+    if kinds.is_empty() {
+        let mut prefix = [0u8; 9];
+        prefix[0] = tag;
+        prefix[1..9].copy_from_slice(&node.to_be_bytes());
+        let mut entry = cur.seek_ge(&prefix)?;
+        while let Some((k, v)) = entry {
+            if k.len() != 19 || !k.starts_with(&prefix) {
+                break;
+            }
+            if v.len() != 16 {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt adj entry value length"));
+            }
+            let kind = RelKindId(u16::from_be_bytes(k[9..11].try_into().expect("2")));
+            let peer = EntityKey::from_be_bytes(v[0..8].try_into().expect("8"));
+            let weight = f64::from_bits(u64::from_le_bytes(v[8..16].try_into().expect("8")));
+            f(peer, weight, kind)?;
+            entry = cur.next()?;
+        }
+    } else {
+        for (i, &kind) in kinds.iter().enumerate() {
+            if kinds[..i].contains(&kind) {
+                continue;
+            }
+            let mut prefix = [0u8; 11];
+            prefix[0] = tag;
+            prefix[1..9].copy_from_slice(&node.to_be_bytes());
+            prefix[9..11].copy_from_slice(&kind.0.to_be_bytes());
+            let mut entry = cur.seek_ge(&prefix)?;
+            while let Some((k, v)) = entry {
+                if k.len() != 19 || !k.starts_with(&prefix) {
+                    break;
+                }
+                if v.len() != 16 {
+                    return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt adj entry value length"));
+                }
+                let peer = EntityKey::from_be_bytes(v[0..8].try_into().expect("8"));
+                let weight = f64::from_bits(u64::from_le_bytes(v[8..16].try_into().expect("8")));
+                f(peer, weight, kind)?;
+                entry = cur.next()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Visits outgoing edges `(target_entity, weight, kind)` from `src` using a caller-owned cursor on `dbs.adj`.
+pub fn visit_adj_out_with_cursor<'a, C: KvCursor<'a>, F>(
+    cur: &mut C,
+    src: EntityKey,
+    kinds: &[RelKindId],
+    f: F,
+) -> Result<()>
+where
+    F: FnMut(EntityKey, f64, RelKindId) -> Result<()>,
+{
+    visit_adj_raw_with_cursor(cur, TAG_ADJ_OUT, src, kinds, f)
+}
+
+/// Visits incoming edges `(source_entity, weight, kind)` into `dst` using a caller-owned cursor on `dbs.adj`.
+pub fn visit_adj_in_with_cursor<'a, C: KvCursor<'a>, F>(
+    cur: &mut C,
+    dst: EntityKey,
+    kinds: &[RelKindId],
+    f: F,
+) -> Result<()>
+where
+    F: FnMut(EntityKey, f64, RelKindId) -> Result<()>,
+{
+    visit_adj_raw_with_cursor(cur, TAG_ADJ_IN, dst, kinds, f)
+}
+
+/// Visits outgoing edges `(target_entity, weight, kind)` from `src` filtered to `kinds` (empty = all kinds)
+/// directly from `adj_out` values with zero `relations` lookups and zero allocations.
+fn visit_adj_out_raw<R: KvRead, F>(txn: &R, dbs: &SystemDbs, src: EntityKey, kinds: &[RelKindId], f: F) -> Result<()>
+where
+    F: FnMut(EntityKey, f64, RelKindId) -> Result<()>,
+{
+    let mut cur = txn.cursor(dbs.adj)?;
+    visit_adj_out_with_cursor(&mut cur, src, kinds, f)
+}
+
+/// Visits incoming edges `(source_entity, weight, kind)` into `dst` filtered to `kinds` (empty = all kinds)
+/// directly from `adj_in` values with zero `relations` lookups and zero allocations.
+fn visit_adj_in_raw<R: KvRead, F>(txn: &R, dbs: &SystemDbs, dst: EntityKey, kinds: &[RelKindId], f: F) -> Result<()>
+where
+    F: FnMut(EntityKey, f64, RelKindId) -> Result<()>,
+{
+    let mut cur = txn.cursor(dbs.adj)?;
+    visit_adj_in_with_cursor(&mut cur, dst, kinds, f)
+}
+
 /// Scans outgoing edges `(target_entity, weight, kind)` from `src` filtered to `kinds` (empty = all kinds)
-/// directly over `adj_out` with zero string allocations!
+/// directly over `adj_out` with zero `relations` lookups and zero string allocations!
 pub fn scan_adj_out_raw<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
@@ -4168,52 +4269,15 @@ pub fn scan_adj_out_raw<R: KvRead>(
     kinds: &[RelKindId],
 ) -> Result<Vec<(EntityKey, f64, RelKindId)>> {
     let mut out = Vec::new();
-    let mut cur = txn.cursor(dbs.adj)?;
-    if kinds.is_empty() {
-        let mut prefix = [0u8; 9];
-        prefix[0] = TAG_ADJ_OUT;
-        prefix[1..9].copy_from_slice(&src.to_be_bytes());
-        let mut entry = cur.seek_ge(&prefix)?;
-        while let Some((k, _)) = entry {
-            if k.len() != 19 || !k.starts_with(&prefix) {
-                break;
-            }
-            let rk = RelKey::from_be_bytes(k[11..19].try_into().expect("8"));
-            if let Some(raw) = txn.get(dbs.relations, &rk.to_ne_bytes())? {
-                let edge = PackedEdge::decode(rk, raw)?;
-                out.push((edge.dst, edge.weight, edge.kind));
-            }
-            entry = cur.next()?;
-        }
-    } else {
-        let mut seen_kinds: BTreeSet<RelKindId> = BTreeSet::new();
-        for &kind in kinds {
-            if !seen_kinds.insert(kind) {
-                continue;
-            }
-            let mut prefix = [0u8; 11];
-            prefix[0] = TAG_ADJ_OUT;
-            prefix[1..9].copy_from_slice(&src.to_be_bytes());
-            prefix[9..11].copy_from_slice(&kind.0.to_be_bytes());
-            let mut entry = cur.seek_ge(&prefix)?;
-            while let Some((k, _)) = entry {
-                if k.len() != 19 || !k.starts_with(&prefix) {
-                    break;
-                }
-                let rk = RelKey::from_be_bytes(k[11..19].try_into().expect("8"));
-                if let Some(raw) = txn.get(dbs.relations, &rk.to_ne_bytes())? {
-                    let edge = PackedEdge::decode(rk, raw)?;
-                    out.push((edge.dst, edge.weight, edge.kind));
-                }
-                entry = cur.next()?;
-            }
-        }
-    }
+    visit_adj_out_raw(txn, dbs, src, kinds, |peer, weight, kind| {
+        out.push((peer, weight, kind));
+        Ok(())
+    })?;
     Ok(out)
 }
 
 /// Scans incoming edges `(source_entity, weight, kind)` into `dst` filtered to `kinds` (empty = all kinds)
-/// directly over `adj_in` with zero string allocations!
+/// directly over `adj_in` with zero `relations` lookups and zero string allocations!
 pub fn scan_adj_in_raw<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
@@ -4221,47 +4285,10 @@ pub fn scan_adj_in_raw<R: KvRead>(
     kinds: &[RelKindId],
 ) -> Result<Vec<(EntityKey, f64, RelKindId)>> {
     let mut out = Vec::new();
-    let mut cur = txn.cursor(dbs.adj)?;
-    if kinds.is_empty() {
-        let mut prefix = [0u8; 9];
-        prefix[0] = TAG_ADJ_IN;
-        prefix[1..9].copy_from_slice(&dst.to_be_bytes());
-        let mut entry = cur.seek_ge(&prefix)?;
-        while let Some((k, _)) = entry {
-            if k.len() != 19 || !k.starts_with(&prefix) {
-                break;
-            }
-            let rk = RelKey::from_be_bytes(k[11..19].try_into().expect("8"));
-            if let Some(raw) = txn.get(dbs.relations, &rk.to_ne_bytes())? {
-                let edge = PackedEdge::decode(rk, raw)?;
-                out.push((edge.src, edge.weight, edge.kind));
-            }
-            entry = cur.next()?;
-        }
-    } else {
-        let mut seen_kinds: BTreeSet<RelKindId> = BTreeSet::new();
-        for &kind in kinds {
-            if !seen_kinds.insert(kind) {
-                continue;
-            }
-            let mut prefix = [0u8; 11];
-            prefix[0] = TAG_ADJ_IN;
-            prefix[1..9].copy_from_slice(&dst.to_be_bytes());
-            prefix[9..11].copy_from_slice(&kind.0.to_be_bytes());
-            let mut entry = cur.seek_ge(&prefix)?;
-            while let Some((k, _)) = entry {
-                if k.len() != 19 || !k.starts_with(&prefix) {
-                    break;
-                }
-                let rk = RelKey::from_be_bytes(k[11..19].try_into().expect("8"));
-                if let Some(raw) = txn.get(dbs.relations, &rk.to_ne_bytes())? {
-                    let edge = PackedEdge::decode(rk, raw)?;
-                    out.push((edge.src, edge.weight, edge.kind));
-                }
-                entry = cur.next()?;
-            }
-        }
-    }
+    visit_adj_in_raw(txn, dbs, dst, kinds, |peer, weight, kind| {
+        out.push((peer, weight, kind));
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -5881,5 +5908,47 @@ mod projected_read_tests {
         assert!(after.contains(TypeId(2)));
         assert!(eng.unregister_before_commit(h2));
         assert!(eng.hook_type_mask().is_empty());
+    }
+
+    #[test]
+    fn visit_adj_raw_reads_inline_payload_dedups_kinds_and_rejects_corrupt_value() {
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x55; 16]));
+        let (gate, _) =
+            DurabilityGate::open(store, vfs, std::path::PathBuf::from("/sim-adj-raw"), DurabilityMode::Unsafe).unwrap();
+        let mut txn = gate.begin_write().unwrap();
+        let dbs = SystemDbs::open_or_create(&mut txn).unwrap();
+        let mut val = [0u8; 16];
+        val[0..8].copy_from_slice(&EntityKey(20).to_be_bytes());
+        val[8..16].copy_from_slice(&2.5f64.to_bits().to_le_bytes());
+        txn.put(dbs.adj, &adj_key(TAG_ADJ_OUT, EntityKey(10), RelKindId(3), RelKey(1)), &val).unwrap();
+        val[0..8].copy_from_slice(&EntityKey(10).to_be_bytes());
+        txn.put(dbs.adj, &adj_key(TAG_ADJ_IN, EntityKey(20), RelKindId(3), RelKey(1)), &val).unwrap();
+        txn.commit().unwrap();
+
+        // Intentional behaviour change from the previous relations-lookup scan:
+        // `scan_adj_*_raw` reads peer and weight directly from the 16-byte `adj` payload without
+        // looking up `dbs.relations`, so an `adj` entry with no relation row is still yielded
+        // (integrity `check()` forbids dangling `adj` entries in any valid database).
+        let ro = gate.begin_read().unwrap();
+        assert_eq!(scan_adj_out_raw(&ro, &dbs, EntityKey(10), &[]).unwrap(), vec![(EntityKey(20), 2.5, RelKindId(3))]);
+        assert_eq!(
+            scan_adj_out_raw(&ro, &dbs, EntityKey(10), &[RelKindId(3), RelKindId(3)]).unwrap(),
+            vec![(EntityKey(20), 2.5, RelKindId(3))]
+        );
+        assert_eq!(scan_adj_in_raw(&ro, &dbs, EntityKey(20), &[]).unwrap(), vec![(EntityKey(10), 2.5, RelKindId(3))]);
+        assert_eq!(
+            scan_adj_in_raw(&ro, &dbs, EntityKey(20), &[RelKindId(3), RelKindId(3)]).unwrap(),
+            vec![(EntityKey(10), 2.5, RelKindId(3))]
+        );
+        drop(ro);
+
+        // Corrupt adj value length -> fail closed with Corrupted on both empty-kinds and filtered scans.
+        let mut txn = gate.begin_write().unwrap();
+        txn.put(dbs.adj, &adj_key(TAG_ADJ_OUT, EntityKey(10), RelKindId(3), RelKey(1)), &[1, 2, 3]).unwrap();
+        txn.commit().unwrap();
+        let ro = gate.begin_read().unwrap();
+        assert_eq!(scan_adj_out_raw(&ro, &dbs, EntityKey(10), &[]).unwrap_err().code, ErrorCode::Corrupted);
+        assert_eq!(scan_adj_out_raw(&ro, &dbs, EntityKey(10), &[RelKindId(3)]).unwrap_err().code, ErrorCode::Corrupted);
     }
 }

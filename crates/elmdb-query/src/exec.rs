@@ -25,9 +25,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::cache::{PlanCache, PlanCacheStats};
 use crate::graph::{
-    CsrCache, CsrCacheKey, CsrGraph, CsrSourceKey, ExactSum, GraphBuildOpts, PprResult, TopoResult,
-    adamic_adar_similar_tracked, jaccard_similar_tracked, leiden_communities, ppr_cancellable, scc_cancellable,
-    topo_sort_cancellable, weak_components_cancellable,
+    CsrCache, CsrCacheKey, CsrGraph, CsrSourceKey, ExactSum, GraphBuildOpts, PprResult, SimilarityCandidates,
+    TopoResult, adamic_adar_similar_tracked, jaccard_similar_tracked, leiden_communities, ppr_cancellable,
+    scc_cancellable, topo_sort_cancellable, weak_components_cancellable,
 };
 use crate::ir::{
     Cursor, EdgeDir, FilterExpr, FuseMethod, GraphAnalyzeSpec, LogicalNode, LogicalPlan, OrderDir, OrderSpec,
@@ -1278,55 +1278,80 @@ fn eval_graph_analyze<R: KvRead>(
             ctx.explain.rows_returned = groups.len() as u64;
             Ok(QueryResult::GraphGroups(groups))
         }
-        GraphAnalyzeSpec::Jaccard { rel_kinds, dir, seed, top_k } => {
-            let stream = eval_stream(ctx, input, None)?;
-            let pairs = collect_all_pairs(ctx, stream, BATCH_SIZE as u16)?;
-            let cand: FxHashSet<EntityKey> = pairs.into_iter().map(|(k, _)| k).collect();
+        GraphAnalyzeSpec::Jaccard { rel_kinds, dir, seed, top_k }
+        | GraphAnalyzeSpec::AdamicAdar { rel_kinds, dir, seed, top_k } => {
+            let is_adamic = matches!(spec, GraphAnalyzeSpec::AdamicAdar { .. });
+            let mut materialized: Option<FxHashSet<EntityKey>> = None;
+            let filter = if !ctx.force_unoptimized {
+                match input {
+                    LogicalNode::Source(SourceSpec::Type { type_id, .. }) => {
+                        ctx.recorder.record_type_scan(*type_id);
+                        SimilarityCandidates::Type(*type_id)
+                    }
+                    LogicalNode::Source(SourceSpec::AllEntities { .. }) => {
+                        ctx.recorder.record_all_entities();
+                        SimilarityCandidates::Any
+                    }
+                    _ => {
+                        let stream = eval_stream(ctx, input, None)?;
+                        let pairs = collect_all_pairs(ctx, stream, BATCH_SIZE as u16)?;
+                        let cand: FxHashSet<EntityKey> = pairs.into_iter().map(|(k, _)| k).collect();
+                        SimilarityCandidates::Set(materialized.insert(cand))
+                    }
+                }
+            } else {
+                let stream = eval_stream(ctx, input, None)?;
+                let pairs = collect_all_pairs(ctx, stream, BATCH_SIZE as u16)?;
+                let cand: FxHashSet<EntityKey> = pairs.into_iter().map(|(k, _)| k).collect();
+                SimilarityCandidates::Set(materialized.insert(cand))
+            };
+            let recording = !ctx.recorder.is_noop();
             let empty_mask = FieldMask::empty();
             let mut adj_rec: Vec<(EntityKey, EdgeDir)> = Vec::new();
             let mut ent_rec: Vec<EntityKey> = Vec::new();
-            let hits = jaccard_similar_tracked(
-                ctx.txn,
-                &ctx.dbs,
-                Some(&cand),
-                rel_kinds,
-                *dir,
-                *seed,
-                *top_k,
-                &opts,
-                &mut |u, d| adj_rec.push((u, d)),
-                &mut |ek| ent_rec.push(ek),
-            )?;
-            for (u, d) in adj_rec {
-                ctx.recorder.record_edge_adj(u, rel_kinds, d);
-            }
-            for ek in ent_rec {
-                ctx.recorder.record_point_entity(ek, &empty_mask);
-            }
-            ctx.explain.rows_returned = hits.len() as u64;
-            Ok(QueryResult::Hits(
-                hits.into_iter().map(|(key, score)| HitOutput { key, score, row: None, highlights: None }).collect(),
-            ))
-        }
-        GraphAnalyzeSpec::AdamicAdar { rel_kinds, dir, seed, top_k } => {
-            let stream = eval_stream(ctx, input, None)?;
-            let pairs = collect_all_pairs(ctx, stream, BATCH_SIZE as u16)?;
-            let cand: FxHashSet<EntityKey> = pairs.into_iter().map(|(k, _)| k).collect();
-            let empty_mask = FieldMask::empty();
-            let mut adj_rec: Vec<(EntityKey, EdgeDir)> = Vec::new();
-            let mut ent_rec: Vec<EntityKey> = Vec::new();
-            let hits = adamic_adar_similar_tracked(
-                ctx.txn,
-                &ctx.dbs,
-                Some(&cand),
-                rel_kinds,
-                *dir,
-                *seed,
-                *top_k,
-                &opts,
-                &mut |u, d| adj_rec.push((u, d)),
-                &mut |ek| ent_rec.push(ek),
-            )?;
+            let hits = if is_adamic {
+                adamic_adar_similar_tracked(
+                    ctx.txn,
+                    &ctx.dbs,
+                    filter,
+                    rel_kinds,
+                    *dir,
+                    *seed,
+                    *top_k,
+                    &opts,
+                    &mut |u, d| {
+                        if recording {
+                            adj_rec.push((u, d));
+                        }
+                    },
+                    &mut |ek| {
+                        if recording {
+                            ent_rec.push(ek);
+                        }
+                    },
+                )?
+            } else {
+                jaccard_similar_tracked(
+                    ctx.txn,
+                    &ctx.dbs,
+                    filter,
+                    rel_kinds,
+                    *dir,
+                    *seed,
+                    *top_k,
+                    &opts,
+                    &mut |u, d| {
+                        if recording {
+                            adj_rec.push((u, d));
+                        }
+                    },
+                    &mut |ek| {
+                        if recording {
+                            ent_rec.push(ek);
+                        }
+                    },
+                )?
+            };
             for (u, d) in adj_rec {
                 ctx.recorder.record_edge_adj(u, rel_kinds, d);
             }

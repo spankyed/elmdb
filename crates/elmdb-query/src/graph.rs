@@ -11,9 +11,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrd};
 
 use elmdb_engine::{
-    EntityKey, RelKindId, SystemDbs, TypeId, row::decode_row_header, scan_adj_in_raw, scan_adj_out_raw,
+    EntityKey, RelKindId, SystemDbs, TypeId, row::decode_row_header, scan_adj_out_raw, visit_adj_in_with_cursor,
+    visit_adj_out_with_cursor,
 };
-use elmdb_storage::{KvRead, LockScopeId, MetaLock};
+use elmdb_storage::{KvCursor, KvRead, LockScopeId, MetaLock};
 use elmdb_wire::{ElmdbError, ErrorCode, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -43,37 +44,96 @@ const EXACT_SCALE_UP: f64 = f64::from_bits(0x5ff0_0000_0000_0000);
 /// strictly `256x` larger than `f64::MIN_POSITIVE = 2^-1022`).
 const EXACT_LOW_GUARD: f64 = f64::from_bits(0x1c30_0000_0000_0000);
 
+#[derive(Debug, Clone)]
+enum ShewchukParts {
+    Inline { buf: [f64; 2], len: u8 },
+    Heap(Vec<f64>),
+}
+
+impl Default for ShewchukParts {
+    fn default() -> Self {
+        Self::Inline { buf: [0.0; 2], len: 0 }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 struct ShewchukBand {
-    parts: Vec<f64>,
+    parts: ShewchukParts,
 }
 
 impl ShewchukBand {
+    #[inline]
+    fn as_slice(&self) -> &[f64] {
+        match &self.parts {
+            ShewchukParts::Inline { buf, len } => &buf[..usize::from(*len)],
+            ShewchukParts::Heap(v) => v.as_slice(),
+        }
+    }
+
     fn add(&mut self, mut x: f64) {
         if x == 0.0 {
             return;
         }
-        let mut next = Vec::with_capacity(self.parts.len() + 1);
-        for &part in &self.parts {
-            let mut y = part;
-            if x.abs() < y.abs() {
-                std::mem::swap(&mut x, &mut y);
+        match &mut self.parts {
+            ShewchukParts::Inline { buf, len } => {
+                let n = usize::from(*len);
+                let mut write = 0usize;
+                for read in 0..n {
+                    let mut y = buf[read];
+                    // When `|x| == |y|`, IEEE-754 `x + y` is exact (`lost == 0.0`) regardless of swap order.
+                    // mutant-skip: replace < with <= in ShewchukBand::add
+                    if x.abs() < y.abs() {
+                        std::mem::swap(&mut x, &mut y);
+                    }
+                    let sum = x + y;
+                    let lost = y - (sum - x);
+                    if lost != 0.0 {
+                        buf[write] = lost;
+                        write += 1;
+                    }
+                    x = sum;
+                }
+                if x != 0.0 {
+                    if write < 2 {
+                        buf[write] = x;
+                        *len = (write + 1) as u8;
+                    } else {
+                        let mut v = Vec::with_capacity(4);
+                        v.extend_from_slice(&buf[..2]);
+                        v.push(x);
+                        self.parts = ShewchukParts::Heap(v);
+                    }
+                } else {
+                    *len = write as u8;
+                }
             }
-            let sum = x + y;
-            let lost = y - (sum - x);
-            if lost != 0.0 {
-                next.push(lost);
+            ShewchukParts::Heap(v) => {
+                let mut write = 0usize;
+                for read in 0..v.len() {
+                    let mut y = v[read];
+                    // When `|x| == |y|`, IEEE-754 `x + y` is exact (`lost == 0.0`) regardless of swap order.
+                    // mutant-skip: replace < with <= in ShewchukBand::add
+                    if x.abs() < y.abs() {
+                        std::mem::swap(&mut x, &mut y);
+                    }
+                    let sum = x + y;
+                    let lost = y - (sum - x);
+                    if lost != 0.0 {
+                        v[write] = lost;
+                        write += 1;
+                    }
+                    x = sum;
+                }
+                v.truncate(write);
+                if x != 0.0 {
+                    v.push(x);
+                }
             }
-            x = sum;
         }
-        if x != 0.0 {
-            next.push(x);
-        }
-        self.parts = next;
     }
 
     fn total(&self) -> f64 {
-        let mut parts = self.parts.iter().rev();
+        let mut parts = self.as_slice().iter().rev();
         let mut total = parts.next().copied().unwrap_or(0.0);
         let mut lost = 0.0;
         for &part in parts.by_ref() {
@@ -162,12 +222,12 @@ impl ExactSum {
     }
 
     fn try_total_raw(&self) -> f64 {
-        if self.high.parts.is_empty() {
+        if self.high.as_slice().is_empty() {
             return self.low.total();
         }
         let mut combined = self.high.clone();
         let mut tiny = ShewchukBand::default();
-        for &p in &self.low.parts {
+        for &p in self.low.as_slice() {
             if (p * EXACT_LOW_GUARD).is_normal() {
                 combined.add(p * EXACT_SCALE_DOWN);
             } else {
@@ -178,8 +238,8 @@ impl ExactSum {
         if mid == 0.0 {
             return tiny.total();
         }
-        if combined.parts.iter().all(|&p| (p * EXACT_SCALE_UP).is_finite()) {
-            for &p in &combined.parts {
+        if combined.as_slice().iter().all(|&p| (p * EXACT_SCALE_UP).is_finite()) {
+            for &p in combined.as_slice() {
                 tiny.add(p * EXACT_SCALE_UP);
             }
             return tiny.total();
@@ -945,6 +1005,48 @@ fn leiden_step_config(resolution: f64, seed: u64, step: usize) -> leiden_rs::Lei
     }
 }
 
+/// Candidate set filter for similarity analytics (`Jaccard` / `AdamicAdar`).
+#[derive(Debug, Clone, Copy)]
+pub enum SimilarityCandidates<'a> {
+    /// All entities in the store (respecting `GraphBuildOpts::include_trashed`).
+    Any,
+    /// All entities of a single `TypeId` (respecting `GraphBuildOpts::include_trashed`).
+    Type(TypeId),
+    /// An explicit pre-filtered set of candidate `EntityKey`s.
+    Set(&'a FxHashSet<EntityKey>),
+}
+
+/// Conservative per-entry heap accounting for the per-query entity metadata cache.
+const META_CACHE_ENTRY_BYTES: usize = 32;
+
+fn entity_meta_cached<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    key: EntityKey,
+    meta_cache: &mut FxHashMap<EntityKey, Option<(bool, TypeId)>>,
+    approx_bytes: &mut usize,
+    max_heap_bytes: usize,
+    on_entity_read: &mut dyn FnMut(EntityKey),
+) -> Result<Option<(bool, TypeId)>> {
+    if let Some(&cached) = meta_cache.get(&key) {
+        return Ok(cached);
+    }
+    *approx_bytes = approx_bytes.saturating_add(META_CACHE_ENTRY_BYTES);
+    if *approx_bytes > max_heap_bytes {
+        return Err(ElmdbError::new(ErrorCode::ResourceLimit, "similarity entity cache exceeds memory budget"));
+    }
+    on_entity_read(key);
+    let meta = match txn.get(dbs.entities, &key.to_ne_bytes())? {
+        None => None,
+        Some(raw) => {
+            let (hdr, _) = decode_row_header(raw)?;
+            Some((!hdr.is_trashed(), hdr.type_id))
+        }
+    };
+    meta_cache.insert(key, meta);
+    Ok(meta)
+}
+
 fn is_entity_live<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
@@ -964,34 +1066,105 @@ fn is_entity_live<R: KvRead>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn neighbors_set_tracked<R: KvRead>(
+fn is_entity_live_cached<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
+    key: EntityKey,
+    include_trashed: bool,
+    meta_cache: &mut FxHashMap<EntityKey, Option<(bool, TypeId)>>,
+    approx_bytes: &mut usize,
+    max_heap_bytes: usize,
+    on_entity_read: &mut dyn FnMut(EntityKey),
+) -> Result<bool> {
+    if include_trashed {
+        return Ok(true);
+    }
+    Ok(entity_meta_cached(txn, dbs, key, meta_cache, approx_bytes, max_heap_bytes, on_entity_read)?
+        .is_some_and(|(live, _)| live))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn candidate_matches<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    key: EntityKey,
+    candidates: SimilarityCandidates<'_>,
+    include_trashed: bool,
+    meta_cache: &mut FxHashMap<EntityKey, Option<(bool, TypeId)>>,
+    approx_bytes: &mut usize,
+    max_heap_bytes: usize,
+    on_entity_read: &mut dyn FnMut(EntityKey),
+) -> Result<bool> {
+    match candidates {
+        SimilarityCandidates::Any => {
+            if !include_trashed {
+                Ok(true)
+            } else {
+                Ok(entity_meta_cached(txn, dbs, key, meta_cache, approx_bytes, max_heap_bytes, on_entity_read)?
+                    .is_some())
+            }
+        }
+        SimilarityCandidates::Type(tid) => {
+            Ok(entity_meta_cached(txn, dbs, key, meta_cache, approx_bytes, max_heap_bytes, on_entity_read)?
+                .is_some_and(|(live, t)| t == tid && (include_trashed || live)))
+        }
+        SimilarityCandidates::Set(set) => Ok(set.contains(&key)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_neighbors_set_tracked<'a, R: KvRead, C: KvCursor<'a>>(
+    txn: &R,
+    dbs: &SystemDbs,
+    adj_cur: &mut C,
     node: EntityKey,
     rel_kinds: &[RelKindId],
     dir: EdgeDir,
     opts: &GraphBuildOpts<'_>,
+    meta_cache: &mut FxHashMap<EntityKey, Option<(bool, TypeId)>>,
+    approx_bytes: &mut usize,
     on_adj_read: &mut dyn FnMut(EntityKey, EdgeDir),
     on_entity_read: &mut dyn FnMut(EntityKey),
-) -> Result<FxHashSet<EntityKey>> {
+    out: &mut FxHashSet<EntityKey>,
+) -> Result<()> {
     check_cancel(opts.cancel)?;
     on_adj_read(node, dir);
-    let mut set = FxHashSet::default();
+    out.clear();
     if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
-        for (dst, _, _) in scan_adj_out_raw(txn, dbs, node, rel_kinds)? {
-            if is_entity_live(txn, dbs, dst, opts.include_trashed, on_entity_read)? {
-                set.insert(dst);
+        visit_adj_out_with_cursor(adj_cur, node, rel_kinds, |dst, _, _| {
+            if is_entity_live_cached(
+                txn,
+                dbs,
+                dst,
+                opts.include_trashed,
+                meta_cache,
+                approx_bytes,
+                opts.max_heap_bytes,
+                on_entity_read,
+            )? {
+                out.insert(dst);
             }
-        }
+            Ok(())
+        })?;
     }
     if matches!(dir, EdgeDir::In | EdgeDir::Both) {
-        for (src, _, _) in scan_adj_in_raw(txn, dbs, node, rel_kinds)? {
-            if is_entity_live(txn, dbs, src, opts.include_trashed, on_entity_read)? {
-                set.insert(src);
+        visit_adj_in_with_cursor(adj_cur, node, rel_kinds, |src, _, _| {
+            if is_entity_live_cached(
+                txn,
+                dbs,
+                src,
+                opts.include_trashed,
+                meta_cache,
+                approx_bytes,
+                opts.max_heap_bytes,
+                on_entity_read,
+            )? {
+                out.insert(src);
             }
-        }
+            Ok(())
+        })?;
     }
-    Ok(set)
+    Ok(())
 }
 
 /// #6 Jaccard similarity of `seed`'s neighborhood against every candidate entity sharing >= 1 neighbor.
@@ -1004,10 +1177,14 @@ pub fn jaccard_similar<R: KvRead>(
     seed: EntityKey,
     top_k: usize,
 ) -> Result<Vec<(EntityKey, f64)>> {
+    let filter = match candidates {
+        Some(set) => SimilarityCandidates::Set(set),
+        None => SimilarityCandidates::Any,
+    };
     jaccard_similar_tracked(
         txn,
         dbs,
-        candidates,
+        filter,
         rel_kinds,
         dir,
         seed,
@@ -1022,7 +1199,7 @@ pub fn jaccard_similar<R: KvRead>(
 pub fn jaccard_similar_tracked<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
-    candidates: Option<&FxHashSet<EntityKey>>,
+    candidates: SimilarityCandidates<'_>,
     rel_kinds: &[RelKindId],
     dir: EdgeDir,
     seed: EntityKey,
@@ -1034,10 +1211,36 @@ pub fn jaccard_similar_tracked<R: KvRead>(
     if top_k == 0 {
         return Ok(Vec::new());
     }
-    if !is_entity_live(txn, dbs, seed, opts.include_trashed, on_entity_read)? {
+    let mut meta_cache: FxHashMap<EntityKey, Option<(bool, TypeId)>> = FxHashMap::default();
+    let mut approx_bytes: usize = 0;
+    if !is_entity_live_cached(
+        txn,
+        dbs,
+        seed,
+        opts.include_trashed,
+        &mut meta_cache,
+        &mut approx_bytes,
+        opts.max_heap_bytes,
+        on_entity_read,
+    )? {
         return Ok(Vec::new());
     }
-    let seed_nbrs = neighbors_set_tracked(txn, dbs, seed, rel_kinds, dir, opts, on_adj_read, on_entity_read)?;
+    let mut adj_cur = txn.cursor(dbs.adj)?;
+    let mut seed_nbrs = FxHashSet::default();
+    fill_neighbors_set_tracked(
+        txn,
+        dbs,
+        &mut adj_cur,
+        seed,
+        rel_kinds,
+        dir,
+        opts,
+        &mut meta_cache,
+        &mut approx_bytes,
+        on_adj_read,
+        on_entity_read,
+        &mut seed_nbrs,
+    )?;
     if seed_nbrs.is_empty() {
         return Ok(Vec::new());
     }
@@ -1046,17 +1249,42 @@ pub fn jaccard_similar_tracked<R: KvRead>(
         EdgeDir::In => EdgeDir::Out,
         EdgeDir::Both => EdgeDir::Both,
     };
-    let mut approx_bytes = seed_nbrs.len().saturating_mul(16);
+    approx_bytes = approx_bytes.saturating_add(seed_nbrs.len().saturating_mul(16));
     if approx_bytes > opts.max_heap_bytes {
         return Err(ElmdbError::new(ErrorCode::ResourceLimit, "jaccard neighborhood exceeds memory budget"));
     }
     let mut shared_counts: FxHashMap<EntityKey, usize> = FxHashMap::default();
+    let mut scratch_nbrs: FxHashSet<EntityKey> = FxHashSet::default();
     for &mid in &seed_nbrs {
-        for other in neighbors_set_tracked(txn, dbs, mid, rel_kinds, rev_dir, opts, on_adj_read, on_entity_read)? {
+        fill_neighbors_set_tracked(
+            txn,
+            dbs,
+            &mut adj_cur,
+            mid,
+            rel_kinds,
+            rev_dir,
+            opts,
+            &mut meta_cache,
+            &mut approx_bytes,
+            on_adj_read,
+            on_entity_read,
+            &mut scratch_nbrs,
+        )?;
+        for &other in &scratch_nbrs {
             if other == seed {
                 continue;
             }
-            if candidates.is_some_and(|c| !c.contains(&other)) {
+            if !candidate_matches(
+                txn,
+                dbs,
+                other,
+                candidates,
+                opts.include_trashed,
+                &mut meta_cache,
+                &mut approx_bytes,
+                opts.max_heap_bytes,
+                on_entity_read,
+            )? {
                 continue;
             }
             let prev_len = shared_counts.len();
@@ -1072,7 +1300,21 @@ pub fn jaccard_similar_tracked<R: KvRead>(
     let mut out = Vec::with_capacity(shared_counts.len());
     let a = seed_nbrs.len();
     for (other, shared) in shared_counts {
-        let b = neighbors_set_tracked(txn, dbs, other, rel_kinds, dir, opts, on_adj_read, on_entity_read)?.len();
+        fill_neighbors_set_tracked(
+            txn,
+            dbs,
+            &mut adj_cur,
+            other,
+            rel_kinds,
+            dir,
+            opts,
+            &mut meta_cache,
+            &mut approx_bytes,
+            on_adj_read,
+            on_entity_read,
+            &mut scratch_nbrs,
+        )?;
+        let b = scratch_nbrs.len();
         let union = a.saturating_add(b).saturating_sub(shared);
         if union > 0 {
             out.push((other, (shared as f64) / (union as f64)));
@@ -1093,10 +1335,14 @@ pub fn adamic_adar_similar<R: KvRead>(
     seed: EntityKey,
     top_k: usize,
 ) -> Result<Vec<(EntityKey, f64)>> {
+    let filter = match candidates {
+        Some(set) => SimilarityCandidates::Set(set),
+        None => SimilarityCandidates::Any,
+    };
     adamic_adar_similar_tracked(
         txn,
         dbs,
-        candidates,
+        filter,
         rel_kinds,
         dir,
         seed,
@@ -1111,7 +1357,7 @@ pub fn adamic_adar_similar<R: KvRead>(
 pub fn adamic_adar_similar_tracked<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
-    candidates: Option<&FxHashSet<EntityKey>>,
+    candidates: SimilarityCandidates<'_>,
     rel_kinds: &[RelKindId],
     dir: EdgeDir,
     seed: EntityKey,
@@ -1123,38 +1369,87 @@ pub fn adamic_adar_similar_tracked<R: KvRead>(
     if top_k == 0 {
         return Ok(Vec::new());
     }
-    if !is_entity_live(txn, dbs, seed, opts.include_trashed, on_entity_read)? {
+    let mut meta_cache: FxHashMap<EntityKey, Option<(bool, TypeId)>> = FxHashMap::default();
+    let mut approx_bytes: usize = 0;
+    if !is_entity_live_cached(
+        txn,
+        dbs,
+        seed,
+        opts.include_trashed,
+        &mut meta_cache,
+        &mut approx_bytes,
+        opts.max_heap_bytes,
+        on_entity_read,
+    )? {
         return Ok(Vec::new());
     }
-    let seed_nbrs = neighbors_set_tracked(txn, dbs, seed, rel_kinds, dir, opts, on_adj_read, on_entity_read)?;
-    if seed_nbrs.is_empty() {
+    let mut adj_cur = txn.cursor(dbs.adj)?;
+    let mut scratch_nbrs = FxHashSet::default();
+    fill_neighbors_set_tracked(
+        txn,
+        dbs,
+        &mut adj_cur,
+        seed,
+        rel_kinds,
+        dir,
+        opts,
+        &mut meta_cache,
+        &mut approx_bytes,
+        on_adj_read,
+        on_entity_read,
+        &mut scratch_nbrs,
+    )?;
+    if scratch_nbrs.is_empty() {
         return Ok(Vec::new());
     }
     // Sort `seed_nbrs` ascending by EntityKey so floating-point accumulation order is 100% deterministic!
-    let mut sorted_mids: Vec<EntityKey> = seed_nbrs.into_iter().collect();
+    let mut sorted_mids: Vec<EntityKey> = scratch_nbrs.iter().copied().collect();
     sorted_mids.sort_unstable();
     let rev_dir = match dir {
         EdgeDir::Out => EdgeDir::In,
         EdgeDir::In => EdgeDir::Out,
         EdgeDir::Both => EdgeDir::Both,
     };
-    let mut approx_bytes = sorted_mids.len().saturating_mul(16);
+    approx_bytes = approx_bytes.saturating_add(sorted_mids.len().saturating_mul(16));
     if approx_bytes > opts.max_heap_bytes {
         return Err(ElmdbError::new(ErrorCode::ResourceLimit, "adamic-adar neighborhood exceeds memory budget"));
     }
     let mut scores: FxHashMap<EntityKey, ExactSum> = FxHashMap::default();
     for mid in sorted_mids {
-        let peers = neighbors_set_tracked(txn, dbs, mid, rel_kinds, rev_dir, opts, on_adj_read, on_entity_read)?;
-        let deg = peers.len();
+        fill_neighbors_set_tracked(
+            txn,
+            dbs,
+            &mut adj_cur,
+            mid,
+            rel_kinds,
+            rev_dir,
+            opts,
+            &mut meta_cache,
+            &mut approx_bytes,
+            on_adj_read,
+            on_entity_read,
+            &mut scratch_nbrs,
+        )?;
+        let deg = scratch_nbrs.len();
         if deg < 2 {
             continue;
         }
         let contrib = 1.0 / libm::log(deg as f64);
-        for other in peers {
+        for &other in &scratch_nbrs {
             if other == seed {
                 continue;
             }
-            if candidates.is_some_and(|c| !c.contains(&other)) {
+            if !candidate_matches(
+                txn,
+                dbs,
+                other,
+                candidates,
+                opts.include_trashed,
+                &mut meta_cache,
+                &mut approx_bytes,
+                opts.max_heap_bytes,
+                on_entity_read,
+            )? {
                 continue;
             }
             let prev_len = scores.len();
@@ -1364,5 +1659,395 @@ mod phase2_graph_tests {
             low_res,
             high_res
         );
+    }
+
+    #[test]
+    fn shewchuk_band_in_place_add_is_exact_and_reuses_capacity() {
+        // Inline fast path stays stack-allocated for 1-2 non-overlapping parts (and cancels cleanly).
+        let tiny = 0.5_f64.powi(60);
+        let mut small = ShewchukBand::default();
+        small.add(1.0);
+        small.add(tiny);
+        assert!(matches!(small.parts, ShewchukParts::Inline { len: 2, .. }));
+        small.add(-1.0);
+        assert_eq!(small.total(), tiny);
+        assert!(matches!(small.parts, ShewchukParts::Inline { len: 1, .. }));
+        small.add(-tiny);
+        assert_eq!(small.total(), 0.0);
+        assert!(matches!(small.parts, ShewchukParts::Inline { len: 0, .. }));
+
+        // Spill to heap on 3rd non-overlapping scale and exact multi-scale cancellation:
+        // 1e16 + 1.0 + 1e-16 + 2.5e-16 - 1e16 - 1.0 + 1e-16 == 4.5e-16 exactly!
+        let mut band = ShewchukBand::default();
+        let terms = [1e16, 1.0, 1e-16, 2.5e-16, -1e16, -1.0, 0.0, 1e-16];
+        for &t in &terms {
+            band.add(t);
+        }
+        assert!(matches!(band.parts, ShewchukParts::Heap(_)));
+        assert_eq!(band.total(), 4.5e-16);
+
+        // Order independence across 64 real Adamic-Adar terms (stays inline with zero heap allocs
+        // for the first pass, and once spilled to Heap reuses its buffer without reallocating).
+        let mut a = ExactSum::default();
+        let mut b = ExactSum::default();
+        let seq: Vec<f64> = (1..=64).map(|i| 1.0 / libm::log((i + 1) as f64)).collect();
+        for &v in &seq {
+            assert!(a.add(v));
+        }
+        assert!(matches!(a.low.parts, ShewchukParts::Inline { .. }));
+        for &v in &seq {
+            assert!(a.add(v));
+        }
+        for &v in seq.iter().rev().chain(seq.iter().rev()) {
+            assert!(b.add(v));
+        }
+        assert_eq!(a.try_total().map(f64::to_bits), b.try_total().map(f64::to_bits));
+
+        let ptr_before = match &band.parts {
+            ShewchukParts::Heap(v) => v.as_ptr(),
+            ShewchukParts::Inline { .. } => panic!("expected heap band"),
+        };
+        band.add(1.0);
+        band.add(-1.0);
+        let ptr_after = match &band.parts {
+            ShewchukParts::Heap(v) => v.as_ptr(),
+            ShewchukParts::Inline { .. } => panic!("expected heap band"),
+        };
+        assert_eq!(ptr_before, ptr_after, "heap ShewchukBand must update in-place without reallocating");
+    }
+
+    #[test]
+    fn similarity_any_include_trashed_skips_missing_entity_and_enforces_meta_cache_budget() {
+        use elmdb_engine::{PackedRow, RelKey, RowHeader};
+        use elmdb_sim::{SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DurabilityGate, DurabilityMode, GatedWriteTxn};
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x66; 16]));
+        let (gate, _) =
+            DurabilityGate::open(store, vfs, PathBuf::from("/sim-sim-missing"), DurabilityMode::Unsafe).unwrap();
+        let mut txn = gate.begin_write().unwrap();
+        let dbs = SystemDbs::open_or_create(&mut txn).unwrap();
+
+        fn put_entity(txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>, dbs: &SystemDbs, ek: u64) {
+            let row = PackedRow {
+                header: RowHeader {
+                    type_id: TypeId(1),
+                    flags: 0,
+                    field_count: 0,
+                    ext_id: format!("e{ek}"),
+                    updated_seq: 1,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    trashed_at_ms: 0,
+                },
+                fields: BTreeMap::new(),
+                extra: BTreeMap::new(),
+            };
+            let raw = elmdb_engine::row::encode_row(&row).unwrap().row_bytes;
+            txn.put(dbs.entities, &EntityKey(ek).to_ne_bytes(), &raw).unwrap();
+        }
+        fn put_adj(
+            txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>,
+            dbs: &SystemDbs,
+            tag: u8,
+            owner: u64,
+            peer: u64,
+            rk: u64,
+        ) {
+            let mut k = [0u8; 19];
+            k[0] = tag;
+            k[1..9].copy_from_slice(&EntityKey(owner).to_be_bytes());
+            k[9..11].copy_from_slice(&RelKindId(1).0.to_be_bytes());
+            k[11..19].copy_from_slice(&RelKey(rk).to_be_bytes());
+            let mut v = [0u8; 16];
+            v[0..8].copy_from_slice(&EntityKey(peer).to_be_bytes());
+            v[8..16].copy_from_slice(&1.0f64.to_bits().to_le_bytes());
+            txn.put(dbs.adj, &k, &v).unwrap();
+        }
+
+        // Live entities 1 (seed), 2 (mid), 3 (valid candidate), 4 (3-hop neighbor of 3).
+        for ek in [1, 2, 3, 4] {
+            put_entity(&mut txn, &dbs, ek);
+        }
+        // Edges: 1 -> 2, 3 -> 2, 3 -> 4, plus dangling 99 -> 2 where 99 is absent from `dbs.entities`.
+        const TAG_ADJ_OUT: u8 = 0x01;
+        const TAG_ADJ_IN: u8 = 0x02;
+        put_adj(&mut txn, &dbs, TAG_ADJ_OUT, 1, 2, 1);
+        put_adj(&mut txn, &dbs, TAG_ADJ_IN, 2, 1, 1);
+        put_adj(&mut txn, &dbs, TAG_ADJ_OUT, 3, 2, 2);
+        put_adj(&mut txn, &dbs, TAG_ADJ_IN, 2, 3, 2);
+        put_adj(&mut txn, &dbs, TAG_ADJ_OUT, 3, 4, 3);
+        put_adj(&mut txn, &dbs, TAG_ADJ_IN, 4, 3, 3);
+        put_adj(&mut txn, &dbs, TAG_ADJ_OUT, 99, 2, 4);
+        put_adj(&mut txn, &dbs, TAG_ADJ_IN, 2, 99, 4);
+        txn.commit().unwrap();
+
+        let ro = gate.begin_read().unwrap();
+        // With `SimilarityCandidates::Any` + `include_trashed: true`, dangling entity 99 must be excluded.
+        let opts_inc = GraphBuildOpts { include_trashed: true, ..GraphBuildOpts::default() };
+        let j = jaccard_similar_tracked(
+            &ro,
+            &dbs,
+            SimilarityCandidates::Any,
+            &[],
+            EdgeDir::Out,
+            EntityKey(1),
+            10,
+            &opts_inc,
+            &mut |_, _| {},
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(j.iter().map(|&(k, _)| k).collect::<Vec<_>>(), vec![EntityKey(3)]);
+        let aa = adamic_adar_similar_tracked(
+            &ro,
+            &dbs,
+            SimilarityCandidates::Any,
+            &[],
+            EdgeDir::Out,
+            EntityKey(1),
+            10,
+            &opts_inc,
+            &mut |_, _| {},
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(aa.iter().map(|&(k, _)| k).collect::<Vec<_>>(), vec![EntityKey(3)]);
+
+        // Exact boundary checks for `entity_meta_cached` (32 B), neighborhood (16 B), and candidate maps (32/48 B):
+        // Isolated seed 4 (0 outgoing edges) inserts exactly 1 meta_cache entry = 32 B.
+        let exact_meta = GraphBuildOpts { max_heap_bytes: 32, ..GraphBuildOpts::default() };
+        assert!(
+            jaccard_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Any,
+                &[],
+                EdgeDir::Out,
+                EntityKey(4),
+                10,
+                &exact_meta,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let under_meta = GraphBuildOpts { max_heap_bytes: 31, ..GraphBuildOpts::default() };
+        assert_eq!(
+            jaccard_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Any,
+                &[],
+                EdgeDir::Out,
+                EntityKey(4),
+                10,
+                &under_meta,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ResourceLimit
+        );
+
+        // Tight heap budget on multi-hop seed 1: 48 B allows 1 meta_cache entry (32 B) but fails on the 2nd (64 B).
+        let tight = GraphBuildOpts { max_heap_bytes: 48, ..GraphBuildOpts::default() };
+        assert_eq!(
+            jaccard_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Any,
+                &[],
+                EdgeDir::Out,
+                EntityKey(1),
+                10,
+                &tight,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ResourceLimit
+        );
+        assert_eq!(
+            adamic_adar_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Any,
+                &[],
+                EdgeDir::Out,
+                EntityKey(1),
+                10,
+                &tight,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ResourceLimit
+        );
+
+        // Exact neighborhood (16 B) and candidate map (32 B Jaccard / 48 B Adamic-Adar) boundaries
+        // with `include_trashed: true` + `SimilarityCandidates::Set` (0 meta_cache entries).
+        let empty_set: FxHashSet<EntityKey> = FxHashSet::default();
+        let cand_set: FxHashSet<EntityKey> = FxHashSet::from_iter([EntityKey(3)]);
+        let nb_ok = GraphBuildOpts { include_trashed: true, max_heap_bytes: 16, ..GraphBuildOpts::default() };
+        let nb_err = GraphBuildOpts { include_trashed: true, max_heap_bytes: 15, ..GraphBuildOpts::default() };
+        assert!(
+            jaccard_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Set(&empty_set),
+                &[],
+                EdgeDir::Out,
+                EntityKey(1),
+                10,
+                &nb_ok,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(
+            jaccard_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Set(&empty_set),
+                &[],
+                EdgeDir::Out,
+                EntityKey(1),
+                10,
+                &nb_err,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ResourceLimit
+        );
+        assert!(
+            adamic_adar_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Set(&empty_set),
+                &[],
+                EdgeDir::Out,
+                EntityKey(1),
+                10,
+                &nb_ok,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(
+            adamic_adar_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Set(&empty_set),
+                &[],
+                EdgeDir::Out,
+                EntityKey(1),
+                10,
+                &nb_err,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ResourceLimit
+        );
+
+        let j_ok = GraphBuildOpts { include_trashed: true, max_heap_bytes: 48, ..GraphBuildOpts::default() };
+        let j_err = GraphBuildOpts { include_trashed: true, max_heap_bytes: 47, ..GraphBuildOpts::default() };
+        assert_eq!(
+            jaccard_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Set(&cand_set),
+                &[],
+                EdgeDir::Out,
+                EntityKey(1),
+                10,
+                &j_ok,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        assert_eq!(
+            jaccard_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Set(&cand_set),
+                &[],
+                EdgeDir::Out,
+                EntityKey(1),
+                10,
+                &j_err,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ResourceLimit
+        );
+
+        let aa_ok = GraphBuildOpts { include_trashed: true, max_heap_bytes: 64, ..GraphBuildOpts::default() };
+        let aa_err = GraphBuildOpts { include_trashed: true, max_heap_bytes: 63, ..GraphBuildOpts::default() };
+        assert_eq!(
+            adamic_adar_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Set(&cand_set),
+                &[],
+                EdgeDir::Out,
+                EntityKey(1),
+                10,
+                &aa_ok,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        assert_eq!(
+            adamic_adar_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Set(&cand_set),
+                &[],
+                EdgeDir::Out,
+                EntityKey(1),
+                10,
+                &aa_err,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ResourceLimit
+        );
+
+        // Exercise convenience wrappers `jaccard_similar` and `adamic_adar_similar` (`None` & `Some`).
+        let j_none = jaccard_similar(&ro, &dbs, None, &[], EdgeDir::Out, EntityKey(1), 10).unwrap();
+        let j_some = jaccard_similar(&ro, &dbs, Some(&cand_set), &[], EdgeDir::Out, EntityKey(1), 10).unwrap();
+        assert_eq!(j_none.iter().map(|&(k, _)| k).collect::<Vec<_>>(), vec![EntityKey(3)]);
+        assert_eq!(j_some, j_none);
+
+        let aa_none = adamic_adar_similar(&ro, &dbs, None, &[], EdgeDir::Out, EntityKey(1), 10).unwrap();
+        let aa_some = adamic_adar_similar(&ro, &dbs, Some(&cand_set), &[], EdgeDir::Out, EntityKey(1), 10).unwrap();
+        assert_eq!(aa_none.iter().map(|&(k, _)| k).collect::<Vec<_>>(), vec![EntityKey(3)]);
+        assert_eq!(aa_some, aa_none);
     }
 }

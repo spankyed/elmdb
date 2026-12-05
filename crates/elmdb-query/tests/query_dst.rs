@@ -4,9 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use elmdb_engine::{
-    Cardinality, CompiledSchema, Engine, EntityKey, FieldId, FieldMask, IndexId, RawEndpoint, RawField, RawFieldKind,
-    RawIndex, RawIndexKind, RawRelation, RawSchema, RawType, RelKindId, TypeId, read_packed_row, scan_adj_in_raw,
-    scan_adj_out_raw,
+    Cardinality, CompiledSchema, Engine, EntityKey, FieldId, FieldMask, IndexId, PackedEdge, RawEndpoint, RawField,
+    RawFieldKind, RawIndex, RawIndexKind, RawRelation, RawSchema, RawType, RelKey, RelKindId, TypeId, read_packed_row,
 };
 use elmdb_lmdb::{LmdbConfig, LmdbStore};
 use elmdb_projections::{BuildPolicy, ProjectionRegistry, rank};
@@ -253,16 +252,29 @@ fn oracle_eval_expr<R: KvRead>(
         FilterExpr::IsNull(f) => matches!(row_fields.get(f), None | Some(CanonicalValue::Null)),
         FilterExpr::IsPresent(f) => !matches!(row_fields.get(f), None | Some(CanonicalValue::Null)),
         FilterExpr::HasLink { rel_kinds, dir, target } => {
-            let mut edges = Vec::new();
-            match dir {
-                EdgeDir::Out => edges.extend(scan_adj_out_raw(txn, dbs, ek, rel_kinds).unwrap()),
-                EdgeDir::In => edges.extend(scan_adj_in_raw(txn, dbs, ek, rel_kinds).unwrap()),
-                EdgeDir::Both => {
-                    edges.extend(scan_adj_out_raw(txn, dbs, ek, rel_kinds).unwrap());
-                    edges.extend(scan_adj_in_raw(txn, dbs, ek, rel_kinds).unwrap());
+            // Read primary `dbs.relations` directly so the oracle stays independent of `adj` scans.
+            let mut cur = txn.cursor(dbs.relations).unwrap();
+            let mut entry = cur.first().unwrap();
+            let mut matched = false;
+            while let Some((k, v)) = entry {
+                let rk = RelKey::from_ne_bytes(k.try_into().expect("8-byte RelKey"));
+                let edge = PackedEdge::decode(rk, v).unwrap();
+                let kind_ok = rel_kinds.is_empty() || rel_kinds.contains(&edge.kind);
+                if kind_ok {
+                    let out_hit = matches!(dir, EdgeDir::Out | EdgeDir::Both)
+                        && edge.src == ek
+                        && target.is_none_or(|t| t == edge.dst);
+                    let in_hit = matches!(dir, EdgeDir::In | EdgeDir::Both)
+                        && edge.dst == ek
+                        && target.is_none_or(|t| t == edge.src);
+                    if out_hit || in_hit {
+                        matched = true;
+                        break;
+                    }
                 }
+                entry = cur.next().unwrap();
             }
-            edges.into_iter().any(|(other, _, _)| target.is_none_or(|t| t == other))
+            matched
         }
         FilterExpr::And(parts) => parts.iter().all(|p| oracle_eval_expr(txn, dbs, ek, row_fields, p)),
         FilterExpr::Or(parts) => parts.iter().any(|p| oracle_eval_expr(txn, dbs, ek, row_fields, p)),
@@ -4675,6 +4687,455 @@ fn stack3_exact_sum_covering_overflow_leiden_cancel_limits_and_plan_cache_consum
     assert!(r2.explain.plan_cache_hit);
     assert_eq!(r1.result, r2.result);
     assert!(qe.cache_stats().hits >= 1);
+}
+
+#[test]
+fn similarity_type_and_all_entities_fast_paths_match_unoptimized_and_record_reads() {
+    use elmdb_query::ExecMode;
+
+    let (engine, _reg, ids) = open_sim(BuildPolicy::EagerInSchemaChange);
+    let qe = QueryEngine::default();
+    engine
+        .execute_batch(&[
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("n1".into()),
+                fields: vec![("title".into(), CanonicalValue::String("n1".into()))],
+            },
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("n2".into()),
+                fields: vec![("title".into(), CanonicalValue::String("n2".into()))],
+            },
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("n3".into()),
+                fields: vec![("title".into(), CanonicalValue::String("n3".into()))],
+            },
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("n_trash".into()),
+                fields: vec![("title".into(), CanonicalValue::String("nt".into()))],
+            },
+            WireOp::Create {
+                type_name: "Author".into(),
+                external_id: Some("a1".into()),
+                fields: vec![("name".into(), CanonicalValue::String("Ada".into()))],
+            },
+            WireOp::Create {
+                type_name: "Author".into(),
+                external_id: Some("a2".into()),
+                fields: vec![("name".into(), CanonicalValue::String("Grace".into()))],
+            },
+            // n1, n2, n_trash all link to a1 (AUTHORED_BY), and n1, n2, n3 cite each other.
+            WireOp::Link {
+                rel_kind: "AUTHORED_BY".into(),
+                source: EntityTarget::ExternalId("n1".into()),
+                target: EntityTarget::ExternalId("a1".into()),
+                weight: None,
+                info: None,
+            },
+            WireOp::Link {
+                rel_kind: "AUTHORED_BY".into(),
+                source: EntityTarget::ExternalId("n2".into()),
+                target: EntityTarget::ExternalId("a1".into()),
+                weight: None,
+                info: None,
+            },
+            WireOp::Link {
+                rel_kind: "AUTHORED_BY".into(),
+                source: EntityTarget::ExternalId("n_trash".into()),
+                target: EntityTarget::ExternalId("a1".into()),
+                weight: None,
+                info: None,
+            },
+            WireOp::Link {
+                rel_kind: "AUTHORED_BY".into(),
+                source: EntityTarget::ExternalId("n2".into()),
+                target: EntityTarget::ExternalId("a2".into()),
+                weight: None,
+                info: None,
+            },
+            WireOp::Link {
+                rel_kind: "CITES".into(),
+                source: EntityTarget::ExternalId("n1".into()),
+                target: EntityTarget::ExternalId("n3".into()),
+                weight: None,
+                info: None,
+            },
+            WireOp::Link {
+                rel_kind: "CITES".into(),
+                source: EntityTarget::ExternalId("n2".into()),
+                target: EntityTarget::ExternalId("n3".into()),
+                weight: None,
+                info: None,
+            },
+            WireOp::Trash { target: EntityTarget::ExternalId("n_trash".into()) },
+        ])
+        .unwrap();
+
+    let n1 = engine.get_row("n1").unwrap().unwrap().key;
+    let a1 = engine.get_row("a1").unwrap().unwrap().key;
+    let author_type = engine.schema().type_by_name("Author").unwrap().id;
+
+    let sources = vec![
+        SourceSpec::Type { type_id: ids.note_type, include_trashed: false },
+        SourceSpec::Type { type_id: ids.note_type, include_trashed: true },
+        SourceSpec::Type { type_id: author_type, include_trashed: false },
+        SourceSpec::AllEntities { include_trashed: false },
+        SourceSpec::AllEntities { include_trashed: true },
+    ];
+    for src in &sources {
+        for seed in [n1, a1] {
+            for spec in [
+                GraphAnalyzeSpec::Jaccard { rel_kinds: vec![], dir: EdgeDir::Both, seed, top_k: 10 },
+                GraphAnalyzeSpec::AdamicAdar { rel_kinds: vec![], dir: EdgeDir::Both, seed, top_k: 10 },
+            ] {
+                let plan = LogicalPlan::new(LogicalNode::GraphAnalyze {
+                    input: Box::new(LogicalNode::Source(src.clone())),
+                    spec,
+                });
+                let opt = qe.execute(&engine, &plan, ExecBudgets::default()).unwrap();
+                let raw = qe
+                    .execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
+                    .unwrap();
+                assert_eq!(opt.result, raw.result, "mismatch for src={src:?} seed={seed:?}");
+                assert_eq!(
+                    opt.explain.batches_pulled, 0,
+                    "Type/AllEntities similarity fast path must skip full candidate scan for src={src:?}"
+                );
+                assert!(raw.explain.batches_pulled > 0, "ForceUnoptimizedScan must scan candidates for src={src:?}");
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct SimRec {
+        type_scans: Vec<TypeId>,
+        all_entities: usize,
+        adjs: usize,
+        entities: usize,
+    }
+    impl QueryReadRecorder for SimRec {
+        fn is_noop(&self) -> bool {
+            false
+        }
+        fn record_type_scan(&mut self, type_id: TypeId) {
+            self.type_scans.push(type_id);
+        }
+        fn record_all_entities(&mut self) {
+            self.all_entities += 1;
+        }
+        fn record_edge_adj(&mut self, _node: EntityKey, _rel_kinds: &[RelKindId], _dir: EdgeDir) {
+            self.adjs += 1;
+        }
+        fn record_point_entity(&mut self, _key: EntityKey, _fields: &elmdb_engine::FieldMask) {
+            self.entities += 1;
+        }
+    }
+    let mut rec_type = SimRec::default();
+    let p_type = LogicalPlan::new(LogicalNode::GraphAnalyze {
+        input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: ids.note_type, include_trashed: false })),
+        spec: GraphAnalyzeSpec::AdamicAdar { rel_kinds: vec![], dir: EdgeDir::Both, seed: n1, top_k: 10 },
+    });
+    qe.execute_tracked(&engine, &p_type, ExecBudgets::default(), &mut rec_type).unwrap();
+    assert_eq!(rec_type.type_scans, vec![ids.note_type]);
+    assert!(rec_type.adjs > 0 && rec_type.entities > 0);
+
+    let mut rec_all = SimRec::default();
+    let p_all = LogicalPlan::new(LogicalNode::GraphAnalyze {
+        input: Box::new(LogicalNode::Source(SourceSpec::AllEntities { include_trashed: false })),
+        spec: GraphAnalyzeSpec::Jaccard { rel_kinds: vec![], dir: EdgeDir::Both, seed: n1, top_k: 10 },
+    });
+    qe.execute_tracked(&engine, &p_all, ExecBudgets::default(), &mut rec_all).unwrap();
+    assert_eq!(rec_all.all_entities, 1);
+    assert!(rec_all.adjs > 0 && rec_all.entities > 0);
+}
+
+#[test]
+fn similarity_matches_independent_relations_oracle_across_random_graphs() {
+    use elmdb_query::ExecMode;
+
+    // Small deterministic SplitMix64 PRNG so seeded graphs are 100% reproducible.
+    struct Rng(u64);
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn usize(&mut self, upper: usize) -> usize {
+            (self.next_u64() as usize) % upper
+        }
+    }
+
+    let mut rng = Rng(0x51A1_1A21_7E57_2026);
+    for graph_idx in 0..10usize {
+        let (engine, _reg, ids) = open_sim(BuildPolicy::EagerInSchemaChange);
+        let qe = QueryEngine::default();
+        let author_type = engine.schema().type_by_name("Author").unwrap().id;
+        let cites_id = engine.schema().relation_by_name("CITES").unwrap().id;
+        let authored_id = engine.schema().relation_by_name("AUTHORED_BY").unwrap().id;
+
+        let n_notes = 6 + rng.usize(6);
+        let n_authors = 3 + rng.usize(4);
+        let mut ops = Vec::new();
+        let mut note_ids = Vec::new();
+        let mut author_ids = Vec::new();
+        for i in 0..n_notes {
+            let ext = format!("n{i}");
+            ops.push(WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some(ext.clone()),
+                fields: vec![("title".into(), CanonicalValue::String(ext.clone()))],
+            });
+            note_ids.push(ext);
+        }
+        for i in 0..n_authors {
+            let ext = format!("a{i}");
+            ops.push(WireOp::Create {
+                type_name: "Author".into(),
+                external_id: Some(ext.clone()),
+                fields: vec![("name".into(), CanonicalValue::String(ext.clone()))],
+            });
+            author_ids.push(ext);
+        }
+        let n_edges = 14 + rng.usize(24);
+        for _ in 0..n_edges {
+            if rng.usize(2) == 0 {
+                // CITES: Note -> Note (including self-loops and duplicate edges!).
+                let s = &note_ids[rng.usize(n_notes)];
+                let t = &note_ids[rng.usize(n_notes)];
+                ops.push(WireOp::Link {
+                    rel_kind: "CITES".into(),
+                    source: EntityTarget::ExternalId(s.clone()),
+                    target: EntityTarget::ExternalId(t.clone()),
+                    weight: Some((1.0 + (rng.usize(5) as f64) * 0.5).to_bits()),
+                    info: None,
+                });
+            } else {
+                // AUTHORED_BY: Note -> Author (including duplicate edges!).
+                let s = &note_ids[rng.usize(n_notes)];
+                let t = &author_ids[rng.usize(n_authors)];
+                ops.push(WireOp::Link {
+                    rel_kind: "AUTHORED_BY".into(),
+                    source: EntityTarget::ExternalId(s.clone()),
+                    target: EntityTarget::ExternalId(t.clone()),
+                    weight: None,
+                    info: None,
+                });
+            }
+        }
+        // Trash a couple of entities so trashed/live filtering is exercised.
+        let trash_n = note_ids[rng.usize(n_notes)].clone();
+        let trash_a = author_ids[rng.usize(n_authors)].clone();
+        ops.push(WireOp::Trash { target: EntityTarget::ExternalId(trash_n) });
+        ops.push(WireOp::Trash { target: EntityTarget::ExternalId(trash_a) });
+        engine.execute_batch(&ops).unwrap();
+
+        // Snapshot primary `dbs.entities` and `dbs.relations` directly — zero `adj` / `graph.rs` code!
+        let (ro, _schema) = engine.begin_read_pinned().unwrap();
+        let mut entity_meta: BTreeMap<EntityKey, (bool, TypeId)> = BTreeMap::new();
+        {
+            let mut cur = ro.cursor(engine.dbs().entities).unwrap();
+            let mut entry = cur.first().unwrap();
+            while let Some((k, v)) = entry {
+                let ek = EntityKey::from_ne_bytes(k.try_into().expect("8-byte EntityKey"));
+                let (hdr, _) = elmdb_engine::row::decode_row_header(v).unwrap();
+                entity_meta.insert(ek, (!hdr.is_trashed(), hdr.type_id));
+                entry = cur.next().unwrap();
+            }
+        }
+        let mut raw_edges: Vec<PackedEdge> = Vec::new();
+        {
+            let mut cur = ro.cursor(engine.dbs().relations).unwrap();
+            let mut entry = cur.first().unwrap();
+            while let Some((k, v)) = entry {
+                let rk = RelKey::from_ne_bytes(k.try_into().expect("8-byte RelKey"));
+                raw_edges.push(PackedEdge::decode(rk, v).unwrap());
+                entry = cur.next().unwrap();
+            }
+        }
+        drop(ro);
+
+        // Standalone textbook Shewchuk grow-expansion on a Vec<f64> (independent of `graph.rs`'s `ExactSum`).
+        fn oracle_sum(vals: &[f64]) -> f64 {
+            let mut exp: Vec<f64> = Vec::new();
+            for &x in vals {
+                let mut q = x;
+                let mut next = Vec::with_capacity(exp.len() + 1);
+                for &e in &exp {
+                    let s = q + e;
+                    let b_virt = s - q;
+                    let a_virt = s - b_virt;
+                    let b_err = e - b_virt;
+                    let a_err = q - a_virt;
+                    let err = a_err + b_err;
+                    if err != 0.0 {
+                        next.push(err);
+                    }
+                    q = s;
+                }
+                if q != 0.0 {
+                    next.push(q);
+                }
+                exp = next;
+            }
+            let mut acc = 0.0;
+            for &e in &exp {
+                acc += e;
+            }
+            acc
+        }
+
+        let all_keys: Vec<EntityKey> = entity_meta.keys().copied().collect();
+        let subset_keys: Vec<EntityKey> = all_keys.iter().copied().step_by(2).collect();
+
+        let oracle_neighbors = |node: EntityKey, kinds: &[RelKindId], dir: EdgeDir, inc_trashed: bool| {
+            let mut set = BTreeSet::new();
+            for e in &raw_edges {
+                if !kinds.is_empty() && !kinds.contains(&e.kind) {
+                    continue;
+                }
+                if matches!(dir, EdgeDir::Out | EdgeDir::Both)
+                    && e.src == node
+                    && let Some(&(live, _)) = entity_meta.get(&e.dst)
+                    && (inc_trashed || live)
+                {
+                    set.insert(e.dst);
+                }
+                if matches!(dir, EdgeDir::In | EdgeDir::Both)
+                    && e.dst == node
+                    && let Some(&(live, _)) = entity_meta.get(&e.src)
+                    && (inc_trashed || live)
+                {
+                    set.insert(e.src);
+                }
+            }
+            set
+        };
+
+        let oracle_candidates = |src: &SourceSpec| -> BTreeSet<EntityKey> {
+            match src {
+                SourceSpec::Type { type_id, include_trashed } => entity_meta
+                    .iter()
+                    .filter(|&(_, &(live, tid))| tid == *type_id && (*include_trashed || live))
+                    .map(|(&ek, _)| ek)
+                    .collect(),
+                SourceSpec::AllEntities { include_trashed } => {
+                    entity_meta.iter().filter(|&(_, &(live, _))| *include_trashed || live).map(|(&ek, _)| ek).collect()
+                }
+                SourceSpec::LiteralKeys(keys) => keys.iter().copied().collect(),
+                _ => unreachable!(),
+            }
+        };
+
+        let sources = vec![
+            SourceSpec::Type { type_id: ids.note_type, include_trashed: false },
+            SourceSpec::Type { type_id: ids.note_type, include_trashed: true },
+            SourceSpec::Type { type_id: author_type, include_trashed: false },
+            SourceSpec::AllEntities { include_trashed: false },
+            SourceSpec::AllEntities { include_trashed: true },
+            SourceSpec::LiteralKeys(subset_keys),
+        ];
+        let kind_sets = [vec![], vec![cites_id], vec![authored_id], vec![cites_id, cites_id]];
+        let seeds = [all_keys[0], all_keys[all_keys.len() / 2], *all_keys.last().unwrap()];
+
+        for src in &sources {
+            let inc_trashed = matches!(
+                src,
+                SourceSpec::Type { include_trashed: true, .. } | SourceSpec::AllEntities { include_trashed: true }
+            );
+            let cand_set = oracle_candidates(src);
+            for &seed in &seeds {
+                let seed_live = entity_meta.get(&seed).is_some_and(|&(live, _)| inc_trashed || live);
+                for &dir in &[EdgeDir::Out, EdgeDir::In, EdgeDir::Both] {
+                    let rev_dir = match dir {
+                        EdgeDir::Out => EdgeDir::In,
+                        EdgeDir::In => EdgeDir::Out,
+                        EdgeDir::Both => EdgeDir::Both,
+                    };
+                    for kinds in &kind_sets {
+                        for &top_k in &[1usize, 3, 100] {
+                            // Independent naive Jaccard + Adamic-Adar directly from `raw_edges`.
+                            let mut exp_j: Vec<(EntityKey, f64)> = Vec::new();
+                            let mut exp_aa: Vec<(EntityKey, f64)> = Vec::new();
+                            if seed_live {
+                                let seed_nbrs = oracle_neighbors(seed, kinds, dir, inc_trashed);
+                                if !seed_nbrs.is_empty() {
+                                    let mut shared_counts: BTreeMap<EntityKey, usize> = BTreeMap::new();
+                                    let mut aa_terms: BTreeMap<EntityKey, Vec<f64>> = BTreeMap::new();
+                                    for &mid in &seed_nbrs {
+                                        let mid_rev = oracle_neighbors(mid, kinds, rev_dir, inc_trashed);
+                                        let deg = mid_rev.len();
+                                        let contrib = if deg >= 2 { Some(1.0 / libm::log(deg as f64)) } else { None };
+                                        for &other in &mid_rev {
+                                            if other == seed || !cand_set.contains(&other) {
+                                                continue;
+                                            }
+                                            *shared_counts.entry(other).or_insert(0) += 1;
+                                            if let Some(c) = contrib {
+                                                aa_terms.entry(other).or_default().push(c);
+                                            }
+                                        }
+                                    }
+                                    for (other, shared) in shared_counts {
+                                        let other_nbrs = oracle_neighbors(other, kinds, dir, inc_trashed);
+                                        let union = seed_nbrs.len() + other_nbrs.len() - shared;
+                                        if union > 0 {
+                                            exp_j.push((other, (shared as f64) / (union as f64)));
+                                        }
+                                    }
+                                    exp_j.sort_by(|x, y| y.1.total_cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+                                    exp_j.truncate(top_k);
+
+                                    exp_aa = aa_terms.into_iter().map(|(k, ts)| (k, oracle_sum(&ts))).collect();
+                                    exp_aa.sort_by(|x, y| y.1.total_cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+                                    exp_aa.truncate(top_k);
+                                }
+                            }
+
+                            for (spec, expected) in [
+                                (GraphAnalyzeSpec::Jaccard { rel_kinds: kinds.clone(), dir, seed, top_k }, exp_j),
+                                (GraphAnalyzeSpec::AdamicAdar { rel_kinds: kinds.clone(), dir, seed, top_k }, exp_aa),
+                            ] {
+                                let plan = LogicalPlan::new(LogicalNode::GraphAnalyze {
+                                    input: Box::new(LogicalNode::Source(src.clone())),
+                                    spec,
+                                });
+                                let opt = qe.execute(&engine, &plan, ExecBudgets::default()).unwrap();
+                                let raw = qe
+                                    .execute_with_mode(
+                                        &engine,
+                                        &plan,
+                                        ExecBudgets::default(),
+                                        ExecMode::ForceUnoptimizedScan,
+                                    )
+                                    .unwrap();
+                                assert_eq!(
+                                    opt.result, raw.result,
+                                    "opt vs unopt mismatch graph={graph_idx} src={src:?} seed={seed:?} dir={dir:?} kinds={kinds:?} top_k={top_k}"
+                                );
+                                let QueryResult::Hits(got) = opt.result else {
+                                    panic!("expected Hits");
+                                };
+                                let got_bits: Vec<(EntityKey, u64)> =
+                                    got.iter().map(|h| (h.key, h.score.to_bits())).collect();
+                                let exp_bits: Vec<(EntityKey, u64)> =
+                                    expected.iter().map(|&(k, s)| (k, s.to_bits())).collect();
+                                assert_eq!(
+                                    got_bits, exp_bits,
+                                    "relations oracle mismatch graph={graph_idx} src={src:?} seed={seed:?} dir={dir:?} kinds={kinds:?} top_k={top_k}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
