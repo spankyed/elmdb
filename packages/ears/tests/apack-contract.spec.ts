@@ -550,18 +550,25 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
       'v3 exposes explicit resetCursor(name) backed by hardwood cursor delete',
     );
 
+    // Seed two real commits so cursor advances target real sequences in hardwood's history
+    // (synthesized sequences like `1` are not in history and fail Tx::advance with NotInHistory -> CURSOR_MOVED).
+    engine.create('Collection', { name: 'Seed 1' }, 'Collection-1');
+    const seq1 = engine.admin.stats().commitSeq;
+    engine.create('Collection', { name: 'Seed 2' }, 'Collection-2');
+    const seq2 = engine.admin.stats().commitSeq;
+
     const name = 'projection:test/derived';
     expect(cursor(name)).toBeUndefined();
 
     // Blind advanceCursor without reading cursor(name) earlier in the same unit is refused (api-decisions.md §14).
     expect(() =>
       engine.transact(() => {
-        advanceCursor(name, { position: { sequence: 1 }, version: 1 });
+        advanceCursor(name, { position: { sequence: seq1 }, version: 1 });
       }),
     ).toThrow(EarsError);
     try {
       engine.transact(() => {
-        advanceCursor(name, { position: { sequence: 1 }, version: 1 });
+        advanceCursor(name, { position: { sequence: seq1 }, version: 1 });
       });
     } catch (err) {
       expect(isEarsError(err)).toBe(true);
@@ -572,21 +579,21 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
     engine.transact(() => {
       expect(cursor(name)).toBeUndefined();
       engine.create('DerivedSummary', { sourceId: 'Collection-1', label: 'ok' }, 'DerivedSummary-1');
-      advanceCursor(name, { position: { sequence: 1 }, version: 1 });
-      expect(cursor(name)).toEqual({ position: { sequence: 1 }, version: 1 });
+      advanceCursor(name, { position: { sequence: seq1 }, version: 1 });
+      expect(cursor(name)).toEqual({ position: { sequence: seq1 }, version: 1 });
     });
 
     // Rolling back a unit rolls back both the cursor advance and derived rows.
     expect(() =>
       engine.transact(() => {
-        expect(cursor(name)).toEqual({ position: { sequence: 1 }, version: 1 });
+        expect(cursor(name)).toEqual({ position: { sequence: seq1 }, version: 1 });
         engine.create('DerivedSummary', { sourceId: 'Collection-2', label: 'rolled-back' }, 'DerivedSummary-2');
-        advanceCursor(name, { position: { sequence: 2 }, version: 1 });
+        advanceCursor(name, { position: { sequence: seq2 }, version: 1 });
         throw new Error('abort cursor update');
       }),
     ).toThrow('abort cursor update');
     expect(engine.get('DerivedSummary-2')).toBeNull();
-    expect(cursor(name)).toEqual({ position: { sequence: 1 }, version: 1 });
+    expect(cursor(name)).toEqual({ position: { sequence: seq1 }, version: 1 });
 
     // Persists across close and reopen, and resetCursor clears it cleanly.
     engine.admin.close();
@@ -602,7 +609,7 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
       'resetCursor',
       'reopened engine resets persisted cursors',
     );
-    expect(readReopened(name)).toEqual({ position: { sequence: 1 }, version: 1 });
+    expect(readReopened(name)).toEqual({ position: { sequence: seq1 }, version: 1 });
     reopened.transact(() => {
       resetReopened(name);
     });
@@ -667,24 +674,27 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
       expect(new Set(delta.ids)).toEqual(new Set(['Collection-1', 'Collection-2']));
       expect(delta.destroyed).toContain('Collection-5');
 
-      // Self-write filtering: under v3 lazy writer, `pendingCommitSeq()` is known once the unit has
-      // upgraded on its first write (and `transactWithReceipt` returns the exact committed `seq`), so a
-      // projection writing back to its own source type filters out its own catch-up commit sequence.
+      // Self-write filtering: under v3 lazy writer, `pendingCommitSeq()` is provisional (empty rolled-back
+      // writes are skipped), so self-write filtering uses `transactWithReceipt`'s exact committed `seq`.
+      const transactWithReceipt = requireMethod<ReceiptEngine['transactWithReceipt']>(
+        engine,
+        'transactWithReceipt',
+        'projections filter self-writes using transactWithReceipt().seq rather than provisional pendingCommitSeq()',
+      );
       const beforeSelfWrite = engine.admin.stats().commitSeq;
-      let ownSeq = 0;
-      engine.transact(
+      const receipt = transactWithReceipt(
         () => {
           const underSnapshot = changedSince(['Collection'], { sequence: beforeSelfWrite }, 50);
           expect(underSnapshot.complete).toBe(true);
           expect(underSnapshot.done).toBe(true);
           engine.patch('Collection-1', { description: 'derived-back' });
-          ownSeq = engine.pendingCommitSeq() ?? 0;
         },
         { runBeforeCommit: false },
       );
-      expect(ownSeq).toBeGreaterThan(beforeSelfWrite);
+      expect(typeof receipt.seq).toBe('number');
+      expect(receipt.seq as number).toBeGreaterThan(beforeSelfWrite);
       const afterSelf = changedSince(['Collection'], { sequence: beforeSelfWrite }, 50);
-      const nonOwn = afterSelf.ids.filter((_, idx) => afterSelf.sequences[idx] !== ownSeq);
+      const nonOwn = afterSelf.ids.filter((_, idx) => afterSelf.sequences[idx] !== receipt.seq);
       expect(nonOwn).toEqual([]);
     },
   );
@@ -692,30 +702,46 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
   owed(
     'reports complete: false from changedSince when the cursor predates retained hardwood feed_cap history',
     () => {
-      const handle = temps.open({ schema: apackContractSchema });
-      const engine = createEarsEngine({ database: handle.database });
+      // Test-only open option `unsafeTestFeedCapSegments: 1` (never on the production `admin` surface;
+      // api-decisions.md §5, §14) sets hardwood's segment retention cap to 1 segment (~1 MiB).
+      const dir = makeTempDir('elmdb-contract-feed-cap-');
+      const database = openDatabase({
+        path: dir,
+        schema: apackContractSchema,
+        ...({ unsafeTestFeedCapSegments: 1 } as Record<string, unknown>),
+      });
+      openedDbs.push(database);
+      const engine = createEarsEngine({ database });
 
-      const changedSince = requireMethod<ChangeFeedAdmin['changedSince']>(
+      requireMethod<ChangeFeedAdmin['changedSince']>(
         engine.admin,
         'changedSince',
         'projections rely on complete: false when a cursor falls behind retained history so they trigger a full pass instead of missing destroys',
       );
-      const setTestFeedCap = requireMethod<(segments: number) => void>(
-        engine.admin,
-        'setTestFeedCap',
-        'v3 exposes a test-only feed_cap setter (hardwood Hold::set_feed_cap) instead of inventing compactChangeHistory',
-      );
 
-      setTestFeedCap(1);
       const oldSeq = engine.admin.stats().commitSeq;
       engine.create('Collection', { name: 'Before trim' }, 'Collection-old');
       engine.destroy('Collection-old');
-      // Write enough payload to roll past 1 journal segment + checkpoint trim.
-      for (let i = 0; i < 64; i++) {
-        engine.create('Collection', { name: `Pad-${i}`, description: 'x'.repeat(2048) }, `Collection-pad-${i}`);
+      // Write > 2.5 MiB across commits (160 x 16 KiB) to roll past two ~1 MiB journal segments,
+      // then close & reopen so clean-close checkpoints trim older segments past `feed_cap = 1`.
+      const payload = 'x'.repeat(16 * 1024);
+      for (let i = 0; i < 160; i++) {
+        engine.create('Collection', { name: `Pad-${i}`, description: payload }, `Collection-pad-${i}`);
       }
+      database.close();
 
-      const result = changedSince(['Collection'], { sequence: oldSeq }, 1);
+      const reopenedDb = openDatabase({
+        path: dir,
+        ...({ unsafeTestFeedCapSegments: 1 } as Record<string, unknown>),
+      });
+      openedDbs.push(reopenedDb);
+      const reopened = createEarsEngine({ database: reopenedDb });
+      const changedAfterTrim = requireMethod<ChangeFeedAdmin['changedSince']>(
+        reopened.admin,
+        'changedSince',
+        'reopened engine exposes changedSince',
+      );
+      const result = changedAfterTrim(['Collection'], { sequence: oldSeq }, 1);
       expect(result.complete).toBe(false);
     },
   );
@@ -1192,6 +1218,45 @@ describe('apack contract: open report and unreadable files (apack-host/src/datab
       expect(report.restored).toBeFalsy();
     },
   );
+
+  owed(
+    'populates openReport.restored.sequence when crash recovery rolls back an unsynced journal tail (api-decisions.md §4)',
+    () => {
+      const dir = makeTempDir('elmdb-contract-open-report-recovery-');
+      const db1 = openDatabase({ path: dir, schema: apackContractSchema });
+      openedDbs.push(db1);
+      const rawReport1 = Reflect.get(db1, 'openReport') as unknown;
+      assertOwed(
+        typeof rawReport1 === 'object' && rawReport1 !== null,
+        'database.openReport is still a method in v2; v3 exposes openReport.restored after unsynced-tail recovery',
+      );
+      const eng1 = createEarsEngine({ database: db1 });
+      eng1.create('Note', { title: 'Durable' }, 'Note-durable');
+      const durableSeq = eng1.admin.stats().commitSeq;
+      db1.close();
+
+      // Append an unsynced/torn tail byte sequence to hardwood's journal so reopening rolls back
+      // the torn tail and surfaces `openReport.restored.sequence` (prevents promoting on a bare `{}`).
+      const journalFile = fs
+        .readdirSync(dir)
+        .filter((name) => name.startsWith('journal') || name.startsWith('wal'))
+        .sort()
+        .at(-1);
+      assertOwed(
+        journalFile !== undefined,
+        'hardwood journal files are not present yet on v2 LMDB',
+      );
+      const journalPath = path.join(dir, journalFile as string);
+      fs.appendFileSync(journalPath, Buffer.alloc(64, 0xaa));
+
+      const db2 = openDatabase({ path: dir });
+      openedDbs.push(db2);
+      const report2 = Reflect.get(db2, 'openReport') as OpenReportConsumer;
+      expect(report2.restored).toBeTruthy();
+      expect(typeof report2.restored?.sequence).toBe('number');
+      expect(report2.restored?.sequence).toBe(durableSeq);
+    },
+  );
 });
 
 // ===========================================================================
@@ -1532,7 +1597,7 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
   );
 
   owed(
-    'exposes transactWithReceipt and hardwood durable(seq)/waitDurable(seq) status (api-decisions.md §2)',
+    'exposes transactWithReceipt returning { value, seq, durable } with null seq on zero-write units (api-decisions.md §2)',
     () => {
       const handle = temps.open({ schema: apackContractSchema });
       const engine = createEarsEngine({ database: handle.database });
@@ -1540,8 +1605,33 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
       const transactWithReceipt = requireMethod<ReceiptEngine['transactWithReceipt']>(
         engine,
         'transactWithReceipt',
-        'apack-state needs exact committed seq deterministically from transact without racing lastCommit()',
+        'apack-state and projections need exact committed seq deterministically from transact without racing lastCommit()',
       );
+
+      const roReceipt = transactWithReceipt(() => engine.get('Note-missing'));
+      expect(roReceipt.value).toBeNull();
+      expect(roReceipt.seq).toBeNull();
+      expect(roReceipt.durable).toBe(true);
+
+      const rwReceipt = transactWithReceipt(
+        () => {
+          engine.create('Note', { title: 'Durable' }, 'Note-d1');
+          return 'ok';
+        },
+        { waitDurable: true },
+      );
+      expect(rwReceipt.value).toBe('ok');
+      expect(typeof rwReceipt.seq).toBe('number');
+      expect(rwReceipt.durable).toBe(true);
+    },
+  );
+
+  owed(
+    'exposes hardwood admin.durable(seq) and admin.waitDurable(seq) status checks (api-decisions.md §2)',
+    () => {
+      const handle = temps.open({ schema: apackContractSchema });
+      const engine = createEarsEngine({ database: handle.database });
+
       const durable = requireMethod<DurabilityAdmin['durable']>(
         engine.admin,
         'durable',
@@ -1553,18 +1643,10 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
         'callers wait for commit durability via admin.waitDurable(seq)',
       );
 
-      const roReceipt = transactWithReceipt(() => engine.get('Note-missing'));
-      expect(roReceipt.value).toBeNull();
-      expect(roReceipt.seq).toBeNull();
-
-      const rwReceipt = transactWithReceipt(() => {
-        engine.create('Note', { title: 'Durable' }, 'Note-d1');
-        return 'ok';
-      });
-      expect(rwReceipt.value).toBe('ok');
-      expect(typeof rwReceipt.seq).toBe('number');
-      expect(waitDurable(rwReceipt.seq as number)).toBe('durable');
-      expect(durable(rwReceipt.seq as number)).toBe('durable');
+      engine.create('Note', { title: 'Check durable' }, 'Note-dur-1');
+      const seq = engine.admin.stats().commitSeq;
+      expect(waitDurable(seq)).toBe('durable');
+      expect(durable(seq)).toBe('durable');
     },
   );
 
@@ -1592,8 +1674,8 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
   );
 
   owed(
-    'exposes single-field getField(id, field), target-filtered getEdges(id, { targetId }), O(1) lastCommit(), and watches.settledAsync() (api-decisions.md §6, §9, §11, §13)',
-    async () => {
+    'exposes single-field getField(id, field) without decoding sibling fields (api-decisions.md §6)',
+    () => {
       const handle = temps.open({ schema: apackContractSchema });
       const engine = createEarsEngine({ database: handle.database });
 
@@ -1602,32 +1684,67 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
         'getField',
         'v3 adds single-field getField(id, field) backed by field-addressable row layout',
       );
-      const lastCommit = requireMethod<LastCommitEngine['lastCommit']>(
-        engine,
-        'lastCommit',
-        'v3 restores O(1) engine.lastCommit() without allocating full DatabaseStats',
-      );
-      const settledAsync = requireMethod<SettledAsyncWatches['settledAsync']>(
-        engine.watches,
-        'settledAsync',
-        'v3 adds engine.watches.settledAsync() returning a Promise',
-      );
 
-      const seq0 = lastCommit();
       engine.create('Note', { title: 'Hello', body: 'World' }, 'Note-f1');
-      expect(lastCommit()).toBeGreaterThan(seq0);
       expect(getField('Note-f1', 'title')).toBe('Hello');
       expect(getField('Note-f1', 'missing')).toBeUndefined();
+      expect(getField('Note-nonexistent', 'title')).toBeUndefined();
+    },
+  );
+
+  owed(
+    'filters edges by optional targetId in getEdges(id, { relKind, targetId }) (api-decisions.md §9)',
+    () => {
+      const handle = temps.open({ schema: apackContractSchema });
+      const engine = createEarsEngine({ database: handle.database });
 
       engine.create('Collection', { name: 'A' }, 'Col-a');
       engine.create('Collection', { name: 'B' }, 'Col-b');
       engine.create('Collection', { name: 'C' }, 'Col-c');
       engine.link('Col-a', 'parent_of', 'Col-b');
       engine.link('Col-a', 'parent_of', 'Col-c');
+
       const filtered = (
         engine.getEdges as (id: string, opts?: Record<string, unknown>) => Array<{ targetId: string }>
       )('Col-a', { relKind: 'parent_of', targetId: 'Col-b' });
-      expect(filtered.map((e) => e.targetId)).toEqual(['Col-b']);
+      const targets = filtered.map((e) => e.targetId);
+      assertOwed(
+        targets.length === 1 && targets[0] === 'Col-b',
+        `getEdges(id, { targetId }) is not filtered in v2 yet (returned ${JSON.stringify(targets)})`,
+      );
+      expect(targets).toEqual(['Col-b']);
+    },
+  );
+
+  owed(
+    'exposes O(1) engine.lastCommit() without allocating full DatabaseStats (api-decisions.md §11)',
+    () => {
+      const handle = temps.open({ schema: apackContractSchema });
+      const engine = createEarsEngine({ database: handle.database });
+
+      const lastCommit = requireMethod<LastCommitEngine['lastCommit']>(
+        engine,
+        'lastCommit',
+        'v3 restores O(1) engine.lastCommit() without allocating full DatabaseStats',
+      );
+
+      const seq0 = lastCommit();
+      engine.create('Note', { title: 'Commit seq' }, 'Note-lc-1');
+      expect(lastCommit()).toBeGreaterThan(seq0);
+    },
+  );
+
+  owed(
+    'exposes engine.watches.settledAsync() returning a Promise (api-decisions.md §13)',
+    async () => {
+      const handle = temps.open({ schema: apackContractSchema });
+      const engine = createEarsEngine({ database: handle.database });
+
+      const settledAsync = requireMethod<SettledAsyncWatches['settledAsync']>(
+        engine.watches,
+        'settledAsync',
+        'v3 adds engine.watches.settledAsync() returning a Promise',
+      );
 
       await settledAsync();
       expect(engine.watches.settled()).toBe(true);
