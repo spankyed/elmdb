@@ -30,7 +30,7 @@ pub const CROSS_PROC_ENTITY_CAP: usize = 64;
 /// Magic bytes stored in `meta["format_magic"]` identifying a native elmdb v2 database.
 pub const DB_FORMAT_MAGIC: &[u8; 8] = b"ELMDBV2\0";
 /// On-disk database format version stored in `meta["format_version"]`.
-pub const DB_FORMAT_VERSION: u32 = 2;
+pub const DB_FORMAT_VERSION: u32 = 3;
 
 const META_FORMAT_MAGIC_KEY: &[u8] = b"format_magic";
 const META_FORMAT_VERSION_KEY: &[u8] = b"format_version";

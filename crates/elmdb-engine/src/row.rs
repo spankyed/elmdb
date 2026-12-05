@@ -7,8 +7,11 @@
 //!   total inline payload capped at `16 KiB` by spilling largest fields first to `blobs`).
 //! - `ExtraFields` (`additionalFields: true`) also respects the 4 KiB spill ceiling, spilling
 //!   to `blobs` under the reserved `EXTRA_BLOB_FIELD_ID = FieldId(0)`.
-//! - `FieldDir` is sorted ascending by `FieldId` for O(log F) single-field access without
-//!   decoding sibling fields.
+//! - `FieldDir` is stored **uncompressed** and sorted ascending by `FieldId` for O(log F)
+//!   single-field access without decompressing or decoding sibling fields.
+//! - Large inline fields (`>= FIELD_ZSTD_THRESHOLD`) and large inline `ExtraFields` are
+//!   zstd-compressed individually (`FIELD_FLAG_ZSTD` / `FLAG_EXTRA_ZSTD`) rather than
+//!   compressing the whole row, so small/projected fields read directly from the mmap slice.
 //! - Bounded streaming zstd decompression prevents 4 GiB upfront-allocation OOM bombs on
 //!   corrupted length headers.
 
@@ -26,21 +29,53 @@ pub const MAX_EXT_ID_BYTES: usize = 256;
 pub const INLINE_BLOB_THRESHOLD: usize = 4096;
 /// Total inline payload ceiling per row; largest inline fields spill first if exceeded.
 pub const MAX_INLINE_ROW_BYTES: usize = 16_384;
-/// Whole-row zstd compression threshold.
-pub const ROW_ZSTD_THRESHOLD: usize = 256;
-/// Hard ceiling for any single decompressed row payload or out-of-line blob (64 MiB).
+/// Per-field zstd compression threshold for inline declared fields and inline `ExtraFields`.
+pub const FIELD_ZSTD_THRESHOLD: usize = 256;
+/// Hard ceiling for any single decompressed field payload or out-of-line blob (64 MiB).
 pub const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 /// Reserved `FieldId(0)` used in `blobs` when `ExtraFields` exceeds `INLINE_BLOB_THRESHOLD`.
 /// Declared `FieldId`s start at `1`, so `0` can never collide.
 pub const EXTRA_BLOB_FIELD_ID: FieldId = FieldId(0);
 
-const FLAG_TRASHED: u16 = 1 << 0;
-const FLAG_ROW_ZSTD: u16 = 1 << 1;
-const FLAG_HAS_BLOBS: u16 = 1 << 2;
-const FLAG_HAS_EXTRA: u16 = 1 << 3;
-const FLAG_EXTRA_SPILLED: u16 = 1 << 4;
+const FLAG_TRASHED: u16 = 0x0001;
+const FLAG_HAS_BLOBS: u16 = 0x0004;
+const FLAG_HAS_EXTRA: u16 = 0x0008;
+const FLAG_EXTRA_SPILLED: u16 = 0x0010;
+const FLAG_EXTRA_ZSTD: u16 = 0x0020;
+const KNOWN_ROW_FLAGS: u16 = 0x003D;
 
-const FIELD_FLAG_BLOB: u8 = 1 << 0;
+const FIELD_FLAG_BLOB: u8 = 0x01;
+const FIELD_FLAG_ZSTD: u8 = 0x02;
+
+fn validate_row_flags(flags: u16) -> Result<()> {
+    if (flags & !KNOWN_ROW_FLAGS) != 0 {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, format!("unknown PackedRow flags 0x{flags:04x}")));
+    }
+    if (flags & FLAG_EXTRA_ZSTD) != 0 && ((flags & FLAG_HAS_EXTRA) == 0 || (flags & FLAG_EXTRA_SPILLED) != 0) {
+        return Err(ElmdbError::new(
+            ErrorCode::Corrupted,
+            format!("invalid PackedRow extra_zstd flag combination 0x{flags:04x}"),
+        ));
+    }
+    if (flags & FLAG_EXTRA_SPILLED) != 0 && ((flags & FLAG_HAS_EXTRA) == 0 || (flags & FLAG_HAS_BLOBS) == 0) {
+        return Err(ElmdbError::new(
+            ErrorCode::Corrupted,
+            format!("invalid PackedRow extra_spilled flag combination 0x{flags:04x}"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_field_flags(fflags: u8) -> Result<()> {
+    if fflags != 0 && fflags != FIELD_FLAG_BLOB && fflags != FIELD_FLAG_ZSTD {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, format!("invalid FieldDir flags 0x{fflags:02x}")));
+    }
+    Ok(())
+}
+
+fn should_store_zstd(raw_len: usize, compressed_len: usize, framing_bytes: usize) -> bool {
+    compressed_len + framing_bytes < raw_len
+}
 
 /// Fixed 40-byte header at the front of every `PackedRow`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,8 +207,28 @@ pub fn encode_row(row: &PackedRow) -> Result<EncodedRow> {
         blob_field_ids.push(EXTRA_BLOB_FIELD_ID);
     }
 
+    let mut extra_zstd = false;
+    let inline_extra_stored = if !extra_buf.is_empty() && !extra_spilled {
+        if extra_buf.len() >= FIELD_ZSTD_THRESHOLD
+            && let Some(compressed) = compress_zstd_level1(&extra_buf)
+            && should_store_zstd(extra_buf.len(), compressed.len(), 4)
+        {
+            extra_zstd = true;
+            let orig = u32::try_from(extra_buf.len())
+                .map_err(|_| ElmdbError::new(ErrorCode::ResourceLimit, "extra payload > u32"))?;
+            let mut framed = Vec::with_capacity(4 + compressed.len());
+            framed.extend_from_slice(&orig.to_le_bytes());
+            framed.extend_from_slice(&compressed);
+            framed
+        } else {
+            extra_buf
+        }
+    } else {
+        Vec::new()
+    };
+
     let dir_bytes = encoded_fields.len() * 8;
-    let inline_extra_bytes = if !extra_buf.is_empty() && !extra_spilled { 4 + extra_buf.len() } else { 0 };
+    let inline_extra_bytes = if !inline_extra_stored.is_empty() { 4 + inline_extra_stored.len() } else { 0 };
     let values_base = dir_bytes + inline_extra_bytes;
 
     let mut values_buf = Vec::with_capacity(inline_total);
@@ -193,23 +248,28 @@ pub fn encode_row(row: &PackedRow) -> Result<EncodedRow> {
         } else {
             let offset = u32::try_from(values_base + values_buf.len())
                 .map_err(|_| ElmdbError::new(ErrorCode::ResourceLimit, "inline row offset > u32"))?;
-            values_buf.extend_from_slice(&bytes);
+            let fflags = if bytes.len() >= FIELD_ZSTD_THRESHOLD
+                && let Some(compressed) = compress_zstd_level1(&bytes)
+                && should_store_zstd(bytes.len(), compressed.len(), 8)
+            {
+                let orig = u32::try_from(bytes.len())
+                    .map_err(|_| ElmdbError::new(ErrorCode::ResourceLimit, "field value > u32"))?;
+                let comp = u32::try_from(compressed.len())
+                    .map_err(|_| ElmdbError::new(ErrorCode::ResourceLimit, "compressed field > u32"))?;
+                values_buf.extend_from_slice(&orig.to_le_bytes());
+                values_buf.extend_from_slice(&comp.to_le_bytes());
+                values_buf.extend_from_slice(&compressed);
+                FIELD_FLAG_ZSTD
+            } else {
+                values_buf.extend_from_slice(&bytes);
+                0
+            };
             dir_buf.extend_from_slice(&fid.0.to_le_bytes());
             dir_buf.push(0);
-            dir_buf.push(0);
+            dir_buf.push(fflags);
             dir_buf.extend_from_slice(&offset.to_le_bytes());
         }
     }
-
-    let mut payload = Vec::with_capacity(values_base + values_buf.len());
-    payload.extend_from_slice(&dir_buf);
-    if !extra_buf.is_empty() && !extra_spilled {
-        let elen = u32::try_from(extra_buf.len())
-            .map_err(|_| ElmdbError::new(ErrorCode::ResourceLimit, "extra payload > u32"))?;
-        payload.extend_from_slice(&elen.to_le_bytes());
-        payload.extend_from_slice(&extra_buf);
-    }
-    payload.extend_from_slice(&values_buf);
 
     let mut flags = row.header.flags & FLAG_TRASHED;
     if !blobs.is_empty() {
@@ -221,26 +281,12 @@ pub fn encode_row(row: &PackedRow) -> Result<EncodedRow> {
     if extra_spilled {
         flags |= FLAG_EXTRA_SPILLED;
     }
-
-    let final_payload = if payload.len() >= ROW_ZSTD_THRESHOLD {
-        match zstd::bulk::compress(&payload, 1) {
-            Ok(compressed) if compressed.len() + 4 < payload.len() => {
-                flags |= FLAG_ROW_ZSTD;
-                let orig = u32::try_from(payload.len())
-                    .map_err(|_| ElmdbError::new(ErrorCode::ResourceLimit, "row payload > u32"))?;
-                let mut framed = Vec::with_capacity(4 + compressed.len());
-                framed.extend_from_slice(&orig.to_le_bytes());
-                framed.extend_from_slice(&compressed);
-                framed
-            }
-            _ => payload,
-        }
-    } else {
-        payload
-    };
+    if extra_zstd {
+        flags |= FLAG_EXTRA_ZSTD;
+    }
 
     let ext_bytes = row.header.ext_id.as_bytes();
-    let mut row_bytes = Vec::with_capacity(40 + ext_bytes.len() + final_payload.len());
+    let mut row_bytes = Vec::with_capacity(40 + ext_bytes.len() + values_base + values_buf.len());
     row_bytes.extend_from_slice(&row.header.type_id.0.to_le_bytes());
     row_bytes.extend_from_slice(&flags.to_le_bytes());
     row_bytes.extend_from_slice(&field_count_u16.to_le_bytes());
@@ -250,7 +296,14 @@ pub fn encode_row(row: &PackedRow) -> Result<EncodedRow> {
     row_bytes.extend_from_slice(&row.header.updated_at_ms.to_le_bytes());
     row_bytes.extend_from_slice(&row.header.trashed_at_ms.to_le_bytes());
     row_bytes.extend_from_slice(ext_bytes);
-    row_bytes.extend_from_slice(&final_payload);
+    row_bytes.extend_from_slice(&dir_buf);
+    if !inline_extra_stored.is_empty() {
+        let elen = u32::try_from(inline_extra_stored.len())
+            .map_err(|_| ElmdbError::new(ErrorCode::ResourceLimit, "extra payload > u32"))?;
+        row_bytes.extend_from_slice(&elen.to_le_bytes());
+        row_bytes.extend_from_slice(&inline_extra_stored);
+    }
+    row_bytes.extend_from_slice(&values_buf);
 
     Ok(EncodedRow { row_bytes, blobs, blob_field_ids })
 }
@@ -311,6 +364,7 @@ fn read_dir_entry(dir: &[u8], idx: usize) -> Result<(FieldId, u8, usize)> {
         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated FieldDir"))?;
     let fid = FieldId(u16::from_le_bytes([entry[0], entry[1]]));
     let fflags = entry[3];
+    validate_field_flags(fflags)?;
     let val_off = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]) as usize;
     Ok((fid, fflags, val_off))
 }
@@ -320,6 +374,7 @@ pub fn decode_row_header(bytes: &[u8]) -> Result<(RowHeader, usize)> {
     let mut cur = ByteCursor::new(bytes);
     let type_id = TypeId(cur.read_u16("truncated PackedRow header")?);
     let flags = cur.read_u16("truncated PackedRow header")?;
+    validate_row_flags(flags)?;
     let field_count = cur.read_u16("truncated PackedRow header")?;
     let ext_len = usize::from(cur.read_u16("truncated PackedRow header")?);
     if ext_len == 0 || ext_len > MAX_EXT_ID_BYTES {
@@ -343,11 +398,47 @@ pub fn decode_row_header(bytes: &[u8]) -> Result<(RowHeader, usize)> {
     ))
 }
 
+/// Decodes ONLY `(flags, field_count, payload_offset)` without allocating `ext_id`.
+fn decode_row_header_meta(bytes: &[u8]) -> Result<(u16, u16, usize)> {
+    let mut cur = ByteCursor::new(bytes);
+    let _type_id = cur.read_u16("truncated PackedRow header")?;
+    let flags = cur.read_u16("truncated PackedRow header")?;
+    validate_row_flags(flags)?;
+    let field_count = cur.read_u16("truncated PackedRow header")?;
+    let ext_len = usize::from(cur.read_u16("truncated PackedRow header")?);
+    if ext_len == 0 || ext_len > MAX_EXT_ID_BYTES {
+        return Err(ElmdbError::new(
+            ErrorCode::Corrupted,
+            format!("corrupt external_id length {ext_len} in PackedRow"),
+        ));
+    }
+    let _timestamps = cur.take(32, "truncated PackedRow header")?;
+    let ext_bytes = cur.take(ext_len, "truncated PackedRow external_id")?;
+    if std::str::from_utf8(ext_bytes).is_err() {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid UTF-8 external_id in PackedRow"));
+    }
+    Ok((flags, field_count, cur.pos))
+}
+
 const ZSTD_CHUNK_CAP: usize = 65_536;
 
 elmdb_storage::locks::sync::thread_local! {
     #[allow(clippy::missing_const_for_thread_local)]
     static ZSTD_RAW_DECODER: RefCell<Option<zstd::stream::raw::Decoder<'static>>> = RefCell::new(None);
+    #[allow(clippy::missing_const_for_thread_local)]
+    static ZSTD_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> = RefCell::new(None);
+}
+
+/// Level-1 zstd compression reusing a thread-local `zstd::bulk::Compressor` (avoids per-field `ZSTD_CCtx` churn).
+fn compress_zstd_level1(raw: &[u8]) -> Option<Vec<u8>> {
+    ZSTD_COMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let comp = match slot.as_mut() {
+            Some(c) => c,
+            None => slot.insert(zstd::bulk::Compressor::new(1).ok()?),
+        };
+        comp.compress(raw).ok()
+    })
 }
 
 /// Bounded streaming zstd decompression reusing a thread-local raw decoder: eliminates the ~256 KiB
@@ -418,27 +509,41 @@ fn decompress_zstd_bounded(compressed: &[u8], expected_len: usize, max_bytes: us
     })
 }
 
-fn decompress_payload(flags: u16, raw: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
-    if (flags & FLAG_ROW_ZSTD) == 0 {
-        return Ok(std::borrow::Cow::Borrowed(raw));
+fn decode_inline_field(payload: &[u8], fflags: u8, val_off: usize, min_off: usize) -> Result<CanonicalValue> {
+    if val_off < min_off {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "FieldDir offset out of bounds"));
     }
-    let mut cur = ByteCursor::new(raw);
-    let orig_len = cur.read_u32("truncated zstd row payload")? as usize;
-    let decompressed = decompress_zstd_bounded(cur.remaining(), orig_len, MAX_DECOMPRESSED_BYTES)?;
-    Ok(std::borrow::Cow::Owned(decompressed))
+    let val_slice = payload
+        .get(val_off..)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "FieldDir offset out of bounds"))?;
+    if (fflags & FIELD_FLAG_ZSTD) != 0 {
+        let mut cur = ByteCursor::new(val_slice);
+        let orig_len = cur.read_u32("truncated compressed field header")? as usize;
+        let comp_len = cur.read_u32("truncated compressed field header")? as usize;
+        let comp_bytes = cur.take(comp_len, "truncated compressed field payload")?;
+        let decompressed = decompress_zstd_bounded(comp_bytes, orig_len, MAX_DECOMPRESSED_BYTES)?;
+        let (val, consumed) = decode_value(&decompressed)?;
+        if consumed != decompressed.len() {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "trailing bytes in compressed field value"));
+        }
+        Ok(val)
+    } else {
+        Ok(decode_value(val_slice)?.0)
+    }
 }
 
-/// Decodes a single declared field via O(log F) binary search in `FieldDir` without decoding siblings!
+/// Decodes a single declared field via O(log F) binary search in `FieldDir` without decompressing
+/// or decoding sibling fields (zero `ext_id` or row-buffer allocation for uncompressed fields).
 pub fn decode_single_field<F>(bytes: &[u8], target: FieldId, mut load_blob: F) -> Result<Option<CanonicalValue>>
 where
     F: FnMut(FieldId) -> Result<Option<Vec<u8>>>,
 {
-    let (header, payload_offset) = decode_row_header(bytes)?;
-    let raw_payload = bytes
+    let (_flags, field_count, payload_offset) = decode_row_header_meta(bytes)?;
+    let payload = bytes
         .get(payload_offset..)
         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated PackedRow payload"))?;
-    let payload = decompress_payload(header.flags, raw_payload)?;
-    let count = usize::from(header.field_count);
+    let count = usize::from(field_count);
     let dir_end = count * 8;
     let dir = payload.get(..dir_end).ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated FieldDir"))?;
     let mut lo = 0usize;
@@ -461,15 +566,7 @@ where
                     }
                     return Ok(Some(val));
                 }
-                if val_off < dir_end {
-                    return Err(ElmdbError::new(ErrorCode::Corrupted, "FieldDir offset out of bounds"));
-                }
-                let val_slice = payload
-                    .get(val_off..)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "FieldDir offset out of bounds"))?;
-                let (val, _) = decode_value(val_slice)?;
-                return Ok(Some(val));
+                return Ok(Some(decode_inline_field(payload, fflags, val_off, dir_end)?));
             }
         }
     }
@@ -499,10 +596,9 @@ where
     P: Fn(FieldId) -> bool,
 {
     let (header, payload_offset) = decode_row_header(bytes)?;
-    let raw_payload = bytes
+    let payload = bytes
         .get(payload_offset..)
         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated PackedRow payload"))?;
-    let payload = decompress_payload(header.flags, raw_payload)?;
     let count = usize::from(header.field_count);
     let dir_end = count * 8;
     let dir = payload.get(..dir_end).ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated FieldDir"))?;
@@ -525,7 +621,14 @@ where
             let extra_len = ecur.read_u32("truncated ExtraFields length")? as usize;
             let extra_slice = ecur.take(extra_len, "truncated ExtraFields payload")?;
             if include_extra {
-                decode_extra_slice(extra_slice, &mut extra)?;
+                if (header.flags & FLAG_EXTRA_ZSTD) != 0 {
+                    let mut zcur = ByteCursor::new(extra_slice);
+                    let orig_len = zcur.read_u32("truncated compressed ExtraFields header")? as usize;
+                    let decompressed = decompress_zstd_bounded(zcur.remaining(), orig_len, MAX_DECOMPRESSED_BYTES)?;
+                    decode_extra_slice(&decompressed, &mut extra)?;
+                } else {
+                    decode_extra_slice(extra_slice, &mut extra)?;
+                }
             }
             dir_end
                 .checked_add(ecur.pos)
@@ -551,14 +654,7 @@ where
             }
             v
         } else {
-            if val_off < values_base {
-                return Err(ElmdbError::new(ErrorCode::Corrupted, "FieldDir offset out of bounds"));
-            }
-            let val_slice = payload
-                .get(val_off..)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "FieldDir offset out of bounds"))?;
-            decode_value(val_slice)?.0
+            decode_inline_field(payload, fflags, val_off, values_base)?
         };
         fields.insert(fid, val);
     }
@@ -590,19 +686,19 @@ fn decode_extra_slice(extra_slice: &[u8], out: &mut BTreeMap<String, CanonicalVa
 
 /// Returns the list of `FieldId`s (including `EXTRA_BLOB_FIELD_ID` if spilled) stored in `blobs`.
 pub fn blob_field_ids_of(bytes: &[u8]) -> Result<Vec<FieldId>> {
-    let (header, payload_offset) = decode_row_header(bytes)?;
-    if !header.has_blobs() {
+    let (flags, field_count, payload_offset) = decode_row_header_meta(bytes)?;
+    // mutant-skip: replace & with \| in blob_field_ids_of
+    if (flags & FLAG_HAS_BLOBS) == 0 {
         return Ok(Vec::new());
     }
-    let raw_payload = bytes
+    let payload = bytes
         .get(payload_offset..)
         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated PackedRow payload"))?;
-    let payload = decompress_payload(header.flags, raw_payload)?;
-    let count = usize::from(header.field_count);
+    let count = usize::from(field_count);
     let dir_end = count * 8;
     let dir = payload.get(..dir_end).ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated FieldDir"))?;
     let mut out = Vec::new();
-    if header.extra_spilled() {
+    if (flags & FLAG_EXTRA_SPILLED) != 0 {
         out.push(EXTRA_BLOB_FIELD_ID);
     }
     for i in 0..count {
@@ -621,7 +717,7 @@ pub fn blob_key(entity: EntityKey, field: FieldId) -> [u8; 10] {
 }
 
 fn compress_blob(raw: &[u8]) -> Result<Vec<u8>> {
-    if let Ok(compressed) = zstd::bulk::compress(raw, 1)
+    if let Some(compressed) = compress_zstd_level1(raw)
         && compressed.len() + 5 < raw.len() + 1
     {
         let orig =
@@ -941,6 +1037,7 @@ mod tests {
 
         let encoded = encode_row(&row).unwrap();
         assert_eq!(encoded.blob_field_ids, vec![FieldId(2)]);
+        assert_eq!(blob_field_ids_of(&encoded.row_bytes).unwrap(), vec![FieldId(2)]);
         assert!(encoded.row_bytes.len() < 256);
 
         let blob_map: BTreeMap<FieldId, Vec<u8>> = encoded.blobs.into_iter().collect();
@@ -980,6 +1077,10 @@ mod tests {
         };
         let encoded = encode_row(&row).unwrap();
         assert!(encoded.blob_field_ids.contains(&EXTRA_BLOB_FIELD_ID));
+        assert_eq!(blob_field_ids_of(&encoded.row_bytes).unwrap(), vec![EXTRA_BLOB_FIELD_ID]);
+        let (ehdr, _) = decode_row_header(&encoded.row_bytes).unwrap();
+        assert_eq!(ehdr.flags & FLAG_EXTRA_ZSTD, 0, "spilled extra must not also be stored inline as zstd");
+        assert!(encoded.row_bytes.len() < 128, "spilled extra must not bloat inline row bytes");
         let blob_map: BTreeMap<FieldId, Vec<u8>> = encoded.blobs.into_iter().collect();
         let decoded = decode_row(&encoded.row_bytes, |fid| Ok(blob_map.get(&fid).cloned())).unwrap();
         assert_eq!(decoded.extra.get("huge"), Some(&CanonicalValue::String("Z".repeat(6000))));
@@ -1182,6 +1283,255 @@ mod tests {
         assert_eq!(decompress_blob(&at_max).unwrap().len(), MAX_DECOMPRESSED_BYTES);
         at_max.extend_from_slice(&[0u8; 2]);
         assert_eq!(decompress_blob(&at_max).unwrap_err().code, ErrorCode::Corrupted);
+    }
+
+    fn make_row(
+        ext_id: &str,
+        fields: BTreeMap<FieldId, CanonicalValue>,
+        extra: BTreeMap<String, CanonicalValue>,
+    ) -> PackedRow {
+        PackedRow {
+            header: RowHeader {
+                type_id: TypeId(1),
+                flags: 0,
+                field_count: fields.len() as u16,
+                ext_id: ext_id.into(),
+                updated_seq: 9,
+                created_at_ms: 10,
+                updated_at_ms: 20,
+                trashed_at_ms: 0,
+            },
+            fields,
+            extra,
+        }
+    }
+
+    #[test]
+    fn per_field_zstd_skips_corrupted_siblings_on_single_and_projected_reads() {
+        let big_body = "repeated sentence for zstd compression. ".repeat(30); // ~1200 B (< 4 KiB)
+        let mut incompressible = Vec::with_capacity(300);
+        let mut x: u32 = 0x1234_5678;
+        for _ in 0..300 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            incompressible.push((x & 0xff) as u8);
+        }
+        let mut fields = BTreeMap::new();
+        fields.insert(FieldId(1), CanonicalValue::String("short-title".into()));
+        fields.insert(FieldId(2), CanonicalValue::String(big_body.clone()));
+        fields.insert(FieldId(3), CanonicalValue::Bytes(incompressible));
+        let mut extra = BTreeMap::new();
+        extra.insert("notes".into(), CanonicalValue::String("extra compressible text ".repeat(25)));
+
+        let row = make_row("Msg-1", fields, extra);
+        let enc = encode_row(&row).unwrap();
+        assert!(enc.blobs.is_empty());
+        let (hdr, payload_off) = decode_row_header(&enc.row_bytes).unwrap();
+        assert_ne!(hdr.flags & FLAG_EXTRA_ZSTD, 0, "large compressible inline extra must be zstd-compressed");
+
+        // Field 1 uncompressed, Field 2 FIELD_FLAG_ZSTD, Field 3 uncompressed (incompressible).
+        let dir = &enc.row_bytes[payload_off..payload_off + 3 * 8];
+        let (f1, fl1, _) = read_dir_entry(dir, 0).unwrap();
+        let (f2, fl2, off2) = read_dir_entry(dir, 1).unwrap();
+        let (f3, fl3, _) = read_dir_entry(dir, 2).unwrap();
+        assert_eq!((f1, fl1), (FieldId(1), 0));
+        assert_eq!((f2, fl2), (FieldId(2), FIELD_FLAG_ZSTD));
+        assert_eq!((f3, fl3), (FieldId(3), 0));
+
+        let dec = decode_row(&enc.row_bytes, |_| Ok(None)).unwrap();
+        assert_eq!(dec.fields, row.fields);
+        assert_eq!(dec.extra, row.extra);
+        assert_eq!(
+            decode_single_field(&enc.row_bytes, FieldId(2), |_| Ok(None)).unwrap(),
+            Some(CanonicalValue::String(big_body))
+        );
+
+        // Corrupt Field 2's compressed bytes AND compressed inline ExtraFields:
+        // reading Field 1 via decode_single_field OR decode_row_projected MUST STILL SUCCEED!
+        let mut corrupted = enc.row_bytes.clone();
+        corrupted[payload_off + off2 + 8] ^= 0xFF;
+        corrupted[payload_off + off2 + 9] ^= 0xFF;
+        corrupted[payload_off + 3 * 8 + 8] ^= 0xFF;
+
+        assert_eq!(
+            decode_single_field(&corrupted, FieldId(1), |_| Ok(None)).unwrap(),
+            Some(CanonicalValue::String("short-title".into()))
+        );
+        let proj = decode_row_projected(&corrupted, |fid| fid == FieldId(1), |_| Ok(None)).unwrap();
+        assert_eq!(proj.fields.get(&FieldId(1)), Some(&CanonicalValue::String("short-title".into())));
+        assert!(proj.extra.is_empty());
+
+        // Reading corrupted sibling or full row fails closed.
+        assert_eq!(decode_single_field(&corrupted, FieldId(2), |_| Ok(None)).unwrap_err().code, ErrorCode::Corrupted);
+        assert_eq!(decode_row(&corrupted, |_| Ok(None)).unwrap_err().code, ErrorCode::Corrupted);
+    }
+
+    #[test]
+    fn row_and_field_flags_reject_unknown_and_impossible_combinations() {
+        let mut fields = BTreeMap::new();
+        fields.insert(FieldId(1), CanonicalValue::String("short".into()));
+        let row = make_row("F-1", fields, BTreeMap::new());
+        let enc = encode_row(&row).unwrap();
+        let (_, payload_off) = decode_row_header(&enc.row_bytes).unwrap();
+
+        // Unknown row flag (legacy bit 1) and impossible flag combinations all fail closed everywhere.
+        let bad_row_flags: &[u16] = &[
+            1 << 1,                                                                 // legacy FLAG_ROW_ZSTD
+            FLAG_EXTRA_ZSTD,                                                        // extra_zstd without has_extra
+            FLAG_EXTRA_ZSTD | FLAG_HAS_EXTRA | FLAG_EXTRA_SPILLED | FLAG_HAS_BLOBS, // extra_zstd + extra_spilled
+            FLAG_EXTRA_SPILLED | FLAG_HAS_BLOBS,                                    // extra_spilled without has_extra
+            FLAG_EXTRA_SPILLED | FLAG_HAS_EXTRA,                                    // extra_spilled without has_blobs
+        ];
+        for &bad_flags in bad_row_flags {
+            let mut bad = enc.row_bytes.clone();
+            bad[2..4].copy_from_slice(&bad_flags.to_le_bytes());
+            assert_eq!(decode_row_header(&bad).unwrap_err().code, ErrorCode::Corrupted, "flags=0x{bad_flags:04x}");
+            assert_eq!(
+                decode_single_field(&bad, FieldId(1), |_| Ok(None)).unwrap_err().code,
+                ErrorCode::Corrupted,
+                "flags=0x{bad_flags:04x}"
+            );
+            assert_eq!(blob_field_ids_of(&bad).unwrap_err().code, ErrorCode::Corrupted, "flags=0x{bad_flags:04x}");
+        }
+
+        // FieldDir impossible combination (0x03 = BLOB | ZSTD) and unknown bit (0x10) fail closed.
+        for &bad_fflags in &[FIELD_FLAG_BLOB | FIELD_FLAG_ZSTD, 1u8 << 4] {
+            let mut bad = enc.row_bytes.clone();
+            bad[payload_off + 3] = bad_fflags;
+            assert_eq!(
+                decode_single_field(&bad, FieldId(1), |_| Ok(None)).unwrap_err().code,
+                ErrorCode::Corrupted,
+                "fflags=0x{bad_fflags:02x}"
+            );
+            assert_eq!(
+                decode_row(&bad, |_| Ok(None)).unwrap_err().code,
+                ErrorCode::Corrupted,
+                "fflags=0x{bad_fflags:02x}"
+            );
+            assert_eq!(
+                decode_row_projected(&bad, |_| true, |_| Ok(None)).unwrap_err().code,
+                ErrorCode::Corrupted,
+                "fflags=0x{bad_fflags:02x}"
+            );
+        }
+
+        assert_eq!(
+            KNOWN_ROW_FLAGS,
+            FLAG_TRASHED | FLAG_HAS_BLOBS | FLAG_HAS_EXTRA | FLAG_EXTRA_SPILLED | FLAG_EXTRA_ZSTD
+        );
+        assert!(!should_store_zstd(256, 248, 8));
+        assert!(should_store_zstd(256, 247, 8));
+        assert!(!should_store_zstd(256, 252, 8));
+        assert!(should_store_zstd(256, 100, 8));
+        assert!(!should_store_zstd(256, 252, 4));
+        assert!(should_store_zstd(256, 251, 4));
+    }
+
+    #[test]
+    fn decode_row_header_meta_enforces_ext_id_utf8_and_length_bounds() {
+        let row = make_row("Meta-1", BTreeMap::from([(FieldId(1), CanonicalValue::Int(7))]), BTreeMap::new());
+        let enc = encode_row(&row).unwrap();
+
+        let mut bad_utf8 = enc.row_bytes.clone();
+        bad_utf8[40] = 0xFF;
+        assert_eq!(decode_single_field(&bad_utf8, FieldId(1), |_| Ok(None)).unwrap_err().code, ErrorCode::Corrupted);
+
+        let mut zero_ext = enc.row_bytes.clone();
+        zero_ext[6..8].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(decode_single_field(&zero_ext, FieldId(1), |_| Ok(None)).unwrap_err().code, ErrorCode::Corrupted);
+
+        let max_row = make_row(
+            &"x".repeat(MAX_EXT_ID_BYTES),
+            BTreeMap::from([(FieldId(1), CanonicalValue::Int(7))]),
+            BTreeMap::new(),
+        );
+        let max_enc = encode_row(&max_row).unwrap();
+        assert_eq!(
+            decode_single_field(&max_enc.row_bytes, FieldId(1), |_| Ok(None)).unwrap(),
+            Some(CanonicalValue::Int(7))
+        );
+
+        for over in [MAX_EXT_ID_BYTES + 1, MAX_EXT_ID_BYTES + 2] {
+            let mut over_ext = vec![0u8; 40 + over];
+            over_ext[0..2].copy_from_slice(&1u16.to_le_bytes());
+            over_ext[6..8].copy_from_slice(&(over as u16).to_le_bytes());
+            over_ext[40..40 + over].fill(b'x');
+            assert_eq!(
+                decode_single_field(&over_ext, FieldId(1), |_| Ok(None)).unwrap_err().code,
+                ErrorCode::Corrupted
+            );
+        }
+    }
+
+    #[test]
+    fn roundtrip_empty_null_vs_absent_extra_only_threshold_edges_and_16k_cap() {
+        let roundtrip_all = |row: &PackedRow| {
+            let enc = encode_row(row).unwrap();
+            let blob_map: BTreeMap<FieldId, Vec<u8>> = enc.blobs.iter().cloned().collect();
+            let dec = decode_row(&enc.row_bytes, |fid| Ok(blob_map.get(&fid).cloned())).unwrap();
+            assert_eq!(dec.fields, row.fields);
+            assert_eq!(dec.extra, row.extra);
+            for (&fid, expected) in &row.fields {
+                let got = decode_single_field(&enc.row_bytes, fid, |b| Ok(blob_map.get(&b).cloned())).unwrap();
+                assert_eq!(got.as_ref(), Some(expected));
+                let proj =
+                    decode_row_projected(&enc.row_bytes, |f| f == fid, |b| Ok(blob_map.get(&b).cloned())).unwrap();
+                assert_eq!(proj.fields.get(&fid), Some(expected));
+                assert!(proj.extra.is_empty());
+            }
+            assert_eq!(decode_single_field(&enc.row_bytes, FieldId(999), |_| Ok(None)).unwrap(), None);
+            enc
+        };
+
+        // 1. Empty row (0 fields, 0 extra).
+        roundtrip_all(&make_row("empty", BTreeMap::new(), BTreeMap::new()));
+
+        // 2. Explicit Null field vs absent field.
+        let mut null_fields = BTreeMap::new();
+        null_fields.insert(FieldId(1), CanonicalValue::Null);
+        null_fields.insert(FieldId(2), CanonicalValue::String("héllo 🚀".into()));
+        let enc_null = roundtrip_all(&make_row("null-vs-absent", null_fields, BTreeMap::new()));
+        assert_eq!(
+            decode_single_field(&enc_null.row_bytes, FieldId(1), |_| Ok(None)).unwrap(),
+            Some(CanonicalValue::Null)
+        );
+        assert_eq!(decode_single_field(&enc_null.row_bytes, FieldId(3), |_| Ok(None)).unwrap(), None);
+
+        // 3. Compressed extra-only row (0 declared fields, compressible inline extra >= 256 B).
+        let extra_only = make_row(
+            "extra-only",
+            BTreeMap::new(),
+            BTreeMap::from([("payload".into(), CanonicalValue::String("compressible extra ".repeat(30)))]),
+        );
+        let enc_extra = roundtrip_all(&extra_only);
+        let (ehdr, _) = decode_row_header(&enc_extra.row_bytes).unwrap();
+        assert_ne!(ehdr.flags & FLAG_EXTRA_ZSTD, 0);
+
+        // 4. Exact 256 B (`FIELD_ZSTD_THRESHOLD`) and 4096 B (`INLINE_BLOB_THRESHOLD`) edges.
+        // String wire framing is 5 B (1 B tag + 4 B len), so 250 B -> 255 B, 251 B -> 256 B,
+        // 4091 B -> 4096 B (inline), 4092 B -> 4097 B (spilled to blob).
+        for len in [250usize, 251, 252, 4091, 4092] {
+            let r = make_row(
+                &format!("edge-{len}"),
+                BTreeMap::from([(FieldId(1), CanonicalValue::String("a".repeat(len)))]),
+                BTreeMap::new(),
+            );
+            let enc = roundtrip_all(&r);
+            if len >= 4092 {
+                assert_eq!(enc.blob_field_ids, vec![FieldId(1)]);
+            } else {
+                assert!(enc.blob_field_ids.is_empty());
+            }
+        }
+
+        // 5. 8 compressible fields (3 KiB each = 24 KiB > 16 KiB cap) spill cleanly and round-trip.
+        let mut many = BTreeMap::new();
+        for i in 1..=8u16 {
+            many.insert(FieldId(i), CanonicalValue::String(format!("field-{i}-").repeat(350)));
+        }
+        let enc_many = roundtrip_all(&make_row("many-16k", many, BTreeMap::new()));
+        assert!(!enc_many.blob_field_ids.is_empty());
     }
 
     #[test]
