@@ -1,0 +1,11 @@
+[workspace]
+
+[package]
+name = "elmdb-hardwood-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+hardwood = { git = "https://github.com/spankyed/hardwood.git", rev = "a1f0d697cf5a65a98872b3222d0536dce3580094" }
+tempfile = "3"
