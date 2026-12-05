@@ -5635,4 +5635,208 @@ mod keyset_seek_proptest {
             })
             .unwrap();
     }
+
+    #[test]
+    fn keyset_plan_cache_distinguishes_indexable_and_unindexable_after_cursors() {
+        let (engine, _reg, ids) = open_sim(BuildPolicy::EagerInSchemaChange);
+        let ops: Vec<WireOp> = (0..20)
+            .map(|i| WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some(format!("n{i}")),
+                fields: vec![("score".into(), CanonicalValue::Int(i))],
+            })
+            .collect();
+        let res = engine.execute_batch(&ops).unwrap();
+        let k5 = engine.get_row(&res.created_ids[5]).unwrap().unwrap().key;
+        let mk_plan = |after_val: CanonicalValue| {
+            LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::OrderSlice {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                        type_id: ids.note_type,
+                        include_trashed: false,
+                    })),
+                    order: OrderSpec::Field { field: ids.score, dir: OrderDir::Asc, locale: None },
+                    after: Some(Cursor::Field { value: after_val, key: k5 }),
+                    limit: Some(5),
+                }),
+                terminal: TerminalSpec::Ids,
+            })
+        };
+
+        // 1. Unindexable `Null` cursor first, then indexable `Int(5)` on the SAME QueryEngine (warm PlanCache).
+        let qe1 = QueryEngine::default();
+        let null_out = qe1.execute(&engine, &mk_plan(CanonicalValue::Null), ExecBudgets::default()).unwrap();
+        assert_eq!(null_out.explain.order_pushdown, None, "Null cursor must not report index order pushdown");
+        let int_out = qe1.execute(&engine, &mk_plan(CanonicalValue::Int(5)), ExecBudgets::default()).unwrap();
+        assert!(
+            int_out.explain.order_pushdown.is_some(),
+            "indexable cursor after Null cursor must not hit stale None plan-cache entry"
+        );
+        assert!(int_out.explain.pushed_filters.iter().any(|s| s.starts_with("ValueKeysetOrder(")));
+
+        // 2. Reverse order on a fresh QueryEngine: indexable `Int(5)` first, then unindexable `Null`.
+        let qe2 = QueryEngine::default();
+        let int_first = qe2.execute(&engine, &mk_plan(CanonicalValue::Int(5)), ExecBudgets::default()).unwrap();
+        assert!(int_first.explain.order_pushdown.is_some());
+        let null_second = qe2.execute(&engine, &mk_plan(CanonicalValue::Null), ExecBudgets::default()).unwrap();
+        assert_eq!(
+            null_second.explain.order_pushdown, None,
+            "Null cursor after indexable cursor must not hit stale Some plan-cache entry"
+        );
+        let null_raw = qe2
+            .execute_with_mode(
+                &engine,
+                &mk_plan(CanonicalValue::Null),
+                ExecBudgets::default(),
+                ExecMode::ForceUnoptimizedScan,
+            )
+            .unwrap();
+        assert_eq!(null_second.result, null_raw.result);
+    }
+
+    #[test]
+    fn similarity_exec_set_candidate_and_hits_heap_budget() {
+        let (engine, _reg, ids) = open_sim(BuildPolicy::EagerInSchemaChange);
+        let mut ops = Vec::new();
+        // 1 seed (`s0`), 1 hub (`h0`), and 20 candidates (`c0..c19`) all linking to `h0`.
+        ops.push(WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some("s0".into()),
+            fields: vec![("score".into(), CanonicalValue::Int(1))],
+        });
+        ops.push(WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some("h0".into()),
+            fields: vec![("score".into(), CanonicalValue::Int(1))],
+        });
+        ops.push(WireOp::Link {
+            source: EntityTarget::ExternalId("s0".into()),
+            rel_kind: "CITES".into(),
+            target: EntityTarget::ExternalId("h0".into()),
+            weight: None,
+            info: None,
+        });
+        for i in 0..20 {
+            ops.push(WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some(format!("c{i}")),
+                fields: vec![("score".into(), CanonicalValue::Int(1))],
+            });
+            ops.push(WireOp::Link {
+                source: EntityTarget::ExternalId(format!("c{i}")),
+                rel_kind: "CITES".into(),
+                target: EntityTarget::ExternalId("h0".into()),
+                weight: None,
+                info: None,
+            });
+        }
+        engine.execute_batch(&ops).unwrap();
+        let seed_key = engine.get_row("s0").unwrap().unwrap().key;
+        let qe = QueryEngine::default();
+
+        // Filter above Source takes the Set-candidate branch (`exec.rs:1296-1300`).
+        // 22 Note rows: `collect_all_pairs` charges 22 * 16 = 352 B; `cand: FxHashSet` charges 22 * 16 = 352 B
+        // (total 704 B before similarity!). Using `top_k: 1` keeps `hits` charge tiny (~128 B) so the
+        // `704 + 992 - 1` boundary isolates `cand` charge (`1299`/`1307`) and `sim_opts` re-snapshot (`1310-1315`).
+        let filtered_plan = LogicalPlan::new(LogicalNode::GraphAnalyze {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                    type_id: ids.note_type,
+                    include_trashed: true,
+                })),
+                expr: FilterExpr::Eq(ids.score, CanonicalValue::Int(1)),
+            }),
+            spec: GraphAnalyzeSpec::Jaccard { rel_kinds: vec![ids.cites], dir: EdgeDir::Out, seed: seed_key, top_k: 1 },
+        });
+        // Direct Type source with ForceUnoptimizedScan takes `exec.rs:1303-1307`.
+        let type_plan = LogicalPlan::new(LogicalNode::GraphAnalyze {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: ids.note_type, include_trashed: true })),
+            spec: GraphAnalyzeSpec::Jaccard { rel_kinds: vec![ids.cites], dir: EdgeDir::Out, seed: seed_key, top_k: 1 },
+        });
+
+        // Similarity itself needs: seed_nbrs(1*16) + scratch_nbrs(21*16=336) + shared_counts(20*32=640) = 992 B.
+        // At budget = 704 + 992 - 1 = 1695 B:
+        // - If `cand` charge (+352 B) is deleted: remaining_heap = 1343 >= 992, and 352 + hits(~128) <= 1695 -> would PASS!
+        // - If `sim_opts` re-snapshot is deleted: sim sees 1695 >= 992, and 704 + hits(~128) <= 1695 -> would PASS!
+        // - With both intact: remaining_heap = 991 < 992 -> MUST fail with ResourceLimit!
+        let exact_filtered_budget = 704 + 992;
+        let resnap_fail = ExecBudgets { max_heap_bytes: exact_filtered_budget - 1, ..ExecBudgets::default() };
+        assert_eq!(
+            qe.execute(&engine, &filtered_plan, resnap_fail).unwrap_err().code,
+            ErrorCode::ResourceLimit,
+            "re-snapshotted remaining_heap (991 B) must reject 992 B similarity on filtered Set branch"
+        );
+        assert_eq!(
+            qe.execute_with_mode(&engine, &type_plan, resnap_fail, ExecMode::ForceUnoptimizedScan).unwrap_err().code,
+            ErrorCode::ResourceLimit,
+            "re-snapshotted remaining_heap (991 B) must reject 992 B similarity on ForceUnoptimizedScan branch"
+        );
+
+        let ok = qe
+            .execute(
+                &engine,
+                &filtered_plan,
+                ExecBudgets { max_heap_bytes: exact_filtered_budget, ..ExecBudgets::default() },
+            )
+            .unwrap();
+        assert_eq!(ok.explain.rows_returned, 1);
+        let ok_unopt = qe
+            .execute_with_mode(
+                &engine,
+                &type_plan,
+                ExecBudgets { max_heap_bytes: exact_filtered_budget, ..ExecBudgets::default() },
+                ExecMode::ForceUnoptimizedScan,
+            )
+            .unwrap();
+        assert_eq!(ok_unopt.explain.rows_returned, 1);
+
+        // Also pin `hits` charge specifically (`exec.rs:1369`) via a tiny similarity graph whose `hits_bytes`
+        // exceeds similarity's own `approx_bytes` (100 candidates all sharing 1 hub -> top_k=100; with
+        // `size_of::<HitOutput>() >= 64`, `hits_bytes >= 6400 > approx_bytes`!).
+        let mut big_ops = Vec::new();
+        for i in 20..80 {
+            big_ops.push(WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some(format!("c{i}")),
+                fields: vec![("score".into(), CanonicalValue::Int(1))],
+            });
+            big_ops.push(WireOp::Link {
+                source: EntityTarget::ExternalId(format!("c{i}")),
+                rel_kind: "CITES".into(),
+                target: EntityTarget::ExternalId("h0".into()),
+                weight: None,
+                info: None,
+            });
+        }
+        engine.execute_batch(&big_ops).unwrap();
+        let hits_plan = LogicalPlan::new(LogicalNode::GraphAnalyze {
+            input: Box::new(LogicalNode::Source(SourceSpec::AllEntities { include_trashed: true })),
+            spec: GraphAnalyzeSpec::Jaccard {
+                rel_kinds: vec![ids.cites],
+                dir: EdgeDir::Out,
+                seed: seed_key,
+                top_k: 80,
+            },
+        });
+        // `AllEntities` + `include_trashed: true` with 80 candidates:
+        // similarity approx_bytes = meta_cache(80*32=2560) + seed(16) + scratch(81*16=1296) + shared(80*32=2560) = 6432 B
+        // hits_bytes = 80 * size_of::<HitOutput>() (HitOutput >= 120 B => >= 9600 B > 6432 B!)
+        let big_hits_bytes = 80 * std::mem::size_of::<elmdb_query::HitOutput>();
+        assert!(big_hits_bytes > 6432, "expected HitOutput charge ({big_hits_bytes}) > similarity approx_bytes (6432)");
+        assert_eq!(
+            qe.execute(
+                &engine,
+                &hits_plan,
+                ExecBudgets { max_heap_bytes: big_hits_bytes - 1, ..ExecBudgets::default() }
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ResourceLimit,
+            "ctx.charge_heap for similarity hits must reject budget = hits_bytes - 1"
+        );
+        let hits_ok = qe
+            .execute(&engine, &hits_plan, ExecBudgets { max_heap_bytes: big_hits_bytes, ..ExecBudgets::default() })
+            .unwrap();
+        assert_eq!(hits_ok.explain.rows_returned, 80);
+    }
 }

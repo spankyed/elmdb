@@ -684,15 +684,8 @@ fn compute_strategy<R: KvRead>(
                                 use_index_order = Some(idx.id);
                             }
                         } else {
-                            let supports_value_order = after.is_none()
-                                || matches!(
-                                    after,
-                                    Some(crate::Cursor::Field { value: cv, .. })
-                                        if matches!(
-                                            elmdb_projections::value::encode_compound_values(&[cv]),
-                                            elmdb_projections::value::ValueKeyClass::Indexed(_)
-                                        )
-                                );
+                            let supports_value_order =
+                                after.is_none() || crate::cache::is_indexable_field_cursor(after);
                             if supports_value_order
                                 && let Some(idx) = find_ready_value_index(txn, dbs, schema, tid, *field)?
                                 && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)

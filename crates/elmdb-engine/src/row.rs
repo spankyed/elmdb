@@ -234,6 +234,8 @@ pub fn encode_row(row: &PackedRow) -> Result<EncodedRow> {
     let inline_extra_bytes = if !inline_extra_stored.is_empty() { 4 + inline_extra_stored.len() } else { 0 };
     let values_base = dir_bytes + inline_extra_bytes;
 
+    // mutant-skip: delete ! in encode_row
+    // Pre-allocation capacity hint only; `values_buf` grows automatically if misestimated.
     let inline_fields_cap: usize =
         encoded_fields.iter().filter(|(_, _, spilled)| !*spilled).map(|(_, b, _)| b.len()).sum();
     let mut values_buf = Vec::with_capacity(inline_fields_cap);
@@ -506,12 +508,6 @@ fn decompress_zstd_bounded(compressed: &[u8], expected_len: usize, max_bytes: us
                 .run(&mut input, &mut output)
                 .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("zstd decompress failed: {e}")))?;
             in_pos += input.pos();
-            if out.len() > expected_len {
-                return Err(ElmdbError::new(
-                    ErrorCode::Corrupted,
-                    format!("zstd decompressed length {} exceeds header {expected_len}", out.len()),
-                ));
-            }
             if remaining == 0 {
                 break;
             }
@@ -991,11 +987,13 @@ where
     // `packed_fields` so owned and borrowed resolution are identical regardless of `tdef.fields` order.
     let mut archived_winners: Vec<&crate::FieldDef> = Vec::new();
     for fdef in &tdef.fields {
-        if !fdef.archived
-            || !packed_fields.contains_id(fdef.id)
-            || tdef.field_by_name(&fdef.name).is_some()
-            || extra.contains_name(&fdef.name)
-        {
+        if !fdef.archived {
+            continue;
+        }
+        if !packed_fields.contains_id(fdef.id) {
+            continue;
+        }
+        if tdef.field_by_name(&fdef.name).is_some() || extra.contains_name(&fdef.name) {
             continue;
         }
         let shadowed_by_higher_archived = tdef.fields.iter().any(|other| {
@@ -1731,7 +1729,14 @@ mod tests {
         let err_single = decode_single_field(&row_bytes, FieldId(1), |_| Ok(None)).unwrap_err();
         assert_eq!(err_single.code, ErrorCode::Corrupted);
 
-        // 2. Inline FLAG_EXTRA_ZSTD decompressing > INLINE_BLOB_THRESHOLD must also be rejected.
+        // 2. Inline FLAG_EXTRA_ZSTD decompressing a *valid* ExtraFields map > INLINE_BLOB_THRESHOLD
+        // must be rejected specifically by the 4 KiB cap (not by decode_extra_slice).
+        let mut valid_oversized_extra = Vec::new();
+        valid_oversized_extra.extend_from_slice(&1u32.to_le_bytes()); // extra_count = 1
+        valid_oversized_extra.extend_from_slice(&1u32.to_le_bytes()); // klen = 1
+        valid_oversized_extra.extend_from_slice(b"k");
+        encode_value(&CanonicalValue::Bytes(vec![0u8; INLINE_BLOB_THRESHOLD + 64]), &mut valid_oversized_extra);
+        let compressed_extra = compress_zstd_level1(&valid_oversized_extra).expect("zstd compress extra");
         let mut extra_row = Vec::new();
         extra_row.extend_from_slice(&TypeId(1).0.to_le_bytes());
         extra_row.extend_from_slice(&(FLAG_HAS_EXTRA | FLAG_EXTRA_ZSTD).to_le_bytes());
@@ -1742,13 +1747,20 @@ mod tests {
         extra_row.extend_from_slice(&0i64.to_le_bytes());
         extra_row.extend_from_slice(&0i64.to_le_bytes());
         extra_row.extend_from_slice(b"a");
-        let extra_frame_len = 4 + compressed.len();
+        let extra_frame_len = 4 + compressed_extra.len();
         extra_row.extend_from_slice(&(extra_frame_len as u32).to_le_bytes());
-        extra_row.extend_from_slice(&(oversized_val.len() as u32).to_le_bytes());
-        extra_row.extend_from_slice(&compressed);
-        assert_eq!(decode_row(&extra_row, |_| Ok(None)).unwrap_err().code, ErrorCode::Corrupted);
+        extra_row.extend_from_slice(&(valid_oversized_extra.len() as u32).to_le_bytes());
+        extra_row.extend_from_slice(&compressed_extra);
+        let extra_err = decode_row(&extra_row, |_| Ok(None)).unwrap_err();
+        assert_eq!(extra_err.code, ErrorCode::Corrupted);
+        assert!(
+            extra_err.message.contains("exceeds max 4096"),
+            "expected inline 4 KiB zstd cap error, got: {}",
+            extra_err.message
+        );
 
-        // 3. Aliased / identical FieldDir offsets (OOM multiplier) must be rejected in both full & projected decode.
+        // 3. Aliased / identical FieldDir offsets (OOM multiplier) must be rejected in full decode,
+        // projected decode including only FieldId(1), AND projected decode including only FieldId(2).
         let mut aliased = Vec::new();
         aliased.extend_from_slice(&TypeId(1).0.to_le_bytes());
         aliased.extend_from_slice(&0u16.to_le_bytes());
@@ -1770,6 +1782,40 @@ mod tests {
         assert_eq!(
             decode_row_projected(&aliased, |fid| fid == FieldId(1), |_| Ok(None)).unwrap_err().code,
             ErrorCode::Corrupted
+        );
+        assert_eq!(
+            decode_row_projected(&aliased, |fid| fid == FieldId(2), |_| Ok(None)).unwrap_err().code,
+            ErrorCode::Corrupted
+        );
+
+        // 4. Strictly-increasing yet *overlapping* inline offsets: FieldId(1) occupies bytes 16..25
+        // (Int = 9 bytes), while FieldId(2) starts at offset 20 (20 > 16, 20 < 25).
+        let mut overlapping = Vec::new();
+        overlapping.extend_from_slice(&TypeId(1).0.to_le_bytes());
+        overlapping.extend_from_slice(&0u16.to_le_bytes());
+        overlapping.extend_from_slice(&2u16.to_le_bytes());
+        overlapping.extend_from_slice(&1u16.to_le_bytes());
+        overlapping.extend_from_slice(&1u64.to_le_bytes());
+        overlapping.extend_from_slice(&0i64.to_le_bytes());
+        overlapping.extend_from_slice(&0i64.to_le_bytes());
+        overlapping.extend_from_slice(&0i64.to_le_bytes());
+        overlapping.extend_from_slice(b"a");
+        // FieldId(1) at offset 16, FieldId(2) at offset 20 (strictly > 16, overlaps FieldId(1)).
+        overlapping.extend_from_slice(&1u16.to_le_bytes());
+        overlapping.push(0);
+        overlapping.push(0);
+        overlapping.extend_from_slice(&16u32.to_le_bytes());
+        overlapping.extend_from_slice(&2u16.to_le_bytes());
+        overlapping.push(0);
+        overlapping.push(0);
+        overlapping.extend_from_slice(&20u32.to_le_bytes());
+        encode_value(&CanonicalValue::Int(0x0102_0304_0506_0708), &mut overlapping);
+        let overlap_err = decode_row_projected(&overlapping, |fid| fid == FieldId(1), |_| Ok(None)).unwrap_err();
+        assert_eq!(overlap_err.code, ErrorCode::Corrupted);
+        assert!(
+            overlap_err.message.contains("overlapping inline field"),
+            "expected overlapping inline field error, got: {}",
+            overlap_err.message
         );
     }
 
@@ -1810,20 +1856,31 @@ mod tests {
         let encoded = encode_row(&good).unwrap();
         let (_, payload_off) = decode_row_header(&encoded.row_bytes).unwrap();
 
-        // 2. decode_single_field rejects val_off pointing inside inline ExtraFields (dir_end + 4).
+        // 2. decode_single_field & projected decode (even skipping all fields) reject val_off inside
+        // inline ExtraFields (val_off < values_base) AND val_off >= payload.len().
         let mut in_extra = encoded.row_bytes.clone();
         let dir_end_u32 = 16u32;
         in_extra[payload_off + 4..payload_off + 8].copy_from_slice(&(dir_end_u32 + 4).to_le_bytes());
         assert_eq!(decode_single_field(&in_extra, FieldId(1), |_| Ok(None)).unwrap_err().code, ErrorCode::Corrupted);
         assert_eq!(decode_row(&in_extra, |_| Ok(None)).unwrap_err().code, ErrorCode::Corrupted);
+        assert_eq!(decode_row_projected(&in_extra, |_| false, |_| Ok(None)).unwrap_err().code, ErrorCode::Corrupted);
 
-        // 3. Unsorted FieldDir (FieldId(2) before FieldId(1)) rejected by decode_row.
+        let mut past_end = encoded.row_bytes.clone();
+        let payload_len_u32 = (past_end.len() - payload_off) as u32;
+        past_end[payload_off + 12..payload_off + 16].copy_from_slice(&payload_len_u32.to_le_bytes());
+        assert_eq!(decode_row_projected(&past_end, |_| false, |_| Ok(None)).unwrap_err().code, ErrorCode::Corrupted);
+
+        // 3. Unsorted FieldDir (FieldId(2) before FieldId(1)) AND duplicate FieldId (both FieldId(1)) rejected.
         let mut unsorted = encoded.row_bytes.clone();
         let e0 = unsorted[payload_off..payload_off + 8].to_vec();
         let e1 = unsorted[payload_off + 8..payload_off + 16].to_vec();
         unsorted[payload_off..payload_off + 8].copy_from_slice(&e1);
         unsorted[payload_off + 8..payload_off + 16].copy_from_slice(&e0);
         assert_eq!(decode_row(&unsorted, |_| Ok(None)).unwrap_err().code, ErrorCode::Corrupted);
+
+        let mut dup_fid = encoded.row_bytes.clone();
+        dup_fid[payload_off + 8..payload_off + 10].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(decode_row(&dup_fid, |_| Ok(None)).unwrap_err().code, ErrorCode::Corrupted);
 
         // 4. Non-zero reserved byte entry[2] rejected.
         let mut bad_reserved = encoded.row_bytes.clone();
@@ -1839,12 +1896,27 @@ mod tests {
         zero_fid[payload_off..payload_off + 2].copy_from_slice(&0u16.to_le_bytes());
         assert_eq!(decode_row(&zero_fid, |_| Ok(None)).unwrap_err().code, ErrorCode::Corrupted);
 
-        // 6. FIELD_FLAG_BLOB without row FLAG_HAS_BLOBS rejected by both decode_row and decode_single_field.
+        // 6. FIELD_FLAG_BLOB without row FLAG_HAS_BLOBS rejected even when `load_blob` returns a valid blob.
+        let mut valid_raw_blob = vec![0x00];
+        encode_value(&CanonicalValue::Int(42), &mut valid_raw_blob);
         let mut blob_no_flag = encoded.row_bytes.clone();
         blob_no_flag[payload_off + 3] = FIELD_FLAG_BLOB;
-        assert_eq!(decode_row(&blob_no_flag, |_| Ok(None)).unwrap_err().code, ErrorCode::Corrupted);
         assert_eq!(
-            decode_single_field(&blob_no_flag, FieldId(1), |_| Ok(None)).unwrap_err().code,
+            decode_row(&blob_no_flag, |_| Ok(Some(valid_raw_blob.clone()))).unwrap_err().code,
+            ErrorCode::Corrupted
+        );
+        assert_eq!(
+            decode_single_field(&blob_no_flag, FieldId(1), |_| Ok(Some(valid_raw_blob.clone()))).unwrap_err().code,
+            ErrorCode::Corrupted
+        );
+
+        // 6b. Row FLAG_HAS_BLOBS set with zero blob fields rejected by both decode_row and decode_row_projected.
+        let mut flag_no_blob = encoded.row_bytes.clone();
+        let cur_flags = u16::from_le_bytes([flag_no_blob[2], flag_no_blob[3]]);
+        flag_no_blob[2..4].copy_from_slice(&(cur_flags | FLAG_HAS_BLOBS).to_le_bytes());
+        assert_eq!(decode_row(&flag_no_blob, |_| Ok(None)).unwrap_err().code, ErrorCode::Corrupted);
+        assert_eq!(
+            decode_row_projected(&flag_no_blob, |_| false, |_| Ok(None)).unwrap_err().code,
             ErrorCode::Corrupted
         );
 
@@ -1865,12 +1937,13 @@ mod tests {
             nullable: false,
             archived,
         };
-        // Higher archived FieldId(8) precedes lower archived FieldId(7) in `tdef.fields`.
+        // Higher archived FieldId(8) precedes lower archived FieldId(7) in `tdef.fields`,
+        // plus an unrelated higher archived FieldId(9) ("other") to guard `fdef.archived && fdef.name == name`.
         let tdef = TypeDef {
             id: TypeId(1),
             name: "Doc".into(),
-            fields: vec![mk_fdef(8, "dup", true), mk_fdef(7, "dup", true)],
-            next_field_id: 9,
+            fields: vec![mk_fdef(9, "other", true), mk_fdef(8, "dup", true), mk_fdef(7, "dup", true)],
+            next_field_id: 10,
             archived: false,
             additional_fields: true,
             short_code: None,
@@ -1880,6 +1953,7 @@ mod tests {
         let fields = BTreeMap::from([
             (FieldId(7), CanonicalValue::EntityRef(777)),
             (FieldId(8), CanonicalValue::String("high".into())),
+            (FieldId(9), CanonicalValue::String("other-val".into())),
         ]);
         let extra = BTreeMap::new();
         let borrowed = resolve_row_fields_parts(&tdef, &fields, &extra);
@@ -1895,7 +1969,7 @@ mod tests {
             header: RowHeader {
                 type_id: TypeId(1),
                 flags: 0,
-                field_count: 2,
+                field_count: 3,
                 ext_id: "d".into(),
                 updated_seq: 1,
                 created_at_ms: 0,
@@ -1905,10 +1979,14 @@ mod tests {
             fields,
             extra,
         };
-        let expected = BTreeMap::from([("dup".into(), CanonicalValue::String("high".into()))]);
+        let expected = BTreeMap::from([
+            ("dup".into(), CanonicalValue::String("high".into())),
+            ("other".into(), CanonicalValue::String("other-val".into())),
+        ]);
         assert_eq!(borrowed, expected);
         assert_eq!(owned, expected);
-        assert_eq!(emit_count, 1);
+        assert_eq!(emit_count, 2);
         assert_eq!(resolve_single_field(&tdef, &packed, "dup"), Some(CanonicalValue::String("high".into())));
+        assert_eq!(resolve_single_field(&tdef, &packed, "absent"), None);
     }
 }

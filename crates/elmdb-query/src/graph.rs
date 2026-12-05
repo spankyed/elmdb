@@ -70,14 +70,6 @@ impl ShewchukBand {
         }
     }
 
-    #[inline]
-    fn heap_bytes(&self) -> usize {
-        match &self.parts {
-            ShewchukParts::Inline { .. } => 0,
-            ShewchukParts::Heap(v) => v.capacity().saturating_mul(std::mem::size_of::<f64>()),
-        }
-    }
-
     fn add(&mut self, mut x: f64) {
         if x == 0.0 {
             return;
@@ -174,11 +166,6 @@ pub struct ExactSum {
 }
 
 impl ExactSum {
-    #[inline]
-    fn heap_bytes(&self) -> usize {
-        self.low.heap_bytes().saturating_add(self.high.heap_bytes())
-    }
-
     /// Adds `x` to the expansion. Returns `false` (leaving the accumulator unchanged) only if `x` is
     /// non-finite; finite inputs never fail from intermediate overflow.
     pub fn add(&mut self, x: f64) -> bool {
@@ -1486,14 +1473,11 @@ pub fn adamic_adar_similar_tracked<R: KvRead>(
                 continue;
             }
             let prev_len = scores.len();
-            let entry = scores.entry(other).or_default();
-            let before_heap = entry.heap_bytes();
-            entry.add(contrib);
-            let heap_delta = entry.heap_bytes().saturating_sub(before_heap);
-            let slot_delta: usize = if scores.len() > prev_len { 80 } else { 0 };
-            let total_delta = slot_delta.saturating_add(heap_delta);
-            if total_delta > 0 {
-                approx_bytes = approx_bytes.saturating_add(total_delta);
+            scores.entry(other).or_default().add(contrib);
+            if scores.len() > prev_len {
+                // `(EntityKey, ExactSum)` is 72 B (80 B with hashbrown load factor); `1/ln(deg)` terms
+                // lie in `[0.0225, 1.4427]`, so `ExactSum` stays inline in `ShewchukParts::Inline`.
+                approx_bytes = approx_bytes.saturating_add(80);
                 if approx_bytes > opts.max_heap_bytes {
                     return Err(ElmdbError::new(
                         ErrorCode::ResourceLimit,
@@ -2093,5 +2077,136 @@ mod phase2_graph_tests {
         let aa_some = adamic_adar_similar(&ro, &dbs, Some(&cand_set), &[], EdgeDir::Out, EntityKey(1), 10).unwrap();
         assert_eq!(aa_none.iter().map(|&(k, _)| k).collect::<Vec<_>>(), vec![EntityKey(3)]);
         assert_eq!(aa_some, aa_none);
+    }
+
+    #[test]
+    fn adamic_adar_sorted_mids_and_scores_slot_budget_boundaries() {
+        use elmdb_engine::RelKey;
+        use elmdb_sim::{SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DurabilityGate, DurabilityMode, GatedWriteTxn};
+        use std::path::PathBuf;
+
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x67; 16]));
+        let (gate, _) =
+            DurabilityGate::open(store, vfs, PathBuf::from("/sim/aa-slot-budget"), DurabilityMode::Unsafe).unwrap();
+        let mut txn = gate.begin_write().unwrap();
+        let dbs = SystemDbs::open_or_create(&mut txn).unwrap();
+        fn put_adj(
+            txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>,
+            dbs: &SystemDbs,
+            tag: u8,
+            owner: u64,
+            peer: u64,
+            rk: u64,
+        ) {
+            let mut k = [0u8; 19];
+            k[0] = tag;
+            k[1..9].copy_from_slice(&EntityKey(owner).to_be_bytes());
+            k[9..11].copy_from_slice(&RelKindId(1).0.to_be_bytes());
+            k[11..19].copy_from_slice(&RelKey(rk).to_be_bytes());
+            let mut v = [0u8; 16];
+            v[0..8].copy_from_slice(&EntityKey(peer).to_be_bytes());
+            v[8..16].copy_from_slice(&1.0f64.to_bits().to_le_bytes());
+            txn.put(dbs.adj, &k, &v).unwrap();
+        }
+        const TAG_ADJ_OUT: u8 = 0x01;
+        const TAG_ADJ_IN: u8 = 0x02;
+        let mut next_rk = 1u64;
+        let mut link = |txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>, src: u64, dst: u64| {
+            let rk = next_rk;
+            next_rk += 1;
+            put_adj(txn, &dbs, TAG_ADJ_OUT, src, dst, rk);
+            put_adj(txn, &dbs, TAG_ADJ_IN, dst, src, rk);
+        };
+
+        // Case A: seed 10 -> {11, 12}, each with in-degree 1.
+        // With include_trashed=true: scratch_nbrs=2*16=32 B, sorted_mids=2*8=16 B -> exact 48 B at sorted_mids check!
+        link(&mut txn, 10, 11);
+        link(&mut txn, 10, 12);
+
+        // Case B: seed 100 and candidate 101 share 2 mid-nodes (200, 201), so `scores.entry(101)` is
+        // inserted once (+80 B) and updated on the second mid (+0 B), killing `scores.len() > prev_len` -> `>=`.
+        link(&mut txn, 100, 200);
+        link(&mut txn, 101, 200);
+        link(&mut txn, 100, 201);
+        link(&mut txn, 101, 201);
+        txn.commit().unwrap();
+
+        let ro = gate.begin_read().unwrap();
+        let empty = FxHashSet::default();
+        // Verify exact sorted_mids boundary (48 ok, 47 ResourceLimit) kills `>` -> `>=` and `>` -> `==`.
+        let sm_ok = GraphBuildOpts { include_trashed: true, max_heap_bytes: 48, ..GraphBuildOpts::default() };
+        let sm_err = GraphBuildOpts { include_trashed: true, max_heap_bytes: 47, ..GraphBuildOpts::default() };
+        assert!(
+            adamic_adar_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Set(&empty),
+                &[],
+                EdgeDir::Out,
+                EntityKey(10),
+                10,
+                &sm_ok,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(
+            adamic_adar_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Set(&empty),
+                &[],
+                EdgeDir::Out,
+                EntityKey(10),
+                10,
+                &sm_err,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ResourceLimit
+        );
+
+        // scratch_nbrs peak = 2 (32 B); sorted_mids = 2 * 8 = 16 B; scores(1) = 80 B -> exact 128 B.
+        let cand_101 = FxHashSet::from_iter([EntityKey(101)]);
+        let exact_ok = GraphBuildOpts { include_trashed: true, max_heap_bytes: 128, ..GraphBuildOpts::default() };
+        let exact_err = GraphBuildOpts { include_trashed: true, max_heap_bytes: 127, ..GraphBuildOpts::default() };
+        let res = adamic_adar_similar_tracked(
+            &ro,
+            &dbs,
+            SimilarityCandidates::Set(&cand_101),
+            &[],
+            EdgeDir::Out,
+            EntityKey(100),
+            10,
+            &exact_ok,
+            &mut |_, _| {},
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].0, EntityKey(101));
+        assert_eq!(
+            adamic_adar_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Set(&cand_101),
+                &[],
+                EdgeDir::Out,
+                EntityKey(100),
+                10,
+                &exact_err,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ResourceLimit
+        );
     }
 }
