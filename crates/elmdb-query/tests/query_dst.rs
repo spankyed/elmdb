@@ -4676,3 +4676,352 @@ fn stack3_exact_sum_covering_overflow_leiden_cancel_limits_and_plan_cache_consum
     assert_eq!(r1.result, r2.result);
     assert!(qe.cache_stats().hits >= 1);
 }
+
+#[test]
+fn keyset_cursor_index_seeks_match_unoptimized_and_stay_bounded_with_watch_soundness() {
+    use elmdb_query::ExecMode;
+
+    let (engine, _reg, ids) = open_sim(BuildPolicy::EagerInSchemaChange);
+    let qe = QueryEngine::default();
+
+    // Insert 400 notes: 390 distinct `score` & `tag` values + 10 duplicate `score = 200` / `tag = "t-0200"`.
+    let mut ops = Vec::new();
+    for i in 0..390i64 {
+        ops.push(WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some(format!("note-{i:04}")),
+            fields: vec![
+                ("tag".into(), CanonicalValue::String(format!("t-{:04}", (i * 37) % 390))),
+                ("score".into(), CanonicalValue::Int(i)),
+            ],
+        });
+    }
+    for j in 0..10i64 {
+        ops.push(WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some(format!("dup-{j:02}")),
+            fields: vec![
+                ("tag".into(), CanonicalValue::String("t-0200".into())),
+                ("score".into(), CanonicalValue::Int(200)),
+            ],
+        });
+    }
+    let res = engine.execute_batch(&ops).unwrap();
+    let keys: Vec<EntityKey> = res.created_ids.iter().map(|id| engine.get_row(id).unwrap().unwrap().key).collect();
+    // Trash one key near the end to exercise live vs include_trashed in TypeKeyOrder.
+    engine.execute_batch(&[WireOp::Trash { target: EntityTarget::ExternalId("note-0360".into()) }]).unwrap();
+
+    // 1. OrderSpec::EntityKey(Asc) with and without cursor, both live and include_trashed.
+    for include_trashed in [false, true] {
+        for after in [None, Some(Cursor::EntityKey(keys[350])), Some(Cursor::EntityKey(EntityKey(u64::MAX)))] {
+            let plan = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::OrderSlice {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: ids.note_type, include_trashed })),
+                    order: OrderSpec::EntityKey(OrderDir::Asc),
+                    after: after.clone(),
+                    limit: Some(20),
+                }),
+                terminal: TerminalSpec::Ids,
+            });
+            let opt = qe.execute(&engine, &plan, ExecBudgets::default()).unwrap();
+            let raw =
+                qe.execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+            assert_eq!(opt.result, raw.result, "TypeKeyOrder mismatch (trashed={include_trashed}, after={after:?})");
+            assert!(opt.explain.pushed_filters.iter().any(|s| s == "TypeKeyOrder"));
+            assert!(
+                opt.explain.batches_pulled <= 2,
+                "TypeKeyOrder near-end page must scan O(1) batches, got {}",
+                opt.explain.batches_pulled
+            );
+        }
+    }
+
+    // 2. OrderSpec::Field (Int & String) Asc & Desc with keyset cursors (including duplicates & near-end).
+    let field_cases: Vec<(FieldId, OrderDir, Cursor)> = vec![
+        (ids.score, OrderDir::Asc, Cursor::Field { value: CanonicalValue::Int(350), key: keys[350] }),
+        (ids.score, OrderDir::Desc, Cursor::Field { value: CanonicalValue::Int(40), key: keys[40] }),
+        (ids.score, OrderDir::Asc, Cursor::Field { value: CanonicalValue::Int(200), key: keys[393] }),
+        (ids.score, OrderDir::Desc, Cursor::Field { value: CanonicalValue::Int(200), key: keys[395] }),
+        (ids.tag, OrderDir::Asc, Cursor::Field { value: CanonicalValue::String("t-0340".into()), key: EntityKey(0) }),
+        (
+            ids.tag,
+            OrderDir::Desc,
+            Cursor::Field { value: CanonicalValue::String("t-0050".into()), key: EntityKey(u64::MAX) },
+        ),
+    ];
+    for (field, dir, cursor) in field_cases {
+        let plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                    type_id: ids.note_type,
+                    include_trashed: false,
+                })),
+                order: OrderSpec::Field { field, dir, locale: None },
+                after: Some(cursor.clone()),
+                limit: Some(25),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let opt = qe.execute(&engine, &plan, ExecBudgets::default()).unwrap();
+        let raw = qe.execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+        assert_eq!(opt.result, raw.result, "ValueKeysetOrder mismatch for ({field:?}, {dir:?}, {cursor:?})");
+        assert!(
+            opt.explain.pushed_filters.iter().any(|s| s.starts_with("ValueKeysetOrder(")),
+            "expected ValueKeysetOrder pushdown, got {:?}",
+            opt.explain.pushed_filters
+        );
+        assert!(
+            opt.explain.batches_pulled <= 2,
+            "ValueKeysetOrder near-end page must scan O(1) batches, got {}",
+            opt.explain.batches_pulled
+        );
+    }
+
+    // 3. Non-indexed cursor (Null) falls back cleanly and matches unoptimized scan.
+    let null_cursor_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: ids.note_type, include_trashed: false })),
+            order: OrderSpec::Field { field: ids.score, dir: OrderDir::Asc, locale: None },
+            after: Some(Cursor::Field { value: CanonicalValue::Null, key: EntityKey(0) }),
+            limit: Some(10),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    assert_eq!(
+        qe.execute(&engine, &null_cursor_plan, ExecBudgets::default()).unwrap().result,
+        qe.execute_with_mode(&engine, &null_cursor_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
+            .unwrap()
+            .result
+    );
+
+    // 4. Watch recording soundness: keyset field order records full subdb range `[0x01, 0x05)` (not top-K watermark).
+    #[derive(Default)]
+    struct KeysetRec {
+        subdb_ranges: Vec<(u16, Vec<u8>, Vec<u8>)>,
+        topks: usize,
+    }
+    impl QueryReadRecorder for KeysetRec {
+        fn is_noop(&self) -> bool {
+            false
+        }
+        fn record_subdb_range(&mut self, slot: u16, start_inc: &[u8], end_exc: &[u8]) {
+            self.subdb_ranges.push((slot, start_inc.to_vec(), end_exc.to_vec()));
+        }
+        fn record_topk_watermark(
+            &mut self,
+            _type_id: TypeId,
+            _field: FieldId,
+            _dir: OrderDir,
+            _boundary_val: &CanonicalValue,
+            _boundary_key: EntityKey,
+        ) {
+            self.topks += 1;
+        }
+    }
+    let watched_plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: ids.note_type, include_trashed: false })),
+            order: OrderSpec::Field { field: ids.score, dir: OrderDir::Asc, locale: None },
+            after: Some(Cursor::Field { value: CanonicalValue::Int(350), key: keys[350] }),
+            limit: Some(10),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    let mut rec = KeysetRec::default();
+    let _ = qe.execute_tracked(&engine, &watched_plan, ExecBudgets::default(), &mut rec).unwrap();
+    let score_slot = engine.schema().indexes.iter().find(|i| i.name == "note_score").unwrap().slot;
+    assert_eq!(rec.topks, 0, "keyset page must not record a top-K watermark");
+    assert!(
+        rec.subdb_ranges.iter().any(|(s, a, b)| *s == score_slot && a == &[0x01] && b == &[0x05]),
+        "keyset page must record full [0x01, 0x05) range on note_score slot, got {:?}",
+        rec.subdb_ranges
+    );
+}
+
+mod keyset_seek_proptest {
+    use super::*;
+    use elmdb_query::ExecMode;
+    use proptest::prelude::*;
+
+    fn domain(i: u8) -> CanonicalValue {
+        match i % 9 {
+            0 => CanonicalValue::Int(0),
+            1 => CanonicalValue::Int(1),
+            2 => CanonicalValue::Int(2),
+            3 => CanonicalValue::Float(2.5),
+            4 => CanonicalValue::Int(3),
+            5 => CanonicalValue::Float(3.0),
+            6 => CanonicalValue::Int(-7),
+            7 => CanonicalValue::String("a".into()),
+            _ => CanonicalValue::String("b".into()),
+        }
+    }
+
+    fn probe_val(i: u8) -> CanonicalValue {
+        match i % 16 {
+            0..=8 => domain(i),
+            9 => CanonicalValue::Int(-100),
+            10 => CanonicalValue::Float(1.5),
+            11 => CanonicalValue::String("aa".into()),
+            12 => CanonicalValue::Bool(true),
+            13 => CanonicalValue::Null,
+            14 => CanonicalValue::Int(1000),
+            _ => CanonicalValue::Timestamp { ms: 5, ns: 0 },
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 60, ..ProptestConfig::default() })]
+        #[test]
+        fn keyset_seek_matches_scan(
+            rows in proptest::collection::vec(0u8..9, 0..80),
+            heavy in 0usize..700,
+            heavy_val in 0u8..9,
+            kill in proptest::collection::vec((0usize..1000, any::<bool>()), 0..40),
+            probes in proptest::collection::vec((0u8..16, 0usize..2000, 0u8..6, any::<bool>(), 0u8..5), 1..30),
+        ) {
+            let (engine, _reg, ids) = open_sim(BuildPolicy::EagerInSchemaChange);
+            let qe = QueryEngine::default();
+            let mut vals: Vec<u8> = rows;
+            // Interleave heavy duplicates to force bucketed (> 256) postings.
+            for j in 0..heavy {
+                vals.insert((j * 7) % (vals.len() + 1), heavy_val);
+            }
+            let ops: Vec<WireOp> = vals
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| WireOp::Create {
+                    type_name: "Note".into(),
+                    external_id: Some(format!("n{i}")),
+                    fields: vec![("score".into(), domain(v))],
+                })
+                .collect();
+            let keys: Vec<EntityKey> = if ops.is_empty() {
+                vec![]
+            } else {
+                let res = engine.execute_batch(&ops).unwrap();
+                res.created_ids.iter().map(|id| engine.get_row(id).unwrap().unwrap().key).collect()
+            };
+            let mut dead = Vec::new();
+            for &(ix, destroy) in &kill {
+                if keys.is_empty() {
+                    break;
+                }
+                let i = ix % keys.len();
+                let t = EntityTarget::ExternalId(format!("n{i}"));
+                let op = if destroy { WireOp::Destroy { target: t } } else { WireOp::Trash { target: t } };
+                if engine.execute_batch(&[op]).is_ok() && destroy {
+                    dead.push(keys[i]);
+                }
+            }
+            for &(pv, pk, kk, desc, lim) in &probes {
+                let key = match kk {
+                    0 => EntityKey(0),
+                    1 => EntityKey(u64::MAX),
+                    _ if keys.is_empty() => EntityKey(pk as u64),
+                    2 => keys[pk % keys.len()],
+                    3 => EntityKey(keys[pk % keys.len()].0 + 1),
+                    4 => EntityKey(keys[pk % keys.len()].0.saturating_sub(1)),
+                    _ => dead.get(pk % dead.len().max(1)).copied().unwrap_or(EntityKey(pk as u64)),
+                };
+                let limit = match lim {
+                    0 => Some(1),
+                    1 => Some(7),
+                    2 => Some(50),
+                    3 => Some(400),
+                    _ => None,
+                };
+                let dir = if desc { OrderDir::Desc } else { OrderDir::Asc };
+                let mk = |order: OrderSpec, after: Cursor, inc: bool| {
+                    LogicalPlan::new(LogicalNode::Terminal {
+                        input: Box::new(LogicalNode::OrderSlice {
+                            input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                                type_id: ids.note_type,
+                                include_trashed: inc,
+                            })),
+                            order,
+                            after: Some(after),
+                            limit,
+                        }),
+                        terminal: TerminalSpec::Ids,
+                    })
+                };
+                let plan = mk(
+                    OrderSpec::Field { field: ids.score, dir, locale: None },
+                    Cursor::Field { value: probe_val(pv), key },
+                    false,
+                );
+                let opt = qe.execute(&engine, &plan, ExecBudgets::default()).unwrap();
+                let raw = qe
+                    .execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
+                    .unwrap();
+                prop_assert_eq!(
+                    &opt.result,
+                    &raw.result,
+                    "field val={:?} key={:?} dir={:?} lim={:?} pushed={:?}",
+                    probe_val(pv),
+                    key,
+                    dir,
+                    limit,
+                    opt.explain.pushed_filters
+                );
+                for inc in [false, true] {
+                    let plan = mk(OrderSpec::EntityKey(OrderDir::Asc), Cursor::EntityKey(key), inc);
+                    let opt = qe.execute(&engine, &plan, ExecBudgets::default()).unwrap();
+                    let raw = qe
+                        .execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
+                        .unwrap();
+                    prop_assert_eq!(
+                        &opt.result,
+                        &raw.result,
+                        "typekey key={:?} inc={} lim={:?}",
+                        key,
+                        inc,
+                        limit
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keyset_fast_path_is_hit_with_bucketed_value() {
+        let (engine, _reg, ids) = open_sim(BuildPolicy::EagerInSchemaChange);
+        let qe = QueryEngine::default();
+        let ops: Vec<WireOp> = (0..600)
+            .map(|i| WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some(format!("n{i}")),
+                fields: vec![("score".into(), CanonicalValue::Int(if i % 3 == 0 { i } else { 5 }))],
+            })
+            .collect();
+        let res = engine.execute_batch(&ops).unwrap();
+        let keys: Vec<EntityKey> = res.created_ids.iter().map(|id| engine.get_row(id).unwrap().unwrap().key).collect();
+        for dir in [OrderDir::Asc, OrderDir::Desc] {
+            for k in [keys[1], keys[299], keys[598], EntityKey(0), EntityKey(u64::MAX)] {
+                let plan = LogicalPlan::new(LogicalNode::Terminal {
+                    input: Box::new(LogicalNode::OrderSlice {
+                        input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                            type_id: ids.note_type,
+                            include_trashed: false,
+                        })),
+                        order: OrderSpec::Field { field: ids.score, dir, locale: None },
+                        after: Some(Cursor::Field { value: CanonicalValue::Int(5), key: k }),
+                        limit: Some(30),
+                    }),
+                    terminal: TerminalSpec::Ids,
+                });
+                let opt = qe.execute(&engine, &plan, ExecBudgets::default()).unwrap();
+                let raw = qe
+                    .execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
+                    .unwrap();
+                assert!(
+                    opt.explain.pushed_filters.iter().any(|s| s.starts_with("ValueKeysetOrder(")),
+                    "{:?}",
+                    opt.explain.pushed_filters
+                );
+                assert_eq!(opt.result, raw.result, "dir={dir:?} k={k:?}");
+            }
+        }
+    }
+}

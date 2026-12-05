@@ -819,6 +819,140 @@ impl PackedEdge {
     }
 }
 
+trait FieldMapAccess {
+    type Value;
+    fn contains_id(&self, id: FieldId) -> bool;
+    fn take_id(&mut self, id: FieldId) -> Option<Self::Value>;
+}
+
+impl FieldMapAccess for BTreeMap<FieldId, CanonicalValue> {
+    type Value = CanonicalValue;
+    fn contains_id(&self, id: FieldId) -> bool {
+        self.contains_key(&id)
+    }
+    fn take_id(&mut self, id: FieldId) -> Option<CanonicalValue> {
+        self.remove(&id)
+    }
+}
+
+impl<'a> FieldMapAccess for &'a BTreeMap<FieldId, CanonicalValue> {
+    type Value = &'a CanonicalValue;
+    fn contains_id(&self, id: FieldId) -> bool {
+        self.contains_key(&id)
+    }
+    fn take_id(&mut self, id: FieldId) -> Option<&'a CanonicalValue> {
+        self.get(&id)
+    }
+}
+
+trait ExtraMapAccess {
+    type Key;
+    type Value;
+    fn contains_name(&self, name: &str) -> bool;
+    fn key_str(k: &Self::Key) -> &str;
+    fn key_into_string(k: Self::Key) -> String;
+    fn into_entries(self) -> impl Iterator<Item = (Self::Key, Self::Value)>;
+}
+
+impl ExtraMapAccess for BTreeMap<String, CanonicalValue> {
+    type Key = String;
+    type Value = CanonicalValue;
+    fn contains_name(&self, name: &str) -> bool {
+        self.contains_key(name)
+    }
+    fn key_str(k: &String) -> &str {
+        k.as_str()
+    }
+    fn key_into_string(k: String) -> String {
+        k
+    }
+    fn into_entries(self) -> impl Iterator<Item = (String, CanonicalValue)> {
+        self.into_iter()
+    }
+}
+
+impl<'a> ExtraMapAccess for &'a BTreeMap<String, CanonicalValue> {
+    type Key = &'a String;
+    type Value = &'a CanonicalValue;
+    fn contains_name(&self, name: &str) -> bool {
+        self.contains_key(name)
+    }
+    fn key_str(k: &&'a String) -> &'a str {
+        k.as_str()
+    }
+    fn key_into_string(k: &'a String) -> String {
+        k.clone()
+    }
+    fn into_entries(self) -> impl Iterator<Item = (&'a String, &'a CanonicalValue)> {
+        self.iter()
+    }
+}
+
+/// Single authoritative 3-tier field resolution engine shared by `resolve_row_fields_parts`
+/// and `visit_resolved_row_fields_owned`.
+///
+/// Precedence: **Active Declared (exclusively owns its name) > Extra > Archived Declared (highest `FieldId`)**.
+/// Emits only winning `(name, value)` pairs — shadowed archived or extra values are never emitted.
+fn visit_resolved_fields_impl<FMap, EMap, V, E>(
+    tdef: &TypeDef,
+    mut packed_fields: FMap,
+    extra: EMap,
+    mut emit: impl FnMut(String, V) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E>
+where
+    FMap: FieldMapAccess<Value = V>,
+    EMap: ExtraMapAccess<Value = V>,
+{
+    // Tier 3 (lowest): Archived declared fields (highest `FieldId` wins), skipping any name
+    // owned by an active declared field, shadowed by `extra`, or shadowed by a higher-`FieldId`
+    // present archived field with the same name.
+    for fdef in &tdef.fields {
+        if !fdef.archived || tdef.field_by_name(&fdef.name).is_some() || extra.contains_name(&fdef.name) {
+            continue;
+        }
+        let shadowed_by_higher_archived = tdef.fields.iter().any(|other| {
+            other.archived && other.name == fdef.name && other.id > fdef.id && packed_fields.contains_id(other.id)
+        });
+        if shadowed_by_higher_archived {
+            continue;
+        }
+        if let Some(v) = packed_fields.take_id(fdef.id) {
+            emit(fdef.name.clone(), v)?;
+        }
+    }
+    // Tier 2: Extra fields (override archived fields of the same name; excluded if an active
+    // declared field owns the name).
+    for (k, v) in extra.into_entries() {
+        if tdef.field_by_name(EMap::key_str(&k)).is_none() {
+            emit(EMap::key_into_string(k), v)?;
+        }
+    }
+    // Tier 1 (highest): Active declared fields.
+    for fdef in &tdef.fields {
+        if !fdef.archived
+            && let Some(v) = packed_fields.take_id(fdef.id)
+        {
+            emit(fdef.name.clone(), v)?;
+        }
+    }
+    Ok(())
+}
+
+/// Visits only the winning `(name, value)` pairs of an owned row using the canonical 3-tier
+/// precedence (`Active Declared > Extra > Archived Declared (highest FieldId)`), moving values
+/// out of `packed_fields` and `extra` without cloning and without touching shadowed losers.
+pub fn visit_resolved_row_fields_owned<F, E>(
+    tdef: &TypeDef,
+    packed_fields: BTreeMap<FieldId, CanonicalValue>,
+    extra: BTreeMap<String, CanonicalValue>,
+    emit: F,
+) -> std::result::Result<(), E>
+where
+    F: FnMut(String, CanonicalValue) -> std::result::Result<(), E>,
+{
+    visit_resolved_fields_impl(tdef, packed_fields, extra, emit)
+}
+
 /// Single authoritative 3-tier field resolution across engine, query, and protocol layers.
 ///
 /// Precedence: **Active Declared (exclusively owns its name) > Extra > Archived Declared (highest `FieldId`)**.
@@ -833,31 +967,12 @@ pub fn resolve_row_fields_parts(
     extra: &BTreeMap<String, CanonicalValue>,
 ) -> BTreeMap<String, CanonicalValue> {
     let mut out = BTreeMap::new();
-    // Tier 3 (lowest): Archived declared fields, ascending by `FieldId` so higher `FieldId` wins,
-    // excluding names owned by an active declared field.
-    for fdef in &tdef.fields {
-        if fdef.archived
-            && tdef.field_by_name(&fdef.name).is_none()
-            && let Some(v) = packed_fields.get(&fdef.id)
-        {
-            out.insert(fdef.name.clone(), v.clone());
-        }
-    }
-    // Tier 2: Extra fields (override archived fields of the same name; excluded if an active
-    // declared field owns the name).
-    for (k, v) in extra {
-        if tdef.field_by_name(k).is_none() {
-            out.insert(k.clone(), v.clone());
-        }
-    }
-    // Tier 1 (highest): Active declared fields.
-    for fdef in &tdef.fields {
-        if !fdef.archived
-            && let Some(v) = packed_fields.get(&fdef.id)
-        {
-            out.insert(fdef.name.clone(), v.clone());
-        }
-    }
+    let Ok(()) =
+        visit_resolved_fields_impl::<_, _, _, std::convert::Infallible>(tdef, packed_fields, extra, |name, val| {
+            let prev = out.insert(name, val.clone());
+            debug_assert!(prev.is_none(), "visit_resolved_fields_impl must emit each winning field name at most once");
+            Ok(())
+        });
     out
 }
 
@@ -1417,5 +1532,85 @@ mod tests {
         }
         let enc_many = roundtrip_all(&make_row("many-16k", many, BTreeMap::new()));
         assert!(!enc_many.blob_field_ids.is_empty());
+    }
+
+    #[test]
+    fn three_tier_field_resolution_owned_and_borrowed_match_and_skip_losers() {
+        use crate::catalog::{FieldDef, FieldKind};
+
+        let mk_fdef = |id: u16, name: &str, archived: bool| FieldDef {
+            id: FieldId(id),
+            name: name.into(),
+            kind: FieldKind::String,
+            optional: true,
+            nullable: true,
+            archived,
+        };
+        let tdef = TypeDef {
+            id: TypeId(1),
+            name: "Item".into(),
+            fields: vec![
+                mk_fdef(1, "s", false),
+                mk_fdef(2, "unset_active", false),
+                mk_fdef(3, "s", true),
+                mk_fdef(4, "unset_active", true),
+                mk_fdef(5, "extra_wins", true),
+                mk_fdef(6, "only_archived", true),
+                mk_fdef(7, "dup_both", true),
+                mk_fdef(8, "dup_both", true),
+                mk_fdef(9, "dup_lower_only", true),
+                mk_fdef(10, "dup_lower_only", true),
+                mk_fdef(11, "unset_active_no_extra", false),
+                mk_fdef(12, "unset_active_no_extra", true),
+            ],
+            next_field_id: 13,
+            archived: false,
+            additional_fields: true,
+            short_code: None,
+            change_order: false,
+            declared_by: None,
+        };
+
+        let mut fields = BTreeMap::new();
+        fields.insert(FieldId(1), CanonicalValue::String("active-s".into()));
+        fields.insert(FieldId(3), CanonicalValue::String("archived-s".into()));
+        fields.insert(FieldId(4), CanonicalValue::String("archived-unset".into()));
+        fields.insert(FieldId(5), CanonicalValue::String("archived-extra-wins".into()));
+        fields.insert(FieldId(6), CanonicalValue::String("archived-only".into()));
+        fields.insert(FieldId(7), CanonicalValue::String("dup-low".into()));
+        fields.insert(FieldId(8), CanonicalValue::String("dup-high".into()));
+        // Only lower FieldId(9) is present while higher FieldId(10) is absent.
+        fields.insert(FieldId(9), CanonicalValue::String("lower-present".into()));
+        // Archived value shadowed by an unset active field with NO entry in `extra`.
+        fields.insert(FieldId(12), CanonicalValue::String("archived-unset-no-extra".into()));
+
+        let mut extra = BTreeMap::new();
+        extra.insert("s".into(), CanonicalValue::String("extra-s".into()));
+        extra.insert("unset_active".into(), CanonicalValue::String("extra-unset".into()));
+        extra.insert("extra_wins".into(), CanonicalValue::String("extra-val".into()));
+        extra.insert("only_extra".into(), CanonicalValue::String("extra-only".into()));
+
+        let borrowed = resolve_row_fields_parts(&tdef, &fields, &extra);
+
+        let mut owned = BTreeMap::new();
+        let mut emit_count = 0usize;
+        visit_resolved_row_fields_owned(&tdef, fields.clone(), extra.clone(), |k, v| {
+            emit_count += 1;
+            assert!(owned.insert(k, v).is_none(), "owned visitor must never emit shadowed duplicate names");
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+
+        let expected = BTreeMap::from([
+            ("s".into(), CanonicalValue::String("active-s".into())),
+            ("extra_wins".into(), CanonicalValue::String("extra-val".into())),
+            ("only_extra".into(), CanonicalValue::String("extra-only".into())),
+            ("only_archived".into(), CanonicalValue::String("archived-only".into())),
+            ("dup_both".into(), CanonicalValue::String("dup-high".into())),
+            ("dup_lower_only".into(), CanonicalValue::String("lower-present".into())),
+        ]);
+        assert_eq!(borrowed, expected);
+        assert_eq!(owned, expected);
+        assert_eq!(emit_count, expected.len());
     }
 }

@@ -120,16 +120,37 @@ try {
     setImmediate(step);
   });
   const writing = performance.now() - started;
-  engine.watches.flushSync();
+  const SETTLE_TIMEOUT_MS = 5_000;
+  let settledBeforeDeadline = true;
+  if (!NO_VIEWS && !engine.watches.settled()) {
+    settledBeforeDeadline = await new Promise<boolean>((resolve) => {
+      let done = false;
+      let unsub: (() => void) | undefined;
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        unsub?.();
+        resolve(false);
+      }, SETTLE_TIMEOUT_MS);
+      unsub = engine.watches.onSettled(() => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(true);
+      });
+    });
+  }
   const settledMs = performance.now() - started - writing;
   delay.disable();
   const used = process.cpuUsage(cpu);
   measuring = false;
 
-  const converged = NO_VIEWS || (Object.keys(views) as Name[]).every(
-    (name) => JSON.stringify(stats[name].last) === JSON.stringify(views[name].read()),
+  const converged = NO_VIEWS || (
+    settledBeforeDeadline &&
+    (Object.keys(views) as Name[]).every(
+      (name) => JSON.stringify(stats[name].last) === JSON.stringify(views[name].read()),
+    )
   );
-  if (!converged) throw new Error('One or more watches did not converge to current read state');
 
   const seconds = writing / 1000;
   console.log(JSON.stringify({
@@ -149,6 +170,9 @@ try {
       { deliveries: stats[name].deliveries, deliveriesPerSecond: Math.round(stats[name].deliveries / seconds) },
     ])),
   }));
+  if (!converged) {
+    throw new Error(`One or more watches did not converge within ${SETTLE_TIMEOUT_MS}ms (settledMs=${settledMs.toFixed(1)})`);
+  }
 } finally {
   delay.disable();
   for (const handle of handles) {

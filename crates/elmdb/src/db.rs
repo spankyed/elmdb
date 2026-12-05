@@ -36,7 +36,7 @@ use crate::lifecycle::{DbLifecycle, LifecycleGuard};
 use crate::protocol::{
     BatchResult, CanonicalQueryAnswer, CanonicalQuerySpec, CanonicalRelationRow, CanonicalRow, CheckReport,
     DatabaseStats, IndexStatus, OpenReport, QueryAnswer, QuerySpec, RelationRow, Row, Schema, SchemaChange,
-    compile_query_spec_canonical, materialize_query_answer_canonical,
+    compile_query_spec, compile_query_spec_canonical, materialize_query_answer, materialize_query_answer_canonical,
 };
 
 type EngineHandle = Engine<LmdbStore, OsVfs, SystemClock>;
@@ -1441,11 +1441,63 @@ impl Database {
         self.query_engine.execute(&eng, plan, budgets)
     }
 
+    /// Shared single-snapshot (or active `transact()` RYOW) execution harness for `execute_query_spec`
+    /// and `execute_query_spec_canonical`.
+    fn execute_query_spec_with<A>(
+        &self,
+        want_explain: bool,
+        budgets: ExecBudgets<'_>,
+        compile: impl FnOnce(
+            &elmdb_engine::CompiledSchema,
+            &mut dyn FnMut(&str) -> Result<Option<EntityKey>>,
+        ) -> Result<LogicalPlan>,
+        materialize: impl FnOnce(
+            &elmdb_engine::CompiledSchema,
+            &LogicalPlan,
+            elmdb_query::QueryResult,
+            Option<&elmdb_query::ExplainPlan>,
+            Option<&elmdb_query::Cursor>,
+            &mut dyn FnMut(EntityKey) -> Result<Option<String>>,
+        ) -> Result<A>,
+    ) -> Result<A> {
+        let eng = self.enter_op()?;
+        if self.has_active_txn() {
+            return self.with_active_ctx(|ctx| {
+                let dbs = ctx.dbs();
+                let schema = ctx.schema();
+                let txn = ctx.txn();
+                let mut lookup_ext = |ext_id: &str| lookup_ext_id_in_txn(txn, &dbs, ext_id);
+                let plan = compile(schema, &mut lookup_ext)?;
+                let mut noop = elmdb_query::NoopReadRecorder;
+                let out = self.query_engine.execute_in_txn(&eng, txn, schema, &plan, budgets, &mut noop)?;
+                let explain = want_explain.then_some(&out.explain);
+                let mut lookup_key = |ek: EntityKey| lookup_key_ext_id_in_txn(txn, &dbs, ek);
+                materialize(schema, &plan, out.result, explain, out.next_cursor.as_ref(), &mut lookup_key)
+            });
+        }
+        let (ro, schema) = eng.begin_read_pinned()?;
+        let dbs = eng.dbs();
+        let mut lookup_ext = |ext_id: &str| lookup_ext_id_in_txn(&ro, &dbs, ext_id);
+        let plan = compile(&schema, &mut lookup_ext)?;
+        let mut noop = elmdb_query::NoopReadRecorder;
+        let out = self.query_engine.execute_in_txn(&eng, &ro, &schema, &plan, budgets, &mut noop)?;
+        let explain = want_explain.then_some(&out.explain);
+        let mut lookup_key = |ek: EntityKey| lookup_key_ext_id_in_txn(&ro, &dbs, ek);
+        materialize(&schema, &plan, out.result, explain, out.next_cursor.as_ref(), &mut lookup_key)
+    }
+
     /// Parses a string-named `QuerySpec` once at the boundary, executes it inside a single pinned MVCC
-    /// snapshot (or active `transact()` for full RYOW), and materializes the external string-ID `QueryAnswer`.
+    /// snapshot (or active `transact()` for full RYOW), and materializes the external string-ID `QueryAnswer`
+    /// in a single pass without cloning `spec` or building an intermediate `CanonicalQueryAnswer`.
     pub fn execute_query_spec(&self, spec: &QuerySpec, budgets: ExecBudgets<'_>) -> Result<QueryAnswer> {
-        let canonical = CanonicalQuerySpec::from_json_spec(spec.clone());
-        self.execute_query_spec_canonical(&canonical, budgets).map(CanonicalQueryAnswer::into_json)
+        self.execute_query_spec_with(
+            spec.explain,
+            budgets,
+            |schema, lookup_ext| compile_query_spec(schema, spec, lookup_ext),
+            |schema, plan, result, explain, next_cursor, lookup_key| {
+                materialize_query_answer(schema, plan, result, explain, next_cursor, lookup_key)
+            },
+        )
     }
 
     /// Executes a lossless `CanonicalQuerySpec` (preserving native `Date`/`Uint8Array`/`BigInt` literals
@@ -1455,31 +1507,14 @@ impl Database {
         spec: &CanonicalQuerySpec,
         budgets: ExecBudgets<'_>,
     ) -> Result<CanonicalQueryAnswer> {
-        let eng = self.enter_op()?;
-        if self.has_active_txn() {
-            return self.with_active_ctx(|ctx| {
-                let dbs = ctx.dbs();
-                let schema = ctx.schema();
-                let txn = ctx.txn();
-                let plan =
-                    compile_query_spec_canonical(schema, spec, |ext_id| lookup_ext_id_in_txn(txn, &dbs, ext_id))?;
-                let mut noop = elmdb_query::NoopReadRecorder;
-                let out = self.query_engine.execute_in_txn(&eng, txn, schema, &plan, budgets, &mut noop)?;
-                let explain = spec.spec.explain.then_some(&out.explain);
-                materialize_query_answer_canonical(schema, &plan, out.result, explain, out.next_cursor.as_ref(), |ek| {
-                    lookup_key_ext_id_in_txn(txn, &dbs, ek)
-                })
-            });
-        }
-        let (ro, schema) = eng.begin_read_pinned()?;
-        let dbs = eng.dbs();
-        let plan = compile_query_spec_canonical(&schema, spec, |ext_id| lookup_ext_id_in_txn(&ro, &dbs, ext_id))?;
-        let mut noop = elmdb_query::NoopReadRecorder;
-        let out = self.query_engine.execute_in_txn(&eng, &ro, &schema, &plan, budgets, &mut noop)?;
-        let explain = spec.spec.explain.then_some(&out.explain);
-        materialize_query_answer_canonical(&schema, &plan, out.result, explain, out.next_cursor.as_ref(), |ek| {
-            lookup_key_ext_id_in_txn(&ro, &dbs, ek)
-        })
+        self.execute_query_spec_with(
+            spec.spec.explain,
+            budgets,
+            |schema, lookup_ext| compile_query_spec_canonical(schema, spec, lookup_ext),
+            |schema, plan, result, explain, next_cursor, lookup_key| {
+                materialize_query_answer_canonical(schema, plan, result, explain, next_cursor, lookup_key)
+            },
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -1709,10 +1744,11 @@ impl Database {
                     }
                 }
                 IndexKind::Rank { .. } => {
+                    let push_budget = rank_drain_budget(max_entities);
                     let Some((pushes, receipt)) = ignore_stale_index_race(
                         &eng,
                         snap_epoch,
-                        rank::drain_rank_chunk_with_receipt(&eng, def.id, 1024),
+                        rank::drain_rank_chunk_with_receipt(&eng, def.id, push_budget),
                     )?
                     else {
                         continue;
@@ -1844,7 +1880,7 @@ impl Database {
                     while let Some((pushes, receipt)) = ignore_stale_index_race(
                         &eng,
                         snap_epoch,
-                        rank::drain_rank_chunk_with_receipt(&eng, def.id, rank::DEFAULT_PUSH_BUDGET),
+                        rank::drain_rank_chunk_with_receipt(&eng, def.id, rank::FLUSH_PUSH_BUDGET),
                     )? {
                         if let Some((slot, mr)) = receipt {
                             self.hub.notify_subdb_write_with_maint(
@@ -2582,6 +2618,10 @@ fn adaptive_vec_drain_batch(pending_count: u64, max_entities: usize) -> usize {
     } else {
         DEFAULT_DRAIN_BATCH
     }
+}
+
+fn rank_drain_budget(max_entities: usize) -> usize {
+    max_entities.clamp(1, rank::FLUSH_PUSH_BUDGET)
 }
 
 #[cfg(test)]
@@ -3748,6 +3788,69 @@ mod tests {
         let st = vdb.index_status().unwrap().into_iter().find(|s| s.name == "emb").unwrap();
         assert_eq!(st.tombstone_ratio, Some(0.0));
         vdb.close().unwrap();
+    }
+
+    #[test]
+    fn drive_background_work_honors_rank_push_budget() {
+        assert_eq!(rank_drain_budget(0), 1);
+        assert_eq!(rank_drain_budget(1), 1);
+        assert_eq!(rank_drain_budget(64), 64);
+        assert_eq!(rank_drain_budget(10_000), 10_000);
+        assert_eq!(rank_drain_budget(usize::MAX), rank::FLUSH_PUSH_BUDGET);
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() })
+            .unwrap();
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "types": {
+                "Doc": {
+                    "fields": { "name": { "type": "string" } },
+                    "indexes": { "r": { "kind": "rank", "relations": ["refs"], "weighted": false } }
+                }
+            },
+            "relations": {
+                "refs": { "cardinality": "manyToMany" }
+            }
+        }))
+        .unwrap();
+        db.set_schema(&schema).unwrap();
+
+        // Create 8 nodes in a ring so all 8 are initially dirty; `drive_background_work(1)` must
+        // execute at most 1 push per call (requiring > 4 calls to converge, not converging in 1 call).
+        let mut ops = Vec::new();
+        for i in 0..8 {
+            ops.push(WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some(format!("d{i}")),
+                fields: vec![("name".into(), CanonicalValue::String(format!("d{i}")))],
+            });
+        }
+        for i in 0..8 {
+            ops.push(WireOp::Link {
+                source: EntityTarget::ExternalId(format!("d{i}")),
+                rel_kind: "refs".into(),
+                target: EntityTarget::ExternalId(format!("d{}", (i + 1) % 8)),
+                weight: None,
+                info: None,
+            });
+        }
+        db.execute_batch(&ops).unwrap();
+
+        for step in 0..4 {
+            assert!(
+                db.drive_background_work(1).unwrap(),
+                "drive_background_work(1) converged too early on step {step}; push budget floor was raised"
+            );
+        }
+        // Now drain to convergence with a normal budget (64).
+        let mut ticks = 0;
+        while db.drive_background_work(64).unwrap() {
+            ticks += 1;
+            assert!(ticks < 64, "rank index failed to converge within 64 ticks");
+        }
+        assert!(ticks > 0);
+        assert!(!db.drive_background_work(64).unwrap());
+        db.close().unwrap();
     }
 }
 

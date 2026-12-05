@@ -2538,21 +2538,121 @@ fn encode_plan_next_cursor(root: &LogicalNode, cursor: Option<&Cursor>) -> Optio
     Some(encode_opaque_cursor(&hash, cursor))
 }
 
-/// Converts an internal integer-ID `QueryResult` into an external string-ID `QueryAnswer`,
-/// using a per-response `EntityKey -> ext_id` cache so repeated `EntityRef` lookups do 1 LMDB read instead of N!
+/// Converts an internal integer-ID `QueryResult` directly into an external string-ID `QueryAnswer`
+/// in a single pass (moving `String`s and resolving `EntityRef`s without allocating an intermediate
+/// `CanonicalQueryAnswer`), using a per-response `EntityKey -> ext_id` cache so repeated lookups
+/// do 1 LMDB read instead of N.
 pub fn materialize_query_answer<F>(
     schema: &CompiledSchema,
     plan: &LogicalPlan,
     result: QueryResult,
     explain: Option<&ExplainPlan>,
     next_cursor: Option<&Cursor>,
-    resolve_key: F,
+    mut resolve_key: F,
 ) -> Result<QueryAnswer>
 where
     F: FnMut(EntityKey) -> Result<Option<String>>,
 {
-    materialize_query_answer_canonical(schema, plan, result, explain, next_cursor, resolve_key)
-        .map(CanonicalQueryAnswer::into_json)
+    let mut key_cache: rustc_hash::FxHashMap<EntityKey, String> = rustc_hash::FxHashMap::default();
+    let mut lookup = |k: EntityKey| -> Result<String> {
+        if let Some(s) = key_cache.get(&k) {
+            return Ok(s.clone());
+        }
+        let ext = resolve_key(k)?.unwrap_or_else(|| format!("__deleted:{}", k.0));
+        key_cache.insert(k, ext.clone());
+        Ok(ext)
+    };
+
+    let body = match result {
+        QueryResult::Ids(keys) => {
+            let mut ids = Vec::with_capacity(keys.len());
+            for k in keys {
+                ids.push(lookup(k)?);
+            }
+            QueryAnswerBody::Ids { ids }
+        }
+        QueryResult::Rows(rows) => {
+            let mut out = Vec::with_capacity(rows.len());
+            for r in rows {
+                out.push(materialize_projected_json_row(schema, r, &mut lookup)?);
+            }
+            QueryAnswerBody::Rows { rows: out }
+        }
+        QueryResult::Hits(hs) => {
+            let mut hits = Vec::with_capacity(hs.len());
+            for h in hs {
+                let row =
+                    h.row.map(|r| materialize_projected_json_row(schema, r, &mut lookup).map(Box::new)).transpose()?;
+                hits.push(Hit { id: lookup(h.key)?, score: h.score, row, highlights: h.highlights.map(Box::new) });
+            }
+            QueryAnswerBody::Hits { hits }
+        }
+        QueryResult::Count(count) => QueryAnswerBody::Count { count },
+        QueryResult::Exists(exists) => QueryAnswerBody::Exists { exists },
+        QueryResult::Sum(sum) => QueryAnswerBody::Sum { sum },
+        QueryResult::MinMax { min, max } => QueryAnswerBody::MinMax {
+            min: min.map(|v| canonical_into_json_resolved(v, &mut lookup)).transpose()?,
+            max: max.map(|v| canonical_into_json_resolved(v, &mut lookup)).transpose()?,
+        },
+        QueryResult::GroupCounts(gc) => {
+            let mut groups = Vec::with_capacity(gc.len());
+            for (v, c) in gc {
+                groups.push((canonical_into_json_resolved(v, &mut lookup)?, c));
+            }
+            QueryAnswerBody::GroupCounts { groups }
+        }
+        QueryResult::Groups(gs) => {
+            let mut groups = Vec::with_capacity(gs.len());
+            for (v, ks) in gs {
+                let mut ids = Vec::with_capacity(ks.len());
+                for k in ks {
+                    ids.push(lookup(k)?);
+                }
+                groups.push((canonical_into_json_resolved(v, &mut lookup)?, ids));
+            }
+            QueryAnswerBody::Groups { groups }
+        }
+        QueryResult::Degrees(ds) => {
+            let mut degrees = Vec::with_capacity(ds.len());
+            for (k, d) in ds {
+                degrees.push((lookup(k)?, d));
+            }
+            QueryAnswerBody::Degrees { degrees }
+        }
+        QueryResult::GraphGroups(gs) => {
+            let mut groups = Vec::with_capacity(gs.len());
+            for g in gs {
+                let mut ids = Vec::with_capacity(g.len());
+                for k in g {
+                    ids.push(lookup(k)?);
+                }
+                groups.push(ids);
+            }
+            QueryAnswerBody::GraphGroups { groups }
+        }
+        QueryResult::GraphTopo(t) => {
+            let mut order = Vec::with_capacity(t.order.len());
+            for k in t.order {
+                order.push(lookup(k)?);
+            }
+            QueryAnswerBody::GraphTopo { order, cycles: t.cycles }
+        }
+        QueryResult::GraphPpr(p) => {
+            let mut scores = Vec::with_capacity(p.scores.len());
+            for (k, score) in p.scores {
+                scores.push(Hit { id: lookup(k)?, score, row: None, highlights: None });
+            }
+            QueryAnswerBody::GraphPpr { scores, converged: p.converged, iterations: p.iterations }
+        }
+    };
+
+    let explain_json = explain
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|e| ElmdbError::new(ErrorCode::Internal, e.to_string()))?;
+
+    let next_cursor = encode_plan_next_cursor(&plan.root, next_cursor);
+    Ok(QueryAnswer { body, explain: explain_json, next_cursor })
 }
 
 /// Lossless canonical materializer: resolves `EntityRef`s while keeping `Timestamp`, `Bytes`,
@@ -2689,45 +2789,116 @@ where
     let type_name = tdef.map(|t| t.name.clone()).unwrap_or_default();
     let mut fields = BTreeMap::new();
     if let Some(td) = tdef {
-        // Use the single authoritative 3-tier resolution rule (`Active Declared > Extra > Archived`).
-        let resolved = elmdb_engine::resolve_row_fields_parts(td, &r.fields, &r.extra);
-        for (fname, val) in &resolved {
-            fields.insert(fname.clone(), resolve_canonical_refs(val, lookup)?);
-        }
+        elmdb_engine::visit_resolved_row_fields_owned(td, r.fields, r.extra, |fname, mut val| {
+            resolve_canonical_refs_in_place(&mut val, lookup)?;
+            fields.insert(fname, val);
+            Ok::<(), ElmdbError>(())
+        })?;
     } else {
-        for (fid, val) in &r.fields {
-            fields.insert(format!("f{}", fid.0), resolve_canonical_refs(val, lookup)?);
+        for (fid, mut val) in r.fields {
+            resolve_canonical_refs_in_place(&mut val, lookup)?;
+            fields.insert(format!("f{}", fid.0), val);
         }
-        for (k, val) in &r.extra {
-            fields.insert(k.clone(), resolve_canonical_refs(val, lookup)?);
+        for (k, mut val) in r.extra {
+            resolve_canonical_refs_in_place(&mut val, lookup)?;
+            fields.insert(k, val);
         }
     }
     Ok(CanonicalRow { id: r.id, type_name, trashed: r.trashed, fields })
+}
+
+fn materialize_projected_json_row<F>(
+    schema: &CompiledSchema,
+    r: elmdb_query::ProjectedRow,
+    lookup: &mut F,
+) -> Result<Row>
+where
+    F: FnMut(EntityKey) -> Result<String>,
+{
+    let tdef = schema.type_by_id(r.type_id);
+    let type_name = tdef.map(|t| t.name.clone()).unwrap_or_default();
+    let mut fields = BTreeMap::new();
+    if let Some(td) = tdef {
+        elmdb_engine::visit_resolved_row_fields_owned(td, r.fields, r.extra, |fname, val| {
+            fields.insert(fname, canonical_into_json_resolved(val, lookup)?);
+            Ok::<(), ElmdbError>(())
+        })?;
+    } else {
+        for (fid, val) in r.fields {
+            fields.insert(format!("f{}", fid.0), canonical_into_json_resolved(val, lookup)?);
+        }
+        for (k, val) in r.extra {
+            fields.insert(k, canonical_into_json_resolved(val, lookup)?);
+        }
+    }
+    Ok(Row { id: r.id, type_name, trashed: r.trashed, fields })
+}
+
+fn resolve_canonical_refs_in_place<F>(v: &mut CanonicalValue, lookup: &mut F) -> Result<()>
+where
+    F: FnMut(EntityKey) -> Result<String>,
+{
+    match v {
+        CanonicalValue::EntityRef(k) => {
+            *v = CanonicalValue::String(lookup(EntityKey(*k))?);
+        }
+        CanonicalValue::DanglingRef(s) => {
+            *v = CanonicalValue::String(std::mem::take(s));
+        }
+        CanonicalValue::Array(xs) => {
+            for x in xs {
+                resolve_canonical_refs_in_place(x, lookup)?;
+            }
+        }
+        CanonicalValue::Object(entries) => {
+            for (_, val) in entries {
+                resolve_canonical_refs_in_place(val, lookup)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn canonical_into_json_resolved<F>(v: CanonicalValue, lookup: &mut F) -> Result<serde_json::Value>
+where
+    F: FnMut(EntityKey) -> Result<String>,
+{
+    Ok(match v {
+        CanonicalValue::Null => serde_json::Value::Null,
+        CanonicalValue::Bool(b) => serde_json::Value::Bool(b),
+        CanonicalValue::Int(i) => serde_json::Value::Number(i.into()),
+        CanonicalValue::Float(f) => {
+            serde_json::Number::from_f64(f).map_or(serde_json::Value::Null, serde_json::Value::Number)
+        }
+        CanonicalValue::Timestamp { ms, .. } => serde_json::Value::Number(ms.into()),
+        CanonicalValue::String(s) | CanonicalValue::DanglingRef(s) => serde_json::Value::String(s),
+        CanonicalValue::EntityRef(k) => serde_json::Value::String(lookup(EntityKey(k))?),
+        CanonicalValue::Bytes(b) => serde_json::Value::Array(b.into_iter().map(serde_json::Value::from).collect()),
+        CanonicalValue::Array(xs) => {
+            let mut out = Vec::with_capacity(xs.len());
+            for x in xs {
+                out.push(canonical_into_json_resolved(x, lookup)?);
+            }
+            serde_json::Value::Array(out)
+        }
+        CanonicalValue::Object(entries) => {
+            let mut out = serde_json::Map::with_capacity(entries.len());
+            for (k, val) in entries {
+                out.insert(k, canonical_into_json_resolved(val, lookup)?);
+            }
+            serde_json::Value::Object(out)
+        }
+    })
 }
 
 fn resolve_canonical_refs<F>(v: &CanonicalValue, lookup: &mut F) -> Result<CanonicalValue>
 where
     F: FnMut(EntityKey) -> Result<String>,
 {
-    Ok(match v {
-        CanonicalValue::EntityRef(k) => CanonicalValue::String(lookup(EntityKey(*k))?),
-        CanonicalValue::DanglingRef(s) => CanonicalValue::String(s.clone()),
-        CanonicalValue::Array(xs) => {
-            let mut out = Vec::with_capacity(xs.len());
-            for x in xs {
-                out.push(resolve_canonical_refs(x, lookup)?);
-            }
-            CanonicalValue::Array(out)
-        }
-        CanonicalValue::Object(entries) => {
-            let mut out = Vec::with_capacity(entries.len());
-            for (k, val) in entries {
-                out.push((k.clone(), resolve_canonical_refs(val, lookup)?));
-            }
-            CanonicalValue::Object(out)
-        }
-        other => other.clone(),
-    })
+    let mut owned = v.clone();
+    resolve_canonical_refs_in_place(&mut owned, lookup)?;
+    Ok(owned)
 }
 
 /// Builds a representative compiled schema covering every `FieldKind`, relation, and index kind
@@ -3382,5 +3553,192 @@ mod stack3_protocol_tests {
 
         // Invalid UTF-8 / non-JSON bytes do not panic and report 0 coercions.
         assert_eq!(fuzz_protocol_coerce_input(&schema, b"\xff\xfe"), (0, false));
+    }
+
+    #[test]
+    fn single_pass_materialize_query_answer_matches_canonical_into_json_across_all_variants() {
+        let mut schema = fuzz_representative_schema();
+        let item_tid = schema.type_by_name("Item").unwrap().id;
+        // Exercise full 3-tier resolution (Active > Extra > Archived(highest FieldId)), including:
+        // - an unset active field (`unset_active`) with shadowed archived & extra values,
+        // - an active field (`s`) shadowing both extra & archived entries of the same name,
+        // - an extra field (`extra_wins`) shadowing an archived field,
+        // - two archived fields with the same name (`dup_archived`), where higher FieldId wins,
+        // - an unshadowed archived field (`old_field`).
+        let archived_old_fid = FieldId(95);
+        let archived_dup_low_fid = FieldId(96);
+        let archived_dup_high_fid = FieldId(97);
+        let archived_extra_wins_fid = FieldId(98);
+        let archived_unset_active_fid = FieldId(99);
+        let archived_s_fid = FieldId(100);
+        let unset_active_fid = FieldId(101);
+        let active_s_fid = schema.type_by_name("Item").unwrap().field_by_name("s").unwrap().id;
+        if let Some(td) = schema.types.iter_mut().find(|t| t.id == item_tid) {
+            for (id, name, archived) in [
+                (archived_old_fid, "old_field", true),
+                (archived_dup_low_fid, "dup_archived", true),
+                (archived_dup_high_fid, "dup_archived", true),
+                (archived_extra_wins_fid, "extra_wins", true),
+                (archived_unset_active_fid, "unset_active", true),
+                (archived_s_fid, "s", true),
+                (unset_active_fid, "unset_active", false),
+            ] {
+                td.fields.push(elmdb_engine::FieldDef {
+                    id,
+                    name: name.into(),
+                    kind: FieldKind::String,
+                    optional: true,
+                    nullable: true,
+                    archived,
+                });
+            }
+        }
+
+        let plan = compile_query_spec(
+            &schema,
+            &QuerySpec {
+                source: QuerySource::Type { type_name: "Item".into(), include_trashed: false },
+                steps: vec![],
+                terminal: Some(QueryTerminal::Ids),
+                explain: false,
+            },
+            |_| Ok(None),
+        )
+        .unwrap();
+
+        let make_row = |tid: TypeId| {
+            let mut fields = BTreeMap::new();
+            fields.insert(active_s_fid, CanonicalValue::String("active-val".into()));
+            fields.insert(archived_old_fid, CanonicalValue::String("archived-val".into()));
+            // Poison refs (777..=781) on every shadowed tier: lookup errors if any loser is ever resolved!
+            fields.insert(archived_dup_low_fid, CanonicalValue::EntityRef(777));
+            fields.insert(archived_dup_high_fid, CanonicalValue::String("higher-archived".into()));
+            fields.insert(archived_extra_wins_fid, CanonicalValue::EntityRef(778));
+            fields.insert(archived_unset_active_fid, CanonicalValue::EntityRef(779));
+            fields.insert(archived_s_fid, CanonicalValue::EntityRef(780));
+            let mut extra = BTreeMap::new();
+            extra.insert("s".into(), CanonicalValue::EntityRef(781));
+            extra.insert("unset_active".into(), CanonicalValue::EntityRef(782));
+            extra.insert("extra_wins".into(), CanonicalValue::String("from-extra".into()));
+            extra.insert(
+                "dyn_obj".into(),
+                CanonicalValue::Object(vec![
+                    ("n".into(), CanonicalValue::Null),
+                    ("b".into(), CanonicalValue::Bool(true)),
+                    ("i".into(), CanonicalValue::Int(-7)),
+                    ("f".into(), CanonicalValue::float(2.5).unwrap()),
+                    ("ts".into(), CanonicalValue::Timestamp { ms: 1_700_000_000_000, ns: 0 }),
+                    ("bytes".into(), CanonicalValue::Bytes(vec![1, 2, 3])),
+                    ("dangling".into(), CanonicalValue::DanglingRef("gone-1".into())),
+                    ("ref_a".into(), CanonicalValue::EntityRef(10)),
+                    ("ref_b".into(), CanonicalValue::EntityRef(10)),
+                    ("arr".into(), CanonicalValue::Array(vec![CanonicalValue::EntityRef(20), CanonicalValue::Int(9)])),
+                ]),
+            );
+            elmdb_query::ProjectedRow {
+                key: EntityKey(1),
+                id: "Item-1".into(),
+                type_id: tid,
+                trashed: false,
+                fields,
+                extra,
+            }
+        };
+
+        // Unknown-type fallback row without poison refs (unknown types have no schema shadowing).
+        let make_unknown_type_row = || {
+            let mut fields = BTreeMap::new();
+            fields.insert(active_s_fid, CanonicalValue::EntityRef(10));
+            let mut extra = BTreeMap::new();
+            extra.insert("k".into(), CanonicalValue::DanglingRef("d-unk".into()));
+            elmdb_query::ProjectedRow {
+                key: EntityKey(2),
+                id: "Unknown-2".into(),
+                type_id: TypeId(999),
+                trashed: false,
+                fields,
+                extra,
+            }
+        };
+
+        let make_variants = || -> Vec<QueryResult> {
+            vec![
+                QueryResult::Ids(vec![EntityKey(10), EntityKey(10), EntityKey(999)]),
+                QueryResult::Rows(vec![make_row(item_tid), make_unknown_type_row()]),
+                QueryResult::Hits(vec![elmdb_query::HitOutput {
+                    key: EntityKey(10),
+                    score: 1.25,
+                    row: Some(make_row(item_tid)),
+                    highlights: None,
+                }]),
+                QueryResult::Count(42),
+                QueryResult::Exists(true),
+                QueryResult::Sum(12.5),
+                QueryResult::MinMax {
+                    min: Some(CanonicalValue::EntityRef(10)),
+                    max: Some(CanonicalValue::DanglingRef("d".into())),
+                },
+                QueryResult::GroupCounts(vec![(CanonicalValue::EntityRef(10), 3)]),
+                QueryResult::Groups(vec![(CanonicalValue::String("g".into()), vec![EntityKey(10), EntityKey(20)])]),
+                QueryResult::Degrees(vec![(EntityKey(10), 4)]),
+                QueryResult::GraphGroups(vec![vec![EntityKey(10), EntityKey(20)]]),
+                QueryResult::GraphTopo(elmdb_query::TopoResult { order: vec![EntityKey(10)], cycles: 0 }),
+                QueryResult::GraphPpr(elmdb_query::PprResult {
+                    scores: vec![(EntityKey(10), 0.75)],
+                    converged: true,
+                    iterations: 5,
+                }),
+            ]
+        };
+
+        let explain = elmdb_query::ExplainPlan::default();
+        let resolve = |ek: EntityKey| -> Result<Option<String>> {
+            match ek.0 {
+                10 => Ok(Some("Target-10".into())),
+                20 => Ok(Some("Target-20".into())),
+                777..=782 => Err(ElmdbError::new(
+                    ErrorCode::Internal,
+                    format!("shadowed field ref {} must never be resolved", ek.0),
+                )),
+                _ => Ok(None),
+            }
+        };
+
+        // Direct parity check against `elmdb_engine::resolve_row_fields_parts`.
+        let sample = make_row(item_tid);
+        let item_td = schema.type_by_id(item_tid).unwrap();
+        let expected_canonical_fields = elmdb_engine::resolve_row_fields_parts(item_td, &sample.fields, &sample.extra);
+        assert_eq!(expected_canonical_fields.get("s"), Some(&CanonicalValue::String("active-val".into())));
+        assert_eq!(expected_canonical_fields.get("old_field"), Some(&CanonicalValue::String("archived-val".into())));
+        assert_eq!(expected_canonical_fields.get("extra_wins"), Some(&CanonicalValue::String("from-extra".into())));
+        assert_eq!(
+            expected_canonical_fields.get("dup_archived"),
+            Some(&CanonicalValue::String("higher-archived".into()))
+        );
+        assert!(
+            !expected_canonical_fields.contains_key("unset_active"),
+            "unset active field must not be resurrected from archived or extra"
+        );
+
+        let direct_inputs = make_variants();
+        let canonical_inputs = make_variants();
+        for (r1, r2) in direct_inputs.into_iter().zip(canonical_inputs) {
+            let direct = materialize_query_answer(&schema, &plan, r1, Some(&explain), None, resolve).unwrap();
+            let canon = materialize_query_answer_canonical(&schema, &plan, r2, Some(&explain), None, resolve).unwrap();
+            if let CanonicalQueryAnswerBody::Rows { ref rows } = canon.body {
+                assert_eq!(rows[0].fields.get("s"), Some(&CanonicalValue::String("active-val".into())));
+                assert_eq!(rows[0].fields.get("old_field"), Some(&CanonicalValue::String("archived-val".into())));
+                assert_eq!(rows[0].fields.get("extra_wins"), Some(&CanonicalValue::String("from-extra".into())));
+                assert_eq!(rows[0].fields.get("dup_archived"), Some(&CanonicalValue::String("higher-archived".into())));
+                assert!(!rows[0].fields.contains_key("unset_active"));
+                assert_eq!(rows[0].fields.len(), expected_canonical_fields.len());
+                if let Some(CanonicalValue::Object(entries)) = rows[0].fields.get("dyn_obj") {
+                    assert!(entries.contains(&("dangling".into(), CanonicalValue::String("gone-1".into()))));
+                    assert!(entries.contains(&("ref_a".into(), CanonicalValue::String("Target-10".into()))));
+                }
+            }
+            let via_canon = canon.into_json();
+            assert_eq!(serde_json::to_value(&direct).unwrap(), serde_json::to_value(&via_canon).unwrap());
+        }
     }
 }
