@@ -234,10 +234,8 @@ pub fn encode_row(row: &PackedRow) -> Result<EncodedRow> {
     let inline_extra_bytes = if !inline_extra_stored.is_empty() { 4 + inline_extra_stored.len() } else { 0 };
     let values_base = dir_bytes + inline_extra_bytes;
 
-    // mutant-skip: delete ! in encode_row
-    // Pre-allocation capacity hint only; `values_buf` grows automatically if misestimated.
     let inline_fields_cap: usize =
-        encoded_fields.iter().filter(|(_, _, spilled)| !*spilled).map(|(_, b, _)| b.len()).sum();
+        encoded_fields.iter().filter_map(|(_, b, spilled)| if *spilled { None } else { Some(b.len()) }).sum();
     let mut values_buf = Vec::with_capacity(inline_fields_cap);
     let mut dir_buf = Vec::with_capacity(dir_bytes);
 
