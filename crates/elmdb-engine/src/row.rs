@@ -1210,8 +1210,10 @@ mod tests {
                 mk_fdef(8, "dup_both", true),
                 mk_fdef(9, "dup_lower_only", true),
                 mk_fdef(10, "dup_lower_only", true),
+                mk_fdef(11, "unset_active_no_extra", false),
+                mk_fdef(12, "unset_active_no_extra", true),
             ],
-            next_field_id: 11,
+            next_field_id: 13,
             archived: false,
             additional_fields: true,
             short_code: None,
@@ -1229,6 +1231,8 @@ mod tests {
         fields.insert(FieldId(8), CanonicalValue::String("dup-high".into()));
         // Only lower FieldId(9) is present while higher FieldId(10) is absent.
         fields.insert(FieldId(9), CanonicalValue::String("lower-present".into()));
+        // Archived value shadowed by an unset active field with NO entry in `extra`.
+        fields.insert(FieldId(12), CanonicalValue::String("archived-unset-no-extra".into()));
 
         let mut extra = BTreeMap::new();
         extra.insert("s".into(), CanonicalValue::String("extra-s".into()));
