@@ -184,21 +184,42 @@ fn save_node<W: KvMut>(
 }
 
 /// Computes overflow- and underflow-proof normalized transition probabilities `(dst, prob)` summing to `1.0`,
+/// coalescing parallel edges to the same destination in deterministic ascending `EntityKey` order,
 /// plus the normalized out-weight sum (`0.0` if no edges, else in `[1.0, edges.len()]`).
 fn normalized_transitions(edges: &[(EntityKey, f64)]) -> (Vec<(EntityKey, f64)>, f64) {
     let max_w = edges.iter().map(|(_, w)| *w).fold(0.0f64, f64::max);
     if max_w <= 0.0 || !max_w.is_finite() {
         return (Vec::new(), 0.0);
     }
+    let mut scaled: Vec<(EntityKey, f64)> = Vec::with_capacity(edges.len());
     let mut norm_sum = 0.0f64;
-    for &(_, w) in edges {
-        norm_sum += w / max_w;
+    for &(dst, w) in edges {
+        let sw = w / max_w;
+        norm_sum += sw;
+        scaled.push((dst, sw));
     }
     if norm_sum <= 0.0 || !norm_sum.is_finite() {
         return (Vec::new(), 0.0);
     }
-    let probs = edges.iter().map(|&(dst, w)| (dst, (w / max_w) / norm_sum)).collect();
-    (probs, norm_sum)
+    // Coalesce parallel edges (e.g. multiple tracked relation kinds to the same `dst`) so each push
+    // updates every neighbor at most once and never multiplies lazy-heap entries.
+    if scaled.len() > 1 {
+        scaled.sort_unstable_by_key(|(dst, _)| *dst);
+        let mut write = 0usize;
+        for read in 1..scaled.len() {
+            if scaled[read].0 == scaled[write].0 {
+                scaled[write].1 += scaled[read].1;
+            } else {
+                write += 1;
+                scaled[write] = scaled[read];
+            }
+        }
+        scaled.truncate(write + 1);
+    }
+    for (_, sw) in &mut scaled {
+        *sw /= norm_sum;
+    }
+    (scaled, norm_sum)
 }
 
 fn live_out_edges<R: KvRead>(
@@ -523,7 +544,7 @@ pub fn drain_pushes_in_txn<W: KvMut>(
                 let mut seeded_any = false;
                 let mut cur = txn.cursor(db)?;
                 let mut step = cur.seek_ge(&dirty_key(EntityKey(start_ek)))?;
-                for _ in 0..max_pushes {
+                for _ in 0..(max_pushes - pushes) {
                     let Some((k, _)) = step else {
                         next_dirty_ek = None;
                         break;
@@ -622,7 +643,6 @@ pub fn drain_pushes_in_txn<W: KvMut>(
                     let ar = wn.node.r.abs();
                     if ar > eps {
                         // Push a fresh heap entry whenever `|r|` changes; stale entries are skipped on pop.
-                        // mutant-skip: replace != with == in drain_pushes_in_txn
                         if ar.to_bits() != wn.queued_abs_r.to_bits() {
                             wn.queued_abs_r = ar;
                             heap.push(DirtyQueueItem { abs_r: ar, key: v });
@@ -631,6 +651,16 @@ pub fn drain_pushes_in_txn<W: KvMut>(
                         wn.queued_abs_r = 0.0;
                     }
                 }
+            }
+            // Keep lazy-heap memory strictly `O(|V|)` in dense subgraphs: once stale entries exceed
+            // `4 * |nodes|` (floor 1024), compact in `O(|nodes|)` via Floyd's `BinaryHeap::from_iter`.
+            let compact_threshold = nodes.len().saturating_mul(4).max(1024);
+            if heap.len() > compact_threshold {
+                heap = nodes
+                    .iter()
+                    .filter(|(_, wn)| wn.queued_abs_r > 0.0)
+                    .map(|(&key, wn)| DirtyQueueItem { abs_r: wn.queued_abs_r, key })
+                    .collect();
             }
         }
     }
@@ -1098,6 +1128,53 @@ pub fn check_rank<R: KvRead>(
         });
     }
 
+    // 2b. Verify `TAG_DIRTY` has no corrupt, dangling, or spurious clean entries (both directions).
+    let mut dirty_keys: rustc_hash::FxHashSet<EntityKey> = rustc_hash::FxHashSet::default();
+    {
+        let mut cur = txn.cursor(db)?;
+        let mut step = cur.seek_ge(&[TAG_DIRTY])?;
+        while let Some((k, _)) = step {
+            if k.first() != Some(&TAG_DIRTY) {
+                break;
+            }
+            if k.len() != 9 {
+                mismatches.push(IndexMismatch {
+                    index_id,
+                    index_name: index_name.to_owned(),
+                    detail: "corrupt dirty rank key".into(),
+                });
+                return Ok(mismatches);
+            }
+            let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
+            match nodes.get(&ek) {
+                None => {
+                    mismatches.push(IndexMismatch {
+                        index_id,
+                        index_name: index_name.to_owned(),
+                        detail: format!("dangling dirty rank entry for {ek:?}"),
+                    });
+                    if mismatches.len() >= 16 {
+                        return Ok(mismatches);
+                    }
+                }
+                Some(n) if n.r.abs() <= meta.epsilon => {
+                    mismatches.push(IndexMismatch {
+                        index_id,
+                        index_name: index_name.to_owned(),
+                        detail: format!("spurious clean node {ek:?} (|r|={}) in TAG_DIRTY", n.r.abs()),
+                    });
+                    if mismatches.len() >= 16 {
+                        return Ok(mismatches);
+                    }
+                }
+                Some(_) => {
+                    dirty_keys.insert(ek);
+                }
+            }
+            step = cur.next()?;
+        }
+    }
+
     // 3. Recompute exact normalized `out_weight`, `TAG_DIRTY` coverage, and exact ZLG residual!
     let mut incoming_mass: FxHashMap<EntityKey, f64> = FxHashMap::default();
     for (&u, unode) in &nodes {
@@ -1113,7 +1190,7 @@ pub fn check_rank<R: KvRead>(
                 return Ok(mismatches);
             }
         }
-        if unode.r.abs() > meta.epsilon && txn.get(db, &dirty_key(u))?.is_none() {
+        if unode.r.abs() > meta.epsilon && !dirty_keys.contains(&u) {
             mismatches.push(IndexMismatch {
                 index_id,
                 index_name: index_name.to_owned(),
@@ -2064,5 +2141,189 @@ mod rebuild_tests {
             .unwrap();
         let pushes = flush_rank(&engine, rank_id).unwrap();
         assert!(pushes <= 2_500, "expected global L1 budget stop to finish in <= 2500 pushes, took {pushes}");
+    }
+
+    fn open_rank_test_sim(dir: &str) -> Engine<SimKvStore, SimVfs, SimClock> {
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([5; 16]));
+        let clock = SimClock::new(1_000);
+        let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+        let (engine, _) = Engine::open_with_options(
+            store,
+            vfs,
+            clock,
+            std::path::PathBuf::from(dir),
+            DurabilityMode::Unsafe,
+            reg,
+            false,
+        )
+        .unwrap();
+        let mut fields = BTreeMap::new();
+        fields.insert("name".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+        let mut indexes = BTreeMap::new();
+        indexes.insert(
+            "r".into(),
+            RawIndex { kind: RawIndexKind::Rank { relations: vec!["refs".into()], weighted: false } },
+        );
+        let mut types = BTreeMap::new();
+        types.insert("Doc".into(), RawType { fields, indexes, ..Default::default() });
+        let mut relations = BTreeMap::new();
+        relations.insert(
+            "refs".into(),
+            RawRelation { cardinality: Cardinality::ManyToMany, acyclic: false, weighted: false, ..Default::default() },
+        );
+        engine.set_schema(&RawSchema { types, relations }).unwrap();
+        engine
+    }
+
+    #[test]
+    fn check_rank_detects_spurious_dangling_and_corrupt_tag_dirty_entries() {
+        let engine = open_rank_test_sim("/sim-rank-dirty-check");
+        let mut ops = Vec::new();
+        for i in 0..4 {
+            ops.push(WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some(format!("d{i}")),
+                fields: vec![("name".into(), CanonicalValue::String(format!("d{i}")))],
+            });
+        }
+        ops.push(WireOp::Link {
+            source: EntityTarget::ExternalId("d0".into()),
+            rel_kind: "refs".into(),
+            target: EntityTarget::ExternalId("d1".into()),
+            weight: None,
+            info: None,
+        });
+        engine.execute_batch(&ops).unwrap();
+        let rank_id = engine.schema().indexes.iter().find(|i| i.name == "r").unwrap().id;
+        flush_rank(&engine, rank_id).unwrap();
+
+        let d0 = engine.get_row("d0").unwrap().unwrap().key;
+        let run_check = || -> Vec<IndexMismatch> {
+            engine
+                .run_maintenance_write(|txn, schema, dbs| {
+                    let def = schema.index_by_id(rank_id).unwrap();
+                    let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                    let IndexKind::Rank { relations, weighted } = &def.kind else { unreachable!() };
+                    check_rank(
+                        txn,
+                        dbs,
+                        Some(db),
+                        rank_id,
+                        &def.name,
+                        RankSpec { type_id: def.type_id, relations, weighted: *weighted },
+                    )
+                })
+                .unwrap()
+                .0
+        };
+        assert!(run_check().is_empty());
+
+        // 1. Spurious clean node left in TAG_DIRTY must be caught by check_rank.
+        engine
+            .run_maintenance_write(|txn, schema, _dbs| {
+                let def = schema.index_by_id(rank_id).unwrap();
+                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                txn.put(db, &dirty_key(d0), &[])?;
+                Ok(())
+            })
+            .unwrap();
+        let m1 = run_check();
+        assert!(
+            m1.iter().any(|m| m.detail.contains("spurious clean node")),
+            "expected spurious clean node mismatch, got: {m1:?}"
+        );
+
+        // 2. Dangling EntityKey in TAG_DIRTY must be caught by check_rank.
+        engine
+            .run_maintenance_write(|txn, schema, _dbs| {
+                let def = schema.index_by_id(rank_id).unwrap();
+                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                txn.del(db, &dirty_key(d0))?;
+                txn.put(db, &dirty_key(EntityKey(999_999)), &[])?;
+                Ok(())
+            })
+            .unwrap();
+        let m2 = run_check();
+        assert!(
+            m2.iter().any(|m| m.detail.contains("dangling dirty rank entry")),
+            "expected dangling dirty rank entry mismatch, got: {m2:?}"
+        );
+
+        // 3. Corrupt-length key in TAG_DIRTY must be caught by check_rank.
+        engine
+            .run_maintenance_write(|txn, schema, _dbs| {
+                let def = schema.index_by_id(rank_id).unwrap();
+                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                txn.del(db, &dirty_key(EntityKey(999_999)))?;
+                txn.put(db, &[TAG_DIRTY, 1, 2, 3], &[])?;
+                Ok(())
+            })
+            .unwrap();
+        let m3 = run_check();
+        assert!(
+            m3.iter().any(|m| m.detail.contains("corrupt dirty rank key")),
+            "expected corrupt dirty rank key mismatch, got: {m3:?}"
+        );
+    }
+
+    #[test]
+    fn parallel_edges_coalesce_and_dense_drain_compacts_heap_cleanly() {
+        // Verify normalized_transitions coalesces parallel edges to the same destination.
+        let (probs, ow) = normalized_transitions(&[(EntityKey(3), 1.0), (EntityKey(1), 2.0), (EntityKey(3), 3.0)]);
+        assert!((ow - 2.0).abs() < 1e-12); // max_w=3 => (1+2+3)/3 = 2.0
+        assert_eq!(probs.len(), 2);
+        assert_eq!(probs[0].0, EntityKey(1));
+        assert!((probs[0].1 - (2.0 / 6.0)).abs() < 1e-12);
+        assert_eq!(probs[1].0, EntityKey(3));
+        assert!((probs[1].1 - (4.0 / 6.0)).abs() < 1e-12);
+
+        // Dense 40-node clique: exercises multiple heap compaction thresholds (40 * 4 = 160 -> floor 1024)
+        // during a single `flush_rank` call and verifies exact ZLG + TAG_DIRTY + TAG_ORDER invariants.
+        let engine = open_rank_test_sim("/sim-rank-dense-compact");
+        let n = 40usize;
+        let mut ops = Vec::with_capacity(n + n * (n - 1));
+        for i in 0..n {
+            ops.push(WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some(format!("c{i}")),
+                fields: vec![("name".into(), CanonicalValue::String(format!("c{i}")))],
+            });
+        }
+        for i in 0..n {
+            for j in 0..n {
+                if i != j {
+                    ops.push(WireOp::Link {
+                        source: EntityTarget::ExternalId(format!("c{i}")),
+                        rel_kind: "refs".into(),
+                        target: EntityTarget::ExternalId(format!("c{j}")),
+                        weight: None,
+                        info: None,
+                    });
+                }
+            }
+        }
+        engine.execute_batch(&ops).unwrap();
+        let rank_id = engine.schema().indexes.iter().find(|i| i.name == "r").unwrap().id;
+        let pushes = flush_rank(&engine, rank_id).unwrap();
+        assert!(pushes > 0);
+
+        let mismatches = engine
+            .run_maintenance_write(|txn, schema, dbs| {
+                let def = schema.index_by_id(rank_id).unwrap();
+                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let IndexKind::Rank { relations, weighted } = &def.kind else { unreachable!() };
+                check_rank(
+                    txn,
+                    dbs,
+                    Some(db),
+                    rank_id,
+                    &def.name,
+                    RankSpec { type_id: def.type_id, relations, weighted: *weighted },
+                )
+            })
+            .unwrap()
+            .0;
+        assert!(mismatches.is_empty(), "dense clique check_rank mismatches: {mismatches:?}");
     }
 }

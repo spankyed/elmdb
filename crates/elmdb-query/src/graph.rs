@@ -70,6 +70,14 @@ impl ShewchukBand {
         }
     }
 
+    #[inline]
+    fn heap_bytes(&self) -> usize {
+        match &self.parts {
+            ShewchukParts::Inline { .. } => 0,
+            ShewchukParts::Heap(v) => v.capacity().saturating_mul(std::mem::size_of::<f64>()),
+        }
+    }
+
     fn add(&mut self, mut x: f64) {
         if x == 0.0 {
             return;
@@ -166,6 +174,11 @@ pub struct ExactSum {
 }
 
 impl ExactSum {
+    #[inline]
+    fn heap_bytes(&self) -> usize {
+        self.low.heap_bytes().saturating_add(self.high.heap_bytes())
+    }
+
     /// Adds `x` to the expansion. Returns `false` (leaving the accumulator unchanged) only if `x` is
     /// non-finite; finite inputs never fail from intermediate overflow.
     pub fn add(&mut self, x: f64) -> bool {
@@ -1126,10 +1139,25 @@ fn fill_neighbors_set_tracked<'a, R: KvRead, C: KvCursor<'a>>(
     on_adj_read: &mut dyn FnMut(EntityKey, EdgeDir),
     on_entity_read: &mut dyn FnMut(EntityKey),
     out: &mut FxHashSet<EntityKey>,
+    out_peak_len: &mut usize,
 ) -> Result<()> {
     check_cancel(opts.cancel)?;
     on_adj_read(node, dir);
     out.clear();
+    let charge_peer = |out: &mut FxHashSet<EntityKey>,
+                       out_peak_len: &mut usize,
+                       approx_bytes: &mut usize,
+                       peer: EntityKey|
+     -> Result<()> {
+        if out.insert(peer) && out.len() > *out_peak_len {
+            *out_peak_len = out.len();
+            *approx_bytes = approx_bytes.saturating_add(16);
+            if *approx_bytes > opts.max_heap_bytes {
+                return Err(ElmdbError::new(ErrorCode::ResourceLimit, "similarity neighborhood exceeds memory budget"));
+            }
+        }
+        Ok(())
+    };
     if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
         visit_adj_out_with_cursor(adj_cur, node, rel_kinds, |dst, _, _| {
             if is_entity_live_cached(
@@ -1142,7 +1170,7 @@ fn fill_neighbors_set_tracked<'a, R: KvRead, C: KvCursor<'a>>(
                 opts.max_heap_bytes,
                 on_entity_read,
             )? {
-                out.insert(dst);
+                charge_peer(out, out_peak_len, approx_bytes, dst)?;
             }
             Ok(())
         })?;
@@ -1159,7 +1187,7 @@ fn fill_neighbors_set_tracked<'a, R: KvRead, C: KvCursor<'a>>(
                 opts.max_heap_bytes,
                 on_entity_read,
             )? {
-                out.insert(src);
+                charge_peer(out, out_peak_len, approx_bytes, src)?;
             }
             Ok(())
         })?;
@@ -1227,6 +1255,7 @@ pub fn jaccard_similar_tracked<R: KvRead>(
     }
     let mut adj_cur = txn.cursor(dbs.adj)?;
     let mut seed_nbrs = FxHashSet::default();
+    let mut seed_nbrs_peak = 0usize;
     fill_neighbors_set_tracked(
         txn,
         dbs,
@@ -1240,6 +1269,7 @@ pub fn jaccard_similar_tracked<R: KvRead>(
         on_adj_read,
         on_entity_read,
         &mut seed_nbrs,
+        &mut seed_nbrs_peak,
     )?;
     if seed_nbrs.is_empty() {
         return Ok(Vec::new());
@@ -1249,12 +1279,9 @@ pub fn jaccard_similar_tracked<R: KvRead>(
         EdgeDir::In => EdgeDir::Out,
         EdgeDir::Both => EdgeDir::Both,
     };
-    approx_bytes = approx_bytes.saturating_add(seed_nbrs.len().saturating_mul(16));
-    if approx_bytes > opts.max_heap_bytes {
-        return Err(ElmdbError::new(ErrorCode::ResourceLimit, "jaccard neighborhood exceeds memory budget"));
-    }
     let mut shared_counts: FxHashMap<EntityKey, usize> = FxHashMap::default();
     let mut scratch_nbrs: FxHashSet<EntityKey> = FxHashSet::default();
+    let mut scratch_nbrs_peak = 0usize;
     for &mid in &seed_nbrs {
         fill_neighbors_set_tracked(
             txn,
@@ -1269,6 +1296,7 @@ pub fn jaccard_similar_tracked<R: KvRead>(
             on_adj_read,
             on_entity_read,
             &mut scratch_nbrs,
+            &mut scratch_nbrs_peak,
         )?;
         for &other in &scratch_nbrs {
             if other == seed {
@@ -1313,6 +1341,7 @@ pub fn jaccard_similar_tracked<R: KvRead>(
             on_adj_read,
             on_entity_read,
             &mut scratch_nbrs,
+            &mut scratch_nbrs_peak,
         )?;
         let b = scratch_nbrs.len();
         let union = a.saturating_add(b).saturating_sub(shared);
@@ -1385,6 +1414,7 @@ pub fn adamic_adar_similar_tracked<R: KvRead>(
     }
     let mut adj_cur = txn.cursor(dbs.adj)?;
     let mut scratch_nbrs = FxHashSet::default();
+    let mut scratch_nbrs_peak = 0usize;
     fill_neighbors_set_tracked(
         txn,
         dbs,
@@ -1398,9 +1428,15 @@ pub fn adamic_adar_similar_tracked<R: KvRead>(
         on_adj_read,
         on_entity_read,
         &mut scratch_nbrs,
+        &mut scratch_nbrs_peak,
     )?;
     if scratch_nbrs.is_empty() {
         return Ok(Vec::new());
+    }
+    // Charge `sorted_mids` (`Vec<EntityKey>`, 8 B/entry) before allocating it.
+    approx_bytes = approx_bytes.saturating_add(scratch_nbrs.len().saturating_mul(std::mem::size_of::<EntityKey>()));
+    if approx_bytes > opts.max_heap_bytes {
+        return Err(ElmdbError::new(ErrorCode::ResourceLimit, "adamic-adar neighborhood exceeds memory budget"));
     }
     // Sort `seed_nbrs` ascending by EntityKey so floating-point accumulation order is 100% deterministic!
     let mut sorted_mids: Vec<EntityKey> = scratch_nbrs.iter().copied().collect();
@@ -1410,10 +1446,6 @@ pub fn adamic_adar_similar_tracked<R: KvRead>(
         EdgeDir::In => EdgeDir::Out,
         EdgeDir::Both => EdgeDir::Both,
     };
-    approx_bytes = approx_bytes.saturating_add(sorted_mids.len().saturating_mul(16));
-    if approx_bytes > opts.max_heap_bytes {
-        return Err(ElmdbError::new(ErrorCode::ResourceLimit, "adamic-adar neighborhood exceeds memory budget"));
-    }
     let mut scores: FxHashMap<EntityKey, ExactSum> = FxHashMap::default();
     for mid in sorted_mids {
         fill_neighbors_set_tracked(
@@ -1429,6 +1461,7 @@ pub fn adamic_adar_similar_tracked<R: KvRead>(
             on_adj_read,
             on_entity_read,
             &mut scratch_nbrs,
+            &mut scratch_nbrs_peak,
         )?;
         let deg = scratch_nbrs.len();
         if deg < 2 {
@@ -1453,9 +1486,14 @@ pub fn adamic_adar_similar_tracked<R: KvRead>(
                 continue;
             }
             let prev_len = scores.len();
-            scores.entry(other).or_default().add(contrib);
-            if scores.len() > prev_len {
-                approx_bytes = approx_bytes.saturating_add(48);
+            let entry = scores.entry(other).or_default();
+            let before_heap = entry.heap_bytes();
+            entry.add(contrib);
+            let heap_delta = entry.heap_bytes().saturating_sub(before_heap);
+            let slot_delta: usize = if scores.len() > prev_len { 80 } else { 0 };
+            let total_delta = slot_delta.saturating_add(heap_delta);
+            if total_delta > 0 {
+                approx_bytes = approx_bytes.saturating_add(total_delta);
                 if approx_bytes > opts.max_heap_bytes {
                     return Err(ElmdbError::new(
                         ErrorCode::ResourceLimit,
@@ -1892,12 +1930,18 @@ mod phase2_graph_tests {
             ErrorCode::ResourceLimit
         );
 
-        // Exact neighborhood (16 B) and candidate map (32 B Jaccard / 48 B Adamic-Adar) boundaries
-        // with `include_trashed: true` + `SimilarityCandidates::Set` (0 meta_cache entries).
+        // Exact neighborhood + scratch_nbrs peak + candidate map boundaries
+        // with `include_trashed: true` + `SimilarityCandidates::Set` (0 meta_cache entries):
+        // - Jaccard (`empty_set`): `seed_nbrs`(1*16=16) + `scratch_nbrs`(3*16=48) = 64 B
+        // - Adamic-Adar (`empty_set`): `scratch_nbrs` peak(3*16=48) + `sorted_mids`(1*8=8) = 56 B
+        // - Jaccard (`cand_set`): 64 + `shared_counts`(32) = 96 B
+        // - Adamic-Adar (`cand_set`): 56 + `scores`(80) = 136 B
         let empty_set: FxHashSet<EntityKey> = FxHashSet::default();
         let cand_set: FxHashSet<EntityKey> = FxHashSet::from_iter([EntityKey(3)]);
-        let nb_ok = GraphBuildOpts { include_trashed: true, max_heap_bytes: 16, ..GraphBuildOpts::default() };
-        let nb_err = GraphBuildOpts { include_trashed: true, max_heap_bytes: 15, ..GraphBuildOpts::default() };
+        let j_nb_ok = GraphBuildOpts { include_trashed: true, max_heap_bytes: 64, ..GraphBuildOpts::default() };
+        let j_nb_err = GraphBuildOpts { include_trashed: true, max_heap_bytes: 63, ..GraphBuildOpts::default() };
+        let aa_nb_ok = GraphBuildOpts { include_trashed: true, max_heap_bytes: 56, ..GraphBuildOpts::default() };
+        let aa_nb_err = GraphBuildOpts { include_trashed: true, max_heap_bytes: 55, ..GraphBuildOpts::default() };
         assert!(
             jaccard_similar_tracked(
                 &ro,
@@ -1907,7 +1951,7 @@ mod phase2_graph_tests {
                 EdgeDir::Out,
                 EntityKey(1),
                 10,
-                &nb_ok,
+                &j_nb_ok,
                 &mut |_, _| {},
                 &mut |_| {},
             )
@@ -1923,7 +1967,7 @@ mod phase2_graph_tests {
                 EdgeDir::Out,
                 EntityKey(1),
                 10,
-                &nb_err,
+                &j_nb_err,
                 &mut |_, _| {},
                 &mut |_| {},
             )
@@ -1940,7 +1984,7 @@ mod phase2_graph_tests {
                 EdgeDir::Out,
                 EntityKey(1),
                 10,
-                &nb_ok,
+                &aa_nb_ok,
                 &mut |_, _| {},
                 &mut |_| {},
             )
@@ -1956,7 +2000,7 @@ mod phase2_graph_tests {
                 EdgeDir::Out,
                 EntityKey(1),
                 10,
-                &nb_err,
+                &aa_nb_err,
                 &mut |_, _| {},
                 &mut |_| {},
             )
@@ -1965,8 +2009,8 @@ mod phase2_graph_tests {
             ErrorCode::ResourceLimit
         );
 
-        let j_ok = GraphBuildOpts { include_trashed: true, max_heap_bytes: 48, ..GraphBuildOpts::default() };
-        let j_err = GraphBuildOpts { include_trashed: true, max_heap_bytes: 47, ..GraphBuildOpts::default() };
+        let j_ok = GraphBuildOpts { include_trashed: true, max_heap_bytes: 96, ..GraphBuildOpts::default() };
+        let j_err = GraphBuildOpts { include_trashed: true, max_heap_bytes: 95, ..GraphBuildOpts::default() };
         assert_eq!(
             jaccard_similar_tracked(
                 &ro,
@@ -2002,8 +2046,8 @@ mod phase2_graph_tests {
             ErrorCode::ResourceLimit
         );
 
-        let aa_ok = GraphBuildOpts { include_trashed: true, max_heap_bytes: 64, ..GraphBuildOpts::default() };
-        let aa_err = GraphBuildOpts { include_trashed: true, max_heap_bytes: 63, ..GraphBuildOpts::default() };
+        let aa_ok = GraphBuildOpts { include_trashed: true, max_heap_bytes: 136, ..GraphBuildOpts::default() };
+        let aa_err = GraphBuildOpts { include_trashed: true, max_heap_bytes: 135, ..GraphBuildOpts::default() };
         assert_eq!(
             adamic_adar_similar_tracked(
                 &ro,

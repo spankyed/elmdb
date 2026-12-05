@@ -675,15 +675,30 @@ fn compute_strategy<R: KvRead>(
                         input.as_ref(),
                         LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) if *type_id == tid
                     );
-                    if after.is_none() && direct_live_source {
+                    if direct_live_source {
                         if let Some(loc) = locale {
-                            if let Some(idx) = find_ready_order_index(txn, dbs, schema, collators, tid, *field, loc)? {
+                            if after.is_none()
+                                && let Some(idx) =
+                                    find_ready_order_index(txn, dbs, schema, collators, tid, *field, loc)?
+                            {
                                 use_index_order = Some(idx.id);
                             }
-                        } else if let Some(idx) = find_ready_value_index(txn, dbs, schema, tid, *field)?
-                            && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
-                        {
-                            use_index_order = Some(idx.id);
+                        } else {
+                            let supports_value_order = after.is_none()
+                                || matches!(
+                                    after,
+                                    Some(crate::Cursor::Field { value: cv, .. })
+                                        if matches!(
+                                            elmdb_projections::value::encode_compound_values(&[cv]),
+                                            elmdb_projections::value::ValueKeyClass::Indexed(_)
+                                        )
+                                );
+                            if supports_value_order
+                                && let Some(idx) = find_ready_value_index(txn, dbs, schema, tid, *field)?
+                                && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
+                            {
+                                use_index_order = Some(idx.id);
+                            }
                         }
                     } else if locale.is_none()
                         && let LogicalNode::Filter { input: src, expr } = input.as_ref()

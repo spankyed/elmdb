@@ -2712,25 +2712,32 @@ where
         QueryResult::Count(count) => CanonicalQueryAnswerBody::Count { count },
         QueryResult::Exists(exists) => CanonicalQueryAnswerBody::Exists { exists },
         QueryResult::Sum(sum) => CanonicalQueryAnswerBody::Sum { sum },
-        QueryResult::MinMax { min, max } => CanonicalQueryAnswerBody::MinMax {
-            min: min.as_ref().map(|v| resolve_canonical_refs(v, &mut lookup)).transpose()?,
-            max: max.as_ref().map(|v| resolve_canonical_refs(v, &mut lookup)).transpose()?,
-        },
+        QueryResult::MinMax { mut min, mut max } => {
+            if let Some(v) = &mut min {
+                resolve_canonical_refs_in_place(v, &mut lookup)?;
+            }
+            if let Some(v) = &mut max {
+                resolve_canonical_refs_in_place(v, &mut lookup)?;
+            }
+            CanonicalQueryAnswerBody::MinMax { min, max }
+        }
         QueryResult::GroupCounts(gc) => {
             let mut groups = Vec::with_capacity(gc.len());
-            for (v, c) in gc {
-                groups.push((resolve_canonical_refs(&v, &mut lookup)?, c));
+            for (mut v, c) in gc {
+                resolve_canonical_refs_in_place(&mut v, &mut lookup)?;
+                groups.push((v, c));
             }
             CanonicalQueryAnswerBody::GroupCounts { groups }
         }
         QueryResult::Groups(gs) => {
             let mut groups = Vec::with_capacity(gs.len());
-            for (v, ks) in gs {
+            for (mut v, ks) in gs {
                 let mut ids = Vec::with_capacity(ks.len());
                 for k in ks {
                     ids.push(lookup(k)?);
                 }
-                groups.push((resolve_canonical_refs(&v, &mut lookup)?, ids));
+                resolve_canonical_refs_in_place(&mut v, &mut lookup)?;
+                groups.push((v, ids));
             }
             CanonicalQueryAnswerBody::Groups { groups }
         }

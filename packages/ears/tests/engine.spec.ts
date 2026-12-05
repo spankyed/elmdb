@@ -1271,4 +1271,99 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
 
     handle.stop();
   });
+
+  it('invalidates filtered + ordered top-K watches on out-of-window sort patches, non-sort projections, and compound indexes', async () => {
+    const waitSettled = (eng: ReturnType<typeof createEarsEngine>) =>
+      new Promise<void>((resolve) => {
+        if (eng.watches.settled()) {
+          resolve();
+          return;
+        }
+        eng.watches.onSettled(resolve);
+      });
+
+    for (const withCompoundIndex of [false, true]) {
+      const schema: Schema = {
+        types: {
+          Task: {
+            fields: {
+              title: { type: 'string' },
+              status: { type: 'string' },
+              rank: { type: 'integer' },
+            },
+            indexes: withCompoundIndex
+              ? { byStatusRank: { kind: 'value', fields: ['status', 'rank'] } }
+              : {
+                  byStatus: { kind: 'value', fields: ['status'] },
+                  byRank: { kind: 'value', fields: ['rank'] },
+                },
+          },
+        },
+        relations: {},
+      };
+      const { database } = temps.open({ schema });
+      const engine = createEarsEngine({ database });
+      // 100 open rows + 20 done rows with limit(10) so 90 open rows sit strictly outside the window.
+      engine.batch((b) => {
+        for (let i = 0; i < 100; i++) {
+          b.create('Task', { title: `Open-${i}`, status: 'open', rank: i }, `Open-${i}`);
+        }
+        for (let i = 0; i < 20; i++) {
+          b.create('Task', { title: `Done-${i}`, status: 'done', rank: i }, `Done-${i}`);
+        }
+      });
+
+      // Project ONLY a non-sort field (`title`) AND watch IDs-only so TerminalSpec::Rows
+      // cannot mask missing sort-field tracking in OrderSlice/TopKHeap/CompoundOrder!
+      let lastTitles: Array<{ id: string; fields: { title?: unknown } }> = [];
+      let lastIds: string[] = [];
+      const hRows = engine.query
+        .of('Task')
+        .where('status', 'open')
+        .orderBy('rank')
+        .limit(10)
+        .watch((rows) => {
+          lastTitles = rows;
+        }, { fields: ['title'] });
+      const hIds = engine.query
+        .of('Task')
+        .where('status', 'open')
+        .orderBy('rank')
+        .limit(10)
+        .watchIds((ids) => {
+          lastIds = ids;
+        });
+
+      expect(lastIds).toHaveLength(10);
+      expect(lastIds[0]).toBe('Open-0');
+      expect(lastTitles[0]?.fields.title).toBe('Open-0');
+      expect(engine.watches.settled()).toBe(true);
+
+      // 1. Mutate a row strictly OUTSIDE the top-10 window so it leaps to rank -1 (#0).
+      engine.patch('Open-80', { rank: -1 });
+      expect(engine.watches.settled()).toBe(false);
+      await waitSettled(engine);
+      expect(lastIds[0]).toBe('Open-80');
+      expect(lastTitles[0]?.id).toBe('Open-80');
+      expect(lastIds).toEqual(engine.query.of('Task').where('status', 'open').orderBy('rank').limit(10).ids());
+
+      // 2. Mutate a 'done' row into 'open' with rank -2 so it enters the top-10 window.
+      engine.patch('Done-5', { status: 'open', rank: -2 });
+      expect(engine.watches.settled()).toBe(false);
+      await waitSettled(engine);
+      expect(lastIds[0]).toBe('Done-5');
+      expect(lastTitles[0]?.id).toBe('Done-5');
+      expect(lastIds).toEqual(engine.query.of('Task').where('status', 'open').orderBy('rank').limit(10).ids());
+
+      // 3. Create a brand new 'open' row with rank -3.
+      engine.create('Task', { title: 'Brand-New', status: 'open', rank: -3 }, 'Open-New');
+      expect(engine.watches.settled()).toBe(false);
+      await waitSettled(engine);
+      expect(lastIds[0]).toBe('Open-New');
+      expect(lastTitles[0]?.fields.title).toBe('Brand-New');
+
+      hRows.stop();
+      hIds.stop();
+    }
+  });
 });

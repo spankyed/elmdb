@@ -5481,8 +5481,158 @@ mod keyset_seek_proptest {
                     "{:?}",
                     opt.explain.pushed_filters
                 );
+                assert!(
+                    opt.explain.order_pushdown.is_some(),
+                    "keyset Value index order should populate explain.order_pushdown"
+                );
                 assert_eq!(opt.result, raw.result, "dir={dir:?} k={k:?}");
             }
         }
+    }
+
+    #[test]
+    fn similarity_include_trashed_enforces_max_heap_bytes_on_seed_and_scratch_nbrs() {
+        use elmdb_query::graph::{
+            GraphBuildOpts, SimilarityCandidates, adamic_adar_similar_tracked, jaccard_similar_tracked,
+        };
+        let (engine, _reg, ids) = open_sim(BuildPolicy::EagerInSchemaChange);
+        let mut ops = Vec::new();
+        ops.push(WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some("seed".into()),
+            fields: vec![("score".into(), CanonicalValue::Int(0))],
+        });
+        ops.push(WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some("hub".into()),
+            fields: vec![("score".into(), CanonicalValue::Int(1))],
+        });
+        ops.push(WireOp::Link {
+            source: EntityTarget::ExternalId("seed".into()),
+            rel_kind: "CITES".into(),
+            target: EntityTarget::ExternalId("hub".into()),
+            weight: None,
+            info: None,
+        });
+        // Give `hub` 32 incoming edges from peers so `scratch_nbrs` grows to 33 * 16 = 528 B
+        // even when `candidates` is an empty set and `include_trashed == true`.
+        for i in 0..32 {
+            ops.push(WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some(format!("p{i}")),
+                fields: vec![("score".into(), CanonicalValue::Int(i))],
+            });
+            ops.push(WireOp::Link {
+                source: EntityTarget::ExternalId(format!("p{i}")),
+                rel_kind: "CITES".into(),
+                target: EntityTarget::ExternalId("hub".into()),
+                weight: None,
+                info: None,
+            });
+        }
+        engine.execute_batch(&ops).unwrap();
+
+        let seed_key = engine.get_row("seed").unwrap().unwrap().key;
+        let hub_key = engine.get_row("hub").unwrap().unwrap().key;
+        engine
+            .run_maintenance_write(|txn, _schema, dbs| {
+                let empty = rustc_hash::FxHashSet::default();
+                let tight = GraphBuildOpts { max_heap_bytes: 64, cancel: None, include_trashed: true };
+
+                // 1. `scratch_nbrs` bypass check: seed has 1 neighbor (`hub`), hub has 33 incoming peers,
+                // candidates = empty set, include_trashed = true -> must fail closed with ResourceLimit.
+                let j_err = jaccard_similar_tracked(
+                    txn,
+                    dbs,
+                    SimilarityCandidates::Set(&empty),
+                    &[ids.cites],
+                    EdgeDir::Out,
+                    seed_key,
+                    10,
+                    &tight,
+                    &mut |_, _| {},
+                    &mut |_| {},
+                )
+                .unwrap_err();
+                assert_eq!(j_err.code, ErrorCode::ResourceLimit);
+
+                let a_err = adamic_adar_similar_tracked(
+                    txn,
+                    dbs,
+                    SimilarityCandidates::Set(&empty),
+                    &[ids.cites],
+                    EdgeDir::Out,
+                    seed_key,
+                    10,
+                    &tight,
+                    &mut |_, _| {},
+                    &mut |_| {},
+                )
+                .unwrap_err();
+                assert_eq!(a_err.code, ErrorCode::ResourceLimit);
+
+                // 2. `seed_nbrs` pre-check bypass: `hub` itself has 33 incoming edges, include_trashed = true.
+                let j_seed_err = jaccard_similar_tracked(
+                    txn,
+                    dbs,
+                    SimilarityCandidates::Set(&empty),
+                    &[ids.cites],
+                    EdgeDir::In,
+                    hub_key,
+                    10,
+                    &tight,
+                    &mut |_, _| {},
+                    &mut |_| {},
+                )
+                .unwrap_err();
+                assert_eq!(j_seed_err.code, ErrorCode::ResourceLimit);
+
+                let a_seed_err = adamic_adar_similar_tracked(
+                    txn,
+                    dbs,
+                    SimilarityCandidates::Set(&empty),
+                    &[ids.cites],
+                    EdgeDir::In,
+                    hub_key,
+                    10,
+                    &tight,
+                    &mut |_, _| {},
+                    &mut |_| {},
+                )
+                .unwrap_err();
+                assert_eq!(a_seed_err.code, ErrorCode::ResourceLimit);
+
+                // 3. `top_k = 0` always returns empty immediately without erroring.
+                let j_zero = jaccard_similar_tracked(
+                    txn,
+                    dbs,
+                    SimilarityCandidates::Any,
+                    &[ids.cites],
+                    EdgeDir::Out,
+                    seed_key,
+                    0,
+                    &tight,
+                    &mut |_, _| {},
+                    &mut |_| {},
+                )
+                .unwrap();
+                assert!(j_zero.is_empty());
+                let a_zero = adamic_adar_similar_tracked(
+                    txn,
+                    dbs,
+                    SimilarityCandidates::Any,
+                    &[ids.cites],
+                    EdgeDir::Out,
+                    seed_key,
+                    0,
+                    &tight,
+                    &mut |_, _| {},
+                    &mut |_| {},
+                )
+                .unwrap();
+                assert!(a_zero.is_empty());
+                Ok(())
+            })
+            .unwrap();
     }
 }

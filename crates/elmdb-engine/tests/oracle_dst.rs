@@ -2054,15 +2054,17 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
         let err =
             Engine::open(store, vfs, SimClock::default(), dir, DurabilityMode::Unsafe).err().expect("must fail closed");
         assert_eq!(err.code, ErrorCode::Corrupted, "case {label}: expected Corrupted, got {err:?}");
+        err
     };
+    let cur_fmt_ver = elmdb_engine::DB_FORMAT_VERSION.to_le_bytes();
     run_corrupt_meta("missing_magic", &|w| {
         let meta = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
-        w.put(meta, b"format_version", &2u32.to_le_bytes()).unwrap();
+        w.put(meta, b"format_version", &cur_fmt_ver).unwrap();
     });
     run_corrupt_meta("wrong_magic", &|w| {
         let meta = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
         w.put(meta, b"format_magic", b"NOTELMDB").unwrap();
-        w.put(meta, b"format_version", &2u32.to_le_bytes()).unwrap();
+        w.put(meta, b"format_version", &cur_fmt_ver).unwrap();
     });
     run_corrupt_meta("missing_version", &|w| {
         let meta = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
@@ -2073,11 +2075,26 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
         w.put(meta, b"format_magic", b"ELMDBV2\0").unwrap();
         w.put(meta, b"format_version", &[2u8, 0u8]).unwrap();
     });
-    run_corrupt_meta("missing_system_subdbs", &|w| {
+    let legacy_err = run_corrupt_meta("legacy_v2_refused", &|w| {
         let meta = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
         w.put(meta, b"format_magic", b"ELMDBV2\0").unwrap();
         w.put(meta, b"format_version", &2u32.to_le_bytes()).unwrap();
     });
+    assert!(
+        legacy_err.message.contains("format_version 2"),
+        "expected version-mismatch message, got: {}",
+        legacy_err.message
+    );
+    let missing_subdbs_err = run_corrupt_meta("missing_system_subdbs", &|w| {
+        let meta = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
+        w.put(meta, b"format_magic", b"ELMDBV2\0").unwrap();
+        w.put(meta, b"format_version", &cur_fmt_ver).unwrap();
+    });
+    assert!(
+        !missing_subdbs_err.message.contains("format_version"),
+        "missing_system_subdbs must reach subdb check, not fail format_version: {}",
+        missing_subdbs_err.message
+    );
     run_corrupt_meta("incompatible_meta_flags", &|w| {
         let meta = w.open_subdb("meta", DbFlags::INTEGER_KEY).unwrap();
         w.put(meta, &1u64.to_ne_bytes(), b"foreign").unwrap();
