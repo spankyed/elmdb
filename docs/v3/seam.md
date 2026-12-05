@@ -16,13 +16,13 @@ Today's storage seam is split across seven workspace crates:
 | `crates/elmdb-storage` | `KvStore`, `KvRead`, `KvWrite`, `KvCursor`, `with_savepoint`, `DurabilityGate`, `GatedWriteTxn`, `DurabilityMode`, `synced.v2` sidecar, `SubDbPool` (128 fixed slots), 5-domain lock hierarchy (`MapGate`, `WriterLock`, `DbiPublishGate`, `SchemaEpochLock`, `MetaLock`), `Vfs`, `BootId` | Works around LMDB's fixed `max_dbs`, `MDB_MAP_FULL` remap lock, lack of group-commit durability status, and crash-recovery sealing | **Replaced.** `hardwood`'s door owns durability, recovery, space growth, named trees, and savepoints (`Tx::unit`). Only a thin `elmdb` adapter + test clock/simulation hook remains above the door |
 | `crates/elmdb-lmdb` | `LmdbStore`, `LmdbRoTxn`, `LmdbRwTxn`, `LmdbCursor`, `MDB_NOTLS` / `MDB_NOSYNC`, `mdb_env_copy2`, freelist page counting | LMDB FFI wrapper and map-resize machinery | **Deleted** once v3 cuts over |
 | `crates/elmdb-sim` | `SimKvStore`, `SimVfs`, `SimClock`, fault/failpoint injection | In-memory KV simulator for DST tests | Keep `SimClock`; evaluate whether `elmdb`'s upper-layer DST runs over `hardwood` directly or a thin seam trait mirroring `hardwood`'s door |
-| `crates/elmdb-engine` (`commit.rs`) | `SystemDbs` (10 fixed sub-DBs: `meta`, `catalog`, `sequences`, `entities`, `blobs`, `ext_id`, `relations`, `adj`, `commit_log`, `counters`), `Engine::execute_batch`, `SavepointGuard`, `GroupCommitQueue`, `write_commit_summary` (4,096-entry JSON `commit_log`), `run_maintenance_write_opt`, `check_primary_integrity` | Serializes writers, batches `fdatasync`, publishes cross-process delta summaries for watches, tracks `commit_seq` / `maint_seq` / `schema_epoch` | **Simplified.** Named `hardwood` trees replace fixed sub-DBs; `Db::write` + `Tx::unit` replace `WriterLock` + `SavepointGuard`; `Db::durable` / `Db::wait_durable` replace `GroupCommitQueue` + `DurabilityMode`; `Db::changes` replaces `commit_log` for watch invalidation; `Tx::maintains()` replaces `maint_seq` filtering |
+| `crates/elmdb-engine` (`commit.rs`) | `SystemDbs` (10 fixed sub-DBs: `meta`, `ext_id`, `entities`, `blobs`, `relations`, `rel_blobs`, `embeddings`, `sequences`, `commit_log`, `adj`; schema catalog and counters live inside `meta`), `Engine::execute_batch`, `SavepointGuard`, `GroupCommitQueue`, `write_commit_summary` (4,096-entry JSON `commit_log`), `run_maintenance_write_opt`, `check_primary_integrity` | Serializes writers, batches `fdatasync`, publishes cross-process delta summaries for watches, tracks `commit_seq` / `maint_seq` / `schema_epoch` | **Simplified.** Named `hardwood` trees replace fixed sub-DBs; `Db::write` + `Tx::unit` replace `WriterLock` + `SavepointGuard`; `Db::durable` / `Db::wait_durable` replace `GroupCommitQueue` + `DurabilityMode`; `Db::changes` replaces `commit_log` for watch invalidation; `Tx::maintains()` replaces `maint_seq` filtering |
 | `crates/elmdb-engine` (`row.rs`) | `PackedRow` with uncompressed `RowHeader` + `FieldDir` + per-field zstd (`FIELD_FLAG_ZSTD`), manual 4 KiB spill into `dbs.blobs` (`INLINE_BLOB_THRESHOLD = 4096`, `MAX_INLINE_ROW_BYTES = 16384`) | Keeps LMDB leaf pages from fragmenting on large fields and lets single-field reads skip sibling decompression | **Keep field-addressable `PackedRow` layout** above storage; evaluate replacing manual `dbs.blobs` spill with `hardwood` automatic overflow / `Db::stage` + `Tx::link` for values above inline threshold |
 | `crates/elmdb-projections` (`value.rs`, `order.rs`, `text.rs`, `trigram.rs`, `rank.rs`, `registry.rs`) | Allocates `SubDbSlot` from `SubDbPool`; stores 1-byte table-tag prefixes inside each slot; `ValueIndexChunkCursor` + 256-entity `TAG_BUCKET` postings; `rank.rs` ZLG Push PageRank (`TAG_NODES`, `TAG_ORDER`, `TAG_DIRTY`); `registry.rs` watermark background builds + `BuildState` | Packs multiple logical tables per index into 1 pooled LMDB sub-DB to avoid `MDB_DBS_FULL` | **Simplified.** Each index owns named `hardwood` trees directly (no 128-slot pool, no `SubDbSlot` ping-pong recycling); `Db::load()` + `Tx::plant()` replaces chunked rebuild writes with atomic tree swap; `Tx::drop_tree()` replaces synchronous `truncate` + slot recycling |
 | `crates/elmdb-vec` | HNSW graph + SQ8/SQ4/F16/F32 vectors + pending queue in 1 pooled `SubDbSlot`; ping-pong slot compaction (`compact_now`) | Works around LMDB sub-DB limits and lack of atomic tree replacement | **Simplified.** Compaction builds a fresh tree with `Db::load()` + `Tx::plant()` and retires the old tree via `Tx::drop_tree()` with `Tx::maintains()` |
 | `crates/elmdb-query` | `QueryEngine`, `ExecCtx`, `StreamOp`, `QueryReadRecorder` (operator-level point/range/type/edge/topk dependency callbacks), `CsrCache` | Must manually record every read range inside every physical operator so watches stay sound | **Simplified.** `Db::read_tracked` replaces manual `QueryReadRecorder` instrumentation for soundness (including absent keys and gap scans); `Snap::count` / `Snap::count_in` / `Snap::rank` / `Snap::select` enable O(1) counts, offset seeks, and selectivity-based planning (#303) |
 | `crates/elmdb-invalidation` | `InvalidationIndex` (3-tier point/range/type tables), `CommitRing` (lock-free catch-up), cross-process `commit_log` replay, `WatchScheduler` (sans-I/O debounce, turn-slice, backoff, `caughtUp`) | Rebuilds change-range invalidation above LMDB because LMDB provides no tracked reads or change ranges | **Split.** `InvalidationIndex` + `CommitRing` + `commit_log` replay are **deleted** and replaced by `Db::read_tracked` + `Db::changes(after)` + `Snap::changed_since` + `Ranges::maintains`. Sans-I/O `WatchScheduler` (debounce, adaptive delay, turn-slice, backoff, `caughtUp`) **stays** above the seam |
-| `crates/elmdb` & `crates/elmdb-node` & `packages/ears` | `Database` facade, imperative `begin_txn` / `transact`, `queryAsync` / `checkAsync` worker pool, `backup` / `dump` / `load` / `compact`, N-API bindings, `@elmdb/ears` TypeScript facade | Exposes `Database` & `EarsEngine` contracts | **Updated for v3 API** per [api-decisions.md](api-decisions.md): lazy read-to-write `transact()`, `{ seq, durable }` receipts, `admin.cursor` / `admin.advanceCursor` / `admin.changedSince`, `admin.onFoundElsewhere` / `admin.changedElsewhere`, `replaceWith` / `adoptReplacement` (`DATA_REPLACED`), closure `engine.watch(read, heard)` |
+| `crates/elmdb` & `crates/elmdb-node` & `packages/ears` | `Database` facade, imperative `begin_txn` / `transact`, `queryAsync` / `checkAsync` worker pool, `backup` / `dump` / `load` / `compact_vector_index`, N-API bindings, `@elmdb/ears` TypeScript facade | Exposes `Database` & `EarsEngine` contracts | **Updated for v3 API** per [api-decisions.md](api-decisions.md): lazy read-to-write `transact()`, `transactWithReceipt` `{ value, seq, durable }`, `admin.cursor` / `admin.advanceCursor` / `admin.resetCursor` / `admin.changedSince`, `admin.onFoundElsewhere` / `admin.changedElsewhere`, `replaceWith` / `replacedElsewhere` / `adoptReplacement(epoch)` (`DATA_REPLACED`), closure `engine.watch(read, heard)` |
 
 ---
 
@@ -33,7 +33,7 @@ Everything below is already present on `hardwood` `origin/master` at `a1f0d697cf
 ### 2.1 Named Trees & Catalog
 - `hardwood` addresses trees by arbitrary `&[u8]` names (excluding a leading `0x00` byte, which is reserved for kernel metadata).
 - `elmdb` drops `SubDbPool` (`MAX_POOLED_SLOTS = 128`) and maps primary tables and indexes directly to named trees:
-  - Primary trees: `meta`, `catalog`, `sequences`, `entities`, `ext_id`, `relations`, `adj_out`, `adj_in`, `adj_by_kind`, `ref_in`, `type_list`, `counters`, `feed` (for `admin.changedSince` payloads if stored above the kernel).
+  - Primary trees: `meta`, `catalog`, `sequences`, `entities`, `ext_id`, `relations`, `embeddings`, `adj_out`, `adj_in`, `adj_by_kind`, `ref_in`, `type_list`, `counters`, `feed` (for `admin.changedSince` delta payloads written in the same commit as the mutations and pruned in lockstep with `feed_floor` / `feed_cap`), plus `blobs` / `rel_blobs` until overflow/staging migration completes.
   - Per-index trees: `idx/<index_id>/<subtable>` (e.g., `main`, `buckets`, `order`, `postings`, `nodes`, `dirty`), identified by `Tx::made(tree)` / `Snap::made(tree)` so stale index handles or concurrent rebuilds are detected cleanly without a synthetic `schema_epoch` / slot-generation table.
   - Dropping or replacing an index uses `Tx::drop_tree` (incremental background reclamation) and `Db::load()` + `Tx::plant()` (atomic root swap).
 
@@ -55,8 +55,8 @@ Everything below is already present on `hardwood` `origin/master` at `a1f0d697cf
 ### 2.4 Projection Cursors & Feed Catch-Up (§14)
 - Per [api-decisions.md](api-decisions.md) §14, `elmdb` implements **no cursor lease**.
 - `Snap::cursor(name)` backs `admin.cursor(name)` (renamed from `checkpoint(name)` to avoid colliding with `hardwood`'s journal checkpoint).
-- `Tx::advance(name, after, seq)` backs `admin.advanceCursor(...)`, returning `Error::CursorMoved` (`EarsError('CURSOR_MOVED')`) if another writer moved the cursor or recovery rolled it back, and `Error::NotInHistory` if `seq` is not in the active history.
-- `elmdb` enforces structurally that a normal `advanceCursor` in a unit must have read that cursor earlier in the same unit (binding `after` automatically), with a separate explicit create/reset path (`after = None` or explicit reset) and direct exposure of `Tx::reads_from()` for full-pass rebuild cursor placement.
+- `Tx::advance(name, after, seq)` backs `admin.advanceCursor(...)`, returning `Error::CursorMoved` (another writer moved the cursor or recovery rolled it back) or `Error::NotInHistory` (the target commit was lost by recovery or has not been made yet); both map to retryable `EarsError('CURSOR_MOVED')` per [api-decisions.md](api-decisions.md) §14.
+- `elmdb` enforces structurally that a normal `advanceCursor` in a unit must have read that cursor earlier in the same unit (binding `after` automatically), with a separate explicit initial-create / `admin.resetCursor(name)` path and direct exposure of `Tx::reads_from()` for full-pass rebuild cursor placement.
 
 ### 2.5 Query Acceleration Enabled by `hardwood` Primitives
 - `Snap::count(tree)` and `Snap::count_in(tree, range)` give O(1) / O(log N) counts (sub-tree aggregate counts) without scanning keys or maintaining separate posting-header count totals.
@@ -67,7 +67,7 @@ Everything below is already present on `hardwood` `origin/master` at `a1f0d697cf
 
 ### 2.6 Live Replacement & `DATA_REPLACED` Fence (§16)
 - Instead of v1's directory-rename swap, `replaceWith` / `clear` / `reset` can build replacement trees off-lock via `Db::load()` and commit them in one atomic `Db::write` that drops old trees (`Tx::drop_tree`), plants the new trees (`Tx::plant`), and increments `meta["replacement_epoch"]`.
-- Every open handle caches the `replacement_epoch` it opened (or last adopted) on; any handle observing a newer `replacement_epoch` reports `admin.replacedElsewhere() === true`, refuses writes with `DATA_REPLACED` (distinct from `WRITE_CONFLICT`), and resumes after `admin.adoptReplacement()`.
+- Every open handle caches the `replacement_epoch` it opened (or last adopted) on; any handle observing a newer `replacement_epoch` returns that new `epoch` token from `admin.replacedElsewhere()` (or `undefined` when current), refuses writes with `DATA_REPLACED` (distinct from `WRITE_CONFLICT`) universally at `elmdb`'s write-transaction open boundary, and resumes after `admin.adoptReplacement(epoch)` verifies `meta["replacement_epoch"] === epoch` (returning `false` if another replacement landed during shutdown hooks; [api-decisions.md](api-decisions.md) §16).
 
 ---
 
@@ -85,50 +85,81 @@ Once `elmdb` cuts over to `hardwood`, the following v2 LMDB-specific subsystems 
 
 ---
 
-## 4. Asks of `hardwood`'s Door (Settled in `spankyed/hardwood#202`)
+## 4. Asks of `hardwood`'s Door
 
-Each item below states **what `elmdb` needs at the door** to implement [api-decisions.md](api-decisions.md) without regressing Step 5 performance, referencing `hardwood` `master` at `a1f0d697cf5a`, together with the `hardwood` session's settled answers recorded in [spankyed/hardwood#202](https://github.com/spankyed/hardwood/pull/202) (*"What v3 asks of the door"*, in `hardwood/docs/plan.md`, Owed; all stage 5 unless noted).
+This is the single canonical inventory of what `elmdb` needs at `hardwood`'s public door (referenced from [api-decisions.md](api-decisions.md)), split into what [spankyed/hardwood#202](https://github.com/spankyed/hardwood/pull/202) already settled (§4.1) and open pre-stage-5 asks (§4.2) identified from `api-decisions.md` and the write-path spike on `spike/hardwood-v3-write-path` (`bd044c4f`).
 
-### Ask 1 — Lazy Read-to-Write Unit Upgrade with Range-Precise Conflict Check (`api-decisions.md` §2)
+### 4.1 Settled in `spankyed/hardwood#202`
+
+Each item below records the `hardwood` session's settled answer in [spankyed/hardwood#202](https://github.com/spankyed/hardwood/pull/202) (*"What v3 asks of the door"*, in `hardwood/docs/plan.md`, Owed; all stage 5 unless noted).
+
+#### Ask 1 — Lazy Read-to-Write Unit Upgrade with Range-Precise Conflict Check (`api-decisions.md` §2)
 - **What `a1f0d697cf5a` provides:** `Db::read_tracked(|snap| ...)` returns `(T, Seq, Ranges)` inside a closure, `Db::changes(after)` returns changed `Ranges` per commit since `after`, `Snap::changed_since` checks stamps when behind the journal, and `Db::write(|tx| ...)` takes the writer lock.
 - **What `elmdb` needs:**
   1. A way for a scoped imperative unit (`transact(fn)`) — whose body re-enters across the Rust/N-API/JS boundary — to hold one tracked snapshot `S` across multiple reads (including reads of absent keys and range scans) **without** taking the writer lock, so a read-only unit never blocks on or acquires the writer.
   2. When that unit issues its first write, an atomic upgrade to the writer lock at head `W` that checks **only** whether any commit in `(S, W]` modified a range intersecting the unit's tracked read `Ranges` (including absent keys and scanned gaps, and falling back to stamps once `(S, W]` is past what the journal holds). If no tracked range changed, the write proceeds under the writer lock; if any tracked range changed, the upgrade refuses with a distinct conflict error so `elmdb` throws `WRITE_CONFLICT` and poisons the unit.
 - **Same-process second handle (already answered by `hardwood`, enforced by `elmdb`):** `hardwood/docs/design.md` (`Db::open`, and *"One environment per file per process"*) already specifies that a second open of the same directory in the same process is handed the same database. Because a second `openDatabase()` handle reaches the same `Db`, keeping reads inside `transact()` bound to the active unit's snapshot — or refusing reads through a second handle — is `elmdb`'s own responsibility under [api-decisions.md](api-decisions.md) §2 item 4 (not a `hardwood` ask).
-- **Settled (`spankyed/hardwood#202`, stage 5):** The read that upgrades to a write is built in the door from `read_tracked` + `changes`, falling back to stamps once `(S, W]` is past what the journal holds, with a refusal error of its own (no kernel change).
+- **Settled (`spankyed/hardwood#202`, stage 5):** The read that upgrades to a write is built in the door from `read_tracked` + `changes`, falling back to stamps once `(S, W]` is past what the journal holds, with a refusal error of its own (no kernel change). *(See §4.2 items 3 & 8 for N-API owned-handle shape and `Tx::maintains()` / reopen epoch-start semantics.)*
 
-### Ask 2 — Multi-Thread Concurrency & Bounded `wait_for_commit` (`api-decisions.md` §2, §13, §15)
+#### Ask 2 — Multi-Thread Concurrency & Bounded `wait_for_commit` (`api-decisions.md` §2, §13, §15)
 - **What `a1f0d697cf5a` provides:** `Db` is currently single-threaded (`!Send`, `Rc<RefCell<...>>`), and `Db::wait_for_commit(after)` blocks until a commit after `after` is published with no deadline.
 - **What `elmdb` needs:**
   1. **Multi-thread access (already owed in `hardwood`):** `hardwood/docs/plan.md`'s decision row *"A door database is one thread's"* already names the code index's worker thread at stage 5 as what changes this. `elmdb`'s worker threads (`queryAsync`, `checkAsync`, background HNSW/Rank/build maintenance, and cross-process watch wake) are a second consumer of that same stage 5 change.
   2. **Bounded `wait_for_commit`:** A deadline on `wait_for_commit` so `Database::close()` can stop its cross-process wake thread promptly without leaking a permanently blocked OS thread.
 - **Settled (`spankyed/hardwood#202`, stage 5):** `elmdb` v3 is recorded as a second consumer of *"A door database is one thread's"*. `wait_for_commit` gets a deadline; an immediate interrupt is declined because it would require a second wake mechanism.
 
-### Ask 3 — Closure/Visitor Reads Without Per-Row `Vec<u8>` Cloning (Step 4 & Step 5 Performance)
+#### Ask 3 — Closure/Visitor Reads Without Per-Row `Vec<u8>` Cloning (Step 4 & Step 5 Performance)
 - **What `a1f0d697cf5a` provides:** `Snap::get` and `Tx::get` allocate and return `Option<Vec<u8>>`; `Snap::scan` and `Tx::scan` allocate and return `Vec<(Vec<u8>, Vec<u8>)>`.
 - **What `elmdb` needs:**
   1. A closure/visitor read path on `Snap` and `Tx` that hands `&[u8]` (borrowed from `hardwood`'s page copy for the duration of the call, never outliving the call — fitting `hardwood/docs/plan.md`, Decisions, *"A read is answered from a page's bytes"*, and [spankyed/hardwood#192](https://github.com/spankyed/hardwood/pull/192)) for point lookups and forward/reverse range scans with early stop and a seek.
-  2. Preserves the Step 5 allocation wins (`field`: 2,700 B / 100 reads; `page_projected`: 17.5 MB / 100 reads; `graph/similarAdamicAdar`: ~30 µs; `pageByNumberNearEnd`: ~0.05 ms).
-- **Settled (`spankyed/hardwood#202`, stage 5):** Closure reads are in — the page copy is borrowed for the length of the call, with early stop and a seek. A borrow that outlives the call is declined (`spankyed/hardwood#192`).
+  2. Preserves the Step 5 allocation wins (`field`: 2,700 B / 100 reads; `page_projected`: 17.5 MB / 100 reads; `graph/similarAdamicAdar`: ~30 µs; `pageByNumberNearEnd`: ~0.05 ms; see PRs `#301`, `#302`, `#304`, `#305`).
+- **Settled (`spankyed/hardwood#202`, stage 5):** Closure reads are in — the page copy is borrowed for the length of the call, with early stop and a seek. A borrow that outlives the call is declined (`spankyed/hardwood#192`). *(See §4.2 item 8 for break-key tracking and spilled-value `&[u8]` delivery.)*
 
-### Ask 4 — Cursor Lifecycle & Change-Feed Retention Semantics (`api-decisions.md` §14)
+#### Ask 4 — Cursor Lifecycle & Change-Feed Retention Semantics (`api-decisions.md` §14)
 - **What `a1f0d697cf5a` provides:** `Snap::cursor(name) -> Option<Seq>`, `Tx::advance(name, after: Option<Seq>, seq: Seq)` (returning `Error::CursorMoved` or `Error::NotInHistory`), `Tx::reads_from() -> Seq`, `Tx::holds(seq) -> bool`, and `Db::changes(after) -> Option<Vec<(Seq, Ranges)>>`.
 - **What `elmdb` needs:**
   1. Explicit cursor deletion/reset support for `admin.resetCursor(name)` alongside normal CAS advance (`after = Some(read_seq)`).
   2. Clarity on journal payload scope so `elmdb` knows whether to store compact entity/relation delta records in its own `feed` tree.
 - **Settled (`spankyed/hardwood#202`, stage 5):** Cursor delete is in. The journal keeps `(Seq, Ranges)` only, and a payload hook is declined; `elmdb` keeps its own `feed` tree written in the same commit as the change it records and pruned against `feed_cap`.
 
-### Ask 5 — Read-Only Open, Storage Telemetry, Vacuum, and Hot Backup (`api-decisions.md` §10, §16)
+#### Ask 5 — Read-Only Open, Storage Telemetry, Vacuum, and Hot Backup (`api-decisions.md` §5, §10, §16)
 - **What `a1f0d697cf5a` provides:** `Db::open(path)`, `Db::read_kept` (non-expiring snapshot suitable for backup reads), `Db::load()` + `Tx::plant()` (atomic tree replacement), and `Db::checkpoint_failed()`.
 - **What `elmdb` needs:**
   1. **Read-only open mode** (`open({ readOnly: true })`) that refuses writes cleanly and works on both writable and unwritable/read-only mounts (`read_only_mount.rs`).
   2. **Physical storage telemetry** for `admin.stats()`.
-  3. **On-demand space reclamation / vacuum trigger** (`admin.compact()`) and a documented **hot-backup contract**.
+  3. **On-demand space reclamation / vacuum trigger** (for future `Db::vacuum` wiring) and a documented **hot-backup contract**.
 - **Settled (`spankyed/hardwood#202`, stage 5 unless noted):**
   - Read-only open: on a writable directory it attaches, refuses writes, and writes only reader slots; on an unwritable directory it recovers into memory with no slot.
   - `stat` provides the numbers for `admin.stats()`.
   - `Db::vacuum` comes once [spankyed/hardwood#194](https://github.com/spankyed/hardwood/pull/194) lands.
   - Hot backup is `Db::read_kept` + export.
+
+---
+
+### 4.2 Open Pre-Stage-5 Asks (Not Yet Covered by `spankyed/hardwood#202`)
+
+Items below are required by [api-decisions.md](api-decisions.md) or were empirically exposed by `spike/hardwood-v3-write-path` (`bd044c4f`) against `a1f0d697cf5a`, and are **not yet settled** in `hardwood#202`:
+
+#### From `api-decisions.md` (unsettled by `#202`)
+1. **Open recovery report (`api-decisions.md` §4):** `Db::open` needs to report whether crash recovery rolled back an unsynced tail and the durable `Seq` recovered to, backing `database.openReport.restored`.
+2. **Distinct header / unreadable errors (`api-decisions.md` §4):** Today `attach()` collapses `Header::from_bytes(...).ok()?` into `None` and falls through to `Hold::make`. Propagate `Malformed::NotADataFile` (`NOT_A_DATABASE`), `Malformed::UnknownVersion` (`WRONG_FORMAT`), and `Malformed::Checksum` / `TooShort` / `PageSize` / identity mismatch (`CORRUPTED`).
+3. **Test-only `feed_cap` setter (`api-decisions.md` §14):** Expose `Hold::set_feed_cap(segments)` for tests so `changedSince` `complete: false` can be exercised without writing 64 full journal segments.
+4. **Named test-only no-sync mode (`api-decisions.md` §5):** Expose an explicitly named test-only no-sync open option (`unsafeTestNoSync`) per `hardwood/docs/design.md` (*"Principles"*, rule 5).
+
+#### From `spike/hardwood-v3-write-path` & adversarial audit (critical before stage 5)
+5. **Multi-tree `replaceWith` vs. global 64-lease cap (`commit::Error::NoLease`):** `hardwood` caps total active leases at `LEASES = 64` across all processes (`hardwood/docs/plan.md` notes restoring 40+ trees fails with `NoLease`). `elmdb` v3 has 13+ primary trees plus 1–3 trees per index (easily 30–80+ trees). Confirm how atomic whole-DB `replaceWith` avoids hitting `LEASES = 64` (e.g., in-write bulk load, raised/scoped restore lease, or batched restore mechanism).
+6. **Point-lookup `Snap::cursor(name)` + `Tx::cursor(name)` + `cursors()` (`api-decisions.md` §14):**
+   - Today `Snap::cursor(name)` (`hardwood/crates/hardwood/src/lib.rs:522`) scans the **entire** `\0cursors` tree, recording `(b"\0cursors", ALL)` in `read_tracked` — so reading cursor `"proj_a"` falsely conflicts whenever unrelated cursor `"proj_b"` advances concurrently.
+   - `Tx` has no `cursor(name)` at all (blocking §14's read-before-advance rule inside an already-upgraded write), and neither `Snap` nor `Tx` exposes `cursors()` (needed for `replaceWith`, `clear`/`reset`, and `admin.stats()`, though `tree::Db::cursors` already exists).
+7. **Owned / imperative unit & savepoint handles for Ask 1 across N-API (`api-decisions.md` §2):** `elmdb-node`'s `transact(fn)` re-enters Rust per JS call (`get`, `executeWireBatch`, nested `transact`) without passing `&mut Tx`. A closure-only stage-5 read-to-write upgrade forces `unsafe` lifetime erasure across FFI; an owned `Unit` with imperative `savepoint()` / `release()` / `rollback()` (already in `hardwood-kernel`) avoids that completely.
+8. **Public / matchable `hardwood::Error` variants:** `Error::Tree(tree::Error)` and `Error::Kernel(commit::Error)` wrap private un-re-exported types, preventing door-only callers from matching `Expired`, `NoLease`, `TooLarge`, `Fault::Full`, `TreeThere`, `OutOfOrder`, `Poisoned`, or `Unknown` without depending directly on `hardwood-kernel`.
+9. **Values `> 1 MiB` inside an already-upgraded write (`commit::Error::TooLarge`):** `Tx::put` rejects values above `Record::MOST` (~1 MiB), `Db::stage` panics inside a write, and `elmdb` supports fields up to 64 MiB inside `transact()`. Confirm whether stage 5 auto-spills large `Tx::put` values outside the journal (`hardwood/docs/plan.md`) or `elmdb` should chunk via `Tx::put` + `Tx::append`.
+10. **Small clean wins & Ask 1 / Ask 3 refinements:**
+    - `Tx::commit_seq()` (thin wrapper over existing `tree::Db::making()`) so same-commit `feed` keying does not rely on `tx.reads_from()?.next()` + internal epoch-start timing.
+    - `Snap::trees()` / `Tx::trees()` (filtering `0x00` kernel trees) for `replaceWith`, `clear`/`reset`, and `check()` orphan detection.
+    - Clarify in Ask 1 whether read-to-write upgrade skips `Tx::maintains()` commits (and never treats reopen epoch-start `(E+1, 1)` as a conflict), and confirm in Ask 3 that closure scans record the exact break key in `read_tracked` and handle spilled values transparently.
+
+*(Note: Big-endian `Seq` key bytes via `Seq::epoch()`/`place()`, skipping empty `Db::write` commits via a savepoint-scoped dirty counter, and `Snap::changed_since` stamp fallback behavior are handled cleanly on `elmdb`'s side and are **not** asks of `hardwood`.)*
 
 ---
 

@@ -116,9 +116,38 @@ interface ChangeFeedAdmin {
   changedSince(types: readonly string[], position: ChangedPosition, limit: number): ChangedEntities;
 }
 
-interface CheckpointAdmin {
-  checkpoint(name: string): unknown;
-  setCheckpoint(name: string, value: unknown): void;
+interface CursorAdmin {
+  cursor(name: string): unknown;
+  advanceCursor(name: string, value: unknown): void;
+  resetCursor(name: string): void;
+}
+
+interface AdditiveDeclareAdmin {
+  declare(partial: Schema): unknown;
+}
+
+interface DurabilityAdmin {
+  durable(seq: number): 'durable' | 'notYet' | 'lost';
+  waitDurable(seq: number): 'durable' | 'lost';
+}
+
+interface ReceiptEngine {
+  transactWithReceipt<T>(
+    fn: () => T,
+    options?: { readonly runBeforeCommit?: boolean; readonly waitDurable?: boolean },
+  ): { readonly value: T; readonly seq: number | null; readonly durable: boolean };
+}
+
+interface FieldReadEngine {
+  getField(id: string, field: string): unknown;
+}
+
+interface LastCommitEngine {
+  lastCommit(): number;
+}
+
+interface SettledAsyncWatches {
+  settledAsync(): Promise<void>;
 }
 
 interface ElsewhereAdmin {
@@ -152,11 +181,6 @@ interface ClosureWatchEngine {
 
 interface OpenReportConsumer {
   readonly restored?: { readonly sequence: number | null } | null;
-  readonly notBorneOut?: boolean;
-}
-
-interface AcknowledgeRestoreDatabase {
-  acknowledgeRestore(): void;
 }
 
 /** Codes apack-host's `openRunHistory` treats as unreadable database files (`open.ts:91`). */
@@ -505,53 +529,84 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
     unsub();
   });
 
-  owed('stores and reads structured projection checkpoints atomically inside the write unit', () => {
-    const dir = makeTempDir('elmdb-contract-checkpoint-');
+  owed('stores, CAS-advances, and resets structured projection cursors atomically inside the write unit', () => {
+    const dir = makeTempDir('elmdb-contract-cursor-');
     const engine = openEngine({ path: dir, schema: apackContractSchema, crossProcessWake: false });
     openedEngines.push(engine);
 
-    const checkpoint = requireMethod<CheckpointAdmin['checkpoint']>(
+    const cursor = requireMethod<CursorAdmin['cursor']>(
       engine.admin,
-      'checkpoint',
-      'projections read structured cursor checkpoints without declaring user entity types',
+      'cursor',
+      'v3 renames checkpoint(name) to cursor(name) so projections read structured feed cursors without colliding with hardwood checkpoints',
     );
-    const setCheckpoint = requireMethod<CheckpointAdmin['setCheckpoint']>(
+    const advanceCursor = requireMethod<CursorAdmin['advanceCursor']>(
       engine.admin,
-      'setCheckpoint',
-      'projections persist cursor checkpoints atomically in the same unit as derived writes',
+      'advanceCursor',
+      'v3 persists cursor advances via hardwood Tx::advance CAS atomically in the same unit as derived writes',
+    );
+    requireMethod<CursorAdmin['resetCursor']>(
+      engine.admin,
+      'resetCursor',
+      'v3 exposes explicit resetCursor(name) backed by hardwood cursor delete',
     );
 
     const name = 'projection:test/derived';
-    expect(checkpoint(name)).toBeUndefined();
+    expect(cursor(name)).toBeUndefined();
 
-    // Written in the same unit as derived rows: RYOW inside unit, persisted on commit.
-    engine.transact(() => {
-      engine.create('DerivedSummary', { sourceId: 'Collection-1', label: 'ok' }, 'DerivedSummary-1');
-      setCheckpoint(name, { position: { sequence: 1 }, version: 1 });
-      expect(checkpoint(name)).toEqual({ position: { sequence: 1 }, version: 1 });
-    });
-
-    // Rolling back a unit rolls back both the checkpoint update and derived rows.
+    // Blind advanceCursor without reading cursor(name) earlier in the same unit is refused (api-decisions.md §14).
     expect(() =>
       engine.transact(() => {
-        engine.create('DerivedSummary', { sourceId: 'Collection-2', label: 'rolled-back' }, 'DerivedSummary-2');
-        setCheckpoint(name, { position: { sequence: 2 }, version: 1 });
-        throw new Error('abort checkpoint update');
+        advanceCursor(name, { position: { sequence: 1 }, version: 1 });
       }),
-    ).toThrow('abort checkpoint update');
-    expect(engine.get('DerivedSummary-2')).toBeNull();
-    expect(checkpoint(name)).toEqual({ position: { sequence: 1 }, version: 1 });
+    ).toThrow(EarsError);
+    try {
+      engine.transact(() => {
+        advanceCursor(name, { position: { sequence: 1 }, version: 1 });
+      });
+    } catch (err) {
+      expect(isEarsError(err)).toBe(true);
+      expect((err as EarsError).code).toBe('INVALID_ARGUMENT');
+    }
 
-    // Persists across close and reopen.
+    // Reading cursor(name) earlier in the unit binds `after` for CAS advance in the same commit as derived rows.
+    engine.transact(() => {
+      expect(cursor(name)).toBeUndefined();
+      engine.create('DerivedSummary', { sourceId: 'Collection-1', label: 'ok' }, 'DerivedSummary-1');
+      advanceCursor(name, { position: { sequence: 1 }, version: 1 });
+      expect(cursor(name)).toEqual({ position: { sequence: 1 }, version: 1 });
+    });
+
+    // Rolling back a unit rolls back both the cursor advance and derived rows.
+    expect(() =>
+      engine.transact(() => {
+        expect(cursor(name)).toEqual({ position: { sequence: 1 }, version: 1 });
+        engine.create('DerivedSummary', { sourceId: 'Collection-2', label: 'rolled-back' }, 'DerivedSummary-2');
+        advanceCursor(name, { position: { sequence: 2 }, version: 1 });
+        throw new Error('abort cursor update');
+      }),
+    ).toThrow('abort cursor update');
+    expect(engine.get('DerivedSummary-2')).toBeNull();
+    expect(cursor(name)).toEqual({ position: { sequence: 1 }, version: 1 });
+
+    // Persists across close and reopen, and resetCursor clears it cleanly.
     engine.admin.close();
     const reopened = openEngine({ path: dir, crossProcessWake: false });
     openedEngines.push(reopened);
-    const readReopened = requireMethod<CheckpointAdmin['checkpoint']>(
+    const readReopened = requireMethod<CursorAdmin['cursor']>(
       reopened.admin,
-      'checkpoint',
-      'reopened engine reads persisted checkpoints',
+      'cursor',
+      'reopened engine reads persisted cursors',
+    );
+    const resetReopened = requireMethod<CursorAdmin['resetCursor']>(
+      reopened.admin,
+      'resetCursor',
+      'reopened engine resets persisted cursors',
     );
     expect(readReopened(name)).toEqual({ position: { sequence: 1 }, version: 1 });
+    reopened.transact(() => {
+      resetReopened(name);
+    });
+    expect(readReopened(name)).toBeUndefined();
   });
 
   owed(
@@ -612,21 +667,22 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
       expect(new Set(delta.ids)).toEqual(new Set(['Collection-1', 'Collection-2']));
       expect(delta.destroyed).toContain('Collection-5');
 
-      // Self-write filtering: a projection writing back to its own source type reads changedSince
-      // inside its catch-up unit (before its own writes are stamped) and filters out its own catch-up
-      // commit sequences so it converges in one pass instead of looping forever.
+      // Self-write filtering: under v3 lazy writer, `pendingCommitSeq()` is known once the unit has
+      // upgraded on its first write (and `transactWithReceipt` returns the exact committed `seq`), so a
+      // projection writing back to its own source type filters out its own catch-up commit sequence.
       const beforeSelfWrite = engine.admin.stats().commitSeq;
       let ownSeq = 0;
       engine.transact(
         () => {
-          ownSeq = engine.pendingCommitSeq() ?? 0;
-          const underWriteLock = changedSince(['Collection'], { sequence: beforeSelfWrite }, 50);
-          expect(underWriteLock.complete).toBe(true);
-          expect(underWriteLock.done).toBe(true);
+          const underSnapshot = changedSince(['Collection'], { sequence: beforeSelfWrite }, 50);
+          expect(underSnapshot.complete).toBe(true);
+          expect(underSnapshot.done).toBe(true);
           engine.patch('Collection-1', { description: 'derived-back' });
+          ownSeq = engine.pendingCommitSeq() ?? 0;
         },
         { runBeforeCommit: false },
       );
+      expect(ownSeq).toBeGreaterThan(beforeSelfWrite);
       const afterSelf = changedSince(['Collection'], { sequence: beforeSelfWrite }, 50);
       const nonOwn = afterSelf.ids.filter((_, idx) => afterSelf.sequences[idx] !== ownSeq);
       expect(nonOwn).toEqual([]);
@@ -634,7 +690,7 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
   );
 
   owed(
-    'reports complete: false from changedSince when the cursor predates retained change history',
+    'reports complete: false from changedSince when the cursor predates retained hardwood feed_cap history',
     () => {
       const handle = temps.open({ schema: apackContractSchema });
       const engine = createEarsEngine({ database: handle.database });
@@ -644,16 +700,20 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
         'changedSince',
         'projections rely on complete: false when a cursor falls behind retained history so they trigger a full pass instead of missing destroys',
       );
-      const trimHistory = requireMethod<() => void>(
+      const setTestFeedCap = requireMethod<(segments: number) => void>(
         engine.admin,
-        'compactChangeHistory',
-        'test needs a way to trim/compact retained change history past a cursor to verify complete: false',
+        'setTestFeedCap',
+        'v3 exposes a test-only feed_cap setter (hardwood Hold::set_feed_cap) instead of inventing compactChangeHistory',
       );
 
+      setTestFeedCap(1);
       const oldSeq = engine.admin.stats().commitSeq;
       engine.create('Collection', { name: 'Before trim' }, 'Collection-old');
       engine.destroy('Collection-old');
-      trimHistory();
+      // Write enough payload to roll past 1 journal segment + checkpoint trim.
+      for (let i = 0; i < 64; i++) {
+        engine.create('Collection', { name: `Pad-${i}`, description: 'x'.repeat(2048) }, `Collection-pad-${i}`);
+      }
 
       const result = changedSince(['Collection'], { sequence: oldSeq }, 1);
       expect(result.complete).toBe(false);
@@ -817,11 +877,25 @@ describe('apack contract: cross-process awareness (apack-host/src/services/index
       const token = replacedElsewhere();
       expect(token).toBeDefined();
 
-      // A stopping pack's last writes are refused rather than landing on the replaced data.
-      expect(() => engine.create('Note', { title: 'Stale write' }, 'Note-stale')).toThrow();
+      // A stopping pack's last writes are refused with DATA_REPLACED rather than landing on the replaced data.
+      let fencedErr: unknown;
+      try {
+        engine.create('Note', { title: 'Stale write' }, 'Note-stale');
+      } catch (err) {
+        fencedErr = err;
+      }
+      expect(isEarsError(fencedErr)).toBe(true);
+      expect((fencedErr as EarsError).code).toBe('DATA_REPLACED');
 
-      // Once this process takes the replacement in, writes are accepted again.
-      expect(adoptReplacement(token)).toBe(true);
+      // If a second replacement lands while shutdown hooks run, adopting the stale epoch returns false.
+      resetFromChildProcess(dir);
+      const latestToken = replacedElsewhere();
+      expect(latestToken).toBeDefined();
+      expect(latestToken).not.toEqual(token);
+      expect(adoptReplacement(token)).toBe(false);
+
+      // Once this process adopts the current replacement epoch, writes are accepted again.
+      expect(adoptReplacement(latestToken)).toBe(true);
       expect(replacedElsewhere()).toBeUndefined();
       expect(engine.get('Note-before')).toBeNull();
       engine.create('Note', { title: 'After adopt' }, 'Note-adopted');
@@ -1078,14 +1152,14 @@ describe('apack contract: open report and unreadable files (apack-host/src/datab
       // `backup/index.ts:52` and `open.ts:91` distinguish an incompatible storage format (`WRONG_FORMAT`)
       // from disk corruption (`CORRUPTED`) and non-database files (`NOT_A_DATABASE`).
       assertOwed(
-        hasKnownErrorCode('WRONG_FORMAT'),
+        hasKnownErrorCode({ code: 'WRONG_FORMAT' }),
         'EarsErrorCode does not distinguish WRONG_FORMAT from CORRUPTED yet',
       );
 
-      // Once v3 distinguishes WRONG_FORMAT, opening a directory carrying an unsupported format version
-      // in readOnly mode must fail with EarsError('WRONG_FORMAT') without mutating the directory.
+      // Once v3 distinguishes WRONG_FORMAT: opening a legacy v2 LMDB directory (`data.mdb` with no
+      // hardwood `data` file) must refuse with EarsError('WRONG_FORMAT') without creating `data`.
       const dir = makeTempDir('elmdb-contract-wrong-format-');
-      fs.writeFileSync(path.join(dir, 'FORMAT'), 'elmdb/999\n');
+      fs.writeFileSync(path.join(dir, 'data.mdb'), Buffer.from('legacy-lmdb-placeholder'));
       let formatErr: unknown;
       try {
         openDatabase({ path: dir, readOnly: true });
@@ -1094,33 +1168,28 @@ describe('apack contract: open report and unreadable files (apack-host/src/datab
       }
       expect(isEarsError(formatErr)).toBe(true);
       expect((formatErr as EarsError).code).toBe('WRONG_FORMAT');
+      expect(fs.existsSync(path.join(dir, 'data'))).toBe(false);
     },
   );
 
   owed(
-    'exposes restored (with sequence) and notBorneOut on openReport and acknowledges restores on writable opens',
+    'exposes openReport as a readable object property ({ restored? }) without dropped restore-ack gates',
     () => {
       const dir = makeTempDir('elmdb-contract-open-report-');
       const database = openDatabase({ path: dir, schema: apackContractSchema });
       openedDbs.push(database);
 
-      // `apack-host/src/database/open.ts:27-38` reads `database.openReport` as a property
-      // (`const { restored, notBorneOut } = database.openReport`) and calls
-      // `database.acknowledgeRestore()` on a writable open.
-      const acknowledgeRestore = requireMethod<AcknowledgeRestoreDatabase['acknowledgeRestore']>(
-        database,
-        'acknowledgeRestore',
-        'apack-host/src/database/open.ts calls acknowledgeRestore() after reporting a restore on a writable open',
-      );
+      // `api-decisions.md` §4: `database.openReport` is a readable object property `{ restored? }`
+      // (storage-agnostic; `acknowledgeRestore()` and `notBorneOut` are dropped on hardwood).
       const rawReport = Reflect.get(database, 'openReport') as unknown;
-      expect(typeof rawReport, 'openReport must be a readable object property, not a method').toBe('object');
-      expect(rawReport).not.toBeNull();
+      assertOwed(
+        typeof rawReport === 'object' && rawReport !== null,
+        'database.openReport is still a method in v2; v3 exposes it as a readable object property',
+      );
       const report = rawReport as OpenReportConsumer;
 
-      // On a clean fresh open, neither restored nor notBorneOut is set (whether omitted or falsy).
+      // On a clean fresh open, `restored` is not set (whether omitted or null).
       expect(report.restored).toBeFalsy();
-      expect(report.notBorneOut).toBeFalsy();
-      expect(() => acknowledgeRestore()).not.toThrow();
     },
   );
 });
@@ -1418,6 +1487,150 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
         waitedMs < 200,
         `zero-write transact() on a writable handle blocked ${Math.round(waitedMs)}ms behind another writer (writer acquired eagerly)`,
       );
+    },
+  );
+
+  owed(
+    'supports additive admin.declare(partial) preserving omitted types and refusing incompatible re-declarations (api-decisions.md §1)',
+    () => {
+      const handle = temps.open({ schema: apackContractSchema });
+      const engine = createEarsEngine({ database: handle.database });
+
+      const declare = requireMethod<AdditiveDeclareAdmin['declare']>(
+        engine.admin,
+        'declare',
+        'apack-host calls admin.declare(partial) incrementally as packs register without archiving omitted types',
+      );
+
+      engine.create('Note', { title: 'Keep me' }, 'Note-1');
+      declare({
+        types: {
+          PackWidget: { fields: { label: { type: 'string' } } },
+        },
+        relations: {},
+      });
+
+      // Omitted types remain active and readable.
+      expect(Object.keys(engine.admin.getSchema().types ?? {})).toEqual(expect.arrayContaining(['Note', 'PackWidget']));
+      expect(engine.get('Note-1')?.fields['title']).toBe('Keep me');
+
+      // Incompatible re-declaration is refused atomically with INVALID_SCHEMA.
+      let schemaErr: unknown;
+      try {
+        declare({
+          types: {
+            PackWidget: { fields: { label: { type: 'integer' } } },
+          },
+          relations: {},
+        });
+      } catch (err) {
+        schemaErr = err;
+      }
+      expect(isEarsError(schemaErr)).toBe(true);
+      expect((schemaErr as EarsError).code).toBe('INVALID_SCHEMA');
+    },
+  );
+
+  owed(
+    'exposes transactWithReceipt and hardwood durable(seq)/waitDurable(seq) status (api-decisions.md §2)',
+    () => {
+      const handle = temps.open({ schema: apackContractSchema });
+      const engine = createEarsEngine({ database: handle.database });
+
+      const transactWithReceipt = requireMethod<ReceiptEngine['transactWithReceipt']>(
+        engine,
+        'transactWithReceipt',
+        'apack-state needs exact committed seq deterministically from transact without racing lastCommit()',
+      );
+      const durable = requireMethod<DurabilityAdmin['durable']>(
+        engine.admin,
+        'durable',
+        'apack-state output gate polls admin.durable(seq)',
+      );
+      const waitDurable = requireMethod<DurabilityAdmin['waitDurable']>(
+        engine.admin,
+        'waitDurable',
+        'callers wait for commit durability via admin.waitDurable(seq)',
+      );
+
+      const roReceipt = transactWithReceipt(() => engine.get('Note-missing'));
+      expect(roReceipt.value).toBeNull();
+      expect(roReceipt.seq).toBeNull();
+
+      const rwReceipt = transactWithReceipt(() => {
+        engine.create('Note', { title: 'Durable' }, 'Note-d1');
+        return 'ok';
+      });
+      expect(rwReceipt.value).toBe('ok');
+      expect(typeof rwReceipt.seq).toBe('number');
+      expect(waitDurable(rwReceipt.seq as number)).toBe('durable');
+      expect(durable(rwReceipt.seq as number)).toBe('durable');
+    },
+  );
+
+  owed(
+    'refuses cross-type upsert ID collisions with TYPE_MISMATCH (api-decisions.md §3)',
+    () => {
+      const handle = temps.open({ schema: apackContractSchema });
+      const engine = createEarsEngine({ database: handle.database });
+      const upsert = requireMethod<UpsertEngine['upsert']>(
+        engine,
+        'upsert',
+        'v3 restores merging upsert and refuses cross-type ID collisions with TYPE_MISMATCH',
+      );
+
+      upsert('Note', { id: 'Shared-1', title: 'Original note' });
+      let errCaught: unknown;
+      try {
+        upsert('Thread', { id: 'Shared-1', topic: 'Wrong type' });
+      } catch (err) {
+        errCaught = err;
+      }
+      expect(isEarsError(errCaught)).toBe(true);
+      expect((errCaught as EarsError).code).toBe('TYPE_MISMATCH');
+    },
+  );
+
+  owed(
+    'exposes single-field getField(id, field), target-filtered getEdges(id, { targetId }), O(1) lastCommit(), and watches.settledAsync() (api-decisions.md §6, §9, §11, §13)',
+    async () => {
+      const handle = temps.open({ schema: apackContractSchema });
+      const engine = createEarsEngine({ database: handle.database });
+
+      const getField = requireMethod<FieldReadEngine['getField']>(
+        engine,
+        'getField',
+        'v3 adds single-field getField(id, field) backed by field-addressable row layout',
+      );
+      const lastCommit = requireMethod<LastCommitEngine['lastCommit']>(
+        engine,
+        'lastCommit',
+        'v3 restores O(1) engine.lastCommit() without allocating full DatabaseStats',
+      );
+      const settledAsync = requireMethod<SettledAsyncWatches['settledAsync']>(
+        engine.watches,
+        'settledAsync',
+        'v3 adds engine.watches.settledAsync() returning a Promise',
+      );
+
+      const seq0 = lastCommit();
+      engine.create('Note', { title: 'Hello', body: 'World' }, 'Note-f1');
+      expect(lastCommit()).toBeGreaterThan(seq0);
+      expect(getField('Note-f1', 'title')).toBe('Hello');
+      expect(getField('Note-f1', 'missing')).toBeUndefined();
+
+      engine.create('Collection', { name: 'A' }, 'Col-a');
+      engine.create('Collection', { name: 'B' }, 'Col-b');
+      engine.create('Collection', { name: 'C' }, 'Col-c');
+      engine.link('Col-a', 'parent_of', 'Col-b');
+      engine.link('Col-a', 'parent_of', 'Col-c');
+      const filtered = (
+        engine.getEdges as (id: string, opts?: Record<string, unknown>) => Array<{ targetId: string }>
+      )('Col-a', { relKind: 'parent_of', targetId: 'Col-b' });
+      expect(filtered.map((e) => e.targetId)).toEqual(['Col-b']);
+
+      await settledAsync();
+      expect(engine.watches.settled()).toBe(true);
     },
   );
 });
