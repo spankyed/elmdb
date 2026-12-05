@@ -4800,6 +4800,11 @@ fn similarity_type_and_all_entities_fast_paths_match_unoptimized_and_record_read
                     .execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
                     .unwrap();
                 assert_eq!(opt.result, raw.result, "mismatch for src={src:?} seed={seed:?}");
+                assert_eq!(
+                    opt.explain.batches_pulled, 0,
+                    "Type/AllEntities similarity fast path must skip full candidate scan for src={src:?}"
+                );
+                assert!(raw.explain.batches_pulled > 0, "ForceUnoptimizedScan must scan candidates for src={src:?}");
             }
         }
     }

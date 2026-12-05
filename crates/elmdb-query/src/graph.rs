@@ -2038,5 +2038,16 @@ mod phase2_graph_tests {
             .code,
             ErrorCode::ResourceLimit
         );
+
+        // Exercise convenience wrappers `jaccard_similar` and `adamic_adar_similar` (`None` & `Some`).
+        let j_none = jaccard_similar(&ro, &dbs, None, &[], EdgeDir::Out, EntityKey(1), 10).unwrap();
+        let j_some = jaccard_similar(&ro, &dbs, Some(&cand_set), &[], EdgeDir::Out, EntityKey(1), 10).unwrap();
+        assert_eq!(j_none.iter().map(|&(k, _)| k).collect::<Vec<_>>(), vec![EntityKey(3)]);
+        assert_eq!(j_some, j_none);
+
+        let aa_none = adamic_adar_similar(&ro, &dbs, None, &[], EdgeDir::Out, EntityKey(1), 10).unwrap();
+        let aa_some = adamic_adar_similar(&ro, &dbs, Some(&cand_set), &[], EdgeDir::Out, EntityKey(1), 10).unwrap();
+        assert_eq!(aa_none.iter().map(|&(k, _)| k).collect::<Vec<_>>(), vec![EntityKey(3)]);
+        assert_eq!(aa_some, aa_none);
     }
 }
