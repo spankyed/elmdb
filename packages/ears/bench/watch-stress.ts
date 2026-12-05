@@ -120,6 +120,9 @@ try {
     setImmediate(step);
   });
   const writing = performance.now() - started;
+  // Stop write-window delivery counting here so `deliveriesPerSecond` divides by `writing / 1000`
+  // accurately without conflating post-write settle deliveries; `stats[name].last` still updates.
+  measuring = false;
   const SETTLE_TIMEOUT_MS = 5_000;
   let settledBeforeDeadline = true;
   if (!NO_VIEWS && !engine.watches.settled()) {
@@ -143,14 +146,13 @@ try {
   const settledMs = performance.now() - started - writing;
   delay.disable();
   const used = process.cpuUsage(cpu);
-  measuring = false;
 
-  const converged = NO_VIEWS || (
-    settledBeforeDeadline &&
-    (Object.keys(views) as Name[]).every(
-      (name) => JSON.stringify(stats[name].last) === JSON.stringify(views[name].read()),
-    )
-  );
+  const diverged = NO_VIEWS
+    ? []
+    : (Object.keys(views) as Name[]).filter(
+        (name) => JSON.stringify(stats[name].last) !== JSON.stringify(views[name].read()),
+      );
+  const converged = NO_VIEWS || (settledBeforeDeadline && diverged.length === 0);
 
   const seconds = writing / 1000;
   console.log(JSON.stringify({
@@ -170,8 +172,15 @@ try {
       { deliveries: stats[name].deliveries, deliveriesPerSecond: Math.round(stats[name].deliveries / seconds) },
     ])),
   }));
-  if (!converged) {
-    throw new Error(`One or more watches did not converge within ${SETTLE_TIMEOUT_MS}ms (settledMs=${settledMs.toFixed(1)})`);
+  if (!settledBeforeDeadline) {
+    throw new Error(
+      `Watches did not settle within ${SETTLE_TIMEOUT_MS}ms (settledMs=${settledMs.toFixed(1)}; diverged=${diverged.join(',') || 'none'})`,
+    );
+  }
+  if (diverged.length > 0) {
+    throw new Error(
+      `Watches settled in ${settledMs.toFixed(1)}ms but missed invalidation on: ${diverged.join(', ')}`,
+    );
   }
 } finally {
   delay.disable();

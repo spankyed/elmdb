@@ -1296,6 +1296,7 @@ fn eval_graph_analyze<R: KvRead>(
                         let stream = eval_stream(ctx, input, None)?;
                         let pairs = collect_all_pairs(ctx, stream, BATCH_SIZE as u16)?;
                         let cand: FxHashSet<EntityKey> = pairs.into_iter().map(|(k, _)| k).collect();
+                        ctx.charge_heap(cand.len().saturating_mul(16))?;
                         SimilarityCandidates::Set(materialized.insert(cand))
                     }
                 }
@@ -1303,7 +1304,14 @@ fn eval_graph_analyze<R: KvRead>(
                 let stream = eval_stream(ctx, input, None)?;
                 let pairs = collect_all_pairs(ctx, stream, BATCH_SIZE as u16)?;
                 let cand: FxHashSet<EntityKey> = pairs.into_iter().map(|(k, _)| k).collect();
+                ctx.charge_heap(cand.len().saturating_mul(16))?;
                 SimilarityCandidates::Set(materialized.insert(cand))
+            };
+            // Snapshot remaining heap AFTER any candidate collection so similarity respects the post-collection budget.
+            let sim_opts = GraphBuildOpts {
+                max_heap_bytes: ctx.remaining_heap(),
+                cancel: ctx.budgets.cancel,
+                include_trashed: opts.include_trashed,
             };
             let recording = !ctx.recorder.is_noop();
             let empty_mask = FieldMask::empty();
@@ -1318,7 +1326,7 @@ fn eval_graph_analyze<R: KvRead>(
                     *dir,
                     *seed,
                     *top_k,
-                    &opts,
+                    &sim_opts,
                     &mut |u, d| {
                         if recording {
                             adj_rec.push((u, d));
@@ -1339,7 +1347,7 @@ fn eval_graph_analyze<R: KvRead>(
                     *dir,
                     *seed,
                     *top_k,
-                    &opts,
+                    &sim_opts,
                     &mut |u, d| {
                         if recording {
                             adj_rec.push((u, d));
@@ -1358,6 +1366,7 @@ fn eval_graph_analyze<R: KvRead>(
             for ek in ent_rec {
                 ctx.recorder.record_point_entity(ek, &empty_mask);
             }
+            ctx.charge_heap(hits.len().saturating_mul(std::mem::size_of::<HitOutput>()))?;
             ctx.explain.rows_returned = hits.len() as u64;
             Ok(QueryResult::Hits(
                 hits.into_iter().map(|(key, score)| HitOutput { key, score, row: None, highlights: None }).collect(),

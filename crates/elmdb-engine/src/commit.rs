@@ -4548,11 +4548,11 @@ fn merge_row_fields<F>(
 where
     F: FnMut(CanonicalValue) -> Result<CanonicalValue>,
 {
-    let resolved = crate::row::resolve_row_fields_parts(tdef, &packed_fields, &packed_extra);
     let mut out = BTreeMap::new();
-    for (k, v) in resolved {
+    crate::row::visit_resolved_row_fields_owned(tdef, packed_fields, packed_extra, |k, v| {
         out.insert(k, transform_declared(v)?);
-    }
+        Ok::<(), ElmdbError>(())
+    })?;
     Ok(out)
 }
 
