@@ -473,6 +473,9 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
   });
 
   it('supports hook-bypassing catch-up units and exposes pendingCommitSeq only inside an active write unit', () => {
+    // Note: the pendingCommitSeq() assertions below exercise current v2 behavior. When promoting the
+    // v3 `removes provisional pendingCommitSeq` owed spec at cutover, drop those assertions here while
+    // retaining the hook-bypassing catch-up and abort-rollback coverage (using transactWithReceipt).
     const handle = temps.open({ schema: apackContractSchema });
     const engine = createEarsEngine({ database: handle.database });
 
@@ -1627,13 +1630,13 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
   );
 
   owed(
-    'removes provisional pendingCommitSeq in favor of transactWithReceipt (api-decisions.md §2, §11)',
+    'removes provisional pendingCommitSeq from engine and database in favor of transactWithReceipt (api-decisions.md §2, §11)',
     () => {
       const handle = temps.open({ schema: apackContractSchema });
       const engine = createEarsEngine({ database: handle.database });
       assertOwed(
-        !('pendingCommitSeq' in engine),
-        'v3 removes provisional pendingCommitSeq() so callers always use transactWithReceipt().seq',
+        !('pendingCommitSeq' in engine) && !('pendingCommitSeq' in handle.database),
+        'v3 removes provisional pendingCommitSeq() from engine and database so callers use transactWithReceipt().seq and symbolic cursor targets',
       );
     },
   );
