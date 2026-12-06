@@ -25,6 +25,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   EarsError,
   createEarsEngine,
+  defineEars,
   isEarsError,
   type EarsClock,
   type EarsDatabase,
@@ -1630,14 +1631,89 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
   );
 
   owed(
-    'removes provisional pendingCommitSeq from engine and database in favor of transactWithReceipt (api-decisions.md §2, §11)',
+    'removes provisional pendingCommitSeq from engine, database, and TypedEars in favor of transactWithReceipt (api-decisions.md §2, §11)',
     () => {
       const handle = temps.open({ schema: apackContractSchema });
       const engine = createEarsEngine({ database: handle.database });
+      const typed = defineEars(() => engine);
       assertOwed(
-        !('pendingCommitSeq' in engine) && !('pendingCommitSeq' in handle.database),
-        'v3 removes provisional pendingCommitSeq() from engine and database so callers use transactWithReceipt().seq and symbolic cursor targets',
+        !('pendingCommitSeq' in engine) &&
+          !('pendingCommitSeq' in handle.database) &&
+          !('pendingCommitSeq' in typed),
+        'v3 removes provisional pendingCommitSeq() from engine, database, and TypedEars so callers use transactWithReceipt().seq and symbolic cursor targets',
       );
+    },
+  );
+
+  owed(
+    'omits provisional commitSeq from beforeCommit CommitDelta (api-decisions.md §12)',
+    () => {
+      const handle = temps.open({ schema: apackContractSchema });
+      const engine = createEarsEngine({ database: handle.database });
+      let sawCommitSeqProp = false;
+      const unsub = engine.beforeCommit(['Note'], (delta) => {
+        sawCommitSeqProp = 'commitSeq' in delta;
+      });
+      try {
+        engine.create('Note', { title: 'Hook' }, 'Note-hook-1');
+      } finally {
+        unsub();
+      }
+      assertOwed(
+        !sawCommitSeqProp,
+        'v3 omits provisional CommitDelta.commitSeq so beforeCommit hooks never observe rollback-reusable sequences',
+      );
+    },
+  );
+
+  owed(
+    'supports symbolic thisCommit and readsFrom cursor targets on position and pass without exposing provisional seqs (api-decisions.md §14)',
+    () => {
+      const handle = temps.open({ schema: apackContractSchema });
+      const engine = createEarsEngine({ database: handle.database });
+      const cursor = requireMethod<CursorAdmin['cursor']>(
+        engine.admin,
+        'cursor',
+        'v3 exposes admin.cursor(name)',
+      );
+      const advanceCursor = requireMethod<
+        (
+          name: string,
+          value: {
+            readonly position: ChangedPosition | 'thisCommit' | 'readsFrom';
+            readonly pass?: number | 'thisCommit' | 'readsFrom';
+            readonly version: number;
+          },
+        ) => void
+      >(
+        engine.admin,
+        'advanceCursor',
+        'v3 supports symbolic thisCommit and readsFrom cursor targets on position and pass',
+      );
+      const transactWithReceipt = requireMethod<ReceiptEngine['transactWithReceipt']>(
+        engine,
+        'transactWithReceipt',
+        'transactWithReceipt provides the exact committed seq for verifying symbolic thisCommit resolution',
+      );
+
+      const name = 'projection:test/symbolic';
+      const receipt = transactWithReceipt(() => {
+        expect(cursor(name)).toBeUndefined();
+        engine.create('Note', { title: 'Sym' }, 'Note-sym-1');
+        advanceCursor(name, { position: 'thisCommit', version: 1 });
+        // Same-unit read-back after 'thisCommit' must be refused so no provisional seq leaks to JS.
+        expect(() => cursor(name)).toThrow(EarsError);
+      });
+      expect(typeof receipt.seq).toBe('number');
+      expect(cursor(name)).toEqual({ position: { sequence: receipt.seq }, version: 1 });
+
+      // Multi-chunk full rebuild start places `pass: 'readsFrom'` and keeps `position: { sequence: 0 }`.
+      const beforePass = engine.admin.stats().commitSeq;
+      engine.transact(() => {
+        expect(cursor(name)).toEqual({ position: { sequence: receipt.seq }, version: 1 });
+        advanceCursor(name, { position: { sequence: 0 }, pass: 'readsFrom', version: 2 });
+      });
+      expect(cursor(name)).toEqual({ position: { sequence: 0 }, pass: beforePass, version: 2 });
     },
   );
 
