@@ -14,9 +14,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog::{Cardinality, CompiledSchema, FieldDef, FieldKind, OnDeletePolicy, RawSchema, SchemaDiff};
 use crate::ids::{EntityKey, FieldId, FieldMask, IndexId, RelKey, RelKindId, TypeId, TypeMask};
+#[cfg(test)]
+use crate::row::extra_maps_identical_repr;
 use crate::row::{
     MAX_EXT_ID_BYTES, PackedEdge, PackedRow, RowHeader, blob_field_ids_of, blob_key, decode_row, decode_row_header,
-    decode_single_field, encode_row, make_trashed_flags,
+    decode_single_field, encode_row, encode_row_with_reuse, make_trashed_flags,
 };
 
 /// Maximum cascade rounds for `beforeCommit` hooks before aborting with `HookCycleLimit`.
@@ -1376,7 +1378,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 let mut declared = BTreeMap::new();
                 for (fname, raw_val) in &e.fields {
                     raw_val.validate_canonical()?;
-                    let fdef = tdef.fields.iter().find(|f| f.name == *fname).ok_or_else(|| {
+                    let fdef = tdef.fields().iter().find(|f| f.name == *fname).ok_or_else(|| {
                         ElmdbError::new(
                             ErrorCode::UnknownField,
                             format!("unknown field '{fname}' on type '{}'", e.type_name),
@@ -1531,7 +1533,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 let td = next_schema.types.iter_mut().find(|t| t.name == *type_name).ok_or_else(|| {
                     ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}' for retired field"))
                 })?;
-                if td.fields.iter().any(|f| f.name == *retired_name) {
+                if td.fields().iter().any(|f| f.name == *retired_name) {
                     continue;
                 }
                 let kind = crate::catalog::compile_detached_field_kind(
@@ -1545,7 +1547,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                     .next_field_id
                     .checked_add(1)
                     .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidSchema, "FieldId u16 space exhausted"))?;
-                td.fields.push(FieldDef {
+                td.fields_mut().push(FieldDef {
                     id: fid,
                     name: retired_name.clone(),
                     kind,
@@ -1556,7 +1558,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             }
             for (type_name, fname) in archived_type_fields {
                 if let Some(td) = next_schema.types.iter_mut().find(|t| t.archived && t.name == *type_name) {
-                    for f in &mut td.fields {
+                    for f in td.fields_mut() {
                         if f.name == *fname {
                             f.archived = true;
                         }
@@ -1595,7 +1597,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 };
                 for (fname, raw_val) in field_vals {
                     raw_val.validate_canonical()?;
-                    let Some(fdef) = td.fields.iter().find(|f| f.archived && f.name == *fname) else {
+                    let Some(fdef) = td.fields().iter().find(|f| f.archived && f.name == *fname) else {
                         continue;
                     };
                     let resolved = if matches!(raw_val, CanonicalValue::Null) {
@@ -2599,14 +2601,15 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
     fn apply_op(&mut self, op: &WireOp, slots: &mut Vec<(EntityKey, String)>) -> Result<()> {
         match op {
             WireOp::Create { type_name, external_id, fields } => {
-                let tdef = match self.schema.type_by_name_any(type_name) {
+                let schema = Arc::clone(&self.schema);
+                let tdef = match schema.type_by_name_any(type_name) {
                     Some(t) if t.archived => {
                         return Err(ElmdbError::new(
                             ErrorCode::TypeArchived,
                             format!("type '{type_name}' is archived and read-only"),
                         ));
                     }
-                    Some(t) => t.clone(),
+                    Some(t) => t,
                     None => {
                         return Err(ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'")));
                     }
@@ -2655,7 +2658,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                 }
 
                 // Check all required declared fields are present before allocating keys or mutating KV state.
-                for fdef in &tdef.fields {
+                for fdef in tdef.fields() {
                     if !fdef.archived && !fdef.optional && !declared.contains_key(&fdef.id) {
                         return Err(ElmdbError::new(
                             ErrorCode::ValidationFailed,
@@ -2667,7 +2670,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                 let key = self.alloc_entity_key()?;
                 let ext_id = match external_id {
                     Some(id) => id.clone(),
-                    None => self.alloc_auto_ext_id(&tdef, key)?,
+                    None => self.alloc_auto_ext_id(tdef, key)?,
                 };
 
                 if !self.txn.put_no_overwrite(self.engine.dbs.ext_id, ext_id.as_bytes(), &key.0.to_le_bytes())? {
@@ -2703,7 +2706,8 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
             WireOp::Patch { target, fields } => {
                 let key = self.resolve_target(target, slots)?;
                 let old_row = self.load_packed_row(key)?;
-                let tdef = self.require_active_type(old_row.header.type_id)?;
+                let schema = Arc::clone(&self.schema);
+                let tdef = require_active_type(&schema, old_row.header.type_id)?;
                 if old_row.header.is_trashed() {
                     return Err(ElmdbError::new(
                         ErrorCode::EntityTrashed,
@@ -2737,7 +2741,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                             ));
                         }
                         // Scrub any archived declared field with the same name so a later Unset cannot resurrect it.
-                        for f in &tdef.fields {
+                        for f in tdef.fields() {
                             if f.name == *fname && next.fields.remove(&f.id).is_some() {
                                 changed_fields.insert(f.id);
                             }
@@ -2765,7 +2769,8 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
             WireOp::Unset { target, fields } => {
                 let key = self.resolve_target(target, slots)?;
                 let old_row = self.load_packed_row(key)?;
-                let tdef = self.require_active_type(old_row.header.type_id)?;
+                let schema = Arc::clone(&self.schema);
+                let tdef = require_active_type(&schema, old_row.header.type_id)?;
                 if old_row.header.is_trashed() {
                     return Err(ElmdbError::new(
                         ErrorCode::EntityTrashed,
@@ -2790,7 +2795,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                         }
                     } else {
                         let mut matched_archived = false;
-                        for f in &tdef.fields {
+                        for f in tdef.fields() {
                             if f.name == *fname {
                                 matched_archived = true;
                                 if next.fields.remove(&f.id).is_some() {
@@ -2822,7 +2827,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
             WireOp::Trash { target } => {
                 let key = self.resolve_target(target, slots)?;
                 let old_row = self.load_packed_row(key)?;
-                let tdef = self.require_active_type(old_row.header.type_id)?;
+                let type_id = require_active_type(&self.schema, old_row.header.type_id)?.id;
                 if old_row.header.is_trashed() {
                     return Err(ElmdbError::new(
                         ErrorCode::EntityTrashed,
@@ -2836,13 +2841,13 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                 next.header.updated_at_ms = self.now_ms;
 
                 self.write_row_and_blobs(key, Some(&old_row), &next)?;
-                self.record_pending_entity(key, tdef.id, Some(old_row), Some(next), FieldMask::empty(), true);
+                self.record_pending_entity(key, type_id, Some(old_row), Some(next), FieldMask::empty(), true);
                 Ok(())
             }
             WireOp::Restore { target } => {
                 let key = self.resolve_target(target, slots)?;
                 let old_row = self.load_packed_row(key)?;
-                let tdef = self.require_active_type(old_row.header.type_id)?;
+                let type_id = require_active_type(&self.schema, old_row.header.type_id)?.id;
                 if !old_row.header.is_trashed() {
                     return Err(ElmdbError::new(
                         ErrorCode::EntityNotTrashed,
@@ -2856,7 +2861,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                 next.header.updated_at_ms = self.now_ms;
 
                 self.write_row_and_blobs(key, Some(&old_row), &next)?;
-                self.record_pending_entity(key, tdef.id, Some(old_row), Some(next), FieldMask::empty(), true);
+                self.record_pending_entity(key, type_id, Some(old_row), Some(next), FieldMask::empty(), true);
                 Ok(())
             }
             WireOp::Destroy { target } => {
@@ -2902,8 +2907,8 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
 
                 let src_hdr = self.load_row_header(src)?;
                 let dst_hdr = self.load_row_header(dst)?;
-                let _ = self.require_active_type(src_hdr.type_id)?;
-                let _ = self.require_active_type(dst_hdr.type_id)?;
+                let _ = require_active_type(&self.schema, src_hdr.type_id)?;
+                let _ = require_active_type(&self.schema, dst_hdr.type_id)?;
                 if src_hdr.is_trashed() || dst_hdr.is_trashed() {
                     return Err(ElmdbError::new(ErrorCode::EntityTrashed, "cannot link a trashed entity"));
                 }
@@ -2976,7 +2981,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
             WireOp::Unlink { source, rel_kind, target } => {
                 let src = self.resolve_target(source, slots)?;
                 let src_hdr = self.load_row_header(src)?;
-                let _ = self.require_active_type(src_hdr.type_id)?;
+                let _ = require_active_type(&self.schema, src_hdr.type_id)?;
                 let kind_filter = match rel_kind {
                     Some(name) => Some(
                         self.schema
@@ -3005,20 +3010,6 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
         }
     }
 
-    fn require_active_type(&self, type_id: TypeId) -> Result<crate::catalog::TypeDef> {
-        let tdef = self
-            .schema
-            .type_by_id(type_id)
-            .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("missing TypeDef {type_id:?}")))?;
-        if tdef.archived {
-            return Err(ElmdbError::new(
-                ErrorCode::TypeArchived,
-                format!("type '{}' is archived and read-only", tdef.name),
-            ));
-        }
-        Ok(tdef.clone())
-    }
-
     fn load_row_header(&self, key: EntityKey) -> Result<RowHeader> {
         let raw = self
             .txn
@@ -3031,30 +3022,27 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
         let raw = self
             .txn
             .get(self.engine.dbs.entities, &key.to_ne_bytes())?
-            .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity key {} not found", key.0)))?
-            .to_vec();
-        decode_row(&raw, |fid| Ok(self.txn.get(self.engine.dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned)))
+            .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity key {} not found", key.0)))?;
+        decode_row(raw, |fid| Ok(self.txn.get(self.engine.dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned)))
     }
 
     fn write_row_and_blobs(&mut self, key: EntityKey, old: Option<&PackedRow>, next: &PackedRow) -> Result<()> {
-        let prev_blobs: FxHashSet<FieldId> = if old.is_some() {
-            match self.txn.get(self.engine.dbs.entities, &key.to_ne_bytes())? {
+        let (prev_blobs, enc) = {
+            let old_raw =
+                if old.is_some() { self.txn.get(self.engine.dbs.entities, &key.to_ne_bytes())? } else { None };
+            let prev_blobs: FxHashSet<FieldId> = match old_raw {
                 Some(raw) => blob_field_ids_of(raw)?.into_iter().collect(),
                 None => FxHashSet::default(),
-            }
-        } else {
-            FxHashSet::default()
+            };
+            let enc = encode_row_with_reuse(next, old_raw.zip(old))?;
+            (prev_blobs, enc)
         };
-
-        let enc = encode_row(next)?;
         let new_blob_set: FxHashSet<FieldId> = enc.blob_field_ids.iter().copied().collect();
 
-        // Only rewrite blobs whose value actually changed (exact representation, not unified numeric ==) or newly spilled!
+        // `encode_row_with_reuse` emits only newly spilled or changed blobs (exact representation);
+        // unchanged already-spilled blobs remain untouched in `dbs.blobs`.
         for (fid, blob_bytes) in enc.blobs {
-            let unchanged = old.is_some_and(|o| prev_blobs.contains(&fid) && blob_unchanged(o, next, fid));
-            if !unchanged {
-                self.txn.put(self.engine.dbs.blobs, &blob_key(key, fid), &blob_bytes)?;
-            }
+            self.txn.put(self.engine.dbs.blobs, &blob_key(key, fid), &blob_bytes)?;
         }
         // Delete any previously spilled blobs that are no longer spilled or were unset.
         for old_fid in prev_blobs {
@@ -3162,9 +3150,9 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
 
         struct RefCleanupPlan {
             referrer_key: EntityKey,
+            type_id: TypeId,
             old_row: PackedRow,
-            tdef: crate::catalog::TypeDef,
-            field_policies: Vec<(FieldId, OnDeletePolicy)>,
+            field_policies: Vec<(FieldId, OnDeletePolicy, bool)>,
         }
 
         // Pass 1 (read-only): reject immediately if ANY active Restrict referrer exists before mutating anything!
@@ -3174,8 +3162,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
             let tdef = self
                 .schema
                 .type_by_id(old_row.header.type_id)
-                .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing TypeDef for referrer"))?
-                .clone();
+                .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing TypeDef for referrer"))?;
 
             let mut field_policies = Vec::with_capacity(fids.len());
             for fid in fids {
@@ -3197,23 +3184,22 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                         ),
                     ));
                 }
-                field_policies.push((fid, policy));
+                field_policies.push((fid, policy, fdef.nullable));
             }
-            plans.push(RefCleanupPlan { referrer_key, old_row, tdef, field_policies });
+            plans.push(RefCleanupPlan { referrer_key, type_id: tdef.id, old_row, field_policies });
         }
 
         // Pass 2: apply SetNull (recursively through nested lists) and AllowDangling rewrites.
-        for RefCleanupPlan { referrer_key, old_row, tdef, field_policies } in plans {
+        for RefCleanupPlan { referrer_key, type_id, old_row, field_policies } in plans {
             let mut next = old_row.clone();
             let mut changed_fields = FieldMask::empty();
 
-            for (fid, policy) in field_policies {
-                let fdef = tdef.field_by_id(fid).expect("validated in pass 1");
+            for (fid, policy, nullable) in field_policies {
                 match policy {
                     OnDeletePolicy::Restrict => unreachable!("checked in pass 1"),
                     OnDeletePolicy::SetNull => match next.fields.get_mut(&fid) {
                         Some(CanonicalValue::EntityRef(k)) if *k == target.0 => {
-                            if fdef.nullable {
+                            if nullable {
                                 next.fields.insert(fid, CanonicalValue::Null);
                             } else {
                                 next.fields.remove(&fid);
@@ -3243,7 +3229,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                 next.header.field_count = next.fields.len() as u16;
                 self.write_row_and_blobs(referrer_key, Some(&old_row), &next)?;
                 self.update_ref_in_for_row(referrer_key, Some(&old_row), Some(&next))?;
-                self.record_pending_entity(referrer_key, tdef.id, Some(old_row), Some(next), changed_fields, false);
+                self.record_pending_entity(referrer_key, type_id, Some(old_row), Some(next), changed_fields, false);
             }
         }
         Ok(())
@@ -3684,13 +3670,17 @@ fn open_subdb_ro_or_corrupt<S: KvStore, V: Vfs>(
     }
 }
 
-fn blob_unchanged(old: &PackedRow, next: &PackedRow, fid: FieldId) -> bool {
-    if fid == crate::row::EXTRA_BLOB_FIELD_ID {
-        old.extra.len() == next.extra.len()
-            && old.extra.iter().zip(next.extra.iter()).all(|((k1, v1), (k2, v2))| k1 == k2 && v1.identical_repr(v2))
-    } else {
-        old.fields.get(&fid).zip(next.fields.get(&fid)).is_some_and(|(a, b)| a.identical_repr(b))
+fn require_active_type(schema: &CompiledSchema, type_id: TypeId) -> Result<&crate::catalog::TypeDef> {
+    let tdef = schema
+        .type_by_id(type_id)
+        .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("missing TypeDef {type_id:?}")))?;
+    if tdef.archived {
+        return Err(ElmdbError::new(
+            ErrorCode::TypeArchived,
+            format!("type '{}' is archived and read-only", tdef.name),
+        ));
     }
+    Ok(tdef)
 }
 
 fn ensure_system_subdbs_open_or_corrupt<S: KvStore, V: Vfs>(gate: &DurabilityGate<S, V>) -> Result<()> {
@@ -4352,8 +4342,8 @@ fn validate_schema_tightening<R: KvRead>(
             continue;
         };
         let mut checks: Vec<(&FieldDef, bool, bool, bool)> = Vec::new();
-        for nf in nt.fields.iter().filter(|f| !f.archived) {
-            let pf = pt.fields.iter().find(|f| f.id == nf.id);
+        for nf in nt.fields().iter().filter(|f| !f.archived) {
+            let pf = pt.fields().iter().find(|f| f.id == nf.id);
             let need_present = !nf.optional && (pt.archived || pf.is_none_or(|p| p.archived || p.optional));
             let need_non_null = !nf.nullable && (pt.archived || pf.is_none_or(|p| p.archived || p.nullable));
             let forbid_dangling = kind_forbids_dangling_ref(&nf.kind)
@@ -5073,7 +5063,7 @@ mod projected_read_tests {
 
     #[test]
     fn commit_internal_helpers_blob_unchanged_log_pruning_and_concurrent_open_write_lock() {
-        // 1. `blob_unchanged`: extra key-rename & declared-field identical_repr checks.
+        // 1. `extra_maps_identical_repr` & `encode_row_with_reuse`: extra key-rename & identical_repr checks.
         let mk_row = |f1: CanonicalValue, ek: &str, ev: CanonicalValue| PackedRow {
             header: RowHeader {
                 type_id: TypeId(1),
@@ -5092,11 +5082,18 @@ mod projected_read_tests {
         let r_same = mk_row(CanonicalValue::Int(5), "a", CanonicalValue::Int(5));
         let r_flt = mk_row(CanonicalValue::Float(5.0), "a", CanonicalValue::Float(5.0));
         let r_key = mk_row(CanonicalValue::Int(5), "b", CanonicalValue::Int(5));
-        assert!(blob_unchanged(&r_int, &r_same, FieldId(1)));
-        assert!(!blob_unchanged(&r_int, &r_flt, FieldId(1)));
-        assert!(blob_unchanged(&r_int, &r_same, crate::row::EXTRA_BLOB_FIELD_ID));
-        assert!(!blob_unchanged(&r_int, &r_flt, crate::row::EXTRA_BLOB_FIELD_ID));
-        assert!(!blob_unchanged(&r_int, &r_key, crate::row::EXTRA_BLOB_FIELD_ID));
+        assert!(extra_maps_identical_repr(&r_int.extra, &r_same.extra));
+        assert!(!extra_maps_identical_repr(&r_int.extra, &r_flt.extra));
+        assert!(!extra_maps_identical_repr(&r_int.extra, &r_key.extra));
+        let enc_int = encode_row(&r_int).unwrap();
+        let reuse_same = encode_row_with_reuse(&r_same, Some((&enc_int.row_bytes, &r_int))).unwrap();
+        assert_eq!(reuse_same.row_bytes, enc_int.row_bytes);
+        let reuse_flt = encode_row_with_reuse(&r_flt, Some((&enc_int.row_bytes, &r_int))).unwrap();
+        assert_eq!(reuse_flt.row_bytes, encode_row(&r_flt).unwrap().row_bytes);
+        assert_ne!(reuse_flt.row_bytes, enc_int.row_bytes);
+        let reuse_key = encode_row_with_reuse(&r_key, Some((&enc_int.row_bytes, &r_int))).unwrap();
+        assert_eq!(reuse_key.row_bytes, encode_row(&r_key).unwrap().row_bytes);
+        assert_ne!(reuse_key.row_bytes, enc_int.row_bytes);
 
         // 2. `write_commit_summary` pruning window at `COMMIT_LOG_WINDOW` boundary + foreign key safety.
         let store = SimKvStore::new(SimKvConfig::default());
@@ -5950,5 +5947,115 @@ mod projected_read_tests {
         let ro = gate.begin_read().unwrap();
         assert_eq!(scan_adj_out_raw(&ro, &dbs, EntityKey(10), &[]).unwrap_err().code, ErrorCode::Corrupted);
         assert_eq!(scan_adj_out_raw(&ro, &dbs, EntityKey(10), &[RelKindId(3)]).unwrap_err().code, ErrorCode::Corrupted);
+    }
+
+    #[test]
+    fn restore_archived_type_fields_set_null_sibling_ref_and_multi_field_tightening() {
+        use crate::catalog::{RawField, RawFieldKind, RawType};
+        use elmdb_sim::SimClock;
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x66; 16]));
+        let (eng, _) =
+            Engine::open(store, vfs, SimClock::new(1_000), "/sim-commit-mutants", DurabilityMode::Unsafe).unwrap();
+
+        let mk_str = |optional: bool| RawField { kind: RawFieldKind::String, optional, nullable: false };
+        let mut s1 = RawSchema::default();
+        s1.types.insert(
+            "Target".into(),
+            RawType { fields: BTreeMap::from([("name".into(), mk_str(false))]), ..Default::default() },
+        );
+        s1.types.insert(
+            "Holder".into(),
+            RawType {
+                fields: BTreeMap::from([
+                    (
+                        "r1".into(),
+                        RawField {
+                            kind: RawFieldKind::Ref { to: vec!["Target".into()], on_delete: OnDeletePolicy::SetNull },
+                            optional: true,
+                            nullable: true,
+                        },
+                    ),
+                    (
+                        "r2".into(),
+                        RawField {
+                            kind: RawFieldKind::Ref { to: vec!["Target".into()], on_delete: OnDeletePolicy::SetNull },
+                            optional: true,
+                            nullable: true,
+                        },
+                    ),
+                    ("opt_a".into(), mk_str(true)),
+                    ("opt_b".into(), mk_str(true)),
+                ]),
+                ..Default::default()
+            },
+        );
+        s1.types.insert(
+            "ArchA".into(),
+            RawType { fields: BTreeMap::from([("f".into(), mk_str(true))]), ..Default::default() },
+        );
+        s1.types.insert(
+            "ArchB".into(),
+            RawType { fields: BTreeMap::from([("f".into(), mk_str(true))]), ..Default::default() },
+        );
+        eng.set_schema(&s1).unwrap();
+
+        // Create two Targets and a Holder referencing both (`r1 -> t1`, `r2 -> t2`).
+        // Destroying `t1` with SetNull must clear ONLY `r1` and preserve `r2 -> t2`.
+        eng.execute_batch(&[
+            WireOp::Create {
+                type_name: "Target".into(),
+                external_id: Some("t1".into()),
+                fields: vec![("name".into(), CanonicalValue::String("one".into()))],
+            },
+            WireOp::Create {
+                type_name: "Target".into(),
+                external_id: Some("t2".into()),
+                fields: vec![("name".into(), CanonicalValue::String("two".into()))],
+            },
+            WireOp::Create {
+                type_name: "Holder".into(),
+                external_id: Some("h1".into()),
+                fields: vec![
+                    ("r1".into(), CanonicalValue::String("t1".into())),
+                    ("r2".into(), CanonicalValue::String("t2".into())),
+                    ("opt_a".into(), CanonicalValue::String("present".into())),
+                ],
+            },
+        ])
+        .unwrap();
+        // Insert a defensive stale `ref_in(t1, h1, r2)` entry so Pass 2 visits `r2` (which actually
+        // references `t2`, not `t1`) and must preserve `r2` via the `*k == target.0` guard.
+        {
+            let t1_key = eng.get_row("t1").unwrap().unwrap().key;
+            let h1_key = eng.get_row("h1").unwrap().unwrap().key;
+            let r2_fid = eng.schema().type_by_name("Holder").unwrap().field_by_name("r2").unwrap().id;
+            let mut w = eng.gate.begin_write().unwrap();
+            w.put(eng.dbs.adj, &ref_in_key(t1_key, h1_key, r2_fid), &[]).unwrap();
+            w.commit().unwrap();
+        }
+        eng.execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("t1".into()) }]).unwrap();
+        let h1 = eng.get_row("h1").unwrap().unwrap();
+        assert_eq!(h1.fields.get("r1"), Some(&CanonicalValue::Null));
+        assert_eq!(h1.fields.get("r2"), Some(&CanonicalValue::String("t2".into())), "sibling ref must stay intact");
+
+        // Archive both ArchA and ArchB, then restore archived flag ONLY on ArchB.f (kills `== -> !=` on archived type name).
+        let mut s2 = s1.clone();
+        s2.types.remove("ArchA");
+        s2.types.remove("ArchB");
+        eng.set_schema(&s2).unwrap();
+        eng.restore_loaded_retired_fields(&[], &[], &[("ArchB".into(), "f".into())]).unwrap();
+        let sc = eng.schema();
+        assert!(!sc.type_by_name_any("ArchA").unwrap().fields()[0].archived);
+        assert!(sc.type_by_name_any("ArchB").unwrap().fields()[0].archived);
+
+        // Tighten `opt_a` to required while leaving `opt_b` optional: `h1` has `opt_a` so tightening succeeds,
+        // whereas tightening `opt_b` (missing on `h1`) fails validation (kills `f.id == nf.id` `== -> !=`).
+        let mut s3 = s2.clone();
+        s3.types.get_mut("Holder").unwrap().fields.get_mut("opt_a").unwrap().optional = false;
+        eng.set_schema(&s3).unwrap();
+        let mut s4 = s3.clone();
+        s4.types.get_mut("Holder").unwrap().fields.get_mut("opt_b").unwrap().optional = false;
+        assert_eq!(eng.set_schema(&s4).unwrap_err().code, ErrorCode::ValidationFailed);
     }
 }

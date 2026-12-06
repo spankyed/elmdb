@@ -231,7 +231,7 @@ pub fn dump(db: &Database, target: impl AsRef<Path>) -> Result<DumpReport> {
     let mut retired_archived_fields: BTreeMap<String, BTreeMap<String, FieldDefinition>> = BTreeMap::new();
     let mut archived_type_fields: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for td in &snap.schema.types {
-        for fd in &td.fields {
+        for fd in td.fields() {
             if fd.archived && fd.name.starts_with("__archived_") {
                 retired_archived_fields.entry(td.name.clone()).or_default().insert(
                     fd.name.clone(),

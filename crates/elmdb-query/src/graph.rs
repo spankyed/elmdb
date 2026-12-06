@@ -7,11 +7,12 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrd};
 
 use elmdb_engine::{
-    EntityKey, RelKindId, SystemDbs, TypeId, row::decode_row_header, scan_adj_out_raw, visit_adj_in_with_cursor,
+    EntityKey, RelKindId, SystemDbs, TypeId, row::decode_row_header_ref, scan_adj_out_raw, visit_adj_in_with_cursor,
     visit_adj_out_with_cursor,
 };
 use elmdb_storage::{KvCursor, KvRead, LockScopeId, MetaLock};
@@ -28,6 +29,40 @@ fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
         return Err(ElmdbError::new(ErrorCode::Cancelled, "query cancelled"));
     }
     Ok(())
+}
+
+/// Periodic cancellation check inside tight adjacency-cursor loops (checks every 64 edges).
+#[inline]
+fn poll_cancel_every_64(seen: &mut usize, cancel: Option<&AtomicBool>) -> Result<()> {
+    *seen = seen.wrapping_add(1);
+    if (*seen & 63) == 0 {
+        check_cancel(cancel)?;
+    }
+    Ok(())
+}
+
+/// Single-receiver watch-dependency sink used by CSR builds and similarity algorithms so
+/// callers (e.g. `ExecCtx::recorder`) stream reads directly with zero intermediate `Vec` buffers.
+pub(crate) trait GraphReadSink {
+    fn on_adj_read(&mut self, node: EntityKey, dir: EdgeDir);
+    fn on_entity_read(&mut self, entity: EntityKey);
+}
+
+struct ClosureReadSink<'a> {
+    on_adj: &'a mut dyn FnMut(EntityKey, EdgeDir),
+    on_entity: &'a mut dyn FnMut(EntityKey),
+}
+
+impl GraphReadSink for ClosureReadSink<'_> {
+    #[inline]
+    fn on_adj_read(&mut self, node: EntityKey, dir: EdgeDir) {
+        (self.on_adj)(node, dir);
+    }
+
+    #[inline]
+    fn on_entity_read(&mut self, entity: EntityKey) {
+        (self.on_entity)(entity);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -336,12 +371,27 @@ impl CsrGraph {
     pub fn build_tracked<R: KvRead>(
         txn: &R,
         dbs: &SystemDbs,
-        mut nodes: Vec<EntityKey>,
+        nodes: Vec<EntityKey>,
         rel_kinds: &[RelKindId],
         weighted: bool,
         opts: &GraphBuildOpts<'_>,
         on_adj_read: &mut dyn FnMut(EntityKey),
         on_entity_read: &mut dyn FnMut(EntityKey),
+    ) -> Result<Self> {
+        let mut on_adj = |u, _| on_adj_read(u);
+        let mut sink = ClosureReadSink { on_adj: &mut on_adj, on_entity: on_entity_read };
+        Self::build_tracked_with_sink(txn, dbs, nodes, rel_kinds, weighted, opts, &mut sink)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_tracked_with_sink<R: KvRead, S: GraphReadSink>(
+        txn: &R,
+        dbs: &SystemDbs,
+        mut nodes: Vec<EntityKey>,
+        rel_kinds: &[RelKindId],
+        weighted: bool,
+        opts: &GraphBuildOpts<'_>,
+        sink: &mut S,
     ) -> Result<Self> {
         check_cancel(opts.cancel)?;
         nodes.sort_unstable();
@@ -351,7 +401,7 @@ impl CsrGraph {
             for read in 0..nodes.len() {
                 check_cancel(opts.cancel)?;
                 let k = nodes[read];
-                if is_entity_live(txn, dbs, k, false, on_entity_read)? {
+                if is_entity_live(txn, dbs, k, false, sink)? {
                     nodes[write] = k;
                     write += 1;
                 }
@@ -374,7 +424,7 @@ impl CsrGraph {
             if step_idx & 63 == 0 {
                 check_cancel(opts.cancel)?;
             }
-            on_adj_read(u_key);
+            sink.on_adj_read(u_key, EdgeDir::Out);
             let mut edges = scan_adj_out_raw(txn, dbs, u_key, rel_kinds)?;
             // Deterministic edge ordering by target EntityKey ascending.
             edges.sort_by_key(|(dst, _, _)| *dst);
@@ -481,9 +531,8 @@ impl CsrCache {
         }
     }
 
-    pub fn get(&self, key: &CsrCacheKey) -> Option<Arc<CsrGraph>> {
+    fn get_matching(&self, ver: (u64, u64, u64), matches_key: impl Fn(&CsrCacheKey) -> bool) -> Option<Arc<CsrGraph>> {
         let mut guard = self.inner.lock();
-        let ver = (key.schema_epoch, key.commit_seq, key.txnid);
         if ver > guard.version {
             guard.entries.clear();
             guard.total_bytes = 0;
@@ -493,13 +542,40 @@ impl CsrCache {
         if ver != guard.version {
             return None;
         }
-        if let Some(pos) = guard.entries.iter().position(|(k, _, _)| k == key) {
+        if let Some(pos) = guard.entries.iter().position(|(k, _, _)| matches_key(k)) {
             let entry = guard.entries.remove(pos);
             let arc = Arc::clone(&entry.1);
             guard.entries.push(entry);
             return Some(arc);
         }
         None
+    }
+
+    pub fn get(&self, key: &CsrCacheKey) -> Option<Arc<CsrGraph>> {
+        self.get_matching((key.schema_epoch, key.commit_seq, key.txnid), |k| k == key)
+    }
+
+    /// Borrowed-slice lookup for `CsrSourceKey::Nodes` so cache hits allocate zero `Vec`s.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn get_by_nodes(
+        &self,
+        schema_epoch: u64,
+        commit_seq: u64,
+        txnid: u64,
+        include_trashed: bool,
+        nodes: &[EntityKey],
+        rel_kinds: &[RelKindId],
+        weighted: bool,
+    ) -> Option<Arc<CsrGraph>> {
+        self.get_matching((schema_epoch, commit_seq, txnid), |k| {
+            k.weighted == weighted
+                && k.rel_kinds.as_slice() == rel_kinds
+                && matches!(
+                    &k.source,
+                    CsrSourceKey::Nodes { include_trashed: inc, nodes: cached }
+                        if *inc == include_trashed && cached.as_slice() == nodes
+                )
+        })
     }
 
     pub fn put(&self, key: CsrCacheKey, graph: Arc<CsrGraph>) {
@@ -1016,104 +1092,334 @@ pub enum SimilarityCandidates<'a> {
     Set(&'a FxHashSet<EntityKey>),
 }
 
-/// Conservative per-entry heap accounting for the per-query entity metadata cache.
-const META_CACHE_ENTRY_BYTES: usize = 32;
+/// Shared monotonic heap budget enforced by [`BudgetedSet`], [`BudgetedMap`], and [`BudgetedVec`].
+///
+/// Every allocation or high-water-mark growth charges `budget` *before* mutating the backing
+/// container, making unbudgeted working-set growth structurally impossible.
+#[derive(Debug, Clone)]
+pub(crate) struct HeapBudget {
+    used: usize,
+    limit: usize,
+}
 
-fn entity_meta_cached<R: KvRead>(
+impl HeapBudget {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self { used: 0, limit }
+    }
+
+    pub(crate) fn charge(&mut self, bytes: usize, err_msg: &'static str) -> Result<()> {
+        let next = self.used.saturating_add(bytes);
+        if next > self.limit {
+            return Err(ElmdbError::new(ErrorCode::ResourceLimit, err_msg));
+        }
+        self.used = next;
+        Ok(())
+    }
+
+    pub(crate) fn refund(&mut self, bytes: usize) {
+        self.used = self.used.saturating_sub(bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn used(&self) -> usize {
+        self.used
+    }
+}
+
+/// High-water-mark budgeted hash set: backed by `FxHashMap<K, ()>` so insertion performs a single
+/// hash lookup via `Entry`, clearing reuses already-charged bucket capacity without double-charging,
+/// and growing past `peak_len` charges `ENTRY_BYTES` before inserting.
+#[derive(Debug)]
+pub(crate) struct BudgetedSet<K, const ENTRY_BYTES: usize> {
+    inner: FxHashMap<K, ()>,
+    peak_len: usize,
+}
+
+impl<K, const ENTRY_BYTES: usize> Default for BudgetedSet<K, ENTRY_BYTES> {
+    fn default() -> Self {
+        Self { inner: FxHashMap::default(), peak_len: 0 }
+    }
+}
+
+impl<K: Eq + std::hash::Hash, const ENTRY_BYTES: usize> BudgetedSet<K, ENTRY_BYTES> {
+    pub(crate) fn clear(&mut self) {
+        self.inner.clear();
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    pub(crate) fn iter(&self) -> std::collections::hash_map::Keys<'_, K, ()> {
+        self.inner.keys()
+    }
+
+    pub(crate) fn insert(&mut self, budget: &mut HeapBudget, key: K, err_msg: &'static str) -> Result<bool> {
+        let cur_len = self.inner.len();
+        match self.inner.entry(key) {
+            Entry::Occupied(_) => Ok(false),
+            Entry::Vacant(slot) => {
+                if cur_len == self.peak_len {
+                    budget.charge(ENTRY_BYTES, err_msg)?;
+                    self.peak_len = cur_len + 1;
+                }
+                slot.insert(());
+                Ok(true)
+            }
+        }
+    }
+}
+
+/// Budgeted hash map that charges `ENTRY_BYTES` before inserting any new key (single hash via
+/// `Entry`, refunding on fallible `build()` error so failed reads never leak budget).
+#[derive(Debug)]
+pub(crate) struct BudgetedMap<K, V, const ENTRY_BYTES: usize> {
+    inner: FxHashMap<K, V>,
+}
+
+impl<K, V, const ENTRY_BYTES: usize> Default for BudgetedMap<K, V, ENTRY_BYTES> {
+    fn default() -> Self {
+        Self { inner: FxHashMap::default() }
+    }
+}
+
+impl<K: Eq + std::hash::Hash, V, const ENTRY_BYTES: usize> BudgetedMap<K, V, ENTRY_BYTES> {
+    pub(crate) fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    pub(crate) fn get_or_try_insert_with(
+        &mut self,
+        budget: &mut HeapBudget,
+        key: K,
+        err_msg: &'static str,
+        build: impl FnOnce() -> Result<V>,
+    ) -> Result<&V> {
+        match self.inner.entry(key) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(slot) => {
+                budget.charge(ENTRY_BYTES, err_msg)?;
+                match build() {
+                    Ok(val) => Ok(slot.insert(val)),
+                    Err(err) => {
+                        budget.refund(ENTRY_BYTES);
+                        Err(err)
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn update_or_insert_with(
+        &mut self,
+        budget: &mut HeapBudget,
+        key: K,
+        default: impl FnOnce() -> V,
+        update: impl FnOnce(&mut V),
+        err_msg: &'static str,
+    ) -> Result<()> {
+        match self.inner.entry(key) {
+            Entry::Occupied(mut entry) => {
+                update(entry.get_mut());
+                Ok(())
+            }
+            Entry::Vacant(slot) => {
+                budget.charge(ENTRY_BYTES, err_msg)?;
+                let mut val = default();
+                update(&mut val);
+                slot.insert(val);
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn into_iter(self) -> std::collections::hash_map::IntoIter<K, V> {
+        self.inner.into_iter()
+    }
+}
+
+/// Budgeted `Vec<T>` that charges `len * size_of::<T>()` before materializing elements.
+#[derive(Debug)]
+pub(crate) struct BudgetedVec<T> {
+    inner: Vec<T>,
+}
+
+impl<T> BudgetedVec<T> {
+    pub(crate) fn from_iter_exact(
+        budget: &mut HeapBudget,
+        iter: impl ExactSizeIterator<Item = T>,
+        err_msg: &'static str,
+    ) -> Result<Self> {
+        budget.charge(iter.len().saturating_mul(std::mem::size_of::<T>()), err_msg)?;
+        Ok(Self { inner: iter.collect() })
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<T> {
+        self.inner
+    }
+}
+
+/// Conservative per-entry heap accounting constants for similarity working-set containers.
+const META_CACHE_ENTRY_BYTES: usize = 32;
+const NEIGHBOR_SET_ENTRY_BYTES: usize = 16;
+const JACCARD_COUNT_ENTRY_BYTES: usize = 32;
+// Flat per-slot estimate covering the 72 B `(EntityKey, ExactSum)` inline slot + hashbrown load
+// factor (`ShewchukParts::Inline` stores up to 2 non-overlapping parts before spilling to `Heap`).
+const ADAMIC_ADAR_SCORE_ENTRY_BYTES: usize = 80;
+
+/// Schema-derived structural hint for single-relation, single-direction Jaccard similarity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JaccardCardinalityHint {
+    /// General graph (`ManyToMany`, `EdgeDir::Both`, or multi-relation): Phase 2 uses exact
+    /// upper-bound pruning (`shared / a`) into a bounded `top_k` heap.
+    General,
+    /// `rev_dir` degree is structurally `<= 1` (`OneToOne(Out|In)`, `OneToMany(Out)`, `ManyToOne(In)`):
+    /// no distinct candidate can share a neighbor with `seed`, so the result is mathematically empty in O(1).
+    AlwaysEmpty,
+    /// `dir` degree is structurally `<= 1` (`ManyToOne(Out)`, `OneToMany(In)`): `seed` has at most 1
+    /// live neighbor `mid` and every live candidate on `adj(mid, rev_dir)` has `a == b == shared == 1`
+    /// (`score == 1.0`), streamed directly into an O(top_k) smallest-`EntityKey` heap with zero hash
+    /// tables and zero Phase-2 LMDB seeks.
+    SinglePeerUnique,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TopKSimEntry {
+    key: EntityKey,
+    score: f64,
+}
+
+impl PartialEq for TopKSimEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.score.to_bits() == other.score.to_bits() && self.key == other.key
+    }
+}
+
+impl Eq for TopKSimEntry {}
+
+impl PartialOrd for TopKSimEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TopKSimEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Worse element compares Greater so max-heap `peek()` holds the eviction boundary
+        // and `into_sorted_vec()` produces final `(score desc, key asc)` order directly.
+        other.score.total_cmp(&self.score).then_with(|| self.key.cmp(&other.key))
+    }
+}
+
+#[inline]
+fn push_top_k(heap: &mut BinaryHeap<TopKSimEntry>, top_k: usize, entry: TopKSimEntry) {
+    if heap.len() < top_k {
+        heap.push(entry);
+    } else if let Some(mut worst) = heap.peek_mut()
+        // Replacing `*worst` with an equal `Copy` `TopKSimEntry` is a semantic no-op.
+        // mutant-skip: replace < with <= in push_top_k
+        && entry < *worst
+    {
+        *worst = entry;
+    }
+}
+
+fn read_entity_meta_direct<R: KvRead, S: GraphReadSink>(
     txn: &R,
     dbs: &SystemDbs,
     key: EntityKey,
-    meta_cache: &mut FxHashMap<EntityKey, Option<(bool, TypeId)>>,
-    approx_bytes: &mut usize,
-    max_heap_bytes: usize,
-    on_entity_read: &mut dyn FnMut(EntityKey),
+    sink: &mut S,
 ) -> Result<Option<(bool, TypeId)>> {
-    if let Some(&cached) = meta_cache.get(&key) {
-        return Ok(cached);
-    }
-    *approx_bytes = approx_bytes.saturating_add(META_CACHE_ENTRY_BYTES);
-    if *approx_bytes > max_heap_bytes {
-        return Err(ElmdbError::new(ErrorCode::ResourceLimit, "similarity entity cache exceeds memory budget"));
-    }
-    on_entity_read(key);
-    let meta = match txn.get(dbs.entities, &key.to_ne_bytes())? {
-        None => None,
+    sink.on_entity_read(key);
+    match txn.get(dbs.entities, &key.to_ne_bytes())? {
+        None => Ok(None),
         Some(raw) => {
-            let (hdr, _) = decode_row_header(raw)?;
-            Some((!hdr.is_trashed(), hdr.type_id))
+            let (hdr, _) = decode_row_header_ref(raw)?;
+            Ok(Some((!hdr.is_trashed(), hdr.type_id)))
         }
-    };
-    meta_cache.insert(key, meta);
-    Ok(meta)
+    }
 }
 
-fn is_entity_live<R: KvRead>(
+fn entity_meta_cached<R: KvRead, S: GraphReadSink>(
+    txn: &R,
+    dbs: &SystemDbs,
+    key: EntityKey,
+    meta_cache: &mut BudgetedMap<EntityKey, Option<(bool, TypeId)>, META_CACHE_ENTRY_BYTES>,
+    budget: &mut HeapBudget,
+    sink: &mut S,
+) -> Result<Option<(bool, TypeId)>> {
+    meta_cache
+        .get_or_try_insert_with(budget, key, "similarity entity cache exceeds memory budget", || {
+            read_entity_meta_direct(txn, dbs, key, sink)
+        })
+        .copied()
+}
+
+fn is_entity_live<R: KvRead, S: GraphReadSink>(
     txn: &R,
     dbs: &SystemDbs,
     key: EntityKey,
     include_trashed: bool,
-    on_entity_read: &mut dyn FnMut(EntityKey),
+    sink: &mut S,
 ) -> Result<bool> {
     if include_trashed {
         return Ok(true);
     }
-    on_entity_read(key);
+    sink.on_entity_read(key);
     let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
         return Ok(false);
     };
-    let (hdr, _) = decode_row_header(raw)?;
+    let (hdr, _) = decode_row_header_ref(raw)?;
     Ok(!hdr.is_trashed())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn is_entity_live_cached<R: KvRead>(
+fn is_entity_live_cached<R: KvRead, S: GraphReadSink>(
     txn: &R,
     dbs: &SystemDbs,
     key: EntityKey,
     include_trashed: bool,
-    meta_cache: &mut FxHashMap<EntityKey, Option<(bool, TypeId)>>,
-    approx_bytes: &mut usize,
-    max_heap_bytes: usize,
-    on_entity_read: &mut dyn FnMut(EntityKey),
+    meta_cache: &mut BudgetedMap<EntityKey, Option<(bool, TypeId)>, META_CACHE_ENTRY_BYTES>,
+    budget: &mut HeapBudget,
+    sink: &mut S,
 ) -> Result<bool> {
     if include_trashed {
         return Ok(true);
     }
-    Ok(entity_meta_cached(txn, dbs, key, meta_cache, approx_bytes, max_heap_bytes, on_entity_read)?
-        .is_some_and(|(live, _)| live))
+    Ok(entity_meta_cached(txn, dbs, key, meta_cache, budget, sink)?.is_some_and(|(live, _)| live))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn candidate_matches<R: KvRead>(
+fn candidate_matches<R: KvRead, S: GraphReadSink>(
     txn: &R,
     dbs: &SystemDbs,
     key: EntityKey,
     candidates: SimilarityCandidates<'_>,
     include_trashed: bool,
-    meta_cache: &mut FxHashMap<EntityKey, Option<(bool, TypeId)>>,
-    approx_bytes: &mut usize,
-    max_heap_bytes: usize,
-    on_entity_read: &mut dyn FnMut(EntityKey),
+    meta_cache: &mut BudgetedMap<EntityKey, Option<(bool, TypeId)>, META_CACHE_ENTRY_BYTES>,
+    budget: &mut HeapBudget,
+    sink: &mut S,
 ) -> Result<bool> {
     match candidates {
         SimilarityCandidates::Any => {
             if !include_trashed {
                 Ok(true)
             } else {
-                Ok(entity_meta_cached(txn, dbs, key, meta_cache, approx_bytes, max_heap_bytes, on_entity_read)?
-                    .is_some())
+                Ok(entity_meta_cached(txn, dbs, key, meta_cache, budget, sink)?.is_some())
             }
         }
-        SimilarityCandidates::Type(tid) => {
-            Ok(entity_meta_cached(txn, dbs, key, meta_cache, approx_bytes, max_heap_bytes, on_entity_read)?
-                .is_some_and(|(live, t)| t == tid && (include_trashed || live)))
-        }
+        SimilarityCandidates::Type(tid) => Ok(entity_meta_cached(txn, dbs, key, meta_cache, budget, sink)?
+            .is_some_and(|(live, t)| t == tid && (include_trashed || live))),
         SimilarityCandidates::Set(set) => Ok(set.contains(&key)),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fill_neighbors_set_tracked<'a, R: KvRead, C: KvCursor<'a>>(
+fn fill_neighbors_set_tracked<'a, R: KvRead, C: KvCursor<'a>, S: GraphReadSink>(
     txn: &R,
     dbs: &SystemDbs,
     adj_cur: &mut C,
@@ -1121,60 +1427,29 @@ fn fill_neighbors_set_tracked<'a, R: KvRead, C: KvCursor<'a>>(
     rel_kinds: &[RelKindId],
     dir: EdgeDir,
     opts: &GraphBuildOpts<'_>,
-    meta_cache: &mut FxHashMap<EntityKey, Option<(bool, TypeId)>>,
-    approx_bytes: &mut usize,
-    on_adj_read: &mut dyn FnMut(EntityKey, EdgeDir),
-    on_entity_read: &mut dyn FnMut(EntityKey),
-    out: &mut FxHashSet<EntityKey>,
-    out_peak_len: &mut usize,
+    meta_cache: &mut BudgetedMap<EntityKey, Option<(bool, TypeId)>, META_CACHE_ENTRY_BYTES>,
+    budget: &mut HeapBudget,
+    sink: &mut S,
+    out: &mut BudgetedSet<EntityKey, NEIGHBOR_SET_ENTRY_BYTES>,
 ) -> Result<()> {
     check_cancel(opts.cancel)?;
-    on_adj_read(node, dir);
+    sink.on_adj_read(node, dir);
     out.clear();
-    let charge_peer = |out: &mut FxHashSet<EntityKey>,
-                       out_peak_len: &mut usize,
-                       approx_bytes: &mut usize,
-                       peer: EntityKey|
-     -> Result<()> {
-        if out.insert(peer) && out.len() > *out_peak_len {
-            *out_peak_len = out.len();
-            *approx_bytes = approx_bytes.saturating_add(16);
-            if *approx_bytes > opts.max_heap_bytes {
-                return Err(ElmdbError::new(ErrorCode::ResourceLimit, "similarity neighborhood exceeds memory budget"));
-            }
-        }
-        Ok(())
-    };
+    let mut seen = 0usize;
     if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
         visit_adj_out_with_cursor(adj_cur, node, rel_kinds, |dst, _, _| {
-            if is_entity_live_cached(
-                txn,
-                dbs,
-                dst,
-                opts.include_trashed,
-                meta_cache,
-                approx_bytes,
-                opts.max_heap_bytes,
-                on_entity_read,
-            )? {
-                charge_peer(out, out_peak_len, approx_bytes, dst)?;
+            poll_cancel_every_64(&mut seen, opts.cancel)?;
+            if is_entity_live_cached(txn, dbs, dst, opts.include_trashed, meta_cache, budget, sink)? {
+                out.insert(budget, dst, "similarity neighborhood exceeds memory budget")?;
             }
             Ok(())
         })?;
     }
     if matches!(dir, EdgeDir::In | EdgeDir::Both) {
         visit_adj_in_with_cursor(adj_cur, node, rel_kinds, |src, _, _| {
-            if is_entity_live_cached(
-                txn,
-                dbs,
-                src,
-                opts.include_trashed,
-                meta_cache,
-                approx_bytes,
-                opts.max_heap_bytes,
-                on_entity_read,
-            )? {
-                charge_peer(out, out_peak_len, approx_bytes, src)?;
+            poll_cancel_every_64(&mut seen, opts.cancel)?;
+            if is_entity_live_cached(txn, dbs, src, opts.include_trashed, meta_cache, budget, sink)? {
+                out.insert(budget, src, "similarity neighborhood exceeds memory budget")?;
             }
             Ok(())
         })?;
@@ -1223,26 +1498,124 @@ pub fn jaccard_similar_tracked<R: KvRead>(
     on_adj_read: &mut dyn FnMut(EntityKey, EdgeDir),
     on_entity_read: &mut dyn FnMut(EntityKey),
 ) -> Result<Vec<(EntityKey, f64)>> {
+    let mut sink = ClosureReadSink { on_adj: on_adj_read, on_entity: on_entity_read };
+    jaccard_similar_with_sink(
+        txn,
+        dbs,
+        candidates,
+        rel_kinds,
+        dir,
+        seed,
+        top_k,
+        JaccardCardinalityHint::General,
+        opts,
+        &mut sink,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn jaccard_similar_with_sink<R: KvRead, S: GraphReadSink>(
+    txn: &R,
+    dbs: &SystemDbs,
+    candidates: SimilarityCandidates<'_>,
+    rel_kinds: &[RelKindId],
+    dir: EdgeDir,
+    seed: EntityKey,
+    top_k: usize,
+    hint: JaccardCardinalityHint,
+    opts: &GraphBuildOpts<'_>,
+    sink: &mut S,
+) -> Result<Vec<(EntityKey, f64)>> {
     if top_k == 0 {
         return Ok(Vec::new());
     }
-    let mut meta_cache: FxHashMap<EntityKey, Option<(bool, TypeId)>> = FxHashMap::default();
-    let mut approx_bytes: usize = 0;
-    if !is_entity_live_cached(
-        txn,
-        dbs,
-        seed,
-        opts.include_trashed,
-        &mut meta_cache,
-        &mut approx_bytes,
-        opts.max_heap_bytes,
-        on_entity_read,
-    )? {
+    check_cancel(opts.cancel)?;
+    let single_rel_dir = rel_kinds.len() == 1 && dir != EdgeDir::Both;
+    if single_rel_dir && hint == JaccardCardinalityHint::AlwaysEmpty {
+        return Ok(Vec::new());
+    }
+    let mut budget = HeapBudget::new(opts.max_heap_bytes);
+    let rev_dir = match dir {
+        EdgeDir::Out => EdgeDir::In,
+        EdgeDir::In => EdgeDir::Out,
+        EdgeDir::Both => EdgeDir::Both,
+    };
+
+    if single_rel_dir && hint == JaccardCardinalityHint::SinglePeerUnique {
+        // `ManyToOne(Out)` or `OneToMany(In)`: `seed` has at most 1 live neighbor `mid`, and every
+        // distinct live candidate `other` on `adj(mid, rev_dir)` has `a == b == shared == 1`
+        // (`score == 1.0`). Inspect headers directly on the stack (zero `meta_cache` / zero hash
+        // tables) and stream matches into a bounded O(top_k) max-heap of smallest keys.
+        if !opts.include_trashed && !read_entity_meta_direct(txn, dbs, seed, sink)?.is_some_and(|(live, _)| live) {
+            return Ok(Vec::new());
+        }
+        let mut adj_cur = txn.cursor(dbs.adj)?;
+        sink.on_adj_read(seed, dir);
+        let mut unique_mid: Option<EntityKey> = None;
+        let mut seen = 0usize;
+        let mut find_mid = |peer: EntityKey| -> Result<()> {
+            poll_cancel_every_64(&mut seen, opts.cancel)?;
+            if opts.include_trashed || read_entity_meta_direct(txn, dbs, peer, sink)?.is_some_and(|(live, _)| live) {
+                unique_mid = Some(peer);
+            }
+            Ok(())
+        };
+        match dir {
+            EdgeDir::Out => visit_adj_out_with_cursor(&mut adj_cur, seed, rel_kinds, |dst, _, _| find_mid(dst))?,
+            EdgeDir::In => visit_adj_in_with_cursor(&mut adj_cur, seed, rel_kinds, |src, _, _| find_mid(src))?,
+            EdgeDir::Both => unreachable!("guarded by single_rel_dir"),
+        }
+        let Some(mid) = unique_mid else {
+            return Ok(Vec::new());
+        };
+        sink.on_adj_read(mid, rev_dir);
+        let mut best: BinaryHeap<EntityKey> = BinaryHeap::new();
+        let mut visit_other = |other: EntityKey| -> Result<()> {
+            poll_cancel_every_64(&mut seen, opts.cancel)?;
+            if other == seed {
+                return Ok(());
+            }
+            let eligible = match candidates {
+                SimilarityCandidates::Set(set) => {
+                    set.contains(&other)
+                        && (opts.include_trashed
+                            || read_entity_meta_direct(txn, dbs, other, sink)?.is_some_and(|(live, _)| live))
+                }
+                SimilarityCandidates::Type(tid) => read_entity_meta_direct(txn, dbs, other, sink)?
+                    .is_some_and(|(live, t)| t == tid && (opts.include_trashed || live)),
+                SimilarityCandidates::Any => read_entity_meta_direct(txn, dbs, other, sink)?
+                    .is_some_and(|(live, _)| opts.include_trashed || live),
+            };
+            if !eligible {
+                return Ok(());
+            }
+            if best.len() < top_k {
+                budget.charge(std::mem::size_of::<EntityKey>(), "jaccard results exceed memory budget")?;
+                best.push(other);
+            } else if let Some(mut worst) = best.peek_mut()
+                // Replacing `*worst` with an equal `Copy` `EntityKey` is a semantic no-op.
+                // mutant-skip: replace < with <= in jaccard_similar_with_sink
+                && other < *worst
+            {
+                *worst = other;
+            }
+            Ok(())
+        };
+        match rev_dir {
+            EdgeDir::Out => visit_adj_out_with_cursor(&mut adj_cur, mid, rel_kinds, |dst, _, _| visit_other(dst))?,
+            EdgeDir::In => visit_adj_in_with_cursor(&mut adj_cur, mid, rel_kinds, |src, _, _| visit_other(src))?,
+            EdgeDir::Both => unreachable!("guarded by single_rel_dir"),
+        }
+        return Ok(best.into_sorted_vec().into_iter().map(|k| (k, 1.0)).collect());
+    }
+
+    let mut meta_cache: BudgetedMap<EntityKey, Option<(bool, TypeId)>, META_CACHE_ENTRY_BYTES> = BudgetedMap::default();
+    if !is_entity_live_cached(txn, dbs, seed, opts.include_trashed, &mut meta_cache, &mut budget, sink)? {
         return Ok(Vec::new());
     }
     let mut adj_cur = txn.cursor(dbs.adj)?;
-    let mut seed_nbrs = FxHashSet::default();
-    let mut seed_nbrs_peak = 0usize;
+
+    let mut seed_nbrs: BudgetedSet<EntityKey, NEIGHBOR_SET_ENTRY_BYTES> = BudgetedSet::default();
     fill_neighbors_set_tracked(
         txn,
         dbs,
@@ -1252,24 +1625,16 @@ pub fn jaccard_similar_tracked<R: KvRead>(
         dir,
         opts,
         &mut meta_cache,
-        &mut approx_bytes,
-        on_adj_read,
-        on_entity_read,
+        &mut budget,
+        sink,
         &mut seed_nbrs,
-        &mut seed_nbrs_peak,
     )?;
     if seed_nbrs.is_empty() {
         return Ok(Vec::new());
     }
-    let rev_dir = match dir {
-        EdgeDir::Out => EdgeDir::In,
-        EdgeDir::In => EdgeDir::Out,
-        EdgeDir::Both => EdgeDir::Both,
-    };
-    let mut shared_counts: FxHashMap<EntityKey, usize> = FxHashMap::default();
-    let mut scratch_nbrs: FxHashSet<EntityKey> = FxHashSet::default();
-    let mut scratch_nbrs_peak = 0usize;
-    for &mid in &seed_nbrs {
+    let mut shared_counts: BudgetedMap<EntityKey, usize, JACCARD_COUNT_ENTRY_BYTES> = BudgetedMap::default();
+    let mut scratch_nbrs: BudgetedSet<EntityKey, NEIGHBOR_SET_ENTRY_BYTES> = BudgetedSet::default();
+    for &mid in seed_nbrs.iter() {
         fill_neighbors_set_tracked(
             txn,
             dbs,
@@ -1279,13 +1644,11 @@ pub fn jaccard_similar_tracked<R: KvRead>(
             rev_dir,
             opts,
             &mut meta_cache,
-            &mut approx_bytes,
-            on_adj_read,
-            on_entity_read,
+            &mut budget,
+            sink,
             &mut scratch_nbrs,
-            &mut scratch_nbrs_peak,
         )?;
-        for &other in &scratch_nbrs {
+        for &other in scratch_nbrs.iter() {
             if other == seed {
                 continue;
             }
@@ -1296,25 +1659,36 @@ pub fn jaccard_similar_tracked<R: KvRead>(
                 candidates,
                 opts.include_trashed,
                 &mut meta_cache,
-                &mut approx_bytes,
-                opts.max_heap_bytes,
-                on_entity_read,
+                &mut budget,
+                sink,
             )? {
                 continue;
             }
-            let prev_len = shared_counts.len();
-            *shared_counts.entry(other).or_insert(0) += 1;
-            if shared_counts.len() > prev_len {
-                approx_bytes = approx_bytes.saturating_add(32);
-                if approx_bytes > opts.max_heap_bytes {
-                    return Err(ElmdbError::new(ErrorCode::ResourceLimit, "jaccard candidates exceed memory budget"));
-                }
-            }
+            shared_counts.update_or_insert_with(
+                &mut budget,
+                other,
+                || 0,
+                |cnt| *cnt += 1,
+                "jaccard candidates exceed memory budget",
+            )?;
         }
     }
-    let mut out = Vec::with_capacity(shared_counts.len());
+    // Consume `shared_counts` (`32 B/entry` already charged) into `cands` (`16 B/entry`) + bounded
+    // `top_k` heap (`16 B/entry`, total `<= 32 * n`) sorted by `(Reverse(shared), other)` so Phase 2
+    // can prune every candidate whose exact supremum `shared / a` cannot beat the `top_k` floor.
+    let mut cands: Vec<(EntityKey, usize)> = shared_counts.into_iter().collect();
+    cands.sort_unstable_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
     let a = seed_nbrs.len();
-    for (other, shared) in shared_counts {
+    let mut heap: BinaryHeap<TopKSimEntry> = BinaryHeap::with_capacity(top_k.min(cands.len()));
+    for (other, shared) in cands {
+        if heap.len() == top_k
+            && let Some(worst) = heap.peek()
+        {
+            let ub = TopKSimEntry { key: other, score: (shared as f64) / (a as f64) };
+            if ub >= *worst {
+                break;
+            }
+        }
         fill_neighbors_set_tracked(
             txn,
             dbs,
@@ -1324,21 +1698,15 @@ pub fn jaccard_similar_tracked<R: KvRead>(
             dir,
             opts,
             &mut meta_cache,
-            &mut approx_bytes,
-            on_adj_read,
-            on_entity_read,
+            &mut budget,
+            sink,
             &mut scratch_nbrs,
-            &mut scratch_nbrs_peak,
         )?;
         let b = scratch_nbrs.len();
-        let union = a.saturating_add(b).saturating_sub(shared);
-        if union > 0 {
-            out.push((other, (shared as f64) / (union as f64)));
-        }
+        let union = a.saturating_add(b).saturating_sub(shared).max(a);
+        push_top_k(&mut heap, top_k, TopKSimEntry { key: other, score: (shared as f64) / (union as f64) });
     }
-    out.sort_by(|x, y| y.1.total_cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
-    out.truncate(top_k);
-    Ok(out)
+    Ok(heap.into_sorted_vec().into_iter().map(|e| (e.key, e.score)).collect())
 }
 
 /// #7 Adamic-Adar similarity using cross-platform deterministic `libm::log(degree)` and `ExactSum`.
@@ -1382,26 +1750,33 @@ pub fn adamic_adar_similar_tracked<R: KvRead>(
     on_adj_read: &mut dyn FnMut(EntityKey, EdgeDir),
     on_entity_read: &mut dyn FnMut(EntityKey),
 ) -> Result<Vec<(EntityKey, f64)>> {
+    let mut sink = ClosureReadSink { on_adj: on_adj_read, on_entity: on_entity_read };
+    adamic_adar_similar_with_sink(txn, dbs, candidates, rel_kinds, dir, seed, top_k, opts, &mut sink)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn adamic_adar_similar_with_sink<R: KvRead, S: GraphReadSink>(
+    txn: &R,
+    dbs: &SystemDbs,
+    candidates: SimilarityCandidates<'_>,
+    rel_kinds: &[RelKindId],
+    dir: EdgeDir,
+    seed: EntityKey,
+    top_k: usize,
+    opts: &GraphBuildOpts<'_>,
+    sink: &mut S,
+) -> Result<Vec<(EntityKey, f64)>> {
     if top_k == 0 {
         return Ok(Vec::new());
     }
-    let mut meta_cache: FxHashMap<EntityKey, Option<(bool, TypeId)>> = FxHashMap::default();
-    let mut approx_bytes: usize = 0;
-    if !is_entity_live_cached(
-        txn,
-        dbs,
-        seed,
-        opts.include_trashed,
-        &mut meta_cache,
-        &mut approx_bytes,
-        opts.max_heap_bytes,
-        on_entity_read,
-    )? {
+    check_cancel(opts.cancel)?;
+    let mut budget = HeapBudget::new(opts.max_heap_bytes);
+    let mut meta_cache: BudgetedMap<EntityKey, Option<(bool, TypeId)>, META_CACHE_ENTRY_BYTES> = BudgetedMap::default();
+    if !is_entity_live_cached(txn, dbs, seed, opts.include_trashed, &mut meta_cache, &mut budget, sink)? {
         return Ok(Vec::new());
     }
     let mut adj_cur = txn.cursor(dbs.adj)?;
-    let mut scratch_nbrs = FxHashSet::default();
-    let mut scratch_nbrs_peak = 0usize;
+    let mut scratch_nbrs: BudgetedSet<EntityKey, NEIGHBOR_SET_ENTRY_BYTES> = BudgetedSet::default();
     fill_neighbors_set_tracked(
         txn,
         dbs,
@@ -1411,29 +1786,27 @@ pub fn adamic_adar_similar_tracked<R: KvRead>(
         dir,
         opts,
         &mut meta_cache,
-        &mut approx_bytes,
-        on_adj_read,
-        on_entity_read,
+        &mut budget,
+        sink,
         &mut scratch_nbrs,
-        &mut scratch_nbrs_peak,
     )?;
     if scratch_nbrs.is_empty() {
         return Ok(Vec::new());
     }
-    // Charge `sorted_mids` (`Vec<EntityKey>`, 8 B/entry) before allocating it.
-    approx_bytes = approx_bytes.saturating_add(scratch_nbrs.len().saturating_mul(std::mem::size_of::<EntityKey>()));
-    if approx_bytes > opts.max_heap_bytes {
-        return Err(ElmdbError::new(ErrorCode::ResourceLimit, "adamic-adar neighborhood exceeds memory budget"));
-    }
     // Sort `seed_nbrs` ascending by EntityKey so floating-point accumulation order is 100% deterministic!
-    let mut sorted_mids: Vec<EntityKey> = scratch_nbrs.iter().copied().collect();
+    let mut sorted_mids = BudgetedVec::from_iter_exact(
+        &mut budget,
+        scratch_nbrs.iter().copied(),
+        "adamic-adar neighborhood exceeds memory budget",
+    )?
+    .into_vec();
     sorted_mids.sort_unstable();
     let rev_dir = match dir {
         EdgeDir::Out => EdgeDir::In,
         EdgeDir::In => EdgeDir::Out,
         EdgeDir::Both => EdgeDir::Both,
     };
-    let mut scores: FxHashMap<EntityKey, ExactSum> = FxHashMap::default();
+    let mut scores: BudgetedMap<EntityKey, ExactSum, ADAMIC_ADAR_SCORE_ENTRY_BYTES> = BudgetedMap::default();
     for mid in sorted_mids {
         fill_neighbors_set_tracked(
             txn,
@@ -1444,18 +1817,16 @@ pub fn adamic_adar_similar_tracked<R: KvRead>(
             rev_dir,
             opts,
             &mut meta_cache,
-            &mut approx_bytes,
-            on_adj_read,
-            on_entity_read,
+            &mut budget,
+            sink,
             &mut scratch_nbrs,
-            &mut scratch_nbrs_peak,
         )?;
         let deg = scratch_nbrs.len();
         if deg < 2 {
             continue;
         }
         let contrib = 1.0 / libm::log(deg as f64);
-        for &other in &scratch_nbrs {
+        for &other in scratch_nbrs.iter() {
             if other == seed {
                 continue;
             }
@@ -1466,31 +1837,27 @@ pub fn adamic_adar_similar_tracked<R: KvRead>(
                 candidates,
                 opts.include_trashed,
                 &mut meta_cache,
-                &mut approx_bytes,
-                opts.max_heap_bytes,
-                on_entity_read,
+                &mut budget,
+                sink,
             )? {
                 continue;
             }
-            let prev_len = scores.len();
-            scores.entry(other).or_default().add(contrib);
-            if scores.len() > prev_len {
-                // `(EntityKey, ExactSum)` is 72 B (80 B with hashbrown load factor); `1/ln(deg)` terms
-                // lie in `[0.0225, 1.4427]`, so `ExactSum` stays inline in `ShewchukParts::Inline`.
-                approx_bytes = approx_bytes.saturating_add(80);
-                if approx_bytes > opts.max_heap_bytes {
-                    return Err(ElmdbError::new(
-                        ErrorCode::ResourceLimit,
-                        "adamic-adar candidates exceed memory budget",
-                    ));
-                }
-            }
+            scores.update_or_insert_with(
+                &mut budget,
+                other,
+                ExactSum::default,
+                |sum| {
+                    sum.add(contrib);
+                },
+                "adamic-adar candidates exceed memory budget",
+            )?;
         }
     }
-    let mut out: Vec<(EntityKey, f64)> = scores.into_iter().map(|(k, sum)| (k, sum.total())).collect();
-    out.sort_by(|x, y| y.1.total_cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
-    out.truncate(top_k);
-    Ok(out)
+    let mut heap: BinaryHeap<TopKSimEntry> = BinaryHeap::with_capacity(top_k.min(scores.len()));
+    for (key, sum) in scores.into_iter() {
+        push_top_k(&mut heap, top_k, TopKSimEntry { key, score: sum.total() });
+    }
+    Ok(heap.into_sorted_vec().into_iter().map(|e| (e.key, e.score)).collect())
 }
 
 #[cfg(test)]
@@ -2207,6 +2574,583 @@ mod phase2_graph_tests {
             .unwrap_err()
             .code,
             ErrorCode::ResourceLimit
+        );
+    }
+
+    #[test]
+    fn budgeted_containers_enforce_exact_high_water_and_pre_charge() {
+        // BudgetedSet high-water mark & pre-charge before insert.
+        let mut budget = HeapBudget::new(32);
+        let mut set: BudgetedSet<EntityKey, 16> = BudgetedSet::default();
+        assert!(set.is_empty());
+        assert!(set.insert(&mut budget, EntityKey(1), "set full").unwrap());
+        assert!(!set.insert(&mut budget, EntityKey(1), "set full").unwrap()); // duplicate = 0 charge
+        assert_eq!(budget.used(), 16);
+        assert!(set.insert(&mut budget, EntityKey(2), "set full").unwrap());
+        assert_eq!(budget.used(), 32);
+        assert_eq!(set.len(), 2);
+        // Clearing reuses already-charged capacity (peak_len == 2).
+        set.clear();
+        assert!(set.is_empty());
+        assert!(set.insert(&mut budget, EntityKey(3), "set full").unwrap());
+        assert!(set.insert(&mut budget, EntityKey(4), "set full").unwrap());
+        assert_eq!(budget.used(), 32);
+        // 3rd distinct element exceeds peak_len and fails BEFORE inserting.
+        assert_eq!(set.insert(&mut budget, EntityKey(5), "set full").unwrap_err().code, ErrorCode::ResourceLimit);
+        assert_eq!(set.len(), 2);
+
+        // BudgetedMap pre-charges before invoking `build` / `default`, and updates existing keys at 0 cost.
+        let mut mb = HeapBudget::new(32);
+        let mut map: BudgetedMap<EntityKey, usize, 32> = BudgetedMap::default();
+        assert_eq!(map.len(), 0);
+        let mut build_calls = 0usize;
+        let v1 = *map
+            .get_or_try_insert_with(&mut mb, EntityKey(1), "map full", || {
+                build_calls += 1;
+                Ok(42)
+            })
+            .unwrap();
+        assert_eq!((v1, build_calls, mb.used()), (42, 1, 32));
+        // Cache hit: zero charge, `build` not invoked.
+        let v1_again = *map
+            .get_or_try_insert_with(&mut mb, EntityKey(1), "map full", || {
+                build_calls += 1;
+                Ok(99)
+            })
+            .unwrap();
+        assert_eq!((v1_again, build_calls, mb.used()), (42, 1, 32));
+        // Second key exceeds budget BEFORE calling `build`.
+        let err = map
+            .get_or_try_insert_with(&mut mb, EntityKey(2), "map full", || {
+                build_calls += 1;
+                Ok(7)
+            })
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ResourceLimit);
+        assert_eq!(build_calls, 1);
+
+        // `get_or_try_insert_with`: fallible `build()` error MUST refund pre-charged bytes!
+        let mut rb = HeapBudget::new(32);
+        let mut rmap: BudgetedMap<EntityKey, usize, 32> = BudgetedMap::default();
+        assert_eq!(
+            rmap.get_or_try_insert_with(&mut rb, EntityKey(9), "map full", || {
+                Err(ElmdbError::new(ErrorCode::Corrupted, "boom"))
+            })
+            .unwrap_err()
+            .code,
+            ErrorCode::Corrupted
+        );
+        assert_eq!(rb.used(), 0, "failed build() must refund pre-charged budget");
+        assert_eq!(rmap.len(), 0);
+        // Subsequent insert succeeds within the same 32 B limit because budget was refunded.
+        assert_eq!(*rmap.get_or_try_insert_with(&mut rb, EntityKey(9), "map full", || Ok(11)).unwrap(), 11);
+        assert_eq!(rb.used(), 32);
+
+        // `poll_cancel_every_64`: calls 1..63 succeed even when cancelled; call 64 returns Cancelled.
+        let cancel = AtomicBool::new(true);
+        let mut seen = 0usize;
+        for _ in 1..64 {
+            assert!(poll_cancel_every_64(&mut seen, Some(&cancel)).is_ok());
+        }
+        assert_eq!(poll_cancel_every_64(&mut seen, Some(&cancel)).unwrap_err().code, ErrorCode::Cancelled);
+
+        // `update_or_insert_with`: existing key updates at 0 cost; new key fails before insertion.
+        map.update_or_insert_with(&mut mb, EntityKey(1), || 0, |v| *v += 8, "map full").unwrap();
+        assert_eq!(map.len(), 1);
+        assert_eq!(
+            map.update_or_insert_with(&mut mb, EntityKey(2), || 0, |v| *v += 1, "map full").unwrap_err().code,
+            ErrorCode::ResourceLimit
+        );
+        assert_eq!(map.len(), 1);
+        let entries: Vec<_> = map.into_iter().collect();
+        assert_eq!(entries, vec![(EntityKey(1), 50)]);
+
+        // BudgetedVec exact boundary: 3 * 8 = 24 B succeeds, 23 B fails.
+        let mut vb_ok = HeapBudget::new(24);
+        let bv =
+            BudgetedVec::from_iter_exact(&mut vb_ok, [EntityKey(1), EntityKey(2), EntityKey(3)].into_iter(), "vec")
+                .unwrap();
+        assert_eq!(vb_ok.used(), 24);
+        assert_eq!(bv.into_vec().len(), 3);
+        let mut vb_err = HeapBudget::new(23);
+        assert_eq!(
+            BudgetedVec::from_iter_exact(&mut vb_err, [EntityKey(1), EntityKey(2), EntityKey(3)].into_iter(), "vec")
+                .unwrap_err()
+                .code,
+            ErrorCode::ResourceLimit
+        );
+    }
+
+    #[test]
+    fn jaccard_cardinality_fast_paths_upper_bound_pruning_and_parallel_edge_dedup() {
+        use elmdb_engine::RelKey;
+        use elmdb_sim::{SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DurabilityGate, DurabilityMode, GatedWriteTxn};
+        use std::path::PathBuf;
+
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x68; 16]));
+        let (gate, _) =
+            DurabilityGate::open(store, vfs, PathBuf::from("/sim_jaccard_fast_paths"), DurabilityMode::Unsafe).unwrap();
+        let mut txn = gate.begin_write().unwrap();
+        let dbs = SystemDbs::open_or_create(&mut txn).unwrap();
+        let put_entity = |txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>, ek: u64, trashed: bool| {
+            let row = elmdb_engine::PackedRow {
+                header: elmdb_engine::RowHeader {
+                    type_id: TypeId(1),
+                    flags: elmdb_engine::row::make_trashed_flags(trashed),
+                    field_count: 0,
+                    ext_id: format!("e{ek}"),
+                    updated_seq: 1,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    trashed_at_ms: if trashed { 2 } else { 0 },
+                },
+                fields: Default::default(),
+                extra: Default::default(),
+            };
+            let enc = elmdb_engine::row::encode_row(&row).unwrap();
+            txn.put(dbs.entities, &EntityKey(ek).to_ne_bytes(), &enc.row_bytes).unwrap();
+        };
+        const TAG_ADJ_OUT: u8 = 0x01;
+        const TAG_ADJ_IN: u8 = 0x02;
+        let mut next_rel = 1u64;
+        let mut add_edge = |txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>, kind: u16, src: u64, dst: u64| {
+            let rk = RelKey(next_rel);
+            next_rel += 1;
+            for (tag, owner, peer) in [(TAG_ADJ_OUT, src, dst), (TAG_ADJ_IN, dst, src)] {
+                let mut k = [0u8; 19];
+                k[0] = tag;
+                k[1..9].copy_from_slice(&owner.to_be_bytes());
+                k[9..11].copy_from_slice(&kind.to_be_bytes());
+                k[11..19].copy_from_slice(&rk.0.to_be_bytes());
+                let mut v = [0u8; 16];
+                v[0..8].copy_from_slice(&peer.to_be_bytes());
+                v[8..16].copy_from_slice(&1.0f64.to_bits().to_le_bytes());
+                txn.put(dbs.adj, &k, &v).unwrap();
+            }
+        };
+
+        // Graph 1 (kind = 1, ManyToOne Out): seed=1 -> mid=2; peers 5, 3, 4 (live), 6 (trashed), 7 (live) all -> mid=2.
+        for ek in [1, 2, 3, 4, 5, 7, 8] {
+            put_entity(&mut txn, ek, false);
+        }
+        put_entity(&mut txn, 6, true);
+        for src in [1, 5, 3, 4, 6, 7] {
+            add_edge(&mut txn, 1, src, 2);
+        }
+        // Graph 2 (kind = 2, OneToMany In): mid=102 -> seed=101, 105, 103, 104 (live), 106 (trashed).
+        for ek in [101, 102, 103, 104, 105] {
+            put_entity(&mut txn, ek, false);
+        }
+        put_entity(&mut txn, 106, true);
+        for dst in [101, 105, 103, 104, 106] {
+            add_edge(&mut txn, 2, 102, dst);
+        }
+        // Graph 3 (kind = 3, ManyToMany with NON-ADJACENT parallel edges): 201->202, 203->202, 203->204, 203->202.
+        for ek in [201, 202, 203, 204] {
+            put_entity(&mut txn, ek, false);
+        }
+        add_edge(&mut txn, 3, 201, 202);
+        add_edge(&mut txn, 3, 203, 202);
+        add_edge(&mut txn, 3, 203, 204);
+        add_edge(&mut txn, 3, 203, 202);
+
+        // Graph 4 (kind = 4, General Phase-2 upper-bound pruning):
+        // seed=300 -> mids {310, 311, 312} (a = 3).
+        // - cand 301: shares all 3 mids, b = 3 -> score = 3/3 = 1.0 (winner).
+        // - cand 302: shares all 3 mids + extra 320, b = 4 -> score = 3/4 = 0.75 (2nd).
+        // - cand 303: shares 3 mids, b = 3 -> score = 1.0, key 303 > 301 (pruned at top_k=1 by tie-break `ub >= *worst`!).
+        // - cand 304: shares only 1 mid (310) -> ub = 1/3 < 1.0 (pruned at top_k=1 AND top_k=2 without reading adj(304)!).
+        // - cand 305: shares 2 mids (310, 311) -> ub = 2/3 < 0.75 (pruned at top_k=2 without reading adj(305)!).
+        for ek in [300, 301, 302, 303, 304, 305, 310, 311, 312, 320] {
+            put_entity(&mut txn, ek, false);
+        }
+        for mid in [310, 311, 312] {
+            add_edge(&mut txn, 4, 300, mid);
+            add_edge(&mut txn, 4, 301, mid);
+            add_edge(&mut txn, 4, 302, mid);
+            add_edge(&mut txn, 4, 303, mid);
+        }
+        add_edge(&mut txn, 4, 302, 320);
+        add_edge(&mut txn, 4, 304, 310);
+        add_edge(&mut txn, 4, 305, 310);
+        add_edge(&mut txn, 4, 305, 311);
+        txn.commit().unwrap();
+
+        let ro = gate.begin_read().unwrap();
+        let live_opts = GraphBuildOpts::default();
+
+        // 1. `AlwaysEmpty`: returns empty in O(1) with ZERO adj or entity reads (and honors cancel).
+        let mut empty_adj = 0usize;
+        let mut empty_ent = 0usize;
+        let mut empty_sink = ClosureReadSink { on_adj: &mut |_, _| empty_adj += 1, on_entity: &mut |_| empty_ent += 1 };
+        let res_empty = jaccard_similar_with_sink(
+            &ro,
+            &dbs,
+            SimilarityCandidates::Any,
+            &[RelKindId(1)],
+            EdgeDir::Out,
+            EntityKey(1),
+            10,
+            JaccardCardinalityHint::AlwaysEmpty,
+            &live_opts,
+            &mut empty_sink,
+        )
+        .unwrap();
+        assert!(res_empty.is_empty());
+        assert_eq!((empty_adj, empty_ent), (0, 0), "AlwaysEmpty must perform 0 LMDB reads");
+
+        // 2. `SinglePeerUnique` (Out & In): streams `adj(mid, rev_dir)` into bounded O(top_k) heap with
+        //    ZERO Phase-2 `on_adj_read` calls, skipping trashed/non-matching peers and enforcing heap budget.
+        let mut adj_spu_out = Vec::new();
+        let mut sink_spu_out = ClosureReadSink { on_adj: &mut |u, d| adj_spu_out.push((u, d)), on_entity: &mut |_| {} };
+        let res_spu_out = jaccard_similar_with_sink(
+            &ro,
+            &dbs,
+            SimilarityCandidates::Any,
+            &[RelKindId(1)],
+            EdgeDir::Out,
+            EntityKey(1),
+            2,
+            JaccardCardinalityHint::SinglePeerUnique,
+            &live_opts,
+            &mut sink_spu_out,
+        )
+        .unwrap();
+        assert_eq!(res_spu_out, vec![(EntityKey(3), 1.0), (EntityKey(4), 1.0)]);
+        assert_eq!(
+            adj_spu_out,
+            vec![(EntityKey(1), EdgeDir::Out), (EntityKey(2), EdgeDir::In)],
+            "SinglePeerUnique must perform 0 Phase-2 adj reads"
+        );
+        // Isolated seed 8 on SinglePeerUnique -> empty cleanly.
+        let mut noop_sink = ClosureReadSink { on_adj: &mut |_, _| {}, on_entity: &mut |_| {} };
+        assert!(
+            jaccard_similar_with_sink(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Any,
+                &[RelKindId(1)],
+                EdgeDir::Out,
+                EntityKey(8),
+                2,
+                JaccardCardinalityHint::SinglePeerUnique,
+                &live_opts,
+                &mut noop_sink,
+            )
+            .unwrap()
+            .is_empty()
+        );
+        // SinglePeerUnique heap budget enforcement: `include_trashed: true` + `Set` uses 0 meta_cache,
+        // so `top_k = 2` needs exactly `2 * 8 = 16 B` (16 ok, 15 ResourceLimit).
+        let spu_cands: FxHashSet<EntityKey> = FxHashSet::from_iter([EntityKey(3), EntityKey(4), EntityKey(5)]);
+        let spu_16 = GraphBuildOpts { include_trashed: true, max_heap_bytes: 16, ..GraphBuildOpts::default() };
+        let spu_15 = GraphBuildOpts { include_trashed: true, max_heap_bytes: 15, ..GraphBuildOpts::default() };
+        assert_eq!(
+            jaccard_similar_with_sink(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Set(&spu_cands),
+                &[RelKindId(1)],
+                EdgeDir::Out,
+                EntityKey(1),
+                2,
+                JaccardCardinalityHint::SinglePeerUnique,
+                &spu_16,
+                &mut noop_sink,
+            )
+            .unwrap(),
+            vec![(EntityKey(3), 1.0), (EntityKey(4), 1.0)]
+        );
+        assert_eq!(
+            jaccard_similar_with_sink(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Set(&spu_cands),
+                &[RelKindId(1)],
+                EdgeDir::Out,
+                EntityKey(1),
+                2,
+                JaccardCardinalityHint::SinglePeerUnique,
+                &spu_15,
+                &mut noop_sink,
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ResourceLimit
+        );
+
+        // SinglePeerUnique (In): seed=101 <- mid=102 -> {103, 104, 105, 106(trashed)}.
+        let mut adj_spu_in = Vec::new();
+        let mut sink_spu_in = ClosureReadSink { on_adj: &mut |u, d| adj_spu_in.push((u, d)), on_entity: &mut |_| {} };
+        let res_spu_in = jaccard_similar_with_sink(
+            &ro,
+            &dbs,
+            SimilarityCandidates::Any,
+            &[RelKindId(2)],
+            EdgeDir::In,
+            EntityKey(101),
+            2,
+            JaccardCardinalityHint::SinglePeerUnique,
+            &live_opts,
+            &mut sink_spu_in,
+        )
+        .unwrap();
+        assert_eq!(res_spu_in, vec![(EntityKey(103), 1.0), (EntityKey(104), 1.0)]);
+        assert_eq!(adj_spu_in, vec![(EntityKey(101), EdgeDir::In), (EntityKey(102), EdgeDir::Out)]);
+
+        // Defensive guard: `EdgeDir::Both` or multi-`rel_kinds` ignores non-General hints safely.
+        let res_both = jaccard_similar_with_sink(
+            &ro,
+            &dbs,
+            SimilarityCandidates::Any,
+            &[RelKindId(1)],
+            EdgeDir::Both,
+            EntityKey(1),
+            2,
+            JaccardCardinalityHint::AlwaysEmpty,
+            &live_opts,
+            &mut noop_sink,
+        )
+        .unwrap();
+        assert_eq!(res_both, vec![(EntityKey(3), 1.0), (EntityKey(4), 1.0)]);
+
+        // 3. General Phase-2 exact upper-bound pruning:
+        //    - At `top_k = 1`, after inspecting 301 (score 1.0), 302 (0.75) is inspected only because
+        //      its `ub = 3/3 = 1.0`? No: `ub(302) = (302, 1.0) >= worst(301, 1.0)` because `302 > 301`!
+        //      So 302, 303, 304, 305 are ALL pruned in 0 Phase-2 LMDB reads!
+        let mut adj_k1 = Vec::new();
+        let mut sink_k1 = ClosureReadSink { on_adj: &mut |u, d| adj_k1.push((u, d)), on_entity: &mut |_| {} };
+        let res_k1 = jaccard_similar_with_sink(
+            &ro,
+            &dbs,
+            SimilarityCandidates::Any,
+            &[RelKindId(4)],
+            EdgeDir::Out,
+            EntityKey(300),
+            1,
+            JaccardCardinalityHint::General,
+            &live_opts,
+            &mut sink_k1,
+        )
+        .unwrap();
+        assert_eq!(res_k1, vec![(EntityKey(301), 1.0)]);
+        assert!(adj_k1.contains(&(EntityKey(301), EdgeDir::Out)));
+        for pruned in [302, 303, 304, 305] {
+            assert!(
+                !adj_k1.contains(&(EntityKey(pruned), EdgeDir::Out)),
+                "candidate {pruned} must be pruned by upper bound at top_k=1"
+            );
+        }
+
+        //    - At `top_k = 2`, 301 (1.0), 302 (0.75), 303 (1.0) are inspected (`heap` holds 301=1.0, 303=1.0),
+        //      then 305 (`ub = 2/3 < 1.0`) and 304 (`ub = 1/3 < 1.0`) are pruned!
+        let mut adj_k2 = Vec::new();
+        let mut sink_k2 = ClosureReadSink { on_adj: &mut |u, d| adj_k2.push((u, d)), on_entity: &mut |_| {} };
+        let res_k2 = jaccard_similar_with_sink(
+            &ro,
+            &dbs,
+            SimilarityCandidates::Any,
+            &[RelKindId(4)],
+            EdgeDir::Out,
+            EntityKey(300),
+            2,
+            JaccardCardinalityHint::General,
+            &live_opts,
+            &mut sink_k2,
+        )
+        .unwrap();
+        assert_eq!(res_k2, vec![(EntityKey(301), 1.0), (EntityKey(303), 1.0)]);
+        assert!(!adj_k2.contains(&(EntityKey(305), EdgeDir::Out)), "305 (ub=2/3) must be pruned");
+        assert!(!adj_k2.contains(&(EntityKey(304), EdgeDir::Out)), "304 (ub=1/3) must be pruned");
+
+        //    - Full `top_k = 10` returns exact unpruned ranking matching all 5 candidates.
+        let res_all = jaccard_similar_tracked(
+            &ro,
+            &dbs,
+            SimilarityCandidates::Any,
+            &[RelKindId(4)],
+            EdgeDir::Out,
+            EntityKey(300),
+            10,
+            &live_opts,
+            &mut |_, _| {},
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(res_all.len(), 5);
+        assert_eq!(res_all[0], (EntityKey(301), 1.0));
+        assert_eq!(res_all[1], (EntityKey(303), 1.0));
+        assert_eq!(res_all[2], (EntityKey(302), 0.75));
+        assert_eq!(res_all[3].0, EntityKey(305));
+        assert_eq!(res_all[4].0, EntityKey(304));
+
+        // 4. Non-adjacent parallel edges `[202, 204, 202]` under `ManyToMany`:
+        //    must deduplicate to `b = 2` (`score = 1/2 = 0.5`, NOT `1/3`!).
+        let res_parallel = jaccard_similar_tracked(
+            &ro,
+            &dbs,
+            SimilarityCandidates::Any,
+            &[RelKindId(3)],
+            EdgeDir::Out,
+            EntityKey(201),
+            10,
+            &live_opts,
+            &mut |_, _| {},
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(res_parallel.len(), 1);
+        assert_eq!(res_parallel[0].0, EntityKey(203));
+        assert!((res_parallel[0].1 - 0.5).abs() < 1e-12);
+
+        // 5. Adamic-Adar bounded `top_k` heap ordering + tie-break (`top_k = 2` vs `top_k = 10`).
+        let aa_all = adamic_adar_similar_tracked(
+            &ro,
+            &dbs,
+            SimilarityCandidates::Any,
+            &[RelKindId(4)],
+            EdgeDir::Out,
+            EntityKey(300),
+            10,
+            &live_opts,
+            &mut |_, _| {},
+            &mut |_| {},
+        )
+        .unwrap();
+        let aa_top2 = adamic_adar_similar_tracked(
+            &ro,
+            &dbs,
+            SimilarityCandidates::Any,
+            &[RelKindId(4)],
+            EdgeDir::Out,
+            EntityKey(300),
+            2,
+            &live_opts,
+            &mut |_, _| {},
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(aa_top2, aa_all[..2].to_vec());
+        assert_eq!(aa_top2[0].0, EntityKey(301));
+        assert_eq!(aa_top2[1].0, EntityKey(302));
+
+        // 6. `TopKSimEntry` PartialEq check (same score + different key vs identical).
+        assert_eq!(TopKSimEntry { key: EntityKey(1), score: 0.5 }, TopKSimEntry { key: EntityKey(1), score: 0.5 });
+        assert_ne!(TopKSimEntry { key: EntityKey(1), score: 0.5 }, TopKSimEntry { key: EntityKey(2), score: 0.5 });
+        assert_ne!(TopKSimEntry { key: EntityKey(1), score: 0.5 }, TopKSimEntry { key: EntityKey(1), score: 0.75 });
+
+        // 7. `SinglePeerUnique` uses ZERO `meta_cache` (true O(top_k) = 16 B even with `include_trashed: false`
+        //    across `Any`, `Type`, and `Set` candidates — and `Set` skips LMDB reads for non-member peers!).
+        let spu_live_16 = GraphBuildOpts { include_trashed: false, max_heap_bytes: 16, ..GraphBuildOpts::default() };
+        assert_eq!(
+            jaccard_similar_with_sink(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Any,
+                &[RelKindId(1)],
+                EdgeDir::Out,
+                EntityKey(1),
+                2,
+                JaccardCardinalityHint::SinglePeerUnique,
+                &spu_live_16,
+                &mut noop_sink,
+            )
+            .unwrap(),
+            vec![(EntityKey(3), 1.0), (EntityKey(4), 1.0)]
+        );
+        // `Type(TypeId(1))` matches, `Type(TypeId(2))` filters out all peers in O(top_k) memory.
+        assert_eq!(
+            jaccard_similar_with_sink(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Type(TypeId(1)),
+                &[RelKindId(1)],
+                EdgeDir::Out,
+                EntityKey(1),
+                2,
+                JaccardCardinalityHint::SinglePeerUnique,
+                &spu_live_16,
+                &mut noop_sink,
+            )
+            .unwrap(),
+            vec![(EntityKey(3), 1.0), (EntityKey(4), 1.0)]
+        );
+        assert!(
+            jaccard_similar_with_sink(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Type(TypeId(2)),
+                &[RelKindId(1)],
+                EdgeDir::Out,
+                EntityKey(1),
+                2,
+                JaccardCardinalityHint::SinglePeerUnique,
+                &spu_live_16,
+                &mut noop_sink,
+            )
+            .unwrap()
+            .is_empty()
+        );
+        // `Set([3, 6(trashed)])` with `include_trashed: false` reads ONLY `seed(1)`, `mid(2)`, `3`, and `6`
+        // (skipping non-member peers 4, 5, 7!) and rejects trashed peer 6.
+        let small_set = FxHashSet::from_iter([EntityKey(3), EntityKey(6)]);
+        let mut set_ent_reads = Vec::new();
+        let mut set_sink = ClosureReadSink { on_adj: &mut |_, _| {}, on_entity: &mut |e| set_ent_reads.push(e) };
+        let res_set_live = jaccard_similar_with_sink(
+            &ro,
+            &dbs,
+            SimilarityCandidates::Set(&small_set),
+            &[RelKindId(1)],
+            EdgeDir::Out,
+            EntityKey(1),
+            2,
+            JaccardCardinalityHint::SinglePeerUnique,
+            &spu_live_16,
+            &mut set_sink,
+        )
+        .unwrap();
+        assert_eq!(res_set_live, vec![(EntityKey(3), 1.0)]);
+        assert!(!set_ent_reads.contains(&EntityKey(4)), "Set filter must skip LMDB read for non-member peer 4");
+        assert!(!set_ent_reads.contains(&EntityKey(5)), "Set filter must skip LMDB read for non-member peer 5");
+        // Trashed seed (6) on `SinglePeerUnique` with `!include_trashed` returns empty cleanly.
+        assert!(
+            jaccard_similar_with_sink(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Any,
+                &[RelKindId(1)],
+                EdgeDir::Out,
+                EntityKey(6),
+                2,
+                JaccardCardinalityHint::SinglePeerUnique,
+                &spu_live_16,
+                &mut noop_sink,
+            )
+            .unwrap()
+            .is_empty()
+        );
+
+        // 8. `adamic_adar_similar_with_sink` honors entry `check_cancel` even on missing/trashed seed.
+        let cancelled = AtomicBool::new(true);
+        let cancel_opts = GraphBuildOpts { cancel: Some(&cancelled), ..GraphBuildOpts::default() };
+        assert_eq!(
+            adamic_adar_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Any,
+                &[RelKindId(1)],
+                EdgeDir::Out,
+                EntityKey(9999),
+                2,
+                &cancel_opts,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::Cancelled
         );
     }
 }
