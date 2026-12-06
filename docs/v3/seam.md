@@ -33,7 +33,7 @@ Everything below is already present on `hardwood` `origin/master` at `a1f0d697cf
 ### 2.1 Named Trees & Catalog
 - `hardwood` addresses trees by arbitrary `&[u8]` names (excluding a leading `0x00` byte, which is reserved for kernel metadata).
 - `elmdb` drops `SubDbPool` (`MAX_POOLED_SLOTS = 128`) and maps primary tables and indexes directly to named trees:
-  - Primary trees: `meta`, `catalog`, `sequences`, `entities`, `ext_id`, `relations`, `embeddings`, `adj_out`, `adj_in`, `adj_by_kind`, `ref_in`, `type_list`, `counters`, `feed` (for `admin.changedSince` delta payloads written in the same commit as the mutations and pruned in lockstep with `feed_floor` / `feed_cap`), plus `blobs` / `rel_blobs` until overflow/staging migration completes.
+  - Primary trees: `meta`, `catalog`, `sequences`, `entities`, `ext_id`, `relations`, `embeddings`, `adj_out`, `adj_in`, `adj_by_kind`, `ref_in`, `type_list`, `counters`, `feed` (for `admin.changedSince` delta payloads written in the same commit as the mutations and pruned against `min(cursors())` and a `Tx::holds` safety valve aligned with `feed_cap`), plus `blobs` / `rel_blobs` until overflow/staging migration completes.
   - Per-index trees: `idx/<index_id>/<subtable>` (e.g., `main`, `buckets`, `order`, `postings`, `nodes`, `dirty`), identified by `Tx::made(tree)` / `Snap::made(tree)` so stale index handles or concurrent rebuilds are detected cleanly without a synthetic `schema_epoch` / slot-generation table.
   - Dropping or replacing an index uses `Tx::drop_tree` (incremental background reclamation) and `Db::load()` + `Tx::plant()` (atomic root swap).
 
@@ -121,7 +121,7 @@ Each item below records the `hardwood` session's decision in [spankyed/hardwood#
 - **What `elmdb` needs:**
   1. Explicit cursor deletion/reset support for `admin.resetCursor(name)` alongside normal CAS advance (`after = Some(read_seq)`).
   2. Clarity on journal payload scope so `elmdb` knows whether to store compact entity/relation delta records in its own `feed` tree.
-- **Decided in `spankyed/hardwood#202` (open, stage 5):** Cursor delete is in. The journal keeps `(Seq, Ranges)` only, and a payload hook is declined; `elmdb` keeps its own `feed` tree written in the same commit as the change it records and pruned against `feed_floor` / `feed_cap`.
+- **Decided in `spankyed/hardwood#202` (open, stage 5):** Cursor delete is in. The journal keeps `(Seq, Ranges)` only, and a payload hook is declined; `elmdb` keeps its own `feed` tree written in the same commit as the change it records and pruned against `min(cursors())` plus a `Tx::holds` safety valve so abandoned or absent cursors cannot grow `feed` past `feed_cap`.
 
 #### Ask 5 — Read-Only Open, Storage Telemetry, Vacuum, and Hot Backup (`api-decisions.md` §5, §10, §16)
 - **What `a1f0d697cf5a` provides:** `Db::open(path)`, `Db::read_kept` (non-expiring snapshot suitable for backup reads), `Db::load()` + `Tx::plant()` (atomic tree replacement), and `Db::checkpoint_failed()`.

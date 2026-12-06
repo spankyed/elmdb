@@ -674,12 +674,12 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
       expect(new Set(delta.ids)).toEqual(new Set(['Collection-1', 'Collection-2']));
       expect(delta.destroyed).toContain('Collection-5');
 
-      // Self-write filtering: under v3 lazy writer, `pendingCommitSeq()` is provisional (empty rolled-back
+      // Self-write filtering: v3 drops provisional `pendingCommitSeq()` outright (empty rolled-back
       // writes are skipped), so self-write filtering uses `transactWithReceipt`'s exact committed `seq`.
       const transactWithReceipt = requireMethod<ReceiptEngine['transactWithReceipt']>(
         engine,
         'transactWithReceipt',
-        'projections filter self-writes using transactWithReceipt().seq rather than provisional pendingCommitSeq()',
+        'projections filter self-writes using transactWithReceipt().seq (v3 drops provisional pendingCommitSeq())',
       );
       const beforeSelfWrite = engine.admin.stats().commitSeq;
       const receipt = transactWithReceipt(
@@ -1623,6 +1623,18 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
       expect(rwReceipt.value).toBe('ok');
       expect(typeof rwReceipt.seq).toBe('number');
       expect(rwReceipt.durable).toBe(true);
+    },
+  );
+
+  owed(
+    'removes provisional pendingCommitSeq in favor of transactWithReceipt (api-decisions.md §2, §11)',
+    () => {
+      const handle = temps.open({ schema: apackContractSchema });
+      const engine = createEarsEngine({ database: handle.database });
+      assertOwed(
+        !('pendingCommitSeq' in engine),
+        'v3 removes provisional pendingCommitSeq() so callers always use transactWithReceipt().seq',
+      );
     },
   );
 
