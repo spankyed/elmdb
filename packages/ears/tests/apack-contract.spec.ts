@@ -252,6 +252,27 @@ function makeFakeClock(initialMs = 1_000): EarsClock & { advance(ms: number): vo
   };
 }
 
+const CHILD_EXEC_TIMEOUT_MS = 15_000;
+const HARDWOOD_JOURNAL_RE = /^journal-[0-9a-f]{16}$/;
+const HARDWOOD_SEGMENT_HEADER_BYTES = 44;
+const HARDWOOD_RECORD_MIN_BYTES = 40;
+const HARDWOOD_RECORD_MAX_BYTES = 1024 * 1024;
+
+function runChildScript(label: string, script: string): void {
+  try {
+    execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      stdio: 'pipe',
+      timeout: CHILD_EXEC_TIMEOUT_MS,
+    });
+  } catch (err) {
+    const execErr = err as { readonly stderr?: Buffer | string; readonly killed?: boolean; readonly signal?: string; readonly message?: string };
+    const stderr = Buffer.isBuffer(execErr.stderr) ? execErr.stderr.toString('utf8') : (execErr.stderr ?? '');
+    throw new Error(
+      `Child helper "${label}" failed (killed=${String(execErr.killed ?? false)}, signal=${String(execErr.signal ?? 'none')}): ${execErr.message ?? String(err)}\n${stderr}`,
+    );
+  }
+}
+
 /** Runs a child Node process that opens the database through `@elmdb/ears/database` and commits a row. */
 function commitFromChildProcess(
   dbPath: string,
@@ -259,39 +280,43 @@ function commitFromChildProcess(
   externalId: string,
   fields: Record<string, unknown>,
 ): void {
-  execFileSync(
-    process.execPath,
-    [
-      '--input-type=module',
-      '-e',
-      `import { openEngine } from ${JSON.stringify(earsDatabaseModuleUrl)};
-       const engine = openEngine({ path: ${JSON.stringify(dbPath)}, durability: 'strict', crossProcessWake: false });
-       try {
-         engine.create(${JSON.stringify(typeName)}, ${JSON.stringify(fields)}, ${JSON.stringify(externalId)});
-       } finally {
-         engine.admin.close();
-       }`,
-    ],
-    { stdio: 'pipe' },
+  runChildScript(
+    `commit(${externalId})`,
+    `import { openEngine } from ${JSON.stringify(earsDatabaseModuleUrl)};
+     const engine = openEngine({ path: ${JSON.stringify(dbPath)}, crossProcessWake: false });
+     try {
+       engine.create(${JSON.stringify(typeName)}, ${JSON.stringify(fields)}, ${JSON.stringify(externalId)});
+     } finally {
+       engine.admin.close();
+     }`,
   );
 }
 
 /** Runs a child Node process that opens the database through `@elmdb/ears/database` and calls `database.reset()`. */
 function resetFromChildProcess(dbPath: string): void {
-  execFileSync(
-    process.execPath,
-    [
-      '--input-type=module',
-      '-e',
-      `import { openDatabase } from ${JSON.stringify(earsDatabaseModuleUrl)};
-       const database = openDatabase({ path: ${JSON.stringify(dbPath)}, durability: 'strict' });
-       try {
-         database.reset();
-       } finally {
-         database.close();
-       }`,
-    ],
-    { stdio: 'pipe' },
+  runChildScript(
+    'reset',
+    `import { openDatabase } from ${JSON.stringify(earsDatabaseModuleUrl)};
+     const database = openDatabase({ path: ${JSON.stringify(dbPath)} });
+     try {
+       database.reset();
+     } finally {
+       database.close();
+     }`,
+  );
+}
+
+/** Runs a child Node process that opens the database through `@elmdb/ears/database` and calls `admin.replaceWith(sourceDir)`. */
+function replaceWithFromChildProcess(dbPath: string, sourceDir: string): void {
+  runChildScript(
+    'replaceWith',
+    `import { openEngine } from ${JSON.stringify(earsDatabaseModuleUrl)};
+     const engine = openEngine({ path: ${JSON.stringify(dbPath)}, crossProcessWake: false });
+     try {
+       engine.admin.replaceWith(${JSON.stringify(sourceDir)});
+     } finally {
+       engine.admin.close();
+     }`,
   );
 }
 
@@ -306,7 +331,7 @@ async function withChildHoldingWriterLock(
 ): Promise<void> {
   const script = `
     import { openEngine } from ${JSON.stringify(earsDatabaseModuleUrl)};
-    const engine = openEngine({ path: ${JSON.stringify(dbPath)}, durability: 'strict', crossProcessWake: false });
+    const engine = openEngine({ path: ${JSON.stringify(dbPath)}, crossProcessWake: false });
     try {
       engine.transact(() => {
         engine.create('Thread', { topic: 'from-lock-holder' }, 'Thread-holder');
@@ -1088,6 +1113,148 @@ describe('apack contract: cross-process awareness (apack-host/src/services/index
       expect(engine.get('Note-adopted')?.fields['title']).toBe('After adopt');
     },
   );
+
+  owed(
+    'surfaces DATA_REPLACED rather than WRITE_CONFLICT when an in-flight lazy unit hits upgrade refusal after a concurrent replaceWith or reset, poisons the unit through normal-return commit, and still surfaces WRITE_CONFLICT on non-replacement conflicts (api-decisions.md §16)',
+    () => {
+      const dir = makeTempDir('elmdb-contract-replace-precedence-');
+      const candidateDir = makeTempDir('elmdb-contract-replace-candidate-');
+
+      const candidate = openEngine({
+        path: candidateDir,
+        schema: apackContractSchema,
+        crossProcessWake: false,
+      });
+      openedEngines.push(candidate);
+      candidate.create('Note', { title: 'Replaced' }, 'Note-replaced');
+      candidate.admin.close();
+
+      const engine = openEngine({ path: dir, schema: apackContractSchema, crossProcessWake: false });
+      openedEngines.push(engine);
+      engine.create('Note', { title: 'Original' }, 'Note-orig');
+
+      const replacedElsewhere = requireMethod<ElsewhereAdmin['replacedElsewhere']>(
+        engine.admin,
+        'replacedElsewhere',
+        'v3 exposes replacedElsewhere() to observe replacement_epoch movement',
+      );
+      const adoptReplacement = requireMethod<ElsewhereAdmin['adoptReplacement']>(
+        engine.admin,
+        'adoptReplacement',
+        'v3 exposes adoptReplacement(epoch) to clear the DATA_REPLACED write fence',
+      );
+      requireMethod<LiveLifecycleAdmin['replaceWith']>(
+        engine.admin,
+        'replaceWith',
+        'v3 exposes atomic replaceWith(sourceDir) that increments replacement_epoch',
+      );
+      assertOwed(
+        hasKnownErrorCode({ code: 'DATA_REPLACED' }) && hasKnownErrorCode({ code: 'WRITE_CONFLICT' }),
+        'v3 defines distinct DATA_REPLACED and WRITE_CONFLICT error codes',
+      );
+
+      // Scenario A: in-flight lazy unit reads an existing row, another process concurrently runs
+      // replaceWith(candidateDir) (which succeeds because the read phase holds no writer lock),
+      // and the first write triggers upgrade refusal. Because replacement_epoch moved, elmdb
+      // must surface DATA_REPLACED (never WRITE_CONFLICT).
+      let replaceUpgradeErr: unknown;
+      let reachedWriteA = false;
+      try {
+        engine.transact(() => {
+          expect(engine.get('Note-orig')?.fields['title']).toBe('Original');
+          replaceWithFromChildProcess(dir, candidateDir);
+          reachedWriteA = true;
+          engine.patch('Note-orig', { title: 'Stale patch' });
+        });
+      } catch (err) {
+        if (!reachedWriteA) throw err;
+        replaceUpgradeErr = err;
+      }
+      expect(isEarsError(replaceUpgradeErr)).toBe(true);
+      expect((replaceUpgradeErr as EarsError).code).toBe('DATA_REPLACED');
+
+      const replaceToken = replacedElsewhere();
+      expect(replaceToken).toBeDefined();
+      expect(adoptReplacement(replaceToken)).toBe(true);
+      expect(engine.get('Note-orig')).toBeNull();
+      expect(engine.get('Note-replaced')?.fields['title']).toBe('Replaced');
+
+      // Scenario B: in-flight lazy unit reads an absent key, another process concurrently runs
+      // database.reset(), the first write throws DATA_REPLACED, a second write in the same unit
+      // throws DATA_REPLACED, AND even when BOTH errors are caught so the callback returns normally,
+      // the poisoned unit MUST still throw DATA_REPLACED at commit/exit (distinguishing whole-unit
+      // poisoning from handle-level write fencing).
+      let firstResetErr: unknown;
+      let secondResetErr: unknown;
+      let commitPoisonErr: unknown;
+      let reachedWriteB = false;
+      try {
+        engine.transact(() => {
+          expect(engine.get('Note-absent')).toBeNull();
+          resetFromChildProcess(dir);
+          reachedWriteB = true;
+          try {
+            engine.create('Note', { title: 'Stale 1' }, 'Note-stale-1');
+          } catch (err) {
+            firstResetErr = err;
+          }
+          try {
+            engine.create('Note', { title: 'Stale 2' }, 'Note-stale-2');
+          } catch (err) {
+            secondResetErr = err;
+          }
+          return 'swallowed';
+        });
+      } catch (err) {
+        if (!reachedWriteB) throw err;
+        commitPoisonErr = err;
+      }
+      expect(isEarsError(firstResetErr)).toBe(true);
+      expect((firstResetErr as EarsError).code).toBe('DATA_REPLACED');
+      expect(isEarsError(secondResetErr)).toBe(true);
+      expect((secondResetErr as EarsError).code).toBe('DATA_REPLACED');
+      expect(isEarsError(commitPoisonErr)).toBe(true);
+      expect((commitPoisonErr as EarsError).code).toBe('DATA_REPLACED');
+
+      // Handle stays write-fenced after the poisoned unit unwinds until adoptReplacement(epoch).
+      let postUnitFenceErr: unknown;
+      try {
+        engine.create('Note', { title: 'Still fenced' }, 'Note-still-fenced');
+      } catch (err) {
+        postUnitFenceErr = err;
+      }
+      expect(isEarsError(postUnitFenceErr)).toBe(true);
+      expect((postUnitFenceErr as EarsError).code).toBe('DATA_REPLACED');
+
+      const resetToken = replacedElsewhere();
+      expect(resetToken).toBeDefined();
+      expect(adoptReplacement(resetToken)).toBe(true);
+      expect(engine.get('Note-stale-1')).toBeNull();
+      expect(engine.get('Note-stale-2')).toBeNull();
+      expect(engine.get('Note-still-fenced')).toBeNull();
+      engine.create('Note', { title: 'Post-adopt write' }, 'Note-post-adopt');
+      expect(engine.get('Note-post-adopt')?.fields['title']).toBe('Post-adopt write');
+
+      // Scenario C (falsifiable control): a normal conflicting write from another process WITHOUT
+      // replaceWith/reset must surface WRITE_CONFLICT (never DATA_REPLACED), proving the upgrade
+      // refusal path distinguishes replacement_epoch movement from ordinary stale reads.
+      let conflictControlErr: unknown;
+      let reachedWriteC = false;
+      try {
+        engine.transact(() => {
+          expect(engine.get('Note-conflict-control')).toBeNull();
+          commitFromChildProcess(dir, 'Note', 'Note-conflict-control', { title: 'External insert' });
+          reachedWriteC = true;
+          engine.create('Note', { title: 'Local stale insert' }, 'Note-conflict-control');
+        });
+      } catch (err) {
+        if (!reachedWriteC) throw err;
+        conflictControlErr = err;
+      }
+      expect(isEarsError(conflictControlErr)).toBe(true);
+      expect((conflictControlErr as EarsError).code).toBe('WRITE_CONFLICT');
+    },
+  );
 });
 
 // ===========================================================================
@@ -1375,29 +1542,83 @@ describe('apack contract: open report and unreadable files (apack-host/src/datab
   });
 
   owed(
-    'populates openReport.restored.sequence when crash recovery rolls back an unsynced journal tail (api-decisions.md §4)',
+    'populates openReport.restored.sequence with recovered commit sequence on torn hardwood journal tail and clears restored after a shorter subsequent write + clean close (api-decisions.md §4)',
     () => {
+      const snapshotSegments = (dbDir: string): Map<string, Buffer> => {
+        const out = new Map<string, Buffer>();
+        for (const name of fs.readdirSync(dbDir).filter((n) => HARDWOOD_JOURNAL_RE.test(n)).sort()) {
+          out.set(name, fs.readFileSync(path.join(dbDir, name)));
+        }
+        return out;
+      };
+
+      /** Walks hardwood's `u32` LE record framing from byte 44 to find the exact live tail offset. */
+      const findRecordTailOffset = (buf: Buffer): number => {
+        let at = HARDWOOD_SEGMENT_HEADER_BYTES;
+        while (at + 4 <= buf.length) {
+          const len = buf.readUInt32LE(at);
+          if (len < HARDWOOD_RECORD_MIN_BYTES || len > HARDWOOD_RECORD_MAX_BYTES || at + len > buf.length) {
+            break;
+          }
+          at += len;
+        }
+        return at;
+      };
+
       const dir = makeTempDir('elmdb-contract-open-report-recovery-');
       const db1 = openDatabase({ path: dir, schema: apackContractSchema });
       openedDbs.push(db1);
       const eng1 = createEarsEngine({ database: db1 });
-      eng1.create('Note', { title: 'Durable' }, 'Note-durable');
-      const durableSeq = eng1.lastCommit();
+      const durableReceipt = eng1.transactWithReceipt(
+        () => {
+          eng1.create('Note', { title: 'Durable' }, 'Note-durable');
+        },
+        { waitDurable: true },
+      );
+      expect(durableReceipt.durable).toBe(true);
+      expect(typeof durableReceipt.seq).toBe('number');
+      const durableSeq = durableReceipt.seq as number;
+
+      // Hardwood pre-allocates `journal-{number:016x}` segments filled with trailing zeros past `tail`
+      // (`crates/kernel/src/journal.rs`, `make`). Walk the exact `u32` LE record lengths in the live
+      // tail segment after `Note-durable` (eliminating any `len % 256 === 0` byte-diff off-by-1),
+      // write a longer `Note-torn` record, close, and tear `Note-torn`'s valid-length record in place
+      // (CRC32C + trailing half) so recovery exercises `Record::read` CRC32C rejection.
+      const beforeSegments = snapshotSegments(dir);
+      assertOwed(
+        beforeSegments.size > 0,
+        'hardwood journal-0000000000000000 segments are not present yet on v2 LMDB',
+      );
+      expect(eng1.lastCommit()).toBe(durableSeq);
+
+      eng1.create('Note', { title: 'Unsynced torn tail', body: 'x'.repeat(256) }, 'Note-torn');
       db1.close();
 
-      // Append an unsynced/torn tail byte sequence to hardwood's journal so reopening rolls back
-      // the torn tail and surfaces `openReport.restored.sequence` (prevents promoting on a bare `{}`).
-      const journalFile = fs
-        .readdirSync(dir)
-        .filter((name) => name.startsWith('journal') || name.startsWith('wal'))
-        .sort()
-        .at(-1);
-      assertOwed(
-        journalFile !== undefined,
-        'hardwood journal files are not present yet on v2 LMDB',
-      );
-      const journalPath = path.join(dir, journalFile as string);
-      fs.appendFileSync(journalPath, Buffer.alloc(64, 0xaa));
+      const afterSegments = snapshotSegments(dir);
+      let tornTarget: { readonly file: string; readonly offset: number; readonly len: number; readonly buf: Buffer } | undefined;
+      for (const [name, afterBuf] of afterSegments) {
+        const beforeBuf = beforeSegments.get(name);
+        const exactTail = beforeBuf ? findRecordTailOffset(beforeBuf) : HARDWOOD_SEGMENT_HEADER_BYTES;
+        if (exactTail + 4 <= afterBuf.length) {
+          const nextLen = afterBuf.readUInt32LE(exactTail);
+          if (
+            nextLen >= HARDWOOD_RECORD_MIN_BYTES &&
+            nextLen <= HARDWOOD_RECORD_MAX_BYTES &&
+            exactTail + nextLen <= afterBuf.length
+          ) {
+            tornTarget = { file: name, offset: exactTail, len: nextLen, buf: afterBuf };
+            break;
+          }
+        }
+      }
+      expect(tornTarget).toBeDefined();
+      const tornBuf = Buffer.from(tornTarget!.buf);
+      // Tear the valid-length record in place: flip CRC32C at `offset + 4` and zero the trailing half
+      // so `Reading::whole` accepts `len` and `Record::read` rejects the torn payload/checksum.
+      tornBuf[tornTarget!.offset + 4] = (tornBuf[tornTarget!.offset + 4]! ^ 0xff) & 0xff;
+      const halfStart = tornTarget!.offset + Math.max(8, Math.floor(tornTarget!.len / 2));
+      tornBuf.fill(0x00, halfStart, tornTarget!.offset + tornTarget!.len);
+      fs.writeFileSync(path.join(dir, tornTarget!.file), tornBuf);
 
       const db2 = openDatabase({ path: dir });
       openedDbs.push(db2);
@@ -1405,6 +1626,109 @@ describe('apack contract: open report and unreadable files (apack-host/src/datab
       expect(report2.restored).toBeTruthy();
       expect(typeof report2.restored?.sequence).toBe('number');
       expect(report2.restored?.sequence).toBe(durableSeq);
+
+      const eng2 = createEarsEngine({ database: db2 });
+      expect(eng2.get('Note-durable')?.fields['title']).toBe('Durable');
+      expect(eng2.get('Note-torn')).toBeNull();
+
+      // Write a SHORTER commit than the 256B torn record, close cleanly, and reopen:
+      // dead tail remnants past the new shorter tail must NOT falsely re-trigger `openReport.restored`.
+      eng2.create('Note', { title: 'ok' }, 'Note-after');
+      db2.close();
+
+      const db3 = openDatabase({ path: dir });
+      openedDbs.push(db3);
+      const report3 = db3.openReport;
+      expect(report3.restored).toBeFalsy();
+      const eng3 = createEarsEngine({ database: db3 });
+      expect(eng3.get('Note-durable')?.fields['title']).toBe('Durable');
+      expect(eng3.get('Note-after')?.fields['title']).toBe('ok');
+      expect(eng3.get('Note-torn')).toBeNull();
+    },
+  );
+
+  owed(
+    'refuses corrupted hardwood journal segment header, data header checksum, or mismatched DB ID with CORRUPTED without mutating files under readOnly and read-write opens (api-decisions.md §4)',
+    () => {
+      const snapshotAllFiles = (dbDir: string): Map<string, Buffer> => {
+        const out = new Map<string, Buffer>();
+        for (const name of fs.readdirSync(dbDir).sort()) {
+          const full = path.join(dbDir, name);
+          if (fs.statSync(full).isFile()) {
+            out.set(name, fs.readFileSync(full));
+          }
+        }
+        return out;
+      };
+
+      const expectCorruptedAndUnchanged = (dbDir: string, readOnly: boolean): void => {
+        const before = snapshotAllFiles(dbDir);
+        let caught: unknown;
+        try {
+          const db = openDatabase({ path: dbDir, readOnly });
+          openedDbs.push(db);
+        } catch (err) {
+          caught = err;
+        }
+        expect(isEarsError(caught)).toBe(true);
+        expect((caught as EarsError).code).toBe('CORRUPTED');
+        const after = snapshotAllFiles(dbDir);
+        expect([...after.keys()]).toEqual([...before.keys()]);
+        for (const [name, buf] of before) {
+          expect(after.get(name)?.equals(buf)).toBe(true);
+        }
+      };
+
+      // Case 1: Corrupting a hardwood journal segment's 44-byte header CRC32C (`bytes[40..44]`)
+      // must fail closed with CORRUPTED rather than opening empty or reporting a torn tail.
+      const dirBadSeg = makeTempDir('elmdb-contract-corrupt-journal-hdr-');
+      const dbSeg = openDatabase({ path: dirBadSeg, schema: apackContractSchema });
+      openedDbs.push(dbSeg);
+      createEarsEngine({ database: dbSeg }).create('Note', { title: 'Intact' }, 'Note-1');
+      dbSeg.close();
+
+      const segName = fs.readdirSync(dirBadSeg).filter((n) => HARDWOOD_JOURNAL_RE.test(n)).sort()[0];
+      assertOwed(segName !== undefined, 'hardwood journal segment files are not present yet on v2 LMDB');
+      const segPath = path.join(dirBadSeg, segName as string);
+      const segBytes = fs.readFileSync(segPath);
+      segBytes[40] = (segBytes[40]! ^ 0xff) & 0xff;
+      fs.writeFileSync(segPath, segBytes);
+      expectCorruptedAndUnchanged(dirBadSeg, true);
+      expectCorruptedAndUnchanged(dirBadSeg, false);
+
+      // Case 2: Corrupting the hardwood `data` file's 36-byte header CRC32C (`bytes[32..36]`)
+      // while preserving the 8-byte `hardwood` magic must fail closed with CORRUPTED (distinct from NOT_A_DATABASE)
+      // and never clobber existing journal files.
+      const dirBadData = makeTempDir('elmdb-contract-corrupt-data-hdr-');
+      const dbData = openDatabase({ path: dirBadData, schema: apackContractSchema });
+      openedDbs.push(dbData);
+      createEarsEngine({ database: dbData }).create('Note', { title: 'Intact' }, 'Note-2');
+      dbData.close();
+
+      const dataPath = path.join(dirBadData, 'data');
+      assertOwed(fs.existsSync(dataPath), 'hardwood data file is not present yet on v2 LMDB');
+      const dataBytes = fs.readFileSync(dataPath);
+      dataBytes[32] = (dataBytes[32]! ^ 0xff) & 0xff;
+      fs.writeFileSync(dataPath, dataBytes);
+      expectCorruptedAndUnchanged(dirBadData, true);
+      expectCorruptedAndUnchanged(dirBadData, false);
+
+      // Case 3 (`Error::OtherDatabase`): Swapping `data` from a different hardwood database beside
+      // this database's `journal-*` must fail closed with CORRUPTED (replacing v1's `notBorneOut`).
+      const dirDbA = makeTempDir('elmdb-contract-mismatch-a-');
+      const dirDbB = makeTempDir('elmdb-contract-mismatch-b-');
+      const dbA = openDatabase({ path: dirDbA, schema: apackContractSchema });
+      openedDbs.push(dbA);
+      createEarsEngine({ database: dbA }).create('Note', { title: 'A' }, 'Note-a');
+      dbA.close();
+      const dbB = openDatabase({ path: dirDbB, schema: apackContractSchema });
+      openedDbs.push(dbB);
+      createEarsEngine({ database: dbB }).create('Note', { title: 'B' }, 'Note-b');
+      dbB.close();
+
+      fs.copyFileSync(path.join(dirDbB, 'data'), path.join(dirDbA, 'data'));
+      expectCorruptedAndUnchanged(dirDbA, true);
+      expectCorruptedAndUnchanged(dirDbA, false);
     },
   );
 });
