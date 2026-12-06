@@ -117,9 +117,33 @@ interface ChangeFeedAdmin {
   changedSince(types: readonly string[], position: ChangedPosition, limit: number): ChangedEntities;
 }
 
+interface CursorValue {
+  readonly position: ChangedPosition | 'thisCommit';
+  readonly pass?: number | 'thisCommit';
+  readonly version: number;
+}
+
+interface CursorAdvanceInput {
+  readonly position: ChangedPosition | 'thisCommit' | 'readsFrom';
+  readonly pass?: number | 'thisCommit' | 'readsFrom';
+  readonly version: number;
+}
+
+/**
+ * Opaque branded, deeply frozen, unit-scoped read receipt returned by `admin.cursor(name)` (api-decisions.md §14).
+ * Uses a private-brand abstract class (matching `BatchSlot`) so it passes `tsc --declaration` and
+ * API Extractor (`ae-forgotten-export`) without leaking a forgeable symbol, and always returns a
+ * token even when absent (`value === undefined`).
+ */
+declare abstract class CursorToken {
+  private readonly __cursorTokenBrand: 'CursorToken';
+  readonly name: string;
+  readonly value: CursorValue | undefined;
+}
+
 interface CursorAdmin {
-  cursor(name: string): unknown;
-  advanceCursor(name: string, value: unknown): void;
+  cursor(name: string): CursorToken;
+  advanceCursor(token: CursorToken, value: CursorAdvanceInput): void;
   resetCursor(name: string): void;
 }
 
@@ -489,7 +513,7 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
     unsub();
   });
 
-  owed('stores, CAS-advances, and resets structured projection cursors atomically inside the write unit', () => {
+  owed('stores, CAS-advances, and resets structured projection cursors atomically via typed CursorToken', () => {
     const dir = makeTempDir('elmdb-contract-cursor-');
     const engine = openEngine({ path: dir, schema: apackContractSchema, crossProcessWake: false });
     openedEngines.push(engine);
@@ -497,66 +521,249 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
     const cursor = requireMethod<CursorAdmin['cursor']>(
       engine.admin,
       'cursor',
-      'v3 renames checkpoint(name) to cursor(name) so projections read structured feed cursors without colliding with hardwood checkpoints',
+      'v3 renames checkpoint(name) to cursor(name): CursorToken so projections read structured feed cursors without colliding with hardwood checkpoints',
     );
     const advanceCursor = requireMethod<CursorAdmin['advanceCursor']>(
       engine.admin,
       'advanceCursor',
-      'v3 persists cursor advances via hardwood Tx::advance CAS atomically in the same unit as derived writes',
+      'v3 consumes a CursorToken to persist cursor advances via hardwood Tx::advance CAS atomically in the same unit as derived writes',
     );
-    requireMethod<CursorAdmin['resetCursor']>(
+    const resetCursor = requireMethod<CursorAdmin['resetCursor']>(
       engine.admin,
       'resetCursor',
       'v3 exposes explicit resetCursor(name) backed by hardwood cursor delete',
     );
 
-    // Seed two real commits so cursor advances target real sequences in hardwood's history
+    const expectEarsCode = (code: string, fn: () => void): void => {
+      let caught: unknown;
+      try {
+        fn();
+      } catch (err) {
+        caught = err;
+      }
+      expect(isEarsError(caught)).toBe(true);
+      expect((caught as EarsError).code).toBe(code);
+    };
+    const expectInvalidArgument = (fn: () => void): void => expectEarsCode('INVALID_ARGUMENT', fn);
+
+    // Seed three real commits so cursor advances target real sequences in hardwood's history
     // (synthesized sequences like `1` are not in history and fail Tx::advance with NotInHistory -> CURSOR_MOVED).
     engine.create('Collection', { name: 'Seed 1' }, 'Collection-1');
-    const seq1 = engine.admin.stats().commitSeq;
+    const seq1 = engine.lastCommit();
     engine.create('Collection', { name: 'Seed 2' }, 'Collection-2');
-    const seq2 = engine.admin.stats().commitSeq;
+    const seq2 = engine.lastCommit();
+    engine.create('Collection', { name: 'Seed 3' }, 'Collection-3');
+    const seq3 = engine.lastCommit();
 
     const name = 'projection:test/derived';
-    expect(cursor(name)).toBeUndefined();
+    const otherName = 'projection:test/sibling';
+    const outsideToken = cursor(name);
+    expect(outsideToken.name).toBe(name);
+    expect(outsideToken.value).toBeUndefined();
+    expect(Object.isFrozen(outsideToken)).toBe(true);
 
-    // Blind advanceCursor without reading cursor(name) earlier in the same unit is refused (api-decisions.md §14).
-    expect(() =>
+    // Compile-time + runtime enforcement (api-decisions.md §14):
+    // 1. Passing a raw string name instead of a CursorToken fails TypeScript compilation AND throws INVALID_ARGUMENT.
+    expectInvalidArgument(() => {
       engine.transact(() => {
-        advanceCursor(name, { position: { sequence: seq1 }, version: 1 });
-      }),
-    ).toThrow(EarsError);
-    try {
-      engine.transact(() => {
+        // @ts-expect-error raw cursor name must not be accepted by advanceCursor(token, value)
         advanceCursor(name, { position: { sequence: seq1 }, version: 1 });
       });
-    } catch (err) {
-      expect(isEarsError(err)).toBe(true);
-      expect((err as EarsError).code).toBe('INVALID_ARGUMENT');
-    }
-
-    // Reading cursor(name) earlier in the unit binds `after` for CAS advance in the same commit as derived rows.
-    engine.transact(() => {
-      expect(cursor(name)).toBeUndefined();
-      engine.create('DerivedSummary', { sourceId: 'Collection-1', label: 'ok' }, 'DerivedSummary-1');
-      advanceCursor(name, { position: { sequence: seq1 }, version: 1 });
-      expect(cursor(name)).toEqual({ position: { sequence: seq1 }, version: 1 });
     });
 
-    // Rolling back a unit rolls back both the cursor advance and derived rows.
+    // 2. Passing a forged plain object `{ name, value }` fails TypeScript compilation AND throws INVALID_ARGUMENT.
+    expectInvalidArgument(() => {
+      engine.transact(() => {
+        // @ts-expect-error forged plain object lacks CursorToken private class brand
+        advanceCursor({ name, value: undefined }, { position: { sequence: seq1 }, version: 1 });
+      });
+    });
+
+    // 3. Calling advanceCursor outside any active unit immediately throws INVALID_ARGUMENT without opening a write.
+    expectInvalidArgument(() => {
+      advanceCursor(outsideToken, { position: { sequence: seq1 }, version: 1 });
+    });
+
+    // 4. Passing a CursorToken read outside any active unit into transact() throws INVALID_ARGUMENT.
+    expectInvalidArgument(() => {
+      engine.transact(() => {
+        advanceCursor(outsideToken, { position: { sequence: seq1 }, version: 1 });
+      });
+    });
+
+    // 5. Reading cursor(name) inside the unit mints a frozen, WeakMap-backed CursorToken (`value === undefined`
+    //    for initial create -> `after: None`); verifies anti-tampering (spread/Object.create), sibling-token
+    //    invalidation, and multi-cursor isolation.
+    let staleFromEarlierUnit!: CursorToken;
+    engine.transact(() => {
+      const tok1 = cursor(name);
+      const tok2 = cursor(name); // sibling token for the same cursor
+      const otherTok = cursor(otherName); // independent cursor
+      staleFromEarlierUnit = tok1;
+      expect(tok1.name).toBe(name);
+      expect(tok1.value).toBeUndefined();
+      expect(Object.isFrozen(tok1)).toBe(true);
+
+      // Clones, prototype-delegated copies, and Proxy wrappers must fail private WeakMap lookup with INVALID_ARGUMENT.
+      expectInvalidArgument(() => {
+        advanceCursor({ ...tok1 } as unknown as CursorToken, { position: { sequence: seq1 }, version: 1 });
+      });
+      expectInvalidArgument(() => {
+        advanceCursor(Object.create(tok1) as CursorToken, { position: { sequence: seq1 }, version: 1 });
+      });
+      expectInvalidArgument(() => {
+        advanceCursor(new Proxy(tok1, {}), { position: { sequence: seq1 }, version: 1 });
+      });
+
+      engine.create('DerivedSummary', { sourceId: 'Collection-1', label: 'ok' }, 'DerivedSummary-1');
+      advanceCursor(tok1, { position: { sequence: seq1 }, version: 1 });
+
+      // Linear consumption + sibling invalidation: BOTH tok1 AND tok2 must throw INVALID_ARGUMENT.
+      expectInvalidArgument(() => {
+        advanceCursor(tok1, { position: { sequence: seq2 }, version: 1 });
+      });
+      expectInvalidArgument(() => {
+        advanceCursor(tok2, { position: { sequence: seq2 }, version: 1 });
+      });
+
+      // Multi-cursor isolation: advancing `name` must not invalidate `otherName`'s token.
+      advanceCursor(otherTok, { position: { sequence: seq1 }, version: 1 });
+      expect(cursor(otherName).value).toEqual({ position: { sequence: seq1 }, version: 1 });
+
+      const afterAdv = cursor(name);
+      expect(afterAdv.value).toEqual({ position: { sequence: seq1 }, version: 1 });
+      expect(Object.isFrozen(afterAdv.value)).toBe(true);
+      expect(Object.isFrozen(afterAdv.value?.position)).toBe(true);
+    });
+
+    // 6. Reusing a CursorToken minted in an earlier committed unit throws INVALID_ARGUMENT.
+    expectInvalidArgument(() => {
+      engine.transact(() => {
+        advanceCursor(staleFromEarlierUnit, { position: { sequence: seq2 }, version: 1 });
+      });
+    });
+
+    // 7. Non-vacuous live cross-engine token rejection: two fresh engines both on unit #1 (`stateId = 0`)
+    //    with `engB.transact` nested inside active `engA.transact` so `engineHandleId` is the sole discriminator.
+    const engADir = makeTempDir('elmdb-contract-cursor-eng-a-');
+    const engBDir = makeTempDir('elmdb-contract-cursor-eng-b-');
+    const engA = openEngine({ path: engADir, schema: apackContractSchema, crossProcessWake: false });
+    const engB = openEngine({ path: engBDir, schema: apackContractSchema, crossProcessWake: false });
+    openedEngines.push(engA, engB);
+    engB.create('Collection', { name: 'B1' }, 'Collection-b1');
+    const seqB = engB.lastCommit();
+    const cursorA = requireMethod<CursorAdmin['cursor']>(engA.admin, 'cursor', 'engA exposes cursor(name)');
+    const advanceCursorB = requireMethod<CursorAdmin['advanceCursor']>(
+      engB.admin,
+      'advanceCursor',
+      'engB exposes advanceCursor(token, value)',
+    );
+    engA.transact(() => {
+      const foreignToken = cursorA(name);
+      expectInvalidArgument(() => {
+        engB.transact(() => {
+          advanceCursorB(foreignToken, { position: { sequence: seqB }, version: 1 });
+        });
+      });
+    });
+
+    // 8. Nested savepoint semantics (ABA-free rollback + committed inner savepoint + nested RO transact):
+    engine.transact(() => {
+      const outerTok = cursor(name);
+      expect(outerTok.value).toEqual({ position: { sequence: seq1 }, version: 1 });
+      let rolledBackInnerTok!: CursorToken;
+      expect(() =>
+        engine.transact(() => {
+          advanceCursor(outerTok, { position: { sequence: seq2 }, version: 1 });
+          rolledBackInnerTok = cursor(name);
+          expect(rolledBackInnerTok.value).toEqual({ position: { sequence: seq2 }, version: 1 });
+          throw new Error('rollback inner cursor advance');
+        }),
+      ).toThrow('rollback inner cursor advance');
+
+      expectInvalidArgument(() => {
+        advanceCursor(rolledBackInnerTok, { position: { sequence: seq3 }, version: 1 });
+      });
+      // Outer token is valid again because savepoint rollback restored `cursorSlots[name].stateId`.
+      advanceCursor(outerTok, { position: { sequence: seq2 }, version: 1 });
+      // ABA regression check: `nextCursorStateId` is monotonic (never rolled back), so `rolledBackInnerTok`
+      // MUST remain dead even after `outerTok` advances again!
+      expectInvalidArgument(() => {
+        advanceCursor(rolledBackInnerTok, { position: { sequence: seq3 }, version: 1 });
+      });
+
+      // Committed inner savepoint keeps outer token invalid while its own read token remains valid in outer unit.
+      const preInnerTok = cursor(name);
+      const innerReadTok = engine.transact(() => {
+        advanceCursor(preInnerTok, { position: { sequence: seq3 }, version: 1 });
+        return cursor(name);
+      });
+      expectInvalidArgument(() => {
+        advanceCursor(preInnerTok, { position: { sequence: seq3 }, version: 1 });
+      });
+      // Nested read-only transact shares the outermost unitId, so tokens minted there stay valid in outer unit.
+      const nestedRoTok = engine.transact(() => cursor(name));
+      expect(innerReadTok.value).toEqual({ position: { sequence: seq3 }, version: 1 });
+      expect(nestedRoTok.value).toEqual({ position: { sequence: seq3 }, version: 1 });
+      advanceCursor(nestedRoTok, { position: { sequence: seq3 }, version: 2 });
+      expectInvalidArgument(() => {
+        advanceCursor(innerReadTok, { position: { sequence: seq3 }, version: 3 });
+      });
+    });
+    expect(cursor(name).value).toEqual({ position: { sequence: seq3 }, version: 2 });
+
+    // 9. `resetCursor(name)` invalidates live tokens, rolls back cleanly in savepoints, and works standalone.
+    engine.transact(() => {
+      const tok = cursor(name);
+      expect(() =>
+        engine.transact(() => {
+          resetCursor(name);
+          expect(cursor(name).value).toBeUndefined();
+          expectInvalidArgument(() => {
+            advanceCursor(tok, { position: { sequence: seq3 }, version: 3 });
+          });
+          throw new Error('rollback resetCursor');
+        }),
+      ).toThrow('rollback resetCursor');
+      // After savepoint rollback of resetCursor, `tok` is valid again and cursor value is restored.
+      expect(cursor(name).value).toEqual({ position: { sequence: seq3 }, version: 2 });
+      advanceCursor(tok, { position: { sequence: seq3 }, version: 3 });
+    });
+    expect(cursor(name).value).toEqual({ position: { sequence: seq3 }, version: 3 });
+
+    // Rolling back an outer unit rolls back both the cursor advance and derived rows.
     expect(() =>
       engine.transact(() => {
-        expect(cursor(name)).toEqual({ position: { sequence: seq1 }, version: 1 });
-        engine.create('DerivedSummary', { sourceId: 'Collection-2', label: 'rolled-back' }, 'DerivedSummary-2');
-        advanceCursor(name, { position: { sequence: seq2 }, version: 1 });
+        const tok = cursor(name);
+        expect(tok.value).toEqual({ position: { sequence: seq3 }, version: 3 });
+        engine.create('DerivedSummary', { sourceId: 'Collection-3', label: 'rolled-back' }, 'DerivedSummary-3');
+        advanceCursor(tok, { position: { sequence: seq3 }, version: 4 });
         throw new Error('abort cursor update');
       }),
     ).toThrow('abort cursor update');
-    expect(engine.get('DerivedSummary-2')).toBeNull();
-    expect(cursor(name)).toEqual({ position: { sequence: seq1 }, version: 1 });
+    expect(engine.get('DerivedSummary-3')).toBeNull();
+    expect(cursor(name).value).toEqual({ position: { sequence: seq3 }, version: 3 });
 
-    // Persists across close and reopen, and resetCursor clears it cleanly.
+    // 10. Read-only handle: `cursor(name)` works, while `advanceCursor(tok, ...)` throws READ_ONLY (not INVALID_ARGUMENT).
     engine.admin.close();
+    const roEngine = openEngine({ path: dir, readOnly: true, crossProcessWake: false });
+    openedEngines.push(roEngine);
+    const roCursor = requireMethod<CursorAdmin['cursor']>(roEngine.admin, 'cursor', 'readOnly engine reads cursors');
+    const roAdvance = requireMethod<CursorAdmin['advanceCursor']>(
+      roEngine.admin,
+      'advanceCursor',
+      'readOnly engine exposes advanceCursor',
+    );
+    expect(roCursor(name).value).toEqual({ position: { sequence: seq3 }, version: 3 });
+    expectEarsCode('READ_ONLY', () => {
+      roEngine.transact(() => {
+        const tok = roCursor(name);
+        roAdvance(tok, { position: { sequence: seq3 }, version: 4 });
+      });
+    });
+    roEngine.admin.close();
+
+    // Persists across close and reopen, and standalone resetCursor(name) clears it cleanly.
     const reopened = openEngine({ path: dir, crossProcessWake: false });
     openedEngines.push(reopened);
     const readReopened = requireMethod<CursorAdmin['cursor']>(
@@ -569,11 +776,9 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
       'resetCursor',
       'reopened engine resets persisted cursors',
     );
-    expect(readReopened(name)).toEqual({ position: { sequence: seq1 }, version: 1 });
-    reopened.transact(() => {
-      resetReopened(name);
-    });
-    expect(readReopened(name)).toBeUndefined();
+    expect(readReopened(name).value).toEqual({ position: { sequence: seq3 }, version: 3 });
+    resetReopened(name);
+    expect(readReopened(name).value).toBeUndefined();
   });
 
   owed(
@@ -1644,47 +1849,120 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
   });
 
   owed(
-    'supports symbolic thisCommit and readsFrom cursor targets on position and pass without exposing provisional seqs (api-decisions.md §14)',
+    'supports symbolic thisCommit and readsFrom cursor targets on position and pass with non-leaking read-back, savepoints, resetCursor, and multi-round beforeCommit cascades (api-decisions.md §14)',
     () => {
       const handle = temps.open({ schema: apackContractSchema });
       const engine = createEarsEngine({ database: handle.database });
       const cursor = requireMethod<CursorAdmin['cursor']>(
         engine.admin,
         'cursor',
-        'v3 exposes admin.cursor(name)',
+        'v3 exposes admin.cursor(name): CursorToken',
       );
-      const advanceCursor = requireMethod<
-        (
-          name: string,
-          value: {
-            readonly position: ChangedPosition | 'thisCommit' | 'readsFrom';
-            readonly pass?: number | 'thisCommit' | 'readsFrom';
-            readonly version: number;
-          },
-        ) => void
-      >(
+      const advanceCursor = requireMethod<CursorAdmin['advanceCursor']>(
         engine.admin,
         'advanceCursor',
-        'v3 supports symbolic thisCommit and readsFrom cursor targets on position and pass',
+        'v3 supports symbolic thisCommit and readsFrom cursor targets on position and pass via CursorToken',
+      );
+      const resetCursor = requireMethod<CursorAdmin['resetCursor']>(
+        engine.admin,
+        'resetCursor',
+        'v3 exposes resetCursor(name) clearing pending thisCommit state',
+      );
+      const changedSince = requireMethod<ChangeFeedAdmin['changedSince']>(
+        engine.admin,
+        'changedSince',
+        'v3 exposes changedSince(types, position, limit) accepting concrete ChangedPosition',
       );
       const name = 'projection:test/symbolic';
       const receipt = engine.transactWithReceipt(() => {
-        expect(cursor(name)).toBeUndefined();
+        const tok = cursor(name);
+        expect(tok.value).toBeUndefined();
         engine.create('Note', { title: 'Sym' }, 'Note-sym-1');
-        advanceCursor(name, { position: 'thisCommit', version: 1 });
-        // Same-unit read-back after 'thisCommit' must be refused so no provisional seq leaks to JS.
-        expect(() => cursor(name)).toThrow(EarsError);
+        advanceCursor(tok, { position: 'thisCommit', version: 1 });
+
+        // Same-unit read-back after 'thisCommit' returns the symbolic sentinel (never a provisional integer)
+        // and TypeScript refuses passing it directly into changedSince without narrowing !== 'thisCommit'.
+        const pendingTok = cursor(name);
+        expect(pendingTok.value).toEqual({ position: 'thisCommit', version: 1 });
+        if (pendingTok.value && pendingTok.value.position !== 'thisCommit') {
+          changedSince(['Note'], pendingTok.value.position, 10);
+        }
+        if (pendingTok.value) {
+          const checkCompileError = (): void => {
+            // @ts-expect-error symbolic 'thisCommit' position must be narrowed before calling changedSince
+            changedSince(['Note'], pendingTok.value!.position, 10);
+          };
+          expect(typeof checkCompileError).toBe('function');
+        }
       });
       expect(typeof receipt.seq).toBe('number');
-      expect(cursor(name)).toEqual({ position: { sequence: receipt.seq }, version: 1 });
+      expect(cursor(name).value).toEqual({ position: { sequence: receipt.seq }, version: 1 });
+
+      // Savepoint-scoped 'thisCommit' rollback + committed inner savepoint + resetCursor clearing 'thisCommit'.
+      const receipt2 = engine.transactWithReceipt(() => {
+        const outerTok = cursor(name);
+        expect(() =>
+          engine.transact(() => {
+            advanceCursor(outerTok, { position: { sequence: 0 }, pass: 'thisCommit', version: 2 });
+            expect(cursor(name).value).toEqual({ position: { sequence: 0 }, pass: 'thisCommit', version: 2 });
+            throw new Error('rollback inner thisCommit');
+          }),
+        ).toThrow('rollback inner thisCommit');
+        // Rollback clears pending 'thisCommit' read-back and restores prior value + outerTok validity.
+        expect(cursor(name).value).toEqual({ position: { sequence: receipt.seq }, version: 1 });
+
+        // Committed inner savepoint preserves 'thisCommit' for outer read-back and finalization.
+        engine.transact(() => {
+          advanceCursor(outerTok, { position: { sequence: 0 }, pass: 'thisCommit', version: 2 });
+        });
+        expect(cursor(name).value).toEqual({ position: { sequence: 0 }, pass: 'thisCommit', version: 2 });
+
+        // resetCursor clears pending 'thisCommit' so commit does not resurrect the deleted cursor.
+        const tempName = 'projection:test/temp-reset';
+        const tempTok = cursor(tempName);
+        advanceCursor(tempTok, { position: 'thisCommit', version: 1 });
+        expect(cursor(tempName).value).toEqual({ position: 'thisCommit', version: 1 });
+        resetCursor(tempName);
+        expect(cursor(tempName).value).toBeUndefined();
+      });
+      expect(cursor(name).value).toEqual({ position: { sequence: 0 }, pass: receipt2.seq, version: 2 });
+      expect(cursor('projection:test/temp-reset').value).toBeUndefined();
 
       // Multi-chunk full rebuild start places `pass: 'readsFrom'` and keeps `position: { sequence: 0 }`.
-      const beforePass = engine.admin.stats().commitSeq;
+      const beforePass = engine.lastCommit();
       engine.transact(() => {
-        expect(cursor(name)).toEqual({ position: { sequence: receipt.seq }, version: 1 });
-        advanceCursor(name, { position: { sequence: 0 }, pass: 'readsFrom', version: 2 });
+        const tok = cursor(name);
+        expect(tok.value).toEqual({ position: { sequence: 0 }, pass: receipt2.seq, version: 2 });
+        advanceCursor(tok, { position: { sequence: 0 }, pass: 'readsFrom', version: 3 });
       });
-      expect(cursor(name)).toEqual({ position: { sequence: 0 }, pass: beforePass, version: 2 });
+      expect(cursor(name).value).toEqual({ position: { sequence: 0 }, pass: beforePass, version: 3 });
+
+      // Standalone single-op write invoking a multi-round beforeCommit cascade (txnDepth === 0, hookDepth === 1):
+      // Round 1 advances to 'thisCommit' and triggers Round 2; Round 2 observes symbolic 'thisCommit' without crashing.
+      const cascadeName = 'projection:test/before-commit-cascade';
+      let rounds = 0;
+      let sawSymbolicInRound2 = false;
+      const unsub = engine.beforeCommit(['Note'], () => {
+        rounds++;
+        const tok = cursor(cascadeName);
+        if (tok.value?.position === 'thisCommit') {
+          sawSymbolicInRound2 = true;
+          return;
+        }
+        advanceCursor(tok, { position: 'thisCommit', version: 1 });
+        if (rounds === 1) {
+          engine.create('Note', { title: 'Cascade round 2' }, 'Note-sym-cascade');
+        }
+      });
+      try {
+        engine.create('Note', { title: 'Standalone trigger' }, 'Note-sym-standalone');
+      } finally {
+        unsub();
+      }
+      const afterCascadeSeq = engine.lastCommit();
+      expect(rounds).toBe(2);
+      expect(sawSymbolicInRound2).toBe(true);
+      expect(cursor(cascadeName).value).toEqual({ position: { sequence: afterCascadeSeq }, version: 1 });
     },
   );
 
