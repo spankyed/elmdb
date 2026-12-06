@@ -112,6 +112,10 @@ Decisions for every consumer-facing API where `elmdb` v2 (`feat/elmdb-v2` @ `999
     - `Malformed::Checksum` / `TooShort` / `PageSize` → `EarsError('CORRUPTED')`
     (Requires hardwood's door to propagate these distinct header errors; see *What v3 Asks of Hardwood's Door* below.)
   - **Mismatched data-file vs. journal database identity:** Hardwood refuses a data file whose 16-byte database ID disagrees with its journal (`hardwood/docs/design.md`, *"The kernel: file, pages and trees — Files"*). `elmdb` maps this unambiguously to **`EarsError('CORRUPTED')`** (one single code, already in `apack-host`'s `UNREADABLE_CODES`), rather than opening with a `notBorneOut` warning.
+  - **Hardwood torn-tail recovery vs. `CORRUPTED` boundary:** Hardwood names journal segments `journal-{number:016x}` (`crates/sys/src/lib.rs`) with a 44-byte CRC32C-checked `Segment` header (`bytes[40..44]`) and pre-allocates each segment to `size` bytes (zero-filled past `tail`). On open:
+    - A clean close stops at `len == 0` zeros past the last whole record (`openReport.restored` omitted/`null`).
+    - A torn/unsynced tail (non-zero/corrupt record bytes starting right at `tail`, or unfinished `Kind::Part` records without a closing `Kind::Commit`) stops replay at the last whole commit, rolls back the torn tail, and populates `openReport.restored = { sequence }` (with durable commits intact).
+    - Damage to a segment header (`Error::NoJournal` / `Error::Segment`), mismatched database ID (`Error::OtherDatabase`), corrupt `data` file header checksum (`bytes[32..36]` → `Malformed::Checksum`), or loss of both checkpoints (`Error::NoCheckpoint`) is **never** treated as a torn tail — it refuses with **`EarsError('CORRUPTED')`**.
   - **Why `acknowledgeRestore()` is dropped:** Hardwood recovers automatically on open with no human acknowledgement gate (`hardwood/docs/design.md`, *"Principles"*, rule 8; `hardwood/docs/elmdb.md`, *"What elmdb needs"*). `openReport.restored` still lets `apack-host/src/database/open.ts` log when crash recovery rolled back an unsynced tail; removing the 3-line `acknowledgeRestore()` / `notBorneOut` branch in `open.ts` deletes an entire LMDB sidecar state machine.
 
 ### 5. Engine and Database Options (Removed Options)
@@ -278,12 +282,12 @@ The complete, authoritative inventory of `elmdb`'s asks of `hardwood`'s public d
 7. **`O(1)` `engine.lastCommit()` (§11):** Reads the committed sequence directly without allocating full `DatabaseStats`.
 8. **`engine.watches.settledAsync()` (§13):** Returns a `Promise<void>` that resolves once pending watch deliveries have settled.
 
-### Remaining `owed(...)` in `apack-contract.spec.ts` (15 specs awaiting hardwood cutover / closure watch)
-1. **`openReport.restored.sequence` (§4):** Populates `openReport.restored.sequence` after unsynced-tail recovery on hardwood.
+### Remaining `owed(...)` in `apack-contract.spec.ts` (17 specs awaiting hardwood cutover / closure watch)
+1. **`openReport.restored.sequence` & `CORRUPTED` matrix (§4):** Populates `openReport.restored.sequence` after in-place unsynced-tail recovery on hardwood's pre-allocated `journal-{number:016x}` segments (preserving durable rows and rolling back torn rows); companion `CORRUPTED` case verifies corrupt `journal-{number:016x}` segment header (`bytes[40..44]`) or corrupt `data` header checksum (`bytes[32..36]`) refuses with `CORRUPTED`.
 2. **`WRONG_FORMAT` (§4):** Probes `hasKnownErrorCode({ code: 'WRONG_FORMAT' })` and verifies that a legacy v2 LMDB directory (`data.mdb`) is refused with `WRONG_FORMAT` without creating a hardwood `data` file beside it.
 3. **Cursors (`CursorToken`), symbolic targets & `changedSince` `complete: false` (§14):** Uses `admin.cursor(name): CursorToken` / `admin.advanceCursor(token, value)` / `admin.resetCursor(name)` advancing to real committed sequences (verifying compile-time opaque-class brand rejection of raw `string` / forged objects and compile-time rejection of passing `'thisCommit'` into `changedSince` via `@ts-expect-error`, deep freeze + `WeakMap` anti-tampering (`{ ...tok }`, `Object.create(tok)`), ABA-free savepoint rollback, committed inner savepoint + nested read-only `transact()`, sibling tokens, multi-cursor isolation, live cross-engine rejection, outside-unit `advanceCursor`, `resetCursor` invalidation + `'thisCommit'` clearing, standalone `beforeCommit` + multi-round cascade with symbolic `'thisCommit'` read-back, and `readOnly: true` `READ_ONLY` refusal), and exercises `complete: false` via `DatabaseOptions.unsafeTestFeedCapSegments` writing past two ~1 MiB journal segments + checkpoint.
 4. **Durability polling & lazy writer (§2):** `admin.durable(seq)` / `waitDurable(seq)` and zero-write lazy writer acquisition.
-5. **Cross-process awareness & live replace fence (§15, §16):** `onFoundElsewhere` / `changedElsewhere`, `replaceWith` / `clear` / `reset`, `replacedElsewhere` / `adoptReplacement`, and `DATA_REPLACED` write fence.
+5. **Cross-process awareness, live replace fence & `DATA_REPLACED > WRITE_CONFLICT` precedence (§15, §16):** `onFoundElsewhere` / `changedElsewhere`, `replaceWith` / `clear` / `reset`, `replacedElsewhere` / `adoptReplacement`, `DATA_REPLACED` write fence, and verifying an in-flight lazy unit hitting read-to-write upgrade refusal after a concurrent `replaceWith` or `reset` surfaces `DATA_REPLACED` (never `WRITE_CONFLICT`) and remains poisoned until adoption.
 6. **Closure-based `engine.watch(read, heard)` + `caughtUp` (§13):** Closure watch subscription delivering `(value, commit)` with per-watch `caughtUp({ soon })` (requires hardwood's `Db::read_tracked`, `Db::changes`, and `Snap::changed_since`).
 
 ### To be added when v3 cutover lands on `hardwood`
@@ -295,5 +299,4 @@ The complete, authoritative inventory of `elmdb`'s asks of `hardwood`'s public d
    - a unit that scanned a range, into which another process then inserts a key, is refused with `WRITE_CONFLICT` at its first write;
    - a unit whose reads another process's commit did not touch commits normally;
    - after a refusal, a later write and the commit in the same unit also refuse (whole-unit poisoning);
-   - reads around the active unit's snapshot inside `transact()` (`queryAsync`, `checkAsync`, `stats`/`dump`/`backup`, and a read through a second `openDatabase()` handle on the same path in the same process) are refused;
-   - a replacement landing while a unit has read data surfaces `DATA_REPLACED` (not `WRITE_CONFLICT`) on upgrade refusal (§16).
+   - reads around the active unit's snapshot inside `transact()` (`queryAsync`, `checkAsync`, `stats`/`dump`/`backup`, and a read through a second `openDatabase()` handle on the same path in the same process) are refused.
