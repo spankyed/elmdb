@@ -28,6 +28,7 @@ pub use commit::{
 };
 pub use ids::{EntityKey, FieldId, FieldMask, IndexId, RelKey, RelKindId, RoleId, TypeId, TypeMask};
 pub use row::{
-    INLINE_BLOB_THRESHOLD, MAX_EXT_ID_BYTES, MAX_INLINE_ROW_BYTES, PackedEdge, PackedRow, RowHeader,
-    resolve_row_fields, resolve_row_fields_parts, resolve_single_field, visit_resolved_row_fields_owned,
+    DecodedFieldRef, INLINE_BLOB_THRESHOLD, MAX_EXT_ID_BYTES, MAX_INLINE_ROW_BYTES, PackedEdge, PackedRow,
+    PackedRowRef, RowHeader, RowHeaderRef, decode_row_header_ref, encode_row_with_reuse, resolve_row_fields,
+    resolve_row_fields_parts, resolve_single_field, visit_resolved_row_fields_owned,
 };

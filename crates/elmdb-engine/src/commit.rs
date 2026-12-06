@@ -14,9 +14,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog::{Cardinality, CompiledSchema, FieldDef, FieldKind, OnDeletePolicy, RawSchema, SchemaDiff};
 use crate::ids::{EntityKey, FieldId, FieldMask, IndexId, RelKey, RelKindId, TypeId, TypeMask};
+#[cfg(test)]
+use crate::row::blob_unchanged;
 use crate::row::{
     MAX_EXT_ID_BYTES, PackedEdge, PackedRow, RowHeader, blob_field_ids_of, blob_key, decode_row, decode_row_header,
-    decode_single_field, encode_row, make_trashed_flags,
+    decode_single_field, encode_row, encode_row_with_reuse, make_trashed_flags,
 };
 
 /// Maximum cascade rounds for `beforeCommit` hooks before aborting with `HookCycleLimit`.
@@ -3031,30 +3033,27 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
         let raw = self
             .txn
             .get(self.engine.dbs.entities, &key.to_ne_bytes())?
-            .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity key {} not found", key.0)))?
-            .to_vec();
-        decode_row(&raw, |fid| Ok(self.txn.get(self.engine.dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned)))
+            .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity key {} not found", key.0)))?;
+        decode_row(raw, |fid| Ok(self.txn.get(self.engine.dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned)))
     }
 
     fn write_row_and_blobs(&mut self, key: EntityKey, old: Option<&PackedRow>, next: &PackedRow) -> Result<()> {
-        let prev_blobs: FxHashSet<FieldId> = if old.is_some() {
-            match self.txn.get(self.engine.dbs.entities, &key.to_ne_bytes())? {
+        let (prev_blobs, enc) = {
+            let old_raw =
+                if old.is_some() { self.txn.get(self.engine.dbs.entities, &key.to_ne_bytes())? } else { None };
+            let prev_blobs: FxHashSet<FieldId> = match old_raw {
                 Some(raw) => blob_field_ids_of(raw)?.into_iter().collect(),
                 None => FxHashSet::default(),
-            }
-        } else {
-            FxHashSet::default()
+            };
+            let enc = encode_row_with_reuse(next, old_raw.zip(old))?;
+            (prev_blobs, enc)
         };
-
-        let enc = encode_row(next)?;
         let new_blob_set: FxHashSet<FieldId> = enc.blob_field_ids.iter().copied().collect();
 
-        // Only rewrite blobs whose value actually changed (exact representation, not unified numeric ==) or newly spilled!
+        // `encode_row_with_reuse` emits only newly spilled or changed blobs (exact representation);
+        // unchanged already-spilled blobs remain untouched in `dbs.blobs`.
         for (fid, blob_bytes) in enc.blobs {
-            let unchanged = old.is_some_and(|o| prev_blobs.contains(&fid) && blob_unchanged(o, next, fid));
-            if !unchanged {
-                self.txn.put(self.engine.dbs.blobs, &blob_key(key, fid), &blob_bytes)?;
-            }
+            self.txn.put(self.engine.dbs.blobs, &blob_key(key, fid), &blob_bytes)?;
         }
         // Delete any previously spilled blobs that are no longer spilled or were unset.
         for old_fid in prev_blobs {
@@ -3681,15 +3680,6 @@ fn open_subdb_ro_or_corrupt<S: KvStore, V: Vfs>(
             format!("incompatible or non-elmdb system sub-DB '{name}': {msg}"),
         )),
         Err(err) => Err(err.into()),
-    }
-}
-
-fn blob_unchanged(old: &PackedRow, next: &PackedRow, fid: FieldId) -> bool {
-    if fid == crate::row::EXTRA_BLOB_FIELD_ID {
-        old.extra.len() == next.extra.len()
-            && old.extra.iter().zip(next.extra.iter()).all(|((k1, v1), (k2, v2))| k1 == k2 && v1.identical_repr(v2))
-    } else {
-        old.fields.get(&fid).zip(next.fields.get(&fid)).is_some_and(|(a, b)| a.identical_repr(b))
     }
 }
 

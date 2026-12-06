@@ -1493,6 +1493,7 @@ fn phase0a_rust_hook_no_rerun_on_map_full_savepoint_panic_guard_and_archived_tie
                 },
             ],
             next_field_id: t0.next_field_id,
+            field_cache: Default::default(),
         }],
         relations: vec![],
         indexes: vec![],
