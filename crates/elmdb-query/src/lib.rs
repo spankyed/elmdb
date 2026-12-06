@@ -9,7 +9,9 @@ pub mod graph;
 pub mod ir;
 pub mod optimizer;
 
-pub use cache::{CachedStrategy, DEFAULT_PLAN_CACHE_CAP, PlanCache, PlanCacheStats, PlanShapeKey};
+pub use cache::{
+    CachedStrategy, DEFAULT_PLAN_CACHE_CAP, OrderPlan, PlanCache, PlanCacheStats, PlanShapeKey, TOP_K_HEAP_THRESHOLD,
+};
 pub use exec::{
     BATCH_SIZE, DEFAULT_MAX_HEAP_BYTES, DEFAULT_MAX_TRAVERSAL_VISITED, ExecBudgets, ExecMode, HitOutput, KeyBatch,
     NoopReadRecorder, ProjectedRow, QueryEngine, QueryOutput, QueryReadRecorder, QueryResult, compare_values_total,

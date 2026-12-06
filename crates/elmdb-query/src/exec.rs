@@ -23,7 +23,7 @@ use levenshtein_automata::{DFA, Distance, LevenshteinAutomatonBuilder, SINK_STAT
 use regex::Regex;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::cache::{PlanCache, PlanCacheStats};
+use crate::cache::{OrderPlan, PlanCache, PlanCacheStats, TOP_K_HEAP_THRESHOLD};
 use crate::graph::{
     CsrCache, CsrCacheKey, CsrGraph, CsrSourceKey, ExactSum, GraphBuildOpts, PprResult, SimilarityCandidates,
     TopoResult, adamic_adar_similar_tracked, jaccard_similar_tracked, leiden_communities, ppr_cancellable,
@@ -33,9 +33,12 @@ use crate::ir::{
     Cursor, EdgeDir, FilterExpr, FuseMethod, GraphAnalyzeSpec, LogicalNode, LogicalPlan, OrderDir, OrderSpec,
     ScoreSpec, SourceSpec, TerminalSpec, TraverseSpec,
 };
+#[cfg(test)]
+use crate::optimizer::find_ready_order_index;
 use crate::optimizer::{
-    CompoundIndexMatch, ExplainPlan, extract_regex_trigrams, find_best_compound_value_index, find_ready_order_index,
-    find_ready_trigram_index, find_ready_value_index, flatten_and, is_index_ready, leapfrog_intersect, optimize_plan,
+    CompoundIndexMatch, ExplainPlan, extract_regex_trigrams, find_best_compound_value_index, find_ready_trigram_index,
+    find_ready_value_index, flatten_and, is_index_ready, leapfrog_intersect, match_compound_value_index_def,
+    optimize_plan, plan_order_slice,
 };
 
 /// L1-cache-resident working batch (`256 * 8 B = 2 KiB` keys + `256 * 8 B = 2 KiB` scores).
@@ -455,6 +458,7 @@ struct ExecCtx<'a, R: KvRead> {
     collators: &'a CollatorCache,
     csr_cache: Option<&'a CsrCache>,
     cached_strategy: Option<&'a crate::cache::CachedStrategy>,
+    order_plan_consumed: bool,
     budgets: ExecBudgets<'a>,
     recorder: &'a mut dyn QueryReadRecorder,
     explain: ExplainPlan,
@@ -506,7 +510,7 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
     /// `cached_strategy` first.
     fn find_ready_value_index_cached(&self, type_id: TypeId, field: FieldId) -> Result<Option<&'a IndexDef>> {
         if let Some(strat) = self.cached_strategy {
-            for idx_id in [strat.chosen_index, strat.use_index_order].into_iter().flatten() {
+            for idx_id in [strat.chosen_index, strat.order_index_id()].into_iter().flatten() {
                 if let Some(def) = self.schema.index_by_id(idx_id)
                     && def.type_id == type_id
                     && matches!(&def.kind, IndexKind::Value { fields, .. } if fields.first() == Some(&field))
@@ -531,13 +535,14 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
     }
 
     /// Resolves a ready `Order` index on `(type_id, field, locale)`, consulting `cached_strategy` first.
+    #[cfg(test)]
     fn find_ready_order_index_cached(
         &self,
         type_id: TypeId,
         field: FieldId,
         locale: &str,
     ) -> Result<Option<&'a IndexDef>> {
-        if let Some(idx_id) = self.cached_strategy.and_then(|s| s.use_index_order)
+        if let Some(idx_id) = self.cached_strategy.and_then(crate::cache::CachedStrategy::order_index_id)
             && let Some(def) = self.schema.index_by_id(idx_id)
             && def.type_id == type_id
             && matches!(&def.kind, IndexKind::Order { field: f, locale: loc } if *f == field && loc == locale)
@@ -766,11 +771,8 @@ impl QueryEngine {
             {
                 explain.chosen_indexes.push(def.name.clone());
             }
-            if let Some(id) = strategy.use_index_order
-                && let Some(def) = schema.index_by_id(id)
-            {
-                explain.order_pushdown = Some(def.name.clone());
-            }
+            // Note: `explain.order_pushdown` is populated from the bound runtime `BoundOrderPlan`
+            // (or `try_covering_rows`) so aux-spillover / stamp fallbacks never leave a stale index name.
             (Some(strategy), explain)
         };
 
@@ -784,6 +786,7 @@ impl QueryEngine {
             collators: &self.collators,
             csr_cache: Some(&self.csr_cache),
             cached_strategy: strategy_opt.as_ref(),
+            order_plan_consumed: false,
             budgets,
             recorder,
             explain,
@@ -1467,7 +1470,7 @@ fn try_covering_rows<R: KvRead>(
 
     // Resolve the covering index and its `[start_inc, end_exc)` byte range.
     let mut defer_topk_record = false;
-    let (slot, db, index_fields, byte_range) = if !conjuncts.is_empty() {
+    let (slot, db, index_name, index_fields, byte_range) = if !conjuncts.is_empty() {
         let Some(m) = find_best_compound_value_index(ctx.txn, &ctx.dbs, ctx.schema, type_id, &conjuncts, order_field)?
         else {
             return Ok(None);
@@ -1482,7 +1485,7 @@ fn try_covering_rows<R: KvRead>(
         if index_has_aux_spillover(ctx, db, &m)? {
             return Ok(None);
         }
-        (m.slot, db, m.index_fields, m.byte_range)
+        (m.slot, db, m.index_name, m.index_fields, m.byte_range)
     } else if let Some(of) = order_field {
         let Some(idx) = find_ready_value_index(ctx.txn, &ctx.dbs, ctx.schema, type_id, of)? else {
             return Ok(None);
@@ -1506,7 +1509,7 @@ fn try_covering_rows<R: KvRead>(
         if !ctx.recorder.is_noop() && limit.is_some() && cap_probe > 0 && cap_probe <= TOP_K_HEAP_THRESHOLD {
             defer_topk_record = true;
         }
-        (idx.slot, db, fields.clone(), Some((vec![0x01], vec![0x02])))
+        (idx.slot, db, idx.name.clone(), fields.clone(), Some((vec![0x01], vec![0x02])))
     } else {
         return Ok(None);
     };
@@ -1529,6 +1532,9 @@ fn try_covering_rows<R: KvRead>(
     let cap = limit.unwrap_or(u64::MAX).min(usize::MAX as u64) as usize;
     let Some((start_inc, end_exc)) = byte_range else {
         ctx.recorder.record_subdb_range(slot, &[0x01], &[0x02]);
+        if order_field.is_some() {
+            ctx.explain.order_pushdown = Some(index_name);
+        }
         ctx.explain.pushed_filters.push("CoveringRows".to_string());
         return Ok(Some(Vec::new()));
     };
@@ -1541,6 +1547,9 @@ fn try_covering_rows<R: KvRead>(
         }
     }
     if cap == 0 {
+        if order_field.is_some() {
+            ctx.explain.order_pushdown = Some(index_name);
+        }
         ctx.explain.pushed_filters.push("CoveringRows".to_string());
         return Ok(Some(Vec::new()));
     }
@@ -1595,7 +1604,9 @@ fn try_covering_rows<R: KvRead>(
             ctx.recorder.record_subdb_range(slot, &[0x01], &[0x05]);
         }
     }
-    if order_field.is_none() {
+    if order_field.is_some() {
+        ctx.explain.order_pushdown = Some(index_name);
+    } else {
         rows.sort_by_key(|r| r.key);
     }
     ctx.explain.pushed_filters.push("CoveringRows".to_string());
@@ -3945,7 +3956,192 @@ impl Ord for TopKFieldEntry {
     }
 }
 
-const TOP_K_HEAP_THRESHOLD: usize = 16_384;
+/// Runtime-bound ordering plan produced by [`bind_order_plan`]: resolves index handles,
+/// encodes keyset cursor bytes once, verifies ICU collator stamps and aux-partition spillover,
+/// and drives both physical execution and `explain.order_pushdown` from one single source of truth.
+enum BoundOrderPlan<'a> {
+    TypeKeyOrder {
+        type_id: TypeId,
+        include_trashed: bool,
+        after_key: Option<EntityKey>,
+    },
+    OrderIndex {
+        idx: &'a IndexDef,
+        db: SubDbHandle,
+        collator: Arc<order::CachedCollator>,
+        field: FieldId,
+        reverse: bool,
+    },
+    ValueIndexScan {
+        idx: &'a IndexDef,
+        db: SubDbHandle,
+        type_id: TypeId,
+        field: FieldId,
+        dir: OrderDir,
+    },
+    ValueKeyset {
+        idx: &'a IndexDef,
+        db: SubDbHandle,
+        enc_val: Vec<u8>,
+        after_key: EntityKey,
+        reverse: bool,
+    },
+    CompoundValueOrder {
+        matched: CompoundIndexMatch,
+        db: SubDbHandle,
+        conjuncts: Vec<FilterExpr>,
+        reverse: bool,
+    },
+    ScoreLimit {
+        top_k_heap: bool,
+    },
+    TopKHeap,
+    FullSort,
+}
+
+impl BoundOrderPlan<'_> {
+    fn order_pushdown_name(&self) -> Option<String> {
+        match self {
+            Self::OrderIndex { idx, .. } | Self::ValueIndexScan { idx, .. } | Self::ValueKeyset { idx, .. } => {
+                Some(idx.name.clone())
+            }
+            Self::CompoundValueOrder { matched, .. } => Some(matched.index_name.clone()),
+            Self::TypeKeyOrder { .. } | Self::ScoreLimit { .. } | Self::TopKHeap | Self::FullSort => None,
+        }
+    }
+}
+
+fn bind_order_plan<'a, R: KvRead>(
+    ctx: &mut ExecCtx<'a, R>,
+    input: &LogicalNode,
+    order: &OrderSpec,
+    after: Option<&Cursor>,
+    limit: Option<u64>,
+    cap: usize,
+) -> Result<BoundOrderPlan<'a>> {
+    if ctx.force_unoptimized {
+        return Ok(BoundOrderPlan::FullSort);
+    }
+    let fallback = if cap <= TOP_K_HEAP_THRESHOLD { BoundOrderPlan::TopKHeap } else { BoundOrderPlan::FullSort };
+
+    let chosen = if !ctx.order_plan_consumed
+        && let Some(cached) = ctx.cached_strategy.and_then(|s| s.order_plan)
+    {
+        ctx.order_plan_consumed = true;
+        cached
+    } else {
+        plan_order_slice(ctx.txn, &ctx.dbs, ctx.schema, ctx.collators, input, order, after, limit)?.0
+    };
+
+    match chosen {
+        OrderPlan::TypeKeyOrder => {
+            if let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed }) = input
+                && matches!(order, OrderSpec::EntityKey(OrderDir::Asc))
+            {
+                let after_key = match after {
+                    Some(Cursor::EntityKey(ck)) => Some(*ck),
+                    _ => None,
+                };
+                return Ok(BoundOrderPlan::TypeKeyOrder {
+                    type_id: *type_id,
+                    include_trashed: *include_trashed,
+                    after_key,
+                });
+            }
+            Ok(fallback)
+        }
+        OrderPlan::OrderIndex(idx_id) => {
+            if after.is_none()
+                && let LogicalNode::Source(SourceSpec::Type { include_trashed: false, .. }) = input
+                && let OrderSpec::Field { field, dir, locale: Some(loc) } = order
+                && let Some(idx) = ctx.schema.index_by_id(idx_id)
+                && let Some(db) = ctx.open_index_ro(idx_id)?
+            {
+                let collator = ctx.collators.get_or_build(loc)?;
+                if order::stamp_matches(ctx.txn, db, &collator)? {
+                    return Ok(BoundOrderPlan::OrderIndex {
+                        idx,
+                        db,
+                        collator,
+                        field: *field,
+                        reverse: *dir == OrderDir::Desc,
+                    });
+                }
+            }
+            Ok(fallback)
+        }
+        OrderPlan::ValueIndexScan(idx_id) => {
+            if after.is_none()
+                && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = input
+                && let OrderSpec::Field { field, dir, locale: None } = order
+                && let Some(idx) = ctx.schema.index_by_id(idx_id)
+                && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
+                && let Some(db) = ctx.open_index_ro(idx_id)?
+            {
+                ctx.check_cancel()?;
+                if !value::has_long_keys(ctx.txn, db)?
+                    && !value::has_without_keys(ctx.txn, db)?
+                    && !value::has_unordered_keys(ctx.txn, db)?
+                {
+                    return Ok(BoundOrderPlan::ValueIndexScan { idx, db, type_id: *type_id, field: *field, dir: *dir });
+                }
+            }
+            Ok(fallback)
+        }
+        OrderPlan::ValueKeyset(idx_id) => {
+            if let Some(Cursor::Field { value: cv, key: ck }) = after
+                && let LogicalNode::Source(SourceSpec::Type { include_trashed: false, .. }) = input
+                && let OrderSpec::Field { dir, locale: None, .. } = order
+                && let Some(idx) = ctx.schema.index_by_id(idx_id)
+                && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
+                && let Some(db) = ctx.open_index_ro(idx_id)?
+            {
+                ctx.check_cancel()?;
+                if !value::has_long_keys(ctx.txn, db)?
+                    && !value::has_without_keys(ctx.txn, db)?
+                    && !value::has_unordered_keys(ctx.txn, db)?
+                    && let ValueKeyClass::Indexed(enc_val) = value::encode_compound_values(&[cv])
+                {
+                    return Ok(BoundOrderPlan::ValueKeyset {
+                        idx,
+                        db,
+                        enc_val,
+                        after_key: *ck,
+                        reverse: *dir == OrderDir::Desc,
+                    });
+                }
+            }
+            Ok(fallback)
+        }
+        OrderPlan::CompoundValueOrder(idx_id) => {
+            if after.is_none()
+                && let LogicalNode::Filter { input: src, expr } = input
+                && matches!(src.as_ref(), LogicalNode::Source(SourceSpec::Type { include_trashed: false, .. }))
+                && let OrderSpec::Field { field, dir, locale: None } = order
+                && let Some(def) = ctx.schema.index_by_id(idx_id)
+            {
+                let mut conjuncts = Vec::new();
+                flatten_and(expr, &mut conjuncts);
+                if let Some((_, m)) = match_compound_value_index_def(def, &conjuncts, Some(*field))
+                    && m.order_aligned
+                    && let Some(db) = ctx.open_index_ro(m.index_id)?
+                    && !index_has_aux_spillover(ctx, db, &m)?
+                {
+                    return Ok(BoundOrderPlan::CompoundValueOrder {
+                        matched: m,
+                        db,
+                        conjuncts,
+                        reverse: *dir == OrderDir::Desc,
+                    });
+                }
+            }
+            Ok(fallback)
+        }
+        OrderPlan::ScoreLimit { top_k_heap } => Ok(BoundOrderPlan::ScoreLimit { top_k_heap }),
+        OrderPlan::TopKHeap => Ok(BoundOrderPlan::TopKHeap),
+        OrderPlan::FullSort => Ok(BoundOrderPlan::FullSort),
+    }
+}
 
 fn eval_order_slice<R: KvRead>(
     ctx: &mut ExecCtx<'_, R>,
@@ -3960,146 +4156,99 @@ fn eval_order_slice<R: KvRead>(
         return Ok(StreamOp::empty());
     }
 
-    // Fast path #0: Direct `TAG_TYPE_LIST` scan for `OrderSpec::EntityKey(Asc)` on single-type Source
-    // (supports both `after: None` and `after: Some(Cursor::EntityKey(ck))` in O(log N + K)!).
-    if !ctx.force_unoptimized
-        && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed }) = input
-        && let OrderSpec::EntityKey(OrderDir::Asc) = order
-    {
-        let after_key = match after {
-            None => None,
-            Some(Cursor::EntityKey(ck)) => Some(*ck),
-            Some(_) => None,
-        };
-        ctx.recorder.record_type_scan(*type_id);
-        ctx.explain.pushed_filters.push("TypeKeyOrder".to_string());
-        let stream = StreamOp::TypeScan {
-            type_id: *type_id,
-            include_trashed: *include_trashed,
-            after: after_key,
-            pending: Vec::new(),
-            pending_pos: 0,
-            done: false,
-        };
-        return Ok(stream.with_limit(limit));
+    let bound = bind_order_plan(ctx, input, order, after, limit, cap)?;
+    if let Some(name) = bound.order_pushdown_name() {
+        ctx.explain.order_pushdown = Some(name);
     }
 
-    // Fast path #1a: Direct Order/Value index scan on unfiltered single-type live Source
-    // (supports `after: None`, plus keyset `Cursor::Field` seeks on single-field Value indexes!).
-    if !ctx.force_unoptimized
-        && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = input
-        && let OrderSpec::Field { field, dir, locale } = order
-    {
-        let reverse = *dir == OrderDir::Desc;
-        if let Some(loc) = locale {
-            if after.is_none()
-                && let Some(idx) = ctx.find_ready_order_index_cached(*type_id, *field, loc)?
-                && let Some(db) = ctx.open_index_ro(idx.id)?
-            {
-                let cached = ctx.collators.get_or_build(loc)?;
-                if order::stamp_matches(ctx.txn, db, &cached)? {
-                    ctx.check_cancel()?;
-                    // Record BOTH TAG_ORDER (0x01) and TAG_MISSING (0x02)!
-                    ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x03]);
-                    // Missing/Null sorts first in Asc (`type_rank(Null) == 0`) and last in Desc!
-                    let mut keys = Vec::new();
-                    if !reverse {
-                        keys.extend(order::scan_missing_keys(ctx.txn, db, &cached, false, Some(cap))?);
-                        let rem = cap.saturating_sub(keys.len());
-                        keys.extend(order::scan_ordered(ctx.txn, &ctx.dbs, db, &cached, *field, false, Some(rem))?);
-                    } else {
-                        keys.extend(order::scan_ordered(ctx.txn, &ctx.dbs, db, &cached, *field, true, Some(cap))?);
-                        let rem = cap.saturating_sub(keys.len());
-                        keys.extend(order::scan_missing_keys(ctx.txn, db, &cached, true, Some(rem))?);
-                    }
-                    ctx.charge_heap(keys.len().saturating_mul(16))?;
-                    return Ok(StreamOp::from_vec(keys.into_iter().map(|k| (k, 0.0)).collect()));
-                }
-            }
-        } else if let Some(idx) = ctx.find_ready_value_index_cached(*type_id, *field)?
-            && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
-            && let Some(db) = ctx.open_index_ro(idx.id)?
-        {
-            ctx.check_cancel()?;
-            if !value::has_long_keys(ctx.txn, db)?
-                && !value::has_without_keys(ctx.txn, db)?
-                && !value::has_unordered_keys(ctx.txn, db)?
-            {
-                match after {
-                    None => {
-                        if !ctx.recorder.is_noop() && cap <= TOP_K_HEAP_THRESHOLD {
-                            let mut cur = ValueIndexChunkCursor::new(vec![0x01], vec![0x02], reverse);
-                            let mut keys = Vec::with_capacity(cap.min(BATCH_SIZE));
-                            let mut chunk = Vec::with_capacity(BATCH_SIZE);
-                            // mutant-skip: replace < with <= in eval_order_slice
-                            // When `keys.len() == cap`, `want == 0` so `next_keys(..., 0)` immediately returns `0` and breaks.
-                            while keys.len() < cap {
-                                ctx.check_cancel()?;
-                                chunk.clear();
-                                let want = (cap - keys.len()).min(BATCH_SIZE);
-                                let n = cur.next_keys(ctx.txn, db, want, &mut chunk)?;
-                                if n == 0 {
-                                    break;
-                                }
-                                ctx.explain.batches_pulled += 1;
-                                keys.extend_from_slice(&chunk);
-                            }
-                            ctx.charge_heap(keys.len().saturating_mul(16))?;
-                            if keys.len() == cap
-                                && let Some(&boundary_key) = keys.last()
-                            {
-                                let boundary_val =
-                                    ctx.read_field(boundary_key, *field)?.flatten().unwrap_or(CanonicalValue::Null);
-                                ctx.recorder.record_topk_watermark(*type_id, *field, *dir, &boundary_val, boundary_key);
-                            } else {
-                                ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
-                            }
-                            return Ok(StreamOp::from_vec(keys.into_iter().map(|k| (k, 0.0)).collect()));
-                        }
-                        // Record ALL 4 partitions (`0x01..0x05`) so inserting a long/null/unordered value invalidates!
-                        ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
-                        let stream = StreamOp::ValueIndex {
-                            db,
-                            cursor: Box::new(ValueIndexChunkCursor::new(vec![0x01], vec![0x02], reverse)),
-                            tmp: Vec::with_capacity(BATCH_SIZE),
-                        };
-                        return Ok(stream.with_limit(limit));
-                    }
-                    Some(Cursor::Field { value: cv, key: ck }) => {
-                        if let value::ValueKeyClass::Indexed(enc_val) = value::encode_compound_values(&[cv]) {
-                            // Record ALL 4 partitions (`0x01..0x05`) so inserting a long/null/unordered value invalidates!
-                            ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
-                            ctx.explain.pushed_filters.push(format!("ValueKeysetOrder({})", idx.name));
-                            let stream = StreamOp::ValueIndex {
-                                db,
-                                cursor: Box::new(ValueIndexChunkCursor::new_after_value(&enc_val, *ck, reverse)),
-                                tmp: Vec::with_capacity(BATCH_SIZE),
-                            };
-                            return Ok(stream.with_limit(limit));
-                        }
-                    }
-                    Some(_) => {}
-                }
-            }
+    let (score_hint, use_top_k_heap) = match bound {
+        // Fast path #0: Direct `TAG_TYPE_LIST` scan for `OrderSpec::EntityKey(Asc)` on single-type Source.
+        BoundOrderPlan::TypeKeyOrder { type_id, include_trashed, after_key } => {
+            ctx.recorder.record_type_scan(type_id);
+            ctx.explain.pushed_filters.push("TypeKeyOrder".to_string());
+            let stream = StreamOp::TypeScan {
+                type_id,
+                include_trashed,
+                after: after_key,
+                pending: Vec::new(),
+                pending_pos: 0,
+                done: false,
+            };
+            return Ok(stream.with_limit(limit));
         }
-    }
-
-    // Fast path #1b: Compound `Value` index Filter + aligned Order pushdown (streaming forward or
-    // reverse directly from LMDB with optional pipelined residual Filter + Limit — ZERO sort!).
-    if !ctx.force_unoptimized
-        && after.is_none()
-        && let LogicalNode::Filter { input: src, expr } = input
-        && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = src.as_ref()
-        && let OrderSpec::Field { field, dir, locale: None } = order
-    {
-        let mut conjuncts = Vec::new();
-        flatten_and(expr, &mut conjuncts);
-        if let Some(m) =
-            find_best_compound_value_index(ctx.txn, &ctx.dbs, ctx.schema, *type_id, &conjuncts, Some(*field))?
-            && m.order_aligned
-            && let Some(db) = ctx.open_index_ro(m.index_id)?
-            && !index_has_aux_spillover(ctx, db, &m)?
-        {
+        // Fast path #1a: Direct ICU-collated Order index scan.
+        BoundOrderPlan::OrderIndex { idx, db, collator, field, reverse } => {
+            ctx.check_cancel()?;
+            // Record BOTH TAG_ORDER (0x01) and TAG_MISSING (0x02)!
+            ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x03]);
+            // Missing/Null sorts first in Asc (`type_rank(Null) == 0`) and last in Desc!
+            let mut keys = Vec::new();
+            if !reverse {
+                keys.extend(order::scan_missing_keys(ctx.txn, db, &collator, false, Some(cap))?);
+                let rem = cap.saturating_sub(keys.len());
+                keys.extend(order::scan_ordered(ctx.txn, &ctx.dbs, db, &collator, field, false, Some(rem))?);
+            } else {
+                keys.extend(order::scan_ordered(ctx.txn, &ctx.dbs, db, &collator, field, true, Some(cap))?);
+                let rem = cap.saturating_sub(keys.len());
+                keys.extend(order::scan_missing_keys(ctx.txn, db, &collator, true, Some(rem))?);
+            }
+            ctx.charge_heap(keys.len().saturating_mul(16))?;
+            return Ok(StreamOp::from_vec(keys.into_iter().map(|k| (k, 0.0)).collect()));
+        }
+        // Fast path #1b: Direct single-field Value index scan (`after: None`).
+        BoundOrderPlan::ValueIndexScan { idx, db, type_id, field, dir } => {
+            let reverse = dir == OrderDir::Desc;
+            if !ctx.recorder.is_noop() && cap <= TOP_K_HEAP_THRESHOLD {
+                let mut cur = ValueIndexChunkCursor::new(vec![0x01], vec![0x02], reverse);
+                let mut keys = Vec::with_capacity(cap.min(BATCH_SIZE));
+                let mut chunk = Vec::with_capacity(BATCH_SIZE);
+                // mutant-skip: replace < with <= in eval_order_slice
+                // When `keys.len() == cap`, `want == 0` so `next_keys(..., 0)` immediately returns `0` and breaks.
+                while keys.len() < cap {
+                    ctx.check_cancel()?;
+                    chunk.clear();
+                    let want = (cap - keys.len()).min(BATCH_SIZE);
+                    let n = cur.next_keys(ctx.txn, db, want, &mut chunk)?;
+                    if n == 0 {
+                        break;
+                    }
+                    ctx.explain.batches_pulled += 1;
+                    keys.extend_from_slice(&chunk);
+                }
+                ctx.charge_heap(keys.len().saturating_mul(16))?;
+                if keys.len() == cap
+                    && let Some(&boundary_key) = keys.last()
+                {
+                    let boundary_val = ctx.read_field(boundary_key, field)?.flatten().unwrap_or(CanonicalValue::Null);
+                    ctx.recorder.record_topk_watermark(type_id, field, dir, &boundary_val, boundary_key);
+                } else {
+                    ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
+                }
+                return Ok(StreamOp::from_vec(keys.into_iter().map(|k| (k, 0.0)).collect()));
+            }
+            // Record ALL 4 partitions (`0x01..0x05`) so inserting a long/null/unordered value invalidates!
+            ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
+            let stream = StreamOp::ValueIndex {
+                db,
+                cursor: Box::new(ValueIndexChunkCursor::new(vec![0x01], vec![0x02], reverse)),
+                tmp: Vec::with_capacity(BATCH_SIZE),
+            };
+            return Ok(stream.with_limit(limit));
+        }
+        // Fast path #1c: Direct single-field Value index keyset seek (`Cursor::Field`).
+        BoundOrderPlan::ValueKeyset { idx, db, enc_val, after_key, reverse } => {
+            // Record ALL 4 partitions (`0x01..0x05`) so inserting a long/null/unordered value invalidates!
+            ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
+            ctx.explain.pushed_filters.push(format!("ValueKeysetOrder({})", idx.name));
+            let stream = StreamOp::ValueIndex {
+                db,
+                cursor: Box::new(ValueIndexChunkCursor::new_after_value(&enc_val, after_key, reverse)),
+                tmp: Vec::with_capacity(BATCH_SIZE),
+            };
+            return Ok(stream.with_limit(limit));
+        }
+        // Fast path #1d: Compound Value index Filter + aligned Order pushdown.
+        BoundOrderPlan::CompoundValueOrder { matched: m, db, conjuncts, reverse } => {
             let Some((start_inc, end_exc)) = m.byte_range.clone() else {
                 ctx.recorder.record_subdb_range(m.slot, &[0x01], &[0x02]);
                 ctx.explain.pushed_filters.push(format!("CompoundOrderEmpty({})", m.index_name));
@@ -4107,7 +4256,6 @@ fn eval_order_slice<R: KvRead>(
             };
             ctx.recorder.record_subdb_range(m.slot, &start_inc, &end_exc);
             ctx.explain.pushed_filters.push(format!("CompoundOrder({})", m.index_name));
-            let reverse = *dir == OrderDir::Desc;
             let mut stream = StreamOp::ValueIndex {
                 db,
                 cursor: Box::new(ValueIndexChunkCursor::new(start_inc, end_exc, reverse)),
@@ -4132,25 +4280,16 @@ fn eval_order_slice<R: KvRead>(
             }
             return Ok(stream.with_limit(limit));
         }
-    }
-
-    // Fast path #2: Push `limit` directly into `Score` ONLY when `input` is a `Score` node
-    // (which produces descending-score output) and ordering by `Score(Desc)` with no cursor!
-    let score_hint = if !ctx.force_unoptimized
-        && after.is_none()
-        && matches!(order, OrderSpec::Score(OrderDir::Desc))
-        && matches!(input, LogicalNode::Score { .. })
-    {
-        limit
-    } else {
-        None
+        // Fast path #2: Push `limit` directly into `Score` when ordering by `Score(Desc)` with no cursor.
+        BoundOrderPlan::ScoreLimit { top_k_heap } => (limit, top_k_heap),
+        BoundOrderPlan::TopKHeap => (None, true),
+        BoundOrderPlan::FullSort => (None, false),
     };
 
     let mut stream = eval_stream(ctx, input, score_hint)?;
 
-    // Fast path #3: Bounded Top-K BinaryHeap pushdown (`O(N log K)` time, `O(K)` memory!) when
-    // `limit` is present and bounded (`<= 16_384`), avoiding full `N`-row materialization and sort!
-    if !ctx.force_unoptimized && cap <= TOP_K_HEAP_THRESHOLD {
+    // Fast path #3: Bounded Top-K BinaryHeap pushdown (`O(N log K)` time, `O(K)` memory!).
+    if use_top_k_heap {
         ctx.explain.pushed_filters.push("TopKHeap".to_string());
         let mut batch = KeyBatch::default();
         match order {
@@ -4731,6 +4870,7 @@ mod budget_tests {
             row_cache: FxHashMap::default(),
             regex_cache: FxHashMap::default(),
             cached_strategy: None,
+            order_plan_consumed: false,
             last_emitted_pair: None,
             explain: ExplainPlan::default(),
         };
@@ -4897,12 +5037,12 @@ mod budget_tests {
             access_label: "test".into(),
             chosen_index: Some(id_of("val_b")),
             use_count_pushdown: false,
-            use_index_order: Some(id_of("ord_b")),
+            order_plan: Some(OrderPlan::OrderIndex(id_of("ord_b"))),
             use_trigram_index: Some(id_of("tri_b")),
         };
         let mut noop = NoopReadRecorder;
         let collators = CollatorCache::default();
-        let ctx = ExecCtx {
+        let mut ctx = ExecCtx {
             txn: &ro,
             dbs: eng.dbs(),
             schema: &sc,
@@ -4915,12 +5055,21 @@ mod budget_tests {
             row_cache: FxHashMap::default(),
             regex_cache: FxHashMap::default(),
             cached_strategy: Some(&strat),
+            order_plan_consumed: false,
             last_emitted_pair: None,
             explain: ExplainPlan::default(),
         };
         assert_eq!(ctx.find_ready_value_index_cached(tid, fk).unwrap().unwrap().id, id_of("val_b"));
         assert_eq!(ctx.find_ready_trigram_index_cached(tid, fk).unwrap().unwrap().id, id_of("tri_b"));
         assert_eq!(ctx.find_ready_order_index_cached(tid, fk, "en").unwrap().unwrap().id, id_of("ord_b"));
+        // Verify `bind_order_plan` consumes `cached_strategy.order_plan` (`ord_b`) on first call and falls back
+        // to fresh `plan_order_slice` (`ord_a`) on a second/nested call (`order_plan_consumed == true`)!
+        let ord_src = LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false });
+        let ord_spec = OrderSpec::Field { field: fk, dir: OrderDir::Asc, locale: Some("en".into()) };
+        let b1 = bind_order_plan(&mut ctx, &ord_src, &ord_spec, None, Some(3), 3).unwrap();
+        assert_eq!(b1.order_pushdown_name().as_deref(), Some("ord_b"));
+        let b2 = bind_order_plan(&mut ctx, &ord_src, &ord_spec, None, Some(3), 3).unwrap();
+        assert_eq!(b2.order_pushdown_name().as_deref(), Some("ord_a"));
         // Mismatched type_id / field / locale fall back cleanly to None!
         assert!(ctx.find_ready_value_index_cached(TypeId(99), fk).unwrap().is_none());
         assert!(ctx.find_ready_value_index_cached(tid, f_other).unwrap().is_none());
@@ -5096,6 +5245,14 @@ mod budget_tests {
                 "expected pushed filter tag {expected_tag} in {:?}",
                 ans.explain.pushed_filters
             );
+            if expected_tag.starts_with("Trigram") {
+                assert!(
+                    ans.explain.access_path.starts_with("TrigramIndex("),
+                    "expected TrigramIndex access_path, got {}",
+                    ans.explain.access_path
+                );
+                assert!(ans.explain.chosen_indexes.iter().any(|n| n.starts_with("tri_")));
+            }
         }
 
         // 8. Stack 5: Top-K watermark recording on BOTH `try_covering_rows` and `eval_order_slice`,
@@ -5173,5 +5330,262 @@ mod budget_tests {
         assert_eq!(cnt_ans.result, QueryResult::Count(70));
         assert_eq!(rec_unb.watermarks, 0);
         assert!(rec_unb.subdb_ranges >= 1);
+    }
+
+    #[test]
+    fn order_plan_aux_spillover_fallback_topk_cache_split_and_nested_order() {
+        use elmdb_engine::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
+        use elmdb_projections::{BuildPolicy, ProjectionRegistry};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DurabilityMode};
+        use elmdb_wire::WireOp;
+        use std::path::PathBuf;
+
+        // Verify `OrderPlan::order_index_id()` across all 8 variants.
+        let sample_id = IndexId(7);
+        assert_eq!(OrderPlan::TypeKeyOrder.order_index_id(), None);
+        assert_eq!(OrderPlan::OrderIndex(sample_id).order_index_id(), Some(sample_id));
+        assert_eq!(OrderPlan::ValueIndexScan(sample_id).order_index_id(), Some(sample_id));
+        assert_eq!(OrderPlan::ValueKeyset(sample_id).order_index_id(), Some(sample_id));
+        assert_eq!(OrderPlan::CompoundValueOrder(sample_id).order_index_id(), Some(sample_id));
+        assert_eq!(OrderPlan::ScoreLimit { top_k_heap: true }.order_index_id(), None);
+        assert_eq!(OrderPlan::ScoreLimit { top_k_heap: false }.order_index_id(), None);
+        assert_eq!(OrderPlan::TopKHeap.order_index_id(), None);
+        assert_eq!(OrderPlan::FullSort.order_index_id(), None);
+
+        let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+        let (eng, _) = Engine::open_with_projections(
+            SimKvStore::new(SimKvConfig::default()),
+            SimVfs::new(BootId([0x79; 16])),
+            SimClock::new(1_000),
+            PathBuf::from("/sim_1d_order_plan"),
+            DurabilityMode::Unsafe,
+            Arc::clone(&reg) as _,
+        )
+        .unwrap();
+
+        let mut fields = BTreeMap::new();
+        fields.insert("a".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+        fields.insert("b".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+        fields.insert("unindexed".into(), RawField { kind: RawFieldKind::Int64, optional: true, nullable: true });
+        let mut indexes = BTreeMap::new();
+        indexes
+            .insert("idx_b".into(), RawIndex { kind: RawIndexKind::Value { fields: vec!["b".into()], unique: false } });
+        indexes.insert(
+            "idx_ab".into(),
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["a".into(), "b".into()], unique: false } },
+        );
+        let mut types = BTreeMap::new();
+        types.insert("Item".into(), RawType { fields, indexes, ..Default::default() });
+        eng.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+
+        // Insert normal rows plus ONE row with a > 448 B `b` string so `idx_b` and `idx_ab` have `TAG_LONG` spillover!
+        let long_b = "z".repeat(500);
+        let ops = vec![
+            WireOp::Create {
+                type_name: "Item".into(),
+                external_id: Some("i1".into()),
+                fields: vec![
+                    ("a".into(), CanonicalValue::String("g".into())),
+                    ("b".into(), CanonicalValue::String("b1".into())),
+                    ("unindexed".into(), CanonicalValue::Int(30)),
+                ],
+            },
+            WireOp::Create {
+                type_name: "Item".into(),
+                external_id: Some("i2".into()),
+                fields: vec![
+                    ("a".into(), CanonicalValue::String("g".into())),
+                    ("b".into(), CanonicalValue::String("b2".into())),
+                    ("unindexed".into(), CanonicalValue::Int(10)),
+                ],
+            },
+            WireOp::Create {
+                type_name: "Item".into(),
+                external_id: Some("i3".into()),
+                fields: vec![
+                    ("a".into(), CanonicalValue::String("g".into())),
+                    ("b".into(), CanonicalValue::String(long_b)),
+                    ("unindexed".into(), CanonicalValue::Int(20)),
+                ],
+            },
+        ];
+        eng.execute_batch(&ops).unwrap();
+
+        let (ro, sc) = eng.begin_read_pinned().unwrap();
+        let td = sc.type_by_name("Item").unwrap();
+        let tid = td.id;
+        let fa = td.field_by_name("a").unwrap().id;
+        let fb = td.field_by_name("b").unwrap().id;
+        let fu = td.field_by_name("unindexed").unwrap().id;
+        let k1 = elmdb_engine::lookup_ext_id_in_txn(&ro, &eng.dbs(), "i1").unwrap().unwrap();
+        drop(ro);
+
+        let qe = QueryEngine::default();
+        let src = || LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false });
+
+        // 1. Single-field `ValueIndexScan`, `ValueKeyset`, and `CompoundValueOrder` all fall back to `TopKHeap`
+        //    when `TAG_LONG` aux spillover is present, and MUST report `explain.order_pushdown == None`!
+        let scan_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(src()),
+                order: OrderSpec::Field { field: fb, dir: OrderDir::Asc, locale: None },
+                after: None,
+                limit: Some(2),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let scan_opt = qe.execute(&eng, &scan_plan, ExecBudgets::default()).unwrap();
+        let scan_raw =
+            qe.execute_with_mode(&eng, &scan_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+        assert_eq!(scan_opt.result, scan_raw.result);
+        assert_eq!(scan_opt.explain.order_pushdown, None, "aux-spillover fallback must leave order_pushdown None");
+        assert!(scan_opt.explain.pushed_filters.iter().any(|s| s == "TopKHeap"));
+
+        let keyset_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(src()),
+                order: OrderSpec::Field { field: fb, dir: OrderDir::Asc, locale: None },
+                after: Some(Cursor::Field { value: CanonicalValue::String("b1".into()), key: k1 }),
+                limit: Some(2),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let ks_opt = qe.execute(&eng, &keyset_plan, ExecBudgets::default()).unwrap();
+        let ks_raw =
+            qe.execute_with_mode(&eng, &keyset_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+        assert_eq!(ks_opt.result, ks_raw.result);
+        assert_eq!(ks_opt.explain.order_pushdown, None, "aux-spillover keyset fallback must leave order_pushdown None");
+
+        let comp_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(src()),
+                    expr: FilterExpr::Eq(fa, CanonicalValue::String("g".into())),
+                }),
+                order: OrderSpec::Field { field: fb, dir: OrderDir::Asc, locale: None },
+                after: None,
+                limit: Some(2),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let comp_opt = qe.execute(&eng, &comp_plan, ExecBudgets::default()).unwrap();
+        let comp_raw =
+            qe.execute_with_mode(&eng, &comp_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+        assert_eq!(comp_opt.result, comp_raw.result);
+        assert_eq!(
+            comp_opt.explain.order_pushdown, None,
+            "aux-spillover compound-order fallback must leave order_pushdown None"
+        );
+
+        // 2. PlanCache distinguishes `limit <= TOP_K_HEAP_THRESHOLD` (`TopKHeap`) vs `limit > TOP_K_HEAP_THRESHOLD` (`FullSort`)!
+        let mk_unindexed = |lim: Option<u64>| {
+            LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::OrderSlice {
+                    input: Box::new(src()),
+                    order: OrderSpec::Field { field: fu, dir: OrderDir::Asc, locale: None },
+                    after: None,
+                    limit: lim,
+                }),
+                terminal: TerminalSpec::Ids,
+            })
+        };
+        let topk_at_cap =
+            qe.execute(&eng, &mk_unindexed(Some(TOP_K_HEAP_THRESHOLD as u64)), ExecBudgets::default()).unwrap();
+        assert!(topk_at_cap.explain.pushed_filters.iter().any(|s| s == "TopKHeap"));
+        let full_above_cap =
+            qe.execute(&eng, &mk_unindexed(Some(TOP_K_HEAP_THRESHOLD as u64 + 1)), ExecBudgets::default()).unwrap();
+        assert!(
+            !full_above_cap.explain.plan_cache_hit,
+            "limit above TOP_K_HEAP_THRESHOLD must not reuse TopKHeap cache entry"
+        );
+        assert!(!full_above_cap.explain.pushed_filters.iter().any(|s| s == "TopKHeap"));
+        assert_eq!(topk_at_cap.result, full_above_cap.result);
+        // Re-running `<= TOP_K_HEAP_THRESHOLD` hits the cached `TopKHeap` entry and returns exact sorted top-2 (`i2`, `i3`)!
+        let topk_hit = qe.execute(&eng, &mk_unindexed(Some(2)), ExecBudgets::default()).unwrap();
+        let topk_raw = qe
+            .execute_with_mode(&eng, &mk_unindexed(Some(2)), ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
+            .unwrap();
+        assert!(topk_hit.explain.plan_cache_hit);
+        assert!(topk_hit.explain.pushed_filters.iter().any(|s| s == "TopKHeap"));
+        assert_eq!(topk_hit.result, topk_raw.result);
+
+        // Verify exact `LimitShape` classification in `PlanShapeKey` (`None` vs `BoundedTopK` vs `Large`).
+        let k_none = crate::cache::PlanShapeKey::from_plan(1, 0, &mk_unindexed(None));
+        let k_edge = crate::cache::PlanShapeKey::from_plan(1, 0, &mk_unindexed(Some(TOP_K_HEAP_THRESHOLD as u64)));
+        let k_large = crate::cache::PlanShapeKey::from_plan(1, 0, &mk_unindexed(Some(TOP_K_HEAP_THRESHOLD as u64 + 1)));
+        assert!(matches!(
+            k_none.root,
+            crate::cache::NodeShape::Terminal { input, .. }
+                if matches!(*input, crate::cache::NodeShape::OrderSlice { limit: crate::cache::LimitShape::None, .. })
+        ));
+        assert!(matches!(
+            k_edge.root,
+            crate::cache::NodeShape::Terminal { input, .. }
+                if matches!(*input, crate::cache::NodeShape::OrderSlice { limit: crate::cache::LimitShape::BoundedTopK, .. })
+        ));
+        assert!(matches!(
+            k_large.root,
+            crate::cache::NodeShape::Terminal { input, .. }
+                if matches!(*input, crate::cache::NodeShape::OrderSlice { limit: crate::cache::LimitShape::Large, .. })
+        ));
+
+        // 3. `TypeKeyOrder` with `include_trashed: true` (non-live base_type!) is planned and cached cleanly!
+        let tk_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: true })),
+                order: OrderSpec::EntityKey(OrderDir::Asc),
+                after: Some(Cursor::EntityKey(k1)),
+                limit: Some(5),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let tk1 = qe.execute(&eng, &tk_plan, ExecBudgets::default()).unwrap();
+        let tk2 = qe.execute(&eng, &tk_plan, ExecBudgets::default()).unwrap();
+        let tk_raw =
+            qe.execute_with_mode(&eng, &tk_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+        assert_eq!(tk1.result, tk_raw.result);
+        assert!(tk2.explain.plan_cache_hit);
+        assert!(tk2.explain.pushed_filters.iter().any(|s| s == "TypeKeyOrder"));
+
+        // 4. Nested `OrderSlice`: outer consumes cached `order_plan`, inner plans independently (`order_plan_consumed == true`)!
+        let nested_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::OrderSlice {
+                    input: Box::new(src()),
+                    order: OrderSpec::EntityKey(OrderDir::Asc),
+                    after: None,
+                    limit: Some(2),
+                }),
+                order: OrderSpec::Field { field: fu, dir: OrderDir::Desc, locale: None },
+                after: None,
+                limit: Some(2),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let nested_opt = qe.execute(&eng, &nested_plan, ExecBudgets::default()).unwrap();
+        let nested_raw =
+            qe.execute_with_mode(&eng, &nested_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+        assert_eq!(nested_opt.result, nested_raw.result);
+        assert!(nested_opt.explain.pushed_filters.iter().any(|s| s == "TypeKeyOrder"));
+        assert!(nested_opt.explain.pushed_filters.iter().any(|s| s == "TopKHeap"));
+
+        // 5. `OrderSpec::Score(Asc)` over `LogicalNode::Score` must NOT select `OrderPlan::ScoreLimit`!
+        let (ro2, sc2) = eng.begin_read_pinned().unwrap();
+        let score_asc_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Score {
+                    input: Box::new(src()),
+                    spec: ScoreSpec::RecencyDecay { field: fu, half_life_ms: 1_000.0, now_ms: 100 },
+                }),
+                order: OrderSpec::Score(OrderDir::Asc),
+                after: None,
+                limit: Some(2),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let (strat_asc, _) =
+            optimize_plan(&ro2, &eng.dbs(), &sc2, &CollatorCache::default(), &score_asc_plan, None).unwrap();
+        assert_eq!(strat_asc.order_plan, Some(OrderPlan::TopKHeap));
     }
 }

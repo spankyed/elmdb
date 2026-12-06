@@ -20,12 +20,56 @@ use crate::ir::{
 };
 
 pub const DEFAULT_PLAN_CACHE_CAP: usize = 384;
+/// Bounded Top-K BinaryHeap pushdown ceiling (`O(N log K)` time, `O(K)` memory).
+pub const TOP_K_HEAP_THRESHOLD: usize = 16_384;
+
+/// Single authoritative ordering strategy chosen by the optimizer, cached in [`CachedStrategy`],
+/// and bound at execution time against runtime cursor bytes and index aux-partition state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OrderPlan {
+    /// Direct `TAG_TYPE_LIST` scan for `OrderSpec::EntityKey(Asc)` on single-type `Source(Type)`.
+    TypeKeyOrder,
+    /// Direct ICU-collated `Order` index scan on unfiltered live `Source(Type)` (`after: None`).
+    OrderIndex(IndexId),
+    /// Direct single-field `Value` index scan on unfiltered live `Source(Type)` (`after: None`).
+    ValueIndexScan(IndexId),
+    /// Direct single-field `Value` index keyset seek (`Cursor::Field` with `ValueKeyClass::Indexed`).
+    ValueKeyset(IndexId),
+    /// Compound `Value` index `Filter` + aligned `Order` pushdown (`after: None`).
+    CompoundValueOrder(IndexId),
+    /// Push `limit` into `LogicalNode::Score` for `OrderSpec::Score(Desc)` (`after: None`),
+    /// followed by bounded `TopKHeap` (when `top_k_heap == true`) or `FullSort`.
+    ScoreLimit { top_k_heap: bool },
+    /// Bounded `O(N log K)` BinaryHeap Top-K (`limit <= TOP_K_HEAP_THRESHOLD`).
+    TopKHeap,
+    /// Full materialization and in-memory sort.
+    FullSort,
+}
+
+impl OrderPlan {
+    /// Returns the `IndexId` used for index-order pushdown, if any.
+    pub fn order_index_id(self) -> Option<IndexId> {
+        match self {
+            Self::OrderIndex(id) | Self::ValueIndexScan(id) | Self::ValueKeyset(id) | Self::CompoundValueOrder(id) => {
+                Some(id)
+            }
+            Self::TypeKeyOrder | Self::ScoreLimit { .. } | Self::TopKHeap | Self::FullSort => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InBucket {
     Zero,
     One,
     Many,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LimitShape {
+    None,
+    BoundedTopK,
+    Large,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -128,7 +172,7 @@ pub enum NodeShape {
         order: OrderShape,
         after_present: bool,
         after_indexable: bool,
-        limit_present: bool,
+        limit: LimitShape,
     },
     Terminal {
         input: Box<NodeShape>,
@@ -297,7 +341,11 @@ fn shape_node(node: &LogicalNode) -> NodeShape {
             },
             after_present: after.is_some(),
             after_indexable: is_indexable_field_cursor(after),
-            limit_present: limit.is_some(),
+            limit: match limit {
+                None => LimitShape::None,
+                Some(l) if *l <= TOP_K_HEAP_THRESHOLD as u64 => LimitShape::BoundedTopK,
+                Some(_) => LimitShape::Large,
+            },
         },
         LogicalNode::Terminal { input, terminal } => NodeShape::Terminal {
             input: Box::new(shape_node(input)),
@@ -332,8 +380,15 @@ pub struct CachedStrategy {
     pub access_label: String,
     pub chosen_index: Option<IndexId>,
     pub use_count_pushdown: bool,
-    pub use_index_order: Option<IndexId>,
+    pub order_plan: Option<OrderPlan>,
     pub use_trigram_index: Option<IndexId>,
+}
+
+impl CachedStrategy {
+    /// Returns the index ID selected for index-order pushdown, if any.
+    pub fn order_index_id(&self) -> Option<IndexId> {
+        self.order_plan.and_then(OrderPlan::order_index_id)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
