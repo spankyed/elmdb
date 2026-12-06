@@ -25,9 +25,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::cache::{PlanCache, PlanCacheStats};
 use crate::graph::{
-    CsrCache, CsrCacheKey, CsrGraph, CsrSourceKey, ExactSum, GraphBuildOpts, PprResult, SimilarityCandidates,
-    TopoResult, adamic_adar_similar_tracked, jaccard_similar_tracked_with_uniqueness, leiden_communities,
-    ppr_cancellable, scc_cancellable, topo_sort_cancellable, weak_components_cancellable,
+    CsrCache, CsrCacheKey, CsrGraph, CsrSourceKey, ExactSum, GraphBuildOpts, GraphReadSink, JaccardCardinalityHint,
+    PprResult, SimilarityCandidates, TopoResult, adamic_adar_similar_with_sink, jaccard_similar_with_sink,
+    leiden_communities, ppr_cancellable, scc_cancellable, topo_sort_cancellable, weak_components_cancellable,
 };
 use crate::ir::{
     Cursor, EdgeDir, FilterExpr, FuseMethod, GraphAnalyzeSpec, LogicalNode, LogicalPlan, OrderDir, OrderSpec,
@@ -1101,6 +1101,36 @@ fn collect_all_keys<R: KvRead>(ctx: &mut ExecCtx<'_, R>, mut stream: StreamOp, d
     Ok(out)
 }
 
+struct RecorderGraphSink<'a, 'r> {
+    recorder: &'a mut dyn QueryReadRecorder,
+    rel_kinds: &'r [RelKindId],
+    empty_mask: FieldMask,
+    recording: bool,
+}
+
+impl<'a, 'r> RecorderGraphSink<'a, 'r> {
+    fn new(recorder: &'a mut dyn QueryReadRecorder, rel_kinds: &'r [RelKindId]) -> Self {
+        let recording = !recorder.is_noop();
+        Self { recorder, rel_kinds, empty_mask: FieldMask::empty(), recording }
+    }
+}
+
+impl GraphReadSink for RecorderGraphSink<'_, '_> {
+    #[inline]
+    fn on_adj_read(&mut self, node: EntityKey, dir: EdgeDir) {
+        if self.recording {
+            self.recorder.record_edge_adj(node, self.rel_kinds, dir);
+        }
+    }
+
+    #[inline]
+    fn on_entity_read(&mut self, entity: EntityKey) {
+        if self.recording {
+            self.recorder.record_point_entity(entity, &self.empty_mask);
+        }
+    }
+}
+
 fn build_tracked_csr<R: KvRead>(
     ctx: &mut ExecCtx<'_, R>,
     nodes: Vec<EntityKey>,
@@ -1108,35 +1138,10 @@ fn build_tracked_csr<R: KvRead>(
     weighted: bool,
     opts: &GraphBuildOpts<'_>,
 ) -> Result<Arc<CsrGraph>> {
-    let record = !ctx.recorder.is_noop();
-    let mut adj_reads = Vec::new();
-    let mut ent_reads = Vec::new();
-    let g = CsrGraph::build_tracked(
-        ctx.txn,
-        &ctx.dbs,
-        nodes,
-        rel_kinds,
-        weighted,
-        opts,
-        &mut |u| {
-            if record {
-                adj_reads.push(u);
-            }
-        },
-        &mut |u| {
-            if record {
-                ent_reads.push(u);
-            }
-        },
-    )?;
-    if record {
-        for u in ent_reads {
-            ctx.recorder.record_point_entity(u, &FieldMask::empty());
-        }
-        for u in adj_reads {
-            ctx.recorder.record_edge_adj(u, rel_kinds, EdgeDir::Out);
-        }
-    }
+    let g = {
+        let mut sink = RecorderGraphSink::new(ctx.recorder, rel_kinds);
+        CsrGraph::build_tracked_with_sink(ctx.txn, &ctx.dbs, nodes, rel_kinds, weighted, opts, &mut sink)?
+    };
     ctx.charge_heap(g.heap_bytes())?;
     Ok(Arc::new(g))
 }
@@ -1194,15 +1199,15 @@ fn get_or_build_csr<R: KvRead>(
         nodes.sort_unstable();
         nodes.dedup();
         let commit_seq = read_commit_seq(ctx.txn, &ctx.dbs)?;
-        let cache_key = CsrCacheKey {
-            schema_epoch: ctx.schema.epoch,
+        if let Some(cached) = cache.get_by_nodes(
+            ctx.schema.epoch,
             commit_seq,
-            txnid: ctx.txn.txnid(),
-            source: CsrSourceKey::Nodes { include_trashed: opts.include_trashed, nodes: nodes.clone() },
-            rel_kinds: rel_kinds.to_vec(),
+            ctx.txn.txnid(),
+            opts.include_trashed,
+            &nodes,
+            rel_kinds,
             weighted,
-        };
-        if let Some(cached) = cache.get(&cache_key) {
+        ) {
             if !ctx.recorder.is_noop() {
                 if !opts.include_trashed {
                     for &u in &nodes {
@@ -1217,9 +1222,28 @@ fn get_or_build_csr<R: KvRead>(
             ctx.charge_heap(cached.heap_bytes())?;
             return Ok(cached);
         }
-        let build_opts = GraphBuildOpts { max_heap_bytes: ctx.remaining_heap(), ..*opts };
+        let key_bytes = nodes.len().saturating_mul(std::mem::size_of::<EntityKey>());
+        // Only clone `nodes` for the CSR cache key when remaining heap covers both the clone and
+        // the CSR node table (`12 B/node`), avoiding both unbudgeted clones and spurious budget errors.
+        let cache_key = if key_bytes.saturating_add(nodes.len().saturating_mul(12)) <= ctx.remaining_heap() {
+            Some(CsrCacheKey {
+                schema_epoch: ctx.schema.epoch,
+                commit_seq,
+                txnid: ctx.txn.txnid(),
+                source: CsrSourceKey::Nodes { include_trashed: opts.include_trashed, nodes: nodes.clone() },
+                rel_kinds: rel_kinds.to_vec(),
+                weighted,
+            })
+        } else {
+            None
+        };
+        let build_max_heap =
+            if cache_key.is_some() { ctx.remaining_heap().saturating_sub(key_bytes) } else { ctx.remaining_heap() };
+        let build_opts = GraphBuildOpts { max_heap_bytes: build_max_heap, ..*opts };
         let g = build_tracked_csr(ctx, nodes, rel_kinds, weighted, &build_opts)?;
-        cache.put(cache_key, Arc::clone(&g));
+        if let Some(key) = cache_key {
+            cache.put(key, Arc::clone(&g));
+        }
         return Ok(g);
     }
 
@@ -1227,15 +1251,26 @@ fn get_or_build_csr<R: KvRead>(
     build_tracked_csr(ctx, nodes, rel_kinds, weighted, &build_opts)
 }
 
-/// Returns `true` when parallel edges between the same `(src, dst)` are structurally impossible
-/// by schema (`dir != EdgeDir::Both`, a single `RelKindId`, and cardinality in
-/// `{OneToOne, OneToMany, ManyToOne}`), allowing Jaccard Phase-2 degree counting in O(1) memory.
-fn is_unique_single_rel_dir(schema: &CompiledSchema, rel_kinds: &[RelKindId], dir: EdgeDir) -> bool {
-    dir != EdgeDir::Both
-        && rel_kinds.len() == 1
-        && schema.relation_by_id(rel_kinds[0]).is_some_and(|r| {
-            matches!(r.cardinality, Cardinality::OneToOne | Cardinality::OneToMany | Cardinality::ManyToOne)
-        })
+/// Classifies single-relation, single-direction Jaccard cardinality for exact fast paths:
+/// - `OneToOne(Out|In)`, `OneToMany(Out)`, `ManyToOne(In)` -> [`JaccardCardinalityHint::AlwaysEmpty`]
+/// - `ManyToOne(Out)`, `OneToMany(In)` -> [`JaccardCardinalityHint::SinglePeerUnique`]
+/// - everything else -> [`JaccardCardinalityHint::General`]
+fn jaccard_cardinality_hint(schema: &CompiledSchema, rel_kinds: &[RelKindId], dir: EdgeDir) -> JaccardCardinalityHint {
+    if dir == EdgeDir::Both || rel_kinds.len() != 1 {
+        return JaccardCardinalityHint::General;
+    }
+    let Some(r) = schema.relation_by_id(rel_kinds[0]) else {
+        return JaccardCardinalityHint::General;
+    };
+    match (r.cardinality, dir) {
+        (Cardinality::OneToOne, EdgeDir::Out | EdgeDir::In)
+        | (Cardinality::OneToMany, EdgeDir::Out)
+        | (Cardinality::ManyToOne, EdgeDir::In) => JaccardCardinalityHint::AlwaysEmpty,
+        (Cardinality::ManyToOne, EdgeDir::Out) | (Cardinality::OneToMany, EdgeDir::In) => {
+            JaccardCardinalityHint::SinglePeerUnique
+        }
+        _ => JaccardCardinalityHint::General,
+    }
 }
 
 fn eval_graph_analyze<R: KvRead>(
@@ -1326,61 +1361,23 @@ fn eval_graph_analyze<R: KvRead>(
                 cancel: ctx.budgets.cancel,
                 include_trashed: opts.include_trashed,
             };
-            let recording = !ctx.recorder.is_noop();
-            let empty_mask = FieldMask::empty();
-            let mut adj_rec: Vec<(EntityKey, EdgeDir)> = Vec::new();
-            let mut ent_rec: Vec<EntityKey> = Vec::new();
-            let hits = if is_adamic {
-                adamic_adar_similar_tracked(
-                    ctx.txn,
-                    &ctx.dbs,
-                    filter,
-                    rel_kinds,
-                    *dir,
-                    *seed,
-                    *top_k,
-                    &sim_opts,
-                    &mut |u, d| {
-                        if recording {
-                            adj_rec.push((u, d));
-                        }
-                    },
-                    &mut |ek| {
-                        if recording {
-                            ent_rec.push(ek);
-                        }
-                    },
-                )?
-            } else {
-                let unique_single_rel_dir = is_unique_single_rel_dir(ctx.schema, rel_kinds, *dir);
-                jaccard_similar_tracked_with_uniqueness(
-                    ctx.txn,
-                    &ctx.dbs,
-                    filter,
-                    rel_kinds,
-                    *dir,
-                    *seed,
-                    *top_k,
-                    unique_single_rel_dir,
-                    &sim_opts,
-                    &mut |u, d| {
-                        if recording {
-                            adj_rec.push((u, d));
-                        }
-                    },
-                    &mut |ek| {
-                        if recording {
-                            ent_rec.push(ek);
-                        }
-                    },
-                )?
+            let hits = {
+                let hint = if is_adamic {
+                    JaccardCardinalityHint::General
+                } else {
+                    jaccard_cardinality_hint(ctx.schema, rel_kinds, *dir)
+                };
+                let mut sink = RecorderGraphSink::new(ctx.recorder, rel_kinds);
+                if is_adamic {
+                    adamic_adar_similar_with_sink(
+                        ctx.txn, &ctx.dbs, filter, rel_kinds, *dir, *seed, *top_k, &sim_opts, &mut sink,
+                    )?
+                } else {
+                    jaccard_similar_with_sink(
+                        ctx.txn, &ctx.dbs, filter, rel_kinds, *dir, *seed, *top_k, hint, &sim_opts, &mut sink,
+                    )?
+                }
             };
-            for (u, d) in adj_rec {
-                ctx.recorder.record_edge_adj(u, rel_kinds, d);
-            }
-            for ek in ent_rec {
-                ctx.recorder.record_point_entity(ek, &empty_mask);
-            }
             ctx.charge_heap(hits.len().saturating_mul(std::mem::size_of::<HitOutput>()))?;
             ctx.explain.rows_returned = hits.len() as u64;
             Ok(QueryResult::Hits(
@@ -5191,7 +5188,7 @@ mod budget_tests {
     }
 
     #[test]
-    fn is_unique_single_rel_dir_and_exec_jaccard_and_csr_post_collect_budget() {
+    fn jaccard_cardinality_hint_and_exec_jaccard_and_csr_post_collect_budget() {
         use elmdb_engine::{RawEndpoint, RawField, RawFieldKind, RawRelation, RawSchema, RawType};
         use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
         use elmdb_storage::{BootId, DurabilityMode};
@@ -5235,19 +5232,23 @@ mod budget_tests {
         let rm1 = sc.relation_by_name("rm1").unwrap().id;
         let rmm = sc.relation_by_name("rmm").unwrap().id;
 
-        // Exhaustive check of `is_unique_single_rel_dir` across all cardinalities, directions, and arities.
-        for rk in [r11, r1m, rm1] {
-            assert!(is_unique_single_rel_dir(&sc, &[rk], EdgeDir::Out));
-            assert!(is_unique_single_rel_dir(&sc, &[rk], EdgeDir::In));
-            assert!(!is_unique_single_rel_dir(&sc, &[rk], EdgeDir::Both));
-        }
-        assert!(!is_unique_single_rel_dir(&sc, &[rmm], EdgeDir::Out));
-        assert!(!is_unique_single_rel_dir(&sc, &[rmm], EdgeDir::In));
-        assert!(!is_unique_single_rel_dir(&sc, &[], EdgeDir::Out));
-        assert!(!is_unique_single_rel_dir(&sc, &[r11, rm1], EdgeDir::Out));
-        assert!(!is_unique_single_rel_dir(&sc, &[RelKindId(999)], EdgeDir::Out));
+        // Exhaustive check of `jaccard_cardinality_hint` across all cardinalities, directions, and arities.
+        assert_eq!(jaccard_cardinality_hint(&sc, &[r11], EdgeDir::Out), JaccardCardinalityHint::AlwaysEmpty);
+        assert_eq!(jaccard_cardinality_hint(&sc, &[r11], EdgeDir::In), JaccardCardinalityHint::AlwaysEmpty);
+        assert_eq!(jaccard_cardinality_hint(&sc, &[r11], EdgeDir::Both), JaccardCardinalityHint::General);
+        assert_eq!(jaccard_cardinality_hint(&sc, &[r1m], EdgeDir::Out), JaccardCardinalityHint::AlwaysEmpty);
+        assert_eq!(jaccard_cardinality_hint(&sc, &[r1m], EdgeDir::In), JaccardCardinalityHint::SinglePeerUnique);
+        assert_eq!(jaccard_cardinality_hint(&sc, &[r1m], EdgeDir::Both), JaccardCardinalityHint::General);
+        assert_eq!(jaccard_cardinality_hint(&sc, &[rm1], EdgeDir::Out), JaccardCardinalityHint::SinglePeerUnique);
+        assert_eq!(jaccard_cardinality_hint(&sc, &[rm1], EdgeDir::In), JaccardCardinalityHint::AlwaysEmpty);
+        assert_eq!(jaccard_cardinality_hint(&sc, &[rm1], EdgeDir::Both), JaccardCardinalityHint::General);
+        assert_eq!(jaccard_cardinality_hint(&sc, &[rmm], EdgeDir::Out), JaccardCardinalityHint::General);
+        assert_eq!(jaccard_cardinality_hint(&sc, &[rmm], EdgeDir::In), JaccardCardinalityHint::General);
+        assert_eq!(jaccard_cardinality_hint(&sc, &[], EdgeDir::Out), JaccardCardinalityHint::General);
+        assert_eq!(jaccard_cardinality_hint(&sc, &[r11, rm1], EdgeDir::Out), JaccardCardinalityHint::General);
+        assert_eq!(jaccard_cardinality_hint(&sc, &[RelKindId(999)], EdgeDir::Out), JaccardCardinalityHint::General);
 
-        // End-to-end Jaccard on ManyToOne(Out), OneToMany(In), and ManyToMany with non-adjacent parallel edges!
+        // End-to-end Jaccard on AlwaysEmpty, SinglePeerUnique (Out/In), and ManyToMany with parallel edges!
         let mut ops = Vec::new();
         for name in ["a", "b", "c", "d"] {
             ops.push(WireOp::Create {
@@ -5263,13 +5264,11 @@ mod budget_tests {
             weight: None,
             info: None,
         };
-        // ManyToOne (Out): a -> c, b -> c
+        ops.push(mk_link("r11", "a", "c"));
         ops.push(mk_link("rm1", "a", "c"));
         ops.push(mk_link("rm1", "b", "c"));
-        // OneToMany (In): c -> a, c -> b
         ops.push(mk_link("r1m", "c", "a"));
         ops.push(mk_link("r1m", "c", "b"));
-        // ManyToMany (Out) with non-adjacent parallel edges: a -> c, b -> c, b -> d, b -> c
         ops.push(mk_link("rmm", "a", "c"));
         ops.push(mk_link("rmm", "b", "c"));
         ops.push(mk_link("rmm", "b", "d"));
@@ -5280,12 +5279,26 @@ mod budget_tests {
         let dbs = eng.dbs();
         let ka = elmdb_engine::lookup_ext_id_in_txn(&ro, &dbs, "a").unwrap().unwrap();
         let kb = elmdb_engine::lookup_ext_id_in_txn(&ro, &dbs, "b").unwrap().unwrap();
+        let kc = elmdb_engine::lookup_ext_id_in_txn(&ro, &dbs, "c").unwrap().unwrap();
         drop(ro);
 
         let tid = sc.type_by_name("N").unwrap().id;
         let f_grp = sc.type_by_name("N").unwrap().field_by_name("grp").unwrap().id;
         let qe = QueryEngine::default();
         let src = || LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false });
+
+        // AlwaysEmpty cases match ForceUnoptimizedScan and return empty.
+        for (rk, dir, seed) in [(r11, EdgeDir::Out, ka), (r1m, EdgeDir::Out, kc), (rm1, EdgeDir::In, kc)] {
+            let plan = LogicalPlan::new(LogicalNode::GraphAnalyze {
+                input: Box::new(src()),
+                spec: GraphAnalyzeSpec::Jaccard { rel_kinds: vec![rk], dir, seed, top_k: 5 },
+            });
+            let opt = qe.execute(&eng, &plan, ExecBudgets::default()).unwrap();
+            let raw =
+                qe.execute_with_mode(&eng, &plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+            assert_eq!(opt.result, raw.result);
+            assert_eq!(opt.result, QueryResult::Hits(vec![]));
+        }
 
         for (rk, dir, expected_score) in [(rm1, EdgeDir::Out, 1.0), (r1m, EdgeDir::In, 1.0), (rmm, EdgeDir::Out, 0.5)] {
             let plan = LogicalPlan::new(LogicalNode::GraphAnalyze {
@@ -5302,11 +5315,8 @@ mod budget_tests {
             assert!((hits[0].score - expected_score).abs() < 1e-12);
         }
 
-        // `get_or_build_csr` general input path (`Filter(Source(Type))` -> WeakComponents) must re-snapshot
-        // `ctx.remaining_heap()` AFTER `collect_all_keys` charges 4 * 8 = 32 B:
-        // CSR build for 4 nodes + 2 edges needs `4 * 12 + 2 * 4 = 56 B`.
-        // With `max_heap_bytes = 80`, `collect_all_keys` (32 B) leaves 48 B < 56 B, so CSR build MUST
-        // fail with ResourceLimit (even though 56 B <= 80 B initial budget!) on BOTH cached and uncached paths.
+        // `get_or_build_csr` general input path (`Filter(Source(Type))` -> WeakComponents):
+        // 1. First run caches under `CsrSourceKey::Nodes`; second run hits `CsrCache::get_by_nodes` with zero clone.
         let filtered_csr_plan = LogicalPlan::new(LogicalNode::GraphAnalyze {
             input: Box::new(LogicalNode::Filter {
                 input: Box::new(src()),
@@ -5316,6 +5326,18 @@ mod budget_tests {
         });
         let full_res = qe.execute(&eng, &filtered_csr_plan, ExecBudgets::default()).unwrap();
         assert!(matches!(full_res.result, QueryResult::GraphGroups(_)));
+        let hit_res = qe.execute(&eng, &filtered_csr_plan, ExecBudgets::default()).unwrap();
+        assert!(hit_res.explain.pushed_filters.iter().any(|s| s == "CsrCacheHit"));
+
+        // 2. Exact budget (`32 collect + 60 CSR + 48 work = 140 B`) succeeds (`139 B` fails),
+        //    while `max_heap_bytes = 80` (`remaining = 48 < 56`) fails inside `CsrGraph::build_tracked` on both paths.
+        qe.clear_cache();
+        let tight_ok = ExecBudgets { max_heap_bytes: 140, ..ExecBudgets::default() };
+        assert!(qe.execute(&eng, &filtered_csr_plan, tight_ok).is_ok());
+        qe.clear_cache();
+        let tight_under = ExecBudgets { max_heap_bytes: 139, ..ExecBudgets::default() };
+        assert_eq!(qe.execute(&eng, &filtered_csr_plan, tight_under).unwrap_err().code, ErrorCode::ResourceLimit);
+
         qe.clear_cache();
         let tight = ExecBudgets { max_heap_bytes: 80, ..ExecBudgets::default() };
         let cached_err = qe.execute(&eng, &filtered_csr_plan, tight).unwrap_err();
