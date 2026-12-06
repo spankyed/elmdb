@@ -5,6 +5,7 @@ members = [
     "crates/elmdb-storage",
     "crates/elmdb-sim",
     "crates/elmdb-lmdb",
+    "crates/elmdb-hardwood",
     "crates/elmdb-wire",
     "crates/elmdb-engine",
     "crates/elmdb-projections",
@@ -38,6 +39,7 @@ elmdb-vec = { path = "crates/elmdb-vec" }
 elmdb-query = { path = "crates/elmdb-query" }
 elmdb-invalidation = { path = "crates/elmdb-invalidation" }
 lmdb-master-sys = "0.2.6"
+hardwood = { git = "https://github.com/spankyed/hardwood", rev = "82f2845ab76682407395362c6b8fdc2bd3944065" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.11.1"

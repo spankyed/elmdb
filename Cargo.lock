@@ -647,6 +647,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "elmdb-hardwood"
+version = "0.1.0"
+dependencies = [
+ "hardwood",
+ "tempfile",
+]
+
+[[package]]
 name = "elmdb-invalidation"
 version = "0.1.0"
 dependencies = [
@@ -1051,6 +1059,39 @@ dependencies = [
  "cfg-if",
  "crunchy",
  "zerocopy",
+]
+
+[[package]]
+name = "hardwood"
+version = "0.0.0"
+source = "git+https://github.com/spankyed/hardwood?rev=82f2845ab76682407395362c6b8fdc2bd3944065#82f2845ab76682407395362c6b8fdc2bd3944065"
+dependencies = [
+ "hardwood-format",
+ "hardwood-kernel",
+ "hardwood-sys",
+]
+
+[[package]]
+name = "hardwood-format"
+version = "0.0.0"
+source = "git+https://github.com/spankyed/hardwood?rev=82f2845ab76682407395362c6b8fdc2bd3944065#82f2845ab76682407395362c6b8fdc2bd3944065"
+
+[[package]]
+name = "hardwood-kernel"
+version = "0.0.0"
+source = "git+https://github.com/spankyed/hardwood?rev=82f2845ab76682407395362c6b8fdc2bd3944065#82f2845ab76682407395362c6b8fdc2bd3944065"
+dependencies = [
+ "hardwood-format",
+]
+
+[[package]]
+name = "hardwood-sys"
+version = "0.0.0"
+source = "git+https://github.com/spankyed/hardwood?rev=82f2845ab76682407395362c6b8fdc2bd3944065#82f2845ab76682407395362c6b8fdc2bd3944065"
+dependencies = [
+ "hardwood-kernel",
+ "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

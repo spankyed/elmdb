@@ -124,6 +124,7 @@ fn main() -> ExitCode {
 const SYNC_CHECKED_CRATES: &[&str] = &[
     "elmdb",
     "elmdb-engine",
+    "elmdb-hardwood",
     "elmdb-invalidation",
     "elmdb-lmdb",
     "elmdb-projections",
