@@ -184,7 +184,7 @@ fn save_node<W: KvMut>(
 }
 
 /// Computes overflow- and underflow-proof normalized transition probabilities `(dst, prob)` summing to `1.0`,
-/// coalescing parallel edges to the same destination in deterministic ascending `EntityKey` order,
+/// coalescing parallel edges to the same destination in deterministic ascending key order,
 /// plus the normalized out-weight sum (`0.0` if no edges, else in `[1.0, edges.len()]`).
 fn normalized_transitions<K: Copy + Ord>(edges: &[(K, f64)]) -> (Vec<(K, f64)>, f64) {
     let max_w = edges.iter().map(|(_, w)| *w).fold(0.0f64, f64::max);
@@ -540,10 +540,9 @@ impl IndexedMaxHeap {
             let end_child = (first_child + 4).min(len);
             let mut best = first_child;
             let mut best_item = self.entries[best];
-            for child in first_child..end_child {
-                let candidate = self.entries[child];
+            for (offset, &candidate) in self.entries[first_child..end_child].iter().enumerate().skip(1) {
                 if candidate.higher_than(best_item) {
-                    best = child;
+                    best = first_child + offset;
                     best_item = candidate;
                 }
             }
@@ -633,18 +632,22 @@ struct WorkingNode {
 /// Encapsulated Push PageRank working set enforcing 1-to-1 invariants across `nodes`, `key_to_idx`,
 /// `adj_cache`, and `heap`: every residual mutation automatically syncs the 4-ary `IndexedMaxHeap`,
 /// and every live neighbor is read from KV storage at most once and cached by dense `NodeIdx`.
-struct RankWorkingSet {
+struct RankWorkingSet<'a> {
     eps: f64,
+    relations: &'a [RelKindId],
+    weighted: bool,
     nodes: Vec<WorkingNode>,
     key_to_idx: FxHashMap<EntityKey, NodeIdx>,
     heap: IndexedMaxHeap,
     adj_cache: Vec<Option<Vec<(NodeIdx, f64)>>>,
 }
 
-impl RankWorkingSet {
-    fn new(eps: f64) -> Self {
+impl<'a> RankWorkingSet<'a> {
+    fn new(eps: f64, relations: &'a [RelKindId], weighted: bool) -> Self {
         Self {
             eps,
+            relations,
+            weighted,
             nodes: Vec::new(),
             key_to_idx: FxHashMap::default(),
             heap: IndexedMaxHeap::default(),
@@ -733,7 +736,6 @@ impl RankWorkingSet {
     /// Distributes `mass` across `u_idx`'s normalized out-neighbors, resolving each newly discovered
     /// neighbor via a single KV lookup on first expansion and indexing `adj_cache` directly by
     /// `NodeIdx` (zero hashing in the hot loop on subsequent pushes).
-    #[allow(clippy::too_many_arguments)]
     fn push_to_neighbors<R: KvRead>(
         &mut self,
         txn: &R,
@@ -741,17 +743,13 @@ impl RankWorkingSet {
         db: SubDbHandle,
         u_idx: NodeIdx,
         mass: f64,
-        relations: &[RelKindId],
-        weighted: bool,
     ) -> Result<()> {
         if self.adj_cache[u_idx.as_usize()].is_none() {
             let src = self.nodes[u_idx.as_usize()].key;
-            let raw = scan_adj_out_raw(txn, dbs, src, relations)?;
+            let raw = scan_adj_out_raw(txn, dbs, src, self.relations)?;
             let mut edges: Vec<(NodeIdx, f64)> = Vec::with_capacity(raw.len());
             for (dst, w, _) in raw {
-                let ew = effective_weight(w, weighted);
-                // `effective_weight` is never negative, and zero-weight edges yield 0.0 probability in `normalized_transitions`.
-                // mutant-skip: replace > with >= in RankWorkingSet::push_to_neighbors
+                let ew = effective_weight(w, self.weighted);
                 if ew > 0.0 {
                     let dst_idx = match self.key_to_idx.get(&dst).copied() {
                         Some(idx) => Some(idx),
@@ -816,7 +814,7 @@ pub fn drain_pushes_in_txn<W: KvMut>(
     let eps = meta.epsilon;
     // Read-through / write-back working set with a 4-ary indexed Gauss-Southwell heap seeded lazily
     // from `TAG_DIRTY` in bounded `O(max_pushes)` slices.
-    let mut ws = RankWorkingSet::new(eps);
+    let mut ws = RankWorkingSet::new(eps, relations, weighted);
     let mut next_dirty_ek: Option<u64> = Some(0);
     let mut missing_dirty: Vec<EntityKey> = Vec::new();
     let mut pushes = 0usize;
@@ -847,7 +845,7 @@ pub fn drain_pushes_in_txn<W: KvMut>(
         // mutant-skip: replace > with >= in drain_pushes_in_txn
         // When `out_weight == 0.0`, `scan_adj_out_raw` has no live positive-weight edges so entering the branch is an equivalent no-op optimization.
         if out_weight > 0.0 {
-            ws.push_to_neighbors(txn, dbs, db, u_idx, alpha * delta, relations, weighted)?;
+            ws.push_to_neighbors(txn, dbs, db, u_idx, alpha * delta)?;
             #[cfg(test)]
             LAST_DRAIN_PEAK_HEAP.with(|c| c.set(c.get().max(ws.heap.len())));
         }
@@ -1899,18 +1897,49 @@ mod rebuild_tests {
         assert_eq!(h.pop().unwrap().key, EntityKey(2));
         assert!(h.pop().is_none());
 
-        // Floyd heapify on 8 unsorted items (so `len = 8` exercises internal node `1` with children
-        // `5, 6, 7`, killing `len / 4 -> len % 4`), plus 4th child (`slot = 4`) being the max child
-        // of root (killing `first_child + 4 -> first_child * 4`).
-        for (i, val) in [1.0, 2.0, 3.0, 4.0, 8.0, 5.0, 6.0, 7.0].into_iter().enumerate() {
-            h.push_unheapified(DirtyQueueItem { abs_r: val, key: EntityKey(i as u64 + 1), idx: NodeIdx(i as u32) });
+        let assert_4ary_invariants = |heap: &IndexedMaxHeap, ctx: &str| {
+            let mut present_slots = 0usize;
+            for (slot, entry) in heap.entries.iter().enumerate() {
+                assert_eq!(heap.pos[entry.idx.as_usize()], HeapSlot(slot as u32), "{ctx}: pos mismatch at {slot}");
+                if slot > 0 {
+                    let parent = (slot - 1) >> 2;
+                    assert!(
+                        !entry.higher_than(heap.entries[parent]),
+                        "{ctx}: 4-ary heap order violated at slot {slot} (parent {parent})"
+                    );
+                }
+            }
+            for &pos_slot in &heap.pos {
+                if pos_slot.is_present() {
+                    present_slots += 1;
+                }
+            }
+            assert_eq!(present_slots, heap.len(), "{ctx}: pos present count != entries.len()");
+        };
+
+        // Floyd heapify across boundary sizes (1, 5, 6, 8, 21) asserting 4-ary invariants *immediately*
+        // after `finish_heapify()` (so `len / 4 -> len % 4` at `len = 8`, missing `.rev()`, and
+        // `first_child + 4 -> first_child * 4` at `slot = 4` are all killed directly).
+        for vals in [
+            vec![4.0],
+            vec![1.0, 2.0, 3.0, 4.0, 9.0],
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 9.0],
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 9.0, 8.0, 7.0],
+            (1..=21).map(|v| v as f64).collect::<Vec<_>>(),
+        ] {
+            for (i, &val) in vals.iter().enumerate() {
+                h.push_unheapified(DirtyQueueItem { abs_r: val, key: EntityKey(i as u64 + 1), idx: NodeIdx(i as u32) });
+            }
+            h.finish_heapify();
+            assert_4ary_invariants(&h, "after finish_heapify");
+            let mut expected = vals;
+            expected.sort_by(|a, b| b.total_cmp(a));
+            let mut heapified = Vec::new();
+            while let Some(it) = h.pop() {
+                heapified.push(it.abs_r);
+            }
+            assert_eq!(heapified, expected);
         }
-        h.finish_heapify();
-        let mut heapified = Vec::new();
-        while let Some(it) = h.pop() {
-            heapified.push(it.abs_r);
-        }
-        assert_eq!(heapified, vec![8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0]);
 
         // Targeted 4-ary remove where `last` MUST sift UP past `parent(s) = (s - 1) >> 2`.
         // Slots: 0=10, 1=9, 2=2, 3=8, 4=7, 5..=8=5..=2 (under 1), 9=1 (under 2), 10..=12=0 (under 2),
@@ -1921,6 +1950,7 @@ mod rebuild_tests {
             h.upsert(NodeIdx(i as u32), EntityKey(i as u64 + 1), val);
         }
         h.remove(NodeIdx(9));
+        assert_4ary_invariants(&h, "immediately after remove needing sift_up");
         h.remove(NodeIdx(9)); // removing absent entry is a no-op
         let mut drained = Vec::new();
         while let Some(it) = h.pop() {
@@ -2142,6 +2172,7 @@ mod rebuild_tests {
 
         struct CountingKvMut<'a, W: KvMut> {
             inner: &'a mut W,
+            gets: std::cell::RefCell<Vec<Vec<u8>>>,
             puts: Vec<Vec<u8>>,
             dels: Vec<Vec<u8>>,
         }
@@ -2151,6 +2182,7 @@ mod rebuild_tests {
             where
                 Self: 'c;
             fn get(&self, db: SubDbHandle, key: &[u8]) -> std::result::Result<Option<&[u8]>, StorageError> {
+                self.gets.borrow_mut().push(key.to_vec());
                 self.inner.get(db, key)
             }
             fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
@@ -2216,7 +2248,7 @@ mod rebuild_tests {
         let mut indexes = BTreeMap::new();
         indexes.insert(
             "r".into(),
-            RawIndex { kind: RawIndexKind::Rank { relations: vec!["refs".into()], weighted: true } },
+            RawIndex { kind: RawIndexKind::Rank { relations: vec!["refs".into(), "refs2".into()], weighted: true } },
         );
         let mut types = BTreeMap::new();
         types.insert("Doc".into(), RawType { fields: fields.clone(), indexes, ..Default::default() });
@@ -2226,9 +2258,14 @@ mod rebuild_tests {
             "refs".into(),
             RawRelation { cardinality: Cardinality::ManyToMany, acyclic: false, weighted: true, ..Default::default() },
         );
+        relations.insert(
+            "refs2".into(),
+            RawRelation { cardinality: Cardinality::ManyToMany, acyclic: false, weighted: true, ..Default::default() },
+        );
         engine.set_schema(&RawSchema { types, relations }).unwrap();
 
-        // Graph: a -> b, a -> unindexed Other node (must be filtered out), b -> d, c -> d.
+        // Graph: a -> b (parallel via refs w=1 + refs2 w=3), a -> z (zero-weight edge, must not load z),
+        // a -> unindexed Other node (must be filtered out), b -> d, c -> d.
         engine
             .execute_batch(&[
                 WireOp::Create {
@@ -2252,6 +2289,11 @@ mod rebuild_tests {
                     fields: vec![("name".into(), CanonicalValue::String("d".into()))],
                 },
                 WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("z".into()),
+                    fields: vec![("name".into(), CanonicalValue::String("z".into()))],
+                },
+                WireOp::Create {
                     type_name: "Other".into(),
                     external_id: Some("o".into()),
                     fields: vec![("name".into(), CanonicalValue::String("o".into()))],
@@ -2261,6 +2303,20 @@ mod rebuild_tests {
                     rel_kind: "refs".into(),
                     target: EntityTarget::ExternalId("b".into()),
                     weight: Some(1.0_f64.to_bits()),
+                    info: None,
+                },
+                WireOp::Link {
+                    source: EntityTarget::ExternalId("a".into()),
+                    rel_kind: "refs2".into(),
+                    target: EntityTarget::ExternalId("b".into()),
+                    weight: Some(3.0_f64.to_bits()),
+                    info: None,
+                },
+                WireOp::Link {
+                    source: EntityTarget::ExternalId("a".into()),
+                    rel_kind: "refs".into(),
+                    target: EntityTarget::ExternalId("z".into()),
+                    weight: Some(0.0_f64.to_bits()),
                     info: None,
                 },
                 WireOp::Link {
@@ -2322,23 +2378,37 @@ mod rebuild_tests {
                 let ek_b = lookup_ek("b")?;
                 let ek_c = lookup_ek("c")?;
                 let ek_d = lookup_ek("d")?;
+                let ek_z = lookup_ek("z")?;
 
-                // 1. True Gauss-Southwell increase-key + writeback skip inside `drain_pushes_in_txn`:
-                // Seed a=4.0, b=0.2, c=1.0 (3 dirty nodes, all loaded in one `max_pushes=3` seed slice), d=0.0 clean.
-                // Push 1 pops a (4.0) -> raises b to 2.2 > 1.0 (also filters out unindexed edge a->o!).
-                // Push 2 MUST pop b (2.2) before c (1.0) -> raises d to 1.1 > 1.0.
+                // 1. True Gauss-Southwell increase-key + writeback skip + single-read neighbor +
+                //    zero-weight edge exclusion + NodeIdx parallel-edge coalescing inside `drain_pushes_in_txn`:
+                // Seed a=4.0, b=0.2, c=1.0 (3 dirty nodes, all loaded in one `max_pushes=3` seed slice),
+                // d=0.0 clean, z=0.0 clean (connected to a via zero-weight edge -> must never be fetched).
+                // Push 1 pops a (4.0) -> parallel edges a->b (w=1, w=3) coalesce to prob=1.0, raising b to 2.2 > 1.0
+                // (while filtering out unindexed a->o and zero-weight a->z!).
+                // Push 2 MUST pop b (2.2) before c (1.0) -> discovers d with a SINGLE node_key(ek_d) get, raising d to 1.1 > 1.0.
                 // Push 3 MUST pop d (1.1) before c (1.0) -> c stays untouched -> 0 puts/dels for c!
                 txn.truncate(db)?;
-                let meta = RankMeta { damping: 0.5, epsilon: 0.1, node_count: 4 };
+                let meta = RankMeta { damping: 0.5, epsilon: 0.1, node_count: 5 };
                 txn.put(db, &[TAG_META], &meta.encode())?;
-                save_node(txn, db, ek_a, None, RankNode { x: 0.0, r: 4.0, out_weight: 1.0 }, 0.1)?;
+                save_node(txn, db, ek_a, None, RankNode { x: 0.0, r: 4.0, out_weight: 4.0 / 3.0 }, 0.1)?;
                 save_node(txn, db, ek_b, None, RankNode { x: 0.0, r: 0.2, out_weight: 1.0 }, 0.1)?;
                 save_node(txn, db, ek_c, None, RankNode { x: 0.0, r: 1.0, out_weight: 1.0 }, 0.1)?;
                 save_node(txn, db, ek_d, None, RankNode { x: 0.0, r: 0.0, out_weight: 0.0 }, 0.1)?;
+                save_node(txn, db, ek_z, None, RankNode { x: 0.0, r: 0.0, out_weight: 0.0 }, 0.1)?;
 
                 {
-                    let mut counted = CountingKvMut { inner: txn, puts: Vec::new(), dels: Vec::new() };
+                    let mut counted = CountingKvMut {
+                        inner: txn,
+                        gets: std::cell::RefCell::new(Vec::new()),
+                        puts: Vec::new(),
+                        dels: Vec::new(),
+                    };
                     assert_eq!(drain_pushes_in_txn(&mut counted, dbs, db, rel_ids, *weighted, 3)?, 3);
+                    let d_gets = counted.gets.borrow().iter().filter(|k| k.as_slice() == node_key(ek_d)).count();
+                    assert_eq!(d_gets, 1, "newly discovered neighbor d must be read from KV exactly once");
+                    let z_gets = counted.gets.borrow().iter().filter(|k| k.as_slice() == node_key(ek_z)).count();
+                    assert_eq!(z_gets, 0, "zero-weight edge target z must never be loaded from KV");
                     assert!(
                         !counted.puts.contains(&node_key(ek_c).to_vec()),
                         "unchanged node c must skip TAG_NODE put"
@@ -2658,7 +2728,7 @@ mod rebuild_tests {
         assert_eq!(probs[1].0, EntityKey(3));
         assert!((probs[1].1 - (4.0 / 6.0)).abs() < 1e-12);
 
-        // 1. Dense 260-node graph with out-degree 64 per node: with the indexed binary heap,
+        // 1. Dense 260-node graph with out-degree 64 per node: with the 4-ary indexed heap,
         // each vertex occupies at most one slot so peak heap size is strictly `<= n` (zero stale entries).
         let engine = open_rank_test_sim("/sim-rank-dense-compact");
         let n = 260usize;
