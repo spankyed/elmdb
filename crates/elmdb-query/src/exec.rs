@@ -1222,7 +1222,10 @@ fn get_or_build_csr<R: KvRead>(
             ctx.charge_heap(cached.heap_bytes())?;
             return Ok(cached);
         }
-        let key_bytes = nodes.len().saturating_mul(std::mem::size_of::<EntityKey>());
+        let key_bytes = nodes
+            .len()
+            .saturating_mul(std::mem::size_of::<EntityKey>())
+            .saturating_add(rel_kinds.len().saturating_mul(std::mem::size_of::<RelKindId>()));
         // Only clone `nodes` for the CSR cache key when remaining heap covers both the clone and
         // the CSR node table (`12 B/node`), avoiding both unbudgeted clones and spurious budget errors.
         let cache_key = if key_bytes.saturating_add(nodes.len().saturating_mul(12)) <= ctx.remaining_heap() {
@@ -1240,11 +1243,25 @@ fn get_or_build_csr<R: KvRead>(
         let build_max_heap =
             if cache_key.is_some() { ctx.remaining_heap().saturating_sub(key_bytes) } else { ctx.remaining_heap() };
         let build_opts = GraphBuildOpts { max_heap_bytes: build_max_heap, ..*opts };
-        let g = build_tracked_csr(ctx, nodes, rel_kinds, weighted, &build_opts)?;
-        if let Some(key) = cache_key {
-            cache.put(key, Arc::clone(&g));
+        match build_tracked_csr(ctx, nodes, rel_kinds, weighted, &build_opts) {
+            Ok(g) => {
+                if let Some(key) = cache_key {
+                    cache.put(key, Arc::clone(&g));
+                }
+                return Ok(g);
+            }
+            Err(e) if e.code == ErrorCode::ResourceLimit => {
+                if let Some(CsrCacheKey { source: CsrSourceKey::Nodes { nodes: retry_nodes, .. }, .. }) = cache_key {
+                    // Drop `cache_key` (reclaiming `key_bytes`) and retry once uncached so cache-key
+                    // cloning never creates a non-monotonic ResourceLimit cliff when `!include_trashed`
+                    // filters out trashed/missing input keys.
+                    let retry_opts = GraphBuildOpts { max_heap_bytes: ctx.remaining_heap(), ..*opts };
+                    return build_tracked_csr(ctx, retry_nodes, rel_kinds, weighted, &retry_opts);
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
         }
-        return Ok(g);
     }
 
     let build_opts = GraphBuildOpts { max_heap_bytes: ctx.remaining_heap(), ..*opts };
@@ -1362,7 +1379,7 @@ fn eval_graph_analyze<R: KvRead>(
                 include_trashed: opts.include_trashed,
             };
             let hits = {
-                let hint = if is_adamic {
+                let hint = if is_adamic || ctx.force_unoptimized {
                     JaccardCardinalityHint::General
                 } else {
                     jaccard_cardinality_hint(ctx.schema, rel_kinds, *dir)
@@ -5287,18 +5304,40 @@ mod budget_tests {
         let qe = QueryEngine::default();
         let src = || LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false });
 
-        // AlwaysEmpty cases match ForceUnoptimizedScan and return empty.
+        // AlwaysEmpty cases match ForceUnoptimizedScan and return empty; verify Optimized performs
+        // 0 adj reads while ForceUnoptimizedScan genuinely runs the General path (`> 0` adj reads)!
+        struct AdjCountRecorder(usize);
+        impl QueryReadRecorder for AdjCountRecorder {
+            fn record_edge_adj(&mut self, _: EntityKey, _: &[RelKindId], _: EdgeDir) {
+                self.0 += 1;
+            }
+        }
+        let (ro_chk, sc_chk) = eng.begin_read_pinned().unwrap();
         for (rk, dir, seed) in [(r11, EdgeDir::Out, ka), (r1m, EdgeDir::Out, kc), (rm1, EdgeDir::In, kc)] {
             let plan = LogicalPlan::new(LogicalNode::GraphAnalyze {
                 input: Box::new(src()),
                 spec: GraphAnalyzeSpec::Jaccard { rel_kinds: vec![rk], dir, seed, top_k: 5 },
             });
-            let opt = qe.execute(&eng, &plan, ExecBudgets::default()).unwrap();
-            let raw =
-                qe.execute_with_mode(&eng, &plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+            let mut rec_opt = AdjCountRecorder(0);
+            let opt = qe.execute_in_txn(&eng, &ro_chk, &sc_chk, &plan, ExecBudgets::default(), &mut rec_opt).unwrap();
+            let mut rec_raw = AdjCountRecorder(0);
+            let raw = qe
+                .execute_in_txn_with_mode(
+                    &eng,
+                    &ro_chk,
+                    &sc_chk,
+                    &plan,
+                    ExecBudgets::default(),
+                    &mut rec_raw,
+                    ExecMode::ForceUnoptimizedScan,
+                )
+                .unwrap();
             assert_eq!(opt.result, raw.result);
             assert_eq!(opt.result, QueryResult::Hits(vec![]));
+            assert_eq!(rec_opt.0, 0, "Optimized AlwaysEmpty must record 0 adj reads");
+            assert!(rec_raw.0 > 0, "ForceUnoptimizedScan must bypass AlwaysEmpty and scan adj");
         }
+        drop(ro_chk);
 
         for (rk, dir, expected_score) in [(rm1, EdgeDir::Out, 1.0), (r1m, EdgeDir::In, 1.0), (rmm, EdgeDir::Out, 0.5)] {
             let plan = LogicalPlan::new(LogicalNode::GraphAnalyze {
@@ -5355,5 +5394,95 @@ mod budget_tests {
             "general CSR uncached path must fail inside CsrGraph::build_tracked before allocating full CSR, got: {}",
             uncached_err.message
         );
+
+        // 3. Monotonic retry-uncached when `!include_trashed` filters out trashed keys:
+        //    Create 9 trashed entities (`t0..t8`) plus 3 live (`a, b, c`) = 12 existing keys in `LiteralKeys`,
+        //    and 55 extra `rmm` edges `a -> b` (58 live edges total: `approx_bytes = 3*12 + 58*4 = 268 B`,
+        //    `heap_bytes = 3*8 + 4*4 + 58*4 = 272 B`, `work = 3*12 = 36 B`).
+        //    `LiteralKeys` charges `12*16 = 192 B` + `collect_all_keys` `12*8 = 96 B` = `288 B`;
+        //    `key_bytes = 12*8 + 1*2 = 98 B`, `12*12 = 144 B` -> cache-key threshold `remaining >= 242 B`.
+        let mut trash_ops = Vec::new();
+        for i in 0..9 {
+            trash_ops.push(WireOp::Create {
+                type_name: "N".into(),
+                external_id: Some(format!("t{i}")),
+                fields: vec![],
+            });
+            trash_ops.push(WireOp::Trash { target: EntityTarget::ExternalId(format!("t{i}")) });
+        }
+        for _ in 0..55 {
+            trash_ops.push(mk_link("rmm", "a", "b"));
+        }
+        eng.execute_batch(&trash_ops).unwrap();
+        let (ro_lit, _) = eng.begin_read_pinned().unwrap();
+        let mut lit_keys = vec![ka, kb, kc];
+        for i in 0..9 {
+            lit_keys.push(elmdb_engine::lookup_ext_id_in_txn(&ro_lit, &eng.dbs(), &format!("t{i}")).unwrap().unwrap());
+        }
+        drop(ro_lit);
+        let cliff_plan = LogicalPlan::new(LogicalNode::GraphAnalyze {
+            input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(lit_keys.clone()))),
+            spec: GraphAnalyzeSpec::WeakComponents { rel_kinds: vec![rmm] },
+        });
+        // At `max_heap_bytes = 600` (`remaining = 312 >= 242`): `cache_key = Some(...)` -> `build_max_heap = 214 < 268`
+        // fails, then uncached retry with `retry_opts.max_heap_bytes = 312 >= 268` SUCCEEDS (`288 + 272 + 36 = 596 <= 600`)!
+        qe.clear_cache();
+        assert!(qe.execute(&eng, &cliff_plan, ExecBudgets { max_heap_bytes: 600, ..ExecBudgets::default() }).is_ok());
+        // At `max_heap_bytes = 530` (`remaining = 242 >= 242`, initial `opts.max_heap_bytes = 530 >= 268`):
+        // `cache_key = Some(...)` -> first build fails (`144 < 268`), retry MUST use `remaining = 242 < 268` and fail
+        // INSIDE `CsrGraph::build_tracked` ("graph projection") before allocating full CSR (kills deleting `max_heap_bytes`)!
+        qe.clear_cache();
+        let retry_err =
+            qe.execute(&eng, &cliff_plan, ExecBudgets { max_heap_bytes: 530, ..ExecBudgets::default() }).unwrap_err();
+        assert_eq!(retry_err.code, ErrorCode::ResourceLimit);
+        assert!(
+            retry_err.message.contains("graph projection"),
+            "retry must fail inside CsrGraph::build_tracked, got: {}",
+            retry_err.message
+        );
+
+        // Non-ResourceLimit error inside `build_tracked_csr` must NOT retry (kills `e.code == ResourceLimit -> true`).
+        let store_corrupt = SimKvStore::new(SimKvConfig::default());
+        let (eng_c, _) = Engine::open(
+            store_corrupt.clone(),
+            SimVfs::new(BootId([0x72; 16])),
+            SimClock::new(1_000),
+            std::path::Path::new("/sim_1c_corrupt_no_retry"),
+            DurabilityMode::Unsafe,
+        )
+        .unwrap();
+        let mut s_c = RawSchema::default();
+        s_c.types.insert("N".into(), RawType::default());
+        eng_c.set_schema(&s_c).unwrap();
+        eng_c
+            .execute_batch(&[WireOp::Create { type_name: "N".into(), external_id: Some("bad".into()), fields: vec![] }])
+            .unwrap();
+        let k_bad = eng_c.get_row("bad").unwrap().unwrap().key;
+        {
+            let mut w = eng_c.gate().begin_write().unwrap();
+            w.put(eng_c.dbs().entities, &k_bad.to_ne_bytes(), &[0xFF]).unwrap();
+            w.commit().unwrap();
+        }
+        struct EntCountRec(usize);
+        impl QueryReadRecorder for EntCountRec {
+            fn record_point_entity(&mut self, _: EntityKey, _: &FieldMask) {
+                self.0 += 1;
+            }
+        }
+        let corrupt_plan = LogicalPlan::new(LogicalNode::GraphAnalyze {
+            input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![k_bad]))),
+            spec: GraphAnalyzeSpec::WeakComponents { rel_kinds: vec![] },
+        });
+        let (ro_c, sc_c) = eng_c.begin_read_pinned().unwrap();
+        let mut rec_c = EntCountRec(0);
+        let qe_c = QueryEngine::default();
+        assert_eq!(
+            qe_c.execute_in_txn(&eng_c, &ro_c, &sc_c, &corrupt_plan, ExecBudgets::default(), &mut rec_c)
+                .unwrap_err()
+                .code,
+            ErrorCode::Corrupted
+        );
+        // 1 call in `eval_source(LiteralKeys)` + 1 call in `build_tracked_csr` == 2 (would be 3 if retried!).
+        assert_eq!(rec_c.0, 2, "non-ResourceLimit error in build_tracked_csr must not retry");
     }
 }

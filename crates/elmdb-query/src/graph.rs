@@ -1328,6 +1328,22 @@ fn push_top_k(heap: &mut BinaryHeap<TopKSimEntry>, top_k: usize, entry: TopKSimE
     }
 }
 
+fn read_entity_meta_direct<R: KvRead, S: GraphReadSink>(
+    txn: &R,
+    dbs: &SystemDbs,
+    key: EntityKey,
+    sink: &mut S,
+) -> Result<Option<(bool, TypeId)>> {
+    sink.on_entity_read(key);
+    match txn.get(dbs.entities, &key.to_ne_bytes())? {
+        None => Ok(None),
+        Some(raw) => {
+            let (hdr, _) = decode_row_header(raw)?;
+            Ok(Some((!hdr.is_trashed(), hdr.type_id)))
+        }
+    }
+}
+
 fn entity_meta_cached<R: KvRead, S: GraphReadSink>(
     txn: &R,
     dbs: &SystemDbs,
@@ -1338,14 +1354,7 @@ fn entity_meta_cached<R: KvRead, S: GraphReadSink>(
 ) -> Result<Option<(bool, TypeId)>> {
     meta_cache
         .get_or_try_insert_with(budget, key, "similarity entity cache exceeds memory budget", || {
-            sink.on_entity_read(key);
-            match txn.get(dbs.entities, &key.to_ne_bytes())? {
-                None => Ok(None),
-                Some(raw) => {
-                    let (hdr, _) = decode_row_header(raw)?;
-                    Ok(Some((!hdr.is_trashed(), hdr.type_id)))
-                }
-            }
+            read_entity_meta_direct(txn, dbs, key, sink)
         })
         .copied()
 }
@@ -1526,11 +1535,6 @@ pub(crate) fn jaccard_similar_with_sink<R: KvRead, S: GraphReadSink>(
         return Ok(Vec::new());
     }
     let mut budget = HeapBudget::new(opts.max_heap_bytes);
-    let mut meta_cache: BudgetedMap<EntityKey, Option<(bool, TypeId)>, META_CACHE_ENTRY_BYTES> = BudgetedMap::default();
-    if !is_entity_live_cached(txn, dbs, seed, opts.include_trashed, &mut meta_cache, &mut budget, sink)? {
-        return Ok(Vec::new());
-    }
-    let mut adj_cur = txn.cursor(dbs.adj)?;
     let rev_dir = match dir {
         EdgeDir::Out => EdgeDir::In,
         EdgeDir::In => EdgeDir::Out,
@@ -1539,14 +1543,19 @@ pub(crate) fn jaccard_similar_with_sink<R: KvRead, S: GraphReadSink>(
 
     if single_rel_dir && hint == JaccardCardinalityHint::SinglePeerUnique {
         // `ManyToOne(Out)` or `OneToMany(In)`: `seed` has at most 1 live neighbor `mid`, and every
-        // live candidate `other` on `adj(mid, rev_dir)` has `a == b == shared == 1` (`score == 1.0`).
-        // Stream `mid`'s reverse adjacency directly into a bounded O(top_k) max-heap of smallest keys.
+        // distinct live candidate `other` on `adj(mid, rev_dir)` has `a == b == shared == 1`
+        // (`score == 1.0`). Inspect headers directly on the stack (zero `meta_cache` / zero hash
+        // tables) and stream matches into a bounded O(top_k) max-heap of smallest keys.
+        if !opts.include_trashed && !read_entity_meta_direct(txn, dbs, seed, sink)?.is_some_and(|(live, _)| live) {
+            return Ok(Vec::new());
+        }
+        let mut adj_cur = txn.cursor(dbs.adj)?;
         sink.on_adj_read(seed, dir);
         let mut unique_mid: Option<EntityKey> = None;
         let mut seen = 0usize;
         let mut find_mid = |peer: EntityKey| -> Result<()> {
             poll_cancel_every_64(&mut seen, opts.cancel)?;
-            if is_entity_live_cached(txn, dbs, peer, opts.include_trashed, &mut meta_cache, &mut budget, sink)? {
+            if opts.include_trashed || read_entity_meta_direct(txn, dbs, peer, sink)?.is_some_and(|(live, _)| live) {
                 unique_mid = Some(peer);
             }
             Ok(())
@@ -1566,19 +1575,18 @@ pub(crate) fn jaccard_similar_with_sink<R: KvRead, S: GraphReadSink>(
             if other == seed {
                 return Ok(());
             }
-            if !is_entity_live_cached(txn, dbs, other, opts.include_trashed, &mut meta_cache, &mut budget, sink)? {
-                return Ok(());
-            }
-            if !candidate_matches(
-                txn,
-                dbs,
-                other,
-                candidates,
-                opts.include_trashed,
-                &mut meta_cache,
-                &mut budget,
-                sink,
-            )? {
+            let eligible = match candidates {
+                SimilarityCandidates::Set(set) => {
+                    set.contains(&other)
+                        && (opts.include_trashed
+                            || read_entity_meta_direct(txn, dbs, other, sink)?.is_some_and(|(live, _)| live))
+                }
+                SimilarityCandidates::Type(tid) => read_entity_meta_direct(txn, dbs, other, sink)?
+                    .is_some_and(|(live, t)| t == tid && (opts.include_trashed || live)),
+                SimilarityCandidates::Any => read_entity_meta_direct(txn, dbs, other, sink)?
+                    .is_some_and(|(live, _)| opts.include_trashed || live),
+            };
+            if !eligible {
                 return Ok(());
             }
             if best.len() < top_k {
@@ -1600,6 +1608,12 @@ pub(crate) fn jaccard_similar_with_sink<R: KvRead, S: GraphReadSink>(
         }
         return Ok(best.into_sorted_vec().into_iter().map(|k| (k, 1.0)).collect());
     }
+
+    let mut meta_cache: BudgetedMap<EntityKey, Option<(bool, TypeId)>, META_CACHE_ENTRY_BYTES> = BudgetedMap::default();
+    if !is_entity_live_cached(txn, dbs, seed, opts.include_trashed, &mut meta_cache, &mut budget, sink)? {
+        return Ok(Vec::new());
+    }
+    let mut adj_cur = txn.cursor(dbs.adj)?;
 
     let mut seed_nbrs: BudgetedSet<EntityKey, NEIGHBOR_SET_ENTRY_BYTES> = BudgetedSet::default();
     fill_neighbors_set_tracked(
@@ -1755,6 +1769,7 @@ pub(crate) fn adamic_adar_similar_with_sink<R: KvRead, S: GraphReadSink>(
     if top_k == 0 {
         return Ok(Vec::new());
     }
+    check_cancel(opts.cancel)?;
     let mut budget = HeapBudget::new(opts.max_heap_bytes);
     let mut meta_cache: BudgetedMap<EntityKey, Option<(bool, TypeId)>, META_CACHE_ENTRY_BYTES> = BudgetedMap::default();
     if !is_entity_live_cached(txn, dbs, seed, opts.include_trashed, &mut meta_cache, &mut budget, sink)? {
@@ -3025,5 +3040,117 @@ mod phase2_graph_tests {
         assert_eq!(TopKSimEntry { key: EntityKey(1), score: 0.5 }, TopKSimEntry { key: EntityKey(1), score: 0.5 });
         assert_ne!(TopKSimEntry { key: EntityKey(1), score: 0.5 }, TopKSimEntry { key: EntityKey(2), score: 0.5 });
         assert_ne!(TopKSimEntry { key: EntityKey(1), score: 0.5 }, TopKSimEntry { key: EntityKey(1), score: 0.75 });
+
+        // 7. `SinglePeerUnique` uses ZERO `meta_cache` (true O(top_k) = 16 B even with `include_trashed: false`
+        //    across `Any`, `Type`, and `Set` candidates — and `Set` skips LMDB reads for non-member peers!).
+        let spu_live_16 = GraphBuildOpts { include_trashed: false, max_heap_bytes: 16, ..GraphBuildOpts::default() };
+        assert_eq!(
+            jaccard_similar_with_sink(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Any,
+                &[RelKindId(1)],
+                EdgeDir::Out,
+                EntityKey(1),
+                2,
+                JaccardCardinalityHint::SinglePeerUnique,
+                &spu_live_16,
+                &mut noop_sink,
+            )
+            .unwrap(),
+            vec![(EntityKey(3), 1.0), (EntityKey(4), 1.0)]
+        );
+        // `Type(TypeId(1))` matches, `Type(TypeId(2))` filters out all peers in O(top_k) memory.
+        assert_eq!(
+            jaccard_similar_with_sink(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Type(TypeId(1)),
+                &[RelKindId(1)],
+                EdgeDir::Out,
+                EntityKey(1),
+                2,
+                JaccardCardinalityHint::SinglePeerUnique,
+                &spu_live_16,
+                &mut noop_sink,
+            )
+            .unwrap(),
+            vec![(EntityKey(3), 1.0), (EntityKey(4), 1.0)]
+        );
+        assert!(
+            jaccard_similar_with_sink(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Type(TypeId(2)),
+                &[RelKindId(1)],
+                EdgeDir::Out,
+                EntityKey(1),
+                2,
+                JaccardCardinalityHint::SinglePeerUnique,
+                &spu_live_16,
+                &mut noop_sink,
+            )
+            .unwrap()
+            .is_empty()
+        );
+        // `Set([3, 6(trashed)])` with `include_trashed: false` reads ONLY `seed(1)`, `mid(2)`, `3`, and `6`
+        // (skipping non-member peers 4, 5, 7!) and rejects trashed peer 6.
+        let small_set = FxHashSet::from_iter([EntityKey(3), EntityKey(6)]);
+        let mut set_ent_reads = Vec::new();
+        let mut set_sink = ClosureReadSink { on_adj: &mut |_, _| {}, on_entity: &mut |e| set_ent_reads.push(e) };
+        let res_set_live = jaccard_similar_with_sink(
+            &ro,
+            &dbs,
+            SimilarityCandidates::Set(&small_set),
+            &[RelKindId(1)],
+            EdgeDir::Out,
+            EntityKey(1),
+            2,
+            JaccardCardinalityHint::SinglePeerUnique,
+            &spu_live_16,
+            &mut set_sink,
+        )
+        .unwrap();
+        assert_eq!(res_set_live, vec![(EntityKey(3), 1.0)]);
+        assert!(!set_ent_reads.contains(&EntityKey(4)), "Set filter must skip LMDB read for non-member peer 4");
+        assert!(!set_ent_reads.contains(&EntityKey(5)), "Set filter must skip LMDB read for non-member peer 5");
+        // Trashed seed (6) on `SinglePeerUnique` with `!include_trashed` returns empty cleanly.
+        assert!(
+            jaccard_similar_with_sink(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Any,
+                &[RelKindId(1)],
+                EdgeDir::Out,
+                EntityKey(6),
+                2,
+                JaccardCardinalityHint::SinglePeerUnique,
+                &spu_live_16,
+                &mut noop_sink,
+            )
+            .unwrap()
+            .is_empty()
+        );
+
+        // 8. `adamic_adar_similar_with_sink` honors entry `check_cancel` even on missing/trashed seed.
+        let cancelled = AtomicBool::new(true);
+        let cancel_opts = GraphBuildOpts { cancel: Some(&cancelled), ..GraphBuildOpts::default() };
+        assert_eq!(
+            adamic_adar_similar_tracked(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Any,
+                &[RelKindId(1)],
+                EdgeDir::Out,
+                EntityKey(9999),
+                2,
+                &cancel_opts,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::Cancelled
+        );
     }
 }
