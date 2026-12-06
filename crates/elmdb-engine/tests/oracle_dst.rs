@@ -1127,7 +1127,7 @@ fn pr268_batch2_atomic_exec_batch_archived_fields_restore_extras_and_abort_savep
     // Unset on archived declared fields MUST succeed even when `additional_fields == false`,
     // cleaning up spilled blobs and `ref_in` and recording the archived FieldIds in `changed_fields`!
     let archived_legacy_id =
-        engine.schema().type_by_name("Item").unwrap().fields.iter().find(|f| f.name == "legacy_blob").unwrap().id;
+        engine.schema().type_by_name("Item").unwrap().fields().iter().find(|f| f.name == "legacy_blob").unwrap().id;
     let strict_unset_sum = engine
         .execute_batch(&[WireOp::Unset {
             target: EntityTarget::ExternalId("arch-strict".into()),
@@ -1170,7 +1170,7 @@ fn pr268_batch2_atomic_exec_batch_archived_fields_restore_extras_and_abort_savep
     // Patch `legacy_blob` (writes to extra AND scrubs archived FieldId), then Unset -> MUST NOT resurrect!
     // Also verify `changed_fields` records both the scrubbed archived FieldId and `EXTRA_BLOB_FIELD_ID`!
     let archived_legacy_id =
-        engine.schema().type_by_name("Item").unwrap().fields.iter().find(|f| f.name == "legacy_blob").unwrap().id;
+        engine.schema().type_by_name("Item").unwrap().fields().iter().find(|f| f.name == "legacy_blob").unwrap().id;
     let patch_sum = engine
         .execute_batch(&[WireOp::Patch {
             target: EntityTarget::ExternalId("arch-extra".into()),
@@ -1466,15 +1466,16 @@ fn phase0a_rust_hook_no_rerun_on_map_full_savepoint_panic_guard_and_archived_tie
     assert!(fa.0 < fb.0);
     let synth = CompiledSchema {
         epoch: base_sc.epoch + 1,
-        types: vec![TypeDef {
-            id: TypeId(t0.id.0),
-            name: t0.name.clone(),
-            short_code: t0.short_code.clone(),
-            additional_fields: false,
-            change_order: false,
-            declared_by: None,
-            archived: false,
-            fields: vec![
+        types: vec![TypeDef::new(
+            TypeId(t0.id.0),
+            t0.name.clone(),
+            false,
+            false,
+            t0.short_code.clone(),
+            false,
+            None,
+            t0.next_field_id,
+            vec![
                 FieldDef {
                     id: FieldId(fa.0),
                     name: "shared".into(),
@@ -1492,8 +1493,7 @@ fn phase0a_rust_hook_no_rerun_on_map_full_savepoint_panic_guard_and_archived_tie
                     archived: true,
                 },
             ],
-            next_field_id: t0.next_field_id,
-        }],
+        )],
         relations: vec![],
         indexes: vec![],
         next_type_id: base_sc.next_type_id,

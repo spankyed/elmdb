@@ -4437,10 +4437,10 @@ fn stack2_unified_resolve_field_oracle_and_lossless_dump_load_entity_keys_hwm_ar
     let loaded_schema = loaded.schema().unwrap();
     let old_td = loaded_schema.type_by_name_any("OldType").expect("OldType archived preserved");
     assert!(old_td.archived);
-    assert!(!old_td.fields.iter().find(|f| f.name == "a").unwrap().archived);
-    assert!(old_td.fields.iter().find(|f| f.name == "b").unwrap().archived);
+    assert!(!old_td.fields().iter().find(|f| f.name == "a").unwrap().archived);
+    assert!(old_td.fields().iter().find(|f| f.name == "b").unwrap().archived);
     let doc_td = loaded_schema.type_by_name("Doc").unwrap();
-    assert!(doc_td.fields.iter().any(|f| f.archived && f.name.starts_with("__archived_") && f.name.len() > 128));
+    assert!(doc_td.fields().iter().any(|f| f.archived && f.name.starts_with("__archived_") && f.name.len() > 128));
     let post_auto = loaded
         .execute_batch(&[WireOp::Create {
             type_name: "Doc".into(),
@@ -4657,8 +4657,8 @@ fn stack2_unified_resolve_field_oracle_and_lossless_dump_load_entity_keys_hwm_ar
     let rs = rloaded.schema().unwrap();
     let ghost_td = rs.type_by_name_any("Ghost").expect("Ghost preserved");
     assert!(ghost_td.archived);
-    assert!(!ghost_td.fields.iter().find(|f| f.name == "a").unwrap().archived);
-    assert!(ghost_td.fields.iter().find(|f| f.name == "b").unwrap().archived);
+    assert!(!ghost_td.fields().iter().find(|f| f.name == "a").unwrap().archived);
+    assert!(ghost_td.fields().iter().find(|f| f.name == "b").unwrap().archived);
     // Next Link after load MUST allocate RelKey >= 3 (strictly above preserved HWM 2)!
     rloaded
         .execute_batch(&[WireOp::Link {

@@ -7,10 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrd};
 use std::sync::{Arc, OnceLock};
 
 use elmdb_engine::{
-    Cardinality, CompiledSchema, Engine, EntityKey, FieldId, FieldKind, FieldMask, IndexDef, IndexId, IndexKind,
-    PackedRow, RelKindId, RowHeader, SystemDbs, TypeId, read_commit_seq, read_packed_field, read_packed_row,
-    read_packed_row_projected, read_row_header, row::decode_row_header, scan_adj_in_raw, scan_adj_out_raw,
-    scan_type_keys_in_range,
+    Cardinality, CompiledSchema, DecodedFieldRef, Engine, EntityKey, FieldId, FieldKind, FieldMask, IndexDef, IndexId,
+    IndexKind, PackedRow, PackedRowRef, RelKindId, RowHeader, ScalarRef, SystemDbs, TypeId, read_commit_seq,
+    read_packed_field, read_packed_row, read_packed_row_projected, read_row_header,
+    row::{blob_key, decode_row_header_ref},
+    scan_adj_in_raw, scan_adj_out_raw, scan_type_keys_in_range,
 };
 use elmdb_projections::{
     CollatorCache, order, rank, text, trigram,
@@ -18,7 +19,7 @@ use elmdb_projections::{
 };
 use elmdb_storage::{Clock, DbFlags, KvCursor, KvRead, KvStore, SubDbHandle, Vfs};
 use elmdb_vec::{SearchNearOpts, search_like, search_near};
-use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode, Result, compare_numeric};
+use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode, Result, compare_numeric, value::compare_int_float};
 use levenshtein_automata::{DFA, Distance, LevenshteinAutomatonBuilder, SINK_STATE};
 use regex::Regex;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -266,10 +267,10 @@ impl StreamOp {
                         *pending_pos += 1;
                         ctx.check_cancel()?;
                         if !*include_trashed {
-                            let Some(hdr) = ctx.read_header(ek)? else {
+                            let Some((_, trashed)) = ctx.read_header_meta(ek)? else {
                                 continue;
                             };
-                            if hdr.is_trashed() {
+                            if trashed {
                                 continue;
                             }
                         }
@@ -325,7 +326,7 @@ impl StreamOp {
                         let visible = if *include_trashed {
                             true
                         } else {
-                            let (hdr, _) = decode_row_header(v)?;
+                            let (hdr, _) = decode_row_header_ref(v)?;
                             !hdr.is_trashed()
                         };
                         if visible {
@@ -547,6 +548,19 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
         find_ready_order_index(self.txn, &self.dbs, self.schema, self.collators, type_id, field, locale)
     }
 
+    /// Reads ONLY `(type_id, is_trashed)` from `row_cache` or the LMDB mmap slice without
+    /// allocating `ext_id: String` or decompressing fields.
+    fn read_header_meta(&self, key: EntityKey) -> Result<Option<(TypeId, bool)>> {
+        if let Some(cached) = self.row_cache.get(&key) {
+            return Ok(Some((cached.header.type_id, cached.header.is_trashed())));
+        }
+        let Some(raw) = self.txn.get(self.dbs.entities, &key.to_ne_bytes())? else {
+            return Ok(None);
+        };
+        let (hdr, _) = decode_row_header_ref(raw)?;
+        Ok(Some((hdr.type_id, hdr.is_trashed())))
+    }
+
     /// Reads ONLY the un-decompressed `RowHeader` (`type_id`, `ext_id`, `trashed`) without
     /// zstd decompression or field decoding!
     fn read_header(&mut self, key: EntityKey) -> Result<Option<RowHeader>> {
@@ -554,6 +568,30 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
             return Ok(Some(cached.header.clone()));
         }
         read_row_header(self.txn, &self.dbs, key)
+    }
+
+    /// Reads a single declared `FieldId` zero-copy from `row_cache` or `PackedRowRef`, invoking
+    /// `eval` with a borrowed `ValueView` (zero heap allocation for uncompressed inline scalars).
+    fn with_field_view<T>(
+        &mut self,
+        key: EntityKey,
+        field: FieldId,
+        eval: impl FnOnce(Option<ValueView<'_>>) -> Result<T>,
+    ) -> Result<Option<T>> {
+        if let Some(cached) = self.row_cache.get(&key) {
+            return Ok(Some(eval(cached.fields.get(&field).map(ValueView::Canon))?));
+        }
+        let Some(raw) = self.txn.get(self.dbs.entities, &key.to_ne_bytes())? else {
+            return Ok(None);
+        };
+        let row_ref = PackedRowRef::parse(raw)?;
+        self.explain.rows_scanned += 1;
+        let val_opt = row_ref.get_field_ref(field, |fid| Ok(self.txn.get(self.dbs.blobs, &blob_key(key, fid))?))?;
+        let view = val_opt.as_ref().map(|d| match d {
+            DecodedFieldRef::Borrowed(vr) => ValueView::Ref(*vr),
+            DecodedFieldRef::Owned(cv) => ValueView::Canon(cv),
+        });
+        Ok(Some(eval(view)?))
     }
 
     /// Reads ONLY a single declared `FieldId` via O(log F) `FieldDir` binary search without
@@ -1813,21 +1851,25 @@ fn eval_terminal<R: KvRead>(
                 for i in 0..batch.len as usize {
                     let ek = batch.keys[i];
                     ctx.recorder.record_point_entity(ek, &fmask);
-                    if let Some(Some(val)) = ctx.read_field(ek, *field)? {
-                        let overflowed = match &val {
-                            CanonicalValue::Int(i) => {
+                    if let Some(overflowed) = ctx.with_field_view(ek, *field, |val_opt| {
+                        let Some(val) = val_opt else { return Ok(false) };
+                        let overflowed = match val {
+                            ValueView::Ref(ScalarRef::Int(i)) | ValueView::Canon(&CanonicalValue::Int(i)) => {
                                 // Split `i64` losslessly into two exact `f64` terms (`|i - hi| <= 512`)
                                 // so `|i| > 2^53` never rounds before ExactSum accumulation.
-                                let hi = *i as f64;
-                                let lo = (i128::from(*i) - (hi as i128)) as f64;
+                                let hi = i as f64;
+                                let lo = (i128::from(i) - (hi as i128)) as f64;
                                 !acc.add(hi) || (lo != 0.0 && !acc.add(lo))
                             }
-                            CanonicalValue::Float(f) if f.is_finite() => !acc.add(*f),
+                            ValueView::Ref(ScalarRef::Float(f)) | ValueView::Canon(&CanonicalValue::Float(f)) => {
+                                !acc.add(f)
+                            }
                             _ => false,
                         };
-                        if overflowed {
-                            return Err(ElmdbError::new(ErrorCode::ResourceLimit, "sum overflowed finite f64"));
-                        }
+                        Ok(overflowed)
+                    })? && overflowed
+                    {
+                        return Err(ElmdbError::new(ErrorCode::ResourceLimit, "sum overflowed finite f64"));
                     }
                 }
             }
@@ -2079,8 +2121,8 @@ fn eval_source<R: KvRead>(ctx: &mut ExecCtx<'_, R>, src: &SourceSpec, limit_hint
                     for ek in keys {
                         ctx.check_cancel()?;
                         if !*include_trashed {
-                            let Some(hdr) = ctx.read_header(ek)? else { continue };
-                            if hdr.is_trashed() {
+                            let Some((_, trashed)) = ctx.read_header_meta(ek)? else { continue };
+                            if trashed {
                                 continue;
                             }
                         }
@@ -2668,9 +2710,9 @@ fn try_pushdown_conjunct<R: KvRead>(
                 for (src, _, _) in scan_adj_in_raw(ctx.txn, &ctx.dbs, *target_key, rel_kinds)? {
                     // Record liveness/trash dependency for EVERY adjacent neighbor inspected!
                     ctx.recorder.record_point_entity(src, &empty_mask);
-                    if let Some(hdr) = ctx.read_header(src)?
-                        && hdr.type_id == type_id
-                        && !hdr.is_trashed()
+                    if let Some((tid, trashed)) = ctx.read_header_meta(src)?
+                        && tid == type_id
+                        && !trashed
                     {
                         linked.push(src);
                     }
@@ -2679,9 +2721,9 @@ fn try_pushdown_conjunct<R: KvRead>(
             if matches!(rev_dir, EdgeDir::Out | EdgeDir::Both) {
                 for (dst, _, _) in scan_adj_out_raw(ctx.txn, &ctx.dbs, *target_key, rel_kinds)? {
                     ctx.recorder.record_point_entity(dst, &empty_mask);
-                    if let Some(hdr) = ctx.read_header(dst)?
-                        && hdr.type_id == type_id
-                        && !hdr.is_trashed()
+                    if let Some((tid, trashed)) = ctx.read_header_meta(dst)?
+                        && tid == type_id
+                        && !trashed
                     {
                         linked.push(dst);
                     }
@@ -2696,10 +2738,53 @@ fn try_pushdown_conjunct<R: KvRead>(
 /// Shared subject/neighbor visibility check used uniformly across edge and graph operators.
 fn is_entity_visible<R: KvRead>(ctx: &mut ExecCtx<'_, R>, key: EntityKey, include_trashed: bool) -> Result<bool> {
     ctx.recorder.record_point_entity(key, &FieldMask::empty());
-    let Some(hdr) = ctx.read_header(key)? else {
+    let Some((_, trashed)) = ctx.read_header_meta(key)? else {
         return Ok(false);
     };
-    Ok(include_trashed || !hdr.is_trashed())
+    Ok(include_trashed || !trashed)
+}
+
+enum LazyPackedRow<'a> {
+    Unloaded,
+    Missing,
+    Loaded(PackedRowRef<'a>),
+}
+
+fn eval_predicate_field<'a, R: KvRead, T>(
+    ctx: &mut ExecCtx<'a, R>,
+    key: EntityKey,
+    field: FieldId,
+    lazy_row: &mut LazyPackedRow<'a>,
+    eval: impl FnOnce(Option<ValueView<'_>>) -> Result<T>,
+) -> Result<Option<T>> {
+    let mut m = FieldMask::empty();
+    m.insert(field);
+    ctx.recorder.record_point_entity(key, &m);
+    if let Some(cached) = ctx.row_cache.get(&key) {
+        return Ok(Some(eval(cached.fields.get(&field).map(ValueView::Canon))?));
+    }
+    let row_ref = match *lazy_row {
+        LazyPackedRow::Loaded(r) => r,
+        LazyPackedRow::Missing => return Ok(None),
+        LazyPackedRow::Unloaded => match ctx.txn.get(ctx.dbs.entities, &key.to_ne_bytes())? {
+            None => {
+                *lazy_row = LazyPackedRow::Missing;
+                return Ok(None);
+            }
+            Some(raw) => {
+                let parsed = PackedRowRef::parse(raw)?;
+                ctx.explain.rows_scanned += 1;
+                *lazy_row = LazyPackedRow::Loaded(parsed);
+                parsed
+            }
+        },
+    };
+    let val_opt = row_ref.get_field_ref(field, |fid| Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(key, fid))?))?;
+    let view = val_opt.as_ref().map(|d| match d {
+        DecodedFieldRef::Borrowed(vr) => ValueView::Ref(*vr),
+        DecodedFieldRef::Owned(cv) => ValueView::Canon(cv),
+    });
+    Ok(Some(eval(view)?))
 }
 
 fn eval_predicate<R: KvRead>(
@@ -2708,38 +2793,45 @@ fn eval_predicate<R: KvRead>(
     expr: &FilterExpr,
     include_trashed: bool,
 ) -> Result<bool> {
+    let mut lazy_row = LazyPackedRow::Unloaded;
+    eval_predicate_with_row(ctx, key, expr, include_trashed, &mut lazy_row)
+}
+
+fn eval_predicate_with_row<'a, R: KvRead>(
+    ctx: &mut ExecCtx<'a, R>,
+    key: EntityKey,
+    expr: &FilterExpr,
+    include_trashed: bool,
+    lazy_row: &mut LazyPackedRow<'a>,
+) -> Result<bool> {
     match expr {
         FilterExpr::Eq(field, target) => {
-            let mut m = FieldMask::empty();
-            m.insert(*field);
-            ctx.recorder.record_point_entity(key, &m);
-            let Some(val_opt) = ctx.read_field(key, *field)? else { return Ok(false) };
-            match val_opt {
-                Some(ref v) => Ok(values_equal(v, target)),
+            Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| match val_opt {
+                Some(v) => Ok(value_view_equal(v, target)),
                 None => Ok(matches!(target, CanonicalValue::Null)),
-            }
+            })?
+            .unwrap_or(false))
         }
         FilterExpr::Ne(field, target) => {
-            Ok(!eval_predicate(ctx, key, &FilterExpr::Eq(*field, target.clone()), include_trashed)?)
+            let eq = eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| match val_opt {
+                Some(v) => Ok(value_view_equal(v, target)),
+                None => Ok(matches!(target, CanonicalValue::Null)),
+            })?
+            .unwrap_or(false);
+            Ok(!eq)
         }
-        FilterExpr::In(field, targets) => {
-            let mut m = FieldMask::empty();
-            m.insert(*field);
-            ctx.recorder.record_point_entity(key, &m);
-            let Some(val_opt) = ctx.read_field(key, *field)? else { return Ok(false) };
-            let val = val_opt.as_ref().unwrap_or(&CanonicalValue::Null);
-            Ok(targets.iter().any(|t| values_equal(val, t)))
-        }
-        FilterExpr::Range { field, low, high } => {
-            let mut m = FieldMask::empty();
-            m.insert(*field);
-            ctx.recorder.record_point_entity(key, &m);
-            let Some(Some(val)) = ctx.read_field(key, *field)? else { return Ok(false) };
-            if matches!(val, CanonicalValue::Null) {
+        FilterExpr::In(field, targets) => Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| {
+            let val = val_opt.unwrap_or(ValueView::Ref(ScalarRef::Null));
+            Ok(targets.iter().any(|t| value_view_equal(val, t)))
+        })?
+        .unwrap_or(false)),
+        FilterExpr::Range { field, low, high } => Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| {
+            let Some(val) = val_opt else { return Ok(false) };
+            if val.is_null() {
                 return Ok(false);
             }
             if let Some((lb, inc)) = low {
-                match compare_values(&val, lb) {
+                match compare_value_view(val, lb) {
                     Some(Ordering::Less) => return Ok(false),
                     Some(Ordering::Equal) if !inc => return Ok(false),
                     None => return Ok(false),
@@ -2747,7 +2839,7 @@ fn eval_predicate<R: KvRead>(
                 }
             }
             if let Some((hb, inc)) = high {
-                match compare_values(&val, hb) {
+                match compare_value_view(val, hb) {
                     Some(Ordering::Greater) => return Ok(false),
                     Some(Ordering::Equal) if !inc => return Ok(false),
                     None => return Ok(false),
@@ -2755,52 +2847,76 @@ fn eval_predicate<R: KvRead>(
                 }
             }
             Ok(true)
-        }
-        FilterExpr::StartsWith(field, prefix) => {
-            let mut m = FieldMask::empty();
-            m.insert(*field);
-            ctx.recorder.record_point_entity(key, &m);
-            let Some(val_opt) = ctx.read_field(key, *field)? else { return Ok(false) };
-            Ok(matches!(val_opt, Some(CanonicalValue::String(s)) if s.starts_with(prefix.as_str())))
-        }
+        })?
+        .unwrap_or(false)),
+        FilterExpr::StartsWith(field, prefix) => Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| {
+            Ok(val_opt.and_then(ValueView::as_str).is_some_and(|s| s.starts_with(prefix.as_str())))
+        })?
+        .unwrap_or(false)),
         FilterExpr::Contains(field, needle) => {
-            let mut m = FieldMask::empty();
-            m.insert(*field);
-            ctx.recorder.record_point_entity(key, &m);
-            let Some(val_opt) = ctx.read_field(key, *field)? else { return Ok(false) };
             let low_needle = trigram::fold_case(needle);
-            match val_opt {
-                Some(CanonicalValue::String(s)) => Ok(trigram::fold_case(&s).contains(&low_needle)),
-                Some(CanonicalValue::Array(items)) => Ok(items
+            Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| match val_opt {
+                Some(ValueView::Ref(ScalarRef::String(s))) => Ok(trigram::fold_case(s).contains(&low_needle)),
+                Some(ValueView::Canon(CanonicalValue::String(s))) => Ok(trigram::fold_case(s).contains(&low_needle)),
+                Some(ValueView::Canon(CanonicalValue::Array(items))) => Ok(items
                     .iter()
                     .any(|it| matches!(it, CanonicalValue::String(s) if trigram::fold_case(s).contains(&low_needle)))),
                 _ => Ok(false),
-            }
+            })?
+            .unwrap_or(false))
         }
         FilterExpr::Regex(field, pattern) => {
             let mut m = FieldMask::empty();
             m.insert(*field);
             ctx.recorder.record_point_entity(key, &m);
-            let Some(val_opt) = ctx.read_field(key, *field)? else { return Ok(false) };
             let re = ctx.regex_cache.get(pattern).ok_or_else(|| {
                 ElmdbError::new(ErrorCode::Internal, format!("missing precompiled regex '{pattern}'"))
             })?;
-            match val_opt {
-                Some(CanonicalValue::String(s)) => Ok(re.is_match(&s)),
-                Some(CanonicalValue::Array(items)) => {
-                    Ok(items.iter().any(|it| matches!(it, CanonicalValue::String(s) if re.is_match(s))))
+            let eval_re = |val_opt: Option<ValueView<'_>>| match val_opt {
+                Some(ValueView::Ref(ScalarRef::String(s))) => re.is_match(s),
+                Some(ValueView::Canon(CanonicalValue::String(s))) => re.is_match(s),
+                Some(ValueView::Canon(CanonicalValue::Array(items))) => {
+                    items.iter().any(|it| matches!(it, CanonicalValue::String(s) if re.is_match(s)))
                 }
-                _ => Ok(false),
+                _ => false,
+            };
+            if let Some(cached) = ctx.row_cache.get(&key) {
+                return Ok(eval_re(cached.fields.get(field).map(ValueView::Canon)));
             }
+            let row_ref = match *lazy_row {
+                LazyPackedRow::Loaded(r) => r,
+                LazyPackedRow::Missing => return Ok(false),
+                LazyPackedRow::Unloaded => match ctx.txn.get(ctx.dbs.entities, &key.to_ne_bytes())? {
+                    None => {
+                        *lazy_row = LazyPackedRow::Missing;
+                        return Ok(false);
+                    }
+                    Some(raw) => {
+                        let parsed = PackedRowRef::parse(raw)?;
+                        ctx.explain.rows_scanned += 1;
+                        *lazy_row = LazyPackedRow::Loaded(parsed);
+                        parsed
+                    }
+                },
+            };
+            let val_opt =
+                row_ref.get_field_ref(*field, |fid| Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(key, fid))?))?;
+            let view = val_opt.as_ref().map(|d| match d {
+                DecodedFieldRef::Borrowed(sr) => ValueView::Ref(*sr),
+                DecodedFieldRef::Owned(cv) => ValueView::Canon(cv),
+            });
+            Ok(eval_re(view))
         }
         FilterExpr::IsNull(field) => {
-            let mut m = FieldMask::empty();
-            m.insert(*field);
-            ctx.recorder.record_point_entity(key, &m);
-            let Some(val_opt) = ctx.read_field(key, *field)? else { return Ok(false) };
-            Ok(matches!(val_opt, None | Some(CanonicalValue::Null)))
+            Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| Ok(val_opt.is_none_or(ValueView::is_null)))?
+                .unwrap_or(false))
         }
-        FilterExpr::IsPresent(field) => Ok(!eval_predicate(ctx, key, &FilterExpr::IsNull(*field), include_trashed)?),
+        FilterExpr::IsPresent(field) => {
+            let is_null =
+                eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| Ok(val_opt.is_none_or(ValueView::is_null)))?
+                    .unwrap_or(false);
+            Ok(!is_null)
+        }
         FilterExpr::HasLink { rel_kinds, dir, target } => {
             if !is_entity_visible(ctx, key, include_trashed)? {
                 return Ok(false);
@@ -2831,7 +2947,7 @@ fn eval_predicate<R: KvRead>(
         }
         FilterExpr::And(parts) => {
             for p in parts {
-                if !eval_predicate(ctx, key, p, include_trashed)? {
+                if !eval_predicate_with_row(ctx, key, p, include_trashed, lazy_row)? {
                     return Ok(false);
                 }
             }
@@ -2839,13 +2955,13 @@ fn eval_predicate<R: KvRead>(
         }
         FilterExpr::Or(parts) => {
             for p in parts {
-                if eval_predicate(ctx, key, p, include_trashed)? {
+                if eval_predicate_with_row(ctx, key, p, include_trashed, lazy_row)? {
                     return Ok(true);
                 }
             }
             Ok(false)
         }
-        FilterExpr::Not(inner) => Ok(!eval_predicate(ctx, key, inner, include_trashed)?),
+        FilterExpr::Not(inner) => Ok(!eval_predicate_with_row(ctx, key, inner, include_trashed, lazy_row)?),
     }
 }
 
@@ -3338,18 +3454,21 @@ fn eval_score_signal<R: KvRead>(
             for ek in keys {
                 ctx.check_cancel()?;
                 ctx.recorder.record_point_entity(ek, &fmask);
-                if let Some(Some(val)) = ctx.read_field(ek, *field)? {
-                    let ts_ms = match val {
-                        CanonicalValue::Timestamp { ms, .. } => Some(ms),
-                        CanonicalValue::Int(ms) => Some(ms),
+                if let Some(Some(ms)) = ctx.with_field_view(ek, *field, |val_opt| {
+                    Ok(match val_opt {
+                        Some(
+                            ValueView::Ref(ScalarRef::Timestamp { ms, .. })
+                            | ValueView::Canon(&CanonicalValue::Timestamp { ms, .. })
+                            | ValueView::Ref(ScalarRef::Int(ms))
+                            | ValueView::Canon(&CanonicalValue::Int(ms)),
+                        ) => Some(ms),
                         _ => None,
-                    };
-                    if let Some(ms) = ts_ms {
-                        ctx.charge_heap(16)?;
-                        let age = now_ms.saturating_sub(ms).max(0) as f64;
-                        let score = libm::pow(0.5, age / *half_life_ms);
-                        out.push((ek, score));
-                    }
+                    })
+                })? {
+                    ctx.charge_heap(16)?;
+                    let age = now_ms.saturating_sub(ms).max(0) as f64;
+                    let score = libm::pow(0.5, age / *half_life_ms);
+                    out.push((ek, score));
                 }
             }
             out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -4367,6 +4486,82 @@ fn eval_order_slice<R: KvRead>(
 // ---------------------------------------------------------------------------
 // Canonical value comparison & hashing helpers
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum ValueView<'a> {
+    Ref(ScalarRef<'a>),
+    Canon(&'a CanonicalValue),
+}
+
+impl<'a> ValueView<'a> {
+    fn is_null(self) -> bool {
+        matches!(self, Self::Ref(ScalarRef::Null) | Self::Canon(CanonicalValue::Null))
+    }
+
+    fn as_str(self) -> Option<&'a str> {
+        match self {
+            Self::Ref(ScalarRef::String(s)) => Some(s),
+            Self::Canon(CanonicalValue::String(s)) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+}
+
+fn compare_scalar_ref_numeric(a: ScalarRef<'_>, b: &CanonicalValue) -> Option<Ordering> {
+    // IEEE 754 `partial_cmp` orders `-0.0 == +0.0`; guard finiteness on both sides for exact
+    // parity with `elmdb_wire::compare_numeric` even for directly constructed `ScalarRef::Float`.
+    match (a, b) {
+        (ScalarRef::Int(x), CanonicalValue::Int(y)) => Some(x.cmp(y)),
+        (ScalarRef::Float(x), CanonicalValue::Float(y)) if x.is_finite() && y.is_finite() => x.partial_cmp(y),
+        (ScalarRef::Int(x), CanonicalValue::Float(y)) if y.is_finite() => Some(compare_int_float(x, *y)),
+        (ScalarRef::Float(x), CanonicalValue::Int(y)) if x.is_finite() => Some(compare_int_float(*y, x).reverse()),
+        _ => None,
+    }
+}
+
+fn value_view_equal(a: ValueView<'_>, b: &CanonicalValue) -> bool {
+    match a {
+        ValueView::Canon(cv) => values_equal(cv, b),
+        ValueView::Ref(sr) => {
+            if let Some(ord) = compare_scalar_ref_numeric(sr, b) {
+                return ord == Ordering::Equal;
+            }
+            match (sr, b) {
+                (ScalarRef::Null, CanonicalValue::Null) => true,
+                (ScalarRef::Bool(x), CanonicalValue::Bool(y)) => x == *y,
+                (ScalarRef::Timestamp { ms: m1, ns: n1 }, CanonicalValue::Timestamp { ms: m2, ns: n2 }) => {
+                    m1 == *m2 && n1 == *n2
+                }
+                (ScalarRef::EntityRef(x), CanonicalValue::EntityRef(y)) => x == *y,
+                (ScalarRef::DanglingRef(x), CanonicalValue::DanglingRef(y)) => x == y.as_str(),
+                (ScalarRef::String(x), CanonicalValue::String(y)) => x == y.as_str(),
+                (ScalarRef::Bytes(x), CanonicalValue::Bytes(y)) => x == y.as_slice(),
+                _ => false,
+            }
+        }
+    }
+}
+
+fn compare_value_view(a: ValueView<'_>, b: &CanonicalValue) -> Option<Ordering> {
+    match a {
+        ValueView::Canon(cv) => compare_values(cv, b),
+        ValueView::Ref(sr) => {
+            if let Some(ord) = compare_scalar_ref_numeric(sr, b) {
+                return Some(ord);
+            }
+            match (sr, b) {
+                (ScalarRef::Bool(x), CanonicalValue::Bool(y)) => Some(x.cmp(y)),
+                (ScalarRef::Timestamp { ms: m1, ns: n1 }, CanonicalValue::Timestamp { ms: m2, ns: n2 }) => {
+                    Some(m1.cmp(m2).then_with(|| n1.cmp(n2)))
+                }
+                (ScalarRef::EntityRef(x), CanonicalValue::EntityRef(y)) => Some(x.cmp(y)),
+                (ScalarRef::String(x), CanonicalValue::String(y)) => Some(x.cmp(y.as_str())),
+                (ScalarRef::DanglingRef(x), CanonicalValue::DanglingRef(y)) => Some(x.cmp(y.as_str())),
+                _ => None,
+            }
+        }
+    }
+}
 
 fn values_equal(a: &CanonicalValue, b: &CanonicalValue) -> bool {
     if let Some(ord) = compare_numeric(a, b) {
@@ -5484,5 +5679,272 @@ mod budget_tests {
         );
         // 1 call in `eval_source(LiteralKeys)` + 1 call in `build_tracked_csr` == 2 (would be 3 if retried!).
         assert_eq!(rec_c.0, 2, "non-ResourceLimit error in build_tracked_csr must not retry");
+    }
+
+    #[test]
+    fn zero_copy_predicate_single_scan_and_all_value_variants() {
+        use elmdb_engine::{RawField, RawFieldKind, RawSchema, RawType};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DurabilityMode};
+        use elmdb_wire::WireOp;
+
+        let mut fields = BTreeMap::new();
+        fields.insert("s".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+        fields.insert("n".into(), RawField { kind: RawFieldKind::Number, optional: true, nullable: true });
+        fields.insert("i".into(), RawField { kind: RawFieldKind::Int64, optional: true, nullable: true });
+        fields.insert("b".into(), RawField { kind: RawFieldKind::Boolean, optional: true, nullable: true });
+        fields.insert("ts".into(), RawField { kind: RawFieldKind::Timestamp, optional: true, nullable: true });
+        fields.insert("raw".into(), RawField { kind: RawFieldKind::Bytes, optional: true, nullable: true });
+        fields.insert(
+            "tags".into(),
+            RawField {
+                kind: RawFieldKind::List { of: Box::new(RawFieldKind::String) },
+                optional: true,
+                nullable: true,
+            },
+        );
+        fields.insert("zstd_s".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+        fields.insert("blob_s".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+
+        let mut types = BTreeMap::new();
+        types.insert("Item".into(), RawType { fields, ..Default::default() });
+        let raw = RawSchema { types, relations: BTreeMap::new() };
+
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([91; 16]));
+        let clock = SimClock::new(10_000);
+        let (eng, _) =
+            Engine::open(store, vfs, clock, std::path::Path::new("/sim-zero-copy-pred"), DurabilityMode::Unsafe)
+                .unwrap();
+        eng.set_schema(&raw).unwrap();
+        let sc = eng.schema();
+        let td = sc.type_by_name("Item").unwrap();
+        let tid = td.id;
+        let f_s = td.field_by_name("s").unwrap().id;
+        let f_n = td.field_by_name("n").unwrap().id;
+        let f_i = td.field_by_name("i").unwrap().id;
+        let f_b = td.field_by_name("b").unwrap().id;
+        let f_ts = td.field_by_name("ts").unwrap().id;
+        let f_raw = td.field_by_name("raw").unwrap().id;
+        let f_tags = td.field_by_name("tags").unwrap().id;
+        let f_zstd = td.field_by_name("zstd_s").unwrap().id;
+        let f_blob = td.field_by_name("blob_s").unwrap().id;
+
+        let zstd_payload = "needle-zstd-".repeat(40);
+        let blob_payload = "needle-blob-".repeat(450);
+        let ops = vec![
+            WireOp::Create {
+                type_name: "Item".into(),
+                external_id: Some("e1".into()),
+                fields: vec![
+                    ("s".into(), CanonicalValue::String("alpha-one".into())),
+                    ("n".into(), CanonicalValue::float(0.0).unwrap()),
+                    ("i".into(), CanonicalValue::Int(10)),
+                    ("b".into(), CanonicalValue::Bool(true)),
+                    ("ts".into(), CanonicalValue::Timestamp { ms: 5_000, ns: 100 }),
+                    ("raw".into(), CanonicalValue::Bytes(vec![1, 2, 3])),
+                    ("tags".into(), CanonicalValue::Array(vec![CanonicalValue::String("RustLang".into())])),
+                    ("zstd_s".into(), CanonicalValue::String(zstd_payload.clone())),
+                    ("blob_s".into(), CanonicalValue::String(blob_payload.clone())),
+                ],
+            },
+            WireOp::Create {
+                type_name: "Item".into(),
+                external_id: Some("e2".into()),
+                fields: vec![
+                    ("s".into(), CanonicalValue::String("beta-two".into())),
+                    ("n".into(), CanonicalValue::float(25.5).unwrap()),
+                    ("i".into(), CanonicalValue::Int((1i64 << 53) + 1)),
+                    ("b".into(), CanonicalValue::Bool(false)),
+                    ("ts".into(), CanonicalValue::Timestamp { ms: 9_000, ns: 0 }),
+                    ("raw".into(), CanonicalValue::Bytes(vec![9, 8])),
+                    ("tags".into(), CanonicalValue::Array(vec![CanonicalValue::String("Other".into())])),
+                ],
+            },
+            WireOp::Create {
+                type_name: "Item".into(),
+                external_id: Some("e3".into()),
+                fields: vec![("s".into(), CanonicalValue::Null), ("i".into(), CanonicalValue::Int(-(1i64 << 53)))],
+            },
+        ];
+        eng.execute_batch(&ops).unwrap();
+        let (ro, _) = eng.begin_read_pinned().unwrap();
+        let dbs = eng.dbs();
+        let k1 = elmdb_engine::lookup_ext_id_in_txn(&ro, &dbs, "e1").unwrap().unwrap();
+        let k2 = elmdb_engine::lookup_ext_id_in_txn(&ro, &dbs, "e2").unwrap().unwrap();
+        let k3 = elmdb_engine::lookup_ext_id_in_txn(&ro, &dbs, "e3").unwrap().unwrap();
+        drop(ro);
+
+        let qe = QueryEngine::default();
+        let src = || LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false });
+
+        // Multi-conjunct AND across 10 predicates must parse `PackedRowRef` ONCE per row (`rows_scanned == 3`)!
+        let multi_and = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(src()),
+                expr: FilterExpr::And(vec![
+                    FilterExpr::StartsWith(f_s, "alpha".into()),
+                    FilterExpr::Eq(f_n, CanonicalValue::Int(0)),
+                    FilterExpr::Range {
+                        field: f_i,
+                        low: Some((CanonicalValue::float(9.5).unwrap(), true)),
+                        high: Some((CanonicalValue::float(10.5).unwrap(), false)),
+                    },
+                    FilterExpr::Eq(f_b, CanonicalValue::Bool(true)),
+                    FilterExpr::Range {
+                        field: f_ts,
+                        low: Some((CanonicalValue::Timestamp { ms: 5_000, ns: 50 }, true)),
+                        high: Some((CanonicalValue::Timestamp { ms: 5_000, ns: 200 }, true)),
+                    },
+                    FilterExpr::Eq(f_raw, CanonicalValue::Bytes(vec![1, 2, 3])),
+                    FilterExpr::Contains(f_tags, "rust".into()),
+                    FilterExpr::Regex(f_zstd, "needle-zstd".into()),
+                    FilterExpr::Contains(f_blob, "needle-blob".into()),
+                    FilterExpr::IsPresent(f_s),
+                ]),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let out = qe.execute(&eng, &multi_and, ExecBudgets::default()).unwrap();
+        assert_eq!(out.result, QueryResult::Ids(vec![k1]));
+        assert_eq!(out.explain.rows_scanned, 3, "multi-conjunct And must scan each candidate row once");
+
+        // Exact > 2^53 Int vs Float comparison via zero-copy ValueRef: `(1 << 53) + 1 > (1 << 53) as f64`.
+        let p53_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(src()),
+                expr: FilterExpr::Range {
+                    field: f_i,
+                    low: Some((CanonicalValue::float((1i64 << 53) as f64).unwrap(), false)),
+                    high: None,
+                },
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        assert_eq!(qe.execute(&eng, &p53_plan, ExecBudgets::default()).unwrap().result, QueryResult::Ids(vec![k2]));
+
+        // IsNull matches explicit Null (e3) and absent fields; Ne matches non-equal rows.
+        let null_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter { input: Box::new(src()), expr: FilterExpr::IsNull(f_s) }),
+            terminal: TerminalSpec::Ids,
+        });
+        assert_eq!(qe.execute(&eng, &null_plan, ExecBudgets::default()).unwrap().result, QueryResult::Ids(vec![k3]));
+
+        // Sum & RecencyDecay zero-copy paths.
+        let sum_plan =
+            LogicalPlan::new(LogicalNode::Terminal { input: Box::new(src()), terminal: TerminalSpec::Sum(f_n) });
+        assert_eq!(qe.execute(&eng, &sum_plan, ExecBudgets::default()).unwrap().result, QueryResult::Sum(25.5));
+
+        let decay_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Score {
+                input: Box::new(src()),
+                spec: ScoreSpec::RecencyDecay { field: f_ts, half_life_ms: 4_000.0, now_ms: 10_000 },
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        assert_eq!(
+            qe.execute(&eng, &decay_plan, ExecBudgets::default()).unwrap().result,
+            QueryResult::Ids(vec![k2, k1])
+        );
+
+        // Sum on Int64 (exact cancellation of `2^53 + 1` and `-2^53` plus `10` == `11.0`) & `rows_scanned`.
+        let sum_i_plan =
+            LogicalPlan::new(LogicalNode::Terminal { input: Box::new(src()), terminal: TerminalSpec::Sum(f_i) });
+        let sum_i_out = qe.execute(&eng, &sum_i_plan, ExecBudgets::default()).unwrap();
+        assert_eq!(sum_i_out.result, QueryResult::Sum(11.0));
+        assert_eq!(sum_i_out.explain.rows_scanned, 3);
+
+        // Ne, Not, and Regex over Array.
+        let ne_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(src()),
+                expr: FilterExpr::And(vec![
+                    FilterExpr::Ne(f_s, CanonicalValue::String("alpha-one".into())),
+                    FilterExpr::Not(Box::new(FilterExpr::IsNull(f_s))),
+                    FilterExpr::Regex(f_tags, "^Oth".into()),
+                ]),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        assert_eq!(qe.execute(&eng, &ne_plan, ExecBudgets::default()).unwrap().result, QueryResult::Ids(vec![k2]));
+
+        // Standalone Regex filter must load via LazyPackedRow::Unloaded and increment rows_scanned for every row.
+        let solo_re_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(src()),
+                expr: FilterExpr::Regex(f_zstd, "needle-zstd".into()),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let solo_re_out = qe.execute(&eng, &solo_re_plan, ExecBudgets::default()).unwrap();
+        assert_eq!(solo_re_out.result, QueryResult::Ids(vec![k1]));
+        assert_eq!(solo_re_out.explain.rows_scanned, 3);
+
+        // Exhaustive unit checks for `value_view_equal` and `compare_value_view` across all `ScalarRef` variants.
+        assert!(value_view_equal(ValueView::Ref(ScalarRef::Null), &CanonicalValue::Null));
+        assert!(!value_view_equal(ValueView::Ref(ScalarRef::Null), &CanonicalValue::Bool(false)));
+        assert!(value_view_equal(ValueView::Ref(ScalarRef::Int(7)), &CanonicalValue::Int(7)));
+        assert!(!value_view_equal(ValueView::Ref(ScalarRef::Int(7)), &CanonicalValue::Int(8)));
+        assert!(value_view_equal(ValueView::Ref(ScalarRef::Float(0.0)), &CanonicalValue::Float(-0.0)));
+        assert!(!value_view_equal(ValueView::Ref(ScalarRef::Float(1.0)), &CanonicalValue::Float(2.0)));
+        assert!(!value_view_equal(ValueView::Ref(ScalarRef::Float(1.0)), &CanonicalValue::Float(f64::NAN)));
+        assert!(!value_view_equal(ValueView::Ref(ScalarRef::Int(1)), &CanonicalValue::Float(f64::INFINITY)));
+        assert!(value_view_equal(ValueView::Ref(ScalarRef::Float(5.0)), &CanonicalValue::Int(5)));
+        assert!(!value_view_equal(ValueView::Ref(ScalarRef::Float(5.5)), &CanonicalValue::Int(5)));
+        assert!(value_view_equal(
+            ValueView::Ref(ScalarRef::Timestamp { ms: 10, ns: 20 }),
+            &CanonicalValue::Timestamp { ms: 10, ns: 20 }
+        ));
+        assert!(!value_view_equal(
+            ValueView::Ref(ScalarRef::Timestamp { ms: 10, ns: 20 }),
+            &CanonicalValue::Timestamp { ms: 10, ns: 21 }
+        ));
+        assert!(!value_view_equal(
+            ValueView::Ref(ScalarRef::Timestamp { ms: 10, ns: 20 }),
+            &CanonicalValue::Timestamp { ms: 11, ns: 20 }
+        ));
+        assert!(value_view_equal(ValueView::Ref(ScalarRef::EntityRef(42)), &CanonicalValue::EntityRef(42)));
+        assert!(!value_view_equal(ValueView::Ref(ScalarRef::EntityRef(42)), &CanonicalValue::EntityRef(43)));
+        assert!(value_view_equal(
+            ValueView::Ref(ScalarRef::DanglingRef("a")),
+            &CanonicalValue::DanglingRef("a".into())
+        ));
+        assert!(!value_view_equal(
+            ValueView::Ref(ScalarRef::DanglingRef("a")),
+            &CanonicalValue::DanglingRef("b".into())
+        ));
+        assert!(value_view_equal(ValueView::Ref(ScalarRef::String("hi")), &CanonicalValue::String("hi".into())));
+        assert!(!value_view_equal(ValueView::Ref(ScalarRef::String("hi")), &CanonicalValue::String("lo".into())));
+
+        assert_eq!(
+            compare_value_view(ValueView::Ref(ScalarRef::Bool(false)), &CanonicalValue::Bool(true)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_value_view(ValueView::Ref(ScalarRef::EntityRef(1)), &CanonicalValue::EntityRef(2)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_value_view(ValueView::Ref(ScalarRef::String("a")), &CanonicalValue::String("b".into())),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_value_view(ValueView::Ref(ScalarRef::DanglingRef("a")), &CanonicalValue::DanglingRef("b".into())),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_value_view(ValueView::Ref(ScalarRef::Float(0.0)), &CanonicalValue::Float(-0.0)),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            compare_value_view(ValueView::Ref(ScalarRef::Float(1.0)), &CanonicalValue::Float(f64::INFINITY)),
+            None
+        );
+        assert_eq!(
+            compare_value_view(ValueView::Ref(ScalarRef::Float(f64::INFINITY)), &CanonicalValue::Float(1.0)),
+            None
+        );
+        assert_eq!(compare_value_view(ValueView::Ref(ScalarRef::Float(f64::INFINITY)), &CanonicalValue::Int(1)), None);
+        assert_eq!(compare_value_view(ValueView::Ref(ScalarRef::Int(1)), &CanonicalValue::Float(f64::NAN)), None);
     }
 }

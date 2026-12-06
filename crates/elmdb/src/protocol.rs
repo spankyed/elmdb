@@ -359,7 +359,7 @@ pub fn compiled_to_raw_schema(schema: &CompiledSchema) -> RawSchema {
             continue;
         }
         let mut fields = BTreeMap::new();
-        for fd in &td.fields {
+        for fd in td.fields() {
             if fd.archived {
                 continue;
             }
@@ -453,7 +453,7 @@ pub fn compiled_to_protocol_schema(schema: &CompiledSchema, include_archived: bo
             continue;
         }
         let mut fields = BTreeMap::new();
-        for fd in &td.fields {
+        for fd in td.fields() {
             if fd.archived && (!include_archived || fd.name.starts_with("__archived_")) {
                 continue;
             }
@@ -2971,7 +2971,7 @@ pub fn fuzz_protocol_coerce_input(schema: &CompiledSchema, data: &[u8]) -> (usiz
         let _ = json_to_canonical(&json_val);
         let mut resolve_stub = |_ext: &str| Ok(Some(EntityKey(1)));
         for tdef in &schema.types {
-            for fdef in &tdef.fields {
+            for fdef in tdef.fields() {
                 let _ = coerce_json_for_field(&json_val, &fdef.kind, &mut resolve_stub);
                 coercions += 1;
             }
@@ -3529,7 +3529,7 @@ mod stack3_protocol_tests {
     fn stack5_fuzz_protocol_coerce_reaches_all_field_kinds_and_query_compile() {
         let schema = fuzz_representative_schema();
         let item = schema.type_by_name("Item").expect("Item type present");
-        assert_eq!(item.fields.len(), 12, "representative schema must cover all 12 FieldKinds");
+        assert_eq!(item.fields().len(), 12, "representative schema must cover all 12 FieldKinds");
         assert_eq!(schema.indexes.len(), 6, "representative schema must cover all 6 IndexKinds");
         assert_eq!(schema.relations.len(), 1, "representative schema must include relation");
 
@@ -3590,7 +3590,7 @@ mod stack3_protocol_tests {
                 (archived_s_fid, "s", true),
                 (unset_active_fid, "unset_active", false),
             ] {
-                td.fields.push(elmdb_engine::FieldDef {
+                td.fields_mut().push(elmdb_engine::FieldDef {
                     id,
                     name: name.into(),
                     kind: FieldKind::String,

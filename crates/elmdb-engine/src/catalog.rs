@@ -341,6 +341,108 @@ impl IndexDef {
     }
 }
 
+/// Lazily-computed O(1) field lookup and 3-tier precedence tables for a [`TypeDef`].
+///
+/// Shares the compiled `Arc<TypeFieldLookup>` on `Clone` (zero heap allocation / zero map rebuilds
+/// on immutable clones), is automatically invalidated by [`TypeDef::fields_mut`] whenever fields are
+/// mutated, is skipped by serde (rebuilt lazily after deserialization), and does not affect
+/// `PartialEq`/`Eq` comparisons.
+#[derive(Default)]
+struct TypeFieldCache(std::sync::OnceLock<std::sync::Arc<TypeFieldLookup>>);
+
+impl std::fmt::Debug for TypeFieldCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TypeFieldCache(..)")
+    }
+}
+
+impl Clone for TypeFieldCache {
+    fn clone(&self) -> Self {
+        match self.0.get() {
+            Some(arc) => Self(std::sync::OnceLock::from(std::sync::Arc::clone(arc))),
+            None => Self(std::sync::OnceLock::new()),
+        }
+    }
+}
+
+impl PartialEq for TypeFieldCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for TypeFieldCache {}
+
+#[derive(Debug)]
+pub(crate) struct TypeFieldLookup {
+    /// Active field name -> first index into `TypeDef::fields`.
+    pub(crate) active_by_name: rustc_hash::FxHashMap<String, usize>,
+    /// Dense `FieldId(u16)` -> `idx + 1` into `TypeDef::fields` (`O(1)` array lookup, 0 hashing).
+    pub(crate) by_id: Vec<Option<std::num::NonZeroU32>>,
+    /// Dense `FieldId(u16)` -> `group_id + 1` for archived fields whose name is NOT owned by an
+    /// active declared field (enables true `O(present_fields)` 3-tier resolution).
+    pub(crate) archived_group_by_id: Vec<Option<std::num::NonZeroU32>>,
+    /// Archived field name (excluding names owned by an active field) -> indices into
+    /// `TypeDef::fields` sorted strictly descending by `FieldId` (highest `FieldId` first).
+    pub(crate) archived_by_name: rustc_hash::FxHashMap<String, Vec<usize>>,
+}
+
+impl TypeFieldLookup {
+    fn build(fields: &[FieldDef]) -> Self {
+        let mut active_by_name = rustc_hash::FxHashMap::default();
+        let max_fid = fields.iter().map(|f| usize::from(f.id.0)).max().unwrap_or(0);
+        let table_len = if fields.is_empty() { 0 } else { max_fid + 1 };
+        let mut by_id: Vec<Option<std::num::NonZeroU32>> = vec![None; table_len];
+        for (idx, fdef) in fields.iter().enumerate() {
+            let slot = usize::from(fdef.id.0);
+            // First-wins parity with `.iter().find(...)`.
+            if by_id[slot].is_none() {
+                by_id[slot] = std::num::NonZeroU32::new((idx as u32) + 1);
+            }
+            if !fdef.archived {
+                active_by_name.entry(fdef.name.clone()).or_insert(idx);
+            }
+        }
+        let mut archived_by_name: rustc_hash::FxHashMap<String, Vec<usize>> = rustc_hash::FxHashMap::default();
+        let mut group_id_by_name: rustc_hash::FxHashMap<&str, std::num::NonZeroU32> = rustc_hash::FxHashMap::default();
+        let mut archived_group_by_id: Vec<Option<std::num::NonZeroU32>> = vec![None; table_len];
+        let mut next_group = 1u32;
+        for (idx, fdef) in fields.iter().enumerate() {
+            if fdef.archived && !active_by_name.contains_key(&fdef.name) {
+                let gid = *group_id_by_name.entry(fdef.name.as_str()).or_insert_with(|| {
+                    let g = std::num::NonZeroU32::new(next_group).expect("non-zero group id");
+                    next_group += 1;
+                    g
+                });
+                let slot = usize::from(fdef.id.0);
+                if by_id[slot] == std::num::NonZeroU32::new((idx as u32) + 1) {
+                    archived_group_by_id[slot] = Some(gid);
+                }
+                archived_by_name.entry(fdef.name.clone()).or_default().push(idx);
+            }
+        }
+        for idxs in archived_by_name.values_mut() {
+            idxs.sort_unstable_by_key(|&i| std::cmp::Reverse(fields[i].id));
+        }
+        Self { active_by_name, by_id, archived_group_by_id, archived_by_name }
+    }
+
+    #[inline]
+    pub(crate) fn index_by_id(&self, id: FieldId) -> Option<usize> {
+        self.by_id.get(usize::from(id.0)).copied().flatten().map(|nz| (nz.get() - 1) as usize)
+    }
+
+    #[inline]
+    pub(crate) fn archived_group_of(&self, id: FieldId) -> Option<u32> {
+        self.archived_group_by_id.get(usize::from(id.0)).copied().flatten().map(|nz| nz.get() - 1)
+    }
+
+    #[inline]
+    pub(crate) fn archived_group_count(&self) -> usize {
+        self.archived_by_name.len()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypeDef {
     pub id: TypeId,
@@ -351,16 +453,63 @@ pub struct TypeDef {
     pub change_order: bool,
     pub declared_by: Option<String>,
     pub next_field_id: u16,
-    pub fields: Vec<FieldDef>,
+    fields: Vec<FieldDef>,
+    #[serde(skip, default)]
+    field_cache: TypeFieldCache,
 }
 
 impl TypeDef {
+    /// Constructs a `TypeDef` with the given metadata and fields (for programmatic construction and tests).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: TypeId,
+        name: String,
+        archived: bool,
+        additional_fields: bool,
+        short_code: Option<String>,
+        change_order: bool,
+        declared_by: Option<String>,
+        next_field_id: u16,
+        fields: Vec<FieldDef>,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            archived,
+            additional_fields,
+            short_code,
+            change_order,
+            declared_by,
+            next_field_id,
+            fields,
+            field_cache: TypeFieldCache::default(),
+        }
+    }
+
+    /// Immutable view of all declared (active and archived) fields on this type.
+    #[inline]
+    pub fn fields(&self) -> &[FieldDef] {
+        &self.fields
+    }
+
+    /// Mutable access to this type's declared fields, automatically invalidating the lookup cache
+    /// so stale `TypeFieldLookup` states are unrepresentable.
+    #[inline]
+    pub fn fields_mut(&mut self) -> &mut Vec<FieldDef> {
+        self.field_cache.0.take();
+        &mut self.fields
+    }
+
+    pub(crate) fn field_lookup(&self) -> &TypeFieldLookup {
+        self.field_cache.0.get_or_init(|| std::sync::Arc::new(TypeFieldLookup::build(&self.fields)))
+    }
+
     pub fn field_by_name(&self, name: &str) -> Option<&FieldDef> {
-        self.fields.iter().find(|f| !f.archived && f.name == name)
+        self.field_lookup().active_by_name.get(name).and_then(|&idx| self.fields.get(idx))
     }
 
     pub fn field_by_id(&self, id: FieldId) -> Option<&FieldDef> {
-        self.fields.iter().find(|f| f.id == id)
+        self.field_lookup().index_by_id(id).and_then(|idx| self.fields.get(idx))
     }
 }
 
@@ -494,6 +643,7 @@ impl CompiledSchema {
                     declared_by: raw_ty.declared_by.clone(),
                     next_field_id: 1,
                     fields: Vec::new(),
+                    field_cache: TypeFieldCache::default(),
                 });
                 type_name_to_id.insert(name.clone(), id);
             }
@@ -505,6 +655,8 @@ impl CompiledSchema {
                 continue;
             };
             let tdef = types.iter_mut().find(|t| t.id == type_id).expect("type exists");
+            // Invalidate any cloned lookup cache before mutating fields in Pass 2.
+            tdef.field_cache.0.take();
             let mut seen_field_ids: BTreeSet<FieldId> = BTreeSet::new();
             for (fname, rfield) in &raw_ty.fields {
                 if !is_valid_field_name(fname) {
@@ -849,13 +1001,13 @@ impl CompiledSchema {
             .iter_mut()
             .find(|t| !t.archived && t.name == type_name)
             .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'")))?;
-        if ty.fields.iter().any(|f| f.name == new_field) {
+        if ty.fields().iter().any(|f| f.name == new_field) {
             return Err(ElmdbError::new(
                 ErrorCode::InvalidSchema,
                 format!("field '{new_field}' already exists (or is archived) on '{type_name}'"),
             ));
         }
-        let f = ty.fields.iter_mut().find(|f| !f.archived && f.name == old_field).ok_or_else(|| {
+        let f = ty.fields_mut().iter_mut().find(|f| !f.archived && f.name == old_field).ok_or_else(|| {
             ElmdbError::new(ErrorCode::UnknownField, format!("unknown field '{old_field}' on '{type_name}'"))
         })?;
         f.name = new_field.to_owned();
@@ -1108,5 +1260,139 @@ mod capability_tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn type_def_field_cache_clone_rename_and_serde_invalidation() {
+        let mut raw_fields = BTreeMap::new();
+        raw_fields.insert("title".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+        raw_fields.insert("score".into(), RawField { kind: RawFieldKind::Number, optional: true, nullable: false });
+        let mut types = BTreeMap::new();
+        types.insert("Note".into(), RawType { fields: raw_fields, ..Default::default() });
+        let mut pool = SubDbPool::default();
+        let (schema1, _) =
+            CompiledSchema::compile(&RawSchema { types, relations: BTreeMap::new() }, None, &mut pool).unwrap();
+
+        let note1 = schema1.type_by_name("Note").unwrap();
+        assert!(format!("{note1:?}").contains("TypeFieldCache"));
+        let title_id = note1.field_by_name("title").unwrap().id;
+        assert_eq!(note1.field_by_id(title_id).unwrap().name, "title");
+        assert!(note1.field_by_name("missing").is_none());
+
+        // Warm Clone shares the exact same `Arc<TypeFieldLookup>` (0 rebuilds, 0 allocs).
+        let note1_cloned = note1.clone();
+        assert!(
+            std::sync::Arc::ptr_eq(note1.field_cache.0.get().unwrap(), note1_cloned.field_cache.0.get().unwrap()),
+            "warm TypeDef::clone must share Arc<TypeFieldLookup>"
+        );
+        // `fields_mut()` invalidates the cache on the clone without affecting `note1`.
+        let mut note1_mut = note1_cloned;
+        note1_mut.fields_mut().push(FieldDef {
+            id: FieldId(99),
+            name: "added_after_warm".into(),
+            kind: FieldKind::String,
+            optional: true,
+            nullable: false,
+            archived: false,
+        });
+        assert!(note1_mut.field_cache.0.get().is_none(), "fields_mut must clear cache");
+        assert_eq!(note1_mut.field_by_name("added_after_warm").unwrap().id, FieldId(99));
+        assert_eq!(note1_mut.field_by_id(FieldId(99)).unwrap().name, "added_after_warm");
+        assert!(note1.field_by_name("added_after_warm").is_none());
+
+        // First-wins parity on duplicate active name / duplicate FieldId (matches `.iter().find()`).
+        let dup_td = TypeDef::new(
+            TypeId(7),
+            "Dup".into(),
+            false,
+            false,
+            None,
+            false,
+            None,
+            10,
+            vec![
+                FieldDef {
+                    id: FieldId(1),
+                    name: "x".into(),
+                    kind: FieldKind::String,
+                    optional: true,
+                    nullable: false,
+                    archived: false,
+                },
+                FieldDef {
+                    id: FieldId(1),
+                    name: "y".into(),
+                    kind: FieldKind::Number,
+                    optional: true,
+                    nullable: false,
+                    archived: false,
+                },
+                FieldDef {
+                    id: FieldId(2),
+                    name: "x".into(),
+                    kind: FieldKind::Number,
+                    optional: true,
+                    nullable: false,
+                    archived: false,
+                },
+                FieldDef {
+                    id: FieldId(3),
+                    name: "arch_a".into(),
+                    kind: FieldKind::String,
+                    optional: true,
+                    nullable: false,
+                    archived: true,
+                },
+                FieldDef {
+                    id: FieldId(4),
+                    name: "arch_b".into(),
+                    kind: FieldKind::String,
+                    optional: true,
+                    nullable: false,
+                    archived: true,
+                },
+                // Duplicate FieldId(5): slot 0 is shadowed by active "x", slot 1 is unshadowed "arch_b".
+                // `archived_group_by_id[5]` must stay None (slot 1 is NOT the winning `by_id[5]` entry).
+                FieldDef {
+                    id: FieldId(5),
+                    name: "x".into(),
+                    kind: FieldKind::String,
+                    optional: true,
+                    nullable: false,
+                    archived: true,
+                },
+                FieldDef {
+                    id: FieldId(5),
+                    name: "arch_b".into(),
+                    kind: FieldKind::String,
+                    optional: true,
+                    nullable: false,
+                    archived: true,
+                },
+            ],
+        );
+        assert_eq!(dup_td.field_by_id(FieldId(1)).unwrap().name, "x");
+        assert_eq!(dup_td.field_by_name("x").unwrap().id, FieldId(1));
+        assert_eq!(dup_td.field_lookup().archived_group_of(FieldId(3)), Some(0));
+        assert_eq!(dup_td.field_lookup().archived_group_of(FieldId(4)), Some(1));
+        assert_eq!(dup_td.field_lookup().archived_group_of(FieldId(5)), None);
+        assert_eq!(dup_td.field_lookup().archived_group_count(), 2);
+
+        // Clone + O(1) rename_field must invalidate the OnceLock cache so the renamed field resolves cleanly.
+        let schema2 = schema1.rename_field("Note", "title", "heading").unwrap();
+        let note2 = schema2.type_by_name("Note").unwrap();
+        assert!(note2.field_by_name("title").is_none());
+        assert_eq!(note2.field_by_name("heading").unwrap().id, title_id);
+        assert_eq!(note2.field_by_id(title_id).unwrap().name, "heading");
+        // Original schema1 cache remains intact and unaffected.
+        assert_eq!(note1.field_by_name("title").unwrap().id, title_id);
+
+        // Serde round-trip skips `field_cache` and rebuilds it lazily on first lookup.
+        let json = serde_json::to_string(&schema2).unwrap();
+        let roundtripped: CompiledSchema = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtripped, schema2);
+        let note_rt = roundtripped.type_by_name("Note").unwrap();
+        assert_eq!(note_rt.field_by_name("heading").unwrap().id, title_id);
+        assert_eq!(note_rt.field_by_id(title_id).unwrap().name, "heading");
     }
 }
