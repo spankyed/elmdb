@@ -1016,35 +1016,185 @@ pub enum SimilarityCandidates<'a> {
     Set(&'a FxHashSet<EntityKey>),
 }
 
-/// Conservative per-entry heap accounting for the per-query entity metadata cache.
+/// Shared monotonic heap budget enforced by [`BudgetedSet`], [`BudgetedMap`], and [`BudgetedVec`].
+///
+/// Every allocation or high-water-mark growth charges `budget` *before* mutating the backing
+/// container, making unbudgeted working-set growth structurally impossible.
+#[derive(Debug, Clone)]
+pub(crate) struct HeapBudget {
+    used: usize,
+    limit: usize,
+}
+
+impl HeapBudget {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self { used: 0, limit }
+    }
+
+    pub(crate) fn charge(&mut self, bytes: usize, err_msg: &'static str) -> Result<()> {
+        let next = self.used.saturating_add(bytes);
+        if next > self.limit {
+            return Err(ElmdbError::new(ErrorCode::ResourceLimit, err_msg));
+        }
+        self.used = next;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn used(&self) -> usize {
+        self.used
+    }
+}
+
+/// High-water-mark budgeted hash set: clearing reuses already-charged bucket capacity without
+/// double-charging, while growing past `peak_len` charges `ENTRY_BYTES` before inserting.
+#[derive(Debug)]
+pub(crate) struct BudgetedSet<K, const ENTRY_BYTES: usize> {
+    inner: FxHashSet<K>,
+    peak_len: usize,
+}
+
+impl<K, const ENTRY_BYTES: usize> Default for BudgetedSet<K, ENTRY_BYTES> {
+    fn default() -> Self {
+        Self { inner: FxHashSet::default(), peak_len: 0 }
+    }
+}
+
+impl<K: Eq + std::hash::Hash, const ENTRY_BYTES: usize> BudgetedSet<K, ENTRY_BYTES> {
+    pub(crate) fn clear(&mut self) {
+        self.inner.clear();
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    pub(crate) fn iter(&self) -> std::collections::hash_set::Iter<'_, K> {
+        self.inner.iter()
+    }
+
+    pub(crate) fn insert(&mut self, budget: &mut HeapBudget, key: K, err_msg: &'static str) -> Result<bool> {
+        if self.inner.contains(&key) {
+            return Ok(false);
+        }
+        if self.inner.len() == self.peak_len {
+            budget.charge(ENTRY_BYTES, err_msg)?;
+            self.peak_len = self.inner.len() + 1;
+        }
+        self.inner.insert(key);
+        Ok(true)
+    }
+}
+
+/// Budgeted hash map that charges `ENTRY_BYTES` before inserting any new key.
+#[derive(Debug)]
+pub(crate) struct BudgetedMap<K, V, const ENTRY_BYTES: usize> {
+    inner: FxHashMap<K, V>,
+}
+
+impl<K, V, const ENTRY_BYTES: usize> Default for BudgetedMap<K, V, ENTRY_BYTES> {
+    fn default() -> Self {
+        Self { inner: FxHashMap::default() }
+    }
+}
+
+impl<K: Eq + std::hash::Hash, V, const ENTRY_BYTES: usize> BudgetedMap<K, V, ENTRY_BYTES> {
+    pub(crate) fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    pub(crate) fn get_or_try_insert_with(
+        &mut self,
+        budget: &mut HeapBudget,
+        key: K,
+        err_msg: &'static str,
+        build: impl FnOnce() -> Result<V>,
+    ) -> Result<&V> {
+        if self.inner.contains_key(&key) {
+            return Ok(&self.inner[&key]);
+        }
+        budget.charge(ENTRY_BYTES, err_msg)?;
+        let val = build()?;
+        Ok(self.inner.entry(key).or_insert(val))
+    }
+
+    pub(crate) fn update_or_insert_with(
+        &mut self,
+        budget: &mut HeapBudget,
+        key: K,
+        default: impl FnOnce() -> V,
+        update: impl FnOnce(&mut V),
+        err_msg: &'static str,
+    ) -> Result<()> {
+        if let Some(existing) = self.inner.get_mut(&key) {
+            update(existing);
+            return Ok(());
+        }
+        budget.charge(ENTRY_BYTES, err_msg)?;
+        let mut val = default();
+        update(&mut val);
+        self.inner.insert(key, val);
+        Ok(())
+    }
+
+    pub(crate) fn into_iter(self) -> std::collections::hash_map::IntoIter<K, V> {
+        self.inner.into_iter()
+    }
+}
+
+/// Budgeted `Vec<T>` that charges `len * size_of::<T>()` before materializing elements.
+#[derive(Debug)]
+pub(crate) struct BudgetedVec<T> {
+    inner: Vec<T>,
+}
+
+impl<T> BudgetedVec<T> {
+    pub(crate) fn from_iter_exact(
+        budget: &mut HeapBudget,
+        iter: impl ExactSizeIterator<Item = T>,
+        err_msg: &'static str,
+    ) -> Result<Self> {
+        budget.charge(iter.len().saturating_mul(std::mem::size_of::<T>()), err_msg)?;
+        Ok(Self { inner: iter.collect() })
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<T> {
+        self.inner
+    }
+}
+
+/// Conservative per-entry heap accounting constants for similarity working-set containers.
 const META_CACHE_ENTRY_BYTES: usize = 32;
+const NEIGHBOR_SET_ENTRY_BYTES: usize = 16;
+const JACCARD_COUNT_ENTRY_BYTES: usize = 32;
+// `(EntityKey, ExactSum)` is 72 B (80 B with hashbrown load factor); `1/ln(deg)` terms
+// lie in `[0.0225, 1.4427]`, so `ExactSum` stays inline in `ShewchukParts::Inline`.
+const ADAMIC_ADAR_SCORE_ENTRY_BYTES: usize = 80;
 
 fn entity_meta_cached<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
     key: EntityKey,
-    meta_cache: &mut FxHashMap<EntityKey, Option<(bool, TypeId)>>,
-    approx_bytes: &mut usize,
-    max_heap_bytes: usize,
+    meta_cache: &mut BudgetedMap<EntityKey, Option<(bool, TypeId)>, META_CACHE_ENTRY_BYTES>,
+    budget: &mut HeapBudget,
     on_entity_read: &mut dyn FnMut(EntityKey),
 ) -> Result<Option<(bool, TypeId)>> {
-    if let Some(&cached) = meta_cache.get(&key) {
-        return Ok(cached);
-    }
-    *approx_bytes = approx_bytes.saturating_add(META_CACHE_ENTRY_BYTES);
-    if *approx_bytes > max_heap_bytes {
-        return Err(ElmdbError::new(ErrorCode::ResourceLimit, "similarity entity cache exceeds memory budget"));
-    }
-    on_entity_read(key);
-    let meta = match txn.get(dbs.entities, &key.to_ne_bytes())? {
-        None => None,
-        Some(raw) => {
-            let (hdr, _) = decode_row_header(raw)?;
-            Some((!hdr.is_trashed(), hdr.type_id))
-        }
-    };
-    meta_cache.insert(key, meta);
-    Ok(meta)
+    meta_cache
+        .get_or_try_insert_with(budget, key, "similarity entity cache exceeds memory budget", || {
+            on_entity_read(key);
+            match txn.get(dbs.entities, &key.to_ne_bytes())? {
+                None => Ok(None),
+                Some(raw) => {
+                    let (hdr, _) = decode_row_header(raw)?;
+                    Ok(Some((!hdr.is_trashed(), hdr.type_id)))
+                }
+            }
+        })
+        .copied()
 }
 
 fn is_entity_live<R: KvRead>(
@@ -1071,16 +1221,14 @@ fn is_entity_live_cached<R: KvRead>(
     dbs: &SystemDbs,
     key: EntityKey,
     include_trashed: bool,
-    meta_cache: &mut FxHashMap<EntityKey, Option<(bool, TypeId)>>,
-    approx_bytes: &mut usize,
-    max_heap_bytes: usize,
+    meta_cache: &mut BudgetedMap<EntityKey, Option<(bool, TypeId)>, META_CACHE_ENTRY_BYTES>,
+    budget: &mut HeapBudget,
     on_entity_read: &mut dyn FnMut(EntityKey),
 ) -> Result<bool> {
     if include_trashed {
         return Ok(true);
     }
-    Ok(entity_meta_cached(txn, dbs, key, meta_cache, approx_bytes, max_heap_bytes, on_entity_read)?
-        .is_some_and(|(live, _)| live))
+    Ok(entity_meta_cached(txn, dbs, key, meta_cache, budget, on_entity_read)?.is_some_and(|(live, _)| live))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1090,9 +1238,8 @@ fn candidate_matches<R: KvRead>(
     key: EntityKey,
     candidates: SimilarityCandidates<'_>,
     include_trashed: bool,
-    meta_cache: &mut FxHashMap<EntityKey, Option<(bool, TypeId)>>,
-    approx_bytes: &mut usize,
-    max_heap_bytes: usize,
+    meta_cache: &mut BudgetedMap<EntityKey, Option<(bool, TypeId)>, META_CACHE_ENTRY_BYTES>,
+    budget: &mut HeapBudget,
     on_entity_read: &mut dyn FnMut(EntityKey),
 ) -> Result<bool> {
     match candidates {
@@ -1100,14 +1247,11 @@ fn candidate_matches<R: KvRead>(
             if !include_trashed {
                 Ok(true)
             } else {
-                Ok(entity_meta_cached(txn, dbs, key, meta_cache, approx_bytes, max_heap_bytes, on_entity_read)?
-                    .is_some())
+                Ok(entity_meta_cached(txn, dbs, key, meta_cache, budget, on_entity_read)?.is_some())
             }
         }
-        SimilarityCandidates::Type(tid) => {
-            Ok(entity_meta_cached(txn, dbs, key, meta_cache, approx_bytes, max_heap_bytes, on_entity_read)?
-                .is_some_and(|(live, t)| t == tid && (include_trashed || live)))
-        }
+        SimilarityCandidates::Type(tid) => Ok(entity_meta_cached(txn, dbs, key, meta_cache, budget, on_entity_read)?
+            .is_some_and(|(live, t)| t == tid && (include_trashed || live))),
         SimilarityCandidates::Set(set) => Ok(set.contains(&key)),
     }
 }
@@ -1121,65 +1265,75 @@ fn fill_neighbors_set_tracked<'a, R: KvRead, C: KvCursor<'a>>(
     rel_kinds: &[RelKindId],
     dir: EdgeDir,
     opts: &GraphBuildOpts<'_>,
-    meta_cache: &mut FxHashMap<EntityKey, Option<(bool, TypeId)>>,
-    approx_bytes: &mut usize,
+    meta_cache: &mut BudgetedMap<EntityKey, Option<(bool, TypeId)>, META_CACHE_ENTRY_BYTES>,
+    budget: &mut HeapBudget,
     on_adj_read: &mut dyn FnMut(EntityKey, EdgeDir),
     on_entity_read: &mut dyn FnMut(EntityKey),
-    out: &mut FxHashSet<EntityKey>,
-    out_peak_len: &mut usize,
+    out: &mut BudgetedSet<EntityKey, NEIGHBOR_SET_ENTRY_BYTES>,
 ) -> Result<()> {
     check_cancel(opts.cancel)?;
     on_adj_read(node, dir);
     out.clear();
-    let charge_peer = |out: &mut FxHashSet<EntityKey>,
-                       out_peak_len: &mut usize,
-                       approx_bytes: &mut usize,
-                       peer: EntityKey|
-     -> Result<()> {
-        if out.insert(peer) && out.len() > *out_peak_len {
-            *out_peak_len = out.len();
-            *approx_bytes = approx_bytes.saturating_add(16);
-            if *approx_bytes > opts.max_heap_bytes {
-                return Err(ElmdbError::new(ErrorCode::ResourceLimit, "similarity neighborhood exceeds memory budget"));
-            }
-        }
-        Ok(())
-    };
     if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
         visit_adj_out_with_cursor(adj_cur, node, rel_kinds, |dst, _, _| {
-            if is_entity_live_cached(
-                txn,
-                dbs,
-                dst,
-                opts.include_trashed,
-                meta_cache,
-                approx_bytes,
-                opts.max_heap_bytes,
-                on_entity_read,
-            )? {
-                charge_peer(out, out_peak_len, approx_bytes, dst)?;
+            if is_entity_live_cached(txn, dbs, dst, opts.include_trashed, meta_cache, budget, on_entity_read)? {
+                out.insert(budget, dst, "similarity neighborhood exceeds memory budget")?;
             }
             Ok(())
         })?;
     }
     if matches!(dir, EdgeDir::In | EdgeDir::Both) {
         visit_adj_in_with_cursor(adj_cur, node, rel_kinds, |src, _, _| {
-            if is_entity_live_cached(
-                txn,
-                dbs,
-                src,
-                opts.include_trashed,
-                meta_cache,
-                approx_bytes,
-                opts.max_heap_bytes,
-                on_entity_read,
-            )? {
-                charge_peer(out, out_peak_len, approx_bytes, src)?;
+            if is_entity_live_cached(txn, dbs, src, opts.include_trashed, meta_cache, budget, on_entity_read)? {
+                out.insert(budget, src, "similarity neighborhood exceeds memory budget")?;
             }
             Ok(())
         })?;
     }
     Ok(())
+}
+
+/// Counts live neighbors of `node` in O(1) working memory without hashing when parallel edges
+/// are structurally impossible (`dir != EdgeDir::Both`, single `RelKindId`, and cardinality in
+/// `{OneToOne, OneToMany, ManyToOne}`).
+#[allow(clippy::too_many_arguments)]
+fn count_unique_neighbors_tracked<'a, R: KvRead, C: KvCursor<'a>>(
+    txn: &R,
+    dbs: &SystemDbs,
+    adj_cur: &mut C,
+    node: EntityKey,
+    rel_kinds: &[RelKindId],
+    dir: EdgeDir,
+    opts: &GraphBuildOpts<'_>,
+    meta_cache: &mut BudgetedMap<EntityKey, Option<(bool, TypeId)>, META_CACHE_ENTRY_BYTES>,
+    budget: &mut HeapBudget,
+    on_adj_read: &mut dyn FnMut(EntityKey, EdgeDir),
+    on_entity_read: &mut dyn FnMut(EntityKey),
+) -> Result<usize> {
+    debug_assert_ne!(dir, EdgeDir::Both);
+    check_cancel(opts.cancel)?;
+    on_adj_read(node, dir);
+    let mut count = 0usize;
+    match dir {
+        EdgeDir::Out => {
+            visit_adj_out_with_cursor(adj_cur, node, rel_kinds, |dst, _, _| {
+                if is_entity_live_cached(txn, dbs, dst, opts.include_trashed, meta_cache, budget, on_entity_read)? {
+                    count += 1;
+                }
+                Ok(())
+            })?;
+        }
+        EdgeDir::In => {
+            visit_adj_in_with_cursor(adj_cur, node, rel_kinds, |src, _, _| {
+                if is_entity_live_cached(txn, dbs, src, opts.include_trashed, meta_cache, budget, on_entity_read)? {
+                    count += 1;
+                }
+                Ok(())
+            })?;
+        }
+        EdgeDir::Both => unreachable!("count_unique_neighbors_tracked requires single direction"),
+    }
+    Ok(count)
 }
 
 /// #6 Jaccard similarity of `seed`'s neighborhood against every candidate entity sharing >= 1 neighbor.
@@ -1223,26 +1377,48 @@ pub fn jaccard_similar_tracked<R: KvRead>(
     on_adj_read: &mut dyn FnMut(EntityKey, EdgeDir),
     on_entity_read: &mut dyn FnMut(EntityKey),
 ) -> Result<Vec<(EntityKey, f64)>> {
+    jaccard_similar_tracked_with_uniqueness(
+        txn,
+        dbs,
+        candidates,
+        rel_kinds,
+        dir,
+        seed,
+        top_k,
+        false,
+        opts,
+        on_adj_read,
+        on_entity_read,
+    )
+}
+
+/// Tracked Jaccard similarity with an optional schema-proven `unique_single_rel_dir` hint: when
+/// `true` (`dir != EdgeDir::Both`, single `RelKindId`, cardinality in `{OneToOne, OneToMany, ManyToOne}`),
+/// Phase-2 candidate degree counting runs in O(1) memory without hashing into `scratch_nbrs`.
+#[allow(clippy::too_many_arguments)]
+pub fn jaccard_similar_tracked_with_uniqueness<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    candidates: SimilarityCandidates<'_>,
+    rel_kinds: &[RelKindId],
+    dir: EdgeDir,
+    seed: EntityKey,
+    top_k: usize,
+    unique_single_rel_dir: bool,
+    opts: &GraphBuildOpts<'_>,
+    on_adj_read: &mut dyn FnMut(EntityKey, EdgeDir),
+    on_entity_read: &mut dyn FnMut(EntityKey),
+) -> Result<Vec<(EntityKey, f64)>> {
     if top_k == 0 {
         return Ok(Vec::new());
     }
-    let mut meta_cache: FxHashMap<EntityKey, Option<(bool, TypeId)>> = FxHashMap::default();
-    let mut approx_bytes: usize = 0;
-    if !is_entity_live_cached(
-        txn,
-        dbs,
-        seed,
-        opts.include_trashed,
-        &mut meta_cache,
-        &mut approx_bytes,
-        opts.max_heap_bytes,
-        on_entity_read,
-    )? {
+    let mut budget = HeapBudget::new(opts.max_heap_bytes);
+    let mut meta_cache: BudgetedMap<EntityKey, Option<(bool, TypeId)>, META_CACHE_ENTRY_BYTES> = BudgetedMap::default();
+    if !is_entity_live_cached(txn, dbs, seed, opts.include_trashed, &mut meta_cache, &mut budget, on_entity_read)? {
         return Ok(Vec::new());
     }
     let mut adj_cur = txn.cursor(dbs.adj)?;
-    let mut seed_nbrs = FxHashSet::default();
-    let mut seed_nbrs_peak = 0usize;
+    let mut seed_nbrs: BudgetedSet<EntityKey, NEIGHBOR_SET_ENTRY_BYTES> = BudgetedSet::default();
     fill_neighbors_set_tracked(
         txn,
         dbs,
@@ -1252,11 +1428,10 @@ pub fn jaccard_similar_tracked<R: KvRead>(
         dir,
         opts,
         &mut meta_cache,
-        &mut approx_bytes,
+        &mut budget,
         on_adj_read,
         on_entity_read,
         &mut seed_nbrs,
-        &mut seed_nbrs_peak,
     )?;
     if seed_nbrs.is_empty() {
         return Ok(Vec::new());
@@ -1266,10 +1441,9 @@ pub fn jaccard_similar_tracked<R: KvRead>(
         EdgeDir::In => EdgeDir::Out,
         EdgeDir::Both => EdgeDir::Both,
     };
-    let mut shared_counts: FxHashMap<EntityKey, usize> = FxHashMap::default();
-    let mut scratch_nbrs: FxHashSet<EntityKey> = FxHashSet::default();
-    let mut scratch_nbrs_peak = 0usize;
-    for &mid in &seed_nbrs {
+    let mut shared_counts: BudgetedMap<EntityKey, usize, JACCARD_COUNT_ENTRY_BYTES> = BudgetedMap::default();
+    let mut scratch_nbrs: BudgetedSet<EntityKey, NEIGHBOR_SET_ENTRY_BYTES> = BudgetedSet::default();
+    for &mid in seed_nbrs.iter() {
         fill_neighbors_set_tracked(
             txn,
             dbs,
@@ -1279,13 +1453,12 @@ pub fn jaccard_similar_tracked<R: KvRead>(
             rev_dir,
             opts,
             &mut meta_cache,
-            &mut approx_bytes,
+            &mut budget,
             on_adj_read,
             on_entity_read,
             &mut scratch_nbrs,
-            &mut scratch_nbrs_peak,
         )?;
-        for &other in &scratch_nbrs {
+        for &other in scratch_nbrs.iter() {
             if other == seed {
                 continue;
             }
@@ -1296,41 +1469,55 @@ pub fn jaccard_similar_tracked<R: KvRead>(
                 candidates,
                 opts.include_trashed,
                 &mut meta_cache,
-                &mut approx_bytes,
-                opts.max_heap_bytes,
+                &mut budget,
                 on_entity_read,
             )? {
                 continue;
             }
-            let prev_len = shared_counts.len();
-            *shared_counts.entry(other).or_insert(0) += 1;
-            if shared_counts.len() > prev_len {
-                approx_bytes = approx_bytes.saturating_add(32);
-                if approx_bytes > opts.max_heap_bytes {
-                    return Err(ElmdbError::new(ErrorCode::ResourceLimit, "jaccard candidates exceed memory budget"));
-                }
-            }
+            shared_counts.update_or_insert_with(
+                &mut budget,
+                other,
+                || 0,
+                |cnt| *cnt += 1,
+                "jaccard candidates exceed memory budget",
+            )?;
         }
     }
     let mut out = Vec::with_capacity(shared_counts.len());
     let a = seed_nbrs.len();
-    for (other, shared) in shared_counts {
-        fill_neighbors_set_tracked(
-            txn,
-            dbs,
-            &mut adj_cur,
-            other,
-            rel_kinds,
-            dir,
-            opts,
-            &mut meta_cache,
-            &mut approx_bytes,
-            on_adj_read,
-            on_entity_read,
-            &mut scratch_nbrs,
-            &mut scratch_nbrs_peak,
-        )?;
-        let b = scratch_nbrs.len();
+    let o1_phase2 = unique_single_rel_dir && dir != EdgeDir::Both;
+    for (other, shared) in shared_counts.into_iter() {
+        let b = if o1_phase2 {
+            count_unique_neighbors_tracked(
+                txn,
+                dbs,
+                &mut adj_cur,
+                other,
+                rel_kinds,
+                dir,
+                opts,
+                &mut meta_cache,
+                &mut budget,
+                on_adj_read,
+                on_entity_read,
+            )?
+        } else {
+            fill_neighbors_set_tracked(
+                txn,
+                dbs,
+                &mut adj_cur,
+                other,
+                rel_kinds,
+                dir,
+                opts,
+                &mut meta_cache,
+                &mut budget,
+                on_adj_read,
+                on_entity_read,
+                &mut scratch_nbrs,
+            )?;
+            scratch_nbrs.len()
+        };
         let union = a.saturating_add(b).saturating_sub(shared);
         if union > 0 {
             out.push((other, (shared as f64) / (union as f64)));
@@ -1385,23 +1572,13 @@ pub fn adamic_adar_similar_tracked<R: KvRead>(
     if top_k == 0 {
         return Ok(Vec::new());
     }
-    let mut meta_cache: FxHashMap<EntityKey, Option<(bool, TypeId)>> = FxHashMap::default();
-    let mut approx_bytes: usize = 0;
-    if !is_entity_live_cached(
-        txn,
-        dbs,
-        seed,
-        opts.include_trashed,
-        &mut meta_cache,
-        &mut approx_bytes,
-        opts.max_heap_bytes,
-        on_entity_read,
-    )? {
+    let mut budget = HeapBudget::new(opts.max_heap_bytes);
+    let mut meta_cache: BudgetedMap<EntityKey, Option<(bool, TypeId)>, META_CACHE_ENTRY_BYTES> = BudgetedMap::default();
+    if !is_entity_live_cached(txn, dbs, seed, opts.include_trashed, &mut meta_cache, &mut budget, on_entity_read)? {
         return Ok(Vec::new());
     }
     let mut adj_cur = txn.cursor(dbs.adj)?;
-    let mut scratch_nbrs = FxHashSet::default();
-    let mut scratch_nbrs_peak = 0usize;
+    let mut scratch_nbrs: BudgetedSet<EntityKey, NEIGHBOR_SET_ENTRY_BYTES> = BudgetedSet::default();
     fill_neighbors_set_tracked(
         txn,
         dbs,
@@ -1411,29 +1588,28 @@ pub fn adamic_adar_similar_tracked<R: KvRead>(
         dir,
         opts,
         &mut meta_cache,
-        &mut approx_bytes,
+        &mut budget,
         on_adj_read,
         on_entity_read,
         &mut scratch_nbrs,
-        &mut scratch_nbrs_peak,
     )?;
     if scratch_nbrs.is_empty() {
         return Ok(Vec::new());
     }
-    // Charge `sorted_mids` (`Vec<EntityKey>`, 8 B/entry) before allocating it.
-    approx_bytes = approx_bytes.saturating_add(scratch_nbrs.len().saturating_mul(std::mem::size_of::<EntityKey>()));
-    if approx_bytes > opts.max_heap_bytes {
-        return Err(ElmdbError::new(ErrorCode::ResourceLimit, "adamic-adar neighborhood exceeds memory budget"));
-    }
     // Sort `seed_nbrs` ascending by EntityKey so floating-point accumulation order is 100% deterministic!
-    let mut sorted_mids: Vec<EntityKey> = scratch_nbrs.iter().copied().collect();
+    let mut sorted_mids = BudgetedVec::from_iter_exact(
+        &mut budget,
+        scratch_nbrs.iter().copied(),
+        "adamic-adar neighborhood exceeds memory budget",
+    )?
+    .into_vec();
     sorted_mids.sort_unstable();
     let rev_dir = match dir {
         EdgeDir::Out => EdgeDir::In,
         EdgeDir::In => EdgeDir::Out,
         EdgeDir::Both => EdgeDir::Both,
     };
-    let mut scores: FxHashMap<EntityKey, ExactSum> = FxHashMap::default();
+    let mut scores: BudgetedMap<EntityKey, ExactSum, ADAMIC_ADAR_SCORE_ENTRY_BYTES> = BudgetedMap::default();
     for mid in sorted_mids {
         fill_neighbors_set_tracked(
             txn,
@@ -1444,18 +1620,17 @@ pub fn adamic_adar_similar_tracked<R: KvRead>(
             rev_dir,
             opts,
             &mut meta_cache,
-            &mut approx_bytes,
+            &mut budget,
             on_adj_read,
             on_entity_read,
             &mut scratch_nbrs,
-            &mut scratch_nbrs_peak,
         )?;
         let deg = scratch_nbrs.len();
         if deg < 2 {
             continue;
         }
         let contrib = 1.0 / libm::log(deg as f64);
-        for &other in &scratch_nbrs {
+        for &other in scratch_nbrs.iter() {
             if other == seed {
                 continue;
             }
@@ -1466,25 +1641,20 @@ pub fn adamic_adar_similar_tracked<R: KvRead>(
                 candidates,
                 opts.include_trashed,
                 &mut meta_cache,
-                &mut approx_bytes,
-                opts.max_heap_bytes,
+                &mut budget,
                 on_entity_read,
             )? {
                 continue;
             }
-            let prev_len = scores.len();
-            scores.entry(other).or_default().add(contrib);
-            if scores.len() > prev_len {
-                // `(EntityKey, ExactSum)` is 72 B (80 B with hashbrown load factor); `1/ln(deg)` terms
-                // lie in `[0.0225, 1.4427]`, so `ExactSum` stays inline in `ShewchukParts::Inline`.
-                approx_bytes = approx_bytes.saturating_add(80);
-                if approx_bytes > opts.max_heap_bytes {
-                    return Err(ElmdbError::new(
-                        ErrorCode::ResourceLimit,
-                        "adamic-adar candidates exceed memory budget",
-                    ));
-                }
-            }
+            scores.update_or_insert_with(
+                &mut budget,
+                other,
+                ExactSum::default,
+                |sum| {
+                    sum.add(contrib);
+                },
+                "adamic-adar candidates exceed memory budget",
+            )?;
         }
     }
     let mut out: Vec<(EntityKey, f64)> = scores.into_iter().map(|(k, sum)| (k, sum.total())).collect();
@@ -2208,5 +2378,333 @@ mod phase2_graph_tests {
             .code,
             ErrorCode::ResourceLimit
         );
+    }
+
+    #[test]
+    fn budgeted_containers_enforce_exact_high_water_and_pre_charge() {
+        // BudgetedSet high-water mark & pre-charge before insert.
+        let mut budget = HeapBudget::new(32);
+        let mut set: BudgetedSet<EntityKey, 16> = BudgetedSet::default();
+        assert!(set.is_empty());
+        assert!(set.insert(&mut budget, EntityKey(1), "set full").unwrap());
+        assert!(!set.insert(&mut budget, EntityKey(1), "set full").unwrap()); // duplicate = 0 charge
+        assert_eq!(budget.used(), 16);
+        assert!(set.insert(&mut budget, EntityKey(2), "set full").unwrap());
+        assert_eq!(budget.used(), 32);
+        assert_eq!(set.len(), 2);
+        // Clearing reuses already-charged capacity (peak_len == 2).
+        set.clear();
+        assert!(set.is_empty());
+        assert!(set.insert(&mut budget, EntityKey(3), "set full").unwrap());
+        assert!(set.insert(&mut budget, EntityKey(4), "set full").unwrap());
+        assert_eq!(budget.used(), 32);
+        // 3rd distinct element exceeds peak_len and fails BEFORE inserting.
+        assert_eq!(set.insert(&mut budget, EntityKey(5), "set full").unwrap_err().code, ErrorCode::ResourceLimit);
+        assert_eq!(set.len(), 2);
+
+        // BudgetedMap pre-charges before invoking `build` / `default`, and updates existing keys at 0 cost.
+        let mut mb = HeapBudget::new(32);
+        let mut map: BudgetedMap<EntityKey, usize, 32> = BudgetedMap::default();
+        assert_eq!(map.len(), 0);
+        let mut build_calls = 0usize;
+        let v1 = *map
+            .get_or_try_insert_with(&mut mb, EntityKey(1), "map full", || {
+                build_calls += 1;
+                Ok(42)
+            })
+            .unwrap();
+        assert_eq!((v1, build_calls, mb.used()), (42, 1, 32));
+        // Cache hit: zero charge, `build` not invoked.
+        let v1_again = *map
+            .get_or_try_insert_with(&mut mb, EntityKey(1), "map full", || {
+                build_calls += 1;
+                Ok(99)
+            })
+            .unwrap();
+        assert_eq!((v1_again, build_calls, mb.used()), (42, 1, 32));
+        // Second key exceeds budget BEFORE calling `build`.
+        let err = map
+            .get_or_try_insert_with(&mut mb, EntityKey(2), "map full", || {
+                build_calls += 1;
+                Ok(7)
+            })
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ResourceLimit);
+        assert_eq!(build_calls, 1);
+
+        // `update_or_insert_with`: existing key updates at 0 cost; new key fails before insertion.
+        map.update_or_insert_with(&mut mb, EntityKey(1), || 0, |v| *v += 8, "map full").unwrap();
+        assert_eq!(map.len(), 1);
+        assert_eq!(
+            map.update_or_insert_with(&mut mb, EntityKey(2), || 0, |v| *v += 1, "map full").unwrap_err().code,
+            ErrorCode::ResourceLimit
+        );
+        assert_eq!(map.len(), 1);
+        let entries: Vec<_> = map.into_iter().collect();
+        assert_eq!(entries, vec![(EntityKey(1), 50)]);
+
+        // BudgetedVec exact boundary: 3 * 8 = 24 B succeeds, 23 B fails.
+        let mut vb_ok = HeapBudget::new(24);
+        let bv =
+            BudgetedVec::from_iter_exact(&mut vb_ok, [EntityKey(1), EntityKey(2), EntityKey(3)].into_iter(), "vec")
+                .unwrap();
+        assert_eq!(vb_ok.used(), 24);
+        assert_eq!(bv.into_vec().len(), 3);
+        let mut vb_err = HeapBudget::new(23);
+        assert_eq!(
+            BudgetedVec::from_iter_exact(&mut vb_err, [EntityKey(1), EntityKey(2), EntityKey(3)].into_iter(), "vec")
+                .unwrap_err()
+                .code,
+            ErrorCode::ResourceLimit
+        );
+    }
+
+    #[test]
+    fn jaccard_o1_phase2_degree_skips_scratch_growth_and_many_to_many_dedups_parallel_edges() {
+        use elmdb_engine::RelKey;
+        use elmdb_sim::{SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DurabilityGate, DurabilityMode, GatedWriteTxn};
+        use std::path::PathBuf;
+
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x68; 16]));
+        let (gate, _) =
+            DurabilityGate::open(store, vfs, PathBuf::from("/sim_jaccard_o1_phase2"), DurabilityMode::Unsafe).unwrap();
+        let mut txn = gate.begin_write().unwrap();
+        let dbs = SystemDbs {
+            meta: txn.open_subdb("meta", elmdb_storage::DbFlags::DEFAULT).unwrap(),
+            ext_id: txn.open_subdb("ext_id", elmdb_storage::DbFlags::DEFAULT).unwrap(),
+            entities: txn.open_subdb("entities", elmdb_storage::DbFlags::INTEGER_KEY).unwrap(),
+            blobs: txn.open_subdb("blobs", elmdb_storage::DbFlags::DEFAULT).unwrap(),
+            embeddings: txn.open_subdb("embeddings", elmdb_storage::DbFlags::DEFAULT).unwrap(),
+            relations: txn.open_subdb("relations", elmdb_storage::DbFlags::INTEGER_KEY).unwrap(),
+            rel_blobs: txn.open_subdb("rel_blobs", elmdb_storage::DbFlags::DEFAULT).unwrap(),
+            adj: txn.open_subdb("adj", elmdb_storage::DbFlags::DEFAULT).unwrap(),
+            sequences: txn.open_subdb("sequences", elmdb_storage::DbFlags::DEFAULT).unwrap(),
+            commit_log: txn.open_subdb("commit_log", elmdb_storage::DbFlags::DEFAULT).unwrap(),
+        };
+        let put_entity = |txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>, ek: u64, trashed: bool| {
+            let row = elmdb_engine::PackedRow {
+                header: elmdb_engine::RowHeader {
+                    type_id: TypeId(1),
+                    flags: elmdb_engine::row::make_trashed_flags(trashed),
+                    field_count: 0,
+                    ext_id: format!("e{ek}"),
+                    updated_seq: 1,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    trashed_at_ms: if trashed { 2 } else { 0 },
+                },
+                fields: Default::default(),
+                extra: Default::default(),
+            };
+            let enc = elmdb_engine::row::encode_row(&row).unwrap();
+            txn.put(dbs.entities, &EntityKey(ek).to_ne_bytes(), &enc.row_bytes).unwrap();
+        };
+        const TAG_ADJ_OUT: u8 = 0x01;
+        const TAG_ADJ_IN: u8 = 0x02;
+        let mut next_rel = 1u64;
+        let mut add_edge = |txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>, kind: u16, src: u64, dst: u64| {
+            let rk = RelKey(next_rel);
+            next_rel += 1;
+            for (tag, owner, peer) in [(TAG_ADJ_OUT, src, dst), (TAG_ADJ_IN, dst, src)] {
+                let mut k = [0u8; 19];
+                k[0] = tag;
+                k[1..9].copy_from_slice(&owner.to_be_bytes());
+                k[9..11].copy_from_slice(&kind.to_be_bytes());
+                k[11..19].copy_from_slice(&rk.0.to_be_bytes());
+                let mut v = [0u8; 16];
+                v[0..8].copy_from_slice(&peer.to_be_bytes());
+                v[8..16].copy_from_slice(&1.0f64.to_bits().to_le_bytes());
+                txn.put(dbs.adj, &k, &v).unwrap();
+            }
+        };
+
+        // Graph 1 (kind = 1, Out): seed=1 -> mid=2, other=3 -> mid=2, plus other=3 -> 10..=59 (10..=19 trashed, 20..=59 live).
+        for ek in [1, 2, 3] {
+            put_entity(&mut txn, ek, false);
+        }
+        for ek in 10..=59 {
+            put_entity(&mut txn, ek, ek < 20);
+        }
+        add_edge(&mut txn, 1, 1, 2);
+        add_edge(&mut txn, 1, 3, 2);
+        for ek in 10..=59 {
+            add_edge(&mut txn, 1, 3, ek);
+        }
+
+        // Graph 2 (kind = 2, In): mirror with incoming edges into seed=101 and other=103 from mid=102 + 110..=159 (110..=119 trashed).
+        for ek in [101, 102, 103] {
+            put_entity(&mut txn, ek, false);
+        }
+        for ek in 110..=159 {
+            put_entity(&mut txn, ek, ek < 120);
+        }
+        add_edge(&mut txn, 2, 102, 101);
+        add_edge(&mut txn, 2, 102, 103);
+        for ek in 110..=159 {
+            add_edge(&mut txn, 2, ek, 103);
+        }
+
+        // Graph 3 (kind = 3, ManyToMany with NON-ADJACENT parallel edges): 201->202, 203->202, 203->204, 203->202 ([202, 204, 202]).
+        for ek in [201, 202, 203, 204] {
+            put_entity(&mut txn, ek, false);
+        }
+        add_edge(&mut txn, 3, 201, 202);
+        add_edge(&mut txn, 3, 203, 202);
+        add_edge(&mut txn, 3, 203, 204);
+        add_edge(&mut txn, 3, 203, 202); // non-adjacent duplicate!
+        txn.commit().unwrap();
+
+        let ro = gate.begin_read().unwrap();
+        let cand_3 = FxHashSet::from_iter([EntityKey(3)]);
+        let cand_103 = FxHashSet::from_iter([EntityKey(103)]);
+
+        // 1. Out direction (`include_trashed: true`): Phase 1 uses 16(seed_nbrs) + 32(scratch_nbrs) + 32(shared_counts) = 80 B.
+        //    Phase 2 with `unique_single_rel_dir = true` does NOT grow `scratch_nbrs` for other's 51 edges -> 80 B succeeds!
+        let tight_80 = GraphBuildOpts { include_trashed: true, max_heap_bytes: 80, ..GraphBuildOpts::default() };
+        let mut adj_o1 = Vec::new();
+        let res_out_o1 = jaccard_similar_tracked_with_uniqueness(
+            &ro,
+            &dbs,
+            SimilarityCandidates::Set(&cand_3),
+            &[RelKindId(1)],
+            EdgeDir::Out,
+            EntityKey(1),
+            10,
+            true,
+            &tight_80,
+            &mut |u, d| adj_o1.push((u, d)),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(res_out_o1.len(), 1);
+        assert_eq!(res_out_o1[0].0, EntityKey(3));
+        assert!((res_out_o1[0].1 - (1.0 / 51.0)).abs() < 1e-12);
+        assert!(adj_o1.contains(&(EntityKey(3), EdgeDir::Out)), "O(1) Phase 2 must still invoke on_adj_read");
+
+        // Same 80 B budget with `unique_single_rel_dir = false` MUST fail with ResourceLimit when filling scratch_nbrs in Phase 2!
+        assert_eq!(
+            jaccard_similar_tracked_with_uniqueness(
+                &ro,
+                &dbs,
+                SimilarityCandidates::Set(&cand_3),
+                &[RelKindId(1)],
+                EdgeDir::Out,
+                EntityKey(1),
+                10,
+                false,
+                &tight_80,
+                &mut |_, _| {},
+                &mut |_| {},
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ResourceLimit
+        );
+
+        // With `!include_trashed`, O(1) Phase 2 skips the 10 trashed neighbors (`b = 41`, exact match with hash path).
+        let live_opts = GraphBuildOpts::default();
+        let res_out_live_o1 = jaccard_similar_tracked_with_uniqueness(
+            &ro,
+            &dbs,
+            SimilarityCandidates::Set(&cand_3),
+            &[RelKindId(1)],
+            EdgeDir::Out,
+            EntityKey(1),
+            10,
+            true,
+            &live_opts,
+            &mut |_, _| {},
+            &mut |_| {},
+        )
+        .unwrap();
+        let res_out_live_hash = jaccard_similar_tracked_with_uniqueness(
+            &ro,
+            &dbs,
+            SimilarityCandidates::Set(&cand_3),
+            &[RelKindId(1)],
+            EdgeDir::Out,
+            EntityKey(1),
+            10,
+            false,
+            &live_opts,
+            &mut |_, _| {},
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(res_out_live_o1, res_out_live_hash);
+        assert!((res_out_live_o1[0].1 - (1.0 / 41.0)).abs() < 1e-12);
+
+        // 2. In direction (`unique_single_rel_dir = true`): 80 B budget succeeds (`include_trashed: true`) and `!include_trashed` matches hash path!
+        let mut adj_in_o1 = Vec::new();
+        let res_in_o1 = jaccard_similar_tracked_with_uniqueness(
+            &ro,
+            &dbs,
+            SimilarityCandidates::Set(&cand_103),
+            &[RelKindId(2)],
+            EdgeDir::In,
+            EntityKey(101),
+            10,
+            true,
+            &tight_80,
+            &mut |u, d| adj_in_o1.push((u, d)),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!((res_in_o1[0].1 - (1.0 / 51.0)).abs() < 1e-12);
+        assert!(adj_in_o1.contains(&(EntityKey(103), EdgeDir::In)));
+        let res_in_live_o1 = jaccard_similar_tracked_with_uniqueness(
+            &ro,
+            &dbs,
+            SimilarityCandidates::Set(&cand_103),
+            &[RelKindId(2)],
+            EdgeDir::In,
+            EntityKey(101),
+            10,
+            true,
+            &live_opts,
+            &mut |_, _| {},
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!((res_in_live_o1[0].1 - (1.0 / 41.0)).abs() < 1e-12);
+
+        // 3. `EdgeDir::Both` with `unique_single_rel_dir = true` safely falls back to hash path (never panics).
+        let res_both = jaccard_similar_tracked_with_uniqueness(
+            &ro,
+            &dbs,
+            SimilarityCandidates::Set(&cand_3),
+            &[RelKindId(1)],
+            EdgeDir::Both,
+            EntityKey(1),
+            10,
+            true,
+            &live_opts,
+            &mut |_, _| {},
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(res_both, res_out_live_hash);
+
+        // 4. Non-adjacent parallel edges `[202, 204, 202]` under `ManyToMany` (`unique_single_rel_dir = false`):
+        //    must deduplicate to `b = 2` (`score = 1/2 = 0.5`, NOT `1/3`!).
+        let res_parallel = jaccard_similar_tracked_with_uniqueness(
+            &ro,
+            &dbs,
+            SimilarityCandidates::Any,
+            &[RelKindId(3)],
+            EdgeDir::Out,
+            EntityKey(201),
+            10,
+            false,
+            &live_opts,
+            &mut |_, _| {},
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(res_parallel.len(), 1);
+        assert_eq!(res_parallel[0].0, EntityKey(203));
+        assert!((res_parallel[0].1 - 0.5).abs() < 1e-12);
     }
 }
