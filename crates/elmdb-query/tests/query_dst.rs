@@ -2300,14 +2300,14 @@ fn batch_d_plan_cache_skips_failed_index_and_invalidates_on_maint_seq() {
         access_label: "A".into(),
         chosen_index: None,
         use_count_pushdown: false,
-        use_index_order: None,
+        order_plan: None,
         use_trigram_index: None,
     };
     let strat_b = elmdb_query::CachedStrategy {
         access_label: "B".into(),
         chosen_index: None,
         use_count_pushdown: false,
-        use_index_order: None,
+        order_plan: None,
         use_trigram_index: None,
     };
     let ka_m0 = elmdb_query::PlanShapeKey::from_plan(1, 0, &plan_a);
@@ -3915,7 +3915,8 @@ fn phase2_round2_mutant_kill_coverage() {
         });
         let collators = elmdb_projections::CollatorCache::default();
         let (strat, _) = optimize_plan(&ro, &dbs, &schema, &collators, &plan_with_cursor, None).unwrap();
-        assert!(strat.use_index_order.is_none(), "cursor present must leave use_index_order None");
+        assert!(strat.order_index_id().is_none(), "cursor present must not pick index-order pushdown");
+        assert_eq!(strat.order_plan, Some(elmdb_query::OrderPlan::TopKHeap));
     }
 
     // 2. StreamOp::next_batch mutants (lines 287, 319, 348, 371) + eval_filter line 2196 (`residual_filters += 1`):

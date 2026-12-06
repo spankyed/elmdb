@@ -24,6 +24,11 @@ use crate::state::KvMut;
 
 /// Maximum indexed string byte length in a v2 value index (dedicated sub-DB leaves plenty of LMDB key headroom).
 pub const MAX_INDEXED_STRING: usize = 448;
+/// Maximum encoded payload length (excluding the 1-byte `TAG_MAIN` prefix) stored in `TAG_MAIN`.
+pub const MAX_VALUE_INDEX_PAYLOAD_BYTES: usize = 502;
+/// Maximum full `TAG_MAIN` key length (`1 B TAG_MAIN + MAX_VALUE_INDEX_PAYLOAD_BYTES`, leaving
+/// 8 B headroom for `TAG_BUCKET` suffix inside LMDB's 511-byte key ceiling).
+const MAX_VALUE_INDEX_KEY_BYTES: usize = 1 + MAX_VALUE_INDEX_PAYLOAD_BYTES;
 /// Maximum posting list entries stored inline in `TAG_MAIN` before spilling to 256-entity `TAG_BUCKET` blocks.
 pub const INLINE_POSTING_LIMIT: usize = 256;
 
@@ -302,6 +307,24 @@ pub fn decode_compound_numeric_pair(payload: &[u8], col_idx: usize) -> Result<Op
     Ok(Some(decode_numeric_index_key(&arr)))
 }
 
+/// Returns `true` iff a single `CanonicalValue` encodes to [`ValueKeyClass::Indexed`] with zero
+/// heap allocation (exact parity with `matches!(encode_compound_values(&[val]), ValueKeyClass::Indexed(_))`,
+/// including NUL-byte escaping expansion against [`MAX_VALUE_INDEX_PAYLOAD_BYTES`]).
+pub fn is_single_value_indexable(val: &CanonicalValue) -> bool {
+    match val {
+        CanonicalValue::Bool(_)
+        | CanonicalValue::Int(_)
+        | CanonicalValue::Timestamp { .. }
+        | CanonicalValue::EntityRef(_) => true,
+        CanonicalValue::Float(f) => f.is_finite(),
+        CanonicalValue::String(s) | CanonicalValue::DanglingRef(s) => {
+            s.len() <= MAX_INDEXED_STRING
+                && s.len() + s.bytes().filter(|&b| b == 0).count() + 3 <= MAX_VALUE_INDEX_PAYLOAD_BYTES
+        }
+        CanonicalValue::Null | CanonicalValue::Bytes(_) | CanonicalValue::Array(_) | CanonicalValue::Object(_) => false,
+    }
+}
+
 /// Encodes a compound tuple of values into the canonical index payload bytes (without table tag).
 /// Deterministic precedence independent of field order: `Without > Unordered > Long > Indexed`.
 pub fn encode_compound_values(vals: &[&CanonicalValue]) -> ValueKeyClass {
@@ -319,7 +342,7 @@ pub fn encode_compound_values(vals: &[&CanonicalValue]) -> ValueKeyClass {
     if has_unordered {
         return ValueKeyClass::Unordered;
     }
-    if has_long || buf.len() > 502 {
+    if has_long || buf.len() > MAX_VALUE_INDEX_PAYLOAD_BYTES {
         return ValueKeyClass::Long;
     }
     ValueKeyClass::Indexed(buf)
@@ -345,7 +368,7 @@ pub fn classify_row(row: &PackedRow, fields: &[FieldId]) -> ValueKeyClass {
     if has_unordered {
         return ValueKeyClass::Unordered;
     }
-    if has_long || buf.len() > 502 {
+    if has_long || buf.len() > MAX_VALUE_INDEX_PAYLOAD_BYTES {
         return ValueKeyClass::Long;
     }
     ValueKeyClass::Indexed(buf)
@@ -1193,7 +1216,7 @@ pub fn compute_compound_bounds(eq_prefix: &[&CanonicalValue], trailing: Trailing
             ValuePartStatus::Ok => {}
             _ => return CompoundBounds::Unindexable,
         }
-        if prefix.len() > 503 {
+        if prefix.len() > MAX_VALUE_INDEX_KEY_BYTES {
             return CompoundBounds::Unindexable;
         }
     }
@@ -1211,7 +1234,9 @@ pub fn compute_compound_bounds(eq_prefix: &[&CanonicalValue], trailing: Trailing
             let low_part = match low {
                 Some((v, inc)) => {
                     let mut buf = Vec::with_capacity(16);
-                    if encode_value_part(v, &mut buf) != ValuePartStatus::Ok || prefix.len() + buf.len() > 503 {
+                    if encode_value_part(v, &mut buf) != ValuePartStatus::Ok
+                        || prefix.len() + buf.len() > MAX_VALUE_INDEX_KEY_BYTES
+                    {
                         return CompoundBounds::Unindexable;
                     }
                     Some((buf, inc))
@@ -1221,7 +1246,9 @@ pub fn compute_compound_bounds(eq_prefix: &[&CanonicalValue], trailing: Trailing
             let high_part = match high {
                 Some((v, inc)) => {
                     let mut buf = Vec::with_capacity(16);
-                    if encode_value_part(v, &mut buf) != ValuePartStatus::Ok || prefix.len() + buf.len() > 503 {
+                    if encode_value_part(v, &mut buf) != ValuePartStatus::Ok
+                        || prefix.len() + buf.len() > MAX_VALUE_INDEX_KEY_BYTES
+                    {
                         return CompoundBounds::Unindexable;
                     }
                     Some((buf, inc))
@@ -1290,7 +1317,7 @@ pub fn compute_compound_bounds(eq_prefix: &[&CanonicalValue], trailing: Trailing
                 } else {
                     start.push(b);
                 }
-                if start.len() > 503 {
+                if start.len() > MAX_VALUE_INDEX_KEY_BYTES {
                     return CompoundBounds::Empty;
                 }
             }
@@ -1758,7 +1785,7 @@ where
                         } else {
                             seek_key.push(b);
                         }
-                        if seek_key.len() >= 503 {
+                        if seek_key.len() >= MAX_VALUE_INDEX_KEY_BYTES {
                             break;
                         }
                     }
@@ -2392,5 +2419,71 @@ mod phase2_unit_tests {
                 "Desc keyset mismatch at ({val}, {ek_u64})"
             );
         }
+    }
+
+    #[test]
+    fn is_single_value_indexable_matches_encode_compound_values_exactly() {
+        let mut s_448_51_nuls = "a".repeat(448 - 51);
+        s_448_51_nuls.push_str(&"\0".repeat(51)); // 448 + 51 + 3 = 502 (exact fit!)
+        let mut s_448_52_nuls = "a".repeat(448 - 52);
+        s_448_52_nuls.push_str(&"\0".repeat(52)); // 448 + 52 + 3 = 503 (overflow!)
+        let samples: Vec<CanonicalValue> = vec![
+            CanonicalValue::Null,
+            CanonicalValue::Bool(false),
+            CanonicalValue::Bool(true),
+            CanonicalValue::Int(-1),
+            CanonicalValue::Int(i64::MAX),
+            CanonicalValue::Float(0.0),
+            CanonicalValue::Float(f64::NAN),
+            CanonicalValue::Float(f64::INFINITY),
+            CanonicalValue::Float(f64::NEG_INFINITY),
+            CanonicalValue::Timestamp { ms: 1_000, ns: 99 },
+            CanonicalValue::EntityRef(42),
+            CanonicalValue::Bytes(vec![1, 2, 3]),
+            CanonicalValue::Array(vec![]),
+            CanonicalValue::Object(Default::default()),
+            CanonicalValue::String("".into()),
+            CanonicalValue::String("x".repeat(MAX_INDEXED_STRING)),
+            CanonicalValue::String("x".repeat(MAX_INDEXED_STRING + 1)),
+            CanonicalValue::String("\0".repeat(249)), // 249 + 249 + 3 = 501 <= 502
+            CanonicalValue::String("\0".repeat(250)), // 250 + 250 + 3 = 503 > 502
+            CanonicalValue::String(s_448_51_nuls.clone()),
+            CanonicalValue::String(s_448_52_nuls.clone()),
+            CanonicalValue::DanglingRef("x".repeat(MAX_INDEXED_STRING)),
+            CanonicalValue::DanglingRef("x".repeat(MAX_INDEXED_STRING + 1)),
+            CanonicalValue::DanglingRef(s_448_51_nuls),
+            CanonicalValue::DanglingRef(s_448_52_nuls),
+        ];
+        for v in &samples {
+            let expected = matches!(encode_compound_values(&[v]), ValueKeyClass::Indexed(_));
+            assert_eq!(is_single_value_indexable(v), expected, "mismatch for {v:?}");
+        }
+
+        // Exact `classify_row` boundary at `MAX_VALUE_INDEX_PAYLOAD_BYTES` (502 ok, 503 & 504 Long):
+        // kills `buf.len() > MAX_VALUE_INDEX_PAYLOAD_BYTES` (`>` -> `>=` and `>` -> `==`).
+        let mk_pair_row = |a_len: usize, b_len: usize| {
+            let mut fields = std::collections::BTreeMap::new();
+            fields.insert(FieldId(1), CanonicalValue::String("a".repeat(a_len)));
+            fields.insert(FieldId(2), CanonicalValue::String("b".repeat(b_len)));
+            PackedRow {
+                header: elmdb_engine::RowHeader {
+                    type_id: elmdb_engine::TypeId(1),
+                    flags: 0,
+                    field_count: 2,
+                    ext_id: "r".into(),
+                    updated_seq: 1,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    trashed_at_ms: 0,
+                },
+                fields,
+                extra: Default::default(),
+            }
+        };
+        let fids = [FieldId(1), FieldId(2)];
+        // Each ASCII string encodes as `1 + len + 2 = len + 3`, so 2 fields = a_len + b_len + 6.
+        assert!(matches!(classify_row(&mk_pair_row(248, 248), &fids), ValueKeyClass::Indexed(b) if b.len() == 502));
+        assert_eq!(classify_row(&mk_pair_row(248, 249), &fids), ValueKeyClass::Long);
+        assert_eq!(classify_row(&mk_pair_row(249, 249), &fids), ValueKeyClass::Long);
     }
 }
