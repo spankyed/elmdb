@@ -104,13 +104,36 @@ pub enum TerminalShape {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum NodeShape {
     Source(SourceShape),
-    Filter { input: Box<NodeShape>, expr: FilterShape },
-    Score { input: Box<NodeShape>, spec: ScoreShape },
-    Traverse { input: Box<NodeShape>, spec: TraverseShape },
-    GraphAnalyze { input: Box<NodeShape>, spec: GraphAnalyzeShape },
-    Distinct { input: Box<NodeShape> },
-    OrderSlice { input: Box<NodeShape>, order: OrderShape, after_present: bool, limit_present: bool },
-    Terminal { input: Box<NodeShape>, terminal: TerminalShape },
+    Filter {
+        input: Box<NodeShape>,
+        expr: FilterShape,
+    },
+    Score {
+        input: Box<NodeShape>,
+        spec: ScoreShape,
+    },
+    Traverse {
+        input: Box<NodeShape>,
+        spec: TraverseShape,
+    },
+    GraphAnalyze {
+        input: Box<NodeShape>,
+        spec: GraphAnalyzeShape,
+    },
+    Distinct {
+        input: Box<NodeShape>,
+    },
+    OrderSlice {
+        input: Box<NodeShape>,
+        order: OrderShape,
+        after_present: bool,
+        after_indexable: bool,
+        limit_present: bool,
+    },
+    Terminal {
+        input: Box<NodeShape>,
+        terminal: TerminalShape,
+    },
 }
 
 /// Full structural plan-cache key including `(schema_epoch, maint_seq)` (zero hash-only collisions!).
@@ -125,6 +148,19 @@ impl PlanShapeKey {
     pub fn from_plan(schema_epoch: u64, maint_seq: u64, plan: &LogicalPlan) -> Self {
         Self { schema_epoch, maint_seq, root: shape_node(&plan.root) }
     }
+}
+
+/// Returns `true` iff `after` is a `Cursor::Field` whose value is stored in the ordered `TAG_MAIN`
+/// partition of a single-field `Value` index (so `ValueKeysetOrder` can seek directly).
+pub(crate) fn is_indexable_field_cursor(after: &Option<crate::Cursor>) -> bool {
+    matches!(
+        after,
+        Some(crate::Cursor::Field { value: cv, .. })
+            if matches!(
+                elmdb_projections::value::encode_compound_values(&[cv]),
+                elmdb_projections::value::ValueKeyClass::Indexed(_)
+            )
+    )
 }
 
 fn bucket_len(n: usize) -> InBucket {
@@ -260,6 +296,7 @@ fn shape_node(node: &LogicalNode) -> NodeShape {
                 }
             },
             after_present: after.is_some(),
+            after_indexable: is_indexable_field_cursor(after),
             limit_present: limit.is_some(),
         },
         LogicalNode::Terminal { input, terminal } => NodeShape::Terminal {
