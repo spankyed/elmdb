@@ -177,6 +177,9 @@ export namespace EARS {
     export type TypedBatchSlot<TName extends string = string> = BatchSlot & {
         readonly [batchSlotTypeBrand]: TName;
     };
+    export type UpsertId<TName extends string = string> = EntityId<TName> | (string & {
+        readonly [entityTypeBrand]?: never;
+    });
     export {};
 }
 
@@ -892,7 +895,7 @@ export interface TransactReceipt<T = unknown> {
 // @public
 export interface TypedBatchWriter<TSchema extends EarsSchemaShape> {
     // (undocumented)
-    create<TName extends EntityTypeName<TSchema>>(typeName: TName, fields: TSchema['entities'][TName], externalId?: EARS.EntityId<TName> | string): EARS.TypedBatchSlot<TName>;
+    create<TName extends EntityTypeName<TSchema>>(typeName: TName, fields: TSchema['entities'][TName], externalId?: EARS.UpsertId<TName>): EARS.TypedBatchSlot<TName>;
     // (undocumented)
     destroy(target: EARS.EntityId<EntityTypeName<TSchema>> | EARS.TypedBatchSlot<EntityTypeName<TSchema>>): this;
     // (undocumented)
@@ -911,8 +914,8 @@ export interface TypedBatchWriter<TSchema extends EarsSchemaShape> {
     unset<TName extends EntityTypeName<TSchema>>(target: EARS.EntityId<TName> | EARS.TypedBatchSlot<TName>, fields: ReadonlyArray<Extract<keyof TSchema['entities'][TName], string>>): this;
     // (undocumented)
     upsert<TName extends EntityTypeName<TSchema>>(typeName: TName, row: {
-        readonly id: EARS.EntityId<TName> | string;
-    } & Partial<TSchema['entities'][TName]>): this;
+        readonly id: EARS.UpsertId<TName>;
+    } & Omit<Partial<TSchema['entities'][TName]>, 'id'>): this;
 }
 
 // @public
@@ -927,7 +930,7 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
     // (undocumented)
     beforeCommit(typeNames: readonly EntityTypeName<TSchema>[] | null, callback: TypedBeforeCommitHook<TSchema>): () => void;
     // (undocumented)
-    create<TName extends EntityTypeName<TSchema>>(typeName: TName, fields: TSchema['entities'][TName], externalId?: EARS.EntityId<TName> | string): EARS.EntityId<TName>;
+    create<TName extends EntityTypeName<TSchema>>(typeName: TName, fields: TSchema['entities'][TName], externalId?: EARS.UpsertId<TName>): EARS.EntityId<TName>;
     // (undocumented)
     destroy(id: EARS.EntityId<EntityTypeName<TSchema>>): BatchResult;
     // (undocumented)
@@ -937,7 +940,7 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
     // (undocumented)
     getCounter(name: string): number;
     // (undocumented)
-    getEdges(id: EARS.EntityId<EntityTypeName<TSchema>>, opts?: GetEdgesOptions): RelationRow[];
+    getEdges(id: EARS.EntityId<EntityTypeName<TSchema>>, opts?: TypedGetEdgesOptions<TSchema>): RelationRow[];
     // (undocumented)
     getField<TName extends EntityTypeName<TSchema>, TField extends Extract<keyof TSchema['entities'][TName], string>>(id: EARS.EntityId<TName>, field: TField): DecodedValue<TSchema['entities'][TName][TField]> | undefined;
     // (undocumented)
@@ -968,8 +971,8 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
     unset<TName extends EntityTypeName<TSchema>>(id: EARS.EntityId<TName>, fields: ReadonlyArray<Extract<keyof TSchema['entities'][TName], string>>): BatchResult;
     // (undocumented)
     upsert<TName extends EntityTypeName<TSchema>>(typeName: TName, row: {
-        readonly id: EARS.EntityId<TName> | string;
-    } & Partial<TSchema['entities'][TName]>): BatchResult;
+        readonly id: EARS.UpsertId<TName>;
+    } & Omit<Partial<TSchema['entities'][TName]>, 'id'>): BatchResult;
     // (undocumented)
     readonly watches: () => WatchController;
 }
@@ -983,6 +986,16 @@ export type TypedEntityRow<TSchema extends EarsSchemaShape, TName extends Entity
     readonly trashed: boolean;
     readonly fields: DecodedFields<TSchema['entities'][TName]>;
 } : never;
+
+// @public
+export interface TypedGetEdgesOptions<TSchema extends EarsSchemaShape> {
+    // (undocumented)
+    readonly dir?: EdgeDirection;
+    // (undocumented)
+    readonly relKind?: RelationKindName<TSchema>;
+    // (undocumented)
+    readonly targetId?: EARS.EntityId<EntityTypeName<TSchema>>;
+}
 
 // @public
 export interface TypedQueryRoot<TSchema extends EarsSchemaShape> {

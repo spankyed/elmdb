@@ -226,8 +226,14 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
   const observer = options.observer;
   let txnDepth = 0;
   let hookDepth = 0;
-  let outerTxnMutated = false;
-  const isInWriteTxn = (): boolean => txnDepth > 0 || hookDepth > 0;
+  const isInWriteTxn = (): boolean => {
+    if (txnDepth > 0 || hookDepth > 0) return true;
+    try {
+      return db.inUnit();
+    } catch {
+      return false;
+    }
+  };
   const pump = new WatchPump(
     db,
     clock,
@@ -411,9 +417,6 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         notifyMaintenanceWork();
       }
     }
-    if (ops > 0 && isInWriteTxn()) {
-      outerTxnMutated = true;
-    }
     finish?.({
       outcome: 'ok',
       sequence: result.commitSeq,
@@ -448,24 +451,28 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       }
     },
     setSchema(schema: Schema): SchemaChange {
+      let change: SchemaChange;
       try {
-        return db.setSchema(schema);
+        change = db.setSchema(schema);
       } catch (error) {
         throw toEarsError(error);
-      } finally {
-        pump.notifyMutation();
-        notifyMaintenanceWork();
       }
+      pump.notifyMutation();
+      notifyMaintenanceWork();
+      return change;
     },
     declare(partial: Schema): SchemaChange {
+      let change: SchemaChange;
       try {
-        return db.declareSchema(partial);
+        change = db.declareSchema(partial);
       } catch (error) {
         throw toEarsError(error);
-      } finally {
-        pump.notifyMutation();
+      }
+      pump.notifyMutation();
+      if (change.addedIndexes.length > 0 || change.removedIndexIds.length > 0) {
         notifyMaintenanceWork();
       }
+      return change;
     },
     getSchema(): Schema {
       try {
@@ -641,6 +648,78 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     },
   };
 
+  const transactWithReceipt = <T>(fn: () => T, opts?: TransactOptions): TransactReceipt<T> => {
+    const isOuter = !isInWriteTxn();
+    const finish = isOuter
+      ? observer?.start({ kind: 'unit', ops: 1, watch: false, inUnit: false })
+      : undefined;
+    let receipt: TransactReceipt<T>;
+    let committedSeq: number | null = null;
+    let aborted = false;
+    let userThrew = false;
+    let userError: unknown;
+    try {
+      txnDepth++;
+      try {
+        receipt = db.transactWithReceipt(() => {
+          let result: T;
+          try {
+            result = fn();
+          } catch (err) {
+            userThrew = true;
+            userError = err;
+            throw err;
+          }
+          let thenable = false;
+          try {
+            thenable = isThenable(result);
+          } catch (err) {
+            throw toEarsError(err, 'INVALID_ARGUMENT');
+          }
+          if (thenable) {
+            throw new EarsError(
+              'ASYNC_CALLBACK_FORBIDDEN',
+              'transact() callbacks must be synchronous (Promises and async callbacks are forbidden)',
+            );
+          }
+          return result;
+        }, opts) as TransactReceipt<T>;
+        committedSeq = receipt.seq;
+      } finally {
+        txnDepth--;
+      }
+    } catch (error) {
+      aborted = true;
+      if (userThrew && Object.is(error, userError)) {
+        finish?.({
+          outcome: 'aborted',
+          requestBytes: 0,
+          responseBytes: 0,
+          ...(isEarsError(error) && { errorCode: error.code }),
+        });
+        throw error;
+      }
+      const earsErr = toEarsError(error);
+      finish?.({ outcome: 'aborted', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });
+      throw earsErr;
+    } finally {
+      if (isOuter) {
+        const didWrite = committedSeq !== null;
+        pump.notifyUnitFinished(didWrite || aborted);
+        if (didWrite) {
+          notifyMaintenanceWork();
+        }
+      }
+    }
+    finish?.({
+      outcome: 'ok',
+      ...(receipt.seq !== null && { sequence: receipt.seq }),
+      requestBytes: 0,
+      responseBytes: 0,
+    });
+    return receipt;
+  };
+
   return {
     query,
     watches: pump,
@@ -755,75 +834,9 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     batch,
     executeWireBatch: (payload: Uint8Array): BatchResult => runBatchPayload(payload, wireBatchOpCount(payload)),
     transact<T>(fn: () => T, opts?: TransactOptions): T {
-      return this.transactWithReceipt(fn, opts).value;
+      return transactWithReceipt(fn, opts).value;
     },
-    transactWithReceipt<T>(fn: () => T, opts?: TransactOptions): TransactReceipt<T> {
-      const isOuter = !isInWriteTxn();
-      const finish = isOuter
-        ? observer?.start({ kind: 'unit', ops: 1, watch: false, inUnit: false })
-        : undefined;
-      const prevOuterMutated = outerTxnMutated;
-      if (isOuter) outerTxnMutated = false;
-      let receipt: TransactReceipt<T>;
-      let userThrew = false;
-      let userError: unknown;
-      try {
-        txnDepth++;
-        try {
-          receipt = db.transactWithReceipt(() => {
-            let result: T;
-            try {
-              result = fn();
-            } catch (err) {
-              userThrew = true;
-              userError = err;
-              throw err;
-            }
-            let thenable = false;
-            try {
-              thenable = isThenable(result);
-            } catch (err) {
-              throw toEarsError(err, 'INVALID_ARGUMENT');
-            }
-            if (thenable) {
-              throw new EarsError(
-                'ASYNC_CALLBACK_FORBIDDEN',
-                'transact() callbacks must be synchronous (Promises and async callbacks are forbidden)',
-              );
-            }
-            return result;
-          }, opts) as TransactReceipt<T>;
-        } finally {
-          txnDepth--;
-        }
-      } catch (error) {
-        outerTxnMutated = prevOuterMutated;
-        if (userThrew && Object.is(error, userError)) {
-          finish?.({
-            outcome: 'aborted',
-            requestBytes: 0,
-            responseBytes: 0,
-            ...(isEarsError(error) && { errorCode: error.code }),
-          });
-          throw error;
-        }
-        const earsErr = toEarsError(error);
-        finish?.({ outcome: 'aborted', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });
-        throw earsErr;
-      } finally {
-        if (isOuter) {
-          pump.notifyMutation();
-          notifyMaintenanceWork();
-        }
-      }
-      finish?.({
-        outcome: 'ok',
-        ...(receipt.seq !== null && { sequence: receipt.seq }),
-        requestBytes: 0,
-        responseBytes: 0,
-      });
-      return receipt;
-    },
+    transactWithReceipt,
     lastCommit(): number {
       const finish = observer?.start({ kind: 'read', ops: 1, watch: false, inUnit: isInWriteTxn() });
       let seq: number;
@@ -847,7 +860,6 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         finish?.({ outcome: 'error', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });
         throw earsErr;
       }
-      if (isInWriteTxn()) outerTxnMutated = true;
       finish?.({ outcome: 'ok', requestBytes: 0, responseBytes: 0 });
       return val;
     },
@@ -873,7 +885,6 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         finish?.({ outcome: 'error', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });
         throw earsErr;
       }
-      if (isInWriteTxn()) outerTxnMutated = true;
       finish?.({ outcome: 'ok', requestBytes: 0, responseBytes: 0 });
     },
     beforeCommit(typeNames: readonly string[] | null, callback: BeforeCommitHook): () => void {

@@ -164,6 +164,25 @@ test('buildWireBatch rejects async/thenable callbacks, __proto__, non-plain obje
   assert.throws(() => new BatchSlot(-1), RangeError);
   const b2 = new WireBatchBuilder();
   assert.throws(() => b2.encode(0xff), RangeError);
+
+  // WireBatchBuilder.upsert hostile inputs: __proto__ bypass, non-plain, missing/empty/inherited id
+  assert.throws(
+    () => buildWireBatch((x) => { x.upsert('Item', JSON.parse('{"id":"i1","__proto__":null,"title":"hi"}')); }),
+    /__proto__/,
+  );
+  assert.throws(
+    () => buildWireBatch((x) => { x.upsert('Item', JSON.parse('{"id":"i1","__proto__":123,"title":"hi"}')); }),
+    /__proto__/,
+  );
+  assert.throws(
+    () => buildWireBatch((x) => { x.upsert('Item', JSON.parse('{"id":"i1","__proto__":{"a":1},"title":"hi"}')); }),
+    /__proto__/,
+  );
+  assert.throws(() => buildWireBatch((x) => { x.upsert('Item', /** @type {any} */ ({ id: '' })); }), TypeError);
+  assert.throws(() => buildWireBatch((x) => { x.upsert('Item', /** @type {any} */ ({})); }), TypeError);
+  assert.throws(() => buildWireBatch((x) => { x.upsert('Item', /** @type {any} */ (null)); }), TypeError);
+  const inherited = Object.create({ id: 'inherited-id' });
+  assert.throws(() => buildWireBatch((x) => { x.upsert('Item', inherited); }), TypeError);
 });
 
 test('examples/diagnostics.mjs runs end-to-end against real Database & WireBatchBuilder without drifting (F5)', (t) => {

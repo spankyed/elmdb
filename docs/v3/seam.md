@@ -60,7 +60,7 @@ Everything below is already present on `hardwood` `master` at `fe6321d` (includi
 
 ### 2.5 Query Acceleration Enabled by `hardwood` Primitives
 - `Snap::count(tree)` and `Snap::count_in(tree, range)` give O(1) / O(log N) counts (sub-tree aggregate counts) without scanning keys or maintaining separate posting-header count totals.
-  - Unblocks cost-based filter-vs-order pushdown for filtered Top-K queries (`openLowestTen`, tracked in #303).
+  - Further accelerates cost-based filter-vs-order pushdown for filtered Top-K queries (`openLowestTen`; initial LMDB cost model landed in PR `#316`, exact sub-tree counts arrive with `hardwood`).
 - `Snap::rank(tree, key)` and `Snap::select(tree, n)` give O(log N) rank/offset queries on ordered value/rank trees.
 - `Db::stage(len)` + `Staged::{fill, seal}` + `Tx::link` allow large blobs/embeddings to be written outside the writer lock and linked atomically at commit.
 - `Db::load()` + `Loading::{put, seal}` + `Tx::plant` enable bulk index builds, compactions, and whole-database `replaceWith` / `load` without holding the writer lock during sorting or page construction.
@@ -113,7 +113,7 @@ Each item below records the `hardwood` session's decision in [spankyed/hardwood#
 - **What `fe6321d` provides:** `Snap::get` and `Tx::get` allocate and return `Option<Vec<u8>>`; `Snap::scan` and `Tx::scan` allocate and return `Vec<(Vec<u8>, Vec<u8>)>`.
 - **What `elmdb` needs:**
   1. A closure/visitor read path on `Snap` and `Tx` that hands `&[u8]` (borrowed from `hardwood`'s page copy for the duration of the call, never outliving the call — fitting `hardwood/docs/plan.md`, Decisions, *"A read is answered from a page's bytes"*, and [spankyed/hardwood#192](https://github.com/spankyed/hardwood/pull/192)) for point lookups and forward/reverse range scans with early stop and a seek.
-  2. Preserves the Step 5 allocation wins (`field`: 2,700 B / 100 reads; `page_projected`: 17.5 MB / 100 reads; `graph/similarAdamicAdar`: ~30 µs; `pageByNumberNearEnd`: ~0.05 ms; see PRs `#301`, `#302`, `#304`, `#305`).
+  2. Preserves the pre-cutover allocation & latency wins (`field`: 2,700 B / 100 reads; `page_projected`: 9.81 MB / 100 reads; `graph/similar` & `similarAdamicAdar`: 0 B/entity heap, 86 / 59 µs under load; `pageByNumberNearEnd`: ~0.05 ms; `openLowestTen`: 1.69 ms; see PRs `#301`, `#302`, `#304`, `#305`, `#312`, `#314`, `#315`, `#316` and [v1-vs-v2-remeasurement.md](v1-vs-v2-remeasurement.md) §8).
 - **Decided in `spankyed/hardwood#202` (merged, stage 5):** Closure reads are in — the page copy is borrowed for the length of the call, with early stop and a seek. A borrow that outlives the call is declined (`spankyed/hardwood#192`).
 
 #### Ask 4 — Cursor Lifecycle & Change-Feed Retention Semantics (`api-decisions.md` §14)
@@ -161,6 +161,6 @@ Items below are required by [api-decisions.md](api-decisions.md) and remain open
 
 - **§2 (`WRITE_CONFLICT` census & caller contract):** Closed in [spankyed/apack-state#165](https://github.com/spankyed/apack-state/pull/165) (`apack-state/docs/deferred/step-replay-on-write-conflict.md` and `apack-state/checks/write-conflict-check.mts`).
 - **§14 (projection cursor ownership):** Closed in [api-decisions.md](api-decisions.md) §14 (no lease in `elmdb`; `Tx::advance` CAS + same-unit read requirement + direct `Tx::reads_from()` + rename to `cursor(name)`; single-consumer enforcement and bounded silent retry in `apack-host`/`apack-sdk`).
-- **Step 5 deferred performance items awaiting v3 on `hardwood`:**
-  - `#303`: Cost-based filter-vs-order pushdown for filtered Top-K (`openLowestTen`), unblocked by `Snap::count` / `Snap::count_in`.
-  - `#306`: Global L1 budget early stop and quantized `TAG_ORDER` cells for Push PageRank.
+- **Step 5 / pre-cutover performance items:**
+  - `#303` (cost-based filter-vs-order pushdown for `openLowestTen`): landed on `feat/elmdb-v3` in PR `#316` (will use exact `Snap::count` / `Snap::count_in` on `hardwood`).
+  - `#306` (Push PageRank drain): global L1 budget early stop landed on `feat/elmdb-v3` in PR `#312`; quantized `TAG_DIRTY` / `TAG_ORDER` storage key layout (`1A`) is parked in Draft PR `#313` for the `hardwood` cutover.

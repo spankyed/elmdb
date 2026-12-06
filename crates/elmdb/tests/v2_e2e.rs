@@ -5859,7 +5859,7 @@ fn v3_option_a_upsert_declare_receipt_last_commit_get_field_and_target_edges() {
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::EntityTrashed);
 
-    // Edge target_id filtering.
+    // Edge target_id filtering across Out, In, Both, and self-loop deduplication.
     db.execute_batch(&[
         WireOp::Create {
             type_name: "Note".into(),
@@ -5873,6 +5873,13 @@ fn v3_option_a_upsert_declare_receipt_last_commit_get_field_and_target_edges() {
             weight: None,
             info: None,
         },
+        WireOp::Link {
+            source: EntityTarget::ExternalId("n-1".into()),
+            rel_kind: "refs".into(),
+            target: EntityTarget::ExternalId("n-1".into()),
+            weight: None,
+            info: None,
+        },
     ])
     .unwrap();
     let only_n2 =
@@ -5883,13 +5890,59 @@ fn v3_option_a_upsert_declare_receipt_last_commit_get_field_and_target_edges() {
         db.get_canonical_edges_resolved_filtered("n-1", Some("refs"), elmdb::EdgeDir::Out, Some("n-nope")).unwrap();
     assert!(none_missing.is_empty());
 
-    // Additive declare_schema preserves Note/Thread and rejects incompatible re-declaration.
+    // EdgeDir::In with target_id matches source_id (far endpoint), never blindly e.dst!
+    let in_from_n1 =
+        db.get_canonical_edges_resolved_filtered("n-2", Some("refs"), elmdb::EdgeDir::In, Some("n-1")).unwrap();
+    assert_eq!(in_from_n1.len(), 1);
+    assert_eq!(in_from_n1[0].source_id, "n-1");
+    assert_eq!(in_from_n1[0].target_id, "n-2");
+    let in_self_n2 =
+        db.get_canonical_edges_resolved_filtered("n-2", Some("refs"), elmdb::EdgeDir::In, Some("n-2")).unwrap();
+    assert!(in_self_n2.is_empty(), "n-2 has no self-loop");
+
+    // EdgeDir::Both deduplicates self-loop `n-1 -> n-1` to 1 edge.
+    let self_both =
+        db.get_canonical_edges_resolved_filtered("n-1", Some("refs"), elmdb::EdgeDir::Both, Some("n-1")).unwrap();
+    assert_eq!(self_both.len(), 1);
+    assert_eq!(self_both[0].source_id, "n-1");
+    assert_eq!(self_both[0].target_id, "n-1");
+
+    // Grouped durability without wait_durable reports durable == false; nested reports durable == false and rejects wait_durable.
+    let unsynced = db
+        .transact_scoped_receipt(elmdb::TransactOptions::default(), || {
+            let nested = db.transact_scoped_receipt(elmdb::TransactOptions::default(), || {
+                db.execute_batch(&[WireOp::Upsert {
+                    type_name: "Note".into(),
+                    external_id: "n-nested".into(),
+                    fields: vec![("title".into(), CanonicalValue::String("nested".into()))],
+                }])?;
+                Ok(1u32)
+            })?;
+            assert_eq!(nested.seq, None);
+            assert!(!nested.durable);
+            let nested_wait_err = db
+                .transact_scoped_receipt(elmdb::TransactOptions { run_before_commit: true, wait_durable: true }, || {
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_eq!(nested_wait_err.code, ErrorCode::InvalidArgument);
+            Ok(2u32)
+        })
+        .unwrap();
+    assert!(unsynced.seq.is_some());
+    assert!(!unsynced.durable);
+
+    // Additive declare_schema preserves Note/Thread, is idempotent zero-write on identical re-declare, and rejects conflicts.
     let partial: elmdb::protocol::Schema = serde_json::from_value(serde_json::json!({
         "types": { "Widget": { "fields": { "label": { "type": "string" } } } },
         "relations": {}
     }))
     .unwrap();
-    db.declare_schema(&partial).unwrap();
+    let ch1 = db.declare_schema(&partial).unwrap();
+    let seq_after_ch1 = db.last_commit().unwrap();
+    let ch2 = db.declare_schema(&partial).unwrap();
+    assert_eq!(ch2.epoch, ch1.epoch, "idempotent declare must not bump schema epoch");
+    assert_eq!(db.last_commit().unwrap(), seq_after_ch1, "idempotent declare must not bump commit_seq");
     let current = db.schema().unwrap();
     assert!(current.type_by_name("Note").is_some());
     assert!(current.type_by_name("Thread").is_some());
@@ -5903,4 +5956,22 @@ fn v3_option_a_upsert_declare_receipt_last_commit_get_field_and_target_edges() {
     assert_eq!(db.declare_schema(&bad_partial).unwrap_err().code, ErrorCode::InvalidSchema);
 
     db.close().unwrap();
+
+    // OpenReport::from_recovery uses recovered commit_seq (NOT raw LMDB txnid).
+    let fake_recovery = elmdb_storage::RecoveryReport {
+        status: elmdb_storage::RecoveryStatus::RebootRolledBack,
+        durable: Some(elmdb_storage::SyncSlot {
+            seq: 1,
+            txnid: 99,
+            boot_id: elmdb_storage::BootId([1u8; 16]),
+            roots_sha256: [0u8; 32],
+            sealed_meta: None,
+        }),
+        observed_txnid: 105,
+        observed_roots_sha256: [0u8; 32],
+        valid_slots: 1,
+    };
+    let rep = elmdb::protocol::OpenReport::from_recovery(&fake_recovery, Some(7));
+    assert_eq!(rep.durable_txnid, Some(99));
+    assert_eq!(rep.restored.as_ref().and_then(|r| r.sequence), Some(7));
 }

@@ -482,14 +482,20 @@ class WireBatchBuilder {
     if (!isPlainObject(row)) {
       throw new TypeError('upsert row must be a plain object with a non-empty string id');
     }
+    if (!Object.prototype.hasOwnProperty.call(row, 'id')) {
+      throw new TypeError('upsert row.id must be a non-empty string');
+    }
     const id = /** @type {Record<string, unknown>} */ (row).id;
     if (typeof id !== 'string' || id.length === 0) {
       throw new TypeError('upsert row.id must be a non-empty string');
     }
     /** @type {Record<string, unknown>} */
-    const fields = {};
+    const fields = Object.create(null);
     for (const key of Object.keys(row)) {
       if (key === 'id') continue;
+      if (key === '__proto__') {
+        throw new TypeError("Reserved field name '__proto__' is not permitted");
+      }
       const val = /** @type {Record<string, unknown>} */ (row)[key];
       if (val !== undefined) {
         fields[key] = val;

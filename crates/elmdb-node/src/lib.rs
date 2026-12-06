@@ -2398,7 +2398,7 @@ impl Database {
     pub fn last_commit(&self) -> Result<f64, Code> {
         self.health.guarded("Database.lastCommit", || {
             let seq = self.inner.last_commit().map_err(to_js)?;
-            Ok(seq as f64)
+            counter_to_js_safe(seq)
         })
     }
 

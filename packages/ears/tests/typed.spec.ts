@@ -120,6 +120,10 @@ describe('@elmdb/ears defineEars typed facade', () => {
     expect(typed.getField(issueId, 'points')).toBe(8);
     typed.upsert('Issue', { id: issueId, points: 4 });
     expect(typed.getField(issueId, 'points')).toBe(4);
+    typed.batch((b) => {
+      b.upsert('Issue', { id: 'raw-issue-id', title: 'Upserted', points: 5 });
+    });
+    expect(typed.getEdges(issueId, { relKind: 'belongsTo', targetId: projId })).toHaveLength(1);
 
     // Compile-time negative checks (verified by tsc during `npm run typecheck:ears`):
     const _typeChecks = (): void => {
@@ -127,6 +131,12 @@ describe('@elmdb/ears defineEars typed facade', () => {
       typed.get('proj-1');
       // @ts-expect-error wrong branded entity id passed to typed.patch
       typed.patch(projId, { points: 1 });
+      // @ts-expect-error wrong branded entity id rejected by typed.upsert (prevents TYPE_MISMATCH at compile time)
+      typed.upsert('Issue', { id: projId, points: 1 });
+      // @ts-expect-error unknown relation kind rejected in typed.getEdges
+      typed.getEdges(issueId, { relKind: 'nonexistentRel' });
+      // @ts-expect-error raw unbranded string rejected as targetId in typed.getEdges
+      typed.getEdges(issueId, { targetId: 'raw-id' });
       // @ts-expect-error unknown relation kind
       typed.link(issueId, 'nonexistentRel', projId);
       // @ts-expect-error unknown entity type

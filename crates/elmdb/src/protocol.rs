@@ -343,8 +343,11 @@ pub struct OpenReport {
     pub restored: Option<RestoredReport>,
 }
 
-impl From<&RecoveryReport> for OpenReport {
-    fn from(r: &RecoveryReport) -> Self {
+impl OpenReport {
+    /// Builds an `OpenReport` from a storage-layer `RecoveryReport` together with the recovered
+    /// elmdb `commit_seq` (when `r.status == RecoveryStatus::RebootRolledBack`). Using an explicit
+    /// constructor prevents leaking raw LMDB `txnid` values into `restored.sequence`.
+    pub fn from_recovery(r: &RecoveryReport, restored_commit_seq: Option<u64>) -> Self {
         let status = match r.status {
             RecoveryStatus::Fresh => "fresh",
             RecoveryStatus::Clean => "clean",
@@ -353,7 +356,7 @@ impl From<&RecoveryReport> for OpenReport {
             RecoveryStatus::RebootRolledBack => "rebootRolledBack",
         };
         let restored = match r.status {
-            RecoveryStatus::RebootRolledBack => Some(RestoredReport { sequence: r.durable.map(|d| d.txnid) }),
+            RecoveryStatus::RebootRolledBack => Some(RestoredReport { sequence: restored_commit_seq }),
             _ => None,
         };
         Self {

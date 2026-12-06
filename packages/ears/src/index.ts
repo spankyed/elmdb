@@ -109,6 +109,7 @@ export {
   type TypedBeforeCommitHook,
   type TypedEars,
   type TypedEntityRow,
+  type TypedGetEdgesOptions,
   type TypedQueryRoot,
 } from './typed.ts';
 

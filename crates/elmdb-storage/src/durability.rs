@@ -1363,7 +1363,15 @@ impl<'a, S: KvStore + 'a, V: Vfs> GatedWriteTxn<'a, S, V> {
     }
 
     /// Consumes the write transaction and commits atomically through `DurabilityGate`.
-    pub fn commit(mut self) -> Result<CommitReceipt, StorageError> {
+    pub fn commit(self) -> Result<CommitReceipt, StorageError> {
+        Ok(self.commit_with_sync(false)?.0)
+    }
+
+    /// Consumes the write transaction, commits atomically through `DurabilityGate`, and returns
+    /// `(receipt, durable)` where `durable` is `true` iff this commit was synced and sealed on disk
+    /// (`true` for `Strict`, `true` for `Grouped` when `force_sync` or freelist backpressure sealed
+    /// it under the same `WriterLock`, and `false` for unsealed `Grouped` or `Unsafe` commits).
+    pub fn commit_with_sync(mut self, force_sync: bool) -> Result<(CommitReceipt, bool), StorageError> {
         let gate = self.gate.as_gate();
         gate.check_poisoned()?;
         let txn = self.txn.take().expect("txn present");
@@ -1392,7 +1400,7 @@ impl<'a, S: KvStore + 'a, V: Vfs> GatedWriteTxn<'a, S, V> {
         };
 
         let mut need_grouped_adopt = false;
-        let out = if gate.mode == DurabilityMode::Strict {
+        let (out, durable) = if gate.mode == DurabilityMode::Strict {
             match gate.persist_durable_locked(
                 self.writer_guard.state_mut(),
                 MapWitness::Read(&map_guard),
@@ -1403,7 +1411,7 @@ impl<'a, S: KvStore + 'a, V: Vfs> GatedWriteTxn<'a, S, V> {
                     // Always return the committing transaction's OWN `txnid` (never a peer's newer txnid).
                     let roots_sha256 =
                         if slot.txnid == receipt.txnid { slot.roots_sha256 } else { receipt.roots_sha256 };
-                    CommitReceipt { txnid: receipt.txnid, roots_sha256 }
+                    (CommitReceipt { txnid: receipt.txnid, roots_sha256 }, true)
                 }
                 Ok((None, _)) => unreachable!("refresh_pin=false never returns need_adopt"),
                 Err(StorageError::Corrupted(msg)) => {
@@ -1420,12 +1428,13 @@ impl<'a, S: KvStore + 'a, V: Vfs> GatedWriteTxn<'a, S, V> {
                 }
             }
         } else if gate.mode == DurabilityMode::Grouped {
-            // Freelist backpressure ceiling: `max(16 MiB, file_size / 4)` bounds pinned-file growth.
+            // Seal immediately under WriterLock if caller requested `force_sync` OR freelist backpressure hit.
             let min_bytes = gate.freelist_backpressure_min_bytes.load(Ordering::Acquire);
-            if min_bytes > 0
-                && let Ok((retained_bytes, file_size)) = gate.store.freelist_bytes_for_backpressure(&map_guard)
-                && retained_bytes >= freelist_backpressure_ceiling(min_bytes, file_size)
-            {
+            let backpressure_hit = min_bytes > 0
+                && gate.store.freelist_bytes_for_backpressure(&map_guard).is_ok_and(|(retained_bytes, file_size)| {
+                    retained_bytes >= freelist_backpressure_ceiling(min_bytes, file_size)
+                });
+            if force_sync || backpressure_hit {
                 let (_, adopt) = gate.persist_durable_locked(
                     self.writer_guard.state_mut(),
                     MapWitness::Read(&map_guard),
@@ -1433,10 +1442,13 @@ impl<'a, S: KvStore + 'a, V: Vfs> GatedWriteTxn<'a, S, V> {
                     true,
                 )?;
                 need_grouped_adopt = adopt;
+                (receipt, true)
+            } else {
+                (receipt, false)
             }
-            receipt
         } else {
-            receipt
+            // DurabilityMode::Unsafe never fsyncs or writes a durability seal.
+            (receipt, false)
         };
 
         // Release L3 `writer_guard` (`self`) strictly BEFORE releasing L2 `map_guard`.
@@ -1453,7 +1465,7 @@ impl<'a, S: KvStore + 'a, V: Vfs> GatedWriteTxn<'a, S, V> {
         if let Some(g) = adopt_gate {
             g.as_gate().adopt_and_pin_grouped()?;
         }
-        Ok(out)
+        Ok((out, durable))
     }
 
     pub fn abort(mut self) {

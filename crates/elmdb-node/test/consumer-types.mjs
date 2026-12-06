@@ -96,6 +96,7 @@ export async function exerciseBinding(dir: string, schema: Schema, spec: QuerySp
   const frame: Uint8Array = buildWireBatch((b) => {
     const s = b.create('Note', { title: 'v2' });
     b.patch(s, { title: 'v2!' });
+    b.upsert('Note', { id: 'n-upsert', title: 'upserted' });
   });
   void slot;
   const builderAlias: WireBatchBuilderFromJs = builder;

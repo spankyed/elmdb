@@ -9,13 +9,14 @@ use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use elmdb_engine::{
     BatchOutcome, BeforeCommitHook, CompiledSchema, Engine, EntityKey, HookRoundSnapshot, IndexId, IndexKind,
-    MAX_HOOK_ROUNDS, RawSchema, StoredEdge, StoredRow, TxnCtx, TypeMask, check_primary_integrity, list_counters_in_txn,
-    lookup_ext_id_in_txn, read_commit_seq, read_maint_seq, read_relations_in_in_txn, read_relations_out_in_txn,
-    read_stored_row, row::decode_row_header, scan_type_keys,
+    MAX_HOOK_ROUNDS, RawSchema, RelKey, StoredEdge, StoredRow, TxnCtx, TypeMask, check_primary_integrity,
+    list_counters_in_txn, lookup_ext_id_in_txn, read_commit_seq, read_maint_seq, read_relations_in_filtered_in_txn,
+    read_relations_in_in_txn, read_relations_out_filtered_in_txn, read_relations_out_in_txn, read_stored_row,
+    row::decode_row_header, scan_type_keys,
 };
 use elmdb_invalidation::{
     LiveQueryHub, MAX_BACKWARD_CLOCK_STEP_MS, NextDue, TickResult, WatchId, WatchPolicy, clamp_watch_now_ms,
@@ -24,7 +25,7 @@ use elmdb_lmdb::{LmdbConfig, LmdbStore};
 use elmdb_projections::{BuildPolicy, IndexStatus as ProjIndexStatus, ProjectionRegistry, rank};
 use elmdb_query::{EdgeDir, ExecBudgets, LogicalPlan, QueryEngine, QueryOutput};
 use elmdb_storage::locks::sync::{AtomicU64, Condvar, Mutex, Ordering};
-use elmdb_storage::{DbFlags, DurabilityMode, KvCursor, KvRead, OsVfs, SystemClock};
+use elmdb_storage::{DbFlags, DurabilityMode, KvCursor, KvRead, OsVfs, RecoveryStatus, SystemClock};
 use elmdb_vec::{
     DEFAULT_DRAIN_BATCH, PENDING_BACKPRESSURE_THRESHOLD, VectorProjection, drain_pending_batch_with_receipt,
     read_entity_embeddings, vector_health_in_txn,
@@ -113,7 +114,7 @@ struct RegisteredHostHook {
     callback: HostBeforeCommitFn,
 }
 
-type ScopedCommitMeta = (u64, elmdb_storage::CommitReceipt);
+type ScopedCommitMeta = (u64, elmdb_storage::CommitReceipt, bool);
 
 #[derive(Debug, Clone, Copy)]
 struct MapFullGrowInfo {
@@ -360,6 +361,13 @@ impl Database {
         if !opts.read_only {
             registry.mark_mismatched_order_indexes_rebuilding(&engine)?;
         }
+        let restored_commit_seq = if report.status == RecoveryStatus::RebootRolledBack {
+            let ro = engine.gate().begin_read()?;
+            Some(read_commit_seq(&ro, &engine.dbs())?)
+        } else {
+            None
+        };
+        let open_report = OpenReport::from_recovery(&report, restored_commit_seq);
         let hub = LiveQueryHub::from_engine(&engine, opts.watch_turn_slice_ms)?;
         let lifecycle = Arc::new(DbLifecycle::new(engine));
         let grouped_sync =
@@ -382,7 +390,7 @@ impl Database {
             strict_group_queue: GroupCommitQueue::new(),
             dir,
             read_only: opts.read_only,
-            open_report: OpenReport::from(&report),
+            open_report,
         })
     }
 
@@ -512,13 +520,14 @@ impl Database {
         self.has_active_txn()
     }
 
-    /// Returns the newest committed sequence number in O(1) without computing full `DatabaseStats`.
+    /// Returns the newest committed sequence number in O(1) without computing full `DatabaseStats`
+    /// or reloading schema state.
     pub fn last_commit(&self) -> Result<u64> {
         let eng = self.enter_op()?;
         if self.has_active_txn() {
             return self.with_active_ctx(|ctx| read_commit_seq(ctx.txn(), &ctx.dbs()));
         }
-        let (ro, _) = eng.begin_read_pinned()?;
+        let ro = eng.gate().begin_read()?;
         read_commit_seq(&ro, &eng.dbs())
     }
 
@@ -590,13 +599,16 @@ impl Database {
         let eng = self.enter_op()?;
         self.require_writable()?;
         self.forbid_inside_txn(op_name)?;
+        let prev_epoch = eng.schema().epoch;
         let (compiled, diff) = f(&eng)?;
-        let (ro, ro_schema) = eng.begin_read_pinned()?;
-        let seq = read_commit_seq(&ro, &eng.dbs())?;
-        let maint_seq = read_maint_seq(&ro, &eng.dbs())?;
-        drop(ro);
-        self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, self.watch_clock_ms());
-        self.query_engine.clear_cache();
+        if compiled.epoch != prev_epoch {
+            let (ro, ro_schema) = eng.begin_read_pinned()?;
+            let seq = read_commit_seq(&ro, &eng.dbs())?;
+            let maint_seq = read_maint_seq(&ro, &eng.dbs())?;
+            drop(ro);
+            self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, self.watch_clock_ms());
+            self.query_engine.clear_cache();
+        }
         Ok(SchemaChange::from_diff(&compiled, &diff))
     }
 
@@ -671,9 +683,15 @@ impl Database {
         self.require_writable()?;
         self.forbid_cross_db_write("transact")?;
         if self.has_active_txn() {
+            if opts.wait_durable {
+                return Err(ElmdbError::new(
+                    ErrorCode::InvalidArgument,
+                    "waitDurable: true cannot be used inside a nested transaction",
+                ));
+            }
             let (result, _) = self.transact_scoped_with_receipt(&eng, opts, f);
             let (value, _) = result?;
-            return Ok(ScopedTransactReceipt { value, seq: None, durable: true });
+            return Ok(ScopedTransactReceipt { value, seq: None, durable: false });
         }
         let mode = eng.gate().mode();
         let op = crate::diagnostics::Op::transact(mode);
@@ -689,17 +707,7 @@ impl Database {
             let (value, meta) = result?;
             match meta {
                 None => Ok(ScopedTransactReceipt { value, seq: None, durable: true }),
-                Some((seq, _commit_receipt)) => {
-                    let durable = if opts.wait_durable {
-                        if !matches!(mode, DurabilityMode::Strict) {
-                            eng.sync()?;
-                        }
-                        true
-                    } else {
-                        matches!(mode, DurabilityMode::Strict)
-                    };
-                    Ok(ScopedTransactReceipt { value, seq: Some(seq), durable })
-                }
+                Some((seq, _commit_receipt, durable)) => Ok(ScopedTransactReceipt { value, seq: Some(seq), durable }),
             }
         });
         op.ended(res)
@@ -805,7 +813,7 @@ impl Database {
         let mut map_size_before = eng.gate().map_size();
         let mut saw_map_full = false;
         let mut hooks_invoked = false;
-        let result = (|| -> Result<(R, Option<(u64, elmdb_storage::CommitReceipt)>)> {
+        let result = (|| -> Result<(R, Option<ScopedCommitMeta>)> {
             let ctx = eng.arc().begin_owned_txn()?;
             map_size_before = eng.gate().map_size();
             let commit_seq = ctx.commit_seq();
@@ -863,13 +871,13 @@ impl Database {
             let ctx =
                 slot.ctx.ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "active txn ctx missing on commit"))?;
             let committed_schema = Arc::clone(ctx.schema());
-            let committed = ctx.finish_and_commit(true)?;
+            let committed = ctx.finish_and_commit_with_sync(true, opts.wait_durable)?;
             let out_meta = match committed {
-                Some((seq, receipt, sum)) => {
-                    if let Some(ref s) = sum {
+                Some(outcome) => {
+                    if let Some(ref s) = outcome.summary {
                         self.hub.notify_commit(&committed_schema, s, self.watch_clock_ms());
                     }
-                    Some((seq, receipt))
+                    Some((outcome.commit_seq, outcome.receipt, outcome.durable))
                 }
                 None => None,
             };
@@ -1047,7 +1055,7 @@ impl Database {
             unreachable!("retry loop returns on final attempt")
         };
         let (commit_seq, receipt) = match committed {
-            Some((seq, receipt)) => (seq, receipt),
+            Some((seq, receipt, _durable)) => (seq, receipt),
             None => {
                 let (ro, _) = eng.begin_read_pinned()?;
                 let seq = read_commit_seq(&ro, &eng.dbs())?;
@@ -2469,7 +2477,9 @@ fn batch_is_definitely_hookless(schema: &CompiledSchema, ops: &[WireOp], hook_ma
         return false;
     }
     ops.iter().all(|op| match op {
-        WireOp::Create { type_name, .. } => schema.type_by_name(type_name).is_some_and(|td| !hook_mask.contains(td.id)),
+        WireOp::Create { type_name, .. } | WireOp::Upsert { type_name, .. } => {
+            schema.type_by_name(type_name).is_some_and(|td| !hook_mask.contains(td.id))
+        }
         _ => false,
     })
 }
@@ -2517,13 +2527,17 @@ fn read_canonical_edges_resolved_in_txn<R: KvRead>(
     };
     let mut raw = Vec::new();
     if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
-        raw.extend(read_relations_out_in_txn(ro, schema, dbs, ext_id, rel_kind)?);
+        raw.extend(read_relations_out_filtered_in_txn(ro, schema, dbs, ext_id, rel_kind, target_key)?);
     }
     if matches!(dir, EdgeDir::In | EdgeDir::Both) {
-        raw.extend(read_relations_in_in_txn(ro, schema, dbs, ext_id, rel_kind)?);
-    }
-    if let Some(tk) = target_key {
-        raw.retain(|e| e.dst == tk);
+        let in_edges = read_relations_in_filtered_in_txn(ro, schema, dbs, ext_id, rel_kind, target_key)?;
+        if dir == EdgeDir::Both && !raw.is_empty() {
+            // Deduplicate self-loops (`src == dst`) so `EdgeDir::Both` emits each edge once.
+            let seen: FxHashSet<RelKey> = raw.iter().map(|e| e.key).collect();
+            raw.extend(in_edges.into_iter().filter(|e| !seen.contains(&e.key)));
+        } else {
+            raw.extend(in_edges);
+        }
     }
     let mut cache: FxHashMap<EntityKey, String> = FxHashMap::default();
     let mut out = Vec::with_capacity(raw.len());

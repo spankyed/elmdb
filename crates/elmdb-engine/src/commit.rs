@@ -684,24 +684,30 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
     /// Compiles and installs a new schema, retiring dropped index slots via O(1) `truncate`
     /// without calling `mdb_dbi_close()` and without holding `SchemaEpochLock` (L1) across I/O or builds.
     pub fn set_schema(&self, raw: &RawSchema) -> Result<(Arc<CompiledSchema>, SchemaDiff)> {
-        self.apply_schema_evolution(|_| Ok(raw.clone()))
+        self.apply_schema_evolution(false, |_| Ok(raw.clone()))
     }
 
     /// Monotonically merges `partial` into the active schema in one atomic write transaction,
     /// preserving all omitted types, fields, indexes, and relations untouched while refusing
-    /// incompatible re-declarations with `INVALID_SCHEMA`.
+    /// incompatible re-declarations with `INVALID_SCHEMA`. Identical re-declarations are an
+    /// idempotent zero-write no-op (no epoch bump, no commit, no fsync).
     pub fn declare_schema(&self, partial: &RawSchema) -> Result<(Arc<CompiledSchema>, SchemaDiff)> {
-        self.apply_schema_evolution(|cur| crate::catalog::merge_additive_schema(cur, partial))
+        self.apply_schema_evolution(true, |cur| crate::catalog::merge_additive_schema(cur, partial))
     }
 
     fn apply_schema_evolution(
         &self,
+        allow_noop: bool,
         build_raw: impl Fn(&CompiledSchema) -> Result<RawSchema>,
     ) -> Result<(Arc<CompiledSchema>, SchemaDiff)> {
         let (compiled, next_pool, diff) = self.retry_on_map_full(|| {
             let (mut txn, _) = self.begin_write_with_fresh_schema()?;
             let (cur_schema, mut next_pool) = load_schema_and_pool(&txn, &self.dbs)?;
             let raw = build_raw(&cur_schema)?;
+            if allow_noop && raw == cur_schema.to_raw_schema() {
+                txn.abort();
+                return Ok((cur_schema, next_pool, SchemaDiff::default()));
+            }
             let (compiled, diff) = CompiledSchema::compile(&raw, Some(&cur_schema), &mut next_pool)?;
             validate_schema_tightening(&txn, &self.dbs, &cur_schema, &compiled)?;
 
@@ -1907,13 +1913,13 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
     /// Lists outgoing relations from `ext_id`, optionally filtered by `rel_kind`.
     pub fn relations_out(&self, ext_id: &str, rel_kind: Option<&str>) -> Result<Vec<StoredEdge>> {
         let (ro, schema) = self.begin_read_pinned()?;
-        read_relations_for_ext_id(&ro, &schema, &self.dbs, TAG_ADJ_OUT, ext_id, rel_kind)
+        read_relations_for_ext_id(&ro, &schema, &self.dbs, TAG_ADJ_OUT, ext_id, rel_kind, None)
     }
 
     /// Lists incoming relations to `ext_id`, optionally filtered by `rel_kind`.
     pub fn relations_in(&self, ext_id: &str, rel_kind: Option<&str>) -> Result<Vec<StoredEdge>> {
         let (ro, schema) = self.begin_read_pinned()?;
-        read_relations_for_ext_id(&ro, &schema, &self.dbs, TAG_ADJ_IN, ext_id, rel_kind)
+        read_relations_for_ext_id(&ro, &schema, &self.dbs, TAG_ADJ_IN, ext_id, rel_kind, None)
     }
 
     /// Reads persisted cross-process commit summaries with `seq > since_seq`.
@@ -1966,6 +1972,15 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
     fn next_commit_seq<R: KvRead>(&self, txn: &R) -> Result<u64> {
         Ok(read_commit_seq(txn, &self.dbs)?.saturating_add(1))
     }
+}
+
+/// Outcome of committing a non-empty `TxnCtx` via `finish_and_commit_with_sync`.
+#[derive(Debug)]
+pub struct TxnCommitOutcome {
+    pub commit_seq: u64,
+    pub receipt: CommitReceipt,
+    pub durable: bool,
+    pub summary: Option<CommitDeltaSummary>,
 }
 
 impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
@@ -2311,18 +2326,29 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
     /// Finalizes `commit_log` and commits the root transaction, returning `(commit_seq, receipt, summary)`.
     /// If `is_dirty()` is false, aborts without bumping `commit_seq` or `txnid` and returns `Ok(None)`.
     pub fn finish_and_commit(
-        mut self,
+        self,
         want_summary: bool,
     ) -> Result<Option<(u64, CommitReceipt, Option<CommitDeltaSummary>)>> {
+        Ok(self.finish_and_commit_with_sync(want_summary, false)?.map(|o| (o.commit_seq, o.receipt, o.summary)))
+    }
+
+    /// Finalizes `commit_log` and commits the root transaction, sealing durability under the same
+    /// `WriterLock` when `force_sync` is `true` (in `Grouped` mode) or always in `Strict` mode.
+    /// Returns `Ok(None)` when `!is_dirty()`.
+    pub fn finish_and_commit_with_sync(
+        mut self,
+        want_summary: bool,
+        force_sync: bool,
+    ) -> Result<Option<TxnCommitOutcome>> {
         self.flush_projections()?;
         if !self.is_dirty() {
             self.txn.abort();
             return Ok(None);
         }
         self.finalize_commit_log()?;
-        let seq = self.commit_seq;
-        let (receipt, summary) = self.commit_with_summary(want_summary)?;
-        Ok(Some((seq, receipt, summary)))
+        let commit_seq = self.commit_seq;
+        let (receipt, durable, summary) = self.commit_with_summary_and_sync(want_summary, force_sync)?;
+        Ok(Some(TxnCommitOutcome { commit_seq, receipt, durable, summary }))
     }
 
     /// Executes a batch of wire ops inside an atomic nested savepoint (without eagerly flushing
@@ -2351,11 +2377,11 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
     }
 
     pub fn relations_out(&self, ext_id: &str, rel_kind: Option<&str>) -> Result<Vec<StoredEdge>> {
-        read_relations_for_ext_id(&self.txn, &self.schema, &self.engine.dbs, TAG_ADJ_OUT, ext_id, rel_kind)
+        read_relations_for_ext_id(&self.txn, &self.schema, &self.engine.dbs, TAG_ADJ_OUT, ext_id, rel_kind, None)
     }
 
     pub fn relations_in(&self, ext_id: &str, rel_kind: Option<&str>) -> Result<Vec<StoredEdge>> {
-        read_relations_for_ext_id(&self.txn, &self.schema, &self.engine.dbs, TAG_ADJ_IN, ext_id, rel_kind)
+        read_relations_for_ext_id(&self.txn, &self.schema, &self.engine.dbs, TAG_ADJ_IN, ext_id, rel_kind, None)
     }
 
     pub fn list_by_type(&self, type_name: &str, include_trashed: bool) -> Result<Vec<StoredRow>> {
@@ -2533,9 +2559,13 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
         Ok(summary)
     }
 
-    fn commit_with_summary(self, want_summary: bool) -> Result<(CommitReceipt, Option<CommitDeltaSummary>)> {
+    fn commit_with_summary_and_sync(
+        self,
+        want_summary: bool,
+        force_sync: bool,
+    ) -> Result<(CommitReceipt, bool, Option<CommitDeltaSummary>)> {
         let maint_seq = if want_summary { read_maint_seq(&self.txn, &self.engine.dbs)? } else { 0 };
-        let receipt = self.txn.commit()?;
+        let (receipt, durable) = self.txn.commit_with_sync(force_sync)?;
         let summary = want_summary.then(|| CommitDeltaSummary {
             seq: self.commit_seq,
             maint_seq,
@@ -2545,7 +2575,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
             entity_deltas: self.total_deltas.entities.into_values().collect(),
             edge_deltas: self.total_deltas.edges.into_values().collect(),
         });
-        Ok((receipt, summary))
+        Ok((receipt, durable, summary))
     }
 
     fn resolve_target(&self, target: &EntityTarget, slots: &[(EntityKey, String)]) -> Result<EntityKey> {
@@ -2814,10 +2844,11 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                         return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt ext_id key bytes"));
                     }
                     let key = EntityKey(u64::from_le_bytes(raw_key.try_into().unwrap()));
-                    let old_row = self.load_packed_row(key)?;
-                    if old_row.header.type_id != tdef.id {
+                    // Check header first so TypeMismatch / EntityTrashed fail without decompressing rows or loading blobs.
+                    let hdr = self.load_row_header(key)?;
+                    if hdr.type_id != tdef.id {
                         let existing_type =
-                            schema.type_by_id(old_row.header.type_id).map(|t| t.name.as_str()).unwrap_or("<unknown>");
+                            schema.type_by_id(hdr.type_id).map(|t| t.name.as_str()).unwrap_or("<unknown>");
                         return Err(ElmdbError::new(
                             ErrorCode::TypeMismatch,
                             format!(
@@ -2825,6 +2856,13 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                             ),
                         ));
                     }
+                    if hdr.is_trashed() {
+                        return Err(ElmdbError::new(
+                            ErrorCode::EntityTrashed,
+                            format!("entity '{external_id}' is trashed"),
+                        ));
+                    }
+                    let old_row = self.load_packed_row(key)?;
                     self.apply_patch_key(key, old_row, fields, slots)
                 } else {
                     self.apply_create(type_name, Some(external_id.as_str()), fields, slots, false)
@@ -3936,7 +3974,19 @@ pub fn read_relations_out_in_txn<R: KvRead>(
     ext_id: &str,
     rel_kind: Option<&str>,
 ) -> Result<Vec<StoredEdge>> {
-    read_relations_for_ext_id(txn, schema, dbs, TAG_ADJ_OUT, ext_id, rel_kind)
+    read_relations_for_ext_id(txn, schema, dbs, TAG_ADJ_OUT, ext_id, rel_kind, None)
+}
+
+/// Lists outgoing relations for `ext_id` filtered in-scan by optional far endpoint `far_filter`.
+pub fn read_relations_out_filtered_in_txn<R: KvRead>(
+    txn: &R,
+    schema: &CompiledSchema,
+    dbs: &SystemDbs,
+    ext_id: &str,
+    rel_kind: Option<&str>,
+    far_filter: Option<EntityKey>,
+) -> Result<Vec<StoredEdge>> {
+    read_relations_for_ext_id(txn, schema, dbs, TAG_ADJ_OUT, ext_id, rel_kind, far_filter)
 }
 
 /// Lists incoming relations for `ext_id` within an active read/write transaction.
@@ -3947,7 +3997,19 @@ pub fn read_relations_in_in_txn<R: KvRead>(
     ext_id: &str,
     rel_kind: Option<&str>,
 ) -> Result<Vec<StoredEdge>> {
-    read_relations_for_ext_id(txn, schema, dbs, TAG_ADJ_IN, ext_id, rel_kind)
+    read_relations_for_ext_id(txn, schema, dbs, TAG_ADJ_IN, ext_id, rel_kind, None)
+}
+
+/// Lists incoming relations for `ext_id` filtered in-scan by optional far endpoint `far_filter`.
+pub fn read_relations_in_filtered_in_txn<R: KvRead>(
+    txn: &R,
+    schema: &CompiledSchema,
+    dbs: &SystemDbs,
+    ext_id: &str,
+    rel_kind: Option<&str>,
+    far_filter: Option<EntityKey>,
+) -> Result<Vec<StoredEdge>> {
+    read_relations_for_ext_id(txn, schema, dbs, TAG_ADJ_IN, ext_id, rel_kind, far_filter)
 }
 
 fn read_relations_for_ext_id<R: KvRead>(
@@ -3957,6 +4019,7 @@ fn read_relations_for_ext_id<R: KvRead>(
     tag: u8,
     ext_id: &str,
     rel_kind: Option<&str>,
+    far_filter: Option<EntityKey>,
 ) -> Result<Vec<StoredEdge>> {
     let Some(key_bytes) = txn.get(dbs.ext_id, ext_id.as_bytes())? else {
         return Ok(Vec::new());
@@ -3971,7 +4034,7 @@ fn read_relations_for_ext_id<R: KvRead>(
         ),
         None => None,
     };
-    read_adj_edges(txn, schema, dbs, tag, node, kind_filter)
+    read_adj_edges(txn, schema, dbs, tag, node, kind_filter, far_filter)
 }
 
 pub fn read_commit_seq<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<u64> {
@@ -4751,6 +4814,7 @@ fn read_adj_edges<R: KvRead>(
     tag: u8,
     node: EntityKey,
     kind_filter: Option<RelKindId>,
+    far_filter: Option<EntityKey>,
 ) -> Result<Vec<StoredEdge>> {
     let mut prefix = Vec::with_capacity(11);
     prefix.push(tag);
@@ -4758,12 +4822,21 @@ fn read_adj_edges<R: KvRead>(
     if let Some(k) = kind_filter {
         prefix.extend_from_slice(&k.0.to_be_bytes());
     }
+    let far_bytes = far_filter.map(|fk| fk.to_be_bytes());
     let mut cur = txn.cursor(dbs.adj)?;
     let mut out = Vec::new();
     let mut entry = cur.seek_ge(&prefix)?;
-    while let Some((k, _)) = entry {
+    while let Some((k, v)) = entry {
         if !k.starts_with(&prefix) || k.len() != 19 {
             break;
+        }
+        // Push `far_filter` directly onto the inline 8-byte far endpoint key in `dbs.adj`
+        // (`dst` for TAG_ADJ_OUT, `src` for TAG_ADJ_IN) before touching `dbs.relations` or decoding.
+        if let Some(ref fb) = far_bytes
+            && (v.len() < 8 || &v[0..8] != fb.as_slice())
+        {
+            entry = cur.next()?;
+            continue;
         }
         let rel_key = RelKey::from_be_bytes(k[11..19].try_into().expect("8"));
         if let Some(raw) = txn.get(dbs.relations, &rel_key.to_ne_bytes())? {

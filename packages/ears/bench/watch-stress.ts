@@ -182,6 +182,14 @@ try {
       `Watches settled in ${settledMs.toFixed(1)}ms but missed invalidation on: ${diverged.join(', ')}`,
     );
   }
+  if (!NO_VIEWS && commits > 0 && SECONDS >= 1) {
+    const starved = (Object.keys(views) as Name[]).filter((name) => stats[name].deliveries === 0);
+    if (starved.length > 0) {
+      throw new Error(
+        `Live watch starvation: 0 deliveries during ${SECONDS}s write window (${commits} commits) on: ${starved.join(', ')}`,
+      );
+    }
+  }
 } finally {
   delay.disable();
   for (const handle of handles) {

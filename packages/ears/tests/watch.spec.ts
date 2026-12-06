@@ -1394,4 +1394,74 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
       fs.rmSync(xpDir, { recursive: true, force: true });
     }
   });
+
+  it('delivers live watch updates during sustained real-clock setImmediate write loops without timer starvation', async () => {
+    const handle = temps.open({ schema: watchSchema, durability: 'grouped' });
+    const engine = createEarsEngine({ database: handle.database });
+    engine.create('Task', { title: 'hot', done: false }, 't-hot');
+
+    let deliveriesDuringWrites = 0;
+    let measuring = false;
+    const watch = engine.query.of('Task').watch(
+      () => {
+        if (measuring) deliveriesDuringWrites++;
+      },
+      { minGapMs: 16, adaptiveMultiplier: 0 },
+    );
+    engine.watches.flushSync();
+
+    measuring = true;
+    const started = performance.now();
+    let writes = 0;
+    await new Promise<void>((resolve, reject) => {
+      const step = () => {
+        try {
+          if (performance.now() - started >= 150 && writes >= 20) {
+            resolve();
+            return;
+          }
+          engine.patch('t-hot', { title: `v-${writes}` });
+          writes++;
+          setImmediate(step);
+        } catch (err) {
+          reject(err);
+        }
+      };
+      setImmediate(step);
+    });
+    measuring = false;
+    await engine.watches.settledAsync();
+    expect(writes).toBeGreaterThanOrEqual(20);
+    expect(deliveriesDuringWrites).toBeGreaterThan(0);
+    watch.stop();
+
+    // settledAsync() rejects cleanly (never throws synchronously) if watchesSettled() throws a fatal error.
+    const handle2 = temps.open({ schema: watchSchema });
+    let failSettled = false;
+    const throwingDb = new Proxy(handle2.database, {
+      get(target, prop) {
+        if (prop === 'watchesSettled') {
+          return () => {
+            if (failSettled) throw new EarsError('PANICKED', 'synthetic fatal handle');
+            return target.watchesSettled();
+          };
+        }
+        const val = Reflect.get(target, prop, target);
+        return typeof val === 'function' ? val.bind(target) : val;
+      },
+    });
+    const engine2 = createEarsEngine({ database: throwingDb });
+    engine2.query.of('Task').watchCount(() => {}, { minGapMs: 0 });
+    failSettled = true;
+    let syncThrew = false;
+    let settledPromise: Promise<void>;
+    try {
+      settledPromise = engine2.watches.settledAsync();
+    } catch {
+      syncThrew = true;
+      settledPromise = Promise.resolve();
+    }
+    expect(syncThrew).toBe(false);
+    await expect(settledPromise).rejects.toMatchObject({ code: 'PANICKED' });
+  });
 });

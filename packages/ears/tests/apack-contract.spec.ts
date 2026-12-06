@@ -128,13 +128,6 @@ interface DurabilityAdmin {
   waitDurable(seq: number): 'durable' | 'lost';
 }
 
-interface ReceiptEngine {
-  transactWithReceipt<T>(
-    fn: () => T,
-    options?: { readonly runBeforeCommit?: boolean; readonly waitDurable?: boolean },
-  ): { readonly value: T; readonly seq: number | null; readonly durable: boolean };
-}
-
 interface ElsewhereAdmin {
   onFoundElsewhere(listener: () => void): () => void;
   changedElsewhere(): boolean;
@@ -158,10 +151,6 @@ interface ClosureWatchHandle {
 
 interface ClosureWatchEngine {
   watch<T>(read: () => T, heard: (value: T, commit: number) => void): ClosureWatchHandle;
-}
-
-interface OpenReportConsumer {
-  readonly restored?: { readonly sequence: number | null } | null;
 }
 
 /** Codes apack-host's `openRunHistory` treats as unreadable database files (`open.ts:91`). */
@@ -647,13 +636,8 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
 
       // Self-write filtering: v3 drops provisional `pendingCommitSeq()` outright (empty rolled-back
       // writes are skipped), so self-write filtering uses `transactWithReceipt`'s exact committed `seq`.
-      const transactWithReceipt = requireMethod<ReceiptEngine['transactWithReceipt']>(
-        engine,
-        'transactWithReceipt',
-        'projections filter self-writes using transactWithReceipt().seq (v3 drops provisional pendingCommitSeq())',
-      );
-      const beforeSelfWrite = engine.admin.stats().commitSeq;
-      const receipt = transactWithReceipt(
+      const beforeSelfWrite = engine.lastCommit();
+      const receipt = engine.transactWithReceipt(
         () => {
           const underSnapshot = changedSince(['Collection'], { sequence: beforeSelfWrite }, 50);
           expect(underSnapshot.complete).toBe(true);
@@ -1180,6 +1164,8 @@ describe('apack contract: open report and unreadable files (apack-host/src/datab
     expect(typeof database.openReport).toBe('object');
     expect(database.openReport).not.toBeNull();
     expect(database.openReport.restored).toBeFalsy();
+    expect('acknowledgeRestore' in database).toBe(false);
+    expect('notBorneOut' in database.openReport).toBe(false);
     expect(engine.admin.openReport).toEqual(database.openReport);
   });
 
@@ -1189,14 +1175,9 @@ describe('apack contract: open report and unreadable files (apack-host/src/datab
       const dir = makeTempDir('elmdb-contract-open-report-recovery-');
       const db1 = openDatabase({ path: dir, schema: apackContractSchema });
       openedDbs.push(db1);
-      const rawReport1 = Reflect.get(db1, 'openReport') as unknown;
-      assertOwed(
-        typeof rawReport1 === 'object' && rawReport1 !== null,
-        'database.openReport is still a method in v2; v3 exposes openReport.restored after unsynced-tail recovery',
-      );
       const eng1 = createEarsEngine({ database: db1 });
       eng1.create('Note', { title: 'Durable' }, 'Note-durable');
-      const durableSeq = eng1.admin.stats().commitSeq;
+      const durableSeq = eng1.lastCommit();
       db1.close();
 
       // Append an unsynced/torn tail byte sequence to hardwood's journal so reopening rolls back
@@ -1215,7 +1196,7 @@ describe('apack contract: open report and unreadable files (apack-host/src/datab
 
       const db2 = openDatabase({ path: dir });
       openedDbs.push(db2);
-      const report2 = Reflect.get(db2, 'openReport') as OpenReportConsumer;
+      const report2 = db2.openReport;
       expect(report2.restored).toBeTruthy();
       expect(typeof report2.restored?.sequence).toBe('number');
       expect(report2.restored?.sequence).toBe(durableSeq);
@@ -1524,22 +1505,36 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
     const engine = createEarsEngine({ database: handle.database });
 
     engine.create('Note', { title: 'Keep me' }, 'Note-1');
-    engine.admin.declare({
+    const packWidgetSchema: Schema = {
       types: {
-        PackWidget: { fields: { label: { type: 'string' } } },
+        PackWidget: {
+          fields: { label: { type: 'string' }, tag: { type: 'string', optional: true, nullable: true } },
+          indexes: { by_label: { kind: 'value', fields: ['label'] } },
+        },
       },
       relations: {},
-    });
+    };
+    const firstDeclare = engine.admin.declare(packWidgetSchema);
+    expect(firstDeclare.addedIndexes).toContain('by_label');
 
-    // Omitted types remain active and readable.
+    // Identical re-declaration is a true idempotent zero-write no-op (no commitSeq or epoch bump).
+    const seqBeforeNoop = engine.lastCommit();
+    const noopDeclare = engine.admin.declare(packWidgetSchema);
+    expect(noopDeclare.epoch).toBe(firstDeclare.epoch);
+    expect(engine.lastCommit()).toBe(seqBeforeNoop);
+
+    // Omitted types remain active and readable, and newly declared index is queryable.
     expect(Object.keys(engine.admin.getSchema().types ?? {})).toEqual(expect.arrayContaining(['Note', 'PackWidget']));
     expect(engine.get('Note-1')?.fields['title']).toBe('Keep me');
+    engine.create('PackWidget', { label: 'alpha', tag: 'v1' }, 'PW-1');
+    expect(engine.query.of('PackWidget').where({ op: 'eq', field: 'label', value: 'alpha' }).ids()).toEqual(['PW-1']);
 
-    // Incompatible re-declaration is refused atomically with INVALID_SCHEMA.
+    // Incompatible re-declaration is refused atomically with INVALID_SCHEMA (valid sibling type not added!).
     let schemaErr: unknown;
     try {
       engine.admin.declare({
         types: {
+          ValidSiblingShouldRollback: { fields: { x: { type: 'string' } } },
           PackWidget: { fields: { label: { type: 'integer' } } },
         },
         relations: {},
@@ -1549,27 +1544,79 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
     }
     expect(isEarsError(schemaErr)).toBe(true);
     expect((schemaErr as EarsError).code).toBe('INVALID_SCHEMA');
+    expect(engine.admin.getSchema().types?.['ValidSiblingShouldRollback']).toBeUndefined();
   });
 
   it('exposes transactWithReceipt returning { value, seq, durable } with null seq on zero-write units (api-decisions.md §2)', () => {
-    const handle = temps.open({ schema: apackContractSchema });
+    const handle = temps.open({ schema: apackContractSchema, durability: 'grouped' });
     const engine = createEarsEngine({ database: handle.database });
 
-    const roReceipt = engine.transactWithReceipt(() => engine.get('Note-missing'));
+    // Destructured transact / transactWithReceipt work without `this` binding.
+    const { transact, transactWithReceipt } = engine;
+    expect(transact(() => 7)).toBe(7);
+
+    // Zero-write outer unit: seq === null, durable === true.
+    const roReceipt = transactWithReceipt(() => engine.get('Note-missing'));
     expect(roReceipt.value).toBeNull();
     expect(roReceipt.seq).toBeNull();
     expect(roReceipt.durable).toBe(true);
 
-    const rwReceipt = engine.transactWithReceipt(
+    // Outer unit whose only write happened in a rolled-back nested savepoint: seq === null, durable === true.
+    const rolledOnly = transactWithReceipt(() => {
+      try {
+        transactWithReceipt(() => {
+          engine.create('Note', { title: 'Gone' }, 'Note-rolled');
+          throw new Error('rollback inner');
+        });
+      } catch {
+        // swallowed
+      }
+      return 'clean';
+    });
+    expect(rolledOnly).toEqual({ value: 'clean', seq: null, durable: true });
+    expect(engine.get('Note-rolled')).toBeNull();
+
+    // Grouped durability without waitDurable reports durable: false; with waitDurable: true seals durably.
+    const unsynced = transactWithReceipt(() => {
+      engine.create('Note', { title: 'Grouped' }, 'Note-g1');
+      return 'grouped';
+    });
+    expect(unsynced.value).toBe('grouped');
+    expect(typeof unsynced.seq).toBe('number');
+    expect(unsynced.durable).toBe(false);
+
+    const synced = transactWithReceipt(
       () => {
+        // Nested transactWithReceipt returns seq: null, durable: false (uncommitted) and rejects waitDurable: true.
+        const inner = transactWithReceipt(() => {
+          engine.create('Note', { title: 'Inner' }, 'Note-inner');
+          return 'in';
+        });
+        expect(inner).toEqual({ value: 'in', seq: null, durable: false });
+        expect(() =>
+          transactWithReceipt(() => engine.create('Note', { title: 'Bad' }, 'Note-bad'), { waitDurable: true }),
+        ).toThrow(expect.objectContaining({ code: 'INVALID_ARGUMENT' }));
         engine.create('Note', { title: 'Durable' }, 'Note-d1');
         return 'ok';
       },
       { waitDurable: true },
     );
-    expect(rwReceipt.value).toBe('ok');
-    expect(typeof rwReceipt.seq).toBe('number');
-    expect(rwReceipt.durable).toBe(true);
+    expect(synced.value).toBe('ok');
+    expect(typeof synced.seq).toBe('number');
+    expect(synced.durable).toBe(true);
+
+    // Unsafe durability never lies durable: true on a writing unit, even if waitDurable: true is passed.
+    const unsafeHandle = temps.open({ schema: apackContractSchema, durability: 'unsafe' });
+    const unsafeEngine = createEarsEngine({ database: unsafeHandle.database });
+    const unsafeReceipt = unsafeEngine.transactWithReceipt(
+      () => {
+        unsafeEngine.create('Note', { title: 'Unsafe' }, 'Note-u1');
+        return 1;
+      },
+      { waitDurable: true },
+    );
+    expect(typeof unsafeReceipt.seq).toBe('number');
+    expect(unsafeReceipt.durable).toBe(false);
   });
 
   it('removes provisional pendingCommitSeq from engine, database, and TypedEars in favor of transactWithReceipt (api-decisions.md §2, §11)', () => {
@@ -1620,14 +1667,8 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
         'advanceCursor',
         'v3 supports symbolic thisCommit and readsFrom cursor targets on position and pass',
       );
-      const transactWithReceipt = requireMethod<ReceiptEngine['transactWithReceipt']>(
-        engine,
-        'transactWithReceipt',
-        'transactWithReceipt provides the exact committed seq for verifying symbolic thisCommit resolution',
-      );
-
       const name = 'projection:test/symbolic';
-      const receipt = transactWithReceipt(() => {
+      const receipt = engine.transactWithReceipt(() => {
         expect(cursor(name)).toBeUndefined();
         engine.create('Note', { title: 'Sym' }, 'Note-sym-1');
         advanceCursor(name, { position: 'thisCommit', version: 1 });
@@ -1695,16 +1736,42 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
     expect(engine.getField('Note-f1', 'missing')).toBeUndefined();
     expect(engine.getField('Note-nonexistent', 'title')).toBeUndefined();
 
-    // Preserves distinction between stored null and absent field (undefined).
+    // Preserves distinction between stored null and absent field (undefined), plus Date/Uint8Array/ref/RYOW.
     engine.admin.declare({
       types: {
-        NullableNote: { fields: { tag: { type: 'string', optional: true, nullable: true } } },
+        RichNote: {
+          additionalFields: true,
+          fields: {
+            tag: { type: 'string', optional: true, nullable: true },
+            when: { type: 'timestamp', optional: true },
+            raw: { type: 'bytes', optional: true },
+            ref: { type: 'ref', to: ['Note'], optional: true },
+            big: { type: 'string', optional: true },
+          },
+        },
       },
       relations: {},
     });
-    engine.create('NullableNote', { tag: null }, 'NullNote-1');
-    expect(engine.getField('NullNote-1', 'tag')).toBeNull();
-    expect(engine.getField('NullNote-1', 'other')).toBeUndefined();
+    const ts = new Date(1_700_000_000_000);
+    const bytes = new Uint8Array([1, 2, 3, 4]);
+    const bigBlob = 'x'.repeat(5_000);
+    engine.transact(() => {
+      engine.create(
+        'RichNote',
+        { tag: null, when: ts, raw: bytes, ref: 'Note-f1', big: bigBlob, extraDyn: 99 },
+        'Rich-1',
+      );
+      // RYOW inside active write unit.
+      expect(engine.getField('Rich-1', 'tag')).toBeNull();
+      expect(engine.getField('Rich-1', 'other')).toBeUndefined();
+      expect(engine.getField('Rich-1', 'when')).toEqual(ts);
+      expect(engine.getField('Rich-1', 'raw')).toEqual(bytes);
+      expect(engine.getField('Rich-1', 'ref')).toBe('Note-f1');
+      expect(engine.getField('Rich-1', 'big')).toBe(bigBlob);
+      expect(engine.getField('Rich-1', 'extraDyn')).toBe(99);
+    });
+    expect(engine.getField('Rich-1', 'ref')).toBe('Note-f1');
+    expect(engine.getField('Rich-1', 'big')).toBe(bigBlob);
   });
 
   it('filters edges by optional targetId in getEdges(id, { relKind, targetId }) (api-decisions.md §9)', () => {
@@ -1716,10 +1783,25 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
     engine.create('Collection', { name: 'C' }, 'Col-c');
     engine.link('Col-a', 'parent_of', 'Col-b');
     engine.link('Col-a', 'parent_of', 'Col-c');
+    engine.link('Col-c', 'parent_of', 'Col-b');
 
-    const filtered = engine.getEdges('Col-a', { relKind: 'parent_of', targetId: 'Col-b' });
-    expect(filtered.map((e) => e.targetId)).toEqual(['Col-b']);
+    // Outgoing filter
+    const filteredOut = engine.getEdges('Col-a', { relKind: 'parent_of', targetId: 'Col-b' });
+    expect(filteredOut.map((e) => e.targetId)).toEqual(['Col-b']);
     expect(engine.getEdges('Col-a', { relKind: 'parent_of', targetId: 'Col-nonexistent' })).toEqual([]);
+
+    // Incoming filter (`targetId` matches the far endpoint `sourceId` on `dir: 'in'`).
+    const filteredIn = engine.getEdges('Col-b', { relKind: 'parent_of', dir: 'in', targetId: 'Col-a' });
+    expect(filteredIn.map((e) => [e.sourceId, e.targetId])).toEqual([['Col-a', 'Col-b']]);
+    expect(engine.getEdges('Col-b', { relKind: 'parent_of', dir: 'in', targetId: 'Col-b' })).toEqual([]);
+
+    // Both directions + RYOW inside transact.
+    engine.transact(() => {
+      engine.link('Col-b', 'parent_of', 'Col-a');
+      const both = engine.getEdges('Col-a', { dir: 'both', targetId: 'Col-b' });
+      expect(both).toHaveLength(2);
+      expect(both.map((e) => `${e.sourceId}->${e.targetId}`).sort()).toEqual(['Col-a->Col-b', 'Col-b->Col-a']);
+    });
   });
 
   it('exposes O(1) engine.lastCommit() without allocating full DatabaseStats (api-decisions.md §11)', () => {
@@ -1727,7 +1809,13 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
     const engine = createEarsEngine({ database: handle.database });
 
     const seq0 = engine.lastCommit();
-    engine.create('Note', { title: 'Commit seq' }, 'Note-lc-1');
+    let inUnitSeq = -1;
+    engine.transact(() => {
+      engine.create('Note', { title: 'Commit seq' }, 'Note-lc-1');
+      // Must not leak provisional uncommitted sequence inside active unit.
+      inUnitSeq = engine.lastCommit();
+    });
+    expect(inUnitSeq).toBe(seq0);
     expect(engine.lastCommit()).toBeGreaterThan(seq0);
     expect(engine.lastCommit()).toBe(engine.admin.stats().commitSeq);
   });
@@ -1739,13 +1827,23 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
     await engine.watches.settledAsync();
     expect(engine.watches.settled()).toBe(true);
 
-    // Also settles after a real mutation triggers an active watch.
+    // Proves settledAsync() actually waits when a watch is dirty (settled() === false) and supports concurrent waiters.
     const counts: number[] = [];
     const watch = engine.query.of('Note').watchCount((c) => counts.push(c), { minGapMs: 0 });
     engine.create('Note', { title: 'Watch async' }, 'Note-wa-1');
-    await engine.watches.settledAsync();
+    expect(engine.watches.settled()).toBe(false);
+    await Promise.all([engine.watches.settledAsync(), engine.watches.settledAsync()]);
     expect(engine.watches.settled()).toBe(true);
     expect(counts.at(-1)).toBe(1);
+
+    // Calling settledAsync() inside transact() defers until after the outer unit commits and watches drain.
+    let inTxnPromise!: Promise<void>;
+    engine.transact(() => {
+      engine.create('Note', { title: 'Watch in txn' }, 'Note-wa-2');
+      inTxnPromise = engine.watches.settledAsync();
+    });
+    await inTxnPromise;
+    expect(counts.at(-1)).toBe(2);
     watch.stop();
   });
 });

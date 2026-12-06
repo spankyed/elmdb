@@ -1,7 +1,7 @@
 import type { BatchResult, QueryAnswer, QuerySpec, RelationRow, TransactOptions } from 'elmdb';
 import { isThenable, type BatchSlot, type BatchWriter, type LinkOptions } from './batch.ts';
-import type { CommitDelta, TransactReceipt } from './database.ts';
-import type { EarsAdmin, EarsEngine, GetEdgesOptions } from './engine.ts';
+import type { CommitDelta, EdgeDirection, TransactReceipt } from './database.ts';
+import type { EarsAdmin, EarsEngine } from './engine.ts';
 import type { EntityRow, QueryBuilder, SourceOptions } from './query.ts';
 import type { WatchController } from './watch.ts';
 
@@ -20,6 +20,14 @@ export namespace EARS {
   export type EntityId<TName extends string = string> = string & {
     readonly [entityTypeBrand]: TName;
   };
+
+  /**
+   * External ID accepted by `upsert`: accepts either a matching branded `EARS.EntityId<TName>`
+   * or a raw unbranded string, while rejecting a wrongly-branded `EARS.EntityId<OtherType>`.
+   */
+  export type UpsertId<TName extends string = string> =
+    | EntityId<TName>
+    | (string & { readonly [entityTypeBrand]?: never });
 
   /** Branded intra-batch slot returned by `TypedBatchWriter.create<TName>(...)`. */
   export type TypedBatchSlot<TName extends string = string> = BatchSlot & {
@@ -86,12 +94,19 @@ export type TypedBeforeCommitHook<TSchema extends EarsSchemaShape> = (
   delta: CommitDelta,
 ) => void | Uint8Array | ((batch: TypedBatchWriter<TSchema>) => void);
 
+/** Strongly typed options for `TypedEars.getEdges`. */
+export interface TypedGetEdgesOptions<TSchema extends EarsSchemaShape> {
+  readonly relKind?: RelationKindName<TSchema>;
+  readonly dir?: EdgeDirection;
+  readonly targetId?: EARS.EntityId<EntityTypeName<TSchema>>;
+}
+
 /** Strongly typed `BatchWriter` scoped to `TSchema`. */
 export interface TypedBatchWriter<TSchema extends EarsSchemaShape> {
   create<TName extends EntityTypeName<TSchema>>(
     typeName: TName,
     fields: TSchema['entities'][TName],
-    externalId?: EARS.EntityId<TName> | string,
+    externalId?: EARS.UpsertId<TName>,
   ): EARS.TypedBatchSlot<TName>;
   patch<TName extends EntityTypeName<TSchema>>(
     target: EARS.EntityId<TName> | EARS.TypedBatchSlot<TName>,
@@ -99,7 +114,7 @@ export interface TypedBatchWriter<TSchema extends EarsSchemaShape> {
   ): this;
   upsert<TName extends EntityTypeName<TSchema>>(
     typeName: TName,
-    row: { readonly id: EARS.EntityId<TName> | string } & Partial<TSchema['entities'][TName]>,
+    row: { readonly id: EARS.UpsertId<TName> } & Omit<Partial<TSchema['entities'][TName]>, 'id'>,
   ): this;
   unset<TName extends EntityTypeName<TSchema>>(
     target: EARS.EntityId<TName> | EARS.TypedBatchSlot<TName>,
@@ -158,12 +173,12 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
   ): DecodedValue<TSchema['entities'][TName][TField]> | undefined;
   getEdges(
     id: EARS.EntityId<EntityTypeName<TSchema>>,
-    opts?: GetEdgesOptions,
+    opts?: TypedGetEdgesOptions<TSchema>,
   ): RelationRow[];
   create<TName extends EntityTypeName<TSchema>>(
     typeName: TName,
     fields: TSchema['entities'][TName],
-    externalId?: EARS.EntityId<TName> | string,
+    externalId?: EARS.UpsertId<TName>,
   ): EARS.EntityId<TName>;
   patch<TName extends EntityTypeName<TSchema>>(
     id: EARS.EntityId<TName>,
@@ -171,7 +186,7 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
   ): BatchResult;
   upsert<TName extends EntityTypeName<TSchema>>(
     typeName: TName,
-    row: { readonly id: EARS.EntityId<TName> | string } & Partial<TSchema['entities'][TName]>,
+    row: { readonly id: EARS.UpsertId<TName> } & Omit<Partial<TSchema['entities'][TName]>, 'id'>,
   ): BatchResult;
   unset<TName extends EntityTypeName<TSchema>>(
     id: EARS.EntityId<TName>,
