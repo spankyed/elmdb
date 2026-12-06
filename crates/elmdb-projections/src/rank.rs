@@ -9,7 +9,8 @@
 //! - `0x00` -> `RankMeta { damping: f64, epsilon: f64, node_count: u64 }`
 //! - `0x01 || EntityKey(8B BE)` -> `RankNode { x: f64, r: f64, out_weight: f64 }` (24 B LE)
 //! - `0x02 || inv_sortable_f64(x)(8B BE) || EntityKey(8B BE)` -> `()` (descending score order!)
-//! - `0x03 || EntityKey(8B BE)` -> `()` (dirty nodes with `|r(v)| > epsilon` queued for bounded push drain)
+//! - `0x03 || inv_dirty_bucket(r)(2B BE) || EntityKey(8B BE)` -> `()` (dirty nodes with `|r(v)| > epsilon`
+//!   ordered by descending quantized `|r|` (~3.1% resolution) for global Gauss-Southwell chunked drains)
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -123,11 +124,36 @@ fn order_key(x: f64, key: EntityKey) -> [u8; 17] {
     k
 }
 
-fn dirty_key(key: EntityKey) -> [u8; 9] {
-    let mut k = [0u8; 9];
+/// Coarse descending priority bucket for `|r|` in `TAG_DIRTY`.
+///
+/// Extracts the 11-bit IEEE-754 exponent plus top 5 mantissa bits of `|r|` (`(bits >> 47) as u16`)
+/// and bitwise-inverts it so lexicographical key order visits the largest `|r|` buckets first
+/// (~3.1% multiplicative resolution per bucket, strictly monotonic across finite non-negative `f64`,
+/// and stable under small residual jitters within the same bucket to avoid `TAG_DIRTY` churn).
+#[inline]
+fn inv_dirty_bucket(r: f64) -> u16 {
+    !((r.abs().to_bits() >> 47) as u16)
+}
+
+fn dirty_key(inv_bucket: u16, key: EntityKey) -> [u8; 11] {
+    let mut k = [0u8; 11];
     k[0] = TAG_DIRTY;
-    k[1..9].copy_from_slice(&key.to_be_bytes());
+    k[1..3].copy_from_slice(&inv_bucket.to_be_bytes());
+    k[3..11].copy_from_slice(&key.to_be_bytes());
     k
+}
+
+fn dirty_key_for_r(r: f64, key: EntityKey) -> [u8; 11] {
+    dirty_key(inv_dirty_bucket(r), key)
+}
+
+fn parse_dirty_key(k: &[u8]) -> Result<(u16, EntityKey)> {
+    if k.len() != 11 {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt dirty rank key"));
+    }
+    let bucket = u16::from_be_bytes(k[1..3].try_into().expect("2"));
+    let ek = EntityKey::from_be_bytes(k[3..11].try_into().expect("8"));
+    Ok((bucket, ek))
 }
 
 #[inline]
@@ -159,26 +185,34 @@ fn save_node<W: KvMut>(
     txn: &mut W,
     db: SubDbHandle,
     key: EntityKey,
-    old_x: Option<f64>,
+    old: Option<RankNode>,
     node: RankNode,
     epsilon: f64,
 ) -> Result<()> {
     if !node.x.is_finite() || !node.r.is_finite() || !node.out_weight.is_finite() || node.out_weight < 0.0 {
         return Err(ElmdbError::new(ErrorCode::Internal, "non-finite Push PageRank node state"));
     }
-    if let Some(ox) = old_x
-        && ox.to_bits() != node.x.to_bits()
-    {
-        txn.del(db, &order_key(ox, key))?;
-        txn.put(db, &order_key(node.x, key), &[])?;
-    } else if old_x.is_none() {
-        txn.put(db, &order_key(node.x, key), &[])?;
+    match old {
+        Some(prev) => {
+            if prev.x.to_bits() != node.x.to_bits() {
+                txn.del(db, &order_key(prev.x, key))?;
+                txn.put(db, &order_key(node.x, key), &[])?;
+            }
+        }
+        None => {
+            txn.put(db, &order_key(node.x, key), &[])?;
+        }
     }
     txn.put(db, &node_key(key), &node.encode())?;
-    if node.r.abs() > epsilon {
-        txn.put(db, &dirty_key(key), &[])?;
-    } else {
-        txn.del(db, &dirty_key(key))?;
+    let old_bucket = old.and_then(|p| (p.r.abs() > epsilon).then(|| inv_dirty_bucket(p.r)));
+    let new_bucket = (node.r.abs() > epsilon).then(|| inv_dirty_bucket(node.r));
+    if old_bucket != new_bucket {
+        if let Some(ob) = old_bucket {
+            txn.del(db, &dirty_key(ob, key))?;
+        }
+        if let Some(nb) = new_bucket {
+            txn.put(db, &dirty_key(nb, key), &[])?;
+        }
     }
     Ok(())
 }
@@ -386,14 +420,15 @@ pub fn apply_deltas<W: KvMut>(
                         continue;
                     }
                     if let Some(mut dn) = load_node(txn, db, dst)? {
+                        let prev = dn;
                         dn.r -= mass * prob;
-                        save_node(txn, db, dst, Some(dn.x), dn, meta.epsilon)?;
+                        save_node(txn, db, dst, Some(prev), dn, meta.epsilon)?;
                     }
                 }
             }
             txn.del(db, &node_key(k))?;
             txn.del(db, &order_key(old_node.x, k))?;
-            txn.del(db, &dirty_key(k))?;
+            txn.del(db, &dirty_key_for_r(old_node.r, k))?;
             meta.node_count = meta.node_count.saturating_sub(1);
         }
     }
@@ -427,8 +462,9 @@ pub fn apply_deltas<W: KvMut>(
             }
         }
 
+        let prev = node;
         node.out_weight = new_out_w;
-        save_node(txn, db, src, Some(node.x), node, meta.epsilon)?;
+        save_node(txn, db, src, Some(prev), node, meta.epsilon)?;
     }
 
     for (dst, delta_r) in residual_adjust {
@@ -436,8 +472,9 @@ pub fn apply_deltas<W: KvMut>(
             continue;
         }
         if let Some(mut dn) = load_node(txn, db, dst)? {
+            let prev = dn;
             dn.r += delta_r;
-            save_node(txn, db, dst, Some(dn.x), dn, meta.epsilon)?;
+            save_node(txn, db, dst, Some(prev), dn, meta.epsilon)?;
         }
     }
 
@@ -626,7 +663,8 @@ struct WorkingNode {
     orig_x: f64,
     orig_r: f64,
     node: RankNode,
-    was_in_dirty_table: bool,
+    /// Exact inverted `TAG_DIRTY` bucket currently stored for `key` (`None` if absent from `TAG_DIRTY`).
+    orig_dirty_bucket: Option<u16>,
 }
 
 /// Encapsulated Push PageRank working set enforcing 1-to-1 invariants across `nodes`, `key_to_idx`,
@@ -656,67 +694,73 @@ impl<'a> RankWorkingSet<'a> {
     }
 
     #[inline]
-    fn push_node(&mut self, key: EntityKey, node: RankNode, was_in_dirty_table: bool) -> NodeIdx {
+    fn push_node(&mut self, key: EntityKey, node: RankNode, orig_dirty_bucket: Option<u16>) -> NodeIdx {
         debug_assert!(self.nodes.len() < u32::MAX as usize);
         let idx = NodeIdx(self.nodes.len() as u32);
-        self.nodes.push(WorkingNode { key, orig_x: node.x, orig_r: node.r, node, was_in_dirty_table });
+        self.nodes.push(WorkingNode { key, orig_x: node.x, orig_r: node.r, node, orig_dirty_bucket });
         self.key_to_idx.insert(key, idx);
         self.adj_cache.push(None);
         self.heap.register_node();
         idx
     }
 
-    /// Lazily seeds up to `limit` keys from `TAG_DIRTY` starting at `start_ek` into an empty heap
-    /// using `O(k)` Floyd heapify, returning `(seeded_count, next_dirty_ek)`.
+    /// Lazily seeds up to `limit` keys from quantized `TAG_DIRTY` starting at `(start_bucket, start_ek)`
+    /// (globally largest `|r|` buckets first) into an empty heap using `O(k)` Floyd heapify, returning
+    /// `(seeded_count, next_dirty_cursor)`.
     fn seed_from_dirty<R: KvRead>(
         &mut self,
         txn: &R,
         db: SubDbHandle,
-        start_ek: u64,
+        start: (u16, u64),
         limit: usize,
-        missing_dirty: &mut Vec<EntityKey>,
-    ) -> Result<(usize, Option<u64>)> {
+        stale_dirty: &mut Vec<(u16, EntityKey)>,
+    ) -> Result<(usize, Option<(u16, u64)>)> {
         debug_assert!(self.heap.entries.is_empty());
         let mut seeded_count = 0usize;
-        let mut next_dirty_ek = Some(start_ek);
+        let mut next_cursor = Some(start);
         let mut cur = txn.cursor(db)?;
-        let mut step = cur.seek_ge(&dirty_key(EntityKey(start_ek)))?;
+        let mut step = cur.seek_ge(&dirty_key(start.0, EntityKey(start.1)))?;
         for _ in 0..limit {
             let Some((k, _)) = step else {
-                next_dirty_ek = None;
+                next_cursor = None;
                 break;
             };
             if k.first() != Some(&TAG_DIRTY) {
-                next_dirty_ek = None;
+                next_cursor = None;
                 break;
             }
-            if k.len() != 9 {
-                return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt dirty rank key"));
-            }
-            let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
-            next_dirty_ek = ek.0.checked_add(1);
+            let (bucket, ek) = parse_dirty_key(k)?;
+            next_cursor = match ek.0.checked_add(1) {
+                Some(next_ek) => Some((bucket, next_ek)),
+                None => bucket.checked_add(1).map(|next_b| (next_b, 0)),
+            };
             seeded_count += 1;
             if let Some(&idx) = self.key_to_idx.get(&ek) {
                 // Already loaded via neighbor push (and already cleaned if the heap is empty).
-                self.nodes[idx.as_usize()].was_in_dirty_table = true;
+                let wn = &mut self.nodes[idx.as_usize()];
+                match wn.orig_dirty_bucket {
+                    None => wn.orig_dirty_bucket = Some(bucket),
+                    Some(existing) if existing != bucket => stale_dirty.push((bucket, ek)),
+                    Some(_) => {}
+                }
             } else {
                 match load_node(txn, db, ek)? {
                     Some(node) => {
                         let ar = node.r.abs();
-                        let idx = self.push_node(ek, node, true);
+                        let idx = self.push_node(ek, node, Some(bucket));
                         if ar > self.eps {
                             self.heap.push_unheapified(DirtyQueueItem { abs_r: ar, key: ek, idx });
                         }
                     }
                     None => {
-                        missing_dirty.push(ek);
+                        stale_dirty.push((bucket, ek));
                     }
                 }
             }
             step = cur.next()?;
         }
         self.heap.finish_heapify();
-        Ok((seeded_count, next_dirty_ek))
+        Ok((seeded_count, next_cursor))
     }
 
     /// Atomically pops the max-`|r|` vertex, absorbs its residual into `x`, zeros `r`, and returns
@@ -754,8 +798,8 @@ impl<'a> RankWorkingSet<'a> {
                     let dst_idx = match self.key_to_idx.get(&dst).copied() {
                         Some(idx) => Some(idx),
                         None => load_node(txn, db, dst)?.map(|node| {
-                            let was_dirty = node.r.abs() > self.eps;
-                            self.push_node(dst, node, was_dirty)
+                            let orig_dirty = (node.r.abs() > self.eps).then(|| inv_dirty_bucket(node.r));
+                            self.push_node(dst, node, orig_dirty)
                         }),
                     };
                     if let Some(idx) = dst_idx {
@@ -813,22 +857,22 @@ pub fn drain_pushes_in_txn<W: KvMut>(
     let alpha = meta.damping;
     let eps = meta.epsilon;
     // Read-through / write-back working set with a 4-ary indexed Gauss-Southwell heap seeded lazily
-    // from `TAG_DIRTY` in bounded `O(max_pushes)` slices.
+    // from quantized `TAG_DIRTY` (largest `|r|` buckets first) in bounded `O(max_pushes)` slices.
     let mut ws = RankWorkingSet::new(eps, relations, weighted);
-    let mut next_dirty_ek: Option<u64> = Some(0);
-    let mut missing_dirty: Vec<EntityKey> = Vec::new();
+    let mut next_dirty_cursor: Option<(u16, u64)> = Some((0, 0));
+    let mut stale_dirty: Vec<(u16, EntityKey)> = Vec::new();
     let mut pushes = 0usize;
 
     while pushes < max_pushes {
         let (u_idx, delta, out_weight) = match ws.pop_max() {
             Some(entry) => entry,
             None => {
-                let Some(start_ek) = next_dirty_ek else {
+                let Some(start) = next_dirty_cursor else {
                     break;
                 };
-                let (seeded_count, next_ek) =
-                    ws.seed_from_dirty(txn, db, start_ek, max_pushes - pushes, &mut missing_dirty)?;
-                next_dirty_ek = next_ek;
+                let (seeded_count, next_cursor) =
+                    ws.seed_from_dirty(txn, db, start, max_pushes - pushes, &mut stale_dirty)?;
+                next_dirty_cursor = next_cursor;
                 #[cfg(test)]
                 if seeded_count > 0 {
                     LAST_DRAIN_REFILLS.with(|v| v.borrow_mut().push((pushes, seeded_count)));
@@ -851,8 +895,8 @@ pub fn drain_pushes_in_txn<W: KvMut>(
         }
     }
 
-    for u in missing_dirty {
-        txn.del(db, &dirty_key(u))?;
+    for (bucket, u) in stale_dirty {
+        txn.del(db, &dirty_key(bucket, u))?;
     }
     let mut nodes = ws.into_nodes();
     nodes.sort_unstable_by_key(|wn| wn.key);
@@ -871,11 +915,14 @@ pub fn drain_pushes_in_txn<W: KvMut>(
             }
             txn.put(db, &node_key(ek), &node.encode())?;
         }
-        let now_dirty = node.r.abs() > eps;
-        if now_dirty && !wn.was_in_dirty_table {
-            txn.put(db, &dirty_key(ek), &[])?;
-        } else if !now_dirty && wn.was_in_dirty_table {
-            txn.del(db, &dirty_key(ek))?;
+        let now_dirty_bucket = (node.r.abs() > eps).then(|| inv_dirty_bucket(node.r));
+        if wn.orig_dirty_bucket != now_dirty_bucket {
+            if let Some(old_b) = wn.orig_dirty_bucket {
+                txn.del(db, &dirty_key(old_b, ek))?;
+            }
+            if let Some(new_b) = now_dirty_bucket {
+                txn.put(db, &dirty_key(new_b, ek), &[])?;
+            }
         }
     }
 
@@ -1109,10 +1156,10 @@ pub fn rank_health_in_txn<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<RankHea
     let mut cur = txn.cursor(db)?;
     let mut step = cur.seek_ge(&[TAG_DIRTY])?;
     while let Some((k, _)) = step {
-        if k.len() != 9 || k[0] != TAG_DIRTY {
+        if k.first() != Some(&TAG_DIRTY) {
             break;
         }
-        let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
+        let (_, ek) = parse_dirty_key(k)?;
         if let Some(node) = load_node(txn, db, ek)? {
             dirty_count += 1;
             residual_l1 += node.r.abs();
@@ -1315,7 +1362,7 @@ pub fn check_rank<R: KvRead>(
         });
     }
 
-    // 2b. Verify `TAG_DIRTY` has no corrupt, dangling, or spurious clean entries (both directions).
+    // 2b. Verify quantized `TAG_DIRTY` has no corrupt, dangling, spurious clean, wrong-bucket, or duplicate entries.
     let mut dirty_keys: rustc_hash::FxHashSet<EntityKey> = rustc_hash::FxHashSet::default();
     {
         let mut cur = txn.cursor(db)?;
@@ -1324,15 +1371,14 @@ pub fn check_rank<R: KvRead>(
             if k.first() != Some(&TAG_DIRTY) {
                 break;
             }
-            if k.len() != 9 {
+            let Ok((bucket, ek)) = parse_dirty_key(k) else {
                 mismatches.push(IndexMismatch {
                     index_id,
                     index_name: index_name.to_owned(),
                     detail: "corrupt dirty rank key".into(),
                 });
                 return Ok(mismatches);
-            }
-            let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
+            };
             match nodes.get(&ek) {
                 None => {
                     mismatches.push(IndexMismatch {
@@ -1349,6 +1395,19 @@ pub fn check_rank<R: KvRead>(
                         index_id,
                         index_name: index_name.to_owned(),
                         detail: format!("spurious clean node {ek:?} (|r|={}) in TAG_DIRTY", n.r.abs()),
+                    });
+                    if mismatches.len() >= 16 {
+                        return Ok(mismatches);
+                    }
+                }
+                Some(n) if bucket != inv_dirty_bucket(n.r) => {
+                    mismatches.push(IndexMismatch {
+                        index_id,
+                        index_name: index_name.to_owned(),
+                        detail: format!(
+                            "stale dirty rank bucket for {ek:?}: stored={bucket} expected={}",
+                            inv_dirty_bucket(n.r)
+                        ),
                     });
                     if mismatches.len() >= 16 {
                         return Ok(mismatches);
@@ -1705,15 +1764,16 @@ mod rebuild_tests {
                 }
                 assert_eq!(dirty_cnt, 3);
 
-                // Exercise drain_pushes_in_txn: 0-budget no-op, stray missing_dirty cleanup, partial budget, full drain.
+                // Exercise drain_pushes_in_txn: 0-budget no-op, stray stale_dirty cleanup, partial budget, full drain.
                 let stray = EntityKey(999_999);
-                txn.put(db, &dirty_key(stray), &[])?;
+                let stray_key = dirty_key_for_r(1.0, stray);
+                txn.put(db, &stray_key, &[])?;
                 assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 0)?, 0);
                 let partial = drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 2)?;
                 assert_eq!(partial, 2);
                 let rest = drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 10_000)?;
                 assert!(rest > 0);
-                assert!(txn.get(db, &dirty_key(stray))?.is_none(), "stray dirty key must be cleaned up");
+                assert!(txn.get(db, &stray_key)?.is_none(), "stray dirty key must be cleaned up");
                 assert!(check_rank(txn, dbs, Some(db), def.id, &def.name, spec)?.is_empty());
                 let top_after = scan_ranked(txn, db, false, None)?;
                 assert!(top_after[0].1 > 0.5 && top_after[1].1 > 0.5 && (top_after[2].1 - 0.15).abs() < 1e-5);
@@ -1804,23 +1864,28 @@ mod rebuild_tests {
 
                 // 1. Sub-epsilon (|r| < eps) and exact-epsilon (|r| == eps) stale TAG_DIRTY entries
                 // must execute 0 pushes and be cleaned up from TAG_DIRTY.
-                save_node(txn, db, ek_a, None, RankNode { x: 0.0, r: 0.0, out_weight: 1.0 }, 0.25)?;
-                save_node(txn, db, ek_b, None, RankNode { x: 0.0, r: 0.125, out_weight: 0.0 }, 0.25)?;
-                save_node(txn, db, ek_c, None, RankNode { x: 0.0, r: 0.25, out_weight: 0.0 }, 0.25)?;
-                txn.put(db, &dirty_key(ek_b), &[])?;
-                txn.put(db, &dirty_key(ek_c), &[])?;
+                let n_a0 = RankNode { x: 0.0, r: 0.0, out_weight: 1.0 };
+                let n_b0 = RankNode { x: 0.0, r: 0.125, out_weight: 0.0 };
+                let n_c0 = RankNode { x: 0.0, r: 0.25, out_weight: 0.0 };
+                save_node(txn, db, ek_a, None, n_a0, 0.25)?;
+                save_node(txn, db, ek_b, None, n_b0, 0.25)?;
+                save_node(txn, db, ek_c, None, n_c0, 0.25)?;
+                let dk_b_stale = dirty_key_for_r(0.125, ek_b);
+                let dk_c_stale = dirty_key_for_r(0.25, ek_c);
+                txn.put(db, &dk_b_stale, &[])?;
+                txn.put(db, &dk_c_stale, &[])?;
 
                 assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 100)?, 0);
-                assert!(txn.get(db, &dirty_key(ek_b))?.is_none());
-                assert!(txn.get(db, &dirty_key(ek_c))?.is_none());
+                assert!(txn.get(db, &dk_b_stale)?.is_none());
+                assert!(txn.get(db, &dk_c_stale)?.is_none());
                 assert_eq!(load_node(txn, db, ek_b)?.unwrap().x, 0.0);
                 assert_eq!(load_node(txn, db, ek_c)?.unwrap().x, 0.0);
 
                 // 2. Pushing `a` (r = 0.5) sends mass = 0.5 * 0.5 = 0.25 == eps to `b` (r = 0.0):
                 // `b` must NOT be enqueued (strictly > eps), so total pushes == 1.
-                save_node(txn, db, ek_a, Some(0.0), RankNode { x: 0.0, r: 0.5, out_weight: 1.0 }, 0.25)?;
-                save_node(txn, db, ek_b, Some(0.0), RankNode { x: 0.0, r: 0.0, out_weight: 0.0 }, 0.25)?;
-                txn.put(db, &dirty_key(ek_c), &[])?;
+                save_node(txn, db, ek_a, Some(n_a0), RankNode { x: 0.0, r: 0.5, out_weight: 1.0 }, 0.25)?;
+                save_node(txn, db, ek_b, Some(n_b0), RankNode { x: 0.0, r: 0.0, out_weight: 0.0 }, 0.25)?;
+                txn.put(db, &dk_c_stale, &[])?;
 
                 assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 100)?, 1);
                 let node_a = load_node(txn, db, ek_a)?.unwrap();
@@ -1829,15 +1894,16 @@ mod rebuild_tests {
                 assert_eq!(node_a.r, 0.0);
                 assert_eq!(node_b.x, 0.0);
                 assert_eq!(node_b.r, 0.25);
-                assert!(txn.get(db, &dirty_key(ek_b))?.is_none());
+                assert!(txn.get(db, &dirty_key_for_r(0.25, ek_b))?.is_none());
 
-                // 3. Bounded `max_pushes = 1` refill across a stale dirty key (`ek_a`) into a live
-                // dirty key (`ek_c` with r = 0.5) ensures `next_dirty_ek` advances cleanly.
-                txn.put(db, &dirty_key(ek_a), &[])?;
-                save_node(txn, db, ek_c, Some(0.0), RankNode { x: 0.0, r: 0.5, out_weight: 0.0 }, 0.25)?;
+                // 3. Bounded `max_pushes = 1` refill across a stale dirty key (`ek_a` in a higher bucket)
+                // into a live dirty key (`ek_c` with r = 0.5) ensures `next_dirty_cursor` advances cleanly.
+                let dk_a_stale = dirty_key_for_r(1.0, ek_a);
+                txn.put(db, &dk_a_stale, &[])?;
+                save_node(txn, db, ek_c, Some(n_c0), RankNode { x: 0.0, r: 0.5, out_weight: 0.0 }, 0.25)?;
                 assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 1)?, 1);
                 assert_eq!(load_node(txn, db, ek_c)?.unwrap().x, 0.5);
-                assert!(txn.get(db, &dirty_key(ek_a))?.is_none());
+                assert!(txn.get(db, &dk_a_stale)?.is_none());
                 Ok(())
             })
             .unwrap();
@@ -2090,7 +2156,7 @@ mod rebuild_tests {
                 assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 1)?, 1);
                 assert_eq!(load_node(txn, db, ek_b)?.unwrap().r, 0.0);
                 assert!(
-                    txn.get(db, &dirty_key(ek_b))?.is_none(),
+                    txn.get(db, &dirty_key_for_r(-0.25, ek_b))?.is_none(),
                     "cancelled dirty neighbor must be removed from TAG_DIRTY"
                 );
 
@@ -2105,23 +2171,27 @@ mod rebuild_tests {
                 let b_after = load_node(txn, db, ek_b)?.unwrap();
                 assert_eq!(b_after.x, 0.0);
                 assert_eq!(b_after.r, 0.0);
-                assert!(txn.get(db, &dirty_key(ek_b))?.is_none());
+                assert!(txn.get(db, &dirty_key_for_r(-0.25, ek_b))?.is_none());
 
                 // Neighbor loaded at exactly `|r| == eps` (clean, not in TAG_DIRTY) pushed past `eps`
-                // must have `was_in_dirty_table == false` and write `dirty_key(ek_b)` into TAG_DIRTY.
+                // *within the same quantized bucket as `eps`* (0.1 -> 0.1005) must still have
+                // `orig_dirty_bucket == None` and insert `dirty_key_for_r(0.1005, ek_b)` into TAG_DIRTY.
                 txn.truncate(db)?;
-                txn.put(db, &[TAG_META], &meta.encode())?;
+                let meta_tiny = RankMeta { damping: 0.001, epsilon: 0.1, node_count: 2 };
+                txn.put(db, &[TAG_META], &meta_tiny.encode())?;
                 save_node(txn, db, ek_a, None, RankNode { x: 0.0, r: 0.5, out_weight: 1.0 }, 0.1)?;
                 save_node(txn, db, ek_b, None, RankNode { x: 0.0, r: 0.1, out_weight: 0.0 }, 0.1)?;
-                assert!(txn.get(db, &dirty_key(ek_b))?.is_none());
+                assert_eq!(inv_dirty_bucket(0.1), inv_dirty_bucket(0.1005));
+                assert!(txn.get(db, &dirty_key_for_r(0.1, ek_b))?.is_none());
                 assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 1)?, 1);
                 assert!(
-                    txn.get(db, &dirty_key(ek_b))?.is_some(),
-                    "clean neighbor at |r| == eps pushed past eps must be inserted into TAG_DIRTY"
+                    txn.get(db, &dirty_key_for_r(0.1005, ek_b))?.is_some(),
+                    "clean neighbor at |r| == eps pushed past eps in same bucket must be inserted into TAG_DIRTY"
                 );
 
                 // Overflowing `x + r` to infinity fails closed with Internal.
-                save_node(txn, db, ek_a, Some(0.5), RankNode { x: f64::MAX, r: f64::MAX, out_weight: 0.0 }, 0.1)?;
+                let a_prev = load_node(txn, db, ek_a)?.unwrap();
+                save_node(txn, db, ek_a, Some(a_prev), RankNode { x: f64::MAX, r: f64::MAX, out_weight: 0.0 }, 0.1)?;
                 assert_eq!(
                     drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 1).unwrap_err().code,
                     ErrorCode::Internal
@@ -2154,7 +2224,7 @@ mod rebuild_tests {
                 let b_final = load_node(txn, db, ek_b)?.unwrap();
                 assert!((b_final.x - 0.875).abs() < 1e-12);
                 assert!((b_final.r - 0.0625).abs() < 1e-12);
-                assert!(txn.get(db, &dirty_key(ek_b))?.is_none());
+                assert!(txn.get(db, &dirty_key_for_r(0.5, ek_b))?.is_none());
                 Ok(())
             })
             .unwrap();
@@ -2418,11 +2488,11 @@ mod rebuild_tests {
                         "unchanged node c must skip TAG_ORDER put"
                     );
                     assert!(
-                        !counted.puts.contains(&dirty_key(ek_c).to_vec()),
+                        !counted.puts.contains(&dirty_key_for_r(1.0, ek_c).to_vec()),
                         "already-dirty node c must skip TAG_DIRTY put"
                     );
                     assert!(
-                        !counted.dels.contains(&dirty_key(ek_c).to_vec()),
+                        !counted.dels.contains(&dirty_key_for_r(1.0, ek_c).to_vec()),
                         "still-dirty node c must skip TAG_DIRTY del"
                     );
                 }
@@ -2454,25 +2524,70 @@ mod rebuild_tests {
                 save_node(txn, db, ek_b, None, RankNode { x: 0.0, r: 0.0, out_weight: 1.0 }, 0.1)?;
                 // c has exact r == eps with a stale TAG_DIRTY entry -> must NOT be pushed and must be cleaned!
                 save_node(txn, db, ek_c, None, RankNode { x: 0.0, r: 0.1, out_weight: 1.0 }, 0.1)?;
-                txn.put(db, &dirty_key(ek_c), &[])?;
+                let dk_c_stale = dirty_key_for_r(0.1, ek_c);
+                txn.put(db, &dk_c_stale, &[])?;
                 save_node(txn, db, ek_d, None, RankNode { x: 0.0, r: 0.0, out_weight: 0.0 }, 0.1)?;
                 assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 10)?, 1);
-                assert!(txn.get(db, &dirty_key(ek_b))?.is_none(), "neighbor at exact ar == eps must not become dirty");
-                assert!(txn.get(db, &dirty_key(ek_c))?.is_none(), "stale TAG_DIRTY at exact ar == eps must be removed");
+                assert!(
+                    txn.get(db, &dirty_key_for_r(0.1, ek_b))?.is_none(),
+                    "neighbor at exact ar == eps must not become dirty"
+                );
+                assert!(txn.get(db, &dk_c_stale)?.is_none(), "stale TAG_DIRTY at exact ar == eps must be removed");
 
-                // 4. Partial-budget drain making clean neighbor newly dirty -> persisted in TAG_DIRTY
-                // (kills deleting `!` in `now_dirty && !wn.was_in_dirty_table`!).
+                // 4. Partial-budget drain: clean neighbor -> newly dirty, dirty neighbor -> moved bucket,
+                //    and dirty neighbor with <3.1% jitter -> same bucket (0 TAG_DIRTY writes/deletes).
                 txn.truncate(db)?;
                 txn.put(db, &[TAG_META], &meta.encode())?;
-                save_node(txn, db, ek_a, None, RankNode { x: 0.0, r: 1.0, out_weight: 1.0 }, 0.1)?;
+                save_node(txn, db, ek_a, None, RankNode { x: 0.0, r: 1.0, out_weight: 4.0 / 3.0 }, 0.1)?;
                 save_node(txn, db, ek_b, None, RankNode { x: 0.0, r: 0.0, out_weight: 1.0 }, 0.1)?;
                 save_node(txn, db, ek_c, None, RankNode { x: 0.0, r: 0.0, out_weight: 1.0 }, 0.1)?;
                 save_node(txn, db, ek_d, None, RankNode { x: 0.0, r: 0.0, out_weight: 0.0 }, 0.1)?;
                 assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 1)?, 1);
                 assert!(
-                    txn.get(db, &dirty_key(ek_b))?.is_some(),
+                    txn.get(db, &dirty_key_for_r(0.5, ek_b))?.is_some(),
                     "newly dirty neighbor must be persisted to TAG_DIRTY"
                 );
+
+                // Cross-bucket move on partial drain: a (-2.0) lowers b (2.0 -> 1.0), deleting old bucket 2.0 and putting 1.0.
+                txn.truncate(db)?;
+                txn.put(db, &[TAG_META], &meta.encode())?;
+                save_node(txn, db, ek_a, None, RankNode { x: 0.0, r: -2.0, out_weight: 4.0 / 3.0 }, 0.1)?;
+                save_node(txn, db, ek_b, None, RankNode { x: 0.0, r: 2.0, out_weight: 1.0 }, 0.1)?;
+                assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 1)?, 1);
+                assert!(
+                    txn.get(db, &dirty_key_for_r(2.0, ek_b))?.is_none(),
+                    "old bucket must be deleted on bucket move"
+                );
+                assert!(
+                    txn.get(db, &dirty_key_for_r(1.0, ek_b))?.is_some(),
+                    "new bucket must be inserted on bucket move"
+                );
+
+                // Same-bucket jitter on partial drain: damping=0.005, a=1.0 (> b=0.85) pushes +0.005 to b (0.85 -> 0.855,
+                // both inside [27/32, 27.5/32) = same bucket) -> 0 TAG_DIRTY writes/deletes for b.
+                txn.truncate(db)?;
+                let meta_small = RankMeta { damping: 0.005, epsilon: 0.1, node_count: 2 };
+                txn.put(db, &[TAG_META], &meta_small.encode())?;
+                save_node(txn, db, ek_a, None, RankNode { x: 0.0, r: 1.0, out_weight: 4.0 / 3.0 }, 0.1)?;
+                save_node(txn, db, ek_b, None, RankNode { x: 0.0, r: 0.85, out_weight: 1.0 }, 0.1)?;
+                assert_eq!(inv_dirty_bucket(0.85), inv_dirty_bucket(0.855));
+                {
+                    let mut counted = CountingKvMut {
+                        inner: txn,
+                        gets: std::cell::RefCell::new(Vec::new()),
+                        puts: Vec::new(),
+                        dels: Vec::new(),
+                    };
+                    assert_eq!(drain_pushes_in_txn(&mut counted, dbs, db, rel_ids, *weighted, 1)?, 1);
+                    assert!(
+                        !counted.puts.contains(&dirty_key_for_r(0.855, ek_b).to_vec()),
+                        "same-bucket jitter must skip TAG_DIRTY put"
+                    );
+                    assert!(
+                        !counted.dels.contains(&dirty_key_for_r(0.85, ek_b).to_vec()),
+                        "same-bucket jitter must skip TAG_DIRTY del"
+                    );
+                }
                 Ok(())
             })
             .unwrap();
@@ -2638,7 +2753,7 @@ mod rebuild_tests {
                 orig_d0 = Some(n0);
                 n0.r = meta.epsilon;
                 txn.put(db, &node_key(d0), &n0.encode())?;
-                txn.put(db, &dirty_key(d0), &[])?;
+                txn.put(db, &dirty_key_for_r(meta.epsilon, d0), &[])?;
                 Ok(())
             })
             .unwrap();
@@ -2651,9 +2766,11 @@ mod rebuild_tests {
             .run_maintenance_write(|txn, schema, _dbs| {
                 let def = schema.index_by_id(rank_id).unwrap();
                 let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let meta = load_meta(txn, db)?;
                 txn.put(db, &node_key(d0), &orig_d0.unwrap().encode())?;
+                txn.del(db, &dirty_key_for_r(meta.epsilon, d0))?;
                 for &ek in &keys[..18] {
-                    txn.put(db, &dirty_key(ek), &[])?;
+                    txn.put(db, &dirty_key_for_r(0.5, ek), &[])?;
                 }
                 Ok(())
             })
@@ -2667,10 +2784,10 @@ mod rebuild_tests {
                 let def = schema.index_by_id(rank_id).unwrap();
                 let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
                 for &ek in &keys[..18] {
-                    txn.del(db, &dirty_key(ek))?;
+                    txn.del(db, &dirty_key_for_r(0.5, ek))?;
                 }
                 for i in 0..18u64 {
-                    txn.put(db, &dirty_key(EntityKey(999_000 + i)), &[])?;
+                    txn.put(db, &dirty_key_for_r(0.5, EntityKey(999_000 + i)), &[])?;
                 }
                 Ok(())
             })
@@ -2679,13 +2796,37 @@ mod rebuild_tests {
         assert_eq!(m2.len(), 16, "dangling TAG_DIRTY cap must be 16: {m2:?}");
         assert!(m2.iter().all(|m| m.detail.contains("dangling dirty rank entry")));
 
-        // 3. Dirty node (`|r| > eps`) missing from TAG_DIRTY must be caught by forward coverage check.
+        // 3. 18 dirty nodes stored under the wrong quantized TAG_DIRTY bucket must be caught and capped at 16.
+        let mut orig_18 = Vec::new();
         engine
             .run_maintenance_write(|txn, schema, _dbs| {
                 let def = schema.index_by_id(rank_id).unwrap();
                 let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
                 for i in 0..18u64 {
-                    txn.del(db, &dirty_key(EntityKey(999_000 + i)))?;
+                    txn.del(db, &dirty_key_for_r(0.5, EntityKey(999_000 + i)))?;
+                }
+                for &ek in &keys[..18] {
+                    let mut n = load_node(txn, db, ek)?.expect("node");
+                    orig_18.push((ek, n));
+                    n.r = 0.5;
+                    txn.put(db, &node_key(ek), &n.encode())?;
+                    txn.put(db, &dirty_key(inv_dirty_bucket(0.5) ^ 1, ek), &[])?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let m_bucket = run_check();
+        assert_eq!(m_bucket.len(), 16, "stale dirty rank bucket cap must be 16: {m_bucket:?}");
+        assert!(m_bucket.iter().all(|m| m.detail.contains("stale dirty rank bucket")));
+
+        // 4. Dirty node (`|r| > eps`) missing from TAG_DIRTY must be caught by forward coverage check.
+        engine
+            .run_maintenance_write(|txn, schema, _dbs| {
+                let def = schema.index_by_id(rank_id).unwrap();
+                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                for &(ek, orig) in &orig_18 {
+                    txn.del(db, &dirty_key(inv_dirty_bucket(0.5) ^ 1, ek))?;
+                    txn.put(db, &node_key(ek), &orig.encode())?;
                 }
                 let meta = load_meta(txn, db)?;
                 let mut n0 = load_node(txn, db, d0)?.expect("d0 node");
@@ -2700,7 +2841,7 @@ mod rebuild_tests {
             "expected missing from TAG_DIRTY mismatch, got: {m_missing:?}"
         );
 
-        // 4. Corrupt-length key in TAG_DIRTY must be caught by check_rank.
+        // 5. Corrupt-length key in TAG_DIRTY must be caught by check_rank.
         engine
             .run_maintenance_write(|txn, schema, _dbs| {
                 let def = schema.index_by_id(rank_id).unwrap();
@@ -2799,13 +2940,14 @@ mod rebuild_tests {
                 let def = schema.index_by_id(rid).unwrap();
                 let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
                 for &ek in &rkeys[..8] {
-                    txn.put(db, &dirty_key(ek), &[])?; // stale clean entry
+                    // Place 8 stale clean entries in a higher-priority bucket than 0.5 so refill #1 hits them first.
+                    txn.put(db, &dirty_key_for_r(1.0, ek), &[])?;
                 }
                 for &ek in &rkeys[8..] {
                     let mut node = load_node(txn, db, ek)?.expect("node");
                     node.r = 0.5;
                     txn.put(db, &node_key(ek), &node.encode())?;
-                    txn.put(db, &dirty_key(ek), &[])?;
+                    txn.put(db, &dirty_key_for_r(0.5, ek), &[])?;
                 }
                 Ok(())
             })
@@ -2818,5 +2960,198 @@ mod rebuild_tests {
             vec![(0, 10), (2, 8)],
             "second refill must scan only max_pushes - pushes (8), got {refills:?}"
         );
+    }
+
+    #[test]
+    fn quantized_tag_dirty_global_gauss_southwell_bucket_stability_and_stale_cleanup() {
+        // 1. Bucket monotonicity, ~3.1% resolution, sign invariance, and key parser round-trip.
+        assert!(inv_dirty_bucket(10.0) < inv_dirty_bucket(1.03125));
+        assert!(inv_dirty_bucket(1.03125) < inv_dirty_bucket(1.0));
+        assert!(inv_dirty_bucket(1.0) < inv_dirty_bucket(0.5));
+        assert!(inv_dirty_bucket(0.5) < inv_dirty_bucket(0.15));
+        assert!(inv_dirty_bucket(0.15) < inv_dirty_bucket(1e-6));
+        assert_eq!(inv_dirty_bucket(-0.75), inv_dirty_bucket(0.75));
+        assert_eq!(inv_dirty_bucket(1.0), inv_dirty_bucket(1.01)); // < 3.1% stays in same bucket
+        let dk = dirty_key_for_r(0.5, EntityKey(42));
+        assert_eq!(parse_dirty_key(&dk).unwrap(), (inv_dirty_bucket(0.5), EntityKey(42)));
+        assert_eq!(parse_dirty_key(&[TAG_DIRTY, 1, 2]).unwrap_err().code, ErrorCode::Corrupted);
+
+        // 2. Global Gauss-Southwell partial drain: 100 isolated nodes where low EntityKeys d0..d89
+        //    have tiny residual `2e-6` while high EntityKeys d90..d99 have huge residual `1.0`.
+        //    A single 10-push chunk MUST drain all 10 high-residual nodes first (not d0..d9!).
+        let engine = open_rank_test_sim("/sim-rank-quantized-global-gs");
+        let ops: Vec<WireOp> = (0..100)
+            .map(|i| WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some(format!("q{i}")),
+                fields: vec![("name".into(), CanonicalValue::String(format!("q{i}")))],
+            })
+            .collect();
+        engine.execute_batch(&ops).unwrap();
+        let rank_id = engine.schema().indexes.iter().find(|i| i.name == "r").unwrap().id;
+        flush_rank(&engine, rank_id).unwrap();
+
+        let mut keys: Vec<EntityKey> =
+            (0..100).map(|i| engine.get_row(&format!("q{i}")).unwrap().unwrap().key).collect();
+        keys.sort_unstable();
+        let mut orig_x = Vec::with_capacity(100);
+        engine
+            .run_maintenance_write(|txn, schema, _dbs| {
+                let def = schema.index_by_id(rank_id).unwrap();
+                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let meta = load_meta(txn, db)?;
+                for (i, &ek) in keys.iter().enumerate() {
+                    let mut n = load_node(txn, db, ek)?.expect("node");
+                    let prev = n;
+                    orig_x.push(n.x);
+                    n.r = if i < 90 { meta.epsilon * 2.0 } else { 1.0 };
+                    save_node(txn, db, ek, Some(prev), n, meta.epsilon)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(drain_rank_chunk(&engine, rank_id, 10).unwrap(), 10);
+        engine
+            .run_maintenance_write(|txn, schema, dbs| {
+                let def = schema.index_by_id(rank_id).unwrap();
+                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let meta = load_meta(txn, db)?;
+                for (i, &ek) in keys.iter().enumerate() {
+                    let n = load_node(txn, db, ek)?.expect("node");
+                    if i < 90 {
+                        assert_eq!(n.x, orig_x[i], "low-EntityKey tiny residual q{i} must wait behind hubs");
+                        assert_eq!(n.r, meta.epsilon * 2.0);
+                    } else {
+                        assert!((n.x - (orig_x[i] + 1.0)).abs() < 1e-12, "high-EntityKey hub q{i} must drain first");
+                        assert_eq!(n.r, 0.0);
+                    }
+                }
+                let IndexKind::Rank { relations, weighted } = &def.kind else { unreachable!() };
+                let issues = check_rank(
+                    txn,
+                    dbs,
+                    Some(db),
+                    rank_id,
+                    &def.name,
+                    RankSpec { type_id: def.type_id, relations, weighted: *weighted },
+                )?;
+                // Only ZLG residual invariant diffs are expected because we manually perturbed r above;
+                // TAG_DIRTY itself must have 0 bucket/coverage/dangling/spurious mismatches!
+                assert!(
+                    issues.iter().all(|m| !m.detail.contains("dirty") && !m.detail.contains("TAG_DIRTY")),
+                    "unexpected TAG_DIRTY mismatches after quantized partial drain: {issues:?}"
+                );
+
+                // 3. Bucket-move, x-update order_key move, |r|==eps -> same-bucket dirty via `save_node`,
+                //    duplicate stale bucket cleanup in `seed_from_dirty`, and `u64::MAX` rollover.
+                let ek = keys[0];
+                let n0 = load_node(txn, db, ek)?.unwrap();
+                let n1 = RankNode { x: n0.x + 1.0, r: 1.0, ..n0 };
+                save_node(txn, db, ek, Some(n0), n1, meta.epsilon)?;
+                assert!(txn.get(db, &order_key(n0.x, ek))?.is_none(), "old order_key must be deleted when x changes");
+                assert!(txn.get(db, &order_key(n1.x, ek))?.is_some(), "new order_key must be inserted when x changes");
+                assert!(txn.get(db, &dirty_key_for_r(meta.epsilon * 2.0, ek))?.is_none());
+                assert!(txn.get(db, &dirty_key_for_r(1.0, ek))?.is_some());
+
+                // Clean at exact `|r| == eps` -> dirty at `eps * 1.005` (same 3.1% bucket as `eps`) via `save_node`.
+                let ek_eps = keys[1];
+                let ne0 = load_node(txn, db, ek_eps)?.unwrap();
+                let ne_clean = RankNode { r: meta.epsilon, ..ne0 };
+                save_node(txn, db, ek_eps, Some(ne0), ne_clean, meta.epsilon)?;
+                assert!(txn.get(db, &dirty_key_for_r(meta.epsilon, ek_eps))?.is_none());
+                let r_just_dirty = meta.epsilon * 1.005;
+                assert_eq!(inv_dirty_bucket(meta.epsilon), inv_dirty_bucket(r_just_dirty));
+                let ne_dirty = RankNode { r: r_just_dirty, ..ne_clean };
+                save_node(txn, db, ek_eps, Some(ne_clean), ne_dirty, meta.epsilon)?;
+                assert!(
+                    txn.get(db, &dirty_key_for_r(r_just_dirty, ek_eps))?.is_some(),
+                    "save_node from |r|==eps to same-bucket dirty must insert TAG_DIRTY"
+                );
+
+                // Same-bucket jitter (1.0 -> 1.01) keeps the exact same TAG_DIRTY key.
+                let n2 = RankNode { r: 1.01, ..n1 };
+                save_node(txn, db, ek, Some(n1), n2, meta.epsilon)?;
+                assert!(txn.get(db, &dirty_key_for_r(1.0, ek))?.is_some());
+
+                // Extra stale bucket for `ek` + dangling `EntityKey(u64::MAX)` ahead of `ek` are both cleaned.
+                let b_max = inv_dirty_bucket(2.0);
+                let max_ek_key = dirty_key(b_max, EntityKey(u64::MAX));
+                let dup_ek_key = dirty_key(inv_dirty_bucket(0.25), ek);
+                txn.put(db, &max_ek_key, &[])?;
+                txn.put(db, &dup_ek_key, &[])?;
+                // Drain enough pushes to scan past `max_ek_key` -> `ek` (bucket 1.0) -> `dup_ek_key` (bucket 0.25).
+                assert!(drain_pushes_in_txn(txn, dbs, db, relations, *weighted, 200)? >= 90);
+                assert!(txn.get(db, &max_ek_key)?.is_none(), "u64::MAX rollover stray key must be cleaned");
+                assert!(txn.get(db, &dup_ek_key)?.is_none(), "duplicate stale bucket key must be cleaned");
+                Ok(())
+            })
+            .unwrap();
+
+        // 4. Re-dirtying an already-loaded node back into its original bucket across a `seed_from_dirty` refill:
+        //    `ra` (1.0) cancels `rb` (-0.99, bucket B) to 0.0 during refill #1; refill #2 visits `(B, rb)` where
+        //    `existing == bucket` (must NOT add `(B, rb)` to `stale_dirty`!); refill #3 pushes `rc` (0.99) -> `rb`
+        //    back to `0.9801` (same bucket B). At writeback, `(B, rb)` must still exist in TAG_DIRTY!
+        let eng_redirty = open_rank_test_sim("/sim-rank-same-bucket-redirty");
+        eng_redirty
+            .execute_batch(&[
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("ra".into()),
+                    fields: vec![("name".into(), CanonicalValue::String("ra".into()))],
+                },
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("rb".into()),
+                    fields: vec![("name".into(), CanonicalValue::String("rb".into()))],
+                },
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("rc".into()),
+                    fields: vec![("name".into(), CanonicalValue::String("rc".into()))],
+                },
+                WireOp::Link {
+                    source: EntityTarget::ExternalId("ra".into()),
+                    rel_kind: "refs".into(),
+                    target: EntityTarget::ExternalId("rb".into()),
+                    weight: None,
+                    info: None,
+                },
+                WireOp::Link {
+                    source: EntityTarget::ExternalId("rc".into()),
+                    rel_kind: "refs".into(),
+                    target: EntityTarget::ExternalId("rb".into()),
+                    weight: None,
+                    info: None,
+                },
+            ])
+            .unwrap();
+        let r_id = eng_redirty.schema().indexes.iter().find(|i| i.name == "r").unwrap().id;
+        eng_redirty
+            .run_maintenance_write(|txn, schema, dbs| {
+                let def = schema.index_by_id(r_id).unwrap();
+                let IndexKind::Rank { relations, weighted } = &def.kind else { unreachable!() };
+                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let ek_a = EntityKey(u64::from_le_bytes(txn.get(dbs.ext_id, b"ra")?.unwrap().try_into().unwrap()));
+                let ek_b = EntityKey(u64::from_le_bytes(txn.get(dbs.ext_id, b"rb")?.unwrap().try_into().unwrap()));
+                let ek_c = EntityKey(u64::from_le_bytes(txn.get(dbs.ext_id, b"rc")?.unwrap().try_into().unwrap()));
+                assert!(ek_b < ek_c);
+                assert_eq!(inv_dirty_bucket(0.995), inv_dirty_bucket(0.995 * 0.995));
+                txn.truncate(db)?;
+                let meta = RankMeta { damping: 0.995, epsilon: 0.1, node_count: 3 };
+                txn.put(db, &[TAG_META], &meta.encode())?;
+                save_node(txn, db, ek_a, None, RankNode { x: 0.0, r: 1.0, out_weight: 1.0 }, 0.1)?;
+                save_node(txn, db, ek_b, None, RankNode { x: 0.0, r: -0.995, out_weight: 0.0 }, 0.1)?;
+                save_node(txn, db, ek_c, None, RankNode { x: 0.0, r: 0.995, out_weight: 1.0 }, 0.1)?;
+                // 1 dangling key ahead of `ra` so refill #1 (limit=2) reads only `[dangling, ra]`.
+                txn.put(db, &dirty_key_for_r(2.0, EntityKey(999_999)), &[])?;
+                assert_eq!(drain_pushes_in_txn(txn, dbs, db, relations, *weighted, 2)?, 2);
+                assert!(
+                    txn.get(db, &dirty_key_for_r(0.995 * 0.995, ek_b))?.is_some(),
+                    "re-dirtied node returning to its original bucket must stay in TAG_DIRTY"
+                );
+                Ok(())
+            })
+            .unwrap();
     }
 }
