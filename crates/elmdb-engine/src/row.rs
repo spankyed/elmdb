@@ -127,11 +127,26 @@ impl RowHeaderRef<'_> {
     }
 }
 
+/// Zero-copy borrowed scalar value directly over canonical binary bytes (no `ArrayRaw`/`ObjectRaw`
+/// states, making [`DecodedFieldRef::into_owned`] total and panic-free).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ScalarRef<'a> {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Timestamp { ms: i64, ns: u32 },
+    EntityRef(u64),
+    DanglingRef(&'a str),
+    String(&'a str),
+    Bytes(&'a [u8]),
+}
+
 /// Zero-copy or owned decoded field value returned by `PackedRowRef::get_field_ref`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DecodedFieldRef<'a> {
     /// Borrowed directly from the mmap row slice (uncompressed inline scalar field, zero heap allocation).
-    Borrowed(ValueRef<'a>),
+    Borrowed(ScalarRef<'a>),
     /// Owned value (decompressed zstd inline field, out-of-line blob, or nested array/object).
     Owned(CanonicalValue),
 }
@@ -141,20 +156,16 @@ impl DecodedFieldRef<'_> {
     pub fn into_owned(self) -> CanonicalValue {
         match self {
             Self::Owned(v) => v,
-            Self::Borrowed(vr) => match vr {
-                ValueRef::Null => CanonicalValue::Null,
-                ValueRef::Bool(b) => CanonicalValue::Bool(b),
-                ValueRef::Int(i) => CanonicalValue::Int(i),
-                ValueRef::Float(f) => CanonicalValue::Float(f),
-                ValueRef::Timestamp { ms, ns } => CanonicalValue::Timestamp { ms, ns },
-                ValueRef::EntityRef(k) => CanonicalValue::EntityRef(k),
-                ValueRef::DanglingRef(s) => CanonicalValue::DanglingRef(s.to_owned()),
-                ValueRef::String(s) => CanonicalValue::String(s.to_owned()),
-                ValueRef::Bytes(b) => CanonicalValue::Bytes(b.to_vec()),
-                // `decode_inline_field_ref` materializes nested Array/Object directly via `decode_value`.
-                ValueRef::ArrayRaw(_) | ValueRef::ObjectRaw(_) => {
-                    unreachable!("ArrayRaw/ObjectRaw are always decoded as DecodedFieldRef::Owned")
-                }
+            Self::Borrowed(sr) => match sr {
+                ScalarRef::Null => CanonicalValue::Null,
+                ScalarRef::Bool(b) => CanonicalValue::Bool(b),
+                ScalarRef::Int(i) => CanonicalValue::Int(i),
+                ScalarRef::Float(f) => CanonicalValue::Float(f),
+                ScalarRef::Timestamp { ms, ns } => CanonicalValue::Timestamp { ms, ns },
+                ScalarRef::EntityRef(k) => CanonicalValue::EntityRef(k),
+                ScalarRef::DanglingRef(s) => CanonicalValue::DanglingRef(s.to_owned()),
+                ScalarRef::String(s) => CanonicalValue::String(s.to_owned()),
+                ScalarRef::Bytes(b) => CanonicalValue::Bytes(b.to_vec()),
             },
         }
     }
@@ -233,18 +244,6 @@ pub(crate) fn extra_maps_identical_repr(
     a.len() == b.len() && a.iter().zip(b.iter()).all(|((k1, v1), (k2, v2))| k1 == k2 && v1.identical_repr(v2))
 }
 
-/// Returns `true` if `fid` (or spilled `ExtraFields` when `fid == EXTRA_BLOB_FIELD_ID`) has the
-/// exact same wire representation in `old` and `next` (not merely unified numeric equality).
-pub(crate) fn blob_unchanged(old: &PackedRow, next: &PackedRow, fid: FieldId) -> bool {
-    if fid == EXTRA_BLOB_FIELD_ID {
-        return extra_maps_identical_repr(&old.extra, &next.extra);
-    }
-    match (old.fields.get(&fid), next.fields.get(&fid)) {
-        (Some(a), Some(b)) => a.identical_repr(b),
-        _ => false,
-    }
-}
-
 fn encode_extra_map(extra: &BTreeMap<String, CanonicalValue>) -> Result<Vec<u8>> {
     let mut extra_buf = Vec::new();
     let extra_cnt = u32::try_from(extra.len())
@@ -317,10 +316,16 @@ fn parse_old_field_spans<'a>(old_ref: PackedRowRef<'a>) -> Result<Vec<OldFieldSp
             next_inline_off = val_off;
         }
     }
+    if next_inline_off != old_ref.values_base {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "gap or trailing bytes before inline field payload"));
+    }
 
     let mut spans = Vec::with_capacity(count);
     for (fid, fflags, val_off, end) in entries {
         if (fflags & FIELD_FLAG_BLOB) != 0 {
+            if !old_ref.header.has_blobs() {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "FIELD_FLAG_BLOB set without row FLAG_HAS_BLOBS"));
+            }
             spans.push(OldFieldSpan { fid, fflags, raw_stored: &[], orig_len: val_off });
         } else {
             let raw_stored = old_ref
@@ -334,7 +339,7 @@ fn parse_old_field_spans<'a>(old_ref: PackedRowRef<'a>) -> Result<Vec<OldFieldSp
                 let expected_len = 8usize
                     .checked_add(comp)
                     .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "compressed field length overflow"))?;
-                if expected_len != raw_stored.len() || orig > INLINE_BLOB_THRESHOLD {
+                if comp == 0 || expected_len != raw_stored.len() || orig > INLINE_BLOB_THRESHOLD {
                     return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid compressed field span in PackedRow"));
                 }
                 orig
@@ -371,7 +376,7 @@ enum ExtraPlan<'a> {
     None,
     Fresh(Vec<u8>),
     ReuseInline { stored: &'a [u8], zstd: bool },
-    ReuseSpilled(Vec<u8>),
+    ReuseSpilled,
 }
 
 /// Encodes `row` into hybrid packed-row bytes + spilled `blobs` payloads.
@@ -384,8 +389,10 @@ pub fn encode_row(row: &PackedRow) -> Result<EncodedRow> {
 /// spilled blobs from `reuse = Some((old_raw_bytes, old_decoded_row))` without re-encoding or
 /// recompressing unchanged values.
 ///
+/// Precondition: when `reuse` is `Some((old_raw, old_row))`, `old_raw` must be the valid encoded
+/// representation of `old_row` (guaranteed by `commit.rs::load_packed_row` + `write_row_and_blobs`).
 /// The emitted `row_bytes` and `blob_field_ids` are bit-for-bit identical to [`encode_row`].
-pub fn encode_row_with_reuse(row: &PackedRow, reuse: Option<(&[u8], &PackedRow)>) -> Result<EncodedRow> {
+pub(crate) fn encode_row_with_reuse(row: &PackedRow, reuse: Option<(&[u8], &PackedRow)>) -> Result<EncodedRow> {
     if row.header.ext_id.is_empty() || row.header.ext_id.len() > MAX_EXT_ID_BYTES {
         return Err(ElmdbError::new(
             ErrorCode::InvalidArgument,
@@ -426,7 +433,7 @@ pub fn encode_row_with_reuse(row: &PackedRow, reuse: Option<(&[u8], &PackedRow)>
             }
             if let Some(span) = spans.get(old_span_idx)
                 && span.fid == fid
-                && blob_unchanged(old_row, row, fid)
+                && old_row.fields.get(&fid).is_some_and(|ov| ov.identical_repr(val))
             {
                 reused = Some(match span.fflags {
                     0 => FieldPayload::ReuseInlineRaw(span.raw_stored),
@@ -462,40 +469,50 @@ pub fn encode_row_with_reuse(row: &PackedRow, reuse: Option<(&[u8], &PackedRow)>
     let mut extra_spilled = false;
     let extra_plan = if row.extra.is_empty() {
         ExtraPlan::None
-    } else if let Some((old_ref, old_row, _)) = &old_ctx
-        && blob_unchanged(old_row, row, EXTRA_BLOB_FIELD_ID)
-    {
-        if !old_ref.header.extra_spilled()
-            && let Some(old_extra_slice) = old_ref.inline_extra
-        {
-            let zstd = old_ref.header.extra_zstd();
-            let orig_len = if zstd {
-                ByteCursor::new(old_extra_slice).read_u32("truncated compressed ExtraFields header")? as usize
-            } else {
-                old_extra_slice.len()
-            };
-            if orig_len > INLINE_BLOB_THRESHOLD {
-                return Err(ElmdbError::new(ErrorCode::Corrupted, "inline ExtraFields exceeds 4 KiB threshold"));
-            }
-            inline_total = inline_total.saturating_add(orig_len);
-            ExtraPlan::ReuseInline { stored: old_extra_slice, zstd }
-        } else {
-            let extra_buf = encode_extra_map(&row.extra)?;
-            if extra_buf.len() > INLINE_BLOB_THRESHOLD {
-                extra_spilled = true;
-            } else {
-                inline_total = inline_total.saturating_add(extra_buf.len());
-            }
-            ExtraPlan::ReuseSpilled(extra_buf)
-        }
     } else {
-        let extra_buf = encode_extra_map(&row.extra)?;
-        if extra_buf.len() > INLINE_BLOB_THRESHOLD {
-            extra_spilled = true;
+        let reused = if let Some((old_ref, old_row, _)) = &old_ctx
+            && extra_maps_identical_repr(&old_row.extra, &row.extra)
+        {
+            if !old_ref.header.extra_spilled()
+                && let Some(old_extra_slice) = old_ref.inline_extra
+            {
+                let zstd = old_ref.header.extra_zstd();
+                let orig_len = if zstd {
+                    if old_extra_slice.len() <= 4 {
+                        return Err(ElmdbError::new(ErrorCode::Corrupted, "empty compressed ExtraFields payload"));
+                    }
+                    ByteCursor::new(old_extra_slice).read_u32("truncated compressed ExtraFields header")? as usize
+                } else {
+                    old_extra_slice.len()
+                };
+                if orig_len > INLINE_BLOB_THRESHOLD {
+                    return Err(ElmdbError::new(ErrorCode::Corrupted, "inline ExtraFields exceeds 4 KiB threshold"));
+                }
+                inline_total = inline_total.saturating_add(orig_len);
+                Some(ExtraPlan::ReuseInline { stored: old_extra_slice, zstd })
+            } else if old_ref.header.extra_spilled() {
+                // Spilled `ExtraFields` always exceeds `INLINE_BLOB_THRESHOLD` (4 KiB), so when unchanged
+                // it always remains spilled — zero serialization, zero allocation, zero zstd!
+                extra_spilled = true;
+                Some(ExtraPlan::ReuseSpilled)
+            } else {
+                None
+            }
         } else {
-            inline_total = inline_total.saturating_add(extra_buf.len());
+            None
+        };
+        match reused {
+            Some(plan) => plan,
+            None => {
+                let extra_buf = encode_extra_map(&row.extra)?;
+                if extra_buf.len() > INLINE_BLOB_THRESHOLD {
+                    extra_spilled = true;
+                } else {
+                    inline_total = inline_total.saturating_add(extra_buf.len());
+                }
+                ExtraPlan::Fresh(extra_buf)
+            }
         }
-        ExtraPlan::Fresh(extra_buf)
     };
 
     // 3. Enforce 16 KiB total inline row cap by spilling largest inline declared fields first.
@@ -525,7 +542,7 @@ pub fn encode_row_with_reuse(row: &PackedRow, reuse: Option<(&[u8], &PackedRow)>
     let inline_extra_stored: Vec<u8> = if extra_spilled {
         blob_field_ids.push(EXTRA_BLOB_FIELD_ID);
         match extra_plan {
-            ExtraPlan::ReuseSpilled(_) => {
+            ExtraPlan::ReuseSpilled => {
                 // Already present unchanged in `dbs.blobs` under `EXTRA_BLOB_FIELD_ID`.
             }
             ExtraPlan::Fresh(buf) => {
@@ -538,12 +555,12 @@ pub fn encode_row_with_reuse(row: &PackedRow, reuse: Option<(&[u8], &PackedRow)>
         Vec::new()
     } else {
         match extra_plan {
-            ExtraPlan::None => Vec::new(),
+            ExtraPlan::None | ExtraPlan::ReuseSpilled => Vec::new(),
             ExtraPlan::ReuseInline { stored, zstd } => {
                 extra_zstd = zstd;
                 stored.to_vec()
             }
-            ExtraPlan::Fresh(extra_buf) | ExtraPlan::ReuseSpilled(extra_buf) => {
+            ExtraPlan::Fresh(extra_buf) => {
                 if extra_buf.len() >= FIELD_ZSTD_THRESHOLD
                     && let Some(compressed) = compress_zstd_level1(&extra_buf)
                     && should_store_zstd(extra_buf.len(), compressed.len(), 4)
@@ -880,6 +897,9 @@ fn inline_extra_bounds(flags: u16, payload: &[u8], dir_end: usize) -> Result<(us
             .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated ExtraFields length"))?;
         let mut ecur = ByteCursor::new(extra_tail);
         let extra_len = ecur.read_u32("truncated ExtraFields length")? as usize;
+        if extra_len == 0 {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "empty inline ExtraFields payload"));
+        }
         let extra_slice = ecur.take(extra_len, "truncated ExtraFields payload")?;
         let values_base = dir_end
             .checked_add(ecur.pos)
@@ -917,13 +937,22 @@ fn decode_inline_field_ref<'a>(
         Ok((DecodedFieldRef::Owned(val), cur.pos))
     } else {
         let (vr, consumed) = decode_value_ref(val_slice)?;
-        match vr {
+        let scalar = match vr {
+            ValueRef::Null => ScalarRef::Null,
+            ValueRef::Bool(b) => ScalarRef::Bool(b),
+            ValueRef::Int(i) => ScalarRef::Int(i),
+            ValueRef::Float(f) => ScalarRef::Float(f),
+            ValueRef::Timestamp { ms, ns } => ScalarRef::Timestamp { ms, ns },
+            ValueRef::EntityRef(k) => ScalarRef::EntityRef(k),
+            ValueRef::DanglingRef(s) => ScalarRef::DanglingRef(s),
+            ValueRef::String(s) => ScalarRef::String(s),
+            ValueRef::Bytes(b) => ScalarRef::Bytes(b),
             ValueRef::ArrayRaw(_) | ValueRef::ObjectRaw(_) => {
                 let (val, full_consumed) = decode_value(val_slice)?;
-                Ok((DecodedFieldRef::Owned(val), full_consumed))
+                return Ok((DecodedFieldRef::Owned(val), full_consumed));
             }
-            scalar => Ok((DecodedFieldRef::Borrowed(scalar), consumed)),
-        }
+        };
+        Ok((DecodedFieldRef::Borrowed(scalar), consumed))
     }
 }
 
@@ -1301,20 +1330,22 @@ impl PackedEdge {
 
 trait FieldMapAccess {
     type Value;
-    fn take_id(&mut self, id: FieldId) -> Option<Self::Value>;
+    /// Iterates present `(FieldId, Value)` entries in strictly descending `FieldId` order so the
+    /// first archived field encountered in any archived-name group is automatically the winner.
+    fn into_entries_rev(self) -> impl Iterator<Item = (FieldId, Self::Value)>;
 }
 
 impl FieldMapAccess for BTreeMap<FieldId, CanonicalValue> {
     type Value = CanonicalValue;
-    fn take_id(&mut self, id: FieldId) -> Option<CanonicalValue> {
-        self.remove(&id)
+    fn into_entries_rev(self) -> impl Iterator<Item = (FieldId, CanonicalValue)> {
+        self.into_iter().rev()
     }
 }
 
 impl<'a> FieldMapAccess for &'a BTreeMap<FieldId, CanonicalValue> {
     type Value = &'a CanonicalValue;
-    fn take_id(&mut self, id: FieldId) -> Option<&'a CanonicalValue> {
-        self.get(&id)
+    fn into_entries_rev(self) -> impl Iterator<Item = (FieldId, &'a CanonicalValue)> {
+        self.iter().rev().map(|(&fid, v)| (fid, v))
     }
 }
 
@@ -1365,10 +1396,11 @@ impl<'a> ExtraMapAccess for &'a BTreeMap<String, CanonicalValue> {
 /// and `visit_resolved_row_fields_owned`.
 ///
 /// Precedence: **Active Declared (exclusively owns its name) > Extra > Archived Declared (highest `FieldId`)**.
-/// Emits only winning `(name, value)` pairs — shadowed archived or extra values are never emitted.
+/// Runs in true `O(present_fields + extra_fields)` time via dense `FieldId` array indexing and
+/// descending `FieldId` iteration — independent of total schema field count.
 fn visit_resolved_fields_impl<FMap, EMap, V, E>(
     tdef: &TypeDef,
-    mut packed_fields: FMap,
+    packed_fields: FMap,
     extra: EMap,
     mut emit: impl FnMut(String, V) -> std::result::Result<(), E>,
 ) -> std::result::Result<(), E>
@@ -1377,41 +1409,55 @@ where
     EMap: ExtraMapAccess<Value = V>,
 {
     let lookup = tdef.field_lookup();
-    // Tier 3 (lowest): Archived declared fields (highest `FieldId` wins). `lookup.archived_groups`
-    // excludes names owned by active fields and pre-sorts each group descending by `FieldId`, so
-    // the first present field in each group is the sole archived winner in O(present_fields).
-    for group in &lookup.archived_groups {
-        let Some(&first_idx) = group.first() else {
+    let fields = tdef.fields();
+    // Inline 64-group bitmask covers <= 64 archived field names with zero heap allocation;
+    // `seen_hi` is pre-sized once only when a type has > 64 distinct archived field names.
+    let mut seen_lo = 0u64;
+    let hi_words = lookup.archived_group_count().saturating_sub(64).div_ceil(64);
+    let mut seen_hi: Vec<u64> = vec![0u64; hi_words];
+
+    for (fid, v) in packed_fields.into_entries_rev() {
+        let Some(idx) = lookup.index_by_id(fid) else {
             continue;
         };
-        let Some(first_def) = tdef.fields.get(first_idx) else {
+        let Some(fdef) = fields.get(idx) else {
             continue;
         };
-        if extra.contains_name(&first_def.name) {
-            continue;
-        }
-        for &idx in group {
-            if let Some(fdef) = tdef.fields.get(idx)
-                && let Some(v) = packed_fields.take_id(fdef.id)
-            {
+        if !fdef.archived {
+            // Tier 1 (highest): Active declared field.
+            emit(fdef.name.clone(), v)?;
+        } else if let Some(gid) = lookup.archived_group_of(fid) {
+            // Tier 3 (lowest): Archived declared field not shadowed by an active field.
+            if extra.contains_name(&fdef.name) {
+                continue;
+            }
+            let already_seen = if gid < 64 {
+                let bit = 1u64 << gid;
+                let was = (seen_lo & bit) != 0;
+                seen_lo |= bit;
+                was
+            } else {
+                let word = (gid as usize - 64) / 64;
+                let bit = 1u64 << (gid & 63);
+                if let Some(slot) = seen_hi.get_mut(word) {
+                    let was = (*slot & bit) != 0;
+                    *slot |= bit;
+                    was
+                } else {
+                    false
+                }
+            };
+            if !already_seen {
                 emit(fdef.name.clone(), v)?;
-                break;
             }
         }
     }
+
     // Tier 2: Extra fields (override archived fields of the same name; excluded if an active
     // declared field owns the name).
     for (k, v) in extra.into_entries() {
         if !lookup.active_by_name.contains_key(EMap::key_str(&k)) {
             emit(EMap::key_into_string(k), v)?;
-        }
-    }
-    // Tier 1 (highest): Active declared fields.
-    for &idx in &lookup.active_indices {
-        if let Some(fdef) = tdef.fields.get(idx)
-            && let Some(v) = packed_fields.take_id(fdef.id)
-        {
-            emit(fdef.name.clone(), v)?;
         }
     }
     Ok(())
@@ -1465,8 +1511,9 @@ pub fn resolve_row_fields(tdef: &TypeDef, packed: &PackedRow) -> BTreeMap<String
 /// (`Active Declared > Extra > Archived Declared (highest FieldId)`).
 pub fn resolve_single_field(tdef: &TypeDef, packed: &PackedRow, name: &str) -> Option<CanonicalValue> {
     let lookup = tdef.field_lookup();
+    let fields = tdef.fields();
     if let Some(&idx) = lookup.active_by_name.get(name) {
-        return tdef.fields.get(idx).and_then(|fdef| packed.fields.get(&fdef.id).cloned());
+        return fields.get(idx).and_then(|fdef| packed.fields.get(&fdef.id).cloned());
     }
     if let Some(v) = packed.extra.get(name) {
         return Some(v.clone());
@@ -1475,7 +1522,7 @@ pub fn resolve_single_field(tdef: &TypeDef, packed: &PackedRow, name: &str) -> O
         .archived_by_name
         .get(name)?
         .iter()
-        .find_map(|&idx| tdef.fields.get(idx).and_then(|fdef| packed.fields.get(&fdef.id).cloned()))
+        .find_map(|&idx| fields.get(idx).and_then(|fdef| packed.fields.get(&fdef.id).cloned()))
 }
 
 pub fn make_trashed_flags(trashed: bool) -> u16 {
@@ -2022,10 +2069,16 @@ mod tests {
             nullable: true,
             archived,
         };
-        let tdef = TypeDef {
-            id: TypeId(1),
-            name: "Item".into(),
-            fields: vec![
+        let tdef = TypeDef::new(
+            TypeId(1),
+            "Item".into(),
+            false,
+            true,
+            None,
+            false,
+            None,
+            13,
+            vec![
                 mk_fdef(1, "s", false),
                 mk_fdef(2, "unset_active", false),
                 mk_fdef(3, "s", true),
@@ -2039,14 +2092,7 @@ mod tests {
                 mk_fdef(11, "unset_active_no_extra", false),
                 mk_fdef(12, "unset_active_no_extra", true),
             ],
-            next_field_id: 13,
-            archived: false,
-            additional_fields: true,
-            short_code: None,
-            change_order: false,
-            declared_by: None,
-            field_cache: Default::default(),
-        };
+        );
 
         let mut fields = BTreeMap::new();
         fields.insert(FieldId(1), CanonicalValue::String("active-s".into()));
@@ -2331,18 +2377,17 @@ mod tests {
         };
         // Higher archived FieldId(8) precedes lower archived FieldId(7) in `tdef.fields`,
         // plus an unrelated higher archived FieldId(9) ("other") to guard `fdef.archived && fdef.name == name`.
-        let tdef = TypeDef {
-            id: TypeId(1),
-            name: "Doc".into(),
-            fields: vec![mk_fdef(9, "other", true), mk_fdef(8, "dup", true), mk_fdef(7, "dup", true)],
-            next_field_id: 10,
-            archived: false,
-            additional_fields: true,
-            short_code: None,
-            change_order: false,
-            declared_by: None,
-            field_cache: Default::default(),
-        };
+        let tdef = TypeDef::new(
+            TypeId(1),
+            "Doc".into(),
+            false,
+            true,
+            None,
+            false,
+            None,
+            10,
+            vec![mk_fdef(9, "other", true), mk_fdef(8, "dup", true), mk_fdef(7, "dup", true)],
+        );
         let fields = BTreeMap::from([
             (FieldId(7), CanonicalValue::EntityRef(777)),
             (FieldId(8), CanonicalValue::String("high".into())),
@@ -2778,20 +2823,117 @@ mod tests {
             ErrorCode::Corrupted
         );
 
-        // 2. `ReuseSpilled` extra of exact length 4096 (`INLINE_BLOB_THRESHOLD`) must un-spill inline (kills `> -> >=`).
-        let mut spilled_4k_extra_row = PackedRow { header: mk_hdr(), fields: BTreeMap::new(), extra: exact_4k_extra };
-        let mut fake_spilled = encode_row(&PackedRow {
+        // 2. Unchanged spilled extra (> 4 KiB) reuses blob with zero re-serialization (`blobs.is_empty()`),
+        //    and mismatched `old_raw` lacking `FLAG_HAS_EXTRA` safely falls back to `ExtraPlan::Fresh`.
+        let mut spilled_extra_row = PackedRow {
             header: mk_hdr(),
-            fields: BTreeMap::new(),
+            fields: BTreeMap::from([(FieldId(1), CanonicalValue::Int(1))]),
             extra: BTreeMap::from([("k".into(), CanonicalValue::String("e".repeat(5000)))]),
+        };
+        let enc_spilled = encode_row(&spilled_extra_row).unwrap();
+        assert_eq!(enc_spilled.blob_field_ids, vec![EXTRA_BLOB_FIELD_ID]);
+        let mut patched_spilled = spilled_extra_row.clone();
+        patched_spilled.fields.insert(FieldId(1), CanonicalValue::Int(2));
+        let reused_spilled =
+            encode_row_with_reuse(&patched_spilled, Some((&enc_spilled.row_bytes, &spilled_extra_row))).unwrap();
+        assert_eq!(reused_spilled.blob_field_ids, vec![EXTRA_BLOB_FIELD_ID]);
+        assert!(reused_spilled.blobs.is_empty(), "unchanged spilled extra must not re-compress or re-emit blob");
+        assert_eq!(reused_spilled.row_bytes, encode_row(&patched_spilled).unwrap().row_bytes);
+
+        // Mismatched `old_raw` (no FLAG_HAS_EXTRA) while `old.extra == next.extra` (non-empty) must fall back to Fresh.
+        let no_extra_raw = encode_row(&PackedRow {
+            header: mk_hdr(),
+            fields: BTreeMap::from([(FieldId(1), CanonicalValue::Int(1))]),
+            extra: BTreeMap::new(),
         })
         .unwrap();
-        // Reuse the spilled-extra row header/flags while `old.extra == next.extra` has exact 4096 encoded bytes:
-        let unspilled_4k_extra =
-            encode_row_with_reuse(&spilled_4k_extra_row, Some((&fake_spilled.row_bytes, &spilled_4k_extra_row)))
-                .unwrap();
-        assert!(unspilled_4k_extra.blob_field_ids.is_empty(), "4096-byte ReuseSpilled extra must un-spill inline");
-        assert_eq!(unspilled_4k_extra.row_bytes, encode_row(&spilled_4k_extra_row).unwrap().row_bytes);
+        let fallback_extra =
+            encode_row_with_reuse(&spilled_extra_row, Some((&no_extra_raw.row_bytes, &spilled_extra_row))).unwrap();
+        assert_eq!(fallback_extra.blob_field_ids, vec![EXTRA_BLOB_FIELD_ID]);
+        assert_eq!(fallback_extra.blobs.len(), 1, "Fresh fallback must emit spilled extra blob");
+        assert_eq!(fallback_extra.row_bytes, enc_spilled.row_bytes);
+
+        // Inline `extra_len == 0` -> Corrupted (kills `extra_len == 0` guard).
+        let mut zero_len_extra = enc_4k.row_bytes.clone();
+        zero_len_extra[payload_off + 16..payload_off + 20].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            encode_row_with_reuse(&row_4k, Some((&zero_len_extra, &row_4k))).unwrap_err().code,
+            ErrorCode::Corrupted
+        );
+
+        // Compressed inline extra with `old_extra_slice.len() <= 4` -> Corrupted.
+        let zstd_extra_row = PackedRow {
+            header: mk_hdr(),
+            fields: BTreeMap::new(),
+            extra: BTreeMap::from([("k".into(), CanonicalValue::String("z".repeat(1000)))]),
+        };
+        let enc_zstd_extra = encode_row(&zstd_extra_row).unwrap();
+        let (z_hdr, z_off) = decode_row_header_ref(&enc_zstd_extra.row_bytes).unwrap();
+        assert!(z_hdr.extra_zstd());
+        let mut trunc_zstd_extra = enc_zstd_extra.row_bytes[..z_off + 8].to_vec();
+        trunc_zstd_extra[z_off..z_off + 4].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(
+            encode_row_with_reuse(&zstd_extra_row, Some((&trunc_zstd_extra, &zstd_extra_row))).unwrap_err().code,
+            ErrorCode::Corrupted
+        );
+
+        // `parse_old_field_spans` hardened guards:
+        // (a) leading gap before first inline field (`next_inline_off != values_base`) -> Corrupted
+        let mut gap_row = encode_row(&small_raw_row).unwrap().row_bytes;
+        gap_row[sm_off + 4..sm_off + 8].copy_from_slice(&9u32.to_le_bytes());
+        assert_eq!(
+            encode_row_with_reuse(&small_raw_row, Some((&gap_row, &small_raw_row))).unwrap_err().code,
+            ErrorCode::Corrupted
+        );
+        // (b) inline zstd field with `comp == 0` (`stored.len() == 8`) -> Corrupted
+        let zstd_field_row = PackedRow {
+            header: mk_hdr(),
+            fields: BTreeMap::from([(FieldId(1), CanonicalValue::String("q".repeat(1000)))]),
+            extra: BTreeMap::new(),
+        };
+        let enc_zf = encode_row(&zstd_field_row).unwrap();
+        let (_, zf_off) = decode_row_header_ref(&enc_zf.row_bytes).unwrap();
+        let mut comp0_zf = enc_zf.row_bytes[..zf_off + 16].to_vec();
+        comp0_zf[zf_off + 12..zf_off + 16].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            encode_row_with_reuse(&zstd_field_row, Some((&comp0_zf, &zstd_field_row))).unwrap_err().code,
+            ErrorCode::Corrupted
+        );
+        // (c) `FIELD_FLAG_BLOB` when `!header.has_blobs()` -> Corrupted
+        let mut no_blob_flag_row = encode_row(&PackedRow {
+            header: mk_hdr(),
+            fields: BTreeMap::from([(FieldId(1), CanonicalValue::String("b".repeat(5000)))]),
+            extra: BTreeMap::new(),
+        })
+        .unwrap()
+        .row_bytes;
+        let flags_cleared = u16::from_le_bytes([no_blob_flag_row[2], no_blob_flag_row[3]]) & !FLAG_HAS_BLOBS;
+        no_blob_flag_row[2..4].copy_from_slice(&flags_cleared.to_le_bytes());
+        let blob_row_ref = PackedRow {
+            header: mk_hdr(),
+            fields: BTreeMap::from([(FieldId(1), CanonicalValue::String("b".repeat(5000)))]),
+            extra: BTreeMap::new(),
+        };
+        assert_eq!(
+            encode_row_with_reuse(&blob_row_ref, Some((&no_blob_flag_row, &blob_row_ref))).unwrap_err().code,
+            ErrorCode::Corrupted
+        );
+
+        // (d) 2-field raw row where field 1 starts at values_base and field 2 has val_off == payload.len()
+        //     (kills `val_off < values_base || val_off >= next_inline_off` `|| -> &&`).
+        let two_field_raw = PackedRow {
+            header: mk_hdr(),
+            fields: BTreeMap::from([(FieldId(1), CanonicalValue::Int(1)), (FieldId(2), CanonicalValue::Int(2))]),
+            extra: BTreeMap::new(),
+        };
+        let mut bad_second_off = encode_row(&two_field_raw).unwrap().row_bytes;
+        let (_, tf_off) = decode_row_header_ref(&bad_second_off).unwrap();
+        let tf_plen = (bad_second_off.len() - tf_off) as u32;
+        bad_second_off[tf_off + 12..tf_off + 16].copy_from_slice(&tf_plen.to_le_bytes());
+        assert_eq!(
+            encode_row_with_reuse(&two_field_raw, Some((&bad_second_off, &two_field_raw))).unwrap_err().code,
+            ErrorCode::Corrupted
+        );
 
         // 3. `orig_len > MAX_DECOMPRESSED_BYTES` boundary via spilled blob `blen` in `old_raw` (zero 64 MiB alloc!).
         let blob_row = PackedRow {
@@ -2802,15 +2944,78 @@ mod tests {
         let blob_enc = encode_row(&blob_row).unwrap();
         let (_, b_off) = decode_row_header_ref(&blob_enc.row_bytes).unwrap();
         // blen == MAX_DECOMPRESSED_BYTES -> allowed; blen == MAX_DECOMPRESSED_BYTES + 1 -> ResourceLimit!
-        fake_spilled.row_bytes = blob_enc.row_bytes.clone();
-        fake_spilled.row_bytes[b_off + 4..b_off + 8].copy_from_slice(&(MAX_DECOMPRESSED_BYTES as u32).to_le_bytes());
-        assert!(encode_row_with_reuse(&blob_row, Some((&fake_spilled.row_bytes, &blob_row))).is_ok());
-        fake_spilled.row_bytes[b_off + 4..b_off + 8]
-            .copy_from_slice(&((MAX_DECOMPRESSED_BYTES + 1) as u32).to_le_bytes());
+        let mut fake_spilled = blob_enc.row_bytes.clone();
+        fake_spilled[b_off + 4..b_off + 8].copy_from_slice(&(MAX_DECOMPRESSED_BYTES as u32).to_le_bytes());
+        assert!(encode_row_with_reuse(&blob_row, Some((&fake_spilled, &blob_row))).is_ok());
+        fake_spilled[b_off + 4..b_off + 8].copy_from_slice(&((MAX_DECOMPRESSED_BYTES + 1) as u32).to_le_bytes());
         assert_eq!(
-            encode_row_with_reuse(&blob_row, Some((&fake_spilled.row_bytes, &blob_row))).unwrap_err().code,
+            encode_row_with_reuse(&blob_row, Some((&fake_spilled, &blob_row))).unwrap_err().code,
             ErrorCode::ResourceLimit
         );
-        spilled_4k_extra_row.header.flags = 0;
+        spilled_extra_row.header.flags = 0;
+        let _ = exact_4k_extra;
+    }
+
+    #[test]
+    fn visit_resolved_fields_over_64_archived_groups_and_scalar_ref_into_owned() {
+        use crate::{FieldDef, FieldKind, TypeDef};
+        // 130 distinct archived groups (crossing inline `u64`, word 0 of `seen_hi`, and word 1 of `seen_hi`),
+        // each with two FieldIds (low & high) to verify deduplication without duplicate emissions.
+        let mut fdefs = Vec::new();
+        let mut fields = BTreeMap::new();
+        for g in 0u16..130 {
+            let low_id = FieldId(1 + g * 2);
+            let high_id = FieldId(2 + g * 2);
+            let name = format!("arch_{g:03}");
+            fdefs.push(FieldDef {
+                id: low_id,
+                name: name.clone(),
+                kind: FieldKind::String,
+                optional: true,
+                nullable: false,
+                archived: true,
+            });
+            fdefs.push(FieldDef {
+                id: high_id,
+                name,
+                kind: FieldKind::String,
+                optional: true,
+                nullable: false,
+                archived: true,
+            });
+            fields.insert(low_id, CanonicalValue::String(format!("low-{g}")));
+            fields.insert(high_id, CanonicalValue::String(format!("high-{g}")));
+        }
+        let tdef = TypeDef::new(TypeId(1), "ManyArch".into(), false, false, None, false, None, 300, fdefs);
+        let extra = BTreeMap::new();
+        let mut emitted = Vec::new();
+        visit_resolved_fields_impl(&tdef, &fields, &extra, |k, v| {
+            emitted.push((k, v.clone()));
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .unwrap();
+        assert_eq!(emitted.len(), 130, "each archived group must be emitted exactly once");
+        let resolved: BTreeMap<String, CanonicalValue> = emitted.into_iter().collect();
+        assert_eq!(resolved.len(), 130);
+        for g in 0u16..130 {
+            let name = format!("arch_{g:03}");
+            assert_eq!(resolved.get(name.as_str()), Some(&CanonicalValue::String(format!("high-{g}"))));
+        }
+
+        // Exhaustive `ScalarRef::into_owned` check across all 9 scalar variants.
+        let scalars: [(ScalarRef<'_>, CanonicalValue); 9] = [
+            (ScalarRef::Null, CanonicalValue::Null),
+            (ScalarRef::Bool(true), CanonicalValue::Bool(true)),
+            (ScalarRef::Int(-42), CanonicalValue::Int(-42)),
+            (ScalarRef::Float(3.5), CanonicalValue::Float(3.5)),
+            (ScalarRef::Timestamp { ms: 123456, ns: 789 }, CanonicalValue::Timestamp { ms: 123456, ns: 789 }),
+            (ScalarRef::String("abc"), CanonicalValue::String("abc".into())),
+            (ScalarRef::Bytes(b"xy"), CanonicalValue::Bytes(b"xy".to_vec())),
+            (ScalarRef::EntityRef(7), CanonicalValue::EntityRef(7)),
+            (ScalarRef::DanglingRef("gone"), CanonicalValue::DanglingRef("gone".into())),
+        ];
+        for (sref, expected) in scalars {
+            assert_eq!(DecodedFieldRef::Borrowed(sref).into_owned(), expected);
+        }
     }
 }

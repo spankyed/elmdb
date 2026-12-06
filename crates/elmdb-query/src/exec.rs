@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use elmdb_engine::{
     CompiledSchema, DecodedFieldRef, Engine, EntityKey, FieldId, FieldKind, FieldMask, IndexDef, IndexId, IndexKind,
-    PackedRow, PackedRowRef, RelKindId, RowHeader, SystemDbs, TypeId, read_commit_seq, read_packed_field,
+    PackedRow, PackedRowRef, RelKindId, RowHeader, ScalarRef, SystemDbs, TypeId, read_commit_seq, read_packed_field,
     read_packed_row, read_packed_row_projected, read_row_header,
     row::{blob_key, decode_row_header_ref},
     scan_adj_in_raw, scan_adj_out_raw, scan_type_keys_in_range,
@@ -19,7 +19,7 @@ use elmdb_projections::{
 };
 use elmdb_storage::{Clock, DbFlags, KvCursor, KvRead, KvStore, SubDbHandle, Vfs};
 use elmdb_vec::{SearchNearOpts, search_like, search_near};
-use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode, Result, ValueRef, compare_numeric, value::compare_int_float};
+use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode, Result, compare_numeric, value::compare_int_float};
 use levenshtein_automata::{DFA, Distance, LevenshteinAutomatonBuilder, SINK_STATE};
 use regex::Regex;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -1825,14 +1825,14 @@ fn eval_terminal<R: KvRead>(
                     if let Some(overflowed) = ctx.with_field_view(ek, *field, |val_opt| {
                         let Some(val) = val_opt else { return Ok(false) };
                         let overflowed = match val {
-                            ValueView::Ref(ValueRef::Int(i)) | ValueView::Canon(&CanonicalValue::Int(i)) => {
+                            ValueView::Ref(ScalarRef::Int(i)) | ValueView::Canon(&CanonicalValue::Int(i)) => {
                                 // Split `i64` losslessly into two exact `f64` terms (`|i - hi| <= 512`)
                                 // so `|i| > 2^53` never rounds before ExactSum accumulation.
                                 let hi = i as f64;
                                 let lo = (i128::from(i) - (hi as i128)) as f64;
                                 !acc.add(hi) || (lo != 0.0 && !acc.add(lo))
                             }
-                            ValueView::Ref(ValueRef::Float(f)) | ValueView::Canon(&CanonicalValue::Float(f)) => {
+                            ValueView::Ref(ScalarRef::Float(f)) | ValueView::Canon(&CanonicalValue::Float(f)) => {
                                 !acc.add(f)
                             }
                             _ => false,
@@ -2792,7 +2792,7 @@ fn eval_predicate_with_row<'a, R: KvRead>(
             Ok(!eq)
         }
         FilterExpr::In(field, targets) => Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| {
-            let val = val_opt.unwrap_or(ValueView::Ref(ValueRef::Null));
+            let val = val_opt.unwrap_or(ValueView::Ref(ScalarRef::Null));
             Ok(targets.iter().any(|t| value_view_equal(val, t)))
         })?
         .unwrap_or(false)),
@@ -2827,7 +2827,7 @@ fn eval_predicate_with_row<'a, R: KvRead>(
         FilterExpr::Contains(field, needle) => {
             let low_needle = trigram::fold_case(needle);
             Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| match val_opt {
-                Some(ValueView::Ref(ValueRef::String(s))) => Ok(trigram::fold_case(s).contains(&low_needle)),
+                Some(ValueView::Ref(ScalarRef::String(s))) => Ok(trigram::fold_case(s).contains(&low_needle)),
                 Some(ValueView::Canon(CanonicalValue::String(s))) => Ok(trigram::fold_case(s).contains(&low_needle)),
                 Some(ValueView::Canon(CanonicalValue::Array(items))) => Ok(items
                     .iter()
@@ -2837,18 +2837,46 @@ fn eval_predicate_with_row<'a, R: KvRead>(
             .unwrap_or(false))
         }
         FilterExpr::Regex(field, pattern) => {
-            let re = ctx.regex_cache.get(pattern).cloned().ok_or_else(|| {
+            let mut m = FieldMask::empty();
+            m.insert(*field);
+            ctx.recorder.record_point_entity(key, &m);
+            let re = ctx.regex_cache.get(pattern).ok_or_else(|| {
                 ElmdbError::new(ErrorCode::Internal, format!("missing precompiled regex '{pattern}'"))
             })?;
-            Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| match val_opt {
-                Some(ValueView::Ref(ValueRef::String(s))) => Ok(re.is_match(s)),
-                Some(ValueView::Canon(CanonicalValue::String(s))) => Ok(re.is_match(s)),
+            let eval_re = |val_opt: Option<ValueView<'_>>| match val_opt {
+                Some(ValueView::Ref(ScalarRef::String(s))) => re.is_match(s),
+                Some(ValueView::Canon(CanonicalValue::String(s))) => re.is_match(s),
                 Some(ValueView::Canon(CanonicalValue::Array(items))) => {
-                    Ok(items.iter().any(|it| matches!(it, CanonicalValue::String(s) if re.is_match(s))))
+                    items.iter().any(|it| matches!(it, CanonicalValue::String(s) if re.is_match(s)))
                 }
-                _ => Ok(false),
-            })?
-            .unwrap_or(false))
+                _ => false,
+            };
+            if let Some(cached) = ctx.row_cache.get(&key) {
+                return Ok(eval_re(cached.fields.get(field).map(ValueView::Canon)));
+            }
+            let row_ref = match *lazy_row {
+                LazyPackedRow::Loaded(r) => r,
+                LazyPackedRow::Missing => return Ok(false),
+                LazyPackedRow::Unloaded => match ctx.txn.get(ctx.dbs.entities, &key.to_ne_bytes())? {
+                    None => {
+                        *lazy_row = LazyPackedRow::Missing;
+                        return Ok(false);
+                    }
+                    Some(raw) => {
+                        let parsed = PackedRowRef::parse(raw)?;
+                        ctx.explain.rows_scanned += 1;
+                        *lazy_row = LazyPackedRow::Loaded(parsed);
+                        parsed
+                    }
+                },
+            };
+            let val_opt =
+                row_ref.get_field_ref(*field, |fid| Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(key, fid))?))?;
+            let view = val_opt.as_ref().map(|d| match d {
+                DecodedFieldRef::Borrowed(sr) => ValueView::Ref(*sr),
+                DecodedFieldRef::Owned(cv) => ValueView::Canon(cv),
+            });
+            Ok(eval_re(view))
         }
         FilterExpr::IsNull(field) => {
             Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| Ok(val_opt.is_none_or(ValueView::is_null)))?
@@ -3400,9 +3428,9 @@ fn eval_score_signal<R: KvRead>(
                 if let Some(Some(ms)) = ctx.with_field_view(ek, *field, |val_opt| {
                     Ok(match val_opt {
                         Some(
-                            ValueView::Ref(ValueRef::Timestamp { ms, .. })
+                            ValueView::Ref(ScalarRef::Timestamp { ms, .. })
                             | ValueView::Canon(&CanonicalValue::Timestamp { ms, .. })
-                            | ValueView::Ref(ValueRef::Int(ms))
+                            | ValueView::Ref(ScalarRef::Int(ms))
                             | ValueView::Canon(&CanonicalValue::Int(ms)),
                         ) => Some(ms),
                         _ => None,
@@ -4432,32 +4460,32 @@ fn eval_order_slice<R: KvRead>(
 
 #[derive(Clone, Copy)]
 enum ValueView<'a> {
-    Ref(ValueRef<'a>),
+    Ref(ScalarRef<'a>),
     Canon(&'a CanonicalValue),
 }
 
 impl<'a> ValueView<'a> {
     fn is_null(self) -> bool {
-        matches!(self, Self::Ref(ValueRef::Null) | Self::Canon(CanonicalValue::Null))
+        matches!(self, Self::Ref(ScalarRef::Null) | Self::Canon(CanonicalValue::Null))
     }
 
     fn as_str(self) -> Option<&'a str> {
         match self {
-            Self::Ref(ValueRef::String(s)) => Some(s),
+            Self::Ref(ScalarRef::String(s)) => Some(s),
             Self::Canon(CanonicalValue::String(s)) => Some(s.as_str()),
             _ => None,
         }
     }
 }
 
-fn compare_value_ref_numeric(a: ValueRef<'_>, b: &CanonicalValue) -> Option<Ordering> {
-    // `ValueRef::Float` is decoded via `decode_value_ref`, which guarantees finite floats;
+fn compare_scalar_ref_numeric(a: ScalarRef<'_>, b: &CanonicalValue) -> Option<Ordering> {
+    // `ScalarRef::Float` is decoded via `decode_value_ref`, which guarantees finite floats;
     // IEEE 754 `partial_cmp` already orders `-0.0 == +0.0`.
     match (a, b) {
-        (ValueRef::Int(x), CanonicalValue::Int(y)) => Some(x.cmp(y)),
-        (ValueRef::Float(x), CanonicalValue::Float(y)) if y.is_finite() => x.partial_cmp(y),
-        (ValueRef::Int(x), CanonicalValue::Float(y)) if y.is_finite() => Some(compare_int_float(x, *y)),
-        (ValueRef::Float(x), CanonicalValue::Int(y)) => Some(compare_int_float(*y, x).reverse()),
+        (ScalarRef::Int(x), CanonicalValue::Int(y)) => Some(x.cmp(y)),
+        (ScalarRef::Float(x), CanonicalValue::Float(y)) if y.is_finite() => x.partial_cmp(y),
+        (ScalarRef::Int(x), CanonicalValue::Float(y)) if y.is_finite() => Some(compare_int_float(x, *y)),
+        (ScalarRef::Float(x), CanonicalValue::Int(y)) => Some(compare_int_float(*y, x).reverse()),
         _ => None,
     }
 }
@@ -4465,20 +4493,20 @@ fn compare_value_ref_numeric(a: ValueRef<'_>, b: &CanonicalValue) -> Option<Orde
 fn value_view_equal(a: ValueView<'_>, b: &CanonicalValue) -> bool {
     match a {
         ValueView::Canon(cv) => values_equal(cv, b),
-        ValueView::Ref(vr) => {
-            if let Some(ord) = compare_value_ref_numeric(vr, b) {
+        ValueView::Ref(sr) => {
+            if let Some(ord) = compare_scalar_ref_numeric(sr, b) {
                 return ord == Ordering::Equal;
             }
-            match (vr, b) {
-                (ValueRef::Null, CanonicalValue::Null) => true,
-                (ValueRef::Bool(x), CanonicalValue::Bool(y)) => x == *y,
-                (ValueRef::Timestamp { ms: m1, ns: n1 }, CanonicalValue::Timestamp { ms: m2, ns: n2 }) => {
+            match (sr, b) {
+                (ScalarRef::Null, CanonicalValue::Null) => true,
+                (ScalarRef::Bool(x), CanonicalValue::Bool(y)) => x == *y,
+                (ScalarRef::Timestamp { ms: m1, ns: n1 }, CanonicalValue::Timestamp { ms: m2, ns: n2 }) => {
                     m1 == *m2 && n1 == *n2
                 }
-                (ValueRef::EntityRef(x), CanonicalValue::EntityRef(y)) => x == *y,
-                (ValueRef::DanglingRef(x), CanonicalValue::DanglingRef(y)) => x == y.as_str(),
-                (ValueRef::String(x), CanonicalValue::String(y)) => x == y.as_str(),
-                (ValueRef::Bytes(x), CanonicalValue::Bytes(y)) => x == y.as_slice(),
+                (ScalarRef::EntityRef(x), CanonicalValue::EntityRef(y)) => x == *y,
+                (ScalarRef::DanglingRef(x), CanonicalValue::DanglingRef(y)) => x == y.as_str(),
+                (ScalarRef::String(x), CanonicalValue::String(y)) => x == y.as_str(),
+                (ScalarRef::Bytes(x), CanonicalValue::Bytes(y)) => x == y.as_slice(),
                 _ => false,
             }
         }
@@ -4488,18 +4516,18 @@ fn value_view_equal(a: ValueView<'_>, b: &CanonicalValue) -> bool {
 fn compare_value_view(a: ValueView<'_>, b: &CanonicalValue) -> Option<Ordering> {
     match a {
         ValueView::Canon(cv) => compare_values(cv, b),
-        ValueView::Ref(vr) => {
-            if let Some(ord) = compare_value_ref_numeric(vr, b) {
+        ValueView::Ref(sr) => {
+            if let Some(ord) = compare_scalar_ref_numeric(sr, b) {
                 return Some(ord);
             }
-            match (vr, b) {
-                (ValueRef::Bool(x), CanonicalValue::Bool(y)) => Some(x.cmp(y)),
-                (ValueRef::Timestamp { ms: m1, ns: n1 }, CanonicalValue::Timestamp { ms: m2, ns: n2 }) => {
+            match (sr, b) {
+                (ScalarRef::Bool(x), CanonicalValue::Bool(y)) => Some(x.cmp(y)),
+                (ScalarRef::Timestamp { ms: m1, ns: n1 }, CanonicalValue::Timestamp { ms: m2, ns: n2 }) => {
                     Some(m1.cmp(m2).then_with(|| n1.cmp(n2)))
                 }
-                (ValueRef::EntityRef(x), CanonicalValue::EntityRef(y)) => Some(x.cmp(y)),
-                (ValueRef::String(x), CanonicalValue::String(y)) => Some(x.cmp(y.as_str())),
-                (ValueRef::DanglingRef(x), CanonicalValue::DanglingRef(y)) => Some(x.cmp(y.as_str())),
+                (ScalarRef::EntityRef(x), CanonicalValue::EntityRef(y)) => Some(x.cmp(y)),
+                (ScalarRef::String(x), CanonicalValue::String(y)) => Some(x.cmp(y.as_str())),
+                (ScalarRef::DanglingRef(x), CanonicalValue::DanglingRef(y)) => Some(x.cmp(y.as_str())),
                 _ => None,
             }
         }
@@ -5529,63 +5557,78 @@ mod budget_tests {
         });
         assert_eq!(qe.execute(&eng, &ne_plan, ExecBudgets::default()).unwrap().result, QueryResult::Ids(vec![k2]));
 
-        // Exhaustive unit checks for `value_view_equal` and `compare_value_view` across all `ValueRef` variants.
-        assert!(value_view_equal(ValueView::Ref(ValueRef::Null), &CanonicalValue::Null));
-        assert!(!value_view_equal(ValueView::Ref(ValueRef::Null), &CanonicalValue::Bool(false)));
-        assert!(value_view_equal(ValueView::Ref(ValueRef::Int(7)), &CanonicalValue::Int(7)));
-        assert!(!value_view_equal(ValueView::Ref(ValueRef::Int(7)), &CanonicalValue::Int(8)));
-        assert!(value_view_equal(ValueView::Ref(ValueRef::Float(0.0)), &CanonicalValue::Float(-0.0)));
-        assert!(!value_view_equal(ValueView::Ref(ValueRef::Float(1.0)), &CanonicalValue::Float(2.0)));
-        assert!(!value_view_equal(ValueView::Ref(ValueRef::Float(1.0)), &CanonicalValue::Float(f64::NAN)));
-        assert!(!value_view_equal(ValueView::Ref(ValueRef::Int(1)), &CanonicalValue::Float(f64::INFINITY)));
-        assert!(value_view_equal(ValueView::Ref(ValueRef::Float(5.0)), &CanonicalValue::Int(5)));
-        assert!(!value_view_equal(ValueView::Ref(ValueRef::Float(5.5)), &CanonicalValue::Int(5)));
+        // Standalone Regex filter must load via LazyPackedRow::Unloaded and increment rows_scanned for every row.
+        let solo_re_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(src()),
+                expr: FilterExpr::Regex(f_zstd, "needle-zstd".into()),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let solo_re_out = qe.execute(&eng, &solo_re_plan, ExecBudgets::default()).unwrap();
+        assert_eq!(solo_re_out.result, QueryResult::Ids(vec![k1]));
+        assert_eq!(solo_re_out.explain.rows_scanned, 3);
+
+        // Exhaustive unit checks for `value_view_equal` and `compare_value_view` across all `ScalarRef` variants.
+        assert!(value_view_equal(ValueView::Ref(ScalarRef::Null), &CanonicalValue::Null));
+        assert!(!value_view_equal(ValueView::Ref(ScalarRef::Null), &CanonicalValue::Bool(false)));
+        assert!(value_view_equal(ValueView::Ref(ScalarRef::Int(7)), &CanonicalValue::Int(7)));
+        assert!(!value_view_equal(ValueView::Ref(ScalarRef::Int(7)), &CanonicalValue::Int(8)));
+        assert!(value_view_equal(ValueView::Ref(ScalarRef::Float(0.0)), &CanonicalValue::Float(-0.0)));
+        assert!(!value_view_equal(ValueView::Ref(ScalarRef::Float(1.0)), &CanonicalValue::Float(2.0)));
+        assert!(!value_view_equal(ValueView::Ref(ScalarRef::Float(1.0)), &CanonicalValue::Float(f64::NAN)));
+        assert!(!value_view_equal(ValueView::Ref(ScalarRef::Int(1)), &CanonicalValue::Float(f64::INFINITY)));
+        assert!(value_view_equal(ValueView::Ref(ScalarRef::Float(5.0)), &CanonicalValue::Int(5)));
+        assert!(!value_view_equal(ValueView::Ref(ScalarRef::Float(5.5)), &CanonicalValue::Int(5)));
         assert!(value_view_equal(
-            ValueView::Ref(ValueRef::Timestamp { ms: 10, ns: 20 }),
+            ValueView::Ref(ScalarRef::Timestamp { ms: 10, ns: 20 }),
             &CanonicalValue::Timestamp { ms: 10, ns: 20 }
         ));
         assert!(!value_view_equal(
-            ValueView::Ref(ValueRef::Timestamp { ms: 10, ns: 20 }),
+            ValueView::Ref(ScalarRef::Timestamp { ms: 10, ns: 20 }),
             &CanonicalValue::Timestamp { ms: 10, ns: 21 }
         ));
         assert!(!value_view_equal(
-            ValueView::Ref(ValueRef::Timestamp { ms: 10, ns: 20 }),
+            ValueView::Ref(ScalarRef::Timestamp { ms: 10, ns: 20 }),
             &CanonicalValue::Timestamp { ms: 11, ns: 20 }
         ));
-        assert!(value_view_equal(ValueView::Ref(ValueRef::EntityRef(42)), &CanonicalValue::EntityRef(42)));
-        assert!(!value_view_equal(ValueView::Ref(ValueRef::EntityRef(42)), &CanonicalValue::EntityRef(43)));
-        assert!(value_view_equal(ValueView::Ref(ValueRef::DanglingRef("a")), &CanonicalValue::DanglingRef("a".into())));
+        assert!(value_view_equal(ValueView::Ref(ScalarRef::EntityRef(42)), &CanonicalValue::EntityRef(42)));
+        assert!(!value_view_equal(ValueView::Ref(ScalarRef::EntityRef(42)), &CanonicalValue::EntityRef(43)));
+        assert!(value_view_equal(
+            ValueView::Ref(ScalarRef::DanglingRef("a")),
+            &CanonicalValue::DanglingRef("a".into())
+        ));
         assert!(!value_view_equal(
-            ValueView::Ref(ValueRef::DanglingRef("a")),
+            ValueView::Ref(ScalarRef::DanglingRef("a")),
             &CanonicalValue::DanglingRef("b".into())
         ));
-        assert!(value_view_equal(ValueView::Ref(ValueRef::String("hi")), &CanonicalValue::String("hi".into())));
-        assert!(!value_view_equal(ValueView::Ref(ValueRef::String("hi")), &CanonicalValue::String("lo".into())));
+        assert!(value_view_equal(ValueView::Ref(ScalarRef::String("hi")), &CanonicalValue::String("hi".into())));
+        assert!(!value_view_equal(ValueView::Ref(ScalarRef::String("hi")), &CanonicalValue::String("lo".into())));
 
         assert_eq!(
-            compare_value_view(ValueView::Ref(ValueRef::Bool(false)), &CanonicalValue::Bool(true)),
+            compare_value_view(ValueView::Ref(ScalarRef::Bool(false)), &CanonicalValue::Bool(true)),
             Some(Ordering::Less)
         );
         assert_eq!(
-            compare_value_view(ValueView::Ref(ValueRef::EntityRef(1)), &CanonicalValue::EntityRef(2)),
+            compare_value_view(ValueView::Ref(ScalarRef::EntityRef(1)), &CanonicalValue::EntityRef(2)),
             Some(Ordering::Less)
         );
         assert_eq!(
-            compare_value_view(ValueView::Ref(ValueRef::String("a")), &CanonicalValue::String("b".into())),
+            compare_value_view(ValueView::Ref(ScalarRef::String("a")), &CanonicalValue::String("b".into())),
             Some(Ordering::Less)
         );
         assert_eq!(
-            compare_value_view(ValueView::Ref(ValueRef::DanglingRef("a")), &CanonicalValue::DanglingRef("b".into())),
+            compare_value_view(ValueView::Ref(ScalarRef::DanglingRef("a")), &CanonicalValue::DanglingRef("b".into())),
             Some(Ordering::Less)
         );
         assert_eq!(
-            compare_value_view(ValueView::Ref(ValueRef::Float(0.0)), &CanonicalValue::Float(-0.0)),
+            compare_value_view(ValueView::Ref(ScalarRef::Float(0.0)), &CanonicalValue::Float(-0.0)),
             Some(Ordering::Equal)
         );
         assert_eq!(
-            compare_value_view(ValueView::Ref(ValueRef::Float(1.0)), &CanonicalValue::Float(f64::INFINITY)),
+            compare_value_view(ValueView::Ref(ScalarRef::Float(1.0)), &CanonicalValue::Float(f64::INFINITY)),
             None
         );
-        assert_eq!(compare_value_view(ValueView::Ref(ValueRef::Int(1)), &CanonicalValue::Float(f64::NAN)), None);
+        assert_eq!(compare_value_view(ValueView::Ref(ScalarRef::Int(1)), &CanonicalValue::Float(f64::NAN)), None);
     }
 }
