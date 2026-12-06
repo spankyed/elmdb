@@ -36,9 +36,9 @@ use crate::ir::{
     ScoreSpec, SourceSpec, TerminalSpec, TraverseSpec,
 };
 use crate::optimizer::{
-    CompoundIndexMatch, ExplainPlan, extract_regex_trigrams, find_best_compound_value_index, find_ready_trigram_index,
-    find_ready_value_index, flatten_and, is_index_ready, leapfrog_intersect, match_compound_value_index_def,
-    optimize_plan, plan_order_slice,
+    CompoundIndexMatch, CompoundMatchOutcome, ExplainPlan, extract_regex_trigrams, find_best_compound_value_index,
+    find_ready_trigram_index, find_ready_value_index, flatten_and, is_index_ready, leapfrog_intersect,
+    match_compound_value_index_def, match_compound_value_index_def_outcome, optimize_plan, plan_order_slice,
 };
 
 /// L1-cache-resident working batch (`256 * 8 B = 2 KiB` keys + `256 * 8 B = 2 KiB` scores).
@@ -4135,7 +4135,24 @@ fn bind_order_plan<'a, R: KvRead>(
             {
                 let mut conjuncts = Vec::new();
                 flatten_and(expr, &mut conjuncts);
-                if let Some((_, m)) = match_compound_value_index_def(def, &conjuncts, Some(*field))
+                let matched = match match_compound_value_index_def_outcome(def, &conjuncts, Some(*field)) {
+                    CompoundMatchOutcome::Matched(_, m) => Some(m),
+                    CompoundMatchOutcome::Overflowed => {
+                        // Warm-cache parity with cold cache and `try_covering_rows`: when a wider
+                        // cached compound index overflows 502 B on long runtime literals, fall back
+                        // to the best narrower ready compound/single-column index instead of FullSort/TopKHeap.
+                        find_best_compound_value_index(
+                            ctx.txn,
+                            &ctx.dbs,
+                            ctx.schema,
+                            *type_id,
+                            &conjuncts,
+                            Some(*field),
+                        )?
+                    }
+                    CompoundMatchOutcome::NoMatch => None,
+                };
+                if let Some(m) = matched
                     && m.order_aligned
                     && let Some(db) = ctx.open_index_ro(m.index_id)?
                     && !index_has_aux_spillover(ctx, db, &m)?
@@ -5746,7 +5763,7 @@ mod budget_tests {
     }
 
     #[test]
-    fn plan_cache_range_and_compound_overflow_cursor_chosen_index_and_covering_zero_limit() {
+    fn plan_cache_range_and_compound_overflow_cursor_chosen_index_and_covering_reuse() {
         use elmdb_engine::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
         use elmdb_projections::{BuildPolicy, ProjectionRegistry};
         use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
@@ -6015,6 +6032,20 @@ mod budget_tests {
             "after.is_some() must choose 2-col filter index idx_ac instead of unusable order_aligned idx_ab"
         );
         drop(ro);
+
+        // Warm-cache overflow parity: once `ok_plan` warms `CompoundValueOrder(idx_ab)` in PlanCache,
+        // executing `ov_plan` hits the warm cache AND `bind_order_plan` falls back to narrower `idx_b`
+        // (matching cold cache and `try_covering_rows` instead of dropping to `TopKHeap`).
+        let qe_warm = QueryEngine::default();
+        let warm_ok = qe_warm.execute(&eng, &ok_plan, ExecBudgets::default()).unwrap();
+        assert_eq!(warm_ok.explain.order_pushdown.as_deref(), Some("idx_ab"));
+        let warm_ov = qe_warm.execute(&eng, &ov_plan, ExecBudgets::default()).unwrap();
+        assert!(warm_ov.explain.plan_cache_hit, "same PlanShapeKey must hit warm cache");
+        assert_eq!(
+            warm_ov.explain.order_pushdown.as_deref(),
+            Some("idx_b"),
+            "warm-cache compound overflow in bind_order_plan must fall back to narrower order-aligned idx_b"
+        );
 
         // 4. Covering rows with `cached_strategy.order_plan` (`ValueIndexScan` and `CompoundValueOrder`)
         //    hit CoveringRows, while non-covered `f_extra` falls back cleanly before opening the sub-DB.

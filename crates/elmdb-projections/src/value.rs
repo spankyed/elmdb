@@ -26,6 +26,9 @@ use crate::state::KvMut;
 pub const MAX_INDEXED_STRING: usize = 448;
 /// Maximum encoded payload length (excluding the 1-byte `TAG_MAIN` prefix) stored in `TAG_MAIN`.
 pub const MAX_VALUE_INDEX_PAYLOAD_BYTES: usize = 502;
+/// Maximum full `TAG_MAIN` key length (`1 B TAG_MAIN + MAX_VALUE_INDEX_PAYLOAD_BYTES`, leaving
+/// 8 B headroom for `TAG_BUCKET` suffix inside LMDB's 511-byte key ceiling).
+const MAX_VALUE_INDEX_KEY_BYTES: usize = 1 + MAX_VALUE_INDEX_PAYLOAD_BYTES;
 /// Maximum posting list entries stored inline in `TAG_MAIN` before spilling to 256-entity `TAG_BUCKET` blocks.
 pub const INLINE_POSTING_LIMIT: usize = 256;
 
@@ -1213,7 +1216,7 @@ pub fn compute_compound_bounds(eq_prefix: &[&CanonicalValue], trailing: Trailing
             ValuePartStatus::Ok => {}
             _ => return CompoundBounds::Unindexable,
         }
-        if prefix.len() > 503 {
+        if prefix.len() > MAX_VALUE_INDEX_KEY_BYTES {
             return CompoundBounds::Unindexable;
         }
     }
@@ -1231,7 +1234,9 @@ pub fn compute_compound_bounds(eq_prefix: &[&CanonicalValue], trailing: Trailing
             let low_part = match low {
                 Some((v, inc)) => {
                     let mut buf = Vec::with_capacity(16);
-                    if encode_value_part(v, &mut buf) != ValuePartStatus::Ok || prefix.len() + buf.len() > 503 {
+                    if encode_value_part(v, &mut buf) != ValuePartStatus::Ok
+                        || prefix.len() + buf.len() > MAX_VALUE_INDEX_KEY_BYTES
+                    {
                         return CompoundBounds::Unindexable;
                     }
                     Some((buf, inc))
@@ -1241,7 +1246,9 @@ pub fn compute_compound_bounds(eq_prefix: &[&CanonicalValue], trailing: Trailing
             let high_part = match high {
                 Some((v, inc)) => {
                     let mut buf = Vec::with_capacity(16);
-                    if encode_value_part(v, &mut buf) != ValuePartStatus::Ok || prefix.len() + buf.len() > 503 {
+                    if encode_value_part(v, &mut buf) != ValuePartStatus::Ok
+                        || prefix.len() + buf.len() > MAX_VALUE_INDEX_KEY_BYTES
+                    {
                         return CompoundBounds::Unindexable;
                     }
                     Some((buf, inc))
@@ -1310,7 +1317,7 @@ pub fn compute_compound_bounds(eq_prefix: &[&CanonicalValue], trailing: Trailing
                 } else {
                     start.push(b);
                 }
-                if start.len() > 503 {
+                if start.len() > MAX_VALUE_INDEX_KEY_BYTES {
                     return CompoundBounds::Empty;
                 }
             }
@@ -1778,7 +1785,7 @@ where
                         } else {
                             seek_key.push(b);
                         }
-                        if seek_key.len() >= 503 {
+                        if seek_key.len() >= MAX_VALUE_INDEX_KEY_BYTES {
                             break;
                         }
                     }
