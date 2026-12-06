@@ -1,6 +1,6 @@
 import type { BatchResult, QueryAnswer, QuerySpec, RelationRow, TransactOptions } from 'elmdb';
 import { isThenable, type BatchSlot, type BatchWriter, type LinkOptions } from './batch.ts';
-import type { CommitDelta } from './database.ts';
+import type { CommitDelta, TransactReceipt } from './database.ts';
 import type { EarsAdmin, EarsEngine, GetEdgesOptions } from './engine.ts';
 import type { EntityRow, QueryBuilder, SourceOptions } from './query.ts';
 import type { WatchController } from './watch.ts';
@@ -97,6 +97,10 @@ export interface TypedBatchWriter<TSchema extends EarsSchemaShape> {
     target: EARS.EntityId<TName> | EARS.TypedBatchSlot<TName>,
     fields: Partial<TSchema['entities'][TName]>,
   ): this;
+  upsert<TName extends EntityTypeName<TSchema>>(
+    typeName: TName,
+    row: { readonly id: EARS.EntityId<TName> | string } & Partial<TSchema['entities'][TName]>,
+  ): this;
   unset<TName extends EntityTypeName<TSchema>>(
     target: EARS.EntityId<TName> | EARS.TypedBatchSlot<TName>,
     fields: ReadonlyArray<Extract<keyof TSchema['entities'][TName], string>>,
@@ -145,6 +149,13 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
   get<TName extends EntityTypeName<TSchema>>(
     id: EARS.EntityId<TName>,
   ): TypedEntityRow<TSchema, TName> | null;
+  getField<
+    TName extends EntityTypeName<TSchema>,
+    TField extends Extract<keyof TSchema['entities'][TName], string>,
+  >(
+    id: EARS.EntityId<TName>,
+    field: TField,
+  ): DecodedValue<TSchema['entities'][TName][TField]> | undefined;
   getEdges(
     id: EARS.EntityId<EntityTypeName<TSchema>>,
     opts?: GetEdgesOptions,
@@ -157,6 +168,10 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
   patch<TName extends EntityTypeName<TSchema>>(
     id: EARS.EntityId<TName>,
     fields: Partial<TSchema['entities'][TName]>,
+  ): BatchResult;
+  upsert<TName extends EntityTypeName<TSchema>>(
+    typeName: TName,
+    row: { readonly id: EARS.EntityId<TName> | string } & Partial<TSchema['entities'][TName]>,
   ): BatchResult;
   unset<TName extends EntityTypeName<TSchema>>(
     id: EARS.EntityId<TName>,
@@ -183,7 +198,8 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
   ): void;
   batch(fn: (batch: TypedBatchWriter<TSchema>) => void): BatchResult;
   transact<T>(fn: () => T, opts?: TransactOptions): T;
-  pendingCommitSeq(): number | null;
+  transactWithReceipt<T>(fn: () => T, opts?: TransactOptions): TransactReceipt<T>;
+  lastCommit(): number;
   nextCounter(name: string): number;
   getCounter(name: string): number;
   setCounter(name: string, value: number): void;
@@ -233,6 +249,12 @@ export function defineEars<TSchema extends EarsSchemaShape>(
     get<TName extends EntityTypeName<TSchema>>(id: EARS.EntityId<TName>) {
       return getEngine().get(id) as TypedEntityRow<TSchema, TName> | null;
     },
+    getField<
+      TName extends EntityTypeName<TSchema>,
+      TField extends Extract<keyof TSchema['entities'][TName], string>,
+    >(id: EARS.EntityId<TName>, field: TField) {
+      return getEngine().getField(id, field) as DecodedValue<TSchema['entities'][TName][TField]> | undefined;
+    },
     getEdges(id, opts) {
       return getEngine().getEdges(id, opts);
     },
@@ -245,6 +267,9 @@ export function defineEars<TSchema extends EarsSchemaShape>(
     },
     patch(id, fields) {
       return getEngine().patch(id, fields as Record<string, unknown>);
+    },
+    upsert(typeName, row) {
+      return getEngine().upsert(typeName, row as { readonly id: string } & Record<string, unknown>);
     },
     unset(id, fields) {
       return getEngine().unset(id, fields);
@@ -273,8 +298,11 @@ export function defineEars<TSchema extends EarsSchemaShape>(
     transact(fn, opts) {
       return getEngine().transact(fn, opts);
     },
-    pendingCommitSeq() {
-      return getEngine().pendingCommitSeq();
+    transactWithReceipt(fn, opts) {
+      return getEngine().transactWithReceipt(fn, opts);
+    },
+    lastCommit() {
+      return getEngine().lastCommit();
     },
     nextCounter(name) {
       return getEngine().nextCounter(name);

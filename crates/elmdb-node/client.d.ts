@@ -26,6 +26,7 @@ export declare class WireBatchBuilder {
   destroy(target: EntityTarget): this
   link(source: EntityTarget, relKind: string, target: EntityTarget, opts?: LinkOptions): this
   unlink(source: EntityTarget, relKind?: string, target?: EntityTarget): this
+  upsert(typeName: string, row: { readonly id: string } & Record<string, unknown>): this
   readonly length: number
   encode(returnFlags?: number): Uint8Array
 }

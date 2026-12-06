@@ -684,10 +684,25 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
     /// Compiles and installs a new schema, retiring dropped index slots via O(1) `truncate`
     /// without calling `mdb_dbi_close()` and without holding `SchemaEpochLock` (L1) across I/O or builds.
     pub fn set_schema(&self, raw: &RawSchema) -> Result<(Arc<CompiledSchema>, SchemaDiff)> {
+        self.apply_schema_evolution(|_| Ok(raw.clone()))
+    }
+
+    /// Monotonically merges `partial` into the active schema in one atomic write transaction,
+    /// preserving all omitted types, fields, indexes, and relations untouched while refusing
+    /// incompatible re-declarations with `INVALID_SCHEMA`.
+    pub fn declare_schema(&self, partial: &RawSchema) -> Result<(Arc<CompiledSchema>, SchemaDiff)> {
+        self.apply_schema_evolution(|cur| crate::catalog::merge_additive_schema(cur, partial))
+    }
+
+    fn apply_schema_evolution(
+        &self,
+        build_raw: impl Fn(&CompiledSchema) -> Result<RawSchema>,
+    ) -> Result<(Arc<CompiledSchema>, SchemaDiff)> {
         let (compiled, next_pool, diff) = self.retry_on_map_full(|| {
             let (mut txn, _) = self.begin_write_with_fresh_schema()?;
             let (cur_schema, mut next_pool) = load_schema_and_pool(&txn, &self.dbs)?;
-            let (compiled, diff) = CompiledSchema::compile(raw, Some(&cur_schema), &mut next_pool)?;
+            let raw = build_raw(&cur_schema)?;
+            let (compiled, diff) = CompiledSchema::compile(&raw, Some(&cur_schema), &mut next_pool)?;
             validate_schema_tightening(&txn, &self.dbs, &cur_schema, &compiled)?;
 
             // Truncate retired sub-DB slots before recycling them into `meta.subdb_pool`.
@@ -2598,9 +2613,188 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
         Ok(RelKey(next))
     }
 
+    fn apply_create(
+        &mut self,
+        type_name: &str,
+        external_id: Option<&str>,
+        fields: &[(String, CanonicalValue)],
+        slots: &mut Vec<(EntityKey, String)>,
+        push_slot: bool,
+    ) -> Result<()> {
+        let schema = Arc::clone(&self.schema);
+        let tdef = match schema.type_by_name_any(type_name) {
+            Some(t) if t.archived => {
+                return Err(ElmdbError::new(
+                    ErrorCode::TypeArchived,
+                    format!("type '{type_name}' is archived and read-only"),
+                ));
+            }
+            Some(t) => t,
+            None => {
+                return Err(ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'")));
+            }
+        };
+
+        if let Some(id) = external_id {
+            validate_external_id(id)?;
+            if self.txn.get(self.engine.dbs.ext_id, id.as_bytes())?.is_some() {
+                return Err(ElmdbError::new(ErrorCode::EntityAlreadyExists, format!("entity '{id}' already exists")));
+            }
+        }
+
+        let mut declared = BTreeMap::new();
+        let mut extra = BTreeMap::new();
+        let mut changed_fields = FieldMask::empty();
+
+        for (fname, raw_val) in fields {
+            if fname == "__proto__" || fname.starts_with("__archived_") {
+                return Err(ElmdbError::new(
+                    ErrorCode::ValidationFailed,
+                    format!("reserved field name '{fname}' is not permitted"),
+                ));
+            }
+            raw_val.validate_canonical()?;
+            if let Some(fdef) = tdef.field_by_name(fname) {
+                let resolved = self.validate_and_resolve_field(fdef, raw_val, slots)?;
+                changed_fields.insert(fdef.id);
+                declared.insert(fdef.id, resolved);
+            } else if tdef.additional_fields {
+                if raw_val.contains_internal_ref() {
+                    return Err(ElmdbError::new(
+                        ErrorCode::ValidationFailed,
+                        format!("extra field '{fname}' cannot contain internal EntityRef/DanglingRef"),
+                    ));
+                }
+                extra.insert(fname.clone(), raw_val.clone());
+            } else {
+                return Err(ElmdbError::new(
+                    ErrorCode::UnknownField,
+                    format!("unknown field '{fname}' on type '{}'", tdef.name),
+                ));
+            }
+        }
+
+        // Check all required declared fields are present before allocating keys or mutating KV state.
+        for fdef in tdef.fields() {
+            if !fdef.archived && !fdef.optional && !declared.contains_key(&fdef.id) {
+                return Err(ElmdbError::new(
+                    ErrorCode::ValidationFailed,
+                    format!("missing required field '{}.{}'", tdef.name, fdef.name),
+                ));
+            }
+        }
+
+        let key = self.alloc_entity_key()?;
+        let ext_id = match external_id {
+            Some(id) => id.to_owned(),
+            None => self.alloc_auto_ext_id(tdef, key)?,
+        };
+
+        if !self.txn.put_no_overwrite(self.engine.dbs.ext_id, ext_id.as_bytes(), &key.0.to_le_bytes())? {
+            return Err(ElmdbError::new(ErrorCode::EntityAlreadyExists, format!("entity '{ext_id}' already exists")));
+        }
+
+        let row = PackedRow {
+            header: RowHeader {
+                type_id: tdef.id,
+                flags: 0,
+                field_count: declared.len() as u16,
+                ext_id: ext_id.clone(),
+                updated_seq: self.commit_seq,
+                created_at_ms: self.now_ms,
+                updated_at_ms: self.now_ms,
+                trashed_at_ms: 0,
+            },
+            fields: declared,
+            extra,
+        };
+
+        self.write_row_and_blobs(key, None, &row)?;
+        self.txn.put(self.engine.dbs.adj, &type_list_key(tdef.id, key), &[])?;
+        self.update_ref_in_for_row(key, None, Some(&row))?;
+
+        self.record_pending_entity(key, tdef.id, None, Some(row), changed_fields, true);
+        if push_slot {
+            slots.push((key, ext_id));
+        }
+        Ok(())
+    }
+
+    fn apply_patch_key(
+        &mut self,
+        key: EntityKey,
+        old_row: PackedRow,
+        fields: &[(String, CanonicalValue)],
+        slots: &[(EntityKey, String)],
+    ) -> Result<()> {
+        let schema = Arc::clone(&self.schema);
+        let tdef = require_active_type(&schema, old_row.header.type_id)?;
+        if old_row.header.is_trashed() {
+            return Err(ElmdbError::new(
+                ErrorCode::EntityTrashed,
+                format!("entity '{}' is trashed", old_row.header.ext_id),
+            ));
+        }
+
+        let mut next = old_row.clone();
+        let mut changed_fields = FieldMask::empty();
+        for (fname, raw_val) in fields {
+            if fname == "__proto__" || fname.starts_with("__archived_") {
+                return Err(ElmdbError::new(
+                    ErrorCode::ValidationFailed,
+                    format!("reserved field name '{fname}' is not permitted"),
+                ));
+            }
+            raw_val.validate_canonical()?;
+            if let Some(fdef) = tdef.field_by_name(fname) {
+                let resolved = self.validate_and_resolve_field(fdef, raw_val, slots)?;
+                // Scrub any stale extra entry shadowed by a schema-evolved/renamed declared field.
+                next.extra.remove(fname);
+                if !next.fields.get(&fdef.id).is_some_and(|cur| cur.identical_repr(&resolved)) {
+                    changed_fields.insert(fdef.id);
+                    next.fields.insert(fdef.id, resolved);
+                }
+            } else if tdef.additional_fields {
+                if raw_val.contains_internal_ref() {
+                    return Err(ElmdbError::new(
+                        ErrorCode::ValidationFailed,
+                        format!("extra field '{fname}' cannot contain internal EntityRef/DanglingRef"),
+                    ));
+                }
+                // Scrub any archived declared field with the same name so a later Unset cannot resurrect it.
+                for f in tdef.fields() {
+                    if f.name == *fname && next.fields.remove(&f.id).is_some() {
+                        changed_fields.insert(f.id);
+                    }
+                }
+                if !next.extra.get(fname).is_some_and(|cur| cur.identical_repr(raw_val)) {
+                    changed_fields.insert(crate::row::EXTRA_BLOB_FIELD_ID);
+                    next.extra.insert(fname.clone(), raw_val.clone());
+                }
+            } else {
+                return Err(ElmdbError::new(
+                    ErrorCode::UnknownField,
+                    format!("unknown field '{fname}' on type '{}'", tdef.name),
+                ));
+            }
+        }
+        next.header.updated_seq = self.commit_seq;
+        next.header.updated_at_ms = self.now_ms;
+        next.header.field_count = next.fields.len() as u16;
+
+        self.write_row_and_blobs(key, Some(&old_row), &next)?;
+        self.update_ref_in_for_row(key, Some(&old_row), Some(&next))?;
+        self.record_pending_entity(key, tdef.id, Some(old_row), Some(next), changed_fields, false);
+        Ok(())
+    }
+
     fn apply_op(&mut self, op: &WireOp, slots: &mut Vec<(EntityKey, String)>) -> Result<()> {
         match op {
             WireOp::Create { type_name, external_id, fields } => {
+                self.apply_create(type_name, external_id.as_deref(), fields, slots, true)
+            }
+            WireOp::Upsert { type_name, external_id, fields } => {
+                validate_external_id(external_id)?;
                 let schema = Arc::clone(&self.schema);
                 let tdef = match schema.type_by_name_any(type_name) {
                     Some(t) if t.archived => {
@@ -2614,157 +2808,32 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                         return Err(ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'")));
                     }
                 };
-
-                if let Some(id) = external_id {
-                    validate_external_id(id)?;
-                    if self.txn.get(self.engine.dbs.ext_id, id.as_bytes())?.is_some() {
+                if let Some(raw_key) = self.txn.get(self.engine.dbs.ext_id, external_id.as_bytes())?.map(|b| b.to_vec())
+                {
+                    if raw_key.len() != 8 {
+                        return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt ext_id key bytes"));
+                    }
+                    let key = EntityKey(u64::from_le_bytes(raw_key.try_into().unwrap()));
+                    let old_row = self.load_packed_row(key)?;
+                    if old_row.header.type_id != tdef.id {
+                        let existing_type =
+                            schema.type_by_id(old_row.header.type_id).map(|t| t.name.as_str()).unwrap_or("<unknown>");
                         return Err(ElmdbError::new(
-                            ErrorCode::EntityAlreadyExists,
-                            format!("entity '{id}' already exists"),
+                            ErrorCode::TypeMismatch,
+                            format!(
+                                "entity '{external_id}' exists with type '{existing_type}', cannot upsert as '{type_name}'"
+                            ),
                         ));
                     }
+                    self.apply_patch_key(key, old_row, fields, slots)
+                } else {
+                    self.apply_create(type_name, Some(external_id.as_str()), fields, slots, false)
                 }
-
-                let mut declared = BTreeMap::new();
-                let mut extra = BTreeMap::new();
-                let mut changed_fields = FieldMask::empty();
-
-                for (fname, raw_val) in fields {
-                    if fname == "__proto__" || fname.starts_with("__archived_") {
-                        return Err(ElmdbError::new(
-                            ErrorCode::ValidationFailed,
-                            format!("reserved field name '{fname}' is not permitted"),
-                        ));
-                    }
-                    raw_val.validate_canonical()?;
-                    if let Some(fdef) = tdef.field_by_name(fname) {
-                        let resolved = self.validate_and_resolve_field(fdef, raw_val, slots)?;
-                        changed_fields.insert(fdef.id);
-                        declared.insert(fdef.id, resolved);
-                    } else if tdef.additional_fields {
-                        if raw_val.contains_internal_ref() {
-                            return Err(ElmdbError::new(
-                                ErrorCode::ValidationFailed,
-                                format!("extra field '{fname}' cannot contain internal EntityRef/DanglingRef"),
-                            ));
-                        }
-                        extra.insert(fname.clone(), raw_val.clone());
-                    } else {
-                        return Err(ElmdbError::new(
-                            ErrorCode::UnknownField,
-                            format!("unknown field '{fname}' on type '{}'", tdef.name),
-                        ));
-                    }
-                }
-
-                // Check all required declared fields are present before allocating keys or mutating KV state.
-                for fdef in tdef.fields() {
-                    if !fdef.archived && !fdef.optional && !declared.contains_key(&fdef.id) {
-                        return Err(ElmdbError::new(
-                            ErrorCode::ValidationFailed,
-                            format!("missing required field '{}.{}'", tdef.name, fdef.name),
-                        ));
-                    }
-                }
-
-                let key = self.alloc_entity_key()?;
-                let ext_id = match external_id {
-                    Some(id) => id.clone(),
-                    None => self.alloc_auto_ext_id(tdef, key)?,
-                };
-
-                if !self.txn.put_no_overwrite(self.engine.dbs.ext_id, ext_id.as_bytes(), &key.0.to_le_bytes())? {
-                    return Err(ElmdbError::new(
-                        ErrorCode::EntityAlreadyExists,
-                        format!("entity '{ext_id}' already exists"),
-                    ));
-                }
-
-                let row = PackedRow {
-                    header: RowHeader {
-                        type_id: tdef.id,
-                        flags: 0,
-                        field_count: declared.len() as u16,
-                        ext_id: ext_id.clone(),
-                        updated_seq: self.commit_seq,
-                        created_at_ms: self.now_ms,
-                        updated_at_ms: self.now_ms,
-                        trashed_at_ms: 0,
-                    },
-                    fields: declared,
-                    extra,
-                };
-
-                self.write_row_and_blobs(key, None, &row)?;
-                self.txn.put(self.engine.dbs.adj, &type_list_key(tdef.id, key), &[])?;
-                self.update_ref_in_for_row(key, None, Some(&row))?;
-
-                self.record_pending_entity(key, tdef.id, None, Some(row), changed_fields, true);
-                slots.push((key, ext_id));
-                Ok(())
             }
             WireOp::Patch { target, fields } => {
                 let key = self.resolve_target(target, slots)?;
                 let old_row = self.load_packed_row(key)?;
-                let schema = Arc::clone(&self.schema);
-                let tdef = require_active_type(&schema, old_row.header.type_id)?;
-                if old_row.header.is_trashed() {
-                    return Err(ElmdbError::new(
-                        ErrorCode::EntityTrashed,
-                        format!("entity '{}' is trashed", old_row.header.ext_id),
-                    ));
-                }
-
-                let mut next = old_row.clone();
-                let mut changed_fields = FieldMask::empty();
-                for (fname, raw_val) in fields {
-                    if fname == "__proto__" || fname.starts_with("__archived_") {
-                        return Err(ElmdbError::new(
-                            ErrorCode::ValidationFailed,
-                            format!("reserved field name '{fname}' is not permitted"),
-                        ));
-                    }
-                    raw_val.validate_canonical()?;
-                    if let Some(fdef) = tdef.field_by_name(fname) {
-                        let resolved = self.validate_and_resolve_field(fdef, raw_val, slots)?;
-                        // Scrub any stale extra entry shadowed by a schema-evolved/renamed declared field.
-                        next.extra.remove(fname);
-                        if !next.fields.get(&fdef.id).is_some_and(|cur| cur.identical_repr(&resolved)) {
-                            changed_fields.insert(fdef.id);
-                            next.fields.insert(fdef.id, resolved);
-                        }
-                    } else if tdef.additional_fields {
-                        if raw_val.contains_internal_ref() {
-                            return Err(ElmdbError::new(
-                                ErrorCode::ValidationFailed,
-                                format!("extra field '{fname}' cannot contain internal EntityRef/DanglingRef"),
-                            ));
-                        }
-                        // Scrub any archived declared field with the same name so a later Unset cannot resurrect it.
-                        for f in tdef.fields() {
-                            if f.name == *fname && next.fields.remove(&f.id).is_some() {
-                                changed_fields.insert(f.id);
-                            }
-                        }
-                        if !next.extra.get(fname).is_some_and(|cur| cur.identical_repr(raw_val)) {
-                            changed_fields.insert(crate::row::EXTRA_BLOB_FIELD_ID);
-                            next.extra.insert(fname.clone(), raw_val.clone());
-                        }
-                    } else {
-                        return Err(ElmdbError::new(
-                            ErrorCode::UnknownField,
-                            format!("unknown field '{fname}' on type '{}'", tdef.name),
-                        ));
-                    }
-                }
-                next.header.updated_seq = self.commit_seq;
-                next.header.updated_at_ms = self.now_ms;
-                next.header.field_count = next.fields.len() as u16;
-
-                self.write_row_and_blobs(key, Some(&old_row), &next)?;
-                self.update_ref_in_for_row(key, Some(&old_row), Some(&next))?;
-                self.record_pending_entity(key, tdef.id, Some(old_row), Some(next), changed_fields, false);
-                Ok(())
+                self.apply_patch_key(key, old_row, fields, slots)
             }
             WireOp::Unset { target, fields } => {
                 let key = self.resolve_target(target, slots)?;

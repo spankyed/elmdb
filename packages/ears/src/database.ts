@@ -51,13 +51,19 @@ export interface EdgeDeltaEvent {
 
 /** Per-round primary delta payload passed to a `beforeCommit` hook inside a native LMDB savepoint. */
 export interface CommitDelta {
-  readonly commitSeq: number;
   readonly entities: readonly EntityDeltaEvent[];
   readonly edges: readonly EdgeDeltaEvent[];
 }
 
+/** Deterministic post-commit receipt returned by `transactWithReceipt`. */
+export interface TransactReceipt<T = unknown> {
+  readonly value: T;
+  readonly seq: number | null;
+  readonly durable: boolean;
+}
+
 /**
- * Pure port interface for an open elmdb v2 database handle.
+ * Pure port interface for an open elmdb v2/v3 database handle.
  *
  * Kept free of native runtime imports so `@elmdb/ears` (root entrypoint) works in browser/renderer
  * contexts or over custom transports, while `elmdb.Database` satisfies this interface with zero casts.
@@ -65,15 +71,21 @@ export interface CommitDelta {
 export interface EarsDatabase {
   readonly path: string;
   readonly readOnly: boolean;
-  openReport(): OpenReport;
+  readonly openReport: OpenReport;
   setSchema(schema: Schema): SchemaChange;
+  declareSchema(partial: Schema): SchemaChange;
   getSchema(): Schema;
   renameType(oldType: string, newType: string, rewriteIds?: boolean | undefined | null): number;
   renameField(typeName: string, oldField: string, newField: string): number;
   renameRelation(oldRel: string, newRel: string): number;
   executeWireBatch(payload: Uint8Array): BatchResult;
   transact(callback: () => unknown, options?: TransactOptions | undefined | null): unknown;
-  pendingCommitSeq(): number | null;
+  transactWithReceipt(
+    callback: () => unknown,
+    options?: TransactOptions | undefined | null,
+  ): TransactReceipt<unknown>;
+  inUnit(): boolean;
+  lastCommit(): number;
   nextCounter(name: string): number;
   getCounter(name: string): number;
   setCounter(name: string, value: number): void;
@@ -85,10 +97,12 @@ export interface EarsDatabase {
   ): number;
   unregisterBeforeCommit(hookId: number): boolean;
   get(extId: string): Row | null;
+  getField(extId: string, fieldName: string): unknown;
   getEdges(
     extId: string,
     relKind?: string | undefined | null,
     dir?: string | undefined | null,
+    targetId?: string | undefined | null,
   ): Array<RelationRow>;
   query(spec: QuerySpec): QueryAnswer;
   queryAsync(spec: QuerySpec): Promise<QueryAnswer>;

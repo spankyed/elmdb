@@ -1144,6 +1144,268 @@ fn field_kind_compatible(old: &FieldKind, new: &FieldKind) -> bool {
     }
 }
 
+fn field_kind_to_raw(schema: &CompiledSchema, kind: &FieldKind) -> RawFieldKind {
+    match kind {
+        FieldKind::String => RawFieldKind::String,
+        FieldKind::Number => RawFieldKind::Number,
+        FieldKind::Integer => RawFieldKind::Integer,
+        FieldKind::Int64 => RawFieldKind::Int64,
+        FieldKind::Boolean => RawFieldKind::Boolean,
+        FieldKind::Bytes => RawFieldKind::Bytes,
+        FieldKind::Timestamp => RawFieldKind::Timestamp,
+        FieldKind::Enum(values) => RawFieldKind::Enum { values: values.clone() },
+        FieldKind::Ref { to, on_delete } => RawFieldKind::Ref {
+            to: to.iter().filter_map(|tid| schema.type_by_id(*tid).map(|t| t.name.clone())).collect(),
+            on_delete: *on_delete,
+        },
+        FieldKind::List(inner) => RawFieldKind::List { of: Box::new(field_kind_to_raw(schema, inner)) },
+        FieldKind::Object => RawFieldKind::Object,
+        FieldKind::Any => RawFieldKind::Any,
+    }
+}
+
+impl CompiledSchema {
+    /// Converts all active (non-archived) types, fields, indexes, and relations back into a portable `RawSchema`.
+    pub fn to_raw_schema(&self) -> RawSchema {
+        let mut types = BTreeMap::new();
+        for td in &self.types {
+            if td.archived {
+                continue;
+            }
+            let mut fields = BTreeMap::new();
+            for fd in td.fields() {
+                if fd.archived {
+                    continue;
+                }
+                fields.insert(
+                    fd.name.clone(),
+                    RawField { kind: field_kind_to_raw(self, &fd.kind), optional: fd.optional, nullable: fd.nullable },
+                );
+            }
+            let mut indexes = BTreeMap::new();
+            for idx in &self.indexes {
+                if idx.type_id != td.id {
+                    continue;
+                }
+                let fname = |fid: FieldId| td.field_by_id(fid).map(|f| f.name.clone()).unwrap_or_default();
+                let kind = match &idx.kind {
+                    IndexKind::Value { fields: fs, unique } => {
+                        RawIndexKind::Value { fields: fs.iter().copied().map(fname).collect(), unique: *unique }
+                    }
+                    IndexKind::Order { field, locale } => {
+                        RawIndexKind::Order { field: fname(*field), locale: locale.clone() }
+                    }
+                    IndexKind::Text { fields: fs } => {
+                        RawIndexKind::Text { fields: fs.iter().map(|(fid, w)| (fname(*fid), *w)).collect() }
+                    }
+                    IndexKind::Trigram { fields: fs } => {
+                        RawIndexKind::Trigram { fields: fs.iter().copied().map(fname).collect() }
+                    }
+                    IndexKind::Vector { fields: fs, dims, quantization } => RawIndexKind::Vector {
+                        fields: fs.iter().copied().map(fname).collect(),
+                        dims: *dims,
+                        quantization: quantization.clone(),
+                    },
+                    IndexKind::Rank { relations, weighted } => RawIndexKind::Rank {
+                        relations: relations
+                            .iter()
+                            .filter_map(|rk| self.relation_by_id(*rk).map(|r| r.name.clone()))
+                            .collect(),
+                        weighted: *weighted,
+                    },
+                };
+                indexes.insert(idx.name.clone(), RawIndex { kind });
+            }
+            types.insert(
+                td.name.clone(),
+                RawType {
+                    fields,
+                    indexes,
+                    additional_fields: td.additional_fields,
+                    short_code: td.short_code.clone(),
+                    change_order: td.change_order,
+                    declared_by: td.declared_by.clone(),
+                },
+            );
+        }
+
+        let mut relations = BTreeMap::new();
+        for rd in &self.relations {
+            if rd.archived {
+                continue;
+            }
+            let endpoints = rd
+                .endpoints
+                .iter()
+                .filter_map(|(s, t)| {
+                    Some(RawEndpoint {
+                        source: self.type_by_id(*s)?.name.clone(),
+                        target: self.type_by_id(*t)?.name.clone(),
+                    })
+                })
+                .collect();
+            relations.insert(
+                rd.name.clone(),
+                RawRelation {
+                    cardinality: rd.cardinality,
+                    acyclic: rd.acyclic,
+                    weighted: rd.weighted,
+                    endpoints,
+                    declared_by: rd.declared_by.clone(),
+                },
+            );
+        }
+        RawSchema { types, relations }
+    }
+}
+
+fn merge_raw_field_kind_additive(
+    type_name: &str,
+    field_name: &str,
+    existing: &RawFieldKind,
+    incoming: &RawFieldKind,
+) -> Result<RawFieldKind> {
+    if existing == incoming {
+        return Ok(existing.clone());
+    }
+    match (existing, incoming) {
+        (RawFieldKind::Enum { values: old }, RawFieldKind::Enum { values: new }) => {
+            let mut merged = old.clone();
+            for v in new {
+                if !merged.contains(v) {
+                    merged.push(v.clone());
+                }
+            }
+            Ok(RawFieldKind::Enum { values: merged })
+        }
+        (
+            RawFieldKind::Ref { to: old_to, on_delete: old_del },
+            RawFieldKind::Ref { to: new_to, on_delete: new_del },
+        ) if old_del == new_del => {
+            let mut merged = old_to.clone();
+            for t in new_to {
+                if !merged.contains(t) {
+                    merged.push(t.clone());
+                }
+            }
+            Ok(RawFieldKind::Ref { to: merged, on_delete: *old_del })
+        }
+        (RawFieldKind::List { of: old_inner }, RawFieldKind::List { of: new_inner }) => {
+            let merged_inner = merge_raw_field_kind_additive(type_name, field_name, old_inner, new_inner)?;
+            Ok(RawFieldKind::List { of: Box::new(merged_inner) })
+        }
+        _ => Err(ElmdbError::new(
+            ErrorCode::InvalidSchema,
+            format!("incompatible re-declaration of field '{type_name}.{field_name}': {existing:?} vs {incoming:?}"),
+        )),
+    }
+}
+
+/// Monotonically merges `partial` into `base`'s active schema without archiving omitted types,
+/// fields, indexes, or relations. Incompatible re-declarations fail with `INVALID_SCHEMA`.
+pub fn merge_additive_schema(base: &CompiledSchema, partial: &RawSchema) -> Result<RawSchema> {
+    let mut merged = base.to_raw_schema();
+
+    for (type_name, ptype) in &partial.types {
+        match merged.types.get_mut(type_name) {
+            None => {
+                merged.types.insert(type_name.clone(), ptype.clone());
+            }
+            Some(existing) => {
+                if let (Some(old_sc), Some(new_sc)) = (&existing.short_code, &ptype.short_code)
+                    && old_sc != new_sc
+                {
+                    return Err(ElmdbError::new(
+                        ErrorCode::InvalidSchema,
+                        format!("incompatible shortCode on type '{type_name}': '{old_sc}' vs '{new_sc}'"),
+                    ));
+                }
+                if existing.short_code.is_none() {
+                    existing.short_code = ptype.short_code.clone();
+                }
+                existing.additional_fields |= ptype.additional_fields;
+                existing.change_order |= ptype.change_order;
+                if existing.declared_by.is_none() {
+                    existing.declared_by = ptype.declared_by.clone();
+                }
+
+                for (fname, pfield) in &ptype.fields {
+                    match existing.fields.get_mut(fname) {
+                        None => {
+                            existing.fields.insert(fname.clone(), pfield.clone());
+                        }
+                        Some(efield) => {
+                            if efield.optional && !pfield.optional {
+                                return Err(ElmdbError::new(
+                                    ErrorCode::InvalidSchema,
+                                    format!(
+                                        "cannot tighten optional field '{type_name}.{fname}' to required in declare()"
+                                    ),
+                                ));
+                            }
+                            if efield.nullable && !pfield.nullable {
+                                return Err(ElmdbError::new(
+                                    ErrorCode::InvalidSchema,
+                                    format!(
+                                        "cannot tighten nullable field '{type_name}.{fname}' to non-nullable in declare()"
+                                    ),
+                                ));
+                            }
+                            efield.kind = merge_raw_field_kind_additive(type_name, fname, &efield.kind, &pfield.kind)?;
+                            efield.optional |= pfield.optional;
+                            efield.nullable |= pfield.nullable;
+                        }
+                    }
+                }
+
+                for (iname, pidx) in &ptype.indexes {
+                    match existing.indexes.get(iname) {
+                        None => {
+                            existing.indexes.insert(iname.clone(), pidx.clone());
+                        }
+                        Some(eidx) if eidx == pidx => {}
+                        Some(_) => {
+                            return Err(ElmdbError::new(
+                                ErrorCode::InvalidSchema,
+                                format!("incompatible re-declaration of index '{type_name}.{iname}'"),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (rel_name, prel) in &partial.relations {
+        match merged.relations.get_mut(rel_name) {
+            None => {
+                merged.relations.insert(rel_name.clone(), prel.clone());
+            }
+            Some(existing) => {
+                if existing.cardinality != prel.cardinality
+                    || existing.acyclic != prel.acyclic
+                    || existing.weighted != prel.weighted
+                {
+                    return Err(ElmdbError::new(
+                        ErrorCode::InvalidSchema,
+                        format!("incompatible re-declaration of relation '{rel_name}'"),
+                    ));
+                }
+                for ep in &prel.endpoints {
+                    if !existing.endpoints.contains(ep) {
+                        existing.endpoints.push(ep.clone());
+                    }
+                }
+                if existing.declared_by.is_none() {
+                    existing.declared_by = prel.declared_by.clone();
+                }
+            }
+        }
+    }
+
+    Ok(merged)
+}
+
 #[cfg(test)]
 mod capability_tests {
     use super::*;
@@ -1394,5 +1656,150 @@ mod capability_tests {
         let note_rt = roundtripped.type_by_name("Note").unwrap();
         assert_eq!(note_rt.field_by_name("heading").unwrap().id, title_id);
         assert_eq!(note_rt.field_by_id(title_id).unwrap().name, "heading");
+    }
+
+    #[test]
+    fn merge_additive_schema_preserves_omitted_widens_compatible_and_rejects_conflicts() {
+        let base_raw = RawSchema {
+            types: BTreeMap::from([(
+                "Note".into(),
+                RawType {
+                    short_code: Some("NOTE".into()),
+                    fields: BTreeMap::from([
+                        ("title".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false }),
+                        (
+                            "status".into(),
+                            RawField {
+                                kind: RawFieldKind::Enum { values: vec!["open".into()] },
+                                optional: true,
+                                nullable: true,
+                            },
+                        ),
+                    ]),
+                    indexes: BTreeMap::from([(
+                        "by_title".into(),
+                        RawIndex { kind: RawIndexKind::Value { fields: vec!["title".into()], unique: false } },
+                    )]),
+                    ..Default::default()
+                },
+            )]),
+            relations: BTreeMap::from([(
+                "links".into(),
+                RawRelation {
+                    cardinality: Cardinality::ManyToMany,
+                    acyclic: false,
+                    weighted: false,
+                    endpoints: vec![RawEndpoint { source: "Note".into(), target: "Note".into() }],
+                    declared_by: None,
+                },
+            )]),
+        };
+        let mut pool = SubDbPool::default();
+        let (compiled, _) = CompiledSchema::compile(&base_raw, None, &mut pool).unwrap();
+
+        // Additive merge: adds new type Widget, adds field to Note, widens enum & relation endpoints.
+        let partial = RawSchema {
+            types: BTreeMap::from([
+                (
+                    "Note".into(),
+                    RawType {
+                        fields: BTreeMap::from([
+                            (
+                                "status".into(),
+                                RawField {
+                                    kind: RawFieldKind::Enum { values: vec!["open".into(), "closed".into()] },
+                                    optional: true,
+                                    nullable: true,
+                                },
+                            ),
+                            ("body".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false }),
+                        ]),
+                        additional_fields: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "Widget".into(),
+                    RawType {
+                        fields: BTreeMap::from([(
+                            "label".into(),
+                            RawField { kind: RawFieldKind::String, optional: false, nullable: false },
+                        )]),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            relations: BTreeMap::from([(
+                "links".into(),
+                RawRelation {
+                    cardinality: Cardinality::ManyToMany,
+                    acyclic: false,
+                    weighted: false,
+                    endpoints: vec![RawEndpoint { source: "Note".into(), target: "Widget".into() }],
+                    declared_by: None,
+                },
+            )]),
+        };
+
+        let merged = merge_additive_schema(&compiled, &partial).unwrap();
+        assert!(merged.types.contains_key("Note"));
+        assert!(merged.types.contains_key("Widget"));
+        let note = &merged.types["Note"];
+        assert_eq!(note.short_code.as_deref(), Some("NOTE"));
+        assert!(note.fields.contains_key("title"));
+        assert!(note.fields.contains_key("body"));
+        assert!(note.indexes.contains_key("by_title"));
+        assert!(note.additional_fields);
+        let RawFieldKind::Enum { values } = &note.fields["status"].kind else { panic!("expected enum") };
+        assert_eq!(values, &vec!["open".to_string(), "closed".to_string()]);
+        let rel = &merged.relations["links"];
+        assert!(rel.endpoints.contains(&RawEndpoint { source: "Note".into(), target: "Note".into() }));
+        assert!(rel.endpoints.contains(&RawEndpoint { source: "Note".into(), target: "Widget".into() }));
+
+        // Incompatible field kind rejected with InvalidSchema.
+        let bad_kind = RawSchema {
+            types: BTreeMap::from([(
+                "Note".into(),
+                RawType {
+                    fields: BTreeMap::from([(
+                        "title".into(),
+                        RawField { kind: RawFieldKind::Integer, optional: false, nullable: false },
+                    )]),
+                    ..Default::default()
+                },
+            )]),
+            relations: BTreeMap::new(),
+        };
+        assert_eq!(merge_additive_schema(&compiled, &bad_kind).unwrap_err().code, ErrorCode::InvalidSchema);
+
+        // Tightening optional/nullable rejected with InvalidSchema.
+        let bad_tighten = RawSchema {
+            types: BTreeMap::from([(
+                "Note".into(),
+                RawType {
+                    fields: BTreeMap::from([(
+                        "status".into(),
+                        RawField {
+                            kind: RawFieldKind::Enum { values: vec!["open".into()] },
+                            optional: false,
+                            nullable: true,
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            )]),
+            relations: BTreeMap::new(),
+        };
+        assert_eq!(merge_additive_schema(&compiled, &bad_tighten).unwrap_err().code, ErrorCode::InvalidSchema);
+
+        // Conflicting short_code rejected with InvalidSchema.
+        let bad_sc = RawSchema {
+            types: BTreeMap::from([(
+                "Note".into(),
+                RawType { short_code: Some("OTHER".into()), ..Default::default() },
+            )]),
+            relations: BTreeMap::new(),
+        };
+        assert_eq!(merge_additive_schema(&compiled, &bad_sc).unwrap_err().code, ErrorCode::InvalidSchema);
     }
 }

@@ -20,6 +20,7 @@ export interface BatchWriter {
   destroy(target: EntityTarget): this;
   link(source: EntityTarget, relKind: string, target: EntityTarget, opts?: LinkOptions): this;
   unlink(source: EntityTarget, relKind?: string, target?: EntityTarget): this;
+  upsert(typeName: string, row: { readonly id: string } & Record<string, unknown>): this;
   readonly length: number;
   encode(returnFlags?: number): Uint8Array;
 }
@@ -103,6 +104,13 @@ class WireBatchWriterImpl implements BatchWriter {
       if (relKind === undefined && target === undefined) this.#inner.unlink(source);
       else if (target === undefined) this.#inner.unlink(source, relKind);
       else this.#inner.unlink(source, relKind, target);
+    });
+    return this;
+  }
+
+  upsert(typeName: string, row: { readonly id: string } & Record<string, unknown>): this {
+    wrapBuilderOp(() => {
+      this.#inner.upsert(typeName, row);
     });
     return this;
   }

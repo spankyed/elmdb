@@ -32,8 +32,10 @@ export declare class Database {
   static load(dumpFile: string, targetDir: string): DumpReport
   get path(): string
   get readOnly(): boolean
-  openReport(): OpenReport
+  get openReport(): OpenReport
   setSchema(schema: Schema): SchemaChange
+  /** Monotonically declares additional types, fields, indexes, or relations without archiving omitted definitions. */
+  declareSchema(partial: Schema): SchemaChange
   getSchema(): Schema
   renameType(oldType: string, newType: string, rewriteIds?: boolean | undefined | null): number
   renameField(typeName: string, oldField: string, newField: string): number
@@ -50,8 +52,15 @@ export declare class Database {
    * - `beforeCommit` hooks run once on the outermost commit unless `{ runBeforeCommit: false }`.
    */
   transact(callback: () => unknown, options?: TransactOptions | undefined | null): unknown
-  /** Returns the pending commit sequence while inside `transact()` or `beforeCommit`, or `null` outside a write txn. */
-  pendingCommitSeq(): number | null
+  /**
+   * Executes a strictly-synchronous callback inside a write transaction (or native savepoint when nested)
+   * and returns a deterministic post-commit receipt `{ value, seq, durable }`.
+   */
+  transactWithReceipt(callback: () => unknown, options?: TransactOptions | undefined | null): { readonly value: unknown; readonly seq: number | null; readonly durable: boolean }
+  /** Returns `true` when currently inside an active `transact()` or `beforeCommit` unit on this handle. */
+  inUnit(): boolean
+  /** Returns the newest committed sequence number in O(1) without computing full `DatabaseStats`. */
+  lastCommit(): number
   /**
    * Atomically increments and returns the named persistent counter (`1, 2, 3, ...`).
    * Participates in the active `transact()` / `beforeCommit` savepoint and rolls back on abort.
@@ -71,19 +80,24 @@ export declare class Database {
   /**
    * Registers a synchronous same-thread JS `beforeCommit` hook.
    *
-   * The callback receives `{ commitSeq, entities, edges }` inside a native LMDB nested savepoint:
-   * - Full read-your-own-writes (`get`, `getEdges`, `query`, `getCounter`, `nextCounter`, `setCounter`,
-   *   `pendingCommitSeq`, `executeWireBatch`, and nested `transact`) are available directly inside the hook.
+   * The callback receives `{ entities, edges }` inside a native LMDB nested savepoint:
+   * - Full read-your-own-writes (`get`, `getField`, `getEdges`, `query`, `getCounter`, `nextCounter`, `setCounter`,
+   *   `executeWireBatch`, and nested `transact`) are available directly inside the hook.
    * - Throwing an error aborts the commit cleanly with `HOOK_ABORTED`.
    * - Returning a `Uint8Array`/`Buffer` containing an `elmdb-wire` batch applies those derived writes
    *   in the same savepoint cascade (up to `MAX_HOOK_ROUNDS`).
    */
-  registerBeforeCommit(typeNames: Array<string> | null | undefined, callback: (delta: { commitSeq: number; entities: Array<{ id: string; typeName: string; op: 'create' | 'update' | 'trash' | 'restore' | 'destroy' }>; edges: Array<{ relKind: string; op: 'link' | 'unlink' | 'update'; sourceId: string; targetId: string }> }) => unknown): number
+  registerBeforeCommit(typeNames: Array<string> | null | undefined, callback: (delta: { entities: Array<{ id: string; typeName: string; op: 'create' | 'update' | 'trash' | 'restore' | 'destroy' }>; edges: Array<{ relKind: string; op: 'link' | 'unlink' | 'update'; sourceId: string; targetId: string }> }) => unknown): number
   unregisterBeforeCommit(hookId: number): boolean
   /** Reads one entity row by external ID with all `EntityRef`s resolved in a single pinned MVCC snapshot. */
   get(extId: string): Row | null
-  /** Lists outgoing, incoming, or both-direction relations for `extId`. */
-  getEdges(extId: string, relKind?: string | null | undefined, dir?: string | null | undefined): Array<RelationRow>
+  /**
+   * Reads a single field of `extId` via O(log F) `FieldDir` binary search without decoding sibling fields.
+   * Returns `undefined` when the entity or field is absent, and `null` when the field value is explicitly `null`.
+   */
+  getField(extId: string, fieldName: string): unknown
+  /** Lists outgoing, incoming, or both-direction relations for `extId`, optionally filtered by `relKind` and `targetId`. */
+  getEdges(extId: string, relKind?: string | null | undefined, dir?: string | null | undefined, targetId?: string | null | undefined): Array<RelationRow>
   /** Executes a `QuerySpec` synchronously on a pinned lock-free MVCC read snapshot. */
   query(spec: QuerySpec): QueryAnswer
   /** Executes a `QuerySpec` off-thread on Node's libuv worker pool. */
@@ -140,10 +154,12 @@ export interface OpenOptions {
   groupCommitIntervalMs?: number
 }
 
-/** Options for `Database.transact`. */
+/** Options for `Database.transact` and `Database.transactWithReceipt`. */
 export interface TransactOptions {
   /** Whether registered `beforeCommit` hooks run when the outermost transaction commits (default `true`). */
   runBeforeCommit?: boolean
+  /** When `true`, ensures the committed transaction is synced durably before returning (default `false`). */
+  waitDurable?: boolean
 }
 
 /** Watch throttling & delivery mode policy for `registerWatch`. */

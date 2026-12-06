@@ -472,6 +472,33 @@ class WireBatchBuilder {
     return this;
   }
 
+  /**
+   * Creates an entity if absent or merges defined fields into an existing entity of `typeName`
+   * (refusing cross-type ID collisions with `TYPE_MISMATCH`).
+   * @param {string} typeName
+   * @param {{ readonly id: string } & Record<string, unknown>} row
+   */
+  upsert(typeName, row) {
+    if (!isPlainObject(row)) {
+      throw new TypeError('upsert row must be a plain object with a non-empty string id');
+    }
+    const id = /** @type {Record<string, unknown>} */ (row).id;
+    if (typeof id !== 'string' || id.length === 0) {
+      throw new TypeError('upsert row.id must be a non-empty string');
+    }
+    /** @type {Record<string, unknown>} */
+    const fields = {};
+    for (const key of Object.keys(row)) {
+      if (key === 'id') continue;
+      const val = /** @type {Record<string, unknown>} */ (row)[key];
+      if (val !== undefined) {
+        fields[key] = val;
+      }
+    }
+    this._ops.push({ tag: 9, typeName, externalId: id, fields });
+    return this;
+  }
+
   /** @returns {number} */
   get length() {
     return this._ops.length;
@@ -557,6 +584,11 @@ class WireBatchBuilder {
           } else {
             w.u8(0);
           }
+          break;
+        case 9:
+          w.ident(op.typeName, 'Type name');
+          w.ident(op.externalId, 'Entity ID');
+          w.fieldPairs(op.fields);
           break;
       }
     }

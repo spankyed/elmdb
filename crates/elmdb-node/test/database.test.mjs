@@ -44,7 +44,7 @@ test('open, schema evolution, O(1) rename, archive & purge, backup, dump/load, a
 
   assert.equal(db.readOnly, false);
   assert.equal(db.path, dir);
-  assert.equal(db.openReport().status, 'fresh');
+  assert.equal(db.openReport.status, 'fresh');
 
   // Execute batch + enforce unique index
   db.executeWireBatch(buildWireBatch((b) => {
@@ -147,7 +147,7 @@ test('open, schema evolution, O(1) rename, archive & purge, backup, dump/load, a
 
   // P0-5: Backup opens with clean openReport status (verified synced.v2 sidecar)
   const bakCheck = Database.open(backupDir, { readOnly: true });
-  assert.equal(bakCheck.openReport().status, 'clean');
+  assert.equal(bakCheck.openReport.status, 'clean');
   bakCheck.close();
 
   // P1-8: Reject readOnly + schema and out-of-range u32 maxDbs before touching disk
@@ -173,16 +173,15 @@ test('transact nested savepoints, RYOW, counters, runBeforeCommit: false, and Pr
     rmSync(tmp, { recursive: true, force: true });
   });
 
-  assert.equal(db.pendingCommitSeq(), null);
+  assert.equal(db.inUnit(), false);
   assert.equal(db.getCounter('NOTE'), 0);
 
   let hookRuns = 0;
-  let hookSawSeq = null;
   let hookSawOuter = false;
   const hid = db.registerBeforeCommit(['Note'], (delta) => {
     hookRuns++;
-    hookSawSeq = delta.commitSeq;
-    assert.equal(db.pendingCommitSeq(), delta.commitSeq);
+    assert.equal('commitSeq' in delta, false);
+    assert.equal(db.inUnit(), true);
     hookSawOuter = db.get('n-outer') !== null && db.get('n-inner-abort') === null;
     db.nextCounter('HOOK');
     return null;
@@ -196,9 +195,8 @@ test('transact nested savepoints, RYOW, counters, runBeforeCommit: false, and Pr
     }
   }
 
-  const ret = db.transact(() => {
-    const seq = db.pendingCommitSeq();
-    assert.equal(typeof seq, 'number');
+  const receipt = db.transactWithReceipt(() => {
+    assert.equal(db.inUnit(), true);
     assert.equal(db.nextCounter('NOTE'), 1);
     db.executeWireBatch(buildWireBatch((b) => { b.create('Note', { title: 'Outer' }, 'n-outer'); }));
 
@@ -226,13 +224,14 @@ test('transact nested savepoints, RYOW, counters, runBeforeCommit: false, and Pr
     assert.equal(db.getCounter('NOTE'), 2);
     assert.notEqual(db.get('n-outer'), null);
     assert.notEqual(db.get('n-inner-ok'), null);
-    return { seq, count: db.query({ source: { kind: 'type', typeName: 'Note' }, terminal: { kind: 'count' } }).count };
+    return { count: db.query({ source: { kind: 'type', typeName: 'Note' }, terminal: { kind: 'count' } }).count };
   });
 
-  assert.equal(ret.count, 2);
-  assert.equal(db.pendingCommitSeq(), null);
+  assert.equal(receipt.value.count, 2);
+  assert.equal(typeof receipt.seq, 'number');
+  assert.equal(receipt.seq, db.lastCommit());
+  assert.equal(db.inUnit(), false);
   assert.equal(hookRuns, 1);
-  assert.equal(hookSawSeq, ret.seq);
   assert.equal(hookSawOuter, true);
   assert.equal(db.getCounter('NOTE'), 2);
   assert.equal(db.getCounter('HOOK'), 1);
@@ -429,14 +428,14 @@ test('PR #268 Batch 3: unified JSON-to-JS numbers (> u32::MAX, no BigInt) and be
   assert.equal(typeof st.pageSizeBytes, 'number');
   assert.doesNotThrow(() => JSON.stringify(st));
 
-  const rep = db.openReport();
+  const rep = db.openReport;
   assert.equal(typeof rep.observedTxnid, 'number');
   assert.doesNotThrow(() => JSON.stringify(rep));
 
   assert.equal(typeof batchRes.commitSeq, 'number');
   assert.doesNotThrow(() => JSON.stringify(batchRes));
 
-  assert.equal(typeof hookDelta.commitSeq, 'number');
+  assert.equal('commitSeq' in hookDelta, false);
   assert.doesNotThrow(() => JSON.stringify(hookDelta));
 
   const dumpFile = join(tmp, 'metrics.json');

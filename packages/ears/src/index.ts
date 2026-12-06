@@ -28,6 +28,7 @@ export type {
   EntityDeltaEvent,
   FusionMethod,
   SortDirection,
+  TransactReceipt,
 } from './database.ts';
 
 export {

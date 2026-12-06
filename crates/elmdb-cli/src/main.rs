@@ -176,10 +176,16 @@ mod tests {
             durable_txnid: Some(7),
             observed_txnid: 7,
             valid_slots: 2,
+            restored: Some(elmdb::protocol::RestoredReport { sequence: Some(7) }),
         };
         assert!(rollback_notice(&rb).is_some_and(|s| s.contains("7")));
-        let clean =
-            elmdb::OpenReport { status: "clean".into(), durable_txnid: Some(7), observed_txnid: 7, valid_slots: 2 };
+        let clean = elmdb::OpenReport {
+            status: "clean".into(),
+            durable_txnid: Some(7),
+            observed_txnid: 7,
+            valid_slots: 2,
+            restored: None,
+        };
         assert!(rollback_notice(&clean).is_none());
     }
 

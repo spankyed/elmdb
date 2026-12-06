@@ -102,11 +102,17 @@ export async function exerciseBinding(dir: string, schema: Schema, spec: QuerySp
   void builderAlias;
 
   const batchRes: BatchResult = db.executeWireBatch(frame);
-  const report: OpenReport = db.openReport();
+  const report: OpenReport = db.openReport;
   const change: SchemaChange = db.setSchema(schema);
+  const declared: SchemaChange = db.declareSchema(schema);
   const current: Schema = db.getSchema();
   const row: Row | null = db.get('id');
-  const edges: RelationRow[] = db.getEdges('id');
+  const fieldVal: unknown = db.getField('id', 'title');
+  const edges: RelationRow[] = db.getEdges('id', undefined, undefined, 'target');
+  const lc: number = db.lastCommit();
+  const inUnit: boolean = db.inUnit();
+  const receipt = db.transactWithReceipt(() => 'ok', { waitDurable: true });
+  void [declared, fieldVal, lc, inUnit, receipt];
   const answer: QueryAnswer = db.query(spec);
   const asyncAnswer: QueryAnswer = await db.queryAsync(spec);
   const checked: CheckReport = db.check();

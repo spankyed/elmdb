@@ -44,5 +44,6 @@ export type ErrorCode =
   | 'PANICKED'
   | 'ALREADY_LOADED'
   | 'TXN_FULL'
+  | 'TYPE_MISMATCH'
 ;
 

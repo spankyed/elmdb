@@ -290,7 +290,7 @@ describe('@elmdb/ears fast-check model-based oracle suite', () => {
         let hookInvocations = 0;
         const unsub = engine.beforeCommit(null, (delta) => {
           hookInvocations++;
-          expect(engine.pendingCommitSeq()).toBe(delta.commitSeq);
+          expect('commitSeq' in delta).toBe(false);
         });
 
         try {

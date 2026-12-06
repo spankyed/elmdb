@@ -104,18 +104,22 @@ describe('@elmdb/ears defineEars typed facade', () => {
     expect(typed.admin().stats().typeCounts['Issue']).toBe(2);
     expect(typed.watches().settled()).toBe(true);
 
-    // Typed transact + counters + pendingCommitSeq
-    expect(typed.pendingCommitSeq()).toBeNull();
-    const seqNum = typed.transact(() => {
-      const pending = typed.pendingCommitSeq();
-      expect(typeof pending).toBe('number');
+    // Typed transactWithReceipt + counters + lastCommit + getField + upsert
+    const beforeSeq = typed.lastCommit();
+    const receipt = typed.transactWithReceipt(() => {
       expect(typed.nextCounter('ISS')).toBe(1);
       typed.setCounter('ISS', 10);
       expect(typed.getCounter('ISS')).toBe(10);
       return typed.nextCounter('ISS');
     });
-    expect(seqNum).toBe(11);
+    expect(receipt.value).toBe(11);
+    expect(typeof receipt.seq).toBe('number');
+    expect(receipt.seq).toBeGreaterThan(beforeSeq);
+    expect(typed.lastCommit()).toBe(receipt.seq);
     expect(typed.getCounter('ISS')).toBe(11);
+    expect(typed.getField(issueId, 'points')).toBe(8);
+    typed.upsert('Issue', { id: issueId, points: 4 });
+    expect(typed.getField(issueId, 'points')).toBe(4);
 
     // Compile-time negative checks (verified by tsc during `npm run typecheck:ears`):
     const _typeChecks = (): void => {

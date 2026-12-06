@@ -64,6 +64,8 @@ export interface WatchController {
   flushSync(nowMs?: number): number;
   /** True when no watches are dirty or currently running. */
   settled(): boolean;
+  /** Resolves as soon as all watches are settled (`settled() === true`). */
+  settledAsync(): Promise<void>;
   /** True when all watches are caught up (or, with `soon: true`, have no immediately due work). */
   caughtUp(soon?: boolean): boolean;
   /**
@@ -140,6 +142,7 @@ const WATCH_ERROR_POLICY: Readonly<Record<EarsErrorCode, WatchErrorPolicy>> = Ob
   CYCLE_DETECTED: 'transient',
   REFERENCED: 'transient',
   ENDPOINT_MISMATCH: 'permanent_watch',
+  TYPE_MISMATCH: 'permanent_watch',
   HOOK_ABORTED: 'transient',
   HOOK_CYCLE_LIMIT: 'transient',
   ASYNC_CALLBACK_FORBIDDEN: 'permanent_watch',
@@ -428,7 +431,7 @@ export class WatchPump implements WatchController {
   flushSync(nowMs?: number): number {
     let dbInWriteTxn = false;
     try {
-      dbInWriteTxn = this.#db.pendingCommitSeq() !== null;
+      dbInWriteTxn = this.#db.inUnit();
     } catch {
       // If the handle is closed/poisoned, fall through so `#stopped` / `#drain` handles it cleanly.
     }
@@ -466,6 +469,13 @@ export class WatchPump implements WatchController {
     } catch (error) {
       throw toEarsError(error);
     }
+  }
+
+  settledAsync(): Promise<void> {
+    if (!this.#pumping && this.settled()) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      this.onSettled(resolve);
+    });
   }
 
   caughtUp(soon?: boolean): boolean {

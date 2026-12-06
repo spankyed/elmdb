@@ -119,7 +119,7 @@ test('a database opened via openAsync registers for exit cleanup and flushes gro
   }
   const db = Database.open(dir, { durability: 'grouped' });
   try {
-    assert.equal(db.openReport().status, 'clean');
+    assert.equal(db.openReport.status, 'clean');
     assert.equal(db.stats().commitSeq, seq);
     assert.equal(db.get('Note-async-1').fields.title, 'async-kept');
   } finally {

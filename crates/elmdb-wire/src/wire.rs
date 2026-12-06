@@ -86,6 +86,11 @@ pub enum WireOp {
         rel_kind: Option<String>,
         target: Option<EntityTarget>,
     },
+    Upsert {
+        type_name: String,
+        external_id: String,
+        fields: Vec<(String, CanonicalValue)>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +182,12 @@ pub fn encode_batch(return_flags: CommitReturnFlags, ops: &[WireOp]) -> Vec<u8> 
                     None => out.push(0),
                 }
             }
+            WireOp::Upsert { type_name, external_id, fields } => {
+                out.push(9);
+                write_str(type_name, &mut out);
+                write_str(external_id, &mut out);
+                write_field_pairs(fields, &mut out);
+            }
         }
     }
     out
@@ -263,6 +274,12 @@ pub fn decode_batch(buf: &[u8]) -> Result<DecodedBatch> {
                     _ => return Err(ElmdbError::new(ErrorCode::InvalidWireFrame, "bad target opt tag")),
                 };
                 WireOp::Unlink { source, rel_kind, target }
+            }
+            9 => {
+                let type_name = r.read_str()?.to_owned();
+                let external_id = r.read_str()?.to_owned();
+                let fields = read_field_pairs(&mut r)?;
+                WireOp::Upsert { type_name, external_id, fields }
             }
             other => {
                 return Err(ElmdbError::new(ErrorCode::InvalidWireFrame, format!("unknown wire op tag {other}")));
@@ -845,5 +862,27 @@ mod tests {
         assert_eq!(decoded_res.rows[0].id, "t1");
         assert_eq!(decoded_res.rows[0].type_name, "T");
         assert_eq!(decoded_res.rows[0].fields, vec![("n".into(), CanonicalValue::Int(7))]);
+    }
+
+    #[test]
+    fn upsert_wire_op_roundtrips() {
+        let ops = vec![
+            WireOp::Upsert {
+                type_name: "Thread".into(),
+                external_id: "Thread-1".into(),
+                fields: vec![
+                    ("topic".into(), CanonicalValue::String("hello".into())),
+                    ("count".into(), CanonicalValue::Int(3)),
+                ],
+            },
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("Note-1".into()),
+                fields: vec![("title".into(), CanonicalValue::String("x".into()))],
+            },
+        ];
+        let encoded = encode_batch(CommitReturnFlags::NONE, &ops);
+        let decoded = decode_batch(&encoded).unwrap();
+        assert_eq!(decoded.ops, ops);
     }
 }

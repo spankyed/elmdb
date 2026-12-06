@@ -54,18 +54,28 @@ static NEXT_DB_ID: StdAtomicU64 = StdAtomicU64::new(1);
 /// Kept at bit 48 so every hook ID stays exact within IEEE-754 JS safe integers (`< 2^53`).
 const HOST_HOOK_ID_FLAG: u64 = 1u64 << 48;
 
-/// Options controlling `Database::transact_scoped`.
+/// Options controlling `Database::transact_scoped` / `Database::transact_scoped_receipt`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransactOptions {
     /// Whether `beforeCommit` hooks fire on the outermost commit (default `true`).
     /// Pass `false` for projection catch-up chunks that must bypass hooks.
     pub run_before_commit: bool,
+    /// When `true`, ensures the committed transaction is synced durably before returning (default `false`).
+    pub wait_durable: bool,
 }
 
 impl Default for TransactOptions {
     fn default() -> Self {
-        Self { run_before_commit: true }
+        Self { run_before_commit: true, wait_durable: false }
     }
+}
+
+/// Deterministic post-commit receipt returned by `Database::transact_scoped_receipt`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedTransactReceipt<R> {
+    pub value: R,
+    pub seq: Option<u64>,
+    pub durable: bool,
 }
 
 /// Entity delta record delivered to host/JS `beforeCommit` hooks.
@@ -497,6 +507,21 @@ impl Database {
         })
     }
 
+    /// Returns `true` if the current thread is inside an active `transact()` or `beforeCommit` unit on this handle.
+    pub fn in_unit(&self) -> bool {
+        self.has_active_txn()
+    }
+
+    /// Returns the newest committed sequence number in O(1) without computing full `DatabaseStats`.
+    pub fn last_commit(&self) -> Result<u64> {
+        let eng = self.enter_op()?;
+        if self.has_active_txn() {
+            return self.with_active_ctx(|ctx| read_commit_seq(ctx.txn(), &ctx.dbs()));
+        }
+        let (ro, _) = eng.begin_read_pinned()?;
+        read_commit_seq(&ro, &eng.dbs())
+    }
+
     /// Returns the pending monotonic commit sequence number if currently inside `transact()` or `beforeCommit`,
     /// or `None` outside an active write transaction.
     pub fn pending_commit_seq(&self) -> Option<u64> {
@@ -543,11 +568,29 @@ impl Database {
         self.set_raw_schema(&raw)
     }
 
+    /// Monotonically declares additional types, fields, indexes, or relations without archiving omitted definitions.
+    pub fn declare_schema(&self, partial: &Schema) -> Result<SchemaChange> {
+        let raw = RawSchema::from(partial);
+        self.declare_raw_schema(&raw)
+    }
+
     pub fn set_raw_schema(&self, raw: &RawSchema) -> Result<SchemaChange> {
+        self.apply_schema_change("setSchema", |eng| eng.set_schema(raw))
+    }
+
+    pub fn declare_raw_schema(&self, partial: &RawSchema) -> Result<SchemaChange> {
+        self.apply_schema_change("declareSchema", |eng| eng.declare_schema(partial))
+    }
+
+    fn apply_schema_change(
+        &self,
+        op_name: &str,
+        f: impl FnOnce(&EngineHandle) -> Result<(Arc<CompiledSchema>, elmdb_engine::SchemaDiff)>,
+    ) -> Result<SchemaChange> {
         let eng = self.enter_op()?;
         self.require_writable()?;
-        self.forbid_inside_txn("setSchema")?;
-        let (compiled, diff) = eng.set_schema(raw)?;
+        self.forbid_inside_txn(op_name)?;
+        let (compiled, diff) = f(&eng)?;
         let (ro, ro_schema) = eng.begin_read_pinned()?;
         let seq = read_commit_seq(&ro, &eng.dbs())?;
         let maint_seq = read_maint_seq(&ro, &eng.dbs())?;
@@ -614,14 +657,26 @@ impl Database {
     ///   savepoint; returning `Err` rolls back ONLY the inner savepoint while outer writes stay visible via RYOW.
     ///   `beforeCommit` never fires on inner savepoint release.
     pub fn transact_scoped<R>(&self, opts: TransactOptions, f: impl FnOnce() -> Result<R>) -> Result<R> {
+        Ok(self.transact_scoped_receipt(opts, f)?.value)
+    }
+
+    /// Executes `f` inside an atomic transaction (or nested savepoint) and returns a deterministic
+    /// post-commit receipt `{ value, seq, durable }`.
+    pub fn transact_scoped_receipt<R>(
+        &self,
+        opts: TransactOptions,
+        f: impl FnOnce() -> Result<R>,
+    ) -> Result<ScopedTransactReceipt<R>> {
         let eng = self.enter_op()?;
         self.require_writable()?;
         self.forbid_cross_db_write("transact")?;
         if self.has_active_txn() {
             let (result, _) = self.transact_scoped_with_receipt(&eng, opts, f);
-            return Ok(result?.0);
+            let (value, _) = result?;
+            return Ok(ScopedTransactReceipt { value, seq: None, durable: true });
         }
-        let op = crate::diagnostics::Op::transact(eng.gate().mode());
+        let mode = eng.gate().mode();
+        let op = crate::diagnostics::Op::transact(mode);
         let res = op.in_scope(|| {
             let (result, map_full) = self.transact_scoped_with_receipt(&eng, opts, f);
             if let Some(info) = map_full {
@@ -631,7 +686,21 @@ impl Database {
                 eng.gate().grow_map(Some(info.map_size_before.saturating_mul(2)))?;
                 op.record_growth();
             }
-            Ok(result?.0)
+            let (value, meta) = result?;
+            match meta {
+                None => Ok(ScopedTransactReceipt { value, seq: None, durable: true }),
+                Some((seq, _commit_receipt)) => {
+                    let durable = if opts.wait_durable {
+                        if !matches!(mode, DurabilityMode::Strict) {
+                            eng.sync()?;
+                        }
+                        true
+                    } else {
+                        matches!(mode, DurabilityMode::Strict)
+                    };
+                    Ok(ScopedTransactReceipt { value, seq: Some(seq), durable })
+                }
+            }
         });
         op.ended(res)
     }
@@ -1400,14 +1469,33 @@ impl Database {
         rel_kind: Option<&str>,
         dir: EdgeDir,
     ) -> Result<Vec<CanonicalRelationRow>> {
+        self.get_canonical_edges_resolved_filtered(ext_id, rel_kind, dir, None)
+    }
+
+    /// Reads edges for `ext_id` with optional `target_id` endpoint filter inside ONE single pinned snapshot (or active txn).
+    pub fn get_canonical_edges_resolved_filtered(
+        &self,
+        ext_id: &str,
+        rel_kind: Option<&str>,
+        dir: EdgeDir,
+        target_id: Option<&str>,
+    ) -> Result<Vec<CanonicalRelationRow>> {
         let eng = self.enter_op()?;
         if self.has_active_txn() {
             return self.with_active_ctx(|ctx| {
-                read_canonical_edges_resolved_in_txn(ctx.txn(), ctx.schema(), &ctx.dbs(), ext_id, rel_kind, dir)
+                read_canonical_edges_resolved_in_txn(
+                    ctx.txn(),
+                    ctx.schema(),
+                    &ctx.dbs(),
+                    ext_id,
+                    rel_kind,
+                    dir,
+                    target_id,
+                )
             });
         }
         let (ro, schema) = eng.begin_read_pinned()?;
-        read_canonical_edges_resolved_in_txn(&ro, &schema, &eng.dbs(), ext_id, rel_kind, dir)
+        read_canonical_edges_resolved_in_txn(&ro, &schema, &eng.dbs(), ext_id, rel_kind, dir, target_id)
     }
 
     /// Sets primary vector embeddings for `ext_id` on `index_name` (O(1) commit into `embeddings` + `vec_pending`),
@@ -2417,13 +2505,25 @@ fn read_canonical_edges_resolved_in_txn<R: KvRead>(
     ext_id: &str,
     rel_kind: Option<&str>,
     dir: EdgeDir,
+    target_id: Option<&str>,
 ) -> Result<Vec<CanonicalRelationRow>> {
+    let target_key = match target_id {
+        Some(tid) => match ro.get(dbs.ext_id, tid.as_bytes())? {
+            Some(bytes) if bytes.len() == 8 => Some(EntityKey(u64::from_le_bytes(bytes.try_into().unwrap()))),
+            Some(_) => return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt ext_id entry")),
+            None => return Ok(Vec::new()),
+        },
+        None => None,
+    };
     let mut raw = Vec::new();
     if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
         raw.extend(read_relations_out_in_txn(ro, schema, dbs, ext_id, rel_kind)?);
     }
     if matches!(dir, EdgeDir::In | EdgeDir::Both) {
         raw.extend(read_relations_in_in_txn(ro, schema, dbs, ext_id, rel_kind)?);
+    }
+    if let Some(tk) = target_key {
+        raw.retain(|e| e.dst == tk);
     }
     let mut cache: FxHashMap<EntityKey, String> = FxHashMap::default();
     let mut out = Vec::with_capacity(raw.len());

@@ -74,6 +74,10 @@ export interface BatchWriter {
     unlink(source: EntityTarget, relKind?: string, target?: EntityTarget): this;
     // (undocumented)
     unset(target: EntityTarget, fields: readonly string[]): this;
+    // (undocumented)
+    upsert(typeName: string, row: {
+        readonly id: string;
+    } & Record<string, unknown>): this;
 }
 
 // @public
@@ -86,8 +90,6 @@ export { CheckReport }
 
 // @public
 export interface CommitDelta {
-    // (undocumented)
-    readonly commitSeq: number;
     // (undocumented)
     readonly edges: readonly EdgeDeltaEvent[];
     // (undocumented)
@@ -154,6 +156,8 @@ export interface EarsAdmin {
     // (undocumented)
     close(): void;
     // (undocumented)
+    declare(partial: Schema): SchemaChange;
+    // (undocumented)
     driveBackgroundWork(maxEntities?: number): boolean;
     // (undocumented)
     dump(targetFile: string): DumpReport;
@@ -166,7 +170,7 @@ export interface EarsAdmin {
     // (undocumented)
     indexStatus(): IndexStatus[];
     // (undocumented)
-    openReport(): OpenReport;
+    readonly openReport: OpenReport;
     // (undocumented)
     readonly path: string;
     // (undocumented)
@@ -224,6 +228,8 @@ export interface EarsDatabase {
     // (undocumented)
     close(): void;
     // (undocumented)
+    declareSchema(partial: Schema): SchemaChange;
+    // (undocumented)
     driveBackgroundWork(maxEntities?: number | undefined | null): boolean;
     // (undocumented)
     dump(targetFile: string): DumpReport;
@@ -238,21 +244,25 @@ export interface EarsDatabase {
     // (undocumented)
     getCounter(name: string): number;
     // (undocumented)
-    getEdges(extId: string, relKind?: string | undefined | null, dir?: string | undefined | null): Array<RelationRow>;
+    getEdges(extId: string, relKind?: string | undefined | null, dir?: string | undefined | null, targetId?: string | undefined | null): Array<RelationRow>;
+    // (undocumented)
+    getField(extId: string, fieldName: string): unknown;
     // (undocumented)
     getSchema(): Schema;
     // (undocumented)
     indexStatus(): Array<IndexStatus>;
     // (undocumented)
+    inUnit(): boolean;
+    // (undocumented)
+    lastCommit(): number;
+    // (undocumented)
     nextCounter(name: string): number;
     // (undocumented)
     nextDueWatch(nowMs?: number | undefined | null, elapsedTurnMs?: number | undefined | null): NextDueWatch;
     // (undocumented)
-    openReport(): OpenReport;
+    readonly openReport: OpenReport;
     // (undocumented)
     readonly path: string;
-    // (undocumented)
-    pendingCommitSeq(): number | null;
     // (undocumented)
     purgeArchived(typeName: string): number;
     // (undocumented)
@@ -296,6 +306,8 @@ export interface EarsDatabase {
     // (undocumented)
     transact(callback: () => unknown, options?: TransactOptions | undefined | null): unknown;
     // (undocumented)
+    transactWithReceipt(callback: () => unknown, options?: TransactOptions | undefined | null): TransactReceipt<unknown>;
+    // (undocumented)
     unregisterBeforeCommit(hookId: number): boolean;
     // (undocumented)
     unregisterWatch(watchId: number): boolean;
@@ -320,11 +332,13 @@ export interface EarsEngine {
     // (undocumented)
     getEdges(id: string, opts?: GetEdgesOptions): RelationRow[];
     // (undocumented)
+    getField(id: string, field: string): unknown;
+    lastCommit(): number;
+    // (undocumented)
     link(sourceId: string, relKind: string, targetId: string, opts?: LinkOptions): BatchResult;
     nextCounter(name: string): number;
     // (undocumented)
     patch(id: string, fields: Record<string, unknown>): BatchResult;
-    pendingCommitSeq(): number | null;
     // (undocumented)
     readonly query: QueryRoot;
     // (undocumented)
@@ -333,12 +347,17 @@ export interface EarsEngine {
     // (undocumented)
     setEmbeddings(indexName: string, id: string, vectors: ReadonlyArray<ReadonlyArray<number>>): void;
     transact<T>(fn: () => T, opts?: TransactOptions): T;
+    transactWithReceipt<T>(fn: () => T, opts?: TransactOptions): TransactReceipt<T>;
     // (undocumented)
     trash(id: string): BatchResult;
     // (undocumented)
     unlink(sourceId: string, relKind?: string, targetId?: string): BatchResult;
     // (undocumented)
     unset(id: string, fields: readonly string[]): BatchResult;
+    // (undocumented)
+    upsert(typeName: string, row: {
+        readonly id: string;
+    } & Record<string, unknown>): BatchResult;
     // (undocumented)
     readonly watches: WatchController;
 }
@@ -474,6 +493,8 @@ export interface GetEdgesOptions {
     readonly dir?: EdgeDirection;
     // (undocumented)
     readonly relKind?: string;
+    // (undocumented)
+    readonly targetId?: string;
 }
 
 // @public
@@ -815,6 +836,16 @@ export interface TemporaryDatabases {
 export { TransactOptions }
 
 // @public
+export interface TransactReceipt<T = unknown> {
+    // (undocumented)
+    readonly durable: boolean;
+    // (undocumented)
+    readonly seq: number | null;
+    // (undocumented)
+    readonly value: T;
+}
+
+// @public
 export interface WatchController {
     readonly activeCount: number;
     catchUpCrossProcess(): number[];
@@ -822,6 +853,7 @@ export interface WatchController {
     flushSync(nowMs?: number): number;
     onSettled(listener: () => void): () => void;
     settled(): boolean;
+    settledAsync(): Promise<void>;
     stopAll(): void;
 }
 

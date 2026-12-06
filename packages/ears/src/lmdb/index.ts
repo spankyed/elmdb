@@ -29,6 +29,7 @@ export type {
   EdgeDeltaEvent,
   EdgeDirection,
   EntityDeltaEvent,
+  TransactReceipt,
 } from '../database.ts';
 export type {
   AutoMaintainOptions,

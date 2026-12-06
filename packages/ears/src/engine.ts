@@ -11,7 +11,7 @@ import type {
   TransactOptions,
 } from 'elmdb';
 import { createBatchWriter, encodeBatch, isThenable, runSyncCallback, type BatchWriter, type LinkOptions } from './batch.ts';
-import type { CommitDelta, EarsDatabase, EdgeDirection } from './database.ts';
+import type { CommitDelta, EarsDatabase, EdgeDirection, TransactReceipt } from './database.ts';
 import { EarsError, isEarsError, isFatalHandleError, toEarsError } from './errors.ts';
 import type { EarsOperationObserver } from './observer.ts';
 import { createQueryRoot, type EntityRow, type QueryRoot } from './query.ts';
@@ -41,6 +41,7 @@ export type BeforeCommitHook = (
 export interface GetEdgesOptions {
   readonly relKind?: string;
   readonly dir?: EdgeDirection;
+  readonly targetId?: string;
 }
 
 /** Options configuring optional cooperative background maintenance on `createEarsEngine`. */
@@ -75,8 +76,9 @@ export interface CreateEarsEngineOptions {
 export interface EarsAdmin {
   readonly path: string;
   readonly readOnly: boolean;
-  openReport(): OpenReport;
+  readonly openReport: OpenReport;
   setSchema(schema: Schema): SchemaChange;
+  declare(partial: Schema): SchemaChange;
   getSchema(): Schema;
   renameType(oldType: string, newType: string, rewriteIds?: boolean): number;
   renameField(typeName: string, oldField: string, newField: string): number;
@@ -110,10 +112,12 @@ export interface EarsEngine {
   readonly admin: EarsAdmin;
 
   get(id: string): EntityRow | null;
+  getField(id: string, field: string): unknown;
   getEdges(id: string, opts?: GetEdgesOptions): RelationRow[];
 
   create(typeName: string, fields: Record<string, unknown>, externalId?: string): string;
   patch(id: string, fields: Record<string, unknown>): BatchResult;
+  upsert(typeName: string, row: { readonly id: string } & Record<string, unknown>): BatchResult;
   unset(id: string, fields: readonly string[]): BatchResult;
   trash(id: string): BatchResult;
   restore(id: string): BatchResult;
@@ -130,14 +134,19 @@ export interface EarsEngine {
   /**
    * Executes a strictly-synchronous callback inside a write transaction (or native LMDB savepoint when nested).
    *
-   * - Reads (`get`, `getEdges`, `query`, `getCounter`) and writes see all uncommitted writes immediately (RYOW).
+   * - Reads (`get`, `getField`, `getEdges`, `query`, `getCounter`) and writes see all uncommitted writes immediately (RYOW).
    * - Throwing rolls back this transaction (or nested savepoint only, preserving outer writes).
    * - Returning a Promise or thenable aborts immediately with `EarsError('ASYNC_CALLBACK_FORBIDDEN')`.
    * - `beforeCommit` hooks run once on the outermost commit unless `{ runBeforeCommit: false }`.
    */
   transact<T>(fn: () => T, opts?: TransactOptions): T;
-  /** Returns the pending commit sequence while inside `transact()` or `beforeCommit`, or `null` outside a write txn. */
-  pendingCommitSeq(): number | null;
+  /**
+   * Executes `fn` inside a transaction (or nested savepoint) and returns `{ value, seq, durable }`,
+   * where `seq` is the exact committed sequence (`null` on zero-write units or nested savepoints).
+   */
+  transactWithReceipt<T>(fn: () => T, opts?: TransactOptions): TransactReceipt<T>;
+  /** Returns the newest committed sequence number in O(1) without allocating full `DatabaseStats`. */
+  lastCommit(): number;
   /** Atomically increments and returns the named persistent counter (`1, 2, 3, ...`), participating in `transact()`. */
   nextCounter(name: string): number;
   /** Reads the current value of the named persistent counter (`0` if unset), with RYOW inside `transact()`. */
@@ -431,9 +440,9 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     get readOnly(): boolean {
       return db.readOnly;
     },
-    openReport(): OpenReport {
+    get openReport(): OpenReport {
       try {
-        return db.openReport();
+        return db.openReport;
       } catch (error) {
         throw toEarsError(error);
       }
@@ -441,6 +450,16 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     setSchema(schema: Schema): SchemaChange {
       try {
         return db.setSchema(schema);
+      } catch (error) {
+        throw toEarsError(error);
+      } finally {
+        pump.notifyMutation();
+        notifyMaintenanceWork();
+      }
+    },
+    declare(partial: Schema): SchemaChange {
+      try {
+        return db.declareSchema(partial);
       } catch (error) {
         throw toEarsError(error);
       } finally {
@@ -639,11 +658,24 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       finish?.({ outcome: 'ok', requestBytes: 0, responseBytes: 0 });
       return row;
     },
+    getField(id: string, field: string): unknown {
+      const finish = observer?.start({ kind: 'read', ops: 1, watch: false, inUnit: isInWriteTxn() });
+      let value: unknown;
+      try {
+        value = db.getField(id, field);
+      } catch (error) {
+        const earsErr = toEarsError(error);
+        finish?.({ outcome: 'error', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });
+        throw earsErr;
+      }
+      finish?.({ outcome: 'ok', requestBytes: 0, responseBytes: 0 });
+      return value;
+    },
     getEdges(id: string, opts?: GetEdgesOptions): RelationRow[] {
       const finish = observer?.start({ kind: 'read', ops: 1, watch: false, inUnit: isInWriteTxn() });
       let edges: RelationRow[];
       try {
-        edges = db.getEdges(id, opts?.relKind, opts?.dir);
+        edges = db.getEdges(id, opts?.relKind, opts?.dir, opts?.targetId);
       } catch (error) {
         const earsErr = toEarsError(error);
         finish?.({ outcome: 'error', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });
@@ -665,6 +697,11 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     patch(id: string, fields: Record<string, unknown>): BatchResult {
       return batch((b) => {
         b.patch(id, fields);
+      });
+    },
+    upsert(typeName: string, row: { readonly id: string } & Record<string, unknown>): BatchResult {
+      return batch((b) => {
+        b.upsert(typeName, row);
       });
     },
     unset(id: string, fields: readonly string[]): BatchResult {
@@ -718,20 +755,22 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     batch,
     executeWireBatch: (payload: Uint8Array): BatchResult => runBatchPayload(payload, wireBatchOpCount(payload)),
     transact<T>(fn: () => T, opts?: TransactOptions): T {
+      return this.transactWithReceipt(fn, opts).value;
+    },
+    transactWithReceipt<T>(fn: () => T, opts?: TransactOptions): TransactReceipt<T> {
       const isOuter = !isInWriteTxn();
       const finish = isOuter
         ? observer?.start({ kind: 'unit', ops: 1, watch: false, inUnit: false })
         : undefined;
       const prevOuterMutated = outerTxnMutated;
       if (isOuter) outerTxnMutated = false;
-      let commitSeq: number | undefined;
-      let value: T;
+      let receipt: TransactReceipt<T>;
       let userThrew = false;
       let userError: unknown;
       try {
         txnDepth++;
         try {
-          value = db.transact(() => {
+          receipt = db.transactWithReceipt(() => {
             let result: T;
             try {
               result = fn();
@@ -752,12 +791,8 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
                 'transact() callbacks must be synchronous (Promises and async callbacks are forbidden)',
               );
             }
-            if (isOuter && finish !== undefined && outerTxnMutated) {
-              const pending = db.pendingCommitSeq();
-              if (pending !== null) commitSeq = pending;
-            }
             return result;
-          }, opts) as T;
+          }, opts) as TransactReceipt<T>;
         } finally {
           txnDepth--;
         }
@@ -783,18 +818,24 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       }
       finish?.({
         outcome: 'ok',
-        ...(commitSeq !== undefined && { sequence: commitSeq }),
+        ...(receipt.seq !== null && { sequence: receipt.seq }),
         requestBytes: 0,
         responseBytes: 0,
       });
-      return value;
+      return receipt;
     },
-    pendingCommitSeq(): number | null {
+    lastCommit(): number {
+      const finish = observer?.start({ kind: 'read', ops: 1, watch: false, inUnit: isInWriteTxn() });
+      let seq: number;
       try {
-        return db.pendingCommitSeq();
+        seq = db.lastCommit();
       } catch (error) {
-        throw toEarsError(error);
+        const earsErr = toEarsError(error);
+        finish?.({ outcome: 'error', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });
+        throw earsErr;
       }
+      finish?.({ outcome: 'ok', requestBytes: 0, responseBytes: 0 });
+      return seq;
     },
     nextCounter(name: string): number {
       const finish = observer?.start({ kind: 'write', ops: 1, watch: false, inUnit: isInWriteTxn() });

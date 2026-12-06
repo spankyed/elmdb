@@ -324,6 +324,13 @@ impl From<&Schema> for RawSchema {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "codegen", derive(TS))]
+#[serde(rename_all = "camelCase")]
+pub struct RestoredReport {
+    pub sequence: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(TS))]
 #[cfg_attr(feature = "codegen", ts(export))]
 #[serde(rename_all = "camelCase")]
 pub struct OpenReport {
@@ -331,6 +338,9 @@ pub struct OpenReport {
     pub durable_txnid: Option<u64>,
     pub observed_txnid: u64,
     pub valid_slots: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", ts(optional, inline))]
+    pub restored: Option<RestoredReport>,
 }
 
 impl From<&RecoveryReport> for OpenReport {
@@ -342,106 +352,23 @@ impl From<&RecoveryReport> for OpenReport {
             RecoveryStatus::RebootVerified => "rebootVerified",
             RecoveryStatus::RebootRolledBack => "rebootRolledBack",
         };
+        let restored = match r.status {
+            RecoveryStatus::RebootRolledBack => Some(RestoredReport { sequence: r.durable.map(|d| d.txnid) }),
+            _ => None,
+        };
         Self {
             status: status.to_owned(),
             durable_txnid: r.durable.map(|d| d.txnid),
             observed_txnid: r.observed_txnid,
             valid_slots: r.valid_slots,
+            restored,
         }
     }
 }
 
 /// Converts a compiled `CompiledSchema` back into a portable `RawSchema` (for `dump` and `getSchema`).
 pub fn compiled_to_raw_schema(schema: &CompiledSchema) -> RawSchema {
-    let mut types = BTreeMap::new();
-    for td in &schema.types {
-        if td.archived {
-            continue;
-        }
-        let mut fields = BTreeMap::new();
-        for fd in td.fields() {
-            if fd.archived {
-                continue;
-            }
-            fields.insert(
-                fd.name.clone(),
-                RawField { kind: field_kind_to_raw(schema, &fd.kind), optional: fd.optional, nullable: fd.nullable },
-            );
-        }
-        let mut indexes = BTreeMap::new();
-        for idx in &schema.indexes {
-            if idx.type_id != td.id {
-                continue;
-            }
-            let fname = |fid: FieldId| td.field_by_id(fid).map(|f| f.name.clone()).unwrap_or_default();
-            let kind = match &idx.kind {
-                IndexKind::Value { fields: fs, unique } => {
-                    RawIndexKind::Value { fields: fs.iter().copied().map(fname).collect(), unique: *unique }
-                }
-                IndexKind::Order { field, locale } => {
-                    RawIndexKind::Order { field: fname(*field), locale: locale.clone() }
-                }
-                IndexKind::Text { fields: fs } => {
-                    RawIndexKind::Text { fields: fs.iter().map(|(fid, w)| (fname(*fid), *w)).collect() }
-                }
-                IndexKind::Trigram { fields: fs } => {
-                    RawIndexKind::Trigram { fields: fs.iter().copied().map(fname).collect() }
-                }
-                IndexKind::Vector { fields: fs, dims, quantization } => RawIndexKind::Vector {
-                    fields: fs.iter().copied().map(fname).collect(),
-                    dims: *dims,
-                    quantization: quantization.clone(),
-                },
-                IndexKind::Rank { relations, weighted } => RawIndexKind::Rank {
-                    relations: relations
-                        .iter()
-                        .filter_map(|rk| schema.relation_by_id(*rk).map(|r| r.name.clone()))
-                        .collect(),
-                    weighted: *weighted,
-                },
-            };
-            indexes.insert(idx.name.clone(), RawIndex { kind });
-        }
-        types.insert(
-            td.name.clone(),
-            RawType {
-                fields,
-                indexes,
-                additional_fields: td.additional_fields,
-                short_code: td.short_code.clone(),
-                change_order: td.change_order,
-                declared_by: td.declared_by.clone(),
-            },
-        );
-    }
-
-    let mut relations = BTreeMap::new();
-    for rd in &schema.relations {
-        if rd.archived {
-            continue;
-        }
-        let endpoints = rd
-            .endpoints
-            .iter()
-            .filter_map(|(s, t)| {
-                Some(RawEndpoint {
-                    source: schema.type_by_id(*s)?.name.clone(),
-                    target: schema.type_by_id(*t)?.name.clone(),
-                })
-            })
-            .collect();
-        relations.insert(
-            rd.name.clone(),
-            RawRelation {
-                cardinality: rd.cardinality,
-                acyclic: rd.acyclic,
-                weighted: rd.weighted,
-                endpoints,
-                declared_by: rd.declared_by.clone(),
-            },
-        );
-    }
-    RawSchema { types, relations }
+    schema.to_raw_schema()
 }
 
 /// Converts a `CompiledSchema` into the canonical external `protocol::Schema` (camelCase JSON & TS contract).
@@ -567,26 +494,6 @@ pub(crate) fn field_kind_to_spec(schema: &CompiledSchema, kind: &FieldKind) -> F
         FieldKind::List(of) => FieldSpec::List { of: Box::new(field_kind_to_spec(schema, of)) },
         FieldKind::Object => FieldSpec::Object,
         FieldKind::Any => FieldSpec::Any,
-    }
-}
-
-fn field_kind_to_raw(schema: &CompiledSchema, kind: &FieldKind) -> RawFieldKind {
-    match kind {
-        FieldKind::String => RawFieldKind::String,
-        FieldKind::Number => RawFieldKind::Number,
-        FieldKind::Integer => RawFieldKind::Integer,
-        FieldKind::Int64 => RawFieldKind::Int64,
-        FieldKind::Boolean => RawFieldKind::Boolean,
-        FieldKind::Bytes => RawFieldKind::Bytes,
-        FieldKind::Timestamp => RawFieldKind::Timestamp,
-        FieldKind::Enum(values) => RawFieldKind::Enum { values: values.clone() },
-        FieldKind::Ref { to, on_delete } => RawFieldKind::Ref {
-            to: to.iter().filter_map(|tid| schema.type_by_id(*tid).map(|t| t.name.clone())).collect(),
-            on_delete: *on_delete,
-        },
-        FieldKind::List(of) => RawFieldKind::List { of: Box::new(field_kind_to_raw(schema, of)) },
-        FieldKind::Object => RawFieldKind::Object,
-        FieldKind::Any => RawFieldKind::Any,
     }
 }
 

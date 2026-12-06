@@ -259,14 +259,25 @@ The complete, authoritative inventory of `elmdb`'s asks of `hardwood`'s public d
 
 ## Contract Suite Alignment Status
 
-[`packages/ears/tests/apack-contract.spec.ts`](../../packages/ears/tests/apack-contract.spec.ts) encodes the v3 consumer contract via single-feature `owed(...)` specs alongside active v2 specs. Every `owed(...)` spec must be promoted to `it(...)` as the corresponding v3 feature lands (never leaving dead `OwedToV3` guards):
+[`packages/ears/tests/apack-contract.spec.ts`](../../packages/ears/tests/apack-contract.spec.ts) encodes the v3 consumer contract via single-feature `owed(...)` specs alongside active specs. Every `owed(...)` spec is promoted to `it(...)` as the corresponding v3 feature lands (never leaving dead `OwedToV3` guards):
 
-### Already present as `owed(...)` in `apack-contract.spec.ts`
-1. **`openReport` (§4):** Clean-open check asserting `database.openReport` is a readable object property (`{ restored? }`) without dropped `acknowledgeRestore` / `notBorneOut`, plus a separate `owed` case asserting `openReport.restored.sequence` after an unsynced-tail recovery.
+### Promoted to active `it(...)` on `feat/elmdb-v3` (11 hardwood-independent v3 contracts)
+1. **`openReport` property (§4):** `database.openReport` and `engine.admin.openReport` are readable object properties (`{ restored? }`) without dropped restore-ack gates.
+2. **Additive `admin.declare(partial)` (§1):** Preserves omitted types/fields/indexes/relations and refuses incompatible re-declarations atomically with `INVALID_SCHEMA`.
+3. **`transactWithReceipt` + provisional sequence removal (§2, §11, §12):** `transactWithReceipt` returns `{ value, seq, durable }` (`seq: null` on zero-write units); provisional `pendingCommitSeq()` is removed from `engine`, `database`, and `TypedEars`; provisional `CommitDelta.commitSeq` is omitted from `beforeCommit`.
+4. **Merging `upsert` & `TYPE_MISMATCH` (§3):** `upsert(type, { id, ...fields })` creates when absent, merges when present (leaving omitted and `undefined` fields intact, preserving `BatchSlot` indices in batches), and refuses cross-type ID collisions with `TYPE_MISMATCH`.
+5. **Single-field `getField(id, field)` (§6):** Reads a single field via `O(log F)` packed-row lookup without decoding sibling fields, distinguishing `null` (stored) from `undefined` (absent).
+6. **`getEdges(id, { relKind, targetId })` (§9):** Filters edges by optional `targetId` in Rust.
+7. **`O(1)` `engine.lastCommit()` (§11):** Reads the committed sequence directly without allocating full `DatabaseStats`.
+8. **`engine.watches.settledAsync()` (§13):** Returns a `Promise<void>` that resolves once pending watch deliveries have settled.
+
+### Remaining `owed(...)` in `apack-contract.spec.ts` (awaiting hardwood cutover / closure watch)
+1. **`openReport.restored.sequence` (§4):** Populates `openReport.restored.sequence` after unsynced-tail recovery on hardwood.
 2. **`WRONG_FORMAT` (§4):** Probes `hasKnownErrorCode({ code: 'WRONG_FORMAT' })` and verifies that a legacy v2 LMDB directory (`data.mdb`) is refused with `WRONG_FORMAT` without creating a hardwood `data` file beside it.
-3. **Cursors & `changedSince` `complete: false` (§14):** Uses `admin.cursor(name)` / `admin.advanceCursor(name, value)` / `admin.resetCursor(name)` advancing to real committed sequences (enforcing same-unit read before advance and `INVALID_ARGUMENT` on blind advance), and exercises `complete: false` via `DatabaseOptions.unsafeTestFeedCapSegments` writing past two ~1 MiB journal segments + checkpoint (without `compactChangeHistory`).
-4. **`replacedElsewhere` (§16):** Asserts `EarsError('DATA_REPLACED')` on fenced writes and `adoptReplacement(staleEpoch) === false` when a second replacement lands before adoption.
-5. **Lazy-writer & single-feature §1–§13 additions:** Separate `owed(...)` cases for zero-write lazy writer (§2), `transactWithReceipt` (§2), removal of provisional `pendingCommitSeq()` across `engine`/`database`/`TypedEars` (§2, §11), removal of provisional `CommitDelta.commitSeq` (§12), symbolic `'thisCommit'`/`'readsFrom'` cursor placement (§14), `admin.durable(seq)` / `waitDurable(seq)` (§2), additive `admin.declare(partial)` (§1), `upsert` merge & `TYPE_MISMATCH` (§3), `getField(id, field)` (§6), `getEdges(id, { targetId })` (§9), `engine.lastCommit()` (§11), `engine.watch(read, heard)` + `caughtUp` (§13), and `engine.watches.settledAsync()` (§13).
+3. **Cursors, symbolic targets & `changedSince` `complete: false` (§14):** Uses `admin.cursor(name)` / `admin.advanceCursor(name, value)` / `admin.resetCursor(name)` (including symbolic `'thisCommit'` / `'readsFrom'` targets), and exercises `complete: false` via `DatabaseOptions.unsafeTestFeedCapSegments` writing past two ~1 MiB journal segments + checkpoint.
+4. **Durability polling & lazy writer (§2):** `admin.durable(seq)` / `waitDurable(seq)` and zero-write lazy writer acquisition.
+5. **Cross-process awareness & live replace fence (§15, §16):** `onFoundElsewhere` / `changedElsewhere`, `replaceWith` / `clear` / `reset`, `replacedElsewhere` / `adoptReplacement`, and `DATA_REPLACED` write fence.
+6. **Closure-based `engine.watch(read, heard)` + `caughtUp` (§13):** Closure watch subscription delivering `(value, commit)` with per-watch `caughtUp({ soon })`.
 
 ### To be added when v3 cutover lands on `hardwood`
 1. **Unsupported hardwood `Header` version (`WRONG_FORMAT`, §4):** Craft a real hardwood `data` header with an unsupported format version and verify `EarsError('WRONG_FORMAT')` (distinct from the v2 `data.mdb` guard).

@@ -1383,6 +1383,28 @@ fn canonical_row_to_raw(raw_env: napi::sys::napi_env, row: &CanonicalRow) -> nap
     Ok(obj)
 }
 
+fn canonical_value_opt_to_js(env: &Env, val: Option<&CanonicalValue>) -> Result<Unknown<'static>, Code> {
+    let raw = match val {
+        None => {
+            let mut out = std::ptr::null_mut();
+            // SAFETY: `env.raw()` is a valid N-API env on this JS thread.
+            let st = unsafe { napi::sys::napi_get_undefined(env.raw(), &mut out) };
+            if st != napi::sys::Status::napi_ok {
+                return Err(napi::Error::new(
+                    Code(ErrorCode::Internal.as_str()),
+                    "failed to construct JS undefined".to_owned(),
+                ));
+            }
+            Ok(out)
+        }
+        Some(v) => canonical_value_to_raw(env.raw(), v, 0),
+    }
+    .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))?;
+    // SAFETY: `raw` is a valid JS value handle allocated in `env.raw()`.
+    unsafe { Unknown::from_napi_value(env.raw(), raw) }
+        .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))
+}
+
 fn canonical_row_opt_to_js(env: &Env, row: Option<&CanonicalRow>) -> Result<Unknown<'static>, Code> {
     let raw = match row {
         None => raw_null(env.raw()),
@@ -1750,11 +1772,13 @@ pub struct NextDueWatch {
     pub settled: bool,
 }
 
-/// Options for `Database.transact`.
+/// Options for `Database.transact` and `Database.transactWithReceipt`.
 #[napi(object)]
 pub struct TransactOptions {
     /// Whether registered `beforeCommit` hooks run when the outermost transaction commits (default `true`).
     pub run_before_commit: Option<bool>,
+    /// When `true`, ensures the committed transaction is synced durably before returning (default `false`).
+    pub wait_durable: Option<bool>,
 }
 
 fn take_pending_exception(raw_env: napi::sys::napi_env) -> Option<napi::sys::napi_value> {
@@ -2144,7 +2168,7 @@ impl Database {
         self.health.unrefused("Database.readOnly", || Ok(self.inner.is_read_only()))
     }
 
-    #[napi(ts_return_type = "OpenReport")]
+    #[napi(getter, ts_return_type = "OpenReport")]
     pub fn open_report(&self, env: Env) -> Result<Unknown<'static>, Code> {
         self.health.unrefused("Database.openReport", || to_js_json(&env, self.inner.open_report()))
     }
@@ -2158,6 +2182,20 @@ impl Database {
         self.health.guarded("Database.setSchema", || {
             let parsed = parse_schema_js(&env, schema)?;
             let change = self.inner.set_schema(&parsed).map_err(to_js)?;
+            to_js_json(&env, &change)
+        })
+    }
+
+    /// Monotonically declares additional types, fields, indexes, or relations without archiving omitted definitions.
+    #[napi(ts_return_type = "SchemaChange")]
+    pub fn declare_schema(
+        &self,
+        env: Env,
+        #[napi(ts_arg_type = "Schema")] partial: Unknown<'_>,
+    ) -> Result<Unknown<'static>, Code> {
+        self.health.guarded("Database.declareSchema", || {
+            let parsed = parse_schema_js(&env, partial)?;
+            let change = self.inner.declare_schema(&parsed).map_err(to_js)?;
             to_js_json(&env, &change)
         })
     }
@@ -2239,15 +2277,40 @@ impl Database {
         #[napi(ts_arg_type = "() => unknown")] callback: Function<(), Unknown<'static>>,
         options: Option<TransactOptions>,
     ) -> napi::Result<Unknown<'static>> {
-        self.health.guarded_raw(&env, "Database.transact", || {
-            let opts =
-                EngineTransactOptions { run_before_commit: options.and_then(|o| o.run_before_commit).unwrap_or(true) };
+        self.run_transact_inner(&env, callback, options, false)
+    }
+
+    /// Executes a strictly-synchronous callback inside a write transaction (or native savepoint when nested)
+    /// and returns a deterministic post-commit receipt `{ value, seq, durable }`.
+    #[napi(ts_return_type = "{ readonly value: unknown; readonly seq: number | null; readonly durable: boolean }")]
+    pub fn transact_with_receipt(
+        &self,
+        env: Env,
+        #[napi(ts_arg_type = "() => unknown")] callback: Function<(), Unknown<'static>>,
+        options: Option<TransactOptions>,
+    ) -> napi::Result<Unknown<'static>> {
+        self.run_transact_inner(&env, callback, options, true)
+    }
+
+    fn run_transact_inner(
+        &self,
+        env: &Env,
+        callback: Function<(), Unknown<'static>>,
+        options: Option<TransactOptions>,
+        with_receipt: bool,
+    ) -> napi::Result<Unknown<'static>> {
+        let label = if with_receipt { "Database.transactWithReceipt" } else { "Database.transact" };
+        self.health.guarded_raw(env, label, || {
+            let opts = EngineTransactOptions {
+                run_before_commit: options.as_ref().and_then(|o| o.run_before_commit).unwrap_or(true),
+                wait_durable: options.as_ref().and_then(|o| o.wait_durable).unwrap_or(false),
+            };
             let raw_env = env.raw();
             let raw_fn = callback.raw();
             let mut thrown_raw_exc: Option<napi::sys::napi_value> = None;
             let mut thrown_js: Option<napi::Error> = None;
 
-            let outcome = self.inner.transact_scoped(opts, || {
+            let outcome = self.inner.transact_scoped_receipt(opts, || {
                 let mut recv = std::ptr::null_mut();
                 let mut ret = std::ptr::null_mut();
                 // SAFETY: `raw_env` and `raw_fn` are valid N-API handles on this JS thread.
@@ -2283,14 +2346,28 @@ impl Database {
                 };
                 // Re-check handle health AFTER both callback execution and `.then` inspection (which can
                 // run arbitrary JS getters): a poisoned handle must NEVER commit partial writes!
-                if let Some(refused) = self.health.refusal("Database.transact") {
+                if let Some(refused) = self.health.refusal(label) {
                     return Err(refused);
                 }
                 Ok(val)
             });
 
             match outcome {
-                Ok(val) => Ok(val),
+                Ok(receipt) => {
+                    if !with_receipt {
+                        return Ok(receipt.value);
+                    }
+                    let obj = raw_obj(raw_env)?;
+                    set_own_prop_utf8(raw_env, obj, "value", receipt.value.raw())?;
+                    let seq_val = match receipt.seq {
+                        Some(s) => raw_f64(raw_env, s as f64)?,
+                        None => raw_null(raw_env)?,
+                    };
+                    set_own_prop_utf8(raw_env, obj, "seq", seq_val)?;
+                    set_own_prop_utf8(raw_env, obj, "durable", raw_bool(raw_env, receipt.durable)?)?;
+                    // SAFETY: `obj` is a freshly constructed JS object in `raw_env`.
+                    unsafe { Unknown::from_napi_value(raw_env, obj) }
+                }
                 Err(elmdb_err) => {
                     if elmdb_err.code == ErrorCode::Cancelled
                         && let Some(raw_exc) = thrown_raw_exc
@@ -2303,17 +2380,26 @@ impl Database {
                     {
                         Err(js_err)
                     } else {
-                        Err(napi::Error::from(JsError::from(to_js(elmdb_err)).into_unknown(env)))
+                        Err(napi::Error::from(JsError::from(to_js(elmdb_err)).into_unknown(*env)))
                     }
                 }
             }
         })
     }
 
-    /// Returns the pending commit sequence while inside `transact()` or `beforeCommit`, or `null` outside a write txn.
+    /// Returns `true` when currently inside an active `transact()` or `beforeCommit` unit on this handle.
     #[napi]
-    pub fn pending_commit_seq(&self) -> Result<Option<f64>, Code> {
-        self.health.guarded("Database.pendingCommitSeq", || Ok(self.inner.pending_commit_seq().map(|s| s as f64)))
+    pub fn in_unit(&self) -> Result<bool, Code> {
+        self.health.guarded("Database.inUnit", || Ok(self.inner.in_unit()))
+    }
+
+    /// Returns the newest committed sequence number in O(1) without computing full `DatabaseStats`.
+    #[napi]
+    pub fn last_commit(&self) -> Result<f64, Code> {
+        self.health.guarded("Database.lastCommit", || {
+            let seq = self.inner.last_commit().map_err(to_js)?;
+            Ok(seq as f64)
+        })
     }
 
     /// Atomically increments and returns the named persistent counter (`1, 2, 3, ...`).
@@ -2384,9 +2470,9 @@ impl Database {
 
     /// Registers a synchronous same-thread JS `beforeCommit` hook.
     ///
-    /// The callback receives `{ commitSeq, entities, edges }` inside a native LMDB nested savepoint:
-    /// - Full read-your-own-writes (`get`, `getEdges`, `query`, `getCounter`, `nextCounter`, `setCounter`,
-    ///   `pendingCommitSeq`, `executeWireBatch`, and nested `transact`) are available directly inside the hook.
+    /// The callback receives `{ entities, edges }` inside a native LMDB nested savepoint:
+    /// - Full read-your-own-writes (`get`, `getField`, `getEdges`, `query`, `getCounter`, `nextCounter`, `setCounter`,
+    ///   `executeWireBatch`, and nested `transact`) are available directly inside the hook.
     /// - Throwing an error aborts the commit cleanly with `HOOK_ABORTED`.
     /// - Returning a `Uint8Array`/`Buffer` containing an `elmdb-wire` batch applies those derived writes
     ///   in the same savepoint cascade (up to `MAX_HOOK_ROUNDS`).
@@ -2396,7 +2482,7 @@ impl Database {
         env: Env,
         #[napi(ts_arg_type = "Array<string> | null | undefined")] type_names: Option<Unknown<'_>>,
         #[napi(
-            ts_arg_type = "(delta: { commitSeq: number; entities: Array<{ id: string; typeName: string; op: 'create' | 'update' | 'trash' | 'restore' | 'destroy' }>; edges: Array<{ relKind: string; op: 'link' | 'unlink' | 'update'; sourceId: string; targetId: string }> }) => unknown"
+            ts_arg_type = "(delta: { entities: Array<{ id: string; typeName: string; op: 'create' | 'update' | 'trash' | 'restore' | 'destroy' }>; edges: Array<{ relKind: string; op: 'link' | 'unlink' | 'update'; sourceId: string; targetId: string }> }) => unknown"
         )]
         callback: Function<serde_json::Value, Unknown<'static>>,
     ) -> Result<f64, Code> {
@@ -2473,7 +2559,6 @@ impl Database {
                         })
                         .collect();
                     let payload = serde_json::json!({
-                        "commitSeq": delta.commit_seq,
                         "entities": entities,
                         "edges": edges,
                     });
@@ -2592,7 +2677,24 @@ impl Database {
         })
     }
 
-    /// Lists outgoing, incoming, or both-direction relations for `extId`.
+    /// Reads a single field of `extId` via O(log F) `FieldDir` binary search without decoding sibling fields.
+    /// Returns `undefined` when the entity or field is absent, and `null` when the field value is explicitly `null`.
+    #[napi(ts_return_type = "unknown")]
+    pub fn get_field(
+        &self,
+        env: Env,
+        #[napi(ts_arg_type = "string")] ext_id: napi::JsString<'_>,
+        #[napi(ts_arg_type = "string")] field_name: napi::JsString<'_>,
+    ) -> Result<Unknown<'static>, Code> {
+        self.health.guarded("Database.getField", || {
+            let ext_id = strict_str(ext_id)?;
+            let field_name = strict_str(field_name)?;
+            let val = self.inner.get_field(&ext_id, &field_name).map_err(to_js)?;
+            canonical_value_opt_to_js(&env, val.as_ref())
+        })
+    }
+
+    /// Lists outgoing, incoming, or both-direction relations for `extId`, optionally filtered by `relKind` and `targetId`.
     #[napi(ts_return_type = "Array<RelationRow>")]
     pub fn get_edges(
         &self,
@@ -2600,13 +2702,18 @@ impl Database {
         #[napi(ts_arg_type = "string")] ext_id: napi::JsString<'_>,
         #[napi(ts_arg_type = "string | null | undefined")] rel_kind: Option<napi::JsString<'_>>,
         #[napi(ts_arg_type = "string | null | undefined")] dir: Option<napi::JsString<'_>>,
+        #[napi(ts_arg_type = "string | null | undefined")] target_id: Option<napi::JsString<'_>>,
     ) -> Result<Unknown<'static>, Code> {
         self.health.guarded("Database.getEdges", || {
             let ext_id = strict_str(ext_id)?;
             let rel_kind = strict_opt_str(rel_kind)?;
             let dir = strict_opt_str(dir)?;
+            let target_id = strict_opt_str(target_id)?;
             let d = parse_edge_dir(dir.as_deref())?;
-            let out = self.inner.get_canonical_edges_resolved(&ext_id, rel_kind.as_deref(), d).map_err(to_js)?;
+            let out = self
+                .inner
+                .get_canonical_edges_resolved_filtered(&ext_id, rel_kind.as_deref(), d, target_id.as_deref())
+                .map_err(to_js)?;
             canonical_edges_to_js(&env, &out)
         })
     }

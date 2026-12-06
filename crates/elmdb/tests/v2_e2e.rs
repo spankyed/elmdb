@@ -682,7 +682,7 @@ fn transact_nested_savepoints_ryow_counters_hooks_and_dump_load() {
     assert_eq!(hook_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     // run_before_commit: false bypasses hooks cleanly (used by projection catch-up chunks!)
-    db.transact_scoped(elmdb::TransactOptions { run_before_commit: false }, || {
+    db.transact_scoped(elmdb::TransactOptions { run_before_commit: false, ..Default::default() }, || {
         db.set_counter("IMPORT", 42)?;
         db.execute_batch(&[WireOp::Create {
             type_name: "note".into(),
@@ -5732,4 +5732,175 @@ fn stack4_group_commit_hook_isolation_proactive_growth_cross_db_write_and_canoni
 
     db_can.close().unwrap();
     db_gc.close().unwrap();
+}
+
+#[test]
+fn v3_option_a_upsert_declare_receipt_last_commit_get_field_and_target_edges() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("db");
+    let schema_json = serde_json::json!({
+        "types": {
+            "Note": {
+                "fields": {
+                    "title": { "type": "string" },
+                    "body": { "type": "string", "optional": true, "nullable": true }
+                }
+            },
+            "Thread": {
+                "fields": {
+                    "topic": { "type": "string" },
+                    "summary": { "type": "string", "optional": true }
+                }
+            }
+        },
+        "relations": {
+            "refs": { "endpoints": [{ "source": "Note", "target": "Note" }], "cardinality": "manyToMany" }
+        }
+    });
+    let db = Database::open(
+        &dir,
+        OpenOptions {
+            durability: DurabilityMode::Grouped,
+            build_policy: BuildPolicy::EagerInSchemaChange,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let initial_schema: elmdb::protocol::Schema = serde_json::from_value(schema_json).unwrap();
+    db.set_schema(&initial_schema).unwrap();
+
+    // Clean open has restored == None.
+    assert!(db.open_report().restored.is_none());
+
+    // Zero-write transact_scoped_receipt returns seq = None, durable = true.
+    let seq0 = db.last_commit().unwrap();
+    let ro = db.transact_scoped_receipt(elmdb::TransactOptions::default(), || Ok(42u32)).unwrap();
+    assert_eq!(ro.value, 42);
+    assert_eq!(ro.seq, None);
+    assert!(ro.durable);
+    assert_eq!(db.last_commit().unwrap(), seq0);
+    assert!(!db.in_unit());
+
+    // Writing transact_scoped_receipt with wait_durable: true returns exact seq & durable: true.
+    let rw = db
+        .transact_scoped_receipt(elmdb::TransactOptions { run_before_commit: true, wait_durable: true }, || {
+            assert!(db.in_unit());
+            db.execute_batch(&[
+                WireOp::Upsert {
+                    type_name: "Thread".into(),
+                    external_id: "t-1".into(),
+                    fields: vec![
+                        ("topic".into(), CanonicalValue::String("v1".into())),
+                        ("summary".into(), CanonicalValue::String("keep".into())),
+                    ],
+                },
+                // Create after Upsert must stay BatchSlot(0)!
+                WireOp::Create {
+                    type_name: "Note".into(),
+                    external_id: Some("n-1".into()),
+                    fields: vec![
+                        ("title".into(), CanonicalValue::String("hello".into())),
+                        ("body".into(), CanonicalValue::Null),
+                    ],
+                },
+                WireOp::Create {
+                    type_name: "Note".into(),
+                    external_id: Some("n-2".into()),
+                    fields: vec![("title".into(), CanonicalValue::String("other".into()))],
+                },
+                WireOp::Link {
+                    source: EntityTarget::BatchSlot(0),
+                    rel_kind: "refs".into(),
+                    target: EntityTarget::BatchSlot(1),
+                    weight: None,
+                    info: None,
+                },
+            ])?;
+            // Merge upsert preserves omitted `summary`.
+            db.execute_batch(&[WireOp::Upsert {
+                type_name: "Thread".into(),
+                external_id: "t-1".into(),
+                fields: vec![("topic".into(), CanonicalValue::String("v2".into()))],
+            }])?;
+            Ok("ok")
+        })
+        .unwrap();
+    assert_eq!(rw.value, "ok");
+    assert_eq!(rw.seq, Some(db.last_commit().unwrap()));
+    assert!(rw.seq.unwrap() > seq0);
+    assert!(rw.durable);
+    assert!(!db.in_unit());
+
+    // Verify merge upsert & single-field get_field (including Null vs None).
+    assert_eq!(db.get_field("t-1", "topic").unwrap(), Some(CanonicalValue::String("v2".into())));
+    assert_eq!(db.get_field("t-1", "summary").unwrap(), Some(CanonicalValue::String("keep".into())));
+    assert_eq!(db.get_field("n-1", "body").unwrap(), Some(CanonicalValue::Null));
+    assert_eq!(db.get_field("n-2", "body").unwrap(), None);
+    assert_eq!(db.get_field("missing", "title").unwrap(), None);
+
+    // Cross-type upsert collision returns ErrorCode::TypeMismatch.
+    let err = db
+        .execute_batch(&[WireOp::Upsert {
+            type_name: "Note".into(),
+            external_id: "t-1".into(),
+            fields: vec![("title".into(), CanonicalValue::String("wrong".into()))],
+        }])
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::TypeMismatch);
+
+    // Upsert on trashed entity returns ErrorCode::EntityTrashed.
+    db.execute_batch(&[WireOp::Trash { target: EntityTarget::ExternalId("t-1".into()) }]).unwrap();
+    let err = db
+        .execute_batch(&[WireOp::Upsert {
+            type_name: "Thread".into(),
+            external_id: "t-1".into(),
+            fields: vec![("topic".into(), CanonicalValue::String("still trashed".into()))],
+        }])
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::EntityTrashed);
+
+    // Edge target_id filtering.
+    db.execute_batch(&[
+        WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some("n-3".into()),
+            fields: vec![("title".into(), CanonicalValue::String("third".into()))],
+        },
+        WireOp::Link {
+            source: EntityTarget::ExternalId("n-1".into()),
+            rel_kind: "refs".into(),
+            target: EntityTarget::ExternalId("n-3".into()),
+            weight: None,
+            info: None,
+        },
+    ])
+    .unwrap();
+    let only_n2 =
+        db.get_canonical_edges_resolved_filtered("n-1", Some("refs"), elmdb::EdgeDir::Out, Some("n-2")).unwrap();
+    assert_eq!(only_n2.len(), 1);
+    assert_eq!(only_n2[0].target_id, "n-2");
+    let none_missing =
+        db.get_canonical_edges_resolved_filtered("n-1", Some("refs"), elmdb::EdgeDir::Out, Some("n-nope")).unwrap();
+    assert!(none_missing.is_empty());
+
+    // Additive declare_schema preserves Note/Thread and rejects incompatible re-declaration.
+    let partial: elmdb::protocol::Schema = serde_json::from_value(serde_json::json!({
+        "types": { "Widget": { "fields": { "label": { "type": "string" } } } },
+        "relations": {}
+    }))
+    .unwrap();
+    db.declare_schema(&partial).unwrap();
+    let current = db.schema().unwrap();
+    assert!(current.type_by_name("Note").is_some());
+    assert!(current.type_by_name("Thread").is_some());
+    assert!(current.type_by_name("Widget").is_some());
+
+    let bad_partial: elmdb::protocol::Schema = serde_json::from_value(serde_json::json!({
+        "types": { "Widget": { "fields": { "label": { "type": "integer" } } } },
+        "relations": {}
+    }))
+    .unwrap();
+    assert_eq!(db.declare_schema(&bad_partial).unwrap_err().code, ErrorCode::InvalidSchema);
+
+    db.close().unwrap();
 }

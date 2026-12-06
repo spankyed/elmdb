@@ -76,7 +76,7 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
     const engine = createEarsEngine({ database: handle.database });
 
     expect(engine.admin.readOnly).toBe(false);
-    expect(engine.admin.openReport().status).toBe('fresh');
+    expect(engine.admin.openReport.status).toBe('fresh');
 
     const res = engine.batch((b) => {
       const u = b.create('User', { name: 'Ada', email: 'ada@example.com' }, 'u-ada');
@@ -289,11 +289,9 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
     expect(watchSnapshots).toEqual([0]);
 
     let hookCount = 0;
-    let hookSeq: number | undefined;
     const unsub = engine.beforeCommit(['Task'], (delta) => {
       hookCount++;
-      hookSeq = delta.commitSeq;
-      expect(engine.pendingCommitSeq()).toBe(delta.commitSeq);
+      expect('commitSeq' in delta).toBe(false);
       // RYOW inside beforeCommit sees outer + committed inner writes, NOT rolled-back inner writes
       expect(engine.get('t-outer')).not.toBeNull();
       expect(engine.get('t-inner-ok')).not.toBeNull();
@@ -305,9 +303,7 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
       readonly tag = 'domain';
     }
 
-    const result = engine.transact(() => {
-      const seq = engine.pendingCommitSeq();
-      expect(typeof seq).toBe('number');
+    const receipt = engine.transactWithReceipt(() => {
       expect(engine.nextCounter('TASK')).toBe(1);
       engine.create('Task', { title: 'Outer', done: false }, 't-outer');
 
@@ -334,12 +330,12 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
       expect(engine.getCounter('TASK')).toBe(2);
       expect(engine.query.of('Task').count()).toBe(2);
       expect(hookCount).toBe(0);
-      return seq;
+      return 'done';
     });
 
-    expect(engine.pendingCommitSeq()).toBeNull();
+    expect(receipt.value).toBe('done');
+    expect(receipt.seq).toBe(engine.lastCommit());
     expect(hookCount).toBe(1);
-    expect(hookSeq).toBe(result);
     expect(engine.getCounter('TASK')).toBe(2);
     expect(engine.getCounter('HOOK')).toBe(1);
 
@@ -379,7 +375,7 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
     const unitSpans = events.filter((e) => e.op.kind === 'unit');
     expect(unitSpans.length).toBe(3); // outer ok, async aborted, runBeforeCommit:false ok
     expect(unitSpans[0]?.res.outcome).toBe('ok');
-    expect(unitSpans[0]?.res.sequence).toBe(result);
+    expect(unitSpans[0]?.res.sequence).toBe(receipt.seq);
     expect(unitSpans[1]?.res.outcome).toBe('aborted');
     expect(unitSpans[1]?.res.errorCode).toBe('ASYNC_CALLBACK_FORBIDDEN');
     expect(events.some((e) => e.op.kind === 'read' && e.op.inUnit)).toBe(true);

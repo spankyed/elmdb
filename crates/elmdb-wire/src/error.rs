@@ -51,6 +51,7 @@ pub enum ErrorCode {
     Panicked = 40,
     AlreadyLoaded = 41,
     TxnFull = 42,
+    TypeMismatch = 43,
 }
 
 impl ErrorCode {
@@ -97,6 +98,7 @@ impl ErrorCode {
         Self::Panicked,
         Self::AlreadyLoaded,
         Self::TxnFull,
+        Self::TypeMismatch,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -143,6 +145,7 @@ impl ErrorCode {
             Self::Panicked => "PANICKED",
             Self::AlreadyLoaded => "ALREADY_LOADED",
             Self::TxnFull => "TXN_FULL",
+            Self::TypeMismatch => "TYPE_MISMATCH",
         }
     }
 
