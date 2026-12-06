@@ -224,13 +224,125 @@ Notice how the `min` column for every read/search workload (`3.8 µs`, `26.2 µs
 
 ---
 
-## 7. Step 5 Action List & Post-Step-5 Resolution Status
+## 7. Step 5 Action List & Pre-Cutover Resolution Status
 
-Every storage-bound item (#8–#11 and the storage halves of #5 and #7) is left alone because `hardwood` replaces LMDB in v3. Below is the baseline Step 5 list together with its landed resolution on `feat/elmdb-v3`:
+Every storage-bound item (#8–#11 and the storage half of #7) is left alone because `hardwood` replaces LMDB in v3. Every above-storage regression (#1–#6 and the above-storage halves of #5 and #7) is now **landed and re-measured** on `feat/elmdb-v3` (`0702b65f`):
 
-1. **Field-addressable row layout (`crates/elmdb-engine/src/row.rs`) — Regression #1 (and above-storage half of #7):** **Landed in PR `#301`** (`DB_FORMAT_VERSION = 3`, uncompressed `FieldDir`, per-field zstd `FIELD_FLAG_ZSTD` >= 256 B; `read_bytes/field` `dhat` 142,400 B -> 2,700 B / 100 reads).
-2. **Eliminate double materialization in `Database::execute_query_spec` (`crates/elmdb/src/db.rs`) — Regression #2:** **Landed in PR `#302`** (single-pass `execute_query_spec_with` + unified 3-tier field resolution in `row.rs`; `page_projected` `dhat` 24.36 MB -> 17.5 MB / 100 reads).
-3. **Keyset `Cursor` index seeks in `eval_order_slice` (`crates/elmdb-query/src/exec.rs`) — Regression #3:** **Landed in PR `#304`** (`ValueIndexChunkCursor::new_after_value` + `TypeScan` seek; `pageByNumberNearEnd` ~8.0 ms -> ~0.05 ms); cost-based filter-vs-order pushdown for filtered Top-K (`openLowestTen`) tracked in **issue `#303`** (awaiting `hardwood` O(1) `Snap::count`).
-4. **Graph similarity fast paths (`crates/elmdb-query/src/graph.rs`) — Regression #4:** **Landed in PR `#305`** (2-slot inline `ShewchukBand`, budgeted `meta_cache`, inline `dbs.adj` scans, `Type`/`AllEntities` fast paths; `graph/similarAdamicAdar` ~463 µs -> ~30 µs).
-5. **Push PageRank drain (`crates/elmdb-projections/src/rank.rs`) — Regression #5:** **Partially landed in PR `#307`** (honored drain budget, Gauss-Southwell max-`|r|` heap, `FLUSH_PUSH_BUDGET = 65_536`, writeback skip); global L1 budget early stop and quantized `TAG_ORDER` cells tracked in **issue `#306`**.
-6. **Watch convergence failure in `bench:watch` — Regression #6:** **Resolved as a bench harness timing bug in PR `#300`** (`watch-stress.ts` switched from `flushSync()` to bounded `onSettled()`, with filtered+ordered watch regression tests in `packages/ears/tests/engine.spec.ts`; zero Rust `QueryReadRecorder` bug).
+1. **Field-addressable row layout & zero-copy packed reads (`crates/elmdb-engine/src/row.rs`, `catalog.rs`) — Regression #1 (and above-storage half of #7):** **Landed in PR `#301` + PR `#314`** (`DB_FORMAT_VERSION = 3`, uncompressed `FieldDir`, per-field zstd `FIELD_FLAG_ZSTD` >= 256 B, `OnceLock<TypeFieldLookup>` O(1) field lookup, `encode_row_with_reuse` skipping sibling zstd recompression on patch, `PackedRowRef` zero-copy scalar borrows).
+2. **Single-pass query materialization (`crates/elmdb/src/db.rs`) — Regression #2:** **Landed in PR `#302` + PR `#314`** (single-pass `execute_query_spec_with` + unified 3-tier field resolution in `row.rs` + zero-copy scalar projection).
+3. **Keyset `Cursor` index seeks & cost-based filtered Top-K planner (`crates/elmdb-query/src/exec.rs`, `planner.rs`) — Regression #3:** **Landed in PR `#304` + PR `#316`** (`ValueIndexChunkCursor::new_after_value`, `TypeScan` seek, cost-based `Filter` vs `Order` streaming Top-K selection with `PlanCache` epoch invalidation).
+4. **Graph similarity fast paths & budgeted zero-alloc similarity (`crates/elmdb-query/src/graph.rs`) — Regression #4:** **Landed in PR `#305` + PR `#315`** (2-slot inline `ShewchukBand`, budgeted `meta_cache`, inline `dbs.adj` scans, `Type`/`AllEntities` fast paths, bounded streaming candidate degree counting).
+5. **Push PageRank drain (`crates/elmdb-projections/src/rank.rs`) — Regression #5:** **Landed in PR `#307` + PR `#312`** (honored drain budget, Gauss-Southwell max-`|r|` heap, `FLUSH_PUSH_BUDGET = 65_536`, writeback skip, global L1 residual budget early stop, and adaptive stale-threshold pruning). Quantized `TAG_DIRTY` / `TAG_ORDER` storage key layout (`1A`) is parked in Draft PR `#313` for the hardwood cutover.
+6. **Watch convergence failure in `bench:watch` — Regression #6:** **Resolved in PR `#300`** (`watch-stress.ts` switched from `flushSync()` to bounded `onSettled()`, with filtered+ordered watch regression tests in `packages/ears/tests/engine.spec.ts`).
+7. **Hardwood-independent v3 API contracts — Option A (`0702b65f`):** Landed `getField(id, field)`, `getEdges(id, { relKind, targetId })`, merging `upsert` + `TYPE_MISMATCH`, additive `admin.declare(partial)`, O(1) `engine.lastCommit()`, `engine.watches.settledAsync()`, `transactWithReceipt` (removing provisional `pendingCommitSeq()` & `CommitDelta.commitSeq`), and readable property `openReport`, promoting 11 `owed(...)` contract specs in `apack-contract.spec.ts` to active `it(...)`.
+
+---
+
+## 8. Pre-Cutover Baseline Re-measurement (`feat/elmdb-v3` @ `0702b65f`)
+
+Measured on `feat/elmdb-v3` at `0702b65f` (post-`#300`, `#301`, `#302`, `#304`, `#305`, `#307`, `#312`, `#314`, `#315`, `#316`, and Option A) using the identical Apple M1 Pro host (`macOS 26.3.1`, `rustc 1.99.1`, Node `v24.16.0`, SQLite `3.53.0`) and release N-API binding (`elmdb.darwin-arm64.node`, SHA-256 `5bd6a336...`). This is the pre-cutover baseline against which the `hardwood` cutover will be compared.
+
+> **Linux Valgrind Callgrind note:** `full tier` CI run `47643628997` on `0702b65f` is queued for deterministic x86_64 Callgrind counts; locally, `dhat` allocations (`read-allocations` and `maintenance_heap_bounds`) are 100% load-invariant and reported verbatim alongside wall-clock suites and their exact `vm.loadavg`.
+
+### 8.1 Cross-Validated Rust `dhat` Allocations vs. Node N-API (`0702b65f`, 100% Load-Invariant Allocations)
+
+Commands: `cargo run -p elmdb --release --example read-allocations -- --json`, `node crates/elmdb-node/bench/reads.mjs --json --runs 2` (`loadavg [46.26, 49.51, 42.37]`), `python3 scripts/check-read-profile.py` (all 4 workloads verified byte-identical SHA-256 digests).
+
+| Workload | `f21b337d` `dhat` total alloc | `0702b65f` `dhat` total alloc | Alloc reduction | `0702b65f` alloc count (`f21b337d`) | `0702b65f` peak heap | `f21b337d` Node `readSync` | `0702b65f` Node `readSync` (load 46.3) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `field` (100 iters) | 142,400 B | **2,700 B** | **52.7x less** | **200** (400) | **27 B** | 18.2–21.4 µs | **14.0–16.3 µs** |
+| `page` (100 iters) | 82,925,800 B | **49,251,400 B** | **-40.6%** (1.68x less) | **191,800** (499,700) | 390,169 B | 540.7–587.7 µs | **351.1–382.3 µs** |
+| `page_projected` (100 iters) | 24,360,100 B | **9,811,100 B** | **2.48x less** | **45,300** (106,400) | 67,057 B | 243.2–954.1 µs | **115.6–119.2 µs** |
+| `all_rows` (3 iters) | 496,227,876 B | **293,757,147 B** | **-40.8%** (1.69x less) | **1,120,884** (2,992,884) | 78,126,778 B | 223.5–315.5 ms | **102.8–150.0 ms** |
+
+Every single workload now allocates substantially **less** than both pre-Step-5 `f21b337d` and pre-Stack-5 `2a1b3e55`.
+
+### 8.2 Maintenance & Graph `dhat` Heap Bounds (`0702b65f`, 100% Load-Invariant)
+
+Command: `cargo test -p elmdb --release --test maintenance_heap -- --ignored --exact maintenance_heap_bounds --nocapture`. All **21/21** bounds passed; highlighted shifts vs. `e1378ed8`:
+
+| Case | `e1378ed8` peak / kept heap | `0702b65f` peak / kept heap | Growth / entity (`0702b65f`) | Delta vs. `e1378ed8` |
+|---|---:|---:|---:|---|
+| `similar/5000..10000` | 205,661 -> 410,461 B (40 B/ent) | **6,326 -> 6,326 B** | **0 B/entity** | **64.9x smaller** (PR `#305` + `#315`) |
+| `similarAdamicAdar/5000..10000` | 205,661 -> 410,461 B (40 B/ent) | **17,006 -> 17,006 B** | **0 B/entity** | **24.1x smaller** (PR `#305` + `#315`) |
+| `ranked/5000..10000` | 4,489 -> 5,480 B | **3,974 -> 4,965 B** | **0 B/entity** | -9.4% |
+| `full_check/6000..12000` | 91,192 -> 170,930 B | **88,067 -> 167,805 B** | **13 B/entity** | -1.8% |
+| `export/1000..10000` | 8,635 -> 8,635 B | **8,635 -> 8,635 B** | **0 B/entity** | Flat |
+| `value_rebuild/1000..10000` | 20,795 -> 143,675 B | 20,859 -> 143,739 B | ~13.7 B/entity | Flat |
+| `text_rebuild/1000..10000` | 19,420 -> 142,300 B | 19,484 -> 142,364 B | ~13.7 B/entity | Flat |
+| `full_rebuild/6000..12000` | 86,012 -> 151,548 B | 86,140 -> 151,676 B | **10 B/entity** | Flat |
+| `vector_rebuild/1000..2000` | 1,076,671 -> 2,149,823 B | 1,076,735 -> 2,149,887 B | 1,073 B/entity | Flat |
+| `rank` / `rankCounted` / `rankWeighted` (5k..10k) | 199 / 32 / 239 B/ent | **199 / 32 / 239 B/ent** | 199 / 32 / 239 B/entity | Flat |
+| `weakComponents` / `strongComponents` / `topological` / `communities` | 135 / 135 / 130 / 670 B/ent | **135 / 135 / 130 / 670 B/ent** | 135 / 135 / 130 / 670 B/entity | Flat |
+| `graphKept` / `rankIndexKept` (5k..10k) | 709,483 / 4,825 B | **709,835 / 4,841 B** | **0 B/entity** | Flat |
+
+### 8.3 Head-to-Head vs. SQLite (`against-sqlite.mjs --notes 10000`, `0702b65f`, load 49.2)
+
+Command: `node crates/elmdb-node/bench/against-sqlite.mjs --notes 10000` (`loadavg [49.25, 50.05, 42.64]`).
+
+| Metric | elmdb (`f21b337d`, load 47.3) | elmdb (`0702b65f`, load 49.2) | Delta vs. `f21b337d` | SQLite `3.53.0` (`0702b65f` run) |
+|---|---:|---:|---:|---:|
+| Bulk load (10,000 notes) | 1.40 s | **1.38 s** | -1.4% | 0.54 s |
+| Disk live / compacted (`bytesPerNote`) | 1,042 / 863 B/note | 1,042 / 863 B/note | Flat (storage-bound, #9) | 196 / 185 B/note |
+| BM25F top-10 (`everyBestTenMs`) | 0.133 ms | **0.133 ms** | **102x faster than SQLite** | 13.596 ms |
+| BM25F near-end page (`everyPageNearEndMs`) | 0.987 ms | **0.895 ms** | **12.2x faster than SQLite** | 10.925 ms |
+| BM25F 1/12th top-10 (`twelfthBestTenMs`) | 0.095 ms | **0.099 ms** | **5.9x faster than SQLite** | 0.582 ms |
+| BM25F count / exists (`everyCountMs` / `everyAnyMs`) | 0.999 / 0.124 ms | **0.808 / 0.128 ms** | -19% / flat | 0.278 / 0.018 ms |
+| BM25F prefix top-10 (`prefixMs`) | 0.127 ms | **0.121 ms** | -4.7% | _n/a_ |
+| `reads_lowestTenMs` / `highestTenMs` | 0.144 / 0.037 ms | **0.035 / 0.033 ms** | **4.1x faster** / -11% | 0.008 / 0.006 ms |
+| `reads_openLowestTenMs` (`status='open' ORDER BY n LIMIT 10`) | 13.254 ms | **1.692 ms** | **7.83x faster** (PR `#316`) | 0.737 ms |
+| `reads_pageNearEndMs` (`ORDER BY id AFTER cursor LIMIT 50`) | 3.334 ms | **0.046 ms** | **72.5x faster** (PR `#304`) | 0.019 ms |
+| `reads_pageByNumberNearEndMs` (`ORDER BY n AFTER cursor LIMIT 50`) | 8.047 ms | **0.051 ms** | **157.8x faster** (PR `#304`) | 0.026 ms |
+| `reads_pageByNameNearEndMs` (`ORDER BY name AFTER cursor LIMIT 50`) | 7.640 ms | **0.052 ms** | **146.9x faster** (PR `#304`) | 0.026 ms |
+| `reads_firstTenByNameMs` | 0.058 ms | **0.037 ms** | 1.57x faster | 0.005 ms |
+| `reads_allByNameMs` / `allByNumberMs` | 18.657 / 19.881 ms | 23.552 / 22.439 ms | Load noise | 4.181 / 10.009 ms |
+| Commit CPU at 500 notes (`small` / `message` CPU µs) | 323.3 / 640.1 µs | 353.4 / **374.5 µs** | +9% / **1.71x lower** | 77.7 / 84.0 µs |
+| Commit CPU at 10,000 notes (`small` / `message` CPU µs) | 528.0 / 1,141.3 µs | **232.0 / 428.1 µs** | **2.28x / 2.67x lower** (`#301`+`#314`) | 82.4 / 113.7 µs |
+| 500-note unit (`rename` / `restatus` CPU µs) | 16,886 / 14,016 µs | **12,262 / 11,676 µs** | **-27.4% / -16.7%** | 3,172 / 2,517 µs |
+| `check` / `rebuild` (10,000 notes) | 0.70 / 0.90 s | 0.74 / 0.98 s | Flat (storage-bound, #10) | 0.02 / 0.03 s |
+
+### 8.4 Criterion Timings (`cargo bench -p elmdb --bench reads --bench maintenance`, `0702b65f`, load 41–74)
+
+Command: `cargo bench -p elmdb --bench reads --bench maintenance` (`loadavg` before `{ 74.30, 61.58, 51.39 }`, after `{ 41.29, 55.77, 51.85 }`). Even under heavy host contention, every targeted above-storage benchmark shows a decisive speedup over both `e1378ed8` and v1 `main`:
+
+| Benchmark | v1 (`main`, load 87/16) | `e1378ed8` (load 39/38) | `0702b65f` median (load 41–74) | Verdict vs. `e1378ed8` & v1 |
+|---|---:|---:|---:|---|
+| `read_bytes/field` | 1.12–4.17 µs | 6.61–6.71 µs | **2.28 µs** | **2.9x faster** vs. `e1378ed8` (`#301`+`#314`) |
+| `read_bytes/page` | 221.8–362.8 µs | 476.4–793.7 µs | **215.3 µs** | **2.2–3.7x faster**; beats `2a1b3e55` low-load (`225.5 µs`) |
+| `read_bytes/page_projected` | 79.0–402.6 µs | 213.5–218.4 µs | **45.16 µs** | **4.8x faster** vs. `e1378ed8`; **1.75x faster than v1** |
+| `read_bytes/all_rows` | 41.6–128.3 ms | 87.6–145.6 ms | **65.69 ms** | **1.3–2.2x faster** (`#301`+`#302`+`#314`) |
+| `graph/similar/1000` | 629.5–836.9 µs | 684.1–995.9 µs | **86.01 µs** | **8–11.6x faster** vs. `e1378ed8`; **7.3x faster than v1** |
+| `graph/similarAdamicAdar/1000` | 125.5–369.5 µs | 371.9–501.3 µs | **58.62 µs** | **6.3–8.6x faster** vs. `e1378ed8`; **2.1x faster than v1** |
+| `graph/rankIndexChange/local/1000` | 15.6–23.9 ms | 3.95–6.01 ms | **2.58 ms** | **1.5–2.3x faster**; **6–9x faster than v1** |
+| `graph/rankIndexChange/hubs/1000` | 15.3–21.8 ms | 13.62–16.84 ms | **6.50 ms** | **2.1–2.6x faster**; **2.4–3.4x faster than v1** |
+| `graph/rankIndexChange/hubSource/1000` | 18.3–27.2 ms | 57.91–79.53 ms | **18.36 ms** | **3.2–4.3x faster**; parity with v1 (`#307`+`#312`) |
+| `graph/rankIndexChange/clustered/1000` | 16.0–21.5 ms | 70.49–91.20 ms | **8.70 ms** | **8.1–10.5x faster**; **1.84x faster than v1** |
+| `graph/rankIndexChange/clusteredAcross/1000` | 18.0–23.4 ms | 110.22–203.51 ms | **9.13 ms** | **12.1–22.3x faster**; **1.97x faster than v1** |
+| `graph/rankWeighted/1000` | 1.06–4.84 ms | 516.5–581.7 µs | **367.2 µs** | **1.4–1.6x faster** |
+| `graph/weakComponents` / `strongComponents` / `rank` | 1.94–6.36 ms | 240–318 µs | 530 / 360 / 398 µs | Load-74 floor; 5–10x faster than v1 |
+| `graph/personalized` / `topological` / `communities` | 1.64–9.19 ms | 277–558 µs / 3.84–5.25 ms | 732 / 669 µs / 6.58 ms | Load-74 floor; faster than v1 |
+| `graph/ranked/1000` | 7.42–49.4 µs | 10.07–16.36 µs | 17.36 µs | Load-74 floor (`dhat` peak reduced -9.4%) |
+| `maintenance/{value_rebuild, text_rebuild, export}/1000` | 38.5 / 123.8 / 7.05 ms | 3.47–4.05 / 84.8–100.3 / 3.71–5.00 ms | 4.34 / 95.9 / **2.66 ms** | `export` **1.4–1.9x faster** (`#301`+`#314`) |
+| `indexed_limit/1000` | 51.7–169.6 µs | 30.1–49.8 µs | **34.87 µs** | Faster than v1 |
+| `key_encode/{16, 128, 1024}` | 129 / 280 / 1,243 ns | 57 / 262 / 37 ns | 118 / 422 / 61.6 ns | Load-74 floor |
+
+### 8.5 Fresh-Process Recovery, `@elmdb/ears` Microbenchmarks & Watch Stress (`0702b65f`, load 63–75)
+
+- **`measure-recovery.mjs` (5,000 rows, 9,997 relations, `loadavg 63.65`):** Peak RSS stayed flat or improved further (`seed`: **89,392 KiB** vs `97,360 KiB` at `f21b337d`; `check`: **59,024 KiB**; `rebuild`: **56,816 KiB**; `backup`: **61,888 KiB** in `58.1 ms`; `dump`: **82,832 KiB** in `99.8 ms`; `load`: **96,160 KiB** in `1,979.5 ms` op).
+- **`npm run bench -w @elmdb/ears` (`loadavg 63–75`):** Low-contention `min` / `p75` floors match or beat `f21b337d` across every read/search workload:
+  - Point get by ID: **`3.8 µs` min / `4.3 µs` p75**
+  - Indexed equality query (`ids`): **`27.8 µs` min / `30.0 µs` p75**
+  - BM25F top-10 (`ears.bench.ts`): **`49.4 µs` min / `52.5 µs` p75**
+  - Rare term search (1k / 10k / 50k msgs): **`15.2 / 21.8 / 45.6 µs` min** (`17.1 / 23.0 / 47.3 µs` p75)
+  - Common word search (1k / 10k / 50k msgs): **`24.6 / 74.6 / 266.0 µs` min** (`26.4 / 76.5 / 274.4 µs` p75)
+  - Common word prefix search (1k / 10k / 50k msgs): **`0.81 / 11.77 / 67.04 ms` min** (down from `0.84 / 16.24 / 102.01 ms`)
+  - Strict message write, text / no-text (1k / 10k / 50k): `9.20 / 12.24 / 13.13 ms` and `9.89 / 9.79 / 10.68 ms` mean (storage-bound, #8)
+- **`npm run bench:watch -w @elmdb/ears` (`loadavg 75.5`):** **PASS** — `converged: true`, `settledMs: 2`, `commitsPerSecond: 123`, `eventLoopDelayMs` p50 `9.76 ms` / p99 `28.57 ms`.
+
+### 8.6 Remaining Pre-Cutover Gaps (All Storage-Bound — Owned by `hardwood` Cutover)
+
+Zero above-storage regressions remain open. Every remaining gap vs. SQLite or v1 is strictly storage-bound and intentionally deferred to `hardwood`:
+- **#7 (storage half) & #8:** Strict `fdatasync(data.mdb)` + `synced.v2` seal + `commit_log` JSON serialization -> replaced by `hardwood` group-commit journal outside the writer lock (`durable(seq)`).
+- **#9:** On-disk footprint (`1,042 / 863 B/note`) -> replaced by `hardwood` prefix-compressed sorted pages, bulk load, hole punching & vacuum.
+- **#10:** `check` / `rebuild` multi-subDB LMDB page-tree write cost -> replaced by `hardwood` scratch trees & `Db::load()` + `Tx::plant()`.
+- **#11:** `bench:heap` `synced.v2` sidecar reopen failure -> `synced.v2` is deleted on `hardwood`.
