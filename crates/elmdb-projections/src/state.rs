@@ -2,45 +2,14 @@
 //! and an in-memory single-sub-DB `KvRead`/`KvWrite` scratchpad used by `check()` to prove
 //! exact `derived == rebuild(primary)` equivalence via the single authoritative projection code.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use elmdb_engine::{EntityKey, IndexId, SystemDbs};
-use elmdb_storage::{DbFlags, GatedWriteTxn, KvCursor, KvEntry, KvRead, KvStore, StorageError, SubDbHandle, Vfs};
+pub use elmdb_storage::KvMut;
+use elmdb_storage::{DbFlags, KvBytes, KvCursor, KvEntry, KvRead, StorageError, SubDbHandle};
 use elmdb_wire::{ElmdbError, ErrorCode, Result};
 use serde::{Deserialize, Serialize};
-
-/// Narrow write-only mutation capability without exposing raw `commit_raw()` (so `GatedWriteTxn`'s
-/// durability-gate bypass protection remains enforced at compile time while `check()` can share
-/// the exact same projection apply code over an in-memory overlay!).
-pub trait KvMut: KvRead {
-    fn open_subdb(&mut self, name: &str, flags: DbFlags) -> std::result::Result<SubDbHandle, StorageError>;
-    fn put(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> std::result::Result<(), StorageError>;
-    fn put_no_overwrite(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> std::result::Result<bool, StorageError>;
-    fn del(&mut self, db: SubDbHandle, key: &[u8]) -> std::result::Result<bool, StorageError>;
-    fn truncate(&mut self, db: SubDbHandle) -> std::result::Result<(), StorageError>;
-}
-
-impl<S: KvStore, V: Vfs> KvMut for GatedWriteTxn<'_, S, V> {
-    fn open_subdb(&mut self, name: &str, flags: DbFlags) -> std::result::Result<SubDbHandle, StorageError> {
-        GatedWriteTxn::open_subdb(self, name, flags)
-    }
-
-    fn put(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> std::result::Result<(), StorageError> {
-        GatedWriteTxn::put(self, db, key, val)
-    }
-
-    fn put_no_overwrite(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> std::result::Result<bool, StorageError> {
-        GatedWriteTxn::put_no_overwrite(self, db, key, val)
-    }
-
-    fn del(&mut self, db: SubDbHandle, key: &[u8]) -> std::result::Result<bool, StorageError> {
-        GatedWriteTxn::del(self, db, key)
-    }
-
-    fn truncate(&mut self, db: SubDbHandle) -> std::result::Result<(), StorageError> {
-        GatedWriteTxn::truncate(self, db)
-    }
-}
 
 const IDX_STATE_PREFIX: &[u8] = b"idx_state:";
 
@@ -134,7 +103,7 @@ pub fn read_build_state<R: KvRead>(txn: &R, dbs: &SystemDbs, id: IndexId) -> Res
         return Ok(None);
     };
     let state: BuildState =
-        serde_json::from_slice(raw).map_err(|e| ElmdbError::new(ErrorCode::Corrupted, e.to_string()))?;
+        serde_json::from_slice(&raw).map_err(|e| ElmdbError::new(ErrorCode::Corrupted, e.to_string()))?;
     Ok(Some(state))
 }
 
@@ -188,7 +157,7 @@ impl<'a, R: KvRead> MemCheckTxn<'a, R> {
 }
 
 pub(crate) struct MemCheckCursor<'txn> {
-    entries: Vec<KvEntry<'txn>>,
+    entries: Vec<(&'txn [u8], &'txn [u8])>,
     pos: Option<usize>,
 }
 
@@ -199,7 +168,8 @@ impl<'txn> KvCursor<'txn> for MemCheckCursor<'txn> {
             Ok(None)
         } else {
             self.pos = Some(0);
-            Ok(Some(self.entries[0]))
+            let (k, v) = self.entries[0];
+            Ok(Some((Cow::Borrowed(k), Cow::Borrowed(v))))
         }
     }
 
@@ -210,7 +180,8 @@ impl<'txn> KvCursor<'txn> for MemCheckCursor<'txn> {
         } else {
             let last = self.entries.len() - 1;
             self.pos = Some(last);
-            Ok(Some(self.entries[last]))
+            let (k, v) = self.entries[last];
+            Ok(Some((Cow::Borrowed(k), Cow::Borrowed(v))))
         }
     }
 
@@ -218,18 +189,19 @@ impl<'txn> KvCursor<'txn> for MemCheckCursor<'txn> {
         let idx = self.entries.partition_point(|(k, _)| *k < key);
         if idx < self.entries.len() {
             self.pos = Some(idx);
-            Ok(Some(self.entries[idx]))
+            let (k, v) = self.entries[idx];
+            Ok(Some((Cow::Borrowed(k), Cow::Borrowed(v))))
         } else {
             self.pos = None;
             Ok(None)
         }
     }
 
-    fn seek_exact(&mut self, key: &[u8]) -> std::result::Result<Option<&'txn [u8]>, StorageError> {
+    fn seek_exact(&mut self, key: &[u8]) -> std::result::Result<Option<KvBytes<'txn>>, StorageError> {
         match self.entries.binary_search_by_key(&key, |(k, _)| *k) {
             Ok(idx) => {
                 self.pos = Some(idx);
-                Ok(Some(self.entries[idx].1))
+                Ok(Some(Cow::Borrowed(self.entries[idx].1)))
             }
             Err(_) => {
                 self.pos = None;
@@ -243,7 +215,8 @@ impl<'txn> KvCursor<'txn> for MemCheckCursor<'txn> {
         let next = p + 1;
         if next < self.entries.len() {
             self.pos = Some(next);
-            Ok(Some(self.entries[next]))
+            let (k, v) = self.entries[next];
+            Ok(Some((Cow::Borrowed(k), Cow::Borrowed(v))))
         } else {
             self.pos = None;
             Ok(None)
@@ -255,7 +228,8 @@ impl<'txn> KvCursor<'txn> for MemCheckCursor<'txn> {
         if p > 0 {
             let prev = p - 1;
             self.pos = Some(prev);
-            Ok(Some(self.entries[prev]))
+            let (k, v) = self.entries[prev];
+            Ok(Some((Cow::Borrowed(k), Cow::Borrowed(v))))
         } else {
             self.pos = None;
             Ok(None)
@@ -290,7 +264,7 @@ impl<'txn, C: KvCursor<'txn>> KvCursor<'txn> for OverlayCursor<'txn, C> {
         }
     }
 
-    fn seek_exact(&mut self, key: &[u8]) -> std::result::Result<Option<&'txn [u8]>, StorageError> {
+    fn seek_exact(&mut self, key: &[u8]) -> std::result::Result<Option<KvBytes<'txn>>, StorageError> {
         match self {
             Self::Mem(c) => c.seek_exact(key),
             Self::Backing(c) => c.seek_exact(key),
@@ -318,13 +292,17 @@ impl<'a, R: KvRead> KvRead for MemCheckTxn<'a, R> {
     where
         Self: 'txn;
 
-    fn get(&self, db: SubDbHandle, key: &[u8]) -> std::result::Result<Option<&[u8]>, StorageError> {
-        if db == self.target_db { Ok(self.map.get(key).map(Vec::as_slice)) } else { self.backing.get(db, key) }
+    fn get(&self, db: SubDbHandle, key: &[u8]) -> std::result::Result<Option<KvBytes<'_>>, StorageError> {
+        if db == self.target_db {
+            Ok(self.map.get(key).map(|v| Cow::Borrowed(v.as_slice())))
+        } else {
+            self.backing.get(db, key)
+        }
     }
 
     fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
         if db == self.target_db {
-            let entries: Vec<KvEntry<'_>> = self.map.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+            let entries: Vec<(&[u8], &[u8])> = self.map.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
             Ok(OverlayCursor::Mem(MemCheckCursor { entries, pos: None }))
         } else {
             Ok(OverlayCursor::Backing(self.backing.cursor(db)?))
@@ -333,6 +311,19 @@ impl<'a, R: KvRead> KvRead for MemCheckTxn<'a, R> {
 
     fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
         if db == self.target_db { Ok(self.map.len() as u64) } else { self.backing.entries(db) }
+    }
+
+    fn count_in(
+        &self,
+        db: SubDbHandle,
+        start: std::ops::Bound<&[u8]>,
+        end: std::ops::Bound<&[u8]>,
+    ) -> std::result::Result<Option<u64>, StorageError> {
+        if db == self.target_db { Ok(None) } else { self.backing.count_in(db, start, end) }
+    }
+
+    fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
+        if db == self.target_db { Ok(false) } else { self.backing.is_integer_key(db) }
     }
 
     fn txnid(&self) -> u64 {
@@ -402,7 +393,7 @@ pub(crate) fn diff_subdb_against_expected<R: KvRead>(
     let mut exp_iter = expected.iter().peekable();
 
     while mismatches.len() < max_mismatches {
-        match (exp_iter.peek().copied(), act_cur) {
+        match (exp_iter.peek().copied(), act_cur.as_ref()) {
             (None, None) => break,
             (Some((ek, _)), None) => {
                 mismatches.push(IndexMismatch {
@@ -431,9 +422,9 @@ pub(crate) fn diff_subdb_against_expected<R: KvRead>(
                     None => None,
                 };
             }
-            (Some((ek, ev)), Some((ak, av))) => match ek.as_slice().cmp(ak) {
+            (Some((ek, ev)), Some((ak, av))) => match ek.as_slice().cmp(ak.as_ref()) {
                 std::cmp::Ordering::Equal => {
-                    if ev.as_slice() != av {
+                    if ev.as_slice() != av.as_ref() {
                         mismatches.push(IndexMismatch {
                             index_id,
                             index_name: index_name.to_owned(),

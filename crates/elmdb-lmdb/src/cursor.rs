@@ -1,8 +1,9 @@
+use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::ptr::{self, NonNull};
 use std::slice;
 
-use elmdb_storage::{DbFlags, KvCursor, KvEntry, StorageError};
+use elmdb_storage::{DbFlags, KvBytes, KvCursor, KvEntry, StorageError};
 use lmdb_master_sys as ffi;
 
 use crate::error::map_mdb_err;
@@ -76,7 +77,7 @@ impl<'txn> LmdbCursor<'txn> {
                 // for the immutable borrow `'txn`.
                 let k = unsafe { mdb_val_to_slice(&key_val) };
                 let v = unsafe { mdb_val_to_slice(&data_val) };
-                Ok(Some((k, v)))
+                Ok(Some((Cow::Borrowed(k), Cow::Borrowed(v))))
             }
             ffi::MDB_NOTFOUND => {
                 self.state = not_found_state;
@@ -100,7 +101,7 @@ impl<'txn> KvCursor<'txn> for LmdbCursor<'txn> {
         self.get_op(ffi::MDB_SET_RANGE, Some(key), CursorState::Eof)
     }
 
-    fn seek_exact(&mut self, key: &[u8]) -> Result<Option<&'txn [u8]>, StorageError> {
+    fn seek_exact(&mut self, key: &[u8]) -> Result<Option<KvBytes<'txn>>, StorageError> {
         Ok(self.get_op(ffi::MDB_SET_KEY, Some(key), CursorState::Unpositioned)?.map(|(_, v)| v))
     }
 

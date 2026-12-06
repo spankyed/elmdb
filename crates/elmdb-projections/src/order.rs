@@ -171,7 +171,7 @@ pub fn write_stamp<W: KvMut>(txn: &mut W, db: SubDbHandle, cached: &CachedCollat
 }
 
 pub fn stamp_matches<R: KvRead>(txn: &R, db: SubDbHandle, cached: &CachedCollator) -> Result<bool> {
-    Ok(txn.get(db, &[TAG_STAMP])? == Some(cached.stamp.as_slice()))
+    Ok(txn.get(db, &[TAG_STAMP])?.as_deref() == Some(cached.stamp.as_slice()))
 }
 
 pub fn apply_delta<W: KvMut>(

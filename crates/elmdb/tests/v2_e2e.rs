@@ -5249,7 +5249,7 @@ fn stack3_opaque_cursor_pagination_oracle_icu_open_hnsw_and_primary_check_corrup
             let raw_state = elmdb_storage::KvRead::get(&ro, meta_db, &elmdb_projections::state::idx_state_key(ord_id))
                 .unwrap()
                 .expect("Database::open must persist BuildState::Rebuilding in meta");
-            let persisted: elmdb_projections::BuildState = serde_json::from_slice(raw_state).unwrap();
+            let persisted: elmdb_projections::BuildState = serde_json::from_slice(&raw_state).unwrap();
             assert!(matches!(persisted, elmdb_projections::BuildState::Rebuilding { .. }));
         }
         let rw_db = Database::open(dir.path(), OpenOptions::default()).unwrap();

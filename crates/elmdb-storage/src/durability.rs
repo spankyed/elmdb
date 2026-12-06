@@ -4,8 +4,11 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use crate::error::StorageError;
+use std::ops::Bound;
+
 use crate::kv::{
-    CommitReceipt, DbFlags, KvCursor, KvEntry, KvRead, KvStore, KvWrite, SEALED_META_BYTES, SealedMeta, SubDbHandle,
+    CommitReceipt, DbFlags, KvBytes, KvCursor, KvEntry, KvMut, KvRead, KvStore, KvWrite, SEALED_META_BYTES, SealedMeta,
+    SubDbHandle,
 };
 use crate::locks::sync::{AtomicBool, AtomicU64, Ordering};
 use crate::locks::{MetaLock, OrderedArcMutexGuard, OrderedMutexGuard, WriterLock};
@@ -1229,7 +1232,7 @@ impl<'txn, C1: KvCursor<'txn>, C2: KvCursor<'txn>> KvCursor<'txn> for GatedCurso
         }
     }
 
-    fn seek_exact(&mut self, key: &[u8]) -> Result<Option<&'txn [u8]>, StorageError> {
+    fn seek_exact(&mut self, key: &[u8]) -> Result<Option<KvBytes<'txn>>, StorageError> {
         match self {
             Self::Borrowed(c) => c.seek_exact(key),
             Self::Owned(c) => c.seek_exact(key),
@@ -1498,7 +1501,7 @@ impl<'a, S: KvStore + 'a, V: Vfs> KvRead for GatedWriteTxn<'a, S, V> {
     where
         Self: 'b;
 
-    fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<&[u8]>, StorageError> {
+    fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
         match self.inner() {
             RwTxnRef::Borrowed(t) => t.get(db, key),
             RwTxnRef::Owned(t) => t.get(db, key),
@@ -1519,6 +1522,13 @@ impl<'a, S: KvStore + 'a, V: Vfs> KvRead for GatedWriteTxn<'a, S, V> {
         }
     }
 
+    fn count_in(&self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Option<u64>, StorageError> {
+        match self.inner() {
+            RwTxnRef::Borrowed(t) => t.count_in(db, start, end),
+            RwTxnRef::Owned(t) => t.count_in(db, start, end),
+        }
+    }
+
     fn txnid(&self) -> u64 {
         match self.inner() {
             RwTxnRef::Borrowed(t) => t.txnid(),
@@ -1531,6 +1541,35 @@ impl<'a, S: KvStore + 'a, V: Vfs> KvRead for GatedWriteTxn<'a, S, V> {
             RwTxnRef::Borrowed(t) => t.open_subdb_existing(name, flags),
             RwTxnRef::Owned(t) => t.open_subdb_existing(name, flags),
         }
+    }
+
+    fn is_integer_key(&self, db: SubDbHandle) -> Result<bool, StorageError> {
+        match self.inner() {
+            RwTxnRef::Borrowed(t) => t.is_integer_key(db),
+            RwTxnRef::Owned(t) => t.is_integer_key(db),
+        }
+    }
+}
+
+impl<'a, S: KvStore + 'a, V: Vfs> KvMut for GatedWriteTxn<'a, S, V> {
+    fn open_subdb(&mut self, name: &str, flags: DbFlags) -> Result<SubDbHandle, StorageError> {
+        GatedWriteTxn::open_subdb(self, name, flags)
+    }
+
+    fn put(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> Result<(), StorageError> {
+        GatedWriteTxn::put(self, db, key, val)
+    }
+
+    fn put_no_overwrite(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> Result<bool, StorageError> {
+        GatedWriteTxn::put_no_overwrite(self, db, key, val)
+    }
+
+    fn del(&mut self, db: SubDbHandle, key: &[u8]) -> Result<bool, StorageError> {
+        GatedWriteTxn::del(self, db, key)
+    }
+
+    fn truncate(&mut self, db: SubDbHandle) -> Result<(), StorageError> {
+        GatedWriteTxn::truncate(self, db)
     }
 }
 

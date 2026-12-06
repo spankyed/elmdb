@@ -168,7 +168,7 @@ fn oracle_filter<S: KvStore, V: elmdb_storage::Vfs, C: elmdb_storage::Clock>(
     let mut item = cur.first().unwrap();
     while let Some((k, _)) = item {
         if k.len() == 8 {
-            let ek = EntityKey(u64::from_ne_bytes(k.try_into().unwrap()));
+            let ek = EntityKey(u64::from_ne_bytes(k.as_ref().try_into().unwrap()));
             if let Some(row) = read_packed_row(&txn, &dbs, ek).unwrap()
                 && row.header.type_id == type_id
                 && (include_trashed || !row.header.is_trashed())
@@ -257,8 +257,8 @@ fn oracle_eval_expr<R: KvRead>(
             let mut entry = cur.first().unwrap();
             let mut matched = false;
             while let Some((k, v)) = entry {
-                let rk = RelKey::from_ne_bytes(k.try_into().expect("8-byte RelKey"));
-                let edge = PackedEdge::decode(rk, v).unwrap();
+                let rk = RelKey::from_ne_bytes(k.as_ref().try_into().expect("8-byte RelKey"));
+                let edge = PackedEdge::decode(rk, &v).unwrap();
                 let kind_ok = rel_kinds.is_empty() || rel_kinds.contains(&edge.kind);
                 if kind_ok {
                     let out_hit = matches!(dir, EdgeDir::Out | EdgeDir::Both)
@@ -4943,8 +4943,8 @@ fn similarity_matches_independent_relations_oracle_across_random_graphs() {
             let mut cur = ro.cursor(engine.dbs().entities).unwrap();
             let mut entry = cur.first().unwrap();
             while let Some((k, v)) = entry {
-                let ek = EntityKey::from_ne_bytes(k.try_into().expect("8-byte EntityKey"));
-                let (hdr, _) = elmdb_engine::row::decode_row_header(v).unwrap();
+                let ek = EntityKey::from_ne_bytes(k.as_ref().try_into().expect("8-byte EntityKey"));
+                let (hdr, _) = elmdb_engine::row::decode_row_header(&v).unwrap();
                 entity_meta.insert(ek, (!hdr.is_trashed(), hdr.type_id));
                 entry = cur.next().unwrap();
             }
@@ -4954,8 +4954,8 @@ fn similarity_matches_independent_relations_oracle_across_random_graphs() {
             let mut cur = ro.cursor(engine.dbs().relations).unwrap();
             let mut entry = cur.first().unwrap();
             while let Some((k, v)) = entry {
-                let rk = RelKey::from_ne_bytes(k.try_into().expect("8-byte RelKey"));
-                raw_edges.push(PackedEdge::decode(rk, v).unwrap());
+                let rk = RelKey::from_ne_bytes(k.as_ref().try_into().expect("8-byte RelKey"));
+                raw_edges.push(PackedEdge::decode(rk, &v).unwrap());
                 entry = cur.next().unwrap();
             }
         }

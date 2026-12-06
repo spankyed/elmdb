@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use hardwood::{Commit, Db, Durability, Loading, Ranges, Seq, Snap, Staged, Tx};
 
 use crate::error::HardwoodError;
+use crate::kv::SubDbRegistry;
 use crate::layout::{
     HARDWOOD_MIN_PAGE_SIZE, HeaderCheck, META_REPLACEMENT_EPOCH, TREE_META, decode_meta_u64, encode_meta_u64,
     seq_to_u64, validate_hardwood_data_header,
@@ -62,6 +63,7 @@ pub struct HardwoodStore {
     dir: PathBuf,
     open_report: HardwoodOpenReport,
     known_replacement_epoch: Cell<u64>,
+    registry: RefCell<SubDbRegistry>,
 }
 
 impl std::fmt::Debug for HardwoodStore {
@@ -322,7 +324,18 @@ impl HardwoodStore {
 
         let (epoch, _) = db.read(read_replacement_epoch_snap)?;
 
-        Ok(Self { db, dir: canonical_dir, open_report, known_replacement_epoch: Cell::new(epoch) })
+        Ok(Self {
+            db,
+            dir: canonical_dir,
+            open_report,
+            known_replacement_epoch: Cell::new(epoch),
+            registry: RefCell::new(SubDbRegistry::new()),
+        })
+    }
+
+    /// Sub-DB registry mapping `SubDbHandle` IDs to `hardwood` tree names and `DbFlags`.
+    pub(crate) fn registry(&self) -> &RefCell<SubDbRegistry> {
+        &self.registry
     }
 
     /// Canonicalized directory path of this database.
@@ -377,6 +390,7 @@ impl HardwoodStore {
             return Ok(false);
         }
         self.known_replacement_epoch.set(epoch);
+        self.registry.borrow_mut().reset_on_replacement();
         Ok(true)
     }
 
@@ -470,6 +484,7 @@ impl HardwoodStore {
             })
             .map_err(|e| e.0)?;
         self.known_replacement_epoch.set(committed_epoch);
+        self.registry.borrow_mut().reset_on_replacement();
         Ok((val, commit, committed_epoch))
     }
 

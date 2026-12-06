@@ -1338,7 +1338,7 @@ fn read_entity_meta_direct<R: KvRead, S: GraphReadSink>(
     match txn.get(dbs.entities, &key.to_ne_bytes())? {
         None => Ok(None),
         Some(raw) => {
-            let (hdr, _) = decode_row_header_ref(raw)?;
+            let (hdr, _) = decode_row_header_ref(&raw)?;
             Ok(Some((!hdr.is_trashed(), hdr.type_id)))
         }
     }
@@ -1373,7 +1373,7 @@ fn is_entity_live<R: KvRead, S: GraphReadSink>(
     let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
         return Ok(false);
     };
-    let (hdr, _) = decode_row_header_ref(raw)?;
+    let (hdr, _) = decode_row_header_ref(&raw)?;
     Ok(!hdr.is_trashed())
 }
 

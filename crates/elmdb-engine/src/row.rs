@@ -185,6 +185,93 @@ pub struct PackedRowRef<'a> {
     inline_extra: Option<&'a [u8]>,
 }
 
+/// Non-borrowing validated byte-offset layout of a [`PackedRowRef`].
+///
+/// Allows caching a validated row alongside `Cow<'a, [u8]>` so multi-field predicate evaluation
+/// validates header, `ext_id` UTF-8, `FieldDir`, and `inline_extra` bounds **once** per row and
+/// re-binds [`PackedRowRef`] in O(1) without re-parsing.
+#[derive(Debug, Clone, Copy)]
+pub struct PackedRowLayout {
+    type_id: TypeId,
+    flags: u16,
+    field_count: u16,
+    updated_seq: u64,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+    trashed_at_ms: i64,
+    payload_offset: usize,
+    dir_end: usize,
+    values_base: usize,
+    inline_extra_range: Option<(usize, usize)>,
+}
+
+impl PackedRowLayout {
+    /// Parses and validates `bytes` once, returning its reusable O(1) offset layout.
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let (header, payload_offset) = decode_row_header_ref(bytes)?;
+        let payload = bytes
+            .get(payload_offset..)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated PackedRow payload"))?;
+        let count = usize::from(header.field_count);
+        let dir_end = count * 8;
+        let _dir = payload.get(..dir_end).ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated FieldDir"))?;
+        let (values_base, inline_extra) = inline_extra_bounds(header.flags, payload, dir_end)?;
+        let inline_extra_range = inline_extra.map(|s| (dir_end + 4, dir_end + 4 + s.len()));
+        Ok(Self {
+            type_id: header.type_id,
+            flags: header.flags,
+            field_count: header.field_count,
+            updated_seq: header.updated_seq,
+            created_at_ms: header.created_at_ms,
+            updated_at_ms: header.updated_at_ms,
+            trashed_at_ms: header.trashed_at_ms,
+            payload_offset,
+            dir_end,
+            values_base,
+            inline_extra_range,
+        })
+    }
+
+    /// Re-binds a [`PackedRowRef`] over the exact same validated `bytes` slice in O(1).
+    #[inline]
+    pub fn bind<'a>(self, bytes: &'a [u8]) -> Result<PackedRowRef<'a>> {
+        let ext_bytes = bytes
+            .get(40..self.payload_offset)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated PackedRow external_id"))?;
+        let ext_id = std::str::from_utf8(ext_bytes)
+            .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid UTF-8 external_id in PackedRow"))?;
+        let payload = bytes
+            .get(self.payload_offset..)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated PackedRow payload"))?;
+        let dir =
+            payload.get(..self.dir_end).ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated FieldDir"))?;
+        let inline_extra = match self.inline_extra_range {
+            Some((s, e)) => Some(
+                payload
+                    .get(s..e)
+                    .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated inline ExtraFields"))?,
+            ),
+            None => None,
+        };
+        Ok(PackedRowRef {
+            header: RowHeaderRef {
+                type_id: self.type_id,
+                flags: self.flags,
+                field_count: self.field_count,
+                ext_id,
+                updated_seq: self.updated_seq,
+                created_at_ms: self.created_at_ms,
+                updated_at_ms: self.updated_at_ms,
+                trashed_at_ms: self.trashed_at_ms,
+            },
+            payload,
+            dir,
+            values_base: self.values_base,
+            inline_extra,
+        })
+    }
+}
+
 /// Fixed 40-byte header at the front of every `PackedRow`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowHeader {
@@ -998,7 +1085,7 @@ impl<'a> PackedRowRef<'a> {
     /// without re-parsing the row header or allocating `ext_id`.
     pub fn get_field_ref<'b, F>(&self, target: FieldId, load_blob: F) -> Result<Option<DecodedFieldRef<'a>>>
     where
-        F: FnMut(FieldId) -> Result<Option<&'b [u8]>>,
+        F: FnMut(FieldId) -> Result<Option<std::borrow::Cow<'b, [u8]>>>,
     {
         self.get_field_ref_with_bytes(target, load_blob)
     }
@@ -1050,7 +1137,7 @@ impl<'a> PackedRowRef<'a> {
 
     /// Unified filtered row decoder shared by [`decode_row`] (`full_decode = true`) and
     /// [`decode_row_projected`] (`full_decode = false`).
-    fn decode_filtered<F, P>(
+    fn decode_filtered<F, P, B>(
         &self,
         include_extra: bool,
         full_decode: bool,
@@ -1058,7 +1145,8 @@ impl<'a> PackedRowRef<'a> {
         mut load_blob: F,
     ) -> Result<PackedRow>
     where
-        F: FnMut(FieldId) -> Result<Option<Vec<u8>>>,
+        F: FnMut(FieldId) -> Result<Option<B>>,
+        B: AsRef<[u8]>,
         P: Fn(FieldId) -> bool,
     {
         let header = self.header.to_owned();
@@ -1070,7 +1158,7 @@ impl<'a> PackedRowRef<'a> {
                 if include_extra {
                     let raw_blob = load_blob(EXTRA_BLOB_FIELD_ID)?
                         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing spilled ExtraFields blob"))?;
-                    let extra_slice = decompress_blob(&raw_blob)?;
+                    let extra_slice = decompress_blob(raw_blob.as_ref())?;
                     decode_extra_slice(&extra_slice, &mut extra)?;
                 }
             } else if let Some(extra_slice) = self.inline_extra
@@ -1115,7 +1203,7 @@ impl<'a> PackedRowRef<'a> {
                 }
                 let raw_blob = load_blob(fid)?
                     .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("missing blob for field {fid:?}")))?;
-                let decompressed = decompress_blob(&raw_blob)?;
+                let decompressed = decompress_blob(raw_blob.as_ref())?;
                 if val_off != decompressed.len() {
                     return Err(ElmdbError::new(
                         ErrorCode::Corrupted,
@@ -2628,15 +2716,23 @@ mod tests {
 
         // Uncompressed inline scalars (FieldId 1..=9) MUST return `DecodedFieldRef::Borrowed`.
         for id in 1..=9u16 {
-            let fref =
-                row_ref.get_field_ref(FieldId(id), |fid| Ok(blob_map.get(&fid).map(Vec::as_slice))).unwrap().unwrap();
+            let fref = row_ref
+                .get_field_ref(FieldId(id), |fid| {
+                    Ok(blob_map.get(&fid).map(|v| std::borrow::Cow::Borrowed(v.as_slice())))
+                })
+                .unwrap()
+                .unwrap();
             assert!(matches!(fref, DecodedFieldRef::Borrowed(_)), "FieldId({id}) should borrow zero-copy");
             assert_eq!(fref.into_owned(), fields[&FieldId(id)]);
         }
         // Array, Object, inline zstd, and spilled blob (FieldId 10..=13) MUST return `DecodedFieldRef::Owned`.
         for id in 10..=13u16 {
-            let fref =
-                row_ref.get_field_ref(FieldId(id), |fid| Ok(blob_map.get(&fid).map(Vec::as_slice))).unwrap().unwrap();
+            let fref = row_ref
+                .get_field_ref(FieldId(id), |fid| {
+                    Ok(blob_map.get(&fid).map(|v| std::borrow::Cow::Borrowed(v.as_slice())))
+                })
+                .unwrap()
+                .unwrap();
             assert!(matches!(fref, DecodedFieldRef::Owned(_)), "FieldId({id}) should return Owned");
             assert_eq!(fref.into_owned(), fields[&FieldId(id)]);
         }
@@ -3000,7 +3096,12 @@ mod tests {
         );
         let parsed_wrong = PackedRowRef::parse(&wrong_blen).unwrap();
         assert_eq!(
-            parsed_wrong.get_field_ref(FieldId(1), |fid| Ok(blob_map.get(&fid).map(Vec::as_slice))).unwrap_err().code,
+            parsed_wrong
+                .get_field_ref(FieldId(1), |fid| Ok(blob_map
+                    .get(&fid)
+                    .map(|v| std::borrow::Cow::Borrowed(v.as_slice()))))
+                .unwrap_err()
+                .code,
             ErrorCode::Corrupted
         );
         assert_eq!(

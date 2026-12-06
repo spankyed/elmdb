@@ -470,7 +470,7 @@ fn read_all_bucketed_keys<R: KvRead>(txn: &R, db: SubDbHandle, payload: &[u8]) -
         }
         let bucket = u64::from_be_bytes(k[prefix.len()..expected_len].try_into().expect("8"));
         let base = bucket << 8;
-        for &off in v {
+        for &off in v.as_ref() {
             out.push(EntityKey(base | (off as u64)));
         }
         entry = cur.next()?;
@@ -487,7 +487,7 @@ fn insert_posting<W: KvMut>(
     index_name: &str,
 ) -> Result<()> {
     let mk = main_key(payload);
-    let existing = txn.get(db, &mk)?.map(ToOwned::to_owned);
+    let existing = txn.get(db, &mk)?.map(std::borrow::Cow::into_owned);
     match existing {
         None => {
             txn.put(db, &mk, &encode_inline(&[key]))?;
@@ -534,7 +534,7 @@ fn insert_posting<W: KvMut>(
                 let b = key.0 >> 8;
                 let off = (key.0 & 0xFF) as u8;
                 let bk = bucket_key(payload, b);
-                let mut offs = txn.get(db, &bk)?.map(ToOwned::to_owned).unwrap_or_default();
+                let mut offs = txn.get(db, &bk)?.map(std::borrow::Cow::into_owned).unwrap_or_default();
                 match offs.binary_search(&off) {
                     Ok(_) => return Ok(()),
                     Err(pos) => offs.insert(pos, off),
@@ -549,7 +549,7 @@ fn insert_posting<W: KvMut>(
 
 fn remove_posting<W: KvMut>(txn: &mut W, db: SubDbHandle, payload: &[u8], key: EntityKey) -> Result<()> {
     let mk = main_key(payload);
-    let Some(raw) = txn.get(db, &mk)?.map(ToOwned::to_owned) else {
+    let Some(raw) = txn.get(db, &mk)?.map(std::borrow::Cow::into_owned) else {
         return Ok(());
     };
     match decode_posting_head(&raw)? {
@@ -567,7 +567,7 @@ fn remove_posting<W: KvMut>(txn: &mut W, db: SubDbHandle, payload: &[u8], key: E
             let b = key.0 >> 8;
             let off = (key.0 & 0xFF) as u8;
             let bk = bucket_key(payload, b);
-            let Some(mut offs) = txn.get(db, &bk)?.map(ToOwned::to_owned) else {
+            let Some(mut offs) = txn.get(db, &bk)?.map(std::borrow::Cow::into_owned) else {
                 return Ok(());
             };
             let Ok(pos) = offs.binary_search(&off) else {
@@ -842,7 +842,7 @@ pub fn lookup_eq<R: KvRead>(txn: &R, db: SubDbHandle, vals: &[&CanonicalValue]) 
     let Some(raw) = txn.get(db, &main_key(&payload))? else {
         return Ok(Vec::new());
     };
-    match decode_posting_head(raw)? {
+    match decode_posting_head(&raw)? {
         PostingHead::Inline(keys) => Ok(keys),
         PostingHead::Bucketed(_) => read_all_bucketed_keys(txn, db, &payload),
     }
@@ -856,7 +856,7 @@ pub fn count_eq<R: KvRead>(txn: &R, db: SubDbHandle, vals: &[&CanonicalValue]) -
     let Some(raw) = txn.get(db, &main_key(&payload))? else {
         return Ok(0);
     };
-    match decode_posting_head(raw)? {
+    match decode_posting_head(&raw)? {
         PostingHead::Inline(keys) => Ok(keys.len() as u64),
         PostingHead::Bucketed(total) => Ok(total),
     }
@@ -911,7 +911,7 @@ fn read_bucketed_keys_bounded<R: KvRead>(
         let bucket = u64::from_be_bytes(k[prefix.len()..expected_len].try_into().expect("8"));
         let base = bucket << 8;
         if !reverse {
-            for &off in v {
+            for &off in v.as_ref() {
                 out.push(EntityKey(base | (off as u64)));
                 if out.len() >= limit {
                     return Ok(out);
@@ -1080,10 +1080,10 @@ pub fn scan_range<R: KvRead>(
         };
 
         while let Some((k, v)) = step {
-            if k < start_inc.as_slice() || k >= end_exc.as_slice() {
+            if k.as_ref() < start_inc.as_slice() || k.as_ref() >= end_exc.as_slice() {
                 break;
             }
-            let head = decode_posting_head(v)?;
+            let head = decode_posting_head(&v)?;
             let count = match &head {
                 PostingHead::Inline(ks) => ks.len(),
                 PostingHead::Bucketed(t) => (*t).min(usize::MAX as u64) as usize,
@@ -1157,7 +1157,7 @@ pub fn scan_prefix_string<R: KvRead>(
             if !k.starts_with(&key_prefix) {
                 break;
             }
-            let head = decode_posting_head(v)?;
+            let head = decode_posting_head(&v)?;
             let count = match &head {
                 PostingHead::Inline(ks) => ks.len(),
                 PostingHead::Bucketed(t) => (*t).min(usize::MAX as u64) as usize,
@@ -1557,7 +1557,7 @@ impl ValueIndexChunkCursor {
             self.buf.clear();
             self.buf_pos = 0;
             if !self.reverse {
-                for &off in v {
+                for &off in v.as_ref() {
                     // `base = bucket << 8` has disjoint bits from `off: u8`, so `|` and `^` are identical.
                     // mutant-skip: replace \| with \^ in ValueIndexChunkCursor::refill_next_bucket
                     let ek = EntityKey(base | (off as u64));
@@ -1611,14 +1611,14 @@ impl ValueIndexChunkCursor {
         let Some((k, v)) = step else {
             return Ok(false);
         };
-        if k < self.start_inc.as_slice() || k >= self.end_exc.as_slice() {
+        if k.as_ref() < self.start_inc.as_slice() || k.as_ref() >= self.end_exc.as_slice() {
             return Ok(false);
         }
         self.cur_main_key.clear();
-        self.cur_main_key.extend_from_slice(k);
+        self.cur_main_key.extend_from_slice(&k);
         self.buf.clear();
         self.buf_pos = 0;
-        match decode_posting_head(v)? {
+        match decode_posting_head(&v)? {
             PostingHead::Inline(mut ks) => {
                 if self.reverse {
                     ks.reverse();
@@ -1658,10 +1658,10 @@ pub fn count_range_headers<R: KvRead>(txn: &R, db: SubDbHandle, start_inc: &[u8]
     let mut step = cur.seek_ge(start_inc)?;
     let mut total = 0u64;
     while let Some((k, v)) = step {
-        if k >= end_exc {
+        if k.as_ref() >= end_exc {
             break;
         }
-        let n = match decode_posting_head(v)? {
+        let n = match decode_posting_head(&v)? {
             PostingHead::Inline(ks) => ks.len() as u64,
             PostingHead::Bucketed(t) => t,
         };
@@ -1689,10 +1689,10 @@ where
     let mut cur = txn.cursor(db)?;
     let mut step = cur.seek_ge(start_inc)?;
     while let Some((k, v)) = step {
-        if k >= end_exc {
+        if k.as_ref() >= end_exc {
             break;
         }
-        let n = match decode_posting_head(v)? {
+        let n = match decode_posting_head(&v)? {
             PostingHead::Inline(ks) => ks.len() as u64,
             PostingHead::Bucketed(t) => t,
         };
@@ -1720,13 +1720,13 @@ pub fn probe_range_cardinality<R: KvRead>(
     let mut total = 0u64;
     let mut keys_seen = 0usize;
     while let Some((k, v)) = step {
-        if k >= end_exc {
+        if k.as_ref() >= end_exc {
             return Ok((total, true));
         }
         if keys_seen >= max_probe_keys {
             return Ok((total, false));
         }
-        let n = match decode_posting_head(v)? {
+        let n = match decode_posting_head(&v)? {
             PostingHead::Inline(ks) => ks.len() as u64,
             PostingHead::Bucketed(t) => t,
         };
@@ -1768,7 +1768,7 @@ where
                 .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid utf8 in string value index key"))?;
             match decide(&s)? {
                 GuidedAction::Accept(score) => {
-                    accepted.push((k[1..].to_vec(), decode_posting_head(v)?, score));
+                    accepted.push((k[1..].to_vec(), decode_posting_head(&v)?, score));
                     step = cur.next()?;
                 }
                 GuidedAction::Skip => {
@@ -1791,7 +1791,7 @@ where
                     }
                     // Encoded PART_STRING keys always end with 0x00 0x00 while seek_key omits the terminator, so seek_key == k is unreachable.
                     // mutant-skip: replace > with >= in scan_string_keys_guided
-                    if seek_key.as_slice() > k {
+                    if seek_key.as_slice() > k.as_ref() {
                         step = cur.seek_ge(&seek_key)?;
                     } else {
                         step = cur.next()?;

@@ -143,14 +143,14 @@ fn effective_weight(raw: f64, weighted: bool) -> f64 {
 
 fn load_meta<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<RankMeta> {
     match txn.get(db, &[TAG_META])? {
-        Some(raw) => RankMeta::decode(raw),
+        Some(raw) => RankMeta::decode(&raw),
         None => Ok(RankMeta::default()),
     }
 }
 
 fn load_node<R: KvRead>(txn: &R, db: SubDbHandle, key: EntityKey) -> Result<Option<RankNode>> {
     match txn.get(db, &node_key(key))? {
-        Some(raw) => Ok(Some(RankNode::decode(raw)?)),
+        Some(raw) => Ok(Some(RankNode::decode(&raw)?)),
         None => Ok(None),
     }
 }
@@ -1132,7 +1132,7 @@ pub fn l1_error_bound<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<f64> {
         if k.first() != Some(&TAG_NODES) {
             break;
         }
-        let node = RankNode::decode(v)?;
+        let node = RankNode::decode(&v)?;
         sum_abs_r += node.r.abs();
         step = cur.next()?;
     }
@@ -1239,7 +1239,7 @@ pub fn check_rank<R: KvRead>(
                 return Ok(mismatches);
             }
             let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
-            nodes.insert(ek, RankNode::decode(v)?);
+            nodes.insert(ek, RankNode::decode(&v)?);
             step = cur.next()?;
         }
     }
@@ -1543,7 +1543,7 @@ mod rebuild_tests {
                 let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
                 rebuild_in_txn(txn, dbs, db, def.type_id, rel_ids, *weighted, true)?;
                 let raw = txn.get(dbs.ext_id, b"d")?.expect("d");
-                let ek_d = EntityKey(u64::from_le_bytes(raw.try_into().expect("8")));
+                let ek_d = EntityKey(u64::from_le_bytes(raw.as_ref().try_into().expect("8")));
                 let node_d = load_node(txn, db, ek_d)?.expect("rank node d");
                 assert_eq!(node_d.out_weight, 0.0);
                 assert!(check_rank(txn, dbs, Some(db), def.id, &def.name, spec)?.is_empty());
@@ -1791,7 +1791,7 @@ mod rebuild_tests {
                 let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
                 let lookup_ek = |ext: &str| -> Result<EntityKey> {
                     let raw = txn.get(dbs.ext_id, ext.as_bytes())?.expect("ext_id");
-                    Ok(EntityKey(u64::from_le_bytes(raw.try_into().expect("8"))))
+                    Ok(EntityKey(u64::from_le_bytes(raw.as_ref().try_into().expect("8"))))
                 };
                 let ek_a = lookup_ek("a")?;
                 let ek_b = lookup_ek("b")?;
@@ -2075,7 +2075,7 @@ mod rebuild_tests {
                 let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
                 let lookup_ek = |ext: &str| -> Result<EntityKey> {
                     let raw = txn.get(dbs.ext_id, ext.as_bytes())?.expect("ext_id");
-                    Ok(EntityKey(u64::from_le_bytes(raw.try_into().expect("8"))))
+                    Ok(EntityKey(u64::from_le_bytes(raw.as_ref().try_into().expect("8"))))
                 };
                 let ek_a = lookup_ek("a")?;
                 let ek_b = lookup_ek("b")?;
@@ -2145,7 +2145,7 @@ mod rebuild_tests {
             .run_maintenance_write(|txn, _, dbs| {
                 let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
                 let raw = txn.get(dbs.ext_id, b"b")?.expect("ext_id b");
-                let ek_b = EntityKey(u64::from_le_bytes(raw.try_into().expect("8")));
+                let ek_b = EntityKey(u64::from_le_bytes(raw.as_ref().try_into().expect("8")));
                 txn.truncate(db)?;
                 let meta = RankMeta { damping: 0.5, epsilon: 0.1, node_count: 1 };
                 txn.put(db, &[TAG_META], &meta.encode())?;
@@ -2181,7 +2181,11 @@ mod rebuild_tests {
                 = W::Cursor<'c>
             where
                 Self: 'c;
-            fn get(&self, db: SubDbHandle, key: &[u8]) -> std::result::Result<Option<&[u8]>, StorageError> {
+            fn get(
+                &self,
+                db: SubDbHandle,
+                key: &[u8],
+            ) -> std::result::Result<Option<elmdb_storage::KvBytes<'_>>, StorageError> {
                 self.gets.borrow_mut().push(key.to_vec());
                 self.inner.get(db, key)
             }
@@ -2372,7 +2376,7 @@ mod rebuild_tests {
                 let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
                 let lookup_ek = |ext: &str| -> Result<EntityKey> {
                     let raw = txn.get(dbs.ext_id, ext.as_bytes())?.expect("ext_id");
-                    Ok(EntityKey(u64::from_le_bytes(raw.try_into().expect("8"))))
+                    Ok(EntityKey(u64::from_le_bytes(raw.as_ref().try_into().expect("8"))))
                 };
                 let ek_a = lookup_ek("a")?;
                 let ek_b = lookup_ek("b")?;
