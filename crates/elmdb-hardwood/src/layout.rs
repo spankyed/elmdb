@@ -53,6 +53,11 @@ pub const META_FEED_DELETED_THROUGH: &[u8] = b"feed_deleted_through";
 /// Current v3 storage layout marker stored in `TREE_META`.
 pub const META_FORMAT_VERSION: &[u8] = b"v3_format_version";
 
+/// Length-prefixed binary manifest of non-primary dynamic trees stored in `TREE_META` so
+/// `replace_with`, `clear`, `reset`, and `backup_to` never miss or orphan index trees before
+/// `hardwood`'s stage-5 `Tx::trees()` lands.
+pub const META_TREE_MANIFEST: &[u8] = b"tree_manifest";
+
 /// Prefix for per-index named trees (`idx/<index_id>/<subtable>`).
 pub const INDEX_TREE_PREFIX: &[u8] = b"idx/";
 
@@ -205,4 +210,59 @@ pub fn decode_meta_u64(bytes: &[u8], key_label: &str) -> Result<u64, HardwoodErr
         ))
     })?;
     Ok(u64::from_be_bytes(arr))
+}
+
+/// Encodes a deduplicated, sorted list of tree names into a compact length-prefixed binary manifest.
+pub fn encode_tree_manifest(trees: &[Vec<u8>]) -> Result<Vec<u8>, HardwoodError> {
+    let mut sorted: Vec<&[u8]> = Vec::with_capacity(trees.len());
+    for name in trees {
+        validate_tree_name(name)?;
+        sorted.push(name.as_slice());
+    }
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    let count = u32::try_from(sorted.len())
+        .map_err(|_| HardwoodError::InvalidArgument("tree manifest exceeds u32::MAX entries".to_owned()))?;
+    let total_bytes: usize = 4 + sorted.iter().map(|n| 4 + n.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(total_bytes);
+    out.extend_from_slice(&count.to_be_bytes());
+    for name in sorted {
+        let len = u32::try_from(name.len())
+            .map_err(|_| HardwoodError::InvalidArgument("tree name exceeds u32::MAX bytes".to_owned()))?;
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(name);
+    }
+    Ok(out)
+}
+
+/// Decodes a binary tree manifest stored under [`META_TREE_MANIFEST`].
+pub fn decode_tree_manifest(bytes: &[u8]) -> Result<Vec<Vec<u8>>, HardwoodError> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if bytes.len() < 4 {
+        return Err(HardwoodError::Corrupted("tree_manifest shorter than 4-byte count".to_owned()));
+    }
+    let count = u32::from_be_bytes(bytes[0..4].try_into().expect("4 bytes")) as usize;
+    let mut pos = 4usize;
+    let mut out = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        if bytes.len() - pos < 4 {
+            return Err(HardwoodError::Corrupted("tree_manifest truncated at entry length".to_owned()));
+        }
+        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().expect("4 bytes")) as usize;
+        pos += 4;
+        if len > bytes.len() - pos {
+            return Err(HardwoodError::Corrupted("tree_manifest truncated at entry payload".to_owned()));
+        }
+        let name = bytes[pos..pos + len].to_vec();
+        validate_tree_name(&name).map_err(|e| HardwoodError::Corrupted(format!("invalid tree in manifest: {e}")))?;
+        out.push(name);
+        pos += len;
+    }
+    if pos != bytes.len() {
+        return Err(HardwoodError::Corrupted(format!("tree_manifest has {} trailing bytes", bytes.len() - pos)));
+    }
+    Ok(out)
 }
