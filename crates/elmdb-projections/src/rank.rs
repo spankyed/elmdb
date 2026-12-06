@@ -186,12 +186,12 @@ fn save_node<W: KvMut>(
 /// Computes overflow- and underflow-proof normalized transition probabilities `(dst, prob)` summing to `1.0`,
 /// coalescing parallel edges to the same destination in deterministic ascending `EntityKey` order,
 /// plus the normalized out-weight sum (`0.0` if no edges, else in `[1.0, edges.len()]`).
-fn normalized_transitions(edges: &[(EntityKey, f64)]) -> (Vec<(EntityKey, f64)>, f64) {
+fn normalized_transitions<K: Copy + Ord>(edges: &[(K, f64)]) -> (Vec<(K, f64)>, f64) {
     let max_w = edges.iter().map(|(_, w)| *w).fold(0.0f64, f64::max);
     if max_w <= 0.0 || !max_w.is_finite() {
         return (Vec::new(), 0.0);
     }
-    let mut scaled: Vec<(EntityKey, f64)> = Vec::with_capacity(edges.len());
+    let mut scaled: Vec<(K, f64)> = Vec::with_capacity(edges.len());
     let mut norm_sum = 0.0f64;
     for &(dst, w) in edges {
         let sw = w / max_w;
@@ -202,8 +202,7 @@ fn normalized_transitions(edges: &[(EntityKey, f64)]) -> (Vec<(EntityKey, f64)>,
         return (Vec::new(), 0.0);
     }
     // Coalesce parallel edges (e.g. multiple tracked relation kinds to the same `dst`) so each push
-    // updates every neighbor at most once and never multiplies lazy-heap entries. `norm_sum > 0.0`
-    // guarantees `scaled` is non-empty.
+    // updates every neighbor at most once. `norm_sum > 0.0` guarantees `scaled` is non-empty.
     scaled.sort_unstable_by_key(|(dst, _)| *dst);
     let mut write = 0usize;
     for read in 1..scaled.len() {
@@ -446,11 +445,38 @@ pub fn apply_deltas<W: KvMut>(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct NodeIdx(u32);
+
+impl NodeIdx {
+    #[inline]
+    fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HeapSlot(u32);
+
+impl HeapSlot {
+    const ABSENT: Self = Self(u32::MAX);
+
+    #[inline]
+    fn is_present(self) -> bool {
+        self.0 != u32::MAX
+    }
+
+    #[inline]
+    fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct DirtyQueueItem {
     abs_r: f64,
     key: EntityKey,
-    idx: usize,
+    idx: NodeIdx,
 }
 
 impl DirtyQueueItem {
@@ -460,17 +486,19 @@ impl DirtyQueueItem {
     }
 }
 
-/// Indexed binary max-heap over dense `WorkingNode` indices (`0..nodes.len()`).
+/// 4-ary indexed max-heap over dense `NodeIdx` handles (`0..nodes.len()`).
 ///
 /// Guarantees:
-/// - Each node index appears in `entries` at most once (`entries.len() <= nodes.len()`), so
+/// - Each node index appears in `entries` at most once (`entries.len() <= pos.len()`), so
 ///   peak heap memory is strictly `<= |V|` with zero stale entries and zero compaction stalls.
-/// - `upsert`, `remove`, and `pop` run in `O(log |V|)` with direct array indexing (no hashing).
+/// - `pos` stores 4-byte `HeapSlot` values (`HeapSlot::ABSENT` sentinel, 16 entries per cache line).
+/// - 4-ary branching (`parent = (i - 1) >> 2`, `children = (i << 2) + 1..=4`) halves tree height
+///   for Push PageRank's `deg:1` `upsert:pop` asymmetry, using hole-sifting for half the writes.
 /// - Strict Gauss-Southwell ordering: largest `|r|` first, ties broken by smallest `EntityKey`.
 #[derive(Debug, Default)]
 struct IndexedMaxHeap {
     entries: Vec<DirtyQueueItem>,
-    pos: Vec<Option<usize>>,
+    pos: Vec<HeapSlot>,
 }
 
 impl IndexedMaxHeap {
@@ -480,80 +508,113 @@ impl IndexedMaxHeap {
     }
 
     #[inline]
-    fn swap_slots(&mut self, a: usize, b: usize) {
-        self.entries.swap(a, b);
-        self.pos[self.entries[a].idx] = Some(a);
-        self.pos[self.entries[b].idx] = Some(b);
+    fn register_node(&mut self) {
+        self.pos.push(HeapSlot::ABSENT);
     }
 
-    fn sift_up(&mut self, mut i: usize) {
-        while i > 0 {
-            let p = (i - 1) / 2;
-            if self.entries[i].higher_than(self.entries[p]) {
-                self.swap_slots(i, p);
-                i = p;
+    /// Hole-sifts `item` upward from `hole` in the 4-ary heap, writing `item` once at its final slot.
+    fn sift_up(&mut self, mut hole: usize, item: DirtyQueueItem) {
+        while hole > 0 {
+            let parent = (hole - 1) >> 2;
+            let parent_item = self.entries[parent];
+            if item.higher_than(parent_item) {
+                self.entries[hole] = parent_item;
+                self.pos[parent_item.idx.as_usize()] = HeapSlot(hole as u32);
+                hole = parent;
             } else {
                 break;
             }
         }
+        self.entries[hole] = item;
+        self.pos[item.idx.as_usize()] = HeapSlot(hole as u32);
     }
 
-    fn sift_down(&mut self, mut i: usize) {
+    /// Hole-sifts `item` downward from `hole` in the 4-ary heap, writing `item` once at its final slot.
+    fn sift_down(&mut self, mut hole: usize, item: DirtyQueueItem) {
         let len = self.entries.len();
         loop {
-            let left = 2 * i + 1;
-            if left >= len {
+            let first_child = (hole << 2) + 1;
+            if first_child >= len {
                 break;
             }
-            let right = left + 1;
-            let best = if right < len && self.entries[right].higher_than(self.entries[left]) { right } else { left };
-            if self.entries[best].higher_than(self.entries[i]) {
-                self.swap_slots(i, best);
-                i = best;
+            let end_child = (first_child + 4).min(len);
+            let mut best = first_child;
+            let mut best_item = self.entries[best];
+            for child in first_child..end_child {
+                let candidate = self.entries[child];
+                if candidate.higher_than(best_item) {
+                    best = child;
+                    best_item = candidate;
+                }
+            }
+            if best_item.higher_than(item) {
+                self.entries[hole] = best_item;
+                self.pos[best_item.idx.as_usize()] = HeapSlot(hole as u32);
+                hole = best;
             } else {
                 break;
             }
+        }
+        self.entries[hole] = item;
+        self.pos[item.idx.as_usize()] = HeapSlot(hole as u32);
+    }
+
+    /// Appends `item` into an unheapified batch (follow with `finish_heapify()`).
+    fn push_unheapified(&mut self, item: DirtyQueueItem) {
+        let slot = self.entries.len();
+        self.entries.push(item);
+        self.pos[item.idx.as_usize()] = HeapSlot(slot as u32);
+    }
+
+    /// Restores the 4-ary max-heap invariant in `O(k)` via bottom-up Floyd heapify.
+    fn finish_heapify(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        for i in (0..=(self.entries.len() / 4)).rev() {
+            let item = self.entries[i];
+            self.sift_down(i, item);
         }
     }
 
-    /// Inserts or updates `idx`'s priority in `O(log |V|)`.
-    fn upsert(&mut self, idx: usize, key: EntityKey, abs_r: f64) {
-        if idx >= self.pos.len() {
-            self.pos.resize(idx + 1, None);
-        }
+    /// Inserts or updates `idx`'s priority in `O(log_4 |V|)`.
+    fn upsert(&mut self, idx: NodeIdx, key: EntityKey, abs_r: f64) {
         let item = DirtyQueueItem { abs_r, key, idx };
-        if let Some(slot) = self.pos[idx] {
-            let prev = self.entries[slot];
-            self.entries[slot] = item;
+        let slot = self.pos[idx.as_usize()];
+        if slot.is_present() {
+            let s = slot.as_usize();
+            let prev = self.entries[s];
             if item.higher_than(prev) {
-                self.sift_up(slot);
+                self.sift_up(s, item);
             } else {
-                self.sift_down(slot);
+                self.sift_down(s, item);
             }
         } else {
-            let slot = self.entries.len();
+            let s = self.entries.len();
             self.entries.push(item);
-            self.pos[idx] = Some(slot);
-            self.sift_up(slot);
+            self.sift_up(s, item);
         }
     }
 
-    /// Removes `idx` from the heap in `O(log |V|)` if currently present.
-    fn remove(&mut self, idx: usize) {
-        let Some(slot) = self.pos.get(idx).copied().flatten() else {
+    /// Removes `idx` from the heap in `O(log_4 |V|)` if currently present.
+    fn remove(&mut self, idx: NodeIdx) {
+        let slot = self.pos[idx.as_usize()];
+        if !slot.is_present() {
             return;
-        };
-        self.pos[idx] = None;
-        let last = self.entries.pop().expect("non-empty heap when slot is Some");
-        if slot < self.entries.len() {
-            self.entries[slot] = last;
-            self.pos[last.idx] = Some(slot);
-            self.sift_up(slot);
-            self.sift_down(slot);
+        }
+        let s = slot.as_usize();
+        self.pos[idx.as_usize()] = HeapSlot::ABSENT;
+        let last = self.entries.pop().expect("non-empty heap when slot is present");
+        if s < self.entries.len() {
+            if s > 0 && last.higher_than(self.entries[(s - 1) >> 2]) {
+                self.sift_up(s, last);
+            } else {
+                self.sift_down(s, last);
+            }
         }
     }
 
-    /// Pops the maximum `(abs_r, key, idx)` entry in `O(log |V|)`.
+    /// Pops the maximum `(abs_r, key, idx)` entry in `O(log_4 |V|)`.
     fn pop(&mut self) -> Option<DirtyQueueItem> {
         let top = *self.entries.first()?;
         self.remove(top.idx);
@@ -569,26 +630,161 @@ struct WorkingNode {
     was_in_dirty_table: bool,
 }
 
-fn live_out_edges_cached<R: KvRead>(
-    txn: &R,
-    dbs: &SystemDbs,
-    db: SubDbHandle,
-    src: EntityKey,
-    relations: &[RelKindId],
-    weighted: bool,
-    key_to_idx: &FxHashMap<EntityKey, usize>,
-) -> Result<Vec<(EntityKey, f64)>> {
-    let raw = scan_adj_out_raw(txn, dbs, src, relations)?;
-    let mut out = Vec::with_capacity(raw.len());
-    for (dst, w, _) in raw {
-        let ew = effective_weight(w, weighted);
-        // `effective_weight` is never negative, and zero-weight edges yield 0.0 probability in `normalized_transitions`.
-        // mutant-skip: replace > with >= in live_out_edges_cached
-        if ew > 0.0 && (key_to_idx.contains_key(&dst) || txn.get(db, &node_key(dst))?.is_some()) {
-            out.push((dst, ew));
+/// Encapsulated Push PageRank working set enforcing 1-to-1 invariants across `nodes`, `key_to_idx`,
+/// `adj_cache`, and `heap`: every residual mutation automatically syncs the 4-ary `IndexedMaxHeap`,
+/// and every live neighbor is read from KV storage at most once and cached by dense `NodeIdx`.
+struct RankWorkingSet {
+    eps: f64,
+    nodes: Vec<WorkingNode>,
+    key_to_idx: FxHashMap<EntityKey, NodeIdx>,
+    heap: IndexedMaxHeap,
+    adj_cache: Vec<Option<Vec<(NodeIdx, f64)>>>,
+}
+
+impl RankWorkingSet {
+    fn new(eps: f64) -> Self {
+        Self {
+            eps,
+            nodes: Vec::new(),
+            key_to_idx: FxHashMap::default(),
+            heap: IndexedMaxHeap::default(),
+            adj_cache: Vec::new(),
         }
     }
-    Ok(out)
+
+    #[inline]
+    fn push_node(&mut self, key: EntityKey, node: RankNode, was_in_dirty_table: bool) -> NodeIdx {
+        debug_assert!(self.nodes.len() < u32::MAX as usize);
+        let idx = NodeIdx(self.nodes.len() as u32);
+        self.nodes.push(WorkingNode { key, orig_x: node.x, orig_r: node.r, node, was_in_dirty_table });
+        self.key_to_idx.insert(key, idx);
+        self.adj_cache.push(None);
+        self.heap.register_node();
+        idx
+    }
+
+    /// Lazily seeds up to `limit` keys from `TAG_DIRTY` starting at `start_ek` into an empty heap
+    /// using `O(k)` Floyd heapify, returning `(seeded_count, next_dirty_ek)`.
+    fn seed_from_dirty<R: KvRead>(
+        &mut self,
+        txn: &R,
+        db: SubDbHandle,
+        start_ek: u64,
+        limit: usize,
+        missing_dirty: &mut Vec<EntityKey>,
+    ) -> Result<(usize, Option<u64>)> {
+        debug_assert!(self.heap.entries.is_empty());
+        let mut seeded_count = 0usize;
+        let mut next_dirty_ek = Some(start_ek);
+        let mut cur = txn.cursor(db)?;
+        let mut step = cur.seek_ge(&dirty_key(EntityKey(start_ek)))?;
+        for _ in 0..limit {
+            let Some((k, _)) = step else {
+                next_dirty_ek = None;
+                break;
+            };
+            if k.first() != Some(&TAG_DIRTY) {
+                next_dirty_ek = None;
+                break;
+            }
+            if k.len() != 9 {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt dirty rank key"));
+            }
+            let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
+            next_dirty_ek = ek.0.checked_add(1);
+            seeded_count += 1;
+            if let Some(&idx) = self.key_to_idx.get(&ek) {
+                // Already loaded via neighbor push (and already cleaned if the heap is empty).
+                self.nodes[idx.as_usize()].was_in_dirty_table = true;
+            } else {
+                match load_node(txn, db, ek)? {
+                    Some(node) => {
+                        let ar = node.r.abs();
+                        let idx = self.push_node(ek, node, true);
+                        if ar > self.eps {
+                            self.heap.push_unheapified(DirtyQueueItem { abs_r: ar, key: ek, idx });
+                        }
+                    }
+                    None => {
+                        missing_dirty.push(ek);
+                    }
+                }
+            }
+            step = cur.next()?;
+        }
+        self.heap.finish_heapify();
+        Ok((seeded_count, next_dirty_ek))
+    }
+
+    /// Atomically pops the max-`|r|` vertex, absorbs its residual into `x`, zeros `r`, and returns
+    /// `(u_idx, delta, out_weight)`.
+    fn pop_max(&mut self) -> Option<(NodeIdx, f64, f64)> {
+        let item = self.heap.pop()?;
+        let wn = &mut self.nodes[item.idx.as_usize()];
+        debug_assert!(wn.node.r.abs() > self.eps);
+        debug_assert_eq!(wn.node.r.abs().to_bits(), item.abs_r.to_bits());
+        let delta = wn.node.r;
+        let out_weight = wn.node.out_weight;
+        wn.node.x += delta;
+        wn.node.r = 0.0;
+        Some((item.idx, delta, out_weight))
+    }
+
+    /// Distributes `mass` across `u_idx`'s normalized out-neighbors, resolving each newly discovered
+    /// neighbor via a single KV lookup on first expansion and indexing `adj_cache` directly by
+    /// `NodeIdx` (zero hashing in the hot loop on subsequent pushes).
+    #[allow(clippy::too_many_arguments)]
+    fn push_to_neighbors<R: KvRead>(
+        &mut self,
+        txn: &R,
+        dbs: &SystemDbs,
+        db: SubDbHandle,
+        u_idx: NodeIdx,
+        mass: f64,
+        relations: &[RelKindId],
+        weighted: bool,
+    ) -> Result<()> {
+        if self.adj_cache[u_idx.as_usize()].is_none() {
+            let src = self.nodes[u_idx.as_usize()].key;
+            let raw = scan_adj_out_raw(txn, dbs, src, relations)?;
+            let mut edges: Vec<(NodeIdx, f64)> = Vec::with_capacity(raw.len());
+            for (dst, w, _) in raw {
+                let ew = effective_weight(w, weighted);
+                // `effective_weight` is never negative, and zero-weight edges yield 0.0 probability in `normalized_transitions`.
+                // mutant-skip: replace > with >= in RankWorkingSet::push_to_neighbors
+                if ew > 0.0 {
+                    let dst_idx = match self.key_to_idx.get(&dst).copied() {
+                        Some(idx) => Some(idx),
+                        None => load_node(txn, db, dst)?.map(|node| {
+                            let was_dirty = node.r.abs() > self.eps;
+                            self.push_node(dst, node, was_dirty)
+                        }),
+                    };
+                    if let Some(idx) = dst_idx {
+                        edges.push((idx, ew));
+                    }
+                }
+            }
+            let (probs, _) = normalized_transitions(&edges);
+            self.adj_cache[u_idx.as_usize()] = Some(probs);
+        }
+        let probs = self.adj_cache[u_idx.as_usize()].as_deref().expect("populated adj_cache entry");
+        for &(v_idx, prob) in probs {
+            let wn = &mut self.nodes[v_idx.as_usize()];
+            wn.node.r += mass * prob;
+            let ar = wn.node.r.abs();
+            if ar > self.eps {
+                self.heap.upsert(v_idx, wn.key, ar);
+            } else {
+                self.heap.remove(v_idx);
+            }
+        }
+        Ok(())
+    }
+
+    fn into_nodes(self) -> Vec<WorkingNode> {
+        self.nodes
+    }
 }
 
 #[cfg(test)]
@@ -618,76 +814,27 @@ pub fn drain_pushes_in_txn<W: KvMut>(
     let meta = load_meta(txn, db)?;
     let alpha = meta.damping;
     let eps = meta.epsilon;
-    // Lazily seed the indexed Gauss-Southwell max-|r| heap from `TAG_DIRTY` in bounded `O(max_pushes)`
-    // slices so chunked drains never scan the entire dirty set on every call.
-    let mut heap = IndexedMaxHeap::default();
+    // Read-through / write-back working set with a 4-ary indexed Gauss-Southwell heap seeded lazily
+    // from `TAG_DIRTY` in bounded `O(max_pushes)` slices.
+    let mut ws = RankWorkingSet::new(eps);
     let mut next_dirty_ek: Option<u64> = Some(0);
-
-    // Read-through / write-back working set: each touched vertex and out-edge list is loaded from
-    // LMDB at most once and persisted back once after all pushes complete.
-    let mut nodes: Vec<WorkingNode> = Vec::new();
-    let mut key_to_idx: FxHashMap<EntityKey, usize> = FxHashMap::default();
     let mut missing_dirty: Vec<EntityKey> = Vec::new();
-    let mut adj_cache: FxHashMap<EntityKey, Vec<(EntityKey, f64)>> = FxHashMap::default();
     let mut pushes = 0usize;
 
     while pushes < max_pushes {
-        let item = match heap.pop() {
-            Some(item) => item,
+        let (u_idx, delta, out_weight) = match ws.pop_max() {
+            Some(entry) => entry,
             None => {
                 let Some(start_ek) = next_dirty_ek else {
                     break;
                 };
-                let mut seeded_count = 0usize;
-                let mut cur = txn.cursor(db)?;
-                let mut step = cur.seek_ge(&dirty_key(EntityKey(start_ek)))?;
-                for _ in 0..(max_pushes - pushes) {
-                    let Some((k, _)) = step else {
-                        next_dirty_ek = None;
-                        break;
-                    };
-                    if k.first() != Some(&TAG_DIRTY) {
-                        next_dirty_ek = None;
-                        break;
-                    }
-                    if k.len() != 9 {
-                        return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt dirty rank key"));
-                    }
-                    let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
-                    next_dirty_ek = ek.0.checked_add(1);
-                    seeded_count += 1;
-                    match key_to_idx.entry(ek) {
-                        std::collections::hash_map::Entry::Occupied(o) => {
-                            // Already loaded via neighbor push (which enqueued it if `|r| > eps`).
-                            nodes[*o.get()].was_in_dirty_table = true;
-                        }
-                        std::collections::hash_map::Entry::Vacant(vac) => match load_node(txn, db, ek)? {
-                            Some(node) => {
-                                let idx = nodes.len();
-                                vac.insert(idx);
-                                let ar = node.r.abs();
-                                if ar > eps {
-                                    heap.upsert(idx, ek, ar);
-                                }
-                                nodes.push(WorkingNode {
-                                    key: ek,
-                                    orig_x: node.x,
-                                    orig_r: node.r,
-                                    node,
-                                    was_in_dirty_table: true,
-                                });
-                            }
-                            None => {
-                                missing_dirty.push(ek);
-                            }
-                        },
-                    }
-                    step = cur.next()?;
-                }
+                let (seeded_count, next_ek) =
+                    ws.seed_from_dirty(txn, db, start_ek, max_pushes - pushes, &mut missing_dirty)?;
+                next_dirty_ek = next_ek;
                 #[cfg(test)]
                 if seeded_count > 0 {
                     LAST_DRAIN_REFILLS.with(|v| v.borrow_mut().push((pushes, seeded_count)));
-                    LAST_DRAIN_PEAK_HEAP.with(|c| c.set(c.get().max(heap.len())));
+                    LAST_DRAIN_PEAK_HEAP.with(|c| c.set(c.get().max(ws.heap.len())));
                 }
                 if seeded_count == 0 {
                     break;
@@ -695,68 +842,21 @@ pub fn drain_pushes_in_txn<W: KvMut>(
                 continue;
             }
         };
-        let u = item.key;
-
-        let (delta, out_weight) = {
-            let wn = &mut nodes[item.idx];
-            debug_assert!(wn.node.r.abs() > eps);
-            debug_assert_eq!(wn.node.r.abs().to_bits(), item.abs_r.to_bits());
-            let d = wn.node.r;
-            let ow = wn.node.out_weight;
-            wn.node.x += d;
-            wn.node.r = 0.0;
-            (d, ow)
-        };
         pushes += 1;
 
         // mutant-skip: replace > with >= in drain_pushes_in_txn
-        // When `out_weight == 0.0`, `live_out_edges` is empty so entering the branch is an equivalent no-op optimization.
+        // When `out_weight == 0.0`, `scan_adj_out_raw` has no live positive-weight edges so entering the branch is an equivalent no-op optimization.
         if out_weight > 0.0 {
-            let probs = match adj_cache.entry(u) {
-                std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
-                std::collections::hash_map::Entry::Vacant(vac) => {
-                    let edges = live_out_edges_cached(txn, dbs, db, u, relations, weighted, &key_to_idx)?;
-                    let (probs, _) = normalized_transitions(&edges);
-                    vac.insert(probs)
-                }
-            };
-            let mass = alpha * delta;
-            for &(v, prob) in probs.iter() {
-                let v_idx_opt = match key_to_idx.entry(v) {
-                    std::collections::hash_map::Entry::Occupied(o) => Some(*o.get()),
-                    std::collections::hash_map::Entry::Vacant(vac) => load_node(txn, db, v)?.map(|node| {
-                        let idx = nodes.len();
-                        vac.insert(idx);
-                        let was_dirty = node.r.abs() > eps;
-                        nodes.push(WorkingNode {
-                            key: v,
-                            orig_x: node.x,
-                            orig_r: node.r,
-                            node,
-                            was_in_dirty_table: was_dirty,
-                        });
-                        idx
-                    }),
-                };
-                if let Some(v_idx) = v_idx_opt {
-                    let wn = &mut nodes[v_idx];
-                    wn.node.r += mass * prob;
-                    let ar = wn.node.r.abs();
-                    if ar > eps {
-                        heap.upsert(v_idx, v, ar);
-                    } else {
-                        heap.remove(v_idx);
-                    }
-                }
-            }
+            ws.push_to_neighbors(txn, dbs, db, u_idx, alpha * delta, relations, weighted)?;
             #[cfg(test)]
-            LAST_DRAIN_PEAK_HEAP.with(|c| c.set(c.get().max(heap.len())));
+            LAST_DRAIN_PEAK_HEAP.with(|c| c.set(c.get().max(ws.heap.len())));
         }
     }
 
     for u in missing_dirty {
         txn.del(db, &dirty_key(u))?;
     }
+    let mut nodes = ws.into_nodes();
     nodes.sort_unstable_by_key(|wn| wn.key);
     for wn in nodes {
         let ek = wn.key;
@@ -1777,47 +1877,69 @@ mod rebuild_tests {
 
     #[test]
     fn gauss_southwell_heap_ordering_and_residual_cancellation_clears_dirty_table() {
-        // 1. IndexedMaxHeap deterministic max-|r| / min-EntityKey ordering, in-place increase/decrease-key,
-        //    remove needing sift_up/sift_down/last/absent, and differential oracle check.
+        assert_eq!(std::mem::size_of::<NodeIdx>(), 4);
+        assert_eq!(std::mem::size_of::<HeapSlot>(), 4);
+
+        // 1. 4-ary IndexedMaxHeap: ordering, tie-breaking, Floyd O(k) heapify, 4th-child sift_down,
+        //    interior remove needing sift_up, and a 2,000-op seeded differential oracle.
         let mut h = IndexedMaxHeap::default();
         assert!(h.pop().is_none());
-        h.remove(0); // absent before resize
-        h.upsert(0, EntityKey(2), 0.5);
-        h.upsert(1, EntityKey(1), 0.5);
-        h.upsert(2, EntityKey(3), 0.9);
+        h.finish_heapify(); // empty heapify no-op
+        const V: usize = 32;
+        for _ in 0..V {
+            h.register_node();
+        }
+        h.remove(NodeIdx(0)); // removing absent node is a no-op
+        h.upsert(NodeIdx(0), EntityKey(2), 0.5);
+        h.upsert(NodeIdx(1), EntityKey(1), 0.5);
+        h.upsert(NodeIdx(2), EntityKey(3), 0.9);
         assert_eq!(h.len(), 3);
         assert_eq!(h.pop().unwrap().key, EntityKey(3));
         assert_eq!(h.pop().unwrap().key, EntityKey(1));
         assert_eq!(h.pop().unwrap().key, EntityKey(2));
         assert!(h.pop().is_none());
 
-        // Targeted remove where the moved `last` entry must sift UP past `parent(slot)`.
-        // Heap slots after inserts: [10, 9, 2, 8, 7, 1, 0, 6]; removing idx 5 (val 1, slot 5)
-        // moves last (val 6) into slot 5 whose parent is slot 2 (val 2 < 6).
-        for (idx, val) in [10.0, 9.0, 2.0, 8.0, 7.0, 1.0, 0.0, 6.0].into_iter().enumerate() {
-            h.upsert(idx, EntityKey(idx as u64 + 1), val);
+        // Floyd heapify on 8 unsorted items (so `len = 8` exercises internal node `1` with children
+        // `5, 6, 7`, killing `len / 4 -> len % 4`), plus 4th child (`slot = 4`) being the max child
+        // of root (killing `first_child + 4 -> first_child * 4`).
+        for (i, val) in [1.0, 2.0, 3.0, 4.0, 8.0, 5.0, 6.0, 7.0].into_iter().enumerate() {
+            h.push_unheapified(DirtyQueueItem { abs_r: val, key: EntityKey(i as u64 + 1), idx: NodeIdx(i as u32) });
         }
-        h.remove(5);
-        h.remove(5); // removing absent entry is a no-op
+        h.finish_heapify();
+        let mut heapified = Vec::new();
+        while let Some(it) = h.pop() {
+            heapified.push(it.abs_r);
+        }
+        assert_eq!(heapified, vec![8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0]);
+
+        // Targeted 4-ary remove where `last` MUST sift UP past `parent(s) = (s - 1) >> 2`.
+        // Slots: 0=10, 1=9, 2=2, 3=8, 4=7, 5..=8=5..=2 (under 1), 9=1 (under 2), 10..=12=0 (under 2),
+        // 13=6 (under 3). Removing idx 9 (slot 9, val 1) moves last (val 6) into slot 9 whose parent
+        // is slot 2 (val 2 < 6), requiring sift_up past slot 2.
+        let init_4ary = [10.0, 9.0, 2.0, 8.0, 7.0, 5.0, 4.0, 3.0, 2.5, 1.0, 0.5, 0.25, 0.0, 6.0];
+        for (i, val) in init_4ary.into_iter().enumerate() {
+            h.upsert(NodeIdx(i as u32), EntityKey(i as u64 + 1), val);
+        }
+        h.remove(NodeIdx(9));
+        h.remove(NodeIdx(9)); // removing absent entry is a no-op
         let mut drained = Vec::new();
         while let Some(it) = h.pop() {
             drained.push(it.abs_r);
         }
-        assert_eq!(drained, vec![10.0, 9.0, 8.0, 7.0, 6.0, 2.0, 0.0]);
+        assert_eq!(drained, vec![10.0, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.5, 2.0, 0.5, 0.25, 0.0]);
 
         // Differential oracle over 2,000 seeded ops (upsert increase/decrease/tie, remove, pop)
-        // asserting strict heap order + exact `pos` bijection + `len <= V` at every step.
-        let mut oracle: BTreeMap<usize, (EntityKey, f64)> = BTreeMap::new();
+        // asserting strict 4-ary heap order + exact `pos` bijection + `len <= V` at every step.
+        let mut oracle: BTreeMap<NodeIdx, (EntityKey, f64)> = BTreeMap::new();
         let mut rng = 0x51a7_c0de_u64;
         let mut next_u64 = || -> u64 {
             rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             rng
         };
-        const V: usize = 32;
         for _ in 0..2_000 {
             let op = next_u64() % 10;
-            let idx = (next_u64() as usize) % V;
-            let key = EntityKey((idx as u64) + 1);
+            let idx = NodeIdx(((next_u64() as usize) % V) as u32);
+            let key = EntityKey((idx.0 as u64) + 1);
             match op {
                 0..=5 => {
                     // Use quantized priorities so ties on `abs_r` occur frequently.
@@ -1848,14 +1970,14 @@ mod rebuild_tests {
             assert_eq!(h.len(), oracle.len());
             assert!(h.len() <= V);
             for (slot, entry) in h.entries.iter().enumerate() {
-                assert_eq!(h.pos[entry.idx], Some(slot));
+                assert_eq!(h.pos[entry.idx.as_usize()], HeapSlot(slot as u32));
                 if slot > 0 {
-                    let parent = (slot - 1) / 2;
-                    assert!(!entry.higher_than(h.entries[parent]), "heap order violated at slot {slot}");
+                    let parent = (slot - 1) >> 2;
+                    assert!(!entry.higher_than(h.entries[parent]), "4-ary heap order violated at slot {slot}");
                 }
             }
             for (idx_check, pos_slot) in h.pos.iter().enumerate() {
-                assert_eq!(pos_slot.is_some(), oracle.contains_key(&idx_check));
+                assert_eq!(pos_slot.is_present(), oracle.contains_key(&NodeIdx(idx_check as u32)));
             }
         }
 
@@ -1942,6 +2064,19 @@ mod rebuild_tests {
                     "cancelled dirty neighbor must be removed from TAG_DIRTY"
                 );
 
+                // Active-heap cancellation: `max_pushes = 2` seeds BOTH `ek_a` and `ek_b` into `heap`;
+                // pushing `ek_a` cancels already-queued `ek_b` to 0.0, so `heap.remove(v_idx)` removes
+                // `ek_b` before it can ever be popped (`pushes == 1`, `ek_b.x == 0.0`).
+                txn.truncate(db)?;
+                txn.put(db, &[TAG_META], &meta.encode())?;
+                save_node(txn, db, ek_a, None, RankNode { x: 0.0, r: 0.5, out_weight: 1.0 }, 0.1)?;
+                save_node(txn, db, ek_b, None, RankNode { x: 0.0, r: -0.25, out_weight: 0.0 }, 0.1)?;
+                assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 2)?, 1);
+                let b_after = load_node(txn, db, ek_b)?.unwrap();
+                assert_eq!(b_after.x, 0.0);
+                assert_eq!(b_after.r, 0.0);
+                assert!(txn.get(db, &dirty_key(ek_b))?.is_none());
+
                 // Neighbor loaded at exactly `|r| == eps` (clean, not in TAG_DIRTY) pushed past `eps`
                 // must have `was_in_dirty_table == false` and write `dirty_key(ek_b)` into TAG_DIRTY.
                 txn.truncate(db)?;
@@ -1961,6 +2096,35 @@ mod rebuild_tests {
                     drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 1).unwrap_err().code,
                     ErrorCode::Internal
                 );
+                Ok(())
+            })
+            .unwrap();
+
+        // Self-loop re-queue inside `drain_pushes_in_txn`: `b -> b` with damping=0.5, eps=0.1, r=0.5
+        // re-enqueues `b` twice (0.25 -> 0.125 -> 0.0625 <= 0.1) in 3 pushes using cached `adj_cache`.
+        engine
+            .execute_batch(&[WireOp::Link {
+                source: EntityTarget::ExternalId("b".into()),
+                rel_kind: "refs".into(),
+                target: EntityTarget::ExternalId("b".into()),
+                weight: Some(1.0_f64.to_bits()),
+                info: None,
+            }])
+            .unwrap();
+        engine
+            .run_maintenance_write(|txn, _, dbs| {
+                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let raw = txn.get(dbs.ext_id, b"b")?.expect("ext_id b");
+                let ek_b = EntityKey(u64::from_le_bytes(raw.try_into().expect("8")));
+                txn.truncate(db)?;
+                let meta = RankMeta { damping: 0.5, epsilon: 0.1, node_count: 1 };
+                txn.put(db, &[TAG_META], &meta.encode())?;
+                save_node(txn, db, ek_b, None, RankNode { x: 0.0, r: 0.5, out_weight: 1.0 }, 0.1)?;
+                assert_eq!(drain_pushes_in_txn(txn, dbs, db, rel_ids, *weighted, 10)?, 3);
+                let b_final = load_node(txn, db, ek_b)?.unwrap();
+                assert!((b_final.x - 0.875).abs() < 1e-12);
+                assert!((b_final.r - 0.0625).abs() < 1e-12);
+                assert!(txn.get(db, &dirty_key(ek_b))?.is_none());
                 Ok(())
             })
             .unwrap();
