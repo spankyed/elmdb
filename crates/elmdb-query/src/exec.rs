@@ -23,6 +23,8 @@ use levenshtein_automata::{DFA, Distance, LevenshteinAutomatonBuilder, SINK_STAT
 use regex::Regex;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+#[cfg(test)]
+use crate::cache::PlanShapeKey;
 use crate::cache::{OrderPlan, PlanCache, PlanCacheStats, TOP_K_HEAP_THRESHOLD};
 use crate::graph::{
     CsrCache, CsrCacheKey, CsrGraph, CsrSourceKey, ExactSum, GraphBuildOpts, PprResult, SimilarityCandidates,
@@ -33,8 +35,6 @@ use crate::ir::{
     Cursor, EdgeDir, FilterExpr, FuseMethod, GraphAnalyzeSpec, LogicalNode, LogicalPlan, OrderDir, OrderSpec,
     ScoreSpec, SourceSpec, TerminalSpec, TraverseSpec,
 };
-#[cfg(test)]
-use crate::optimizer::find_ready_order_index;
 use crate::optimizer::{
     CompoundIndexMatch, ExplainPlan, extract_regex_trigrams, find_best_compound_value_index, find_ready_trigram_index,
     find_ready_value_index, flatten_and, is_index_ready, leapfrog_intersect, match_compound_value_index_def,
@@ -532,24 +532,6 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
             return Ok(Some(def));
         }
         find_ready_trigram_index(self.txn, &self.dbs, self.schema, type_id, field)
-    }
-
-    /// Resolves a ready `Order` index on `(type_id, field, locale)`, consulting `cached_strategy` first.
-    #[cfg(test)]
-    fn find_ready_order_index_cached(
-        &self,
-        type_id: TypeId,
-        field: FieldId,
-        locale: &str,
-    ) -> Result<Option<&'a IndexDef>> {
-        if let Some(idx_id) = self.cached_strategy.and_then(crate::cache::CachedStrategy::order_index_id)
-            && let Some(def) = self.schema.index_by_id(idx_id)
-            && def.type_id == type_id
-            && matches!(&def.kind, IndexKind::Order { field: f, locale: loc } if *f == field && loc == locale)
-        {
-            return Ok(Some(def));
-        }
-        find_ready_order_index(self.txn, &self.dbs, self.schema, self.collators, type_id, field, locale)
     }
 
     /// Reads ONLY the un-decompressed `RowHeader` (`type_id`, `ext_id`, `trashed`) without
@@ -1462,32 +1444,72 @@ fn try_covering_rows<R: KvRead>(
         },
         _ => return Ok(None),
     };
+    let cap = limit.unwrap_or(u64::MAX).min(usize::MAX as u64) as usize;
     let reverse = order_dir == Some(OrderDir::Desc);
 
     let Some(tdef) = ctx.schema.type_by_id(type_id) else {
         return Ok(None);
     };
 
-    // Resolve the covering index and its `[start_inc, end_exc)` byte range.
+    let build_col_specs = |index_fields: &[FieldId]| -> Option<Vec<(FieldId, usize, ValueDecodeHint)>> {
+        let mut specs = Vec::new();
+        for fid in fm.iter() {
+            let col_idx = index_fields.iter().position(|&f| f == fid)?;
+            let fdef = tdef.field_by_id(fid)?;
+            let hint = field_decode_hint(&fdef.kind)?;
+            specs.push((fid, col_idx, hint));
+        }
+        Some(specs)
+    };
+
+    // Resolve the covering index, verify column coverage BEFORE opening the sub-DB or probing aux
+    // spillover partitions, and reuse `cached_strategy.order_plan` when present.
     let mut defer_topk_record = false;
-    let (slot, db, index_name, index_fields, byte_range) = if !conjuncts.is_empty() {
-        let Some(m) = find_best_compound_value_index(ctx.txn, &ctx.dbs, ctx.schema, type_id, &conjuncts, order_field)?
-        else {
+    let (slot, db, index_name, col_specs, byte_range) = if !conjuncts.is_empty() {
+        let cached_match = if order_field.is_some()
+            && let Some(OrderPlan::CompoundValueOrder(idx_id)) = ctx.cached_strategy.and_then(|s| s.order_plan)
+            && let Some(def) = ctx.schema.index_by_id(idx_id)
+            && def.type_id == type_id
+        {
+            match_compound_value_index_def(def, &conjuncts, order_field).map(|(_, m)| m)
+        } else {
+            None
+        };
+        let Some(m) = (match cached_match {
+            Some(m) => Some(m),
+            None => find_best_compound_value_index(ctx.txn, &ctx.dbs, ctx.schema, type_id, &conjuncts, order_field)?,
+        }) else {
             return Ok(None);
         };
         // Must consume EVERY conjunct (zero residual) and preserve order if OrderSlice is present.
         if !m.covers_all_conjuncts(conjuncts.len()) || (order_field.is_some() && !m.order_aligned) {
             return Ok(None);
         }
+        let Some(col_specs) = build_col_specs(&m.index_fields) else {
+            return Ok(None);
+        };
         let Some(db) = ctx.open_index_ro(m.index_id)? else {
             return Ok(None);
         };
         if index_has_aux_spillover(ctx, db, &m)? {
             return Ok(None);
         }
-        (m.slot, db, m.index_name, m.index_fields, m.byte_range)
+        (m.slot, db, m.index_name, col_specs, m.byte_range)
     } else if let Some(of) = order_field {
-        let Some(idx) = find_ready_value_index(ctx.txn, &ctx.dbs, ctx.schema, type_id, of)? else {
+        let cached_idx = ctx
+            .cached_strategy
+            .and_then(|s| match s.order_plan {
+                Some(OrderPlan::ValueIndexScan(idx_id)) => ctx.schema.index_by_id(idx_id),
+                _ => None,
+            })
+            .filter(|idx| {
+                idx.type_id == type_id
+                    && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.as_slice() == [of])
+            });
+        let Some(idx) = (match cached_idx {
+            Some(idx) => Some(idx),
+            None => find_ready_value_index(ctx.txn, &ctx.dbs, ctx.schema, type_id, of)?,
+        }) else {
             return Ok(None);
         };
         let IndexKind::Value { fields, .. } = &idx.kind else {
@@ -1496,6 +1518,9 @@ fn try_covering_rows<R: KvRead>(
         if fields.len() != 1 {
             return Ok(None);
         }
+        let Some(col_specs) = build_col_specs(fields) else {
+            return Ok(None);
+        };
         let Some(db) = ctx.open_index_ro(idx.id)? else {
             return Ok(None);
         };
@@ -1505,31 +1530,14 @@ fn try_covering_rows<R: KvRead>(
         {
             return Ok(None);
         }
-        let cap_probe = limit.unwrap_or(u64::MAX).min(usize::MAX as u64) as usize;
-        if !ctx.recorder.is_noop() && limit.is_some() && cap_probe > 0 && cap_probe <= TOP_K_HEAP_THRESHOLD {
+        if !ctx.recorder.is_noop() && limit.is_some() && cap > 0 && cap <= TOP_K_HEAP_THRESHOLD {
             defer_topk_record = true;
         }
-        (idx.slot, db, idx.name.clone(), fields.clone(), Some((vec![0x01], vec![0x02])))
+        (idx.slot, db, idx.name.clone(), col_specs, Some((vec![0x01], vec![0x02])))
     } else {
         return Ok(None);
     };
 
-    // Verify EVERY requested field in `fm` exists in `index_fields` and has an unambiguous `ValueDecodeHint`.
-    let mut col_specs: Vec<(FieldId, usize, ValueDecodeHint)> = Vec::new();
-    for fid in fm.iter() {
-        let Some(col_idx) = index_fields.iter().position(|&f| f == fid) else {
-            return Ok(None);
-        };
-        let Some(fdef) = tdef.field_by_id(fid) else {
-            return Ok(None);
-        };
-        let Some(hint) = field_decode_hint(&fdef.kind) else {
-            return Ok(None);
-        };
-        col_specs.push((fid, col_idx, hint));
-    }
-
-    let cap = limit.unwrap_or(u64::MAX).min(usize::MAX as u64) as usize;
     let Some((start_inc, end_exc)) = byte_range else {
         ctx.recorder.record_subdb_range(slot, &[0x01], &[0x02]);
         if order_field.is_some() {
@@ -4052,9 +4060,11 @@ fn bind_order_plan<'a, R: KvRead>(
         }
         OrderPlan::OrderIndex(idx_id) => {
             if after.is_none()
-                && let LogicalNode::Source(SourceSpec::Type { include_trashed: false, .. }) = input
+                && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = input
                 && let OrderSpec::Field { field, dir, locale: Some(loc) } = order
                 && let Some(idx) = ctx.schema.index_by_id(idx_id)
+                && idx.type_id == *type_id
+                && matches!(&idx.kind, IndexKind::Order { field: f, locale: l } if *f == *field && l == loc)
                 && let Some(db) = ctx.open_index_ro(idx_id)?
             {
                 let collator = ctx.collators.get_or_build(loc)?;
@@ -4075,7 +4085,8 @@ fn bind_order_plan<'a, R: KvRead>(
                 && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = input
                 && let OrderSpec::Field { field, dir, locale: None } = order
                 && let Some(idx) = ctx.schema.index_by_id(idx_id)
-                && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
+                && idx.type_id == *type_id
+                && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.as_slice() == [*field])
                 && let Some(db) = ctx.open_index_ro(idx_id)?
             {
                 ctx.check_cancel()?;
@@ -4090,10 +4101,11 @@ fn bind_order_plan<'a, R: KvRead>(
         }
         OrderPlan::ValueKeyset(idx_id) => {
             if let Some(Cursor::Field { value: cv, key: ck }) = after
-                && let LogicalNode::Source(SourceSpec::Type { include_trashed: false, .. }) = input
-                && let OrderSpec::Field { dir, locale: None, .. } = order
+                && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = input
+                && let OrderSpec::Field { field, dir, locale: None } = order
                 && let Some(idx) = ctx.schema.index_by_id(idx_id)
-                && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
+                && idx.type_id == *type_id
+                && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.as_slice() == [*field])
                 && let Some(db) = ctx.open_index_ro(idx_id)?
             {
                 ctx.check_cancel()?;
@@ -4116,9 +4128,10 @@ fn bind_order_plan<'a, R: KvRead>(
         OrderPlan::CompoundValueOrder(idx_id) => {
             if after.is_none()
                 && let LogicalNode::Filter { input: src, expr } = input
-                && matches!(src.as_ref(), LogicalNode::Source(SourceSpec::Type { include_trashed: false, .. }))
+                && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = src.as_ref()
                 && let OrderSpec::Field { field, dir, locale: None } = order
                 && let Some(def) = ctx.schema.index_by_id(idx_id)
+                && def.type_id == *type_id
             {
                 let mut conjuncts = Vec::new();
                 flatten_and(expr, &mut conjuncts);
@@ -4137,8 +4150,17 @@ fn bind_order_plan<'a, R: KvRead>(
             }
             Ok(fallback)
         }
-        OrderPlan::ScoreLimit { top_k_heap } => Ok(BoundOrderPlan::ScoreLimit { top_k_heap }),
-        OrderPlan::TopKHeap => Ok(BoundOrderPlan::TopKHeap),
+        OrderPlan::ScoreLimit { top_k_heap } => {
+            if after.is_none()
+                && matches!(order, OrderSpec::Score(OrderDir::Desc))
+                && matches!(input, LogicalNode::Score { .. })
+            {
+                Ok(BoundOrderPlan::ScoreLimit { top_k_heap: top_k_heap && cap <= TOP_K_HEAP_THRESHOLD })
+            } else {
+                Ok(fallback)
+            }
+        }
+        OrderPlan::TopKHeap => Ok(fallback),
         OrderPlan::FullSort => Ok(BoundOrderPlan::FullSort),
     }
 }
@@ -5061,7 +5083,6 @@ mod budget_tests {
         };
         assert_eq!(ctx.find_ready_value_index_cached(tid, fk).unwrap().unwrap().id, id_of("val_b"));
         assert_eq!(ctx.find_ready_trigram_index_cached(tid, fk).unwrap().unwrap().id, id_of("tri_b"));
-        assert_eq!(ctx.find_ready_order_index_cached(tid, fk, "en").unwrap().unwrap().id, id_of("ord_b"));
         // Verify `bind_order_plan` consumes `cached_strategy.order_plan` (`ord_b`) on first call and falls back
         // to fresh `plan_order_slice` (`ord_a`) on a second/nested call (`order_plan_consumed == true`)!
         let ord_src = LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false });
@@ -5070,14 +5091,149 @@ mod budget_tests {
         assert_eq!(b1.order_pushdown_name().as_deref(), Some("ord_b"));
         let b2 = bind_order_plan(&mut ctx, &ord_src, &ord_spec, None, Some(3), 3).unwrap();
         assert_eq!(b2.order_pushdown_name().as_deref(), Some("ord_a"));
-        // Mismatched type_id / field / locale fall back cleanly to None!
+        // Defense-in-depth: mismatched `type_id`, `field`, `locale`, `ScoreLimit`, and `TopKHeap`
+        // cached plans fall back cleanly instead of binding the wrong index or plan!
         assert!(ctx.find_ready_value_index_cached(TypeId(99), fk).unwrap().is_none());
         assert!(ctx.find_ready_value_index_cached(tid, f_other).unwrap().is_none());
         assert!(ctx.find_ready_trigram_index_cached(TypeId(99), fk).unwrap().is_none());
         assert!(ctx.find_ready_trigram_index_cached(tid, f_other).unwrap().is_none());
-        assert!(ctx.find_ready_order_index_cached(TypeId(99), fk, "en").unwrap().is_none());
-        assert!(ctx.find_ready_order_index_cached(tid, f_other, "en").unwrap().is_none());
-        assert!(ctx.find_ready_order_index_cached(tid, fk, "sv").unwrap().is_none());
+        let bad_type_src = LogicalNode::Source(SourceSpec::Type { type_id: TypeId(99), include_trashed: false });
+        let bad_field_ord = OrderSpec::Field { field: f_other, dir: OrderDir::Asc, locale: Some("en".into()) };
+        let bad_loc_ord = OrderSpec::Field { field: fk, dir: OrderDir::Asc, locale: Some("sv".into()) };
+        for (src_n, ord_s) in [(&bad_type_src, &ord_spec), (&ord_src, &bad_field_ord), (&ord_src, &bad_loc_ord)] {
+            ctx.order_plan_consumed = false;
+            assert!(matches!(
+                bind_order_plan(&mut ctx, src_n, ord_s, None, Some(3), 3).unwrap(),
+                BoundOrderPlan::TopKHeap
+            ));
+        }
+        // Mismatched ValueIndexScan / ValueKeyset / CompoundValueOrder / ScoreLimit / TopKHeap defense-in-depth:
+        let strat_val = crate::cache::CachedStrategy {
+            order_plan: Some(OrderPlan::ValueIndexScan(id_of("val_b"))),
+            ..strat.clone()
+        };
+        ctx.cached_strategy = Some(&strat_val);
+        let val_ord_ok = OrderSpec::Field { field: fk, dir: OrderDir::Asc, locale: None };
+        let val_ord_bad = OrderSpec::Field { field: f_other, dir: OrderDir::Asc, locale: None };
+        for (src_n, ord_s) in [(&bad_type_src, &val_ord_ok), (&ord_src, &val_ord_bad)] {
+            ctx.order_plan_consumed = false;
+            assert!(matches!(
+                bind_order_plan(&mut ctx, src_n, ord_s, None, Some(3), 3).unwrap(),
+                BoundOrderPlan::TopKHeap
+            ));
+        }
+        let strat_ks =
+            crate::cache::CachedStrategy { order_plan: Some(OrderPlan::ValueKeyset(id_of("val_b"))), ..strat.clone() };
+        ctx.cached_strategy = Some(&strat_ks);
+        let cur = Cursor::Field { value: CanonicalValue::String("a".into()), key: EntityKey(1) };
+        for (src_n, ord_s) in [(&bad_type_src, &val_ord_ok), (&ord_src, &val_ord_bad)] {
+            ctx.order_plan_consumed = false;
+            assert!(matches!(
+                bind_order_plan(&mut ctx, src_n, ord_s, Some(&cur), Some(3), 3).unwrap(),
+                BoundOrderPlan::TopKHeap
+            ));
+        }
+        let strat_comp = crate::cache::CachedStrategy {
+            order_plan: Some(OrderPlan::CompoundValueOrder(id_of("val_b"))),
+            ..strat.clone()
+        };
+        ctx.cached_strategy = Some(&strat_comp);
+        let bad_filt = LogicalNode::Filter {
+            input: Box::new(bad_type_src.clone()),
+            expr: FilterExpr::Eq(fk, CanonicalValue::String("a".into())),
+        };
+        ctx.order_plan_consumed = false;
+        assert!(matches!(
+            bind_order_plan(&mut ctx, &bad_filt, &val_ord_ok, None, Some(3), 3).unwrap(),
+            BoundOrderPlan::TopKHeap
+        ));
+        let strat_sl = crate::cache::CachedStrategy {
+            order_plan: Some(OrderPlan::ScoreLimit { top_k_heap: true }),
+            ..strat.clone()
+        };
+        ctx.cached_strategy = Some(&strat_sl);
+        let score_node = LogicalNode::Score {
+            input: Box::new(ord_src.clone()),
+            spec: ScoreSpec::RecencyDecay { field: fk, half_life_ms: 1_000.0, now_ms: 100 },
+        };
+        let score_cur = Cursor::Score { score: 0.0, key: EntityKey(1) };
+        // Mismatched input (not Score), mismatched dir (Asc), or after.is_some() -> fallback!
+        ctx.order_plan_consumed = false;
+        assert!(matches!(
+            bind_order_plan(&mut ctx, &ord_src, &OrderSpec::Score(OrderDir::Desc), None, Some(3), 3).unwrap(),
+            BoundOrderPlan::TopKHeap
+        ));
+        ctx.order_plan_consumed = false;
+        assert!(matches!(
+            bind_order_plan(&mut ctx, &score_node, &OrderSpec::Score(OrderDir::Asc), None, Some(3), 3).unwrap(),
+            BoundOrderPlan::TopKHeap
+        ));
+        ctx.order_plan_consumed = false;
+        assert!(matches!(
+            bind_order_plan(&mut ctx, &score_node, &OrderSpec::Score(OrderDir::Desc), Some(&score_cur), Some(3), 3)
+                .unwrap(),
+            BoundOrderPlan::TopKHeap
+        ));
+        // Valid ScoreLimit with cap > TOP_K_HEAP_THRESHOLD clamps `top_k_heap` to false!
+        ctx.order_plan_consumed = false;
+        assert!(matches!(
+            bind_order_plan(
+                &mut ctx,
+                &score_node,
+                &OrderSpec::Score(OrderDir::Desc),
+                None,
+                None,
+                TOP_K_HEAP_THRESHOLD + 1
+            )
+            .unwrap(),
+            BoundOrderPlan::ScoreLimit { top_k_heap: false }
+        ));
+        // Cached `TopKHeap` with cap > TOP_K_HEAP_THRESHOLD falls back to `FullSort`!
+        let strat_tk = crate::cache::CachedStrategy { order_plan: Some(OrderPlan::TopKHeap), ..strat.clone() };
+        ctx.cached_strategy = Some(&strat_tk);
+        ctx.order_plan_consumed = false;
+        assert!(matches!(
+            bind_order_plan(&mut ctx, &ord_src, &val_ord_ok, None, None, TOP_K_HEAP_THRESHOLD + 1).unwrap(),
+            BoundOrderPlan::FullSort
+        ));
+        // `try_covering_rows` reuses `cached_strategy.order_plan` (`val_b` vs `val_a`) and guards
+        // `type_id` / `fields` on both `ValueIndexScan` and `CompoundValueOrder`!
+        let mut cov_k_fm = FieldMask::empty();
+        cov_k_fm.insert(fk);
+        let cov_unfilt_node = LogicalNode::OrderSlice {
+            input: Box::new(ord_src.clone()),
+            order: val_ord_ok.clone(),
+            after: None,
+            limit: Some(2),
+        };
+        ctx.cached_strategy = Some(&strat_val);
+        ctx.explain = ExplainPlan::default();
+        assert!(try_covering_rows(&mut ctx, &cov_unfilt_node, &cov_k_fm).unwrap().is_some());
+        assert_eq!(ctx.explain.order_pushdown.as_deref(), Some("val_b"));
+        // Mismatched `field` (`f_other`) on cached `ValueIndexScan(val_b)` with `cov_k_fm` (which `val_b`
+        // covers!) must still reject `val_b` because `fields != [f_other]` (kills `&& -> ||` on line 1507)!
+        let cov_other_node = LogicalNode::OrderSlice {
+            input: Box::new(ord_src.clone()),
+            order: val_ord_bad.clone(),
+            after: None,
+            limit: Some(2),
+        };
+        ctx.explain = ExplainPlan::default();
+        assert!(try_covering_rows(&mut ctx, &cov_other_node, &cov_k_fm).unwrap().is_none());
+        // Cached `CompoundValueOrder(val_b)` picks `val_b` instead of `val_a`!
+        let cov_comp_node = LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(ord_src.clone()),
+                expr: FilterExpr::Eq(fk, CanonicalValue::String("pre00".into())),
+            }),
+            order: val_ord_ok.clone(),
+            after: None,
+            limit: Some(2),
+        };
+        ctx.cached_strategy = Some(&strat_comp);
+        ctx.explain = ExplainPlan::default();
+        assert!(try_covering_rows(&mut ctx, &cov_comp_node, &cov_k_fm).unwrap().is_some());
+        assert_eq!(ctx.explain.order_pushdown.as_deref(), Some("val_b"));
         drop(ro);
 
         // 2. `materialize_hits` prefix highlights: ready index caps highlights to top-64 expanded terms,
@@ -5287,7 +5443,7 @@ mod budget_tests {
                 after: None,
                 limit: Some(2),
             }),
-            terminal: TerminalSpec::Rows { fields: Some(cov_fm) },
+            terminal: TerminalSpec::Rows { fields: Some(cov_fm.clone()) },
         });
         let (ro, snap_sc) = eng.begin_read_pinned().unwrap();
         let mut rec_cov = CaptureRecorder::default();
@@ -5587,5 +5743,326 @@ mod budget_tests {
         let (strat_asc, _) =
             optimize_plan(&ro2, &eng.dbs(), &sc2, &CollatorCache::default(), &score_asc_plan, None).unwrap();
         assert_eq!(strat_asc.order_plan, Some(OrderPlan::TopKHeap));
+    }
+
+    #[test]
+    fn plan_cache_range_and_compound_overflow_cursor_chosen_index_and_covering_zero_limit() {
+        use elmdb_engine::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
+        use elmdb_projections::{BuildPolicy, ProjectionRegistry};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DurabilityMode};
+        use elmdb_wire::WireOp;
+
+        let mut fields = BTreeMap::new();
+        for fname in ["a", "b", "c", "extra"] {
+            fields.insert(fname.into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+        }
+        let mut indexes = BTreeMap::new();
+        indexes.insert(
+            "idx_ab".into(),
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["a".into(), "b".into()], unique: false } },
+        );
+        indexes.insert(
+            "idx_ac".into(),
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["a".into(), "c".into()], unique: false } },
+        );
+        indexes
+            .insert("idx_b".into(), RawIndex { kind: RawIndexKind::Value { fields: vec!["b".into()], unique: false } });
+        let mut types = BTreeMap::new();
+        types.insert("Doc".into(), RawType { fields, indexes, ..Default::default() });
+        let raw_schema = RawSchema { types, relations: BTreeMap::new() };
+
+        let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+        let (eng, _) = Engine::open_with_projections(
+            SimKvStore::new(SimKvConfig::default()),
+            SimVfs::new(BootId([0x82; 16])),
+            SimClock::new(1_000),
+            std::path::Path::new("/sim_1d_hardening"),
+            DurabilityMode::Unsafe,
+            Arc::clone(&reg) as _,
+        )
+        .unwrap();
+        eng.set_schema(&raw_schema).unwrap();
+        eng.execute_batch(&[
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("d1".into()),
+                fields: vec![
+                    ("a".into(), CanonicalValue::String("x".into())),
+                    ("b".into(), CanonicalValue::String("b1".into())),
+                    ("c".into(), CanonicalValue::String("y".into())),
+                    ("extra".into(), CanonicalValue::String("e1".into())),
+                ],
+            },
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("d2".into()),
+                fields: vec![
+                    ("a".into(), CanonicalValue::String("x".into())),
+                    ("b".into(), CanonicalValue::String("b2".into())),
+                    ("c".into(), CanonicalValue::String("y".into())),
+                    ("extra".into(), CanonicalValue::String("e2".into())),
+                ],
+            },
+        ])
+        .unwrap();
+
+        let sc = eng.schema();
+        let td = sc.type_by_name("Doc").unwrap();
+        let tid = td.id;
+        let fa = td.field_by_name("a").unwrap().id;
+        let fb = td.field_by_name("b").unwrap().id;
+        let fc = td.field_by_name("c").unwrap().id;
+        let f_extra = td.field_by_name("extra").unwrap().id;
+        let idx_ab_id = sc.indexes.iter().find(|i| i.name == "idx_ab").unwrap().id;
+        let idx_ac_id = sc.indexes.iter().find(|i| i.name == "idx_ac").unwrap().id;
+        let idx_b_id = sc.indexes.iter().find(|i| i.name == "idx_b").unwrap().id;
+        let src = || LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false });
+
+        let (ro, _) = eng.begin_read_pinned().unwrap();
+        let collators = CollatorCache::default();
+        let cache = PlanCache::new(64);
+
+        // 1. Unindexable `Range` bound (> 448 B) MUST NOT poison PlanCache for a normal `Range` query,
+        //    and cross-type `Range` must produce a distinct PlanShapeKey from same-type `Range`.
+        let long_str = "z".repeat(460);
+        let range_long_lo = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(src()),
+                expr: FilterExpr::Range {
+                    field: fb,
+                    low: Some((CanonicalValue::String(long_str.clone()), true)),
+                    high: None,
+                },
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let range_short_lo = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(src()),
+                expr: FilterExpr::Range {
+                    field: fb,
+                    low: Some((CanonicalValue::String("a".into()), true)),
+                    high: None,
+                },
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let range_long_hi = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(src()),
+                expr: FilterExpr::Range { field: fb, low: None, high: Some((CanonicalValue::String(long_str), true)) },
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let range_short_hi = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(src()),
+                expr: FilterExpr::Range {
+                    field: fb,
+                    low: None,
+                    high: Some((CanonicalValue::String("z".into()), true)),
+                },
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let range_cross = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(src()),
+                expr: FilterExpr::Range {
+                    field: fb,
+                    low: Some((CanonicalValue::Int(1), true)),
+                    high: Some((CanonicalValue::String("z".into()), true)),
+                },
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let range_same = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(src()),
+                expr: FilterExpr::Range {
+                    field: fb,
+                    low: Some((CanonicalValue::String("a".into()), true)),
+                    high: Some((CanonicalValue::String("z".into()), true)),
+                },
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        assert_ne!(PlanShapeKey::from_plan(1, 0, &range_long_lo), PlanShapeKey::from_plan(1, 0, &range_short_lo));
+        assert_ne!(PlanShapeKey::from_plan(1, 0, &range_long_hi), PlanShapeKey::from_plan(1, 0, &range_short_hi));
+        assert_ne!(PlanShapeKey::from_plan(1, 0, &range_cross), PlanShapeKey::from_plan(1, 0, &range_same));
+
+        // Direct check of `is_indexable_field_cursor` (kills `-> true` mutant).
+        assert!(!crate::cache::is_indexable_field_cursor(None));
+        assert!(!crate::cache::is_indexable_field_cursor(Some(&Cursor::Field {
+            value: CanonicalValue::Null,
+            key: EntityKey(1),
+        })));
+        assert!(crate::cache::is_indexable_field_cursor(Some(&Cursor::Field {
+            value: CanonicalValue::Int(1),
+            key: EntityKey(1),
+        })));
+
+        let (_, hit1) = optimize_plan(&ro, &eng.dbs(), &sc, &collators, &range_long_lo, Some(&cache)).unwrap();
+        assert!(!hit1);
+        let (strat_short, hit2) =
+            optimize_plan(&ro, &eng.dbs(), &sc, &collators, &range_short_lo, Some(&cache)).unwrap();
+        assert!(!hit2, "unindexable Range must not poison normal Range shape");
+        assert!(strat_short.chosen_index.is_some());
+
+        // 2. Compound `> 502 B` overflow (`Eq(a, 300B) AND Eq(b, 300B)`) bypasses `PlanCache::put` so
+        //    normal short `Eq(a) AND Eq(b)` of the identical PlanShapeKey is never poisoned!
+        let ov_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(src()),
+                    expr: FilterExpr::And(vec![
+                        FilterExpr::Eq(fa, CanonicalValue::String("a".repeat(300))),
+                        FilterExpr::Eq(fb, CanonicalValue::String("b".repeat(300))),
+                    ]),
+                }),
+                order: OrderSpec::Field { field: fb, dir: OrderDir::Asc, locale: None },
+                after: None,
+                limit: Some(5),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let ok_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(src()),
+                    expr: FilterExpr::And(vec![
+                        FilterExpr::Eq(fa, CanonicalValue::String("x".into())),
+                        FilterExpr::Eq(fb, CanonicalValue::String("b1".into())),
+                    ]),
+                }),
+                order: OrderSpec::Field { field: fb, dir: OrderDir::Asc, locale: None },
+                after: None,
+                limit: Some(5),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        assert_eq!(PlanShapeKey::from_plan(1, 0, &ov_plan), PlanShapeKey::from_plan(1, 0, &ok_plan));
+        let (ov_strat, ov_hit) = optimize_plan(&ro, &eng.dbs(), &sc, &collators, &ov_plan, Some(&cache)).unwrap();
+        assert!(!ov_hit);
+        assert_eq!(ov_strat.order_plan, Some(OrderPlan::CompoundValueOrder(idx_b_id)));
+        let (ok_strat, ok_hit) = optimize_plan(&ro, &eng.dbs(), &sc, &collators, &ok_plan, Some(&cache)).unwrap();
+        assert!(!ok_hit, "compound overflow must skip PlanCache::put so short queries are not poisoned");
+        assert_eq!(ok_strat.order_plan, Some(OrderPlan::CompoundValueOrder(idx_ab_id)));
+
+        // Also verify Filter-only compound overflow skips PlanCache::put (kills `compound_overflow |= overflow` on Filter).
+        let ov_filt_only = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(src()),
+                expr: FilterExpr::And(vec![
+                    FilterExpr::Eq(fa, CanonicalValue::String("a".repeat(300))),
+                    FilterExpr::Eq(fc, CanonicalValue::String("c".repeat(300))),
+                ]),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let ok_filt_only = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(src()),
+                expr: FilterExpr::And(vec![
+                    FilterExpr::Eq(fa, CanonicalValue::String("x".into())),
+                    FilterExpr::Eq(fc, CanonicalValue::String("y".into())),
+                ]),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let _ = optimize_plan(&ro, &eng.dbs(), &sc, &collators, &ov_filt_only, Some(&cache)).unwrap();
+        let (ok_f_strat, ok_f_hit) =
+            optimize_plan(&ro, &eng.dbs(), &sc, &collators, &ok_filt_only, Some(&cache)).unwrap();
+        assert!(!ok_f_hit, "filter-only compound overflow must skip PlanCache::put");
+        assert_eq!(ok_f_strat.chosen_index, Some(idx_ac_id));
+
+        // 3. `after.is_some()` on `OrderSlice(Filter(Eq(a) AND Eq(c)), Field(b))` MUST choose 2-column
+        //    filter index `idx_ac` (NOT 1-column `idx_ab`!), whereas `after: None` chooses `CompoundValueOrder(idx_ab)`.
+        let filter_ac = || LogicalNode::Filter {
+            input: Box::new(src()),
+            expr: FilterExpr::And(vec![
+                FilterExpr::Eq(fa, CanonicalValue::String("x".into())),
+                FilterExpr::Eq(fc, CanonicalValue::String("y".into())),
+            ]),
+        };
+        let no_after_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(filter_ac()),
+                order: OrderSpec::Field { field: fb, dir: OrderDir::Asc, locale: None },
+                after: None,
+                limit: Some(5),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let with_after_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(filter_ac()),
+                order: OrderSpec::Field { field: fb, dir: OrderDir::Asc, locale: None },
+                after: Some(Cursor::Field { value: CanonicalValue::String("b1".into()), key: EntityKey(1) }),
+                limit: Some(5),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let (s_no_after, _) = optimize_plan(&ro, &eng.dbs(), &sc, &collators, &no_after_plan, None).unwrap();
+        assert_eq!(s_no_after.order_plan, Some(OrderPlan::CompoundValueOrder(idx_ab_id)));
+        assert_eq!(s_no_after.chosen_index, Some(idx_ab_id));
+        let (s_with_after, _) = optimize_plan(&ro, &eng.dbs(), &sc, &collators, &with_after_plan, None).unwrap();
+        assert_eq!(s_with_after.order_plan, Some(OrderPlan::TopKHeap));
+        assert_eq!(
+            s_with_after.chosen_index,
+            Some(idx_ac_id),
+            "after.is_some() must choose 2-col filter index idx_ac instead of unusable order_aligned idx_ab"
+        );
+        drop(ro);
+
+        // 4. Covering rows with `cached_strategy.order_plan` (`ValueIndexScan` and `CompoundValueOrder`)
+        //    hit CoveringRows, while non-covered `f_extra` falls back cleanly before opening the sub-DB.
+        let qe = QueryEngine::default();
+        let mut cov_fm = FieldMask::empty();
+        cov_fm.insert(fb);
+        let cov_val_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(src()),
+                order: OrderSpec::Field { field: fb, dir: OrderDir::Asc, locale: None },
+                after: None,
+                limit: Some(2),
+            }),
+            terminal: TerminalSpec::Rows { fields: Some(cov_fm) },
+        });
+        let cov_val_ans = qe.execute(&eng, &cov_val_plan, ExecBudgets::default()).unwrap();
+        assert!(cov_val_ans.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
+
+        let mut ab_fm = FieldMask::empty();
+        ab_fm.insert(fa);
+        ab_fm.insert(fb);
+        let cov_comp_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(src()),
+                    expr: FilterExpr::Eq(fa, CanonicalValue::String("x".into())),
+                }),
+                order: OrderSpec::Field { field: fb, dir: OrderDir::Asc, locale: None },
+                after: None,
+                limit: Some(2),
+            }),
+            terminal: TerminalSpec::Rows { fields: Some(ab_fm) },
+        });
+        let cov_comp_ans = qe.execute(&eng, &cov_comp_plan, ExecBudgets::default()).unwrap();
+        assert!(cov_comp_ans.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
+
+        let mut noncov_fm = FieldMask::empty();
+        noncov_fm.insert(f_extra);
+        let noncov_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(src()),
+                order: OrderSpec::Field { field: fb, dir: OrderDir::Asc, locale: None },
+                after: None,
+                limit: Some(2),
+            }),
+            terminal: TerminalSpec::Rows { fields: Some(noncov_fm) },
+        });
+        let noncov_ans = qe.execute(&eng, &noncov_plan, ExecBudgets::default()).unwrap();
+        assert!(!noncov_ans.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
     }
 }

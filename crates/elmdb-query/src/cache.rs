@@ -2,8 +2,8 @@
 //!
 //! - Separates structural plan shape from bound literal values so repeated queries with different
 //!   IDs/filter values hit the cache instead of thrashing the LRU.
-//! - Retains plan-affecting traits in the shape key (`is_null`, `in_cardinality_bucket`,
-//!   `limit_present`, `after_present`, `order_dir`, `field_mask`, `schema_epoch`).
+//! - Retains plan-affecting traits in the shape key (`is_null`, `is_indexable`, `in_cardinality_bucket`,
+//!   `limit` bucket, `after_present`, `after_indexable`, `order_dir`, `field_mask`, `schema_epoch`).
 //! - Verifies **full structural shape equality** (`PartialEq + Eq`) on hit (never hash-only!)
 //!   and clears/skips entries automatically whenever `schema_epoch` advances.
 
@@ -82,16 +82,39 @@ pub enum SourceShape {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FilterShape {
-    Eq { field: FieldId, is_null: bool, is_indexable: bool },
-    Ne { field: FieldId, is_null: bool },
-    In { field: FieldId, bucket: InBucket },
-    Range { field: FieldId, has_low: bool, low_inc: bool, has_high: bool, high_inc: bool },
+    Eq {
+        field: FieldId,
+        is_null: bool,
+        is_indexable: bool,
+    },
+    Ne {
+        field: FieldId,
+        is_null: bool,
+    },
+    In {
+        field: FieldId,
+        bucket: InBucket,
+    },
+    Range {
+        field: FieldId,
+        has_low: bool,
+        low_inc: bool,
+        low_indexable: bool,
+        has_high: bool,
+        high_inc: bool,
+        high_indexable: bool,
+        cross_type: bool,
+    },
     StartsWith(FieldId),
     Contains(FieldId),
     Regex(FieldId),
     IsNull(FieldId),
     IsPresent(FieldId),
-    HasLink { rel_kinds: Vec<RelKindId>, dir: EdgeDir, has_target: bool },
+    HasLink {
+        rel_kinds: Vec<RelKindId>,
+        dir: EdgeDir,
+        has_target: bool,
+    },
     And(Vec<FilterShape>),
     Or(Vec<FilterShape>),
     Not(Box<FilterShape>),
@@ -195,15 +218,11 @@ impl PlanShapeKey {
 }
 
 /// Returns `true` iff `after` is a `Cursor::Field` whose value is stored in the ordered `TAG_MAIN`
-/// partition of a single-field `Value` index (so `ValueKeysetOrder` can seek directly).
-pub(crate) fn is_indexable_field_cursor(after: &Option<crate::Cursor>) -> bool {
+/// partition of a single-field `Value` index (so `ValueKeyset` can seek directly), with zero allocation.
+pub(crate) fn is_indexable_field_cursor(after: Option<&crate::Cursor>) -> bool {
     matches!(
         after,
-        Some(crate::Cursor::Field { value: cv, .. })
-            if matches!(
-                elmdb_projections::value::encode_compound_values(&[cv]),
-                elmdb_projections::value::ValueKeyClass::Indexed(_)
-            )
+        Some(crate::Cursor::Field { value: cv, .. }) if elmdb_projections::value::is_single_value_indexable(cv)
     )
 }
 
@@ -220,10 +239,7 @@ fn shape_filter(expr: &FilterExpr) -> FilterShape {
         FilterExpr::Eq(field, val) => FilterShape::Eq {
             field: *field,
             is_null: matches!(val, CanonicalValue::Null),
-            is_indexable: matches!(
-                elmdb_projections::value::encode_compound_values(&[val]),
-                elmdb_projections::value::ValueKeyClass::Indexed(_)
-            ),
+            is_indexable: elmdb_projections::value::is_single_value_indexable(val),
         },
         FilterExpr::Ne(field, val) => FilterShape::Ne { field: *field, is_null: matches!(val, CanonicalValue::Null) },
         FilterExpr::In(field, vals) => FilterShape::In { field: *field, bucket: bucket_len(vals.len()) },
@@ -231,8 +247,11 @@ fn shape_filter(expr: &FilterExpr) -> FilterShape {
             field: *field,
             has_low: low.is_some(),
             low_inc: low.as_ref().is_some_and(|(_, i)| *i),
+            low_indexable: low.as_ref().is_none_or(|(v, _)| elmdb_projections::value::is_single_value_indexable(v)),
             has_high: high.is_some(),
             high_inc: high.as_ref().is_some_and(|(_, i)| *i),
+            high_indexable: high.as_ref().is_none_or(|(v, _)| elmdb_projections::value::is_single_value_indexable(v)),
+            cross_type: matches!((low, high), (Some((lv, _)), Some((hv, _))) if !crate::optimizer::bounds_comparable(lv, hv)),
         },
         FilterExpr::StartsWith(f, _) => FilterShape::StartsWith(*f),
         FilterExpr::Contains(f, _) => FilterShape::Contains(*f),
@@ -340,7 +359,7 @@ fn shape_node(node: &LogicalNode) -> NodeShape {
                 }
             },
             after_present: after.is_some(),
-            after_indexable: is_indexable_field_cursor(after),
+            after_indexable: is_indexable_field_cursor(after.as_ref()),
             limit: match limit {
                 None => LimitShape::None,
                 Some(l) if *l <= TOP_K_HEAP_THRESHOLD as u64 => LimitShape::BoundedTopK,
