@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrd};
 
 use elmdb_engine::{
-    EntityKey, RelKindId, SystemDbs, TypeId, row::decode_row_header, scan_adj_out_raw, visit_adj_in_with_cursor,
+    EntityKey, RelKindId, SystemDbs, TypeId, row::decode_row_header_ref, scan_adj_out_raw, visit_adj_in_with_cursor,
     visit_adj_out_with_cursor,
 };
 use elmdb_storage::{KvCursor, KvRead, LockScopeId, MetaLock};
@@ -1039,7 +1039,7 @@ fn entity_meta_cached<R: KvRead>(
     let meta = match txn.get(dbs.entities, &key.to_ne_bytes())? {
         None => None,
         Some(raw) => {
-            let (hdr, _) = decode_row_header(raw)?;
+            let (hdr, _) = decode_row_header_ref(raw)?;
             Some((!hdr.is_trashed(), hdr.type_id))
         }
     };
@@ -1061,7 +1061,7 @@ fn is_entity_live<R: KvRead>(
     let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
         return Ok(false);
     };
-    let (hdr, _) = decode_row_header(raw)?;
+    let (hdr, _) = decode_row_header_ref(raw)?;
     Ok(!hdr.is_trashed())
 }
 
