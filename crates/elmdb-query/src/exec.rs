@@ -4479,13 +4479,13 @@ impl<'a> ValueView<'a> {
 }
 
 fn compare_scalar_ref_numeric(a: ScalarRef<'_>, b: &CanonicalValue) -> Option<Ordering> {
-    // `ScalarRef::Float` is decoded via `decode_value_ref`, which guarantees finite floats;
-    // IEEE 754 `partial_cmp` already orders `-0.0 == +0.0`.
+    // IEEE 754 `partial_cmp` orders `-0.0 == +0.0`; guard finiteness on both sides for exact
+    // parity with `elmdb_wire::compare_numeric` even for directly constructed `ScalarRef::Float`.
     match (a, b) {
         (ScalarRef::Int(x), CanonicalValue::Int(y)) => Some(x.cmp(y)),
-        (ScalarRef::Float(x), CanonicalValue::Float(y)) if y.is_finite() => x.partial_cmp(y),
+        (ScalarRef::Float(x), CanonicalValue::Float(y)) if x.is_finite() && y.is_finite() => x.partial_cmp(y),
         (ScalarRef::Int(x), CanonicalValue::Float(y)) if y.is_finite() => Some(compare_int_float(x, *y)),
-        (ScalarRef::Float(x), CanonicalValue::Int(y)) => Some(compare_int_float(*y, x).reverse()),
+        (ScalarRef::Float(x), CanonicalValue::Int(y)) if x.is_finite() => Some(compare_int_float(*y, x).reverse()),
         _ => None,
     }
 }
@@ -5629,6 +5629,11 @@ mod budget_tests {
             compare_value_view(ValueView::Ref(ScalarRef::Float(1.0)), &CanonicalValue::Float(f64::INFINITY)),
             None
         );
+        assert_eq!(
+            compare_value_view(ValueView::Ref(ScalarRef::Float(f64::INFINITY)), &CanonicalValue::Float(1.0)),
+            None
+        );
+        assert_eq!(compare_value_view(ValueView::Ref(ScalarRef::Float(f64::INFINITY)), &CanonicalValue::Int(1)), None);
         assert_eq!(compare_value_view(ValueView::Ref(ScalarRef::Int(1)), &CanonicalValue::Float(f64::NAN)), None);
     }
 }

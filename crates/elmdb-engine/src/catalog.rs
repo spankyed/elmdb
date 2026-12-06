@@ -342,7 +342,6 @@ impl IndexDef {
 }
 
 /// Lazily-computed O(1) field lookup and 3-tier precedence tables for a [`TypeDef`].
-/// Lazily built O(1) lookup cache for a `TypeDef`'s active and archived fields.
 ///
 /// Shares the compiled `Arc<TypeFieldLookup>` on `Clone` (zero heap allocation / zero map rebuilds
 /// on immutable clones), is automatically invalidated by [`TypeDef::fields_mut`] whenever fields are
@@ -416,7 +415,7 @@ impl TypeFieldLookup {
                     g
                 });
                 let slot = usize::from(fdef.id.0);
-                if archived_group_by_id[slot].is_none() {
+                if by_id[slot] == std::num::NonZeroU32::new((idx as u32) + 1) {
                     archived_group_by_id[slot] = Some(gid);
                 }
                 archived_by_name.entry(fdef.name.clone()).or_default().push(idx);
@@ -1352,12 +1351,31 @@ mod capability_tests {
                     nullable: false,
                     archived: true,
                 },
+                // Duplicate FieldId(5): slot 0 is shadowed by active "x", slot 1 is unshadowed "arch_b".
+                // `archived_group_by_id[5]` must stay None (slot 1 is NOT the winning `by_id[5]` entry).
+                FieldDef {
+                    id: FieldId(5),
+                    name: "x".into(),
+                    kind: FieldKind::String,
+                    optional: true,
+                    nullable: false,
+                    archived: true,
+                },
+                FieldDef {
+                    id: FieldId(5),
+                    name: "arch_b".into(),
+                    kind: FieldKind::String,
+                    optional: true,
+                    nullable: false,
+                    archived: true,
+                },
             ],
         );
         assert_eq!(dup_td.field_by_id(FieldId(1)).unwrap().name, "x");
         assert_eq!(dup_td.field_by_name("x").unwrap().id, FieldId(1));
         assert_eq!(dup_td.field_lookup().archived_group_of(FieldId(3)), Some(0));
         assert_eq!(dup_td.field_lookup().archived_group_of(FieldId(4)), Some(1));
+        assert_eq!(dup_td.field_lookup().archived_group_of(FieldId(5)), None);
         assert_eq!(dup_td.field_lookup().archived_group_count(), 2);
 
         // Clone + O(1) rename_field must invalidate the OnceLock cache so the renamed field resolves cleanly.

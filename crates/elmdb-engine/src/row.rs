@@ -326,6 +326,9 @@ fn parse_old_field_spans<'a>(old_ref: PackedRowRef<'a>) -> Result<Vec<OldFieldSp
             if !old_ref.header.has_blobs() {
                 return Err(ElmdbError::new(ErrorCode::Corrupted, "FIELD_FLAG_BLOB set without row FLAG_HAS_BLOBS"));
             }
+            if val_off == 0 {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "zero blob length in FieldDir"));
+            }
             spans.push(OldFieldSpan { fid, fflags, raw_stored: &[], orig_len: val_off });
         } else {
             let raw_stored = old_ref
@@ -339,7 +342,7 @@ fn parse_old_field_spans<'a>(old_ref: PackedRowRef<'a>) -> Result<Vec<OldFieldSp
                 let expected_len = 8usize
                     .checked_add(comp)
                     .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "compressed field length overflow"))?;
-                if comp == 0 || expected_len != raw_stored.len() || orig > INLINE_BLOB_THRESHOLD {
+                if orig == 0 || comp == 0 || expected_len != raw_stored.len() || orig > INLINE_BLOB_THRESHOLD {
                     return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid compressed field span in PackedRow"));
                 }
                 orig
@@ -485,8 +488,8 @@ pub(crate) fn encode_row_with_reuse(row: &PackedRow, reuse: Option<(&[u8], &Pack
                 } else {
                     old_extra_slice.len()
                 };
-                if orig_len > INLINE_BLOB_THRESHOLD {
-                    return Err(ElmdbError::new(ErrorCode::Corrupted, "inline ExtraFields exceeds 4 KiB threshold"));
+                if orig_len == 0 || orig_len > INLINE_BLOB_THRESHOLD {
+                    return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid inline ExtraFields length"));
                 }
                 inline_total = inline_total.saturating_add(orig_len);
                 Some(ExtraPlan::ReuseInline { stored: old_extra_slice, zstd })
@@ -539,7 +542,7 @@ pub(crate) fn encode_row_with_reuse(row: &PackedRow, reuse: Option<(&[u8], &Pack
     let mut blob_field_ids = Vec::new();
 
     let mut extra_zstd = false;
-    let inline_extra_stored: Vec<u8> = if extra_spilled {
+    let inline_extra_stored: std::borrow::Cow<'_, [u8]> = if extra_spilled {
         blob_field_ids.push(EXTRA_BLOB_FIELD_ID);
         match extra_plan {
             ExtraPlan::ReuseSpilled => {
@@ -552,13 +555,13 @@ pub(crate) fn encode_row_with_reuse(row: &PackedRow, reuse: Option<(&[u8], &Pack
                 debug_assert!(false, "inline extra (<= 4 KiB) never exceeds 16 KiB after spilling declared fields");
             }
         }
-        Vec::new()
+        std::borrow::Cow::Borrowed(&[])
     } else {
         match extra_plan {
-            ExtraPlan::None | ExtraPlan::ReuseSpilled => Vec::new(),
+            ExtraPlan::None | ExtraPlan::ReuseSpilled => std::borrow::Cow::Borrowed(&[]),
             ExtraPlan::ReuseInline { stored, zstd } => {
                 extra_zstd = zstd;
-                stored.to_vec()
+                std::borrow::Cow::Borrowed(stored)
             }
             ExtraPlan::Fresh(extra_buf) => {
                 if extra_buf.len() >= FIELD_ZSTD_THRESHOLD
@@ -571,9 +574,9 @@ pub(crate) fn encode_row_with_reuse(row: &PackedRow, reuse: Option<(&[u8], &Pack
                     let mut framed = Vec::with_capacity(4 + compressed.len());
                     framed.extend_from_slice(&orig.to_le_bytes());
                     framed.extend_from_slice(&compressed);
-                    framed
+                    std::borrow::Cow::Owned(framed)
                 } else {
-                    extra_buf
+                    std::borrow::Cow::Owned(extra_buf)
                 }
             }
         }
@@ -616,6 +619,9 @@ pub(crate) fn encode_row_with_reuse(row: &PackedRow, reuse: Option<(&[u8], &Pack
                 FieldPayload::ReuseInlineZstd { val, .. } => {
                     let mut bytes = Vec::with_capacity(orig_len);
                     encode_value(val, &mut bytes);
+                    if bytes.len() != orig_len {
+                        return Err(ElmdbError::new(ErrorCode::Corrupted, "reused field length mismatch"));
+                    }
                     blobs.push((fid, compress_blob(&bytes)?));
                 }
             }
@@ -641,6 +647,9 @@ pub(crate) fn encode_row_with_reuse(row: &PackedRow, reuse: Option<(&[u8], &Pack
                 FieldPayload::ReuseSpilledBlob { orig_len, val } => {
                     let mut bytes = Vec::with_capacity(orig_len);
                     encode_value(val, &mut bytes);
+                    if bytes.len() != orig_len {
+                        return Err(ElmdbError::new(ErrorCode::Corrupted, "reused field length mismatch"));
+                    }
                     write_inline_field_fresh(&bytes, &mut values_buf)?
                 }
             };
@@ -985,7 +994,7 @@ impl<'a> PackedRowRef<'a> {
     }
 
     /// Looks up a single declared field via O(log F) binary search in `FieldDir`, returning a
-    /// zero-copy `DecodedFieldRef::Borrowed(ValueRef)` for uncompressed inline scalar fields
+    /// zero-copy `DecodedFieldRef::Borrowed(ScalarRef)` for uncompressed inline scalar fields
     /// without re-parsing the row header or allocating `ext_id`.
     pub fn get_field_ref<'b, F>(&self, target: FieldId, load_blob: F) -> Result<Option<DecodedFieldRef<'a>>>
     where
@@ -1019,6 +1028,12 @@ impl<'a> PackedRowRef<'a> {
                             ElmdbError::new(ErrorCode::Corrupted, format!("missing blob for field {target:?}"))
                         })?;
                         let decompressed = decompress_blob(raw_blob.as_ref())?;
+                        if val_off != decompressed.len() {
+                            return Err(ElmdbError::new(
+                                ErrorCode::Corrupted,
+                                format!("FieldDir blob length {val_off} != decompressed length {}", decompressed.len()),
+                            ));
+                        }
                         let (val, consumed) = decode_value(&decompressed)?;
                         if consumed != decompressed.len() {
                             return Err(ElmdbError::new(ErrorCode::Corrupted, "trailing bytes in blob value"));
@@ -1101,6 +1116,12 @@ impl<'a> PackedRowRef<'a> {
                 let raw_blob = load_blob(fid)?
                     .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("missing blob for field {fid:?}")))?;
                 let decompressed = decompress_blob(&raw_blob)?;
+                if val_off != decompressed.len() {
+                    return Err(ElmdbError::new(
+                        ErrorCode::Corrupted,
+                        format!("FieldDir blob length {val_off} != decompressed length {}", decompressed.len()),
+                    ));
+                }
                 let (v, consumed) = decode_value(&decompressed)?;
                 if consumed != decompressed.len() {
                     return Err(ElmdbError::new(ErrorCode::Corrupted, "trailing bytes in blob value"));
@@ -2935,7 +2956,8 @@ mod tests {
             ErrorCode::Corrupted
         );
 
-        // 3. `orig_len > MAX_DECOMPRESSED_BYTES` boundary via spilled blob `blen` in `old_raw` (zero 64 MiB alloc!).
+        // (e) `FIELD_FLAG_BLOB` with `val_off == 0`, `FIELD_FLAG_ZSTD` with `orig == 0`, and
+        //     `FLAG_EXTRA_ZSTD` with `orig_len == 0` -> Corrupted.
         let blob_row = PackedRow {
             header: mk_hdr(),
             fields: BTreeMap::from([(FieldId(1), CanonicalValue::String("b".repeat(5000)))]),
@@ -2943,6 +2965,61 @@ mod tests {
         };
         let blob_enc = encode_row(&blob_row).unwrap();
         let (_, b_off) = decode_row_header_ref(&blob_enc.row_bytes).unwrap();
+        let mut zero_blen = blob_enc.row_bytes.clone();
+        zero_blen[b_off + 4..b_off + 8].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            encode_row_with_reuse(&blob_row, Some((&zero_blen, &blob_row))).unwrap_err().code,
+            ErrorCode::Corrupted
+        );
+
+        let mut zero_zf_orig = enc_zf.row_bytes.clone();
+        zero_zf_orig[zf_off + 8..zf_off + 12].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            encode_row_with_reuse(&zstd_field_row, Some((&zero_zf_orig, &zstd_field_row))).unwrap_err().code,
+            ErrorCode::Corrupted
+        );
+
+        let mut zero_extra_orig = enc_zstd_extra.row_bytes.clone();
+        zero_extra_orig[z_off + 4..z_off + 8].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            encode_row_with_reuse(&zstd_extra_row, Some((&zero_extra_orig, &zstd_extra_row))).unwrap_err().code,
+            ErrorCode::Corrupted
+        );
+
+        // (f) Corrupted `FieldDir` blob length (`val_off = 100 != 5005`) must fail closed on:
+        //     - `decode_row` (`decode_filtered`),
+        //     - `PackedRowRef::get_field_ref`,
+        //     - `encode_row_with_reuse` (`ReuseSpilledBlob` un-spill length check),
+        //     and corrupted `orig` on `ReuseInlineZstd` forced to spill via 16 KiB cap must also fail closed!
+        let mut wrong_blen = blob_enc.row_bytes.clone();
+        wrong_blen[b_off + 4..b_off + 8].copy_from_slice(&100u32.to_le_bytes());
+        let blob_map: BTreeMap<FieldId, Vec<u8>> = blob_enc.blobs.iter().cloned().collect();
+        assert_eq!(
+            decode_row(&wrong_blen, |fid| Ok(blob_map.get(&fid).cloned())).unwrap_err().code,
+            ErrorCode::Corrupted
+        );
+        let parsed_wrong = PackedRowRef::parse(&wrong_blen).unwrap();
+        assert_eq!(
+            parsed_wrong.get_field_ref(FieldId(1), |fid| Ok(blob_map.get(&fid).map(Vec::as_slice))).unwrap_err().code,
+            ErrorCode::Corrupted
+        );
+        assert_eq!(
+            encode_row_with_reuse(&blob_row, Some((&wrong_blen, &blob_row))).unwrap_err().code,
+            ErrorCode::Corrupted
+        );
+        // Trigger `ReuseInlineZstd` -> spill via 16 KiB row cap with corrupted `orig` (3500 != actual 1005).
+        let mut bad_zstd_orig_row = enc_zf.row_bytes.clone();
+        bad_zstd_orig_row[zf_off + 8..zf_off + 12].copy_from_slice(&3500u32.to_le_bytes());
+        let mut expanded_row = zstd_field_row.clone();
+        for i in 2..=6u16 {
+            expanded_row.fields.insert(FieldId(i), CanonicalValue::String("x".repeat(3400)));
+        }
+        assert_eq!(
+            encode_row_with_reuse(&expanded_row, Some((&bad_zstd_orig_row, &zstd_field_row))).unwrap_err().code,
+            ErrorCode::Corrupted
+        );
+
+        // 3. `orig_len > MAX_DECOMPRESSED_BYTES` boundary via spilled blob `blen` in `old_raw` (zero 64 MiB alloc!).
         // blen == MAX_DECOMPRESSED_BYTES -> allowed; blen == MAX_DECOMPRESSED_BYTES + 1 -> ResourceLimit!
         let mut fake_spilled = blob_enc.row_bytes.clone();
         fake_spilled[b_off + 4..b_off + 8].copy_from_slice(&(MAX_DECOMPRESSED_BYTES as u32).to_le_bytes());
