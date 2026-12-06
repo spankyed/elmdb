@@ -157,6 +157,11 @@ const UNMODELLED: &[(&str, &[&str], &str)] = &[
         "process-global monotonic NEXT_DUMP_NONCE AtomicU64 counter for unique staging filenames",
     ),
     (
+        "elmdb-engine/src/catalog.rs",
+        &["std::sync::OnceLock"],
+        "memoized TypeFieldLookup OnceLock cache derived purely from immutable TypeDef::fields and invalidated via &mut self",
+    ),
+    (
         "elmdb-lmdb/src/env.rs",
         &[
             "std::sync::LazyLock",

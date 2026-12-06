@@ -277,7 +277,7 @@ The complete, authoritative inventory of `elmdb`'s asks of `hardwood`'s public d
 3. **Cursors, symbolic targets & `changedSince` `complete: false` (§14):** Uses `admin.cursor(name)` / `admin.advanceCursor(name, value)` / `admin.resetCursor(name)` (including symbolic `'thisCommit'` / `'readsFrom'` targets), and exercises `complete: false` via `DatabaseOptions.unsafeTestFeedCapSegments` writing past two ~1 MiB journal segments + checkpoint.
 4. **Durability polling & lazy writer (§2):** `admin.durable(seq)` / `waitDurable(seq)` and zero-write lazy writer acquisition.
 5. **Cross-process awareness & live replace fence (§15, §16):** `onFoundElsewhere` / `changedElsewhere`, `replaceWith` / `clear` / `reset`, `replacedElsewhere` / `adoptReplacement`, and `DATA_REPLACED` write fence.
-6. **Closure-based `engine.watch(read, heard)` + `caughtUp` (§13):** Closure watch subscription delivering `(value, commit)` with per-watch `caughtUp({ soon })`.
+6. **Closure-based `engine.watch(read, heard)` + `caughtUp` (§13):** Closure watch subscription delivering `(value, commit)` with per-watch `caughtUp({ soon })` (requires hardwood's `Db::read_tracked`, `Db::changes`, and `Snap::changed_since`).
 
 ### To be added when v3 cutover lands on `hardwood`
 1. **Unsupported hardwood `Header` version (`WRONG_FORMAT`, §4):** Craft a real hardwood `data` header with an unsupported format version and verify `EarsError('WRONG_FORMAT')` (distinct from the v2 `data.mdb` guard).
