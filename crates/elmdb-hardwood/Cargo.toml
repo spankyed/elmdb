@@ -8,7 +8,9 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+elmdb-storage.workspace = true
 hardwood.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

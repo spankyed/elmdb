@@ -650,8 +650,10 @@ dependencies = [
 name = "elmdb-hardwood"
 version = "0.1.0"
 dependencies = [
+ "elmdb-storage",
  "hardwood",
  "tempfile",
+ "thiserror",
 ]
 
 [[package]]
