@@ -504,7 +504,13 @@ impl HardwoodStore {
             match self.db.durable(seq).map_err(HardwoodError::from) {
                 Ok(d) => return Ok(d),
                 Err(HardwoodError::SnapshotExpired(_) | HardwoodError::Poisoned(_)) if attempt < MAX_MEND_RETRIES => {
-                    let _ = self.db.read(|_| Ok::<_, hardwood::Error>(()))?;
+                    // Trigger `hardwood`'s internal `mend()` via an O(1) read; if a concurrent
+                    // recovery expires `reader.check()` right as the read finishes, continue
+                    // retrying rather than aborting the mend loop early.
+                    match self.db.read(|_| Ok::<_, hardwood::Error>(())).map_err(HardwoodError::from) {
+                        Ok(_) | Err(HardwoodError::SnapshotExpired(_) | HardwoodError::Poisoned(_)) => {}
+                        Err(err) => return Err(err),
+                    }
                 }
                 Err(err) => return Err(err),
             }
