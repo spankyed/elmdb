@@ -124,6 +124,7 @@ struct MapFullGrowInfo {
 }
 
 struct ActiveTxnSlot {
+    canonical_dir: PathBuf,
     ctx: Option<TxnCtx<'static, HardwoodKvStore, OsVfs, SystemClock>>,
     commit_seq: Option<u64>,
     read_seq: u64,
@@ -303,6 +304,7 @@ pub struct Database {
     next_host_hook_id: AtomicU64,
     strict_group_queue: GroupCommitQueue<Vec<WireOp>, Result<BatchOutcome>>,
     dir: PathBuf,
+    canonical_dir: PathBuf,
     read_only: bool,
     durability: DurabilityMode,
     open_report: OpenReport,
@@ -375,6 +377,7 @@ impl Database {
                 None
             };
 
+        let canonical_dir = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
         Ok(Self {
             id: NEXT_DB_ID.fetch_add(1, Ordering::Relaxed),
             store,
@@ -388,6 +391,7 @@ impl Database {
             next_host_hook_id: AtomicU64::new(1),
             strict_group_queue: GroupCommitQueue::new(),
             dir,
+            canonical_dir,
             read_only: opts.read_only,
             durability: opts.durability,
             open_report,
@@ -447,6 +451,28 @@ impl Database {
                 ErrorCode::InvalidArgument,
                 format!(
                     "'{op_name}' cannot write to a different Database while an active transact() or beforeCommit hook is open on this thread"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Enforces `docs/v3/api-decisions.md` §2 item 4: reads through a second `Database` handle
+    /// opened on the *same* path in the same process are refused while an active `transact()` is
+    /// open on this thread (while reads on *different* databases remain permitted).
+    #[inline]
+    fn forbid_same_path_other_handle_read(&self, op_name: &str) -> Result<()> {
+        let same_path_active = try_with_active_txns(|m| {
+            m.try_borrow().is_ok_and(|map| {
+                map.iter().any(|(&other_id, slot)| other_id != self.id && slot.canonical_dir == self.canonical_dir)
+            })
+        })
+        .unwrap_or(false);
+        if same_path_active {
+            return Err(ElmdbError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "'{op_name}' cannot read through a second Database handle on the same path while an active transact() is open on this thread"
                 ),
             ));
         }
@@ -532,6 +558,7 @@ impl Database {
                 Ok(slot.read_seq)
             });
         }
+        self.forbid_same_path_other_handle_read("lastCommit")?;
         let seq = self.store.committed().map_err(|e| ElmdbError::from(StorageError::from(e)))?;
         seq_to_js_safe(seq).map_err(|e| ElmdbError::from(StorageError::from(e)))
     }
@@ -699,6 +726,7 @@ impl Database {
                     .map_err(|e| ElmdbError::from(StorageError::from(e)))
             });
         }
+        self.forbid_same_path_other_handle_read("changedSince")?;
         self.store.changed_since(types, position, limit).map_err(|e| ElmdbError::from(StorageError::from(e)))
     }
 
@@ -714,6 +742,7 @@ impl Database {
                 hw_tx.read_cursor_in_tx(name).map_err(|e| ElmdbError::from(StorageError::from(e)))
             });
         }
+        self.forbid_same_path_other_handle_read("cursor")?;
         self.store.read_cursor(name).map_err(|e| ElmdbError::from(StorageError::from(e)))
     }
 
@@ -827,6 +856,7 @@ impl Database {
         if self.has_active_txn() {
             return self.with_active_ctx(|ctx| Ok(Arc::clone(ctx.schema())));
         }
+        self.forbid_same_path_other_handle_read("schema")?;
         self.fresh_schema(&eng)
     }
 
@@ -1108,6 +1138,7 @@ impl Database {
                 m.borrow_mut().insert(
                     self.id,
                     ActiveTxnSlot {
+                        canonical_dir: self.canonical_dir.clone(),
                         ctx: Some(ctx),
                         commit_seq: Some(commit_seq),
                         read_seq,
@@ -1618,6 +1649,7 @@ impl Database {
         if self.has_active_txn() {
             return self.with_active_ctx(|ctx| ctx.get_counter(name));
         }
+        self.forbid_same_path_other_handle_read("getCounter")?;
         eng.get_counter(name)
     }
 
@@ -1700,6 +1732,7 @@ impl Database {
         if self.has_active_txn() {
             return self.with_active_ctx(|ctx| ctx.get_row(ext_id));
         }
+        self.forbid_same_path_other_handle_read("get")?;
         eng.get_row(ext_id)
     }
 
@@ -1716,6 +1749,7 @@ impl Database {
                 read_canonical_row_resolved_in_txn(ctx.txn(), ctx.schema(), &ctx.dbs(), ext_id)
             });
         }
+        self.forbid_same_path_other_handle_read("get")?;
         let (ro, schema) = eng.begin_read_pinned()?;
         read_canonical_row_resolved_in_txn(&ro, &schema, &eng.dbs(), ext_id)
     }
@@ -1727,6 +1761,7 @@ impl Database {
         if self.has_active_txn() {
             return self.with_active_ctx(|ctx| ctx.get_field(ext_id, field_name));
         }
+        self.forbid_same_path_other_handle_read("getField")?;
         eng.get_field(ext_id, field_name)
     }
 
@@ -1746,6 +1781,7 @@ impl Database {
                 Ok(out)
             });
         }
+        self.forbid_same_path_other_handle_read("getEdges")?;
         let (ro, schema) = eng.begin_read_pinned()?;
         let dbs = eng.dbs();
         let mut out = Vec::new();
@@ -1796,6 +1832,7 @@ impl Database {
                 )
             });
         }
+        self.forbid_same_path_other_handle_read("getEdges")?;
         let (ro, schema) = eng.begin_read_pinned()?;
         read_canonical_edges_resolved_in_txn(&ro, &schema, &eng.dbs(), ext_id, rel_kind, dir, target_id)
     }
@@ -1828,6 +1865,7 @@ impl Database {
                 self.query_engine.execute_in_txn(&eng, ctx.txn(), ctx.schema(), plan, budgets, &mut noop)
             });
         }
+        self.forbid_same_path_other_handle_read("query")?;
         self.query_engine.execute(&eng, plan, budgets)
     }
 
@@ -1865,6 +1903,7 @@ impl Database {
                 materialize(schema, &plan, out.result, explain, out.next_cursor.as_ref(), &mut lookup_key)
             });
         }
+        self.forbid_same_path_other_handle_read("query")?;
         let (ro, schema) = eng.begin_read_pinned()?;
         let dbs = eng.dbs();
         let mut lookup_ext = |ext_id: &str| lookup_ext_id_in_txn(&ro, &dbs, ext_id);

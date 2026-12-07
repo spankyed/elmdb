@@ -926,9 +926,9 @@ impl InvalidationIndex {
             self.record_full_invalidation(summary.seq, summary.maint_seq, summary.schema_epoch);
             return self.all_watch_ids();
         }
-        let seq_gap = summary.seq > prev_seq.saturating_add(1);
+        let seq_gap = summary.prev_seq != prev_seq;
         if seq_gap {
-            let missing_up_to = summary.seq.saturating_sub(1);
+            let missing_up_to = summary.prev_seq;
             self.record_full_invalidation(missing_up_to, prev_maint, summary.schema_epoch);
         }
         let delta_count = summary.entity_deltas.len().saturating_add(summary.edge_deltas.len()).max(1);
@@ -1263,14 +1263,26 @@ impl InvalidationIndex {
 
         let tail: Vec<CrossProcCommitSummary> = summaries.into_iter().filter(|cp| cp.seq > self.latest_seq).collect();
 
-        if !tail.iter().map(|cp| cp.seq).eq(self.latest_seq.saturating_add(1)..=tip_seq) {
-            // P0-2: Non-contiguous cross-process commit_log window -> fail strictly safe!
-            self.record_full_invalidation(tip_seq.max(self.latest_seq), tip_maint, tip_epoch);
-            return self.all_watch_ids();
+        if tail.is_empty() {
+            if tip_seq > self.latest_seq {
+                // Missing commit_log entries between `self.latest_seq` and `tip_seq` -> fail strictly safe!
+                self.record_full_invalidation(tip_seq.max(self.latest_seq), tip_maint, tip_epoch);
+                return self.all_watch_ids();
+            }
+            return self.notify_schema_change_at_maint(tip_seq.max(self.latest_seq), tip_epoch, tip_maint);
         }
 
-        if tail.is_empty() {
-            return self.notify_schema_change_at_maint(tip_seq.max(self.latest_seq), tip_epoch, tip_maint);
+        let mut expected_prev = self.latest_seq;
+        let contiguous = tail.last().map(|cp| cp.seq) == Some(tip_seq)
+            && tail.iter().all(|cp| {
+                let ok = cp.prev_seq == expected_prev && cp.seq > expected_prev;
+                expected_prev = cp.seq;
+                ok
+            });
+        if !contiguous {
+            // P0-2: Non-contiguous cross-process commit_log predecessor chain -> fail strictly safe!
+            self.record_full_invalidation(tip_seq.max(self.latest_seq), tip_maint, tip_epoch);
+            return self.all_watch_ids();
         }
 
         let mut all_dirty: FxHashSet<WatchId> = FxHashSet::default();
@@ -1721,6 +1733,7 @@ mod ring_budget_tests {
             .collect();
         CommitDeltaSummary {
             seq,
+            prev_seq: seq.saturating_sub(1),
             maint_seq: 0,
             schema_epoch,
             touched_types: TypeMask::default(),
@@ -1829,6 +1842,7 @@ mod ring_budget_tests {
         let mut idx = InvalidationIndex::new(0, epoch);
         let cp = CrossProcCommitSummary {
             seq: 1,
+            prev_seq: 0,
             schema_epoch: epoch,
             touched_types: vec![],
             touched_rel_kinds: vec![],
@@ -1840,6 +1854,7 @@ mod ring_budget_tests {
 
         let cp_empty = CrossProcCommitSummary {
             seq: 2,
+            prev_seq: 1,
             schema_epoch: epoch,
             touched_types: vec![],
             touched_rel_kinds: vec![],
@@ -1850,6 +1865,7 @@ mod ring_budget_tests {
 
         let cp_none = CrossProcCommitSummary {
             seq: 3,
+            prev_seq: 2,
             schema_epoch: epoch,
             touched_types: vec![],
             touched_rel_kinds: vec![],
@@ -1861,6 +1877,7 @@ mod ring_budget_tests {
         // Exact boundary cross-proc summary is retained (kills `>` -> `>=`).
         let cp_exact = CrossProcCommitSummary {
             seq: 4,
+            prev_seq: 3,
             schema_epoch: epoch,
             touched_types: vec![],
             touched_rel_kinds: vec![],
@@ -1874,6 +1891,7 @@ mod ring_budget_tests {
         // Oversized cross-proc summary skips ring retention and advances fail-safe barrier.
         let cp_over = CrossProcCommitSummary {
             seq: 5,
+            prev_seq: 4,
             schema_epoch: epoch,
             touched_types: vec![],
             touched_rel_kinds: vec![],
@@ -2039,6 +2057,7 @@ mod ring_budget_tests {
             touched_types.insert(tid);
             CommitDeltaSummary {
                 seq,
+                prev_seq: seq.saturating_sub(1),
                 maint_seq: 0,
                 schema_epoch: schema.epoch,
                 touched_types,
@@ -2120,6 +2139,7 @@ mod ring_budget_tests {
         // 10. Cross-process commit touching `tid` fail-safely dirties ALL TopK watches on `tid`!
         let cp = CrossProcCommitSummary {
             seq: 9,
+            prev_seq: 8,
             schema_epoch: schema.epoch,
             touched_types: vec![tid],
             touched_rel_kinds: vec![],
@@ -2174,6 +2194,7 @@ mod ring_budget_tests {
         wrong_type_touched.insert(TypeId(tid.0 + 1));
         let c11 = CommitDeltaSummary {
             seq: 11,
+            prev_seq: 10,
             maint_seq: 0,
             schema_epoch: schema.epoch,
             touched_types: wrong_type_touched,
@@ -2525,6 +2546,7 @@ mod ring_budget_tests {
         //    to `>=`, `tail` includes `10` (breaking contiguity `11..=12` and forcing full invalidation of `WatchId(1)`).
         let mk_cp = |seq: u64, epoch: u64, touched: bool| CrossProcCommitSummary {
             seq,
+            prev_seq: seq.saturating_sub(1),
             schema_epoch: epoch,
             touched_types: if touched { vec![tid] } else { vec![] },
             touched_rel_kinds: vec![],
@@ -2543,13 +2565,52 @@ mod ring_budget_tests {
         );
         assert!(dirty.is_empty(), "overlapping <= latest_seq summaries must be filtered without full invalidation");
         assert_eq!(idx.latest_seq(), 12);
-        let dirty_hit = idx.apply_cross_process_snapshot(&schema2, 13, 1, Some(vec![mk_cp(13, schema2.epoch, true)]));
+        // Non-contiguous epoch jump linked by `prev_seq` stays selective (no false-positive invalidation!).
+        let epoch2_seq = (1u64 << 32) | 5;
+        let cp_epoch_jump = CrossProcCommitSummary {
+            seq: epoch2_seq,
+            prev_seq: 12,
+            schema_epoch: schema2.epoch,
+            touched_types: vec![],
+            touched_rel_kinds: vec![],
+            touched_entities: None,
+        };
+        assert!(
+            idx.apply_cross_process_snapshot(&schema2, epoch2_seq, 1, Some(vec![cp_epoch_jump])).is_empty(),
+            "epoch-jumped summary linked by prev_seq must stay selective"
+        );
+        assert_eq!(idx.latest_seq(), epoch2_seq);
+        let dirty_hit = idx.apply_cross_process_snapshot(
+            &schema2,
+            epoch2_seq + 3,
+            1,
+            Some(vec![CrossProcCommitSummary {
+                seq: epoch2_seq + 3,
+                prev_seq: epoch2_seq,
+                schema_epoch: schema2.epoch,
+                touched_types: vec![tid],
+                touched_rel_kinds: vec![],
+                touched_entities: None,
+            }]),
+        );
         assert_eq!(dirty_hit, vec![WatchId(1)]);
-        assert_eq!(idx.latest_seq(), 13);
+        assert_eq!(idx.latest_seq(), epoch2_seq + 3);
 
         // 4. Advanced schema epoch (`schema3.epoch > schema2.epoch`) + trailing data summary
         //    at old epoch triggers schema-change invalidation!
-        let dirty_ep = idx.apply_cross_process_snapshot(&schema3, 14, 1, Some(vec![mk_cp(14, schema2.epoch, false)]));
+        let dirty_ep = idx.apply_cross_process_snapshot(
+            &schema3,
+            epoch2_seq + 4,
+            1,
+            Some(vec![CrossProcCommitSummary {
+                seq: epoch2_seq + 4,
+                prev_seq: epoch2_seq + 3,
+                schema_epoch: schema2.epoch,
+                touched_types: vec![],
+                touched_rel_kinds: vec![],
+                touched_entities: None,
+            }]),
+        );
         assert_eq!(dirty_ep, vec![WatchId(1)]);
         assert_eq!(idx.latest_schema_epoch, schema3.epoch);
 
