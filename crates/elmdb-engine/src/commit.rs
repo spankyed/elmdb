@@ -606,6 +606,15 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         self.dbs
     }
 
+    /// Transfers all registered Rust `beforeCommit` hooks from `old` into `self` during an
+    /// in-place whole-DB replacement / clear / reset reload so hooks are never silently dropped.
+    pub fn take_hooks_from(&self, old: &Self) {
+        let mut src = old.hooks.lock();
+        let mut dst = self.hooks.lock();
+        dst.next_id = src.next_id;
+        dst.hooks = std::mem::take(&mut src.hooks);
+    }
+
     pub fn gate(&self) -> &DurabilityGate<S, V> {
         &self.gate
     }
@@ -2039,6 +2048,12 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
     /// so raw sub-DB writes are never silently aborted by `finish_and_commit`.
     pub fn txn_mut(&mut self) -> &mut GatedWriteTxn<'a, S, V> {
         self.dirty = true;
+        &mut self.txn
+    }
+
+    /// Returns a mutable reference to the underlying `GatedWriteTxn` WITHOUT pre-marking the
+    /// transaction dirty (callers MUST call [`Self::mark_dirty`] iff a mutation actually occurred).
+    pub fn txn_mut_clean(&mut self) -> &mut GatedWriteTxn<'a, S, V> {
         &mut self.txn
     }
 

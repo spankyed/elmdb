@@ -17,6 +17,7 @@ use std::collections::VecDeque;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use elmdb_storage::locks::sync::{Arc, Condvar, Mutex};
 use elmdb_storage::{
@@ -37,7 +38,7 @@ use crate::kv::{HardwoodAccess, HardwoodCursor, HardwoodSnapTxn, HardwoodWriteTx
 use crate::layout::{PRIMARY_TREES, TREE_META, seq_to_js_safe, seq_to_u64};
 use crate::replace::{BackupReceipt, ReplaceReceipt};
 use crate::store::{HardwoodOpenReport, HardwoodStore, OpenMode, tx_commit_seq};
-use crate::wake::{ExternalChangeListener, ExternalPollOutcome};
+use crate::wake::{ExternalChangeListener, ExternalPollOutcome, WakeShared};
 
 // ---------------------------------------------------------------------------
 // Lock-hierarchy-compliant Queue & Oneshot built on `elmdb_storage::locks::sync`
@@ -81,10 +82,29 @@ impl<T> Queue<T> {
         }
     }
 
+    fn send_and_close(&self, item: T) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return false;
+        }
+        guard.items.push_back(item);
+        guard.closed = true;
+        self.cv.notify_all();
+        true
+    }
+
     fn close(&self) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.closed = true;
         self.cv.notify_all();
+    }
+
+    fn close_and_drain(&self) -> Vec<T> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.closed = true;
+        let drained: Vec<T> = guard.items.drain(..).collect();
+        self.cv.notify_all();
+        drained
     }
 }
 
@@ -144,6 +164,29 @@ impl<T> ReplyRx<T> {
                 return Err(StorageError::Closed);
             }
             guard = self.inner.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn recv_timeout(self, timeout: Duration) -> Result<T, StorageError> {
+        let deadline = Instant::now().checked_add(timeout);
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(val) = guard.value.take() {
+                return Ok(val);
+            }
+            if guard.closed {
+                return Err(StorageError::Closed);
+            }
+            let Some(dl) = deadline else {
+                return Err(StorageError::Closed);
+            };
+            let now = Instant::now();
+            if now >= dl {
+                return Err(StorageError::Closed);
+            }
+            let (next_guard, _) =
+                self.inner.cv.wait_timeout(guard, dl.saturating_duration_since(now)).unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
         }
     }
 }
@@ -428,10 +471,6 @@ enum ActorCmd {
         listener: ExternalChangeListener,
         reply: ReplyTx<Result<u64, HardwoodError>>,
     },
-    OffFoundElsewhere {
-        id: u64,
-        reply: ReplyTx<bool>,
-    },
     ChangedElsewhere {
         reply: ReplyTx<Result<bool, HardwoodError>>,
     },
@@ -688,6 +727,27 @@ struct ActorStartupInfo {
     canonical_dir: PathBuf,
     open_report: HardwoodOpenReport,
     was_fresh: bool,
+    wake_shared: Arc<WakeShared>,
+}
+
+/// Ensures that any exit from `run_actor_thread` (normal shutdown OR panic unwind) marks
+/// `cmd_queue` closed and explicitly settles every queued `WaitDurableAsync` callback with
+/// `HardwoodError::Closed` so N-API `JsDeferred` promises never leak or hang forever.
+struct ActorExitGuard {
+    cmd_queue: Arc<Queue<ActorCmd>>,
+}
+
+impl Drop for ActorExitGuard {
+    fn drop(&mut self) {
+        let drained = self.cmd_queue.close_and_drain();
+        for cmd in drained {
+            if let ActorCmd::WaitDurableAsync { cb, .. } = cmd {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    cb(Err(HardwoodError::Closed));
+                }));
+            }
+        }
+    }
 }
 
 fn run_actor_thread(
@@ -696,8 +756,10 @@ fn run_actor_thread(
     cmd_queue: Arc<Queue<ActorCmd>>,
     startup_reply: ReplyTx<Result<ActorStartupInfo, StorageError>>,
 ) {
-    // Check `read_only` empty/missing directory before opening so `NO_DATABASE` is returned
-    // without creating any files (`api-decisions.md` §4 & `apack-contract.spec.ts`).
+    let _exit_guard = ActorExitGuard { cmd_queue: Arc::clone(&cmd_queue) };
+
+    // Check `read_only` empty/missing directory (following directory symlinks) before opening so
+    // `NO_DATABASE` is returned without creating any files (`api-decisions.md` §4 & `apack-contract.spec.ts`).
     let data_existed = dir.join("data").exists();
     if read_only {
         match std::fs::symlink_metadata(&dir) {
@@ -708,15 +770,19 @@ fn run_actor_thread(
                 ))));
                 return;
             }
-            Ok(meta) if meta.is_dir() => {
-                let has_data = std::fs::symlink_metadata(dir.join("data")).is_ok();
-                let has_lmdb = std::fs::symlink_metadata(dir.join("data.mdb")).is_ok();
-                if !has_data && !has_lmdb {
-                    startup_reply.send(Err(StorageError::NoDatabase(format!(
-                        "directory '{}' does not contain a database",
-                        dir.display()
-                    ))));
-                    return;
+            Ok(_) => {
+                if let Ok(meta) = std::fs::metadata(&dir)
+                    && meta.is_dir()
+                {
+                    let has_data = std::fs::symlink_metadata(dir.join("data")).is_ok();
+                    let has_lmdb = std::fs::symlink_metadata(dir.join("data.mdb")).is_ok();
+                    if !has_data && !has_lmdb {
+                        startup_reply.send(Err(StorageError::NoDatabase(format!(
+                            "directory '{}' does not contain a database",
+                            dir.display()
+                        ))));
+                        return;
+                    }
                 }
             }
             _ => {}
@@ -735,6 +801,7 @@ fn run_actor_thread(
         canonical_dir: store.dir().to_path_buf(),
         open_report: store.open_report(),
         was_fresh: !data_existed,
+        wake_shared: store.wake_shared_handle(),
     };
     startup_reply.send(Ok(info));
 
@@ -743,11 +810,13 @@ fn run_actor_thread(
             ActorCmd::BeginRead { ro_queue, reply } => {
                 let trimmed = store.known_trimmed_through();
                 let registry = store.registry();
-                // Read committed `Seq` BEFORE entering `store.read` so we never borrow `Db`'s
+                // Read committed `Seq` BEFORE entering `store.read_kept` so we never borrow `Db`'s
                 // `RefCell` hold recursively inside the closure (`hardwood#204` item 2).
+                // Use `read_kept` so writers/checkpoints never reuse pages underneath an active
+                // `RoTxn` (preventing silent `SnapshotExpired` torn reads).
                 let snap_seq = store.committed().unwrap_or(Seq::NONE);
                 let mut reply_slot = Some(reply);
-                let res = store.read(|snap| {
+                let res = store.read_kept(|snap| {
                     let txnid = seq_to_js_safe(snap_seq)?;
                     if let Some(r) = reply_slot.take() {
                         r.send(Ok(txnid));
@@ -901,9 +970,6 @@ fn run_actor_thread(
             ActorCmd::OnFoundElsewhere { listener, reply } => {
                 reply.send(store.on_found_elsewhere(listener));
             }
-            ActorCmd::OffFoundElsewhere { id, reply } => {
-                reply.send(store.off_found_elsewhere(id));
-            }
             ActorCmd::ChangedElsewhere { reply } => {
                 reply.send(store.changed_elsewhere());
             }
@@ -930,6 +996,7 @@ fn run_actor_thread(
 struct HardwoodActorHandle {
     cmd_queue: Arc<Queue<ActorCmd>>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    wake_shared: Arc<WakeShared>,
     canonical_dir: PathBuf,
     open_report: HardwoodOpenReport,
     was_fresh: bool,
@@ -938,15 +1005,26 @@ struct HardwoodActorHandle {
 }
 
 impl HardwoodActorHandle {
-    fn shutdown(&self) {
+    fn shutdown(&self, timeout: Option<Duration>) {
         let handle = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(join) = handle {
             let (tx, rx) = oneshot();
-            if self.cmd_queue.send(ActorCmd::Shutdown { reply: tx }).is_ok() {
-                let _ = rx.recv();
+            // Atomically enqueue `Shutdown` AND close `cmd_queue` under the same mutex so no
+            // `WaitDurableAsync` can ever be queued behind `Shutdown`.
+            if self.cmd_queue.send_and_close(ActorCmd::Shutdown { reply: tx }) {
+                let completed = match timeout {
+                    Some(budget) => rx.recv_timeout(budget).is_ok(),
+                    None => {
+                        let _ = rx.recv();
+                        true
+                    }
+                };
+                if completed {
+                    let _ = join.join();
+                }
+            } else if timeout.is_none() {
+                let _ = join.join();
             }
-            self.cmd_queue.close();
-            let _ = join.join();
         } else {
             self.cmd_queue.close();
         }
@@ -955,7 +1033,7 @@ impl HardwoodActorHandle {
 
 impl Drop for HardwoodActorHandle {
     fn drop(&mut self) {
-        self.shutdown();
+        self.shutdown(None);
     }
 }
 
@@ -996,6 +1074,7 @@ impl HardwoodKvStore {
                 actor: Arc::new(HardwoodActorHandle {
                     cmd_queue,
                     thread: Mutex::new(Some(join)),
+                    wake_shared: info.wake_shared,
                     canonical_dir: info.canonical_dir,
                     open_report: info.open_report,
                     was_fresh: info.was_fresh,
@@ -1034,7 +1113,12 @@ impl HardwoodKvStore {
     /// Gracefully stops the owner thread (running the durability worker's final sync pass and
     /// closing `hardwood::Db` cleanly). Idempotent.
     pub fn close(&self) {
-        self.actor.shutdown();
+        self.actor.shutdown(None);
+    }
+
+    /// Bounded shutdown used by `close_at_exit` so process exit hooks never block past `budget`.
+    pub fn close_with_timeout(&self, budget: Option<Duration>) {
+        self.actor.shutdown(budget);
     }
 
     pub fn committed(&self) -> Result<Seq, HardwoodError> {
@@ -1177,12 +1261,10 @@ impl HardwoodKvStore {
         rx.recv().map_err(|_| HardwoodError::Closed)?
     }
 
+    /// Unsubscribes a listener directly on the shared wake state (lock-free of the actor thread so
+    /// unsubscribe inside a transaction or during timed-out close can never deadlock).
     pub fn off_found_elsewhere(&self, id: u64) -> bool {
-        let (tx, rx) = oneshot();
-        if self.actor.cmd_queue.send(ActorCmd::OffFoundElsewhere { id, reply: tx }).is_err() {
-            return false;
-        }
-        rx.recv().unwrap_or(false)
+        self.actor.wake_shared.unsubscribe(id)
     }
 
     pub fn changed_elsewhere(&self) -> Result<bool, HardwoodError> {

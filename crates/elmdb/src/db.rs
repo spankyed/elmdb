@@ -131,6 +131,7 @@ struct ActiveTxnSlot {
     map_full_count: u64,
     hooks_invoked: bool,
     cursors_touched: bool,
+    cursors_touched_stack: Vec<bool>,
 }
 
 impl ActiveTxnSlot {
@@ -304,7 +305,6 @@ pub struct Database {
     dir: PathBuf,
     read_only: bool,
     durability: DurabilityMode,
-    build_policy: BuildPolicy,
     open_report: OpenReport,
 }
 
@@ -390,7 +390,6 @@ impl Database {
             dir,
             read_only: opts.read_only,
             durability: opts.durability,
-            build_policy: opts.build_policy,
             open_report,
         })
     }
@@ -556,6 +555,7 @@ impl Database {
     /// without syncing or recovering a poisoned session (`apack-state#187` §4).
     pub fn durable(&self, seq: u64) -> Result<Durability> {
         let _eng = self.enter_op()?;
+        self.forbid_inside_txn("durable")?;
         let s = js_safe_to_seq(seq).map_err(|e| ElmdbError::from(StorageError::from(e)))?;
         self.store.durable(s).map_err(|e| ElmdbError::from(StorageError::from(e)))
     }
@@ -577,63 +577,66 @@ impl Database {
         self.store.wait_durable_async(s, on_settled);
     }
 
-    /// Rebuilds the live `Engine` handle against the existing `HardwoodKvStore` after a whole-DB
-    /// replacement / clear / reset / adoption so `SystemDbs`, `CompiledSchema`, `QueryEngine`
-    /// caches, and `LiveQueryHub` watches refresh atomically.
-    fn reload_after_replacement(&self) -> Result<()> {
+    /// Rebuilds the live `Engine` handle against the existing `HardwoodKvStore` under an exclusive
+    /// lifecycle barrier (`with_exclusive_replace`), preserving Rust `beforeCommit` hooks, reusing
+    /// `self.registry`, validating collator versions, and refreshing caches + watches.
+    fn rebuild_engine_after_replacement(&self, old_engine: &Arc<EngineHandle>) -> Result<(EngineHandle, u64, u64)> {
         let boot_id = elmdb_lmdb::platform_boot_id();
-        let new_registry =
-            Arc::new(ProjectionRegistry::new(self.build_policy).with_external(Arc::new(VectorProjection)));
         let (new_engine, _) = Engine::open_with_options(
             self.store.clone(),
             OsVfs::with_boot_id(boot_id),
             SystemClock::default(),
             self.dir.clone(),
             self.durability,
-            Arc::clone(&new_registry) as _,
+            Arc::clone(&self.registry) as _,
             self.read_only,
         )?;
+        new_engine.take_hooks_from(old_engine);
+        if !self.read_only {
+            self.registry.mark_mismatched_order_indexes_rebuilding(&new_engine)?;
+        }
         let schema_epoch = new_engine.schema().epoch;
         let committed = seq_to_js_safe(self.store.committed().map_err(|e| ElmdbError::from(StorageError::from(e)))?)
             .map_err(|e| ElmdbError::from(StorageError::from(e)))?;
-        self.lifecycle.swap_handle(new_engine)?;
-        self.query_engine.clear_cache();
-        self.hub.notify_full_rebuild_with_maint(committed, schema_epoch, 0, self.watch_clock_ms());
-        Ok(())
+        Ok((new_engine, committed, schema_epoch))
     }
 
     /// Atomically replaces this open database's contents with the hardwood database at `source_dir`
     /// in one fenced commit (`api-decisions.md` §16), refreshing caches and active watches.
     pub fn replace_with(&self, source_dir: impl AsRef<Path>) -> Result<()> {
-        let _eng = self.enter_op()?;
         self.require_writable()?;
         self.forbid_inside_txn("replaceWith")?;
-        let _rc =
-            self.store.replace_with_dir(source_dir.as_ref()).map_err(|e| ElmdbError::from(StorageError::from(e)))?;
-        self.reload_after_replacement()
+        let source = source_dir.as_ref();
+        let (committed, schema_epoch) = self.lifecycle.with_exclusive_replace(|old_eng| {
+            let _rc = self.store.replace_with_dir(source).map_err(|e| ElmdbError::from(StorageError::from(e)))?;
+            let (new_eng, committed, schema_epoch) = self.rebuild_engine_after_replacement(old_eng)?;
+            Ok((Some(new_eng), (committed, schema_epoch)))
+        })?;
+        self.query_engine.clear_cache();
+        self.hub.notify_full_rebuild_with_maint(committed, schema_epoch, 0, self.watch_clock_ms());
+        Ok(())
     }
 
     /// Empties all entities, relations, counters, indexes, feed, and cursors in place while
     /// preserving the declared schema and refreshing active watches (`api-decisions.md` §16).
     pub fn clear(&self) -> Result<()> {
-        let eng = self.enter_op()?;
         self.require_writable()?;
         self.forbid_inside_txn("clear")?;
-        let schema = self.fresh_schema(&eng)?;
-        let mut owned_keys: Vec<Vec<u8>> = vec![
-            b"format_magic".to_vec(),
-            b"format_version".to_vec(),
-            b"schema".to_vec(),
-            b"subdb_pool".to_vec(),
-            b"schema_epoch".to_vec(),
-        ];
-        for idx in &schema.indexes {
-            owned_keys.push(elmdb_projections::state::idx_state_key(idx.id).to_vec());
-        }
-        let key_refs: Vec<&[u8]> = owned_keys.iter().map(Vec::as_slice).collect();
-        drop(eng);
-        let _rc = self.store.clear_with_meta(&[], &key_refs).map_err(|e| ElmdbError::from(StorageError::from(e)))?;
-        self.reload_after_replacement()
+        // Omit `idx_state_*` keys so all declared indexes reset cleanly to empty `BuildState::Ready`
+        // rather than retaining stale `Building`/`Rebuilding` progress over an empty database.
+        const PRESERVE_META_KEYS: &[&[u8]] =
+            &[b"format_magic", b"format_version", b"schema", b"subdb_pool", b"schema_epoch"];
+        let (committed, schema_epoch) = self.lifecycle.with_exclusive_replace(|old_eng| {
+            let _rc = self
+                .store
+                .clear_with_meta(&[], PRESERVE_META_KEYS)
+                .map_err(|e| ElmdbError::from(StorageError::from(e)))?;
+            let (new_eng, committed, schema_epoch) = self.rebuild_engine_after_replacement(old_eng)?;
+            Ok((Some(new_eng), (committed, schema_epoch)))
+        })?;
+        self.query_engine.clear_cache();
+        self.hub.notify_full_rebuild_with_maint(committed, schema_epoch, 0, self.watch_clock_ms());
+        Ok(())
     }
 
     /// Empties this open database in place while keeping its declared schema and incrementing
@@ -646,19 +649,30 @@ impl Database {
     /// database since this handle opened or last adopted; `Ok(None)` otherwise (`api-decisions.md` §16).
     pub fn replaced_elsewhere(&self) -> Result<Option<u64>> {
         let _eng = self.enter_op()?;
+        self.forbid_inside_txn("replacedElsewhere")?;
         self.store.replaced_elsewhere().map_err(|e| ElmdbError::from(StorageError::from(e)))
     }
 
     /// Adopts replacement `epoch` if it still matches head `meta["replacement_epoch"]`, clearing
     /// this handle's `DATA_REPLACED` write fence and refreshing schema/caches/watches.
     pub fn adopt_replacement(&self, epoch: u64) -> Result<bool> {
-        let _eng = self.enter_op()?;
         self.forbid_inside_txn("adoptReplacement")?;
-        let adopted = self.store.adopt_replacement(epoch).map_err(|e| ElmdbError::from(StorageError::from(e)))?;
-        if adopted {
-            self.reload_after_replacement()?;
+        let adopted_meta = self.lifecycle.with_exclusive_replace(|old_eng| {
+            let adopted = self.store.adopt_replacement(epoch).map_err(|e| ElmdbError::from(StorageError::from(e)))?;
+            if adopted {
+                let (new_eng, committed, schema_epoch) = self.rebuild_engine_after_replacement(old_eng)?;
+                Ok((Some(new_eng), Some((committed, schema_epoch))))
+            } else {
+                Ok((None, None))
+            }
+        })?;
+        if let Some((committed, schema_epoch)) = adopted_meta {
+            self.query_engine.clear_cache();
+            self.hub.notify_full_rebuild_with_maint(committed, schema_epoch, 0, self.watch_clock_ms());
+            Ok(true)
+        } else {
+            Ok(false)
         }
-        Ok(adopted)
     }
 
     /// Reads bounded entity deltas from `TREE_FEED` (`api-decisions.md` §14).
@@ -719,10 +733,14 @@ impl Database {
         }
         let stored = self.with_active_ctx_mut(|ctx| {
             let hw_tx = ctx
-                .txn_mut()
+                .txn_mut_clean()
                 .as_owned_txn_mut()
                 .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "missing owned hardwood write txn"))?;
-            hw_tx.advance_cursor_in_tx(name, expected, spec).map_err(|e| ElmdbError::from(StorageError::from(e)))
+            let stored = hw_tx
+                .advance_cursor_in_tx(name, expected, spec)
+                .map_err(|e| ElmdbError::from(StorageError::from(e)))?;
+            ctx.mark_dirty();
+            Ok(stored)
         })?;
         ACTIVE_TXNS.with(|m| {
             if let Some(slot) = m.borrow_mut().get_mut(&self.id) {
@@ -740,16 +758,22 @@ impl Database {
         if self.has_active_txn() {
             let existed = self.with_active_ctx_mut(|ctx| {
                 let hw_tx = ctx
-                    .txn_mut()
+                    .txn_mut_clean()
                     .as_owned_txn_mut()
                     .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "missing owned hardwood write txn"))?;
-                hw_tx.reset_cursor_in_tx(name).map_err(|e| ElmdbError::from(StorageError::from(e)))
-            })?;
-            ACTIVE_TXNS.with(|m| {
-                if let Some(slot) = m.borrow_mut().get_mut(&self.id) {
-                    slot.cursors_touched = true;
+                let existed = hw_tx.reset_cursor_in_tx(name).map_err(|e| ElmdbError::from(StorageError::from(e)))?;
+                if existed {
+                    ctx.mark_dirty();
                 }
-            });
+                Ok(existed)
+            })?;
+            if existed {
+                ACTIVE_TXNS.with(|m| {
+                    if let Some(slot) = m.borrow_mut().get_mut(&self.id) {
+                        slot.cursors_touched = true;
+                    }
+                });
+            }
             return Ok(existed);
         }
         self.store.reset_cursor_standalone(name).map_err(|e| ElmdbError::from(StorageError::from(e)))
@@ -759,6 +783,7 @@ impl Database {
     /// live watches registered; `api-decisions.md` §15).
     pub fn on_found_elsewhere(&self, listener: ExternalChangeListener) -> Result<u64> {
         let _eng = self.enter_op()?;
+        self.forbid_inside_txn("onFoundElsewhere")?;
         self.store.on_found_elsewhere(listener).map_err(|e| ElmdbError::from(StorageError::from(e)))
     }
 
@@ -771,6 +796,7 @@ impl Database {
     /// watches when external changes are observed (`api-decisions.md` §15).
     pub fn changed_elsewhere(&self) -> Result<bool> {
         let eng = self.enter_op()?;
+        self.forbid_inside_txn("changedElsewhere")?;
         let found = self.store.changed_elsewhere().map_err(|e| ElmdbError::from(StorageError::from(e)))?;
         if found {
             let _ = self.hub.catch_up_cross_process(&eng, self.watch_clock_ms());
@@ -986,6 +1012,8 @@ impl Database {
                     ctx.push_savepoint()
                 };
                 let depth = slot.record_result(depth_res)?;
+                let prev_touched = slot.cursors_touched;
+                slot.cursors_touched_stack.push(prev_touched);
                 slot.depth += 1;
                 Ok((depth, outer_read_seq))
             }) {
@@ -1007,6 +1035,9 @@ impl Database {
                             {
                                 if let Some(ctx) = slot.ctx.as_mut() {
                                     ctx.abort_savepoint(self.sp_depth);
+                                }
+                                if let Some(prev) = slot.cursors_touched_stack.pop() {
+                                    slot.cursors_touched = prev;
                                 }
                                 slot.depth = slot.depth.saturating_sub(1);
                             }
@@ -1032,6 +1063,7 @@ impl Database {
                             }
                         };
                         let commit_res = slot.record_result(commit_res);
+                        let _ = slot.cursors_touched_stack.pop();
                         slot.depth = slot.depth.saturating_sub(1);
                         commit_res
                     });
@@ -1043,6 +1075,9 @@ impl Database {
                         if let Some(slot) = map.get_mut(&self.id) {
                             if let Some(ctx) = slot.ctx.as_mut() {
                                 ctx.abort_savepoint(sp_depth);
+                            }
+                            if let Some(prev) = slot.cursors_touched_stack.pop() {
+                                slot.cursors_touched = prev;
                             }
                             slot.depth = slot.depth.saturating_sub(1);
                         }
@@ -1075,6 +1110,7 @@ impl Database {
                         map_full_count: 0,
                         hooks_invoked: false,
                         cursors_touched: false,
+                        cursors_touched_stack: Vec::new(),
                     },
                 );
             });
@@ -2577,7 +2613,7 @@ impl Database {
             || self.hub.stop_watches(),
             |eng| {
                 let sync_res = if read_only { Ok(()) } else { eng.sync() };
-                self.store.close();
+                self.store.close_with_timeout(if propagate_sync_err { None } else { timeout });
                 drop(eng);
                 sync_res
             },
@@ -2888,6 +2924,7 @@ fn finalize_hardwood_feed_and_cursors(
     if !ctx.is_dirty() {
         return Ok(());
     }
+    ctx.flush_projections()?;
     let commit_seq = u64_to_seq(ctx.commit_seq());
     let schema = Arc::clone(ctx.schema());
     let mut entries: Vec<FeedDeltaEntry> = Vec::new();

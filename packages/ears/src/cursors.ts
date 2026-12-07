@@ -221,9 +221,6 @@ export class CursorUnitTracker {
       spec: CursorAdvanceInput,
     ) => RawStoredCursor,
   ): void {
-    if (readOnly) {
-      throw new EarsError('READ_ONLY', 'cannot advanceCursor on a read-only database');
-    }
     if (typeof token !== 'object' || token === null) {
       throw new EarsError('INVALID_ARGUMENT', 'advanceCursor requires a valid CursorToken from admin.cursor(name)');
     }
@@ -236,6 +233,9 @@ export class CursorUnitTracker {
     }
     if (meta.unitId !== this.#activeUnitId) {
       throw new EarsError('INVALID_ARGUMENT', 'CursorToken does not belong to the active unit on this engine');
+    }
+    if (readOnly) {
+      throw new EarsError('READ_ONLY', 'cannot advanceCursor on a read-only database');
     }
     const currentSlot = this.#slots.get(meta.name);
     if (currentSlot === undefined || currentSlot.stateId !== meta.stateId) {

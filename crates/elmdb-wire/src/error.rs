@@ -215,12 +215,14 @@ impl From<StorageError> for ElmdbError {
         let code = match &err {
             StorageError::NotFound => ErrorCode::EntityNotFound,
             StorageError::KeyExist => ErrorCode::EntityAlreadyExists,
-            StorageError::MapFull { .. } | StorageError::DbsFull { .. } => ErrorCode::StorageFull,
+            StorageError::MapFull { .. } | StorageError::DbsFull { .. } | StorageError::StorageFull(_) => {
+                ErrorCode::StorageFull
+            }
             StorageError::TxnFull => ErrorCode::TxnFull,
             StorageError::DatabaseLocked(_) => ErrorCode::DatabaseLocked,
             StorageError::ReadOnly => ErrorCode::ReadOnly,
             StorageError::ReadersFull => ErrorCode::ResourceLimit,
-            StorageError::BadValSize { .. } => ErrorCode::InvalidArgument,
+            StorageError::BadValSize { .. } | StorageError::InvalidArgument(_) => ErrorCode::InvalidArgument,
             StorageError::Corrupted(_) => ErrorCode::Corrupted,
             StorageError::WrongFormat(_) => ErrorCode::WrongFormat,
             StorageError::NotADatabase(_) => ErrorCode::NotADatabase,

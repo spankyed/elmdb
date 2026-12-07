@@ -23,8 +23,8 @@ use crate::cursors::tombstone_all_cursors_for_replacement_tx;
 use crate::error::HardwoodError;
 use crate::layout::{
     META_CURSOR_ENV_PREFIX, META_FEED_DELETED_THROUGH, META_FORMAT_VERSION, META_REPLACEMENT_EPOCH, META_TREE_MANIFEST,
-    PRIMARY_TREES, TREE_BLOBS, TREE_FEED, TREE_META, TREE_REL_BLOBS, decode_tree_manifest, encode_meta_u64,
-    encode_tree_manifest, seq_to_be_bytes, validate_tree_name,
+    PRIMARY_TREES, TREE_BLOBS, TREE_COMMIT_LOG, TREE_FEED, TREE_META, TREE_REL_BLOBS, decode_tree_manifest,
+    encode_meta_u64, encode_tree_manifest, seq_to_be_bytes, validate_tree_name,
 };
 use crate::store::HardwoodStore;
 
@@ -228,7 +228,7 @@ impl HardwoodStore {
         let mut by_name: BTreeMap<Vec<u8>, Vec<Row>> = BTreeMap::new();
         for (name, rows) in trees {
             validate_tree_name(&name)?;
-            if name.as_slice() == TREE_FEED {
+            if name.as_slice() == TREE_FEED || name.as_slice() == TREE_COMMIT_LOG {
                 continue;
             }
             for pair in rows.windows(2) {
@@ -600,18 +600,18 @@ fn stream_tree_into_tx_load(snap: &mut Snap<'_>, tx: &mut Tx<'_>, tree: &[u8]) -
 fn collect_live_source_trees(snap: &mut Snap<'_>, extra_trees: &[&[u8]]) -> Result<Vec<Vec<u8>>, HardwoodError> {
     let mut names: BTreeSet<Vec<u8>> = BTreeSet::new();
     for &primary in PRIMARY_TREES {
-        if primary != TREE_FEED {
+        if primary != TREE_FEED && primary != TREE_COMMIT_LOG {
             names.insert(primary.to_vec());
         }
     }
     for dyn_tree in read_manifest_snap(snap)? {
-        if dyn_tree.as_slice() != TREE_FEED {
+        if dyn_tree.as_slice() != TREE_FEED && dyn_tree.as_slice() != TREE_COMMIT_LOG {
             names.insert(dyn_tree);
         }
     }
     for &extra in extra_trees {
         validate_tree_name(extra)?;
-        if extra != TREE_FEED {
+        if extra != TREE_FEED && extra != TREE_COMMIT_LOG {
             names.insert(extra.to_vec());
         }
     }

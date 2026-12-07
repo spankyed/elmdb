@@ -282,19 +282,9 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       return false;
     }
   };
-  const pump = new WatchPump(
-    db,
-    clock,
-    options.onWatchError,
-    observer,
-    options.watchTurnSliceMs,
-    isInWriteTxn,
-    options.crossProcessWake,
-  );
-  const query = createQueryRoot(db, pump, observer, isInWriteTxn);
-
   interface ClosureWatchEntry {
     dirty: boolean;
+    running: boolean;
     stopped: boolean;
     lastCommit: number;
     readonly timer: TimerSlot;
@@ -317,20 +307,68 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     for (const entry of closureWatches) {
       if (entry.stopped) continue;
       entry.dirty = true;
-      scheduleClosureWatch(entry, 1);
+      if (!entry.running) {
+        scheduleClosureWatch(entry, 1);
+      }
     }
   };
 
-  const stopClosureWatches = (): void => {
-    closureWatchesClosed = true;
+  const stopAllClosureWatches = (permanent: boolean): void => {
+    if (permanent) {
+      closureWatchesClosed = true;
+    }
     for (const entry of closureWatches) {
       entry.stopped = true;
+      entry.dirty = false;
       entry.timer.dispose();
       const pending = entry.waiters.splice(0);
       for (const resolve of pending) resolve();
     }
     closureWatches.clear();
   };
+
+  const stopClosureWatches = (): void => stopAllClosureWatches(true);
+
+  const pump = new WatchPump(
+    db,
+    clock,
+    options.onWatchError,
+    observer,
+    options.watchTurnSliceMs,
+    isInWriteTxn,
+    options.crossProcessWake,
+    {
+      activeCount: () => closureWatches.size,
+      isSettled: () => {
+        for (const entry of closureWatches) {
+          if (!entry.stopped && (entry.dirty || entry.running)) return false;
+        }
+        return true;
+      },
+      onMutation: notifyClosureWatches,
+      onUnitFinished: (didWrite: boolean) => {
+        if (didWrite || closureWatchesClosed || closureWatches.size === 0) return;
+        for (const entry of closureWatches) {
+          if (!entry.stopped && entry.dirty && !entry.running && !entry.timer.armed) {
+            scheduleClosureWatch(entry, 0);
+          }
+        }
+      },
+      flushSync: () => {
+        let ran = 0;
+        for (const entry of [...closureWatches]) {
+          if (!entry.stopped && entry.dirty && !entry.running) {
+            entry.timer.cancel();
+            entry.run();
+            ran++;
+          }
+        }
+        return ran;
+      },
+      stopAll: () => stopAllClosureWatches(false),
+    },
+  );
+  const query = createQueryRoot(db, pump, observer, isInWriteTxn);
 
   const autoCfg = options.autoMaintain;
   const activeDelayMs =
@@ -508,7 +546,6 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       }
       if (!isInWriteTxn()) {
         pump.notifyMutation();
-        notifyClosureWatches();
         notifyMaintenanceWork();
       }
     }
@@ -604,11 +641,18 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       }
     },
     purgeArchived(typeName: string): number {
+      const enteredOuter = !isInWriteTxn();
+      if (enteredOuter) {
+        cursors.enterOuterUnit();
+      }
       try {
         return db.purgeArchived(typeName);
       } catch (error) {
         throw toEarsError(error);
       } finally {
+        if (enteredOuter) {
+          cursors.leaveOuterUnit();
+        }
         pump.notifyMutation();
         notifyMaintenanceWork();
       }
@@ -760,7 +804,6 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         throw toEarsError(error);
       }
       pump.notifyMutation();
-      notifyClosureWatches();
       notifyMaintenanceWork();
     },
     clear(): void {
@@ -770,7 +813,6 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         throw toEarsError(error);
       }
       pump.notifyMutation();
-      notifyClosureWatches();
       notifyMaintenanceWork();
     },
     onFoundElsewhere(listener: () => void): () => void {
@@ -809,7 +851,6 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       }
       if (found) {
         pump.notifyMutation();
-        notifyClosureWatches();
       }
       return found;
     },
@@ -830,7 +871,6 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       }
       if (adopted) {
         pump.notifyMutation();
-        notifyClosureWatches();
       }
       return adopted;
     },
@@ -926,7 +966,6 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         const didWrite = committedSeq !== null;
         pump.notifyUnitFinished(didWrite || aborted);
         if (didWrite) {
-          notifyClosureWatches();
           notifyMaintenanceWork();
         }
       }
@@ -1081,6 +1120,9 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         throw earsErr;
       }
       finish?.({ outcome: 'ok', requestBytes: 0, responseBytes: 0 });
+      if (!isInWriteTxn()) {
+        pump.notifyMutation();
+      }
       return val;
     },
     getCounter(name: string): number {
@@ -1106,6 +1148,9 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         throw earsErr;
       }
       finish?.({ outcome: 'ok', requestBytes: 0, responseBytes: 0 });
+      if (!isInWriteTxn()) {
+        pump.notifyMutation();
+      }
     },
     beforeCommit(typeNames: readonly string[] | null, callback: BeforeCommitHook): () => void {
       let hookId: number;
@@ -1157,19 +1202,34 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       const timer = new TimerSlot(clock);
       const entry: ClosureWatchEntry = {
         dirty: true,
+        running: false,
         stopped: false,
         lastCommit: -1,
         timer,
         waiters: [],
         run(): void {
-          if (entry.stopped || closureWatchesClosed) return;
+          if (entry.stopped || closureWatchesClosed || entry.running) return;
+          if (isInWriteTxn()) {
+            // Never read uncommitted RYOW state inside an active write transaction; defer until exit.
+            scheduleClosureWatch(entry, 1);
+            return;
+          }
+          entry.running = true;
+          const runWaiters = entry.waiters.splice(0);
           try {
             const commit = db.lastCommit();
             const value = read();
+            if (isThenable(value)) {
+              throw new EarsError(
+                'ASYNC_CALLBACK_FORBIDDEN',
+                'watch(read, heard) read callback must be synchronous and must not return a Promise or thenable',
+              );
+            }
             entry.lastCommit = commit;
             entry.dirty = false;
             heard(value, commit);
           } catch (error) {
+            entry.dirty = false;
             const earsErr = toEarsError(error);
             if (isFatalHandleError(earsErr.code)) {
               entry.stopped = true;
@@ -1182,21 +1242,29 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
               // Isolate user error handler.
             }
           } finally {
-            const pending = entry.waiters.splice(0);
-            for (const resolve of pending) resolve();
+            entry.running = false;
+            if (!entry.stopped && !closureWatchesClosed && entry.dirty) {
+              // `heard()` itself committed new mutations; re-schedule while resolving pre-run waiters.
+              scheduleClosureWatch(entry, 1);
+            }
+            for (const resolve of runWaiters) resolve();
+            pump.notifyClosureSettled();
           }
         },
       };
       closureWatches.add(entry);
+      pump.ensureWakeSubscribed();
       scheduleClosureWatch(entry, 0);
       return {
         stop(): void {
           if (entry.stopped) return;
           entry.stopped = true;
+          entry.dirty = false;
           entry.timer.dispose();
           closureWatches.delete(entry);
           const pending = entry.waiters.splice(0);
           for (const resolve of pending) resolve();
+          pump.notifyClosureSettled();
         },
         caughtUp(opts?: { readonly soon?: boolean }): Promise<void> {
           if (entry.stopped || closureWatchesClosed) {
@@ -1209,14 +1277,16 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
             // If closed, resolve cleanly.
             return Promise.resolve();
           }
-          if (!entry.dirty && entry.lastCommit >= head) {
+          if (!entry.dirty && !entry.running && entry.lastCommit >= head) {
             return Promise.resolve();
           }
-          if (opts?.soon) {
-            entry.timer.cancel();
-            scheduleClosureWatch(entry, 0);
-          } else if (!entry.timer.armed) {
-            scheduleClosureWatch(entry, 1);
+          if (!entry.running) {
+            if (opts?.soon) {
+              entry.timer.cancel();
+              scheduleClosureWatch(entry, 0);
+            } else if (!entry.timer.armed) {
+              scheduleClosureWatch(entry, 1);
+            }
           }
           return new Promise<void>((resolve) => {
             entry.waiters.push(resolve);

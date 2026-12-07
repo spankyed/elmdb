@@ -159,8 +159,16 @@ fn read_header_prefix(path: &Path) -> Result<Vec<u8>, HardwoodError> {
 /// Validates every `journal-<16 hex>` segment header in `dir` before calling `hardwood::Db::open`
 /// so corrupt segment headers or mismatched database IDs fail closed with `CORRUPTED` without
 /// `hardwood` creating `own-*.new` session files on disk (`api-decisions.md` §4).
+///
+/// Mirrors `hardwood::Journal::listed`:
+/// - Matches 16-char ASCII hex suffixes case-insensitively (`u64::from_str_radix(hex, 16)`).
+/// - Ignores `NotFound` if a live peer trims an old segment concurrently.
+/// - Maps broken symlinks on journal segments to `Corrupted` (not `NotADatabase`).
+/// - Tolerates an unmade (0-byte or all-zero) highest segment when at least one earlier valid
+///   segment exists (matching crash-interrupted or live concurrent `Journal::make`).
 fn preflight_journal_segments(dir: &Path, expected_db_id: [u8; 16]) -> Result<(), HardwoodError> {
     let entries = std::fs::read_dir(dir)?;
+    let mut segments: Vec<(u64, String, PathBuf)> = Vec::new();
     for entry in entries {
         let entry = entry?;
         let file_name = entry.file_name();
@@ -170,15 +178,27 @@ fn preflight_journal_segments(dir: &Path, expected_db_id: [u8; 16]) -> Result<()
         let Some(hex_part) = name_str.strip_prefix("journal-") else {
             continue;
         };
-        if hex_part.len() != 16 || !hex_part.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        if hex_part.len() != 16 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
         let Ok(expected_seg_num) = u64::from_str_radix(hex_part, 16) else {
             continue;
         };
-        let path = entry.path();
-        let Some(meta) = inspect_entry(&path)? else {
-            continue;
+        segments.push((expected_seg_num, name_str.to_owned(), entry.path()));
+    }
+    segments.sort_by_key(|(num, _, _)| *num);
+
+    let highest_num = segments.last().map(|(num, _, _)| *num);
+    let mut saw_valid_earlier = false;
+
+    for (expected_seg_num, name_str, path) in segments {
+        let meta = match inspect_entry(&path) {
+            Ok(Some(meta)) => meta,
+            Ok(None) => continue,
+            Err(HardwoodError::NotADatabase(msg)) => {
+                return Err(HardwoodError::Corrupted(format!("journal segment {msg}")));
+            }
+            Err(err) => return Err(err),
         };
         if !meta.is_file() {
             return Err(HardwoodError::Corrupted(format!(
@@ -186,7 +206,11 @@ fn preflight_journal_segments(dir: &Path, expected_db_id: [u8; 16]) -> Result<()
                 path.display()
             )));
         }
-        let mut file = File::open(&path)?;
+        let mut file = match File::open(&path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(HardwoodError::Io(err)),
+        };
         let mut buf = [0u8; HARDWOOD_JOURNAL_HEADER_BYTES];
         let mut total = 0usize;
         while total < buf.len() {
@@ -197,7 +221,14 @@ fn preflight_journal_segments(dir: &Path, expected_db_id: [u8; 16]) -> Result<()
                 Err(err) => return Err(HardwoodError::Io(err)),
             }
         }
-        validate_hardwood_journal_header(&buf[..total], expected_db_id, expected_seg_num, name_str)?;
+        let is_unmade = total == 0 || buf[..total].iter().all(|&b| b == 0);
+        if is_unmade && Some(expected_seg_num) == highest_num && saw_valid_earlier {
+            // Unmade highest segment (crash-interrupted or live `Journal::make`) with a valid
+            // earlier segment present: let `hardwood`'s recovery/join handle it.
+            continue;
+        }
+        validate_hardwood_journal_header(&buf[..total], expected_db_id, expected_seg_num, &name_str)?;
+        saw_valid_earlier = true;
     }
     Ok(())
 }
@@ -786,6 +817,10 @@ impl HardwoodStore {
         changed_elsewhere_shared(&shared, self)
     }
 
+    pub(crate) fn wake_shared_handle(&self) -> elmdb_storage::locks::sync::Arc<crate::wake::WakeShared> {
+        self.wake_pump.borrow().shared_handle()
+    }
+
     /// Blocking Rust durability wait: waits until `seq` is `Durable` or `Lost` and returns the
     /// observed state. (Kept in Rust for CLI/tests/internal callers; JS callers use the async
     /// durability worker via `wait_durable_async` / `admin.waitDurable`.)
@@ -794,16 +829,23 @@ impl HardwoodStore {
         if seq == Seq::NONE {
             return Ok(Durability::Durable);
         }
+        // Snapshot `committed()` BEFORE calling `wait_durable` so a concurrent same-epoch commit
+        // landing after a no-op sync can never be mistaken for an already-committed `pending_epoch`
+        // sequence.
+        let pre_head = self.db.committed();
         let res = self.db.wait_durable(seq)?;
-        if res == Durability::NotYet {
+        if res == Durability::NotYet && seq.epoch() == pre_head.epoch() && seq.place() <= pre_head.place() {
             // TODO(hardwood-82f2845): After reopen (`Hold::recovered`), `pending_epoch` is not
             // flushed until the first write of the new epoch, while `Hold::durable` requires
             // `held.epoch() >= self.epoch` or a committed `\0epochs` row for the new epoch.
-            // Because `Db::wait_durable` just ran `Hold::sync()` cleanly without error (syncing
-            // through `committed()`), any `seq` in the same epoch as and `<= committed()` is
-            // guaranteed durable on disk.
-            let head = self.db.committed();
-            if seq.epoch() == head.epoch() && seq.place() <= head.place() {
+            // Run one confirming `wait_durable(seq)` so an `Expired` on iteration 3 of the first
+            // call could not have skipped `Hold::sync()`, and require `committed() == pre_head`
+            // (proving no concurrent commit or epoch transition raced in).
+            let res2 = self.db.wait_durable(seq)?;
+            if res2 != Durability::NotYet {
+                return Ok(res2);
+            }
+            if self.db.committed() == pre_head {
                 return Ok(Durability::Durable);
             }
         }

@@ -21,6 +21,7 @@ struct CloseSync {
 pub(crate) struct DbLifecycle<T> {
     pub(crate) handle: RwLock<Option<Arc<T>>>,
     pub(crate) closed: AtomicBool,
+    replacing: AtomicBool,
     active_ops: AtomicUsize,
     drain_mu: Mutex<()>,
     drain_cv: Condvar,
@@ -57,7 +58,9 @@ impl<T> Drop for LifecycleGuard<'_, T> {
         // mutant-skip: replace && with \|\| in <impl Drop for LifecycleGuard
         // Fast-path lock avoidance: waking `drain_cv` spuriously when `prev != 1` or `!closed` is
         // observationally identical because `close()` loops re-checking `active_ops == 0`.
-        if prev == 1 && self.lifecycle.closed.load(Ordering::SeqCst) {
+        if prev == 1
+            && (self.lifecycle.closed.load(Ordering::SeqCst) || self.lifecycle.replacing.load(Ordering::SeqCst))
+        {
             let _lock = self.lifecycle.drain_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             self.lifecycle.drain_cv.notify_all();
         }
@@ -69,6 +72,7 @@ impl<T> DbLifecycle<T> {
         Self {
             handle: RwLock::new(Some(Arc::new(handle))),
             closed: AtomicBool::new(false),
+            replacing: AtomicBool::new(false),
             active_ops: AtomicUsize::new(0),
             drain_mu: Mutex::new(()),
             drain_cv: Condvar::new(),
@@ -97,18 +101,41 @@ impl<T> DbLifecycle<T> {
         Ok(LifecycleGuard { lifecycle: self, handle: Some(handle) })
     }
 
-    /// Replaces the live inner engine handle atomically after a whole-DB replacement / clear /
-    /// reset / adoption so subsequent operations see freshly registered sub-DB handles and schema.
-    pub(crate) fn swap_handle(&self, new_handle: T) -> Result<()> {
+    /// Runs `f` exclusively after blocking new operations and draining all in-flight `LifecycleGuard`s,
+    /// atomically swapping the live inner handle if `f` returns `Ok((Some(new_handle), val))`.
+    ///
+    /// Prevents concurrent ops from holding stale `SubDbHandle`s across `SubDbRegistry::reset_on_replacement`
+    /// and prevents `close()` from racing with whole-DB replacement / clear / reset / adoption.
+    pub(crate) fn with_exclusive_replace<R>(&self, f: impl FnOnce(&Arc<T>) -> Result<(Option<T>, R)>) -> Result<R> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(ElmdbError::new(ErrorCode::Closed, "database is closed"));
         }
         let mut guard = self.handle.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.closed.load(Ordering::SeqCst) || guard.is_none() {
+        if self.closed.load(Ordering::SeqCst) {
             return Err(ElmdbError::new(ErrorCode::Closed, "database is closed"));
         }
-        *guard = Some(Arc::new(new_handle));
-        Ok(())
+        let Some(old_handle) = guard.as_ref().map(Arc::clone) else {
+            return Err(ElmdbError::new(ErrorCode::Closed, "database is closed"));
+        };
+        struct ResetReplacing<'a>(&'a AtomicBool);
+        impl Drop for ResetReplacing<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        self.replacing.store(true, Ordering::SeqCst);
+        let _reset = ResetReplacing(&self.replacing);
+        {
+            let mut lock = self.drain_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            while self.active_ops.load(Ordering::SeqCst) > 0 {
+                lock = self.drain_cv.wait(lock).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+        let (maybe_new, out) = f(&old_handle)?;
+        if let Some(new_handle) = maybe_new {
+            *guard = Some(Arc::new(new_handle));
+        }
+        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]

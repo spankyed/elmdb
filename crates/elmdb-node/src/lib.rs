@@ -3298,9 +3298,12 @@ impl Database {
         #[napi(ts_arg_type = "() => void")] callback: Function<'_, (), ()>,
     ) -> Result<f64, Code> {
         self.health.guarded("Database.registerFoundElsewhere", || {
-            let tsfn: ThreadsafeFunction<(), (), (), Status, false> = callback
+            // Build a weak (unref'd) TSFN so an active `onFoundElsewhere` listener never keeps
+            // Node.js's event loop alive on natural process exit (`exit.test.mjs`).
+            let tsfn: ThreadsafeFunction<(), (), (), Status, false, true> = callback
                 .build_threadsafe_function()
                 .callee_handled::<false>()
+                .weak::<true>()
                 .build()
                 .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?;
             let id = self

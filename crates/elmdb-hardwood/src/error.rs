@@ -191,9 +191,7 @@ impl From<HardwoodError> for StorageError {
             HardwoodError::DurabilityNotYet { seq } => {
                 StorageError::DurabilityFailed(format!("commit {seq:?} is not yet durable"))
             }
-            HardwoodError::StorageFull(msg) => {
-                StorageError::Io(std::io::Error::new(std::io::ErrorKind::StorageFull, msg))
-            }
+            HardwoodError::StorageFull(msg) => StorageError::StorageFull(msg),
             HardwoodError::ValueTooLarge(_) => StorageError::BadValSize { len: 0 },
             HardwoodError::SnapshotExpired(msg) => StorageError::InvalidState(format!("SNAPSHOT_EXPIRED: {msg}")),
             HardwoodError::Io(io_err) => StorageError::Io(io_err),
@@ -204,11 +202,11 @@ impl From<HardwoodError> for StorageError {
             HardwoodError::NotInHistory { seq } => {
                 StorageError::CursorMoved(format!("commit {seq:?} is not in retained history"))
             }
-            HardwoodError::ReservedTreeName => StorageError::InvalidState("reserved 0x00 tree name".to_owned()),
+            HardwoodError::ReservedTreeName => StorageError::InvalidArgument("reserved 0x00 tree name".to_owned()),
             HardwoodError::LengthMismatch { staged, written } => {
                 StorageError::InvalidState(format!("staged value length mismatch (staged={staged}, written={written})"))
             }
-            HardwoodError::InvalidArgument(msg) => StorageError::InvalidState(msg),
+            HardwoodError::InvalidArgument(msg) => StorageError::InvalidArgument(msg),
             HardwoodError::SequenceRangeExceeded { epoch } => StorageError::ResourceLimit(format!(
                 "sequence epoch {epoch} exceeds JavaScript Number.MAX_SAFE_INTEGER bound"
             )),

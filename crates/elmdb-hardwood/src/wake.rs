@@ -182,6 +182,15 @@ pub(crate) struct WakeShared {
     cv: Condvar,
 }
 
+impl WakeShared {
+    pub(crate) fn unsubscribe(&self, id: u64) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let before = state.listeners.len();
+        state.listeners.retain(|(existing, _)| *existing != id);
+        state.listeners.len() != before
+    }
+}
+
 /// RAII guard bracketing a local write so the wake pump never misclassifies an in-flight local
 /// commit AND never swallows an external commit on abort.
 pub(crate) struct LocalCommitGuard {

@@ -41,6 +41,12 @@ pub enum StorageError {
     #[error("savepoint depth mismatch (expected={expected}, actual={actual})")]
     SavepointMismatch { expected: u32, actual: u32 },
 
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+
+    #[error("storage space exhausted: {0}")]
+    StorageFull(String),
+
     #[error("invalid storage state: {0}")]
     InvalidState(String),
 
