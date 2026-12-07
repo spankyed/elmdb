@@ -402,18 +402,44 @@ impl Drop for WorkerDeathGuard {
     }
 }
 
+struct StartupGuard {
+    signal: StartupSignal,
+    sent: bool,
+}
+
+impl StartupGuard {
+    fn new(signal: StartupSignal) -> Self {
+        Self { signal, sent: false }
+    }
+
+    fn finish(mut self, result: Result<(), HardwoodError>) {
+        let (lock, cv) = &*self.signal;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+        cv.notify_one();
+        self.sent = true;
+    }
+}
+
+impl Drop for StartupGuard {
+    fn drop(&mut self) {
+        if !self.sent {
+            let (lock, cv) = &*self.signal;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Err(HardwoodError::Io(std::io::Error::other("wake worker thread panicked during startup"))));
+            cv.notify_one();
+        }
+    }
+}
+
 fn run_wake_loop(dir: PathBuf, shared: Arc<WakeShared>, poll_interval: Duration, startup: StartupSignal) {
+    let startup_guard = StartupGuard::new(startup);
     let worker_store = match HardwoodStore::open_existing(&dir) {
         Ok(store) => {
-            let (lock, cv) = &*startup;
-            *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(Ok(()));
-            cv.notify_one();
+            startup_guard.finish(Ok(()));
             store
         }
         Err(err) => {
-            let (lock, cv) = &*startup;
-            *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(err));
-            cv.notify_one();
+            startup_guard.finish(Err(err));
             return;
         }
     };

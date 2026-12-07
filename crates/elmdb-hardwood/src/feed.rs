@@ -533,7 +533,7 @@ impl HardwoodStore {
             && total_rows > max_rows
         {
             let cutoff_exclusive = if max_rows == 0 {
-                u64_to_seq(seq_to_u64(newest_seq).saturating_add(1))
+                Some(u64_to_seq(seq_to_u64(newest_seq).saturating_add(1)))
             } else {
                 let drop_count = total_rows - max_rows;
                 let (pivot_opt, _) = self.read(|snap| match snap.select(TREE_FEED, drop_count)? {
@@ -541,13 +541,14 @@ impl HardwoodStore {
                     None => Ok(None),
                 })?;
                 match pivot_opt {
-                    Some(pivot_seq) if pivot_seq > oldest_seq => pivot_seq,
+                    Some(pivot_seq) if pivot_seq > oldest_seq => Some(pivot_seq),
                     // If a single commit at `oldest_seq` has more rows than `max_rows`, drop `oldest_seq`.
-                    Some(_) => u64_to_seq(seq_to_u64(oldest_seq).saturating_add(1)),
-                    None => u64_to_seq(seq_to_u64(newest_seq).saturating_add(1)),
+                    Some(_) => Some(u64_to_seq(seq_to_u64(oldest_seq).saturating_add(1))),
+                    // Concurrent prune/clear already shrank `TREE_FEED` below `drop_count`: re-evaluate next pass.
+                    None => None,
                 }
             };
-            Some(MaintPrunePlan::UnpinnedCap { cutoff_exclusive })
+            cutoff_exclusive.map(|c| MaintPrunePlan::UnpinnedCap { cutoff_exclusive: c })
         } else {
             None
         };
