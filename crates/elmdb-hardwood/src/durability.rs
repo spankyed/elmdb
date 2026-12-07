@@ -331,12 +331,7 @@ fn run_worker_loop(dir: PathBuf, shared: Arc<WorkerShared>) {
                     match worker_store.durable(waiter.seq) {
                         Ok(d @ (Durability::Durable | Durability::Lost)) => settle_waiter(waiter, Ok(d)),
                         Ok(Durability::NotYet) => {
-                            if target_outcome == Durability::Durable
-                                && waiter.seq.epoch() == target.epoch()
-                                && waiter.seq.place() <= target.place()
-                            {
-                                settle_waiter(waiter, Ok(Durability::Durable));
-                            } else if is_closing {
+                            if is_closing {
                                 settle_waiter(waiter, Err(HardwoodError::Closed));
                             } else if waiter.seq == target || waiter.seq > post_head {
                                 // Either `target` failed to settle or `waiter.seq` is still an
@@ -361,12 +356,7 @@ fn run_worker_loop(dir: PathBuf, shared: Arc<WorkerShared>) {
                     match worker_store.durable(waiter.seq) {
                         Ok(d @ (Durability::Durable | Durability::Lost)) => settle_waiter(waiter, Ok(d)),
                         Ok(Durability::NotYet) => {
-                            if target_outcome == Durability::Durable
-                                && waiter.seq.epoch() == target.epoch()
-                                && waiter.seq.place() <= target.place()
-                            {
-                                settle_waiter(waiter, Ok(Durability::Durable));
-                            } else if is_closing {
+                            if is_closing {
                                 settle_waiter(waiter, Err(HardwoodError::Closed));
                             } else {
                                 requeue.push(waiter);

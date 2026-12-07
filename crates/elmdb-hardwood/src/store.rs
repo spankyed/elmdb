@@ -829,27 +829,7 @@ impl HardwoodStore {
         if seq == Seq::NONE {
             return Ok(Durability::Durable);
         }
-        // Snapshot `committed()` BEFORE calling `wait_durable` so a concurrent same-epoch commit
-        // landing after a no-op sync can never be mistaken for an already-committed `pending_epoch`
-        // sequence.
-        let pre_head = self.db.committed();
-        let res = self.db.wait_durable(seq)?;
-        if res == Durability::NotYet && seq.epoch() == pre_head.epoch() && seq.place() <= pre_head.place() {
-            // TODO(hardwood-82f2845): After reopen (`Hold::recovered`), `pending_epoch` is not
-            // flushed until the first write of the new epoch, while `Hold::durable` requires
-            // `held.epoch() >= self.epoch` or a committed `\0epochs` row for the new epoch.
-            // Run one confirming `wait_durable(seq)` so an `Expired` on iteration 3 of the first
-            // call could not have skipped `Hold::sync()`, and require `committed() == pre_head`
-            // (proving no concurrent commit or epoch transition raced in).
-            let res2 = self.db.wait_durable(seq)?;
-            if res2 != Durability::NotYet {
-                return Ok(res2);
-            }
-            if self.db.committed() == pre_head {
-                return Ok(Durability::Durable);
-            }
-        }
-        Ok(res)
+        Ok(self.db.wait_durable(seq)?)
     }
 
     /// Waits until `seq` is durable, failing with [`HardwoodError::DurabilityLost`] if lost or
