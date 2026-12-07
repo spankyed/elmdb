@@ -2,13 +2,18 @@
 //!
 //! Powers `admin.changedElsewhere()` and `admin.onFoundElsewhere(listener)` (even when zero live
 //! watches are registered):
-//! - Ignores commits made by this handle itself (`record_local_commit`).
-//! - Ignores purely maintenance commits (`Ranges::maintains() == true`).
+//! - Ignores commits made by this handle itself (including advancing `last_observed` directly on
+//!   uncontested local commits so long-lived handles never evict local commit IDs into false positives).
+//! - Ignores purely maintenance commits (`Ranges::maintains() == true`) and hardwood's internal
+//!   epoch-begin bookkeeping commits (`\0epochs`-only with empty catalog ranges).
+//! - Uses a concurrency-safe `prev == last_observed` CAS and `in_flight_local` deferral so concurrent
+//!   `poll()` / wake-thread scans and aborted local writes never rewind `last_observed`, duplicate
+//!   notifications, or swallow concurrent external commits.
 //! - Stops cleanly and immediately on `close()` / `Drop` without leaking threads or hanging on
-//!   `hardwood`'s currently non-cancellable `Db::wait_for_commit` (documented in `docs/v3/seam.md`
-//!   §4.2 for stage-5 `wait_for_commit_timeout` / cancellation).
+//!   `hardwood`'s currently non-cancellable `Db::wait_for_commit` (`docs/v3/seam.md` §4.1 Ask 2).
 
 use std::collections::{HashSet, VecDeque};
+use std::ops::Bound;
 use std::path::PathBuf;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -19,12 +24,19 @@ use hardwood::{Ranges, Seq};
 use crate::error::HardwoodError;
 use crate::store::HardwoodStore;
 
-/// Maximum local commits remembered for self-write filtering (bounds memory on long-lived handles).
+/// Maximum local commits remembered for out-of-order self-write filtering (pruned whenever
+/// `last_observed` advances, and avoided completely when uncontested local writes advance
+/// `last_observed` directly).
 const MAX_TRACKED_LOCAL_COMMITS: usize = 4096;
 
 /// Default poll cadence for the cancellable cross-process wake pump until `hardwood` exposes
-/// cancellable / timed `wait_for_commit` (`docs/v3/seam.md` §4.2).
+/// bounded `wait_for_commit` (`docs/v3/seam.md` §4.1 Ask 2).
 const DEFAULT_WAKE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Hardwood's internal kernel epoch-tracking tree name (`crates/kernel/src/tree.rs`, `EPOCHS`).
+const HARDWOOD_EPOCHS_TREE: &[u8] = b"\0epochs";
+
+type StartupSignal = Arc<(Mutex<Option<Result<(), HardwoodError>>>, Condvar)>;
 
 /// Listener invoked when an external (non-local, non-maintenance) commit is discovered.
 pub type ExternalChangeListener = Arc<dyn Fn(Seq) + Send + Sync + 'static>;
@@ -41,11 +53,41 @@ pub struct ExternalPollOutcome {
     pub changes: Option<Vec<(Seq, Ranges)>>,
 }
 
+/// Returns `true` if a catalog range touches only a single `0x00`-prefixed hardwood kernel tree
+/// (e.g. `Done::Create { tree: b"\0epochs" }` on the first epoch transition).
+fn is_kernel_catalog_range((lo, hi): &(Bound<Vec<u8>>, Bound<Vec<u8>>)) -> bool {
+    matches!(
+        (lo, hi),
+        (Bound::Included(a), Bound::Included(b)) if a == b && a.first() == Some(&0)
+    )
+}
+
+/// Returns `true` for commits that carry no user data changes (maintenance-only commits or
+/// hardwood's internal epoch-begin `Done::Create(\0epochs)` / `Done::Ended` bookkeeping commits).
+fn is_ignored_commit_ranges(ranges: &Ranges) -> bool {
+    if ranges.maintains() {
+        return true;
+    }
+    let only_kernel_catalog = ranges.of_catalog().iter().all(is_kernel_catalog_range);
+    let only_epochs_trees = ranges.of_trees().all(|(tree, _)| tree == HARDWOOD_EPOCHS_TREE);
+    only_kernel_catalog && only_epochs_trees
+}
+
+enum AdvanceOutcome {
+    /// State was concurrently advanced by another poller; caller should retry or skip.
+    StalePrev,
+    /// An in-flight local write overlaps `(prev, head_seq]`; defer until it settles.
+    DeferredInFlight,
+    /// Advanced `last_observed` cleanly.
+    Advanced { found_elsewhere: bool, listeners: Vec<ExternalChangeListener> },
+}
+
 struct WakeState {
     last_observed: Seq,
-    /// Sequence of an in-flight local write on this handle (set inside the write closure right
-    /// before commit, cleared once `db.write` returns) so the background wake thread never
-    /// misclassifies our own commit in the window between hardwood publishing it and `write` returning.
+    /// Sequence of an in-flight local write on this handle (set inside the write closure under the
+    /// writer lock right before commit, cleared BEFORE releasing the writer lock on abort, and
+    /// moved into `local_set` on commit) so neither false positives nor swallowed external commits
+    /// can happen.
     in_flight_local: Option<Seq>,
     local_set: HashSet<Seq>,
     local_order: VecDeque<Seq>,
@@ -53,6 +95,7 @@ struct WakeState {
     next_listener_id: u64,
     listeners: Vec<(u64, ExternalChangeListener)>,
     closing: bool,
+    worker_dead: bool,
 }
 
 impl WakeState {
@@ -66,6 +109,7 @@ impl WakeState {
             next_listener_id: 1,
             listeners: Vec::new(),
             closing: false,
+            worker_dead: false,
         }
     }
 
@@ -80,37 +124,55 @@ impl WakeState {
         }
     }
 
+    fn prune_local_through(&mut self, cutoff: Seq) {
+        while let Some(&front) = self.local_order.front() {
+            if front <= cutoff {
+                self.local_order.pop_front();
+                self.local_set.remove(&front);
+            } else {
+                break;
+            }
+        }
+    }
+
     fn classify_and_advance(
         &mut self,
+        expected_prev: Seq,
         head_seq: Seq,
         changes: Option<&[(Seq, Ranges)]>,
-    ) -> (bool, Vec<ExternalChangeListener>) {
-        if head_seq == self.last_observed {
-            return (false, Vec::new());
+    ) -> AdvanceOutcome {
+        // CAS guard against concurrent `poll()` vs wake-thread scans: never rewind `last_observed`
+        // or re-classify commits already processed by another poller.
+        if self.last_observed != expected_prev {
+            return AdvanceOutcome::StalePrev;
         }
-        // Defer advancing past an in-flight local commit on this handle until `write` settles it
-        // into `local_set` (or aborts it), avoiding false external-change triggers.
-        if self.in_flight_local == Some(head_seq) {
-            return (false, Vec::new());
+        if head_seq == self.last_observed {
+            return AdvanceOutcome::Advanced { found_elsewhere: false, listeners: Vec::new() };
+        }
+        // Defer advancing past ANY range overlapping an in-flight local write so we never falsely
+        // report our own commit AND never advance past an aborted-slot external commit.
+        if let Some(in_flight) = self.in_flight_local
+            && in_flight > self.last_observed
+            && in_flight <= head_seq
+        {
+            return AdvanceOutcome::DeferredInFlight;
         }
         let external = match changes {
             Some(list) if head_seq > self.last_observed => list.iter().any(|(seq, ranges)| {
-                *seq > self.last_observed
-                    && !ranges.maintains()
-                    && !self.local_set.contains(seq)
-                    && self.in_flight_local != Some(*seq)
+                *seq > self.last_observed && !is_ignored_commit_ranges(ranges) && !self.local_set.contains(seq)
             }),
             // Fell behind journal or recovery moved head backwards: conservatively report external
             // change unless `head_seq` itself is a known local commit.
             _ => !self.local_set.contains(&head_seq),
         };
         self.last_observed = head_seq;
+        self.prune_local_through(head_seq);
         if external {
             self.pending_changed_elsewhere = true;
             let cbs = self.listeners.iter().map(|(_, cb)| Arc::clone(cb)).collect();
-            (true, cbs)
+            AdvanceOutcome::Advanced { found_elsewhere: true, listeners: cbs }
         } else {
-            (false, Vec::new())
+            AdvanceOutcome::Advanced { found_elsewhere: false, listeners: Vec::new() }
         }
     }
 }
@@ -121,7 +183,7 @@ pub(crate) struct WakeShared {
 }
 
 /// RAII guard bracketing a local write so the wake pump never misclassifies an in-flight local
-/// commit in the window between `hardwood`'s internal commit and `HardwoodStore::write` returning.
+/// commit AND never swallows an external commit on abort.
 pub(crate) struct LocalCommitGuard {
     shared: Arc<WakeShared>,
     committed: bool,
@@ -137,10 +199,24 @@ impl LocalCommitGuard {
         state.in_flight_local = Some(seq);
     }
 
-    pub(crate) fn commit(mut self, seq: Seq) {
+    /// Clears `in_flight_local` immediately while `Lock::Writer` is still held on an aborted write.
+    pub(crate) fn clear_in_flight(&self) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.in_flight_local = None;
-        state.record_local(seq);
+    }
+
+    /// Settles a committed local write: clears `in_flight_local`, advances `last_observed`
+    /// directly when uncontested (`last_observed == reads_from`) to prevent `local_set` eviction on
+    /// long-lived handles, and otherwise records `seq` in `local_set`.
+    pub(crate) fn commit(mut self, reads_from: Seq, seq: Seq) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight_local = None;
+        if state.last_observed == reads_from {
+            state.last_observed = seq;
+            state.prune_local_through(seq);
+        } else {
+            state.record_local(seq);
+        }
         self.committed = true;
     }
 }
@@ -168,39 +244,62 @@ impl ExternalChangePump {
         }
     }
 
-    /// Clones the shared wake state handle so local writes can guard commits without holding a
-    /// `RefCell` borrow across `Db::write`.
+    /// Clones the shared wake state handle so callers can guard commits or poll without holding a
+    /// `RefCell` borrow across `Db::write` or listener callbacks.
     pub(crate) fn shared_handle(&self) -> Arc<WakeShared> {
         Arc::clone(&self.shared)
     }
 
-    /// Records a commit authored by this handle so it is never reported as an external change.
-    #[allow(dead_code)]
-    pub(crate) fn record_local_commit(&self, seq: Seq) {
-        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.record_local(seq);
-    }
-
-    /// Subscribes an `onFoundElsewhere` listener, lazily spawning the cancellable wake thread if
-    /// not yet started. Returns the subscription ID for [`Self::unsubscribe`].
+    /// Subscribes an `onFoundElsewhere` listener, lazily spawning the cancellable wake thread (and
+    /// verifying its `open_existing` startup handshake before registering the listener).
     pub(crate) fn subscribe(&mut self, dir: PathBuf, listener: ExternalChangeListener) -> Result<u64, HardwoodError> {
-        let id = {
-            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.closing {
                 return Err(HardwoodError::Closed);
             }
-            let id = state.next_listener_id;
-            state.next_listener_id += 1;
-            state.listeners.push((id, listener));
-            id
-        };
+            if state.worker_dead {
+                // Clear dead handle so we can attempt a clean respawn below.
+                drop(state);
+                if let Some(old) = self.thread.take() {
+                    let _ = old.join();
+                }
+                let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.worker_dead = false;
+            }
+        }
+
         if self.thread.is_none() {
             let worker_shared = Arc::clone(&self.shared);
+            let startup: StartupSignal = Arc::new((Mutex::new(None), Condvar::new()));
+            let startup_worker = Arc::clone(&startup);
             let handle = std::thread::Builder::new()
                 .name("elmdb-hw-wake".to_owned())
-                .spawn(move || run_wake_loop(dir, worker_shared, DEFAULT_WAKE_POLL_INTERVAL))?;
-            self.thread = Some(handle);
+                .spawn(move || run_wake_loop(dir, worker_shared, DEFAULT_WAKE_POLL_INTERVAL, startup_worker))?;
+
+            let (lock, cv) = &*startup;
+            let mut res_slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while res_slot.is_none() {
+                res_slot = cv.wait(res_slot).unwrap_or_else(|e| e.into_inner());
+            }
+            match res_slot.take().expect("signaled") {
+                Ok(()) => {
+                    self.thread = Some(handle);
+                }
+                Err(err) => {
+                    let _ = handle.join();
+                    return Err(err);
+                }
+            }
         }
+
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closing {
+            return Err(HardwoodError::Closed);
+        }
+        let id = state.next_listener_id;
+        state.next_listener_id += 1;
+        state.listeners.push((id, listener));
         self.shared.cv.notify_one();
         Ok(id)
     }
@@ -211,36 +310,6 @@ impl ExternalChangePump {
         let before = state.listeners.len();
         state.listeners.retain(|(existing, _)| *existing != id);
         state.listeners.len() != before
-    }
-
-    /// Polls `store` synchronously for any external commits since the last observation, firing
-    /// registered `onFoundElsewhere` listeners outside the lock when an external commit is found.
-    pub(crate) fn poll(&self, store: &HardwoodStore) -> Result<ExternalPollOutcome, HardwoodError> {
-        let prev = {
-            let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.last_observed
-        };
-        let head_seq = store.committed()?;
-        if head_seq == prev {
-            return Ok(ExternalPollOutcome { found_elsewhere: false, head_seq, changes: Some(Vec::new()) });
-        }
-        let changes = store.changes(prev)?;
-        let (found_elsewhere, listeners) = {
-            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.classify_and_advance(head_seq, changes.as_deref())
-        };
-        invoke_listeners(&listeners, head_seq);
-        Ok(ExternalPollOutcome { found_elsewhere, head_seq, changes })
-    }
-
-    /// Polls `store` and returns `true` iff any external (non-local, non-maintenance) commit has
-    /// occurred since the previous `changed_elsewhere()` call, clearing the latched flag.
-    pub(crate) fn changed_elsewhere(&self, store: &HardwoodStore) -> Result<bool, HardwoodError> {
-        let _ = self.poll(store)?;
-        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        let found = state.pending_changed_elsewhere;
-        state.pending_changed_elsewhere = false;
-        Ok(found)
     }
 
     /// Stops the background wake thread cleanly and joins it before the primary store closes.
@@ -263,6 +332,59 @@ impl Drop for ExternalChangePump {
     }
 }
 
+/// Polls `store` synchronously using a cloned `Arc<WakeShared>` (zero `RefCell` borrow held across
+/// listener callbacks) and fires registered `onFoundElsewhere` listeners outside all locks.
+pub(crate) fn poll_shared(
+    shared: &Arc<WakeShared>,
+    store: &HardwoodStore,
+) -> Result<ExternalPollOutcome, HardwoodError> {
+    const MAX_CAS_RETRIES: usize = 4;
+    for _ in 0..MAX_CAS_RETRIES {
+        let prev = {
+            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.last_observed
+        };
+        let head_seq = store.committed()?;
+        if head_seq == prev {
+            return Ok(ExternalPollOutcome { found_elsewhere: false, head_seq, changes: Some(Vec::new()) });
+        }
+        let changes = store.changes(prev)?;
+        if changes.is_none() {
+            store.record_trimmed_through(prev);
+        }
+        let effective_head = match &changes {
+            Some(list) => list.last().map_or(head_seq, |(last_seq, _)| head_seq.max(*last_seq)),
+            None => store.committed()?.max(head_seq),
+        };
+        let outcome = {
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.classify_and_advance(prev, effective_head, changes.as_deref())
+        };
+        match outcome {
+            AdvanceOutcome::StalePrev => continue,
+            AdvanceOutcome::DeferredInFlight => {
+                return Ok(ExternalPollOutcome { found_elsewhere: false, head_seq: effective_head, changes });
+            }
+            AdvanceOutcome::Advanced { found_elsewhere, listeners } => {
+                invoke_listeners(&listeners, effective_head);
+                return Ok(ExternalPollOutcome { found_elsewhere, head_seq: effective_head, changes });
+            }
+        }
+    }
+    let head_seq = store.committed()?;
+    Ok(ExternalPollOutcome { found_elsewhere: false, head_seq, changes: None })
+}
+
+/// Polls `store` via `poll_shared` and returns `true` iff any external commit has landed since the
+/// previous `changed_elsewhere` call, clearing the latched flag without holding `RefCell` borrows.
+pub(crate) fn changed_elsewhere_shared(shared: &Arc<WakeShared>, store: &HardwoodStore) -> Result<bool, HardwoodError> {
+    let _ = poll_shared(shared, store)?;
+    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    let found = state.pending_changed_elsewhere;
+    state.pending_changed_elsewhere = false;
+    Ok(found)
+}
+
 fn invoke_listeners(listeners: &[ExternalChangeListener], head_seq: Seq) {
     for listener in listeners {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -271,10 +393,31 @@ fn invoke_listeners(listeners: &[ExternalChangeListener], head_seq: Seq) {
     }
 }
 
-fn run_wake_loop(dir: PathBuf, shared: Arc<WakeShared>, poll_interval: Duration) {
-    let Ok(worker_store) = HardwoodStore::open_existing(&dir) else {
-        return;
+struct WorkerDeathGuard(Arc<WakeShared>);
+
+impl Drop for WorkerDeathGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.worker_dead = true;
+    }
+}
+
+fn run_wake_loop(dir: PathBuf, shared: Arc<WakeShared>, poll_interval: Duration, startup: StartupSignal) {
+    let worker_store = match HardwoodStore::open_existing(&dir) {
+        Ok(store) => {
+            let (lock, cv) = &*startup;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(Ok(()));
+            cv.notify_one();
+            store
+        }
+        Err(err) => {
+            let (lock, cv) = &*startup;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(err));
+            cv.notify_one();
+            return;
+        }
     };
+    let _death_guard = WorkerDeathGuard(Arc::clone(&shared));
 
     loop {
         let (should_stop, has_listeners, prev) = {
@@ -312,13 +455,20 @@ fn run_wake_loop(dir: PathBuf, shared: Arc<WakeShared>, poll_interval: Duration)
             Ok(c) => c,
             Err(_) => continue,
         };
-        let (_, listeners) = {
+        let effective_head = match &changes {
+            Some(list) => list.last().map_or(head_seq, |(last_seq, _)| head_seq.max(*last_seq)),
+            None => worker_store.committed().unwrap_or(head_seq).max(head_seq),
+        };
+        let listeners = {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.closing {
                 return;
             }
-            state.classify_and_advance(head_seq, changes.as_deref())
+            match state.classify_and_advance(prev, effective_head, changes.as_deref()) {
+                AdvanceOutcome::Advanced { listeners, .. } => listeners,
+                AdvanceOutcome::StalePrev | AdvanceOutcome::DeferredInFlight => continue,
+            }
         };
-        invoke_listeners(&listeners, head_seq);
+        invoke_listeners(&listeners, effective_head);
     }
 }

@@ -21,7 +21,10 @@ use crate::layout::{
     HARDWOOD_MIN_PAGE_SIZE, HeaderCheck, META_REPLACEMENT_EPOCH, TREE_META, decode_meta_u64, encode_meta_u64,
     seq_to_js_safe, validate_hardwood_data_header,
 };
-use crate::wake::{ExternalChangeListener, ExternalChangePump, ExternalPollOutcome, LocalCommitGuard};
+use crate::wake::{
+    ExternalChangeListener, ExternalChangePump, ExternalPollOutcome, LocalCommitGuard, changed_elsewhere_shared,
+    poll_shared,
+};
 
 /// Intent-explicit database open mode (pit of success: read/restore paths cannot create a DB, and
 /// backup paths cannot silently merge into an existing directory).
@@ -71,7 +74,6 @@ pub struct HardwoodStore {
     dir: PathBuf,
     open_report: HardwoodOpenReport,
     known_replacement_epoch: Cell<u64>,
-    known_retained_floor: Cell<Option<Seq>>,
     known_trimmed_through: Cell<Option<Seq>>,
     registry: RefCell<SubDbRegistry>,
     closed: Cell<bool>,
@@ -355,7 +357,6 @@ impl HardwoodStore {
             dir: canonical_dir,
             open_report,
             known_replacement_epoch: Cell::new(epoch),
-            known_retained_floor: Cell::new(None),
             known_trimmed_through: Cell::new(None),
             registry: RefCell::new(SubDbRegistry::new()),
             closed: Cell::new(false),
@@ -466,10 +467,11 @@ impl HardwoodStore {
         let _guard = WriteActiveGuard::enter(&self.dir).map_err(E::from)?;
         let known = self.known_replacement_epoch.get();
         let local_guard = LocalCommitGuard::new(self.wake_pump.borrow().shared_handle());
+        let mut reads_from = Seq::NONE;
         let (val, commit) = self
             .db
             .write(|tx| {
-                let next_seq = check_tx_seq_in_js_safe_range(tx).map_err(|e| DoorErrAdapter(E::from(e)))?;
+                let (base, next_seq) = check_tx_seq_in_js_safe_range(tx).map_err(|e| DoorErrAdapter(E::from(e)))?;
                 let current = read_replacement_epoch_tx(tx).map_err(|e| DoorErrAdapter(E::from(e)))?;
                 if current != known {
                     return Err(DoorErrAdapter(E::from(HardwoodError::DataReplaced {
@@ -477,11 +479,20 @@ impl HardwoodStore {
                         current_epoch: current,
                     })));
                 }
+                reads_from = base;
                 local_guard.mark_in_flight(next_seq);
-                f(tx).map_err(DoorErrAdapter)
+                match f(tx) {
+                    Ok(out) => Ok(out),
+                    Err(err) => {
+                        // Clear `in_flight_local` BEFORE releasing hardwood's writer lock so a
+                        // concurrent external writer claiming `next_seq` is never swallowed.
+                        local_guard.clear_in_flight();
+                        Err(DoorErrAdapter(err))
+                    }
+                }
             })
             .map_err(|e| e.0)?;
-        local_guard.commit(commit.seq);
+        local_guard.commit(reads_from, commit.seq);
         Ok((val, commit))
     }
 
@@ -503,10 +514,11 @@ impl HardwoodStore {
         let known = self.known_replacement_epoch.get();
         let local_guard = LocalCommitGuard::new(self.wake_pump.borrow().shared_handle());
         let mut committed_epoch = known;
+        let mut reads_from = Seq::NONE;
         let (val, commit) = self
             .db
             .write(|tx| {
-                let next_seq = check_tx_seq_in_js_safe_range(tx).map_err(|e| DoorErrAdapter(E::from(e)))?;
+                let (base, next_seq) = check_tx_seq_in_js_safe_range(tx).map_err(|e| DoorErrAdapter(E::from(e)))?;
                 let current = read_replacement_epoch_tx(tx).map_err(|e| DoorErrAdapter(E::from(e)))?;
                 if current != known {
                     return Err(DoorErrAdapter(E::from(HardwoodError::DataReplaced {
@@ -517,19 +529,35 @@ impl HardwoodStore {
                 let new_epoch = current.checked_add(1).ok_or_else(|| {
                     DoorErrAdapter(E::from(HardwoodError::Corrupted("replacement_epoch u64 overflow".to_owned())))
                 })?;
+                reads_from = base;
                 local_guard.mark_in_flight(next_seq);
-                let out = f(tx, new_epoch).map_err(DoorErrAdapter)?;
+                let out = match f(tx, new_epoch) {
+                    Ok(out) => out,
+                    Err(err) => {
+                        local_guard.clear_in_flight();
+                        return Err(DoorErrAdapter(err));
+                    }
+                };
                 // Always enforce `meta["replacement_epoch"] = new_epoch` in the committed tree
                 // (idempotent if `f` already planted `TREE_META` with `new_epoch`).
-                let written = read_replacement_epoch_tx(tx).map_err(|e| DoorErrAdapter(E::from(e)))?;
-                if written != new_epoch {
-                    tx.put(TREE_META, META_REPLACEMENT_EPOCH, &encode_meta_u64(new_epoch))?;
+                let written = match read_replacement_epoch_tx(tx) {
+                    Ok(w) => w,
+                    Err(err) => {
+                        local_guard.clear_in_flight();
+                        return Err(DoorErrAdapter(E::from(err)));
+                    }
+                };
+                if written != new_epoch
+                    && let Err(err) = tx.put(TREE_META, META_REPLACEMENT_EPOCH, &encode_meta_u64(new_epoch))
+                {
+                    local_guard.clear_in_flight();
+                    return Err(DoorErrAdapter(E::from(HardwoodError::from(err))));
                 }
                 committed_epoch = new_epoch;
                 Ok(out)
             })
             .map_err(|e| e.0)?;
-        local_guard.commit(commit.seq);
+        local_guard.commit(reads_from, commit.seq);
         self.known_replacement_epoch.set(committed_epoch);
         self.registry.borrow_mut().reset_on_replacement();
         Ok((val, commit, committed_epoch))
@@ -664,24 +692,10 @@ impl HardwoodStore {
         drop(self);
     }
 
-    /// Cached oldest sequence known to still be retained in `hardwood`'s journal on this handle.
-    #[must_use]
-    pub fn known_retained_floor(&self) -> Option<Seq> {
-        self.known_retained_floor.get()
-    }
-
     /// Cached highest sequence known to have fallen behind `hardwood`'s retained journal.
     #[must_use]
     pub fn known_trimmed_through(&self) -> Option<Seq> {
         self.known_trimmed_through.get()
-    }
-
-    pub(crate) fn record_retained_floor(&self, seq: Seq) {
-        let next = match self.known_retained_floor.get() {
-            Some(cur) => cur.min(seq),
-            None => seq,
-        };
-        self.known_retained_floor.set(Some(next));
     }
 
     pub(crate) fn record_trimmed_through(&self, seq: Seq) {
@@ -690,11 +704,6 @@ impl HardwoodStore {
             None => seq,
         };
         self.known_trimmed_through.set(Some(next));
-        // If `known_retained_floor` was at or below the trimmed point, drop it so future probes
-        // re-establish an accurate retained floor.
-        if self.known_retained_floor.get().is_some_and(|f| f <= next) {
-            self.known_retained_floor.set(None);
-        }
     }
 
     /// Subscribes a listener invoked whenever an external (non-local, non-maintenance) commit is
@@ -713,17 +722,19 @@ impl HardwoodStore {
     }
 
     /// Synchronously polls for external commits since the last observation, firing registered
-    /// `on_found_elsewhere` listeners outside locks when an external commit is found.
+    /// `on_found_elsewhere` listeners outside locks and without holding any `RefCell` borrow.
     pub fn poll_external_changes(&self) -> Result<ExternalPollOutcome, HardwoodError> {
         self.check_not_reentrant()?;
-        self.wake_pump.borrow().poll(self)
+        let shared = self.wake_pump.borrow().shared_handle();
+        poll_shared(&shared, self)
     }
 
     /// Polls and returns `true` iff any external (non-local, non-maintenance) commit landed since
     /// the previous `changed_elsewhere()` call (`api-decisions.md` §15 `admin.changedElsewhere`).
     pub fn changed_elsewhere(&self) -> Result<bool, HardwoodError> {
         self.check_not_reentrant()?;
-        self.wake_pump.borrow().changed_elsewhere(self)
+        let shared = self.wake_pump.borrow().shared_handle();
+        changed_elsewhere_shared(&shared, self)
     }
 
     /// Blocking Rust durability wait: waits until `seq` is `Durable` or `Lost` and returns the
@@ -847,6 +858,7 @@ pub fn tx_commit_seq(tx: &mut Tx<'_>) -> Result<Seq, HardwoodError> {
         }
     }
     match tx.unit(|probe| {
+        let _ = probe.drop_tree(PROBE_TREE)?;
         probe.put(PROBE_TREE, b"", b"")?;
         match probe.made(PROBE_TREE)? {
             Some(seq) => Err::<(), ProbeResult>(ProbeResult::Found(seq)),
@@ -863,12 +875,12 @@ pub fn tx_commit_seq(tx: &mut Tx<'_>) -> Result<Seq, HardwoodError> {
 
 /// Verifies that the active write transaction's `reads_from()` and commit sequence stay within
 /// the JavaScript safe-integer epoch bound (`epoch < 2^21`) before any mutation is written.
-fn check_tx_seq_in_js_safe_range(tx: &mut Tx<'_>) -> Result<Seq, HardwoodError> {
+fn check_tx_seq_in_js_safe_range(tx: &mut Tx<'_>) -> Result<(Seq, Seq), HardwoodError> {
     let base = tx.reads_from()?;
     let _ = seq_to_js_safe(base)?;
     let next = tx_commit_seq(tx)?;
     let _ = seq_to_js_safe(next)?;
-    Ok(next)
+    Ok((base, next))
 }
 
 /// Reads `meta["replacement_epoch"]` from a `Snap` (`0` when absent).

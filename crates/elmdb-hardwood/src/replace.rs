@@ -19,11 +19,12 @@ use std::path::{Path, PathBuf};
 
 use hardwood::{Loaded, Row, Seq, Snap, Tx};
 
+use crate::cursors::tombstone_all_cursors_for_replacement_tx;
 use crate::error::HardwoodError;
 use crate::layout::{
-    META_FEED_DELETED_THROUGH, META_FORMAT_VERSION, META_REPLACEMENT_EPOCH, META_TREE_MANIFEST, PRIMARY_TREES,
-    TREE_BLOBS, TREE_FEED, TREE_META, TREE_REL_BLOBS, decode_tree_manifest, encode_meta_u64, encode_tree_manifest,
-    seq_to_be_bytes, validate_tree_name,
+    META_CURSOR_ENV_PREFIX, META_FEED_DELETED_THROUGH, META_FORMAT_VERSION, META_REPLACEMENT_EPOCH, META_TREE_MANIFEST,
+    PRIMARY_TREES, TREE_BLOBS, TREE_FEED, TREE_META, TREE_REL_BLOBS, decode_tree_manifest, encode_meta_u64,
+    encode_tree_manifest, seq_to_be_bytes, validate_tree_name,
 };
 use crate::store::HardwoodStore;
 
@@ -150,10 +151,14 @@ impl HardwoodStore {
                 let mut loaded_trees: Vec<(Vec<u8>, Loaded)> = Vec::with_capacity(source_trees.len() + 1);
                 let mut meta_rows: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
 
+                let cursor_tombstones = tombstone_all_cursors_for_replacement_tx(tx, deleted_through)?;
+
                 for name in &source_trees {
                     if name.as_slice() == TREE_META {
                         for (k, v) in scan_entire_tree(snap, TREE_META)? {
-                            meta_rows.insert(k, v);
+                            if !k.starts_with(META_CURSOR_ENV_PREFIX) {
+                                meta_rows.insert(k, v);
+                            }
                         }
                         continue;
                     }
@@ -161,6 +166,9 @@ impl HardwoodStore {
                     loaded_trees.push((name.clone(), loaded));
                 }
 
+                for (k, v) in cursor_tombstones {
+                    meta_rows.insert(k, v);
+                }
                 meta_rows.insert(META_REPLACEMENT_EPOCH.to_vec(), encode_meta_u64(next_epoch).to_vec());
                 meta_rows.insert(META_FEED_DELETED_THROUGH.to_vec(), seq_to_be_bytes(deleted_through).to_vec());
                 if incoming_dynamic.is_empty() {
@@ -257,12 +265,16 @@ impl HardwoodStore {
                 by_name.keys().filter(|name| !is_primary_tree(name.as_slice())).cloned().collect();
             let manifest_bytes = encode_tree_manifest(&incoming_dynamic)?;
 
+            let cursor_tombstones = tombstone_all_cursors_for_replacement_tx(tx, deleted_through)?;
+
             let mut loaded_trees: Vec<(Vec<u8>, Loaded)> = Vec::with_capacity(by_name.len() + 1);
             let mut meta_rows: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
             for (name, rows) in &by_name {
                 if name.as_slice() == TREE_META {
                     for (k, v) in rows {
-                        meta_rows.insert(k.clone(), v.clone());
+                        if !k.starts_with(META_CURSOR_ENV_PREFIX) {
+                            meta_rows.insert(k.clone(), v.clone());
+                        }
                     }
                     continue;
                 }
@@ -270,6 +282,9 @@ impl HardwoodStore {
                 loaded_trees.push((name.clone(), loaded));
             }
 
+            for (k, v) in cursor_tombstones {
+                meta_rows.insert(k, v);
+            }
             meta_rows.insert(META_REPLACEMENT_EPOCH.to_vec(), encode_meta_u64(next_epoch).to_vec());
             meta_rows.insert(META_FEED_DELETED_THROUGH.to_vec(), seq_to_be_bytes(deleted_through).to_vec());
             if incoming_dynamic.is_empty() {
@@ -326,7 +341,11 @@ impl HardwoodStore {
             }
         }
         for &k in preserve_meta_keys {
-            if k == META_REPLACEMENT_EPOCH || k == META_FEED_DELETED_THROUGH || k == META_TREE_MANIFEST {
+            if k == META_REPLACEMENT_EPOCH
+                || k == META_FEED_DELETED_THROUGH
+                || k == META_TREE_MANIFEST
+                || k.starts_with(META_CURSOR_ENV_PREFIX)
+            {
                 return Err(HardwoodError::InvalidArgument(format!(
                     "clear_with_meta() cannot preserve internal meta key '{}'",
                     String::from_utf8_lossy(k)
@@ -367,6 +386,8 @@ impl HardwoodStore {
                 }
             }
 
+            let cursor_tombstones = tombstone_all_cursors_for_replacement_tx(tx, deleted_through)?;
+
             let mut meta_rows: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
             if let Some(fmt_val) = tx.get(TREE_META, META_FORMAT_VERSION)? {
                 meta_rows.insert(META_FORMAT_VERSION.to_vec(), fmt_val);
@@ -375,6 +396,9 @@ impl HardwoodStore {
                 if let Some(val) = tx.get(TREE_META, meta_key)? {
                     meta_rows.insert(meta_key.to_vec(), val);
                 }
+            }
+            for (k, v) in cursor_tombstones {
+                meta_rows.insert(k, v);
             }
             meta_rows.insert(META_REPLACEMENT_EPOCH.to_vec(), encode_meta_u64(next_epoch).to_vec());
             meta_rows.insert(META_FEED_DELETED_THROUGH.to_vec(), seq_to_be_bytes(deleted_through).to_vec());
@@ -450,6 +474,7 @@ impl HardwoodStore {
                                 if k != META_REPLACEMENT_EPOCH
                                     && k != META_FEED_DELETED_THROUGH
                                     && k != META_TREE_MANIFEST
+                                    && !k.starts_with(META_CURSOR_ENV_PREFIX)
                                 {
                                     total_rows += 1;
                                     meta_rows.insert(k, v);

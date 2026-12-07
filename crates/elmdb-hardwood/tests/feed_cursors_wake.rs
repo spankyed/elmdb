@@ -1,6 +1,6 @@
 //! Slice 4 integration tests: same-commit `TREE_FEED` deltas & bounded `changedSince`,
-//! native `hardwood` projection cursors + symbolic targets + CAS/soft-reset, two-part pruning,
-//! and cross-thread `onFoundElsewhere` / `changedElsewhere` wake pump.
+//! native `hardwood` projection cursors + symbolic targets + CAS/soft-reset/replacement tombstones,
+//! two-part pruning, and cross-thread `onFoundElsewhere` / `changedElsewhere` wake pump.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -50,7 +50,7 @@ fn tx_commit_seq_matches_actual_commit_across_fresh_db_same_epoch_and_reopen_epo
         store.close();
     }
 
-    // Reopened DB: first write starts a new epoch (`place == 1`).
+    // Reopened DB: first write starts a new epoch.
     {
         let store = HardwoodStore::open_existing(dir.path()).expect("reopen for write");
         let (predicted, c_reopen) = store
@@ -72,7 +72,8 @@ fn feed_same_commit_dedup_type_filter_pagination_and_bounded_scan() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = HardwoodStore::open(dir.path()).expect("open");
 
-    // Commit 1: two Notes, one Task, plus duplicate update+destroy for Note n2 (destroyed must win).
+    // Commit 1: two Notes (n2 updated then destroyed -> destroyed), plus n_recreate destroyed then
+    // recreated in the same commit -> last-write-wins (changed, not destroyed), one Task, one Collection.
     let (_, c1) = store
         .write(|tx| {
             let seq = tx_commit_seq(tx)?;
@@ -83,6 +84,8 @@ fn feed_same_commit_dedup_type_filter_pagination_and_bounded_scan() {
                     FeedDeltaEntry { entity_id: "n1".into(), type_name: "Note".into(), destroyed: false },
                     FeedDeltaEntry { entity_id: "n2".into(), type_name: "Note".into(), destroyed: false },
                     FeedDeltaEntry { entity_id: "n2".into(), type_name: "Note".into(), destroyed: true },
+                    FeedDeltaEntry { entity_id: "n_re".into(), type_name: "Note".into(), destroyed: true },
+                    FeedDeltaEntry { entity_id: "n_re".into(), type_name: "Note".into(), destroyed: false },
                     FeedDeltaEntry { entity_id: "t1".into(), type_name: "Task".into(), destroyed: false },
                     FeedDeltaEntry { entity_id: "c1".into(), type_name: "Collection".into(), destroyed: false },
                 ],
@@ -107,7 +110,7 @@ fn feed_same_commit_dedup_type_filter_pagination_and_bounded_scan() {
         })
         .expect("c2");
 
-    // Paginate with limit = 2 across Note + Task (4 total matching entries: n1, n2[destroyed], t1, n3, n4 = 5).
+    // Paginate with limit = 2 across Note + Task (6 matching entries: n1, n2[destroyed], n_re, t1, n3, n4).
     let mut pos = ChangedPosition::at(Seq::NONE);
     let mut all_ids = Vec::new();
     let mut all_seqs = Vec::new();
@@ -130,17 +133,23 @@ fn feed_same_commit_dedup_type_filter_pagination_and_bounded_scan() {
         assert!(pos.key.is_some(), "incomplete page must return continuation key");
     }
 
-    assert_eq!(pages, 3, "5 matching entries at limit=2 must span 3 pages");
-    assert_eq!(all_ids, vec!["n1", "t1", "n3", "n4"]);
-    assert_eq!(all_seqs, vec![c1.seq, c1.seq, c2.seq, c2.seq]);
+    assert_eq!(pages, 3, "6 matching entries at limit=2 must span 3 pages");
+    assert_eq!(all_ids, vec!["n1", "n_re", "t1", "n3", "n4"]);
+    assert_eq!(all_seqs, vec![c1.seq, c1.seq, c1.seq, c2.seq, c2.seq]);
     assert_eq!(all_destroyed, vec!["n2"]);
+
+    // Future / post-recovery `position.sequence > snap_seq` must return `complete: false` without rewinding `next`.
+    let future_pos = ChangedPosition::at(Seq::new(99, 1));
+    let future_page = store.changed_since(&["Note"], &future_pos, 10).expect("future changed_since");
+    assert!(!future_page.complete);
+    assert_eq!(future_page.next, future_pos);
 
     // Bounded scan on Snap capped at `c1.seq` must strictly exclude `c2.seq`.
     let (bounded_snap, _) = store
         .read(|snap| changed_since_snap(snap, &["Note"], &ChangedPosition::at(Seq::NONE), c1.seq, 10, None))
         .expect("bounded snap");
     assert!(bounded_snap.complete && bounded_snap.done);
-    assert_eq!(bounded_snap.ids, vec!["n1"]);
+    assert_eq!(bounded_snap.ids, vec!["n1", "n_re"]);
     assert_eq!(bounded_snap.destroyed, vec!["n2"]);
     assert_eq!(bounded_snap.next, ChangedPosition::at(c1.seq));
 
@@ -158,15 +167,15 @@ fn feed_same_commit_dedup_type_filter_pagination_and_bounded_scan() {
         })
         .expect("bounded tx");
     assert!(bounded_tx.complete && bounded_tx.done);
-    assert_eq!(bounded_tx.ids, vec!["n1"]);
+    assert_eq!(bounded_tx.ids, vec!["n1", "n_re"]);
     assert_eq!(bounded_tx.destroyed, vec!["n2"]);
 }
 
 #[test]
-fn cursors_native_pin_symbolic_targets_pass_cas_and_soft_reset() {
+fn cursors_native_pin_symbolic_targets_pass_rev_cas_and_soft_reset() {
     let dir = tempfile::tempdir().expect("tempdir");
 
-    // 1. Fresh DB: advance with symbolic `'thisCommit'` works on very first commit (1, 1).
+    // 1. Fresh DB: advance with symbolic `'thisCommit'` works on very first user commit.
     let c1_seq = {
         let store = HardwoodStore::open(dir.path()).expect("open");
         let (none_cur, _) = store.read(|snap| read_cursor_snap(snap, "search")).expect("read empty");
@@ -189,11 +198,12 @@ fn cursors_native_pin_symbolic_targets_pass_cas_and_soft_reset() {
         assert_eq!(stored.position, ChangedPosition::at(c1.seq));
         assert_eq!(stored.native_pin, c1.seq);
         assert_eq!(stored.pass, None);
+        assert_eq!(stored.rev, 1);
 
         let ((read_back, native_pin), _) = store
             .read(|snap| Ok::<_, HardwoodError>((read_cursor_snap(snap, "search")?, snap.cursor(b"search")?)))
             .expect("read back");
-        assert_eq!(read_back, Some(stored));
+        assert_eq!(read_back, Some(stored.clone()));
         assert_eq!(native_pin, Some(c1.seq));
 
         // 2. Active full-pass cursor: `pass: ReadsFrom` pins native `\0cursors["search"]` at
@@ -204,7 +214,7 @@ fn cursors_native_pin_symbolic_targets_pass_cas_and_soft_reset() {
                 advance_cursor_tx(
                     tx,
                     "search",
-                    Some(cur.native_pin),
+                    Some(&cur),
                     &CursorAdvanceSpec {
                         position: CursorPositionTarget::ThisCommit,
                         pass: CursorPassTarget::ReadsFrom,
@@ -216,25 +226,67 @@ fn cursors_native_pin_symbolic_targets_pass_cas_and_soft_reset() {
         assert_eq!(pass_stored.position, ChangedPosition::at(c2.seq));
         assert_eq!(pass_stored.pass, Some(c1.seq));
         assert_eq!(pass_stored.native_pin, c1.seq, "native pin must stay at pass while pass is active");
+        assert_eq!(pass_stored.rev, 2);
 
         let (native_during_pass, _) = store.read(|snap| Ok::<_, HardwoodError>(snap.cursor(b"search")?)).expect("pin");
         assert_eq!(native_during_pass, Some(c1.seq));
 
-        // 3. CAS conflict: wrong `expected_after` or `None` on active cursor returns CursorMoved.
-        let cas_wrong = store.write(|tx| {
+        // 3. Same-pin concurrent CAS protection via `rev`: advance chunk 1 (keeping `pin == c1.seq`),
+        //    then verify a second writer holding stale `pass_stored` (`rev == 2`, same `pin == c1.seq`)
+        //    is rejected with `CursorMoved` rather than silently clobbering chunk 1!
+        let (pass_chunk2, _) = store
+            .write(|tx| {
+                advance_cursor_tx(
+                    tx,
+                    "search",
+                    Some(&pass_stored),
+                    &CursorAdvanceSpec {
+                        position: CursorPositionTarget::Concrete(ChangedPosition {
+                            sequence: c2.seq,
+                            key: Some("chunk-1".into()),
+                        }),
+                        pass: CursorPassTarget::Concrete(c1.seq),
+                        version: 2,
+                    },
+                )
+            })
+            .expect("chunk 1 advance");
+        assert_eq!(pass_chunk2.native_pin, c1.seq);
+        assert_eq!(pass_chunk2.rev, 3);
+
+        let stale_same_pin = store.write(|tx| {
             advance_cursor_tx(
                 tx,
                 "search",
-                Some(c2.seq), // wrong: actual pin is c1.seq!
+                Some(&pass_stored), // stale rev=2 even though native_pin==c1.seq matches!
                 &CursorAdvanceSpec {
-                    position: CursorPositionTarget::ReadsFrom,
-                    pass: CursorPassTarget::None,
+                    position: CursorPositionTarget::Concrete(ChangedPosition {
+                        sequence: c2.seq,
+                        key: Some("clobber".into()),
+                    }),
+                    pass: CursorPassTarget::Concrete(c1.seq),
                     version: 2,
                 },
             )
         });
-        assert!(matches!(cas_wrong, Err(HardwoodError::CursorMoved)));
+        assert!(matches!(stale_same_pin, Err(HardwoodError::CursorMoved)));
 
+        // 4. Bogus future `position.sequence` even with valid `pass` must fail with `NotInHistory`.
+        let bogus_pos_with_valid_pass = store.write(|tx| {
+            advance_cursor_tx(
+                tx,
+                "search",
+                Some(&pass_chunk2),
+                &CursorAdvanceSpec {
+                    position: CursorPositionTarget::Concrete(ChangedPosition::at(Seq::new(99, 1))),
+                    pass: CursorPassTarget::Concrete(c1.seq),
+                    version: 2,
+                },
+            )
+        });
+        assert!(matches!(bogus_pos_with_valid_pass, Err(HardwoodError::NotInHistory { .. })));
+
+        // 5. Creating an already-active cursor with `expected = None` fails with `CursorMoved`.
         let cas_create_existing = store.write(|tx| {
             advance_cursor_tx(
                 tx,
@@ -249,24 +301,8 @@ fn cursors_native_pin_symbolic_targets_pass_cas_and_soft_reset() {
         });
         assert!(matches!(cas_create_existing, Err(HardwoodError::CursorMoved)));
 
-        // 4. Bogus future sequence fails with `NotInHistory`.
-        let bogus = store.write(|tx| {
-            advance_cursor_tx(
-                tx,
-                "search",
-                Some(c1.seq),
-                &CursorAdvanceSpec {
-                    position: CursorPositionTarget::Concrete(ChangedPosition::at(Seq::new(99, 1))),
-                    pass: CursorPassTarget::None,
-                    version: 2,
-                },
-            )
-        });
-        assert!(matches!(bogus, Err(HardwoodError::NotInHistory { .. })));
-
-        // 5. Reset cursor: deactivates envelope, advances native pin to reset commit (unpinning c1),
-        //    causes stale pre-reset `expected_after = Some(c1)` to fail with `CursorMoved`, and
-        //    allows clean re-create with `expected_after = None`.
+        // 6. Reset cursor: deactivates envelope, advances native pin to reset commit (unpinning c1),
+        //    causes stale pre-reset `expected` to fail with `CursorMoved`, and allows clean re-create.
         let (was_active, c_reset) = store.write(|tx| reset_cursor_tx(tx, "search")).expect("reset");
         assert!(was_active);
         let (after_reset, _) = store.read(|snap| read_cursor_snap(snap, "search")).expect("read after reset");
@@ -278,7 +314,7 @@ fn cursors_native_pin_symbolic_targets_pass_cas_and_soft_reset() {
             advance_cursor_tx(
                 tx,
                 "search",
-                Some(c1.seq),
+                Some(&pass_chunk2),
                 &CursorAdvanceSpec {
                     position: CursorPositionTarget::ThisCommit,
                     pass: CursorPassTarget::None,
@@ -293,7 +329,7 @@ fn cursors_native_pin_symbolic_targets_pass_cas_and_soft_reset() {
         c1.seq
     };
 
-    // 6. Reopen in epoch >= 2 and re-create the reset cursor with `expected_after = None` and `'thisCommit'`.
+    // 7. Reopen in epoch >= 2 and re-create the reset cursor with `expected = None` and `'thisCommit'`.
     let store = HardwoodStore::open_existing(dir.path()).expect("reopen");
     let (recreated, c_recreate) = store
         .write(|tx| {
@@ -314,6 +350,126 @@ fn cursors_native_pin_symbolic_targets_pass_cas_and_soft_reset() {
     assert_eq!(recreated.position, ChangedPosition::at(c_recreate.seq));
     assert_eq!(recreated.native_pin, c_recreate.seq);
     store.close();
+}
+
+#[test]
+fn cursors_survive_clear_reset_replace_with_dir_and_backup_without_desync() {
+    let live_dir = tempfile::tempdir().expect("live dir");
+    let backup_dir = tempfile::tempdir().expect("backup dir");
+    let backup_path = backup_dir.path().join("snap");
+
+    let live = HardwoodStore::open(live_dir.path()).expect("open live");
+
+    // Register an active cursor on live DB.
+    let (cur1, _) = live
+        .write(|tx| {
+            tx.put(TREE_ENTITIES, b"e1", b"v1")?;
+            advance_cursor_tx(
+                tx,
+                "proj/fts",
+                None,
+                &CursorAdvanceSpec {
+                    position: CursorPositionTarget::ThisCommit,
+                    pass: CursorPassTarget::None,
+                    version: 1,
+                },
+            )
+        })
+        .expect("create cursor on live");
+
+    // 1. Backup must strip `cursor_env/*` so opening the backup has no phantom/desynced cursors
+    //    and can create `proj/fts` cleanly.
+    live.backup_to(&backup_path, &[]).expect("backup");
+    {
+        let backup = HardwoodStore::open_existing(&backup_path).expect("open backup");
+        let (bk_cur, _) = backup.read(|snap| read_cursor_snap(snap, "proj/fts")).expect("read backup cursor");
+        assert!(bk_cur.is_none(), "backup must strip source cursor_env/* envelopes");
+        let (created_in_bk, _) = backup
+            .write(|tx| {
+                advance_cursor_tx(
+                    tx,
+                    "proj/fts",
+                    None,
+                    &CursorAdvanceSpec {
+                        position: CursorPositionTarget::ThisCommit,
+                        pass: CursorPassTarget::None,
+                        version: 1,
+                    },
+                )
+            })
+            .expect("create cursor in backup");
+        assert_eq!(created_in_bk.version, 1);
+        backup.close();
+    }
+
+    // 2. `clear()` tombstones active cursors so `read_cursor_snap` returns `None`, old pin is
+    //    unpinned, and re-creating `proj/fts` with `expected = None` succeeds!
+    let clear_rc = live.clear(&[], &[]).expect("clear");
+    let (after_clear, _) = live.read(|snap| read_cursor_snap(snap, "proj/fts")).expect("read after clear");
+    assert!(after_clear.is_none());
+    let (pin_after_clear, _) = live.read(|snap| Ok::<_, HardwoodError>(snap.cursor(b"proj/fts")?)).expect("pin");
+    assert_eq!(pin_after_clear, Some(clear_rc.seq), "clear must advance native cursor to unpin old segments");
+
+    let (recreated_after_clear, _) = live
+        .write(|tx| {
+            advance_cursor_tx(
+                tx,
+                "proj/fts",
+                None,
+                &CursorAdvanceSpec {
+                    position: CursorPositionTarget::ThisCommit,
+                    pass: CursorPassTarget::None,
+                    version: 2,
+                },
+            )
+        })
+        .expect("recreate cursor after clear");
+    assert!(recreated_after_clear.rev > cur1.rev);
+
+    // 3. `replace_with_dir(&backup_path)` (where `backup_path` ALSO has an active `proj/fts` cursor!)
+    //    must strip incoming `cursor_env/*` and tombstone target's existing `proj/fts` so target
+    //    starts clean and can re-create `proj/fts` with `expected = None`.
+    let replace_rc = live.replace_with_dir(&backup_path, &[]).expect("replace_with_dir");
+    let (after_replace, _) = live.read(|snap| read_cursor_snap(snap, "proj/fts")).expect("read after replace");
+    assert!(after_replace.is_none(), "replace_with_dir must not import foreign cursor envelopes");
+    let (pin_after_replace, _) = live.read(|snap| Ok::<_, HardwoodError>(snap.cursor(b"proj/fts")?)).expect("pin");
+    assert_eq!(pin_after_replace, Some(replace_rc.seq));
+
+    let (recreated_after_replace, _) = live
+        .write(|tx| {
+            advance_cursor_tx(
+                tx,
+                "proj/fts",
+                None,
+                &CursorAdvanceSpec {
+                    position: CursorPositionTarget::ThisCommit,
+                    pass: CursorPassTarget::None,
+                    version: 3,
+                },
+            )
+        })
+        .expect("recreate cursor after replace_with_dir");
+    assert_eq!(recreated_after_replace.version, 3);
+
+    // 4. `reset()` also preserves cursor re-creatability.
+    live.reset(&[]).expect("reset");
+    let (after_reset, _) = live.read(|snap| read_cursor_snap(snap, "proj/fts")).expect("read after reset");
+    assert!(after_reset.is_none());
+    live.write(|tx| {
+        advance_cursor_tx(
+            tx,
+            "proj/fts",
+            None,
+            &CursorAdvanceSpec { position: CursorPositionTarget::ThisCommit, pass: CursorPassTarget::None, version: 4 },
+        )
+    })
+    .expect("recreate cursor after reset");
+
+    // 5. `clear_with_meta` rejects `cursor_env/*` in `preserve_meta_keys`.
+    let forbidden = live.clear_with_meta(&[], &[b"cursor_env/proj/fts"], &[]);
+    assert!(matches!(forbidden, Err(HardwoodError::InvalidArgument(_))));
+
+    live.close();
 }
 
 #[test]
@@ -370,17 +526,14 @@ fn two_part_feed_pruning_exact_watermarks_and_maintains_flag() {
     assert_eq!(watermark, commits[0]);
 
     // Exact `<` vs `<=` boundary check:
-    // - `{ sequence: 0 }` (< commits[0]) -> complete: false
     let from_zero = store.changed_since(&["Note"], &ChangedPosition::at(Seq::NONE), 10).expect("from zero");
     assert!(!from_zero.complete);
 
-    // - `{ sequence: commits[0], key: Some("e1") }` (<= commits[0]) -> complete: false
     let mid_deleted = store
         .changed_since(&["Note"], &ChangedPosition { sequence: commits[0], key: Some("e1".into()) }, 10)
         .expect("mid deleted");
     assert!(!mid_deleted.complete);
 
-    // - `{ sequence: commits[0], key: None }` (NOT < commits[0]) -> complete: true, returns e2..e4!
     let after_deleted = store.changed_since(&["Note"], &ChangedPosition::at(commits[0]), 10).expect("after deleted");
     assert!(after_deleted.complete);
     assert_eq!(after_deleted.ids, vec!["e2", "e3", "e4"]);
@@ -414,12 +567,17 @@ fn two_part_feed_pruning_exact_watermarks_and_maintains_flag() {
     // 3 feed rows remain (e2, e3, e4); cap at 1 row -> prunes e2 & e3 in a `Tx::maintains()` commit.
     let maint_pruned = store.prune_unretained_feed_maint(Some(1)).expect("maint prune");
     assert_eq!(maint_pruned, Some(commits[2]));
+    // Re-running with cap 1 is a true no-op (zero extra commits).
+    assert_eq!(store.prune_unretained_feed_maint(Some(1)).expect("noop maint"), None);
     go_tx.send(()).unwrap();
 
     let (saw_external, all_maintains, change_count) = observer.join().expect("observer join");
-    assert_eq!(change_count, 1, "maintenance prune should emit exactly 1 commit");
+    assert_eq!(change_count, 1, "maintenance prune should emit exactly 1 commit (no-op writes nothing)");
     assert!(all_maintains, "maintenance prune commit must set Ranges::maintains()");
     assert!(!saw_external, "maintenance prune must NEVER trigger changed_elsewhere()");
+
+    // Cap = 0 prunes the last remaining feed row (`e4`).
+    assert_eq!(store.prune_unretained_feed_maint(Some(0)).expect("cap 0 prune"), Some(commits[3]));
 
     // Verify replacement sets `feed_deleted_through` so pre-replacement positions return `complete: false`.
     let receipt = store.clear(&[], &[]).expect("clear");
@@ -432,9 +590,24 @@ fn two_part_feed_pruning_exact_watermarks_and_maintains_flag() {
 }
 
 #[test]
-fn cross_thread_wake_on_found_elsewhere_filters_local_and_maintains_and_shuts_down_cleanly() {
+fn cross_thread_wake_on_found_elsewhere_filters_local_reopen_epochs_and_maintains_and_shuts_down_cleanly() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let store = HardwoodStore::open(dir.path()).expect("open");
+
+    // Seed an initial commit and close cleanly so the reopened handle starts in epoch >= 2
+    // (causing hardwood to emit an internal `\0epochs` commit on the first reopened local write!).
+    {
+        let setup = HardwoodStore::open(dir.path()).expect("open setup");
+        let (_, c) = setup
+            .write(|tx| {
+                tx.put(TREE_ENTITIES, b"seed", b"1")?;
+                Ok::<_, HardwoodError>(())
+            })
+            .expect("seed write");
+        setup.wait_durable_strict(c.seq).expect("sync");
+        setup.close();
+    }
+
+    let store = HardwoodStore::open_existing(dir.path()).expect("reopen");
 
     let seen: Arc<Mutex<Vec<Seq>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_cb = Arc::clone(&seen);
@@ -448,7 +621,8 @@ fn cross_thread_wake_on_found_elsewhere_filters_local_and_maintains_and_shuts_do
         }))
         .expect("subscribe");
 
-    // 1. Local writes on this handle must NEVER trigger `onFoundElsewhere` or `changed_elsewhere`.
+    // 1. Local writes on a reopened handle (including epoch-transition `\0epochs` commit) must
+    //    NEVER trigger `onFoundElsewhere` or `changed_elsewhere`.
     for i in 0..5u32 {
         store
             .write(|tx| {
@@ -458,7 +632,11 @@ fn cross_thread_wake_on_found_elsewhere_filters_local_and_maintains_and_shuts_do
             .expect("local write");
     }
     std::thread::sleep(Duration::from_millis(80));
-    assert_eq!(hits.load(Ordering::SeqCst), 0, "local commits must never fire onFoundElsewhere");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "local commits (incl. epoch transition) must never fire onFoundElsewhere"
+    );
     assert!(!store.changed_elsewhere().expect("changed_elsewhere after local"));
 
     // 2. External thread writes a `Tx::maintains()` commit -> must be ignored too.

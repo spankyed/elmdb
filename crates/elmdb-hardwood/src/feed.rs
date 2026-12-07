@@ -5,7 +5,7 @@
 //! - Inside a lazy `transact()` catch-up unit, `changed_since_*` strictly bounds its scan at
 //!   `<= BE(upper_seq)` so it never tracks the tail gap past the unit's snapshot `S`.
 //! - Never calls `Db::changes()` inside `Db::write` (uses `meta["feed_deleted_through"]` plus the
-//!   store's cached `known_trimmed_through` watermark).
+//!   store's monotonic cached `known_trimmed_through` watermark).
 
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Bound;
@@ -105,6 +105,9 @@ pub fn decode_feed_value(raw: &[u8]) -> Result<(bool, String), HardwoodError> {
         return Err(HardwoodError::Corrupted(format!("feed value too short ({} bytes)", raw.len())));
     }
     let flags = raw[0];
+    if flags != FLAG_CHANGED && flags != FLAG_DESTROYED {
+        return Err(HardwoodError::Corrupted(format!("invalid feed value flags 0x{flags:02x}")));
+    }
     let type_len = u16::from_le_bytes([raw[1], raw[2]]) as usize;
     if raw.len() != 3 + type_len {
         return Err(HardwoodError::Corrupted(format!(
@@ -116,13 +119,14 @@ pub fn decode_feed_value(raw: &[u8]) -> Result<(bool, String), HardwoodError> {
     let type_name = std::str::from_utf8(&raw[3..])
         .map_err(|e| HardwoodError::Corrupted(format!("invalid UTF-8 type_name in feed value: {e}")))?
         .to_owned();
-    Ok(((flags & FLAG_DESTROYED) != 0, type_name))
+    Ok((flags == FLAG_DESTROYED, type_name))
 }
 
 /// Records same-commit entity deltas into `TREE_FEED` keyed by `(BE(commit_seq), entity_id)`.
 ///
-/// Deduplicates multiple mutations to the same `entity_id` within one commit (`destroyed` wins if
-/// the entity is destroyed in the same commit).
+/// Deduplicates multiple mutations to the same `entity_id` within one commit using last-write-wins
+/// (so update-then-destroy records `destroyed = true`, while destroy-then-recreate in the same
+/// commit records `destroyed = false`).
 pub fn write_feed_entries_tx(
     tx: &mut Tx<'_>,
     commit_seq: Seq,
@@ -133,13 +137,7 @@ pub fn write_feed_entries_tx(
     }
     let mut dedup: BTreeMap<&str, (&str, bool)> = BTreeMap::new();
     for entry in entries {
-        dedup
-            .entry(entry.entity_id.as_str())
-            .and_modify(|(t, d)| {
-                *t = entry.type_name.as_str();
-                *d = *d || entry.destroyed;
-            })
-            .or_insert((entry.type_name.as_str(), entry.destroyed));
+        dedup.insert(entry.entity_id.as_str(), (entry.type_name.as_str(), entry.destroyed));
     }
     let count = dedup.len();
     for (entity_id, (type_name, destroyed)) in dedup {
@@ -186,6 +184,9 @@ fn position_is_pruned(position: &ChangedPosition, feed_deleted_through: Seq) -> 
 type KeyRange = (Bound<Vec<u8>>, Bound<Vec<u8>>);
 
 fn position_bounds(position: &ChangedPosition, upper_seq: Seq) -> Option<KeyRange> {
+    if position.sequence > upper_seq {
+        return None;
+    }
     let lower = match &position.key {
         Some(k) => Bound::Excluded(encode_feed_key(position.sequence, k)),
         None => {
@@ -197,9 +198,6 @@ fn position_bounds(position: &ChangedPosition, upper_seq: Seq) -> Option<KeyRang
         Some(next_u64) => Bound::Excluded(next_u64.to_be_bytes().to_vec()),
         None => Bound::Unbounded,
     };
-    if position.sequence > upper_seq {
-        return None;
-    }
     Some((lower, upper))
 }
 
@@ -240,7 +238,7 @@ pub fn changed_since_snap(
 /// Runs a bounded `changed_since` scan over `TREE_FEED` inside an open `Tx` (`<= BE(upper_seq)`).
 ///
 /// Never calls `Db::changes()` (avoids `RefCell<Hold>` double-borrow inside `Db::write`), relying
-/// on `meta["feed_deleted_through"]` and the store's cached `known_trimmed_through`.
+/// on `meta["feed_deleted_through"]` and the store's monotonic cached `known_trimmed_through`.
 pub fn changed_since_tx(
     tx: &mut Tx<'_>,
     types: &[&str],
@@ -282,13 +280,15 @@ fn scan_feed_bounded(
     limit: usize,
 ) -> Result<ChangedEntities, HardwoodError> {
     let type_set: HashSet<&str> = types.iter().copied().collect();
+    // Never rewind `next` below `position` when `position.sequence > upper_seq`.
+    let end_next = if position.sequence > upper_seq { position.clone() } else { ChangedPosition::at(upper_seq) };
     if type_set.is_empty() {
         return Ok(ChangedEntities {
             ids: Vec::new(),
             sequences: Vec::new(),
             destroyed: Vec::new(),
             done: true,
-            next: ChangedPosition::at(upper_seq),
+            next: end_next,
             complete: true,
         });
     }
@@ -298,7 +298,7 @@ fn scan_feed_bounded(
             sequences: Vec::new(),
             destroyed: Vec::new(),
             done: true,
-            next: ChangedPosition::at(upper_seq),
+            next: end_next,
             complete: true,
         });
     };
@@ -351,7 +351,7 @@ fn scan_feed_bounded(
         lower = Bound::Excluded(last_raw_key);
     }
 
-    Ok(ChangedEntities { ids, sequences, destroyed, done: true, next: ChangedPosition::at(upper_seq), complete: true })
+    Ok(ChangedEntities { ids, sequences, destroyed, done: true, next: end_next, complete: true })
 }
 
 /// Prunes all `TREE_FEED` entries strictly before `cursor_floor` (`< BE(cursor_floor)`) inside an
@@ -382,10 +382,36 @@ pub fn prune_feed_below_tx(tx: &mut Tx<'_>, cursor_floor: Seq) -> Result<Option<
     Ok(Some(highest_deleted_seq))
 }
 
+enum MaintPrunePlan {
+    /// Journal trimmed through at least `unretained_through`; prune all entries `<= unretained_through`
+    /// even if an abandoned cursor is still pinned inside the unretained range.
+    Unretained { through: Seq },
+    /// Zero active cursors & feed exceeded `unpinned_max_rows`; prune entries `< cutoff_exclusive`
+    /// only if zero active cursors still exist under the writer lock.
+    UnpinnedCap { cutoff_exclusive: Seq },
+}
+
+enum MaintTxErr {
+    NoOp,
+    Store(HardwoodError),
+}
+
+impl From<HardwoodError> for MaintTxErr {
+    fn from(err: HardwoodError) -> Self {
+        Self::Store(err)
+    }
+}
+
+impl From<hardwood::Error> for MaintTxErr {
+    fn from(err: hardwood::Error) -> Self {
+        Self::Store(HardwoodError::from(err))
+    }
+}
+
 impl HardwoodStore {
     /// Reads a bounded `changedSince` page outside `Db::write`, combining
     /// `meta["feed_deleted_through"]` with `hardwood`'s journal retention check (`Db::changes(P)`
-    /// cached via `known_retained_floor` / `known_trimmed_through`).
+    /// + monotonic `known_trimmed_through`).
     pub fn changed_since(
         &self,
         types: &[&str],
@@ -395,50 +421,54 @@ impl HardwoodStore {
         if limit == 0 {
             return Err(HardwoodError::InvalidArgument("changedSince limit must be > 0".to_owned()));
         }
-        // Check hardwood journal retention outside `Db::write` when `position.sequence` is non-zero
-        // and below our cached retained floor.
-        if position.sequence != Seq::NONE {
-            let retained = self.check_journal_retains(position.sequence)?;
-            if !retained {
-                return Ok(ChangedEntities {
-                    ids: Vec::new(),
-                    sequences: Vec::new(),
-                    destroyed: Vec::new(),
-                    done: true,
-                    next: position.clone(),
-                    complete: false,
-                });
-            }
+        // Check hardwood journal retention outside `Db::write` (including `Seq::NONE`, since
+        // `Hold::changes(Seq::NONE)` returns `None` once segment 0 is trimmed).
+        if !self.check_journal_retains(position.sequence)? {
+            return Ok(ChangedEntities {
+                ids: Vec::new(),
+                sequences: Vec::new(),
+                destroyed: Vec::new(),
+                done: true,
+                next: position.clone(),
+                complete: false,
+            });
         }
         let trimmed = self.known_trimmed_through();
         let (mut page, snap_seq) = self.read(|snap| {
-            // `snap` is already snapshot-isolated at `snap_seq`, so scanning up to `u64::MAX`
-            // never exposes rows beyond `snap_seq`; we then stamp `next.sequence = snap_seq`.
+            // `snap` is snapshot-isolated at `snap_seq`, so scanning up to `u64::MAX` never
+            // observes rows beyond `snap_seq`; we validate `position.sequence <= snap_seq` below.
             changed_since_snap(snap, types, position, u64_to_seq(u64::MAX), limit, trimmed)
         })?;
+        // If `position.sequence` is ahead of `snap_seq` (e.g., rolled back by crash recovery or
+        // fabricated from a lost epoch), signal `complete: false` instead of rewinding `next`.
+        if position.sequence > snap_seq {
+            return Ok(ChangedEntities {
+                ids: Vec::new(),
+                sequences: Vec::new(),
+                destroyed: Vec::new(),
+                done: true,
+                next: position.clone(),
+                complete: false,
+            });
+        }
         if page.complete && page.done && page.next.key.is_none() {
             page.next.sequence = snap_seq;
         }
         Ok(page)
     }
 
-    /// Checks whether `hardwood`'s retained journal still covers commits after `since`, using
-    /// per-handle cached watermarks so hot calls avoid scanning journal segments from disk.
+    /// Checks whether `hardwood`'s retained journal still covers commits after `since`, caching
+    /// only the strictly monotonic `known_trimmed_through` floor (and short-circuiting the
+    /// always-retained `since == committed()` case) so background checkpoint trims are never missed.
     pub(crate) fn check_journal_retains(&self, since: Seq) -> Result<bool, HardwoodError> {
-        if since == Seq::NONE {
-            return Ok(true);
-        }
         if self.known_trimmed_through().is_some_and(|t| since <= t) {
             return Ok(false);
         }
-        if self.known_retained_floor().is_some_and(|f| since >= f) {
+        if since == self.committed()? {
             return Ok(true);
         }
         match self.changes(since)? {
-            Some(_) => {
-                self.record_retained_floor(since);
-                Ok(true)
-            }
+            Some(_) => Ok(true),
             None => {
                 self.record_trimmed_through(since);
                 Ok(false)
@@ -447,67 +477,112 @@ impl HardwoodStore {
     }
 
     /// Part-2 maintenance pruner (`api-decisions.md` §14 item 4): removes `TREE_FEED` entries
-    /// whose commits have fallen behind `hardwood`'s retained journal (or exceeds
+    /// whose commits have fallen behind `hardwood`'s retained journal (or exceed
     /// `unpinned_max_rows` when zero active cursors exist) inside a **`Tx::maintains()`** write.
+    ///
+    /// Aborts cleanly without writing an empty commit if nothing can be pruned under the write lock.
     pub fn prune_unretained_feed_maint(&self, unpinned_max_rows: Option<u64>) -> Result<Option<Seq>, HardwoodError> {
-        // 1. Inspect oldest feed entry and active cursor count outside `Db::write`.
-        let ((oldest_opt, total_rows, has_active_cursors), _) = self.read(|snap| {
+        // 1. Inspect oldest/newest feed entry and active cursor state outside `Db::write`.
+        let ((oldest_opt, newest_opt, total_rows, has_active_cursors), _) = self.read(|snap| {
             let oldest = snap.scan(TREE_FEED, &(Bound::Unbounded, Bound::Unbounded), false, 1)?;
             let oldest_seq = match oldest.into_iter().next() {
                 Some((k, _)) => Some(decode_feed_key(&k)?.0),
                 None => None,
             };
+            let newest = snap.scan(TREE_FEED, &(Bound::Unbounded, Bound::Unbounded), true, 1)?;
+            let newest_seq = match newest.into_iter().next() {
+                Some((k, _)) => Some(decode_feed_key(&k)?.0),
+                None => None,
+            };
             let count = snap.count(TREE_FEED)?;
             let has_cursors = crate::cursors::min_active_cursor_pin_snap(snap)?.is_some();
-            Ok::<_, HardwoodError>((oldest_seq, count, has_cursors))
+            Ok::<_, HardwoodError>((oldest_seq, newest_seq, count, has_cursors))
         })?;
 
-        let Some(oldest_seq) = oldest_opt else {
+        let (Some(oldest_seq), Some(newest_seq)) = (oldest_opt, newest_opt) else {
             return Ok(None);
         };
 
-        // 2. Determine prune cutoff outside `Db::write` (so `self.changes()` never runs inside `write`).
-        let mut cutoff_exclusive: Option<Seq> = None;
-        if !self.check_journal_retains(oldest_seq)? {
-            // Find the oldest still-retained sequence from `known_retained_floor`, or prune the
-            // unretained `oldest_seq` prefix up to `oldest_seq + 1` (bounded step per maintenance pass).
-            let step_upper =
-                self.known_retained_floor().unwrap_or_else(|| u64_to_seq(seq_to_u64(oldest_seq).saturating_add(1)));
-            cutoff_exclusive = Some(step_upper);
+        // 2. Determine prune plan strictly outside `Db::write` (so `self.changes()` never runs inside `write`).
+        let plan = if !self.check_journal_retains(oldest_seq)? {
+            // Binary-search the highest feed row index whose `Seq` is proven unretained by `changes(seq) == None`
+            // so we prune the entire unretained prefix in one maintenance pass without ever evicting retained rows.
+            let mut lo = 0u64;
+            let mut hi = total_rows.saturating_sub(1);
+            let mut highest_unretained = oldest_seq;
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                let (mid_seq_opt, _) = self.read(|snap| match snap.select(TREE_FEED, mid)? {
+                    Some((k, _)) => Ok::<_, HardwoodError>(Some(decode_feed_key(&k)?.0)),
+                    None => Ok(None),
+                })?;
+                let Some(mid_seq) = mid_seq_opt else {
+                    hi = mid.saturating_sub(1);
+                    continue;
+                };
+                if !self.check_journal_retains(mid_seq)? {
+                    highest_unretained = highest_unretained.max(mid_seq);
+                    lo = mid;
+                } else {
+                    hi = mid.saturating_sub(1);
+                }
+            }
+            Some(MaintPrunePlan::Unretained { through: highest_unretained })
         } else if !has_active_cursors
             && let Some(max_rows) = unpinned_max_rows
             && total_rows > max_rows
         {
-            // Zero active cursors & feed exceeded safety cap: find the (total_rows - max_rows)-th key.
-            let drop_count = total_rows - max_rows;
-            let (pivot_opt, _) = self.read(|snap| {
-                let row = snap.select(TREE_FEED, drop_count)?;
-                match row {
+            let cutoff_exclusive = if max_rows == 0 {
+                u64_to_seq(seq_to_u64(newest_seq).saturating_add(1))
+            } else {
+                let drop_count = total_rows - max_rows;
+                let (pivot_opt, _) = self.read(|snap| match snap.select(TREE_FEED, drop_count)? {
                     Some((k, _)) => Ok::<_, HardwoodError>(Some(decode_feed_key(&k)?.0)),
                     None => Ok(None),
+                })?;
+                match pivot_opt {
+                    Some(pivot_seq) if pivot_seq > oldest_seq => pivot_seq,
+                    // If a single commit at `oldest_seq` has more rows than `max_rows`, drop `oldest_seq`.
+                    Some(_) => u64_to_seq(seq_to_u64(oldest_seq).saturating_add(1)),
+                    None => u64_to_seq(seq_to_u64(newest_seq).saturating_add(1)),
                 }
-            })?;
-            cutoff_exclusive = pivot_opt;
-        }
+            };
+            Some(MaintPrunePlan::UnpinnedCap { cutoff_exclusive })
+        } else {
+            None
+        };
 
-        let Some(cutoff) = cutoff_exclusive else {
+        let Some(plan) = plan else {
             return Ok(None);
         };
 
-        // 3. Apply prune inside a `Tx::maintains()` write (never wakes `onFoundElsewhere` or
-        //    spurious `WRITE_CONFLICT`s; TOCTOU-safe against concurrent `advanceCursor`).
-        let (pruned, _commit) = self.write(|tx| {
+        // 3. Apply prune inside a `Tx::maintains()` write; abort with `NoOp` if nothing is deleted
+        //    under the writer lock (zero spurious empty maintenance commits).
+        match self.write(|tx| {
             tx.maintains()?;
-            // Respect any active cursor if one was registered concurrently and is still retained.
-            let effective_cutoff = if !self.known_trimmed_through().is_some_and(|t| cutoff <= t)
-                && let Some(floor) = crate::cursors::min_active_cursor_pin_tx(tx)?
-            {
-                cutoff.min(floor)
-            } else {
-                cutoff
+            let effective_cutoff = match plan {
+                MaintPrunePlan::Unretained { through } => {
+                    // Entries `<= through` are already gone from hardwood's journal, so prune them
+                    // unconditionally even if an abandoned cursor is pinned at or below `through`.
+                    u64_to_seq(seq_to_u64(through).saturating_add(1))
+                }
+                MaintPrunePlan::UnpinnedCap { cutoff_exclusive } => {
+                    // Unpinned cap only applies when zero active cursors exist: abort if a cursor
+                    // was registered concurrently so we never evict rows retained for an active cursor.
+                    if crate::cursors::min_active_cursor_pin_tx(tx)?.is_some() {
+                        return Err(MaintTxErr::NoOp);
+                    }
+                    cutoff_exclusive
+                }
             };
-            prune_feed_below_tx(tx, effective_cutoff)
-        })?;
-        Ok(pruned)
+            match prune_feed_below_tx(tx, effective_cutoff)? {
+                Some(highest_deleted) => Ok(highest_deleted),
+                None => Err(MaintTxErr::NoOp),
+            }
+        }) {
+            Ok((pruned, _commit)) => Ok(Some(pruned)),
+            Err(MaintTxErr::NoOp) => Ok(None),
+            Err(MaintTxErr::Store(err)) => Err(err),
+        }
     }
 }
