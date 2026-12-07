@@ -148,8 +148,8 @@ interface CursorAdmin {
 }
 
 interface DurabilityAdmin {
-  durable(seq: number): 'durable' | 'notYet' | 'lost';
-  waitDurable(seq: number): 'durable' | 'lost';
+  durable(seq: number): 'durable' | 'not_yet' | 'lost';
+  waitDurable(seq: number): Promise<'durable' | 'lost'>;
 }
 
 interface ElsewhereAdmin {
@@ -1543,7 +1543,7 @@ describe('apack contract: open report and unreadable files (apack-host/src/datab
 
   owed(
     'populates openReport.restored.sequence with recovered commit sequence on torn hardwood journal tail and clears restored after a shorter subsequent write + clean close (api-decisions.md §4)',
-    () => {
+    async () => {
       const snapshotSegments = (dbDir: string): Map<string, Buffer> => {
         const out = new Map<string, Buffer>();
         for (const name of fs.readdirSync(dbDir).filter((n) => HARDWOOD_JOURNAL_RE.test(n)).sort()) {
@@ -1569,15 +1569,17 @@ describe('apack contract: open report and unreadable files (apack-host/src/datab
       const db1 = openDatabase({ path: dir, schema: apackContractSchema });
       openedDbs.push(db1);
       const eng1 = createEarsEngine({ database: db1 });
-      const durableReceipt = eng1.transactWithReceipt(
-        () => {
-          eng1.create('Note', { title: 'Durable' }, 'Note-durable');
-        },
-        { waitDurable: true },
-      );
-      expect(durableReceipt.durable).toBe(true);
+      const durableReceipt = eng1.transactWithReceipt(() => {
+        eng1.create('Note', { title: 'Durable' }, 'Note-durable');
+      });
       expect(typeof durableReceipt.seq).toBe('number');
       const durableSeq = durableReceipt.seq as number;
+      const waitDurable = requireMethod<DurabilityAdmin['waitDurable']>(
+        eng1.admin,
+        'waitDurable',
+        'callers wait for commit durability asynchronously via admin.waitDurable(seq)',
+      );
+      expect(await waitDurable(durableSeq)).toBe('durable');
 
       // Hardwood pre-allocates `journal-{number:016x}` segments filled with trailing zeros past `tail`
       // (`crates/kernel/src/journal.rs`, `make`). Walk the exact `u32` LE record lengths in the live
@@ -2076,7 +2078,7 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
     expect(engine.admin.getSchema().types?.['ValidSiblingShouldRollback']).toBeUndefined();
   });
 
-  it('exposes transactWithReceipt returning { value, seq, durable } with null seq on zero-write units (api-decisions.md §2)', () => {
+  it('exposes transactWithReceipt returning { value, seq, readSeq, durable } with null seq on zero-write units (api-decisions.md §2)', async () => {
     const handle = temps.open({ schema: apackContractSchema, durability: 'grouped' });
     const engine = createEarsEngine({ database: handle.database });
 
@@ -2084,13 +2086,15 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
     const { transact, transactWithReceipt } = engine;
     expect(transact(() => 7)).toBe(7);
 
-    // Zero-write outer unit: seq === null, durable === true.
-    const roReceipt = transactWithReceipt(() => engine.get('Note-missing'));
-    expect(roReceipt.value).toBeNull();
-    expect(roReceipt.seq).toBeNull();
-    expect(roReceipt.durable).toBe(true);
+    // Sync initial schema commit so baseline readSeq is durable.
+    await engine.admin.syncAsync();
+    const baseSeq = engine.lastCommit();
 
-    // Outer unit whose only write happened in a rolled-back nested savepoint: seq === null, durable === true.
+    // Zero-write outer unit: seq === null, readSeq === baseSeq, durable === true once baseSeq is durable.
+    const roReceipt = transactWithReceipt(() => engine.get('Note-missing'));
+    expect(roReceipt).toEqual({ value: null, seq: null, readSeq: baseSeq, durable: true });
+
+    // Outer unit whose only write happened in a rolled-back nested savepoint: seq === null, readSeq === baseSeq, durable === true.
     const rolledOnly = transactWithReceipt(() => {
       try {
         transactWithReceipt(() => {
@@ -2102,50 +2106,60 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
       }
       return 'clean';
     });
-    expect(rolledOnly).toEqual({ value: 'clean', seq: null, durable: true });
+    expect(rolledOnly).toEqual({ value: 'clean', seq: null, readSeq: baseSeq, durable: true });
     expect(engine.get('Note-rolled')).toBeNull();
 
-    // Grouped durability without waitDurable reports durable: false; with waitDurable: true seals durably.
+    // Grouped durability returns durable: false immediately (JS thread never blocks on sync).
     const unsynced = transactWithReceipt(() => {
       engine.create('Note', { title: 'Grouped' }, 'Note-g1');
       return 'grouped';
     });
     expect(unsynced.value).toBe('grouped');
     expect(typeof unsynced.seq).toBe('number');
+    expect(unsynced.readSeq).toBe(baseSeq);
     expect(unsynced.durable).toBe(false);
 
-    const synced = transactWithReceipt(
-      () => {
-        // Nested transactWithReceipt returns seq: null, durable: false (uncommitted) and rejects waitDurable: true.
-        const inner = transactWithReceipt(() => {
-          engine.create('Note', { title: 'Inner' }, 'Note-inner');
-          return 'in';
-        });
-        expect(inner).toEqual({ value: 'in', seq: null, durable: false });
-        expect(() =>
-          transactWithReceipt(() => engine.create('Note', { title: 'Bad' }, 'Note-bad'), { waitDurable: true }),
-        ).toThrow(expect.objectContaining({ code: 'INVALID_ARGUMENT' }));
-        engine.create('Note', { title: 'Durable' }, 'Note-d1');
-        return 'ok';
-      },
-      { waitDurable: true },
-    );
-    expect(synced.value).toBe('ok');
-    expect(typeof synced.seq).toBe('number');
-    expect(synced.durable).toBe(true);
+    // A zero-write unit reading an unsynced grouped commit reports readSeq === unsynced.seq and durable: false!
+    const roUnsynced = transactWithReceipt(() => engine.get('Note-g1'));
+    expect(roUnsynced.seq).toBeNull();
+    expect(roUnsynced.readSeq).toBe(unsynced.seq);
+    expect(roUnsynced.durable).toBe(false);
 
-    // Unsafe durability never lies durable: true on a writing unit, even if waitDurable: true is passed.
+    // Nested transactWithReceipt returns seq: null, outer readSeq, durable: false (uncommitted).
+    const outer = transactWithReceipt(() => {
+      const inner = transactWithReceipt(() => {
+        engine.create('Note', { title: 'Inner' }, 'Note-inner');
+        return 'in';
+      });
+      expect(inner).toEqual({ value: 'in', seq: null, readSeq: unsynced.seq, durable: false });
+      engine.create('Note', { title: 'Outer' }, 'Note-d1');
+      return 'ok';
+    });
+    expect(outer.value).toBe('ok');
+    expect(typeof outer.seq).toBe('number');
+    expect(outer.readSeq).toBe(unsynced.seq);
+    expect(outer.durable).toBe(false);
+
+    // After async sync seals commits, a subsequent zero-write read reports durable: true.
+    await engine.admin.syncAsync();
+    const roSynced = transactWithReceipt(() => engine.get('Note-d1'));
+    expect(roSynced.seq).toBeNull();
+    expect(roSynced.readSeq).toBe(outer.seq);
+    expect(roSynced.durable).toBe(true);
+
+    // Unsafe durability never lies durable: true on a writing or post-write zero-write unit.
     const unsafeHandle = temps.open({ schema: apackContractSchema, durability: 'unsafe' });
     const unsafeEngine = createEarsEngine({ database: unsafeHandle.database });
-    const unsafeReceipt = unsafeEngine.transactWithReceipt(
-      () => {
-        unsafeEngine.create('Note', { title: 'Unsafe' }, 'Note-u1');
-        return 1;
-      },
-      { waitDurable: true },
-    );
+    const unsafeReceipt = unsafeEngine.transactWithReceipt(() => {
+      unsafeEngine.create('Note', { title: 'Unsafe' }, 'Note-u1');
+      return 1;
+    });
     expect(typeof unsafeReceipt.seq).toBe('number');
     expect(unsafeReceipt.durable).toBe(false);
+    const unsafeRo = unsafeEngine.transactWithReceipt(() => unsafeEngine.get('Note-u1'));
+    expect(unsafeRo.seq).toBeNull();
+    expect(unsafeRo.readSeq).toBe(unsafeReceipt.seq);
+    expect(unsafeRo.durable).toBe(false);
   });
 
   it('removes provisional pendingCommitSeq from engine, database, and TypedEars in favor of transactWithReceipt (api-decisions.md §2, §11)', () => {
@@ -2291,8 +2305,8 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
   );
 
   owed(
-    'exposes hardwood admin.durable(seq) and admin.waitDurable(seq) status checks (api-decisions.md §2)',
-    () => {
+    'exposes hardwood admin.durable(seq) and async admin.waitDurable(seq) status checks (api-decisions.md §2)',
+    async () => {
       const handle = temps.open({ schema: apackContractSchema });
       const engine = createEarsEngine({ database: handle.database });
 
@@ -2304,12 +2318,12 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
       const waitDurable = requireMethod<DurabilityAdmin['waitDurable']>(
         engine.admin,
         'waitDurable',
-        'callers wait for commit durability via admin.waitDurable(seq)',
+        'callers wait asynchronously for commit durability via admin.waitDurable(seq)',
       );
 
       engine.create('Note', { title: 'Check durable' }, 'Note-dur-1');
       const seq = engine.admin.stats().commitSeq;
-      expect(waitDurable(seq)).toBe('durable');
+      expect(await waitDurable(seq)).toBe('durable');
       expect(durable(seq)).toBe('durable');
     },
   );

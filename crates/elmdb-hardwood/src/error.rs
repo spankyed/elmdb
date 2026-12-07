@@ -76,6 +76,15 @@ pub enum HardwoodError {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
+    /// Sequence epoch reached or exceeded `2^21` (`MAX_JS_SAFE_EPOCH + 1`), where packed
+    /// `(epoch << 32) | place` would exceed JavaScript `Number.MAX_SAFE_INTEGER` (`2^53 - 1`).
+    #[error("sequence epoch {epoch} exceeds JavaScript safe-integer bound (max epoch 2097151)")]
+    SequenceRangeExceeded { epoch: u32 },
+
+    /// Database handle was closed before the operation or durability wait completed.
+    #[error("hardwood store handle is closed")]
+    Closed,
+
     /// Underlying OS I/O error (preserves OS errno and message when originating from `std::fs`).
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -198,6 +207,10 @@ impl From<HardwoodError> for StorageError {
                 StorageError::InvalidState(format!("staged value length mismatch (staged={staged}, written={written})"))
             }
             HardwoodError::InvalidArgument(msg) => StorageError::InvalidState(msg),
+            HardwoodError::SequenceRangeExceeded { epoch } => StorageError::InvalidState(format!(
+                "RESOURCE_LIMIT: sequence epoch {epoch} exceeds JavaScript Number.MAX_SAFE_INTEGER bound"
+            )),
+            HardwoodError::Closed => StorageError::InvalidState("CLOSED".to_owned()),
             HardwoodError::Door(door_err) => StorageError::InvalidState(door_err.to_string()),
         }
     }

@@ -112,8 +112,9 @@ export async function exerciseBinding(dir: string, schema: Schema, spec: QuerySp
   const edges: RelationRow[] = db.getEdges('id', undefined, undefined, 'target');
   const lc: number = db.lastCommit();
   const inUnit: boolean = db.inUnit();
-  const receipt = db.transactWithReceipt(() => 'ok', { waitDurable: true });
-  void [declared, fieldVal, lc, inUnit, receipt];
+  const receipt = db.transactWithReceipt(() => 'ok', { runBeforeCommit: true });
+  const readSeq: number = receipt.readSeq;
+  void [declared, fieldVal, lc, inUnit, receipt, readSeq];
   const answer: QueryAnswer = db.query(spec);
   const asyncAnswer: QueryAnswer = await db.queryAsync(spec);
   const checked: CheckReport = db.check();

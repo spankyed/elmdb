@@ -164,11 +164,41 @@ pub fn validate_tree_name(tree: &[u8]) -> Result<(), HardwoodError> {
     Ok(())
 }
 
+/// Maximum `hardwood::Seq` epoch representable without rounding in an IEEE-754 JavaScript `number`
+/// (`(epoch << 32) | u32::MAX <= Number.MAX_SAFE_INTEGER = 2^53 - 1`, i.e. `epoch < 2^21`).
+pub const MAX_JS_SAFE_EPOCH: u32 = (1u32 << 21) - 1;
+
+/// Maximum packed `u64` sequence exact in an IEEE-754 JavaScript `number` (`2^53 - 1`).
+pub const MAX_JS_SAFE_SEQ_U64: u64 = (1u64 << 53) - 1;
+
 /// Converts a `hardwood::Seq` to its monotonic `u64` representation `(epoch << 32) | place`.
 #[inline]
 #[must_use]
 pub const fn seq_to_u64(seq: Seq) -> u64 {
     ((seq.epoch() as u64) << 32) | (seq.place() as u64)
+}
+
+/// Converts a `hardwood::Seq` to a JavaScript-safe integer (`<= 2^53 - 1`, `epoch < 2^21`).
+///
+/// Fails closed with [`HardwoodError::SequenceRangeExceeded`] instead of handing JavaScript a
+/// rounded `f64` sequence number.
+#[inline]
+pub fn seq_to_js_safe(seq: Seq) -> Result<u64, HardwoodError> {
+    if seq.epoch() > MAX_JS_SAFE_EPOCH {
+        return Err(HardwoodError::SequenceRangeExceeded { epoch: seq.epoch() });
+    }
+    Ok(seq_to_u64(seq))
+}
+
+/// Validates a JavaScript-safe integer (`<= 2^53 - 1`) and reconstructs a `hardwood::Seq`.
+#[inline]
+pub fn js_safe_to_seq(raw: u64) -> Result<Seq, HardwoodError> {
+    if raw > MAX_JS_SAFE_SEQ_U64 {
+        return Err(HardwoodError::InvalidArgument(format!(
+            "sequence {raw} exceeds JavaScript safe-integer bound ({MAX_JS_SAFE_SEQ_U64})"
+        )));
+    }
+    Ok(u64_to_seq(raw))
 }
 
 /// Reconstructs a `hardwood::Seq` from `(epoch << 32) | place`.

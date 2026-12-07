@@ -840,6 +840,8 @@ export interface TransactReceipt<T = unknown> {
     // (undocumented)
     readonly durable: boolean;
     // (undocumented)
+    readonly readSeq: number;
+    // (undocumented)
     readonly seq: number | null;
     // (undocumented)
     readonly value: T;

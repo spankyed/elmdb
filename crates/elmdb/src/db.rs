@@ -76,6 +76,8 @@ impl Default for TransactOptions {
 pub struct ScopedTransactReceipt<R> {
     pub value: R,
     pub seq: Option<u64>,
+    /// Exact snapshot sequence read by this unit (for zero-write durability gating: `seq.unwrap_or(read_seq)`).
+    pub read_seq: u64,
     pub durable: bool,
 }
 
@@ -673,7 +675,7 @@ impl Database {
     }
 
     /// Executes `f` inside an atomic transaction (or nested savepoint) and returns a deterministic
-    /// post-commit receipt `{ value, seq, durable }`.
+    /// post-commit receipt `{ value, seq, read_seq, durable }`.
     pub fn transact_scoped_receipt<R>(
         &self,
         opts: TransactOptions,
@@ -690,8 +692,8 @@ impl Database {
                 ));
             }
             let (result, _) = self.transact_scoped_with_receipt(&eng, opts, f);
-            let (value, _) = result?;
-            return Ok(ScopedTransactReceipt { value, seq: None, durable: false });
+            let (value, read_seq, _) = result?;
+            return Ok(ScopedTransactReceipt { value, seq: None, read_seq, durable: false });
         }
         let mode = eng.gate().mode();
         let op = crate::diagnostics::Op::transact(mode);
@@ -704,23 +706,35 @@ impl Database {
                 eng.gate().grow_map(Some(info.map_size_before.saturating_mul(2)))?;
                 op.record_growth();
             }
-            let (value, meta) = result?;
+            let (value, read_seq, meta) = result?;
             match meta {
-                None => Ok(ScopedTransactReceipt { value, seq: None, durable: true }),
-                Some((seq, _commit_receipt, durable)) => Ok(ScopedTransactReceipt { value, seq: Some(seq), durable }),
+                None => {
+                    let durable = if read_seq == 0 {
+                        true
+                    } else if mode == DurabilityMode::Unsafe {
+                        false
+                    } else {
+                        !eng.gate().has_unsynced_commits().map_err(ElmdbError::from)?
+                    };
+                    Ok(ScopedTransactReceipt { value, seq: None, read_seq, durable })
+                }
+                Some((seq, _commit_receipt, durable)) => {
+                    Ok(ScopedTransactReceipt { value, seq: Some(seq), read_seq, durable })
+                }
             }
         });
         op.ended(res)
     }
 
+    #[allow(clippy::type_complexity)]
     fn transact_scoped_with_receipt<R>(
         &self,
         eng: &OpGuard<'_>,
         opts: TransactOptions,
         f: impl FnOnce() -> Result<R>,
-    ) -> (Result<(R, Option<ScopedCommitMeta>)>, Option<MapFullGrowInfo>) {
+    ) -> (Result<(R, u64, Option<ScopedCommitMeta>)>, Option<MapFullGrowInfo>) {
         if self.has_active_txn() {
-            let sp_depth = match ACTIVE_TXNS.with(|m| -> Result<u32> {
+            let (sp_depth, outer_read_seq) = match ACTIVE_TXNS.with(|m| -> Result<(u32, u64)> {
                 let mut map = m.try_borrow_mut().map_err(|_| {
                     ElmdbError::new(
                         ErrorCode::InvalidArgument,
@@ -730,6 +744,7 @@ impl Database {
                 let slot = map
                     .get_mut(&self.id)
                     .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "expected active transaction"))?;
+                let outer_read_seq = slot.commit_seq.unwrap_or(0).saturating_sub(1);
                 let depth_res = {
                     let ctx = slot.ctx.as_mut().ok_or_else(|| {
                         ElmdbError::new(
@@ -741,9 +756,9 @@ impl Database {
                 };
                 let depth = slot.record_result(depth_res)?;
                 slot.depth += 1;
-                Ok(depth)
+                Ok((depth, outer_read_seq))
             }) {
-                Ok(d) => d,
+                Ok(pair) => pair,
                 Err(err) => return (Err(err), None),
             };
 
@@ -789,7 +804,7 @@ impl Database {
                         slot.depth = slot.depth.saturating_sub(1);
                         commit_res
                     });
-                    (commit_res.map(|()| (val, None)), None)
+                    (commit_res.map(|()| (val, outer_read_seq, None)), None)
                 }
                 Err(err) => {
                     ACTIVE_TXNS.with(|m| {
@@ -813,10 +828,11 @@ impl Database {
         let mut map_size_before = eng.gate().map_size();
         let mut saw_map_full = false;
         let mut hooks_invoked = false;
-        let result = (|| -> Result<(R, Option<ScopedCommitMeta>)> {
+        let result = (|| -> Result<(R, u64, Option<ScopedCommitMeta>)> {
             let ctx = eng.arc().begin_owned_txn()?;
             map_size_before = eng.gate().map_size();
             let commit_seq = ctx.commit_seq();
+            let read_seq = commit_seq.saturating_sub(1);
             ACTIVE_TXNS.with(|m| {
                 m.borrow_mut().insert(
                     self.id,
@@ -881,7 +897,7 @@ impl Database {
                 }
                 None => None,
             };
-            Ok((value, out_meta))
+            Ok((value, read_seq, out_meta))
         })();
         let map_full = match &result {
             Err(err) if err.is_map_full() || saw_map_full => Some(MapFullGrowInfo { map_size_before, hooks_invoked }),
@@ -1033,7 +1049,7 @@ impl Database {
         // the exact committed `(commit_seq, CommitReceipt)` (never a phantom seq on empty/no-op batches!).
         // Retries automatically strictly on LMDB `MDB_MAP_FULL` by doubling `map_size` once per attempt under
         // L2 `MapGate::write()` (avoiding redundant Grouped fsync pairs).
-        let (created_ids, committed) = 'retry: {
+        let (created_ids, _read_seq, committed) = 'retry: {
             for attempt in 0..=8 {
                 match self.transact_scoped_with_receipt(eng, TransactOptions::default(), || {
                     self.with_active_ctx_mut(|ctx| ctx.exec_batch_and_flush(ops))
@@ -2113,7 +2129,7 @@ impl Database {
                     Ok(count)
                 })
             }) {
-                (Ok((count, _)), _) => return Ok(count),
+                (Ok((count, _, _)), _) => return Ok(count),
                 (Err(err), Some(info)) if err.is_map_full() => {
                     let target = info.map_size_before.saturating_mul(2);
                     eng.gate().grow_map(Some(target))?;

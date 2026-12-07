@@ -54,9 +54,9 @@ export declare class Database {
   transact(callback: () => unknown, options?: TransactOptions | undefined | null): unknown
   /**
    * Executes a strictly-synchronous callback inside a write transaction (or native savepoint when nested)
-   * and returns a deterministic post-commit receipt `{ value, seq, durable }`.
+   * and returns a deterministic post-commit receipt `{ value, seq, readSeq, durable }`.
    */
-  transactWithReceipt(callback: () => unknown, options?: TransactOptions | undefined | null): { readonly value: unknown; readonly seq: number | null; readonly durable: boolean }
+  transactWithReceipt(callback: () => unknown, options?: TransactOptions | undefined | null): { readonly value: unknown; readonly seq: number | null; readonly readSeq: number; readonly durable: boolean }
   /** Returns `true` when currently inside an active `transact()` or `beforeCommit` unit on this handle. */
   inUnit(): boolean
   /** Returns the newest committed sequence number in O(1) without computing full `DatabaseStats`. */
@@ -154,12 +154,15 @@ export interface OpenOptions {
   groupCommitIntervalMs?: number
 }
 
-/** Options for `Database.transact` and `Database.transactWithReceipt`. */
+/**
+ * Options for `Database.transact` and `Database.transactWithReceipt`.
+ *
+ * Blocking `waitDurable` is intentionally omitted from the Node binding (`apack-state#187` §4):
+ * JavaScript callers never block the JS thread on a sync and instead `await admin.waitDurable(...)`.
+ */
 export interface TransactOptions {
   /** Whether registered `beforeCommit` hooks run when the outermost transaction commits (default `true`). */
   runBeforeCommit?: boolean
-  /** When `true`, ensures the committed transaction is synced durably before returning (default `false`). */
-  waitDurable?: boolean
 }
 
 /** Watch throttling & delivery mode policy for `registerWatch`. */
