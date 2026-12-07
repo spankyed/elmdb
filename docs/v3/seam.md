@@ -40,8 +40,8 @@ The storage primitives below are present on `hardwood` `master` at `82f2845` (in
 ### 2.2 Transactions, Savepoints, and Durability
 - **Write transactions:** `Db::write(|tx| ...)` returns `Result<(T, Commit), E>` (with `Commit { seq }`).
 - **Nested savepoints:** `Tx::unit(|tx| ...)` replaces `SavepointGuard` / `with_savepoint` (nested `transact()` and `beforeCommit` hook rollback).
-- **Durability outside the writer lock:** `Db::durable(seq) -> Result<Durability, Error>` (`Durable` / `NotYet` / `Lost`) and `Db::wait_durable(seq) -> Result<Durability, Error>` replace `DurabilityMode::{Strict, Grouped, Unsafe}`, `GroupCommitQueue`, and the `synced.v2` sidecar.
-  - `Database` surfaces `{ seq, durable }` on commit, exposes `admin.durable(seq)` / `admin.waitDurable(seq)`, and supports `transact(fn, { waitDurable: true })` ([api-decisions.md](api-decisions.md) §2).
+- **Durability outside the writer lock (`spankyed/apack-state#187` §4):** `Db::durable(seq) -> Result<Durability, Error>` (`Durable` / `NotYet` / `Lost`) and `Db::wait_durable(seq) -> Result<Durability, Error>` replace `DurabilityMode::{Strict, Grouped, Unsafe}`, `GroupCommitQueue`, and the `synced.v2` sidecar.
+  - `Database` surfaces `{ value, seq, readSeq, durable }` on `transactWithReceipt` (with `readSeq` = exact snapshot root sequence per `hardwood/docs/design.md:116`, JS safe-integer guard `epoch < 2^21`, blocking `waitDurable` kept in Rust only and removed from JS `TransactOptions`), exposes read-only `admin.durable(seq): 'durable' | 'not_yet' | 'lost'` (re-attaches on `Expired` only; returns `'not_yet'` on `Poisoned` without syncing), and exposes async `admin.waitDurable(seq): Promise<'durable' | 'lost'>` backed by a lazy per-database coalescing `DurabilityWorker` in `crates/elmdb-hardwood` (≤ 2 syncs per waiter, rejects on unknown/refusal, clean-close final sync then `CLOSED` for leftovers) ([api-decisions.md](api-decisions.md) §2).
   - `Db::checkpoint_failed()` surfaces background checkpoint errors to health/diagnostics.
 
 ### 2.3 Tracked Reads, Live Watches, and Cross-Process Wake
@@ -158,10 +158,10 @@ Items below remain open ahead of stage 5 (tracked in [spankyed/hardwood#204](htt
 1. **Distinct header / unreadable errors (`api-decisions.md` §4):** Propagate `Malformed::NotADataFile` (`NOT_A_DATABASE`), `Malformed::UnknownVersion` (`WRONG_FORMAT`), and `Malformed::Checksum` / `TooShort` / `PageSize` / identity mismatch (`CORRUPTED`) from `Db::open` without falling through to `Hold::make`.
 2. **Test-only `feed_cap` option (`api-decisions.md` §5, §14):** Expose `Hold::set_feed_cap(segments)` via a test-only open option (`unsafeTestFeedCapSegments`) so `changedSince` `complete: false` can be exercised without writing 64 full journal segments.
 3. **Named test-only no-sync mode (`api-decisions.md` §5):** Expose an explicitly named test-only no-sync open option (`unsafeTestNoSync`) per `hardwood/docs/design.md` (*"Principles"*, rule 5).
-4. **Door edge cases surfaced during Slices 1–3:**
-   - `Db::durable(seq)` does not call `mend()` on `Expired`/`Poisoned` (unlike `wait_durable`, `read`, `write`, `changes`).
+4. **Door edge cases surfaced during Slices 1–3 & `apack-state#187` §4:**
+   - `Db::durable(seq)` should re-attach on `Expired` only and answer `NotYet` on `Poisoned` without calling `Hold::recover()` (because recovery syncs and `admin.durable(seq)` must never sync on the JS thread; actual recovery is driven by the off-thread `waitDurable` worker; on `82f2845`, `HardwoodStore::durable` returns `NotYet` immediately on `Poisoned`, though a narrow `Expired -> Poisoned` TOCTOU window during its `Db::read` re-attach workaround can still hit `Hold::open`'s recovery until `hardwood` fixes `Db::durable`).
    - `Hold::durable(Seq::NONE)` returns `NotYet` on a fresh DB and `Lost` after reopen + epoch-2 commit instead of `Durable`.
-   - `Snap::seq()` (alongside stage-5 `Tx::seq()`) so read snapshots can derive an exact race-free generation (`txnid` / `CsrCacheKey`) under cross-process commits.
+   - `Snap::seq()` (alongside stage-5 `Tx::seq()`) returning the exact root snapshot sequence (`hardwood/docs/design.md:116`, not the reader slot floor) so read-only units and CSR caches derive an exact race-free `readSeq` / `txnid`.
 
 ---
 

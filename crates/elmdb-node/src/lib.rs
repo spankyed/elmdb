@@ -1773,12 +1773,23 @@ pub struct NextDueWatch {
 }
 
 /// Options for `Database.transact` and `Database.transactWithReceipt`.
+///
+/// Blocking `waitDurable` is intentionally omitted from the Node binding (`apack-state#187` §4):
+/// JavaScript callers never block the JS thread on a sync and instead `await admin.waitDurable(...)`.
 #[napi(object)]
 pub struct TransactOptions {
     /// Whether registered `beforeCommit` hooks run when the outermost transaction commits (default `true`).
     pub run_before_commit: Option<bool>,
-    /// When `true`, ensures the committed transaction is synced durably before returning (default `false`).
-    pub wait_durable: Option<bool>,
+}
+
+fn js_safe_seq_f64(seq: u64) -> std::result::Result<f64, ElmdbError> {
+    if seq > MAX_SAFE_JS_U64 {
+        return Err(ElmdbError::new(
+            ErrorCode::ResourceLimit,
+            format!("commit sequence {seq} exceeds JavaScript Number.MAX_SAFE_INTEGER ({MAX_SAFE_JS_U64})"),
+        ));
+    }
+    Ok(seq as f64)
 }
 
 fn take_pending_exception(raw_env: napi::sys::napi_env) -> Option<napi::sys::napi_value> {
@@ -2281,8 +2292,10 @@ impl Database {
     }
 
     /// Executes a strictly-synchronous callback inside a write transaction (or native savepoint when nested)
-    /// and returns a deterministic post-commit receipt `{ value, seq, durable }`.
-    #[napi(ts_return_type = "{ readonly value: unknown; readonly seq: number | null; readonly durable: boolean }")]
+    /// and returns a deterministic post-commit receipt `{ value, seq, readSeq, durable }`.
+    #[napi(
+        ts_return_type = "{ readonly value: unknown; readonly seq: number | null; readonly readSeq: number; readonly durable: boolean }"
+    )]
     pub fn transact_with_receipt(
         &self,
         env: Env,
@@ -2303,7 +2316,7 @@ impl Database {
         self.health.guarded_raw(env, label, || {
             let opts = EngineTransactOptions {
                 run_before_commit: options.as_ref().and_then(|o| o.run_before_commit).unwrap_or(true),
-                wait_durable: options.as_ref().and_then(|o| o.wait_durable).unwrap_or(false),
+                wait_durable: false,
             };
             let raw_env = env.raw();
             let raw_fn = callback.raw();
@@ -2360,10 +2373,17 @@ impl Database {
                     let obj = raw_obj(raw_env)?;
                     set_own_prop_utf8(raw_env, obj, "value", receipt.value.raw())?;
                     let seq_val = match receipt.seq {
-                        Some(s) => raw_f64(raw_env, s as f64)?,
+                        Some(s) => {
+                            let f = js_safe_seq_f64(s)
+                                .map_err(|e| napi::Error::from(JsError::from(to_js(e)).into_unknown(*env)))?;
+                            raw_f64(raw_env, f)?
+                        }
                         None => raw_null(raw_env)?,
                     };
+                    let read_seq_f = js_safe_seq_f64(receipt.read_seq)
+                        .map_err(|e| napi::Error::from(JsError::from(to_js(e)).into_unknown(*env)))?;
                     set_own_prop_utf8(raw_env, obj, "seq", seq_val)?;
+                    set_own_prop_utf8(raw_env, obj, "readSeq", raw_f64(raw_env, read_seq_f)?)?;
                     set_own_prop_utf8(raw_env, obj, "durable", raw_bool(raw_env, receipt.durable)?)?;
                     // SAFETY: `obj` is a freshly constructed JS object in `raw_env`.
                     unsafe { Unknown::from_napi_value(raw_env, obj) }
@@ -2398,7 +2418,7 @@ impl Database {
     pub fn last_commit(&self) -> Result<f64, Code> {
         self.health.guarded("Database.lastCommit", || {
             let seq = self.inner.last_commit().map_err(to_js)?;
-            counter_to_js_safe(seq)
+            js_safe_seq_f64(seq).map_err(to_js)
         })
     }
 

@@ -59,6 +59,7 @@ export interface CommitDelta {
 export interface TransactReceipt<T = unknown> {
   readonly value: T;
   readonly seq: number | null;
+  readonly readSeq: number;
   readonly durable: boolean;
 }
 

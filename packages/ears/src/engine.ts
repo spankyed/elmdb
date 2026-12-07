@@ -141,8 +141,9 @@ export interface EarsEngine {
    */
   transact<T>(fn: () => T, opts?: TransactOptions): T;
   /**
-   * Executes `fn` inside a transaction (or nested savepoint) and returns `{ value, seq, durable }`,
-   * where `seq` is the exact committed sequence (`null` on zero-write units or nested savepoints).
+   * Executes `fn` inside a transaction (or nested savepoint) and returns `{ value, seq, readSeq, durable }`,
+   * where `seq` is the exact committed sequence (`null` on zero-write units or nested savepoints) and
+   * `readSeq` is the exact snapshot sequence read by the unit (durability barrier: `seq ?? readSeq`).
    */
   transactWithReceipt<T>(fn: () => T, opts?: TransactOptions): TransactReceipt<T>;
   /** Returns the newest committed sequence number in O(1) without allocating full `DatabaseStats`. */

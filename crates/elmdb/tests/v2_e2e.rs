@@ -5772,11 +5772,19 @@ fn v3_option_a_upsert_declare_receipt_last_commit_get_field_and_target_edges() {
     // Clean open has restored == None.
     assert!(db.open_report().restored.is_none());
 
-    // Zero-write transact_scoped_receipt returns seq = None, durable = true.
+    // Zero-write transact_scoped_receipt returns seq = None, read_seq = seq0, and honest durable
+    // status for `read_seq` (false while set_schema is unsynced in Grouped mode, true after sync).
     let seq0 = db.last_commit().unwrap();
+    let ro_unsynced = db.transact_scoped_receipt(elmdb::TransactOptions::default(), || Ok(42u32)).unwrap();
+    assert_eq!(ro_unsynced.value, 42);
+    assert_eq!(ro_unsynced.seq, None);
+    assert_eq!(ro_unsynced.read_seq, seq0);
+    assert!(!ro_unsynced.durable);
+    db.sync().unwrap();
     let ro = db.transact_scoped_receipt(elmdb::TransactOptions::default(), || Ok(42u32)).unwrap();
     assert_eq!(ro.value, 42);
     assert_eq!(ro.seq, None);
+    assert_eq!(ro.read_seq, seq0);
     assert!(ro.durable);
     assert_eq!(db.last_commit().unwrap(), seq0);
     assert!(!db.in_unit());

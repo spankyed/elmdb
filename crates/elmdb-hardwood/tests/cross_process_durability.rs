@@ -294,7 +294,7 @@ fn cross_process_recovery_between_commit_and_durable_ask_reports_exact_durabilit
 }
 
 #[test]
-fn unrecovered_poisoned_session_mends_directly_on_durable_and_wait_durable() {
+fn unrecovered_poisoned_session_returns_not_yet_on_durable_without_syncing_and_recovers_on_wait_durable() {
     let dir = tempdir().expect("tempdir");
     let store = HardwoodStore::open(dir.path()).expect("open primary");
 
@@ -306,16 +306,28 @@ fn unrecovered_poisoned_session_mends_directly_on_durable_and_wait_durable() {
         .expect("commit c1");
     store.wait_durable_strict(c1.seq).expect("sync c1");
 
-    // Round 1: Poison lockfile with NO child recovering it first -> `durable(c1)` must drive
-    // recovery itself (Poisoned path, not Expired) and return Durable!
+    // Round 1 (apack-state#187 §4 Req 3): Poison lockfile with NO child recovering it first.
+    // `durable(c1)` MUST return `NotYet` WITHOUT driving recovery or syncing on the caller thread!
     let gen1 = poison_lockfile(dir.path());
-    assert_eq!(store.durable(c1.seq).expect("durable(c1) drives recovery from Poisoned"), Durability::Durable);
-    let (gen1_after, poisoned1) = read_lockfile_generation(dir.path());
-    assert!(gen1_after > gen1, "durable() must recover poisoned lockfile");
-    assert!(!poisoned1, "POISONED flag must be cleared after durable() recovery");
+    assert_eq!(
+        store.durable(c1.seq).expect("durable(c1) on Poisoned must return NotYet without syncing"),
+        Durability::NotYet
+    );
+    let (gen1_still, poisoned1_still) = read_lockfile_generation(dir.path());
+    assert_eq!(gen1_still, gen1, "durable() must NOT advance lockfile generation on Poisoned");
+    assert!(poisoned1_still, "durable() must NOT recover or clear POISONED flag");
+
+    // Now the off-thread durability worker (or blocking wait_durable) drives recovery and settles c1!
+    assert_eq!(
+        store.enqueue_wait_durable(c1.seq).wait().expect("worker wait_durable(c1) drives recovery from Poisoned"),
+        Durability::Durable
+    );
+    let (gen1_after, poisoned1_after) = read_lockfile_generation(dir.path());
+    assert!(gen1_after > gen1, "wait_durable worker must recover poisoned lockfile");
+    assert!(!poisoned1_after, "POISONED flag must be cleared after worker recovery");
 
     // Round 2: Commit in the new epoch, poison lockfile again with NO external recovery ->
-    // `wait_durable(c2)` must drive recovery itself and settle cleanly!
+    // blocking `wait_durable(c2)` drives recovery itself and settles cleanly!
     let ((), c2) = store
         .write(|tx| {
             tx.put(TREE_ENTITIES, b"poison-r2", b"v2")?;
@@ -431,7 +443,9 @@ fn cross_process_concurrent_recovery_storm_during_commit_and_durable_asks() {
             })
         });
 
-        // Pre-storm durable seed and Seq::NONE must NEVER regress during concurrent recoveries.
+        // Pre-storm durable seed: on a live recovery window, `durable()` returns `NotYet` when
+        // `POISONED` is transiently set (never syncing on the caller thread) and `Durable` once
+        // recovered — it must NEVER falsely report `Lost`!
         assert_eq!(
             retry_storm("durable(NONE) during storm", || store.durable(Seq::NONE)),
             Durability::Durable,
@@ -442,10 +456,12 @@ fn cross_process_concurrent_recovery_storm_during_commit_and_durable_asks() {
             Durability::Durable,
             "wait_durable(Seq::NONE) regressed at iter {iter}"
         );
+        let seed_instant = retry_storm("durable(seed) during storm", || store.durable(seed.seq));
+        assert_ne!(seed_instant, Durability::Lost, "pre-storm durable seed was falsely reported Lost at iter {iter}");
         assert_eq!(
-            retry_storm("durable(seed) during storm", || store.durable(seed.seq)),
+            retry_storm("wait_durable(seed) during storm", || store.wait_durable(seed.seq)),
             Durability::Durable,
-            "pre-storm durable seed regressed at iter {iter}"
+            "pre-storm durable seed must remain Durable at iter {iter}"
         );
 
         // Immediately ask `durable()` and then `wait_durable()` right across the recovery race window.

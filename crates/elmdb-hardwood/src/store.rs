@@ -14,11 +14,12 @@ use std::path::{Path, PathBuf};
 
 use hardwood::{Commit, Db, Durability, Loading, Ranges, Seq, Snap, Staged, Tx};
 
+use crate::durability::{DurabilityCallback, DurabilityWaitHandle, DurabilityWorker};
 use crate::error::HardwoodError;
 use crate::kv::SubDbRegistry;
 use crate::layout::{
     HARDWOOD_MIN_PAGE_SIZE, HeaderCheck, META_REPLACEMENT_EPOCH, TREE_META, decode_meta_u64, encode_meta_u64,
-    seq_to_u64, validate_hardwood_data_header,
+    seq_to_js_safe, validate_hardwood_data_header,
 };
 
 /// Intent-explicit database open mode (pit of success: read/restore paths cannot create a DB, and
@@ -58,12 +59,22 @@ pub struct HardwoodOpenReport {
 /// Note: `hardwood::Db` is currently single-threaded (`!Send`, `!Sync`) until stage 5's
 /// multi-thread door work lands (`docs/v3/seam.md` §4.1 Ask 2).
 pub struct HardwoodStore {
+    /// Lazily spawned per-DB background durability worker; declared BEFORE `db` so drop order
+    /// always joins the worker and drops its handle before the primary `Db` closes cleanly.
+    durability_worker: RefCell<Option<DurabilityWorker>>,
     db: Db,
     /// Canonicalized directory path captured at open (immune to CWD changes and symlinks).
     dir: PathBuf,
     open_report: HardwoodOpenReport,
     known_replacement_epoch: Cell<u64>,
     registry: RefCell<SubDbRegistry>,
+    closed: Cell<bool>,
+}
+
+impl Drop for HardwoodStore {
+    fn drop(&mut self) {
+        self.shutdown_durability_worker();
+    }
 }
 
 impl std::fmt::Debug for HardwoodStore {
@@ -316,20 +327,28 @@ impl HardwoodStore {
             }
         };
         let canonical_dir = std::fs::canonicalize(dir_path)?;
-        let restored = db.restored().map(|commit| RestoredInfo {
-            seq: commit.seq,
-            sequence: (commit.seq != Seq::NONE).then(|| seq_to_u64(commit.seq)),
-        });
+        // Refuse immediately on open if the database has already reached epoch >= 2^21
+        // (where packed `(epoch << 32) | place` would exceed JS `Number.MAX_SAFE_INTEGER`).
+        let _ = seq_to_js_safe(db.committed())?;
+        let restored = match db.restored() {
+            Some(commit) => {
+                let sequence = if commit.seq == Seq::NONE { None } else { Some(seq_to_js_safe(commit.seq)?) };
+                Some(RestoredInfo { seq: commit.seq, sequence })
+            }
+            None => None,
+        };
         let open_report = HardwoodOpenReport { restored };
 
         let (epoch, _) = db.read(read_replacement_epoch_snap)?;
 
         Ok(Self {
+            durability_worker: RefCell::new(None),
             db,
             dir: canonical_dir,
             open_report,
             known_replacement_epoch: Cell::new(epoch),
             registry: RefCell::new(SubDbRegistry::new()),
+            closed: Cell::new(false),
         })
     }
 
@@ -400,7 +419,9 @@ impl HardwoodStore {
         E: From<HardwoodError>,
     {
         self.check_not_reentrant().map_err(E::from)?;
-        self.db.read(|snap| f(snap).map_err(DoorErrAdapter)).map_err(|e| e.0)
+        let (val, seq) = self.db.read(|snap| f(snap).map_err(DoorErrAdapter)).map_err(|e| e.0)?;
+        let _ = seq_to_js_safe(seq).map_err(E::from)?;
+        Ok((val, seq))
     }
 
     /// Runs a read closure against a non-expiring (`read_kept`) snapshot suitable for online backup.
@@ -409,7 +430,9 @@ impl HardwoodStore {
         E: From<HardwoodError>,
     {
         self.check_not_reentrant().map_err(E::from)?;
-        self.db.read_kept(|snap| f(snap).map_err(DoorErrAdapter)).map_err(|e| e.0)
+        let (val, seq) = self.db.read_kept(|snap| f(snap).map_err(DoorErrAdapter)).map_err(|e| e.0)?;
+        let _ = seq_to_js_safe(seq).map_err(E::from)?;
+        Ok((val, seq))
     }
 
     /// Runs a tracked read closure against a snapshot, returning `(value, snapshot_seq, Ranges)`.
@@ -418,11 +441,14 @@ impl HardwoodStore {
         E: From<HardwoodError>,
     {
         self.check_not_reentrant().map_err(E::from)?;
-        self.db.read_tracked(|snap| f(snap).map_err(DoorErrAdapter)).map_err(|e| e.0)
+        let (val, seq, ranges) = self.db.read_tracked(|snap| f(snap).map_err(DoorErrAdapter)).map_err(|e| e.0)?;
+        let _ = seq_to_js_safe(seq).map_err(E::from)?;
+        Ok((val, seq, ranges))
     }
 
     /// Runs a write transaction while universally enforcing the `replacement_epoch` write fence
-    /// (`api-decisions.md` §16) under the writer lock before invoking `f`.
+    /// (`api-decisions.md` §16) and the JS-safe sequence epoch bound (`epoch < 2^21`) under the
+    /// writer lock before invoking `f`.
     pub fn write<T, E>(&self, f: impl FnOnce(&mut Tx<'_>) -> Result<T, E>) -> Result<(T, Commit), E>
     where
         E: From<HardwoodError>,
@@ -431,6 +457,7 @@ impl HardwoodStore {
         let known = self.known_replacement_epoch.get();
         self.db
             .write(|tx| {
+                check_tx_seq_in_js_safe_range(tx).map_err(|e| DoorErrAdapter(E::from(e)))?;
                 let current = read_replacement_epoch_tx(tx).map_err(|e| DoorErrAdapter(E::from(e)))?;
                 if current != known {
                     return Err(DoorErrAdapter(E::from(HardwoodError::DataReplaced {
@@ -444,8 +471,9 @@ impl HardwoodStore {
     }
 
     /// Runs an atomic replacement write (`replaceWith` / `clear` / `reset`) that:
-    /// 1. Enforces the `replacement_epoch` fence (`current == known`) under the writer lock (so a
-    ///    stale/fenced handle can NEVER bypass `DATA_REPLACED` to overwrite a newer replacement),
+    /// 1. Enforces the `replacement_epoch` fence (`current == known`) and JS-safe epoch bound
+    ///    (`epoch < 2^21`) under the writer lock (so a stale/fenced handle can NEVER bypass
+    ///    `DATA_REPLACED` and a commit crossing `2^21` is refused before writing),
     /// 2. Computes `new_epoch = current + 1` and passes it to `f`,
     /// 3. Ensures `meta["replacement_epoch"] = new_epoch` is written in the same commit, and
     /// 4. Advances this handle's `known_replacement_epoch` to `new_epoch` ONLY after commit succeeds.
@@ -462,6 +490,7 @@ impl HardwoodStore {
         let (val, commit) = self
             .db
             .write(|tx| {
+                check_tx_seq_in_js_safe_range(tx).map_err(|e| DoorErrAdapter(E::from(e)))?;
                 let current = read_replacement_epoch_tx(tx).map_err(|e| DoorErrAdapter(E::from(e)))?;
                 if current != known {
                     return Err(DoorErrAdapter(E::from(HardwoodError::DataReplaced {
@@ -488,12 +517,18 @@ impl HardwoodStore {
         Ok((val, commit, committed_epoch))
     }
 
-    /// Returns durability state of `seq` (`Durability::{Durable, NotYet, Lost}`).
+    /// Returns durability state of `seq` (`Durability::{Durable, NotYet, Lost}`) without
+    /// recovering a poisoned session (`apack-state#187` §4 Requirement 3).
     ///
     /// - Short-circuits `Seq::NONE` (empty initial database) to `Durability::Durable`.
-    /// - Retries up to 3 times (matching `hardwood`'s internal `AGAIN`) after an `O(1)` no-op
-    ///   `db.read` mend-trigger if `hardwood::Db::durable` observes a stale session (`Expired` /
-    ///   `Poisoned`), working around `82f2845`'s `Db::durable` not calling `mend()`.
+    /// - On `Poisoned`: returns `Ok(Durability::NotYet)` immediately — NEVER runs `Hold::recover()`
+    ///   (which replays and syncs) on the caller/JS thread; recovery is driven by `wait_durable` /
+    ///   the background durability worker.
+    /// - On `SnapshotExpired`: re-attaches via an `O(1)` no-op `db.read` (up to 3 retries) until
+    ///   `hardwood`'s `Db::durable` implements native non-recovering `Expired` re-attach. (Note: on
+    ///   pinned `hardwood` `82f2845`, if another process poisons the session in the narrow TOCTOU
+    ///   window between `Db::durable` returning `Expired` and `Db::read` attaching, `Hold::open`
+    ///   may still recover; see `docs/v3/seam.md` §4.2 item 4.)
     pub fn durable(&self, seq: Seq) -> Result<Durability, HardwoodError> {
         self.check_not_reentrant()?;
         if seq == Seq::NONE {
@@ -503,12 +538,11 @@ impl HardwoodStore {
         for attempt in 0..=MAX_MEND_RETRIES {
             match self.db.durable(seq).map_err(HardwoodError::from) {
                 Ok(d) => return Ok(d),
-                Err(HardwoodError::SnapshotExpired(_) | HardwoodError::Poisoned(_)) if attempt < MAX_MEND_RETRIES => {
-                    // Trigger `hardwood`'s internal `mend()` via an O(1) read; if a concurrent
-                    // recovery expires `reader.check()` right as the read finishes, continue
-                    // retrying rather than aborting the mend loop early.
+                Err(HardwoodError::Poisoned(_)) => return Ok(Durability::NotYet),
+                Err(HardwoodError::SnapshotExpired(_)) if attempt < MAX_MEND_RETRIES => {
                     match self.db.read(|_| Ok::<_, hardwood::Error>(())).map_err(HardwoodError::from) {
-                        Ok(_) | Err(HardwoodError::SnapshotExpired(_) | HardwoodError::Poisoned(_)) => {}
+                        Ok(_) | Err(HardwoodError::SnapshotExpired(_)) => {}
+                        Err(HardwoodError::Poisoned(_)) => return Ok(Durability::NotYet),
                         Err(err) => return Err(err),
                     }
                 }
@@ -518,7 +552,95 @@ impl HardwoodStore {
         unreachable!()
     }
 
-    /// Waits until `seq` is `Durable` or `Lost` and returns the observed state.
+    /// Enqueues an off-thread durability wait on this store's lazy coalescing durability worker
+    /// (`apack-state#187` §4), invoking `on_settled` once `seq` settles to `Durable`, `Lost`, or
+    /// an error (`Closed` / `Poisoned` / `DurabilityUnknown` — never reporting refusal as `Lost`).
+    ///
+    /// Never blocks the calling thread on a sync and never holds internal `RefCell` borrows while
+    /// invoking `on_settled`. If `seq` is already `Durable` or `Lost`, invokes `on_settled`
+    /// synchronously without spawning the worker thread.
+    pub fn wait_durable_async(&self, seq: Seq, on_settled: DurabilityCallback) {
+        if self.closed.get() {
+            on_settled(Err(HardwoodError::Closed));
+            return;
+        }
+        if seq == Seq::NONE {
+            on_settled(Ok(Durability::Durable));
+            return;
+        }
+        if self.check_not_reentrant().is_ok() {
+            match self.durable(seq) {
+                Ok(d @ (Durability::Durable | Durability::Lost)) => {
+                    on_settled(Ok(d));
+                    return;
+                }
+                Ok(Durability::NotYet) => {}
+                Err(err) => {
+                    on_settled(Err(err));
+                    return;
+                }
+            }
+        }
+        let rejected = {
+            let mut slot = self.durability_worker.borrow_mut();
+            if slot.is_none() {
+                match DurabilityWorker::spawn(self.dir.clone()) {
+                    Ok(worker) => *slot = Some(worker),
+                    Err(err) => {
+                        drop(slot);
+                        on_settled(Err(err));
+                        return;
+                    }
+                }
+            }
+            slot.as_ref().expect("worker initialized").try_enqueue(seq, on_settled).err()
+        };
+        // Invoke synchronous rejection strictly AFTER `slot` borrow is dropped.
+        if let Some((cb, err)) = rejected {
+            cb(Err(err));
+        }
+    }
+
+    /// Convenience Rust wrapper over [`HardwoodStore::wait_durable_async`] returning a handle whose
+    /// `.wait()` blocks until the coalescing durability worker settles `seq`.
+    pub fn enqueue_wait_durable(&self, seq: Seq) -> DurabilityWaitHandle {
+        if self.closed.get() {
+            return DurabilityWaitHandle::ready(Err(HardwoodError::Closed));
+        }
+        let (handle, cb) = DurabilityWaitHandle::pair();
+        self.wait_durable_async(seq, cb);
+        handle
+    }
+
+    /// Returns the total number of sync rounds issued by this store's lazy durability worker
+    /// (`0` if the worker has never been spawned).
+    #[must_use]
+    pub fn durability_worker_sync_count(&self) -> u64 {
+        self.durability_worker.borrow().as_ref().map_or(0, DurabilityWorker::sync_count)
+    }
+
+    /// Shuts down the lazy durability worker (running one final sync covering queued waiters,
+    /// rejecting any leftovers with [`HardwoodError::Closed`], and joining the worker thread).
+    ///
+    /// Idempotent; safe to call before closing or dropping the store.
+    pub fn shutdown_durability_worker(&self) {
+        self.closed.set(true);
+        if let Some(mut worker) = self.durability_worker.borrow_mut().take() {
+            worker.shutdown();
+        }
+    }
+
+    /// Gracefully closes this store: runs the durability worker's final sync pass (settling
+    /// covered waiters and rejecting leftovers with `Closed`), joins the worker thread, and drops
+    /// the underlying `hardwood::Db` cleanly.
+    pub fn close(self) {
+        self.shutdown_durability_worker();
+        drop(self);
+    }
+
+    /// Blocking Rust durability wait: waits until `seq` is `Durable` or `Lost` and returns the
+    /// observed state. (Kept in Rust for CLI/tests/internal callers; JS callers use the async
+    /// durability worker via `wait_durable_async` / `admin.waitDurable`.)
     pub fn wait_durable(&self, seq: Seq) -> Result<Durability, HardwoodError> {
         self.check_not_reentrant()?;
         if seq == Seq::NONE {
@@ -586,6 +708,16 @@ impl<E: From<HardwoodError>> From<hardwood::Error> for DoorErrAdapter<E> {
     fn from(err: hardwood::Error) -> Self {
         Self(E::from(HardwoodError::from(err)))
     }
+}
+
+/// Verifies that the active write transaction's `reads_from()` and next commit sequence stay within
+/// the JavaScript safe-integer epoch bound (`epoch < 2^21`) before any mutation is written.
+fn check_tx_seq_in_js_safe_range(tx: &Tx<'_>) -> Result<(), HardwoodError> {
+    let base = tx.reads_from()?;
+    let _ = seq_to_js_safe(base)?;
+    let next = base.next().ok_or_else(|| HardwoodError::Corrupted("reads_from() sequence overflow".to_owned()))?;
+    let _ = seq_to_js_safe(next)?;
+    Ok(())
 }
 
 /// Reads `meta["replacement_epoch"]` from a `Snap` (`0` when absent).

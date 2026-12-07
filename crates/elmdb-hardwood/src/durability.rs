@@ -1,0 +1,410 @@
+//! Per-database lazy coalescing durability worker for `HardwoodStore` (`apack-state#187` §4).
+//!
+//! Guarantees:
+//! 1. **Every wait settles** to `Ok(Durability::Durable)`, `Ok(Durability::Lost)`, or `Err(...)`
+//!    (outcome unknown / refused / closed) — a refusal is NEVER reported as `Durability::Lost`.
+//! 2. **At most two syncs per waiter** within one process (the sync already in flight when the
+//!    waiter registered plus at most one more covering it), regardless of concurrent waiter count.
+//! 3. **Caller thread never blocks on a sync:** waiters enqueue in O(1) under a memory-only lock
+//!    and settle asynchronously on the dedicated worker thread (holding its own `HardwoodStore`
+//!    handle opened on the same directory).
+//! 4. **Panic isolation:** a panicking callback is caught via `catch_unwind` so it never kills
+//!    the worker or wedges sibling waiters, and an unwind guard drains any remaining waiters if
+//!    the worker thread ever exits unexpectedly.
+//! 5. **Clean shutdown on `close()` / `Drop`:** runs one final sync pass covering any queued
+//!    waiters (settling covered waiters as `Durable`/`Lost`), rejects any remaining unsettled
+//!    waiters with [`HardwoodError::Closed`], and joins the worker thread so no background
+//!    `hardwood::Db` handle outlives the store.
+
+use std::path::PathBuf;
+use std::thread::JoinHandle;
+
+use elmdb_storage::locks::sync::{Arc, AtomicU64, Condvar, Mutex, Ordering};
+use hardwood::{Durability, Seq};
+
+use crate::error::HardwoodError;
+use crate::store::HardwoodStore;
+
+/// Settled outcome of an async durability wait.
+type WaitOutcome = Result<Durability, HardwoodError>;
+
+/// Callback invoked once a queued durability wait settles.
+pub type DurabilityCallback = Box<dyn FnOnce(WaitOutcome) + Send + 'static>;
+
+struct WaitSlot {
+    outcome: Option<WaitOutcome>,
+    disconnected: bool,
+}
+
+struct WaitSender {
+    shared: Arc<(Mutex<WaitSlot>, Condvar)>,
+    sent: bool,
+}
+
+impl WaitSender {
+    fn send(mut self, res: WaitOutcome) {
+        self.sent = true;
+        let mut guard = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.outcome = Some(res);
+        self.shared.1.notify_one();
+    }
+}
+
+impl Drop for WaitSender {
+    fn drop(&mut self) {
+        if !self.sent {
+            let mut guard = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.disconnected = true;
+            self.shared.1.notify_one();
+        }
+    }
+}
+
+/// Blocking Rust handle for awaiting an enqueued durability wait (useful for Rust callers/tests).
+pub struct DurabilityWaitHandle {
+    shared: Arc<(Mutex<WaitSlot>, Condvar)>,
+}
+
+impl DurabilityWaitHandle {
+    pub(crate) fn pair() -> (Self, DurabilityCallback) {
+        let shared = Arc::new((Mutex::new(WaitSlot { outcome: None, disconnected: false }), Condvar::new()));
+        let sender = WaitSender { shared: Arc::clone(&shared), sent: false };
+        let cb: DurabilityCallback = Box::new(move |res| sender.send(res));
+        (Self { shared }, cb)
+    }
+
+    pub(crate) fn ready(res: WaitOutcome) -> Self {
+        Self { shared: Arc::new((Mutex::new(WaitSlot { outcome: Some(res), disconnected: false }), Condvar::new())) }
+    }
+
+    /// Blocks the calling thread until the durability worker settles this wait (or disconnects).
+    pub fn wait(self) -> WaitOutcome {
+        let mut guard = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(res) = guard.outcome.take() {
+                return res;
+            }
+            if guard.disconnected {
+                return Err(HardwoodError::DurabilityUnknown(
+                    "durability wait disconnected before settling".to_owned(),
+                ));
+            }
+            guard = self.shared.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct Waiter {
+    seq: Seq,
+    on_settled: DurabilityCallback,
+}
+
+struct WorkerState {
+    waiters: Vec<Waiter>,
+    closing: bool,
+    closed: bool,
+    /// Non-`None` when the worker exited due to an open/fatal failure rather than clean `close()`.
+    terminal_error: Option<HardwoodError>,
+}
+
+struct WorkerShared {
+    state: Mutex<WorkerState>,
+    cv: Condvar,
+    sync_count: AtomicU64,
+}
+
+/// Lazily spawned per-open-database background durability worker.
+pub(crate) struct DurabilityWorker {
+    shared: Arc<WorkerShared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DurabilityWorker {
+    pub(crate) fn spawn(dir: PathBuf) -> Result<Self, HardwoodError> {
+        let shared = Arc::new(WorkerShared {
+            state: Mutex::new(WorkerState { waiters: Vec::new(), closing: false, closed: false, terminal_error: None }),
+            cv: Condvar::new(),
+            sync_count: AtomicU64::new(0),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("elmdb-hw-durable".to_owned())
+            .spawn(move || run_worker_loop(dir, worker_shared))?;
+        Ok(Self { shared, thread: Some(thread) })
+    }
+
+    /// Enqueues a waiter in O(1) without blocking on I/O and without invoking `on_settled` while
+    /// the caller holds any `RefCell` borrow.
+    ///
+    /// Returns `Err((on_settled, err))` if the worker is already closing, closed, or terminated with
+    /// an open/fatal error so the caller can invoke `on_settled(Err(err))` after releasing borrows.
+    pub(crate) fn try_enqueue(
+        &self,
+        seq: Seq,
+        on_settled: DurabilityCallback,
+    ) -> Result<(), (DurabilityCallback, HardwoodError)> {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closing || state.closed {
+            let err = state.terminal_error.as_ref().map_or(HardwoodError::Closed, clone_refusal);
+            return Err((on_settled, err));
+        }
+        state.waiters.push(Waiter { seq, on_settled });
+        self.shared.cv.notify_one();
+        Ok(())
+    }
+
+    /// Number of sync rounds (`wait_durable` calls) issued by this worker so far.
+    pub(crate) fn sync_count(&self) -> u64 {
+        self.shared.sync_count.load(Ordering::Relaxed)
+    }
+
+    /// Signals graceful shutdown (one final sync covering queued waiters, then rejecting any
+    /// leftovers with `HardwoodError::Closed`) and joins the worker thread.
+    pub(crate) fn shutdown(&mut self) {
+        {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closing = true;
+            self.shared.cv.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        // Defense in depth: if the worker panicked before draining `state.waiters`, ensure every
+        // queued waiter settles immediately on shutdown.
+        let leftovers = {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            std::mem::take(&mut state.waiters)
+        };
+        fail_all_with(leftovers, &HardwoodError::Closed);
+    }
+}
+
+impl Drop for DurabilityWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn clone_refusal(err: &HardwoodError) -> HardwoodError {
+    match err {
+        HardwoodError::Poisoned(msg) => HardwoodError::Poisoned(msg.clone()),
+        HardwoodError::Corrupted(msg) => HardwoodError::Corrupted(msg.clone()),
+        HardwoodError::DurabilityUnknown(msg) => HardwoodError::DurabilityUnknown(msg.clone()),
+        HardwoodError::Closed => HardwoodError::Closed,
+        other => HardwoodError::DurabilityUnknown(other.to_string()),
+    }
+}
+
+/// Invokes a waiter callback inside `catch_unwind` so a panicking callback can never terminate the
+/// durability worker or wedge sibling waiters.
+fn settle_waiter(waiter: Waiter, outcome: WaitOutcome) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        (waiter.on_settled)(outcome);
+    }));
+}
+
+fn fail_all_with(waiters: Vec<Waiter>, err: &HardwoodError) {
+    for waiter in waiters {
+        settle_waiter(waiter, Err(clone_refusal(err)));
+    }
+}
+
+/// RAII guard guaranteeing that if `run_worker_loop` exits unexpectedly (e.g. via panic unwind),
+/// `state.closed` is marked `true` and all queued waiters are settled with an unknown-outcome error.
+struct WorkerExitGuard {
+    shared: Arc<WorkerShared>,
+    clean: bool,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        if self.clean {
+            return;
+        }
+        let err = HardwoodError::DurabilityUnknown("durability worker exited unexpectedly".to_owned());
+        let drained = {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            if state.terminal_error.is_none() {
+                state.terminal_error = Some(clone_refusal(&err));
+            }
+            std::mem::take(&mut state.waiters)
+        };
+        fail_all_with(drained, &err);
+    }
+}
+
+fn run_worker_loop(dir: PathBuf, shared: Arc<WorkerShared>) {
+    let mut exit_guard = WorkerExitGuard { shared: Arc::clone(&shared), clean: false };
+
+    let worker_store = match HardwoodStore::open_existing(&dir) {
+        Ok(store) => store,
+        Err(err) => {
+            let refusal = clone_refusal(&err);
+            let drained = {
+                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.closed = true;
+                state.terminal_error = Some(clone_refusal(&refusal));
+                std::mem::take(&mut state.waiters)
+            };
+            fail_all_with(drained, &refusal);
+            exit_guard.clean = true;
+            return;
+        }
+    };
+
+    loop {
+        let (batch, is_closing) = {
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            while state.waiters.is_empty() && !state.closing {
+                state = shared.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            if state.waiters.is_empty() && state.closing {
+                state.closed = true;
+                break;
+            }
+            (std::mem::take(&mut state.waiters), state.closing)
+        };
+
+        // 1. Fast-path check outside the mutex: settle anything already Durable or Lost.
+        let mut pending: Vec<Waiter> = Vec::with_capacity(batch.len());
+        for waiter in batch {
+            match worker_store.durable(waiter.seq) {
+                Ok(d @ (Durability::Durable | Durability::Lost)) => settle_waiter(waiter, Ok(d)),
+                Ok(Durability::NotYet) => pending.push(waiter),
+                Err(err) => settle_waiter(waiter, Err(err)),
+            }
+        }
+
+        if pending.is_empty() {
+            if is_closing {
+                let leftovers = {
+                    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.closed = true;
+                    std::mem::take(&mut state.waiters)
+                };
+                fail_all_with(leftovers, &HardwoodError::Closed);
+                break;
+            }
+            continue;
+        }
+
+        // 2. Choose ONE sync target bounded by the database's published `committed()` head so a
+        //    bogus future/uncommitted `seq` can never force triple-fsyncs or stall valid waiters.
+        //    - Within one epoch, syncing `target` covers every earlier sequence in that epoch.
+        //    - Across epochs, syncing a newer-epoch `target` also syncs that epoch's epoch commit,
+        //      settling every earlier-epoch waiter to `Durable` or `Lost`.
+        //    - If all pending waiters are uncommitted (`seq > head`), reject them immediately with
+        //      `DurabilityNotYet` (outcome unknown, zero wasted syncs).
+        let head = worker_store.committed().unwrap_or(Seq::NONE);
+        let target_opt = pending.iter().filter(|w| w.seq <= head).map(|w| w.seq).max();
+        let Some(target) = target_opt else {
+            for waiter in pending {
+                let seq = waiter.seq;
+                settle_waiter(waiter, Err(HardwoodError::DurabilityNotYet { seq }));
+            }
+            if is_closing {
+                let leftovers = {
+                    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.closed = true;
+                    std::mem::take(&mut state.waiters)
+                };
+                fail_all_with(leftovers, &HardwoodError::Closed);
+                break;
+            }
+            continue;
+        };
+
+        shared.sync_count.fetch_add(1, Ordering::Relaxed);
+        let sync_res = worker_store.wait_durable(target);
+
+        match sync_res {
+            Ok(target_outcome) => {
+                let post_head = worker_store.committed().unwrap_or(head);
+                let mut requeue: Vec<Waiter> = Vec::new();
+                for waiter in pending {
+                    if waiter.seq == target && matches!(target_outcome, Durability::Durable | Durability::Lost) {
+                        settle_waiter(waiter, Ok(target_outcome));
+                        continue;
+                    }
+                    match worker_store.durable(waiter.seq) {
+                        Ok(d @ (Durability::Durable | Durability::Lost)) => settle_waiter(waiter, Ok(d)),
+                        Ok(Durability::NotYet) => {
+                            if is_closing {
+                                settle_waiter(waiter, Err(HardwoodError::Closed));
+                            } else if waiter.seq == target || waiter.seq > post_head {
+                                // Either `target` failed to settle or `waiter.seq` is still an
+                                // uncommitted future sequence: report outcome unknown without spinning.
+                                let seq = waiter.seq;
+                                settle_waiter(waiter, Err(HardwoodError::DurabilityNotYet { seq }));
+                            } else {
+                                requeue.push(waiter);
+                            }
+                        }
+                        Err(err) => settle_waiter(waiter, Err(err)),
+                    }
+                }
+
+                // Snapshot newly arrived waiters (O(1) swap under mutex) and settle any already
+                // covered by the sync we just completed without needing a second sync!
+                let arrived = {
+                    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    std::mem::take(&mut state.waiters)
+                };
+                for waiter in arrived {
+                    match worker_store.durable(waiter.seq) {
+                        Ok(d @ (Durability::Durable | Durability::Lost)) => settle_waiter(waiter, Ok(d)),
+                        Ok(Durability::NotYet) => {
+                            if is_closing {
+                                settle_waiter(waiter, Err(HardwoodError::Closed));
+                            } else {
+                                requeue.push(waiter);
+                            }
+                        }
+                        Err(err) => settle_waiter(waiter, Err(err)),
+                    }
+                }
+
+                if is_closing {
+                    let tail = {
+                        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                        state.closed = true;
+                        std::mem::take(&mut state.waiters)
+                    };
+                    fail_all_with(tail, &HardwoodError::Closed);
+                    break;
+                }
+
+                if !requeue.is_empty() {
+                    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    requeue.extend(std::mem::take(&mut state.waiters));
+                    state.waiters = requeue;
+                }
+            }
+            Err(err) => {
+                // Sync refused (e.g. `Poisoned` / device I/O failure): settle anything already
+                // proven `Durable`/`Lost`, and fail everything else with the refusal error — NEVER
+                // report a refusal as `Durability::Lost`.
+                for waiter in pending {
+                    match worker_store.durable(waiter.seq) {
+                        Ok(d @ (Durability::Durable | Durability::Lost)) => settle_waiter(waiter, Ok(d)),
+                        _ => settle_waiter(waiter, Err(clone_refusal(&err))),
+                    }
+                }
+                if is_closing {
+                    let leftovers = {
+                        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                        state.closed = true;
+                        std::mem::take(&mut state.waiters)
+                    };
+                    fail_all_with(leftovers, &HardwoodError::Closed);
+                    break;
+                }
+            }
+        }
+    }
+
+    exit_guard.clean = true;
+    // `worker_store` drops cleanly here BEFORE `shutdown()` returns.
+}
