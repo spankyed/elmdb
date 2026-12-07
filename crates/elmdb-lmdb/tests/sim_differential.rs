@@ -450,7 +450,7 @@ fn sim_and_lmdb_map_resized_adoption_matches() {
         let ldb = l_gate.open_subdb_ro(&l_ro, "data", DbFlags::DEFAULT).unwrap().unwrap();
         let sdb = s_gate.open_subdb_ro(&s_ro, "data", DbFlags::DEFAULT).unwrap().unwrap();
         assert_eq!(l_ro.entries(ldb).unwrap(), s_ro.entries(sdb).unwrap());
-        assert_eq!(l_ro.get(ldb, b"grown_key").unwrap(), Some(&b"from_child"[..]));
+        assert_eq!(l_ro.get(ldb, b"grown_key").unwrap().as_deref(), Some(&b"from_child"[..]));
         assert!(l_gate.map_size() >= 4 * 1024 * 1024);
         assert!(s_gate.map_size() >= 4 * 1024 * 1024);
     }

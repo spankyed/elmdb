@@ -905,7 +905,7 @@ fn batch_c_declared_over_extra_precedence_and_no_phantom_commit_seq() {
         .unwrap();
     assert!(raw_receipt.txnid > txnid_after);
     let (ro, _) = engine.begin_read_pinned().unwrap();
-    assert_eq!(ro.get(engine.dbs().sequences, b"raw_test_marker").unwrap(), Some(b"ok".as_slice()));
+    assert_eq!(ro.get(engine.dbs().sequences, b"raw_test_marker").unwrap().as_deref(), Some(b"ok".as_slice()));
 }
 
 #[test]
@@ -1060,7 +1060,7 @@ fn pr268_batch2_atomic_exec_batch_archived_fields_restore_extras_and_abort_savep
         let (ro, _) = engine.begin_read_pinned().unwrap();
         let dbs = engine.dbs();
         let raw = ro.get(dbs.sequences, b"\x01entity").unwrap().unwrap();
-        u64::from_le_bytes(raw.try_into().unwrap()) + 1
+        u64::from_le_bytes(raw.as_ref().try_into().unwrap()) + 1
     };
     let colliding_ext = format!("Item-{}", next_auto_key + 1);
     engine

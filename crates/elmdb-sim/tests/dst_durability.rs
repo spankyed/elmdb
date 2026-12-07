@@ -177,8 +177,8 @@ fn dst_grouped_unsynced_tail_reverts_cleanly_on_power_loss_and_survives_torn_slo
     let (reopened, report) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Grouped).unwrap();
     assert_eq!(report.status, RecoveryStatus::RebootVerified);
     let ro = reopened.begin_read().unwrap();
-    assert_eq!(ro.get(db, b"a").unwrap(), Some(b"1".as_slice()));
-    assert_eq!(ro.get(db, b"b").unwrap(), Some(b"2".as_slice()));
+    assert_eq!(ro.get(db, b"a").unwrap().as_deref(), Some(b"1".as_slice()));
+    assert_eq!(ro.get(db, b"b").unwrap().as_deref(), Some(b"2".as_slice()));
     assert_eq!(ro.get(db, b"unsynced").unwrap(), None);
 }
 
@@ -278,10 +278,10 @@ fn dst_mvcc_reader_survives_ping_pong_slot_truncate() {
         let gate_ref = &gate;
         let reader_thread = s.spawn(move || {
             let reader = gate_ref.begin_read().unwrap();
-            assert_eq!(reader.get(db_a, b"term").unwrap(), Some(b"old_postings".as_slice()));
+            assert_eq!(reader.get(db_a, b"term").unwrap().as_deref(), Some(b"old_postings".as_slice()));
             tx_ready.send(()).unwrap();
             rx_done.recv().unwrap();
-            assert_eq!(reader.get(db_a, b"term").unwrap(), Some(b"old_postings".as_slice()));
+            assert_eq!(reader.get(db_a, b"term").unwrap().as_deref(), Some(b"old_postings".as_slice()));
         });
         rx_ready.recv().unwrap();
         let slot_b = pool.allocate().unwrap();
@@ -296,7 +296,7 @@ fn dst_mvcc_reader_survives_ping_pong_slot_truncate() {
 
         let reader2 = gate.begin_read().unwrap();
         assert_eq!(reader2.get(db_a, b"term").unwrap(), None);
-        assert_eq!(reader2.get(db_b, b"term").unwrap(), Some(b"new_postings".as_slice()));
+        assert_eq!(reader2.get(db_b, b"term").unwrap().as_deref(), Some(b"new_postings".as_slice()));
     });
 }
 
@@ -418,7 +418,7 @@ fn dst_pr268_grouped_durable_pin_prevents_freelist_reuse_corruption_and_guards_u
             let _ = rw.commit_raw().unwrap();
         }
         store.crash_power_loss();
-        assert_eq!(store.begin_read().unwrap().get(db, b"k").unwrap(), Some(b"durable_v1".as_slice()));
+        assert_eq!(store.begin_read().unwrap().get(db, b"k").unwrap().as_deref(), Some(b"durable_v1".as_slice()));
 
         // Holding TWO simultaneous `SimRoTxn`s at D on separate threads: dropping ONE leaves the second
         // still protecting D across D+1..D+3 so a power loss STILL reads D intact!
@@ -454,7 +454,7 @@ fn dst_pr268_grouped_durable_pin_prevents_freelist_reuse_corruption_and_guards_u
         });
         store.crash_power_loss();
         assert_eq!(
-            store.begin_read().unwrap().get(db, b"k").unwrap(),
+            store.begin_read().unwrap().get(db, b"k").unwrap().as_deref(),
             Some(b"durable_v1".as_slice()),
             "second concurrent reader at D must keep D's pages protected after first reader drops"
         );
@@ -468,7 +468,7 @@ fn dst_pr268_grouped_durable_pin_prevents_freelist_reuse_corruption_and_guards_u
         }
         store.crash_power_loss();
         assert_eq!(
-            store.begin_read().unwrap().get(db, b"k").unwrap(),
+            store.begin_read().unwrap().get(db, b"k").unwrap().as_deref(),
             Some(b"durable_v1".as_slice()),
             "D+1..D+2 without D+3 must not recycle D's pages"
         );
@@ -565,7 +565,7 @@ fn dst_pr268_grouped_durable_pin_prevents_freelist_reuse_corruption_and_guards_u
     assert_eq!(rep.status, RecoveryStatus::RebootVerified);
     assert_eq!(store.pinned_txnid(), Some(slot.txnid), "reopening RebootVerified in Grouped mode must re-pin D");
     let ro = reopened.begin_read().unwrap();
-    assert_eq!(ro.get(db, b"k").unwrap(), Some(b"synced_d".as_slice()));
+    assert_eq!(ro.get(db, b"k").unwrap().as_deref(), Some(b"synced_d".as_slice()));
     drop(ro);
 
     // Part C: `SameBootUnsyncedTail` reopen immediately seals & pins `D+k` so subsequent commits + power loss stay intact.
@@ -601,7 +601,7 @@ fn dst_pr268_grouped_durable_pin_prevents_freelist_reuse_corruption_and_guards_u
         DurabilityGate::open(store.clone(), vfs.clone(), &dir, DurabilityMode::Grouped).unwrap();
     assert_eq!(rep.status, RecoveryStatus::RebootVerified);
     let ro = after_tail_reboot.begin_read().unwrap();
-    assert_eq!(ro.get(db, b"k").unwrap(), Some(b"tail_2".as_slice()));
+    assert_eq!(ro.get(db, b"k").unwrap().as_deref(), Some(b"tail_2".as_slice()));
     drop(ro);
 
     // Part D: Reboot with unsynced tail automatically rolls back to the last durable seal,
@@ -622,7 +622,11 @@ fn dst_pr268_grouped_durable_pin_prevents_freelist_reuse_corruption_and_guards_u
     assert_eq!(rep.status, RecoveryStatus::RebootRolledBack);
     assert_eq!(store.pinned_txnid(), Some(rep.observed_txnid));
     let ro = rolled_back.begin_read().unwrap();
-    assert_eq!(ro.get(db, b"k").unwrap(), Some(b"tail_2".as_slice()), "unsynced tail rolled back automatically");
+    assert_eq!(
+        ro.get(db, b"k").unwrap().as_deref(),
+        Some(b"tail_2".as_slice()),
+        "unsynced tail rolled back automatically"
+    );
     drop(ro);
     assert!(rolled_back.grow_map(Some(128 * 1024 * 1024)).is_ok());
 
@@ -681,7 +685,7 @@ fn dst_pr268_grouped_durable_pin_prevents_freelist_reuse_corruption_and_guards_u
             DurabilityGate::open(store_e.clone(), vfs_e.clone(), &dir_e, DurabilityMode::Grouped).unwrap();
         assert_eq!(rep_after.status, RecoveryStatus::RebootVerified);
         let ro_e = re_e.begin_read().unwrap();
-        assert_eq!(ro_e.get(db_e, b"k").unwrap(), Some(b"before_grow".as_slice()));
+        assert_eq!(ro_e.get(db_e, b"k").unwrap().as_deref(), Some(b"before_grow".as_slice()));
         drop(ro_e);
 
         // P1-1: If post-remap re-pin fails inside `grow_map()`, the gate MUST permanently poison fail-closed!
@@ -843,7 +847,7 @@ fn dst_pr268_grouped_durable_pin_prevents_freelist_reuse_corruption_and_guards_u
         assert!(panicked.is_err());
         assert_eq!(tx.savepoint_depth(), d_outer, "Guard::drop must unwind all savepoints >= depth");
         tx.commit_savepoint(d_outer).unwrap();
-        assert_eq!(tx.get(db, b"outer").unwrap(), Some(b"keep".as_slice()));
+        assert_eq!(tx.get(db, b"outer").unwrap().as_deref(), Some(b"keep".as_slice()));
         assert_eq!(tx.get(db, b"inner1").unwrap(), None);
         assert_eq!(tx.get(db, b"inner2").unwrap(), None);
         tx.commit().unwrap();
@@ -1203,7 +1207,7 @@ fn dst_page_level_crash_reorderings_recover_automatically_to_sealed_prefix() {
         );
         let ro = reopened.begin_read().unwrap();
         let db_ro = reopened.open_subdb_ro(&ro, "kv", DbFlags::DEFAULT).unwrap().unwrap();
-        assert_eq!(ro.get(db_ro, b"sealed").unwrap(), Some(b"v1".as_slice()), "plan={plan:?}");
+        assert_eq!(ro.get(db_ro, b"sealed").unwrap().as_deref(), Some(b"v1".as_slice()), "plan={plan:?}");
         assert_eq!(ro.get(db_ro, b"k1").unwrap(), None, "plan={plan:?}");
         assert_eq!(ro.get(db_ro, b"k3").unwrap(), None, "plan={plan:?}");
     }
@@ -1245,7 +1249,7 @@ fn dst_fsync_failure_marker_prevents_same_boot_auto_seal_and_rolls_back() {
     assert!(!vfs.exists(&dir.join(elmdb_storage::FSYNC_FAILED_MARKER)));
     let ro = reopened.begin_read().unwrap();
     let db_ro = reopened.open_subdb_ro(&ro, "kv", DbFlags::DEFAULT).unwrap().unwrap();
-    assert_eq!(ro.get(db_ro, b"a").unwrap(), Some(b"durable".as_slice()));
+    assert_eq!(ro.get(db_ro, b"a").unwrap().as_deref(), Some(b"durable".as_slice()));
 }
 
 #[test]

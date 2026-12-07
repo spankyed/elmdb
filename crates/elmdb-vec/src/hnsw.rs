@@ -17,7 +17,7 @@ use elmdb_engine::{
     read_packed_row,
 };
 use elmdb_projections::{BuildState, ExternalProjection, IndexMismatch};
-use elmdb_storage::{Clock, DbFlags, GatedWriteTxn, KvCursor, KvRead, KvStore, SubDbHandle, Vfs};
+use elmdb_storage::{Clock, DbFlags, GatedWriteTxn, KvBytes, KvCursor, KvMut, KvRead, KvStore, SubDbHandle, Vfs};
 use elmdb_wire::{ElmdbError, ErrorCode, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -255,6 +255,17 @@ impl<'a> BorrowedHnswNode<'a> {
         Ok(Self { entity, chunk, vec_gen, level, vec, layers_raw, layer0_raw })
     }
 
+    /// Fast O(1) decode of ONLY the quantized vector payload at fixed offset `21` without walking
+    /// neighbor layers (used inside `select_neighbors_heuristic`'s inner comparison loop).
+    #[inline]
+    fn decode_vec_ref(raw: &'a [u8], expected_dims: usize) -> Result<QuantVecRef<'a>> {
+        if raw.len() < 21 {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated hnsw node"));
+        }
+        let mut pos = 21usize;
+        QuantVecRef::decode(raw, &mut pos, expected_dims)
+    }
+
     #[inline]
     fn layer_bytes(&self, layer: usize) -> Option<&'a [u8]> {
         if layer == 0 {
@@ -472,7 +483,7 @@ fn load_meta_or_init<R: KvRead>(txn: &R, db: SubDbHandle, def: &IndexDef) -> Res
     };
     let expected_q = Quantization::parse(quantization)?;
     if let Some(raw) = txn.get(db, &[TAG_META])? {
-        let meta = HnswMeta::decode(raw)?;
+        let meta = HnswMeta::decode(&raw)?;
         if meta.dims != *dims || meta.quantization != expected_q {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "hnsw meta does not match index definition"));
         }
@@ -529,11 +540,88 @@ pub fn read_entity_embeddings<R: KvRead>(
         if k.len() != 16 || !k.starts_with(&prefix) {
             break;
         }
-        let (_, vec) = decode_primary_emb(v, dims)?;
+        let (_, vec) = decode_primary_emb(&v, dims)?;
         out.push(vec);
         item = cur.next()?;
     }
     Ok(out)
+}
+
+/// Atomically stores exact F32 embedding chunk(s) for `entity` in `dbs.embeddings`, updates
+/// `TAG_LIVE_MAP`, and enqueues `TAG_PENDING` inside any caller-owned write transaction (`W: KvMut`).
+pub fn set_entity_embeddings_in_txn<W: KvMut>(
+    txn: &mut W,
+    dbs: &SystemDbs,
+    def: &IndexDef,
+    db: SubDbHandle,
+    entity: EntityKey,
+    chunks: &[Vec<f32>],
+) -> Result<BackpressureHint> {
+    let IndexKind::Vector { dims, .. } = &def.kind else {
+        return Err(ElmdbError::new(ErrorCode::InvalidArgument, "index is not a Vector index"));
+    };
+    for c in chunks {
+        validate_vector(c, *dims)?;
+    }
+    // Verify entity exists, matches index type, and is live (not trashed).
+    let row = read_packed_row(txn, dbs, entity)?
+        .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity {entity:?} not found")))?;
+    if row.header.type_id != def.type_id {
+        return Err(ElmdbError::new(ErrorCode::EndpointMismatch, "entity type does not match vector index"));
+    }
+    if row.header.is_trashed() {
+        return Err(ElmdbError::new(ErrorCode::EntityTrashed, "cannot embed trashed entity"));
+    }
+
+    let mut meta = load_meta_or_init(txn, db, def)?;
+
+    // Collect existing chunks for this entity so removed trailing chunks are cleaned up.
+    let old_chunks = list_live_chunks_for_entity(txn, db, entity)?;
+
+    for (chunk_idx, vec) in chunks.iter().enumerate() {
+        let chunk = chunk_idx as u32;
+        let vec_gen = meta.next_vec_gen;
+        meta.next_vec_gen = meta
+            .next_vec_gen
+            .checked_add(1)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::StorageFull, "vector generation counter exhausted"))?;
+
+        // Persist exact F32 vector in primary `dbs.embeddings`.
+        txn.put(dbs.embeddings, &primary_emb_key(def.id, entity, chunk), &encode_primary_emb(vec_gen, vec))?;
+
+        // Update `TAG_LIVE_MAP`: if an HNSW node already existed for `(entity, chunk)`, retire it to `dead_nodes`!
+        let lmk = live_map_key(entity, chunk);
+        if let Some(old_raw) = txn.get(db, &lmk)? {
+            let old_map = LiveMapping::decode(&old_raw)?;
+            if old_map.node_id.is_some() {
+                meta.live_nodes = meta.live_nodes.saturating_sub(1);
+                meta.dead_nodes = meta.dead_nodes.saturating_add(1);
+            }
+        }
+        txn.put(db, &lmk, &LiveMapping { node_id: None, vec_gen }.encode())?;
+
+        // Enqueue into persisted `TAG_PENDING`.
+        let pk = pending_key(entity, chunk);
+        let existed_pending = txn.get(db, &pk)?.is_some();
+        txn.put(db, &pk, &PendingOp::Upsert(vec_gen).encode())?;
+        if !existed_pending {
+            meta.pending_count = meta.pending_count.saturating_add(1);
+        }
+    }
+
+    // Remove any trailing chunks that no longer exist.
+    let new_len = chunks.len() as u32;
+    for (old_chunk, old_map) in old_chunks {
+        if old_chunk >= new_len {
+            remove_single_chunk(txn, dbs, db, (def.id, entity, old_chunk), old_map, &mut meta, true)?;
+        }
+    }
+
+    txn.put(db, &[TAG_META], &meta.encode())?;
+    Ok(BackpressureHint {
+        pending_count: meta.pending_count,
+        backpressure: meta.pending_count > PENDING_BACKPRESSURE_THRESHOLD,
+    })
 }
 
 /// Atomically stores exact F32 embedding chunk(s) for `entity` in `dbs.embeddings` and enqueues them
@@ -548,72 +636,8 @@ pub fn set_entity_embeddings<S: KvStore, V: Vfs, C: Clock>(
         let def = schema
             .index_by_id(index_id)
             .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0)))?;
-        let IndexKind::Vector { dims, .. } = &def.kind else {
-            return Err(ElmdbError::new(ErrorCode::InvalidArgument, "index is not a Vector index"));
-        };
-        for c in chunks {
-            validate_vector(c, *dims)?;
-        }
-        // Verify entity exists, matches index type, and is live (not trashed).
-        let row = read_packed_row(txn, dbs, entity)?
-            .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity {entity:?} not found")))?;
-        if row.header.type_id != def.type_id {
-            return Err(ElmdbError::new(ErrorCode::EndpointMismatch, "entity type does not match vector index"));
-        }
-        if row.header.is_trashed() {
-            return Err(ElmdbError::new(ErrorCode::EntityTrashed, "cannot embed trashed entity"));
-        }
-
         let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
-        let mut meta = load_meta_or_init(txn, db, def)?;
-
-        // Collect existing chunks for this entity so removed trailing chunks are cleaned up.
-        let old_chunks = list_live_chunks_for_entity(txn, db, entity)?;
-
-        for (chunk_idx, vec) in chunks.iter().enumerate() {
-            let chunk = chunk_idx as u32;
-            let vec_gen = meta.next_vec_gen;
-            meta.next_vec_gen = meta
-                .next_vec_gen
-                .checked_add(1)
-                .ok_or_else(|| ElmdbError::new(ErrorCode::StorageFull, "vector generation counter exhausted"))?;
-
-            // Persist exact F32 vector in primary `dbs.embeddings`.
-            txn.put(dbs.embeddings, &primary_emb_key(index_id, entity, chunk), &encode_primary_emb(vec_gen, vec))?;
-
-            // Update `TAG_LIVE_MAP`: if an HNSW node already existed for `(entity, chunk)`, retire it to `dead_nodes`!
-            let lmk = live_map_key(entity, chunk);
-            if let Some(old_raw) = txn.get(db, &lmk)? {
-                let old_map = LiveMapping::decode(old_raw)?;
-                if old_map.node_id.is_some() {
-                    meta.live_nodes = meta.live_nodes.saturating_sub(1);
-                    meta.dead_nodes = meta.dead_nodes.saturating_add(1);
-                }
-            }
-            txn.put(db, &lmk, &LiveMapping { node_id: None, vec_gen }.encode())?;
-
-            // Enqueue into persisted `TAG_PENDING`.
-            let pk = pending_key(entity, chunk);
-            let existed_pending = txn.get(db, &pk)?.is_some();
-            txn.put(db, &pk, &PendingOp::Upsert(vec_gen).encode())?;
-            if !existed_pending {
-                meta.pending_count = meta.pending_count.saturating_add(1);
-            }
-        }
-
-        // Remove any trailing chunks that no longer exist.
-        let new_len = chunks.len() as u32;
-        for (old_chunk, old_map) in old_chunks {
-            if old_chunk >= new_len {
-                remove_single_chunk(txn, dbs, db, (index_id, entity, old_chunk), old_map, &mut meta, true)?;
-            }
-        }
-
-        txn.put(db, &[TAG_META], &meta.encode())?;
-        Ok(BackpressureHint {
-            pending_count: meta.pending_count,
-            backpressure: meta.pending_count > PENDING_BACKPRESSURE_THRESHOLD,
-        })
+        set_entity_embeddings_in_txn(txn, dbs, def, db, entity, chunks)
     })?;
     Ok(hint)
 }
@@ -697,7 +721,7 @@ pub fn set_entity_embeddings_by_ext_id<S: KvStore, V: Vfs, C: Clock>(
 
             let lmk = live_map_key(entity, chunk);
             if let Some(old_raw) = txn.get(db, &lmk)? {
-                let old_map = LiveMapping::decode(old_raw)?;
+                let old_map = LiveMapping::decode(&old_raw)?;
                 if old_map.node_id.is_some() {
                     meta.live_nodes = meta.live_nodes.saturating_sub(1);
                     meta.dead_nodes = meta.dead_nodes.saturating_add(1);
@@ -768,14 +792,14 @@ fn list_live_chunks_for_entity<R: KvRead>(
             break;
         }
         let chunk = u32::from_be_bytes(k[9..13].try_into().expect("4"));
-        out.push((chunk, LiveMapping::decode(v)?));
+        out.push((chunk, LiveMapping::decode(&v)?));
         step = cur.next()?;
     }
     Ok(out)
 }
 
-fn remove_single_chunk<S: KvStore, V: Vfs>(
-    txn: &mut GatedWriteTxn<'_, S, V>,
+fn remove_single_chunk<W: KvMut>(
+    txn: &mut W,
     dbs: &SystemDbs,
     db: SubDbHandle,
     target: (IndexId, EntityKey, u32),
@@ -863,7 +887,7 @@ fn restore_chunks_for_entity<S: KvStore, V: Vfs>(
                 break;
             }
             let chunk = u32::from_be_bytes(k[12..16].try_into().expect("4"));
-            let (_, vec) = decode_primary_emb(v, dims)?;
+            let (_, vec) = decode_primary_emb(&v, dims)?;
             restored.push((chunk, vec));
             step = cur.next()?;
         }
@@ -938,15 +962,12 @@ fn load_node<R: KvRead>(txn: &R, db: SubDbHandle, id: u32, dims: usize) -> Resul
     let raw = txn
         .get(db, &node_key(id))?
         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("missing hnsw node {id}")))?;
-    PackedHnswNode::decode(raw, dims)
+    PackedHnswNode::decode(&raw, dims)
 }
 
 #[inline]
-fn borrow_node<'a, R: KvRead>(txn: &'a R, db: SubDbHandle, id: u32, dims: usize) -> Result<BorrowedHnswNode<'a>> {
-    let raw = txn
-        .get(db, &node_key(id))?
-        .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("missing hnsw node {id}")))?;
-    BorrowedHnswNode::decode(raw, dims)
+fn load_node_raw<'a, R: KvRead>(txn: &'a R, db: SubDbHandle, id: u32) -> Result<KvBytes<'a>> {
+    txn.get(db, &node_key(id))?.ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("missing hnsw node {id}")))
 }
 
 fn greedy_search_layer<R: KvRead>(
@@ -959,10 +980,12 @@ fn greedy_search_layer<R: KvRead>(
 ) -> Result<(u32, f32)> {
     let dims = q.dims();
     loop {
-        let node = borrow_node(txn, db, curr_id, dims)?;
+        let node_raw = load_node_raw(txn, db, curr_id)?;
+        let node = BorrowedHnswNode::decode(&node_raw, dims)?;
         let mut improved = false;
         for nid in node.layer_neighbors(layer) {
-            let n = borrow_node(txn, db, nid, dims)?;
+            let n_raw = load_node_raw(txn, db, nid)?;
+            let n = BorrowedHnswNode::decode(&n_raw, dims)?;
             let d = cosine_distance_prepared_vs_quant_ref(q, n.vec);
             if d < curr_dist {
                 curr_dist = d;
@@ -986,7 +1009,8 @@ fn search_layer_beam<R: KvRead>(
 ) -> Result<Vec<DistNode>> {
     let dims = q.dims();
     let ef = ef.max(1);
-    let ep_node = borrow_node(txn, db, entry_id, dims)?;
+    let ep_raw = load_node_raw(txn, db, entry_id)?;
+    let ep_node = BorrowedHnswNode::decode(&ep_raw, dims)?;
     let ep_dist = cosine_distance_prepared_vs_quant_ref(q, ep_node.vec);
 
     let mut visited: FxHashSet<u32> = FxHashSet::default();
@@ -1003,12 +1027,14 @@ fn search_layer_beam<R: KvRead>(
         if curr.dist > worst && results.len() >= ef {
             break;
         }
-        let node = borrow_node(txn, db, curr.id, dims)?;
+        let node_raw = load_node_raw(txn, db, curr.id)?;
+        let node = BorrowedHnswNode::decode(&node_raw, dims)?;
         for nid in node.layer_neighbors(layer) {
             if !visited.insert(nid) {
                 continue;
             }
-            let n = borrow_node(txn, db, nid, dims)?;
+            let n_raw = load_node_raw(txn, db, nid)?;
+            let n = BorrowedHnswNode::decode(&n_raw, dims)?;
             let d = cosine_distance_prepared_vs_quant_ref(q, n.vec);
             let worst_now = results.peek().map_or(f32::INFINITY, |r| r.dist);
             if d < worst_now || results.len() < ef {
@@ -1089,7 +1115,8 @@ fn search_layer_beam_filtered_with_caps<R: KvRead>(
     let dims = q.dims();
     let ef = ef.max(1);
 
-    let ep_node = borrow_node(txn, db, entry_id, dims)?;
+    let ep_raw = load_node_raw(txn, db, entry_id)?;
+    let ep_node = BorrowedHnswNode::decode(&ep_raw, dims)?;
     let ep_dist = cosine_distance_prepared_vs_quant_ref(q, ep_node.vec);
 
     let mut visited: FxHashSet<u32> = FxHashSet::default();
@@ -1123,7 +1150,7 @@ fn search_layer_beam_filtered_with_caps<R: KvRead>(
         let Some(lm_raw) = txn.get(db, &live_map_key(node.entity, node.chunk))? else {
             return Ok(false);
         };
-        let lm = LiveMapping::decode(lm_raw)?;
+        let lm = LiveMapping::decode(&lm_raw)?;
         Ok(lm.vec_gen == node.vec_gen)
     };
 
@@ -1198,12 +1225,14 @@ fn search_layer_beam_filtered_with_caps<R: KvRead>(
         if visited.len() >= max_visits {
             break;
         }
-        let node = borrow_node(txn, db, curr.id, dims)?;
+        let node_raw = load_node_raw(txn, db, curr.id)?;
+        let node = BorrowedHnswNode::decode(&node_raw, dims)?;
         for nid in node.layer0_neighbors() {
             if !visited.insert(nid) {
                 continue;
             }
-            let n = borrow_node(txn, db, nid, dims)?;
+            let n_raw = load_node_raw(txn, db, nid)?;
+            let n = BorrowedHnswNode::decode(&n_raw, dims)?;
             let d = cosine_distance_prepared_vs_quant_ref(q, n.vec);
             prune_stale_top(&mut results, &accepted, &best_by_entity);
             let cur_count = if best_chunk_per_entity { best_by_entity.len() } else { results.len() };
@@ -1238,11 +1267,11 @@ fn search_layer_beam_filtered_with_caps<R: KvRead>(
                     let raw2 = txn
                         .get(db, &node_key(nid2))?
                         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("missing hnsw node {nid2}")))?;
-                    let ek2 = peek_node_entity(raw2)?;
+                    let ek2 = peek_node_entity(&raw2)?;
                     if allowed.is_some_and(|set| !set.contains(&ek2)) {
                         continue;
                     }
-                    let n2 = BorrowedHnswNode::decode(raw2, dims)?;
+                    let n2 = BorrowedHnswNode::decode(&raw2, dims)?;
                     if !is_live(&n2)? {
                         continue;
                     }
@@ -1292,17 +1321,24 @@ fn select_neighbors_heuristic<R: KvRead>(
     candidates: &[DistNode],
     max_conn: usize,
 ) -> Result<Vec<u32>> {
-    let mut selected: Vec<(u32, QuantVecRef<'_>)> = Vec::with_capacity(max_conn);
+    let mut selected: Vec<(u32, KvBytes<'_>)> = Vec::with_capacity(max_conn);
     let mut pruned: Vec<u32> = Vec::new();
     for cand in candidates {
         if selected.len() >= max_conn {
             break;
         }
-        let cnode = borrow_node(txn, db, cand.id, dims)?;
-        let closer_to_selected =
-            selected.iter().any(|&(_, svec)| crate::quant::cosine_distance_quant_ref(cnode.vec, svec) < cand.dist);
+        let craw = load_node_raw(txn, db, cand.id)?;
+        let cvec = BorrowedHnswNode::decode_vec_ref(&craw, dims)?;
+        let mut closer_to_selected = false;
+        for (_, sraw) in &selected {
+            let svec = BorrowedHnswNode::decode_vec_ref(sraw, dims)?;
+            if crate::quant::cosine_distance_quant_ref(cvec, svec) < cand.dist {
+                closer_to_selected = true;
+                break;
+            }
+        }
         if !closer_to_selected {
-            selected.push((cand.id, cnode.vec));
+            selected.push((cand.id, craw));
         } else {
             pruned.push(cand.id);
         }
@@ -1317,8 +1353,8 @@ fn select_neighbors_heuristic<R: KvRead>(
     Ok(out)
 }
 
-fn insert_hnsw_node<S: KvStore, V: Vfs>(
-    txn: &mut GatedWriteTxn<'_, S, V>,
+fn insert_hnsw_node<W: KvMut>(
+    txn: &mut W,
     db: SubDbHandle,
     meta: &mut HnswMeta,
     entity: EntityKey,
@@ -1349,7 +1385,8 @@ fn insert_hnsw_node<S: KvStore, V: Vfs>(
     let q = PreparedQuery::new(f32_vec);
     let mut curr_id = ep_id;
     let mut curr_dist = {
-        let ep_node = borrow_node(&*txn, db, ep_id, dims)?;
+        let ep_raw = load_node_raw(txn, db, ep_id)?;
+        let ep_node = BorrowedHnswNode::decode(&ep_raw, dims)?;
         cosine_distance_prepared_vs_quant_ref(&q, ep_node.vec)
     };
 
@@ -1358,7 +1395,7 @@ fn insert_hnsw_node<S: KvStore, V: Vfs>(
     let max_l = meta.max_level as usize;
     // mutant-skip: replace \+ with \* in insert_hnsw_node
     for l in ((level as usize) + 1..=max_l).rev() {
-        let (nid, nd) = greedy_search_layer(&*txn, db, &q, curr_id, curr_dist, l)?;
+        let (nid, nd) = greedy_search_layer(txn, db, &q, curr_id, curr_dist, l)?;
         curr_id = nid;
         curr_dist = nd;
     }
@@ -1367,12 +1404,12 @@ fn insert_hnsw_node<S: KvStore, V: Vfs>(
     let top_connect = (level as usize).min(max_l);
     let mut to_link: Vec<(usize, Vec<u32>)> = Vec::with_capacity(top_connect + 1);
     for l in (0..=top_connect).rev() {
-        let cands = search_layer_beam(&*txn, db, &q, curr_id, HNSW_EF_CONSTRUCTION, l)?;
+        let cands = search_layer_beam(txn, db, &q, curr_id, HNSW_EF_CONSTRUCTION, l)?;
         if let Some(best) = cands.first() {
             curr_id = best.id;
         }
         let max_conn = if l == 0 { HNSW_M0 } else { HNSW_M };
-        let chosen = select_neighbors_heuristic(&*txn, db, dims, &cands, max_conn)?;
+        let chosen = select_neighbors_heuristic(txn, db, dims, &cands, max_conn)?;
         neighbors[l] = chosen.clone();
         to_link.push((l, chosen));
     }
@@ -1385,7 +1422,7 @@ fn insert_hnsw_node<S: KvStore, V: Vfs>(
     for (l, chosen) in to_link {
         let max_conn = if l == 0 { HNSW_M0 } else { HNSW_M };
         for nb_id in chosen {
-            let mut nb = load_node(&*txn, db, nb_id, dims)?;
+            let mut nb = load_node(txn, db, nb_id, dims)?;
             if nb.neighbors.len() <= l {
                 continue;
             }
@@ -1396,12 +1433,13 @@ fn insert_hnsw_node<S: KvStore, V: Vfs>(
                 if nb.neighbors[l].len() > max_conn {
                     let mut scored: Vec<DistNode> = Vec::with_capacity(nb.neighbors[l].len());
                     for &cid in &nb.neighbors[l] {
-                        let cn = borrow_node(&*txn, db, cid, dims)?;
+                        let cn_raw = load_node_raw(txn, db, cid)?;
+                        let cn = BorrowedHnswNode::decode(&cn_raw, dims)?;
                         let d = cosine_distance_owned_vs_ref(&nb.vec, cn.vec);
                         scored.push(DistNode { dist: d, id: cid });
                     }
                     scored.sort_by(|a, b| a.dist.total_cmp(&b.dist).then_with(|| a.id.cmp(&b.id)));
-                    nb.neighbors[l] = select_neighbors_heuristic(&*txn, db, dims, &scored, max_conn)?;
+                    nb.neighbors[l] = select_neighbors_heuristic(txn, db, dims, &scored, max_conn)?;
                 }
                 txn.put(db, &node_key(nb_id), &nb.encode())?;
             }
@@ -1477,68 +1515,87 @@ pub fn drain_pending_batch_with_receipt<S: KvStore, V: Vfs, C: Clock>(
             .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0)))?;
         let slot = def.slot;
         let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
-        let mut meta = load_meta_or_init(txn, db, def)?;
-
-        let mut items: Vec<(EntityKey, u32, PendingOp)> = Vec::with_capacity(limit.min(128));
-        {
-            let mut cur = txn.cursor(db)?;
-            let mut step = cur.seek_ge(&[TAG_PENDING])?;
-            while let Some((k, v)) = step {
-                if k.first() != Some(&TAG_PENDING) {
-                    break;
-                }
-                if k.len() != 13 {
-                    return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt vec_pending key"));
-                }
-                let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
-                let chunk = u32::from_be_bytes(k[9..13].try_into().expect("4"));
-                items.push((ek, chunk, PendingOp::decode(v)?));
-                if items.len() >= limit {
-                    break;
-                }
-                step = cur.next()?;
-            }
-        }
-        if items.is_empty() {
+        let (res, did_work) = drain_pending_in_txn(txn, dbs, def, db, limit)?;
+        if !did_work {
             // Concurrent drainer already emptied `TAG_PENDING`: abort cleanly without bumping `maint_seq`.
-            empty_needs_compaction = meta.should_compact();
+            empty_needs_compaction = res.needs_compaction;
             return Ok(None);
         }
-
-        let dims = meta.dims as usize;
-        for &(ek, chunk, op) in &items {
-            let pk = pending_key(ek, chunk);
-            if txn.del(db, &pk)? {
-                meta.pending_count = meta.pending_count.saturating_sub(1);
-            }
-            if let PendingOp::Upsert(gen_id) = op {
-                let lmk = live_map_key(ek, chunk);
-                let Some(lm_raw) = txn.get(db, &lmk)? else {
-                    continue;
-                };
-                let lm = LiveMapping::decode(lm_raw)?;
-                if lm.vec_gen != gen_id || lm.node_id.is_some() {
-                    continue;
-                }
-                let Some(emb_raw) = txn.get(dbs.embeddings, &primary_emb_key(index_id, ek, chunk))? else {
-                    continue;
-                };
-                let (emb_gen, vec) = decode_primary_emb(emb_raw, dims)?;
-                if emb_gen != gen_id {
-                    continue;
-                }
-                let node_id = insert_hnsw_node(txn, db, &mut meta, ek, chunk, gen_id, &vec)?;
-                txn.put(db, &lmk, &LiveMapping { node_id: Some(node_id), vec_gen: gen_id }.encode())?;
-            }
-        }
-
-        txn.put(db, &[TAG_META], &meta.encode())?;
-        Ok(Some((DrainResult { processed: items.len(), needs_compaction: meta.should_compact() }, slot)))
+        Ok(Some((res, slot)))
     })?;
     match committed {
         Some(((result, slot), mr)) => Ok((result, Some((slot, mr)))),
         None => Ok((DrainResult { processed: 0, needs_compaction: empty_needs_compaction }, None)),
     }
+}
+
+/// Drains up to `limit` pending vector entries into the HNSW graph inside any caller-owned write
+/// transaction (`W: KvMut`). Returns `(DrainResult, did_work)`.
+pub fn drain_pending_in_txn<W: KvMut>(
+    txn: &mut W,
+    dbs: &SystemDbs,
+    def: &IndexDef,
+    db: SubDbHandle,
+    limit: usize,
+) -> Result<(DrainResult, bool)> {
+    let mut meta = load_meta_or_init(txn, db, def)?;
+    if limit == 0 {
+        return Ok((DrainResult { processed: 0, needs_compaction: meta.should_compact() }, false));
+    }
+
+    let mut items: Vec<(EntityKey, u32, PendingOp)> = Vec::with_capacity(limit.min(128));
+    {
+        let mut cur = txn.cursor(db)?;
+        let mut step = cur.seek_ge(&[TAG_PENDING])?;
+        while let Some((k, v)) = step {
+            if k.first() != Some(&TAG_PENDING) {
+                break;
+            }
+            if k.len() != 13 {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt vec_pending key"));
+            }
+            let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
+            let chunk = u32::from_be_bytes(k[9..13].try_into().expect("4"));
+            items.push((ek, chunk, PendingOp::decode(&v)?));
+            if items.len() >= limit {
+                break;
+            }
+            step = cur.next()?;
+        }
+    }
+    if items.is_empty() {
+        return Ok((DrainResult { processed: 0, needs_compaction: meta.should_compact() }, false));
+    }
+
+    let dims = meta.dims as usize;
+    for &(ek, chunk, op) in &items {
+        let pk = pending_key(ek, chunk);
+        if txn.del(db, &pk)? {
+            meta.pending_count = meta.pending_count.saturating_sub(1);
+        }
+        if let PendingOp::Upsert(gen_id) = op {
+            let lmk = live_map_key(ek, chunk);
+            let Some(lm_raw) = txn.get(db, &lmk)? else {
+                continue;
+            };
+            let lm = LiveMapping::decode(&lm_raw)?;
+            if lm.vec_gen != gen_id || lm.node_id.is_some() {
+                continue;
+            }
+            let Some(emb_raw) = txn.get(dbs.embeddings, &primary_emb_key(def.id, ek, chunk))? else {
+                continue;
+            };
+            let (emb_gen, vec) = decode_primary_emb(&emb_raw, dims)?;
+            if emb_gen != gen_id {
+                continue;
+            }
+            let node_id = insert_hnsw_node(txn, db, &mut meta, ek, chunk, gen_id, &vec)?;
+            txn.put(db, &lmk, &LiveMapping { node_id: Some(node_id), vec_gen: gen_id }.encode())?;
+        }
+    }
+
+    txn.put(db, &[TAG_META], &meta.encode())?;
+    Ok((DrainResult { processed: items.len(), needs_compaction: meta.should_compact() }, true))
 }
 
 /// Drains ALL pending vectors in bounded `DEFAULT_DRAIN_BATCH` commits and compacts via ping-pong
@@ -1592,7 +1649,7 @@ pub fn compact_now_with_receipt<S: KvStore, V: Vfs, C: Clock>(
                 }
                 let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
                 let chunk = u32::from_be_bytes(k[9..13].try_into().expect("4"));
-                let lm = LiveMapping::decode(v)?;
+                let lm = LiveMapping::decode(&v)?;
                 live_entries.push((ek, chunk, lm.vec_gen));
                 step = cur.next()?;
             }
@@ -1603,7 +1660,7 @@ pub fn compact_now_with_receipt<S: KvStore, V: Vfs, C: Clock>(
             let Some(emb_raw) = txn.get(dbs.embeddings, &primary_emb_key(index_id, ek, chunk))? else {
                 continue;
             };
-            let (emb_gen, vec) = decode_primary_emb(emb_raw, dims)?;
+            let (emb_gen, vec) = decode_primary_emb(&emb_raw, dims)?;
             if emb_gen != vec_gen {
                 continue;
             }
@@ -1741,7 +1798,8 @@ pub fn search_near<R: KvRead>(
 
     // 1. HNSW search with zero-copy borrowed nodes + ACORN 2-hop predicate/tombstone bridging!
     if let Some(ep_id) = meta.entry_point {
-        let ep_node = borrow_node(txn, db, ep_id, dims)?;
+        let ep_raw = load_node_raw(txn, db, ep_id)?;
+        let ep_node = BorrowedHnswNode::decode(&ep_raw, dims)?;
         let mut curr_id = ep_id;
         let mut curr_dist = cosine_distance_prepared_vs_quant_ref(&q, ep_node.vec);
         for l in (1..=meta.max_level as usize).rev() {
@@ -1783,17 +1841,17 @@ pub fn search_near<R: KvRead>(
             if k.len() != 13 {
                 return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt pending key"));
             }
-            if let PendingOp::Upsert(gen_id) = PendingOp::decode(v)? {
+            if let PendingOp::Upsert(gen_id) = PendingOp::decode(&v)? {
                 let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
                 let chunk = u32::from_be_bytes(k[9..13].try_into().expect("4"));
                 if candidates.is_none_or(|set| set.contains(&ek))
                     && let Some(lm_raw) = txn.get(db, &live_map_key(ek, chunk))?
                 {
-                    let lm = LiveMapping::decode(lm_raw)?;
+                    let lm = LiveMapping::decode(&lm_raw)?;
                     if lm.vec_gen == gen_id
                         && let Some(emb_raw) = txn.get(dbs.embeddings, &primary_emb_key(def.id, ek, chunk))?
                     {
-                        let (emb_gen, body) = decode_primary_emb_ref(emb_raw, dims)?;
+                        let (emb_gen, body) = decode_primary_emb_ref(&emb_raw, dims)?;
                         if emb_gen == gen_id {
                             let sim = cosine_similarity_prepared_vs_f32_le(&q, body);
                             pending_exact.push(VectorHit { key: ek, chunk, score: sim });
@@ -1833,7 +1891,7 @@ pub fn search_near<R: KvRead>(
     let mut reranked: Vec<VectorHit> = Vec::with_capacity(hnsw_cands.len() + pending_exact.len());
     for ((ek, chunk), _) in hnsw_cands {
         if let Some(emb_raw) = txn.get(dbs.embeddings, &primary_emb_key(def.id, ek, chunk))? {
-            let (_, body) = decode_primary_emb_ref(emb_raw, dims)?;
+            let (_, body) = decode_primary_emb_ref(&emb_raw, dims)?;
             let sim = cosine_similarity_prepared_vs_f32_le(&q, body);
             reranked.push(VectorHit { key: ek, chunk, score: sim });
         }
@@ -1860,11 +1918,11 @@ pub fn search_like<R: KvRead>(
     let Some(lm_raw) = txn.get(db, &live_map_key(seed_entity, 0))? else {
         return Ok(Vec::new());
     };
-    let lm = LiveMapping::decode(lm_raw)?;
+    let lm = LiveMapping::decode(&lm_raw)?;
     let Some(emb_raw) = txn.get(dbs.embeddings, &primary_emb_key(def.id, seed_entity, 0))? else {
         return Ok(Vec::new());
     };
-    let (emb_gen, seed_vec) = decode_primary_emb(emb_raw, meta.dims as usize)?;
+    let (emb_gen, seed_vec) = decode_primary_emb(&emb_raw, meta.dims as usize)?;
     if emb_gen != lm.vec_gen {
         return Ok(Vec::new());
     }
@@ -1904,8 +1962,8 @@ fn exact_scan_allowed<R: KvRead>(
             }
             let chunk = u32::from_be_bytes(k[12..16].try_into().expect("4"));
             if let Some(lm_raw) = txn.get(db, &live_map_key(ek, chunk))? {
-                let lm = LiveMapping::decode(lm_raw)?;
-                let (emb_gen, body) = decode_primary_emb_ref(v, dims)?;
+                let lm = LiveMapping::decode(&lm_raw)?;
+                let (emb_gen, body) = decode_primary_emb_ref(&v, dims)?;
                 if emb_gen == lm.vec_gen {
                     let sim = cosine_similarity_prepared_vs_f32_le(q, body);
                     hits.push(VectorHit { key: ek, chunk, score: sim });
@@ -2035,7 +2093,7 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
                 }
                 let ek = EntityKey::from_be_bytes(k[4..12].try_into().expect("8"));
                 let chunk = u32::from_be_bytes(k[12..16].try_into().expect("4"));
-                let (gen_id, vec) = decode_primary_emb(v, *dims as usize)?;
+                let (gen_id, vec) = decode_primary_emb(&v, *dims as usize)?;
                 max_gen = max_gen.max(gen_id);
                 match read_packed_row(txn, dbs, ek)? {
                     Some(row) if row.header.type_id == def.type_id => {
@@ -2087,7 +2145,7 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
         };
         let expected_quant = Quantization::parse(schema_quant)?;
         let meta = match txn.get(db, &[TAG_META])? {
-            Some(raw) => match HnswMeta::decode(raw) {
+            Some(raw) => match HnswMeta::decode(&raw) {
                 Ok(m) => m,
                 Err(e) => {
                     push_mismatch(&mut mismatches, format!("corrupt HNSW meta: {}", e.message));
@@ -2126,7 +2184,7 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
                 }
                 let ek = EntityKey::from_be_bytes(k[4..12].try_into().expect("8"));
                 let chunk = u32::from_be_bytes(k[12..16].try_into().expect("4"));
-                let (gen_id, _) = decode_primary_emb(v, dims)?;
+                let (gen_id, _) = decode_primary_emb(&v, dims)?;
                 if let Some(row) = read_packed_row(txn, dbs, ek)?
                     && !row.header.is_trashed()
                     && row.header.type_id == def.type_id
@@ -2154,7 +2212,7 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
                 }
                 let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
                 let chunk = u32::from_be_bytes(k[9..13].try_into().expect("4"));
-                let lm = match LiveMapping::decode(v) {
+                let lm = match LiveMapping::decode(&v) {
                     Ok(lm) => lm,
                     Err(e) => {
                         push_mismatch(&mut mismatches, format!("corrupt live_map value: {}", e.message));
@@ -2215,7 +2273,7 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
                         format!("HNSW node {nid} >= meta.next_node_id {}", meta.next_node_id),
                     );
                 }
-                let node = match PackedHnswNode::decode(v, dims) {
+                let node = match PackedHnswNode::decode(&v, dims) {
                     Ok(n) => n,
                     Err(e) => {
                         push_mismatch(&mut mismatches, format!("corrupt HNSW node {nid}: {}", e.message));
@@ -2257,7 +2315,7 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
                     } else {
                         actual_live_nodes += 1;
                         if let Some(raw_emb) = txn.get(dbs.embeddings, &primary_emb_key(def.id, ek, chunk))? {
-                            let (_, primary_vec) = decode_primary_emb(raw_emb, dims)?;
+                            let (_, primary_vec) = decode_primary_emb(&raw_emb, dims)?;
                             expected_vec_buf.clear();
                             actual_vec_buf.clear();
                             QuantVec::from_f32(&primary_vec, meta.quantization).encode(&mut expected_vec_buf);
@@ -2436,7 +2494,7 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
                 let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
                 let chunk = u32::from_be_bytes(k[9..13].try_into().expect("4"));
                 actual_pending_count += 1;
-                match PendingOp::decode(v) {
+                match PendingOp::decode(&v) {
                     Ok(PendingOp::Upsert(gen_id)) => {
                         if expected_pending.get(&(ek, chunk)) != Some(&gen_id) {
                             push_mismatch(
@@ -2684,7 +2742,8 @@ mod phase3_hnsw_unit_tests {
         let ep = meta.entry_point.unwrap();
         let target_v = [0.13f32.cos(), 0.13f32.sin(), 0.065f32.cos(), 0.065f32.sin()];
         let qt = PreparedQuery::new(&target_v);
-        let ep_d = cosine_distance_prepared_vs_quant_ref(&qt, borrow_node(&ro2, db2, ep, 4).unwrap().vec);
+        let ep_raw = load_node_raw(&ro2, db2, ep).unwrap();
+        let ep_d = cosine_distance_prepared_vs_quant_ref(&qt, BorrowedHnswNode::decode(&ep_raw, 4).unwrap().vec);
         let (_, gd) = greedy_search_layer(&ro2, db2, &qt, ep, ep_d, 0).unwrap();
         assert!(gd < 0.05, "greedy_search_layer must descend toward closer node, got dist {gd}");
     }
@@ -2982,8 +3041,8 @@ mod phase3_hnsw_unit_tests {
         );
         assert!(
             check_corrupt(&|t, db, _, k1, k2| {
-                let lm1 = LiveMapping::decode(t.get(db, &live_map_key(k1, 0)).unwrap().unwrap()).unwrap();
-                let mut lm2 = LiveMapping::decode(t.get(db, &live_map_key(k2, 0)).unwrap().unwrap()).unwrap();
+                let lm1 = LiveMapping::decode(&t.get(db, &live_map_key(k1, 0)).unwrap().unwrap()).unwrap();
+                let mut lm2 = LiveMapping::decode(&t.get(db, &live_map_key(k2, 0)).unwrap().unwrap()).unwrap();
                 lm2.node_id = lm1.node_id;
                 t.put(db, &live_map_key(k2, 0), &lm2.encode()).unwrap();
             })
@@ -2992,7 +3051,7 @@ mod phase3_hnsw_unit_tests {
         );
         assert!(
             check_corrupt(&|t, db, _, k1, _| {
-                let mut lm1 = LiveMapping::decode(t.get(db, &live_map_key(k1, 0)).unwrap().unwrap()).unwrap();
+                let mut lm1 = LiveMapping::decode(&t.get(db, &live_map_key(k1, 0)).unwrap().unwrap()).unwrap();
                 lm1.node_id = Some(999);
                 t.put(db, &live_map_key(k1, 0), &lm1.encode()).unwrap();
             })
@@ -3126,7 +3185,7 @@ mod phase3_hnsw_unit_tests {
         );
         assert!(
             check_corrupt(&|t, db, _, k1, _| {
-                let mut lm = LiveMapping::decode(t.get(db, &live_map_key(k1, 0)).unwrap().unwrap()).unwrap();
+                let mut lm = LiveMapping::decode(&t.get(db, &live_map_key(k1, 0)).unwrap().unwrap()).unwrap();
                 lm.node_id = None;
                 t.put(db, &live_map_key(k1, 0), &lm.encode()).unwrap();
             })
@@ -3255,7 +3314,7 @@ mod phase3_hnsw_unit_tests {
         assert!(
             check_corrupt(&|t, db, _, k1, k2| {
                 for k in [k1, k2] {
-                    let mut lm = LiveMapping::decode(t.get(db, &live_map_key(k, 0)).unwrap().unwrap()).unwrap();
+                    let mut lm = LiveMapping::decode(&t.get(db, &live_map_key(k, 0)).unwrap().unwrap()).unwrap();
                     lm.node_id = None;
                     t.put(db, &live_map_key(k, 0), &lm.encode()).unwrap();
                 }

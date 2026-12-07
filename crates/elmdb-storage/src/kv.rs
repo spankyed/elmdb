@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+use std::ops::Bound;
+
 use crate::error::StorageError;
 use crate::locks::LockScopeId;
 
@@ -44,29 +47,42 @@ pub struct CommitReceipt {
     pub roots_sha256: [u8; 32],
 }
 
-/// Zero-copy borrowed `(key, value)` pair returned by a cursor.
-pub type KvEntry<'txn> = (&'txn [u8], &'txn [u8]);
+/// Borrowed (LMDB/Sim zero-copy) or owned (Hardwood) byte slice returned by KV reads.
+pub type KvBytes<'a> = Cow<'a, [u8]>;
 
-/// Zero-copy ordered cursor over a sub-database within a transaction.
+/// Ordered `(key, value)` pair returned by a cursor (`Cow::Borrowed` zero-copy on LMDB/Sim, `Cow::Owned` on Hardwood).
+pub type KvEntry<'txn> = (KvBytes<'txn>, KvBytes<'txn>);
+
+/// Ordered cursor over a sub-database within a transaction.
 pub trait KvCursor<'txn> {
     fn first(&mut self) -> Result<Option<KvEntry<'txn>>, StorageError>;
     fn last(&mut self) -> Result<Option<KvEntry<'txn>>, StorageError>;
     fn seek_ge(&mut self, key: &[u8]) -> Result<Option<KvEntry<'txn>>, StorageError>;
-    fn seek_exact(&mut self, key: &[u8]) -> Result<Option<&'txn [u8]>, StorageError>;
+    fn seek_exact(&mut self, key: &[u8]) -> Result<Option<KvBytes<'txn>>, StorageError>;
     fn next(&mut self) -> Result<Option<KvEntry<'txn>>, StorageError>;
     fn prev(&mut self) -> Result<Option<KvEntry<'txn>>, StorageError>;
 }
 
-/// Zero-copy read interface shared by read-only and read-write transactions.
+/// Read interface shared by read-only and read-write transactions across LMDB, Sim, and Hardwood.
 pub trait KvRead {
     type Cursor<'a>: KvCursor<'a>
     where
         Self: 'a;
 
-    fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<&[u8]>, StorageError>;
+    fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError>;
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError>;
     fn entries(&self, db: SubDbHandle) -> Result<u64, StorageError>;
-    /// Returns the MVCC snapshot transaction ID of this transaction (`mdb_txn_id` on LMDB).
+    /// Optional O(log N) exact key count within `(start, end)` when natively supported by the backend
+    /// (`Some(n)` on Hardwood via `Snap::count_in` / `Tx::count_in`; `None` on LMDB/Sim).
+    fn count_in(
+        &self,
+        _db: SubDbHandle,
+        _start: Bound<&[u8]>,
+        _end: Bound<&[u8]>,
+    ) -> Result<Option<u64>, StorageError> {
+        Ok(None)
+    }
+    /// Returns the MVCC snapshot transaction ID of this transaction (`mdb_txn_id` on LMDB, `seq` on Hardwood).
     fn txnid(&self) -> u64;
     /// Returns `true` iff this transaction is an immutable MVCC read-only snapshot (never a RW txn).
     fn is_read_only(&self) -> bool {
@@ -78,6 +94,101 @@ pub trait KvRead {
     }
     /// Opens an already-existing named sub-DB visible in this transaction (`Ok(None)` if absent).
     fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError>;
+    /// Returns `true` when `db` was opened with [`DbFlags::INTEGER_KEY`] (8-byte native-endian `u64`
+    /// keys ordered numerically rather than lexicographically).
+    fn is_integer_key(&self, _db: SubDbHandle) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+}
+
+/// Narrow write-mutation capability shared across `GatedWriteTxn`, `HardwoodWriteTxn`, and
+/// in-memory `check()` overlays without exposing raw commit/abort bypasses.
+pub trait KvMut: KvRead {
+    fn open_subdb(&mut self, name: &str, flags: DbFlags) -> Result<SubDbHandle, StorageError>;
+    fn put(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> Result<(), StorageError>;
+    /// Inserts `(key, val)` only if `key` does not already exist. Returns `true` if inserted.
+    fn put_no_overwrite(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> Result<bool, StorageError>;
+    /// Deletes `key`. Returns `true` if the key existed.
+    fn del(&mut self, db: SubDbHandle, key: &[u8]) -> Result<bool, StorageError>;
+    /// Empties all entries from `db`.
+    fn truncate(&mut self, db: SubDbHandle) -> Result<(), StorageError>;
+    /// Deletes all keys in `(start, end)` and returns how many keys were removed.
+    ///
+    /// Respects [`DbFlags::INTEGER_KEY`] numeric ordering (8-byte native-endian `u64`) when
+    /// `self.is_integer_key(db)?` is `true`. Backends with native range delete (such as Hardwood's
+    /// `Tx::delete_range`) override this for fast bulk pruning.
+    fn delete_range(&mut self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, StorageError> {
+        let integer_key = self.is_integer_key(db)?;
+        let end_u64 = if integer_key {
+            match start {
+                Bound::Included(lo) | Bound::Excluded(lo) if lo.len() != 8 => {
+                    return Err(StorageError::BadValSize { len: lo.len() });
+                }
+                _ => {}
+            }
+            match end {
+                Bound::Unbounded => None,
+                Bound::Included(hi) => {
+                    let arr: [u8; 8] = hi.try_into().map_err(|_| StorageError::BadValSize { len: hi.len() })?;
+                    Some((u64::from_ne_bytes(arr), true))
+                }
+                Bound::Excluded(hi) => {
+                    let arr: [u8; 8] = hi.try_into().map_err(|_| StorageError::BadValSize { len: hi.len() })?;
+                    Some((u64::from_ne_bytes(arr), false))
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        {
+            let mut cur = self.cursor(db)?;
+            let mut entry = match start {
+                Bound::Unbounded => cur.first()?,
+                Bound::Included(k) => cur.seek_ge(k)?,
+                Bound::Excluded(k) => match cur.seek_ge(k)? {
+                    Some((found, _)) if found.as_ref() == k => cur.next()?,
+                    other => other,
+                },
+            };
+            while let Some((k, _)) = entry {
+                let in_end = if integer_key {
+                    match end_u64 {
+                        None => true,
+                        Some((hi_val, inclusive)) => {
+                            let arr: [u8; 8] = k.as_ref().try_into().map_err(|_| {
+                                StorageError::Corrupted(format!(
+                                    "corrupt INTEGER_KEY length {} in delete_range",
+                                    k.len()
+                                ))
+                            })?;
+                            let kv = u64::from_ne_bytes(arr);
+                            if inclusive { kv <= hi_val } else { kv < hi_val }
+                        }
+                    }
+                } else {
+                    match end {
+                        Bound::Unbounded => true,
+                        Bound::Included(hi) => k.as_ref() <= hi,
+                        Bound::Excluded(hi) => k.as_ref() < hi,
+                    }
+                };
+                if !in_end {
+                    break;
+                }
+                keys.push(k.into_owned());
+                entry = cur.next()?;
+            }
+        }
+        let mut deleted = 0u64;
+        for key in keys {
+            if self.del(db, &key)? {
+                deleted += 1;
+            }
+        }
+        Ok(deleted)
+    }
 }
 
 /// Write transaction interface with native LIFO nested savepoints and O(1) sub-DB truncate.
@@ -302,7 +413,7 @@ mod kv_read_default_tests {
         fn seek_ge(&mut self, _key: &[u8]) -> Result<Option<KvEntry<'a>>, StorageError> {
             Ok(None)
         }
-        fn seek_exact(&mut self, _key: &[u8]) -> Result<Option<&'a [u8]>, StorageError> {
+        fn seek_exact(&mut self, _key: &[u8]) -> Result<Option<KvBytes<'a>>, StorageError> {
             Ok(None)
         }
     }
@@ -310,7 +421,7 @@ mod kv_read_default_tests {
     struct DummyRw;
     impl KvRead for DummyRw {
         type Cursor<'a> = DummyCursor;
-        fn get(&self, _db: SubDbHandle, _key: &[u8]) -> Result<Option<&[u8]>, StorageError> {
+        fn get(&self, _db: SubDbHandle, _key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
             Ok(None)
         }
         fn cursor(&self, _db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {

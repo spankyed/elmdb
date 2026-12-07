@@ -650,7 +650,13 @@ dependencies = [
 name = "elmdb-hardwood"
 version = "0.1.0"
 dependencies = [
+ "elmdb-engine",
+ "elmdb-projections",
+ "elmdb-query",
+ "elmdb-sim",
  "elmdb-storage",
+ "elmdb-vec",
+ "elmdb-wire",
  "hardwood",
  "tempfile",
  "thiserror",

@@ -30,6 +30,6 @@ pub use commit::{
 pub use ids::{EntityKey, FieldId, FieldMask, IndexId, RelKey, RelKindId, RoleId, TypeId, TypeMask};
 pub use row::{
     DecodedFieldRef, INLINE_BLOB_THRESHOLD, MAX_EXT_ID_BYTES, MAX_INLINE_ROW_BYTES, PackedEdge, PackedRow,
-    PackedRowRef, RowHeader, RowHeaderRef, ScalarRef, decode_row_header_ref, resolve_row_fields,
+    PackedRowLayout, PackedRowRef, RowHeader, RowHeaderRef, ScalarRef, decode_row_header_ref, resolve_row_fields,
     resolve_row_fields_parts, resolve_single_field, visit_resolved_row_fields_owned,
 };

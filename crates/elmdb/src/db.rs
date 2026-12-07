@@ -2399,7 +2399,7 @@ impl Database {
         let mut item = cur.first()?;
         while let Some((k, _)) = item {
             if k.len() == 8 {
-                let ek = EntityKey::from_ne_bytes(k.try_into().expect("8"));
+                let ek = EntityKey::from_ne_bytes(k.as_ref().try_into().expect("8"));
                 if let Some(row) = read_stored_row(&ro, &schema, &dbs, ek)? {
                     let ext_id = row.id.clone();
                     on_record(PrimaryRecord::Entity(row))?;
@@ -2425,7 +2425,7 @@ impl Database {
             let mut item = cur.first()?;
             while let Some((k, _)) = item {
                 if k.len() == 8 {
-                    let ek = EntityKey::from_ne_bytes(k.try_into().expect("8"));
+                    let ek = EntityKey::from_ne_bytes(k.as_ref().try_into().expect("8"));
                     if let Some(row_and_extra) = elmdb_engine::read_raw_dump_row(&ro, &schema, &dbs, ek)? {
                         rows.push(row_and_extra);
                     }
@@ -2519,7 +2519,7 @@ fn read_canonical_edges_resolved_in_txn<R: KvRead>(
 ) -> Result<Vec<CanonicalRelationRow>> {
     let target_key = match target_id {
         Some(tid) => match ro.get(dbs.ext_id, tid.as_bytes())? {
-            Some(bytes) if bytes.len() == 8 => Some(EntityKey(u64::from_le_bytes(bytes.try_into().unwrap()))),
+            Some(bytes) if bytes.len() == 8 => Some(EntityKey(u64::from_le_bytes(bytes.as_ref().try_into().unwrap()))),
             Some(_) => return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt ext_id entry")),
             None => return Ok(Vec::new()),
         },
@@ -2682,7 +2682,7 @@ fn lookup_key_ext_id_in_txn<R: KvRead>(
     let Some(raw) = ro.get(dbs.entities, &key.to_ne_bytes())? else {
         return Ok(None);
     };
-    let (hdr, _) = decode_row_header(raw)?;
+    let (hdr, _) = decode_row_header(&raw)?;
     Ok(Some(hdr.ext_id))
 }
 

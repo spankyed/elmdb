@@ -238,7 +238,7 @@ fn lmdb_empty_values_and_fixed_8_byte_int_keys_parity() {
         let i = tx.open_subdb("ints", DbFlags::INTEGER_KEY).unwrap();
         // Empty value must succeed cleanly without C NULL memcpy UB.
         tx.put(b, b"empty", &[]).unwrap();
-        assert_eq!(tx.get(b, b"empty").unwrap(), Some(&[][..]));
+        assert_eq!(tx.get(b, b"empty").unwrap().as_deref(), Some(&[][..]));
         // 4-byte key in INTEGER_KEY DB must fail (fixed 8-byte u64 only).
         assert!(matches!(tx.put(i, &1u32.to_ne_bytes(), b"x"), Err(StorageError::BadValSize { len: 4 })));
         // Invalid sub-DB names must fail identically.
@@ -285,14 +285,14 @@ fn lmdb_reopen_preopens_subdbs_safely_across_ro_drops_threads_and_flag_checks() 
     {
         let ro1 = lmdb.begin_read().unwrap();
         let b = lmdb.open_subdb_ro(&ro1, "bytes", DbFlags::DEFAULT).unwrap().unwrap();
-        assert_eq!(ro1.get(b, b"k").unwrap(), Some(b"v".as_slice()));
+        assert_eq!(ro1.get(b, b"k").unwrap().as_deref(), Some(b"v".as_slice()));
     }
     {
         let ro2 = lmdb.begin_read().unwrap();
         let b = lmdb.open_subdb_ro(&ro2, "bytes", DbFlags::DEFAULT).unwrap().unwrap();
         let i = lmdb.open_subdb_ro(&ro2, "ints", DbFlags::INTEGER_KEY).unwrap().unwrap();
-        assert_eq!(ro2.get(b, b"k").unwrap(), Some(b"v".as_slice()));
-        assert_eq!(ro2.get(i, &42u64.to_ne_bytes()).unwrap(), Some(b"row42".as_slice()));
+        assert_eq!(ro2.get(b, b"k").unwrap().as_deref(), Some(b"v".as_slice()));
+        assert_eq!(ro2.get(i, &42u64.to_ne_bytes()).unwrap().as_deref(), Some(b"row42".as_slice()));
 
         // Cold-cache flag mismatch MUST be rejected!
         assert!(matches!(lmdb.open_subdb_ro(&ro2, "ints", DbFlags::DEFAULT), Err(StorageError::InvalidState(_))));
@@ -323,7 +323,7 @@ fn lmdb_reopen_preopens_subdbs_safely_across_ro_drops_threads_and_flag_checks() 
 
     let ro_new = lmdb.begin_read().unwrap();
     let late = lmdb.open_subdb_ro(&ro_new, "late_db", DbFlags::DEFAULT).unwrap().unwrap();
-    assert_eq!(ro_new.get(late, b"x").unwrap(), Some(b"1".as_slice()));
+    assert_eq!(ro_new.get(late, b"x").unwrap().as_deref(), Some(b"1".as_slice()));
     drop(ro_new);
 
     // 4. Concurrent multi-threaded RO opens and reads must be race-free.
@@ -335,8 +335,8 @@ fn lmdb_reopen_preopens_subdbs_safely_across_ro_drops_threads_and_flag_checks() 
                 let ro = store.begin_read().unwrap();
                 let b = store.open_subdb_ro(&ro, "bytes", DbFlags::DEFAULT).unwrap().unwrap();
                 let i = store.open_subdb_ro(&ro, "ints", DbFlags::INTEGER_KEY).unwrap().unwrap();
-                assert_eq!(ro.get(b, b"k").unwrap(), Some(b"v".as_slice()));
-                assert_eq!(ro.get(i, &42u64.to_ne_bytes()).unwrap(), Some(b"row42".as_slice()));
+                assert_eq!(ro.get(b, b"k").unwrap().as_deref(), Some(b"v".as_slice()));
+                assert_eq!(ro.get(i, &42u64.to_ne_bytes()).unwrap().as_deref(), Some(b"row42".as_slice()));
             }
         }));
     }
@@ -367,7 +367,7 @@ fn lmdb_ping_pong_subdb_pool_never_hits_dbs_full_and_preserves_mvcc() {
     for epoch in 1..=500u32 {
         let pinned_reader = gate.begin_read().unwrap();
         let prev_epoch = format!("{}", epoch - 1);
-        assert_eq!(pinned_reader.get(active_db, b"gen").unwrap(), Some(prev_epoch.as_bytes()));
+        assert_eq!(pinned_reader.get(active_db, b"gen").unwrap().as_deref(), Some(prev_epoch.as_bytes()));
 
         let staging_slot = pool.allocate().unwrap();
         // Run the writer on a separate OS thread while `pinned_reader` stays open on this thread,
@@ -388,7 +388,7 @@ fn lmdb_ping_pong_subdb_pool_never_hits_dbs_full_and_preserves_mvcc() {
             .unwrap()
         });
 
-        assert_eq!(pinned_reader.get(active_db, b"gen").unwrap(), Some(prev_epoch.as_bytes()));
+        assert_eq!(pinned_reader.get(active_db, b"gen").unwrap().as_deref(), Some(prev_epoch.as_bytes()));
         drop(pinned_reader);
 
         pool.recycle(active_slot).unwrap();
@@ -426,7 +426,7 @@ fn lmdb_aborted_subdb_creation_does_not_poison_dbi_cache() {
 
     let ro = lmdb.begin_read().unwrap();
     let db_ro = lmdb.open_subdb_ro(&ro, "ephemeral", DbFlags::DEFAULT).unwrap().unwrap();
-    assert_eq!(ro.get(db_ro, b"a").unwrap(), Some(b"2".as_slice()));
+    assert_eq!(ro.get(db_ro, b"a").unwrap().as_deref(), Some(b"2".as_slice()));
 }
 
 #[test]
@@ -439,7 +439,7 @@ fn child_print_boot_id_and_read_helper() {
     let lmdb = LmdbStore::open(&dir, LmdbConfig { max_readers: 4, ..LmdbConfig::default() }).unwrap();
     let ro = lmdb.begin_read().unwrap();
     let db = lmdb.open_subdb_ro(&ro, "data", DbFlags::DEFAULT).unwrap().unwrap();
-    assert_eq!(ro.get(db, b"hello").unwrap(), Some(b"world".as_slice()));
+    assert_eq!(ro.get(db, b"hello").unwrap().as_deref(), Some(b"world".as_slice()));
 }
 
 #[test]
@@ -580,7 +580,7 @@ fn lmdb_batch2_review_stress_concurrent_grow_sync_dbi_commit_thundering_herd_and
                 for i in (0..120u32).rev() {
                     let name = format!("dyn_db_{i}");
                     if let Some(db) = s.open_subdb_ro(&ro, &name, DbFlags::DEFAULT).unwrap() {
-                        assert_eq!(ro.get(db, b"v").unwrap(), Some(name.as_bytes()));
+                        assert_eq!(ro.get(db, b"v").unwrap().as_deref(), Some(name.as_bytes()));
                         break;
                     }
                 }

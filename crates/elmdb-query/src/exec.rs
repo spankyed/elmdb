@@ -3,13 +3,14 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrd};
 use std::sync::{Arc, OnceLock};
 
 use elmdb_engine::{
     Cardinality, CompiledSchema, DecodedFieldRef, Engine, EntityKey, FieldId, FieldKind, FieldMask, IndexDef, IndexId,
-    IndexKind, PackedRow, PackedRowRef, RelKindId, RowHeader, ScalarRef, SystemDbs, TypeId, read_commit_seq,
-    read_packed_field, read_packed_row, read_packed_row_projected, read_row_header,
+    IndexKind, PackedRow, PackedRowLayout, PackedRowRef, RelKindId, RowHeader, ScalarRef, SystemDbs, TypeId,
+    read_commit_seq, read_packed_field, read_packed_row, read_packed_row_projected, read_row_header,
     row::{blob_key, decode_row_header_ref},
     scan_adj_in_raw, scan_adj_out_raw, scan_type_keys_in_range,
 };
@@ -17,7 +18,7 @@ use elmdb_projections::{
     CollatorCache, order, rank, text, trigram,
     value::{self, GuidedAction, ValueDecodeHint, ValueIndexChunkCursor, ValueKeyClass},
 };
-use elmdb_storage::{Clock, DbFlags, KvCursor, KvRead, KvStore, SubDbHandle, Vfs};
+use elmdb_storage::{Clock, DbFlags, KvBytes, KvCursor, KvRead, KvStore, SubDbHandle, Vfs};
 use elmdb_vec::{SearchNearOpts, search_like, search_near};
 use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode, Result, compare_numeric, value::compare_int_float};
 use levenshtein_automata::{DFA, Distance, LevenshteinAutomatonBuilder, SINK_STATE};
@@ -324,12 +325,12 @@ impl StreamOp {
                 while let Some((k, v)) = step {
                     ctx.check_cancel()?;
                     if k.len() == 8 {
-                        let ek = EntityKey::from_ne_bytes(k.try_into().expect("8"));
+                        let ek = EntityKey::from_ne_bytes(k.as_ref().try_into().expect("8"));
                         *after_key = Some(ek);
                         let visible = if *include_trashed {
                             true
                         } else {
-                            let (hdr, _) = decode_row_header_ref(v)?;
+                            let (hdr, _) = decode_row_header_ref(&v)?;
                             !hdr.is_trashed()
                         };
                         if visible {
@@ -363,12 +364,17 @@ impl StreamOp {
                 Ok(true)
             }
             Self::Filter { input, expr, include_trashed, in_batch, in_pos } => {
+                // Scale initial upstream pull to downstream demand (`cap`) and double up to
+                // `BATCH_SIZE` only when refills are needed — avoids pulling 256 index keys to
+                // answer `LIMIT 10` on high-selectivity filters (`openLowestTen`).
+                let mut pull = cap.clamp(16, BATCH_SIZE) as u16;
                 while (out.len as usize) < cap {
                     if *in_pos >= in_batch.len as usize {
-                        if !input.next_batch(ctx, BATCH_SIZE as u16, in_batch)? {
+                        if !input.next_batch(ctx, pull, in_batch)? {
                             break;
                         }
                         *in_pos = 0;
+                        pull = pull.saturating_mul(2).min(BATCH_SIZE as u16);
                     }
                     let ek = in_batch.keys[*in_pos];
                     let sc = in_batch.scores[*in_pos];
@@ -544,7 +550,7 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
         let Some(raw) = self.txn.get(self.dbs.entities, &key.to_ne_bytes())? else {
             return Ok(None);
         };
-        let (hdr, _) = decode_row_header_ref(raw)?;
+        let (hdr, _) = decode_row_header_ref(&raw)?;
         Ok(Some((hdr.type_id, hdr.is_trashed())))
     }
     /// Reads ONLY the un-decompressed `RowHeader` (`type_id`, `ext_id`, `trashed`) without
@@ -570,7 +576,7 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
         let Some(raw) = self.txn.get(self.dbs.entities, &key.to_ne_bytes())? else {
             return Ok(None);
         };
-        let row_ref = PackedRowRef::parse(raw)?;
+        let row_ref = PackedRowRef::parse(&raw)?;
         self.explain.rows_scanned += 1;
         let val_opt = row_ref.get_field_ref(field, |fid| Ok(self.txn.get(self.dbs.blobs, &blob_key(key, fid))?))?;
         let view = val_opt.as_ref().map(|d| match d {
@@ -767,7 +773,22 @@ impl QueryEngine {
         recorder: &mut dyn QueryReadRecorder,
         mode: ExecMode,
     ) -> Result<QueryOutput> {
-        let dbs = engine.dbs();
+        self.execute_with_dbs(txn, engine.dbs(), schema, plan, budgets, recorder, mode)
+    }
+
+    /// Executes `plan` directly against any [`KvRead`] transaction and [`SystemDbs`] handle set
+    /// (e.g., `HardwoodSnapTxn` or `HardwoodWriteTxn`) without requiring an LMDB `Engine`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_with_dbs<R: KvRead>(
+        &self,
+        txn: &R,
+        dbs: SystemDbs,
+        schema: &CompiledSchema,
+        plan: &LogicalPlan,
+        budgets: ExecBudgets<'_>,
+        recorder: &mut dyn QueryReadRecorder,
+        mode: ExecMode,
+    ) -> Result<QueryOutput> {
         let force_unoptimized = mode == ExecMode::ForceUnoptimizedScan;
         let (strategy_opt, explain) = if force_unoptimized {
             (None, ExplainPlan { access_path: "ForceUnoptimizedScan".into(), ..Default::default() })
@@ -2765,7 +2786,38 @@ fn is_entity_visible<R: KvRead>(ctx: &mut ExecCtx<'_, R>, key: EntityKey, includ
 enum LazyPackedRow<'a> {
     Unloaded,
     Missing,
-    Loaded(PackedRowRef<'a>),
+    Loaded { raw: KvBytes<'a>, layout: PackedRowLayout },
+}
+
+impl<'a> LazyPackedRow<'a> {
+    fn load<'b, R: KvRead>(
+        &'b mut self,
+        txn: &'a R,
+        entities_db: SubDbHandle,
+        rows_scanned: &mut u64,
+        key: EntityKey,
+    ) -> Result<Option<PackedRowRef<'b>>> {
+        match self {
+            LazyPackedRow::Missing => Ok(None),
+            LazyPackedRow::Loaded { raw, layout } => Ok(Some(layout.bind(raw)?)),
+            LazyPackedRow::Unloaded => match txn.get(entities_db, &key.to_ne_bytes())? {
+                None => {
+                    *self = LazyPackedRow::Missing;
+                    Ok(None)
+                }
+                Some(raw) => {
+                    // Validate and extract offsets ONCE; subsequent conjuncts re-bind in O(1).
+                    let layout = PackedRowLayout::parse(&raw)?;
+                    *rows_scanned += 1;
+                    *self = LazyPackedRow::Loaded { raw, layout };
+                    match self {
+                        LazyPackedRow::Loaded { raw, layout } => Ok(Some(layout.bind(raw)?)),
+                        _ => unreachable!(),
+                    }
+                }
+            },
+        }
+    }
 }
 
 fn eval_predicate_field<'a, R: KvRead, T>(
@@ -2781,21 +2833,8 @@ fn eval_predicate_field<'a, R: KvRead, T>(
     if let Some(cached) = ctx.row_cache.get(&key) {
         return Ok(Some(eval(cached.fields.get(&field).map(ValueView::Canon))?));
     }
-    let row_ref = match *lazy_row {
-        LazyPackedRow::Loaded(r) => r,
-        LazyPackedRow::Missing => return Ok(None),
-        LazyPackedRow::Unloaded => match ctx.txn.get(ctx.dbs.entities, &key.to_ne_bytes())? {
-            None => {
-                *lazy_row = LazyPackedRow::Missing;
-                return Ok(None);
-            }
-            Some(raw) => {
-                let parsed = PackedRowRef::parse(raw)?;
-                ctx.explain.rows_scanned += 1;
-                *lazy_row = LazyPackedRow::Loaded(parsed);
-                parsed
-            }
-        },
+    let Some(row_ref) = lazy_row.load(ctx.txn, ctx.dbs.entities, &mut ctx.explain.rows_scanned, key)? else {
+        return Ok(None);
     };
     let val_opt = row_ref.get_field_ref(field, |fid| Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(key, fid))?))?;
     let view = val_opt.as_ref().map(|d| match d {
@@ -2901,21 +2940,8 @@ fn eval_predicate_with_row<'a, R: KvRead>(
             if let Some(cached) = ctx.row_cache.get(&key) {
                 return Ok(eval_re(cached.fields.get(field).map(ValueView::Canon)));
             }
-            let row_ref = match *lazy_row {
-                LazyPackedRow::Loaded(r) => r,
-                LazyPackedRow::Missing => return Ok(false),
-                LazyPackedRow::Unloaded => match ctx.txn.get(ctx.dbs.entities, &key.to_ne_bytes())? {
-                    None => {
-                        *lazy_row = LazyPackedRow::Missing;
-                        return Ok(false);
-                    }
-                    Some(raw) => {
-                        let parsed = PackedRowRef::parse(raw)?;
-                        ctx.explain.rows_scanned += 1;
-                        *lazy_row = LazyPackedRow::Loaded(parsed);
-                        parsed
-                    }
-                },
+            let Some(row_ref) = lazy_row.load(ctx.txn, ctx.dbs.entities, &mut ctx.explain.rows_scanned, key)? else {
+                return Ok(false);
             };
             let val_opt =
                 row_ref.get_field_ref(*field, |fid| Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(key, fid))?))?;
@@ -4147,6 +4173,14 @@ enum BoundOrderPlan<'a> {
         conjuncts: Vec<FilterExpr>,
         reverse: bool,
     },
+    /// Count-driven (`KvRead::count_in`) filter-vs-order pushdown: scans a single-field
+    /// `Value` index on the order column and applies the filter streaming with early stop at `limit`.
+    FilteredValueOrder {
+        idx: &'a IndexDef,
+        db: SubDbHandle,
+        expr: FilterExpr,
+        reverse: bool,
+    },
     ScoreLimit {
         top_k_heap: bool,
     },
@@ -4157,9 +4191,10 @@ enum BoundOrderPlan<'a> {
 impl BoundOrderPlan<'_> {
     fn order_pushdown_name(&self) -> Option<String> {
         match self {
-            Self::OrderIndex { idx, .. } | Self::ValueIndexScan { idx, .. } | Self::ValueKeyset { idx, .. } => {
-                Some(idx.name.clone())
-            }
+            Self::OrderIndex { idx, .. }
+            | Self::ValueIndexScan { idx, .. }
+            | Self::ValueKeyset { idx, .. }
+            | Self::FilteredValueOrder { idx, .. } => Some(idx.name.clone()),
             Self::CompoundValueOrder { matched, .. } => Some(matched.index_name.clone()),
             Self::TypeKeyOrder { .. } | Self::ScoreLimit { .. } | Self::TopKHeap | Self::FullSort => None,
         }
@@ -4324,9 +4359,158 @@ fn bind_order_plan<'a, R: KvRead>(
                 Ok(fallback)
             }
         }
-        OrderPlan::TopKHeap => Ok(fallback),
+        OrderPlan::TopKHeap => {
+            if let Some(plan) = try_bind_filtered_value_order(ctx, input, order, after, limit)? {
+                return Ok(plan);
+            }
+            Ok(fallback)
+        }
         OrderPlan::FullSort => Ok(BoundOrderPlan::FullSort),
     }
+}
+
+/// Uses backend-provided O(log N) range counts (`KvRead::count_in`, supported by Hardwood's
+/// counted B-tree) to choose between scanning the filter index + Top-K heap versus scanning a
+/// single-field `Value` index on the order field and filtering until `limit` rows match.
+///
+/// Evaluated at bind time (never cached in `PlanCache`) so literal-dependent selectivity
+/// (`status == "open"` matching 90% vs `status == "urgent"` matching 0.05%) picks the optimal
+/// plan on every execution even on a warm plan cache.
+fn try_bind_filtered_value_order<'a, R: KvRead>(
+    ctx: &mut ExecCtx<'a, R>,
+    input: &LogicalNode,
+    order: &OrderSpec,
+    after: Option<&Cursor>,
+    limit: Option<u64>,
+) -> Result<Option<BoundOrderPlan<'a>>> {
+    if after.is_some() {
+        return Ok(None);
+    }
+    let Some(lim) = limit.filter(|&l| l > 0) else {
+        return Ok(None);
+    };
+    let LogicalNode::Filter { input: src, expr } = input else {
+        return Ok(None);
+    };
+    let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = src.as_ref() else {
+        return Ok(None);
+    };
+    let OrderSpec::Field { field, dir, locale: None } = order else {
+        return Ok(None);
+    };
+
+    // Find a ready single-field Value index on `(type_id, field)`.
+    let mut order_idx: Option<&'a IndexDef> = None;
+    for idx in &ctx.schema.indexes {
+        if idx.type_id == *type_id
+            && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.as_slice() == [*field])
+            && is_index_ready(ctx.txn, &ctx.dbs, idx.id)?
+        {
+            order_idx = Some(idx);
+            break;
+        }
+    }
+    let Some(order_idx) = order_idx else {
+        return Ok(None);
+    };
+    let Some(order_db) = ctx.open_index_ro(order_idx.id)? else {
+        return Ok(None);
+    };
+
+    // Probe `count_in` on `dbs.adj` `TAG_TYPE_LIST` (`0x05 || TypeId(2B BE) || EntityKey(8B BE)`)
+    // FIRST so backends without counted trees (LMDB, SimKvStore) exit immediately, and so we get
+    // the exact entity cardinality of `type_id` in O(log N) even when `order_db` has duplicate values.
+    let tid_be = type_id.0.to_be_bytes();
+    let type_lo = [0x05u8, tid_be[0], tid_be[1]];
+    let type_hi_buf;
+    let type_hi: &[u8] = match type_id.0.checked_add(1) {
+        Some(next_tid) => {
+            let nbe = next_tid.to_be_bytes();
+            type_hi_buf = [0x05u8, nbe[0], nbe[1]];
+            &type_hi_buf
+        }
+        None => &[0x06u8],
+    };
+    let Some(type_count) = ctx.txn.count_in(ctx.dbs.adj, Bound::Included(&type_lo), Bound::Excluded(type_hi))? else {
+        return Ok(None);
+    };
+    if type_count == 0 {
+        return Ok(None);
+    }
+
+    ctx.check_cancel()?;
+    if value::has_long_keys(ctx.txn, order_db)?
+        || value::has_without_keys(ctx.txn, order_db)?
+        || value::has_unordered_keys(ctx.txn, order_db)?
+    {
+        return Ok(None);
+    }
+
+    let mut conjuncts = Vec::new();
+    flatten_and(expr, &mut conjuncts);
+    let Some(m) = find_best_compound_value_index(ctx.txn, &ctx.dbs, ctx.schema, *type_id, &conjuncts, None)? else {
+        return Ok(None);
+    };
+    // Require all conjuncts to be covered by the filter index so `filter_count` is not
+    // overestimated by an unindexed highly selective residual predicate.
+    if m.eq_conjuncts.len() + usize::from(m.trailing_conjunct.is_some()) != conjuncts.len() {
+        return Ok(None);
+    }
+    let Some((start_inc, end_exc)) = &m.byte_range else {
+        return Ok(None);
+    };
+    let Some(filter_db) = ctx.open_index_ro(m.index_id)? else {
+        return Ok(None);
+    };
+    // Probe filter_db aux partitions directly without recording them on `ctx.recorder` so
+    // choosing `FilteredValueOrder` never adds spurious watch dependencies on `filter_db`.
+    if value::has_long_keys(ctx.txn, filter_db)?
+        || (!m.binds_all_columns()
+            && (value::has_without_keys(ctx.txn, filter_db)? || value::has_unordered_keys(ctx.txn, filter_db)?))
+    {
+        return Ok(None);
+    }
+
+    // Compute exact entity count for full-equality matches via O(1) `value::count_eq` (handles
+    // bucketed postings where many entities share one `TAG_MAIN` key), or a conservative lower
+    // bound via O(log N) `count_in` on distinct `TAG_MAIN` keys for range/prefix matches.
+    let filter_count = if m.trailing_conjunct.is_none() && m.binds_all_columns() {
+        let mut eq_vals: Vec<&CanonicalValue> = Vec::with_capacity(m.eq_conjuncts.len());
+        for &ci in &m.eq_conjuncts {
+            if let FilterExpr::Eq(_, v) = &conjuncts[ci] {
+                eq_vals.push(v);
+            } else {
+                return Ok(None);
+            }
+        }
+        value::count_eq(ctx.txn, filter_db, &eq_vals)?
+    } else {
+        let Some(distinct_vals) =
+            ctx.txn.count_in(filter_db, Bound::Included(start_inc.as_slice()), Bound::Excluded(end_exc.as_slice()))?
+        else {
+            return Ok(None);
+        };
+        distinct_vals
+    };
+    let effective_filter = filter_count.min(type_count);
+    if effective_filter == 0 {
+        return Ok(None);
+    }
+
+    // Expected rows visited by scanning `order_db` until `lim` rows pass the filter is
+    // `lim * (type_count / effective_filter)`. Require a 2x margin over scanning all
+    // `effective_filter` rows via the filter index: `2 * lim * type_count < effective_filter^2`.
+    let order_work = (lim as u128).saturating_mul(type_count as u128).saturating_mul(2);
+    let filter_work = (effective_filter as u128).saturating_mul(effective_filter as u128);
+    if order_work < filter_work {
+        return Ok(Some(BoundOrderPlan::FilteredValueOrder {
+            idx: order_idx,
+            db: order_db,
+            expr: expr.clone(),
+            reverse: *dir == OrderDir::Desc,
+        }));
+    }
+    Ok(None)
 }
 
 fn eval_order_slice<R: KvRead>(
@@ -4465,6 +4649,26 @@ fn eval_order_slice<R: KvRead>(
                 };
             }
             return Ok(stream.with_limit(limit));
+        }
+        // Fast path #1e: Count-driven (`Snap::count_in`) Order-index scan + streaming Filter + early stop.
+        BoundOrderPlan::FilteredValueOrder { idx, db, expr, reverse } => {
+            // Record ALL 4 partitions (`0x01..0x05`) so inserting a long/null/unordered value invalidates!
+            ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
+            ctx.explain.pushed_filters.push(format!("FilteredValueOrder({})", idx.name));
+            ctx.explain.residual_filters += 1;
+            let base = StreamOp::ValueIndex {
+                db,
+                cursor: Box::new(ValueIndexChunkCursor::new(vec![0x01], vec![0x02], reverse)),
+                tmp: Vec::with_capacity(BATCH_SIZE),
+            };
+            let filtered = StreamOp::Filter {
+                input: Box::new(base),
+                expr,
+                include_trashed: false,
+                in_batch: Box::default(),
+                in_pos: 0,
+            };
+            return Ok(filtered.with_limit(limit));
         }
         // Fast path #2: Push `limit` directly into `Score` when ordering by `Score(Desc)` with no cursor.
         BoundOrderPlan::ScoreLimit { top_k_heap } => (limit, top_k_heap),

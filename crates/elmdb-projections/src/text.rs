@@ -945,7 +945,7 @@ fn recompute_dict_bounds_from_blocks<R: KvRead>(txn: &R, db: SubDbHandle, term: 
         if k.len() != prefix.len() + 8 || !k.starts_with(&prefix) {
             break;
         }
-        let (btf, blen, _, _) = PostingBlock::decode_header(v)?;
+        let (btf, blen, _, _) = PostingBlock::decode_header(&v)?;
         max_tf = max_tf.max(btf);
         min_len = min_len.min(blen);
         step = cur.next()?;
@@ -971,7 +971,7 @@ fn remove_stored_doc<W: KvMut>(
 
     // Remove length entry.
     let lk = length_key(bucket);
-    if let Some(raw) = txn.get(db, &lk)?.map(ToOwned::to_owned) {
+    if let Some(raw) = txn.get(db, &lk)?.map(std::borrow::Cow::into_owned) {
         let mut entries = decode_length_block(&raw)?;
         if let Ok(idx) = entries.binary_search_by_key(&offset, |&(o, _)| o) {
             entries.remove(idx);
@@ -986,7 +986,7 @@ fn remove_stored_doc<W: KvMut>(
     // Remove postings, positional skip entries & update dict.
     for (term, old_wtf, _) in &old_doc.terms {
         let bk = block_key(term, bucket);
-        if let Some(raw) = txn.get(db, &bk)?.map(ToOwned::to_owned) {
+        if let Some(raw) = txn.get(db, &bk)?.map(std::borrow::Cow::into_owned) {
             let mut blk = PostingBlock::decode(&raw)?;
             if let Ok(idx) = blk.postings.binary_search_by_key(&offset, |p| p.offset) {
                 blk.postings.remove(idx);
@@ -999,7 +999,7 @@ fn remove_stored_doc<W: KvMut>(
             }
         }
         let pk = pos_key(term, bucket);
-        if let Some(raw) = txn.get(db, &pk)?.map(ToOwned::to_owned) {
+        if let Some(raw) = txn.get(db, &pk)?.map(std::borrow::Cow::into_owned) {
             let mut pblk = PosBlock::decode(&raw)?;
             if let Ok(idx) = pblk.entries.binary_search_by_key(&offset, |&(o, _)| o) {
                 pblk.entries.remove(idx);
@@ -1011,7 +1011,7 @@ fn remove_stored_doc<W: KvMut>(
             }
         }
         let dk = dict_key(term);
-        if let Some(raw) = txn.get(db, &dk)?.map(ToOwned::to_owned) {
+        if let Some(raw) = txn.get(db, &dk)?.map(std::borrow::Cow::into_owned) {
             let mut entry = TermDictEntry::decode(&raw)?;
             entry.doc_freq = entry.doc_freq.saturating_sub(1);
             if entry.doc_freq == 0 {
@@ -1049,7 +1049,7 @@ fn insert_stored_doc<W: KvMut>(
 
     // Insert length entry.
     let lk = length_key(bucket);
-    let mut entries = match txn.get(db, &lk)?.map(ToOwned::to_owned) {
+    let mut entries = match txn.get(db, &lk)?.map(std::borrow::Cow::into_owned) {
         Some(raw) => decode_length_block(&raw)?,
         None => Vec::new(),
     };
@@ -1062,7 +1062,7 @@ fn insert_stored_doc<W: KvMut>(
     // Insert postings, positional skip entries & update dict.
     for (term, wtf, fpos) in &doc.terms {
         let bk = block_key(term, bucket);
-        let mut blk = match txn.get(db, &bk)?.map(ToOwned::to_owned) {
+        let mut blk = match txn.get(db, &bk)?.map(std::borrow::Cow::into_owned) {
             Some(raw) => PostingBlock::decode(&raw)?,
             None => PostingBlock { max_weighted_tf: 0, min_weighted_doc_len: u64::MAX, postings: Vec::new() },
         };
@@ -1075,7 +1075,7 @@ fn insert_stored_doc<W: KvMut>(
         txn.put(db, &bk, &blk.encode())?;
 
         let pk = pos_key(term, bucket);
-        let mut pblk = match txn.get(db, &pk)?.map(ToOwned::to_owned) {
+        let mut pblk = match txn.get(db, &pk)?.map(std::borrow::Cow::into_owned) {
             Some(raw) => PosBlock::decode(&raw)?,
             None => PosBlock { entries: Vec::new() },
         };
@@ -1086,7 +1086,7 @@ fn insert_stored_doc<W: KvMut>(
         txn.put(db, &pk, &pblk.encode())?;
 
         let dk = dict_key(term);
-        let mut entry = match txn.get(db, &dk)?.map(ToOwned::to_owned) {
+        let mut entry = match txn.get(db, &dk)?.map(std::borrow::Cow::into_owned) {
             Some(raw) => TermDictEntry::decode(&raw)?,
             None => TermDictEntry { doc_freq: 0, max_weighted_tf: 0, min_weighted_doc_len: u64::MAX },
         };
@@ -1110,12 +1110,12 @@ pub fn apply_delta<W: KvMut>(
     _before: Option<&PackedRow>,
     after: Option<&PackedRow>,
 ) -> Result<()> {
-    let mut stats = match txn.get(db, &[TAG_STATS])?.map(ToOwned::to_owned) {
+    let mut stats = match txn.get(db, &[TAG_STATS])?.map(std::borrow::Cow::into_owned) {
         Some(raw) => TextStats::decode(&raw)?,
         None => TextStats::empty(fields.len()),
     };
 
-    let existing_doc = txn.get(db, &doc_key(key))?.map(ToOwned::to_owned);
+    let existing_doc = txn.get(db, &doc_key(key))?.map(std::borrow::Cow::into_owned);
     let new_doc = match after {
         Some(r) => build_doc_from_row(r, fields, stem_lang)?,
         None => None,
@@ -1200,7 +1200,7 @@ pub fn prefix_terms<R: KvRead>(
         if !k.starts_with(&key_prefix) {
             break;
         }
-        let entry = TermDictEntry::decode(v)?;
+        let entry = TermDictEntry::decode(&v)?;
         let term_str =
             std::str::from_utf8(&k[1..]).map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "non-utf8 dict key"))?;
         if heap.len() < limit {
@@ -1286,7 +1286,7 @@ enum PhraseCheck {
     BucketEmpty,
 }
 
-type CachedPosBucket<'a> = Option<(u64, Option<&'a [u8]>)>;
+type CachedPosBucket<'a> = Option<(u64, Option<elmdb_storage::KvBytes<'a>>)>;
 
 /// Zero-zstd positional phrase verifier backed by per-term per-bucket `TAG_POS` skip blocks
 /// with a single-slot borrowed-slice cache per unique phrase term.
@@ -1311,7 +1311,7 @@ impl<'a> PhraseVerifier<'a> {
                 let Some(raw) = txn.get(db, &dict_key(term))? else {
                     return Ok(None);
                 };
-                if TermDictEntry::decode(raw)?.doc_freq == 0 {
+                if TermDictEntry::decode(&raw)?.doc_freq == 0 {
                     return Ok(None);
                 }
                 let idx = unique_terms.len();
@@ -1334,22 +1334,23 @@ impl<'a> PhraseVerifier<'a> {
 
         // 1. Ensure every unique phrase term has a `TAG_POS` block in `bucket` (zero-copy cached!).
         for i in 0..self.unique_terms.len() {
-            let raw_opt = match self.cache[i] {
-                Some((cached_b, cached_raw)) if cached_b == bucket => cached_raw,
+            let has_block = match &self.cache[i] {
+                Some((cached_b, cached_raw)) if *cached_b == bucket => cached_raw.is_some(),
                 _ => {
                     let fetched = txn.get(db, &pos_key(&self.unique_terms[i], bucket))?;
+                    let present = fetched.is_some();
                     self.cache[i] = Some((bucket, fetched));
-                    fetched
+                    present
                 }
             };
-            if raw_opt.is_none() {
+            if !has_block {
                 return Ok(PhraseCheck::BucketEmpty);
             }
         }
 
         // 2. Single-term phrase: just check presence in `PosBlock` via O(log count) binary search.
         if self.slots.len() == 1 {
-            let raw0 = self.cache[self.slots[0].0].expect("populated").1.expect("non-empty");
+            let raw0 = self.cache[self.slots[0].0].as_ref().expect("populated").1.as_deref().expect("non-empty");
             return Ok(if PosBlock::find_doc_positions(raw0, offset)?.is_some() {
                 PhraseCheck::Matched
             } else {
@@ -1360,7 +1361,7 @@ impl<'a> PhraseVerifier<'a> {
         // 3. Decode positions ONLY for `offset` across each unique phrase term (aborting early on miss!).
         let mut decoded_unique: Vec<TermFieldPositions> = Vec::with_capacity(self.unique_terms.len());
         for i in 0..self.unique_terms.len() {
-            let raw = self.cache[i].expect("populated").1.expect("non-empty");
+            let raw = self.cache[i].as_ref().expect("populated").1.as_deref().expect("non-empty");
             let Some(fpos) = PosBlock::find_doc_positions(raw, offset)? else {
                 return Ok(PhraseCheck::NotMatched);
             };
@@ -1484,7 +1485,7 @@ impl BmwTermCursor {
         let Some(dict_raw) = txn.get(db, &dict_key(term))? else {
             return Ok(None);
         };
-        let dict = TermDictEntry::decode(dict_raw)?;
+        let dict = TermDictEntry::decode(&dict_raw)?;
         if dict.doc_freq == 0 {
             return Ok(None);
         }
@@ -1509,7 +1510,7 @@ impl BmwTermCursor {
                 if bucket >= MAX_VALID_BUCKET {
                     return Err(ElmdbError::new(ErrorCode::Corrupted, "posting block bucket out of u64 key range"));
                 }
-                let (max_tf, min_len, max_doc_offset, _) = PostingBlock::decode_header(v)?;
+                let (max_tf, min_len, max_doc_offset, _) = PostingBlock::decode_header(&v)?;
                 blocks.push((bucket, max_tf, min_len, max_doc_offset));
                 step = cur.next()?;
             }
@@ -1619,7 +1620,7 @@ impl BmwTermCursor {
                 let raw = txn
                     .get(db, &self.key_buf)?
                     .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing posting block during BMW scan"))?;
-                PostingBlock::decode_into(raw, &mut self.decoded)?;
+                PostingBlock::decode_into(&raw, &mut self.decoded)?;
                 self.decoded_block_idx = Some(self.block_idx);
                 self.post_idx = 0;
             }
@@ -1672,7 +1673,7 @@ pub fn expanded_prefix_terms<R: KvRead>(
     if !expanded.iter().any(|(t, _)| t == prefix)
         && let Some(raw) = txn.get(db, &dict_key(prefix))?
     {
-        let entry = TermDictEntry::decode(raw)?;
+        let entry = TermDictEntry::decode(&raw)?;
         if entry.doc_freq > 0 {
             expanded.push((prefix.to_owned(), entry));
         }
@@ -1899,7 +1900,7 @@ pub fn search_bmw_full<R: KvRead>(
     let Some(stats_raw) = txn.get(db, &[TAG_STATS])? else {
         return Ok((Vec::new(), BmwSearchStats::default()));
     };
-    let stats = TextStats::decode(stats_raw)?;
+    let stats = TextStats::decode(&stats_raw)?;
     if stats.doc_count == 0 {
         return Ok((Vec::new(), BmwSearchStats::default()));
     }
@@ -2299,7 +2300,7 @@ pub fn search_exhaustive_reference<R: KvRead>(
     let Some(stats_raw) = txn.get(db, &[TAG_STATS])? else {
         return Ok(Vec::new());
     };
-    let stats = TextStats::decode(stats_raw)?;
+    let stats = TextStats::decode(&stats_raw)?;
     if stats.doc_count == 0 {
         return Ok(Vec::new());
     }
@@ -2314,7 +2315,7 @@ pub fn search_exhaustive_reference<R: KvRead>(
     for tok in analyzed {
         if seen.insert(tok.term.clone()) {
             let df = match txn.get(db, &dict_key(&tok.term))? {
-                Some(raw) => TermDictEntry::decode(raw)?.doc_freq,
+                Some(raw) => TermDictEntry::decode(&raw)?.doc_freq,
                 None => 0,
             };
             if df == 0 {
@@ -2340,7 +2341,7 @@ pub fn search_exhaustive_reference<R: KvRead>(
         }
         let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
         if candidates.is_none_or(|set| set.contains(&ek)) {
-            let doc = StoredDoc::decode(v)?;
+            let doc = StoredDoc::decode(&v)?;
             let mut score = 0.0;
             let mut matched = 0usize;
             for (term, idf) in &terms {

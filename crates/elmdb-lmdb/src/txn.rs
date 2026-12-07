@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ffi::CString;
 use std::marker::PhantomData;
 use std::ptr::{self, NonNull};
@@ -5,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use elmdb_storage::{
-    CommitReceipt, DbFlags, KvCursor, KvRead, KvWrite, OrderedArcReadGuard, StorageError, SubDbHandle,
+    CommitReceipt, DbFlags, KvBytes, KvCursor, KvRead, KvWrite, OrderedArcReadGuard, StorageError, SubDbHandle,
 };
 use lmdb_master_sys as ffi;
 
@@ -57,8 +58,8 @@ impl KvRead for LmdbRoTxn<'_> {
     where
         Self: 'a;
 
-    fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<&[u8]>, StorageError> {
-        raw_get(&self.inner, self.txn.as_ptr(), db, key)
+    fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
+        raw_get(&self.inner, self.txn.as_ptr(), db, key).map(|opt| opt.map(Cow::Borrowed))
     }
 
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
@@ -84,6 +85,10 @@ impl KvRead for LmdbRoTxn<'_> {
 
     fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
         open_subdb_existing_raw(&self.inner, self.txn.as_ptr(), &[], name, flags)
+    }
+
+    fn is_integer_key(&self, db: SubDbHandle) -> Result<bool, StorageError> {
+        Ok(lookup_flags(&self.inner, db)?.integer_key)
     }
 }
 
@@ -234,9 +239,9 @@ impl KvRead for LmdbRwTxn<'_> {
     where
         Self: 'a;
 
-    fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<&[u8]>, StorageError> {
+    fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
         let flags = self.lookup_flags(db)?;
-        raw_get_with_flags(&self.inner, self.active_raw(), db, flags, key)
+        raw_get_with_flags(&self.inner, self.active_raw(), db, flags, key).map(|opt| opt.map(Cow::Borrowed))
     }
 
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
@@ -259,6 +264,10 @@ impl KvRead for LmdbRwTxn<'_> {
 
     fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
         open_subdb_existing_raw(&self.inner, self.active_raw(), &self.pending_dbis, name, flags)
+    }
+
+    fn is_integer_key(&self, db: SubDbHandle) -> Result<bool, StorageError> {
+        Ok(self.lookup_flags(db)?.integer_key)
     }
 }
 
@@ -746,7 +755,7 @@ mod tests {
         assert!(rw.put_no_overwrite(db, odd_key_1, b"v42").unwrap());
         assert!(!rw.put_no_overwrite(db, odd_key_1, b"v42-dup").unwrap());
         rw.put(db, odd_key_1, b"v42-upd").unwrap();
-        assert_eq!(rw.get(db, odd_key_1).unwrap(), Some(b"v42-upd".as_slice()));
+        assert_eq!(rw.get(db, odd_key_1).unwrap().as_deref(), Some(b"v42-upd".as_slice()));
         // Insert 400 odd-aligned integer keys to force LMDB B-tree branch splits (`mdb_cmp_long` 8-byte alignment).
         let mut bulk_buf = [0u8; 17];
         let bulk_off = if (bulk_buf.as_ptr() as usize).is_multiple_of(2) { 1 } else { 0 };
@@ -760,20 +769,23 @@ mod tests {
             let mut cur = rw.cursor(db).unwrap();
             let (k, v) = cur.seek_ge(odd_key_1).unwrap().unwrap();
             assert_eq!(k, odd_key_1);
-            assert_eq!(v, b"v42-upd");
-            assert_eq!(cur.seek_exact(odd_key_1).unwrap(), Some(b"v42-upd".as_slice()));
+            assert_eq!(v.as_ref(), b"v42-upd");
+            assert_eq!(cur.seek_exact(odd_key_1).unwrap().as_deref(), Some(b"v42-upd".as_slice()));
             bulk_buf[bulk_off..bulk_off + 8].copy_from_slice(&350u64.to_ne_bytes());
             let k350 = &bulk_buf[bulk_off..bulk_off + 8];
-            assert_eq!(cur.seek_exact(k350).unwrap(), Some(b"payload-forcing-branch-page-split-1234567890".as_slice()));
+            assert_eq!(
+                cur.seek_exact(k350).unwrap().as_deref(),
+                Some(b"payload-forcing-branch-page-split-1234567890".as_slice())
+            );
         }
         let (_, mg) = rw.commit_raw().unwrap();
         drop(mg);
 
         let ro = store.begin_read().unwrap();
-        assert_eq!(ro.get(db, odd_key_1).unwrap(), Some(b"v42-upd".as_slice()));
+        assert_eq!(ro.get(db, odd_key_1).unwrap().as_deref(), Some(b"v42-upd".as_slice()));
         {
             let mut cur = ro.cursor(db).unwrap();
-            assert_eq!(cur.seek_exact(odd_key_1).unwrap(), Some(b"v42-upd".as_slice()));
+            assert_eq!(cur.seek_exact(odd_key_1).unwrap().as_deref(), Some(b"v42-upd".as_slice()));
         }
         drop(ro);
 
@@ -818,7 +830,7 @@ mod tests {
             .unwrap();
             let ro = store.begin_read().unwrap();
             let db0 = ro.open_subdb_existing("sub_0", DbFlags::DEFAULT).unwrap().expect("sub_0 present");
-            assert_eq!(ro.get(db0, b"k").unwrap(), Some(b"v".as_slice()));
+            assert_eq!(ro.get(db0, b"k").unwrap().as_deref(), Some(b"v".as_slice()));
         }
 
         // Reopening with `max_dbs` too small to fit all existing named sub-DBs MUST fail with `DbsFull`.
@@ -878,7 +890,7 @@ mod tests {
 
             // Reader `begin_read` + `get` MUST NOT block even with a parked `dbi_publish_gate` writer!
             let ro = store.begin_read().unwrap();
-            assert_eq!(ro.get(seeded_db, b"k1").unwrap(), Some(b"v1".as_slice()));
+            assert_eq!(ro.get(seeded_db, b"k1").unwrap().as_deref(), Some(b"v1".as_slice()));
             drop(ro);
 
             tx_copy_release.send(()).unwrap();
@@ -917,7 +929,7 @@ mod tests {
         .unwrap();
         let ro = bak.begin_read().unwrap();
         let db = ro.open_subdb_existing("seeded", DbFlags::DEFAULT).unwrap().expect("seeded present in backup");
-        assert_eq!(ro.get(db, b"k1").unwrap(), Some(b"v1".as_slice()));
+        assert_eq!(ro.get(db, b"k1").unwrap().as_deref(), Some(b"v1".as_slice()));
         drop(ro);
         drop(bak);
 
@@ -1195,7 +1207,7 @@ mod tests {
 
             // Reading and syncing in parent triggers `MDB_MAP_RESIZED` -> `adopt_resized_map()` -> clean re-pin!
             let ro = gate.begin_read().unwrap();
-            assert_eq!(ro.get(db, b"from_child").unwrap(), Some(b"resized_ok".as_slice()));
+            assert_eq!(ro.get(db, b"from_child").unwrap().as_deref(), Some(b"resized_ok".as_slice()));
             drop(ro);
             assert!(gate.map_size() >= 2 * 1024 * 1024);
             assert!(store.has_durable_pin(), "durable pin must remain active after adopt_resized_map()");

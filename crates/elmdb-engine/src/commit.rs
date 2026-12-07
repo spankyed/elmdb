@@ -3,8 +3,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use elmdb_storage::{
-    Clock, CommitReceipt, DbFlags, DurabilityGate, DurabilityMode, GatedWriteTxn, KvCursor, KvRead, KvStore, MetaLock,
-    RecoveryReport, SchemaEpochLock, StorageError, SubDbHandle, SubDbPool, Vfs,
+    Clock, CommitReceipt, DbFlags, DurabilityGate, DurabilityMode, GatedWriteTxn, KvCursor, KvMut, KvRead, KvStore,
+    MetaLock, RecoveryReport, SchemaEpochLock, StorageError, SubDbHandle, SubDbPool, Vfs,
 };
 use elmdb_wire::{
     CanonicalValue, CommitReturnFlags, ElmdbError, EntityTarget, ErrorCode, Result, WireOp, decode_batch,
@@ -75,7 +75,7 @@ pub struct SystemDbs {
 }
 
 impl SystemDbs {
-    pub fn open_or_create<S: KvStore, V: Vfs>(txn: &mut GatedWriteTxn<'_, S, V>) -> Result<Self> {
+    pub fn open_or_create<W: KvMut>(txn: &mut W) -> Result<Self> {
         Ok(Self {
             meta: txn.open_subdb("meta", DbFlags::DEFAULT)?,
             ext_id: txn.open_subdb("ext_id", DbFlags::DEFAULT)?,
@@ -804,7 +804,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                             return Err(ElmdbError::new(ErrorCode::InvalidArgument, "rewritten external ID > 256 B"));
                         }
                         let mut row = decode_row(&raw, |fid| {
-                            Ok(txn.get(self.dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned))
+                            Ok(txn.get(self.dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
                         })?;
                         txn.del(self.dbs.ext_id, row.header.ext_id.as_bytes())?;
                         if !txn.put_no_overwrite(self.dbs.ext_id, new_ext.as_bytes(), &key.0.to_le_bytes())? {
@@ -1300,7 +1300,7 @@ fn validate_and_resolve_loaded_field<R: KvRead>(
         let raw = txn
             .get(dbs.entities, &target_key.to_ne_bytes())?
             .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing entity row for ext_id"))?;
-        let (hdr, _) = decode_row_header(raw)?;
+        let (hdr, _) = decode_row_header(&raw)?;
         if !to.contains(&hdr.type_id) {
             return Err(ElmdbError::new(
                 ErrorCode::ValidationFailed,
@@ -1314,11 +1314,11 @@ fn validate_and_resolve_loaded_field<R: KvRead>(
 /// Reads the persisted `(next_entity_key, next_rel_key)` sequence high-water marks in `txn`.
 pub fn read_sequence_hwms_in_txn<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<(u64, u64)> {
     let entity_hwm = match txn.get(dbs.sequences, SEQ_ENTITY_KEY)? {
-        Some(bytes) => decode_u64_le(bytes, "SEQ_ENTITY_KEY")?,
+        Some(bytes) => decode_u64_le(&bytes, "SEQ_ENTITY_KEY")?,
         None => 0,
     };
     let rel_hwm = match txn.get(dbs.sequences, SEQ_REL_KEY)? {
-        Some(bytes) => decode_u64_le(bytes, "SEQ_REL_KEY")?,
+        Some(bytes) => decode_u64_le(&bytes, "SEQ_REL_KEY")?,
         None => 0,
     };
     Ok((entity_hwm, rel_hwm))
@@ -1439,7 +1439,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             }
 
             let cur_hwm = match txn.get(dbs.sequences, SEQ_ENTITY_KEY)? {
-                Some(bytes) => decode_u64_le(bytes, "SEQ_ENTITY_KEY")?,
+                Some(bytes) => decode_u64_le(&bytes, "SEQ_ENTITY_KEY")?,
                 None => 0,
             };
             let final_hwm = cur_hwm.max(max_key);
@@ -1512,7 +1512,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 txn.put(dbs.adj, &adj_by_kind_key(edge.kind, edge.key), &[])?;
             }
             let cur_hwm = match txn.get(dbs.sequences, SEQ_REL_KEY)? {
-                Some(bytes) => decode_u64_le(bytes, "SEQ_REL_KEY")?,
+                Some(bytes) => decode_u64_le(&bytes, "SEQ_REL_KEY")?,
                 None => 0,
             };
             let final_hwm = cur_hwm.max(max_rel_key);
@@ -1610,9 +1610,10 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 let Some(raw) = txn.get(self.dbs.entities, &key.to_ne_bytes())? else {
                     continue;
                 };
-                let prev_blobs: FxHashSet<FieldId> = blob_field_ids_of(raw)?.into_iter().collect();
-                let mut packed =
-                    decode_row(raw, |fid| Ok(txn.get(self.dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned)))?;
+                let prev_blobs: FxHashSet<FieldId> = blob_field_ids_of(&raw)?.into_iter().collect();
+                let mut packed = decode_row(&raw, |fid| {
+                    Ok(txn.get(self.dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
+                })?;
                 let Some(td) = next_schema.type_by_id(packed.header.type_id) else {
                     continue;
                 };
@@ -1686,9 +1687,10 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
                     continue;
                 };
-                let prev_blobs: FxHashSet<FieldId> = blob_field_ids_of(raw)?.into_iter().collect();
-                let mut packed =
-                    decode_row(raw, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned)))?;
+                let prev_blobs: FxHashSet<FieldId> = blob_field_ids_of(&raw)?.into_iter().collect();
+                let mut packed = decode_row(&raw, |fid| {
+                    Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
+                })?;
                 for (k, v) in extra_fields {
                     packed.extra.insert(k.clone(), v.clone());
                 }
@@ -1729,8 +1731,9 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
                     continue;
                 };
-                let mut packed =
-                    decode_row(raw, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned)))?;
+                let mut packed = decode_row(&raw, |fid| {
+                    Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
+                })?;
                 packed.header.created_at_ms = *created_at_ms;
                 packed.header.updated_at_ms = *updated_at_ms;
                 packed.header.trashed_at_ms = *trashed_at_ms;
@@ -1758,8 +1761,8 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                     let mut item = cur.first()?;
                     while let Some((k, v)) = item {
                         if k.len() == 8 {
-                            let rk = RelKey::from_ne_bytes(k.try_into().expect("8"));
-                            let mut edge = PackedEdge::decode(rk, v)?;
+                            let rk = RelKey::from_ne_bytes(k.as_ref().try_into().expect("8"));
+                            let mut edge = PackedEdge::decode(rk, &v)?;
                             if let Some(q) = queues.get_mut(&(edge.kind, edge.src, edge.dst))
                                 && let Some(ts) = q.pop_front()
                             {
@@ -1866,7 +1869,10 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             return Ok(None);
         };
         let key = EntityKey(u64::from_le_bytes(
-            key_bytes.try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt ext_id key bytes"))?,
+            key_bytes
+                .as_ref()
+                .try_into()
+                .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt ext_id key bytes"))?,
         ));
         read_stored_row(&ro, &schema, &self.dbs, key)
     }
@@ -1889,7 +1895,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         let Some(raw) = ro.get(self.dbs.entities, &key.to_ne_bytes())? else {
             return Ok(None);
         };
-        Ok(Some(decode_row_header(raw)?.0.ext_id))
+        Ok(Some(decode_row_header(&raw)?.0.ext_id))
     }
 
     /// Lists all entities of `type_name` (active or archived).
@@ -2003,7 +2009,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
         let Some(raw) = self.txn.get(self.engine.dbs.entities, &key.to_ne_bytes())? else {
             return Ok(None);
         };
-        Ok(Some(decode_row_header(raw)?.0.ext_id))
+        Ok(Some(decode_row_header(&raw)?.0.ext_id))
     }
 
     /// Pending monotonic commit sequence number assigned to this write transaction.
@@ -2368,7 +2374,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
         let Some(key_bytes) = self.txn.get(self.engine.dbs.ext_id, ext_id.as_bytes())? else {
             return Ok(None);
         };
-        let key = EntityKey(decode_u64_le(key_bytes, "ext_id")?);
+        let key = EntityKey(decode_u64_le(&key_bytes, "ext_id")?);
         read_stored_row(&self.txn, &self.schema, &self.engine.dbs, key)
     }
 
@@ -2590,7 +2596,10 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                     .get(self.engine.dbs.ext_id, ext.as_bytes())?
                     .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity '{ext}' not found")))?;
                 Ok(EntityKey(u64::from_le_bytes(
-                    bytes.try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt ext_id entry"))?,
+                    bytes
+                        .as_ref()
+                        .try_into()
+                        .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt ext_id entry"))?,
                 )))
             }
         }
@@ -2601,7 +2610,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
         seq_key[0] = SEQ_AUTO_ID_PREFIX;
         seq_key[1..3].copy_from_slice(&tdef.id.0.to_be_bytes());
         let prev_auto = match self.txn.get(self.engine.dbs.sequences, &seq_key)? {
-            Some(bytes) => decode_u64_le(bytes, "SEQ_AUTO_ID")?,
+            Some(bytes) => decode_u64_le(&bytes, "SEQ_AUTO_ID")?,
             None => 0,
         };
         let mut cand = prev_auto
@@ -2623,7 +2632,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
 
     fn alloc_entity_key(&mut self) -> Result<EntityKey> {
         let next = match self.txn.get(self.engine.dbs.sequences, SEQ_ENTITY_KEY)? {
-            Some(bytes) => decode_u64_le(bytes, "SEQ_ENTITY_KEY")?
+            Some(bytes) => decode_u64_le(&bytes, "SEQ_ENTITY_KEY")?
                 .checked_add(1)
                 .ok_or_else(|| ElmdbError::new(ErrorCode::ResourceLimit, "EntityKey u64 exhausted"))?,
             None => 1,
@@ -2634,7 +2643,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
 
     fn alloc_rel_key(&mut self) -> Result<RelKey> {
         let next = match self.txn.get(self.engine.dbs.sequences, SEQ_REL_KEY)? {
-            Some(bytes) => decode_u64_le(bytes, "SEQ_REL_KEY")?
+            Some(bytes) => decode_u64_le(&bytes, "SEQ_REL_KEY")?
                 .checked_add(1)
                 .ok_or_else(|| ElmdbError::new(ErrorCode::ResourceLimit, "RelKey u64 exhausted"))?,
             None => 1,
@@ -2989,7 +2998,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                 // 3. Remove referrer entries owned by this entity, blobs, ext_id, type_list, and row.
                 self.update_ref_in_for_row(key, Some(&old_row), None)?;
                 if let Some(raw) = self.txn.get(self.engine.dbs.entities, &key.to_ne_bytes())? {
-                    let old_blobs = blob_field_ids_of(raw)?;
+                    let old_blobs = blob_field_ids_of(&raw)?;
                     for fid in old_blobs {
                         self.txn.del(self.engine.dbs.blobs, &blob_key(key, fid))?;
                     }
@@ -3122,7 +3131,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
             .txn
             .get(self.engine.dbs.entities, &key.to_ne_bytes())?
             .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity key {} not found", key.0)))?;
-        Ok(decode_row_header(raw)?.0)
+        Ok(decode_row_header(&raw)?.0)
     }
 
     fn load_packed_row(&self, key: EntityKey) -> Result<PackedRow> {
@@ -3130,18 +3139,20 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
             .txn
             .get(self.engine.dbs.entities, &key.to_ne_bytes())?
             .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity key {} not found", key.0)))?;
-        decode_row(raw, |fid| Ok(self.txn.get(self.engine.dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned)))
+        decode_row(&raw, |fid| {
+            Ok(self.txn.get(self.engine.dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
+        })
     }
 
     fn write_row_and_blobs(&mut self, key: EntityKey, old: Option<&PackedRow>, next: &PackedRow) -> Result<()> {
         let (prev_blobs, enc) = {
             let old_raw =
                 if old.is_some() { self.txn.get(self.engine.dbs.entities, &key.to_ne_bytes())? } else { None };
-            let prev_blobs: FxHashSet<FieldId> = match old_raw {
+            let prev_blobs: FxHashSet<FieldId> = match &old_raw {
                 Some(raw) => blob_field_ids_of(raw)?.into_iter().collect(),
                 None => FxHashSet::default(),
             };
-            let enc = encode_row_with_reuse(next, old_raw.zip(old))?;
+            let enc = encode_row_with_reuse(next, old_raw.as_deref().zip(old))?;
             (prev_blobs, enc)
         };
         let new_blob_set: FxHashSet<FieldId> = enc.blob_field_ids.iter().copied().collect();
@@ -3359,7 +3370,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
         let Some(raw) = self.txn.get(self.engine.dbs.relations, &rel_key.to_ne_bytes())? else {
             return Ok(());
         };
-        let edge = PackedEdge::decode(rel_key, raw)?;
+        let edge = PackedEdge::decode(rel_key, &raw)?;
         self.txn.del(self.engine.dbs.adj, &adj_key(TAG_ADJ_OUT, edge.src, edge.kind, rel_key))?;
         self.txn.del(self.engine.dbs.adj, &adj_key(TAG_ADJ_IN, edge.dst, edge.kind, rel_key))?;
         self.txn.del(self.engine.dbs.adj, &adj_by_kind_key(edge.kind, rel_key))?;
@@ -3570,7 +3581,7 @@ pub fn next_counter_bounded_in_txn<S: KvStore, V: Vfs>(
     validate_counter_name(name)?;
     let key = counter_key(name);
     let next = match txn.get(dbs.sequences, &key)? {
-        Some(bytes) => decode_u64_le(bytes, "counter")?
+        Some(bytes) => decode_u64_le(&bytes, "counter")?
             .checked_add(1)
             .ok_or_else(|| ElmdbError::new(ErrorCode::ResourceLimit, format!("counter '{name}' u64 exhausted")))?,
         None => 1,
@@ -3590,7 +3601,7 @@ pub fn get_counter_in_txn<R: KvRead>(txn: &R, dbs: &SystemDbs, name: &str) -> Re
     validate_counter_name(name)?;
     let key = counter_key(name);
     match txn.get(dbs.sequences, &key)? {
-        Some(bytes) => decode_u64_le(bytes, "counter"),
+        Some(bytes) => decode_u64_le(&bytes, "counter"),
         None => Ok(0),
     }
 }
@@ -3620,7 +3631,7 @@ pub fn list_counters_in_txn<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<BTree
         }
         let name = std::str::from_utf8(&k[1..])
             .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "non-UTF-8 counter name in sequences"))?;
-        let val = decode_u64_le(v, "counter")?;
+        let val = decode_u64_le(&v, "counter")?;
         out.insert(name.to_owned(), val);
         entry = cur.next()?;
     }
@@ -3708,14 +3719,18 @@ fn remove_ref_from_value(val: &mut CanonicalValue, target: u64) -> bool {
 }
 
 fn decode_u64_le(bytes: &[u8], label: &str) -> Result<u64> {
-    let arr: [u8; 8] =
-        bytes.try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, format!("corrupt u64 LE for {label}")))?;
+    let arr: [u8; 8] = bytes
+        .as_ref()
+        .try_into()
+        .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, format!("corrupt u64 LE for {label}")))?;
     Ok(u64::from_le_bytes(arr))
 }
 
 fn decode_u64_be(bytes: &[u8], label: &str) -> Result<u64> {
-    let arr: [u8; 8] =
-        bytes.try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, format!("corrupt u64 BE for {label}")))?;
+    let arr: [u8; 8] = bytes
+        .as_ref()
+        .try_into()
+        .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, format!("corrupt u64 BE for {label}")))?;
     Ok(u64::from_be_bytes(arr))
 }
 
@@ -3723,7 +3738,7 @@ fn validate_meta_format<R: KvRead>(txn: &R, meta_db: SubDbHandle) -> Result<()> 
     let magic = txn
         .get(meta_db, META_FORMAT_MAGIC_KEY)?
         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "database meta is missing elmdb format_magic"))?;
-    if magic != DB_FORMAT_MAGIC {
+    if magic.as_ref() != DB_FORMAT_MAGIC {
         return Err(ElmdbError::new(
             ErrorCode::Corrupted,
             format!("unrecognized elmdb format_magic ({} bytes)", magic.len()),
@@ -3733,6 +3748,7 @@ fn validate_meta_format<R: KvRead>(txn: &R, meta_db: SubDbHandle) -> Result<()> 
         .get(meta_db, META_FORMAT_VERSION_KEY)?
         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "database meta is missing elmdb format_version"))?;
     let ver_arr: [u8; 4] = ver_bytes
+        .as_ref()
         .try_into()
         .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt elmdb format_version length"))?;
     let ver = u32::from_le_bytes(ver_arr);
@@ -3912,12 +3928,12 @@ fn load_schema_and_pool<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<(Compiled
     let bytes = txn
         .get(dbs.meta, META_SCHEMA_KEY)?
         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing meta schema"))?;
-    let schema: CompiledSchema = serde_json::from_slice(bytes)
+    let schema: CompiledSchema = serde_json::from_slice(&bytes)
         .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("corrupt meta schema: {e}")))?;
     let pool_bytes = txn
         .get(dbs.meta, META_POOL_KEY)?
         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing meta subdb_pool"))?;
-    let pool = SubDbPool::decode(pool_bytes)?;
+    let pool = SubDbPool::decode(&pool_bytes)?;
     Ok((schema, pool))
 }
 
@@ -3931,11 +3947,11 @@ pub fn read_single_field<R: KvRead>(
     let Some(key_bytes) = txn.get(dbs.ext_id, ext_id.as_bytes())? else {
         return Ok(None);
     };
-    let key = EntityKey(decode_u64_le(key_bytes, "ext_id")?);
+    let key = EntityKey(decode_u64_le(&key_bytes, "ext_id")?);
     let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
         return Ok(None);
     };
-    let (hdr, _) = decode_row_header(raw)?;
+    let (hdr, _) = decode_row_header(&raw)?;
     let tdef = schema
         .type_by_id(hdr.type_id)
         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "row references unknown TypeId"))?;
@@ -3943,15 +3959,16 @@ pub fn read_single_field<R: KvRead>(
     // Delegate to the single canonical 3-tier resolution rule (`resolve_single_field`), keeping the
     // O(log F) single-field fast path when the requested name is an active declared field.
     if let Some(fdef) = tdef.field_by_name(field_name) {
-        let Some(val) = decode_single_field(raw, fdef.id, |fid| {
-            Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned))
+        let Some(val) = decode_single_field(&raw, fdef.id, |fid| {
+            Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
         })?
         else {
             return Ok(None);
         };
         return Ok(Some(resolve_refs_to_strings(txn, dbs, val, &mut ref_cache)?));
     }
-    let packed = decode_row(raw, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned)))?;
+    let packed =
+        decode_row(&raw, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned)))?;
     match crate::row::resolve_single_field(tdef, &packed, field_name) {
         Some(val) => Ok(Some(resolve_refs_to_strings(txn, dbs, val, &mut ref_cache)?)),
         None => Ok(None),
@@ -3963,7 +3980,7 @@ pub fn lookup_ext_id_in_txn<R: KvRead>(txn: &R, dbs: &SystemDbs, ext_id: &str) -
     let Some(key_bytes) = txn.get(dbs.ext_id, ext_id.as_bytes())? else {
         return Ok(None);
     };
-    Ok(Some(EntityKey(decode_u64_le(key_bytes, "ext_id")?)))
+    Ok(Some(EntityKey(decode_u64_le(&key_bytes, "ext_id")?)))
 }
 
 /// Lists outgoing relations for `ext_id` within an active read/write transaction.
@@ -4024,7 +4041,7 @@ fn read_relations_for_ext_id<R: KvRead>(
     let Some(key_bytes) = txn.get(dbs.ext_id, ext_id.as_bytes())? else {
         return Ok(Vec::new());
     };
-    let node = EntityKey(decode_u64_le(key_bytes, "ext_id")?);
+    let node = EntityKey(decode_u64_le(&key_bytes, "ext_id")?);
     let kind_filter = match rel_kind {
         Some(name) => Some(
             schema
@@ -4040,7 +4057,7 @@ fn read_relations_for_ext_id<R: KvRead>(
 pub fn read_commit_seq<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<u64> {
     match txn.get(dbs.meta, META_COMMIT_SEQ_KEY)? {
         Some(bytes) => Ok(u64::from_le_bytes(
-            bytes.try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt commit_seq"))?,
+            bytes.as_ref().try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt commit_seq"))?,
         )),
         None => Ok(0),
     }
@@ -4050,7 +4067,7 @@ pub fn read_commit_seq<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<u64> {
 pub fn read_maint_seq<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<u64> {
     match txn.get(dbs.meta, META_MAINT_SEQ_KEY)? {
         Some(bytes) => Ok(u64::from_le_bytes(
-            bytes.try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt maint_seq"))?,
+            bytes.as_ref().try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt maint_seq"))?,
         )),
         None => Ok(0),
     }
@@ -4065,7 +4082,7 @@ fn bump_maint_seq<S: KvStore, V: Vfs>(txn: &mut GatedWriteTxn<'_, S, V>, dbs: &S
 pub fn read_schema_epoch<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<u64> {
     match txn.get(dbs.meta, META_SCHEMA_EPOCH_KEY)? {
         Some(bytes) => Ok(u64::from_le_bytes(
-            bytes.try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt schema_epoch"))?,
+            bytes.as_ref().try_into().map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt schema_epoch"))?,
         )),
         None => Ok(0),
     }
@@ -4095,7 +4112,7 @@ pub fn read_commit_summaries_in_txn<R: KvRead>(
         if k.first() != Some(&TAG_COMMIT_SUMMARY) {
             break;
         }
-        let summary: CrossProcCommitSummary = serde_json::from_slice(v)
+        let summary: CrossProcCommitSummary = serde_json::from_slice(&v)
             .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("corrupt commit_log summary: {e}")))?;
         out.push(summary);
         entry = cur.next()?;
@@ -4234,7 +4251,7 @@ pub fn read_row_header<R: KvRead>(txn: &R, dbs: &SystemDbs, key: EntityKey) -> R
     let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
         return Ok(None);
     };
-    let (hdr, _) = decode_row_header(raw)?;
+    let (hdr, _) = decode_row_header(&raw)?;
     Ok(Some(hdr))
 }
 
@@ -4250,8 +4267,9 @@ pub fn read_packed_field<R: KvRead>(
     let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
         return Ok(None);
     };
-    let val =
-        decode_single_field(raw, field, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned)))?;
+    let val = decode_single_field(&raw, field, |fid| {
+        Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
+    })?;
     Ok(Some(val))
 }
 
@@ -4260,7 +4278,8 @@ pub fn read_packed_row<R: KvRead>(txn: &R, dbs: &SystemDbs, key: EntityKey) -> R
     let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
         return Ok(None);
     };
-    let packed = decode_row(raw, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned)))?;
+    let packed =
+        decode_row(&raw, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned)))?;
     Ok(Some(packed))
 }
 
@@ -4275,8 +4294,8 @@ pub fn read_packed_row_projected<R: KvRead, P: Fn(FieldId) -> bool>(
     let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
         return Ok(None);
     };
-    let packed = crate::row::decode_row_projected(raw, include, |fid| {
-        Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned))
+    let packed = crate::row::decode_row_projected(&raw, include, |fid| {
+        Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
     })?;
     Ok(Some(packed))
 }
@@ -4428,7 +4447,7 @@ pub fn scan_edges_by_kind<R: KvRead>(txn: &R, dbs: &SystemDbs, kind: RelKindId) 
         }
         let rk = RelKey::from_be_bytes(k[3..11].try_into().expect("8"));
         if let Some(raw) = txn.get(dbs.relations, &rk.to_ne_bytes())? {
-            out.push(PackedEdge::decode(rk, raw)?);
+            out.push(PackedEdge::decode(rk, &raw)?);
         }
         entry = cur.next()?;
     }
@@ -4492,7 +4511,8 @@ fn validate_schema_tightening<R: KvRead>(
             let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
                 continue;
             };
-            let row = decode_row(raw, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned)))?;
+            let row =
+                decode_row(&raw, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned)))?;
             for &(nf, need_present, need_non_null, forbid_dangling) in &checks {
                 match row.fields.get(&nf.id) {
                     None => {
@@ -4573,7 +4593,7 @@ fn validate_schema_tightening<R: KvRead>(
                     let raw = txn
                         .get(dbs.entities, &k.to_ne_bytes())?
                         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "edge references missing entity"))?;
-                    let (hdr, _) = decode_row_header(raw)?;
+                    let (hdr, _) = decode_row_header(&raw)?;
                     type_cache.insert(k, hdr.type_id);
                     Ok(hdr.type_id)
                 };
@@ -4687,7 +4707,8 @@ pub fn read_raw_stored_row<R: KvRead>(
     let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
         return Ok(None);
     };
-    let packed = decode_row(raw, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned)))?;
+    let packed =
+        decode_row(&raw, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned)))?;
     let tdef = schema
         .type_by_id(packed.header.type_id)
         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "row references unknown TypeId"))?;
@@ -4720,7 +4741,8 @@ pub fn read_raw_dump_row<R: KvRead>(
     let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
         return Ok(None);
     };
-    let packed = decode_row(raw, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned)))?;
+    let packed =
+        decode_row(&raw, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned)))?;
     let tdef = schema
         .type_by_id(packed.header.type_id)
         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "row references unknown TypeId"))?;
@@ -4753,7 +4775,8 @@ pub fn read_stored_row<R: KvRead>(
     let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
         return Ok(None);
     };
-    let packed = decode_row(raw, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(ToOwned::to_owned)))?;
+    let packed =
+        decode_row(&raw, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned)))?;
     let tdef = schema
         .type_by_id(packed.header.type_id)
         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "row references unknown TypeId"))?;
@@ -4791,7 +4814,7 @@ fn resolve_refs_to_strings<R: KvRead>(
             let raw = txn
                 .get(dbs.entities, &k.to_ne_bytes())?
                 .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("unresolvable EntityRef({k})")))?;
-            let ext = decode_row_header(raw)?.0.ext_id;
+            let ext = decode_row_header(&raw)?.0.ext_id;
             cache.insert(k, ext.clone());
             Ok(CanonicalValue::String(ext))
         }
@@ -4840,7 +4863,7 @@ fn read_adj_edges<R: KvRead>(
         }
         let rel_key = RelKey::from_be_bytes(k[11..19].try_into().expect("8"));
         if let Some(raw) = txn.get(dbs.relations, &rel_key.to_ne_bytes())? {
-            let edge = PackedEdge::decode(rel_key, raw)?;
+            let edge = PackedEdge::decode(rel_key, &raw)?;
             let kind_name =
                 schema.relation_by_id(edge.kind).map_or_else(|| format!("rel#{}", edge.kind.0), |r| r.name.clone());
             out.push(StoredEdge {
@@ -4883,7 +4906,7 @@ pub fn check_primary_integrity<R: KvRead>(
             if mismatches.len() >= max_mismatches {
                 return Ok(mismatches);
             }
-            let ext_id = match std::str::from_utf8(k) {
+            let ext_id = match std::str::from_utf8(&k) {
                 Ok(s) => s,
                 Err(_) => {
                     push(&mut mismatches, "primary(ext_id): non-UTF8 key".into());
@@ -4896,10 +4919,10 @@ pub fn check_primary_integrity<R: KvRead>(
                 step = cur.next()?;
                 continue;
             }
-            let ek = EntityKey(u64::from_le_bytes(v.try_into().expect("8")));
+            let ek = EntityKey(u64::from_le_bytes(v.as_ref().try_into().expect("8")));
             match ro.get(dbs.entities, &ek.to_ne_bytes())? {
                 None => push(&mut mismatches, format!("primary(ext_id): '{ext_id}' points to missing entity {ek:?}")),
-                Some(raw) => match decode_row_header(raw) {
+                Some(raw) => match decode_row_header(&raw) {
                     Err(e) => push(
                         &mut mismatches,
                         format!("primary(ext_id): '{ext_id}' points to corrupt entity {ek:?}: {}", e.message),
@@ -4923,8 +4946,10 @@ pub fn check_primary_integrity<R: KvRead>(
             if mismatches.len() >= max_mismatches {
                 return Ok(mismatches);
             }
-            let ek = EntityKey::from_ne_bytes(k.try_into().expect("INTEGER_KEY 8B"));
-            let row = match decode_row(raw, |fid| Ok(ro.get(dbs.blobs, &blob_key(ek, fid))?.map(ToOwned::to_owned))) {
+            let ek = EntityKey::from_ne_bytes(k.as_ref().try_into().expect("INTEGER_KEY 8B"));
+            let row = match decode_row(&raw, |fid| {
+                Ok(ro.get(dbs.blobs, &blob_key(ek, fid))?.map(std::borrow::Cow::into_owned))
+            }) {
                 Ok(r) => r,
                 Err(e) => {
                     push(&mut mismatches, format!("primary(entities): corrupt row {ek:?}: {}", e.message));
@@ -4939,7 +4964,7 @@ pub fn check_primary_integrity<R: KvRead>(
                 );
             }
             match ro.get(dbs.ext_id, row.header.ext_id.as_bytes())? {
-                Some(v) if v.len() == 8 && EntityKey(u64::from_le_bytes(v.try_into().expect("8"))) == ek => {}
+                Some(v) if v.len() == 8 && EntityKey(u64::from_le_bytes(v.as_ref().try_into().expect("8"))) == ek => {}
                 _ => push(
                     &mut mismatches,
                     format!("primary(entities): entity {ek:?} ('{}') missing/mismatched in ext_id", row.header.ext_id),
@@ -4987,7 +5012,7 @@ pub fn check_primary_integrity<R: KvRead>(
             let fid = FieldId(u16::from_be_bytes(k[8..10].try_into().expect("2")));
             match ro.get(dbs.entities, &ek.to_ne_bytes())? {
                 None => push(&mut mismatches, format!("primary(blobs): orphan blob ({ek:?}, field {})", fid.0)),
-                Some(raw) => match blob_field_ids_of(raw) {
+                Some(raw) => match blob_field_ids_of(&raw) {
                     Ok(fids) if fids.contains(&fid) => {}
                     Ok(_) => {
                         push(&mut mismatches, format!("primary(blobs): unreferenced blob ({ek:?}, field {})", fid.0))
@@ -5009,8 +5034,8 @@ pub fn check_primary_integrity<R: KvRead>(
             if mismatches.len() >= max_mismatches {
                 return Ok(mismatches);
             }
-            let rk = RelKey::from_ne_bytes(k.try_into().expect("INTEGER_KEY 8B"));
-            let edge = match PackedEdge::decode(rk, v) {
+            let rk = RelKey::from_ne_bytes(k.as_ref().try_into().expect("INTEGER_KEY 8B"));
+            let edge = match PackedEdge::decode(rk, &v) {
                 Ok(e) => e,
                 Err(e) => {
                     push(&mut mismatches, format!("primary(relations): corrupt edge {rk:?}: {}", e.message));
@@ -5030,13 +5055,13 @@ pub fn check_primary_integrity<R: KvRead>(
             let mut expected_out = [0u8; 16];
             expected_out[0..8].copy_from_slice(&edge.dst.to_be_bytes());
             expected_out[8..16].copy_from_slice(&edge.weight.to_bits().to_le_bytes());
-            if ro.get(dbs.adj, &adj_key(TAG_ADJ_OUT, edge.src, edge.kind, rk))? != Some(&expected_out[..]) {
+            if ro.get(dbs.adj, &adj_key(TAG_ADJ_OUT, edge.src, edge.kind, rk))?.as_deref() != Some(&expected_out[..]) {
                 push(&mut mismatches, format!("primary(relations): edge {rk:?} missing/mismatched in adj_out"));
             }
             let mut expected_in = [0u8; 16];
             expected_in[0..8].copy_from_slice(&edge.src.to_be_bytes());
             expected_in[8..16].copy_from_slice(&edge.weight.to_bits().to_le_bytes());
-            if ro.get(dbs.adj, &adj_key(TAG_ADJ_IN, edge.dst, edge.kind, rk))? != Some(&expected_in[..]) {
+            if ro.get(dbs.adj, &adj_key(TAG_ADJ_IN, edge.dst, edge.kind, rk))?.as_deref() != Some(&expected_in[..]) {
                 push(&mut mismatches, format!("primary(relations): edge {rk:?} missing/mismatched in adj_in"));
             }
             if ro.get(dbs.adj, &adj_by_kind_key(edge.kind, rk))?.is_none() {
@@ -5066,7 +5091,7 @@ pub fn check_primary_integrity<R: KvRead>(
                         let wbits = u64::from_le_bytes(v[8..16].try_into().expect("8"));
                         match ro.get(dbs.relations, &rk.to_ne_bytes())? {
                             None => push(&mut mismatches, format!("primary(adj): orphan adj entry for {rk:?}")),
-                            Some(raw) => match PackedEdge::decode(rk, raw) {
+                            Some(raw) => match PackedEdge::decode(rk, &raw) {
                                 Err(e) => {
                                     push(&mut mismatches, format!("primary(adj): corrupt rel {rk:?}: {}", e.message))
                                 }
@@ -5092,7 +5117,7 @@ pub fn check_primary_integrity<R: KvRead>(
                         let rk = RelKey::from_be_bytes(k[3..11].try_into().expect("8"));
                         match ro.get(dbs.relations, &rk.to_ne_bytes())? {
                             None => push(&mut mismatches, format!("primary(adj): orphan adj_by_kind for {rk:?}")),
-                            Some(raw) => match PackedEdge::decode(rk, raw) {
+                            Some(raw) => match PackedEdge::decode(rk, &raw) {
                                 Ok(edge) if edge.kind == kind => {}
                                 _ => push(&mut mismatches, format!("primary(adj): adj_by_kind mismatch for {rk:?}")),
                             },
@@ -5136,7 +5161,7 @@ pub fn check_primary_integrity<R: KvRead>(
                         let ek = EntityKey::from_be_bytes(k[3..11].try_into().expect("8"));
                         match ro.get(dbs.entities, &ek.to_ne_bytes())? {
                             None => push(&mut mismatches, format!("primary(adj): orphan type_list entry {ek:?}")),
-                            Some(raw) => match decode_row_header(raw) {
+                            Some(raw) => match decode_row_header(&raw) {
                                 Ok((hdr, _)) if hdr.type_id == tid => {}
                                 _ => push(&mut mismatches, format!("primary(adj): type_list type mismatch for {ek:?}")),
                             },
@@ -5819,7 +5844,7 @@ mod projected_read_tests {
             check_with(
                 &|t, _, d| {
                     let mut e =
-                        PackedEdge::decode(RelKey(1), t.get(d.relations, &RelKey(1).to_ne_bytes()).unwrap().unwrap())
+                        PackedEdge::decode(RelKey(1), &t.get(d.relations, &RelKey(1).to_ne_bytes()).unwrap().unwrap())
                             .unwrap();
                     e.kind = RelKindId(99);
                     e.src = EntityKey(88);

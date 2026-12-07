@@ -1833,7 +1833,7 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
     assert_eq!(eng_deg.schema().index_by_id(bad_idx.id).unwrap().slot, orig_slot);
     let (ro, _) = eng_deg.begin_read_pinned().unwrap();
     let db = eng_deg.gate().open_subdb_ro(&ro, &bad_idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
-    assert_eq!(ro.get(db, b"live_sentinel").unwrap(), Some(b"intact".as_slice()));
+    assert_eq!(ro.get(db, b"live_sentinel").unwrap().as_deref(), Some(b"intact".as_slice()));
     drop(ro);
 
     // Foreground write while `a_bad_vec` is `Degraded` skips `a_bad_vec` cleanly without calling `apply_entity_delta`!

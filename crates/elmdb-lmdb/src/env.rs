@@ -2465,8 +2465,8 @@ mod tests {
         let ro = verify.begin_read().unwrap();
         let kv = verify.open_subdb_ro(&ro, "kv", DbFlags::DEFAULT).unwrap().expect("kv subdb");
         let ints = verify.open_subdb_ro(&ro, "ints", DbFlags::INTEGER_KEY).unwrap().expect("ints subdb");
-        assert_eq!(ro.get(kv, b"alpha").unwrap(), Some(b"one".as_slice()));
-        assert_eq!(ro.get(ints, &42u64.to_ne_bytes()).unwrap(), Some(b"answer".as_slice()));
+        assert_eq!(ro.get(kv, b"alpha").unwrap().as_deref(), Some(b"one".as_slice()));
+        assert_eq!(ro.get(ints, &42u64.to_ne_bytes()).unwrap().as_deref(), Some(b"answer".as_slice()));
     }
 
     #[test]
@@ -2516,11 +2516,11 @@ mod tests {
         for i in 0u32..25 {
             let k = format!("key-{i:03}");
             let expected = format!("payload-{i:03}-{}", "x".repeat(48));
-            assert_eq!(ro.get(kv, k.as_bytes()).unwrap(), Some(expected.as_bytes()));
+            assert_eq!(ro.get(kv, k.as_bytes()).unwrap().as_deref(), Some(expected.as_bytes()));
         }
         for i in [0u64, 1, 7, 42, 100, 1000, u64::MAX - 1] {
             let expected = format!("int-{i}");
-            assert_eq!(ro.get(ints, &i.to_ne_bytes()).unwrap(), Some(expected.as_bytes()));
+            assert_eq!(ro.get(ints, &i.to_ne_bytes()).unwrap().as_deref(), Some(expected.as_bytes()));
         }
     }
 
@@ -2619,7 +2619,7 @@ mod tests {
         let ro = LmdbStore::open(dir.path(), LmdbConfig { read_only: true, ..LmdbConfig::default() }).unwrap();
         let tx = ro.begin_read().unwrap();
         let db = ro.open_subdb_ro(&tx, "items", DbFlags::DEFAULT).unwrap().unwrap();
-        assert_eq!(tx.get(db, b"keep").unwrap(), Some(b"alive".as_slice()));
+        assert_eq!(tx.get(db, b"keep").unwrap().as_deref(), Some(b"alive".as_slice()));
     }
 
     #[test]
@@ -2678,7 +2678,7 @@ mod tests {
         let verify = LmdbStore::open(dst_dir.path(), LmdbConfig { read_only: true, ..LmdbConfig::default() }).unwrap();
         let tx = verify.begin_read().unwrap();
         let s1 = verify.open_subdb_ro(&tx, "s1", DbFlags::DEFAULT).unwrap().expect("s1 discovered and copied");
-        assert_eq!(tx.get(s1, b"k1").unwrap(), Some(b"v1".as_slice()));
+        assert_eq!(tx.get(s1, b"k1").unwrap().as_deref(), Some(b"v1".as_slice()));
     }
 
     #[test]
@@ -2849,7 +2849,7 @@ mod tests {
         }
         let ro = store.begin_read().unwrap();
         let db_ro = store.open_subdb_ro(&ro, "kv", DbFlags::DEFAULT).unwrap().unwrap();
-        assert_eq!(ro.get(db_ro, b"k").unwrap(), Some(b"v1".as_slice()));
+        assert_eq!(ro.get(db_ro, b"k").unwrap().as_deref(), Some(b"v1".as_slice()));
         drop(ro);
         drop(gate);
 

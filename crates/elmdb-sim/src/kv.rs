@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
@@ -6,8 +7,8 @@ use std::sync::Arc;
 
 use elmdb_storage::locks::sync::{AtomicU32, Ordering as AtomicOrdering, PlainMutex as Mutex};
 use elmdb_storage::{
-    CommitReceipt, DbFlags, KvCursor, KvEntry, KvRead, KvStore, KvWrite, LockScopeId, MapGate, OrderedArcReadGuard,
-    OrderedWriteGuard, SEALED_META_BYTES, SealedMeta, StorageError, SubDbHandle, SyncSlot,
+    CommitReceipt, DbFlags, KvBytes, KvCursor, KvEntry, KvRead, KvStore, KvWrite, LockScopeId, MapGate,
+    OrderedArcReadGuard, OrderedWriteGuard, SEALED_META_BYTES, SealedMeta, StorageError, SubDbHandle, SyncSlot,
 };
 use sha2::{Digest, Sha256};
 
@@ -604,7 +605,7 @@ impl<'txn> KvCursor<'txn> for SimCursor<'txn> {
         match self.db.entries.first_key_value() {
             Some((k, v)) => {
                 self.pos = CursorPos::At(k);
-                Ok(Some((k.as_bytes(), v.as_slice())))
+                Ok(Some((Cow::Borrowed(k.as_bytes()), Cow::Borrowed(v.as_slice()))))
             }
             None => {
                 self.pos = CursorPos::Eof;
@@ -617,7 +618,7 @@ impl<'txn> KvCursor<'txn> for SimCursor<'txn> {
         match self.db.entries.last_key_value() {
             Some((k, v)) => {
                 self.pos = CursorPos::At(k);
-                Ok(Some((k.as_bytes(), v.as_slice())))
+                Ok(Some((Cow::Borrowed(k.as_bytes()), Cow::Borrowed(v.as_slice()))))
             }
             None => {
                 self.pos = CursorPos::Bof;
@@ -631,7 +632,7 @@ impl<'txn> KvCursor<'txn> for SimCursor<'txn> {
         match self.db.entries.range((Bound::Included(parsed), Bound::Unbounded)).next() {
             Some((k, v)) => {
                 self.pos = CursorPos::At(k);
-                Ok(Some((k.as_bytes(), v.as_slice())))
+                Ok(Some((Cow::Borrowed(k.as_bytes()), Cow::Borrowed(v.as_slice()))))
             }
             None => {
                 self.pos = CursorPos::Eof;
@@ -640,12 +641,12 @@ impl<'txn> KvCursor<'txn> for SimCursor<'txn> {
         }
     }
 
-    fn seek_exact(&mut self, key: &[u8]) -> Result<Option<&'txn [u8]>, StorageError> {
+    fn seek_exact(&mut self, key: &[u8]) -> Result<Option<KvBytes<'txn>>, StorageError> {
         let parsed = SimKey::from_slice(self.db.flags, key)?;
         match self.db.entries.get_key_value(&parsed) {
             Some((k, v)) => {
                 self.pos = CursorPos::At(k);
-                Ok(Some(v.as_slice()))
+                Ok(Some(Cow::Borrowed(v.as_slice())))
             }
             None => {
                 self.pos = CursorPos::Unpositioned;
@@ -661,7 +662,7 @@ impl<'txn> KvCursor<'txn> for SimCursor<'txn> {
             CursorPos::At(cur) => match self.db.entries.range((Bound::Excluded(cur), Bound::Unbounded)).next() {
                 Some((k, v)) => {
                     self.pos = CursorPos::At(k);
-                    Ok(Some((k.as_bytes(), v.as_slice())))
+                    Ok(Some((Cow::Borrowed(k.as_bytes()), Cow::Borrowed(v.as_slice()))))
                 }
                 None => {
                     self.pos = CursorPos::Eof;
@@ -678,7 +679,7 @@ impl<'txn> KvCursor<'txn> for SimCursor<'txn> {
             CursorPos::At(cur) => match self.db.entries.range((Bound::Unbounded, Bound::Excluded(cur))).next_back() {
                 Some((k, v)) => {
                     self.pos = CursorPos::At(k);
-                    Ok(Some((k.as_bytes(), v.as_slice())))
+                    Ok(Some((Cow::Borrowed(k.as_bytes()), Cow::Borrowed(v.as_slice()))))
                 }
                 None => {
                     self.pos = CursorPos::Bof;
@@ -699,10 +700,10 @@ fn validate_subdb_name(name: &str) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn read_get<'a>(snap: &'a KvSnapshot, db: SubDbHandle, key: &[u8]) -> Result<Option<&'a [u8]>, StorageError> {
+fn read_get<'a>(snap: &'a KvSnapshot, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'a>>, StorageError> {
     let sub = snap.dbs.get(&db).ok_or(StorageError::InvalidSubDb { handle: db.raw() })?;
     let parsed = SimKey::from_slice(sub.flags, key)?;
-    Ok(sub.entries.get(&parsed).map(Vec::as_slice))
+    Ok(sub.entries.get(&parsed).map(|v| Cow::Borrowed(v.as_slice())))
 }
 
 fn read_cursor<'a>(snap: &'a KvSnapshot, db: SubDbHandle) -> Result<SimCursor<'a>, StorageError> {
@@ -747,7 +748,7 @@ impl KvRead for SimRoTxn {
     where
         Self: 'a;
 
-    fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<&[u8]>, StorageError> {
+    fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
         read_get(self.snap()?, db, key)
     }
 
@@ -770,6 +771,11 @@ impl KvRead for SimRoTxn {
     fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
         read_open_subdb_existing(self.snap()?, name, flags)
     }
+
+    fn is_integer_key(&self, db: SubDbHandle) -> Result<bool, StorageError> {
+        let sub = self.snap()?.dbs.get(&db).ok_or(StorageError::InvalidSubDb { handle: db.raw() })?;
+        Ok(sub.flags.integer_key)
+    }
 }
 
 impl SimRwTxn {
@@ -788,7 +794,7 @@ impl KvRead for SimRwTxn {
     where
         Self: 'a;
 
-    fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<&[u8]>, StorageError> {
+    fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
         read_get(self.top(), db, key)
     }
 
@@ -806,6 +812,11 @@ impl KvRead for SimRwTxn {
 
     fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
         read_open_subdb_existing(self.top(), name, flags)
+    }
+
+    fn is_integer_key(&self, db: SubDbHandle) -> Result<bool, StorageError> {
+        let sub = self.top().dbs.get(&db).ok_or(StorageError::InvalidSubDb { handle: db.raw() })?;
+        Ok(sub.flags.integer_key)
     }
 }
 

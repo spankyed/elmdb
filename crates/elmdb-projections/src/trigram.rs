@@ -194,14 +194,14 @@ fn add_trigram<W: KvMut>(txn: &mut W, db: SubDbHandle, trig: &str, key: EntityKe
     let offset = (key.0 & 0xFFFF) as u32;
     let tk = trigram_key(trig, block);
     let mut bm = match txn.get(db, &tk)? {
-        Some(raw) => decode_bitmap(raw)?,
+        Some(raw) => decode_bitmap(&raw)?,
         None => RoaringBitmap::new(),
     };
     if bm.insert(offset) {
         txn.put(db, &tk, &encode_bitmap(&bm)?)?;
         let dk = df_key(trig);
         let cur_df = match txn.get(db, &dk)? {
-            Some(raw) if raw.len() == 4 => u32::from_le_bytes(raw.try_into().expect("4")),
+            Some(raw) if raw.len() == 4 => u32::from_le_bytes(raw.as_ref().try_into().expect("4")),
             Some(_) => return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt trig_df")),
             None => 0,
         };
@@ -217,7 +217,7 @@ fn remove_trigram<W: KvMut>(txn: &mut W, db: SubDbHandle, trig: &str, key: Entit
     let Some(raw) = txn.get(db, &tk)? else {
         return Ok(());
     };
-    let mut bm = decode_bitmap(raw)?;
+    let mut bm = decode_bitmap(&raw)?;
     if bm.remove(offset) {
         if bm.is_empty() {
             txn.del(db, &tk)?;
@@ -229,7 +229,7 @@ fn remove_trigram<W: KvMut>(txn: &mut W, db: SubDbHandle, trig: &str, key: Entit
             if raw_df.len() != 4 {
                 return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt trig_df"));
             }
-            let cur_df = u32::from_le_bytes(raw_df.try_into().expect("4"));
+            let cur_df = u32::from_le_bytes(raw_df.as_ref().try_into().expect("4"));
             let next_df = cur_df.saturating_sub(1);
             if next_df == 0 {
                 txn.del(db, &dk)?;
@@ -252,7 +252,7 @@ pub fn apply_delta<W: KvMut>(
 ) -> Result<()> {
     let dtk = doc_trigs_key(key);
     let ovk = overflow_key(key);
-    let old_trigs = match txn.get(db, &dtk)?.map(ToOwned::to_owned) {
+    let old_trigs = match txn.get(db, &dtk)?.map(std::borrow::Cow::into_owned) {
         Some(raw) => decode_doc_trigs(&raw)?,
         None => Vec::new(),
     };
@@ -315,7 +315,7 @@ pub fn apply_delta<W: KvMut>(
 /// O(1) document-frequency lookup for a trigram.
 pub fn trigram_df<R: KvRead>(txn: &R, db: SubDbHandle, trig: &str) -> Result<u32> {
     match txn.get(db, &df_key(trig))? {
-        Some(raw) if raw.len() == 4 => Ok(u32::from_le_bytes(raw.try_into().expect("4"))),
+        Some(raw) if raw.len() == 4 => Ok(u32::from_le_bytes(raw.as_ref().try_into().expect("4"))),
         Some(_) => Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt trig_df")),
         None => Ok(0),
     }
@@ -380,7 +380,7 @@ pub fn intersect_trigrams<R: KvRead>(txn: &R, db: SubDbHandle, required: &[Strin
             if block >= (1u64 << 48) {
                 return Err(ElmdbError::new(ErrorCode::Corrupted, "trigram block exceeds 48-bit key space"));
             }
-            blocks.push((block, decode_bitmap(v)?));
+            blocks.push((block, decode_bitmap(&v)?));
             step = cur.next()?;
         }
     }
@@ -393,7 +393,7 @@ pub fn intersect_trigrams<R: KvRead>(txn: &R, db: SubDbHandle, required: &[Strin
         let mut next_blocks = Vec::with_capacity(blocks.len());
         for (block, mut bm) in blocks {
             if let Some(raw) = txn.get(db, &trigram_key(trig, block))? {
-                let other = decode_bitmap(raw)?;
+                let other = decode_bitmap(&raw)?;
                 bm &= other;
                 if !bm.is_empty() {
                     next_blocks.push((block, bm));
