@@ -21,6 +21,7 @@ use crate::layout::{
     HARDWOOD_MIN_PAGE_SIZE, HeaderCheck, META_REPLACEMENT_EPOCH, TREE_META, decode_meta_u64, encode_meta_u64,
     seq_to_js_safe, validate_hardwood_data_header,
 };
+use crate::wake::{ExternalChangeListener, ExternalChangePump, ExternalPollOutcome, LocalCommitGuard};
 
 /// Intent-explicit database open mode (pit of success: read/restore paths cannot create a DB, and
 /// backup paths cannot silently merge into an existing directory).
@@ -62,18 +63,23 @@ pub struct HardwoodStore {
     /// Lazily spawned per-DB background durability worker; declared BEFORE `db` so drop order
     /// always joins the worker and drops its handle before the primary `Db` closes cleanly.
     durability_worker: RefCell<Option<DurabilityWorker>>,
+    /// Lazily spawned cancellable cross-process wake pump; declared BEFORE `db` so drop order
+    /// always stops and joins the wake thread before the primary `Db` closes cleanly.
+    wake_pump: RefCell<ExternalChangePump>,
     db: Db,
     /// Canonicalized directory path captured at open (immune to CWD changes and symlinks).
     dir: PathBuf,
     open_report: HardwoodOpenReport,
     known_replacement_epoch: Cell<u64>,
+    known_retained_floor: Cell<Option<Seq>>,
+    known_trimmed_through: Cell<Option<Seq>>,
     registry: RefCell<SubDbRegistry>,
     closed: Cell<bool>,
 }
 
 impl Drop for HardwoodStore {
     fn drop(&mut self) {
-        self.shutdown_durability_worker();
+        self.shutdown_workers();
     }
 }
 
@@ -340,13 +346,17 @@ impl HardwoodStore {
         let open_report = HardwoodOpenReport { restored };
 
         let (epoch, _) = db.read(read_replacement_epoch_snap)?;
+        let initial_head = db.committed();
 
         Ok(Self {
             durability_worker: RefCell::new(None),
+            wake_pump: RefCell::new(ExternalChangePump::new(initial_head)),
             db,
             dir: canonical_dir,
             open_report,
             known_replacement_epoch: Cell::new(epoch),
+            known_retained_floor: Cell::new(None),
+            known_trimmed_through: Cell::new(None),
             registry: RefCell::new(SubDbRegistry::new()),
             closed: Cell::new(false),
         })
@@ -455,9 +465,11 @@ impl HardwoodStore {
     {
         let _guard = WriteActiveGuard::enter(&self.dir).map_err(E::from)?;
         let known = self.known_replacement_epoch.get();
-        self.db
+        let local_guard = LocalCommitGuard::new(self.wake_pump.borrow().shared_handle());
+        let (val, commit) = self
+            .db
             .write(|tx| {
-                check_tx_seq_in_js_safe_range(tx).map_err(|e| DoorErrAdapter(E::from(e)))?;
+                let next_seq = check_tx_seq_in_js_safe_range(tx).map_err(|e| DoorErrAdapter(E::from(e)))?;
                 let current = read_replacement_epoch_tx(tx).map_err(|e| DoorErrAdapter(E::from(e)))?;
                 if current != known {
                     return Err(DoorErrAdapter(E::from(HardwoodError::DataReplaced {
@@ -465,9 +477,12 @@ impl HardwoodStore {
                         current_epoch: current,
                     })));
                 }
+                local_guard.mark_in_flight(next_seq);
                 f(tx).map_err(DoorErrAdapter)
             })
-            .map_err(|e| e.0)
+            .map_err(|e| e.0)?;
+        local_guard.commit(commit.seq);
+        Ok((val, commit))
     }
 
     /// Runs an atomic replacement write (`replaceWith` / `clear` / `reset`) that:
@@ -486,11 +501,12 @@ impl HardwoodStore {
     {
         let _guard = WriteActiveGuard::enter(&self.dir).map_err(E::from)?;
         let known = self.known_replacement_epoch.get();
+        let local_guard = LocalCommitGuard::new(self.wake_pump.borrow().shared_handle());
         let mut committed_epoch = known;
         let (val, commit) = self
             .db
             .write(|tx| {
-                check_tx_seq_in_js_safe_range(tx).map_err(|e| DoorErrAdapter(E::from(e)))?;
+                let next_seq = check_tx_seq_in_js_safe_range(tx).map_err(|e| DoorErrAdapter(E::from(e)))?;
                 let current = read_replacement_epoch_tx(tx).map_err(|e| DoorErrAdapter(E::from(e)))?;
                 if current != known {
                     return Err(DoorErrAdapter(E::from(HardwoodError::DataReplaced {
@@ -501,6 +517,7 @@ impl HardwoodStore {
                 let new_epoch = current.checked_add(1).ok_or_else(|| {
                     DoorErrAdapter(E::from(HardwoodError::Corrupted("replacement_epoch u64 overflow".to_owned())))
                 })?;
+                local_guard.mark_in_flight(next_seq);
                 let out = f(tx, new_epoch).map_err(DoorErrAdapter)?;
                 // Always enforce `meta["replacement_epoch"] = new_epoch` in the committed tree
                 // (idempotent if `f` already planted `TREE_META` with `new_epoch`).
@@ -512,6 +529,7 @@ impl HardwoodStore {
                 Ok(out)
             })
             .map_err(|e| e.0)?;
+        local_guard.commit(commit.seq);
         self.known_replacement_epoch.set(committed_epoch);
         self.registry.borrow_mut().reset_on_replacement();
         Ok((val, commit, committed_epoch))
@@ -630,12 +648,82 @@ impl HardwoodStore {
         }
     }
 
-    /// Gracefully closes this store: runs the durability worker's final sync pass (settling
-    /// covered waiters and rejecting leftovers with `Closed`), joins the worker thread, and drops
-    /// the underlying `hardwood::Db` cleanly.
-    pub fn close(self) {
+    /// Shuts down all background workers (durability worker + cross-process wake pump).
+    ///
+    /// Idempotent; safe to call before closing or dropping the store.
+    pub fn shutdown_workers(&self) {
         self.shutdown_durability_worker();
+        self.wake_pump.borrow_mut().shutdown();
+    }
+
+    /// Gracefully closes this store: runs the durability worker's final sync pass (settling
+    /// covered waiters and rejecting leftovers with `Closed`), stops the cross-process wake pump,
+    /// joins both worker threads, and drops the underlying `hardwood::Db` cleanly.
+    pub fn close(self) {
+        self.shutdown_workers();
         drop(self);
+    }
+
+    /// Cached oldest sequence known to still be retained in `hardwood`'s journal on this handle.
+    #[must_use]
+    pub fn known_retained_floor(&self) -> Option<Seq> {
+        self.known_retained_floor.get()
+    }
+
+    /// Cached highest sequence known to have fallen behind `hardwood`'s retained journal.
+    #[must_use]
+    pub fn known_trimmed_through(&self) -> Option<Seq> {
+        self.known_trimmed_through.get()
+    }
+
+    pub(crate) fn record_retained_floor(&self, seq: Seq) {
+        let next = match self.known_retained_floor.get() {
+            Some(cur) => cur.min(seq),
+            None => seq,
+        };
+        self.known_retained_floor.set(Some(next));
+    }
+
+    pub(crate) fn record_trimmed_through(&self, seq: Seq) {
+        let next = match self.known_trimmed_through.get() {
+            Some(cur) => cur.max(seq),
+            None => seq,
+        };
+        self.known_trimmed_through.set(Some(next));
+        // If `known_retained_floor` was at or below the trimmed point, drop it so future probes
+        // re-establish an accurate retained floor.
+        if self.known_retained_floor.get().is_some_and(|f| f <= next) {
+            self.known_retained_floor.set(None);
+        }
+    }
+
+    /// Subscribes a listener invoked whenever an external (non-local, non-maintenance) commit is
+    /// discovered (`api-decisions.md` §15 `admin.onFoundElsewhere`). Lazily spawns the cancellable
+    /// wake thread if not yet started.
+    pub fn on_found_elsewhere(&self, listener: ExternalChangeListener) -> Result<u64, HardwoodError> {
+        if self.closed.get() {
+            return Err(HardwoodError::Closed);
+        }
+        self.wake_pump.borrow_mut().subscribe(self.dir.clone(), listener)
+    }
+
+    /// Unsubscribes a listener previously registered via [`Self::on_found_elsewhere`].
+    pub fn off_found_elsewhere(&self, id: u64) -> bool {
+        self.wake_pump.borrow().unsubscribe(id)
+    }
+
+    /// Synchronously polls for external commits since the last observation, firing registered
+    /// `on_found_elsewhere` listeners outside locks when an external commit is found.
+    pub fn poll_external_changes(&self) -> Result<ExternalPollOutcome, HardwoodError> {
+        self.check_not_reentrant()?;
+        self.wake_pump.borrow().poll(self)
+    }
+
+    /// Polls and returns `true` iff any external (non-local, non-maintenance) commit landed since
+    /// the previous `changed_elsewhere()` call (`api-decisions.md` §15 `admin.changedElsewhere`).
+    pub fn changed_elsewhere(&self) -> Result<bool, HardwoodError> {
+        self.check_not_reentrant()?;
+        self.wake_pump.borrow().changed_elsewhere(self)
     }
 
     /// Blocking Rust durability wait: waits until `seq` is `Durable` or `Lost` and returns the
@@ -710,14 +798,77 @@ impl<E: From<HardwoodError>> From<hardwood::Error> for DoorErrAdapter<E> {
     }
 }
 
-/// Verifies that the active write transaction's `reads_from()` and next commit sequence stay within
+/// Returns the exact `Seq` that the currently open write transaction `tx` will receive on commit.
+///
+/// Handles both same-epoch commits (`reads_from.next()`) and epoch transitions (fresh DB -> epoch
+/// 1, or first commit after reopen/recovery -> `Seq::new(E, 1)`) cleanly on `hardwood` `82f2845`.
+///
+/// TODO(hardwood-stage-5): replace with native `tx.seq()` once `spankyed/hardwood#202` lands.
+pub fn tx_commit_seq(tx: &mut Tx<'_>) -> Result<Seq, HardwoodError> {
+    let base = tx.reads_from()?;
+    // Fast path (steady-state same-epoch commit): `cand == write.seq` iff `holds(cand)` is true
+    // and `holds(cand.next())` is false.
+    if base != Seq::NONE
+        && let Some(cand) = base.next()
+        && tx.holds(cand)?
+    {
+        let exact = match cand.next() {
+            Some(after) => !tx.holds(after)?,
+            None => true,
+        };
+        if exact {
+            return Ok(cand);
+        }
+    }
+    // New-epoch fast path: verify both `holds(Seq(e, 1))` and `!holds(Seq(e, 2))` so we never
+    // return `(e, 1)` if the epoch's first user write starts at `place > 1`.
+    for delta in 1..=64u32 {
+        let Some(epoch) = base.epoch().checked_add(delta) else {
+            break;
+        };
+        let cand = Seq::new(epoch, 1);
+        if tx.holds(cand)? {
+            if !tx.holds(Seq::new(epoch, 2))? {
+                return Ok(cand);
+            }
+            break;
+        }
+    }
+    // General O(1) fallback for arbitrarily many empty sessions (>64) or `place > 1`: probe
+    // `tx.made()` inside a rolled-back `Tx::unit` savepoint without mutating committed state.
+    const PROBE_TREE: &[u8] = b"\x7f__elmdb_tx_seq_probe__";
+    enum ProbeResult {
+        Found(Seq),
+        Err(HardwoodError),
+    }
+    impl From<hardwood::Error> for ProbeResult {
+        fn from(e: hardwood::Error) -> Self {
+            Self::Err(HardwoodError::from(e))
+        }
+    }
+    match tx.unit(|probe| {
+        probe.put(PROBE_TREE, b"", b"")?;
+        match probe.made(PROBE_TREE)? {
+            Some(seq) => Err::<(), ProbeResult>(ProbeResult::Found(seq)),
+            None => Err(ProbeResult::Err(HardwoodError::Corrupted(
+                "failed to determine open write transaction commit sequence".to_owned(),
+            ))),
+        }
+    }) {
+        Err(ProbeResult::Found(seq)) => Ok(seq),
+        Err(ProbeResult::Err(err)) => Err(err),
+        Ok(()) => unreachable!("probe closure always returns Err to roll back savepoint"),
+    }
+}
+
+/// Verifies that the active write transaction's `reads_from()` and commit sequence stay within
 /// the JavaScript safe-integer epoch bound (`epoch < 2^21`) before any mutation is written.
-fn check_tx_seq_in_js_safe_range(tx: &Tx<'_>) -> Result<(), HardwoodError> {
+fn check_tx_seq_in_js_safe_range(tx: &mut Tx<'_>) -> Result<Seq, HardwoodError> {
     let base = tx.reads_from()?;
     let _ = seq_to_js_safe(base)?;
-    let next = base.next().ok_or_else(|| HardwoodError::Corrupted("reads_from() sequence overflow".to_owned()))?;
+    let next = tx_commit_seq(tx)?;
     let _ = seq_to_js_safe(next)?;
-    Ok(())
+    Ok(next)
 }
 
 /// Reads `meta["replacement_epoch"]` from a `Snap` (`0` when absent).

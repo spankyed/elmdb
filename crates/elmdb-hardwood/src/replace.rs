@@ -498,8 +498,8 @@ fn is_primary_tree(name: &[u8]) -> bool {
 }
 
 /// Computes the commit `Seq` that the active write transaction will publish (until stage-5 `Tx::seq()`).
-fn next_commit_seq(tx: &Tx<'_>) -> Result<Seq, HardwoodError> {
-    tx.reads_from()?.next().ok_or_else(|| HardwoodError::Corrupted("reads_from() sequence overflow".to_owned()))
+fn next_commit_seq(tx: &mut Tx<'_>) -> Result<Seq, HardwoodError> {
+    crate::store::tx_commit_seq(tx)
 }
 
 fn load_rows_in_tx(tx: &mut Tx<'_>, rows: &[Row]) -> Result<Loaded, HardwoodError> {
