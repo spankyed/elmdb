@@ -68,9 +68,9 @@ fn lmdb_txn_commit_failpoint_aborts_cleanly_and_fails_closed_without_persisting(
         }
         let ro = store.begin_read().unwrap();
         use elmdb_storage::KvRead;
-        assert_eq!(ro.get(dbi, b"k1").unwrap(), Some(b"v1".as_slice()));
+        assert_eq!(ro.get(dbi, b"k1").unwrap().as_deref(), Some(b"v1".as_slice()));
         assert_eq!(ro.get(dbi, b"k2").unwrap(), None);
-        assert_eq!(ro.get(dbi, b"k3").unwrap(), Some(b"v3".as_slice()));
+        assert_eq!(ro.get(dbi, b"k3").unwrap().as_deref(), Some(b"v3".as_slice()));
     }
 
     // 2. Database / DurabilityGate layer: uncertain commit I/O error fails closed (`DurabilityFailed` -> `Poisoned`)
