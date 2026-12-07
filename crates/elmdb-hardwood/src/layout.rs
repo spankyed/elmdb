@@ -1,0 +1,208 @@
+//! v3 named tree layout, well-known `meta` keys, header validation, and order-preserving `Seq` encoding.
+
+use hardwood::Seq;
+
+use crate::error::HardwoodError;
+
+/// Primary named trees owned by `elmdb` v3 (`docs/v3/seam.md` §2.1).
+///
+/// None start with `0x00`, which `hardwood` reserves for kernel metadata (`\0cursors`, etc.).
+pub const TREE_META: &[u8] = b"meta";
+pub const TREE_CATALOG: &[u8] = b"catalog";
+pub const TREE_SEQUENCES: &[u8] = b"sequences";
+pub const TREE_ENTITIES: &[u8] = b"entities";
+pub const TREE_EXT_ID: &[u8] = b"ext_id";
+pub const TREE_RELATIONS: &[u8] = b"relations";
+pub const TREE_EMBEDDINGS: &[u8] = b"embeddings";
+pub const TREE_ADJ_OUT: &[u8] = b"adj_out";
+pub const TREE_ADJ_IN: &[u8] = b"adj_in";
+pub const TREE_ADJ_BY_KIND: &[u8] = b"adj_by_kind";
+pub const TREE_REF_IN: &[u8] = b"ref_in";
+pub const TREE_TYPE_LIST: &[u8] = b"type_list";
+pub const TREE_COUNTERS: &[u8] = b"counters";
+pub const TREE_FEED: &[u8] = b"feed";
+pub const TREE_BLOBS: &[u8] = b"blobs";
+pub const TREE_REL_BLOBS: &[u8] = b"rel_blobs";
+
+/// All primary trees owned by `elmdb` v3.
+pub const PRIMARY_TREES: &[&[u8]] = &[
+    TREE_META,
+    TREE_CATALOG,
+    TREE_SEQUENCES,
+    TREE_ENTITIES,
+    TREE_EXT_ID,
+    TREE_RELATIONS,
+    TREE_EMBEDDINGS,
+    TREE_ADJ_OUT,
+    TREE_ADJ_IN,
+    TREE_ADJ_BY_KIND,
+    TREE_REF_IN,
+    TREE_TYPE_LIST,
+    TREE_COUNTERS,
+    TREE_FEED,
+    TREE_BLOBS,
+    TREE_REL_BLOBS,
+];
+
+/// Monotonic `u64` (big-endian) incremented atomically on `replaceWith`, `clear`, and `reset` (`api-decisions.md` §16).
+pub const META_REPLACEMENT_EPOCH: &[u8] = b"replacement_epoch";
+
+/// Highest `Seq` (8-byte big-endian) actually deleted from `TREE_FEED` (`api-decisions.md` §14, §16).
+pub const META_FEED_DELETED_THROUGH: &[u8] = b"feed_deleted_through";
+
+/// Current v3 storage layout marker stored in `TREE_META`.
+pub const META_FORMAT_VERSION: &[u8] = b"v3_format_version";
+
+/// Prefix for per-index named trees (`idx/<index_id>/<subtable>`).
+pub const INDEX_TREE_PREFIX: &[u8] = b"idx/";
+
+/// Maximum validated tree name length in bytes (well below `hardwood`'s `Record::OPS` framing limit).
+pub const MAX_TREE_NAME_BYTES: usize = 1024;
+
+/// Magic prefix of a valid `hardwood` `data` file header (`hardwood-format/src/file.rs`).
+pub const HARDWOOD_DATA_MAGIC: &[u8; 8] = b"hardwood";
+
+/// Length in bytes of a `hardwood` `data` file header (`magic[8] | version[4] | page_size[4] | db_id[16] | crc32c[4]`).
+pub const HARDWOOD_HEADER_BYTES: usize = 36;
+
+/// On-disk `hardwood` data format version expected by pinned `hardwood` `82f2845`.
+pub const HARDWOOD_FORMAT_VERSION: u32 = 6;
+
+/// Minimum `hardwood` page size (4 KiB); `Store::create` checks the first page for zeros.
+pub(crate) const HARDWOOD_MIN_PAGE_SIZE: u32 = 4096;
+const HARDWOOD_MAX_PAGE_SIZE: u32 = 65_536;
+
+/// Classification of the first `<= 36` bytes of a `hardwood` `data` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeaderCheck {
+    /// Complete valid 36-byte `hardwood` v6 header.
+    Valid,
+    /// 0-byte or all-zero prefix left by a crash-interrupted `Store::create` (`NotYetMade`).
+    NotYetMade,
+    /// Foreign non-hardwood file.
+    NotADatabase,
+    /// Valid CRC32C header carrying an unsupported hardwood format version.
+    WrongFormat(u32),
+    /// Truncated hardwood header, CRC32C mismatch, or invalid page size.
+    Corrupted(&'static str),
+}
+
+/// RFC 3720 Castagnoli CRC32C (reflected polynomial `0x82F6_3B78`, matching `hardwood-format/src/hash.rs`).
+pub(crate) fn crc32c_castagnoli(bytes: &[u8]) -> u32 {
+    const POLY: u32 = 0x82F6_3B78;
+    let mut crc = !0u32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (POLY & mask);
+        }
+    }
+    !crc
+}
+
+/// Validates the first `<= 36` bytes of a `data` file matching `hardwood-format::file::Header::from_bytes`.
+pub(crate) fn validate_hardwood_data_header(buf: &[u8]) -> HeaderCheck {
+    if buf.is_empty() || buf.iter().all(|&b| b == 0) {
+        return HeaderCheck::NotYetMade;
+    }
+    if buf.len() < HARDWOOD_DATA_MAGIC.len() || &buf[..HARDWOOD_DATA_MAGIC.len()] != HARDWOOD_DATA_MAGIC {
+        return HeaderCheck::NotADatabase;
+    }
+    if buf.len() < HARDWOOD_HEADER_BYTES {
+        return HeaderCheck::Corrupted("truncated hardwood data header");
+    }
+    let carried = u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]);
+    let computed = crc32c_castagnoli(&buf[..32]);
+    if carried != computed {
+        return HeaderCheck::Corrupted("corrupted hardwood data header checksum");
+    }
+    let version = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+    if version != HARDWOOD_FORMAT_VERSION {
+        return HeaderCheck::WrongFormat(version);
+    }
+    let page_size = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+    if !(HARDWOOD_MIN_PAGE_SIZE..=HARDWOOD_MAX_PAGE_SIZE).contains(&page_size) || !page_size.is_power_of_two() {
+        return HeaderCheck::Corrupted("invalid hardwood data header page size");
+    }
+    HeaderCheck::Valid
+}
+
+/// Builds a validated per-index tree name `idx/<index_id>/<subtable>`.
+pub fn index_tree_name(index_id: u32, subtable: &str) -> Result<Vec<u8>, HardwoodError> {
+    if subtable.is_empty() || subtable.contains('\0') || subtable.contains('/') {
+        return Err(HardwoodError::InvalidArgument(format!(
+            "invalid index subtable name '{subtable}': must be non-empty and contain no '/' or NUL"
+        )));
+    }
+    let name = format!("idx/{index_id}/{subtable}").into_bytes();
+    validate_tree_name(&name)?;
+    Ok(name)
+}
+
+/// Validates that a caller-supplied tree name is non-empty, within [`MAX_TREE_NAME_BYTES`], and not
+/// in `hardwood`'s reserved `0x00` namespace.
+pub fn validate_tree_name(tree: &[u8]) -> Result<(), HardwoodError> {
+    if tree.is_empty() {
+        return Err(HardwoodError::InvalidArgument("tree name must not be empty".to_owned()));
+    }
+    if tree[0] == 0 {
+        return Err(HardwoodError::ReservedTreeName);
+    }
+    if tree.len() > MAX_TREE_NAME_BYTES {
+        return Err(HardwoodError::InvalidArgument(format!(
+            "tree name length {} exceeds maximum {} bytes",
+            tree.len(),
+            MAX_TREE_NAME_BYTES
+        )));
+    }
+    Ok(())
+}
+
+/// Converts a `hardwood::Seq` to its monotonic `u64` representation `(epoch << 32) | place`.
+#[inline]
+#[must_use]
+pub const fn seq_to_u64(seq: Seq) -> u64 {
+    ((seq.epoch() as u64) << 32) | (seq.place() as u64)
+}
+
+/// Reconstructs a `hardwood::Seq` from `(epoch << 32) | place`.
+#[inline]
+#[must_use]
+pub const fn u64_to_seq(raw: u64) -> Seq {
+    Seq::new((raw >> 32) as u32, raw as u32)
+}
+
+/// Encodes `Seq` in order-preserving big-endian bytes (`a < b <=> seq_to_be_bytes(a) < seq_to_be_bytes(b)`).
+///
+/// Suitable for keying `TREE_FEED` entries and storing `META_FEED_DELETED_THROUGH`.
+#[inline]
+#[must_use]
+pub const fn seq_to_be_bytes(seq: Seq) -> [u8; 8] {
+    seq_to_u64(seq).to_be_bytes()
+}
+
+/// Decodes an order-preserving big-endian `Seq`.
+#[inline]
+#[must_use]
+pub const fn seq_from_be_bytes(bytes: [u8; 8]) -> Seq {
+    u64_to_seq(u64::from_be_bytes(bytes))
+}
+
+/// Encodes a `u64` metadata counter (such as `replacement_epoch`) in big-endian bytes.
+#[inline]
+#[must_use]
+pub const fn encode_meta_u64(v: u64) -> [u8; 8] {
+    v.to_be_bytes()
+}
+
+/// Decodes a `u64` metadata counter from 8 big-endian bytes.
+pub fn decode_meta_u64(bytes: &[u8], key_label: &str) -> Result<u64, HardwoodError> {
+    let arr: [u8; 8] = bytes.try_into().map_err(|_| {
+        HardwoodError::Corrupted(format!(
+            "meta key '{key_label}' has invalid length {} (expected 8 bytes)",
+            bytes.len()
+        ))
+    })?;
+    Ok(u64::from_be_bytes(arr))
+}
