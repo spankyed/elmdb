@@ -58,6 +58,9 @@ pub const META_FORMAT_VERSION: &[u8] = b"v3_format_version";
 /// `hardwood`'s stage-5 `Tx::trees()` lands.
 pub const META_TREE_MANIFEST: &[u8] = b"tree_manifest";
 
+/// Prefix in `TREE_META` for structured projection cursor envelopes (`cursor_env/<name>`).
+pub const META_CURSOR_ENV_PREFIX: &[u8] = b"cursor_env/";
+
 /// Prefix for per-index named trees (`idx/<index_id>/<subtable>`).
 pub const INDEX_TREE_PREFIX: &[u8] = b"idx/";
 
