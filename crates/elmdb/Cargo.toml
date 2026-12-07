@@ -15,6 +15,7 @@ failpoints = ["elmdb-storage/failpoints", "elmdb-lmdb/failpoints"]
 
 [dependencies]
 elmdb-storage.workspace = true
+elmdb-hardwood.workspace = true
 elmdb-lmdb.workspace = true
 elmdb-wire.workspace = true
 elmdb-engine.workspace = true

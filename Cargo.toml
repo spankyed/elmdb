@@ -30,6 +30,7 @@ libc = "0.2.191"
 windows-sys = "0.61.2"
 elmdb = { path = "crates/elmdb" }
 elmdb-storage = { path = "crates/elmdb-storage" }
+elmdb-hardwood = { path = "crates/elmdb-hardwood" }
 elmdb-sim = { path = "crates/elmdb-sim" }
 elmdb-lmdb = { path = "crates/elmdb-lmdb" }
 elmdb-wire = { path = "crates/elmdb-wire" }

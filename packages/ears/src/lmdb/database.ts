@@ -46,6 +46,9 @@ function createFsCrossProcessWake(dir: string, fallbackPollMs = DEFAULT_FALLBACK
           if (
             filename === null
             || filename === undefined
+            || filename === 'data'
+            || filename === 'lock'
+            || String(filename).startsWith('journal-')
             || filename === 'data.mdb'
             || filename === 'synced.v2'
             || String(filename).endsWith('.mdb')

@@ -593,3 +593,30 @@ fn durability_seq_none_error_classification_and_reentrancy_guard() {
     assert!(!StorageError::from(HardwoodError::DurabilityNotYet { seq: c2.seq }).is_fatal());
     assert!(matches!(StorageError::from(HardwoodError::ValueTooLarge("big".into())), StorageError::BadValSize { .. }));
 }
+
+#[test]
+fn wait_durable_and_worker_settle_committed_after_reopen_before_new_epoch_write() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let c1_seq = {
+        let store = HardwoodStore::open(dir.path()).expect("open 1");
+        let ((), c1) = store
+            .write(|tx| {
+                tx.put(TREE_META, b"k", b"v")?;
+                Ok::<_, HardwoodError>(())
+            })
+            .expect("write 1");
+        store.close();
+        c1.seq
+    };
+
+    // Reopen into a new epoch WITHOUT performing any write yet (hardwood pending_epoch state):
+    // both sync `wait_durable_strict` and async `enqueue_wait_durable` must settle `committed()` to Durable.
+    let reopened = HardwoodStore::open(dir.path()).expect("reopen");
+    assert_eq!(reopened.committed().expect("committed"), c1_seq);
+    reopened.wait_durable_strict(c1_seq).expect("wait_durable_strict on reopened committed()");
+    assert_eq!(
+        reopened.enqueue_wait_durable(c1_seq).wait().expect("worker wait_durable on reopened committed()"),
+        Durability::Durable
+    );
+    reopened.close();
+}

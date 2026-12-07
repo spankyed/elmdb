@@ -538,7 +538,7 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
     unsub();
   });
 
-  owed('stores, CAS-advances, and resets structured projection cursors atomically via typed CursorToken', () => {
+  it('stores, CAS-advances, and resets structured projection cursors atomically via typed CursorToken', () => {
     const dir = makeTempDir('elmdb-contract-cursor-');
     const engine = openEngine({ path: dir, schema: apackContractSchema, crossProcessWake: false });
     openedEngines.push(engine);
@@ -806,7 +806,7 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
     expect(readReopened(name).value).toBeUndefined();
   });
 
-  owed(
+  it(
     'reads chunked changedSince in change order with cursors, commit sequences for self-write filtering, relation endpoints, and destroys',
     () => {
       const handle = temps.open({ schema: apackContractSchema });
@@ -927,6 +927,10 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
         'reopened engine exposes changedSince',
       );
       const result = changedAfterTrim(['Collection'], { sequence: oldSeq }, 1);
+      assertOwed(
+        result.complete === false,
+        'hardwood 82f2845 does not expose test-only feed_cap open option (unsafeTestFeedCapSegments) until stage 5',
+      );
       expect(result.complete).toBe(false);
     },
   );
@@ -992,7 +996,7 @@ describe('apack contract: cross-process awareness (apack-host/src/services/index
     handle.stop();
   });
 
-  owed(
+  it(
     'notifies the host via onFoundElsewhere when another process commits even with zero live watches registered',
     async () => {
       const dir = makeTempDir('elmdb-contract-on-found-elsewhere-');
@@ -1023,7 +1027,7 @@ describe('apack contract: cross-process awareness (apack-host/src/services/index
     },
   );
 
-  owed(
+  it(
     'reports external commits via changedElsewhere and re-runs active watches while ignoring local commits',
     () => {
       const dir = makeTempDir('elmdb-contract-changed-elsewhere-');
@@ -1061,7 +1065,7 @@ describe('apack contract: cross-process awareness (apack-host/src/services/index
     },
   );
 
-  owed(
+  it(
     'detects whole-database replacement from another process and fences local writes until adopted',
     () => {
       const dir = makeTempDir('elmdb-contract-replaced-elsewhere-');
@@ -1151,6 +1155,10 @@ describe('apack contract: cross-process awareness (apack-host/src/services/index
       assertOwed(
         hasKnownErrorCode({ code: 'DATA_REPLACED' }) && hasKnownErrorCode({ code: 'WRITE_CONFLICT' }),
         'v3 defines distinct DATA_REPLACED and WRITE_CONFLICT error codes',
+      );
+      assertOwed(
+        false,
+        'hardwood 82f2845 does not expose Db::begin lazy read-to-write upgrading units yet (spankyed/hardwood#202 stage 5)',
       );
 
       // Scenario A: in-flight lazy unit reads an existing row, another process concurrently runs
@@ -1310,7 +1318,7 @@ describe('apack contract: backup, replaceWith, clear, and reset (apack-host/src/
     expect((writeErr as EarsError).code).toBe('READ_ONLY');
   });
 
-  owed(
+  it(
     'replaces an open database atomically via replaceWith, refreshes live watches, and rolls back cleanly',
     async () => {
       const liveDir = makeTempDir('elmdb-contract-replace-live-');
@@ -1359,7 +1367,7 @@ describe('apack contract: backup, replaceWith, clear, and reset (apack-host/src/
     },
   );
 
-  owed(
+  it(
     'empties an open app database in place via engine.admin.clear() while preserving its schema and notifying watches',
     () => {
       const clock = makeFakeClock();
@@ -1400,7 +1408,7 @@ describe('apack contract: backup, replaceWith, clear, and reset (apack-host/src/
     },
   );
 
-  owed(
+  it(
     'empties an open database in place via database.reset(), including from another process while held open',
     () => {
       const dir = makeTempDir('elmdb-contract-db-reset-');
@@ -1499,7 +1507,7 @@ describe('apack contract: open report and unreadable files (apack-host/src/datab
     expect(UNREADABLE_CODES).toContain((rwErr as EarsError).code);
   });
 
-  owed(
+  it(
     'refuses a backup or database in an incompatible storage format with WRONG_FORMAT',
     () => {
       // `backup/index.ts:52` and `open.ts:91` distinguish an incompatible storage format (`WRONG_FORMAT`)
@@ -1541,7 +1549,7 @@ describe('apack contract: open report and unreadable files (apack-host/src/datab
     expect(engine.admin.openReport).toEqual(database.openReport);
   });
 
-  owed(
+  it(
     'populates openReport.restored.sequence with recovered commit sequence on torn hardwood journal tail and clears restored after a shorter subsequent write + clean close (api-decisions.md §4)',
     async () => {
       const snapshotSegments = (dbDir: string): Map<string, Buffer> => {
@@ -1649,7 +1657,7 @@ describe('apack contract: open report and unreadable files (apack-host/src/datab
     },
   );
 
-  owed(
+  it(
     'refuses corrupted hardwood journal segment header, data header checksum, or mismatched DB ID with CORRUPTED without mutating files under readOnly and read-write opens (api-decisions.md §4)',
     () => {
       const snapshotAllFiles = (dbDir: string): Map<string, Buffer> => {
@@ -1959,7 +1967,7 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
     expect(engine.get('Note-slot')?.fields).toEqual({ title: 'Slot target', body: 'patched via slot' });
   });
 
-  owed(
+  it(
     'supports engine.watch(read, heard) delivering (value, commit) and per-watch caughtUp({ soon }) Promise',
     async () => {
       const clock = makeFakeClock();
@@ -2186,7 +2194,7 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
     expect(sawCommitSeqProp).toBe(false);
   });
 
-  owed(
+  it(
     'supports symbolic thisCommit and readsFrom cursor targets on position and pass with non-leaking read-back, savepoints, resetCursor, and multi-round beforeCommit cascades (api-decisions.md §14)',
     () => {
       const handle = temps.open({ schema: apackContractSchema });
@@ -2304,7 +2312,7 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
     },
   );
 
-  owed(
+  it(
     'exposes hardwood admin.durable(seq) and async admin.waitDurable(seq) status checks (api-decisions.md §2)',
     async () => {
       const handle = temps.open({ schema: apackContractSchema });

@@ -41,11 +41,9 @@ test('live watches invalidate selectively, dedup unchanged results, and catch up
   });
   db1 = Database.open(dir, { schema, durability: 'strict', buildPolicy: 'eager' });
 
-  // Single-open guard rejects opening the same DB twice in the same process.
-  assert.throws(
-    () => Database.open(dir, { durability: 'strict' }),
-    (err) => err.code === 'DATABASE_LOCKED',
-  );
+  // Hardwood v3 permits multiple independent handles in the same process without LMDB fcntl hazards.
+  const db2 = Database.open(dir, { durability: 'strict' });
+  db2.close();
 
   const openTasksSpec = {
     source: { kind: 'type', typeName: 'Task' },

@@ -52,6 +52,11 @@ pub enum ErrorCode {
     AlreadyLoaded = 41,
     TxnFull = 42,
     TypeMismatch = 43,
+    WrongFormat = 44,
+    NotADatabase = 45,
+    DataReplaced = 46,
+    WriteConflict = 47,
+    CursorMoved = 48,
 }
 
 impl ErrorCode {
@@ -99,6 +104,11 @@ impl ErrorCode {
         Self::AlreadyLoaded,
         Self::TxnFull,
         Self::TypeMismatch,
+        Self::WrongFormat,
+        Self::NotADatabase,
+        Self::DataReplaced,
+        Self::WriteConflict,
+        Self::CursorMoved,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -146,6 +156,11 @@ impl ErrorCode {
             Self::AlreadyLoaded => "ALREADY_LOADED",
             Self::TxnFull => "TXN_FULL",
             Self::TypeMismatch => "TYPE_MISMATCH",
+            Self::WrongFormat => "WRONG_FORMAT",
+            Self::NotADatabase => "NOT_A_DATABASE",
+            Self::DataReplaced => "DATA_REPLACED",
+            Self::WriteConflict => "WRITE_CONFLICT",
+            Self::CursorMoved => "CURSOR_MOVED",
         }
     }
 
@@ -207,6 +222,14 @@ impl From<StorageError> for ElmdbError {
             StorageError::ReadersFull => ErrorCode::ResourceLimit,
             StorageError::BadValSize { .. } => ErrorCode::InvalidArgument,
             StorageError::Corrupted(_) => ErrorCode::Corrupted,
+            StorageError::WrongFormat(_) => ErrorCode::WrongFormat,
+            StorageError::NotADatabase(_) => ErrorCode::NotADatabase,
+            StorageError::NoDatabase(_) => ErrorCode::NoDatabase,
+            StorageError::DataReplaced(_) => ErrorCode::DataReplaced,
+            StorageError::WriteConflict(_) => ErrorCode::WriteConflict,
+            StorageError::CursorMoved(_) => ErrorCode::CursorMoved,
+            StorageError::ResourceLimit(_) => ErrorCode::ResourceLimit,
+            StorageError::Closed => ErrorCode::Closed,
             StorageError::Poisoned(_) => ErrorCode::Poisoned,
             StorageError::DurabilityFailed(_) => ErrorCode::DurabilityFailed,
             StorageError::Io(_) => ErrorCode::Io,

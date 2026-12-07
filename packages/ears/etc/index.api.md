@@ -99,7 +99,39 @@ export type BeforeCommitHook = (delta: CommitDelta) => void | Uint8Array | ((bat
 // @public
 export type BuildPolicy = 'deferred' | 'eager';
 
+// @public
+export interface ChangedEntities {
+    // (undocumented)
+    complete: boolean;
+    // (undocumented)
+    destroyed: string[];
+    // (undocumented)
+    done: boolean;
+    // (undocumented)
+    ids: string[];
+    // (undocumented)
+    next: ChangedPosition;
+    // (undocumented)
+    sequences: number[];
+}
+
+// @public
+export interface ChangedPosition {
+    // (undocumented)
+    key?: string;
+    // (undocumented)
+    sequence: number;
+}
+
 export { CheckReport }
+
+// @public
+export interface ClosureWatchHandle {
+    caughtUp(options?: {
+        readonly soon?: boolean;
+    }): Promise<void>;
+    stop(): void;
+}
 
 // @public
 export interface CommitDelta {
@@ -137,6 +169,35 @@ export interface CrossProcessWakeSource {
     subscribe(onWake: () => void): () => void;
 }
 
+// @public
+export interface CursorAdvanceInput {
+    // (undocumented)
+    readonly pass?: number | 'thisCommit' | 'readsFrom';
+    // (undocumented)
+    readonly position: ChangedPosition | 'thisCommit' | 'readsFrom';
+    // (undocumented)
+    readonly version: number;
+}
+
+// @public
+export abstract class CursorToken {
+    protected constructor(name: string, value: CursorValue | undefined);
+    // (undocumented)
+    readonly name: string;
+    // (undocumented)
+    readonly value: CursorValue | undefined;
+}
+
+// @public
+export interface CursorValue {
+    // (undocumented)
+    readonly pass?: number | 'thisCommit';
+    // (undocumented)
+    readonly position: ChangedPosition | 'thisCommit';
+    // (undocumented)
+    readonly version: number;
+}
+
 export { DatabaseStats }
 
 // @public
@@ -166,6 +227,9 @@ export { DumpReport }
 export type DurabilityMode = 'strict' | 'grouped' | 'unsafe';
 
 // @public
+export type DurabilityState = 'durable' | 'not_yet' | 'lost';
+
+// @public
 export namespace EARS {
     const // (undocumented)
     entityTypeBrand: unique symbol;
@@ -185,22 +249,29 @@ export namespace EARS {
 
 // @public
 export interface EarsAdmin {
+    adoptReplacement(epoch: number): boolean;
+    advanceCursor(token: CursorToken, value: CursorAdvanceInput): void;
     // (undocumented)
     backup(targetDir: string, overwriteBackup?: boolean): void;
     // (undocumented)
     backupAsync(targetDir: string, overwriteBackup?: boolean): Promise<void>;
+    changedElsewhere(): boolean;
+    changedSince(types: readonly string[], position: ChangedPosition, limit: number): ChangedEntities;
     // (undocumented)
     check(indexName?: string): CheckReport;
     // (undocumented)
     checkAsync(indexName?: string): Promise<CheckReport>;
+    clear(): void;
     // (undocumented)
     close(): void;
+    cursor(name: string): CursorToken;
     // (undocumented)
     declare(partial: Schema): SchemaChange;
     // (undocumented)
     driveBackgroundWork(maxEntities?: number): boolean;
     // (undocumented)
     dump(targetFile: string): DumpReport;
+    durable(seq: number): DurabilityState;
     // (undocumented)
     flush(): void;
     // (undocumented)
@@ -209,6 +280,7 @@ export interface EarsAdmin {
     getSchema(): Schema;
     // (undocumented)
     indexStatus(): IndexStatus[];
+    onFoundElsewhere(listener: () => void): () => void;
     // (undocumented)
     readonly openReport: OpenReport;
     // (undocumented)
@@ -227,6 +299,9 @@ export interface EarsAdmin {
     renameRelation(oldRel: string, newRel: string): number;
     // (undocumented)
     renameType(oldType: string, newType: string, rewriteIds?: boolean): number;
+    replacedElsewhere(): number | undefined;
+    replaceWith(sourceDir: string): void;
+    resetCursor(name: string): void;
     // (undocumented)
     setSchema(schema: Schema): SchemaChange;
     // (undocumented)
@@ -235,6 +310,7 @@ export interface EarsAdmin {
     sync(): void;
     // (undocumented)
     syncAsync(): Promise<void>;
+    waitDurable(seq: number): Promise<SettledDurability>;
 }
 
 // @public
@@ -252,6 +328,10 @@ export interface EarsDatabase {
     // (undocumented)
     abortWatchRun(watchId: number, requeueDirty: boolean, nowMs?: number | undefined | null): boolean;
     // (undocumented)
+    adoptReplacement(epoch: number): boolean;
+    // (undocumented)
+    advanceCursorRaw(name: string, expectedNativePin: number | undefined | null, expectedRev: number | undefined | null, spec: CursorAdvanceInput): RawStoredCursor;
+    // (undocumented)
     backup(targetDir: string, overwriteBackup?: boolean | undefined | null): void;
     // (undocumented)
     backupAsync(targetDir: string, overwriteBackup?: boolean | undefined | null): Promise<void>;
@@ -262,9 +342,15 @@ export interface EarsDatabase {
     // (undocumented)
     caughtUp(nowMs?: number | undefined | null, soon?: boolean | undefined | null): boolean;
     // (undocumented)
+    changedElsewhere(): boolean;
+    // (undocumented)
+    changedSince(types: readonly string[], position: ChangedPosition, limit: number): ChangedEntities;
+    // (undocumented)
     check(indexName?: string | undefined | null): CheckReport;
     // (undocumented)
     checkAsync(indexName?: string | undefined | null): Promise<CheckReport>;
+    // (undocumented)
+    clear(): void;
     // (undocumented)
     close(): void;
     // (undocumented)
@@ -273,6 +359,8 @@ export interface EarsDatabase {
     driveBackgroundWork(maxEntities?: number | undefined | null): boolean;
     // (undocumented)
     dump(targetFile: string): DumpReport;
+    // (undocumented)
+    durable(seq: number): DurabilityState;
     // (undocumented)
     executeWireBatch(payload: Uint8Array): BatchResult;
     // (undocumented)
@@ -310,6 +398,8 @@ export interface EarsDatabase {
     // (undocumented)
     queryAsync(spec: QuerySpec): Promise<QueryAnswer>;
     // (undocumented)
+    readCursorRaw(name: string): RawStoredCursor | null;
+    // (undocumented)
     readonly readOnly: boolean;
     // (undocumented)
     rebuild(indexName?: string | undefined | null): void;
@@ -317,6 +407,8 @@ export interface EarsDatabase {
     rebuildAsync(indexName?: string | undefined | null): Promise<void>;
     // (undocumented)
     registerBeforeCommit(typeNames: Array<string> | undefined | null, callback: (delta: CommitDelta) => unknown): number;
+    // (undocumented)
+    registerFoundElsewhere(callback: () => void): number;
     // (undocumented)
     registerWatch(spec: QuerySpec, policy?: WatchPolicyOptions | undefined | null, nowMs?: number | undefined | null): WatchRegistration;
     // (undocumented)
@@ -326,7 +418,15 @@ export interface EarsDatabase {
     // (undocumented)
     renameType(oldType: string, newType: string, rewriteIds?: boolean | undefined | null): number;
     // (undocumented)
+    replacedElsewhere(): number | null;
+    // (undocumented)
+    replaceWith(sourceDir: string): void;
+    // (undocumented)
     rerunWatch(watchId: number, spec: QuerySpec, nowMs?: number | undefined | null, costMs?: number | undefined | null): WatchRerun;
+    // (undocumented)
+    reset(): void;
+    // (undocumented)
+    resetCursor(name: string): boolean;
     // (undocumented)
     setCounter(name: string, value: number): void;
     // (undocumented)
@@ -350,7 +450,11 @@ export interface EarsDatabase {
     // (undocumented)
     unregisterBeforeCommit(hookId: number): boolean;
     // (undocumented)
+    unregisterFoundElsewhere(subId: number): boolean;
+    // (undocumented)
     unregisterWatch(watchId: number): boolean;
+    // (undocumented)
+    waitDurable(seq: number): Promise<SettledDurability>;
     // (undocumented)
     watchesSettled(): boolean;
 }
@@ -398,6 +502,7 @@ export interface EarsEngine {
     upsert(typeName: string, row: {
         readonly id: string;
     } & Record<string, unknown>): BatchResult;
+    watch<T>(read: () => T, heard: (value: T, commit: number) => void): ClosureWatchHandle;
     // (undocumented)
     readonly watches: WatchController;
 }
@@ -810,6 +915,20 @@ export { QueryStep }
 export { QueryTerminal }
 
 // @public
+export interface RawStoredCursor {
+    // (undocumented)
+    nativePin: number;
+    // (undocumented)
+    pass?: number;
+    // (undocumented)
+    position: ChangedPosition;
+    // (undocumented)
+    rev: number;
+    // (undocumented)
+    version: number;
+}
+
+// @public
 export interface RecencyOptions {
     // (undocumented)
     readonly halfLifeMs: number;
@@ -849,6 +968,9 @@ export interface SearchOptions {
     // (undocumented)
     readonly topK?: number;
 }
+
+// @public
+export type SettledDurability = 'durable' | 'lost';
 
 // @public
 export interface ShortestPathOptions {

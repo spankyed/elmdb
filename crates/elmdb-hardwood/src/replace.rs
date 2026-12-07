@@ -171,6 +171,12 @@ impl HardwoodStore {
                 }
                 meta_rows.insert(META_REPLACEMENT_EPOCH.to_vec(), encode_meta_u64(next_epoch).to_vec());
                 meta_rows.insert(META_FEED_DELETED_THROUGH.to_vec(), seq_to_be_bytes(deleted_through).to_vec());
+                if meta_rows.contains_key(b"format_magic".as_slice()) {
+                    meta_rows.insert(
+                        b"commit_seq".to_vec(),
+                        crate::layout::seq_to_u64(deleted_through).to_le_bytes().to_vec(),
+                    );
+                }
                 if incoming_dynamic.is_empty() {
                     meta_rows.remove(META_TREE_MANIFEST);
                 } else {
@@ -287,6 +293,10 @@ impl HardwoodStore {
             }
             meta_rows.insert(META_REPLACEMENT_EPOCH.to_vec(), encode_meta_u64(next_epoch).to_vec());
             meta_rows.insert(META_FEED_DELETED_THROUGH.to_vec(), seq_to_be_bytes(deleted_through).to_vec());
+            if meta_rows.contains_key(b"format_magic".as_slice()) {
+                meta_rows
+                    .insert(b"commit_seq".to_vec(), crate::layout::seq_to_u64(deleted_through).to_le_bytes().to_vec());
+            }
             if incoming_dynamic.is_empty() {
                 meta_rows.remove(META_TREE_MANIFEST);
             } else {
@@ -402,6 +412,10 @@ impl HardwoodStore {
             }
             meta_rows.insert(META_REPLACEMENT_EPOCH.to_vec(), encode_meta_u64(next_epoch).to_vec());
             meta_rows.insert(META_FEED_DELETED_THROUGH.to_vec(), seq_to_be_bytes(deleted_through).to_vec());
+            if meta_rows.contains_key(b"format_magic".as_slice()) {
+                meta_rows
+                    .insert(b"commit_seq".to_vec(), crate::layout::seq_to_u64(deleted_through).to_le_bytes().to_vec());
+            }
             if !preserved_dynamic.is_empty() {
                 meta_rows.insert(META_TREE_MANIFEST.to_vec(), encode_tree_manifest(&preserved_dynamic)?);
             }

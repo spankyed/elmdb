@@ -164,6 +164,11 @@ const WATCH_ERROR_POLICY: Readonly<Record<EarsErrorCode, WatchErrorPolicy>> = Ob
   ALREADY_EXISTS: 'permanent_watch',
   PANICKED: 'fatal_handle',
   ALREADY_LOADED: 'permanent_watch',
+  WRONG_FORMAT: 'fatal_handle',
+  NOT_A_DATABASE: 'fatal_handle',
+  DATA_REPLACED: 'transient',
+  WRITE_CONFLICT: 'transient',
+  CURSOR_MOVED: 'transient',
 });
 
 const INITIAL_TRANSIENT_BACKOFF_MS = 50;

@@ -2,7 +2,7 @@
 // binary wire batches, beforeCommit savepoint rollback & cascade, backup, dump/load, check/rebuild/flush.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
@@ -544,38 +544,25 @@ test('transact() and beforeCommit direct writes auto-grow map on STORAGE_FULL ac
   assert.equal(db.stats().mapSizeBytes, beforeSize);
   db.unregisterBeforeCommit(hSpoof);
 
-  // 2. db.transact() hitting STORAGE_FULL via executeWireBatch throws STORAGE_FULL, grows mapSizeBytes,
-  //    and succeeds on caller retry!
-  const bigLen = beforeSize + 8 * 1024;
+  // 2. Hardwood grows dynamically without fixed LMDB mapSize limits, so large blobs commit on the
+  //    first attempt without throwing STORAGE_FULL.
+  const bigLen = 600 * 1024;
+  const bigPayload = incompressibleBytes(bigLen, 1);
   const bigWire = buildWireBatch((b) => {
-    b.create('Blob', { body: incompressibleBytes(bigLen, 1) }, 'big-node-tx');
+    b.create('Blob', { body: bigPayload }, 'big-node-tx');
   });
-  let threwInsideCallback = false;
-  assert.throws(
-    () => db.transact(() => {
-      try {
-        db.executeWireBatch(bigWire);
-      } catch (e) {
-        threwInsideCallback = e.code === 'STORAGE_FULL';
-        throw e;
-      }
-    }),
-    (err) => err.code === 'STORAGE_FULL',
-  );
-  assert.equal(threwInsideCallback, true);
-  const afterTxSize = db.stats().mapSizeBytes;
-  assert.ok(afterTxSize > beforeSize, `expected mapSizeBytes to grow (${afterTxSize} <= ${beforeSize})`);
   db.transact(() => {
     db.executeWireBatch(bigWire);
   });
+  const got = db.get('big-node-tx');
+  assert.ok(got && got.fields.body instanceof Uint8Array);
+  assert.equal(got.fields.body.byteLength, bigLen);
   assert.ok(db.query({ source: { kind: 'type', typeName: 'Blob' }, steps: [], terminal: { kind: 'ids' } }).ids.includes('big-node-tx'));
 
-  // 3. Standalone executeWireBatch whose JS beforeCommit hook writes directly via executeWireBatch and
-  //    hits real MDB_MAP_FULL MUST NOT silently re-run hooks: first call fails with STORAGE_FULL with
-  //    hookCalls === 1, mapSizeBytes grows, and an explicit caller retry succeeds with hookCalls === 2!
-  const sizeBeforeHook = db.stats().mapSizeBytes;
+  // 3. Standalone executeWireBatch whose JS beforeCommit hook writes a large blob directly via
+  //    executeWireBatch succeeds on the first attempt with hookCalls === 1 on hardwood.
   const hugeHookWire = buildWireBatch((b) => {
-    b.create('Blob', { body: incompressibleBytes(sizeBeforeHook * 2 + 64 * 1024, 2) }, 'hook-big-node');
+    b.create('Blob', { body: incompressibleBytes(600 * 1024, 2) }, 'hook-big-node');
   });
   let hookCalls = 0;
   const hReal = db.registerBeforeCommit(['Blob'], (delta) => {
@@ -588,40 +575,22 @@ test('transact() and beforeCommit direct writes auto-grow map on STORAGE_FULL ac
   const triggerWire = buildWireBatch((b) => {
     b.create('Blob', { body: new Uint8Array([4, 5, 6]) }, 'hook-trigger-node');
   });
-  assert.throws(
-    () => db.executeWireBatch(triggerWire),
-    (err) => err.code === 'STORAGE_FULL',
-  );
-  assert.equal(hookCalls, 1, `beforeCommit hook must run once on MapFull (got ${hookCalls})`);
-  const sizeAfterFirstHook = db.stats().mapSizeBytes;
-  assert.ok(sizeAfterFirstHook > sizeBeforeHook, `expected mapSizeBytes to grow (${sizeAfterFirstHook} <= ${sizeBeforeHook})`);
-
-  // Explicit caller retry doubles again if needed and succeeds cleanly.
-  let extraDoublings = 0;
-  for (;;) {
-    try {
-      db.executeWireBatch(triggerWire);
-      break;
-    } catch (e) {
-      if (e.code === 'STORAGE_FULL' && extraDoublings < 4) {
-        extraDoublings += 1;
-        continue;
-      }
-      throw e;
-    }
-  }
-  assert.equal(hookCalls, 2 + extraDoublings);
+  db.executeWireBatch(triggerWire);
+  assert.equal(hookCalls, 1, `beforeCommit hook must run once (got ${hookCalls})`);
   assert.ok(db.query({ source: { kind: 'type', typeName: 'Blob' }, steps: [], terminal: { kind: 'ids' } }).ids.includes('hook-big-node'));
   db.unregisterBeforeCommit(hReal);
 
-  // 4. Removing `synced.v2` on a non-empty Grouped DB MUST fail closed with `CORRUPTED` on open,
-  //    and `sync()` / `syncAsync()` + `groupCommitIntervalMs` work cleanly in Grouped mode.
+  // 4. Hardwood writes no `synced.v2` sidecar, and corrupting `data` header fails closed with `CORRUPTED`.
   const grpDir = join(tmp, 'grouped-grow-err');
   const g1 = Database.open(grpDir, { durability: 'grouped', mapSizeBytes: 512 * 1024, groupCommitIntervalMs: 50 });
   g1.setSchema(blobSchema);
   g1.sync();
   g1.close();
-  rmSync(join(grpDir, 'synced.v2'));
+  assert.equal(existsSync(join(grpDir, 'synced.v2')), false);
+  const dataPath = join(grpDir, 'data');
+  const dataBytes = readFileSync(dataPath);
+  dataBytes[32] ^= 0xff;
+  writeFileSync(dataPath, dataBytes);
   assert.throws(
     () => Database.open(grpDir, { durability: 'grouped', mapSizeBytes: 512 * 1024 }),
     (err) => err.code === 'CORRUPTED',

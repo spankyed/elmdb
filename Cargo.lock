@@ -578,6 +578,7 @@ dependencies = [
  "criterion",
  "dhat",
  "elmdb-engine",
+ "elmdb-hardwood",
  "elmdb-invalidation",
  "elmdb-lmdb",
  "elmdb-projections",

@@ -216,6 +216,18 @@ pub trait KvWrite: KvRead + Sized {
     fn abort_savepoint(&mut self, depth: u32) -> Result<(), StorageError>;
     fn savepoint_depth(&self) -> u32;
 
+    /// Returns the exact root snapshot sequence this write transaction reads from when provided
+    /// natively by the backend (Hardwood `Tx::reads_from()`), avoiding `seq - 1` arithmetic.
+    fn reads_from_seq(&self) -> Option<u64> {
+        None
+    }
+
+    /// Returns the exact commit sequence this write transaction will receive on commit when
+    /// assigned natively by the backend (Hardwood `tx_commit_seq(tx)`).
+    fn commit_seq_override(&self) -> Option<u64> {
+        None
+    }
+
     /// Commits the root transaction, returning the commit receipt and the held L2 `MapReadGuard`.
     /// Must fail if any nested savepoint is still open.
     fn commit_raw(self) -> Result<(CommitReceipt, Self::MapReadGuard), StorageError>;
@@ -246,6 +258,17 @@ pub trait KvStore: Send + Sync {
         Self: 'a;
 
     fn begin_read(&self) -> Result<Self::RoTxn<'_>, StorageError>;
+
+    /// Returns `true` when this backend provides native crash-safe journaled durability and
+    /// recovery (Hardwood), bypassing `DurabilityGate`'s LMDB `synced.v2` sidecar and durable pin.
+    fn has_native_durability(&self) -> bool {
+        false
+    }
+
+    /// Backend-native unsynced-commits check used when `has_native_durability()` is `true`.
+    fn has_unsynced_commits_native(&self) -> Result<bool, StorageError> {
+        Ok(false)
+    }
     fn begin_write(&self, map_guard: Self::MapReadGuard) -> Result<Self::RwTxn<'_>, StorageError>;
     fn begin_write_owned(&self, map_guard: Self::MapReadGuard) -> Result<Self::OwnedRwTxn, StorageError>;
     fn lock_map_read(&self) -> Self::MapReadGuard;

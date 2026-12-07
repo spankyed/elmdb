@@ -97,6 +97,20 @@ impl<T> DbLifecycle<T> {
         Ok(LifecycleGuard { lifecycle: self, handle: Some(handle) })
     }
 
+    /// Replaces the live inner engine handle atomically after a whole-DB replacement / clear /
+    /// reset / adoption so subsequent operations see freshly registered sub-DB handles and schema.
+    pub(crate) fn swap_handle(&self, new_handle: T) -> Result<()> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(ElmdbError::new(ErrorCode::Closed, "database is closed"));
+        }
+        let mut guard = self.handle.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.closed.load(Ordering::SeqCst) || guard.is_none() {
+            return Err(ElmdbError::new(ErrorCode::Closed, "database is closed"));
+        }
+        *guard = Some(Arc::new(new_handle));
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn close(
         &self,

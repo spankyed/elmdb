@@ -31,9 +31,20 @@ export type {
   EntityDeltaEvent,
   TransactReceipt,
 } from '../database.ts';
+export {
+  CursorToken,
+  type ChangedEntities,
+  type ChangedPosition,
+  type CursorAdvanceInput,
+  type CursorValue,
+  type DurabilityState,
+  type RawStoredCursor,
+  type SettledDurability,
+} from '../cursors.ts';
 export type {
   AutoMaintainOptions,
   BeforeCommitHook,
+  ClosureWatchHandle,
   EarsAdmin,
   EarsEngine,
   GetEdgesOptions,

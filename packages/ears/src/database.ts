@@ -18,6 +18,14 @@ import type {
   WatchRerun,
   WatchTick,
 } from 'elmdb';
+import type {
+  ChangedEntities,
+  ChangedPosition,
+  CursorAdvanceInput,
+  DurabilityState,
+  RawStoredCursor,
+  SettledDurability,
+} from './cursors.ts';
 
 /** Graph traversal / edge listing direction. */
 export type EdgeDirection = 'out' | 'in' | 'both';
@@ -144,5 +152,24 @@ export interface EarsDatabase {
   backup(targetDir: string, overwriteBackup?: boolean | undefined | null): void;
   backupAsync(targetDir: string, overwriteBackup?: boolean | undefined | null): Promise<void>;
   dump(targetFile: string): DumpReport;
+  durable(seq: number): DurabilityState;
+  waitDurable(seq: number): Promise<SettledDurability>;
+  replaceWith(sourceDir: string): void;
+  clear(): void;
+  reset(): void;
+  replacedElsewhere(): number | null;
+  adoptReplacement(epoch: number): boolean;
+  changedSince(types: readonly string[], position: ChangedPosition, limit: number): ChangedEntities;
+  readCursorRaw(name: string): RawStoredCursor | null;
+  advanceCursorRaw(
+    name: string,
+    expectedNativePin: number | undefined | null,
+    expectedRev: number | undefined | null,
+    spec: CursorAdvanceInput,
+  ): RawStoredCursor;
+  resetCursor(name: string): boolean;
+  registerFoundElsewhere(callback: () => void): number;
+  unregisterFoundElsewhere(subId: number): boolean;
+  changedElsewhere(): boolean;
   close(): void;
 }

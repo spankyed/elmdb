@@ -18,8 +18,8 @@ use crate::durability::{DurabilityCallback, DurabilityWaitHandle, DurabilityWork
 use crate::error::HardwoodError;
 use crate::kv::SubDbRegistry;
 use crate::layout::{
-    HARDWOOD_MIN_PAGE_SIZE, HeaderCheck, META_REPLACEMENT_EPOCH, TREE_META, decode_meta_u64, encode_meta_u64,
-    seq_to_js_safe, validate_hardwood_data_header,
+    HARDWOOD_JOURNAL_HEADER_BYTES, HARDWOOD_MIN_PAGE_SIZE, HeaderCheck, META_REPLACEMENT_EPOCH, TREE_META,
+    decode_meta_u64, encode_meta_u64, seq_to_js_safe, validate_hardwood_data_header, validate_hardwood_journal_header,
 };
 use crate::wake::{
     ExternalChangeListener, ExternalChangePump, ExternalPollOutcome, LocalCommitGuard, changed_elsewhere_shared,
@@ -156,6 +156,52 @@ fn read_header_prefix(path: &Path) -> Result<Vec<u8>, HardwoodError> {
     Ok(buf[..total].to_vec())
 }
 
+/// Validates every `journal-<16 hex>` segment header in `dir` before calling `hardwood::Db::open`
+/// so corrupt segment headers or mismatched database IDs fail closed with `CORRUPTED` without
+/// `hardwood` creating `own-*.new` session files on disk (`api-decisions.md` §4).
+fn preflight_journal_segments(dir: &Path, expected_db_id: [u8; 16]) -> Result<(), HardwoodError> {
+    let entries = std::fs::read_dir(dir)?;
+    for entry in entries {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        let Some(hex_part) = name_str.strip_prefix("journal-") else {
+            continue;
+        };
+        if hex_part.len() != 16 || !hex_part.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            continue;
+        }
+        let Ok(expected_seg_num) = u64::from_str_radix(hex_part, 16) else {
+            continue;
+        };
+        let path = entry.path();
+        let Some(meta) = inspect_entry(&path)? else {
+            continue;
+        };
+        if !meta.is_file() {
+            return Err(HardwoodError::Corrupted(format!(
+                "journal segment '{}' is not a regular file",
+                path.display()
+            )));
+        }
+        let mut file = File::open(&path)?;
+        let mut buf = [0u8; HARDWOOD_JOURNAL_HEADER_BYTES];
+        let mut total = 0usize;
+        while total < buf.len() {
+            match file.read(&mut buf[total..]) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(HardwoodError::Io(err)),
+            }
+        }
+        validate_hardwood_journal_header(&buf[..total], expected_db_id, expected_seg_num, name_str)?;
+    }
+    Ok(())
+}
+
 /// Uses `symlink_metadata` / `metadata` so `EACCES` and broken symlinks are never swallowed by `Path::exists()`.
 fn inspect_entry(path: &Path) -> Result<Option<std::fs::Metadata>, HardwoodError> {
     match std::fs::symlink_metadata(path) {
@@ -255,7 +301,10 @@ fn preflight_open_dir(dir: &Path, mode: OpenMode) -> Result<bool, HardwoodError>
             }
             let prefix = read_header_prefix(&data_path)?;
             match validate_hardwood_data_header(&prefix) {
-                HeaderCheck::Valid => Ok(false),
+                HeaderCheck::Valid(db_id) => {
+                    preflight_journal_segments(dir, db_id)?;
+                    Ok(false)
+                }
                 HeaderCheck::NotYetMade => {
                     if inspect_entry(&lmdb_path)?.is_some() {
                         return Err(HardwoodError::WrongFormat(format!(
@@ -745,7 +794,20 @@ impl HardwoodStore {
         if seq == Seq::NONE {
             return Ok(Durability::Durable);
         }
-        Ok(self.db.wait_durable(seq)?)
+        let res = self.db.wait_durable(seq)?;
+        if res == Durability::NotYet {
+            // TODO(hardwood-82f2845): After reopen (`Hold::recovered`), `pending_epoch` is not
+            // flushed until the first write of the new epoch, while `Hold::durable` requires
+            // `held.epoch() >= self.epoch` or a committed `\0epochs` row for the new epoch.
+            // Because `Db::wait_durable` just ran `Hold::sync()` cleanly without error (syncing
+            // through `committed()`), any `seq` in the same epoch as and `<= committed()` is
+            // guaranteed durable on disk.
+            let head = self.db.committed();
+            if seq.epoch() == head.epoch() && seq.place() <= head.place() {
+                return Ok(Durability::Durable);
+            }
+        }
+        Ok(res)
     }
 
     /// Waits until `seq` is durable, failing with [`HardwoodError::DurabilityLost`] if lost or

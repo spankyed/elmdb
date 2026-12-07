@@ -184,6 +184,17 @@ impl<S: KvStore, V: Vfs> UnrecoveredDurabilityGate<S, V> {
     /// pages to the last sealed durable snapshot after a reboot or `fsync` failure marker, and
     /// transitions into a usable `DurabilityGate`.
     pub fn recover(self) -> Result<(DurabilityGate<S, V>, RecoveryReport), StorageError> {
+        if self.inner.store.has_native_durability() {
+            let observed_txnid = self.inner.store.last_txnid()?;
+            let report = RecoveryReport {
+                status: RecoveryStatus::Clean,
+                durable: None,
+                observed_txnid,
+                observed_roots_sha256: [0u8; 32],
+                valid_slots: 0,
+            };
+            return Ok((self.inner, report));
+        }
         let report = self.inner.recover_internal()?;
         Ok((self.inner, report))
     }
@@ -362,6 +373,9 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
         if self.mode == DurabilityMode::Unsafe {
             return Ok(false);
         }
+        if self.store.has_native_durability() {
+            return self.store.has_unsynced_commits_native();
+        }
         let tip = self.store.last_txnid()?;
         let durable = self.last_durable_txnid.load(Ordering::Acquire);
         Ok(has_unsynced_tip(tip, durable, self.has_durable.load(Ordering::Acquire)))
@@ -385,6 +399,11 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
     /// a verified `synced.v2` sidecar (including full `SealedMeta`) matching the copied `data.mdb`.
     /// Automatically adopts cross-process `MDB_MAP_RESIZED` and retries if needed.
     pub fn copy_compacted(&self, target_dir: &Path) -> Result<(), StorageError> {
+        if self.store.has_native_durability() {
+            self.check_poisoned()?;
+            let _ = self.store.copy_compacted(target_dir)?;
+            return Ok(());
+        }
         let mut copied = None;
         for _ in 0..8 {
             self.check_poisoned()?;
@@ -921,6 +940,10 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
         if self.mode == DurabilityMode::Unsafe {
             return Ok(None);
         }
+        if self.store.has_native_durability() {
+            self.store.sync(&map_guard)?;
+            return Ok(None);
+        }
         let (slot, need_adopt) = self.persist_durable_locked(&mut guard, MapWitness::Read(&map_guard), None, true)?;
         drop(guard);
         drop(map_guard);
@@ -1333,6 +1356,36 @@ impl<'a, S: KvStore + 'a, V: Vfs> GatedWriteTxn<'a, S, V> {
         }
     }
 
+    pub fn reads_from_seq(&self) -> Option<u64> {
+        match self.inner() {
+            RwTxnRef::Borrowed(t) => t.reads_from_seq(),
+            RwTxnRef::Owned(t) => t.reads_from_seq(),
+        }
+    }
+
+    pub fn commit_seq_override(&self) -> Option<u64> {
+        match self.inner() {
+            RwTxnRef::Borrowed(t) => t.commit_seq_override(),
+            RwTxnRef::Owned(t) => t.commit_seq_override(),
+        }
+    }
+
+    /// Returns a reference to the underlying `OwnedRwTxn` when this `GatedWriteTxn` owns one.
+    pub fn as_owned_txn(&self) -> Option<&S::OwnedRwTxn> {
+        match self.inner() {
+            RwTxnRef::Owned(t) => Some(t),
+            RwTxnRef::Borrowed(_) => None,
+        }
+    }
+
+    /// Returns a mutable reference to the underlying `OwnedRwTxn` when this `GatedWriteTxn` owns one.
+    pub fn as_owned_txn_mut(&mut self) -> Option<&mut S::OwnedRwTxn> {
+        match self.inner_mut() {
+            RwTxnRef::Owned(t) => Some(t),
+            RwTxnRef::Borrowed(_) => None,
+        }
+    }
+
     pub fn with_savepoint<T, E, F>(&mut self, f: F) -> Result<T, E>
     where
         E: From<StorageError>,
@@ -1403,6 +1456,21 @@ impl<'a, S: KvStore + 'a, V: Vfs> GatedWriteTxn<'a, S, V> {
         };
 
         let mut need_grouped_adopt = false;
+        if gate.store.has_native_durability() {
+            let durable = match gate.mode {
+                DurabilityMode::Strict => {
+                    gate.store.sync(&map_guard)?;
+                    true
+                }
+                DurabilityMode::Grouped if force_sync => {
+                    gate.store.sync(&map_guard)?;
+                    true
+                }
+                DurabilityMode::Grouped | DurabilityMode::Unsafe => false,
+            };
+            drop(map_guard);
+            return Ok((receipt, durable));
+        }
         let (out, durable) = if gate.mode == DurabilityMode::Strict {
             match gate.persist_durable_locked(
                 self.writer_guard.state_mut(),

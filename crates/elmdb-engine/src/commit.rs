@@ -1975,7 +1975,10 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         }
     }
 
-    fn next_commit_seq<R: KvRead>(&self, txn: &R) -> Result<u64> {
+    fn next_commit_seq(&self, txn: &GatedWriteTxn<'_, S, V>) -> Result<u64> {
+        if let Some(seq) = txn.commit_seq_override() {
+            return Ok(seq);
+        }
         Ok(read_commit_seq(txn, &self.dbs)?.saturating_add(1))
     }
 }
@@ -3821,7 +3824,12 @@ fn finish_open_under_write_lock<S: KvStore, V: Vfs>(
     gate: &DurabilityGate<S, V>,
 ) -> Result<(SystemDbs, CompiledSchema, SubDbPool)> {
     let mut txn = gate.begin_write()?;
-    if txn.txnid() > 1 {
+    let already_initialized = if gate.store().has_native_durability() {
+        txn.open_subdb_existing("meta", DbFlags::DEFAULT)?.is_some()
+    } else {
+        txn.txnid() > 1
+    };
+    if already_initialized {
         // Another opener (or a foreign LMDB app) committed between our RO check and `begin_write()`.
         // Drop the write txn untouched so we neither stamp elmdb metadata into a foreign environment
         // nor perform a redundant write commit, then refresh DBI handles and validate read-only.
@@ -3840,10 +3848,14 @@ fn finish_open_under_write_lock<S: KvStore, V: Vfs>(
     txn.put(dbs.meta, META_SCHEMA_EPOCH_KEY, &empty.epoch.to_le_bytes())?;
     let fresh = SubDbPool::default();
     txn.put(dbs.meta, META_POOL_KEY, &fresh.encode())?;
-    txn.put(dbs.meta, META_COMMIT_SEQ_KEY, &0u64.to_le_bytes())?;
+    let init_commit_seq = txn.commit_seq_override().unwrap_or(0);
+    txn.put(dbs.meta, META_COMMIT_SEQ_KEY, &init_commit_seq.to_le_bytes())?;
     txn.put(dbs.meta, META_MAINT_SEQ_KEY, &0u64.to_le_bytes())?;
     txn.commit()?;
-    if gate.mode() != elmdb_storage::DurabilityMode::Unsafe && !gate.has_durable_seal() {
+    if gate.mode() != elmdb_storage::DurabilityMode::Unsafe
+        && (!gate.store().has_native_durability() || gate.mode() == elmdb_storage::DurabilityMode::Strict)
+        && !gate.has_durable_seal()
+    {
         // Seal the initial bootstrap commit in both Grouped and Strict modes so a
         // fresh DB always has a verified `synced.v2` seal on disk immediately after open.
         gate.sync()?;
@@ -3881,7 +3893,7 @@ fn open_existing_db_ro<S: KvStore, V: Vfs>(
         let slot_refs: Vec<(&str, DbFlags)> = slot_names.iter().map(|s| (s.as_str(), DbFlags::DEFAULT)).collect();
         gate.ensure_subdbs_open(&slot_refs)?;
         Ok(Some((dbs, schema, pool)))
-    } else if ro.txnid() > 0 {
+    } else if !gate.store().has_native_durability() && ro.txnid() > 0 {
         Err(ElmdbError::new(
             ErrorCode::Corrupted,
             "directory contains a non-empty foreign LMDB environment, not an elmdb database",
@@ -4116,6 +4128,9 @@ pub fn read_commit_summaries_in_txn<R: KvRead>(
             .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("corrupt commit_log summary: {e}")))?;
         out.push(summary);
         entry = cur.next()?;
+    }
+    if out.last().map(|s| s.seq) != Some(tip) {
+        return Ok((tip, None));
     }
     Ok((tip, Some(out)))
 }

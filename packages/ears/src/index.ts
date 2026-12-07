@@ -32,6 +32,17 @@ export type {
 } from './database.ts';
 
 export {
+  CursorToken,
+  type ChangedEntities,
+  type ChangedPosition,
+  type CursorAdvanceInput,
+  type CursorValue,
+  type DurabilityState,
+  type RawStoredCursor,
+  type SettledDurability,
+} from './cursors.ts';
+
+export {
   BatchSlot,
   createBatchWriter,
   encodeBatch,
@@ -90,6 +101,7 @@ export {
   createEarsEngine,
   type AutoMaintainOptions,
   type BeforeCommitHook,
+  type ClosureWatchHandle,
   type CreateEarsEngineOptions,
   type EarsAdmin,
   type EarsEngine,

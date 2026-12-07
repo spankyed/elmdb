@@ -127,6 +127,20 @@ export declare class Database {
   backup(targetDir: string, overwriteBackup?: boolean | undefined | null): void
   backupAsync(targetDir: string, overwriteBackup?: boolean | undefined | null): Promise<void>
   dump(targetFile: string): DumpReport
+  durable(seq: number): 'durable' | 'not_yet' | 'lost'
+  waitDurable(seq: number): Promise<'durable' | 'lost'>
+  replaceWith(sourceDir: string): void
+  clear(): void
+  reset(): void
+  replacedElsewhere(): number | null
+  adoptReplacement(epoch: number): boolean
+  changedSince(types: readonly string[], position: { sequence: number; key?: string }, limit: number): { ids: string[]; sequences: number[]; destroyed: string[]; done: boolean; next: { sequence: number; key?: string }; complete: boolean }
+  readCursorRaw(name: string): { position: { sequence: number; key?: string }; pass?: number; version: number; nativePin: number; rev: number } | null
+  advanceCursorRaw(name: string, expectedNativePin: number | undefined | null, expectedRev: number | undefined | null, spec: { position: { sequence: number; key?: string } | 'thisCommit' | 'readsFrom'; pass?: number | 'thisCommit' | 'readsFrom'; version: number }): { position: { sequence: number; key?: string }; pass?: number; version: number; nativePin: number; rev: number }
+  resetCursor(name: string): boolean
+  registerFoundElsewhere(callback: () => void): number
+  unregisterFoundElsewhere(subId: number): boolean
+  changedElsewhere(): boolean
   close(): void
 }
 

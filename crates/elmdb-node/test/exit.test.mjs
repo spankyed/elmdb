@@ -1,9 +1,9 @@
-// A process that exits with a database still open leaves no lock behind: Node runs no destructor as it exits, so the
-// binding closes what is open as its environment or process tears down. On macOS LMDB locks with named POSIX semaphores
-// which outlive the process unless `mdb_env_close` runs on close/atexit.
+// A process that exits with a database still open closes cleanly and flushes grouped writes on
+// environment/process teardown. Hardwood uses file locks rather than LMDB `lock.mdb` POSIX semaphores,
+// so exiting leaves no `lock.mdb` and allows immediate clean reopen.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -14,34 +14,16 @@ const binding = fileURLToPath(new URL('../index.js', import.meta.url));
 const clientPath = fileURLToPath(new URL('../client.js', import.meta.url));
 const { Database } = createRequire(import.meta.url)('../index.js');
 
-const A85 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~';
-
-function semaphoresOf(dir) {
-  let id = readFileSync(join(dir, 'lock.mdb')).readBigUInt64LE(24);
-  let digits = '';
-  while (id > 0n && digits.length < 10) {
-    digits += A85[Number(id % 85n)];
-    id /= 85n;
-  }
-  return ['r', 'w'].map((kind) => `/MDB${kind}${digits}`);
-}
-
-const exists = (name) => execFileSync('python3', ['-c', [
-  'import ctypes, sys',
-  'libc = ctypes.CDLL(None, use_errno=True)',
-  'libc.sem_open.restype = ctypes.c_void_p',
-  'handle = libc.sem_open(sys.argv[1].encode(), 0)',
-  'print("yes" if handle not in (None, ctypes.c_void_p(-1).value) else "no")',
-].join('\n'), name], { encoding: 'utf8' }).trim() === 'yes';
-
-test('an open database holds the two semaphores its lock file names, and a close removes them', { skip: process.platform !== 'darwin' }, (t) => {
+test('an open hardwood database creates no LMDB lock.mdb and reopens cleanly after close', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'elmdb-sem-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const db = Database.open(dir, { durability: 'unsafe' });
-  const names = semaphoresOf(dir);
-  assert.deepEqual(names.map(exists), [true, true], `while open: ${names}`);
+  assert.equal(existsSync(join(dir, 'lock.mdb')), false);
+  assert.equal(existsSync(join(dir, 'data')), true);
   db.close();
-  assert.deepEqual(names.map(exists), [false, false]);
+  const reopened = Database.open(dir, { durability: 'unsafe' });
+  assert.equal(reopened.openReport.status, 'clean');
+  reopened.close();
 });
 
 const endings = {
@@ -70,11 +52,17 @@ const endings = {
 };
 
 for (const [ends, child] of Object.entries(endings)) {
-  test(`a database left open where Node ${ends} leaves none of its lock semaphores`, { skip: process.platform !== 'darwin' }, (t) => {
+  test(`a database left open where Node ${ends} closes cleanly and reopens without stale locks`, (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'elmdb-exit-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     execFileSync(process.execPath, ['-e', child(dir)]);
-    assert.deepEqual(semaphoresOf(dir).filter(exists), []);
+    assert.equal(existsSync(join(dir, 'lock.mdb')), false);
+    const db = Database.open(dir, { durability: 'unsafe' });
+    try {
+      assert.equal(db.openReport.status, 'clean');
+    } finally {
+      db.close();
+    }
   });
 }
 
@@ -114,9 +102,7 @@ test('a database opened via openAsync registers for exit cleanup and flushes gro
     `})();`,
   ].join('\n');
   const seq = Number(execFileSync(process.execPath, ['-e', child], { encoding: 'utf8', timeout: 30_000 }));
-  if (process.platform === 'darwin') {
-    assert.deepEqual(semaphoresOf(dir).filter(exists), []);
-  }
+  assert.equal(existsSync(join(dir, 'lock.mdb')), false);
   const db = Database.open(dir, { durability: 'grouped' });
   try {
     assert.equal(db.openReport.status, 'clean');

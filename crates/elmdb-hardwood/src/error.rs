@@ -180,16 +180,16 @@ impl From<hardwood::Error> for HardwoodError {
 impl From<HardwoodError> for StorageError {
     fn from(err: HardwoodError) -> Self {
         match err {
-            HardwoodError::Corrupted(msg) | HardwoodError::WrongFormat(msg) | HardwoodError::NotADatabase(msg) => {
-                StorageError::Corrupted(msg)
-            }
+            HardwoodError::Corrupted(msg) => StorageError::Corrupted(msg),
+            HardwoodError::WrongFormat(msg) => StorageError::WrongFormat(msg),
+            HardwoodError::NotADatabase(msg) => StorageError::NotADatabase(msg),
             HardwoodError::Poisoned(msg) => StorageError::Poisoned(msg),
             HardwoodError::DurabilityLost { seq } => {
                 StorageError::DurabilityFailed(format!("commit {seq:?} durability was lost"))
             }
             HardwoodError::DurabilityUnknown(msg) => StorageError::DurabilityFailed(msg),
             HardwoodError::DurabilityNotYet { seq } => {
-                StorageError::InvalidState(format!("DURABILITY_NOT_YET: {seq:?}"))
+                StorageError::DurabilityFailed(format!("commit {seq:?} is not yet durable"))
             }
             HardwoodError::StorageFull(msg) => {
                 StorageError::Io(std::io::Error::new(std::io::ErrorKind::StorageFull, msg))
@@ -197,20 +197,22 @@ impl From<HardwoodError> for StorageError {
             HardwoodError::ValueTooLarge(_) => StorageError::BadValSize { len: 0 },
             HardwoodError::SnapshotExpired(msg) => StorageError::InvalidState(format!("SNAPSHOT_EXPIRED: {msg}")),
             HardwoodError::Io(io_err) => StorageError::Io(io_err),
-            HardwoodError::DataReplaced { known_epoch, current_epoch } => StorageError::InvalidState(format!(
-                "DATA_REPLACED: known_epoch={known_epoch}, current_epoch={current_epoch}"
+            HardwoodError::DataReplaced { known_epoch, current_epoch } => StorageError::DataReplaced(format!(
+                "database was replaced elsewhere (known_epoch={known_epoch}, current_epoch={current_epoch})"
             )),
-            HardwoodError::CursorMoved => StorageError::InvalidState("CURSOR_MOVED".to_owned()),
-            HardwoodError::NotInHistory { seq } => StorageError::InvalidState(format!("NOT_IN_HISTORY: {seq:?}")),
+            HardwoodError::CursorMoved => StorageError::CursorMoved("projection cursor moved concurrently".to_owned()),
+            HardwoodError::NotInHistory { seq } => {
+                StorageError::CursorMoved(format!("commit {seq:?} is not in retained history"))
+            }
             HardwoodError::ReservedTreeName => StorageError::InvalidState("reserved 0x00 tree name".to_owned()),
             HardwoodError::LengthMismatch { staged, written } => {
                 StorageError::InvalidState(format!("staged value length mismatch (staged={staged}, written={written})"))
             }
             HardwoodError::InvalidArgument(msg) => StorageError::InvalidState(msg),
-            HardwoodError::SequenceRangeExceeded { epoch } => StorageError::InvalidState(format!(
-                "RESOURCE_LIMIT: sequence epoch {epoch} exceeds JavaScript Number.MAX_SAFE_INTEGER bound"
+            HardwoodError::SequenceRangeExceeded { epoch } => StorageError::ResourceLimit(format!(
+                "sequence epoch {epoch} exceeds JavaScript Number.MAX_SAFE_INTEGER bound"
             )),
-            HardwoodError::Closed => StorageError::InvalidState("CLOSED".to_owned()),
+            HardwoodError::Closed => StorageError::Closed,
             HardwoodError::Door(door_err) => StorageError::InvalidState(door_err.to_string()),
         }
     }
