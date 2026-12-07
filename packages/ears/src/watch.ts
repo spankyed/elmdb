@@ -260,6 +260,9 @@ export class WatchPump implements WatchController {
   }
 
   notifyClosureSettled(): void {
+    if (!this.#hasAnyWatches()) {
+      this.#teardownWakeSubscription();
+    }
     if (!this.#pumping) {
       this.#notifySettledIfReady();
     }
@@ -648,7 +651,9 @@ export class WatchPump implements WatchController {
     }
     if (this.#entries.size === 0) {
       this.#clearTimer();
-      this.#teardownWakeSubscription();
+      if (!this.#hasAnyWatches()) {
+        this.#teardownWakeSubscription();
+      }
     }
     if (!this.#pumping) this.#notifySettledIfReady();
   }

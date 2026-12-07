@@ -608,11 +608,17 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
 
     /// Transfers all registered Rust `beforeCommit` hooks from `old` into `self` during an
     /// in-place whole-DB replacement / clear / reset reload so hooks are never silently dropped.
+    ///
+    /// Releases `old.hooks` before acquiring `self.hooks` so both engines sharing the same
+    /// `LockScopeId` never violate debug `MetaLock` non-reentrancy checks.
     pub fn take_hooks_from(&self, old: &Self) {
-        let mut src = old.hooks.lock();
+        let (next_id, hooks) = {
+            let mut src = old.hooks.lock();
+            (src.next_id, std::mem::take(&mut src.hooks))
+        };
         let mut dst = self.hooks.lock();
-        dst.next_id = src.next_id;
-        dst.hooks = std::mem::take(&mut src.hooks);
+        dst.next_id = next_id;
+        dst.hooks = hooks;
     }
 
     pub fn gate(&self) -> &DurabilityGate<S, V> {

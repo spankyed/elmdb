@@ -591,13 +591,14 @@ impl Database {
             Arc::clone(&self.registry) as _,
             self.read_only,
         )?;
-        new_engine.take_hooks_from(old_engine);
         if !self.read_only {
             self.registry.mark_mismatched_order_indexes_rebuilding(&new_engine)?;
         }
         let schema_epoch = new_engine.schema().epoch;
         let committed = seq_to_js_safe(self.store.committed().map_err(|e| ElmdbError::from(StorageError::from(e)))?)
             .map_err(|e| ElmdbError::from(StorageError::from(e)))?;
+        // Transfer hooks LAST so any fallible step above cannot strip `old_engine`'s hooks on error.
+        new_engine.take_hooks_from(old_engine);
         Ok((new_engine, committed, schema_epoch))
     }
 
@@ -1063,7 +1064,11 @@ impl Database {
                             }
                         };
                         let commit_res = slot.record_result(commit_res);
-                        let _ = slot.cursors_touched_stack.pop();
+                        if let Some(prev) = slot.cursors_touched_stack.pop()
+                            && commit_res.is_err()
+                        {
+                            slot.cursors_touched = prev;
+                        }
                         slot.depth = slot.depth.saturating_sub(1);
                         commit_res
                     });
@@ -2612,7 +2617,10 @@ impl Database {
             in_self_txn,
             || self.hub.stop_watches(),
             |eng| {
-                let sync_res = if read_only { Ok(()) } else { eng.sync() };
+                // Skip unbounded `eng.sync()` when `close_at_exit` skipped draining active ops so
+                // `close_at_exit` remains strictly bounded by `timeout` (a clean `close_with_timeout`
+                // still shuts down the durability worker's final sync pass within budget).
+                let sync_res = if read_only || (!propagate_sync_err && in_self_txn) { Ok(()) } else { eng.sync() };
                 self.store.close_with_timeout(if propagate_sync_err { None } else { timeout });
                 drop(eng);
                 sync_res
