@@ -223,12 +223,8 @@ fn grouped_cross_process_pin_txnid_window_stress() {
     db.close().unwrap();
 
     // Fresh reopen must be clean with all rows intact.
-    // TODO(hardwood-durable-after-reopen): restore `read_only: false` once hardwood #237 lands.
-    let reopened = Database::open(
-        dir.path(),
-        OpenOptions { durability: DurabilityMode::Grouped, read_only: true, ..Default::default() },
-    )
-    .unwrap();
+    let reopened =
+        Database::open(dir.path(), OpenOptions { durability: DurabilityMode::Grouped, ..Default::default() }).unwrap();
     assert_eq!(reopened.open_report().status, "clean");
     assert!(reopened.check(None).unwrap().clean);
     reopened.close().unwrap();

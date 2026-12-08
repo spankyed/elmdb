@@ -147,7 +147,7 @@ impl Drop for RegistryRollbackGuard<'_> {
     }
 }
 
-fn encode_key<'a>(flags: DbFlags, key: &'a [u8]) -> Result<Cow<'a, [u8]>, StorageError> {
+pub(crate) fn encode_key<'a>(flags: DbFlags, key: &'a [u8]) -> Result<Cow<'a, [u8]>, StorageError> {
     if !flags.integer_key {
         return Ok(Cow::Borrowed(key));
     }
@@ -658,11 +658,9 @@ impl HardwoodStore {
     where
         E: From<HardwoodError>,
     {
-        // Note: `self.committed()` is captured just before `self.read(...)` until stage-5 `Snap::seq()`
-        // exposes the exact snapshot sequence inside the closure (`docs/v3/seam.md` §4.2 item 4).
-        let committed = self.committed().map_err(E::from)?;
         self.read(|snap| {
-            let txn = HardwoodSnapTxn::new(snap, self.registry(), committed);
+            let snap_seq = snap.seq().map_err(|e| E::from(HardwoodError::from(e)))?;
+            let txn = HardwoodSnapTxn::new(snap, self.registry(), snap_seq);
             f(&txn)
         })
     }

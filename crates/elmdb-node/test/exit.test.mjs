@@ -103,9 +103,7 @@ test('a database opened via openAsync registers for exit cleanup and flushes gro
   ].join('\n');
   const seq = Number(execFileSync(process.execPath, ['-e', child], { encoding: 'utf8', timeout: 30_000 }));
   assert.equal(existsSync(join(dir, 'lock.mdb')), false);
-  // TODO(hardwood-durable-after-reopen): restore `{ durability: 'grouped' }` once hardwood's
-  // deferred-epoch-on-sync fix lands (reopen-without-write `close()` sync hits NotYet on 82f2845).
-  const db = Database.open(dir, { readOnly: true });
+  const db = Database.open(dir, { durability: 'grouped' });
   try {
     assert.equal(db.openReport.status, 'clean');
     assert.equal(db.stats().commitSeq, seq);

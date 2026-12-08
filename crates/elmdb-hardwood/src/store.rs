@@ -399,13 +399,22 @@ impl HardwoodStore {
 
     /// Opens a `hardwood` database in `dir` under an explicit [`OpenMode`].
     pub fn open_with_mode(dir: impl AsRef<Path>, mode: OpenMode) -> Result<Self, HardwoodError> {
+        Self::open_with_mode_and_options(dir, mode, hardwood::Options::default())
+    }
+
+    /// Opens a `hardwood` database in `dir` under an explicit [`OpenMode`] and [`hardwood::Options`].
+    pub fn open_with_mode_and_options(
+        dir: impl AsRef<Path>,
+        mode: OpenMode,
+        options: hardwood::Options,
+    ) -> Result<Self, HardwoodError> {
         let dir_path = dir.as_ref();
         if let Ok(canon) = std::fs::canonicalize(dir_path) {
             check_path_not_in_write(&canon)?;
         }
         let created_dir = preflight_open_dir(dir_path, mode)?;
 
-        let db = match Db::open(dir_path) {
+        let db = match Db::open_with(dir_path, options) {
             Ok(db) => db,
             Err(err) => {
                 if created_dir {
@@ -643,39 +652,35 @@ impl HardwoodStore {
         Ok((val, commit, committed_epoch))
     }
 
-    /// Returns durability state of `seq` (`Durability::{Durable, NotYet, Lost}`) without
-    /// recovering a poisoned session (`apack-state#187` §4 Requirement 3).
-    ///
-    /// - Short-circuits `Seq::NONE` (empty initial database) to `Durability::Durable`.
-    /// - On `Poisoned`: returns `Ok(Durability::NotYet)` immediately — NEVER runs `Hold::recover()`
-    ///   (which replays and syncs) on the caller/JS thread; recovery is driven by `wait_durable` /
-    ///   the background durability worker.
-    /// - On `SnapshotExpired`: re-attaches via an `O(1)` no-op `db.read` (up to 3 retries) until
-    ///   `hardwood`'s `Db::durable` implements native non-recovering `Expired` re-attach. (Note: on
-    ///   pinned `hardwood` `82f2845`, if another process poisons the session in the narrow TOCTOU
-    ///   window between `Db::durable` returning `Expired` and `Db::read` attaching, `Hold::open`
-    ///   may still recover; see `docs/v3/seam.md` §4.2 item 4.)
+    /// Returns durability state of `seq` (`Durability::{Durable, NotYet, Lost}`) strictly read-only
+    /// without syncing or recovering a poisoned session (`hardwood#233`, `apack-state#187` §4).
     pub fn durable(&self, seq: Seq) -> Result<Durability, HardwoodError> {
         self.check_not_reentrant()?;
-        if seq == Seq::NONE {
-            return Ok(Durability::Durable);
+        Ok(self.db.durable(seq)?)
+    }
+
+    /// Begins a lazy read-to-write unit (`hardwood::Db::begin`) that starts at a tracked snapshot
+    /// without acquiring the writer lock and upgrades atomically on its first write (`hardwood#225`,
+    /// `hardwood#242`).
+    pub(crate) fn begin_unit(&self) -> Result<hardwood::Unit<'_>, HardwoodError> {
+        self.check_not_reentrant()?;
+        Ok(self.db.begin()?)
+    }
+
+    /// Checks this handle's `replacement_epoch` fence inside an already-upgraded write transaction.
+    pub(crate) fn check_replacement_fence_tx(&self, tx: &mut Tx<'_>) -> Result<(), HardwoodError> {
+        let known = self.known_replacement_epoch.get();
+        let current = read_replacement_epoch_tx(tx)?;
+        if current != known {
+            return Err(HardwoodError::DataReplaced { known_epoch: known, current_epoch: current });
         }
-        const MAX_MEND_RETRIES: usize = 3;
-        for attempt in 0..=MAX_MEND_RETRIES {
-            match self.db.durable(seq).map_err(HardwoodError::from) {
-                Ok(d) => return Ok(d),
-                Err(HardwoodError::Poisoned(_)) => return Ok(Durability::NotYet),
-                Err(HardwoodError::SnapshotExpired(_)) if attempt < MAX_MEND_RETRIES => {
-                    match self.db.read(|_| Ok::<_, hardwood::Error>(())).map_err(HardwoodError::from) {
-                        Ok(_) | Err(HardwoodError::SnapshotExpired(_)) => {}
-                        Err(HardwoodError::Poisoned(_)) => return Ok(Durability::NotYet),
-                        Err(err) => return Err(err),
-                    }
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        unreachable!()
+        Ok(())
+    }
+
+    /// Creates a [`LocalCommitGuard`] tied to this store's cross-process wake state for tracking
+    /// local commits in lazy read-to-write units.
+    pub(crate) fn begin_local_commit_guard(&self) -> LocalCommitGuard {
+        LocalCommitGuard::new(self.wake_pump.borrow().shared_handle())
     }
 
     /// Enqueues an off-thread durability wait on this store's lazy coalescing durability worker
@@ -893,76 +898,18 @@ impl<E: From<HardwoodError>> From<hardwood::Error> for DoorErrAdapter<E> {
     }
 }
 
-/// Returns the exact `Seq` that the currently open write transaction `tx` will receive on commit.
-///
-/// Handles both same-epoch commits (`reads_from.next()`) and epoch transitions (fresh DB -> epoch
-/// 1, or first commit after reopen/recovery -> `Seq::new(E, 1)`) cleanly on `hardwood` `82f2845`.
-///
-/// TODO(hardwood-stage-5): replace with native `tx.seq()` once `spankyed/hardwood#202` lands.
-pub fn tx_commit_seq(tx: &mut Tx<'_>) -> Result<Seq, HardwoodError> {
-    let base = tx.reads_from()?;
-    // Fast path (steady-state same-epoch commit): `cand == write.seq` iff `holds(cand)` is true
-    // and `holds(cand.next())` is false.
-    if base != Seq::NONE
-        && let Some(cand) = base.next()
-        && tx.holds(cand)?
-    {
-        let exact = match cand.next() {
-            Some(after) => !tx.holds(after)?,
-            None => true,
-        };
-        if exact {
-            return Ok(cand);
-        }
-    }
-    // New-epoch fast path: verify both `holds(Seq(e, 1))` and `!holds(Seq(e, 2))` so we never
-    // return `(e, 1)` if the epoch's first user write starts at `place > 1`.
-    for delta in 1..=64u32 {
-        let Some(epoch) = base.epoch().checked_add(delta) else {
-            break;
-        };
-        let cand = Seq::new(epoch, 1);
-        if tx.holds(cand)? {
-            if !tx.holds(Seq::new(epoch, 2))? {
-                return Ok(cand);
-            }
-            break;
-        }
-    }
-    // General O(1) fallback for arbitrarily many empty sessions (>64) or `place > 1`: probe
-    // `tx.made()` inside a rolled-back `Tx::unit` savepoint without mutating committed state.
-    const PROBE_TREE: &[u8] = b"\x7f__elmdb_tx_seq_probe__";
-    enum ProbeResult {
-        Found(Seq),
-        Err(HardwoodError),
-    }
-    impl From<hardwood::Error> for ProbeResult {
-        fn from(e: hardwood::Error) -> Self {
-            Self::Err(HardwoodError::from(e))
-        }
-    }
-    match tx.unit(|probe| {
-        let _ = probe.drop_tree(PROBE_TREE)?;
-        probe.put(PROBE_TREE, b"", b"")?;
-        match probe.made(PROBE_TREE)? {
-            Some(seq) => Err::<(), ProbeResult>(ProbeResult::Found(seq)),
-            None => Err(ProbeResult::Err(HardwoodError::Corrupted(
-                "failed to determine open write transaction commit sequence".to_owned(),
-            ))),
-        }
-    }) {
-        Err(ProbeResult::Found(seq)) => Ok(seq),
-        Err(ProbeResult::Err(err)) => Err(err),
-        Ok(()) => unreachable!("probe closure always returns Err to roll back savepoint"),
-    }
+/// Returns the exact `Seq` that the currently open write transaction `tx` will receive on commit
+/// via native `hardwood::Tx::seq()`.
+pub fn tx_commit_seq(tx: &Tx<'_>) -> Result<Seq, HardwoodError> {
+    Ok(tx.seq()?)
 }
 
 /// Verifies that the active write transaction's `reads_from()` and commit sequence stay within
 /// the JavaScript safe-integer epoch bound (`epoch < 2^21`) before any mutation is written.
-fn check_tx_seq_in_js_safe_range(tx: &mut Tx<'_>) -> Result<(Seq, Seq), HardwoodError> {
+pub(crate) fn check_tx_seq_in_js_safe_range(tx: &Tx<'_>) -> Result<(Seq, Seq), HardwoodError> {
     let base = tx.reads_from()?;
     let _ = seq_to_js_safe(base)?;
-    let next = tx_commit_seq(tx)?;
+    let next = tx.seq()?;
     let _ = seq_to_js_safe(next)?;
     Ok((base, next))
 }

@@ -595,7 +595,6 @@ fn durability_seq_none_error_classification_and_reentrancy_guard() {
 }
 
 #[test]
-#[ignore = "waiting on hardwood durable-after-reopen fix (deferred epoch commit on sync)"]
 fn wait_durable_and_worker_settle_committed_after_reopen_before_new_epoch_write() {
     let dir = tempfile::tempdir().expect("tempdir");
     let c1_seq = {

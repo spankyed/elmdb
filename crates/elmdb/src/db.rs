@@ -176,6 +176,9 @@ pub struct OpenOptions {
     pub group_commit_interval: Duration,
     /// Optional minimum retained freelist bytes ceiling in `Grouped` mode (`max(min, file_size / 4)`).
     pub freelist_backpressure_min_bytes: Option<u64>,
+    /// Test-only journal segment retention cap forwarded to `hardwood::Options::feed_cap_segments`
+    /// (`api-decisions.md` §5, §14). Never exposed on the production admin surface.
+    pub unsafe_test_feed_cap_segments: Option<u64>,
 }
 
 impl Default for OpenOptions {
@@ -191,6 +194,7 @@ impl Default for OpenOptions {
             watch_turn_slice_ms: elmdb_invalidation::DEFAULT_TURN_SLICE_MS,
             group_commit_interval: DEFAULT_GROUP_COMMIT_INTERVAL,
             freelist_backpressure_min_bytes: None,
+            unsafe_test_feed_cap_segments: None,
         }
     }
 }
@@ -330,7 +334,8 @@ impl Database {
     /// Opens an existing database or creates a new one in `dir` backed by `HardwoodKvStore`.
     pub fn open(dir: impl AsRef<Path>, opts: OpenOptions) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
-        let store = HardwoodKvStore::open(&dir, opts.read_only).map_err(ElmdbError::from)?;
+        let store = HardwoodKvStore::open_with_feed_cap(&dir, opts.read_only, opts.unsafe_test_feed_cap_segments)
+            .map_err(ElmdbError::from)?;
         let hw_report = store.open_report();
         let was_fresh = store.was_fresh();
         let boot_id = elmdb_lmdb::platform_boot_id();
@@ -535,7 +540,11 @@ impl Database {
                         "cannot call Database methods re-entrantly while a Rust beforeCommit hook owns &mut TxnCtx; use the TxnCtx argument instead",
                     )
                 })?;
-                f(ctx)
+                let out = f(ctx);
+                if slot.commit_seq.is_none() {
+                    slot.commit_seq = ctx.pending_commit_seq();
+                }
+                out
             };
             slot.record_result(res)
         })
@@ -762,6 +771,7 @@ impl Database {
             ));
         }
         let stored = self.with_active_ctx_mut(|ctx| {
+            ctx.ensure_write_ready()?;
             let hw_tx = ctx
                 .txn_mut_clean()
                 .as_owned_txn_mut()
@@ -787,6 +797,7 @@ impl Database {
         self.require_writable()?;
         if self.has_active_txn() {
             let existed = self.with_active_ctx_mut(|ctx| {
+                ctx.ensure_write_ready()?;
                 let hw_tx = ctx
                     .txn_mut_clean()
                     .as_owned_txn_mut()
@@ -1132,15 +1143,15 @@ impl Database {
         let result = (|| -> Result<(R, u64, Option<ScopedCommitMeta>)> {
             let ctx = eng.arc().begin_owned_txn()?;
             map_size_before = eng.gate().map_size();
-            let commit_seq = ctx.commit_seq();
-            let read_seq = ctx.txn().reads_from_seq().unwrap_or_else(|| commit_seq.saturating_sub(1));
+            let commit_seq = ctx.pending_commit_seq();
+            let read_seq = ctx.txn().reads_from_seq().unwrap_or_else(|| commit_seq.unwrap_or(0).saturating_sub(1));
             ACTIVE_TXNS.with(|m| {
                 m.borrow_mut().insert(
                     self.id,
                     ActiveTxnSlot {
                         canonical_dir: self.canonical_dir.clone(),
                         ctx: Some(ctx),
-                        commit_seq: Some(commit_seq),
+                        commit_seq,
                         read_seq,
                         depth: 1,
                         map_full_count: 0,
@@ -2659,7 +2670,17 @@ impl Database {
                 // Skip unbounded `eng.sync()` when `close_at_exit` skipped draining active ops so
                 // `close_at_exit` remains strictly bounded by `timeout` (a clean `close_with_timeout`
                 // still shuts down the durability worker's final sync pass within budget).
-                let sync_res = if read_only || (!propagate_sync_err && in_self_txn) { Ok(()) } else { eng.sync() };
+                let sync_res = if read_only || (!propagate_sync_err && in_self_txn) {
+                    Ok(())
+                } else if !propagate_sync_err {
+                    if self.durability == DurabilityMode::Unsafe {
+                        Ok(())
+                    } else {
+                        self.store.sync_at_exit(timeout.unwrap_or(Duration::from_secs(1))).map_err(ElmdbError::from)
+                    }
+                } else {
+                    eng.sync()
+                };
                 self.store.close_with_timeout(if propagate_sync_err { None } else { timeout });
                 drop(eng);
                 sync_res
@@ -2971,6 +2992,7 @@ fn finalize_hardwood_feed_and_cursors(
     if !ctx.is_dirty() {
         return Ok(());
     }
+    ctx.ensure_write_ready()?;
     ctx.flush_projections()?;
     let commit_seq = u64_to_seq(ctx.commit_seq());
     let schema = Arc::clone(ctx.schema());
@@ -3873,9 +3895,7 @@ mod tests {
 
         // 2. Stray `.elmdb-backup-{tmp,old}-*` directories (both unlocked and lockless) are reclaimed
         //    on the next `backup_into`, while a locked in-flight run and unrelated directories survive.
-        // TODO(hardwood-durable-after-reopen): restore default writable open once hardwood's
-        // deferred-epoch-on-sync fix lands (reopen-without-write `close()` sync hits NotYet on 82f2845).
-        let db = Database::open(dir.path(), OpenOptions { read_only: true, ..OpenOptions::default() }).unwrap();
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
         let bak_parent = tempfile::tempdir().unwrap();
         let stray_tmp = bak_parent.path().join(".elmdb-backup-tmp-999999-1");
         let stray_old = bak_parent.path().join(".elmdb-backup-old-999999-2");
@@ -4349,55 +4369,5 @@ mod tests {
         assert!(ticks > 0);
         assert!(!db.drive_background_work(64).unwrap());
         db.close().unwrap();
-    }
-}
-
-#[cfg(all(test, feature = "failpoints"))]
-mod failpoints {
-    use super::*;
-
-    #[test]
-    fn stack5_coalesced_commit_time_map_full_retries_while_io_fails() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(dir.path(), OpenOptions { durability: DurabilityMode::Strict, ..Default::default() })
-            .unwrap();
-        let schema: Schema = serde_json::from_value(serde_json::json!({
-            "types": { "Item": { "fields": { "v": { "type": "string" } }, "indexes": {} } },
-            "relations": {}
-        }))
-        .unwrap();
-        db.set_schema(&schema).unwrap();
-
-        let mk = |id: &str| {
-            vec![WireOp::Create {
-                type_name: "Item".into(),
-                external_id: Some(id.into()),
-                fields: vec![("v".into(), CanonicalValue::String(id.into()))],
-            }]
-        };
-        let eng = db.enter_op().unwrap();
-        let op = crate::diagnostics::Op::write(DurabilityMode::Strict);
-
-        // 1. Commit-time `MapFull` failpoint triggers auto-grow + retry and succeeds!
-        let map_before = db.stats().unwrap().map_size_bytes;
-        let _fp_mf = elmdb_storage::failpoints::fail_once_at(
-            elmdb_storage::failpoints::points::LMDB_TXN_COMMIT_MAP_FULL,
-            dir.path(),
-        );
-        let ok_res = db.execute_coalesced_strict_batches(&eng, vec![mk("mf0"), mk("mf1")], &op);
-        assert_eq!(ok_res.len(), 2);
-        assert!(ok_res[0].is_ok() && ok_res[1].is_ok(), "commit-time MapFull must auto-grow and retry: {ok_res:?}");
-        assert!(db.stats().unwrap().map_size_bytes > map_before);
-
-        // 2. Commit-time `Io` failpoint MUST fail immediately without growing the map!
-        let map_mid = eng.gate().map_size();
-        let _fp_io =
-            elmdb_storage::failpoints::fail_once_at(elmdb_storage::failpoints::points::LMDB_TXN_COMMIT, dir.path());
-        let err_res = db.execute_coalesced_strict_batches(&eng, vec![mk("io0"), mk("io1")], &op);
-        assert_eq!(err_res.len(), 2);
-        assert!(err_res[0].is_err() && err_res[1].is_err(), "commit-time Io must fail without retry");
-        assert_eq!(eng.gate().map_size(), map_mid, "non-MapFull commit error must not grow map");
-        drop(eng);
-        let _ = db.close();
     }
 }

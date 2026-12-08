@@ -591,8 +591,9 @@ fn transact_nested_savepoints_ryow_counters_hooks_and_dump_load() {
 
     let committed_seq = db
         .transact_scoped(elmdb::TransactOptions::default(), || {
-            let pseq = db.pending_commit_seq().expect("pending seq inside transact");
+            assert_eq!(db.pending_commit_seq(), None, "lazy unit assigns commit seq on first write");
             assert_eq!(db.next_counter("DOC")?, 1);
+            let pseq = db.pending_commit_seq().expect("pending seq after first write inside transact");
             db.execute_batch(&[WireOp::Create {
                 type_name: "note".into(),
                 external_id: Some("n-outer".into()),
@@ -1653,7 +1654,7 @@ fn batch2_map_growth_cross_proc_resize_sidecar_race_opguard_hooks_and_index_disa
     db.transact(|tx| {
         assert_eq!(db_reenter.get_row("doc-1").unwrap_err().code, ErrorCode::InvalidArgument);
         assert_eq!(db_reenter.close().unwrap_err().code, ErrorCode::InvalidArgument);
-        assert_eq!(db_reenter.pending_commit_seq(), Some(tx.commit_seq()));
+        assert_eq!(db_reenter.pending_commit_seq(), tx.pending_commit_seq());
         Ok(())
     })
     .unwrap();
@@ -1710,12 +1711,8 @@ fn batch2_map_growth_cross_proc_resize_sidecar_race_opguard_hooks_and_index_disa
     race_db.close().unwrap();
 
     // Reopen MUST recover `Clean` with all 45 entities intact!
-    // TODO(hardwood-durable-after-reopen): restore `read_only: false` once hardwood #237 lands.
-    let verified = Database::open(
-        &race_dir,
-        OpenOptions { durability: DurabilityMode::Strict, read_only: true, ..Default::default() },
-    )
-    .unwrap();
+    let verified =
+        Database::open(&race_dir, OpenOptions { durability: DurabilityMode::Strict, ..Default::default() }).unwrap();
     assert_eq!(verified.open_report().status, "clean");
     for prefix in ["race-parent", "race-1", "race-2"] {
         for i in 0..15 {
@@ -2542,12 +2539,8 @@ fn batch_b_durability_close_readonly_and_atomic_publish() {
     }
     std::fs::write(db_dir.join("data"), &saved_data).unwrap();
     {
-        // TODO(hardwood-durable-after-reopen): restore `read_only: false` once hardwood #237 lands.
-        let db = Database::open(
-            &db_dir,
-            OpenOptions { durability: DurabilityMode::Grouped, read_only: true, ..Default::default() },
-        )
-        .unwrap();
+        let db =
+            Database::open(&db_dir, OpenOptions { durability: DurabilityMode::Grouped, ..Default::default() }).unwrap();
         assert_eq!(db.open_report().status, "clean");
         db.close().unwrap();
     }
@@ -2576,8 +2569,7 @@ fn batch_b_durability_close_readonly_and_atomic_publish() {
     std::fs::write(non_backup_dir.join("keep.txt"), b"precious").unwrap();
 
     {
-        // TODO(hardwood-durable-after-reopen): restore `read_only: false` once hardwood #237 lands.
-        let db = Database::open(&db_dir, OpenOptions { read_only: true, ..Default::default() }).unwrap();
+        let db = Database::open(&db_dir, OpenOptions::default()).unwrap();
         // Backup into existing empty directory succeeds under `BackupInto::New`.
         db.backup_into(&backup_dir, BackupInto::New).unwrap();
         // Second `BackupInto::New` into now non-empty dir fails with AlreadyExists.
@@ -2594,8 +2586,7 @@ fn batch_b_durability_close_readonly_and_atomic_publish() {
 
     // Open the backup directory itself (which contains `.elmdb-backup`!) and verify self-overwrite is blocked!
     {
-        // TODO(hardwood-durable-after-reopen): restore `read_only: false` once hardwood #237 lands.
-        let live_backup = Database::open(&backup_dir, OpenOptions { read_only: true, ..Default::default() }).unwrap();
+        let live_backup = Database::open(&backup_dir, OpenOptions::default()).unwrap();
         assert_eq!(
             live_backup.backup_into(&backup_dir, BackupInto::Backups).unwrap_err().code,
             ErrorCode::InvalidArgument
@@ -2612,8 +2603,7 @@ fn batch_b_durability_close_readonly_and_atomic_publish() {
     // and rejects non-empty dir.
     let dump_file = tmp.path().join("snapshot.json");
     {
-        // TODO(hardwood-durable-after-reopen): restore `read_only: false` once hardwood #237 lands.
-        let db = Database::open(&db_dir, OpenOptions { read_only: true, ..Default::default() }).unwrap();
+        let db = Database::open(&db_dir, OpenOptions::default()).unwrap();
         let report = elmdb::dump::dump(&db, &dump_file).unwrap();
         assert_eq!(report.entities, 1);
         assert_eq!(elmdb::dump::dump(&db, &dump_file).unwrap_err().code, ErrorCode::AlreadyExists);
@@ -2625,8 +2615,7 @@ fn batch_b_durability_close_readonly_and_atomic_publish() {
     let loaded = elmdb::dump::load(&dump_file, &load_empty).unwrap();
     assert_eq!(loaded.entities, 1);
     {
-        // TODO(hardwood-durable-after-reopen): restore `read_only: false` once hardwood #237 lands.
-        let db = Database::open(&load_empty, OpenOptions { read_only: true, ..Default::default() }).unwrap();
+        let db = Database::open(&load_empty, OpenOptions::default()).unwrap();
         assert_eq!(db.open_report().status, "clean");
         assert!(db.get_row_resolved("n1").unwrap().is_some());
         db.close().unwrap();
@@ -3066,8 +3055,7 @@ fn pr268_batch2_dump_load_three_tier_extra_f64_roundtrip_and_xproc_watch_settle(
 
     let loaded_dir = tmp.path().join("loaded_db");
     elmdb::dump::load(&dump_shadow_path, &loaded_dir).unwrap();
-    // TODO(hardwood-durable-after-reopen): restore `read_only: false` once hardwood #237 lands.
-    let loaded = Database::open(&loaded_dir, OpenOptions { read_only: true, ..Default::default() }).unwrap();
+    let loaded = Database::open(&loaded_dir, OpenOptions::default()).unwrap();
 
     // Verify shadowing extra beats archived declared on f-0, AND f-1 still reads archived declared 101!
     let r0 = loaded.get_row("f-0").unwrap().unwrap();
@@ -3372,12 +3360,8 @@ fn pr268_cross_batch_transact_scoped_and_host_hook_map_full_autogrow() {
         .unwrap();
         g1.close().unwrap();
     }
-    // TODO(hardwood-durable-after-reopen): restore `read_only: false` once hardwood #237 lands.
-    let g2 = Database::open(
-        &grp_dir,
-        OpenOptions { durability: DurabilityMode::Grouped, read_only: true, ..OpenOptions::default() },
-    )
-    .unwrap();
+    let g2 = Database::open(&grp_dir, OpenOptions { durability: DurabilityMode::Grouped, ..OpenOptions::default() })
+        .unwrap();
     assert_eq!(g2.open_report().status, "clean");
     let bak = grp_tmp.path().join("bak");
     g2.backup_into(&bak, BackupInto::New).unwrap();
@@ -3552,8 +3536,7 @@ fn pr273_adversarial_surface4_regressions() {
     let loaded_dir = dump_dir.path().join("loaded");
     elmdb::dump::dump(&db, &dump_file).unwrap();
     elmdb::dump::load(&dump_file, &loaded_dir).unwrap();
-    // TODO(hardwood-durable-after-reopen): restore `read_only: false` once hardwood #237 lands.
-    let loaded = Database::open(&loaded_dir, OpenOptions { read_only: true, ..Default::default() }).unwrap();
+    let loaded = Database::open(&loaded_dir, OpenOptions::default()).unwrap();
     let p1 = loaded.get_row("p1").unwrap().unwrap();
     assert_eq!(p1.fields.get("age"), Some(&CanonicalValue::Int(42)));
     assert!(
@@ -3959,7 +3942,6 @@ fn strict_group_commit_coalesces_concurrent_writers_with_savepoint_and_hook_isol
     }
 
     // Close and reopen to verify every single coalesced commit survived durably!
-    // TODO(hardwood-durable-after-reopen): restore `read_only: false` once hardwood #237 lands.
     db.close().unwrap();
     drop(db);
     let reopened = Database::open(
@@ -3967,7 +3949,6 @@ fn strict_group_commit_coalesces_concurrent_writers_with_savepoint_and_hook_isol
         OpenOptions {
             durability: DurabilityMode::Strict,
             build_policy: BuildPolicy::EagerInSchemaChange,
-            read_only: true,
             ..Default::default()
         },
     )

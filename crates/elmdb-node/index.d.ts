@@ -166,6 +166,11 @@ export interface OpenOptions {
   watchTurnSliceMs?: number
   /** Periodic durability sync interval in milliseconds for `durability: "grouped"` (default 250; `0` disables timer). */
   groupCommitIntervalMs?: number
+  /**
+   * Test-only journal segment retention cap forwarded to `hardwood::Options::feed_cap_segments`
+   * (`api-decisions.md` §5, §14).
+   */
+  unsafeTestFeedCapSegments?: number
 }
 
 /**

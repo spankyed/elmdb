@@ -820,7 +820,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1073,7 +1073,7 @@ dependencies = [
 [[package]]
 name = "hardwood"
 version = "0.0.0"
-source = "git+https://github.com/spankyed/hardwood?rev=82f2845ab76682407395362c6b8fdc2bd3944065#82f2845ab76682407395362c6b8fdc2bd3944065"
+source = "git+https://github.com/spankyed/hardwood?rev=34e1336d5f5efeabc9abc92a2add3c5d2f562efd#34e1336d5f5efeabc9abc92a2add3c5d2f562efd"
 dependencies = [
  "hardwood-format",
  "hardwood-kernel",
@@ -1083,12 +1083,12 @@ dependencies = [
 [[package]]
 name = "hardwood-format"
 version = "0.0.0"
-source = "git+https://github.com/spankyed/hardwood?rev=82f2845ab76682407395362c6b8fdc2bd3944065#82f2845ab76682407395362c6b8fdc2bd3944065"
+source = "git+https://github.com/spankyed/hardwood?rev=34e1336d5f5efeabc9abc92a2add3c5d2f562efd#34e1336d5f5efeabc9abc92a2add3c5d2f562efd"
 
 [[package]]
 name = "hardwood-kernel"
 version = "0.0.0"
-source = "git+https://github.com/spankyed/hardwood?rev=82f2845ab76682407395362c6b8fdc2bd3944065#82f2845ab76682407395362c6b8fdc2bd3944065"
+source = "git+https://github.com/spankyed/hardwood?rev=34e1336d5f5efeabc9abc92a2add3c5d2f562efd#34e1336d5f5efeabc9abc92a2add3c5d2f562efd"
 dependencies = [
  "hardwood-format",
 ]
@@ -1096,7 +1096,7 @@ dependencies = [
 [[package]]
 name = "hardwood-sys"
 version = "0.0.0"
-source = "git+https://github.com/spankyed/hardwood?rev=82f2845ab76682407395362c6b8fdc2bd3944065#82f2845ab76682407395362c6b8fdc2bd3944065"
+source = "git+https://github.com/spankyed/hardwood?rev=34e1336d5f5efeabc9abc92a2add3c5d2f562efd#34e1336d5f5efeabc9abc92a2add3c5d2f562efd"
 dependencies = [
  "hardwood-kernel",
  "libc",
@@ -1534,7 +1534,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2052,7 +2052,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2367,7 +2367,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2670,7 +2670,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

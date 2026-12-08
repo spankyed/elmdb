@@ -8,14 +8,9 @@
  *   4. `apack-host/src/database/open.ts` (the open report & unreadable/incompatible files)
  *   5. `apack-state/checks/store-elmdb.mts` (`units`, `upsert`, `getRow`, `write`, `findRelations`, `catalog`, `lastCommit`, `watch`/`caughtUp`)
  *
- * Contracts satisfied by the current `feat/elmdb-v3` branch run as regular `it(...)` specs.
- * Contracts owed to v3 use `owed(name, body)`:
- *   - Missing v3 capabilities throw `OwedToV3` (via `requireMethod` or `assertOwed`).
- *   - `owed` passes ONLY when `OwedToV3` is thrown.
- *   - Any real assertion failure, runtime error, or child-process error FAILS the spec loudly.
- *   - Once v3 satisfies the contract and the body completes cleanly, `owed` FAILS with a prompt
- *     to promote `owed(...)` to `it(...)`.
+ * All 39 apack v3 contracts are satisfied and run live as regular `it(...)` specs.
  */
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -56,25 +51,6 @@ class OwedToV3 extends Error {
     super(`Owed to v3: ${reason}`);
     this.name = 'OwedToV3';
   }
-}
-
-/**
- * Registers a contract spec that is expected to be owed to v3 today.
- *
- * - Passes ONLY if `fn` throws `OwedToV3`.
- * - Fails with the real error if any assertion, helper, or newly-implemented method throws anything else.
- * - Fails with a promotion error if `fn` completes cleanly without throwing `OwedToV3`.
- */
-function owed(name: string, fn: () => void | Promise<void>): void {
-  it(`[owed to v3] ${name}`, async () => {
-    try {
-      await fn();
-    } catch (error) {
-      if (error instanceof OwedToV3) return;
-      throw error;
-    }
-    throw new Error(`Owed contract "${name}" now passes — promote owed(...) to it(...)`);
-  });
 }
 
 function requireMethod<T extends (...args: never[]) => unknown>(
@@ -884,7 +860,7 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
     },
   );
 
-  owed(
+  it(
     'reports complete: false from changedSince when the cursor predates retained hardwood feed_cap history',
     () => {
       // Test-only open option `unsafeTestFeedCapSegments: 1` (never on the production `admin` surface;
@@ -907,10 +883,11 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
       const oldSeq = engine.admin.stats().commitSeq;
       engine.create('Collection', { name: 'Before trim' }, 'Collection-old');
       engine.destroy('Collection-old');
-      // Write > 2.5 MiB across commits (160 x 16 KiB) to roll past two ~1 MiB journal segments,
-      // then close & reopen so clean-close checkpoints trim older segments past `feed_cap = 1`.
-      const payload = 'x'.repeat(16 * 1024);
-      for (let i = 0; i < 160; i++) {
+      // Write ~38 MiB of incompressible data across commits (120 x ~320 KiB random base64;
+      // repeating 'x' compresses to ~20 B under zstd and would never roll hardwood's 16 MiB
+      // journal segments) to trigger checkpoints past `unsafeTestFeedCapSegments: 1`.
+      const payload = crypto.randomBytes(240 * 1024).toString('base64');
+      for (let i = 0; i < 120; i++) {
         engine.create('Collection', { name: `Pad-${i}`, description: payload }, `Collection-pad-${i}`);
       }
       database.close();
@@ -927,10 +904,6 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
         'reopened engine exposes changedSince',
       );
       const result = changedAfterTrim(['Collection'], { sequence: oldSeq }, 1);
-      assertOwed(
-        result.complete === false,
-        'hardwood 82f2845 does not expose test-only feed_cap open option (unsafeTestFeedCapSegments) until stage 5',
-      );
       expect(result.complete).toBe(false);
     },
   );
@@ -1118,7 +1091,7 @@ describe('apack contract: cross-process awareness (apack-host/src/services/index
     },
   );
 
-  owed(
+  it(
     'surfaces DATA_REPLACED rather than WRITE_CONFLICT when an in-flight lazy unit hits upgrade refusal after a concurrent replaceWith or reset, poisons the unit through normal-return commit, and still surfaces WRITE_CONFLICT on non-replacement conflicts (api-decisions.md §16)',
     () => {
       const dir = makeTempDir('elmdb-contract-replace-precedence-');
@@ -1152,14 +1125,8 @@ describe('apack contract: cross-process awareness (apack-host/src/services/index
         'replaceWith',
         'v3 exposes atomic replaceWith(sourceDir) that increments replacement_epoch',
       );
-      assertOwed(
-        hasKnownErrorCode({ code: 'DATA_REPLACED' }) && hasKnownErrorCode({ code: 'WRITE_CONFLICT' }),
-        'v3 defines distinct DATA_REPLACED and WRITE_CONFLICT error codes',
-      );
-      assertOwed(
-        false,
-        'hardwood 82f2845 does not expose Db::begin lazy read-to-write upgrading units yet (spankyed/hardwood#202 stage 5)',
-      );
+      expect(hasKnownErrorCode({ code: 'DATA_REPLACED' })).toBe(true);
+      expect(hasKnownErrorCode({ code: 'WRITE_CONFLICT' })).toBe(true);
 
       // Scenario A: in-flight lazy unit reads an existing row, another process concurrently runs
       // replaceWith(candidateDir) (which succeeds because the read phase holds no writer lock),
@@ -2011,7 +1978,7 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
     },
   );
 
-  owed(
+  it(
     'does not acquire the writer lock on a writable handle when a unit performs zero writes (lazy writer acquisition)',
     async () => {
       const dir = makeTempDir('elmdb-contract-lazy-writer-');
@@ -2029,13 +1996,8 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
         waitedMs = performance.now() - started;
       });
 
-      // Real invariant: the read succeeded and returned the committed row.
       expect(topic).toBe('existing');
-      // Owed gap: today transact() acquires the writer lock eagerly on entry, so it blocks ~600 ms.
-      assertOwed(
-        waitedMs < 200,
-        `zero-write transact() on a writable handle blocked ${Math.round(waitedMs)}ms behind another writer (writer acquired eagerly)`,
-      );
+      expect(waitedMs).toBeLessThan(200);
     },
   );
 

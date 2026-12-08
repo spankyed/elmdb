@@ -1739,6 +1739,10 @@ pub struct OpenOptions<'env> {
     pub watch_turn_slice_ms: Option<f64>,
     /// Periodic durability sync interval in milliseconds for `durability: "grouped"` (default 250; `0` disables timer).
     pub group_commit_interval_ms: Option<f64>,
+    /// Test-only journal segment retention cap forwarded to `hardwood::Options::feed_cap_segments`
+    /// (`api-decisions.md` §5, §14).
+    #[napi(js_name = "unsafeTestFeedCapSegments")]
+    pub unsafe_test_feed_cap_segments: Option<f64>,
 }
 
 /// Watch throttling & delivery mode policy for `registerWatch`.
@@ -2010,6 +2014,9 @@ fn parse_open_options(env: &Env, opts: Option<OpenOptions<'_>>) -> Result<(elmdb
         }
         if let Some(gc) = whole("groupCommitIntervalMs", o.group_commit_interval_ms, 0.0)? {
             out.group_commit_interval = std::time::Duration::from_millis(gc);
+        }
+        if let Some(cap) = whole("unsafeTestFeedCapSegments", o.unsafe_test_feed_cap_segments, 1.0)? {
+            out.unsafe_test_feed_cap_segments = Some(cap);
         }
         if let Some(s) = o.schema {
             if out.read_only {

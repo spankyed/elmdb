@@ -10,14 +10,16 @@
 //! - `IndexId(4B BE) || EntityKey(8B BE) || chunk(4B BE)` -> `vec_gen(8B LE) || dims(4B LE) || f32_le * dims`
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 
 use elmdb_engine::{
     CompiledSchema, EdgeDelta, Engine, EntityDelta, EntityKey, IndexDef, IndexId, IndexKind, MaintReceipt, SystemDbs,
     read_packed_row,
 };
 use elmdb_projections::{BuildState, ExternalProjection, IndexMismatch};
-use elmdb_storage::{Clock, DbFlags, GatedWriteTxn, KvBytes, KvCursor, KvMut, KvRead, KvStore, SubDbHandle, Vfs};
+use elmdb_storage::{
+    Clock, DbFlags, GatedWriteTxn, KvBytes, KvCursor, KvMut, KvRead, KvStore, StorageError, SubDbHandle, Vfs,
+};
 use elmdb_wire::{ElmdbError, ErrorCode, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -1995,6 +1997,160 @@ fn finalize_hits(mut hits: Vec<VectorHit>, top_k: usize, best_chunk_per_entity: 
 #[derive(Debug, Default)]
 pub struct VectorProjection;
 
+/// In-memory `BTreeMap`-backed `KvRead + KvMut` buffer used during [`VectorProjection::rebuild_index`]
+/// so HNSW graph construction mutates neighbor lists directly in RAM (zero per-edge COW leaf loads
+/// or journal buffering) and streams the final strictly-sorted B-tree once via `replace_subdb_sorted`.
+struct MemHnswTxn {
+    map: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+struct MemHnswCursor<'a> {
+    entries: Vec<(&'a [u8], &'a [u8])>,
+    pos: Option<usize>,
+}
+
+impl<'a> KvCursor<'a> for MemHnswCursor<'a> {
+    fn first(&mut self) -> std::result::Result<Option<elmdb_storage::KvEntry<'a>>, StorageError> {
+        if self.entries.is_empty() {
+            self.pos = None;
+            Ok(None)
+        } else {
+            self.pos = Some(0);
+            let (k, v) = self.entries[0];
+            Ok(Some((std::borrow::Cow::Borrowed(k), std::borrow::Cow::Borrowed(v))))
+        }
+    }
+
+    fn last(&mut self) -> std::result::Result<Option<elmdb_storage::KvEntry<'a>>, StorageError> {
+        if self.entries.is_empty() {
+            self.pos = None;
+            Ok(None)
+        } else {
+            let idx = self.entries.len() - 1;
+            self.pos = Some(idx);
+            let (k, v) = self.entries[idx];
+            Ok(Some((std::borrow::Cow::Borrowed(k), std::borrow::Cow::Borrowed(v))))
+        }
+    }
+
+    fn seek_ge(&mut self, key: &[u8]) -> std::result::Result<Option<elmdb_storage::KvEntry<'a>>, StorageError> {
+        let idx = self.entries.partition_point(|(k, _)| *k < key);
+        if idx >= self.entries.len() {
+            self.pos = None;
+            Ok(None)
+        } else {
+            self.pos = Some(idx);
+            let (k, v) = self.entries[idx];
+            Ok(Some((std::borrow::Cow::Borrowed(k), std::borrow::Cow::Borrowed(v))))
+        }
+    }
+
+    fn seek_exact(&mut self, key: &[u8]) -> std::result::Result<Option<elmdb_storage::KvBytes<'a>>, StorageError> {
+        match self.entries.binary_search_by(|(k, _)| k.cmp(&key)) {
+            Ok(idx) => {
+                self.pos = Some(idx);
+                Ok(Some(std::borrow::Cow::Borrowed(self.entries[idx].1)))
+            }
+            Err(_) => {
+                self.pos = None;
+                Ok(None)
+            }
+        }
+    }
+
+    fn next(&mut self) -> std::result::Result<Option<elmdb_storage::KvEntry<'a>>, StorageError> {
+        let next = self.pos.map_or(0, |p| p + 1);
+        if next >= self.entries.len() {
+            self.pos = None;
+            Ok(None)
+        } else {
+            self.pos = Some(next);
+            let (k, v) = self.entries[next];
+            Ok(Some((std::borrow::Cow::Borrowed(k), std::borrow::Cow::Borrowed(v))))
+        }
+    }
+
+    fn prev(&mut self) -> std::result::Result<Option<elmdb_storage::KvEntry<'a>>, StorageError> {
+        let Some(p) = self.pos else {
+            return self.last();
+        };
+        if p == 0 {
+            self.pos = None;
+            Ok(None)
+        } else {
+            let idx = p - 1;
+            self.pos = Some(idx);
+            let (k, v) = self.entries[idx];
+            Ok(Some((std::borrow::Cow::Borrowed(k), std::borrow::Cow::Borrowed(v))))
+        }
+    }
+}
+
+impl KvRead for MemHnswTxn {
+    type Cursor<'a> = MemHnswCursor<'a>;
+
+    fn get(
+        &self,
+        _db: SubDbHandle,
+        key: &[u8],
+    ) -> std::result::Result<Option<elmdb_storage::KvBytes<'_>>, StorageError> {
+        Ok(self.map.get(key).map(|v| std::borrow::Cow::Borrowed(v.as_slice())))
+    }
+
+    fn cursor(&self, _db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
+        Ok(MemHnswCursor { entries: self.map.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect(), pos: None })
+    }
+
+    fn entries(&self, _db: SubDbHandle) -> std::result::Result<u64, StorageError> {
+        Ok(self.map.len() as u64)
+    }
+
+    fn txnid(&self) -> u64 {
+        0
+    }
+
+    fn open_subdb_existing(
+        &self,
+        _name: &str,
+        _flags: DbFlags,
+    ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+        Ok(None)
+    }
+}
+
+impl KvMut for MemHnswTxn {
+    fn open_subdb(&mut self, _name: &str, _flags: DbFlags) -> std::result::Result<SubDbHandle, StorageError> {
+        Err(StorageError::InvalidState("MemHnswTxn does not support open_subdb".to_owned()))
+    }
+
+    fn put(&mut self, _db: SubDbHandle, key: &[u8], val: &[u8]) -> std::result::Result<(), StorageError> {
+        self.map.insert(key.to_vec(), val.to_vec());
+        Ok(())
+    }
+
+    fn put_no_overwrite(
+        &mut self,
+        _db: SubDbHandle,
+        key: &[u8],
+        val: &[u8],
+    ) -> std::result::Result<bool, StorageError> {
+        if self.map.contains_key(key) {
+            return Ok(false);
+        }
+        self.map.insert(key.to_vec(), val.to_vec());
+        Ok(true)
+    }
+
+    fn del(&mut self, _db: SubDbHandle, key: &[u8]) -> std::result::Result<bool, StorageError> {
+        Ok(self.map.remove(key).is_some())
+    }
+
+    fn truncate(&mut self, _db: SubDbHandle) -> std::result::Result<(), StorageError> {
+        self.map.clear();
+        Ok(())
+    }
+}
+
 impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
     fn handles(&self, kind: &IndexKind) -> bool {
         matches!(kind, IndexKind::Vector { .. })
@@ -2079,9 +2235,11 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
         let q = Quantization::parse(quantization)?;
         let mut meta = HnswMeta::new(*dims, q, 0xE1ED_B200_0000_0000 ^ (def.id.0 as u64));
 
-        // Scan all primary embeddings belonging to `def.id`: index live entities, keep trashed, purge destroyed orphans.
+        // Stream primary embeddings directly into an in-memory sorted HNSW build buffer (avoiding
+        // both double-buffering `Vec<Vec<f32>>` and per-edge journal/COW-leaf amplification on
+        // hardwood), then bulk-plant the strictly-sorted B-tree once via `replace_subdb_sorted`.
         let prefix = def.id.0.to_be_bytes();
-        let mut entries: Vec<(EntityKey, u32, u64, Vec<f32>)> = Vec::new();
+        let mut mem = MemHnswTxn { map: BTreeMap::new() };
         let mut orphans: Vec<Vec<u8>> = Vec::new();
         let mut max_gen = 0u64;
         {
@@ -2098,7 +2256,12 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
                 match read_packed_row(txn, dbs, ek)? {
                     Some(row) if row.header.type_id == def.type_id => {
                         if !row.header.is_trashed() {
-                            entries.push((ek, chunk, gen_id, vec));
+                            let node_id = insert_hnsw_node(&mut mem, db, &mut meta, ek, chunk, gen_id, &vec)?;
+                            mem.put(
+                                db,
+                                &live_map_key(ek, chunk),
+                                &LiveMapping { node_id: Some(node_id), vec_gen: gen_id }.encode(),
+                            )?;
                         }
                     }
                     _ => orphans.push(k.to_vec()),
@@ -2110,13 +2273,10 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
             txn.del(dbs.embeddings, &ok)?;
         }
         meta.next_vec_gen = max_gen.saturating_add(1);
+        mem.put(db, &[TAG_META], &meta.encode())?;
 
-        txn.truncate(db)?;
-        for (ek, chunk, gen_id, vec) in entries {
-            let node_id = insert_hnsw_node(txn, db, &mut meta, ek, chunk, gen_id, &vec)?;
-            txn.put(db, &live_map_key(ek, chunk), &LiveMapping { node_id: Some(node_id), vec_gen: gen_id }.encode())?;
-        }
-        txn.put(db, &[TAG_META], &meta.encode())?;
+        let mut iter = mem.map.into_iter().map(Ok);
+        txn.replace_subdb_sorted(db, &mut iter)?;
         Ok(())
     }
 

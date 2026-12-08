@@ -371,6 +371,7 @@ THIS SOFTWARE.
 ================================================================================
 MIT License (MIT), covering:
   windows-link 0.2.1, from https://github.com/microsoft/windows-rs
+  windows-sys 0.59.0, by Microsoft
   windows-sys 0.61.2, from https://github.com/microsoft/windows-rs
 
     MIT License
@@ -401,6 +402,37 @@ MIT License (MIT), covering:
   cfg-if 1.0.5, by Alex Crichton <alex@alexcrichton.com>
 
 Copyright (c) 2014 Alex Crichton
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+MIT License (MIT), covering:
+  errno 0.3.14, by Chris Wong <lambda.fairy@gmail.com>; Dan Gohman <dev@sunfishcode.online>
+
+Copyright (c) 2014 Chris Wong
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -466,6 +498,37 @@ MIT License (MIT), covering:
   either 1.19.0, from https://github.com/rayon-rs/either
 
 Copyright (c) 2015
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+MIT License (MIT), covering:
+  tempfile 3.27.0, by Steven Allen <steven@stebalien.com>; The Rust Project Developers; Ashley Mannix <ashleymannix@live.com.au>; Jason White <me@jasonwhite.io>
+
+Copyright (c) 2015 Steven Allen
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -1460,7 +1523,12 @@ SOFTWARE.
 
 ================================================================================
 MIT License (MIT), covering:
+  hardwood 0.0.0
+  hardwood-format 0.0.0
+  hardwood-kernel 0.0.0
+  hardwood-sys 0.0.0
   elmdb-engine 0.1.0, from https://github.com/spankyed/elmdb
+  elmdb-hardwood 0.1.0, from https://github.com/spankyed/elmdb
   elmdb-invalidation 0.1.0, from https://github.com/spankyed/elmdb
   elmdb-lmdb 0.1.0, from https://github.com/spankyed/elmdb
   elmdb-projections 0.1.0, from https://github.com/spankyed/elmdb
@@ -1475,6 +1543,9 @@ MIT License (MIT), covering:
   napi-sys 3.4.1, by LongYinan <lynweklm@gmail.com>
   napi 3.15.0, by Nathan Sobo <nathan@github.com>; Yinan Long <lynweklm@gmail.com>
   whatlang 0.18.0, by Serhii Potapov <blake131313@gmail.com>
+  windows-targets 0.52.6, by Microsoft
+  windows_x86_64_gnu 0.52.6, by Microsoft
+  windows_x86_64_msvc 0.52.6, by Microsoft
 
 MIT License
 
@@ -1578,12 +1649,15 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT), covering:
   displaydoc 0.2.7, by Jane Lusby <jlusby@yaah.dev>
+  fastrand 2.5.0, by Stjepan Glavina <stjepang@gmail.com>
   finl_unicode 1.5.0, from https://github.com/dahosek/finl_unicode
   itoa 1.0.18, by David Tolnay <dtolnay@gmail.com>
+  linux-raw-sys 0.12.1, by Dan Gohman <dev@sunfishcode.online>
   once_cell 1.21.4, by Aleksey Kladov <aleksey.kladov@gmail.com>
   pin-project-lite 0.2.17, from https://github.com/taiki-e/pin-project-lite
   proc-macro2 1.0.107, by David Tolnay <dtolnay@gmail.com>; Alex Crichton <alex@alexcrichton.com>
   quote 1.0.47, by David Tolnay <dtolnay@gmail.com>
+  rustix 1.1.5, by Dan Gohman <dev@sunfishcode.online>; Jakub Konka <kubkon@jakubkonka.com>
   semver 1.0.28, by David Tolnay <dtolnay@gmail.com>
   serde 1.0.229, by Erick Tryzelaar <erick.tryzelaar@gmail.com>; David Tolnay <dtolnay@gmail.com>
   serde_core 1.0.229, by Erick Tryzelaar <erick.tryzelaar@gmail.com>; David Tolnay <dtolnay@gmail.com>

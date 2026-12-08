@@ -517,6 +517,9 @@ pub struct TxnCtx<'a, S: KvStore, V: Vfs, C: Clock> {
     schema: Arc<CompiledSchema>,
     prev_commit_seq: u64,
     commit_seq: u64,
+    /// `true` once the underlying write transaction has upgraded to a writer (always `true` for
+    /// eager backends; `false` until first write on lazy `hardwood::Unit` transactions).
+    write_upgraded: bool,
     now_ms: i64,
     /// True once any entity, edge, counter, or external mutation was applied inside this transaction.
     dirty: bool,
@@ -1003,6 +1006,225 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         Ok((out, maint_receipt))
     }
 
+    /// Rebuilds an index into an invisible ping-pong staging slot in bounded `chunk_size` entity
+    /// commits before atomically flipping the live slot on the final commit.
+    ///
+    /// Keeps peak write-transaction heap strictly O(`chunk_size`) on journal-buffered storage
+    /// backends (`has_native_durability() == true`), leaves the active slot completely untouched
+    /// on any error or crash, and automatically retries (or falls back to single-transaction
+    /// [`Self::swap_index_slot`]) if concurrent writers mutate primary data mid-rebuild.
+    pub fn swap_index_slot_chunked<Init, Chunk, Finish>(
+        &self,
+        index_id: IndexId,
+        chunk_size: usize,
+        mut init: Init,
+        mut chunk: Chunk,
+        mut finish: Finish,
+    ) -> Result<MaintReceipt>
+    where
+        Init: FnMut(
+            &mut GatedWriteTxn<'_, S, V>,
+            &CompiledSchema,
+            &SystemDbs,
+            &crate::IndexDef,
+            SubDbHandle,
+        ) -> Result<()>,
+        Chunk: FnMut(
+            &mut GatedWriteTxn<'_, S, V>,
+            &CompiledSchema,
+            &SystemDbs,
+            &crate::IndexDef,
+            SubDbHandle,
+            &[EntityKey],
+        ) -> Result<()>,
+        Finish: FnMut(&mut GatedWriteTxn<'_, S, V>, &SystemDbs, IndexId) -> Result<()>,
+    {
+        if !self.gate.store().has_native_durability() || chunk_size == 0 {
+            let ((), mr) = self.swap_index_slot(index_id, |txn, schema, dbs, _old_db, staging_db| {
+                let def = schema.index_by_id(index_id).ok_or_else(|| {
+                    ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0))
+                })?;
+                init(txn, schema, dbs, def, staging_db)?;
+                let keys = scan_type_keys(txn, dbs, def.type_id)?;
+                chunk(txn, schema, dbs, def, staging_db, &keys)?;
+                finish(txn, dbs, index_id)
+            })?;
+            return Ok(mr);
+        }
+
+        let recycle_staging = |slot: elmdb_storage::SubDbSlot| {
+            if let Ok((mut txn, _)) = self.begin_write_with_fresh_schema() {
+                let _ = txn.mark_maintains();
+                if let Ok(db) = txn.open_subdb(&slot.name(), DbFlags::DEFAULT) {
+                    let _ = txn.truncate(db);
+                }
+                if let Ok((_schema, mut pool)) = load_schema_and_pool(&txn, &self.dbs) {
+                    let _ = pool.recycle(slot);
+                    let _ = txn.put(self.dbs.meta, META_POOL_KEY, &pool.encode());
+                    let _ = txn.commit_staging_chunk();
+                }
+            }
+        };
+
+        for _attempt in 0..3 {
+            // 1. Reserve staging slot and run index initialization (e.g. order collator stamp).
+            let (staging_slot, type_id, base_commit_seq, base_schema_epoch) = {
+                let (mut txn, _) = self.begin_write_with_fresh_schema()?;
+                txn.mark_maintains()?;
+                let (schema, mut pool) = load_schema_and_pool(&txn, &self.dbs)?;
+                let idx_pos = schema.indexes.iter().position(|i| i.id == index_id).ok_or_else(|| {
+                    ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0))
+                })?;
+                let def = &schema.indexes[idx_pos];
+                let type_id = def.type_id;
+                let staging_slot = pool.allocate()?;
+                let staging_db = txn.open_subdb(&staging_slot.name(), DbFlags::DEFAULT)?;
+                txn.truncate(staging_db)?;
+                init(&mut txn, &schema, &self.dbs, def, staging_db)?;
+                let base_commit_seq = read_commit_seq(&txn, &self.dbs)?;
+                let base_schema_epoch = schema.epoch;
+                txn.put(self.dbs.meta, META_POOL_KEY, &pool.encode())?;
+                txn.commit_staging_chunk()?;
+                (staging_slot, type_id, base_commit_seq, base_schema_epoch)
+            };
+
+            // 2. Populate `staging_slot` in bounded chunks, swapping atomically on the final chunk.
+            let mut after: Option<EntityKey> = None;
+            loop {
+                let (mut txn, _) = match self.begin_write_with_fresh_schema() {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        recycle_staging(staging_slot);
+                        return Err(err);
+                    }
+                };
+                if let Err(err) = txn.mark_maintains() {
+                    drop(txn);
+                    recycle_staging(staging_slot);
+                    return Err(err.into());
+                }
+                let cur_commit_seq = match read_commit_seq(&txn, &self.dbs) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        drop(txn);
+                        recycle_staging(staging_slot);
+                        return Err(err);
+                    }
+                };
+                let cur_schema_epoch = match read_schema_epoch(&txn, &self.dbs) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        drop(txn);
+                        recycle_staging(staging_slot);
+                        return Err(err);
+                    }
+                };
+                if cur_commit_seq != base_commit_seq || cur_schema_epoch != base_schema_epoch {
+                    drop(txn);
+                    recycle_staging(staging_slot);
+                    break;
+                }
+                let (mut schema, mut pool) = match load_schema_and_pool(&txn, &self.dbs) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        drop(txn);
+                        recycle_staging(staging_slot);
+                        return Err(err);
+                    }
+                };
+                let Some(idx_pos) = schema.indexes.iter().position(|i| i.id == index_id) else {
+                    drop(txn);
+                    recycle_staging(staging_slot);
+                    return Err(ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0)));
+                };
+                let staging_db = match txn.open_subdb(&staging_slot.name(), DbFlags::DEFAULT) {
+                    Ok(db) => db,
+                    Err(err) => {
+                        drop(txn);
+                        recycle_staging(staging_slot);
+                        return Err(err.into());
+                    }
+                };
+                let keys = match scan_type_keys_in_range(&txn, &self.dbs, type_id, after, None, chunk_size + 1) {
+                    Ok(k) => k,
+                    Err(err) => {
+                        drop(txn);
+                        recycle_staging(staging_slot);
+                        return Err(err);
+                    }
+                };
+                let has_more = keys.len() > chunk_size;
+                let batch = if has_more { &keys[..chunk_size] } else { &keys[..] };
+                if let Err(err) = chunk(&mut txn, &schema, &self.dbs, &schema.indexes[idx_pos], staging_db, batch) {
+                    drop(txn);
+                    recycle_staging(staging_slot);
+                    return Err(err);
+                }
+
+                if has_more {
+                    after = batch.last().copied();
+                    if let Err(err) = txn.commit_staging_chunk() {
+                        recycle_staging(staging_slot);
+                        return Err(err.into());
+                    }
+                } else {
+                    // Final atomic swap commit: flip live slot, truncate & recycle old slot, seal durably.
+                    let old_slot = schema.indexes[idx_pos].subdb_slot();
+                    let finalize_res = (|| -> Result<(MaintReceipt, CompiledSchema, SubDbPool)> {
+                        let old_db = txn.open_subdb(&old_slot.name(), DbFlags::DEFAULT)?;
+                        schema.indexes[idx_pos].slot = staging_slot.raw();
+                        schema.epoch = schema.epoch.saturating_add(1);
+                        txn.truncate(old_db)?;
+                        pool.recycle(old_slot)?;
+                        finish(&mut txn, &self.dbs, index_id)?;
+
+                        let prev_seq = read_commit_seq(&txn, &self.dbs)?;
+                        let seq = self.next_commit_seq(&txn)?;
+                        let maint_seq = bump_maint_seq(&mut txn, &self.dbs)?;
+                        persist_schema_and_pool(&mut txn, &self.dbs, &schema, &pool, seq)?;
+                        write_commit_summary(
+                            &mut txn,
+                            &self.dbs,
+                            CrossProcCommitSummary {
+                                seq,
+                                prev_seq,
+                                schema_epoch: schema.epoch,
+                                touched_types: Vec::new(),
+                                touched_rel_kinds: Vec::new(),
+                                touched_entities: None,
+                            },
+                        )?;
+                        let schema_epoch = schema.epoch;
+                        let receipt = txn.commit()?;
+                        Ok((MaintReceipt { seq, schema_epoch, maint_seq, receipt }, schema, pool))
+                    })();
+                    match finalize_res {
+                        Ok((mr, next_schema, next_pool)) => {
+                            self.publish_schema_monotonic(Arc::new(next_schema), next_pool);
+                            return Ok(mr);
+                        }
+                        Err(err) => {
+                            recycle_staging(staging_slot);
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Contended fallback: single-transaction atomic ping-pong rebuild guarantees progress.
+        let ((), mr) = self.swap_index_slot(index_id, |txn, schema, dbs, _old_db, staging_db| {
+            let def = schema
+                .index_by_id(index_id)
+                .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0)))?;
+            init(txn, schema, dbs, def, staging_db)?;
+            let keys = scan_type_keys(txn, dbs, def.type_id)?;
+            chunk(txn, schema, dbs, def, staging_db, &keys)?;
+            finish(txn, dbs, index_id)
+        })?;
+        Ok(mr)
+    }
+
     /// Runs a lock-order-safe maintenance write transaction (used by chunked index builders,
     /// `rebuild()`, vector drain, and ping-pong compaction) with zero schema-epoch TOCTOU,
     /// automatic LMDB map growth retry, and exact atomic `(seq, schema_epoch, maint_seq)` capture.
@@ -1072,6 +1294,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                     schema,
                     prev_commit_seq,
                     commit_seq,
+                    write_upgraded: true,
                     now_ms,
                     dirty: false,
                     total_deltas: DeltaBatch::new(),
@@ -1148,8 +1371,14 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         C: 'static,
     {
         let (txn, schema) = self.begin_write_owned_with_fresh_schema()?;
-        let prev_commit_seq = read_commit_seq(&txn, &self.dbs)?;
-        let commit_seq = self.next_commit_seq(&txn)?;
+        let is_lazy = txn.reads_from_seq().is_some() && txn.commit_seq_override().is_none();
+        let (prev_commit_seq, commit_seq, write_upgraded) = if is_lazy {
+            (0, 0, false)
+        } else {
+            let prev = read_commit_seq(&txn, &self.dbs)?;
+            let next = self.next_commit_seq(&txn)?;
+            (prev, next, true)
+        };
         let now_ms = self.clock.now_ms();
         Ok(TxnCtx {
             engine: EngineRef::Owned(Arc::clone(self)),
@@ -1157,6 +1386,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             schema,
             prev_commit_seq,
             commit_seq,
+            write_upgraded,
             now_ms,
             dirty: false,
             total_deltas: DeltaBatch::new(),
@@ -1836,6 +2066,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             schema,
             prev_commit_seq,
             commit_seq,
+            write_upgraded: true,
             now_ms,
             dirty: false,
             total_deltas: DeltaBatch::new(),
@@ -2058,6 +2289,26 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
         self.commit_seq
     }
 
+    /// Pending monotonic commit sequence number, or `None` if this lazy unit has not yet upgraded
+    /// to a writer.
+    pub fn pending_commit_seq(&self) -> Option<u64> {
+        if self.write_upgraded { Some(self.commit_seq) } else { None }
+    }
+
+    /// Upgrades a lazy read-to-write unit into a writer transaction on its first write, verifying
+    /// tracked read ranges and capturing `prev_commit_seq` + `commit_seq` under the writer lock.
+    /// No-op once already upgraded or on eager storage backends.
+    pub fn ensure_write_ready(&mut self) -> Result<()> {
+        if self.write_upgraded {
+            return Ok(());
+        }
+        self.txn.ensure_write_upgraded()?;
+        self.prev_commit_seq = read_commit_seq(&self.txn, &self.engine.dbs)?;
+        self.commit_seq = self.engine.next_commit_seq(&self.txn)?;
+        self.write_upgraded = true;
+        Ok(())
+    }
+
     /// Returns `true` if any write (entity, edge, counter, or external mutation) occurred in this transaction.
     pub fn is_dirty(&self) -> bool {
         self.dirty || !self.pending_deltas.is_empty() || !self.total_deltas.is_empty()
@@ -2098,6 +2349,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
     /// Atomically increments named counter `name` inside this transaction iff the resulting value
     /// is `<= max_value` (never mutating LMDB or marking dirty when the bound would be exceeded).
     pub fn next_counter_bounded(&mut self, name: &str, max_value: u64) -> Result<u64> {
+        self.ensure_write_ready()?;
         let next = next_counter_bounded_in_txn(&mut self.txn, &self.engine.dbs, name, max_value)?;
         self.dirty = true;
         Ok(next)
@@ -2110,6 +2362,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
 
     /// Sets named counter `name` inside this transaction (rolls back on savepoint/txn abort).
     pub fn set_counter(&mut self, name: &str, value: u64) -> Result<()> {
+        self.ensure_write_ready()?;
         set_counter_in_txn(&mut self.txn, &self.engine.dbs, name, value)?;
         self.dirty = true;
         Ok(())
@@ -2395,9 +2648,14 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
     ) -> Result<Option<TxnCommitOutcome>> {
         self.flush_projections()?;
         if !self.is_dirty() {
+            if let Some(poison) = self.txn.unit_poison_error() {
+                self.txn.abort();
+                return Err(poison.into());
+            }
             self.txn.abort();
             return Ok(None);
         }
+        self.ensure_write_ready()?;
         self.finalize_commit_log()?;
         let commit_seq = self.commit_seq;
         let (receipt, durable, summary) = self.commit_with_summary_and_sync(want_summary, force_sync)?;
@@ -2877,6 +3135,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
     }
 
     fn apply_op(&mut self, op: &WireOp, slots: &mut Vec<(EntityKey, String)>) -> Result<()> {
+        self.ensure_write_ready()?;
         match op {
             WireOp::Create { type_name, external_id, fields } => {
                 self.apply_create(type_name, external_id.as_deref(), fields, slots, true)

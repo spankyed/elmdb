@@ -957,13 +957,11 @@ impl StateMachineTest for OracleSut {
                 let loaded_dir = dump_dir.path().join("loaded");
                 elmdb::dump::dump(&state.db, &dump_file).unwrap();
                 elmdb::dump::load(&dump_file, &loaded_dir).unwrap();
-                // TODO(hardwood-durable-after-reopen): restore `read_only: false` once hardwood #237 lands.
                 let loaded = Database::open(
                     &loaded_dir,
                     OpenOptions {
                         durability: DurabilityMode::Grouped,
                         build_policy: BuildPolicy::EagerInSchemaChange,
-                        read_only: true,
                         ..Default::default()
                     },
                 )

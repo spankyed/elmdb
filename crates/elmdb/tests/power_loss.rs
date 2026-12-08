@@ -134,8 +134,7 @@ fn held_at(dir: &Path, ids: usize) -> Result<(Model, OpenReport), String> {
             model.insert(id, val.to_owned());
         }
     }
-    // TODO(hardwood-durable-after-reopen): call `db.close().map_err(...)?` once hardwood #237 lands.
-    drop(db);
+    db.close().map_err(|e| format!("close failed: {e}"))?;
     Ok((model, open_report))
 }
 

@@ -156,12 +156,8 @@ fn real_hardwood_crash_image_recovers_sealed_prefix_and_torn_journal_tail() {
         recovered.sync().unwrap();
         recovered.close().unwrap();
 
-        // TODO(hardwood-durable-after-reopen): restore `read_only: false` once hardwood #237 lands.
-        let db2 = Database::open(
-            &img_dir,
-            OpenOptions { durability: DurabilityMode::Strict, read_only: true, ..Default::default() },
-        )
-        .unwrap();
+        let db2 =
+            Database::open(&img_dir, OpenOptions { durability: DurabilityMode::Strict, ..Default::default() }).unwrap();
         assert_eq!(db2.open_report().status, "clean");
         assert!(db2.get_row_resolved("post-rollback").unwrap().is_some());
         assert!(db2.check(None).unwrap().clean);
@@ -204,8 +200,7 @@ fn real_hardwood_crash_image_recovers_sealed_prefix_and_torn_journal_tail() {
             .unwrap();
         recovered.close().unwrap();
 
-        // TODO(hardwood-durable-after-reopen): restore `read_only: false` once hardwood #237 lands.
-        let clean = Database::open(&torn_dir, OpenOptions { read_only: true, ..Default::default() }).unwrap();
+        let clean = Database::open(&torn_dir, OpenOptions::default()).unwrap();
         assert_eq!(clean.open_report().status, "clean");
         assert!(clean.get_row_resolved("after-torn").unwrap().is_some());
         assert!(clean.check(None).unwrap().clean);

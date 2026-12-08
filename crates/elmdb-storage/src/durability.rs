@@ -1370,6 +1370,75 @@ impl<'a, S: KvStore + 'a, V: Vfs> GatedWriteTxn<'a, S, V> {
         }
     }
 
+    pub fn ensure_write_upgraded(&mut self) -> Result<(), StorageError> {
+        match self.inner_mut() {
+            RwTxnRef::Borrowed(t) => t.ensure_write_upgraded(),
+            RwTxnRef::Owned(t) => t.ensure_write_upgraded(),
+        }
+    }
+
+    pub fn unit_poison_error(&self) -> Option<StorageError> {
+        match self.inner() {
+            RwTxnRef::Borrowed(t) => t.unit_poison_error(),
+            RwTxnRef::Owned(t) => t.unit_poison_error(),
+        }
+    }
+
+    /// Marks this write transaction as a maintenance commit on backends that support it.
+    pub fn mark_maintains(&mut self) -> Result<(), StorageError> {
+        match self.inner_mut() {
+            RwTxnRef::Borrowed(t) => t.mark_maintains(),
+            RwTxnRef::Owned(t) => t.mark_maintains(),
+        }
+    }
+
+    /// Replaces the entire contents of `db` with a strictly ascending `(key, value)` stream using
+    /// the backend's fastest streaming bulk loader when available.
+    pub fn replace_subdb_sorted(
+        &mut self,
+        db: SubDbHandle,
+        entries: &mut dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>), StorageError>>,
+    ) -> Result<(), StorageError> {
+        match self.inner_mut() {
+            RwTxnRef::Borrowed(t) => t.replace_subdb_sorted(db, entries),
+            RwTxnRef::Owned(t) => t.replace_subdb_sorted(db, entries),
+        }
+    }
+
+    /// Commits an invisible staging chunk without issuing a per-chunk `fsync`, while preserving
+    /// corruption/IO fail-stop poisoning semantics. Callers MUST still commit the final publish
+    /// transaction via [`Self::commit`] so user-visible state is durably sealed.
+    pub fn commit_staging_chunk(mut self) -> Result<CommitReceipt, StorageError> {
+        let gate = self.gate.as_gate();
+        gate.check_poisoned()?;
+        let txn = self.txn.take().expect("txn present");
+        let commit_res = match txn {
+            RwTxnRef::Borrowed(t) => t.commit_raw(),
+            RwTxnRef::Owned(t) => t.commit_raw(),
+        };
+        let (receipt, map_guard) = match commit_res {
+            Ok(r) => r,
+            Err(err) => {
+                if gate.mode != DurabilityMode::Unsafe {
+                    match err {
+                        StorageError::Corrupted(msg) => {
+                            return Err(gate.poison_corrupted(format!("commit failed with corruption: {msg}")));
+                        }
+                        StorageError::Io(_) => {
+                            return Err(
+                                gate.poison_fsync_failed(format!("commit failed with uncertain durability: {err}"))
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                return Err(err);
+            }
+        };
+        drop(map_guard);
+        Ok(receipt)
+    }
+
     /// Returns a reference to the underlying `OwnedRwTxn` when this `GatedWriteTxn` owns one.
     pub fn as_owned_txn(&self) -> Option<&S::OwnedRwTxn> {
         match self.inner() {

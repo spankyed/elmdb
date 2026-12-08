@@ -223,9 +223,45 @@ pub trait KvWrite: KvRead + Sized {
     }
 
     /// Returns the exact commit sequence this write transaction will receive on commit when
-    /// assigned natively by the backend (Hardwood `tx_commit_seq(tx)`).
+    /// assigned natively by the backend (Hardwood `tx.seq()`), or `None` if not yet upgraded.
     fn commit_seq_override(&self) -> Option<u64> {
         None
+    }
+
+    /// Upgrades a lazy read-to-write unit (`hardwood::Db::begin`) to holding the writer lock
+    /// before its first mutation. No-op for eager write transactions.
+    fn ensure_write_upgraded(&mut self) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// Returns the sticky poison error if a lazy unit failed to upgrade (e.g. `DATA_REPLACED`
+    /// or `WRITE_CONFLICT`), so normal-return commit/exit still surfaces the refusal.
+    fn unit_poison_error(&self) -> Option<StorageError> {
+        None
+    }
+
+    /// Marks this write transaction as a maintenance commit (ignored by external-change wake
+    /// notifications on storage backends that support maintenance tagging).
+    fn mark_maintains(&mut self) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// Replaces the entire contents of `db` with a strictly ascending `(key, value)` stream.
+    ///
+    /// Backends with native streaming B-tree bulk loaders (such as `hardwood`'s `Tx::load()` +
+    /// `Tx::plant()`) build pages directly onto disk in O(1) heap with zero per-key journal
+    /// buffering; other backends fall back to `truncate` + `put`.
+    fn replace_subdb_sorted(
+        &mut self,
+        db: SubDbHandle,
+        entries: &mut dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>), StorageError>>,
+    ) -> Result<(), StorageError> {
+        self.truncate(db)?;
+        for item in entries {
+            let (k, v) = item?;
+            self.put(db, &k, &v)?;
+        }
+        Ok(())
     }
 
     /// Commits the root transaction, returning the commit receipt and the held L2 `MapReadGuard`.
