@@ -1304,6 +1304,18 @@ pub fn rebuild_sorted<S: KvStore, V: Vfs>(
     stem_lang: Option<&str>,
     db: SubDbHandle,
 ) -> Result<()> {
+    rebuild_sorted_with_spill_bytes(txn, dbs, type_id, fields, stem_lang, db, REBUILD_HIT_SPILL_BYTES)
+}
+
+fn rebuild_sorted_with_spill_bytes<S: KvStore, V: Vfs>(
+    txn: &mut GatedWriteTxn<'_, S, V>,
+    dbs: &SystemDbs,
+    type_id: TypeId,
+    fields: &[(FieldId, u16)],
+    stem_lang: Option<&str>,
+    db: SubDbHandle,
+    spill_bytes: usize,
+) -> Result<()> {
     let mut stats = TextStats::empty(fields.len());
     let mut docs_w = BufWriter::with_capacity(REBUILD_IO_BUF_BYTES, tempfile::tempfile().map_err(io_err)?);
     let mut lengths_w = BufWriter::with_capacity(REBUILD_IO_BUF_BYTES, tempfile::tempfile().map_err(io_err)?);
@@ -1342,9 +1354,7 @@ pub fn rebuild_sorted<S: KvStore, V: Vfs>(
             }
 
             if cur_len_bucket != Some(bucket) {
-                if let Some(prev_b) = cur_len_bucket
-                    && !cur_lengths.is_empty()
-                {
+                if let Some(prev_b) = cur_len_bucket {
                     write_kv_record(&mut lengths_w, &length_key(prev_b), &encode_length_block(&cur_lengths))?;
                     cur_lengths.clear();
                 }
@@ -1360,15 +1370,13 @@ pub fn rebuild_sorted<S: KvStore, V: Vfs>(
                 hit_buf_bytes = hit_buf_bytes.saturating_add(est);
                 hit_buf.push(RebuildTermHit { term, key: ek, wtf, weighted_doc_len: wdl, fpos });
             }
-            if hit_buf_bytes >= REBUILD_HIT_SPILL_BYTES {
+            if hit_buf_bytes >= spill_bytes {
                 run_files.push(spill_hit_run(&mut hit_buf)?);
                 hit_buf_bytes = 0;
             }
         }
     }
-    if let Some(prev_b) = cur_len_bucket
-        && !cur_lengths.is_empty()
-    {
+    if let Some(prev_b) = cur_len_bucket {
         write_kv_record(&mut lengths_w, &length_key(prev_b), &encode_length_block(&cur_lengths))?;
         cur_lengths.clear();
     }
@@ -2921,5 +2929,91 @@ mod tests {
         let to_bits = |v: &[TextHit]| v.iter().map(|h| (h.key, h.score.to_bits())).collect::<Vec<_>>();
         assert_eq!(to_bits(&hits_abc), to_bits(&hits_cba), "permuted query terms must produce bit-identical scores");
         assert_eq!(to_bits(&hits_abc), to_bits(&hits_bca), "permuted query terms must produce bit-identical scores");
+    }
+
+    #[test]
+    fn rebuild_sorted_matches_apply_delta_across_buckets_and_spill_runs() {
+        use elmdb_engine::{Engine, RawField, RawFieldKind, RawSchema, RawType};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DbFlags, DurabilityMode};
+        use elmdb_wire::{CanonicalValue, EntityTarget, WireOp};
+
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x42; 16]));
+        let (engine, _) = Engine::open(store, vfs, SimClock::new(1000), "/sim-text-rebuild", DurabilityMode::Unsafe)
+            .expect("open engine");
+        let schema = RawSchema {
+            types: BTreeMap::from([(
+                "Doc".to_owned(),
+                RawType {
+                    additional_fields: false,
+                    fields: BTreeMap::from([(
+                        "body".to_owned(),
+                        RawField { kind: RawFieldKind::String, optional: false, nullable: false },
+                    )]),
+                    indexes: BTreeMap::new(),
+                    ..Default::default()
+                },
+            )]),
+            relations: BTreeMap::new(),
+        };
+        engine.set_schema(&schema).expect("set schema");
+
+        // Create 135 docs spanning 2 posting buckets (`EntityKey >> 7` = 0 and 1), including one
+        // trashed doc (skipped) and one empty-text doc (skipped).
+        let mut ops = Vec::new();
+        for i in 0..135usize {
+            let body = if i == 5 { String::new() } else { format!("alpha shared term{} bucket{}", i % 11, i / 128) };
+            ops.push(WireOp::Create {
+                type_name: "Doc".to_owned(),
+                external_id: Some(format!("doc-{i:04}")),
+                fields: vec![("body".to_owned(), CanonicalValue::String(body))],
+            });
+        }
+        ops.push(WireOp::Trash { target: EntityTarget::ExternalId("doc-0003".to_owned()) });
+        engine.execute_batch(&ops).expect("seed docs");
+
+        let compiled = engine.schema();
+        let td = compiled.type_by_name("Doc").expect("Doc type");
+        let body_fid = td.field_by_name("body").expect("body field").id;
+        let idx_fields = [(body_fid, 100u16)];
+        let dbs = engine.dbs();
+
+        let (expected_kv, inmem_kv, spilled_kv) = engine
+            .run_maintenance_write(|txn, _schema, _dbs| {
+                let db_ref = txn.open_subdb("ref_txt", DbFlags::DEFAULT)?;
+                let db_inmem = txn.open_subdb("inmem_txt", DbFlags::DEFAULT)?;
+                let db_spill = txn.open_subdb("spill_txt", DbFlags::DEFAULT)?;
+
+                let keys = scan_type_keys_in_range(txn, &dbs, td.id, None, None, usize::MAX)?;
+                for ek in keys {
+                    if let Some(row) = read_packed_row(txn, &dbs, ek)?
+                        && !row.header.is_trashed()
+                    {
+                        apply_delta(txn, db_ref, &idx_fields, None, ek, None, Some(&row))?;
+                    }
+                }
+
+                rebuild_sorted(txn, &dbs, td.id, &idx_fields, None, db_inmem)?;
+                rebuild_sorted_with_spill_bytes(txn, &dbs, td.id, &idx_fields, None, db_spill, 256)?;
+
+                let dump = |sub: SubDbHandle| -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+                    let mut out = Vec::new();
+                    let mut cur = txn.cursor(sub)?;
+                    let mut step = cur.first()?;
+                    while let Some((k, v)) = step {
+                        out.push((k.into_owned(), v.into_owned()));
+                        step = cur.next()?;
+                    }
+                    Ok(out)
+                };
+                Ok((dump(db_ref)?, dump(db_inmem)?, dump(db_spill)?))
+            })
+            .expect("rebuild comparison")
+            .0;
+
+        assert!(!expected_kv.is_empty());
+        assert_eq!(inmem_kv, expected_kv, "in-memory rebuild_sorted must match apply_delta byte-for-byte");
+        assert_eq!(spilled_kv, expected_kv, "multi-run spilled rebuild_sorted must match apply_delta byte-for-byte");
     }
 }

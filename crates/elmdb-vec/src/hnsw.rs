@@ -2004,90 +2004,37 @@ struct MemHnswTxn {
     map: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
-struct MemHnswCursor<'a> {
-    entries: Vec<(&'a [u8], &'a [u8])>,
-    pos: Option<usize>,
-}
+/// Uninhabited cursor type for [`MemHnswTxn`] (HNSW insertion only performs point `get`/`put`/`del`).
+enum MemHnswCursor {}
 
-impl<'a> KvCursor<'a> for MemHnswCursor<'a> {
+impl<'a> KvCursor<'a> for MemHnswCursor {
     fn first(&mut self) -> std::result::Result<Option<elmdb_storage::KvEntry<'a>>, StorageError> {
-        if self.entries.is_empty() {
-            self.pos = None;
-            Ok(None)
-        } else {
-            self.pos = Some(0);
-            let (k, v) = self.entries[0];
-            Ok(Some((std::borrow::Cow::Borrowed(k), std::borrow::Cow::Borrowed(v))))
-        }
+        match *self {}
     }
 
     fn last(&mut self) -> std::result::Result<Option<elmdb_storage::KvEntry<'a>>, StorageError> {
-        if self.entries.is_empty() {
-            self.pos = None;
-            Ok(None)
-        } else {
-            let idx = self.entries.len() - 1;
-            self.pos = Some(idx);
-            let (k, v) = self.entries[idx];
-            Ok(Some((std::borrow::Cow::Borrowed(k), std::borrow::Cow::Borrowed(v))))
-        }
+        match *self {}
     }
 
-    fn seek_ge(&mut self, key: &[u8]) -> std::result::Result<Option<elmdb_storage::KvEntry<'a>>, StorageError> {
-        let idx = self.entries.partition_point(|(k, _)| *k < key);
-        if idx >= self.entries.len() {
-            self.pos = None;
-            Ok(None)
-        } else {
-            self.pos = Some(idx);
-            let (k, v) = self.entries[idx];
-            Ok(Some((std::borrow::Cow::Borrowed(k), std::borrow::Cow::Borrowed(v))))
-        }
+    fn seek_ge(&mut self, _key: &[u8]) -> std::result::Result<Option<elmdb_storage::KvEntry<'a>>, StorageError> {
+        match *self {}
     }
 
-    fn seek_exact(&mut self, key: &[u8]) -> std::result::Result<Option<elmdb_storage::KvBytes<'a>>, StorageError> {
-        match self.entries.binary_search_by(|(k, _)| k.cmp(&key)) {
-            Ok(idx) => {
-                self.pos = Some(idx);
-                Ok(Some(std::borrow::Cow::Borrowed(self.entries[idx].1)))
-            }
-            Err(_) => {
-                self.pos = None;
-                Ok(None)
-            }
-        }
+    fn seek_exact(&mut self, _key: &[u8]) -> std::result::Result<Option<elmdb_storage::KvBytes<'a>>, StorageError> {
+        match *self {}
     }
 
     fn next(&mut self) -> std::result::Result<Option<elmdb_storage::KvEntry<'a>>, StorageError> {
-        let next = self.pos.map_or(0, |p| p + 1);
-        if next >= self.entries.len() {
-            self.pos = None;
-            Ok(None)
-        } else {
-            self.pos = Some(next);
-            let (k, v) = self.entries[next];
-            Ok(Some((std::borrow::Cow::Borrowed(k), std::borrow::Cow::Borrowed(v))))
-        }
+        match *self {}
     }
 
     fn prev(&mut self) -> std::result::Result<Option<elmdb_storage::KvEntry<'a>>, StorageError> {
-        let Some(p) = self.pos else {
-            return self.last();
-        };
-        if p == 0 {
-            self.pos = None;
-            Ok(None)
-        } else {
-            let idx = p - 1;
-            self.pos = Some(idx);
-            let (k, v) = self.entries[idx];
-            Ok(Some((std::borrow::Cow::Borrowed(k), std::borrow::Cow::Borrowed(v))))
-        }
+        match *self {}
     }
 }
 
 impl KvRead for MemHnswTxn {
-    type Cursor<'a> = MemHnswCursor<'a>;
+    type Cursor<'a> = MemHnswCursor;
 
     fn get(
         &self,
@@ -2098,7 +2045,7 @@ impl KvRead for MemHnswTxn {
     }
 
     fn cursor(&self, _db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
-        Ok(MemHnswCursor { entries: self.map.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect(), pos: None })
+        Err(StorageError::InvalidState("MemHnswTxn does not support cursor".to_owned()))
     }
 
     fn entries(&self, _db: SubDbHandle) -> std::result::Result<u64, StorageError> {
