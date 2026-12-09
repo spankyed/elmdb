@@ -4469,23 +4469,24 @@ fn write_commit_summary<S: KvStore, V: Vfs>(
 
     // Maintain O(1) entry count inside `commit_log` so count-based pruning retains the newest
     // `COMMIT_LOG_WINDOW` summaries even across hardwood's 2^32 epoch jumps.
-    let mut count = match txn.get(dbs.commit_log, TAG_COMMIT_SUMMARY_COUNT)? {
-        Some(bytes) if bytes.len() == 8 => u64::from_le_bytes(bytes.as_ref().try_into().expect("8")),
-        _ => {
-            let mut n = 0u64;
-            let mut cur = txn.cursor(dbs.commit_log)?;
-            let mut entry = cur.seek_ge(&[TAG_COMMIT_SUMMARY])?;
-            while let Some((k, _)) = entry {
-                if k.first() != Some(&TAG_COMMIT_SUMMARY) || k.len() != 9 {
-                    break;
+    let mut count =
+        match txn.get(dbs.commit_log, TAG_COMMIT_SUMMARY_COUNT)?.and_then(|b| <[u8; 8]>::try_from(b.as_ref()).ok()) {
+            Some(arr) => u64::from_le_bytes(arr),
+            None => {
+                let mut n = 0u64;
+                let mut cur = txn.cursor(dbs.commit_log)?;
+                let mut entry = cur.seek_ge(&[TAG_COMMIT_SUMMARY])?;
+                while let Some((k, _)) = entry {
+                    if k.first() != Some(&TAG_COMMIT_SUMMARY) || k.len() != 9 {
+                        break;
+                    }
+                    n = n.saturating_add(1);
+                    entry = cur.next()?;
                 }
-                n = n.saturating_add(1);
-                entry = cur.next()?;
+                // `already_exists` was checked before putting `sum_key`, which is now included in `n`.
+                n.saturating_sub(u64::from(!already_exists))
             }
-            // `already_exists` was checked before putting `sum_key`, which is now included in `n`.
-            n.saturating_sub(u64::from(!already_exists))
-        }
-    };
+        };
     if !already_exists {
         count = count.saturating_add(1);
     }
@@ -6688,5 +6689,44 @@ mod projected_read_tests {
         let k1_n3 = scan_adj_out_raw(&ro, &dbs, EntityKey(3), &[RelKindId(1)]).unwrap();
         assert_eq!(k1_n3.len(), 1);
         assert_eq!(k1_n3[0].0, EntityKey(104));
+        drop(ro);
+
+        // 3. `swap_index_slot_chunked` on a non-native-durability store (`SimKvStore`) must take
+        //    the single-txn `swap_index_slot` path (1 commit, not multiple chunk commits) even when
+        //    `chunk_size` is smaller than the entity count (kills `|| -> &&` on `has_native_durability`).
+        let raw_schema: RawSchema = serde_json::from_value(serde_json::json!({
+            "types": {
+                "Doc": {
+                    "fields": { "t": { "type": "string" } },
+                    "indexes": { "by_t": { "kind": "value", "fields": ["t"] } }
+                }
+            }
+        }))
+        .unwrap();
+        let (compiled, _) = eng.set_schema(&raw_schema).unwrap();
+        let ops: Vec<WireOp> = (0..5)
+            .map(|i| WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some(format!("d{i}")),
+                fields: vec![("t".into(), CanonicalValue::String(format!("v{i}")))],
+            })
+            .collect();
+        eng.execute_batch(&ops).unwrap();
+        let idx_id = compiled.indexes[0].id;
+        let txnid_before = eng.gate.store().last_txnid().unwrap();
+        eng.swap_index_slot_chunked(
+            idx_id,
+            2,
+            |_tx, _sc, _dbs, _def, _db| Ok(()),
+            |_tx, _sc, _dbs, _def, _db, _keys| Ok(()),
+            |_tx, _dbs, _id| Ok(()),
+        )
+        .unwrap();
+        let txnid_after = eng.gate.store().last_txnid().unwrap();
+        assert_eq!(
+            txnid_after - txnid_before,
+            1,
+            "non-native store must execute swap_index_slot_chunked in a single transaction",
+        );
     }
 }

@@ -2558,6 +2558,8 @@ impl KvStore for HardwoodKvStore {
     }
 
     fn roots_sha256(&self) -> Result<[u8; 32], StorageError> {
+        // mutant-skip: replace <impl KvStore for HardwoodKvStore>::roots_sha256 -> Result<\[u8; 32\], StorageError> with Ok\(\[0; 32\]\)
+        // Syntactically identical to the body: hardwood uses native journal durability rather than LMDB root-page hashes.
         Ok([0u8; 32])
     }
 

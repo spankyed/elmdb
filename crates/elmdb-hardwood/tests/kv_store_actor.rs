@@ -280,4 +280,19 @@ fn kv_store_actor_lazy_unit_precedence_poisoning_feed_prune_and_wake() {
 
     store_a.close();
     store_b.close();
+
+    // Read-only preflight classification: empty dir -> NoDatabase, legacy v2 LMDB dir -> WrongFormat,
+    // non-NotFound path error (child under regular file) -> Io rather than NoDatabase.
+    let empty_dir = tempfile::tempdir().expect("empty dir");
+    assert!(matches!(HardwoodKvStore::open(empty_dir.path(), true), Err(StorageError::NoDatabase(_))));
+
+    let legacy_dir = tempfile::tempdir().expect("legacy dir");
+    std::fs::write(legacy_dir.path().join("data.mdb"), b"not-hardwood").expect("write data.mdb");
+    assert!(matches!(HardwoodKvStore::open(legacy_dir.path(), true), Err(StorageError::WrongFormat(_))));
+
+    let not_a_dir_parent = tempfile::tempdir().expect("not-a-dir parent");
+    let regular_file = not_a_dir_parent.path().join("plain_file");
+    std::fs::write(&regular_file, b"x").expect("write regular file");
+    let err = HardwoodKvStore::open(regular_file.join("child"), true).expect_err("child of file must fail");
+    assert!(!matches!(err, StorageError::NoDatabase(_)), "non-NotFound path error must not map to NoDatabase: {err:?}");
 }

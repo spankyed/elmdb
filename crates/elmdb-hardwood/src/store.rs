@@ -205,7 +205,7 @@ fn preflight_journal_segments(dir: &Path, expected_db_id: [u8; 16]) -> Result<()
         };
         let mut buf = [0u8; HARDWOOD_JOURNAL_HEADER_BYTES];
         let total = read_prefix_from_reader(&mut file, &mut buf).map_err(HardwoodError::Io)?;
-        let is_unmade = total == 0 || buf[..total].iter().all(|&b| b == 0);
+        let is_unmade = buf[..total].iter().all(|&b| b == 0);
         if is_unmade && Some(expected_seg_num) == highest_num && saw_valid_earlier {
             // Unmade highest segment (crash-interrupted or live `Journal::make`) with a valid
             // earlier segment present: let `hardwood`'s recovery/join handle it.

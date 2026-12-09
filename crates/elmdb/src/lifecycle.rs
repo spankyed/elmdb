@@ -429,6 +429,10 @@ mod unit_tests {
         drop(held);
         rep_thread.join().unwrap();
         assert!(started.load(Ordering::SeqCst));
+        assert!(
+            !lc_rep.replacing.load(Ordering::SeqCst),
+            "ResetReplacing::drop must clear replacing after with_exclusive_replace returns",
+        );
         assert_eq!(*lc_rep.enter_op().unwrap(), 2);
     }
 }
