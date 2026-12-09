@@ -2697,5 +2697,27 @@ mod ring_budget_tests {
         let dirty_short = idx3.apply_cross_process_snapshot(&schema3, 20, 0, Some(vec![short_tail]));
         assert_eq!(dirty_short, vec![WatchId(9)]);
         assert_eq!(idx3.latest_seq(), 20);
+
+        // (f) Duplicate non-advancing `cp.seq == expected_prev` -> fails `cp.seq > expected_prev` -> full invalidation!
+        let dup_seq_tail = vec![
+            CrossProcCommitSummary {
+                seq: 21,
+                prev_seq: 20,
+                schema_epoch: schema3.epoch,
+                touched_types: vec![],
+                touched_rel_kinds: vec![],
+                touched_entities: None,
+            },
+            CrossProcCommitSummary {
+                seq: 21,
+                prev_seq: 21,
+                schema_epoch: schema3.epoch,
+                touched_types: vec![],
+                touched_rel_kinds: vec![],
+                touched_entities: None,
+            },
+        ];
+        let dirty_dup = idx3.apply_cross_process_snapshot(&schema3, 21, 0, Some(dup_seq_tail));
+        assert_eq!(dirty_dup, vec![WatchId(9)]);
     }
 }

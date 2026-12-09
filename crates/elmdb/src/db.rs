@@ -2477,7 +2477,7 @@ impl Database {
         let (ro, schema) = eng.begin_read_pinned()?;
         let dbs = eng.dbs();
         let txnid = ro.txnid();
-        let commit_seq = if txnid != 0 { txnid } else { read_commit_seq(&ro, &dbs)? };
+        let commit_seq = txnid;
         let freelist_pages = ro.freelist_pages()?;
         let mut type_counts = BTreeMap::new();
         for td in &schema.types {
@@ -4515,9 +4515,10 @@ mod tests {
         src_db.close().unwrap();
         db.replace_with(src_dir.path()).unwrap();
         assert!(db.get_row("from_src").unwrap().is_some());
-        // Multi-chunk value index rebuild (> 256 entities) verifies `swap_index_slot_chunked`
-        // visits all chunks and leaves `check()` clean.
-        let bulk: Vec<WireOp> = (0..260)
+        // Multi-chunk value index rebuild (exact 512 entities = 2 chunks of 256) verifies
+        // `swap_index_slot_chunked` executes via the chunked path (1 reserve + 2 chunks = 3 commits,
+        // not the 7-commit contended fallback or 4-commit off-by-one `>=` loop) and leaves `check()` clean.
+        let bulk: Vec<WireOp> = (0..511)
             .map(|i| WireOp::Create {
                 type_name: "Doc".into(),
                 external_id: Some(format!("bulk-{i:03}")),
@@ -4525,7 +4526,14 @@ mod tests {
             })
             .collect();
         db.execute_batch(&bulk).unwrap();
+        let seq_before_rebuild = elmdb_hardwood::seq_to_u64(db.store.committed().unwrap());
         db.rebuild(Some("by_title")).unwrap();
+        let seq_after_rebuild = elmdb_hardwood::seq_to_u64(db.store.committed().unwrap());
+        assert_eq!(
+            seq_after_rebuild - seq_before_rebuild,
+            3,
+            "512-entity chunked rebuild must take 1 reserve + 2 chunk commits (not fallback or off-by-one)",
+        );
         let chk = db.check(Some("by_title")).unwrap();
         assert!(chk.clean, "multi-chunk rebuild must leave index clean: {:?}", chk.mismatches);
         db2.close().unwrap();

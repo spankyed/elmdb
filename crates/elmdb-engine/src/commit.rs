@@ -1119,7 +1119,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                         return Err(err);
                     }
                 };
-                if cur_commit_seq != base_commit_seq || cur_schema_epoch != base_schema_epoch {
+                if (cur_commit_seq, cur_schema_epoch) != (base_commit_seq, base_schema_epoch) {
                     drop(txn);
                     recycle_staging(staging_slot);
                     break;
