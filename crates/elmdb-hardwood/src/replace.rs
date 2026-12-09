@@ -600,21 +600,16 @@ fn stream_tree_into_tx_load(snap: &mut Snap<'_>, tx: &mut Tx<'_>, tree: &[u8]) -
 fn collect_live_source_trees(snap: &mut Snap<'_>, extra_trees: &[&[u8]]) -> Result<Vec<Vec<u8>>, HardwoodError> {
     let mut names: BTreeSet<Vec<u8>> = BTreeSet::new();
     for &primary in PRIMARY_TREES {
-        if primary != TREE_FEED && primary != TREE_COMMIT_LOG {
-            names.insert(primary.to_vec());
-        }
+        names.insert(primary.to_vec());
     }
     for dyn_tree in read_manifest_snap(snap)? {
-        if dyn_tree.as_slice() != TREE_FEED && dyn_tree.as_slice() != TREE_COMMIT_LOG {
-            names.insert(dyn_tree);
-        }
+        names.insert(dyn_tree);
     }
     for &extra in extra_trees {
         validate_tree_name(extra)?;
-        if extra != TREE_FEED && extra != TREE_COMMIT_LOG {
-            names.insert(extra.to_vec());
-        }
+        names.insert(extra.to_vec());
     }
+    names.retain(|n| n.as_slice() != TREE_FEED && n.as_slice() != TREE_COMMIT_LOG);
 
     let mut live = Vec::new();
     for name in names {

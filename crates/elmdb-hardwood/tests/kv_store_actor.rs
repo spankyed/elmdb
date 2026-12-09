@@ -254,11 +254,39 @@ fn kv_store_actor_lazy_unit_precedence_poisoning_feed_prune_and_wake() {
     assert!(store_a.changes(head_before).expect("changes").is_some());
     assert!(store_a.off_found_elsewhere(sub_id));
 
-    // Backup, KvStore trait helpers (`pin_txnid`, `prepare_durable_pin*`, `sync_under_write`,
-    // `roots_sha256`, `map_size`, `page_size`, `copy_compacted`), & clear.
+    // Backup, KvStore trait helpers (`Debug`, `open_subdb_ro`, `pin_txnid`, `prepare_durable_pin*`,
+    // `sync_under_write`, `roots_sha256`, `map_size`, `page_size`, `copy_compacted`, `KvWrite::truncate`,
+    // `KvMut::delete_range`), & clear.
     {
+        assert!(format!("{store_a:?}").contains("HardwoodKvStore"));
+        let ro = store_a.begin_read().expect("begin_read");
+        assert!(store_a.open_subdb_ro(&ro, "does_not_exist", DbFlags::DEFAULT).expect("open_subdb_ro").is_none());
+        drop(ro);
+
+        let unsynced_seq = {
+            let mut tx = store_a.begin_write(()).expect("begin_write sync_under_write");
+            let tmp_db = KvWrite::open_subdb(&mut tx, "tmp_ops", DbFlags::DEFAULT).expect("open tmp_ops");
+            KvWrite::put(&mut tx, tmp_db, b"a", b"1").expect("put a");
+            KvWrite::put(&mut tx, tmp_db, b"b", b"2").expect("put b");
+            KvWrite::put(&mut tx, tmp_db, b"c", b"3").expect("put c");
+            let deleted = KvMut::delete_range(
+                &mut tx,
+                tmp_db,
+                std::ops::Bound::Included(b"a".as_slice()),
+                std::ops::Bound::Excluded(b"c".as_slice()),
+            )
+            .expect("delete_range");
+            assert_eq!(deleted, 2);
+            assert_eq!(tx.entries(tmp_db).expect("entries after delete_range"), 1);
+            KvWrite::truncate(&mut tx, tmp_db).expect("KvWrite::truncate");
+            assert_eq!(tx.entries(tmp_db).expect("entries after KvWrite::truncate"), 0);
+            let (rc, _) = tx.commit_raw().expect("commit tmp_ops");
+            u64_to_seq(rc.txnid)
+        };
+        assert_eq!(store_a.durable(unsynced_seq).expect("durable before sync_under_write"), Durability::NotYet);
         store_a.lock_map_write();
         store_a.sync_under_write(&()).expect("sync_under_write");
+        assert_eq!(store_a.durable(unsynced_seq).expect("durable after sync_under_write"), Durability::Durable);
         let w_tok = store_a.prepare_durable_pin_under_write(&()).expect("prepare_durable_pin_under_write");
         assert!(HardwoodKvStore::pin_txnid(&w_tok) > 1);
         store_a.lock_map_read();
@@ -266,7 +294,7 @@ fn kv_store_actor_lazy_unit_precedence_poisoning_feed_prune_and_wake() {
         assert_eq!(HardwoodKvStore::pin_txnid(&r_tok), HardwoodKvStore::pin_txnid(&w_tok));
         assert_eq!(HardwoodKvStore::pin_txnid(&42u64), 42);
         assert_eq!(store_a.roots_sha256().expect("roots_sha256"), [0u8; 32]);
-        assert!(store_a.map_size() > 0);
+        assert!(store_a.map_size() >= 4096);
         assert_eq!(store_a.page_size(), 4096);
     }
     let backup_dir = tempfile::tempdir().expect("backup dir");

@@ -1261,11 +1261,11 @@ fn finish_kv_file(writer: BufWriter<File>) -> Result<BufReader<File>> {
     Ok(BufReader::with_capacity(REBUILD_IO_BUF_BYTES, file))
 }
 
-struct KvFileIter {
-    reader: BufReader<File>,
+struct KvFileIter<R: std::io::Read = BufReader<File>> {
+    reader: R,
 }
 
-impl Iterator for KvFileIter {
+impl<R: std::io::Read> Iterator for KvFileIter<R> {
     type Item = std::result::Result<(Vec<u8>, Vec<u8>), StorageError>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -3015,5 +3015,16 @@ mod tests {
         assert!(!expected_kv.is_empty());
         assert_eq!(inmem_kv, expected_kv, "in-memory rebuild_sorted must match apply_delta byte-for-byte");
         assert_eq!(spilled_kv, expected_kv, "multi-run spilled rebuild_sorted must match apply_delta byte-for-byte");
+
+        // `KvFileIter::next` must surface non-UnexpectedEof IO errors as `Some(Err(StorageError::Io))`
+        // rather than silently terminating the iterator as EOF.
+        struct BrokenReader;
+        impl std::io::Read for BrokenReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "synthetic read failure"))
+            }
+        }
+        let mut bad_iter = KvFileIter { reader: BrokenReader };
+        assert!(matches!(bad_iter.next(), Some(Err(StorageError::Io(_)))));
     }
 }

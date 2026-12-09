@@ -1665,7 +1665,7 @@ impl HardwoodActorHandle {
     fn shutdown(&self, timeout: Option<Duration>) {
         let handle = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(join) = handle {
-            if timeout.is_some() && join.is_finished() {
+            if join.is_finished() {
                 self.cmd_queue.close();
                 return;
             }

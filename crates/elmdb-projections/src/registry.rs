@@ -295,10 +295,8 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
             let (_ro, schema) = engine.begin_read_pinned()?;
             match schema.index_by_id(index_id) {
                 Some(def) if self.find_external(&def.kind).is_none() => match def.kind {
-                    IndexKind::Text { .. } if engine.gate().store().has_native_durability() => {
-                        RebuildStrategy::TextSorted
-                    }
-                    IndexKind::Text { .. } | IndexKind::Trigram { .. } => RebuildStrategy::Chunked(64),
+                    IndexKind::Text { .. } => RebuildStrategy::TextSorted,
+                    IndexKind::Trigram { .. } => RebuildStrategy::Chunked(64),
                     IndexKind::Value { .. } | IndexKind::Order { .. } => RebuildStrategy::Chunked(256),
                     IndexKind::Rank { .. } | IndexKind::Vector { .. } => RebuildStrategy::SingleTxn,
                 },

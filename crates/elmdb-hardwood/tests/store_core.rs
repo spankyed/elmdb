@@ -651,4 +651,14 @@ fn preflight_allows_unmade_highest_journal_segment_and_rejects_unmade_middle_seg
         Err(e) => e,
     };
     assert!(matches!(err, HardwoodError::Corrupted(_)), "expected Corrupted, got {err:?}");
+
+    // 3. A corrupt non-zero highest segment alongside a valid earlier segment must fail closed
+    //    with Corrupted (kills `&& saw_valid_earlier` `&& -> ||`).
+    std::fs::remove_file(&seg2).expect("remove seg2");
+    std::fs::write(&seg1, b"not-a-valid-hardwood-journal-header").expect("corrupt highest segment");
+    let err_corrupt = match HardwoodStore::open_existing(dir.path()) {
+        Ok(_) => panic!("corrupt highest segment must fail with Corrupted"),
+        Err(e) => e,
+    };
+    assert!(matches!(err_corrupt, HardwoodError::Corrupted(_)), "expected Corrupted, got {err_corrupt:?}");
 }
