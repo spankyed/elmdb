@@ -2670,7 +2670,7 @@ impl Database {
                 // Skip unbounded `eng.sync()` when `close_at_exit` skipped draining active ops so
                 // `close_at_exit` remains strictly bounded by `timeout` (a clean `close_with_timeout`
                 // still shuts down the durability worker's final sync pass within budget).
-                let sync_res = if read_only || (!propagate_sync_err && in_self_txn) {
+                let sync_res = if read_only || in_self_txn {
                     Ok(())
                 } else if !propagate_sync_err {
                     if self.durability == DurabilityMode::Unsafe {
