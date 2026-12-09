@@ -3644,4 +3644,23 @@ mod phase3_hnsw_unit_tests {
             search_layer_beam_filtered_with_caps(&ro2, db2, &q, 0, 1, 3, 10, 100, Some(&allowed), true, true).unwrap();
         assert_eq!(cap_vis3[0].0, EntityKey(2), "inner visited.len() >= max_visits must break before 4: {cap_vis3:?}");
     }
+
+    #[test]
+    fn mem_hnsw_txn_kv_mut_contract() {
+        let mut txn = MemHnswTxn { map: BTreeMap::new() };
+        let db = SubDbHandle::from_raw(0);
+        assert!(txn.open_subdb("x", DbFlags::DEFAULT).is_err());
+        assert_eq!(txn.get(db, b"a").unwrap(), None);
+        assert!(txn.put_no_overwrite(db, b"a", b"1").unwrap());
+        assert!(!txn.put_no_overwrite(db, b"a", b"2").unwrap());
+        assert_eq!(txn.get(db, b"a").unwrap().as_deref(), Some(&b"1"[..]));
+        txn.put(db, b"a", b"3").unwrap();
+        assert_eq!(txn.get(db, b"a").unwrap().as_deref(), Some(&b"3"[..]));
+        assert!(txn.del(db, b"a").unwrap());
+        assert!(!txn.del(db, b"a").unwrap());
+        assert_eq!(txn.get(db, b"a").unwrap(), None);
+        txn.put(db, b"b", b"4").unwrap();
+        txn.truncate(db).unwrap();
+        assert!(txn.map.is_empty());
+    }
 }

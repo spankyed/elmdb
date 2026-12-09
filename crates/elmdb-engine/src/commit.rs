@@ -4658,7 +4658,7 @@ where
         prefix[1..9].copy_from_slice(&node.to_be_bytes());
         let mut entry = cur.seek_ge(&prefix)?;
         while let Some((k, v)) = entry {
-            if k.len() != 19 || !k.starts_with(&prefix) {
+            if k.len() != 19 || k[0] != tag || EntityKey::from_be_bytes(k[1..9].try_into().expect("8")) != node {
                 break;
             }
             if v.len() != 16 {
@@ -4681,7 +4681,11 @@ where
             prefix[9..11].copy_from_slice(&kind.0.to_be_bytes());
             let mut entry = cur.seek_ge(&prefix)?;
             while let Some((k, v)) = entry {
-                if k.len() != 19 || !k.starts_with(&prefix) {
+                if k.len() != 19
+                    || k[0] != tag
+                    || EntityKey::from_be_bytes(k[1..9].try_into().expect("8")) != node
+                    || u16::from_be_bytes(k[9..11].try_into().expect("2")) != kind.0
+                {
                     break;
                 }
                 if v.len() != 16 {
@@ -6584,5 +6588,89 @@ mod projected_read_tests {
         let mut s4 = s3.clone();
         s4.types.get_mut("Holder").unwrap().fields.get_mut("opt_b").unwrap().optional = false;
         assert_eq!(eng.set_schema(&s4).unwrap_err().code, ErrorCode::ValidationFailed);
+    }
+
+    #[test]
+    fn write_commit_summary_fallback_count_and_visit_adj_raw_prefix_bounds() {
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x77; 16]));
+        let clock = SimClock::new(1_700_000_000_000);
+        let (eng, _) =
+            Engine::open(store, vfs, clock, std::path::PathBuf::from("/sim-summary-adj"), DurabilityMode::Unsafe)
+                .unwrap();
+        let dbs = eng.dbs();
+
+        // 1. `write_commit_summary` fallback scan when `TAG_COMMIT_SUMMARY_COUNT` is absent with
+        //    existing 9-byte summary keys AND unrelated keys in `commit_log`.
+        {
+            let mut w = eng.gate.begin_write().unwrap();
+            let mk = |seq: u64| CrossProcCommitSummary {
+                seq,
+                prev_seq: seq - 1,
+                schema_epoch: 1,
+                touched_types: vec![],
+                touched_rel_kinds: vec![],
+                touched_entities: None,
+            };
+            write_commit_summary(&mut w, &dbs, mk(1)).unwrap();
+            write_commit_summary(&mut w, &dbs, mk(2)).unwrap();
+            // Add a short key with `TAG_COMMIT_SUMMARY` prefix (len != 9) + delete count key to
+            // force the fallback cursor scan and assert `count == 3` after writing seq 3.
+            w.put(dbs.commit_log, &[TAG_COMMIT_SUMMARY, 0xFF], b"badlen").unwrap();
+            w.del(dbs.commit_log, TAG_COMMIT_SUMMARY_COUNT).unwrap();
+            write_commit_summary(&mut w, &dbs, mk(3)).unwrap();
+            let raw_count = w.get(dbs.commit_log, TAG_COMMIT_SUMMARY_COUNT).unwrap().unwrap();
+            assert_eq!(u64::from_le_bytes(raw_count.as_ref().try_into().unwrap()), 3);
+            // Overwriting existing seq 3 does not increment count.
+            write_commit_summary(&mut w, &dbs, mk(3)).unwrap();
+            let raw_count2 = w.get(dbs.commit_log, TAG_COMMIT_SUMMARY_COUNT).unwrap().unwrap();
+            assert_eq!(u64::from_le_bytes(raw_count2.as_ref().try_into().unwrap()), 3);
+            w.commit().unwrap();
+        }
+
+        // 2. `visit_adj_raw_with_cursor` boundaries across tags, nodes, and rel kinds (both empty and filtered).
+        {
+            let mut w = eng.gate.begin_write().unwrap();
+            let put_adj =
+                |w: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>, tag: u8, node: u64, kind: u16, rel: u64, peer: u64| {
+                    let mut k = [0u8; 19];
+                    k[0] = tag;
+                    k[1..9].copy_from_slice(&node.to_be_bytes());
+                    k[9..11].copy_from_slice(&kind.to_be_bytes());
+                    k[11..19].copy_from_slice(&rel.to_be_bytes());
+                    let mut v = [0u8; 16];
+                    v[0..8].copy_from_slice(&peer.to_be_bytes());
+                    v[8..16].copy_from_slice(&1.5f64.to_le_bytes());
+                    w.put(dbs.adj, &k, &v).unwrap();
+                };
+            put_adj(&mut w, TAG_ADJ_OUT, 1, 1, 10, 100);
+            put_adj(&mut w, TAG_ADJ_OUT, 1, 2, 11, 101);
+            put_adj(&mut w, TAG_ADJ_OUT, 2, 1, 12, 102);
+            put_adj(&mut w, TAG_ADJ_IN, 1, 1, 13, 103);
+            // Short key after node 1's entries (len != 19).
+            let mut short_k = [0u8; 12];
+            short_k[0] = TAG_ADJ_OUT;
+            short_k[1..9].copy_from_slice(&1u64.to_be_bytes());
+            short_k[9..11].copy_from_slice(&3u16.to_be_bytes());
+            w.put(dbs.adj, &short_k, &[0u8; 16]).unwrap();
+            w.commit().unwrap();
+        }
+        let ro = eng.gate.begin_read().unwrap();
+        let all_n1 = scan_adj_out_raw(&ro, &dbs, EntityKey(1), &[]).unwrap();
+        assert_eq!(all_n1.len(), 2);
+        assert_eq!(all_n1[0].0, EntityKey(100));
+        assert_eq!(all_n1[1].0, EntityKey(101));
+        let k1_n1 = scan_adj_out_raw(&ro, &dbs, EntityKey(1), &[RelKindId(1)]).unwrap();
+        assert_eq!(k1_n1.len(), 1);
+        assert_eq!(k1_n1[0].0, EntityKey(100));
+        let k2_n1 = scan_adj_out_raw(&ro, &dbs, EntityKey(1), &[RelKindId(2)]).unwrap();
+        assert_eq!(k2_n1.len(), 1);
+        assert_eq!(k2_n1[0].0, EntityKey(101));
+        let in_n1 = scan_adj_in_raw(&ro, &dbs, EntityKey(1), &[RelKindId(1)]).unwrap();
+        assert_eq!(in_n1.len(), 1);
+        assert_eq!(in_n1[0].0, EntityKey(103));
+        let all_n2 = scan_adj_out_raw(&ro, &dbs, EntityKey(2), &[]).unwrap();
+        assert_eq!(all_n2.len(), 1);
+        assert_eq!(all_n2[0].0, EntityKey(102));
     }
 }

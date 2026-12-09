@@ -3000,16 +3000,13 @@ fn finalize_hardwood_feed_and_cursors(
     let mut destroyed_keys: FxHashSet<EntityKey> = FxHashSet::default();
 
     for d in ctx.entity_deltas() {
-        if d.before.is_none() && d.after.is_none() {
+        let Some(row) = d.after.as_ref().or(d.before.as_ref()) else {
             continue;
-        }
+        };
         let destroyed = d.after.is_none();
         if destroyed {
             destroyed_keys.insert(d.key);
         }
-        let Some(row) = d.after.as_ref().or(d.before.as_ref()) else {
-            continue;
-        };
         if let Some(tdef) = schema.type_by_id(d.type_id) {
             entries.push(FeedDeltaEntry {
                 entity_id: row.header.ext_id.clone(),
@@ -3022,7 +3019,6 @@ fn finalize_hardwood_feed_and_cursors(
     let edge_endpoints: Vec<EntityKey> = ctx
         .edge_deltas()
         .into_iter()
-        .filter(|e| e.before.is_some() || e.after.is_some())
         .filter_map(|e| e.after.as_ref().or(e.before.as_ref()))
         .flat_map(|edge| [edge.src, edge.dst])
         .collect();
@@ -4369,5 +4365,181 @@ mod tests {
         assert!(ticks > 0);
         assert!(!db.drive_background_work(64).unwrap());
         db.close().unwrap();
+    }
+
+    #[test]
+    fn hardwood_feed_cursors_elsewhere_replace_and_close_at_exit_contract() {
+        use elmdb_hardwood::{CursorPassTarget, CursorPositionTarget, Seq};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        let schema_json = serde_json::json!({
+            "types": {
+                "Doc": { "fields": { "title": { "type": "string" } } }
+            },
+            "relations": {
+                "refs": { "from": "Doc", "to": "Doc" }
+            }
+        });
+        let schema: Schema = serde_json::from_value(schema_json).unwrap();
+        db.set_schema(&schema).unwrap();
+
+        // 1. Feed entries across create, update, link/unlink (living endpoint), and destroy (destroyed endpoint skipped).
+        let r1 = db
+            .execute_batch(&[
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("d1".into()),
+                    fields: vec![("title".into(), CanonicalValue::String("one".into()))],
+                },
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("d2".into()),
+                    fields: vec![("title".into(), CanonicalValue::String("two".into()))],
+                },
+            ])
+            .unwrap();
+        let c1 = db.changed_since(&["Doc"], &ChangedPosition::at(Seq::NONE), 64).unwrap();
+        assert_eq!(c1.ids, vec!["d1", "d2"]);
+        assert!(c1.destroyed.is_empty());
+        assert!(c1.done);
+
+        // Link d1 -> d2 touches both living endpoints; destroy d2 + unlink records d2 destroyed and d1 living.
+        db.execute_batch(&[WireOp::Link {
+            source: EntityTarget::ExternalId("d1".into()),
+            rel_kind: "refs".into(),
+            target: EntityTarget::ExternalId("d2".into()),
+            weight: None,
+            info: None,
+        }])
+        .unwrap();
+        let c2 = db.changed_since(&["Doc"], &c1.next, 64).unwrap();
+        assert_eq!(c2.ids, vec!["d1", "d2"]);
+
+        db.execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("d2".into()) }]).unwrap();
+        let c3 = db.changed_since(&["Doc"], &c2.next, 64).unwrap();
+        assert_eq!(c3.ids, vec!["d1"]);
+        assert_eq!(c3.destroyed, vec!["d2"]);
+
+        // 2. Durability queries + wait_durable_async settle.
+        assert_eq!(db.durable(r1.commit_seq).unwrap(), Durability::Durable);
+        let (tx_d, rx_d) = std::sync::mpsc::channel();
+        db.wait_durable_async(
+            r1.commit_seq,
+            Box::new(move |res| {
+                let _ = tx_d.send(res);
+            }),
+        );
+        assert_eq!(rx_d.recv().unwrap().unwrap(), Durability::Durable);
+
+        // 3. Cursors: read_cursor, advance_cursor (error outside txn, RYOW inside txn, prune), reset_cursor (in-txn & standalone).
+        assert!(db.read_cursor("idx").unwrap().is_none());
+        assert!(!db.reset_cursor("idx").unwrap());
+        let spec = CursorAdvanceSpec {
+            position: CursorPositionTarget::Concrete(c3.next.clone()),
+            pass: CursorPassTarget::None,
+            version: 1,
+        };
+        assert_eq!(db.advance_cursor("idx", None, &spec).unwrap_err().code, ErrorCode::InvalidArgument);
+
+        db.transact_scoped(TransactOptions::default(), || {
+            // Inside txn: changed_since bounded at read_seq, read_cursor RYOW, advance_cursor + reset_cursor.
+            let in_tx_changes = db.changed_since(&["Doc"], &ChangedPosition::at(Seq::NONE), 64)?;
+            assert!(in_tx_changes.ids.contains(&"d1".to_owned()));
+            let cur = db.advance_cursor("idx", None, &spec)?;
+            assert_eq!(cur.version, 1);
+            assert_eq!(db.read_cursor("idx")?.unwrap().rev, cur.rev);
+            assert!(!db.reset_cursor("missing_cursor")?);
+            Ok(())
+        })
+        .unwrap();
+        assert!(db.read_cursor("idx").unwrap().is_some());
+
+        db.transact_scoped(TransactOptions::default(), || {
+            assert!(db.reset_cursor("idx")?);
+            assert!(db.read_cursor("idx")?.is_none());
+            Ok(())
+        })
+        .unwrap();
+        assert!(db.read_cursor("idx").unwrap().is_none());
+
+        db.transact_scoped(TransactOptions::default(), || {
+            db.advance_cursor("idx2", None, &spec)?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(db.reset_cursor("idx2").unwrap());
+        assert!(!db.reset_cursor("idx2").unwrap());
+
+        // 4. External change listener + changed_elsewhere + replace_with / clear / reset / replaced_elsewhere / adopt_replacement.
+        let db2 = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        let hits = Arc::new(StdAtomicU64::new(0));
+        let hits_cb = Arc::clone(&hits);
+        let listener_id = db2
+            .on_found_elsewhere(Arc::new(move |_| {
+                hits_cb.fetch_add(1, Ordering::SeqCst);
+            }))
+            .unwrap();
+        assert!(!db2.changed_elsewhere().unwrap());
+        db.execute_batch(&[WireOp::Patch {
+            target: EntityTarget::ExternalId("d1".into()),
+            fields: vec![("title".into(), CanonicalValue::String("updated".into()))],
+        }])
+        .unwrap();
+        assert!(db2.changed_elsewhere().unwrap());
+        assert!(!db2.changed_elsewhere().unwrap());
+        assert!(db2.off_found_elsewhere(listener_id));
+        assert!(!db2.off_found_elsewhere(listener_id));
+
+        assert_eq!(db2.replaced_elsewhere().unwrap(), None);
+        db.reset().unwrap();
+        let epoch = db2.replaced_elsewhere().unwrap().expect("reset bumps replacement epoch");
+        assert!(!db2.adopt_replacement(epoch + 99).unwrap());
+        assert!(db2.adopt_replacement(epoch).unwrap());
+        assert_eq!(db2.replaced_elsewhere().unwrap(), None);
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let src_db = Database::open(src_dir.path(), OpenOptions::default()).unwrap();
+        src_db.set_schema(&schema).unwrap();
+        src_db
+            .execute_batch(&[WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("from_src".into()),
+                fields: vec![("title".into(), CanonicalValue::String("src".into()))],
+            }])
+            .unwrap();
+        src_db.close().unwrap();
+        db.replace_with(src_dir.path()).unwrap();
+        assert!(db.get_row("from_src").unwrap().is_some());
+        db2.close().unwrap();
+
+        // 5. `wait_durable_async` after close reports Closed, and `close()` vs `close_at_exit()`
+        //    distinguish `propagate_sync_err`: when the actor thread is already stopped, `close()`
+        //    goes through `eng.sync()` and errors, while `close_at_exit()` falls back to direct sync.
+        db.close().unwrap();
+        let (tx_c, rx_c) = std::sync::mpsc::channel();
+        db.wait_durable_async(
+            0,
+            Box::new(move |res| {
+                let _ = tx_c.send(res);
+            }),
+        );
+        assert!(matches!(rx_c.recv().unwrap(), Err(HardwoodError::Closed)));
+
+        let dir_close = tempfile::tempdir().unwrap();
+        let db_err =
+            Database::open(dir_close.path(), OpenOptions { durability: DurabilityMode::Grouped, ..Default::default() })
+                .unwrap();
+        db_err.store.close_with_timeout(None);
+        assert!(db_err.close().is_err(), "close() must propagate eng.sync() failure when actor is closed");
+
+        let dir_exit = tempfile::tempdir().unwrap();
+        let db_exit =
+            Database::open(dir_exit.path(), OpenOptions { durability: DurabilityMode::Grouped, ..Default::default() })
+                .unwrap();
+        db_exit.store.close_with_timeout(None);
+        db_exit
+            .close_at_exit(Duration::from_millis(500))
+            .expect("close_at_exit() must use sync_at_exit fallback when actor is closed");
     }
 }

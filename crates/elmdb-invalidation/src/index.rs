@@ -2649,5 +2649,56 @@ mod ring_budget_tests {
         .unwrap();
         let caught = idx2.catch_up_cross_process(&eng).unwrap();
         assert_eq!(caught, vec![WatchId(7)]);
+
+        // 6. Empty `tail` branches in `apply_cross_process_snapshot`:
+        //    (a) `tip_seq > latest_seq` with empty summaries -> fail-safe full invalidation!
+        //    (b) `tip_seq == latest_seq` with schema epoch bump -> schema invalidation without gap!
+        //    (c) `tip_seq < latest_seq` with empty summaries -> no-op (does not regress latest_seq)!
+        //    (d) Non-contiguous `tail` (prev_seq mismatch or tail.last().seq != tip_seq) -> full invalidation!
+        let mut idx3 = InvalidationIndex::new(10, schema2.epoch);
+        let mut rs3 = ReadSet::default();
+        rs3.type_scans.insert(tid);
+        let _ = idx3.register_after_read(WatchId(9), 10, schema2.epoch, &rs3, &schema2);
+
+        // (c) tip_seq < latest_seq with same epoch and empty summaries -> empty dirty, seq unchanged.
+        let dirty_stale = idx3.apply_cross_process_snapshot(&schema2, 5, 0, Some(vec![]));
+        assert!(dirty_stale.is_empty());
+        assert_eq!(idx3.latest_seq(), 10);
+
+        // (a) tip_seq > latest_seq with empty summaries -> full invalidation and latest_seq advances!
+        let dirty_gap = idx3.apply_cross_process_snapshot(&schema2, 15, 0, Some(vec![]));
+        assert_eq!(dirty_gap, vec![WatchId(9)]);
+        assert_eq!(idx3.latest_seq(), 15);
+
+        // (b) tip_seq == latest_seq with bumped schema_epoch -> schema-change invalidation!
+        let dirty_schema = idx3.apply_cross_process_snapshot(&schema3, 15, 0, Some(vec![]));
+        assert_eq!(dirty_schema, vec![WatchId(9)]);
+        assert_eq!(idx3.latest_schema_epoch, schema3.epoch);
+
+        // (d) Non-contiguous `prev_seq` -> full invalidation!
+        let bad_prev = CrossProcCommitSummary {
+            seq: 17,
+            prev_seq: 16, // expected 15!
+            schema_epoch: schema3.epoch,
+            touched_types: vec![],
+            touched_rel_kinds: vec![],
+            touched_entities: None,
+        };
+        let dirty_bad_prev = idx3.apply_cross_process_snapshot(&schema3, 17, 0, Some(vec![bad_prev]));
+        assert_eq!(dirty_bad_prev, vec![WatchId(9)]);
+        assert_eq!(idx3.latest_seq(), 17);
+
+        // (e) `tail.last().seq != tip_seq` -> full invalidation!
+        let short_tail = CrossProcCommitSummary {
+            seq: 18,
+            prev_seq: 17,
+            schema_epoch: schema3.epoch,
+            touched_types: vec![],
+            touched_rel_kinds: vec![],
+            touched_entities: None,
+        };
+        let dirty_short = idx3.apply_cross_process_snapshot(&schema3, 20, 0, Some(vec![short_tail]));
+        assert_eq!(dirty_short, vec![WatchId(9)]);
+        assert_eq!(idx3.latest_seq(), 20);
     }
 }

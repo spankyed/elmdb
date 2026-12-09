@@ -190,19 +190,26 @@ fn text_rebuild(fixture: support::Fixture) -> support::Fixture {
     fixture
 }
 
+// Defined outside `#[library_benchmark] fn export` so the closure passed to generic `visit_primary`
+// does not live inside `__gungraun_wrapper_mod` (which would otherwise match Callgrind's default
+// `--toggle-collect=*::__gungraun_wrapper_mod::*` and toggle collection OFF for `visit_primary`).
+#[cfg(target_os = "linux")]
+fn run_export(db: &elmdb::Database) -> usize {
+    let mut count = 0usize;
+    db.visit_primary(|record| {
+        black_box(record);
+        count += 1;
+        Ok(())
+    })
+    .unwrap();
+    count
+}
+
 #[cfg(target_os = "linux")]
 #[library_benchmark]
 #[bench::rows(setup = fixture)]
 fn export(fixture: support::Fixture) -> (support::Fixture, usize) {
-    let mut count = 0usize;
-    fixture
-        .db
-        .visit_primary(|record| {
-            black_box(record);
-            count += 1;
-            Ok(())
-        })
-        .unwrap();
+    let count = run_export(&fixture.db);
     (fixture, black_box(count))
 }
 
