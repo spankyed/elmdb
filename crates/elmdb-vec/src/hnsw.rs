@@ -2004,32 +2004,32 @@ struct MemHnswTxn {
     map: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
-/// Uninhabited cursor type for [`MemHnswTxn`] (HNSW insertion only performs point `get`/`put`/`del`).
-enum MemHnswCursor {}
+/// Unsupported cursor stub for [`MemHnswTxn`] (HNSW insertion only performs point `get`/`put`/`del`).
+struct MemHnswCursor;
 
 impl<'a> KvCursor<'a> for MemHnswCursor {
     fn first(&mut self) -> std::result::Result<Option<elmdb_storage::KvEntry<'a>>, StorageError> {
-        match *self {}
+        Err(StorageError::InvalidState("MemHnswTxn does not support cursor".to_owned()))
     }
 
     fn last(&mut self) -> std::result::Result<Option<elmdb_storage::KvEntry<'a>>, StorageError> {
-        match *self {}
+        Err(StorageError::InvalidState("MemHnswTxn does not support cursor".to_owned()))
     }
 
     fn seek_ge(&mut self, _key: &[u8]) -> std::result::Result<Option<elmdb_storage::KvEntry<'a>>, StorageError> {
-        match *self {}
+        Err(StorageError::InvalidState("MemHnswTxn does not support cursor".to_owned()))
     }
 
     fn seek_exact(&mut self, _key: &[u8]) -> std::result::Result<Option<elmdb_storage::KvBytes<'a>>, StorageError> {
-        match *self {}
+        Err(StorageError::InvalidState("MemHnswTxn does not support cursor".to_owned()))
     }
 
     fn next(&mut self) -> std::result::Result<Option<elmdb_storage::KvEntry<'a>>, StorageError> {
-        match *self {}
+        Err(StorageError::InvalidState("MemHnswTxn does not support cursor".to_owned()))
     }
 
     fn prev(&mut self) -> std::result::Result<Option<elmdb_storage::KvEntry<'a>>, StorageError> {
-        match *self {}
+        Err(StorageError::InvalidState("MemHnswTxn does not support cursor".to_owned()))
     }
 }
 
@@ -3650,9 +3650,14 @@ mod phase3_hnsw_unit_tests {
         let mut txn = MemHnswTxn { map: BTreeMap::new() };
         let db = SubDbHandle::from_raw(0);
         assert!(txn.open_subdb("x", DbFlags::DEFAULT).is_err());
+        assert!(txn.cursor(db).is_err());
+        assert_eq!(txn.open_subdb_existing("x", DbFlags::DEFAULT).unwrap(), None);
+        assert_eq!(txn.txnid(), 0);
+        assert_eq!(txn.entries(db).unwrap(), 0);
         assert_eq!(txn.get(db, b"a").unwrap(), None);
         assert!(txn.put_no_overwrite(db, b"a", b"1").unwrap());
         assert!(!txn.put_no_overwrite(db, b"a", b"2").unwrap());
+        assert_eq!(txn.entries(db).unwrap(), 1);
         assert_eq!(txn.get(db, b"a").unwrap().as_deref(), Some(&b"1"[..]));
         txn.put(db, b"a", b"3").unwrap();
         assert_eq!(txn.get(db, b"a").unwrap().as_deref(), Some(&b"3"[..]));
@@ -3662,5 +3667,12 @@ mod phase3_hnsw_unit_tests {
         txn.put(db, b"b", b"4").unwrap();
         txn.truncate(db).unwrap();
         assert!(txn.map.is_empty());
+        let mut cur = MemHnswCursor;
+        assert!(cur.first().is_err());
+        assert!(cur.last().is_err());
+        assert!(cur.seek_ge(b"a").is_err());
+        assert!(cur.seek_exact(b"a").is_err());
+        assert!(cur.next().is_err());
+        assert!(cur.prev().is_err());
     }
 }

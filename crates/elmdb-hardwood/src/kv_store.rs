@@ -56,11 +56,13 @@ impl<T> Queue<T> {
     }
 
     fn send(&self, item: T) -> Result<(), StorageError> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.closed {
-            return Err(StorageError::Closed);
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed {
+                return Err(StorageError::Closed);
+            }
+            guard.items.push_back(item);
         }
-        guard.items.push_back(item);
         self.cv.notify_one();
         Ok(())
     }
@@ -79,26 +81,32 @@ impl<T> Queue<T> {
     }
 
     fn send_and_close(&self, item: T) -> bool {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.closed {
-            return false;
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed {
+                return false;
+            }
+            guard.items.push_back(item);
+            guard.closed = true;
         }
-        guard.items.push_back(item);
-        guard.closed = true;
         self.cv.notify_all();
         true
     }
 
     fn close(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.closed = true;
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+        }
         self.cv.notify_all();
     }
 
     fn close_and_drain(&self) -> Vec<T> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.closed = true;
-        let drained: Vec<T> = guard.items.drain(..).collect();
+        let drained: Vec<T> = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            guard.items.drain(..).collect()
+        };
         self.cv.notify_all();
         drained
     }
@@ -131,9 +139,11 @@ fn oneshot<T>() -> (ReplyTx<T>, ReplyRx<T>) {
 
 impl<T> ReplyTx<T> {
     fn send(mut self, val: T) {
-        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.value = Some(val);
-        guard.closed = true;
+        {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.value = Some(val);
+            guard.closed = true;
+        }
         self.inner.cv.notify_one();
         self.sent = true;
     }
@@ -142,8 +152,10 @@ impl<T> ReplyTx<T> {
 impl<T> Drop for ReplyTx<T> {
     fn drop(&mut self) {
         if !self.sent {
-            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.closed = true;
+            {
+                let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.closed = true;
+            }
             self.inner.cv.notify_one();
         }
     }

@@ -55,12 +55,11 @@ impl<T> Drop for LifecycleGuard<'_, T> {
         // `mdb_env_close()` is guaranteed to complete before `close()` returns!
         drop(self.handle.take());
         let prev = self.lifecycle.active_ops.fetch_sub(1, Ordering::SeqCst);
+        let draining = self.lifecycle.closed.load(Ordering::SeqCst) || self.lifecycle.replacing.load(Ordering::SeqCst);
         // mutant-skip: replace && with \|\| in <impl Drop for LifecycleGuard
-        // Fast-path lock avoidance: waking `drain_cv` spuriously when `prev != 1` or `!closed` is
-        // observationally identical because `close()` loops re-checking `active_ops == 0`.
-        if prev == 1
-            && (self.lifecycle.closed.load(Ordering::SeqCst) || self.lifecycle.replacing.load(Ordering::SeqCst))
-        {
+        // Fast-path lock avoidance: waking `drain_cv` spuriously when `prev != 1` or `!draining` is
+        // observationally identical because `close()` / `replace()` loops re-check `active_ops == 0`.
+        if prev == 1 && draining {
             let _lock = self.lifecycle.drain_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             self.lifecycle.drain_cv.notify_all();
         }

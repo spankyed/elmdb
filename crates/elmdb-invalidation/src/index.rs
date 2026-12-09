@@ -1264,11 +1264,8 @@ impl InvalidationIndex {
         let tail: Vec<CrossProcCommitSummary> = summaries.into_iter().filter(|cp| cp.seq > self.latest_seq).collect();
 
         if tail.is_empty() {
-            if tip_seq > self.latest_seq {
-                // Missing commit_log entries between `self.latest_seq` and `tip_seq` -> fail strictly safe!
-                self.record_full_invalidation(tip_seq.max(self.latest_seq), tip_maint, tip_epoch);
-                return self.all_watch_ids();
-            }
+            // Either `tip_seq > self.latest_seq` (missing `commit_log` entries) or `tip_epoch > self.latest_schema_epoch`:
+            // fail strictly safe with a full invalidation.
             return self.notify_schema_change_at_maint(tip_seq.max(self.latest_seq), tip_epoch, tip_maint);
         }
 

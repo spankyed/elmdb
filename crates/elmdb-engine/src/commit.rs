@@ -4158,11 +4158,11 @@ fn finish_open_under_write_lock<S: KvStore, V: Vfs>(
     txn.put(dbs.meta, META_MAINT_SEQ_KEY, &0u64.to_le_bytes())?;
     txn.commit()?;
     if gate.mode() != elmdb_storage::DurabilityMode::Unsafe
-        && (!gate.store().has_native_durability() || gate.mode() == elmdb_storage::DurabilityMode::Strict)
+        && !gate.store().has_native_durability()
         && !gate.has_durable_seal()
     {
         // Seal the initial bootstrap commit in both Grouped and Strict modes so a
-        // fresh DB always has a verified `synced.v2` seal on disk immediately after open.
+        // fresh LMDB DB always has a verified `synced.v2` seal on disk immediately after open.
         gate.sync()?;
     }
     Ok((dbs, empty, fresh))
@@ -6646,12 +6646,15 @@ mod projected_read_tests {
             put_adj(&mut w, TAG_ADJ_OUT, 1, 1, 10, 100);
             put_adj(&mut w, TAG_ADJ_OUT, 1, 2, 11, 101);
             put_adj(&mut w, TAG_ADJ_OUT, 2, 1, 12, 102);
-            put_adj(&mut w, TAG_ADJ_IN, 1, 1, 13, 103);
-            // Short key after node 1's entries (len != 19).
+            put_adj(&mut w, TAG_ADJ_OUT, 3, 1, 14, 104);
+            put_adj(&mut w, TAG_ADJ_IN, 3, 1, 15, 105);
+            put_adj(&mut w, TAG_ADJ_IN, 4, 1, 16, 106);
+            // Short key immediately after (TAG_ADJ_OUT, 1, 2) with matching tag/node/kind so ONLY `k.len() != 19` triggers.
             let mut short_k = [0u8; 12];
             short_k[0] = TAG_ADJ_OUT;
             short_k[1..9].copy_from_slice(&1u64.to_be_bytes());
-            short_k[9..11].copy_from_slice(&3u16.to_be_bytes());
+            short_k[9..11].copy_from_slice(&2u16.to_be_bytes());
+            short_k[11] = 0xFF;
             w.put(dbs.adj, &short_k, &[0u8; 16]).unwrap();
             w.commit().unwrap();
         }
@@ -6666,11 +6669,21 @@ mod projected_read_tests {
         let k2_n1 = scan_adj_out_raw(&ro, &dbs, EntityKey(1), &[RelKindId(2)]).unwrap();
         assert_eq!(k2_n1.len(), 1);
         assert_eq!(k2_n1[0].0, EntityKey(101));
-        let in_n1 = scan_adj_in_raw(&ro, &dbs, EntityKey(1), &[RelKindId(1)]).unwrap();
-        assert_eq!(in_n1.len(), 1);
-        assert_eq!(in_n1[0].0, EntityKey(103));
+        let in_n3 = scan_adj_in_raw(&ro, &dbs, EntityKey(3), &[RelKindId(1)]).unwrap();
+        assert_eq!(in_n3.len(), 1);
+        assert_eq!(in_n3[0].0, EntityKey(105));
+        // Node 2 -> Node 3 (only `node !=` differs) and Node 3 -> TAG_ADJ_IN Node 3 (only `k[0] != tag` differs).
         let all_n2 = scan_adj_out_raw(&ro, &dbs, EntityKey(2), &[]).unwrap();
         assert_eq!(all_n2.len(), 1);
         assert_eq!(all_n2[0].0, EntityKey(102));
+        let k1_n2 = scan_adj_out_raw(&ro, &dbs, EntityKey(2), &[RelKindId(1)]).unwrap();
+        assert_eq!(k1_n2.len(), 1);
+        assert_eq!(k1_n2[0].0, EntityKey(102));
+        let all_n3 = scan_adj_out_raw(&ro, &dbs, EntityKey(3), &[]).unwrap();
+        assert_eq!(all_n3.len(), 1);
+        assert_eq!(all_n3[0].0, EntityKey(104));
+        let k1_n3 = scan_adj_out_raw(&ro, &dbs, EntityKey(3), &[RelKindId(1)]).unwrap();
+        assert_eq!(k1_n3.len(), 1);
+        assert_eq!(k1_n3[0].0, EntityKey(104));
     }
 }

@@ -4367,6 +4367,7 @@ mod tests {
         db.close().unwrap();
     }
 
+    #[cfg(not(loom))]
     #[test]
     fn hardwood_feed_cursors_elsewhere_replace_and_close_at_exit_contract() {
         use elmdb_hardwood::{CursorPassTarget, CursorPositionTarget, Seq};
