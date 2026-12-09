@@ -937,6 +937,7 @@ mod store_unit_tests {
 
     impl Read for MockReader {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            assert!(!buf.is_empty(), "read_prefix_from_reader must stop once buffer is full");
             if self.steps.is_empty() {
                 return Ok(0);
             }

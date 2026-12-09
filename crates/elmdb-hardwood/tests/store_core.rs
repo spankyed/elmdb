@@ -620,3 +620,35 @@ fn wait_durable_and_worker_settle_committed_after_reopen_before_new_epoch_write(
     );
     reopened.close();
 }
+
+#[test]
+fn preflight_allows_unmade_highest_journal_segment_and_rejects_unmade_middle_segment() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let store = HardwoodStore::open(dir.path()).expect("open");
+        let ((), c1) = store
+            .write(|tx| {
+                tx.put(TREE_META, b"k", b"v")?;
+                Ok::<_, HardwoodError>(())
+            })
+            .expect("write");
+        store.wait_durable_strict(c1.seq).expect("sync");
+        store.close();
+    }
+
+    // 1. A 0-byte highest journal segment alongside a valid earlier segment must be tolerated.
+    let seg1 = dir.path().join("journal-0000000000000001");
+    std::fs::write(&seg1, b"").expect("create unmade highest segment");
+    let store_ok = HardwoodStore::open_existing(dir.path()).expect("unmade highest segment allowed");
+    store_ok.close();
+
+    // 2. A 0-byte non-highest segment (followed by a higher segment number) must fail closed with Corrupted.
+    let seg2 = dir.path().join("journal-0000000000000002");
+    std::fs::write(&seg1, b"").expect("recreate unmade middle segment");
+    std::fs::write(&seg2, b"").expect("create higher segment");
+    let err = match HardwoodStore::open_existing(dir.path()) {
+        Ok(_) => panic!("unmade non-highest segment must fail with Corrupted"),
+        Err(e) => e,
+    };
+    assert!(matches!(err, HardwoodError::Corrupted(_)), "expected Corrupted, got {err:?}");
+}

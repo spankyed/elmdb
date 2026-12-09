@@ -4558,5 +4558,34 @@ mod tests {
         db_exit
             .close_at_exit(Duration::from_millis(500))
             .expect("close_at_exit() must use sync_at_exit fallback when actor is closed");
+
+        // `close_at_exit()` swallows its own return error (`propagate_sync_err == false`) while
+        // recording the sync outcome for subsequent `close()` callers: on `Grouped` it must invoke
+        // `sync_at_exit` (recording an error when the closed actor's directory is gone), while on
+        // `Unsafe` it must skip `sync_at_exit` (recording `Ok(())`).
+        let dir_grouped_gone = tempfile::tempdir().unwrap();
+        let db_grouped_gone = Database::open(
+            dir_grouped_gone.path(),
+            OpenOptions { durability: DurabilityMode::Grouped, ..Default::default() },
+        )
+        .unwrap();
+        db_grouped_gone.store.close_with_timeout(None);
+        std::fs::remove_dir_all(dir_grouped_gone.path()).unwrap();
+        db_grouped_gone.close_at_exit(Duration::from_millis(500)).unwrap();
+        assert!(
+            db_grouped_gone.close().is_err(),
+            "close_at_exit() on Grouped mode must invoke sync_at_exit and record its error",
+        );
+
+        let dir_unsafe_gone = tempfile::tempdir().unwrap();
+        let db_unsafe_gone = Database::open(
+            dir_unsafe_gone.path(),
+            OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() },
+        )
+        .unwrap();
+        db_unsafe_gone.store.close_with_timeout(None);
+        std::fs::remove_dir_all(dir_unsafe_gone.path()).unwrap();
+        db_unsafe_gone.close_at_exit(Duration::from_millis(500)).unwrap();
+        db_unsafe_gone.close().expect("close_at_exit() on Unsafe mode must skip sync_at_exit");
     }
 }

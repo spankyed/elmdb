@@ -404,5 +404,31 @@ mod unit_tests {
                 "propagate_sync_err={propagate_sync_err}, read_only={read_only}"
             );
         }
+
+        // `with_exclusive_replace` must wait until all active `LifecycleGuard`s drop before
+        // running its callback and installing the replacement handle (kills `active_ops > 0` `> -> <`).
+        let lc_rep = Arc::new(DbLifecycle::new(1usize));
+        let held = lc_rep.enter_op().unwrap();
+        let started = Arc::new(elmdb_storage::locks::sync::AtomicBool::new(false));
+        let lc_rep_bg = Arc::clone(&lc_rep);
+        let started_bg = Arc::clone(&started);
+        let rep_thread = std::thread::spawn(move || {
+            lc_rep_bg
+                .with_exclusive_replace(|old| {
+                    assert_eq!(**old, 1);
+                    started_bg.store(true, Ordering::SeqCst);
+                    Ok((Some(2usize), ()))
+                })
+                .unwrap();
+        });
+        while !lc_rep.replacing.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!started.load(Ordering::SeqCst), "with_exclusive_replace must wait for active_ops == 0");
+        drop(held);
+        rep_thread.join().unwrap();
+        assert!(started.load(Ordering::SeqCst));
+        assert_eq!(*lc_rep.enter_op().unwrap(), 2);
     }
 }
