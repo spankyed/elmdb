@@ -18,8 +18,8 @@ use crate::durability::{DurabilityCallback, DurabilityWaitHandle, DurabilityWork
 use crate::error::HardwoodError;
 use crate::kv::SubDbRegistry;
 use crate::layout::{
-    HARDWOOD_MIN_PAGE_SIZE, HeaderCheck, META_REPLACEMENT_EPOCH, TREE_META, decode_meta_u64, encode_meta_u64,
-    seq_to_js_safe, validate_hardwood_data_header,
+    HARDWOOD_JOURNAL_HEADER_BYTES, HARDWOOD_MIN_PAGE_SIZE, HeaderCheck, META_REPLACEMENT_EPOCH, TREE_META,
+    decode_meta_u64, encode_meta_u64, seq_to_js_safe, validate_hardwood_data_header, validate_hardwood_journal_header,
 };
 use crate::wake::{
     ExternalChangeListener, ExternalChangePump, ExternalPollOutcome, LocalCommitGuard, changed_elsewhere_shared,
@@ -144,16 +144,77 @@ impl Drop for WriteActiveGuard {
 fn read_header_prefix(path: &Path) -> Result<Vec<u8>, HardwoodError> {
     let mut file = File::open(path)?;
     let mut buf = [0u8; HARDWOOD_MIN_PAGE_SIZE as usize];
-    let mut total = 0usize;
-    while total < buf.len() {
-        match file.read(&mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(HardwoodError::Io(err)),
-        }
-    }
+    let total = read_prefix_from_reader(&mut file, &mut buf).map_err(HardwoodError::Io)?;
     Ok(buf[..total].to_vec())
+}
+
+/// Validates every `journal-<16 hex>` segment header in `dir` before calling `hardwood::Db::open`
+/// so corrupt segment headers or mismatched database IDs fail closed with `CORRUPTED` without
+/// `hardwood` creating `own-*.new` session files on disk (`api-decisions.md` §4).
+///
+/// Mirrors `hardwood::Journal::listed`:
+/// - Matches 16-char ASCII hex suffixes case-insensitively (`u64::from_str_radix(hex, 16)`).
+/// - Ignores `NotFound` if a live peer trims an old segment concurrently.
+/// - Maps broken symlinks on journal segments to `Corrupted` (not `NotADatabase`).
+/// - Tolerates an unmade (0-byte or all-zero) highest segment when at least one earlier valid
+///   segment exists (matching crash-interrupted or live concurrent `Journal::make`).
+fn preflight_journal_segments(dir: &Path, expected_db_id: [u8; 16]) -> Result<(), HardwoodError> {
+    let entries = std::fs::read_dir(dir)?;
+    let mut segments: Vec<(u64, String, PathBuf)> = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        let Some(hex_part) = name_str.strip_prefix("journal-") else {
+            continue;
+        };
+        if hex_part.len() != 16 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Ok(expected_seg_num) = u64::from_str_radix(hex_part, 16) else {
+            continue;
+        };
+        segments.push((expected_seg_num, name_str.to_owned(), entry.path()));
+    }
+    segments.sort_by_key(|(num, _, _)| *num);
+
+    let highest_num = segments.last().map(|(num, _, _)| *num);
+    let mut saw_valid_earlier = false;
+
+    for (expected_seg_num, name_str, path) in segments {
+        let meta = match inspect_entry(&path) {
+            Ok(Some(meta)) => meta,
+            Ok(None) => continue,
+            Err(HardwoodError::NotADatabase(msg)) => {
+                return Err(HardwoodError::Corrupted(format!("journal segment {msg}")));
+            }
+            Err(err) => return Err(err),
+        };
+        if !meta.is_file() {
+            return Err(HardwoodError::Corrupted(format!(
+                "journal segment '{}' is not a regular file",
+                path.display()
+            )));
+        }
+        let mut file = match File::open(&path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(HardwoodError::Io(err)),
+        };
+        let mut buf = [0u8; HARDWOOD_JOURNAL_HEADER_BYTES];
+        let total = read_prefix_from_reader(&mut file, &mut buf).map_err(HardwoodError::Io)?;
+        let is_unmade = buf[..total].iter().all(|&b| b == 0);
+        if is_unmade && Some(expected_seg_num) == highest_num && saw_valid_earlier {
+            // Unmade highest segment (crash-interrupted or live `Journal::make`) with a valid
+            // earlier segment present: let `hardwood`'s recovery/join handle it.
+            continue;
+        }
+        validate_hardwood_journal_header(&buf[..total], expected_db_id, expected_seg_num, &name_str)?;
+        saw_valid_earlier = true;
+    }
+    Ok(())
 }
 
 /// Uses `symlink_metadata` / `metadata` so `EACCES` and broken symlinks are never swallowed by `Path::exists()`.
@@ -255,7 +316,10 @@ fn preflight_open_dir(dir: &Path, mode: OpenMode) -> Result<bool, HardwoodError>
             }
             let prefix = read_header_prefix(&data_path)?;
             match validate_hardwood_data_header(&prefix) {
-                HeaderCheck::Valid => Ok(false),
+                HeaderCheck::Valid(db_id) => {
+                    preflight_journal_segments(dir, db_id)?;
+                    Ok(false)
+                }
                 HeaderCheck::NotYetMade => {
                     if inspect_entry(&lmdb_path)?.is_some() {
                         return Err(HardwoodError::WrongFormat(format!(
@@ -319,13 +383,22 @@ impl HardwoodStore {
 
     /// Opens a `hardwood` database in `dir` under an explicit [`OpenMode`].
     pub fn open_with_mode(dir: impl AsRef<Path>, mode: OpenMode) -> Result<Self, HardwoodError> {
+        Self::open_with_mode_and_options(dir, mode, hardwood::Options::default())
+    }
+
+    /// Opens a `hardwood` database in `dir` under an explicit [`OpenMode`] and [`hardwood::Options`].
+    pub fn open_with_mode_and_options(
+        dir: impl AsRef<Path>,
+        mode: OpenMode,
+        options: hardwood::Options,
+    ) -> Result<Self, HardwoodError> {
         let dir_path = dir.as_ref();
         if let Ok(canon) = std::fs::canonicalize(dir_path) {
             check_path_not_in_write(&canon)?;
         }
         let created_dir = preflight_open_dir(dir_path, mode)?;
 
-        let db = match Db::open(dir_path) {
+        let db = match Db::open_with(dir_path, options) {
             Ok(db) => db,
             Err(err) => {
                 if created_dir {
@@ -563,39 +636,35 @@ impl HardwoodStore {
         Ok((val, commit, committed_epoch))
     }
 
-    /// Returns durability state of `seq` (`Durability::{Durable, NotYet, Lost}`) without
-    /// recovering a poisoned session (`apack-state#187` §4 Requirement 3).
-    ///
-    /// - Short-circuits `Seq::NONE` (empty initial database) to `Durability::Durable`.
-    /// - On `Poisoned`: returns `Ok(Durability::NotYet)` immediately — NEVER runs `Hold::recover()`
-    ///   (which replays and syncs) on the caller/JS thread; recovery is driven by `wait_durable` /
-    ///   the background durability worker.
-    /// - On `SnapshotExpired`: re-attaches via an `O(1)` no-op `db.read` (up to 3 retries) until
-    ///   `hardwood`'s `Db::durable` implements native non-recovering `Expired` re-attach. (Note: on
-    ///   pinned `hardwood` `82f2845`, if another process poisons the session in the narrow TOCTOU
-    ///   window between `Db::durable` returning `Expired` and `Db::read` attaching, `Hold::open`
-    ///   may still recover; see `docs/v3/seam.md` §4.2 item 4.)
+    /// Returns durability state of `seq` (`Durability::{Durable, NotYet, Lost}`) strictly read-only
+    /// without syncing or recovering a poisoned session (`hardwood#233`, `apack-state#187` §4).
     pub fn durable(&self, seq: Seq) -> Result<Durability, HardwoodError> {
         self.check_not_reentrant()?;
-        if seq == Seq::NONE {
-            return Ok(Durability::Durable);
+        Ok(self.db.durable(seq)?)
+    }
+
+    /// Begins a lazy read-to-write unit (`hardwood::Db::begin`) that starts at a tracked snapshot
+    /// without acquiring the writer lock and upgrades atomically on its first write (`hardwood#225`,
+    /// `hardwood#242`).
+    pub(crate) fn begin_unit(&self) -> Result<hardwood::Unit<'_>, HardwoodError> {
+        self.check_not_reentrant()?;
+        Ok(self.db.begin()?)
+    }
+
+    /// Checks this handle's `replacement_epoch` fence inside an already-upgraded write transaction.
+    pub(crate) fn check_replacement_fence_tx(&self, tx: &mut Tx<'_>) -> Result<(), HardwoodError> {
+        let known = self.known_replacement_epoch.get();
+        let current = read_replacement_epoch_tx(tx)?;
+        if current != known {
+            return Err(HardwoodError::DataReplaced { known_epoch: known, current_epoch: current });
         }
-        const MAX_MEND_RETRIES: usize = 3;
-        for attempt in 0..=MAX_MEND_RETRIES {
-            match self.db.durable(seq).map_err(HardwoodError::from) {
-                Ok(d) => return Ok(d),
-                Err(HardwoodError::Poisoned(_)) => return Ok(Durability::NotYet),
-                Err(HardwoodError::SnapshotExpired(_)) if attempt < MAX_MEND_RETRIES => {
-                    match self.db.read(|_| Ok::<_, hardwood::Error>(())).map_err(HardwoodError::from) {
-                        Ok(_) | Err(HardwoodError::SnapshotExpired(_)) => {}
-                        Err(HardwoodError::Poisoned(_)) => return Ok(Durability::NotYet),
-                        Err(err) => return Err(err),
-                    }
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        unreachable!()
+        Ok(())
+    }
+
+    /// Creates a [`LocalCommitGuard`] tied to this store's cross-process wake state for tracking
+    /// local commits in lazy read-to-write units.
+    pub(crate) fn begin_local_commit_guard(&self) -> LocalCommitGuard {
+        LocalCommitGuard::new(self.wake_pump.borrow().shared_handle())
     }
 
     /// Enqueues an off-thread durability wait on this store's lazy coalescing durability worker
@@ -737,6 +806,10 @@ impl HardwoodStore {
         changed_elsewhere_shared(&shared, self)
     }
 
+    pub(crate) fn wake_shared_handle(&self) -> elmdb_storage::locks::sync::Arc<crate::wake::WakeShared> {
+        self.wake_pump.borrow().shared_handle()
+    }
+
     /// Blocking Rust durability wait: waits until `seq` is `Durable` or `Lost` and returns the
     /// observed state. (Kept in Rust for CLI/tests/internal callers; JS callers use the async
     /// durability worker via `wait_durable_async` / `admin.waitDurable`.)
@@ -809,76 +882,18 @@ impl<E: From<HardwoodError>> From<hardwood::Error> for DoorErrAdapter<E> {
     }
 }
 
-/// Returns the exact `Seq` that the currently open write transaction `tx` will receive on commit.
-///
-/// Handles both same-epoch commits (`reads_from.next()`) and epoch transitions (fresh DB -> epoch
-/// 1, or first commit after reopen/recovery -> `Seq::new(E, 1)`) cleanly on `hardwood` `82f2845`.
-///
-/// TODO(hardwood-stage-5): replace with native `tx.seq()` once `spankyed/hardwood#202` lands.
-pub fn tx_commit_seq(tx: &mut Tx<'_>) -> Result<Seq, HardwoodError> {
-    let base = tx.reads_from()?;
-    // Fast path (steady-state same-epoch commit): `cand == write.seq` iff `holds(cand)` is true
-    // and `holds(cand.next())` is false.
-    if base != Seq::NONE
-        && let Some(cand) = base.next()
-        && tx.holds(cand)?
-    {
-        let exact = match cand.next() {
-            Some(after) => !tx.holds(after)?,
-            None => true,
-        };
-        if exact {
-            return Ok(cand);
-        }
-    }
-    // New-epoch fast path: verify both `holds(Seq(e, 1))` and `!holds(Seq(e, 2))` so we never
-    // return `(e, 1)` if the epoch's first user write starts at `place > 1`.
-    for delta in 1..=64u32 {
-        let Some(epoch) = base.epoch().checked_add(delta) else {
-            break;
-        };
-        let cand = Seq::new(epoch, 1);
-        if tx.holds(cand)? {
-            if !tx.holds(Seq::new(epoch, 2))? {
-                return Ok(cand);
-            }
-            break;
-        }
-    }
-    // General O(1) fallback for arbitrarily many empty sessions (>64) or `place > 1`: probe
-    // `tx.made()` inside a rolled-back `Tx::unit` savepoint without mutating committed state.
-    const PROBE_TREE: &[u8] = b"\x7f__elmdb_tx_seq_probe__";
-    enum ProbeResult {
-        Found(Seq),
-        Err(HardwoodError),
-    }
-    impl From<hardwood::Error> for ProbeResult {
-        fn from(e: hardwood::Error) -> Self {
-            Self::Err(HardwoodError::from(e))
-        }
-    }
-    match tx.unit(|probe| {
-        let _ = probe.drop_tree(PROBE_TREE)?;
-        probe.put(PROBE_TREE, b"", b"")?;
-        match probe.made(PROBE_TREE)? {
-            Some(seq) => Err::<(), ProbeResult>(ProbeResult::Found(seq)),
-            None => Err(ProbeResult::Err(HardwoodError::Corrupted(
-                "failed to determine open write transaction commit sequence".to_owned(),
-            ))),
-        }
-    }) {
-        Err(ProbeResult::Found(seq)) => Ok(seq),
-        Err(ProbeResult::Err(err)) => Err(err),
-        Ok(()) => unreachable!("probe closure always returns Err to roll back savepoint"),
-    }
+/// Returns the exact `Seq` that the currently open write transaction `tx` will receive on commit
+/// via native `hardwood::Tx::seq()`.
+pub fn tx_commit_seq(tx: &Tx<'_>) -> Result<Seq, HardwoodError> {
+    Ok(tx.seq()?)
 }
 
 /// Verifies that the active write transaction's `reads_from()` and commit sequence stay within
 /// the JavaScript safe-integer epoch bound (`epoch < 2^21`) before any mutation is written.
-fn check_tx_seq_in_js_safe_range(tx: &mut Tx<'_>) -> Result<(Seq, Seq), HardwoodError> {
+pub(crate) fn check_tx_seq_in_js_safe_range(tx: &Tx<'_>) -> Result<(Seq, Seq), HardwoodError> {
     let base = tx.reads_from()?;
     let _ = seq_to_js_safe(base)?;
-    let next = tx_commit_seq(tx)?;
+    let next = tx.seq()?;
     let _ = seq_to_js_safe(next)?;
     Ok((base, next))
 }
@@ -896,5 +911,70 @@ pub(crate) fn read_replacement_epoch_tx(tx: &mut Tx<'_>) -> Result<u64, Hardwood
     match tx.get(TREE_META, META_REPLACEMENT_EPOCH)? {
         Some(bytes) => decode_meta_u64(&bytes, "replacement_epoch"),
         None => Ok(0),
+    }
+}
+
+fn read_prefix_from_reader(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
+mod store_unit_tests {
+    use super::*;
+
+    struct MockReader {
+        steps: Vec<std::io::Result<Vec<u8>>>,
+    }
+
+    impl Read for MockReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            assert!(!buf.is_empty(), "read_prefix_from_reader must stop once buffer is full");
+            if self.steps.is_empty() {
+                return Ok(0);
+            }
+            match self.steps.remove(0) {
+                Ok(chunk) => {
+                    let n = chunk.len().min(buf.len());
+                    buf[..n].copy_from_slice(&chunk[..n]);
+                    Ok(n)
+                }
+                Err(e) => Err(e),
+            }
+        }
+    }
+
+    #[test]
+    fn read_prefix_from_reader_retries_interrupted_accumulates_partials_and_propagates_io_errors() {
+        let mut r = MockReader {
+            steps: vec![
+                Ok(vec![1, 2]),
+                Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "eintr")),
+                Ok(vec![3, 4, 5]),
+            ],
+        };
+        let mut buf = [0u8; 8];
+        assert_eq!(read_prefix_from_reader(&mut r, &mut buf).unwrap(), 5);
+        assert_eq!(&buf[..5], &[1, 2, 3, 4, 5]);
+
+        let mut r_full = MockReader { steps: vec![Ok(vec![9; 8]), Ok(vec![7; 4])] };
+        let mut buf_full = [0u8; 8];
+        assert_eq!(read_prefix_from_reader(&mut r_full, &mut buf_full).unwrap(), 8);
+        assert_eq!(buf_full, [9; 8]);
+
+        let mut r_err =
+            MockReader { steps: vec![Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))] };
+        assert_eq!(
+            read_prefix_from_reader(&mut r_err, &mut buf).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
     }
 }

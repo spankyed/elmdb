@@ -10,11 +10,12 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap};
-use std::io::Read as _;
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
 
 use charabia::Tokenize;
-use elmdb_engine::{EntityKey, FieldId, PackedRow};
-use elmdb_storage::{KvCursor, KvRead, SubDbHandle};
+use elmdb_engine::{EntityKey, FieldId, PackedRow, SystemDbs, TypeId, read_packed_row, scan_type_keys_in_range};
+use elmdb_storage::{GatedWriteTxn, KvCursor, KvRead, KvStore, StorageError, SubDbHandle, Vfs};
 use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode, Result};
 use rust_stemmers::{Algorithm, Stemmer};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -1138,6 +1139,348 @@ pub fn apply_delta<W: KvMut>(
     } else {
         txn.put(db, &[TAG_STATS], &stats.encode())?;
     }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// O(1)-heap streaming sorted rebuild (`hardwood::Tx::load()` + `Tx::plant()`)
+// ---------------------------------------------------------------------------
+
+const REBUILD_SCAN_CHUNK: usize = 256;
+const REBUILD_HIT_SPILL_BYTES: usize = 512 * 1024;
+const REBUILD_IO_BUF_BYTES: usize = 8 * 1024;
+
+#[derive(Eq, PartialEq)]
+struct RebuildTermHit {
+    term: String,
+    key: EntityKey,
+    wtf: u32,
+    weighted_doc_len: u64,
+    fpos: TermFieldPositions,
+}
+
+impl Ord for RebuildTermHit {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.term.cmp(&other.term).then_with(|| self.key.0.cmp(&other.key.0))
+    }
+}
+
+impl PartialOrd for RebuildTermHit {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn io_err(err: std::io::Error) -> ElmdbError {
+    ElmdbError::new(ErrorCode::Io, format!("text index rebuild scratch I/O failed: {err}"))
+}
+
+fn write_kv_record(w: &mut BufWriter<File>, key: &[u8], val: &[u8]) -> Result<()> {
+    let klen = u32::try_from(key.len()).map_err(|_| ElmdbError::new(ErrorCode::ResourceLimit, "key too large"))?;
+    let vlen = u32::try_from(val.len()).map_err(|_| ElmdbError::new(ErrorCode::ResourceLimit, "value too large"))?;
+    w.write_all(&klen.to_le_bytes()).map_err(io_err)?;
+    w.write_all(key).map_err(io_err)?;
+    w.write_all(&vlen.to_le_bytes()).map_err(io_err)?;
+    w.write_all(val).map_err(io_err)?;
+    Ok(())
+}
+
+fn write_hit_record(w: &mut BufWriter<File>, hit: &RebuildTermHit) -> Result<()> {
+    let tlen =
+        u16::try_from(hit.term.len()).map_err(|_| ElmdbError::new(ErrorCode::ResourceLimit, "term length overflow"))?;
+    w.write_all(&tlen.to_le_bytes()).map_err(io_err)?;
+    w.write_all(hit.term.as_bytes()).map_err(io_err)?;
+    w.write_all(&hit.key.0.to_le_bytes()).map_err(io_err)?;
+    w.write_all(&hit.wtf.to_le_bytes()).map_err(io_err)?;
+    w.write_all(&hit.weighted_doc_len.to_le_bytes()).map_err(io_err)?;
+    let fcount = u32::try_from(hit.fpos.len())
+        .map_err(|_| ElmdbError::new(ErrorCode::ResourceLimit, "field positions overflow"))?;
+    w.write_all(&fcount.to_le_bytes()).map_err(io_err)?;
+    for (fi, positions) in &hit.fpos {
+        w.write_all(&[*fi]).map_err(io_err)?;
+        let plen = u32::try_from(positions.len())
+            .map_err(|_| ElmdbError::new(ErrorCode::ResourceLimit, "positions overflow"))?;
+        w.write_all(&plen.to_le_bytes()).map_err(io_err)?;
+        for &p in positions {
+            w.write_all(&p.to_le_bytes()).map_err(io_err)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_hit_record(r: &mut BufReader<File>) -> Result<Option<RebuildTermHit>> {
+    let mut tlen_buf = [0u8; 2];
+    match r.read_exact(&mut tlen_buf) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(io_err(e)),
+    }
+    let tlen = u16::from_le_bytes(tlen_buf) as usize;
+    let mut term_bytes = vec![0u8; tlen];
+    r.read_exact(&mut term_bytes).map_err(io_err)?;
+    let term = String::from_utf8(term_bytes)
+        .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid utf8 term in rebuild run"))?;
+    let mut fixed = [0u8; 24];
+    r.read_exact(&mut fixed).map_err(io_err)?;
+    let key = EntityKey(u64::from_le_bytes(fixed[0..8].try_into().expect("8")));
+    let wtf = u32::from_le_bytes(fixed[8..12].try_into().expect("4"));
+    let weighted_doc_len = u64::from_le_bytes(fixed[12..20].try_into().expect("8"));
+    let fcount = u32::from_le_bytes(fixed[20..24].try_into().expect("4")) as usize;
+    let mut fpos = Vec::with_capacity(fcount);
+    for _ in 0..fcount {
+        let mut hdr = [0u8; 5];
+        r.read_exact(&mut hdr).map_err(io_err)?;
+        let fi = hdr[0];
+        let plen = u32::from_le_bytes(hdr[1..5].try_into().expect("4")) as usize;
+        let mut positions = Vec::with_capacity(plen);
+        for _ in 0..plen {
+            let mut pb = [0u8; 4];
+            r.read_exact(&mut pb).map_err(io_err)?;
+            positions.push(u32::from_le_bytes(pb));
+        }
+        fpos.push((fi, positions));
+    }
+    Ok(Some(RebuildTermHit { term, key, wtf, weighted_doc_len, fpos }))
+}
+
+fn spill_hit_run(hits: &mut Vec<RebuildTermHit>) -> Result<File> {
+    hits.sort_unstable();
+    let file = tempfile::tempfile().map_err(io_err)?;
+    let mut writer = BufWriter::with_capacity(REBUILD_IO_BUF_BYTES, file);
+    for hit in hits.drain(..) {
+        write_hit_record(&mut writer, &hit)?;
+    }
+    let mut file = writer.into_inner().map_err(|e| io_err(e.into_error()))?;
+    file.seek(SeekFrom::Start(0)).map_err(io_err)?;
+    Ok(file)
+}
+
+fn finish_kv_file(writer: BufWriter<File>) -> Result<BufReader<File>> {
+    let mut file = writer.into_inner().map_err(|e| io_err(e.into_error()))?;
+    file.seek(SeekFrom::Start(0)).map_err(io_err)?;
+    Ok(BufReader::with_capacity(REBUILD_IO_BUF_BYTES, file))
+}
+
+struct KvFileIter<R: std::io::Read = BufReader<File>> {
+    reader: R,
+}
+
+impl<R: std::io::Read> Iterator for KvFileIter<R> {
+    type Item = std::result::Result<(Vec<u8>, Vec<u8>), StorageError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut klen_buf = [0u8; 4];
+        match self.reader.read_exact(&mut klen_buf) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return None,
+            Err(e) => return Some(Err(StorageError::Io(e))),
+        }
+        let klen = u32::from_le_bytes(klen_buf) as usize;
+        let mut key = vec![0u8; klen];
+        if let Err(e) = self.reader.read_exact(&mut key) {
+            return Some(Err(StorageError::Io(e)));
+        }
+        let mut vlen_buf = [0u8; 4];
+        if let Err(e) = self.reader.read_exact(&mut vlen_buf) {
+            return Some(Err(StorageError::Io(e)));
+        }
+        let vlen = u32::from_le_bytes(vlen_buf) as usize;
+        let mut val = vec![0u8; vlen];
+        if let Err(e) = self.reader.read_exact(&mut val) {
+            return Some(Err(StorageError::Io(e)));
+        }
+        Some(Ok((key, val)))
+    }
+}
+
+/// Rebuilds an entire BM25F text index in strictly ascending key order with bounded O(1) heap
+/// using temporary spill runs and [`KvWrite::replace_subdb_sorted`], producing byte-for-byte
+/// identical entries to incremental [`apply_delta`].
+pub fn rebuild_sorted<S: KvStore, V: Vfs>(
+    txn: &mut GatedWriteTxn<'_, S, V>,
+    dbs: &SystemDbs,
+    type_id: TypeId,
+    fields: &[(FieldId, u16)],
+    stem_lang: Option<&str>,
+    db: SubDbHandle,
+) -> Result<()> {
+    rebuild_sorted_with_spill_bytes(txn, dbs, type_id, fields, stem_lang, db, REBUILD_HIT_SPILL_BYTES)
+}
+
+fn rebuild_sorted_with_spill_bytes<S: KvStore, V: Vfs>(
+    txn: &mut GatedWriteTxn<'_, S, V>,
+    dbs: &SystemDbs,
+    type_id: TypeId,
+    fields: &[(FieldId, u16)],
+    stem_lang: Option<&str>,
+    db: SubDbHandle,
+    spill_bytes: usize,
+) -> Result<()> {
+    let mut stats = TextStats::empty(fields.len());
+    let mut docs_w = BufWriter::with_capacity(REBUILD_IO_BUF_BYTES, tempfile::tempfile().map_err(io_err)?);
+    let mut lengths_w = BufWriter::with_capacity(REBUILD_IO_BUF_BYTES, tempfile::tempfile().map_err(io_err)?);
+
+    let mut cur_len_bucket: Option<u64> = None;
+    let mut cur_lengths: Vec<(u8, u64)> = Vec::new();
+    let mut hit_buf: Vec<RebuildTermHit> = Vec::new();
+    let mut hit_buf_bytes = 0usize;
+    let mut run_files: Vec<File> = Vec::new();
+
+    // Pass 1: stream primary rows in ascending `EntityKey` order.
+    let mut after: Option<EntityKey> = None;
+    loop {
+        let keys = scan_type_keys_in_range(txn, dbs, type_id, after, None, REBUILD_SCAN_CHUNK)?;
+        if keys.is_empty() {
+            break;
+        }
+        after = keys.last().copied();
+        for ek in keys {
+            let Some(row) = read_packed_row(txn, dbs, ek)? else {
+                continue;
+            };
+            if row.header.is_trashed() {
+                continue;
+            }
+            let Some(doc) = build_doc_from_row(&row, fields, stem_lang)? else {
+                continue;
+            };
+            let bucket = ek.0 >> BLOCK_SHIFT;
+            let offset = (ek.0 & ((1u64 << BLOCK_SHIFT) - 1)) as u8;
+
+            stats.doc_count = stats.doc_count.saturating_add(1);
+            stats.total_weighted_len = stats.total_weighted_len.saturating_add(doc.weighted_doc_len);
+            for (s, &fl) in stats.field_len_totals.iter_mut().zip(doc.field_lens.iter()) {
+                *s = s.saturating_add(fl);
+            }
+
+            if cur_len_bucket != Some(bucket) {
+                if let Some(prev_b) = cur_len_bucket {
+                    write_kv_record(&mut lengths_w, &length_key(prev_b), &encode_length_block(&cur_lengths))?;
+                    cur_lengths.clear();
+                }
+                cur_len_bucket = Some(bucket);
+            }
+            cur_lengths.push((offset, doc.weighted_doc_len));
+
+            write_kv_record(&mut docs_w, &doc_key(ek), &doc.encode()?)?;
+
+            let wdl = doc.weighted_doc_len;
+            for (term, wtf, fpos) in doc.terms {
+                let est = 64 + term.len() + fpos.iter().map(|(_, p)| 24 + p.len() * 4).sum::<usize>();
+                hit_buf_bytes = hit_buf_bytes.saturating_add(est);
+                hit_buf.push(RebuildTermHit { term, key: ek, wtf, weighted_doc_len: wdl, fpos });
+            }
+            if hit_buf_bytes >= spill_bytes {
+                run_files.push(spill_hit_run(&mut hit_buf)?);
+                hit_buf_bytes = 0;
+            }
+        }
+    }
+    if let Some(prev_b) = cur_len_bucket {
+        write_kv_record(&mut lengths_w, &length_key(prev_b), &encode_length_block(&cur_lengths))?;
+        cur_lengths.clear();
+    }
+
+    // Pass 2: k-way merge sorted `(term, key)` hits into `dict`, `block`, and `pos` sorted KV files.
+    let mut dict_w = BufWriter::with_capacity(REBUILD_IO_BUF_BYTES, tempfile::tempfile().map_err(io_err)?);
+    let mut block_w = BufWriter::with_capacity(REBUILD_IO_BUF_BYTES, tempfile::tempfile().map_err(io_err)?);
+    let mut pos_w = BufWriter::with_capacity(REBUILD_IO_BUF_BYTES, tempfile::tempfile().map_err(io_err)?);
+
+    let mut cur_term: Option<String> = None;
+    let mut cur_dict = TermDictEntry { doc_freq: 0, max_weighted_tf: 0, min_weighted_doc_len: u64::MAX };
+    let mut cur_bucket: Option<u64> = None;
+    let mut cur_block = PostingBlock { max_weighted_tf: 0, min_weighted_doc_len: u64::MAX, postings: Vec::new() };
+    let mut cur_pos = PosBlock { entries: Vec::new() };
+
+    let flush_bucket = |term: &str,
+                        bucket: u64,
+                        blk: &mut PostingBlock,
+                        pblk: &mut PosBlock,
+                        bw: &mut BufWriter<File>,
+                        pw: &mut BufWriter<File>|
+     -> Result<()> {
+        if blk.postings.is_empty() {
+            return Ok(());
+        }
+        blk.recompute_bounds();
+        write_kv_record(bw, &block_key(term, bucket), &blk.encode())?;
+        write_kv_record(pw, &pos_key(term, bucket), &pblk.encode())?;
+        blk.postings.clear();
+        blk.max_weighted_tf = 0;
+        blk.min_weighted_doc_len = u64::MAX;
+        pblk.entries.clear();
+        Ok(())
+    };
+
+    let mut consume_hit = |hit: RebuildTermHit| -> Result<()> {
+        let bucket = hit.key.0 >> BLOCK_SHIFT;
+        let offset = (hit.key.0 & ((1u64 << BLOCK_SHIFT) - 1)) as u8;
+        if cur_term.as_deref() != Some(hit.term.as_str()) {
+            if let Some(prev_term) = cur_term.take() {
+                if let Some(prev_b) = cur_bucket.take() {
+                    flush_bucket(&prev_term, prev_b, &mut cur_block, &mut cur_pos, &mut block_w, &mut pos_w)?;
+                }
+                write_kv_record(&mut dict_w, &dict_key(&prev_term), &cur_dict.encode())?;
+            }
+            cur_term = Some(hit.term);
+            cur_dict = TermDictEntry { doc_freq: 0, max_weighted_tf: 0, min_weighted_doc_len: u64::MAX };
+            cur_bucket = Some(bucket);
+        } else if cur_bucket != Some(bucket) {
+            if let Some(prev_b) = cur_bucket.take() {
+                let t = cur_term.as_deref().expect("term present");
+                flush_bucket(t, prev_b, &mut cur_block, &mut cur_pos, &mut block_w, &mut pos_w)?;
+            }
+            cur_bucket = Some(bucket);
+        }
+        cur_dict.doc_freq = cur_dict.doc_freq.saturating_add(1);
+        cur_dict.max_weighted_tf = cur_dict.max_weighted_tf.max(hit.wtf);
+        cur_dict.min_weighted_doc_len = cur_dict.min_weighted_doc_len.min(hit.weighted_doc_len);
+        cur_block.postings.push(Posting { offset, weighted_tf: hit.wtf, weighted_doc_len: hit.weighted_doc_len });
+        cur_pos.entries.push((offset, hit.fpos));
+        Ok(())
+    };
+
+    if run_files.is_empty() {
+        hit_buf.sort_unstable();
+        for hit in hit_buf.drain(..) {
+            consume_hit(hit)?;
+        }
+    } else {
+        if !hit_buf.is_empty() {
+            run_files.push(spill_hit_run(&mut hit_buf)?);
+        }
+        let mut readers: Vec<BufReader<File>> =
+            run_files.into_iter().map(|f| BufReader::with_capacity(REBUILD_IO_BUF_BYTES, f)).collect();
+        let mut heap: BinaryHeap<Reverse<(RebuildTermHit, usize)>> = BinaryHeap::with_capacity(readers.len());
+        for (idx, r) in readers.iter_mut().enumerate() {
+            if let Some(hit) = read_hit_record(r)? {
+                heap.push(Reverse((hit, idx)));
+            }
+        }
+        while let Some(Reverse((hit, idx))) = heap.pop() {
+            consume_hit(hit)?;
+            if let Some(next_hit) = read_hit_record(&mut readers[idx])? {
+                heap.push(Reverse((next_hit, idx)));
+            }
+        }
+    }
+    if let Some(prev_term) = cur_term.take() {
+        if let Some(prev_b) = cur_bucket.take() {
+            flush_bucket(&prev_term, prev_b, &mut cur_block, &mut cur_pos, &mut block_w, &mut pos_w)?;
+        }
+        write_kv_record(&mut dict_w, &dict_key(&prev_term), &cur_dict.encode())?;
+    }
+
+    // Pass 3: stream the 6 sorted prefix buckets (`0x00`..=`0x05`) directly into `replace_subdb_sorted`.
+    let stats_iter = (stats.doc_count > 0).then(|| Ok((vec![TAG_STATS], stats.encode()))).into_iter();
+    let dict_iter = KvFileIter { reader: finish_kv_file(dict_w)? };
+    let block_iter = KvFileIter { reader: finish_kv_file(block_w)? };
+    let docs_iter = KvFileIter { reader: finish_kv_file(docs_w)? };
+    let lengths_iter = KvFileIter { reader: finish_kv_file(lengths_w)? };
+    let pos_iter = KvFileIter { reader: finish_kv_file(pos_w)? };
+
+    let mut all = stats_iter.chain(dict_iter).chain(block_iter).chain(docs_iter).chain(lengths_iter).chain(pos_iter);
+    txn.replace_subdb_sorted(db, &mut all)?;
     Ok(())
 }
 
@@ -2586,5 +2929,102 @@ mod tests {
         let to_bits = |v: &[TextHit]| v.iter().map(|h| (h.key, h.score.to_bits())).collect::<Vec<_>>();
         assert_eq!(to_bits(&hits_abc), to_bits(&hits_cba), "permuted query terms must produce bit-identical scores");
         assert_eq!(to_bits(&hits_abc), to_bits(&hits_bca), "permuted query terms must produce bit-identical scores");
+    }
+
+    #[test]
+    fn rebuild_sorted_matches_apply_delta_across_buckets_and_spill_runs() {
+        use elmdb_engine::{Engine, RawField, RawFieldKind, RawSchema, RawType};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DbFlags, DurabilityMode};
+        use elmdb_wire::{CanonicalValue, EntityTarget, WireOp};
+
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x42; 16]));
+        let (engine, _) = Engine::open(store, vfs, SimClock::new(1000), "/sim-text-rebuild", DurabilityMode::Unsafe)
+            .expect("open engine");
+        let schema = RawSchema {
+            types: BTreeMap::from([(
+                "Doc".to_owned(),
+                RawType {
+                    additional_fields: false,
+                    fields: BTreeMap::from([(
+                        "body".to_owned(),
+                        RawField { kind: RawFieldKind::String, optional: false, nullable: false },
+                    )]),
+                    indexes: BTreeMap::new(),
+                    ..Default::default()
+                },
+            )]),
+            relations: BTreeMap::new(),
+        };
+        engine.set_schema(&schema).expect("set schema");
+
+        // Create 135 docs spanning 2 posting buckets (`EntityKey >> 7` = 0 and 1), including one
+        // trashed doc (skipped) and one empty-text doc (skipped).
+        let mut ops = Vec::new();
+        for i in 0..135usize {
+            let body = if i == 5 { String::new() } else { format!("alpha shared term{} bucket{}", i % 11, i / 128) };
+            ops.push(WireOp::Create {
+                type_name: "Doc".to_owned(),
+                external_id: Some(format!("doc-{i:04}")),
+                fields: vec![("body".to_owned(), CanonicalValue::String(body))],
+            });
+        }
+        ops.push(WireOp::Trash { target: EntityTarget::ExternalId("doc-0003".to_owned()) });
+        engine.execute_batch(&ops).expect("seed docs");
+
+        let compiled = engine.schema();
+        let td = compiled.type_by_name("Doc").expect("Doc type");
+        let body_fid = td.field_by_name("body").expect("body field").id;
+        let idx_fields = [(body_fid, 100u16)];
+        let dbs = engine.dbs();
+
+        let (expected_kv, inmem_kv, spilled_kv) = engine
+            .run_maintenance_write(|txn, _schema, _dbs| {
+                let db_ref = txn.open_subdb("ref_txt", DbFlags::DEFAULT)?;
+                let db_inmem = txn.open_subdb("inmem_txt", DbFlags::DEFAULT)?;
+                let db_spill = txn.open_subdb("spill_txt", DbFlags::DEFAULT)?;
+
+                let keys = scan_type_keys_in_range(txn, &dbs, td.id, None, None, usize::MAX)?;
+                for ek in keys {
+                    if let Some(row) = read_packed_row(txn, &dbs, ek)?
+                        && !row.header.is_trashed()
+                    {
+                        apply_delta(txn, db_ref, &idx_fields, None, ek, None, Some(&row))?;
+                    }
+                }
+
+                rebuild_sorted(txn, &dbs, td.id, &idx_fields, None, db_inmem)?;
+                rebuild_sorted_with_spill_bytes(txn, &dbs, td.id, &idx_fields, None, db_spill, 256)?;
+
+                let dump = |sub: SubDbHandle| -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+                    let mut out = Vec::new();
+                    let mut cur = txn.cursor(sub)?;
+                    let mut step = cur.first()?;
+                    while let Some((k, v)) = step {
+                        out.push((k.into_owned(), v.into_owned()));
+                        step = cur.next()?;
+                    }
+                    Ok(out)
+                };
+                Ok((dump(db_ref)?, dump(db_inmem)?, dump(db_spill)?))
+            })
+            .expect("rebuild comparison")
+            .0;
+
+        assert!(!expected_kv.is_empty());
+        assert_eq!(inmem_kv, expected_kv, "in-memory rebuild_sorted must match apply_delta byte-for-byte");
+        assert_eq!(spilled_kv, expected_kv, "multi-run spilled rebuild_sorted must match apply_delta byte-for-byte");
+
+        // `KvFileIter::next` must surface non-UnexpectedEof IO errors as `Some(Err(StorageError::Io))`
+        // rather than silently terminating the iterator as EOF.
+        struct BrokenReader;
+        impl std::io::Read for BrokenReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "synthetic read failure"))
+            }
+        }
+        let mut bad_iter = KvFileIter { reader: BrokenReader };
+        assert!(matches!(bad_iter.next(), Some(Err(StorageError::Io(_)))));
     }
 }

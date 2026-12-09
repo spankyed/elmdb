@@ -23,6 +23,8 @@ pub const TREE_COUNTERS: &[u8] = b"counters";
 pub const TREE_FEED: &[u8] = b"feed";
 pub const TREE_BLOBS: &[u8] = b"blobs";
 pub const TREE_REL_BLOBS: &[u8] = b"rel_blobs";
+pub const TREE_COMMIT_LOG: &[u8] = b"commit_log";
+pub const TREE_ADJ: &[u8] = b"adj";
 
 /// All primary trees owned by `elmdb` v3.
 pub const PRIMARY_TREES: &[&[u8]] = &[
@@ -42,6 +44,8 @@ pub const PRIMARY_TREES: &[&[u8]] = &[
     TREE_FEED,
     TREE_BLOBS,
     TREE_REL_BLOBS,
+    TREE_COMMIT_LOG,
+    TREE_ADJ,
 ];
 
 /// Monotonic `u64` (big-endian) incremented atomically on `replaceWith`, `clear`, and `reset` (`api-decisions.md` §16).
@@ -73,6 +77,12 @@ pub const HARDWOOD_DATA_MAGIC: &[u8; 8] = b"hardwood";
 /// Length in bytes of a `hardwood` `data` file header (`magic[8] | version[4] | page_size[4] | db_id[16] | crc32c[4]`).
 pub const HARDWOOD_HEADER_BYTES: usize = 36;
 
+/// Magic prefix of a valid `hardwood` journal segment header (`hardwood-format/src/journal.rs`).
+pub const HARDWOOD_JOURNAL_MAGIC: &[u8; 8] = b"hwjournl";
+
+/// Length in bytes of a `hardwood` journal segment header (`magic[8] | version[4] | reserved[4] | db_id[16] | seg_num[8] | crc32c[4]`).
+pub const HARDWOOD_JOURNAL_HEADER_BYTES: usize = 44;
+
 /// On-disk `hardwood` data format version expected by pinned `hardwood` `82f2845`.
 pub const HARDWOOD_FORMAT_VERSION: u32 = 6;
 
@@ -83,8 +93,8 @@ const HARDWOOD_MAX_PAGE_SIZE: u32 = 65_536;
 /// Classification of the first `<= 36` bytes of a `hardwood` `data` file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeaderCheck {
-    /// Complete valid 36-byte `hardwood` v6 header.
-    Valid,
+    /// Complete valid 36-byte `hardwood` v6 header carrying its 16-byte database ID.
+    Valid([u8; 16]),
     /// 0-byte or all-zero prefix left by a crash-interrupted `Store::create` (`NotYetMade`).
     NotYetMade,
     /// Foreign non-hardwood file.
@@ -133,7 +143,56 @@ pub(crate) fn validate_hardwood_data_header(buf: &[u8]) -> HeaderCheck {
     if !(HARDWOOD_MIN_PAGE_SIZE..=HARDWOOD_MAX_PAGE_SIZE).contains(&page_size) || !page_size.is_power_of_two() {
         return HeaderCheck::Corrupted("invalid hardwood data header page size");
     }
-    HeaderCheck::Valid
+    let mut db_id = [0u8; 16];
+    db_id.copy_from_slice(&buf[16..32]);
+    HeaderCheck::Valid(db_id)
+}
+
+/// Validates a `hardwood` journal segment's 44-byte header before `Db::open` touches disk
+/// (`hardwood-format::journal::Segment::from_bytes`).
+pub(crate) fn validate_hardwood_journal_header(
+    buf: &[u8],
+    expected_db_id: [u8; 16],
+    expected_seg_num: u64,
+    seg_name: &str,
+) -> Result<(), HardwoodError> {
+    if buf.len() < HARDWOOD_JOURNAL_HEADER_BYTES {
+        return Err(HardwoodError::Corrupted(format!("truncated hardwood journal segment header in '{seg_name}'")));
+    }
+    if &buf[..HARDWOOD_JOURNAL_MAGIC.len()] != HARDWOOD_JOURNAL_MAGIC {
+        return Err(HardwoodError::Corrupted(format!("invalid hardwood journal segment magic in '{seg_name}'")));
+    }
+    let carried = u32::from_le_bytes([buf[40], buf[41], buf[42], buf[43]]);
+    let computed = crc32c_castagnoli(&buf[..40]);
+    if carried != computed {
+        return Err(HardwoodError::Corrupted(format!(
+            "corrupted hardwood journal segment header checksum in '{seg_name}'"
+        )));
+    }
+    let version = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+    if version != HARDWOOD_FORMAT_VERSION {
+        return Err(HardwoodError::WrongFormat(format!(
+            "journal segment '{seg_name}' has unsupported hardwood format version {version}"
+        )));
+    }
+    let reserved = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+    if reserved != 0 {
+        return Err(HardwoodError::Corrupted(format!(
+            "non-zero reserved field in journal segment header '{seg_name}'"
+        )));
+    }
+    if buf[16..32] != expected_db_id {
+        return Err(HardwoodError::Corrupted(format!(
+            "journal segment '{seg_name}' belongs to a different hardwood database (DB ID mismatch)"
+        )));
+    }
+    let seg_num = u64::from_le_bytes([buf[32], buf[33], buf[34], buf[35], buf[36], buf[37], buf[38], buf[39]]);
+    if seg_num != expected_seg_num {
+        return Err(HardwoodError::Corrupted(format!(
+            "journal segment '{seg_name}' header number {seg_num} does not match filename segment {expected_seg_num}"
+        )));
+    }
+    Ok(())
 }
 
 /// Builds a validated per-index tree name `idx/<index_id>/<subtable>`.

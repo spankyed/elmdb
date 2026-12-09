@@ -164,6 +164,11 @@ const WATCH_ERROR_POLICY: Readonly<Record<EarsErrorCode, WatchErrorPolicy>> = Ob
   ALREADY_EXISTS: 'permanent_watch',
   PANICKED: 'fatal_handle',
   ALREADY_LOADED: 'permanent_watch',
+  WRONG_FORMAT: 'fatal_handle',
+  NOT_A_DATABASE: 'fatal_handle',
+  DATA_REPLACED: 'transient',
+  WRITE_CONFLICT: 'transient',
+  CURSOR_MOVED: 'transient',
 });
 
 const INITIAL_TRANSIENT_BACKOFF_MS = 50;
@@ -190,6 +195,16 @@ interface WatchEntry {
  * Rust's `LiveQueryHub` on `EarsDatabase`; this pump drives `nextDueWatch` / `rerunWatch` using
  * a single injectable `EarsClock` timer (zero hidden Rust background timer threads).
  */
+/** Internal bridge connecting closure `engine.watch(read, heard)` watches to `WatchPump`. */
+export interface ClosureWatchBridge {
+  readonly activeCount: () => number;
+  readonly isSettled: () => boolean;
+  readonly onMutation: () => void;
+  readonly onUnitFinished: (didWrite: boolean) => void;
+  readonly flushSync: () => number;
+  readonly stopAll: () => void;
+}
+
 export class WatchPump implements WatchController {
   readonly #db: EarsDatabase;
   readonly #clock: EarsClock | AfterClock;
@@ -198,6 +213,7 @@ export class WatchPump implements WatchController {
   readonly #turnSliceMs: number;
   readonly #isInWriteTxn: (() => boolean) | undefined;
   readonly #crossProcessWake: CrossProcessWakeSource | undefined;
+  readonly #closureBridge: ClosureWatchBridge | undefined;
   readonly #timer: TimerSlot;
   readonly #entries = new Map<number, WatchEntry>();
   readonly #settledListeners = new Set<{ readonly run: () => void; readonly fail?: (err: EarsError) => void }>();
@@ -216,6 +232,7 @@ export class WatchPump implements WatchController {
     turnSliceMs = DEFAULT_TURN_SLICE_MS,
     isInWriteTxn?: () => boolean,
     crossProcessWake?: CrossProcessWakeSource,
+    closureBridge?: ClosureWatchBridge,
   ) {
     if (!Number.isSafeInteger(turnSliceMs) || turnSliceMs < 1) {
       throw new EarsError(
@@ -231,23 +248,45 @@ export class WatchPump implements WatchController {
     this.#turnSliceMs = turnSliceMs;
     this.#isInWriteTxn = isInWriteTxn;
     this.#crossProcessWake = crossProcessWake;
+    this.#closureBridge = closureBridge;
+  }
+
+  #hasAnyWatches(): boolean {
+    return this.#entries.size > 0 || (this.#closureBridge?.activeCount() ?? 0) > 0;
+  }
+
+  ensureWakeSubscribed(): void {
+    this.#ensureWakeSubscribed();
+  }
+
+  notifyClosureSettled(): void {
+    if (!this.#hasAnyWatches()) {
+      this.#teardownWakeSubscription();
+    }
+    if (!this.#pumping) {
+      this.#notifySettledIfReady();
+    }
   }
 
   #ensureWakeSubscribed(): void {
-    if (this.#stopped || this.#entries.size === 0 || this.#crossProcessWake === undefined || this.#unsubscribeWake !== undefined) {
+    if (this.#stopped || !this.#hasAnyWatches() || this.#crossProcessWake === undefined || this.#unsubscribeWake !== undefined) {
       return;
     }
     try {
       const unsub = this.#crossProcessWake.subscribe(() => {
-        if (this.#stopped || this.#entries.size === 0) return;
+        if (this.#stopped || !this.#hasAnyWatches()) return;
         if (this.#isInWriteTxn?.()) return;
         try {
-          this.catchUpCrossProcess();
+          const dirtied = this.catchUpCrossProcess();
+          if (dirtied.length === 0 && (this.#closureBridge?.activeCount() ?? 0) > 0) {
+            // Even when zero query watches are dirtied, notify closure watches on external activity.
+            this.#closureBridge?.onMutation();
+          }
         } catch (err) {
           this.#handlePumpReadError(err);
         }
       });
-      if (this.#stopped || this.#entries.size === 0) {
+      if (this.#stopped || !this.#hasAnyWatches()) {
         try {
           unsub();
         } catch {
@@ -286,7 +325,7 @@ export class WatchPump implements WatchController {
   }
 
   get activeCount(): number {
-    return this.#entries.size;
+    return this.#entries.size + (this.#closureBridge?.activeCount() ?? 0);
   }
 
   register(
@@ -397,7 +436,9 @@ export class WatchPump implements WatchController {
   }
 
   notifyMutation(): void {
-    if (this.#stopped || this.#entries.size === 0) return;
+    if (this.#stopped) return;
+    this.#closureBridge?.onMutation();
+    if (this.#entries.size === 0) return;
     if (this.#pumping) {
       this.#rescheduleAfterPump = true;
       return;
@@ -418,6 +459,7 @@ export class WatchPump implements WatchController {
   }
 
   notifyUnitFinished(didWrite: boolean): void {
+    this.#closureBridge?.onUnitFinished(didWrite);
     if (didWrite) {
       this.notifyMutation();
       return;
@@ -455,7 +497,7 @@ export class WatchPump implements WatchController {
         'watches.flushSync() cannot be called inside an active write transaction or beforeCommit hook',
       );
     }
-    if (this.#stopped || this.#entries.size === 0) return 0;
+    if (this.#stopped || !this.#hasAnyWatches()) return 0;
     let startMs: number;
     if (nowMs === undefined) {
       startMs = this.#nowMs();
@@ -473,11 +515,16 @@ export class WatchPump implements WatchController {
       }
       startMs = Math.trunc(nowMs);
     }
-    return this.#drain(startMs, false);
+    const queryRan = this.#entries.size > 0 ? this.#drain(startMs, false) : 0;
+    const closureRan = this.#closureBridge?.flushSync() ?? 0;
+    return queryRan + closureRan;
   }
 
   settled(): boolean {
-    if (this.#stopped || this.#entries.size === 0) return true;
+    if (this.#stopped) return true;
+    const closureSettled = this.#closureBridge?.isSettled() ?? true;
+    if (!closureSettled) return false;
+    if (this.#entries.size === 0) return true;
     try {
       return this.#db.watchesSettled();
     } catch (error) {
@@ -538,6 +585,7 @@ export class WatchPump implements WatchController {
     for (const watchId of watchIds) {
       this.#unregister(watchId);
     }
+    this.#closureBridge?.stopAll();
     if (!this.#pumping) this.#notifySettledIfReady();
   }
 
@@ -603,7 +651,9 @@ export class WatchPump implements WatchController {
     }
     if (this.#entries.size === 0) {
       this.#clearTimer();
-      this.#teardownWakeSubscription();
+      if (!this.#hasAnyWatches()) {
+        this.#teardownWakeSubscription();
+      }
     }
     if (!this.#pumping) this.#notifySettledIfReady();
   }

@@ -286,12 +286,69 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
     }
 
     fn rebuild_single_ping_pong<C: Clock>(&self, engine: &Engine<S, V, C>, index_id: IndexId) -> Result<MaintReceipt> {
-        let ((), mr) = engine.swap_index_slot(index_id, |txn, schema, dbs, _old_db, staging_db| {
-            let def = schema
-                .index_by_id(index_id)
-                .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0)))?;
-            self.rebuild_into_subdb(txn, schema, dbs, def, staging_db)
-        })?;
+        enum RebuildStrategy {
+            TextSorted,
+            Chunked(usize),
+            SingleTxn,
+        }
+        let strategy = {
+            let (_ro, schema) = engine.begin_read_pinned()?;
+            match schema.index_by_id(index_id) {
+                Some(def) if self.find_external(&def.kind).is_none() => match def.kind {
+                    IndexKind::Text { .. } => RebuildStrategy::TextSorted,
+                    IndexKind::Trigram { .. } => RebuildStrategy::Chunked(64),
+                    IndexKind::Value { .. } | IndexKind::Order { .. } => RebuildStrategy::Chunked(256),
+                    IndexKind::Rank { .. } | IndexKind::Vector { .. } => RebuildStrategy::SingleTxn,
+                },
+                _ => RebuildStrategy::SingleTxn,
+            }
+        };
+        let mr = match strategy {
+            RebuildStrategy::TextSorted => {
+                let ((), mr) = engine.swap_index_slot(index_id, |txn, schema, dbs, _old_db, staging_db| {
+                    let def = schema.index_by_id(index_id).ok_or_else(|| {
+                        ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0))
+                    })?;
+                    if let IndexKind::Text { fields } = &def.kind {
+                        text::rebuild_sorted(txn, dbs, def.type_id, fields, None, staging_db)?;
+                        write_build_state(txn, dbs, def.id, &BuildState::Ready)?;
+                        Ok(())
+                    } else {
+                        self.rebuild_into_subdb(txn, schema, dbs, def, staging_db)
+                    }
+                })?;
+                mr
+            }
+            RebuildStrategy::Chunked(chunk_size) => engine.swap_index_slot_chunked(
+                index_id,
+                chunk_size,
+                |txn, _schema, _dbs, def, staging_db| {
+                    if let IndexKind::Order { locale, .. } = &def.kind {
+                        let cached = self.collators.get_or_build(locale)?;
+                        order::write_stamp(txn, staging_db, &cached)?;
+                    }
+                    Ok(())
+                },
+                |txn, _schema, dbs, def, staging_db, keys| {
+                    for &ek in keys {
+                        if let Some(row) = read_packed_row(txn, dbs, ek)? {
+                            self.apply_builtin_delta(txn, dbs, def, staging_db, ek, (None, Some(&row)))?;
+                        }
+                    }
+                    Ok(())
+                },
+                |txn, dbs, idx_id| write_build_state(txn, dbs, idx_id, &BuildState::Ready),
+            )?,
+            RebuildStrategy::SingleTxn => {
+                let ((), mr) = engine.swap_index_slot(index_id, |txn, schema, dbs, _old_db, staging_db| {
+                    let def = schema.index_by_id(index_id).ok_or_else(|| {
+                        ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0))
+                    })?;
+                    self.rebuild_into_subdb(txn, schema, dbs, def, staging_db)
+                })?;
+                mr
+            }
+        };
         self.clear_build_failures(index_id);
         Ok(mr)
     }

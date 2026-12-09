@@ -1,13 +1,18 @@
 //! Real Linux read-only bind-mount verification (`scripts/check-read-only-mount.py`).
 //!
 //! Proves inside a private Linux mount namespace (`sudo -n unshare --mount --propagation private`)
-//! that v2 `read_only: true` opens succeed cleanly on an `EROFS` mount without creating or writing
-//! `synced.v2.lock` or `lock.mdb`, serve queries & `check(None)` cleanly, reject mutations with
-//! `ErrorCode::ReadOnly`, and that writable opens fail closed with `ErrorCode::Io`.
+//! that v3 `read_only: true` opens succeed cleanly on an `EROFS` mount through `hardwood` without
+//! creating `own-*` session files or modifying directory contents, serve queries & `check(None)`
+//! cleanly, reject mutations with `ErrorCode::ReadOnly`, and that writable opens fail closed with
+//! `ErrorCode::Io`.
+//!
+//! Currently skipped in `scripts/check-read-only-mount.py` pending zero-write read-only open
+//! support in hardwood: https://github.com/spankyed/hardwood/issues/263.
 
 #![cfg(target_os = "linux")]
 
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use elmdb::protocol::Schema;
@@ -24,6 +29,10 @@ fn simple_schema() -> Schema {
     .unwrap()
 }
 
+fn dir_entries(dir: &Path) -> BTreeSet<String> {
+    std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect()
+}
+
 struct ReadOnlyBindMount(PathBuf);
 
 impl Drop for ReadOnlyBindMount {
@@ -33,7 +42,7 @@ impl Drop for ReadOnlyBindMount {
 }
 
 #[test]
-#[ignore = "run by scripts/check-read-only-mount.py inside a private Linux mount namespace"]
+#[ignore = "run by scripts/check-read-only-mount.py inside a private Linux mount namespace (blocked on spankyed/hardwood#263)"]
 fn read_only_mount_opens_without_writing_locks_and_blocks_writes() {
     assert_eq!(std::env::var("ELMDB_TEST_READ_ONLY_MOUNT").as_deref(), Ok("1"));
     let dir = tempfile::tempdir().unwrap();
@@ -52,27 +61,30 @@ fn read_only_mount_opens_without_writing_locks_and_blocks_writes() {
         db.close().unwrap();
     }
 
-    // Remove lock files so the read-only mount contains ONLY `data.mdb` + `synced.v2`.
-    let sidecar_lock = dir.path().join("synced.v2.lock");
-    let lmdb_lock = dir.path().join("lock.mdb");
-    let _ = std::fs::remove_file(&sidecar_lock);
-    let _ = std::fs::remove_file(&lmdb_lock);
-    assert!(!sidecar_lock.exists());
-    assert!(!lmdb_lock.exists());
+    // Verify hardwood database files exist cleanly after close with zero `own-*` session files.
+    let entries_before = dir_entries(dir.path());
+    assert!(entries_before.contains("data"), "hardwood data file must exist: {entries_before:?}");
+    assert!(
+        entries_before.iter().all(|name| !name.starts_with("own-")),
+        "closed hardwood directory must not contain own-* session files: {entries_before:?}"
+    );
 
     assert!(Command::new("mount").arg("--bind").arg(dir.path()).arg(dir.path()).status().unwrap().success());
     let _mount = ReadOnlyBindMount(dir.path().to_path_buf());
     assert!(Command::new("mount").args(["-o", "remount,bind,ro"]).arg(dir.path()).status().unwrap().success());
 
-    // 1. Read-only open MUST succeed on a real EROFS mount without creating lock files.
+    // 1. Read-only open MUST succeed on a real EROFS mount without creating session or lock files.
     let ro_db = Database::open(
         dir.path(),
         OpenOptions { read_only: true, durability: DurabilityMode::Grouped, ..OpenOptions::default() },
     )
     .expect("read_only open must succeed on real EROFS mount");
 
-    assert!(!sidecar_lock.exists(), "read_only open must never create synced.v2.lock");
-    assert!(!lmdb_lock.exists(), "read_only open must never create lock.mdb");
+    assert_eq!(
+        dir_entries(dir.path()),
+        entries_before,
+        "read_only open must not create own-* session files or modify directory entries"
+    );
 
     let row = ro_db.get_row("proof").unwrap().expect("proof row must be readable");
     assert_eq!(row.fields.get("value").and_then(|v| v.as_str()), Some("registered"));

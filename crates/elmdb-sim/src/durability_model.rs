@@ -135,7 +135,7 @@ fn reboot_auto_rollback_restores_sealed_snapshot_and_allows_concurrent_ops() {
             thread::spawn(move || {
                 let ro = gate.begin_read().expect("read after auto rollback");
                 let db = gate.open_subdb_ro(&ro, "data", DbFlags::DEFAULT).expect("open ro").expect("exists");
-                assert_eq!(ro.get(db, b"a").expect("get a"), Some(b"1".as_slice()));
+                assert_eq!(ro.get(db, b"a").expect("get a").as_deref(), Some(b"1".as_slice()));
                 assert_eq!(ro.get(db, b"unsynced").expect("get unsynced"), None);
             })
         };
@@ -363,7 +363,7 @@ fn strict_commit_and_adopt_resized_map_maintain_linearizability() {
             let gate = Arc::clone(&gate);
             thread::spawn(move || {
                 let ro = gate.begin_read().expect("begin_read adopts MapResized");
-                assert_eq!(ro.get(db, b"init").unwrap(), Some(b"1".as_slice()));
+                assert_eq!(ro.get(db, b"init").unwrap().as_deref(), Some(b"1".as_slice()));
             })
         };
         let t_write = {

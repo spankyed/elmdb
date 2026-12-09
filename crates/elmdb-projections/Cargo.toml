@@ -23,10 +23,10 @@ rustc-hash.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
 elmdb-lmdb.workspace = true
 elmdb-sim.workspace = true
 proptest.workspace = true
-tempfile.workspace = true

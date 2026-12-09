@@ -41,11 +41,41 @@ pub enum StorageError {
     #[error("savepoint depth mismatch (expected={expected}, actual={actual})")]
     SavepointMismatch { expected: u32, actual: u32 },
 
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+
+    #[error("storage space exhausted: {0}")]
+    StorageFull(String),
+
     #[error("invalid storage state: {0}")]
     InvalidState(String),
 
     #[error("storage corruption detected: {0}")]
     Corrupted(String),
+
+    #[error("incompatible database storage format: {0}")]
+    WrongFormat(String),
+
+    #[error("not a valid database: {0}")]
+    NotADatabase(String),
+
+    #[error("no database found: {0}")]
+    NoDatabase(String),
+
+    #[error("database was replaced elsewhere: {0}")]
+    DataReplaced(String),
+
+    #[error("write transaction conflicted with concurrent commit: {0}")]
+    WriteConflict(String),
+
+    #[error("projection cursor moved concurrently: {0}")]
+    CursorMoved(String),
+
+    #[error("resource limit exceeded: {0}")]
+    ResourceLimit(String),
+
+    #[error("storage handle is closed")]
+    Closed,
 
     #[error("durability gate is permanently poisoned after prior sync failure: {0}")]
     Poisoned(String),

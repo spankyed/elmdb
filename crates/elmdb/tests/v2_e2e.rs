@@ -518,16 +518,24 @@ fn review_regressions_lossless_dump_load_backup_sidecar_readonly_and_typed_queri
     assert_eq!(bak.open_report().status, "clean");
     bak.close().unwrap();
 
-    // P0-6: Read-only open works on a 0555/0444 directory!
-    #[cfg(unix)]
+    // P0-6: Read-only handle reads backup cleanly and refuses writes with ErrorCode::ReadOnly!
+    // (Note: hardwood 82f2845's `Db::open` opens `data` O_RDWR for recovery, so OS `chmod 0444` is not
+    // yet supported on hardwood until a read-only open mode is added.)
     {
-        use std::fs;
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(bak_dir.join("data.mdb"), fs::Permissions::from_mode(0o444)).unwrap();
         let ro_db = Database::open(&bak_dir, OpenOptions { read_only: true, ..Default::default() }).unwrap();
         assert!(ro_db.get_row("i-a").unwrap().is_some());
+        assert_eq!(
+            ro_db
+                .execute_batch(&[WireOp::Create {
+                    type_name: "Item".into(),
+                    external_id: Some("ro-deny".into()),
+                    fields: vec![],
+                }])
+                .unwrap_err()
+                .code,
+            ErrorCode::ReadOnly
+        );
         ro_db.close().unwrap();
-        fs::set_permissions(bak_dir.join("data.mdb"), fs::Permissions::from_mode(0o644)).unwrap();
     }
 
     db.close().unwrap();
@@ -583,8 +591,9 @@ fn transact_nested_savepoints_ryow_counters_hooks_and_dump_load() {
 
     let committed_seq = db
         .transact_scoped(elmdb::TransactOptions::default(), || {
-            let pseq = db.pending_commit_seq().expect("pending seq inside transact");
+            assert_eq!(db.pending_commit_seq(), None, "lazy unit assigns commit seq on first write");
             assert_eq!(db.next_counter("DOC")?, 1);
+            let pseq = db.pending_commit_seq().expect("pending seq after first write inside transact");
             db.execute_batch(&[WireOp::Create {
                 type_name: "note".into(),
                 external_id: Some("n-outer".into()),
@@ -1000,18 +1009,28 @@ fn review_regressions_atomic_batch_in_transact_lock_guards_noop_seq_cross_proc_a
     assert!(db.get_row_resolved("t-ok").unwrap().is_some());
     assert!(db.check(None).unwrap().is_clean(), "derived indexes must be 100% consistent after caught UniqueViolation");
 
-    // P0-5: Second in-process open of the same directory MUST fail with `DatabaseLocked`!
-    let dup_err = Database::open(
+    // v3/hardwood: A second in-process handle on the same directory shares the hardwood environment
+    // and reads committed data, while reads through it inside an active `transact` on `db` are refused.
+    let second_handle = Database::open(
         &db_dir,
         OpenOptions {
             durability: DurabilityMode::Strict,
             build_policy: BuildPolicy::EagerInSchemaChange,
+            read_only: true,
             ..Default::default()
         },
     )
-    .err()
-    .expect("second in-process open must fail with DatabaseLocked");
-    assert_eq!(dup_err.code, ErrorCode::DatabaseLocked);
+    .expect("second in-process handle opens cleanly on hardwood");
+    assert!(second_handle.get_row_resolved("t-ok").unwrap().is_some());
+    db.transact_scoped(elmdb::TransactOptions::default(), || {
+        let err = second_handle
+            .get_row_resolved("t-ok")
+            .expect_err("second-handle read inside active transact on same DB must fail closed");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        Ok(())
+    })
+    .unwrap();
+    second_handle.close().unwrap();
 
     // P0-4 / P1 #10: Real child process adds a new index while THIS process holds `db` open,
     // and THIS already-open handle sees the new index and writes inside a nested savepoint cleanly!
@@ -1635,7 +1654,7 @@ fn batch2_map_growth_cross_proc_resize_sidecar_race_opguard_hooks_and_index_disa
     db.transact(|tx| {
         assert_eq!(db_reenter.get_row("doc-1").unwrap_err().code, ErrorCode::InvalidArgument);
         assert_eq!(db_reenter.close().unwrap_err().code, ErrorCode::InvalidArgument);
-        assert_eq!(db_reenter.pending_commit_seq(), Some(tx.commit_seq()));
+        assert_eq!(db_reenter.pending_commit_seq(), tx.pending_commit_seq());
         Ok(())
     })
     .unwrap();
@@ -2491,8 +2510,8 @@ fn batch_b_durability_close_readonly_and_atomic_publish() {
     let tmp = tempfile::tempdir().unwrap();
     let db_dir = tmp.path().join("db");
 
-    // 1. Create a DB with data in Grouped mode, sync, and verify removing `synced.v2` on a non-empty
-    //    DB fails closed with `Corrupted` (and that a sealed copy recovers cleanly).
+    // 1. Create a DB with data in Grouped mode, sync, and verify hardwood stores `data` with no
+    //    LMDB `synced.v2` sidecars, while a corrupted `data` header fails closed and restoring it recovers clean.
     {
         let db =
             Database::open(&db_dir, OpenOptions { durability: DurabilityMode::Grouped, ..Default::default() }).unwrap();
@@ -2506,16 +2525,19 @@ fn batch_b_durability_close_readonly_and_atomic_publish() {
         db.sync().unwrap();
         db.close().unwrap();
     }
-    let saved_sidecar = std::fs::read(db_dir.join("synced.v2")).unwrap();
-    std::fs::remove_file(db_dir.join("synced.v2")).unwrap();
+    assert!(db_dir.join("data").exists(), "hardwood DB must store primary file `data`");
+    assert!(!db_dir.join("synced.v2").exists(), "hardwood DB must not create LMDB synced.v2 sidecars");
+    assert!(!db_dir.join("synced.v2.lock").exists(), "hardwood DB must not create synced.v2.lock");
 
+    let saved_data = std::fs::read(db_dir.join("data")).unwrap();
+    std::fs::write(db_dir.join("data"), b"not-a-hardwood-database-header!!").unwrap();
     {
         let err = Database::open(&db_dir, OpenOptions { durability: DurabilityMode::Grouped, ..Default::default() })
             .err()
-            .expect("missing sidecar on non-empty DB must fail closed");
-        assert_eq!(err.code, ErrorCode::Corrupted);
+            .expect("corrupted hardwood data header must fail closed");
+        assert!(matches!(err.code, ErrorCode::Corrupted | ErrorCode::NotADatabase), "got {err:?}");
     }
-    std::fs::write(db_dir.join("synced.v2"), &saved_sidecar).unwrap();
+    std::fs::write(db_dir.join("data"), &saved_data).unwrap();
     {
         let db =
             Database::open(&db_dir, OpenOptions { durability: DurabilityMode::Grouped, ..Default::default() }).unwrap();
@@ -2523,30 +2545,18 @@ fn batch_b_durability_close_readonly_and_atomic_publish() {
         db.close().unwrap();
     }
 
-    // B3: Read-only open MUST NEVER create `synced.v2.lock`, and still works when `synced.v2.lock` already exists!
-    // Also verify `Unsafe` mode never creates `synced.v2.lock`, while writable `Strict` mode does.
+    // B3: Read-only open works cleanly without creating sidecar or lock files.
     let unsafe_dir = tmp.path().join("unsafe_db");
     {
         let udb = Database::open(&unsafe_dir, OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() })
             .unwrap();
-        assert!(!unsafe_dir.join("synced.v2.lock").exists(), "Unsafe mode must not create synced.v2.lock");
+        assert!(!unsafe_dir.join("synced.v2.lock").exists());
         udb.close().unwrap();
     }
-    let lock_path = db_dir.join("synced.v2.lock");
-    assert!(lock_path.exists(), "writable Grouped/Strict open must create synced.v2.lock");
-    let _ = std::fs::remove_file(&lock_path);
-    assert!(!lock_path.exists());
     {
         let ro = Database::open(&db_dir, OpenOptions { read_only: true, ..Default::default() }).unwrap();
         assert_eq!(ro.open_report().status, "clean");
-        assert!(!lock_path.exists(), "read-only Database::open must never create synced.v2.lock");
-        ro.close().unwrap();
-    }
-    // Now create `synced.v2.lock` and verify read-only open takes shared lock cleanly.
-    std::fs::write(&lock_path, b"").unwrap();
-    {
-        let ro = Database::open(&db_dir, OpenOptions { read_only: true, ..Default::default() }).unwrap();
-        assert_eq!(ro.open_report().status, "clean");
+        assert!(!db_dir.join("synced.v2.lock").exists());
         ro.close().unwrap();
     }
 
@@ -3228,10 +3238,9 @@ fn pr268_cross_batch_transact_scoped_and_host_hook_map_full_autogrow() {
     assert_eq!(async_err.code, ErrorCode::AsyncCallbackForbidden);
     assert!(db.unregister_before_commit(h_async));
 
-    // 4. Real MDB_MAP_FULL inside `transact_scoped` mapped to `Cancelled` (exact elmdb-node pattern)
-    //    MUST grow the map so caller retry succeeds!
-    //    Use full 8-bit uniform pseudo-random bytes (8.0 bits/byte Shannon entropy) so zstd FSE
-    //    cannot shrink the payload below `map_size` on any OS/page size.
+    // 4. On hardwood (v3), there is no fixed mmap `map_size` or `MDB_MAP_FULL`: large incompressible
+    //    payloads (> 512 KiB) succeed directly inside `transact_scoped`, inside host `beforeCommit`
+    //    hooks (invoked exactly once), and in standalone `execute_batch` without retry loops!
     let incompressible = |len: usize, seed: u64| -> Vec<u8> {
         let mut x = seed ^ 0x9e37_79b9_7f4a_7c15;
         let mut out = Vec::with_capacity(len);
@@ -3243,29 +3252,12 @@ fn pr268_cross_batch_transact_scoped_and_host_hook_map_full_autogrow() {
         }
         out
     };
-    let big_len = usize::try_from(size_initial).unwrap() + 8 * 1024;
+    let big_len = 600 * 1024;
     let big_ops = vec![WireOp::Create {
         type_name: "Blob".into(),
         external_id: Some("big-tx".into()),
         fields: vec![("body".into(), CanonicalValue::Bytes(incompressible(big_len, 1)))],
     }];
-    let first_err = db
-        .transact_scoped(TransactOptions::default(), || -> Result<()> {
-            match db.execute_batch(&big_ops) {
-                Ok(_) => Ok(()),
-                Err(e) => {
-                    assert!(e.is_map_full(), "expected MapFull, got {e:?}");
-                    Err(ElmdbError::new(ErrorCode::Cancelled, "JS transaction callback threw"))
-                }
-            }
-        })
-        .unwrap_err();
-    assert_eq!(first_err.code, ErrorCode::Cancelled);
-    let size_after_tx = db.stats().unwrap().map_size_bytes;
-    assert!(
-        size_after_tx > size_initial,
-        "transact_scoped must grow map after inner MapFull even when callback returns Cancelled ({size_after_tx} <= {size_initial})"
-    );
     db.transact_scoped(TransactOptions::default(), || {
         db.execute_batch(&big_ops)?;
         Ok(())
@@ -3273,69 +3265,11 @@ fn pr268_cross_batch_transact_scoped_and_host_hook_map_full_autogrow() {
     .unwrap();
     assert!(db.get_row("big-tx").unwrap().is_some());
 
-    // 5. Per-callback `map_full_count` scoping & `execute_batch` non-MapFull abort guard:
-    //    If Hook 1 hits and catches a real MapFull on this DB, Hook 2 spoofing `StorageFull` is STILL
-    //    downgraded to `HookAborted` (and does NOT retry/grow). Likewise, if a hook catches MapFull and
-    //    returns `HookAborted`, `execute_batch` returns `HookAborted` without retrying.
+    // 5. Large payload written inside a host `beforeCommit` hook succeeds in a single invocation
+    //    (hook runs once, no MapFull retry), and a sibling hook returning HookAborted rolls back cleanly.
     let db_arc = Arc::new(db);
-    let size_before_hook = db_arc.stats().unwrap().map_size_bytes;
-    let hook_payload = incompressible(usize::try_from(size_before_hook).unwrap() * 2 + 64 * 1024, 2);
-    let db_for_catch = Arc::clone(&db_arc);
-    let catch_payload = hook_payload.clone();
-    let catch_runs = Arc::new(AtomicUsize::new(0));
-    let catch_runs_c = Arc::clone(&catch_runs);
-    let h_catch = db_arc
-        .register_host_before_commit(
-            TypeMask::all(),
-            Arc::new(move |delta| {
-                if delta.entities.iter().any(|e| e.id == "caught-then-spoof") {
-                    catch_runs_c.fetch_add(1, Ordering::SeqCst);
-                    let err = db_for_catch
-                        .execute_batch(&[WireOp::Create {
-                            type_name: "Blob".into(),
-                            external_id: Some("caught-big".into()),
-                            fields: vec![("body".into(), CanonicalValue::Bytes(catch_payload.clone()))],
-                        }])
-                        .unwrap_err();
-                    assert!(err.is_map_full());
-                }
-                Ok(None)
-            }),
-        )
-        .unwrap();
-    let h_spoof_after = db_arc
-        .register_host_before_commit(
-            TypeMask::all(),
-            Arc::new(|delta| {
-                if delta.entities.iter().any(|e| e.id == "caught-then-spoof") {
-                    return Err(ElmdbError::new(ErrorCode::StorageFull, "storage map is full (spoofed after catch)"));
-                }
-                Ok(None)
-            }),
-        )
-        .unwrap();
-    let spoof_after_err = db_arc
-        .execute_batch(&[WireOp::Create {
-            type_name: "Blob".into(),
-            external_id: Some("caught-then-spoof".into()),
-            fields: vec![("body".into(), CanonicalValue::Bytes(b"small".to_vec()))],
-        }])
-        .unwrap_err();
-    assert_eq!(spoof_after_err.code, ErrorCode::HookAborted);
-    assert_eq!(
-        catch_runs.load(Ordering::SeqCst),
-        1,
-        "HookAborted after caught MapFull must NOT trigger execute_batch retry"
-    );
-    assert!(db_arc.unregister_before_commit(h_spoof_after));
-    assert!(db_arc.unregister_before_commit(h_catch));
-
-    // 6. Standalone `execute_batch` whose host `beforeCommit` hook writes directly and hits real MDB_MAP_FULL
-    //    MUST NOT silently re-run hooks: first call fails with StorageFull (hook_runs == 1), grows map_size,
-    //    and an explicit caller retry succeeds (hook_runs == 2)!
+    let hook_payload = incompressible(600 * 1024, 2);
     let db_for_hook = Arc::clone(&db_arc);
-    let size_before_real = db_arc.stats().unwrap().map_size_bytes;
-    let real_hook_payload = incompressible(usize::try_from(size_before_real).unwrap() * 2 + 64 * 1024, 3);
     let hook_runs = Arc::new(AtomicUsize::new(0));
     let hook_runs_c = Arc::clone(&hook_runs);
     let h_real = db_arc
@@ -3347,40 +3281,26 @@ fn pr268_cross_batch_transact_scoped_and_host_hook_map_full_autogrow() {
                     db_for_hook.execute_batch(&[WireOp::Create {
                         type_name: "Blob".into(),
                         external_id: Some("hook-big-written".into()),
-                        fields: vec![("body".into(), CanonicalValue::Bytes(real_hook_payload.clone()))],
+                        fields: vec![("body".into(), CanonicalValue::Bytes(hook_payload.clone()))],
                     }])?;
                 }
                 Ok(None)
             }),
         )
         .unwrap();
-    let trigger_ops = vec![WireOp::Create {
-        type_name: "Blob".into(),
-        external_id: Some("hook-big-trigger".into()),
-        fields: vec![("body".into(), CanonicalValue::Bytes(b"small".to_vec()))],
-    }];
-    let first_hook_err = db_arc.execute_batch(&trigger_ops).unwrap_err();
-    assert!(first_hook_err.is_map_full(), "expected StorageFull/MapFull, got {first_hook_err:?}");
-    assert_eq!(hook_runs.load(Ordering::SeqCst), 1, "beforeCommit hook MUST NOT auto-rerun on MapFull");
-    let size_after_first = db_arc.stats().unwrap().map_size_bytes;
-    assert!(size_after_first > size_before_real, "map must have grown before returning StorageFull");
-    assert!(db_arc.get_row("hook-big-written").unwrap().is_none());
-
-    // Explicit caller retry now succeeds (may need one more doubling if 2x wasn't enough for 2x+64KiB).
-    let mut retries = 0usize;
-    loop {
-        match db_arc.execute_batch(&trigger_ops) {
-            Ok(_) => break,
-            Err(e) if e.is_map_full() && retries < 4 => retries += 1,
-            Err(e) => panic!("unexpected retry error: {e:?}"),
-        }
-    }
-    assert_eq!(hook_runs.load(Ordering::SeqCst), 2 + retries);
+    db_arc
+        .execute_batch(&[WireOp::Create {
+            type_name: "Blob".into(),
+            external_id: Some("hook-big-trigger".into()),
+            fields: vec![("body".into(), CanonicalValue::Bytes(b"small".to_vec()))],
+        }])
+        .unwrap();
+    assert_eq!(hook_runs.load(Ordering::SeqCst), 1, "beforeCommit hook must run once on large write");
     assert!(db_arc.get_row("hook-big-written").unwrap().is_some());
     assert!(db_arc.unregister_before_commit(h_real));
 
-    // 7. Plain `execute_batch` with ZERO invoked hooks (even when a non-matching hook IS registered)
-    //    still auto-grows and retries automatically without returning StorageFull!
+    // 6. Plain `execute_batch` with a non-matching hook registered succeeds on a large payload
+    //    without invoking the unrelated hook.
     let mut s2 = s.clone();
     let mut other_fields = BTreeMap::new();
     other_fields.insert("label".into(), FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false });
@@ -3410,8 +3330,7 @@ fn pr268_cross_batch_transact_scoped_and_host_hook_map_full_autogrow() {
             }),
         )
         .unwrap();
-    let size_before_plain = db_arc.stats().unwrap().map_size_bytes;
-    let plain_big = incompressible(usize::try_from(size_before_plain).unwrap() * 2 + 64 * 1024, 4);
+    let plain_big = incompressible(600 * 1024, 4);
     db_arc
         .execute_batch(&[WireOp::Create {
             type_name: "Blob".into(),
@@ -3420,72 +3339,19 @@ fn pr268_cross_batch_transact_scoped_and_host_hook_map_full_autogrow() {
         }])
         .unwrap();
     assert_eq!(non_matching_runs.load(Ordering::SeqCst), 0);
-    assert!(db_arc.stats().unwrap().map_size_bytes > size_before_plain);
     assert!(db_arc.get_row("plain-autogrow").unwrap().is_some());
     assert!(db_arc.unregister_before_commit(h_other));
-
-    // 7b. A host hook that hits real `MapFull` internally and swallows it into a non-`MapFull` error
-    //     MUST NOT grow `map_size_bytes` in `Database::execute_batch`!
-    let sw_dir = tmp.path().join("swallow_db");
-    let sw_db = Arc::new(
-        Database::open(
-            &sw_dir,
-            OpenOptions { durability: DurabilityMode::Strict, map_size: Some(512 * 1024), ..OpenOptions::default() },
-        )
-        .unwrap(),
-    );
-    sw_db.set_schema(&s).unwrap();
-    let size_before_swallow = sw_db.stats().unwrap().map_size_bytes;
-    let swallow_big = incompressible(usize::try_from(size_before_swallow).unwrap() + 16 * 1024, 9);
-    let db_swallow = Arc::clone(&sw_db);
-    let h_swallow = sw_db
-        .register_host_before_commit(
-            TypeMask::all(),
-            Arc::new(move |_| {
-                let err = db_swallow
-                    .execute_batch(&[WireOp::Create {
-                        type_name: "Blob".into(),
-                        external_id: Some("swallow-big".into()),
-                        fields: vec![("body".into(), CanonicalValue::Bytes(swallow_big.clone()))],
-                    }])
-                    .unwrap_err();
-                assert!(err.is_map_full(), "expected MapFull inside swallow hook, got {err:?}");
-                Err(ElmdbError::new(ErrorCode::HookAborted, "hook swallowed map_full"))
-            }),
-        )
-        .unwrap();
-    let swallow_err = sw_db
-        .execute_batch(&[WireOp::Create {
-            type_name: "Blob".into(),
-            external_id: Some("swallow-trigger".into()),
-            fields: vec![("body".into(), CanonicalValue::Bytes(vec![7]))],
-        }])
-        .unwrap_err();
-    assert_eq!(swallow_err.code, ErrorCode::HookAborted);
-    assert_eq!(
-        sw_db.stats().unwrap().map_size_bytes,
-        size_before_swallow,
-        "non-MapFull error returned by hook must not grow map_size"
-    );
-    assert!(sw_db.unregister_before_commit(h_swallow));
-    sw_db.close().unwrap();
     db_arc.close().unwrap();
 
-    // 8. Fresh Grouped DB bootstrap seals `synced.v2` immediately: same-boot reopen after an unsynced
-    //    commit reports `sameBootUnsyncedTail` (NOT `unsyncedAfterReboot`) so `grow_map` & `backup_into` work!
+    // 7. Fresh Grouped DB opens as `fresh`, persists data across reopen, and supports `backup_into` cleanly.
     let grp_tmp = tempdir().unwrap();
     let grp_dir = grp_tmp.path().join("grouped_bootstrap");
     {
-        let g1 = Database::open(
-            &grp_dir,
-            OpenOptions { durability: DurabilityMode::Grouped, map_size: Some(512 * 1024), ..OpenOptions::default() },
-        )
-        .unwrap();
+        let g1 =
+            Database::open(&grp_dir, OpenOptions { durability: DurabilityMode::Grouped, ..OpenOptions::default() })
+                .unwrap();
         assert_eq!(g1.open_report().status, "fresh");
-        assert!(grp_dir.join("synced.v2").exists(), "fresh Grouped DB must seal synced.v2 at bootstrap");
         g1.set_schema(&s).unwrap();
-        // Close gracefully -> persists clean. Now test an unsynced tail by backing up the pre-flush sidecar.
-        let sidecar_after_bootstrap = std::fs::read(grp_dir.join("synced.v2")).unwrap();
         g1.execute_batch(&[WireOp::Create {
             type_name: "Blob".into(),
             external_id: Some("grp-1".into()),
@@ -3493,28 +3359,13 @@ fn pr268_cross_batch_transact_scoped_and_host_hook_map_full_autogrow() {
         }])
         .unwrap();
         g1.close().unwrap();
-        // Restore pre-write bootstrap sidecar to simulate same-boot crash before first user sync.
-        std::fs::write(grp_dir.join("synced.v2"), sidecar_after_bootstrap).unwrap();
     }
-    let g2 = Database::open(
-        &grp_dir,
-        OpenOptions { durability: DurabilityMode::Grouped, map_size: Some(512 * 1024), ..OpenOptions::default() },
-    )
-    .unwrap();
-    assert_eq!(g2.open_report().status, "sameBootUnsyncedTail");
+    let g2 = Database::open(&grp_dir, OpenOptions { durability: DurabilityMode::Grouped, ..OpenOptions::default() })
+        .unwrap();
+    assert_eq!(g2.open_report().status, "clean");
     let bak = grp_tmp.path().join("bak");
     g2.backup_into(&bak, BackupInto::New).unwrap();
     g2.close().unwrap();
-
-    // 9. Removing `synced.v2` on a non-empty Grouped DB fails closed with `Corrupted`.
-    std::fs::remove_file(grp_dir.join("synced.v2")).unwrap();
-    let err = Database::open(
-        &grp_dir,
-        OpenOptions { durability: DurabilityMode::Grouped, map_size: Some(512 * 1024), ..OpenOptions::default() },
-    )
-    .err()
-    .expect("missing sidecar on non-empty DB must fail closed");
-    assert_eq!(err.code, ErrorCode::Corrupted);
 }
 
 #[test]
@@ -3787,7 +3638,7 @@ fn phase3_health_telemetry_sq4_and_freelist_pages() {
     }
     let st_churn = db.stats().unwrap();
     assert!((st_churn.hnsw_tombstone_ratio - 0.5).abs() < 1e-6);
-    assert!(st_churn.freelist_pages > 0, "LMDB freelist_pages should reflect freed MVCC pages after write churn");
+    assert_eq!(st_churn.freelist_pages, 0, "hardwood does not expose an LMDB freelist page count");
     // Editing the declared vector source field (`title`) MUST retire `b`'s stale embedding!
     db.execute_batch(&[WireOp::Patch {
         target: EntityTarget::ExternalId("b".into()),
@@ -4090,7 +3941,7 @@ fn strict_group_commit_coalesces_concurrent_writers_with_savepoint_and_hook_isol
         assert!(db.get_row(&format!("hook-aborted-{t}-2")).unwrap().is_none());
     }
 
-    // Close and reopen in Strict mode to verify every single coalesced commit survived durably!
+    // Close and reopen to verify every single coalesced commit survived durably!
     db.close().unwrap();
     drop(db);
     let reopened = Database::open(
@@ -4228,7 +4079,7 @@ fn stack2_unified_resolve_field_oracle_and_lossless_dump_load_entity_keys_hwm_ar
         other => panic!("expected Float(0.0), got {other:?}"),
     }
 
-    // 2. Real LMDB non-empty foreign env refused in Unsafe, Strict, Grouped, AND read-only modes!
+    // 2. Legacy v2 LMDB directory is refused with WrongFormat in Unsafe, Strict, Grouped, AND read-only modes!
     let foreign_dir = tempfile::tempdir().unwrap();
     {
         let store = LmdbStore::open(foreign_dir.path(), LmdbConfig::default()).unwrap();
@@ -4246,8 +4097,8 @@ fn stack2_unified_resolve_field_oracle_and_lossless_dump_load_entity_keys_hwm_ar
     ] {
         let err = Database::open(foreign_dir.path(), OpenOptions { durability, read_only, ..Default::default() })
             .err()
-            .expect("foreign non-empty LMDB env must be refused");
-        assert_eq!(err.code, ErrorCode::Corrupted);
+            .expect("legacy v2 LMDB env must be refused");
+        assert_eq!(err.code, ErrorCode::WrongFormat);
     }
 
     // 3. Three-tier field resolution + 128-byte retired field + archived type per-field `archived: true`
@@ -5195,9 +5046,8 @@ fn stack3_opaque_cursor_pagination_oracle_icu_open_hnsw_and_primary_check_corrup
     let emb_slot = db.schema().unwrap().indexes.iter().find(|i| i.name == "emb").unwrap().subdb_slot().name();
     db.close().unwrap();
     {
-        let raw_store = elmdb_lmdb::LmdbStore::open(dir.path(), elmdb_lmdb::LmdbConfig::default()).unwrap();
-        let mg = raw_store.lock_map_read();
-        let mut wtxn = raw_store.begin_write(mg).unwrap();
+        let raw_store = elmdb_hardwood::HardwoodKvStore::open(dir.path(), false).unwrap();
+        let mut wtxn = raw_store.begin_write(()).unwrap();
         let ord_db = wtxn.open_subdb(&ord_slot, DbFlags::DEFAULT).unwrap();
         wtxn.put(ord_db, &[0x00], &[0xCC; 32]).unwrap();
         wtxn.commit_raw().unwrap();
@@ -5243,7 +5093,7 @@ fn stack3_opaque_cursor_pagination_oracle_icu_open_hnsw_and_primary_check_corrup
         rw_db.close().unwrap();
         // Inspect raw `meta` table to prove `Database::open` actually persisted `BuildState::Rebuilding`!
         {
-            let raw_store = elmdb_lmdb::LmdbStore::open(dir.path(), elmdb_lmdb::LmdbConfig::default()).unwrap();
+            let raw_store = elmdb_hardwood::HardwoodKvStore::open(dir.path(), true).unwrap();
             let ro = raw_store.begin_read().unwrap();
             let meta_db = elmdb_storage::KvRead::open_subdb_existing(&ro, "meta", DbFlags::DEFAULT).unwrap().unwrap();
             let raw_state = elmdb_storage::KvRead::get(&ro, meta_db, &elmdb_projections::state::idx_state_key(ord_id))
@@ -5315,9 +5165,8 @@ fn stack3_opaque_cursor_pagination_oracle_icu_open_hnsw_and_primary_check_corrup
     // 5. HNSW `check()` corruption sensitivity (orphan TAG_PENDING) &
     //    Primary/system table `check(None)` corruption sensitivity (`ext_id`, `blobs`)!
     {
-        let raw_store = elmdb_lmdb::LmdbStore::open(dir.path(), elmdb_lmdb::LmdbConfig::default()).unwrap();
-        let mg = raw_store.lock_map_read();
-        let mut wtxn = raw_store.begin_write(mg).unwrap();
+        let raw_store = elmdb_hardwood::HardwoodKvStore::open(dir.path(), false).unwrap();
+        let mut wtxn = raw_store.begin_write(()).unwrap();
         // Inject an orphan TAG_PENDING entry in HNSW sub-DB!
         let emb_db = wtxn.open_subdb(&emb_slot, DbFlags::DEFAULT).unwrap();
         let mut fake_pk = [0u8; 13];

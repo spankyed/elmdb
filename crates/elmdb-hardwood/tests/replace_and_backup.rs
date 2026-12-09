@@ -67,10 +67,15 @@ fn replace_with_dir_100_trees_apack_shape_in_one_atomic_commit_without_leases() 
         src.wait_durable_strict(c.seq).expect("sync src");
     }
 
-    // Perform atomic 100-tree replacement in ONE commit!
-    let receipt = dst.replace_with_dir(src_dir.path(), &[]).expect("100-tree replace_with_dir");
+    // Perform atomic 100-tree replacement in ONE commit! Explicitly pass `TREE_FEED` and
+    // `commit_log` in `extra_trees` to confirm both are still filtered out.
+    let receipt = dst.replace_with_dir(src_dir.path(), &[TREE_FEED, b"commit_log"]).expect("100-tree replace_with_dir");
     assert_eq!(receipt.replacement_epoch, 1);
-    assert_eq!(receipt.planted_trees, 100, "15 non-feed primary trees + 85 index trees = 100 trees");
+    assert_eq!(
+        receipt.planted_trees,
+        PRIMARY_TREES.len() - 2 + 85,
+        "all non-feed/non-commit_log primary trees + 85 index trees"
+    );
     assert_eq!(dst.known_replacement_epoch(), 1);
     assert!(dst.replaced_elsewhere().expect("replaced_elsewhere").is_none());
     dst.wait_durable_strict(receipt.seq).expect("sync dst");

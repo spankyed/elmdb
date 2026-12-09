@@ -23,6 +23,16 @@ pub use elmdb_engine::{
     IndexKind, OnDeletePolicy, RawEndpoint, RawField, RawFieldKind, RawIndex, RawIndexKind, RawRelation, RawSchema,
     RawType, RelKindId, SchemaDiff, StoredEdge, StoredRow, TxnCtx, TypeId, TypeMask,
 };
+pub use elmdb_hardwood::{
+    ChangedEntities, ChangedPosition, CursorAdvanceSpec, CursorPassTarget, CursorPositionTarget, Durability,
+    DurabilityCallback, ExternalChangeListener, HardwoodError, HardwoodKvStore, Seq, StoredCursorValue, js_safe_to_seq,
+    seq_to_js_safe, u64_to_seq,
+};
+
+/// Maps a [`HardwoodError`] to the canonical [`Error`] (`ElmdbError`) taxonomy.
+pub fn hardwood_error_to_elmdb(err: HardwoodError) -> Error {
+    Error::from(elmdb_storage::StorageError::from(err))
+}
 pub use elmdb_invalidation::{
     InvalidationStats, LiveQueryHub, NextDue, TickResult, WatchId, WatchMode, WatchPolicy, hash_result_128,
 };

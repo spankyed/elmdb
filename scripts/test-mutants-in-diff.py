@@ -189,11 +189,12 @@ class CommandAndArgsTests(unittest.TestCase):
             "2", Path("out/elmdb-storage"), ["--in-diff", "branch.diff"], [], "elmdb-storage", []
         )
         self.assertEqual(
-            storage_cmd[-8:],
+            storage_cmd[-10:],
             [
                 "--test-package", "elmdb-storage",
                 "--test-package", "elmdb-sim",
                 "--test-package", "elmdb-lmdb",
+                "--test-package", "elmdb-hardwood",
                 "--test-package", "elmdb",
             ],
         )

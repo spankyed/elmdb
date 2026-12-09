@@ -45,5 +45,10 @@ export type ErrorCode =
   | 'ALREADY_LOADED'
   | 'TXN_FULL'
   | 'TYPE_MISMATCH'
+  | 'WRONG_FORMAT'
+  | 'NOT_A_DATABASE'
+  | 'DATA_REPLACED'
+  | 'WRITE_CONFLICT'
+  | 'CURSOR_MOVED'
 ;
 

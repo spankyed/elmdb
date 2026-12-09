@@ -155,7 +155,7 @@ fn engine_never_installs_collector_and_installed_collector_hears_every_operation
     assert_eq!(writes.len(), 1);
     assert_eq!(writes[0].field("durable"), "true");
     assert_eq!(writes[0].field(names::OUTCOME), "durable");
-    let growths: u64 = writes[0].field(names::GROWTHS).parse().expect("growths recorded on MapFull retry");
-    assert!(growths >= 1, "expected >= 1 map growth, got {}", writes[0].0);
+    // Hardwood auto-expands without fixed-mmap MapFull retries, so `growths` is omitted (0).
+    assert!(writes[0].0.get(names::GROWTHS).is_none(), "hardwood should not record LMDB map growths: {}", writes[0].0);
     db.close().unwrap();
 }

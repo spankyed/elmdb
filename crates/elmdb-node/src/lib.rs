@@ -18,11 +18,13 @@ use elmdb::protocol::{
     CanonicalRow, QuerySpec, Schema,
 };
 use elmdb::{
-    BackupInto, BuildPolicy, DurabilityMode, EdgeDir, ExecBudgets, TransactOptions as EngineTransactOptions, TypeMask,
-    WatchId, WatchMode, WatchPolicy,
+    BackupInto, BuildPolicy, ChangedPosition, CursorAdvanceSpec, CursorPassTarget, CursorPositionTarget, Durability,
+    DurabilityMode, EdgeDir, ExecBudgets, HardwoodError, StoredCursorValue, TransactOptions as EngineTransactOptions,
+    TypeMask, WatchId, WatchMode, WatchPolicy, js_safe_to_seq, seq_to_js_safe, u64_to_seq,
 };
 use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode};
 use napi::bindgen_prelude::*;
+use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 
 #[cfg(feature = "diagnostics")]
@@ -1737,6 +1739,10 @@ pub struct OpenOptions<'env> {
     pub watch_turn_slice_ms: Option<f64>,
     /// Periodic durability sync interval in milliseconds for `durability: "grouped"` (default 250; `0` disables timer).
     pub group_commit_interval_ms: Option<f64>,
+    /// Test-only journal segment retention cap forwarded to `hardwood::Options::feed_cap_segments`
+    /// (`api-decisions.md` §5, §14).
+    #[napi(js_name = "unsafeTestFeedCapSegments")]
+    pub unsafe_test_feed_cap_segments: Option<f64>,
 }
 
 /// Watch throttling & delivery mode policy for `registerWatch`.
@@ -2009,6 +2015,9 @@ fn parse_open_options(env: &Env, opts: Option<OpenOptions<'_>>) -> Result<(elmdb
         if let Some(gc) = whole("groupCommitIntervalMs", o.group_commit_interval_ms, 0.0)? {
             out.group_commit_interval = std::time::Duration::from_millis(gc);
         }
+        if let Some(cap) = whole("unsafeTestFeedCapSegments", o.unsafe_test_feed_cap_segments, 1.0)? {
+            out.unsafe_test_feed_cap_segments = Some(cap);
+        }
         if let Some(s) = o.schema {
             if out.read_only {
                 return Err(to_js(ElmdbError::new(ErrorCode::ReadOnly, "cannot apply schema when opening read-only")));
@@ -2047,10 +2056,16 @@ pub struct Database {
     health: Health,
     /// Tracks `(engine_hook_id, js_hook_key)` registered on this JS thread so `close()`/`Drop` cleans them up.
     js_hooks: RefCell<Vec<(u64, u64)>>,
+    /// Tracks `onFoundElsewhere` listener IDs registered on this handle so `close()`/`Drop` drops their TSFNs.
+    found_elsewhere_subs: RefCell<Vec<u64>>,
 }
 
 impl Drop for Database {
     fn drop(&mut self) {
+        let subs = std::mem::take(&mut *self.found_elsewhere_subs.borrow_mut());
+        for id in subs {
+            let _ = self.inner.off_found_elsewhere(id);
+        }
         let hooks = std::mem::take(&mut *self.js_hooks.borrow_mut());
         if !hooks.is_empty() {
             for (engine_id, js_key) in hooks {
@@ -2096,7 +2111,12 @@ impl Task for OpenTask {
     }
 
     fn resolve(&mut self, _env: Env, db: Self::Output) -> napi::Result<Self::JsValue> {
-        Ok(Database { inner: Held::new(db), health: Health::default(), js_hooks: RefCell::new(Vec::new()) })
+        Ok(Database {
+            inner: Held::new(db),
+            health: Health::default(),
+            js_hooks: RefCell::new(Vec::new()),
+            found_elsewhere_subs: RefCell::new(Vec::new()),
+        })
     }
 
     fn reject(&mut self, env: Env, err: napi::Error) -> napi::Result<Self::JsValue> {
@@ -2132,7 +2152,12 @@ impl Database {
             }
             exit::close_at_exit(&env, &db)
                 .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))?;
-            Ok(Database { inner: Held::new(db), health: Health::default(), js_hooks: RefCell::new(Vec::new()) })
+            Ok(Database {
+                inner: Held::new(db),
+                health: Health::default(),
+                js_hooks: RefCell::new(Vec::new()),
+                found_elsewhere_subs: RefCell::new(Vec::new()),
+            })
         })
     }
 
@@ -3067,16 +3092,262 @@ impl Database {
         })
     }
 
+    // -----------------------------------------------------------------------
+    // v3 Hardwood Durability, Replacement, Change Feed, Cursors, Wake
+    // -----------------------------------------------------------------------
+
+    #[napi(ts_return_type = "'durable' | 'not_yet' | 'lost'")]
+    pub fn durable(&self, seq: f64) -> Result<String, Code> {
+        self.health.guarded("Database.durable", || {
+            let seq = whole("seq", Some(seq), 0.0)?.expect("present");
+            let state = self.inner.durable(seq).map_err(to_js)?;
+            Ok(match state {
+                Durability::Durable => "durable".to_owned(),
+                Durability::NotYet => "not_yet".to_owned(),
+                Durability::Lost => "lost".to_owned(),
+            })
+        })
+    }
+
+    #[napi(ts_return_type = "Promise<'durable' | 'lost'>")]
+    pub fn wait_durable(&self, env: Env, seq: f64) -> Result<Unknown<'static>, Code> {
+        self.health.guarded("Database.waitDurable", || {
+            let seq = whole("seq", Some(seq), 0.0)?.expect("present");
+            let (deferred, promise) = env
+                .create_deferred::<String, _>()
+                .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?;
+            self.inner.wait_durable_async(
+                seq,
+                Box::new(move |res| {
+                    deferred.resolve(move |env| match res {
+                        Ok(Durability::Durable) => Ok("durable".to_owned()),
+                        Ok(Durability::Lost) => Ok("lost".to_owned()),
+                        Ok(Durability::NotYet) => {
+                            let err = elmdb::hardwood_error_to_elmdb(HardwoodError::DurabilityNotYet {
+                                seq: u64_to_seq(seq),
+                            });
+                            Err(napi::Error::from(JsError::from(to_js(err)).into_unknown(env)))
+                        }
+                        Err(hw_err) => {
+                            let err = elmdb::hardwood_error_to_elmdb(hw_err);
+                            Err(napi::Error::from(JsError::from(to_js(err)).into_unknown(env)))
+                        }
+                    });
+                }),
+            );
+            // SAFETY: `promise` is a live N-API Promise created on `env`.
+            let raw = promise.raw();
+            unsafe { Unknown::from_napi_value(env.raw(), raw) }
+                .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))
+        })
+    }
+
+    #[napi]
+    pub fn replace_with(&self, #[napi(ts_arg_type = "string")] source_dir: napi::JsString<'_>) -> Result<(), Code> {
+        self.health.guarded("Database.replaceWith", || {
+            let dir = strict_str(source_dir)?;
+            self.inner.replace_with(&dir).map_err(to_js)
+        })
+    }
+
+    #[napi]
+    pub fn clear(&self) -> Result<(), Code> {
+        self.health.guarded("Database.clear", || self.inner.clear().map_err(to_js))
+    }
+
+    #[napi]
+    pub fn reset(&self) -> Result<(), Code> {
+        self.health.guarded("Database.reset", || self.inner.reset().map_err(to_js))
+    }
+
+    #[napi]
+    pub fn replaced_elsewhere(&self) -> Result<Option<f64>, Code> {
+        self.health.guarded("Database.replacedElsewhere", || match self.inner.replaced_elsewhere().map_err(to_js)? {
+            Some(epoch) => Ok(Some(js_safe_seq_f64(epoch).map_err(to_js)?)),
+            None => Ok(None),
+        })
+    }
+
+    #[napi]
+    pub fn adopt_replacement(&self, epoch: f64) -> Result<bool, Code> {
+        self.health.guarded("Database.adoptReplacement", || {
+            let epoch = whole("epoch", Some(epoch), 0.0)?.expect("present");
+            self.inner.adopt_replacement(epoch).map_err(to_js)
+        })
+    }
+
+    #[napi(
+        ts_return_type = "{ ids: string[]; sequences: number[]; destroyed: string[]; done: boolean; next: { sequence: number; key?: string }; complete: boolean }"
+    )]
+    pub fn changed_since(
+        &self,
+        env: Env,
+        #[napi(ts_arg_type = "readonly string[]")] types: Unknown<'_>,
+        #[napi(ts_arg_type = "{ sequence: number; key?: string }")] position: Unknown<'_>,
+        limit: f64,
+    ) -> Result<Unknown<'static>, Code> {
+        self.health.guarded("Database.changedSince", || {
+            let limit = whole("limit", Some(limit), 1.0)?.expect("present") as usize;
+            let mut budget = MAX_JS_JSON_NODES;
+            let types_val = js_to_strict_json(env.raw(), types.raw(), 0, &mut budget)?;
+            let type_names: Vec<String> = match types_val {
+                serde_json::Value::Array(arr) => arr
+                    .into_iter()
+                    .map(|v| match v {
+                        serde_json::Value::String(s) => Ok(s),
+                        _ => Err(bad_arg("changedSince types must be an array of strings")),
+                    })
+                    .collect::<Result<Vec<_>, Code>>()?,
+                _ => return Err(bad_arg("changedSince types must be an array of strings")),
+            };
+            let pos_val = js_to_strict_json(env.raw(), position.raw(), 0, &mut budget)?;
+            let pos = parse_changed_position(&pos_val)?;
+            let refs: Vec<&str> = type_names.iter().map(String::as_str).collect();
+            let page = self.inner.changed_since(&refs, &pos, limit).map_err(to_js)?;
+            let seqs: Vec<f64> = page
+                .sequences
+                .iter()
+                .map(|&s| {
+                    let u = seq_to_js_safe(s).map_err(|e| to_js(elmdb::hardwood_error_to_elmdb(e)))?;
+                    js_safe_seq_f64(u).map_err(to_js)
+                })
+                .collect::<Result<Vec<_>, Code>>()?;
+            let next_seq_u =
+                seq_to_js_safe(page.next.sequence).map_err(|e| to_js(elmdb::hardwood_error_to_elmdb(e)))?;
+            let next_seq = js_safe_seq_f64(next_seq_u).map_err(to_js)?;
+            let mut next_obj = serde_json::Map::new();
+            next_obj.insert("sequence".to_owned(), serde_json::json!(next_seq));
+            if let Some(k) = page.next.key {
+                next_obj.insert("key".to_owned(), serde_json::Value::String(k));
+            }
+            let out = serde_json::json!({
+                "ids": page.ids,
+                "sequences": seqs,
+                "destroyed": page.destroyed,
+                "done": page.done,
+                "next": serde_json::Value::Object(next_obj),
+                "complete": page.complete,
+            });
+            to_js_json(&env, &out)
+        })
+    }
+
+    #[napi(
+        ts_return_type = "{ position: { sequence: number; key?: string }; pass?: number; version: number; nativePin: number; rev: number } | null"
+    )]
+    pub fn read_cursor_raw(
+        &self,
+        env: Env,
+        #[napi(ts_arg_type = "string")] name: napi::JsString<'_>,
+    ) -> Result<Unknown<'static>, Code> {
+        self.health.guarded("Database.readCursorRaw", || {
+            let name = strict_str(name)?;
+            let Some(cur) = self.inner.read_cursor(&name).map_err(to_js)? else {
+                return to_js_json(&env, &serde_json::Value::Null);
+            };
+            let val = serialize_stored_cursor(&cur)?;
+            to_js_json(&env, &val)
+        })
+    }
+
+    #[napi(
+        ts_return_type = "{ position: { sequence: number; key?: string }; pass?: number; version: number; nativePin: number; rev: number }"
+    )]
+    pub fn advance_cursor_raw(
+        &self,
+        env: Env,
+        #[napi(ts_arg_type = "string")] name: napi::JsString<'_>,
+        expected_native_pin: Option<f64>,
+        expected_rev: Option<f64>,
+        #[napi(
+            ts_arg_type = "{ position: { sequence: number; key?: string } | 'thisCommit' | 'readsFrom'; pass?: number | 'thisCommit' | 'readsFrom'; version: number }"
+        )]
+        spec: Unknown<'_>,
+    ) -> Result<Unknown<'static>, Code> {
+        self.health.guarded("Database.advanceCursorRaw", || {
+            let name = strict_str(name)?;
+            let expected = match (expected_native_pin, expected_rev) {
+                (Some(pin_f), Some(rev_f)) => {
+                    let pin_u = whole("expectedNativePin", Some(pin_f), 0.0)?.expect("present");
+                    let rev_u = whole("expectedRev", Some(rev_f), 0.0)?.expect("present");
+                    let pin_seq = js_safe_to_seq(pin_u).map_err(|e| to_js(elmdb::hardwood_error_to_elmdb(e)))?;
+                    Some(StoredCursorValue {
+                        position: ChangedPosition::at(pin_seq),
+                        pass: None,
+                        version: 0,
+                        native_pin: pin_seq,
+                        rev: rev_u,
+                    })
+                }
+                (None, None) => None,
+                _ => return Err(bad_arg("expectedNativePin and expectedRev must both be provided or both omitted")),
+            };
+            let mut budget = MAX_JS_JSON_NODES;
+            let spec_val = js_to_strict_json(env.raw(), spec.raw(), 0, &mut budget)?;
+            let parsed = parse_cursor_advance_spec(&spec_val)?;
+            let stored = self.inner.advance_cursor(&name, expected.as_ref(), &parsed).map_err(to_js)?;
+            let out = serialize_stored_cursor(&stored)?;
+            to_js_json(&env, &out)
+        })
+    }
+
+    #[napi]
+    pub fn reset_cursor(&self, #[napi(ts_arg_type = "string")] name: napi::JsString<'_>) -> Result<bool, Code> {
+        self.health.guarded("Database.resetCursor", || {
+            let name = strict_str(name)?;
+            self.inner.reset_cursor(&name).map_err(to_js)
+        })
+    }
+
+    #[napi]
+    pub fn register_found_elsewhere(
+        &self,
+        #[napi(ts_arg_type = "() => void")] callback: Function<'_, (), ()>,
+    ) -> Result<f64, Code> {
+        self.health.guarded("Database.registerFoundElsewhere", || {
+            // Build a weak (unref'd) TSFN so an active `onFoundElsewhere` listener never keeps
+            // Node.js's event loop alive on natural process exit (`exit.test.mjs`).
+            let tsfn: ThreadsafeFunction<(), (), (), Status, false, true> = callback
+                .build_threadsafe_function()
+                .callee_handled::<false>()
+                .weak::<true>()
+                .build()
+                .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?;
+            let id = self
+                .inner
+                .on_found_elsewhere(Arc::new(move |_seq| {
+                    let _ = tsfn.call((), ThreadsafeFunctionCallMode::NonBlocking);
+                }))
+                .map_err(to_js)?;
+            self.found_elsewhere_subs.borrow_mut().push(id);
+            Ok(id as f64)
+        })
+    }
+
+    #[napi]
+    pub fn unregister_found_elsewhere(&self, sub_id: f64) -> Result<bool, Code> {
+        self.health.unrefused("Database.unregisterFoundElsewhere", || {
+            let id = whole("subId", Some(sub_id), 1.0)?.expect("present");
+            self.found_elsewhere_subs.borrow_mut().retain(|&existing| existing != id);
+            Ok(self.inner.off_found_elsewhere(id))
+        })
+    }
+
+    #[napi]
+    pub fn changed_elsewhere(&self) -> Result<bool, Code> {
+        self.health.guarded("Database.changedElsewhere", || self.inner.changed_elsewhere().map_err(to_js))
+    }
+
     #[napi]
     pub fn close(&self) -> Result<(), Code> {
         self.health.unrefused("Database.close", || {
-            // Close the underlying engine FIRST so rejecting `close()` inside `transact()`
-            // (`InvalidArgument`) never wipes registered JS `beforeCommit` hooks on a live DB.
-            // On any other error (`DurabilityFailed` / `DatabaseLocked`), `inner` is permanently
-            // closed, so we must still drain `JS_HOOKS` to avoid leaking `FunctionRef` GC cycles.
             let close_res = self.inner.close();
             let rejected_in_txn = matches!(&close_res, Err(e) if e.code == ErrorCode::InvalidArgument);
             if !rejected_in_txn {
+                let subs = std::mem::take(&mut *self.found_elsewhere_subs.borrow_mut());
+                for id in subs {
+                    let _ = self.inner.off_found_elsewhere(id);
+                }
                 let hooks = std::mem::take(&mut *self.js_hooks.borrow_mut());
                 for (engine_id, js_key) in hooks {
                     let _ = self.inner.unregister_before_commit(engine_id);
@@ -3086,4 +3357,74 @@ impl Database {
             close_res.map_err(to_js)
         })
     }
+}
+
+fn parse_changed_position(val: &serde_json::Value) -> Result<ChangedPosition, Code> {
+    let Some(obj) = val.as_object() else {
+        return Err(bad_arg("position must be an object { sequence, key? }"));
+    };
+    let seq_u = obj
+        .get("sequence")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| bad_arg("position.sequence must be a non-negative safe integer"))?;
+    let sequence = js_safe_to_seq(seq_u).map_err(|e| to_js(elmdb::hardwood_error_to_elmdb(e)))?;
+    let key = match obj.get("key") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        _ => return Err(bad_arg("position.key must be a string")),
+    };
+    Ok(ChangedPosition { sequence, key })
+}
+
+fn parse_cursor_advance_spec(val: &serde_json::Value) -> Result<CursorAdvanceSpec, Code> {
+    let Some(obj) = val.as_object() else {
+        return Err(bad_arg("cursor advance value must be an object"));
+    };
+    let pos_val = obj.get("position").ok_or_else(|| bad_arg("cursor value requires position"))?;
+    let position = match pos_val {
+        serde_json::Value::String(s) if s == "thisCommit" => CursorPositionTarget::ThisCommit,
+        serde_json::Value::String(s) if s == "readsFrom" => CursorPositionTarget::ReadsFrom,
+        serde_json::Value::Object(_) => CursorPositionTarget::Concrete(parse_changed_position(pos_val)?),
+        _ => return Err(bad_arg("cursor value.position must be { sequence, key? }, 'thisCommit', or 'readsFrom'")),
+    };
+    let pass = match obj.get("pass") {
+        None | Some(serde_json::Value::Null) => CursorPassTarget::None,
+        Some(serde_json::Value::String(s)) if s == "thisCommit" => CursorPassTarget::ThisCommit,
+        Some(serde_json::Value::String(s)) if s == "readsFrom" => CursorPassTarget::ReadsFrom,
+        Some(serde_json::Value::Number(n)) => {
+            let u = n.as_u64().ok_or_else(|| bad_arg("cursor value.pass must be a non-negative safe integer"))?;
+            let seq = js_safe_to_seq(u).map_err(|e| to_js(elmdb::hardwood_error_to_elmdb(e)))?;
+            CursorPassTarget::Concrete(seq)
+        }
+        _ => return Err(bad_arg("cursor value.pass must be a number, 'thisCommit', or 'readsFrom'")),
+    };
+    let version_u64 = obj
+        .get("version")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| bad_arg("cursor value.version must be a non-negative integer"))?;
+    let version = u32::try_from(version_u64).map_err(|_| bad_arg("cursor value.version exceeds u32::MAX"))?;
+    Ok(CursorAdvanceSpec { position, pass, version })
+}
+
+fn serialize_stored_cursor(cur: &StoredCursorValue) -> Result<serde_json::Value, Code> {
+    let pos_seq_u = seq_to_js_safe(cur.position.sequence).map_err(|e| to_js(elmdb::hardwood_error_to_elmdb(e)))?;
+    let pos_seq = js_safe_seq_f64(pos_seq_u).map_err(to_js)?;
+    let pin_u = seq_to_js_safe(cur.native_pin).map_err(|e| to_js(elmdb::hardwood_error_to_elmdb(e)))?;
+    let pin = js_safe_seq_f64(pin_u).map_err(to_js)?;
+    let rev = js_safe_seq_f64(cur.rev).map_err(to_js)?;
+    let mut pos_obj = serde_json::Map::new();
+    pos_obj.insert("sequence".to_owned(), serde_json::json!(pos_seq));
+    if let Some(ref k) = cur.position.key {
+        pos_obj.insert("key".to_owned(), serde_json::Value::String(k.clone()));
+    }
+    let mut out = serde_json::Map::new();
+    out.insert("position".to_owned(), serde_json::Value::Object(pos_obj));
+    if let Some(p) = cur.pass {
+        let p_u = seq_to_js_safe(p).map_err(|e| to_js(elmdb::hardwood_error_to_elmdb(e)))?;
+        out.insert("pass".to_owned(), serde_json::json!(js_safe_seq_f64(p_u).map_err(to_js)?));
+    }
+    out.insert("version".to_owned(), serde_json::json!(cur.version));
+    out.insert("nativePin".to_owned(), serde_json::json!(pin));
+    out.insert("rev".to_owned(), serde_json::json!(rev));
+    Ok(serde_json::Value::Object(out))
 }

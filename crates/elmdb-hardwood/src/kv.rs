@@ -52,13 +52,13 @@ impl SubDbRegistry {
     }
 
     /// Snapshot mark for transactional rollback (`write_kv` / `with_unit`).
-    fn checkpoint(&self) -> usize {
+    pub(crate) fn checkpoint(&self) -> usize {
         self.entries.len()
     }
 
     /// Rolls back all handles allocated after `mark` (e.g., on aborted `write_kv`, rolled-back
     /// `with_unit` savepoint, or panic unwind).
-    fn rollback_to(&mut self, mark: usize) {
+    pub(crate) fn rollback_to(&mut self, mark: usize) {
         if mark >= self.entries.len() {
             return;
         }
@@ -111,7 +111,7 @@ impl SubDbRegistry {
 
     /// Resolves `handle` to `(tree_name, flags)`, returning `InvalidSubDb` for unknown or
     /// post-replacement tombstoned handles.
-    fn resolve(&self, handle: SubDbHandle) -> Result<(Vec<u8>, DbFlags), StorageError> {
+    pub(crate) fn resolve(&self, handle: SubDbHandle) -> Result<(Vec<u8>, DbFlags), StorageError> {
         let entry = self
             .entries
             .get(handle.raw() as usize)
@@ -147,7 +147,7 @@ impl Drop for RegistryRollbackGuard<'_> {
     }
 }
 
-fn encode_key<'a>(flags: DbFlags, key: &'a [u8]) -> Result<Cow<'a, [u8]>, StorageError> {
+pub(crate) fn encode_key<'a>(flags: DbFlags, key: &'a [u8]) -> Result<Cow<'a, [u8]>, StorageError> {
     if !flags.integer_key {
         return Ok(Cow::Borrowed(key));
     }
@@ -184,7 +184,7 @@ enum CursorPos {
     Eof,
 }
 
-mod sealed {
+pub(crate) mod sealed {
     use std::ops::Bound;
 
     use elmdb_storage::StorageError;
@@ -202,7 +202,7 @@ mod sealed {
     }
 }
 
-use sealed::HardwoodAccess;
+pub(crate) use sealed::HardwoodAccess;
 
 /// Adaptive-prefetch bidirectional `KvCursor` backed by `HardwoodSnapTxn` or `HardwoodWriteTxn`.
 ///
@@ -224,7 +224,7 @@ pub struct HardwoodCursor<'a, A> {
 
 #[allow(private_bounds)]
 impl<'a, A: HardwoodAccess> HardwoodCursor<'a, A> {
-    fn new(access: &'a A, tree: Vec<u8>, flags: DbFlags) -> Self {
+    pub(crate) fn new(access: &'a A, tree: Vec<u8>, flags: DbFlags) -> Self {
         Self {
             access,
             tree,
@@ -473,9 +473,12 @@ pub struct HardwoodWriteTxn<'t, 'w> {
 
 impl<'t, 'w> HardwoodWriteTxn<'t, 'w> {
     pub fn new(tx: &'t mut Tx<'w>, registry: &'t RefCell<SubDbRegistry>) -> Result<Self, HardwoodError> {
-        let base = tx.reads_from()?;
-        let next = base.next().ok_or_else(|| HardwoodError::Corrupted("reads_from() sequence overflow".to_owned()))?;
+        let next = crate::store::tx_commit_seq(tx)?;
         Ok(Self { tx: RefCell::new(tx), registry, txnid: seq_to_u64(next) })
+    }
+
+    pub(crate) fn with_txnid(tx: &'t mut Tx<'w>, registry: &'t RefCell<SubDbRegistry>, txnid: u64) -> Self {
+        Self { tx: RefCell::new(tx), registry, txnid }
     }
 
     /// Executes `f` inside a native `hardwood::Tx::unit` savepoint, rolling back both `hardwood`
@@ -655,11 +658,9 @@ impl HardwoodStore {
     where
         E: From<HardwoodError>,
     {
-        // Note: `self.committed()` is captured just before `self.read(...)` until stage-5 `Snap::seq()`
-        // exposes the exact snapshot sequence inside the closure (`docs/v3/seam.md` §4.2 item 4).
-        let committed = self.committed().map_err(E::from)?;
         self.read(|snap| {
-            let txn = HardwoodSnapTxn::new(snap, self.registry(), committed);
+            let snap_seq = snap.seq().map_err(|e| E::from(HardwoodError::from(e)))?;
+            let txn = HardwoodSnapTxn::new(snap, self.registry(), snap_seq);
             f(&txn)
         })
     }

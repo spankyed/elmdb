@@ -7,13 +7,17 @@ use thiserror::Error;
 /// Errors returned by `HardwoodStore` operations.
 ///
 /// Upper v3 layers should match [`HardwoodError`] directly to preserve the full `UNREADABLE_CODES`
-/// (`WrongFormat`, `NotADatabase`, `Corrupted`), `DataReplaced`, and `CursorMoved` distinctions;
-/// `From<HardwoodError> for StorageError` is a transitional adapter for v2-era crates.
+/// (`WrongFormat`, `NotADatabase`, `Corrupted`), `DataReplaced`, `WriteConflict`, and `CursorMoved`
+/// distinctions; `From<HardwoodError> for StorageError` is a transitional adapter for v2-era crates.
 #[derive(Debug, Error)]
 pub enum HardwoodError {
     /// Another handle or process replaced/cleared/reset the database (`api-decisions.md` §16).
     #[error("database was replaced elsewhere (known_epoch={known_epoch}, current_epoch={current_epoch})")]
     DataReplaced { known_epoch: u64, current_epoch: u64 },
+
+    /// A lazy read-to-write unit conflicted with a concurrent commit on first write (`api-decisions.md` §2).
+    #[error("write transaction conflicted with concurrent commit: {0}")]
+    WriteConflict(String),
 
     /// A feed consumer cursor moved concurrently or was rolled back by recovery (`api-decisions.md` §14).
     #[error("projection cursor moved concurrently")]
@@ -89,7 +93,7 @@ pub enum HardwoodError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
-    /// Non-corrupt operational `hardwood` door error not yet broken into stage-5 typed variants.
+    /// Non-corrupt operational `hardwood` door error (`NoLease`, `TreeThere`).
     #[error("hardwood door error: {0}")]
     Door(hardwood::Error),
 }
@@ -105,74 +109,29 @@ impl HardwoodError {
     }
 }
 
-/// Pre-stage-5 classification bridge for `hardwood::Error::{Kernel, Tree}` until `hardwood` exposes
-/// matchable `#[non_exhaustive]` door error variants (`docs/v3/seam.md` §4.1 Ask 6).
-///
-/// Fails closed: any unrecognized `Kernel` or `Tree` error maps to [`HardwoodError::Corrupted`]
-/// rather than silently becoming a non-fatal `InvalidState`.
-fn classify_kernel_or_tree_error(err: hardwood::Error) -> HardwoodError {
-    let dbg = format!("{err:?}");
-    let display = err.to_string();
-
-    if dbg.contains("UnknownVersion(") {
-        return HardwoodError::WrongFormat(display);
-    }
-    if dbg.contains("NotADataFile") {
-        return HardwoodError::NotADatabase(display);
-    }
-    if dbg.contains("Store(Poisoned)") {
-        return HardwoodError::Corrupted(display);
-    }
-    if dbg.contains("Poisoned") {
-        return HardwoodError::Poisoned(display);
-    }
-    if dbg.contains("Unknown") && !dbg.contains("UnknownVersion") {
-        return HardwoodError::DurabilityUnknown(display);
-    }
-    if dbg.contains("Full") {
-        return HardwoodError::StorageFull(display);
-    }
-    if dbg.contains("TooLarge") {
-        return HardwoodError::ValueTooLarge(display);
-    }
-    if dbg.contains("Expired") {
-        return HardwoodError::SnapshotExpired(display);
-    }
-    if dbg.contains("OutOfOrder") {
-        return HardwoodError::InvalidArgument(display);
-    }
-    if let Some(rest) = dbg.split("System(Io(").nth(1) {
-        if let Some(code_str) = rest.split(')').next()
-            && let Ok(code) = code_str.trim().parse::<i32>()
-            && code > 0
-        {
-            return HardwoodError::Io(std::io::Error::from_raw_os_error(code));
-        }
-        return HardwoodError::Io(std::io::Error::other(display));
-    }
-    // Explicitly allowlisted non-corrupt operational door states.
-    if dbg.contains("TreeThere")
-        || dbg.contains("NoSuchTree")
-        || dbg.contains("NoLease")
-        || dbg.contains("NotLeased")
-        || dbg.contains("TooDeep")
-        || dbg.contains("ValueLacksField")
-    {
-        return HardwoodError::Door(err);
-    }
-    // Fail closed for all corruption / checksum / journal / page / unrecognized kernel/tree faults.
-    HardwoodError::Corrupted(display)
-}
-
 impl From<hardwood::Error> for HardwoodError {
     fn from(err: hardwood::Error) -> Self {
         match err {
             hardwood::Error::Reserved => Self::ReservedTreeName,
             hardwood::Error::CursorMoved => Self::CursorMoved,
             hardwood::Error::NotInHistory { seq } => Self::NotInHistory { seq },
+            hardwood::Error::Unknown => Self::DurabilityUnknown(err.to_string()),
+            hardwood::Error::NoLease | hardwood::Error::TreeThere => Self::Door(err),
+            hardwood::Error::TooLarge => Self::ValueTooLarge(err.to_string()),
+            hardwood::Error::OutOfOrder | hardwood::Error::WriteOpen => Self::InvalidArgument(err.to_string()),
+            hardwood::Error::Expired => Self::SnapshotExpired(err.to_string()),
+            hardwood::Error::Poisoned => Self::Poisoned(err.to_string()),
+            hardwood::Error::NotHardwood => Self::NotADatabase(err.to_string()),
+            hardwood::Error::UnknownVersion { .. } | hardwood::Error::TestNoSync { .. } => {
+                Self::WrongFormat(err.to_string())
+            }
+            hardwood::Error::Damaged(_) => Self::Corrupted(err.to_string()),
+            hardwood::Error::Full => Self::StorageFull(err.to_string()),
             hardwood::Error::Io(kind) => Self::Io(std::io::Error::from(kind)),
             hardwood::Error::Length { staged, written } => Self::LengthMismatch { staged, written },
-            other @ (hardwood::Error::Kernel(_) | hardwood::Error::Tree(_)) => classify_kernel_or_tree_error(other),
+            hardwood::Error::Changed => Self::WriteConflict(err.to_string()),
+            // Fail closed for unrecognized or `Other` kernel refusals.
+            other => Self::Corrupted(other.to_string()),
         }
     }
 }
@@ -180,37 +139,38 @@ impl From<hardwood::Error> for HardwoodError {
 impl From<HardwoodError> for StorageError {
     fn from(err: HardwoodError) -> Self {
         match err {
-            HardwoodError::Corrupted(msg) | HardwoodError::WrongFormat(msg) | HardwoodError::NotADatabase(msg) => {
-                StorageError::Corrupted(msg)
-            }
+            HardwoodError::Corrupted(msg) => StorageError::Corrupted(msg),
+            HardwoodError::WrongFormat(msg) => StorageError::WrongFormat(msg),
+            HardwoodError::NotADatabase(msg) => StorageError::NotADatabase(msg),
             HardwoodError::Poisoned(msg) => StorageError::Poisoned(msg),
             HardwoodError::DurabilityLost { seq } => {
                 StorageError::DurabilityFailed(format!("commit {seq:?} durability was lost"))
             }
             HardwoodError::DurabilityUnknown(msg) => StorageError::DurabilityFailed(msg),
             HardwoodError::DurabilityNotYet { seq } => {
-                StorageError::InvalidState(format!("DURABILITY_NOT_YET: {seq:?}"))
+                StorageError::DurabilityFailed(format!("commit {seq:?} is not yet durable"))
             }
-            HardwoodError::StorageFull(msg) => {
-                StorageError::Io(std::io::Error::new(std::io::ErrorKind::StorageFull, msg))
-            }
+            HardwoodError::StorageFull(msg) => StorageError::StorageFull(msg),
             HardwoodError::ValueTooLarge(_) => StorageError::BadValSize { len: 0 },
             HardwoodError::SnapshotExpired(msg) => StorageError::InvalidState(format!("SNAPSHOT_EXPIRED: {msg}")),
             HardwoodError::Io(io_err) => StorageError::Io(io_err),
-            HardwoodError::DataReplaced { known_epoch, current_epoch } => StorageError::InvalidState(format!(
-                "DATA_REPLACED: known_epoch={known_epoch}, current_epoch={current_epoch}"
+            HardwoodError::DataReplaced { known_epoch, current_epoch } => StorageError::DataReplaced(format!(
+                "database was replaced elsewhere (known_epoch={known_epoch}, current_epoch={current_epoch})"
             )),
-            HardwoodError::CursorMoved => StorageError::InvalidState("CURSOR_MOVED".to_owned()),
-            HardwoodError::NotInHistory { seq } => StorageError::InvalidState(format!("NOT_IN_HISTORY: {seq:?}")),
-            HardwoodError::ReservedTreeName => StorageError::InvalidState("reserved 0x00 tree name".to_owned()),
+            HardwoodError::WriteConflict(msg) => StorageError::WriteConflict(msg),
+            HardwoodError::CursorMoved => StorageError::CursorMoved("projection cursor moved concurrently".to_owned()),
+            HardwoodError::NotInHistory { seq } => {
+                StorageError::CursorMoved(format!("commit {seq:?} is not in retained history"))
+            }
+            HardwoodError::ReservedTreeName => StorageError::InvalidArgument("reserved 0x00 tree name".to_owned()),
             HardwoodError::LengthMismatch { staged, written } => {
                 StorageError::InvalidState(format!("staged value length mismatch (staged={staged}, written={written})"))
             }
-            HardwoodError::InvalidArgument(msg) => StorageError::InvalidState(msg),
-            HardwoodError::SequenceRangeExceeded { epoch } => StorageError::InvalidState(format!(
-                "RESOURCE_LIMIT: sequence epoch {epoch} exceeds JavaScript Number.MAX_SAFE_INTEGER bound"
+            HardwoodError::InvalidArgument(msg) => StorageError::InvalidArgument(msg),
+            HardwoodError::SequenceRangeExceeded { epoch } => StorageError::ResourceLimit(format!(
+                "sequence epoch {epoch} exceeds JavaScript Number.MAX_SAFE_INTEGER bound"
             )),
-            HardwoodError::Closed => StorageError::InvalidState("CLOSED".to_owned()),
+            HardwoodError::Closed => StorageError::Closed,
             HardwoodError::Door(door_err) => StorageError::InvalidState(door_err.to_string()),
         }
     }

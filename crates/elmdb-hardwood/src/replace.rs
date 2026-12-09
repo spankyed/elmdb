@@ -23,8 +23,8 @@ use crate::cursors::tombstone_all_cursors_for_replacement_tx;
 use crate::error::HardwoodError;
 use crate::layout::{
     META_CURSOR_ENV_PREFIX, META_FEED_DELETED_THROUGH, META_FORMAT_VERSION, META_REPLACEMENT_EPOCH, META_TREE_MANIFEST,
-    PRIMARY_TREES, TREE_BLOBS, TREE_FEED, TREE_META, TREE_REL_BLOBS, decode_tree_manifest, encode_meta_u64,
-    encode_tree_manifest, seq_to_be_bytes, validate_tree_name,
+    PRIMARY_TREES, TREE_BLOBS, TREE_COMMIT_LOG, TREE_FEED, TREE_META, TREE_REL_BLOBS, decode_tree_manifest,
+    encode_meta_u64, encode_tree_manifest, seq_to_be_bytes, validate_tree_name,
 };
 use crate::store::HardwoodStore;
 
@@ -171,6 +171,12 @@ impl HardwoodStore {
                 }
                 meta_rows.insert(META_REPLACEMENT_EPOCH.to_vec(), encode_meta_u64(next_epoch).to_vec());
                 meta_rows.insert(META_FEED_DELETED_THROUGH.to_vec(), seq_to_be_bytes(deleted_through).to_vec());
+                if meta_rows.contains_key(b"format_magic".as_slice()) {
+                    meta_rows.insert(
+                        b"commit_seq".to_vec(),
+                        crate::layout::seq_to_u64(deleted_through).to_le_bytes().to_vec(),
+                    );
+                }
                 if incoming_dynamic.is_empty() {
                     meta_rows.remove(META_TREE_MANIFEST);
                 } else {
@@ -222,7 +228,7 @@ impl HardwoodStore {
         let mut by_name: BTreeMap<Vec<u8>, Vec<Row>> = BTreeMap::new();
         for (name, rows) in trees {
             validate_tree_name(&name)?;
-            if name.as_slice() == TREE_FEED {
+            if name.as_slice() == TREE_FEED || name.as_slice() == TREE_COMMIT_LOG {
                 continue;
             }
             for pair in rows.windows(2) {
@@ -287,6 +293,10 @@ impl HardwoodStore {
             }
             meta_rows.insert(META_REPLACEMENT_EPOCH.to_vec(), encode_meta_u64(next_epoch).to_vec());
             meta_rows.insert(META_FEED_DELETED_THROUGH.to_vec(), seq_to_be_bytes(deleted_through).to_vec());
+            if meta_rows.contains_key(b"format_magic".as_slice()) {
+                meta_rows
+                    .insert(b"commit_seq".to_vec(), crate::layout::seq_to_u64(deleted_through).to_le_bytes().to_vec());
+            }
             if incoming_dynamic.is_empty() {
                 meta_rows.remove(META_TREE_MANIFEST);
             } else {
@@ -402,6 +412,10 @@ impl HardwoodStore {
             }
             meta_rows.insert(META_REPLACEMENT_EPOCH.to_vec(), encode_meta_u64(next_epoch).to_vec());
             meta_rows.insert(META_FEED_DELETED_THROUGH.to_vec(), seq_to_be_bytes(deleted_through).to_vec());
+            if meta_rows.contains_key(b"format_magic".as_slice()) {
+                meta_rows
+                    .insert(b"commit_seq".to_vec(), crate::layout::seq_to_u64(deleted_through).to_le_bytes().to_vec());
+            }
             if !preserved_dynamic.is_empty() {
                 meta_rows.insert(META_TREE_MANIFEST.to_vec(), encode_tree_manifest(&preserved_dynamic)?);
             }
@@ -586,21 +600,16 @@ fn stream_tree_into_tx_load(snap: &mut Snap<'_>, tx: &mut Tx<'_>, tree: &[u8]) -
 fn collect_live_source_trees(snap: &mut Snap<'_>, extra_trees: &[&[u8]]) -> Result<Vec<Vec<u8>>, HardwoodError> {
     let mut names: BTreeSet<Vec<u8>> = BTreeSet::new();
     for &primary in PRIMARY_TREES {
-        if primary != TREE_FEED {
-            names.insert(primary.to_vec());
-        }
+        names.insert(primary.to_vec());
     }
     for dyn_tree in read_manifest_snap(snap)? {
-        if dyn_tree.as_slice() != TREE_FEED {
-            names.insert(dyn_tree);
-        }
+        names.insert(dyn_tree);
     }
     for &extra in extra_trees {
         validate_tree_name(extra)?;
-        if extra != TREE_FEED {
-            names.insert(extra.to_vec());
-        }
+        names.insert(extra.to_vec());
     }
+    names.retain(|n| n.as_slice() != TREE_FEED && n.as_slice() != TREE_COMMIT_LOG);
 
     let mut live = Vec::new();
     for name in names {

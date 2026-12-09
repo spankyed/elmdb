@@ -1294,6 +1294,7 @@ fn batch3_out_of_order_notify_commit_and_subdb_seq_gap_monotonicity() {
     // must NOT be falsely marked stale!
     let cp_author = elmdb_engine::CrossProcCommitSummary {
         seq: 11,
+        prev_seq: 10,
         schema_epoch: e_now,
         touched_types: vec![ids.author_type],
         touched_entities: Some(vec![]),
@@ -1305,6 +1306,7 @@ fn batch3_out_of_order_notify_commit_and_subdb_seq_gap_monotonicity() {
     // Direct `apply_cross_proc_summary` touching Note invalidates WatchId(200).
     let cp_note = elmdb_engine::CrossProcCommitSummary {
         seq: 12,
+        prev_seq: 11,
         schema_epoch: e_now,
         touched_types: vec![ids.note_type],
         touched_entities: Some(vec![]),
@@ -1316,6 +1318,7 @@ fn batch3_out_of_order_notify_commit_and_subdb_seq_gap_monotonicity() {
     //     after seq 14 touches Note, reader at seq 12 IS stale!
     let cp_author2 = elmdb_engine::CrossProcCommitSummary {
         seq: 13,
+        prev_seq: 12,
         schema_epoch: e_now,
         touched_types: vec![ids.author_type],
         touched_entities: Some(vec![]),
@@ -1328,6 +1331,7 @@ fn batch3_out_of_order_notify_commit_and_subdb_seq_gap_monotonicity() {
     );
     let cp_note2 = elmdb_engine::CrossProcCommitSummary {
         seq: 14,
+        prev_seq: 13,
         schema_epoch: e_now,
         touched_types: vec![ids.note_type],
         touched_entities: Some(vec![]),

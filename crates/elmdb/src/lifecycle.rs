@@ -21,6 +21,7 @@ struct CloseSync {
 pub(crate) struct DbLifecycle<T> {
     pub(crate) handle: RwLock<Option<Arc<T>>>,
     pub(crate) closed: AtomicBool,
+    replacing: AtomicBool,
     active_ops: AtomicUsize,
     drain_mu: Mutex<()>,
     drain_cv: Condvar,
@@ -54,10 +55,11 @@ impl<T> Drop for LifecycleGuard<'_, T> {
         // `mdb_env_close()` is guaranteed to complete before `close()` returns!
         drop(self.handle.take());
         let prev = self.lifecycle.active_ops.fetch_sub(1, Ordering::SeqCst);
+        let draining = self.lifecycle.closed.load(Ordering::SeqCst) || self.lifecycle.replacing.load(Ordering::SeqCst);
         // mutant-skip: replace && with \|\| in <impl Drop for LifecycleGuard
-        // Fast-path lock avoidance: waking `drain_cv` spuriously when `prev != 1` or `!closed` is
-        // observationally identical because `close()` loops re-checking `active_ops == 0`.
-        if prev == 1 && self.lifecycle.closed.load(Ordering::SeqCst) {
+        // Fast-path lock avoidance: waking `drain_cv` spuriously when `prev != 1` or `!draining` is
+        // observationally identical because `close()` / `replace()` loops re-check `active_ops == 0`.
+        if prev == 1 && draining {
             let _lock = self.lifecycle.drain_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             self.lifecycle.drain_cv.notify_all();
         }
@@ -69,6 +71,7 @@ impl<T> DbLifecycle<T> {
         Self {
             handle: RwLock::new(Some(Arc::new(handle))),
             closed: AtomicBool::new(false),
+            replacing: AtomicBool::new(false),
             active_ops: AtomicUsize::new(0),
             drain_mu: Mutex::new(()),
             drain_cv: Condvar::new(),
@@ -95,6 +98,43 @@ impl<T> DbLifecycle<T> {
         self.active_ops.fetch_add(1, Ordering::SeqCst);
         drop(guard);
         Ok(LifecycleGuard { lifecycle: self, handle: Some(handle) })
+    }
+
+    /// Runs `f` exclusively after blocking new operations and draining all in-flight `LifecycleGuard`s,
+    /// atomically swapping the live inner handle if `f` returns `Ok((Some(new_handle), val))`.
+    ///
+    /// Prevents concurrent ops from holding stale `SubDbHandle`s across `SubDbRegistry::reset_on_replacement`
+    /// and prevents `close()` from racing with whole-DB replacement / clear / reset / adoption.
+    pub(crate) fn with_exclusive_replace<R>(&self, f: impl FnOnce(&Arc<T>) -> Result<(Option<T>, R)>) -> Result<R> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(ElmdbError::new(ErrorCode::Closed, "database is closed"));
+        }
+        let mut guard = self.handle.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(ElmdbError::new(ErrorCode::Closed, "database is closed"));
+        }
+        let Some(old_handle) = guard.as_ref().map(Arc::clone) else {
+            return Err(ElmdbError::new(ErrorCode::Closed, "database is closed"));
+        };
+        struct ResetReplacing<'a>(&'a AtomicBool);
+        impl Drop for ResetReplacing<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        self.replacing.store(true, Ordering::SeqCst);
+        let _reset = ResetReplacing(&self.replacing);
+        {
+            let mut lock = self.drain_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            while self.active_ops.load(Ordering::SeqCst) > 0 {
+                lock = self.drain_cv.wait(lock).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+        let (maybe_new, out) = f(&old_handle)?;
+        if let Some(new_handle) = maybe_new {
+            *guard = Some(Arc::new(new_handle));
+        }
+        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -364,5 +404,35 @@ mod unit_tests {
                 "propagate_sync_err={propagate_sync_err}, read_only={read_only}"
             );
         }
+
+        // `with_exclusive_replace` must wait until all active `LifecycleGuard`s drop before
+        // running its callback and installing the replacement handle (kills `active_ops > 0` `> -> <`).
+        let lc_rep = Arc::new(DbLifecycle::new(1usize));
+        let held = lc_rep.enter_op().unwrap();
+        let started = Arc::new(elmdb_storage::locks::sync::AtomicBool::new(false));
+        let lc_rep_bg = Arc::clone(&lc_rep);
+        let started_bg = Arc::clone(&started);
+        let rep_thread = std::thread::spawn(move || {
+            lc_rep_bg
+                .with_exclusive_replace(|old| {
+                    assert_eq!(**old, 1);
+                    started_bg.store(true, Ordering::SeqCst);
+                    Ok((Some(2usize), ()))
+                })
+                .unwrap();
+        });
+        while !lc_rep.replacing.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!started.load(Ordering::SeqCst), "with_exclusive_replace must wait for active_ops == 0");
+        drop(held);
+        rep_thread.join().unwrap();
+        assert!(started.load(Ordering::SeqCst));
+        assert!(
+            !lc_rep.replacing.load(Ordering::SeqCst),
+            "ResetReplacing::drop must clear replacing after with_exclusive_replace returns",
+        );
+        assert_eq!(*lc_rep.enter_op().unwrap(), 2);
     }
 }

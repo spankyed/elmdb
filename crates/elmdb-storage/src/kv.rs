@@ -216,6 +216,54 @@ pub trait KvWrite: KvRead + Sized {
     fn abort_savepoint(&mut self, depth: u32) -> Result<(), StorageError>;
     fn savepoint_depth(&self) -> u32;
 
+    /// Returns the exact root snapshot sequence this write transaction reads from when provided
+    /// natively by the backend (Hardwood `Tx::reads_from()`), avoiding `seq - 1` arithmetic.
+    fn reads_from_seq(&self) -> Option<u64> {
+        None
+    }
+
+    /// Returns the exact commit sequence this write transaction will receive on commit when
+    /// assigned natively by the backend (Hardwood `tx.seq()`), or `None` if not yet upgraded.
+    fn commit_seq_override(&self) -> Option<u64> {
+        None
+    }
+
+    /// Upgrades a lazy read-to-write unit (`hardwood::Db::begin`) to holding the writer lock
+    /// before its first mutation. No-op for eager write transactions.
+    fn ensure_write_upgraded(&mut self) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// Returns the sticky poison error if a lazy unit failed to upgrade (e.g. `DATA_REPLACED`
+    /// or `WRITE_CONFLICT`), so normal-return commit/exit still surfaces the refusal.
+    fn unit_poison_error(&self) -> Option<StorageError> {
+        None
+    }
+
+    /// Marks this write transaction as a maintenance commit (ignored by external-change wake
+    /// notifications on storage backends that support maintenance tagging).
+    fn mark_maintains(&mut self) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// Replaces the entire contents of `db` with a strictly ascending `(key, value)` stream.
+    ///
+    /// Backends with native streaming B-tree bulk loaders (such as `hardwood`'s `Tx::load()` +
+    /// `Tx::plant()`) build pages directly onto disk in O(1) heap with zero per-key journal
+    /// buffering; other backends fall back to `truncate` + `put`.
+    fn replace_subdb_sorted(
+        &mut self,
+        db: SubDbHandle,
+        entries: &mut dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>), StorageError>>,
+    ) -> Result<(), StorageError> {
+        self.truncate(db)?;
+        for item in entries {
+            let (k, v) = item?;
+            self.put(db, &k, &v)?;
+        }
+        Ok(())
+    }
+
     /// Commits the root transaction, returning the commit receipt and the held L2 `MapReadGuard`.
     /// Must fail if any nested savepoint is still open.
     fn commit_raw(self) -> Result<(CommitReceipt, Self::MapReadGuard), StorageError>;
@@ -246,6 +294,17 @@ pub trait KvStore: Send + Sync {
         Self: 'a;
 
     fn begin_read(&self) -> Result<Self::RoTxn<'_>, StorageError>;
+
+    /// Returns `true` when this backend provides native crash-safe journaled durability and
+    /// recovery (Hardwood), bypassing `DurabilityGate`'s LMDB `synced.v2` sidecar and durable pin.
+    fn has_native_durability(&self) -> bool {
+        false
+    }
+
+    /// Backend-native unsynced-commits check used when `has_native_durability()` is `true`.
+    fn has_unsynced_commits_native(&self) -> Result<bool, StorageError> {
+        Ok(false)
+    }
     fn begin_write(&self, map_guard: Self::MapReadGuard) -> Result<Self::RwTxn<'_>, StorageError>;
     fn begin_write_owned(&self, map_guard: Self::MapReadGuard) -> Result<Self::OwnedRwTxn, StorageError>;
     fn lock_map_read(&self) -> Self::MapReadGuard;
@@ -575,6 +634,10 @@ mod kv_read_default_tests {
     #[test]
     fn default_kv_store_rollback_and_backpressure_methods() {
         let store = DummyStore;
+        assert!(!store.has_native_durability());
+        assert_eq!(DummyRw.reads_from_seq(), None);
+        assert_eq!(DummyRw.commit_seq_override(), None);
+        assert!(DummyRw.unit_poison_error().is_none());
         let slot = crate::durability::SyncSlot {
             seq: 0,
             txnid: 0,
@@ -587,5 +650,224 @@ mod kv_read_default_tests {
             Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::Unsupported
         ));
         assert_eq!(store.freelist_bytes_for_backpressure(&()).unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn native_durability_gate_commit_sync_copy_and_txn_forwarding() {
+        use crate::durability::{DurabilityGate, DurabilityMode};
+        use crate::locks::sync::{Arc, AtomicBool, AtomicUsize, Ordering};
+        use crate::vfs::OsVfs;
+
+        #[derive(Clone, Default)]
+        struct NativeCounters {
+            syncs: Arc<AtomicUsize>,
+            copies: Arc<AtomicUsize>,
+            maintains: Arc<AtomicBool>,
+            replaced: Arc<AtomicBool>,
+        }
+
+        struct NativeRw {
+            counters: NativeCounters,
+            poison: bool,
+        }
+        impl KvRead for NativeRw {
+            type Cursor<'a> = DummyCursor;
+            fn get(&self, _db: SubDbHandle, _key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
+                Ok(None)
+            }
+            fn cursor(&self, _db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
+                Ok(DummyCursor)
+            }
+            fn entries(&self, _db: SubDbHandle) -> Result<u64, StorageError> {
+                Ok(0)
+            }
+            fn txnid(&self) -> u64 {
+                7
+            }
+            fn open_subdb_existing(&self, _name: &str, _flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
+                Ok(None)
+            }
+        }
+        impl KvWrite for NativeRw {
+            type MapReadGuard = ();
+            fn open_subdb(&mut self, _name: &str, _flags: DbFlags) -> Result<SubDbHandle, StorageError> {
+                Ok(SubDbHandle::from_raw(1))
+            }
+            fn put(&mut self, _db: SubDbHandle, _key: &[u8], _val: &[u8]) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn put_no_overwrite(&mut self, _db: SubDbHandle, _key: &[u8], _val: &[u8]) -> Result<bool, StorageError> {
+                Ok(true)
+            }
+            fn del(&mut self, _db: SubDbHandle, _key: &[u8]) -> Result<bool, StorageError> {
+                Ok(false)
+            }
+            fn truncate(&mut self, _db: SubDbHandle) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn begin_savepoint(&mut self) -> Result<u32, StorageError> {
+                Ok(0)
+            }
+            fn commit_savepoint(&mut self, _depth: u32) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn abort_savepoint(&mut self, _depth: u32) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn savepoint_depth(&self) -> u32 {
+                0
+            }
+            fn commit_seq_override(&self) -> Option<u64> {
+                Some(42)
+            }
+            fn unit_poison_error(&self) -> Option<StorageError> {
+                self.poison.then(|| StorageError::WriteConflict("poison".into()))
+            }
+            fn mark_maintains(&mut self) -> Result<(), StorageError> {
+                self.counters.maintains.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn replace_subdb_sorted(
+                &mut self,
+                _db: SubDbHandle,
+                entries: &mut dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>), StorageError>>,
+            ) -> Result<(), StorageError> {
+                for item in entries {
+                    let _ = item?;
+                }
+                self.counters.replaced.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn commit_raw(self) -> Result<(CommitReceipt, Self::MapReadGuard), StorageError> {
+                Ok((CommitReceipt { txnid: 42, roots_sha256: [0; 32] }, ()))
+            }
+            fn abort(self) {}
+        }
+
+        struct NativeStore {
+            counters: NativeCounters,
+            poison: bool,
+        }
+        impl KvStore for NativeStore {
+            type RoTxn<'a> = NativeRw;
+            type RwTxn<'a> = NativeRw;
+            type OwnedRwTxn = NativeRw;
+            type MapReadGuard = ();
+            type MapWriteGuard<'a> = ();
+            type DurablePinToken<'a> = ();
+            fn has_native_durability(&self) -> bool {
+                true
+            }
+            fn lock_map_read(&self) -> Self::MapReadGuard {}
+            fn lock_map_write(&self) -> Self::MapWriteGuard<'_> {}
+            fn prepare_durable_pin<'a>(
+                &'a self,
+                _map_guard: &'a Self::MapReadGuard,
+            ) -> Result<Self::DurablePinToken<'a>, StorageError> {
+                Ok(())
+            }
+            fn prepare_durable_pin_under_write<'a>(
+                &'a self,
+                _map_guard: &'a Self::MapWriteGuard<'_>,
+            ) -> Result<Self::DurablePinToken<'a>, StorageError> {
+                Ok(())
+            }
+            fn pin_txnid(_token: &Self::DurablePinToken<'_>) -> u64 {
+                0
+            }
+            fn install_durable_pin<'a>(&'a self, _token: Self::DurablePinToken<'a>) {}
+            fn lock_scope_id(&self) -> crate::locks::LockScopeId {
+                crate::locks::LockScopeId::DEFAULT
+            }
+            fn begin_read(&self) -> Result<Self::RoTxn<'_>, StorageError> {
+                Ok(NativeRw { counters: self.counters.clone(), poison: self.poison })
+            }
+            fn open_subdb_ro(
+                &self,
+                _txn: &Self::RoTxn<'_>,
+                _name: &str,
+                _flags: DbFlags,
+            ) -> Result<Option<SubDbHandle>, StorageError> {
+                Ok(None)
+            }
+            fn begin_write(&self, _map_guard: Self::MapReadGuard) -> Result<Self::RwTxn<'_>, StorageError> {
+                Ok(NativeRw { counters: self.counters.clone(), poison: self.poison })
+            }
+            fn begin_write_owned(&self, _map_guard: Self::MapReadGuard) -> Result<Self::OwnedRwTxn, StorageError> {
+                Ok(NativeRw { counters: self.counters.clone(), poison: self.poison })
+            }
+            fn sync(&self, _map_guard: &Self::MapReadGuard) -> Result<(), StorageError> {
+                self.counters.syncs.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn sync_under_write(&self, _map_guard: &Self::MapWriteGuard<'_>) -> Result<(), StorageError> {
+                self.counters.syncs.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn grow_map_locked(
+                &self,
+                _map_guard: &Self::MapWriteGuard<'_>,
+                _new_size: Option<usize>,
+                _pin_after: bool,
+            ) -> Result<usize, StorageError> {
+                Ok(4096)
+            }
+            fn adopt_resized_map_locked(
+                &self,
+                _map_guard: &Self::MapWriteGuard<'_>,
+                _pin_after: bool,
+            ) -> Result<usize, StorageError> {
+                Ok(4096)
+            }
+            fn last_txnid(&self) -> Result<u64, StorageError> {
+                Ok(7)
+            }
+            fn roots_sha256(&self) -> Result<[u8; 32], StorageError> {
+                Ok([0; 32])
+            }
+            fn map_size(&self) -> usize {
+                4096
+            }
+            fn page_size(&self) -> usize {
+                4096
+            }
+            fn copy_compacted(&self, _target_dir: &std::path::Path) -> Result<CommitReceipt, StorageError> {
+                self.counters.copies.fetch_add(1, Ordering::SeqCst);
+                Ok(CommitReceipt { txnid: 7, roots_sha256: [0; 32] })
+            }
+        }
+
+        let dir = std::env::temp_dir().join("elmdb_native_dummy_gate");
+        let counters = NativeCounters::default();
+        let (gate, _) = DurabilityGate::new_unrecovered_with_options(
+            NativeStore { counters: counters.clone(), poison: true },
+            OsVfs::new(),
+            &dir,
+            DurabilityMode::Grouped,
+            false,
+        )
+        .recover()
+        .unwrap();
+
+        // Grouped + force_sync=false does NOT sync; Grouped + force_sync=true DOES sync.
+        let mut w1 = gate.begin_write().unwrap();
+        assert_eq!(w1.commit_seq_override(), Some(42));
+        assert!(matches!(w1.unit_poison_error(), Some(StorageError::WriteConflict(_))));
+        w1.mark_maintains().unwrap();
+        let mut empty = std::iter::empty();
+        w1.replace_subdb_sorted(SubDbHandle::from_raw(1), &mut empty).unwrap();
+        let (_, durable1) = w1.commit_with_sync(false).unwrap();
+        assert!(!durable1);
+        assert_eq!(counters.syncs.load(Ordering::SeqCst), 0);
+        assert!(counters.maintains.load(Ordering::SeqCst));
+        assert!(counters.replaced.load(Ordering::SeqCst));
+
+        let w2 = gate.begin_write().unwrap();
+        let (_, durable2) = w2.commit_with_sync(true).unwrap();
+        assert!(durable2);
+        assert_eq!(counters.syncs.load(Ordering::SeqCst), 1);
+
+        gate.copy_compacted(&dir).unwrap();
+        assert_eq!(counters.copies.load(Ordering::SeqCst), 1);
     }
 }

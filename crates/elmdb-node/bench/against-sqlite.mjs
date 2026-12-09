@@ -3,7 +3,7 @@
 // after `npm run build:binding`. Neither engine syncs. Both engines must produce identical answers
 // for every shared read before timing is accepted.
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -219,10 +219,11 @@ function elmdb() {
       assert.equal(report.clean, true, `elmdb: check() found mismatches: ${JSON.stringify(report.mismatches)}`);
     },
     rebuild: () => db.rebuild(),
-    bytes: () => statSync(join(dir, 'data.mdb')).size,
+    bytes: () => readdirSync(dir).reduce((sum, name) => sum + statSync(join(dir, name)).size, 0),
     compacted: () => {
-      db.backup(join(root, 'elmdb-compacted'));
-      return statSync(join(root, 'elmdb-compacted', 'data.mdb')).size;
+      const target = join(root, 'elmdb-compacted');
+      db.backup(target);
+      return readdirSync(target).reduce((sum, name) => sum + statSync(join(target, name)).size, 0);
     },
     close: () => db.close(),
   };

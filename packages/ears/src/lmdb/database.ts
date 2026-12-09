@@ -46,6 +46,9 @@ function createFsCrossProcessWake(dir: string, fallbackPollMs = DEFAULT_FALLBACK
           if (
             filename === null
             || filename === undefined
+            || filename === 'data'
+            || filename === 'lock'
+            || String(filename).startsWith('journal-')
             || filename === 'data.mdb'
             || filename === 'synced.v2'
             || String(filename).endsWith('.mdb')
@@ -137,6 +140,10 @@ function toNativeOpenOptions(options: DatabaseOptions): OpenOptions {
   if (options.planCacheCapacity !== undefined) out.planCacheCapacity = options.planCacheCapacity;
   if (options.watchTurnSliceMs !== undefined) out.watchTurnSliceMs = options.watchTurnSliceMs;
   if (options.groupCommitIntervalMs !== undefined) out.groupCommitIntervalMs = options.groupCommitIntervalMs;
+  const raw = options as unknown as Record<string, unknown>;
+  if (typeof raw['unsafeTestFeedCapSegments'] === 'number') {
+    (out as unknown as Record<string, unknown>)['unsafeTestFeedCapSegments'] = raw['unsafeTestFeedCapSegments'];
+  }
   return out;
 }
 
