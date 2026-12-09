@@ -254,10 +254,27 @@ fn kv_store_actor_lazy_unit_precedence_poisoning_feed_prune_and_wake() {
     assert!(store_a.changes(head_before).expect("changes").is_some());
     assert!(store_a.off_found_elsewhere(sub_id));
 
-    // Backup & clear.
+    // Backup, KvStore trait helpers (`pin_txnid`, `prepare_durable_pin*`, `sync_under_write`,
+    // `roots_sha256`, `map_size`, `page_size`, `copy_compacted`), & clear.
+    {
+        store_a.lock_map_write();
+        store_a.sync_under_write(&()).expect("sync_under_write");
+        let w_tok = store_a.prepare_durable_pin_under_write(&()).expect("prepare_durable_pin_under_write");
+        assert!(HardwoodKvStore::pin_txnid(&w_tok) > 1);
+        store_a.lock_map_read();
+        let r_tok = store_a.prepare_durable_pin(&()).expect("prepare_durable_pin");
+        assert_eq!(HardwoodKvStore::pin_txnid(&r_tok), HardwoodKvStore::pin_txnid(&w_tok));
+        assert_eq!(HardwoodKvStore::pin_txnid(&42u64), 42);
+        assert_eq!(store_a.roots_sha256().expect("roots_sha256"), [0u8; 32]);
+        assert!(store_a.map_size() > 0);
+        assert_eq!(store_a.page_size(), 4096);
+    }
     let backup_dir = tempfile::tempdir().expect("backup dir");
     let bak_target = backup_dir.path().join("copy");
     let bak_rc = store_a.backup_to(&bak_target).expect("backup_to");
+    let compacted_target = backup_dir.path().join("copy_kv");
+    let kv_rc = store_a.copy_compacted(&compacted_target).expect("copy_compacted");
+    assert_eq!(kv_rc.txnid, seq_to_u64(bak_rc.source_seq));
     assert!(seq_to_u64(bak_rc.source_seq) > 0);
     let _clear_rc = store_a.clear_with_meta(&[b"items"], &[]).expect("clear_with_meta");
 

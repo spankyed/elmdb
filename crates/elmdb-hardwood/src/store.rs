@@ -144,15 +144,7 @@ impl Drop for WriteActiveGuard {
 fn read_header_prefix(path: &Path) -> Result<Vec<u8>, HardwoodError> {
     let mut file = File::open(path)?;
     let mut buf = [0u8; HARDWOOD_MIN_PAGE_SIZE as usize];
-    let mut total = 0usize;
-    while total < buf.len() {
-        match file.read(&mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(HardwoodError::Io(err)),
-        }
-    }
+    let total = read_prefix_from_reader(&mut file, &mut buf).map_err(HardwoodError::Io)?;
     Ok(buf[..total].to_vec())
 }
 
@@ -212,15 +204,7 @@ fn preflight_journal_segments(dir: &Path, expected_db_id: [u8; 16]) -> Result<()
             Err(err) => return Err(HardwoodError::Io(err)),
         };
         let mut buf = [0u8; HARDWOOD_JOURNAL_HEADER_BYTES];
-        let mut total = 0usize;
-        while total < buf.len() {
-            match file.read(&mut buf[total..]) {
-                Ok(0) => break,
-                Ok(n) => total += n,
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(HardwoodError::Io(err)),
-            }
-        }
+        let total = read_prefix_from_reader(&mut file, &mut buf).map_err(HardwoodError::Io)?;
         let is_unmade = total == 0 || buf[..total].iter().all(|&b| b == 0);
         if is_unmade && Some(expected_seg_num) == highest_num && saw_valid_earlier {
             // Unmade highest segment (crash-interrupted or live `Journal::make`) with a valid
@@ -927,5 +911,69 @@ pub(crate) fn read_replacement_epoch_tx(tx: &mut Tx<'_>) -> Result<u64, Hardwood
     match tx.get(TREE_META, META_REPLACEMENT_EPOCH)? {
         Some(bytes) => decode_meta_u64(&bytes, "replacement_epoch"),
         None => Ok(0),
+    }
+}
+
+fn read_prefix_from_reader(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
+mod store_unit_tests {
+    use super::*;
+
+    struct MockReader {
+        steps: Vec<std::io::Result<Vec<u8>>>,
+    }
+
+    impl Read for MockReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.steps.is_empty() {
+                return Ok(0);
+            }
+            match self.steps.remove(0) {
+                Ok(chunk) => {
+                    let n = chunk.len().min(buf.len());
+                    buf[..n].copy_from_slice(&chunk[..n]);
+                    Ok(n)
+                }
+                Err(e) => Err(e),
+            }
+        }
+    }
+
+    #[test]
+    fn read_prefix_from_reader_retries_interrupted_accumulates_partials_and_propagates_io_errors() {
+        let mut r = MockReader {
+            steps: vec![
+                Ok(vec![1, 2]),
+                Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "eintr")),
+                Ok(vec![3, 4, 5]),
+            ],
+        };
+        let mut buf = [0u8; 8];
+        assert_eq!(read_prefix_from_reader(&mut r, &mut buf).unwrap(), 5);
+        assert_eq!(&buf[..5], &[1, 2, 3, 4, 5]);
+
+        let mut r_full = MockReader { steps: vec![Ok(vec![9; 8]), Ok(vec![7; 4])] };
+        let mut buf_full = [0u8; 8];
+        assert_eq!(read_prefix_from_reader(&mut r_full, &mut buf_full).unwrap(), 8);
+        assert_eq!(buf_full, [9; 8]);
+
+        let mut r_err =
+            MockReader { steps: vec![Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))] };
+        assert_eq!(
+            read_prefix_from_reader(&mut r_err, &mut buf).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
     }
 }

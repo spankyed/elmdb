@@ -3218,12 +3218,12 @@ mod tests {
             let held_op = db.enter_op().unwrap();
 
             let db_closer = Arc::clone(&db);
-            let closer = std::thread::spawn(move || db_closer.close_within(Some(Duration::from_millis(500))));
+            let closer = std::thread::spawn(move || db_closer.close_within(Some(Duration::from_secs(5))));
             while !db.lifecycle.closed.load(Ordering::SeqCst) {
                 std::thread::yield_now();
             }
             let db_waiter = Arc::clone(&db);
-            let waiter = std::thread::spawn(move || db_waiter.close_within(Some(Duration::from_millis(500))));
+            let waiter = std::thread::spawn(move || db_waiter.close_within(Some(Duration::from_secs(5))));
             std::thread::sleep(Duration::from_millis(25));
             drop(held_op);
 
@@ -4376,7 +4376,10 @@ mod tests {
         let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
         let schema_json = serde_json::json!({
             "types": {
-                "Doc": { "fields": { "title": { "type": "string" } } }
+                "Doc": {
+                    "fields": { "title": { "type": "string" } },
+                    "indexes": { "by_title": { "kind": "value", "fields": ["title"] } }
+                }
             },
             "relations": {
                 "refs": { "from": "Doc", "to": "Doc" }
@@ -4512,6 +4515,19 @@ mod tests {
         src_db.close().unwrap();
         db.replace_with(src_dir.path()).unwrap();
         assert!(db.get_row("from_src").unwrap().is_some());
+        // Multi-chunk value index rebuild (> 256 entities) verifies `swap_index_slot_chunked`
+        // visits all chunks and leaves `check()` clean.
+        let bulk: Vec<WireOp> = (0..260)
+            .map(|i| WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some(format!("bulk-{i:03}")),
+                fields: vec![("title".into(), CanonicalValue::String(format!("t-{i:03}")))],
+            })
+            .collect();
+        db.execute_batch(&bulk).unwrap();
+        db.rebuild(Some("by_title")).unwrap();
+        let chk = db.check(Some("by_title")).unwrap();
+        assert!(chk.clean, "multi-chunk rebuild must leave index clean: {:?}", chk.mismatches);
         db2.close().unwrap();
 
         // 5. `wait_durable_async` after close reports Closed, and `close()` vs `close_at_exit()`

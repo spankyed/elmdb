@@ -4490,6 +4490,9 @@ fn write_commit_summary<S: KvStore, V: Vfs>(
         count = count.saturating_add(1);
     }
 
+    // mutant-skip: replace > with >= in write_commit_summary
+    // Fast-path skip: when `count == COMMIT_LOG_WINDOW`, `excess == 0` so the pruning loop breaks
+    // immediately with `to_del` empty and leaves `commit_log` and `count` identical.
     if count > COMMIT_LOG_WINDOW {
         let excess = (count - COMMIT_LOG_WINDOW) as usize;
         let mut to_del = Vec::with_capacity(excess);

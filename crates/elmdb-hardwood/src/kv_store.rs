@@ -55,16 +55,42 @@ impl<T> Queue<T> {
         Arc::new(Self { state: Mutex::new(QueueInner { items: VecDeque::new(), closed: false }), cv: Condvar::new() })
     }
 
-    fn send(&self, item: T) -> Result<(), StorageError> {
+    fn try_send(&self, item: T) -> Result<(), (T, StorageError)> {
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.closed {
-                return Err(StorageError::Closed);
+                return Err((item, StorageError::Closed));
             }
             guard.items.push_back(item);
         }
         self.cv.notify_one();
         Ok(())
+    }
+
+    fn send(&self, item: T) -> Result<(), StorageError> {
+        self.try_send(item).map_err(|(_unsent, err)| err)
+    }
+
+    /// Locks the oneshot reply mutex BEFORE exposing `tx` to the actor thread so the caller
+    /// deterministically enters `cv.wait` before the actor writes the reply, eliminating both
+    /// reply-mutex contention and fast-path/slow-path scheduling jitter.
+    fn call<R>(&self, build: impl FnOnce(ReplyTx<R>) -> T) -> Result<R, StorageError> {
+        let (tx, rx) = oneshot();
+        let mut rx_guard = rx.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err((unsent, err)) = self.try_send(build(tx)) {
+            drop(rx_guard);
+            drop(unsent);
+            return Err(err);
+        }
+        loop {
+            if let Some(val) = rx_guard.value.take() {
+                return Ok(val);
+            }
+            if rx_guard.closed {
+                return Err(StorageError::Closed);
+            }
+            rx_guard = rx.inner.cv.wait(rx_guard).unwrap_or_else(|e| e.into_inner());
+        }
     }
 
     fn recv(&self) -> Option<T> {
@@ -2000,9 +2026,7 @@ impl Drop for HardwoodActorReadTxn {
 
 impl HardwoodAccess for HardwoodActorReadTxn {
     fn hw_get(&self, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
-        let (tx, rx) = oneshot();
-        self.ro_queue.send(RoCmd::HwGet { tree: tree.to_vec(), key: key.to_vec(), reply: tx })?;
-        rx.recv()?
+        self.ro_queue.call(|reply| RoCmd::HwGet { tree: tree.to_vec(), key: key.to_vec(), reply })?
     }
 
     fn hw_scan(
@@ -2012,9 +2036,13 @@ impl HardwoodAccess for HardwoodActorReadTxn {
         reverse: bool,
         limit: usize,
     ) -> Result<Vec<Row>, StorageError> {
-        let (tx, rx) = oneshot();
-        self.ro_queue.send(RoCmd::HwScan { tree: tree.to_vec(), range: range.clone(), reverse, limit, reply: tx })?;
-        rx.recv()?
+        self.ro_queue.call(|reply| RoCmd::HwScan {
+            tree: tree.to_vec(),
+            range: range.clone(),
+            reverse,
+            limit,
+            reply,
+        })?
     }
 }
 
@@ -2025,28 +2053,20 @@ impl KvRead for HardwoodActorReadTxn {
         Self: 'a;
 
     fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
-        let (tx, rx) = oneshot();
-        self.ro_queue.send(RoCmd::Get { db, key: key.to_vec(), reply: tx })?;
-        Ok(rx.recv()??.map(Cow::Owned))
+        Ok(self.ro_queue.call(|reply| RoCmd::Get { db, key: key.to_vec(), reply })??.map(Cow::Owned))
     }
 
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
-        let (tx, rx) = oneshot();
-        self.ro_queue.send(RoCmd::ResolveSubDb { db, reply: tx })?;
-        let (tree, flags) = rx.recv()??;
+        let (tree, flags) = self.ro_queue.call(|reply| RoCmd::ResolveSubDb { db, reply })??;
         Ok(HardwoodCursor::new(self, tree, flags))
     }
 
     fn entries(&self, db: SubDbHandle) -> Result<u64, StorageError> {
-        let (tx, rx) = oneshot();
-        self.ro_queue.send(RoCmd::Entries { db, reply: tx })?;
-        rx.recv()?
+        self.ro_queue.call(|reply| RoCmd::Entries { db, reply })?
     }
 
     fn count_in(&self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Option<u64>, StorageError> {
-        let (tx, rx) = oneshot();
-        self.ro_queue.send(RoCmd::CountIn { db, start: own_bound(start), end: own_bound(end), reply: tx })?;
-        rx.recv()?
+        self.ro_queue.call(|reply| RoCmd::CountIn { db, start: own_bound(start), end: own_bound(end), reply })?
     }
 
     fn txnid(&self) -> u64 {
@@ -2058,15 +2078,11 @@ impl KvRead for HardwoodActorReadTxn {
     }
 
     fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
-        let (tx, rx) = oneshot();
-        self.ro_queue.send(RoCmd::OpenSubDbExisting { name: name.to_owned(), flags, reply: tx })?;
-        rx.recv()?
+        self.ro_queue.call(|reply| RoCmd::OpenSubDbExisting { name: name.to_owned(), flags, reply })?
     }
 
     fn is_integer_key(&self, db: SubDbHandle) -> Result<bool, StorageError> {
-        let (tx, rx) = oneshot();
-        self.ro_queue.send(RoCmd::IsIntegerKey { db, reply: tx })?;
-        rx.recv()?
+        self.ro_queue.call(|reply| RoCmd::IsIntegerKey { db, reply })?
     }
 }
 
@@ -2171,9 +2187,7 @@ impl Drop for HardwoodActorWriteTxn {
 
 impl HardwoodAccess for HardwoodActorWriteTxn {
     fn hw_get(&self, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
-        let (tx, rx) = oneshot();
-        self.unit_queue.send(WriteCmd::HwGet { tree: tree.to_vec(), key: key.to_vec(), reply: tx })?;
-        rx.recv()?
+        self.unit_queue.call(|reply| WriteCmd::HwGet { tree: tree.to_vec(), key: key.to_vec(), reply })?
     }
 
     fn hw_scan(
@@ -2183,15 +2197,13 @@ impl HardwoodAccess for HardwoodActorWriteTxn {
         reverse: bool,
         limit: usize,
     ) -> Result<Vec<Row>, StorageError> {
-        let (tx, rx) = oneshot();
-        self.unit_queue.send(WriteCmd::HwScan {
+        self.unit_queue.call(|reply| WriteCmd::HwScan {
             tree: tree.to_vec(),
             range: range.clone(),
             reverse,
             limit,
-            reply: tx,
-        })?;
-        rx.recv()?
+            reply,
+        })?
     }
 }
 
@@ -2202,28 +2214,20 @@ impl KvRead for HardwoodActorWriteTxn {
         Self: 'a;
 
     fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
-        let (tx, rx) = oneshot();
-        self.unit_queue.send(WriteCmd::Get { db, key: key.to_vec(), reply: tx })?;
-        Ok(rx.recv()??.map(Cow::Owned))
+        Ok(self.unit_queue.call(|reply| WriteCmd::Get { db, key: key.to_vec(), reply })??.map(Cow::Owned))
     }
 
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
-        let (tx, rx) = oneshot();
-        self.unit_queue.send(WriteCmd::ResolveSubDb { db, reply: tx })?;
-        let (tree, flags) = rx.recv()??;
+        let (tree, flags) = self.unit_queue.call(|reply| WriteCmd::ResolveSubDb { db, reply })??;
         Ok(HardwoodCursor::new(self, tree, flags))
     }
 
     fn entries(&self, db: SubDbHandle) -> Result<u64, StorageError> {
-        let (tx, rx) = oneshot();
-        self.unit_queue.send(WriteCmd::Entries { db, reply: tx })?;
-        rx.recv()?
+        self.unit_queue.call(|reply| WriteCmd::Entries { db, reply })?
     }
 
     fn count_in(&self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Option<u64>, StorageError> {
-        let (tx, rx) = oneshot();
-        self.unit_queue.send(WriteCmd::CountIn { db, start: own_bound(start), end: own_bound(end), reply: tx })?;
-        rx.recv()?
+        self.unit_queue.call(|reply| WriteCmd::CountIn { db, start: own_bound(start), end: own_bound(end), reply })?
     }
 
     fn txnid(&self) -> u64 {
@@ -2231,15 +2235,11 @@ impl KvRead for HardwoodActorWriteTxn {
     }
 
     fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
-        let (tx, rx) = oneshot();
-        self.unit_queue.send(WriteCmd::OpenSubDbExisting { name: name.to_owned(), flags, reply: tx })?;
-        rx.recv()?
+        self.unit_queue.call(|reply| WriteCmd::OpenSubDbExisting { name: name.to_owned(), flags, reply })?
     }
 
     fn is_integer_key(&self, db: SubDbHandle) -> Result<bool, StorageError> {
-        let (tx, rx) = oneshot();
-        self.unit_queue.send(WriteCmd::IsIntegerKey { db, reply: tx })?;
-        rx.recv()?
+        self.unit_queue.call(|reply| WriteCmd::IsIntegerKey { db, reply })?
     }
 }
 
@@ -2266,9 +2266,12 @@ impl KvMut for HardwoodActorWriteTxn {
 
     fn delete_range(&mut self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, StorageError> {
         self.ensure_write_upgraded()?;
-        let (tx, rx) = oneshot();
-        self.unit_queue.send(WriteCmd::DeleteRange { db, start: own_bound(start), end: own_bound(end), reply: tx })?;
-        rx.recv()?
+        self.unit_queue.call(|reply| WriteCmd::DeleteRange {
+            db,
+            start: own_bound(start),
+            end: own_bound(end),
+            reply,
+        })?
     }
 }
 
@@ -2277,37 +2280,27 @@ impl KvWrite for HardwoodActorWriteTxn {
 
     fn open_subdb(&mut self, name: &str, flags: DbFlags) -> Result<SubDbHandle, StorageError> {
         self.ensure_write_upgraded()?;
-        let (tx, rx) = oneshot();
-        self.unit_queue.send(WriteCmd::OpenSubDb { name: name.to_owned(), flags, reply: tx })?;
-        rx.recv()?
+        self.unit_queue.call(|reply| WriteCmd::OpenSubDb { name: name.to_owned(), flags, reply })?
     }
 
     fn put(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> Result<(), StorageError> {
         self.ensure_write_upgraded()?;
-        let (tx, rx) = oneshot();
-        self.unit_queue.send(WriteCmd::Put { db, key: key.to_vec(), val: val.to_vec(), reply: tx })?;
-        rx.recv()?
+        self.unit_queue.call(|reply| WriteCmd::Put { db, key: key.to_vec(), val: val.to_vec(), reply })?
     }
 
     fn put_no_overwrite(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> Result<bool, StorageError> {
         self.ensure_write_upgraded()?;
-        let (tx, rx) = oneshot();
-        self.unit_queue.send(WriteCmd::PutNoOverwrite { db, key: key.to_vec(), val: val.to_vec(), reply: tx })?;
-        rx.recv()?
+        self.unit_queue.call(|reply| WriteCmd::PutNoOverwrite { db, key: key.to_vec(), val: val.to_vec(), reply })?
     }
 
     fn del(&mut self, db: SubDbHandle, key: &[u8]) -> Result<bool, StorageError> {
         self.ensure_write_upgraded()?;
-        let (tx, rx) = oneshot();
-        self.unit_queue.send(WriteCmd::Del { db, key: key.to_vec(), reply: tx })?;
-        rx.recv()?
+        self.unit_queue.call(|reply| WriteCmd::Del { db, key: key.to_vec(), reply })?
     }
 
     fn truncate(&mut self, db: SubDbHandle) -> Result<(), StorageError> {
         self.ensure_write_upgraded()?;
-        let (tx, rx) = oneshot();
-        self.unit_queue.send(WriteCmd::Truncate { db, reply: tx })?;
-        rx.recv()?
+        self.unit_queue.call(|reply| WriteCmd::Truncate { db, reply })?
     }
 
     fn begin_savepoint(&mut self) -> Result<u32, StorageError> {
@@ -2579,5 +2572,28 @@ impl KvStore for HardwoodKvStore {
     fn copy_compacted(&self, target_dir: &Path) -> Result<CommitReceipt, StorageError> {
         let rc = self.backup_to(target_dir).map_err(StorageError::from)?;
         Ok(CommitReceipt { txnid: seq_to_u64(rc.source_seq), roots_sha256: [0u8; 32] })
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod queue_unit_tests {
+    use super::*;
+
+    #[test]
+    fn queue_call_handles_reply_dropped_sender_and_closed_queue_without_deadlock() {
+        let q: Arc<Queue<ReplyTx<u32>>> = Queue::new();
+        let q_worker = Arc::clone(&q);
+        let worker = std::thread::spawn(move || {
+            let first = q_worker.recv().expect("first");
+            first.send(42);
+            let second = q_worker.recv().expect("second");
+            drop(second);
+        });
+        assert_eq!(q.call(|tx| tx).unwrap(), 42);
+        assert!(matches!(q.call(|tx| tx), Err(StorageError::Closed)));
+        worker.join().unwrap();
+
+        q.close();
+        assert!(matches!(q.call(|tx| tx), Err(StorageError::Closed)));
     }
 }
