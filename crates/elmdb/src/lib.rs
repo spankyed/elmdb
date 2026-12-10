@@ -25,8 +25,8 @@ pub use elmdb_engine::{
 };
 pub use elmdb_hardwood::{
     ChangedEntities, ChangedPosition, CursorAdvanceSpec, CursorPassTarget, CursorPositionTarget, Durability,
-    DurabilityCallback, ExternalChangeListener, HardwoodError, HardwoodKvStore, Seq, StoredCursorValue, js_safe_to_seq,
-    seq_to_js_safe, u64_to_seq,
+    DurabilityCallback, ExternalChangeListener, HardwoodError, HardwoodKvStore, Seq, StoredCursorValue,
+    WaitDurableOutcome, js_safe_to_seq, seq_to_js_safe, u64_to_seq,
 };
 
 /// Maps a [`HardwoodError`] to the canonical [`Error`] (`ElmdbError`) taxonomy.

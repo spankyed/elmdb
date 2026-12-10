@@ -973,7 +973,12 @@ export interface SearchOptions {
 }
 
 // @public
-export type SettledDurability = 'durable' | 'lost';
+export type SettledDurability = {
+    readonly state: 'durable';
+    readonly durableSeq: number;
+} | {
+    readonly state: 'lost';
+};
 
 // @public
 export interface ShortestPathOptions {

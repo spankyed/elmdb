@@ -125,7 +125,7 @@ interface CursorAdmin {
 
 interface DurabilityAdmin {
   durable(seq: number): 'durable' | 'not_yet' | 'lost';
-  waitDurable(seq: number): Promise<'durable' | 'lost'>;
+  waitDurable(seq: number): Promise<{ readonly state: 'durable'; readonly durableSeq: number } | { readonly state: 'lost' }>;
 }
 
 interface ElsewhereAdmin {
@@ -1554,7 +1554,7 @@ describe('apack contract: open report and unreadable files (apack-host/src/datab
         'waitDurable',
         'callers wait for commit durability asynchronously via admin.waitDurable(seq)',
       );
-      expect(await waitDurable(durableSeq)).toBe('durable');
+      expect(await waitDurable(durableSeq)).toEqual({ state: 'durable', durableSeq });
 
       // Hardwood pre-allocates `journal-{number:016x}` segments filled with trailing zeros past `tail`
       // (`crates/kernel/src/journal.rs`, `make`). Walk the exact `u32` LE record lengths in the live
@@ -2291,10 +2291,28 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
         'callers wait asynchronously for commit durability via admin.waitDurable(seq)',
       );
 
-      engine.create('Note', { title: 'Check durable' }, 'Note-dur-1');
-      const seq = engine.admin.stats().commitSeq;
-      expect(await waitDurable(seq)).toBe('durable');
-      expect(durable(seq)).toBe('durable');
+      engine.create('Note', { title: 'Check durable 1' }, 'Note-dur-1');
+      const seq1 = engine.admin.stats().commitSeq;
+      engine.create('Note', { title: 'Check durable 2' }, 'Note-dur-2');
+      const seq2 = engine.admin.stats().commitSeq;
+      expect(seq2).toBeGreaterThan(seq1);
+
+      const settled = await waitDurable(seq1);
+      expect(settled).toEqual({ state: 'durable', durableSeq: seq2 });
+      expect(durable(seq1)).toBe('durable');
+      expect(durable(seq2)).toBe('durable');
+
+      // Also exercise the async DurabilityWorker coalescing path under grouped durability:
+      const grouped = temps.open({ schema: apackContractSchema, durability: 'grouped' });
+      const groupedEng = createEarsEngine({ database: grouped.database });
+      groupedEng.create('Note', { title: 'Grouped 1' }, 'Note-grp-1');
+      const gSeq1 = groupedEng.admin.stats().commitSeq;
+      groupedEng.create('Note', { title: 'Grouped 2' }, 'Note-grp-2');
+      const gSeq2 = groupedEng.admin.stats().commitSeq;
+      expect(gSeq2).toBeGreaterThan(gSeq1);
+      const groupedSettled = await groupedEng.admin.waitDurable(gSeq1);
+      expect(groupedSettled).toEqual({ state: 'durable', durableSeq: gSeq2 });
+      expect(groupedEng.admin.durable(gSeq2)).toBe('durable');
     },
   );
 

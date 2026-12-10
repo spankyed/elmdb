@@ -23,7 +23,7 @@ pub use cursors::{
     min_active_cursor_pin_snap, min_active_cursor_pin_tx, prune_feed_to_active_cursors_tx, read_cursor_snap,
     read_cursor_tx, reset_cursor_tx,
 };
-pub use durability::{DurabilityCallback, DurabilityWaitHandle};
+pub use durability::{DurabilityCallback, DurabilityWaitHandle, WaitDurableOutcome};
 pub use error::HardwoodError;
 pub use feed::{
     ChangedEntities, ChangedPosition, FeedDeltaEntry, changed_since_snap, changed_since_tx, decode_feed_key,

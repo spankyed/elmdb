@@ -134,7 +134,7 @@ export declare class Database {
   backupAsync(targetDir: string, overwriteBackup?: boolean | undefined | null): Promise<void>
   dump(targetFile: string): DumpReport
   durable(seq: number): 'durable' | 'not_yet' | 'lost'
-  waitDurable(seq: number): Promise<'durable' | 'lost'>
+  waitDurable(seq: number): Promise<{ readonly state: 'durable'; readonly durableSeq: number } | { readonly state: 'lost' }>
   replaceWith(sourceDir: string): void
   clear(): void
   reset(): void

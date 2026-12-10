@@ -112,7 +112,12 @@ fn kv_store_actor_crud_cursors_savepoints_sorted_load_and_exit_sync() {
             let _ = wtx.send(res.expect("durable"));
         }),
     );
-    assert_eq!(wrx.recv_timeout(Duration::from_secs(5)).expect("wait_durable settled"), Durability::Durable);
+    assert_eq!(
+        wrx.recv_timeout(Duration::from_secs(5)).expect("wait_durable settled"),
+        elmdb_hardwood::WaitDurableOutcome::Durable { durable_seq: tip }
+    );
+    // Already-durable fast-path wait did not trigger any DurabilityWorker sync rounds.
+    assert_eq!(store.durability_worker_sync_count(), 0);
 
     // Truncate in a maintenance write.
     {

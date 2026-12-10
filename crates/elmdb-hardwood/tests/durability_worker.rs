@@ -2,7 +2,7 @@
 //! (`apack-state#187` §4).
 
 use elmdb_hardwood::{
-    Durability, HardwoodError, HardwoodStore, MAX_JS_SAFE_EPOCH, MAX_JS_SAFE_SEQ_U64, Seq, TREE_ENTITIES,
+    HardwoodError, HardwoodStore, MAX_JS_SAFE_EPOCH, MAX_JS_SAFE_SEQ_U64, Seq, TREE_ENTITIES, WaitDurableOutcome,
     js_safe_to_seq, seq_to_js_safe,
 };
 use tempfile::tempdir;
@@ -14,10 +14,13 @@ fn durability_worker_starts_lazily_and_coalesces_many_waiters_into_bounded_syncs
 
     // 1. Fresh open & fast-path Seq::NONE must NOT spawn the worker or issue any syncs.
     assert_eq!(store.durability_worker_sync_count(), 0);
-    assert_eq!(store.enqueue_wait_durable(Seq::NONE).wait().expect("NONE"), Durability::Durable);
+    assert_eq!(
+        store.enqueue_wait_durable(Seq::NONE).wait().expect("NONE"),
+        WaitDurableOutcome::Durable { durable_seq: Seq::NONE }
+    );
     assert_eq!(store.durability_worker_sync_count(), 0);
 
-    // 2. Commit 50 rows back-to-back without syncing, then enqueue 50 async durability waiters.
+    // 2. Commit 50 rows back-to-back without syncing: silent writes trigger ZERO worker syncs.
     let mut seqs = Vec::with_capacity(50);
     for i in 0..50u32 {
         let k = format!("row-{i:03}");
@@ -29,19 +32,57 @@ fn durability_worker_starts_lazily_and_coalesces_many_waiters_into_bounded_syncs
             .expect("commit row");
         seqs.push(commit.seq);
     }
+    assert_eq!(store.durability_worker_sync_count(), 0, "silent writes without wait_durable must issue 0 worker syncs");
 
+    let head = seqs[49];
     let handles: Vec<_> = seqs.iter().map(|&seq| store.enqueue_wait_durable(seq)).collect();
     for (i, handle) in handles.into_iter().enumerate() {
-        assert_eq!(handle.wait().expect("waiter settled"), Durability::Durable, "waiter {i} must settle Durable");
+        let outcome = handle.wait().expect("waiter settled");
+        match outcome {
+            WaitDurableOutcome::Durable { durable_seq } => {
+                assert_eq!(durable_seq.epoch(), seqs[i].epoch(), "waiter {i} durable_seq must stay in asked epoch");
+                assert!(durable_seq >= seqs[i], "waiter {i} durable_seq ({durable_seq:?}) < asked ({:?})", seqs[i]);
+                assert!(durable_seq <= head, "waiter {i} durable_seq ({durable_seq:?}) > head ({head:?})");
+            }
+            other => panic!("waiter {i} expected Durable, got {other:?}"),
+        }
     }
 
     // All 50 waiters must have coalesced into at most 2 sync rounds (in-flight + next).
     let syncs = store.durability_worker_sync_count();
     assert!((1..=2).contains(&syncs), "expected 50 waiters to coalesce into 1..=2 syncs, got {syncs}");
 
-    // 3. Subsequent wait on an already-durable seq uses the zero-sync fast path.
-    assert_eq!(store.enqueue_wait_durable(seqs[49]).wait().expect("fast path"), Durability::Durable);
+    // 3. Subsequent wait on an already-durable seq uses the zero-sync fast path and reports the
+    //    latest durable head in the same epoch!
+    assert_eq!(
+        store.enqueue_wait_durable(seqs[0]).wait().expect("fast path earlier seq"),
+        WaitDurableOutcome::Durable { durable_seq: head }
+    );
+    assert_eq!(
+        store.enqueue_wait_durable(seqs[49]).wait().expect("fast path"),
+        WaitDurableOutcome::Durable { durable_seq: head }
+    );
     assert_eq!(store.durability_worker_sync_count(), syncs, "already-durable wait must not trigger another sync");
+
+    // 4. Waiting on an earlier unsynced commit after newer commits exist in the same epoch advances
+    //    `durable_seq` to the highest commit swept by the single fsync!
+    let mut wave2 = Vec::new();
+    for i in 0..5u32 {
+        let k = format!("wave2-{i}");
+        let ((), c) = store
+            .write(|tx| {
+                tx.put(TREE_ENTITIES, k.as_bytes(), b"payload")?;
+                Ok::<_, HardwoodError>(())
+            })
+            .expect("commit wave2");
+        wave2.push(c.seq);
+    }
+    let outcome = store.enqueue_wait_durable(wave2[0]).wait().expect("wave2[0] settled");
+    assert_eq!(
+        outcome,
+        WaitDurableOutcome::Durable { durable_seq: wave2[4] },
+        "waitDurable(wave2[0]) must report post-sync durable head wave2[4] in the same epoch"
+    );
 }
 
 #[test]
@@ -68,11 +109,14 @@ fn close_runs_final_sync_to_settle_queued_waiters_and_rejects_post_close_waits_w
     let w2 = store.enqueue_wait_durable(c2.seq);
     store.shutdown_durability_worker();
 
-    assert_eq!(w1.wait().expect("w1 settled by final sync"), Durability::Durable);
-    assert_eq!(w2.wait().expect("w2 settled by final sync"), Durability::Durable);
+    assert!(matches!(
+        w1.wait().expect("w1 settled by final sync"),
+        WaitDurableOutcome::Durable { durable_seq } if durable_seq >= c1.seq && durable_seq.epoch() == c1.seq.epoch()
+    ));
+    assert_eq!(w2.wait().expect("w2 settled by final sync"), WaitDurableOutcome::Durable { durable_seq: c2.seq });
 
     // Any wait enqueued after shutdown/close must reject immediately with HardwoodError::Closed
-    // (never hang and never report Durability::Lost).
+    // (never hang and never report WaitDurableOutcome::Lost).
     let after_close = store.enqueue_wait_durable(c2.seq).wait();
     assert!(matches!(after_close, Err(HardwoodError::Closed)), "got: {after_close:?}");
 
@@ -111,9 +155,19 @@ fn durability_worker_settles_old_epoch_lost_and_current_epoch_durable_accurately
     let w_old_lost = s2.enqueue_wait_durable(lost_ep1);
     let w_cur = s2.enqueue_wait_durable(c2.seq);
 
-    assert_eq!(w_old_ok.wait().expect("old durable"), Durability::Durable);
-    assert_eq!(w_old_lost.wait().expect("old lost"), Durability::Lost);
-    assert_eq!(w_cur.wait().expect("current durable"), Durability::Durable);
+    // Old-epoch waiter MUST keep `durable_seq` in epoch 1 (never leak epoch 2's `c2.seq`)!
+    assert_eq!(
+        w_old_ok.wait().expect("old durable"),
+        WaitDurableOutcome::Durable { durable_seq: c1_seq },
+        "cross-epoch waitDurable must return durable_seq in the asked seq's epoch"
+    );
+    assert_eq!(w_old_lost.wait().expect("old lost"), WaitDurableOutcome::Lost);
+    assert_eq!(w_cur.wait().expect("current durable"), WaitDurableOutcome::Durable { durable_seq: c2.seq });
+    // And after c2 is durable, fast-path wait on old-epoch c1_seq STILL stays in epoch 1!
+    assert_eq!(
+        s2.enqueue_wait_durable(c1_seq).wait().expect("fast-path old durable"),
+        WaitDurableOutcome::Durable { durable_seq: c1_seq }
+    );
 }
 
 #[test]
@@ -164,7 +218,10 @@ fn panicking_callback_and_future_uncommitted_seq_do_not_wedge_worker_or_explode_
     let future_seq = Seq::new(c2.seq.epoch(), c2.seq.place() + 50);
     let future_waiter = store.enqueue_wait_durable(future_seq);
 
-    assert_eq!(sibling.wait().expect("sibling survives panicking callback"), Durability::Durable);
+    assert_eq!(
+        sibling.wait().expect("sibling survives panicking callback"),
+        WaitDurableOutcome::Durable { durable_seq: c2.seq }
+    );
     assert!(
         matches!(future_waiter.wait(), Err(HardwoodError::DurabilityNotYet { seq }) if seq == future_seq),
         "future uncommitted seq must settle to DurabilityNotYet without stalling or claiming Lost"
@@ -177,7 +234,10 @@ fn panicking_callback_and_future_uncommitted_seq_do_not_wedge_worker_or_explode_
             Ok::<_, HardwoodError>(())
         })
         .expect("commit c3");
-    assert_eq!(store.enqueue_wait_durable(c3.seq).wait().expect("post-panic waiter"), Durability::Durable);
+    assert_eq!(
+        store.enqueue_wait_durable(c3.seq).wait().expect("post-panic waiter"),
+        WaitDurableOutcome::Durable { durable_seq: c3.seq }
+    );
 
     // 3. Future-only batch issues ZERO syncs and settles immediately to DurabilityNotYet.
     let syncs_before = store.durability_worker_sync_count();

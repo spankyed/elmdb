@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 
 use hardwood::{Commit, Db, Durability, Loading, Ranges, Seq, Snap, Staged, Tx};
 
-use crate::durability::{DurabilityCallback, DurabilityWaitHandle, DurabilityWorker};
+use crate::durability::{
+    DurabilityCallback, DurabilityWaitHandle, DurabilityWorker, WaitDurableOutcome, fast_path_watermark,
+};
 use crate::error::HardwoodError;
 use crate::kv::SubDbRegistry;
 use crate::layout::{
@@ -66,6 +68,7 @@ pub struct HardwoodStore {
     /// Lazily spawned per-DB background durability worker; declared BEFORE `db` so drop order
     /// always joins the worker and drops its handle before the primary `Db` closes cleanly.
     durability_worker: RefCell<Option<DurabilityWorker>>,
+    durability_sync_count: elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::AtomicU64>,
     /// Lazily spawned cancellable cross-process wake pump; declared BEFORE `db` so drop order
     /// always stops and joins the wake thread before the primary `Db` closes cleanly.
     wake_pump: RefCell<ExternalChangePump>,
@@ -425,6 +428,7 @@ impl HardwoodStore {
 
         Ok(Self {
             durability_worker: RefCell::new(None),
+            durability_sync_count: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::AtomicU64::new(0)),
             wake_pump: RefCell::new(ExternalChangePump::new(initial_head)),
             db,
             dir: canonical_dir,
@@ -684,13 +688,18 @@ impl HardwoodStore {
             return;
         }
         if seq == Seq::NONE {
-            on_settled(Ok(Durability::Durable));
+            on_settled(Ok(WaitDurableOutcome::Durable { durable_seq: Seq::NONE }));
             return;
         }
         if self.check_not_reentrant().is_ok() {
             match self.durable(seq) {
-                Ok(d @ (Durability::Durable | Durability::Lost)) => {
-                    on_settled(Ok(d));
+                Ok(Durability::Durable) => {
+                    let durable_seq = fast_path_watermark(self, seq);
+                    on_settled(Ok(WaitDurableOutcome::Durable { durable_seq }));
+                    return;
+                }
+                Ok(Durability::Lost) => {
+                    on_settled(Ok(WaitDurableOutcome::Lost));
                     return;
                 }
                 Ok(Durability::NotYet) => {}
@@ -703,7 +712,10 @@ impl HardwoodStore {
         let rejected = {
             let mut slot = self.durability_worker.borrow_mut();
             if slot.is_none() {
-                match DurabilityWorker::spawn(self.dir.clone()) {
+                match DurabilityWorker::spawn(
+                    self.dir.clone(),
+                    elmdb_storage::locks::sync::Arc::clone(&self.durability_sync_count),
+                ) {
                     Ok(worker) => *slot = Some(worker),
                     Err(err) => {
                         drop(slot);
@@ -735,7 +747,13 @@ impl HardwoodStore {
     /// (`0` if the worker has never been spawned).
     #[must_use]
     pub fn durability_worker_sync_count(&self) -> u64 {
-        self.durability_worker.borrow().as_ref().map_or(0, DurabilityWorker::sync_count)
+        self.durability_sync_count.load(elmdb_storage::locks::sync::Ordering::Relaxed)
+    }
+
+    pub(crate) fn durability_sync_count_handle(
+        &self,
+    ) -> elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::AtomicU64> {
+        elmdb_storage::locks::sync::Arc::clone(&self.durability_sync_count)
     }
 
     /// Shuts down the lazy durability worker (running one final sync covering queued waiters,

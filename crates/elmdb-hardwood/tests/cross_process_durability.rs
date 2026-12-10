@@ -320,7 +320,7 @@ fn unrecovered_poisoned_session_returns_not_yet_on_durable_without_syncing_and_r
     // Now the off-thread durability worker (or blocking wait_durable) drives recovery and settles c1!
     assert_eq!(
         store.enqueue_wait_durable(c1.seq).wait().expect("worker wait_durable(c1) drives recovery from Poisoned"),
-        Durability::Durable
+        elmdb_hardwood::WaitDurableOutcome::Durable { durable_seq: c1.seq }
     );
     let (gen1_after, poisoned1_after) = read_lockfile_generation(dir.path());
     assert!(gen1_after > gen1, "wait_durable worker must recover poisoned lockfile");
