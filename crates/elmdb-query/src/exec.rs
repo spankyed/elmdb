@@ -727,8 +727,8 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
         if let Some(cached) = self.row_cache.get(&key) {
             return Ok(Some(cached.clone()));
         }
-        let row = if let Some(raw) = self.raw_row_cache.get(&key) {
-            self.decode_row_from_raw(key, raw, None)?
+        let row = if let Some(raw) = self.take_raw_row(key) {
+            self.decode_row_from_raw(key, &raw, None)?
         } else {
             let Some(r) = read_packed_row(self.txn, &self.dbs, key)? else {
                 return Ok(None);
@@ -750,7 +750,15 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
 }
 
 fn plan_benefits_from_raw_cache(root: &LogicalNode) -> bool {
-    matches!(root, LogicalNode::Terminal { terminal: TerminalSpec::Rows { .. } | TerminalSpec::Hits { .. }, .. })
+    matches!(
+        root,
+        LogicalNode::Terminal {
+            terminal: TerminalSpec::Rows { .. }
+                | TerminalSpec::Hits { fields: Some(_), .. }
+                | TerminalSpec::Hits { highlights: true, .. },
+            ..
+        }
+    )
 }
 
 fn estimate_value_bytes(v: &CanonicalValue) -> usize {

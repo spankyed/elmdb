@@ -5,7 +5,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use elmdb::{
-    BuildPolicy, CanonicalValue, Database, DurabilityMode, ErrorCode, OpenOptions, Schema, TransactOptions, WireOp,
+    BuildPolicy, CanonicalValue, Database, DurabilityMode, ErrorCode, ExecBudgets, OpenOptions, QueryAnswerBody,
+    QuerySpec, Schema, TransactOptions, WireOp,
 };
 
 fn item_schema() -> Schema {
@@ -195,4 +196,161 @@ fn h7_write_inside_nested_read_scoped_returns_read_only_not_before_commit_hook_e
     })
     .unwrap();
     db.close().unwrap();
+}
+
+/// Round-2 H1: Foreign-thread `db.read_scoped()` must allow nested `db.read_scoped()` and direct
+/// `db.get_row()` without deadlocking, and fail fast on `db.last_commit()` instead of deadlocking.
+#[test]
+fn r2_h1_foreign_thread_read_scoped_allows_nested_reads_and_forbids_actor_cmds() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(
+        Database::open(
+            dir.path(),
+            OpenOptions {
+                durability: DurabilityMode::Unsafe,
+                build_policy: BuildPolicy::EagerInSchemaChange,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    db.set_schema(&item_schema()).unwrap();
+    db.execute_batch(&[WireOp::Create {
+        type_name: "Item".into(),
+        external_id: Some("i1".into()),
+        fields: vec![("title".into(), CanonicalValue::String("hello".into()))],
+    }])
+    .unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let db_t = Arc::clone(&db);
+    std::thread::spawn(move || {
+        let res = db_t.read_scoped(|v| {
+            let direct = db_t.get_row("i1")?;
+            let nested = db_t.read_scoped(|v2| v2.get_row("i1"))?;
+            let view_row = v.get_row("i1")?;
+            let last_err = db_t.last_commit().expect_err("last_commit inside foreign read_scoped must fail fast");
+            assert_eq!(last_err.code, ErrorCode::InvalidArgument, "expected InvalidArgument, got {last_err:?}");
+            Ok((direct.is_some(), nested.is_some(), view_row.is_some()))
+        });
+        let _ = tx.send(res);
+    });
+
+    let (direct, nested, view_row) =
+        rx.recv_timeout(Duration::from_secs(3)).expect("DEADLOCK: foreign-thread nested read_scoped hung").unwrap();
+    assert!(direct && nested && view_row);
+    db.close().unwrap();
+}
+
+/// Round-2 H2: `adopt_replacement` clears `query_engine`'s `SnapshotMetaCache` inside the
+/// exclusive replacement lock so readers never see stale SubDbHandles after replacement.
+#[test]
+fn r2_h2_adopt_replacement_clears_query_meta_cache_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema: Schema = serde_json::from_value(serde_json::json!({
+        "types": {
+            "Item": {
+                "fields": { "title": { "type": "string" } },
+                "indexes": { "by_title": { "kind": "value", "fields": ["title"] } }
+            }
+        }
+    }))
+    .unwrap();
+    let db1 = Database::open(
+        dir.path(),
+        OpenOptions {
+            durability: DurabilityMode::Unsafe,
+            build_policy: BuildPolicy::EagerInSchemaChange,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db1.set_schema(&schema).unwrap();
+    db1.execute_batch(&[WireOp::Create {
+        type_name: "Item".into(),
+        external_id: Some("i1".into()),
+        fields: vec![("title".into(), CanonicalValue::String("alpha".into()))],
+    }])
+    .unwrap();
+
+    let db2 = Database::open(
+        dir.path(),
+        OpenOptions {
+            durability: DurabilityMode::Unsafe,
+            build_policy: BuildPolicy::EagerInSchemaChange,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Warm `db2`'s `SnapshotMetaCache` via an indexed query.
+    let q: QuerySpec = serde_json::from_value(serde_json::json!({
+        "source": { "kind": "type", "typeName": "Item" },
+        "stages": [
+            { "kind": "filter", "expr": { "op": "eq", "field": "title", "value": "alpha" } }
+        ],
+        "terminal": { "kind": "ids" }
+    }))
+    .unwrap();
+    let ans = db2.execute_query_spec(&q, ExecBudgets::default()).unwrap();
+    assert_eq!(ans.body, QueryAnswerBody::Ids { ids: vec!["i1".to_owned()] });
+
+    // Clear via `db1` and adopt on `db2`.
+    db1.clear().unwrap();
+    let epoch = db2.replaced_elsewhere().unwrap().expect("expected replacement epoch");
+    assert!(db2.adopt_replacement(epoch).unwrap());
+
+    // Subsequent indexed query on `db2` must succeed with empty result (never `InvalidSubDb`).
+    let ans_after = db2.execute_query_spec(&q, ExecBudgets::default()).unwrap();
+    assert_eq!(ans_after.body, QueryAnswerBody::Ids { ids: vec![] });
+
+    db2.close().unwrap();
+    db1.close().unwrap();
+}
+
+/// Round-2 M3: `purge_archived` inside another DB's `transact_scoped` or its own `read_scoped`
+/// must return a structured error and never panic with `BorrowMutError`.
+#[test]
+fn r2_m3_cross_db_purge_archived_returns_error_without_panicking() {
+    let dir1 = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let db1 = Database::open(
+        dir1.path(),
+        OpenOptions {
+            durability: DurabilityMode::Unsafe,
+            build_policy: BuildPolicy::EagerInSchemaChange,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let db2 = Database::open(
+        dir2.path(),
+        OpenOptions {
+            durability: DurabilityMode::Unsafe,
+            build_policy: BuildPolicy::EagerInSchemaChange,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db1.set_schema(&item_schema()).unwrap();
+    db2.set_schema(&item_schema()).unwrap();
+    // Archive `Item` on `db2` by removing it from the declared schema.
+    let empty_schema: Schema = serde_json::from_value(serde_json::json!({ "types": {} })).unwrap();
+    db2.set_schema(&empty_schema).unwrap();
+
+    db1.transact_scoped(TransactOptions::default(), || {
+        let err = db2.purge_archived("Item").expect_err("cross-DB purge_archived inside transact must fail");
+        assert_eq!(err.code, ErrorCode::InvalidArgument, "expected InvalidArgument, got {err:?}");
+        Ok(())
+    })
+    .unwrap();
+
+    db2.read_scoped(|_v| {
+        let err = db2.purge_archived("Item").expect_err("purge_archived inside read_scoped must fail");
+        assert_eq!(err.code, ErrorCode::ReadOnly, "expected ReadOnly, got {err:?}");
+        Ok(())
+    })
+    .unwrap();
+
+    db2.close().unwrap();
+    db1.close().unwrap();
 }

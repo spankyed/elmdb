@@ -182,3 +182,92 @@ fn h7_rank_and_select_parity_on_actor_read_and_write_txns() {
     drop(ro);
     store.close();
 }
+
+/// Round-2 H1: Foreign-thread nested `with_read` reuses the active actor snapshot without
+/// deadlocking, and synchronous `ActorCmd` calls (e.g. `committed()`) inside an active foreign
+/// read fail fast with `InvalidArgument` instead of deadlocking on `cmd_queue`.
+#[test]
+fn r2_h1_foreign_thread_nested_with_read_and_actor_cmd_do_not_deadlock() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(HardwoodKvStore::open(dir.path(), false).unwrap());
+    let h = {
+        let mut rw = store.begin_write(()).unwrap();
+        let h = rw.open_subdb("items", DbFlags::DEFAULT).unwrap();
+        rw.put(h, b"k", b"v1").unwrap();
+        rw.commit_raw().unwrap();
+        h
+    };
+
+    let (tx, rx) = mpsc::channel();
+    let store_worker = Arc::clone(&store);
+    std::thread::spawn(move || {
+        let res = store_worker.with_read(|outer| {
+            let outer_txnid = outer.txnid();
+            let nested_val = store_worker.with_read(|inner| {
+                assert_eq!(inner.txnid(), outer_txnid, "nested foreign read must reuse outer snapshot");
+                Ok::<_, StorageError>(inner.get(h, b"k")?.map(|b| b.into_owned()))
+            })?;
+            let cmd_err = store_worker
+                .committed()
+                .expect_err("synchronous ActorCmd inside foreign read must fail fast, not deadlock");
+            assert!(matches!(cmd_err, HardwoodError::InvalidArgument(_)), "expected InvalidArgument, got {cmd_err:?}");
+            Ok::<_, StorageError>(nested_val)
+        });
+        let _ = tx.send(res);
+    });
+
+    let val = rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("DEADLOCK: foreign-thread nested with_read / committed() hung")
+        .unwrap();
+    assert_eq!(val.as_deref(), Some(b"v1".as_slice()));
+    store.close();
+}
+
+/// Round-2 C1: Foreign-thread `with_read` MUST synchronously complete `EndRead` / `Reader::check()`
+/// before returning, and clean up `ACTIVE_ACTOR_READS` on both normal return and inner `Err` so
+/// subsequent actor commands on the same thread succeed immediately.
+#[test]
+fn r2_c1_foreign_thread_with_read_completes_end_read_and_cleans_up_on_ok_and_err() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(HardwoodKvStore::open(dir.path(), false).unwrap());
+    let h = {
+        let mut rw = store.begin_write(()).unwrap();
+        let h = rw.open_subdb("items", DbFlags::DEFAULT).unwrap();
+        rw.put(h, b"k", b"v1").unwrap();
+        rw.commit_raw().unwrap();
+        h
+    };
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let store_worker = Arc::clone(&store);
+    std::thread::spawn(move || {
+        // 1. Normal Ok return completes EndRead and clears TLS so `committed()` immediately works.
+        let v = store_worker.with_read(|ro| Ok::<_, StorageError>(ro.get(h, b"k")?.map(|b| b.into_owned()))).unwrap();
+        assert_eq!(v.as_deref(), Some(b"v1".as_slice()));
+        let seq1 = store_worker.committed().unwrap();
+
+        // 2. Inner Err return still completes EndRead and clears TLS so `committed()` immediately works.
+        let err = store_worker
+            .with_read(|_ro| Err::<(), StorageError>(StorageError::InvalidArgument("boom".into())))
+            .expect_err("inner error must propagate");
+        assert!(matches!(err, StorageError::InvalidArgument(_)));
+        let seq2 = store_worker.committed().unwrap();
+        assert_eq!(seq1, seq2);
+
+        // 3. Panic inside closure still drops `HardwoodActorReadTxn`, sends EndRead, and clears TLS.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = store_worker.with_read(|_ro| -> Result<(), StorageError> {
+                panic!("simulated panic in foreign with_read");
+            });
+        }));
+        assert!(panicked.is_err());
+        let seq3 = store_worker.committed().unwrap();
+        assert_eq!(seq1, seq3);
+
+        done_tx.send(()).unwrap();
+    });
+
+    done_rx.recv_timeout(std::time::Duration::from_secs(3)).expect("foreign-thread with_read cleanup/EndRead hung");
+    store.close();
+}
