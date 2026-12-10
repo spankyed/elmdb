@@ -1520,6 +1520,7 @@ struct ActorStartupInfo {
     wake_shared: Arc<WakeShared>,
     registry: Arc<RwLock<SubDbRegistry>>,
     known_trimmed_through: Arc<Mutex<Option<Seq>>>,
+    durability_sync_count: Arc<AtomicU64>,
 }
 
 /// Ensures that any exit from `run_actor_thread` (normal shutdown OR panic unwind) marks
@@ -1604,6 +1605,7 @@ fn run_actor_thread(
         wake_shared: store.wake_shared_handle(),
         registry: Arc::clone(store.registry()),
         known_trimmed_through: store.known_trimmed_through_handle(),
+        durability_sync_count: store.durability_sync_count_handle(),
     };
     startup_reply.send(Ok(info));
 
@@ -1951,6 +1953,7 @@ struct HardwoodActorHandle {
     wake_shared: Arc<WakeShared>,
     registry: Arc<RwLock<SubDbRegistry>>,
     known_trimmed_through: Arc<Mutex<Option<Seq>>>,
+    durability_sync_count: Arc<AtomicU64>,
     canonical_dir: PathBuf,
     open_report: HardwoodOpenReport,
     was_fresh: bool,
@@ -2061,6 +2064,7 @@ impl HardwoodKvStore {
                     wake_shared: info.wake_shared,
                     registry: info.registry,
                     known_trimmed_through: info.known_trimmed_through,
+                    durability_sync_count: info.durability_sync_count,
                     canonical_dir: info.canonical_dir,
                     open_report: info.open_report,
                     was_fresh: info.was_fresh,
@@ -2098,6 +2102,13 @@ impl HardwoodKvStore {
     #[must_use]
     pub fn is_read_only(&self) -> bool {
         self.actor.read_only
+    }
+
+    /// Total number of sync rounds issued by this database's lazy durability worker (lock-free,
+    /// zero actor hops).
+    #[must_use]
+    pub fn durability_worker_sync_count(&self) -> u64 {
+        self.actor.durability_sync_count.load(Ordering::Acquire)
     }
 
     /// Gracefully stops the owner thread (running the durability worker's final sync pass and

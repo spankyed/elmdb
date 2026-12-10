@@ -967,6 +967,13 @@ impl Database {
         self.store.wait_durable_async(s, on_settled);
     }
 
+    /// Total number of sync rounds (`wait_durable` calls) issued by this database's lazy durability
+    /// worker so far (lock-free, zero actor hops).
+    #[must_use]
+    pub fn durability_worker_sync_count(&self) -> u64 {
+        self.store.durability_worker_sync_count()
+    }
+
     /// Rebuilds the live `Engine` handle against the existing `HardwoodKvStore` under an exclusive
     /// lifecycle barrier (`with_exclusive_replace`), preserving Rust `beforeCommit` hooks, reusing
     /// `self.registry`, validating collator versions, and refreshing caches + watches.
@@ -4960,7 +4967,11 @@ mod tests {
                 let _ = tx_d.send(res);
             }),
         );
-        assert_eq!(rx_d.recv().unwrap().unwrap(), Durability::Durable);
+        assert!(matches!(
+            rx_d.recv().unwrap().unwrap(),
+            elmdb_hardwood::WaitDurableOutcome::Durable { durable_seq }
+                if elmdb_hardwood::seq_to_u64(durable_seq) >= r1.commit_seq
+        ));
 
         // 3. Cursors: read_cursor, advance_cursor (error outside txn, RYOW inside txn, prune), reset_cursor (in-txn & standalone).
         assert!(db.read_cursor("idx").unwrap().is_none());
@@ -5316,10 +5327,35 @@ mod tests {
         )
         .unwrap();
         assert!(db_grp.is_read_seq_durable(0).unwrap());
+        assert_eq!(db_grp.durability_worker_sync_count(), 0);
         db_grp.set_schema(&schema).unwrap();
         let grp_seq = db_grp.last_commit().unwrap();
         assert!(grp_seq > 0);
         assert!(!db_grp.is_read_seq_durable(grp_seq).unwrap());
+        let wait_seq = |seq: u64| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            db_grp.wait_durable_async(
+                seq,
+                Box::new(move |res| {
+                    let _ = tx.send(res);
+                }),
+            );
+            rx.recv().unwrap().unwrap()
+        };
+        let out1 = wait_seq(grp_seq);
+        assert!(matches!(out1, elmdb_hardwood::WaitDurableOutcome::Durable { .. }));
+        assert_eq!(db_grp.durability_worker_sync_count(), 1);
+        db_grp
+            .execute_batch(&[WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("g1".into()),
+                fields: vec![("t".into(), CanonicalValue::String("v1".into()))],
+            }])
+            .unwrap();
+        let grp_seq2 = db_grp.last_commit().unwrap();
+        let out2 = wait_seq(grp_seq2);
+        assert!(matches!(out2, elmdb_hardwood::WaitDurableOutcome::Durable { .. }));
+        assert_eq!(db_grp.durability_worker_sync_count(), 2);
         db_grp.close().unwrap();
 
         // `close()` inside `read_scoped` is rejected with `ReadOnly`; outside it closes the handle.

@@ -1,8 +1,10 @@
 //! Per-database lazy coalescing durability worker for `HardwoodStore` (`apack-state#187` §4).
 //!
 //! Guarantees:
-//! 1. **Every wait settles** to `Ok(Durability::Durable)`, `Ok(Durability::Lost)`, or `Err(...)`
-//!    (outcome unknown / refused / closed) — a refusal is NEVER reported as `Durability::Lost`.
+//! 1. **Every wait settles** to `Ok(WaitDurableOutcome::Durable { durable_seq })`,
+//!    `Ok(WaitDurableOutcome::Lost)`, or `Err(...)` (outcome unknown / refused / closed) — a refusal
+//!    is NEVER reported as `WaitDurableOutcome::Lost`, and `durable_seq` is always in the asked
+//!    `seq`'s epoch (`durable_seq >= seq`, `durable_seq.epoch() == seq.epoch()`).
 //! 2. **At most two syncs per waiter** within one process (the sync already in flight when the
 //!    waiter registered plus at most one more covering it), regardless of concurrent waiter count.
 //! 3. **Caller thread never blocks on a sync:** waiters enqueue in O(1) under a memory-only lock
@@ -25,8 +27,50 @@ use hardwood::{Durability, Seq};
 use crate::error::HardwoodError;
 use crate::store::HardwoodStore;
 
+/// Settled durability outcome returned by [`HardwoodStore::wait_durable_async`] and
+/// [`HardwoodStore::enqueue_wait_durable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitDurableOutcome {
+    /// The requested commit `seq` is durable on disk; `durable_seq` is the highest commit sequence
+    /// in `seq`'s epoch proven durable by the completed sync round (`durable_seq >= seq` and
+    /// `durable_seq.epoch() == seq.epoch()`, or `Seq::NONE` when `seq == Seq::NONE`).
+    Durable { durable_seq: Seq },
+    /// The requested commit `seq` was lost before durability (rolled back across an epoch change).
+    Lost,
+}
+
 /// Settled outcome of an async durability wait.
-type WaitOutcome = Result<Durability, HardwoodError>;
+type WaitOutcome = Result<WaitDurableOutcome, HardwoodError>;
+
+/// Computes the durable watermark in `asked`'s epoch given an optional proven-durable head `Seq`.
+///
+/// Never crosses epochs: if `proven_head` is in a newer epoch (or absent, or below `asked`),
+/// returns `asked` itself.
+#[inline]
+pub(crate) fn durable_watermark_for(asked: Seq, proven_head: Option<Seq>) -> Seq {
+    if asked == Seq::NONE {
+        return Seq::NONE;
+    }
+    match proven_head {
+        Some(h) if h.epoch() == asked.epoch() && h >= asked => h,
+        _ => asked,
+    }
+}
+
+/// Computes the durable watermark on a fast-path check when `asked` is already proven durable.
+pub(crate) fn fast_path_watermark(store: &HardwoodStore, asked: Seq) -> Seq {
+    if asked == Seq::NONE {
+        return Seq::NONE;
+    }
+    if let Ok(head) = store.committed()
+        && head.epoch() == asked.epoch()
+        && head > asked
+        && matches!(store.durable(head), Ok(Durability::Durable))
+    {
+        return head;
+    }
+    asked
+}
 
 /// Callback invoked once a queued durability wait settles.
 pub type DurabilityCallback = Box<dyn FnOnce(WaitOutcome) + Send + 'static>;
@@ -110,7 +154,7 @@ struct WorkerState {
 struct WorkerShared {
     state: Mutex<WorkerState>,
     cv: Condvar,
-    sync_count: AtomicU64,
+    sync_count: Arc<AtomicU64>,
 }
 
 /// Lazily spawned per-open-database background durability worker.
@@ -120,11 +164,11 @@ pub(crate) struct DurabilityWorker {
 }
 
 impl DurabilityWorker {
-    pub(crate) fn spawn(dir: PathBuf) -> Result<Self, HardwoodError> {
+    pub(crate) fn spawn(dir: PathBuf, sync_count: Arc<AtomicU64>) -> Result<Self, HardwoodError> {
         let shared = Arc::new(WorkerShared {
             state: Mutex::new(WorkerState { waiters: Vec::new(), closing: false, closed: false, terminal_error: None }),
             cv: Condvar::new(),
-            sync_count: AtomicU64::new(0),
+            sync_count,
         });
         let worker_shared = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
@@ -151,11 +195,6 @@ impl DurabilityWorker {
         state.waiters.push(Waiter { seq, on_settled });
         self.shared.cv.notify_one();
         Ok(())
-    }
-
-    /// Number of sync rounds (`wait_durable` calls) issued by this worker so far.
-    pub(crate) fn sync_count(&self) -> u64 {
-        self.shared.sync_count.load(Ordering::Relaxed)
     }
 
     /// Signals graceful shutdown (one final sync covering queued waiters, then rejecting any
@@ -268,10 +307,25 @@ fn run_worker_loop(dir: PathBuf, shared: Arc<WorkerShared>) {
         };
 
         // 1. Fast-path check outside the mutex: settle anything already Durable or Lost.
+        //    Cache one proven durable head for the batch so already-durable waiters report the
+        //    latest durable sequence in their epoch without per-waiter `committed()` probes.
+        let mut pre_proven_head: Option<Option<Seq>> = None;
         let mut pending: Vec<Waiter> = Vec::with_capacity(batch.len());
         for waiter in batch {
             match worker_store.durable(waiter.seq) {
-                Ok(d @ (Durability::Durable | Durability::Lost)) => settle_waiter(waiter, Ok(d)),
+                Ok(Durability::Durable) => {
+                    let proven = *pre_proven_head.get_or_insert_with(|| {
+                        let head = worker_store.committed().ok()?;
+                        if head != Seq::NONE && matches!(worker_store.durable(head), Ok(Durability::Durable)) {
+                            Some(head)
+                        } else {
+                            None
+                        }
+                    });
+                    let durable_seq = durable_watermark_for(waiter.seq, proven);
+                    settle_waiter(waiter, Ok(WaitDurableOutcome::Durable { durable_seq }));
+                }
+                Ok(Durability::Lost) => settle_waiter(waiter, Ok(WaitDurableOutcome::Lost)),
                 Ok(Durability::NotYet) => pending.push(waiter),
                 Err(err) => settle_waiter(waiter, Err(err)),
             }
@@ -316,20 +370,49 @@ fn run_worker_loop(dir: PathBuf, shared: Arc<WorkerShared>) {
             continue;
         };
 
-        shared.sync_count.fetch_add(1, Ordering::Relaxed);
+        shared.sync_count.fetch_add(1, Ordering::Release);
         let sync_res = worker_store.wait_durable(target);
 
         match sync_res {
             Ok(target_outcome) => {
                 let post_head = worker_store.committed().unwrap_or(head);
+                // Probe `post_head` once per sync round so every settled waiter in `post_head`'s
+                // epoch receives the highest proven durable sequence swept by this fsync.
+                let proven_head =
+                    if post_head != Seq::NONE && matches!(worker_store.durable(post_head), Ok(Durability::Durable)) {
+                        Some(post_head)
+                    } else if head != Seq::NONE
+                        && head != post_head
+                        && matches!(worker_store.durable(head), Ok(Durability::Durable))
+                    {
+                        Some(head)
+                    } else if matches!(target_outcome, Durability::Durable) && target != Seq::NONE {
+                        Some(target)
+                    } else {
+                        None
+                    };
                 let mut requeue: Vec<Waiter> = Vec::new();
                 for waiter in pending {
-                    if waiter.seq == target && matches!(target_outcome, Durability::Durable | Durability::Lost) {
-                        settle_waiter(waiter, Ok(target_outcome));
-                        continue;
+                    if waiter.seq == target {
+                        match target_outcome {
+                            Durability::Durable => {
+                                let durable_seq = durable_watermark_for(waiter.seq, proven_head);
+                                settle_waiter(waiter, Ok(WaitDurableOutcome::Durable { durable_seq }));
+                                continue;
+                            }
+                            Durability::Lost => {
+                                settle_waiter(waiter, Ok(WaitDurableOutcome::Lost));
+                                continue;
+                            }
+                            Durability::NotYet => {}
+                        }
                     }
                     match worker_store.durable(waiter.seq) {
-                        Ok(d @ (Durability::Durable | Durability::Lost)) => settle_waiter(waiter, Ok(d)),
+                        Ok(Durability::Durable) => {
+                            let durable_seq = durable_watermark_for(waiter.seq, proven_head);
+                            settle_waiter(waiter, Ok(WaitDurableOutcome::Durable { durable_seq }));
+                        }
+                        Ok(Durability::Lost) => settle_waiter(waiter, Ok(WaitDurableOutcome::Lost)),
                         Ok(Durability::NotYet) => {
                             if is_closing {
                                 settle_waiter(waiter, Err(HardwoodError::Closed));
@@ -354,7 +437,11 @@ fn run_worker_loop(dir: PathBuf, shared: Arc<WorkerShared>) {
                 };
                 for waiter in arrived {
                     match worker_store.durable(waiter.seq) {
-                        Ok(d @ (Durability::Durable | Durability::Lost)) => settle_waiter(waiter, Ok(d)),
+                        Ok(Durability::Durable) => {
+                            let durable_seq = durable_watermark_for(waiter.seq, proven_head);
+                            settle_waiter(waiter, Ok(WaitDurableOutcome::Durable { durable_seq }));
+                        }
+                        Ok(Durability::Lost) => settle_waiter(waiter, Ok(WaitDurableOutcome::Lost)),
                         Ok(Durability::NotYet) => {
                             if is_closing {
                                 settle_waiter(waiter, Err(HardwoodError::Closed));
@@ -385,10 +472,14 @@ fn run_worker_loop(dir: PathBuf, shared: Arc<WorkerShared>) {
             Err(err) => {
                 // Sync refused (e.g. `Poisoned` / device I/O failure): settle anything already
                 // proven `Durable`/`Lost`, and fail everything else with the refusal error — NEVER
-                // report a refusal as `Durability::Lost`.
+                // report a refusal as `WaitDurableOutcome::Lost`.
                 for waiter in pending {
                     match worker_store.durable(waiter.seq) {
-                        Ok(d @ (Durability::Durable | Durability::Lost)) => settle_waiter(waiter, Ok(d)),
+                        Ok(Durability::Durable) => {
+                            let durable_seq = waiter.seq;
+                            settle_waiter(waiter, Ok(WaitDurableOutcome::Durable { durable_seq }));
+                        }
+                        Ok(Durability::Lost) => settle_waiter(waiter, Ok(WaitDurableOutcome::Lost)),
                         _ => settle_waiter(waiter, Err(clone_refusal(&err))),
                     }
                 }
@@ -407,4 +498,88 @@ fn run_worker_loop(dir: PathBuf, shared: Arc<WorkerShared>) {
 
     exit_guard.clean = true;
     // `worker_store` drops cleanly here BEFORE `shutdown()` returns.
+}
+
+#[cfg(all(test, not(any(loom, shuttle))))]
+mod tests {
+    use super::*;
+    use crate::{HardwoodKvStore, HardwoodStore};
+
+    #[test]
+    fn durable_watermark_for_and_fast_path_watermark_and_sync_count() {
+        let e1_s2 = Seq::new(1, 2);
+        let e1_s5 = Seq::new(1, 5);
+        let e2_s9 = Seq::new(2, 9);
+
+        // `durable_watermark_for`: Seq::NONE, same epoch >= asked, same epoch < asked, cross-epoch, None.
+        assert_eq!(durable_watermark_for(Seq::NONE, Some(e1_s5)), Seq::NONE);
+        assert_eq!(durable_watermark_for(e1_s2, Some(e1_s5)), e1_s5);
+        assert_eq!(durable_watermark_for(e1_s2, Some(e1_s2)), e1_s2);
+        assert_eq!(durable_watermark_for(e1_s5, Some(e1_s2)), e1_s5);
+        assert_eq!(durable_watermark_for(e1_s2, Some(e2_s9)), e1_s2);
+        assert_eq!(durable_watermark_for(e1_s2, None), e1_s2);
+
+        // `fast_path_watermark` + `HardwoodStore::durability_worker_sync_count` + `wait_durable_async`.
+        let dir = tempfile::tempdir().unwrap();
+        let store = HardwoodStore::open(dir.path()).unwrap();
+        assert_eq!(store.durability_worker_sync_count(), 0);
+        assert_eq!(fast_path_watermark(&store, Seq::NONE), Seq::NONE);
+
+        let s1 = store.write(|tx| tx.put(b"t", b"k1", b"v1").map_err(HardwoodError::from)).unwrap().1.seq;
+        let s2 = store.write(|tx| tx.put(b"t", b"k2", b"v2").map_err(HardwoodError::from)).unwrap().1.seq;
+
+        let wait = |seq: Seq| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            store.wait_durable_async(
+                seq,
+                Box::new(move |res| {
+                    let _ = tx.send(res);
+                }),
+            );
+            rx.recv().unwrap().unwrap()
+        };
+        assert_eq!(wait(Seq::NONE), WaitDurableOutcome::Durable { durable_seq: Seq::NONE });
+        assert_eq!(store.durability_worker_sync_count(), 0);
+
+        let r1 = wait(s1);
+        assert_eq!(r1, WaitDurableOutcome::Durable { durable_seq: s2 });
+        assert_eq!(store.durability_worker_sync_count(), 1);
+        // Fast path when head > asked and head is durable returns head (`s2`), and when asked == head returns `s2`.
+        assert_eq!(fast_path_watermark(&store, s1), s2);
+        assert_eq!(fast_path_watermark(&store, s2), s2);
+
+        let s3 = store.write(|tx| tx.put(b"t", b"k3", b"v3").map_err(HardwoodError::from)).unwrap().1.seq;
+        let r3 = wait(s3);
+        assert_eq!(r3, WaitDurableOutcome::Durable { durable_seq: s3 });
+        assert_eq!(store.durability_worker_sync_count(), 2);
+        store.close();
+
+        // `HardwoodKvStore::durability_worker_sync_count` increments 0 -> 1 -> 2.
+        let dir2 = tempfile::tempdir().unwrap();
+        let kv = HardwoodKvStore::open(dir2.path(), false).unwrap();
+        assert_eq!(kv.durability_worker_sync_count(), 0);
+        let (gate, _) = elmdb_storage::DurabilityGate::open(
+            kv,
+            elmdb_storage::OsVfs::new(),
+            dir2.path(),
+            elmdb_storage::DurabilityMode::Grouped,
+        )
+        .unwrap();
+        for expected in 1..=2u64 {
+            let mut w = gate.begin_write().unwrap();
+            let db = w.open_subdb("t", elmdb_storage::DbFlags::DEFAULT).unwrap();
+            w.put(db, &expected.to_le_bytes(), b"v").unwrap();
+            let (rec, _) = w.commit_with_sync(false).unwrap();
+            let seq = crate::u64_to_seq(rec.txnid);
+            let (tx, rx) = std::sync::mpsc::channel();
+            gate.store().wait_durable_async(
+                seq,
+                Box::new(move |res| {
+                    let _ = tx.send(res);
+                }),
+            );
+            assert!(matches!(rx.recv().unwrap().unwrap(), WaitDurableOutcome::Durable { .. }));
+            assert_eq!(gate.store().durability_worker_sync_count(), expected);
+        }
+    }
 }
