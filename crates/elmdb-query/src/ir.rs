@@ -159,12 +159,21 @@ pub enum OrderSpec {
     Field { field: FieldId, dir: OrderDir, locale: Option<String> },
 }
 
-/// Keyset cursor for deterministic pagination.
+/// Pagination cursor for `OrderSlice`: keyset cursor or 0-based positional offset.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cursor {
     EntityKey(EntityKey),
-    Score { score: f64, key: EntityKey },
-    Field { value: CanonicalValue, key: EntityKey },
+    Score {
+        score: f64,
+        key: EntityKey,
+    },
+    Field {
+        value: CanonicalValue,
+        key: EntityKey,
+    },
+    /// 0-based positional offset accelerated in O(log N) via `KvRead::rank` + `KvRead::select`
+    /// on counted B-trees (Value/Order/Type indexes).
+    Offset(u64),
 }
 
 /// Terminal output projection / aggregation (Operator #8).

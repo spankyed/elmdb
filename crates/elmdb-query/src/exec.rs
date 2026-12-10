@@ -12,7 +12,8 @@ use elmdb_engine::{
     IndexKind, PackedRow, PackedRowLayout, PackedRowRef, RelKindId, RowHeader, ScalarRef, SystemDbs, TypeId,
     count_type_keys, read_commit_seq, read_maint_seq, read_packed_field, read_packed_row, read_row_header,
     row::{blob_key, decode_row, decode_row_header, decode_row_header_ref, decode_row_projected, decode_single_field},
-    scan_adj_in_raw, scan_adj_out_raw, scan_live_type_keys_in_range, scan_type_keys_in_range,
+    scan_adj_in_raw, scan_adj_out_raw, scan_live_type_keys_by_offset, scan_live_type_keys_in_range,
+    scan_type_keys_in_range,
 };
 use elmdb_projections::{
     CollatorCache, order, rank, text, trigram,
@@ -204,6 +205,9 @@ pub struct QueryOutput {
     pub result: QueryResult,
     pub explain: ExplainPlan,
     pub next_cursor: Option<Cursor>,
+    /// External string IDs captured directly from index postings (`store_ext_id: true`) so
+    /// boundary materialization (`Ids` / `Hits` / cursors) avoids secondary primary-row lookups.
+    pub resolved_ext_ids: FxHashMap<EntityKey, String>,
 }
 
 /// Pull-based batched physical stream operator (L1-resident 256-key batches with `demand` clamping).
@@ -225,7 +229,11 @@ enum StreamOp {
     ValueIndex {
         db: SubDbHandle,
         cursor: Box<ValueIndexChunkCursor>,
-        tmp: Vec<EntityKey>,
+        tmp: Vec<(EntityKey, Option<String>)>,
+        /// Optional `(column_index, decode_hint)` for the order field when this stream directly
+        /// drives an `OrderSlice`, so `compute_next_cursor` decodes the boundary value from the
+        /// index key with zero primary-row reads.
+        order_col: Option<(usize, ValueDecodeHint)>,
     },
     Filter {
         input: Box<StreamOp>,
@@ -358,14 +366,30 @@ impl StreamOp {
                     Ok(true)
                 }
             }
-            Self::ValueIndex { db, cursor, tmp } => {
+            Self::ValueIndex { db, cursor, tmp, order_col } => {
                 tmp.clear();
-                let n = cursor.next_keys(ctx.txn, *db, cap, tmp)?;
+                let n = if ctx.collect_ext_ids {
+                    cursor.next_keys_with_ext_ids(ctx.txn, *db, cap, tmp)?
+                } else {
+                    let mut ks = Vec::with_capacity(cap.min(BATCH_SIZE));
+                    let n = cursor.next_keys(ctx.txn, *db, cap, &mut ks)?;
+                    for ek in ks {
+                        tmp.push((ek, None));
+                    }
+                    n
+                };
                 if n == 0 {
                     return Ok(false);
                 }
-                for &ek in tmp.iter() {
+                for (ek, ext_id) in tmp.drain(..) {
+                    ctx.record_resolved_ext_id(ek, ext_id);
                     out.push(ek, 0.0);
+                }
+                if let Some((col_idx, hint)) = *order_col
+                    && let Some((last_ek, payload)) = cursor.last_entry()
+                    && let Some(val) = value::decode_compound_column(payload, col_idx, hint)?
+                {
+                    ctx.last_cursor_field_value = Some((last_ek, val));
                 }
                 ctx.explain.batches_pulled += 1;
                 Ok(true)
@@ -480,11 +504,13 @@ struct ExecCtx<'a, R: KvRead> {
     heap_used: usize,
     row_cache: FxHashMap<EntityKey, PackedRow>,
     raw_row_cache: FxHashMap<EntityKey, Vec<u8>>,
+    resolved_ext_ids: FxHashMap<EntityKey, String>,
+    collect_ext_ids: bool,
     cache_raw_rows: bool,
     regex_cache: FxHashMap<String, Regex>,
     force_unoptimized: bool,
     last_emitted_pair: Option<(EntityKey, f64)>,
-    last_cursor_field_value: Option<CanonicalValue>,
+    last_cursor_field_value: Option<(EntityKey, CanonicalValue)>,
 }
 
 impl<'a, R: KvRead> ExecCtx<'a, R> {
@@ -581,6 +607,27 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
             return Ok(Some(def));
         }
         find_ready_trigram_index_with_meta(self.txn, &self.dbs, self.meta_cache, self.schema, type_id, field)
+    }
+
+    /// Records an `ext_id` read directly from an index posting (`store_ext_id: true`) within the
+    /// query's bounded heap budget so boundary materialization skips primary-row lookups.
+    fn record_resolved_ext_id(&mut self, key: EntityKey, ext_id: Option<String>) {
+        if !self.collect_ext_ids {
+            return;
+        }
+        let Some(s) = ext_id else {
+            return;
+        };
+        if self.resolved_ext_ids.contains_key(&key) {
+            return;
+        }
+        let approx = s.len().saturating_add(48);
+        if self.resolved_ext_ids.len() < 16_384
+            && self.heap_used.saturating_add(approx) <= self.budgets.max_heap_bytes / 2
+        {
+            self.heap_used = self.heap_used.saturating_add(approx);
+            self.resolved_ext_ids.insert(key, s);
+        }
     }
 
     /// Stores raw entity row bytes in the bounded per-query `raw_row_cache` so downstream
@@ -756,6 +803,16 @@ fn plan_benefits_from_raw_cache(root: &LogicalNode) -> bool {
             terminal: TerminalSpec::Rows { .. }
                 | TerminalSpec::Hits { fields: Some(_), .. }
                 | TerminalSpec::Hits { highlights: true, .. },
+            ..
+        }
+    )
+}
+
+fn plan_benefits_from_ext_ids(root: &LogicalNode) -> bool {
+    matches!(
+        root,
+        LogicalNode::Terminal {
+            terminal: TerminalSpec::Ids | TerminalSpec::Rows { .. } | TerminalSpec::Hits { .. },
             ..
         }
     )
@@ -1035,6 +1092,8 @@ impl QueryEngine {
             heap_used: 0,
             row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
+            resolved_ext_ids: FxHashMap::default(),
+            collect_ext_ids: plan_benefits_from_ext_ids(&plan.root),
             cache_raw_rows: plan_benefits_from_raw_cache(&plan.root),
             regex_cache,
             force_unoptimized,
@@ -1059,7 +1118,12 @@ impl QueryEngine {
             ctx.recorder.record_indexed_eq(idx_id, h);
             let cnt = value::count_eq(ctx.txn, db, &[val])?;
             ctx.explain.rows_returned = 1;
-            return Ok(QueryOutput { result: QueryResult::Count(cnt), explain: ctx.explain, next_cursor: None });
+            return Ok(QueryOutput {
+                result: QueryResult::Count(cnt),
+                explain: ctx.explain,
+                next_cursor: None,
+                resolved_ext_ids: FxHashMap::default(),
+            });
         }
 
         // Fast path: O(log N) exact Type count via `TAG_TYPE_LIVE` / `TAG_TYPE_TRASHED` `count_in`
@@ -1079,6 +1143,7 @@ impl QueryEngine {
                             result: QueryResult::Count(cnt),
                             explain: ctx.explain,
                             next_cursor: None,
+                            resolved_ext_ids: FxHashMap::default(),
                         });
                     }
                 }
@@ -1109,6 +1174,7 @@ impl QueryEngine {
                                 result: QueryResult::Count(total),
                                 explain: ctx.explain,
                                 next_cursor: None,
+                                resolved_ext_ids: FxHashMap::default(),
                             });
                         }
                     }
@@ -1119,7 +1185,7 @@ impl QueryEngine {
 
         let result = eval_root(&mut ctx, &plan.root)?;
         let next_cursor = compute_next_cursor(&mut ctx, &plan.root)?;
-        Ok(QueryOutput { result, explain: ctx.explain, next_cursor })
+        Ok(QueryOutput { result, explain: ctx.explain, next_cursor, resolved_ext_ids: ctx.resolved_ext_ids })
     }
 }
 
@@ -1145,8 +1211,8 @@ fn compute_next_cursor<R: KvRead>(ctx: &mut ExecCtx<'_, R>, root: &LogicalNode) 
         OrderSpec::Score(_) => Ok(last_score.is_finite().then_some(Cursor::Score { score: last_score, key: last_key })),
         OrderSpec::Field { field, .. } => {
             let val = match ctx.last_cursor_field_value.take() {
-                Some(v) => v,
-                None => ctx.read_field(last_key, *field)?.flatten().unwrap_or(CanonicalValue::Null),
+                Some((k, v)) if k == last_key => v,
+                _ => ctx.read_field(last_key, *field)?.flatten().unwrap_or(CanonicalValue::Null),
             };
             Ok(Some(Cursor::Field { value: val, key: last_key }))
         }
@@ -1762,33 +1828,53 @@ fn try_covering_rows<R: KvRead>(
 
     // Match either:
     // - `Filter(Source(Type))`
-    // - `OrderSlice(Filter(Source(Type)), Field { locale: None }, after: None, limit)`
-    // - `OrderSlice(Source(Type), Field { locale: None }, after: None, limit)`
-    let (type_id, conjuncts, order_field, order_dir, limit) = match input {
+    // - `OrderSlice(Filter(Source(Type)), Field { locale: None }, after: None | Offset, limit)`
+    // - `OrderSlice(Source(Type), Field { locale: None }, after: None | Offset | Field, limit)`
+    let (type_id, conjuncts, order_field, order_dir, offset, keyset_after, limit) = match input {
         LogicalNode::Filter { input: src, expr } => {
             let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = src.as_ref() else {
                 return Ok(None);
             };
             let mut cs = Vec::new();
             flatten_and(expr, &mut cs);
-            (*type_id, cs, None, None, None)
+            (*type_id, cs, None, None, 0u64, None, None)
         }
         LogicalNode::OrderSlice {
             input: inner,
             order: OrderSpec::Field { field, dir, locale: None },
-            after: None,
+            after,
             limit,
-        } => match inner.as_ref() {
-            LogicalNode::Filter { input: src, expr } => {
+        } => match (inner.as_ref(), after) {
+            (LogicalNode::Filter { input: src, expr }, None | Some(Cursor::Offset(_))) => {
                 let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = src.as_ref() else {
                     return Ok(None);
                 };
+                let off = match after {
+                    Some(Cursor::Offset(o)) => *o,
+                    _ => 0,
+                };
                 let mut cs = Vec::new();
                 flatten_and(expr, &mut cs);
-                (*type_id, cs, Some(*field), Some(*dir), *limit)
+                (*type_id, cs, Some(*field), Some(*dir), off, None, *limit)
             }
-            LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) => {
-                (*type_id, Vec::new(), Some(*field), Some(*dir), *limit)
+            (
+                LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }),
+                None | Some(Cursor::Offset(_)),
+            ) => {
+                let off = match after {
+                    Some(Cursor::Offset(o)) => *o,
+                    _ => 0,
+                };
+                (*type_id, Vec::new(), Some(*field), Some(*dir), off, None, *limit)
+            }
+            (
+                LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }),
+                Some(Cursor::Field { value, key }),
+            ) => {
+                let ValueKeyClass::Indexed(enc_val) = value::encode_compound_values(&[value]) else {
+                    return Ok(None);
+                };
+                (*type_id, Vec::new(), Some(*field), Some(*dir), 0u64, Some((enc_val, *key)), *limit)
             }
             _ => return Ok(None),
         },
@@ -1849,7 +1935,9 @@ fn try_covering_rows<R: KvRead>(
         let cached_idx = ctx
             .cached_strategy
             .and_then(|s| match s.order_plan {
-                Some(OrderPlan::ValueIndexScan(idx_id)) => ctx.schema.index_by_id(idx_id),
+                Some(OrderPlan::ValueIndexScan(idx_id) | OrderPlan::ValueKeyset(idx_id)) => {
+                    ctx.schema.index_by_id(idx_id)
+                }
                 _ => None,
             })
             .filter(|idx| {
@@ -1880,7 +1968,13 @@ fn try_covering_rows<R: KvRead>(
         {
             return Ok(None);
         }
-        if !ctx.recorder.is_noop() && limit.is_some() && cap > 0 && cap <= TOP_K_HEAP_THRESHOLD {
+        if offset == 0
+            && keyset_after.is_none()
+            && !ctx.recorder.is_noop()
+            && limit.is_some()
+            && cap > 0
+            && cap <= TOP_K_HEAP_THRESHOLD
+        {
             defer_topk_record = true;
         }
         (idx.slot, db, idx.name.clone(), col_specs, Some((vec![0x01], vec![0x02])))
@@ -1912,24 +2006,36 @@ fn try_covering_rows<R: KvRead>(
         return Ok(Some(Vec::new()));
     }
 
-    let mut cur = ValueIndexChunkCursor::new(start_inc, end_exc, reverse);
-    let mut chunk: Vec<(EntityKey, Vec<u8>)> = Vec::with_capacity(BATCH_SIZE);
+    let mut cur = match &keyset_after {
+        Some((enc_val, after_key)) => ValueIndexChunkCursor::new_after_value(enc_val, *after_key, reverse),
+        None => ValueIndexChunkCursor::new(start_inc, end_exc, reverse),
+    };
+    if offset > 0 {
+        cur.skip_offset(ctx.txn, db, offset)?;
+    }
+    let mut chunk: Vec<(EntityKey, Vec<u8>, Option<String>)> = Vec::with_capacity(BATCH_SIZE);
     let mut rows = Vec::new();
     // mutant-skip: replace < with <= in try_covering_rows
-    // When `rows.len() == cap`, `want == 0` so `next_covered(..., 0)` immediately returns `0` and breaks.
+    // When `rows.len() == cap`, `want == 0` so `next_covered_with_ext_ids(..., 0)` immediately returns `0` and breaks.
     while rows.len() < cap {
         ctx.check_cancel()?;
         chunk.clear();
         let want = (cap - rows.len()).min(BATCH_SIZE);
-        let n = cur.next_covered(ctx.txn, db, want, &mut chunk)?;
+        let n = cur.next_covered_with_ext_ids(ctx.txn, db, want, &mut chunk)?;
         if n == 0 {
             break;
         }
         ctx.explain.batches_pulled += 1;
-        for (ek, payload) in chunk.drain(..) {
+        for (ek, payload, ext_id_opt) in chunk.drain(..) {
             ctx.recorder.record_point_entity(ek, fm);
-            let Some(hdr) = ctx.read_header_uncached(ek)? else {
-                continue;
+            let (ext_id, row_type_id, trashed) = if let Some(ext_id) = ext_id_opt {
+                (ext_id, type_id, false)
+            } else {
+                let Some(hdr) = ctx.read_header_uncached(ek)? else {
+                    continue;
+                };
+                let trashed = hdr.is_trashed();
+                (hdr.ext_id, hdr.type_id, trashed)
             };
             ctx.explain.rows_scanned += 1;
             let mut proj_fields = BTreeMap::new();
@@ -1939,13 +2045,12 @@ fn try_covering_rows<R: KvRead>(
                 }
             }
             let row_bytes =
-                64 + hdr.ext_id.len() + proj_fields.values().map(|v| 16 + estimate_value_bytes(v)).sum::<usize>();
+                64 + ext_id.len() + proj_fields.values().map(|v| 16 + estimate_value_bytes(v)).sum::<usize>();
             ctx.charge_heap(row_bytes)?;
-            let trashed = hdr.is_trashed();
             rows.push(ProjectedRow {
                 key: ek,
-                id: hdr.ext_id,
-                type_id: hdr.type_id,
+                id: ext_id,
+                type_id: row_type_id,
                 trashed,
                 fields: proj_fields,
                 extra: BTreeMap::new(),
@@ -1955,7 +2060,7 @@ fn try_covering_rows<R: KvRead>(
     if let (Some(of), Some(last)) = (order_field, rows.last())
         && let Some(val) = last.fields.get(&of)
     {
-        ctx.last_cursor_field_value = Some(val.clone());
+        ctx.last_cursor_field_value = Some((last.key, val.clone()));
     }
     if defer_topk_record {
         if rows.len() == cap
@@ -2165,9 +2270,9 @@ fn eval_terminal<R: KvRead>(
                         if let Some(of) = cursor_order_field {
                             if fields.as_ref().is_none_or(|fm| fm.contains(of)) {
                                 ctx.last_cursor_field_value =
-                                    Some(proj_fields.get(&of).cloned().unwrap_or(CanonicalValue::Null));
+                                    Some((ek, proj_fields.get(&of).cloned().unwrap_or(CanonicalValue::Null)));
                             } else {
-                                ctx.last_cursor_field_value = unprojected_cursor_val;
+                                ctx.last_cursor_field_value = unprojected_cursor_val.map(|v| (ek, v));
                             }
                         }
                         rows.push(ProjectedRow {
@@ -2679,6 +2784,7 @@ fn eval_filter<R: KvRead>(
                     db,
                     cursor: Box::new(ValueIndexChunkCursor::new(start_inc, end_exc, false)),
                     tmp: Vec::with_capacity(BATCH_SIZE),
+                    order_col: None,
                 };
                 if !all_consumed {
                     let mut residual = Vec::new();
@@ -2726,12 +2832,24 @@ fn eval_filter<R: KvRead>(
                     loop {
                         ctx.check_cancel()?;
                         chunk.clear();
-                        let n = cur.next_keys(ctx.txn, db, BATCH_SIZE, &mut chunk)?;
+                        let n = if ctx.collect_ext_ids {
+                            cur.next_keys_with_ext_ids(ctx.txn, db, BATCH_SIZE, &mut chunk)?
+                        } else {
+                            let mut ks = Vec::with_capacity(BATCH_SIZE);
+                            let n = cur.next_keys(ctx.txn, db, BATCH_SIZE, &mut ks)?;
+                            for ek in ks {
+                                chunk.push((ek, None));
+                            }
+                            n
+                        };
                         if n == 0 {
                             break;
                         }
                         ctx.charge_heap(n.saturating_mul(8))?;
-                        acc.extend_from_slice(&chunk);
+                        for (ek, ext_id) in chunk.drain(..) {
+                            ctx.record_resolved_ext_id(ek, ext_id);
+                            acc.push(ek);
+                        }
                     }
                     acc
                 }
@@ -2872,12 +2990,39 @@ fn try_pushdown_conjunct<R: KvRead>(
                 ValueKeyClass::Indexed(_) => {
                     let mut keys = if is_single {
                         ctx.recorder.record_indexed_eq(idx.id, hash_canonical_value(val));
-                        value::lookup_eq(ctx.txn, db, &[val])?
+                        if ctx.collect_ext_ids {
+                            let pairs = value::lookup_eq_with_ext_ids(ctx.txn, db, &[val])?;
+                            let mut out = Vec::with_capacity(pairs.len());
+                            for (ek, ext_id) in pairs {
+                                ctx.record_resolved_ext_id(ek, ext_id);
+                                out.push(ek);
+                            }
+                            out
+                        } else {
+                            value::lookup_eq(ctx.txn, db, &[val])?
+                        }
                     } else {
                         // Compound index: prefix scan covers TAG_MAIN + aux partitions (TAG_WITHOUT/TAG_UNORDERED/TAG_LONG)
                         // because rows with missing/unordered trailing fields live in TAG_WITHOUT/TAG_UNORDERED!
                         ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
-                        value::scan_range(ctx.txn, db, Some((&[val], true)), Some((&[val], true)), false, None)?
+                        if ctx.collect_ext_ids {
+                            let pairs = value::scan_range_with_ext_ids(
+                                ctx.txn,
+                                db,
+                                Some((&[val], true)),
+                                Some((&[val], true)),
+                                false,
+                                None,
+                            )?;
+                            let mut out = Vec::with_capacity(pairs.len());
+                            for (ek, ext_id) in pairs {
+                                ctx.record_resolved_ext_id(ek, ext_id);
+                                out.push(ek);
+                            }
+                            out
+                        } else {
+                            value::scan_range(ctx.txn, db, Some((&[val], true)), Some((&[val], true)), false, None)?
+                        }
                     };
                     ctx.recorder.record_subdb_range(idx.slot, &[0x04], &[0x05]);
                     let long_keys = value::scan_long_keys(ctx.txn, db)?;
@@ -2936,17 +3081,38 @@ fn try_pushdown_conjunct<R: KvRead>(
                     ValueKeyClass::Indexed(_) => {
                         if is_single {
                             ctx.recorder.record_indexed_eq(idx.id, hash_canonical_value(v));
-                            keys.extend(value::lookup_eq(ctx.txn, db, &[v])?);
+                            if ctx.collect_ext_ids {
+                                for (ek, ext_id) in value::lookup_eq_with_ext_ids(ctx.txn, db, &[v])? {
+                                    ctx.record_resolved_ext_id(ek, ext_id);
+                                    keys.push(ek);
+                                }
+                            } else {
+                                keys.extend(value::lookup_eq(ctx.txn, db, &[v])?);
+                            }
                         } else {
                             ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
-                            keys.extend(value::scan_range(
-                                ctx.txn,
-                                db,
-                                Some((&[v], true)),
-                                Some((&[v], true)),
-                                false,
-                                None,
-                            )?);
+                            if ctx.collect_ext_ids {
+                                for (ek, ext_id) in value::scan_range_with_ext_ids(
+                                    ctx.txn,
+                                    db,
+                                    Some((&[v], true)),
+                                    Some((&[v], true)),
+                                    false,
+                                    None,
+                                )? {
+                                    ctx.record_resolved_ext_id(ek, ext_id);
+                                    keys.push(ek);
+                                }
+                            } else {
+                                keys.extend(value::scan_range(
+                                    ctx.txn,
+                                    db,
+                                    Some((&[v], true)),
+                                    Some((&[v], true)),
+                                    false,
+                                    None,
+                                )?);
+                            }
                         }
                     }
                     ValueKeyClass::Long => has_long = true,
@@ -3011,7 +3177,17 @@ fn try_pushdown_conjunct<R: KvRead>(
             };
             ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x02]);
             ctx.recorder.record_subdb_range(idx.slot, &[0x04], &[0x05]);
-            let mut keys = value::scan_range(ctx.txn, db, lo, hi, false, None)?;
+            let mut keys = if ctx.collect_ext_ids {
+                let pairs = value::scan_range_with_ext_ids(ctx.txn, db, lo, hi, false, None)?;
+                let mut out = Vec::with_capacity(pairs.len());
+                for (ek, ext_id) in pairs {
+                    ctx.record_resolved_ext_id(ek, ext_id);
+                    out.push(ek);
+                }
+                out
+            } else {
+                value::scan_range(ctx.txn, db, lo, hi, false, None)?
+            };
             let long_keys = value::scan_long_keys(ctx.txn, db)?;
             let mut needs_residual = !long_keys.is_empty();
             keys.extend(long_keys);
@@ -3037,7 +3213,17 @@ fn try_pushdown_conjunct<R: KvRead>(
             let is_single = matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1);
             ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x02]);
             ctx.recorder.record_subdb_range(idx.slot, &[0x04], &[0x05]);
-            let mut keys = value::scan_prefix_string(ctx.txn, db, prefix, None)?;
+            let mut keys = if ctx.collect_ext_ids {
+                let pairs = value::scan_prefix_string_with_ext_ids(ctx.txn, db, prefix, None)?;
+                let mut out = Vec::with_capacity(pairs.len());
+                for (ek, ext_id) in pairs {
+                    ctx.record_resolved_ext_id(ek, ext_id);
+                    out.push(ek);
+                }
+                out
+            } else {
+                value::scan_prefix_string(ctx.txn, db, prefix, None)?
+            };
             let long_keys = value::scan_long_keys(ctx.txn, db)?;
             let mut needs_residual = !long_keys.is_empty();
             keys.extend(long_keys);
@@ -4447,7 +4633,8 @@ fn validate_cursor_matches_order(order: &OrderSpec, after: Option<&Cursor>) -> R
     };
     let ok = matches!(
         (order, cursor),
-        (OrderSpec::EntityKey(_), Cursor::EntityKey(_))
+        (_, Cursor::Offset(_))
+            | (OrderSpec::EntityKey(_), Cursor::EntityKey(_))
             | (OrderSpec::Score(_), Cursor::Score { .. })
             | (OrderSpec::Field { .. }, Cursor::Field { .. })
     );
@@ -4544,6 +4731,8 @@ enum BoundOrderPlan<'a> {
         type_id: TypeId,
         include_trashed: bool,
         after_key: Option<EntityKey>,
+        reverse: bool,
+        offset: u64,
     },
     OrderIndex {
         idx: &'a IndexDef,
@@ -4551,6 +4740,7 @@ enum BoundOrderPlan<'a> {
         collator: Arc<order::CachedCollator>,
         field: FieldId,
         reverse: bool,
+        offset: u64,
     },
     ValueIndexScan {
         idx: &'a IndexDef,
@@ -4558,10 +4748,13 @@ enum BoundOrderPlan<'a> {
         type_id: TypeId,
         field: FieldId,
         dir: OrderDir,
+        offset: u64,
     },
     ValueKeyset {
         idx: &'a IndexDef,
         db: SubDbHandle,
+        type_id: TypeId,
+        field: FieldId,
         enc_val: Vec<u8>,
         after_key: EntityKey,
         reverse: bool,
@@ -4569,8 +4762,11 @@ enum BoundOrderPlan<'a> {
     CompoundValueOrder {
         matched: CompoundIndexMatch,
         db: SubDbHandle,
+        type_id: TypeId,
+        field: FieldId,
         conjuncts: Vec<FilterExpr>,
         reverse: bool,
+        offset: u64,
     },
     /// Count-driven (`KvRead::count_in`) filter-vs-order pushdown: scans a single-field
     /// `Value` index on the order column and applies the filter streaming with early stop at `limit`.
@@ -4611,7 +4807,13 @@ fn bind_order_plan<'a, R: KvRead>(
     if ctx.force_unoptimized {
         return Ok(BoundOrderPlan::FullSort);
     }
-    let fallback = if cap <= TOP_K_HEAP_THRESHOLD { BoundOrderPlan::TopKHeap } else { BoundOrderPlan::FullSort };
+    let offset = match after {
+        Some(Cursor::Offset(o)) => *o,
+        _ => 0,
+    };
+    let is_none_or_offset = after.is_none() || matches!(after, Some(Cursor::Offset(_)));
+    let fallback =
+        if offset == 0 && cap <= TOP_K_HEAP_THRESHOLD { BoundOrderPlan::TopKHeap } else { BoundOrderPlan::FullSort };
 
     let chosen = if !ctx.order_plan_consumed
         && let Some(cached) = ctx.cached_strategy.and_then(|s| s.order_plan)
@@ -4624,45 +4826,63 @@ fn bind_order_plan<'a, R: KvRead>(
 
     match chosen {
         OrderPlan::TypeKeyOrder => {
-            if let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed }) = input
-                && matches!(order, OrderSpec::EntityKey(OrderDir::Asc))
-            {
-                let after_key = match after {
-                    Some(Cursor::EntityKey(ck)) => Some(*ck),
-                    _ => None,
-                };
-                return Ok(BoundOrderPlan::TypeKeyOrder {
-                    type_id: *type_id,
-                    include_trashed: *include_trashed,
-                    after_key,
-                });
+            if let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed }) = input {
+                match order {
+                    OrderSpec::EntityKey(OrderDir::Asc) if !(*include_trashed && offset > 0) => {
+                        let after_key = match after {
+                            Some(Cursor::EntityKey(ck)) => Some(*ck),
+                            _ => None,
+                        };
+                        return Ok(BoundOrderPlan::TypeKeyOrder {
+                            type_id: *type_id,
+                            include_trashed: *include_trashed,
+                            after_key,
+                            reverse: false,
+                            offset,
+                        });
+                    }
+                    OrderSpec::EntityKey(OrderDir::Desc) if !*include_trashed && is_none_or_offset => {
+                        return Ok(BoundOrderPlan::TypeKeyOrder {
+                            type_id: *type_id,
+                            include_trashed: false,
+                            after_key: None,
+                            reverse: true,
+                            offset,
+                        });
+                    }
+                    _ => {}
+                }
             }
             Ok(fallback)
         }
         OrderPlan::OrderIndex(idx_id) => {
-            if after.is_none()
+            if is_none_or_offset
                 && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = input
                 && let OrderSpec::Field { field, dir, locale: Some(loc) } = order
                 && let Some(idx) = ctx.schema.index_by_id(idx_id)
                 && idx.type_id == *type_id
-                && matches!(&idx.kind, IndexKind::Order { field: f, locale: l } if *f == *field && l == loc)
+                && matches!(&idx.kind, IndexKind::Order { field: f, locale: l, .. } if *f == *field && l == loc)
                 && let Some(db) = ctx.open_index_ro(idx_id)?
             {
                 let collator = ctx.collators.get_or_build(loc)?;
                 if order::stamp_matches(ctx.txn, db, &collator)? {
-                    return Ok(BoundOrderPlan::OrderIndex {
-                        idx,
-                        db,
-                        collator,
-                        field: *field,
-                        reverse: *dir == OrderDir::Desc,
-                    });
+                    let reverse = *dir == OrderDir::Desc;
+                    let can_offset = if offset == 0 {
+                        true
+                    } else if !reverse {
+                        order::count_missing_keys(ctx.txn, db)?.is_some()
+                    } else {
+                        order::count_order_keys(ctx.txn, db)?.is_some()
+                    };
+                    if can_offset {
+                        return Ok(BoundOrderPlan::OrderIndex { idx, db, collator, field: *field, reverse, offset });
+                    }
                 }
             }
             Ok(fallback)
         }
         OrderPlan::ValueIndexScan(idx_id) => {
-            if after.is_none()
+            if is_none_or_offset
                 && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = input
                 && let OrderSpec::Field { field, dir, locale: None } = order
                 && let Some(idx) = ctx.schema.index_by_id(idx_id)
@@ -4675,7 +4895,14 @@ fn bind_order_plan<'a, R: KvRead>(
                     && !value::has_without_keys(ctx.txn, db)?
                     && !value::has_unordered_keys(ctx.txn, db)?
                 {
-                    return Ok(BoundOrderPlan::ValueIndexScan { idx, db, type_id: *type_id, field: *field, dir: *dir });
+                    return Ok(BoundOrderPlan::ValueIndexScan {
+                        idx,
+                        db,
+                        type_id: *type_id,
+                        field: *field,
+                        dir: *dir,
+                        offset,
+                    });
                 }
             }
             Ok(fallback)
@@ -4698,6 +4925,8 @@ fn bind_order_plan<'a, R: KvRead>(
                     return Ok(BoundOrderPlan::ValueKeyset {
                         idx,
                         db,
+                        type_id: *type_id,
+                        field: *field,
                         enc_val,
                         after_key: *ck,
                         reverse: *dir == OrderDir::Desc,
@@ -4707,7 +4936,7 @@ fn bind_order_plan<'a, R: KvRead>(
             Ok(fallback)
         }
         OrderPlan::CompoundValueOrder(idx_id) => {
-            if after.is_none()
+            if is_none_or_offset
                 && let LogicalNode::Filter { input: src, expr } = input
                 && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = src.as_ref()
                 && let OrderSpec::Field { field, dir, locale: None } = order
@@ -4728,14 +4957,18 @@ fn bind_order_plan<'a, R: KvRead>(
                 };
                 if let Some(m) = matched
                     && m.order_aligned
+                    && (offset == 0 || m.covers_all_conjuncts(conjuncts.len()))
                     && let Some(db) = ctx.open_index_ro(m.index_id)?
                     && !index_has_aux_spillover(ctx, db, &m)?
                 {
                     return Ok(BoundOrderPlan::CompoundValueOrder {
                         matched: m,
                         db,
+                        type_id: *type_id,
+                        field: *field,
                         conjuncts,
                         reverse: *dir == OrderDir::Desc,
+                        offset,
                     });
                 }
             }
@@ -4913,64 +5146,177 @@ fn eval_order_slice<R: KvRead>(
     }
 
     let (score_hint, use_top_k_heap) = match bound {
-        // Fast path #0: Direct `TAG_TYPE_LIST` scan for `OrderSpec::EntityKey(Asc)` on single-type Source.
-        BoundOrderPlan::TypeKeyOrder { type_id, include_trashed, after_key } => {
-            ctx.recorder.record_type_scan(type_id);
-            ctx.explain.pushed_filters.push("TypeKeyOrder".to_string());
-            let stream = StreamOp::TypeScan {
-                type_id,
-                include_trashed,
-                after: after_key,
-                pending: Vec::new(),
-                pending_pos: 0,
-                done: false,
-            };
-            return Ok(stream.with_limit(limit));
+        // Fast path #0: Direct `TAG_TYPE_LIVE` / `TAG_TYPE_LIST` scan (and O(log N) rank/select offset).
+        BoundOrderPlan::TypeKeyOrder { type_id, include_trashed, after_key, reverse, offset } => {
+            if offset > 0 || reverse {
+                if let Some(keys) = scan_live_type_keys_by_offset(ctx.txn, &ctx.dbs, type_id, reverse, offset, cap)? {
+                    ctx.recorder.record_type_scan(type_id);
+                    ctx.explain.pushed_filters.push("TypeKeyOrder".to_string());
+                    ctx.charge_heap(keys.len().saturating_mul(16))?;
+                    return Ok(StreamOp::from_vec(keys.into_iter().map(|k| (k, 0.0)).collect()));
+                }
+                // Backend without counted B-tree: fall back to FullSort.
+                (None, false)
+            } else {
+                ctx.recorder.record_type_scan(type_id);
+                ctx.explain.pushed_filters.push("TypeKeyOrder".to_string());
+                let stream = StreamOp::TypeScan {
+                    type_id,
+                    include_trashed,
+                    after: after_key,
+                    pending: Vec::new(),
+                    pending_pos: 0,
+                    done: false,
+                };
+                return Ok(stream.with_limit(limit));
+            }
         }
-        // Fast path #1a: Direct ICU-collated Order index scan.
-        BoundOrderPlan::OrderIndex { idx, db, collator, field, reverse } => {
+        // Fast path #1a: Direct ICU-collated Order index scan (with O(log N) offset jump & ext_id capture).
+        BoundOrderPlan::OrderIndex { idx, db, collator, field, reverse, offset } => {
             ctx.check_cancel()?;
             // Record BOTH TAG_ORDER (0x01) and TAG_MISSING (0x02)!
             ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x03]);
             // Missing/Null sorts first in Asc (`type_rank(Null) == 0`) and last in Desc!
-            let mut keys = Vec::new();
+            let mut pairs: Vec<(EntityKey, Option<String>)> = Vec::new();
             if !reverse {
-                keys.extend(order::scan_missing_keys(ctx.txn, db, &collator, false, Some(cap))?);
-                let rem = cap.saturating_sub(keys.len());
-                keys.extend(order::scan_ordered(ctx.txn, &ctx.dbs, db, &collator, field, false, Some(rem))?);
+                if offset > 0 {
+                    let missing_cnt = order::count_missing_keys(ctx.txn, db)?.unwrap_or(0);
+                    if offset >= missing_cnt {
+                        pairs.extend(order::scan_ordered_with_ext_ids(
+                            ctx.txn,
+                            &ctx.dbs,
+                            db,
+                            &collator,
+                            field,
+                            false,
+                            offset - missing_cnt,
+                            Some(cap),
+                        )?);
+                    } else {
+                        pairs.extend(order::scan_missing_keys_with_ext_ids(
+                            ctx.txn,
+                            db,
+                            &collator,
+                            false,
+                            offset,
+                            Some(cap),
+                        )?);
+                        let rem = cap.saturating_sub(pairs.len());
+                        pairs.extend(order::scan_ordered_with_ext_ids(
+                            ctx.txn,
+                            &ctx.dbs,
+                            db,
+                            &collator,
+                            field,
+                            false,
+                            0,
+                            Some(rem),
+                        )?);
+                    }
+                } else {
+                    pairs.extend(order::scan_missing_keys_with_ext_ids(ctx.txn, db, &collator, false, 0, Some(cap))?);
+                    let rem = cap.saturating_sub(pairs.len());
+                    pairs.extend(order::scan_ordered_with_ext_ids(
+                        ctx.txn,
+                        &ctx.dbs,
+                        db,
+                        &collator,
+                        field,
+                        false,
+                        0,
+                        Some(rem),
+                    )?);
+                }
+            } else if offset > 0 {
+                let order_cnt = order::count_order_keys(ctx.txn, db)?.unwrap_or(0);
+                if offset >= order_cnt {
+                    pairs.extend(order::scan_missing_keys_with_ext_ids(
+                        ctx.txn,
+                        db,
+                        &collator,
+                        true,
+                        offset - order_cnt,
+                        Some(cap),
+                    )?);
+                } else {
+                    pairs.extend(order::scan_ordered_with_ext_ids(
+                        ctx.txn,
+                        &ctx.dbs,
+                        db,
+                        &collator,
+                        field,
+                        true,
+                        offset,
+                        Some(cap),
+                    )?);
+                    let rem = cap.saturating_sub(pairs.len());
+                    pairs.extend(order::scan_missing_keys_with_ext_ids(ctx.txn, db, &collator, true, 0, Some(rem))?);
+                }
             } else {
-                keys.extend(order::scan_ordered(ctx.txn, &ctx.dbs, db, &collator, field, true, Some(cap))?);
-                let rem = cap.saturating_sub(keys.len());
-                keys.extend(order::scan_missing_keys(ctx.txn, db, &collator, true, Some(rem))?);
+                pairs.extend(order::scan_ordered_with_ext_ids(
+                    ctx.txn,
+                    &ctx.dbs,
+                    db,
+                    &collator,
+                    field,
+                    true,
+                    0,
+                    Some(cap),
+                )?);
+                let rem = cap.saturating_sub(pairs.len());
+                pairs.extend(order::scan_missing_keys_with_ext_ids(ctx.txn, db, &collator, true, 0, Some(rem))?);
             }
-            ctx.charge_heap(keys.len().saturating_mul(16))?;
-            return Ok(StreamOp::from_vec(keys.into_iter().map(|k| (k, 0.0)).collect()));
+            ctx.charge_heap(pairs.len().saturating_mul(16))?;
+            let mut out = Vec::with_capacity(pairs.len());
+            for (k, ext_id) in pairs {
+                ctx.record_resolved_ext_id(k, ext_id);
+                out.push((k, 0.0));
+            }
+            return Ok(StreamOp::from_vec(out));
         }
-        // Fast path #1b: Direct single-field Value index scan (`after: None`).
-        BoundOrderPlan::ValueIndexScan { idx, db, type_id, field, dir } => {
+        // Fast path #1b: Direct single-field Value index scan (`after: None | Offset`).
+        BoundOrderPlan::ValueIndexScan { idx, db, type_id, field, dir, offset } => {
             let reverse = dir == OrderDir::Desc;
-            if !ctx.recorder.is_noop() && cap <= TOP_K_HEAP_THRESHOLD {
+            let order_col = ctx
+                .schema
+                .type_by_id(type_id)
+                .and_then(|td| td.field_by_id(field))
+                .and_then(|fd| field_decode_hint(&fd.kind))
+                .map(|hint| (0usize, hint));
+            if offset == 0 && !ctx.recorder.is_noop() && cap <= TOP_K_HEAP_THRESHOLD {
                 let mut cur = ValueIndexChunkCursor::new(vec![0x01], vec![0x02], reverse);
                 let mut keys = Vec::with_capacity(cap.min(BATCH_SIZE));
                 let mut chunk = Vec::with_capacity(BATCH_SIZE);
                 // mutant-skip: replace < with <= in eval_order_slice
-                // When `keys.len() == cap`, `want == 0` so `next_keys(..., 0)` immediately returns `0` and breaks.
+                // When `keys.len() == cap`, `want == 0` so `next_keys_with_ext_ids(..., 0)` immediately returns `0` and breaks.
                 while keys.len() < cap {
                     ctx.check_cancel()?;
                     chunk.clear();
                     let want = (cap - keys.len()).min(BATCH_SIZE);
-                    let n = cur.next_keys(ctx.txn, db, want, &mut chunk)?;
+                    let n = cur.next_keys_with_ext_ids(ctx.txn, db, want, &mut chunk)?;
                     if n == 0 {
                         break;
                     }
                     ctx.explain.batches_pulled += 1;
-                    keys.extend_from_slice(&chunk);
+                    for (ek, ext_id) in chunk.drain(..) {
+                        ctx.record_resolved_ext_id(ek, ext_id);
+                        keys.push(ek);
+                    }
+                }
+                if let Some((col_idx, hint)) = order_col
+                    && let Some((last_ek, payload)) = cur.last_entry()
+                    && let Some(val) = value::decode_compound_column(payload, col_idx, hint)?
+                {
+                    ctx.last_cursor_field_value = Some((last_ek, val));
                 }
                 ctx.charge_heap(keys.len().saturating_mul(16))?;
                 if keys.len() == cap
                     && let Some(&boundary_key) = keys.last()
                 {
-                    let boundary_val = ctx.read_field(boundary_key, field)?.flatten().unwrap_or(CanonicalValue::Null);
+                    let boundary_val = match &ctx.last_cursor_field_value {
+                        Some((k, v)) if *k == boundary_key => v.clone(),
+                        _ => ctx.read_field(boundary_key, field)?.flatten().unwrap_or(CanonicalValue::Null),
+                    };
                     ctx.recorder.record_topk_watermark(type_id, field, dir, &boundary_val, boundary_key);
                 } else {
                     ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
@@ -4979,27 +5325,35 @@ fn eval_order_slice<R: KvRead>(
             }
             // Record ALL 4 partitions (`0x01..0x05`) so inserting a long/null/unordered value invalidates!
             ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
-            let stream = StreamOp::ValueIndex {
-                db,
-                cursor: Box::new(ValueIndexChunkCursor::new(vec![0x01], vec![0x02], reverse)),
-                tmp: Vec::with_capacity(BATCH_SIZE),
-            };
+            let mut cur = ValueIndexChunkCursor::new(vec![0x01], vec![0x02], reverse);
+            if offset > 0 {
+                cur.skip_offset(ctx.txn, db, offset)?;
+            }
+            let stream =
+                StreamOp::ValueIndex { db, cursor: Box::new(cur), tmp: Vec::with_capacity(BATCH_SIZE), order_col };
             return Ok(stream.with_limit(limit));
         }
         // Fast path #1c: Direct single-field Value index keyset seek (`Cursor::Field`).
-        BoundOrderPlan::ValueKeyset { idx, db, enc_val, after_key, reverse } => {
+        BoundOrderPlan::ValueKeyset { idx, db, type_id, field, enc_val, after_key, reverse } => {
             // Record ALL 4 partitions (`0x01..0x05`) so inserting a long/null/unordered value invalidates!
             ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
             ctx.explain.pushed_filters.push(format!("ValueKeysetOrder({})", idx.name));
+            let order_col = ctx
+                .schema
+                .type_by_id(type_id)
+                .and_then(|td| td.field_by_id(field))
+                .and_then(|fd| field_decode_hint(&fd.kind))
+                .map(|hint| (0usize, hint));
             let stream = StreamOp::ValueIndex {
                 db,
                 cursor: Box::new(ValueIndexChunkCursor::new_after_value(&enc_val, after_key, reverse)),
                 tmp: Vec::with_capacity(BATCH_SIZE),
+                order_col,
             };
             return Ok(stream.with_limit(limit));
         }
         // Fast path #1d: Compound Value index Filter + aligned Order pushdown.
-        BoundOrderPlan::CompoundValueOrder { matched: m, db, conjuncts, reverse } => {
+        BoundOrderPlan::CompoundValueOrder { matched: m, db, type_id, field, conjuncts, reverse, offset } => {
             let Some((start_inc, end_exc)) = m.byte_range.clone() else {
                 ctx.recorder.record_subdb_range(m.slot, &[0x01], &[0x02]);
                 ctx.explain.pushed_filters.push(format!("CompoundOrderEmpty({})", m.index_name));
@@ -5007,17 +5361,29 @@ fn eval_order_slice<R: KvRead>(
             };
             ctx.recorder.record_subdb_range(m.slot, &start_inc, &end_exc);
             ctx.explain.pushed_filters.push(format!("CompoundOrder({})", m.index_name));
-            let mut stream = StreamOp::ValueIndex {
-                db,
-                cursor: Box::new(ValueIndexChunkCursor::new(start_inc, end_exc, reverse)),
-                tmp: Vec::with_capacity(BATCH_SIZE),
-            };
             let mut residual = Vec::new();
             for (ci, c) in conjuncts.into_iter().enumerate() {
                 if !m.eq_conjuncts.contains(&ci) && m.trailing_conjunct != Some(ci) {
                     residual.push(c);
                 }
             }
+            let order_col = if residual.is_empty() {
+                m.index_fields.iter().position(|&f| f == field).and_then(|col_idx| {
+                    ctx.schema
+                        .type_by_id(type_id)
+                        .and_then(|td| td.field_by_id(field))
+                        .and_then(|fd| field_decode_hint(&fd.kind))
+                        .map(|hint| (col_idx, hint))
+                })
+            } else {
+                None
+            };
+            let mut cur = ValueIndexChunkCursor::new(start_inc, end_exc, reverse);
+            if offset > 0 {
+                cur.skip_offset(ctx.txn, db, offset)?;
+            }
+            let mut stream =
+                StreamOp::ValueIndex { db, cursor: Box::new(cur), tmp: Vec::with_capacity(BATCH_SIZE), order_col };
             if !residual.is_empty() {
                 ctx.explain.residual_filters += residual.len();
                 let res_expr = if residual.len() == 1 { residual.pop().unwrap() } else { FilterExpr::And(residual) };
@@ -5041,6 +5407,7 @@ fn eval_order_slice<R: KvRead>(
                 db,
                 cursor: Box::new(ValueIndexChunkCursor::new(vec![0x01], vec![0x02], reverse)),
                 tmp: Vec::with_capacity(BATCH_SIZE),
+                order_col: None,
             };
             let filtered = StreamOp::Filter {
                 input: Box::new(base),
@@ -5241,6 +5608,12 @@ fn eval_order_slice<R: KvRead>(
         }
     }
 
+    if let Some(Cursor::Offset(off)) = after {
+        let skip = (*off).min(pairs.len() as u64) as usize;
+        if skip > 0 {
+            pairs.drain(..skip);
+        }
+    }
     pairs.truncate(cap);
     Ok(StreamOp::from_vec(pairs))
 }
@@ -5681,7 +6054,7 @@ mod budget_tests {
         let mut indexes = BTreeMap::new();
         indexes.insert(
             "item_k".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["k".into()], unique: false } },
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["k".into()], unique: false, store_ext_id: true } },
         );
         let mut types = BTreeMap::new();
         types.insert("Item".into(), RawType { fields, indexes, ..Default::default() });
@@ -5717,6 +6090,8 @@ mod budget_tests {
             heap_used: 0,
             row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
+            resolved_ext_ids: FxHashMap::default(),
+            collect_ext_ids: false,
             cache_raw_rows: false,
             regex_cache: FxHashMap::default(),
             cached_strategy: None,
@@ -5853,16 +6228,24 @@ mod budget_tests {
         fields.insert("k".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
         fields.insert("other".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
         let mut indexes = BTreeMap::new();
-        indexes
-            .insert("val_a".into(), RawIndex { kind: RawIndexKind::Value { fields: vec!["k".into()], unique: false } });
-        indexes
-            .insert("val_b".into(), RawIndex { kind: RawIndexKind::Value { fields: vec!["k".into()], unique: false } });
+        indexes.insert(
+            "val_a".into(),
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["k".into()], unique: false, store_ext_id: true } },
+        );
+        indexes.insert(
+            "val_b".into(),
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["k".into()], unique: false, store_ext_id: true } },
+        );
         indexes.insert("tri_a".into(), RawIndex { kind: RawIndexKind::Trigram { fields: vec!["k".into()] } });
         indexes.insert("tri_b".into(), RawIndex { kind: RawIndexKind::Trigram { fields: vec!["k".into()] } });
-        indexes
-            .insert("ord_a".into(), RawIndex { kind: RawIndexKind::Order { field: "k".into(), locale: "en".into() } });
-        indexes
-            .insert("ord_b".into(), RawIndex { kind: RawIndexKind::Order { field: "k".into(), locale: "en".into() } });
+        indexes.insert(
+            "ord_a".into(),
+            RawIndex { kind: RawIndexKind::Order { field: "k".into(), locale: "en".into(), store_ext_id: true } },
+        );
+        indexes.insert(
+            "ord_b".into(),
+            RawIndex { kind: RawIndexKind::Order { field: "k".into(), locale: "en".into(), store_ext_id: true } },
+        );
         indexes.insert("fts".into(), RawIndex { kind: RawIndexKind::Text { fields: vec![("k".into(), 1)] } });
         let mut types = BTreeMap::new();
         types.insert("T".into(), RawType { fields, indexes, ..Default::default() });
@@ -5906,6 +6289,8 @@ mod budget_tests {
             heap_used: 0,
             row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
+            resolved_ext_ids: FxHashMap::default(),
+            collect_ext_ids: false,
             cache_raw_rows: false,
             regex_cache: FxHashMap::default(),
             cached_strategy: Some(&strat),
@@ -6369,11 +6754,15 @@ mod budget_tests {
         fields.insert("b".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
         fields.insert("unindexed".into(), RawField { kind: RawFieldKind::Int64, optional: true, nullable: true });
         let mut indexes = BTreeMap::new();
-        indexes
-            .insert("idx_b".into(), RawIndex { kind: RawIndexKind::Value { fields: vec!["b".into()], unique: false } });
+        indexes.insert(
+            "idx_b".into(),
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["b".into()], unique: false, store_ext_id: true } },
+        );
         indexes.insert(
             "idx_ab".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["a".into(), "b".into()], unique: false } },
+            RawIndex {
+                kind: RawIndexKind::Value { fields: vec!["a".into(), "b".into()], unique: false, store_ext_id: true },
+            },
         );
         let mut types = BTreeMap::new();
         types.insert("Item".into(), RawType { fields, indexes, ..Default::default() });
@@ -6604,14 +6993,20 @@ mod budget_tests {
         let mut indexes = BTreeMap::new();
         indexes.insert(
             "idx_ab".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["a".into(), "b".into()], unique: false } },
+            RawIndex {
+                kind: RawIndexKind::Value { fields: vec!["a".into(), "b".into()], unique: false, store_ext_id: true },
+            },
         );
         indexes.insert(
             "idx_ac".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["a".into(), "c".into()], unique: false } },
+            RawIndex {
+                kind: RawIndexKind::Value { fields: vec!["a".into(), "c".into()], unique: false, store_ext_id: true },
+            },
         );
-        indexes
-            .insert("idx_b".into(), RawIndex { kind: RawIndexKind::Value { fields: vec!["b".into()], unique: false } });
+        indexes.insert(
+            "idx_b".into(),
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["b".into()], unique: false, store_ext_id: true } },
+        );
         let mut types = BTreeMap::new();
         types.insert("Doc".into(), RawType { fields, indexes, ..Default::default() });
         let raw_schema = RawSchema { types, relations: BTreeMap::new() };
@@ -7575,15 +7970,23 @@ mod budget_tests {
         let mut indexes = BTreeMap::new();
         indexes.insert(
             "a_idx_status".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["status".into()], unique: false } },
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["status".into()], unique: false, store_ext_id: true } },
         );
         indexes.insert(
             "b_idx_compound".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["priority".into(), "status".into()], unique: false } },
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["priority".into(), "status".into()],
+                    unique: false,
+                    store_ext_id: true,
+                },
+            },
         );
         indexes.insert(
             "z_idx_priority".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["priority".into()], unique: false } },
+            RawIndex {
+                kind: RawIndexKind::Value { fields: vec!["priority".into()], unique: false, store_ext_id: true },
+            },
         );
         let mut types = BTreeMap::new();
         types.insert("Task".into(), RawType { fields, indexes, ..Default::default() });
@@ -7622,6 +8025,8 @@ mod budget_tests {
             heap_used: 0,
             row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
+            resolved_ext_ids: FxHashMap::default(),
+            collect_ext_ids: false,
             cache_raw_rows: false,
             regex_cache: FxHashMap::default(),
             cached_strategy: None,
@@ -8021,7 +8426,7 @@ mod budget_tests {
         let mut indexes = BTreeMap::new();
         indexes.insert(
             "by_score".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["score".into()], unique: false } },
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["score".into()], unique: false, store_ext_id: true } },
         );
         let mut types = BTreeMap::new();
         types.insert("Doc".into(), RawType { fields, indexes, ..Default::default() });
@@ -8142,6 +8547,8 @@ mod budget_tests {
             heap_used: 0,
             row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
+            resolved_ext_ids: FxHashMap::default(),
+            collect_ext_ids: false,
             cache_raw_rows: true,
             regex_cache: FxHashMap::default(),
             force_unoptimized: false,

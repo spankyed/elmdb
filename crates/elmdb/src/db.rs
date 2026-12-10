@@ -282,7 +282,13 @@ impl<'a, 's> ReadView<'a, 's> {
                 let plan = compile_query_spec(self.schema, spec, &mut lookup_ext)?;
                 let out = self.db.query_engine.execute_in_txn(self.eng, ro, self.schema, &plan, budgets, &mut noop)?;
                 let explain = spec.explain.then_some(&out.explain);
-                let mut lookup_key = |ek: EntityKey| lookup_key_ext_id_in_txn(ro, &dbs, ek);
+                let resolved_ext_ids = &out.resolved_ext_ids;
+                let mut lookup_key = |ek: EntityKey| {
+                    if let Some(ext_id) = resolved_ext_ids.get(&ek) {
+                        return Ok(Some(ext_id.clone()));
+                    }
+                    lookup_key_ext_id_in_txn(ro, &dbs, ek)
+                };
                 materialize_query_answer(
                     self.schema,
                     &plan,
@@ -297,7 +303,13 @@ impl<'a, 's> ReadView<'a, 's> {
                 let plan = compile_query_spec(self.schema, spec, &mut lookup_ext)?;
                 let out = self.db.query_engine.execute_in_txn(self.eng, tx, self.schema, &plan, budgets, &mut noop)?;
                 let explain = spec.explain.then_some(&out.explain);
-                let mut lookup_key = |ek: EntityKey| lookup_key_ext_id_in_txn(tx, &dbs, ek);
+                let resolved_ext_ids = &out.resolved_ext_ids;
+                let mut lookup_key = |ek: EntityKey| {
+                    if let Some(ext_id) = resolved_ext_ids.get(&ek) {
+                        return Ok(Some(ext_id.clone()));
+                    }
+                    lookup_key_ext_id_in_txn(tx, &dbs, ek)
+                };
                 materialize_query_answer(
                     self.schema,
                     &plan,
@@ -324,7 +336,13 @@ impl<'a, 's> ReadView<'a, 's> {
                 let plan = compile_query_spec_canonical(self.schema, spec, &mut lookup_ext)?;
                 let out = self.db.query_engine.execute_in_txn(self.eng, ro, self.schema, &plan, budgets, &mut noop)?;
                 let explain = spec.spec.explain.then_some(&out.explain);
-                let mut lookup_key = |ek: EntityKey| lookup_key_ext_id_in_txn(ro, &dbs, ek);
+                let resolved_ext_ids = &out.resolved_ext_ids;
+                let mut lookup_key = |ek: EntityKey| {
+                    if let Some(ext_id) = resolved_ext_ids.get(&ek) {
+                        return Ok(Some(ext_id.clone()));
+                    }
+                    lookup_key_ext_id_in_txn(ro, &dbs, ek)
+                };
                 materialize_query_answer_canonical(
                     self.schema,
                     &plan,
@@ -339,7 +357,13 @@ impl<'a, 's> ReadView<'a, 's> {
                 let plan = compile_query_spec_canonical(self.schema, spec, &mut lookup_ext)?;
                 let out = self.db.query_engine.execute_in_txn(self.eng, tx, self.schema, &plan, budgets, &mut noop)?;
                 let explain = spec.spec.explain.then_some(&out.explain);
-                let mut lookup_key = |ek: EntityKey| lookup_key_ext_id_in_txn(tx, &dbs, ek);
+                let resolved_ext_ids = &out.resolved_ext_ids;
+                let mut lookup_key = |ek: EntityKey| {
+                    if let Some(ext_id) = resolved_ext_ids.get(&ek) {
+                        return Ok(Some(ext_id.clone()));
+                    }
+                    lookup_key_ext_id_in_txn(tx, &dbs, ek)
+                };
                 materialize_query_answer_canonical(
                     self.schema,
                     &plan,
@@ -2390,7 +2414,13 @@ impl Database {
                 let mut noop = elmdb_query::NoopReadRecorder;
                 let out = self.query_engine.execute_in_txn(&eng, txn, schema, &plan, budgets, &mut noop)?;
                 let explain = want_explain.then_some(&out.explain);
-                let mut lookup_key = |ek: EntityKey| lookup_key_ext_id_in_txn(txn, &dbs, ek);
+                let resolved_ext_ids = &out.resolved_ext_ids;
+                let mut lookup_key = |ek: EntityKey| {
+                    if let Some(ext_id) = resolved_ext_ids.get(&ek) {
+                        return Ok(Some(ext_id.clone()));
+                    }
+                    lookup_key_ext_id_in_txn(txn, &dbs, ek)
+                };
                 materialize(schema, &plan, out.result, explain, out.next_cursor.as_ref(), &mut lookup_key)
             });
         }
@@ -2403,7 +2433,13 @@ impl Database {
                 let mut noop = elmdb_query::NoopReadRecorder;
                 let out = self.query_engine.execute_in_txn(&eng, ro, schema, &plan, budgets, &mut noop)?;
                 let explain = want_explain.then_some(&out.explain);
-                let mut lookup_key = |ek: EntityKey| lookup_key_ext_id_in_txn(ro, &dbs, ek);
+                let resolved_ext_ids = &out.resolved_ext_ids;
+                let mut lookup_key = |ek: EntityKey| {
+                    if let Some(ext_id) = resolved_ext_ids.get(&ek) {
+                        return Ok(Some(ext_id.clone()));
+                    }
+                    lookup_key_ext_id_in_txn(ro, &dbs, ek)
+                };
                 materialize(schema, &plan, out.result, explain, out.next_cursor.as_ref(), &mut lookup_key)
             })
         })
@@ -2483,13 +2519,19 @@ impl Database {
                 })?;
                 let out = exec(&plan)?;
                 let explain = spec.spec.explain.then_some(&out.explain);
+                let resolved_ext_ids = &out.resolved_ext_ids;
                 let ans = materialize_query_answer_canonical(
                     schema,
                     &plan,
                     out.result,
                     explain,
                     out.next_cursor.as_ref(),
-                    |ek| lookup_key_ext_id_in_txn(ro, &dbs, ek),
+                    |ek| {
+                        if let Some(ext_id) = resolved_ext_ids.get(&ek) {
+                            return Ok(Some(ext_id.clone()));
+                        }
+                        lookup_key_ext_id_in_txn(ro, &dbs, ek)
+                    },
                 )?;
                 let h = ans.watch_hash_128();
                 Ok((ans, Some(h)))
@@ -2538,13 +2580,19 @@ impl Database {
                 })?;
                 let out = exec(&plan)?;
                 let explain = spec.spec.explain.then_some(&out.explain);
+                let resolved_ext_ids = &out.resolved_ext_ids;
                 let ans = materialize_query_answer_canonical(
                     schema,
                     &plan,
                     out.result,
                     explain,
                     out.next_cursor.as_ref(),
-                    |ek| lookup_key_ext_id_in_txn(ro, &dbs, ek),
+                    |ek| {
+                        if let Some(ext_id) = resolved_ext_ids.get(&ek) {
+                            return Ok(Some(ext_id.clone()));
+                        }
+                        lookup_key_ext_id_in_txn(ro, &dbs, ek)
+                    },
                 )?;
                 let h = ans.watch_hash_128();
                 Ok((ans, Some(h)))

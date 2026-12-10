@@ -465,7 +465,7 @@ pub(crate) fn find_ready_order_index_with_meta<'a, R: KvRead>(
         if def.type_id != type_id {
             continue;
         }
-        if let IndexKind::Order { field: f, locale: loc } = &def.kind
+        if let IndexKind::Order { field: f, locale: loc, store_ext_id: true } = &def.kind
             && *f == field
             && loc == locale
             && is_index_ready_cached(txn, dbs, meta, def.id)?
@@ -843,42 +843,55 @@ pub(crate) fn plan_order_slice<R: KvRead>(
     after: Option<&Cursor>,
     limit: Option<u64>,
 ) -> Result<(OrderPlan, Option<CompoundIndexMatch>, bool)> {
-    // 1. Direct `TAG_TYPE_LIST` scan for `OrderSpec::EntityKey(Asc)` on single-type `Source(Type)`.
-    if matches!(input, LogicalNode::Source(SourceSpec::Type { .. }))
-        && matches!(order, OrderSpec::EntityKey(OrderDir::Asc))
-    {
-        return Ok((OrderPlan::TypeKeyOrder, None, false));
+    // 1. Direct `TAG_TYPE_LIVE` / `TAG_TYPE_LIST` scan for `OrderSpec::EntityKey` on single-type `Source(Type)`.
+    if let LogicalNode::Source(SourceSpec::Type { include_trashed, .. }) = input {
+        match order {
+            OrderSpec::EntityKey(OrderDir::Asc)
+                if !(*include_trashed && matches!(after, Some(Cursor::Offset(o)) if *o > 0)) =>
+            {
+                return Ok((OrderPlan::TypeKeyOrder, None, false));
+            }
+            OrderSpec::EntityKey(OrderDir::Desc)
+                if !*include_trashed && (after.is_none() || matches!(after, Some(Cursor::Offset(_)))) =>
+            {
+                return Ok((OrderPlan::TypeKeyOrder, None, false));
+            }
+            _ => {}
+        }
     }
+
+    let is_none_or_offset = after.is_none() || matches!(after, Some(Cursor::Offset(_)));
+    let has_nonzero_offset = matches!(after, Some(Cursor::Offset(o)) if *o > 0);
 
     // 2. Direct Order/Value index scan or keyset seek on unfiltered live `Source(Type)`.
     if let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = input
         && let OrderSpec::Field { field, locale, .. } = order
     {
         if let Some(loc) = locale {
-            if after.is_none()
+            if is_none_or_offset
                 && let Some(idx) =
                     find_ready_order_index_with_meta(txn, dbs, meta, schema, collators, *type_id, *field, loc)?
             {
                 return Ok((OrderPlan::OrderIndex(idx.id), None, false));
             }
         } else {
-            let supports_value_order = after.is_none() || is_indexable_field_cursor(after);
+            let supports_value_order = is_none_or_offset || is_indexable_field_cursor(after);
             if supports_value_order
                 && let Some(idx) = find_ready_value_index_with_meta(txn, dbs, meta, schema, *type_id, *field)?
                 && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
             {
                 let plan =
-                    if after.is_none() { OrderPlan::ValueIndexScan(idx.id) } else { OrderPlan::ValueKeyset(idx.id) };
+                    if is_none_or_offset { OrderPlan::ValueIndexScan(idx.id) } else { OrderPlan::ValueKeyset(idx.id) };
                 return Ok((plan, None, false));
             }
         }
     }
 
-    // 3. Compound `Value` index Filter + aligned Order pushdown (`after: None`, `locale: None`).
-    //    Guarded by `after.is_none()` so cursor-paginated queries never bias `chosen_index` toward
-    //    an unusable `order_aligned` index over a more selective pure-filter compound index.
+    // 3. Compound `Value` index Filter + aligned Order pushdown (`after: None | Offset`, `locale: None`).
+    //    Guarded so keyset-paginated queries never bias `chosen_index` toward an unusable `order_aligned`
+    //    index over a more selective pure-filter compound index.
     let mut compound_overflow = false;
-    if after.is_none()
+    if is_none_or_offset
         && let LogicalNode::Filter { input: src, expr } = input
         && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = src.as_ref()
         && let OrderSpec::Field { field, locale: None, .. } = order
@@ -889,10 +902,11 @@ pub(crate) fn plan_order_slice<R: KvRead>(
             find_best_compound_value_index_tracked(txn, dbs, meta, schema, *type_id, &conjuncts, Some(*field))?;
         compound_overflow = overflow;
         if let Some(m) = matched {
-            if m.order_aligned {
+            let offset_ok = !has_nonzero_offset || m.covers_all_conjuncts(conjuncts.len());
+            if m.order_aligned && offset_ok {
                 return Ok((OrderPlan::CompoundValueOrder(m.index_id), Some(m), compound_overflow));
             }
-            let top_k_heap = limit.is_some_and(|l| l <= TOP_K_HEAP_THRESHOLD as u64);
+            let top_k_heap = !has_nonzero_offset && limit.is_some_and(|l| l <= TOP_K_HEAP_THRESHOLD as u64);
             return Ok((
                 if top_k_heap { OrderPlan::TopKHeap } else { OrderPlan::FullSort },
                 Some(m),
@@ -901,7 +915,7 @@ pub(crate) fn plan_order_slice<R: KvRead>(
         }
     }
 
-    let top_k_heap = limit.is_some_and(|l| l <= TOP_K_HEAP_THRESHOLD as u64);
+    let top_k_heap = !has_nonzero_offset && limit.is_some_and(|l| l <= TOP_K_HEAP_THRESHOLD as u64);
 
     // 4. Push `limit` into `LogicalNode::Score` for `OrderSpec::Score(Desc)` with no cursor.
     if after.is_none()

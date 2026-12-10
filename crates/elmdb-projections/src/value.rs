@@ -1,16 +1,18 @@
 //! Value and Unique secondary index projection (1 sub-DB per index, 1-byte table tags).
 //!
-//! Layout inside the index's pooled `SubDbSlot`:
-//! - `0x01 || encoded_compound_fields...` ->
-//!   - Inline (`count <= 256`): `[0x00, count(u16 LE), EntityKey(u64 LE) * count]` (sorted ascending)
-//!   - Bucketed (`count > 256`): `[0x01, total_count(u64 LE)]`
-//! - `0x05 || encoded_compound_fields... || bucket(u64 BE)` -> sorted `u8` offsets inside `[bucket<<8, (bucket+1)<<8)`
-//!   (100% history-independent canonical representation: `derived == rebuild(primary)` byte-for-byte!)
+//! Layout inside the index's pooled `SubDbSlot` (format v5 — 1 B-tree entry per entity):
+//! - `0x01 || encoded_compound_fields... || EntityKey(8B BE)` ->
+//!   - `ext_id` UTF-8 bytes when `store_ext_id == true`
+//!   - `()` (empty) when `store_ext_id == false`
+//!     (100% history-independent canonical representation: `derived == rebuild(primary)` byte-for-byte,
+//!     enabling O(log N) `count_in`, `rank`/`select` offset jumps, and 0-row-read `ids()` queries!)
 //! - `0x02 || EntityKey(8B BE)` -> `()` (`Without`: missing/null indexed field)
 //! - `0x03 || EntityKey(8B BE)` -> `()` (`Unordered`: unorderable type like Object/Array/Bytes)
 //! - `0x04 || EntityKey(8B BE)` -> `()` (`Long`: string field > `MAX_INDEXED_STRING` = 448 B)
 //! - `0x06 || sha256(canonical_tuple)(32B) || EntityKey(8B BE)` -> `()` (`UniqueHash`: O(1) uniqueness
 //!   enforcement on `Unordered` and `Long` values, backed by exact primary-row equality verification)
+
+use std::ops::Bound;
 
 use elmdb_engine::{EntityKey, FieldId, PackedRow, SystemDbs, read_packed_row};
 use elmdb_storage::{KvCursor, KvRead, SubDbHandle};
@@ -22,25 +24,20 @@ use sha2::{Digest, Sha256};
 
 use crate::state::KvMut;
 
-/// Maximum indexed string byte length in a v2 value index (dedicated sub-DB leaves plenty of LMDB key headroom).
+/// Maximum indexed string byte length in a value index.
 pub const MAX_INDEXED_STRING: usize = 448;
-/// Maximum encoded payload length (excluding the 1-byte `TAG_MAIN` prefix) stored in `TAG_MAIN`.
+/// Maximum encoded payload length (excluding the 1-byte `TAG_MAIN` prefix and 8-byte `EntityKey`
+/// suffix) stored in `TAG_MAIN`.
 pub const MAX_VALUE_INDEX_PAYLOAD_BYTES: usize = 502;
-/// Maximum full `TAG_MAIN` key length (`1 B TAG_MAIN + MAX_VALUE_INDEX_PAYLOAD_BYTES`, leaving
-/// 8 B headroom for `TAG_BUCKET` suffix inside LMDB's 511-byte key ceiling).
+/// Maximum full `TAG_MAIN` prefix length (`1 B TAG_MAIN + MAX_VALUE_INDEX_PAYLOAD_BYTES`, leaving
+/// 8 B headroom for `EntityKey(8B BE)` inside the 511-byte key ceiling).
 const MAX_VALUE_INDEX_KEY_BYTES: usize = 1 + MAX_VALUE_INDEX_PAYLOAD_BYTES;
-/// Maximum posting list entries stored inline in `TAG_MAIN` before spilling to 256-entity `TAG_BUCKET` blocks.
-pub const INLINE_POSTING_LIMIT: usize = 256;
 
 const TAG_MAIN: u8 = 0x01;
 const TAG_WITHOUT: u8 = 0x02;
 const TAG_UNORDERED: u8 = 0x03;
 const TAG_LONG: u8 = 0x04;
-const TAG_BUCKET: u8 = 0x05;
 const TAG_UNIQUE_HASH: u8 = 0x06;
-
-const POSTING_INLINE: u8 = 0x00;
-const POSTING_BUCKETED: u8 = 0x01;
 
 // Ordered field-part type tags (self-delimiting and lexicographically total-ordered).
 const PART_BOOL: u8 = 0x01;
@@ -374,19 +371,37 @@ pub fn classify_row(row: &PackedRow, fields: &[FieldId]) -> ValueKeyClass {
     ValueKeyClass::Indexed(buf)
 }
 
-fn main_key(payload: &[u8]) -> Vec<u8> {
+fn main_key_prefix(payload: &[u8]) -> Vec<u8> {
     let mut k = Vec::with_capacity(1 + payload.len());
     k.push(TAG_MAIN);
     k.extend_from_slice(payload);
     k
 }
 
-fn bucket_key(payload: &[u8], bucket: u64) -> Vec<u8> {
+fn main_entity_key(payload: &[u8], key: EntityKey) -> Vec<u8> {
     let mut k = Vec::with_capacity(1 + payload.len() + 8);
-    k.push(TAG_BUCKET);
+    k.push(TAG_MAIN);
     k.extend_from_slice(payload);
-    k.extend_from_slice(&bucket.to_be_bytes());
+    k.extend_from_slice(&key.to_be_bytes());
     k
+}
+
+fn decode_main_entry_key(k: &[u8]) -> Result<(&[u8], EntityKey)> {
+    if k.len() < 10 || k[0] != TAG_MAIN {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt value index TAG_MAIN key"));
+    }
+    let split = k.len() - 8;
+    let ek = EntityKey::from_be_bytes(k[split..].try_into().expect("8"));
+    Ok((&k[1..split], ek))
+}
+
+fn decode_optional_ext_id(v: &[u8]) -> Result<Option<String>> {
+    if v.is_empty() {
+        return Ok(None);
+    }
+    let s = std::str::from_utf8(v)
+        .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid utf8 in value index ext_id"))?;
+    Ok(Some(s.to_owned()))
 }
 
 fn aux_key(tag: u8, key: EntityKey) -> [u8; 9] {
@@ -396,211 +411,51 @@ fn aux_key(tag: u8, key: EntityKey) -> [u8; 9] {
     k
 }
 
-fn encode_inline(keys: &[EntityKey]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(3 + keys.len() * 8);
-    buf.push(POSTING_INLINE);
-    buf.extend_from_slice(&(keys.len() as u16).to_le_bytes());
-    for &ek in keys {
-        buf.extend_from_slice(&ek.0.to_le_bytes());
-    }
-    buf
-}
-
-fn encode_bucketed_header(total_count: u64) -> [u8; 9] {
-    let mut buf = [0u8; 9];
-    buf[0] = POSTING_BUCKETED;
-    buf[1..9].copy_from_slice(&total_count.to_le_bytes());
-    buf
-}
-
-enum PostingHead {
-    Inline(Vec<EntityKey>),
-    Bucketed(u64),
-}
-
-fn decode_posting_head(raw: &[u8]) -> Result<PostingHead> {
-    if raw.is_empty() {
-        return Err(ElmdbError::new(ErrorCode::Corrupted, "empty value posting"));
-    }
-    match raw[0] {
-        POSTING_INLINE => {
-            if raw.len() < 3 {
-                return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated inline posting"));
-            }
-            let count = u16::from_le_bytes([raw[1], raw[2]]) as usize;
-            if raw.len() != 3 + count * 8 {
-                return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt inline posting length"));
-            }
-            let mut out = Vec::with_capacity(count);
-            for i in 0..count {
-                let off = 3 + i * 8;
-                let k = u64::from_le_bytes(raw[off..off + 8].try_into().expect("8"));
-                out.push(EntityKey(k));
-            }
-            Ok(PostingHead::Inline(out))
-        }
-        POSTING_BUCKETED => {
-            if raw.len() != 9 {
-                return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt bucketed posting header"));
-            }
-            let total = u64::from_le_bytes(raw[1..9].try_into().expect("8"));
-            if total <= INLINE_POSTING_LIMIT as u64 {
-                return Err(ElmdbError::new(
-                    ErrorCode::Corrupted,
-                    format!("corrupt bucketed posting total {total} <= {INLINE_POSTING_LIMIT}"),
-                ));
-            }
-            Ok(PostingHead::Bucketed(total))
-        }
-        other => Err(ElmdbError::new(ErrorCode::Corrupted, format!("unknown posting mode {other}"))),
-    }
-}
-
-fn read_all_bucketed_keys<R: KvRead>(txn: &R, db: SubDbHandle, payload: &[u8]) -> Result<Vec<EntityKey>> {
-    let mut prefix = Vec::with_capacity(1 + payload.len());
-    prefix.push(TAG_BUCKET);
-    prefix.extend_from_slice(payload);
-    let expected_len = prefix.len() + 8;
-    let mut cur = txn.cursor(db)?;
-    let mut out = Vec::new();
-    let mut entry = cur.seek_ge(&prefix)?;
-    while let Some((k, v)) = entry {
-        if k.len() != expected_len || !k.starts_with(&prefix) {
-            break;
-        }
-        let bucket = u64::from_be_bytes(k[prefix.len()..expected_len].try_into().expect("8"));
-        let base = bucket << 8;
-        for &off in v.as_ref() {
-            out.push(EntityKey(base | (off as u64)));
-        }
-        entry = cur.next()?;
-    }
-    Ok(out)
-}
-
+#[allow(clippy::too_many_arguments)]
 fn insert_posting<W: KvMut>(
     txn: &mut W,
     db: SubDbHandle,
     payload: &[u8],
     key: EntityKey,
+    ext_id: &str,
     unique: bool,
+    store_ext_id: bool,
     index_name: &str,
 ) -> Result<()> {
-    let mk = main_key(payload);
-    let existing = txn.get(db, &mk)?.map(std::borrow::Cow::into_owned);
-    match existing {
-        None => {
-            txn.put(db, &mk, &encode_inline(&[key]))?;
+    if unique {
+        let prefix = main_key_prefix(payload);
+        let expected_len = prefix.len() + 8;
+        let conflict = {
+            let mut cur = txn.cursor(db)?;
+            let mut step = cur.seek_ge(&prefix)?;
+            let mut found_other = false;
+            while let Some((k, _)) = step {
+                if !k.starts_with(&prefix) {
+                    break;
+                }
+                if k.len() == expected_len {
+                    let existing_ek = EntityKey::from_be_bytes(k[prefix.len()..].try_into().expect("8"));
+                    if existing_ek != key {
+                        found_other = true;
+                        break;
+                    }
+                }
+                step = cur.next()?;
+            }
+            found_other
+        };
+        if conflict {
+            return Err(ElmdbError::new(ErrorCode::UniqueViolation, format!("unique index '{index_name}' violation")));
         }
-        Some(raw) => match decode_posting_head(&raw)? {
-            PostingHead::Inline(mut keys) => {
-                match keys.binary_search(&key) {
-                    Ok(_) => return Ok(()),
-                    Err(pos) => {
-                        if unique && !keys.is_empty() {
-                            return Err(ElmdbError::new(
-                                ErrorCode::UniqueViolation,
-                                format!("unique index '{index_name}' violation"),
-                            ));
-                        }
-                        keys.insert(pos, key);
-                    }
-                }
-                if keys.len() <= INLINE_POSTING_LIMIT {
-                    txn.put(db, &mk, &encode_inline(&keys))?;
-                } else {
-                    // Spill to canonical 256-entity aligned buckets.
-                    let mut i = 0;
-                    while i < keys.len() {
-                        let b = keys[i].0 >> 8;
-                        let mut offs = Vec::new();
-                        while i < keys.len() && (keys[i].0 >> 8) == b {
-                            offs.push((keys[i].0 & 0xFF) as u8);
-                            i += 1;
-                        }
-                        txn.put(db, &bucket_key(payload, b), &offs)?;
-                    }
-                    txn.put(db, &mk, &encode_bucketed_header(keys.len() as u64))?;
-                }
-            }
-            PostingHead::Bucketed(total) => {
-                if unique && total > 0 {
-                    // Check whether `key` is already the only member (unlikely in bucketed mode).
-                    return Err(ElmdbError::new(
-                        ErrorCode::UniqueViolation,
-                        format!("unique index '{index_name}' violation"),
-                    ));
-                }
-                let b = key.0 >> 8;
-                let off = (key.0 & 0xFF) as u8;
-                let bk = bucket_key(payload, b);
-                let mut offs = txn.get(db, &bk)?.map(std::borrow::Cow::into_owned).unwrap_or_default();
-                match offs.binary_search(&off) {
-                    Ok(_) => return Ok(()),
-                    Err(pos) => offs.insert(pos, off),
-                }
-                txn.put(db, &bk, &offs)?;
-                txn.put(db, &mk, &encode_bucketed_header(total + 1))?;
-            }
-        },
     }
+    let ek_key = main_entity_key(payload, key);
+    let val = if store_ext_id { ext_id.as_bytes() } else { &[] };
+    txn.put(db, &ek_key, val)?;
     Ok(())
 }
 
 fn remove_posting<W: KvMut>(txn: &mut W, db: SubDbHandle, payload: &[u8], key: EntityKey) -> Result<()> {
-    let mk = main_key(payload);
-    let Some(raw) = txn.get(db, &mk)?.map(std::borrow::Cow::into_owned) else {
-        return Ok(());
-    };
-    match decode_posting_head(&raw)? {
-        PostingHead::Inline(mut keys) => {
-            if let Ok(pos) = keys.binary_search(&key) {
-                keys.remove(pos);
-                if keys.is_empty() {
-                    txn.del(db, &mk)?;
-                } else {
-                    txn.put(db, &mk, &encode_inline(&keys))?;
-                }
-            }
-        }
-        PostingHead::Bucketed(total) => {
-            let b = key.0 >> 8;
-            let off = (key.0 & 0xFF) as u8;
-            let bk = bucket_key(payload, b);
-            let Some(mut offs) = txn.get(db, &bk)?.map(std::borrow::Cow::into_owned) else {
-                return Ok(());
-            };
-            let Ok(pos) = offs.binary_search(&off) else {
-                return Ok(());
-            };
-            offs.remove(pos);
-            if offs.is_empty() {
-                txn.del(db, &bk)?;
-            } else {
-                txn.put(db, &bk, &offs)?;
-            }
-            let new_total = total.saturating_sub(1);
-            if new_total == 0 {
-                txn.del(db, &mk)?;
-            } else if new_total <= INLINE_POSTING_LIMIT as u64 {
-                // Promote back to canonical inline representation and delete all buckets!
-                let remaining = read_all_bucketed_keys(txn, db, payload)?;
-                let mut buckets_to_del = Vec::new();
-                for ek in &remaining {
-                    let eb = ek.0 >> 8;
-                    if buckets_to_del.last() != Some(&eb) {
-                        buckets_to_del.push(eb);
-                    }
-                }
-                for eb in buckets_to_del {
-                    txn.del(db, &bucket_key(payload, eb))?;
-                }
-                txn.put(db, &mk, &encode_inline(&remaining))?;
-            } else {
-                txn.put(db, &mk, &encode_bucketed_header(new_total))?;
-            }
-        }
-    }
+    txn.del(db, &main_entity_key(payload, key))?;
     Ok(())
 }
 
@@ -611,6 +466,7 @@ pub struct ValueIndexSpec<'a> {
     pub index_name: &'a str,
     pub fields: &'a [FieldId],
     pub unique: bool,
+    pub store_ext_id: bool,
 }
 
 /// Removes `before`'s entry from a Value/Unique index (Pass 1 of atomic batch update).
@@ -658,7 +514,9 @@ pub fn insert_row<W: KvMut>(
     };
     let new = classify_row(row, spec.fields);
     match new {
-        ValueKeyClass::Indexed(p) => insert_posting(txn, spec.db, &p, key, spec.unique, spec.index_name)?,
+        ValueKeyClass::Indexed(p) => {
+            insert_posting(txn, spec.db, &p, key, &row.header.ext_id, spec.unique, spec.store_ext_id, spec.index_name)?
+        }
         ValueKeyClass::Without => {
             txn.put(spec.db, &aux_key(TAG_WITHOUT, key), &[])?;
         }
@@ -689,7 +547,12 @@ pub fn apply_delta<W: KvMut>(
 ) -> Result<()> {
     let old_cls = before.map(|r| classify_row(r, spec.fields));
     let new_cls = after.map(|r| classify_row(r, spec.fields));
-    if old_cls == new_cls && !(spec.unique && matches!(new_cls, Some(ValueKeyClass::Long | ValueKeyClass::Unordered))) {
+    let ext_id_changed =
+        spec.store_ext_id && before.map(|r| r.header.ext_id.as_str()) != after.map(|r| r.header.ext_id.as_str());
+    if old_cls == new_cls
+        && !ext_id_changed
+        && !(spec.unique && matches!(new_cls, Some(ValueKeyClass::Long | ValueKeyClass::Unordered)))
+    {
         return Ok(());
     }
     remove_row(txn, spec, key, before)?;
@@ -839,27 +702,61 @@ pub fn lookup_eq<R: KvRead>(txn: &R, db: SubDbHandle, vals: &[&CanonicalValue]) 
     let ValueKeyClass::Indexed(payload) = encode_compound_values(vals) else {
         return Ok(Vec::new());
     };
-    let Some(raw) = txn.get(db, &main_key(&payload))? else {
-        return Ok(Vec::new());
-    };
-    match decode_posting_head(&raw)? {
-        PostingHead::Inline(keys) => Ok(keys),
-        PostingHead::Bucketed(_) => read_all_bucketed_keys(txn, db, &payload),
+    let prefix = main_key_prefix(&payload);
+    let expected_len = prefix.len() + 8;
+    let mut cur = txn.cursor(db)?;
+    let mut out = Vec::new();
+    let mut step = cur.seek_ge(&prefix)?;
+    while let Some((k, _)) = step {
+        if !k.starts_with(&prefix) {
+            break;
+        }
+        if k.len() == expected_len {
+            let ek = EntityKey::from_be_bytes(k[prefix.len()..].try_into().expect("8"));
+            out.push(ek);
+        }
+        step = cur.next()?;
     }
+    Ok(out)
 }
 
-/// O(1) exact equality count pushdown (reads only the posting header, zero row/bucket reads!).
+/// Exact equality lookup returning `(EntityKey, Option<ext_id>)` pairs in ascending order (avoiding
+/// primary-row lookups when `store_ext_id` is enabled on the index).
+pub fn lookup_eq_with_ext_ids<R: KvRead>(
+    txn: &R,
+    db: SubDbHandle,
+    vals: &[&CanonicalValue],
+) -> Result<Vec<(EntityKey, Option<String>)>> {
+    let ValueKeyClass::Indexed(payload) = encode_compound_values(vals) else {
+        return Ok(Vec::new());
+    };
+    let prefix = main_key_prefix(&payload);
+    let expected_len = prefix.len() + 8;
+    let mut cur = txn.cursor(db)?;
+    let mut out = Vec::new();
+    let mut step = cur.seek_ge(&prefix)?;
+    while let Some((k, v)) = step {
+        if !k.starts_with(&prefix) {
+            break;
+        }
+        if k.len() == expected_len {
+            let ek = EntityKey::from_be_bytes(k[prefix.len()..].try_into().expect("8"));
+            let ext_id = decode_optional_ext_id(&v)?;
+            out.push((ek, ext_id));
+        }
+        step = cur.next()?;
+    }
+    Ok(out)
+}
+
+/// O(log N) exact equality count pushdown using `KvRead::count_in` (or bounded cursor fallback).
 pub fn count_eq<R: KvRead>(txn: &R, db: SubDbHandle, vals: &[&CanonicalValue]) -> Result<u64> {
     let ValueKeyClass::Indexed(payload) = encode_compound_values(vals) else {
         return Ok(0);
     };
-    let Some(raw) = txn.get(db, &main_key(&payload))? else {
-        return Ok(0);
-    };
-    match decode_posting_head(&raw)? {
-        PostingHead::Inline(keys) => Ok(keys.len() as u64),
-        PostingHead::Bucketed(total) => Ok(total),
-    }
+    let prefix = main_key_prefix(&payload);
+    let end = next_prefix(&prefix).unwrap_or_else(|| vec![TAG_MAIN + 1]);
+    count_range_headers(txn, db, &prefix, &end)
 }
 
 /// Returns the smallest byte vector strictly greater than every byte slice starting with `prefix`.
@@ -872,63 +769,6 @@ fn next_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
         }
     }
     None
-}
-
-/// Bounded bucketed-key reader (stops after `limit` keys, respecting `reverse` order!).
-fn read_bucketed_keys_bounded<R: KvRead>(
-    txn: &R,
-    db: SubDbHandle,
-    payload: &[u8],
-    reverse: bool,
-    limit: usize,
-) -> Result<Vec<EntityKey>> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let mut prefix = Vec::with_capacity(1 + payload.len());
-    prefix.push(TAG_BUCKET);
-    prefix.extend_from_slice(payload);
-    let expected_len = prefix.len() + 8;
-    let mut cur = txn.cursor(db)?;
-    let mut out = Vec::with_capacity(limit.min(4096));
-
-    let mut step = if !reverse {
-        cur.seek_ge(&prefix)?
-    } else {
-        match next_prefix(&prefix) {
-            Some(upper) => match cur.seek_ge(&upper)? {
-                Some(_) => cur.prev()?,
-                None => cur.last()?,
-            },
-            None => cur.last()?,
-        }
-    };
-
-    while let Some((k, v)) = step {
-        if k.len() != expected_len || !k.starts_with(&prefix) {
-            break;
-        }
-        let bucket = u64::from_be_bytes(k[prefix.len()..expected_len].try_into().expect("8"));
-        let base = bucket << 8;
-        if !reverse {
-            for &off in v.as_ref() {
-                out.push(EntityKey(base | (off as u64)));
-                if out.len() >= limit {
-                    return Ok(out);
-                }
-            }
-            step = cur.next()?;
-        } else {
-            for &off in v.iter().rev() {
-                out.push(EntityKey(base | (off as u64)));
-                if out.len() >= limit {
-                    return Ok(out);
-                }
-            }
-            step = cur.prev()?;
-        }
-    }
-    Ok(out)
 }
 
 /// Returns whether any entry exists in `TAG_LONG` in O(1) via a single `seek_ge`.
@@ -962,8 +802,11 @@ pub fn scan_without_keys<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<Vec<Enti
     scan_aux_partition(txn, db, TAG_WITHOUT)
 }
 
-/// Counts entries in `TAG_WITHOUT` in O(1) memory without allocating a `Vec<EntityKey>`.
+/// Counts entries in `TAG_WITHOUT` in O(log N) via `KvRead::count_in` (with O(1)-memory cursor fallback).
 pub fn count_without_keys<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<u64> {
+    if let Some(n) = txn.count_in(db, Bound::Included(&[TAG_WITHOUT][..]), Bound::Excluded(&[TAG_WITHOUT + 1][..]))? {
+        return Ok(n);
+    }
     let mut cur = txn.cursor(db)?;
     let mut count = 0u64;
     let mut step = cur.seek_ge(&[TAG_WITHOUT])?;
@@ -1015,20 +858,33 @@ pub fn scan_range<R: KvRead>(
     reverse: bool,
     limit: Option<usize>,
 ) -> Result<Vec<EntityKey>> {
+    let pairs = scan_range_with_ext_ids(txn, db, low, high, reverse, limit)?;
+    Ok(pairs.into_iter().map(|(ek, _)| ek).collect())
+}
+
+/// Range scan over `TAG_MAIN` returning `(EntityKey, Option<ext_id>)` pairs in index order.
+pub fn scan_range_with_ext_ids<R: KvRead>(
+    txn: &R,
+    db: SubDbHandle,
+    low: Option<(&[&CanonicalValue], bool)>,
+    high: Option<(&[&CanonicalValue], bool)>,
+    reverse: bool,
+    limit: Option<usize>,
+) -> Result<Vec<(EntityKey, Option<String>)>> {
     let cap = limit.unwrap_or(usize::MAX);
     if cap == 0 {
         return Ok(Vec::new());
     }
     let low_enc = match low {
         Some((vals, inc)) => match encode_compound_values(vals) {
-            ValueKeyClass::Indexed(p) => Some((main_key(&p), inc)),
+            ValueKeyClass::Indexed(p) => Some((main_key_prefix(&p), inc)),
             _ => return Ok(Vec::new()),
         },
         None => None,
     };
     let high_enc = match high {
         Some((vals, inc)) => match encode_compound_values(vals) {
-            ValueKeyClass::Indexed(p) => Some((main_key(&p), inc)),
+            ValueKeyClass::Indexed(p) => Some((main_key_prefix(&p), inc)),
             _ => return Ok(Vec::new()),
         },
         None => None,
@@ -1066,54 +922,28 @@ pub fn scan_range<R: KvRead>(
         return Ok(Vec::new());
     }
 
-    let mut entries: Vec<(Vec<u8>, PostingHead)> = Vec::new();
-    let mut collected = 0usize;
-    {
-        let mut cur = txn.cursor(db)?;
-        let mut step = if !reverse {
-            cur.seek_ge(&start_inc)?
-        } else {
-            match cur.seek_ge(&end_exc)? {
-                Some(_) => cur.prev()?,
-                None => cur.last()?,
-            }
-        };
-
-        while let Some((k, v)) = step {
-            if k.as_ref() < start_inc.as_slice() || k.as_ref() >= end_exc.as_slice() {
-                break;
-            }
-            let head = decode_posting_head(&v)?;
-            let count = match &head {
-                PostingHead::Inline(ks) => ks.len(),
-                PostingHead::Bucketed(t) => (*t).min(usize::MAX as u64) as usize,
-            };
-            entries.push((k[1..].to_vec(), head));
-            collected = collected.saturating_add(count);
-            if collected >= cap {
-                break;
-            }
-            step = if reverse { cur.prev()? } else { cur.next()? };
+    let mut out = Vec::with_capacity(cap.min(4096));
+    let mut cur = txn.cursor(db)?;
+    let mut step = if !reverse {
+        cur.seek_ge(&start_inc)?
+    } else {
+        match cur.seek_ge(&end_exc)? {
+            Some(_) => cur.prev()?,
+            None => cur.last()?,
         }
-    }
+    };
 
-    let mut out = Vec::with_capacity(collected.min(cap).min(4096));
-    for (payload, head) in entries {
-        let remaining = cap - out.len();
-        if remaining == 0 {
+    while let Some((k, v)) = step {
+        if k.as_ref() < start_inc.as_slice() || k.as_ref() >= end_exc.as_slice() {
             break;
         }
-        match head {
-            PostingHead::Inline(mut ks) => {
-                if reverse {
-                    ks.reverse();
-                }
-                out.extend(ks.into_iter().take(remaining));
-            }
-            PostingHead::Bucketed(_) => {
-                out.extend(read_bucketed_keys_bounded(txn, db, &payload, reverse, remaining)?);
-            }
+        let (_, ek) = decode_main_entry_key(&k)?;
+        let ext_id = decode_optional_ext_id(&v)?;
+        out.push((ek, ext_id));
+        if out.len() >= cap {
+            break;
         }
+        step = if reverse { cur.prev()? } else { cur.next()? };
     }
     Ok(out)
 }
@@ -1125,6 +955,17 @@ pub fn scan_prefix_string<R: KvRead>(
     prefix: &str,
     limit: Option<usize>,
 ) -> Result<Vec<EntityKey>> {
+    let pairs = scan_prefix_string_with_ext_ids(txn, db, prefix, limit)?;
+    Ok(pairs.into_iter().map(|(ek, _)| ek).collect())
+}
+
+/// Scans entities whose first indexed string field starts with `prefix`, returning `(EntityKey, Option<ext_id>)`.
+pub fn scan_prefix_string_with_ext_ids<R: KvRead>(
+    txn: &R,
+    db: SubDbHandle,
+    prefix: &str,
+    limit: Option<usize>,
+) -> Result<Vec<(EntityKey, Option<String>)>> {
     if prefix.len() > MAX_INDEXED_STRING {
         return Ok(Vec::new());
     }
@@ -1142,46 +983,26 @@ pub fn scan_prefix_string<R: KvRead>(
         } else {
             key_prefix.push(b);
         }
-        // Respect LMDB's 511-byte key ceiling (1B TAG_MAIN + 502B payload ceiling = 503B).
+        // Respect the 511-byte key ceiling (1B TAG_MAIN + 502B payload ceiling = 503B).
         if key_prefix.len() > 503 {
             return Ok(Vec::new());
         }
     }
 
-    let mut entries = Vec::new();
-    let mut total = 0usize;
-    {
-        let mut cur = txn.cursor(db)?;
-        let mut step = cur.seek_ge(&key_prefix)?;
-        while let Some((k, v)) = step {
-            if !k.starts_with(&key_prefix) {
-                break;
-            }
-            let head = decode_posting_head(&v)?;
-            let count = match &head {
-                PostingHead::Inline(ks) => ks.len(),
-                PostingHead::Bucketed(t) => (*t).min(usize::MAX as u64) as usize,
-            };
-            entries.push((k[1..].to_vec(), head));
-            total = total.saturating_add(count);
-            if total >= cap {
-                break;
-            }
-            step = cur.next()?;
-        }
-    }
-    let mut out = Vec::with_capacity(total.min(cap).min(4096));
-    for (payload, head) in entries {
-        let remaining = cap - out.len();
-        if remaining == 0 {
+    let mut out = Vec::with_capacity(cap.min(4096));
+    let mut cur = txn.cursor(db)?;
+    let mut step = cur.seek_ge(&key_prefix)?;
+    while let Some((k, v)) = step {
+        if !k.starts_with(&key_prefix) {
             break;
         }
-        match head {
-            PostingHead::Inline(ks) => out.extend(ks.into_iter().take(remaining)),
-            PostingHead::Bucketed(_) => {
-                out.extend(read_bucketed_keys_bounded(txn, db, &payload, false, remaining)?);
-            }
+        let (_, ek) = decode_main_entry_key(&k)?;
+        let ext_id = decode_optional_ext_id(&v)?;
+        out.push((ek, ext_id));
+        if out.len() >= cap {
+            break;
         }
+        step = cur.next()?;
     }
     Ok(out)
 }
@@ -1334,257 +1155,116 @@ pub fn compute_compound_bounds(eq_prefix: &[&CanonicalValue], trailing: Trailing
 
 /// Resumable, pull-based forward/reverse cursor over a `TAG_MAIN` byte range `[start_inc, end_exc)`.
 ///
-/// Streams keys (and optionally their `TAG_MAIN` key payload bytes for covering scans) in bounded
-/// batches without materializing large posting lists or holding an LMDB cursor open across calls.
+/// Streams 1-entry-per-entity `(EntityKey, payload, ext_id)` items directly from `TAG_MAIN` in
+/// bounded batches, supporting O(log N) `rank`/`select` offset jumps on counted B-trees.
 #[derive(Debug, Clone)]
 pub struct ValueIndexChunkCursor {
     start_inc: Vec<u8>,
     end_exc: Vec<u8>,
     reverse: bool,
-    keyset_skip: Option<(Vec<u8>, EntityKey)>,
     started: bool,
     done: bool,
-    cur_main_key: Vec<u8>,
-    in_bucketed: bool,
-    last_bucket: Option<u64>,
-    buf: Vec<EntityKey>,
-    buf_pos: usize,
+    last_key: Vec<u8>,
 }
 
 impl ValueIndexChunkCursor {
     pub fn new(start_inc: Vec<u8>, end_exc: Vec<u8>, reverse: bool) -> Self {
         let done = start_inc >= end_exc;
-        Self {
-            start_inc,
-            end_exc,
-            reverse,
-            keyset_skip: None,
-            started: false,
-            done,
-            cur_main_key: Vec::new(),
-            in_bucketed: false,
-            last_bucket: None,
-            buf: Vec::new(),
-            buf_pos: 0,
-        }
+        Self { start_inc, end_exc, reverse, started: false, done, last_key: Vec::new() }
     }
 
     /// Creates a cursor over the full `TAG_MAIN` partition strictly after `(enc_val, after_key)`
     /// in ascending (`reverse = false`) or descending (`reverse = true`) order.
     pub fn new_after_value(enc_val: &[u8], after_key: EntityKey, reverse: bool) -> Self {
-        let mut cursor_main_key = Vec::with_capacity(1 + enc_val.len());
-        cursor_main_key.push(TAG_MAIN);
-        cursor_main_key.extend_from_slice(enc_val);
         let (start_inc, end_exc) = if !reverse {
-            (cursor_main_key.clone(), vec![TAG_MAIN + 1])
+            let start = match after_key.0.checked_add(1) {
+                Some(next_ek) => main_entity_key(enc_val, EntityKey(next_ek)),
+                None => match next_prefix(&main_key_prefix(enc_val)) {
+                    Some(np) => np,
+                    None => vec![TAG_MAIN + 1],
+                },
+            };
+            (start, vec![TAG_MAIN + 1])
         } else {
-            let mut end = Vec::with_capacity(cursor_main_key.len() + 1);
-            end.extend_from_slice(&cursor_main_key);
-            end.push(0x00);
+            let end = main_entity_key(enc_val, after_key);
             (vec![TAG_MAIN], end)
         };
-        Self {
-            start_inc,
-            end_exc,
-            reverse,
-            keyset_skip: Some((cursor_main_key, after_key)),
-            started: false,
-            done: false,
-            cur_main_key: Vec::new(),
-            in_bucketed: false,
-            last_bucket: None,
-            buf: Vec::new(),
-            buf_pos: 0,
-        }
+        Self::new(start_inc, end_exc, reverse)
     }
 
     pub fn is_done(&self) -> bool {
         self.done
     }
 
-    /// Current `TAG_MAIN` payload (without leading `TAG_MAIN` byte) for keys just yielded from the
-    /// active main key.
-    #[inline]
-    pub fn current_payload(&self) -> &[u8] {
-        // When `cur_main_key.len() == 1`, `&cur_main_key[1..]` is `&[]`, identical to the `else` branch.
-        // mutant-skip: replace > with >= in ValueIndexChunkCursor::current_payload
-        if self.cur_main_key.len() > 1 { &self.cur_main_key[1..] } else { &[] }
-    }
-
-    /// Pulls up to `demand` matching `EntityKey`s into `out`, returning the number of keys pushed.
-    pub fn next_keys<R: KvRead>(
-        &mut self,
-        txn: &R,
-        db: SubDbHandle,
-        demand: usize,
-        out: &mut Vec<EntityKey>,
-    ) -> Result<usize> {
-        let start_len = out.len();
-        while !self.done && (out.len() - start_len) < demand {
-            if self.buf_pos < self.buf.len() {
-                let take = (demand - (out.len() - start_len)).min(self.buf.len() - self.buf_pos);
-                out.extend_from_slice(&self.buf[self.buf_pos..self.buf_pos + take]);
-                self.buf_pos += take;
-                continue;
-            }
-            if !self.refill(txn, db)? {
-                break;
-            }
+    /// Returns `(EntityKey, encoded_payload)` for the most recently yielded `TAG_MAIN` entry, if any.
+    pub fn last_entry(&self) -> Option<(EntityKey, &[u8])> {
+        if self.last_key.len() < 10 || self.last_key[0] != TAG_MAIN {
+            return None;
         }
-        Ok(out.len() - start_len)
+        let split = self.last_key.len() - 8;
+        let ek = EntityKey::from_be_bytes(self.last_key[split..].try_into().ok()?);
+        Some((ek, &self.last_key[1..split]))
     }
 
-    /// Pulls up to `demand` matching `(EntityKey, payload_bytes)` pairs for covering-index scans.
-    pub fn next_covered<R: KvRead>(
-        &mut self,
-        txn: &R,
-        db: SubDbHandle,
-        demand: usize,
-        out: &mut Vec<(EntityKey, Vec<u8>)>,
-    ) -> Result<usize> {
-        let start_len = out.len();
-        while !self.done && (out.len() - start_len) < demand {
-            if self.buf_pos < self.buf.len() {
-                let take = (demand - (out.len() - start_len)).min(self.buf.len() - self.buf_pos);
-                let payload = self.current_payload();
-                for &ek in &self.buf[self.buf_pos..self.buf_pos + take] {
-                    out.push((ek, payload.to_vec()));
-                }
-                self.buf_pos += take;
-                continue;
-            }
-            if !self.refill(txn, db)? {
-                break;
-            }
+    /// Advances the cursor's starting position by `offset` matching entries in O(log N) using
+    /// `KvRead::rank` + `KvRead::select` when supported by the backend (with cursor-skip fallback).
+    pub fn skip_offset<R: KvRead>(&mut self, txn: &R, db: SubDbHandle, offset: u64) -> Result<()> {
+        if self.done || offset == 0 {
+            return Ok(());
         }
-        Ok(out.len() - start_len)
-    }
-
-    fn refill<R: KvRead>(&mut self, txn: &R, db: SubDbHandle) -> Result<bool> {
-        loop {
-            if self.in_bucketed {
-                if self.refill_next_bucket(txn, db)? {
-                    return Ok(true);
-                }
-                self.in_bucketed = false;
-                self.last_bucket = None;
-            }
-            if !self.advance_main_key(txn, db)? {
+        debug_assert!(!self.started, "skip_offset must be called before pulling entries");
+        if let (Some(base_rank), Some(end_rank)) = (txn.rank(db, &self.start_inc)?, txn.rank(db, &self.end_exc)?) {
+            let total = end_rank.saturating_sub(base_rank);
+            if offset >= total {
                 self.done = true;
-                return Ok(false);
+                return Ok(());
             }
-            // Returning Ok(true) with an empty buffer simply re-enters refill on the next iteration to load the first bucket.
-            // mutant-skip: replace < with <= in ValueIndexChunkCursor::refill
-            if self.buf_pos < self.buf.len() {
-                return Ok(true);
-            }
-        }
-    }
-
-    fn refill_next_bucket<R: KvRead>(&mut self, txn: &R, db: SubDbHandle) -> Result<bool> {
-        let payload = &self.cur_main_key[1..];
-        let mut prefix = Vec::with_capacity(1 + payload.len());
-        prefix.push(TAG_BUCKET);
-        prefix.extend_from_slice(payload);
-        let expected_len = prefix.len() + 8;
-
-        let active_skip = if self.last_bucket.is_none()
-            && let Some((ref mk, after_ek)) = self.keyset_skip
-            && mk.as_slice() == self.cur_main_key.as_slice()
-        {
-            Some(after_ek)
-        } else {
-            None
-        };
-
-        let mut cur = txn.cursor(db)?;
-        loop {
-            let step = if !self.reverse {
-                match self.last_bucket {
-                    None => match active_skip {
-                        None => cur.seek_ge(&prefix)?,
-                        Some(after_ek) => {
-                            let Some(min_ek) = after_ek.0.checked_add(1) else {
-                                return Ok(false);
-                            };
-                            cur.seek_ge(&bucket_key(payload, min_ek >> 8))?
-                        }
-                    },
-                    Some(lb) => {
-                        let Some(next_b) = lb.checked_add(1) else {
-                            return Ok(false);
-                        };
-                        cur.seek_ge(&bucket_key(payload, next_b))?
-                    }
-                }
-            } else {
-                match self.last_bucket {
-                    None => match active_skip {
-                        None => match next_prefix(&prefix) {
-                            Some(upper) => match cur.seek_ge(&upper)? {
-                                Some(_) => cur.prev()?,
-                                None => cur.last()?,
-                            },
-                            None => cur.last()?,
-                        },
-                        Some(after_ek) => {
-                            let Some(max_ek) = after_ek.0.checked_sub(1) else {
-                                return Ok(false);
-                            };
-                            let seek = bucket_key(payload, max_ek >> 8);
-                            match cur.seek_ge(&seek)? {
-                                Some((k, v)) if k == seek.as_slice() => Some((k, v)),
-                                Some(_) => cur.prev()?,
-                                None => cur.last()?,
-                            }
-                        }
-                    },
-                    Some(lb) => match cur.seek_ge(&bucket_key(payload, lb))? {
-                        Some(_) => cur.prev()?,
-                        None => cur.last()?,
-                    },
-                }
+            let target_rank = if !self.reverse { base_rank + offset } else { end_rank - 1 - offset };
+            let Some(Some((k, _))) = txn.select(db, target_rank)? else {
+                self.done = true;
+                return Ok(());
             };
-
-            let Some((k, v)) = step else {
-                return Ok(false);
-            };
-            if k.len() != expected_len || !k.starts_with(&prefix) {
-                return Ok(false);
+            let k_owned = k.into_owned();
+            if k_owned.as_slice() < self.start_inc.as_slice() || k_owned.as_slice() >= self.end_exc.as_slice() {
+                self.done = true;
+                return Ok(());
             }
-            let bucket = u64::from_be_bytes(k[prefix.len()..expected_len].try_into().expect("8"));
-            let base = bucket << 8;
-            self.buf.clear();
-            self.buf_pos = 0;
             if !self.reverse {
-                for &off in v.as_ref() {
-                    // `base = bucket << 8` has disjoint bits from `off: u8`, so `|` and `^` are identical.
-                    // mutant-skip: replace \| with \^ in ValueIndexChunkCursor::refill_next_bucket
-                    let ek = EntityKey(base | (off as u64));
-                    if active_skip.is_none_or(|after_ek| ek > after_ek) {
-                        self.buf.push(ek);
-                    }
-                }
+                self.start_inc = k_owned;
             } else {
-                for &off in v.iter().rev() {
-                    // `base = bucket << 8` has disjoint bits from `off: u8`, so `|` and `^` are identical.
-                    // mutant-skip: replace \| with \^ in ValueIndexChunkCursor::refill_next_bucket
-                    let ek = EntityKey(base | (off as u64));
-                    if active_skip.is_none_or(|after_ek| ek < after_ek) {
-                        self.buf.push(ek);
-                    }
-                }
+                // Make `k_owned` the inclusive upper bound by setting `end_exc = k_owned || 0x00`.
+                let mut end = Vec::with_capacity(k_owned.len() + 1);
+                end.extend_from_slice(&k_owned);
+                end.push(0x00);
+                self.end_exc = end;
             }
-            self.last_bucket = Some(bucket);
-            if !self.buf.is_empty() {
-                return Ok(true);
-            }
+            return Ok(());
         }
+
+        // Fallback for backends without counted B-trees (e.g. SimKvStore / LMDB): skip via cursor.
+        let mut remaining = offset;
+        let mut sink = Vec::with_capacity(256);
+        while !self.done && remaining > 0 {
+            sink.clear();
+            let want = remaining.min(256) as usize;
+            let got = self.next_keys(txn, db, want, &mut sink)?;
+            if got == 0 {
+                break;
+            }
+            remaining -= got as u64;
+        }
+        Ok(())
     }
 
-    fn advance_main_key<R: KvRead>(&mut self, txn: &R, db: SubDbHandle) -> Result<bool> {
+    fn pull_entries<R: KvRead, F>(&mut self, txn: &R, db: SubDbHandle, demand: usize, mut on_entry: F) -> Result<usize>
+    where
+        F: FnMut(EntityKey, &[u8], &[u8]) -> Result<()>,
+    {
+        if self.done || demand == 0 {
+            return Ok(0);
+        }
         let mut cur = txn.cursor(db)?;
-        let step = if !self.started {
+        let mut step = if !self.started {
             self.started = true;
             if !self.reverse {
                 cur.seek_ge(&self.start_inc)?
@@ -1595,84 +1275,122 @@ impl ValueIndexChunkCursor {
                 }
             }
         } else if !self.reverse {
-            match cur.seek_ge(&self.cur_main_key)? {
-                // Within a single immutable MVCC snapshot, `cur_main_key` always exists so seek_ge lands on it.
-                // mutant-skip: replace match guard k == self\.cur_main_key\.as_slice\(\) with true in ValueIndexChunkCursor::advance_main_key
-                Some((k, _)) if k == self.cur_main_key.as_slice() => cur.next()?,
+            match cur.seek_ge(&self.last_key)? {
+                Some((k, _)) if k.as_ref() == self.last_key.as_slice() => cur.next()?,
                 other => other,
             }
         } else {
-            match cur.seek_ge(&self.cur_main_key)? {
+            match cur.seek_ge(&self.last_key)? {
                 Some(_) => cur.prev()?,
                 None => cur.last()?,
             }
         };
 
-        let Some((k, v)) = step else {
-            return Ok(false);
-        };
-        if k.as_ref() < self.start_inc.as_slice() || k.as_ref() >= self.end_exc.as_slice() {
-            return Ok(false);
-        }
-        self.cur_main_key.clear();
-        self.cur_main_key.extend_from_slice(&k);
-        self.buf.clear();
-        self.buf_pos = 0;
-        match decode_posting_head(&v)? {
-            PostingHead::Inline(mut ks) => {
-                if self.reverse {
-                    ks.reverse();
-                }
-                let skip_pos = if let Some((ref mk, after_ek)) = self.keyset_skip
-                    && mk.as_slice() == self.cur_main_key.as_slice()
-                {
-                    if !self.reverse {
-                        ks.partition_point(|&ek| ek <= after_ek)
-                    } else {
-                        ks.partition_point(|&ek| ek >= after_ek)
-                    }
-                } else {
-                    0
-                };
-                self.buf = ks;
-                self.buf_pos = skip_pos;
-                self.in_bucketed = false;
-                self.last_bucket = None;
+        let mut count = 0usize;
+        while let Some((k, v)) = step {
+            if k.as_ref() < self.start_inc.as_slice() || k.as_ref() >= self.end_exc.as_slice() {
+                self.done = true;
+                return Ok(count);
             }
-            PostingHead::Bucketed(_) => {
-                self.in_bucketed = true;
-                self.last_bucket = None;
+            let (payload, ek) = decode_main_entry_key(&k)?;
+            on_entry(ek, payload, &v)?;
+            self.last_key.clear();
+            self.last_key.extend_from_slice(&k);
+            count += 1;
+            if count >= demand {
+                return Ok(count);
             }
+            step = if self.reverse { cur.prev()? } else { cur.next()? };
         }
-        Ok(true)
+        self.done = true;
+        Ok(count)
+    }
+
+    /// Pulls up to `demand` matching `EntityKey`s into `out`, returning the number of keys pushed.
+    pub fn next_keys<R: KvRead>(
+        &mut self,
+        txn: &R,
+        db: SubDbHandle,
+        demand: usize,
+        out: &mut Vec<EntityKey>,
+    ) -> Result<usize> {
+        self.pull_entries(txn, db, demand, |ek, _payload, _v| {
+            out.push(ek);
+            Ok(())
+        })
+    }
+
+    /// Pulls up to `demand` matching `(EntityKey, Option<ext_id>)` pairs into `out`.
+    pub fn next_keys_with_ext_ids<R: KvRead>(
+        &mut self,
+        txn: &R,
+        db: SubDbHandle,
+        demand: usize,
+        out: &mut Vec<(EntityKey, Option<String>)>,
+    ) -> Result<usize> {
+        self.pull_entries(txn, db, demand, |ek, _payload, v| {
+            let ext_id = decode_optional_ext_id(v)?;
+            out.push((ek, ext_id));
+            Ok(())
+        })
+    }
+
+    /// Pulls up to `demand` matching `(EntityKey, payload_bytes)` pairs for covering-index scans.
+    pub fn next_covered<R: KvRead>(
+        &mut self,
+        txn: &R,
+        db: SubDbHandle,
+        demand: usize,
+        out: &mut Vec<(EntityKey, Vec<u8>)>,
+    ) -> Result<usize> {
+        self.pull_entries(txn, db, demand, |ek, payload, _v| {
+            out.push((ek, payload.to_vec()));
+            Ok(())
+        })
+    }
+
+    /// Pulls up to `demand` matching `(EntityKey, payload_bytes, Option<ext_id>)` tuples for
+    /// zero-entity-get covering-index scans.
+    pub fn next_covered_with_ext_ids<R: KvRead>(
+        &mut self,
+        txn: &R,
+        db: SubDbHandle,
+        demand: usize,
+        out: &mut Vec<(EntityKey, Vec<u8>, Option<String>)>,
+    ) -> Result<usize> {
+        self.pull_entries(txn, db, demand, |ek, payload, v| {
+            let ext_id = decode_optional_ext_id(v)?;
+            out.push((ek, payload.to_vec(), ext_id));
+            Ok(())
+        })
     }
 }
 
-/// Counts total matching entities across `[start_inc, end_exc)` in `TAG_MAIN` using ONLY posting
-/// headers (zero `TAG_BUCKET` or `entities` reads!).
+/// Counts total matching entities across `[start_inc, end_exc)` in `TAG_MAIN` in O(log N) via
+/// `KvRead::count_in` (with cursor fallback on uncounted backends).
 pub fn count_range_headers<R: KvRead>(txn: &R, db: SubDbHandle, start_inc: &[u8], end_exc: &[u8]) -> Result<u64> {
     if start_inc >= end_exc {
         return Ok(0);
     }
+    if let Some(n) = txn.count_in(db, Bound::Included(start_inc), Bound::Excluded(end_exc))? {
+        return Ok(n);
+    }
     let mut cur = txn.cursor(db)?;
     let mut step = cur.seek_ge(start_inc)?;
     let mut total = 0u64;
-    while let Some((k, v)) = step {
+    while let Some((k, _)) = step {
         if k.as_ref() >= end_exc {
             break;
         }
-        let n = match decode_posting_head(&v)? {
-            PostingHead::Inline(ks) => ks.len() as u64,
-            PostingHead::Bucketed(t) => t,
-        };
-        total = total.saturating_add(n);
+        let _ = decode_main_entry_key(&k)?;
+        total = total.saturating_add(1);
         step = cur.next()?;
     }
     Ok(total)
 }
 
-/// Visits every `(payload, count)` entry in `[start_inc, end_exc)` over `TAG_MAIN` using ONLY
-/// posting headers — ideal for zero-entity covering `Sum`, `MinMax`, and `GroupBy(counts_only)`!
+/// Visits every distinct `(payload, count)` group in `[start_inc, end_exc)` over `TAG_MAIN` —
+/// ideal for zero-entity covering `Sum`, `MinMax`, and `GroupBy(counts_only)`!
 pub fn for_each_range_header<R: KvRead, F>(
     txn: &R,
     db: SubDbHandle,
@@ -1688,23 +1406,35 @@ where
     }
     let mut cur = txn.cursor(db)?;
     let mut step = cur.seek_ge(start_inc)?;
-    while let Some((k, v)) = step {
+    let mut cur_payload: Vec<u8> = Vec::new();
+    let mut cur_count: u64 = 0;
+    while let Some((k, _)) = step {
         if k.as_ref() >= end_exc {
             break;
         }
-        let n = match decode_posting_head(&v)? {
-            PostingHead::Inline(ks) => ks.len() as u64,
-            PostingHead::Bucketed(t) => t,
-        };
-        f(&k[1..], n)?;
+        let (payload, _) = decode_main_entry_key(&k)?;
+        if cur_count > 0 && payload == cur_payload.as_slice() {
+            cur_count = cur_count.saturating_add(1);
+        } else {
+            if cur_count > 0 {
+                f(&cur_payload, cur_count)?;
+            }
+            cur_payload.clear();
+            cur_payload.extend_from_slice(payload);
+            cur_count = 1;
+        }
         step = cur.next()?;
+    }
+    if cur_count > 0 {
+        f(&cur_payload, cur_count)?;
     }
     Ok(())
 }
 
-/// Bounded O(1) cardinality probe over `[start_inc, end_exc)` sampling at most `max_probe_keys`
-/// distinct `TAG_MAIN` keys. Returns `(count_seen, exact)` where `exact == true` iff the entire
-/// range was exhausted within `max_probe_keys`.
+/// Bounded O(log N) / O(1) cardinality probe over `[start_inc, end_exc)`.
+///
+/// Uses exact `KvRead::count_in` when supported by the backend (`exact == true`), or samples up
+/// to `max_probe_keys` entries on uncounted backends.
 pub fn probe_range_cardinality<R: KvRead>(
     txn: &R,
     db: SubDbHandle,
@@ -1715,23 +1445,21 @@ pub fn probe_range_cardinality<R: KvRead>(
     if start_inc >= end_exc || max_probe_keys == 0 {
         return Ok((0, start_inc >= end_exc));
     }
+    if let Some(n) = txn.count_in(db, Bound::Included(start_inc), Bound::Excluded(end_exc))? {
+        return Ok((n, true));
+    }
     let mut cur = txn.cursor(db)?;
     let mut step = cur.seek_ge(start_inc)?;
     let mut total = 0u64;
-    let mut keys_seen = 0usize;
-    while let Some((k, v)) = step {
+    while let Some((k, _)) = step {
         if k.as_ref() >= end_exc {
             return Ok((total, true));
         }
-        if keys_seen >= max_probe_keys {
+        if total as usize >= max_probe_keys {
             return Ok((total, false));
         }
-        let n = match decode_posting_head(&v)? {
-            PostingHead::Inline(ks) => ks.len() as u64,
-            PostingHead::Bucketed(t) => t,
-        };
-        total = total.saturating_add(n);
-        keys_seen += 1;
+        let _ = decode_main_entry_key(&k)?;
+        total = total.saturating_add(1);
         step = cur.next()?;
     }
     Ok((total, true))
@@ -1749,72 +1477,73 @@ pub enum GuidedAction {
 /// DFA-guided sorted B+Tree scan over the `PART_STRING` partition of a single-field `Value` index.
 ///
 /// The caller's `decide(&str)` callback can accept a key, skip it, stop scanning, or jump the
-/// LMDB cursor directly to the next lexicographically viable UTF-8 key via `GuidedAction::SeekTo`.
+/// cursor directly to the next lexicographically viable UTF-8 key via `GuidedAction::SeekTo`.
 /// Strictly enforces forward cursor progress so no callback can ever cause an infinite loop.
 pub fn scan_string_keys_guided<R: KvRead, F>(txn: &R, db: SubDbHandle, mut decide: F) -> Result<Vec<(EntityKey, f64)>>
 where
     F: FnMut(&str) -> Result<GuidedAction>,
 {
-    let mut accepted: Vec<(Vec<u8>, PostingHead, f64)> = Vec::new();
-    {
-        let mut cur = txn.cursor(db)?;
-        let mut step = cur.seek_ge(&[TAG_MAIN, PART_STRING])?;
-        while let Some((k, v)) = step {
-            if k.len() < 2 || k[0] != TAG_MAIN || k[1] != PART_STRING {
-                break;
+    let mut out: Vec<(EntityKey, f64)> = Vec::new();
+    let mut cur = txn.cursor(db)?;
+    let mut step = cur.seek_ge(&[TAG_MAIN, PART_STRING])?;
+    let mut last_payload: Vec<u8> = Vec::new();
+    let mut last_accept: Option<f64> = None;
+    let mut last_skip = false;
+    while let Some((k, _)) = step {
+        if k.len() < 2 || k[0] != TAG_MAIN || k[1] != PART_STRING {
+            break;
+        }
+        let (payload, ek) = decode_main_entry_key(&k)?;
+        if !last_payload.is_empty() && payload == last_payload.as_slice() {
+            if let Some(score) = last_accept {
+                out.push((ek, score));
+                step = cur.next()?;
+                continue;
             }
-            let (raw_str, _) = decode_order_preserving_bytes(&k[2..])?;
-            let s = String::from_utf8(raw_str)
-                .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid utf8 in string value index key"))?;
-            match decide(&s)? {
-                GuidedAction::Accept(score) => {
-                    accepted.push((k[1..].to_vec(), decode_posting_head(&v)?, score));
-                    step = cur.next()?;
-                }
-                GuidedAction::Skip => {
-                    step = cur.next()?;
-                }
-                GuidedAction::SeekTo(target_bytes) => {
-                    let mut seek_key = Vec::with_capacity(2 + target_bytes.len());
-                    seek_key.push(TAG_MAIN);
-                    seek_key.push(PART_STRING);
-                    for &b in &target_bytes {
-                        if b == 0x00 {
-                            seek_key.push(0x00);
-                            seek_key.push(0xFF);
-                        } else {
-                            seek_key.push(b);
-                        }
-                        if seek_key.len() >= MAX_VALUE_INDEX_KEY_BYTES {
-                            break;
-                        }
-                    }
-                    // Encoded PART_STRING keys always end with 0x00 0x00 while seek_key omits the terminator, so seek_key == k is unreachable.
-                    // mutant-skip: replace > with >= in scan_string_keys_guided
-                    if seek_key.as_slice() > k.as_ref() {
-                        step = cur.seek_ge(&seek_key)?;
-                    } else {
-                        step = cur.next()?;
-                    }
-                }
-                GuidedAction::Stop => break,
+            if last_skip {
+                step = cur.next()?;
+                continue;
             }
         }
-    }
-
-    let mut out = Vec::new();
-    for (payload, head, score) in accepted {
-        match head {
-            PostingHead::Inline(ks) => {
-                for ek in ks {
-                    out.push((ek, score));
+        let (raw_str, _) = decode_order_preserving_bytes(&payload[1..])?;
+        let s = String::from_utf8(raw_str)
+            .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid utf8 in string value index key"))?;
+        last_payload.clear();
+        last_payload.extend_from_slice(payload);
+        last_accept = None;
+        last_skip = false;
+        match decide(&s)? {
+            GuidedAction::Accept(score) => {
+                last_accept = Some(score);
+                out.push((ek, score));
+                step = cur.next()?;
+            }
+            GuidedAction::Skip => {
+                last_skip = true;
+                step = cur.next()?;
+            }
+            GuidedAction::SeekTo(target_bytes) => {
+                let mut seek_key = Vec::with_capacity(2 + target_bytes.len());
+                seek_key.push(TAG_MAIN);
+                seek_key.push(PART_STRING);
+                for &b in &target_bytes {
+                    if b == 0x00 {
+                        seek_key.push(0x00);
+                        seek_key.push(0xFF);
+                    } else {
+                        seek_key.push(b);
+                    }
+                    if seek_key.len() >= MAX_VALUE_INDEX_KEY_BYTES {
+                        break;
+                    }
+                }
+                if seek_key.as_slice() > k.as_ref() {
+                    step = cur.seek_ge(&seek_key)?;
+                } else {
+                    step = cur.next()?;
                 }
             }
-            PostingHead::Bucketed(_) => {
-                for ek in read_all_bucketed_keys(txn, db, &payload)? {
-                    out.push((ek, score));
-                }
-            }
+            GuidedAction::Stop => break,
         }
     }
     Ok(out)
@@ -2020,7 +1749,8 @@ mod phase2_unit_tests {
             let ValueKeyClass::Indexed(p) = encode_compound_values(&[&CanonicalValue::String(format!("s{i}"))]) else {
                 panic!("indexed");
             };
-            insert_posting(&mut rw, db, &p, EntityKey(i + 1), false, "vidx_probe_test").unwrap();
+            insert_posting(&mut rw, db, &p, EntityKey(i + 1), &format!("e{i}"), false, true, "vidx_probe_test")
+                .unwrap();
         }
         // Add a `PART_DANGLING_REF` entry (`[TAG_MAIN, 0x06, ...]`) directly after `PART_STRING` (`0x05`)
         // to test `k[0] == TAG_MAIN && k[1] != PART_STRING` (kills second `|| -> &&` in `scan_string_keys_guided`).
@@ -2028,7 +1758,7 @@ mod phase2_unit_tests {
         else {
             panic!("indexed");
         };
-        insert_posting(&mut rw, db, &dr, EntityKey(99), false, "vidx_probe_test").unwrap();
+        insert_posting(&mut rw, db, &dr, EntityKey(99), "e99", false, true, "vidx_probe_test").unwrap();
         rw.commit().unwrap();
 
         let ro = gate.begin_read().unwrap();
@@ -2052,15 +1782,15 @@ mod phase2_unit_tests {
         assert_eq!(hits.len(), 5, "DanglingRef partition must not be scanned as PART_STRING");
         drop(ro);
 
-        // Second sub-DB with ONLY a string key + raw `[TAG_BUCKET, PART_STRING, 0xFF]` (invalid UTF-8)
+        // Second sub-DB with ONLY a string key + raw `[0x05, PART_STRING, 0xFF]` (invalid UTF-8)
         // so `k[0] != TAG_MAIN && k[1] == PART_STRING` kills first `|| -> &&` in `scan_string_keys_guided`!
         let mut rw2 = gate.begin_write().unwrap();
         let db2 = rw2.open_subdb("vidx_probe_test2", DbFlags::DEFAULT).unwrap();
         let ValueKeyClass::Indexed(p0) = encode_compound_values(&[&CanonicalValue::String("only".into())]) else {
             panic!("indexed");
         };
-        insert_posting(&mut rw2, db2, &p0, EntityKey(1), false, "vidx_probe_test2").unwrap();
-        rw2.put(db2, &[TAG_BUCKET, PART_STRING, 0xFF, 0x00, 0x00], &[0u8; 4]).unwrap();
+        insert_posting(&mut rw2, db2, &p0, EntityKey(1), "only-1", false, true, "vidx_probe_test2").unwrap();
+        rw2.put(db2, &[0x05, PART_STRING, 0xFF, 0x00, 0x00], &[0u8; 4]).unwrap();
         rw2.commit().unwrap();
 
         let ro2 = gate.begin_read().unwrap();
@@ -2102,7 +1832,7 @@ mod phase2_unit_tests {
             let ValueKeyClass::Indexed(p) = encode_compound_values(&[&CanonicalValue::String(s.into())]) else {
                 panic!("indexed");
             };
-            insert_posting(&mut rw4, db4, &p, EntityKey((i + 1) as u64), false, "vidx_probe_test4").unwrap();
+            insert_posting(&mut rw4, db4, &p, EntityKey((i + 1) as u64), "", false, false, "vidx_probe_test4").unwrap();
         }
         rw4.commit().unwrap();
         let ro4 = gate.begin_read().unwrap();
@@ -2137,7 +1867,8 @@ mod phase2_unit_tests {
             panic!("indexed");
         };
         for k in 1u64..=3 {
-            insert_posting(&mut rw, db, &payload, EntityKey(k), false, "vidx_cov_test").unwrap();
+            insert_posting(&mut rw, db, &payload, EntityKey(k), &format!("ext-{k}"), false, true, "vidx_cov_test")
+                .unwrap();
         }
         rw.commit().unwrap();
 
@@ -2166,7 +1897,7 @@ mod phase2_unit_tests {
 
         // Same boundary checks for `next_keys` with pre-populated `out` (`start_len == 2`, kills lines 1253-1265!).
         let mut kcur = ValueIndexChunkCursor::new(vec![TAG_MAIN], vec![TAG_MAIN + 1], false);
-        assert_eq!(kcur.current_payload(), &[] as &[u8]);
+        assert_eq!(kcur.last_entry(), None);
         let mut kout = vec![EntityKey(998), EntityKey(999)];
         assert_eq!(kcur.next_keys(&ro, db, 1, &mut kout).unwrap(), 1);
         assert_eq!(kout.len(), 3);
@@ -2218,7 +1949,7 @@ mod phase2_unit_tests {
         let dbs = SystemDbs::open_or_create(&mut txn).unwrap();
         let db = txn.open_subdb("idx_uniq_test", DbFlags::DEFAULT).unwrap();
         let fid = FieldId(1);
-        let spec = ValueIndexSpec { db, index_name: "u_test", fields: &[fid], unique: true };
+        let spec = ValueIndexSpec { db, index_name: "u_test", fields: &[fid], unique: true, store_ext_id: true };
 
         let mk_row = |ext: &str, v: CanonicalValue| PackedRow {
             header: RowHeader {
@@ -2304,7 +2035,7 @@ mod phase2_unit_tests {
         let dbs = SystemDbs::open_or_create(&mut txn).unwrap();
         let db = txn.open_subdb("idx_keyset", DbFlags::DEFAULT).unwrap();
         let fid = FieldId(1);
-        let spec = ValueIndexSpec { db, index_name: "idx_keyset", fields: &[fid], unique: false };
+        let spec = ValueIndexSpec { db, index_name: "idx_keyset", fields: &[fid], unique: false, store_ext_id: true };
 
         let mk_row = |id: &str, v: i64| PackedRow {
             header: RowHeader {
@@ -2351,8 +2082,11 @@ mod phase2_unit_tests {
         let ValueKeyClass::Indexed(enc20) = encode_compound_values(&[&CanonicalValue::Int(20)]) else {
             panic!("expected indexed");
         };
-        let main20 = rtxn.get(db, &main_key(&enc20)).unwrap().expect("value 20 main key");
-        assert_eq!(main20[0], POSTING_BUCKETED, "value 20 must spill into TAG_BUCKET postings");
+        assert_eq!(
+            rtxn.get(db, &main_entity_key(&enc20, EntityKey(10))).unwrap().as_deref(),
+            Some(b"b10".as_slice()),
+            "value 20 entry must carry ext_id when store_ext_id=true"
+        );
 
         let drain_after = |val: i64, after_ek: EntityKey, reverse: bool| -> Vec<EntityKey> {
             let ValueKeyClass::Indexed(enc) = encode_compound_values(&[&CanonicalValue::Int(val)]) else {

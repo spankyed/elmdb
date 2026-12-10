@@ -128,11 +128,11 @@ fn bench_relational(cfg: ScaleConfig) {
     let mut indexes = BTreeMap::new();
     indexes.insert(
         "by_bucket".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["bucket".into()], unique: false } },
+        RawIndex { kind: RawIndexKind::Value { fields: vec!["bucket".into()], unique: false, store_ext_id: true } },
     );
     indexes.insert(
         "by_created".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["created_at".into()], unique: false } },
+        RawIndex { kind: RawIndexKind::Value { fields: vec!["created_at".into()], unique: false, store_ext_id: true } },
     );
     indexes.insert(
         "by_tenant_status_created".into(),
@@ -140,6 +140,7 @@ fn bench_relational(cfg: ScaleConfig) {
             kind: RawIndexKind::Value {
                 fields: vec!["tenant".into(), "status".into(), "created_at".into()],
                 unique: false,
+                store_ext_id: true,
             },
         },
     );
@@ -396,8 +397,10 @@ fn bench_vector(cfg: ScaleConfig) {
     fields.insert("sel".into(), RawField { kind: RawFieldKind::Integer, optional: false, nullable: false });
     fields.insert("text".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
     let mut indexes = BTreeMap::new();
-    indexes
-        .insert("by_sel".into(), RawIndex { kind: RawIndexKind::Value { fields: vec!["sel".into()], unique: false } });
+    indexes.insert(
+        "by_sel".into(),
+        RawIndex { kind: RawIndexKind::Value { fields: vec!["sel".into()], unique: false, store_ext_id: true } },
+    );
     indexes.insert(
         "emb".into(),
         RawIndex {
@@ -684,7 +687,7 @@ fn bench_text_and_fuzzy(cfg: ScaleConfig) {
     let mut indexes = BTreeMap::new();
     indexes.insert(
         "by_label".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["label".into()], unique: false } },
+        RawIndex { kind: RawIndexKind::Value { fields: vec!["label".into()], unique: false, store_ext_id: true } },
     );
     indexes.insert(
         "fts".into(),
@@ -1012,11 +1015,11 @@ fn bench_writes_and_watches(cfg: ScaleConfig) {
         let mut indexes = BTreeMap::new();
         indexes.insert(
             "by_room".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["room".into()], unique: false } },
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["room".into()], unique: false, store_ext_id: true } },
         );
         indexes.insert(
             "by_seq".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["seq".into()], unique: false } },
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["seq".into()], unique: false, store_ext_id: true } },
         );
         let mut types = BTreeMap::new();
         types.insert("Msg".into(), RawType { fields, indexes, ..Default::default() });

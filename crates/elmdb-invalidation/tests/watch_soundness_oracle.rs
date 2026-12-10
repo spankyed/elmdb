@@ -34,19 +34,23 @@ fn oracle_schema() -> RawSchema {
     fields.insert("title".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
 
     let mut indexes = BTreeMap::new();
-    indexes
-        .insert("idx_cat".into(), RawIndex { kind: RawIndexKind::Value { fields: vec!["cat".into()], unique: false } });
+    indexes.insert(
+        "idx_cat".into(),
+        RawIndex { kind: RawIndexKind::Value { fields: vec!["cat".into()], unique: false, store_ext_id: true } },
+    );
     indexes.insert(
         "idx_score".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["score".into()], unique: false } },
+        RawIndex { kind: RawIndexKind::Value { fields: vec!["score".into()], unique: false, store_ext_id: true } },
     );
     indexes.insert(
         "idx_cat_score".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["cat".into(), "score".into()], unique: false } },
+        RawIndex {
+            kind: RawIndexKind::Value { fields: vec!["cat".into(), "score".into()], unique: false, store_ext_id: true },
+        },
     );
     indexes.insert(
         "ord_title".into(),
-        RawIndex { kind: RawIndexKind::Order { field: "title".into(), locale: "en".into() } },
+        RawIndex { kind: RawIndexKind::Order { field: "title".into(), locale: "en".into(), store_ext_id: true } },
     );
     indexes.insert("trig_title".into(), RawIndex { kind: RawIndexKind::Trigram { fields: vec!["title".into()] } });
 

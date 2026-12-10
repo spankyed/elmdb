@@ -239,17 +239,23 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
             return Ok(());
         }
         match &def.kind {
-            IndexKind::Value { fields, unique } => value::apply_delta(
+            IndexKind::Value { fields, unique, store_ext_id } => value::apply_delta(
                 txn,
                 dbs,
-                value::ValueIndexSpec { db, index_name: &def.name, fields, unique: *unique },
+                value::ValueIndexSpec {
+                    db,
+                    index_name: &def.name,
+                    fields,
+                    unique: *unique,
+                    store_ext_id: *store_ext_id,
+                },
                 key,
                 live_before,
                 live_after,
             ),
-            IndexKind::Order { field, locale } => {
+            IndexKind::Order { field, locale, store_ext_id } => {
                 let cached = self.collators.get_or_build(locale)?;
-                order::apply_delta(txn, db, &cached, *field, key, live_before, live_after)
+                order::apply_delta(txn, db, &cached, *field, *store_ext_id, key, live_before, live_after)
             }
             IndexKind::Text { fields } => text::apply_delta(txn, db, fields, None, key, live_before, live_after),
             IndexKind::Trigram { fields } => trigram::apply_delta(txn, db, fields, key, live_before, live_after),
@@ -722,6 +728,10 @@ impl<S: KvStore, V: Vfs> ProjectionSink<S, V> for ProjectionRegistry<S, V> {
                 continue;
             }
             let mask = def.field_mask();
+            let stores_ext_id = matches!(
+                &def.kind,
+                IndexKind::Value { store_ext_id: true, .. } | IndexKind::Order { store_ext_id: true, .. }
+            );
             let mut state_opt: Option<BuildState> = None;
 
             // Collect matching deltas for this index so unique Value indexes can run two-pass
@@ -731,7 +741,12 @@ impl<S: KvStore, V: Vfs> ProjectionSink<S, V> for ProjectionRegistry<S, V> {
                 if delta.type_id != def.type_id {
                     continue;
                 }
-                if !delta.liveness_changed && !mask.intersects(&delta.changed_fields) {
+                let ext_id_changed = stores_ext_id
+                    && match (&delta.before, &delta.after) {
+                        (Some(b), Some(a)) => b.header.ext_id != a.header.ext_id,
+                        _ => false,
+                    };
+                if !delta.liveness_changed && !mask.intersects(&delta.changed_fields) && !ext_id_changed {
                     continue;
                 }
                 let state = match &state_opt {
@@ -766,8 +781,14 @@ impl<S: KvStore, V: Vfs> ProjectionSink<S, V> for ProjectionRegistry<S, V> {
                 }
             }
 
-            if let IndexKind::Value { fields, unique: true } = &def.kind {
-                let spec = value::ValueIndexSpec { db, index_name: &def.name, fields, unique: true };
+            if let IndexKind::Value { fields, unique: true, store_ext_id } = &def.kind {
+                let spec = value::ValueIndexSpec {
+                    db,
+                    index_name: &def.name,
+                    fields,
+                    unique: true,
+                    store_ext_id: *store_ext_id,
+                };
                 for delta in &matched {
                     value::remove_row(txn, spec, delta.key, Self::live_view(delta.before.as_ref()))?;
                 }

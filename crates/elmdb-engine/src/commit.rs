@@ -33,7 +33,9 @@ pub const CROSS_PROC_ENTITY_CAP: usize = 64;
 /// Magic bytes stored in `meta["format_magic"]` identifying a native elmdb v2 database.
 pub const DB_FORMAT_MAGIC: &[u8; 8] = b"ELMDBV2\0";
 /// On-disk database format version stored in `meta["format_version"]`.
-pub const DB_FORMAT_VERSION: u32 = 4;
+/// Current on-disk database format version (format 5: 1-entry-per-entity Value `TAG_MAIN` with
+/// per-index `store_ext_id` on `Value` and `Order` indexes).
+pub const DB_FORMAT_VERSION: u32 = 5;
 
 const META_FORMAT_MAGIC_KEY: &[u8] = b"format_magic";
 const META_FORMAT_VERSION_KEY: &[u8] = b"format_version";
@@ -832,6 +834,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             if rewrite_ids {
                 let prefix = format!("{old_type}-");
                 let keys = scan_type_keys(&txn, &self.dbs, type_id)?;
+                let mut rewritten_deltas: Vec<EntityDelta> = Vec::new();
                 for key in keys {
                     let raw = txn
                         .get(self.dbs.entities, &key.to_ne_bytes())?
@@ -843,9 +846,10 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                         if new_ext.len() > MAX_EXT_ID_BYTES {
                             return Err(ElmdbError::new(ErrorCode::InvalidArgument, "rewritten external ID > 256 B"));
                         }
-                        let mut row = decode_row(&raw, |fid| {
+                        let before_row = decode_row(&raw, |fid| {
                             Ok(txn.get(self.dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
                         })?;
+                        let mut row = before_row.clone();
                         txn.del(self.dbs.ext_id, row.header.ext_id.as_bytes())?;
                         if !txn.put_no_overwrite(self.dbs.ext_id, new_ext.as_bytes(), &key.0.to_le_bytes())? {
                             return Err(ElmdbError::new(
@@ -858,7 +862,18 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                         row.header.updated_at_ms = now_ms;
                         let enc = encode_row(&row)?;
                         txn.put(self.dbs.entities, &key.to_ne_bytes(), &enc.row_bytes)?;
+                        rewritten_deltas.push(EntityDelta {
+                            key,
+                            type_id,
+                            before: Some(before_row),
+                            after: Some(row),
+                            changed_fields: FieldMask::empty(),
+                            liveness_changed: false,
+                        });
                     }
+                }
+                if !rewritten_deltas.is_empty() {
+                    self.projections.apply_deltas(&mut txn, &next, &self.dbs, &rewritten_deltas, &[])?;
                 }
             }
 
@@ -4799,6 +4814,69 @@ pub fn scan_live_type_keys_in_range<R: KvRead>(
     scan_type_keys_for_tag(txn, dbs, TAG_TYPE_LIVE, type_id, after_exclusive, max_inclusive, limit)
 }
 
+/// Scans up to `limit` live (non-trashed) `EntityKey`s of `type_id` starting at 0-based `offset`
+/// in ascending (`reverse = false`) or descending (`reverse = true`) order using O(log N)
+/// `KvRead::rank` + `KvRead::select` on `TAG_TYPE_LIVE`.
+///
+/// Returns `Ok(None)` on backends that do not support counted B-trees (LMDB / SimKvStore).
+pub fn scan_live_type_keys_by_offset<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    type_id: TypeId,
+    reverse: bool,
+    offset: u64,
+    limit: usize,
+) -> Result<Option<Vec<EntityKey>>> {
+    let tid_be = type_id.0.to_be_bytes();
+    let prefix = [TAG_TYPE_LIVE, tid_be[0], tid_be[1]];
+    let hi_buf;
+    let hi: &[u8] = match type_id.0.checked_add(1) {
+        Some(next_tid) => {
+            let nbe = next_tid.to_be_bytes();
+            hi_buf = [TAG_TYPE_LIVE, nbe[0], nbe[1]];
+            &hi_buf
+        }
+        None => {
+            hi_buf = [TAG_TYPE_LIVE + 1, 0, 0];
+            &hi_buf[..1]
+        }
+    };
+    let (Some(base_rank), Some(end_rank)) = (txn.rank(dbs.adj, &prefix)?, txn.rank(dbs.adj, hi)?) else {
+        return Ok(None);
+    };
+    if limit == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let total = end_rank.saturating_sub(base_rank);
+    if offset >= total {
+        return Ok(Some(Vec::new()));
+    }
+    let target_rank = if !reverse { base_rank + offset } else { end_rank - 1 - offset };
+    let Some(sel_opt) = txn.select(dbs.adj, target_rank)? else {
+        return Ok(None);
+    };
+    let Some((sel_k, _)) = sel_opt else {
+        return Ok(Some(Vec::new()));
+    };
+    if sel_k.len() != 11 || sel_k[0..3] != prefix {
+        return Ok(Some(Vec::new()));
+    }
+    let mut cur = txn.cursor(dbs.adj)?;
+    let mut step = cur.seek_ge(&sel_k)?;
+    let mut keys = Vec::with_capacity(limit.min(4096));
+    while let Some((k, _)) = step {
+        if k.len() != 11 || k[0..3] != prefix {
+            break;
+        }
+        keys.push(EntityKey::from_be_bytes(k[3..11].try_into().expect("8")));
+        if keys.len() >= limit {
+            break;
+        }
+        step = if reverse { cur.prev()? } else { cur.next()? };
+    }
+    Ok(Some(keys))
+}
+
 /// Scans all (live + trashed) `EntityKey`s of `type_id` in ascending order.
 pub fn scan_type_keys<R: KvRead>(txn: &R, dbs: &SystemDbs, type_id: TypeId) -> Result<Vec<EntityKey>> {
     scan_type_keys_in_range(txn, dbs, type_id, None, None, usize::MAX)
@@ -6236,8 +6314,10 @@ mod projected_read_tests {
         let mut fields = BTreeMap::new();
         fields.insert("k".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
         let mut indexes = BTreeMap::new();
-        indexes
-            .insert("by_k".into(), RawIndex { kind: RawIndexKind::Value { fields: vec!["k".into()], unique: false } });
+        indexes.insert(
+            "by_k".into(),
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["k".into()], unique: false, store_ext_id: true } },
+        );
         let mut types = BTreeMap::new();
         types.insert("Doc".into(), RawType { fields, indexes, ..Default::default() });
         eng.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();

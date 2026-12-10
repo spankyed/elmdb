@@ -15,7 +15,10 @@ fn seed_db(dir: &std::path::Path) {
     let mut fields = BTreeMap::new();
     fields.insert("title".into(), FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false });
     let mut indexes = BTreeMap::new();
-    indexes.insert("by_title".into(), IndexDefinition::Value { fields: vec!["title".into()], unique: false });
+    indexes.insert(
+        "by_title".into(),
+        IndexDefinition::Value { fields: vec!["title".into()], unique: false, store_ext_id: true },
+    );
     let mut types = BTreeMap::new();
     types.insert("doc".into(), TypeDefinition { fields, indexes, ..Default::default() });
     db.set_schema(&Schema { dollar_schema: None, types, relations: BTreeMap::new() }).unwrap();

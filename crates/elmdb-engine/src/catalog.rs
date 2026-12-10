@@ -98,10 +98,14 @@ pub enum RawIndexKind {
         fields: Vec<String>,
         #[serde(default)]
         unique: bool,
+        #[serde(default = "default_true")]
+        store_ext_id: bool,
     },
     Order {
         field: String,
         locale: String,
+        #[serde(default = "default_true")]
+        store_ext_id: bool,
     },
     Text {
         fields: Vec<(String, u16)>,
@@ -124,6 +128,10 @@ pub enum RawIndexKind {
 
 fn default_vec_quant() -> String {
     "sq8".to_owned()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -298,8 +306,8 @@ pub struct FieldDef {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IndexKind {
-    Value { fields: Vec<FieldId>, unique: bool },
-    Order { field: FieldId, locale: String },
+    Value { fields: Vec<FieldId>, unique: bool, store_ext_id: bool },
+    Order { field: FieldId, locale: String, store_ext_id: bool },
     Text { fields: Vec<(FieldId, u16)> },
     Trigram { fields: Vec<FieldId> },
     Vector { fields: Vec<FieldId>, dims: u32, quantization: String },
@@ -817,7 +825,7 @@ impl CompiledSchema {
                     continue;
                 }
                 let kind = match &ridx.kind {
-                    RawIndexKind::Value { fields, unique } => {
+                    RawIndexKind::Value { fields, unique, store_ext_id } => {
                         if fields.is_empty() {
                             errors.push(format!("{path}: value index requires at least one field"));
                             continue;
@@ -829,16 +837,16 @@ impl CompiledSchema {
                                 None => errors.push(format!("{path}: unknown field '{f}'")),
                             }
                         }
-                        IndexKind::Value { fields: fids, unique: *unique }
+                        IndexKind::Value { fields: fids, unique: *unique, store_ext_id: *store_ext_id }
                     }
-                    RawIndexKind::Order { field, locale } => {
+                    RawIndexKind::Order { field, locale, store_ext_id } => {
                         if locale.is_empty() || locale.len() > 64 {
                             errors.push(format!("{path}: order index requires a non-empty locale"));
                             continue;
                         }
                         match tdef.field_by_name(field) {
                             Some(fd) if fd.kind.capabilities().order_index => {
-                                IndexKind::Order { field: fd.id, locale: locale.clone() }
+                                IndexKind::Order { field: fd.id, locale: locale.clone(), store_ext_id: *store_ext_id }
                             }
                             Some(fd) => {
                                 errors.push(format!(
@@ -1189,12 +1197,16 @@ impl CompiledSchema {
                 }
                 let fname = |fid: FieldId| td.field_by_id(fid).map(|f| f.name.clone()).unwrap_or_default();
                 let kind = match &idx.kind {
-                    IndexKind::Value { fields: fs, unique } => {
-                        RawIndexKind::Value { fields: fs.iter().copied().map(fname).collect(), unique: *unique }
-                    }
-                    IndexKind::Order { field, locale } => {
-                        RawIndexKind::Order { field: fname(*field), locale: locale.clone() }
-                    }
+                    IndexKind::Value { fields: fs, unique, store_ext_id } => RawIndexKind::Value {
+                        fields: fs.iter().copied().map(fname).collect(),
+                        unique: *unique,
+                        store_ext_id: *store_ext_id,
+                    },
+                    IndexKind::Order { field, locale, store_ext_id } => RawIndexKind::Order {
+                        field: fname(*field),
+                        locale: locale.clone(),
+                        store_ext_id: *store_ext_id,
+                    },
                     IndexKind::Text { fields: fs } => {
                         RawIndexKind::Text { fields: fs.iter().map(|(fid, w)| (fname(*fid), *w)).collect() }
                     }
@@ -1774,7 +1786,13 @@ mod capability_tests {
                     ]),
                     indexes: BTreeMap::from([(
                         "by_title".into(),
-                        RawIndex { kind: RawIndexKind::Value { fields: vec!["title".into()], unique: false } },
+                        RawIndex {
+                            kind: RawIndexKind::Value {
+                                fields: vec!["title".into()],
+                                unique: false,
+                                store_ext_id: true,
+                            },
+                        },
                     )]),
                     ..Default::default()
                 },

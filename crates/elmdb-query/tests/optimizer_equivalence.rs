@@ -35,31 +35,31 @@ fn build_oracle_schema(rng: &mut SimRng) -> RawSchema {
     if rng.gen_bool(4, 5) {
         indexes.insert(
             "idx_cat".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["cat".into()], unique: false } },
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["cat".into()], unique: false, store_ext_id: true } },
         );
     }
     if rng.gen_bool(4, 5) {
         indexes.insert(
             "idx_num".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["num".into()], unique: false } },
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["num".into()], unique: false, store_ext_id: true } },
         );
     }
     if rng.gen_bool(4, 5) {
         indexes.insert(
             "idx_score".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["score".into()], unique: false } },
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["score".into()], unique: false, store_ext_id: true } },
         );
     }
     if rng.gen_bool(4, 5) {
         indexes.insert(
             "idx_title".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["title".into()], unique: false } },
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["title".into()], unique: false, store_ext_id: true } },
         );
     }
     if rng.gen_bool(4, 5) {
         indexes.insert(
             "idx_uniq".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["uniq".into()], unique: true } },
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["uniq".into()], unique: true, store_ext_id: true } },
         );
     }
     if rng.gen_bool(4, 5) {
@@ -69,6 +69,7 @@ fn build_oracle_schema(rng: &mut SimRng) -> RawSchema {
                 kind: RawIndexKind::Value {
                     fields: vec!["cat".into(), "status".into(), "score".into()],
                     unique: false,
+                    store_ext_id: true,
                 },
             },
         );
@@ -77,7 +78,7 @@ fn build_oracle_schema(rng: &mut SimRng) -> RawSchema {
         let locale = if rng.gen_bool(1, 2) { "en" } else { "de" };
         indexes.insert(
             "ord_title".into(),
-            RawIndex { kind: RawIndexKind::Order { field: "title".into(), locale: locale.into() } },
+            RawIndex { kind: RawIndexKind::Order { field: "title".into(), locale: locale.into(), store_ext_id: true } },
         );
     }
     if rng.gen_bool(3, 4) {
@@ -552,8 +553,10 @@ fn exec_mode_controls_explain_and_score_limit_pushdown() {
     let mut fields = BTreeMap::new();
     fields.insert("ts".into(), RawField { kind: RawFieldKind::Int64, optional: false, nullable: false });
     let mut indexes = BTreeMap::new();
-    indexes
-        .insert("idx_ts".into(), RawIndex { kind: RawIndexKind::Value { fields: vec!["ts".into()], unique: false } });
+    indexes.insert(
+        "idx_ts".into(),
+        RawIndex { kind: RawIndexKind::Value { fields: vec!["ts".into()], unique: false, store_ext_id: true } },
+    );
     let mut types = BTreeMap::new();
     types.insert("Doc".into(), RawType { fields, indexes, ..Default::default() });
     let raw = RawSchema { types, relations: BTreeMap::new() };
@@ -625,7 +628,7 @@ fn phase2_fuzzy_label_dfa_guided_unicode_and_long_equivalence() {
     let mut indexes = BTreeMap::new();
     indexes.insert(
         "idx_label".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["label".into()], unique: false } },
+        RawIndex { kind: RawIndexKind::Value { fields: vec!["label".into()], unique: false, store_ext_id: true } },
     );
     let mut types = BTreeMap::new();
     types.insert("Word".into(), RawType { fields, indexes, ..Default::default() });
@@ -746,12 +749,16 @@ fn phase2_covering_compound_order_csr_cache_ryow_and_bidir_shortest_path() {
     indexes.insert(
         "by_tsc".into(),
         RawIndex {
-            kind: RawIndexKind::Value { fields: vec!["tenant".into(), "status".into(), "ts".into()], unique: false },
+            kind: RawIndexKind::Value {
+                fields: vec!["tenant".into(), "status".into(), "ts".into()],
+                unique: false,
+                store_ext_id: true,
+            },
         },
     );
     indexes.insert(
         "by_bucket".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["bucket".into()], unique: false } },
+        RawIndex { kind: RawIndexKind::Value { fields: vec!["bucket".into()], unique: false, store_ext_id: true } },
     );
     let mut types = BTreeMap::new();
     types.insert("Row".into(), RawType { fields, indexes, ..Default::default() });
@@ -1001,11 +1008,19 @@ fn phase2_adversarial_review_regressions() {
     let mut indexes = BTreeMap::new();
     indexes.insert(
         "by_abc".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["a".into(), "b".into(), "c".into()], unique: false } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["a".into(), "b".into(), "c".into()],
+                unique: false,
+                store_ext_id: true,
+            },
+        },
     );
     indexes.insert(
         "by_aa_dup".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["a".into(), "a".into()], unique: false } },
+        RawIndex {
+            kind: RawIndexKind::Value { fields: vec!["a".into(), "a".into()], unique: false, store_ext_id: true },
+        },
     );
     let mut types = BTreeMap::new();
     types.insert("Node".into(), RawType { fields, indexes, ..Default::default() });
@@ -1170,5 +1185,174 @@ fn phase2_adversarial_review_regressions() {
                 .unwrap()
                 .result
         );
+    }
+}
+
+#[test]
+fn step4_offset_pagination_and_covering_keyset_equivalence() {
+    let mut fields = BTreeMap::new();
+    fields.insert("cat".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+    fields.insert("rank".into(), RawField { kind: RawFieldKind::Integer, optional: true, nullable: true });
+    fields.insert("title".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+    fields.insert("body".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+    let mut indexes = BTreeMap::new();
+    indexes.insert(
+        "by_rank".into(),
+        RawIndex { kind: RawIndexKind::Value { fields: vec!["rank".into()], unique: false, store_ext_id: true } },
+    );
+    indexes.insert(
+        "by_cat_rank".into(),
+        RawIndex {
+            kind: RawIndexKind::Value { fields: vec!["cat".into(), "rank".into()], unique: false, store_ext_id: true },
+        },
+    );
+    indexes.insert(
+        "ord_title".into(),
+        RawIndex { kind: RawIndexKind::Order { field: "title".into(), locale: "en".into(), store_ext_id: true } },
+    );
+    let mut types = BTreeMap::new();
+    types.insert(
+        "Doc".into(),
+        RawType { fields, indexes, additional_fields: false, short_code: None, change_order: false, declared_by: None },
+    );
+    let schema = RawSchema { types, relations: BTreeMap::new() };
+
+    let store = SimKvStore::new(SimKvConfig::default());
+    let vfs = SimVfs::new(BootId([0x44; 16]));
+    let clock = SimClock::default();
+    let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+    let (engine, _) =
+        Engine::open_with_options(store, vfs, clock, "/step4_equiv", DurabilityMode::Unsafe, reg.clone() as _, false)
+            .unwrap();
+    engine.set_schema(&schema).unwrap();
+
+    // Seed 30 docs including:
+    // - duplicate ranks & categories
+    // - missing/null `title` entries (for TAG_MISSING + TAG_ORDER offset straddling)
+    // - 3-way >240 B cut-key tie group on `title` (for cut-tie offset boundary equivalence!)
+    let long_prefix = "a".repeat(260);
+    let mut ops = Vec::new();
+    for i in 0..30i64 {
+        let mut f = vec![
+            ("cat".into(), CanonicalValue::String(if i % 3 == 0 { "alpha".into() } else { "beta".into() })),
+            ("rank".into(), CanonicalValue::Int(i / 2)),
+            ("body".into(), CanonicalValue::String(format!("body-{i}"))),
+        ];
+        if i % 7 != 0 {
+            let title = if (10..=12).contains(&i) {
+                format!("{long_prefix}-{}", 12 - i)
+            } else {
+                format!("title-{:02}", (i * 13) % 29)
+            };
+            f.push(("title".into(), CanonicalValue::String(title)));
+        }
+        ops.push(WireOp::Create { type_name: "Doc".into(), external_id: Some(format!("doc-{i:02}")), fields: f });
+    }
+    engine.execute_batch(&ops).unwrap();
+    assert!(reg.check(&engine, None).unwrap().is_ok());
+
+    let compiled = engine.schema();
+    let td = compiled.type_by_name("Doc").unwrap();
+    let f_cat = td.field_by_name("cat").unwrap().id;
+    let f_rank = td.field_by_name("rank").unwrap().id;
+    let f_title = td.field_by_name("title").unwrap().id;
+    let qe = QueryEngine::default();
+
+    let mut fm_rank = FieldMask::empty();
+    fm_rank.insert(f_rank);
+    let mut fm_cat_rank = FieldMask::empty();
+    fm_cat_rank.insert(f_cat);
+    fm_cat_rank.insert(f_rank);
+
+    let assert_equiv = |plan: &LogicalPlan, label: &str| {
+        let opt = qe.execute_with_mode(&engine, plan, ExecBudgets::default(), ExecMode::Optimized).unwrap();
+        let ref_ = qe.execute_with_mode(&engine, plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+        assert_eq!(opt.result, ref_.result, "result mismatch on {label}");
+        assert_eq!(opt.next_cursor, ref_.next_cursor, "next_cursor mismatch on {label}");
+    };
+
+    for dir in [OrderDir::Asc, OrderDir::Desc] {
+        for off in [0u64, 1, 5, 11, 12, 24, 30, 50] {
+            for lim in [Some(0u64), Some(1), Some(7), None] {
+                // 1. EntityKey order + offset
+                let p_ek = LogicalPlan::new(LogicalNode::Terminal {
+                    input: Box::new(LogicalNode::OrderSlice {
+                        input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                            type_id: td.id,
+                            include_trashed: false,
+                        })),
+                        order: OrderSpec::EntityKey(dir),
+                        after: Some(Cursor::Offset(off)),
+                        limit: lim,
+                    }),
+                    terminal: TerminalSpec::Ids,
+                });
+                assert_equiv(&p_ek, &format!("ek {dir:?} off={off} lim={lim:?}"));
+
+                // 2. Single-field Value index + offset (`Ids` and covering `Rows`)
+                for term in [TerminalSpec::Ids, TerminalSpec::Rows { fields: Some(fm_rank.clone()) }] {
+                    let p_val = LogicalPlan::new(LogicalNode::Terminal {
+                        input: Box::new(LogicalNode::OrderSlice {
+                            input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                                type_id: td.id,
+                                include_trashed: false,
+                            })),
+                            order: OrderSpec::Field { field: f_rank, dir, locale: None },
+                            after: Some(Cursor::Offset(off)),
+                            limit: lim,
+                        }),
+                        terminal: term,
+                    });
+                    assert_equiv(&p_val, &format!("val {dir:?} off={off} lim={lim:?}"));
+                }
+
+                // 3. Compound Value index + offset (`Ids` and covering `Rows`)
+                for term in [TerminalSpec::Ids, TerminalSpec::Rows { fields: Some(fm_cat_rank.clone()) }] {
+                    let p_comp = LogicalPlan::new(LogicalNode::Terminal {
+                        input: Box::new(LogicalNode::OrderSlice {
+                            input: Box::new(LogicalNode::Filter {
+                                input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                                    type_id: td.id,
+                                    include_trashed: false,
+                                })),
+                                expr: FilterExpr::Eq(f_cat, CanonicalValue::String("beta".into())),
+                            }),
+                            order: OrderSpec::Field { field: f_rank, dir, locale: None },
+                            after: Some(Cursor::Offset(off)),
+                            limit: lim,
+                        }),
+                        terminal: term,
+                    });
+                    assert_equiv(&p_comp, &format!("comp {dir:?} off={off} lim={lim:?}"));
+                }
+
+                // 4. ICU Order index + offset (straddling TAG_MISSING and >240B cut-key ties)
+                let p_ord = LogicalPlan::new(LogicalNode::Terminal {
+                    input: Box::new(LogicalNode::OrderSlice {
+                        input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                            type_id: td.id,
+                            include_trashed: false,
+                        })),
+                        order: OrderSpec::Field { field: f_title, dir, locale: Some("en".into()) },
+                        after: Some(Cursor::Offset(off)),
+                        limit: lim,
+                    }),
+                    terminal: TerminalSpec::Ids,
+                });
+                assert_equiv(&p_ord, &format!("ord {dir:?} off={off} lim={lim:?}"));
+            }
+        }
+
+        // 5. Keyset covering `Rows` (`Cursor::Field`)
+        let p_keyset = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
+                order: OrderSpec::Field { field: f_rank, dir, locale: None },
+                after: Some(Cursor::Field { value: CanonicalValue::Int(7), key: EntityKey(15) }),
+                limit: Some(6),
+            }),
+            terminal: TerminalSpec::Rows { fields: Some(fm_rank.clone()) },
+        });
+        assert_equiv(&p_keyset, &format!("covering keyset {dir:?}"));
     }
 }

@@ -1476,6 +1476,7 @@ fn value_index_stab_key(row: &PackedRow, fields: &[elmdb_engine::FieldId], ek: E
         ValueKeyClass::Indexed(encoded) => {
             k.push(0x01);
             k.extend_from_slice(&encoded);
+            k.extend_from_slice(&ek.to_be_bytes());
         }
         ValueKeyClass::Without => {
             k.push(0x02);
@@ -2403,7 +2404,7 @@ mod ring_budget_tests {
         let mut indexes = BTreeMap::new();
         indexes.insert(
             "by_seq".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["seq".into()], unique: false } },
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["seq".into()], unique: false, store_ext_id: true } },
         );
         let mut types = BTreeMap::new();
         types.insert("Row".into(), RawType { fields, indexes, ..Default::default() });

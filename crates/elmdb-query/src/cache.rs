@@ -168,39 +168,23 @@ pub enum TerminalShape {
     Degrees { rel_kinds: Vec<RelKindId>, dir: EdgeDir },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AfterShape {
+    None,
+    Offset,
+    Keyset { indexable: bool },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum NodeShape {
     Source(SourceShape),
-    Filter {
-        input: Box<NodeShape>,
-        expr: FilterShape,
-    },
-    Score {
-        input: Box<NodeShape>,
-        spec: ScoreShape,
-    },
-    Traverse {
-        input: Box<NodeShape>,
-        spec: TraverseShape,
-    },
-    GraphAnalyze {
-        input: Box<NodeShape>,
-        spec: GraphAnalyzeShape,
-    },
-    Distinct {
-        input: Box<NodeShape>,
-    },
-    OrderSlice {
-        input: Box<NodeShape>,
-        order: OrderShape,
-        after_present: bool,
-        after_indexable: bool,
-        limit: LimitShape,
-    },
-    Terminal {
-        input: Box<NodeShape>,
-        terminal: TerminalShape,
-    },
+    Filter { input: Box<NodeShape>, expr: FilterShape },
+    Score { input: Box<NodeShape>, spec: ScoreShape },
+    Traverse { input: Box<NodeShape>, spec: TraverseShape },
+    GraphAnalyze { input: Box<NodeShape>, spec: GraphAnalyzeShape },
+    Distinct { input: Box<NodeShape> },
+    OrderSlice { input: Box<NodeShape>, order: OrderShape, after: AfterShape, limit: LimitShape },
+    Terminal { input: Box<NodeShape>, terminal: TerminalShape },
 }
 
 /// Full structural plan-cache key including `(schema_epoch, maint_seq)` (zero hash-only collisions!).
@@ -358,8 +342,12 @@ fn shape_node(node: &LogicalNode) -> NodeShape {
                     OrderShape::Field { field: *field, dir: *dir, locale: locale.clone() }
                 }
             },
-            after_present: after.is_some(),
-            after_indexable: is_indexable_field_cursor(after.as_ref()),
+            after: match after {
+                None => AfterShape::None,
+                Some(crate::Cursor::Offset(0)) => AfterShape::None,
+                Some(crate::Cursor::Offset(_)) => AfterShape::Offset,
+                Some(_) => AfterShape::Keyset { indexable: is_indexable_field_cursor(after.as_ref()) },
+            },
             limit: match limit {
                 None => LimitShape::None,
                 Some(l) if *l <= TOP_K_HEAP_THRESHOLD as u64 => LimitShape::BoundedTopK,

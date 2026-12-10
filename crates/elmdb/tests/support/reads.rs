@@ -113,7 +113,10 @@ impl Messages {
         fields.insert("note".into(), FieldDefinition { kind: FieldSpec::String, optional: true, nullable: true });
 
         let mut indexes = BTreeMap::new();
-        indexes.insert("channel".into(), IndexDefinition::Value { fields: vec!["channel".into()], unique: false });
+        indexes.insert(
+            "channel".into(),
+            IndexDefinition::Value { fields: vec!["channel".into()], unique: false, store_ext_id: true },
+        );
 
         let mut types = BTreeMap::new();
         types.insert("Message".into(), TypeDefinition { fields, indexes, ..Default::default() });
@@ -159,6 +162,7 @@ impl Messages {
                         after_score: None,
                         after_value: None,
                         after_cursor: None,
+                        offset: None,
                         limit: Some(50),
                     },
                 ],

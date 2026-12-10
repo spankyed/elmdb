@@ -3089,7 +3089,11 @@ mod phase3_hnsw_unit_tests {
                     .detail
                     .contains("missing")
             );
-            bad_def.kind = elmdb_engine::IndexKind::Value { fields: vec![elmdb_engine::FieldId(1)], unique: false };
+            bad_def.kind = elmdb_engine::IndexKind::Value {
+                fields: vec![elmdb_engine::FieldId(1)],
+                unique: false,
+                store_ext_id: true,
+            };
             let db = eng.gate().open_subdb_ro(&ro, &sc.indexes[0].subdb_slot().name(), DbFlags::DEFAULT).unwrap();
             assert!(
                 <VectorProjection as ExternalProjection<SimKvStore, SimVfs>>::check_index(

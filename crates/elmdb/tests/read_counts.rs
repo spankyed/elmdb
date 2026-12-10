@@ -212,7 +212,7 @@ fn v3_read_and_watch_operation_counts_hold_invariants() {
     assert!(matches!(&ans_flt.body, QueryAnswerBody::Rows { rows } if rows.len() == 10)); // 800, 820, ..., 980
     log_counts("filter_and_rows(50->10)", c_flt);
 
-    // 5. Pagination near the end of a 1,000-row list via keyset `after` cursor (O(log n + page)).
+    // 5. Pagination near the end of a 1,000-row list via keyset `after` cursor (O(log n + page), 0 entity_gets).
     let q_page_end = spec(json!({
         "source": { "kind": "type", "typeName": "Item" },
         "steps": [
@@ -231,7 +231,66 @@ fn v3_read_and_watch_operation_counts_hold_invariants() {
     let (ans_page, c_page) =
         measure(|| db.execute_query_spec(&q_page_end, ExecBudgets::default()).expect("page near end"));
     assert!(matches!(&ans_page.body, QueryAnswerBody::Rows { rows } if rows.len() == 10));
-    log_counts("page_near_end(980..990/1000)", c_page);
+    log_counts("page_near_end_keyset(980..990/1000)", c_page);
+
+    // 5b. Pagination near the end via rank/select `offset: 980, limit: 10` on Value index (rows & ids).
+    let q_page_offset_rows = spec(json!({
+        "source": { "kind": "type", "typeName": "Item" },
+        "steps": [
+            {
+                "kind": "orderSlice",
+                "by": "field",
+                "field": "score",
+                "dir": "asc",
+                "offset": 980,
+                "limit": 10
+            }
+        ],
+        "terminal": { "kind": "rows", "fields": ["score"] }
+    }));
+    let (ans_page_off_rows, c_page_off_rows) =
+        measure(|| db.execute_query_spec(&q_page_offset_rows, ExecBudgets::default()).expect("page offset rows"));
+    assert_eq!(ans_page_off_rows.body, ans_page.body, "offset 980 rows must match keyset after 979 identically");
+    log_counts("page_near_end_offset_rows(980..990/1000)", c_page_off_rows);
+
+    let q_page_offset_ids = spec(json!({
+        "source": { "kind": "type", "typeName": "Item" },
+        "steps": [
+            {
+                "kind": "orderSlice",
+                "by": "field",
+                "field": "score",
+                "dir": "asc",
+                "offset": 980,
+                "limit": 10
+            }
+        ],
+        "terminal": { "kind": "ids" }
+    }));
+    let (ans_page_off_ids, c_page_off_ids) =
+        measure(|| db.execute_query_spec(&q_page_offset_ids, ExecBudgets::default()).expect("page offset ids"));
+    let expected_ids: Vec<String> = (980..990).map(|i| format!("item-{i:04}")).collect();
+    assert_eq!(ans_page_off_ids.body, QueryAnswerBody::Ids { ids: expected_ids });
+    log_counts("page_near_end_offset_ids(980..990/1000)", c_page_off_ids);
+
+    // 5c. Pagination near the end via rank/select `offset: 980, limit: 10` on TAG_TYPE_LIVE EntityKey(Desc).
+    let q_page_type_desc = spec(json!({
+        "source": { "kind": "type", "typeName": "Item" },
+        "steps": [
+            {
+                "kind": "orderSlice",
+                "by": "entityKey",
+                "dir": "desc",
+                "offset": 980,
+                "limit": 10
+            }
+        ],
+        "terminal": { "kind": "ids" }
+    }));
+    let (ans_page_type_desc, c_page_type_desc) =
+        measure(|| db.execute_query_spec(&q_page_type_desc, ExecBudgets::default()).expect("page type desc"));
+    assert!(matches!(&ans_page_type_desc.body, QueryAnswerBody::Ids { ids } if ids.len() == 10));
+    log_counts("page_near_end_offset_type_desc(980..990/1000)", c_page_type_desc);
 
     // 6. Indexed `Eq` count (0 row reads, 0 scans).
     let q_count_eq = spec(json!({
@@ -373,17 +432,48 @@ fn v3_read_and_watch_operation_counts_hold_invariants() {
     );
     assert!(c_flt.pages_read <= 40, "filter_and_rows pages_read: {c_flt:?}");
 
-    assert_eq!(c_page.snapshots, 1, "page_near_end snapshots: {c_page:?}");
-    assert_eq!(c_page.actor_hops, 0, "page_near_end actor_hops: {c_page:?}");
-    assert_eq!(c_page.meta_gets, 0, "page_near_end meta_gets: {c_page:?}");
-    assert!(c_page.hw_scan_rows <= 32, "page_near_end must seek O(log n + page), not walk 980 rows: {c_page:?}");
-    assert!(c_page.pages_read <= 14, "page_near_end pages_read: {c_page:?}");
-    // Covering scan currently reads 1 row header per hit for `ext_id` (0 duplicate cursor fetches;
-    // drops to 0 once per-index `ext_id`-in-posting from `docs/v3/clustering-and-covering.md` lands).
-    assert!(
-        c_page.entity_gets <= 10,
-        "covering page_near_end(10 rows) must do at most 1 header read per row (0 cursor re-reads): {c_page:?}"
+    assert_eq!(c_page.snapshots, 1, "page_near_end_keyset snapshots: {c_page:?}");
+    assert_eq!(c_page.actor_hops, 0, "page_near_end_keyset actor_hops: {c_page:?}");
+    assert_eq!(c_page.meta_gets, 0, "page_near_end_keyset meta_gets: {c_page:?}");
+    assert_eq!(
+        c_page.entity_gets, 0,
+        "covering keyset page_near_end(10 rows) with store_ext_id must read 0 entity rows: {c_page:?}"
     );
+    assert!(c_page.hw_scan_rows <= 32, "page_near_end must seek O(log n + page), not walk 980 rows: {c_page:?}");
+    assert!(c_page.pages_read <= 10, "page_near_end_keyset pages_read: {c_page:?}");
+
+    assert_eq!(c_page_off_rows.snapshots, 1, "page_near_end_offset_rows snapshots: {c_page_off_rows:?}");
+    assert_eq!(c_page_off_rows.actor_hops, 0, "page_near_end_offset_rows actor_hops: {c_page_off_rows:?}");
+    assert_eq!(c_page_off_rows.meta_gets, 0, "page_near_end_offset_rows meta_gets: {c_page_off_rows:?}");
+    assert_eq!(
+        c_page_off_rows.entity_gets, 0,
+        "page_near_end_offset_rows must read 0 entity rows: {c_page_off_rows:?}"
+    );
+    assert_eq!(c_page_off_rows.ext_id_gets, 0, "page_near_end_offset_rows must do 0 ext_id gets: {c_page_off_rows:?}");
+    assert!(
+        c_page_off_rows.hw_scan_rows <= 16,
+        "page_near_end_offset_rows must jump via rank/select O(log n + page), not walk 980 rows: {c_page_off_rows:?}"
+    );
+    assert!(c_page_off_rows.pages_read <= 10, "page_near_end_offset_rows pages_read: {c_page_off_rows:?}");
+
+    assert_eq!(c_page_off_ids.snapshots, 1, "page_near_end_offset_ids snapshots: {c_page_off_ids:?}");
+    assert_eq!(c_page_off_ids.actor_hops, 0, "page_near_end_offset_ids actor_hops: {c_page_off_ids:?}");
+    assert_eq!(c_page_off_ids.meta_gets, 0, "page_near_end_offset_ids meta_gets: {c_page_off_ids:?}");
+    assert_eq!(c_page_off_ids.entity_gets, 0, "page_near_end_offset_ids must read 0 entity rows: {c_page_off_ids:?}");
+    assert_eq!(c_page_off_ids.ext_id_gets, 0, "page_near_end_offset_ids must do 0 ext_id gets: {c_page_off_ids:?}");
+    assert!(
+        c_page_off_ids.hw_scan_rows <= 16,
+        "page_near_end_offset_ids must jump via rank/select O(log n + page): {c_page_off_ids:?}"
+    );
+    assert!(c_page_off_ids.pages_read <= 10, "page_near_end_offset_ids pages_read: {c_page_off_ids:?}");
+
+    assert_eq!(c_page_type_desc.snapshots, 1, "page_near_end_offset_type_desc snapshots: {c_page_type_desc:?}");
+    assert_eq!(c_page_type_desc.actor_hops, 0, "page_near_end_offset_type_desc actor_hops: {c_page_type_desc:?}");
+    assert!(
+        c_page_type_desc.hw_scan_rows <= 16,
+        "page_near_end_offset_type_desc must jump via rank/select O(log n + page): {c_page_type_desc:?}"
+    );
+    assert!(c_page_type_desc.pages_read <= 14, "page_near_end_offset_type_desc pages_read: {c_page_type_desc:?}");
 
     assert_eq!(c_cnt_eq.snapshots, 1, "indexed_count_eq snapshots: {c_cnt_eq:?}");
     assert_eq!(c_cnt_eq.actor_hops, 0, "indexed_count_eq actor_hops: {c_cnt_eq:?}");
@@ -413,8 +503,9 @@ fn v3_read_and_watch_operation_counts_hold_invariants() {
     assert_eq!(c_ids.snapshots, 1, "index_query_ids snapshots: {c_ids:?}");
     assert_eq!(c_ids.actor_hops, 0, "index_query_ids actor_hops: {c_ids:?}");
     assert_eq!(c_ids.meta_gets, 0, "index_query_ids meta_gets: {c_ids:?}");
-    assert!(c_ids.entity_gets <= hot_count, "index_query_ids must do at most 1 header read per hit: {c_ids:?}");
-    assert!(c_ids.pages_read <= 40, "index_query_ids pages_read: {c_ids:?}");
+    assert_eq!(c_ids.entity_gets, 0, "index_query_ids with store_ext_id must read 0 entity rows: {c_ids:?}");
+    assert_eq!(c_ids.ext_id_gets, 0, "index_query_ids with store_ext_id must do 0 ext_id gets: {c_ids:?}");
+    assert!(c_ids.pages_read <= 6, "index_query_ids pages_read must be O(log n + hits): {c_ids:?}");
 
     assert_eq!(c_thread_ro.snapshots, 1, "thread_open in read_scoped must open 1 snapshot: {c_thread_ro:?}");
     assert_eq!(c_thread_ro.actor_hops, 0, "thread_open in read_scoped must do 0 actor hops: {c_thread_ro:?}");
@@ -797,6 +888,146 @@ fn whole_thread_open_three_queries_single_snapshot_zero_hops_baseline() {
     assert_eq!(c_whole.actor_hops, 0, "whole thread open via read_scoped must do 0 actor hops: {c_whole:?}");
     assert!(c_whole.pages_read <= 180, "whole thread open baseline tree pages_read regression guard: {c_whole:?}");
     assert!(c_whole.entity_gets <= 420, "whole thread open baseline entity_gets regression guard: {c_whole:?}");
+
+    db.close().expect("close");
+}
+
+#[test]
+fn posting_ext_id_opt_out_rename_type_rewrite_ids_and_order_offset_counts() {
+    let _serial = COUNT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(dir.path(), OpenOptions::default()).expect("open");
+    let schema: Schema = serde_json::from_value(json!({
+        "types": {
+            "Item": {
+                "fields": {
+                    "tag": { "type": "string" },
+                    "label": { "type": "string" },
+                    "code": { "type": "string" }
+                },
+                "indexes": {
+                    "by_tag_no_ext": { "kind": "value", "fields": ["tag"], "storeExtId": false },
+                    "by_code_uniq": { "kind": "value", "fields": ["code"], "unique": true },
+                    "by_label_ord": { "kind": "order", "field": "label", "locale": "en" }
+                }
+            }
+        }
+    }))
+    .expect("schema");
+    db.set_schema(&schema).expect("set_schema");
+
+    // Include a 3-way >240 B cut-key tie group right around offset 185 to test Hardwood's
+    // rank/select cut-tie backup loop!
+    let long_prefix = "z".repeat(260);
+    let mut ops = Vec::with_capacity(200);
+    for i in 0..200usize {
+        let label = if (184..=186).contains(&i) { format!("{long_prefix}-{}", 186 - i) } else { format!("lbl-{i:04}") };
+        ops.push(WireOp::Create {
+            type_name: "Item".into(),
+            external_id: Some(format!("Item-{i:04}")),
+            fields: vec![
+                ("tag".into(), CanonicalValue::String(if i % 10 == 0 { "hot".into() } else { "cold".into() })),
+                ("label".into(), CanonicalValue::String(label)),
+                ("code".into(), CanonicalValue::String(format!("code-{i:04}"))),
+            ],
+        });
+    }
+    db.execute_batch(&ops).expect("seed");
+    let _ = db.stats().expect("warm");
+
+    // 1. `storeExtId: false` opt-out: `ids()` falls back cleanly to primary headers (`entity_gets == 20`),
+    //    and `db.check(None)` verifies exact on-disk parity.
+    let q_opt_out = spec(json!({
+        "source": { "kind": "type", "typeName": "Item" },
+        "steps": [{ "kind": "filter", "expr": { "op": "eq", "field": "tag", "value": "hot" } }],
+        "terminal": { "kind": "ids" }
+    }));
+    let (ans_opt_out, c_opt_out) =
+        measure(|| db.execute_query_spec(&q_opt_out, ExecBudgets::default()).expect("opt-out ids"));
+    let hot_ids = match ans_opt_out.body {
+        QueryAnswerBody::Ids { ids } => ids,
+        other => panic!("expected Ids, got {other:?}"),
+    };
+    assert_eq!(hot_ids.len(), 20);
+    assert!(hot_ids.iter().all(|id| id.starts_with("Item-")));
+    assert_eq!(c_opt_out.entity_gets, 20, "storeExtId:false must fall back to primary headers: {c_opt_out:?}");
+
+    // 2. Order index offset pagination near the end (`offset: 185, limit: 10`): O(log n + page) & 0 ext_id gets.
+    let q_ord_off = spec(json!({
+        "source": { "kind": "type", "typeName": "Item" },
+        "steps": [{ "kind": "orderSlice", "by": "field", "field": "label", "dir": "asc", "locale": "en", "offset": 185, "limit": 10 }],
+        "terminal": { "kind": "ids" }
+    }));
+    let (ans_ord_off, c_ord_off) =
+        measure(|| db.execute_query_spec(&q_ord_off, ExecBudgets::default()).expect("order offset"));
+    let ord_ids = match ans_ord_off.body {
+        QueryAnswerBody::Ids { ids } => ids,
+        other => panic!("expected Ids, got {other:?}"),
+    };
+    assert_eq!(ord_ids.len(), 10);
+    assert_eq!(c_ord_off.snapshots, 1, "order offset snapshots: {c_ord_off:?}");
+    assert_eq!(c_ord_off.actor_hops, 0, "order offset actor_hops: {c_ord_off:?}");
+    assert_eq!(c_ord_off.ext_id_gets, 0, "order offset must do 0 ext_id gets: {c_ord_off:?}");
+    // `compute_next_cursor` reads 1 boundary field for the lossy ICU sort key (`entity_gets <= 1`).
+    assert!(c_ord_off.entity_gets <= 1, "order offset must read at most 1 cursor boundary row: {c_ord_off:?}");
+    assert!(c_ord_off.hw_scan_rows <= 16, "order offset must jump O(log n + page), not walk 185 rows: {c_ord_off:?}");
+
+    // 2b. Cut-key tie group (>240 B) straddling `offset: 198, limit: 2` (the 3 `z*260-{0,1,2}` rows sit at 197, 198, 199!):
+    let q_ord_cut = spec(json!({
+        "source": { "kind": "type", "typeName": "Item" },
+        "steps": [{ "kind": "orderSlice", "by": "field", "field": "label", "dir": "asc", "locale": "en", "offset": 198, "limit": 2 }],
+        "terminal": { "kind": "ids" }
+    }));
+    let ans_cut = db.execute_query_spec(&q_ord_cut, ExecBudgets::default()).expect("order cut-tie offset");
+    assert_eq!(
+        ans_cut.body,
+        QueryAnswerBody::Ids { ids: vec!["Item-0185".into(), "Item-0184".into()] },
+        "rank/select cut-tie backup must resolve full ICU order across >240 B ties"
+    );
+
+    // 3. Combining `offset` with keyset `afterId` is rejected cleanly with InvalidArgument.
+    let q_bad_combo = spec(json!({
+        "source": { "kind": "type", "typeName": "Item" },
+        "steps": [{ "kind": "orderSlice", "by": "field", "field": "code", "dir": "asc", "offset": 5, "afterId": hot_ids[0], "limit": 5 }],
+        "terminal": { "kind": "ids" }
+    }));
+    let err = db.execute_query_spec(&q_bad_combo, ExecBudgets::default()).unwrap_err();
+    assert_eq!(err.code, elmdb::ErrorCode::InvalidArgument);
+
+    // 4. `rename_type("Item", "Thing", rewrite_ids: true)` updates stored `ext_id`s in BOTH Value (unique)
+    //    and Order indexes atomically, so `ids()` returns new `Thing-` IDs with 0 entity_gets AND `check()` is clean!
+    db.rename_type("Item", "Thing", true).expect("rename_type with rewrite_ids");
+    let chk = db.check(None).expect("check after rename_type");
+    assert!(chk.is_clean(), "check after rename_type(rewrite_ids=true) must be clean: {chk:?}");
+
+    let q_after_rename_val = spec(json!({
+        "source": { "kind": "type", "typeName": "Thing" },
+        "steps": [{ "kind": "filter", "expr": { "op": "eq", "field": "code", "value": "code-0042" } }],
+        "terminal": { "kind": "ids" }
+    }));
+    let (ans_val, c_val) =
+        measure(|| db.execute_query_spec(&q_after_rename_val, ExecBudgets::default()).expect("post-rename val ids"));
+    let val_ids = match ans_val.body {
+        QueryAnswerBody::Ids { ids } => ids,
+        other => panic!("expected Ids, got {other:?}"),
+    };
+    assert_eq!(val_ids, vec!["Thing-0042"]);
+    assert_eq!(c_val.entity_gets, 0, "post-rename Value ids() must read 0 entity rows: {c_val:?}");
+
+    let q_after_rename_ord = spec(json!({
+        "source": { "kind": "type", "typeName": "Thing" },
+        "steps": [{ "kind": "orderSlice", "by": "field", "field": "label", "dir": "asc", "locale": "en", "offset": 190, "limit": 5 }],
+        "terminal": { "kind": "ids" }
+    }));
+    let (ans_ord, c_ord2) =
+        measure(|| db.execute_query_spec(&q_after_rename_ord, ExecBudgets::default()).expect("post-rename ord ids"));
+    let ord_ids_after = match ans_ord.body {
+        QueryAnswerBody::Ids { ids } => ids,
+        other => panic!("expected Ids, got {other:?}"),
+    };
+    assert_eq!(ord_ids_after.len(), 5);
+    assert!(ord_ids_after.iter().all(|id| id.starts_with("Thing-")));
+    assert!(c_ord2.entity_gets <= 1, "post-rename Order ids() must read at most 1 boundary row: {c_ord2:?}");
 
     db.close().expect("close");
 }
