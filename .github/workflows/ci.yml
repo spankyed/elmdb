@@ -141,6 +141,7 @@ jobs:
       - run: cargo xtask check-exact
       - run: cargo xtask check-diagnostics-off
       - run: cargo xtask check-failpoints-off
+      - run: cargo xtask check-op-counts-off
       - run: cargo xtask check-leiden-serial
       - run: cargo xtask check-sync
       - run: cargo xtask check-commits

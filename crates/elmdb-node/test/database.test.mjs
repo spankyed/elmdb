@@ -925,7 +925,7 @@ test('zero-hop read() and transact({ readOnly: true }) share one snapshot and re
 
   // 1. db.read() runs multiple reads in one zero-hop snapshot and supports nested db.read().
   const out = db.read(() => {
-    assert.equal(db.inUnit(), true);
+    assert.equal(db.inUnit(), false);
     const seq1 = db.lastCommit();
     const r1 = db.get('i1');
     const title2 = db.getField('i2', 'title');
@@ -965,4 +965,83 @@ test('zero-hop read() and transact({ readOnly: true }) share one snapshot and re
   t.after(() => roDb.close());
   const roVal = roDb.read(() => roDb.get('i1').fields.title);
   assert.equal(roVal, 'alpha');
+});
+
+test('PR #328 review regressions: H4, H5, H6, and C5 in Node binding', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-node-pr328-reg-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const db = Database.open(dir, {
+    durability: 'unsafe',
+    schema: {
+      types: {
+        Item: { fields: { title: { type: 'string' } }, indexes: {} },
+      },
+      relations: {},
+    },
+  });
+  t.after(() => db.close());
+
+  db.executeWireBatch(buildWireBatch((b) => {
+    b.create('Item', { title: 'v1' }, 'i1');
+  }));
+  const head = db.lastCommit();
+
+  // H5: db.inUnit() must stay false inside db.read() (matches Rust Database::in_unit() & @elmdb/ears isInWriteTxn()).
+  db.read(() => {
+    assert.equal(db.inUnit(), false, 'inUnit() must be false inside db.read()');
+    // C5: maintenance & cursor mutators must fail fast with READ_ONLY inside db.read().
+    assert.throws(() => db.resetCursor('c1'), (e) => e.code === 'READ_ONLY');
+    assert.throws(() => db.rebuild(), (e) => e.code === 'READ_ONLY');
+    assert.throws(() => db.flush(), (e) => e.code === 'READ_ONLY');
+    assert.throws(() => db.close(), (e) => e.code === 'READ_ONLY');
+  });
+
+  // H4: nested db.read() inside dirty db.transact() must see committed reads_from_seq, not uncommitted commit_seq.
+  db.transact(() => {
+    db.executeWireBatch(buildWireBatch((b) => {
+      b.create('Item', { title: 'v2' }, 'i2');
+    }));
+    const readSeq = db.read(() => db.lastCommit());
+    assert.equal(readSeq, head, 'nested db.read() inside dirty transact() must see committed head');
+  });
+
+  // H4 (Unsafe durability): transactWithReceipt({ readOnly: true }) in Unsafe mode must report durable: false.
+  db.sync();
+  const roReceipt = db.transactWithReceipt(() => db.get('i1').fields.title, { readOnly: true });
+  assert.equal(roReceipt.durable, false, 'Unsafe mode readOnly receipt must match transact_scoped_receipt (durable: false)');
+
+  // H6: getSchema() and changedSince() inside db.read() must see the pinned snapshot, not concurrent commits on another handle.
+  const writer2 = Database.open(dir, { durability: 'unsafe' });
+  t.after(() => writer2.close());
+  const pinnedSeq = db.lastCommit();
+  db.read(() => {
+    const schemaBefore = db.getSchema();
+    // Commit a schema change + new entity on a second handle while db.read() holds its snapshot.
+    writer2.declareSchema({
+      types: {
+        Item: { fields: { title: { type: 'string' }, extra: { type: 'string', optional: true } }, indexes: {} },
+      },
+      relations: {},
+    });
+    writer2.executeWireBatch(buildWireBatch((b) => {
+      b.create('Item', { title: 'concurrent', extra: 'yes' }, 'i3');
+    }));
+
+    const schemaDuring = db.getSchema();
+    assert.deepEqual(schemaDuring.types.Item.fields, schemaBefore.types.Item.fields, 'getSchema() inside db.read() must see pinned snapshot');
+    assert.equal(db.get('i3'), null, 'get() inside db.read() must see pinned snapshot');
+    const changed = db.changedSince(['Item'], { sequence: pinnedSeq }, 100);
+    assert.equal(changed.ids.length, 0, 'changedSince() inside db.read() must see pinned snapshot');
+    assert.equal(db.readCursorRaw('c1'), null, 'readCursorRaw() inside db.read() must see pinned snapshot');
+  });
+
+  // Thrown error inside db.read() unwinds ActiveReadViewGuard cleanly and preserves exact thrown error.
+  const sentinel = new Error('user boom');
+  assert.throws(() => db.read(() => { throw sentinel; }), (err) => err === sentinel);
+  // After unwind, normal writes work again.
+  db.executeWireBatch(buildWireBatch((b) => {
+    b.create('Item', { title: 'after-throw' }, 'i4');
+  }));
+  assert.equal(db.get('i4').fields.title, 'after-throw');
 });

@@ -57,6 +57,7 @@ pub enum ErrorCode {
     DataReplaced = 46,
     WriteConflict = 47,
     CursorMoved = 48,
+    SnapshotExpired = 49,
 }
 
 impl ErrorCode {
@@ -109,6 +110,7 @@ impl ErrorCode {
         Self::DataReplaced,
         Self::WriteConflict,
         Self::CursorMoved,
+        Self::SnapshotExpired,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -161,6 +163,7 @@ impl ErrorCode {
             Self::DataReplaced => "DATA_REPLACED",
             Self::WriteConflict => "WRITE_CONFLICT",
             Self::CursorMoved => "CURSOR_MOVED",
+            Self::SnapshotExpired => "SNAPSHOT_EXPIRED",
         }
     }
 
@@ -234,6 +237,7 @@ impl From<StorageError> for ElmdbError {
             StorageError::Closed => ErrorCode::Closed,
             StorageError::Poisoned(_) => ErrorCode::Poisoned,
             StorageError::DurabilityFailed(_) => ErrorCode::DurabilityFailed,
+            StorageError::SnapshotExpired(_) => ErrorCode::SnapshotExpired,
             StorageError::Io(_) => ErrorCode::Io,
             StorageError::MapResized
             | StorageError::InvalidSubDb { .. }

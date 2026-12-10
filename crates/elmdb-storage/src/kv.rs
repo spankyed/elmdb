@@ -310,13 +310,24 @@ pub trait KvStore: Send + Sync {
 
     fn begin_read(&self) -> Result<Self::RoTxn<'_>, StorageError>;
 
-    /// Executes `f` inside a single read snapshot directly on the calling thread without per-call
-    /// actor-thread channel hops (on `HardwoodKvStore`, uses a per-thread long-lived `hardwood::Db`
-    /// reader aligned with hardwood R1 `#270`).
+    /// Executes `f` inside a single read snapshot directly on the owner thread without per-call
+    /// actor-thread channel hops (on `HardwoodKvStore`, uses an expirable `db.read()` slot so
+    /// ordinary reads do not pin free space).
     fn with_read<R, E, F>(&self, f: F) -> Result<R, E>
     where
         E: From<StorageError>,
         F: for<'a> FnOnce(&Self::DirectRoTxn<'a>) -> Result<R, E>;
+
+    /// Executes `f` inside a kept read snapshot (`hardwood::Db::read_kept`) that cannot be
+    /// expired by concurrent writers. Reserved for long-running maintenance scans (`dump`,
+    /// `visit_primary`, `check`, `backup`) because a kept slot holds back free-space reclamation.
+    fn with_read_kept<R, E, F>(&self, f: F) -> Result<R, E>
+    where
+        E: From<StorageError>,
+        F: for<'a> FnOnce(&Self::DirectRoTxn<'a>) -> Result<R, E>,
+    {
+        self.with_read(f)
+    }
 
     /// Returns `true` when this backend provides native crash-safe journaled durability and
     /// recovery (Hardwood), bypassing `DurabilityGate`'s LMDB `synced.v2` sidecar and durable pin.

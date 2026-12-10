@@ -50,6 +50,9 @@ pub enum StorageError {
     #[error("invalid storage state: {0}")]
     InvalidState(String),
 
+    #[error("read snapshot expired before completing: {0}")]
+    SnapshotExpired(String),
+
     #[error("storage corruption detected: {0}")]
     Corrupted(String),
 

@@ -2274,7 +2274,10 @@ impl Database {
     #[napi(ts_return_type = "Schema")]
     pub fn get_schema(&self, env: Env) -> Result<Unknown<'static>, Code> {
         self.health.guarded("Database.getSchema", || {
-            let schema = self.inner.schema().map_err(to_js)?;
+            let schema = match self.with_active_read_view(|view| Arc::clone(view.schema())) {
+                Some(s) => s,
+                None => self.inner.schema().map_err(to_js)?,
+            };
             let proto = elmdb::protocol::compiled_to_protocol_schema(&schema, false);
             to_js_json(&env, &proto)
         })
@@ -2481,33 +2484,36 @@ impl Database {
 
             if read_only_opt {
                 let db_key = self.read_view_key();
-                let outcome: std::result::Result<(Unknown<'static>, u64), ElmdbError> = if let Some(res) = self
+                let outcome: std::result::Result<(Unknown<'static>, u64, bool), ElmdbError> = if let Some(res) = self
                     .with_active_read_view(|view| {
                         let read_seq = view.read_seq();
                         let val =
                             self.invoke_sync_js_callback(label, raw_env, raw_fn, &mut thrown_raw_exc, &mut thrown_js)?;
-                        Ok((val, read_seq))
+                        let durable = if with_receipt { self.inner.is_read_seq_durable(read_seq)? } else { false };
+                        Ok((val, read_seq, durable))
                     }) {
                     res
+                } else if with_receipt {
+                    self.inner
+                        .read_scoped_receipt(|view| {
+                            let _guard = ActiveReadViewGuard::push(db_key, view);
+                            self.invoke_sync_js_callback(label, raw_env, raw_fn, &mut thrown_raw_exc, &mut thrown_js)
+                        })
+                        .map(|r| (r.value, r.read_seq, r.durable))
                 } else {
                     self.inner.read_scoped(|view| {
                         let _guard = ActiveReadViewGuard::push(db_key, view);
                         let read_seq = view.read_seq();
                         let val =
                             self.invoke_sync_js_callback(label, raw_env, raw_fn, &mut thrown_raw_exc, &mut thrown_js)?;
-                        Ok((val, read_seq))
+                        Ok((val, read_seq, false))
                     })
                 };
                 return match outcome {
-                    Ok((value, read_seq)) => {
+                    Ok((value, read_seq, durable)) => {
                         if !with_receipt {
                             return Ok(value);
                         }
-                        let durable = if read_seq == 0 {
-                            true
-                        } else {
-                            self.inner.durable(read_seq).map(|d| d == elmdb::Durability::Durable).unwrap_or(false)
-                        };
                         let obj = raw_obj(raw_env)?;
                         set_own_prop_utf8(raw_env, obj, "value", value.raw())?;
                         set_own_prop_utf8(raw_env, obj, "seq", raw_null(raw_env)?)?;
@@ -2594,10 +2600,10 @@ impl Database {
         })
     }
 
-    /// Returns `true` when currently inside an active `transact()`, `read()`, or `beforeCommit` unit on this handle.
+    /// Returns `true` when currently inside an active `transact()` or `beforeCommit` write unit on this handle.
     #[napi]
     pub fn in_unit(&self) -> Result<bool, Code> {
-        self.health.guarded("Database.inUnit", || Ok(self.inner.in_unit() || self.has_active_read_view()))
+        self.health.guarded("Database.inUnit", || Ok(self.inner.in_unit()))
     }
 
     /// Returns the newest committed sequence number in O(1) without computing full `DatabaseStats`.
@@ -2704,6 +2710,7 @@ impl Database {
         callback: Function<serde_json::Value, Unknown<'static>>,
     ) -> Result<f64, Code> {
         self.health.guarded("Database.registerBeforeCommit", || {
+            self.forbid_inside_read_view("registerBeforeCommit")?;
             ensure_js_hook_env_cleanup(&env)?;
             let schema = self.inner.schema().map_err(to_js)?;
             let wants = match type_names {
@@ -2997,6 +3004,7 @@ impl Database {
         now_ms: Option<f64>,
     ) -> Result<WatchRegistration, Code> {
         self.health.guarded("Database.registerWatch", || {
+            self.forbid_inside_read_view("registerWatch")?;
             let parsed = parse_query_spec_js(&env, spec)?;
             let pol = parse_watch_policy(policy)?;
             let now = whole("nowMs", now_ms, 0.0)?.unwrap_or_else(now_unix_ms);
@@ -3016,6 +3024,7 @@ impl Database {
         cost_ms: Option<f64>,
     ) -> Result<WatchRerun, Code> {
         self.health.guarded("Database.rerunWatch", || {
+            self.forbid_inside_read_view("rerunWatch")?;
             let id = WatchId(whole("watchId", Some(watch_id), 1.0)?.expect("present"));
             let parsed = parse_query_spec_js(&env, spec)?;
             let now = whole("nowMs", now_ms, 0.0)?.unwrap_or_else(now_unix_ms);
@@ -3037,6 +3046,7 @@ impl Database {
     #[napi]
     pub fn catch_up_cross_process(&self, now_ms: Option<f64>) -> Result<Vec<f64>, Code> {
         self.health.guarded("Database.catchUpCrossProcess", || {
+            self.forbid_inside_read_view("catchUpCrossProcess")?;
             let now = whole("nowMs", now_ms, 0.0)?.unwrap_or_else(now_unix_ms);
             let dirty = self.inner.catch_up_cross_process(now).map_err(to_js)?;
             Ok(dirty.into_iter().map(|id| id.0 as f64).collect())
@@ -3104,6 +3114,7 @@ impl Database {
     #[napi]
     pub fn stop_watches(&self) -> Result<(), Code> {
         self.health.unrefused("Database.stopWatches", || {
+            self.forbid_inside_read_view("stopWatches")?;
             self.inner.stop_watches();
             Ok(())
         })
@@ -3116,6 +3127,7 @@ impl Database {
     #[napi]
     pub fn drive_background_work(&self, max_entities: Option<f64>) -> Result<bool, Code> {
         self.health.guarded("Database.driveBackgroundWork", || {
+            self.forbid_inside_read_view("driveBackgroundWork")?;
             let max = whole("maxEntities", max_entities, 1.0)?.unwrap_or(1024) as usize;
             self.inner.drive_background_work(max).map_err(to_js)
         })
@@ -3123,12 +3135,16 @@ impl Database {
 
     #[napi]
     pub fn sync(&self) -> Result<(), Code> {
-        self.health.guarded("Database.sync", || self.inner.sync().map_err(to_js))
+        self.health.guarded("Database.sync", || {
+            self.forbid_inside_read_view("sync")?;
+            self.inner.sync().map_err(to_js)
+        })
     }
 
     #[napi(ts_return_type = "Promise<void>")]
     pub fn sync_async(&self) -> Result<AsyncTask<Job<(), ()>>, Code> {
         self.health.guarded("Database.syncAsync", || {
+            self.forbid_inside_read_view("syncAsync")?;
             Ok(AsyncTask::new(Job::new(
                 self.inner.again(),
                 self.health.clone(),
@@ -3141,12 +3157,16 @@ impl Database {
 
     #[napi]
     pub fn flush(&self) -> Result<(), Code> {
-        self.health.guarded("Database.flush", || self.inner.flush().map_err(to_js))
+        self.health.guarded("Database.flush", || {
+            self.forbid_inside_read_view("flush")?;
+            self.inner.flush().map_err(to_js)
+        })
     }
 
     #[napi(ts_return_type = "Promise<void>")]
     pub fn flush_async(&self) -> Result<AsyncTask<Job<(), ()>>, Code> {
         self.health.guarded("Database.flushAsync", || {
+            self.forbid_inside_read_view("flushAsync")?;
             Ok(AsyncTask::new(Job::new(
                 self.inner.again(),
                 self.health.clone(),
@@ -3164,6 +3184,7 @@ impl Database {
         #[napi(ts_arg_type = "string | null | undefined")] index_name: Option<napi::JsString<'_>>,
     ) -> Result<Unknown<'static>, Code> {
         self.health.guarded("Database.check", || {
+            self.forbid_inside_read_view("check")?;
             let index_name = strict_opt_str(index_name)?;
             let rep = self.inner.check(index_name.as_deref()).map_err(to_js)?;
             to_js_json(&env, &rep)
@@ -3176,6 +3197,7 @@ impl Database {
         #[napi(ts_arg_type = "string | null | undefined")] index_name: Option<napi::JsString<'_>>,
     ) -> Result<AsyncTask<Job<serde_json::Value, Unknown<'static>>>, Code> {
         self.health.guarded("Database.checkAsync", || {
+            self.forbid_inside_read_view("checkAsync")?;
             let index_name = strict_opt_str(index_name)?;
             Ok(AsyncTask::new(Job::new(
                 self.inner.again(),
@@ -3197,6 +3219,7 @@ impl Database {
         #[napi(ts_arg_type = "string | null | undefined")] index_name: Option<napi::JsString<'_>>,
     ) -> Result<(), Code> {
         self.health.guarded("Database.rebuild", || {
+            self.forbid_inside_read_view("rebuild")?;
             let index_name = strict_opt_str(index_name)?;
             self.inner.rebuild(index_name.as_deref()).map_err(to_js)
         })
@@ -3208,6 +3231,7 @@ impl Database {
         #[napi(ts_arg_type = "string | null | undefined")] index_name: Option<napi::JsString<'_>>,
     ) -> Result<AsyncTask<Job<(), ()>>, Code> {
         self.health.guarded("Database.rebuildAsync", || {
+            self.forbid_inside_read_view("rebuildAsync")?;
             let index_name = strict_opt_str(index_name)?;
             Ok(AsyncTask::new(Job::new(
                 self.inner.again(),
@@ -3222,6 +3246,7 @@ impl Database {
     #[napi(ts_return_type = "DatabaseStats")]
     pub fn stats(&self, env: Env) -> Result<Unknown<'static>, Code> {
         self.health.guarded("Database.stats", || {
+            self.forbid_inside_read_view("stats")?;
             let st = self.inner.stats().map_err(to_js)?;
             to_js_json(&env, &st)
         })
@@ -3230,6 +3255,7 @@ impl Database {
     #[napi(ts_return_type = "Array<IndexStatus>")]
     pub fn index_status(&self, env: Env) -> Result<Unknown<'static>, Code> {
         self.health.guarded("Database.indexStatus", || {
+            self.forbid_inside_read_view("indexStatus")?;
             let st = self.inner.index_status().map_err(to_js)?;
             to_js_json(&env, &st)
         })
@@ -3242,6 +3268,7 @@ impl Database {
         overwrite_backup: Option<bool>,
     ) -> Result<(), Code> {
         self.health.guarded("Database.backup", || {
+            self.forbid_inside_read_view("backup")?;
             let target_dir = strict_str(target_dir)?;
             let mode = if overwrite_backup.unwrap_or(false) { BackupInto::Backups } else { BackupInto::New };
             self.inner.backup_into(&target_dir, mode).map_err(to_js)
@@ -3255,6 +3282,7 @@ impl Database {
         overwrite_backup: Option<bool>,
     ) -> Result<AsyncTask<Job<(), ()>>, Code> {
         self.health.guarded("Database.backupAsync", || {
+            self.forbid_inside_read_view("backupAsync")?;
             let target_dir = strict_str(target_dir)?;
             let mode = if overwrite_backup.unwrap_or(false) { BackupInto::Backups } else { BackupInto::New };
             Ok(AsyncTask::new(Job::new(
@@ -3274,6 +3302,7 @@ impl Database {
         #[napi(ts_arg_type = "string")] target_file: napi::JsString<'_>,
     ) -> Result<Unknown<'static>, Code> {
         self.health.guarded("Database.dump", || {
+            self.forbid_inside_read_view("dump")?;
             let target_file = strict_str(target_file)?;
             let rep = elmdb::dump::dump(&self.inner, &target_file).map_err(to_js)?;
             to_js_json(&env, &rep)
@@ -3287,6 +3316,7 @@ impl Database {
     #[napi(ts_return_type = "'durable' | 'not_yet' | 'lost'")]
     pub fn durable(&self, seq: f64) -> Result<String, Code> {
         self.health.guarded("Database.durable", || {
+            self.forbid_inside_read_view("durable")?;
             let seq = whole("seq", Some(seq), 0.0)?.expect("present");
             let state = self.inner.durable(seq).map_err(to_js)?;
             Ok(match state {
@@ -3333,6 +3363,7 @@ impl Database {
     #[napi]
     pub fn replace_with(&self, #[napi(ts_arg_type = "string")] source_dir: napi::JsString<'_>) -> Result<(), Code> {
         self.health.guarded("Database.replaceWith", || {
+            self.forbid_inside_read_view("replaceWith")?;
             let dir = strict_str(source_dir)?;
             self.inner.replace_with(&dir).map_err(to_js)
         })
@@ -3340,25 +3371,35 @@ impl Database {
 
     #[napi]
     pub fn clear(&self) -> Result<(), Code> {
-        self.health.guarded("Database.clear", || self.inner.clear().map_err(to_js))
+        self.health.guarded("Database.clear", || {
+            self.forbid_inside_read_view("clear")?;
+            self.inner.clear().map_err(to_js)
+        })
     }
 
     #[napi]
     pub fn reset(&self) -> Result<(), Code> {
-        self.health.guarded("Database.reset", || self.inner.reset().map_err(to_js))
+        self.health.guarded("Database.reset", || {
+            self.forbid_inside_read_view("reset")?;
+            self.inner.reset().map_err(to_js)
+        })
     }
 
     #[napi]
     pub fn replaced_elsewhere(&self) -> Result<Option<f64>, Code> {
-        self.health.guarded("Database.replacedElsewhere", || match self.inner.replaced_elsewhere().map_err(to_js)? {
-            Some(epoch) => Ok(Some(js_safe_seq_f64(epoch).map_err(to_js)?)),
-            None => Ok(None),
+        self.health.guarded("Database.replacedElsewhere", || {
+            self.forbid_inside_read_view("replacedElsewhere")?;
+            match self.inner.replaced_elsewhere().map_err(to_js)? {
+                Some(epoch) => Ok(Some(js_safe_seq_f64(epoch).map_err(to_js)?)),
+                None => Ok(None),
+            }
         })
     }
 
     #[napi]
     pub fn adopt_replacement(&self, epoch: f64) -> Result<bool, Code> {
         self.health.guarded("Database.adoptReplacement", || {
+            self.forbid_inside_read_view("adoptReplacement")?;
             let epoch = whole("epoch", Some(epoch), 0.0)?.expect("present");
             self.inner.adopt_replacement(epoch).map_err(to_js)
         })
@@ -3391,7 +3432,10 @@ impl Database {
             let pos_val = js_to_strict_json(env.raw(), position.raw(), 0, &mut budget)?;
             let pos = parse_changed_position(&pos_val)?;
             let refs: Vec<&str> = type_names.iter().map(String::as_str).collect();
-            let page = self.inner.changed_since(&refs, &pos, limit).map_err(to_js)?;
+            let page = match self.with_active_read_view(|view| view.changed_since(&refs, &pos, limit)) {
+                Some(res) => res.map_err(to_js)?,
+                None => self.inner.changed_since(&refs, &pos, limit).map_err(to_js)?,
+            };
             let seqs: Vec<f64> = page
                 .sequences
                 .iter()
@@ -3430,7 +3474,11 @@ impl Database {
     ) -> Result<Unknown<'static>, Code> {
         self.health.guarded("Database.readCursorRaw", || {
             let name = strict_str(name)?;
-            let Some(cur) = self.inner.read_cursor(&name).map_err(to_js)? else {
+            let cur_opt = match self.with_active_read_view(|view| view.read_cursor(&name)) {
+                Some(res) => res.map_err(to_js)?,
+                None => self.inner.read_cursor(&name).map_err(to_js)?,
+            };
+            let Some(cur) = cur_opt else {
                 return to_js_json(&env, &serde_json::Value::Null);
             };
             let val = serialize_stored_cursor(&cur)?;
@@ -3453,6 +3501,7 @@ impl Database {
         spec: Unknown<'_>,
     ) -> Result<Unknown<'static>, Code> {
         self.health.guarded("Database.advanceCursorRaw", || {
+            self.forbid_inside_read_view("advanceCursorRaw")?;
             let name = strict_str(name)?;
             let expected = match (expected_native_pin, expected_rev) {
                 (Some(pin_f), Some(rev_f)) => {
@@ -3482,6 +3531,7 @@ impl Database {
     #[napi]
     pub fn reset_cursor(&self, #[napi(ts_arg_type = "string")] name: napi::JsString<'_>) -> Result<bool, Code> {
         self.health.guarded("Database.resetCursor", || {
+            self.forbid_inside_read_view("resetCursor")?;
             let name = strict_str(name)?;
             self.inner.reset_cursor(&name).map_err(to_js)
         })
@@ -3493,6 +3543,7 @@ impl Database {
         #[napi(ts_arg_type = "() => void")] callback: Function<'_, (), ()>,
     ) -> Result<f64, Code> {
         self.health.guarded("Database.registerFoundElsewhere", || {
+            self.forbid_inside_read_view("registerFoundElsewhere")?;
             // Build a weak (unref'd) TSFN so an active `onFoundElsewhere` listener never keeps
             // Node.js's event loop alive on natural process exit (`exit.test.mjs`).
             let tsfn: ThreadsafeFunction<(), (), (), Status, false, true> = callback
@@ -3523,15 +3574,20 @@ impl Database {
 
     #[napi]
     pub fn changed_elsewhere(&self) -> Result<bool, Code> {
-        self.health.guarded("Database.changedElsewhere", || self.inner.changed_elsewhere().map_err(to_js))
+        self.health.guarded("Database.changedElsewhere", || {
+            self.forbid_inside_read_view("changedElsewhere")?;
+            self.inner.changed_elsewhere().map_err(to_js)
+        })
     }
 
     #[napi]
     pub fn close(&self) -> Result<(), Code> {
         self.health.unrefused("Database.close", || {
+            self.forbid_inside_read_view("close")?;
             let close_res = self.inner.close();
-            let rejected_in_txn = matches!(&close_res, Err(e) if e.code == ErrorCode::InvalidArgument);
-            if !rejected_in_txn {
+            let rejected_in_scope =
+                matches!(&close_res, Err(e) if matches!(e.code, ErrorCode::InvalidArgument | ErrorCode::ReadOnly));
+            if !rejected_in_scope {
                 let subs = std::mem::take(&mut *self.found_elsewhere_subs.borrow_mut());
                 for id in subs {
                     let _ = self.inner.off_found_elsewhere(id);

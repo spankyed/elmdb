@@ -1362,4 +1362,46 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
       hIds.stop();
     }
   });
+
+  it('PR #328 H5: engine.read() and transact({ readOnly: true }) never mutate write-unit state or cursor savepoints', () => {
+    const handle = temps.open({ schema: baseSchema });
+    const engine = createEarsEngine({ database: handle.database });
+    engine.create('Task', { title: 'Seed', done: false }, 't1');
+
+    // 1. engine.read() does not set db.inUnit() and works with read-only snapshot reads.
+    const title = engine.read(() => {
+      expect(handle.database.inUnit()).toBe(false);
+      expect(() => engine.create('Task', { title: 'Nope', done: false }, 't-bad')).toThrowError(
+        expect.objectContaining({ code: 'READ_ONLY' }),
+      );
+      return engine.get('t1')?.fields['title'];
+    });
+    expect(title).toBe('Seed');
+
+    // 2. engine.transact({ readOnly: true }) and transactWithReceipt({ readOnly: true }) stay read-only.
+    const roReceipt = engine.transactWithReceipt(
+      () => {
+        expect(handle.database.inUnit()).toBe(false);
+        return engine.get('t1')?.fields['title'];
+      },
+      { readOnly: true },
+    );
+    expect(roReceipt.value).toBe('Seed');
+    expect(roReceipt.seq).toBeNull();
+    expect(roReceipt.readSeq).toBeGreaterThan(0);
+
+    // 3. Throwing inside engine.read() nested inside a writable engine.transact() must NOT corrupt
+    //    the outer write transaction's cursor tracking or savepoint depth.
+    engine.transact(() => {
+      const tok = engine.admin.cursor('proj-h5');
+      expect(() =>
+        engine.read(() => {
+          throw new Error('read-scope-abort');
+        }),
+      ).toThrow('read-scope-abort');
+      // Outer cursor token must still be valid and advanceable in the outer write transaction!
+      engine.admin.advanceCursor(tok, { position: 'thisCommit', version: 1 });
+    });
+    expect(engine.admin.cursor('proj-h5').value?.version).toBe(1);
+  });
 });
