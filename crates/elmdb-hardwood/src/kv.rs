@@ -640,6 +640,27 @@ impl KvRead for HardwoodSnapTxn<'_> {
         }
     }
 
+    fn scan_range_bounded(
+        &self,
+        db: SubDbHandle,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Option<Vec<elmdb_storage::OwnedKvEntry>>, StorageError> {
+        let (tree, flags) = self.resolve_arc(db)?;
+        let range = (encode_bound(flags, start)?, encode_bound(flags, end)?);
+        if limit == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let rows = self.hw_scan(&tree, &range, reverse, limit)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (k, v) in rows {
+            out.push((decode_key(flags, k)?, v));
+        }
+        Ok(Some(out))
+    }
+
     fn txnid(&self) -> u64 {
         self.txnid
     }
@@ -839,6 +860,27 @@ impl KvRead for HardwoodWriteTxn<'_, '_> {
             }
             None => Ok(Some(None)),
         }
+    }
+
+    fn scan_range_bounded(
+        &self,
+        db: SubDbHandle,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Option<Vec<elmdb_storage::OwnedKvEntry>>, StorageError> {
+        let (tree, flags) = self.resolve_arc(db)?;
+        let range = (encode_bound(flags, start)?, encode_bound(flags, end)?);
+        if limit == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let rows = self.hw_scan(&tree, &range, reverse, limit)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (k, v) in rows {
+            out.push((decode_key(flags, k)?, v));
+        }
+        Ok(Some(out))
     }
 
     fn txnid(&self) -> u64 {

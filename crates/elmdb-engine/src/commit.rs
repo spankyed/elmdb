@@ -33,9 +33,9 @@ pub const CROSS_PROC_ENTITY_CAP: usize = 64;
 /// Magic bytes stored in `meta["format_magic"]` identifying a native elmdb v2 database.
 pub const DB_FORMAT_MAGIC: &[u8; 8] = b"ELMDBV2\0";
 /// On-disk database format version stored in `meta["format_version"]`.
-/// Current on-disk database format version (format 5: 1-entry-per-entity Value `TAG_MAIN` with
-/// per-index `store_ext_id` on `Value` and `Order` indexes).
-pub const DB_FORMAT_VERSION: u32 = 5;
+/// Current on-disk database format version (format 6: inline-capped `<= 900 B` covering `INCLUDE`
+/// + `previewField` values on `Value` indexes).
+pub const DB_FORMAT_VERSION: u32 = 6;
 
 const META_FORMAT_MAGIC_KEY: &[u8] = b"format_magic";
 const META_FORMAT_VERSION_KEY: &[u8] = b"format_version";
@@ -6316,7 +6316,15 @@ mod projected_read_tests {
         let mut indexes = BTreeMap::new();
         indexes.insert(
             "by_k".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["k".into()], unique: false, store_ext_id: true } },
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["k".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
+            },
         );
         let mut types = BTreeMap::new();
         types.insert("Doc".into(), RawType { fields, indexes, ..Default::default() });

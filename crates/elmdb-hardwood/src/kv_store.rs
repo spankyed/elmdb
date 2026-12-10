@@ -249,6 +249,7 @@ fn ref_bound(b: &Bound<Vec<u8>>) -> Bound<&[u8]> {
 }
 
 type OwnedSelectResult = Result<Option<Option<(Vec<u8>, Vec<u8>)>>, StorageError>;
+type OwnedScanRangeResult = Result<Option<Vec<elmdb_storage::OwnedKvEntry>>, StorageError>;
 
 enum RoCmd {
     Get {
@@ -291,6 +292,14 @@ enum RoCmd {
         db: SubDbHandle,
         n: u64,
         reply: ReplyTx<OwnedSelectResult>,
+    },
+    ScanRangeBounded {
+        db: SubDbHandle,
+        start: Bound<Vec<u8>>,
+        end: Bound<Vec<u8>>,
+        reverse: bool,
+        limit: usize,
+        reply: ReplyTx<OwnedScanRangeResult>,
     },
     OpenSubDbExisting {
         name: String,
@@ -415,6 +424,14 @@ enum WriteCmd {
         db: SubDbHandle,
         n: u64,
         reply: ReplyTx<OwnedSelectResult>,
+    },
+    ScanRangeBounded {
+        db: SubDbHandle,
+        start: Bound<Vec<u8>>,
+        end: Bound<Vec<u8>>,
+        reverse: bool,
+        limit: usize,
+        reply: ReplyTx<OwnedScanRangeResult>,
     },
     OpenSubDbExisting {
         name: String,
@@ -686,6 +703,10 @@ fn run_ro_loop(
                     txn.select(db, n).map(|opt| opt.map(|inner| inner.map(|(k, v)| (k.into_owned(), v.into_owned()))));
                 reply.send(res);
             }
+            RoCmd::ScanRangeBounded { db, start, end, reverse, limit, reply } => {
+                let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
+                reply.send(txn.scan_range_bounded(db, ref_bound(&start), ref_bound(&end), reverse, limit));
+            }
             RoCmd::OpenSubDbExisting { name, flags, reply } => {
                 let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
                 reply.send(txn.open_subdb_existing(&name, flags));
@@ -784,6 +805,13 @@ fn run_write_loop(
                 let txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
                 let res =
                     txn.select(db, n).map(|opt| opt.map(|inner| inner.map(|(k, v)| (k.into_owned(), v.into_owned()))));
+                *overlay = txn.into_overlay();
+                reply.send(res);
+            }
+            WriteCmd::ScanRangeBounded { db, start, end, reverse, limit, reply } => {
+                let ov = std::mem::take(overlay);
+                let txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.scan_range_bounded(db, ref_bound(&start), ref_bound(&end), reverse, limit);
                 *overlay = txn.into_overlay();
                 reply.send(res);
             }
@@ -1233,6 +1261,14 @@ fn run_lazy_unit_loop(
                 let res = state.run_read(|snap, ov| {
                     let txn = HardwoodSnapTxn::new_with_overlay(snap, registry, ov, seq);
                     txn.select(db, n).map(|opt| opt.map(|inner| inner.map(|(k, v)| (k.into_owned(), v.into_owned()))))
+                });
+                reply.send(res);
+            }
+            WriteCmd::ScanRangeBounded { db, start, end, reverse, limit, reply } => {
+                let seq = state.snap_seq;
+                let res = state.run_read(|snap, ov| {
+                    let txn = HardwoodSnapTxn::new_with_overlay(snap, registry, ov, seq);
+                    txn.scan_range_bounded(db, ref_bound(&start), ref_bound(&end), reverse, limit)
                 });
                 reply.send(res);
             }
@@ -2641,6 +2677,20 @@ impl KvRead for HardwoodDirectReadTxn<'_> {
         }
     }
 
+    fn scan_range_bounded(
+        &self,
+        db: SubDbHandle,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Option<Vec<elmdb_storage::OwnedKvEntry>>, StorageError> {
+        match self {
+            Self::Snap(s, _) => s.scan_range_bounded(db, start, end, reverse, limit),
+            Self::Actor(a) => a.scan_range_bounded(db, start, end, reverse, limit),
+        }
+    }
+
     fn txnid(&self) -> u64 {
         match self {
             Self::Snap(s, _) => s.txnid(),
@@ -2791,6 +2841,24 @@ impl KvRead for HardwoodActorReadTxn {
     fn select(&self, db: SubDbHandle, n: u64) -> Result<Option<Option<KvEntry<'_>>>, StorageError> {
         let row = self.ro_queue.call(|reply| RoCmd::Select { db, n, reply })??;
         Ok(row.map(|inner| inner.map(|(k, v)| (Cow::Owned(k), Cow::Owned(v)))))
+    }
+
+    fn scan_range_bounded(
+        &self,
+        db: SubDbHandle,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Option<Vec<elmdb_storage::OwnedKvEntry>>, StorageError> {
+        self.ro_queue.call(|reply| RoCmd::ScanRangeBounded {
+            db,
+            start: own_bound(start),
+            end: own_bound(end),
+            reverse,
+            limit,
+            reply,
+        })?
     }
 
     fn txnid(&self) -> u64 {
@@ -2961,6 +3029,24 @@ impl KvRead for HardwoodActorWriteTxn {
     fn select(&self, db: SubDbHandle, n: u64) -> Result<Option<Option<KvEntry<'_>>>, StorageError> {
         let row = self.unit_queue.call(|reply| WriteCmd::Select { db, n, reply })??;
         Ok(row.map(|inner| inner.map(|(k, v)| (Cow::Owned(k), Cow::Owned(v)))))
+    }
+
+    fn scan_range_bounded(
+        &self,
+        db: SubDbHandle,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Option<Vec<elmdb_storage::OwnedKvEntry>>, StorageError> {
+        self.unit_queue.call(|reply| WriteCmd::ScanRangeBounded {
+            db,
+            start: own_bound(start),
+            end: own_bound(end),
+            reverse,
+            limit,
+            reply,
+        })?
     }
 
     fn txnid(&self) -> u64 {
@@ -3513,5 +3599,24 @@ mod queue_unit_tests {
         let err = store3.with_read(|_| Ok::<_, StorageError>(())).unwrap_err();
         assert!(matches!(err, StorageError::NoDatabase(_)), "expected NoDatabase, got {err:?}");
         drop(store3);
+    }
+
+    #[test]
+    fn scan_range_bounded_validates_handle_on_zero_limit_across_ro_and_rw() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = HardwoodKvStore::open(dir.path(), false).expect("open");
+        let bad = SubDbHandle::from_raw(999_999);
+        let ro_err = store
+            .with_read(|ro| ro.scan_range_bounded(bad, Bound::Unbounded, Bound::Unbounded, false, 0))
+            .expect_err("zero-limit RO scan must reject invalid handle");
+        assert!(matches!(ro_err, StorageError::InvalidSubDb { .. }), "expected InvalidSubDb, got {ro_err:?}");
+
+        let rw = store.begin_write(()).expect("begin_write");
+        let rw_err = rw
+            .scan_range_bounded(bad, Bound::Unbounded, Bound::Unbounded, false, 0)
+            .expect_err("zero-limit RW scan must reject invalid handle");
+        assert!(matches!(rw_err, StorageError::InvalidSubDb { .. }), "expected InvalidSubDb, got {rw_err:?}");
+        drop(rw);
+        store.close();
     }
 }

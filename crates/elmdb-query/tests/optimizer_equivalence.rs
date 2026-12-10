@@ -35,31 +35,71 @@ fn build_oracle_schema(rng: &mut SimRng) -> RawSchema {
     if rng.gen_bool(4, 5) {
         indexes.insert(
             "idx_cat".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["cat".into()], unique: false, store_ext_id: true } },
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["cat".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
+            },
         );
     }
     if rng.gen_bool(4, 5) {
         indexes.insert(
             "idx_num".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["num".into()], unique: false, store_ext_id: true } },
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["num".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
+            },
         );
     }
     if rng.gen_bool(4, 5) {
         indexes.insert(
             "idx_score".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["score".into()], unique: false, store_ext_id: true } },
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["score".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
+            },
         );
     }
     if rng.gen_bool(4, 5) {
         indexes.insert(
             "idx_title".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["title".into()], unique: false, store_ext_id: true } },
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["title".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
+            },
         );
     }
     if rng.gen_bool(4, 5) {
         indexes.insert(
             "idx_uniq".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["uniq".into()], unique: true, store_ext_id: true } },
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["uniq".into()],
+                    unique: true,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
+            },
         );
     }
     if rng.gen_bool(4, 5) {
@@ -70,6 +110,8 @@ fn build_oracle_schema(rng: &mut SimRng) -> RawSchema {
                     fields: vec!["cat".into(), "status".into(), "score".into()],
                     unique: false,
                     store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
                 },
             },
         );
@@ -555,7 +597,15 @@ fn exec_mode_controls_explain_and_score_limit_pushdown() {
     let mut indexes = BTreeMap::new();
     indexes.insert(
         "idx_ts".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["ts".into()], unique: false, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["ts".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     let mut types = BTreeMap::new();
     types.insert("Doc".into(), RawType { fields, indexes, ..Default::default() });
@@ -628,7 +678,15 @@ fn phase2_fuzzy_label_dfa_guided_unicode_and_long_equivalence() {
     let mut indexes = BTreeMap::new();
     indexes.insert(
         "idx_label".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["label".into()], unique: false, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["label".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     let mut types = BTreeMap::new();
     types.insert("Word".into(), RawType { fields, indexes, ..Default::default() });
@@ -753,12 +811,22 @@ fn phase2_covering_compound_order_csr_cache_ryow_and_bidir_shortest_path() {
                 fields: vec!["tenant".into(), "status".into(), "ts".into()],
                 unique: false,
                 store_ext_id: true,
+                include: vec![],
+                preview_field: None,
             },
         },
     );
     indexes.insert(
         "by_bucket".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["bucket".into()], unique: false, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["bucket".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     let mut types = BTreeMap::new();
     types.insert("Row".into(), RawType { fields, indexes, ..Default::default() });
@@ -1013,13 +1081,21 @@ fn phase2_adversarial_review_regressions() {
                 fields: vec!["a".into(), "b".into(), "c".into()],
                 unique: false,
                 store_ext_id: true,
+                include: vec![],
+                preview_field: None,
             },
         },
     );
     indexes.insert(
         "by_aa_dup".into(),
         RawIndex {
-            kind: RawIndexKind::Value { fields: vec!["a".into(), "a".into()], unique: false, store_ext_id: true },
+            kind: RawIndexKind::Value {
+                fields: vec!["a".into(), "a".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
         },
     );
     let mut types = BTreeMap::new();
@@ -1198,12 +1274,26 @@ fn step4_offset_pagination_and_covering_keyset_equivalence() {
     let mut indexes = BTreeMap::new();
     indexes.insert(
         "by_rank".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["rank".into()], unique: false, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["rank".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     indexes.insert(
         "by_cat_rank".into(),
         RawIndex {
-            kind: RawIndexKind::Value { fields: vec!["cat".into(), "rank".into()], unique: false, store_ext_id: true },
+            kind: RawIndexKind::Value {
+                fields: vec!["cat".into(), "rank".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
         },
     );
     indexes.insert(
@@ -1422,5 +1512,444 @@ fn step4_offset_pagination_and_covering_keyset_equivalence() {
             "storeExtId:false Order index must still push down order"
         );
         assert!(opt.resolved_ext_ids.is_empty(), "storeExtId:false must not populate resolved_ext_ids");
+    }
+}
+
+#[test]
+fn step5_covering_include_index_equivalence_and_watch_invalidation() {
+    let mut fields = BTreeMap::new();
+    fields.insert("threadId".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+    fields.insert("seq".into(), RawField { kind: RawFieldKind::Integer, optional: false, nullable: false });
+    fields.insert("sender".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+    fields.insert("meta".into(), RawField { kind: RawFieldKind::Object, optional: true, nullable: true });
+    fields.insert("text".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+
+    let mut indexes = BTreeMap::new();
+    // Plain index AND covering INCLUDE index sharing the same leading key columns:
+    // covering `Rows` queries must select the covering index while preserving exact equivalence!
+    indexes.insert(
+        "by_thread_plain".into(),
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["threadId".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
+    );
+    indexes.insert(
+        "by_thread_seq_cov".into(),
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["threadId".into(), "seq".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec!["sender".into(), "meta".into(), "text".into()],
+                preview_field: Some(("text".into(), 256)),
+            },
+        },
+    );
+    indexes.insert(
+        "by_seq_uniq_cov".into(),
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["seq".into()],
+                unique: true,
+                store_ext_id: true,
+                include: vec!["sender".into()],
+                preview_field: None,
+            },
+        },
+    );
+    let mut types = BTreeMap::new();
+    types.insert(
+        "Msg".into(),
+        RawType { fields, indexes, additional_fields: false, short_code: None, change_order: false, declared_by: None },
+    );
+    let schema = RawSchema { types, relations: BTreeMap::new() };
+
+    let store = SimKvStore::new(SimKvConfig::default());
+    let store_handle = store.clone();
+    let vfs = SimVfs::new(BootId([0x55; 16]));
+    let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+    let (engine, _) = Engine::open_with_options(
+        store,
+        vfs,
+        SimClock::default(),
+        "/step5_cov_equiv",
+        DurabilityMode::Unsafe,
+        reg.clone() as _,
+        false,
+    )
+    .unwrap();
+    engine.set_schema(&schema).unwrap();
+
+    // Seed mixed short (200 B) + median (2 KiB, DeferredWithPreview) + absent-field rows.
+    let mut ops = Vec::new();
+    for i in 0..24i64 {
+        let mut f = vec![
+            ("threadId".into(), CanonicalValue::String(if i % 2 == 0 { "t1".into() } else { "t2".into() })),
+            ("seq".into(), CanonicalValue::Int(i)),
+        ];
+        if i % 4 != 0 {
+            f.push((
+                "sender".into(),
+                CanonicalValue::String(if i % 3 == 0 { "user".into() } else { "assistant".into() }),
+            ));
+        }
+        if i % 3 != 0 {
+            f.push(("meta".into(), CanonicalValue::Object(vec![("turn".into(), CanonicalValue::Int(i))])));
+        }
+        let text =
+            if i % 2 == 0 { format!("short message #{i}") } else { format!("prefix-{i:02}-{}", "L".repeat(2000)) };
+        f.push(("text".into(), CanonicalValue::String(text)));
+        ops.push(WireOp::Create { type_name: "Msg".into(), external_id: Some(format!("Msg-{i:02}")), fields: f });
+    }
+    engine.execute_batch(&ops).unwrap();
+    assert!(reg.check(&engine, None).unwrap().is_ok());
+
+    let compiled = engine.schema();
+    let td = compiled.type_by_name("Msg").unwrap();
+    let f_thr = td.field_by_name("threadId").unwrap().id;
+    let f_seq = td.field_by_name("seq").unwrap().id;
+    let f_sender = td.field_by_name("sender").unwrap().id;
+    let f_meta = td.field_by_name("meta").unwrap().id;
+    let f_text = td.field_by_name("text").unwrap().id;
+    let qe = QueryEngine::default();
+
+    let mut fm_meta = FieldMask::empty();
+    fm_meta.insert(f_thr);
+    fm_meta.insert(f_seq);
+    fm_meta.insert(f_sender);
+    fm_meta.insert(f_meta);
+
+    let mut fm_full = fm_meta.clone();
+    fm_full.insert(f_text);
+
+    let assert_equiv = |plan: &LogicalPlan, expect_covering: bool, label: &str| {
+        let opt = qe.execute_with_mode(&engine, plan, ExecBudgets::default(), ExecMode::Optimized).unwrap();
+        let ref_ = qe.execute_with_mode(&engine, plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+        assert_eq!(opt.result, ref_.result, "result mismatch on {label}");
+        assert_eq!(opt.next_cursor, ref_.next_cursor, "next_cursor mismatch on {label}");
+        if expect_covering {
+            assert!(
+                opt.explain.pushed_filters.iter().any(|s| s == "CoveringRows"),
+                "expected CoveringRows on {label}, got {:?}",
+                opt.explain
+            );
+        }
+    };
+
+    for tid_val in ["t1", "t2"] {
+        for dir in [OrderDir::Asc, OrderDir::Desc] {
+            for term in [
+                TerminalSpec::Rows { fields: Some(fm_meta.clone()) },
+                TerminalSpec::Rows { fields: Some(fm_full.clone()) },
+                TerminalSpec::Rows { fields: None },
+                TerminalSpec::Ids,
+            ] {
+                let expect_cov = matches!(term, TerminalSpec::Rows { .. });
+                let plan = LogicalPlan::new(LogicalNode::Terminal {
+                    input: Box::new(LogicalNode::OrderSlice {
+                        input: Box::new(LogicalNode::Filter {
+                            input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                                type_id: td.id,
+                                include_trashed: false,
+                            })),
+                            expr: FilterExpr::Eq(f_thr, CanonicalValue::String(tid_val.into())),
+                        }),
+                        order: OrderSpec::Field { field: f_seq, dir, locale: None },
+                        after: Some(Cursor::Offset(2)),
+                        limit: Some(5),
+                    }),
+                    terminal: term.clone(),
+                });
+                assert_equiv(&plan, expect_cov, &format!("cov {tid_val} {dir:?} {term:?}"));
+                // Verify `Ids` on covering index decodes clean `Msg-..` ext_ids (never raw covering header bytes!).
+                if matches!(term, TerminalSpec::Ids) {
+                    let opt =
+                        qe.execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::Optimized).unwrap();
+                    for ext in opt.resolved_ext_ids.values() {
+                        assert!(ext.starts_with("Msg-"), "corrupt ext_id decoded from covering index: {ext:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    // Single-field unique covering index `by_seq_uniq_cov` with keyset cursor:
+    let p_uniq_cov = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
+            order: OrderSpec::Field { field: f_seq, dir: OrderDir::Asc, locale: None },
+            after: Some(Cursor::Field { value: CanonicalValue::Int(5), key: EntityKey(6) }),
+            limit: Some(4),
+        }),
+        terminal: TerminalSpec::Rows {
+            fields: Some({
+                let mut m = FieldMask::empty();
+                m.insert(f_sender);
+                m
+            }),
+        },
+    });
+    assert_equiv(&p_uniq_cov, true, "unique covering keyset (order field unprojected)");
+
+    // Regression C1: key-only `scan_range` and `scan_prefix_string` over covering `Value` indexes
+    // whose included fields contain binary (non-UTF-8) wire bytes (`Int(-1)`, `Int(200)`, `Object`)
+    // must NEVER fail with `ErrorCode::Corrupted` and must match `ForceUnoptimizedScan`!
+    {
+        // Add a row with negative/large integer in `meta` (`Int(-1)` and `Int(500)` encode high bytes >= 0x80).
+        engine
+            .execute_batch(&[WireOp::Create {
+                type_name: "Msg".into(),
+                external_id: Some("Msg-bin".into()),
+                fields: vec![
+                    ("threadId".into(), CanonicalValue::String("t1-alpha".into())),
+                    ("seq".into(), CanonicalValue::Int(999)),
+                    ("sender".into(), CanonicalValue::String("bot".into())),
+                    (
+                        "meta".into(),
+                        CanonicalValue::Object(vec![
+                            ("big".into(), CanonicalValue::Int(500)),
+                            ("neg".into(), CanonicalValue::Int(-1)),
+                        ]),
+                    ),
+                    ("text".into(), CanonicalValue::String("binary-safe covering payload".into())),
+                ],
+            }])
+            .unwrap();
+        for term in [
+            TerminalSpec::Rows { fields: Some(fm_meta.clone()) },
+            TerminalSpec::Count,
+            TerminalSpec::Exists,
+            TerminalSpec::Ids,
+        ] {
+            // `Range` filter on `by_seq_uniq_cov` (single-field covering index)
+            let p_range = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
+                    expr: FilterExpr::Range {
+                        field: f_seq,
+                        low: Some((CanonicalValue::Int(2), true)),
+                        high: Some((CanonicalValue::Int(999), true)),
+                    },
+                }),
+                terminal: term.clone(),
+            });
+            assert_equiv(&p_range, false, &format!("C1 Range covering {term:?}"));
+
+            // `StartsWith` filter on `by_thread_seq_cov` (`t1` prefix matches both `t1` and `t1-alpha`)
+            let p_sw = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
+                    expr: FilterExpr::StartsWith(f_thr, "t1".into()),
+                }),
+                terminal: term.clone(),
+            });
+            assert_equiv(&p_sw, false, &format!("C1 StartsWith covering {term:?}"));
+
+            // `In` filter on `by_seq_uniq_cov`
+            let p_in = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
+                    expr: FilterExpr::In(f_seq, vec![CanonicalValue::Int(1), CanonicalValue::Int(999)]),
+                }),
+                terminal: term.clone(),
+            });
+            assert_equiv(&p_in, false, &format!("C1 In covering {term:?}"));
+
+            // `Or` filter over covering index
+            let p_or = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
+                    expr: FilterExpr::Or(vec![
+                        FilterExpr::Eq(f_thr, CanonicalValue::String("t1-alpha".into())),
+                        FilterExpr::Eq(f_seq, CanonicalValue::Int(0)),
+                    ]),
+                }),
+                terminal: term.clone(),
+            });
+            assert_equiv(&p_or, false, &format!("C1 Or covering {term:?}"));
+        }
+    }
+
+    // Streaming fold patch on a 2 KiB row (text grows past preview) + metadata patch -> check() stays 100% clean!
+    engine
+        .execute_batch(&[
+            WireOp::Patch {
+                target: EntityTarget::ExternalId("Msg-01".into()),
+                fields: vec![("text".into(), CanonicalValue::String(format!("prefix-01-{}", "L".repeat(2600))))],
+            },
+            WireOp::Patch {
+                target: EntityTarget::ExternalId("Msg-02".into()),
+                fields: vec![("sender".into(), CanonicalValue::String("system".into()))],
+            },
+        ])
+        .unwrap();
+    assert!(reg.check(&engine, None).unwrap().is_ok());
+
+    // Regression M2 (schema migration + rename_field + positive corruption check):
+    // 1. Mutating `include` and `preview_field` on an existing index triggers slot retirement + rebuild.
+    let mut s_mig = engine.schema().to_raw_schema();
+    s_mig.types.get_mut("Msg").unwrap().indexes.insert(
+        "by_thread_seq_cov".into(),
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["threadId".into(), "seq".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec!["sender".into(), "text".into()],
+                preview_field: Some(("text".into(), 128)),
+            },
+        },
+    );
+    engine.set_schema(&s_mig).unwrap();
+    assert!(reg.check(&engine, None).unwrap().is_ok());
+
+    // 2. `rename_field` on an included + preview field roundtrips `to_raw_schema()` cleanly.
+    engine.rename_field("Msg", "text", "body").unwrap();
+    let roundtrip = engine.schema().to_raw_schema();
+    match &roundtrip.types["Msg"].indexes["by_thread_seq_cov"].kind {
+        RawIndexKind::Value { include, preview_field, .. } => {
+            assert_eq!(include, &vec!["sender".to_string(), "body".to_string()]);
+            assert_eq!(preview_field, &Some(("body".to_string(), 128)));
+        }
+        other => panic!("expected Value index, got {other:?}"),
+    }
+    assert!(reg.check(&engine, None).unwrap().is_ok());
+
+    // 3. `rename_type(..., rewrite_ids: true)` updates covering index `ext_id` atomically & `check()` stays clean!
+    engine.rename_type("Msg", "ChatMsg", true).unwrap();
+    assert!(reg.check(&engine, None).unwrap().is_ok());
+
+    // 4. Positive corruption test: flipping a byte in a covering index entry MUST be caught by `check()`!
+    {
+        use elmdb_storage::{KvCursor, KvRead, KvStore, KvWrite};
+        let cov_def =
+            engine.schema().indexes.iter().find(|i| i.name == "by_thread_seq_cov").expect("by_thread_seq_cov").clone();
+        let guard = store_handle.lock_map_read();
+        let mut rw = store_handle.begin_write(guard).unwrap();
+        let db = rw.open_subdb(&cov_def.subdb_slot().name(), elmdb_storage::DbFlags::DEFAULT).unwrap();
+        let first_kv = {
+            let mut cur = rw.cursor(db).unwrap();
+            cur.seek_ge(&[0x01]).unwrap().map(|(k, v)| (k.into_owned(), v.into_owned()))
+        };
+        let (k, mut v) = first_kv.expect("at least one covering entry");
+        let last = v.last_mut().expect("non-empty covering val");
+        *last ^= 0xFF;
+        rw.put(db, &k, &v).unwrap();
+        rw.commit_raw().unwrap();
+        let corrupt_report = reg.check(&engine, None).unwrap();
+        assert!(!corrupt_report.is_ok(), "check() MUST detect a drifted covering value byte-for-byte!");
+    }
+
+    // Regression H1: `additional_fields: true -> false` AND extra-only patch must preserve `row.extra`
+    // identically to `ForceUnoptimizedScan` under covering `TerminalSpec::Rows { fields: None }`!
+    {
+        let mut f_h1 = BTreeMap::new();
+        f_h1.insert("k".into(), RawField { kind: RawFieldKind::Integer, optional: false, nullable: false });
+        f_h1.insert("v".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+        let mut idx_h1 = BTreeMap::new();
+        idx_h1.insert(
+            "by_k_cov".into(),
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["k".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec!["v".into()],
+                    preview_field: None,
+                },
+            },
+        );
+        let mut t_h1 = BTreeMap::new();
+        t_h1.insert(
+            "ExtraDoc".into(),
+            RawType {
+                fields: f_h1,
+                indexes: idx_h1,
+                additional_fields: true,
+                short_code: None,
+                change_order: false,
+                declared_by: None,
+            },
+        );
+        let mut s_h1 = RawSchema { types: t_h1, relations: BTreeMap::new() };
+        let store_h1 = SimKvStore::new(SimKvConfig::default());
+        let vfs_h1 = SimVfs::new(BootId([0x66; 16]));
+        let reg_h1 = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+        let (eng_h1, _) = Engine::open_with_options(
+            store_h1,
+            vfs_h1,
+            SimClock::default(),
+            "/step5_h1_extra",
+            DurabilityMode::Unsafe,
+            reg_h1.clone() as _,
+            false,
+        )
+        .unwrap();
+        eng_h1.set_schema(&s_h1).unwrap();
+        eng_h1
+            .execute_batch(&[
+                WireOp::Create {
+                    type_name: "ExtraDoc".into(),
+                    external_id: Some("ed-1".into()),
+                    fields: vec![
+                        ("k".into(), CanonicalValue::Int(1)),
+                        ("v".into(), CanonicalValue::String("one".into())),
+                        ("note".into(), CanonicalValue::String("persisted_extra".into())),
+                    ],
+                },
+                WireOp::Create {
+                    type_name: "ExtraDoc".into(),
+                    external_id: Some("ed-2".into()),
+                    fields: vec![
+                        ("k".into(), CanonicalValue::Int(2)),
+                        ("v".into(), CanonicalValue::String("two".into())),
+                    ],
+                },
+            ])
+            .unwrap();
+        // Extra-only patch on `ed-2` (no declared field changed!) must update `COVERING_FLAG_HAS_EXTRA`.
+        eng_h1
+            .execute_batch(&[WireOp::Patch {
+                target: EntityTarget::ExternalId("ed-2".into()),
+                fields: vec![("added_later".into(), CanonicalValue::Int(77))],
+            }])
+            .unwrap();
+        assert!(reg_h1.check(&eng_h1, None).unwrap().is_ok());
+
+        // Transition `additional_fields: true -> false`: persisted `row.extra` MUST still be returned!
+        s_h1.types.get_mut("ExtraDoc").unwrap().additional_fields = false;
+        eng_h1.set_schema(&s_h1).unwrap();
+        assert!(reg_h1.check(&eng_h1, None).unwrap().is_ok());
+
+        let td_h1 = eng_h1.schema().type_by_name("ExtraDoc").unwrap().clone();
+        let f_k = td_h1.field_by_name("k").unwrap().id;
+        let p_all = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td_h1.id, include_trashed: false })),
+                order: OrderSpec::Field { field: f_k, dir: OrderDir::Asc, locale: None },
+                after: None,
+                limit: Some(10),
+            }),
+            terminal: TerminalSpec::Rows { fields: None },
+        });
+        let opt = qe.execute_with_mode(&eng_h1, &p_all, ExecBudgets::default(), ExecMode::Optimized).unwrap();
+        let ref_ =
+            qe.execute_with_mode(&eng_h1, &p_all, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+        assert_eq!(opt.result, ref_.result, "H1: covering fields:None must preserve persisted row.extra");
+        assert!(opt.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
+        match &opt.result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0].extra.get("note"), Some(&CanonicalValue::String("persisted_extra".into())));
+                assert_eq!(rows[1].extra.get("added_later"), Some(&CanonicalValue::Int(77)));
+            }
+            other => panic!("expected Rows, got {other:?}"),
+        }
     }
 }

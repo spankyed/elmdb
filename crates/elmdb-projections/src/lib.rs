@@ -21,4 +21,4 @@ pub use rank::{DEFAULT_DAMPING, DEFAULT_EPSILON, DEFAULT_PUSH_BUDGET, FLUSH_PUSH
 pub use registry::{BuildPolicy, ExternalProjection, ProjectionRegistry};
 pub use state::{BuildState, CheckReport, DEFAULT_BUILD_CHUNK, IndexMismatch, IndexStatus, ProjectionStats};
 pub use text::{BmwSearchStats, TextHit, TextStats, map_utf8_spans_to_utf16};
-pub use value::{MAX_INDEXED_STRING, ValueKeyClass};
+pub use value::{COVERING_INLINE_LIMIT, CoveringFieldValue, DecodedCoveringValue, MAX_INDEXED_STRING, ValueKeyClass};

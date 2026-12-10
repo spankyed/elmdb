@@ -1138,7 +1138,15 @@ mod phase2_optimizer_tests {
         let mut b_indexes = BTreeMap::new();
         b_indexes.insert(
             "idx_b_val".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["title".into()], unique: false, store_ext_id: true } },
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["title".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
+            },
         );
         raw.types.insert("B".into(), RawType { fields, indexes: b_indexes, ..Default::default() });
         eng.set_schema(&raw).unwrap();

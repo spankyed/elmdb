@@ -35,11 +35,27 @@ fn test_schema() -> RawSchema {
     let mut note_indexes = BTreeMap::new();
     note_indexes.insert(
         "note_tag".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["tag".into()], unique: false, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["tag".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     note_indexes.insert(
         "note_score".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["score".into()], unique: false, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["score".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     note_indexes.insert(
         "note_title_order".into(),
@@ -1193,7 +1209,15 @@ fn building_index_falls_back_safely_to_primary_scan() {
     let mut s2 = test_schema();
     s2.types.get_mut("Note").unwrap().indexes.insert(
         "note_title_val".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["title".into()], unique: false, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["title".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     engine.set_schema(&s2).unwrap();
 
@@ -1339,7 +1363,13 @@ fn review_regression_compound_value_count_cache_and_cross_type_ranges() {
     s.types.get_mut("Note").unwrap().indexes.insert(
         "note_tag_score".into(),
         RawIndex {
-            kind: RawIndexKind::Value { fields: vec!["tag".into(), "score".into()], unique: false, store_ext_id: true },
+            kind: RawIndexKind::Value {
+                fields: vec!["tag".into(), "score".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
         },
     );
 
@@ -1759,7 +1789,15 @@ fn review_regression_read_recorder_building_transition_and_p1_p2_hardening() {
     let mut s2 = test_schema();
     s2.types.get_mut("Note").unwrap().indexes.insert(
         "note_updated_val".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["updated_at".into()], unique: false, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["updated_at".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     engine.set_schema(&s2).unwrap();
     let cnt_upd = LogicalPlan::new(LogicalNode::Terminal {
@@ -2631,6 +2669,8 @@ fn pr273_review_oversized_text_rank_zero_unique_num_sum_and_inf() {
                 fields: vec!["title".into(), "score".into()],
                 unique: true,
                 store_ext_id: true,
+                include: vec![],
+                preview_field: None,
             },
         },
     );
@@ -2908,34 +2948,82 @@ fn phase2_fast_path_telemetry_and_mutant_boundaries() {
                 fields: vec!["b".into(), "i".into(), "ts".into(), "r".into(), "s".into()],
                 unique: false,
                 store_ext_id: true,
+                include: vec![],
+                preview_field: None,
             },
         },
     );
     rec_indexes.insert(
         "idx_i".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["i".into()], unique: false, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["i".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     rec_indexes.insert(
         "idx_s".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["s".into()], unique: false, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["s".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     rec_indexes.insert(
         "idx_f".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["f".into()], unique: false, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["f".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     rec_indexes.insert(
         "idx_ab".into(),
         RawIndex {
-            kind: RawIndexKind::Value { fields: vec!["a".into(), "c".into()], unique: false, store_ext_id: true },
+            kind: RawIndexKind::Value {
+                fields: vec!["a".into(), "c".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
         },
     );
     rec_indexes.insert(
         "idx_a".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["a".into()], unique: false, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["a".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     rec_indexes.insert(
         "idx_d".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["d".into()], unique: false, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["d".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
 
     let mut types = BTreeMap::new();
@@ -3700,28 +3788,62 @@ fn phase2_round2_mutant_kill_coverage() {
     let mut indexes = BTreeMap::new();
     indexes.insert(
         "idx_a".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["a".into()], unique: false, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["a".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     indexes.insert(
         "idx_lbl".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["lbl".into()], unique: false, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["lbl".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     indexes.insert(
         "idx_ab".into(),
         RawIndex {
-            kind: RawIndexKind::Value { fields: vec!["a".into(), "b".into()], unique: false, store_ext_id: true },
+            kind: RawIndexKind::Value {
+                fields: vec!["a".into(), "b".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
         },
     );
     indexes.insert(
         "idx_ba".into(),
         RawIndex {
-            kind: RawIndexKind::Value { fields: vec!["b".into(), "a".into()], unique: false, store_ext_id: true },
+            kind: RawIndexKind::Value {
+                fields: vec!["b".into(), "a".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
         },
     );
     indexes.insert(
         "idx_ac".into(),
         RawIndex {
-            kind: RawIndexKind::Value { fields: vec!["a".into(), "c".into()], unique: false, store_ext_id: true },
+            kind: RawIndexKind::Value {
+                fields: vec!["a".into(), "c".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
         },
     );
     indexes.insert(
@@ -3731,6 +3853,8 @@ fn phase2_round2_mutant_kill_coverage() {
                 fields: vec!["a".into(), "c".into(), "d".into()],
                 unique: false,
                 store_ext_id: true,
+                include: vec![],
+                preview_field: None,
             },
         },
     );
@@ -3741,6 +3865,8 @@ fn phase2_round2_mutant_kill_coverage() {
                 fields: vec!["b".into(), "d".into(), "c".into()],
                 unique: false,
                 store_ext_id: true,
+                include: vec![],
+                preview_field: None,
             },
         },
     );
@@ -4375,11 +4501,27 @@ fn phase4_topk_watermark_recording_and_covering_paths() {
     let mut indexes = BTreeMap::new();
     indexes.insert(
         "by_seq".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["seq".into()], unique: false, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["seq".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     indexes.insert(
         "by_tag".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["tag".into()], unique: false, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["tag".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     let mut types = BTreeMap::new();
     types.insert("Item".into(), RawType { fields, indexes, ..Default::default() });

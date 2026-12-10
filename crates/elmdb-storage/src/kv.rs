@@ -53,6 +53,9 @@ pub type KvBytes<'a> = Cow<'a, [u8]>;
 /// Ordered `(key, value)` pair returned by a cursor (`Cow::Borrowed` zero-copy on LMDB/Sim, `Cow::Owned` on Hardwood).
 pub type KvEntry<'txn> = (KvBytes<'txn>, KvBytes<'txn>);
 
+/// Owned `(key, value)` pair returned by single-call bounded range scans.
+pub type OwnedKvEntry = (Vec<u8>, Vec<u8>);
+
 /// Ordered cursor over a sub-database within a transaction.
 pub trait KvCursor<'txn> {
     fn first(&mut self) -> Result<Option<KvEntry<'txn>>, StorageError>;
@@ -90,6 +93,19 @@ pub trait KvRead {
     /// Optional O(log N) positional lookup returning the `n`-th (0-based) `(key, value)` entry in `db`
     /// when natively supported by order-statistic B-trees (`Some(opt_entry)` on Hardwood; `None` on LMDB/Sim).
     fn select(&self, _db: SubDbHandle, _n: u64) -> Result<Option<Option<KvEntry<'_>>>, StorageError> {
+        Ok(None)
+    }
+    /// Optional single-call bounded range scan returning up to `limit` `(key, value)` entries inside
+    /// `(start, end)` in ascending (`reverse = false`) or descending (`reverse = true`) order without
+    /// geometric cursor prefetch ramp or overshoot past `end` (`Some(rows)` on Hardwood; `None` on LMDB/Sim).
+    fn scan_range_bounded(
+        &self,
+        _db: SubDbHandle,
+        _start: Bound<&[u8]>,
+        _end: Bound<&[u8]>,
+        _reverse: bool,
+        _limit: usize,
+    ) -> Result<Option<Vec<OwnedKvEntry>>, StorageError> {
         Ok(None)
     }
     /// Returns the MVCC snapshot transaction ID of this transaction (`mdb_txn_id` on LMDB, `seq` on Hardwood).

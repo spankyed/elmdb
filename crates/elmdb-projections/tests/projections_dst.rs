@@ -24,11 +24,27 @@ fn full_schema() -> RawSchema {
     let mut indexes = BTreeMap::new();
     indexes.insert(
         "by_code_unique".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["code".into()], unique: true, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["code".into()],
+                unique: true,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     indexes.insert(
         "by_score".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["score".into()], unique: false, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["score".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     indexes.insert(
         "title_order_sv".into(),
@@ -651,7 +667,15 @@ fn eager_unique_index_rejects_preexisting_duplicates_atomically_and_autogrows_on
     let mut with_uniq = plain.clone();
     with_uniq.types.get_mut("Item").unwrap().indexes.insert(
         "uniq_code".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["code".into()], unique: true, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["code".into()],
+                unique: true,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     lmdb_eng.set_schema(&with_uniq).unwrap();
     assert!(
@@ -712,7 +736,15 @@ fn live_lmdb_projections_and_600_index_churn_never_hits_mdb_dbs_full() {
         s.types.get_mut("Note").unwrap().indexes.clear();
         s.types.get_mut("Note").unwrap().indexes.insert(
             format!("churn_{round}"),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["score".into()], unique: false, store_ext_id: true } },
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["score".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
+            },
         );
         engine.set_schema(&s).unwrap();
     }
@@ -826,7 +858,13 @@ fn review_regression_compound_unique_long_plus_null_and_prefix_range_and_stamp_m
     schema.types.get_mut("Note").unwrap().indexes.insert(
         "compound_u".into(),
         RawIndex {
-            kind: RawIndexKind::Value { fields: vec!["code".into(), "title".into()], unique: true, store_ext_id: true },
+            kind: RawIndexKind::Value {
+                fields: vec!["code".into(), "title".into()],
+                unique: true,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
         },
     );
     engine.set_schema(&schema).unwrap();
@@ -1388,24 +1426,62 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
     let mut indexes = BTreeMap::new();
     indexes.insert(
         "u_raw".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["raw".into()], unique: true, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["raw".into()],
+                unique: true,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     indexes.insert(
         "u_items".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["items".into()], unique: true, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["items".into()],
+                unique: true,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     indexes.insert(
         "u_meta".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["meta".into()], unique: true, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["meta".into()],
+                unique: true,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     indexes.insert(
         "u_long".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["long_s".into()], unique: true, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["long_s".into()],
+                unique: true,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     indexes.insert(
         "u_comp".into(),
         RawIndex {
-            kind: RawIndexKind::Value { fields: vec!["tag".into(), "raw".into()], unique: true, store_ext_id: true },
+            kind: RawIndexKind::Value {
+                fields: vec!["tag".into(), "raw".into()],
+                unique: true,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
         },
     );
     indexes.insert("fts".into(), RawIndex { kind: RawIndexKind::Text { fields: vec![("text".into(), 2)] } });
@@ -1574,7 +1650,8 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
             .unwrap();
         let (txn, _) = engine.begin_read_pinned().unwrap();
         let db = engine.gate().open_subdb_ro(&txn, &u_comp_idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
-        let err = elmdb_projections::value::scan_range_with_ext_ids(&txn, db, None, None, false, None).unwrap_err();
+        let err =
+            elmdb_projections::value::scan_range_with_ext_ids(&txn, db, None, None, false, None, false).unwrap_err();
         assert_eq!(err.code, ErrorCode::Corrupted);
         drop(txn);
         // Valid UTF-8 ext_id decodes cleanly and `count_range_headers` counts the entry!
@@ -1591,7 +1668,8 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
         let db_ok =
             engine.gate().open_subdb_ro(&txn_ok, &u_comp_idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
         assert!(elmdb_projections::value::count_range_headers(&txn_ok, db_ok, &[0x01], &[0x02]).unwrap() >= 1);
-        let pairs = elmdb_projections::value::scan_range_with_ext_ids(&txn_ok, db_ok, None, None, false, None).unwrap();
+        let pairs =
+            elmdb_projections::value::scan_range_with_ext_ids(&txn_ok, db_ok, None, None, false, None, false).unwrap();
         assert!(pairs.iter().any(|(ek, eid)| *ek == EntityKey(42) && eid.as_deref() == Some("valid-ext-id")));
         drop(txn_ok);
         // Ping-pong rebuild cleans the injected entry!
@@ -1808,7 +1886,15 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
     );
     idx.insert(
         "b_good_val".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["t".into()], unique: false, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["t".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     let mut ts2 = BTreeMap::new();
     ts2.insert("D".into(), RawType { fields: f, indexes: idx, ..Default::default() });

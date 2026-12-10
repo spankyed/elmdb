@@ -114,6 +114,12 @@ pub enum IndexDefinition {
         #[serde(default = "default_true")]
         #[cfg_attr(feature = "codegen", ts(as = "Option<bool>", optional))]
         store_ext_id: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[cfg_attr(feature = "codegen", ts(as = "Option<Vec<String>>", optional))]
+        include: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "codegen", ts(optional))]
+        preview_field: Option<(String, u16)>,
     },
     Order {
         field: String,
@@ -270,8 +276,14 @@ impl From<&Schema> for RawSchema {
                 .iter()
                 .map(|(inm, idef)| {
                     let kind = match idef {
-                        IndexDefinition::Value { fields, unique, store_ext_id } => {
-                            RawIndexKind::Value { fields: fields.clone(), unique: *unique, store_ext_id: *store_ext_id }
+                        IndexDefinition::Value { fields, unique, store_ext_id, include, preview_field } => {
+                            RawIndexKind::Value {
+                                fields: fields.clone(),
+                                unique: *unique,
+                                store_ext_id: *store_ext_id,
+                                include: include.clone(),
+                                preview_field: preview_field.clone(),
+                            }
                         }
                         IndexDefinition::Order { field, locale, store_ext_id } => RawIndexKind::Order {
                             field: field.clone(),
@@ -411,11 +423,19 @@ pub fn compiled_to_protocol_schema(schema: &CompiledSchema, include_archived: bo
         let mut indexes = BTreeMap::new();
         for idx in schema.indexes.iter().filter(|i| i.type_id == td.id) {
             let kind = match &idx.kind {
-                IndexKind::Value { fields: fids, unique, store_ext_id } => IndexDefinition::Value {
-                    fields: fids.iter().filter_map(|fid| td.field_by_id(*fid).map(|f| f.name.clone())).collect(),
-                    unique: *unique,
-                    store_ext_id: *store_ext_id,
-                },
+                IndexKind::Value { fields: fids, unique, store_ext_id, include, preview_field } => {
+                    IndexDefinition::Value {
+                        fields: fids.iter().filter_map(|fid| td.field_by_id(*fid).map(|f| f.name.clone())).collect(),
+                        unique: *unique,
+                        store_ext_id: *store_ext_id,
+                        include: include
+                            .iter()
+                            .filter_map(|fid| td.field_by_id(*fid).map(|f| f.name.clone()))
+                            .collect(),
+                        preview_field: preview_field
+                            .and_then(|(fid, max_b)| td.field_by_id(fid).map(|f| (f.name.clone(), max_b))),
+                    }
+                }
                 IndexKind::Order { field, locale, store_ext_id } => IndexDefinition::Order {
                     field: td.field_by_id(*field).map(|f| f.name.clone()).unwrap_or_default(),
                     locale: locale.clone(),
@@ -2961,7 +2981,13 @@ mod stack3_protocol_tests {
         indexes.insert(
             "i".into(),
             elmdb_engine::RawIndex {
-                kind: elmdb_engine::RawIndexKind::Value { fields: vec!["t".into()], unique: false, store_ext_id: true },
+                kind: elmdb_engine::RawIndexKind::Value {
+                    fields: vec!["t".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
             },
         );
         let mut types = BTreeMap::new();

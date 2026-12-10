@@ -3093,6 +3093,8 @@ mod phase3_hnsw_unit_tests {
                 fields: vec![elmdb_engine::FieldId(1)],
                 unique: false,
                 store_ext_id: true,
+                include: vec![],
+                preview_field: None,
             };
             let db = eng.gate().open_subdb_ro(&ro, &sc.indexes[0].subdb_slot().name(), DbFlags::DEFAULT).unwrap();
             assert!(

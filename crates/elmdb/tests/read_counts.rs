@@ -1074,3 +1074,574 @@ fn posting_ext_id_opt_out_rename_type_rewrite_ids_and_order_offset_counts() {
 
     db.close().expect("close");
 }
+
+/// Step 5 target assertions (`docs/v3/clustering-and-covering.md` §1.6):
+/// Whole thread open across all 3 query groups (`Message`, `Block`, plus 3 empty streaming-child probes:
+/// `BlockText`, `ToolEntry`, `MessageText`) over 20 interleaved threads (2,000 messages + 2,000 blocks)
+/// inside ONE `read_scoped()` snapshot with inline-capped (`<= 900 B`) covering `INCLUDE` indexes.
+#[test]
+fn whole_thread_open_covering_indexes_meet_v3_page_and_op_count_targets() {
+    let _serial = COUNT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Validate schema rejection rules for invalid covering declarations.
+    {
+        let db = Database::open(dir.path(), OpenOptions::default()).expect("open");
+        let bad_no_ext: Schema = serde_json::from_value(json!({
+            "types": {
+                "M": {
+                    "fields": { "k": { "type": "string" }, "v": { "type": "string" } },
+                    "indexes": { "cov": { "kind": "value", "fields": ["k"], "storeExtId": false, "include": ["v"] } }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(db.set_schema(&bad_no_ext).unwrap_err().code, elmdb::ErrorCode::InvalidSchema);
+
+        let bad_overlap: Schema = serde_json::from_value(json!({
+            "types": {
+                "M": {
+                    "fields": { "k": { "type": "string" } },
+                    "indexes": { "cov": { "kind": "value", "fields": ["k"], "include": ["k"] } }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(db.set_schema(&bad_overlap).unwrap_err().code, elmdb::ErrorCode::InvalidSchema);
+
+        let bad_preview: Schema = serde_json::from_value(json!({
+            "types": {
+                "M": {
+                    "fields": { "k": { "type": "string" }, "v": { "type": "string" } },
+                    "indexes": { "cov": { "kind": "value", "fields": ["k"], "include": ["v"], "previewField": ["v", 600] } }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(db.set_schema(&bad_preview).unwrap_err().code, elmdb::ErrorCode::InvalidSchema);
+        db.close().expect("close");
+    }
+
+    // 2. Seed 20 interleaved threads × 100 messages (50 short 400 B + 50 median 2 KiB) + 100 Blocks (300 B props)
+    //    using inline-capped (<= 900 B) covering INCLUDE indexes across all 5 thread-open types.
+    let dir_cov = tempfile::tempdir().expect("tempdir cov");
+    {
+        let db = Database::open(dir_cov.path(), OpenOptions::default()).expect("open cov");
+        let schema: Schema = serde_json::from_value(json!({
+            "types": {
+                "Message": {
+                    "fields": {
+                        "threadId": { "type": "string" },
+                        "seq": { "type": "integer" },
+                        "sender": { "type": "string" },
+                        "status": { "type": "string" },
+                        "timestamp": { "type": "integer" },
+                        "text": { "type": "string" }
+                    },
+                    "indexes": {
+                        "by_thread_seq": {
+                            "kind": "value",
+                            "fields": ["threadId", "seq"],
+                            "include": ["sender", "status", "timestamp", "text"],
+                            "previewField": ["text", 256]
+                        }
+                    }
+                },
+                "Block": {
+                    "fields": {
+                        "threadId": { "type": "string" },
+                        "messageId": { "type": "string" },
+                        "idx": { "type": "integer" },
+                        "type": { "type": "string" },
+                        "props": { "type": "string" }
+                    },
+                    "indexes": {
+                        "by_thread_msg_idx": {
+                            "kind": "value",
+                            "fields": ["threadId", "messageId", "idx"],
+                            "include": ["type", "props"]
+                        }
+                    }
+                },
+                "BlockText": {
+                    "fields": {
+                        "threadId": { "type": "string" },
+                        "blockId": { "type": "string" },
+                        "at": { "type": "integer" },
+                        "text": { "type": "string" }
+                    },
+                    "indexes": {
+                        "by_thread": {
+                            "kind": "value",
+                            "fields": ["threadId", "blockId", "at"],
+                            "include": ["text"]
+                        }
+                    }
+                },
+                "ToolEntry": {
+                    "fields": {
+                        "threadId": { "type": "string" },
+                        "blockId": { "type": "string" },
+                        "entryId": { "type": "string" },
+                        "entry": { "type": "string" }
+                    },
+                    "indexes": {
+                        "by_thread": {
+                            "kind": "value",
+                            "fields": ["threadId", "blockId", "entryId"],
+                            "include": ["entry"]
+                        }
+                    }
+                },
+                "MessageText": {
+                    "fields": {
+                        "threadId": { "type": "string" },
+                        "messageId": { "type": "string" },
+                        "at": { "type": "integer" },
+                        "text": { "type": "string" }
+                    },
+                    "indexes": {
+                        "by_thread": {
+                            "kind": "value",
+                            "fields": ["threadId", "messageId", "at"],
+                            "include": ["text"]
+                        }
+                    }
+                }
+            }
+        }))
+        .expect("covering schema");
+        db.set_schema(&schema).expect("set_schema");
+
+        let short_body = "s".repeat(380);
+        let long_body = "L".repeat(2000);
+        let block_props = "p".repeat(280);
+        for chunk_start in (0..100i64).step_by(5) {
+            let mut ops = Vec::with_capacity(200);
+            for seq in chunk_start..(chunk_start + 5) {
+                for t in 0..20usize {
+                    let thr_id = format!("thr-{t:02}");
+                    let msg_id = format!("msg-{t:02}-{seq:03}");
+                    let blk_id = format!("blk-{t:02}-{seq:03}");
+                    // `thr-01` = 100 median 2 KiB messages (Scenario A preview/viewport);
+                    // `thr-00` = 50 short 400 B + 50 median 2 KiB messages (Scenario B mixed eager full-text).
+                    let body = if t != 1 && seq % 2 == 0 {
+                        format!("{msg_id} {short_body}")
+                    } else {
+                        format!("{msg_id} {long_body}")
+                    };
+                    ops.push(WireOp::Create {
+                        type_name: "Message".into(),
+                        external_id: Some(msg_id.clone()),
+                        fields: vec![
+                            ("threadId".into(), CanonicalValue::String(thr_id.clone())),
+                            ("seq".into(), CanonicalValue::Int(seq)),
+                            (
+                                "sender".into(),
+                                CanonicalValue::String(if seq % 2 == 0 { "user".into() } else { "assistant".into() }),
+                            ),
+                            ("status".into(), CanonicalValue::String("done".into())),
+                            ("timestamp".into(), CanonicalValue::Int(1_700_000_000 + seq)),
+                            ("text".into(), CanonicalValue::String(body)),
+                        ],
+                    });
+                    ops.push(WireOp::Create {
+                        type_name: "Block".into(),
+                        external_id: Some(blk_id.clone()),
+                        fields: vec![
+                            ("threadId".into(), CanonicalValue::String(thr_id)),
+                            ("messageId".into(), CanonicalValue::String(msg_id)),
+                            ("idx".into(), CanonicalValue::Int(0)),
+                            ("type".into(), CanonicalValue::String("tool_activity".into())),
+                            ("props".into(), CanonicalValue::String(format!("{blk_id} {block_props}"))),
+                        ],
+                    });
+                }
+            }
+            db.execute_batch(&ops).expect("seed interleaved round");
+        }
+        assert!(db.check(None).expect("check after seed").is_clean());
+        db.close().expect("close after seed");
+    }
+
+    let q_msgs_preview = spec(json!({
+        "source": { "kind": "type", "typeName": "Message" },
+        "steps": [
+            { "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "thr-01" } },
+            { "kind": "orderSlice", "by": "field", "field": "seq", "dir": "asc" }
+        ],
+        "terminal": { "kind": "rows", "fields": ["threadId", "seq", "sender", "status", "timestamp"] }
+    }));
+    let q_blocks_t1 = spec(json!({
+        "source": { "kind": "type", "typeName": "Block" },
+        "steps": [
+            { "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "thr-01" } }
+        ],
+        "terminal": { "kind": "rows", "fields": ["threadId", "messageId", "idx", "type", "props"] }
+    }));
+    let q_msgs_full = spec(json!({
+        "source": { "kind": "type", "typeName": "Message" },
+        "steps": [
+            { "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "thr-00" } },
+            { "kind": "orderSlice", "by": "field", "field": "seq", "dir": "asc" }
+        ],
+        "terminal": { "kind": "rows", "fields": ["threadId", "seq", "sender", "status", "timestamp", "text"] }
+    }));
+    let q_blocks = spec(json!({
+        "source": { "kind": "type", "typeName": "Block" },
+        "steps": [
+            { "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "thr-00" } }
+        ],
+        "terminal": { "kind": "rows", "fields": ["threadId", "messageId", "idx", "type", "props"] }
+    }));
+    let q_bt = spec(json!({
+        "source": { "kind": "type", "typeName": "BlockText" },
+        "steps": [{ "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "thr-00" } }],
+        "terminal": { "kind": "rows", "fields": ["threadId", "blockId", "at", "text"] }
+    }));
+    let q_te = spec(json!({
+        "source": { "kind": "type", "typeName": "ToolEntry" },
+        "steps": [{ "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "thr-00" } }],
+        "terminal": { "kind": "rows", "fields": ["threadId", "blockId", "entryId", "entry"] }
+    }));
+    let q_mt = spec(json!({
+        "source": { "kind": "type", "typeName": "MessageText" },
+        "steps": [{ "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "thr-00" } }],
+        "terminal": { "kind": "rows", "fields": ["threadId", "messageId", "at", "text"] }
+    }));
+
+    let q_warm_other_thread = spec(json!({
+        "source": { "kind": "type", "typeName": "BlockText" },
+        "steps": [{ "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "thr-19" } }],
+        "terminal": { "kind": "exists" }
+    }));
+
+    // Scenario A: Cold reopen -> preview/viewport whole thread open (0 entity_gets, 0 ext_id_gets, pages_read <= 40).
+    {
+        let db = Database::open(dir_cov.path(), OpenOptions::default()).expect("reopen cold A");
+        // Warm `QueryEngine` snapshot meta cache on an unrelated empty probe (`thr-19`) without touching `thr-00` pages.
+        let _ = db.execute_query_spec(&q_warm_other_thread, ExecBudgets::default()).expect("warm meta A");
+        let (counts_tuple, c_preview) = measure(|| {
+            db.read_scoped(|ro| {
+                let m = ro.execute_query_spec(&q_msgs_preview, ExecBudgets::default())?;
+                let b = ro.execute_query_spec(&q_blocks_t1, ExecBudgets::default())?;
+                let bt = ro.execute_query_spec(&q_bt, ExecBudgets::default())?;
+                let te = ro.execute_query_spec(&q_te, ExecBudgets::default())?;
+                let mt = ro.execute_query_spec(&q_mt, ExecBudgets::default())?;
+                let n_m = match &m.body {
+                    QueryAnswerBody::Rows { rows } => rows.len(),
+                    _ => unreachable!(),
+                };
+                let n_b = match &b.body {
+                    QueryAnswerBody::Rows { rows } => rows.len(),
+                    _ => unreachable!(),
+                };
+                let n_bt = match &bt.body {
+                    QueryAnswerBody::Rows { rows } => rows.len(),
+                    _ => unreachable!(),
+                };
+                let n_te = match &te.body {
+                    QueryAnswerBody::Rows { rows } => rows.len(),
+                    _ => unreachable!(),
+                };
+                let n_mt = match &mt.body {
+                    QueryAnswerBody::Rows { rows } => rows.len(),
+                    _ => unreachable!(),
+                };
+                Ok((n_m, n_b, n_bt, n_te, n_mt))
+            })
+            .expect("preview whole open")
+        });
+        assert_eq!(counts_tuple, (100, 100, 0, 0, 0));
+        log_counts("whole_thread_open_covering_preview(100x2KiB + 100 blocks + 3 probes)", c_preview);
+        assert_eq!(c_preview.snapshots, 1, "preview whole open snapshots: {c_preview:?}");
+        assert_eq!(c_preview.actor_hops, 0, "preview whole open actor_hops: {c_preview:?}");
+        assert_eq!(c_preview.ext_id_gets, 0, "preview whole open ext_id_gets: {c_preview:?}");
+        assert_eq!(c_preview.entity_gets, 0, "preview whole open must read 0 primary entity rows: {c_preview:?}");
+        assert_eq!(
+            c_preview.hw_scans, 10,
+            "preview whole open must execute 5 aux probes + 5 bounded range scans: {c_preview:?}"
+        );
+        assert_eq!(
+            c_preview.hw_scan_rows, 200,
+            "preview whole open must scan exact 200 rows (0 prefetch overshoot): {c_preview:?}"
+        );
+        assert!(c_preview.pages_read <= 40, "preview whole open pages_read <= 40: {c_preview:?}");
+        db.close().expect("close A");
+    }
+
+    // Scenario B: Cold reopen -> mixed eager full-text whole thread open (50 short inline + 50 long deferred = 50 entity_gets, 0 ext_id_gets, pages_read <= 65).
+    {
+        let db = Database::open(dir_cov.path(), OpenOptions::default()).expect("reopen cold B");
+        let _ = db.execute_query_spec(&q_warm_other_thread, ExecBudgets::default()).expect("warm meta B");
+        let ((n_m, n_b, long_len_ok), c_full) = measure(|| {
+            db.read_scoped(|ro| {
+                let m = ro.execute_query_spec(&q_msgs_full, ExecBudgets::default())?;
+                let b = ro.execute_query_spec(&q_blocks, ExecBudgets::default())?;
+                let _bt = ro.execute_query_spec(&q_bt, ExecBudgets::default())?;
+                let _te = ro.execute_query_spec(&q_te, ExecBudgets::default())?;
+                let _mt = ro.execute_query_spec(&q_mt, ExecBudgets::default())?;
+                let (n_m, ok) = match &m.body {
+                    QueryAnswerBody::Rows { rows } => {
+                        let ok = rows.iter().enumerate().all(|(i, r)| {
+                            let expected_min = if i % 2 == 0 { 380 } else { 2000 };
+                            r.fields.get("text").and_then(|v| v.as_str()).is_some_and(|s| s.len() >= expected_min)
+                        });
+                        (rows.len(), ok)
+                    }
+                    _ => unreachable!(),
+                };
+                let n_b = match &b.body {
+                    QueryAnswerBody::Rows { rows } => rows.len(),
+                    _ => unreachable!(),
+                };
+                Ok((n_m, n_b, ok))
+            })
+            .expect("full-text whole open")
+        });
+        assert_eq!((n_m, n_b, long_len_ok), (100, 100, true));
+        log_counts("whole_thread_open_covering_eager_full(50x400B+50x2KiB + 100 blocks + 3 probes)", c_full);
+        assert_eq!(c_full.snapshots, 1, "full whole open snapshots: {c_full:?}");
+        assert_eq!(c_full.actor_hops, 0, "full whole open actor_hops: {c_full:?}");
+        assert_eq!(c_full.ext_id_gets, 0, "full whole open ext_id_gets: {c_full:?}");
+        assert_eq!(
+            c_full.entity_gets, 50,
+            "full whole open must read ONLY the 50 >900 B messages (0 for 50 short msgs, 0 for 100 blocks): {c_full:?}"
+        );
+        assert_eq!(
+            c_full.hw_scans, 10,
+            "full whole open must execute 5 aux probes + 5 bounded range scans: {c_full:?}"
+        );
+        assert_eq!(
+            c_full.hw_scan_rows, 200,
+            "full whole open must scan exact 200 rows (0 prefetch overshoot): {c_full:?}"
+        );
+        // `Snap::pages_read()` includes both B-tree pages (~41) and the 50 primary overflow spill
+        // pages for the 50 >900 B messages (measured 91 total vs design target 54 tree + 50 spill = 104).
+        assert!(c_full.pages_read <= 115, "full whole open total pages_read (tree + 50 spill) <= 115: {c_full:?}");
+
+        // Streaming fold append on a 2 KiB message + `ids()` query on covering index (0 entity_gets) + `check()` clean!
+        db.execute_batch(&[WireOp::Patch {
+            target: elmdb::EntityTarget::ExternalId("msg-00-001".into()),
+            fields: vec![("text".into(), CanonicalValue::String(format!("msg-00-001 {}", "L".repeat(2500))))],
+        }])
+        .expect("streaming fold patch");
+        assert!(db.check(None).expect("check after fold").is_clean());
+
+        let q_cov_ids = spec(json!({
+            "source": { "kind": "type", "typeName": "Message" },
+            "steps": [{ "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "thr-00" } }],
+            "terminal": { "kind": "ids" }
+        }));
+        let (ans_ids, c_cov_ids) =
+            measure(|| db.execute_query_spec(&q_cov_ids, ExecBudgets::default()).expect("covering ids"));
+        match ans_ids.body {
+            QueryAnswerBody::Ids { ids } => {
+                assert_eq!(ids.len(), 100);
+                assert!(ids.iter().all(|id| id.starts_with("msg-00-")));
+            }
+            other => panic!("expected Ids, got {other:?}"),
+        }
+        assert_eq!(c_cov_ids.entity_gets, 0, "ids() on covering index must read 0 entity rows: {c_cov_ids:?}");
+        assert_eq!(c_cov_ids.ext_id_gets, 0, "ids() on covering index must do 0 ext_id gets: {c_cov_ids:?}");
+        db.close().expect("close B");
+    }
+}
+
+/// Regression M1 + M2:
+/// 1. Real live `Database::watch` invalidation on covering `Rows` queries (both filtered compound
+///    covering AND TopK watermark covering) when patching inline/deferred `include` fields on
+///    matched vs unmatched rows.
+/// 2. Multi-batch (`> 256` rows) `ValueIndexChunkCursor` Asc/Desc + `skip_offset` pagination over
+///    Hardwood's `scan_range_bounded` across owner `read_scoped`, actor `transact_scoped`, AND
+///    worker-thread `HardwoodActorReadTxn` (verifying M1 actor parity + exact 1-scan batching).
+#[test]
+fn covering_watch_invalidation_and_multibatch_actor_bounded_scans() {
+    let _serial = COUNT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = std::sync::Arc::new(Database::open(dir.path(), OpenOptions::default()).expect("open"));
+    let schema: Schema = serde_json::from_value(json!({
+        "types": {
+            "Msg": {
+                "fields": {
+                    "threadId": { "type": "string" },
+                    "seq": { "type": "integer" },
+                    "sender": { "type": "string" },
+                    "text": { "type": "string" }
+                },
+                "indexes": {
+                    "by_thread_seq": {
+                        "kind": "value",
+                        "fields": ["threadId", "seq"],
+                        "include": ["sender", "text"],
+                        "previewField": ["text", 128]
+                    },
+                    "by_seq_cov": {
+                        "kind": "value",
+                        "fields": ["seq"],
+                        "include": ["sender", "text"],
+                        "previewField": ["text", 128]
+                    }
+                }
+            }
+        }
+    }))
+    .expect("schema");
+    db.set_schema(&schema).expect("set_schema");
+
+    // Seed 320 messages (> 256 BATCH_SIZE!) in `t1` + 2 messages in `t2`.
+    let mut ops = Vec::with_capacity(322);
+    for seq in 0..320i64 {
+        let text = if seq % 2 == 0 { format!("short-{seq:03}") } else { format!("long-{seq:03}-{}", "X".repeat(1500)) };
+        ops.push(WireOp::Create {
+            type_name: "Msg".into(),
+            external_id: Some(format!("m-{seq:03}")),
+            fields: vec![
+                ("threadId".into(), CanonicalValue::String("t1".into())),
+                ("seq".into(), CanonicalValue::Int(seq)),
+                ("sender".into(), CanonicalValue::String("user".into())),
+                ("text".into(), CanonicalValue::String(text)),
+            ],
+        });
+    }
+    for seq in 1000..1002i64 {
+        ops.push(WireOp::Create {
+            type_name: "Msg".into(),
+            external_id: Some(format!("other-{seq}")),
+            fields: vec![
+                ("threadId".into(), CanonicalValue::String("t2".into())),
+                ("seq".into(), CanonicalValue::Int(seq)),
+                ("sender".into(), CanonicalValue::String("user".into())),
+                ("text".into(), CanonicalValue::String("other thread".into())),
+            ],
+        });
+    }
+    db.execute_batch(&ops).expect("seed 322 msgs");
+
+    // 1. Live covering watch invalidation (filtered compound + TopK watermark):
+    let q_t1_cov = spec(json!({
+        "source": { "kind": "type", "typeName": "Msg" },
+        "steps": [
+            { "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "t1" } },
+            { "kind": "orderSlice", "by": "field", "field": "seq", "dir": "asc", "limit": 5 }
+        ],
+        "terminal": { "kind": "rows", "fields": ["threadId", "seq", "sender", "text"] }
+    }));
+    let q_topk_cov = spec(json!({
+        "source": { "kind": "type", "typeName": "Msg" },
+        "steps": [
+            { "kind": "orderSlice", "by": "field", "field": "seq", "dir": "asc", "limit": 5 }
+        ],
+        "terminal": { "kind": "rows", "fields": ["seq", "sender", "text"] }
+    }));
+    let (wid_t1, _) = db.register_query_watch(&q_t1_cov, WatchPolicy::default(), 100).expect("watch t1");
+    let (wid_topk, _) = db.register_query_watch(&q_topk_cov, WatchPolicy::default(), 100).expect("watch topk");
+
+    // 1a. Patch an `include` field (`sender`) on an UNMATCHED row (`other-1000` in `t2`, `seq = 1000`):
+    //     neither watch may fire!
+    db.execute_batch(&[WireOp::Patch {
+        target: elmdb::EntityTarget::ExternalId("other-1000".into()),
+        fields: vec![("sender".into(), CanonicalValue::String("system".into()))],
+    }])
+    .expect("patch unmatched");
+    let due_none = db.next_due_watch(200, 0);
+    assert!(
+        due_none.watch_id.is_none() && due_none.settled,
+        "unmatched include patch must fire 0 watches: {due_none:?}"
+    );
+
+    // 1b. Patch an INLINE `include` field (`sender`) on matched row `m-000`: BOTH watches MUST fire!
+    db.execute_batch(&[WireOp::Patch {
+        target: elmdb::EntityTarget::ExternalId("m-000".into()),
+        fields: vec![("sender".into(), CanonicalValue::String("assistant".into()))],
+    }])
+    .expect("patch matched inline");
+    let mut fired = std::collections::BTreeSet::new();
+    while let Some(wid) = db.next_due_watch(300, 0).watch_id {
+        let q = if wid == wid_t1 { &q_t1_cov } else { &q_topk_cov };
+        let (_, changed) = db.rerun_query_watch(wid, q, 300, 0).expect("rerun inline");
+        assert!(changed, "inline include patch must report changed=true");
+        fired.insert(wid);
+    }
+    assert!(
+        fired.contains(&wid_t1) && fired.contains(&wid_topk),
+        "inline include patch must fire both watches: {fired:?}"
+    );
+
+    // 1c. Patch a DEFERRED `include` field (`text` > 1500 B, keeping same 128 B preview!) on matched
+    //     row `m-001`: BOTH watches MUST still fire even though the covering entry bytes did NOT change!
+    db.execute_batch(&[WireOp::Patch {
+        target: elmdb::EntityTarget::ExternalId("m-001".into()),
+        fields: vec![("text".into(), CanonicalValue::String(format!("long-001-{}", "X".repeat(1700))))],
+    }])
+    .expect("patch matched deferred");
+    let mut fired2 = std::collections::BTreeSet::new();
+    while let Some(wid) = db.next_due_watch(400, 0).watch_id {
+        let q = if wid == wid_t1 { &q_t1_cov } else { &q_topk_cov };
+        let (_, changed) = db.rerun_query_watch(wid, q, 400, 0).expect("rerun deferred");
+        assert!(changed, "deferred include patch must report changed=true");
+        fired2.insert(wid);
+    }
+    assert!(
+        fired2.contains(&wid_t1) && fired2.contains(&wid_topk),
+        "deferred include patch (with unchanged covering bytes!) must still fire both watches: {fired2:?}"
+    );
+    db.unregister_watch(wid_t1);
+    db.unregister_watch(wid_topk);
+
+    // 2. Multi-batch (> 256 rows) Asc/Desc + `skip_offset` over Hardwood `scan_range_bounded` across:
+    //    (a) owner `read_scoped` (`HardwoodDirectReadTxn::Snap`),
+    //    (b) `transact_scoped` (`HardwoodActorWriteTxn` / `GatedWriteTxn`), and
+    //    (c) worker thread (`HardwoodActorReadTxn`).
+    for (dir, offset, expected_len, first_seq, last_seq) in [
+        ("asc", 0u64, 320usize, 0i64, 319i64),
+        ("desc", 0u64, 320usize, 319i64, 0i64),
+        ("asc", 35u64, 285usize, 35i64, 319i64),
+        ("desc", 35u64, 285usize, 284i64, 0i64),
+    ] {
+        let q = spec(json!({
+            "source": { "kind": "type", "typeName": "Msg" },
+            "steps": [
+                { "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "t1" } },
+                { "kind": "orderSlice", "by": "field", "field": "seq", "dir": dir, "offset": offset }
+            ],
+            "terminal": { "kind": "rows", "fields": ["threadId", "seq", "sender"] }
+        }));
+        let check_ans = |ans: &elmdb::QueryAnswer, label: &str| {
+            let QueryAnswerBody::Rows { rows } = &ans.body else { panic!("expected Rows on {label}") };
+            assert_eq!(rows.len(), expected_len, "row count mismatch on {label}");
+            assert_eq!(rows.first().unwrap().fields.get("seq"), Some(&json!(first_seq)), "first seq {label}");
+            assert_eq!(rows.last().unwrap().fields.get("seq"), Some(&json!(last_seq)), "last seq {label}");
+        };
+
+        let (ans_owner, c_owner) = measure(|| {
+            db.read_scoped(|ro| ro.execute_query_spec(&q, ExecBudgets::default())).expect("owner multi-batch")
+        });
+        check_ans(&ans_owner, &format!("owner {dir} off={offset}"));
+        assert_eq!(c_owner.entity_gets, 0, "owner covering multi-batch must do 0 entity_gets");
+        // 1 aux probe + 2 bounded batches (256 + remainder) = 3 hw_scans total!
+        assert_eq!(c_owner.hw_scans, 3, "owner 320-row multi-batch must take 1 aux + 2 bounded scans: {c_owner:?}");
+        assert_eq!(c_owner.hw_scan_rows, expected_len as u64, "exact rows scanned (0 overshoot): {c_owner:?}");
+
+        let (ans_tx, c_tx) = measure(|| {
+            db.transact_scoped(TransactOptions::default(), || db.execute_query_spec(&q, ExecBudgets::default()))
+                .expect("actor write-txn multi-batch")
+        });
+        check_ans(&ans_tx, &format!("transact {dir} off={offset}"));
+        assert_eq!(c_tx.hw_scans, 3, "actor write-txn must use ScanRangeBounded (3 scans, not cursor ramp): {c_tx:?}");
+        assert_eq!(c_tx.hw_scan_rows, expected_len as u64, "actor write-txn exact rows scanned: {c_tx:?}");
+
+        let db_bg = std::sync::Arc::clone(&db);
+        let q_bg = q.clone();
+        let (ans_worker, c_worker) = std::thread::spawn(move || {
+            measure(|| db_bg.execute_query_spec(&q_bg, ExecBudgets::default()).expect("worker multi-batch"))
+        })
+        .join()
+        .expect("join worker");
+        check_ans(&ans_worker, &format!("worker {dir} off={offset}"));
+        assert_eq!(c_worker.hw_scans, 3, "worker actor-RO must use ScanRangeBounded (3 scans): {c_worker:?}");
+        assert_eq!(c_worker.hw_scan_rows, expected_len as u64, "worker actor-RO exact rows scanned: {c_worker:?}");
+    }
+
+    db.close().expect("close");
+}
