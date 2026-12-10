@@ -593,6 +593,62 @@ impl OracleSut {
                 .collect();
             assert_eq!(got, expected, "Trigram index Contains mismatch for 'road'");
         }
+
+        // 10. Trash-in-key invariants: live & with-trashed `Type` counts, `Types` counts,
+        // `stats().type_counts`, and unfiltered `Type` `Ids` scans match `ref_state.rows`.
+        {
+            let expected_live_ids: BTreeSet<String> =
+                ref_state.rows.iter().filter(|(_, r)| !r.trashed).map(|(id, _)| id.clone()).collect();
+            let expected_all_ids: BTreeSet<String> = ref_state.rows.keys().cloned().collect();
+            let expected_live_count = expected_live_ids.len() as u64;
+            let expected_all_count = expected_all_ids.len() as u64;
+
+            for (include_trashed, expected_ids, expected_count) in
+                [(false, &expected_live_ids, expected_live_count), (true, &expected_all_ids, expected_all_count)]
+            {
+                let count_spec = QuerySpec {
+                    source: QuerySource::Type { type_name: "Note".into(), include_trashed },
+                    steps: vec![],
+                    terminal: Some(QueryTerminal::Count),
+                    explain: false,
+                };
+                assert_eq!(
+                    self.db.execute_query_spec(&count_spec, ExecBudgets::default()).unwrap().body,
+                    QueryAnswerBody::Count { count: expected_count },
+                    "Type count mismatch (include_trashed={include_trashed})"
+                );
+
+                let ids_spec = QuerySpec {
+                    source: QuerySource::Type { type_name: "Note".into(), include_trashed },
+                    steps: vec![],
+                    terminal: Some(QueryTerminal::Ids),
+                    explain: false,
+                };
+                let got_ids = ids_from_answer(&self.db.execute_query_spec(&ids_spec, ExecBudgets::default()).unwrap());
+                assert_eq!(got_ids, *expected_ids, "Type Ids scan mismatch (include_trashed={include_trashed})");
+
+                let types_count_spec = QuerySpec {
+                    source: QuerySource::Types { type_names: vec!["Note".into(), "Audit".into()], include_trashed },
+                    steps: vec![],
+                    terminal: Some(QueryTerminal::Count),
+                    explain: false,
+                };
+                let got_types_count =
+                    match self.db.execute_query_spec(&types_count_spec, ExecBudgets::default()).unwrap().body {
+                        QueryAnswerBody::Count { count } => count,
+                        other => panic!("unexpected QueryAnswerBody: {other:?}"),
+                    };
+                let expected_types_count = expected_count + ref_state.audits.len() as u64;
+                assert_eq!(
+                    got_types_count, expected_types_count,
+                    "Types count mismatch (include_trashed={include_trashed})"
+                );
+            }
+
+            let stats = self.db.stats().unwrap();
+            let got_stats_note = stats.type_counts.get("Note").copied().unwrap_or(0);
+            assert_eq!(got_stats_note, expected_all_count, "stats().type_counts['Note'] mismatch");
+        }
     }
 }
 
@@ -1109,6 +1165,19 @@ impl StateMachineTest for OracleSut {
                     let b = loaded.get_row_resolved(id).unwrap();
                     assert_eq!(a, b, "dump/load resolved row mismatch on {id}");
                 }
+                for include_trashed in [false, true] {
+                    let q = QuerySpec {
+                        source: QuerySource::Type { type_name: "Note".into(), include_trashed },
+                        steps: vec![],
+                        terminal: Some(QueryTerminal::Count),
+                        explain: false,
+                    };
+                    assert_eq!(
+                        state.db.execute_query_spec(&q, ExecBudgets::default()).unwrap().body,
+                        loaded.execute_query_spec(&q, ExecBudgets::default()).unwrap().body,
+                        "dump/load Note count mismatch (include_trashed={include_trashed})"
+                    );
+                }
                 loaded.close().unwrap();
             }
             Transition::CheckInvariants => {
@@ -1218,6 +1287,7 @@ fn step_coverage_guard_runs_all_oracle_transitions() {
         Transition::Unlink { src_idx: 0, dst_idx: 1 },
         Transition::Link { src_idx: 0, dst_idx: 1 },
         Transition::Trash { id_idx: 1 }, // frees slug s-gamma (`slug_idx: Some(2)`)
+        Transition::TrashSavepointRollback { id_idx: 1 }, // already-trashed rollback branch
         Transition::Patch { id_idx: 1, status_idx: 0, slug_idx: None, body_idx: 0, extra: None }, // EntityTrashed
         Transition::Create {
             id_idx: 5,

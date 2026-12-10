@@ -6986,4 +6986,114 @@ mod projected_read_tests {
         let sliced = scan_type_keys_in_range(&ro, &dbs, tid, Some(EntityKey(10)), Some(EntityKey(40)), 3).unwrap();
         assert_eq!(sliced, vec![EntityKey(20), EntityKey(30), EntityKey(40)]);
     }
+
+    #[test]
+    fn count_type_keys_handles_boundary_type_ids_and_adjacent_tags() {
+        /// Thin `KvRead` wrapper that implements `count_in` via exact range scan.
+        struct CountedRead<R>(R);
+
+        impl<R: KvRead> KvRead for CountedRead<R> {
+            type Cursor<'c>
+                = R::Cursor<'c>
+            where
+                Self: 'c;
+
+            fn get(
+                &self,
+                db: SubDbHandle,
+                key: &[u8],
+            ) -> std::result::Result<Option<std::borrow::Cow<'_, [u8]>>, StorageError> {
+                self.0.get(db, key)
+            }
+            fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
+                self.0.cursor(db)
+            }
+            fn txnid(&self) -> u64 {
+                self.0.txnid()
+            }
+            fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
+                self.0.entries(db)
+            }
+            fn open_subdb_existing(
+                &self,
+                name: &str,
+                flags: DbFlags,
+            ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+                self.0.open_subdb_existing(name, flags)
+            }
+            fn count_in(
+                &self,
+                db: SubDbHandle,
+                lower: std::ops::Bound<&[u8]>,
+                upper: std::ops::Bound<&[u8]>,
+            ) -> std::result::Result<Option<u64>, StorageError> {
+                let mut cur = self.0.cursor(db)?;
+                let mut entry = match lower {
+                    std::ops::Bound::Unbounded => cur.first()?,
+                    std::ops::Bound::Included(k) => cur.seek_ge(k)?,
+                    std::ops::Bound::Excluded(k) => {
+                        let e = cur.seek_ge(k)?;
+                        if e.as_ref().is_some_and(|(ek, _)| ek.as_ref() == k) { cur.next()? } else { e }
+                    }
+                };
+                let mut n = 0u64;
+                while let Some((k, _)) = entry {
+                    let in_hi = match upper {
+                        std::ops::Bound::Unbounded => true,
+                        std::ops::Bound::Included(hi) => k.as_ref() <= hi,
+                        std::ops::Bound::Excluded(hi) => k.as_ref() < hi,
+                    };
+                    if !in_hi {
+                        break;
+                    }
+                    n += 1;
+                    entry = cur.next()?;
+                }
+                Ok(Some(n))
+            }
+        }
+
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x79; 16]));
+        let clock = SimClock::new(1_000);
+        let (eng, _) =
+            Engine::open(store, vfs, clock, std::path::PathBuf::from("/sim-type-count-bounds"), DurabilityMode::Unsafe)
+                .unwrap();
+        let dbs = eng.dbs();
+        let tid_min = TypeId(0);
+        let tid_max = TypeId(u16::MAX);
+        let tid_empty = TypeId(42);
+        let tid_trashed_only = TypeId(99);
+
+        {
+            let mut w = eng.gate.begin_write().unwrap();
+            // TypeId(0): 2 live, 1 trashed.
+            w.put(dbs.adj, &type_membership_key(tid_min, EntityKey(1), false), &[]).unwrap();
+            w.put(dbs.adj, &type_membership_key(tid_min, EntityKey(2), false), &[]).unwrap();
+            w.put(dbs.adj, &type_membership_key(tid_min, EntityKey(3), true), &[]).unwrap();
+            // TypeId(u16::MAX): 3 live, 2 trashed (tests `checked_add(1) == None` upper bound `[tag + 1]`).
+            for ek in [10u64, 11, 12] {
+                w.put(dbs.adj, &type_membership_key(tid_max, EntityKey(ek), false), &[]).unwrap();
+            }
+            for ek in [20u64, 21] {
+                w.put(dbs.adj, &type_membership_key(tid_max, EntityKey(ek), true), &[]).unwrap();
+            }
+            // Trashed-only type: 0 live, 2 trashed.
+            w.put(dbs.adj, &type_membership_key(tid_trashed_only, EntityKey(30), true), &[]).unwrap();
+            w.put(dbs.adj, &type_membership_key(tid_trashed_only, EntityKey(31), true), &[]).unwrap();
+            // Sentinel key at tag `TAG_TYPE_TRASHED + 1` to ensure TypeId(u16::MAX) trashed bound stops cleanly.
+            w.put(dbs.adj, &[TAG_TYPE_TRASHED + 1, 0, 0], &[]).unwrap();
+            w.commit().unwrap();
+        }
+
+        let ro = CountedRead(eng.gate.begin_read().unwrap());
+        assert_eq!(count_type_keys(&ro, &dbs, tid_min, false).unwrap(), Some(2));
+        assert_eq!(count_type_keys(&ro, &dbs, tid_min, true).unwrap(), Some(3));
+        assert_eq!(count_type_keys(&ro, &dbs, tid_max, false).unwrap(), Some(3));
+        assert_eq!(count_type_keys(&ro, &dbs, tid_max, true).unwrap(), Some(5));
+        assert_eq!(count_type_keys(&ro, &dbs, tid_empty, false).unwrap(), Some(0));
+        assert_eq!(count_type_keys(&ro, &dbs, tid_empty, true).unwrap(), Some(0));
+        assert_eq!(count_type_keys(&ro, &dbs, tid_trashed_only, false).unwrap(), Some(0));
+        assert_eq!(count_type_keys(&ro, &dbs, tid_trashed_only, true).unwrap(), Some(2));
+    }
 }

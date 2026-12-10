@@ -270,6 +270,14 @@ impl StreamOp {
                         let ek = pending[*pending_pos];
                         *pending_pos += 1;
                         ctx.check_cancel()?;
+                        if ctx.force_unoptimized && !*include_trashed {
+                            let Some((_, is_trashed)) = ctx.read_header_meta(ek)? else {
+                                continue;
+                            };
+                            if is_trashed {
+                                continue;
+                            }
+                        }
                         out.push(ek, 0.0);
                         continue;
                     }
@@ -277,7 +285,7 @@ impl StreamOp {
                         break;
                     }
                     ctx.check_cancel()?;
-                    let keys = if *include_trashed {
+                    let keys = if *include_trashed || ctx.force_unoptimized {
                         scan_type_keys_in_range(ctx.txn, &ctx.dbs, *type_id, *after, None, cap)?
                     } else {
                         scan_live_type_keys_in_range(ctx.txn, &ctx.dbs, *type_id, *after, None, cap)?
@@ -876,29 +884,31 @@ impl QueryEngine {
                     let mut uniq_types: Vec<TypeId> = type_ids.clone();
                     uniq_types.sort_unstable();
                     uniq_types.dedup();
-                    let mut total = 0u64;
-                    let mut all_counted = true;
-                    for &tid in &uniq_types {
-                        ctx.check_cancel()?;
-                        match count_type_keys(ctx.txn, &ctx.dbs, tid, *include_trashed)? {
-                            Some(c) => total = total.saturating_add(c),
-                            None => {
-                                all_counted = false;
-                                break;
+                    if !uniq_types.is_empty() {
+                        let mut total = 0u64;
+                        let mut all_counted = true;
+                        for &tid in &uniq_types {
+                            ctx.check_cancel()?;
+                            match count_type_keys(ctx.txn, &ctx.dbs, tid, *include_trashed)? {
+                                Some(c) => total = total.saturating_add(c),
+                                None => {
+                                    all_counted = false;
+                                    break;
+                                }
                             }
                         }
-                    }
-                    if all_counted {
-                        for &tid in &uniq_types {
-                            ctx.recorder.record_type_scan(tid);
+                        if all_counted {
+                            for &tid in &uniq_types {
+                                ctx.recorder.record_type_scan(tid);
+                            }
+                            ctx.explain.count_pushdown = true;
+                            ctx.explain.rows_returned = 1;
+                            return Ok(QueryOutput {
+                                result: QueryResult::Count(total),
+                                explain: ctx.explain,
+                                next_cursor: None,
+                            });
                         }
-                        ctx.explain.count_pushdown = true;
-                        ctx.explain.rows_returned = 1;
-                        return Ok(QueryOutput {
-                            result: QueryResult::Count(total),
-                            explain: ctx.explain,
-                            next_cursor: None,
-                        });
                     }
                 }
                 _ => {}
@@ -2199,7 +2209,7 @@ fn eval_source<R: KvRead>(ctx: &mut ExecCtx<'_, R>, src: &SourceSpec, limit_hint
                 let mut after: Option<EntityKey> = None;
                 loop {
                     ctx.check_cancel()?;
-                    let keys = if *include_trashed {
+                    let keys = if *include_trashed || ctx.force_unoptimized {
                         scan_type_keys_in_range(ctx.txn, &ctx.dbs, tid, after, None, BATCH_SIZE)?
                     } else {
                         scan_live_type_keys_in_range(ctx.txn, &ctx.dbs, tid, after, None, BATCH_SIZE)?
@@ -2211,6 +2221,14 @@ fn eval_source<R: KvRead>(ctx: &mut ExecCtx<'_, R>, src: &SourceSpec, limit_hint
                     after = keys.last().copied();
                     for ek in keys {
                         ctx.check_cancel()?;
+                        if ctx.force_unoptimized && !*include_trashed {
+                            let Some((_, is_trashed)) = ctx.read_header_meta(ek)? else {
+                                continue;
+                            };
+                            if is_trashed {
+                                continue;
+                            }
+                        }
                         ctx.charge_heap(16)?;
                         out.push((ek, 0.0));
                     }
