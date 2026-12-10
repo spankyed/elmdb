@@ -317,7 +317,9 @@ enum RoCmd {
         name: String,
         reply: ReplyTx<Result<Option<StoredCursorValue>, HardwoodError>>,
     },
-    EndRead,
+    EndRead {
+        reply: Option<ReplyTx<Result<(), StorageError>>>,
+    },
 }
 
 enum BulkLoadMsg {
@@ -642,7 +644,7 @@ fn run_ro_loop(
     snap_seq: Seq,
     trimmed_through: Option<Seq>,
     queue: &Queue<RoCmd>,
-) {
+) -> Option<ReplyTx<Result<(), StorageError>>> {
     while let Some(cmd) = queue.recv() {
         match cmd {
             RoCmd::Get { db, key, reply } => {
@@ -716,9 +718,10 @@ fn run_ro_loop(
             RoCmd::ReadCursor { name, reply } => {
                 reply.send(read_cursor_snap(snap, &name));
             }
-            RoCmd::EndRead => break,
+            RoCmd::EndRead { reply } => return reply,
         }
     }
+    None
 }
 
 fn run_write_loop(
@@ -1616,6 +1619,7 @@ fn run_actor_thread(
                 let trimmed = store.known_trimmed_through();
                 let registry = store.registry();
                 let mut reply_slot = Some(reply);
+                let mut end_reply_slot: Option<ReplyTx<Result<(), StorageError>>> = None;
                 crate::op_counts::record_snapshot();
                 let run_body = |snap: &mut Snap<'_>| -> Result<(), HardwoodError> {
                     let snap_seq = snap.seq()?;
@@ -1623,15 +1627,25 @@ fn run_actor_thread(
                     if let Some(r) = reply_slot.take() {
                         r.send(Ok(txnid));
                     }
-                    run_ro_loop(snap, registry, snap_seq, trimmed, &ro_queue);
+                    end_reply_slot = run_ro_loop(snap, registry, snap_seq, trimmed, &ro_queue);
                     crate::op_counts::record_pages_read_with(|| snap.pages_read());
                     Ok(())
                 };
                 let res = if kept { store.read_kept(run_body) } else { store.read(run_body) };
-                if let Err(err) = res
-                    && let Some(r) = reply_slot.take()
-                {
-                    r.send(Err(StorageError::from(err)));
+                match res {
+                    Ok(((), _seq)) => {
+                        if let Some(er) = end_reply_slot.take() {
+                            er.send(Ok(()));
+                        }
+                    }
+                    Err(err) => {
+                        let se = StorageError::from(err);
+                        if let Some(r) = reply_slot.take() {
+                            r.send(Err(se));
+                        } else if let Some(er) = end_reply_slot.take() {
+                            er.send(Err(se));
+                        }
+                    }
                 }
             }
             ActorCmd::BeginWrite { unit_queue, reply } => {
@@ -1815,6 +1829,13 @@ struct ThreadReader {
     epoch_gen: u64,
 }
 
+struct ActiveActorRead {
+    ro_queue: Arc<Queue<RoCmd>>,
+    txnid: u64,
+    kept: bool,
+    depth: usize,
+}
+
 elmdb_storage::locks::sync::thread_local! {
     /// Owner-thread long-lived `hardwood::Db` readers keyed by `HardwoodActorHandle::lock_scope`.
     ///
@@ -1822,6 +1843,15 @@ elmdb_storage::locks::sync::thread_local! {
     /// direct `hardwood::Db` here (0 actor hops); every other thread routes through the actor thread
     /// so foreign worker threads never leak open `hardwood::Db` handles, mmaps, or `own-*` files.
     static THREAD_READERS: std::cell::RefCell<HashMap<LockScopeId, ThreadReader>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// Active foreign-thread actor-backed read scopes on the current thread, keyed by
+    /// `HardwoodActorHandle::lock_scope`.
+    ///
+    /// While an entry is present, the DB's actor thread is blocked inside `run_ro_loop` serving
+    /// `ro_queue`. Nested reads on the same thread reuse `ro_queue` (zero deadlock, shared
+    /// snapshot), and any synchronous `ActorCmd` fails fast instead of self-deadlocking on
+    /// `cmd_queue`.
+    static ACTIVE_ACTOR_READS: std::cell::RefCell<HashMap<LockScopeId, ActiveActorRead>> =
         std::cell::RefCell::new(HashMap::new());
 }
 
@@ -1837,6 +1867,33 @@ fn try_with_thread_readers<R>(
     f: impl FnOnce(&std::cell::RefCell<HashMap<LockScopeId, ThreadReader>>) -> R,
 ) -> Option<R> {
     Some(THREAD_READERS.with(f))
+}
+
+#[cfg(not(any(loom, shuttle)))]
+fn try_with_actor_reads<R>(
+    f: impl FnOnce(&std::cell::RefCell<HashMap<LockScopeId, ActiveActorRead>>) -> R,
+) -> Option<R> {
+    ACTIVE_ACTOR_READS.try_with(f).ok()
+}
+
+#[cfg(any(loom, shuttle))]
+fn try_with_actor_reads<R>(
+    f: impl FnOnce(&std::cell::RefCell<HashMap<LockScopeId, ActiveActorRead>>) -> R,
+) -> Option<R> {
+    Some(ACTIVE_ACTOR_READS.with(f))
+}
+
+fn release_active_actor_read(scope: LockScopeId) {
+    let _ = try_with_actor_reads(|map| {
+        if let Ok(mut map) = map.try_borrow_mut()
+            && let Some(entry) = map.get_mut(&scope)
+        {
+            entry.depth = entry.depth.saturating_sub(1);
+            if entry.depth == 0 {
+                map.remove(&scope);
+            }
+        }
+    });
 }
 
 fn evict_thread_reader(scope: LockScopeId) {
@@ -2050,11 +2107,26 @@ impl HardwoodKvStore {
     /// threads (e.g. Windows `ExitProcess` before running DLL `atexit` handlers), opens a direct
     /// threadless `HardwoodStore` handle on the exiting thread and syncs the committed tip without
     /// spawning any threads or waiting on dead threads.
+    fn is_in_actor_read(&self) -> bool {
+        try_with_actor_reads(|map| map.try_borrow().ok().is_some_and(|m| m.contains_key(&self.actor.lock_scope)))
+            .unwrap_or(false)
+    }
+
+    fn ensure_not_in_actor_read(&self) -> Result<(), HardwoodError> {
+        if self.is_in_actor_read() {
+            return Err(HardwoodError::InvalidArgument(
+                "cannot issue actor command on a thread holding an active read snapshot on the same database"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn sync_at_exit(&self, budget: Duration) -> Result<(), StorageError> {
         if self.actor.read_only {
             return Ok(());
         }
-        if self.actor.is_actor_alive() {
+        if !self.is_in_actor_read() && self.actor.is_actor_alive() {
             let (tx, rx) = oneshot();
             if self.actor.cmd_queue.send(ActorCmd::SyncCommitted { reply: tx }).is_ok()
                 && let Ok(res) = rx.recv_timeout(budget)
@@ -2069,12 +2141,14 @@ impl HardwoodKvStore {
     }
 
     pub fn committed(&self) -> Result<Seq, HardwoodError> {
+        self.ensure_not_in_actor_read()?;
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::Committed { reply: tx }).map_err(|_| HardwoodError::Closed)?;
         rx.recv().map_err(|_| HardwoodError::Closed)?
     }
 
     pub fn durable(&self, seq: Seq) -> Result<Durability, HardwoodError> {
+        self.ensure_not_in_actor_read()?;
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::Durable { seq, reply: tx }).map_err(|_| HardwoodError::Closed)?;
         rx.recv().map_err(|_| HardwoodError::Closed)?
@@ -2104,13 +2178,16 @@ impl HardwoodKvStore {
     }
 
     pub fn replace_with_dir(&self, source_dir: impl AsRef<Path>) -> Result<ReplaceReceipt, HardwoodError> {
+        self.ensure_not_in_actor_read()?;
         self.invalidate_thread_readers();
         let (tx, rx) = oneshot();
         self.actor
             .cmd_queue
             .send(ActorCmd::ReplaceWithDir { source_dir: source_dir.as_ref().to_path_buf(), validate: None, reply: tx })
             .map_err(|_| HardwoodError::Closed)?;
-        rx.recv().map_err(|_| HardwoodError::Closed)?
+        let res = rx.recv().map_err(|_| HardwoodError::Closed)?;
+        self.invalidate_thread_readers();
+        res
     }
 
     pub fn replace_with_dir_validated<F>(
@@ -2121,6 +2198,8 @@ impl HardwoodKvStore {
     where
         F: FnOnce(&mut hardwood::Snap<'_>) -> Result<(), HardwoodError> + Send + 'static,
     {
+        self.ensure_not_in_actor_read()?;
+        self.invalidate_thread_readers();
         let (tx, rx) = oneshot();
         self.actor
             .cmd_queue
@@ -2140,6 +2219,7 @@ impl HardwoodKvStore {
         preserve_trees: &[&[u8]],
         preserve_meta_keys: &[&[u8]],
     ) -> Result<ReplaceReceipt, HardwoodError> {
+        self.ensure_not_in_actor_read()?;
         self.invalidate_thread_readers();
         let (tx, rx) = oneshot();
         self.actor
@@ -2156,6 +2236,7 @@ impl HardwoodKvStore {
     }
 
     pub fn reset(&self) -> Result<ReplaceReceipt, HardwoodError> {
+        self.ensure_not_in_actor_read()?;
         self.invalidate_thread_readers();
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::ResetAll { reply: tx }).map_err(|_| HardwoodError::Closed)?;
@@ -2165,6 +2246,7 @@ impl HardwoodKvStore {
     }
 
     pub fn backup_to(&self, target_dir: impl AsRef<Path>) -> Result<BackupReceipt, HardwoodError> {
+        self.ensure_not_in_actor_read()?;
         let (tx, rx) = oneshot();
         self.actor
             .cmd_queue
@@ -2174,12 +2256,14 @@ impl HardwoodKvStore {
     }
 
     pub fn replaced_elsewhere(&self) -> Result<Option<u64>, HardwoodError> {
+        self.ensure_not_in_actor_read()?;
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::ReplacedElsewhere { reply: tx }).map_err(|_| HardwoodError::Closed)?;
         rx.recv().map_err(|_| HardwoodError::Closed)?
     }
 
     pub fn adopt_replacement(&self, epoch: u64) -> Result<bool, HardwoodError> {
+        self.ensure_not_in_actor_read()?;
         self.invalidate_thread_readers();
         let (tx, rx) = oneshot();
         self.actor
@@ -2197,6 +2281,7 @@ impl HardwoodKvStore {
         position: &ChangedPosition,
         limit: usize,
     ) -> Result<ChangedEntities, HardwoodError> {
+        self.ensure_not_in_actor_read()?;
         let (tx, rx) = oneshot();
         self.actor
             .cmd_queue
@@ -2211,6 +2296,7 @@ impl HardwoodKvStore {
     }
 
     pub fn read_cursor(&self, name: &str) -> Result<Option<StoredCursorValue>, HardwoodError> {
+        self.ensure_not_in_actor_read()?;
         let (tx, rx) = oneshot();
         self.actor
             .cmd_queue
@@ -2220,6 +2306,7 @@ impl HardwoodKvStore {
     }
 
     pub fn reset_cursor_standalone(&self, name: &str) -> Result<bool, HardwoodError> {
+        self.ensure_not_in_actor_read()?;
         let (tx, rx) = oneshot();
         self.actor
             .cmd_queue
@@ -2229,6 +2316,7 @@ impl HardwoodKvStore {
     }
 
     pub fn prune_unretained_feed_maint(&self, unpinned_max_rows: Option<u64>) -> Result<Option<Seq>, HardwoodError> {
+        self.ensure_not_in_actor_read()?;
         let (tx, rx) = oneshot();
         self.actor
             .cmd_queue
@@ -2238,6 +2326,7 @@ impl HardwoodKvStore {
     }
 
     pub fn on_found_elsewhere(&self, listener: ExternalChangeListener) -> Result<u64, HardwoodError> {
+        self.ensure_not_in_actor_read()?;
         let (tx, rx) = oneshot();
         self.actor
             .cmd_queue
@@ -2253,29 +2342,60 @@ impl HardwoodKvStore {
     }
 
     pub fn changed_elsewhere(&self) -> Result<bool, HardwoodError> {
+        self.ensure_not_in_actor_read()?;
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::ChangedElsewhere { reply: tx }).map_err(|_| HardwoodError::Closed)?;
         rx.recv().map_err(|_| HardwoodError::Closed)?
     }
 
     pub fn poll_external_changes(&self) -> Result<ExternalPollOutcome, HardwoodError> {
+        self.ensure_not_in_actor_read()?;
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::PollExternalChanges { reply: tx }).map_err(|_| HardwoodError::Closed)?;
         rx.recv().map_err(|_| HardwoodError::Closed)?
     }
 
     pub fn changes(&self, after: Seq) -> Result<Option<Vec<(Seq, Ranges)>>, HardwoodError> {
+        self.ensure_not_in_actor_read()?;
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::Changes { after, reply: tx }).map_err(|_| HardwoodError::Closed)?;
         rx.recv().map_err(|_| HardwoodError::Closed)?
     }
 
     fn begin_read_with_kept(&self, kept: bool) -> Result<HardwoodActorReadTxn, StorageError> {
+        type ReusedActorRead = Option<(Arc<Queue<RoCmd>>, u64)>;
+        let scope = self.actor.lock_scope;
+        let reused = try_with_actor_reads(|map| -> Result<ReusedActorRead, StorageError> {
+            let mut map = map.try_borrow_mut().map_err(|_| {
+                StorageError::InvalidState("re-entrant foreign-thread actor read registration".to_owned())
+            })?;
+            if let Some(entry) = map.get_mut(&scope) {
+                if kept && !entry.kept {
+                    return Err(StorageError::InvalidArgument(
+                        "cannot open a kept read snapshot inside an unkept foreign-thread read scope".to_owned(),
+                    ));
+                }
+                entry.depth += 1;
+                return Ok(Some((Arc::clone(&entry.ro_queue), entry.txnid)));
+            }
+            Ok(None)
+        })
+        .transpose()?
+        .flatten();
+        if let Some((ro_queue, txnid)) = reused {
+            return Ok(HardwoodActorReadTxn { ro_queue, txnid, scope, is_nested: true, finished: false });
+        }
+
         let ro_queue = Queue::new();
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::BeginRead { kept, ro_queue: Arc::clone(&ro_queue), reply: tx })?;
         let txnid = rx.recv()??;
-        Ok(HardwoodActorReadTxn { ro_queue, txnid })
+        let _ = try_with_actor_reads(|map| {
+            if let Ok(mut map) = map.try_borrow_mut() {
+                map.insert(scope, ActiveActorRead { ro_queue: Arc::clone(&ro_queue), txnid, kept, depth: 1 });
+            }
+        });
+        Ok(HardwoodActorReadTxn { ro_queue, txnid, scope, is_nested: false, finished: false })
     }
 
     fn with_read_inner<R, E, F>(&self, kept: bool, f: F) -> Result<R, E>
@@ -2292,7 +2412,17 @@ impl HardwoodKvStore {
         if std::thread::current().id() != self.actor.owner_thread {
             let ro = self.begin_read_with_kept(kept).map_err(E::from)?;
             let txn = HardwoodDirectReadTxn::Actor(ro);
-            return f(&txn);
+            let res = f(&txn);
+            let finish_res = match txn {
+                HardwoodDirectReadTxn::Actor(ro) => ro.finish(),
+                HardwoodDirectReadTxn::Snap(_, _) => unreachable!(),
+            };
+            // Post-closure `Reader::check()` errors (especially `SnapshotExpired` on torn reads or
+            // recycled pages) MUST override both `Ok` and inner `Err` so callers retry cleanly.
+            if let Err(err) = finish_res {
+                return Err(E::from(err));
+            }
+            return res;
         }
 
         // H1: respect same-thread active write re-entrancy guard before touching `hardwood::Db`.
@@ -2506,6 +2636,9 @@ impl KvRead for HardwoodDirectReadTxn<'_> {
 pub struct HardwoodActorReadTxn {
     ro_queue: Arc<Queue<RoCmd>>,
     txnid: u64,
+    scope: LockScopeId,
+    is_nested: bool,
+    finished: bool,
 }
 
 impl HardwoodActorReadTxn {
@@ -2536,12 +2669,34 @@ impl HardwoodActorReadTxn {
             .map_err(|_| HardwoodError::Closed)?;
         rx.recv().map_err(|_| HardwoodError::Closed)?
     }
+
+    /// Ends the actor-backed read transaction synchronously, waiting for `hardwood::Reader::check()`
+    /// so post-closure `SnapshotExpired` errors are never silently dropped.
+    pub fn finish(mut self) -> Result<(), StorageError> {
+        self.finished = true;
+        release_active_actor_read(self.scope);
+        if self.is_nested {
+            return Ok(());
+        }
+        let (tx, rx) = oneshot();
+        let send_res = self.ro_queue.send(RoCmd::EndRead { reply: Some(tx) });
+        self.ro_queue.close();
+        send_res?;
+        rx.recv()?
+    }
 }
 
 impl Drop for HardwoodActorReadTxn {
     fn drop(&mut self) {
-        let _ = self.ro_queue.send(RoCmd::EndRead);
-        self.ro_queue.close();
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        release_active_actor_read(self.scope);
+        if !self.is_nested {
+            let _ = self.ro_queue.send(RoCmd::EndRead { reply: None });
+            self.ro_queue.close();
+        }
     }
 }
 
@@ -2996,6 +3151,7 @@ impl KvStore for HardwoodKvStore {
     }
 
     fn has_unsynced_commits_native(&self) -> Result<bool, StorageError> {
+        self.ensure_not_in_actor_read().map_err(StorageError::from)?;
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::HasUnsynced { reply: tx })?;
         rx.recv()?
@@ -3025,6 +3181,7 @@ impl KvStore for HardwoodKvStore {
         if self.actor.read_only {
             return Err(StorageError::ReadOnly);
         }
+        self.ensure_not_in_actor_read().map_err(StorageError::from)?;
         let unit_queue = Queue::new();
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::BeginWrite { unit_queue: Arc::clone(&unit_queue), reply: tx })?;
@@ -3042,6 +3199,7 @@ impl KvStore for HardwoodKvStore {
         if self.actor.read_only {
             return Err(StorageError::ReadOnly);
         }
+        self.ensure_not_in_actor_read().map_err(StorageError::from)?;
         let unit_queue = Queue::new();
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::BeginLazyUnit { unit_queue: Arc::clone(&unit_queue), reply: tx })?;
@@ -3071,6 +3229,7 @@ impl KvStore for HardwoodKvStore {
     }
 
     fn sync(&self, _map_guard: &Self::MapReadGuard) -> Result<(), StorageError> {
+        self.ensure_not_in_actor_read().map_err(StorageError::from)?;
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::SyncCommitted { reply: tx })?;
         rx.recv()?
@@ -3149,5 +3308,47 @@ mod queue_unit_tests {
 
         q.close();
         assert!(matches!(q.call(|tx| tx), Err(StorageError::Closed)));
+    }
+
+    #[test]
+    fn actor_read_txn_finish_propagates_end_read_snapshot_expired_and_nested_skips_end_read() {
+        let ro_queue: Arc<Queue<RoCmd>> = Queue::new();
+        let q_actor = Arc::clone(&ro_queue);
+        let actor = std::thread::spawn(move || {
+            let cmd = q_actor.recv().expect("expected EndRead");
+            match cmd {
+                RoCmd::EndRead { reply } => {
+                    reply
+                        .expect("finish() must pass reply channel")
+                        .send(Err(StorageError::SnapshotExpired("post-closure check failed".into())));
+                }
+                _ => panic!("unexpected RoCmd"),
+            }
+        });
+
+        let scope = LockScopeId::fresh();
+        let _ = try_with_actor_reads(|map| {
+            map.borrow_mut()
+                .insert(scope, ActiveActorRead { ro_queue: Arc::clone(&ro_queue), txnid: 7, kept: false, depth: 2 });
+        });
+
+        // Nested txn MUST NOT send EndRead or clear the outer entry.
+        let nested =
+            HardwoodActorReadTxn { ro_queue: Arc::clone(&ro_queue), txnid: 7, scope, is_nested: true, finished: false };
+        assert!(nested.finish().is_ok());
+        assert!(
+            try_with_actor_reads(|map| map.borrow().get(&scope).map(|e| e.depth)) == Some(Some(1)),
+            "nested finish must decrement depth to 1 without removing outer entry"
+        );
+
+        // Outer txn MUST send EndRead with reply and surface SnapshotExpired!
+        let outer = HardwoodActorReadTxn { ro_queue, txnid: 7, scope, is_nested: false, finished: false };
+        let err = outer.finish().expect_err("outer finish must propagate SnapshotExpired from actor");
+        assert!(matches!(err, StorageError::SnapshotExpired(_)), "expected SnapshotExpired, got {err:?}");
+        assert!(
+            try_with_actor_reads(|map| map.borrow().contains_key(&scope)) == Some(false),
+            "outer finish must remove ACTIVE_ACTOR_READS entry"
+        );
+        actor.join().unwrap();
     }
 }

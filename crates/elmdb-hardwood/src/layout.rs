@@ -93,7 +93,7 @@ const HARDWOOD_MAX_PAGE_SIZE: u32 = 65_536;
 /// Classification of the first `<= 36` bytes of a `hardwood` `data` file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeaderCheck {
-    /// Complete valid 36-byte `hardwood` v6 header carrying its 16-byte database ID.
+    /// Complete valid 36-byte `hardwood` data header carrying its 16-byte database ID.
     Valid([u8; 16]),
     /// 0-byte or all-zero prefix left by a crash-interrupted `Store::create` (`NotYetMade`).
     NotYetMade,

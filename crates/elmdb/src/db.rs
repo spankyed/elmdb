@@ -781,7 +781,7 @@ impl Database {
 
     #[inline]
     fn has_other_active_txn(&self) -> bool {
-        try_with_active_txns(|m| m.try_borrow().is_ok_and(|map| map.keys().any(|&other_id| other_id != self.id)))
+        try_with_active_txns(|m| m.try_borrow().map_or(true, |map| map.keys().any(|&other_id| other_id != self.id)))
             .unwrap_or(false)
     }
 
@@ -1027,9 +1027,9 @@ impl Database {
                 })
                 .map_err(|e| ElmdbError::from(StorageError::from(e)))?;
             let (new_eng, committed, schema_epoch) = self.rebuild_engine_after_replacement(old_eng)?;
+            self.query_engine.clear_cache();
             Ok((Some(new_eng), (committed, schema_epoch)))
         })?;
-        self.query_engine.clear_cache();
         self.hub.notify_full_rebuild_with_maint(committed, schema_epoch, 0, self.watch_clock_ms());
         Ok(())
     }
@@ -1049,9 +1049,9 @@ impl Database {
                 .clear_with_meta(&[], PRESERVE_META_KEYS)
                 .map_err(|e| ElmdbError::from(StorageError::from(e)))?;
             let (new_eng, committed, schema_epoch) = self.rebuild_engine_after_replacement(old_eng)?;
+            self.query_engine.clear_cache();
             Ok((Some(new_eng), (committed, schema_epoch)))
         })?;
-        self.query_engine.clear_cache();
         self.hub.notify_full_rebuild_with_maint(committed, schema_epoch, 0, self.watch_clock_ms());
         Ok(())
     }
@@ -1078,13 +1078,13 @@ impl Database {
             let adopted = self.store.adopt_replacement(epoch).map_err(|e| ElmdbError::from(StorageError::from(e)))?;
             if adopted {
                 let (new_eng, committed, schema_epoch) = self.rebuild_engine_after_replacement(old_eng)?;
+                self.query_engine.clear_cache();
                 Ok((Some(new_eng), Some((committed, schema_epoch))))
             } else {
                 Ok((None, None))
             }
         })?;
         if let Some((committed, schema_epoch)) = adopted_meta {
-            self.query_engine.clear_cache();
             self.hub.notify_full_rebuild_with_maint(committed, schema_epoch, 0, self.watch_clock_ms());
             Ok(true)
         } else {
@@ -1285,10 +1285,12 @@ impl Database {
         let prev_epoch = eng.schema().epoch;
         let (compiled, diff) = f(&eng)?;
         if compiled.epoch != prev_epoch {
-            let (seq, maint_seq, epoch) = eng.with_read_pinned(|ro, ro_schema| {
-                let seq = read_commit_seq(ro, &eng.dbs())?;
-                let maint_seq = read_maint_seq(ro, &eng.dbs())?;
-                Ok((seq, maint_seq, ro_schema.epoch))
+            let (seq, maint_seq, epoch) = retry_on_snapshot_expired(|| {
+                eng.with_read_pinned(|ro, ro_schema| {
+                    let seq = read_commit_seq(ro, &eng.dbs())?;
+                    let maint_seq = read_maint_seq(ro, &eng.dbs())?;
+                    Ok((seq, maint_seq, ro_schema.epoch))
+                })
             })?;
             self.hub.notify_schema_change_with_maint(seq, epoch, maint_seq, self.watch_clock_ms());
             self.query_engine.clear_cache();
@@ -1301,10 +1303,12 @@ impl Database {
         self.require_writable()?;
         self.forbid_inside_txn("renameType")?;
         let compiled = eng.rename_type(old_type, new_type, rewrite_ids)?;
-        let (seq, maint_seq, epoch) = eng.with_read_pinned(|ro, ro_schema| {
-            let seq = read_commit_seq(ro, &eng.dbs())?;
-            let maint_seq = read_maint_seq(ro, &eng.dbs())?;
-            Ok((seq, maint_seq, ro_schema.epoch))
+        let (seq, maint_seq, epoch) = retry_on_snapshot_expired(|| {
+            eng.with_read_pinned(|ro, ro_schema| {
+                let seq = read_commit_seq(ro, &eng.dbs())?;
+                let maint_seq = read_maint_seq(ro, &eng.dbs())?;
+                Ok((seq, maint_seq, ro_schema.epoch))
+            })
         })?;
         self.hub.notify_schema_change_with_maint(seq, epoch, maint_seq, self.watch_clock_ms());
         self.query_engine.clear_cache();
@@ -1316,10 +1320,12 @@ impl Database {
         self.require_writable()?;
         self.forbid_inside_txn("renameField")?;
         let compiled = eng.rename_field(type_name, old_field, new_field)?;
-        let (seq, maint_seq, epoch) = eng.with_read_pinned(|ro, ro_schema| {
-            let seq = read_commit_seq(ro, &eng.dbs())?;
-            let maint_seq = read_maint_seq(ro, &eng.dbs())?;
-            Ok((seq, maint_seq, ro_schema.epoch))
+        let (seq, maint_seq, epoch) = retry_on_snapshot_expired(|| {
+            eng.with_read_pinned(|ro, ro_schema| {
+                let seq = read_commit_seq(ro, &eng.dbs())?;
+                let maint_seq = read_maint_seq(ro, &eng.dbs())?;
+                Ok((seq, maint_seq, ro_schema.epoch))
+            })
         })?;
         self.hub.notify_schema_change_with_maint(seq, epoch, maint_seq, self.watch_clock_ms());
         self.query_engine.clear_cache();
@@ -1331,10 +1337,12 @@ impl Database {
         self.require_writable()?;
         self.forbid_inside_txn("renameRelation")?;
         let compiled = eng.rename_relation(old_rel, new_rel)?;
-        let (seq, maint_seq, epoch) = eng.with_read_pinned(|ro, ro_schema| {
-            let seq = read_commit_seq(ro, &eng.dbs())?;
-            let maint_seq = read_maint_seq(ro, &eng.dbs())?;
-            Ok((seq, maint_seq, ro_schema.epoch))
+        let (seq, maint_seq, epoch) = retry_on_snapshot_expired(|| {
+            eng.with_read_pinned(|ro, ro_schema| {
+                let seq = read_commit_seq(ro, &eng.dbs())?;
+                let maint_seq = read_maint_seq(ro, &eng.dbs())?;
+                Ok((seq, maint_seq, ro_schema.epoch))
+            })
         })?;
         self.hub.notify_schema_change_with_maint(seq, epoch, maint_seq, self.watch_clock_ms());
         self.query_engine.clear_cache();
@@ -1589,8 +1597,14 @@ impl Database {
             map_size_before = eng.gate().map_size();
             let commit_seq = ctx.pending_commit_seq();
             let read_seq = ctx.txn().reads_from_seq().unwrap_or_else(|| commit_seq.unwrap_or(0).saturating_sub(1));
-            ACTIVE_TXNS.with(|m| {
-                m.borrow_mut().insert(
+            ACTIVE_TXNS.with(|m| -> Result<()> {
+                let mut map = m.try_borrow_mut().map_err(|_| {
+                    ElmdbError::new(
+                        ErrorCode::InvalidArgument,
+                        "re-entrant transaction start while active transaction map is borrowed",
+                    )
+                })?;
+                map.insert(
                     self.id,
                     ActiveTxnSlot {
                         canonical_dir: self.canonical_dir.clone(),
@@ -1604,7 +1618,8 @@ impl Database {
                         cursors_touched_stack: Vec::new(),
                     },
                 );
-            });
+                Ok(())
+            })?;
 
             struct OuterGuard<'a> {
                 db_id: u64,
@@ -1835,10 +1850,12 @@ impl Database {
         };
         let (commit_seq, receipt) = match committed {
             Some((seq, receipt, _durable)) => (seq, receipt),
-            None => eng.with_read_pinned(|ro, _| {
-                let seq = read_commit_seq(ro, &eng.dbs())?;
-                let txnid = ro.txnid();
-                Ok((seq, elmdb_storage::CommitReceipt { txnid, roots_sha256: [0u8; 32] }))
+            None => retry_on_snapshot_expired(|| {
+                eng.with_read_pinned(|ro, _| {
+                    let seq = read_commit_seq(ro, &eng.dbs())?;
+                    let txnid = ro.txnid();
+                    Ok((seq, elmdb_storage::CommitReceipt { txnid, roots_sha256: [0u8; 32] }))
+                })
             })?,
         };
         Ok(BatchOutcome { commit_seq, receipt, created_ids, summary: None })
@@ -1983,10 +2000,12 @@ impl Database {
                                 }
                                 Ok((seq, receipt))
                             }
-                            None => eng.with_read_pinned(|ro, _| {
-                                let seq = read_commit_seq(ro, &eng.dbs())?;
-                                let txnid = ro.txnid();
-                                Ok((seq, elmdb_storage::CommitReceipt { txnid, roots_sha256: [0u8; 32] }))
+                            None => retry_on_snapshot_expired(|| {
+                                eng.with_read_pinned(|ro, _| {
+                                    let seq = read_commit_seq(ro, &eng.dbs())?;
+                                    let txnid = ro.txnid();
+                                    Ok((seq, elmdb_storage::CommitReceipt { txnid, roots_sha256: [0u8; 32] }))
+                                })
                             }),
                         };
                         for (idx, err) in attempt_errors {
@@ -2593,18 +2612,21 @@ impl Database {
                 IndexKind::Vector { .. } => {
                     // Churn-aware adaptive drain batch: read health from a pinned RO snapshot so
                     // concurrent slot swaps (`compact_now` + `set_schema`) never read a recycled slot.
-                    let adaptive_batch = eng.with_read_pinned(|ro, ro_schema| {
-                        let Some(ro_def) = ro_schema.index_by_id(def.id) else {
-                            return Ok(None);
-                        };
-                        let batch =
-                            if let Some(db) = ro.open_subdb_existing(&ro_def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                    let adaptive_batch = retry_on_snapshot_expired(|| {
+                        eng.with_read_pinned(|ro, ro_schema| {
+                            let Some(ro_def) = ro_schema.index_by_id(def.id) else {
+                                return Ok(None);
+                            };
+                            let batch = if let Some(db) =
+                                ro.open_subdb_existing(&ro_def.subdb_slot().name(), DbFlags::DEFAULT)?
+                            {
                                 let h = vector_health_in_txn(ro, db, ro_def)?;
                                 adaptive_vec_drain_batch(h.pending_count, max_entities)
                             } else {
                                 DEFAULT_DRAIN_BATCH
                             };
-                        Ok(Some(batch))
+                            Ok(Some(batch))
+                        })
                     })?;
                     let Some(adaptive_batch) = adaptive_batch else {
                         continue;
@@ -2899,6 +2921,7 @@ impl Database {
         let eng = self.enter_op()?;
         self.require_writable()?;
         self.forbid_inside_txn("purgeArchived")?;
+        self.forbid_cross_db_write("purgeArchived")?;
         for attempt in 0..=8 {
             match self.transact_scoped_with_receipt(&eng, TransactOptions::default(), || {
                 self.with_active_ctx_mut(|tx| {

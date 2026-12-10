@@ -1,4 +1,4 @@
-//! Core `HardwoodStore` handle wrapping `hardwood::Db` (`82f2845`).
+//! Core `HardwoodStore` handle wrapping `hardwood::Db`.
 //!
 //! Covers explicit open modes ([`OpenMode`]), 36-byte CRC32C header validation (`NotADatabase`,
 //! `WrongFormat`, `Corrupted`, and crash-interrupted `NotYetMade`), open recovery reporting
@@ -58,10 +58,10 @@ pub struct HardwoodOpenReport {
     pub restored: Option<RestoredInfo>,
 }
 
-/// Core v3 storage handle backed by `hardwood::Db` (`master` @ `82f2845`).
+/// Core v3 storage handle backed by `hardwood::Db`.
 ///
-/// Note: `hardwood::Db` is currently single-threaded (`!Send`, `!Sync`) until stage 5's
-/// multi-thread door work lands (`docs/v3/seam.md` §4.1 Ask 2).
+/// Note: `hardwood::Db` is single-threaded (`!Send`, `!Sync`) by design; cross-thread callers
+/// share a database via `HardwoodKvStore` (`docs/v3/seam.md`).
 pub struct HardwoodStore {
     /// Lazily spawned per-DB background durability worker; declared BEFORE `db` so drop order
     /// always joins the worker and drops its handle before the primary `Db` closes cleanly.

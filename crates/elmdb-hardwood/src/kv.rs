@@ -1,4 +1,4 @@
-//! `elmdb_storage::{KvRead, KvMut, KvCursor}` adapter over `hardwood::Snap` and `hardwood::Tx` (`82f2845`).
+//! `elmdb_storage::{KvRead, KvMut, KvCursor}` adapter over `hardwood::Snap` and `hardwood::Tx`.
 //!
 //! Enables `elmdb-engine`, `elmdb-projections`, `elmdb-vec`, and `elmdb-query` to execute
 //! directly against `HardwoodStore` with zero LMDB `DurabilityGate` / `MapGate` / `SubDbPool`,
@@ -203,7 +203,13 @@ impl WriteSubDbOverlay {
         if let Some(committed) = registry.read().unwrap_or_else(|e| e.into_inner()).check_flags(name, flags)? {
             return Ok(committed);
         }
-        let handle = registry.write().unwrap_or_else(|e| e.into_inner()).alloc_handle()?;
+        let handle = {
+            let mut reg = registry.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(committed) = reg.check_flags(name, flags)? {
+                return Ok(committed);
+            }
+            reg.alloc_handle()?
+        };
         let entry = SubDbEntry { tree: Arc::new(name.as_bytes().to_vec()), flags };
         self.by_handle.insert(handle.raw(), entry.clone());
         self.by_name.insert(name.to_owned(), handle);
