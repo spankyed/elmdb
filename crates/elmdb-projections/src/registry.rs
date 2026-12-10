@@ -633,13 +633,16 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
                     continue;
                 }
 
+                if matches!(def.kind, IndexKind::Value { unique: false, .. } | IndexKind::Order { .. }) {
+                    let mut m = self.check_per_entity_streaming(txn, &dbs, def, actual_db, 16)?;
+                    report.mismatches.append(&mut m);
+                    report.checked_indexes += 1;
+                    continue;
+                }
+
                 // Rebuild into an isolated in-memory overlay using the exact same projection apply code.
                 let synth_handle = SubDbHandle::from_raw(u32::MAX);
                 let mut overlay = MemCheckTxn::new(txn, synth_handle);
-                if let IndexKind::Order { locale, .. } = &def.kind {
-                    let cached = self.collators.get_or_build(locale)?;
-                    order::write_stamp(&mut overlay, synth_handle, &cached)?;
-                }
                 let keys = scan_type_keys(txn, &dbs, def.type_id)?;
                 for ek in keys {
                     if let Some(row) = read_packed_row(txn, &dbs, ek)? {
@@ -658,6 +661,149 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
             }
             Ok(report)
         })
+    }
+
+    /// O(1)-RAM exact differential check for per-entity injective projections (`Value { unique: false }`
+    /// and `Order`), proving `actual_db == rebuild(primary)` byte-for-byte without buffering all keys.
+    fn check_per_entity_streaming<R: KvRead>(
+        &self,
+        txn: &R,
+        dbs: &SystemDbs,
+        def: &IndexDef,
+        actual_db: Option<SubDbHandle>,
+        max_mismatches: usize,
+    ) -> Result<Vec<IndexMismatch>> {
+        let max_mismatches = max_mismatches.max(1);
+        let synth_handle = SubDbHandle::from_raw(u32::MAX);
+        let mut mismatches = Vec::new();
+        let mut expected_count = 0u64;
+        let mut present_expected_count = 0u64;
+
+        let mut check_expected_kv = |k: &[u8], v: &[u8]| -> Result<()> {
+            expected_count += 1;
+            let actual = match actual_db {
+                Some(db) => txn.get(db, k)?,
+                None => None,
+            };
+            match actual {
+                None => {
+                    if mismatches.len() < max_mismatches {
+                        mismatches.push(IndexMismatch {
+                            index_id: def.id,
+                            index_name: def.name.clone(),
+                            detail: format!(
+                                "missing derived key (len={}, tag=0x{:02x})",
+                                k.len(),
+                                k.first().copied().unwrap_or(0)
+                            ),
+                        });
+                    }
+                }
+                Some(av) => {
+                    present_expected_count += 1;
+                    if av.as_ref() != v && mismatches.len() < max_mismatches {
+                        mismatches.push(IndexMismatch {
+                            index_id: def.id,
+                            index_name: def.name.clone(),
+                            detail: format!(
+                                "value mismatch on key (tag=0x{:02x}, expected {}B, actual {}B)",
+                                k.first().copied().unwrap_or(0),
+                                v.len(),
+                                av.len()
+                            ),
+                        });
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        let mut stamp_key: Option<Vec<u8>> = None;
+        if let IndexKind::Order { locale, .. } = &def.kind {
+            let cached = self.collators.get_or_build(locale)?;
+            let mut overlay = MemCheckTxn::new(txn, synth_handle);
+            order::write_stamp(&mut overlay, synth_handle, &cached)?;
+            for (k, v) in overlay.into_map() {
+                check_expected_kv(&k, &v)?;
+                stamp_key = Some(k);
+            }
+        }
+
+        let mut after: Option<EntityKey> = None;
+        loop {
+            let chunk = elmdb_engine::scan_type_keys_in_range(txn, dbs, def.type_id, after, None, 256)?;
+            if chunk.is_empty() {
+                break;
+            }
+            after = chunk.last().copied();
+            for ek in chunk {
+                let Some(row) = read_packed_row(txn, dbs, ek)? else {
+                    continue;
+                };
+                let mut overlay = MemCheckTxn::new(txn, synth_handle);
+                self.apply_builtin_delta(&mut overlay, dbs, def, synth_handle, ek, (None, Some(&row)))?;
+                for (k, v) in overlay.into_map() {
+                    if stamp_key.as_deref() == Some(k.as_slice()) {
+                        continue;
+                    }
+                    check_expected_kv(&k, &v)?;
+                }
+            }
+        }
+
+        let actual_count = match actual_db {
+            Some(db) => txn.entries(db)?,
+            None => 0,
+        };
+        if actual_count != present_expected_count
+            && let Some(db) = actual_db
+            && mismatches.len() < max_mismatches
+        {
+            let mut cur = txn.cursor(db)?;
+            let mut step = cur.first()?;
+            while let Some((ak, _av)) = step {
+                if mismatches.len() >= max_mismatches {
+                    break;
+                }
+                let is_stamp = stamp_key.as_deref() == Some(ak.as_ref());
+                if !is_stamp {
+                    let is_expected_key = if ak.len() >= 9 {
+                        let ek = EntityKey::from_be_bytes(ak[ak.len() - 8..].try_into().expect("8"));
+                        if let Some(row) = read_packed_row(txn, dbs, ek)?
+                            && row.header.type_id == def.type_id
+                        {
+                            let mut overlay = MemCheckTxn::new(txn, synth_handle);
+                            self.apply_builtin_delta(&mut overlay, dbs, def, synth_handle, ek, (None, Some(&row)))?;
+                            overlay.into_map().contains_key(ak.as_ref())
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !is_expected_key {
+                        mismatches.push(IndexMismatch {
+                            index_id: def.id,
+                            index_name: def.name.clone(),
+                            detail: format!(
+                                "unexpected extra derived key (len={}, tag=0x{:02x})",
+                                ak.len(),
+                                ak.first().copied().unwrap_or(0)
+                            ),
+                        });
+                    }
+                }
+                step = cur.next()?;
+            }
+        }
+        if actual_count != expected_count && mismatches.is_empty() {
+            mismatches.push(IndexMismatch {
+                index_id: def.id,
+                index_name: def.name.clone(),
+                detail: format!("derived entry count mismatch (expected {expected_count}, actual {actual_count})"),
+            });
+        }
+        Ok(mismatches)
     }
 
     /// Returns the effective `BuildState` status of every declared index.
@@ -923,4 +1069,202 @@ fn is_deterministic_build_failure(code: ErrorCode) -> bool {
             | ErrorCode::UnknownRelation
             | ErrorCode::UnknownIndex
     )
+}
+
+#[cfg(test)]
+mod streaming_check_tests {
+    use super::*;
+    use elmdb_engine::catalog::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
+    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
+    use elmdb_storage::{BootId, DurabilityMode};
+    use elmdb_wire::{CanonicalValue, WireOp};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn streaming_check_detects_clean_missing_value_mismatch_extra_and_stamp_corruption() {
+        let store = SimKvStore::new(SimKvConfig::default());
+        let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+        let (eng, _) = Engine::open_with_options(
+            store,
+            SimVfs::new(BootId([0x91; 16])),
+            SimClock::new(1_000),
+            "/sim-stream-check",
+            DurabilityMode::Unsafe,
+            Arc::clone(&reg) as _,
+            false,
+        )
+        .unwrap();
+
+        let mut fields = BTreeMap::new();
+        fields.insert("name".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false });
+        let mut indexes = BTreeMap::new();
+        indexes.insert(
+            "by_name".into(),
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["name".into()], unique: false, store_ext_id: true } },
+        );
+        indexes.insert(
+            "ord_name".into(),
+            RawIndex { kind: RawIndexKind::Order { field: "name".into(), locale: "en-US".into(), store_ext_id: true } },
+        );
+        let mut types = BTreeMap::new();
+        types.insert("Doc".into(), RawType { fields: fields.clone(), indexes, ..Default::default() });
+        types.insert("Other".into(), RawType { fields, ..Default::default() });
+        eng.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+
+        eng.execute_batch(&[
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("d1".into()),
+                fields: vec![("name".into(), CanonicalValue::String("alpha".into()))],
+            },
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("d2".into()),
+                fields: vec![("name".into(), CanonicalValue::String("beta".into()))],
+            },
+            // Optional missing-field row exercises exact 9-byte `TAG_WITHOUT` / `TAG_MISSING` keys (`ak.len() == 9`).
+            WireOp::Create { type_name: "Doc".into(), external_id: Some("d3_missing".into()), fields: vec![] },
+            // Trashed row must have zero derived entries.
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("d4_trashed".into()),
+                fields: vec![("name".into(), CanonicalValue::String("gone".into()))],
+            },
+            WireOp::Trash { target: elmdb_wire::EntityTarget::ExternalId("d4_trashed".into()) },
+            // Second type sharing FieldId(0) exercises `row.header.type_id == def.type_id`.
+            WireOp::Create {
+                type_name: "Other".into(),
+                external_id: Some("o1".into()),
+                fields: vec![("name".into(), CanonicalValue::String("other".into()))],
+            },
+        ])
+        .unwrap();
+
+        // 1. Clean Value + Order check.
+        let clean = reg.check(&eng, None).unwrap();
+        assert!(clean.is_ok(), "expected clean report, got {clean:?}");
+        assert_eq!(clean.checked_indexes, 2);
+
+        let sc = eng.schema();
+        let val_def = sc.indexes.iter().find(|i| i.name == "by_name").unwrap().clone();
+        let ord_def = sc.indexes.iter().find(|i| i.name == "ord_name").unwrap().clone();
+        let other_ek = eng.get_row("o1").unwrap().unwrap().key;
+        let trashed_ek = eng.get_row("d4_trashed").unwrap().unwrap().key;
+
+        // 1b. `actual_db == None` with `expected_count > 0` reports missing derived keys.
+        {
+            let (ro, _) = eng.begin_read_pinned().unwrap();
+            let none_res = reg.check_per_entity_streaming(&ro, &eng.dbs(), &val_def, None, 16).unwrap();
+            assert_eq!(none_res.len(), 3);
+            assert!(none_res.iter().all(|m| m.detail.contains("missing derived key")));
+        }
+
+        // 2. Corrupt Value posting value bytes -> detects value mismatch (without false extra-key duplicate).
+        let first_val_key: Vec<u8> = {
+            let (ro, _) = eng.begin_read_pinned().unwrap();
+            let db = ro.open_subdb_existing(&val_def.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+            let mut cur = ro.cursor(db).unwrap();
+            cur.first().unwrap().unwrap().0.into_owned()
+        };
+        eng.run_maintenance_write(|tx, _, _| {
+            let db = tx.open_subdb(&val_def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            tx.put(db, &first_val_key, b"WRONG_EXT_ID")?;
+            Ok(())
+        })
+        .unwrap();
+        let rep_val = reg.check(&eng, Some(val_def.id)).unwrap();
+        assert!(!rep_val.is_ok());
+        assert_eq!(rep_val.mismatches.len(), 1);
+        assert!(rep_val.mismatches[0].detail.contains("value mismatch"));
+
+        // 3. Delete Value key -> detects missing derived key.
+        eng.run_maintenance_write(|tx, _, _| {
+            let db = tx.open_subdb(&val_def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            tx.del(db, &first_val_key)?;
+            Ok(())
+        })
+        .unwrap();
+        let rep_miss = reg.check(&eng, Some(val_def.id)).unwrap();
+        assert!(!rep_miss.is_ok());
+        assert_eq!(rep_miss.mismatches.len(), 1);
+        assert!(rep_miss.mismatches[0].detail.contains("missing derived key"));
+
+        // 4. Rebuild Value clean, then inject spurious short, bogus-ek, cross-type (`Other`), and
+        // trashed-entity extra keys -> detects all 4 without flagging the valid 9-byte `d3_missing` key!
+        reg.rebuild(&eng, Some(val_def.id)).unwrap();
+        let val_def_after = eng.schema().indexes.iter().find(|i| i.name == "by_name").unwrap().clone();
+        let mut other_tag_key = vec![0x02u8];
+        other_tag_key.extend_from_slice(&other_ek.to_be_bytes());
+        let mut trashed_tag_key = vec![0x02u8];
+        trashed_tag_key.extend_from_slice(&trashed_ek.to_be_bytes());
+        eng.run_maintenance_write(|tx, _, _| {
+            let db = tx.open_subdb(&val_def_after.subdb_slot().name(), DbFlags::DEFAULT)?;
+            tx.put(db, &[0x01, 0x99], b"short")?;
+            tx.put(db, &[0x01, 0x05, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x99, 0x99], b"bogus")?;
+            tx.put(db, &other_tag_key, b"o1")?;
+            tx.put(db, &trashed_tag_key, b"d4_trashed")?;
+            Ok(())
+        })
+        .unwrap();
+        let rep_extra = reg.check(&eng, Some(val_def.id)).unwrap();
+        assert!(!rep_extra.is_ok());
+        assert_eq!(
+            rep_extra.mismatches.len(),
+            4,
+            "must flag exactly the 4 extra keys and keep valid 9-byte TAG_WITHOUT clean: {:?}",
+            rep_extra.mismatches
+        );
+        assert!(rep_extra.mismatches.iter().all(|m| m.detail.contains("unexpected extra derived key")));
+
+        // 4b. Inject 1 extra key into `ord_name` (which has `[0x00]` stamp) -> must flag ONLY the 1 extra
+        // key (never `[0x00]`, killing `if !is_stamp` mutant!).
+        eng.run_maintenance_write(|tx, _, _| {
+            let db = tx.open_subdb(&ord_def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            tx.put(db, &[0x01, 0x99], b"extra-ord")?;
+            Ok(())
+        })
+        .unwrap();
+        let rep_ord_extra = reg.check(&eng, Some(ord_def.id)).unwrap();
+        assert!(!rep_ord_extra.is_ok());
+        assert_eq!(rep_ord_extra.mismatches.len(), 1);
+        assert!(rep_ord_extra.mismatches[0].detail.contains("unexpected extra derived key"));
+        eng.run_maintenance_write(|tx, _, _| {
+            let db = tx.open_subdb(&ord_def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            tx.del(db, &[0x01, 0x99])?;
+            Ok(())
+        })
+        .unwrap();
+
+        // 5. Corrupt Order stamp bytes, then delete Order stamp -> `check()` detects not-ready
+        // and `check_per_entity_streaming` directly detects both value mismatch and missing stamp!
+        eng.run_maintenance_write(|tx, _, _| {
+            let db = tx.open_subdb(&ord_def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            tx.put(db, &[0x00], b"bad-stamp")?;
+            Ok(())
+        })
+        .unwrap();
+        let rep_stamp_bad = reg.check(&eng, Some(ord_def.id)).unwrap();
+        assert!(!rep_stamp_bad.is_ok());
+        {
+            let (ro, _) = eng.begin_read_pinned().unwrap();
+            let actual_db = ro.open_subdb_existing(&ord_def.subdb_slot().name(), DbFlags::DEFAULT).unwrap();
+            let direct_bad = reg.check_per_entity_streaming(&ro, &eng.dbs(), &ord_def, actual_db, 16).unwrap();
+            assert!(direct_bad.iter().any(|m| m.detail.contains("value mismatch")));
+        }
+
+        eng.run_maintenance_write(|tx, _, _| {
+            let db = tx.open_subdb(&ord_def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            tx.del(db, &[0x00])?;
+            Ok(())
+        })
+        .unwrap();
+        let rep_stamp_miss = reg.check(&eng, Some(ord_def.id)).unwrap();
+        assert!(!rep_stamp_miss.is_ok());
+        {
+            let (ro, _) = eng.begin_read_pinned().unwrap();
+            let actual_db = ro.open_subdb_existing(&ord_def.subdb_slot().name(), DbFlags::DEFAULT).unwrap();
+            let direct_miss = reg.check_per_entity_streaming(&ro, &eng.dbs(), &ord_def, actual_db, 16).unwrap();
+            assert!(direct_miss.iter().any(|m| m.detail.contains("missing derived key")));
+        }
+    }
 }

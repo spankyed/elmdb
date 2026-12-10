@@ -3701,4 +3701,70 @@ mod stack3_protocol_tests {
             assert_eq!(serde_json::to_value(&direct).unwrap(), serde_json::to_value(&via_canon).unwrap());
         }
     }
+
+    #[test]
+    fn order_slice_offset_validation_and_zero_offset() {
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "types": { "Item": { "fields": { "n": { "type": "integer" } } } }
+        }))
+        .unwrap();
+        let raw: elmdb_engine::RawSchema = (&schema).into();
+        let compiled =
+            elmdb_engine::CompiledSchema::compile(&raw, None, &mut elmdb_storage::SubDbPool::new(64)).unwrap().0;
+
+        let mk_spec = |after_cursor: Option<String>,
+                       after_id: Option<String>,
+                       after_score: Option<f64>,
+                       after_value: Option<serde_json::Value>,
+                       offset: Option<u64>| QuerySpec {
+            source: QuerySource::Type { type_name: "Item".into(), include_trashed: false },
+            steps: vec![QueryStep::OrderSlice {
+                by: "id".into(),
+                field: None,
+                dir: "asc".into(),
+                locale: None,
+                after_id,
+                after_score,
+                after_value,
+                after_cursor,
+                offset,
+                limit: Some(10),
+            }],
+            terminal: Some(QueryTerminal::Ids),
+            explain: false,
+        };
+
+        // `offset` cannot combine with any cursor field (`afterCursor`, `afterId`, `afterScore`, `afterValue`).
+        for (ac, ai, asc, av) in [
+            (Some("tok".into()), None, None, None),
+            (None, Some("id1".into()), None, None),
+            (None, None, Some(1.0), None),
+            (None, None, None, Some(serde_json::json!(1))),
+        ] {
+            let err = compile_query_spec(&compiled, &mk_spec(ac, ai, asc, av, Some(2)), &mut |_: &str| Ok(None))
+                .expect_err("combining offset with cursor field must fail");
+            assert_eq!(err.code, ErrorCode::InvalidArgument);
+        }
+
+        // `offset: Some(0)` compiles to `after: None` (kills `off > 0` -> `off >= 0`).
+        let plan0 =
+            compile_query_spec(&compiled, &mk_spec(None, None, None, None, Some(0)), &mut |_: &str| Ok(None)).unwrap();
+        let elmdb_query::LogicalNode::Terminal { input, .. } = &plan0.root else { panic!("expected terminal") };
+        let elmdb_query::LogicalNode::OrderSlice { after, .. } = input.as_ref() else { panic!("expected OrderSlice") };
+        assert!(after.is_none(), "offset 0 must compile to after: None");
+
+        // `offset: Some(1)` compiles to `after: Some(Cursor::Offset(1))` (kills `off > 0` -> `off > 1`).
+        let plan1 =
+            compile_query_spec(&compiled, &mk_spec(None, None, None, None, Some(1)), &mut |_: &str| Ok(None)).unwrap();
+        let elmdb_query::LogicalNode::Terminal { input, .. } = &plan1.root else { panic!("expected terminal") };
+        let elmdb_query::LogicalNode::OrderSlice { after, .. } = input.as_ref() else { panic!("expected OrderSlice") };
+        assert_eq!(*after, Some(elmdb_query::Cursor::Offset(1)));
+
+        // `offset: Some(5)` compiles to `after: Some(Cursor::Offset(5))`.
+        let plan5 =
+            compile_query_spec(&compiled, &mk_spec(None, None, None, None, Some(5)), &mut |_: &str| Ok(None)).unwrap();
+        let elmdb_query::LogicalNode::Terminal { input, .. } = &plan5.root else { panic!("expected terminal") };
+        let elmdb_query::LogicalNode::OrderSlice { after, .. } = input.as_ref() else { panic!("expected OrderSlice") };
+        assert_eq!(*after, Some(elmdb_query::Cursor::Offset(5)));
+    }
 }
