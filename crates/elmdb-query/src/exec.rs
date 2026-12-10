@@ -10,9 +10,9 @@ use std::sync::{Arc, OnceLock};
 use elmdb_engine::{
     Cardinality, CompiledSchema, DecodedFieldRef, Engine, EntityKey, FieldId, FieldKind, FieldMask, IndexDef, IndexId,
     IndexKind, PackedRow, PackedRowLayout, PackedRowRef, RelKindId, RowHeader, ScalarRef, SystemDbs, TypeId,
-    read_commit_seq, read_packed_field, read_packed_row, read_packed_row_projected, read_row_header,
+    count_type_keys, read_commit_seq, read_packed_field, read_packed_row, read_packed_row_projected, read_row_header,
     row::{blob_key, decode_row_header_ref},
-    scan_adj_in_raw, scan_adj_out_raw, scan_type_keys_in_range,
+    scan_adj_in_raw, scan_adj_out_raw, scan_live_type_keys_in_range, scan_type_keys_in_range,
 };
 use elmdb_projections::{
     CollatorCache, order, rank, text, trigram,
@@ -270,14 +270,6 @@ impl StreamOp {
                         let ek = pending[*pending_pos];
                         *pending_pos += 1;
                         ctx.check_cancel()?;
-                        if !*include_trashed {
-                            let Some((_, trashed)) = ctx.read_header_meta(ek)? else {
-                                continue;
-                            };
-                            if trashed {
-                                continue;
-                            }
-                        }
                         out.push(ek, 0.0);
                         continue;
                     }
@@ -285,15 +277,18 @@ impl StreamOp {
                         break;
                     }
                     ctx.check_cancel()?;
-                    let chunk_cap = if *include_trashed { cap } else { BATCH_SIZE };
-                    let keys = scan_type_keys_in_range(ctx.txn, &ctx.dbs, *type_id, *after, None, chunk_cap)?;
+                    let keys = if *include_trashed {
+                        scan_type_keys_in_range(ctx.txn, &ctx.dbs, *type_id, *after, None, cap)?
+                    } else {
+                        scan_live_type_keys_in_range(ctx.txn, &ctx.dbs, *type_id, *after, None, cap)?
+                    };
                     if keys.is_empty() {
                         *done = true;
                         break;
                     }
                     // mutant-skip: replace < with > in StreamOp::next_batch
                     // Short-circuit optimization: without it, the next call sees an empty scan and sets `*done = true` identically.
-                    if keys.len() < chunk_cap {
+                    if keys.len() < cap {
                         *done = true;
                     }
                     *after = keys.last().copied();
@@ -855,6 +850,59 @@ impl QueryEngine {
             let cnt = value::count_eq(ctx.txn, db, &[val])?;
             ctx.explain.rows_returned = 1;
             return Ok(QueryOutput { result: QueryResult::Count(cnt), explain: ctx.explain, next_cursor: None });
+        }
+
+        // Fast path: O(log N) exact Type count via `TAG_TYPE_LIVE` / `TAG_TYPE_TRASHED` `count_in`
+        // (0 entity_gets, 0 scans, 1 count_in for live or 2 count_in for include_trashed).
+        // Gated on `!ctx.force_unoptimized` so differential oracles (`ForceUnoptimizedScan`) always
+        // exercise the independent streaming scan path.
+        if !ctx.force_unoptimized
+            && let LogicalNode::Terminal { input, terminal: TerminalSpec::Count } = &plan.root
+        {
+            match input.as_ref() {
+                LogicalNode::Source(SourceSpec::Type { type_id, include_trashed }) => {
+                    if let Some(cnt) = count_type_keys(ctx.txn, &ctx.dbs, *type_id, *include_trashed)? {
+                        ctx.recorder.record_type_scan(*type_id);
+                        ctx.explain.count_pushdown = true;
+                        ctx.explain.rows_returned = 1;
+                        return Ok(QueryOutput {
+                            result: QueryResult::Count(cnt),
+                            explain: ctx.explain,
+                            next_cursor: None,
+                        });
+                    }
+                }
+                LogicalNode::Source(SourceSpec::Types { type_ids, include_trashed }) => {
+                    let mut uniq_types: Vec<TypeId> = type_ids.clone();
+                    uniq_types.sort_unstable();
+                    uniq_types.dedup();
+                    let mut total = 0u64;
+                    let mut all_counted = true;
+                    for &tid in &uniq_types {
+                        ctx.check_cancel()?;
+                        match count_type_keys(ctx.txn, &ctx.dbs, tid, *include_trashed)? {
+                            Some(c) => total = total.saturating_add(c),
+                            None => {
+                                all_counted = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_counted {
+                        for &tid in &uniq_types {
+                            ctx.recorder.record_type_scan(tid);
+                        }
+                        ctx.explain.count_pushdown = true;
+                        ctx.explain.rows_returned = 1;
+                        return Ok(QueryOutput {
+                            result: QueryResult::Count(total),
+                            explain: ctx.explain,
+                            next_cursor: None,
+                        });
+                    }
+                }
+                _ => {}
+            }
         }
 
         let result = eval_root(&mut ctx, &plan.root)?;
@@ -2151,7 +2199,11 @@ fn eval_source<R: KvRead>(ctx: &mut ExecCtx<'_, R>, src: &SourceSpec, limit_hint
                 let mut after: Option<EntityKey> = None;
                 loop {
                     ctx.check_cancel()?;
-                    let keys = scan_type_keys_in_range(ctx.txn, &ctx.dbs, tid, after, None, BATCH_SIZE)?;
+                    let keys = if *include_trashed {
+                        scan_type_keys_in_range(ctx.txn, &ctx.dbs, tid, after, None, BATCH_SIZE)?
+                    } else {
+                        scan_live_type_keys_in_range(ctx.txn, &ctx.dbs, tid, after, None, BATCH_SIZE)?
+                    };
                     if keys.is_empty() {
                         break;
                     }
@@ -2159,12 +2211,6 @@ fn eval_source<R: KvRead>(ctx: &mut ExecCtx<'_, R>, src: &SourceSpec, limit_hint
                     after = keys.last().copied();
                     for ek in keys {
                         ctx.check_cancel()?;
-                        if !*include_trashed {
-                            let Some((_, trashed)) = ctx.read_header_meta(ek)? else { continue };
-                            if trashed {
-                                continue;
-                            }
-                        }
                         ctx.charge_heap(16)?;
                         out.push((ek, 0.0));
                     }
@@ -4417,21 +4463,10 @@ fn try_bind_filtered_value_order<'a, R: KvRead>(
         return Ok(None);
     };
 
-    // Probe `count_in` on `dbs.adj` `TAG_TYPE_LIST` (`0x05 || TypeId(2B BE) || EntityKey(8B BE)`)
+    // Probe `count_in` on `dbs.adj` `TAG_TYPE_LIVE` (`0x05 || TypeId(2B BE) || EntityKey(8B BE)`)
     // FIRST so backends without counted trees (LMDB, SimKvStore) exit immediately, and so we get
-    // the exact entity cardinality of `type_id` in O(log N) even when `order_db` has duplicate values.
-    let tid_be = type_id.0.to_be_bytes();
-    let type_lo = [0x05u8, tid_be[0], tid_be[1]];
-    let type_hi_buf;
-    let type_hi: &[u8] = match type_id.0.checked_add(1) {
-        Some(next_tid) => {
-            let nbe = next_tid.to_be_bytes();
-            type_hi_buf = [0x05u8, nbe[0], nbe[1]];
-            &type_hi_buf
-        }
-        None => &[0x06u8],
-    };
-    let Some(type_count) = ctx.txn.count_in(ctx.dbs.adj, Bound::Included(&type_lo), Bound::Excluded(type_hi))? else {
+    // the exact live entity cardinality of `type_id` in O(log N) even when `order_db` has duplicate values.
+    let Some(type_count) = count_type_keys(ctx.txn, &ctx.dbs, *type_id, false)? else {
         return Ok(None);
     };
     if type_count == 0 {
@@ -7071,5 +7106,424 @@ mod budget_tests {
         );
         assert_eq!(compare_value_view(ValueView::Ref(ScalarRef::Float(f64::INFINITY)), &CanonicalValue::Int(1)), None);
         assert_eq!(compare_value_view(ValueView::Ref(ScalarRef::Int(1)), &CanonicalValue::Float(f64::NAN)), None);
+    }
+
+    #[test]
+    fn try_bind_filtered_value_order_selects_matching_single_field_index() {
+        use elmdb_engine::catalog::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
+        use elmdb_engine::commit::Engine;
+        use elmdb_projections::registry::{BuildPolicy, ProjectionRegistry};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DbFlags, DurabilityMode, KvBytes, KvCursor, KvRead, StorageError, SubDbHandle};
+        use elmdb_wire::WireOp;
+        use std::ops::Bound;
+        use std::path::PathBuf;
+
+        struct CountedRead<'a, R: KvRead>(&'a R);
+
+        impl<'a, R: KvRead> KvRead for CountedRead<'a, R> {
+            type Cursor<'c>
+                = R::Cursor<'c>
+            where
+                Self: 'c;
+
+            fn get(&self, db: SubDbHandle, key: &[u8]) -> std::result::Result<Option<KvBytes<'_>>, StorageError> {
+                self.0.get(db, key)
+            }
+
+            fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
+                self.0.cursor(db)
+            }
+
+            fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
+                self.0.entries(db)
+            }
+
+            fn count_in(
+                &self,
+                db: SubDbHandle,
+                start: Bound<&[u8]>,
+                end: Bound<&[u8]>,
+            ) -> std::result::Result<Option<u64>, StorageError> {
+                let mut cur = self.0.cursor(db)?;
+                let mut entry = match start {
+                    Bound::Unbounded => cur.first()?,
+                    Bound::Included(k) => cur.seek_ge(k)?,
+                    Bound::Excluded(k) => match cur.seek_ge(k)? {
+                        Some((found, _)) if found.as_ref() == k => cur.next()?,
+                        other => other,
+                    },
+                };
+                let mut count = 0u64;
+                while let Some((k, _)) = entry {
+                    let in_end = match end {
+                        Bound::Unbounded => true,
+                        Bound::Included(hi) => k.as_ref() <= hi,
+                        Bound::Excluded(hi) => k.as_ref() < hi,
+                    };
+                    if !in_end {
+                        break;
+                    }
+                    count += 1;
+                    entry = cur.next()?;
+                }
+                Ok(Some(count))
+            }
+
+            fn txnid(&self) -> u64 {
+                self.0.txnid()
+            }
+
+            fn is_read_only(&self) -> bool {
+                self.0.is_read_only()
+            }
+
+            fn open_subdb_existing(
+                &self,
+                name: &str,
+                flags: DbFlags,
+            ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+                self.0.open_subdb_existing(name, flags)
+            }
+
+            fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
+                self.0.is_integer_key(db)
+            }
+        }
+
+        let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+        let (eng, _) = Engine::open_with_projections(
+            SimKvStore::new(SimKvConfig::default()),
+            SimVfs::new(BootId([0x54; 16])),
+            SimClock::new(1_000),
+            PathBuf::from("/sim-fvo"),
+            DurabilityMode::Unsafe,
+            Arc::clone(&reg) as _,
+        )
+        .unwrap();
+
+        let mut fields = BTreeMap::new();
+        fields.insert("status".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+        fields.insert("priority".into(), RawField { kind: RawFieldKind::Integer, optional: false, nullable: false });
+        let mut indexes = BTreeMap::new();
+        indexes.insert(
+            "a_idx_status".into(),
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["status".into()], unique: false } },
+        );
+        indexes.insert(
+            "b_idx_compound".into(),
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["priority".into(), "status".into()], unique: false } },
+        );
+        indexes.insert(
+            "z_idx_priority".into(),
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["priority".into()], unique: false } },
+        );
+        let mut types = BTreeMap::new();
+        types.insert("Task".into(), RawType { fields, indexes, ..Default::default() });
+        eng.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+
+        let ops: Vec<WireOp> = (0..40i64)
+            .map(|i| WireOp::Create {
+                type_name: "Task".into(),
+                external_id: Some(format!("t-{i:02}")),
+                fields: vec![
+                    ("status".into(), CanonicalValue::String(if i < 36 { "open" } else { "urgent" }.into())),
+                    ("priority".into(), CanonicalValue::Int(i)),
+                ],
+            })
+            .collect();
+        eng.execute_batch(&ops).unwrap();
+
+        let (ro, sc) = eng.begin_read_pinned().unwrap();
+        let task_t = sc.type_by_name("Task").unwrap();
+        let f_status = task_t.field_by_name("status").unwrap().id;
+        let f_priority = task_t.field_by_name("priority").unwrap().id;
+
+        let counted_ro = CountedRead(&ro);
+        let mut noop = NoopReadRecorder;
+        let collators = CollatorCache::default();
+        let mut ctx = ExecCtx {
+            txn: &counted_ro,
+            dbs: eng.dbs(),
+            schema: &sc,
+            recorder: &mut noop,
+            budgets: ExecBudgets::default(),
+            collators: &collators,
+            csr_cache: None,
+            force_unoptimized: false,
+            heap_used: 0,
+            row_cache: FxHashMap::default(),
+            regex_cache: FxHashMap::default(),
+            cached_strategy: None,
+            order_plan_consumed: false,
+            last_emitted_pair: None,
+            explain: ExplainPlan::default(),
+        };
+
+        let open_filter = LogicalNode::Filter {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: task_t.id, include_trashed: false })),
+            expr: FilterExpr::Eq(f_status, CanonicalValue::String("open".into())),
+        };
+        let order = OrderSpec::Field { field: f_priority, dir: OrderDir::Asc, locale: None };
+        let bound = try_bind_filtered_value_order(&mut ctx, &open_filter, &order, None, Some(5)).unwrap();
+        match bound {
+            Some(BoundOrderPlan::FilteredValueOrder { idx, .. }) => {
+                assert_eq!(idx.name, "z_idx_priority");
+                assert_eq!(idx.type_id, task_t.id);
+            }
+            _ => panic!("expected FilteredValueOrder(z_idx_priority)"),
+        }
+
+        let urgent_filter = LogicalNode::Filter {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: task_t.id, include_trashed: false })),
+            expr: FilterExpr::Eq(f_status, CanonicalValue::String("urgent".into())),
+        };
+        assert!(try_bind_filtered_value_order(&mut ctx, &urgent_filter, &order, None, Some(5)).unwrap().is_none());
+    }
+
+    #[test]
+    fn count_type_keys_fast_path_respects_force_unoptimized_records_once_and_sets_explain() {
+        use elmdb_engine::catalog::{RawField, RawFieldKind, RawSchema, RawType};
+        use elmdb_engine::commit::Engine;
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DbFlags, DurabilityMode, KvBytes, KvCursor, KvRead, StorageError, SubDbHandle};
+        use elmdb_wire::{EntityTarget, WireOp};
+        use std::cell::Cell;
+        use std::ops::Bound;
+        use std::path::PathBuf;
+
+        struct SpyCountedRead<'a, R: KvRead> {
+            inner: &'a R,
+            count_in_calls: Cell<usize>,
+        }
+
+        impl<'a, R: KvRead> KvRead for SpyCountedRead<'a, R> {
+            type Cursor<'c>
+                = R::Cursor<'c>
+            where
+                Self: 'c;
+
+            fn get(&self, db: SubDbHandle, key: &[u8]) -> std::result::Result<Option<KvBytes<'_>>, StorageError> {
+                self.inner.get(db, key)
+            }
+
+            fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
+                self.inner.cursor(db)
+            }
+
+            fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
+                self.inner.entries(db)
+            }
+
+            fn count_in(
+                &self,
+                db: SubDbHandle,
+                start: Bound<&[u8]>,
+                end: Bound<&[u8]>,
+            ) -> std::result::Result<Option<u64>, StorageError> {
+                self.count_in_calls.set(self.count_in_calls.get() + 1);
+                let mut cur = self.inner.cursor(db)?;
+                let mut entry = match start {
+                    Bound::Unbounded => cur.first()?,
+                    Bound::Included(k) => cur.seek_ge(k)?,
+                    Bound::Excluded(k) => match cur.seek_ge(k)? {
+                        Some((found, _)) if found.as_ref() == k => cur.next()?,
+                        other => other,
+                    },
+                };
+                let mut count = 0u64;
+                while let Some((k, _)) = entry {
+                    let in_end = match end {
+                        Bound::Unbounded => true,
+                        Bound::Included(hi) => k.as_ref() <= hi,
+                        Bound::Excluded(hi) => k.as_ref() < hi,
+                    };
+                    if !in_end {
+                        break;
+                    }
+                    count += 1;
+                    entry = cur.next()?;
+                }
+                Ok(Some(count))
+            }
+
+            fn txnid(&self) -> u64 {
+                self.inner.txnid()
+            }
+
+            fn is_read_only(&self) -> bool {
+                self.inner.is_read_only()
+            }
+
+            fn open_subdb_existing(
+                &self,
+                name: &str,
+                flags: DbFlags,
+            ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+                self.inner.open_subdb_existing(name, flags)
+            }
+
+            fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
+                self.inner.is_integer_key(db)
+            }
+        }
+
+        #[derive(Default)]
+        struct SpyRecorder {
+            type_scans: Vec<TypeId>,
+        }
+
+        impl QueryReadRecorder for SpyRecorder {
+            fn record_type_scan(&mut self, type_id: TypeId) {
+                self.type_scans.push(type_id);
+            }
+        }
+
+        let (eng, _) = Engine::open(
+            SimKvStore::new(SimKvConfig::default()),
+            SimVfs::new(BootId([0x55; 16])),
+            SimClock::new(1_000),
+            PathBuf::from("/sim-h2"),
+            DurabilityMode::Unsafe,
+        )
+        .unwrap();
+
+        let mut fields = BTreeMap::new();
+        fields.insert("n".into(), RawField { kind: RawFieldKind::Integer, optional: false, nullable: false });
+        let mut types = BTreeMap::new();
+        types.insert("A".into(), RawType { fields: fields.clone(), indexes: BTreeMap::new(), ..Default::default() });
+        types.insert("B".into(), RawType { fields, indexes: BTreeMap::new(), ..Default::default() });
+        eng.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+
+        eng.execute_batch(&[
+            WireOp::Create {
+                type_name: "A".into(),
+                external_id: Some("a1".into()),
+                fields: vec![("n".into(), CanonicalValue::Int(1))],
+            },
+            WireOp::Create {
+                type_name: "A".into(),
+                external_id: Some("a2".into()),
+                fields: vec![("n".into(), CanonicalValue::Int(2))],
+            },
+            WireOp::Create {
+                type_name: "B".into(),
+                external_id: Some("b1".into()),
+                fields: vec![("n".into(), CanonicalValue::Int(3))],
+            },
+            WireOp::Trash { target: EntityTarget::ExternalId("a2".into()) },
+        ])
+        .unwrap();
+
+        let (ro, sc) = eng.begin_read_pinned().unwrap();
+        let tid_a = sc.type_by_name("A").unwrap().id;
+        let tid_b = sc.type_by_name("B").unwrap().id;
+        let qe = QueryEngine::new(16);
+
+        let single_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid_a, include_trashed: false })),
+            terminal: TerminalSpec::Count,
+        });
+        let multi_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Source(SourceSpec::Types {
+                type_ids: vec![tid_a, tid_b, tid_a],
+                include_trashed: true,
+            })),
+            terminal: TerminalSpec::Count,
+        });
+
+        // 1. Optimized mode with counted backend: uses `count_in`, sets `count_pushdown = true`, records once per type.
+        let spy_ro = SpyCountedRead { inner: &ro, count_in_calls: Cell::new(0) };
+        let mut rec = SpyRecorder::default();
+        let out_opt = qe
+            .execute_with_dbs(
+                &spy_ro,
+                eng.dbs(),
+                &sc,
+                &single_plan,
+                ExecBudgets::default(),
+                &mut rec,
+                ExecMode::Optimized,
+            )
+            .unwrap();
+        assert_eq!(out_opt.result, QueryResult::Count(1));
+        assert!(out_opt.explain.count_pushdown, "count fast path must report explain.count_pushdown == true");
+        assert_eq!(spy_ro.count_in_calls.get(), 1);
+        assert_eq!(rec.type_scans, vec![tid_a]);
+
+        let spy_ro_multi = SpyCountedRead { inner: &ro, count_in_calls: Cell::new(0) };
+        let mut rec_multi = SpyRecorder::default();
+        let out_multi = qe
+            .execute_with_dbs(
+                &spy_ro_multi,
+                eng.dbs(),
+                &sc,
+                &multi_plan,
+                ExecBudgets::default(),
+                &mut rec_multi,
+                ExecMode::Optimized,
+            )
+            .unwrap();
+        assert_eq!(out_multi.result, QueryResult::Count(3));
+        assert!(out_multi.explain.count_pushdown, "Types count fast path must report explain.count_pushdown == true");
+        assert_eq!(spy_ro_multi.count_in_calls.get(), 4);
+        assert_eq!(rec_multi.type_scans, vec![tid_a, tid_b]);
+
+        // 2. ForceUnoptimizedScan must NEVER take the `count_type_keys` fast path (differential oracle independence).
+        let spy_ro_unopt = SpyCountedRead { inner: &ro, count_in_calls: Cell::new(0) };
+        let mut rec_unopt = SpyRecorder::default();
+        let out_unopt = qe
+            .execute_with_dbs(
+                &spy_ro_unopt,
+                eng.dbs(),
+                &sc,
+                &single_plan,
+                ExecBudgets::default(),
+                &mut rec_unopt,
+                ExecMode::ForceUnoptimizedScan,
+            )
+            .unwrap();
+        assert_eq!(out_unopt.result, QueryResult::Count(1));
+        assert_eq!(spy_ro_unopt.count_in_calls.get(), 0, "ForceUnoptimizedScan must bypass count_type_keys fast path");
+        assert!(!out_unopt.explain.count_pushdown);
+
+        // 3. Non-counted backend (plain SimKvStore returning None): must NOT double-record `record_type_scan`.
+        let mut rec_sim_single = SpyRecorder::default();
+        let out_sim_single = qe
+            .execute_with_dbs(
+                &ro,
+                eng.dbs(),
+                &sc,
+                &single_plan,
+                ExecBudgets::default(),
+                &mut rec_sim_single,
+                ExecMode::Optimized,
+            )
+            .unwrap();
+        assert_eq!(out_sim_single.result, QueryResult::Count(1));
+        assert_eq!(
+            rec_sim_single.type_scans,
+            vec![tid_a],
+            "non-counted fallback must record type scan once, not twice"
+        );
+
+        let mut rec_sim_multi = SpyRecorder::default();
+        let out_sim_multi = qe
+            .execute_with_dbs(
+                &ro,
+                eng.dbs(),
+                &sc,
+                &multi_plan,
+                ExecBudgets::default(),
+                &mut rec_sim_multi,
+                ExecMode::Optimized,
+            )
+            .unwrap();
+        assert_eq!(out_sim_multi.result, QueryResult::Count(3));
+        assert_eq!(
+            rec_sim_multi.type_scans,
+            vec![tid_a, tid_b],
+            "non-counted Types fallback must record each type scan once, not twice"
+        );
     }
 }

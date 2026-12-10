@@ -14,9 +14,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use elmdb_engine::{
     BatchOutcome, BeforeCommitHook, CompiledSchema, Engine, EntityKey, HookRoundSnapshot, IndexId, IndexKind,
     MAX_HOOK_ROUNDS, RawSchema, RelKey, StoredEdge, StoredRow, TxnCtx, TypeMask, check_primary_integrity,
-    list_counters_in_txn, lookup_ext_id_in_txn, read_commit_seq, read_maint_seq, read_relations_in_filtered_in_txn,
-    read_relations_in_in_txn, read_relations_out_filtered_in_txn, read_relations_out_in_txn, read_stored_row,
-    row::decode_row_header, scan_type_keys,
+    count_type_keys, list_counters_in_txn, lookup_ext_id_in_txn, read_commit_seq, read_maint_seq,
+    read_relations_in_filtered_in_txn, read_relations_in_in_txn, read_relations_out_filtered_in_txn,
+    read_relations_out_in_txn, read_stored_row, row::decode_row_header, scan_type_keys,
 };
 use elmdb_hardwood::{
     ChangedEntities, ChangedPosition, CursorAdvanceSpec, Durability, DurabilityCallback, ExternalChangeListener,
@@ -2481,7 +2481,10 @@ impl Database {
         let freelist_pages = ro.freelist_pages()?;
         let mut type_counts = BTreeMap::new();
         for td in &schema.types {
-            let cnt = scan_type_keys(&ro, &dbs, td.id)?.len() as u64;
+            let cnt = match count_type_keys(&ro, &dbs, td.id, true)? {
+                Some(c) => c,
+                None => scan_type_keys(&ro, &dbs, td.id)?.len() as u64,
+            };
             type_counts.insert(td.name.clone(), cnt);
         }
         let mut hnsw_pending_count = 0u64;

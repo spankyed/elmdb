@@ -141,6 +141,9 @@ enum Transition {
     OuterRollback {
         abort_idx: usize,
     },
+    TrashSavepointRollback {
+        id_idx: usize,
+    },
     RenameExtraField,
     ArchiveAndPurgeExtra,
     DumpLoadVerify,
@@ -233,6 +236,7 @@ fn transition_strategy() -> BoxedStrategy<Transition> {
         2 => (0..ID_POOL.len(), 0..ID_POOL.len())
             .prop_map(|(keep_idx, abort_idx)| Transition::NestedSavepoint { keep_idx, abort_idx }),
         1 => (0..ID_POOL.len()).prop_map(|abort_idx| Transition::OuterRollback { abort_idx }),
+        2 => (0..ID_POOL.len()).prop_map(|id_idx| Transition::TrashSavepointRollback { id_idx }),
         1 => Just(Transition::RenameExtraField),
         1 => Just(Transition::ArchiveAndPurgeExtra),
         1 => Just(Transition::DumpLoadVerify),
@@ -393,7 +397,7 @@ impl ReferenceStateMachine for OracleRefMachine {
                     state.audits.insert(format!("audit-{keep_id}-{}", state.audit_seq));
                 }
             }
-            Transition::OuterRollback { .. } => {}
+            Transition::OuterRollback { .. } | Transition::TrashSavepointRollback { .. } => {}
             Transition::RenameExtraField => {
                 if state.extra_state == ExtraFieldState::Active("extra") {
                     state.extra_state = ExtraFieldState::Active("memo");
@@ -923,6 +927,139 @@ impl StateMachineTest for OracleSut {
                 assert_eq!(res.unwrap_err().code, ErrorCode::ValidationFailed);
                 assert_eq!(*state.audit_counter.lock().unwrap(), counter_before);
             }
+            Transition::TrashSavepointRollback { id_idx } => {
+                record_step("trash_savepoint_rollback");
+                let id = ID_POOL[id_idx];
+                let live_before = pre.rows.values().filter(|r| !r.trashed).count() as u64;
+                let total_before = pre.rows.len() as u64;
+                let q_live = serde_json::from_value::<QuerySpec>(serde_json::json!({
+                    "source": { "kind": "type", "typeName": "Note" },
+                    "steps": [],
+                    "terminal": { "kind": "count" }
+                }))
+                .unwrap();
+                let q_all = serde_json::from_value::<QuerySpec>(serde_json::json!({
+                    "source": { "kind": "type", "typeName": "Note", "includeTrashed": true },
+                    "steps": [],
+                    "terminal": { "kind": "count" }
+                }))
+                .unwrap();
+                let count_of = |db: &Database, q: &QuerySpec| -> u64 {
+                    match db.execute_query_spec(q, ExecBudgets::default()).unwrap().body {
+                        QueryAnswerBody::Count { count } => count,
+                        other => panic!("expected Count, got {other:?}"),
+                    }
+                };
+                if let Some(existing) = pre.rows.get(id) {
+                    // Exercise Trash -> Restore -> Destroy across both nested inner AND outer savepoint rollbacks.
+                    let outer_res: elmdb::Result<()> = state.db.transact_scoped(TransactOptions::default(), || {
+                        if !existing.trashed {
+                            // 1. Inner savepoint: Trash then roll back -> live count must drop then restore.
+                            let r1: elmdb::Result<()> = state.db.transact_scoped(TransactOptions::default(), || {
+                                state
+                                    .db
+                                    .execute_batch(&[WireOp::Trash { target: EntityTarget::ExternalId(id.into()) }])?;
+                                assert_eq!(count_of(&state.db, &q_live), live_before - 1);
+                                assert_eq!(count_of(&state.db, &q_all), total_before);
+                                Err(Error::new(ErrorCode::ValidationFailed, "rollback trash savepoint"))
+                            });
+                            assert_eq!(r1.unwrap_err().code, ErrorCode::ValidationFailed);
+                            assert_eq!(count_of(&state.db, &q_live), live_before);
+
+                            // 2. Outer: Trash (kept for inner Restore & Destroy rollback checks).
+                            state.db.execute_batch(&[WireOp::Trash { target: EntityTarget::ExternalId(id.into()) }])?;
+                            assert_eq!(count_of(&state.db, &q_live), live_before - 1);
+
+                            // 3. Inner savepoint: Restore then roll back -> live count returns then reverts.
+                            let r2: elmdb::Result<()> = state.db.transact_scoped(TransactOptions::default(), || {
+                                state.db.execute_batch(&[WireOp::Restore {
+                                    target: EntityTarget::ExternalId(id.into()),
+                                }])?;
+                                assert_eq!(count_of(&state.db, &q_live), live_before);
+                                Err(Error::new(ErrorCode::ValidationFailed, "rollback restore savepoint"))
+                            });
+                            assert_eq!(r2.unwrap_err().code, ErrorCode::ValidationFailed);
+                            assert_eq!(count_of(&state.db, &q_live), live_before - 1);
+
+                            // 4. Inner savepoint: Destroy trashed row then roll back -> total count drops then reverts.
+                            let r3: elmdb::Result<()> = state.db.transact_scoped(TransactOptions::default(), || {
+                                state.db.execute_batch(&[WireOp::Destroy {
+                                    target: EntityTarget::ExternalId(id.into()),
+                                }])?;
+                                assert_eq!(count_of(&state.db, &q_all), total_before - 1);
+                                Err(Error::new(ErrorCode::ValidationFailed, "rollback destroy savepoint"))
+                            });
+                            assert_eq!(r3.unwrap_err().code, ErrorCode::ValidationFailed);
+                            assert_eq!(count_of(&state.db, &q_all), total_before);
+
+                            // 5. Outer: Restore -> Destroy, then roll back entire outer transaction!
+                            state.db.execute_batch(&[
+                                WireOp::Restore { target: EntityTarget::ExternalId(id.into()) },
+                                WireOp::Destroy { target: EntityTarget::ExternalId(id.into()) },
+                            ])?;
+                            assert_eq!(count_of(&state.db, &q_live), live_before - 1);
+                            assert_eq!(count_of(&state.db, &q_all), total_before - 1);
+                        } else {
+                            // Already trashed: inner Restore rollback, inner Destroy rollback, then outer Destroy rollback.
+                            let r_restore: elmdb::Result<()> =
+                                state.db.transact_scoped(TransactOptions::default(), || {
+                                    state.db.execute_batch(&[WireOp::Restore {
+                                        target: EntityTarget::ExternalId(id.into()),
+                                    }])?;
+                                    assert_eq!(count_of(&state.db, &q_live), live_before + 1);
+                                    Err(Error::new(ErrorCode::ValidationFailed, "rollback trashed restore"))
+                                });
+                            assert_eq!(r_restore.unwrap_err().code, ErrorCode::ValidationFailed);
+                            assert_eq!(count_of(&state.db, &q_live), live_before);
+
+                            let r1: elmdb::Result<()> = state.db.transact_scoped(TransactOptions::default(), || {
+                                state.db.execute_batch(&[WireOp::Destroy {
+                                    target: EntityTarget::ExternalId(id.into()),
+                                }])?;
+                                assert_eq!(count_of(&state.db, &q_all), total_before - 1);
+                                Err(Error::new(ErrorCode::ValidationFailed, "rollback trashed destroy"))
+                            });
+                            assert_eq!(r1.unwrap_err().code, ErrorCode::ValidationFailed);
+                            assert_eq!(count_of(&state.db, &q_all), total_before);
+
+                            state
+                                .db
+                                .execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId(id.into()) }])?;
+                            assert_eq!(count_of(&state.db, &q_all), total_before - 1);
+                        }
+                        Err(Error::new(ErrorCode::ValidationFailed, "rollback outer trash lifecycle"))
+                    });
+                    assert_eq!(outer_res.unwrap_err().code, ErrorCode::ValidationFailed);
+                    assert_eq!(count_of(&state.db, &q_live), live_before);
+                    assert_eq!(count_of(&state.db, &q_all), total_before);
+
+                    // Also exercise an outer COMMIT after a rolled-back inner trash-lifecycle savepoint
+                    // (leaves model state unchanged because the inner op rolled back and outer did a no-op).
+                    state
+                        .db
+                        .transact_scoped(TransactOptions::default(), || {
+                            let inner: elmdb::Result<()> = state.db.transact_scoped(TransactOptions::default(), || {
+                                if !existing.trashed {
+                                    state.db.execute_batch(&[WireOp::Trash {
+                                        target: EntityTarget::ExternalId(id.into()),
+                                    }])?;
+                                } else {
+                                    state.db.execute_batch(&[WireOp::Restore {
+                                        target: EntityTarget::ExternalId(id.into()),
+                                    }])?;
+                                }
+                                Err(Error::new(ErrorCode::ValidationFailed, "rollback before outer commit"))
+                            });
+                            assert_eq!(inner.unwrap_err().code, ErrorCode::ValidationFailed);
+                            Ok(())
+                        })
+                        .expect("outer commit after rolled-back inner trash savepoint");
+                    assert_eq!(count_of(&state.db, &q_live), live_before);
+                    assert_eq!(count_of(&state.db, &q_all), total_before);
+                    let report = state.db.check(None).expect("check after trash savepoint rollback");
+                    assert!(report.clean, "bijection violated after Trash->Restore->Destroy rollback: {report:?}");
+                }
+            }
             Transition::RenameExtraField => {
                 record_step("rename_field");
                 if pre.extra_state == ExtraFieldState::Active("extra") {
@@ -1023,6 +1160,7 @@ fn step_coverage_guard_runs_all_oracle_transitions() {
                 Transition::Unlink { .. } => "unlink",
                 Transition::NestedSavepoint { .. } => "nested_savepoint",
                 Transition::OuterRollback { .. } => "outer_rollback",
+                Transition::TrashSavepointRollback { .. } => "trash_savepoint_rollback",
                 Transition::RenameExtraField => "rename_field",
                 Transition::ArchiveAndPurgeExtra => "archive_and_purge",
                 Transition::DumpLoadVerify => "dump_load",
@@ -1030,7 +1168,7 @@ fn step_coverage_guard_runs_all_oracle_transitions() {
             };
             generated.insert(name);
         }
-        assert_eq!(generated.len(), 14, "transition_strategy() failed to generate all 14 variants: {generated:?}");
+        assert_eq!(generated.len(), 15, "transition_strategy() failed to generate all 15 variants: {generated:?}");
     }
 
     // Run a targeted deterministic sweep using the same StateMachineTest harness so step coverage
@@ -1096,6 +1234,7 @@ fn step_coverage_guard_runs_all_oracle_transitions() {
         Transition::Unset { id_idx: 1, clear_slug: true, clear_extra: false },
         Transition::NestedSavepoint { keep_idx: 2, abort_idx: 3 },
         Transition::OuterRollback { abort_idx: 4 },
+        Transition::TrashSavepointRollback { id_idx: 1 },
         Transition::RenameExtraField,
         Transition::DumpLoadVerify,
         Transition::ArchiveAndPurgeExtra,
@@ -1120,6 +1259,7 @@ fn step_coverage_guard_runs_all_oracle_transitions() {
         "unlink",
         "nested_savepoint",
         "outer_rollback",
+        "trash_savepoint_rollback",
         "rename_field",
         "archive_and_purge",
         "dump_load",
