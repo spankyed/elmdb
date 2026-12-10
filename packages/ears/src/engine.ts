@@ -117,7 +117,7 @@ export interface EarsAdmin {
   dump(targetFile: string): DumpReport;
   /** Non-syncing read-only durability query (`'durable' | 'not_yet' | 'lost'`). */
   durable(seq: number): DurabilityState;
-  /** Asynchronous off-thread durability wait resolving to `'durable' | 'lost'`. */
+  /** Asynchronous off-thread durability wait resolving to `{ state: 'durable', durableSeq }` or `{ state: 'lost' }`. */
   waitDurable(seq: number): Promise<SettledDurability>;
   /** Bounded entity change-feed reader (`api-decisions.md` §14). */
   changedSince(types: readonly string[], position: ChangedPosition, limit: number): ChangedEntities;

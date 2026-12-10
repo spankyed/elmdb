@@ -2313,6 +2313,24 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
       const groupedSettled = await groupedEng.admin.waitDurable(gSeq1);
       expect(groupedSettled).toEqual({ state: 'durable', durableSeq: gSeq2 });
       expect(groupedEng.admin.durable(gSeq2)).toBe('durable');
+      expect(await groupedEng.admin.waitDurable(0)).toEqual({ state: 'durable', durableSeq: 0 });
+
+      // Cross-epoch lost sequence returns `{ state: 'lost' }` with no `durableSeq` property:
+      const reopenDir = makeTempDir('elmdb-contract-wait-durable-lost-');
+      const dbEp1 = openDatabase({ path: reopenDir, schema: apackContractSchema });
+      const engEp1 = createEarsEngine({ database: dbEp1 });
+      engEp1.create('Note', { title: 'Ep1' }, 'Note-ep1');
+      const ep1Seq = engEp1.admin.stats().commitSeq;
+      dbEp1.close();
+      const dbEp2 = openDatabase({ path: reopenDir, schema: apackContractSchema });
+      openedDbs.push(dbEp2);
+      const engEp2 = createEarsEngine({ database: dbEp2 });
+      engEp2.create('Note', { title: 'Ep2' }, 'Note-ep2');
+      const lostRes = await engEp2.admin.waitDurable(ep1Seq + 99);
+      expect(lostRes).toEqual({ state: 'lost' });
+      expect('durableSeq' in lostRes).toBe(false);
+      // Old-epoch durable sequence stays in epoch 1 (does not leak epoch 2's head):
+      expect(await engEp2.admin.waitDurable(ep1Seq)).toEqual({ state: 'durable', durableSeq: ep1Seq });
     },
   );
 

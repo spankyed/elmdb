@@ -747,7 +747,7 @@ impl HardwoodStore {
     /// (`0` if the worker has never been spawned).
     #[must_use]
     pub fn durability_worker_sync_count(&self) -> u64 {
-        self.durability_sync_count.load(elmdb_storage::locks::sync::Ordering::Relaxed)
+        self.durability_sync_count.load(elmdb_storage::locks::sync::Ordering::Acquire)
     }
 
     pub(crate) fn durability_sync_count_handle(
