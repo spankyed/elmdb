@@ -482,3 +482,81 @@ pub(crate) fn diff_subdb_against_expected<R: KvRead>(
     }
     Ok(mismatches)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elmdb_storage::{DbFlags, KvBytes, KvCursor, KvEntry, KvRead};
+    use std::borrow::Cow;
+
+    struct DummyCursor;
+    impl<'a> KvCursor<'a> for DummyCursor {
+        fn first(&mut self) -> std::result::Result<Option<KvEntry<'a>>, StorageError> {
+            Ok(None)
+        }
+        fn last(&mut self) -> std::result::Result<Option<KvEntry<'a>>, StorageError> {
+            Ok(None)
+        }
+        fn seek_ge(&mut self, _key: &[u8]) -> std::result::Result<Option<KvEntry<'a>>, StorageError> {
+            Ok(None)
+        }
+        fn seek_exact(&mut self, _key: &[u8]) -> std::result::Result<Option<KvBytes<'a>>, StorageError> {
+            Ok(None)
+        }
+        fn next(&mut self) -> std::result::Result<Option<KvEntry<'a>>, StorageError> {
+            Ok(None)
+        }
+        fn prev(&mut self) -> std::result::Result<Option<KvEntry<'a>>, StorageError> {
+            Ok(None)
+        }
+    }
+
+    struct RankSelectShim;
+
+    impl KvRead for RankSelectShim {
+        type Cursor<'c>
+            = DummyCursor
+        where
+            Self: 'c;
+
+        fn get(&self, _db: SubDbHandle, _key: &[u8]) -> std::result::Result<Option<KvBytes<'_>>, StorageError> {
+            Ok(None)
+        }
+        fn cursor(&self, _db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
+            Ok(DummyCursor)
+        }
+        fn entries(&self, _db: SubDbHandle) -> std::result::Result<u64, StorageError> {
+            Ok(0)
+        }
+        fn rank(&self, _db: SubDbHandle, _key: &[u8]) -> std::result::Result<Option<u64>, StorageError> {
+            Ok(Some(2))
+        }
+        fn select(&self, _db: SubDbHandle, _n: u64) -> std::result::Result<Option<Option<KvEntry<'_>>>, StorageError> {
+            Ok(Some(Some((Cow::Borrowed(b"b"), Cow::Borrowed(b"2")))))
+        }
+        fn txnid(&self) -> u64 {
+            1
+        }
+        fn open_subdb_existing(
+            &self,
+            _name: &str,
+            _flags: DbFlags,
+        ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn mem_check_txn_rank_and_select_delegate_for_non_target_db() {
+        let other_db = SubDbHandle::from_raw(1);
+        let target_db = SubDbHandle::from_raw(2);
+        let shim = RankSelectShim;
+        let mem = MemCheckTxn::new(&shim, target_db);
+        assert_eq!(mem.rank(target_db, b"a").unwrap(), None);
+        assert!(mem.select(target_db, 0).unwrap().is_none());
+        assert_eq!(mem.rank(other_db, b"c").unwrap(), Some(2));
+        let sel = mem.select(other_db, 1).unwrap().expect("select supported").expect("row 1");
+        assert_eq!(sel.0.as_ref(), b"b");
+        assert_eq!(sel.1.as_ref(), b"2");
+    }
+}

@@ -1239,13 +1239,7 @@ fn run_lazy_unit_loop(
             WriteCmd::OpenSubDbExisting { name, flags, reply } => {
                 let exists = state.run_read(|snap, _ov| {
                     crate::layout::validate_tree_name(name.as_bytes()).map_err(StorageError::from)?;
-                    let made = snap.made(name.as_bytes()).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
-                    if made.is_some() {
-                        Ok(true)
-                    } else {
-                        crate::op_counts::record_hw_count();
-                        Ok(snap.count(name.as_bytes()).map_err(|e| StorageError::from(HardwoodError::from(e)))? > 0)
-                    }
+                    Ok(snap.made(name.as_bytes()).map_err(|e| StorageError::from(HardwoodError::from(e)))?.is_some())
                 });
                 let res = match exists {
                     Ok(true) => state.overlay.insert_or_get(registry, &name, flags).map(Some),
@@ -3397,5 +3391,102 @@ mod queue_unit_tests {
             "outer finish must remove ACTIVE_ACTOR_READS entry"
         );
         actor.join().unwrap();
+    }
+
+    #[test]
+    fn hardwood_kv_select_rank_integer_key_epoch_invalidation_and_sync_at_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw_store = HardwoodKvStore::open(dir.path(), false).unwrap();
+        let (gate, _) = elmdb_storage::DurabilityGate::open(
+            raw_store,
+            elmdb_storage::OsVfs::new(),
+            dir.path(),
+            elmdb_storage::DurabilityMode::Unsafe,
+        )
+        .unwrap();
+
+        // 1. `HardwoodActorWriteTxn::select`, `HardwoodDirectReadTxn::is_integer_key`,
+        // `HardwoodActorReadTxn::rank`, and `WriteCmd::OpenSubDbExisting`.
+        let (str_db, int_db) = {
+            let mut w = gate.begin_write().unwrap();
+            let sdb = w.open_subdb("str_t", DbFlags::DEFAULT).unwrap();
+            let idb = w.open_subdb("int_t", DbFlags::INTEGER_KEY).unwrap();
+            w.put(sdb, b"a", b"1").unwrap();
+            w.put(sdb, b"b", b"2").unwrap();
+            w.put(sdb, b"c", b"3").unwrap();
+            w.put(idb, &10u64.to_ne_bytes(), b"ten").unwrap();
+            let sel = w.select(sdb, 1).unwrap().expect("select supported").expect("row 1 exists");
+            assert_eq!(sel.0.as_ref(), b"b");
+            assert_eq!(sel.1.as_ref(), b"2");
+            assert!(w.select(sdb, 9).unwrap().expect("select supported").is_none());
+            assert!(w.open_subdb_existing("missing_tree", DbFlags::DEFAULT).unwrap().is_none());
+            w.commit().unwrap();
+            (sdb, idb)
+        };
+        let store = gate.store();
+
+        store
+            .with_read(|ro| -> Result<(), StorageError> {
+                assert!(!ro.is_integer_key(str_db)?);
+                assert!(ro.is_integer_key(int_db)?);
+                Ok(())
+            })
+            .unwrap();
+
+        {
+            let ro = store.begin_read().unwrap();
+            assert_eq!(ro.rank(str_db, b"c").unwrap(), Some(2));
+            // 2. `sync_at_exit` while inside an actor read must NOT enqueue `SyncCommitted`
+            // onto the blocked actor's `cmd_queue` (kills `delete !` at `is_in_actor_read`).
+            assert!(store.actor.cmd_queue.state.lock().unwrap().items.is_empty());
+            store.sync_at_exit(Duration::from_millis(20)).unwrap();
+            assert!(
+                store.actor.cmd_queue.state.lock().unwrap().items.is_empty(),
+                "sync_at_exit inside actor read must bypass actor cmd_queue"
+            );
+            ro.finish().unwrap();
+        }
+
+        // 3. `invalidate_thread_readers` bumps `epoch_gen` and evicts TLS reader;
+        // `with_read_inner` rejects a cached reader whose `epoch_gen != cur_epoch`.
+        let scope = store.actor.lock_scope;
+        assert_eq!(store.actor.epoch_gen.load(Ordering::Acquire), 0);
+        store.invalidate_thread_readers();
+        assert_eq!(store.actor.epoch_gen.load(Ordering::Acquire), 1);
+        assert_eq!(
+            try_with_thread_readers(|m| m.borrow().contains_key(&scope)),
+            Some(false),
+            "invalidate_thread_readers must evict cached TLS reader"
+        );
+
+        // Populate TLS reader at epoch 1, bump epoch_gen to 2 without evicting, then read again.
+        store.with_read(|_| Ok::<_, StorageError>(())).unwrap();
+        assert_eq!(try_with_thread_readers(|m| m.borrow().get(&scope).map(|e| e.epoch_gen)), Some(Some(1)));
+        store.actor.epoch_gen.fetch_add(1, Ordering::AcqRel);
+        store.with_read(|_| Ok::<_, StorageError>(())).unwrap();
+        assert_eq!(
+            try_with_thread_readers(|m| m.borrow().get(&scope).map(|e| e.epoch_gen)),
+            Some(Some(2)),
+            "stale TLS reader with mismatched epoch_gen must be replaced"
+        );
+        drop(gate);
+
+        // 4. `HardwoodWriteTxn::select` directly via `HardwoodStore`.
+        let dir2 = tempfile::tempdir().unwrap();
+        let hw = crate::HardwoodStore::open(dir2.path()).unwrap();
+        let reg = Arc::new(RwLock::new(crate::kv::SubDbRegistry::new()));
+        hw.write(|tx| -> Result<(), StorageError> {
+            let mut w = crate::kv::HardwoodWriteTxn::new(tx, &reg).map_err(StorageError::from)?;
+            let db = w.open_subdb("direct_t", DbFlags::DEFAULT)?;
+            w.put(db, b"k1", b"v1")?;
+            w.put(db, b"k2", b"v2")?;
+            let row = w.select(db, 1)?.expect("select supported").expect("row 1");
+            assert_eq!(row.0.as_ref(), b"k2");
+            assert_eq!(row.1.as_ref(), b"v2");
+            assert!(w.select(db, 5)?.expect("select supported").is_none());
+            Ok(())
+        })
+        .unwrap();
+        hw.close();
     }
 }

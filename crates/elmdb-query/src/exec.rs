@@ -3440,7 +3440,6 @@ fn eval_score<R: KvRead>(
         }
         LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false })
             if !ctx.force_unoptimized
-                && matches!(spec, ScoreSpec::FuzzyLabel { .. })
                 && let ScoreSpec::FuzzyLabel { field, .. } = spec
                 && ctx
                     .find_ready_value_index(*type_id, *field)?
@@ -8159,5 +8158,384 @@ mod budget_tests {
         let (_, is_trashed_binned) = ctx.read_header_meta(trashed_key).unwrap().expect("trashed row exists");
         assert!(is_trashed_binned);
         assert!(!ctx.raw_row_cache.contains_key(&trashed_key), "trashed row must not be cached in raw_row_cache");
+
+        // `with_field_view` hitting `raw_row_cache` must increment `explain.rows_scanned += 1`
+        // (kills `+= -> -=` and `+= -> *=` at `with_field_view`).
+        let title_fid = sc.type_by_name("Doc").unwrap().field_by_name("title").unwrap().id;
+        for expected_scans in 1..=2u64 {
+            let seen = ctx
+                .with_field_view(live_key, title_fid, |v| {
+                    Ok(matches!(v, Some(ValueView::Ref(ScalarRef::String("alive")))))
+                })
+                .unwrap();
+            assert_eq!(seen, Some(true));
+            assert_eq!(ctx.explain.rows_scanned, expected_scans);
+        }
+
+        // `take_raw_row` must return the cached bytes and release `heap_used`.
+        assert!(ctx.heap_used > 0);
+        let raw = ctx.take_raw_row(live_key).expect("live row must be present in raw_row_cache");
+        assert!(!raw.is_empty());
+        assert_eq!(ctx.heap_used, 0);
+        assert!(ctx.take_raw_row(live_key).is_none());
+    }
+
+    #[test]
+    fn eval_terminal_batch_fetch_cursor_field_fuzzy_dfa_and_rank_not_ready() {
+        use elmdb_engine::catalog::{
+            RawEndpoint, RawField, RawFieldKind, RawIndex, RawIndexKind, RawRelation, RawSchema, RawType,
+        };
+        use elmdb_projections::state::{BuildState, write_build_state};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DurabilityMode, KvBytes, KvRead, StorageError, SubDbHandle};
+        use elmdb_wire::{EntityTarget, WireOp};
+        use std::sync::Mutex;
+
+        let store = SimKvStore::new(SimKvConfig::default());
+        let (eng, _) = Engine::open(
+            store,
+            SimVfs::new(BootId([0x66; 16])),
+            SimClock::new(1_000),
+            std::path::PathBuf::from("/sim-exec-mutants"),
+            DurabilityMode::Unsafe,
+        )
+        .unwrap();
+
+        let mut raw = RawSchema::default();
+        let mut fields = BTreeMap::new();
+        fields.insert("title".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false });
+        fields.insert("priority".into(), RawField { kind: RawFieldKind::Integer, optional: true, nullable: false });
+        fields.insert("pad".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false });
+        let mut note_indexes = BTreeMap::new();
+        note_indexes.insert(
+            "idx_note_title".into(),
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["title".into()], unique: false } },
+        );
+        raw.types.insert("Note".into(), RawType { fields, indexes: note_indexes, ..Default::default() });
+        let mut other_indexes = BTreeMap::new();
+        other_indexes.insert(
+            "idx_other_rank".into(),
+            RawIndex { kind: RawIndexKind::Rank { relations: vec!["REL".into()], weighted: false } },
+        );
+        raw.types.insert("Other".into(), RawType { indexes: other_indexes, ..Default::default() });
+        raw.relations.insert(
+            "REL".into(),
+            RawRelation {
+                endpoints: vec![RawEndpoint { source: "Other".into(), target: "Other".into() }],
+                ..Default::default()
+            },
+        );
+        eng.set_schema(&raw).unwrap();
+
+        let pad = "x".repeat(400);
+        eng.execute_batch(&[
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("n1".into()),
+                fields: vec![
+                    ("title".into(), CanonicalValue::String("alpha".into())),
+                    ("priority".into(), CanonicalValue::Int(10)),
+                    ("pad".into(), CanonicalValue::String(pad.clone())),
+                ],
+            },
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("n2".into()),
+                fields: vec![
+                    ("title".into(), CanonicalValue::String("beta".into())),
+                    ("priority".into(), CanonicalValue::Int(20)),
+                    ("pad".into(), CanonicalValue::String(pad.clone())),
+                ],
+            },
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("n3".into()),
+                fields: vec![
+                    ("title".into(), CanonicalValue::String("gamma".into())),
+                    ("priority".into(), CanonicalValue::Int(30)),
+                    ("pad".into(), CanonicalValue::String(pad)),
+                ],
+            },
+            WireOp::Create { type_name: "Other".into(), external_id: Some("o1".into()), fields: vec![] },
+            WireOp::Create { type_name: "Other".into(), external_id: Some("o2".into()), fields: vec![] },
+            WireOp::Link {
+                rel_kind: "REL".into(),
+                source: EntityTarget::ExternalId("o1".into()),
+                target: EntityTarget::ExternalId("o2".into()),
+                weight: None,
+                info: None,
+            },
+        ])
+        .unwrap();
+
+        let sc_init = eng.schema();
+        let note_tid = sc_init.type_by_name("Note").unwrap().id;
+        let other_tid = sc_init.type_by_name("Other").unwrap().id;
+        let rel_id = sc_init.relation_by_name("REL").unwrap().id;
+        let title_fid = sc_init.type_by_name("Note").unwrap().field_by_name("title").unwrap().id;
+        let prio_fid = sc_init.type_by_name("Note").unwrap().field_by_name("priority").unwrap().id;
+        let title_idx_def = sc_init.indexes.iter().find(|i| i.name == "idx_note_title").unwrap().clone();
+        let other_rank_def = sc_init.indexes.iter().find(|i| i.name == "idx_other_rank").unwrap().clone();
+        let other_rank_id = other_rank_def.id;
+        let n1_key = eng.get_row("n1").unwrap().unwrap().key;
+
+        // Populate `idx_note_title` Ready and `idx_other_rank` (then mark rank Building to test `IndexNotReady`).
+        eng.run_maintenance_write(|txn, _schema, dbs| {
+            let vdb = txn.open_subdb(&title_idx_def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            let n1_row = elmdb_engine::read_packed_row(txn, dbs, n1_key)?.unwrap();
+            elmdb_projections::value::apply_delta(
+                txn,
+                dbs,
+                elmdb_projections::value::ValueIndexSpec {
+                    db: vdb,
+                    index_name: "idx_note_title",
+                    fields: &[title_fid],
+                    unique: false,
+                },
+                n1_key,
+                None,
+                Some(&n1_row),
+            )?;
+            write_build_state(txn, dbs, title_idx_def.id, &BuildState::Ready)?;
+            let db = txn.open_subdb(&other_rank_def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            elmdb_projections::rank::rebuild_in_txn(txn, dbs, db, other_tid, &[rel_id], false, true)?;
+            write_build_state(
+                txn,
+                dbs,
+                other_rank_id,
+                &BuildState::Building { built_up_to: EntityKey(0), high_water: EntityKey(10) },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let (ro, sc) = eng.begin_read_pinned().unwrap();
+        let collators = CollatorCache::default();
+        let mut title_only = FieldMask::empty();
+        title_only.insert(title_fid);
+        let note_src = LogicalNode::Source(SourceSpec::Type { type_id: note_tid, include_trashed: false });
+
+        // 1. `eval_terminal` cursor_order_field (`*l > 0`) with unprojected order field `priority`.
+        let order_node = LogicalNode::OrderSlice {
+            input: Box::new(note_src.clone()),
+            order: OrderSpec::Field { field: prio_fid, dir: OrderDir::Asc, locale: None },
+            after: None,
+            limit: Some(1),
+        };
+        let mut noop = NoopReadRecorder;
+        let mut ctx_cur = ExecCtx {
+            txn: &ro,
+            schema: &sc,
+            dbs: eng.dbs(),
+            collators: &collators,
+            csr_cache: None,
+            meta_cache: None,
+            cached_strategy: None,
+            order_plan_consumed: false,
+            budgets: ExecBudgets::default(),
+            recorder: &mut noop,
+            explain: ExplainPlan::default(),
+            heap_used: 0,
+            row_cache: FxHashMap::default(),
+            raw_row_cache: FxHashMap::default(),
+            cache_raw_rows: true,
+            regex_cache: FxHashMap::default(),
+            force_unoptimized: false,
+            last_emitted_pair: None,
+            last_cursor_field_value: None,
+        };
+        let _ =
+            eval_terminal(&mut ctx_cur, &order_node, &TerminalSpec::Rows { fields: Some(title_only.clone()) }).unwrap();
+        assert_eq!(
+            ctx_cur.last_cursor_field_value,
+            Some(CanonicalValue::Int(10)),
+            "limit > 0 with unprojected order field must capture last_cursor_field_value"
+        );
+
+        // 2. `eval_terminal` `batch_raw` sorted prefetch (`>= -> <`) and fallback `rows_scanned += 1` (`+= -> *=`).
+        struct EntityGetSpy<'a, R: KvRead> {
+            inner: &'a R,
+            entities_db: SubDbHandle,
+            keys_seen: Mutex<Vec<u64>>,
+        }
+        impl<'a, R: KvRead> KvRead for EntityGetSpy<'a, R> {
+            type Cursor<'c>
+                = R::Cursor<'c>
+            where
+                Self: 'c;
+            fn get(&self, db: SubDbHandle, key: &[u8]) -> std::result::Result<Option<KvBytes<'_>>, StorageError> {
+                if db == self.entities_db && key.len() == 8 {
+                    let ek = u64::from_ne_bytes(key.try_into().unwrap());
+                    self.keys_seen.lock().unwrap().push(ek);
+                }
+                self.inner.get(db, key)
+            }
+            fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
+                self.inner.cursor(db)
+            }
+            fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
+                self.inner.entries(db)
+            }
+            fn txnid(&self) -> u64 {
+                self.inner.txnid()
+            }
+            fn open_subdb_existing(
+                &self,
+                name: &str,
+                flags: DbFlags,
+            ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+                self.inner.open_subdb_existing(name, flags)
+            }
+        }
+
+        let desc_node = LogicalNode::OrderSlice {
+            input: Box::new(note_src.clone()),
+            order: OrderSpec::EntityKey(OrderDir::Desc),
+            after: None,
+            limit: Some(3),
+        };
+        let spy = EntityGetSpy { inner: &ro, entities_db: eng.dbs().entities, keys_seen: Mutex::new(Vec::new()) };
+        let mut noop_spy = NoopReadRecorder;
+        let mut ctx_spy = ExecCtx {
+            txn: &spy,
+            schema: &sc,
+            dbs: eng.dbs(),
+            collators: &collators,
+            csr_cache: None,
+            meta_cache: None,
+            cached_strategy: None,
+            order_plan_consumed: false,
+            budgets: ExecBudgets::default(),
+            recorder: &mut noop_spy,
+            explain: ExplainPlan::default(),
+            heap_used: 0,
+            row_cache: FxHashMap::default(),
+            raw_row_cache: FxHashMap::default(),
+            cache_raw_rows: true,
+            regex_cache: FxHashMap::default(),
+            force_unoptimized: false,
+            last_emitted_pair: None,
+            last_cursor_field_value: None,
+        };
+        let _ =
+            eval_terminal(&mut ctx_spy, &desc_node, &TerminalSpec::Rows { fields: Some(title_only.clone()) }).unwrap();
+        assert_eq!(ctx_spy.explain.rows_scanned, 3);
+        let seen = spy.keys_seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3);
+        assert!(
+            seen.windows(2).all(|w| w[0] < w[1]),
+            "batch_raw sorted prefetch must read entities in ascending EntityKey order, got {seen:?}"
+        );
+
+        // Tight max_heap_bytes so batch_raw prefetches 1-2 rows and breaks, forcing the fallback
+        // `ctx.txn.get` path to execute `ctx.explain.rows_scanned += 1` on the remaining row.
+        let mut noop_tight = NoopReadRecorder;
+        let mut ctx_tight = ExecCtx {
+            txn: &ro,
+            schema: &sc,
+            dbs: eng.dbs(),
+            collators: &collators,
+            csr_cache: None,
+            meta_cache: None,
+            cached_strategy: None,
+            order_plan_consumed: false,
+            budgets: ExecBudgets { max_heap_bytes: 500, ..ExecBudgets::default() },
+            recorder: &mut noop_tight,
+            explain: ExplainPlan::default(),
+            heap_used: 0,
+            row_cache: FxHashMap::default(),
+            raw_row_cache: FxHashMap::default(),
+            cache_raw_rows: true,
+            regex_cache: FxHashMap::default(),
+            force_unoptimized: false,
+            last_emitted_pair: None,
+            last_cursor_field_value: None,
+        };
+        let _ = eval_terminal(&mut ctx_tight, &desc_node, &TerminalSpec::Rows { fields: Some(title_only) }).unwrap();
+        assert_eq!(ctx_tight.explain.rows_scanned, 3);
+
+        // 3. `eval_score` `FuzzyLabel` fast path (uses GuidedFuzzyDfa on ready single-field Value index)
+        // AND `eval_score_signal` `RankIndex` not-ready check (`!ctx.is_index_ready`).
+        let mut noop_score = NoopReadRecorder;
+        let mut ctx = ExecCtx {
+            txn: &ro,
+            schema: &sc,
+            dbs: eng.dbs(),
+            collators: &collators,
+            csr_cache: None,
+            meta_cache: None,
+            cached_strategy: None,
+            order_plan_consumed: false,
+            budgets: ExecBudgets::default(),
+            recorder: &mut noop_score,
+            explain: ExplainPlan::default(),
+            heap_used: 0,
+            row_cache: FxHashMap::default(),
+            raw_row_cache: FxHashMap::default(),
+            cache_raw_rows: true,
+            regex_cache: FxHashMap::default(),
+            force_unoptimized: false,
+            last_emitted_pair: None,
+            last_cursor_field_value: None,
+        };
+        let fuzzy = ScoreSpec::FuzzyLabel { field: title_fid, query: "alpha".into(), max_distance: 1 };
+        let stream = eval_score(&mut ctx, &note_src, &fuzzy, None).unwrap();
+        let hits = collect_all_pairs(&mut ctx, stream, 16).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(
+            ctx.explain.pushed_filters.iter().any(|s| s == "GuidedFuzzyDfa"),
+            "ready single-field Value index must take GuidedFuzzyDfa fast path"
+        );
+
+        // Not-ready Rank index must return `ErrorCode::IndexNotReady`.
+        let rank_err =
+            eval_score_signal(&mut ctx, &note_src, &ScoreSpec::RankIndex { index_id: other_rank_id }, None, None)
+                .unwrap_err();
+        assert_eq!(rank_err.code, ErrorCode::IndexNotReady);
+
+        // Mark `idx_other_rank` Ready, then verify:
+        // (a) `RankIndex` succeeds when Ready (kills `delete !` on `!ctx.is_index_ready`), and
+        // (b) `Fuse` over `Source(Type(Note))` with `RankIndex(Other)` returns empty (kills match-guard `-> true`).
+        drop(ro);
+        eng.run_maintenance_write(|txn, _schema, dbs| {
+            write_build_state(txn, dbs, other_rank_id, &BuildState::Ready)?;
+            Ok(())
+        })
+        .unwrap();
+        let (ro2, sc2) = eng.begin_read_pinned().unwrap();
+        let mut noop2 = NoopReadRecorder;
+        let mut ctx2 = ExecCtx {
+            txn: &ro2,
+            schema: &sc2,
+            dbs: eng.dbs(),
+            collators: &collators,
+            csr_cache: None,
+            meta_cache: None,
+            cached_strategy: None,
+            order_plan_consumed: false,
+            budgets: ExecBudgets::default(),
+            recorder: &mut noop2,
+            explain: ExplainPlan::default(),
+            heap_used: 0,
+            row_cache: FxHashMap::default(),
+            raw_row_cache: FxHashMap::default(),
+            cache_raw_rows: true,
+            regex_cache: FxHashMap::default(),
+            force_unoptimized: false,
+            last_emitted_pair: None,
+            last_cursor_field_value: None,
+        };
+        let ready_hits =
+            eval_score_signal(&mut ctx2, &note_src, &ScoreSpec::RankIndex { index_id: other_rank_id }, None, None)
+                .unwrap();
+        assert!(!ready_hits.is_empty(), "ready rank index on Other should have entries");
+
+        let fuse_spec = ScoreSpec::Fuse {
+            inputs: vec![(ScoreSpec::RankIndex { index_id: other_rank_id }, 1.0)],
+            method: FuseMethod::Rrf { k: 60.0 },
+        };
+        let fuse_stream = eval_score(&mut ctx2, &note_src, &fuse_spec, None).unwrap();
+        let fuse_hits = collect_all_pairs(&mut ctx2, fuse_stream, 16).unwrap();
+        assert!(fuse_hits.is_empty(), "Fuse on Note source must filter out Other rank hits");
     }
 }

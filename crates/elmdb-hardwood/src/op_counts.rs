@@ -111,10 +111,24 @@ mod imp {
 
     #[inline(always)]
     pub fn record_pages_read_with(f: impl FnOnce() -> u64) {
-        let pages = f();
-        if pages > 0 {
-            PAGES_READ.fetch_add(pages, Ordering::Relaxed);
-        }
+        PAGES_READ.fetch_add(f(), Ordering::Relaxed);
+    }
+}
+
+#[cfg(all(test, feature = "op-counts", not(any(loom, shuttle))))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn op_counts_record_hw_scan_and_pages_read() {
+        let before = snapshot();
+        record_hw_scan(7);
+        record_pages_read_with(|| 5);
+        let after = snapshot();
+        let delta = after.delta_since(before);
+        assert!(delta.hw_scans >= 1);
+        assert!(delta.hw_scan_rows >= 7);
+        assert!(delta.pages_read >= 5);
     }
 }
 

@@ -7528,4 +7528,47 @@ mod projected_read_tests {
             "second read at same txnid must hit verified_seq cache with 0 additional meta gets"
         );
     }
+
+    #[test]
+    fn engine_counters_and_relation_readers() {
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x7c; 16]));
+        let clock = SimClock::new(1_000);
+        let (eng, _) =
+            Engine::open(store, vfs, clock, std::path::PathBuf::from("/sim-counters-rels"), DurabilityMode::Unsafe)
+                .unwrap();
+        let mut raw = RawSchema::default();
+        raw.types.insert("Node".into(), RawType::default());
+        raw.relations.insert(
+            "LINKS".into(),
+            crate::catalog::RawRelation {
+                endpoints: vec![crate::catalog::RawEndpoint { source: "Node".into(), target: "Node".into() }],
+                ..Default::default()
+            },
+        );
+        eng.set_schema(&raw).unwrap();
+
+        assert_eq!(eng.next_counter("seq").unwrap(), 1);
+        assert_eq!(eng.next_counter("seq").unwrap(), 2);
+        assert_eq!(eng.get_counter("seq").unwrap(), 2);
+        let listed = eng.list_counters().unwrap();
+        assert_eq!(listed.get("seq"), Some(&2));
+
+        eng.execute_batch(&[
+            WireOp::Create { type_name: "Node".into(), external_id: Some("a".into()), fields: vec![] },
+            WireOp::Create { type_name: "Node".into(), external_id: Some("b".into()), fields: vec![] },
+            WireOp::Link {
+                rel_kind: "LINKS".into(),
+                source: EntityTarget::ExternalId("a".into()),
+                target: EntityTarget::ExternalId("b".into()),
+                weight: None,
+                info: None,
+            },
+        ])
+        .unwrap();
+        let out = eng.relations_out("a", Some("LINKS")).unwrap();
+        assert_eq!(out.len(), 1);
+        let inc = eng.relations_in("b", Some("LINKS")).unwrap();
+        assert_eq!(inc.len(), 1);
+    }
 }

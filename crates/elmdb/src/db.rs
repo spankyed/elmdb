@@ -3138,7 +3138,7 @@ impl Database {
     /// Concurrent `close()` callers wait until closing finishes instead of returning prematurely.
     fn close_inner(&self, timeout: Option<Duration>, propagate_sync_err: bool) -> Result<()> {
         let in_self_read_scope = self.has_active_read_scope();
-        if propagate_sync_err && in_self_read_scope {
+        if propagate_sync_err {
             self.forbid_inside_read_scope("close")?;
         }
         let in_self_txn = self.has_active_txn();
@@ -5186,10 +5186,14 @@ mod tests {
         .unwrap();
 
         // 3. `retry_on_snapshot_expired` executes at most `MAX_SNAPSHOT_EXPIRED_RETRIES + 1` attempts
-        // (kills `attempt < MAX_SNAPSHOT_EXPIRED_RETRIES` -> `<=` mutant).
+        // (kills `attempt < MAX_SNAPSHOT_EXPIRED_RETRIES` -> `<=`, `&& -> ||`, and `+= -> *=` mutants).
         let mut always_fail_calls = 0usize;
         let err = retry_on_snapshot_expired::<()>(|| {
             always_fail_calls += 1;
+            assert!(
+                always_fail_calls <= MAX_SNAPSHOT_EXPIRED_RETRIES + 2,
+                "retry_on_snapshot_expired entered an infinite retry loop"
+            );
             Err(ElmdbError::new(ErrorCode::SnapshotExpired, "expired"))
         })
         .unwrap_err();
@@ -5199,6 +5203,16 @@ mod tests {
             MAX_SNAPSHOT_EXPIRED_RETRIES + 1,
             "must run initial attempt + exact MAX_SNAPSHOT_EXPIRED_RETRIES retries"
         );
+
+        let mut non_expired_calls = 0usize;
+        let non_exp_err = retry_on_snapshot_expired::<()>(|| {
+            non_expired_calls += 1;
+            assert!(non_expired_calls <= 2, "must not retry non-SnapshotExpired errors");
+            Err(ElmdbError::new(ErrorCode::InvalidArgument, "bad arg"))
+        })
+        .unwrap_err();
+        assert_eq!(non_exp_err.code, ErrorCode::InvalidArgument);
+        assert_eq!(non_expired_calls, 1);
 
         let mut succeed_on_last_calls = 0usize;
         let ok = retry_on_snapshot_expired(|| {
@@ -5212,5 +5226,71 @@ mod tests {
         .unwrap();
         assert_eq!(ok, 99);
         assert_eq!(succeed_on_last_calls, MAX_SNAPSHOT_EXPIRED_RETRIES + 1);
+
+        // 4. `ReadView::{get_field, get_counter, list_counters}`, `next_counter_bounded`,
+        // `apply_schema_change` cache clear, `is_read_seq_durable`, and `close_inner`.
+        assert_eq!(db.read_scoped(|v| v.get_field("n1", "t")).unwrap(), Some(CanonicalValue::String("hi".into())));
+        assert_eq!(db.next_counter_bounded("c1", 10).unwrap(), 1);
+        assert_eq!(db.next_counter_bounded("c1", 10).unwrap(), 2);
+        assert_eq!(db.read_scoped(|v| v.get_counter("c1")).unwrap(), 2);
+        let counters = db.read_scoped(|v| v.list_counters()).unwrap();
+        assert_eq!(counters.get("c1"), Some(&2));
+
+        // Populate query plan cache, then apply a real schema change (epoch bumps) and confirm
+        // cache clears; re-applying the identical schema leaves cache intact.
+        let q = crate::QuerySpec {
+            source: crate::QuerySource::Type { type_name: "Note".into(), include_trashed: false },
+            steps: vec![],
+            terminal: Some(crate::QueryTerminal::Count),
+            explain: false,
+        };
+        let _ = db.execute_query_spec(&q, ExecBudgets::default()).unwrap();
+        assert!(db.query_engine.cache_stats().entries >= 1);
+        let schema2: Schema = serde_json::from_value(serde_json::json!({
+            "types": { "Note": { "fields": { "t": { "type": "string" }, "extra": { "type": "string", "optional": true } } } }
+        }))
+        .unwrap();
+        db.set_schema(&schema2).unwrap();
+        assert_eq!(db.query_engine.cache_stats().entries, 0, "schema epoch change must clear plan cache");
+
+        // `is_read_seq_durable`: Strict DB is durable immediately after commit, Grouped (no timer) is not.
+        let dir_safe = tempfile::tempdir().unwrap();
+        let db_safe = Database::open(
+            dir_safe.path(),
+            OpenOptions { durability: DurabilityMode::Strict, ..OpenOptions::default() },
+        )
+        .unwrap();
+        assert!(db_safe.is_read_seq_durable(0).unwrap());
+        db_safe.set_schema(&schema).unwrap();
+        let safe_seq = db_safe.last_commit().unwrap();
+        assert!(safe_seq > 0);
+        assert!(db_safe.is_read_seq_durable(safe_seq).unwrap());
+        db_safe.close().unwrap();
+
+        let dir_grp = tempfile::tempdir().unwrap();
+        let db_grp = Database::open(
+            dir_grp.path(),
+            OpenOptions {
+                durability: DurabilityMode::Grouped,
+                group_commit_interval: Duration::ZERO,
+                ..OpenOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(db_grp.is_read_seq_durable(0).unwrap());
+        db_grp.set_schema(&schema).unwrap();
+        let grp_seq = db_grp.last_commit().unwrap();
+        assert!(grp_seq > 0);
+        assert!(!db_grp.is_read_seq_durable(grp_seq).unwrap());
+        db_grp.close().unwrap();
+
+        // `close()` inside `read_scoped` is rejected with `ReadOnly`; outside it closes the handle.
+        db.read_scoped(|_| {
+            assert_eq!(db.close().unwrap_err().code, ErrorCode::ReadOnly);
+            Ok(())
+        })
+        .unwrap();
+        db.close().unwrap();
+        assert_eq!(db.get_row("n1").unwrap_err().code, ErrorCode::Closed);
     }
 }

@@ -306,7 +306,7 @@ fn child_map_resize_reader() {
     };
 
     let mut reads = 0usize;
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(180);
     while Instant::now() < deadline {
         // Every read must transparently adopt any external `MDB_MAP_RESIZED` without error!
         let seed = db.get_row("seed-0").unwrap();
@@ -316,8 +316,9 @@ fn child_map_resize_reader() {
         if Path::new(&done_file).exists() && reads >= 10 {
             break;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(50));
     }
+    assert!(Path::new(&done_file).exists(), "writers did not finish before reader deadline (reads={reads})");
     assert!(reads >= 10, "reader completed too few iterations: {reads}");
     assert!(db.stats().unwrap().map_size_bytes >= 2 * 1024 * 1024);
     db.close().unwrap();

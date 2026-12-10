@@ -1084,4 +1084,80 @@ mod phase2_optimizer_tests {
         m_part.trailing_conjunct = None;
         assert!(!m_part.binds_all_columns());
     }
+
+    #[test]
+    fn snapshot_meta_cache_order_index_and_not_ready_type_filter() {
+        use elmdb_engine::catalog::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
+        use elmdb_engine::{Engine, EntityKey};
+        use elmdb_projections::state::{BuildState, write_build_state};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DbFlags, DurabilityMode, LockScopeId};
+        use std::collections::BTreeMap;
+
+        let store = SimKvStore::new(SimKvConfig::default());
+        let (eng, _) = Engine::open(
+            store,
+            SimVfs::new(BootId([0x67; 16])),
+            SimClock::new(1_000),
+            std::path::PathBuf::from("/sim-opt-mutants"),
+            DurabilityMode::Unsafe,
+        )
+        .unwrap();
+
+        let mut raw = RawSchema::default();
+        let mut fields = BTreeMap::new();
+        fields.insert("title".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false });
+        let mut a_indexes = BTreeMap::new();
+        a_indexes.insert(
+            "idx_a_order".into(),
+            RawIndex { kind: RawIndexKind::Order { field: "title".into(), locale: "en-US".into() } },
+        );
+        raw.types.insert("A".into(), RawType { fields: fields.clone(), indexes: a_indexes, ..Default::default() });
+        let mut b_indexes = BTreeMap::new();
+        b_indexes.insert(
+            "idx_b_val".into(),
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["title".into()], unique: false } },
+        );
+        raw.types.insert("B".into(), RawType { fields, indexes: b_indexes, ..Default::default() });
+        eng.set_schema(&raw).unwrap();
+
+        let sc_init = eng.schema();
+        let idx_a = sc_init.indexes.iter().find(|i| i.name == "idx_a_order").unwrap().clone();
+        let idx_b_id = sc_init.indexes.iter().find(|i| i.name == "idx_b_val").unwrap().id;
+        let collators = elmdb_projections::CollatorCache::default();
+        let cached_col = collators.get_or_build("en-US").unwrap();
+        // Stamp `idx_a_order` Ready and mark `idx_b_val` Building.
+        eng.run_maintenance_write(|txn, _schema, dbs| {
+            let db = txn.open_subdb(&idx_a.subdb_slot().name(), DbFlags::DEFAULT)?;
+            elmdb_projections::order::write_stamp(txn, db, &cached_col)?;
+            write_build_state(txn, dbs, idx_a.id, &BuildState::Ready)?;
+            write_build_state(
+                txn,
+                dbs,
+                idx_b_id,
+                &BuildState::Building { built_up_to: EntityKey(0), high_water: EntityKey(10) },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let (ro, sc) = eng.begin_read_pinned().unwrap();
+        let tid_a = sc.type_by_name("A").unwrap().id;
+        let tid_b = sc.type_by_name("B").unwrap().id;
+        let title_a = sc.type_by_name("A").unwrap().field_by_name("title").unwrap().id;
+
+        // 1. `SnapshotMetaCache::maint_seq` returns exact value (not constant 1).
+        let meta0 = SnapshotMetaCache::new(LockScopeId::fresh(), 1, 1, 0);
+        assert_eq!(meta0.maint_seq(), 0);
+        let meta7 = SnapshotMetaCache::new(LockScopeId::fresh(), 1, 1, 7);
+        assert_eq!(meta7.maint_seq(), 7);
+
+        // 2. `find_ready_order_index` returns `Some(idx_a_order)`.
+        let found = find_ready_order_index(&ro, &eng.dbs(), &sc, &collators, tid_a, title_a, "en-US").unwrap();
+        assert_eq!(found.map(|i| i.name.as_str()), Some("idx_a_order"));
+
+        // 3. `any_index_not_ready_for_type` is `false` for A (ready) and `true` for B (not ready).
+        assert!(!any_index_not_ready_for_type(&ro, &eng.dbs(), None, &sc, &collators, tid_a).unwrap());
+        assert!(any_index_not_ready_for_type(&ro, &eng.dbs(), None, &sc, &collators, tid_b).unwrap());
+    }
 }
