@@ -14,14 +14,15 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use elmdb_engine::{
     BatchOutcome, BeforeCommitHook, CompiledSchema, DB_FORMAT_MAGIC, DB_FORMAT_VERSION, Engine, EntityKey,
     HookRoundSnapshot, IndexId, IndexKind, MAX_HOOK_ROUNDS, RawSchema, RelKey, StoredEdge, StoredRow, TxnCtx, TypeMask,
-    check_primary_integrity, count_type_keys, list_counters_in_txn, lookup_ext_id_in_txn, read_commit_seq,
-    read_maint_seq, read_relations_in_filtered_in_txn, read_relations_in_in_txn, read_relations_out_filtered_in_txn,
-    read_relations_out_in_txn, read_stored_row, row::decode_row_header, scan_type_keys,
+    check_primary_integrity, count_type_keys, get_counter_in_txn, list_counters_in_txn, lookup_ext_id_in_txn,
+    read_commit_seq, read_maint_seq, read_relations_in_filtered_in_txn, read_relations_in_in_txn,
+    read_relations_out_filtered_in_txn, read_relations_out_in_txn, read_single_field, read_stored_row,
+    row::decode_row_header, scan_type_keys,
 };
 use elmdb_hardwood::{
     ChangedEntities, ChangedPosition, CursorAdvanceSpec, Durability, DurabilityCallback, ExternalChangeListener,
-    FeedDeltaEntry, HardwoodError, HardwoodKvStore, StoredCursorValue, TREE_META, js_safe_to_seq, seq_to_js_safe,
-    u64_to_seq,
+    FeedDeltaEntry, HardwoodError, HardwoodKvStore, HardwoodSnapTxn, StoredCursorValue, TREE_META, js_safe_to_seq,
+    seq_to_js_safe, u64_to_seq,
 };
 use elmdb_invalidation::{
     LiveQueryHub, MAX_BACKWARD_CLOCK_STEP_MS, NextDue, TickResult, WatchId, WatchPolicy, clamp_watch_now_ms,
@@ -68,6 +69,244 @@ pub struct TransactOptions {
 impl Default for TransactOptions {
     fn default() -> Self {
         Self { run_before_commit: true, wait_durable: false }
+    }
+}
+
+enum ReadViewTxn<'a, 's> {
+    Direct(&'a HardwoodSnapTxn<'s>),
+    Active(&'a elmdb_storage::GatedWriteTxn<'s, HardwoodKvStore, OsVfs>),
+}
+
+/// Zero-hop read-only view pinned to ONE `hardwood` snapshot (or active transaction for RYOW).
+///
+/// Created by [`Database::read_scoped`]. Every read executed through this view shares a single
+/// snapshot with zero actor-thread hops on the reading thread, and works on `read_only: true`
+/// database handles.
+pub struct ReadView<'a, 's> {
+    db: &'a Database,
+    eng: &'a EngineHandle,
+    txn: ReadViewTxn<'a, 's>,
+    schema: &'a Arc<CompiledSchema>,
+}
+
+impl<'a, 's> ReadView<'a, 's> {
+    /// Returns the pinned compiled schema active for this snapshot.
+    #[must_use]
+    pub fn schema(&self) -> &Arc<CompiledSchema> {
+        self.schema
+    }
+
+    /// Returns the JS-safe commit sequence of this pinned snapshot.
+    #[must_use]
+    pub fn read_seq(&self) -> u64 {
+        match self.txn {
+            ReadViewTxn::Direct(ro) => ro.txnid(),
+            ReadViewTxn::Active(tx) => tx.txnid(),
+        }
+    }
+
+    /// Reads a raw `StoredRow` by external ID within this pinned snapshot.
+    pub fn get_row(&self, ext_id: &str) -> Result<Option<StoredRow>> {
+        let dbs = self.eng.dbs();
+        match self.txn {
+            ReadViewTxn::Direct(ro) => {
+                let Some(key) = lookup_ext_id_in_txn(ro, &dbs, ext_id)? else {
+                    return Ok(None);
+                };
+                read_stored_row(ro, self.schema, &dbs, key)
+            }
+            ReadViewTxn::Active(tx) => {
+                let Some(key) = lookup_ext_id_in_txn(tx, &dbs, ext_id)? else {
+                    return Ok(None);
+                };
+                read_stored_row(tx, self.schema, &dbs, key)
+            }
+        }
+    }
+
+    /// Reads one entity row and resolves all `EntityRef` fields within this pinned snapshot.
+    pub fn get_row_resolved(&self, ext_id: &str) -> Result<Option<Row>> {
+        self.get_canonical_row_resolved(ext_id).map(|opt| opt.map(CanonicalRow::into_json))
+    }
+
+    /// Reads one lossless canonical entity row within this pinned snapshot.
+    pub fn get_canonical_row_resolved(&self, ext_id: &str) -> Result<Option<CanonicalRow>> {
+        let dbs = self.eng.dbs();
+        match self.txn {
+            ReadViewTxn::Direct(ro) => read_canonical_row_resolved_in_txn(ro, self.schema, &dbs, ext_id),
+            ReadViewTxn::Active(tx) => read_canonical_row_resolved_in_txn(tx, self.schema, &dbs, ext_id),
+        }
+    }
+
+    /// Reads and resolves a single field of `ext_id` via O(log F) `FieldDir` binary search.
+    pub fn get_field(&self, ext_id: &str, field_name: &str) -> Result<Option<CanonicalValue>> {
+        let dbs = self.eng.dbs();
+        match self.txn {
+            ReadViewTxn::Direct(ro) => read_single_field(ro, self.schema, &dbs, ext_id, field_name),
+            ReadViewTxn::Active(tx) => read_single_field(tx, self.schema, &dbs, ext_id, field_name),
+        }
+    }
+
+    /// Reads edges for `ext_id` within this pinned snapshot.
+    pub fn get_edges(&self, ext_id: &str, rel_kind: Option<&str>, dir: EdgeDir) -> Result<Vec<StoredEdge>> {
+        let dbs = self.eng.dbs();
+        let mut out = Vec::new();
+        match self.txn {
+            ReadViewTxn::Direct(ro) => {
+                if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
+                    out.extend(read_relations_out_in_txn(ro, self.schema, &dbs, ext_id, rel_kind)?);
+                }
+                if matches!(dir, EdgeDir::In | EdgeDir::Both) {
+                    out.extend(read_relations_in_in_txn(ro, self.schema, &dbs, ext_id, rel_kind)?);
+                }
+            }
+            ReadViewTxn::Active(tx) => {
+                if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
+                    out.extend(read_relations_out_in_txn(tx, self.schema, &dbs, ext_id, rel_kind)?);
+                }
+                if matches!(dir, EdgeDir::In | EdgeDir::Both) {
+                    out.extend(read_relations_in_in_txn(tx, self.schema, &dbs, ext_id, rel_kind)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reads edges for `ext_id` with resolved endpoint string IDs within this pinned snapshot.
+    pub fn get_edges_resolved(&self, ext_id: &str, rel_kind: Option<&str>, dir: EdgeDir) -> Result<Vec<RelationRow>> {
+        self.get_canonical_edges_resolved(ext_id, rel_kind, dir)
+            .map(|edges| edges.into_iter().map(CanonicalRelationRow::into_json).collect())
+    }
+
+    /// Reads edges for `ext_id` with lossless canonical `info` payloads within this pinned snapshot.
+    pub fn get_canonical_edges_resolved(
+        &self,
+        ext_id: &str,
+        rel_kind: Option<&str>,
+        dir: EdgeDir,
+    ) -> Result<Vec<CanonicalRelationRow>> {
+        self.get_canonical_edges_resolved_filtered(ext_id, rel_kind, dir, None)
+    }
+
+    /// Reads edges for `ext_id` with optional `target_id` filter within this pinned snapshot.
+    pub fn get_canonical_edges_resolved_filtered(
+        &self,
+        ext_id: &str,
+        rel_kind: Option<&str>,
+        dir: EdgeDir,
+        target_id: Option<&str>,
+    ) -> Result<Vec<CanonicalRelationRow>> {
+        let dbs = self.eng.dbs();
+        match self.txn {
+            ReadViewTxn::Direct(ro) => {
+                read_canonical_edges_resolved_in_txn(ro, self.schema, &dbs, ext_id, rel_kind, dir, target_id)
+            }
+            ReadViewTxn::Active(tx) => {
+                read_canonical_edges_resolved_in_txn(tx, self.schema, &dbs, ext_id, rel_kind, dir, target_id)
+            }
+        }
+    }
+
+    /// Reads generic transactional counter `name` (`0` if unset) within this pinned snapshot.
+    pub fn get_counter(&self, name: &str) -> Result<u64> {
+        let dbs = self.eng.dbs();
+        match self.txn {
+            ReadViewTxn::Direct(ro) => get_counter_in_txn(ro, &dbs, name),
+            ReadViewTxn::Active(tx) => get_counter_in_txn(tx, &dbs, name),
+        }
+    }
+
+    /// Executes a compiled `LogicalPlan` within this pinned snapshot.
+    pub fn execute_query(&self, plan: &LogicalPlan, budgets: ExecBudgets<'_>) -> Result<QueryOutput> {
+        let mut noop = elmdb_query::NoopReadRecorder;
+        match self.txn {
+            ReadViewTxn::Direct(ro) => {
+                self.db.query_engine.execute_in_txn(self.eng, ro, self.schema, plan, budgets, &mut noop)
+            }
+            ReadViewTxn::Active(tx) => {
+                self.db.query_engine.execute_in_txn(self.eng, tx, self.schema, plan, budgets, &mut noop)
+            }
+        }
+    }
+
+    /// Compiles, executes, and materializes a `QuerySpec` within this pinned snapshot.
+    pub fn execute_query_spec(&self, spec: &QuerySpec, budgets: ExecBudgets<'_>) -> Result<QueryAnswer> {
+        let dbs = self.eng.dbs();
+        let mut noop = elmdb_query::NoopReadRecorder;
+        match self.txn {
+            ReadViewTxn::Direct(ro) => {
+                let mut lookup_ext = |ext_id: &str| lookup_ext_id_in_txn(ro, &dbs, ext_id);
+                let plan = compile_query_spec(self.schema, spec, &mut lookup_ext)?;
+                let out = self.db.query_engine.execute_in_txn(self.eng, ro, self.schema, &plan, budgets, &mut noop)?;
+                let explain = spec.explain.then_some(&out.explain);
+                let mut lookup_key = |ek: EntityKey| lookup_key_ext_id_in_txn(ro, &dbs, ek);
+                materialize_query_answer(
+                    self.schema,
+                    &plan,
+                    out.result,
+                    explain,
+                    out.next_cursor.as_ref(),
+                    &mut lookup_key,
+                )
+            }
+            ReadViewTxn::Active(tx) => {
+                let mut lookup_ext = |ext_id: &str| lookup_ext_id_in_txn(tx, &dbs, ext_id);
+                let plan = compile_query_spec(self.schema, spec, &mut lookup_ext)?;
+                let out = self.db.query_engine.execute_in_txn(self.eng, tx, self.schema, &plan, budgets, &mut noop)?;
+                let explain = spec.explain.then_some(&out.explain);
+                let mut lookup_key = |ek: EntityKey| lookup_key_ext_id_in_txn(tx, &dbs, ek);
+                materialize_query_answer(
+                    self.schema,
+                    &plan,
+                    out.result,
+                    explain,
+                    out.next_cursor.as_ref(),
+                    &mut lookup_key,
+                )
+            }
+        }
+    }
+
+    /// Compiles, executes, and materializes a lossless `CanonicalQuerySpec` within this pinned snapshot.
+    pub fn execute_query_spec_canonical(
+        &self,
+        spec: &CanonicalQuerySpec,
+        budgets: ExecBudgets<'_>,
+    ) -> Result<CanonicalQueryAnswer> {
+        let dbs = self.eng.dbs();
+        let mut noop = elmdb_query::NoopReadRecorder;
+        match self.txn {
+            ReadViewTxn::Direct(ro) => {
+                let mut lookup_ext = |ext_id: &str| lookup_ext_id_in_txn(ro, &dbs, ext_id);
+                let plan = compile_query_spec_canonical(self.schema, spec, &mut lookup_ext)?;
+                let out = self.db.query_engine.execute_in_txn(self.eng, ro, self.schema, &plan, budgets, &mut noop)?;
+                let explain = spec.spec.explain.then_some(&out.explain);
+                let mut lookup_key = |ek: EntityKey| lookup_key_ext_id_in_txn(ro, &dbs, ek);
+                materialize_query_answer_canonical(
+                    self.schema,
+                    &plan,
+                    out.result,
+                    explain,
+                    out.next_cursor.as_ref(),
+                    &mut lookup_key,
+                )
+            }
+            ReadViewTxn::Active(tx) => {
+                let mut lookup_ext = |ext_id: &str| lookup_ext_id_in_txn(tx, &dbs, ext_id);
+                let plan = compile_query_spec_canonical(self.schema, spec, &mut lookup_ext)?;
+                let out = self.db.query_engine.execute_in_txn(self.eng, tx, self.schema, &plan, budgets, &mut noop)?;
+                let explain = spec.spec.explain.then_some(&out.explain);
+                let mut lookup_key = |ek: EntityKey| lookup_key_ext_id_in_txn(tx, &dbs, ek);
+                materialize_query_answer_canonical(
+                    self.schema,
+                    &plan,
+                    out.result,
+                    explain,
+                    out.next_cursor.as_ref(),
+                    &mut lookup_key,
+                )
+            }
+        }
     }
 }
 
@@ -885,8 +1124,7 @@ impl Database {
     }
 
     fn fresh_schema(&self, eng: &EngineHandle) -> Result<Arc<CompiledSchema>> {
-        let (_ro, schema) = eng.begin_read_pinned()?;
-        Ok(schema)
+        eng.with_read_pinned(|_ro, schema| Ok(Arc::clone(schema)))
     }
 
     pub fn schema(&self) -> Result<Arc<CompiledSchema>> {
@@ -929,11 +1167,12 @@ impl Database {
         let prev_epoch = eng.schema().epoch;
         let (compiled, diff) = f(&eng)?;
         if compiled.epoch != prev_epoch {
-            let (ro, ro_schema) = eng.begin_read_pinned()?;
-            let seq = read_commit_seq(&ro, &eng.dbs())?;
-            let maint_seq = read_maint_seq(&ro, &eng.dbs())?;
-            drop(ro);
-            self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, self.watch_clock_ms());
+            let (seq, maint_seq, epoch) = eng.with_read_pinned(|ro, ro_schema| {
+                let seq = read_commit_seq(ro, &eng.dbs())?;
+                let maint_seq = read_maint_seq(ro, &eng.dbs())?;
+                Ok((seq, maint_seq, ro_schema.epoch))
+            })?;
+            self.hub.notify_schema_change_with_maint(seq, epoch, maint_seq, self.watch_clock_ms());
             self.query_engine.clear_cache();
         }
         Ok(SchemaChange::from_diff(&compiled, &diff))
@@ -944,11 +1183,12 @@ impl Database {
         self.require_writable()?;
         self.forbid_inside_txn("renameType")?;
         let compiled = eng.rename_type(old_type, new_type, rewrite_ids)?;
-        let (ro, ro_schema) = eng.begin_read_pinned()?;
-        let seq = read_commit_seq(&ro, &eng.dbs())?;
-        let maint_seq = read_maint_seq(&ro, &eng.dbs())?;
-        drop(ro);
-        self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, self.watch_clock_ms());
+        let (seq, maint_seq, epoch) = eng.with_read_pinned(|ro, ro_schema| {
+            let seq = read_commit_seq(ro, &eng.dbs())?;
+            let maint_seq = read_maint_seq(ro, &eng.dbs())?;
+            Ok((seq, maint_seq, ro_schema.epoch))
+        })?;
+        self.hub.notify_schema_change_with_maint(seq, epoch, maint_seq, self.watch_clock_ms());
         self.query_engine.clear_cache();
         Ok(compiled.epoch)
     }
@@ -958,11 +1198,12 @@ impl Database {
         self.require_writable()?;
         self.forbid_inside_txn("renameField")?;
         let compiled = eng.rename_field(type_name, old_field, new_field)?;
-        let (ro, ro_schema) = eng.begin_read_pinned()?;
-        let seq = read_commit_seq(&ro, &eng.dbs())?;
-        let maint_seq = read_maint_seq(&ro, &eng.dbs())?;
-        drop(ro);
-        self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, self.watch_clock_ms());
+        let (seq, maint_seq, epoch) = eng.with_read_pinned(|ro, ro_schema| {
+            let seq = read_commit_seq(ro, &eng.dbs())?;
+            let maint_seq = read_maint_seq(ro, &eng.dbs())?;
+            Ok((seq, maint_seq, ro_schema.epoch))
+        })?;
+        self.hub.notify_schema_change_with_maint(seq, epoch, maint_seq, self.watch_clock_ms());
         self.query_engine.clear_cache();
         Ok(compiled.epoch)
     }
@@ -972,11 +1213,12 @@ impl Database {
         self.require_writable()?;
         self.forbid_inside_txn("renameRelation")?;
         let compiled = eng.rename_relation(old_rel, new_rel)?;
-        let (ro, ro_schema) = eng.begin_read_pinned()?;
-        let seq = read_commit_seq(&ro, &eng.dbs())?;
-        let maint_seq = read_maint_seq(&ro, &eng.dbs())?;
-        drop(ro);
-        self.hub.notify_schema_change_with_maint(seq, ro_schema.epoch, maint_seq, self.watch_clock_ms());
+        let (seq, maint_seq, epoch) = eng.with_read_pinned(|ro, ro_schema| {
+            let seq = read_commit_seq(ro, &eng.dbs())?;
+            let maint_seq = read_maint_seq(ro, &eng.dbs())?;
+            Ok((seq, maint_seq, ro_schema.epoch))
+        })?;
+        self.hub.notify_schema_change_with_maint(seq, epoch, maint_seq, self.watch_clock_ms());
         self.query_engine.clear_cache();
         Ok(compiled.epoch)
     }
@@ -986,6 +1228,26 @@ impl Database {
             m.try_borrow().ok().and_then(|map| map.get(&self.id).map(|s| s.map_full_count)).unwrap_or(0)
         })
         .unwrap_or(0)
+    }
+
+    /// Runs a strictly-synchronous read-only callback against ONE pinned MVCC snapshot on the
+    /// calling thread with zero actor-thread hops (or joins an active `transact_scoped` for RYOW).
+    ///
+    /// Works on both writable and `read_only: true` databases. Every read performed via the
+    /// supplied [`ReadView`] shares the same snapshot without re-opening `hardwood::Snap`.
+    pub fn read_scoped<R>(&self, f: impl FnOnce(&ReadView<'_, '_>) -> Result<R>) -> Result<R> {
+        let eng = self.enter_op()?;
+        if self.has_active_txn() {
+            return self.with_active_ctx(|ctx| {
+                let view = ReadView { db: self, eng: &eng, txn: ReadViewTxn::Active(ctx.txn()), schema: ctx.schema() };
+                f(&view)
+            });
+        }
+        self.forbid_same_path_other_handle_read("read")?;
+        eng.with_read_pinned(|ro, schema| {
+            let view = ReadView { db: self, eng: &eng, txn: ReadViewTxn::Direct(ro), schema };
+            f(&view)
+        })
     }
 
     /// Runs a strictly-synchronous callback inside an atomic LMDB write transaction with native nested savepoints.
@@ -1417,13 +1679,11 @@ impl Database {
         };
         let (commit_seq, receipt) = match committed {
             Some((seq, receipt, _durable)) => (seq, receipt),
-            None => {
-                let (ro, _) = eng.begin_read_pinned()?;
-                let seq = read_commit_seq(&ro, &eng.dbs())?;
+            None => eng.with_read_pinned(|ro, _| {
+                let seq = read_commit_seq(ro, &eng.dbs())?;
                 let txnid = ro.txnid();
-                drop(ro);
-                (seq, elmdb_storage::CommitReceipt { txnid, roots_sha256: [0u8; 32] })
-            }
+                Ok((seq, elmdb_storage::CommitReceipt { txnid, roots_sha256: [0u8; 32] }))
+            })?,
         };
         Ok(BatchOutcome { commit_seq, receipt, created_ids, summary: None })
     }
@@ -1567,8 +1827,8 @@ impl Database {
                                 }
                                 Ok((seq, receipt))
                             }
-                            None => eng.begin_read_pinned().and_then(|(ro, _)| {
-                                let seq = read_commit_seq(&ro, &eng.dbs())?;
+                            None => eng.with_read_pinned(|ro, _| {
+                                let seq = read_commit_seq(ro, &eng.dbs())?;
                                 let txnid = ro.txnid();
                                 Ok((seq, elmdb_storage::CommitReceipt { txnid, roots_sha256: [0u8; 32] }))
                             }),
@@ -1788,8 +2048,7 @@ impl Database {
             });
         }
         self.forbid_same_path_other_handle_read("get")?;
-        let (ro, schema) = eng.begin_read_pinned()?;
-        read_canonical_row_resolved_in_txn(&ro, &schema, &eng.dbs(), ext_id)
+        eng.with_read_pinned(|ro, schema| read_canonical_row_resolved_in_txn(ro, schema, &eng.dbs(), ext_id))
     }
 
     /// Reads and resolves a single field of `ext_id` via O(log F) `FieldDir` binary search
@@ -1820,16 +2079,17 @@ impl Database {
             });
         }
         self.forbid_same_path_other_handle_read("getEdges")?;
-        let (ro, schema) = eng.begin_read_pinned()?;
-        let dbs = eng.dbs();
-        let mut out = Vec::new();
-        if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
-            out.extend(read_relations_out_in_txn(&ro, &schema, &dbs, ext_id, rel_kind)?);
-        }
-        if matches!(dir, EdgeDir::In | EdgeDir::Both) {
-            out.extend(read_relations_in_in_txn(&ro, &schema, &dbs, ext_id, rel_kind)?);
-        }
-        Ok(out)
+        eng.with_read_pinned(|ro, schema| {
+            let dbs = eng.dbs();
+            let mut out = Vec::new();
+            if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
+                out.extend(read_relations_out_in_txn(ro, schema, &dbs, ext_id, rel_kind)?);
+            }
+            if matches!(dir, EdgeDir::In | EdgeDir::Both) {
+                out.extend(read_relations_in_in_txn(ro, schema, &dbs, ext_id, rel_kind)?);
+            }
+            Ok(out)
+        })
     }
 
     /// Reads edges for `ext_id` and resolves all endpoint `EntityKey -> ext_id` inside ONE single pinned snapshot (or active txn).
@@ -1871,8 +2131,9 @@ impl Database {
             });
         }
         self.forbid_same_path_other_handle_read("getEdges")?;
-        let (ro, schema) = eng.begin_read_pinned()?;
-        read_canonical_edges_resolved_in_txn(&ro, &schema, &eng.dbs(), ext_id, rel_kind, dir, target_id)
+        eng.with_read_pinned(|ro, schema| {
+            read_canonical_edges_resolved_in_txn(ro, schema, &eng.dbs(), ext_id, rel_kind, dir, target_id)
+        })
     }
 
     /// Sets primary vector embeddings for `ext_id` on `index_name` (O(1) commit into `embeddings` + `vec_pending`),
@@ -1942,15 +2203,16 @@ impl Database {
             });
         }
         self.forbid_same_path_other_handle_read("query")?;
-        let (ro, schema) = eng.begin_read_pinned()?;
-        let dbs = eng.dbs();
-        let mut lookup_ext = |ext_id: &str| lookup_ext_id_in_txn(&ro, &dbs, ext_id);
-        let plan = compile(&schema, &mut lookup_ext)?;
-        let mut noop = elmdb_query::NoopReadRecorder;
-        let out = self.query_engine.execute_in_txn(&eng, &ro, &schema, &plan, budgets, &mut noop)?;
-        let explain = want_explain.then_some(&out.explain);
-        let mut lookup_key = |ek: EntityKey| lookup_key_ext_id_in_txn(&ro, &dbs, ek);
-        materialize(&schema, &plan, out.result, explain, out.next_cursor.as_ref(), &mut lookup_key)
+        eng.with_read_pinned(|ro, schema| {
+            let dbs = eng.dbs();
+            let mut lookup_ext = |ext_id: &str| lookup_ext_id_in_txn(ro, &dbs, ext_id);
+            let plan = compile(schema, &mut lookup_ext)?;
+            let mut noop = elmdb_query::NoopReadRecorder;
+            let out = self.query_engine.execute_in_txn(&eng, ro, schema, &plan, budgets, &mut noop)?;
+            let explain = want_explain.then_some(&out.explain);
+            let mut lookup_key = |ek: EntityKey| lookup_key_ext_id_in_txn(ro, &dbs, ek);
+            materialize(schema, &plan, out.result, explain, out.next_cursor.as_ref(), &mut lookup_key)
+        })
     }
 
     /// Parses a string-named `QuerySpec` once at the boundary, executes it inside a single pinned MVCC
@@ -2163,19 +2425,21 @@ impl Database {
                 IndexKind::Vector { .. } => {
                     // Churn-aware adaptive drain batch: read health from a pinned RO snapshot so
                     // concurrent slot swaps (`compact_now` + `set_schema`) never read a recycled slot.
-                    let adaptive_batch = {
-                        let (ro, ro_schema) = eng.begin_read_pinned()?;
+                    let adaptive_batch = eng.with_read_pinned(|ro, ro_schema| {
                         let Some(ro_def) = ro_schema.index_by_id(def.id) else {
-                            continue;
+                            return Ok(None);
                         };
-                        if let Some(db) =
-                            eng.gate().open_subdb_ro(&ro, &ro_def.subdb_slot().name(), DbFlags::DEFAULT)?
-                        {
-                            let h = vector_health_in_txn(&ro, db, ro_def)?;
-                            adaptive_vec_drain_batch(h.pending_count, max_entities)
-                        } else {
-                            DEFAULT_DRAIN_BATCH
-                        }
+                        let batch =
+                            if let Some(db) = ro.open_subdb_existing(&ro_def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                                let h = vector_health_in_txn(ro, db, ro_def)?;
+                                adaptive_vec_drain_batch(h.pending_count, max_entities)
+                            } else {
+                                DEFAULT_DRAIN_BATCH
+                            };
+                        Ok(Some(batch))
+                    })?;
+                    let Some(adaptive_batch) = adaptive_batch else {
+                        continue;
                     };
                     let Some((dr, receipt)) = ignore_stale_index_race(
                         &eng,
@@ -2376,37 +2640,38 @@ impl Database {
         self.forbid_inside_txn("indexStatus")?;
         // Read `BuildState` and live vector/rank health inside ONE pinned RO MVCC snapshot so
         // concurrent `set_schema` / `drive_background_work` commits can never produce a torn status!
-        let (ro, schema) = eng.begin_read_pinned()?;
-        let dbs = eng.dbs();
-        let mut out = Vec::with_capacity(schema.indexes.len());
-        for def in &schema.indexes {
-            let state = self.registry.effective_build_state(&ro, &eng, &dbs, def)?;
-            let st = ProjIndexStatus { index_id: def.id, name: def.name.clone(), slot: def.slot, state };
-            let mut item = IndexStatus::from_proj(&schema, &st);
-            match &def.kind {
-                IndexKind::Vector { .. } => {
-                    if let Some(db) = eng.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
-                        let h = vector_health_in_txn(&ro, db, def)?;
-                        item.pending_count = Some(h.pending_count);
-                        item.tombstone_ratio = Some(h.tombstone_ratio);
-                    } else {
-                        item.pending_count = Some(0);
-                        item.tombstone_ratio = Some(0.0);
+        eng.with_read_pinned(|ro, schema| {
+            let dbs = eng.dbs();
+            let mut out = Vec::with_capacity(schema.indexes.len());
+            for def in &schema.indexes {
+                let state = self.registry.effective_build_state(ro, &eng, &dbs, def)?;
+                let st = ProjIndexStatus { index_id: def.id, name: def.name.clone(), slot: def.slot, state };
+                let mut item = IndexStatus::from_proj(schema, &st);
+                match &def.kind {
+                    IndexKind::Vector { .. } => {
+                        if let Some(db) = ro.open_subdb_existing(&def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                            let h = vector_health_in_txn(ro, db, def)?;
+                            item.pending_count = Some(h.pending_count);
+                            item.tombstone_ratio = Some(h.tombstone_ratio);
+                        } else {
+                            item.pending_count = Some(0);
+                            item.tombstone_ratio = Some(0.0);
+                        }
                     }
-                }
-                IndexKind::Rank { .. } => {
-                    if let Some(db) = eng.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
-                        let h = rank::rank_health_in_txn(&ro, db)?;
-                        item.rank_residual_l1 = Some(h.residual_l1);
-                    } else {
-                        item.rank_residual_l1 = Some(0.0);
+                    IndexKind::Rank { .. } => {
+                        if let Some(db) = ro.open_subdb_existing(&def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                            let h = rank::rank_health_in_txn(ro, db)?;
+                            item.rank_residual_l1 = Some(h.residual_l1);
+                        } else {
+                            item.rank_residual_l1 = Some(0.0);
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
+                out.push(item);
             }
-            out.push(item);
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     pub fn check(&self, index_name: Option<&str>) -> Result<CheckReport> {
@@ -2420,8 +2685,8 @@ impl Database {
         let proj_report = self.registry.check(&eng, idx_id)?;
         let mut report = CheckReport::from_proj(proj_report);
         if idx_id.is_none() {
-            let (ro, ro_schema) = eng.begin_read_pinned()?;
-            let primary_mismatches = check_primary_integrity(&ro, &ro_schema, &eng.dbs(), 16)?;
+            let primary_mismatches =
+                eng.with_read_pinned(|ro, ro_schema| check_primary_integrity(ro, ro_schema, &eng.dbs(), 16))?;
             if !primary_mismatches.is_empty() {
                 report.clean = false;
                 report.mismatches.extend(primary_mismatches);
@@ -2501,50 +2766,71 @@ impl Database {
     pub fn stats(&self) -> Result<DatabaseStats> {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("stats")?;
-        let (ro, schema) = eng.begin_read_pinned()?;
-        let dbs = eng.dbs();
-        let txnid = ro.txnid();
-        let commit_seq = txnid;
-        let freelist_pages = ro.freelist_pages()?;
-        let mut type_counts = BTreeMap::new();
-        for td in &schema.types {
-            let cnt = match count_type_keys(&ro, &dbs, td.id, true)? {
-                Some(c) => c,
-                None => scan_type_keys(&ro, &dbs, td.id)?.len() as u64,
-            };
-            type_counts.insert(td.name.clone(), cnt);
-        }
-        let mut hnsw_pending_count = 0u64;
-        let mut hnsw_tombstone_ratio = 0.0f64;
-        let mut rank_residual_l1 = 0.0f64;
-        for def in &schema.indexes {
-            match &def.kind {
-                IndexKind::Vector { .. } => {
-                    if let Some(db) = eng.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
-                        let h = vector_health_in_txn(&ro, db, def)?;
-                        hnsw_pending_count = hnsw_pending_count.saturating_add(h.pending_count);
-                        hnsw_tombstone_ratio = hnsw_tombstone_ratio.max(h.tombstone_ratio);
-                    }
-                }
-                IndexKind::Rank { .. } => {
-                    if let Some(db) = eng.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
-                        let h = rank::rank_health_in_txn(&ro, db)?;
-                        rank_residual_l1 += h.residual_l1;
-                    }
-                }
-                _ => {}
+        let (
+            schema_epoch,
+            index_count,
+            txnid,
+            commit_seq,
+            freelist_pages,
+            type_counts,
+            hnsw_pending_count,
+            hnsw_tombstone_ratio,
+            rank_residual_l1,
+        ) = eng.with_read_pinned(|ro, schema| {
+            let dbs = eng.dbs();
+            let txnid = ro.txnid();
+            let commit_seq = txnid;
+            let freelist_pages = ro.freelist_pages()?;
+            let mut type_counts = BTreeMap::new();
+            for td in &schema.types {
+                let cnt = match count_type_keys(ro, &dbs, td.id, true)? {
+                    Some(c) => c,
+                    None => scan_type_keys(ro, &dbs, td.id)?.len() as u64,
+                };
+                type_counts.insert(td.name.clone(), cnt);
             }
-        }
-        drop(ro);
+            let mut hnsw_pending_count = 0u64;
+            let mut hnsw_tombstone_ratio = 0.0f64;
+            let mut rank_residual_l1 = 0.0f64;
+            for def in &schema.indexes {
+                match &def.kind {
+                    IndexKind::Vector { .. } => {
+                        if let Some(db) = ro.open_subdb_existing(&def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                            let h = vector_health_in_txn(ro, db, def)?;
+                            hnsw_pending_count = hnsw_pending_count.saturating_add(h.pending_count);
+                            hnsw_tombstone_ratio = hnsw_tombstone_ratio.max(h.tombstone_ratio);
+                        }
+                    }
+                    IndexKind::Rank { .. } => {
+                        if let Some(db) = ro.open_subdb_existing(&def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                            let h = rank::rank_health_in_txn(ro, db)?;
+                            rank_residual_l1 += h.residual_l1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok((
+                schema.epoch,
+                schema.indexes.len(),
+                txnid,
+                commit_seq,
+                freelist_pages,
+                type_counts,
+                hnsw_pending_count,
+                hnsw_tombstone_ratio,
+                rank_residual_l1,
+            ))
+        })?;
         let inv = self.hub.stats();
         let pc = self.query_engine.cache_stats();
         let gate = eng.gate();
         Ok(DatabaseStats {
-            schema_epoch: schema.epoch,
+            schema_epoch,
             commit_seq,
             txnid,
             type_counts,
-            index_count: schema.indexes.len(),
+            index_count,
             active_watches: inv.active_watches,
             tier2_live_ranges: inv.tier2_live_ranges,
             tier2_slab_bytes: inv.tier2_slab_bytes,
@@ -2781,69 +3067,79 @@ impl Database {
     pub fn visit_primary(&self, mut on_record: impl FnMut(PrimaryRecord) -> Result<()>) -> Result<()> {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("visit_primary")?;
-        let (ro, schema) = eng.begin_read_pinned()?;
-        let dbs = eng.dbs();
-        let mut cur = ro.cursor(dbs.entities)?;
-        let mut item = cur.first()?;
-        while let Some((k, _)) = item {
-            if k.len() == 8 {
-                let ek = EntityKey::from_ne_bytes(k.as_ref().try_into().expect("8"));
-                if let Some(row) = read_stored_row(&ro, &schema, &dbs, ek)? {
-                    let ext_id = row.id.clone();
-                    on_record(PrimaryRecord::Entity(row))?;
-                    for edge in read_relations_out_in_txn(&ro, &schema, &dbs, &ext_id, None)? {
-                        on_record(PrimaryRecord::Relation(edge))?;
-                    }
-                }
-            }
-            item = cur.next()?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn snapshot_for_dump(&self) -> Result<DumpSnapshot> {
-        let eng = self.enter_op()?;
-        self.forbid_inside_txn("dump")?;
-        let (ro, schema) = eng.begin_read_pinned()?;
-        let dbs = eng.dbs();
-
-        let mut rows = Vec::new();
-        {
+        eng.with_read_pinned(|ro, schema| {
+            let dbs = eng.dbs();
             let mut cur = ro.cursor(dbs.entities)?;
             let mut item = cur.first()?;
             while let Some((k, _)) = item {
                 if k.len() == 8 {
                     let ek = EntityKey::from_ne_bytes(k.as_ref().try_into().expect("8"));
-                    if let Some(row_and_extra) = elmdb_engine::read_raw_dump_row(&ro, &schema, &dbs, ek)? {
-                        rows.push(row_and_extra);
+                    if let Some(row) = read_stored_row(ro, schema, &dbs, ek)? {
+                        let ext_id = row.id.clone();
+                        on_record(PrimaryRecord::Entity(row))?;
+                        for edge in read_relations_out_in_txn(ro, schema, &dbs, &ext_id, None)? {
+                            on_record(PrimaryRecord::Relation(edge))?;
+                        }
                     }
                 }
                 item = cur.next()?;
             }
-        }
+            Ok(())
+        })
+    }
 
-        let mut edges = Vec::new();
-        for (r, _) in &rows {
-            edges.extend(read_relations_out_in_txn(&ro, &schema, &dbs, &r.id, None)?);
-        }
+    pub(crate) fn snapshot_for_dump(&self) -> Result<DumpSnapshot> {
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("dump")?;
+        eng.with_read_pinned(|ro, schema| {
+            let dbs = eng.dbs();
 
-        let mut embeddings = Vec::new();
-        for def in &schema.indexes {
-            if let IndexKind::Vector { dims, .. } = &def.kind {
-                for (r, _) in &rows {
-                    if r.type_id != def.type_id {
-                        continue;
+            let mut rows = Vec::new();
+            {
+                let mut cur = ro.cursor(dbs.entities)?;
+                let mut item = cur.first()?;
+                while let Some((k, _)) = item {
+                    if k.len() == 8 {
+                        let ek = EntityKey::from_ne_bytes(k.as_ref().try_into().expect("8"));
+                        if let Some(row_and_extra) = elmdb_engine::read_raw_dump_row(ro, schema, &dbs, ek)? {
+                            rows.push(row_and_extra);
+                        }
                     }
-                    let vecs = read_entity_embeddings(&ro, &dbs, def.id, r.key, *dims as usize)?;
-                    if !vecs.is_empty() {
-                        embeddings.push((def.name.clone(), r.id.clone(), vecs));
+                    item = cur.next()?;
+                }
+            }
+
+            let mut edges = Vec::new();
+            for (r, _) in &rows {
+                edges.extend(read_relations_out_in_txn(ro, schema, &dbs, &r.id, None)?);
+            }
+
+            let mut embeddings = Vec::new();
+            for def in &schema.indexes {
+                if let IndexKind::Vector { dims, .. } = &def.kind {
+                    for (r, _) in &rows {
+                        if r.type_id != def.type_id {
+                            continue;
+                        }
+                        let vecs = read_entity_embeddings(ro, &dbs, def.id, r.key, *dims as usize)?;
+                        if !vecs.is_empty() {
+                            embeddings.push((def.name.clone(), r.id.clone(), vecs));
+                        }
                     }
                 }
             }
-        }
-        let counters = list_counters_in_txn(&ro, &dbs)?;
-        let (next_entity_key, next_rel_key) = elmdb_engine::read_sequence_hwms_in_txn(&ro, &dbs)?;
-        Ok(DumpSnapshot { schema, rows, edges, embeddings, counters, next_entity_key, next_rel_key })
+            let counters = list_counters_in_txn(ro, &dbs)?;
+            let (next_entity_key, next_rel_key) = elmdb_engine::read_sequence_hwms_in_txn(ro, &dbs)?;
+            Ok(DumpSnapshot {
+                schema: Arc::clone(schema),
+                rows,
+                edges,
+                embeddings,
+                counters,
+                next_entity_key,
+                next_rel_key,
+            })
+        })
     }
 }
 

@@ -13,6 +13,7 @@ pub mod feed;
 pub mod kv;
 pub mod kv_store;
 pub mod layout;
+pub mod op_counts;
 pub mod replace;
 pub mod store;
 pub mod wake;

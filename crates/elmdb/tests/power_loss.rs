@@ -272,15 +272,23 @@ fn a_filesystem_that_drops_what_was_not_synced_leaves_each_database_at_its_last_
             cmd.env("ELMDB_LOSSY_UNSYNCED", "1");
         }
         let child = cmd.output().unwrap();
-        assert!(!child.status.success(), "round {round}: child should have aborted mid-workload");
         let said = String::from_utf8_lossy(&child.stdout);
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            !child.status.success(),
+            "round {round}: child should have aborted mid-workload\nstdout:\n{said}\nstderr:\n{stderr}"
+        );
         let synced = said
             .lines()
             .filter_map(|line| line.split("synced ").nth(1))
             .filter_map(|count| count.trim().parse::<usize>().ok())
             .next_back()
             .unwrap_or(0);
-        assert!(synced > 0, "round {round}: writer never reached a sync: {said}");
+        assert!(
+            synced > 0,
+            "round {round}: writer never reached a sync (status={:?})\nstdout:\n{said}\nstderr:\n{stderr}",
+            child.status
+        );
 
         let dropped = Command::new("sh").arg(&lose).status().unwrap();
         assert!(dropped.success(), "round {round}: lose.sh failed");
@@ -323,9 +331,10 @@ fn a_filesystem_that_tears_a_write_leaves_each_database_at_its_last_sync() {
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&child.stdout);
+        let stderr = String::from_utf8_lossy(&child.stderr);
         assert!(
             !said.lines().any(|line| line.contains("wrote every commit of the workload")),
-            "round {round}: write {write} was not torn and writer finished: {said}"
+            "round {round}: write {write} was not torn and writer finished\nstdout:\n{said}\nstderr:\n{stderr}"
         );
         let synced = said
             .lines()
@@ -408,9 +417,14 @@ fn a_filesystem_that_drops_what_was_not_synced_with_grouped_periodic_timer() {
         .env("ELMDB_LOSSY_DB", &path)
         .output()
         .unwrap();
-    assert!(!child.status.success(), "child should have aborted");
     let said = String::from_utf8_lossy(&child.stdout);
-    assert!(said.contains("timer-synced 8"), "periodic timer never sealed prefix: {said}");
+    let stderr = String::from_utf8_lossy(&child.stderr);
+    assert!(!child.status.success(), "child should have aborted\nstdout:\n{said}\nstderr:\n{stderr}");
+    assert!(
+        said.contains("timer-synced 8"),
+        "periodic timer never sealed prefix (status={:?})\nstdout:\n{said}\nstderr:\n{stderr}",
+        child.status
+    );
 
     let dropped = Command::new("sh").arg(&lose).status().unwrap();
     assert!(dropped.success(), "lose.sh failed");

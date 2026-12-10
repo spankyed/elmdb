@@ -82,6 +82,16 @@ pub trait KvRead {
     ) -> Result<Option<u64>, StorageError> {
         Ok(None)
     }
+    /// Optional O(log N) 0-based positional rank of `key` in `db` (number of keys strictly `< key`)
+    /// when natively supported by order-statistic B-trees (`Some(rank)` on Hardwood; `None` on LMDB/Sim).
+    fn rank(&self, _db: SubDbHandle, _key: &[u8]) -> Result<Option<u64>, StorageError> {
+        Ok(None)
+    }
+    /// Optional O(log N) positional lookup returning the `n`-th (0-based) `(key, value)` entry in `db`
+    /// when natively supported by order-statistic B-trees (`Some(opt_entry)` on Hardwood; `None` on LMDB/Sim).
+    fn select(&self, _db: SubDbHandle, _n: u64) -> Result<Option<Option<KvEntry<'_>>>, StorageError> {
+        Ok(None)
+    }
     /// Returns the MVCC snapshot transaction ID of this transaction (`mdb_txn_id` on LMDB, `seq` on Hardwood).
     fn txnid(&self) -> u64;
     /// Returns `true` iff this transaction is an immutable MVCC read-only snapshot (never a RW txn).
@@ -275,6 +285,11 @@ pub trait KvStore: Send + Sync {
     type RoTxn<'a>: KvRead
     where
         Self: 'a;
+    /// Direct read transaction passed to [`KvStore::with_read`].
+    ///
+    /// Equals `Self::RoTxn<'a>` on LMDB/Sim; on `HardwoodKvStore` this executes directly against
+    /// a per-thread long-lived `hardwood::Db` snapshot with zero actor-thread channel hops.
+    type DirectRoTxn<'a>: KvRead;
     type RwTxn<'a>: KvWrite<MapReadGuard = Self::MapReadGuard>
     where
         Self: 'a;
@@ -294,6 +309,14 @@ pub trait KvStore: Send + Sync {
         Self: 'a;
 
     fn begin_read(&self) -> Result<Self::RoTxn<'_>, StorageError>;
+
+    /// Executes `f` inside a single read snapshot directly on the calling thread without per-call
+    /// actor-thread channel hops (on `HardwoodKvStore`, uses a per-thread long-lived `hardwood::Db`
+    /// reader aligned with hardwood R1 `#270`).
+    fn with_read<R, E, F>(&self, f: F) -> Result<R, E>
+    where
+        E: From<StorageError>,
+        F: for<'a> FnOnce(&Self::DirectRoTxn<'a>) -> Result<R, E>;
 
     /// Returns `true` when this backend provides native crash-safe journaled durability and
     /// recovery (Hardwood), bypassing `DurabilityGate`'s LMDB `synced.v2` sidecar and durable pin.
@@ -544,6 +567,7 @@ mod kv_read_default_tests {
             = DummyRw
         where
             Self: 'a;
+        type DirectRoTxn<'a> = DummyRw;
         type RwTxn<'a>
             = DummyRw
         where
@@ -581,6 +605,13 @@ mod kv_read_default_tests {
         }
         fn begin_read(&self) -> Result<Self::RoTxn<'_>, StorageError> {
             Ok(DummyRw)
+        }
+        fn with_read<R, E, F>(&self, f: F) -> Result<R, E>
+        where
+            E: From<StorageError>,
+            F: for<'a> FnOnce(&Self::DirectRoTxn<'a>) -> Result<R, E>,
+        {
+            f(&DummyRw)
         }
         fn open_subdb_ro(
             &self,
@@ -750,6 +781,7 @@ mod kv_read_default_tests {
         }
         impl KvStore for NativeStore {
             type RoTxn<'a> = NativeRw;
+            type DirectRoTxn<'a> = NativeRw;
             type RwTxn<'a> = NativeRw;
             type OwnedRwTxn = NativeRw;
             type MapReadGuard = ();
@@ -781,6 +813,14 @@ mod kv_read_default_tests {
             }
             fn begin_read(&self) -> Result<Self::RoTxn<'_>, StorageError> {
                 Ok(NativeRw { counters: self.counters.clone(), poison: self.poison })
+            }
+            fn with_read<R, E, F>(&self, f: F) -> Result<R, E>
+            where
+                E: From<StorageError>,
+                F: for<'a> FnOnce(&Self::DirectRoTxn<'a>) -> Result<R, E>,
+            {
+                let ro = self.begin_read()?;
+                f(&ro)
             }
             fn open_subdb_ro(
                 &self,

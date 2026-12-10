@@ -858,6 +858,31 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
         Err(StorageError::MapResized)
     }
 
+    /// Executes `f` inside a single read snapshot via [`KvStore::with_read`], preserving
+    /// poison checks and `MapResized` auto-adoption parity with [`Self::begin_read`].
+    pub fn with_read<R, E, F>(&self, f: F) -> Result<R, E>
+    where
+        E: From<StorageError>,
+        F: for<'a> FnOnce(&S::DirectRoTxn<'a>) -> Result<R, E>,
+    {
+        let mut slot = Some(f);
+        for _ in 0..32 {
+            self.check_poisoned()?;
+            match self.store.with_read::<Result<R, E>, StorageError, _>(|ro| {
+                let func = slot.take().expect("with_read closure invoked at most once");
+                Ok(func(ro))
+            }) {
+                Ok(res) => return res,
+                Err(StorageError::MapResized) => {
+                    self.adopt_resized_map_checked()?;
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Err(StorageError::MapResized.into())
+    }
+
     /// Begins a write transaction guarded by L2 `MapGate` (acquired before L3 `WriterLock`),
     /// proactive map growth, and fail-stop poison checks.
     pub fn begin_write(&self) -> Result<GatedWriteTxn<'_, S, V>, StorageError> {

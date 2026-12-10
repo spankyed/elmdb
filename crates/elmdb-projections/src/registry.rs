@@ -136,10 +136,10 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
     /// Computes the effective `BuildState` for `def` in snapshot `txn`, deriving
     /// `BuildState::Rebuilding` whenever an `Order` index's persisted ICU collator stamp no longer
     /// matches the current binary's ICU/CLDR stamp (even on read-only handles!).
-    pub fn effective_build_state<C: Clock>(
+    pub fn effective_build_state<C: Clock, R: KvRead>(
         &self,
-        txn: &S::RoTxn<'_>,
-        engine: &Engine<S, V, C>,
+        txn: &R,
+        _engine: &Engine<S, V, C>,
         dbs: &SystemDbs,
         def: &IndexDef,
     ) -> Result<BuildState> {
@@ -148,7 +148,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
             && matches!(state, BuildState::Ready | BuildState::Building { .. })
         {
             let cached = self.collators.get_or_build(locale)?;
-            let matched = match engine.gate().open_subdb_ro(txn, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
+            let matched = match txn.open_subdb_existing(&def.subdb_slot().name(), DbFlags::DEFAULT)? {
                 Some(db) => order::stamp_matches(txn, db, &cached)?,
                 None => false,
             };

@@ -75,7 +75,7 @@ pub struct HardwoodStore {
     open_report: HardwoodOpenReport,
     known_replacement_epoch: Cell<u64>,
     known_trimmed_through: Cell<Option<Seq>>,
-    registry: RefCell<SubDbRegistry>,
+    registry: elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::RwLock<SubDbRegistry>>,
     closed: Cell<bool>,
 }
 
@@ -431,13 +431,17 @@ impl HardwoodStore {
             open_report,
             known_replacement_epoch: Cell::new(epoch),
             known_trimmed_through: Cell::new(None),
-            registry: RefCell::new(SubDbRegistry::new()),
+            registry: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::RwLock::new(
+                SubDbRegistry::new(),
+            )),
             closed: Cell::new(false),
         })
     }
 
     /// Sub-DB registry mapping `SubDbHandle` IDs to `hardwood` tree names and `DbFlags`.
-    pub(crate) fn registry(&self) -> &RefCell<SubDbRegistry> {
+    pub(crate) fn registry(
+        &self,
+    ) -> &elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::RwLock<SubDbRegistry>> {
         &self.registry
     }
 
@@ -493,7 +497,7 @@ impl HardwoodStore {
             return Ok(false);
         }
         self.known_replacement_epoch.set(epoch);
-        self.registry.borrow_mut().reset_on_replacement();
+        self.registry.write().unwrap_or_else(|e| e.into_inner()).reset_on_replacement();
         Ok(true)
     }
 
@@ -632,7 +636,7 @@ impl HardwoodStore {
             .map_err(|e| e.0)?;
         local_guard.commit(reads_from, commit.seq);
         self.known_replacement_epoch.set(committed_epoch);
-        self.registry.borrow_mut().reset_on_replacement();
+        self.registry.write().unwrap_or_else(|e| e.into_inner()).reset_on_replacement();
         Ok((val, commit, committed_epoch))
     }
 

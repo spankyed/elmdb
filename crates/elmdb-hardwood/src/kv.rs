@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Bound;
 
+use elmdb_storage::locks::sync::RwLock;
 use elmdb_storage::{DbFlags, KvBytes, KvCursor, KvEntry, KvMut, KvRead, StorageError, SubDbHandle};
 use hardwood::{Commit, Row, Seq, Snap, Tx};
 
@@ -119,18 +120,28 @@ impl SubDbRegistry {
             .ok_or(StorageError::InvalidSubDb { handle: handle.raw() })?;
         Ok((entry.tree.clone(), entry.flags))
     }
+
+    /// Borrows `(&tree_name, flags)` without cloning the tree name bytes.
+    pub(crate) fn resolve_ref(&self, handle: SubDbHandle) -> Result<(&[u8], DbFlags), StorageError> {
+        let entry = self
+            .entries
+            .get(handle.raw() as usize)
+            .and_then(Option::as_ref)
+            .ok_or(StorageError::InvalidSubDb { handle: handle.raw() })?;
+        Ok((entry.tree.as_slice(), entry.flags))
+    }
 }
 
 /// RAII rollback guard ensuring uncommitted `SubDbRegistry` allocations are undone on `Err` or panic.
 struct RegistryRollbackGuard<'a> {
-    registry: &'a RefCell<SubDbRegistry>,
+    registry: &'a RwLock<SubDbRegistry>,
     mark: usize,
     committed: bool,
 }
 
 impl<'a> RegistryRollbackGuard<'a> {
-    fn new(registry: &'a RefCell<SubDbRegistry>) -> Self {
-        let mark = registry.borrow().checkpoint();
+    fn new(registry: &'a RwLock<SubDbRegistry>) -> Self {
+        let mark = registry.read().unwrap_or_else(|e| e.into_inner()).checkpoint();
         Self { registry, mark, committed: false }
     }
 
@@ -142,7 +153,7 @@ impl<'a> RegistryRollbackGuard<'a> {
 impl Drop for RegistryRollbackGuard<'_> {
     fn drop(&mut self) {
         if !self.committed {
-            self.registry.borrow_mut().rollback_to(self.mark);
+            self.registry.write().unwrap_or_else(|e| e.into_inner()).rollback_to(self.mark);
         }
     }
 }
@@ -372,23 +383,71 @@ impl<'a, A: HardwoodAccess> KvCursor<'a> for HardwoodCursor<'a, A> {
     }
 }
 
+/// Internal object-safe bridge erasing `Snap`'s outer lifetime so `HardwoodSnapTxn<'s>` has a
+/// single lifetime parameter (compatible with `KvStore::DirectRoTxn<'a>` HRTB with zero `unsafe`).
+trait SnapBridge {
+    fn get(&mut self, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, hardwood::Error>;
+    fn scan(
+        &mut self,
+        tree: &[u8],
+        range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Vec<Row>, hardwood::Error>;
+    fn count(&mut self, tree: &[u8]) -> Result<u64, hardwood::Error>;
+    fn count_in(&mut self, tree: &[u8], range: &(Bound<Vec<u8>>, Bound<Vec<u8>>)) -> Result<u64, hardwood::Error>;
+    fn rank(&mut self, tree: &[u8], key: &[u8]) -> Result<u64, hardwood::Error>;
+    fn select(&mut self, tree: &[u8], n: u64) -> Result<Option<Row>, hardwood::Error>;
+    fn made(&mut self, tree: &[u8]) -> Result<Option<Seq>, hardwood::Error>;
+}
+
+impl SnapBridge for Snap<'_> {
+    fn get(&mut self, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, hardwood::Error> {
+        Snap::get(self, tree, key)
+    }
+    fn scan(
+        &mut self,
+        tree: &[u8],
+        range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Vec<Row>, hardwood::Error> {
+        Snap::scan(self, tree, range, reverse, limit)
+    }
+    fn count(&mut self, tree: &[u8]) -> Result<u64, hardwood::Error> {
+        Snap::count(self, tree)
+    }
+    fn count_in(&mut self, tree: &[u8], range: &(Bound<Vec<u8>>, Bound<Vec<u8>>)) -> Result<u64, hardwood::Error> {
+        Snap::count_in(self, tree, range)
+    }
+    fn rank(&mut self, tree: &[u8], key: &[u8]) -> Result<u64, hardwood::Error> {
+        Snap::rank(self, tree, key)
+    }
+    fn select(&mut self, tree: &[u8], n: u64) -> Result<Option<Row>, hardwood::Error> {
+        Snap::select(self, tree, n)
+    }
+    fn made(&mut self, tree: &[u8]) -> Result<Option<Seq>, hardwood::Error> {
+        Snap::made(self, tree)
+    }
+}
+
 /// Read-only `KvRead` view over an active `hardwood::Snap<'_>`.
-pub struct HardwoodSnapTxn<'s, 'r> {
-    snap: RefCell<&'s mut Snap<'r>>,
-    registry: &'s RefCell<SubDbRegistry>,
-    /// Approximate snapshot generation (`self.committed()` captured on open until stage-5
-    /// `Snap::seq()` lands; see `docs/v3/seam.md` §4.2 item 4).
+pub struct HardwoodSnapTxn<'s> {
+    snap: RefCell<&'s mut (dyn SnapBridge + 's)>,
+    registry: &'s RwLock<SubDbRegistry>,
+    /// `hardwood` snapshot `Seq` encoded as `u64` (pinned to the exact snapshot via `Snap::seq()`).
     txnid: u64,
 }
 
-impl<'s, 'r> HardwoodSnapTxn<'s, 'r> {
-    pub fn new(snap: &'s mut Snap<'r>, registry: &'s RefCell<SubDbRegistry>, seq: Seq) -> Self {
+impl<'s> HardwoodSnapTxn<'s> {
+    pub fn new<'r: 's>(snap: &'s mut Snap<'r>, registry: &'s RwLock<SubDbRegistry>, seq: Seq) -> Self {
         Self { snap: RefCell::new(snap), registry, txnid: seq_to_u64(seq) }
     }
 }
 
-impl HardwoodAccess for HardwoodSnapTxn<'_, '_> {
+impl HardwoodAccess for HardwoodSnapTxn<'_> {
     fn hw_get(&self, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        crate::op_counts::record_hw_get(tree);
         self.snap.borrow_mut().get(tree, key).map_err(|e| StorageError::from(HardwoodError::from(e)))
     }
 
@@ -399,38 +458,72 @@ impl HardwoodAccess for HardwoodSnapTxn<'_, '_> {
         reverse: bool,
         limit: usize,
     ) -> Result<Vec<Row>, StorageError> {
-        self.snap.borrow_mut().scan(tree, range, reverse, limit).map_err(|e| StorageError::from(HardwoodError::from(e)))
+        let rows = self
+            .snap
+            .borrow_mut()
+            .scan(tree, range, reverse, limit)
+            .map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        crate::op_counts::record_hw_scan(rows.len());
+        Ok(rows)
     }
 }
 
-impl KvRead for HardwoodSnapTxn<'_, '_> {
+impl KvRead for HardwoodSnapTxn<'_> {
     type Cursor<'a>
         = HardwoodCursor<'a, Self>
     where
         Self: 'a;
 
     fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
-        let (tree, flags) = self.registry.borrow().resolve(db)?;
+        let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        let (tree, flags) = reg.resolve_ref(db)?;
         let enc = encode_key(flags, key)?;
-        Ok(self.hw_get(&tree, &enc)?.map(Cow::Owned))
+        Ok(self.hw_get(tree, &enc)?.map(Cow::Owned))
     }
 
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
-        let (tree, flags) = self.registry.borrow().resolve(db)?;
+        let (tree, flags) = self.registry.read().unwrap_or_else(|e| e.into_inner()).resolve(db)?;
         Ok(HardwoodCursor::new(self, tree, flags))
     }
 
     fn entries(&self, db: SubDbHandle) -> Result<u64, StorageError> {
-        let (tree, _) = self.registry.borrow().resolve(db)?;
-        self.snap.borrow_mut().count(&tree).map_err(|e| StorageError::from(HardwoodError::from(e)))
+        let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        let (tree, _) = reg.resolve_ref(db)?;
+        crate::op_counts::record_hw_count();
+        self.snap.borrow_mut().count(tree).map_err(|e| StorageError::from(HardwoodError::from(e)))
     }
 
     fn count_in(&self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Option<u64>, StorageError> {
-        let (tree, flags) = self.registry.borrow().resolve(db)?;
+        let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        let (tree, flags) = reg.resolve_ref(db)?;
         let range = (encode_bound(flags, start)?, encode_bound(flags, end)?);
+        crate::op_counts::record_hw_count();
         let n =
-            self.snap.borrow_mut().count_in(&tree, &range).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+            self.snap.borrow_mut().count_in(tree, &range).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
         Ok(Some(n))
+    }
+
+    fn rank(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<u64>, StorageError> {
+        let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        let (tree, flags) = reg.resolve_ref(db)?;
+        let enc = encode_key(flags, key)?;
+        crate::op_counts::record_hw_count();
+        let r = self.snap.borrow_mut().rank(tree, &enc).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        Ok(Some(r))
+    }
+
+    fn select(&self, db: SubDbHandle, n: u64) -> Result<Option<Option<KvEntry<'_>>>, StorageError> {
+        let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        let (tree, flags) = reg.resolve_ref(db)?;
+        crate::op_counts::record_hw_count();
+        let row = self.snap.borrow_mut().select(tree, n).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        match row {
+            Some((k, v)) => {
+                let user_k = decode_key(flags, k)?;
+                Ok(Some(Some((Cow::Owned(user_k), Cow::Owned(v)))))
+            }
+            None => Ok(Some(None)),
+        }
     }
 
     fn txnid(&self) -> u64 {
@@ -442,7 +535,7 @@ impl KvRead for HardwoodSnapTxn<'_, '_> {
     }
 
     fn is_integer_key(&self, db: SubDbHandle) -> Result<bool, StorageError> {
-        Ok(self.registry.borrow().resolve(db)?.1.integer_key)
+        Ok(self.registry.read().unwrap_or_else(|e| e.into_inner()).resolve_ref(db)?.1.integer_key)
     }
 
     fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
@@ -460,24 +553,24 @@ impl KvRead for HardwoodSnapTxn<'_, '_> {
         if !exists {
             return Ok(None);
         }
-        Ok(Some(self.registry.borrow_mut().register(name, flags)?))
+        Ok(Some(self.registry.write().unwrap_or_else(|e| e.into_inner()).register(name, flags)?))
     }
 }
 
 /// Read-write `KvRead + KvMut` view over an active `hardwood::Tx<'_>`.
 pub struct HardwoodWriteTxn<'t, 'w> {
     tx: RefCell<&'t mut Tx<'w>>,
-    registry: &'t RefCell<SubDbRegistry>,
+    registry: &'t RwLock<SubDbRegistry>,
     txnid: u64,
 }
 
 impl<'t, 'w> HardwoodWriteTxn<'t, 'w> {
-    pub fn new(tx: &'t mut Tx<'w>, registry: &'t RefCell<SubDbRegistry>) -> Result<Self, HardwoodError> {
+    pub fn new(tx: &'t mut Tx<'w>, registry: &'t RwLock<SubDbRegistry>) -> Result<Self, HardwoodError> {
         let next = crate::store::tx_commit_seq(tx)?;
         Ok(Self { tx: RefCell::new(tx), registry, txnid: seq_to_u64(next) })
     }
 
-    pub(crate) fn with_txnid(tx: &'t mut Tx<'w>, registry: &'t RefCell<SubDbRegistry>, txnid: u64) -> Self {
+    pub(crate) fn with_txnid(tx: &'t mut Tx<'w>, registry: &'t RwLock<SubDbRegistry>, txnid: u64) -> Self {
         Self { tx: RefCell::new(tx), registry, txnid }
     }
 
@@ -520,6 +613,7 @@ impl<E: From<HardwoodError>> From<hardwood::Error> for UnitErrAdapter<E> {
 
 impl HardwoodAccess for HardwoodWriteTxn<'_, '_> {
     fn hw_get(&self, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        crate::op_counts::record_hw_get(tree);
         self.tx.borrow_mut().get(tree, key).map_err(|e| StorageError::from(HardwoodError::from(e)))
     }
 
@@ -530,7 +624,13 @@ impl HardwoodAccess for HardwoodWriteTxn<'_, '_> {
         reverse: bool,
         limit: usize,
     ) -> Result<Vec<Row>, StorageError> {
-        self.tx.borrow_mut().scan(tree, range, reverse, limit).map_err(|e| StorageError::from(HardwoodError::from(e)))
+        let rows = self
+            .tx
+            .borrow_mut()
+            .scan(tree, range, reverse, limit)
+            .map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        crate::op_counts::record_hw_scan(rows.len());
+        Ok(rows)
     }
 }
 
@@ -541,26 +641,54 @@ impl KvRead for HardwoodWriteTxn<'_, '_> {
         Self: 'a;
 
     fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
-        let (tree, flags) = self.registry.borrow().resolve(db)?;
+        let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        let (tree, flags) = reg.resolve_ref(db)?;
         let enc = encode_key(flags, key)?;
-        Ok(self.hw_get(&tree, &enc)?.map(Cow::Owned))
+        Ok(self.hw_get(tree, &enc)?.map(Cow::Owned))
     }
 
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
-        let (tree, flags) = self.registry.borrow().resolve(db)?;
+        let (tree, flags) = self.registry.read().unwrap_or_else(|e| e.into_inner()).resolve(db)?;
         Ok(HardwoodCursor::new(self, tree, flags))
     }
 
     fn entries(&self, db: SubDbHandle) -> Result<u64, StorageError> {
-        let (tree, _) = self.registry.borrow().resolve(db)?;
-        self.tx.borrow_mut().count(&tree).map_err(|e| StorageError::from(HardwoodError::from(e)))
+        let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        let (tree, _) = reg.resolve_ref(db)?;
+        crate::op_counts::record_hw_count();
+        self.tx.borrow_mut().count(tree).map_err(|e| StorageError::from(HardwoodError::from(e)))
     }
 
     fn count_in(&self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Option<u64>, StorageError> {
-        let (tree, flags) = self.registry.borrow().resolve(db)?;
+        let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        let (tree, flags) = reg.resolve_ref(db)?;
         let range = (encode_bound(flags, start)?, encode_bound(flags, end)?);
-        let n = self.tx.borrow_mut().count_in(&tree, &range).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        crate::op_counts::record_hw_count();
+        let n = self.tx.borrow_mut().count_in(tree, &range).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
         Ok(Some(n))
+    }
+
+    fn rank(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<u64>, StorageError> {
+        let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        let (tree, flags) = reg.resolve_ref(db)?;
+        let enc = encode_key(flags, key)?;
+        crate::op_counts::record_hw_count();
+        let r = self.tx.borrow_mut().rank(tree, &enc).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        Ok(Some(r))
+    }
+
+    fn select(&self, db: SubDbHandle, n: u64) -> Result<Option<Option<KvEntry<'_>>>, StorageError> {
+        let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        let (tree, flags) = reg.resolve_ref(db)?;
+        crate::op_counts::record_hw_count();
+        let row = self.tx.borrow_mut().select(tree, n).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        match row {
+            Some((k, v)) => {
+                let user_k = decode_key(flags, k)?;
+                Ok(Some(Some((Cow::Owned(user_k), Cow::Owned(v)))))
+            }
+            None => Ok(Some(None)),
+        }
     }
 
     fn txnid(&self) -> u64 {
@@ -568,7 +696,7 @@ impl KvRead for HardwoodWriteTxn<'_, '_> {
     }
 
     fn is_integer_key(&self, db: SubDbHandle) -> Result<bool, StorageError> {
-        Ok(self.registry.borrow().resolve(db)?.1.integer_key)
+        Ok(self.registry.read().unwrap_or_else(|e| e.into_inner()).resolve_ref(db)?.1.integer_key)
     }
 
     fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
@@ -586,14 +714,14 @@ impl KvRead for HardwoodWriteTxn<'_, '_> {
         if !exists {
             return Ok(None);
         }
-        Ok(Some(self.registry.borrow_mut().register(name, flags)?))
+        Ok(Some(self.registry.write().unwrap_or_else(|e| e.into_inner()).register(name, flags)?))
     }
 }
 
 impl KvMut for HardwoodWriteTxn<'_, '_> {
     fn open_subdb(&mut self, name: &str, flags: DbFlags) -> Result<SubDbHandle, StorageError> {
         // Validate name and flag compatibility BEFORE mutating hardwood or registry.
-        let _ = self.registry.borrow().check_flags(name, flags)?;
+        let _ = self.registry.read().unwrap_or_else(|e| e.into_inner()).check_flags(name, flags)?;
 
         let tx = self.tx.get_mut();
         // Wrap empty-tree materialization + dynamic manifest registration in an atomic unit so a
@@ -609,52 +737,57 @@ impl KvMut for HardwoodWriteTxn<'_, '_> {
             Ok(())
         })
         .map_err(|e| StorageError::from(e.0))?;
-        self.registry.borrow_mut().register(name, flags)
+        self.registry.write().unwrap_or_else(|e| e.into_inner()).register(name, flags)
     }
 
     fn put(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> Result<(), StorageError> {
-        let (tree, flags) = self.registry.borrow().resolve(db)?;
+        let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        let (tree, flags) = reg.resolve_ref(db)?;
         let enc = encode_key(flags, key)?;
-        self.tx.get_mut().put(&tree, &enc, val).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        self.tx.get_mut().put(tree, &enc, val).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
         Ok(())
     }
 
     fn put_no_overwrite(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> Result<bool, StorageError> {
-        let (tree, flags) = self.registry.borrow().resolve(db)?;
+        let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        let (tree, flags) = reg.resolve_ref(db)?;
         let enc = encode_key(flags, key)?;
         let tx = self.tx.get_mut();
-        if tx.get(&tree, &enc).map_err(|e| StorageError::from(HardwoodError::from(e)))?.is_some() {
+        if tx.get(tree, &enc).map_err(|e| StorageError::from(HardwoodError::from(e)))?.is_some() {
             return Ok(false);
         }
-        tx.put(&tree, &enc, val).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        tx.put(tree, &enc, val).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
         Ok(true)
     }
 
     fn del(&mut self, db: SubDbHandle, key: &[u8]) -> Result<bool, StorageError> {
-        let (tree, flags) = self.registry.borrow().resolve(db)?;
+        let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        let (tree, flags) = reg.resolve_ref(db)?;
         let enc = encode_key(flags, key)?;
-        self.tx.get_mut().delete(&tree, &enc).map_err(|e| StorageError::from(HardwoodError::from(e)))
+        self.tx.get_mut().delete(tree, &enc).map_err(|e| StorageError::from(HardwoodError::from(e)))
     }
 
     fn truncate(&mut self, db: SubDbHandle) -> Result<(), StorageError> {
-        let (tree, _) = self.registry.borrow().resolve(db)?;
+        let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        let (tree, _) = reg.resolve_ref(db)?;
         // O(1) zero-page-read range clear in hardwood that preserves the tree's `made()` catalog entry
         // (matching LMDB `mdb_drop(..., 0)` semantics).
         let all = (Bound::Unbounded, Bound::Unbounded);
-        let _ = self.tx.get_mut().delete_range(&tree, &all).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        let _ = self.tx.get_mut().delete_range(tree, &all).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
         Ok(())
     }
 
     fn delete_range(&mut self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, StorageError> {
-        let (tree, flags) = self.registry.borrow().resolve(db)?;
+        let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        let (tree, flags) = reg.resolve_ref(db)?;
         let range = (encode_bound(flags, start)?, encode_bound(flags, end)?);
-        self.tx.get_mut().delete_range(&tree, &range).map_err(|e| StorageError::from(HardwoodError::from(e)))
+        self.tx.get_mut().delete_range(tree, &range).map_err(|e| StorageError::from(HardwoodError::from(e)))
     }
 }
 
 impl HardwoodStore {
     /// Runs a `KvRead` closure directly over a `hardwood` snapshot using this store's sub-DB registry.
-    pub fn read_kv<T, E>(&self, f: impl FnOnce(&HardwoodSnapTxn<'_, '_>) -> Result<T, E>) -> Result<(T, Seq), E>
+    pub fn read_kv<T, E>(&self, f: impl FnOnce(&HardwoodSnapTxn<'_>) -> Result<T, E>) -> Result<(T, Seq), E>
     where
         E: From<HardwoodError>,
     {
