@@ -212,6 +212,7 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
     vectors: ReadonlyArray<ReadonlyArray<number>>,
   ): void;
   batch(fn: (batch: TypedBatchWriter<TSchema>) => void): BatchResult;
+  read<T>(fn: () => T): T;
   transact<T>(fn: () => T, opts?: TransactOptions): T;
   transactWithReceipt<T>(fn: () => T, opts?: TransactOptions): TransactReceipt<T>;
   lastCommit(): number;
@@ -309,6 +310,9 @@ export function defineEars<TSchema extends EarsSchemaShape>(
     },
     batch(fn) {
       return getEngine().batch((raw: BatchWriter) => fn(raw as unknown as TypedBatchWriter<TSchema>));
+    },
+    read(fn) {
+      return getEngine().read(fn);
     },
     transact(fn, opts) {
       return getEngine().transact(fn, opts);

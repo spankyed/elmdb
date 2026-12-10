@@ -322,6 +322,14 @@ impl<'a, R: KvRead> KvRead for MemCheckTxn<'a, R> {
         if db == self.target_db { Ok(None) } else { self.backing.count_in(db, start, end) }
     }
 
+    fn rank(&self, db: SubDbHandle, key: &[u8]) -> std::result::Result<Option<u64>, StorageError> {
+        if db == self.target_db { Ok(None) } else { self.backing.rank(db, key) }
+    }
+
+    fn select(&self, db: SubDbHandle, n: u64) -> std::result::Result<Option<Option<KvEntry<'_>>>, StorageError> {
+        if db == self.target_db { Ok(None) } else { self.backing.select(db, n) }
+    }
+
     fn is_integer_key(&self, db: SubDbHandle) -> std::result::Result<bool, StorageError> {
         if db == self.target_db { Ok(false) } else { self.backing.is_integer_key(db) }
     }

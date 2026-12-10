@@ -50,5 +50,6 @@ export type ErrorCode =
   | 'DATA_REPLACED'
   | 'WRITE_CONFLICT'
   | 'CURSOR_MOVED'
+  | 'SNAPSHOT_EXPIRED'
 ;
 

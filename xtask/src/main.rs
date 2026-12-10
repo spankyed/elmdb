@@ -68,6 +68,7 @@ fn main() -> ExitCode {
         Some("check-exact") => check_exact(&workspace_root()),
         Some("check-diagnostics-off") => check_diagnostics_off(&workspace_root()),
         Some("check-failpoints-off") => check_failpoints_off(&workspace_root()),
+        Some("check-op-counts-off") => check_op_counts_off(&workspace_root()),
         Some("check-leiden-serial") => check_leiden_serial(&workspace_root()),
         Some("sweep") => build_dir::sweep(&workspace_root()),
         Some("scratch-target") => scratch_target(&workspace_root()),
@@ -93,6 +94,7 @@ fn main() -> ExitCode {
                     ("exact crates", &|| check_exact(&root)),
                     ("diagnostics off by default", &|| check_diagnostics_off(&root)),
                     ("failpoints off by default", &|| check_failpoints_off(&root)),
+                    ("op-counts off by default", &|| check_op_counts_off(&root)),
                     ("serial Leiden", &|| check_leiden_serial(&root)),
                     ("elmdb-storage::locks", &|| check_sync(&root)),
                     ("one place commits", &|| check_commits(&root)),
@@ -107,7 +109,7 @@ fn main() -> ExitCode {
             )
         }
         _ => Err(
-            "usage: cargo xtask <generate | check-generated | notices | check-notices | check-versions | check-workspace-deps | check-one-lmdb | check-exact | check-diagnostics-off | check-failpoints-off | check-leiden-serial | check-sync | check-commits | check-napi-vecs | check-model-parity | check-docs | check-fuzz-compile | bench-scale | mutant-exclusions | check-mutant-exclusions | compare | sweep | scratch-target | pre-push>"
+            "usage: cargo xtask <generate | check-generated | notices | check-notices | check-versions | check-workspace-deps | check-one-lmdb | check-exact | check-diagnostics-off | check-failpoints-off | check-op-counts-off | check-leiden-serial | check-sync | check-commits | check-napi-vecs | check-model-parity | check-docs | check-fuzz-compile | bench-scale | mutant-exclusions | check-mutant-exclusions | compare | sweep | scratch-target | pre-push>"
                 .to_owned(),
         ),
     };
@@ -2289,6 +2291,64 @@ fn verify_no_failpoints_in_tree(tree: &str) -> Result<(), String> {
     }
 }
 
+/// `op-counts` instrumentation is off by default (`crates/elmdb-hardwood/src/op_counts.rs`):
+/// neither default workspace builds nor `elmdb-node` (npm/release) builds may enable `op-counts`.
+fn check_op_counts_off(root: &Path) -> Result<(), String> {
+    for scope in [&["--workspace"][..], &["-p", "elmdb-node"][..]] {
+        let output = Command::new(env!("CARGO"))
+            .arg("tree")
+            .args(scope)
+            .args([
+                "--target",
+                "all",
+                "--no-dedupe",
+                "--edges",
+                "normal,build",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}|{f}",
+            ])
+            .current_dir(root)
+            .output()
+            .map_err(|e| format!("cargo tree didn't run: {e}"))?;
+        if !output.status.success() {
+            return Err(format!("cargo tree failed:\n{}", String::from_utf8_lossy(&output.stderr)));
+        }
+        let tree = String::from_utf8_lossy(&output.stdout);
+        verify_no_op_counts_in_tree(&tree)?;
+    }
+    Ok(())
+}
+
+fn verify_no_op_counts_in_tree(tree: &str) -> Result<(), String> {
+    let mut saw_hardwood = false;
+    let mut violations = Vec::new();
+    for line in tree.lines() {
+        let Some((pkg_part, feats_part)) = line.split_once('|') else { continue };
+        let Some(pkg) = pkg_part.split_whitespace().next() else { continue };
+        if pkg == "elmdb-hardwood" {
+            saw_hardwood = true;
+        }
+        let cleaned_feats = feats_part.trim().strip_suffix(" (*)").unwrap_or(feats_part.trim());
+        if matches!(pkg, "elmdb-hardwood" | "elmdb")
+            && cleaned_feats.split(',').map(str::trim).any(|f| f == "op-counts")
+        {
+            violations.push(format!("{pkg} ({cleaned_feats})"));
+        }
+    }
+    if !saw_hardwood {
+        return Err(format!("cargo tree listed no elmdb-hardwood, so check-op-counts-off checked nothing:\n{tree}"));
+    }
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "default build enabled `op-counts` via feature unification: {violations:?}; op-counts must remain opt-in"
+        ))
+    }
+}
+
 fn check_leiden_serial(root: &Path) -> Result<(), String> {
     for target in TREE_TARGETS {
         let output = Command::new(env!("CARGO"))
@@ -2453,6 +2513,7 @@ const XTASK_SUBCOMMANDS: &[&str] = &[
     "check-exact",
     "check-diagnostics-off",
     "check-failpoints-off",
+    "check-op-counts-off",
     "check-leiden-serial",
     "check-sync",
     "check-commits",

@@ -139,18 +139,19 @@ fn v3_read_and_watch_operation_counts_hold_invariants() {
     let (_dir, db) = seed_fixture();
 
     // 1. Point get (`get_row`, `get_canonical_row_resolved`, `get_field`):
-    //    1 snapshot, 0 actor hops on reading thread, 0 meta descents, 2 storage gets (ext_id + entities).
+    //    Use disjoint cold keys so `Snap::pages_read()` measures real page visits (not warm hits),
+    //    verifying 1 snapshot, 0 actor hops on the owner thread, 0 meta descents, 2 storage gets.
     let (row, c_get) = measure(|| db.get_row("item-0500").expect("get_row"));
     assert!(row.is_some());
     log_counts("get_row", c_get);
 
     let (resolved, c_resolved) =
-        measure(|| db.get_canonical_row_resolved("item-0500").expect("get_canonical_row_resolved"));
+        measure(|| db.get_canonical_row_resolved("item-0750").expect("get_canonical_row_resolved"));
     assert!(resolved.is_some());
     log_counts("get_canonical_row_resolved", c_resolved);
 
-    let (field, c_field) = measure(|| db.get_field("item-0500", "score").expect("get_field"));
-    assert_eq!(field, Some(CanonicalValue::Int(500)));
+    let (field, c_field) = measure(|| db.get_field("item-0250", "score").expect("get_field"));
+    assert_eq!(field, Some(CanonicalValue::Int(250)));
     log_counts("get_field", c_field);
 
     // 2. Index `exists` early stop on 1,000 rows (cold snapshot meta cache + warm snapshot).
@@ -324,19 +325,22 @@ fn v3_read_and_watch_operation_counts_hold_invariants() {
     assert_eq!(c_get.actor_hops, 0, "get_row on reading thread must do 0 actor hops: {c_get:?}");
     assert_eq!(c_get.meta_gets, 0, "get_row must skip meta schema_epoch descent: {c_get:?}");
     assert_eq!(c_get.hw_gets, 2, "get_row must do exactly 2 gets (ext_id + entities): {c_get:?}");
-    assert!(c_get.pages_read <= 6, "get_row must read O(log n) pages: {c_get:?}");
+    assert!(c_get.pages_read > 0 && c_get.pages_read <= 6, "get_row must read O(log n) cold pages: {c_get:?}");
 
     assert_eq!(c_resolved.snapshots, 1, "get_canonical_row_resolved snapshots: {c_resolved:?}");
     assert_eq!(c_resolved.actor_hops, 0, "get_canonical_row_resolved actor_hops: {c_resolved:?}");
     assert_eq!(c_resolved.meta_gets, 0, "get_canonical_row_resolved meta_gets: {c_resolved:?}");
     assert_eq!(c_resolved.hw_gets, 2, "get_canonical_row_resolved hw_gets: {c_resolved:?}");
-    assert!(c_resolved.pages_read <= 6, "get_canonical_row_resolved pages_read: {c_resolved:?}");
+    assert!(
+        c_resolved.pages_read > 0 && c_resolved.pages_read <= 6,
+        "get_canonical_row_resolved cold pages_read: {c_resolved:?}"
+    );
 
     assert_eq!(c_field.snapshots, 1, "get_field snapshots: {c_field:?}");
     assert_eq!(c_field.actor_hops, 0, "get_field actor_hops: {c_field:?}");
     assert_eq!(c_field.meta_gets, 0, "get_field meta_gets: {c_field:?}");
     assert_eq!(c_field.hw_gets, 2, "get_field hw_gets: {c_field:?}");
-    assert!(c_field.pages_read <= 6, "get_field pages_read: {c_field:?}");
+    assert!(c_field.pages_read > 0 && c_field.pages_read <= 6, "get_field cold pages_read: {c_field:?}");
 
     assert_eq!(c_exists_cold.snapshots, 1, "index_exists(cold) snapshots: {c_exists_cold:?}");
     assert_eq!(c_exists_cold.actor_hops, 0, "index_exists(cold) actor_hops: {c_exists_cold:?}");
@@ -427,6 +431,8 @@ fn v3_read_and_watch_operation_counts_hold_invariants() {
         "thread_open(100 msgs) must not double-fetch messages (got {}): {c_thread:?}",
         c_thread.entity_gets
     );
+    assert_eq!(c_watch.snapshots, 0, "untouched commit must open 0 snapshots on watch poll: {c_watch:?}");
+    assert_eq!(c_watch.actor_hops, 0, "untouched commit must do 0 actor hops on watch poll: {c_watch:?}");
     assert_eq!(c_watch.entity_gets, 0, "untouched commit must re-evaluate 0 watches (0 entity gets): {c_watch:?}");
     assert_eq!(c_watch.pages_read, 0, "untouched commit must read 0 pages on watch poll: {c_watch:?}");
 
@@ -532,10 +538,32 @@ fn trash_and_restore_invalidate_both_live_and_with_trashed_count_watches() {
         "Restore MUST invalidate BOTH live ({w_live:?}) and with-trashed ({w_all:?}) count watches; got {dirty_after_restore:?}"
     );
 
-    // 3. Live `TypeScan` with 1 trashed item skips row headers (`entity_gets == 0` for `ids()`? No, ids resolves ext_id,
-    //    but `exists()` does 0 `entity_gets` and `limit(5)` does exactly 5 `entity_gets`!).
-    db.execute_batch(&[WireOp::Trash { target: elmdb::EntityTarget::ExternalId("item-0000".into()) }])
-        .expect("trash item-0000");
+    // 3. Non-empty trashed count: verify O(log n) `count_in` with both live and trashed partitions non-empty.
+    db.execute_batch(&[
+        WireOp::Trash { target: elmdb::EntityTarget::ExternalId("item-0000".into()) },
+        WireOp::Trash { target: elmdb::EntityTarget::ExternalId("item-0002".into()) },
+        WireOp::Trash { target: elmdb::EntityTarget::ExternalId("item-0003".into()) },
+    ])
+    .expect("trash 3 items");
+    let (ans_live_after, c_live_after) =
+        measure(|| db.execute_query_spec(&q_live, ExecBudgets::default()).expect("live count with trashed present"));
+    assert!(matches!(ans_live_after.body, QueryAnswerBody::Count { count: 997 }));
+    assert_eq!(c_live_after.entity_gets, 0);
+    assert!(c_live_after.meta_gets <= 1);
+    assert_eq!(c_live_after.hw_scans, 0);
+    assert_eq!(c_live_after.hw_counts, 1);
+    assert!(c_live_after.pages_read <= 5);
+
+    let (ans_all_after, c_all_after) = measure(|| {
+        db.execute_query_spec(&q_with_trashed, ExecBudgets::default()).expect("all count with trashed present")
+    });
+    assert!(matches!(ans_all_after.body, QueryAnswerBody::Count { count: 1000 }));
+    assert_eq!(c_all_after.hw_gets, 0);
+    assert_eq!(c_all_after.hw_scans, 0);
+    assert_eq!(c_all_after.hw_counts, 2);
+    assert!(c_all_after.pages_read <= 6);
+
+    // 4. Live `TypeScan` with trashed items skips row headers (`exists()` does 0 `entity_gets`).
     let q_live_type_exists = spec(json!({
         "source": { "kind": "type", "typeName": "Item" },
         "steps": [],
@@ -588,15 +616,12 @@ fn rank_select_and_second_thread_readers_are_zero_hop_o_log_n() {
     assert_eq!(c_rs.hw_gets, 0);
     assert_eq!(c_rs.hw_scans, 0);
     assert_eq!(c_rs.hw_counts, 2);
+    assert!(c_rs.pages_read <= 6, "rank+select must visit O(log n) pages: {c_rs:?}");
 
-    // Verify a worker thread gets its own long-lived reader with 0 actor hops.
+    // Two-case reader policy (C2): a non-owner worker thread routes through the actor instead of
+    // caching a TLS `hardwood::Db` handle (1 snapshot, 0 leaked `own-*` session files).
     let store_worker = store.clone();
     let worker_counts = std::thread::spawn(move || {
-        store_worker
-            .with_read(|ro| {
-                Ok::<_, elmdb_storage::StorageError>(ro.get(tree, &42u32.to_be_bytes())?.map(|v| v.into_owned()))
-            })
-            .expect("worker warm");
         let (val, c) = measure(|| {
             store_worker
                 .with_read(|ro| {
@@ -611,9 +636,15 @@ fn rank_select_and_second_thread_readers_are_zero_hop_o_log_n() {
     .expect("join worker");
     log_counts("worker_thread_get", worker_counts);
     assert_eq!(worker_counts.snapshots, 1);
-    assert_eq!(worker_counts.actor_hops, 0);
+    assert!(worker_counts.actor_hops >= 1, "foreign thread must route through actor: {worker_counts:?}");
     assert_eq!(worker_counts.hw_gets, 1);
     assert!(worker_counts.pages_read <= 4);
+    let own_files = std::fs::read_dir(dir.path())
+        .expect("read_dir")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("own-")))
+        .count();
+    assert!(own_files <= 2, "foreign worker must not leak own-* session files (found {own_files})");
 
     store.close();
 }

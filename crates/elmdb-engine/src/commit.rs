@@ -2244,6 +2244,24 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         &self,
         f: impl FnOnce(&S::DirectRoTxn<'_>, &Arc<CompiledSchema>) -> Result<R>,
     ) -> Result<R> {
+        self.with_read_pinned_inner(false, f)
+    }
+
+    /// Executes `f` inside a kept read snapshot (`with_read_kept`) pinned to its exact
+    /// `Arc<CompiledSchema>`, reserved for long-running maintenance scans (`dump`,
+    /// `visit_primary`, `check`, `backup`).
+    pub fn with_read_pinned_kept<R>(
+        &self,
+        f: impl FnOnce(&S::DirectRoTxn<'_>, &Arc<CompiledSchema>) -> Result<R>,
+    ) -> Result<R> {
+        self.with_read_pinned_inner(true, f)
+    }
+
+    fn with_read_pinned_inner<R>(
+        &self,
+        kept: bool,
+        f: impl FnOnce(&S::DirectRoTxn<'_>, &Arc<CompiledSchema>) -> Result<R>,
+    ) -> Result<R> {
         enum Step<R> {
             Done(R),
             Reload { schema: CompiledSchema, pool: SubDbPool, disk_epoch: u64 },
@@ -2255,7 +2273,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 let st = self.schema_state.read();
                 (Arc::clone(&st.schema), Arc::clone(&st.verified_seq))
             };
-            let step = self.gate.with_read(|ro| -> Result<Step<R>> {
+            let run_step = |ro: &S::DirectRoTxn<'_>| -> Result<Step<R>> {
                 let seq = ro.txnid();
                 if native && seq != 0 && verified_seq.load(Ordering::Acquire) == seq {
                     let func = f.take().expect("with_read_pinned closure invoked once");
@@ -2276,7 +2294,8 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 }
                 let (schema, pool) = load_schema_and_pool(ro, &self.dbs)?;
                 Ok(Step::Reload { schema, pool, disk_epoch })
-            })?;
+            };
+            let step = if kept { self.gate.with_read_kept(run_step)? } else { self.gate.with_read(run_step)? };
             match step {
                 Step::Done(res) => return Ok(res),
                 Step::Reload { schema, pool, disk_epoch } => {

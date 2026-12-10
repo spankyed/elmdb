@@ -152,7 +152,7 @@ impl From<HardwoodError> for StorageError {
             }
             HardwoodError::StorageFull(msg) => StorageError::StorageFull(msg),
             HardwoodError::ValueTooLarge(_) => StorageError::BadValSize { len: 0 },
-            HardwoodError::SnapshotExpired(msg) => StorageError::InvalidState(format!("SNAPSHOT_EXPIRED: {msg}")),
+            HardwoodError::SnapshotExpired(msg) => StorageError::SnapshotExpired(msg),
             HardwoodError::Io(io_err) => StorageError::Io(io_err),
             HardwoodError::DataReplaced { known_epoch, current_epoch } => StorageError::DataReplaced(format!(
                 "database was replaced elsewhere (known_epoch={known_epoch}, current_epoch={current_epoch})"

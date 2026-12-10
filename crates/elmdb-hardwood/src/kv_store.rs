@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use elmdb_storage::locks::sync::{Arc, AtomicBool, AtomicU64, Condvar, Mutex, Ordering, RwLock};
 use elmdb_storage::{
-    CommitReceipt, DbFlags, KvBytes, KvMut, KvRead, KvStore, KvWrite, LockScopeId, StorageError, SubDbHandle,
+    CommitReceipt, DbFlags, KvBytes, KvEntry, KvMut, KvRead, KvStore, KvWrite, LockScopeId, StorageError, SubDbHandle,
 };
 use hardwood::{Durability, Ranges, Row, Seq, Snap, Tx, Unit};
 
@@ -29,7 +29,7 @@ use crate::error::HardwoodError;
 use crate::feed::{
     ChangedEntities, ChangedPosition, FeedDeltaEntry, changed_since_snap, changed_since_tx, write_feed_entries_tx,
 };
-use crate::kv::{HardwoodAccess, HardwoodCursor, HardwoodSnapTxn, HardwoodWriteTxn, SubDbRegistry};
+use crate::kv::{HardwoodAccess, HardwoodCursor, HardwoodSnapTxn, HardwoodWriteTxn, SubDbRegistry, WriteSubDbOverlay};
 use crate::layout::{PRIMARY_TREES, TREE_META, seq_to_js_safe, seq_to_u64};
 use crate::replace::{BackupReceipt, ReplaceReceipt};
 use crate::store::{HardwoodOpenReport, HardwoodStore, OpenMode, check_tx_seq_in_js_safe_range, tx_commit_seq};
@@ -55,7 +55,6 @@ impl<T> Queue<T> {
     }
 
     fn try_send(&self, item: T) -> Result<(), (T, StorageError)> {
-        crate::op_counts::record_actor_hop();
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.closed {
@@ -63,6 +62,7 @@ impl<T> Queue<T> {
             }
             guard.items.push_back(item);
         }
+        crate::op_counts::record_actor_hop();
         self.cv.notify_one();
         Ok(())
     }
@@ -248,6 +248,8 @@ fn ref_bound(b: &Bound<Vec<u8>>) -> Bound<&[u8]> {
     }
 }
 
+type OwnedSelectResult = Result<Option<Option<(Vec<u8>, Vec<u8>)>>, StorageError>;
+
 enum RoCmd {
     Get {
         db: SubDbHandle,
@@ -279,6 +281,16 @@ enum RoCmd {
         start: Bound<Vec<u8>>,
         end: Bound<Vec<u8>>,
         reply: ReplyTx<Result<Option<u64>, StorageError>>,
+    },
+    Rank {
+        db: SubDbHandle,
+        key: Vec<u8>,
+        reply: ReplyTx<Result<Option<u64>, StorageError>>,
+    },
+    Select {
+        db: SubDbHandle,
+        n: u64,
+        reply: ReplyTx<OwnedSelectResult>,
     },
     OpenSubDbExisting {
         name: String,
@@ -316,10 +328,11 @@ enum BulkLoadMsg {
 fn bulk_load_sorted_tx(
     tx: &mut Tx<'_>,
     registry: &RwLock<SubDbRegistry>,
+    overlay: &WriteSubDbOverlay,
     db: SubDbHandle,
     stream: &Queue<BulkLoadMsg>,
 ) -> Result<(), StorageError> {
-    let (tree, flags) = registry.read().unwrap_or_else(|e| e.into_inner()).resolve(db)?;
+    let (tree, flags) = overlay.resolve_arc_with_registry(registry, db)?;
     let mut loader = tx.load();
     let mut finished = false;
     while let Some(msg) = stream.recv() {
@@ -390,6 +403,16 @@ enum WriteCmd {
         start: Bound<Vec<u8>>,
         end: Bound<Vec<u8>>,
         reply: ReplyTx<Result<Option<u64>, StorageError>>,
+    },
+    Rank {
+        db: SubDbHandle,
+        key: Vec<u8>,
+        reply: ReplyTx<Result<Option<u64>, StorageError>>,
+    },
+    Select {
+        db: SubDbHandle,
+        n: u64,
+        reply: ReplyTx<OwnedSelectResult>,
     },
     OpenSubDbExisting {
         name: String,
@@ -500,6 +523,7 @@ type ReplaceSourceValidator = Box<dyn FnOnce(&mut hardwood::Snap<'_>) -> Result<
 
 enum ActorCmd {
     BeginRead {
+        kept: bool,
         ro_queue: Arc<Queue<RoCmd>>,
         reply: ReplyTx<Result<u64, StorageError>>,
     },
@@ -650,6 +674,16 @@ fn run_ro_loop(
                 let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
                 reply.send(txn.count_in(db, ref_bound(&start), ref_bound(&end)));
             }
+            RoCmd::Rank { db, key, reply } => {
+                let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
+                reply.send(txn.rank(db, &key));
+            }
+            RoCmd::Select { db, n, reply } => {
+                let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
+                let res =
+                    txn.select(db, n).map(|opt| opt.map(|inner| inner.map(|(k, v)| (k.into_owned(), v.into_owned()))));
+                reply.send(res);
+            }
             RoCmd::OpenSubDbExisting { name, flags, reply } => {
                 let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
                 reply.send(txn.open_subdb_existing(&name, flags));
@@ -690,6 +724,7 @@ fn run_ro_loop(
 fn run_write_loop(
     tx: &mut Tx<'_>,
     registry: &RwLock<SubDbRegistry>,
+    overlay: &mut WriteSubDbOverlay,
     commit_seq: u64,
     trimmed_through: Option<Seq>,
     depth: u32,
@@ -698,8 +733,11 @@ fn run_write_loop(
     while let Some(cmd) = queue.recv() {
         match cmd {
             WriteCmd::Get { db, key, reply } => {
-                let txn = HardwoodWriteTxn::with_txnid(tx, registry, commit_seq);
-                reply.send(txn.get(db, &key).map(|opt| opt.map(|v| v.into_owned())));
+                let ov = std::mem::take(overlay);
+                let txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.get(db, &key).map(|opt| opt.map(|v| v.into_owned()));
+                *overlay = txn.into_overlay();
+                reply.send(res);
             }
             WriteCmd::HwGet { tree, key, reply } => {
                 crate::op_counts::record_hw_get(&tree);
@@ -715,72 +753,114 @@ fn run_write_loop(
                 reply.send(res);
             }
             WriteCmd::ResolveSubDb { db, reply } => {
-                reply.send(registry.read().unwrap_or_else(|e| e.into_inner()).resolve(db));
+                reply.send(overlay.resolve_arc_with_registry(registry, db).map(|(t, f)| (t.to_vec(), f)));
             }
             WriteCmd::Entries { db, reply } => {
-                let txn = HardwoodWriteTxn::with_txnid(tx, registry, commit_seq);
-                reply.send(txn.entries(db));
+                let ov = std::mem::take(overlay);
+                let txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.entries(db);
+                *overlay = txn.into_overlay();
+                reply.send(res);
             }
             WriteCmd::CountIn { db, start, end, reply } => {
-                let txn = HardwoodWriteTxn::with_txnid(tx, registry, commit_seq);
-                reply.send(txn.count_in(db, ref_bound(&start), ref_bound(&end)));
+                let ov = std::mem::take(overlay);
+                let txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.count_in(db, ref_bound(&start), ref_bound(&end));
+                *overlay = txn.into_overlay();
+                reply.send(res);
+            }
+            WriteCmd::Rank { db, key, reply } => {
+                let ov = std::mem::take(overlay);
+                let txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.rank(db, &key);
+                *overlay = txn.into_overlay();
+                reply.send(res);
+            }
+            WriteCmd::Select { db, n, reply } => {
+                let ov = std::mem::take(overlay);
+                let txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res =
+                    txn.select(db, n).map(|opt| opt.map(|inner| inner.map(|(k, v)| (k.into_owned(), v.into_owned()))));
+                *overlay = txn.into_overlay();
+                reply.send(res);
             }
             WriteCmd::OpenSubDbExisting { name, flags, reply } => {
-                let txn = HardwoodWriteTxn::with_txnid(tx, registry, commit_seq);
-                reply.send(txn.open_subdb_existing(&name, flags));
+                let ov = std::mem::take(overlay);
+                let txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.open_subdb_existing(&name, flags);
+                *overlay = txn.into_overlay();
+                reply.send(res);
             }
             WriteCmd::OpenSubDb { name, flags, reply } => {
-                let mut txn = HardwoodWriteTxn::with_txnid(tx, registry, commit_seq);
-                reply.send(txn.open_subdb(&name, flags));
+                let ov = std::mem::take(overlay);
+                let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.open_subdb(&name, flags);
+                *overlay = txn.into_overlay();
+                reply.send(res);
             }
             WriteCmd::IsIntegerKey { db, reply } => {
-                let txn = HardwoodWriteTxn::with_txnid(tx, registry, commit_seq);
-                reply.send(txn.is_integer_key(db));
+                reply.send(overlay.resolve_arc_with_registry(registry, db).map(|(_, f)| f.integer_key));
             }
             WriteCmd::Put { db, key, val, reply } => {
-                let mut txn = HardwoodWriteTxn::with_txnid(tx, registry, commit_seq);
-                reply.send(txn.put(db, &key, &val));
+                let ov = std::mem::take(overlay);
+                let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.put(db, &key, &val);
+                *overlay = txn.into_overlay();
+                reply.send(res);
             }
             WriteCmd::PutNoOverwrite { db, key, val, reply } => {
-                let mut txn = HardwoodWriteTxn::with_txnid(tx, registry, commit_seq);
-                reply.send(txn.put_no_overwrite(db, &key, &val));
+                let ov = std::mem::take(overlay);
+                let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.put_no_overwrite(db, &key, &val);
+                *overlay = txn.into_overlay();
+                reply.send(res);
             }
             WriteCmd::Del { db, key, reply } => {
-                let mut txn = HardwoodWriteTxn::with_txnid(tx, registry, commit_seq);
-                reply.send(txn.del(db, &key));
+                let ov = std::mem::take(overlay);
+                let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.del(db, &key);
+                *overlay = txn.into_overlay();
+                reply.send(res);
             }
             WriteCmd::Truncate { db, reply } => {
-                let mut txn = HardwoodWriteTxn::with_txnid(tx, registry, commit_seq);
-                reply.send(txn.truncate(db));
+                let ov = std::mem::take(overlay);
+                let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.truncate(db);
+                *overlay = txn.into_overlay();
+                reply.send(res);
             }
             WriteCmd::DeleteRange { db, start, end, reply } => {
-                let mut txn = HardwoodWriteTxn::with_txnid(tx, registry, commit_seq);
-                reply.send(txn.delete_range(db, ref_bound(&start), ref_bound(&end)));
+                let ov = std::mem::take(overlay);
+                let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.delete_range(db, ref_bound(&start), ref_bound(&end));
+                *overlay = txn.into_overlay();
+                reply.send(res);
             }
             WriteCmd::BeginSavepoint { reply } => {
-                let reg_mark = registry.read().unwrap_or_else(|e| e.into_inner()).checkpoint();
+                let ov_mark = overlay.checkpoint();
                 let next_depth = depth + 1;
                 match tx.unit(|inner_tx| {
                     reply.send(Ok(next_depth));
-                    run_write_loop(inner_tx, registry, commit_seq, trimmed_through, next_depth, queue)
+                    run_write_loop(inner_tx, registry, overlay, commit_seq, trimmed_through, next_depth, queue)
                 }) {
                     Ok(WriteLoopExit::CommitSavepoint(sp_reply)) => {
                         sp_reply.send(Ok(()));
                     }
                     Ok(WriteLoopExit::CommitRoot(root_reply)) => {
+                        overlay.rollback_to(ov_mark);
                         root_reply.send(Err(StorageError::SavepointMismatch { expected: 0, actual: next_depth }));
                         return Err(WriteLoopErr::AbortRoot);
                     }
                     Err(WriteLoopErr::AbortSavepoint(sp_reply)) => {
-                        registry.write().unwrap_or_else(|e| e.into_inner()).rollback_to(reg_mark);
+                        overlay.rollback_to(ov_mark);
                         sp_reply.send(Ok(()));
                     }
                     Err(WriteLoopErr::AbortRoot) => {
-                        registry.write().unwrap_or_else(|e| e.into_inner()).rollback_to(reg_mark);
+                        overlay.rollback_to(ov_mark);
                         return Err(WriteLoopErr::AbortRoot);
                     }
                     Err(WriteLoopErr::Hardwood(err)) => {
-                        registry.write().unwrap_or_else(|e| e.into_inner()).rollback_to(reg_mark);
+                        overlay.rollback_to(ov_mark);
                         return Err(WriteLoopErr::Hardwood(err));
                     }
                 }
@@ -838,7 +918,7 @@ fn run_write_loop(
                 reply.send(None);
             }
             WriteCmd::ReplaceSubDbSorted { db, stream, reply } => {
-                reply.send(bulk_load_sorted_tx(tx, registry, db, &stream));
+                reply.send(bulk_load_sorted_tx(tx, registry, overlay, db, &stream));
             }
         }
     }
@@ -896,8 +976,7 @@ fn classify_unit_refusal(store: &HardwoodStore, err: hardwood::Error) -> UnitPoi
 
 struct LazyUnitState<'a> {
     store: &'a HardwoodStore,
-    registry: &'a RwLock<SubDbRegistry>,
-    root_reg_mark: usize,
+    overlay: WriteSubDbOverlay,
     unit: Option<Unit<'a>>,
     snap_seq: Seq,
     upgraded_commit_seq: Option<u64>,
@@ -915,7 +994,7 @@ impl<'a> LazyUnitState<'a> {
         if let Some(u) = self.unit.take() {
             let _ = u.abort();
         }
-        self.registry.write().unwrap_or_else(|e| e.into_inner()).rollback_to(self.root_reg_mark);
+        self.overlay = WriteSubDbOverlay::new();
     }
 
     fn poison_with(&mut self, poison: UnitPoison) -> StorageError {
@@ -974,7 +1053,7 @@ impl<'a> LazyUnitState<'a> {
         }
     }
 
-    fn run_read<T, E>(&mut self, f: impl FnOnce(&mut Snap<'_>) -> Result<T, E>) -> Result<T, E>
+    fn run_read<T, E>(&mut self, f: impl FnOnce(&mut Snap<'_>, &WriteSubDbOverlay) -> Result<T, E>) -> Result<T, E>
     where
         E: From<StorageError>,
     {
@@ -984,9 +1063,10 @@ impl<'a> LazyUnitState<'a> {
         let Some(u) = self.unit.as_mut() else {
             return Err(E::from(StorageError::Closed));
         };
+        let overlay = &self.overlay;
         match u.read(|snap| {
-            let out = f(snap).map_err(LazyDoorErr::Inner);
-            crate::op_counts::record_pages_read(snap.pages_read());
+            let out = f(snap, overlay).map_err(LazyDoorErr::Inner);
+            crate::op_counts::record_pages_read_with(|| snap.pages_read());
             out
         }) {
             Ok(v) => Ok(v),
@@ -1005,13 +1085,14 @@ impl<'a> LazyUnitState<'a> {
 
     fn run_write_storage<T>(
         &mut self,
-        f: impl FnOnce(&mut Tx<'_>, u64) -> Result<T, StorageError>,
+        f: impl FnOnce(&mut Tx<'_>, &mut WriteSubDbOverlay, u64) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
         let cseq = self.ensure_upgraded()?;
         let Some(u) = self.unit.as_mut() else {
             return Err(StorageError::Closed);
         };
-        match u.write(|tx| f(tx, cseq).map_err(LazyDoorErr::Inner)) {
+        let overlay = &mut self.overlay;
+        match u.write(|tx| f(tx, overlay, cseq).map_err(LazyDoorErr::Inner)) {
             Ok(v) => Ok(v),
             Err(LazyDoorErr::Hardwood(hw_err)) => Err(StorageError::from(HardwoodError::from(hw_err))),
             Err(LazyDoorErr::Inner(err)) => Err(err),
@@ -1074,11 +1155,9 @@ fn run_lazy_unit_loop(
     start_reply.send(Ok(WriteStartInfo { reads_from, commit_seq: None }));
 
     let registry = store.registry();
-    let root_reg_mark = registry.read().unwrap_or_else(|e| e.into_inner()).checkpoint();
     let mut state = LazyUnitState {
         store,
-        registry,
-        root_reg_mark,
+        overlay: WriteSubDbOverlay::new(),
         unit: Some(unit),
         snap_seq,
         upgraded_commit_seq: None,
@@ -1092,20 +1171,21 @@ fn run_lazy_unit_loop(
         match cmd {
             WriteCmd::Get { db, key, reply } => {
                 let seq = state.snap_seq;
-                let res = state.run_read(|snap| {
-                    let txn = HardwoodSnapTxn::new(snap, registry, seq);
+                let res = state.run_read(|snap, ov| {
+                    let txn = HardwoodSnapTxn::new_with_overlay(snap, registry, ov, seq);
                     txn.get(db, &key).map(|opt| opt.map(|v| v.into_owned()))
                 });
                 reply.send(res);
             }
             WriteCmd::HwGet { tree, key, reply } => {
-                crate::op_counts::record_hw_get(&tree);
-                let res = state
-                    .run_read(|snap| snap.get(&tree, &key).map_err(|e| StorageError::from(HardwoodError::from(e))));
+                let res = state.run_read(|snap, _ov| {
+                    crate::op_counts::record_hw_get(&tree);
+                    snap.get(&tree, &key).map_err(|e| StorageError::from(HardwoodError::from(e)))
+                });
                 reply.send(res);
             }
             WriteCmd::HwScan { tree, range, reverse, limit, reply } => {
-                let res = state.run_read(|snap| {
+                let res = state.run_read(|snap, _ov| {
                     let rows = snap
                         .scan(&tree, &range, reverse, limit)
                         .map_err(|e| StorageError::from(HardwoodError::from(e)))?;
@@ -1118,40 +1198,64 @@ fn run_lazy_unit_loop(
                 if let Some(ref p) = state.poison {
                     reply.send(Err(p.to_storage_error()));
                 } else {
-                    reply.send(registry.read().unwrap_or_else(|e| e.into_inner()).resolve(db));
+                    reply.send(state.overlay.resolve_arc_with_registry(registry, db).map(|(t, f)| (t.to_vec(), f)));
                 }
             }
             WriteCmd::Entries { db, reply } => {
                 let seq = state.snap_seq;
-                let res = state.run_read(|snap| {
-                    let txn = HardwoodSnapTxn::new(snap, registry, seq);
+                let res = state.run_read(|snap, ov| {
+                    let txn = HardwoodSnapTxn::new_with_overlay(snap, registry, ov, seq);
                     txn.entries(db)
                 });
                 reply.send(res);
             }
             WriteCmd::CountIn { db, start, end, reply } => {
                 let seq = state.snap_seq;
-                let res = state.run_read(|snap| {
-                    let txn = HardwoodSnapTxn::new(snap, registry, seq);
+                let res = state.run_read(|snap, ov| {
+                    let txn = HardwoodSnapTxn::new_with_overlay(snap, registry, ov, seq);
                     txn.count_in(db, ref_bound(&start), ref_bound(&end))
                 });
                 reply.send(res);
             }
-            WriteCmd::OpenSubDbExisting { name, flags, reply } => {
+            WriteCmd::Rank { db, key, reply } => {
                 let seq = state.snap_seq;
-                let res = state.run_read(|snap| {
-                    let txn = HardwoodSnapTxn::new(snap, registry, seq);
-                    txn.open_subdb_existing(&name, flags)
+                let res = state.run_read(|snap, ov| {
+                    let txn = HardwoodSnapTxn::new_with_overlay(snap, registry, ov, seq);
+                    txn.rank(db, &key)
                 });
+                reply.send(res);
+            }
+            WriteCmd::Select { db, n, reply } => {
+                let seq = state.snap_seq;
+                let res = state.run_read(|snap, ov| {
+                    let txn = HardwoodSnapTxn::new_with_overlay(snap, registry, ov, seq);
+                    txn.select(db, n).map(|opt| opt.map(|inner| inner.map(|(k, v)| (k.into_owned(), v.into_owned()))))
+                });
+                reply.send(res);
+            }
+            WriteCmd::OpenSubDbExisting { name, flags, reply } => {
+                let exists = state.run_read(|snap, _ov| {
+                    crate::layout::validate_tree_name(name.as_bytes()).map_err(StorageError::from)?;
+                    let made = snap.made(name.as_bytes()).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+                    if made.is_some() {
+                        Ok(true)
+                    } else {
+                        crate::op_counts::record_hw_count();
+                        Ok(snap.count(name.as_bytes()).map_err(|e| StorageError::from(HardwoodError::from(e)))? > 0)
+                    }
+                });
+                let res = match exists {
+                    Ok(true) => state.overlay.insert_or_get(registry, &name, flags).map(Some),
+                    Ok(false) => Ok(None),
+                    Err(e) => Err(e),
+                };
                 reply.send(res);
             }
             WriteCmd::IsIntegerKey { db, reply } => {
                 if let Some(ref p) = state.poison {
                     reply.send(Err(p.to_storage_error()));
                 } else {
-                    reply.send(
-                        registry.read().unwrap_or_else(|e| e.into_inner()).resolve(db).map(|(_, f)| f.integer_key),
-                    );
+                    reply.send(state.overlay.resolve_arc_with_registry(registry, db).map(|(_, f)| f.integer_key));
                 }
             }
             WriteCmd::ChangedSince { types, position, upper_seq, limit, reply } => {
@@ -1217,48 +1321,66 @@ fn run_lazy_unit_loop(
                 reply.send(state.poison.as_ref().map(UnitPoison::to_storage_error));
             }
             WriteCmd::ReplaceSubDbSorted { db, stream, reply } => {
-                let res = state.run_write_storage(|tx, _cseq| bulk_load_sorted_tx(tx, registry, db, &stream));
+                let res = state.run_write_storage(|tx, ov, _cseq| bulk_load_sorted_tx(tx, registry, ov, db, &stream));
                 reply.send(res);
             }
             WriteCmd::OpenSubDb { name, flags, reply } => {
-                let res = state.run_write_storage(|tx, cseq| {
-                    let mut txn = HardwoodWriteTxn::with_txnid(tx, registry, cseq);
-                    txn.open_subdb(&name, flags)
+                let res = state.run_write_storage(|tx, ov, cseq| {
+                    let owned_ov = std::mem::take(ov);
+                    let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, owned_ov, cseq);
+                    let out = txn.open_subdb(&name, flags);
+                    *ov = txn.into_overlay();
+                    out
                 });
                 reply.send(res);
             }
             WriteCmd::Put { db, key, val, reply } => {
-                let res = state.run_write_storage(|tx, cseq| {
-                    let mut txn = HardwoodWriteTxn::with_txnid(tx, registry, cseq);
-                    txn.put(db, &key, &val)
+                let res = state.run_write_storage(|tx, ov, cseq| {
+                    let owned_ov = std::mem::take(ov);
+                    let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, owned_ov, cseq);
+                    let out = txn.put(db, &key, &val);
+                    *ov = txn.into_overlay();
+                    out
                 });
                 reply.send(res);
             }
             WriteCmd::PutNoOverwrite { db, key, val, reply } => {
-                let res = state.run_write_storage(|tx, cseq| {
-                    let mut txn = HardwoodWriteTxn::with_txnid(tx, registry, cseq);
-                    txn.put_no_overwrite(db, &key, &val)
+                let res = state.run_write_storage(|tx, ov, cseq| {
+                    let owned_ov = std::mem::take(ov);
+                    let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, owned_ov, cseq);
+                    let out = txn.put_no_overwrite(db, &key, &val);
+                    *ov = txn.into_overlay();
+                    out
                 });
                 reply.send(res);
             }
             WriteCmd::Del { db, key, reply } => {
-                let res = state.run_write_storage(|tx, cseq| {
-                    let mut txn = HardwoodWriteTxn::with_txnid(tx, registry, cseq);
-                    txn.del(db, &key)
+                let res = state.run_write_storage(|tx, ov, cseq| {
+                    let owned_ov = std::mem::take(ov);
+                    let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, owned_ov, cseq);
+                    let out = txn.del(db, &key);
+                    *ov = txn.into_overlay();
+                    out
                 });
                 reply.send(res);
             }
             WriteCmd::Truncate { db, reply } => {
-                let res = state.run_write_storage(|tx, cseq| {
-                    let mut txn = HardwoodWriteTxn::with_txnid(tx, registry, cseq);
-                    txn.truncate(db)
+                let res = state.run_write_storage(|tx, ov, cseq| {
+                    let owned_ov = std::mem::take(ov);
+                    let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, owned_ov, cseq);
+                    let out = txn.truncate(db);
+                    *ov = txn.into_overlay();
+                    out
                 });
                 reply.send(res);
             }
             WriteCmd::DeleteRange { db, start, end, reply } => {
-                let res = state.run_write_storage(|tx, cseq| {
-                    let mut txn = HardwoodWriteTxn::with_txnid(tx, registry, cseq);
-                    txn.delete_range(db, ref_bound(&start), ref_bound(&end))
+                let res = state.run_write_storage(|tx, ov, cseq| {
+                    let owned_ov = std::mem::take(ov);
+                    let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, owned_ov, cseq);
+                    let out = txn.delete_range(db, ref_bound(&start), ref_bound(&end));
+                    *ov = txn.into_overlay();
+                    out
                 });
                 reply.send(res);
             }
@@ -1287,14 +1409,14 @@ fn run_lazy_unit_loop(
                     reply.send(Err(p.to_storage_error()));
                     continue;
                 }
-                let reg_mark = registry.read().unwrap_or_else(|e| e.into_inner()).checkpoint();
+                let ov_mark = state.overlay.checkpoint();
                 let Some(u) = state.unit.as_mut() else {
                     reply.send(Err(StorageError::Closed));
                     continue;
                 };
                 match u.savepoint() {
                     Ok(hw_mark) => {
-                        state.sp_marks.push((hw_mark, reg_mark));
+                        state.sp_marks.push((hw_mark, ov_mark));
                         reply.send(Ok(state.sp_marks.len() as u32));
                     }
                     Err(err) => {
@@ -1303,34 +1425,34 @@ fn run_lazy_unit_loop(
                 }
             }
             WriteCmd::CommitSavepoint { reply } => {
-                let Some((hw_mark, reg_mark)) = state.sp_marks.pop() else {
+                let Some((hw_mark, ov_mark)) = state.sp_marks.pop() else {
                     reply.send(Err(StorageError::SavepointMismatch { expected: 1, actual: 0 }));
                     continue;
                 };
                 if let Some(ref p) = state.poison {
-                    registry.write().unwrap_or_else(|e| e.into_inner()).rollback_to(reg_mark);
+                    state.overlay.rollback_to(ov_mark);
                     reply.send(Err(p.to_storage_error()));
                     continue;
                 }
                 let Some(u) = state.unit.as_mut() else {
-                    registry.write().unwrap_or_else(|e| e.into_inner()).rollback_to(reg_mark);
+                    state.overlay.rollback_to(ov_mark);
                     reply.send(Err(StorageError::Closed));
                     continue;
                 };
                 match u.release(hw_mark) {
                     Ok(()) => reply.send(Ok(())),
                     Err(err) => {
-                        registry.write().unwrap_or_else(|e| e.into_inner()).rollback_to(reg_mark);
+                        state.overlay.rollback_to(ov_mark);
                         reply.send(Err(StorageError::from(HardwoodError::from(err))));
                     }
                 }
             }
             WriteCmd::AbortSavepoint { reply } => {
-                let Some((hw_mark, reg_mark)) = state.sp_marks.pop() else {
+                let Some((hw_mark, ov_mark)) = state.sp_marks.pop() else {
                     reply.send(Err(StorageError::SavepointMismatch { expected: 1, actual: 0 }));
                     continue;
                 };
-                registry.write().unwrap_or_else(|e| e.into_inner()).rollback_to(reg_mark);
+                state.overlay.rollback_to(ov_mark);
                 if state.poison.is_some() {
                     // Unit is already ended/aborted; unwind nested savepoint cleanly while keeping poison sticky.
                     reply.send(Ok(()));
@@ -1366,6 +1488,10 @@ fn run_lazy_unit_loop(
                 };
                 match u.commit() {
                     Ok(commit) => {
+                        let committed_overlay = std::mem::take(&mut state.overlay);
+                        if !committed_overlay.is_empty() {
+                            registry.write().unwrap_or_else(|e| e.into_inner()).commit_overlay(committed_overlay);
+                        }
                         if let Some(lg) = state.local_guard.take() {
                             lg.commit(state.reads_from_upgrade, commit.seq);
                         }
@@ -1396,17 +1522,20 @@ struct ActorStartupInfo {
     was_fresh: bool,
     wake_shared: Arc<WakeShared>,
     registry: Arc<RwLock<SubDbRegistry>>,
+    known_trimmed_through: Arc<Mutex<Option<Seq>>>,
 }
 
 /// Ensures that any exit from `run_actor_thread` (normal shutdown OR panic unwind) marks
-/// `cmd_queue` closed and explicitly settles every queued `WaitDurableAsync` callback with
-/// `HardwoodError::Closed` so N-API `JsDeferred` promises never leak or hang forever.
+/// `closed = true` and `cmd_queue` closed and explicitly settles every queued `WaitDurableAsync`
+/// callback with `HardwoodError::Closed` so N-API `JsDeferred` promises never leak or hang forever.
 struct ActorExitGuard {
     cmd_queue: Arc<Queue<ActorCmd>>,
+    closed: Arc<AtomicBool>,
 }
 
 impl Drop for ActorExitGuard {
     fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
         let drained = self.cmd_queue.close_and_drain();
         for cmd in drained {
             if let ActorCmd::WaitDurableAsync { cb, .. } = cmd {
@@ -1423,9 +1552,10 @@ fn run_actor_thread(
     read_only: bool,
     feed_cap_segments: Option<u64>,
     cmd_queue: Arc<Queue<ActorCmd>>,
+    closed: Arc<AtomicBool>,
     startup_reply: ReplyTx<Result<ActorStartupInfo, StorageError>>,
 ) {
-    let _exit_guard = ActorExitGuard { cmd_queue: Arc::clone(&cmd_queue) };
+    let _exit_guard = ActorExitGuard { cmd_queue: Arc::clone(&cmd_queue), closed };
 
     // Check `read_only` empty/missing directory (following directory symlinks) before opening so
     // `NO_DATABASE` is returned without creating any files (`api-decisions.md` §4 & `apack-contract.spec.ts`).
@@ -1476,28 +1606,28 @@ fn run_actor_thread(
         was_fresh: !data_existed,
         wake_shared: store.wake_shared_handle(),
         registry: Arc::clone(store.registry()),
+        known_trimmed_through: store.known_trimmed_through_handle(),
     };
     startup_reply.send(Ok(info));
 
     while let Some(cmd) = cmd_queue.recv() {
         match cmd {
-            ActorCmd::BeginRead { ro_queue, reply } => {
+            ActorCmd::BeginRead { kept, ro_queue, reply } => {
                 let trimmed = store.known_trimmed_through();
                 let registry = store.registry();
-                // Use `read_kept` so writers/checkpoints never reuse pages underneath an active
-                // `RoTxn`, and query the exact snapshot `Seq` via native `Snap::seq()`.
                 let mut reply_slot = Some(reply);
                 crate::op_counts::record_snapshot();
-                let res = store.read_kept(|snap| {
+                let run_body = |snap: &mut Snap<'_>| -> Result<(), HardwoodError> {
                     let snap_seq = snap.seq()?;
                     let txnid = seq_to_js_safe(snap_seq)?;
                     if let Some(r) = reply_slot.take() {
                         r.send(Ok(txnid));
                     }
                     run_ro_loop(snap, registry, snap_seq, trimmed, &ro_queue);
-                    crate::op_counts::record_pages_read(snap.pages_read());
-                    Ok::<(), HardwoodError>(())
-                });
+                    crate::op_counts::record_pages_read_with(|| snap.pages_read());
+                    Ok(())
+                };
+                let res = if kept { store.read_kept(run_body) } else { store.read(run_body) };
                 if let Err(err) = res
                     && let Some(r) = reply_slot.take()
                 {
@@ -1511,7 +1641,7 @@ fn run_actor_thread(
                 }
                 let trimmed = store.known_trimmed_through();
                 let registry = store.registry();
-                let reg_mark = registry.read().unwrap_or_else(|e| e.into_inner()).checkpoint();
+                let mut overlay = WriteSubDbOverlay::new();
                 let mut start_reply = Some(reply);
                 let mut commit_reply_slot: Option<ReplyTx<Result<CommitReceipt, StorageError>>> = None;
 
@@ -1523,7 +1653,7 @@ fn run_actor_thread(
                     if let Some(r) = start_reply.take() {
                         r.send(Ok(WriteStartInfo { reads_from, commit_seq: Some(commit_seq) }));
                     }
-                    match run_write_loop(tx, registry, commit_seq, trimmed, 0, &unit_queue)? {
+                    match run_write_loop(tx, registry, &mut overlay, commit_seq, trimmed, 0, &unit_queue)? {
                         WriteLoopExit::CommitRoot(cr) => {
                             commit_reply_slot = Some(cr);
                             Ok(())
@@ -1537,6 +1667,9 @@ fn run_actor_thread(
 
                 match write_res {
                     Ok(((), commit)) => {
+                        if !overlay.is_empty() {
+                            registry.write().unwrap_or_else(|e| e.into_inner()).commit_overlay(overlay);
+                        }
                         if let Some(cr) = commit_reply_slot.take() {
                             match seq_to_js_safe(commit.seq) {
                                 Ok(txnid) => cr.send(Ok(CommitReceipt { txnid, roots_sha256: [0u8; 32] })),
@@ -1545,17 +1678,14 @@ fn run_actor_thread(
                         }
                     }
                     Err(WriteLoopErr::AbortRoot) => {
-                        registry.write().unwrap_or_else(|e| e.into_inner()).rollback_to(reg_mark);
                         if let Some(cr) = commit_reply_slot.take() {
                             cr.send(Err(StorageError::Closed));
                         }
                     }
                     Err(WriteLoopErr::AbortSavepoint(sp)) => {
-                        registry.write().unwrap_or_else(|e| e.into_inner()).rollback_to(reg_mark);
                         sp.send(Err(StorageError::SavepointMismatch { expected: 1, actual: 0 }));
                     }
                     Err(WriteLoopErr::Hardwood(err)) => {
-                        registry.write().unwrap_or_else(|e| e.into_inner()).rollback_to(reg_mark);
                         let se = StorageError::from(err);
                         if let Some(sr) = start_reply.take() {
                             sr.send(Err(se));
@@ -1686,18 +1816,31 @@ struct ThreadReader {
 }
 
 elmdb_storage::locks::sync::thread_local! {
-    /// Long-lived per-thread `hardwood::Db` readers keyed by `HardwoodActorHandle::lock_scope`.
+    /// Owner-thread long-lived `hardwood::Db` readers keyed by `HardwoodActorHandle::lock_scope`.
     ///
-    /// Aligns with `hardwood` R1 (shared reader store per thread): a reading thread opens its
-    /// `hardwood::Db` once and reuses it across all `with_read` snapshots with zero actor hops.
-    /// Entries are removed for the duration of each `with_read` call and restored by an RAII guard
-    /// so nested/re-entrant reads never panic on `RefCell` borrows.
+    /// Two-case reader policy: ONLY the owner thread (`owner_thread == current_thread`) caches a
+    /// direct `hardwood::Db` here (0 actor hops); every other thread routes through the actor thread
+    /// so foreign worker threads never leak open `hardwood::Db` handles, mmaps, or `own-*` files.
     static THREAD_READERS: std::cell::RefCell<HashMap<LockScopeId, ThreadReader>> =
         std::cell::RefCell::new(HashMap::new());
 }
 
+#[cfg(not(any(loom, shuttle)))]
+fn try_with_thread_readers<R>(
+    f: impl FnOnce(&std::cell::RefCell<HashMap<LockScopeId, ThreadReader>>) -> R,
+) -> Option<R> {
+    THREAD_READERS.try_with(f).ok()
+}
+
+#[cfg(any(loom, shuttle))]
+fn try_with_thread_readers<R>(
+    f: impl FnOnce(&std::cell::RefCell<HashMap<LockScopeId, ThreadReader>>) -> R,
+) -> Option<R> {
+    Some(THREAD_READERS.with(f))
+}
+
 fn evict_thread_reader(scope: LockScopeId) {
-    let _ = THREAD_READERS.try_with(|map| {
+    let _ = try_with_thread_readers(|map| {
         if let Ok(mut map) = map.try_borrow_mut() {
             map.remove(&scope);
             map.retain(|_, entry| !entry.closed.load(Ordering::Acquire));
@@ -1718,7 +1861,7 @@ impl Drop for ThreadReaderGuard {
             && !self.closed.load(Ordering::Acquire)
             && reader.epoch_gen == self.epoch_gen.load(Ordering::Acquire)
         {
-            let _ = THREAD_READERS.try_with(|map| {
+            let _ = try_with_thread_readers(|map| {
                 if let Ok(mut map) = map.try_borrow_mut() {
                     map.entry(self.scope).or_insert(reader);
                 }
@@ -1741,10 +1884,13 @@ struct HardwoodActorHandle {
     thread: Mutex<Option<JoinHandle<()>>>,
     wake_shared: Arc<WakeShared>,
     registry: Arc<RwLock<SubDbRegistry>>,
+    known_trimmed_through: Arc<Mutex<Option<Seq>>>,
     canonical_dir: PathBuf,
     open_report: HardwoodOpenReport,
     was_fresh: bool,
     read_only: bool,
+    feed_cap_segments: Option<u64>,
+    owner_thread: std::thread::ThreadId,
     lock_scope: LockScopeId,
     closed: Arc<AtomicBool>,
     epoch_gen: Arc<AtomicU64>,
@@ -1828,11 +1974,16 @@ impl HardwoodKvStore {
         let dir_path = dir.as_ref().to_path_buf();
         let cmd_queue = Queue::new();
         let worker_queue = Arc::clone(&cmd_queue);
+        let closed = Arc::new(AtomicBool::new(false));
+        let worker_closed = Arc::clone(&closed);
+        let owner_thread = std::thread::current().id();
         let (startup_tx, startup_rx) = oneshot();
 
         let join = std::thread::Builder::new()
             .name("elmdb-hw-owner".to_owned())
-            .spawn(move || run_actor_thread(dir_path, read_only, feed_cap_segments, worker_queue, startup_tx))
+            .spawn(move || {
+                run_actor_thread(dir_path, read_only, feed_cap_segments, worker_queue, worker_closed, startup_tx)
+            })
             .map_err(StorageError::Io)?;
 
         match startup_rx.recv()? {
@@ -1842,12 +1993,15 @@ impl HardwoodKvStore {
                     thread: Mutex::new(Some(join)),
                     wake_shared: info.wake_shared,
                     registry: info.registry,
+                    known_trimmed_through: info.known_trimmed_through,
                     canonical_dir: info.canonical_dir,
                     open_report: info.open_report,
                     was_fresh: info.was_fresh,
                     read_only,
+                    feed_cap_segments,
+                    owner_thread,
                     lock_scope: LockScopeId::fresh(),
-                    closed: Arc::new(AtomicBool::new(false)),
+                    closed,
                     epoch_gen: Arc::new(AtomicU64::new(0)),
                 }),
             }),
@@ -1934,6 +2088,7 @@ impl HardwoodKvStore {
                 true
             } else {
                 guard.items.push_back(ActorCmd::WaitDurableAsync { seq, cb });
+                crate::op_counts::record_actor_hop();
                 self.actor.cmd_queue.cv.notify_one();
                 return;
             }
@@ -2114,6 +2269,237 @@ impl HardwoodKvStore {
         self.actor.cmd_queue.send(ActorCmd::Changes { after, reply: tx }).map_err(|_| HardwoodError::Closed)?;
         rx.recv().map_err(|_| HardwoodError::Closed)?
     }
+
+    fn begin_read_with_kept(&self, kept: bool) -> Result<HardwoodActorReadTxn, StorageError> {
+        let ro_queue = Queue::new();
+        let (tx, rx) = oneshot();
+        self.actor.cmd_queue.send(ActorCmd::BeginRead { kept, ro_queue: Arc::clone(&ro_queue), reply: tx })?;
+        let txnid = rx.recv()??;
+        Ok(HardwoodActorReadTxn { ro_queue, txnid })
+    }
+
+    fn with_read_inner<R, E, F>(&self, kept: bool, f: F) -> Result<R, E>
+    where
+        E: From<StorageError>,
+        F: for<'a> FnOnce(&HardwoodDirectReadTxn<'a>) -> Result<R, E>,
+    {
+        if self.actor.closed.load(Ordering::Acquire) {
+            return Err(E::from(StorageError::Closed));
+        }
+        // Two-case reader policy (C2): ONLY the owner thread caches a direct `hardwood::Db`
+        // handle in TLS (0 actor hops); every other thread routes through the actor thread so
+        // foreign worker threads never leak `hardwood::Db` handles, mmaps, or `own-*` files.
+        if std::thread::current().id() != self.actor.owner_thread {
+            let ro = self.begin_read_with_kept(kept).map_err(E::from)?;
+            let txn = HardwoodDirectReadTxn::Actor(ro);
+            return f(&txn);
+        }
+
+        // H1: respect same-thread active write re-entrancy guard before touching `hardwood::Db`.
+        crate::store::check_path_not_in_write(&self.actor.canonical_dir).map_err(|e| E::from(StorageError::from(e)))?;
+
+        let scope = self.actor.lock_scope;
+        let cur_epoch = self.actor.epoch_gen.load(Ordering::Acquire);
+        let cached = try_with_thread_readers(|map| {
+            let mut map = map.try_borrow_mut().ok()?;
+            map.retain(|_, entry| !entry.closed.load(Ordering::Acquire));
+            match map.remove(&scope) {
+                Some(entry) if entry.epoch_gen == cur_epoch => Some(entry),
+                _ => None,
+            }
+        })
+        .flatten();
+        let reader = match cached {
+            Some(entry) => entry,
+            None => {
+                // H1: never let `hardwood::Db::open_with` recreate a deleted database directory on
+                // read (especially on `read_only: true` handles).
+                let data_path = self.actor.canonical_dir.join("data");
+                match std::fs::metadata(&data_path) {
+                    Ok(meta) if meta.is_file() => {}
+                    Ok(_) => {
+                        return Err(E::from(StorageError::NotADatabase(format!(
+                            "'{}' exists and is not a regular file",
+                            data_path.display()
+                        ))));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(E::from(StorageError::NoDatabase(format!(
+                            "database file '{}' does not exist",
+                            data_path.display()
+                        ))));
+                    }
+                    Err(err) => return Err(E::from(StorageError::Io(err))),
+                }
+                let mut hw_options = hardwood::Options::default();
+                if let Some(cap) = self.actor.feed_cap_segments {
+                    hw_options = hw_options.feed_cap_segments(cap);
+                }
+                let db = hardwood::Db::open_with(&self.actor.canonical_dir, hw_options)
+                    .map_err(|e| E::from(StorageError::from(HardwoodError::from(e))))?;
+                if self.actor.closed.load(Ordering::Acquire) {
+                    drop(db);
+                    return Err(E::from(StorageError::Closed));
+                }
+                ThreadReader { db, closed: Arc::clone(&self.actor.closed), epoch_gen: cur_epoch }
+            }
+        };
+        let guard = ThreadReaderGuard {
+            scope,
+            closed: Arc::clone(&self.actor.closed),
+            epoch_gen: Arc::clone(&self.actor.epoch_gen),
+            reader: Some(reader),
+        };
+        let db = &guard.reader.as_ref().expect("reader present").db;
+        let registry = &self.actor.registry;
+        let trimmed = *self.actor.known_trimmed_through.lock().unwrap_or_else(|e| e.into_inner());
+        let run_body = |snap: &mut Snap<'_>| -> Result<R, StorageErrAdapter<E>> {
+            crate::op_counts::record_snapshot();
+            let snap_seq =
+                snap.seq().map_err(|e| StorageErrAdapter(E::from(StorageError::from(HardwoodError::from(e)))))?;
+            let _ = seq_to_js_safe(snap_seq).map_err(|e| StorageErrAdapter(E::from(StorageError::from(e))))?;
+            let out = {
+                let txn = HardwoodDirectReadTxn::Snap(HardwoodSnapTxn::new(snap, registry, snap_seq), trimmed);
+                f(&txn).map_err(StorageErrAdapter)
+            };
+            crate::op_counts::record_pages_read_with(|| snap.pages_read());
+            out
+        };
+        let (out, _seq) = if kept { db.read_kept(run_body) } else { db.read(run_body) }.map_err(|e| e.0)?;
+        Ok(out)
+    }
+}
+
+/// Read-only transaction passed to [`KvStore::with_read`] and [`KvStore::with_read_kept`].
+///
+/// Uses a zero-hop thread-local `hardwood::Snap` on the owner thread (`Snap`) and routes every
+/// other thread through the actor (`Actor`) so foreign threads never leak cached `hardwood::Db`
+/// handles, memory maps, or `own-*` session files.
+pub enum HardwoodDirectReadTxn<'a> {
+    Snap(HardwoodSnapTxn<'a>, Option<Seq>),
+    Actor(HardwoodActorReadTxn),
+}
+
+impl HardwoodDirectReadTxn<'_> {
+    pub fn changed_since(
+        &self,
+        types: &[&str],
+        position: &ChangedPosition,
+        upper_seq: Seq,
+        limit: usize,
+    ) -> Result<ChangedEntities, HardwoodError> {
+        match self {
+            Self::Snap(s, trimmed) => s.changed_since(types, position, upper_seq, limit, *trimmed),
+            Self::Actor(a) => a.changed_since(types, position, upper_seq, limit),
+        }
+    }
+
+    pub fn read_cursor(&self, name: &str) -> Result<Option<StoredCursorValue>, HardwoodError> {
+        match self {
+            Self::Snap(s, _) => s.read_cursor(name),
+            Self::Actor(a) => a.read_cursor(name),
+        }
+    }
+}
+
+impl HardwoodAccess for HardwoodDirectReadTxn<'_> {
+    fn hw_get(&self, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        match self {
+            Self::Snap(s, _) => s.hw_get(tree, key),
+            Self::Actor(a) => a.hw_get(tree, key),
+        }
+    }
+
+    fn hw_scan(
+        &self,
+        tree: &[u8],
+        range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Vec<Row>, StorageError> {
+        match self {
+            Self::Snap(s, _) => s.hw_scan(tree, range, reverse, limit),
+            Self::Actor(a) => a.hw_scan(tree, range, reverse, limit),
+        }
+    }
+}
+
+impl KvRead for HardwoodDirectReadTxn<'_> {
+    type Cursor<'b>
+        = HardwoodCursor<'b, Self>
+    where
+        Self: 'b;
+
+    fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
+        match self {
+            Self::Snap(s, _) => s.get(db, key),
+            Self::Actor(a) => a.get(db, key),
+        }
+    }
+
+    fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
+        let (tree, flags) = match self {
+            Self::Snap(s, _) => {
+                let (tree, flags) = s.resolve_arc(db)?;
+                (tree.to_vec(), flags)
+            }
+            Self::Actor(a) => a.ro_queue.call(|reply| RoCmd::ResolveSubDb { db, reply })??,
+        };
+        Ok(HardwoodCursor::new(self, tree, flags))
+    }
+
+    fn entries(&self, db: SubDbHandle) -> Result<u64, StorageError> {
+        match self {
+            Self::Snap(s, _) => s.entries(db),
+            Self::Actor(a) => a.entries(db),
+        }
+    }
+
+    fn count_in(&self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Option<u64>, StorageError> {
+        match self {
+            Self::Snap(s, _) => s.count_in(db, start, end),
+            Self::Actor(a) => a.count_in(db, start, end),
+        }
+    }
+
+    fn rank(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<u64>, StorageError> {
+        match self {
+            Self::Snap(s, _) => s.rank(db, key),
+            Self::Actor(a) => a.rank(db, key),
+        }
+    }
+
+    fn select(&self, db: SubDbHandle, n: u64) -> Result<Option<Option<KvEntry<'_>>>, StorageError> {
+        match self {
+            Self::Snap(s, _) => s.select(db, n),
+            Self::Actor(a) => a.select(db, n),
+        }
+    }
+
+    fn txnid(&self) -> u64 {
+        match self {
+            Self::Snap(s, _) => s.txnid(),
+            Self::Actor(a) => a.txnid(),
+        }
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
+        match self {
+            Self::Snap(s, _) => s.open_subdb_existing(name, flags),
+            Self::Actor(a) => a.open_subdb_existing(name, flags),
+        }
+    }
+
+    fn is_integer_key(&self, db: SubDbHandle) -> Result<bool, StorageError> {
+        match self {
+            Self::Snap(s, _) => s.is_integer_key(db),
+            Self::Actor(a) => a.is_integer_key(db),
+        }
+    }
 }
 
 /// Read-only transaction backed by an active `hardwood::Snap` on the owner thread.
@@ -2202,6 +2588,15 @@ impl KvRead for HardwoodActorReadTxn {
 
     fn count_in(&self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Option<u64>, StorageError> {
         self.ro_queue.call(|reply| RoCmd::CountIn { db, start: own_bound(start), end: own_bound(end), reply })?
+    }
+
+    fn rank(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<u64>, StorageError> {
+        self.ro_queue.call(|reply| RoCmd::Rank { db, key: key.to_vec(), reply })?
+    }
+
+    fn select(&self, db: SubDbHandle, n: u64) -> Result<Option<Option<KvEntry<'_>>>, StorageError> {
+        let row = self.ro_queue.call(|reply| RoCmd::Select { db, n, reply })??;
+        Ok(row.map(|inner| inner.map(|(k, v)| (Cow::Owned(k), Cow::Owned(v)))))
     }
 
     fn txnid(&self) -> u64 {
@@ -2363,6 +2758,15 @@ impl KvRead for HardwoodActorWriteTxn {
 
     fn count_in(&self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Option<u64>, StorageError> {
         self.unit_queue.call(|reply| WriteCmd::CountIn { db, start: own_bound(start), end: own_bound(end), reply })?
+    }
+
+    fn rank(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<u64>, StorageError> {
+        self.unit_queue.call(|reply| WriteCmd::Rank { db, key: key.to_vec(), reply })?
+    }
+
+    fn select(&self, db: SubDbHandle, n: u64) -> Result<Option<Option<KvEntry<'_>>>, StorageError> {
+        let row = self.unit_queue.call(|reply| WriteCmd::Select { db, n, reply })??;
+        Ok(row.map(|inner| inner.map(|(k, v)| (Cow::Owned(k), Cow::Owned(v)))))
     }
 
     fn txnid(&self) -> u64 {
@@ -2580,7 +2984,7 @@ impl KvWrite for HardwoodActorWriteTxn {
 
 impl KvStore for HardwoodKvStore {
     type RoTxn<'a> = HardwoodActorReadTxn;
-    type DirectRoTxn<'a> = HardwoodSnapTxn<'a>;
+    type DirectRoTxn<'a> = HardwoodDirectReadTxn<'a>;
     type RwTxn<'a> = HardwoodActorWriteTxn;
     type OwnedRwTxn = HardwoodActorWriteTxn;
     type MapReadGuard = ();
@@ -2598,11 +3002,7 @@ impl KvStore for HardwoodKvStore {
     }
 
     fn begin_read(&self) -> Result<Self::RoTxn<'_>, StorageError> {
-        let ro_queue = Queue::new();
-        let (tx, rx) = oneshot();
-        self.actor.cmd_queue.send(ActorCmd::BeginRead { ro_queue: Arc::clone(&ro_queue), reply: tx })?;
-        let txnid = rx.recv()??;
-        Ok(HardwoodActorReadTxn { ro_queue, txnid })
+        self.begin_read_with_kept(false)
     }
 
     fn with_read<R, E, F>(&self, f: F) -> Result<R, E>
@@ -2610,53 +3010,15 @@ impl KvStore for HardwoodKvStore {
         E: From<StorageError>,
         F: for<'a> FnOnce(&Self::DirectRoTxn<'a>) -> Result<R, E>,
     {
-        if self.actor.closed.load(Ordering::Acquire) {
-            return Err(E::from(StorageError::Closed));
-        }
-        let scope = self.actor.lock_scope;
-        let cur_epoch = self.actor.epoch_gen.load(Ordering::Acquire);
-        let cached = THREAD_READERS
-            .try_with(|map| {
-                let mut map = map.try_borrow_mut().ok()?;
-                map.retain(|_, entry| !entry.closed.load(Ordering::Acquire));
-                match map.remove(&scope) {
-                    Some(entry) if entry.epoch_gen == cur_epoch => Some(entry),
-                    _ => None,
-                }
-            })
-            .ok()
-            .flatten();
-        let reader = match cached {
-            Some(entry) => entry,
-            None => {
-                let db = hardwood::Db::open(&self.actor.canonical_dir)
-                    .map_err(|e| E::from(StorageError::from(HardwoodError::from(e))))?;
-                ThreadReader { db, closed: Arc::clone(&self.actor.closed), epoch_gen: cur_epoch }
-            }
-        };
-        let guard = ThreadReaderGuard {
-            scope,
-            closed: Arc::clone(&self.actor.closed),
-            epoch_gen: Arc::clone(&self.actor.epoch_gen),
-            reader: Some(reader),
-        };
-        let db = &guard.reader.as_ref().expect("reader present").db;
-        let registry = &self.actor.registry;
-        let (out, _seq) = db
-            .read(|snap| {
-                crate::op_counts::record_snapshot();
-                let snap_seq =
-                    snap.seq().map_err(|e| StorageErrAdapter(E::from(StorageError::from(HardwoodError::from(e)))))?;
-                let _ = seq_to_js_safe(snap_seq).map_err(|e| StorageErrAdapter(E::from(StorageError::from(e))))?;
-                let out = {
-                    let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
-                    f(&txn).map_err(StorageErrAdapter)
-                };
-                crate::op_counts::record_pages_read(snap.pages_read());
-                out
-            })
-            .map_err(|e| e.0)?;
-        Ok(out)
+        self.with_read_inner(false, f)
+    }
+
+    fn with_read_kept<R, E, F>(&self, f: F) -> Result<R, E>
+    where
+        E: From<StorageError>,
+        F: for<'a> FnOnce(&Self::DirectRoTxn<'a>) -> Result<R, E>,
+    {
+        self.with_read_inner(true, f)
     }
 
     fn begin_write(&self, _map_guard: Self::MapReadGuard) -> Result<Self::RwTxn<'_>, StorageError> {

@@ -600,6 +600,26 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
         }
     }
 
+    /// Pops raw entity bytes from `raw_row_cache`, releasing its accounted `heap_used`.
+    fn take_raw_row(&mut self, key: EntityKey) -> Option<Vec<u8>> {
+        let raw = self.raw_row_cache.remove(&key)?;
+        let approx = raw.len().saturating_add(48);
+        self.heap_used = self.heap_used.saturating_sub(approx);
+        Some(raw)
+    }
+
+    /// Reads ONLY the `RowHeader` without populating `raw_row_cache` (used by `try_covering_rows`
+    /// so dead unprojected row bytes never consume `max_heap_bytes`).
+    fn read_header_uncached(&self, key: EntityKey) -> Result<Option<RowHeader>> {
+        if let Some(cached) = self.row_cache.get(&key) {
+            return Ok(Some(cached.header.clone()));
+        }
+        if let Some(raw) = self.raw_row_cache.get(&key) {
+            return Ok(Some(decode_row_header(raw)?.0));
+        }
+        read_row_header(self.txn, &self.dbs, key)
+    }
+
     fn decode_row_from_raw(&self, key: EntityKey, raw: &[u8], fields: Option<&FieldMask>) -> Result<PackedRow> {
         let blob_reader =
             |fid: FieldId| Ok(self.txn.get(self.dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned));
@@ -630,25 +650,6 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
             self.cache_raw_row(key, raw);
         }
         Ok(Some((type_id, trashed)))
-    }
-    /// Reads ONLY the un-decompressed `RowHeader` (`type_id`, `ext_id`, `trashed`) without
-    /// zstd decompression or field decoding!
-    fn read_header(&mut self, key: EntityKey) -> Result<Option<RowHeader>> {
-        if let Some(cached) = self.row_cache.get(&key) {
-            return Ok(Some(cached.header.clone()));
-        }
-        if let Some(raw) = self.raw_row_cache.get(&key) {
-            return Ok(Some(decode_row_header(raw)?.0));
-        }
-        if self.cache_raw_rows {
-            let Some(raw) = self.txn.get(self.dbs.entities, &key.to_ne_bytes())? else {
-                return Ok(None);
-            };
-            let hdr = decode_row_header(&raw)?.0;
-            self.cache_raw_row(key, raw);
-            return Ok(Some(hdr));
-        }
-        read_row_header(self.txn, &self.dbs, key)
     }
 
     /// Reads a single declared `FieldId` zero-copy from `row_cache`, `raw_row_cache`, or `PackedRowRef`,
@@ -1919,7 +1920,7 @@ fn try_covering_rows<R: KvRead>(
         ctx.explain.batches_pulled += 1;
         for (ek, payload) in chunk.drain(..) {
             ctx.recorder.record_point_entity(ek, fm);
-            let Some(hdr) = ctx.read_header(ek)? else {
+            let Some(hdr) = ctx.read_header_uncached(ek)? else {
                 continue;
             };
             ctx.explain.rows_scanned += 1;
@@ -2081,27 +2082,62 @@ fn eval_terminal<R: KvRead>(
                 sorted_fetch.dedup();
                 let mut batch_raw: FxHashMap<EntityKey, KvBytes<'_>> =
                     FxHashMap::with_capacity_and_hasher(sorted_fetch.len(), Default::default());
+                let mut batch_raw_bytes: usize = 0;
                 for &ek in &sorted_fetch {
+                    ctx.check_cancel()?;
+                    if ctx.heap_used.saturating_add(batch_raw_bytes) >= ctx.budgets.max_heap_bytes {
+                        break;
+                    }
                     if let Some(raw) = ctx.txn.get(ctx.dbs.entities, &ek.to_ne_bytes())? {
+                        batch_raw_bytes = batch_raw_bytes.saturating_add(raw.len().saturating_add(48));
                         batch_raw.insert(ek, raw);
                     }
                 }
 
-                let mut last_batch_key: Option<EntityKey> = None;
                 for i in 0..n {
                     let ek = batch.keys[i];
+                    let need_unprojected_cursor_field = cursor_order_field
+                        .filter(|of| fields.as_ref().is_some_and(|fm| !fm.contains(*of)))
+                        .filter(|_| i + 1 == n);
+                    let mut unprojected_cursor_val: Option<CanonicalValue> = None;
                     let row_opt = if let Some(cached) = ctx.row_cache.get(&ek) {
+                        if let Some(of) = need_unprojected_cursor_field {
+                            unprojected_cursor_val =
+                                Some(cached.fields.get(&of).cloned().unwrap_or(CanonicalValue::Null));
+                        }
                         let mut cloned = cached.clone();
                         if let Some(fm) = fields {
                             cloned.fields.retain(|&fid, _| fm.contains(fid));
                         }
                         Some(cloned)
-                    } else if let Some(raw) = ctx.raw_row_cache.get(&ek) {
-                        let decoded = ctx.decode_row_from_raw(ek, raw, fields.as_ref())?;
+                    } else if let Some(raw) = ctx.take_raw_row(ek) {
+                        let decoded = ctx.decode_row_from_raw(ek, &raw, fields.as_ref())?;
+                        if let Some(of) = need_unprojected_cursor_field {
+                            let val = decode_single_field(&raw, of, |fid| {
+                                Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(ek, fid))?.map(std::borrow::Cow::into_owned))
+                            })?;
+                            unprojected_cursor_val = Some(val.unwrap_or(CanonicalValue::Null));
+                        }
                         ctx.explain.rows_scanned += 1;
                         Some(decoded)
                     } else if let Some(raw) = batch_raw.get(&ek) {
                         let decoded = ctx.decode_row_from_raw(ek, raw, fields.as_ref())?;
+                        if let Some(of) = need_unprojected_cursor_field {
+                            let val = decode_single_field(raw, of, |fid| {
+                                Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(ek, fid))?.map(std::borrow::Cow::into_owned))
+                            })?;
+                            unprojected_cursor_val = Some(val.unwrap_or(CanonicalValue::Null));
+                        }
+                        ctx.explain.rows_scanned += 1;
+                        Some(decoded)
+                    } else if let Some(raw) = ctx.txn.get(ctx.dbs.entities, &ek.to_ne_bytes())? {
+                        let decoded = ctx.decode_row_from_raw(ek, &raw, fields.as_ref())?;
+                        if let Some(of) = need_unprojected_cursor_field {
+                            let val = decode_single_field(&raw, of, |fid| {
+                                Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(ek, fid))?.map(std::borrow::Cow::into_owned))
+                            })?;
+                            unprojected_cursor_val = Some(val.unwrap_or(CanonicalValue::Null));
+                        }
                         ctx.explain.rows_scanned += 1;
                         Some(decoded)
                     } else {
@@ -2118,13 +2154,12 @@ fn eval_terminal<R: KvRead>(
                         ctx.charge_heap(row_bytes)?;
                         let trashed = row.header.is_trashed();
                         ctx.last_emitted_pair = Some((ek, batch.scores[i]));
-                        last_batch_key = Some(ek);
                         if let Some(of) = cursor_order_field {
                             if fields.as_ref().is_none_or(|fm| fm.contains(of)) {
                                 ctx.last_cursor_field_value =
                                     Some(proj_fields.get(&of).cloned().unwrap_or(CanonicalValue::Null));
                             } else {
-                                ctx.last_cursor_field_value = None;
+                                ctx.last_cursor_field_value = unprojected_cursor_val;
                             }
                         }
                         rows.push(ProjectedRow {
@@ -2136,15 +2171,6 @@ fn eval_terminal<R: KvRead>(
                             extra: proj_extra,
                         });
                     }
-                }
-                // Preserve the last emitted row's raw bytes when `compute_next_cursor` needs an
-                // unprojected order field, preventing a second primary-row lookup after the loop.
-                if cursor_order_field.is_some()
-                    && ctx.last_cursor_field_value.is_none()
-                    && let Some(lk) = last_batch_key
-                    && let Some(raw) = batch_raw.remove(&lk)
-                {
-                    ctx.cache_raw_row(lk, raw);
                 }
             }
             ctx.explain.rows_returned = rows.len() as u64;
@@ -3104,6 +3130,7 @@ fn is_entity_visible<R: KvRead>(ctx: &mut ExecCtx<'_, R>, key: EntityKey, includ
 enum LazyPackedRow<'a> {
     Unloaded,
     Missing,
+    CachedHit(PackedRowLayout),
     Loaded { raw: KvBytes<'a>, layout: PackedRowLayout },
 }
 
@@ -3117,6 +3144,7 @@ impl<'a> LazyPackedRow<'a> {
     ) -> Result<Option<PackedRowRef<'b>>> {
         match self {
             LazyPackedRow::Missing => Ok(None),
+            LazyPackedRow::CachedHit(_) => unreachable!("CachedHit handled via raw_row_cache"),
             LazyPackedRow::Loaded { raw, layout } => Ok(Some(layout.bind(raw)?)),
             LazyPackedRow::Unloaded => match txn.get(entities_db, &key.to_ne_bytes())? {
                 None => {
@@ -3152,8 +3180,18 @@ fn eval_predicate_field<'a, R: KvRead, T>(
         return Ok(Some(eval(cached.fields.get(&field).map(ValueView::Canon))?));
     }
     if let Some(raw) = ctx.raw_row_cache.get(&key) {
-        let row_ref = PackedRowRef::parse(raw)?;
-        ctx.explain.rows_scanned += 1;
+        let row_ref = match lazy_row {
+            LazyPackedRow::CachedHit(layout) => layout.bind(raw)?,
+            _ => {
+                let layout = PackedRowLayout::parse(raw)?;
+                ctx.explain.rows_scanned += 1;
+                *lazy_row = LazyPackedRow::CachedHit(layout);
+                match lazy_row {
+                    LazyPackedRow::CachedHit(layout) => layout.bind(raw)?,
+                    _ => unreachable!(),
+                }
+            }
+        };
         let val_opt = row_ref.get_field_ref(field, |fid| Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(key, fid))?))?;
         let view = val_opt.as_ref().map(|d| match d {
             DecodedFieldRef::Borrowed(vr) => ValueView::Ref(*vr),
@@ -3273,7 +3311,18 @@ fn eval_predicate_with_row<'a, R: KvRead>(
                 return Ok(eval_re(cached.fields.get(field).map(ValueView::Canon)));
             }
             if let Some(raw) = ctx.raw_row_cache.get(&key) {
-                let row_ref = PackedRowRef::parse(raw)?;
+                let row_ref = match lazy_row {
+                    LazyPackedRow::CachedHit(layout) => layout.bind(raw)?,
+                    _ => {
+                        let layout = PackedRowLayout::parse(raw)?;
+                        ctx.explain.rows_scanned += 1;
+                        *lazy_row = LazyPackedRow::CachedHit(layout);
+                        match lazy_row {
+                            LazyPackedRow::CachedHit(layout) => layout.bind(raw)?,
+                            _ => unreachable!(),
+                        }
+                    }
+                };
                 let val_opt =
                     row_ref.get_field_ref(*field, |fid| Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(key, fid))?))?;
                 let view = val_opt.as_ref().map(|d| match d {
@@ -7841,5 +7890,99 @@ mod budget_tests {
             vec![tid_a, tid_b],
             "non-counted Types fallback must record each type scan once, not twice"
         );
+    }
+
+    /// M5: `try_covering_rows` over rows with large unprojected fields must NOT populate
+    /// `raw_row_cache` with dead unprojected row bytes and starve `max_heap_bytes`.
+    #[test]
+    fn m5_covering_rows_must_not_starve_heap_budget_with_unprojected_raw_row_cache() {
+        use elmdb_engine::catalog::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
+        use elmdb_engine::commit::Engine;
+        use elmdb_projections::registry::{BuildPolicy, ProjectionRegistry};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DurabilityMode};
+        use elmdb_wire::WireOp;
+        use std::path::PathBuf;
+
+        let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+        let (eng, _) = Engine::open_with_projections(
+            SimKvStore::new(SimKvConfig::default()),
+            SimVfs::new(BootId([0x56; 16])),
+            SimClock::new(1_000),
+            PathBuf::from("/sim-m5"),
+            DurabilityMode::Unsafe,
+            Arc::clone(&reg) as _,
+        )
+        .unwrap();
+
+        let mut fields = BTreeMap::new();
+        fields.insert("score".into(), RawField { kind: RawFieldKind::Integer, optional: false, nullable: false });
+        fields.insert("body".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+        let mut indexes = BTreeMap::new();
+        indexes.insert(
+            "by_score".into(),
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["score".into()], unique: false } },
+        );
+        let mut types = BTreeMap::new();
+        types.insert("Doc".into(), RawType { fields, indexes, ..Default::default() });
+        eng.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+
+        // 120 docs each with a 3,000-byte unprojected inline `body` and an 8-byte indexed `score`.
+        // Projected output `{ score }` for 120 rows needs ~17 KiB (fits easily in 28 KiB),
+        // but if `try_covering_rows` caches unprojected `body` rows up to `max_heap_bytes / 2` (14 KiB),
+        // only 14 KiB remain for the output -> `BudgetExceeded`!
+        let ops: Vec<WireOp> = (0..120i64)
+            .map(|i| {
+                // Pseudo-random xorshift64 printable ASCII (~3,500 B, below 4 KiB blob spill
+                // threshold) so per-field zstd cannot compress it away.
+                let mut x = (i as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let body: String = (0..3500usize)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        (b'!' + (x % 90) as u8) as char
+                    })
+                    .collect();
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some(format!("doc-{i:04}")),
+                    fields: vec![
+                        ("score".into(), CanonicalValue::Int(i)),
+                        ("body".into(), CanonicalValue::String(body)),
+                    ],
+                }
+            })
+            .collect();
+        eng.execute_batch(&ops).unwrap();
+
+        let (ro, sc) = eng.begin_read_pinned().unwrap();
+        let td = sc.type_by_name("Doc").unwrap();
+        let f_score = td.field_by_name("score").unwrap().id;
+        let mut mask = FieldMask::empty();
+        mask.insert(f_score);
+
+        let plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
+                order: OrderSpec::Field { field: f_score, dir: OrderDir::Asc, locale: None },
+                after: None,
+                limit: Some(120),
+            }),
+            terminal: TerminalSpec::Rows { fields: Some(mask) },
+        });
+
+        let qe = QueryEngine::new(16);
+        let mut noop = NoopReadRecorder;
+        // Tight heap budget (20 KiB): fits 120 projected `{ score }` rows (~15 KiB),
+        // but fails with `BudgetExceeded` if `try_covering_rows` burns 10 KiB on dead `raw_row_cache`!
+        let tight = ExecBudgets { max_heap_bytes: 20 * 1024, ..ExecBudgets::default() };
+        let out = qe
+            .execute_with_dbs(&ro, eng.dbs(), &sc, &plan, tight, &mut noop, ExecMode::Optimized)
+            .expect("covering projection of 120 int fields must fit in 20 KiB without caching unprojected body bytes");
+        match out.result {
+            QueryResult::Rows(rows) => assert_eq!(rows.len(), 120),
+            other => panic!("expected Rows(120), got {other:?}"),
+        }
     }
 }

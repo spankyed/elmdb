@@ -83,11 +83,13 @@ All 5 types carry `threadId` and declare inline-capped (`<= 900 B`) covering `Va
 
 | Type | Covering Index Key | `include` Fields | Typical Entry Size | Finished Thread Scan Cost |
 | :--- | :--- | :--- | :---: | :--- |
-| `Message` | `["threadId", "timestamp"]` | metadata pick fields (+ full `text` if `<= 900 B`, else 256 B preview + `ReadFromPrimary`) | ~181–580 B (inline) | 1 range scan (`8–15` pages, 0 spills) |
+| `Message` | `["threadId", "timestamp"]` *(or `["threadId", "orderKey"]`)* | metadata pick fields (+ full `text` if `<= 900 B`, else 256 B preview + `ReadFromPrimary`) | ~181–580 B (inline) | 1 range scan (`8–15` pages, 0 spills) |
 | `Block` | `["threadId", "messageId", "idx"]` | `["type", "props"]` (omits `BLOCK_DETAILS`, capped `<= 900 B`) | ~380 B (100% inline) | 1 range scan (`13` pages, 0 spills, 0 primary gets) |
 | `BlockText` | `["threadId", "blockId", "at"]` | `["text"]` (capped `<= 900 B`) | 0 rows when finished | 1 O(log n) empty range probe (`1` page) |
 | `ToolEntry` | `["threadId", "blockId", "entryId"]` | `["entry"]` (omits `details.output`, capped `<= 900 B`) | 0 rows when finished | 1 O(log n) empty range probe (`1` page) |
 | `MessageText` | `["threadId", "messageId", "at"]` | `["text"]` (capped `<= 900 B`) | 0 rows when finished | 1 O(log n) empty range probe (`1` page) |
+
+> **Ordering note (`CONTAINS` edge `rel_key` & `relinkQueuedToEnd`):** `apack` currently relies on `CONTAINS` edge insertion order (`rel_key`) when queued messages are relinked to the end of a thread (`relinkQueuedToEnd`). Switching the thread-open query from `CONTAINS` traversal to a covering index scan on `Message` requires updating the message's sort key (`timestamp` or monotonic per-thread `orderKey`) in the same relink transaction so index order matches edge order.
 
 #### Counted Page Visits on Current `hardwood` (`34e1336`, 4 KiB pages, cold cache)
 
@@ -132,7 +134,7 @@ All counts below are **exact measured 4 KiB pages modified/appended in `hardwood
 | **Uncapped full-text covering (2,180–2,680 B, rejected)** | **+3 pages** (+12 KiB, incl. 1 spill page) | **+3 pages** (+12 KiB, rewrites spill page every fold!) | **1 page / msg** | Looks cheap in B-tree pages only because leaf holds a 30 B `Spill` pointer — actually rewrites overflow page every fold AND forces 100 overflow page reads on scan. |
 | **Uncapped full-text covering (4,500 B, rejected)** | **+5 pages** (+20 KiB, incl. 2 spill pages) | **+5 pages** (+20 KiB, rewrites 2 spill pages every fold!) | **2 pages / msg** | Unbounded spill write amplification as text grows. |
 
-Relative to a full `apack` `Message` insert (`329 pages`), the inline-capped covering index adds **+5 pages (+1.5%)** on insert and **+0 pages (+0.0%)** on streaming folds once the first 256 B / 700 B is written.
+Relative to a full `apack` `Message` insert (`329 pages`), the inline-capped covering index adds **+5 pages (+1.5%)** on insert, **+0 pages (+0.0%)** on intermediate streaming folds once the first 256 B / 700 B is written, and **+5 pages once** on the finalization commit that transitions `status` / `responseTimestamp` to finished.
 
 ### 1.5 Single-Writer Invariant & `check` Parity
 
@@ -187,7 +189,7 @@ Extracted from `apack` `default-setup`'s `apack.json`, `@apackdev/sdk`'s `sdk-en
 | `Block` | `type` | `Value` | Block filtering by type | **YES** | 1 posting/block; 0-row-read `ids()`. |
 | `Note` | `title` | `Value` | Note lookup / ordering by title | **YES** | 1 posting/note; 0-row-read `ids()` and covering `rows(['title'])`. |
 | `Note` | `linkTargets` | `Value` (multi-value) | Backlink resolution | **YES** *(opt-out available)* | Few links/note; 0-row-read backlink `.ids()`. |
-| `Note` | `search` (`text`) | `Text` | Full-text search | **NO** | Inverted postings; keep compact. |
+| `Note` | `search` (`title: 3`, `content: 1`) | `Text` | Full-text search | **NO** | Inverted postings; keep compact. |
 | `SearchIndex` | `folderId` | `Value` | Library folder -> search index lookup | **YES** | Tiny cardinality; 0-row-read `.ids()`. |
 | `IndexedDoc` | `indexId` | `Value` | `library/be/search-index/repository.ts:66,109`: `indexedDocs(indexId).ids()` | **YES** | Directly serves `.ids()` bulk delete/reconcile queries. |
 | `IndexedDoc` | `chunkKey` | `Value` | Chunk dedup / lookup | **YES** | 1 posting/chunk; 0-row-read lookup. |

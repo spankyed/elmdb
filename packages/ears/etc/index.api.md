@@ -398,6 +398,8 @@ export interface EarsDatabase {
     // (undocumented)
     queryAsync(spec: QuerySpec): Promise<QueryAnswer>;
     // (undocumented)
+    read(callback: () => unknown): unknown;
+    // (undocumented)
     readCursorRaw(name: string): RawStoredCursor | null;
     // (undocumented)
     readonly readOnly: boolean;
@@ -485,6 +487,7 @@ export interface EarsEngine {
     patch(id: string, fields: Record<string, unknown>): BatchResult;
     // (undocumented)
     readonly query: QueryRoot;
+    read<T>(fn: () => T): T;
     // (undocumented)
     restore(id: string): BatchResult;
     setCounter(name: string, value: number): void;
@@ -1077,6 +1080,8 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
     patch<TName extends EntityTypeName<TSchema>>(id: EARS.EntityId<TName>, fields: Partial<TSchema['entities'][TName]>): BatchResult;
     // (undocumented)
     readonly query: TypedQueryRoot<TSchema>;
+    // (undocumented)
+    read<T>(fn: () => T): T;
     // (undocumented)
     restore(id: EARS.EntityId<EntityTypeName<TSchema>>): BatchResult;
     // (undocumented)

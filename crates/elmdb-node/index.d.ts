@@ -63,7 +63,7 @@ export declare class Database {
    * and returns a deterministic post-commit receipt `{ value, seq, readSeq, durable }`.
    */
   transactWithReceipt(callback: () => unknown, options?: TransactOptions | undefined | null): { readonly value: unknown; readonly seq: number | null; readonly readSeq: number; readonly durable: boolean }
-  /** Returns `true` when currently inside an active `transact()`, `read()`, or `beforeCommit` unit on this handle. */
+  /** Returns `true` when currently inside an active `transact()` or `beforeCommit` write unit on this handle. */
   inUnit(): boolean
   /** Returns the newest committed sequence number in O(1) without computing full `DatabaseStats`. */
   lastCommit(): number

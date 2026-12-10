@@ -109,7 +109,9 @@ mod imp {
         HW_COUNTS.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn record_pages_read(pages: u64) {
+    #[inline(always)]
+    pub fn record_pages_read_with(f: impl FnOnce() -> u64) {
+        let pages = f();
         if pages > 0 {
             PAGES_READ.fetch_add(pages, Ordering::Relaxed);
         }
@@ -135,12 +137,12 @@ mod imp {
     #[inline(always)]
     pub fn record_hw_count() {}
     #[inline(always)]
-    pub fn record_pages_read(_pages: u64) {}
+    pub fn record_pages_read_with(_f: impl FnOnce() -> u64) {}
 }
 
 pub use imp::snapshot;
 pub(crate) use imp::{
-    record_actor_hop, record_hw_count, record_hw_get, record_hw_scan, record_pages_read, record_snapshot,
+    record_actor_hop, record_hw_count, record_hw_get, record_hw_scan, record_pages_read_with, record_snapshot,
 };
 
 /// Runs `f` and returns `(result, OpCounts delta)` observed during `f`.

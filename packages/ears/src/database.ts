@@ -88,6 +88,7 @@ export interface EarsDatabase {
   renameField(typeName: string, oldField: string, newField: string): number;
   renameRelation(oldRel: string, newRel: string): number;
   executeWireBatch(payload: Uint8Array): BatchResult;
+  read(callback: () => unknown): unknown;
   transact(callback: () => unknown, options?: TransactOptions | undefined | null): unknown;
   transactWithReceipt(
     callback: () => unknown,

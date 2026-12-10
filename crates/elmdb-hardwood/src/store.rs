@@ -74,7 +74,7 @@ pub struct HardwoodStore {
     dir: PathBuf,
     open_report: HardwoodOpenReport,
     known_replacement_epoch: Cell<u64>,
-    known_trimmed_through: Cell<Option<Seq>>,
+    known_trimmed_through: elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::Mutex<Option<Seq>>>,
     registry: elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::RwLock<SubDbRegistry>>,
     closed: Cell<bool>,
 }
@@ -102,7 +102,7 @@ elmdb_storage::locks::sync::thread_local! {
     static ACTIVE_WRITES: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
 }
 
-fn check_path_not_in_write(canonical_dir: &Path) -> Result<(), HardwoodError> {
+pub(crate) fn check_path_not_in_write(canonical_dir: &Path) -> Result<(), HardwoodError> {
     let active = ACTIVE_WRITES.with(|set| set.borrow().contains(canonical_dir));
     if active {
         return Err(HardwoodError::InvalidArgument(format!(
@@ -430,7 +430,7 @@ impl HardwoodStore {
             dir: canonical_dir,
             open_report,
             known_replacement_epoch: Cell::new(epoch),
-            known_trimmed_through: Cell::new(None),
+            known_trimmed_through: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::Mutex::new(None)),
             registry: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::RwLock::new(
                 SubDbRegistry::new(),
             )),
@@ -768,15 +768,22 @@ impl HardwoodStore {
     /// Cached highest sequence known to have fallen behind `hardwood`'s retained journal.
     #[must_use]
     pub fn known_trimmed_through(&self) -> Option<Seq> {
-        self.known_trimmed_through.get()
+        *self.known_trimmed_through.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn known_trimmed_through_handle(
+        &self,
+    ) -> elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::Mutex<Option<Seq>>> {
+        elmdb_storage::locks::sync::Arc::clone(&self.known_trimmed_through)
     }
 
     pub(crate) fn record_trimmed_through(&self, seq: Seq) {
-        let next = match self.known_trimmed_through.get() {
+        let mut guard = self.known_trimmed_through.lock().unwrap_or_else(|e| e.into_inner());
+        let next = match *guard {
             Some(cur) => cur.max(seq),
             None => seq,
         };
-        self.known_trimmed_through.set(Some(next));
+        *guard = Some(next);
     }
 
     /// Subscribes a listener invoked whenever an external (non-local, non-maintenance) commit is

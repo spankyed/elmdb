@@ -169,6 +169,7 @@ const WATCH_ERROR_POLICY: Readonly<Record<EarsErrorCode, WatchErrorPolicy>> = Ob
   DATA_REPLACED: 'transient',
   WRITE_CONFLICT: 'transient',
   CURSOR_MOVED: 'transient',
+  SNAPSHOT_EXPIRED: 'transient',
 });
 
 const INITIAL_TRANSIENT_BACKOFF_MS = 50;
