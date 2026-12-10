@@ -1029,5 +1029,48 @@ fn posting_ext_id_opt_out_rename_type_rewrite_ids_and_order_offset_counts() {
     assert!(ord_ids_after.iter().all(|id| id.starts_with("Thing-")));
     assert!(c_ord2.entity_gets <= 1, "post-rename Order ids() must read at most 1 boundary row: {c_ord2:?}");
 
+    // 5. Regression M1: reverse `skip_offset` on a maximal 511-byte `TAG_MAIN` key (1B tag + 502B payload + 8B ek)
+    //    must keep all seek keys <= 511 B and return exact results on Hardwood's counted B-tree!
+    {
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        let db2 = Database::open(dir2.path(), OpenOptions::default()).expect("open");
+        let s2: Schema = serde_json::from_value(json!({
+            "types": {
+                "Big": {
+                    "fields": { "s1": { "type": "string" }, "s2": { "type": "string" } },
+                    "indexes": { "by_s1_s2": { "kind": "value", "fields": ["s1", "s2"] } }
+                }
+            }
+        }))
+        .expect("schema");
+        db2.set_schema(&s2).expect("set_schema");
+        // 2 string columns: each takes `1B tag + len + 2B terminator`. 248 + 248 + 6 = 502B payload -> exact 511B key!
+        let p1 = "a".repeat(248);
+        let mut ops2 = Vec::new();
+        for i in 0..5u8 {
+            let p2 = format!("{}{}", "b".repeat(247), (b'a' + i) as char);
+            ops2.push(WireOp::Create {
+                type_name: "Big".into(),
+                external_id: Some(format!("big-{i}")),
+                fields: vec![
+                    ("s1".into(), CanonicalValue::String(p1.clone())),
+                    ("s2".into(), CanonicalValue::String(p2)),
+                ],
+            });
+        }
+        db2.execute_batch(&ops2).expect("seed 511B keys");
+        let q_rev_511 = spec(json!({
+            "source": { "kind": "type", "typeName": "Big" },
+            "steps": [
+                { "kind": "filter", "expr": { "op": "eq", "field": "s1", "value": p1 } },
+                { "kind": "orderSlice", "by": "field", "field": "s2", "dir": "desc", "offset": 1, "limit": 2 }
+            ],
+            "terminal": { "kind": "ids" }
+        }));
+        let ans_511 = db2.execute_query_spec(&q_rev_511, ExecBudgets::default()).expect("reverse 511B offset");
+        assert_eq!(ans_511.body, QueryAnswerBody::Ids { ids: vec!["big-3".into(), "big-2".into()] });
+        db2.close().expect("close db2");
+    }
+
     db.close().expect("close");
 }

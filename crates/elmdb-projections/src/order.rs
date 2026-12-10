@@ -275,7 +275,7 @@ pub fn scan_ordered<R: KvRead>(
     reverse: bool,
     limit: Option<usize>,
 ) -> Result<Vec<EntityKey>> {
-    let pairs = scan_ordered_with_ext_ids(txn, dbs, db, cached, field, reverse, 0, limit)?;
+    let pairs = scan_ordered_with_ext_ids(txn, dbs, db, cached, field, reverse, 0, limit, false)?;
     Ok(pairs.into_iter().map(|(k, _)| k).collect())
 }
 
@@ -283,7 +283,8 @@ pub fn scan_ordered<R: KvRead>(
 ///
 /// Uses O(log N) `KvRead::rank` + `KvRead::select` on `TAG_ORDER` when `offset > 0` and supported
 /// by the backend, backing up across any >240 B cut-key tie group that straddles `offset` so
-/// tie resolution matches a full scan identically.
+/// tie resolution matches a full scan identically. Skips UTF-8 `ext_id` allocation when
+/// `decode_ext_ids == false`.
 #[allow(clippy::too_many_arguments)]
 pub fn scan_ordered_with_ext_ids<R: KvRead>(
     txn: &R,
@@ -294,6 +295,7 @@ pub fn scan_ordered_with_ext_ids<R: KvRead>(
     reverse: bool,
     offset: u64,
     limit: Option<usize>,
+    decode_ext_ids: bool,
 ) -> Result<Vec<(EntityKey, Option<String>)>> {
     let cap = limit.unwrap_or(usize::MAX);
     if cap == 0 {
@@ -382,7 +384,7 @@ pub fn scan_ordered_with_ext_ids<R: KvRead>(
             let key = EntityKey::from_be_bytes(k[k.len() - 8..].try_into().expect("8"));
             let cut = k[k.len() - 9] != 0;
             let prefix = k[1..k.len() - 9].to_vec();
-            let ext_id = decode_optional_ext_id(&v)?;
+            let ext_id = if decode_ext_ids { decode_optional_ext_id(&v)? } else { None };
             raw_entries.push(Entry { prefix, cut, key, ext_id });
             // Stop once we have `want_total` entries and the next entry cannot tie with `raw_entries[want_total - 1]` on a cut prefix.
             if raw_entries.len() == want_total && !cut {
@@ -453,7 +455,7 @@ pub fn scan_missing_keys<R: KvRead>(
     reverse: bool,
     limit: Option<usize>,
 ) -> Result<Vec<EntityKey>> {
-    let pairs = scan_missing_keys_with_ext_ids(txn, db, cached, reverse, 0, limit)?;
+    let pairs = scan_missing_keys_with_ext_ids(txn, db, cached, reverse, 0, limit, false)?;
     Ok(pairs.into_iter().map(|(k, _)| k).collect())
 }
 
@@ -466,6 +468,7 @@ pub fn scan_missing_keys_with_ext_ids<R: KvRead>(
     reverse: bool,
     offset: u64,
     limit: Option<usize>,
+    decode_ext_ids: bool,
 ) -> Result<Vec<(EntityKey, Option<String>)>> {
     let cap = limit.unwrap_or(usize::MAX);
     if cap == 0 {
@@ -512,7 +515,7 @@ pub fn scan_missing_keys_with_ext_ids<R: KvRead>(
             skip_cursor -= 1;
         } else {
             let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
-            let ext_id = decode_optional_ext_id(&v)?;
+            let ext_id = if decode_ext_ids { decode_optional_ext_id(&v)? } else { None };
             out.push((ek, ext_id));
             if out.len() >= cap {
                 break;

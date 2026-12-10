@@ -465,7 +465,7 @@ pub(crate) fn find_ready_order_index_with_meta<'a, R: KvRead>(
         if def.type_id != type_id {
             continue;
         }
-        if let IndexKind::Order { field: f, locale: loc, store_ext_id: true } = &def.kind
+        if let IndexKind::Order { field: f, locale: loc, .. } = &def.kind
             && *f == field
             && loc == locale
             && is_index_ready_cached(txn, dbs, meta, def.id)?
@@ -829,6 +829,12 @@ fn any_index_not_ready_for_type<R: KvRead>(
     Ok(false)
 }
 
+/// Returns `true` when `after` imposes no pagination boundary (`None` or `Some(Cursor::Offset(0))`).
+#[inline]
+pub(crate) fn is_no_after(after: Option<&Cursor>) -> bool {
+    after.is_none() || matches!(after, Some(Cursor::Offset(0)))
+}
+
 /// Single authoritative ordering planner shared by `compute_strategy` (`PlanCache`) and
 /// `exec.rs::eval_order_slice` (for nested or uncached `OrderSlice` nodes).
 #[allow(clippy::too_many_arguments)]
@@ -918,7 +924,7 @@ pub(crate) fn plan_order_slice<R: KvRead>(
     let top_k_heap = !has_nonzero_offset && limit.is_some_and(|l| l <= TOP_K_HEAP_THRESHOLD as u64);
 
     // 4. Push `limit` into `LogicalNode::Score` for `OrderSpec::Score(Desc)` with no cursor.
-    if after.is_none()
+    if is_no_after(after)
         && matches!(order, OrderSpec::Score(OrderDir::Desc))
         && matches!(input, LogicalNode::Score { .. })
     {

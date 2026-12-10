@@ -1161,8 +1161,11 @@ pub fn compute_compound_bounds(eq_prefix: &[&CanonicalValue], trailing: Trailing
 pub struct ValueIndexChunkCursor {
     start_inc: Vec<u8>,
     end_exc: Vec<u8>,
+    /// Optional exact initial seek key set by `skip_offset` (`<= 511 B` even in reverse mode).
+    start_override: Option<Vec<u8>>,
     reverse: bool,
     started: bool,
+    has_yielded: bool,
     done: bool,
     last_key: Vec<u8>,
 }
@@ -1170,7 +1173,16 @@ pub struct ValueIndexChunkCursor {
 impl ValueIndexChunkCursor {
     pub fn new(start_inc: Vec<u8>, end_exc: Vec<u8>, reverse: bool) -> Self {
         let done = start_inc >= end_exc;
-        Self { start_inc, end_exc, reverse, started: false, done, last_key: Vec::new() }
+        Self {
+            start_inc,
+            end_exc,
+            start_override: None,
+            reverse,
+            started: false,
+            has_yielded: false,
+            done,
+            last_key: Vec::new(),
+        }
     }
 
     /// Creates a cursor over the full `TAG_MAIN` partition strictly after `(enc_val, after_key)`
@@ -1198,7 +1210,7 @@ impl ValueIndexChunkCursor {
 
     /// Returns `(EntityKey, encoded_payload)` for the most recently yielded `TAG_MAIN` entry, if any.
     pub fn last_entry(&self) -> Option<(EntityKey, &[u8])> {
-        if self.last_key.len() < 10 || self.last_key[0] != TAG_MAIN {
+        if !self.has_yielded || self.last_key.len() < 10 || self.last_key[0] != TAG_MAIN {
             return None;
         }
         let split = self.last_key.len() - 8;
@@ -1229,15 +1241,9 @@ impl ValueIndexChunkCursor {
                 self.done = true;
                 return Ok(());
             }
-            if !self.reverse {
-                self.start_inc = k_owned;
-            } else {
-                // Make `k_owned` the inclusive upper bound by setting `end_exc = k_owned || 0x00`.
-                let mut end = Vec::with_capacity(k_owned.len() + 1);
-                end.extend_from_slice(&k_owned);
-                end.push(0x00);
-                self.end_exc = end;
-            }
+            // Store the exact selected key (<= 511 B) rather than extending `end_exc` with `0x00`
+            // so initial `seek_ge` never exceeds LMDB/SimKvStore's 511-byte key ceiling.
+            self.start_override = Some(k_owned);
             return Ok(());
         }
 
@@ -1253,6 +1259,9 @@ impl ValueIndexChunkCursor {
             }
             remaining -= got as u64;
         }
+        // Skipped entries were never yielded to the caller; keep `last_entry() == None` until a
+        // post-offset entry is pulled (matching the `rank`/`select` fast path identically).
+        self.has_yielded = false;
         Ok(())
     }
 
@@ -1266,7 +1275,9 @@ impl ValueIndexChunkCursor {
         let mut cur = txn.cursor(db)?;
         let mut step = if !self.started {
             self.started = true;
-            if !self.reverse {
+            if let Some(ref start_k) = self.start_override {
+                cur.seek_ge(start_k)?
+            } else if !self.reverse {
                 cur.seek_ge(&self.start_inc)?
             } else {
                 match cur.seek_ge(&self.end_exc)? {
@@ -1296,6 +1307,7 @@ impl ValueIndexChunkCursor {
             on_entry(ek, payload, &v)?;
             self.last_key.clear();
             self.last_key.extend_from_slice(&k);
+            self.has_yielded = true;
             count += 1;
             if count >= demand {
                 return Ok(count);
@@ -1540,6 +1552,7 @@ where
                 if seek_key.as_slice() > k.as_ref() {
                     step = cur.seek_ge(&seek_key)?;
                 } else {
+                    last_skip = true;
                     step = cur.next()?;
                 }
             }
@@ -1905,6 +1918,23 @@ mod phase2_unit_tests {
         assert_eq!(kout, vec![EntityKey(998), EntityKey(999), EntityKey(1), EntityKey(2), EntityKey(3)]);
         assert_eq!(kcur.next_keys(&ro, db, 4, &mut kout).unwrap(), 0);
         assert!(kcur.is_done());
+
+        // Regression M2: fallback `skip_offset` must leave `last_entry() == None` until a post-offset
+        // entry is actually yielded (matching the `rank`/`select` fast path identically).
+        let mut scur = ValueIndexChunkCursor::new(vec![TAG_MAIN], vec![TAG_MAIN + 1], false);
+        scur.skip_offset(&ro, db, 3).unwrap();
+        assert_eq!(scur.last_entry(), None, "skipped entries must not appear as last_entry()");
+        let mut sout = Vec::new();
+        assert_eq!(scur.next_keys(&ro, db, 4, &mut sout).unwrap(), 0);
+        assert_eq!(scur.last_entry(), None);
+
+        let mut scur2 = ValueIndexChunkCursor::new(vec![TAG_MAIN], vec![TAG_MAIN + 1], true);
+        scur2.skip_offset(&ro, db, 1).unwrap();
+        assert_eq!(scur2.last_entry(), None);
+        let mut sout2 = Vec::new();
+        assert_eq!(scur2.next_keys(&ro, db, 1, &mut sout2).unwrap(), 1);
+        assert_eq!(sout2, vec![EntityKey(2)]);
+        assert_eq!(scur2.last_entry().map(|(ek, _)| ek), Some(EntityKey(2)));
     }
 
     #[test]

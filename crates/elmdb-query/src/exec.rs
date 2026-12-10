@@ -44,7 +44,7 @@ use crate::optimizer::optimize_plan;
 use crate::optimizer::{
     CompoundIndexMatch, CompoundMatchOutcome, ExplainPlan, SnapshotMetaCache, extract_regex_trigrams,
     find_best_compound_value_index_with_meta, find_ready_trigram_index_with_meta, find_ready_value_index_with_meta,
-    flatten_and, is_index_ready_cached, leapfrog_intersect, match_compound_value_index_def,
+    flatten_and, is_index_ready_cached, is_no_after, leapfrog_intersect, match_compound_value_index_def,
     match_compound_value_index_def_outcome, optimize_plan_with_meta, plan_order_slice,
 };
 
@@ -230,10 +230,10 @@ enum StreamOp {
         db: SubDbHandle,
         cursor: Box<ValueIndexChunkCursor>,
         tmp: Vec<(EntityKey, Option<String>)>,
-        /// Optional `(column_index, decode_hint)` for the order field when this stream directly
-        /// drives an `OrderSlice`, so `compute_next_cursor` decodes the boundary value from the
-        /// index key with zero primary-row reads.
-        order_col: Option<(usize, ValueDecodeHint)>,
+        /// Optional `(field_id, column_index, decode_hint)` for the order field when this stream
+        /// directly drives an `OrderSlice`, so `compute_next_cursor` decodes the boundary value
+        /// from the index key with zero primary-row reads without risking cross-field mismatch.
+        order_col: Option<(FieldId, usize, ValueDecodeHint)>,
     },
     Filter {
         input: Box<StreamOp>,
@@ -385,11 +385,11 @@ impl StreamOp {
                     ctx.record_resolved_ext_id(ek, ext_id);
                     out.push(ek, 0.0);
                 }
-                if let Some((col_idx, hint)) = *order_col
+                if let Some((field_id, col_idx, hint)) = *order_col
                     && let Some((last_ek, payload)) = cursor.last_entry()
                     && let Some(val) = value::decode_compound_column(payload, col_idx, hint)?
                 {
-                    ctx.last_cursor_field_value = Some((last_ek, val));
+                    ctx.last_cursor_field_value = Some((last_ek, field_id, val));
                 }
                 ctx.explain.batches_pulled += 1;
                 Ok(true)
@@ -505,12 +505,13 @@ struct ExecCtx<'a, R: KvRead> {
     row_cache: FxHashMap<EntityKey, PackedRow>,
     raw_row_cache: FxHashMap<EntityKey, Vec<u8>>,
     resolved_ext_ids: FxHashMap<EntityKey, String>,
+    resolved_ext_ids_bytes: usize,
     collect_ext_ids: bool,
     cache_raw_rows: bool,
     regex_cache: FxHashMap<String, Regex>,
     force_unoptimized: bool,
     last_emitted_pair: Option<(EntityKey, f64)>,
-    last_cursor_field_value: Option<(EntityKey, CanonicalValue)>,
+    last_cursor_field_value: Option<(EntityKey, FieldId, CanonicalValue)>,
 }
 
 impl<'a, R: KvRead> ExecCtx<'a, R> {
@@ -609,9 +610,11 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
         find_ready_trigram_index_with_meta(self.txn, &self.dbs, self.meta_cache, self.schema, type_id, field)
     }
 
-    /// Records an `ext_id` read directly from an index posting (`store_ext_id: true`) within the
-    /// query's bounded heap budget so boundary materialization skips primary-row lookups.
+    /// Records an `ext_id` read directly from an index posting (`store_ext_id: true`) under its
+    /// own modest opportunistic memory cap (never starving operator `heap_used` / `max_heap_bytes`).
     fn record_resolved_ext_id(&mut self, key: EntityKey, ext_id: Option<String>) {
+        const MAX_RESOLVED_EXT_IDS_ENTRIES: usize = 16_384;
+        const MAX_RESOLVED_EXT_IDS_BYTES: usize = 256 * 1024;
         if !self.collect_ext_ids {
             return;
         }
@@ -622,10 +625,11 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
             return;
         }
         let approx = s.len().saturating_add(48);
-        if self.resolved_ext_ids.len() < 16_384
-            && self.heap_used.saturating_add(approx) <= self.budgets.max_heap_bytes / 2
+        let cap_bytes = MAX_RESOLVED_EXT_IDS_BYTES.min(self.budgets.max_heap_bytes / 4);
+        if self.resolved_ext_ids.len() < MAX_RESOLVED_EXT_IDS_ENTRIES
+            && self.resolved_ext_ids_bytes.saturating_add(approx) <= cap_bytes
         {
-            self.heap_used = self.heap_used.saturating_add(approx);
+            self.resolved_ext_ids_bytes = self.resolved_ext_ids_bytes.saturating_add(approx);
             self.resolved_ext_ids.insert(key, s);
         }
     }
@@ -812,7 +816,10 @@ fn plan_benefits_from_ext_ids(root: &LogicalNode) -> bool {
     matches!(
         root,
         LogicalNode::Terminal {
-            terminal: TerminalSpec::Ids | TerminalSpec::Rows { .. } | TerminalSpec::Hits { .. },
+            terminal: TerminalSpec::Ids
+                | TerminalSpec::Hits { .. }
+                | TerminalSpec::GroupBy { counts_only: false, .. }
+                | TerminalSpec::Degrees { .. },
             ..
         }
     )
@@ -1093,6 +1100,7 @@ impl QueryEngine {
             row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
             resolved_ext_ids: FxHashMap::default(),
+            resolved_ext_ids_bytes: 0,
             collect_ext_ids: plan_benefits_from_ext_ids(&plan.root),
             cache_raw_rows: plan_benefits_from_raw_cache(&plan.root),
             regex_cache,
@@ -1211,7 +1219,7 @@ fn compute_next_cursor<R: KvRead>(ctx: &mut ExecCtx<'_, R>, root: &LogicalNode) 
         OrderSpec::Score(_) => Ok(last_score.is_finite().then_some(Cursor::Score { score: last_score, key: last_key })),
         OrderSpec::Field { field, .. } => {
             let val = match ctx.last_cursor_field_value.take() {
-                Some((k, v)) if k == last_key => v,
+                Some((k, f, v)) if k == last_key && f == *field => v,
                 _ => ctx.read_field(last_key, *field)?.flatten().unwrap_or(CanonicalValue::Null),
             };
             Ok(Some(Cursor::Field { value: val, key: last_key }))
@@ -2060,7 +2068,7 @@ fn try_covering_rows<R: KvRead>(
     if let (Some(of), Some(last)) = (order_field, rows.last())
         && let Some(val) = last.fields.get(&of)
     {
-        ctx.last_cursor_field_value = Some((last.key, val.clone()));
+        ctx.last_cursor_field_value = Some((last.key, of, val.clone()));
     }
     if defer_topk_record {
         if rows.len() == cap
@@ -2270,9 +2278,9 @@ fn eval_terminal<R: KvRead>(
                         if let Some(of) = cursor_order_field {
                             if fields.as_ref().is_none_or(|fm| fm.contains(of)) {
                                 ctx.last_cursor_field_value =
-                                    Some((ek, proj_fields.get(&of).cloned().unwrap_or(CanonicalValue::Null)));
+                                    Some((ek, of, proj_fields.get(&of).cloned().unwrap_or(CanonicalValue::Null)));
                             } else {
-                                ctx.last_cursor_field_value = unprojected_cursor_val.map(|v| (ek, v));
+                                ctx.last_cursor_field_value = unprojected_cursor_val.map(|v| (ek, of, v));
                             }
                         }
                         rows.push(ProjectedRow {
@@ -4975,7 +4983,7 @@ fn bind_order_plan<'a, R: KvRead>(
             Ok(fallback)
         }
         OrderPlan::ScoreLimit { top_k_heap } => {
-            if after.is_none()
+            if is_no_after(after)
                 && matches!(order, OrderSpec::Score(OrderDir::Desc))
                 && matches!(input, LogicalNode::Score { .. })
             {
@@ -5008,7 +5016,7 @@ fn try_bind_filtered_value_order<'a, R: KvRead>(
     after: Option<&Cursor>,
     limit: Option<u64>,
 ) -> Result<Option<BoundOrderPlan<'a>>> {
-    if after.is_some() {
+    if !is_no_after(after) {
         return Ok(None);
     }
     let Some(lim) = limit.filter(|&l| l > 0) else {
@@ -5149,14 +5157,25 @@ fn eval_order_slice<R: KvRead>(
         // Fast path #0: Direct `TAG_TYPE_LIVE` / `TAG_TYPE_LIST` scan (and O(log N) rank/select offset).
         BoundOrderPlan::TypeKeyOrder { type_id, include_trashed, after_key, reverse, offset } => {
             if offset > 0 || reverse {
-                if let Some(keys) = scan_live_type_keys_by_offset(ctx.txn, &ctx.dbs, type_id, reverse, offset, cap)? {
-                    ctx.recorder.record_type_scan(type_id);
-                    ctx.explain.pushed_filters.push("TypeKeyOrder".to_string());
-                    ctx.charge_heap(keys.len().saturating_mul(16))?;
-                    return Ok(StreamOp::from_vec(keys.into_iter().map(|k| (k, 0.0)).collect()));
+                ctx.check_cancel()?;
+                if let Some(total) = count_type_keys(ctx.txn, &ctx.dbs, type_id, false)? {
+                    let expected = total.saturating_sub(offset).min(cap as u64);
+                    let charge = usize::try_from(expected).unwrap_or(usize::MAX).saturating_mul(16);
+                    ctx.charge_heap(charge)?;
+                    if expected == 0 {
+                        ctx.recorder.record_type_scan(type_id);
+                        ctx.explain.pushed_filters.push("TypeKeyOrder".to_string());
+                        return Ok(StreamOp::empty());
+                    }
+                    if let Some(keys) = scan_live_type_keys_by_offset(ctx.txn, &ctx.dbs, type_id, reverse, offset, cap)?
+                    {
+                        ctx.recorder.record_type_scan(type_id);
+                        ctx.explain.pushed_filters.push("TypeKeyOrder".to_string());
+                        return Ok(StreamOp::from_vec(keys.into_iter().map(|k| (k, 0.0)).collect()));
+                    }
                 }
-                // Backend without counted B-tree: fall back to FullSort.
-                (None, false)
+                // Backend without counted B-tree: fall back to TopKHeap (when offset == 0 & small limit) or FullSort.
+                (None, offset == 0 && cap <= TOP_K_HEAP_THRESHOLD)
             } else {
                 ctx.recorder.record_type_scan(type_id);
                 ctx.explain.pushed_filters.push("TypeKeyOrder".to_string());
@@ -5177,6 +5196,7 @@ fn eval_order_slice<R: KvRead>(
             // Record BOTH TAG_ORDER (0x01) and TAG_MISSING (0x02)!
             ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x03]);
             // Missing/Null sorts first in Asc (`type_rank(Null) == 0`) and last in Desc!
+            let decode_ext = ctx.collect_ext_ids;
             let mut pairs: Vec<(EntityKey, Option<String>)> = Vec::new();
             if !reverse {
                 if offset > 0 {
@@ -5191,6 +5211,7 @@ fn eval_order_slice<R: KvRead>(
                             false,
                             offset - missing_cnt,
                             Some(cap),
+                            decode_ext,
                         )?);
                     } else {
                         pairs.extend(order::scan_missing_keys_with_ext_ids(
@@ -5200,6 +5221,7 @@ fn eval_order_slice<R: KvRead>(
                             false,
                             offset,
                             Some(cap),
+                            decode_ext,
                         )?);
                         let rem = cap.saturating_sub(pairs.len());
                         pairs.extend(order::scan_ordered_with_ext_ids(
@@ -5211,10 +5233,19 @@ fn eval_order_slice<R: KvRead>(
                             false,
                             0,
                             Some(rem),
+                            decode_ext,
                         )?);
                     }
                 } else {
-                    pairs.extend(order::scan_missing_keys_with_ext_ids(ctx.txn, db, &collator, false, 0, Some(cap))?);
+                    pairs.extend(order::scan_missing_keys_with_ext_ids(
+                        ctx.txn,
+                        db,
+                        &collator,
+                        false,
+                        0,
+                        Some(cap),
+                        decode_ext,
+                    )?);
                     let rem = cap.saturating_sub(pairs.len());
                     pairs.extend(order::scan_ordered_with_ext_ids(
                         ctx.txn,
@@ -5225,6 +5256,7 @@ fn eval_order_slice<R: KvRead>(
                         false,
                         0,
                         Some(rem),
+                        decode_ext,
                     )?);
                 }
             } else if offset > 0 {
@@ -5237,6 +5269,7 @@ fn eval_order_slice<R: KvRead>(
                         true,
                         offset - order_cnt,
                         Some(cap),
+                        decode_ext,
                     )?);
                 } else {
                     pairs.extend(order::scan_ordered_with_ext_ids(
@@ -5248,9 +5281,18 @@ fn eval_order_slice<R: KvRead>(
                         true,
                         offset,
                         Some(cap),
+                        decode_ext,
                     )?);
                     let rem = cap.saturating_sub(pairs.len());
-                    pairs.extend(order::scan_missing_keys_with_ext_ids(ctx.txn, db, &collator, true, 0, Some(rem))?);
+                    pairs.extend(order::scan_missing_keys_with_ext_ids(
+                        ctx.txn,
+                        db,
+                        &collator,
+                        true,
+                        0,
+                        Some(rem),
+                        decode_ext,
+                    )?);
                 }
             } else {
                 pairs.extend(order::scan_ordered_with_ext_ids(
@@ -5262,9 +5304,18 @@ fn eval_order_slice<R: KvRead>(
                     true,
                     0,
                     Some(cap),
+                    decode_ext,
                 )?);
                 let rem = cap.saturating_sub(pairs.len());
-                pairs.extend(order::scan_missing_keys_with_ext_ids(ctx.txn, db, &collator, true, 0, Some(rem))?);
+                pairs.extend(order::scan_missing_keys_with_ext_ids(
+                    ctx.txn,
+                    db,
+                    &collator,
+                    true,
+                    0,
+                    Some(rem),
+                    decode_ext,
+                )?);
             }
             ctx.charge_heap(pairs.len().saturating_mul(16))?;
             let mut out = Vec::with_capacity(pairs.len());
@@ -5282,7 +5333,7 @@ fn eval_order_slice<R: KvRead>(
                 .type_by_id(type_id)
                 .and_then(|td| td.field_by_id(field))
                 .and_then(|fd| field_decode_hint(&fd.kind))
-                .map(|hint| (0usize, hint));
+                .map(|hint| (field, 0usize, hint));
             if offset == 0 && !ctx.recorder.is_noop() && cap <= TOP_K_HEAP_THRESHOLD {
                 let mut cur = ValueIndexChunkCursor::new(vec![0x01], vec![0x02], reverse);
                 let mut keys = Vec::with_capacity(cap.min(BATCH_SIZE));
@@ -5303,18 +5354,18 @@ fn eval_order_slice<R: KvRead>(
                         keys.push(ek);
                     }
                 }
-                if let Some((col_idx, hint)) = order_col
+                if let Some((field_id, col_idx, hint)) = order_col
                     && let Some((last_ek, payload)) = cur.last_entry()
                     && let Some(val) = value::decode_compound_column(payload, col_idx, hint)?
                 {
-                    ctx.last_cursor_field_value = Some((last_ek, val));
+                    ctx.last_cursor_field_value = Some((last_ek, field_id, val));
                 }
                 ctx.charge_heap(keys.len().saturating_mul(16))?;
                 if keys.len() == cap
                     && let Some(&boundary_key) = keys.last()
                 {
                     let boundary_val = match &ctx.last_cursor_field_value {
-                        Some((k, v)) if *k == boundary_key => v.clone(),
+                        Some((k, f, v)) if *k == boundary_key && *f == field => v.clone(),
                         _ => ctx.read_field(boundary_key, field)?.flatten().unwrap_or(CanonicalValue::Null),
                     };
                     ctx.recorder.record_topk_watermark(type_id, field, dir, &boundary_val, boundary_key);
@@ -5343,7 +5394,7 @@ fn eval_order_slice<R: KvRead>(
                 .type_by_id(type_id)
                 .and_then(|td| td.field_by_id(field))
                 .and_then(|fd| field_decode_hint(&fd.kind))
-                .map(|hint| (0usize, hint));
+                .map(|hint| (field, 0usize, hint));
             let stream = StreamOp::ValueIndex {
                 db,
                 cursor: Box::new(ValueIndexChunkCursor::new_after_value(&enc_val, after_key, reverse)),
@@ -5373,7 +5424,7 @@ fn eval_order_slice<R: KvRead>(
                         .type_by_id(type_id)
                         .and_then(|td| td.field_by_id(field))
                         .and_then(|fd| field_decode_hint(&fd.kind))
-                        .map(|hint| (col_idx, hint))
+                        .map(|hint| (field, col_idx, hint))
                 })
             } else {
                 None
@@ -6091,6 +6142,7 @@ mod budget_tests {
             row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
             resolved_ext_ids: FxHashMap::default(),
+            resolved_ext_ids_bytes: 0,
             collect_ext_ids: false,
             cache_raw_rows: false,
             regex_cache: FxHashMap::default(),
@@ -6290,6 +6342,7 @@ mod budget_tests {
             row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
             resolved_ext_ids: FxHashMap::default(),
+            resolved_ext_ids_bytes: 0,
             collect_ext_ids: false,
             cache_raw_rows: false,
             regex_cache: FxHashMap::default(),
@@ -8026,6 +8079,7 @@ mod budget_tests {
             row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
             resolved_ext_ids: FxHashMap::default(),
+            resolved_ext_ids_bytes: 0,
             collect_ext_ids: false,
             cache_raw_rows: false,
             regex_cache: FxHashMap::default(),
@@ -8548,6 +8602,7 @@ mod budget_tests {
             row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
             resolved_ext_ids: FxHashMap::default(),
+            resolved_ext_ids_bytes: 0,
             collect_ext_ids: false,
             cache_raw_rows: true,
             regex_cache: FxHashMap::default(),

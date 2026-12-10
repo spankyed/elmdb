@@ -2464,6 +2464,12 @@ fn decode_opaque_cursor(token: &str, expected_plan_hash: &[u8; 16], expected_ord
             }
             Ok(Cursor::Field { value, key })
         }
+        (CURSOR_KIND_OFFSET, _) => {
+            if raw.len() != 25 {
+                return Err(ElmdbError::new(ErrorCode::InvalidArgument, "corrupt offset cursor length"));
+            }
+            Ok(Cursor::Offset(key.0))
+        }
         _ => Err(ElmdbError::new(ErrorCode::InvalidArgument, "opaque cursor kind does not match OrderSlice")),
     }
 }
@@ -3016,6 +3022,8 @@ mod stack3_protocol_tests {
             decode_opaque_cursor(&t_f, &h_f, &ord_f).unwrap(),
             Cursor::Field { value: CanonicalValue::String("hi".into()), key: EntityKey(3) }
         );
+        let t_off = encode_opaque_cursor(&h_f, &Cursor::Offset(123));
+        assert_eq!(decode_opaque_cursor(&t_off, &h_f, &ord_f).unwrap(), Cursor::Offset(123));
 
         // Malformed prefix, odd hex, bad hi/lo hex, truncated (<25B), wrong plan hash, wrong len, NaN score, corrupt field, trailing bytes, kind mismatch!
         assert!(decode_opaque_cursor("bad:00", &h_ek, &ord_ek).is_err());

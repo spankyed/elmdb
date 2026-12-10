@@ -1355,4 +1355,72 @@ fn step4_offset_pagination_and_covering_keyset_equivalence() {
         });
         assert_equiv(&p_keyset, &format!("covering keyset {dir:?}"));
     }
+
+    // Regression H2: nested `OrderSlice(field: rank) -> OrderSlice(field: cat) -> Ids` must emit
+    // `next_cursor` carrying outer field `cat`'s value, NEVER inner field `rank`'s value!
+    let p_nested = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
+                order: OrderSpec::Field { field: f_rank, dir: OrderDir::Asc, locale: None },
+                after: None,
+                limit: Some(5),
+            }),
+            order: OrderSpec::Field { field: f_cat, dir: OrderDir::Desc, locale: None },
+            after: None,
+            limit: Some(5),
+        }),
+        terminal: TerminalSpec::Ids,
+    });
+    assert_equiv(&p_nested, "H2 nested OrderSlice outer field cursor");
+
+    // Regression H1: `Order` index with `store_ext_id: false` must still be selected by optimizer
+    // (`explain.order_pushdown == Some("ord_title_no_ext")`) and match ForceUnoptimizedScan!
+    {
+        let mut s2 = schema.clone();
+        s2.types.get_mut("Doc").unwrap().indexes.clear();
+        s2.types.get_mut("Doc").unwrap().indexes.insert(
+            "ord_title_no_ext".into(),
+            RawIndex { kind: RawIndexKind::Order { field: "title".into(), locale: "en".into(), store_ext_id: false } },
+        );
+        let store2 = SimKvStore::new(SimKvConfig::default());
+        let vfs2 = SimVfs::new(BootId([0x45; 16]));
+        let reg2 = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+        let (eng2, _) = Engine::open_with_options(
+            store2,
+            vfs2,
+            SimClock::default(),
+            "/step4_h1_order_no_ext",
+            DurabilityMode::Unsafe,
+            reg2.clone() as _,
+            false,
+        )
+        .unwrap();
+        eng2.set_schema(&s2).unwrap();
+        eng2.execute_batch(&ops).unwrap();
+        assert!(reg2.check(&eng2, None).unwrap().is_ok());
+        let td2 = eng2.schema().type_by_name("Doc").unwrap().clone();
+        let f_title2 = td2.field_by_name("title").unwrap().id;
+        let p_ord_no_ext = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td2.id, include_trashed: false })),
+                order: OrderSpec::Field { field: f_title2, dir: OrderDir::Asc, locale: Some("en".into()) },
+                after: None,
+                limit: Some(10),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let qe2 = QueryEngine::default();
+        let opt = qe2.execute_with_mode(&eng2, &p_ord_no_ext, ExecBudgets::default(), ExecMode::Optimized).unwrap();
+        let ref_ = qe2
+            .execute_with_mode(&eng2, &p_ord_no_ext, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
+            .unwrap();
+        assert_eq!(opt.result, ref_.result);
+        assert_eq!(
+            opt.explain.order_pushdown.as_deref(),
+            Some("ord_title_no_ext"),
+            "storeExtId:false Order index must still push down order"
+        );
+        assert!(opt.resolved_ext_ids.is_empty(), "storeExtId:false must not populate resolved_ext_ids");
+    }
 }
