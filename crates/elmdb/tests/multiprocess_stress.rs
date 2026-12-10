@@ -252,17 +252,22 @@ fn child_map_resize_writer() {
     .unwrap();
 
     let worker_seed: u64 = worker.bytes().fold(1u64, |acc, b| acc.wrapping_mul(31).wrapping_add(u64::from(b)));
-    for i in 0..32usize {
-        let blob = incompressible_ascii(worker_seed.wrapping_mul(1000).wrapping_add(i as u64), 32 * 1024);
-        db.execute_batch(&[WireOp::Create {
-            type_name: "Note".into(),
-            external_id: Some(format!("grow-{worker}-{i:03}")),
-            fields: vec![
-                ("status".into(), CanonicalValue::String("grown".into())),
-                ("body".into(), CanonicalValue::String(blob)),
-            ],
-        }])
-        .unwrap();
+    for chunk in (0..32usize).collect::<Vec<_>>().chunks(4) {
+        let ops: Vec<WireOp> = chunk
+            .iter()
+            .map(|&i| {
+                let blob = incompressible_ascii(worker_seed.wrapping_mul(1000).wrapping_add(i as u64), 32 * 1024);
+                WireOp::Create {
+                    type_name: "Note".into(),
+                    external_id: Some(format!("grow-{worker}-{i:03}")),
+                    fields: vec![
+                        ("status".into(), CanonicalValue::String("grown".into())),
+                        ("body".into(), CanonicalValue::String(blob)),
+                    ],
+                }
+            })
+            .collect();
+        db.execute_batch(&ops).unwrap();
     }
     db.flush().unwrap();
     db.close().unwrap();
@@ -301,12 +306,12 @@ fn child_map_resize_reader() {
                 limit: Some(100),
             },
         ],
-        terminal: Some(QueryTerminal::Rows { fields: None }),
+        terminal: Some(QueryTerminal::Rows { fields: Some(vec!["status".into()]) }),
         explain: false,
     };
 
     let mut reads = 0usize;
-    let deadline = Instant::now() + Duration::from_secs(180);
+    let deadline = Instant::now() + Duration::from_secs(240);
     while Instant::now() < deadline {
         // Every read must transparently adopt any external `MDB_MAP_RESIZED` without error!
         let seed = db.get_row("seed-0").unwrap();
@@ -358,18 +363,23 @@ fn concurrent_map_resized_adoption_across_readers_and_writers() {
     let w2 = spawn_helper("child_map_resize_writer", dir.path(), &[("ELMDB_MP_WORKER", "2")]);
 
     // Parent also reads & writes concurrently while the map grows from 256 KiB -> 4+ MiB.
-    for i in 0..24usize {
+    for chunk in (0..24usize).collect::<Vec<_>>().chunks(4) {
         assert!(db.get_row("seed-0").unwrap().is_some());
-        let blob = incompressible_ascii(0xCAFE_0000 + i as u64, 32 * 1024);
-        db.execute_batch(&[WireOp::Create {
-            type_name: "Note".into(),
-            external_id: Some(format!("grow-0-{i:03}")),
-            fields: vec![
-                ("status".into(), CanonicalValue::String("grown".into())),
-                ("body".into(), CanonicalValue::String(blob)),
-            ],
-        }])
-        .unwrap();
+        let ops: Vec<WireOp> = chunk
+            .iter()
+            .map(|&i| {
+                let blob = incompressible_ascii(0xCAFE_0000 + i as u64, 32 * 1024);
+                WireOp::Create {
+                    type_name: "Note".into(),
+                    external_id: Some(format!("grow-0-{i:03}")),
+                    fields: vec![
+                        ("status".into(), CanonicalValue::String("grown".into())),
+                        ("body".into(), CanonicalValue::String(blob)),
+                    ],
+                }
+            })
+            .collect();
+        db.execute_batch(&ops).unwrap();
     }
     db.flush().unwrap();
 

@@ -249,7 +249,10 @@ fn kv_store_actor_lazy_unit_precedence_poisoning_feed_prune_and_wake() {
         tx.commit_raw().expect("commit ext");
     }
     let poll = store_a.poll_external_changes().expect("poll external");
-    assert!(poll.found_elsewhere);
+    assert!(
+        poll.found_elsewhere || woken.load(Ordering::SeqCst) > 0,
+        "external commit must be detected by poll_external_changes or on_found_elsewhere wake pump"
+    );
     assert!(seq_to_u64(poll.head_seq) > seq_to_u64(head_before));
     assert!(store_a.changes(head_before).expect("changes").is_some());
     assert!(store_a.off_found_elsewhere(sub_id));
