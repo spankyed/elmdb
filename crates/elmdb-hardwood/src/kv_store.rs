@@ -1883,15 +1883,30 @@ fn try_with_actor_reads<R>(
     Some(ACTIVE_ACTOR_READS.with(f))
 }
 
-fn release_active_actor_read(scope: LockScopeId) {
+fn release_active_actor_read(scope: LockScopeId) -> Option<bool> {
+    try_with_actor_reads(|map| {
+        let Ok(mut map) = map.try_borrow_mut() else {
+            return None;
+        };
+        let entry = map.get_mut(&scope)?;
+        entry.depth = entry.depth.saturating_sub(1);
+        if entry.depth == 0 {
+            map.remove(&scope);
+            Some(true)
+        } else {
+            Some(false)
+        }
+    })
+    .flatten()
+}
+
+fn end_active_actor_read_for_shutdown(scope: LockScopeId) {
     let _ = try_with_actor_reads(|map| {
         if let Ok(mut map) = map.try_borrow_mut()
-            && let Some(entry) = map.get_mut(&scope)
+            && let Some(entry) = map.remove(&scope)
         {
-            entry.depth = entry.depth.saturating_sub(1);
-            if entry.depth == 0 {
-                map.remove(&scope);
-            }
+            let _ = entry.ro_queue.send(RoCmd::EndRead { reply: None });
+            entry.ro_queue.close();
         }
     });
 }
@@ -1961,6 +1976,7 @@ impl HardwoodActorHandle {
     fn shutdown(&self, timeout: Option<Duration>) {
         self.closed.store(true, Ordering::Release);
         evict_thread_reader(self.lock_scope);
+        end_active_actor_read_for_shutdown(self.lock_scope);
         let handle = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(join) = handle {
             if join.is_finished() {
@@ -2383,7 +2399,14 @@ impl HardwoodKvStore {
         .transpose()?
         .flatten();
         if let Some((ro_queue, txnid)) = reused {
-            return Ok(HardwoodActorReadTxn { ro_queue, txnid, scope, is_nested: true, finished: false });
+            return Ok(HardwoodActorReadTxn {
+                ro_queue,
+                txnid,
+                scope,
+                is_nested: true,
+                finished: false,
+                _not_send: std::marker::PhantomData,
+            });
         }
 
         let ro_queue = Queue::new();
@@ -2395,7 +2418,14 @@ impl HardwoodKvStore {
                 map.insert(scope, ActiveActorRead { ro_queue: Arc::clone(&ro_queue), txnid, kept, depth: 1 });
             }
         });
-        Ok(HardwoodActorReadTxn { ro_queue, txnid, scope, is_nested: false, finished: false })
+        Ok(HardwoodActorReadTxn {
+            ro_queue,
+            txnid,
+            scope,
+            is_nested: false,
+            finished: false,
+            _not_send: std::marker::PhantomData,
+        })
     }
 
     fn with_read_inner<R, E, F>(&self, kept: bool, f: F) -> Result<R, E>
@@ -2633,12 +2663,16 @@ impl KvRead for HardwoodDirectReadTxn<'_> {
 }
 
 /// Read-only transaction backed by an active `hardwood::Snap` on the owner thread.
+///
+/// Intentionally `!Send` (matching `LmdbRoTxn`): `ACTIVE_ACTOR_READS` tracks live read handles in
+/// thread-local storage, so handles must be finished/dropped on the thread that opened them.
 pub struct HardwoodActorReadTxn {
     ro_queue: Arc<Queue<RoCmd>>,
     txnid: u64,
     scope: LockScopeId,
     is_nested: bool,
     finished: bool,
+    _not_send: std::marker::PhantomData<*const ()>,
 }
 
 impl HardwoodActorReadTxn {
@@ -2674,8 +2708,8 @@ impl HardwoodActorReadTxn {
     /// so post-closure `SnapshotExpired` errors are never silently dropped.
     pub fn finish(mut self) -> Result<(), StorageError> {
         self.finished = true;
-        release_active_actor_read(self.scope);
-        if self.is_nested {
+        let should_end = release_active_actor_read(self.scope).unwrap_or(!self.is_nested);
+        if !should_end {
             return Ok(());
         }
         let (tx, rx) = oneshot();
@@ -2692,8 +2726,8 @@ impl Drop for HardwoodActorReadTxn {
             return;
         }
         self.finished = true;
-        release_active_actor_read(self.scope);
-        if !self.is_nested {
+        let should_end = release_active_actor_read(self.scope).unwrap_or(!self.is_nested);
+        if should_end {
             let _ = self.ro_queue.send(RoCmd::EndRead { reply: None });
             self.ro_queue.close();
         }
@@ -3333,8 +3367,14 @@ mod queue_unit_tests {
         });
 
         // Nested txn MUST NOT send EndRead or clear the outer entry.
-        let nested =
-            HardwoodActorReadTxn { ro_queue: Arc::clone(&ro_queue), txnid: 7, scope, is_nested: true, finished: false };
+        let nested = HardwoodActorReadTxn {
+            ro_queue: Arc::clone(&ro_queue),
+            txnid: 7,
+            scope,
+            is_nested: true,
+            finished: false,
+            _not_send: std::marker::PhantomData,
+        };
         assert!(nested.finish().is_ok());
         assert!(
             try_with_actor_reads(|map| map.borrow().get(&scope).map(|e| e.depth)) == Some(Some(1)),
@@ -3342,7 +3382,14 @@ mod queue_unit_tests {
         );
 
         // Outer txn MUST send EndRead with reply and surface SnapshotExpired!
-        let outer = HardwoodActorReadTxn { ro_queue, txnid: 7, scope, is_nested: false, finished: false };
+        let outer = HardwoodActorReadTxn {
+            ro_queue,
+            txnid: 7,
+            scope,
+            is_nested: false,
+            finished: false,
+            _not_send: std::marker::PhantomData,
+        };
         let err = outer.finish().expect_err("outer finish must propagate SnapshotExpired from actor");
         assert!(matches!(err, StorageError::SnapshotExpired(_)), "expected SnapshotExpired, got {err:?}");
         assert!(

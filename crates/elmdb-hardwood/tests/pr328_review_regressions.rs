@@ -271,3 +271,41 @@ fn r2_c1_foreign_thread_with_read_completes_end_read_and_cleans_up_on_ok_and_err
     done_rx.recv_timeout(std::time::Duration::from_secs(3)).expect("foreign-thread with_read cleanup/EndRead hung");
     store.close();
 }
+
+/// Round-3 M1 & L1: Non-LIFO drop of overlapping `begin_read()` handles keeps the shared actor
+/// snapshot alive until the final handle drops, and direct `store.close()` while holding a
+/// `begin_read()` handle unblocks the actor instead of deadlocking.
+#[test]
+fn r3_non_lifo_begin_read_drop_and_close_while_holding_read_do_not_fail_or_deadlock() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HardwoodKvStore::open(dir.path(), false).unwrap();
+    let h = {
+        let mut rw = store.begin_write(()).unwrap();
+        let h = rw.open_subdb("items", DbFlags::DEFAULT).unwrap();
+        rw.put(h, b"k", b"v1").unwrap();
+        rw.commit_raw().unwrap();
+        h
+    };
+
+    // Non-LIFO drop: open ro1 then ro2, drop ro1 FIRST; ro2 must still read cleanly!
+    let ro1 = store.begin_read().unwrap();
+    let ro2 = store.begin_read().unwrap();
+    drop(ro1);
+    let got = ro2.get(h, b"k").expect("ro2 must remain readable after non-LIFO drop of ro1");
+    assert_eq!(got.as_deref(), Some(b"v1".as_slice()));
+    drop(ro2);
+    // After the last handle drops, actor commands work immediately.
+    assert!(store.committed().is_ok());
+
+    // Direct `store.close()` while holding an active `begin_read()` must not deadlock.
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let ro = store.begin_read().unwrap();
+        store.close();
+        drop(ro);
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("DEADLOCK: store.close() while holding begin_read() hung");
+}

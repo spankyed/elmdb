@@ -1026,8 +1026,8 @@ impl Database {
                     Ok(())
                 })
                 .map_err(|e| ElmdbError::from(StorageError::from(e)))?;
-            let (new_eng, committed, schema_epoch) = self.rebuild_engine_after_replacement(old_eng)?;
             self.query_engine.clear_cache();
+            let (new_eng, committed, schema_epoch) = self.rebuild_engine_after_replacement(old_eng)?;
             Ok((Some(new_eng), (committed, schema_epoch)))
         })?;
         self.hub.notify_full_rebuild_with_maint(committed, schema_epoch, 0, self.watch_clock_ms());
@@ -1048,8 +1048,8 @@ impl Database {
                 .store
                 .clear_with_meta(&[], PRESERVE_META_KEYS)
                 .map_err(|e| ElmdbError::from(StorageError::from(e)))?;
-            let (new_eng, committed, schema_epoch) = self.rebuild_engine_after_replacement(old_eng)?;
             self.query_engine.clear_cache();
+            let (new_eng, committed, schema_epoch) = self.rebuild_engine_after_replacement(old_eng)?;
             Ok((Some(new_eng), (committed, schema_epoch)))
         })?;
         self.hub.notify_full_rebuild_with_maint(committed, schema_epoch, 0, self.watch_clock_ms());
@@ -1077,8 +1077,8 @@ impl Database {
         let adopted_meta = self.lifecycle.with_exclusive_replace(|old_eng| {
             let adopted = self.store.adopt_replacement(epoch).map_err(|e| ElmdbError::from(StorageError::from(e)))?;
             if adopted {
-                let (new_eng, committed, schema_epoch) = self.rebuild_engine_after_replacement(old_eng)?;
                 self.query_engine.clear_cache();
+                let (new_eng, committed, schema_epoch) = self.rebuild_engine_after_replacement(old_eng)?;
                 Ok((Some(new_eng), Some((committed, schema_epoch))))
             } else {
                 Ok((None, None))
