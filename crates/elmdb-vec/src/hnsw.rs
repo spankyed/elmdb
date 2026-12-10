@@ -2229,7 +2229,7 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
 
     fn check_index(
         &self,
-        txn: &S::RoTxn<'_>,
+        txn: &S::DirectRoTxn<'_>,
         _schema: &CompiledSchema,
         dbs: &SystemDbs,
         def: &IndexDef,

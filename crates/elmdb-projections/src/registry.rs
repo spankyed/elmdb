@@ -72,7 +72,7 @@ pub trait ExternalProjection<S: KvStore, V: Vfs>: Send + Sync {
 
     fn check_index(
         &self,
-        txn: &S::RoTxn<'_>,
+        txn: &S::DirectRoTxn<'_>,
         schema: &CompiledSchema,
         dbs: &SystemDbs,
         def: &IndexDef,
@@ -136,10 +136,10 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
     /// Computes the effective `BuildState` for `def` in snapshot `txn`, deriving
     /// `BuildState::Rebuilding` whenever an `Order` index's persisted ICU collator stamp no longer
     /// matches the current binary's ICU/CLDR stamp (even on read-only handles!).
-    pub fn effective_build_state<C: Clock>(
+    pub fn effective_build_state<C: Clock, R: KvRead>(
         &self,
-        txn: &S::RoTxn<'_>,
-        engine: &Engine<S, V, C>,
+        txn: &R,
+        _engine: &Engine<S, V, C>,
         dbs: &SystemDbs,
         def: &IndexDef,
     ) -> Result<BuildState> {
@@ -148,7 +148,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
             && matches!(state, BuildState::Ready | BuildState::Building { .. })
         {
             let cached = self.collators.get_or_build(locale)?;
-            let matched = match engine.gate().open_subdb_ro(txn, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
+            let matched = match txn.open_subdb_existing(&def.subdb_slot().name(), DbFlags::DEFAULT)? {
                 Some(db) => order::stamp_matches(txn, db, &cached)?,
                 None => false,
             };
@@ -580,77 +580,78 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
 
     /// Differential verifier proving `derived == rebuild(primary)` byte-for-byte for every Ready index!
     pub fn check<C: Clock>(&self, engine: &Engine<S, V, C>, target: Option<IndexId>) -> Result<CheckReport> {
-        let (txn, schema) = engine.begin_read_pinned()?;
         let dbs = engine.dbs();
-        let mut report = CheckReport::default();
+        engine.with_read_pinned_kept(|txn, schema| {
+            let mut report = CheckReport::default();
 
-        let mut found_target = false;
-        for def in &schema.indexes {
-            if let Some(tid) = target
-                && def.id != tid
-            {
-                continue;
-            }
-            found_target = true;
-            let state = self.effective_build_state(&txn, engine, &dbs, def)?;
-            if !state.is_ready() {
-                report.mismatches.push(IndexMismatch {
-                    index_id: def.id,
-                    index_name: def.name.clone(),
-                    detail: format!("index not ready: {state:?}"),
-                });
-                report.checked_indexes += 1;
-                continue;
-            }
-
-            let actual_db = engine.gate().open_subdb_ro(&txn, &def.subdb_slot().name(), DbFlags::DEFAULT)?;
-            if let Some(ext) = self.find_external(&def.kind) {
-                let mut m = ext.check_index(&txn, &schema, &dbs, def, actual_db)?;
-                report.mismatches.append(&mut m);
-                report.checked_indexes += 1;
-                continue;
-            }
-            if let IndexKind::Rank { relations, weighted } = &def.kind {
-                let spec = rank::RankSpec { type_id: def.type_id, relations, weighted: *weighted };
-                let mut m = rank::check_rank(&txn, &dbs, actual_db, def.id, &def.name, spec)?;
-                report.mismatches.append(&mut m);
-                report.checked_indexes += 1;
-                continue;
-            }
-            if matches!(def.kind, IndexKind::Vector { .. }) {
-                report.mismatches.push(IndexMismatch {
-                    index_id: def.id,
-                    index_name: def.name.clone(),
-                    detail: "vector index cannot be verified: no ExternalProjection registered for Vector".into(),
-                });
-                report.checked_indexes += 1;
-                continue;
-            }
-
-            // Rebuild into an isolated in-memory overlay using the exact same projection apply code.
-            let synth_handle = SubDbHandle::from_raw(u32::MAX);
-            let mut overlay = MemCheckTxn::new(&txn, synth_handle);
-            if let IndexKind::Order { locale, .. } = &def.kind {
-                let cached = self.collators.get_or_build(locale)?;
-                order::write_stamp(&mut overlay, synth_handle, &cached)?;
-            }
-            let keys = scan_type_keys(&txn, &dbs, def.type_id)?;
-            for ek in keys {
-                if let Some(row) = read_packed_row(&txn, &dbs, ek)? {
-                    self.apply_builtin_delta(&mut overlay, &dbs, def, synth_handle, ek, (None, Some(&row)))?;
+            let mut found_target = false;
+            for def in &schema.indexes {
+                if let Some(tid) = target
+                    && def.id != tid
+                {
+                    continue;
                 }
+                found_target = true;
+                let state = self.effective_build_state(txn, engine, &dbs, def)?;
+                if !state.is_ready() {
+                    report.mismatches.push(IndexMismatch {
+                        index_id: def.id,
+                        index_name: def.name.clone(),
+                        detail: format!("index not ready: {state:?}"),
+                    });
+                    report.checked_indexes += 1;
+                    continue;
+                }
+
+                let actual_db = txn.open_subdb_existing(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                if let Some(ext) = self.find_external(&def.kind) {
+                    let mut m = ext.check_index(txn, schema, &dbs, def, actual_db)?;
+                    report.mismatches.append(&mut m);
+                    report.checked_indexes += 1;
+                    continue;
+                }
+                if let IndexKind::Rank { relations, weighted } = &def.kind {
+                    let spec = rank::RankSpec { type_id: def.type_id, relations, weighted: *weighted };
+                    let mut m = rank::check_rank(txn, &dbs, actual_db, def.id, &def.name, spec)?;
+                    report.mismatches.append(&mut m);
+                    report.checked_indexes += 1;
+                    continue;
+                }
+                if matches!(def.kind, IndexKind::Vector { .. }) {
+                    report.mismatches.push(IndexMismatch {
+                        index_id: def.id,
+                        index_name: def.name.clone(),
+                        detail: "vector index cannot be verified: no ExternalProjection registered for Vector".into(),
+                    });
+                    report.checked_indexes += 1;
+                    continue;
+                }
+
+                // Rebuild into an isolated in-memory overlay using the exact same projection apply code.
+                let synth_handle = SubDbHandle::from_raw(u32::MAX);
+                let mut overlay = MemCheckTxn::new(txn, synth_handle);
+                if let IndexKind::Order { locale, .. } = &def.kind {
+                    let cached = self.collators.get_or_build(locale)?;
+                    order::write_stamp(&mut overlay, synth_handle, &cached)?;
+                }
+                let keys = scan_type_keys(txn, &dbs, def.type_id)?;
+                for ek in keys {
+                    if let Some(row) = read_packed_row(txn, &dbs, ek)? {
+                        self.apply_builtin_delta(&mut overlay, &dbs, def, synth_handle, ek, (None, Some(&row)))?;
+                    }
+                }
+                let expected = overlay.into_map();
+                let mut m = diff_subdb_against_expected(txn, actual_db, &expected, def.id, &def.name, 16)?;
+                report.mismatches.append(&mut m);
+                report.checked_indexes += 1;
             }
-            let expected = overlay.into_map();
-            let mut m = diff_subdb_against_expected(&txn, actual_db, &expected, def.id, &def.name, 16)?;
-            report.mismatches.append(&mut m);
-            report.checked_indexes += 1;
-        }
-        if let Some(tid) = target
-            && !found_target
-        {
-            return Err(ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", tid.0)));
-        }
-        Ok(report)
+            if let Some(tid) = target
+                && !found_target
+            {
+                return Err(ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", tid.0)));
+            }
+            Ok(report)
+        })
     }
 
     /// Returns the effective `BuildState` status of every declared index.

@@ -13,6 +13,7 @@ pub mod feed;
 pub mod kv;
 pub mod kv_store;
 pub mod layout;
+pub mod op_counts;
 pub mod replace;
 pub mod store;
 pub mod wake;
@@ -33,7 +34,7 @@ pub use hardwood::{
     Commit, Db, Durability, Error, Loaded, Loading, Ranges, Row, Sealed, Seq, Snap, Staged, Tx, TxLoading,
 };
 pub use kv::{HardwoodCursor, HardwoodSnapTxn, HardwoodWriteTxn, SubDbRegistry};
-pub use kv_store::{HardwoodActorReadTxn, HardwoodActorWriteTxn, HardwoodKvStore};
+pub use kv_store::{HardwoodActorReadTxn, HardwoodActorWriteTxn, HardwoodDirectReadTxn, HardwoodKvStore};
 pub use layout::{
     HARDWOOD_DATA_MAGIC, HARDWOOD_FORMAT_VERSION, HARDWOOD_HEADER_BYTES, INDEX_TREE_PREFIX, MAX_JS_SAFE_EPOCH,
     MAX_JS_SAFE_SEQ_U64, MAX_TREE_NAME_BYTES, META_CURSOR_ENV_PREFIX, META_FEED_DELETED_THROUGH, META_FORMAT_VERSION,

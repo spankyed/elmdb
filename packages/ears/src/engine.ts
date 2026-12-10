@@ -173,6 +173,13 @@ export interface EarsEngine {
   executeWireBatch(payload: Uint8Array): BatchResult;
 
   /**
+   * Executes a strictly-synchronous read-only callback against ONE pinned MVCC snapshot with zero
+   * writer-thread hops (or joins an active `transact()` for RYOW).
+   *
+   * Works on both writable and `readOnly: true` databases without touching write-unit state.
+   */
+  read<T>(fn: () => T): T;
+  /**
    * Executes a strictly-synchronous callback inside a write transaction (or native LMDB savepoint when nested).
    *
    * - Reads (`get`, `getField`, `getEdges`, `query`, `getCounter`) and writes see all uncommitted writes immediately (RYOW).
@@ -892,7 +899,102 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     },
   };
 
+  const runReadOnly = <T>(fn: () => T): T => {
+    const finish = observer?.start({ kind: 'read', ops: 1, watch: false, inUnit: isInWriteTxn() });
+    let userThrew = false;
+    let userError: unknown;
+    try {
+      const value = db.read(() => {
+        let result: T;
+        try {
+          result = fn();
+        } catch (err) {
+          userThrew = true;
+          userError = err;
+          throw err;
+        }
+        let thenable = false;
+        try {
+          thenable = isThenable(result);
+        } catch (err) {
+          throw toEarsError(err, 'INVALID_ARGUMENT');
+        }
+        if (thenable) {
+          throw new EarsError(
+            'ASYNC_CALLBACK_FORBIDDEN',
+            'read() callbacks must be synchronous (Promises and async callbacks are forbidden)',
+          );
+        }
+        return result;
+      }) as T;
+      finish?.({ outcome: 'ok', requestBytes: 0, responseBytes: 0 });
+      return value;
+    } catch (error) {
+      if (userThrew && Object.is(error, userError)) {
+        finish?.({
+          outcome: 'aborted',
+          requestBytes: 0,
+          responseBytes: 0,
+          ...(isEarsError(error) && { errorCode: error.code }),
+        });
+        throw error;
+      }
+      const earsErr = toEarsError(error);
+      finish?.({ outcome: 'aborted', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });
+      throw earsErr;
+    }
+  };
+
+  const runReadOnlyWithReceipt = <T>(fn: () => T, opts?: TransactOptions): TransactReceipt<T> => {
+    const finish = observer?.start({ kind: 'read', ops: 1, watch: false, inUnit: isInWriteTxn() });
+    let userThrew = false;
+    let userError: unknown;
+    try {
+      const receipt = db.transactWithReceipt(() => {
+        let result: T;
+        try {
+          result = fn();
+        } catch (err) {
+          userThrew = true;
+          userError = err;
+          throw err;
+        }
+        let thenable = false;
+        try {
+          thenable = isThenable(result);
+        } catch (err) {
+          throw toEarsError(err, 'INVALID_ARGUMENT');
+        }
+        if (thenable) {
+          throw new EarsError(
+            'ASYNC_CALLBACK_FORBIDDEN',
+            'transact() callbacks must be synchronous (Promises and async callbacks are forbidden)',
+          );
+        }
+        return result;
+      }, opts) as TransactReceipt<T>;
+      finish?.({ outcome: 'ok', requestBytes: 0, responseBytes: 0 });
+      return receipt;
+    } catch (error) {
+      if (userThrew && Object.is(error, userError)) {
+        finish?.({
+          outcome: 'aborted',
+          requestBytes: 0,
+          responseBytes: 0,
+          ...(isEarsError(error) && { errorCode: error.code }),
+        });
+        throw error;
+      }
+      const earsErr = toEarsError(error);
+      finish?.({ outcome: 'aborted', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });
+      throw earsErr;
+    }
+  };
+
   const transactWithReceipt = <T>(fn: () => T, opts?: TransactOptions): TransactReceipt<T> => {
+    if (opts?.readOnly === true) {
+      return runReadOnlyWithReceipt(fn, opts);
+    }
     const isOuter = !isInWriteTxn();
     const finish = isOuter
       ? observer?.start({ kind: 'unit', ops: 1, watch: false, inUnit: false })
@@ -1092,7 +1194,11 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     },
     batch,
     executeWireBatch: (payload: Uint8Array): BatchResult => runBatchPayload(payload, wireBatchOpCount(payload)),
+    read: runReadOnly,
     transact<T>(fn: () => T, opts?: TransactOptions): T {
+      if (opts?.readOnly === true) {
+        return runReadOnly(fn);
+      }
       return transactWithReceipt(fn, opts).value;
     },
     transactWithReceipt,

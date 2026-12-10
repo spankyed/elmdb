@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+default = []
+op-counts = []
+
 [dependencies]
 elmdb-storage.workspace = true
 hardwood.workspace = true

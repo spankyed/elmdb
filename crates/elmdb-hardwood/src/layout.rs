@@ -83,8 +83,8 @@ pub const HARDWOOD_JOURNAL_MAGIC: &[u8; 8] = b"hwjournl";
 /// Length in bytes of a `hardwood` journal segment header (`magic[8] | version[4] | reserved[4] | db_id[16] | seg_num[8] | crc32c[4]`).
 pub const HARDWOOD_JOURNAL_HEADER_BYTES: usize = 44;
 
-/// On-disk `hardwood` data format version expected by pinned `hardwood` `82f2845`.
-pub const HARDWOOD_FORMAT_VERSION: u32 = 6;
+/// On-disk `hardwood` data format version expected by pinned `hardwood` `1b262d3`.
+pub const HARDWOOD_FORMAT_VERSION: u32 = 7;
 
 /// Minimum `hardwood` page size (4 KiB); `Store::create` checks the first page for zeros.
 pub(crate) const HARDWOOD_MIN_PAGE_SIZE: u32 = 4096;
@@ -93,7 +93,7 @@ const HARDWOOD_MAX_PAGE_SIZE: u32 = 65_536;
 /// Classification of the first `<= 36` bytes of a `hardwood` `data` file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeaderCheck {
-    /// Complete valid 36-byte `hardwood` v6 header carrying its 16-byte database ID.
+    /// Complete valid 36-byte `hardwood` data header carrying its 16-byte database ID.
     Valid([u8; 16]),
     /// 0-byte or all-zero prefix left by a crash-interrupted `Store::create` (`NotYetMade`).
     NotYetMade,

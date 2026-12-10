@@ -1,4 +1,4 @@
-//! Core `HardwoodStore` handle wrapping `hardwood::Db` (`82f2845`).
+//! Core `HardwoodStore` handle wrapping `hardwood::Db`.
 //!
 //! Covers explicit open modes ([`OpenMode`]), 36-byte CRC32C header validation (`NotADatabase`,
 //! `WrongFormat`, `Corrupted`, and crash-interrupted `NotYetMade`), open recovery reporting
@@ -58,10 +58,10 @@ pub struct HardwoodOpenReport {
     pub restored: Option<RestoredInfo>,
 }
 
-/// Core v3 storage handle backed by `hardwood::Db` (`master` @ `82f2845`).
+/// Core v3 storage handle backed by `hardwood::Db`.
 ///
-/// Note: `hardwood::Db` is currently single-threaded (`!Send`, `!Sync`) until stage 5's
-/// multi-thread door work lands (`docs/v3/seam.md` §4.1 Ask 2).
+/// Note: `hardwood::Db` is single-threaded (`!Send`, `!Sync`) by design; cross-thread callers
+/// share a database via `HardwoodKvStore` (`docs/v3/seam.md`).
 pub struct HardwoodStore {
     /// Lazily spawned per-DB background durability worker; declared BEFORE `db` so drop order
     /// always joins the worker and drops its handle before the primary `Db` closes cleanly.
@@ -74,8 +74,8 @@ pub struct HardwoodStore {
     dir: PathBuf,
     open_report: HardwoodOpenReport,
     known_replacement_epoch: Cell<u64>,
-    known_trimmed_through: Cell<Option<Seq>>,
-    registry: RefCell<SubDbRegistry>,
+    known_trimmed_through: elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::Mutex<Option<Seq>>>,
+    registry: elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::RwLock<SubDbRegistry>>,
     closed: Cell<bool>,
 }
 
@@ -102,7 +102,7 @@ elmdb_storage::locks::sync::thread_local! {
     static ACTIVE_WRITES: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
 }
 
-fn check_path_not_in_write(canonical_dir: &Path) -> Result<(), HardwoodError> {
+pub(crate) fn check_path_not_in_write(canonical_dir: &Path) -> Result<(), HardwoodError> {
     let active = ACTIVE_WRITES.with(|set| set.borrow().contains(canonical_dir));
     if active {
         return Err(HardwoodError::InvalidArgument(format!(
@@ -430,14 +430,18 @@ impl HardwoodStore {
             dir: canonical_dir,
             open_report,
             known_replacement_epoch: Cell::new(epoch),
-            known_trimmed_through: Cell::new(None),
-            registry: RefCell::new(SubDbRegistry::new()),
+            known_trimmed_through: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::Mutex::new(None)),
+            registry: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::RwLock::new(
+                SubDbRegistry::new(),
+            )),
             closed: Cell::new(false),
         })
     }
 
     /// Sub-DB registry mapping `SubDbHandle` IDs to `hardwood` tree names and `DbFlags`.
-    pub(crate) fn registry(&self) -> &RefCell<SubDbRegistry> {
+    pub(crate) fn registry(
+        &self,
+    ) -> &elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::RwLock<SubDbRegistry>> {
         &self.registry
     }
 
@@ -493,7 +497,7 @@ impl HardwoodStore {
             return Ok(false);
         }
         self.known_replacement_epoch.set(epoch);
-        self.registry.borrow_mut().reset_on_replacement();
+        self.registry.write().unwrap_or_else(|e| e.into_inner()).reset_on_replacement();
         Ok(true)
     }
 
@@ -632,7 +636,7 @@ impl HardwoodStore {
             .map_err(|e| e.0)?;
         local_guard.commit(reads_from, commit.seq);
         self.known_replacement_epoch.set(committed_epoch);
-        self.registry.borrow_mut().reset_on_replacement();
+        self.registry.write().unwrap_or_else(|e| e.into_inner()).reset_on_replacement();
         Ok((val, commit, committed_epoch))
     }
 
@@ -764,15 +768,22 @@ impl HardwoodStore {
     /// Cached highest sequence known to have fallen behind `hardwood`'s retained journal.
     #[must_use]
     pub fn known_trimmed_through(&self) -> Option<Seq> {
-        self.known_trimmed_through.get()
+        *self.known_trimmed_through.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn known_trimmed_through_handle(
+        &self,
+    ) -> elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::Mutex<Option<Seq>>> {
+        elmdb_storage::locks::sync::Arc::clone(&self.known_trimmed_through)
     }
 
     pub(crate) fn record_trimmed_through(&self, seq: Seq) {
-        let next = match self.known_trimmed_through.get() {
+        let mut guard = self.known_trimmed_through.lock().unwrap_or_else(|e| e.into_inner());
+        let next = match *guard {
             Some(cur) => cur.max(seq),
             None => seq,
         };
-        self.known_trimmed_through.set(Some(next));
+        *guard = Some(next);
     }
 
     /// Subscribes a listener invoked whenever an external (non-local, non-maintenance) commit is

@@ -356,26 +356,28 @@ fn header_validation_handles_not_yet_made_wrong_version_corruption_and_open_mode
     std::fs::write(empty_data_dir.path().join("data"), b"").expect("write 0-byte data");
     assert!(HardwoodStore::open(empty_data_dir.path()).is_ok());
 
-    // 3. Unknown hardwood format version (valid CRC32C, version 7) -> WrongFormat.
-    let v7_dir = tempdir().expect("tempdir");
-    std::fs::write(v7_dir.path().join("data"), make_raw_header(7, 4096)).expect("write v7");
-    assert!(matches!(HardwoodStore::open(v7_dir.path()), Err(HardwoodError::WrongFormat(_))));
+    // 3. Unknown hardwood format version (valid CRC32C, unsupported version) -> WrongFormat.
+    let future_ver = elmdb_hardwood::HARDWOOD_FORMAT_VERSION + 1;
+    let v_future_dir = tempdir().expect("tempdir");
+    std::fs::write(v_future_dir.path().join("data"), make_raw_header(future_ver, 4096)).expect("write future ver");
+    assert!(matches!(HardwoodStore::open(v_future_dir.path()), Err(HardwoodError::WrongFormat(_))));
 
     // 4. Bit-flipped CRC32C in header -> Corrupted.
+    let cur_ver = elmdb_hardwood::HARDWOOD_FORMAT_VERSION;
     let bad_crc_dir = tempdir().expect("tempdir");
-    let mut bad = make_raw_header(6, 4096);
+    let mut bad = make_raw_header(cur_ver, 4096);
     bad[20] ^= 0x01;
     std::fs::write(bad_crc_dir.path().join("data"), bad).expect("write bad crc");
     assert!(matches!(HardwoodStore::open(bad_crc_dir.path()), Err(HardwoodError::Corrupted(_))));
 
     // 5. Truncated header starting with magic -> Corrupted.
     let trunc_dir = tempdir().expect("tempdir");
-    std::fs::write(trunc_dir.path().join("data"), &make_raw_header(6, 4096)[..16]).expect("write trunc");
+    std::fs::write(trunc_dir.path().join("data"), &make_raw_header(cur_ver, 4096)[..16]).expect("write trunc");
     assert!(matches!(HardwoodStore::open(trunc_dir.path()), Err(HardwoodError::Corrupted(_))));
 
-    // 6. Invalid page size (valid CRC32C, version 6, page_size 3000) -> Corrupted.
+    // 6. Invalid page size (valid CRC32C, current version, page_size 3000) -> Corrupted.
     let bad_pg_dir = tempdir().expect("tempdir");
-    std::fs::write(bad_pg_dir.path().join("data"), make_raw_header(6, 3000)).expect("write bad pg");
+    std::fs::write(bad_pg_dir.path().join("data"), make_raw_header(cur_ver, 3000)).expect("write bad pg");
     assert!(matches!(HardwoodStore::open(bad_pg_dir.path()), Err(HardwoodError::Corrupted(_))));
 
     // 7. Non-directory path & directory named `data` -> NotADatabase.

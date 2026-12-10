@@ -1,4 +1,4 @@
-//! `elmdb_storage::{KvRead, KvMut, KvCursor}` adapter over `hardwood::Snap` and `hardwood::Tx` (`82f2845`).
+//! `elmdb_storage::{KvRead, KvMut, KvCursor}` adapter over `hardwood::Snap` and `hardwood::Tx`.
 //!
 //! Enables `elmdb-engine`, `elmdb-projections`, `elmdb-vec`, and `elmdb-query` to execute
 //! directly against `HardwoodStore` with zero LMDB `DurabilityGate` / `MapGate` / `SubDbPool`,
@@ -11,10 +11,13 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Bound;
 
+use elmdb_storage::locks::sync::{Arc, RwLock};
 use elmdb_storage::{DbFlags, KvBytes, KvCursor, KvEntry, KvMut, KvRead, StorageError, SubDbHandle};
 use hardwood::{Commit, Row, Seq, Snap, Tx};
 
+use crate::cursors::{StoredCursorValue, read_cursor_snap};
 use crate::error::HardwoodError;
+use crate::feed::{ChangedEntities, ChangedPosition, changed_since_snap};
 use crate::layout::{PRIMARY_TREES, seq_to_u64, validate_tree_name};
 use crate::replace::register_dynamic_trees_tx;
 use crate::store::HardwoodStore;
@@ -28,22 +31,26 @@ const CURSOR_SCAN_START_PREFETCH: usize = 16;
 const CURSOR_MAX_PREFETCH: usize = 64;
 
 #[derive(Debug, Clone)]
-struct SubDbEntry {
-    tree: Vec<u8>,
-    flags: DbFlags,
+pub(crate) struct SubDbEntry {
+    pub(crate) tree: Arc<Vec<u8>>,
+    pub(crate) flags: DbFlags,
 }
 
-/// Pure `(name <-> SubDbHandle, DbFlags)` table for a `HardwoodStore` handle.
+/// Append-only committed `(name <-> SubDbHandle, DbFlags)` table for a `HardwoodStore` handle.
 ///
-/// Never acts as an existence cache (`open_subdb_existing` always verifies live existence in
-/// `hardwood` via `made()` / `count()`), supports transactional checkpoint/rollback via
-/// [`RegistryRollbackGuard`], and tombstones all prior-epoch handle slots on replacement so stale
-/// `SubDbHandle`s fail closed with `StorageError::InvalidSubDb` instead of silently operating with
-/// stale flags or resurrecting dropped trees.
+/// Handle IDs are allocated strictly monotonically and NEVER recycled, and uncommitted write
+/// allocations live exclusively in a per-write [`WriteSubDbOverlay`] until root commit. As a
+/// result, an aborted write or rolled-back savepoint can NEVER destroy or alias a committed
+/// `SubDbHandle` held by a concurrent zero-hop reader or cached in `SnapshotMetaCache`.
+///
+/// On replacement (`reset_on_replacement`), existing mappings are cleared while preserving
+/// `next_id`, so pre-reset handles fail closed with `StorageError::InvalidSubDb` and post-reset
+/// handles can never collide with them.
 #[derive(Debug, Default)]
 pub struct SubDbRegistry {
     by_name: HashMap<String, SubDbHandle>,
-    entries: Vec<Option<SubDbEntry>>,
+    entries: HashMap<u32, SubDbEntry>,
+    next_id: u32,
 }
 
 impl SubDbRegistry {
@@ -51,40 +58,32 @@ impl SubDbRegistry {
         Self::default()
     }
 
-    /// Snapshot mark for transactional rollback (`write_kv` / `with_unit`).
-    pub(crate) fn checkpoint(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Rolls back all handles allocated after `mark` (e.g., on aborted `write_kv`, rolled-back
-    /// `with_unit` savepoint, or panic unwind).
-    pub(crate) fn rollback_to(&mut self, mark: usize) {
-        if mark >= self.entries.len() {
-            return;
-        }
-        for entry in self.entries.drain(mark..).flatten() {
-            if let Ok(name) = std::str::from_utf8(&entry.tree) {
-                self.by_name.remove(name);
-            }
-        }
-    }
-
-    /// Tombstones all existing handle slots and clears name bindings after a replacement / clear /
-    /// reset / adopt so trees in the new epoch must be reopened cleanly and any stale pre-reset
-    /// `SubDbHandle` fails closed with `StorageError::InvalidSubDb`.
+    /// Clears committed handle mappings after a replacement / clear / reset / adopt while
+    /// preserving monotonic `next_id`, so stale pre-reset `SubDbHandle`s fail closed with
+    /// `StorageError::InvalidSubDb` and are never aliased by post-reset trees.
     pub(crate) fn reset_on_replacement(&mut self) {
         self.by_name.clear();
-        self.entries.fill(None);
+        self.entries.clear();
     }
 
-    /// Validates `name` and checks flag consistency against any already-registered handle without
+    /// Allocates a fresh, never-recycled `SubDbHandle` ID for an uncommitted write overlay.
+    pub(crate) fn alloc_handle(&mut self) -> Result<SubDbHandle, StorageError> {
+        let raw = self.next_id;
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or_else(|| StorageError::InvalidState("sub-DB registry exceeded u32::MAX entries".to_owned()))?;
+        Ok(SubDbHandle::from_raw(raw))
+    }
+
+    /// Validates `name` and checks flag consistency against any already-committed handle without
     /// mutating the registry.
-    fn check_flags(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
+    pub(crate) fn check_flags(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
         validate_tree_name(name.as_bytes()).map_err(StorageError::from)?;
         let Some(&handle) = self.by_name.get(name) else {
             return Ok(None);
         };
-        let Some(entry) = self.entries.get(handle.raw() as usize).and_then(Option::as_ref) else {
+        let Some(entry) = self.entries.get(&handle.raw()) else {
             return Ok(None);
         };
         if entry.flags != flags {
@@ -96,54 +95,130 @@ impl SubDbRegistry {
         Ok(Some(handle))
     }
 
-    /// Registers `name` with `flags` or returns its existing handle (failing on mismatched flags).
+    /// Registers committed `name` with `flags` or returns its existing handle (failing on mismatched flags).
     pub fn register(&mut self, name: &str, flags: DbFlags) -> Result<SubDbHandle, StorageError> {
         if let Some(existing) = self.check_flags(name, flags)? {
             return Ok(existing);
         }
-        let raw = u32::try_from(self.entries.len())
-            .map_err(|_| StorageError::InvalidState("sub-DB registry exceeded u32::MAX entries".to_owned()))?;
-        let handle = SubDbHandle::from_raw(raw);
-        self.entries.push(Some(SubDbEntry { tree: name.as_bytes().to_vec(), flags }));
+        let handle = self.alloc_handle()?;
+        let entry = SubDbEntry { tree: Arc::new(name.as_bytes().to_vec()), flags };
+        self.entries.insert(handle.raw(), entry);
         self.by_name.insert(name.to_owned(), handle);
         Ok(handle)
     }
 
-    /// Resolves `handle` to `(tree_name, flags)`, returning `InvalidSubDb` for unknown or
-    /// post-replacement tombstoned handles.
-    pub(crate) fn resolve(&self, handle: SubDbHandle) -> Result<(Vec<u8>, DbFlags), StorageError> {
-        let entry = self
-            .entries
-            .get(handle.raw() as usize)
-            .and_then(Option::as_ref)
-            .ok_or(StorageError::InvalidSubDb { handle: handle.raw() })?;
-        Ok((entry.tree.clone(), entry.flags))
-    }
-}
-
-/// RAII rollback guard ensuring uncommitted `SubDbRegistry` allocations are undone on `Err` or panic.
-struct RegistryRollbackGuard<'a> {
-    registry: &'a RefCell<SubDbRegistry>,
-    mark: usize,
-    committed: bool,
-}
-
-impl<'a> RegistryRollbackGuard<'a> {
-    fn new(registry: &'a RefCell<SubDbRegistry>) -> Self {
-        let mark = registry.borrow().checkpoint();
-        Self { registry, mark, committed: false }
-    }
-
-    fn commit(mut self) {
-        self.committed = true;
-    }
-}
-
-impl Drop for RegistryRollbackGuard<'_> {
-    fn drop(&mut self) {
-        if !self.committed {
-            self.registry.borrow_mut().rollback_to(self.mark);
+    /// Commits a write transaction's [`WriteSubDbOverlay`] entries into the shared registry.
+    pub(crate) fn commit_overlay(&mut self, overlay: WriteSubDbOverlay) {
+        for (handle, name, entry) in overlay.added {
+            self.entries.insert(handle.raw(), entry);
+            self.by_name.entry(name).or_insert(handle);
         }
+    }
+
+    /// Resolves `handle` to `(Arc<[u8]>, flags)` so callers can drop the registry read lock
+    /// immediately before invoking `hardwood` disk I/O or `fsync`.
+    pub(crate) fn resolve_arc(&self, handle: SubDbHandle) -> Result<(Arc<Vec<u8>>, DbFlags), StorageError> {
+        let entry = self.entries.get(&handle.raw()).ok_or(StorageError::InvalidSubDb { handle: handle.raw() })?;
+        Ok((Arc::clone(&entry.tree), entry.flags))
+    }
+
+    /// Resolves `handle` to owned `(tree_name, flags)`.
+    pub(crate) fn resolve(&self, handle: SubDbHandle) -> Result<(Vec<u8>, DbFlags), StorageError> {
+        let (tree, flags) = self.resolve_arc(handle)?;
+        Ok((tree.to_vec(), flags))
+    }
+}
+
+/// Write-transaction-private overlay for uncommitted `open_subdb` registrations.
+///
+/// Savepoint and transaction rollbacks truncate ONLY this overlay — never the shared
+/// [`SubDbRegistry`] — eliminating concurrent-reader handle invalidation and slot aliasing.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct WriteSubDbOverlay {
+    added: Vec<(SubDbHandle, String, SubDbEntry)>,
+    by_name: HashMap<String, SubDbHandle>,
+    by_handle: HashMap<u32, SubDbEntry>,
+}
+
+impl WriteSubDbOverlay {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn checkpoint(&self) -> usize {
+        self.added.len()
+    }
+
+    pub(crate) fn rollback_to(&mut self, mark: usize) {
+        if mark >= self.added.len() {
+            return;
+        }
+        for (handle, name, _) in self.added.drain(mark..) {
+            self.by_handle.remove(&handle.raw());
+            self.by_name.remove(&name);
+        }
+    }
+
+    pub(crate) fn check_flags(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
+        validate_tree_name(name.as_bytes()).map_err(StorageError::from)?;
+        let Some(&handle) = self.by_name.get(name) else {
+            return Ok(None);
+        };
+        let Some(entry) = self.by_handle.get(&handle.raw()) else {
+            return Ok(None);
+        };
+        if entry.flags != flags {
+            return Err(StorageError::InvalidState(format!(
+                "sub-DB '{name}' reopened with mismatched integer_key flag (existing={}, requested={})",
+                entry.flags.integer_key, flags.integer_key
+            )));
+        }
+        Ok(Some(handle))
+    }
+
+    pub(crate) fn resolve_arc(&self, handle: SubDbHandle) -> Option<(Arc<Vec<u8>>, DbFlags)> {
+        self.by_handle.get(&handle.raw()).map(|e| (Arc::clone(&e.tree), e.flags))
+    }
+
+    pub(crate) fn resolve_arc_with_registry(
+        &self,
+        registry: &RwLock<SubDbRegistry>,
+        handle: SubDbHandle,
+    ) -> Result<(Arc<Vec<u8>>, DbFlags), StorageError> {
+        if let Some(found) = self.resolve_arc(handle) {
+            return Ok(found);
+        }
+        registry.read().unwrap_or_else(|e| e.into_inner()).resolve_arc(handle)
+    }
+
+    pub(crate) fn insert_or_get(
+        &mut self,
+        registry: &RwLock<SubDbRegistry>,
+        name: &str,
+        flags: DbFlags,
+    ) -> Result<SubDbHandle, StorageError> {
+        if let Some(existing) = self.check_flags(name, flags)? {
+            return Ok(existing);
+        }
+        if let Some(committed) = registry.read().unwrap_or_else(|e| e.into_inner()).check_flags(name, flags)? {
+            return Ok(committed);
+        }
+        let handle = {
+            let mut reg = registry.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(committed) = reg.check_flags(name, flags)? {
+                return Ok(committed);
+            }
+            reg.alloc_handle()?
+        };
+        let entry = SubDbEntry { tree: Arc::new(name.as_bytes().to_vec()), flags };
+        self.by_handle.insert(handle.raw(), entry.clone());
+        self.by_name.insert(name.to_owned(), handle);
+        self.added.push((handle, name.to_owned(), entry));
+        Ok(handle)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.added.is_empty()
     }
 }
 
@@ -372,23 +447,126 @@ impl<'a, A: HardwoodAccess> KvCursor<'a> for HardwoodCursor<'a, A> {
     }
 }
 
-/// Read-only `KvRead` view over an active `hardwood::Snap<'_>`.
-pub struct HardwoodSnapTxn<'s, 'r> {
-    snap: RefCell<&'s mut Snap<'r>>,
-    registry: &'s RefCell<SubDbRegistry>,
-    /// Approximate snapshot generation (`self.committed()` captured on open until stage-5
-    /// `Snap::seq()` lands; see `docs/v3/seam.md` §4.2 item 4).
-    txnid: u64,
+/// Internal object-safe bridge erasing `Snap`'s outer lifetime so `HardwoodSnapTxn<'s>` has a
+/// single lifetime parameter (compatible with `KvStore::DirectRoTxn<'a>` HRTB with zero `unsafe`).
+trait SnapBridge {
+    fn get(&mut self, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, hardwood::Error>;
+    fn scan(
+        &mut self,
+        tree: &[u8],
+        range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Vec<Row>, hardwood::Error>;
+    fn count(&mut self, tree: &[u8]) -> Result<u64, hardwood::Error>;
+    fn count_in(&mut self, tree: &[u8], range: &(Bound<Vec<u8>>, Bound<Vec<u8>>)) -> Result<u64, hardwood::Error>;
+    fn rank(&mut self, tree: &[u8], key: &[u8]) -> Result<u64, hardwood::Error>;
+    fn select(&mut self, tree: &[u8], n: u64) -> Result<Option<Row>, hardwood::Error>;
+    fn made(&mut self, tree: &[u8]) -> Result<Option<Seq>, hardwood::Error>;
+    fn changed_since(
+        &mut self,
+        types: &[&str],
+        position: &ChangedPosition,
+        upper_seq: Seq,
+        limit: usize,
+        trimmed_through: Option<Seq>,
+    ) -> Result<ChangedEntities, HardwoodError>;
+    fn read_cursor(&mut self, name: &str) -> Result<Option<StoredCursorValue>, HardwoodError>;
 }
 
-impl<'s, 'r> HardwoodSnapTxn<'s, 'r> {
-    pub fn new(snap: &'s mut Snap<'r>, registry: &'s RefCell<SubDbRegistry>, seq: Seq) -> Self {
-        Self { snap: RefCell::new(snap), registry, txnid: seq_to_u64(seq) }
+impl SnapBridge for Snap<'_> {
+    fn get(&mut self, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, hardwood::Error> {
+        Snap::get(self, tree, key)
+    }
+    fn scan(
+        &mut self,
+        tree: &[u8],
+        range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Vec<Row>, hardwood::Error> {
+        Snap::scan(self, tree, range, reverse, limit)
+    }
+    fn count(&mut self, tree: &[u8]) -> Result<u64, hardwood::Error> {
+        Snap::count(self, tree)
+    }
+    fn count_in(&mut self, tree: &[u8], range: &(Bound<Vec<u8>>, Bound<Vec<u8>>)) -> Result<u64, hardwood::Error> {
+        Snap::count_in(self, tree, range)
+    }
+    fn rank(&mut self, tree: &[u8], key: &[u8]) -> Result<u64, hardwood::Error> {
+        Snap::rank(self, tree, key)
+    }
+    fn select(&mut self, tree: &[u8], n: u64) -> Result<Option<Row>, hardwood::Error> {
+        Snap::select(self, tree, n)
+    }
+    fn made(&mut self, tree: &[u8]) -> Result<Option<Seq>, hardwood::Error> {
+        Snap::made(self, tree)
+    }
+    fn changed_since(
+        &mut self,
+        types: &[&str],
+        position: &ChangedPosition,
+        upper_seq: Seq,
+        limit: usize,
+        trimmed_through: Option<Seq>,
+    ) -> Result<ChangedEntities, HardwoodError> {
+        changed_since_snap(self, types, position, upper_seq, limit, trimmed_through)
+    }
+    fn read_cursor(&mut self, name: &str) -> Result<Option<StoredCursorValue>, HardwoodError> {
+        read_cursor_snap(self, name)
     }
 }
 
-impl HardwoodAccess for HardwoodSnapTxn<'_, '_> {
+/// Read-only `KvRead` view over an active `hardwood::Snap<'_>`.
+pub struct HardwoodSnapTxn<'s> {
+    snap: RefCell<&'s mut (dyn SnapBridge + 's)>,
+    registry: &'s RwLock<SubDbRegistry>,
+    overlay: Option<&'s WriteSubDbOverlay>,
+    /// `hardwood` snapshot `Seq` encoded as `u64` (pinned to the exact snapshot via `Snap::seq()`).
+    txnid: u64,
+}
+
+impl<'s> HardwoodSnapTxn<'s> {
+    pub fn new<'r: 's>(snap: &'s mut Snap<'r>, registry: &'s RwLock<SubDbRegistry>, seq: Seq) -> Self {
+        Self { snap: RefCell::new(snap), registry, overlay: None, txnid: seq_to_u64(seq) }
+    }
+
+    pub(crate) fn new_with_overlay<'r: 's>(
+        snap: &'s mut Snap<'r>,
+        registry: &'s RwLock<SubDbRegistry>,
+        overlay: &'s WriteSubDbOverlay,
+        seq: Seq,
+    ) -> Self {
+        Self { snap: RefCell::new(snap), registry, overlay: Some(overlay), txnid: seq_to_u64(seq) }
+    }
+
+    pub(crate) fn resolve_arc(&self, db: SubDbHandle) -> Result<(Arc<Vec<u8>>, DbFlags), StorageError> {
+        if let Some(ov) = self.overlay {
+            ov.resolve_arc_with_registry(self.registry, db)
+        } else {
+            self.registry.read().unwrap_or_else(|e| e.into_inner()).resolve_arc(db)
+        }
+    }
+
+    pub fn changed_since(
+        &self,
+        types: &[&str],
+        position: &ChangedPosition,
+        upper_seq: Seq,
+        limit: usize,
+        trimmed_through: Option<Seq>,
+    ) -> Result<ChangedEntities, HardwoodError> {
+        self.snap.borrow_mut().changed_since(types, position, upper_seq, limit, trimmed_through)
+    }
+
+    pub fn read_cursor(&self, name: &str) -> Result<Option<StoredCursorValue>, HardwoodError> {
+        self.snap.borrow_mut().read_cursor(name)
+    }
+}
+
+impl HardwoodAccess for HardwoodSnapTxn<'_> {
     fn hw_get(&self, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        crate::op_counts::record_hw_get(tree);
         self.snap.borrow_mut().get(tree, key).map_err(|e| StorageError::from(HardwoodError::from(e)))
     }
 
@@ -399,38 +577,67 @@ impl HardwoodAccess for HardwoodSnapTxn<'_, '_> {
         reverse: bool,
         limit: usize,
     ) -> Result<Vec<Row>, StorageError> {
-        self.snap.borrow_mut().scan(tree, range, reverse, limit).map_err(|e| StorageError::from(HardwoodError::from(e)))
+        let rows = self
+            .snap
+            .borrow_mut()
+            .scan(tree, range, reverse, limit)
+            .map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        crate::op_counts::record_hw_scan(rows.len());
+        Ok(rows)
     }
 }
 
-impl KvRead for HardwoodSnapTxn<'_, '_> {
+impl KvRead for HardwoodSnapTxn<'_> {
     type Cursor<'a>
         = HardwoodCursor<'a, Self>
     where
         Self: 'a;
 
     fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
-        let (tree, flags) = self.registry.borrow().resolve(db)?;
+        let (tree, flags) = self.resolve_arc(db)?;
         let enc = encode_key(flags, key)?;
         Ok(self.hw_get(&tree, &enc)?.map(Cow::Owned))
     }
 
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
-        let (tree, flags) = self.registry.borrow().resolve(db)?;
-        Ok(HardwoodCursor::new(self, tree, flags))
+        let (tree, flags) = self.resolve_arc(db)?;
+        Ok(HardwoodCursor::new(self, tree.to_vec(), flags))
     }
 
     fn entries(&self, db: SubDbHandle) -> Result<u64, StorageError> {
-        let (tree, _) = self.registry.borrow().resolve(db)?;
+        let (tree, _) = self.resolve_arc(db)?;
+        crate::op_counts::record_hw_count();
         self.snap.borrow_mut().count(&tree).map_err(|e| StorageError::from(HardwoodError::from(e)))
     }
 
     fn count_in(&self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Option<u64>, StorageError> {
-        let (tree, flags) = self.registry.borrow().resolve(db)?;
+        let (tree, flags) = self.resolve_arc(db)?;
         let range = (encode_bound(flags, start)?, encode_bound(flags, end)?);
+        crate::op_counts::record_hw_count();
         let n =
             self.snap.borrow_mut().count_in(&tree, &range).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
         Ok(Some(n))
+    }
+
+    fn rank(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<u64>, StorageError> {
+        let (tree, flags) = self.resolve_arc(db)?;
+        let enc = encode_key(flags, key)?;
+        crate::op_counts::record_hw_count();
+        let r = self.snap.borrow_mut().rank(&tree, &enc).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        Ok(Some(r))
+    }
+
+    fn select(&self, db: SubDbHandle, n: u64) -> Result<Option<Option<KvEntry<'_>>>, StorageError> {
+        let (tree, flags) = self.resolve_arc(db)?;
+        crate::op_counts::record_hw_count();
+        let row = self.snap.borrow_mut().select(&tree, n).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        match row {
+            Some((k, v)) => {
+                let user_k = decode_key(flags, k)?;
+                Ok(Some(Some((Cow::Owned(user_k), Cow::Owned(v)))))
+            }
+            None => Ok(Some(None)),
+        }
     }
 
     fn txnid(&self) -> u64 {
@@ -442,7 +649,7 @@ impl KvRead for HardwoodSnapTxn<'_, '_> {
     }
 
     fn is_integer_key(&self, db: SubDbHandle) -> Result<bool, StorageError> {
-        Ok(self.registry.borrow().resolve(db)?.1.integer_key)
+        Ok(self.resolve_arc(db)?.1.integer_key)
     }
 
     fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
@@ -454,59 +661,100 @@ impl KvRead for HardwoodSnapTxn<'_, '_> {
             if made.is_some() {
                 true
             } else {
+                crate::op_counts::record_hw_count();
                 snap.count(name.as_bytes()).map_err(|e| StorageError::from(HardwoodError::from(e)))? > 0
             }
         };
         if !exists {
             return Ok(None);
         }
-        Ok(Some(self.registry.borrow_mut().register(name, flags)?))
+        Ok(Some(self.registry.write().unwrap_or_else(|e| e.into_inner()).register(name, flags)?))
     }
 }
 
 /// Read-write `KvRead + KvMut` view over an active `hardwood::Tx<'_>`.
+///
+/// Uncommitted sub-DB allocations are staged in `overlay` and merged into `registry` ONLY on
+/// root commit, so concurrent readers never observe rolled-back handles or slot reuse.
 pub struct HardwoodWriteTxn<'t, 'w> {
     tx: RefCell<&'t mut Tx<'w>>,
-    registry: &'t RefCell<SubDbRegistry>,
+    registry: &'t RwLock<SubDbRegistry>,
+    overlay: RefCell<WriteSubDbOverlay>,
     txnid: u64,
 }
 
 impl<'t, 'w> HardwoodWriteTxn<'t, 'w> {
-    pub fn new(tx: &'t mut Tx<'w>, registry: &'t RefCell<SubDbRegistry>) -> Result<Self, HardwoodError> {
+    pub fn new(tx: &'t mut Tx<'w>, registry: &'t RwLock<SubDbRegistry>) -> Result<Self, HardwoodError> {
         let next = crate::store::tx_commit_seq(tx)?;
-        Ok(Self { tx: RefCell::new(tx), registry, txnid: seq_to_u64(next) })
+        Ok(Self {
+            tx: RefCell::new(tx),
+            registry,
+            overlay: RefCell::new(WriteSubDbOverlay::new()),
+            txnid: seq_to_u64(next),
+        })
     }
 
-    pub(crate) fn with_txnid(tx: &'t mut Tx<'w>, registry: &'t RefCell<SubDbRegistry>, txnid: u64) -> Self {
-        Self { tx: RefCell::new(tx), registry, txnid }
+    pub(crate) fn with_txnid_and_overlay(
+        tx: &'t mut Tx<'w>,
+        registry: &'t RwLock<SubDbRegistry>,
+        overlay: WriteSubDbOverlay,
+        txnid: u64,
+    ) -> Self {
+        Self { tx: RefCell::new(tx), registry, overlay: RefCell::new(overlay), txnid }
+    }
+
+    pub(crate) fn into_overlay(self) -> WriteSubDbOverlay {
+        self.overlay.into_inner()
     }
 
     /// Executes `f` inside a native `hardwood::Tx::unit` savepoint, rolling back both `hardwood`
-    /// mutations and any `SubDbRegistry` allocations on `Err` or panic.
+    /// mutations and any uncommitted `WriteSubDbOverlay` allocations on `Err` or panic.
     pub fn with_unit<T, E>(&mut self, f: impl FnOnce(&mut HardwoodWriteTxn<'_, '_>) -> Result<T, E>) -> Result<T, E>
     where
         E: From<HardwoodError>,
     {
         let registry = self.registry;
         let txnid = self.txnid;
-        let guard = RegistryRollbackGuard::new(registry);
+        let parent_overlay = self.overlay.get_mut();
+        let mark = parent_overlay.checkpoint();
+        let child_overlay = parent_overlay.clone();
         let inner_tx = self.tx.get_mut();
+        let mut out_overlay = None;
         let res = inner_tx
             .unit(|sub_tx| {
-                let mut child = HardwoodWriteTxn { tx: RefCell::new(sub_tx), registry, txnid };
-                f(&mut child).map_err(UnitErrAdapter)
+                let mut child = HardwoodWriteTxn {
+                    tx: RefCell::new(sub_tx),
+                    registry,
+                    overlay: RefCell::new(child_overlay),
+                    txnid,
+                };
+                let r = f(&mut child).map_err(UnitErrAdapter)?;
+                out_overlay = Some(child.into_overlay());
+                Ok(r)
             })
-            .map_err(|e| e.0);
-        if res.is_ok() {
-            guard.commit();
+            .map_err(|e: UnitErrAdapter<E>| e.0);
+        match res {
+            Ok(val) => {
+                if let Some(updated) = out_overlay {
+                    *parent_overlay = updated;
+                }
+                Ok(val)
+            }
+            Err(err) => {
+                parent_overlay.rollback_to(mark);
+                Err(err)
+            }
         }
-        res
     }
 
     /// Marks this write transaction as a maintenance commit (`Tx::maintains()`).
     pub fn mark_maintains(&mut self) -> Result<(), HardwoodError> {
         self.tx.get_mut().maintains()?;
         Ok(())
+    }
+
+    pub(crate) fn resolve_arc(&self, db: SubDbHandle) -> Result<(Arc<Vec<u8>>, DbFlags), StorageError> {
+        self.overlay.borrow().resolve_arc_with_registry(self.registry, db)
     }
 }
 
@@ -520,6 +768,7 @@ impl<E: From<HardwoodError>> From<hardwood::Error> for UnitErrAdapter<E> {
 
 impl HardwoodAccess for HardwoodWriteTxn<'_, '_> {
     fn hw_get(&self, tree: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        crate::op_counts::record_hw_get(tree);
         self.tx.borrow_mut().get(tree, key).map_err(|e| StorageError::from(HardwoodError::from(e)))
     }
 
@@ -530,7 +779,13 @@ impl HardwoodAccess for HardwoodWriteTxn<'_, '_> {
         reverse: bool,
         limit: usize,
     ) -> Result<Vec<Row>, StorageError> {
-        self.tx.borrow_mut().scan(tree, range, reverse, limit).map_err(|e| StorageError::from(HardwoodError::from(e)))
+        let rows = self
+            .tx
+            .borrow_mut()
+            .scan(tree, range, reverse, limit)
+            .map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        crate::op_counts::record_hw_scan(rows.len());
+        Ok(rows)
     }
 }
 
@@ -541,26 +796,49 @@ impl KvRead for HardwoodWriteTxn<'_, '_> {
         Self: 'a;
 
     fn get(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
-        let (tree, flags) = self.registry.borrow().resolve(db)?;
+        let (tree, flags) = self.resolve_arc(db)?;
         let enc = encode_key(flags, key)?;
         Ok(self.hw_get(&tree, &enc)?.map(Cow::Owned))
     }
 
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
-        let (tree, flags) = self.registry.borrow().resolve(db)?;
-        Ok(HardwoodCursor::new(self, tree, flags))
+        let (tree, flags) = self.resolve_arc(db)?;
+        Ok(HardwoodCursor::new(self, tree.to_vec(), flags))
     }
 
     fn entries(&self, db: SubDbHandle) -> Result<u64, StorageError> {
-        let (tree, _) = self.registry.borrow().resolve(db)?;
+        let (tree, _) = self.resolve_arc(db)?;
+        crate::op_counts::record_hw_count();
         self.tx.borrow_mut().count(&tree).map_err(|e| StorageError::from(HardwoodError::from(e)))
     }
 
     fn count_in(&self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Option<u64>, StorageError> {
-        let (tree, flags) = self.registry.borrow().resolve(db)?;
+        let (tree, flags) = self.resolve_arc(db)?;
         let range = (encode_bound(flags, start)?, encode_bound(flags, end)?);
+        crate::op_counts::record_hw_count();
         let n = self.tx.borrow_mut().count_in(&tree, &range).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
         Ok(Some(n))
+    }
+
+    fn rank(&self, db: SubDbHandle, key: &[u8]) -> Result<Option<u64>, StorageError> {
+        let (tree, flags) = self.resolve_arc(db)?;
+        let enc = encode_key(flags, key)?;
+        crate::op_counts::record_hw_count();
+        let r = self.tx.borrow_mut().rank(&tree, &enc).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        Ok(Some(r))
+    }
+
+    fn select(&self, db: SubDbHandle, n: u64) -> Result<Option<Option<KvEntry<'_>>>, StorageError> {
+        let (tree, flags) = self.resolve_arc(db)?;
+        crate::op_counts::record_hw_count();
+        let row = self.tx.borrow_mut().select(&tree, n).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
+        match row {
+            Some((k, v)) => {
+                let user_k = decode_key(flags, k)?;
+                Ok(Some(Some((Cow::Owned(user_k), Cow::Owned(v)))))
+            }
+            None => Ok(Some(None)),
+        }
     }
 
     fn txnid(&self) -> u64 {
@@ -568,7 +846,7 @@ impl KvRead for HardwoodWriteTxn<'_, '_> {
     }
 
     fn is_integer_key(&self, db: SubDbHandle) -> Result<bool, StorageError> {
-        Ok(self.registry.borrow().resolve(db)?.1.integer_key)
+        Ok(self.resolve_arc(db)?.1.integer_key)
     }
 
     fn open_subdb_existing(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
@@ -580,20 +858,22 @@ impl KvRead for HardwoodWriteTxn<'_, '_> {
             if made.is_some() {
                 true
             } else {
+                crate::op_counts::record_hw_count();
                 tx.count(name.as_bytes()).map_err(|e| StorageError::from(HardwoodError::from(e)))? > 0
             }
         };
         if !exists {
             return Ok(None);
         }
-        Ok(Some(self.registry.borrow_mut().register(name, flags)?))
+        self.overlay.borrow_mut().insert_or_get(self.registry, name, flags).map(Some)
     }
 }
 
 impl KvMut for HardwoodWriteTxn<'_, '_> {
     fn open_subdb(&mut self, name: &str, flags: DbFlags) -> Result<SubDbHandle, StorageError> {
-        // Validate name and flag compatibility BEFORE mutating hardwood or registry.
-        let _ = self.registry.borrow().check_flags(name, flags)?;
+        // Validate name and flag compatibility BEFORE mutating hardwood or overlay.
+        let _ = self.overlay.get_mut().check_flags(name, flags)?;
+        let _ = self.registry.read().unwrap_or_else(|e| e.into_inner()).check_flags(name, flags)?;
 
         let tx = self.tx.get_mut();
         // Wrap empty-tree materialization + dynamic manifest registration in an atomic unit so a
@@ -609,19 +889,20 @@ impl KvMut for HardwoodWriteTxn<'_, '_> {
             Ok(())
         })
         .map_err(|e| StorageError::from(e.0))?;
-        self.registry.borrow_mut().register(name, flags)
+        self.overlay.get_mut().insert_or_get(self.registry, name, flags)
     }
 
     fn put(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> Result<(), StorageError> {
-        let (tree, flags) = self.registry.borrow().resolve(db)?;
+        let (tree, flags) = self.resolve_arc(db)?;
         let enc = encode_key(flags, key)?;
         self.tx.get_mut().put(&tree, &enc, val).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
         Ok(())
     }
 
     fn put_no_overwrite(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> Result<bool, StorageError> {
-        let (tree, flags) = self.registry.borrow().resolve(db)?;
+        let (tree, flags) = self.resolve_arc(db)?;
         let enc = encode_key(flags, key)?;
+        crate::op_counts::record_hw_get(&tree);
         let tx = self.tx.get_mut();
         if tx.get(&tree, &enc).map_err(|e| StorageError::from(HardwoodError::from(e)))?.is_some() {
             return Ok(false);
@@ -631,13 +912,13 @@ impl KvMut for HardwoodWriteTxn<'_, '_> {
     }
 
     fn del(&mut self, db: SubDbHandle, key: &[u8]) -> Result<bool, StorageError> {
-        let (tree, flags) = self.registry.borrow().resolve(db)?;
+        let (tree, flags) = self.resolve_arc(db)?;
         let enc = encode_key(flags, key)?;
         self.tx.get_mut().delete(&tree, &enc).map_err(|e| StorageError::from(HardwoodError::from(e)))
     }
 
     fn truncate(&mut self, db: SubDbHandle) -> Result<(), StorageError> {
-        let (tree, _) = self.registry.borrow().resolve(db)?;
+        let (tree, _) = self.resolve_arc(db)?;
         // O(1) zero-page-read range clear in hardwood that preserves the tree's `made()` catalog entry
         // (matching LMDB `mdb_drop(..., 0)` semantics).
         let all = (Bound::Unbounded, Bound::Unbounded);
@@ -646,7 +927,7 @@ impl KvMut for HardwoodWriteTxn<'_, '_> {
     }
 
     fn delete_range(&mut self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, StorageError> {
-        let (tree, flags) = self.registry.borrow().resolve(db)?;
+        let (tree, flags) = self.resolve_arc(db)?;
         let range = (encode_bound(flags, start)?, encode_bound(flags, end)?);
         self.tx.get_mut().delete_range(&tree, &range).map_err(|e| StorageError::from(HardwoodError::from(e)))
     }
@@ -654,7 +935,7 @@ impl KvMut for HardwoodWriteTxn<'_, '_> {
 
 impl HardwoodStore {
     /// Runs a `KvRead` closure directly over a `hardwood` snapshot using this store's sub-DB registry.
-    pub fn read_kv<T, E>(&self, f: impl FnOnce(&HardwoodSnapTxn<'_, '_>) -> Result<T, E>) -> Result<(T, Seq), E>
+    pub fn read_kv<T, E>(&self, f: impl FnOnce(&HardwoodSnapTxn<'_>) -> Result<T, E>) -> Result<(T, Seq), E>
     where
         E: From<HardwoodError>,
     {
@@ -667,8 +948,8 @@ impl HardwoodStore {
 
     /// Runs a `KvRead + KvMut` closure directly inside a `replacement_epoch`-fenced `hardwood` write.
     ///
-    /// Any sub-DB registrations made inside `f` are automatically rolled back if the write fails or
-    /// aborts.
+    /// Uncommitted sub-DB registrations are staged in a private overlay and merged into the shared
+    /// `SubDbRegistry` ONLY if the write commits.
     pub fn write_kv<T, E>(
         &self,
         f: impl FnOnce(&mut HardwoodWriteTxn<'_, '_>) -> Result<T, E>,
@@ -676,13 +957,18 @@ impl HardwoodStore {
     where
         E: From<HardwoodError>,
     {
-        let guard = RegistryRollbackGuard::new(self.registry());
+        let mut committed_overlay: Option<WriteSubDbOverlay> = None;
         let res = self.write(|tx| {
             let mut txn = HardwoodWriteTxn::new(tx, self.registry()).map_err(E::from)?;
-            f(&mut txn)
+            let val = f(&mut txn)?;
+            committed_overlay = Some(txn.into_overlay());
+            Ok(val)
         });
-        if res.is_ok() {
-            guard.commit();
+        if res.is_ok()
+            && let Some(overlay) = committed_overlay
+            && !overlay.is_empty()
+        {
+            self.registry().write().unwrap_or_else(|e| e.into_inner()).commit_overlay(overlay);
         }
         res
     }
