@@ -7319,4 +7319,213 @@ mod projected_read_tests {
         assert_eq!((cw.puts, cw.dels), (0, 1), "destroy trashed must delete membership key");
         w.commit().unwrap();
     }
+
+    #[test]
+    fn resolve_ext_id_returns_exact_id_and_none_when_missing() {
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x7a; 16]));
+        let clock = SimClock::new(1_000);
+        let (eng, _) =
+            Engine::open(store, vfs, clock, std::path::PathBuf::from("/sim-resolve-ext-id"), DurabilityMode::Unsafe)
+                .unwrap();
+        let mut raw = RawSchema::default();
+        raw.types.insert("Doc".into(), RawType::default());
+        eng.set_schema(&raw).unwrap();
+        let outcome = eng
+            .execute_batch(&[WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("doc-exact-42".into()),
+                fields: vec![],
+            }])
+            .unwrap();
+        let ek = eng.get_row(&outcome.created_ids[0]).unwrap().expect("created row").key;
+        assert_eq!(eng.resolve_ext_id(ek).unwrap().as_deref(), Some("doc-exact-42"));
+        assert_eq!(eng.resolve_ext_id(EntityKey(u64::MAX - 1)).unwrap(), None);
+    }
+
+    #[test]
+    fn with_read_pinned_caches_verified_seq_for_nonzero_native_txnid() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        /// `KvStore` wrapper over `SimKvStore` reporting `has_native_durability() == true`
+        /// and counting `get()` calls on a watched `SubDbHandle` (specifically `dbs.meta`).
+        #[derive(Clone)]
+        struct NativeMetaSpyStore {
+            inner: SimKvStore,
+            meta_gets: Arc<AtomicUsize>,
+            watched_db: Arc<std::sync::Mutex<Option<SubDbHandle>>>,
+        }
+
+        struct SpyRoTxn<'a> {
+            inner: <SimKvStore as KvStore>::RoTxn<'a>,
+            meta_gets: Arc<AtomicUsize>,
+            watched_db: Option<SubDbHandle>,
+        }
+
+        impl<'a> KvRead for SpyRoTxn<'a> {
+            type Cursor<'c>
+                = <<SimKvStore as KvStore>::RoTxn<'a> as KvRead>::Cursor<'c>
+            where
+                Self: 'c;
+            fn get(
+                &self,
+                db: SubDbHandle,
+                key: &[u8],
+            ) -> std::result::Result<Option<std::borrow::Cow<'_, [u8]>>, StorageError> {
+                if self.watched_db == Some(db) {
+                    self.meta_gets.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                self.inner.get(db, key)
+            }
+            fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
+                self.inner.cursor(db)
+            }
+            fn txnid(&self) -> u64 {
+                self.inner.txnid()
+            }
+            fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
+                self.inner.entries(db)
+            }
+            fn open_subdb_existing(
+                &self,
+                name: &str,
+                flags: DbFlags,
+            ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+                self.inner.open_subdb_existing(name, flags)
+            }
+        }
+
+        impl KvStore for NativeMetaSpyStore {
+            type RoTxn<'a>
+                = SpyRoTxn<'a>
+            where
+                Self: 'a;
+            type DirectRoTxn<'a>
+                = SpyRoTxn<'a>
+            where
+                Self: 'a;
+            type RwTxn<'a>
+                = <SimKvStore as KvStore>::RwTxn<'a>
+            where
+                Self: 'a;
+            type OwnedRwTxn = <SimKvStore as KvStore>::OwnedRwTxn;
+            type MapReadGuard = <SimKvStore as KvStore>::MapReadGuard;
+            type MapWriteGuard<'a>
+                = <SimKvStore as KvStore>::MapWriteGuard<'a>
+            where
+                Self: 'a;
+            type DurablePinToken<'a>
+                = <SimKvStore as KvStore>::DurablePinToken<'a>
+            where
+                Self: 'a;
+
+            fn begin_read(&self) -> std::result::Result<Self::RoTxn<'_>, StorageError> {
+                let watched_db = *self.watched_db.lock().unwrap();
+                Ok(SpyRoTxn { inner: self.inner.begin_read()?, meta_gets: Arc::clone(&self.meta_gets), watched_db })
+            }
+            fn with_read<R, E, F>(&self, f: F) -> std::result::Result<R, E>
+            where
+                E: From<StorageError>,
+                F: for<'a> FnOnce(&Self::DirectRoTxn<'a>) -> std::result::Result<R, E>,
+            {
+                let ro = self.begin_read()?;
+                f(&ro)
+            }
+            fn has_native_durability(&self) -> bool {
+                true
+            }
+            fn begin_write(&self, g: Self::MapReadGuard) -> std::result::Result<Self::RwTxn<'_>, StorageError> {
+                self.inner.begin_write(g)
+            }
+            fn begin_write_owned(&self, g: Self::MapReadGuard) -> std::result::Result<Self::OwnedRwTxn, StorageError> {
+                self.inner.begin_write_owned(g)
+            }
+            fn lock_map_read(&self) -> Self::MapReadGuard {
+                self.inner.lock_map_read()
+            }
+            fn lock_map_write(&self) -> Self::MapWriteGuard<'_> {
+                self.inner.lock_map_write()
+            }
+            fn open_subdb_ro(
+                &self,
+                txn: &Self::RoTxn<'_>,
+                name: &str,
+                flags: DbFlags,
+            ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+                self.inner.open_subdb_ro(&txn.inner, name, flags)
+            }
+            fn sync(&self, g: &Self::MapReadGuard) -> std::result::Result<(), StorageError> {
+                self.inner.sync(g)
+            }
+            fn sync_under_write(&self, g: &Self::MapWriteGuard<'_>) -> std::result::Result<(), StorageError> {
+                self.inner.sync_under_write(g)
+            }
+            fn prepare_durable_pin<'a>(
+                &'a self,
+                g: &'a Self::MapReadGuard,
+            ) -> std::result::Result<Self::DurablePinToken<'a>, StorageError> {
+                self.inner.prepare_durable_pin(g)
+            }
+            fn prepare_durable_pin_under_write<'a>(
+                &'a self,
+                g: &'a Self::MapWriteGuard<'_>,
+            ) -> std::result::Result<Self::DurablePinToken<'a>, StorageError> {
+                self.inner.prepare_durable_pin_under_write(g)
+            }
+            fn pin_txnid(token: &Self::DurablePinToken<'_>) -> u64 {
+                SimKvStore::pin_txnid(token)
+            }
+            fn install_durable_pin<'a>(&'a self, token: Self::DurablePinToken<'a>) {
+                self.inner.install_durable_pin(token);
+            }
+            fn lock_scope_id(&self) -> LockScopeId {
+                self.inner.lock_scope_id()
+            }
+            fn last_txnid(&self) -> std::result::Result<u64, StorageError> {
+                self.inner.last_txnid()
+            }
+            fn roots_sha256(&self) -> std::result::Result<[u8; 32], StorageError> {
+                self.inner.roots_sha256()
+            }
+            fn map_size(&self) -> usize {
+                self.inner.map_size()
+            }
+            fn page_size(&self) -> usize {
+                self.inner.page_size()
+            }
+        }
+
+        let meta_gets = Arc::new(AtomicUsize::new(0));
+        let watched_db = Arc::new(std::sync::Mutex::new(None));
+        let store = NativeMetaSpyStore {
+            inner: SimKvStore::new(SimKvConfig::default()),
+            meta_gets: Arc::clone(&meta_gets),
+            watched_db: Arc::clone(&watched_db),
+        };
+        let vfs = SimVfs::new(BootId([0x7b; 16]));
+        let clock = SimClock::new(1_000);
+        let (eng, _) =
+            Engine::open(store, vfs, clock, std::path::PathBuf::from("/sim-verified-seq"), DurabilityMode::Unsafe)
+                .unwrap();
+        let mut raw = RawSchema::default();
+        raw.types.insert("Doc".into(), RawType::default());
+        eng.set_schema(&raw).unwrap();
+        // Now txnid > 0; start watching `dbs.meta`.
+        *watched_db.lock().unwrap() = Some(eng.dbs().meta);
+        meta_gets.store(0, AtomicOrdering::Relaxed);
+
+        // First read at this txnid verifies `schema_epoch` (1 meta get) and caches `verified_seq`.
+        let txnid1 = eng.with_read_pinned(|ro, _| Ok(ro.txnid())).unwrap();
+        assert!(txnid1 > 0);
+        assert_eq!(meta_gets.load(AtomicOrdering::Relaxed), 1, "first read must verify schema_epoch once");
+
+        // Second read at the SAME txnid must hit `verified_seq` fast path with ZERO meta gets!
+        let txnid2 = eng.with_read_pinned(|ro, _| Ok(ro.txnid())).unwrap();
+        assert_eq!(txnid2, txnid1);
+        assert_eq!(
+            meta_gets.load(AtomicOrdering::Relaxed),
+            1,
+            "second read at same txnid must hit verified_seq cache with 0 additional meta gets"
+        );
+    }
 }

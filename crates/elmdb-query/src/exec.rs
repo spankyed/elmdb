@@ -8078,4 +8078,78 @@ mod budget_tests {
             other => panic!("expected Rows(120), got {other:?}"),
         }
     }
+
+    #[test]
+    fn read_header_meta_caches_live_rows_and_skips_caching_trashed_rows() {
+        use elmdb_engine::catalog::{RawField, RawFieldKind, RawSchema, RawType};
+        use elmdb_engine::commit::Engine;
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DurabilityMode};
+        use elmdb_wire::{EntityTarget, WireOp};
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x7c; 16]));
+        let clock = SimClock::new(1_000);
+        let (eng, _) =
+            Engine::open(store, vfs, clock, PathBuf::from("/sim-header-meta-cache"), DurabilityMode::Unsafe).unwrap();
+        let mut fields = BTreeMap::new();
+        fields.insert("title".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+        let mut types = BTreeMap::new();
+        types.insert("Doc".into(), RawType { fields, ..Default::default() });
+        eng.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+
+        eng.execute_batch(&[
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("live-1".into()),
+                fields: vec![("title".into(), CanonicalValue::String("alive".into()))],
+            },
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("trashed-1".into()),
+                fields: vec![("title".into(), CanonicalValue::String("binned".into()))],
+            },
+            WireOp::Trash { target: EntityTarget::ExternalId("trashed-1".into()) },
+        ])
+        .unwrap();
+        let live_key = eng.get_row("live-1").unwrap().expect("live row").key;
+        let trashed_key = eng.get_row("trashed-1").unwrap().expect("trashed row").key;
+
+        let (ro, sc) = eng.begin_read_pinned().unwrap();
+        let collators = CollatorCache::default();
+        let mut noop = NoopReadRecorder;
+        let mut ctx = ExecCtx {
+            txn: &ro,
+            schema: &sc,
+            dbs: eng.dbs(),
+            collators: &collators,
+            csr_cache: None,
+            meta_cache: None,
+            cached_strategy: None,
+            order_plan_consumed: false,
+            budgets: ExecBudgets::default(),
+            recorder: &mut noop,
+            explain: ExplainPlan::default(),
+            heap_used: 0,
+            row_cache: FxHashMap::default(),
+            raw_row_cache: FxHashMap::default(),
+            cache_raw_rows: true,
+            regex_cache: FxHashMap::default(),
+            force_unoptimized: false,
+            last_emitted_pair: None,
+            last_cursor_field_value: None,
+        };
+
+        // Live row: `read_header_meta` must cache raw bytes so subsequent reads avoid a second get.
+        let (_, is_trashed_live) = ctx.read_header_meta(live_key).unwrap().expect("live row exists");
+        assert!(!is_trashed_live);
+        assert!(ctx.raw_row_cache.contains_key(&live_key), "live row must be cached in raw_row_cache");
+
+        // Trashed row: `read_header_meta` must NOT pollute `raw_row_cache`.
+        let (_, is_trashed_binned) = ctx.read_header_meta(trashed_key).unwrap().expect("trashed row exists");
+        assert!(is_trashed_binned);
+        assert!(!ctx.raw_row_cache.contains_key(&trashed_key), "trashed row must not be cached in raw_row_cache");
+    }
 }
