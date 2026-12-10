@@ -1056,7 +1056,10 @@ impl StateMachineTest for OracleSut {
                             assert_eq!(count_of(&state.db, &q_live), live_before - 1);
                             assert_eq!(count_of(&state.db, &q_all), total_before - 1);
                         } else {
-                            // Already trashed: inner Restore rollback, inner Destroy rollback, then outer Destroy rollback.
+                            // Already trashed: inner Restore rollback (or UniqueViolation if slug was
+                            // reclaimed by a live row), inner Destroy rollback, then outer Destroy rollback.
+                            let slug_conflict =
+                                existing.slug.as_deref().is_some_and(|s| pre.slug_owner(s).is_some_and(|o| o != id));
                             let r_restore: elmdb::Result<()> =
                                 state.db.transact_scoped(TransactOptions::default(), || {
                                     state.db.execute_batch(&[WireOp::Restore {
@@ -1065,7 +1068,11 @@ impl StateMachineTest for OracleSut {
                                     assert_eq!(count_of(&state.db, &q_live), live_before + 1);
                                     Err(Error::new(ErrorCode::ValidationFailed, "rollback trashed restore"))
                                 });
-                            assert_eq!(r_restore.unwrap_err().code, ErrorCode::ValidationFailed);
+                            if slug_conflict {
+                                assert_eq!(r_restore.unwrap_err().code, ErrorCode::UniqueViolation);
+                            } else {
+                                assert_eq!(r_restore.unwrap_err().code, ErrorCode::ValidationFailed);
+                            }
                             assert_eq!(count_of(&state.db, &q_live), live_before);
 
                             let r1: elmdb::Result<()> = state.db.transact_scoped(TransactOptions::default(), || {
@@ -1091,12 +1098,18 @@ impl StateMachineTest for OracleSut {
 
                     // Also exercise an outer COMMIT after a rolled-back inner trash-lifecycle savepoint
                     // (leaves model state unchanged because the inner op rolled back and outer did a no-op).
+                    let slug_conflict = existing.trashed
+                        && existing.slug.as_deref().is_some_and(|s| pre.slug_owner(s).is_some_and(|o| o != id));
                     state
                         .db
                         .transact_scoped(TransactOptions::default(), || {
                             let inner: elmdb::Result<()> = state.db.transact_scoped(TransactOptions::default(), || {
                                 if !existing.trashed {
                                     state.db.execute_batch(&[WireOp::Trash {
+                                        target: EntityTarget::ExternalId(id.into()),
+                                    }])?;
+                                } else if slug_conflict {
+                                    state.db.execute_batch(&[WireOp::Destroy {
                                         target: EntityTarget::ExternalId(id.into()),
                                     }])?;
                                 } else {
@@ -1299,6 +1312,7 @@ fn step_coverage_guard_runs_all_oracle_transitions() {
             extra: None,
         },
         Transition::Restore { id_idx: 1 }, // UniqueViolation against live n5!
+        Transition::TrashSavepointRollback { id_idx: 1 }, // already-trashed WITH reclaimed slug conflict
         Transition::Destroy { id_idx: 5 }, // frees slug again
         Transition::Restore { id_idx: 1 }, // now succeeds!
         Transition::Unset { id_idx: 1, clear_slug: true, clear_extra: false },
