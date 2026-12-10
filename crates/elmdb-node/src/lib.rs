@@ -19,8 +19,8 @@ use elmdb::protocol::{
 };
 use elmdb::{
     BackupInto, BuildPolicy, ChangedPosition, CursorAdvanceSpec, CursorPassTarget, CursorPositionTarget, Durability,
-    DurabilityMode, EdgeDir, ExecBudgets, HardwoodError, StoredCursorValue, TransactOptions as EngineTransactOptions,
-    TypeMask, WatchId, WatchMode, WatchPolicy, js_safe_to_seq, seq_to_js_safe, u64_to_seq,
+    DurabilityMode, EdgeDir, ExecBudgets, StoredCursorValue, TransactOptions as EngineTransactOptions, TypeMask,
+    WaitDurableOutcome, WatchId, WatchMode, WatchPolicy, js_safe_to_seq, seq_to_js_safe,
 };
 use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode};
 use napi::bindgen_prelude::*;
@@ -3327,25 +3327,29 @@ impl Database {
         })
     }
 
-    #[napi(ts_return_type = "Promise<'durable' | 'lost'>")]
+    #[napi(
+        ts_return_type = "Promise<{ readonly state: 'durable'; readonly durableSeq: number } | { readonly state: 'lost' }>"
+    )]
     pub fn wait_durable(&self, env: Env, seq: f64) -> Result<Unknown<'static>, Code> {
         self.health.guarded("Database.waitDurable", || {
             let seq = whole("seq", Some(seq), 0.0)?.expect("present");
             let (deferred, promise) = env
-                .create_deferred::<String, _>()
+                .create_deferred::<Unknown<'static>, _>()
                 .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?;
             self.inner.wait_durable_async(
                 seq,
                 Box::new(move |res| {
                     deferred.resolve(move |env| match res {
-                        Ok(Durability::Durable) => Ok("durable".to_owned()),
-                        Ok(Durability::Lost) => Ok("lost".to_owned()),
-                        Ok(Durability::NotYet) => {
-                            let err = elmdb::hardwood_error_to_elmdb(HardwoodError::DurabilityNotYet {
-                                seq: u64_to_seq(seq),
-                            });
-                            Err(napi::Error::from(JsError::from(to_js(err)).into_unknown(env)))
-                        }
+                        Ok(WaitDurableOutcome::Durable { durable_seq }) => match seq_to_js_safe(durable_seq) {
+                            Ok(safe) => {
+                                json_value_to_js(&env, serde_json::json!({ "state": "durable", "durableSeq": safe }))
+                            }
+                            Err(hw_err) => {
+                                let err = elmdb::hardwood_error_to_elmdb(hw_err);
+                                Err(napi::Error::from(JsError::from(to_js(err)).into_unknown(env)))
+                            }
+                        },
+                        Ok(WaitDurableOutcome::Lost) => json_value_to_js(&env, serde_json::json!({ "state": "lost" })),
                         Err(hw_err) => {
                             let err = elmdb::hardwood_error_to_elmdb(hw_err);
                             Err(napi::Error::from(JsError::from(to_js(err)).into_unknown(env)))

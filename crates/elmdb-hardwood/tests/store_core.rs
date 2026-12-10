@@ -612,14 +612,15 @@ fn wait_durable_and_worker_settle_committed_after_reopen_before_new_epoch_write(
     };
 
     // Reopen into a new epoch WITHOUT performing any write yet (hardwood pending_epoch state):
-    // both sync `wait_durable_strict` and async `enqueue_wait_durable` must settle `committed()` to Durable.
+    // async `enqueue_wait_durable` must settle `committed()` to Durable BEFORE any sync write,
+    // and `wait_durable_strict` must likewise settle cleanly.
     let reopened = HardwoodStore::open(dir.path()).expect("reopen");
     assert_eq!(reopened.committed().expect("committed"), c1_seq);
-    reopened.wait_durable_strict(c1_seq).expect("wait_durable_strict on reopened committed()");
     assert_eq!(
         reopened.enqueue_wait_durable(c1_seq).wait().expect("worker wait_durable on reopened committed()"),
-        Durability::Durable
+        elmdb_hardwood::WaitDurableOutcome::Durable { durable_seq: c1_seq }
     );
+    reopened.wait_durable_strict(c1_seq).expect("wait_durable_strict on reopened committed()");
     reopened.close();
 }
 

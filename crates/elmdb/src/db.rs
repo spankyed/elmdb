@@ -967,6 +967,13 @@ impl Database {
         self.store.wait_durable_async(s, on_settled);
     }
 
+    /// Total number of sync rounds (`wait_durable` calls) issued by this database's lazy durability
+    /// worker so far (lock-free, zero actor hops).
+    #[must_use]
+    pub fn durability_worker_sync_count(&self) -> u64 {
+        self.store.durability_worker_sync_count()
+    }
+
     /// Rebuilds the live `Engine` handle against the existing `HardwoodKvStore` under an exclusive
     /// lifecycle barrier (`with_exclusive_replace`), preserving Rust `beforeCommit` hooks, reusing
     /// `self.registry`, validating collator versions, and refreshing caches + watches.
@@ -4960,7 +4967,11 @@ mod tests {
                 let _ = tx_d.send(res);
             }),
         );
-        assert_eq!(rx_d.recv().unwrap().unwrap(), Durability::Durable);
+        assert!(matches!(
+            rx_d.recv().unwrap().unwrap(),
+            elmdb_hardwood::WaitDurableOutcome::Durable { durable_seq }
+                if elmdb_hardwood::seq_to_u64(durable_seq) >= r1.commit_seq
+        ));
 
         // 3. Cursors: read_cursor, advance_cursor (error outside txn, RYOW inside txn, prune), reset_cursor (in-txn & standalone).
         assert!(db.read_cursor("idx").unwrap().is_none());

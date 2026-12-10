@@ -4,7 +4,9 @@ import { EarsError, toEarsError } from './errors.ts';
 export type DurabilityState = 'durable' | 'not_yet' | 'lost';
 
 /** Settled durability outcome returned by `admin.waitDurable(seq)`. */
-export type SettledDurability = 'durable' | 'lost';
+export type SettledDurability =
+  | { readonly state: 'durable'; readonly durableSeq: number }
+  | { readonly state: 'lost' };
 
 /** Cursor position within the change feed (`api-decisions.md` §14). */
 export interface ChangedPosition {
