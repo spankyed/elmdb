@@ -3429,6 +3429,9 @@ mod queue_unit_tests {
             .with_read(|ro| -> Result<(), StorageError> {
                 assert!(!ro.is_integer_key(str_db)?);
                 assert!(ro.is_integer_key(int_db)?);
+                let sel = ro.select(str_db, 1)?.expect("select supported").expect("row 1");
+                assert_eq!(sel.0.as_ref(), b"b");
+                assert_eq!(sel.1.as_ref(), b"2");
                 Ok(())
             })
             .unwrap();
@@ -3471,7 +3474,7 @@ mod queue_unit_tests {
         );
         drop(gate);
 
-        // 4. `HardwoodWriteTxn::select` directly via `HardwoodStore`.
+        // 4. `HardwoodWriteTxn::{select, del}` directly via `HardwoodStore`.
         let dir2 = tempfile::tempdir().unwrap();
         let hw = crate::HardwoodStore::open(dir2.path()).unwrap();
         let reg = Arc::new(RwLock::new(crate::kv::SubDbRegistry::new()));
@@ -3484,9 +3487,20 @@ mod queue_unit_tests {
             assert_eq!(row.0.as_ref(), b"k2");
             assert_eq!(row.1.as_ref(), b"v2");
             assert!(w.select(db, 5)?.expect("select supported").is_none());
+            assert!(w.del(db, b"k1")?);
+            assert!(!w.del(db, b"missing")?);
             Ok(())
         })
         .unwrap();
         hw.close();
+
+        // 5. `with_read_inner` maps missing `data` file (`ErrorKind::NotFound`) to `StorageError::NoDatabase`.
+        let dir3 = tempfile::tempdir().unwrap();
+        let store3 = HardwoodKvStore::open(dir3.path(), false).unwrap();
+        store3.invalidate_thread_readers();
+        std::fs::remove_file(dir3.path().join("data")).unwrap();
+        let err = store3.with_read(|_| Ok::<_, StorageError>(())).unwrap_err();
+        assert!(matches!(err, StorageError::NoDatabase(_)), "expected NoDatabase, got {err:?}");
+        drop(store3);
     }
 }

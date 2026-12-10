@@ -5130,7 +5130,8 @@ mod tests {
         let db = Database::open(dir.path(), OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() })
             .unwrap();
         let schema: Schema = serde_json::from_value(serde_json::json!({
-            "types": { "Note": { "fields": { "t": { "type": "string" } } } }
+            "types": { "Note": { "fields": { "t": { "type": "string" } } } },
+            "relations": { "LINKS": { "endpoints": [{ "source": "Note", "target": "Note" }] } }
         }))
         .unwrap();
         db.set_schema(&schema).unwrap();
@@ -5227,27 +5228,64 @@ mod tests {
         assert_eq!(ok, 99);
         assert_eq!(succeed_on_last_calls, MAX_SNAPSHOT_EXPIRED_RETRIES + 1);
 
-        // 4. `ReadView::{get_field, get_counter, list_counters}`, `next_counter_bounded`,
+        // 4. Exhaustive `ReadView` coverage (both Direct and Active txn), `next_counter_bounded`,
         // `apply_schema_change` cache clear, `is_read_seq_durable`, and `close_inner`.
-        assert_eq!(db.read_scoped(|v| v.get_field("n1", "t")).unwrap(), Some(CanonicalValue::String("hi".into())));
+        db.execute_batch(&[WireOp::Link {
+            rel_kind: "LINKS".into(),
+            source: EntityTarget::ExternalId("n1".into()),
+            target: EntityTarget::ExternalId("n2".into()),
+            weight: None,
+            info: None,
+        }])
+        .unwrap();
         assert_eq!(db.next_counter_bounded("c1", 10).unwrap(), 1);
         assert_eq!(db.next_counter_bounded("c1", 10).unwrap(), 2);
-        assert_eq!(db.read_scoped(|v| v.get_counter("c1")).unwrap(), 2);
-        let counters = db.read_scoped(|v| v.list_counters()).unwrap();
-        assert_eq!(counters.get("c1"), Some(&2));
 
-        // Populate query plan cache, then apply a real schema change (epoch bumps) and confirm
-        // cache clears; re-applying the identical schema leaves cache intact.
         let q = crate::QuerySpec {
             source: crate::QuerySource::Type { type_name: "Note".into(), include_trashed: false },
             steps: vec![],
             terminal: Some(crate::QueryTerminal::Count),
             explain: false,
         };
+        let assert_read_view = |v: &ReadView<'_, '_>| -> Result<()> {
+            assert!(v.schema().type_by_name("Note").is_some());
+            assert!(v.read_seq() > 0);
+            assert!(v.get_row("n1")?.is_some());
+            assert!(v.get_row("missing")?.is_none());
+            assert!(v.get_row_resolved("n1")?.is_some());
+            assert!(v.get_canonical_row_resolved("n1")?.is_some());
+            assert_eq!(v.get_field("n1", "t")?, Some(CanonicalValue::String("hi".into())));
+            assert_eq!(v.get_edges("n1", Some("LINKS"), EdgeDir::Out)?.len(), 1);
+            assert_eq!(v.get_edges("n2", Some("LINKS"), EdgeDir::In)?.len(), 1);
+            assert_eq!(v.get_edges("n1", Some("LINKS"), EdgeDir::Both)?.len(), 1);
+            assert_eq!(v.get_edges_resolved("n1", Some("LINKS"), EdgeDir::Out)?.len(), 1);
+            assert_eq!(v.get_canonical_edges_resolved("n1", Some("LINKS"), EdgeDir::Out)?.len(), 1);
+            assert_eq!(
+                v.get_canonical_edges_resolved_filtered("n1", Some("LINKS"), EdgeDir::Out, Some("n2"))?.len(),
+                1
+            );
+            assert!(v.get_canonical_edges_resolved_filtered("n1", Some("LINKS"), EdgeDir::Out, Some("n1"))?.is_empty());
+            assert_eq!(v.get_counter("c1")?, 2);
+            assert_eq!(v.list_counters()?.get("c1"), Some(&2));
+            assert!(!v.changed_since(&["Note"], &ChangedPosition::at(elmdb_hardwood::Seq::NONE), 10)?.ids.is_empty());
+            assert!(v.read_cursor("proj/test")?.is_some());
+            let plan = compile_query_spec(v.schema(), &q, &mut |_: &str| Ok(None))?;
+            let out = v.execute_query(&plan, ExecBudgets::default())?;
+            assert!(matches!(out.result, elmdb_query::QueryResult::Count(2)));
+            let ans = v.execute_query_spec(&q, ExecBudgets::default())?;
+            assert!(matches!(ans.body, crate::QueryAnswerBody::Count { count: 2 }));
+            Ok(())
+        };
+        db.read_scoped(assert_read_view).unwrap();
+        db.transact_scoped(TransactOptions::default(), || db.read_scoped(assert_read_view)).unwrap();
+
+        // Populate query plan cache, then apply a real schema change (epoch bumps) and confirm
+        // cache clears.
         let _ = db.execute_query_spec(&q, ExecBudgets::default()).unwrap();
         assert!(db.query_engine.cache_stats().entries >= 1);
         let schema2: Schema = serde_json::from_value(serde_json::json!({
-            "types": { "Note": { "fields": { "t": { "type": "string" }, "extra": { "type": "string", "optional": true } } } }
+            "types": { "Note": { "fields": { "t": { "type": "string" }, "extra": { "type": "string", "optional": true } } } },
+            "relations": { "LINKS": { "endpoints": [{ "source": "Note", "target": "Note" }] } }
         }))
         .unwrap();
         db.set_schema(&schema2).unwrap();

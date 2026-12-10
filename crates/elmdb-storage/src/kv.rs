@@ -902,6 +902,8 @@ mod kv_read_default_tests {
 
         // Grouped + force_sync=false does NOT sync; Grouped + force_sync=true DOES sync.
         let mut w1 = gate.begin_write().unwrap();
+        assert!(w1.rank(SubDbHandle::from_raw(1), b"a").unwrap().is_none());
+        assert!(w1.select(SubDbHandle::from_raw(1), 0).unwrap().is_none());
         assert_eq!(w1.commit_seq_override(), Some(42));
         assert!(matches!(w1.unit_poison_error(), Some(StorageError::WriteConflict(_))));
         w1.mark_maintains().unwrap();

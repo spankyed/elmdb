@@ -1159,5 +1159,18 @@ mod phase2_optimizer_tests {
         // 3. `any_index_not_ready_for_type` is `false` for A (ready) and `true` for B (not ready).
         assert!(!any_index_not_ready_for_type(&ro, &eng.dbs(), None, &sc, &collators, tid_a).unwrap());
         assert!(any_index_not_ready_for_type(&ro, &eng.dbs(), None, &sc, &collators, tid_b).unwrap());
+
+        // 4. `find_best_compound_value_index` returns `Some(idx_b_val)` once `idx_b_val` is Ready.
+        drop(ro);
+        eng.run_maintenance_write(|txn, _schema, dbs| {
+            write_build_state(txn, dbs, idx_b_id, &BuildState::Ready)?;
+            Ok(())
+        })
+        .unwrap();
+        let (ro2, sc2) = eng.begin_read_pinned().unwrap();
+        let title_b = sc2.type_by_name("B").unwrap().field_by_name("title").unwrap().id;
+        let conjunct = crate::ir::FilterExpr::Eq(title_b, elmdb_wire::CanonicalValue::String("x".into()));
+        let best = find_best_compound_value_index(&ro2, &eng.dbs(), &sc2, tid_b, &[conjunct], None).unwrap();
+        assert_eq!(best.map(|m| m.index_name), Some("idx_b_val".to_owned()));
     }
 }

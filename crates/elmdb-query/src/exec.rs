@@ -8172,6 +8172,9 @@ mod budget_tests {
             assert_eq!(ctx.explain.rows_scanned, expected_scans);
         }
 
+        // `read_field` returns decoded `CanonicalValue` from `raw_row_cache`.
+        assert_eq!(ctx.read_field(live_key, title_fid).unwrap(), Some(Some(CanonicalValue::String("alive".into()))));
+
         // `take_raw_row` must return the cached bytes and release `heap_used`.
         assert!(ctx.heap_used > 0);
         let raw = ctx.take_raw_row(live_key).expect("live row must be present in raw_row_cache");
