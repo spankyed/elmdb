@@ -1130,13 +1130,15 @@ mod phase2_optimizer_tests {
         let mut a_indexes = BTreeMap::new();
         a_indexes.insert(
             "idx_a_order".into(),
-            RawIndex { kind: RawIndexKind::Order { field: "title".into(), locale: "en-US".into() } },
+            RawIndex {
+                kind: RawIndexKind::Order { field: "title".into(), locale: "en-US".into(), store_ext_id: true },
+            },
         );
         raw.types.insert("A".into(), RawType { fields: fields.clone(), indexes: a_indexes, ..Default::default() });
         let mut b_indexes = BTreeMap::new();
         b_indexes.insert(
             "idx_b_val".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["title".into()], unique: false } },
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["title".into()], unique: false, store_ext_id: true } },
         );
         raw.types.insert("B".into(), RawType { fields, indexes: b_indexes, ..Default::default() });
         eng.set_schema(&raw).unwrap();

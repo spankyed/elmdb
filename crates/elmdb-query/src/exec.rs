@@ -8674,7 +8674,7 @@ mod budget_tests {
         let mut note_indexes = BTreeMap::new();
         note_indexes.insert(
             "idx_note_title".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["title".into()], unique: false } },
+            RawIndex { kind: RawIndexKind::Value { fields: vec!["title".into()], unique: false, store_ext_id: true } },
         );
         raw.types.insert("Note".into(), RawType { fields, indexes: note_indexes, ..Default::default() });
         let mut other_indexes = BTreeMap::new();
@@ -8756,6 +8756,7 @@ mod budget_tests {
                     index_name: "idx_note_title",
                     fields: &[title_fid],
                     unique: false,
+                    store_ext_id: true,
                 },
                 n1_key,
                 None,
@@ -8808,11 +8809,14 @@ mod budget_tests {
             force_unoptimized: false,
             last_emitted_pair: None,
             last_cursor_field_value: None,
+            collect_ext_ids: false,
+            resolved_ext_ids: FxHashMap::default(),
+            resolved_ext_ids_bytes: 0,
         };
         let _ =
             eval_terminal(&mut ctx_cur, &order_node, &TerminalSpec::Rows { fields: Some(title_only.clone()) }).unwrap();
         assert_eq!(
-            ctx_cur.last_cursor_field_value,
+            ctx_cur.last_cursor_field_value.map(|(_, _, v)| v),
             Some(CanonicalValue::Int(10)),
             "limit > 0 with unprojected order field must capture last_cursor_field_value"
         );
@@ -8881,6 +8885,9 @@ mod budget_tests {
             force_unoptimized: false,
             last_emitted_pair: None,
             last_cursor_field_value: None,
+            collect_ext_ids: false,
+            resolved_ext_ids: FxHashMap::default(),
+            resolved_ext_ids_bytes: 0,
         };
         let _ =
             eval_terminal(&mut ctx_spy, &desc_node, &TerminalSpec::Rows { fields: Some(title_only.clone()) }).unwrap();
@@ -8915,6 +8922,9 @@ mod budget_tests {
             force_unoptimized: false,
             last_emitted_pair: None,
             last_cursor_field_value: None,
+            collect_ext_ids: false,
+            resolved_ext_ids: FxHashMap::default(),
+            resolved_ext_ids_bytes: 0,
         };
         let _ = eval_terminal(&mut ctx_tight, &desc_node, &TerminalSpec::Rows { fields: Some(title_only) }).unwrap();
         assert_eq!(ctx_tight.explain.rows_scanned, 3);
@@ -8942,6 +8952,9 @@ mod budget_tests {
             force_unoptimized: false,
             last_emitted_pair: None,
             last_cursor_field_value: None,
+            collect_ext_ids: false,
+            resolved_ext_ids: FxHashMap::default(),
+            resolved_ext_ids_bytes: 0,
         };
         let fuzzy = ScoreSpec::FuzzyLabel { field: title_fid, query: "alpha".into(), max_distance: 1 };
         let stream = eval_score(&mut ctx, &note_src, &fuzzy, None).unwrap();
@@ -8989,6 +9002,9 @@ mod budget_tests {
             force_unoptimized: false,
             last_emitted_pair: None,
             last_cursor_field_value: None,
+            collect_ext_ids: false,
+            resolved_ext_ids: FxHashMap::default(),
+            resolved_ext_ids_bytes: 0,
         };
         let ready_hits =
             eval_score_signal(&mut ctx2, &note_src, &ScoreSpec::RankIndex { index_id: other_rank_id }, None, None)
