@@ -534,6 +534,7 @@ impl OracleSut {
                     after_score: None,
                     after_value: None,
                     after_cursor: None,
+                    offset: None,
                     limit: Some(20),
                 }],
                 terminal: Some(QueryTerminal::Ids),

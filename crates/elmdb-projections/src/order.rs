@@ -2,9 +2,10 @@
 //!
 //! Layout inside the index's pooled `SubDbSlot`:
 //! - `0x00` -> 32-byte `CollatorStamp` (SHA-256 of locale, layout, sort-key cap, and 24 probe sort keys)
-//! - `0x01 || escaped_sort_key_prefix || 0x00 0x00 || cut(1B: 0|1) || EntityKey(8B BE)` -> `()`
-//! - `0x02 || EntityKey(8B BE)` -> `()` (missing / null / non-string)
+//! - `0x01 || escaped_sort_key_prefix || 0x00 0x00 || cut(1B: 0|1) || EntityKey(8B BE)` -> `ext_id_utf8` (when `store_ext_id`) or `""`
+//! - `0x02 || EntityKey(8B BE)` -> `ext_id_utf8` (when `store_ext_id`) or `""` (missing / null / non-string)
 
+use std::ops::Bound;
 use std::sync::Arc;
 
 use elmdb_engine::{EntityKey, FieldId, PackedRow, SystemDbs, read_packed_row};
@@ -174,11 +175,22 @@ pub fn stamp_matches<R: KvRead>(txn: &R, db: SubDbHandle, cached: &CachedCollato
     Ok(txn.get(db, &[TAG_STAMP])?.as_deref() == Some(cached.stamp.as_slice()))
 }
 
+fn decode_optional_ext_id(v: &[u8]) -> Result<Option<String>> {
+    if v.is_empty() {
+        return Ok(None);
+    }
+    let s =
+        std::str::from_utf8(v).map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "non-UTF-8 ext_id in order index"))?;
+    Ok(Some(s.to_owned()))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn apply_delta<W: KvMut>(
     txn: &mut W,
     db: SubDbHandle,
     cached: &CachedCollator,
     field: FieldId,
+    store_ext_id: bool,
     key: EntityKey,
     before: Option<&PackedRow>,
     after: Option<&PackedRow>,
@@ -196,7 +208,12 @@ pub fn apply_delta<W: KvMut>(
     }
     let old_s = before.and_then(|r| extract_str(r, field));
     let new_s = after.and_then(|r| extract_str(r, field));
-    if before.is_some() == after.is_some() && old_s == new_s {
+    let ext_id_changed = store_ext_id
+        && match (before, after) {
+            (Some(b), Some(a)) => b.header.ext_id != a.header.ext_id,
+            _ => false,
+        };
+    if before.is_some() == after.is_some() && old_s == new_s && !ext_id_changed {
         return Ok(());
     }
 
@@ -211,13 +228,14 @@ pub fn apply_delta<W: KvMut>(
         }
     }
 
-    if after.is_some() {
+    if let Some(after_row) = after {
+        let val: &[u8] = if store_ext_id { after_row.header.ext_id.as_bytes() } else { &[] };
         match new_s {
             Some(s) => {
-                txn.put(db, &order_key(&cached.collator, s, key), &[])?;
+                txn.put(db, &order_key(&cached.collator, s, key), val)?;
             }
             None => {
-                txn.put(db, &missing_key(key), &[])?;
+                txn.put(db, &missing_key(key), val)?;
             }
         }
     }
@@ -235,6 +253,18 @@ pub fn ensure_stamp_matches<R: KvRead>(txn: &R, db: SubDbHandle, cached: &Cached
     Ok(())
 }
 
+/// Counts entries in `TAG_MISSING` in O(log N) via `KvRead::count_in`, returning `Ok(None)` on
+/// backends without counted B-trees.
+pub fn count_missing_keys<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<Option<u64>> {
+    Ok(txn.count_in(db, Bound::Included(&[TAG_MISSING]), Bound::Excluded(&[TAG_MISSING + 1]))?)
+}
+
+/// Counts entries in `TAG_ORDER` in O(log N) via `KvRead::count_in`, returning `Ok(None)` on
+/// backends without counted B-trees.
+pub fn count_order_keys<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<Option<u64>> {
+    Ok(txn.count_in(db, Bound::Included(&[TAG_ORDER]), Bound::Excluded(&[TAG_ORDER + 1]))?)
+}
+
 /// Streams `EntityKey`s in exact ICU collation order (resolving rare >240 B cut-key ties via primary lookup).
 pub fn scan_ordered<R: KvRead>(
     txn: &R,
@@ -245,6 +275,28 @@ pub fn scan_ordered<R: KvRead>(
     reverse: bool,
     limit: Option<usize>,
 ) -> Result<Vec<EntityKey>> {
+    let pairs = scan_ordered_with_ext_ids(txn, dbs, db, cached, field, reverse, 0, limit, false)?;
+    Ok(pairs.into_iter().map(|(k, _)| k).collect())
+}
+
+/// Streams `(EntityKey, Option<ext_id>)` pairs in exact ICU collation order starting at 0-based `offset`.
+///
+/// Uses O(log N) `KvRead::rank` + `KvRead::select` on `TAG_ORDER` when `offset > 0` and supported
+/// by the backend, backing up across any >240 B cut-key tie group that straddles `offset` so
+/// tie resolution matches a full scan identically. Skips UTF-8 `ext_id` allocation when
+/// `decode_ext_ids == false`.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_ordered_with_ext_ids<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    db: SubDbHandle,
+    cached: &CachedCollator,
+    field: FieldId,
+    reverse: bool,
+    offset: u64,
+    limit: Option<usize>,
+    decode_ext_ids: bool,
+) -> Result<Vec<(EntityKey, Option<String>)>> {
     let cap = limit.unwrap_or(usize::MAX);
     if cap == 0 {
         return Ok(Vec::new());
@@ -256,11 +308,65 @@ pub fn scan_ordered<R: KvRead>(
         prefix: Vec<u8>,
         cut: bool,
         key: EntityKey,
+        ext_id: Option<String>,
     }
+
+    let mut skip_resolved: usize = 0;
+    let mut start_key_override: Option<Vec<u8>> = None;
+    if offset > 0 {
+        if let (Some(base_rank), Some(end_rank)) = (txn.rank(db, &[TAG_ORDER])?, txn.rank(db, &[TAG_ORDER + 1])?) {
+            let total = end_rank.saturating_sub(base_rank);
+            if offset >= total {
+                return Ok(Vec::new());
+            }
+            let target_rank = if !reverse { base_rank + offset } else { end_rank - 1 - offset };
+            let Some(Some((sel_k, _))) = txn.select(db, target_rank)? else {
+                return Ok(Vec::new());
+            };
+            if sel_k.first() != Some(&TAG_ORDER) || sel_k.len() < 12 {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated order index key"));
+            }
+            let sel_cut = sel_k[sel_k.len() - 9] != 0;
+            if !sel_cut {
+                start_key_override = Some(sel_k.into_owned());
+            } else {
+                // Walk backwards across the single >240 B cut-key tie group straddling `target_rank`.
+                let sel_prefix = sel_k[1..sel_k.len() - 9].to_vec();
+                let mut cur = txn.cursor(db)?;
+                let mut back_steps = 0usize;
+                let mut group_start = sel_k.into_owned();
+                let _ = cur.seek_ge(&group_start)?;
+                loop {
+                    let prev_step = if reverse { cur.next()? } else { cur.prev()? };
+                    let Some((pk, _)) = prev_step else {
+                        break;
+                    };
+                    if pk.first() != Some(&TAG_ORDER) || pk.len() < 12 {
+                        break;
+                    }
+                    let p_cut = pk[pk.len() - 9] != 0;
+                    if !p_cut || pk[1..pk.len() - 9] != sel_prefix[..] {
+                        break;
+                    }
+                    back_steps += 1;
+                    group_start = pk.into_owned();
+                }
+                skip_resolved = back_steps;
+                start_key_override = Some(group_start);
+            }
+        } else {
+            skip_resolved = offset.min(usize::MAX as u64) as usize;
+        }
+    }
+
+    let want_total = if cap == usize::MAX { usize::MAX } else { skip_resolved.saturating_add(cap) };
+
     let mut raw_entries: Vec<Entry> = Vec::new();
     {
         let mut cur = txn.cursor(db)?;
-        let mut step = if !reverse {
+        let mut step = if let Some(ref start_k) = start_key_override {
+            cur.seek_ge(start_k)?
+        } else if !reverse {
             cur.seek_ge(&[TAG_ORDER])?
         } else {
             match cur.seek_ge(&[TAG_ORDER + 1])? {
@@ -268,7 +374,7 @@ pub fn scan_ordered<R: KvRead>(
                 None => cur.last()?,
             }
         };
-        while let Some((k, _)) = step {
+        while let Some((k, v)) = step {
             if k.first() != Some(&TAG_ORDER) {
                 break;
             }
@@ -278,14 +384,15 @@ pub fn scan_ordered<R: KvRead>(
             let key = EntityKey::from_be_bytes(k[k.len() - 8..].try_into().expect("8"));
             let cut = k[k.len() - 9] != 0;
             let prefix = k[1..k.len() - 9].to_vec();
-            raw_entries.push(Entry { prefix, cut, key });
-            // Stop once we have `cap` entries and the next entry cannot tie with `raw_entries[cap - 1]` on a cut prefix.
-            if raw_entries.len() == cap && !cut {
+            let ext_id = if decode_ext_ids { decode_optional_ext_id(&v)? } else { None };
+            raw_entries.push(Entry { prefix, cut, key, ext_id });
+            // Stop once we have `want_total` entries and the next entry cannot tie with `raw_entries[want_total - 1]` on a cut prefix.
+            if raw_entries.len() == want_total && !cut {
                 break;
             }
-            if raw_entries.len() > cap {
+            if raw_entries.len() > want_total {
                 let last_idx = raw_entries.len() - 1;
-                if !raw_entries[last_idx].cut || raw_entries[last_idx].prefix != raw_entries[cap - 1].prefix {
+                if !raw_entries[last_idx].cut || raw_entries[last_idx].prefix != raw_entries[want_total - 1].prefix {
                     raw_entries.pop();
                     break;
                 }
@@ -295,7 +402,8 @@ pub fn scan_ordered<R: KvRead>(
     }
 
     // Resolve any adjacent cut-key ties using full collator comparison on the primary field value.
-    let mut out = Vec::with_capacity(raw_entries.len().min(cap));
+    let mut out = Vec::with_capacity(raw_entries.len().saturating_sub(skip_resolved).min(cap));
+    let mut skipped = 0usize;
     let mut i = 0;
     while i < raw_entries.len() && out.len() < cap {
         let mut j = i + 1;
@@ -305,22 +413,30 @@ pub fn scan_ordered<R: KvRead>(
             }
         }
         if j - i == 1 {
-            out.push(raw_entries[i].key);
+            if skipped < skip_resolved {
+                skipped += 1;
+            } else {
+                out.push((raw_entries[i].key, raw_entries[i].ext_id.take()));
+            }
         } else {
-            let mut group: Vec<(EntityKey, String)> = Vec::with_capacity(j - i);
-            for e in &raw_entries[i..j] {
+            let mut group: Vec<(EntityKey, Option<String>, String)> = Vec::with_capacity(j - i);
+            for e in &mut raw_entries[i..j] {
                 let s = read_packed_row(txn, dbs, e.key)?
                     .and_then(|r| extract_str(&r, field).map(ToOwned::to_owned))
                     .unwrap_or_default();
-                group.push((e.key, s));
+                group.push((e.key, e.ext_id.take(), s));
             }
-            group.sort_by(|(ka, sa), (kb, sb)| {
+            group.sort_by(|(ka, _, sa), (kb, _, sb)| {
                 let ord = cached.collator.compare(sa, sb);
                 let ord = if reverse { ord.reverse() } else { ord };
                 ord.then_with(|| if reverse { kb.cmp(ka) } else { ka.cmp(kb) })
             });
-            for (k, _) in group {
-                out.push(k);
+            for (k, ext_id, _) in group {
+                if skipped < skip_resolved {
+                    skipped += 1;
+                    continue;
+                }
+                out.push((k, ext_id));
                 if out.len() >= cap {
                     break;
                 }
@@ -339,14 +455,48 @@ pub fn scan_missing_keys<R: KvRead>(
     reverse: bool,
     limit: Option<usize>,
 ) -> Result<Vec<EntityKey>> {
+    let pairs = scan_missing_keys_with_ext_ids(txn, db, cached, reverse, 0, limit, false)?;
+    Ok(pairs.into_iter().map(|(k, _)| k).collect())
+}
+
+/// Scans `(EntityKey, Option<ext_id>)` pairs stored in `TAG_MISSING` starting at 0-based `offset`,
+/// using O(log N) `KvRead::rank` + `KvRead::select` when `offset > 0` and supported by the backend.
+pub fn scan_missing_keys_with_ext_ids<R: KvRead>(
+    txn: &R,
+    db: SubDbHandle,
+    cached: &CachedCollator,
+    reverse: bool,
+    offset: u64,
+    limit: Option<usize>,
+    decode_ext_ids: bool,
+) -> Result<Vec<(EntityKey, Option<String>)>> {
     let cap = limit.unwrap_or(usize::MAX);
     if cap == 0 {
         return Ok(Vec::new());
     }
     ensure_stamp_matches(txn, db, cached)?;
+    let mut skip_cursor: u64 = 0;
+    let mut start_key_override: Option<Vec<u8>> = None;
+    if offset > 0 {
+        if let (Some(base_rank), Some(end_rank)) = (txn.rank(db, &[TAG_MISSING])?, txn.rank(db, &[TAG_MISSING + 1])?) {
+            let total = end_rank.saturating_sub(base_rank);
+            if offset >= total {
+                return Ok(Vec::new());
+            }
+            let target_rank = if !reverse { base_rank + offset } else { end_rank - 1 - offset };
+            let Some(Some((sel_k, _))) = txn.select(db, target_rank)? else {
+                return Ok(Vec::new());
+            };
+            start_key_override = Some(sel_k.into_owned());
+        } else {
+            skip_cursor = offset;
+        }
+    }
     let mut out = Vec::new();
     let mut cur = txn.cursor(db)?;
-    let mut step = if !reverse {
+    let mut step = if let Some(ref start_k) = start_key_override {
+        cur.seek_ge(start_k)?
+    } else if !reverse {
         cur.seek_ge(&[TAG_MISSING])?
     } else {
         match cur.seek_ge(&[TAG_MISSING + 1])? {
@@ -354,16 +504,22 @@ pub fn scan_missing_keys<R: KvRead>(
             None => cur.last()?,
         }
     };
-    while let Some((k, _)) = step {
+    while let Some((k, v)) = step {
         if k.first() != Some(&TAG_MISSING) {
             break;
         }
         if k.len() != 9 {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated order missing key"));
         }
-        out.push(EntityKey::from_be_bytes(k[1..9].try_into().expect("8")));
-        if out.len() >= cap {
-            break;
+        if skip_cursor > 0 {
+            skip_cursor -= 1;
+        } else {
+            let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
+            let ext_id = if decode_ext_ids { decode_optional_ext_id(&v)? } else { None };
+            out.push((ek, ext_id));
+            if out.len() >= cap {
+                break;
+            }
         }
         step = if reverse { cur.prev()? } else { cur.next()? };
     }

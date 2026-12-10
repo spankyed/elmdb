@@ -445,6 +445,10 @@
             "unique": {
               "type": "boolean",
               "default": false
+            },
+            "storeExtId": {
+              "type": "boolean",
+              "default": true
             }
           },
           "required": [
@@ -464,6 +468,10 @@
             },
             "locale": {
               "type": "string"
+            },
+            "storeExtId": {
+              "type": "boolean",
+              "default": true
             }
           },
           "required": [

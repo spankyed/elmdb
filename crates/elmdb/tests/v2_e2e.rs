@@ -20,9 +20,14 @@ fn make_schema() -> Schema {
         .insert("priority".into(), FieldDefinition { kind: FieldSpec::Integer, optional: true, nullable: false });
 
     let mut note_indexes = BTreeMap::new();
-    note_indexes
-        .insert("by_priority".into(), IndexDefinition::Value { fields: vec!["priority".into()], unique: false });
-    note_indexes.insert("by_title".into(), IndexDefinition::Order { field: "title".into(), locale: "en".into() });
+    note_indexes.insert(
+        "by_priority".into(),
+        IndexDefinition::Value { fields: vec!["priority".into()], unique: false, store_ext_id: true },
+    );
+    note_indexes.insert(
+        "by_title".into(),
+        IndexDefinition::Order { field: "title".into(), locale: "en".into(), store_ext_id: true },
+    );
     note_indexes
         .insert("search".into(), IndexDefinition::Text { fields: vec![("title".into(), 3), ("body".into(), 1)] });
     note_indexes.insert("fuzzy".into(), IndexDefinition::Trigram { fields: vec!["title".into()] });
@@ -148,6 +153,7 @@ fn full_v2_e2e_lifecycle_queries_watches_hooks_backup_dump_load() {
                 after_score: None,
                 after_value: None,
                 after_cursor: None,
+                offset: None,
                 limit: None,
             },
         ],
@@ -331,9 +337,18 @@ fn review_regressions_lossless_dump_load_backup_sidecar_readonly_and_typed_queri
     );
 
     let mut indexes = BTreeMap::new();
-    indexes.insert("uniq_slug".into(), IndexDefinition::Value { fields: vec!["slug".into()], unique: true });
-    indexes.insert("by_ts".into(), IndexDefinition::Value { fields: vec!["ts".into()], unique: false });
-    indexes.insert("by_peer".into(), IndexDefinition::Value { fields: vec!["peer".into()], unique: false });
+    indexes.insert(
+        "uniq_slug".into(),
+        IndexDefinition::Value { fields: vec!["slug".into()], unique: true, store_ext_id: true },
+    );
+    indexes.insert(
+        "by_ts".into(),
+        IndexDefinition::Value { fields: vec!["ts".into()], unique: false, store_ext_id: true },
+    );
+    indexes.insert(
+        "by_peer".into(),
+        IndexDefinition::Value { fields: vec!["peer".into()], unique: false, store_ext_id: true },
+    );
     indexes.insert(
         "vec".into(),
         IndexDefinition::Vector { fields: vec!["slug".into()], dims: 2, quantization: "sq8".into() },
@@ -471,6 +486,7 @@ fn review_regressions_lossless_dump_load_backup_sidecar_readonly_and_typed_queri
             after_score: None,
             after_value: None,
             after_cursor: None,
+            offset: None,
             limit: Some(10),
         }],
         terminal: Some(QueryTerminal::Ids),
@@ -882,7 +898,10 @@ fn review_regressions_atomic_batch_in_transact_lock_guards_noop_seq_cross_proc_a
     fields.insert("code".into(), FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false });
     fields.insert("body".into(), FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false });
     let mut indexes = BTreeMap::new();
-    indexes.insert("uniq_code".into(), IndexDefinition::Value { fields: vec!["code".into()], unique: true });
+    indexes.insert(
+        "uniq_code".into(),
+        IndexDefinition::Value { fields: vec!["code".into()], unique: true, store_ext_id: true },
+    );
     indexes.insert("fts".into(), IndexDefinition::Text { fields: vec![("body".into(), 1)] });
     let mut types = BTreeMap::new();
     types.insert("Ticket".into(), TypeDefinition { fields, indexes, ..Default::default() });
@@ -1035,12 +1054,10 @@ fn review_regressions_atomic_batch_in_transact_lock_guards_noop_seq_cross_proc_a
     // P0-4 / P1 #10: Real child process adds a new index while THIS process holds `db` open,
     // and THIS already-open handle sees the new index and writes inside a nested savepoint cleanly!
     let mut schema2 = schema.clone();
-    schema2
-        .types
-        .get_mut("Ticket")
-        .unwrap()
-        .indexes
-        .insert("by_body_val".into(), IndexDefinition::Value { fields: vec!["body".into()], unique: false });
+    schema2.types.get_mut("Ticket").unwrap().indexes.insert(
+        "by_body_val".into(),
+        IndexDefinition::Value { fields: vec!["body".into()], unique: false, store_ext_id: true },
+    );
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "child_add_ticket_body_index_helper", "--ignored", "--nocapture"])
         .env("ELMDB_TEST_E2E_DIR", &db_dir)
@@ -1448,8 +1465,8 @@ fn child_batch2_worker() {
                 }
                 for (iname, idef) in tdef.indexes {
                     let def = match idef.kind {
-                        elmdb_engine::RawIndexKind::Value { fields, unique } => {
-                            IndexDefinition::Value { fields, unique }
+                        elmdb_engine::RawIndexKind::Value { fields, unique, store_ext_id } => {
+                            IndexDefinition::Value { fields, unique, store_ext_id }
                         }
                         elmdb_engine::RawIndexKind::Vector { dims, quantization, fields } => {
                             IndexDefinition::Vector { dims, quantization, fields }
@@ -1464,9 +1481,10 @@ fn child_batch2_worker() {
             extra
                 .fields
                 .insert("label".into(), FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false });
-            extra
-                .indexes
-                .insert("by_label".into(), IndexDefinition::Value { fields: vec!["label".into()], unique: false });
+            extra.indexes.insert(
+                "by_label".into(),
+                IndexDefinition::Value { fields: vec!["label".into()], unique: false, store_ext_id: true },
+            );
             schema.types.insert("Extra".into(), extra);
             db.set_schema(&schema).unwrap();
             db.close().unwrap();
@@ -1490,7 +1508,10 @@ fn batch2_map_growth_cross_proc_resize_sidecar_race_opguard_hooks_and_index_disa
         let mut td = TypeDefinition::default();
         td.fields.insert("tag".into(), FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false });
         td.fields.insert("body".into(), FieldDefinition { kind: FieldSpec::String, optional: true, nullable: false });
-        td.indexes.insert("by_tag".into(), IndexDefinition::Value { fields: vec!["tag".into()], unique: false });
+        td.indexes.insert(
+            "by_tag".into(),
+            IndexDefinition::Value { fields: vec!["tag".into()], unique: false, store_ext_id: true },
+        );
         td.indexes.insert(
             "emb".into(),
             IndexDefinition::Vector { dims: 4, quantization: "f32".into(), fields: vec!["body".into()] },
@@ -1803,8 +1824,10 @@ fn batch3_watch_settlement_xproc_maint_future_ids_trashed_graph_trigram_phrase_a
     let mut bad_any_fields = BTreeMap::new();
     bad_any_fields.insert("payload".into(), FieldDefinition { kind: FieldSpec::Any, optional: true, nullable: true });
     let mut bad_any_indexes = BTreeMap::new();
-    bad_any_indexes
-        .insert("ord_payload".into(), IndexDefinition::Order { field: "payload".into(), locale: "en-US".into() });
+    bad_any_indexes.insert(
+        "ord_payload".into(),
+        IndexDefinition::Order { field: "payload".into(), locale: "en-US".into(), store_ext_id: true },
+    );
     bad_any_types.insert(
         "Bad".into(),
         TypeDefinition { fields: bad_any_fields, indexes: bad_any_indexes, ..Default::default() },
@@ -1816,8 +1839,10 @@ fn batch3_watch_settlement_xproc_maint_future_ids_trashed_graph_trigram_phrase_a
     let mut bad_int_fields = BTreeMap::new();
     bad_int_fields.insert("score".into(), FieldDefinition { kind: FieldSpec::Integer, optional: true, nullable: true });
     let mut bad_int_indexes = BTreeMap::new();
-    bad_int_indexes
-        .insert("ord_score".into(), IndexDefinition::Order { field: "score".into(), locale: "en-US".into() });
+    bad_int_indexes.insert(
+        "ord_score".into(),
+        IndexDefinition::Order { field: "score".into(), locale: "en-US".into(), store_ext_id: true },
+    );
     bad_int_types.insert(
         "Bad".into(),
         TypeDefinition { fields: bad_int_fields, indexes: bad_int_indexes, ..Default::default() },
@@ -3663,7 +3688,10 @@ fn strict_group_commit_coalesces_concurrent_writers_with_savepoint_and_hook_isol
     fields.insert("code".into(), FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false });
     fields.insert("payload".into(), FieldDefinition { kind: FieldSpec::String, optional: true, nullable: true });
     let mut indexes = BTreeMap::new();
-    indexes.insert("uniq_code".into(), IndexDefinition::Value { fields: vec!["code".into()], unique: true });
+    indexes.insert(
+        "uniq_code".into(),
+        IndexDefinition::Value { fields: vec!["code".into()], unique: true, store_ext_id: true },
+    );
     let mut types = BTreeMap::new();
     types.insert("Item".into(), TypeDefinition { fields, indexes, ..Default::default() });
     let mut bulk_fields = BTreeMap::new();
@@ -4560,8 +4588,14 @@ fn stack3_opaque_cursor_pagination_oracle_icu_open_hnsw_and_primary_check_corrup
     );
     let mut indexes = BTreeMap::new();
     indexes.insert("fts".into(), IndexDefinition::Text { fields: vec![("title".into(), 2), ("body".into(), 1)] });
-    indexes.insert("ord_title".into(), IndexDefinition::Order { field: "title".into(), locale: "en".into() });
-    indexes.insert("by_title".into(), IndexDefinition::Value { fields: vec!["title".into()], unique: false });
+    indexes.insert(
+        "ord_title".into(),
+        IndexDefinition::Order { field: "title".into(), locale: "en".into(), store_ext_id: true },
+    );
+    indexes.insert(
+        "by_title".into(),
+        IndexDefinition::Value { fields: vec!["title".into()], unique: false, store_ext_id: true },
+    );
     indexes.insert(
         "emb".into(),
         IndexDefinition::Vector { fields: vec!["title".into()], dims: 4, quantization: "sq8".into() },
@@ -4631,6 +4665,7 @@ fn stack3_opaque_cursor_pagination_oracle_icu_open_hnsw_and_primary_check_corrup
                 after_score: None,
                 after_value: None,
                 after_cursor: None,
+                offset: None,
                 limit: Some(100),
             });
             let full_ans = db
@@ -4661,6 +4696,7 @@ fn stack3_opaque_cursor_pagination_oracle_icu_open_hnsw_and_primary_check_corrup
                         after_score: None,
                         after_value: None,
                         after_cursor: cursor.clone(),
+                        offset: None,
                         limit: Some(page_size),
                     });
                     let ans = db
@@ -4861,6 +4897,7 @@ fn stack3_opaque_cursor_pagination_oracle_icu_open_hnsw_and_primary_check_corrup
                         after_score: None,
                         after_value: None,
                         after_cursor: None,
+                        offset: None,
                         limit: Some(3),
                     },
                 ],
@@ -4888,6 +4925,7 @@ fn stack3_opaque_cursor_pagination_oracle_icu_open_hnsw_and_primary_check_corrup
                         after_score: None,
                         after_value: None,
                         after_cursor: Some(p1_cursor.clone()),
+                        offset: None,
                         limit: Some(3),
                     },
                 ],
@@ -4914,6 +4952,7 @@ fn stack3_opaque_cursor_pagination_oracle_icu_open_hnsw_and_primary_check_corrup
                     after_score: None,
                     after_value: None,
                     after_cursor: Some("ec1:corrupted!".into()),
+                    offset: None,
                     limit: Some(3),
                 }],
                 terminal: Some(QueryTerminal::Ids),
@@ -4942,6 +4981,7 @@ fn stack3_opaque_cursor_pagination_oracle_icu_open_hnsw_and_primary_check_corrup
                         after_score: None,
                         after_value: None,
                         after_cursor: Some(p1_cursor),
+                        offset: None,
                         limit: Some(3),
                     },
                 ],
@@ -5026,6 +5066,7 @@ fn stack3_opaque_cursor_pagination_oracle_icu_open_hnsw_and_primary_check_corrup
                     after_score: Some(f64::NAN),
                     after_value: None,
                     after_cursor: None,
+                    offset: None,
                     limit: Some(5),
                 }],
                 terminal: Some(QueryTerminal::Ids),
@@ -5073,6 +5114,7 @@ fn stack3_opaque_cursor_pagination_oracle_icu_open_hnsw_and_primary_check_corrup
                         after_score: None,
                         after_value: None,
                         after_cursor: None,
+                        offset: None,
                         limit: Some(5),
                     }],
                     terminal: Some(QueryTerminal::Ids),
@@ -5128,6 +5170,7 @@ fn stack3_opaque_cursor_pagination_oracle_icu_open_hnsw_and_primary_check_corrup
                         after_score: None,
                         after_value: None,
                         after_cursor: None,
+                        offset: None,
                         limit: Some(2),
                     }],
                     terminal: Some(QueryTerminal::Ids),
@@ -5150,6 +5193,7 @@ fn stack3_opaque_cursor_pagination_oracle_icu_open_hnsw_and_primary_check_corrup
                         after_score: None,
                         after_value: None,
                         after_cursor: c_p1.next_cursor,
+                        offset: None,
                         limit: Some(2),
                     }],
                     terminal: Some(QueryTerminal::Ids),

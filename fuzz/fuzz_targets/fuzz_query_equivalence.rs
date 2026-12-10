@@ -43,10 +43,15 @@ fuzz_target!(|input: FuzzQueryInput| {
     fields.insert("cat".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
     fields.insert("score".into(), RawField { kind: RawFieldKind::Integer, optional: true, nullable: true });
     let mut indexes = BTreeMap::new();
-    indexes.insert("by_cat".into(), RawIndex { kind: RawIndexKind::Value { fields: vec!["cat".into()], unique: false } });
+    indexes.insert(
+        "by_cat".into(),
+        RawIndex { kind: RawIndexKind::Value { fields: vec!["cat".into()], unique: false, store_ext_id: true } },
+    );
     indexes.insert(
         "by_cat_score".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["cat".into(), "score".into()], unique: false } },
+        RawIndex {
+            kind: RawIndexKind::Value { fields: vec!["cat".into(), "score".into()], unique: false, store_ext_id: true },
+        },
     );
     let mut types = BTreeMap::new();
     types.insert("Item".into(), RawType { fields, indexes, ..Default::default() });

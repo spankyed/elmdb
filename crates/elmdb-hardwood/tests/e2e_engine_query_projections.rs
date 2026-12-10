@@ -320,21 +320,21 @@ fn build_e2e_schema() -> CompiledSchema {
                 id: IDX_STATUS,
                 name: "idx_status".into(),
                 type_id: TYPE_TASK,
-                kind: IndexKind::Value { fields: vec![F_STATUS], unique: false },
+                kind: IndexKind::Value { fields: vec![F_STATUS], unique: false, store_ext_id: true },
                 slot: 1,
             },
             IndexDef {
                 id: IDX_PRIORITY,
                 name: "idx_priority".into(),
                 type_id: TYPE_TASK,
-                kind: IndexKind::Value { fields: vec![F_PRIORITY], unique: false },
+                kind: IndexKind::Value { fields: vec![F_PRIORITY], unique: false, store_ext_id: true },
                 slot: 2,
             },
             IndexDef {
                 id: IDX_TITLE_ORDER,
                 name: "idx_title_order".into(),
                 type_id: TYPE_TASK,
-                kind: IndexKind::Order { field: F_TITLE, locale: "en-US".into() },
+                kind: IndexKind::Order { field: F_TITLE, locale: "en-US".into(), store_ext_id: true },
                 slot: 3,
             },
             IndexDef {
@@ -552,10 +552,20 @@ fn hardwood_runs_engine_all_five_projections_vec_and_query_e2e() {
             let coll = collators.get_or_build("en-US").unwrap();
             order::write_stamp(tx, ord_db, &coll).unwrap();
 
-            let status_spec =
-                ValueIndexSpec { db: status_db, index_name: &status_def.name, fields: &[F_STATUS], unique: false };
-            let prio_spec =
-                ValueIndexSpec { db: prio_db, index_name: &prio_def.name, fields: &[F_PRIORITY], unique: false };
+            let status_spec = ValueIndexSpec {
+                db: status_db,
+                index_name: &status_def.name,
+                fields: &[F_STATUS],
+                unique: false,
+                store_ext_id: true,
+            };
+            let prio_spec = ValueIndexSpec {
+                db: prio_db,
+                index_name: &prio_def.name,
+                fields: &[F_PRIORITY],
+                unique: false,
+                store_ext_id: true,
+            };
 
             for t in &tasks {
                 let ek = EntityKey(t.id);
@@ -573,7 +583,7 @@ fn hardwood_runs_engine_all_five_projections_vec_and_query_e2e() {
                 );
                 value::apply_delta(tx, &dbs, status_spec, ek, None, Some(&row)).unwrap();
                 value::apply_delta(tx, &dbs, prio_spec, ek, None, Some(&row)).unwrap();
-                order::apply_delta(tx, ord_db, &coll, F_TITLE, ek, None, Some(&row)).unwrap();
+                order::apply_delta(tx, ord_db, &coll, F_TITLE, true, ek, None, Some(&row)).unwrap();
                 text::apply_delta(tx, fts_db, &[(F_TITLE, 2), (F_BODY, 1)], Some("english"), ek, None, Some(&row))
                     .unwrap();
                 trigram::apply_delta(tx, tri_db, &[F_TITLE], ek, None, Some(&row)).unwrap();
@@ -844,10 +854,20 @@ fn open_lowest_ten_count_in_selectivity_switches_between_order_and_filter_on_war
             let ord_db = tx.open_subdb(&ord_def.subdb_slot().name(), DbFlags::DEFAULT)?;
             let coll = collators.get_or_build("en-US").unwrap();
             order::write_stamp(tx, ord_db, &coll).unwrap();
-            let status_spec =
-                ValueIndexSpec { db: status_db, index_name: &status_def.name, fields: &[F_STATUS], unique: false };
-            let prio_spec =
-                ValueIndexSpec { db: prio_db, index_name: &prio_def.name, fields: &[F_PRIORITY], unique: false };
+            let status_spec = ValueIndexSpec {
+                db: status_db,
+                index_name: &status_def.name,
+                fields: &[F_STATUS],
+                unique: false,
+                store_ext_id: true,
+            };
+            let prio_spec = ValueIndexSpec {
+                db: prio_db,
+                index_name: &prio_def.name,
+                fields: &[F_PRIORITY],
+                unique: false,
+                store_ext_id: true,
+            };
 
             for i in 1u64..=600 {
                 let status = if i % 120 == 0 {

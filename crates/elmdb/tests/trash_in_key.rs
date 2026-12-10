@@ -28,7 +28,7 @@ fn item_schema() -> Schema {
 /// databases fail closed on open instead of silently surfacing trashed rows as live.
 #[test]
 fn format_version_is_4_and_rejects_pre_trash_in_key_format_3_database() {
-    assert_eq!(DB_FORMAT_VERSION, 4, "trash-in-key cutover must bump DB_FORMAT_VERSION to 4");
+    const { assert!(DB_FORMAT_VERSION >= 4, "trash-in-key cutover requires DB_FORMAT_VERSION >= 4") };
 
     let dir = tempfile::tempdir().unwrap();
     {
@@ -68,7 +68,11 @@ fn format_version_is_4_and_rejects_pre_trash_in_key_format_3_database() {
     .err()
     .expect("format_version == 3 database must fail closed after trash-in-key cutover");
     assert_eq!(err.code, ErrorCode::Corrupted, "unexpected error: {err:?}");
-    assert!(err.message.contains("format_version 3 (expected 4)"), "unexpected message: {}", err.message);
+    assert!(
+        err.message.contains(&format!("format_version 3 (expected {DB_FORMAT_VERSION})")),
+        "unexpected message: {}",
+        err.message
+    );
 }
 
 /// Condition 2: `Trash` and `Restore` must invalidate watches on BOTH the live count and the
@@ -227,7 +231,11 @@ fn replace_with_rejects_format_3_source_without_overwriting_live_v4_database() {
     // 3. `replace_with(src_dir)` must fail closed with `Corrupted`.
     let err = dst.replace_with(src_dir.path()).expect_err("replace_with must reject format_version 3");
     assert_eq!(err.code, ErrorCode::Corrupted, "unexpected error: {err:?}");
-    assert!(err.message.contains("format_version 3 (expected 4)"), "unexpected message: {}", err.message);
+    assert!(
+        err.message.contains(&format!("format_version 3 (expected {DB_FORMAT_VERSION})")),
+        "unexpected message: {}",
+        err.message
+    );
 
     // 4. Destination database must be completely untouched, both in the live handle and after reopen.
     let q_live: QuerySpec = serde_json::from_value(serde_json::json!({

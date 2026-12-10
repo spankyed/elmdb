@@ -89,13 +89,16 @@ impl Fixture {
     #[allow(dead_code)]
     pub fn with_tags(rows: usize, tag_bytes: usize, text: bool, relations: bool) -> Self {
         let mut indexes = BTreeMap::new();
-        indexes.insert("tags".into(), IndexDefinition::Value { fields: vec!["tag0".into()], unique: false });
+        indexes.insert(
+            "tags".into(),
+            IndexDefinition::Value { fields: vec!["tag0".into()], unique: false, store_ext_id: true },
+        );
         let multi_tag_indexes = tag_bytes > 96;
         if multi_tag_indexes {
             for j in 1..8 {
                 indexes.insert(
                     format!("tag{j}"),
-                    IndexDefinition::Value { fields: vec![format!("tag{j}")], unique: false },
+                    IndexDefinition::Value { fields: vec![format!("tag{j}")], unique: false, store_ext_id: true },
                 );
             }
         }
@@ -375,6 +378,7 @@ impl Fixture {
                         after_score: None,
                         after_value: None,
                         after_cursor: None,
+                        offset: None,
                         limit: Some(10),
                     },
                 ],
@@ -502,6 +506,7 @@ impl Fixture {
                     after_score: None,
                     after_value: None,
                     after_cursor: None,
+                    offset: None,
                     limit: Some(50),
                 },
             ],

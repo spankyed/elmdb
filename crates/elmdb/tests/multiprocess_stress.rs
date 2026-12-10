@@ -303,6 +303,7 @@ fn child_map_resize_reader() {
                 after_score: None,
                 after_value: None,
                 after_cursor: None,
+                offset: None,
                 limit: Some(100),
             },
         ],

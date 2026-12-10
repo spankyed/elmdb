@@ -111,10 +111,16 @@ pub enum IndexDefinition {
         #[serde(default)]
         #[cfg_attr(feature = "codegen", ts(as = "Option<bool>", optional))]
         unique: bool,
+        #[serde(default = "default_true")]
+        #[cfg_attr(feature = "codegen", ts(as = "Option<bool>", optional))]
+        store_ext_id: bool,
     },
     Order {
         field: String,
         locale: String,
+        #[serde(default = "default_true")]
+        #[cfg_attr(feature = "codegen", ts(as = "Option<bool>", optional))]
+        store_ext_id: bool,
     },
     Text {
         fields: Vec<(String, u16)>,
@@ -135,6 +141,10 @@ pub enum IndexDefinition {
         #[cfg_attr(feature = "codegen", ts(as = "Option<bool>", optional))]
         weighted: bool,
     },
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_vec_quant() -> String {
@@ -260,12 +270,14 @@ impl From<&Schema> for RawSchema {
                 .iter()
                 .map(|(inm, idef)| {
                     let kind = match idef {
-                        IndexDefinition::Value { fields, unique } => {
-                            RawIndexKind::Value { fields: fields.clone(), unique: *unique }
+                        IndexDefinition::Value { fields, unique, store_ext_id } => {
+                            RawIndexKind::Value { fields: fields.clone(), unique: *unique, store_ext_id: *store_ext_id }
                         }
-                        IndexDefinition::Order { field, locale } => {
-                            RawIndexKind::Order { field: field.clone(), locale: locale.clone() }
-                        }
+                        IndexDefinition::Order { field, locale, store_ext_id } => RawIndexKind::Order {
+                            field: field.clone(),
+                            locale: locale.clone(),
+                            store_ext_id: *store_ext_id,
+                        },
                         IndexDefinition::Text { fields } => RawIndexKind::Text { fields: fields.clone() },
                         IndexDefinition::Trigram { fields } => RawIndexKind::Trigram { fields: fields.clone() },
                         IndexDefinition::Vector { fields, dims, quantization } => RawIndexKind::Vector {
@@ -399,13 +411,15 @@ pub fn compiled_to_protocol_schema(schema: &CompiledSchema, include_archived: bo
         let mut indexes = BTreeMap::new();
         for idx in schema.indexes.iter().filter(|i| i.type_id == td.id) {
             let kind = match &idx.kind {
-                IndexKind::Value { fields: fids, unique } => IndexDefinition::Value {
+                IndexKind::Value { fields: fids, unique, store_ext_id } => IndexDefinition::Value {
                     fields: fids.iter().filter_map(|fid| td.field_by_id(*fid).map(|f| f.name.clone())).collect(),
                     unique: *unique,
+                    store_ext_id: *store_ext_id,
                 },
-                IndexKind::Order { field, locale } => IndexDefinition::Order {
+                IndexKind::Order { field, locale, store_ext_id } => IndexDefinition::Order {
                     field: td.field_by_id(*field).map(|f| f.name.clone()).unwrap_or_default(),
                     locale: locale.clone(),
+                    store_ext_id: *store_ext_id,
                 },
                 IndexKind::Text { fields: fids } => IndexDefinition::Text {
                     fields: fids
@@ -961,6 +975,9 @@ pub enum QueryStep {
         #[serde(default)]
         #[cfg_attr(feature = "codegen", ts(optional, type = "unknown | null"))]
         after_value: Option<serde_json::Value>,
+        #[serde(default)]
+        #[cfg_attr(feature = "codegen", ts(optional))]
+        offset: Option<u64>,
         #[serde(default)]
         #[cfg_attr(feature = "codegen", ts(optional))]
         limit: Option<u64>,
@@ -1975,6 +1992,7 @@ where
                 after_id,
                 after_score,
                 after_value,
+                offset,
                 limit,
             } => {
                 let odir = parse_order_dir(dir)?;
@@ -2000,8 +2018,18 @@ where
                         "OrderSlice cannot combine afterCursor with afterId, afterScore, or afterValue",
                     ));
                 }
+                if offset.is_some()
+                    && (after_cursor.is_some() || after_id.is_some() || after_score.is_some() || after_value.is_some())
+                {
+                    return Err(ElmdbError::new(
+                        ErrorCode::InvalidArgument,
+                        "OrderSlice cannot combine offset with afterCursor, afterId, afterScore, or afterValue",
+                    ));
+                }
                 let mut consumed_after_value = false;
-                let after = if let Some(token) = after_cursor {
+                let after = if let Some(off) = *offset {
+                    if off > 0 { Some(Cursor::Offset(off)) } else { None }
+                } else if let Some(token) = after_cursor {
                     let expected_hash = plan_cursor_fingerprint(&node, &order);
                     Some(decode_opaque_cursor(token, &expected_hash, &order)?)
                 } else if let Some(aid) = after_id {
@@ -2329,6 +2357,7 @@ const OPAQUE_CURSOR_PREFIX: &str = "ec1:";
 const CURSOR_KIND_ENTITY_KEY: u8 = 1;
 const CURSOR_KIND_SCORE: u8 = 2;
 const CURSOR_KIND_FIELD: u8 = 3;
+const CURSOR_KIND_OFFSET: u8 = 4;
 
 fn plan_cursor_fingerprint(input: &LogicalNode, order: &OrderSpec) -> [u8; 16] {
     use sha2::{Digest, Sha256};
@@ -2360,6 +2389,10 @@ fn encode_opaque_cursor(plan_hash: &[u8; 16], cursor: &Cursor) -> String {
             raw.push(CURSOR_KIND_FIELD);
             raw.extend_from_slice(&key.0.to_le_bytes());
             elmdb_wire::encode_value(value, &mut raw);
+        }
+        Cursor::Offset(off) => {
+            raw.push(CURSOR_KIND_OFFSET);
+            raw.extend_from_slice(&off.to_le_bytes());
         }
     }
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -2430,6 +2463,12 @@ fn decode_opaque_cursor(token: &str, expected_plan_hash: &[u8; 16], expected_ord
                 return Err(ElmdbError::new(ErrorCode::InvalidArgument, "trailing bytes in field cursor"));
             }
             Ok(Cursor::Field { value, key })
+        }
+        (CURSOR_KIND_OFFSET, _) => {
+            if raw.len() != 25 {
+                return Err(ElmdbError::new(ErrorCode::InvalidArgument, "corrupt offset cursor length"));
+            }
+            Ok(Cursor::Offset(key.0))
         }
         _ => Err(ElmdbError::new(ErrorCode::InvalidArgument, "opaque cursor kind does not match OrderSlice")),
     }
@@ -2922,7 +2961,7 @@ mod stack3_protocol_tests {
         indexes.insert(
             "i".into(),
             elmdb_engine::RawIndex {
-                kind: elmdb_engine::RawIndexKind::Value { fields: vec!["t".into()], unique: false },
+                kind: elmdb_engine::RawIndexKind::Value { fields: vec!["t".into()], unique: false, store_ext_id: true },
             },
         );
         let mut types = BTreeMap::new();
@@ -2983,6 +3022,8 @@ mod stack3_protocol_tests {
             decode_opaque_cursor(&t_f, &h_f, &ord_f).unwrap(),
             Cursor::Field { value: CanonicalValue::String("hi".into()), key: EntityKey(3) }
         );
+        let t_off = encode_opaque_cursor(&h_f, &Cursor::Offset(123));
+        assert_eq!(decode_opaque_cursor(&t_off, &h_f, &ord_f).unwrap(), Cursor::Offset(123));
 
         // Malformed prefix, odd hex, bad hi/lo hex, truncated (<25B), wrong plan hash, wrong len, NaN score, corrupt field, trailing bytes, kind mismatch!
         assert!(decode_opaque_cursor("bad:00", &h_ek, &ord_ek).is_err());
@@ -3036,6 +3077,7 @@ mod stack3_protocol_tests {
                         after_score: asc,
                         after_value: aval,
                         after_cursor: Some(t_ek.clone()),
+                        offset: None,
                         limit: Some(5),
                     }],
                     terminal: Some(QueryTerminal::Ids),
@@ -3247,6 +3289,7 @@ mod stack3_protocol_tests {
                     after_id: Some("known".into()),
                     after_score: None,
                     after_value: Some(serde_json::Value::Bool(true)),
+                    offset: None,
                     limit: Some(5),
                 }],
                 terminal: Some(QueryTerminal::Ids),
@@ -3657,5 +3700,71 @@ mod stack3_protocol_tests {
             let via_canon = canon.into_json();
             assert_eq!(serde_json::to_value(&direct).unwrap(), serde_json::to_value(&via_canon).unwrap());
         }
+    }
+
+    #[test]
+    fn order_slice_offset_validation_and_zero_offset() {
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "types": { "Item": { "fields": { "n": { "type": "integer" } } } }
+        }))
+        .unwrap();
+        let raw: elmdb_engine::RawSchema = (&schema).into();
+        let compiled =
+            elmdb_engine::CompiledSchema::compile(&raw, None, &mut elmdb_storage::SubDbPool::new(64)).unwrap().0;
+
+        let mk_spec = |after_cursor: Option<String>,
+                       after_id: Option<String>,
+                       after_score: Option<f64>,
+                       after_value: Option<serde_json::Value>,
+                       offset: Option<u64>| QuerySpec {
+            source: QuerySource::Type { type_name: "Item".into(), include_trashed: false },
+            steps: vec![QueryStep::OrderSlice {
+                by: "id".into(),
+                field: None,
+                dir: "asc".into(),
+                locale: None,
+                after_id,
+                after_score,
+                after_value,
+                after_cursor,
+                offset,
+                limit: Some(10),
+            }],
+            terminal: Some(QueryTerminal::Ids),
+            explain: false,
+        };
+
+        // `offset` cannot combine with any cursor field (`afterCursor`, `afterId`, `afterScore`, `afterValue`).
+        for (ac, ai, asc, av) in [
+            (Some("tok".into()), None, None, None),
+            (None, Some("id1".into()), None, None),
+            (None, None, Some(1.0), None),
+            (None, None, None, Some(serde_json::json!(1))),
+        ] {
+            let err = compile_query_spec(&compiled, &mk_spec(ac, ai, asc, av, Some(2)), &mut |_: &str| Ok(None))
+                .expect_err("combining offset with cursor field must fail");
+            assert_eq!(err.code, ErrorCode::InvalidArgument);
+        }
+
+        // `offset: Some(0)` compiles to `after: None` (kills `off > 0` -> `off >= 0`).
+        let plan0 =
+            compile_query_spec(&compiled, &mk_spec(None, None, None, None, Some(0)), &mut |_: &str| Ok(None)).unwrap();
+        let elmdb_query::LogicalNode::Terminal { input, .. } = &plan0.root else { panic!("expected terminal") };
+        let elmdb_query::LogicalNode::OrderSlice { after, .. } = input.as_ref() else { panic!("expected OrderSlice") };
+        assert!(after.is_none(), "offset 0 must compile to after: None");
+
+        // `offset: Some(1)` compiles to `after: Some(Cursor::Offset(1))` (kills `off > 0` -> `off > 1`).
+        let plan1 =
+            compile_query_spec(&compiled, &mk_spec(None, None, None, None, Some(1)), &mut |_: &str| Ok(None)).unwrap();
+        let elmdb_query::LogicalNode::Terminal { input, .. } = &plan1.root else { panic!("expected terminal") };
+        let elmdb_query::LogicalNode::OrderSlice { after, .. } = input.as_ref() else { panic!("expected OrderSlice") };
+        assert_eq!(*after, Some(elmdb_query::Cursor::Offset(1)));
+
+        // `offset: Some(5)` compiles to `after: Some(Cursor::Offset(5))`.
+        let plan5 =
+            compile_query_spec(&compiled, &mk_spec(None, None, None, None, Some(5)), &mut |_: &str| Ok(None)).unwrap();
+        let elmdb_query::LogicalNode::Terminal { input, .. } = &plan5.root else { panic!("expected terminal") };
+        let elmdb_query::LogicalNode::OrderSlice { after, .. } = input.as_ref() else { panic!("expected OrderSlice") };
+        assert_eq!(*after, Some(elmdb_query::Cursor::Offset(5)));
     }
 }

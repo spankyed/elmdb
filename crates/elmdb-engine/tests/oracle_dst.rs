@@ -1687,7 +1687,9 @@ fn pr273_adversarial_surface2_regressions() {
     let mut bad_idx = base.clone();
     bad_idx.types.get_mut("Target").unwrap().indexes.insert(
         "__proto__".into(),
-        elmdb_engine::RawIndex { kind: elmdb_engine::RawIndexKind::Value { fields: vec![], unique: false } },
+        elmdb_engine::RawIndex {
+            kind: elmdb_engine::RawIndexKind::Value { fields: vec![], unique: false, store_ext_id: true },
+        },
     );
     assert_eq!(engine.set_schema(&bad_idx).unwrap_err().code, ErrorCode::InvalidSchema);
 
@@ -2142,7 +2144,11 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
         s.types.get_mut("Task").unwrap().indexes.insert(
             "bad\0idx".into(),
             elmdb_engine::RawIndex {
-                kind: elmdb_engine::RawIndexKind::Value { fields: vec!["title".into()], unique: false },
+                kind: elmdb_engine::RawIndexKind::Value {
+                    fields: vec!["title".into()],
+                    unique: false,
+                    store_ext_id: true,
+                },
             },
         );
         assert_eq!(eng_raw.set_schema(&s).unwrap_err().code, ErrorCode::InvalidSchema);
