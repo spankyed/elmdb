@@ -5327,10 +5327,35 @@ mod tests {
         )
         .unwrap();
         assert!(db_grp.is_read_seq_durable(0).unwrap());
+        assert_eq!(db_grp.durability_worker_sync_count(), 0);
         db_grp.set_schema(&schema).unwrap();
         let grp_seq = db_grp.last_commit().unwrap();
         assert!(grp_seq > 0);
         assert!(!db_grp.is_read_seq_durable(grp_seq).unwrap());
+        let wait_seq = |seq: u64| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            db_grp.wait_durable_async(
+                seq,
+                Box::new(move |res| {
+                    let _ = tx.send(res);
+                }),
+            );
+            rx.recv().unwrap().unwrap()
+        };
+        let out1 = wait_seq(grp_seq);
+        assert!(matches!(out1, elmdb_hardwood::WaitDurableOutcome::Durable { .. }));
+        assert_eq!(db_grp.durability_worker_sync_count(), 1);
+        db_grp
+            .execute_batch(&[WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("g1".into()),
+                fields: vec![("t".into(), CanonicalValue::String("v1".into()))],
+            }])
+            .unwrap();
+        let grp_seq2 = db_grp.last_commit().unwrap();
+        let out2 = wait_seq(grp_seq2);
+        assert!(matches!(out2, elmdb_hardwood::WaitDurableOutcome::Durable { .. }));
+        assert_eq!(db_grp.durability_worker_sync_count(), 2);
         db_grp.close().unwrap();
 
         // `close()` inside `read_scoped` is rejected with `ReadOnly`; outside it closes the handle.

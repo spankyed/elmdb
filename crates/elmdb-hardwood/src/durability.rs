@@ -499,3 +499,87 @@ fn run_worker_loop(dir: PathBuf, shared: Arc<WorkerShared>) {
     exit_guard.clean = true;
     // `worker_store` drops cleanly here BEFORE `shutdown()` returns.
 }
+
+#[cfg(all(test, not(any(loom, shuttle))))]
+mod tests {
+    use super::*;
+    use crate::{HardwoodKvStore, HardwoodStore};
+
+    #[test]
+    fn durable_watermark_for_and_fast_path_watermark_and_sync_count() {
+        let e1_s2 = Seq::new(1, 2);
+        let e1_s5 = Seq::new(1, 5);
+        let e2_s9 = Seq::new(2, 9);
+
+        // `durable_watermark_for`: Seq::NONE, same epoch >= asked, same epoch < asked, cross-epoch, None.
+        assert_eq!(durable_watermark_for(Seq::NONE, Some(e1_s5)), Seq::NONE);
+        assert_eq!(durable_watermark_for(e1_s2, Some(e1_s5)), e1_s5);
+        assert_eq!(durable_watermark_for(e1_s2, Some(e1_s2)), e1_s2);
+        assert_eq!(durable_watermark_for(e1_s5, Some(e1_s2)), e1_s5);
+        assert_eq!(durable_watermark_for(e1_s2, Some(e2_s9)), e1_s2);
+        assert_eq!(durable_watermark_for(e1_s2, None), e1_s2);
+
+        // `fast_path_watermark` + `HardwoodStore::durability_worker_sync_count` + `wait_durable_async`.
+        let dir = tempfile::tempdir().unwrap();
+        let store = HardwoodStore::open(dir.path()).unwrap();
+        assert_eq!(store.durability_worker_sync_count(), 0);
+        assert_eq!(fast_path_watermark(&store, Seq::NONE), Seq::NONE);
+
+        let s1 = store.write(|tx| tx.put(b"t", b"k1", b"v1").map_err(HardwoodError::from)).unwrap().1.seq;
+        let s2 = store.write(|tx| tx.put(b"t", b"k2", b"v2").map_err(HardwoodError::from)).unwrap().1.seq;
+
+        let wait = |seq: Seq| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            store.wait_durable_async(
+                seq,
+                Box::new(move |res| {
+                    let _ = tx.send(res);
+                }),
+            );
+            rx.recv().unwrap().unwrap()
+        };
+        assert_eq!(wait(Seq::NONE), WaitDurableOutcome::Durable { durable_seq: Seq::NONE });
+        assert_eq!(store.durability_worker_sync_count(), 0);
+
+        let r1 = wait(s1);
+        assert_eq!(r1, WaitDurableOutcome::Durable { durable_seq: s2 });
+        assert_eq!(store.durability_worker_sync_count(), 1);
+        // Fast path when head > asked and head is durable returns head (`s2`), and when asked == head returns `s2`.
+        assert_eq!(fast_path_watermark(&store, s1), s2);
+        assert_eq!(fast_path_watermark(&store, s2), s2);
+
+        let s3 = store.write(|tx| tx.put(b"t", b"k3", b"v3").map_err(HardwoodError::from)).unwrap().1.seq;
+        let r3 = wait(s3);
+        assert_eq!(r3, WaitDurableOutcome::Durable { durable_seq: s3 });
+        assert_eq!(store.durability_worker_sync_count(), 2);
+        store.close();
+
+        // `HardwoodKvStore::durability_worker_sync_count` increments 0 -> 1 -> 2.
+        let dir2 = tempfile::tempdir().unwrap();
+        let kv = HardwoodKvStore::open(dir2.path(), false).unwrap();
+        assert_eq!(kv.durability_worker_sync_count(), 0);
+        let (gate, _) = elmdb_storage::DurabilityGate::open(
+            kv,
+            elmdb_storage::OsVfs::new(),
+            dir2.path(),
+            elmdb_storage::DurabilityMode::Grouped,
+        )
+        .unwrap();
+        for expected in 1..=2u64 {
+            let mut w = gate.begin_write().unwrap();
+            let db = w.open_subdb("t", elmdb_storage::DbFlags::DEFAULT).unwrap();
+            w.put(db, &expected.to_le_bytes(), b"v").unwrap();
+            let (rec, _) = w.commit_with_sync(false).unwrap();
+            let seq = crate::u64_to_seq(rec.txnid);
+            let (tx, rx) = std::sync::mpsc::channel();
+            gate.store().wait_durable_async(
+                seq,
+                Box::new(move |res| {
+                    let _ = tx.send(res);
+                }),
+            );
+            assert!(matches!(rx.recv().unwrap().unwrap(), WaitDurableOutcome::Durable { .. }));
+            assert_eq!(gate.store().durability_worker_sync_count(), expected);
+        }
+    }
+}
