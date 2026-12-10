@@ -10,7 +10,8 @@ use std::sync::{Arc, OnceLock};
 use elmdb_engine::{
     Cardinality, CompiledSchema, DecodedFieldRef, Engine, EntityKey, FieldId, FieldKind, FieldMask, IndexDef, IndexId,
     IndexKind, PackedRow, PackedRowLayout, PackedRowRef, RelKindId, RowHeader, ScalarRef, SystemDbs, TypeId,
-    count_type_keys, read_commit_seq, read_maint_seq, read_packed_field, read_packed_row, read_row_header,
+    count_type_keys, read_commit_seq, read_maint_seq, read_packed_field, read_packed_row, read_packed_row_projected,
+    read_row_header,
     row::{blob_key, decode_row, decode_row_header, decode_row_header_ref, decode_row_projected, decode_single_field},
     scan_adj_in_raw, scan_adj_out_raw, scan_live_type_keys_by_offset, scan_live_type_keys_in_range,
     scan_type_keys_in_range,
@@ -230,6 +231,8 @@ enum StreamOp {
         db: SubDbHandle,
         cursor: Box<ValueIndexChunkCursor>,
         tmp: Vec<(EntityKey, Option<String>)>,
+        /// True when the backing `Value` index stores covering `INCLUDE` payloads (`!include.is_empty()`).
+        is_covering: bool,
         /// Optional `(field_id, column_index, decode_hint)` for the order field when this stream
         /// directly drives an `OrderSlice`, so `compute_next_cursor` decodes the boundary value
         /// from the index key with zero primary-row reads without risking cross-field mismatch.
@@ -366,10 +369,10 @@ impl StreamOp {
                     Ok(true)
                 }
             }
-            Self::ValueIndex { db, cursor, tmp, order_col } => {
+            Self::ValueIndex { db, cursor, tmp, is_covering, order_col } => {
                 tmp.clear();
                 let n = if ctx.collect_ext_ids {
-                    cursor.next_keys_with_ext_ids(ctx.txn, *db, cap, tmp)?
+                    cursor.next_keys_with_ext_ids(ctx.txn, *db, cap, *is_covering, tmp)?
                 } else {
                     let mut ks = Vec::with_capacity(cap.min(BATCH_SIZE));
                     let n = cursor.next_keys(ctx.txn, *db, cap, &mut ks)?;
@@ -1812,23 +1815,25 @@ fn index_has_aux_spillover<R: KvRead>(
     ctx.recorder.record_subdb_range(m.slot, &[0x04], &[0x05]);
     if !m.binds_all_columns() {
         ctx.recorder.record_subdb_range(m.slot, &[0x02], &[0x04]);
+        value::has_any_aux_keys(ctx.txn, db)
+    } else {
+        value::has_long_keys(ctx.txn, db)
     }
-    if value::has_long_keys(ctx.txn, db)? {
-        return Ok(true);
-    }
-    if !m.binds_all_columns() && (value::has_without_keys(ctx.txn, db)? || value::has_unordered_keys(ctx.txn, db)?) {
-        return Ok(true);
-    }
-    Ok(false)
 }
 
-/// Attempts to serve `TerminalSpec::Rows { fields: Some(fm) }` via a covering `Value` index scan,
-/// decoding all requested fields straight from `TAG_MAIN` key payloads and reading only `RowHeader`
-/// (`ext_id`/`type_id`/`trashed`) with zero zstd decompression or `FieldDir` parsing!
+#[inline]
+fn index_is_covering(def: &IndexDef) -> bool {
+    matches!(&def.kind, IndexKind::Value { include, .. } if !include.is_empty())
+}
+
+/// Attempts to serve `TerminalSpec::Rows { fields }` via a covering `Value` index scan, decoding
+/// requested key fields from `TAG_MAIN` keys and non-key `INCLUDE` fields from inline-capped
+/// (`<= 900 B`) `TAG_MAIN` covering values, fetching from primary `dbs.entities` ONLY for
+/// individual rows whose requested field was marked `Deferred` (`ReadFromPrimary`).
 fn try_covering_rows<R: KvRead>(
     ctx: &mut ExecCtx<'_, R>,
     input: &LogicalNode,
-    fm: &FieldMask,
+    fields: Option<&FieldMask>,
 ) -> Result<Option<Vec<ProjectedRow>>> {
     if ctx.force_unoptimized {
         return Ok(None);
@@ -1895,41 +1900,105 @@ fn try_covering_rows<R: KvRead>(
         return Ok(None);
     };
 
-    let build_col_specs = |index_fields: &[FieldId]| -> Option<Vec<(FieldId, usize, ValueDecodeHint)>> {
-        let mut specs = Vec::new();
-        for fid in fm.iter() {
-            let col_idx = index_fields.iter().position(|&f| f == fid)?;
-            let fdef = tdef.field_by_id(fid)?;
-            let hint = field_decode_hint(&fdef.kind)?;
-            specs.push((fid, col_idx, hint));
+    // Determine requested fields: explicit projection `Some(fm)`, or full row `None` ONLY when
+    // the type has no `additional_fields` and no archived fields (so index covers 100% of fields).
+    let (requested_fields, record_all_fields): (Vec<FieldId>, bool) = match fields {
+        Some(fm) => (fm.iter(), false),
+        None => {
+            if tdef.additional_fields || tdef.fields().iter().any(|fd| fd.archived) {
+                return Ok(None);
+            }
+            (tdef.fields().iter().map(|fd| fd.id).collect(), true)
+        }
+    };
+
+    #[derive(Clone, Copy)]
+    enum CoveringColSource {
+        Key { col_idx: usize, hint: ValueDecodeHint },
+        Include { inc_idx: usize },
+    }
+    type CoveringColPlan = Vec<(FieldId, CoveringColSource)>;
+
+    let build_col_plan = |index_fields: &[FieldId], include: &[FieldId]| -> Option<CoveringColPlan> {
+        let mut specs = Vec::with_capacity(requested_fields.len());
+        for &fid in &requested_fields {
+            if let Some(col_idx) = index_fields.iter().position(|&f| f == fid) {
+                let fdef = tdef.field_by_id(fid)?;
+                let hint = field_decode_hint(&fdef.kind)?;
+                specs.push((fid, CoveringColSource::Key { col_idx, hint }));
+            } else {
+                let inc_idx = include.iter().position(|&f| f == fid)?;
+                specs.push((fid, CoveringColSource::Include { inc_idx }));
+            }
         }
         Some(specs)
     };
 
-    // Resolve the covering index, verify column coverage BEFORE opening the sub-DB or probing aux
-    // spillover partitions, and reuse `cached_strategy.order_plan` when present.
+    // Resolve the best covering index: reuse `cached_strategy.order_plan` first when it already
+    // covers the requested fields, otherwise scan all ready `Value` indexes (key + `include` columns)
+    // BEFORE opening the sub-DB or probing aux spillover partitions.
     let mut defer_topk_record = false;
-    let (slot, db, index_name, col_specs, byte_range) = if !conjuncts.is_empty() {
-        let cached_match = if order_field.is_some()
-            && let Some(OrderPlan::CompoundValueOrder(idx_id)) = ctx.cached_strategy.and_then(|s| s.order_plan)
-            && let Some(def) = ctx.schema.index_by_id(idx_id)
-            && def.type_id == type_id
-        {
-            match_compound_value_index_def(def, &conjuncts, order_field).map(|(_, m)| m)
-        } else {
-            None
-        };
-        let Some(m) = (match cached_match {
-            Some(m) => Some(m),
-            None => ctx.find_best_compound_value_index(type_id, &conjuncts, order_field)?,
-        }) else {
-            return Ok(None);
-        };
-        // Must consume EVERY conjunct (zero residual) and preserve order if OrderSlice is present.
-        if !m.covers_all_conjuncts(conjuncts.len()) || (order_field.is_some() && !m.order_aligned) {
-            return Ok(None);
+    let (slot, db, index_name, col_plan, include_len, order_col_spec, byte_range) = if !conjuncts.is_empty() {
+        struct BestCompoundCovering {
+            score: crate::optimizer::CompoundMatchScore,
+            include_len: usize,
+            matched: CompoundIndexMatch,
+            plan: CoveringColPlan,
         }
-        let Some(col_specs) = build_col_specs(&m.index_fields) else {
+        let cached_cov = ctx.cached_strategy.and_then(|s| match &s.order_plan {
+            Some(OrderPlan::CompoundValueOrder(index_id)) => {
+                let def = ctx.schema.index_by_id(*index_id)?;
+                if def.type_id != type_id {
+                    return None;
+                }
+                let IndexKind::Value { fields: idx_fields, include, .. } = &def.kind else {
+                    return None;
+                };
+                let plan = build_col_plan(idx_fields, include)?;
+                let (score, m) = match_compound_value_index_def(def, &conjuncts, order_field)?;
+                if !m.covers_all_conjuncts(conjuncts.len()) || (order_field.is_some() && !m.order_aligned) {
+                    return None;
+                }
+                Some(BestCompoundCovering { score, include_len: include.len(), matched: m, plan })
+            }
+            _ => None,
+        });
+        let chosen = if let Some(c) = cached_cov
+            && ctx.is_index_ready(c.matched.index_id)?
+        {
+            Some(c)
+        } else {
+            let mut best: Option<BestCompoundCovering> = None;
+            for def in &ctx.schema.indexes {
+                if def.type_id != type_id {
+                    continue;
+                }
+                let IndexKind::Value { fields: idx_fields, include, .. } = &def.kind else {
+                    continue;
+                };
+                let Some(plan) = build_col_plan(idx_fields, include) else {
+                    continue;
+                };
+                let Some((score, m)) = match_compound_value_index_def(def, &conjuncts, order_field) else {
+                    continue;
+                };
+                if !m.covers_all_conjuncts(conjuncts.len()) || (order_field.is_some() && !m.order_aligned) {
+                    continue;
+                }
+                if !ctx.is_index_ready(def.id)? {
+                    continue;
+                }
+                let inc_len = include.len();
+                if best
+                    .as_ref()
+                    .is_none_or(|b| (score, std::cmp::Reverse(inc_len)) > (b.score, std::cmp::Reverse(b.include_len)))
+                {
+                    best = Some(BestCompoundCovering { score, include_len: inc_len, matched: m, plan });
+                }
+            }
+            best
+        };
+        let Some(BestCompoundCovering { matched: m, plan: col_plan, include_len, .. }) = chosen else {
             return Ok(None);
         };
         let Some(db) = ctx.open_index_ro(m.index_id)? else {
@@ -1938,42 +2007,66 @@ fn try_covering_rows<R: KvRead>(
         if index_has_aux_spillover(ctx, db, &m)? {
             return Ok(None);
         }
-        (m.slot, db, m.index_name, col_specs, m.byte_range)
+        let order_col_spec = order_field.and_then(|of| {
+            let col_idx = m.index_fields.iter().position(|&f| f == of)?;
+            let hint = field_decode_hint(&tdef.field_by_id(of)?.kind)?;
+            Some((col_idx, hint))
+        });
+        (m.slot, db, m.index_name, col_plan, include_len, order_col_spec, m.byte_range)
     } else if let Some(of) = order_field {
-        let cached_idx = ctx
-            .cached_strategy
-            .and_then(|s| match s.order_plan {
-                Some(OrderPlan::ValueIndexScan(idx_id) | OrderPlan::ValueKeyset(idx_id)) => {
-                    ctx.schema.index_by_id(idx_id)
+        let cached_idx = ctx.cached_strategy.and_then(|s| match &s.order_plan {
+            Some(OrderPlan::ValueIndexScan(index_id)) => {
+                let idx = ctx.schema.index_by_id(*index_id)?;
+                if idx.type_id != type_id {
+                    return None;
                 }
-                _ => None,
-            })
-            .filter(|idx| {
-                idx.type_id == type_id
-                    && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.as_slice() == [of])
-            });
-        let Some(idx) = (match cached_idx {
-            Some(idx) => Some(idx),
-            None => ctx.find_ready_value_index(type_id, of)?,
-        }) else {
-            return Ok(None);
+                let IndexKind::Value { fields: idx_fields, include, .. } = &idx.kind else {
+                    return None;
+                };
+                if idx_fields.as_slice() != [of] {
+                    return None;
+                }
+                let plan = build_col_plan(idx_fields, include)?;
+                Some((idx, plan, include.len()))
+            }
+            _ => None,
+        });
+        let chosen: Option<(&IndexDef, CoveringColPlan, usize)> = if let Some(c) = cached_idx
+            && ctx.is_index_ready(c.0.id)?
+        {
+            Some(c)
+        } else {
+            let mut best: Option<(&IndexDef, CoveringColPlan, usize)> = None;
+            for idx in &ctx.schema.indexes {
+                if idx.type_id != type_id {
+                    continue;
+                }
+                let IndexKind::Value { fields: idx_fields, include, .. } = &idx.kind else {
+                    continue;
+                };
+                if idx_fields.as_slice() != [of] {
+                    continue;
+                }
+                let Some(plan) = build_col_plan(idx_fields, include) else {
+                    continue;
+                };
+                if !ctx.is_index_ready(idx.id)? {
+                    continue;
+                }
+                let inc_len = include.len();
+                if best.as_ref().is_none_or(|(_, _, prev_inc)| inc_len < *prev_inc) {
+                    best = Some((idx, plan, inc_len));
+                }
+            }
+            best
         };
-        let IndexKind::Value { fields, .. } = &idx.kind else {
-            return Ok(None);
-        };
-        if fields.len() != 1 {
-            return Ok(None);
-        }
-        let Some(col_specs) = build_col_specs(fields) else {
+        let Some((idx, col_plan, include_len)) = chosen else {
             return Ok(None);
         };
         let Some(db) = ctx.open_index_ro(idx.id)? else {
             return Ok(None);
         };
-        if value::has_long_keys(ctx.txn, db)?
-            || value::has_without_keys(ctx.txn, db)?
-            || value::has_unordered_keys(ctx.txn, db)?
-        {
+        if value::has_any_aux_keys(ctx.txn, db)? {
             return Ok(None);
         }
         if offset == 0
@@ -1985,7 +2078,8 @@ fn try_covering_rows<R: KvRead>(
         {
             defer_topk_record = true;
         }
-        (idx.slot, db, idx.name.clone(), col_specs, Some((vec![0x01], vec![0x02])))
+        let order_col_spec = tdef.field_by_id(of).and_then(|fd| field_decode_hint(&fd.kind)).map(|hint| (0usize, hint));
+        (idx.slot, db, idx.name.clone(), col_plan, include_len, order_col_spec, Some((vec![0x01], vec![0x02])))
     } else {
         return Ok(None);
     };
@@ -2021,40 +2115,72 @@ fn try_covering_rows<R: KvRead>(
     if offset > 0 {
         cur.skip_offset(ctx.txn, db, offset)?;
     }
-    let mut chunk: Vec<(EntityKey, Vec<u8>, Option<String>)> = Vec::with_capacity(BATCH_SIZE);
+    let mut chunk: Vec<(EntityKey, Vec<u8>, Vec<u8>)> = Vec::with_capacity(BATCH_SIZE);
     let mut rows = Vec::new();
+    let mut deferred_fetches: Vec<(EntityKey, usize, FieldMask)> = Vec::new();
     // mutant-skip: replace < with <= in try_covering_rows
-    // When `rows.len() == cap`, `want == 0` so `next_covered_with_ext_ids(..., 0)` immediately returns `0` and breaks.
+    // When `rows.len() == cap`, `want == 0` so `next_covered_raw(..., 0)` immediately returns `0` and breaks.
     while rows.len() < cap {
         ctx.check_cancel()?;
         chunk.clear();
+        deferred_fetches.clear();
         let want = (cap - rows.len()).min(BATCH_SIZE);
-        let n = cur.next_covered_with_ext_ids(ctx.txn, db, want, &mut chunk)?;
+        let n = cur.next_covered_raw(ctx.txn, db, want, &mut chunk)?;
         if n == 0 {
             break;
         }
         ctx.explain.batches_pulled += 1;
-        for (ek, payload, ext_id_opt) in chunk.drain(..) {
-            ctx.recorder.record_point_entity(ek, fm);
-            let (ext_id, row_type_id, trashed) = if let Some(ext_id) = ext_id_opt {
-                (ext_id, type_id, false)
+        for (ek, payload, raw_val) in chunk.drain(..) {
+            if record_all_fields {
+                ctx.recorder.record_point_entity_all_fields(ek);
+            } else if let Some(fm) = fields {
+                ctx.recorder.record_point_entity(ek, fm);
+            }
+            let (ext_id, row_type_id, trashed, decoded_inc) = if include_len > 0 {
+                let dec = value::decode_covering_value(&raw_val, include_len)?;
+                (dec.ext_id, type_id, false, Some(dec.fields))
+            } else if !raw_val.is_empty() {
+                let ext = std::str::from_utf8(&raw_val)
+                    .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid utf8 in value index ext_id"))?
+                    .to_owned();
+                (ext, type_id, false, None)
             } else {
                 let Some(hdr) = ctx.read_header_uncached(ek)? else {
                     continue;
                 };
                 let trashed = hdr.is_trashed();
-                (hdr.ext_id, hdr.type_id, trashed)
+                (hdr.ext_id, hdr.type_id, trashed, None)
             };
             ctx.explain.rows_scanned += 1;
             let mut proj_fields = BTreeMap::new();
-            for &(fid, col_idx, hint) in &col_specs {
-                if let Some(val) = value::decode_compound_column(&payload, col_idx, hint)? {
-                    proj_fields.insert(fid, val);
+            let mut deferred_mask = FieldMask::empty();
+            for &(fid, src) in &col_plan {
+                match src {
+                    CoveringColSource::Key { col_idx, hint } => {
+                        if let Some(val) = value::decode_compound_column(&payload, col_idx, hint)? {
+                            proj_fields.insert(fid, val);
+                        }
+                    }
+                    CoveringColSource::Include { inc_idx } => {
+                        if let Some(ref inc_vals) = decoded_inc {
+                            match &inc_vals[inc_idx] {
+                                elmdb_projections::CoveringFieldValue::Absent => {}
+                                elmdb_projections::CoveringFieldValue::Inline(v) => {
+                                    proj_fields.insert(fid, v.clone());
+                                }
+                                elmdb_projections::CoveringFieldValue::Deferred
+                                | elmdb_projections::CoveringFieldValue::DeferredWithPreview(_) => {
+                                    deferred_mask.insert(fid);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             let row_bytes =
                 64 + ext_id.len() + proj_fields.values().map(|v| 16 + estimate_value_bytes(v)).sum::<usize>();
             ctx.charge_heap(row_bytes)?;
+            let row_idx = rows.len();
             rows.push(ProjectedRow {
                 key: ek,
                 id: ext_id,
@@ -2063,20 +2189,50 @@ fn try_covering_rows<R: KvRead>(
                 fields: proj_fields,
                 extra: BTreeMap::new(),
             });
+            if !deferred_mask.is_empty() {
+                deferred_fetches.push((ek, row_idx, deferred_mask));
+            }
+        }
+        // Fetch any `ReadFromPrimary` deferred fields in ascending `EntityKey` order (0 fetches
+        // when all requested fields were inline in the covering entry!).
+        if !deferred_fetches.is_empty() {
+            deferred_fetches.sort_unstable_by_key(|(ek, _, _)| *ek);
+            for (ek, row_idx, dmask) in deferred_fetches.drain(..) {
+                ctx.check_cancel()?;
+                if let Some(partial) = read_packed_row_projected(ctx.txn, &ctx.dbs, ek, |fid| dmask.contains(fid))? {
+                    let mut extra_bytes = 0usize;
+                    for (fid, val) in partial.fields {
+                        extra_bytes = extra_bytes.saturating_add(16 + estimate_value_bytes(&val));
+                        rows[row_idx].fields.insert(fid, val);
+                    }
+                    if extra_bytes > 0 {
+                        ctx.charge_heap(extra_bytes)?;
+                    }
+                }
+            }
         }
     }
-    if let (Some(of), Some(last)) = (order_field, rows.last())
-        && let Some(val) = last.fields.get(&of)
-    {
-        ctx.last_cursor_field_value = Some((last.key, of, val.clone()));
+    if let (Some(of), Some(last)) = (order_field, rows.last()) {
+        if let Some(val) = last.fields.get(&of) {
+            ctx.last_cursor_field_value = Some((last.key, of, val.clone()));
+        } else if let Some((col_idx, hint)) = order_col_spec
+            && let Some((last_ek, payload)) = cur.last_entry()
+            && last_ek == last.key
+            && let Some(val) = value::decode_compound_column(payload, col_idx, hint)?
+        {
+            ctx.last_cursor_field_value = Some((last.key, of, val));
+        }
     }
     if defer_topk_record {
         if rows.len() == cap
             && let (Some(of), Some(dir), Some(last)) = (order_field, order_dir, rows.last())
         {
-            let boundary_val = match last.fields.get(&of) {
-                Some(v) => v.clone(),
-                None => ctx.read_field(last.key, of)?.flatten().unwrap_or(CanonicalValue::Null),
+            let boundary_val = match &ctx.last_cursor_field_value {
+                Some((k, f, v)) if *k == last.key && *f == of => v.clone(),
+                _ => match last.fields.get(&of) {
+                    Some(v) => v.clone(),
+                    None => ctx.read_field(last.key, of)?.flatten().unwrap_or(CanonicalValue::Null),
+                },
             };
             ctx.recorder.record_topk_watermark(type_id, of, dir, &boundary_val, last.key);
         } else {
@@ -2171,9 +2327,7 @@ fn eval_terminal<R: KvRead>(
             Ok(QueryResult::Hits(hits))
         }
         TerminalSpec::Rows { fields } => {
-            if let Some(fm) = fields
-                && let Some(rows) = try_covering_rows(ctx, input, fm)?
-            {
+            if let Some(rows) = try_covering_rows(ctx, input, fields.as_ref())? {
                 ctx.last_emitted_pair = rows.last().map(|r| (r.key, 0.0));
                 ctx.explain.rows_returned = rows.len() as u64;
                 return Ok(QueryResult::Rows(rows));
@@ -2788,10 +2942,12 @@ fn eval_filter<R: KvRead>(
                     ctx.recorder.record_subdb_range(m.slot, &start_inc, &end_exc);
                 }
                 ctx.explain.pushed_filters.push(format!("ValueStream({})", m.index_name));
+                let is_covering = ctx.schema.index_by_id(m.index_id).is_some_and(index_is_covering);
                 let mut stream = StreamOp::ValueIndex {
                     db,
                     cursor: Box::new(ValueIndexChunkCursor::new(start_inc, end_exc, false)),
                     tmp: Vec::with_capacity(BATCH_SIZE),
+                    is_covering,
                     order_col: None,
                 };
                 if !all_consumed {
@@ -2834,6 +2990,7 @@ fn eval_filter<R: KvRead>(
                 }
                 Some((start_inc, end_exc)) => {
                     ctx.recorder.record_subdb_range(m.slot, &start_inc, &end_exc);
+                    let is_covering = ctx.schema.index_by_id(m.index_id).is_some_and(index_is_covering);
                     let mut cur = ValueIndexChunkCursor::new(start_inc, end_exc, false);
                     let mut acc = Vec::new();
                     let mut chunk = Vec::with_capacity(BATCH_SIZE);
@@ -2841,7 +2998,7 @@ fn eval_filter<R: KvRead>(
                         ctx.check_cancel()?;
                         chunk.clear();
                         let n = if ctx.collect_ext_ids {
-                            cur.next_keys_with_ext_ids(ctx.txn, db, BATCH_SIZE, &mut chunk)?
+                            cur.next_keys_with_ext_ids(ctx.txn, db, BATCH_SIZE, is_covering, &mut chunk)?
                         } else {
                             let mut ks = Vec::with_capacity(BATCH_SIZE);
                             let n = cur.next_keys(ctx.txn, db, BATCH_SIZE, &mut ks)?;
@@ -2994,12 +3151,13 @@ fn try_pushdown_conjunct<R: KvRead>(
                 return Ok(None);
             };
             let is_single = matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1);
+            let is_covering = index_is_covering(idx);
             match value::encode_compound_values(&[val]) {
                 ValueKeyClass::Indexed(_) => {
                     let mut keys = if is_single {
                         ctx.recorder.record_indexed_eq(idx.id, hash_canonical_value(val));
                         if ctx.collect_ext_ids {
-                            let pairs = value::lookup_eq_with_ext_ids(ctx.txn, db, &[val])?;
+                            let pairs = value::lookup_eq_with_ext_ids(ctx.txn, db, &[val], is_covering)?;
                             let mut out = Vec::with_capacity(pairs.len());
                             for (ek, ext_id) in pairs {
                                 ctx.record_resolved_ext_id(ek, ext_id);
@@ -3021,6 +3179,7 @@ fn try_pushdown_conjunct<R: KvRead>(
                                 Some((&[val], true)),
                                 false,
                                 None,
+                                is_covering,
                             )?;
                             let mut out = Vec::with_capacity(pairs.len());
                             for (ek, ext_id) in pairs {
@@ -3082,6 +3241,7 @@ fn try_pushdown_conjunct<R: KvRead>(
                 return Ok(None);
             };
             let is_single = matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1);
+            let is_covering = index_is_covering(idx);
             let mut keys = Vec::new();
             let mut has_long = false;
             for v in vals {
@@ -3090,7 +3250,7 @@ fn try_pushdown_conjunct<R: KvRead>(
                         if is_single {
                             ctx.recorder.record_indexed_eq(idx.id, hash_canonical_value(v));
                             if ctx.collect_ext_ids {
-                                for (ek, ext_id) in value::lookup_eq_with_ext_ids(ctx.txn, db, &[v])? {
+                                for (ek, ext_id) in value::lookup_eq_with_ext_ids(ctx.txn, db, &[v], is_covering)? {
                                     ctx.record_resolved_ext_id(ek, ext_id);
                                     keys.push(ek);
                                 }
@@ -3107,6 +3267,7 @@ fn try_pushdown_conjunct<R: KvRead>(
                                     Some((&[v], true)),
                                     false,
                                     None,
+                                    is_covering,
                                 )? {
                                     ctx.record_resolved_ext_id(ek, ext_id);
                                     keys.push(ek);
@@ -3185,8 +3346,9 @@ fn try_pushdown_conjunct<R: KvRead>(
             };
             ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x02]);
             ctx.recorder.record_subdb_range(idx.slot, &[0x04], &[0x05]);
+            let is_covering = index_is_covering(idx);
             let mut keys = if ctx.collect_ext_ids {
-                let pairs = value::scan_range_with_ext_ids(ctx.txn, db, lo, hi, false, None)?;
+                let pairs = value::scan_range_with_ext_ids(ctx.txn, db, lo, hi, false, None, is_covering)?;
                 let mut out = Vec::with_capacity(pairs.len());
                 for (ek, ext_id) in pairs {
                     ctx.record_resolved_ext_id(ek, ext_id);
@@ -3219,10 +3381,11 @@ fn try_pushdown_conjunct<R: KvRead>(
                 return Ok(None);
             };
             let is_single = matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1);
+            let is_covering = index_is_covering(idx);
             ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x02]);
             ctx.recorder.record_subdb_range(idx.slot, &[0x04], &[0x05]);
             let mut keys = if ctx.collect_ext_ids {
-                let pairs = value::scan_prefix_string_with_ext_ids(ctx.txn, db, prefix, None)?;
+                let pairs = value::scan_prefix_string_with_ext_ids(ctx.txn, db, prefix, None, is_covering)?;
                 let mut out = Vec::with_capacity(pairs.len());
                 for (ek, ext_id) in pairs {
                     ctx.record_resolved_ext_id(ek, ext_id);
@@ -5328,6 +5491,7 @@ fn eval_order_slice<R: KvRead>(
         // Fast path #1b: Direct single-field Value index scan (`after: None | Offset`).
         BoundOrderPlan::ValueIndexScan { idx, db, type_id, field, dir, offset } => {
             let reverse = dir == OrderDir::Desc;
+            let is_covering = index_is_covering(idx);
             let order_col = ctx
                 .schema
                 .type_by_id(type_id)
@@ -5344,7 +5508,7 @@ fn eval_order_slice<R: KvRead>(
                     ctx.check_cancel()?;
                     chunk.clear();
                     let want = (cap - keys.len()).min(BATCH_SIZE);
-                    let n = cur.next_keys_with_ext_ids(ctx.txn, db, want, &mut chunk)?;
+                    let n = cur.next_keys_with_ext_ids(ctx.txn, db, want, is_covering, &mut chunk)?;
                     if n == 0 {
                         break;
                     }
@@ -5380,8 +5544,13 @@ fn eval_order_slice<R: KvRead>(
             if offset > 0 {
                 cur.skip_offset(ctx.txn, db, offset)?;
             }
-            let stream =
-                StreamOp::ValueIndex { db, cursor: Box::new(cur), tmp: Vec::with_capacity(BATCH_SIZE), order_col };
+            let stream = StreamOp::ValueIndex {
+                db,
+                cursor: Box::new(cur),
+                tmp: Vec::with_capacity(BATCH_SIZE),
+                is_covering,
+                order_col,
+            };
             return Ok(stream.with_limit(limit));
         }
         // Fast path #1c: Direct single-field Value index keyset seek (`Cursor::Field`).
@@ -5389,6 +5558,7 @@ fn eval_order_slice<R: KvRead>(
             // Record ALL 4 partitions (`0x01..0x05`) so inserting a long/null/unordered value invalidates!
             ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
             ctx.explain.pushed_filters.push(format!("ValueKeysetOrder({})", idx.name));
+            let is_covering = index_is_covering(idx);
             let order_col = ctx
                 .schema
                 .type_by_id(type_id)
@@ -5399,6 +5569,7 @@ fn eval_order_slice<R: KvRead>(
                 db,
                 cursor: Box::new(ValueIndexChunkCursor::new_after_value(&enc_val, after_key, reverse)),
                 tmp: Vec::with_capacity(BATCH_SIZE),
+                is_covering,
                 order_col,
             };
             return Ok(stream.with_limit(limit));
@@ -5412,6 +5583,7 @@ fn eval_order_slice<R: KvRead>(
             };
             ctx.recorder.record_subdb_range(m.slot, &start_inc, &end_exc);
             ctx.explain.pushed_filters.push(format!("CompoundOrder({})", m.index_name));
+            let is_covering = ctx.schema.index_by_id(m.index_id).is_some_and(index_is_covering);
             let mut residual = Vec::new();
             for (ci, c) in conjuncts.into_iter().enumerate() {
                 if !m.eq_conjuncts.contains(&ci) && m.trailing_conjunct != Some(ci) {
@@ -5433,8 +5605,13 @@ fn eval_order_slice<R: KvRead>(
             if offset > 0 {
                 cur.skip_offset(ctx.txn, db, offset)?;
             }
-            let mut stream =
-                StreamOp::ValueIndex { db, cursor: Box::new(cur), tmp: Vec::with_capacity(BATCH_SIZE), order_col };
+            let mut stream = StreamOp::ValueIndex {
+                db,
+                cursor: Box::new(cur),
+                tmp: Vec::with_capacity(BATCH_SIZE),
+                is_covering,
+                order_col,
+            };
             if !residual.is_empty() {
                 ctx.explain.residual_filters += residual.len();
                 let res_expr = if residual.len() == 1 { residual.pop().unwrap() } else { FilterExpr::And(residual) };
@@ -5454,10 +5631,12 @@ fn eval_order_slice<R: KvRead>(
             ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
             ctx.explain.pushed_filters.push(format!("FilteredValueOrder({})", idx.name));
             ctx.explain.residual_filters += 1;
+            let is_covering = index_is_covering(idx);
             let base = StreamOp::ValueIndex {
                 db,
                 cursor: Box::new(ValueIndexChunkCursor::new(vec![0x01], vec![0x02], reverse)),
                 tmp: Vec::with_capacity(BATCH_SIZE),
+                is_covering,
                 order_col: None,
             };
             let filtered = StreamOp::Filter {
@@ -6105,7 +6284,15 @@ mod budget_tests {
         let mut indexes = BTreeMap::new();
         indexes.insert(
             "item_k".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["k".into()], unique: false, store_ext_id: true } },
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["k".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
+            },
         );
         let mut types = BTreeMap::new();
         types.insert("Item".into(), RawType { fields, indexes, ..Default::default() });
@@ -6282,11 +6469,27 @@ mod budget_tests {
         let mut indexes = BTreeMap::new();
         indexes.insert(
             "val_a".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["k".into()], unique: false, store_ext_id: true } },
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["k".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
+            },
         );
         indexes.insert(
             "val_b".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["k".into()], unique: false, store_ext_id: true } },
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["k".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
+            },
         );
         indexes.insert("tri_a".into(), RawIndex { kind: RawIndexKind::Trigram { fields: vec!["k".into()] } });
         indexes.insert("tri_b".into(), RawIndex { kind: RawIndexKind::Trigram { fields: vec!["k".into()] } });
@@ -6490,7 +6693,7 @@ mod budget_tests {
         };
         ctx.cached_strategy = Some(&strat_val);
         ctx.explain = ExplainPlan::default();
-        assert!(try_covering_rows(&mut ctx, &cov_unfilt_node, &cov_k_fm).unwrap().is_some());
+        assert!(try_covering_rows(&mut ctx, &cov_unfilt_node, Some(&cov_k_fm)).unwrap().is_some());
         assert_eq!(ctx.explain.order_pushdown.as_deref(), Some("val_b"));
         // Mismatched `field` (`f_other`) on cached `ValueIndexScan(val_b)` with `cov_k_fm` (which `val_b`
         // covers!) must still reject `val_b` because `fields != [f_other]` (kills `&& -> ||` on line 1507)!
@@ -6501,7 +6704,7 @@ mod budget_tests {
             limit: Some(2),
         };
         ctx.explain = ExplainPlan::default();
-        assert!(try_covering_rows(&mut ctx, &cov_other_node, &cov_k_fm).unwrap().is_none());
+        assert!(try_covering_rows(&mut ctx, &cov_other_node, Some(&cov_k_fm)).unwrap().is_none());
         // Cached `CompoundValueOrder(val_b)` picks `val_b` instead of `val_a`!
         let cov_comp_node = LogicalNode::OrderSlice {
             input: Box::new(LogicalNode::Filter {
@@ -6514,7 +6717,7 @@ mod budget_tests {
         };
         ctx.cached_strategy = Some(&strat_comp);
         ctx.explain = ExplainPlan::default();
-        assert!(try_covering_rows(&mut ctx, &cov_comp_node, &cov_k_fm).unwrap().is_some());
+        assert!(try_covering_rows(&mut ctx, &cov_comp_node, Some(&cov_k_fm)).unwrap().is_some());
         assert_eq!(ctx.explain.order_pushdown.as_deref(), Some("val_b"));
         drop(ro);
 
@@ -6809,12 +7012,26 @@ mod budget_tests {
         let mut indexes = BTreeMap::new();
         indexes.insert(
             "idx_b".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["b".into()], unique: false, store_ext_id: true } },
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["b".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
+            },
         );
         indexes.insert(
             "idx_ab".into(),
             RawIndex {
-                kind: RawIndexKind::Value { fields: vec!["a".into(), "b".into()], unique: false, store_ext_id: true },
+                kind: RawIndexKind::Value {
+                    fields: vec!["a".into(), "b".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
             },
         );
         let mut types = BTreeMap::new();
@@ -7047,18 +7264,38 @@ mod budget_tests {
         indexes.insert(
             "idx_ab".into(),
             RawIndex {
-                kind: RawIndexKind::Value { fields: vec!["a".into(), "b".into()], unique: false, store_ext_id: true },
+                kind: RawIndexKind::Value {
+                    fields: vec!["a".into(), "b".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
             },
         );
         indexes.insert(
             "idx_ac".into(),
             RawIndex {
-                kind: RawIndexKind::Value { fields: vec!["a".into(), "c".into()], unique: false, store_ext_id: true },
+                kind: RawIndexKind::Value {
+                    fields: vec!["a".into(), "c".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
             },
         );
         indexes.insert(
             "idx_b".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["b".into()], unique: false, store_ext_id: true } },
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["b".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
+            },
         );
         let mut types = BTreeMap::new();
         types.insert("Doc".into(), RawType { fields, indexes, ..Default::default() });
@@ -8023,7 +8260,15 @@ mod budget_tests {
         let mut indexes = BTreeMap::new();
         indexes.insert(
             "a_idx_status".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["status".into()], unique: false, store_ext_id: true } },
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["status".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
+            },
         );
         indexes.insert(
             "b_idx_compound".into(),
@@ -8032,13 +8277,21 @@ mod budget_tests {
                     fields: vec!["priority".into(), "status".into()],
                     unique: false,
                     store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
                 },
             },
         );
         indexes.insert(
             "z_idx_priority".into(),
             RawIndex {
-                kind: RawIndexKind::Value { fields: vec!["priority".into()], unique: false, store_ext_id: true },
+                kind: RawIndexKind::Value {
+                    fields: vec!["priority".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
             },
         );
         let mut types = BTreeMap::new();
@@ -8480,7 +8733,15 @@ mod budget_tests {
         let mut indexes = BTreeMap::new();
         indexes.insert(
             "by_score".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["score".into()], unique: false, store_ext_id: true } },
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["score".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
+            },
         );
         let mut types = BTreeMap::new();
         types.insert("Doc".into(), RawType { fields, indexes, ..Default::default() });

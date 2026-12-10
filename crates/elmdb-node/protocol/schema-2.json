@@ -449,6 +449,31 @@
             "storeExtId": {
               "type": "boolean",
               "default": true
+            },
+            "include": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "previewField": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer",
+                  "format": "uint16",
+                  "minimum": 0,
+                  "maximum": 65535
+                }
+              ],
+              "minItems": 2,
+              "maxItems": 2
             }
           },
           "required": [

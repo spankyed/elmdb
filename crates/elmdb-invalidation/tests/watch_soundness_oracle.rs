@@ -36,16 +36,38 @@ fn oracle_schema() -> RawSchema {
     let mut indexes = BTreeMap::new();
     indexes.insert(
         "idx_cat".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["cat".into()], unique: false, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["cat".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     indexes.insert(
         "idx_score".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["score".into()], unique: false, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["score".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     indexes.insert(
         "idx_cat_score".into(),
         RawIndex {
-            kind: RawIndexKind::Value { fields: vec!["cat".into(), "score".into()], unique: false, store_ext_id: true },
+            kind: RawIndexKind::Value {
+                fields: vec!["cat".into(), "score".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
         },
     );
     indexes.insert(

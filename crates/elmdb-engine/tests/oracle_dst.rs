@@ -1688,7 +1688,13 @@ fn pr273_adversarial_surface2_regressions() {
     bad_idx.types.get_mut("Target").unwrap().indexes.insert(
         "__proto__".into(),
         elmdb_engine::RawIndex {
-            kind: elmdb_engine::RawIndexKind::Value { fields: vec![], unique: false, store_ext_id: true },
+            kind: elmdb_engine::RawIndexKind::Value {
+                fields: vec![],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
         },
     );
     assert_eq!(engine.set_schema(&bad_idx).unwrap_err().code, ErrorCode::InvalidSchema);
@@ -2148,6 +2154,8 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
                     fields: vec!["title".into()],
                     unique: false,
                     store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
                 },
             },
         );

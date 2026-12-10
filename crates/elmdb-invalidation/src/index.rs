@@ -2404,7 +2404,15 @@ mod ring_budget_tests {
         let mut indexes = BTreeMap::new();
         indexes.insert(
             "by_seq".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["seq".into()], unique: false, store_ext_id: true } },
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["seq".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
+            },
         );
         let mut types = BTreeMap::new();
         types.insert("Row".into(), RawType { fields, indexes, ..Default::default() });

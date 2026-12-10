@@ -320,14 +320,26 @@ fn build_e2e_schema() -> CompiledSchema {
                 id: IDX_STATUS,
                 name: "idx_status".into(),
                 type_id: TYPE_TASK,
-                kind: IndexKind::Value { fields: vec![F_STATUS], unique: false, store_ext_id: true },
+                kind: IndexKind::Value {
+                    fields: vec![F_STATUS],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
                 slot: 1,
             },
             IndexDef {
                 id: IDX_PRIORITY,
                 name: "idx_priority".into(),
                 type_id: TYPE_TASK,
-                kind: IndexKind::Value { fields: vec![F_PRIORITY], unique: false, store_ext_id: true },
+                kind: IndexKind::Value {
+                    fields: vec![F_PRIORITY],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
                 slot: 2,
             },
             IndexDef {
@@ -558,6 +570,8 @@ fn hardwood_runs_engine_all_five_projections_vec_and_query_e2e() {
                 fields: &[F_STATUS],
                 unique: false,
                 store_ext_id: true,
+                include: &[],
+                preview_field: None,
             };
             let prio_spec = ValueIndexSpec {
                 db: prio_db,
@@ -565,6 +579,8 @@ fn hardwood_runs_engine_all_five_projections_vec_and_query_e2e() {
                 fields: &[F_PRIORITY],
                 unique: false,
                 store_ext_id: true,
+                include: &[],
+                preview_field: None,
             };
 
             for t in &tasks {
@@ -860,6 +876,8 @@ fn open_lowest_ten_count_in_selectivity_switches_between_order_and_filter_on_war
                 fields: &[F_STATUS],
                 unique: false,
                 store_ext_id: true,
+                include: &[],
+                preview_field: None,
             };
             let prio_spec = ValueIndexSpec {
                 db: prio_db,
@@ -867,6 +885,8 @@ fn open_lowest_ten_count_in_selectivity_switches_between_order_and_filter_on_war
                 fields: &[F_PRIORITY],
                 unique: false,
                 store_ext_id: true,
+                include: &[],
+                preview_field: None,
             };
 
             for i in 1u64..=600 {

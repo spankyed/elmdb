@@ -1731,6 +1731,20 @@ impl<'a, S: KvStore + 'a, V: Vfs> KvRead for GatedWriteTxn<'a, S, V> {
         }
     }
 
+    fn scan_range_bounded(
+        &self,
+        db: SubDbHandle,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Option<Vec<crate::kv::OwnedKvEntry>>, StorageError> {
+        match self.inner() {
+            RwTxnRef::Borrowed(t) => t.scan_range_bounded(db, start, end, reverse, limit),
+            RwTxnRef::Owned(t) => t.scan_range_bounded(db, start, end, reverse, limit),
+        }
+    }
+
     fn txnid(&self) -> u64 {
         match self.inner() {
             RwTxnRef::Borrowed(t) => t.txnid(),

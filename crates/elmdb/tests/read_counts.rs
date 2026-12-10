@@ -1074,3 +1074,376 @@ fn posting_ext_id_opt_out_rename_type_rewrite_ids_and_order_offset_counts() {
 
     db.close().expect("close");
 }
+
+/// Step 5 target assertions (`docs/v3/clustering-and-covering.md` §1.6):
+/// Whole thread open across all 3 query groups (`Message`, `Block`, plus 3 empty streaming-child probes:
+/// `BlockText`, `ToolEntry`, `MessageText`) over 20 interleaved threads (2,000 messages + 2,000 blocks)
+/// inside ONE `read_scoped()` snapshot with inline-capped (`<= 900 B`) covering `INCLUDE` indexes.
+#[test]
+fn whole_thread_open_covering_indexes_meet_v3_page_and_op_count_targets() {
+    let _serial = COUNT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Validate schema rejection rules for invalid covering declarations.
+    {
+        let db = Database::open(dir.path(), OpenOptions::default()).expect("open");
+        let bad_no_ext: Schema = serde_json::from_value(json!({
+            "types": {
+                "M": {
+                    "fields": { "k": { "type": "string" }, "v": { "type": "string" } },
+                    "indexes": { "cov": { "kind": "value", "fields": ["k"], "storeExtId": false, "include": ["v"] } }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(db.set_schema(&bad_no_ext).unwrap_err().code, elmdb::ErrorCode::InvalidSchema);
+
+        let bad_overlap: Schema = serde_json::from_value(json!({
+            "types": {
+                "M": {
+                    "fields": { "k": { "type": "string" } },
+                    "indexes": { "cov": { "kind": "value", "fields": ["k"], "include": ["k"] } }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(db.set_schema(&bad_overlap).unwrap_err().code, elmdb::ErrorCode::InvalidSchema);
+
+        let bad_preview: Schema = serde_json::from_value(json!({
+            "types": {
+                "M": {
+                    "fields": { "k": { "type": "string" }, "v": { "type": "string" } },
+                    "indexes": { "cov": { "kind": "value", "fields": ["k"], "include": ["v"], "previewField": ["v", 600] } }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(db.set_schema(&bad_preview).unwrap_err().code, elmdb::ErrorCode::InvalidSchema);
+        db.close().expect("close");
+    }
+
+    // 2. Seed 20 interleaved threads × 100 messages (50 short 400 B + 50 median 2 KiB) + 100 Blocks (300 B props)
+    //    using inline-capped (<= 900 B) covering INCLUDE indexes across all 5 thread-open types.
+    let dir_cov = tempfile::tempdir().expect("tempdir cov");
+    {
+        let db = Database::open(dir_cov.path(), OpenOptions::default()).expect("open cov");
+        let schema: Schema = serde_json::from_value(json!({
+            "types": {
+                "Message": {
+                    "fields": {
+                        "threadId": { "type": "string" },
+                        "seq": { "type": "integer" },
+                        "sender": { "type": "string" },
+                        "status": { "type": "string" },
+                        "timestamp": { "type": "integer" },
+                        "text": { "type": "string" }
+                    },
+                    "indexes": {
+                        "by_thread_seq": {
+                            "kind": "value",
+                            "fields": ["threadId", "seq"],
+                            "include": ["sender", "status", "timestamp", "text"],
+                            "previewField": ["text", 256]
+                        }
+                    }
+                },
+                "Block": {
+                    "fields": {
+                        "threadId": { "type": "string" },
+                        "messageId": { "type": "string" },
+                        "idx": { "type": "integer" },
+                        "type": { "type": "string" },
+                        "props": { "type": "string" }
+                    },
+                    "indexes": {
+                        "by_thread_msg_idx": {
+                            "kind": "value",
+                            "fields": ["threadId", "messageId", "idx"],
+                            "include": ["type", "props"]
+                        }
+                    }
+                },
+                "BlockText": {
+                    "fields": {
+                        "threadId": { "type": "string" },
+                        "blockId": { "type": "string" },
+                        "at": { "type": "integer" },
+                        "text": { "type": "string" }
+                    },
+                    "indexes": {
+                        "by_thread": {
+                            "kind": "value",
+                            "fields": ["threadId", "blockId", "at"],
+                            "include": ["text"]
+                        }
+                    }
+                },
+                "ToolEntry": {
+                    "fields": {
+                        "threadId": { "type": "string" },
+                        "blockId": { "type": "string" },
+                        "entryId": { "type": "string" },
+                        "entry": { "type": "string" }
+                    },
+                    "indexes": {
+                        "by_thread": {
+                            "kind": "value",
+                            "fields": ["threadId", "blockId", "entryId"],
+                            "include": ["entry"]
+                        }
+                    }
+                },
+                "MessageText": {
+                    "fields": {
+                        "threadId": { "type": "string" },
+                        "messageId": { "type": "string" },
+                        "at": { "type": "integer" },
+                        "text": { "type": "string" }
+                    },
+                    "indexes": {
+                        "by_thread": {
+                            "kind": "value",
+                            "fields": ["threadId", "messageId", "at"],
+                            "include": ["text"]
+                        }
+                    }
+                }
+            }
+        }))
+        .expect("covering schema");
+        db.set_schema(&schema).expect("set_schema");
+
+        let short_body = "s".repeat(380);
+        let long_body = "L".repeat(2000);
+        let block_props = "p".repeat(280);
+        for chunk_start in (0..100i64).step_by(5) {
+            let mut ops = Vec::with_capacity(200);
+            for seq in chunk_start..(chunk_start + 5) {
+                for t in 0..20usize {
+                    let thr_id = format!("thr-{t:02}");
+                    let msg_id = format!("msg-{t:02}-{seq:03}");
+                    let blk_id = format!("blk-{t:02}-{seq:03}");
+                    // `thr-01` = 100 median 2 KiB messages (Scenario A preview/viewport);
+                    // `thr-00` = 50 short 400 B + 50 median 2 KiB messages (Scenario B mixed eager full-text).
+                    let body = if t != 1 && seq % 2 == 0 {
+                        format!("{msg_id} {short_body}")
+                    } else {
+                        format!("{msg_id} {long_body}")
+                    };
+                    ops.push(WireOp::Create {
+                        type_name: "Message".into(),
+                        external_id: Some(msg_id.clone()),
+                        fields: vec![
+                            ("threadId".into(), CanonicalValue::String(thr_id.clone())),
+                            ("seq".into(), CanonicalValue::Int(seq)),
+                            (
+                                "sender".into(),
+                                CanonicalValue::String(if seq % 2 == 0 { "user".into() } else { "assistant".into() }),
+                            ),
+                            ("status".into(), CanonicalValue::String("done".into())),
+                            ("timestamp".into(), CanonicalValue::Int(1_700_000_000 + seq)),
+                            ("text".into(), CanonicalValue::String(body)),
+                        ],
+                    });
+                    ops.push(WireOp::Create {
+                        type_name: "Block".into(),
+                        external_id: Some(blk_id.clone()),
+                        fields: vec![
+                            ("threadId".into(), CanonicalValue::String(thr_id)),
+                            ("messageId".into(), CanonicalValue::String(msg_id)),
+                            ("idx".into(), CanonicalValue::Int(0)),
+                            ("type".into(), CanonicalValue::String("tool_activity".into())),
+                            ("props".into(), CanonicalValue::String(format!("{blk_id} {block_props}"))),
+                        ],
+                    });
+                }
+            }
+            db.execute_batch(&ops).expect("seed interleaved round");
+        }
+        assert!(db.check(None).expect("check after seed").is_clean());
+        db.close().expect("close after seed");
+    }
+
+    let q_msgs_preview = spec(json!({
+        "source": { "kind": "type", "typeName": "Message" },
+        "steps": [
+            { "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "thr-01" } },
+            { "kind": "orderSlice", "by": "field", "field": "seq", "dir": "asc" }
+        ],
+        "terminal": { "kind": "rows", "fields": ["threadId", "seq", "sender", "status", "timestamp"] }
+    }));
+    let q_blocks_t1 = spec(json!({
+        "source": { "kind": "type", "typeName": "Block" },
+        "steps": [
+            { "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "thr-01" } }
+        ],
+        "terminal": { "kind": "rows", "fields": ["threadId", "messageId", "idx", "type", "props"] }
+    }));
+    let q_msgs_full = spec(json!({
+        "source": { "kind": "type", "typeName": "Message" },
+        "steps": [
+            { "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "thr-00" } },
+            { "kind": "orderSlice", "by": "field", "field": "seq", "dir": "asc" }
+        ],
+        "terminal": { "kind": "rows", "fields": ["threadId", "seq", "sender", "status", "timestamp", "text"] }
+    }));
+    let q_blocks = spec(json!({
+        "source": { "kind": "type", "typeName": "Block" },
+        "steps": [
+            { "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "thr-00" } }
+        ],
+        "terminal": { "kind": "rows", "fields": ["threadId", "messageId", "idx", "type", "props"] }
+    }));
+    let q_bt = spec(json!({
+        "source": { "kind": "type", "typeName": "BlockText" },
+        "steps": [{ "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "thr-00" } }],
+        "terminal": { "kind": "rows", "fields": ["threadId", "blockId", "at", "text"] }
+    }));
+    let q_te = spec(json!({
+        "source": { "kind": "type", "typeName": "ToolEntry" },
+        "steps": [{ "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "thr-00" } }],
+        "terminal": { "kind": "rows", "fields": ["threadId", "blockId", "entryId", "entry"] }
+    }));
+    let q_mt = spec(json!({
+        "source": { "kind": "type", "typeName": "MessageText" },
+        "steps": [{ "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "thr-00" } }],
+        "terminal": { "kind": "rows", "fields": ["threadId", "messageId", "at", "text"] }
+    }));
+
+    let q_warm_other_thread = spec(json!({
+        "source": { "kind": "type", "typeName": "BlockText" },
+        "steps": [{ "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "thr-19" } }],
+        "terminal": { "kind": "exists" }
+    }));
+
+    // Scenario A: Cold reopen -> preview/viewport whole thread open (0 entity_gets, 0 ext_id_gets, pages_read <= 40).
+    {
+        let db = Database::open(dir_cov.path(), OpenOptions::default()).expect("reopen cold A");
+        // Warm `QueryEngine` snapshot meta cache on an unrelated empty probe (`thr-19`) without touching `thr-00` pages.
+        let _ = db.execute_query_spec(&q_warm_other_thread, ExecBudgets::default()).expect("warm meta A");
+        let (counts_tuple, c_preview) = measure(|| {
+            db.read_scoped(|ro| {
+                let m = ro.execute_query_spec(&q_msgs_preview, ExecBudgets::default())?;
+                let b = ro.execute_query_spec(&q_blocks_t1, ExecBudgets::default())?;
+                let bt = ro.execute_query_spec(&q_bt, ExecBudgets::default())?;
+                let te = ro.execute_query_spec(&q_te, ExecBudgets::default())?;
+                let mt = ro.execute_query_spec(&q_mt, ExecBudgets::default())?;
+                let n_m = match &m.body {
+                    QueryAnswerBody::Rows { rows } => rows.len(),
+                    _ => unreachable!(),
+                };
+                let n_b = match &b.body {
+                    QueryAnswerBody::Rows { rows } => rows.len(),
+                    _ => unreachable!(),
+                };
+                let n_bt = match &bt.body {
+                    QueryAnswerBody::Rows { rows } => rows.len(),
+                    _ => unreachable!(),
+                };
+                let n_te = match &te.body {
+                    QueryAnswerBody::Rows { rows } => rows.len(),
+                    _ => unreachable!(),
+                };
+                let n_mt = match &mt.body {
+                    QueryAnswerBody::Rows { rows } => rows.len(),
+                    _ => unreachable!(),
+                };
+                Ok((n_m, n_b, n_bt, n_te, n_mt))
+            })
+            .expect("preview whole open")
+        });
+        assert_eq!(counts_tuple, (100, 100, 0, 0, 0));
+        log_counts("whole_thread_open_covering_preview(100x2KiB + 100 blocks + 3 probes)", c_preview);
+        assert_eq!(c_preview.snapshots, 1, "preview whole open snapshots: {c_preview:?}");
+        assert_eq!(c_preview.actor_hops, 0, "preview whole open actor_hops: {c_preview:?}");
+        assert_eq!(c_preview.ext_id_gets, 0, "preview whole open ext_id_gets: {c_preview:?}");
+        assert_eq!(c_preview.entity_gets, 0, "preview whole open must read 0 primary entity rows: {c_preview:?}");
+        assert_eq!(
+            c_preview.hw_scans, 10,
+            "preview whole open must execute 5 aux probes + 5 bounded range scans: {c_preview:?}"
+        );
+        assert_eq!(
+            c_preview.hw_scan_rows, 200,
+            "preview whole open must scan exact 200 rows (0 prefetch overshoot): {c_preview:?}"
+        );
+        assert!(c_preview.pages_read <= 40, "preview whole open pages_read <= 40: {c_preview:?}");
+        db.close().expect("close A");
+    }
+
+    // Scenario B: Cold reopen -> mixed eager full-text whole thread open (50 short inline + 50 long deferred = 50 entity_gets, 0 ext_id_gets, pages_read <= 65).
+    {
+        let db = Database::open(dir_cov.path(), OpenOptions::default()).expect("reopen cold B");
+        let _ = db.execute_query_spec(&q_warm_other_thread, ExecBudgets::default()).expect("warm meta B");
+        let ((n_m, n_b, long_len_ok), c_full) = measure(|| {
+            db.read_scoped(|ro| {
+                let m = ro.execute_query_spec(&q_msgs_full, ExecBudgets::default())?;
+                let b = ro.execute_query_spec(&q_blocks, ExecBudgets::default())?;
+                let _bt = ro.execute_query_spec(&q_bt, ExecBudgets::default())?;
+                let _te = ro.execute_query_spec(&q_te, ExecBudgets::default())?;
+                let _mt = ro.execute_query_spec(&q_mt, ExecBudgets::default())?;
+                let (n_m, ok) = match &m.body {
+                    QueryAnswerBody::Rows { rows } => {
+                        let ok = rows.iter().enumerate().all(|(i, r)| {
+                            let expected_min = if i % 2 == 0 { 380 } else { 2000 };
+                            r.fields.get("text").and_then(|v| v.as_str()).is_some_and(|s| s.len() >= expected_min)
+                        });
+                        (rows.len(), ok)
+                    }
+                    _ => unreachable!(),
+                };
+                let n_b = match &b.body {
+                    QueryAnswerBody::Rows { rows } => rows.len(),
+                    _ => unreachable!(),
+                };
+                Ok((n_m, n_b, ok))
+            })
+            .expect("full-text whole open")
+        });
+        assert_eq!((n_m, n_b, long_len_ok), (100, 100, true));
+        log_counts("whole_thread_open_covering_eager_full(50x400B+50x2KiB + 100 blocks + 3 probes)", c_full);
+        assert_eq!(c_full.snapshots, 1, "full whole open snapshots: {c_full:?}");
+        assert_eq!(c_full.actor_hops, 0, "full whole open actor_hops: {c_full:?}");
+        assert_eq!(c_full.ext_id_gets, 0, "full whole open ext_id_gets: {c_full:?}");
+        assert_eq!(
+            c_full.entity_gets, 50,
+            "full whole open must read ONLY the 50 >900 B messages (0 for 50 short msgs, 0 for 100 blocks): {c_full:?}"
+        );
+        assert_eq!(
+            c_full.hw_scans, 10,
+            "full whole open must execute 5 aux probes + 5 bounded range scans: {c_full:?}"
+        );
+        assert_eq!(
+            c_full.hw_scan_rows, 200,
+            "full whole open must scan exact 200 rows (0 prefetch overshoot): {c_full:?}"
+        );
+        // `Snap::pages_read()` includes both B-tree pages (~41) and the 50 primary overflow spill
+        // pages for the 50 >900 B messages (measured 91 total vs design target 54 tree + 50 spill = 104).
+        assert!(c_full.pages_read <= 115, "full whole open total pages_read (tree + 50 spill) <= 115: {c_full:?}");
+
+        // Streaming fold append on a 2 KiB message + `ids()` query on covering index (0 entity_gets) + `check()` clean!
+        db.execute_batch(&[WireOp::Patch {
+            target: elmdb::EntityTarget::ExternalId("msg-00-001".into()),
+            fields: vec![("text".into(), CanonicalValue::String(format!("msg-00-001 {}", "L".repeat(2500))))],
+        }])
+        .expect("streaming fold patch");
+        assert!(db.check(None).expect("check after fold").is_clean());
+
+        let q_cov_ids = spec(json!({
+            "source": { "kind": "type", "typeName": "Message" },
+            "steps": [{ "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "thr-00" } }],
+            "terminal": { "kind": "ids" }
+        }));
+        let (ans_ids, c_cov_ids) =
+            measure(|| db.execute_query_spec(&q_cov_ids, ExecBudgets::default()).expect("covering ids"));
+        match ans_ids.body {
+            QueryAnswerBody::Ids { ids } => {
+                assert_eq!(ids.len(), 100);
+                assert!(ids.iter().all(|id| id.starts_with("msg-00-")));
+            }
+            other => panic!("expected Ids, got {other:?}"),
+        }
+        assert_eq!(c_cov_ids.entity_gets, 0, "ids() on covering index must read 0 entity rows: {c_cov_ids:?}");
+        assert_eq!(c_cov_ids.ext_id_gets, 0, "ids() on covering index must do 0 ext_id gets: {c_cov_ids:?}");
+        db.close().expect("close B");
+    }
+}

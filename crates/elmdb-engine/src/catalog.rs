@@ -91,6 +91,12 @@ pub struct RawField {
     pub nullable: bool,
 }
 
+/// Maximum number of non-key fields allowed in a covering `Value` index `include` list.
+/// Capping at 64 guarantees `header (<= 261 B) + 64 * 1 B <= 325 B << COVERING_INLINE_LIMIT (900 B)`.
+pub const MAX_COVERING_INCLUDE_FIELDS: usize = 64;
+/// Maximum UTF-8 byte length allowed for a covering `Value` index `preview_field` prefix.
+pub const MAX_COVERING_PREVIEW_BYTES: u16 = 512;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum RawIndexKind {
@@ -100,6 +106,10 @@ pub enum RawIndexKind {
         unique: bool,
         #[serde(default = "default_true")]
         store_ext_id: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        include: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "previewField")]
+        preview_field: Option<(String, u16)>,
     },
     Order {
         field: String,
@@ -306,12 +316,35 @@ pub struct FieldDef {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IndexKind {
-    Value { fields: Vec<FieldId>, unique: bool, store_ext_id: bool },
-    Order { field: FieldId, locale: String, store_ext_id: bool },
-    Text { fields: Vec<(FieldId, u16)> },
-    Trigram { fields: Vec<FieldId> },
-    Vector { fields: Vec<FieldId>, dims: u32, quantization: String },
-    Rank { relations: Vec<RelKindId>, weighted: bool },
+    Value {
+        fields: Vec<FieldId>,
+        unique: bool,
+        store_ext_id: bool,
+        #[serde(default)]
+        include: Vec<FieldId>,
+        #[serde(default)]
+        preview_field: Option<(FieldId, u16)>,
+    },
+    Order {
+        field: FieldId,
+        locale: String,
+        store_ext_id: bool,
+    },
+    Text {
+        fields: Vec<(FieldId, u16)>,
+    },
+    Trigram {
+        fields: Vec<FieldId>,
+    },
+    Vector {
+        fields: Vec<FieldId>,
+        dims: u32,
+        quantization: String,
+    },
+    Rank {
+        relations: Vec<RelKindId>,
+        weighted: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -332,7 +365,15 @@ impl IndexDef {
     pub fn field_mask(&self) -> FieldMask {
         let mut mask = FieldMask::empty();
         match &self.kind {
-            IndexKind::Value { fields, .. } | IndexKind::Trigram { fields } | IndexKind::Vector { fields, .. } => {
+            IndexKind::Value { fields, include, .. } => {
+                for &f in fields {
+                    mask.insert(f);
+                }
+                for &f in include {
+                    mask.insert(f);
+                }
+            }
+            IndexKind::Trigram { fields } | IndexKind::Vector { fields, .. } => {
                 for &f in fields {
                     mask.insert(f);
                 }
@@ -825,9 +866,22 @@ impl CompiledSchema {
                     continue;
                 }
                 let kind = match &ridx.kind {
-                    RawIndexKind::Value { fields, unique, store_ext_id } => {
+                    RawIndexKind::Value { fields, unique, store_ext_id, include, preview_field } => {
                         if fields.is_empty() {
                             errors.push(format!("{path}: value index requires at least one field"));
+                            continue;
+                        }
+                        if include.len() > MAX_COVERING_INCLUDE_FIELDS {
+                            errors.push(format!(
+                                "{path}: covering include list length {} exceeds max {MAX_COVERING_INCLUDE_FIELDS}",
+                                include.len()
+                            ));
+                            continue;
+                        }
+                        if !include.is_empty() && !*store_ext_id {
+                            errors.push(format!(
+                                "{path}: covering value index with include fields requires storeExtId: true"
+                            ));
                             continue;
                         }
                         let mut fids = Vec::with_capacity(fields.len());
@@ -837,7 +891,64 @@ impl CompiledSchema {
                                 None => errors.push(format!("{path}: unknown field '{f}'")),
                             }
                         }
-                        IndexKind::Value { fields: fids, unique: *unique, store_ext_id: *store_ext_id }
+                        let mut inc_fids = Vec::with_capacity(include.len());
+                        for inc_name in include {
+                            match tdef.field_by_name(inc_name) {
+                                Some(fd) => {
+                                    if fids.contains(&fd.id) {
+                                        errors.push(format!(
+                                            "{path}: include field '{inc_name}' is already an index key field"
+                                        ));
+                                    } else if inc_fids.contains(&fd.id) {
+                                        errors.push(format!("{path}: duplicate include field '{inc_name}'"));
+                                    } else {
+                                        inc_fids.push(fd.id);
+                                    }
+                                }
+                                None => errors.push(format!("{path}: unknown include field '{inc_name}'")),
+                            }
+                        }
+                        let compiled_preview = match preview_field {
+                            Some((pf_name, max_bytes)) => {
+                                if *max_bytes > MAX_COVERING_PREVIEW_BYTES {
+                                    errors.push(format!(
+                                        "{path}: previewField maxBytes {max_bytes} exceeds max {MAX_COVERING_PREVIEW_BYTES}"
+                                    ));
+                                    None
+                                } else {
+                                    match tdef.field_by_name(pf_name) {
+                                        Some(fd) => {
+                                            if !inc_fids.contains(&fd.id) {
+                                                errors.push(format!(
+                                                    "{path}: previewField '{pf_name}' must also be listed in include"
+                                                ));
+                                                None
+                                            } else if !matches!(fd.kind, FieldKind::String | FieldKind::Any) {
+                                                errors.push(format!(
+                                                    "{path}: previewField '{pf_name}' must have kind String or Any (got {:?})",
+                                                    fd.kind
+                                                ));
+                                                None
+                                            } else {
+                                                Some((fd.id, *max_bytes))
+                                            }
+                                        }
+                                        None => {
+                                            errors.push(format!("{path}: unknown previewField '{pf_name}'"));
+                                            None
+                                        }
+                                    }
+                                }
+                            }
+                            None => None,
+                        };
+                        IndexKind::Value {
+                            fields: fids,
+                            unique: *unique,
+                            store_ext_id: *store_ext_id,
+                            include: inc_fids,
+                            preview_field: compiled_preview,
+                        }
                     }
                     RawIndexKind::Order { field, locale, store_ext_id } => {
                         if locale.is_empty() || locale.len() > 64 {
@@ -1197,11 +1308,15 @@ impl CompiledSchema {
                 }
                 let fname = |fid: FieldId| td.field_by_id(fid).map(|f| f.name.clone()).unwrap_or_default();
                 let kind = match &idx.kind {
-                    IndexKind::Value { fields: fs, unique, store_ext_id } => RawIndexKind::Value {
-                        fields: fs.iter().copied().map(fname).collect(),
-                        unique: *unique,
-                        store_ext_id: *store_ext_id,
-                    },
+                    IndexKind::Value { fields: fs, unique, store_ext_id, include, preview_field } => {
+                        RawIndexKind::Value {
+                            fields: fs.iter().copied().map(fname).collect(),
+                            unique: *unique,
+                            store_ext_id: *store_ext_id,
+                            include: include.iter().copied().map(fname).collect(),
+                            preview_field: preview_field.map(|(fid, max_b)| (fname(fid), max_b)),
+                        }
+                    }
                     IndexKind::Order { field, locale, store_ext_id } => RawIndexKind::Order {
                         field: fname(*field),
                         locale: locale.clone(),
@@ -1791,6 +1906,8 @@ mod capability_tests {
                                 fields: vec!["title".into()],
                                 unique: false,
                                 store_ext_id: true,
+                                include: vec![],
+                                preview_field: None,
                             },
                         },
                     )]),

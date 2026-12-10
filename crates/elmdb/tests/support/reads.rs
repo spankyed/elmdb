@@ -115,7 +115,13 @@ impl Messages {
         let mut indexes = BTreeMap::new();
         indexes.insert(
             "channel".into(),
-            IndexDefinition::Value { fields: vec!["channel".into()], unique: false, store_ext_id: true },
+            IndexDefinition::Value {
+                fields: vec!["channel".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
         );
 
         let mut types = BTreeMap::new();

@@ -32,11 +32,27 @@ fn test_schema() -> RawSchema {
     let mut note_indexes = BTreeMap::new();
     note_indexes.insert(
         "note_tag".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["tag".into()], unique: false, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["tag".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     note_indexes.insert(
         "note_score".into(),
-        RawIndex { kind: RawIndexKind::Value { fields: vec!["score".into()], unique: false, store_ext_id: true } },
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["score".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
     );
     note_indexes.insert(
         "note_title_order".into(),

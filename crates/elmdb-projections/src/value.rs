@@ -395,6 +395,267 @@ fn decode_main_entry_key(k: &[u8]) -> Result<(&[u8], EntityKey)> {
     Ok((&k[1..split], ek))
 }
 
+/// Maximum total byte length of a `TAG_MAIN` covering value.
+///
+/// Hardwood stores leaf values inline up to `page_size / 4` (`1,024 B` at 4 KiB pages); capping
+/// covering values at `900 B` guarantees zero overflow-page spills on both writes and scans.
+pub const COVERING_INLINE_LIMIT: usize = 900;
+
+const COVERING_FLAG_V1: u8 = 0x01;
+const COVERING_FLAG_HAS_DEFERRED: u8 = 0x02;
+
+const COV_FIELD_ABSENT: u8 = 0x00;
+const COV_FIELD_INLINE: u8 = 0x01;
+const COV_FIELD_DEFERRED: u8 = 0x02;
+const COV_FIELD_DEFERRED_PREVIEW: u8 = 0x03;
+
+/// Decoded per-field value stored inside a `TAG_MAIN` covering `INCLUDE` entry.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CoveringFieldValue {
+    /// Field is absent on the entity row.
+    Absent,
+    /// Full canonical value stored inline (`<= COVERING_INLINE_LIMIT`).
+    Inline(CanonicalValue),
+    /// Value omitted to keep total entry `<= COVERING_INLINE_LIMIT`; fetch from primary `dbs.entities`.
+    Deferred,
+    /// Value deferred to primary storage, with a bounded UTF-8 prefix stored inline for previews.
+    DeferredWithPreview(String),
+}
+
+/// Decoded `TAG_MAIN` covering `INCLUDE` value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedCoveringValue {
+    pub ext_id: String,
+    pub has_deferred: bool,
+    pub fields: Vec<CoveringFieldValue>,
+}
+
+/// Truncates `s` to the longest valid UTF-8 prefix whose byte length is `<= max_bytes`.
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Encodes a `TAG_MAIN` covering value for `row`, strictly bounded to `<= COVERING_INLINE_LIMIT` (`900 B`).
+///
+/// - When all `include` fields fit inline alongside `ext_id`, every field is encoded inline (`has_deferred = false`).
+/// - When total size would exceed `900 B`, `preview_field` (if configured) is deferred first (retaining
+///   a bounded UTF-8 prefix when it fits), followed by the largest remaining inline fields until total
+///   encoded length is `<= 900 B` (`has_deferred = true`).
+pub fn encode_covering_value(row: &PackedRow, include: &[FieldId], preview_field: Option<(FieldId, u16)>) -> Vec<u8> {
+    enum Slot<'a> {
+        Absent,
+        Inline(Vec<u8>),
+        Deferred,
+        DeferredPreview(&'a str),
+    }
+
+    impl Slot<'_> {
+        fn encoded_len(&self) -> usize {
+            match self {
+                Self::Absent | Self::Deferred => 1,
+                Self::Inline(b) => 1 + b.len(),
+                Self::DeferredPreview(s) => 1 + 2 + s.len(),
+            }
+        }
+    }
+
+    let ext_bytes = row.header.ext_id.as_bytes();
+    let header_len = 1 + 2 + ext_bytes.len() + 2;
+    let mut slots: Vec<Slot<'_>> = Vec::with_capacity(include.len());
+    let mut total = header_len;
+
+    for &fid in include {
+        if let Some(val) = row.fields.get(&fid) {
+            let mut buf = Vec::new();
+            elmdb_wire::encode_value(val, &mut buf);
+            total += 1 + buf.len();
+            slots.push(Slot::Inline(buf));
+        } else {
+            total += 1;
+            slots.push(Slot::Absent);
+        }
+    }
+
+    let mut has_deferred = false;
+    if total > COVERING_INLINE_LIMIT {
+        // 1. Defer the designated `preview_field` first (retaining a bounded UTF-8 preview if configured).
+        if let Some((pf_id, max_bytes)) = preview_field
+            && let Some(pf_idx) = include.iter().position(|&f| f == pf_id)
+            && matches!(slots[pf_idx], Slot::Inline(_))
+        {
+            let old_len = slots[pf_idx].encoded_len();
+            let replacement = match row.fields.get(&pf_id) {
+                Some(CanonicalValue::String(s)) if max_bytes > 0 => {
+                    Slot::DeferredPreview(truncate_utf8_prefix(s, max_bytes as usize))
+                }
+                _ => Slot::Deferred,
+            };
+            let new_len = replacement.encoded_len();
+            total = total - old_len + new_len;
+            slots[pf_idx] = replacement;
+            has_deferred = true;
+        }
+
+        // 2. While still over `COVERING_INLINE_LIMIT`, defer the largest remaining inline field.
+        while total > COVERING_INLINE_LIMIT {
+            let mut best: Option<(usize, usize)> = None; // (encoded_len, idx)
+            for (idx, slot) in slots.iter().enumerate() {
+                if let Slot::Inline(_) = slot {
+                    let len = slot.encoded_len();
+                    if best.is_none_or(|(bl, bi)| len > bl || (len == bl && idx > bi)) {
+                        best = Some((len, idx));
+                    }
+                }
+            }
+            if let Some((old_len, idx)) = best {
+                total = total - old_len + 1;
+                slots[idx] = Slot::Deferred;
+                has_deferred = true;
+            } else {
+                // No inline fields remain: drop any deferred preview to guarantee <= 900 B.
+                let mut dropped_preview = false;
+                for slot in &mut slots {
+                    if let Slot::DeferredPreview(_) = slot {
+                        let old_len = slot.encoded_len();
+                        total = total - old_len + 1;
+                        *slot = Slot::Deferred;
+                        dropped_preview = true;
+                        break;
+                    }
+                }
+                if !dropped_preview {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(total);
+    let flags = COVERING_FLAG_V1 | if has_deferred { COVERING_FLAG_HAS_DEFERRED } else { 0 };
+    out.push(flags);
+    out.extend_from_slice(&(ext_bytes.len() as u16).to_le_bytes());
+    out.extend_from_slice(ext_bytes);
+    out.extend_from_slice(&(include.len() as u16).to_le_bytes());
+    for slot in &slots {
+        match slot {
+            Slot::Absent => out.push(COV_FIELD_ABSENT),
+            Slot::Inline(b) => {
+                out.push(COV_FIELD_INLINE);
+                out.extend_from_slice(b);
+            }
+            Slot::Deferred => out.push(COV_FIELD_DEFERRED),
+            Slot::DeferredPreview(s) => {
+                out.push(COV_FIELD_DEFERRED_PREVIEW);
+                out.extend_from_slice(&(s.len() as u16).to_le_bytes());
+                out.extend_from_slice(s.as_bytes());
+            }
+        }
+    }
+    debug_assert!(
+        out.len() <= COVERING_INLINE_LIMIT,
+        "covering value length {} exceeded COVERING_INLINE_LIMIT ({COVERING_INLINE_LIMIT})",
+        out.len()
+    );
+    out
+}
+
+/// Fast O(1) extractor for `ext_id` from a `TAG_MAIN` covering value without decoding inline fields.
+pub fn decode_covering_ext_id(v: &[u8]) -> Result<String> {
+    if v.len() < 5 {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated covering value header"));
+    }
+    let flags = v[0];
+    if (flags & COVERING_FLAG_V1) == 0 || (flags & !(COVERING_FLAG_V1 | COVERING_FLAG_HAS_DEFERRED)) != 0 {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid covering value flags"));
+    }
+    let ext_len = u16::from_le_bytes([v[1], v[2]]) as usize;
+    if 3 + ext_len + 2 > v.len() {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated covering value ext_id"));
+    }
+    let s = std::str::from_utf8(&v[3..3 + ext_len])
+        .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid utf8 in covering value ext_id"))?;
+    Ok(s.to_owned())
+}
+
+/// Decodes and validates a full `TAG_MAIN` covering `INCLUDE` value.
+pub fn decode_covering_value(v: &[u8], expected_include_len: usize) -> Result<DecodedCoveringValue> {
+    if v.len() < 5 {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated covering value header"));
+    }
+    let flags = v[0];
+    if (flags & COVERING_FLAG_V1) == 0 || (flags & !(COVERING_FLAG_V1 | COVERING_FLAG_HAS_DEFERRED)) != 0 {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid covering value flags"));
+    }
+    let has_deferred = (flags & COVERING_FLAG_HAS_DEFERRED) != 0;
+    let ext_len = u16::from_le_bytes([v[1], v[2]]) as usize;
+    let mut pos = 3 + ext_len;
+    if pos + 2 > v.len() {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated covering value ext_id"));
+    }
+    let ext_id = std::str::from_utf8(&v[3..pos])
+        .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid utf8 in covering value ext_id"))?
+        .to_owned();
+    let field_count = u16::from_le_bytes([v[pos], v[pos + 1]]) as usize;
+    pos += 2;
+    if field_count != expected_include_len {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "covering value field count mismatch"));
+    }
+
+    let mut fields = Vec::with_capacity(field_count);
+    let mut saw_deferred = false;
+    for _ in 0..field_count {
+        if pos >= v.len() {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated covering value field status"));
+        }
+        let status = v[pos];
+        pos += 1;
+        match status {
+            COV_FIELD_ABSENT => fields.push(CoveringFieldValue::Absent),
+            COV_FIELD_INLINE => {
+                let (val, consumed) = elmdb_wire::decode_value(&v[pos..])
+                    .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt inline covering field value"))?;
+                pos += consumed;
+                fields.push(CoveringFieldValue::Inline(val));
+            }
+            COV_FIELD_DEFERRED => {
+                saw_deferred = true;
+                fields.push(CoveringFieldValue::Deferred);
+            }
+            COV_FIELD_DEFERRED_PREVIEW => {
+                saw_deferred = true;
+                if pos + 2 > v.len() {
+                    return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated covering preview length"));
+                }
+                let plen = u16::from_le_bytes([v[pos], v[pos + 1]]) as usize;
+                pos += 2;
+                if pos + plen > v.len() {
+                    return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated covering preview bytes"));
+                }
+                let s = std::str::from_utf8(&v[pos..pos + plen])
+                    .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid utf8 in covering preview"))?
+                    .to_owned();
+                pos += plen;
+                fields.push(CoveringFieldValue::DeferredWithPreview(s));
+            }
+            _ => return Err(ElmdbError::new(ErrorCode::Corrupted, "unknown covering field status byte")),
+        }
+    }
+    if pos != v.len() {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "trailing bytes in covering value"));
+    }
+    if saw_deferred != has_deferred {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "covering value has_deferred flag mismatch"));
+    }
+    Ok(DecodedCoveringValue { ext_id, has_deferred, fields })
+}
+
 fn decode_optional_ext_id(v: &[u8]) -> Result<Option<String>> {
     if v.is_empty() {
         return Ok(None);
@@ -404,6 +665,10 @@ fn decode_optional_ext_id(v: &[u8]) -> Result<Option<String>> {
     Ok(Some(s.to_owned()))
 }
 
+fn decode_ext_id_from_main_value(v: &[u8], is_covering: bool) -> Result<Option<String>> {
+    if is_covering { Ok(Some(decode_covering_ext_id(v)?)) } else { decode_optional_ext_id(v) }
+}
+
 fn aux_key(tag: u8, key: EntityKey) -> [u8; 9] {
     let mut k = [0u8; 9];
     k[0] = tag;
@@ -411,15 +676,13 @@ fn aux_key(tag: u8, key: EntityKey) -> [u8; 9] {
     k
 }
 
-#[allow(clippy::too_many_arguments)]
 fn insert_posting<W: KvMut>(
     txn: &mut W,
     db: SubDbHandle,
     payload: &[u8],
     key: EntityKey,
-    ext_id: &str,
+    val_bytes: &[u8],
     unique: bool,
-    store_ext_id: bool,
     index_name: &str,
 ) -> Result<()> {
     if unique {
@@ -449,8 +712,7 @@ fn insert_posting<W: KvMut>(
         }
     }
     let ek_key = main_entity_key(payload, key);
-    let val = if store_ext_id { ext_id.as_bytes() } else { &[] };
-    txn.put(db, &ek_key, val)?;
+    txn.put(db, &ek_key, val_bytes)?;
     Ok(())
 }
 
@@ -459,7 +721,7 @@ fn remove_posting<W: KvMut>(txn: &mut W, db: SubDbHandle, payload: &[u8], key: E
     Ok(())
 }
 
-/// Borrowed specification for a Value/Unique index delta application.
+/// Borrowed specification for a Value/Unique (optionally covering) index delta application.
 #[derive(Debug, Clone, Copy)]
 pub struct ValueIndexSpec<'a> {
     pub db: SubDbHandle,
@@ -467,6 +729,18 @@ pub struct ValueIndexSpec<'a> {
     pub fields: &'a [FieldId],
     pub unique: bool,
     pub store_ext_id: bool,
+    pub include: &'a [FieldId],
+    pub preview_field: Option<(FieldId, u16)>,
+}
+
+fn encode_main_value(spec: ValueIndexSpec<'_>, row: &PackedRow) -> Vec<u8> {
+    if !spec.include.is_empty() {
+        encode_covering_value(row, spec.include, spec.preview_field)
+    } else if spec.store_ext_id {
+        row.header.ext_id.as_bytes().to_vec()
+    } else {
+        Vec::new()
+    }
 }
 
 /// Removes `before`'s entry from a Value/Unique index (Pass 1 of atomic batch update).
@@ -515,7 +789,8 @@ pub fn insert_row<W: KvMut>(
     let new = classify_row(row, spec.fields);
     match new {
         ValueKeyClass::Indexed(p) => {
-            insert_posting(txn, spec.db, &p, key, &row.header.ext_id, spec.unique, spec.store_ext_id, spec.index_name)?
+            let val_bytes = encode_main_value(spec, row);
+            insert_posting(txn, spec.db, &p, key, &val_bytes, spec.unique, spec.index_name)?
         }
         ValueKeyClass::Without => {
             txn.put(spec.db, &aux_key(TAG_WITHOUT, key), &[])?;
@@ -536,7 +811,7 @@ pub fn insert_row<W: KvMut>(
     Ok(())
 }
 
-/// Applies an incremental `(before, after)` live-row delta to a Value/Unique index.
+/// Applies an incremental `(before, after)` live-row delta to a Value/Unique (optionally covering) index.
 pub fn apply_delta<W: KvMut>(
     txn: &mut W,
     dbs: &SystemDbs,
@@ -547,12 +822,26 @@ pub fn apply_delta<W: KvMut>(
 ) -> Result<()> {
     let old_cls = before.map(|r| classify_row(r, spec.fields));
     let new_cls = after.map(|r| classify_row(r, spec.fields));
-    let ext_id_changed =
-        spec.store_ext_id && before.map(|r| r.header.ext_id.as_str()) != after.map(|r| r.header.ext_id.as_str());
-    if old_cls == new_cls
-        && !ext_id_changed
-        && !(spec.unique && matches!(new_cls, Some(ValueKeyClass::Long | ValueKeyClass::Unordered)))
-    {
+    if old_cls == new_cls && !(spec.unique && matches!(new_cls, Some(ValueKeyClass::Long | ValueKeyClass::Unordered))) {
+        if !spec.include.is_empty() {
+            if let (Some(ValueKeyClass::Indexed(p)), Some(b), Some(a)) = (&new_cls, before, after) {
+                let old_val = encode_covering_value(b, spec.include, spec.preview_field);
+                let new_val = encode_covering_value(a, spec.include, spec.preview_field);
+                if old_val != new_val {
+                    txn.put(spec.db, &main_entity_key(p, key), &new_val)?;
+                }
+            }
+            return Ok(());
+        }
+        let ext_id_changed =
+            spec.store_ext_id && before.map(|r| r.header.ext_id.as_str()) != after.map(|r| r.header.ext_id.as_str());
+        if !ext_id_changed {
+            return Ok(());
+        }
+        if let (Some(ValueKeyClass::Indexed(p)), Some(a)) = (&new_cls, after) {
+            txn.put(spec.db, &main_entity_key(p, key), a.header.ext_id.as_bytes())?;
+            return Ok(());
+        }
         return Ok(());
     }
     remove_row(txn, spec, key, before)?;
@@ -726,6 +1015,7 @@ pub fn lookup_eq_with_ext_ids<R: KvRead>(
     txn: &R,
     db: SubDbHandle,
     vals: &[&CanonicalValue],
+    is_covering: bool,
 ) -> Result<Vec<(EntityKey, Option<String>)>> {
     let ValueKeyClass::Indexed(payload) = encode_compound_values(vals) else {
         return Ok(Vec::new());
@@ -741,7 +1031,7 @@ pub fn lookup_eq_with_ext_ids<R: KvRead>(
         }
         if k.len() == expected_len {
             let ek = EntityKey::from_be_bytes(k[prefix.len()..].try_into().expect("8"));
-            let ext_id = decode_optional_ext_id(&v)?;
+            let ext_id = decode_ext_id_from_main_value(&v, is_covering)?;
             out.push((ek, ext_id));
         }
         step = cur.next()?;
@@ -786,7 +1076,26 @@ pub fn has_unordered_keys<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<bool> {
     has_aux_partition(txn, db, TAG_UNORDERED)
 }
 
+/// Returns whether any entry exists across `TAG_WITHOUT` (0x02), `TAG_UNORDERED` (0x03), or
+/// `TAG_LONG` (0x04) in a single O(log N) probe (replacing 3 separate `has_*_keys` descents).
+pub fn has_any_aux_keys<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<bool> {
+    if let Some(rows) =
+        txn.scan_range_bounded(db, Bound::Included(&[TAG_WITHOUT][..]), Bound::Excluded(&[TAG_LONG + 1][..]), false, 1)?
+    {
+        return Ok(!rows.is_empty());
+    }
+    let mut cur = txn.cursor(db)?;
+    Ok(cur
+        .seek_ge(&[TAG_WITHOUT])?
+        .is_some_and(|(k, _)| matches!(k.first().copied(), Some(TAG_WITHOUT | TAG_UNORDERED | TAG_LONG))))
+}
+
 fn has_aux_partition<R: KvRead>(txn: &R, db: SubDbHandle, tag: u8) -> Result<bool> {
+    if let Some(rows) =
+        txn.scan_range_bounded(db, Bound::Included(&[tag][..]), Bound::Excluded(&[tag + 1][..]), false, 1)?
+    {
+        return Ok(!rows.is_empty());
+    }
     let mut cur = txn.cursor(db)?;
     Ok(cur.seek_ge(&[tag])?.is_some_and(|(k, _)| k.first() == Some(&tag)))
 }
@@ -858,7 +1167,7 @@ pub fn scan_range<R: KvRead>(
     reverse: bool,
     limit: Option<usize>,
 ) -> Result<Vec<EntityKey>> {
-    let pairs = scan_range_with_ext_ids(txn, db, low, high, reverse, limit)?;
+    let pairs = scan_range_with_ext_ids(txn, db, low, high, reverse, limit, false)?;
     Ok(pairs.into_iter().map(|(ek, _)| ek).collect())
 }
 
@@ -870,6 +1179,7 @@ pub fn scan_range_with_ext_ids<R: KvRead>(
     high: Option<(&[&CanonicalValue], bool)>,
     reverse: bool,
     limit: Option<usize>,
+    is_covering: bool,
 ) -> Result<Vec<(EntityKey, Option<String>)>> {
     let cap = limit.unwrap_or(usize::MAX);
     if cap == 0 {
@@ -938,7 +1248,7 @@ pub fn scan_range_with_ext_ids<R: KvRead>(
             break;
         }
         let (_, ek) = decode_main_entry_key(&k)?;
-        let ext_id = decode_optional_ext_id(&v)?;
+        let ext_id = decode_ext_id_from_main_value(&v, is_covering)?;
         out.push((ek, ext_id));
         if out.len() >= cap {
             break;
@@ -955,7 +1265,7 @@ pub fn scan_prefix_string<R: KvRead>(
     prefix: &str,
     limit: Option<usize>,
 ) -> Result<Vec<EntityKey>> {
-    let pairs = scan_prefix_string_with_ext_ids(txn, db, prefix, limit)?;
+    let pairs = scan_prefix_string_with_ext_ids(txn, db, prefix, limit, false)?;
     Ok(pairs.into_iter().map(|(ek, _)| ek).collect())
 }
 
@@ -965,6 +1275,7 @@ pub fn scan_prefix_string_with_ext_ids<R: KvRead>(
     db: SubDbHandle,
     prefix: &str,
     limit: Option<usize>,
+    is_covering: bool,
 ) -> Result<Vec<(EntityKey, Option<String>)>> {
     if prefix.len() > MAX_INDEXED_STRING {
         return Ok(Vec::new());
@@ -997,7 +1308,7 @@ pub fn scan_prefix_string_with_ext_ids<R: KvRead>(
             break;
         }
         let (_, ek) = decode_main_entry_key(&k)?;
-        let ext_id = decode_optional_ext_id(&v)?;
+        let ext_id = decode_ext_id_from_main_value(&v, is_covering)?;
         out.push((ek, ext_id));
         if out.len() >= cap {
             break;
@@ -1272,6 +1583,41 @@ impl ValueIndexChunkCursor {
         if self.done || demand == 0 {
             return Ok(0);
         }
+        // Single-call bounded range scan fast path (Hardwood: 1 `Snap::scan`, 0 prefetch overshoot).
+        let (start_b, end_b) = if !self.started {
+            if let Some(ref start_k) = self.start_override {
+                if !self.reverse {
+                    (Bound::Included(start_k.as_slice()), Bound::Excluded(self.end_exc.as_slice()))
+                } else {
+                    (Bound::Included(self.start_inc.as_slice()), Bound::Included(start_k.as_slice()))
+                }
+            } else {
+                (Bound::Included(self.start_inc.as_slice()), Bound::Excluded(self.end_exc.as_slice()))
+            }
+        } else if !self.reverse {
+            (Bound::Excluded(self.last_key.as_slice()), Bound::Excluded(self.end_exc.as_slice()))
+        } else {
+            if self.last_key.as_slice() <= self.start_inc.as_slice() {
+                self.done = true;
+                return Ok(0);
+            }
+            (Bound::Included(self.start_inc.as_slice()), Bound::Excluded(self.last_key.as_slice()))
+        };
+        if let Some(rows) = txn.scan_range_bounded(db, start_b, end_b, self.reverse, demand)? {
+            self.started = true;
+            let count = rows.len();
+            for (k, v) in rows {
+                let (payload, ek) = decode_main_entry_key(&k)?;
+                on_entry(ek, payload, &v)?;
+                self.last_key = k;
+                self.has_yielded = true;
+            }
+            if count < demand {
+                self.done = true;
+            }
+            return Ok(count);
+        }
+
         let mut cur = txn.cursor(db)?;
         let mut step = if !self.started {
             self.started = true;
@@ -1338,10 +1684,11 @@ impl ValueIndexChunkCursor {
         txn: &R,
         db: SubDbHandle,
         demand: usize,
+        is_covering: bool,
         out: &mut Vec<(EntityKey, Option<String>)>,
     ) -> Result<usize> {
         self.pull_entries(txn, db, demand, |ek, _payload, v| {
-            let ext_id = decode_optional_ext_id(v)?;
+            let ext_id = decode_ext_id_from_main_value(v, is_covering)?;
             out.push((ek, ext_id));
             Ok(())
         })
@@ -1361,6 +1708,21 @@ impl ValueIndexChunkCursor {
         })
     }
 
+    /// Pulls up to `demand` matching `(EntityKey, key_payload_bytes, raw_value_bytes)` tuples for
+    /// zero-entity-get covering-index scans (supporting both plain `ext_id` and covering `INCLUDE` values).
+    pub fn next_covered_raw<R: KvRead>(
+        &mut self,
+        txn: &R,
+        db: SubDbHandle,
+        demand: usize,
+        out: &mut Vec<(EntityKey, Vec<u8>, Vec<u8>)>,
+    ) -> Result<usize> {
+        self.pull_entries(txn, db, demand, |ek, payload, v| {
+            out.push((ek, payload.to_vec(), v.to_vec()));
+            Ok(())
+        })
+    }
+
     /// Pulls up to `demand` matching `(EntityKey, payload_bytes, Option<ext_id>)` tuples for
     /// zero-entity-get covering-index scans.
     pub fn next_covered_with_ext_ids<R: KvRead>(
@@ -1368,10 +1730,11 @@ impl ValueIndexChunkCursor {
         txn: &R,
         db: SubDbHandle,
         demand: usize,
+        is_covering: bool,
         out: &mut Vec<(EntityKey, Vec<u8>, Option<String>)>,
     ) -> Result<usize> {
         self.pull_entries(txn, db, demand, |ek, payload, v| {
-            let ext_id = decode_optional_ext_id(v)?;
+            let ext_id = decode_ext_id_from_main_value(v, is_covering)?;
             out.push((ek, payload.to_vec(), ext_id));
             Ok(())
         })
@@ -1762,7 +2125,7 @@ mod phase2_unit_tests {
             let ValueKeyClass::Indexed(p) = encode_compound_values(&[&CanonicalValue::String(format!("s{i}"))]) else {
                 panic!("indexed");
             };
-            insert_posting(&mut rw, db, &p, EntityKey(i + 1), &format!("e{i}"), false, true, "vidx_probe_test")
+            insert_posting(&mut rw, db, &p, EntityKey(i + 1), format!("e{i}").as_bytes(), false, "vidx_probe_test")
                 .unwrap();
         }
         // Add a `PART_DANGLING_REF` entry (`[TAG_MAIN, 0x06, ...]`) directly after `PART_STRING` (`0x05`)
@@ -1771,7 +2134,7 @@ mod phase2_unit_tests {
         else {
             panic!("indexed");
         };
-        insert_posting(&mut rw, db, &dr, EntityKey(99), "e99", false, true, "vidx_probe_test").unwrap();
+        insert_posting(&mut rw, db, &dr, EntityKey(99), b"e99", false, "vidx_probe_test").unwrap();
         rw.commit().unwrap();
 
         let ro = gate.begin_read().unwrap();
@@ -1802,7 +2165,7 @@ mod phase2_unit_tests {
         let ValueKeyClass::Indexed(p0) = encode_compound_values(&[&CanonicalValue::String("only".into())]) else {
             panic!("indexed");
         };
-        insert_posting(&mut rw2, db2, &p0, EntityKey(1), "only-1", false, true, "vidx_probe_test2").unwrap();
+        insert_posting(&mut rw2, db2, &p0, EntityKey(1), b"only-1", false, "vidx_probe_test2").unwrap();
         rw2.put(db2, &[0x05, PART_STRING, 0xFF, 0x00, 0x00], &[0u8; 4]).unwrap();
         rw2.commit().unwrap();
 
@@ -1845,7 +2208,7 @@ mod phase2_unit_tests {
             let ValueKeyClass::Indexed(p) = encode_compound_values(&[&CanonicalValue::String(s.into())]) else {
                 panic!("indexed");
             };
-            insert_posting(&mut rw4, db4, &p, EntityKey((i + 1) as u64), "", false, false, "vidx_probe_test4").unwrap();
+            insert_posting(&mut rw4, db4, &p, EntityKey((i + 1) as u64), b"", false, "vidx_probe_test4").unwrap();
         }
         rw4.commit().unwrap();
         let ro4 = gate.begin_read().unwrap();
@@ -1880,7 +2243,7 @@ mod phase2_unit_tests {
             panic!("indexed");
         };
         for k in 1u64..=3 {
-            insert_posting(&mut rw, db, &payload, EntityKey(k), &format!("ext-{k}"), false, true, "vidx_cov_test")
+            insert_posting(&mut rw, db, &payload, EntityKey(k), format!("ext-{k}").as_bytes(), false, "vidx_cov_test")
                 .unwrap();
         }
         rw.commit().unwrap();
@@ -1979,7 +2342,15 @@ mod phase2_unit_tests {
         let dbs = SystemDbs::open_or_create(&mut txn).unwrap();
         let db = txn.open_subdb("idx_uniq_test", DbFlags::DEFAULT).unwrap();
         let fid = FieldId(1);
-        let spec = ValueIndexSpec { db, index_name: "u_test", fields: &[fid], unique: true, store_ext_id: true };
+        let spec = ValueIndexSpec {
+            db,
+            index_name: "u_test",
+            fields: &[fid],
+            unique: true,
+            store_ext_id: true,
+            include: &[],
+            preview_field: None,
+        };
 
         let mk_row = |ext: &str, v: CanonicalValue| PackedRow {
             header: RowHeader {
@@ -2065,7 +2436,15 @@ mod phase2_unit_tests {
         let dbs = SystemDbs::open_or_create(&mut txn).unwrap();
         let db = txn.open_subdb("idx_keyset", DbFlags::DEFAULT).unwrap();
         let fid = FieldId(1);
-        let spec = ValueIndexSpec { db, index_name: "idx_keyset", fields: &[fid], unique: false, store_ext_id: true };
+        let spec = ValueIndexSpec {
+            db,
+            index_name: "idx_keyset",
+            fields: &[fid],
+            unique: false,
+            store_ext_id: true,
+            include: &[],
+            preview_field: None,
+        };
 
         let mk_row = |id: &str, v: i64| PackedRow {
             header: RowHeader {
@@ -2249,5 +2628,110 @@ mod phase2_unit_tests {
         assert!(matches!(classify_row(&mk_pair_row(248, 248), &fids), ValueKeyClass::Indexed(b) if b.len() == 502));
         assert_eq!(classify_row(&mk_pair_row(248, 249), &fids), ValueKeyClass::Long);
         assert_eq!(classify_row(&mk_pair_row(249, 249), &fids), ValueKeyClass::Long);
+    }
+
+    #[test]
+    fn covering_value_inline_cap_preview_and_corruption_checks() {
+        let mk_row = |ext_id: &str, entries: Vec<(FieldId, CanonicalValue)>| {
+            let mut fields = std::collections::BTreeMap::new();
+            for (fid, v) in entries {
+                fields.insert(fid, v);
+            }
+            PackedRow {
+                header: elmdb_engine::RowHeader {
+                    type_id: elmdb_engine::TypeId(1),
+                    flags: 0,
+                    field_count: fields.len() as u16,
+                    ext_id: ext_id.into(),
+                    updated_seq: 1,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    trashed_at_ms: 0,
+                },
+                fields,
+                extra: Default::default(),
+            }
+        };
+
+        let inc = [FieldId(1), FieldId(2), FieldId(3), FieldId(4)];
+
+        // 1. Short row: all present fields fit inline (`has_deferred == false`), absent field preserved.
+        let short_row = mk_row(
+            "msg-01HZYX1234567890ABCDEFGH",
+            vec![
+                (FieldId(1), CanonicalValue::String("assistant".into())),
+                (FieldId(2), CanonicalValue::Float(-0.0)),
+                (FieldId(4), CanonicalValue::String("short reply".into())),
+            ],
+        );
+        let enc_short = encode_covering_value(&short_row, &inc, Some((FieldId(4), 256)));
+        assert!(enc_short.len() <= COVERING_INLINE_LIMIT);
+        assert_eq!(decode_covering_ext_id(&enc_short).unwrap(), "msg-01HZYX1234567890ABCDEFGH");
+        let dec_short = decode_covering_value(&enc_short, inc.len()).unwrap();
+        assert!(!dec_short.has_deferred);
+        assert_eq!(dec_short.ext_id, "msg-01HZYX1234567890ABCDEFGH");
+        assert_eq!(dec_short.fields[0], CoveringFieldValue::Inline(CanonicalValue::String("assistant".into())));
+        assert_eq!(dec_short.fields[1], CoveringFieldValue::Inline(CanonicalValue::Float(-0.0)));
+        assert_eq!(dec_short.fields[2], CoveringFieldValue::Absent);
+        assert_eq!(dec_short.fields[3], CoveringFieldValue::Inline(CanonicalValue::String("short reply".into())));
+
+        // 2. Median 2 KiB message with multi-byte UTF-8 right on the 256-byte preview boundary:
+        //    metadata stays inline, `text` becomes `DeferredWithPreview` <= 256 B on valid char boundary,
+        //    total encoded bytes <= COVERING_INLINE_LIMIT (900 B).
+        let emoji_boundary = format!("{}🦀{}", "x".repeat(254), "y".repeat(2000));
+        let long_row = mk_row(
+            "msg-01HZYX1234567890ABCDEFGH",
+            vec![
+                (FieldId(1), CanonicalValue::String("assistant".into())),
+                (FieldId(2), CanonicalValue::Int(42)),
+                (FieldId(3), CanonicalValue::Bool(true)),
+                (FieldId(4), CanonicalValue::String(emoji_boundary)),
+            ],
+        );
+        let enc_long = encode_covering_value(&long_row, &inc, Some((FieldId(4), 256)));
+        assert!(enc_long.len() <= COVERING_INLINE_LIMIT);
+        let dec_long = decode_covering_value(&enc_long, inc.len()).unwrap();
+        assert!(dec_long.has_deferred);
+        assert_eq!(dec_long.fields[0], CoveringFieldValue::Inline(CanonicalValue::String("assistant".into())));
+        assert_eq!(dec_long.fields[1], CoveringFieldValue::Inline(CanonicalValue::Int(42)));
+        assert_eq!(dec_long.fields[2], CoveringFieldValue::Inline(CanonicalValue::Bool(true)));
+        match &dec_long.fields[3] {
+            CoveringFieldValue::DeferredWithPreview(p) => {
+                assert_eq!(p.len(), 254, "4-byte emoji at byte 254 must not be split");
+                assert!(p.chars().all(|c| c == 'x'));
+            }
+            other => panic!("expected DeferredWithPreview, got {other:?}"),
+        }
+
+        // 3. Extreme row: max 256 B ext_id + 64 large fields + 512 B preview -> MUST still stay <= 900 B!
+        let extreme_inc: Vec<FieldId> = (1u16..=64).map(FieldId).collect();
+        let extreme_entries: Vec<(FieldId, CanonicalValue)> =
+            extreme_inc.iter().map(|&fid| (fid, CanonicalValue::String("v".repeat(200)))).collect();
+        let extreme_row = mk_row(&"e".repeat(256), extreme_entries);
+        let enc_extreme = encode_covering_value(&extreme_row, &extreme_inc, Some((FieldId(1), 512)));
+        assert!(
+            enc_extreme.len() <= COVERING_INLINE_LIMIT,
+            "extreme covering value len {} exceeded {COVERING_INLINE_LIMIT}",
+            enc_extreme.len()
+        );
+        let dec_extreme = decode_covering_value(&enc_extreme, extreme_inc.len()).unwrap();
+        assert!(dec_extreme.has_deferred);
+        assert_eq!(dec_extreme.ext_id.len(), 256);
+
+        // 4. Corruption detection: bad flags, bad field count, trailing bytes, flag mismatch, invalid UTF-8.
+        let mut bad_flags = enc_short.clone();
+        bad_flags[0] = 0x80;
+        assert_eq!(decode_covering_value(&bad_flags, inc.len()).unwrap_err().code, ErrorCode::Corrupted);
+        assert_eq!(decode_covering_ext_id(&bad_flags).unwrap_err().code, ErrorCode::Corrupted);
+
+        assert_eq!(decode_covering_value(&enc_short, inc.len() + 1).unwrap_err().code, ErrorCode::Corrupted);
+
+        let mut trailing = enc_short.clone();
+        trailing.push(0x00);
+        assert_eq!(decode_covering_value(&trailing, inc.len()).unwrap_err().code, ErrorCode::Corrupted);
+
+        let mut bad_deferred_flag = enc_short.clone();
+        bad_deferred_flag[0] |= COVERING_FLAG_HAS_DEFERRED;
+        assert_eq!(decode_covering_value(&bad_deferred_flag, inc.len()).unwrap_err().code, ErrorCode::Corrupted);
     }
 }

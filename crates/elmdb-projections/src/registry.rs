@@ -239,7 +239,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
             return Ok(());
         }
         match &def.kind {
-            IndexKind::Value { fields, unique, store_ext_id } => value::apply_delta(
+            IndexKind::Value { fields, unique, store_ext_id, include, preview_field } => value::apply_delta(
                 txn,
                 dbs,
                 value::ValueIndexSpec {
@@ -248,6 +248,8 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
                     fields,
                     unique: *unique,
                     store_ext_id: *store_ext_id,
+                    include,
+                    preview_field: *preview_field,
                 },
                 key,
                 live_before,
@@ -927,13 +929,15 @@ impl<S: KvStore, V: Vfs> ProjectionSink<S, V> for ProjectionRegistry<S, V> {
                 }
             }
 
-            if let IndexKind::Value { fields, unique: true, store_ext_id } = &def.kind {
+            if let IndexKind::Value { fields, unique: true, store_ext_id, include, preview_field } = &def.kind {
                 let spec = value::ValueIndexSpec {
                     db,
                     index_name: &def.name,
                     fields,
                     unique: true,
                     store_ext_id: *store_ext_id,
+                    include,
+                    preview_field: *preview_field,
                 };
                 for delta in &matched {
                     value::remove_row(txn, spec, delta.key, Self::live_view(delta.before.as_ref()))?;

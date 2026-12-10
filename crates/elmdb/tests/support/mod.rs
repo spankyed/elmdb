@@ -91,14 +91,26 @@ impl Fixture {
         let mut indexes = BTreeMap::new();
         indexes.insert(
             "tags".into(),
-            IndexDefinition::Value { fields: vec!["tag0".into()], unique: false, store_ext_id: true },
+            IndexDefinition::Value {
+                fields: vec!["tag0".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
         );
         let multi_tag_indexes = tag_bytes > 96;
         if multi_tag_indexes {
             for j in 1..8 {
                 indexes.insert(
                     format!("tag{j}"),
-                    IndexDefinition::Value { fields: vec![format!("tag{j}")], unique: false, store_ext_id: true },
+                    IndexDefinition::Value {
+                        fields: vec![format!("tag{j}")],
+                        unique: false,
+                        store_ext_id: true,
+                        include: vec![],
+                        preview_field: None,
+                    },
                 );
             }
         }

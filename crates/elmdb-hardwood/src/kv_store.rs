@@ -2641,6 +2641,20 @@ impl KvRead for HardwoodDirectReadTxn<'_> {
         }
     }
 
+    fn scan_range_bounded(
+        &self,
+        db: SubDbHandle,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Option<Vec<elmdb_storage::OwnedKvEntry>>, StorageError> {
+        match self {
+            Self::Snap(s, _) => s.scan_range_bounded(db, start, end, reverse, limit),
+            Self::Actor(a) => a.scan_range_bounded(db, start, end, reverse, limit),
+        }
+    }
+
     fn txnid(&self) -> u64 {
         match self {
             Self::Snap(s, _) => s.txnid(),

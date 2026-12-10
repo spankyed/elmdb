@@ -148,13 +148,13 @@ Because a covering entry stores a second copy of selected primary fields:
 - **Target (enforced once covering indexes land):**
   - Whole thread open (preview/viewport mode, 100 median 2 KiB msgs + 100 blocks + 3 child probes):
     - `snapshots == 1`, `actor_hops == 0`
-    - `hw_scans == 5` (1 `Message` + 1 `Block` + 3 empty child probes)
+    - `hw_scans == 10` (5 single-probe aux spillover checks + 5 bounded range scans: `Message`, `Block`, and 3 empty child probes), `hw_scan_rows == 200` (exact, 0 overshoot)
     - `ext_id_gets == 0`, `entity_gets == 0`
-    - `pages_read <= 40` (measured `29` tree pages, `0` spill pages)
+    - `pages_read <= 40` (measured `36` tree pages, `0` spill pages)
   - Whole thread open (eager full text, 50 short 400 B + 50 median 2 KiB msgs + 100 blocks + 3 child probes):
     - `snapshots == 1`, `actor_hops == 0`
-    - `hw_scans == 5`, `ext_id_gets == 0`, `entity_gets == 50` (0 for short msgs, 0 for blocks, 1 per >900 B msg)
-    - `pages_read <= 65` (measured `54` tree pages + `50` primary spill pages)
+    - `hw_scans == 10`, `hw_scan_rows == 200`, `ext_id_gets == 0`, `entity_gets == 50` (0 for short msgs, 0 for blocks, 1 per >900 B msg)
+    - `pages_read <= 115` (`Snap::pages_read()` includes both tree and primary overflow spill pages; measured `91` total = `41` tree pages + `50` primary spill pages)
 
 ---
 

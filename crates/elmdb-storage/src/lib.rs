@@ -23,8 +23,8 @@ pub use durability::{
 };
 pub use error::StorageError;
 pub use kv::{
-    CommitReceipt, DbFlags, KvBytes, KvCursor, KvEntry, KvMut, KvRead, KvStore, KvWrite, SEALED_META_BYTES, SealedMeta,
-    SubDbHandle, with_savepoint,
+    CommitReceipt, DbFlags, KvBytes, KvCursor, KvEntry, KvMut, KvRead, KvStore, KvWrite, OwnedKvEntry,
+    SEALED_META_BYTES, SealedMeta, SubDbHandle, with_savepoint,
 };
 pub use locks::{
     DbiPublishGate, LockDomain, LockScopeId, MapGate, MetaLock, MetaRwLock, OrderedArcReadGuard, OrderedReadGuard,
