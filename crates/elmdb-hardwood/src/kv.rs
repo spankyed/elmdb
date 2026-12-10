@@ -648,11 +648,11 @@ impl KvRead for HardwoodSnapTxn<'_> {
         reverse: bool,
         limit: usize,
     ) -> Result<Option<Vec<elmdb_storage::OwnedKvEntry>>, StorageError> {
+        let (tree, flags) = self.resolve_arc(db)?;
+        let range = (encode_bound(flags, start)?, encode_bound(flags, end)?);
         if limit == 0 {
             return Ok(Some(Vec::new()));
         }
-        let (tree, flags) = self.resolve_arc(db)?;
-        let range = (encode_bound(flags, start)?, encode_bound(flags, end)?);
         let rows = self.hw_scan(&tree, &range, reverse, limit)?;
         let mut out = Vec::with_capacity(rows.len());
         for (k, v) in rows {
@@ -870,11 +870,11 @@ impl KvRead for HardwoodWriteTxn<'_, '_> {
         reverse: bool,
         limit: usize,
     ) -> Result<Option<Vec<elmdb_storage::OwnedKvEntry>>, StorageError> {
+        let (tree, flags) = self.resolve_arc(db)?;
+        let range = (encode_bound(flags, start)?, encode_bound(flags, end)?);
         if limit == 0 {
             return Ok(Some(Vec::new()));
         }
-        let (tree, flags) = self.resolve_arc(db)?;
-        let range = (encode_bound(flags, start)?, encode_bound(flags, end)?);
         let rows = self.hw_scan(&tree, &range, reverse, limit)?;
         let mut out = Vec::with_capacity(rows.len());
         for (k, v) in rows {

@@ -108,7 +108,7 @@ pub enum RawIndexKind {
         store_ext_id: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         include: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none", rename = "previewField")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         preview_field: Option<(String, u16)>,
     },
     Order {

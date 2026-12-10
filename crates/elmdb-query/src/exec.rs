@@ -1901,11 +1901,13 @@ fn try_covering_rows<R: KvRead>(
     };
 
     // Determine requested fields: explicit projection `Some(fm)`, or full row `None` ONLY when
-    // the type has no `additional_fields` and no archived fields (so index covers 100% of fields).
+    // no archived fields exist AND the selected index has covering `INCLUDE` metadata (carrying
+    // `COVERING_FLAG_HAS_EXTRA` so persisted `row.extra` is never dropped across schema transitions
+    // or `dump::load`).
     let (requested_fields, record_all_fields): (Vec<FieldId>, bool) = match fields {
         Some(fm) => (fm.iter(), false),
         None => {
-            if tdef.additional_fields || tdef.fields().iter().any(|fd| fd.archived) {
+            if tdef.fields().iter().any(|fd| fd.archived) {
                 return Ok(None);
             }
             (tdef.fields().iter().map(|fd| fd.id).collect(), true)
@@ -1920,6 +1922,9 @@ fn try_covering_rows<R: KvRead>(
     type CoveringColPlan = Vec<(FieldId, CoveringColSource)>;
 
     let build_col_plan = |index_fields: &[FieldId], include: &[FieldId]| -> Option<CoveringColPlan> {
+        if record_all_fields && include.is_empty() {
+            return None;
+        }
         let mut specs = Vec::with_capacity(requested_fields.len());
         for &fid in &requested_fields {
             if let Some(col_idx) = index_fields.iter().position(|&f| f == fid) {
@@ -1941,6 +1946,7 @@ fn try_covering_rows<R: KvRead>(
     let (slot, db, index_name, col_plan, include_len, order_col_spec, byte_range) = if !conjuncts.is_empty() {
         struct BestCompoundCovering {
             score: crate::optimizer::CompoundMatchScore,
+            store_ext_id: bool,
             include_len: usize,
             matched: CompoundIndexMatch,
             plan: CoveringColPlan,
@@ -1951,7 +1957,7 @@ fn try_covering_rows<R: KvRead>(
                 if def.type_id != type_id {
                     return None;
                 }
-                let IndexKind::Value { fields: idx_fields, include, .. } = &def.kind else {
+                let IndexKind::Value { fields: idx_fields, store_ext_id, include, .. } = &def.kind else {
                     return None;
                 };
                 let plan = build_col_plan(idx_fields, include)?;
@@ -1959,7 +1965,13 @@ fn try_covering_rows<R: KvRead>(
                 if !m.covers_all_conjuncts(conjuncts.len()) || (order_field.is_some() && !m.order_aligned) {
                     return None;
                 }
-                Some(BestCompoundCovering { score, include_len: include.len(), matched: m, plan })
+                Some(BestCompoundCovering {
+                    score,
+                    store_ext_id: *store_ext_id,
+                    include_len: include.len(),
+                    matched: m,
+                    plan,
+                })
             }
             _ => None,
         });
@@ -1973,7 +1985,7 @@ fn try_covering_rows<R: KvRead>(
                 if def.type_id != type_id {
                     continue;
                 }
-                let IndexKind::Value { fields: idx_fields, include, .. } = &def.kind else {
+                let IndexKind::Value { fields: idx_fields, store_ext_id, include, .. } = &def.kind else {
                     continue;
                 };
                 let Some(plan) = build_col_plan(idx_fields, include) else {
@@ -1989,11 +2001,17 @@ fn try_covering_rows<R: KvRead>(
                     continue;
                 }
                 let inc_len = include.len();
-                if best
-                    .as_ref()
-                    .is_none_or(|b| (score, std::cmp::Reverse(inc_len)) > (b.score, std::cmp::Reverse(b.include_len)))
-                {
-                    best = Some(BestCompoundCovering { score, include_len: inc_len, matched: m, plan });
+                if best.as_ref().is_none_or(|b| {
+                    (score, *store_ext_id, std::cmp::Reverse(inc_len))
+                        > (b.score, b.store_ext_id, std::cmp::Reverse(b.include_len))
+                }) {
+                    best = Some(BestCompoundCovering {
+                        score,
+                        store_ext_id: *store_ext_id,
+                        include_len: inc_len,
+                        matched: m,
+                        plan,
+                    });
                 }
             }
             best
@@ -2015,33 +2033,33 @@ fn try_covering_rows<R: KvRead>(
         (m.slot, db, m.index_name, col_plan, include_len, order_col_spec, m.byte_range)
     } else if let Some(of) = order_field {
         let cached_idx = ctx.cached_strategy.and_then(|s| match &s.order_plan {
-            Some(OrderPlan::ValueIndexScan(index_id)) => {
+            Some(OrderPlan::ValueIndexScan(index_id) | OrderPlan::ValueKeyset(index_id)) => {
                 let idx = ctx.schema.index_by_id(*index_id)?;
                 if idx.type_id != type_id {
                     return None;
                 }
-                let IndexKind::Value { fields: idx_fields, include, .. } = &idx.kind else {
+                let IndexKind::Value { fields: idx_fields, store_ext_id, include, .. } = &idx.kind else {
                     return None;
                 };
                 if idx_fields.as_slice() != [of] {
                     return None;
                 }
                 let plan = build_col_plan(idx_fields, include)?;
-                Some((idx, plan, include.len()))
+                Some((idx, plan, *store_ext_id, include.len()))
             }
             _ => None,
         });
-        let chosen: Option<(&IndexDef, CoveringColPlan, usize)> = if let Some(c) = cached_idx
+        let chosen: Option<(&IndexDef, CoveringColPlan, bool, usize)> = if let Some(c) = cached_idx
             && ctx.is_index_ready(c.0.id)?
         {
             Some(c)
         } else {
-            let mut best: Option<(&IndexDef, CoveringColPlan, usize)> = None;
+            let mut best: Option<(&IndexDef, CoveringColPlan, bool, usize)> = None;
             for idx in &ctx.schema.indexes {
                 if idx.type_id != type_id {
                     continue;
                 }
-                let IndexKind::Value { fields: idx_fields, include, .. } = &idx.kind else {
+                let IndexKind::Value { fields: idx_fields, store_ext_id, include, .. } = &idx.kind else {
                     continue;
                 };
                 if idx_fields.as_slice() != [of] {
@@ -2054,13 +2072,15 @@ fn try_covering_rows<R: KvRead>(
                     continue;
                 }
                 let inc_len = include.len();
-                if best.as_ref().is_none_or(|(_, _, prev_inc)| inc_len < *prev_inc) {
-                    best = Some((idx, plan, inc_len));
+                if best.as_ref().is_none_or(|(_, _, prev_ext, prev_inc)| {
+                    (*store_ext_id, std::cmp::Reverse(inc_len)) > (*prev_ext, std::cmp::Reverse(*prev_inc))
+                }) {
+                    best = Some((idx, plan, *store_ext_id, inc_len));
                 }
             }
             best
         };
-        let Some((idx, col_plan, include_len)) = chosen else {
+        let Some((idx, col_plan, _, include_len)) = chosen else {
             return Ok(None);
         };
         let Some(db) = ctx.open_index_ro(idx.id)? else {
@@ -2117,7 +2137,7 @@ fn try_covering_rows<R: KvRead>(
     }
     let mut chunk: Vec<(EntityKey, Vec<u8>, Vec<u8>)> = Vec::with_capacity(BATCH_SIZE);
     let mut rows = Vec::new();
-    let mut deferred_fetches: Vec<(EntityKey, usize, FieldMask)> = Vec::new();
+    let mut deferred_fetches: Vec<(EntityKey, usize, FieldMask, bool)> = Vec::new();
     // mutant-skip: replace < with <= in try_covering_rows
     // When `rows.len() == cap`, `want == 0` so `next_covered_raw(..., 0)` immediately returns `0` and breaks.
     while rows.len() < cap {
@@ -2136,20 +2156,20 @@ fn try_covering_rows<R: KvRead>(
             } else if let Some(fm) = fields {
                 ctx.recorder.record_point_entity(ek, fm);
             }
-            let (ext_id, row_type_id, trashed, decoded_inc) = if include_len > 0 {
+            let (ext_id, row_type_id, trashed, has_extra, decoded_inc) = if include_len > 0 {
                 let dec = value::decode_covering_value(&raw_val, include_len)?;
-                (dec.ext_id, type_id, false, Some(dec.fields))
+                (dec.ext_id, type_id, false, dec.has_extra, Some(dec.fields))
             } else if !raw_val.is_empty() {
                 let ext = std::str::from_utf8(&raw_val)
                     .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid utf8 in value index ext_id"))?
                     .to_owned();
-                (ext, type_id, false, None)
+                (ext, type_id, false, false, None)
             } else {
                 let Some(hdr) = ctx.read_header_uncached(ek)? else {
                     continue;
                 };
                 let trashed = hdr.is_trashed();
-                (hdr.ext_id, hdr.type_id, trashed, None)
+                (hdr.ext_id, hdr.type_id, trashed, false, None)
             };
             ctx.explain.rows_scanned += 1;
             let mut proj_fields = BTreeMap::new();
@@ -2189,25 +2209,50 @@ fn try_covering_rows<R: KvRead>(
                 fields: proj_fields,
                 extra: BTreeMap::new(),
             });
-            if !deferred_mask.is_empty() {
-                deferred_fetches.push((ek, row_idx, deferred_mask));
+            let need_extra = record_all_fields && has_extra;
+            if !deferred_mask.is_empty() || need_extra {
+                deferred_fetches.push((ek, row_idx, deferred_mask, need_extra));
             }
         }
-        // Fetch any `ReadFromPrimary` deferred fields in ascending `EntityKey` order (0 fetches
-        // when all requested fields were inline in the covering entry!).
+        // Fetch any `ReadFromPrimary` deferred fields or persisted `row.extra` in ascending
+        // `EntityKey` order (0 fetches when all requested fields were inline and no `extra`!).
         if !deferred_fetches.is_empty() {
-            deferred_fetches.sort_unstable_by_key(|(ek, _, _)| *ek);
-            for (ek, row_idx, dmask) in deferred_fetches.drain(..) {
+            deferred_fetches.sort_unstable_by_key(|(ek, _, _, _)| *ek);
+            for (ek, row_idx, dmask, need_extra) in deferred_fetches.drain(..) {
                 ctx.check_cancel()?;
-                if let Some(partial) = read_packed_row_projected(ctx.txn, &ctx.dbs, ek, |fid| dmask.contains(fid))? {
-                    let mut extra_bytes = 0usize;
+                let mut extra_bytes = 0usize;
+                if need_extra {
+                    let full = read_packed_row(ctx.txn, &ctx.dbs, ek)?.ok_or_else(|| {
+                        ElmdbError::new(
+                            ErrorCode::Corrupted,
+                            format!("covering index references missing primary entity {}", ek.0),
+                        )
+                    })?;
+                    for (fid, val) in full.fields {
+                        if dmask.contains(fid) {
+                            extra_bytes = extra_bytes.saturating_add(16 + estimate_value_bytes(&val));
+                            rows[row_idx].fields.insert(fid, val);
+                        }
+                    }
+                    for (k, v) in &full.extra {
+                        extra_bytes = extra_bytes.saturating_add(24 + k.len() + estimate_value_bytes(v));
+                    }
+                    rows[row_idx].extra = full.extra;
+                } else {
+                    let partial = read_packed_row_projected(ctx.txn, &ctx.dbs, ek, |fid| dmask.contains(fid))?
+                        .ok_or_else(|| {
+                            ElmdbError::new(
+                                ErrorCode::Corrupted,
+                                format!("covering index references missing primary entity {}", ek.0),
+                            )
+                        })?;
                     for (fid, val) in partial.fields {
                         extra_bytes = extra_bytes.saturating_add(16 + estimate_value_bytes(&val));
                         rows[row_idx].fields.insert(fid, val);
                     }
-                    if extra_bytes > 0 {
-                        ctx.charge_heap(extra_bytes)?;
-                    }
+                }
+                if extra_bytes > 0 {
+                    ctx.charge_heap(extra_bytes)?;
                 }
             }
         }

@@ -880,6 +880,7 @@ impl<S: KvStore, V: Vfs> ProjectionSink<S, V> for ProjectionRegistry<S, V> {
                 &def.kind,
                 IndexKind::Value { store_ext_id: true, .. } | IndexKind::Order { store_ext_id: true, .. }
             );
+            let is_covering = matches!(&def.kind, IndexKind::Value { include, .. } if !include.is_empty());
             let mut state_opt: Option<BuildState> = None;
 
             // Collect matching deltas for this index so unique Value indexes can run two-pass
@@ -894,7 +895,16 @@ impl<S: KvStore, V: Vfs> ProjectionSink<S, V> for ProjectionRegistry<S, V> {
                         (Some(b), Some(a)) => b.header.ext_id != a.header.ext_id,
                         _ => false,
                     };
-                if !delta.liveness_changed && !mask.intersects(&delta.changed_fields) && !ext_id_changed {
+                let extra_presence_changed = is_covering
+                    && match (&delta.before, &delta.after) {
+                        (Some(b), Some(a)) => b.extra.is_empty() != a.extra.is_empty(),
+                        _ => false,
+                    };
+                if !delta.liveness_changed
+                    && !mask.intersects(&delta.changed_fields)
+                    && !ext_id_changed
+                    && !extra_presence_changed
+                {
                     continue;
                 }
                 let state = match &state_opt {

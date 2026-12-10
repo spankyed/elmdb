@@ -1,11 +1,13 @@
 //! Value and Unique secondary index projection (1 sub-DB per index, 1-byte table tags).
 //!
-//! Layout inside the index's pooled `SubDbSlot` (format v5 — 1 B-tree entry per entity):
+//! Layout inside the index's pooled `SubDbSlot` (format v6 — 1 B-tree entry per entity):
 //! - `0x01 || encoded_compound_fields... || EntityKey(8B BE)` ->
-//!   - `ext_id` UTF-8 bytes when `store_ext_id == true`
-//!   - `()` (empty) when `store_ext_id == false`
+//!   - Inline-capped (`<= 900 B`) covering value (`[flags, ext_len, ext_id, field_count, fields...]`)
+//!     when `!include.is_empty()` (`store_ext_id` is always `true`)
+//!   - `ext_id` UTF-8 bytes when `include.is_empty() && store_ext_id == true`
+//!   - `()` (empty) when `include.is_empty() && store_ext_id == false`
 //!     (100% history-independent canonical representation: `derived == rebuild(primary)` byte-for-byte,
-//!     enabling O(log N) `count_in`, `rank`/`select` offset jumps, and 0-row-read `ids()` queries!)
+//!     enabling O(log N) `count_in`, `rank`/`select` offset jumps, 0-row-read `ids()`, and covering `rows()`!)
 //! - `0x02 || EntityKey(8B BE)` -> `()` (`Without`: missing/null indexed field)
 //! - `0x03 || EntityKey(8B BE)` -> `()` (`Unordered`: unorderable type like Object/Array/Bytes)
 //! - `0x04 || EntityKey(8B BE)` -> `()` (`Long`: string field > `MAX_INDEXED_STRING` = 448 B)
@@ -403,6 +405,8 @@ pub const COVERING_INLINE_LIMIT: usize = 900;
 
 const COVERING_FLAG_V1: u8 = 0x01;
 const COVERING_FLAG_HAS_DEFERRED: u8 = 0x02;
+const COVERING_FLAG_HAS_EXTRA: u8 = 0x04;
+const COVERING_FLAGS_KNOWN: u8 = COVERING_FLAG_V1 | COVERING_FLAG_HAS_DEFERRED | COVERING_FLAG_HAS_EXTRA;
 
 const COV_FIELD_ABSENT: u8 = 0x00;
 const COV_FIELD_INLINE: u8 = 0x01;
@@ -427,6 +431,7 @@ pub enum CoveringFieldValue {
 pub struct DecodedCoveringValue {
     pub ext_id: String,
     pub has_deferred: bool,
+    pub has_extra: bool,
     pub fields: Vec<CoveringFieldValue>,
 }
 
@@ -485,22 +490,26 @@ pub fn encode_covering_value(row: &PackedRow, include: &[FieldId], preview_field
 
     let mut has_deferred = false;
     if total > COVERING_INLINE_LIMIT {
-        // 1. Defer the designated `preview_field` first (retaining a bounded UTF-8 preview if configured).
+        // 1. Defer the designated `preview_field` first ONLY when it is a string strictly exceeding
+        //    `max_bytes` (avoiding pointless primary fetches when a different field caused overflow).
         if let Some((pf_id, max_bytes)) = preview_field
             && let Some(pf_idx) = include.iter().position(|&f| f == pf_id)
             && matches!(slots[pf_idx], Slot::Inline(_))
+            && let Some(CanonicalValue::String(s)) = row.fields.get(&pf_id)
+            && s.len() > max_bytes as usize
         {
             let old_len = slots[pf_idx].encoded_len();
-            let replacement = match row.fields.get(&pf_id) {
-                Some(CanonicalValue::String(s)) if max_bytes > 0 => {
-                    Slot::DeferredPreview(truncate_utf8_prefix(s, max_bytes as usize))
-                }
-                _ => Slot::Deferred,
+            let replacement = if max_bytes > 0 {
+                Slot::DeferredPreview(truncate_utf8_prefix(s, max_bytes as usize))
+            } else {
+                Slot::Deferred
             };
             let new_len = replacement.encoded_len();
-            total = total - old_len + new_len;
-            slots[pf_idx] = replacement;
-            has_deferred = true;
+            if new_len < old_len {
+                total = total - old_len + new_len;
+                slots[pf_idx] = replacement;
+                has_deferred = true;
+            }
         }
 
         // 2. While still over `COVERING_INLINE_LIMIT`, defer the largest remaining inline field.
@@ -538,7 +547,10 @@ pub fn encode_covering_value(row: &PackedRow, include: &[FieldId], preview_field
     }
 
     let mut out = Vec::with_capacity(total);
-    let flags = COVERING_FLAG_V1 | if has_deferred { COVERING_FLAG_HAS_DEFERRED } else { 0 };
+    let has_extra = !row.extra.is_empty();
+    let flags = COVERING_FLAG_V1
+        | if has_deferred { COVERING_FLAG_HAS_DEFERRED } else { 0 }
+        | if has_extra { COVERING_FLAG_HAS_EXTRA } else { 0 };
     out.push(flags);
     out.extend_from_slice(&(ext_bytes.len() as u16).to_le_bytes());
     out.extend_from_slice(ext_bytes);
@@ -572,7 +584,7 @@ pub fn decode_covering_ext_id(v: &[u8]) -> Result<String> {
         return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated covering value header"));
     }
     let flags = v[0];
-    if (flags & COVERING_FLAG_V1) == 0 || (flags & !(COVERING_FLAG_V1 | COVERING_FLAG_HAS_DEFERRED)) != 0 {
+    if (flags & COVERING_FLAG_V1) == 0 || (flags & !COVERING_FLAGS_KNOWN) != 0 {
         return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid covering value flags"));
     }
     let ext_len = u16::from_le_bytes([v[1], v[2]]) as usize;
@@ -590,10 +602,11 @@ pub fn decode_covering_value(v: &[u8], expected_include_len: usize) -> Result<De
         return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated covering value header"));
     }
     let flags = v[0];
-    if (flags & COVERING_FLAG_V1) == 0 || (flags & !(COVERING_FLAG_V1 | COVERING_FLAG_HAS_DEFERRED)) != 0 {
+    if (flags & COVERING_FLAG_V1) == 0 || (flags & !COVERING_FLAGS_KNOWN) != 0 {
         return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid covering value flags"));
     }
     let has_deferred = (flags & COVERING_FLAG_HAS_DEFERRED) != 0;
+    let has_extra = (flags & COVERING_FLAG_HAS_EXTRA) != 0;
     let ext_len = u16::from_le_bytes([v[1], v[2]]) as usize;
     let mut pos = 3 + ext_len;
     if pos + 2 > v.len() {
@@ -653,7 +666,7 @@ pub fn decode_covering_value(v: &[u8], expected_include_len: usize) -> Result<De
     if saw_deferred != has_deferred {
         return Err(ElmdbError::new(ErrorCode::Corrupted, "covering value has_deferred flag mismatch"));
     }
-    Ok(DecodedCoveringValue { ext_id, has_deferred, fields })
+    Ok(DecodedCoveringValue { ext_id, has_deferred, has_extra, fields })
 }
 
 fn decode_optional_ext_id(v: &[u8]) -> Result<Option<String>> {
@@ -1167,8 +1180,12 @@ pub fn scan_range<R: KvRead>(
     reverse: bool,
     limit: Option<usize>,
 ) -> Result<Vec<EntityKey>> {
-    let pairs = scan_range_with_ext_ids(txn, db, low, high, reverse, limit, false)?;
-    Ok(pairs.into_iter().map(|(ek, _)| ek).collect())
+    let mut out = Vec::new();
+    scan_range_inner(txn, db, low, high, reverse, limit, |ek, _v| {
+        out.push(ek);
+        Ok(())
+    })?;
+    Ok(out)
 }
 
 /// Range scan over `TAG_MAIN` returning `(EntityKey, Option<ext_id>)` pairs in index order.
@@ -1181,21 +1198,42 @@ pub fn scan_range_with_ext_ids<R: KvRead>(
     limit: Option<usize>,
     is_covering: bool,
 ) -> Result<Vec<(EntityKey, Option<String>)>> {
+    let mut out = Vec::new();
+    scan_range_inner(txn, db, low, high, reverse, limit, |ek, v| {
+        let ext_id = decode_ext_id_from_main_value(v, is_covering)?;
+        out.push((ek, ext_id));
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn scan_range_inner<R: KvRead, F>(
+    txn: &R,
+    db: SubDbHandle,
+    low: Option<(&[&CanonicalValue], bool)>,
+    high: Option<(&[&CanonicalValue], bool)>,
+    reverse: bool,
+    limit: Option<usize>,
+    mut on_entry: F,
+) -> Result<()>
+where
+    F: FnMut(EntityKey, &[u8]) -> Result<()>,
+{
     let cap = limit.unwrap_or(usize::MAX);
     if cap == 0 {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let low_enc = match low {
         Some((vals, inc)) => match encode_compound_values(vals) {
             ValueKeyClass::Indexed(p) => Some((main_key_prefix(&p), inc)),
-            _ => return Ok(Vec::new()),
+            _ => return Ok(()),
         },
         None => None,
     };
     let high_enc = match high {
         Some((vals, inc)) => match encode_compound_values(vals) {
             ValueKeyClass::Indexed(p) => Some((main_key_prefix(&p), inc)),
-            _ => return Ok(Vec::new()),
+            _ => return Ok(()),
         },
         None => None,
     };
@@ -1206,7 +1244,7 @@ pub fn scan_range_with_ext_ids<R: KvRead>(
         (Some((lb, true)), _) => lb.clone(),
         (Some((lb, false)), _) => match next_prefix(lb) {
             Some(np) => np,
-            None => return Ok(Vec::new()),
+            None => return Ok(()),
         },
         (None, Some((hb, _))) if hb.len() >= 2 => vec![TAG_MAIN, hb[1]],
         (None, _) => vec![TAG_MAIN],
@@ -1229,10 +1267,10 @@ pub fn scan_range_with_ext_ids<R: KvRead>(
     };
 
     if start_inc >= end_exc {
-        return Ok(Vec::new());
+        return Ok(());
     }
 
-    let mut out = Vec::with_capacity(cap.min(4096));
+    let mut count = 0usize;
     let mut cur = txn.cursor(db)?;
     let mut step = if !reverse {
         cur.seek_ge(&start_inc)?
@@ -1248,14 +1286,14 @@ pub fn scan_range_with_ext_ids<R: KvRead>(
             break;
         }
         let (_, ek) = decode_main_entry_key(&k)?;
-        let ext_id = decode_ext_id_from_main_value(&v, is_covering)?;
-        out.push((ek, ext_id));
-        if out.len() >= cap {
+        on_entry(ek, &v)?;
+        count += 1;
+        if count >= cap {
             break;
         }
         step = if reverse { cur.prev()? } else { cur.next()? };
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Scans entities whose first indexed string field starts with `prefix`.
@@ -1265,8 +1303,12 @@ pub fn scan_prefix_string<R: KvRead>(
     prefix: &str,
     limit: Option<usize>,
 ) -> Result<Vec<EntityKey>> {
-    let pairs = scan_prefix_string_with_ext_ids(txn, db, prefix, limit, false)?;
-    Ok(pairs.into_iter().map(|(ek, _)| ek).collect())
+    let mut out = Vec::new();
+    scan_prefix_string_inner(txn, db, prefix, limit, |ek, _v| {
+        out.push(ek);
+        Ok(())
+    })?;
+    Ok(out)
 }
 
 /// Scans entities whose first indexed string field starts with `prefix`, returning `(EntityKey, Option<ext_id>)`.
@@ -1277,12 +1319,31 @@ pub fn scan_prefix_string_with_ext_ids<R: KvRead>(
     limit: Option<usize>,
     is_covering: bool,
 ) -> Result<Vec<(EntityKey, Option<String>)>> {
+    let mut out = Vec::new();
+    scan_prefix_string_inner(txn, db, prefix, limit, |ek, v| {
+        let ext_id = decode_ext_id_from_main_value(v, is_covering)?;
+        out.push((ek, ext_id));
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn scan_prefix_string_inner<R: KvRead, F>(
+    txn: &R,
+    db: SubDbHandle,
+    prefix: &str,
+    limit: Option<usize>,
+    mut on_entry: F,
+) -> Result<()>
+where
+    F: FnMut(EntityKey, &[u8]) -> Result<()>,
+{
     if prefix.len() > MAX_INDEXED_STRING {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let cap = limit.unwrap_or(usize::MAX);
     if cap == 0 {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let mut key_prefix = Vec::with_capacity(2 + prefix.len());
     key_prefix.push(TAG_MAIN);
@@ -1296,11 +1357,11 @@ pub fn scan_prefix_string_with_ext_ids<R: KvRead>(
         }
         // Respect the 511-byte key ceiling (1B TAG_MAIN + 502B payload ceiling = 503B).
         if key_prefix.len() > 503 {
-            return Ok(Vec::new());
+            return Ok(());
         }
     }
 
-    let mut out = Vec::with_capacity(cap.min(4096));
+    let mut count = 0usize;
     let mut cur = txn.cursor(db)?;
     let mut step = cur.seek_ge(&key_prefix)?;
     while let Some((k, v)) = step {
@@ -1308,14 +1369,14 @@ pub fn scan_prefix_string_with_ext_ids<R: KvRead>(
             break;
         }
         let (_, ek) = decode_main_entry_key(&k)?;
-        let ext_id = decode_ext_id_from_main_value(&v, is_covering)?;
-        out.push((ek, ext_id));
-        if out.len() >= cap {
+        on_entry(ek, &v)?;
+        count += 1;
+        if count >= cap {
             break;
         }
         step = cur.next()?;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Trailing range or string-prefix constraint on column `m` immediately following an equality
@@ -2733,5 +2794,31 @@ mod phase2_unit_tests {
         let mut bad_deferred_flag = enc_short.clone();
         bad_deferred_flag[0] |= COVERING_FLAG_HAS_DEFERRED;
         assert_eq!(decode_covering_value(&bad_deferred_flag, inc.len()).unwrap_err().code, ErrorCode::Corrupted);
+
+        // 5. Regression L2: when ANOTHER included field causes > 900 B overflow while `preview_field`
+        //    is already short (`<= max_bytes`), `preview_field` stays `Inline` (no spurious deferral!).
+        let other_overflow_row = mk_row(
+            "msg-l2",
+            vec![
+                (FieldId(1), CanonicalValue::String("Z".repeat(1500))),
+                (FieldId(4), CanonicalValue::String("hi".into())),
+            ],
+        );
+        let enc_l2 = encode_covering_value(&other_overflow_row, &inc, Some((FieldId(4), 256)));
+        assert!(enc_l2.len() <= COVERING_INLINE_LIMIT);
+        let dec_l2 = decode_covering_value(&enc_l2, inc.len()).unwrap();
+        assert!(dec_l2.has_deferred);
+        assert!(!dec_l2.has_extra);
+        assert_eq!(dec_l2.fields[0], CoveringFieldValue::Deferred);
+        assert_eq!(dec_l2.fields[3], CoveringFieldValue::Inline(CanonicalValue::String("hi".into())));
+
+        // 6. Regression H1: `COVERING_FLAG_HAS_EXTRA` round-trips `row.extra.is_empty()`.
+        let mut with_extra = short_row.clone();
+        with_extra.extra.insert("note".into(), CanonicalValue::String("persisted".into()));
+        let enc_extra = encode_covering_value(&with_extra, &inc, Some((FieldId(4), 256)));
+        let dec_extra = decode_covering_value(&enc_extra, inc.len()).unwrap();
+        assert!(dec_extra.has_extra);
+        assert!(!dec_extra.has_deferred);
+        assert_eq!(decode_covering_ext_id(&enc_extra).unwrap(), "msg-01HZYX1234567890ABCDEFGH");
     }
 }

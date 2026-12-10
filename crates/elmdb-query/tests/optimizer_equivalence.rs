@@ -1571,6 +1571,7 @@ fn step5_covering_include_index_equivalence_and_watch_invalidation() {
     let schema = RawSchema { types, relations: BTreeMap::new() };
 
     let store = SimKvStore::new(SimKvConfig::default());
+    let store_handle = store.clone();
     let vfs = SimVfs::new(BootId([0x55; 16]));
     let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
     let (engine, _) = Engine::open_with_options(
@@ -1696,6 +1697,85 @@ fn step5_covering_include_index_equivalence_and_watch_invalidation() {
     });
     assert_equiv(&p_uniq_cov, true, "unique covering keyset (order field unprojected)");
 
+    // Regression C1: key-only `scan_range` and `scan_prefix_string` over covering `Value` indexes
+    // whose included fields contain binary (non-UTF-8) wire bytes (`Int(-1)`, `Int(200)`, `Object`)
+    // must NEVER fail with `ErrorCode::Corrupted` and must match `ForceUnoptimizedScan`!
+    {
+        // Add a row with negative/large integer in `meta` (`Int(-1)` and `Int(500)` encode high bytes >= 0x80).
+        engine
+            .execute_batch(&[WireOp::Create {
+                type_name: "Msg".into(),
+                external_id: Some("Msg-bin".into()),
+                fields: vec![
+                    ("threadId".into(), CanonicalValue::String("t1-alpha".into())),
+                    ("seq".into(), CanonicalValue::Int(999)),
+                    ("sender".into(), CanonicalValue::String("bot".into())),
+                    (
+                        "meta".into(),
+                        CanonicalValue::Object(vec![
+                            ("big".into(), CanonicalValue::Int(500)),
+                            ("neg".into(), CanonicalValue::Int(-1)),
+                        ]),
+                    ),
+                    ("text".into(), CanonicalValue::String("binary-safe covering payload".into())),
+                ],
+            }])
+            .unwrap();
+        for term in [
+            TerminalSpec::Rows { fields: Some(fm_meta.clone()) },
+            TerminalSpec::Count,
+            TerminalSpec::Exists,
+            TerminalSpec::Ids,
+        ] {
+            // `Range` filter on `by_seq_uniq_cov` (single-field covering index)
+            let p_range = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
+                    expr: FilterExpr::Range {
+                        field: f_seq,
+                        low: Some((CanonicalValue::Int(2), true)),
+                        high: Some((CanonicalValue::Int(999), true)),
+                    },
+                }),
+                terminal: term.clone(),
+            });
+            assert_equiv(&p_range, false, &format!("C1 Range covering {term:?}"));
+
+            // `StartsWith` filter on `by_thread_seq_cov` (`t1` prefix matches both `t1` and `t1-alpha`)
+            let p_sw = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
+                    expr: FilterExpr::StartsWith(f_thr, "t1".into()),
+                }),
+                terminal: term.clone(),
+            });
+            assert_equiv(&p_sw, false, &format!("C1 StartsWith covering {term:?}"));
+
+            // `In` filter on `by_seq_uniq_cov`
+            let p_in = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
+                    expr: FilterExpr::In(f_seq, vec![CanonicalValue::Int(1), CanonicalValue::Int(999)]),
+                }),
+                terminal: term.clone(),
+            });
+            assert_equiv(&p_in, false, &format!("C1 In covering {term:?}"));
+
+            // `Or` filter over covering index
+            let p_or = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
+                    expr: FilterExpr::Or(vec![
+                        FilterExpr::Eq(f_thr, CanonicalValue::String("t1-alpha".into())),
+                        FilterExpr::Eq(f_seq, CanonicalValue::Int(0)),
+                    ]),
+                }),
+                terminal: term.clone(),
+            });
+            assert_equiv(&p_or, false, &format!("C1 Or covering {term:?}"));
+        }
+    }
+
     // Streaming fold patch on a 2 KiB row (text grows past preview) + metadata patch -> check() stays 100% clean!
     engine
         .execute_batch(&[
@@ -1711,7 +1791,165 @@ fn step5_covering_include_index_equivalence_and_watch_invalidation() {
         .unwrap();
     assert!(reg.check(&engine, None).unwrap().is_ok());
 
-    // `rename_type(..., rewrite_ids: true)` updates covering index `ext_id` atomically & `check()` stays clean!
+    // Regression M2 (schema migration + rename_field + positive corruption check):
+    // 1. Mutating `include` and `preview_field` on an existing index triggers slot retirement + rebuild.
+    let mut s_mig = engine.schema().to_raw_schema();
+    s_mig.types.get_mut("Msg").unwrap().indexes.insert(
+        "by_thread_seq_cov".into(),
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["threadId".into(), "seq".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec!["sender".into(), "text".into()],
+                preview_field: Some(("text".into(), 128)),
+            },
+        },
+    );
+    engine.set_schema(&s_mig).unwrap();
+    assert!(reg.check(&engine, None).unwrap().is_ok());
+
+    // 2. `rename_field` on an included + preview field roundtrips `to_raw_schema()` cleanly.
+    engine.rename_field("Msg", "text", "body").unwrap();
+    let roundtrip = engine.schema().to_raw_schema();
+    match &roundtrip.types["Msg"].indexes["by_thread_seq_cov"].kind {
+        RawIndexKind::Value { include, preview_field, .. } => {
+            assert_eq!(include, &vec!["sender".to_string(), "body".to_string()]);
+            assert_eq!(preview_field, &Some(("body".to_string(), 128)));
+        }
+        other => panic!("expected Value index, got {other:?}"),
+    }
+    assert!(reg.check(&engine, None).unwrap().is_ok());
+
+    // 3. `rename_type(..., rewrite_ids: true)` updates covering index `ext_id` atomically & `check()` stays clean!
     engine.rename_type("Msg", "ChatMsg", true).unwrap();
     assert!(reg.check(&engine, None).unwrap().is_ok());
+
+    // 4. Positive corruption test: flipping a byte in a covering index entry MUST be caught by `check()`!
+    {
+        use elmdb_storage::{KvCursor, KvRead, KvStore, KvWrite};
+        let cov_def =
+            engine.schema().indexes.iter().find(|i| i.name == "by_thread_seq_cov").expect("by_thread_seq_cov").clone();
+        let guard = store_handle.lock_map_read();
+        let mut rw = store_handle.begin_write(guard).unwrap();
+        let db = rw.open_subdb(&cov_def.subdb_slot().name(), elmdb_storage::DbFlags::DEFAULT).unwrap();
+        let first_kv = {
+            let mut cur = rw.cursor(db).unwrap();
+            cur.seek_ge(&[0x01]).unwrap().map(|(k, v)| (k.into_owned(), v.into_owned()))
+        };
+        let (k, mut v) = first_kv.expect("at least one covering entry");
+        let last = v.last_mut().expect("non-empty covering val");
+        *last ^= 0xFF;
+        rw.put(db, &k, &v).unwrap();
+        rw.commit_raw().unwrap();
+        let corrupt_report = reg.check(&engine, None).unwrap();
+        assert!(!corrupt_report.is_ok(), "check() MUST detect a drifted covering value byte-for-byte!");
+    }
+
+    // Regression H1: `additional_fields: true -> false` AND extra-only patch must preserve `row.extra`
+    // identically to `ForceUnoptimizedScan` under covering `TerminalSpec::Rows { fields: None }`!
+    {
+        let mut f_h1 = BTreeMap::new();
+        f_h1.insert("k".into(), RawField { kind: RawFieldKind::Integer, optional: false, nullable: false });
+        f_h1.insert("v".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+        let mut idx_h1 = BTreeMap::new();
+        idx_h1.insert(
+            "by_k_cov".into(),
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["k".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec!["v".into()],
+                    preview_field: None,
+                },
+            },
+        );
+        let mut t_h1 = BTreeMap::new();
+        t_h1.insert(
+            "ExtraDoc".into(),
+            RawType {
+                fields: f_h1,
+                indexes: idx_h1,
+                additional_fields: true,
+                short_code: None,
+                change_order: false,
+                declared_by: None,
+            },
+        );
+        let mut s_h1 = RawSchema { types: t_h1, relations: BTreeMap::new() };
+        let store_h1 = SimKvStore::new(SimKvConfig::default());
+        let vfs_h1 = SimVfs::new(BootId([0x66; 16]));
+        let reg_h1 = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+        let (eng_h1, _) = Engine::open_with_options(
+            store_h1,
+            vfs_h1,
+            SimClock::default(),
+            "/step5_h1_extra",
+            DurabilityMode::Unsafe,
+            reg_h1.clone() as _,
+            false,
+        )
+        .unwrap();
+        eng_h1.set_schema(&s_h1).unwrap();
+        eng_h1
+            .execute_batch(&[
+                WireOp::Create {
+                    type_name: "ExtraDoc".into(),
+                    external_id: Some("ed-1".into()),
+                    fields: vec![
+                        ("k".into(), CanonicalValue::Int(1)),
+                        ("v".into(), CanonicalValue::String("one".into())),
+                        ("note".into(), CanonicalValue::String("persisted_extra".into())),
+                    ],
+                },
+                WireOp::Create {
+                    type_name: "ExtraDoc".into(),
+                    external_id: Some("ed-2".into()),
+                    fields: vec![
+                        ("k".into(), CanonicalValue::Int(2)),
+                        ("v".into(), CanonicalValue::String("two".into())),
+                    ],
+                },
+            ])
+            .unwrap();
+        // Extra-only patch on `ed-2` (no declared field changed!) must update `COVERING_FLAG_HAS_EXTRA`.
+        eng_h1
+            .execute_batch(&[WireOp::Patch {
+                target: EntityTarget::ExternalId("ed-2".into()),
+                fields: vec![("added_later".into(), CanonicalValue::Int(77))],
+            }])
+            .unwrap();
+        assert!(reg_h1.check(&eng_h1, None).unwrap().is_ok());
+
+        // Transition `additional_fields: true -> false`: persisted `row.extra` MUST still be returned!
+        s_h1.types.get_mut("ExtraDoc").unwrap().additional_fields = false;
+        eng_h1.set_schema(&s_h1).unwrap();
+        assert!(reg_h1.check(&eng_h1, None).unwrap().is_ok());
+
+        let td_h1 = eng_h1.schema().type_by_name("ExtraDoc").unwrap().clone();
+        let f_k = td_h1.field_by_name("k").unwrap().id;
+        let p_all = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td_h1.id, include_trashed: false })),
+                order: OrderSpec::Field { field: f_k, dir: OrderDir::Asc, locale: None },
+                after: None,
+                limit: Some(10),
+            }),
+            terminal: TerminalSpec::Rows { fields: None },
+        });
+        let opt = qe.execute_with_mode(&eng_h1, &p_all, ExecBudgets::default(), ExecMode::Optimized).unwrap();
+        let ref_ =
+            qe.execute_with_mode(&eng_h1, &p_all, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+        assert_eq!(opt.result, ref_.result, "H1: covering fields:None must preserve persisted row.extra");
+        assert!(opt.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
+        match &opt.result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0].extra.get("note"), Some(&CanonicalValue::String("persisted_extra".into())));
+                assert_eq!(rows[1].extra.get("added_later"), Some(&CanonicalValue::Int(77)));
+            }
+            other => panic!("expected Rows, got {other:?}"),
+        }
+    }
 }

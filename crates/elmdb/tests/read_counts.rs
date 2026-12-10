@@ -1447,3 +1447,201 @@ fn whole_thread_open_covering_indexes_meet_v3_page_and_op_count_targets() {
         db.close().expect("close B");
     }
 }
+
+/// Regression M1 + M2:
+/// 1. Real live `Database::watch` invalidation on covering `Rows` queries (both filtered compound
+///    covering AND TopK watermark covering) when patching inline/deferred `include` fields on
+///    matched vs unmatched rows.
+/// 2. Multi-batch (`> 256` rows) `ValueIndexChunkCursor` Asc/Desc + `skip_offset` pagination over
+///    Hardwood's `scan_range_bounded` across owner `read_scoped`, actor `transact_scoped`, AND
+///    worker-thread `HardwoodActorReadTxn` (verifying M1 actor parity + exact 1-scan batching).
+#[test]
+fn covering_watch_invalidation_and_multibatch_actor_bounded_scans() {
+    let _serial = COUNT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = std::sync::Arc::new(Database::open(dir.path(), OpenOptions::default()).expect("open"));
+    let schema: Schema = serde_json::from_value(json!({
+        "types": {
+            "Msg": {
+                "fields": {
+                    "threadId": { "type": "string" },
+                    "seq": { "type": "integer" },
+                    "sender": { "type": "string" },
+                    "text": { "type": "string" }
+                },
+                "indexes": {
+                    "by_thread_seq": {
+                        "kind": "value",
+                        "fields": ["threadId", "seq"],
+                        "include": ["sender", "text"],
+                        "previewField": ["text", 128]
+                    },
+                    "by_seq_cov": {
+                        "kind": "value",
+                        "fields": ["seq"],
+                        "include": ["sender", "text"],
+                        "previewField": ["text", 128]
+                    }
+                }
+            }
+        }
+    }))
+    .expect("schema");
+    db.set_schema(&schema).expect("set_schema");
+
+    // Seed 320 messages (> 256 BATCH_SIZE!) in `t1` + 2 messages in `t2`.
+    let mut ops = Vec::with_capacity(322);
+    for seq in 0..320i64 {
+        let text = if seq % 2 == 0 { format!("short-{seq:03}") } else { format!("long-{seq:03}-{}", "X".repeat(1500)) };
+        ops.push(WireOp::Create {
+            type_name: "Msg".into(),
+            external_id: Some(format!("m-{seq:03}")),
+            fields: vec![
+                ("threadId".into(), CanonicalValue::String("t1".into())),
+                ("seq".into(), CanonicalValue::Int(seq)),
+                ("sender".into(), CanonicalValue::String("user".into())),
+                ("text".into(), CanonicalValue::String(text)),
+            ],
+        });
+    }
+    for seq in 1000..1002i64 {
+        ops.push(WireOp::Create {
+            type_name: "Msg".into(),
+            external_id: Some(format!("other-{seq}")),
+            fields: vec![
+                ("threadId".into(), CanonicalValue::String("t2".into())),
+                ("seq".into(), CanonicalValue::Int(seq)),
+                ("sender".into(), CanonicalValue::String("user".into())),
+                ("text".into(), CanonicalValue::String("other thread".into())),
+            ],
+        });
+    }
+    db.execute_batch(&ops).expect("seed 322 msgs");
+
+    // 1. Live covering watch invalidation (filtered compound + TopK watermark):
+    let q_t1_cov = spec(json!({
+        "source": { "kind": "type", "typeName": "Msg" },
+        "steps": [
+            { "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "t1" } },
+            { "kind": "orderSlice", "by": "field", "field": "seq", "dir": "asc", "limit": 5 }
+        ],
+        "terminal": { "kind": "rows", "fields": ["threadId", "seq", "sender", "text"] }
+    }));
+    let q_topk_cov = spec(json!({
+        "source": { "kind": "type", "typeName": "Msg" },
+        "steps": [
+            { "kind": "orderSlice", "by": "field", "field": "seq", "dir": "asc", "limit": 5 }
+        ],
+        "terminal": { "kind": "rows", "fields": ["seq", "sender", "text"] }
+    }));
+    let (wid_t1, _) = db.register_query_watch(&q_t1_cov, WatchPolicy::default(), 100).expect("watch t1");
+    let (wid_topk, _) = db.register_query_watch(&q_topk_cov, WatchPolicy::default(), 100).expect("watch topk");
+
+    // 1a. Patch an `include` field (`sender`) on an UNMATCHED row (`other-1000` in `t2`, `seq = 1000`):
+    //     neither watch may fire!
+    db.execute_batch(&[WireOp::Patch {
+        target: elmdb::EntityTarget::ExternalId("other-1000".into()),
+        fields: vec![("sender".into(), CanonicalValue::String("system".into()))],
+    }])
+    .expect("patch unmatched");
+    let due_none = db.next_due_watch(200, 0);
+    assert!(
+        due_none.watch_id.is_none() && due_none.settled,
+        "unmatched include patch must fire 0 watches: {due_none:?}"
+    );
+
+    // 1b. Patch an INLINE `include` field (`sender`) on matched row `m-000`: BOTH watches MUST fire!
+    db.execute_batch(&[WireOp::Patch {
+        target: elmdb::EntityTarget::ExternalId("m-000".into()),
+        fields: vec![("sender".into(), CanonicalValue::String("assistant".into()))],
+    }])
+    .expect("patch matched inline");
+    let mut fired = std::collections::BTreeSet::new();
+    while let Some(wid) = db.next_due_watch(300, 0).watch_id {
+        let q = if wid == wid_t1 { &q_t1_cov } else { &q_topk_cov };
+        let (_, changed) = db.rerun_query_watch(wid, q, 300, 0).expect("rerun inline");
+        assert!(changed, "inline include patch must report changed=true");
+        fired.insert(wid);
+    }
+    assert!(
+        fired.contains(&wid_t1) && fired.contains(&wid_topk),
+        "inline include patch must fire both watches: {fired:?}"
+    );
+
+    // 1c. Patch a DEFERRED `include` field (`text` > 1500 B, keeping same 128 B preview!) on matched
+    //     row `m-001`: BOTH watches MUST still fire even though the covering entry bytes did NOT change!
+    db.execute_batch(&[WireOp::Patch {
+        target: elmdb::EntityTarget::ExternalId("m-001".into()),
+        fields: vec![("text".into(), CanonicalValue::String(format!("long-001-{}", "X".repeat(1700))))],
+    }])
+    .expect("patch matched deferred");
+    let mut fired2 = std::collections::BTreeSet::new();
+    while let Some(wid) = db.next_due_watch(400, 0).watch_id {
+        let q = if wid == wid_t1 { &q_t1_cov } else { &q_topk_cov };
+        let (_, changed) = db.rerun_query_watch(wid, q, 400, 0).expect("rerun deferred");
+        assert!(changed, "deferred include patch must report changed=true");
+        fired2.insert(wid);
+    }
+    assert!(
+        fired2.contains(&wid_t1) && fired2.contains(&wid_topk),
+        "deferred include patch (with unchanged covering bytes!) must still fire both watches: {fired2:?}"
+    );
+    db.unregister_watch(wid_t1);
+    db.unregister_watch(wid_topk);
+
+    // 2. Multi-batch (> 256 rows) Asc/Desc + `skip_offset` over Hardwood `scan_range_bounded` across:
+    //    (a) owner `read_scoped` (`HardwoodDirectReadTxn::Snap`),
+    //    (b) `transact_scoped` (`HardwoodActorWriteTxn` / `GatedWriteTxn`), and
+    //    (c) worker thread (`HardwoodActorReadTxn`).
+    for (dir, offset, expected_len, first_seq, last_seq) in [
+        ("asc", 0u64, 320usize, 0i64, 319i64),
+        ("desc", 0u64, 320usize, 319i64, 0i64),
+        ("asc", 35u64, 285usize, 35i64, 319i64),
+        ("desc", 35u64, 285usize, 284i64, 0i64),
+    ] {
+        let q = spec(json!({
+            "source": { "kind": "type", "typeName": "Msg" },
+            "steps": [
+                { "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "t1" } },
+                { "kind": "orderSlice", "by": "field", "field": "seq", "dir": dir, "offset": offset }
+            ],
+            "terminal": { "kind": "rows", "fields": ["threadId", "seq", "sender"] }
+        }));
+        let check_ans = |ans: &elmdb::QueryAnswer, label: &str| {
+            let QueryAnswerBody::Rows { rows } = &ans.body else { panic!("expected Rows on {label}") };
+            assert_eq!(rows.len(), expected_len, "row count mismatch on {label}");
+            assert_eq!(rows.first().unwrap().fields.get("seq"), Some(&json!(first_seq)), "first seq {label}");
+            assert_eq!(rows.last().unwrap().fields.get("seq"), Some(&json!(last_seq)), "last seq {label}");
+        };
+
+        let (ans_owner, c_owner) = measure(|| {
+            db.read_scoped(|ro| ro.execute_query_spec(&q, ExecBudgets::default())).expect("owner multi-batch")
+        });
+        check_ans(&ans_owner, &format!("owner {dir} off={offset}"));
+        assert_eq!(c_owner.entity_gets, 0, "owner covering multi-batch must do 0 entity_gets");
+        // 1 aux probe + 2 bounded batches (256 + remainder) = 3 hw_scans total!
+        assert_eq!(c_owner.hw_scans, 3, "owner 320-row multi-batch must take 1 aux + 2 bounded scans: {c_owner:?}");
+        assert_eq!(c_owner.hw_scan_rows, expected_len as u64, "exact rows scanned (0 overshoot): {c_owner:?}");
+
+        let (ans_tx, c_tx) = measure(|| {
+            db.transact_scoped(TransactOptions::default(), || db.execute_query_spec(&q, ExecBudgets::default()))
+                .expect("actor write-txn multi-batch")
+        });
+        check_ans(&ans_tx, &format!("transact {dir} off={offset}"));
+        assert_eq!(c_tx.hw_scans, 3, "actor write-txn must use ScanRangeBounded (3 scans, not cursor ramp): {c_tx:?}");
+        assert_eq!(c_tx.hw_scan_rows, expected_len as u64, "actor write-txn exact rows scanned: {c_tx:?}");
+
+        let db_bg = std::sync::Arc::clone(&db);
+        let q_bg = q.clone();
+        let (ans_worker, c_worker) = std::thread::spawn(move || {
+            measure(|| db_bg.execute_query_spec(&q_bg, ExecBudgets::default()).expect("worker multi-batch"))
+        })
+        .join()
+        .expect("join worker");
+        check_ans(&ans_worker, &format!("worker {dir} off={offset}"));
+        assert_eq!(c_worker.hw_scans, 3, "worker actor-RO must use ScanRangeBounded (3 scans): {c_worker:?}");
+        assert_eq!(c_worker.hw_scan_rows, expected_len as u64, "worker actor-RO exact rows scanned: {c_worker:?}");
+    }
+
+    db.close().expect("close");
+}
