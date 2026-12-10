@@ -21,8 +21,8 @@ use elmdb_engine::{
 };
 use elmdb_hardwood::{
     ChangedEntities, ChangedPosition, CursorAdvanceSpec, Durability, DurabilityCallback, ExternalChangeListener,
-    FeedDeltaEntry, HardwoodDirectReadTxn, HardwoodError, HardwoodKvStore, StoredCursorValue, TREE_META, js_safe_to_seq,
-    seq_to_js_safe, u64_to_seq,
+    FeedDeltaEntry, HardwoodDirectReadTxn, HardwoodError, HardwoodKvStore, StoredCursorValue, TREE_META,
+    js_safe_to_seq, seq_to_js_safe, u64_to_seq,
 };
 use elmdb_invalidation::{
     LiveQueryHub, MAX_BACKWARD_CLOCK_STEP_MS, NextDue, TickResult, WatchId, WatchPolicy, clamp_watch_now_ms,
@@ -5098,5 +5098,96 @@ mod tests {
         std::fs::remove_dir_all(dir_unsafe_gone.path()).unwrap();
         db_unsafe_gone.close_at_exit(Duration::from_millis(500)).unwrap();
         db_unsafe_gone.close().expect("close_at_exit() on Unsafe mode must skip sync_at_exit");
+    }
+
+    #[test]
+    fn read_view_read_cursor_nested_scope_guard_and_retry_boundary() {
+        // 1. `ReadView::read_cursor` returns stored cursor value inside `read_scoped`.
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() })
+            .unwrap();
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "types": { "Note": { "fields": { "t": { "type": "string" } } } }
+        }))
+        .unwrap();
+        db.set_schema(&schema).unwrap();
+        db.execute_batch(&[WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some("n1".into()),
+            fields: vec![("t".into(), CanonicalValue::String("hi".into()))],
+        }])
+        .unwrap();
+        let pos = db.last_commit().unwrap();
+        let stored = db
+            .transact_scoped(TransactOptions::default(), || {
+                db.advance_cursor(
+                    "proj/test",
+                    None,
+                    &CursorAdvanceSpec {
+                        position: elmdb_hardwood::CursorPositionTarget::Concrete(ChangedPosition::at(
+                            js_safe_to_seq(pos).unwrap(),
+                        )),
+                        pass: elmdb_hardwood::CursorPassTarget::None,
+                        version: 7,
+                    },
+                )
+            })
+            .unwrap();
+        let cursor = db.read_scoped(|view| view.read_cursor("proj/test")).unwrap();
+        assert_eq!(cursor, Some(stored));
+        let missing = db.read_scoped(|view| view.read_cursor("proj/absent")).unwrap();
+        assert!(missing.is_none());
+
+        // 2. Nested `ReadScopeGuard::drop` must keep the outer scope registered when inner drops
+        // (kills `if *count == 0` -> `if *count != 0` mutant in `ReadScopeGuard::drop`).
+        db.read_scoped(|_| {
+            db.read_scoped(|_| Ok(()))?;
+            // Outer read_scoped is STILL active here: writes must still be refused!
+            let err = db
+                .execute_batch(&[WireOp::Create {
+                    type_name: "Note".into(),
+                    external_id: Some("n2".into()),
+                    fields: vec![("t".into(), CanonicalValue::String("blocked".into()))],
+                }])
+                .expect_err("write must still be refused after inner nested read_scoped drops");
+            assert_eq!(err.code, ErrorCode::ReadOnly);
+            Ok(())
+        })
+        .unwrap();
+        // After outer read_scoped drops, writes succeed again.
+        db.execute_batch(&[WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some("n2".into()),
+            fields: vec![("t".into(), CanonicalValue::String("ok".into()))],
+        }])
+        .unwrap();
+
+        // 3. `retry_on_snapshot_expired` executes at most `MAX_SNAPSHOT_EXPIRED_RETRIES + 1` attempts
+        // (kills `attempt < MAX_SNAPSHOT_EXPIRED_RETRIES` -> `<=` mutant).
+        let mut always_fail_calls = 0usize;
+        let err = retry_on_snapshot_expired::<()>(|| {
+            always_fail_calls += 1;
+            Err(ElmdbError::new(ErrorCode::SnapshotExpired, "expired"))
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::SnapshotExpired);
+        assert_eq!(
+            always_fail_calls,
+            MAX_SNAPSHOT_EXPIRED_RETRIES + 1,
+            "must run initial attempt + exact MAX_SNAPSHOT_EXPIRED_RETRIES retries"
+        );
+
+        let mut succeed_on_last_calls = 0usize;
+        let ok = retry_on_snapshot_expired(|| {
+            succeed_on_last_calls += 1;
+            if succeed_on_last_calls <= MAX_SNAPSHOT_EXPIRED_RETRIES {
+                Err(ElmdbError::new(ErrorCode::SnapshotExpired, "expired"))
+            } else {
+                Ok(99u64)
+            }
+        })
+        .unwrap();
+        assert_eq!(ok, 99);
+        assert_eq!(succeed_on_last_calls, MAX_SNAPSHOT_EXPIRED_RETRIES + 1);
     }
 }

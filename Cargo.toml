@@ -40,7 +40,7 @@ elmdb-vec = { path = "crates/elmdb-vec" }
 elmdb-query = { path = "crates/elmdb-query" }
 elmdb-invalidation = { path = "crates/elmdb-invalidation" }
 lmdb-master-sys = "0.2.6"
-hardwood = { git = "https://github.com/spankyed/hardwood", rev = "34e1336d5f5efeabc9abc92a2add3c5d2f562efd" }
+hardwood = { git = "https://github.com/spankyed/hardwood", rev = "1b262d35b2014c30b2052ad4655b1dda36bb61d4" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.11.1"
