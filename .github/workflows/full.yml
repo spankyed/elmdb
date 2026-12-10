@@ -54,7 +54,7 @@ jobs:
     needs: scope
     if: needs.scope.outputs.code == 'true' && github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 65
     steps:
       # The merge commit and its first parent, the base it merges into
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

@@ -114,6 +114,22 @@ impl HardwoodStore {
         source_dir: impl AsRef<Path>,
         extra_trees: &[&[u8]],
     ) -> Result<ReplaceReceipt, HardwoodError> {
+        self.replace_with_dir_validated(source_dir, extra_trees, |_| Ok(()))
+    }
+
+    /// Like [`HardwoodStore::replace_with_dir`], but invokes `validate_source` against the exact
+    /// non-expiring source snapshot (`Snap`) **before** touching or overwriting the destination
+    /// database. Any error returned by `validate_source` aborts the replacement with zero writes
+    /// to the destination.
+    pub fn replace_with_dir_validated<F>(
+        &self,
+        source_dir: impl AsRef<Path>,
+        extra_trees: &[&[u8]],
+        validate_source: F,
+    ) -> Result<ReplaceReceipt, HardwoodError>
+    where
+        F: FnOnce(&mut Snap<'_>) -> Result<(), HardwoodError>,
+    {
         self.check_not_reentrant()?;
         for &name in extra_trees {
             validate_tree_name(name)?;
@@ -126,7 +142,11 @@ impl HardwoodStore {
         ensure_distinct_canonical(self.dir(), source.dir(), "replace_with_dir")?;
 
         let mut committed_receipt: Option<ReplaceReceipt> = None;
+        let mut validator = Some(validate_source);
         let result = source.read_kept(|snap| {
+            if let Some(validate) = validator.take() {
+                validate(snap)?;
+            }
             let source_trees = collect_live_source_trees(snap, extra_trees)?;
             let ((planted_trees, dropped_trees), commit, next_epoch) = self.write_replacement(|tx, next_epoch| {
                 let deleted_through = next_commit_seq(tx)?;

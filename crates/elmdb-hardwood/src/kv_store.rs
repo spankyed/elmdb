@@ -496,6 +496,8 @@ struct WriteStartInfo {
     commit_seq: Option<u64>,
 }
 
+type ReplaceSourceValidator = Box<dyn FnOnce(&mut hardwood::Snap<'_>) -> Result<(), HardwoodError> + Send>;
+
 enum ActorCmd {
     BeginRead {
         ro_queue: Arc<Queue<RoCmd>>,
@@ -528,6 +530,7 @@ enum ActorCmd {
     },
     ReplaceWithDir {
         source_dir: PathBuf,
+        validate: Option<ReplaceSourceValidator>,
         reply: ReplyTx<Result<ReplaceReceipt, HardwoodError>>,
     },
     ClearWithMeta {
@@ -1565,12 +1568,16 @@ fn run_actor_thread(
                     .map_err(StorageError::from);
                 reply.send(res);
             }
-            ActorCmd::ReplaceWithDir { source_dir, reply } => {
+            ActorCmd::ReplaceWithDir { source_dir, validate, reply } => {
                 if read_only {
                     reply.send(Err(HardwoodError::InvalidArgument("database is opened read-only".to_owned())));
                     continue;
                 }
-                reply.send(store.replace_with_dir(&source_dir, &[]));
+                let res = match validate {
+                    Some(v) => store.replace_with_dir_validated(&source_dir, &[], v),
+                    None => store.replace_with_dir(&source_dir, &[]),
+                };
+                reply.send(res);
             }
             ActorCmd::ClearWithMeta { preserve_trees, preserve_meta_keys, reply } => {
                 if read_only {
@@ -1849,7 +1856,27 @@ impl HardwoodKvStore {
         let (tx, rx) = oneshot();
         self.actor
             .cmd_queue
-            .send(ActorCmd::ReplaceWithDir { source_dir: source_dir.as_ref().to_path_buf(), reply: tx })
+            .send(ActorCmd::ReplaceWithDir { source_dir: source_dir.as_ref().to_path_buf(), validate: None, reply: tx })
+            .map_err(|_| HardwoodError::Closed)?;
+        rx.recv().map_err(|_| HardwoodError::Closed)?
+    }
+
+    pub fn replace_with_dir_validated<F>(
+        &self,
+        source_dir: impl AsRef<Path>,
+        validate: F,
+    ) -> Result<ReplaceReceipt, HardwoodError>
+    where
+        F: FnOnce(&mut hardwood::Snap<'_>) -> Result<(), HardwoodError> + Send + 'static,
+    {
+        let (tx, rx) = oneshot();
+        self.actor
+            .cmd_queue
+            .send(ActorCmd::ReplaceWithDir {
+                source_dir: source_dir.as_ref().to_path_buf(),
+                validate: Some(Box::new(validate)),
+                reply: tx,
+            })
             .map_err(|_| HardwoodError::Closed)?;
         rx.recv().map_err(|_| HardwoodError::Closed)?
     }

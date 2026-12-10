@@ -12,15 +12,16 @@ use std::time::Duration;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use elmdb_engine::{
-    BatchOutcome, BeforeCommitHook, CompiledSchema, Engine, EntityKey, HookRoundSnapshot, IndexId, IndexKind,
-    MAX_HOOK_ROUNDS, RawSchema, RelKey, StoredEdge, StoredRow, TxnCtx, TypeMask, check_primary_integrity,
-    list_counters_in_txn, lookup_ext_id_in_txn, read_commit_seq, read_maint_seq, read_relations_in_filtered_in_txn,
-    read_relations_in_in_txn, read_relations_out_filtered_in_txn, read_relations_out_in_txn, read_stored_row,
-    row::decode_row_header, scan_type_keys,
+    BatchOutcome, BeforeCommitHook, CompiledSchema, DB_FORMAT_MAGIC, DB_FORMAT_VERSION, Engine, EntityKey,
+    HookRoundSnapshot, IndexId, IndexKind, MAX_HOOK_ROUNDS, RawSchema, RelKey, StoredEdge, StoredRow, TxnCtx, TypeMask,
+    check_primary_integrity, count_type_keys, list_counters_in_txn, lookup_ext_id_in_txn, read_commit_seq,
+    read_maint_seq, read_relations_in_filtered_in_txn, read_relations_in_in_txn, read_relations_out_filtered_in_txn,
+    read_relations_out_in_txn, read_stored_row, row::decode_row_header, scan_type_keys,
 };
 use elmdb_hardwood::{
     ChangedEntities, ChangedPosition, CursorAdvanceSpec, Durability, DurabilityCallback, ExternalChangeListener,
-    FeedDeltaEntry, HardwoodError, HardwoodKvStore, StoredCursorValue, js_safe_to_seq, seq_to_js_safe, u64_to_seq,
+    FeedDeltaEntry, HardwoodError, HardwoodKvStore, StoredCursorValue, TREE_META, js_safe_to_seq, seq_to_js_safe,
+    u64_to_seq,
 };
 use elmdb_invalidation::{
     LiveQueryHub, MAX_BACKWARD_CLOCK_STEP_MS, NextDue, TickResult, WatchId, WatchPolicy, clamp_watch_now_ms,
@@ -645,7 +646,33 @@ impl Database {
         self.forbid_inside_txn("replaceWith")?;
         let source = source_dir.as_ref();
         let (committed, schema_epoch) = self.lifecycle.with_exclusive_replace(|old_eng| {
-            let _rc = self.store.replace_with_dir(source).map_err(|e| ElmdbError::from(StorageError::from(e)))?;
+            let _rc = self
+                .store
+                .replace_with_dir_validated(source, |snap| {
+                    let magic = snap.get(TREE_META, b"format_magic")?.ok_or_else(|| {
+                        HardwoodError::Corrupted("source database meta is missing elmdb format_magic".to_owned())
+                    })?;
+                    if magic.as_slice() != DB_FORMAT_MAGIC {
+                        return Err(HardwoodError::Corrupted(format!(
+                            "unrecognized source elmdb format_magic ({} bytes)",
+                            magic.len()
+                        )));
+                    }
+                    let ver_bytes = snap.get(TREE_META, b"format_version")?.ok_or_else(|| {
+                        HardwoodError::Corrupted("source database meta is missing elmdb format_version".to_owned())
+                    })?;
+                    let ver_arr: [u8; 4] = ver_bytes.as_slice().try_into().map_err(|_| {
+                        HardwoodError::Corrupted("corrupt source elmdb format_version length".to_owned())
+                    })?;
+                    let ver = u32::from_le_bytes(ver_arr);
+                    if ver != DB_FORMAT_VERSION {
+                        return Err(HardwoodError::Corrupted(format!(
+                            "unsupported elmdb database format_version {ver} (expected {DB_FORMAT_VERSION})"
+                        )));
+                    }
+                    Ok(())
+                })
+                .map_err(|e| ElmdbError::from(StorageError::from(e)))?;
             let (new_eng, committed, schema_epoch) = self.rebuild_engine_after_replacement(old_eng)?;
             Ok((Some(new_eng), (committed, schema_epoch)))
         })?;
@@ -2481,7 +2508,10 @@ impl Database {
         let freelist_pages = ro.freelist_pages()?;
         let mut type_counts = BTreeMap::new();
         for td in &schema.types {
-            let cnt = scan_type_keys(&ro, &dbs, td.id)?.len() as u64;
+            let cnt = match count_type_keys(&ro, &dbs, td.id, true)? {
+                Some(c) => c,
+                None => scan_type_keys(&ro, &dbs, td.id)?.len() as u64,
+            };
             type_counts.insert(td.name.clone(), cnt);
         }
         let mut hnsw_pending_count = 0u64;

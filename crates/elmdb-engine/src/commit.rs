@@ -32,7 +32,7 @@ pub const CROSS_PROC_ENTITY_CAP: usize = 64;
 /// Magic bytes stored in `meta["format_magic"]` identifying a native elmdb v2 database.
 pub const DB_FORMAT_MAGIC: &[u8; 8] = b"ELMDBV2\0";
 /// On-disk database format version stored in `meta["format_version"]`.
-pub const DB_FORMAT_VERSION: u32 = 3;
+pub const DB_FORMAT_VERSION: u32 = 4;
 
 const META_FORMAT_MAGIC_KEY: &[u8] = b"format_magic";
 const META_FORMAT_VERSION_KEY: &[u8] = b"format_version";
@@ -54,7 +54,8 @@ const TAG_ADJ_OUT: u8 = 0x01;
 const TAG_ADJ_IN: u8 = 0x02;
 const TAG_ADJ_BY_KIND: u8 = 0x03;
 const TAG_REF_IN: u8 = 0x04;
-const TAG_TYPE_LIST: u8 = 0x05;
+const TAG_TYPE_LIVE: u8 = 0x05;
+const TAG_TYPE_TRASHED: u8 = 0x06;
 
 // `commit_log` 1-byte table tags
 const TAG_COMMIT_SUMMARY_COUNT: &[u8] = b"\x00count";
@@ -1632,10 +1633,10 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                         format!("duplicate external ID '{}' in dump", e.id),
                     ));
                 }
-                let stub = PackedRow {
+                let mut stub = PackedRow {
                     header: RowHeader {
                         type_id: tdef.id,
-                        flags: make_trashed_flags(e.trashed),
+                        flags: 0,
                         field_count: 0,
                         ext_id: e.id.clone(),
                         updated_seq: seq,
@@ -1646,6 +1647,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                     fields: BTreeMap::new(),
                     extra: BTreeMap::new(),
                 };
+                apply_entity_trash_state(txn, dbs, tdef.id, e.key, None, Some(e.trashed), Some(&mut stub))?;
                 let enc_stub = encode_row(&stub)?;
                 if !txn.put_no_overwrite(dbs.entities, &e.key.to_ne_bytes(), &enc_stub.row_bytes)? {
                     return Err(ElmdbError::new(
@@ -1653,7 +1655,6 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                         format!("duplicate EntityKey {} in dump", e.key.0),
                     ));
                 }
-                txn.put(dbs.adj, &type_list_key(tdef.id, e.key), &[])?;
             }
 
             // Pass 2: validate/resolve declared fields (including live EntityRef & preserved DanglingRef),
@@ -1681,10 +1682,10 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                     }
                     declared.insert(fdef.id, resolved);
                 }
-                let row = PackedRow {
+                let mut row = PackedRow {
                     header: RowHeader {
                         type_id: tdef.id,
-                        flags: make_trashed_flags(e.trashed),
+                        flags: 0,
                         field_count: declared.len() as u16,
                         ext_id: e.id.clone(),
                         updated_seq: seq,
@@ -1695,6 +1696,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                     fields: declared,
                     extra: e.extra.clone(),
                 };
+                apply_entity_trash_state(txn, dbs, tdef.id, e.key, Some(e.trashed), Some(e.trashed), Some(&mut row))?;
                 let enc = encode_row(&row)?;
                 for (fid, blob_bytes) in enc.blobs {
                     txn.put(dbs.blobs, &blob_key(e.key, fid), &blob_bytes)?;
@@ -2173,12 +2175,14 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         let tdef = schema
             .type_by_name_any(type_name)
             .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'")))?;
-        let keys = scan_type_keys(&ro, &self.dbs, tdef.id)?;
+        let keys = if include_trashed {
+            scan_type_keys(&ro, &self.dbs, tdef.id)?
+        } else {
+            scan_live_type_keys_in_range(&ro, &self.dbs, tdef.id, None, None, usize::MAX)?
+        };
         let mut out = Vec::with_capacity(keys.len());
         for key in keys {
-            if let Some(row) = read_stored_row(&ro, &schema, &self.dbs, key)?
-                && (include_trashed || !row.trashed)
-            {
+            if let Some(row) = read_stored_row(&ro, &schema, &self.dbs, key)? {
                 out.push(row);
             }
         }
@@ -2700,12 +2704,14 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
             .schema
             .type_by_name_any(type_name)
             .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'")))?;
-        let keys = scan_type_keys(&self.txn, &self.engine.dbs, tdef.id)?;
+        let keys = if include_trashed {
+            scan_type_keys(&self.txn, &self.engine.dbs, tdef.id)?
+        } else {
+            scan_live_type_keys_in_range(&self.txn, &self.engine.dbs, tdef.id, None, None, usize::MAX)?
+        };
         let mut out = Vec::with_capacity(keys.len());
         for key in keys {
-            if let Some(row) = read_stored_row(&self.txn, &self.schema, &self.engine.dbs, key)?
-                && (include_trashed || !row.trashed)
-            {
+            if let Some(row) = read_stored_row(&self.txn, &self.schema, &self.engine.dbs, key)? {
                 out.push(row);
             }
         }
@@ -3040,7 +3046,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
             return Err(ElmdbError::new(ErrorCode::EntityAlreadyExists, format!("entity '{ext_id}' already exists")));
         }
 
-        let row = PackedRow {
+        let mut row = PackedRow {
             header: RowHeader {
                 type_id: tdef.id,
                 flags: 0,
@@ -3055,8 +3061,8 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
             extra,
         };
 
+        apply_entity_trash_state(&mut self.txn, &self.engine.dbs, tdef.id, key, None, Some(false), Some(&mut row))?;
         self.write_row_and_blobs(key, None, &row)?;
-        self.txn.put(self.engine.dbs.adj, &type_list_key(tdef.id, key), &[])?;
         self.update_ref_in_for_row(key, None, Some(&row))?;
 
         self.record_pending_entity(key, tdef.id, None, Some(row), changed_fields, true);
@@ -3259,11 +3265,19 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                     ));
                 }
                 let mut next = old_row.clone();
-                next.header.flags = make_trashed_flags(true);
                 next.header.trashed_at_ms = self.now_ms;
                 next.header.updated_seq = self.commit_seq;
                 next.header.updated_at_ms = self.now_ms;
 
+                apply_entity_trash_state(
+                    &mut self.txn,
+                    &self.engine.dbs,
+                    type_id,
+                    key,
+                    Some(false),
+                    Some(true),
+                    Some(&mut next),
+                )?;
                 self.write_row_and_blobs(key, Some(&old_row), &next)?;
                 self.record_pending_entity(key, type_id, Some(old_row), Some(next), FieldMask::empty(), true);
                 Ok(())
@@ -3279,11 +3293,19 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                     ));
                 }
                 let mut next = old_row.clone();
-                next.header.flags = make_trashed_flags(false);
                 next.header.trashed_at_ms = 0;
                 next.header.updated_seq = self.commit_seq;
                 next.header.updated_at_ms = self.now_ms;
 
+                apply_entity_trash_state(
+                    &mut self.txn,
+                    &self.engine.dbs,
+                    type_id,
+                    key,
+                    Some(true),
+                    Some(false),
+                    Some(&mut next),
+                )?;
                 self.write_row_and_blobs(key, Some(&old_row), &next)?;
                 self.record_pending_entity(key, type_id, Some(old_row), Some(next), FieldMask::empty(), true);
                 Ok(())
@@ -3312,7 +3334,15 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                     }
                 }
                 self.txn.del(self.engine.dbs.ext_id, old_row.header.ext_id.as_bytes())?;
-                self.txn.del(self.engine.dbs.adj, &type_list_key(type_id, key))?;
+                apply_entity_trash_state(
+                    &mut self.txn,
+                    &self.engine.dbs,
+                    type_id,
+                    key,
+                    Some(old_row.header.is_trashed()),
+                    None,
+                    None,
+                )?;
                 self.txn.del(self.engine.dbs.entities, &key.to_ne_bytes())?;
 
                 self.record_pending_entity(key, type_id, Some(old_row), None, FieldMask::empty(), true);
@@ -3946,12 +3976,46 @@ pub fn list_counters_in_txn<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<BTree
     Ok(out)
 }
 
-fn type_list_key(type_id: TypeId, entity: EntityKey) -> [u8; 11] {
+fn type_membership_key(type_id: TypeId, entity: EntityKey, trashed: bool) -> [u8; 11] {
     let mut k = [0u8; 11];
-    k[0] = TAG_TYPE_LIST;
+    k[0] = if trashed { TAG_TYPE_TRASHED } else { TAG_TYPE_LIVE };
     k[1..3].copy_from_slice(&type_id.0.to_be_bytes());
     k[3..11].copy_from_slice(&entity.to_be_bytes());
     k
+}
+
+/// Single authoritative choke point for entity trash state (`RowHeader.flags` + `TAG_TYPE_LIVE` /
+/// `TAG_TYPE_TRASHED` in `dbs.adj`).
+///
+/// Every transition (`Create`, `BulkLoad`, `Trash`, `Restore`, `Destroy`) routes through this
+/// function so `RowHeader.is_trashed()` and `dbs.adj`'s live/trashed ranges can never diverge.
+fn apply_entity_trash_state<W: KvMut>(
+    txn: &mut W,
+    dbs: &SystemDbs,
+    type_id: TypeId,
+    key: EntityKey,
+    prev_trashed: Option<bool>,
+    next_trashed: Option<bool>,
+    row_to_stamp: Option<&mut PackedRow>,
+) -> Result<()> {
+    if let (Some(row), Some(is_trashed)) = (row_to_stamp, next_trashed) {
+        row.header.flags = make_trashed_flags(is_trashed);
+    }
+    match (prev_trashed, next_trashed) {
+        (None, Some(is_trashed)) => {
+            txn.put(dbs.adj, &type_membership_key(type_id, key, is_trashed), &[])?;
+        }
+        (Some(was_trashed), Some(is_trashed)) if was_trashed != is_trashed => {
+            txn.del(dbs.adj, &type_membership_key(type_id, key, was_trashed))?;
+            txn.put(dbs.adj, &type_membership_key(type_id, key, is_trashed), &[])?;
+        }
+        (Some(_), Some(_)) => {}
+        (Some(was_trashed), None) => {
+            txn.del(dbs.adj, &type_membership_key(type_id, key, was_trashed))?;
+        }
+        (None, None) => {}
+    }
+    Ok(())
 }
 
 fn ref_in_key(target: EntityKey, referrer: EntityKey, fid: FieldId) -> [u8; 19] {
@@ -4518,15 +4582,49 @@ fn write_commit_summary<S: KvStore, V: Vfs>(
     Ok(())
 }
 
-pub fn scan_type_keys<R: KvRead>(txn: &R, dbs: &SystemDbs, type_id: TypeId) -> Result<Vec<EntityKey>> {
-    scan_type_keys_in_range(txn, dbs, type_id, None, None, usize::MAX)
-}
-
-/// Scans `EntityKey`s of `type_id` strictly greater than `after_exclusive` and `<= max_inclusive`,
-/// returning at most `limit` keys in ascending order.
-pub fn scan_type_keys_in_range<R: KvRead>(
+/// Counts entities of `type_id` in O(log N) via `KvRead::count_in` on `TAG_TYPE_LIVE` (and
+/// `TAG_TYPE_TRASHED` when `include_trashed` is `true`). Returns `Ok(None)` on backends without
+/// counted B-trees (LMDB / SimKvStore).
+pub fn count_type_keys<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
+    type_id: TypeId,
+    include_trashed: bool,
+) -> Result<Option<u64>> {
+    fn count_for_tag<R: KvRead>(txn: &R, dbs: &SystemDbs, tag: u8, type_id: TypeId) -> Result<Option<u64>> {
+        let tid_be = type_id.0.to_be_bytes();
+        let lo = [tag, tid_be[0], tid_be[1]];
+        let hi_buf;
+        let hi: &[u8] = match type_id.0.checked_add(1) {
+            Some(next_tid) => {
+                let nbe = next_tid.to_be_bytes();
+                hi_buf = [tag, nbe[0], nbe[1]];
+                &hi_buf
+            }
+            None => {
+                hi_buf = [tag + 1, 0, 0];
+                &hi_buf[..1]
+            }
+        };
+        Ok(txn.count_in(dbs.adj, std::ops::Bound::Included(&lo), std::ops::Bound::Excluded(hi))?)
+    }
+
+    let Some(live) = count_for_tag(txn, dbs, TAG_TYPE_LIVE, type_id)? else {
+        return Ok(None);
+    };
+    if !include_trashed {
+        return Ok(Some(live));
+    }
+    let Some(trashed) = count_for_tag(txn, dbs, TAG_TYPE_TRASHED, type_id)? else {
+        return Ok(None);
+    };
+    Ok(Some(live.saturating_add(trashed)))
+}
+
+fn scan_type_keys_for_tag<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    tag: u8,
     type_id: TypeId,
     after_exclusive: Option<EntityKey>,
     max_inclusive: Option<EntityKey>,
@@ -4536,7 +4634,7 @@ pub fn scan_type_keys_in_range<R: KvRead>(
         return Ok(Vec::new());
     }
     let mut prefix = [0u8; 3];
-    prefix[0] = TAG_TYPE_LIST;
+    prefix[0] = tag;
     prefix[1..3].copy_from_slice(&type_id.0.to_be_bytes());
     let mut start = [0u8; 11];
     start[0..3].copy_from_slice(&prefix);
@@ -4568,10 +4666,81 @@ pub fn scan_type_keys_in_range<R: KvRead>(
     Ok(keys)
 }
 
-/// Returns the highest `EntityKey` currently present for `type_id`, in O(log N).
-pub fn max_type_key<R: KvRead>(txn: &R, dbs: &SystemDbs, type_id: TypeId) -> Result<Option<EntityKey>> {
+/// Scans ONLY live (non-trashed) `EntityKey`s of `type_id` strictly greater than `after_exclusive`
+/// and `<= max_inclusive` in ascending order without touching `dbs.entities`.
+pub fn scan_live_type_keys_in_range<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    type_id: TypeId,
+    after_exclusive: Option<EntityKey>,
+    max_inclusive: Option<EntityKey>,
+    limit: usize,
+) -> Result<Vec<EntityKey>> {
+    scan_type_keys_for_tag(txn, dbs, TAG_TYPE_LIVE, type_id, after_exclusive, max_inclusive, limit)
+}
+
+/// Scans all (live + trashed) `EntityKey`s of `type_id` in ascending order.
+pub fn scan_type_keys<R: KvRead>(txn: &R, dbs: &SystemDbs, type_id: TypeId) -> Result<Vec<EntityKey>> {
+    scan_type_keys_in_range(txn, dbs, type_id, None, None, usize::MAX)
+}
+
+/// Scans all (live + trashed) `EntityKey`s of `type_id` strictly greater than `after_exclusive`
+/// and `<= max_inclusive`, returning at most `limit` keys in ascending order via two-way merge of
+/// `TAG_TYPE_LIVE` and `TAG_TYPE_TRASHED`.
+pub fn scan_type_keys_in_range<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    type_id: TypeId,
+    after_exclusive: Option<EntityKey>,
+    max_inclusive: Option<EntityKey>,
+    limit: usize,
+) -> Result<Vec<EntityKey>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let live = scan_type_keys_for_tag(txn, dbs, TAG_TYPE_LIVE, type_id, after_exclusive, max_inclusive, limit)?;
+    let trashed = scan_type_keys_for_tag(txn, dbs, TAG_TYPE_TRASHED, type_id, after_exclusive, max_inclusive, limit)?;
+    if trashed.is_empty() {
+        return Ok(live);
+    }
+    if live.is_empty() {
+        return Ok(trashed);
+    }
+    let out_cap = live.len().saturating_add(trashed.len()).min(limit);
+    let mut merged = Vec::with_capacity(out_cap);
+    let (mut i, mut j) = (0usize, 0usize);
+    while merged.len() < limit {
+        match (live.get(i), trashed.get(j)) {
+            (Some(&a), Some(&b)) => {
+                if a < b {
+                    merged.push(a);
+                    i += 1;
+                } else if b < a {
+                    merged.push(b);
+                    j += 1;
+                } else {
+                    merged.push(a);
+                    i += 1;
+                    j += 1;
+                }
+            }
+            (Some(&a), None) => {
+                merged.push(a);
+                i += 1;
+            }
+            (None, Some(&b)) => {
+                merged.push(b);
+                j += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    Ok(merged)
+}
+
+fn max_type_key_for_tag<R: KvRead>(txn: &R, dbs: &SystemDbs, tag: u8, type_id: TypeId) -> Result<Option<EntityKey>> {
     let mut prefix = [0u8; 3];
-    prefix[0] = TAG_TYPE_LIST;
+    prefix[0] = tag;
     prefix[1..3].copy_from_slice(&type_id.0.to_be_bytes());
     let mut upper = [0u8; 11];
     upper[0..3].copy_from_slice(&prefix);
@@ -4589,6 +4758,18 @@ pub fn max_type_key<R: KvRead>(txn: &R, dbs: &SystemDbs, type_id: TypeId) -> Res
         return Ok(Some(EntityKey::from_be_bytes(k[3..11].try_into().expect("8"))));
     }
     Ok(None)
+}
+
+/// Returns the highest `EntityKey` currently present for `type_id` across live and trashed ranges, in O(log N).
+pub fn max_type_key<R: KvRead>(txn: &R, dbs: &SystemDbs, type_id: TypeId) -> Result<Option<EntityKey>> {
+    let max_live = max_type_key_for_tag(txn, dbs, TAG_TYPE_LIVE, type_id)?;
+    let max_trashed = max_type_key_for_tag(txn, dbs, TAG_TYPE_TRASHED, type_id)?;
+    Ok(match (max_live, max_trashed) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    })
 }
 
 /// Reads only the un-decompressed `RowHeader` (`type_id`, `ext_id`, `trashed` flags) directly
@@ -5320,11 +5501,23 @@ pub fn check_primary_integrity<R: KvRead>(
                     format!("primary(entities): entity {ek:?} ('{}') missing/mismatched in ext_id", row.header.ext_id),
                 ),
             }
-            if ro.get(dbs.adj, &type_list_key(row.header.type_id, ek))?.is_none() {
+            let is_trashed = row.header.is_trashed();
+            let expected_key = type_membership_key(row.header.type_id, ek, is_trashed);
+            let forbidden_key = type_membership_key(row.header.type_id, ek, !is_trashed);
+            if ro.get(dbs.adj, &expected_key)?.is_none() {
                 push(
                     &mut mismatches,
                     format!(
-                        "primary(entities): entity {ek:?} missing from type_list for type {}",
+                        "primary(entities): entity {ek:?} (trashed={is_trashed}) missing from type_list for type {}",
+                        row.header.type_id.0
+                    ),
+                );
+            }
+            if ro.get(dbs.adj, &forbidden_key)?.is_some() {
+                push(
+                    &mut mismatches,
+                    format!(
+                        "primary(entities): entity {ek:?} (trashed={is_trashed}) also present in opposite type_list for type {}",
                         row.header.type_id.0
                     ),
                 );
@@ -5503,7 +5696,8 @@ pub fn check_primary_integrity<R: KvRead>(
                         }
                     }
                 }
-                Some(TAG_TYPE_LIST) => {
+                Some(tag @ (TAG_TYPE_LIVE | TAG_TYPE_TRASHED)) => {
+                    let expects_trashed = tag == TAG_TYPE_TRASHED;
                     if k.len() != 11 {
                         push(&mut mismatches, format!("primary(adj): corrupt type_list key len {}", k.len()));
                     } else {
@@ -5512,8 +5706,19 @@ pub fn check_primary_integrity<R: KvRead>(
                         match ro.get(dbs.entities, &ek.to_ne_bytes())? {
                             None => push(&mut mismatches, format!("primary(adj): orphan type_list entry {ek:?}")),
                             Some(raw) => match decode_row_header(&raw) {
-                                Ok((hdr, _)) if hdr.type_id == tid => {}
-                                _ => push(&mut mismatches, format!("primary(adj): type_list type mismatch for {ek:?}")),
+                                Ok((hdr, _)) if hdr.type_id == tid && hdr.is_trashed() == expects_trashed => {}
+                                Ok((hdr, _)) => push(
+                                    &mut mismatches,
+                                    format!(
+                                        "primary(adj): type_list mismatch for {ek:?} (row type={:?} trashed={}, tag type={tid:?} trashed={expects_trashed})",
+                                        hdr.type_id,
+                                        hdr.is_trashed(),
+                                    ),
+                                ),
+                                Err(e) => push(
+                                    &mut mismatches,
+                                    format!("primary(adj): corrupt row {ek:?} for type_list: {}", e.message),
+                                ),
                             },
                         }
                     }
@@ -6136,7 +6341,7 @@ mod projected_read_tests {
         assert!(
             check_with(
                 &|t, _, d| {
-                    t.del(d.adj, &type_list_key(TypeId(1), EntityKey(1))).unwrap();
+                    t.del(d.adj, &type_membership_key(TypeId(1), EntityKey(1), false)).unwrap();
                 },
                 16
             )
@@ -6368,7 +6573,7 @@ mod projected_read_tests {
         assert!(
             check_with(
                 &|t, _, d| {
-                    t.put(d.adj, &[TAG_TYPE_LIST, 1], b"").unwrap();
+                    t.put(d.adj, &[TAG_TYPE_LIVE, 1], b"").unwrap();
                 },
                 16
             )
@@ -6378,13 +6583,28 @@ mod projected_read_tests {
         assert!(
             check_with(
                 &|t, _, d| {
-                    t.put(d.adj, &type_list_key(TypeId(1), EntityKey(99)), b"").unwrap();
-                    t.put(d.adj, &type_list_key(TypeId(2), EntityKey(1)), b"").unwrap();
+                    t.put(d.adj, &type_membership_key(TypeId(1), EntityKey(99), false), b"").unwrap();
+                    t.put(d.adj, &type_membership_key(TypeId(2), EntityKey(1), false), b"").unwrap();
                 },
                 16
             )
             .len()
                 >= 2
+        );
+        // Bijection: live entity also placed in `TAG_TYPE_TRASHED` must be flagged by both forward and reverse checks.
+        let dup_mismatches = check_with(
+            &|t, _, d| {
+                t.put(d.adj, &type_membership_key(TypeId(1), EntityKey(1), true), b"").unwrap();
+            },
+            16,
+        );
+        assert!(
+            dup_mismatches.iter().any(|m| m.contains("opposite type_list")),
+            "expected forward opposite-type_list mismatch, got {dup_mismatches:?}"
+        );
+        assert!(
+            dup_mismatches.iter().any(|m| m.contains("primary(adj): type_list mismatch")),
+            "expected reverse type_list mismatch, got {dup_mismatches:?}"
         );
         assert!(
             check_with(
@@ -6402,7 +6622,7 @@ mod projected_read_tests {
         let capped = check_with(
             &|t, _, d| {
                 t.del(d.ext_id, b"a").unwrap();
-                t.del(d.adj, &type_list_key(TypeId(1), EntityKey(1))).unwrap();
+                t.del(d.adj, &type_membership_key(TypeId(1), EntityKey(1), false)).unwrap();
             },
             1,
         );
@@ -6728,5 +6948,247 @@ mod projected_read_tests {
             1,
             "non-native store must execute swap_index_slot_chunked in a single transaction",
         );
+    }
+
+    #[test]
+    fn scan_type_keys_in_range_merges_and_deduplicates_live_and_trashed() {
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x78; 16]));
+        let clock = SimClock::new(1_000);
+        let (eng, _) =
+            Engine::open(store, vfs, clock, std::path::PathBuf::from("/sim-type-merge"), DurabilityMode::Unsafe)
+                .unwrap();
+        let dbs = eng.dbs();
+        let tid = TypeId(7);
+
+        // Write interleaved live and trashed entries, including an overlapping key (`20`)
+        // present in both partitions followed by higher keys so deduplication and both cursor
+        // advances (`i += 1`, `j += 1`) are exercised directly.
+        {
+            let mut w = eng.gate.begin_write().unwrap();
+            for ek in [10u64, 20, 40] {
+                w.put(dbs.adj, &type_membership_key(tid, EntityKey(ek), false), &[]).unwrap();
+            }
+            for ek in [5u64, 20, 30, 50] {
+                w.put(dbs.adj, &type_membership_key(tid, EntityKey(ek), true), &[]).unwrap();
+            }
+            w.commit().unwrap();
+        }
+
+        let ro = eng.gate.begin_read().unwrap();
+        let merged = scan_type_keys_in_range(&ro, &dbs, tid, None, None, 10).unwrap();
+        assert_eq!(
+            merged,
+            vec![EntityKey(5), EntityKey(10), EntityKey(20), EntityKey(30), EntityKey(40), EntityKey(50)]
+        );
+
+        // Also exercise bounded limit and `after_exclusive` / `max_inclusive`.
+        let sliced = scan_type_keys_in_range(&ro, &dbs, tid, Some(EntityKey(10)), Some(EntityKey(40)), 3).unwrap();
+        assert_eq!(sliced, vec![EntityKey(20), EntityKey(30), EntityKey(40)]);
+    }
+
+    #[test]
+    fn count_type_keys_handles_boundary_type_ids_and_adjacent_tags() {
+        /// Thin `KvRead` wrapper that implements `count_in` via exact range scan.
+        struct CountedRead<R>(R);
+
+        impl<R: KvRead> KvRead for CountedRead<R> {
+            type Cursor<'c>
+                = R::Cursor<'c>
+            where
+                Self: 'c;
+
+            fn get(
+                &self,
+                db: SubDbHandle,
+                key: &[u8],
+            ) -> std::result::Result<Option<std::borrow::Cow<'_, [u8]>>, StorageError> {
+                self.0.get(db, key)
+            }
+            fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
+                self.0.cursor(db)
+            }
+            fn txnid(&self) -> u64 {
+                self.0.txnid()
+            }
+            fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
+                self.0.entries(db)
+            }
+            fn open_subdb_existing(
+                &self,
+                name: &str,
+                flags: DbFlags,
+            ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+                self.0.open_subdb_existing(name, flags)
+            }
+            fn count_in(
+                &self,
+                db: SubDbHandle,
+                lower: std::ops::Bound<&[u8]>,
+                upper: std::ops::Bound<&[u8]>,
+            ) -> std::result::Result<Option<u64>, StorageError> {
+                let mut cur = self.0.cursor(db)?;
+                let mut entry = match lower {
+                    std::ops::Bound::Unbounded => cur.first()?,
+                    std::ops::Bound::Included(k) => cur.seek_ge(k)?,
+                    std::ops::Bound::Excluded(k) => {
+                        let e = cur.seek_ge(k)?;
+                        if e.as_ref().is_some_and(|(ek, _)| ek.as_ref() == k) { cur.next()? } else { e }
+                    }
+                };
+                let mut n = 0u64;
+                while let Some((k, _)) = entry {
+                    let in_hi = match upper {
+                        std::ops::Bound::Unbounded => true,
+                        std::ops::Bound::Included(hi) => k.as_ref() <= hi,
+                        std::ops::Bound::Excluded(hi) => k.as_ref() < hi,
+                    };
+                    if !in_hi {
+                        break;
+                    }
+                    n += 1;
+                    entry = cur.next()?;
+                }
+                Ok(Some(n))
+            }
+        }
+
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x79; 16]));
+        let clock = SimClock::new(1_000);
+        let (eng, _) =
+            Engine::open(store, vfs, clock, std::path::PathBuf::from("/sim-type-count-bounds"), DurabilityMode::Unsafe)
+                .unwrap();
+        let dbs = eng.dbs();
+        let tid_min = TypeId(0);
+        let tid_max = TypeId(u16::MAX);
+        let tid_empty = TypeId(42);
+        let tid_trashed_only = TypeId(99);
+
+        {
+            let mut w = eng.gate.begin_write().unwrap();
+            // TypeId(0): 2 live, 1 trashed.
+            w.put(dbs.adj, &type_membership_key(tid_min, EntityKey(1), false), &[]).unwrap();
+            w.put(dbs.adj, &type_membership_key(tid_min, EntityKey(2), false), &[]).unwrap();
+            w.put(dbs.adj, &type_membership_key(tid_min, EntityKey(3), true), &[]).unwrap();
+            // TypeId(u16::MAX): 3 live, 2 trashed (tests `checked_add(1) == None` upper bound `[tag + 1]`).
+            for ek in [10u64, 11, 12] {
+                w.put(dbs.adj, &type_membership_key(tid_max, EntityKey(ek), false), &[]).unwrap();
+            }
+            for ek in [20u64, 21] {
+                w.put(dbs.adj, &type_membership_key(tid_max, EntityKey(ek), true), &[]).unwrap();
+            }
+            // Trashed-only type: 0 live, 2 trashed.
+            w.put(dbs.adj, &type_membership_key(tid_trashed_only, EntityKey(30), true), &[]).unwrap();
+            w.put(dbs.adj, &type_membership_key(tid_trashed_only, EntityKey(31), true), &[]).unwrap();
+            // Sentinel key at tag `TAG_TYPE_TRASHED + 1` to ensure TypeId(u16::MAX) trashed bound stops cleanly.
+            w.put(dbs.adj, &[TAG_TYPE_TRASHED + 1, 0, 0], &[]).unwrap();
+            w.commit().unwrap();
+        }
+
+        let ro = CountedRead(eng.gate.begin_read().unwrap());
+        assert_eq!(count_type_keys(&ro, &dbs, tid_min, false).unwrap(), Some(2));
+        assert_eq!(count_type_keys(&ro, &dbs, tid_min, true).unwrap(), Some(3));
+        assert_eq!(count_type_keys(&ro, &dbs, tid_max, false).unwrap(), Some(3));
+        assert_eq!(count_type_keys(&ro, &dbs, tid_max, true).unwrap(), Some(5));
+        assert_eq!(count_type_keys(&ro, &dbs, tid_empty, false).unwrap(), Some(0));
+        assert_eq!(count_type_keys(&ro, &dbs, tid_empty, true).unwrap(), Some(0));
+        assert_eq!(count_type_keys(&ro, &dbs, tid_trashed_only, false).unwrap(), Some(0));
+        assert_eq!(count_type_keys(&ro, &dbs, tid_trashed_only, true).unwrap(), Some(2));
+
+        // Kill mutant `merged.len() < limit` -> `<=` in `scan_type_keys_in_range`.
+        assert_eq!(
+            scan_type_keys_in_range(&ro, &dbs, tid_min, None, None, 2).unwrap(),
+            vec![EntityKey(1), EntityKey(2)]
+        );
+        assert_eq!(
+            scan_type_keys_in_range(&ro, &dbs, tid_max, None, None, 4).unwrap(),
+            vec![EntityKey(10), EntityKey(11), EntityKey(12), EntityKey(20)]
+        );
+        drop(ro);
+
+        // Kill mutants on `was_trashed != is_trashed` (`true` and `false`) in `apply_entity_trash_state`.
+        struct WriteCountTxn<'a, W> {
+            inner: &'a mut W,
+            puts: usize,
+            dels: usize,
+        }
+        impl<W: KvRead> KvRead for WriteCountTxn<'_, W> {
+            type Cursor<'a>
+                = W::Cursor<'a>
+            where
+                Self: 'a;
+            fn get(
+                &self,
+                db: SubDbHandle,
+                key: &[u8],
+            ) -> std::result::Result<Option<elmdb_storage::KvBytes<'_>>, StorageError> {
+                self.inner.get(db, key)
+            }
+            fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
+                self.inner.cursor(db)
+            }
+            fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
+                self.inner.entries(db)
+            }
+            fn txnid(&self) -> u64 {
+                self.inner.txnid()
+            }
+            fn open_subdb_existing(
+                &self,
+                name: &str,
+                flags: DbFlags,
+            ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+                self.inner.open_subdb_existing(name, flags)
+            }
+        }
+        impl<W: KvMut> KvMut for WriteCountTxn<'_, W> {
+            fn open_subdb(&mut self, name: &str, flags: DbFlags) -> std::result::Result<SubDbHandle, StorageError> {
+                self.inner.open_subdb(name, flags)
+            }
+            fn put(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> std::result::Result<(), StorageError> {
+                self.puts += 1;
+                self.inner.put(db, key, val)
+            }
+            fn put_no_overwrite(
+                &mut self,
+                db: SubDbHandle,
+                key: &[u8],
+                val: &[u8],
+            ) -> std::result::Result<bool, StorageError> {
+                self.puts += 1;
+                self.inner.put_no_overwrite(db, key, val)
+            }
+            fn del(&mut self, db: SubDbHandle, key: &[u8]) -> std::result::Result<bool, StorageError> {
+                self.dels += 1;
+                self.inner.del(db, key)
+            }
+            fn truncate(&mut self, db: SubDbHandle) -> std::result::Result<(), StorageError> {
+                self.inner.truncate(db)
+            }
+        }
+
+        let mut w = eng.gate.begin_write().unwrap();
+        let mut cw = WriteCountTxn { inner: &mut w, puts: 0, dels: 0 };
+        apply_entity_trash_state(&mut cw, &dbs, TypeId(7), EntityKey(100), None, Some(false), None).unwrap();
+        assert_eq!((cw.puts, cw.dels), (1, 0), "create live writes 1 key");
+
+        cw.puts = 0;
+        cw.dels = 0;
+        apply_entity_trash_state(&mut cw, &dbs, TypeId(7), EntityKey(100), Some(false), Some(false), None).unwrap();
+        assert_eq!((cw.puts, cw.dels), (0, 0), "unchanged trash state must not rewrite membership key");
+
+        cw.puts = 0;
+        cw.dels = 0;
+        apply_entity_trash_state(&mut cw, &dbs, TypeId(7), EntityKey(100), Some(false), Some(true), None).unwrap();
+        assert_eq!((cw.puts, cw.dels), (1, 1), "live -> trashed must delete old key and insert new key");
+        assert!(cw.get(dbs.adj, &type_membership_key(TypeId(7), EntityKey(100), false)).unwrap().is_none());
+        assert!(cw.get(dbs.adj, &type_membership_key(TypeId(7), EntityKey(100), true)).unwrap().is_some());
+
+        cw.puts = 0;
+        cw.dels = 0;
+        apply_entity_trash_state(&mut cw, &dbs, TypeId(7), EntityKey(100), Some(true), None, None).unwrap();
+        assert_eq!((cw.puts, cw.dels), (0, 1), "destroy trashed must delete membership key");
+        w.commit().unwrap();
     }
 }
