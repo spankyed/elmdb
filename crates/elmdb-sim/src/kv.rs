@@ -1014,6 +1014,7 @@ impl Drop for SimRwTxn {
 
 impl KvStore for SimKvStore {
     type RoTxn<'a> = SimRoTxn;
+    type DirectRoTxn<'a> = SimRoTxn;
     type RwTxn<'a> = SimRwTxn;
     type OwnedRwTxn = SimRwTxn;
     type MapReadGuard = OrderedArcReadGuard<()>;
@@ -1040,6 +1041,15 @@ impl KvStore for SimKvStore {
         let snapshot = inner.read_page_visible(meta);
         *inner.active_readers.entry(meta.txnid).or_insert(0) += 1;
         Ok(SimRoTxn { inner: Arc::clone(&self.inner), snapshot, txnid: meta.txnid, _map_guard: map_guard })
+    }
+
+    fn with_read<R, E, F>(&self, f: F) -> Result<R, E>
+    where
+        E: From<StorageError>,
+        F: for<'a> FnOnce(&Self::DirectRoTxn<'a>) -> Result<R, E>,
+    {
+        let ro = self.begin_read()?;
+        f(&ro)
     }
 
     fn begin_write(&self, map_guard: Self::MapReadGuard) -> Result<Self::RwTxn<'_>, StorageError> {

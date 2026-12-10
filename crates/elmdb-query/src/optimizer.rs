@@ -10,10 +10,109 @@ use elmdb_projections::{
     trigram,
     value::{self, TrailingBound},
 };
-use elmdb_storage::KvRead;
-use elmdb_wire::{CanonicalValue, Result, compare_numeric};
+use elmdb_storage::locks::sync::RwLock;
+use elmdb_storage::{DbFlags, KvRead, LockScopeId, SubDbHandle};
+use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode, Result, compare_numeric};
 use regex_syntax::hir::{Hir, HirKind};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+
+/// Snapshot-immutable cache of `meta["maint_seq"]`, per-index `BuildState::Ready`, order-index
+/// collator stamp checks, and opened index `SubDbHandle`s for a single read-only `(scope, txnid,
+/// schema_epoch)` snapshot.
+pub(crate) struct SnapshotMetaCache {
+    scope: LockScopeId,
+    txnid: u64,
+    schema_epoch: u64,
+    maint_seq: u64,
+    ready: RwLock<FxHashMap<IndexId, bool>>,
+    order_stamps: RwLock<FxHashMap<IndexId, bool>>,
+    handles: RwLock<FxHashMap<IndexId, Option<SubDbHandle>>>,
+}
+
+impl SnapshotMetaCache {
+    pub(crate) fn new(scope: LockScopeId, txnid: u64, schema_epoch: u64, maint_seq: u64) -> Self {
+        Self {
+            scope,
+            txnid,
+            schema_epoch,
+            maint_seq,
+            ready: RwLock::new(FxHashMap::default()),
+            order_stamps: RwLock::new(FxHashMap::default()),
+            handles: RwLock::new(FxHashMap::default()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn matches(&self, scope: LockScopeId, txnid: u64, schema_epoch: u64) -> bool {
+        self.scope == scope && self.txnid == txnid && self.schema_epoch == schema_epoch
+    }
+
+    #[inline]
+    pub(crate) fn maint_seq(&self) -> u64 {
+        self.maint_seq
+    }
+
+    pub(crate) fn is_index_ready<R: KvRead>(&self, txn: &R, dbs: &SystemDbs, index_id: IndexId) -> Result<bool> {
+        if let Some(&v) = self.ready.read().unwrap_or_else(|e| e.into_inner()).get(&index_id) {
+            return Ok(v);
+        }
+        let v = is_index_ready(txn, dbs, index_id)?;
+        self.ready.write().unwrap_or_else(|e| e.into_inner()).insert(index_id, v);
+        Ok(v)
+    }
+
+    pub(crate) fn open_index_ro<R: KvRead>(
+        &self,
+        txn: &R,
+        schema: &CompiledSchema,
+        index_id: IndexId,
+    ) -> Result<Option<SubDbHandle>> {
+        if let Some(&h) = self.handles.read().unwrap_or_else(|e| e.into_inner()).get(&index_id) {
+            return Ok(h);
+        }
+        let def = schema
+            .index_by_id(index_id)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0)))?;
+        let h = txn.open_subdb_existing(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+        self.handles.write().unwrap_or_else(|e| e.into_inner()).insert(index_id, h);
+        Ok(h)
+    }
+
+    pub(crate) fn order_index_stamp_matches<R: KvRead>(
+        &self,
+        txn: &R,
+        schema: &CompiledSchema,
+        collators: &elmdb_projections::CollatorCache,
+        def: &IndexDef,
+        locale: &str,
+    ) -> Result<bool> {
+        if let Some(&ok) = self.order_stamps.read().unwrap_or_else(|e| e.into_inner()).get(&def.id) {
+            return Ok(ok);
+        }
+        let Some(db) = self.open_index_ro(txn, schema, def.id)? else {
+            self.order_stamps.write().unwrap_or_else(|e| e.into_inner()).insert(def.id, false);
+            return Ok(false);
+        };
+        let cached = collators.get_or_build(locale)?;
+        let ok = elmdb_projections::order::stamp_matches(txn, db, &cached)?;
+        self.order_stamps.write().unwrap_or_else(|e| e.into_inner()).insert(def.id, ok);
+        Ok(ok)
+    }
+}
+
+#[inline]
+pub(crate) fn is_index_ready_cached<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    meta: Option<&SnapshotMetaCache>,
+    index_id: IndexId,
+) -> Result<bool> {
+    match meta {
+        Some(m) => m.is_index_ready(txn, dbs, index_id),
+        None => is_index_ready(txn, dbs, index_id),
+    }
+}
 
 use crate::cache::{
     CachedStrategy, OrderPlan, PlanCache, PlanShapeKey, TOP_K_HEAP_THRESHOLD, is_indexable_field_cursor,
@@ -49,6 +148,17 @@ pub fn find_ready_value_index<'a, R: KvRead>(
     type_id: TypeId,
     field: FieldId,
 ) -> Result<Option<&'a IndexDef>> {
+    find_ready_value_index_with_meta(txn, dbs, None, schema, type_id, field)
+}
+
+pub(crate) fn find_ready_value_index_with_meta<'a, R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    meta: Option<&SnapshotMetaCache>,
+    schema: &'a CompiledSchema,
+    type_id: TypeId,
+    field: FieldId,
+) -> Result<Option<&'a IndexDef>> {
     let mut fallback = None;
     for def in &schema.indexes {
         if def.type_id != type_id {
@@ -56,7 +166,7 @@ pub fn find_ready_value_index<'a, R: KvRead>(
         }
         if let IndexKind::Value { fields, .. } = &def.kind
             && fields.first() == Some(&field)
-            && is_index_ready(txn, dbs, def.id)?
+            && is_index_ready_cached(txn, dbs, meta, def.id)?
         {
             if fields.len() == 1 {
                 return Ok(Some(def));
@@ -268,6 +378,7 @@ pub(crate) fn match_compound_value_index_def(
 fn find_best_compound_value_index_tracked<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
+    meta: Option<&SnapshotMetaCache>,
     schema: &CompiledSchema,
     type_id: TypeId,
     conjuncts: &[FilterExpr],
@@ -287,7 +398,7 @@ fn find_best_compound_value_index_tracked<R: KvRead>(
                 continue;
             }
             CompoundMatchOutcome::Matched(score, candidate) => {
-                if !is_index_ready(txn, dbs, def.id)? {
+                if !is_index_ready_cached(txn, dbs, meta, def.id)? {
                     continue;
                 }
                 if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
@@ -310,7 +421,19 @@ pub fn find_best_compound_value_index<R: KvRead>(
     conjuncts: &[FilterExpr],
     order_field: Option<FieldId>,
 ) -> Result<Option<CompoundIndexMatch>> {
-    Ok(find_best_compound_value_index_tracked(txn, dbs, schema, type_id, conjuncts, order_field)?.0)
+    find_best_compound_value_index_with_meta(txn, dbs, None, schema, type_id, conjuncts, order_field)
+}
+
+pub(crate) fn find_best_compound_value_index_with_meta<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    meta: Option<&SnapshotMetaCache>,
+    schema: &CompiledSchema,
+    type_id: TypeId,
+    conjuncts: &[FilterExpr],
+    order_field: Option<FieldId>,
+) -> Result<Option<CompoundIndexMatch>> {
+    Ok(find_best_compound_value_index_tracked(txn, dbs, meta, schema, type_id, conjuncts, order_field)?.0)
 }
 
 /// Finds a ready `Order` index on `(type_id, field, locale)` whose persisted ICU collator stamp
@@ -324,6 +447,20 @@ pub fn find_ready_order_index<'a, R: KvRead>(
     field: FieldId,
     locale: &str,
 ) -> Result<Option<&'a IndexDef>> {
+    find_ready_order_index_with_meta(txn, dbs, None, schema, collators, type_id, field, locale)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn find_ready_order_index_with_meta<'a, R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    meta: Option<&SnapshotMetaCache>,
+    schema: &'a CompiledSchema,
+    collators: &elmdb_projections::CollatorCache,
+    type_id: TypeId,
+    field: FieldId,
+    locale: &str,
+) -> Result<Option<&'a IndexDef>> {
     for def in &schema.indexes {
         if def.type_id != type_id {
             continue;
@@ -331,8 +468,8 @@ pub fn find_ready_order_index<'a, R: KvRead>(
         if let IndexKind::Order { field: f, locale: loc } = &def.kind
             && *f == field
             && loc == locale
-            && is_index_ready(txn, dbs, def.id)?
-            && order_index_stamp_matches(txn, collators, def, loc)?
+            && is_index_ready_cached(txn, dbs, meta, def.id)?
+            && order_index_stamp_matches_cached(txn, schema, collators, meta, def, loc)?
         {
             return Ok(Some(def));
         }
@@ -340,12 +477,17 @@ pub fn find_ready_order_index<'a, R: KvRead>(
     Ok(None)
 }
 
-fn order_index_stamp_matches<R: KvRead>(
+fn order_index_stamp_matches_cached<R: KvRead>(
     txn: &R,
+    schema: &CompiledSchema,
     collators: &elmdb_projections::CollatorCache,
+    meta: Option<&SnapshotMetaCache>,
     def: &IndexDef,
     locale: &str,
 ) -> Result<bool> {
+    if let Some(m) = meta {
+        return m.order_index_stamp_matches(txn, schema, collators, def, locale);
+    }
     let Some(db) = txn.open_subdb_existing(&def.subdb_slot().name(), elmdb_storage::DbFlags::DEFAULT)? else {
         return Ok(false);
     };
@@ -361,13 +503,24 @@ pub fn find_ready_trigram_index<'a, R: KvRead>(
     type_id: TypeId,
     field: FieldId,
 ) -> Result<Option<&'a IndexDef>> {
+    find_ready_trigram_index_with_meta(txn, dbs, None, schema, type_id, field)
+}
+
+pub(crate) fn find_ready_trigram_index_with_meta<'a, R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    meta: Option<&SnapshotMetaCache>,
+    schema: &'a CompiledSchema,
+    type_id: TypeId,
+    field: FieldId,
+) -> Result<Option<&'a IndexDef>> {
     for def in &schema.indexes {
         if def.type_id != type_id {
             continue;
         }
         if let IndexKind::Trigram { fields } = &def.kind
             && fields.contains(&field)
-            && is_index_ready(txn, dbs, def.id)?
+            && is_index_ready_cached(txn, dbs, meta, def.id)?
         {
             return Ok(Some(def));
         }
@@ -604,31 +757,47 @@ pub fn optimize_plan<R: KvRead>(
     plan: &LogicalPlan,
     cache: Option<&PlanCache>,
 ) -> Result<(CachedStrategy, bool)> {
-    let maint_seq = read_maint_seq(txn, dbs)?;
+    optimize_plan_with_meta(txn, dbs, None, schema, collators, plan, cache)
+}
+
+pub(crate) fn optimize_plan_with_meta<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    meta: Option<&SnapshotMetaCache>,
+    schema: &CompiledSchema,
+    collators: &elmdb_projections::CollatorCache,
+    plan: &LogicalPlan,
+    cache: Option<&PlanCache>,
+) -> Result<(CachedStrategy, bool)> {
+    let maint_seq = match meta {
+        Some(m) => m.maint_seq(),
+        None => read_maint_seq(txn, dbs)?,
+    };
     let shape_key = PlanShapeKey::from_plan(schema.epoch, maint_seq, plan);
     if let Some(c) = cache
         && let Some(hit) = c.get(&shape_key)
     {
         // Verify any cached index is still Ready (and stamp-valid for Order indexes).
-        let valid = hit.chosen_index.is_none_or(|id| is_index_ready(txn, dbs, id).unwrap_or(false))
+        let valid = hit.chosen_index.is_none_or(|id| is_index_ready_cached(txn, dbs, meta, id).unwrap_or(false))
             && hit.order_index_id().is_none_or(|id| {
-                if !is_index_ready(txn, dbs, id).unwrap_or(false) {
+                if !is_index_ready_cached(txn, dbs, meta, id).unwrap_or(false) {
                     return false;
                 }
                 if let Some(def) = schema.index_by_id(id)
                     && let IndexKind::Order { locale, .. } = &def.kind
                 {
-                    return order_index_stamp_matches(txn, collators, def, locale).unwrap_or(false);
+                    return order_index_stamp_matches_cached(txn, schema, collators, meta, def, locale)
+                        .unwrap_or(false);
                 }
                 true
             })
-            && hit.use_trigram_index.is_none_or(|id| is_index_ready(txn, dbs, id).unwrap_or(false));
+            && hit.use_trigram_index.is_none_or(|id| is_index_ready_cached(txn, dbs, meta, id).unwrap_or(false));
         if valid {
             return Ok((hit, true));
         }
     }
 
-    let (strategy, any_not_ready) = compute_strategy(txn, dbs, schema, collators, &plan.root)?;
+    let (strategy, any_not_ready) = compute_strategy(txn, dbs, meta, schema, collators, &plan.root)?;
     if let Some(c) = cache
         && !any_not_ready
     {
@@ -640,17 +809,18 @@ pub fn optimize_plan<R: KvRead>(
 fn any_index_not_ready_for_type<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
+    meta: Option<&SnapshotMetaCache>,
     schema: &CompiledSchema,
     collators: &elmdb_projections::CollatorCache,
     type_id: TypeId,
 ) -> Result<bool> {
     for idx in &schema.indexes {
         if idx.type_id == type_id {
-            if !is_index_ready(txn, dbs, idx.id)? {
+            if !is_index_ready_cached(txn, dbs, meta, idx.id)? {
                 return Ok(true);
             }
             if let IndexKind::Order { locale, .. } = &idx.kind
-                && !order_index_stamp_matches(txn, collators, idx, locale)?
+                && !order_index_stamp_matches_cached(txn, schema, collators, meta, idx, locale)?
             {
                 return Ok(true);
             }
@@ -665,6 +835,7 @@ fn any_index_not_ready_for_type<R: KvRead>(
 pub(crate) fn plan_order_slice<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
+    meta: Option<&SnapshotMetaCache>,
     schema: &CompiledSchema,
     collators: &elmdb_projections::CollatorCache,
     input: &LogicalNode,
@@ -685,14 +856,15 @@ pub(crate) fn plan_order_slice<R: KvRead>(
     {
         if let Some(loc) = locale {
             if after.is_none()
-                && let Some(idx) = find_ready_order_index(txn, dbs, schema, collators, *type_id, *field, loc)?
+                && let Some(idx) =
+                    find_ready_order_index_with_meta(txn, dbs, meta, schema, collators, *type_id, *field, loc)?
             {
                 return Ok((OrderPlan::OrderIndex(idx.id), None, false));
             }
         } else {
             let supports_value_order = after.is_none() || is_indexable_field_cursor(after);
             if supports_value_order
-                && let Some(idx) = find_ready_value_index(txn, dbs, schema, *type_id, *field)?
+                && let Some(idx) = find_ready_value_index_with_meta(txn, dbs, meta, schema, *type_id, *field)?
                 && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
             {
                 let plan =
@@ -714,7 +886,7 @@ pub(crate) fn plan_order_slice<R: KvRead>(
         let mut conjuncts = Vec::new();
         flatten_and(expr, &mut conjuncts);
         let (matched, overflow) =
-            find_best_compound_value_index_tracked(txn, dbs, schema, *type_id, &conjuncts, Some(*field))?;
+            find_best_compound_value_index_tracked(txn, dbs, meta, schema, *type_id, &conjuncts, Some(*field))?;
         compound_overflow = overflow;
         if let Some(m) = matched {
             if m.order_aligned {
@@ -746,6 +918,7 @@ pub(crate) fn plan_order_slice<R: KvRead>(
 fn compute_strategy<R: KvRead>(
     txn: &R,
     dbs: &SystemDbs,
+    meta: Option<&SnapshotMetaCache>,
     schema: &CompiledSchema,
     collators: &elmdb_projections::CollatorCache,
     root: &LogicalNode,
@@ -756,10 +929,10 @@ fn compute_strategy<R: KvRead>(
         && let LogicalNode::Filter { input: src, expr: FilterExpr::Eq(field, val) } = input.as_ref()
         && value::is_single_value_indexable(val)
         && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = src.as_ref()
-        && let Some(idx) = find_ready_value_index(txn, dbs, schema, *type_id, *field)?
+        && let Some(idx) = find_ready_value_index_with_meta(txn, dbs, meta, schema, *type_id, *field)?
         && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
     {
-        let any_not_ready = any_index_not_ready_for_type(txn, dbs, schema, collators, *type_id)?;
+        let any_not_ready = any_index_not_ready_for_type(txn, dbs, meta, schema, collators, *type_id)?;
         return Ok((
             CachedStrategy {
                 access_label: format!("O1CountPushdown({})", idx.name),
@@ -807,7 +980,7 @@ fn compute_strategy<R: KvRead>(
             LogicalNode::OrderSlice { input, order, after, limit } => {
                 if order_plan.is_none() {
                     let (op, comp_match, overflow) =
-                        plan_order_slice(txn, dbs, schema, collators, input, order, after.as_ref(), *limit)?;
+                        plan_order_slice(txn, dbs, meta, schema, collators, input, order, after.as_ref(), *limit)?;
                     order_plan = Some(op);
                     compound_overflow |= overflow;
                     if let Some(m) = comp_match {
@@ -828,7 +1001,7 @@ fn compute_strategy<R: KvRead>(
                     flatten_and(expr, &mut conjuncts);
                     if chosen_index.is_none() {
                         let (matched, overflow) =
-                            find_best_compound_value_index_tracked(txn, dbs, schema, tid, &conjuncts, None)?;
+                            find_best_compound_value_index_tracked(txn, dbs, meta, schema, tid, &conjuncts, None)?;
                         compound_overflow |= overflow;
                         if let Some(m) = matched {
                             chosen_index = Some(m.index_id);
@@ -842,7 +1015,8 @@ fn compute_strategy<R: KvRead>(
                             | FilterExpr::Range { field: f, .. }
                             | FilterExpr::StartsWith(f, _) => {
                                 if chosen_index.is_none()
-                                    && let Some(idx) = find_ready_value_index(txn, dbs, schema, tid, *f)?
+                                    && let Some(idx) =
+                                        find_ready_value_index_with_meta(txn, dbs, meta, schema, tid, *f)?
                                 {
                                     chosen_index = Some(idx.id);
                                     access_label = format!("ValueIndex({})", idx.name);
@@ -850,7 +1024,8 @@ fn compute_strategy<R: KvRead>(
                             }
                             FilterExpr::Contains(f, _) | FilterExpr::Regex(f, _) => {
                                 if use_trigram_index.is_none()
-                                    && let Some(idx) = find_ready_trigram_index(txn, dbs, schema, tid, *f)?
+                                    && let Some(idx) =
+                                        find_ready_trigram_index_with_meta(txn, dbs, meta, schema, tid, *f)?
                                 {
                                     use_trigram_index = Some(idx.id);
                                     if chosen_index.is_none() {
@@ -874,7 +1049,7 @@ fn compute_strategy<R: KvRead>(
     }
 
     let any_not_ready = match base_type {
-        Some(tid) => any_index_not_ready_for_type(txn, dbs, schema, collators, tid)?,
+        Some(tid) => any_index_not_ready_for_type(txn, dbs, meta, schema, collators, tid)?,
         None => false,
     };
     Ok((

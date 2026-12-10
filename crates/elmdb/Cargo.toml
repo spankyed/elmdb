@@ -12,6 +12,7 @@ default = []
 codegen = ["dep:ts-rs", "dep:schemars"]
 diagnostics = ["dep:tracing"]
 failpoints = ["elmdb-storage/failpoints", "elmdb-lmdb/failpoints"]
+op-counts = ["elmdb-hardwood/op-counts"]
 
 [dependencies]
 elmdb-storage.workspace = true

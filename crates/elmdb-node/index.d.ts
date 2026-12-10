@@ -43,6 +43,11 @@ export declare class Database {
   /** Executes an atomic `elmdb-wire` binary batch directly (single FFI crossing, zero MsgPack/JSON). */
   executeWireBatch(payload: Uint8Array): BatchResult
   /**
+   * Runs a strictly-synchronous read-only callback against ONE pinned MVCC snapshot with zero
+   * writer-thread hops (works on both writable and `readOnly: true` databases).
+   */
+  read(callback: () => unknown): unknown
+  /**
    * Executes a strictly-synchronous callback inside a write transaction (or native LMDB savepoint when nested).
    *
    * - Reads (`get`, `getEdges`, `query`, `getCounter`) and writes (`executeWireBatch`, `nextCounter`, `setCounter`)
@@ -50,6 +55,7 @@ export declare class Database {
    * - Throwing rolls back this transaction (or nested savepoint only, preserving outer writes).
    * - Returning a Promise or thenable aborts immediately with `ASYNC_CALLBACK_FORBIDDEN`.
    * - `beforeCommit` hooks run once on the outermost commit unless `{ runBeforeCommit: false }`.
+   * - Pass `{ readOnly: true }` to share ONE zero-hop pinned snapshot across all reads in the callback.
    */
   transact(callback: () => unknown, options?: TransactOptions | undefined | null): unknown
   /**
@@ -57,7 +63,7 @@ export declare class Database {
    * and returns a deterministic post-commit receipt `{ value, seq, readSeq, durable }`.
    */
   transactWithReceipt(callback: () => unknown, options?: TransactOptions | undefined | null): { readonly value: unknown; readonly seq: number | null; readonly readSeq: number; readonly durable: boolean }
-  /** Returns `true` when currently inside an active `transact()` or `beforeCommit` unit on this handle. */
+  /** Returns `true` when currently inside an active `transact()`, `read()`, or `beforeCommit` unit on this handle. */
   inUnit(): boolean
   /** Returns the newest committed sequence number in O(1) without computing full `DatabaseStats`. */
   lastCommit(): number
@@ -182,6 +188,11 @@ export interface OpenOptions {
 export interface TransactOptions {
   /** Whether registered `beforeCommit` hooks run when the outermost transaction commits (default `true`). */
   runBeforeCommit?: boolean
+  /**
+   * When `true`, runs against ONE zero-hop pinned read-only snapshot (`Database::read_scoped`)
+   * without opening a write unit or hopping to the writer thread (default `false`).
+   */
+  readOnly?: boolean
 }
 
 /** Watch throttling & delivery mode policy for `registerWatch`. */

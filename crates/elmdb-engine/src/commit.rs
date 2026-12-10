@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use elmdb_storage::locks::sync::{AtomicU64, Ordering};
 use elmdb_storage::{
     Clock, CommitReceipt, DbFlags, DurabilityGate, DurabilityMode, GatedWriteTxn, KvCursor, KvMut, KvRead, KvStore,
-    MetaLock, RecoveryReport, SchemaEpochLock, StorageError, SubDbHandle, SubDbPool, Vfs,
+    LockScopeId, MetaLock, RecoveryReport, SchemaEpochLock, StorageError, SubDbHandle, SubDbPool, Vfs,
 };
 use elmdb_wire::{
     CanonicalValue, CommitReturnFlags, ElmdbError, EntityTarget, ErrorCode, Result, WireOp, decode_batch,
@@ -262,6 +263,9 @@ pub struct Engine<S: KvStore, V: Vfs, C: Clock> {
 
 struct SchemaState {
     schema: Arc<CompiledSchema>,
+    /// Exact snapshot `txnid` last verified to match `schema.epoch` on native-durability stores.
+    /// Re-allocated fresh on every `schema` transition so an old reader can never match a new epoch.
+    verified_seq: Arc<AtomicU64>,
     pool: SubDbPool,
 }
 
@@ -606,7 +610,10 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             gate: Arc::new(gate),
             clock,
             dbs,
-            schema_state: SchemaEpochLock::new_in_scope(lock_scope, SchemaState { schema: Arc::new(schema), pool }),
+            schema_state: SchemaEpochLock::new_in_scope(
+                lock_scope,
+                SchemaState { schema: Arc::new(schema), verified_seq: Arc::new(AtomicU64::new(0)), pool },
+            ),
             hooks: MetaLock::new_in_scope(lock_scope, HookRegistry::default()),
             projections,
         };
@@ -615,6 +622,10 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
 
     pub fn dbs(&self) -> SystemDbs {
         self.dbs
+    }
+
+    pub fn store_lock_scope_id(&self) -> LockScopeId {
+        self.gate.store().lock_scope_id()
     }
 
     /// Transfers all registered Rust `beforeCommit` hooks from `old` into `self` during an
@@ -908,7 +919,18 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         let mut state = self.schema_state.write();
         if schema.epoch > state.schema.epoch {
             state.schema = schema;
+            state.verified_seq = Arc::new(AtomicU64::new(0));
             state.pool = pool;
+        }
+    }
+
+    fn record_verified_schema_seq(&self, schema_epoch: u64, txnid: u64) {
+        if !self.gate.store().has_native_durability() || txnid == 0 {
+            return;
+        }
+        let state = self.schema_state.read();
+        if state.schema.epoch == schema_epoch {
+            state.verified_seq.store(txnid, Ordering::Release);
         }
     }
 
@@ -944,6 +966,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             let slot_refs: Vec<(&str, DbFlags)> = slot_names.iter().map(|s| (s.as_str(), DbFlags::DEFAULT)).collect();
             self.gate.ensure_subdbs_open(&slot_refs)?;
             state.schema = Arc::new(schema);
+            state.verified_seq = Arc::new(AtomicU64::new(0));
             state.pool = pool;
             // Loop to re-acquire the write txn and verify no concurrent process advanced `disk_epoch` again.
         }
@@ -1431,6 +1454,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             let slot_refs: Vec<(&str, DbFlags)> = slot_names.iter().map(|s| (s.as_str(), DbFlags::DEFAULT)).collect();
             self.gate.ensure_subdbs_open(&slot_refs)?;
             state.schema = Arc::new(schema);
+            state.verified_seq = Arc::new(AtomicU64::new(0));
             state.pool = pool;
         }
     }
@@ -2113,8 +2137,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
 
     /// Reads the current value of named counter `name` (`0` if never incremented).
     pub fn get_counter(&self, name: &str) -> Result<u64> {
-        let ro = self.gate.begin_read()?;
-        get_counter_in_txn(&ro, &self.dbs, name)
+        self.gate.with_read(|ro| get_counter_in_txn(ro, &self.dbs, name))
     }
 
     /// Sets named transactional counter `name` to `value`.
@@ -2129,84 +2152,149 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
 
     /// Lists all named counters (for lossless `dump()`).
     pub fn list_counters(&self) -> Result<BTreeMap<String, u64>> {
-        let ro = self.gate.begin_read()?;
-        list_counters_in_txn(&ro, &self.dbs)
+        self.gate.with_read(|ro| list_counters_in_txn(ro, &self.dbs))
     }
 
     /// Reads a complete entity row by external ID using a single pinned MVCC snapshot.
     pub fn get_row(&self, ext_id: &str) -> Result<Option<StoredRow>> {
-        let (ro, schema) = self.begin_read_pinned()?;
-        let Some(key_bytes) = ro.get(self.dbs.ext_id, ext_id.as_bytes())? else {
-            return Ok(None);
-        };
-        let key = EntityKey(u64::from_le_bytes(
-            key_bytes
-                .as_ref()
-                .try_into()
-                .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt ext_id key bytes"))?,
-        ));
-        read_stored_row(&ro, &schema, &self.dbs, key)
+        self.with_read_pinned(|ro, schema| {
+            let Some(key_bytes) = ro.get(self.dbs.ext_id, ext_id.as_bytes())? else {
+                return Ok(None);
+            };
+            let key = EntityKey(u64::from_le_bytes(
+                key_bytes
+                    .as_ref()
+                    .try_into()
+                    .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt ext_id key bytes"))?,
+            ));
+            read_stored_row(ro, schema, &self.dbs, key)
+        })
     }
 
     /// Reads a complete entity row by internal `EntityKey(u64)`.
     pub fn get_row_by_key(&self, key: EntityKey) -> Result<Option<StoredRow>> {
-        let (ro, schema) = self.begin_read_pinned()?;
-        read_stored_row(&ro, &schema, &self.dbs, key)
+        self.with_read_pinned(|ro, schema| read_stored_row(ro, schema, &self.dbs, key))
     }
 
     /// Reads a single declared field via O(log F) binary search without decoding sibling fields or blobs.
     pub fn get_field(&self, ext_id: &str, field_name: &str) -> Result<Option<CanonicalValue>> {
-        let (ro, schema) = self.begin_read_pinned()?;
-        read_single_field(&ro, &schema, &self.dbs, ext_id, field_name)
+        self.with_read_pinned(|ro, schema| read_single_field(ro, schema, &self.dbs, ext_id, field_name))
     }
 
     /// Resolves an internal `EntityKey(u64)` to its external string ID (zero row decompression).
     pub fn resolve_ext_id(&self, key: EntityKey) -> Result<Option<String>> {
-        let (ro, _) = self.begin_read_pinned()?;
-        let Some(raw) = ro.get(self.dbs.entities, &key.to_ne_bytes())? else {
-            return Ok(None);
-        };
-        Ok(Some(decode_row_header(&raw)?.0.ext_id))
+        self.with_read_pinned(|ro, _| {
+            let Some(raw) = ro.get(self.dbs.entities, &key.to_ne_bytes())? else {
+                return Ok(None);
+            };
+            Ok(Some(decode_row_header(&raw)?.0.ext_id))
+        })
     }
 
     /// Lists all entities of `type_name` (active or archived).
     pub fn list_by_type(&self, type_name: &str, include_trashed: bool) -> Result<Vec<StoredRow>> {
-        let (ro, schema) = self.begin_read_pinned()?;
-        let tdef = schema
-            .type_by_name_any(type_name)
-            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'")))?;
-        let keys = if include_trashed {
-            scan_type_keys(&ro, &self.dbs, tdef.id)?
-        } else {
-            scan_live_type_keys_in_range(&ro, &self.dbs, tdef.id, None, None, usize::MAX)?
-        };
-        let mut out = Vec::with_capacity(keys.len());
-        for key in keys {
-            if let Some(row) = read_stored_row(&ro, &schema, &self.dbs, key)? {
-                out.push(row);
+        self.with_read_pinned(|ro, schema| {
+            let tdef = schema
+                .type_by_name_any(type_name)
+                .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'")))?;
+            let keys = if include_trashed {
+                scan_type_keys(ro, &self.dbs, tdef.id)?
+            } else {
+                scan_live_type_keys_in_range(ro, &self.dbs, tdef.id, None, None, usize::MAX)?
+            };
+            let mut out = Vec::with_capacity(keys.len());
+            for key in keys {
+                if let Some(row) = read_stored_row(ro, schema, &self.dbs, key)? {
+                    out.push(row);
+                }
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// Lists outgoing relations from `ext_id`, optionally filtered by `rel_kind`.
     pub fn relations_out(&self, ext_id: &str, rel_kind: Option<&str>) -> Result<Vec<StoredEdge>> {
-        let (ro, schema) = self.begin_read_pinned()?;
-        read_relations_for_ext_id(&ro, &schema, &self.dbs, TAG_ADJ_OUT, ext_id, rel_kind, None)
+        self.with_read_pinned(|ro, schema| {
+            read_relations_for_ext_id(ro, schema, &self.dbs, TAG_ADJ_OUT, ext_id, rel_kind, None)
+        })
     }
 
     /// Lists incoming relations to `ext_id`, optionally filtered by `rel_kind`.
     pub fn relations_in(&self, ext_id: &str, rel_kind: Option<&str>) -> Result<Vec<StoredEdge>> {
-        let (ro, schema) = self.begin_read_pinned()?;
-        read_relations_for_ext_id(&ro, &schema, &self.dbs, TAG_ADJ_IN, ext_id, rel_kind, None)
+        self.with_read_pinned(|ro, schema| {
+            read_relations_for_ext_id(ro, schema, &self.dbs, TAG_ADJ_IN, ext_id, rel_kind, None)
+        })
     }
 
     /// Reads persisted cross-process commit summaries with `seq > since_seq`.
     /// Returns `Ok(None)` if `> 4,096` commits elapsed and the caller must perform full invalidation.
     pub fn read_commit_summaries_since(&self, since_seq: u64) -> Result<Option<Vec<CrossProcCommitSummary>>> {
-        let (ro, _) = self.begin_read_pinned()?;
-        let (_, summaries) = read_commit_summaries_in_txn(&ro, &self.dbs, since_seq)?;
-        Ok(summaries)
+        self.with_read_pinned(|ro, _| {
+            let (_, summaries) = read_commit_summaries_in_txn(ro, &self.dbs, since_seq)?;
+            Ok(summaries)
+        })
+    }
+
+    /// Executes `f` inside a single read-only snapshot pinned to its matching `Arc<CompiledSchema>`,
+    /// directly on the calling thread with zero actor hops (`KvStore::with_read`).
+    ///
+    /// On native-durability stores (`HardwoodKvStore`), skips the `meta["schema_epoch"]` B-tree
+    /// descent whenever the snapshot's monotonic `txnid` matches `verified_seq` for the cached schema.
+    pub fn with_read_pinned<R>(
+        &self,
+        f: impl FnOnce(&S::DirectRoTxn<'_>, &Arc<CompiledSchema>) -> Result<R>,
+    ) -> Result<R> {
+        enum Step<R> {
+            Done(R),
+            Reload { schema: CompiledSchema, pool: SubDbPool, disk_epoch: u64 },
+        }
+        let mut f = Some(f);
+        let native = self.gate.store().has_native_durability();
+        loop {
+            let (cached, verified_seq) = {
+                let st = self.schema_state.read();
+                (Arc::clone(&st.schema), Arc::clone(&st.verified_seq))
+            };
+            let step = self.gate.with_read(|ro| -> Result<Step<R>> {
+                let seq = ro.txnid();
+                if native && seq != 0 && verified_seq.load(Ordering::Acquire) == seq {
+                    let func = f.take().expect("with_read_pinned closure invoked once");
+                    return Ok(Step::Done(func(ro, &cached)?));
+                }
+                let disk_epoch = read_schema_epoch(ro, &self.dbs)?;
+                if cached.epoch == disk_epoch {
+                    if native && seq != 0 {
+                        verified_seq.store(seq, Ordering::Release);
+                    }
+                    let func = f.take().expect("with_read_pinned closure invoked once");
+                    return Ok(Step::Done(func(ro, &cached)?));
+                }
+                if disk_epoch < cached.epoch {
+                    let (historical, _) = load_schema_and_pool(ro, &self.dbs)?;
+                    let func = f.take().expect("with_read_pinned closure invoked once");
+                    return Ok(Step::Done(func(ro, &Arc::new(historical))?));
+                }
+                let (schema, pool) = load_schema_and_pool(ro, &self.dbs)?;
+                Ok(Step::Reload { schema, pool, disk_epoch })
+            })?;
+            match step {
+                Step::Done(res) => return Ok(res),
+                Step::Reload { schema, pool, disk_epoch } => {
+                    let slot_names: Vec<String> = schema.indexes.iter().map(|i| i.subdb_slot().name()).collect();
+                    let slot_refs: Vec<(&str, DbFlags)> =
+                        slot_names.iter().map(|s| (s.as_str(), DbFlags::DEFAULT)).collect();
+                    self.gate.ensure_subdbs_open(&slot_refs)?;
+                    {
+                        let mut state = self.schema_state.write();
+                        if disk_epoch > state.schema.epoch {
+                            state.schema = Arc::new(schema);
+                            state.verified_seq = Arc::new(AtomicU64::new(0));
+                            state.pool = pool;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Opens a read-only transaction pinned to the exact `Arc<CompiledSchema>` for its MVCC snapshot.
@@ -2216,13 +2304,24 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
     /// (`disk_epoch < cached.epoch`), deserializes the snapshot's historical schema locally so
     /// shared state never regresses backwards!
     pub fn begin_read_pinned(&self) -> Result<(S::RoTxn<'_>, Arc<CompiledSchema>)> {
+        let native = self.gate.store().has_native_durability();
         loop {
             // Snapshot cached schema under L1 BEFORE acquiring `ro` (L2 MapGate read) so we
             // never acquire L1 while holding L2 (strict L1 -> L2 -> L3 -> L4 lock order).
-            let cached = Arc::clone(&self.schema_state.read().schema);
+            let (cached, verified_seq) = {
+                let st = self.schema_state.read();
+                (Arc::clone(&st.schema), Arc::clone(&st.verified_seq))
+            };
             let ro = self.gate.begin_read()?;
+            let seq = ro.txnid();
+            if native && seq != 0 && verified_seq.load(Ordering::Acquire) == seq {
+                return Ok((ro, cached));
+            }
             let disk_epoch = read_schema_epoch(&ro, &self.dbs)?;
             if cached.epoch == disk_epoch {
+                if native && seq != 0 {
+                    verified_seq.store(seq, Ordering::Release);
+                }
                 return Ok((ro, cached));
             }
             if disk_epoch < cached.epoch {
@@ -2241,6 +2340,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 let mut state = self.schema_state.write();
                 if disk_epoch > state.schema.epoch {
                     state.schema = Arc::new(schema);
+                    state.verified_seq = Arc::new(AtomicU64::new(0));
                     state.pool = pool;
                 }
             }
@@ -2884,6 +2984,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
     ) -> Result<(CommitReceipt, bool, Option<CommitDeltaSummary>)> {
         let maint_seq = if want_summary { read_maint_seq(&self.txn, &self.engine.dbs)? } else { 0 };
         let (receipt, durable) = self.txn.commit_with_sync(force_sync)?;
+        self.engine.record_verified_schema_seq(self.schema.epoch, receipt.txnid);
         let summary = want_summary.then(|| CommitDeltaSummary {
             seq: self.commit_seq,
             prev_seq: self.prev_commit_seq,
@@ -5999,6 +6100,7 @@ mod projected_read_tests {
         }
         impl KvStore for DeferredPreopenStore {
             type RoTxn<'a> = <SimKvStore as KvStore>::RoTxn<'a>;
+            type DirectRoTxn<'a> = <SimKvStore as KvStore>::DirectRoTxn<'a>;
             type RwTxn<'a> = <SimKvStore as KvStore>::RwTxn<'a>;
             type OwnedRwTxn = <SimKvStore as KvStore>::OwnedRwTxn;
             type MapReadGuard = <SimKvStore as KvStore>::MapReadGuard;
@@ -6007,6 +6109,13 @@ mod projected_read_tests {
 
             fn begin_read(&self) -> std::result::Result<Self::RoTxn<'_>, StorageError> {
                 self.inner.begin_read()
+            }
+            fn with_read<R, E, F>(&self, f: F) -> std::result::Result<R, E>
+            where
+                E: From<StorageError>,
+                F: for<'a> FnOnce(&Self::DirectRoTxn<'a>) -> std::result::Result<R, E>,
+            {
+                self.inner.with_read(f)
             }
             fn begin_write(&self, g: Self::MapReadGuard) -> std::result::Result<Self::RwTxn<'_>, StorageError> {
                 self.inner.begin_write(g)

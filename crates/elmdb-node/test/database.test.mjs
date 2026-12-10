@@ -901,3 +901,68 @@ test('Stack 4: lossless Date/Uint8Array queries, 16 MiB Bytes bounded memory, no
   db.unregisterBeforeCommit(hid);
   assert.equal(hookObserved, 40);
 });
+
+test('zero-hop read() and transact({ readOnly: true }) share one snapshot and refuse writes', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-node-ro-scope-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const db = Database.open(dir, {
+    durability: 'strict',
+    schema: {
+      types: {
+        Item: { fields: { title: { type: 'string' }, rank: { type: 'integer' } }, indexes: {} },
+      },
+      relations: {},
+    },
+  });
+  t.after(() => db.close());
+
+  db.executeWireBatch(buildWireBatch((b) => {
+    b.create('Item', { title: 'alpha', rank: 1 }, 'i1');
+    b.create('Item', { title: 'beta', rank: 2 }, 'i2');
+  }));
+  db.setCounter('visits', 7);
+
+  // 1. db.read() runs multiple reads in one zero-hop snapshot and supports nested db.read().
+  const out = db.read(() => {
+    assert.equal(db.inUnit(), true);
+    const seq1 = db.lastCommit();
+    const r1 = db.get('i1');
+    const title2 = db.getField('i2', 'title');
+    const cnt = db.getCounter('visits');
+    const nested = db.read(() => db.query({
+      source: { kind: 'type', typeName: 'Item' },
+      steps: [],
+      terminal: { kind: 'count' },
+    }));
+    assert.equal(db.lastCommit(), seq1);
+    assert.throws(() => db.nextCounter('visits'), (e) => e.code === 'READ_ONLY');
+    assert.throws(() => db.transact(() => 1), (e) => e.code === 'READ_ONLY');
+    assert.throws(
+      () => db.executeWireBatch(buildWireBatch((b) => { b.create('Item', { title: 'nope', rank: 3 }, 'i3'); })),
+      (e) => e.code === 'READ_ONLY',
+    );
+    return { r1, title2, cnt, total: nested.count };
+  });
+  assert.equal(db.inUnit(), false);
+  assert.equal(out.r1.fields.title, 'alpha');
+  assert.equal(out.title2, 'beta');
+  assert.equal(out.cnt, 7);
+  assert.equal(out.total, 2);
+
+  // 2. transactWithReceipt({ readOnly: true }) returns seq: null and works on readOnly: true opens.
+  const receipt = db.transactWithReceipt(() => db.get('i2').fields.rank, { readOnly: true });
+  assert.equal(receipt.value, 2);
+  assert.equal(receipt.seq, null);
+  assert.ok(receipt.readSeq > 0);
+  assert.equal(receipt.durable, true);
+
+  // 3. Rejects async/thenable return from db.read().
+  assert.throws(() => db.read(async () => 42), (e) => e.code === 'ASYNC_CALLBACK_FORBIDDEN');
+
+  // 4. Works on a readOnly: true database handle.
+  const roDb = Database.open(dir, { readOnly: true });
+  t.after(() => roDb.close());
+  const roVal = roDb.read(() => roDb.get('i1').fields.title);
+  assert.equal(roVal, 'alpha');
+});

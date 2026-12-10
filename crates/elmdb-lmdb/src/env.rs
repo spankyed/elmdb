@@ -1689,6 +1689,7 @@ fn preopen_existing_subdbs(
 
 impl KvStore for LmdbStore {
     type RoTxn<'a> = LmdbRoTxn<'a>;
+    type DirectRoTxn<'a> = LmdbRoTxn<'a>;
     type RwTxn<'a> = LmdbRwTxn<'a>;
     type OwnedRwTxn = LmdbRwTxn<'static>;
     type MapReadGuard = LmdbMapReadGuard;
@@ -1709,6 +1710,15 @@ impl KvStore for LmdbStore {
 
     fn begin_read(&self) -> Result<Self::RoTxn<'_>, StorageError> {
         LmdbRoTxn::begin(self)
+    }
+
+    fn with_read<R, E, F>(&self, f: F) -> Result<R, E>
+    where
+        E: From<StorageError>,
+        F: for<'a> FnOnce(&Self::DirectRoTxn<'a>) -> Result<R, E>,
+    {
+        let ro = self.begin_read()?;
+        f(&ro)
     }
 
     fn begin_write(&self, map_guard: Self::MapReadGuard) -> Result<Self::RwTxn<'_>, StorageError> {

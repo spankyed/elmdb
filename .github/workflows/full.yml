@@ -54,6 +54,7 @@ jobs:
     needs: scope
     if: needs.scope.outputs.code == 'true' && github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
+    # Compiles and runs Callgrind on both HEAD^1 and HEAD; match `diagnostics`'s 65-minute budget.
     timeout-minutes: 65
     steps:
       # The merge commit and its first parent, the base it merges into

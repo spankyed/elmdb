@@ -10,15 +10,16 @@ use std::sync::{Arc, OnceLock};
 use elmdb_engine::{
     Cardinality, CompiledSchema, DecodedFieldRef, Engine, EntityKey, FieldId, FieldKind, FieldMask, IndexDef, IndexId,
     IndexKind, PackedRow, PackedRowLayout, PackedRowRef, RelKindId, RowHeader, ScalarRef, SystemDbs, TypeId,
-    count_type_keys, read_commit_seq, read_packed_field, read_packed_row, read_packed_row_projected, read_row_header,
-    row::{blob_key, decode_row_header_ref},
+    count_type_keys, read_commit_seq, read_maint_seq, read_packed_field, read_packed_row, read_row_header,
+    row::{blob_key, decode_row, decode_row_header, decode_row_header_ref, decode_row_projected, decode_single_field},
     scan_adj_in_raw, scan_adj_out_raw, scan_live_type_keys_in_range, scan_type_keys_in_range,
 };
 use elmdb_projections::{
     CollatorCache, order, rank, text, trigram,
     value::{self, GuidedAction, ValueDecodeHint, ValueIndexChunkCursor, ValueKeyClass},
 };
-use elmdb_storage::{Clock, DbFlags, KvBytes, KvCursor, KvRead, KvStore, SubDbHandle, Vfs};
+use elmdb_storage::locks::sync::RwLock as SyncRwLock;
+use elmdb_storage::{Clock, DbFlags, KvBytes, KvCursor, KvRead, KvStore, LockScopeId, SubDbHandle, Vfs};
 use elmdb_vec::{SearchNearOpts, search_like, search_near};
 use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode, Result, compare_numeric, value::compare_int_float};
 use levenshtein_automata::{DFA, Distance, LevenshteinAutomatonBuilder, SINK_STATE};
@@ -37,10 +38,13 @@ use crate::ir::{
     Cursor, EdgeDir, FilterExpr, FuseMethod, GraphAnalyzeSpec, LogicalNode, LogicalPlan, OrderDir, OrderSpec,
     ScoreSpec, SourceSpec, TerminalSpec, TraverseSpec,
 };
+#[cfg(test)]
+use crate::optimizer::optimize_plan;
 use crate::optimizer::{
-    CompoundIndexMatch, CompoundMatchOutcome, ExplainPlan, extract_regex_trigrams, find_best_compound_value_index,
-    find_ready_trigram_index, find_ready_value_index, flatten_and, is_index_ready, leapfrog_intersect,
-    match_compound_value_index_def, match_compound_value_index_def_outcome, optimize_plan, plan_order_slice,
+    CompoundIndexMatch, CompoundMatchOutcome, ExplainPlan, SnapshotMetaCache, extract_regex_trigrams,
+    find_best_compound_value_index_with_meta, find_ready_trigram_index_with_meta, find_ready_value_index_with_meta,
+    flatten_and, is_index_ready_cached, leapfrog_intersect, match_compound_value_index_def,
+    match_compound_value_index_def_outcome, optimize_plan_with_meta, plan_order_slice,
 };
 
 /// L1-cache-resident working batch (`256 * 8 B = 2 KiB` keys + `256 * 8 B = 2 KiB` scores).
@@ -467,6 +471,7 @@ struct ExecCtx<'a, R: KvRead> {
     dbs: SystemDbs,
     collators: &'a CollatorCache,
     csr_cache: Option<&'a CsrCache>,
+    meta_cache: Option<&'a SnapshotMetaCache>,
     cached_strategy: Option<&'a crate::cache::CachedStrategy>,
     order_plan_consumed: bool,
     budgets: ExecBudgets<'a>,
@@ -474,9 +479,12 @@ struct ExecCtx<'a, R: KvRead> {
     explain: ExplainPlan,
     heap_used: usize,
     row_cache: FxHashMap<EntityKey, PackedRow>,
+    raw_row_cache: FxHashMap<EntityKey, Vec<u8>>,
+    cache_raw_rows: bool,
     regex_cache: FxHashMap<String, Regex>,
     force_unoptimized: bool,
     last_emitted_pair: Option<(EntityKey, f64)>,
+    last_cursor_field_value: Option<CanonicalValue>,
 }
 
 impl<'a, R: KvRead> ExecCtx<'a, R> {
@@ -507,13 +515,44 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
         self.budgets.max_heap_bytes.saturating_sub(self.heap_used)
     }
 
+    #[inline]
+    fn is_index_ready(&self, index_id: IndexId) -> Result<bool> {
+        is_index_ready_cached(self.txn, &self.dbs, self.meta_cache, index_id)
+    }
+
     fn open_index_ro(&self, index_id: IndexId) -> Result<Option<SubDbHandle>> {
+        if let Some(meta) = self.meta_cache {
+            return meta.open_index_ro(self.txn, self.schema, index_id);
+        }
         let def = self
             .schema
             .index_by_id(index_id)
             .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0)))?;
         let handle = self.txn.open_subdb_existing(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
         Ok(handle)
+    }
+
+    #[inline]
+    fn find_ready_value_index(&self, type_id: TypeId, field: FieldId) -> Result<Option<&'a IndexDef>> {
+        find_ready_value_index_with_meta(self.txn, &self.dbs, self.meta_cache, self.schema, type_id, field)
+    }
+
+    #[inline]
+    fn find_best_compound_value_index(
+        &self,
+        type_id: TypeId,
+        conjuncts: &[FilterExpr],
+        order_field: Option<FieldId>,
+    ) -> Result<Option<CompoundIndexMatch>> {
+        find_best_compound_value_index_with_meta(
+            self.txn,
+            &self.dbs,
+            self.meta_cache,
+            self.schema,
+            type_id,
+            conjuncts,
+            order_field,
+        )
     }
 
     /// Resolves a ready `Value` index on `(type_id, field)`, consulting the snapshot-validated
@@ -529,7 +568,7 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
                 }
             }
         }
-        find_ready_value_index(self.txn, &self.dbs, self.schema, type_id, field)
+        self.find_ready_value_index(type_id, field)
     }
 
     /// Resolves a ready `Trigram` index on `(type_id, field)`, consulting `cached_strategy` first.
@@ -541,20 +580,56 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
         {
             return Ok(Some(def));
         }
-        find_ready_trigram_index(self.txn, &self.dbs, self.schema, type_id, field)
+        find_ready_trigram_index_with_meta(self.txn, &self.dbs, self.meta_cache, self.schema, type_id, field)
     }
 
-    /// Reads ONLY `(type_id, is_trashed)` from `row_cache` or the LMDB mmap slice without
-    /// allocating `ext_id: String` or decompressing fields.
-    fn read_header_meta(&self, key: EntityKey) -> Result<Option<(TypeId, bool)>> {
+    /// Stores raw entity row bytes in the bounded per-query `raw_row_cache` so downstream
+    /// operators (`Filter`, `OrderSlice`, `Rows`, `compute_next_cursor`) never fetch the same
+    /// `EntityKey` from storage twice. Moves `Cow::Owned` buffers with zero extra copies.
+    fn cache_raw_row(&mut self, key: EntityKey, raw: KvBytes<'_>) {
+        if !self.cache_raw_rows || self.raw_row_cache.contains_key(&key) {
+            return;
+        }
+        let approx = raw.len().saturating_add(48);
+        if self.raw_row_cache.len() < 4096
+            && raw.len() <= 16_384
+            && self.heap_used.saturating_add(approx) <= self.budgets.max_heap_bytes / 2
+        {
+            self.heap_used = self.heap_used.saturating_add(approx);
+            self.raw_row_cache.insert(key, raw.into_owned());
+        }
+    }
+
+    fn decode_row_from_raw(&self, key: EntityKey, raw: &[u8], fields: Option<&FieldMask>) -> Result<PackedRow> {
+        let blob_reader =
+            |fid: FieldId| Ok(self.txn.get(self.dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned));
+        match fields {
+            Some(fm) => decode_row_projected(raw, |fid| fm.contains(fid), blob_reader),
+            None => decode_row(raw, blob_reader),
+        }
+    }
+
+    /// Reads ONLY `(type_id, is_trashed)` from `row_cache`, `raw_row_cache`, or primary storage
+    /// without allocating `ext_id: String` or decompressing fields.
+    fn read_header_meta(&mut self, key: EntityKey) -> Result<Option<(TypeId, bool)>> {
         if let Some(cached) = self.row_cache.get(&key) {
             return Ok(Some((cached.header.type_id, cached.header.is_trashed())));
+        }
+        if let Some(raw) = self.raw_row_cache.get(&key) {
+            let (hdr, _) = decode_row_header_ref(raw)?;
+            return Ok(Some((hdr.type_id, hdr.is_trashed())));
         }
         let Some(raw) = self.txn.get(self.dbs.entities, &key.to_ne_bytes())? else {
             return Ok(None);
         };
-        let (hdr, _) = decode_row_header_ref(&raw)?;
-        Ok(Some((hdr.type_id, hdr.is_trashed())))
+        let (type_id, trashed) = {
+            let (hdr, _) = decode_row_header_ref(&raw)?;
+            (hdr.type_id, hdr.is_trashed())
+        };
+        if !trashed {
+            self.cache_raw_row(key, raw);
+        }
+        Ok(Some((type_id, trashed)))
     }
     /// Reads ONLY the un-decompressed `RowHeader` (`type_id`, `ext_id`, `trashed`) without
     /// zstd decompression or field decoding!
@@ -562,11 +637,22 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
         if let Some(cached) = self.row_cache.get(&key) {
             return Ok(Some(cached.header.clone()));
         }
+        if let Some(raw) = self.raw_row_cache.get(&key) {
+            return Ok(Some(decode_row_header(raw)?.0));
+        }
+        if self.cache_raw_rows {
+            let Some(raw) = self.txn.get(self.dbs.entities, &key.to_ne_bytes())? else {
+                return Ok(None);
+            };
+            let hdr = decode_row_header(&raw)?.0;
+            self.cache_raw_row(key, raw);
+            return Ok(Some(hdr));
+        }
         read_row_header(self.txn, &self.dbs, key)
     }
 
-    /// Reads a single declared `FieldId` zero-copy from `row_cache` or `PackedRowRef`, invoking
-    /// `eval` with a borrowed `ValueView` (zero heap allocation for uncompressed inline scalars).
+    /// Reads a single declared `FieldId` zero-copy from `row_cache`, `raw_row_cache`, or `PackedRowRef`,
+    /// invoking `eval` with a borrowed `ValueView` (zero heap allocation for uncompressed inline scalars).
     fn with_field_view<T>(
         &mut self,
         key: EntityKey,
@@ -576,17 +662,33 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
         if let Some(cached) = self.row_cache.get(&key) {
             return Ok(Some(eval(cached.fields.get(&field).map(ValueView::Canon))?));
         }
+        if let Some(raw) = self.raw_row_cache.get(&key) {
+            let row_ref = PackedRowRef::parse(raw)?;
+            self.explain.rows_scanned += 1;
+            let val_opt =
+                row_ref.get_field_ref(field, |fid| Ok(self.txn.get(self.dbs.blobs, &blob_key(key, fid))?))?;
+            let view = val_opt.as_ref().map(|d| match d {
+                DecodedFieldRef::Borrowed(vr) => ValueView::Ref(*vr),
+                DecodedFieldRef::Owned(cv) => ValueView::Canon(cv),
+            });
+            return Ok(Some(eval(view)?));
+        }
         let Some(raw) = self.txn.get(self.dbs.entities, &key.to_ne_bytes())? else {
             return Ok(None);
         };
-        let row_ref = PackedRowRef::parse(&raw)?;
-        self.explain.rows_scanned += 1;
-        let val_opt = row_ref.get_field_ref(field, |fid| Ok(self.txn.get(self.dbs.blobs, &blob_key(key, fid))?))?;
-        let view = val_opt.as_ref().map(|d| match d {
-            DecodedFieldRef::Borrowed(vr) => ValueView::Ref(*vr),
-            DecodedFieldRef::Owned(cv) => ValueView::Canon(cv),
-        });
-        Ok(Some(eval(view)?))
+        let out = {
+            let row_ref = PackedRowRef::parse(&raw)?;
+            self.explain.rows_scanned += 1;
+            let val_opt =
+                row_ref.get_field_ref(field, |fid| Ok(self.txn.get(self.dbs.blobs, &blob_key(key, fid))?))?;
+            let view = val_opt.as_ref().map(|d| match d {
+                DecodedFieldRef::Borrowed(vr) => ValueView::Ref(*vr),
+                DecodedFieldRef::Owned(cv) => ValueView::Canon(cv),
+            });
+            eval(view)?
+        };
+        self.cache_raw_row(key, raw);
+        Ok(Some(out))
     }
 
     /// Reads ONLY a single declared `FieldId` via O(log F) `FieldDir` binary search without
@@ -594,6 +696,24 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
     fn read_field(&mut self, key: EntityKey, field: FieldId) -> Result<Option<Option<CanonicalValue>>> {
         if let Some(cached) = self.row_cache.get(&key) {
             return Ok(Some(cached.fields.get(&field).cloned()));
+        }
+        if let Some(raw) = self.raw_row_cache.get(&key) {
+            let val = decode_single_field(raw, field, |fid| {
+                Ok(self.txn.get(self.dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
+            })?;
+            self.explain.rows_scanned += 1;
+            return Ok(Some(val));
+        }
+        if self.cache_raw_rows {
+            let Some(raw) = self.txn.get(self.dbs.entities, &key.to_ne_bytes())? else {
+                return Ok(None);
+            };
+            let val = decode_single_field(&raw, field, |fid| {
+                Ok(self.txn.get(self.dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
+            })?;
+            self.explain.rows_scanned += 1;
+            self.cache_raw_row(key, raw);
+            return Ok(Some(val));
         }
         let val = read_packed_field(self.txn, &self.dbs, key, field)?;
         if val.is_some() {
@@ -606,8 +726,13 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
         if let Some(cached) = self.row_cache.get(&key) {
             return Ok(Some(cached.clone()));
         }
-        let Some(row) = read_packed_row(self.txn, &self.dbs, key)? else {
-            return Ok(None);
+        let row = if let Some(raw) = self.raw_row_cache.get(&key) {
+            self.decode_row_from_raw(key, raw, None)?
+        } else {
+            let Some(r) = read_packed_row(self.txn, &self.dbs, key)? else {
+                return Ok(None);
+            };
+            r
         };
         self.explain.rows_scanned += 1;
         // Keep bounded row cache only when the cached row fits comfortably within remaining heap budget.
@@ -621,6 +746,10 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
         }
         Ok(Some(row))
     }
+}
+
+fn plan_benefits_from_raw_cache(root: &LogicalNode) -> bool {
+    matches!(root, LogicalNode::Terminal { terminal: TerminalSpec::Rows { .. } | TerminalSpec::Hits { .. }, .. })
 }
 
 fn estimate_value_bytes(v: &CanonicalValue) -> usize {
@@ -689,12 +818,13 @@ fn precompile_filter_regexes(expr: &FilterExpr, cache: &mut FxHashMap<String, Re
 }
 
 /// Top-level query engine holding the shape-normalized internal LRU plan cache, collator cache,
-/// and epoch-keyed immutable `CsrGraph` cache.
+/// snapshot metadata cache, and epoch-keyed immutable `CsrGraph` cache.
 #[derive(Default)]
 pub struct QueryEngine {
     plan_cache: PlanCache,
     collators: CollatorCache,
     csr_cache: CsrCache,
+    meta_cache: SyncRwLock<Option<Arc<SnapshotMetaCache>>>,
 }
 
 impl QueryEngine {
@@ -703,6 +833,7 @@ impl QueryEngine {
             plan_cache: PlanCache::new(plan_cache_capacity),
             collators: CollatorCache::default(),
             csr_cache: CsrCache::default(),
+            meta_cache: SyncRwLock::new(None),
         }
     }
 
@@ -713,6 +844,38 @@ impl QueryEngine {
     pub fn clear_cache(&self) {
         self.plan_cache.clear();
         self.csr_cache.clear();
+        *self.meta_cache.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn snapshot_meta_for<R: KvRead>(
+        &self,
+        scope: Option<LockScopeId>,
+        txn: &R,
+        dbs: &SystemDbs,
+        schema: &CompiledSchema,
+    ) -> Result<Option<Arc<SnapshotMetaCache>>> {
+        let Some(scope) = scope else {
+            return Ok(None);
+        };
+        if !txn.is_read_only() {
+            return Ok(None);
+        }
+        let txnid = txn.txnid();
+        if txnid == 0 {
+            return Ok(None);
+        }
+        {
+            let guard = self.meta_cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.as_ref()
+                && cached.matches(scope, txnid, schema.epoch)
+            {
+                return Ok(Some(Arc::clone(cached)));
+            }
+        }
+        let maint_seq = read_maint_seq(txn, dbs)?;
+        let fresh = Arc::new(SnapshotMetaCache::new(scope, txnid, schema.epoch, maint_seq));
+        *self.meta_cache.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&fresh));
+        Ok(Some(fresh))
     }
 
     /// Executes `plan` on a fresh MVCC snapshot pinned to its matching `CompiledSchema`.
@@ -735,8 +898,9 @@ impl QueryEngine {
         mode: ExecMode,
     ) -> Result<QueryOutput> {
         let mut noop = NoopReadRecorder;
-        let (txn, schema) = engine.begin_read_pinned()?;
-        self.execute_in_txn_with_mode(engine, &txn, &schema, plan, budgets, &mut noop, mode)
+        engine.with_read_pinned(|txn, schema| {
+            self.execute_in_txn_with_mode(engine, txn, schema, plan, budgets, &mut noop, mode)
+        })
     }
 
     /// Executes `plan` while recording fine-grained read dependencies into `recorder` (Phase 3b seam!).
@@ -747,8 +911,7 @@ impl QueryEngine {
         budgets: ExecBudgets<'_>,
         recorder: &mut dyn QueryReadRecorder,
     ) -> Result<QueryOutput> {
-        let (txn, schema) = engine.begin_read_pinned()?;
-        self.execute_in_txn(engine, &txn, &schema, plan, budgets, recorder)
+        engine.with_read_pinned(|txn, schema| self.execute_in_txn(engine, txn, schema, plan, budgets, recorder))
     }
 
     /// Executes `plan` inside an already-open MVCC `RoTxn` or active `GatedWriteTxn` (RYOW).
@@ -776,7 +939,16 @@ impl QueryEngine {
         recorder: &mut dyn QueryReadRecorder,
         mode: ExecMode,
     ) -> Result<QueryOutput> {
-        self.execute_with_dbs(txn, engine.dbs(), schema, plan, budgets, recorder, mode)
+        self.execute_with_dbs_scoped(
+            Some(engine.store_lock_scope_id()),
+            txn,
+            engine.dbs(),
+            schema,
+            plan,
+            budgets,
+            recorder,
+            mode,
+        )
     }
 
     /// Executes `plan` directly against any [`KvRead`] transaction and [`SystemDbs`] handle set
@@ -792,12 +964,29 @@ impl QueryEngine {
         recorder: &mut dyn QueryReadRecorder,
         mode: ExecMode,
     ) -> Result<QueryOutput> {
+        self.execute_with_dbs_scoped(None, txn, dbs, schema, plan, budgets, recorder, mode)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_with_dbs_scoped<R: KvRead>(
+        &self,
+        scope: Option<LockScopeId>,
+        txn: &R,
+        dbs: SystemDbs,
+        schema: &CompiledSchema,
+        plan: &LogicalPlan,
+        budgets: ExecBudgets<'_>,
+        recorder: &mut dyn QueryReadRecorder,
+        mode: ExecMode,
+    ) -> Result<QueryOutput> {
+        let meta_arc = self.snapshot_meta_for(scope, txn, &dbs, schema)?;
+        let meta_ref = meta_arc.as_deref();
         let force_unoptimized = mode == ExecMode::ForceUnoptimizedScan;
         let (strategy_opt, explain) = if force_unoptimized {
             (None, ExplainPlan { access_path: "ForceUnoptimizedScan".into(), ..Default::default() })
         } else {
             let (strategy, cache_hit) =
-                optimize_plan(txn, &dbs, schema, &self.collators, plan, Some(&self.plan_cache))?;
+                optimize_plan_with_meta(txn, &dbs, meta_ref, schema, &self.collators, plan, Some(&self.plan_cache))?;
             let mut explain = ExplainPlan {
                 access_path: strategy.access_label.clone(),
                 count_pushdown: strategy.use_count_pushdown,
@@ -828,6 +1017,7 @@ impl QueryEngine {
             dbs,
             collators: &self.collators,
             csr_cache: Some(&self.csr_cache),
+            meta_cache: meta_ref,
             cached_strategy: strategy_opt.as_ref(),
             order_plan_consumed: false,
             budgets,
@@ -835,9 +1025,12 @@ impl QueryEngine {
             explain,
             heap_used: 0,
             row_cache: FxHashMap::default(),
+            raw_row_cache: FxHashMap::default(),
+            cache_raw_rows: plan_benefits_from_raw_cache(&plan.root),
             regex_cache,
             force_unoptimized,
             last_emitted_pair: None,
+            last_cursor_field_value: None,
         };
         ctx.check_cancel()?;
 
@@ -942,7 +1135,10 @@ fn compute_next_cursor<R: KvRead>(ctx: &mut ExecCtx<'_, R>, root: &LogicalNode) 
         OrderSpec::EntityKey(_) => Ok(Some(Cursor::EntityKey(last_key))),
         OrderSpec::Score(_) => Ok(last_score.is_finite().then_some(Cursor::Score { score: last_score, key: last_key })),
         OrderSpec::Field { field, .. } => {
-            let val = ctx.read_field(last_key, *field)?.flatten().unwrap_or(CanonicalValue::Null);
+            let val = match ctx.last_cursor_field_value.take() {
+                Some(v) => v,
+                None => ctx.read_field(last_key, *field)?.flatten().unwrap_or(CanonicalValue::Null),
+            };
             Ok(Some(Cursor::Field { value: val, key: last_key }))
         }
     }
@@ -1622,7 +1818,7 @@ fn try_covering_rows<R: KvRead>(
         };
         let Some(m) = (match cached_match {
             Some(m) => Some(m),
-            None => find_best_compound_value_index(ctx.txn, &ctx.dbs, ctx.schema, type_id, &conjuncts, order_field)?,
+            None => ctx.find_best_compound_value_index(type_id, &conjuncts, order_field)?,
         }) else {
             return Ok(None);
         };
@@ -1653,7 +1849,7 @@ fn try_covering_rows<R: KvRead>(
             });
         let Some(idx) = (match cached_idx {
             Some(idx) => Some(idx),
-            None => find_ready_value_index(ctx.txn, &ctx.dbs, ctx.schema, type_id, of)?,
+            None => ctx.find_ready_value_index(type_id, of)?,
         }) else {
             return Ok(None);
         };
@@ -1747,11 +1943,19 @@ fn try_covering_rows<R: KvRead>(
             });
         }
     }
+    if let (Some(of), Some(last)) = (order_field, rows.last())
+        && let Some(val) = last.fields.get(&of)
+    {
+        ctx.last_cursor_field_value = Some(val.clone());
+    }
     if defer_topk_record {
         if rows.len() == cap
             && let (Some(of), Some(dir), Some(last)) = (order_field, order_dir, rows.last())
         {
-            let boundary_val = ctx.read_field(last.key, of)?.flatten().unwrap_or(CanonicalValue::Null);
+            let boundary_val = match last.fields.get(&of) {
+                Some(v) => v.clone(),
+                None => ctx.read_field(last.key, of)?.flatten().unwrap_or(CanonicalValue::Null),
+            };
             ctx.recorder.record_topk_watermark(type_id, of, dir, &boundary_val, last.key);
         } else {
             ctx.recorder.record_subdb_range(slot, &[0x01], &[0x05]);
@@ -1788,8 +1992,7 @@ fn eval_terminal<R: KvRead>(
             {
                 let mut conjuncts = Vec::new();
                 flatten_and(expr, &mut conjuncts);
-                if let Some(m) =
-                    find_best_compound_value_index(ctx.txn, &ctx.dbs, ctx.schema, *type_id, &conjuncts, None)?
+                if let Some(m) = ctx.find_best_compound_value_index(*type_id, &conjuncts, None)?
                     && m.covers_all_conjuncts(conjuncts.len())
                     && let Some(db) = ctx.open_index_ro(m.index_id)?
                     && !index_has_aux_spillover(ctx, db, &m)?
@@ -1853,31 +2056,56 @@ fn eval_terminal<R: KvRead>(
                 ctx.explain.rows_returned = rows.len() as u64;
                 return Ok(QueryResult::Rows(rows));
             }
+            let cursor_order_field = match input {
+                LogicalNode::OrderSlice { order: OrderSpec::Field { field, .. }, limit: Some(l), .. } if *l > 0 => {
+                    Some(*field)
+                }
+                _ => None,
+            };
             let mut stream = eval_stream(ctx, input, None)?;
             let mut batch = KeyBatch::default();
             let mut rows = Vec::new();
+            let mut sorted_fetch: Vec<EntityKey> = Vec::with_capacity(BATCH_SIZE);
             while stream.next_batch(ctx, BATCH_SIZE as u16, &mut batch)? {
-                for i in 0..batch.len as usize {
+                let n = batch.len as usize;
+                // Sorted, deduplicated primary-row fetch per batch (in ascending EntityKey order,
+                // eliminating redundant fetches and ready for hardwood batched sorted descent).
+                sorted_fetch.clear();
+                for i in 0..n {
                     let ek = batch.keys[i];
-                    // Load directly without polluting `row_cache` during terminal materialization:
-                    // - reuse `row_cache` if an upstream filter/order already decoded `ek`,
-                    // - otherwise decode ONLY projected fields when `fields` is `Some(fm)`,
-                    // - and MOVE `row.fields` instead of cloning every field into a new `BTreeMap`.
+                    if !ctx.row_cache.contains_key(&ek) && !ctx.raw_row_cache.contains_key(&ek) {
+                        sorted_fetch.push(ek);
+                    }
+                }
+                sorted_fetch.sort_unstable();
+                sorted_fetch.dedup();
+                let mut batch_raw: FxHashMap<EntityKey, KvBytes<'_>> =
+                    FxHashMap::with_capacity_and_hasher(sorted_fetch.len(), Default::default());
+                for &ek in &sorted_fetch {
+                    if let Some(raw) = ctx.txn.get(ctx.dbs.entities, &ek.to_ne_bytes())? {
+                        batch_raw.insert(ek, raw);
+                    }
+                }
+
+                let mut last_batch_key: Option<EntityKey> = None;
+                for i in 0..n {
+                    let ek = batch.keys[i];
                     let row_opt = if let Some(cached) = ctx.row_cache.get(&ek) {
                         let mut cloned = cached.clone();
                         if let Some(fm) = fields {
                             cloned.fields.retain(|&fid, _| fm.contains(fid));
                         }
                         Some(cloned)
+                    } else if let Some(raw) = ctx.raw_row_cache.get(&ek) {
+                        let decoded = ctx.decode_row_from_raw(ek, raw, fields.as_ref())?;
+                        ctx.explain.rows_scanned += 1;
+                        Some(decoded)
+                    } else if let Some(raw) = batch_raw.get(&ek) {
+                        let decoded = ctx.decode_row_from_raw(ek, raw, fields.as_ref())?;
+                        ctx.explain.rows_scanned += 1;
+                        Some(decoded)
                     } else {
-                        let loaded = match fields {
-                            Some(fm) => read_packed_row_projected(ctx.txn, &ctx.dbs, ek, |fid| fm.contains(fid))?,
-                            None => read_packed_row(ctx.txn, &ctx.dbs, ek)?,
-                        };
-                        if loaded.is_some() {
-                            ctx.explain.rows_scanned += 1;
-                        }
-                        loaded
+                        None
                     };
                     match fields {
                         Some(fm) => ctx.recorder.record_point_entity(ek, fm),
@@ -1890,6 +2118,15 @@ fn eval_terminal<R: KvRead>(
                         ctx.charge_heap(row_bytes)?;
                         let trashed = row.header.is_trashed();
                         ctx.last_emitted_pair = Some((ek, batch.scores[i]));
+                        last_batch_key = Some(ek);
+                        if let Some(of) = cursor_order_field {
+                            if fields.as_ref().is_none_or(|fm| fm.contains(of)) {
+                                ctx.last_cursor_field_value =
+                                    Some(proj_fields.get(&of).cloned().unwrap_or(CanonicalValue::Null));
+                            } else {
+                                ctx.last_cursor_field_value = None;
+                            }
+                        }
                         rows.push(ProjectedRow {
                             key: ek,
                             id: row.header.ext_id,
@@ -1900,6 +2137,15 @@ fn eval_terminal<R: KvRead>(
                         });
                     }
                 }
+                // Preserve the last emitted row's raw bytes when `compute_next_cursor` needs an
+                // unprojected order field, preventing a second primary-row lookup after the loop.
+                if cursor_order_field.is_some()
+                    && ctx.last_cursor_field_value.is_none()
+                    && let Some(lk) = last_batch_key
+                    && let Some(raw) = batch_raw.remove(&lk)
+                {
+                    ctx.cache_raw_row(lk, raw);
+                }
             }
             ctx.explain.rows_returned = rows.len() as u64;
             Ok(QueryResult::Rows(rows))
@@ -1908,7 +2154,7 @@ fn eval_terminal<R: KvRead>(
             // Covering single-field `Value` index Sum pushdown (zero entity/bucket reads!).
             if !ctx.force_unoptimized
                 && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = input
-                && let Some(idx) = find_ready_value_index(ctx.txn, &ctx.dbs, ctx.schema, *type_id, *field)?
+                && let Some(idx) = ctx.find_ready_value_index(*type_id, *field)?
                 && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
                 && let Some(db) = ctx.open_index_ro(idx.id)?
             {
@@ -2010,7 +2256,7 @@ fn eval_terminal<R: KvRead>(
                 && let Some(tdef) = ctx.schema.type_by_id(*type_id)
                 && let Some(fdef) = tdef.field_by_id(*field)
                 && let Some(hint) = field_decode_hint(&fdef.kind)
-                && let Some(idx) = find_ready_value_index(ctx.txn, &ctx.dbs, ctx.schema, *type_id, *field)?
+                && let Some(idx) = ctx.find_ready_value_index(*type_id, *field)?
                 && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
                 && let Some(db) = ctx.open_index_ro(idx.id)?
             {
@@ -2255,7 +2501,15 @@ fn eval_source<R: KvRead>(ctx: &mut ExecCtx<'_, R>, src: &SourceSpec, limit_hint
                 ctx.check_cancel()?;
                 // Record existence dependency even when absent so creating/destroying `ek` invalidates watches!
                 ctx.recorder.record_point_entity(ek, &empty_mask);
-                if ctx.txn.get(ctx.dbs.entities, &ek.to_ne_bytes())?.is_some() {
+                let exists = if ctx.row_cache.contains_key(&ek) || ctx.raw_row_cache.contains_key(&ek) {
+                    true
+                } else if let Some(raw) = ctx.txn.get(ctx.dbs.entities, &ek.to_ne_bytes())? {
+                    ctx.cache_raw_row(ek, raw);
+                    true
+                } else {
+                    false
+                };
+                if exists {
                     ctx.charge_heap(16)?;
                     out.push((ek, 0.0));
                     if out.len() >= cap {
@@ -2273,7 +2527,7 @@ fn eval_source<R: KvRead>(ctx: &mut ExecCtx<'_, R>, src: &SourceSpec, limit_hint
 fn estimate_conjunct_cost<R: KvRead>(ctx: &ExecCtx<'_, R>, type_id: TypeId, expr: &FilterExpr) -> Result<u64> {
     match expr {
         FilterExpr::Eq(field, val) if !matches!(val, CanonicalValue::Null) => {
-            if let Some(idx) = find_ready_value_index(ctx.txn, &ctx.dbs, ctx.schema, type_id, *field)?
+            if let Some(idx) = ctx.find_ready_value_index(type_id, *field)?
                 && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
                 && matches!(value::encode_compound_values(&[val]), ValueKeyClass::Indexed(_))
                 && let Some(db) = ctx.open_index_ro(idx.id)?
@@ -2290,7 +2544,7 @@ fn estimate_conjunct_cost<R: KvRead>(ctx: &ExecCtx<'_, R>, type_id: TypeId, expr
             if vals.is_empty() {
                 return Ok(0);
             }
-            if let Some(idx) = find_ready_value_index(ctx.txn, &ctx.dbs, ctx.schema, type_id, *field)?
+            if let Some(idx) = ctx.find_ready_value_index(type_id, *field)?
                 && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
                 && let Some(db) = ctx.open_index_ro(idx.id)?
             {
@@ -2310,7 +2564,7 @@ fn estimate_conjunct_cost<R: KvRead>(ctx: &ExecCtx<'_, R>, type_id: TypeId, expr
             Ok(u64::MAX / 4)
         }
         FilterExpr::Range { field, low, high } if low.is_some() || high.is_some() => {
-            if let Some(idx) = find_ready_value_index(ctx.txn, &ctx.dbs, ctx.schema, type_id, *field)?
+            if let Some(idx) = ctx.find_ready_value_index(type_id, *field)?
                 && let Some(db) = ctx.open_index_ro(idx.id)?
                 && let value::CompoundBounds::Range(lo, hi) = value::compute_compound_bounds(
                     &[],
@@ -2326,7 +2580,7 @@ fn estimate_conjunct_cost<R: KvRead>(ctx: &ExecCtx<'_, R>, type_id: TypeId, expr
             Ok(u64::MAX / 3)
         }
         FilterExpr::StartsWith(field, prefix) => {
-            if let Some(idx) = find_ready_value_index(ctx.txn, &ctx.dbs, ctx.schema, type_id, *field)?
+            if let Some(idx) = ctx.find_ready_value_index(type_id, *field)?
                 && let Some(db) = ctx.open_index_ro(idx.id)?
                 && let value::CompoundBounds::Range(lo, hi) =
                     value::compute_compound_bounds(&[], value::TrailingBound::StartsWith(prefix.as_str()))
@@ -2358,7 +2612,7 @@ fn eval_filter<R: KvRead>(
 
         // Fast path A: Compound (or single-column) `Value` index match covering a full equality
         // prefix (exact ascending `EntityKey` order!) or driving `limit_hint == Some(1)` (`Exists`).
-        if let Some(m) = find_best_compound_value_index(ctx.txn, &ctx.dbs, ctx.schema, *type_id, &conjuncts, None)?
+        if let Some(m) = ctx.find_best_compound_value_index(*type_id, &conjuncts, None)?
             && let Some(db) = ctx.open_index_ro(m.index_id)?
         {
             let is_exact_key_order = m.eq_conjuncts.len() == m.index_fields.len();
@@ -2420,7 +2674,7 @@ fn eval_filter<R: KvRead>(
         let mut index_lists: Vec<Vec<EntityKey>> = Vec::new();
         let mut residual: Vec<FilterExpr> = Vec::new();
 
-        if let Some(m) = find_best_compound_value_index(ctx.txn, &ctx.dbs, ctx.schema, *type_id, &conjuncts, None)?
+        if let Some(m) = ctx.find_best_compound_value_index(*type_id, &conjuncts, None)?
             && m.bound_cols() >= 2
             && let Some(db) = ctx.open_index_ro(m.index_id)?
         {
@@ -2897,6 +3151,16 @@ fn eval_predicate_field<'a, R: KvRead, T>(
     if let Some(cached) = ctx.row_cache.get(&key) {
         return Ok(Some(eval(cached.fields.get(&field).map(ValueView::Canon))?));
     }
+    if let Some(raw) = ctx.raw_row_cache.get(&key) {
+        let row_ref = PackedRowRef::parse(raw)?;
+        ctx.explain.rows_scanned += 1;
+        let val_opt = row_ref.get_field_ref(field, |fid| Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(key, fid))?))?;
+        let view = val_opt.as_ref().map(|d| match d {
+            DecodedFieldRef::Borrowed(vr) => ValueView::Ref(*vr),
+            DecodedFieldRef::Owned(cv) => ValueView::Canon(cv),
+        });
+        return Ok(Some(eval(view)?));
+    }
     let Some(row_ref) = lazy_row.load(ctx.txn, ctx.dbs.entities, &mut ctx.explain.rows_scanned, key)? else {
         return Ok(None);
     };
@@ -2915,7 +3179,11 @@ fn eval_predicate<R: KvRead>(
     include_trashed: bool,
 ) -> Result<bool> {
     let mut lazy_row = LazyPackedRow::Unloaded;
-    eval_predicate_with_row(ctx, key, expr, include_trashed, &mut lazy_row)
+    let passed = eval_predicate_with_row(ctx, key, expr, include_trashed, &mut lazy_row)?;
+    if passed && let LazyPackedRow::Loaded { raw, .. } = lazy_row {
+        ctx.cache_raw_row(key, raw);
+    }
+    Ok(passed)
 }
 
 fn eval_predicate_with_row<'a, R: KvRead>(
@@ -3003,6 +3271,16 @@ fn eval_predicate_with_row<'a, R: KvRead>(
             };
             if let Some(cached) = ctx.row_cache.get(&key) {
                 return Ok(eval_re(cached.fields.get(field).map(ValueView::Canon)));
+            }
+            if let Some(raw) = ctx.raw_row_cache.get(&key) {
+                let row_ref = PackedRowRef::parse(raw)?;
+                let val_opt =
+                    row_ref.get_field_ref(*field, |fid| Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(key, fid))?))?;
+                let view = val_opt.as_ref().map(|d| match d {
+                    DecodedFieldRef::Borrowed(sr) => ValueView::Ref(*sr),
+                    DecodedFieldRef::Owned(cv) => ValueView::Canon(cv),
+                });
+                return Ok(eval_re(view));
             }
             let Some(row_ref) = lazy_row.load(ctx.txn, ctx.dbs.entities, &mut ctx.explain.rows_scanned, key)? else {
                 return Ok(false);
@@ -3107,7 +3385,8 @@ fn eval_score<R: KvRead>(
             if !ctx.force_unoptimized
                 && matches!(spec, ScoreSpec::FuzzyLabel { .. })
                 && let ScoreSpec::FuzzyLabel { field, .. } = spec
-                && find_ready_value_index(ctx.txn, &ctx.dbs, ctx.schema, *type_id, *field)?
+                && ctx
+                    .find_ready_value_index(*type_id, *field)?
                     .is_some_and(|idx| matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)) =>
         {
             None
@@ -3269,7 +3548,7 @@ fn eval_score_signal<R: KvRead>(
             }
             // Record dependency BEFORE checking empty/uninitialized sub-DB so watches fire when first docs arrive!
             ctx.recorder.record_subdb_range(def.slot, &[0x00], &[0x06]);
-            if !is_index_ready(ctx.txn, &ctx.dbs, *index_id)? {
+            if !ctx.is_index_ready(*index_id)? {
                 return Err(ElmdbError::new(ErrorCode::IndexNotReady, "text index is not ready"));
             }
             let Some(db) = ctx.open_index_ro(*index_id)? else {
@@ -3341,7 +3620,7 @@ fn eval_score_signal<R: KvRead>(
                 ));
             }
             ctx.recorder.record_subdb_range(def.slot, &[0x00], &[0x05]);
-            if !is_index_ready(ctx.txn, &ctx.dbs, *index_id)? {
+            if !ctx.is_index_ready(*index_id)? {
                 return Err(ElmdbError::new(ErrorCode::IndexNotReady, "vector index is not ready"));
             }
             let Some(db) = ctx.open_index_ro(*index_id)? else {
@@ -3373,7 +3652,7 @@ fn eval_score_signal<R: KvRead>(
                 ));
             }
             ctx.recorder.record_subdb_range(def.slot, &[0x00], &[0x05]);
-            if !is_index_ready(ctx.txn, &ctx.dbs, *index_id)? {
+            if !ctx.is_index_ready(*index_id)? {
                 return Err(ElmdbError::new(ErrorCode::IndexNotReady, "vector index is not ready"));
             }
             let Some(db) = ctx.open_index_ro(*index_id)? else {
@@ -3395,7 +3674,7 @@ fn eval_score_signal<R: KvRead>(
                 ));
             }
             ctx.recorder.record_subdb_range(def.slot, &[0x00], &[0x05]);
-            if !is_index_ready(ctx.txn, &ctx.dbs, *index_id)? {
+            if !ctx.is_index_ready(*index_id)? {
                 return Err(ElmdbError::new(ErrorCode::IndexNotReady, "rank index is not ready"));
             }
             let Some(db) = ctx.open_index_ro(*index_id)? else {
@@ -3470,7 +3749,7 @@ fn eval_score_signal<R: KvRead>(
             if !ctx.force_unoptimized
                 && candidates.is_none_or(|c| c.len() > 256)
                 && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = input
-                && let Some(idx) = find_ready_value_index(ctx.txn, &ctx.dbs, ctx.schema, *type_id, *field)?
+                && let Some(idx) = ctx.find_ready_value_index(*type_id, *field)?
                 && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
                 && let Some(db) = ctx.open_index_ro(idx.id)?
             {
@@ -4284,7 +4563,7 @@ fn bind_order_plan<'a, R: KvRead>(
         ctx.order_plan_consumed = true;
         cached
     } else {
-        plan_order_slice(ctx.txn, &ctx.dbs, ctx.schema, ctx.collators, input, order, after, limit)?.0
+        plan_order_slice(ctx.txn, &ctx.dbs, ctx.meta_cache, ctx.schema, ctx.collators, input, order, after, limit)?.0
     };
 
     match chosen {
@@ -4387,14 +4666,7 @@ fn bind_order_plan<'a, R: KvRead>(
                         // Warm-cache parity with cold cache and `try_covering_rows`: when a wider
                         // cached compound index overflows 502 B on long runtime literals, fall back
                         // to the best narrower ready compound/single-column index instead of FullSort/TopKHeap.
-                        find_best_compound_value_index(
-                            ctx.txn,
-                            &ctx.dbs,
-                            ctx.schema,
-                            *type_id,
-                            &conjuncts,
-                            Some(*field),
-                        )?
+                        ctx.find_best_compound_value_index(*type_id, &conjuncts, Some(*field))?
                     }
                     CompoundMatchOutcome::NoMatch => None,
                 };
@@ -4468,7 +4740,7 @@ fn try_bind_filtered_value_order<'a, R: KvRead>(
     for idx in &ctx.schema.indexes {
         if idx.type_id == *type_id
             && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.as_slice() == [*field])
-            && is_index_ready(ctx.txn, &ctx.dbs, idx.id)?
+            && ctx.is_index_ready(idx.id)?
         {
             order_idx = Some(idx);
             break;
@@ -4501,7 +4773,7 @@ fn try_bind_filtered_value_order<'a, R: KvRead>(
 
     let mut conjuncts = Vec::new();
     flatten_and(expr, &mut conjuncts);
-    let Some(m) = find_best_compound_value_index(ctx.txn, &ctx.dbs, ctx.schema, *type_id, &conjuncts, None)? else {
+    let Some(m) = ctx.find_best_compound_value_index(*type_id, &conjuncts, None)? else {
         return Ok(None);
     };
     // Require all conjuncts to be covered by the filter index so `filter_count` is not
@@ -5384,13 +5656,17 @@ mod budget_tests {
             budgets: ExecBudgets::default(),
             collators: &collators,
             csr_cache: None,
+            meta_cache: None,
             force_unoptimized: false,
             heap_used: 0,
             row_cache: FxHashMap::default(),
+            raw_row_cache: FxHashMap::default(),
+            cache_raw_rows: false,
             regex_cache: FxHashMap::default(),
             cached_strategy: None,
             order_plan_consumed: false,
             last_emitted_pair: None,
+            last_cursor_field_value: None,
             explain: ExplainPlan::default(),
         };
 
@@ -5569,17 +5845,32 @@ mod budget_tests {
             budgets: ExecBudgets::default(),
             collators: &collators,
             csr_cache: None,
+            meta_cache: None,
             force_unoptimized: false,
             heap_used: 0,
             row_cache: FxHashMap::default(),
+            raw_row_cache: FxHashMap::default(),
+            cache_raw_rows: false,
             regex_cache: FxHashMap::default(),
             cached_strategy: Some(&strat),
             order_plan_consumed: false,
             last_emitted_pair: None,
+            last_cursor_field_value: None,
             explain: ExplainPlan::default(),
         };
         assert_eq!(ctx.find_ready_value_index_cached(tid, fk).unwrap().unwrap().id, id_of("val_b"));
         assert_eq!(ctx.find_ready_trigram_index_cached(tid, fk).unwrap().unwrap().id, id_of("tri_b"));
+        // Also exercise the public uncached optimizer entry points directly.
+        assert_eq!(
+            crate::optimizer::find_ready_value_index(&ro, &eng.dbs(), &sc, tid, fk).unwrap().unwrap().id,
+            id_of("val_a")
+        );
+        assert!(crate::optimizer::find_ready_value_index(&ro, &eng.dbs(), &sc, TypeId(99), fk).unwrap().is_none());
+        assert_eq!(
+            crate::optimizer::find_ready_trigram_index(&ro, &eng.dbs(), &sc, tid, fk).unwrap().unwrap().id,
+            id_of("tri_a")
+        );
+        assert!(crate::optimizer::find_ready_trigram_index(&ro, &eng.dbs(), &sc, TypeId(99), fk).unwrap().is_none());
         // Verify `bind_order_plan` consumes `cached_strategy.order_plan` (`ord_b`) on first call and falls back
         // to fresh `plan_order_slice` (`ord_a`) on a second/nested call (`order_plan_consumed == true`)!
         let ord_src = LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false });
@@ -7137,6 +7428,8 @@ mod budget_tests {
         use std::ops::Bound;
         use std::path::PathBuf;
 
+        /// Thin `KvRead` wrapper that enables `count_in` over `SimKvStore` so selectivity-driven
+        /// `FilteredValueOrder` planning is directly exercised in `elmdb-query` unit tests.
         struct CountedRead<'a, R: KvRead>(&'a R);
 
         impl<'a, R: KvRead> KvRead for CountedRead<'a, R> {
@@ -7268,13 +7561,17 @@ mod budget_tests {
             budgets: ExecBudgets::default(),
             collators: &collators,
             csr_cache: None,
+            meta_cache: None,
             force_unoptimized: false,
             heap_used: 0,
             row_cache: FxHashMap::default(),
+            raw_row_cache: FxHashMap::default(),
+            cache_raw_rows: false,
             regex_cache: FxHashMap::default(),
             cached_strategy: None,
             order_plan_consumed: false,
             last_emitted_pair: None,
+            last_cursor_field_value: None,
             explain: ExplainPlan::default(),
         };
 
@@ -7292,6 +7589,7 @@ mod budget_tests {
             _ => panic!("expected FilteredValueOrder(z_idx_priority)"),
         }
 
+        // Low-selectivity filter ("urgent": 4 of 40 rows -> 2*5*40=400 >= 4*4=16) must decline.
         let urgent_filter = LogicalNode::Filter {
             input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: task_t.id, include_trashed: false })),
             expr: FilterExpr::Eq(f_status, CanonicalValue::String("urgent".into())),

@@ -16,7 +16,7 @@ pub mod protocol;
 
 pub use db::{
     BackupInto, Database, HostBeforeCommitFn, HostEdgeDelta, HostEntityDelta, HostHookDelta, OpenOptions,
-    PrimaryRecord, ScopedTransactReceipt, TransactOptions,
+    PrimaryRecord, ReadView, ScopedTransactReceipt, TransactOptions,
 };
 pub use elmdb_engine::{
     BatchOutcome, BeforeCommitHook, Cardinality, CompiledSchema, EntityKey, FieldId, FieldMask, HookCtx, IndexId,
