@@ -1114,7 +1114,15 @@ mod streaming_check_tests {
         let mut indexes = BTreeMap::new();
         indexes.insert(
             "by_name".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["name".into()], unique: false, store_ext_id: true } },
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["name".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
+            },
         );
         indexes.insert(
             "ord_name".into(),

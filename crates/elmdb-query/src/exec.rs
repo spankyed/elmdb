@@ -8980,7 +8980,15 @@ mod budget_tests {
         let mut note_indexes = BTreeMap::new();
         note_indexes.insert(
             "idx_note_title".into(),
-            RawIndex { kind: RawIndexKind::Value { fields: vec!["title".into()], unique: false, store_ext_id: true } },
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["title".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec![],
+                    preview_field: None,
+                },
+            },
         );
         raw.types.insert("Note".into(), RawType { fields, indexes: note_indexes, ..Default::default() });
         let mut other_indexes = BTreeMap::new();
@@ -9063,6 +9071,8 @@ mod budget_tests {
                     fields: &[title_fid],
                     unique: false,
                     store_ext_id: true,
+                    include: &[],
+                    preview_field: None,
                 },
                 n1_key,
                 None,
