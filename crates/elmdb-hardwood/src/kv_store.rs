@@ -2114,7 +2114,7 @@ impl HardwoodKvStore {
     /// zero actor hops).
     #[must_use]
     pub fn durability_worker_sync_count(&self) -> u64 {
-        self.actor.durability_sync_count.load(Ordering::Relaxed)
+        self.actor.durability_sync_count.load(Ordering::Acquire)
     }
 
     /// Gracefully stops the owner thread (running the durability worker's final sync pass and

@@ -370,7 +370,7 @@ fn run_worker_loop(dir: PathBuf, shared: Arc<WorkerShared>) {
             continue;
         };
 
-        shared.sync_count.fetch_add(1, Ordering::Relaxed);
+        shared.sync_count.fetch_add(1, Ordering::Release);
         let sync_res = worker_store.wait_durable(target);
 
         match sync_res {
@@ -381,6 +381,11 @@ fn run_worker_loop(dir: PathBuf, shared: Arc<WorkerShared>) {
                 let proven_head =
                     if post_head != Seq::NONE && matches!(worker_store.durable(post_head), Ok(Durability::Durable)) {
                         Some(post_head)
+                    } else if head != Seq::NONE
+                        && head != post_head
+                        && matches!(worker_store.durable(head), Ok(Durability::Durable))
+                    {
+                        Some(head)
                     } else if matches!(target_outcome, Durability::Durable) && target != Seq::NONE {
                         Some(target)
                     } else {
