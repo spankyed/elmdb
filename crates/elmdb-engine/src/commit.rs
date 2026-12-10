@@ -4709,7 +4709,7 @@ pub fn scan_type_keys_in_range<R: KvRead>(
     let out_cap = live.len().saturating_add(trashed.len()).min(limit);
     let mut merged = Vec::with_capacity(out_cap);
     let (mut i, mut j) = (0usize, 0usize);
-    while merged.len() < limit && (i < live.len() || j < trashed.len()) {
+    while merged.len() < limit {
         match (live.get(i), trashed.get(j)) {
             (Some(&a), Some(&b)) => {
                 if a < b {
@@ -7095,5 +7095,100 @@ mod projected_read_tests {
         assert_eq!(count_type_keys(&ro, &dbs, tid_empty, true).unwrap(), Some(0));
         assert_eq!(count_type_keys(&ro, &dbs, tid_trashed_only, false).unwrap(), Some(0));
         assert_eq!(count_type_keys(&ro, &dbs, tid_trashed_only, true).unwrap(), Some(2));
+
+        // Kill mutant `merged.len() < limit` -> `<=` in `scan_type_keys_in_range`.
+        assert_eq!(
+            scan_type_keys_in_range(&ro, &dbs, tid_min, None, None, 2).unwrap(),
+            vec![EntityKey(1), EntityKey(2)]
+        );
+        assert_eq!(
+            scan_type_keys_in_range(&ro, &dbs, tid_max, None, None, 4).unwrap(),
+            vec![EntityKey(10), EntityKey(11), EntityKey(12), EntityKey(20)]
+        );
+        drop(ro);
+
+        // Kill mutants on `was_trashed != is_trashed` (`true` and `false`) in `apply_entity_trash_state`.
+        struct WriteCountTxn<'a, W> {
+            inner: &'a mut W,
+            puts: usize,
+            dels: usize,
+        }
+        impl<W: KvRead> KvRead for WriteCountTxn<'_, W> {
+            type Cursor<'a>
+                = W::Cursor<'a>
+            where
+                Self: 'a;
+            fn get(
+                &self,
+                db: SubDbHandle,
+                key: &[u8],
+            ) -> std::result::Result<Option<elmdb_storage::KvBytes<'_>>, StorageError> {
+                self.inner.get(db, key)
+            }
+            fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
+                self.inner.cursor(db)
+            }
+            fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
+                self.inner.entries(db)
+            }
+            fn txnid(&self) -> u64 {
+                self.inner.txnid()
+            }
+            fn open_subdb_existing(
+                &self,
+                name: &str,
+                flags: DbFlags,
+            ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+                self.inner.open_subdb_existing(name, flags)
+            }
+        }
+        impl<W: KvMut> KvMut for WriteCountTxn<'_, W> {
+            fn open_subdb(&mut self, name: &str, flags: DbFlags) -> std::result::Result<SubDbHandle, StorageError> {
+                self.inner.open_subdb(name, flags)
+            }
+            fn put(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> std::result::Result<(), StorageError> {
+                self.puts += 1;
+                self.inner.put(db, key, val)
+            }
+            fn put_no_overwrite(
+                &mut self,
+                db: SubDbHandle,
+                key: &[u8],
+                val: &[u8],
+            ) -> std::result::Result<bool, StorageError> {
+                self.puts += 1;
+                self.inner.put_no_overwrite(db, key, val)
+            }
+            fn del(&mut self, db: SubDbHandle, key: &[u8]) -> std::result::Result<bool, StorageError> {
+                self.dels += 1;
+                self.inner.del(db, key)
+            }
+            fn truncate(&mut self, db: SubDbHandle) -> std::result::Result<(), StorageError> {
+                self.inner.truncate(db)
+            }
+        }
+
+        let mut w = eng.gate.begin_write().unwrap();
+        let mut cw = WriteCountTxn { inner: &mut w, puts: 0, dels: 0 };
+        apply_entity_trash_state(&mut cw, &dbs, TypeId(7), EntityKey(100), None, Some(false), None).unwrap();
+        assert_eq!((cw.puts, cw.dels), (1, 0), "create live writes 1 key");
+
+        cw.puts = 0;
+        cw.dels = 0;
+        apply_entity_trash_state(&mut cw, &dbs, TypeId(7), EntityKey(100), Some(false), Some(false), None).unwrap();
+        assert_eq!((cw.puts, cw.dels), (0, 0), "unchanged trash state must not rewrite membership key");
+
+        cw.puts = 0;
+        cw.dels = 0;
+        apply_entity_trash_state(&mut cw, &dbs, TypeId(7), EntityKey(100), Some(false), Some(true), None).unwrap();
+        assert_eq!((cw.puts, cw.dels), (1, 1), "live -> trashed must delete old key and insert new key");
+        assert!(cw.get(dbs.adj, &type_membership_key(TypeId(7), EntityKey(100), false)).unwrap().is_none());
+        assert!(cw.get(dbs.adj, &type_membership_key(TypeId(7), EntityKey(100), true)).unwrap().is_some());
+
+        cw.puts = 0;
+        cw.dels = 0;
+        apply_entity_trash_state(&mut cw, &dbs, TypeId(7), EntityKey(100), Some(true), None, None).unwrap();
+        assert_eq!((cw.puts, cw.dels), (0, 1), "destroy trashed must delete membership key");
+        w.commit().unwrap();
     }
 }

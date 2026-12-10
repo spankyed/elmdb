@@ -7313,6 +7313,8 @@ mod budget_tests {
         struct SpyCountedRead<'a, R: KvRead> {
             inner: &'a R,
             count_in_calls: Cell<usize>,
+            entity_db: SubDbHandle,
+            entity_get_calls: Cell<usize>,
         }
 
         impl<'a, R: KvRead> KvRead for SpyCountedRead<'a, R> {
@@ -7322,6 +7324,9 @@ mod budget_tests {
                 Self: 'c;
 
             fn get(&self, db: SubDbHandle, key: &[u8]) -> std::result::Result<Option<KvBytes<'_>>, StorageError> {
+                if db == self.entity_db {
+                    self.entity_get_calls.set(self.entity_get_calls.get() + 1);
+                }
                 self.inner.get(db, key)
             }
 
@@ -7451,7 +7456,12 @@ mod budget_tests {
         });
 
         // 1. Optimized mode with counted backend: uses `count_in`, sets `count_pushdown = true`, records once per type.
-        let spy_ro = SpyCountedRead { inner: &ro, count_in_calls: Cell::new(0) };
+        let spy_ro = SpyCountedRead {
+            inner: &ro,
+            count_in_calls: Cell::new(0),
+            entity_db: eng.dbs().entities,
+            entity_get_calls: Cell::new(0),
+        };
         let mut rec = SpyRecorder::default();
         let out_opt = qe
             .execute_with_dbs(
@@ -7469,7 +7479,12 @@ mod budget_tests {
         assert_eq!(spy_ro.count_in_calls.get(), 1);
         assert_eq!(rec.type_scans, vec![tid_a]);
 
-        let spy_ro_multi = SpyCountedRead { inner: &ro, count_in_calls: Cell::new(0) };
+        let spy_ro_multi = SpyCountedRead {
+            inner: &ro,
+            count_in_calls: Cell::new(0),
+            entity_db: eng.dbs().entities,
+            entity_get_calls: Cell::new(0),
+        };
         let mut rec_multi = SpyRecorder::default();
         let out_multi = qe
             .execute_with_dbs(
@@ -7488,7 +7503,12 @@ mod budget_tests {
         assert_eq!(rec_multi.type_scans, vec![tid_a, tid_b]);
 
         // 2. ForceUnoptimizedScan must NEVER take the `count_type_keys` fast path (differential oracle independence).
-        let spy_ro_unopt = SpyCountedRead { inner: &ro, count_in_calls: Cell::new(0) };
+        let spy_ro_unopt = SpyCountedRead {
+            inner: &ro,
+            count_in_calls: Cell::new(0),
+            entity_db: eng.dbs().entities,
+            entity_get_calls: Cell::new(0),
+        };
         let mut rec_unopt = SpyRecorder::default();
         let out_unopt = qe
             .execute_with_dbs(
@@ -7542,6 +7562,79 @@ mod budget_tests {
             rec_sim_multi.type_scans,
             vec![tid_a, tid_b],
             "non-counted Types fallback must record each type scan once, not twice"
+        );
+
+        // 4. Kill mutants on `StreamOp::next_batch` (`*include_trashed || ctx.force_unoptimized`) and
+        //    `eval_source(Types)` (`ctx.force_unoptimized && !*include_trashed`):
+        //    4a. Single-type `include_trashed: true` in Optimized mode must return BOTH live + trashed.
+        let single_trashed_ids = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid_a, include_trashed: true })),
+            terminal: TerminalSpec::Ids,
+        });
+        let out_st = qe
+            .execute_with_dbs(
+                &ro,
+                eng.dbs(),
+                &sc,
+                &single_trashed_ids,
+                ExecBudgets::default(),
+                &mut NoopReadRecorder,
+                ExecMode::Optimized,
+            )
+            .unwrap();
+        assert!(matches!(out_st.result, QueryResult::Ids(ref v) if v.len() == 2));
+
+        //    4b. Multi-type `include_trashed: true` in ForceUnoptimizedScan must return all 3 entities (incl. trashed).
+        let multi_trashed_ids = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Source(SourceSpec::Types {
+                type_ids: vec![tid_a, tid_b],
+                include_trashed: true,
+            })),
+            terminal: TerminalSpec::Ids,
+        });
+        let out_mt_unopt = qe
+            .execute_with_dbs(
+                &ro,
+                eng.dbs(),
+                &sc,
+                &multi_trashed_ids,
+                ExecBudgets::default(),
+                &mut NoopReadRecorder,
+                ExecMode::ForceUnoptimizedScan,
+            )
+            .unwrap();
+        assert!(matches!(out_mt_unopt.result, QueryResult::Ids(ref v) if v.len() == 3));
+
+        //    4c. Multi-type `include_trashed: false` in Optimized mode must do 0 `dbs.entities` reads!
+        let multi_live_ids = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Source(SourceSpec::Types {
+                type_ids: vec![tid_a, tid_b],
+                include_trashed: false,
+            })),
+            terminal: TerminalSpec::Ids,
+        });
+        let spy_live = SpyCountedRead {
+            inner: &ro,
+            count_in_calls: Cell::new(0),
+            entity_db: eng.dbs().entities,
+            entity_get_calls: Cell::new(0),
+        };
+        let out_ml_opt = qe
+            .execute_with_dbs(
+                &spy_live,
+                eng.dbs(),
+                &sc,
+                &multi_live_ids,
+                ExecBudgets::default(),
+                &mut NoopReadRecorder,
+                ExecMode::Optimized,
+            )
+            .unwrap();
+        assert!(matches!(out_ml_opt.result, QueryResult::Ids(ref v) if v.len() == 2));
+        assert_eq!(
+            spy_live.entity_get_calls.get(),
+            0,
+            "Optimized Types(include_trashed=false) must read 0 entity headers"
         );
     }
 }
