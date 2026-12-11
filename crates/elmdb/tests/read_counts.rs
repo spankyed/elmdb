@@ -375,6 +375,21 @@ fn v3_read_and_watch_operation_counts_hold_invariants() {
     );
     log_counts("watch_poll_after_unrelated_commit", c_watch);
 
+    // 9b. Closure watch (`read_tracked` + `Db::changes`): unrelated commit does 0 snapshots & 0 page reads.
+    let (cw_val, _cw_seq) =
+        db.read_tracked_watch(1, |ro| ro.get_row("item-0000")).expect("register tracked closure watch");
+    assert!(cw_val.is_some());
+    db.execute_batch(&[WireOp::Create {
+        type_name: "Other".into(),
+        external_id: Some("other-2".into()),
+        fields: vec![("note".into(), CanonicalValue::String("still-unrelated".into()))],
+    }])
+    .expect("unrelated commit 2");
+    let (cw_changed, c_closure_watch) = measure(|| db.tracked_watch_changed(1).expect("tracked_watch_changed"));
+    assert!(!cw_changed, "unrelated commit must not dirty tracked closure watch");
+    log_counts("closure_watch_check_after_unrelated_commit", c_closure_watch);
+    assert!(db.unregister_tracked_watch(1));
+
     // 10. `stats()` single snapshot + 0 actor hops.
     let (_st, c_stats) = measure(|| db.stats().expect("stats"));
     log_counts("stats", c_stats);
@@ -526,6 +541,19 @@ fn v3_read_and_watch_operation_counts_hold_invariants() {
     assert_eq!(c_watch.actor_hops, 0, "untouched commit must do 0 actor hops on watch poll: {c_watch:?}");
     assert_eq!(c_watch.entity_gets, 0, "untouched commit must re-evaluate 0 watches (0 entity gets): {c_watch:?}");
     assert_eq!(c_watch.pages_read, 0, "untouched commit must read 0 pages on watch poll: {c_watch:?}");
+
+    assert_eq!(
+        c_closure_watch.snapshots, 0,
+        "unrelated commit must open 0 snapshots on tracked closure watch check: {c_closure_watch:?}"
+    );
+    assert_eq!(
+        c_closure_watch.entity_gets, 0,
+        "unrelated commit must do 0 entity gets on tracked closure watch check: {c_closure_watch:?}"
+    );
+    assert_eq!(
+        c_closure_watch.pages_read, 0,
+        "unrelated commit must read 0 pages on tracked closure watch check: {c_closure_watch:?}"
+    );
 
     assert_eq!(c_stats.snapshots, 1, "stats snapshots: {c_stats:?}");
     assert_eq!(c_stats.actor_hops, 0, "stats actor_hops: {c_stats:?}");

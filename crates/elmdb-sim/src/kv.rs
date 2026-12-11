@@ -1,17 +1,19 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
 use std::sync::Arc;
 
 use elmdb_storage::locks::sync::{AtomicU32, Ordering as AtomicOrdering, PlainMutex as Mutex};
 use elmdb_storage::{
-    CommitReceipt, DbFlags, KvBytes, KvCursor, KvEntry, KvMut, KvRead, KvStore, KvWrite, LockScopeId, StorageError,
-    SubDbHandle,
+    CommitReceipt, DbFlags, JournalCommitChanges, KvBytes, KvCursor, KvEntry, KvMut, KvRead, KvStore, KvWrite,
+    LockScopeId, StorageError, SubDbHandle,
 };
 
 /// Maximum key size matching the engine's 511-byte key ceiling.
 pub const MAX_KEY_BYTES: usize = 511;
+const SIM_JOURNAL_WINDOW: usize = 4096;
+const SIM_JOURNAL_POINT_KEY_CAP: usize = 256;
 
 /// Configuration for `SimKvStore` limits.
 #[derive(Debug, Clone, Copy)]
@@ -84,6 +86,7 @@ impl PartialOrd for SimKey {
 
 #[derive(Debug, Clone)]
 struct SimSubDb {
+    name: String,
     flags: DbFlags,
     entries: BTreeMap<SimKey, Vec<u8>>,
 }
@@ -98,11 +101,43 @@ struct KvSnapshot {
     /// Tracks whether this write snapshot contains any mutation since txn start
     /// (committing a no-op write txn does not bump `txnid`).
     dirty: bool,
+    pending_maintains: bool,
+    pending_broad_change: bool,
+    pending_point_keys: Vec<(String, Vec<u8>)>,
 }
 
 impl KvSnapshot {
     fn empty() -> Self {
-        Self { txnid: 0, next_handle: 1, by_name: BTreeMap::new(), dbs: BTreeMap::new(), approx_bytes: 0, dirty: false }
+        Self {
+            txnid: 0,
+            next_handle: 1,
+            by_name: BTreeMap::new(),
+            dbs: BTreeMap::new(),
+            approx_bytes: 0,
+            dirty: false,
+            pending_maintains: false,
+            pending_broad_change: false,
+            pending_point_keys: Vec::new(),
+        }
+    }
+
+    fn record_point_key(&mut self, tree_name: &str, key: &SimKey) {
+        if self.pending_broad_change {
+            return;
+        }
+        if !matches!(tree_name, "meta" | "entities" | "adj" | "embeddings") {
+            return;
+        }
+        if tree_name == "embeddings" || self.pending_point_keys.len() >= SIM_JOURNAL_POINT_KEY_CAP {
+            self.pending_broad_change = true;
+            self.pending_point_keys.clear();
+            return;
+        }
+        let encoded = match key {
+            SimKey::Int(n, _) => n.to_be_bytes().to_vec(),
+            SimKey::Bytes(b) => b.clone(),
+        };
+        self.pending_point_keys.push((tree_name.to_owned(), encoded));
     }
 }
 
@@ -114,6 +149,9 @@ struct StoreInner {
     /// Latest synced snapshot persisted to durable storage.
     disk_snap: Arc<KvSnapshot>,
     active_writer: bool,
+    /// Bounded in-memory change journal mirroring `hardwood::Db::changes`.
+    journal: VecDeque<JournalCommitChanges>,
+    journal_evicted_through: u64,
 }
 
 /// Deterministic in-memory MVCC KV store with nested savepoints, `drop_subdb`, fault injection,
@@ -136,6 +174,8 @@ impl SimKvStore {
                 mem_snap: Arc::clone(&initial),
                 disk_snap: initial,
                 active_writer: false,
+                journal: VecDeque::new(),
+                journal_evicted_through: 0,
             })),
             inject_commit_io_fails: Arc::new(AtomicU32::new(0)),
             inject_commit_corrupt_fails: Arc::new(AtomicU32::new(0)),
@@ -162,8 +202,10 @@ impl SimKvStore {
     /// the last `sync()`ed durable snapshot.
     pub fn crash_power_loss(&self) {
         let mut inner = self.inner.lock();
+        let disk_txnid = inner.disk_snap.txnid;
         inner.mem_snap = Arc::clone(&inner.disk_snap);
         inner.active_writer = false;
+        inner.journal.retain(|entry| entry.txnid <= disk_txnid);
     }
 
     fn take_fault(counter: &AtomicU32) -> bool {
@@ -445,7 +487,7 @@ impl KvMut for SimRwTxn {
             .checked_add(1)
             .ok_or_else(|| StorageError::ResourceLimit("simulated sub-DB handle space exhausted".to_owned()))?;
         snap.by_name.insert(name.to_owned(), handle);
-        snap.dbs.insert(handle, SimSubDb { flags, entries: BTreeMap::new() });
+        snap.dbs.insert(handle, SimSubDb { name: name.to_owned(), flags, entries: BTreeMap::new() });
         snap.dirty = true;
         Ok(handle)
     }
@@ -453,17 +495,21 @@ impl KvMut for SimRwTxn {
     fn put(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> Result<(), StorageError> {
         let map_size = self.inner.lock().config.map_size;
         let snap = self.top_mut();
-        let sub = snap.dbs.get_mut(&db).ok_or(StorageError::InvalidSubDb { handle: db.raw() })?;
-        let parsed = SimKey::from_slice(sub.flags, key)?;
-        let prev_len = sub.entries.get(&parsed).map(|v| parsed.as_bytes().len() + v.len()).unwrap_or(0);
-        let new_len = parsed.as_bytes().len() + val.len();
-        let next_bytes = snap.approx_bytes.saturating_sub(prev_len).saturating_add(new_len);
-        if next_bytes > map_size {
-            return Err(StorageError::StorageFull(format!(
-                "simulated store capacity exceeded ({next_bytes} > {map_size})"
-            )));
-        }
-        sub.entries.insert(parsed, val.to_vec());
+        let (parsed, tree_name, next_bytes) = {
+            let sub = snap.dbs.get(&db).ok_or(StorageError::InvalidSubDb { handle: db.raw() })?;
+            let parsed = SimKey::from_slice(sub.flags, key)?;
+            let prev_len = sub.entries.get(&parsed).map(|v| parsed.as_bytes().len() + v.len()).unwrap_or(0);
+            let new_len = parsed.as_bytes().len() + val.len();
+            let next_bytes = snap.approx_bytes.saturating_sub(prev_len).saturating_add(new_len);
+            if next_bytes > map_size {
+                return Err(StorageError::StorageFull(format!(
+                    "simulated store capacity exceeded ({next_bytes} > {map_size})"
+                )));
+            }
+            (parsed, sub.name.clone(), next_bytes)
+        };
+        snap.record_point_key(&tree_name, &parsed);
+        snap.dbs.get_mut(&db).expect("subdb verified").entries.insert(parsed, val.to_vec());
         snap.approx_bytes = next_bytes;
         snap.dirty = true;
         Ok(())
@@ -482,12 +528,16 @@ impl KvMut for SimRwTxn {
 
     fn del(&mut self, db: SubDbHandle, key: &[u8]) -> Result<bool, StorageError> {
         let snap = self.top_mut();
-        let sub = snap.dbs.get_mut(&db).ok_or(StorageError::InvalidSubDb { handle: db.raw() })?;
-        let parsed = SimKey::from_slice(sub.flags, key)?;
-        match sub.entries.remove(&parsed) {
+        let (parsed, tree_name) = {
+            let sub = snap.dbs.get(&db).ok_or(StorageError::InvalidSubDb { handle: db.raw() })?;
+            (SimKey::from_slice(sub.flags, key)?, sub.name.clone())
+        };
+        let removed = snap.dbs.get_mut(&db).expect("subdb verified").entries.remove(&parsed);
+        match removed {
             Some(old) => {
                 let freed = parsed.as_bytes().len() + old.len();
                 snap.approx_bytes = snap.approx_bytes.saturating_sub(freed);
+                snap.record_point_key(&tree_name, &parsed);
                 snap.dirty = true;
                 Ok(true)
             }
@@ -503,6 +553,8 @@ impl KvMut for SimRwTxn {
             sub.entries.clear();
             snap.approx_bytes = snap.approx_bytes.saturating_sub(freed);
         }
+        snap.pending_broad_change = true;
+        snap.pending_point_keys.clear();
         snap.dirty = true;
         Ok(())
     }
@@ -517,6 +569,8 @@ impl KvMut for SimRwTxn {
             let freed: usize = sub.entries.iter().map(|(k, v)| k.as_bytes().len() + v.len()).sum();
             snap.approx_bytes = snap.approx_bytes.saturating_sub(freed);
         }
+        snap.pending_broad_change = true;
+        snap.pending_point_keys.clear();
         snap.dirty = true;
         Ok(true)
     }
@@ -552,6 +606,15 @@ impl KvWrite for SimRwTxn {
         u32::try_from(self.stack.len().saturating_sub(1)).expect("depth fits u32")
     }
 
+    fn commit_seq_override(&self) -> Option<u64> {
+        Some(self.stack[0].txnid.saturating_add(1))
+    }
+
+    fn mark_maintains(&mut self) -> Result<(), StorageError> {
+        self.top_mut().pending_maintains = true;
+        Ok(())
+    }
+
     fn commit(mut self) -> Result<CommitReceipt, StorageError> {
         let depth = self.savepoint_depth();
         if depth != 0 {
@@ -565,16 +628,28 @@ impl KvWrite for SimRwTxn {
         }
         let mut final_snap = self.stack.pop().expect("root snapshot");
         let was_dirty = final_snap.dirty;
+        let maintains = final_snap.pending_maintains;
+        let has_broad_change = final_snap.pending_broad_change;
+        let point_keys = std::mem::take(&mut final_snap.pending_point_keys);
         final_snap.dirty = false;
+        final_snap.pending_maintains = false;
+        final_snap.pending_broad_change = false;
 
         let mut inner = self.inner.lock();
         if was_dirty {
             final_snap.txnid = inner.mem_snap.txnid.saturating_add(1);
+            let txnid = final_snap.txnid;
             let arc = Arc::new(final_snap);
             inner.mem_snap = Arc::clone(&arc);
+            inner.journal.push_back(JournalCommitChanges { txnid, maintains, has_broad_change, point_keys });
+            while inner.journal.len() > SIM_JOURNAL_WINDOW {
+                if let Some(evicted) = inner.journal.pop_front() {
+                    inner.journal_evicted_through = inner.journal_evicted_through.max(evicted.txnid);
+                }
+            }
             inner.active_writer = false;
             self.finished = true;
-            Ok(CommitReceipt { txnid: arc.txnid })
+            Ok(CommitReceipt { txnid })
         } else {
             let txnid = inner.mem_snap.txnid;
             inner.active_writer = false;
@@ -613,6 +688,8 @@ impl KvStore for SimKvStore {
         inner.active_writer = true;
         let mut snap = (*inner.mem_snap).clone();
         snap.dirty = false;
+        snap.pending_broad_change = false;
+        snap.pending_point_keys.clear();
         drop(inner);
         Ok(SimRwTxn {
             inner: Arc::clone(&self.inner),
@@ -655,6 +732,14 @@ impl KvStore for SimKvStore {
 
     fn page_size(&self) -> usize {
         self.inner.lock().config.page_size
+    }
+
+    fn journal_changes_since(&self, after_txnid: u64) -> Result<Option<Vec<JournalCommitChanges>>, StorageError> {
+        let inner = self.inner.lock();
+        if after_txnid < inner.journal_evicted_through {
+            return Ok(None);
+        }
+        Ok(Some(inner.journal.iter().filter(|c| c.txnid > after_txnid).cloned().collect()))
     }
 }
 
@@ -846,5 +931,85 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn stage2d_journal_changes_savepoints_broad_crash_and_overflow() {
+        let store = SimKvStore::default();
+        // 1. Point keys (INTEGER_KEY encoded BE + bytes trees) and ignored non-tracked trees.
+        let (_h_ent, h_adj, h_emb, h_other) = {
+            let mut rw = store.begin_write().unwrap();
+            assert_eq!(rw.commit_seq_override(), Some(1));
+            let h_ent = rw.open_subdb("entities", DbFlags::INTEGER_KEY).unwrap();
+            let h_adj = rw.open_subdb("adj", DbFlags::DEFAULT).unwrap();
+            let h_emb = rw.open_subdb("embeddings", DbFlags::DEFAULT).unwrap();
+            let h_other = rw.open_subdb("blobs", DbFlags::DEFAULT).unwrap();
+            rw.put(h_ent, &42u64.to_ne_bytes(), b"row").unwrap();
+            rw.put(h_adj, b"\x05\x00\x01", b"").unwrap();
+            rw.put(h_other, b"ignored", b"blob").unwrap();
+            // Savepoint rollback discards its point keys + broad flag + maintains flag!
+            let sp = rw.begin_savepoint().unwrap();
+            rw.put(h_emb, b"emb", b"v").unwrap();
+            rw.mark_maintains().unwrap();
+            rw.abort_savepoint(sp).unwrap();
+            let rec = rw.commit().unwrap();
+            assert_eq!(rec.txnid, 1);
+            (h_ent, h_adj, h_emb, h_other)
+        };
+        store.sync().unwrap();
+
+        let changes = store.journal_changes_since(0).unwrap().expect("within window");
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].txnid, 1);
+        assert!(!changes[0].maintains);
+        assert!(!changes[0].has_broad_change);
+        assert_eq!(
+            changes[0].point_keys,
+            vec![("entities".to_owned(), 42u64.to_be_bytes().to_vec()), ("adj".to_owned(), b"\x05\x00\x01".to_vec())]
+        );
+
+        // 2. Embeddings write + maintains flag marks broad change; power-loss crash prunes unsynced commits.
+        {
+            let mut rw = store.begin_write().unwrap();
+            assert_eq!(rw.commit_seq_override(), Some(2));
+            rw.put(h_emb, b"e1", b"v").unwrap();
+            rw.mark_maintains().unwrap();
+            assert_eq!(rw.commit().unwrap().txnid, 2);
+        }
+        let c2 = store.journal_changes_since(1).unwrap().unwrap();
+        assert_eq!(c2.len(), 1);
+        assert_eq!(c2[0].txnid, 2);
+        assert!(c2[0].maintains);
+        assert!(c2[0].has_broad_change);
+        assert!(c2[0].point_keys.is_empty());
+
+        store.crash_power_loss();
+        assert!(store.journal_changes_since(1).unwrap().unwrap().is_empty());
+
+        // 3. Truncate / drop_subdb set broad change.
+        {
+            let mut rw = store.begin_write().unwrap();
+            rw.truncate(h_other).unwrap();
+            assert_eq!(rw.commit().unwrap().txnid, 2);
+        }
+        assert!(store.journal_changes_since(1).unwrap().unwrap()[0].has_broad_change);
+        {
+            let mut rw = store.begin_write().unwrap();
+            assert!(rw.drop_subdb("blobs").unwrap());
+            assert_eq!(rw.commit().unwrap().txnid, 3);
+        }
+        assert!(store.journal_changes_since(2).unwrap().unwrap()[0].has_broad_change);
+
+        // 4. Exceeding SIM_JOURNAL_WINDOW evicts oldest commits and returns None below watermark,
+        //    Some right AT watermark.
+        for i in 0..SIM_JOURNAL_WINDOW {
+            let mut rw = store.begin_write().unwrap();
+            rw.put(h_adj, &(i as u64).to_be_bytes(), b"").unwrap();
+            rw.commit().unwrap();
+        }
+        assert!(store.journal_changes_since(0).unwrap().is_none());
+        assert!(store.journal_changes_since(2).unwrap().is_none());
+        let at_evicted = store.journal_changes_since(3).unwrap().expect("exact watermark still complete");
+        assert_eq!(at_evicted.len(), SIM_JOURNAL_WINDOW);
     }
 }

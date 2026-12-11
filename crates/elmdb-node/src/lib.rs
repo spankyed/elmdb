@@ -3107,6 +3107,83 @@ impl Database {
         })
     }
 
+    /// Executes a synchronous read-only closure watch callback inside ONE zero-hop tracked
+    /// snapshot (`hardwood::Db::read_tracked`) and stores its exact read ranges under `watch_id`.
+    #[napi(ts_return_type = "{ value: unknown; readSeq: number }")]
+    pub fn read_tracked_watch(
+        &self,
+        env: &Env,
+        watch_id: f64,
+        callback: Function<'_, (), Unknown<'_>>,
+    ) -> napi::Result<Unknown<'static>> {
+        self.health.guarded_raw(env, "Database.readTrackedWatch", || {
+            let wid = whole("watchId", Some(watch_id), 1.0)
+                .map_err(|e| napi::Error::from(JsError::from(e).into_unknown(*env)))?
+                .expect("required");
+            let raw_env = env.raw();
+            let raw_fn = callback.raw();
+            let db_key = self.read_view_key();
+            let mut thrown_raw_exc: Option<napi::sys::napi_value> = None;
+            let mut thrown_js: Option<napi::Error> = None;
+            let outcome = self.inner.read_tracked_watch(wid, |view| {
+                thrown_raw_exc = None;
+                thrown_js = None;
+                let _guard = ActiveReadViewGuard::push(db_key, view);
+                self.invoke_sync_js_callback(
+                    "Database.readTrackedWatch",
+                    raw_env,
+                    raw_fn,
+                    &mut thrown_raw_exc,
+                    &mut thrown_js,
+                )
+            });
+            match outcome {
+                Ok((value, read_seq)) => {
+                    let obj = raw_obj(raw_env)?;
+                    set_own_prop_utf8(raw_env, obj, "value", value.raw())?;
+                    let read_seq_f = js_safe_seq_f64(read_seq)
+                        .map_err(|e| napi::Error::from(JsError::from(to_js(e)).into_unknown(*env)))?;
+                    set_own_prop_utf8(raw_env, obj, "readSeq", raw_f64(raw_env, read_seq_f)?)?;
+                    // SAFETY: `obj` is a freshly constructed JS object in `raw_env`.
+                    unsafe { Unknown::from_napi_value(raw_env, obj) }
+                }
+                Err(elmdb_err) => {
+                    if elmdb_err.code == ErrorCode::Cancelled
+                        && let Some(raw_exc) = thrown_raw_exc
+                    {
+                        let _ = unsafe { napi::sys::napi_throw(raw_env, raw_exc) };
+                        Err(napi::Error::from_status(napi::Status::PendingException))
+                    } else if elmdb_err.code == ErrorCode::Cancelled
+                        && let Some(js_err) = thrown_js
+                    {
+                        Err(js_err)
+                    } else {
+                        Err(napi::Error::from(JsError::from(to_js(elmdb_err)).into_unknown(*env)))
+                    }
+                }
+            }
+        })
+    }
+
+    /// Returns `true` iff any range observed by tracked watch `watch_id` may have changed since
+    /// its last tracked snapshot (0 disk reads on hardwood's in-memory commit journal).
+    #[napi]
+    pub fn tracked_watch_changed(&self, watch_id: f64) -> Result<bool, Code> {
+        self.health.guarded("Database.trackedWatchChanged", || {
+            let wid = whole("watchId", Some(watch_id), 1.0)?.expect("required");
+            self.inner.tracked_watch_changed(wid).map_err(to_js)
+        })
+    }
+
+    /// Releases the tracked read ranges recorded for closure watch `watch_id`.
+    #[napi]
+    pub fn unregister_tracked_watch(&self, watch_id: f64) -> Result<bool, Code> {
+        self.health.guarded("Database.unregisterTrackedWatch", || {
+            let wid = whole("watchId", Some(watch_id), 1.0)?.expect("required");
+            Ok(self.inner.unregister_tracked_watch(wid))
+        })
+    }
+
     // -----------------------------------------------------------------------
     // Maintenance, Integrity, Backup, Dump, Close
     // -----------------------------------------------------------------------

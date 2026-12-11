@@ -29,6 +29,23 @@ impl SubDbHandle {
     }
 }
 
+/// Compact per-commit key-change record surfaced from a backend's in-memory change journal
+/// (e.g. `hardwood::Db::changes`) so `InvalidationIndex` can perform selective cross-process
+/// catch-up without persisting a separate per-commit `commit_log` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalCommitChanges {
+    /// Storage transaction/commit sequence number (`hardwood::Seq` encoded as `u64`).
+    pub txnid: u64,
+    /// `true` when the commit marked itself as internal index maintenance.
+    pub maintains: bool,
+    /// `true` when any catalog mutation, non-point key range, or key-cap overflow occurred
+    /// (callers must fail strictly safe with full invalidation).
+    pub has_broad_change: bool,
+    /// Exact point keys modified on tracked trees (`(tree_name, key_bytes)`), where `INTEGER_KEY`
+    /// trees encode keys as 8-byte big-endian `u64`.
+    pub point_keys: Vec<(String, Vec<u8>)>,
+}
+
 /// Metadata returned when a write transaction commits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommitReceipt {
@@ -373,6 +390,13 @@ pub trait KvStore: Send + Sync {
         ro.txnid() > 0
     }
 
+    /// Returns per-commit key-change records published after `after_txnid`, or `Ok(None)` when
+    /// this backend does not expose an in-memory change journal or `after_txnid` fell behind the
+    /// retained journal window.
+    fn journal_changes_since(&self, _after_txnid: u64) -> Result<Option<Vec<JournalCommitChanges>>, StorageError> {
+        Ok(None)
+    }
+
     /// Writes a consistent compacted copy of the store into `target_dir` and returns its receipt.
     fn copy_compacted(&self, _target_dir: &std::path::Path) -> Result<CommitReceipt, StorageError> {
         Err(StorageError::Io(std::io::Error::new(
@@ -666,6 +690,7 @@ mod kv_read_default_tests {
         assert!(!store.is_foreign_non_empty(&zero_txnid));
         assert!(store.is_foreign_non_empty(&one_txnid));
         assert!(store.is_foreign_non_empty(&base));
+        assert_eq!(store.journal_changes_since(0).unwrap(), None);
         store.with_read_kept::<(), StorageError, _>(|_| Ok(())).unwrap();
         assert_eq!(store.reads.load(Ordering::SeqCst), 1);
         let lazy = store.begin_lazy_write().unwrap();

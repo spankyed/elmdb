@@ -29,9 +29,9 @@ use crate::store::HardwoodStore;
 /// `last_observed` directly).
 const MAX_TRACKED_LOCAL_COMMITS: usize = 4096;
 
-/// Default poll cadence for the cancellable cross-process wake pump until `hardwood` exposes
-/// bounded `wait_for_commit` (`docs/v3/seam.md` §4.1 Ask 2).
-const DEFAULT_WAKE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Bounded timeout passed to hardwood's native `Db::wait_for_commit(after, within)` so external
+/// commits wake immediately while `close()` joins promptly without blocking indefinitely.
+const DEFAULT_WAKE_WAIT_TIMEOUT: Duration = Duration::from_millis(25);
 
 /// Hardwood's internal kernel epoch-tracking tree name (`crates/kernel/src/tree.rs`, `EPOCHS`).
 const HARDWOOD_EPOCHS_TREE: &[u8] = b"\0epochs";
@@ -284,7 +284,7 @@ impl ExternalChangePump {
             let startup_worker = Arc::clone(&startup);
             let handle = std::thread::Builder::new()
                 .name("elmdb-hw-wake".to_owned())
-                .spawn(move || run_wake_loop(dir, worker_shared, DEFAULT_WAKE_POLL_INTERVAL, startup_worker))?;
+                .spawn(move || run_wake_loop(dir, worker_shared, DEFAULT_WAKE_WAIT_TIMEOUT, startup_worker))?;
 
             let (lock, cv) = &*startup;
             let mut res_slot = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -465,12 +465,6 @@ fn run_wake_loop(dir: PathBuf, shared: Arc<WakeShared>, poll_interval: Duration,
                 if state.closing {
                     return;
                 }
-            } else {
-                let (next_state, _) = shared.cv.wait_timeout(state, poll_interval).unwrap_or_else(|e| e.into_inner());
-                state = next_state;
-                if state.closing {
-                    return;
-                }
             }
             (state.closing, !state.listeners.is_empty(), state.last_observed)
         };
@@ -480,8 +474,19 @@ fn run_wake_loop(dir: PathBuf, shared: Arc<WakeShared>, poll_interval: Duration,
         if !has_listeners {
             continue;
         }
-        let Ok(head_seq) = worker_store.committed() else {
-            continue;
+        // Native bounded `Db::wait_for_commit`: wakes immediately when another process commits
+        // while still returning within `poll_interval` so `close()` joins promptly.
+        let head_seq = match worker_store.wait_for_commit(prev, poll_interval) {
+            Ok(Some(seq)) => seq,
+            Ok(None) => continue,
+            Err(_) => {
+                let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.closing {
+                    return;
+                }
+                let _ = shared.cv.wait_timeout(state, poll_interval);
+                continue;
+            }
         };
         if head_seq == prev {
             continue;

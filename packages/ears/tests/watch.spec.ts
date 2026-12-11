@@ -1574,4 +1574,113 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     expect(counts4).toEqual([0, 1]);
     qw4.stop();
   });
+
+  it('closure watch skips unrelated commits (0 reruns) via read_tracked and wakes on related/absent-key/cross-process commits', async () => {
+    const clock = createFakeClock(50_000);
+    const handle = temps.open({ schema: watchSchema });
+    const engine = createEarsEngine({ database: handle.database, clock });
+    engine.create('Task', { title: 'init', done: false }, 't-watched');
+
+    let readCalls = 0;
+    const heardValues: Array<string | null> = [];
+    const wExisting = engine.watch(
+      () => {
+        readCalls++;
+        const row = engine.get('t-watched');
+        return row ? (row.fields.title as string) : null;
+      },
+      (title) => {
+        heardValues.push(title);
+      },
+    );
+
+    let absentReadCalls = 0;
+    const absentValues: Array<string | null> = [];
+    const wAbsent = engine.watch(
+      () => {
+        absentReadCalls++;
+        const row = engine.get('t-future');
+        return row ? (row.fields.title as string) : null;
+      },
+      (title) => {
+        absentValues.push(title);
+      },
+    );
+
+    // Initial run fires once for each watch.
+    clock.advance(5);
+    expect(readCalls).toBe(1);
+    expect(heardValues).toEqual(['init']);
+    expect(absentReadCalls).toBe(1);
+    expect(absentValues).toEqual([null]);
+
+    // Unrelated commits to `Other` and sibling `Task` MUST trigger 0 reruns!
+    engine.create('Other', { name: 'noise-1' }, 'o-1');
+    engine.create('Task', { title: 'sibling', done: true }, 't-sibling');
+    clock.advance(100);
+    await wExisting.caughtUp({ soon: true });
+    await wAbsent.caughtUp({ soon: true });
+    expect(readCalls).toBe(1);
+    expect(heardValues).toEqual(['init']);
+    expect(absentReadCalls).toBe(1);
+    expect(absentValues).toEqual([null]);
+
+    // Related patch to `t-watched` re-runs ONLY `wExisting`!
+    engine.patch('t-watched', { title: 'updated' });
+    clock.advance(10);
+    expect(readCalls).toBe(2);
+    expect(heardValues).toEqual(['init', 'updated']);
+    expect(absentReadCalls).toBe(1);
+
+    // Creating previously absent `t-future` re-runs ONLY `wAbsent`!
+    engine.create('Task', { title: 'born', done: false }, 't-future');
+    clock.advance(10);
+    expect(readCalls).toBe(2);
+    expect(absentReadCalls).toBe(2);
+    expect(absentValues).toEqual([null, 'born']);
+
+    wExisting.stop();
+    wAbsent.stop();
+
+    // Native default cross-process wake (`registerFoundElsewhere`) delivers cross-process commits cleanly!
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'elmdb-stage2d-xproc-'));
+    try {
+      const reader = openEngine({ path: dir, schema: watchSchema });
+      try {
+        const seen: number[] = [];
+        const w = reader.watch(
+          () => reader.query.of('Task').count(),
+          (c) => {
+            seen.push(c);
+          },
+        );
+        await w.caughtUp({ soon: true });
+        expect(seen).toEqual([0]);
+
+        // Commit from a separate OS process!
+        const script = `
+          const { Database } = require(${JSON.stringify(nativeElmdbPath)});
+          const { buildWireBatch } = require(${JSON.stringify(clientElmdbPath)});
+          const db = Database.open(${JSON.stringify(dir)});
+          db.executeWireBatch(buildWireBatch((b) => {
+            b.create('Task', { title: 'remote', done: false }, 'xproc-1');
+          }));
+          db.close();
+        `;
+        execFileSync(process.execPath, ['-e', script], { stdio: 'pipe' });
+
+        // Wait for native `onFoundElsewhere` wake to deliver count === 1 (no fs.watch/setInterval)!
+        const deadline = Date.now() + 5000;
+        while (seen[seen.length - 1] !== 1 && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        expect(seen).toEqual([0, 1]);
+        w.stop();
+      } finally {
+        reader.admin.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

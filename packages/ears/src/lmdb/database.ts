@@ -12,78 +12,35 @@ import type { AfterClock, CrossProcessWakeSource, EarsClock } from '../watch.ts'
 /** Canonical elmdb v2 on-disk format identifier. */
 export const DATABASE_FORMAT = 'elmdb/2';
 
-const DEFAULT_FALLBACK_POLL_MS = 250;
-
 /**
- * Built-in OS filesystem cross-process wake source using non-persistent `fs.watch(dir)`
- * (instant kqueue/inotify/ReadDirectoryChangesW wake on cross-process commits) paired with
- * a low-frequency `.unref()` fallback poll for exotic filesystems. Lazily attached ONLY while
- * watches are active and torn down immediately on last unregister / `close()`.
+ * Built-in native cross-process wake source backed by hardwood's `Db::on_found_elsewhere`
+ * (`Database.registerFoundElsewhere`), delivering instant cross-process wakeups without
+ * `fs.watch` or periodic `setInterval` polling. Lazily attached ONLY while watches are active
+ * and torn down immediately on last unregister / `close()`. No-op on `readOnly` handles (which
+ * write zero session files).
  */
-function createFsCrossProcessWake(dir: string, fallbackPollMs = DEFAULT_FALLBACK_POLL_MS): CrossProcessWakeSource {
+function createNativeCrossProcessWake(database: EarsDatabase): CrossProcessWakeSource | undefined {
+  if (database.readOnly) {
+    return undefined;
+  }
   return {
     subscribe(onWake: () => void): () => void {
-      let closed = false;
-      let scheduled = false;
-      let coalesceTimer: ReturnType<typeof setTimeout> | undefined;
-      let pollTimer: ReturnType<typeof setInterval> | undefined;
-      let watcher: fs.FSWatcher | undefined;
-
-      const trigger = (): void => {
-        if (closed || scheduled) return;
-        scheduled = true;
-        coalesceTimer = setTimeout(() => {
-          coalesceTimer = undefined;
-          scheduled = false;
-          if (!closed) onWake();
-        }, 4);
-        coalesceTimer.unref?.();
-      };
-
+      let active = true;
+      let subId: number;
       try {
-        watcher = fs.watch(dir, { persistent: false }, (_eventType, filename) => {
-          if (closed) return;
-          if (
-            filename === null
-            || filename === undefined
-            || filename === 'data'
-            || filename === 'lock'
-            || String(filename).startsWith('journal-')
-          ) {
-            trigger();
-          }
-        });
-        watcher.on('error', () => {
-          // Fallback poll continues seamlessly if OS watcher emits an error.
+        subId = database.registerFoundElsewhere(() => {
+          if (active) onWake();
         });
       } catch {
-        // Fallback poll handles filesystems where fs.watch is unavailable.
+        return () => {};
       }
-
-      if (fallbackPollMs > 0) {
-        pollTimer = setInterval(() => {
-          if (!closed) onWake();
-        }, fallbackPollMs);
-        pollTimer.unref?.();
-      }
-
       return () => {
-        closed = true;
-        if (coalesceTimer !== undefined) {
-          clearTimeout(coalesceTimer);
-          coalesceTimer = undefined;
-        }
-        if (pollTimer !== undefined) {
-          clearInterval(pollTimer);
-          pollTimer = undefined;
-        }
-        if (watcher !== undefined) {
-          try {
-            watcher.close();
-          } catch {
-            // Ignore close errors.
-          }
-          watcher = undefined;
+        if (!active) return;
+        active = false;
+        try {
+          database.unregisterFoundElsewhere(subId);
+        } catch {
+          // Best-effort if database was already closed.
         }
       };
     },
@@ -111,8 +68,8 @@ export interface OpenEngineOptions extends DatabaseOptions {
   /** Optional cooperative background maintenance scheduler configuration. */
   readonly autoMaintain?: AutoMaintainOptions;
   /**
-   * Optional cross-process wake source override. Defaults to the built-in OS directory watcher
-   * with fallback polling; pass `false` to disable automatic cross-process wake.
+   * Optional cross-process wake source override. Defaults to the native hardwood
+   * `onFoundElsewhere` wake channel; pass `false` to disable automatic cross-process wake.
    */
   readonly crossProcessWake?: CrossProcessWakeSource | false;
 }
@@ -159,7 +116,7 @@ export function openEngine(options: OpenEngineOptions): EarsEngine {
     const crossProcessWake =
       options.crossProcessWake === false
         ? undefined
-        : (options.crossProcessWake ?? createFsCrossProcessWake(database.path));
+        : (options.crossProcessWake ?? createNativeCrossProcessWake(database));
     return createEarsEngine({
       database,
       ...(options.clock !== undefined && { clock: options.clock }),
@@ -186,7 +143,7 @@ export async function openEngineAsync(options: OpenEngineOptions): Promise<EarsE
     const crossProcessWake =
       options.crossProcessWake === false
         ? undefined
-        : (options.crossProcessWake ?? createFsCrossProcessWake(database.path));
+        : (options.crossProcessWake ?? createNativeCrossProcessWake(database));
     return createEarsEngine({
       database,
       ...(options.clock !== undefined && { clock: options.clock }),

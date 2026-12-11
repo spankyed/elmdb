@@ -180,6 +180,7 @@ fn child_writes_until_it_dies() {
     let round: usize = round.parse().unwrap();
     let unsynced = std::env::var("ELMDB_LOSSY_UNSYNCED").is_ok();
     let torn = std::env::var("ELMDB_LOSSY_TORN").is_ok();
+    let use_wait_durable = std::env::var("ELMDB_LOSSY_WAIT_DURABLE").is_ok();
 
     let db =
         Database::open(&path, OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() })
@@ -192,7 +193,7 @@ fn child_writes_until_it_dies() {
 
     let mut model = Model::new();
     for n in 0..COMMITS {
-        commit(&db, &mut model, n);
+        let seq = commit(&db, &mut model, n);
         if torn {
             db.flush().unwrap();
             println!("synced {}", n + 1);
@@ -201,7 +202,32 @@ fn child_writes_until_it_dies() {
         }
         if (n + 1) % SYNC_EVERY == 0 {
             if !unsynced {
-                db.flush().unwrap();
+                if use_wait_durable {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    db.wait_durable_async(
+                        seq,
+                        Box::new(move |res| {
+                            let _ = tx.send(res);
+                        }),
+                    );
+                    let outcome = rx
+                        .recv()
+                        .expect("wait_durable_async callback delivered")
+                        .expect("wait_durable_async succeeded");
+                    match outcome {
+                        elmdb_hardwood::WaitDurableOutcome::Durable { durable_seq } => {
+                            assert!(
+                                elmdb_hardwood::seq_to_u64(durable_seq) >= seq,
+                                "durable_seq ({durable_seq:?}) must cover asked seq ({seq})"
+                            );
+                        }
+                        elmdb_hardwood::WaitDurableOutcome::Lost => {
+                            panic!("wait_durable_async unexpectedly reported Lost for live commit {seq}");
+                        }
+                    }
+                } else {
+                    db.flush().unwrap();
+                }
             }
             println!("synced {}", n + 1);
             let _ = std::io::stdout().flush();
@@ -258,6 +284,50 @@ fn a_filesystem_that_drops_what_was_not_synced_leaves_each_database_at_its_last_
             panic!("round {round}, synced at {synced}: failed to reopen/check after cache drop: {e}")
         });
         assert_eq!(actual, model_after(synced), "round {round}, synced at {synced}");
+    }
+}
+
+/// Run over LazyFS (`.github/workflows/lossy-filesystem.yml`): verifies `wait_durable_async`
+/// barrier holds across LazyFS unsynced cache drops after child aborts.
+#[test]
+#[ignore = "run by the lossy-filesystem job, which mounts LazyFS and clears its unsynced cache"]
+fn a_filesystem_that_drops_what_was_not_synced_honors_wait_durable_barrier() {
+    let dir = std::path::PathBuf::from(std::env::var("ELMDB_LOSSY_DIR").expect("ELMDB_LOSSY_DIR"));
+    let lose = std::env::var("ELMDB_LOSSY_LOSE").expect("ELMDB_LOSSY_LOSE");
+
+    for round in 0..4usize {
+        let path = dir.join(format!("wait-durable-round-{round}"));
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--ignored", "--exact", "child_writes_until_it_dies", "--nocapture"])
+            .env("ELMDB_LOSSY_DB", &path)
+            .env("ELMDB_LOSSY_ROUND", round.to_string())
+            .env("ELMDB_LOSSY_WAIT_DURABLE", "1");
+        let child = cmd.output().unwrap();
+        let said = String::from_utf8_lossy(&child.stdout);
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            !child.status.success(),
+            "round {round}: child should have aborted mid-workload\nstdout:\n{said}\nstderr:\n{stderr}"
+        );
+        let synced = said
+            .lines()
+            .filter_map(|line| line.split("synced ").nth(1))
+            .filter_map(|count| count.trim().parse::<usize>().ok())
+            .next_back()
+            .unwrap_or(0);
+        assert!(
+            synced > 0,
+            "round {round}: writer never reached a wait_durable barrier (status={:?})\nstdout:\n{said}\nstderr:\n{stderr}",
+            child.status
+        );
+
+        let dropped = Command::new("sh").arg(&lose).status().unwrap();
+        assert!(dropped.success(), "round {round}: lose.sh failed");
+
+        let (actual, _open_report) = held_at(&path, COMMITS).unwrap_or_else(|e| {
+            panic!("round {round}, wait_durable at {synced}: failed to reopen/check after cache drop: {e}")
+        });
+        assert_eq!(actual, model_after(synced), "round {round}, wait_durable at {synced}");
     }
 }
 

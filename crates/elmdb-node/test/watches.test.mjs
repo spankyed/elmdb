@@ -71,14 +71,14 @@ test('live watches invalidate selectively, dedup unchanged results, and catch up
   assert.deepEqual(rerun.answer.ids, ['t1']);
   assert.equal(db1.watchesSettled(), true);
 
-  // Real cross-process write caught up selectively via persisted commit_log!
+  // Real cross-process write caught up selectively via hardwood change journal!
   execFileSync(
     process.execPath,
     [
       '-e',
       `const { Database } = require(${JSON.stringify(nativePath)});
        const { buildWireBatch } = require(${JSON.stringify(clientPath)});
-       const db2 = Database.open(${JSON.stringify(dir)}, { durability: 'strict' });
+       const db2 = Database.open(${JSON.stringify(dir)});
        try {
          db2.executeWireBatch(buildWireBatch((b) => { b.create('Task', { title: 'Cross-proc', done: false }, 't2'); }));
        } finally {
@@ -116,4 +116,50 @@ test('live watches invalidate selectively, dedup unchanged results, and catch up
   assert.equal(db1.watchesSettled(), true);
 
   db1.stopWatches();
+});
+
+test('readTrackedWatch / trackedWatchChanged / unregisterTrackedWatch enforce read-only & sync guards', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-v3-tracked-watch-'));
+  let db = null;
+  t.after(() => {
+    try { db?.close(); } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  db = Database.open(dir, { schema, buildPolicy: 'eager' });
+  db.executeWireBatch(buildWireBatch((b) => { b.create('Task', { title: 'a', done: false }, 't1'); }));
+
+  const first = db.readTrackedWatch(1, () => db.get('t1')?.fields.title);
+  assert.equal(first.value, 'a');
+  assert.ok(first.readSeq > 0);
+  assert.equal(db.trackedWatchChanged(1), false);
+
+  // Unrelated write leaves tracked watch clean.
+  db.executeWireBatch(buildWireBatch((b) => { b.create('Other', { name: 'noise' }, 'o1'); }));
+  assert.equal(db.trackedWatchChanged(1), false);
+
+  // Related patch marks tracked watch dirty.
+  db.executeWireBatch(buildWireBatch((b) => { b.patch('t1', { title: 'b' }); }));
+  assert.equal(db.trackedWatchChanged(1), true);
+
+  // Async callback rejected with ASYNC_CALLBACK_FORBIDDEN; write inside callback rejected with READ_ONLY.
+  assert.throws(
+    () => db.readTrackedWatch(2, async () => 'nope'),
+    (err) => err.code === 'ASYNC_CALLBACK_FORBIDDEN',
+  );
+  assert.throws(
+    () => db.readTrackedWatch(2, () => {
+      db.executeWireBatch(buildWireBatch((b) => { b.create('Other', { name: 'bad' }, 'o2'); }));
+    }),
+    (err) => err.code === 'READ_ONLY',
+  );
+
+  // Custom JS error thrown inside callback is rethrown verbatim.
+  assert.throws(
+    () => db.readTrackedWatch(2, () => { throw new TypeError('custom-watch-err'); }),
+    (err) => err instanceof TypeError && err.message === 'custom-watch-err',
+  );
+
+  assert.equal(db.unregisterTrackedWatch(1), true);
+  assert.equal(db.unregisterTrackedWatch(1), false);
 });

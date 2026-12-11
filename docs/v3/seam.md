@@ -80,9 +80,9 @@ Once `elmdb` cuts over to `hardwood`, the following v2 LMDB-specific subsystems 
 1. `elmdb-lmdb` (deleted in Stage 2A-1: all LMDB FFI, `MDB_NOTLS`, `MDB_MAP_FULL` auto-grow, freelist pressure caps).
 2. `elmdb-storage`'s `durability.rs` (deleted in Stage 2A-2b: `DurabilityGate`, `synced.v2` dual-slot sidecar, `FSYNC_FAILED_MARKER`, `BootId` / crash-marker recovery).
 3. `elmdb-storage`'s `slot.rs` (deleted in Stage 2A-2a: `SubDbPool`, `MAX_POOLED_SLOTS`, slot recycling/quarantine).
-4. `crates/elmdb-storage/src/locks.rs` (`MapGate`, `DbiPublishGate`, `GroupCommitQueue` fsync batching, and the 5-domain LMDB lock hierarchy).
-5. `crates/elmdb-engine`'s `commit_log` sub-DB and `write_commit_summary` JSON serialization on every commit (saving a major slice of `small_write` CPU).
-6. `crates/elmdb-invalidation`'s `InvalidationIndex`, `CommitRing`, `ReadSet`, and `elmdb-query`'s per-operator `QueryReadRecorder` callbacks (replaced by `hardwood`'s `Db::read_tracked`, `Db::changes`, and `Snap::changed_since`).
+4. `crates/elmdb-storage/src/locks.rs` (`MapGate`, `DbiPublishGate`, `GroupCommitQueue` fsync batching, and the 5-domain LMDB lock hierarchy — deleted in Stage 2A-2b).
+5. `crates/elmdb-engine`'s `commit_log` sub-DB and `write_commit_summary` JSON serialization on every commit (deleted in Stage 2B; replaced by backend change journals `KvStore::journal_changes_since` / `Db::changes`).
+6. Closure-based `engine.watch(read, heard)` uses `hardwood`'s `Db::read_tracked`, `Db::changes`, and `Snap::changed_since` directly (wired in Stage 2B), while declarative `query.watch*` retains `InvalidationIndex`'s field-level + `TopKWatermark` pruning with zero persisted `commit_log` overhead.
 7. `crates/elmdb-engine`'s manual `dbs.blobs` 4 KiB spill table (once `hardwood`'s overflow/staging path is wired and benchmarked).
 
 ---

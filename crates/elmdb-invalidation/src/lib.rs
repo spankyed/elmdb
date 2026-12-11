@@ -462,11 +462,7 @@ impl LiveQueryHub {
         // a read snapshot or scanning persisted `commit_log` entries so concurrent
         // `notify_commit` / `tick` / `next_due` callers are never blocked behind storage I/O.
         let from_seq = self.state.lock().expect("hub lock poisoned").index.latest_seq();
-        let (schema, tip_maint, tip_seq, summaries_opt) = engine.with_read_pinned(|ro, schema| {
-            let tip_maint = read_maint_seq(ro, &engine.dbs())?;
-            let (tip_seq, summaries_opt) = elmdb_engine::read_commit_summaries_in_txn(ro, &engine.dbs(), from_seq)?;
-            Ok((schema.clone(), tip_maint, tip_seq, summaries_opt))
-        })?;
+        let (schema, tip_maint, tip_seq, summaries_opt) = engine.read_cross_proc_catchup_snapshot(from_seq)?;
 
         let mut guard = self.state.lock().expect("hub lock poisoned");
         let dirty = guard.index.apply_cross_process_snapshot(&schema, tip_seq, tip_maint, summaries_opt);

@@ -1247,11 +1247,7 @@ impl InvalidationIndex {
     /// using the exact orthogonal `(commit_seq, schema_epoch, maint_seq)` clocks.
     pub fn catch_up_cross_process<S: KvStore, C: Clock>(&mut self, engine: &Engine<S, C>) -> Result<Vec<WatchId>> {
         let from_seq = self.latest_seq;
-        let (schema, tip_maint, tip_seq, summaries_opt) = engine.with_read_pinned(|ro, schema| {
-            let tip_maint = elmdb_engine::read_maint_seq(ro, &engine.dbs())?;
-            let (tip_seq, summaries_opt) = elmdb_engine::read_commit_summaries_in_txn(ro, &engine.dbs(), from_seq)?;
-            Ok((schema.clone(), tip_maint, tip_seq, summaries_opt))
-        })?;
+        let (schema, tip_maint, tip_seq, summaries_opt) = engine.read_cross_proc_catchup_snapshot(from_seq)?;
         Ok(self.apply_cross_process_snapshot(&schema, tip_seq, tip_maint, summaries_opt))
     }
 
