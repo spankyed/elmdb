@@ -935,16 +935,27 @@ fn open_lowest_ten_count_in_selectivity_switches_between_order_and_filter_on_war
         },
     };
 
+    let scope = Some(elmdb_storage::LockScopeId::fresh());
     store
         .read_kv(|ro| {
             // 1. High-selectivity filter ("open" = ~90% of rows), small limit (10) ->
             //    Snap::count_in picks FilteredValueOrder(idx_priority) and stops early!
             let open_asc = make_plan("open", OrderDir::Asc, 10);
             let opt_open = qe
-                .execute_with_dbs(ro, dbs, &schema, &open_asc, budgets, &mut NoopReadRecorder, ExecMode::Optimized)
+                .execute_with_dbs_scoped(
+                    scope,
+                    ro,
+                    dbs,
+                    &schema,
+                    &open_asc,
+                    budgets,
+                    &mut NoopReadRecorder,
+                    ExecMode::Optimized,
+                )
                 .unwrap();
             let raw_open = qe
-                .execute_with_dbs(
+                .execute_with_dbs_scoped(
+                    scope,
                     ro,
                     dbs,
                     &schema,
@@ -972,10 +983,20 @@ fn open_lowest_ten_count_in_selectivity_switches_between_order_and_filter_on_war
             //    Snap::count_in dynamically stays on idx_status + TopKHeap instead of scanning 600 rows!
             let urgent_asc = make_plan("urgent", OrderDir::Asc, 10);
             let opt_urgent = qe
-                .execute_with_dbs(ro, dbs, &schema, &urgent_asc, budgets, &mut NoopReadRecorder, ExecMode::Optimized)
+                .execute_with_dbs_scoped(
+                    scope,
+                    ro,
+                    dbs,
+                    &schema,
+                    &urgent_asc,
+                    budgets,
+                    &mut NoopReadRecorder,
+                    ExecMode::Optimized,
+                )
                 .unwrap();
             let raw_urgent = qe
-                .execute_with_dbs(
+                .execute_with_dbs_scoped(
+                    scope,
                     ro,
                     dbs,
                     &schema,
@@ -1005,10 +1026,20 @@ fn open_lowest_ten_count_in_selectivity_switches_between_order_and_filter_on_war
             // 3. Reverse direction ("open" DESC LIMIT 10) exact parity with ForceUnoptimizedScan.
             let open_desc = make_plan("open", OrderDir::Desc, 10);
             let opt_desc = qe
-                .execute_with_dbs(ro, dbs, &schema, &open_desc, budgets, &mut NoopReadRecorder, ExecMode::Optimized)
+                .execute_with_dbs_scoped(
+                    scope,
+                    ro,
+                    dbs,
+                    &schema,
+                    &open_desc,
+                    budgets,
+                    &mut NoopReadRecorder,
+                    ExecMode::Optimized,
+                )
                 .unwrap();
             let raw_desc = qe
-                .execute_with_dbs(
+                .execute_with_dbs_scoped(
+                    scope,
                     ro,
                     dbs,
                     &schema,

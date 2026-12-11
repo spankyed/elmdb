@@ -1045,7 +1045,7 @@ impl QueryEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn execute_with_dbs_scoped<R: KvRead>(
+    pub fn execute_with_dbs_scoped<R: KvRead>(
         &self,
         scope: Option<LockScopeId>,
         txn: &R,
