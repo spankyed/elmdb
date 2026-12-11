@@ -621,6 +621,32 @@ fn hex_nibble(c: u8) -> Result<u8> {
     }
 }
 
+/// Exercises dump payload JSON deserialization and canonical value coercion without panicking.
+#[doc(hidden)]
+pub fn fuzz_parse_dump_payload(data: &[u8]) -> bool {
+    let Ok(payload) = serde_json::from_slice::<DumpPayload>(data) else {
+        return false;
+    };
+    if payload.format_version != DUMP_FORMAT_VERSION {
+        return false;
+    }
+    for ent in &payload.entities {
+        for v in ent.fields.values().chain(ent.extra.values()) {
+            if v.to_canonical().is_err() {
+                return false;
+            }
+        }
+    }
+    for rel in &payload.relations {
+        if let Some(info) = &rel.info
+            && info.to_canonical().is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod stage1c2b_dump_tests {
     use super::*;
@@ -825,5 +851,19 @@ mod stage1c2b_dump_tests {
         let nul_cur_path = dir.path().join("dump_nul_cur.json");
         fs::write(&nul_cur_path, serde_json::to_vec(&nul_cur).unwrap()).unwrap();
         assert_eq!(load(&nul_cur_path, dir.path().join("dst_nul_cur")).unwrap_err().code, ErrorCode::ValidationFailed);
+
+        // Smoke-check `fuzz_parse_dump_payload` on valid dump bytes and invalid inputs.
+        let valid_bytes = fs::read(&dump_file).unwrap();
+        assert!(fuzz_parse_dump_payload(&valid_bytes));
+        assert!(!fuzz_parse_dump_payload(b"not-json"));
+        let mut bad_ver: serde_json::Value = serde_json::from_slice(&valid_bytes).unwrap();
+        bad_ver["formatVersion"] = serde_json::json!(999);
+        assert!(!fuzz_parse_dump_payload(&serde_json::to_vec(&bad_ver).unwrap()));
+        let mut bad_field: serde_json::Value = serde_json::from_slice(&valid_bytes).unwrap();
+        bad_field["entities"][0]["fields"]["bad"] = serde_json::json!({ "t": "int", "v": "not-an-int" });
+        assert!(!fuzz_parse_dump_payload(&serde_json::to_vec(&bad_field).unwrap()));
+        let mut bad_rel: serde_json::Value = serde_json::from_slice(&valid_bytes).unwrap();
+        bad_rel["relations"][0]["info"] = serde_json::json!({ "t": "int", "v": "bad" });
+        assert!(!fuzz_parse_dump_payload(&serde_json::to_vec(&bad_rel).unwrap()));
     }
 }

@@ -1,8 +1,34 @@
+/// <reference lib="esnext.disposable" />
 import type { QueryAnswer, QuerySpec, WatchPolicyOptions } from 'elmdb';
 import type { EarsDatabase } from './database.ts';
 import { EarsError, isFatalHandleError, toEarsError, type EarsErrorCode } from './errors.ts';
 import type { EarsOperationObserver } from './observer.ts';
 import { TimerSlot } from './timer.ts';
+
+/** Warning payload emitted by `warn.unindexedWalk` when a filtered query performs a full scan. */
+export interface UnindexedWalkWarning {
+  readonly accessPath: string;
+  readonly rowsScanned: number;
+  readonly rowsReturned: number;
+  readonly spec: QuerySpec;
+}
+
+/** Warning payload emitted by `warn.slowWatch` when a watch rerun meets or exceeds `slowWatchThresholdMs`. */
+export interface SlowWatchWarning {
+  readonly watchId: number;
+  readonly costMs: number;
+  readonly spec?: QuerySpec;
+}
+
+/** Optional diagnostic warning sinks (zero runtime overhead when omitted). */
+export interface EarsWarnOptions {
+  /** Called when a filtered query falls back to an unindexed full scan (`PrimaryScan` with no pushed filters). */
+  readonly unindexedWalk?: (info: UnindexedWalkWarning) => void;
+  /** Called when a watch rerun takes at least `slowWatchThresholdMs` (default `16` ms). */
+  readonly slowWatch?: (info: SlowWatchWarning) => void;
+  /** Minimum watch rerun duration in ms before invoking `slowWatch` (default `16`). */
+  readonly slowWatchThresholdMs?: number;
+}
 
 /**
  * Pure cross-process change notification source subscribed lazily by `WatchPump` whenever at least
@@ -17,6 +43,8 @@ export interface CrossProcessWakeSource {
  */
 export interface AfterClock {
   now(): number;
+  /** Optional monotonic clock in ms used for watch elapsed-time and cooldown calculations when provided. */
+  monotonic?(): number;
   after(ms: number, run: () => void): () => void;
 }
 
@@ -26,6 +54,8 @@ export interface AfterClock {
  */
 export interface EarsClock {
   now(): number;
+  /** Optional monotonic clock in ms used for watch elapsed-time and cooldown calculations when provided. */
+  monotonic?(): number;
   setTimeout(callback: () => void, delayMs: number): unknown;
   clearTimeout(handle: unknown): void;
 }
@@ -47,11 +77,12 @@ export interface WatchOptions {
   readonly onError?: (error: EarsError) => void;
 }
 
-/** Handle returned when subscribing to a live query watch. */
+/** Handle returned when subscribing to a live query watch. Supports explicit resource management (`using`). */
 export interface WatchHandle {
   readonly id: number;
   readonly active: boolean;
   stop(): void;
+  [Symbol.dispose](): void;
 }
 
 /** Engine-level controller for driving and inspecting sans-I/O live watches. */
@@ -60,7 +91,7 @@ export interface WatchController {
   readonly activeCount: number;
   /** Polls persisted cross-process commits, dirties affected watches, and schedules a pump pass. */
   catchUpCrossProcess(): number[];
-  /** Synchronously drains all watches currently due at `nowMs` (defaults to `clock.now()`). */
+  /** Synchronously drains all watches currently due at `nowMs` (defaults to `clock.monotonic() ?? clock.now()`). */
   flushSync(nowMs?: number): number;
   /** True when no watches are dirty or currently running. */
   settled(): boolean;
@@ -97,6 +128,7 @@ export function createSystemClock(): EarsClock & AfterClock {
   };
   return {
     now,
+    monotonic: now,
     after: (ms, run) => {
       const handle = globalThis.setTimeout(run, ms);
       return () => {
@@ -171,6 +203,7 @@ const WATCH_ERROR_POLICY: Readonly<Record<EarsErrorCode, WatchErrorPolicy>> = Ob
   CURSOR_MOVED: 'transient',
   SNAPSHOT_EXPIRED: 'transient',
   DURABILITY_LOST: 'transient',
+  NOT_IN_HISTORY: 'transient',
 });
 
 const INITIAL_TRANSIENT_BACKOFF_MS = 50;
@@ -220,7 +253,12 @@ type DrainDueWatchResult =
   | {
       readonly kind: 'error';
       readonly watchId: number;
-      readonly error: { readonly code: string; readonly message: string };
+      readonly error: {
+        readonly code: string;
+        readonly message: string;
+        readonly path?: string;
+        readonly declaredBy?: string;
+      };
     };
 
 type FastWatchDatabase = EarsDatabase & {
@@ -258,6 +296,8 @@ export class WatchPump implements WatchController {
   readonly #isInWriteTxn: (() => boolean) | undefined;
   readonly #crossProcessWake: CrossProcessWakeSource | undefined;
   readonly #closureBridge: ClosureWatchBridge | undefined;
+  readonly #warnSlowWatch: ((info: SlowWatchWarning) => void) | undefined;
+  readonly #slowWatchThresholdMs: number;
   readonly #timer: TimerSlot;
   readonly #entries = new Map<number, WatchEntry>();
   readonly #settledListeners = new Set<{ readonly run: () => void; readonly fail?: (err: EarsError) => void }>();
@@ -277,6 +317,7 @@ export class WatchPump implements WatchController {
     isInWriteTxn?: () => boolean,
     crossProcessWake?: CrossProcessWakeSource,
     closureBridge?: ClosureWatchBridge,
+    warn?: EarsWarnOptions,
   ) {
     if (!Number.isSafeInteger(turnSliceMs) || turnSliceMs < 1) {
       throw new EarsError(
@@ -293,6 +334,10 @@ export class WatchPump implements WatchController {
     this.#isInWriteTxn = isInWriteTxn;
     this.#crossProcessWake = crossProcessWake;
     this.#closureBridge = closureBridge;
+    this.#warnSlowWatch = warn?.slowWatch;
+    const rawThreshold = warn?.slowWatchThresholdMs;
+    this.#slowWatchThresholdMs =
+      rawThreshold !== undefined && Number.isFinite(rawThreshold) ? Math.max(0, rawThreshold) : 16;
   }
 
   #hasAnyWatches(): boolean {
@@ -357,7 +402,7 @@ export class WatchPump implements WatchController {
   }
 
   #nowMs(): number {
-    const raw = this.#clock.now();
+    const raw = typeof this.#clock.monotonic === 'function' ? this.#clock.monotonic() : this.#clock.now();
     if (typeof raw !== 'number' || !Number.isFinite(raw)) {
       return this.#lastNowMs;
     }
@@ -366,6 +411,16 @@ export class WatchPump implements WatchController {
       this.#lastNowMs = clamped;
     }
     return this.#lastNowMs;
+  }
+
+  #emitSlowWatch(entry: WatchEntry, costMs: number): void {
+    if (this.#warnSlowWatch !== undefined && costMs >= this.#slowWatchThresholdMs) {
+      try {
+        this.#warnSlowWatch({ watchId: entry.id, costMs, spec: entry.spec });
+      } catch {
+        // Isolate user warning callback.
+      }
+    }
   }
 
   get activeCount(): number {
@@ -461,6 +516,9 @@ export class WatchPump implements WatchController {
           return entry.active;
         },
         stop(): void {
+          self.#unregister(entry.id);
+        },
+        [Symbol.dispose](): void {
           self.#unregister(entry.id);
         },
       };
@@ -908,6 +966,12 @@ export class WatchPump implements WatchController {
           this.#observer === undefined &&
           typeof fastDb.drainDueWatch === 'function'
         ) {
+          let runStart = nowMs;
+          try {
+            runStart = this.#nowMs();
+          } catch {
+            // Keep `nowMs` if custom clock throws.
+          }
           let drained: DrainDueWatchResult;
           try {
             drained = fastDb.drainDueWatch(nowMs, elapsedTurnMs, this.#entries.size);
@@ -929,13 +993,15 @@ export class WatchPump implements WatchController {
             if (!fastEntry || !fastEntry.active) {
               continue;
             }
-            let runEnd = nowMs;
+            let runEnd = runStart;
             try {
               runEnd = this.#nowMs();
             } catch {
-              // Keep `nowMs` if custom clock throws.
+              // Keep `runStart` if custom clock throws.
             }
-            fastEntry.lastCostMs = Math.max(1, drained.costMs, runEnd - nowMs);
+            const actualElapsedMs = Math.max(0, runEnd - runStart);
+            fastEntry.lastCostMs = Math.max(1, drained.costMs, actualElapsedMs);
+            this.#emitSlowWatch(fastEntry, actualElapsedMs);
             fastEntry.backoffMs = 0;
             fastEntry.backoffUntilMs = 0;
             ran++;
@@ -958,6 +1024,10 @@ export class WatchPump implements WatchController {
             const earsErr = new EarsError(
               drained.error.code as ConstructorParameters<typeof EarsError>[0],
               drained.error.message,
+              {
+                ...(drained.error.path !== undefined && { path: drained.error.path }),
+                ...(drained.error.declaredBy !== undefined && { declaredBy: drained.error.declaredBy }),
+              },
             );
             failedThisTurn.add(drained.watchId);
             const policy = WATCH_ERROR_POLICY[earsErr.code];
@@ -1170,7 +1240,9 @@ export class WatchPump implements WatchController {
         } catch (clockErr) {
           this.#reportError(entry, toEarsError(clockErr), true);
         }
-        entry.lastCostMs = Math.max(1, runEnd - runStart);
+        const actualElapsedMs = Math.max(0, runEnd - runStart);
+        entry.lastCostMs = Math.max(1, actualElapsedMs);
+        this.#emitSlowWatch(entry, actualElapsedMs);
         entry.backoffMs = 0;
         entry.backoffUntilMs = 0;
         ran++;

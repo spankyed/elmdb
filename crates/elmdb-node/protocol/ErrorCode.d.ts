@@ -52,5 +52,6 @@ export type ErrorCode =
   | 'CURSOR_MOVED'
   | 'SNAPSHOT_EXPIRED'
   | 'DURABILITY_LOST'
+  | 'NOT_IN_HISTORY'
 ;
 

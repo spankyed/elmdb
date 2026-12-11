@@ -1,4 +1,5 @@
 /// <reference types="node" />
+/// <reference lib="esnext.disposable" />
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -7,7 +8,7 @@ import type { BuildPolicy, EarsDatabase } from '../database.ts';
 import { createEarsEngine, type AutoMaintainOptions, type EarsEngine } from '../engine.ts';
 import { toEarsError, type EarsError } from '../errors.ts';
 import type { EarsOperationObserver } from '../observer.ts';
-import type { AfterClock, CrossProcessWakeSource, EarsClock } from '../watch.ts';
+import type { AfterClock, CrossProcessWakeSource, EarsClock, EarsWarnOptions } from '../watch.ts';
 
 /** Canonical elmdb v2 on-disk format identifier. */
 export const DATABASE_FORMAT = 'elmdb/2';
@@ -92,6 +93,10 @@ export interface DatabaseOptions {
   /** Index build policy: `'deferred'` (default) or `'eager'`. */
   readonly buildPolicy?: BuildPolicy;
   readonly watchTurnSliceMs?: number;
+  /** Test-only journal segment retention cap forwarded to `hardwood::Options::feed_cap_segments`. */
+  readonly unsafeTestFeedCapSegments?: number;
+  /** Test-only no-sync mode forwarded to `hardwood::Options::test_no_sync` (incompatible with `readOnly`). */
+  readonly unsafeTestNoSync?: boolean;
 }
 
 /** Options for opening an `EarsEngine` directly in one call. */
@@ -106,6 +111,8 @@ export interface OpenEngineOptions extends DatabaseOptions {
    * `onFoundElsewhere` wake channel; pass `false` to disable automatic cross-process wake.
    */
   readonly crossProcessWake?: CrossProcessWakeSource | false;
+  /** Optional diagnostic warning sinks (`unindexedWalk`, `slowWatch`; zero overhead when omitted). */
+  readonly warn?: EarsWarnOptions;
 }
 
 function toNativeOpenOptions(options: DatabaseOptions): OpenOptions {
@@ -114,9 +121,11 @@ function toNativeOpenOptions(options: DatabaseOptions): OpenOptions {
   if (options.schema !== undefined) out.schema = options.schema;
   if (options.buildPolicy !== undefined) out.buildPolicy = options.buildPolicy;
   if (options.watchTurnSliceMs !== undefined) out.watchTurnSliceMs = options.watchTurnSliceMs;
-  const raw = options as unknown as Record<string, unknown>;
-  if (typeof raw['unsafeTestFeedCapSegments'] === 'number') {
-    (out as unknown as Record<string, unknown>)['unsafeTestFeedCapSegments'] = raw['unsafeTestFeedCapSegments'];
+  if (options.unsafeTestFeedCapSegments !== undefined) {
+    out.unsafeTestFeedCapSegments = options.unsafeTestFeedCapSegments;
+  }
+  if (options.unsafeTestNoSync !== undefined) {
+    out.unsafeTestNoSync = options.unsafeTestNoSync;
   }
   return out;
 }
@@ -159,6 +168,7 @@ export function openEngine(options: OpenEngineOptions): EarsEngine {
       ...(options.watchTurnSliceMs !== undefined && { watchTurnSliceMs: options.watchTurnSliceMs }),
       ...(options.autoMaintain !== undefined && { autoMaintain: options.autoMaintain }),
       ...(crossProcessWake !== undefined && { crossProcessWake }),
+      ...(options.warn !== undefined && { warn: options.warn }),
     });
   } catch (error) {
     try {
@@ -186,6 +196,7 @@ export async function openEngineAsync(options: OpenEngineOptions): Promise<EarsE
       ...(options.watchTurnSliceMs !== undefined && { watchTurnSliceMs: options.watchTurnSliceMs }),
       ...(options.autoMaintain !== undefined && { autoMaintain: options.autoMaintain }),
       ...(crossProcessWake !== undefined && { crossProcessWake }),
+      ...(options.warn !== undefined && { warn: options.warn }),
     });
   } catch (error) {
     try {
@@ -206,11 +217,12 @@ export function loadDump(dumpFile: string, targetDir: string): DumpReport {
   }
 }
 
-/** Temporary database handle created by `createTemporaryDatabases()`. */
+/** Temporary database handle created by `createTemporaryDatabases()`. Supports `using`. */
 export interface TemporaryDatabaseHandle {
   readonly path: string;
   readonly database: EarsDatabase;
   dispose(): void;
+  [Symbol.dispose](): void;
 }
 
 /** Factory for isolated temporary elmdb v2 databases (tests & ephemeral tooling). */
@@ -296,7 +308,8 @@ export function createTemporaryDatabases(): TemporaryDatabases {
         listening = true;
         process.once('exit', atExit);
       }
-      return { path: dir, database, dispose: () => remove(dir) };
+      const dispose = (): void => remove(dir);
+      return { path: dir, database, dispose, [Symbol.dispose]: dispose };
     },
     disposeAll,
   };

@@ -70,6 +70,7 @@ const KNOWN_ERROR_CODES: Readonly<Record<ErrorCode, true>> = Object.freeze({
   CURSOR_MOVED: true,
   SNAPSHOT_EXPIRED: true,
   DURABILITY_LOST: true,
+  NOT_IN_HISTORY: true,
 });
 
 const NAPI_INVALID_ARG_CODES: Readonly<Record<string, true>> = Object.freeze({
@@ -92,11 +93,27 @@ const EARS_ERROR_BRAND = Symbol('elmdb.EarsError');
  */
 export class EarsError extends Error {
   readonly code: EarsErrorCode;
+  readonly path?: string;
+  readonly declaredBy?: string;
 
-  constructor(code: EarsErrorCode, message: string, options?: { readonly cause?: unknown }) {
+  constructor(
+    code: EarsErrorCode,
+    message: string,
+    options?: {
+      readonly cause?: unknown;
+      readonly path?: string;
+      readonly declaredBy?: string;
+    },
+  ) {
     super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = 'EarsError';
     this.code = code;
+    if (options?.path !== undefined) {
+      this.path = options.path;
+    }
+    if (options?.declaredBy !== undefined) {
+      this.declaredBy = options.declaredBy;
+    }
     Object.defineProperty(this, EARS_ERROR_BRAND, {
       value: true,
       writable: false,
@@ -181,15 +198,25 @@ export function toEarsError(error: unknown, fallbackCode: EarsErrorCode = 'INTER
     const maybeCode = safeReadProperty(error, 'code');
     const maybeMessage = safeReadProperty(error, 'message');
     let code: EarsErrorCode = fallbackCode;
+    let isKnownElmdbCode = false;
     if (typeof maybeCode === 'string') {
       if (Object.prototype.hasOwnProperty.call(KNOWN_ERROR_CODES, maybeCode)) {
         code = maybeCode as EarsErrorCode;
+        isKnownElmdbCode = true;
       } else if (Object.prototype.hasOwnProperty.call(NAPI_INVALID_ARG_CODES, maybeCode)) {
         code = 'INVALID_ARGUMENT';
       }
     }
     const message = typeof maybeMessage === 'string' && maybeMessage.length > 0 ? maybeMessage : safeStringify(error);
-    return new EarsError(code, message, { cause: error });
+    const maybePath = isKnownElmdbCode ? safeReadProperty(error, 'path') : undefined;
+    const maybeDeclaredBy = isKnownElmdbCode ? safeReadProperty(error, 'declaredBy') : undefined;
+    const path = typeof maybePath === 'string' && maybePath.length > 0 ? maybePath : undefined;
+    const declaredBy = typeof maybeDeclaredBy === 'string' && maybeDeclaredBy.length > 0 ? maybeDeclaredBy : undefined;
+    return new EarsError(code, message, {
+      cause: error,
+      ...(path !== undefined && { path }),
+      ...(declaredBy !== undefined && { declaredBy }),
+    });
   }
   return new EarsError(fallbackCode, safeStringify(error), { cause: error });
 }

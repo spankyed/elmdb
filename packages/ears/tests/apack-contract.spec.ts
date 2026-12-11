@@ -548,7 +548,7 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
     const expectInvalidArgument = (fn: () => void): void => expectEarsCode('INVALID_ARGUMENT', fn);
 
     // Seed three real commits so cursor advances target real sequences in hardwood's history
-    // (synthesized sequences like `1` are not in history and fail Tx::advance with NotInHistory -> CURSOR_MOVED).
+    // (synthesized sequences like `1` are not in history and fail Tx::advance with NOT_IN_HISTORY).
     engine.create('Collection', { name: 'Seed 1' }, 'Collection-1');
     const seq1 = engine.lastCommit();
     engine.create('Collection', { name: 'Seed 2' }, 'Collection-2');
@@ -869,7 +869,7 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
       const database = openDatabase({
         path: dir,
         schema: apackContractSchema,
-        ...({ unsafeTestFeedCapSegments: 1 } as Record<string, unknown>),
+        unsafeTestFeedCapSegments: 1,
       });
       openedDbs.push(database);
       const engine = createEarsEngine({ database });
@@ -894,7 +894,7 @@ describe('apack contract: projections (apack-sdk/src/runtime/projections.ts)', (
 
       const reopenedDb = openDatabase({
         path: dir,
-        ...({ unsafeTestFeedCapSegments: 1 } as Record<string, unknown>),
+        unsafeTestFeedCapSegments: 1,
       });
       openedDbs.push(reopenedDb);
       const reopened = createEarsEngine({ database: reopenedDb });

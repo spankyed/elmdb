@@ -1528,4 +1528,100 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
 
     cw.stop();
   });
+
+  it('Stage 3C: preserves EarsError.path and EarsError.declaredBy on declare() conflicts, supports unsafeTestNoSync, and exposes TypedEars.watch()', async () => {
+    // 1. Structured `path` and `declaredBy` on additive schema conflicts
+    const handle = temps.open({
+      schema: {
+        types: {
+          Note: {
+            fields: { title: { type: 'string' } },
+            indexes: { byTitle: { kind: 'value', fields: ['title'] } },
+            declaredBy: 'notes-plugin',
+          },
+        },
+        relations: {
+          LINKS: { cardinality: 'manyToMany', declaredBy: 'notes-plugin' },
+        },
+      },
+    });
+    const engine = createEarsEngine({ database: handle.database });
+    let fieldErr: unknown;
+    try {
+      engine.admin.declare({
+        types: { Note: { fields: { title: { type: 'integer' } } } },
+        relations: {},
+      });
+    } catch (err) {
+      fieldErr = err;
+    }
+    expect(isEarsError(fieldErr)).toBe(true);
+    expect((fieldErr as EarsError).code).toBe('INVALID_SCHEMA');
+    expect((fieldErr as EarsError).path).toBe('types.Note.fields.title');
+    expect((fieldErr as EarsError).declaredBy).toBe('notes-plugin');
+
+    let relErr: unknown;
+    try {
+      engine.admin.declare({
+        types: {},
+        relations: { LINKS: { cardinality: 'oneToMany', declaredBy: 'other-plugin' } },
+      });
+    } catch (err) {
+      relErr = err;
+    }
+    expect(isEarsError(relErr)).toBe(true);
+    expect((relErr as EarsError).code).toBe('INVALID_SCHEMA');
+    expect((relErr as EarsError).path).toBe('relations.LINKS');
+    expect((relErr as EarsError).declaredBy).toBe('notes-plugin');
+
+    // 2. `unsafeTestNoSync: true` round-trip, mismatch refusal (`WRONG_FORMAT`), and `readOnly` rejection (`INVALID_ARGUMENT`).
+    const noSyncDir = fs.mkdtempSync(path.join(os.tmpdir(), 'elmdb-nosync-'));
+    try {
+      expect(() => openDatabase({ path: noSyncDir, readOnly: true, unsafeTestNoSync: true })).toThrowError(
+        expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+      );
+      const nsDb1 = openDatabase({ path: noSyncDir, schema: baseSchema, unsafeTestNoSync: true });
+      const nsEng1 = createEarsEngine({ database: nsDb1 });
+      const nsRec = nsEng1.transactWithReceipt(() => {
+        nsEng1.create('Task', { title: 'fast-test', done: false }, 't-ns');
+      });
+      // C1 regression: waitDurable and onFoundElsewhere must succeed on unsafeTestNoSync DBs!
+      const dur = await nsEng1.admin.waitDurable(nsRec.seq!);
+      expect(dur.state).toBe('durable');
+      const unsub = nsEng1.admin.onFoundElsewhere(() => {});
+      unsub();
+      nsDb1.close();
+
+      expect(() => openDatabase({ path: noSyncDir })).toThrowError(
+        expect.objectContaining({ code: 'WRONG_FORMAT' }),
+      );
+      // C2 regression: readOnly open on an unsafeTestNoSync DB must fail with WRONG_FORMAT!
+      expect(() => openDatabase({ path: noSyncDir, readOnly: true })).toThrowError(
+        expect.objectContaining({ code: 'WRONG_FORMAT' }),
+      );
+
+      const nsDb2 = openDatabase({ path: noSyncDir, unsafeTestNoSync: true });
+      const nsEng2 = createEarsEngine({ database: nsDb2 });
+      expect(nsEng2.get('t-ns')?.fields['title']).toBe('fast-test');
+      nsDb2.close();
+    } finally {
+      fs.rmSync(noSyncDir, { recursive: true, force: true });
+    }
+
+    // 3. `NOT_IN_HISTORY` error code + structured metadata round-trip via `toEarsError`,
+    //    and L16: Node `fs.ErrnoException.path` is NOT copied onto `EarsError.path`.
+    expect(hasKnownErrorCode({ code: 'NOT_IN_HISTORY' })).toBe(true);
+    const wrapped = toEarsError({
+      code: 'NOT_IN_HISTORY',
+      message: 'history trimmed',
+      path: 'types.Note.fields.title',
+      declaredBy: 'notes-plugin',
+    });
+    expect(wrapped.code).toBe('NOT_IN_HISTORY');
+    expect(wrapped.path).toBe('types.Note.fields.title');
+    expect(wrapped.declaredBy).toBe('notes-plugin');
+    const fsErr = toEarsError({ code: 'ENOENT', message: 'no such file', path: '/tmp/secret' });
+    expect(fsErr.path).toBeUndefined();
+    expect(fsErr.declaredBy).toBeUndefined();
+  });
 });

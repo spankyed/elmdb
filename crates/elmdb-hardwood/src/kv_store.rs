@@ -1678,6 +1678,7 @@ fn run_actor_thread(
     dir: PathBuf,
     read_only: bool,
     feed_cap_segments: Option<u64>,
+    test_no_sync: bool,
     cmd_queue: Arc<Queue<ActorCmd>>,
     closed: Arc<AtomicBool>,
     shutdown_done: Arc<(Mutex<bool>, Condvar)>,
@@ -1724,7 +1725,10 @@ fn run_actor_thread(
         if let Some(cap) = feed_cap_segments {
             hw_options = hw_options.feed_cap_segments(cap);
         }
-        HardwoodStore::open_with_mode_and_options(&dir, OpenMode::OpenOrCreate, hw_options)
+        if test_no_sync {
+            hw_options = hw_options.test_no_sync();
+        }
+        HardwoodStore::open_with_mode_options_and_no_sync(&dir, OpenMode::OpenOrCreate, hw_options, test_no_sync)
     };
     let store = match store {
         Ok(s) => s,
@@ -2176,6 +2180,7 @@ struct HardwoodActorHandle {
     was_fresh: bool,
     read_only: bool,
     feed_cap_segments: Option<u64>,
+    test_no_sync: bool,
     owner_thread: std::thread::ThreadId,
     lock_scope: LockScopeId,
     closed: Arc<AtomicBool>,
@@ -2283,6 +2288,22 @@ impl HardwoodKvStore {
         feed_cap_segments: Option<u64>,
         owner_thread: Option<std::thread::ThreadId>,
     ) -> Result<Self, StorageError> {
+        Self::open_with_options(dir, read_only, feed_cap_segments, false, owner_thread)
+    }
+
+    /// Opens a `hardwood` database at `dir` with full test/runtime open options.
+    pub fn open_with_options(
+        dir: impl AsRef<Path>,
+        read_only: bool,
+        feed_cap_segments: Option<u64>,
+        test_no_sync: bool,
+        owner_thread: Option<std::thread::ThreadId>,
+    ) -> Result<Self, StorageError> {
+        if read_only && test_no_sync {
+            return Err(StorageError::InvalidArgument(
+                "unsafeTestNoSync cannot be combined with readOnly: true".to_owned(),
+            ));
+        }
         let dir_path = dir.as_ref().to_path_buf();
         let cmd_queue = Queue::new();
         let worker_queue = Arc::clone(&cmd_queue);
@@ -2302,6 +2323,7 @@ impl HardwoodKvStore {
                     dir_path,
                     read_only,
                     feed_cap_segments,
+                    test_no_sync,
                     worker_queue,
                     worker_closed,
                     worker_shutdown_done,
@@ -2326,6 +2348,7 @@ impl HardwoodKvStore {
                     was_fresh: info.was_fresh,
                     read_only,
                     feed_cap_segments,
+                    test_no_sync,
                     owner_thread,
                     lock_scope: LockScopeId::fresh(),
                     closed,
@@ -2422,7 +2445,8 @@ impl HardwoodKvStore {
                 return res;
             }
         }
-        let store = HardwoodStore::open_existing(&self.actor.canonical_dir).map_err(StorageError::from)?;
+        let store = HardwoodStore::open_existing_with_test_no_sync(&self.actor.canonical_dir, self.actor.test_no_sync)
+            .map_err(StorageError::from)?;
         let res = store.committed().and_then(|seq| store.wait_durable_strict(seq)).map_err(StorageError::from);
         store.close();
         res
@@ -2774,6 +2798,9 @@ impl HardwoodKvStore {
                     let mut hw_options = hardwood::Options::default();
                     if let Some(cap) = self.actor.feed_cap_segments {
                         hw_options = hw_options.feed_cap_segments(cap);
+                    }
+                    if self.actor.test_no_sync {
+                        hw_options = hw_options.test_no_sync();
                     }
                     let db = hardwood::Db::open_with(&self.actor.canonical_dir, hw_options)
                         .map_err(|e| StorageError::from(HardwoodError::from(e)))?;
@@ -5104,5 +5131,80 @@ mod queue_unit_tests {
         store.close();
         // Closed store refuses `with_read_tracked` with `StorageError::Closed`.
         assert!(matches!(store.with_read_tracked(|_| Ok::<_, StorageError>(())), Err(StorageError::Closed)));
+    }
+
+    #[test]
+    fn test_no_sync_open_reopen_mismatch_and_not_in_history_error() {
+        // 1. read_only + test_no_sync is rejected immediately with InvalidArgument.
+        let dir_ro = tempfile::tempdir().unwrap();
+        let err = HardwoodKvStore::open_with_options(dir_ro.path(), true, None, true, None).unwrap_err();
+        assert!(matches!(err, StorageError::InvalidArgument(_)), "expected InvalidArgument, got {err:?}");
+
+        // 2. test_no_sync DB opens, persists across reopen with test_no_sync=true, and rejects normal open!
+        let dir_nosync = tempfile::tempdir().unwrap();
+        {
+            let store = HardwoodKvStore::open_with_options(dir_nosync.path(), false, None, true, None).unwrap();
+            let mut w = store.begin_write().unwrap();
+            let h = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
+            w.put(h, b"k", b"v").unwrap();
+            w.commit().unwrap();
+            store.close();
+        }
+        // Data header must have the `hardtest` magic (refused by normal `test_no_sync = false`).
+        let header = std::fs::read(dir_nosync.path().join("data")).unwrap();
+        assert!(header.starts_with(crate::layout::HARDWOOD_TEST_NO_SYNC_MAGIC));
+        let mismatch = HardwoodKvStore::open_with_options(dir_nosync.path(), false, None, false, None).unwrap_err();
+        assert!(matches!(mismatch, StorageError::WrongFormat(_)), "expected WrongFormat, got {mismatch:?}");
+        // Read-only open on a `hardtest` DB MUST ALSO fail with WrongFormat (C2).
+        let ro_mismatch = HardwoodKvStore::open_with_options(dir_nosync.path(), true, None, false, None).unwrap_err();
+        assert!(matches!(ro_mismatch, StorageError::WrongFormat(_)), "expected WrongFormat on RO, got {ro_mismatch:?}");
+        {
+            let store = HardwoodKvStore::open_with_options(dir_nosync.path(), false, None, true, None).unwrap();
+            let val = store
+                .with_read(|ro| -> Result<Option<Vec<u8>>, StorageError> {
+                    let h = ro.open_subdb_ro("meta", DbFlags::DEFAULT)?.unwrap();
+                    Ok(ro.get(h, b"k")?.map(|b| b.into_owned()))
+                })
+                .unwrap();
+            assert_eq!(val.as_deref(), Some(b"v".as_slice()));
+            // Secondary opens (`wait_durable_async`, `on_found_elsewhere`, `sync_at_exit`) MUST work on test_no_sync (C1)!
+            let mut w = store.begin_write().unwrap();
+            let h = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
+            w.put(h, b"k2", b"v2").unwrap();
+            let receipt = w.commit().unwrap();
+            let (tx, rx) = oneshot();
+            store
+                .wait_durable_async(Seq::from_be_bytes(receipt.txnid.to_be_bytes()), Box::new(move |res| tx.send(res)));
+            let outcome = rx.recv().unwrap();
+            assert!(
+                matches!(outcome, Ok(crate::WaitDurableOutcome::Durable { .. })),
+                "wait_durable_async failed: {outcome:?}"
+            );
+            let wake_id = store.on_found_elsewhere(Arc::new(|_| {})).unwrap();
+            assert!(store.off_found_elsewhere(wake_id));
+            // Exercise BOTH actor fast path AND `open_existing_with_test_no_sync` fallback (under active read) in `sync_at_exit`.
+            store.sync_at_exit(Duration::from_secs(2)).unwrap();
+            let active_ro = store.begin_read().unwrap();
+            store.sync_at_exit(Duration::from_secs(2)).unwrap();
+            drop(active_ro);
+            store.close();
+        }
+
+        // 3. Normal DB refuses test_no_sync=true reopen with WrongFormat.
+        let dir_normal = tempfile::tempdir().unwrap();
+        {
+            let store = HardwoodKvStore::open_with_options(dir_normal.path(), false, None, false, None).unwrap();
+            let mut w = store.begin_write().unwrap();
+            let h = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
+            w.put(h, b"k", b"v").unwrap();
+            w.commit().unwrap();
+            store.close();
+        }
+        let mismatch2 = HardwoodKvStore::open_with_options(dir_normal.path(), false, None, true, None).unwrap_err();
+        assert!(matches!(mismatch2, StorageError::WrongFormat(_)), "expected WrongFormat, got {mismatch2:?}");
+
+        // 4. HardwoodError::NotInHistory maps cleanly to StorageError::NotInHistory.
+        let mapped = StorageError::from(HardwoodError::NotInHistory { seq: Seq::from_be_bytes(1u64.to_be_bytes()) });
+        assert!(matches!(mapped, StorageError::NotInHistory(_)), "expected NotInHistory, got {mapped:?}");
     }
 }

@@ -1661,12 +1661,24 @@ pub fn merge_additive_schema(base: &CompiledSchema, partial: &RawSchema) -> Resu
                 if let Some(arch_td) = base.type_by_name_any(type_name)
                     && arch_td.archived
                 {
+                    let with_arch_meta = |err: ElmdbError, path: String| -> ElmdbError {
+                        let err = err.with_path(path);
+                        match arch_td.declared_by.as_deref() {
+                            Some(by) => err.with_declared_by(by),
+                            None => err,
+                        }
+                    };
                     if let (Some(old_sc), Some(new_sc)) = (&arch_td.short_code, &ptype.short_code)
                         && old_sc != new_sc
                     {
-                        return Err(ElmdbError::new(
-                            ErrorCode::InvalidSchema,
-                            format!("incompatible shortCode on archived type '{type_name}': '{old_sc}' vs '{new_sc}'"),
+                        return Err(with_arch_meta(
+                            ElmdbError::new(
+                                ErrorCode::InvalidSchema,
+                                format!(
+                                    "incompatible shortCode on archived type '{type_name}': '{old_sc}' vs '{new_sc}'"
+                                ),
+                            ),
+                            format!("types.{type_name}.shortCode"),
                         ));
                     }
                     if revived.short_code.is_none() {
@@ -1678,19 +1690,34 @@ pub fn merge_additive_schema(base: &CompiledSchema, partial: &RawSchema) -> Resu
                         revived.declared_by = Some(db.clone());
                     }
                     for (fname, pfield) in &ptype.fields {
-                        let merged_field = check_archived_field_compatibility(base, type_name, arch_td, fname, pfield)?;
+                        let merged_field = check_archived_field_compatibility(base, type_name, arch_td, fname, pfield)
+                            .map_err(|e| with_arch_meta(e, format!("types.{type_name}.fields.{fname}")))?;
                         revived.fields.insert(fname.clone(), merged_field);
                     }
                 }
                 merged.types.insert(type_name.clone(), revived);
             }
             Some(existing) => {
+                // Capture existing owner BEFORE mutating `existing.declared_by` so an unowned type
+                // conflict never misattributes `declaredBy` to the incoming caller!
+                let existing_owner = existing.declared_by.clone();
+                let with_type_meta = |err: ElmdbError, path: String, owner: Option<&str>| -> ElmdbError {
+                    let err = err.with_path(path);
+                    match owner {
+                        Some(by) => err.with_declared_by(by),
+                        None => err,
+                    }
+                };
                 if let (Some(old_sc), Some(new_sc)) = (&existing.short_code, &ptype.short_code)
                     && old_sc != new_sc
                 {
-                    return Err(ElmdbError::new(
-                        ErrorCode::InvalidSchema,
-                        format!("incompatible shortCode on type '{type_name}': '{old_sc}' vs '{new_sc}'"),
+                    return Err(with_type_meta(
+                        ElmdbError::new(
+                            ErrorCode::InvalidSchema,
+                            format!("incompatible shortCode on type '{type_name}': '{old_sc}' vs '{new_sc}'"),
+                        ),
+                        format!("types.{type_name}.shortCode"),
+                        existing_owner.as_deref(),
                     ));
                 }
                 if existing.short_code.is_none() {
@@ -1704,32 +1731,43 @@ pub fn merge_additive_schema(base: &CompiledSchema, partial: &RawSchema) -> Resu
 
                 let active_td = base.type_by_name(type_name);
                 for (fname, pfield) in &ptype.fields {
+                    let field_path = format!("types.{type_name}.fields.{fname}");
                     match existing.fields.get_mut(fname) {
                         None => {
                             let merged_field = match active_td {
-                                Some(td) => check_archived_field_compatibility(base, type_name, td, fname, pfield)?,
+                                Some(td) => check_archived_field_compatibility(base, type_name, td, fname, pfield)
+                                    .map_err(|e| with_type_meta(e, field_path.clone(), existing_owner.as_deref()))?,
                                 None => pfield.clone(),
                             };
                             existing.fields.insert(fname.clone(), merged_field);
                         }
                         Some(efield) => {
                             if efield.optional && !pfield.optional {
-                                return Err(ElmdbError::new(
-                                    ErrorCode::InvalidSchema,
-                                    format!(
-                                        "cannot tighten optional field '{type_name}.{fname}' to required in declare()"
+                                return Err(with_type_meta(
+                                    ElmdbError::new(
+                                        ErrorCode::InvalidSchema,
+                                        format!(
+                                            "cannot tighten optional field '{type_name}.{fname}' to required in declare()"
+                                        ),
                                     ),
+                                    field_path,
+                                    existing_owner.as_deref(),
                                 ));
                             }
                             if efield.nullable && !pfield.nullable {
-                                return Err(ElmdbError::new(
-                                    ErrorCode::InvalidSchema,
-                                    format!(
-                                        "cannot tighten nullable field '{type_name}.{fname}' to non-nullable in declare()"
+                                return Err(with_type_meta(
+                                    ElmdbError::new(
+                                        ErrorCode::InvalidSchema,
+                                        format!(
+                                            "cannot tighten nullable field '{type_name}.{fname}' to non-nullable in declare()"
+                                        ),
                                     ),
+                                    field_path,
+                                    existing_owner.as_deref(),
                                 ));
                             }
-                            efield.kind = merge_raw_field_kind_additive(type_name, fname, &efield.kind, &pfield.kind)?;
+                            efield.kind = merge_raw_field_kind_additive(type_name, fname, &efield.kind, &pfield.kind)
+                                .map_err(|e| with_type_meta(e, field_path, existing_owner.as_deref()))?;
                             efield.optional |= pfield.optional;
                             efield.nullable |= pfield.nullable;
                         }
@@ -1743,9 +1781,13 @@ pub fn merge_additive_schema(base: &CompiledSchema, partial: &RawSchema) -> Resu
                         }
                         Some(eidx) if indexes_equivalent_additive(eidx, pidx) => {}
                         Some(_) => {
-                            return Err(ElmdbError::new(
-                                ErrorCode::InvalidSchema,
-                                format!("incompatible re-declaration of index '{type_name}.{iname}'"),
+                            return Err(with_type_meta(
+                                ElmdbError::new(
+                                    ErrorCode::InvalidSchema,
+                                    format!("incompatible re-declaration of index '{type_name}.{iname}'"),
+                                ),
+                                format!("types.{type_name}.indexes.{iname}"),
+                                existing_owner.as_deref(),
                             ));
                         }
                     }
@@ -1755,6 +1797,7 @@ pub fn merge_additive_schema(base: &CompiledSchema, partial: &RawSchema) -> Resu
     }
 
     for (rel_name, prel) in &partial.relations {
+        let rel_path = format!("relations.{rel_name}");
         match merged.relations.get_mut(rel_name) {
             None => {
                 // Validate against any archived relation of the same name before reviving,
@@ -1766,10 +1809,15 @@ pub fn merge_additive_schema(base: &CompiledSchema, partial: &RawSchema) -> Resu
                         || arch_rd.acyclic != prel.acyclic
                         || arch_rd.weighted != prel.weighted
                     {
-                        return Err(ElmdbError::new(
+                        let mut err = ElmdbError::new(
                             ErrorCode::InvalidSchema,
                             format!("incompatible re-declaration of archived relation '{rel_name}'"),
-                        ));
+                        )
+                        .with_path(rel_path);
+                        if let Some(ref owner) = arch_rd.declared_by {
+                            err = err.with_declared_by(owner.clone());
+                        }
+                        return Err(err);
                     }
                     if arch_rd.endpoints.is_empty() || revived.endpoints.is_empty() {
                         revived.endpoints.clear();
@@ -1794,10 +1842,15 @@ pub fn merge_additive_schema(base: &CompiledSchema, partial: &RawSchema) -> Resu
                     || existing.acyclic != prel.acyclic
                     || existing.weighted != prel.weighted
                 {
-                    return Err(ElmdbError::new(
+                    let mut err = ElmdbError::new(
                         ErrorCode::InvalidSchema,
                         format!("incompatible re-declaration of relation '{rel_name}'"),
-                    ));
+                    )
+                    .with_path(rel_path);
+                    if let Some(ref owner) = existing.declared_by {
+                        err = err.with_declared_by(owner.clone());
+                    }
+                    return Err(err);
                 }
                 // `endpoints: []` is wildcard (top of the endpoint lattice): widening with wildcard
                 // or merging into an existing wildcard yields `[]`.
@@ -2763,5 +2816,209 @@ mod capability_tests {
         sc.invalidate_lookup();
         assert!(sc.type_by_name("Note").is_none());
         assert_eq!(sc.type_by_name("Article").unwrap().id, tid);
+    }
+
+    #[test]
+    fn merge_additive_schema_conflicts_report_path_and_declared_by() {
+        let base = RawSchema {
+            types: BTreeMap::from([(
+                "Task".into(),
+                RawType {
+                    fields: BTreeMap::from([(
+                        "title".into(),
+                        RawField { kind: RawFieldKind::String, optional: false, nullable: false },
+                    )]),
+                    indexes: BTreeMap::from([(
+                        "by_title".into(),
+                        RawIndex {
+                            kind: RawIndexKind::Value {
+                                fields: vec!["title".into()],
+                                unique: false,
+                                store_ext_id: true,
+                                include: vec![],
+                                preview_field: None,
+                            },
+                        },
+                    )]),
+                    declared_by: Some("core-pack".into()),
+                    ..Default::default()
+                },
+            )]),
+            relations: BTreeMap::from([(
+                "BLOCKS".into(),
+                RawRelation {
+                    cardinality: Cardinality::ManyToMany,
+                    acyclic: false,
+                    weighted: false,
+                    endpoints: vec![RawEndpoint { source: "Task".into(), target: "Task".into() }],
+                    declared_by: Some("core-pack".into()),
+                },
+            )]),
+        };
+        let (compiled, _) = CompiledSchema::compile(&base, None).unwrap();
+
+        // 1. Conflicting field kind populates `path` and `declared_by`.
+        let field_conflict = RawSchema {
+            types: BTreeMap::from([(
+                "Task".into(),
+                RawType {
+                    fields: BTreeMap::from([(
+                        "title".into(),
+                        RawField { kind: RawFieldKind::Integer, optional: false, nullable: false },
+                    )]),
+                    ..Default::default()
+                },
+            )]),
+            relations: BTreeMap::new(),
+        };
+        let err = merge_additive_schema(&compiled, &field_conflict).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSchema);
+        assert_eq!(err.path.as_deref(), Some("types.Task.fields.title"));
+        assert_eq!(err.declared_by.as_deref(), Some("core-pack"));
+
+        // 2. Conflicting index definition populates `path` and `declared_by`.
+        let idx_conflict = RawSchema {
+            types: BTreeMap::from([(
+                "Task".into(),
+                RawType {
+                    fields: BTreeMap::new(),
+                    indexes: BTreeMap::from([(
+                        "by_title".into(),
+                        RawIndex {
+                            kind: RawIndexKind::Value {
+                                fields: vec!["title".into()],
+                                unique: true,
+                                store_ext_id: true,
+                                include: vec![],
+                                preview_field: None,
+                            },
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            )]),
+            relations: BTreeMap::new(),
+        };
+        let err = merge_additive_schema(&compiled, &idx_conflict).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSchema);
+        assert_eq!(err.path.as_deref(), Some("types.Task.indexes.by_title"));
+        assert_eq!(err.declared_by.as_deref(), Some("core-pack"));
+
+        // 3. Conflicting relation definition populates `path` and `declared_by`.
+        let rel_conflict = RawSchema {
+            types: BTreeMap::new(),
+            relations: BTreeMap::from([(
+                "BLOCKS".into(),
+                RawRelation {
+                    cardinality: Cardinality::OneToMany,
+                    acyclic: false,
+                    weighted: false,
+                    endpoints: vec![RawEndpoint { source: "Task".into(), target: "Task".into() }],
+                    declared_by: Some("other-pack".into()),
+                },
+            )]),
+        };
+        let err = merge_additive_schema(&compiled, &rel_conflict).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSchema);
+        assert_eq!(err.path.as_deref(), Some("relations.BLOCKS"));
+        assert_eq!(err.declared_by.as_deref(), Some("core-pack"));
+
+        // 4. Conflicting relation without `declared_by` leaves `declared_by: None` while keeping `path`.
+        let bare = RawSchema {
+            types: BTreeMap::from([(
+                "Item".into(),
+                RawType {
+                    fields: BTreeMap::from([(
+                        "x".into(),
+                        RawField { kind: RawFieldKind::String, optional: true, nullable: false },
+                    )]),
+                    ..Default::default()
+                },
+            )]),
+            relations: BTreeMap::from([(
+                "LINKS".into(),
+                RawRelation {
+                    cardinality: Cardinality::ManyToMany,
+                    acyclic: false,
+                    weighted: false,
+                    endpoints: vec![],
+                    declared_by: None,
+                },
+            )]),
+        };
+        let (compiled_bare, _) = CompiledSchema::compile(&bare, None).unwrap();
+        let rel_conflict_bare = RawSchema {
+            types: BTreeMap::new(),
+            relations: BTreeMap::from([(
+                "LINKS".into(),
+                RawRelation {
+                    cardinality: Cardinality::ManyToMany,
+                    acyclic: true,
+                    weighted: false,
+                    endpoints: vec![],
+                    declared_by: None,
+                },
+            )]),
+        };
+        let err = merge_additive_schema(&compiled_bare, &rel_conflict_bare).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSchema);
+        assert_eq!(err.path.as_deref(), Some("relations.LINKS"));
+        assert_eq!(err.declared_by, None);
+
+        // 5. H3 regression: unowned base type (`declared_by: None`) MUST NOT misattribute `declared_by`
+        //    to the incoming caller when a field/index conflicts!
+        let unowned_conflict = RawSchema {
+            types: BTreeMap::from([(
+                "Item".into(),
+                RawType {
+                    fields: BTreeMap::from([(
+                        "x".into(),
+                        RawField { kind: RawFieldKind::Integer, optional: true, nullable: false },
+                    )]),
+                    declared_by: Some("incoming-pack".into()),
+                    ..Default::default()
+                },
+            )]),
+            relations: BTreeMap::new(),
+        };
+        let err = merge_additive_schema(&compiled_bare, &unowned_conflict).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSchema);
+        assert_eq!(err.path.as_deref(), Some("types.Item.fields.x"));
+        assert_eq!(err.declared_by, None, "must not attribute unowned type conflict to incoming caller");
+
+        // 6. M8 regression: reviving an archived type with conflicting `shortCode` or field populates `path` + `declared_by`!
+        let mut with_short = base.clone();
+        with_short.types.get_mut("Task").unwrap().short_code = Some("TSK".into());
+        let (sc_with_short, _) = CompiledSchema::compile(&with_short, None).unwrap();
+        let (sc_archived, _) = CompiledSchema::compile(&RawSchema::default(), Some(&sc_with_short)).unwrap();
+        let bad_revive_sc = RawSchema {
+            types: BTreeMap::from([(
+                "Task".into(),
+                RawType { short_code: Some("OTHER".into()), ..Default::default() },
+            )]),
+            relations: BTreeMap::new(),
+        };
+        let err = merge_additive_schema(&sc_archived, &bad_revive_sc).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSchema);
+        assert_eq!(err.path.as_deref(), Some("types.Task.shortCode"));
+        assert_eq!(err.declared_by.as_deref(), Some("core-pack"));
+
+        let bad_revive_field = RawSchema {
+            types: BTreeMap::from([(
+                "Task".into(),
+                RawType {
+                    fields: BTreeMap::from([(
+                        "title".into(),
+                        RawField { kind: RawFieldKind::Integer, optional: false, nullable: false },
+                    )]),
+                    ..Default::default()
+                },
+            )]),
+            relations: BTreeMap::new(),
+        };
+        let err = merge_additive_schema(&sc_archived, &bad_revive_field).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSchema);
+        assert_eq!(err.path.as_deref(), Some("types.Task.fields.title"));
+        assert_eq!(err.declared_by.as_deref(), Some("core-pack"));
     }
 }

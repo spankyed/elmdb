@@ -548,4 +548,153 @@ describe('@elmdb/ears algebraic QueryBuilder', () => {
     const ranged = engine.query.of('Event').where('seq64', { gt: bigA }).all();
     expect(ranged.map((r) => r.id)).toEqual(['e2']);
   });
+
+  it('Stage 3C: supports offset(), afterCursor(), page()/pageAsync(), preview(), rejects limit/offset + filterLocal, and emits warn.unindexedWalk', async () => {
+    const schema: Schema = {
+      types: {
+        Msg: {
+          fields: {
+            threadId: { type: 'string' },
+            seq: { type: 'integer' },
+            text: { type: 'string' },
+            note: { type: 'string', optional: true },
+          },
+          indexes: {
+            byThreadSeq: {
+              kind: 'value',
+              fields: ['threadId', 'seq'],
+              include: ['text'],
+              previewField: ['text', 64],
+            },
+            ftsText: {
+              kind: 'text',
+              fields: [['text', 1]],
+            },
+          },
+        },
+      },
+      relations: {},
+    };
+    const warnings: Array<{ accessPath: string; rowsScanned: number; rowsReturned: number }> = [];
+    const handle = temps.open({ schema, buildPolicy: 'eager' });
+    const engine = createEarsEngine({
+      database: handle.database,
+      warn: {
+        unindexedWalk: (w) => {
+          warnings.push({ accessPath: w.accessPath, rowsScanned: w.rowsScanned, rowsReturned: w.rowsReturned });
+        },
+      },
+    });
+
+    engine.batch((b) => {
+      for (let i = 0; i < 6; i++) {
+        b.create(
+          'Msg',
+          { threadId: 't1', seq: i, text: `msg-${i}-${'x'.repeat(120)}`, note: `n-${i}` },
+          `m-${i}`,
+        );
+      }
+    });
+
+    // 1. offset() pagination + validation
+    const sliced = engine.query.of('Msg').where('threadId', 't1').orderBy('seq', 'asc').offset(2).limit(2).ids();
+    expect(sliced).toEqual(['m-2', 'm-3']);
+    expect(() => engine.query.of('Msg').offset(-1)).toThrowError(expect.objectContaining({ code: 'INVALID_ARGUMENT' }));
+    expect(() => engine.query.of('Msg').offset(1.5)).toThrowError(expect.objectContaining({ code: 'INVALID_ARGUMENT' }));
+    expect(() => engine.query.of('Msg').orderBy('seq', 'asc').after({ id: 'm-0', value: 0 }).offset(1)).toThrowError(
+      expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+    );
+    expect(() => engine.query.of('Msg').orderBy('seq', 'asc').offset(1).afterCursor('deadbeef')).toThrowError(
+      expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+    );
+
+    // 2. limit/offset + filterLocal rejected (prevents silent under-filled pages)
+    expect(() => engine.query.of('Msg').limit(2).filterLocal(() => true)).toThrowError(
+      expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+    );
+    expect(() => engine.query.of('Msg').offset(1).filterLocal(() => true)).toThrowError(
+      expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+    );
+
+    // 3. page() / pageAsync() + afterCursor() opaque keyset pagination
+    const p1 = engine.query.of('Msg').where('threadId', 't1').orderBy('seq', 'asc').limit(2).page(['seq']);
+    expect(p1.rows.map((r) => r.id)).toEqual(['m-0', 'm-1']);
+    expect(typeof p1.nextCursor).toBe('string');
+
+    const p2 = await engine.query
+      .of('Msg')
+      .where('threadId', 't1')
+      .orderBy('seq', 'asc')
+      .afterCursor(p1.nextCursor!)
+      .limit(2)
+      .pageAsync(['seq']);
+    expect(p2.rows.map((r) => r.id)).toEqual(['m-2', 'm-3']);
+    expect(typeof p2.nextCursor).toBe('string');
+
+    const p3 = engine.query
+      .of('Msg')
+      .where('threadId', 't1')
+      .orderBy('seq', 'asc')
+      .afterCursor(p2.nextCursor!)
+      .limit(4)
+      .page(['seq']);
+    expect(p3.rows.map((r) => r.id)).toEqual(['m-4', 'm-5']);
+    expect(typeof p3.nextCursor).toBe('string');
+
+    const p4 = engine.query
+      .of('Msg')
+      .where('threadId', 't1')
+      .orderBy('seq', 'asc')
+      .afterCursor(p3.nextCursor!)
+      .limit(4)
+      .page(['seq']);
+    expect(p4.rows).toEqual([]);
+    expect(p4.nextCursor).toBeUndefined();
+
+    expect(() => engine.query.of('Msg').afterCursor('')).toThrowError(
+      expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+    );
+
+    // 4. preview(field, maxBytes) on covering index
+    const previewed = engine.query
+      .of('Msg')
+      .where('threadId', 't1')
+      .orderBy('seq', 'asc')
+      .limit(2)
+      .preview('text', 32)
+      .all(['seq', 'text']);
+    expect(previewed).toHaveLength(2);
+    expect(String(previewed[0]?.fields['text']).length).toBeLessThanOrEqual(32);
+    expect(() => engine.query.of('Msg').preview('', 32)).toThrowError(
+      expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+    );
+    expect(() => engine.query.of('Msg').preview('text', 0)).toThrowError(
+      expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+    );
+    expect(() => engine.query.of('Msg').filterLocal(() => true).preview('text', 32)).toThrowError(
+      expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+    );
+
+    // 5. warn.unindexedWalk: indexed queries above produced 0 warnings; unindexed filter emits on all/first/limit,
+    //    while O(1) ids().where(...) does NOT emit a false positive!
+    expect(warnings).toHaveLength(0);
+    const unindexed = engine.query.of('Msg').where('note', 'n-3').ids();
+    expect(unindexed).toEqual(['m-3']);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]?.accessPath).toBe('PrimaryScan');
+    expect(warnings[0]?.rowsScanned).toBe(6);
+    expect(warnings[0]?.rowsReturned).toBe(1);
+
+    // H5 regressions: `.first()` (`TypeKeyOrder`) and `.orderBy().limit()` (`TopKHeap`) still emit `unindexedWalk`,
+    // whereas `ids().where()` does NOT emit a false positive!
+    expect(engine.query.of('Msg').where('note', 'n-2').first()?.id).toBe('m-2');
+    expect(warnings).toHaveLength(2);
+    expect(engine.query.of('Msg').where('note', 'n-4').orderBy('seq', 'desc').limit(1).ids()).toEqual(['m-4']);
+    expect(warnings).toHaveLength(3);
+    expect(engine.query.ids(['m-0']).where('note', 'n-0').ids()).toEqual(['m-0']);
+    expect(warnings).toHaveLength(3);
+    // Round-2 regression: post-score `.search().where()` uses index retrieval and must NOT trigger unindexedWalk!
+    expect(engine.query.of('Msg').search('ftsText', 'msg').where('note', 'n-1').ids()).toEqual(['m-1']);
+    expect(warnings).toHaveLength(3);
+  });
 });

@@ -62,6 +62,9 @@ pub enum StorageError {
     #[error("projection cursor moved concurrently: {0}")]
     CursorMoved(String),
 
+    #[error("requested sequence is not in retained history: {0}")]
+    NotInHistory(String),
+
     #[error("resource limit exceeded: {0}")]
     ResourceLimit(String),
 

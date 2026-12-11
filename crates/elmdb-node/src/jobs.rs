@@ -13,7 +13,6 @@ use napi::bindgen_prelude::*;
 use napi::{Env, Task};
 
 use crate::panics::{Health, Held};
-use crate::to_js;
 
 /// The work a job does on the database
 type Work<T> = Box<dyn FnOnce(&elmdb::Database) -> elmdb::Result<T> + Send>;
@@ -63,7 +62,7 @@ impl<T: Send + 'static, V: ToNapiValue + TypeName> Task for Job<T, V> {
 
     fn reject(&mut self, env: Env, error: napi::Error) -> napi::Result<V> {
         match self.failed.take() {
-            Some(failed) => Err(napi::Error::from(JsError::from(to_js(failed)).into_unknown(env))),
+            Some(failed) => Err(crate::to_js_error_raw(&env, failed)),
             None => Err(error),
         }
     }

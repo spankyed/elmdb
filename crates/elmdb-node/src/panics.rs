@@ -104,6 +104,22 @@ pub fn guarded<T>(export: &'static str, work: impl FnOnce() -> napi::Result<T, C
     }
 }
 
+/// `caught`, for a handle-free export returning `napi::Result<T>` (allowing structured `to_js_error_raw` errors).
+pub fn guarded_raw<T>(
+    env: &napi::Env,
+    export: &'static str,
+    work: impl FnOnce() -> napi::Result<T>,
+) -> napi::Result<T> {
+    let ran = caught(export, || {
+        asked_for(export);
+        work()
+    });
+    match ran {
+        Ok(answered) => answered,
+        Err(panicked) => Err(crate::to_js_error_raw(env, panicked)),
+    }
+}
+
 /// Whether a database handle has panicked, and what the panic was: shared by the handle, its units and its promises
 #[derive(Clone, Default)]
 pub struct Health(Arc<OnceLock<String>>);

@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arbitrary::Arbitrary;
-use elmdb_engine::{Engine, RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
+use elmdb_engine::{Engine, FieldMask, RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
 use elmdb_projections::{BuildPolicy, ProjectionRegistry};
 use elmdb_query::{
-    ExecBudgets, ExecMode, FilterExpr, LogicalNode, LogicalPlan, OrderDir, OrderSpec, QueryEngine, QueryResult,
+    Cursor, ExecBudgets, ExecMode, FilterExpr, LogicalNode, LogicalPlan, OrderDir, OrderSpec, QueryEngine, QueryResult,
     SourceSpec, TerminalSpec,
 };
 use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
@@ -23,8 +23,10 @@ struct FuzzQueryInput {
     score_hi: i8,
     order_kind: u8,
     desc: bool,
+    offset: u8,
     limit: Option<u8>,
     terminal_kind: u8,
+    preview_cap: Option<u8>,
 }
 
 fn pick_cat(v: u8) -> CanonicalValue {
@@ -41,6 +43,7 @@ fuzz_target!(|input: FuzzQueryInput| {
     let mut fields = BTreeMap::new();
     fields.insert("cat".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
     fields.insert("score".into(), RawField { kind: RawFieldKind::Integer, optional: true, nullable: true });
+    fields.insert("body".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
     let mut indexes = BTreeMap::new();
     indexes.insert(
         "by_cat".into(),
@@ -49,8 +52,8 @@ fuzz_target!(|input: FuzzQueryInput| {
                 fields: vec!["cat".into()],
                 unique: false,
                 store_ext_id: true,
-                include: vec![],
-                preview_field: None,
+                include: vec!["score".into(), "body".into()],
+                preview_field: Some(("body".into(), 32)),
             },
         },
     );
@@ -61,8 +64,8 @@ fuzz_target!(|input: FuzzQueryInput| {
                 fields: vec!["cat".into(), "score".into()],
                 unique: false,
                 store_ext_id: true,
-                include: vec![],
-                preview_field: None,
+                include: vec!["body".into()],
+                preview_field: Some(("body".into(), 32)),
             },
         },
     );
@@ -80,12 +83,20 @@ fuzz_target!(|input: FuzzQueryInput| {
         WireOp::Create {
             type_name: "Item".into(),
             external_id: Some("i1".into()),
-            fields: vec![("cat".into(), CanonicalValue::String("alpha".into())), ("score".into(), CanonicalValue::Int(10))],
+            fields: vec![
+                ("cat".into(), CanonicalValue::String("alpha".into())),
+                ("score".into(), CanonicalValue::Int(10)),
+                ("body".into(), CanonicalValue::String("short body".into())),
+            ],
         },
         WireOp::Create {
             type_name: "Item".into(),
             external_id: Some("i2".into()),
-            fields: vec![("cat".into(), CanonicalValue::String("beta".into())), ("score".into(), CanonicalValue::Int(20))],
+            fields: vec![
+                ("cat".into(), CanonicalValue::String("beta".into())),
+                ("score".into(), CanonicalValue::Int(20)),
+                ("body".into(), CanonicalValue::String("long_body_".to_owned() + &"y".repeat(600))),
+            ],
         },
         WireOp::Create {
             type_name: "Item".into(),
@@ -98,6 +109,7 @@ fuzz_target!(|input: FuzzQueryInput| {
             fields: vec![
                 ("cat".into(), CanonicalValue::String(format!("long_{}", "x".repeat(480)))),
                 ("score".into(), CanonicalValue::Int(42)),
+                ("body".into(), CanonicalValue::String("emoji 🚀 café boundary test".into())),
             ],
         },
     ];
@@ -107,6 +119,7 @@ fuzz_target!(|input: FuzzQueryInput| {
     let td = schema.type_by_name("Item").unwrap();
     let f_cat = td.field_by_name("cat").unwrap().id;
     let f_score = td.field_by_name("score").unwrap().id;
+    let f_body = td.field_by_name("body").unwrap().id;
 
     let mut node = LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: input.include_trashed });
     let expr = match input.filter_kind % 5 {
@@ -135,18 +148,30 @@ fuzz_target!(|input: FuzzQueryInput| {
         1 => OrderSpec::Field { field: f_score, dir, locale: None },
         _ => OrderSpec::Field { field: f_cat, dir, locale: None },
     };
+    let after = if input.offset % 4 == 0 { None } else { Some(Cursor::Offset(u64::from(input.offset % 4))) };
     node = LogicalNode::OrderSlice {
         input: Box::new(node),
         order,
-        after: None,
+        after,
         limit: input.limit.map(|l| u64::from(l % 8)),
     };
-    let terminal = match input.terminal_kind % 5 {
+    let terminal = match input.terminal_kind % 6 {
         0 => TerminalSpec::Ids,
         1 => TerminalSpec::Count,
         2 => TerminalSpec::Exists,
         3 => TerminalSpec::Sum(f_score),
-        _ => TerminalSpec::MinMax(f_score),
+        4 => TerminalSpec::MinMax(f_score),
+        _ => {
+            let mut fm = FieldMask::empty();
+            fm.insert(f_cat);
+            fm.insert(f_score);
+            fm.insert(f_body);
+            let mut preview_fields = BTreeMap::new();
+            if let Some(cap) = input.preview_cap {
+                preview_fields.insert(f_body, u16::from((cap % 48) + 1));
+            }
+            TerminalSpec::Rows { fields: Some(fm), preview_fields }
+        }
     };
     let plan = LogicalPlan::new(LogicalNode::Terminal { input: Box::new(node), terminal });
 

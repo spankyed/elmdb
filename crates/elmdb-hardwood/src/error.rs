@@ -164,7 +164,7 @@ impl From<HardwoodError> for StorageError {
             HardwoodError::WriteConflict(msg) => StorageError::WriteConflict(msg),
             HardwoodError::CursorMoved => StorageError::CursorMoved("projection cursor moved concurrently".to_owned()),
             HardwoodError::NotInHistory { seq } => {
-                StorageError::CursorMoved(format!("commit {seq:?} is not in retained history"))
+                StorageError::NotInHistory(format!("commit {seq:?} is not in retained history"))
             }
             HardwoodError::ReservedTreeName => StorageError::InvalidArgument("reserved 0x00 tree name".to_owned()),
             HardwoodError::LengthMismatch { staged, written } => {

@@ -33,6 +33,7 @@ fn build_oracle_schema(rng: &mut SimRng) -> RawSchema {
 
     let mut indexes = BTreeMap::new();
     if rng.gen_bool(4, 5) {
+        let cov = rng.gen_bool(1, 2);
         indexes.insert(
             "idx_cat".into(),
             RawIndex {
@@ -40,8 +41,8 @@ fn build_oracle_schema(rng: &mut SimRng) -> RawSchema {
                     fields: vec!["cat".into()],
                     unique: false,
                     store_ext_id: true,
-                    include: vec![],
-                    preview_field: None,
+                    include: if cov { vec!["status".into(), "title".into()] } else { vec![] },
+                    preview_field: if cov && rng.gen_bool(1, 2) { Some(("title".into(), 64)) } else { None },
                 },
             },
         );
@@ -103,6 +104,7 @@ fn build_oracle_schema(rng: &mut SimRng) -> RawSchema {
         );
     }
     if rng.gen_bool(4, 5) {
+        let cov = rng.gen_bool(1, 2);
         indexes.insert(
             "idx_cat_status_score".into(),
             RawIndex {
@@ -110,8 +112,8 @@ fn build_oracle_schema(rng: &mut SimRng) -> RawSchema {
                     fields: vec!["cat".into(), "status".into(), "score".into()],
                     unique: false,
                     store_ext_id: true,
-                    include: vec![],
-                    preview_field: None,
+                    include: if cov { vec!["title".into()] } else { vec![] },
+                    preview_field: if cov { Some(("title".into(), 48)) } else { None },
                 },
             },
         );
@@ -2037,4 +2039,107 @@ fn stage3a_preview_fields_covering_matches_force_unoptimized_scan() {
         assert_eq!(opt.result, ref_.result, "preview_fields cap={cap} must match ForceUnoptimizedScan");
         assert!(opt.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
     }
+}
+
+#[test]
+fn stage3c_hardwood_optimizer_equivalence_covering_preview_offset_and_cursor() {
+    use elmdb_hardwood::HardwoodKvStore;
+    use elmdb_storage::SystemClock;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = HardwoodKvStore::open_with_options(dir.path(), false, None, true, None).expect("open hardwood");
+    let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+    let engine =
+        Engine::open_with_options(store, SystemClock::new(), Arc::clone(&reg) as _, false).expect("open engine");
+
+    let mut rng = SimRng::seeded(0x3C00_1111_2222_3333);
+    let schema = build_oracle_schema(&mut rng);
+    engine.set_schema(&schema).expect("set_schema");
+
+    let mut ops = Vec::new();
+    for i in 0..48i64 {
+        ops.push(WireOp::Create {
+            type_name: "Item".into(),
+            external_id: Some(format!("hw-item-{i:03}")),
+            fields: vec![
+                ("cat".into(), CanonicalValue::String(CATS[(i as usize) % CATS.len()].into())),
+                ("status".into(), CanonicalValue::String(STATUSES[(i as usize) % STATUSES.len()].into())),
+                ("score".into(), if i % 7 == 0 { CanonicalValue::Null } else { CanonicalValue::Int(i * 3 - 20) }),
+                (
+                    "title".into(),
+                    if i % 5 == 0 {
+                        CanonicalValue::String(long_string((i as usize) % 3))
+                    } else {
+                        CanonicalValue::String(TITLES[(i as usize) % TITLES.len()].into())
+                    },
+                ),
+            ],
+        });
+    }
+    engine.execute_batch(&ops).expect("seed hardwood");
+
+    let cs = engine.schema();
+    let td = cs.type_by_name("Item").unwrap();
+    let f_cat = td.field_by_name("cat").unwrap().id;
+    let f_status = td.field_by_name("status").unwrap().id;
+    let f_score = td.field_by_name("score").unwrap().id;
+    let f_title = td.field_by_name("title").unwrap().id;
+    let qe = QueryEngine::new(16);
+
+    let mut fm = FieldMask::empty();
+    fm.insert(f_cat);
+    fm.insert(f_status);
+    fm.insert(f_score);
+    fm.insert(f_title);
+    let mut previews = BTreeMap::new();
+    previews.insert(f_title, 48u16);
+
+    for (desc, offset) in [(false, 0u64), (false, 3), (true, 0), (true, 4)] {
+        let dir = if desc { OrderDir::Desc } else { OrderDir::Asc };
+        let base_filter = FilterExpr::And(vec![
+            FilterExpr::Eq(f_cat, CanonicalValue::String("alpha".into())),
+            FilterExpr::Eq(f_status, CanonicalValue::String("open".into())),
+        ]);
+        let plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
+                    expr: base_filter.clone(),
+                }),
+                order: OrderSpec::Field { field: f_score, dir, locale: None },
+                after: (offset > 0).then_some(Cursor::Offset(offset)),
+                limit: Some(4),
+            }),
+            terminal: TerminalSpec::Rows { fields: Some(fm.clone()), preview_fields: previews.clone() },
+        });
+        let opt = qe.execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::Optimized).unwrap();
+        let unopt =
+            qe.execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+        assert_eq!(opt.result, unopt.result, "hardwood covering/offset mismatch desc={desc} offset={offset}");
+        assert_eq!(opt.next_cursor, unopt.next_cursor);
+
+        // Follow keyset cursor to page 2 and verify equivalence on Hardwood!
+        if let Some(cur) = opt.next_cursor {
+            let plan2 = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::OrderSlice {
+                    input: Box::new(LogicalNode::Filter {
+                        input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                            type_id: td.id,
+                            include_trashed: false,
+                        })),
+                        expr: base_filter,
+                    }),
+                    order: OrderSpec::Field { field: f_score, dir, locale: None },
+                    after: Some(cur),
+                    limit: Some(4),
+                }),
+                terminal: TerminalSpec::Rows { fields: Some(fm.clone()), preview_fields: previews.clone() },
+            });
+            let opt2 = qe.execute_with_mode(&engine, &plan2, ExecBudgets::default(), ExecMode::Optimized).unwrap();
+            let unopt2 =
+                qe.execute_with_mode(&engine, &plan2, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+            assert_eq!(opt2.result, unopt2.result, "hardwood page-2 cursor mismatch desc={desc}");
+        }
+    }
+    assert!(reg.check(&engine, None).unwrap().is_ok());
 }

@@ -50,6 +50,29 @@ fn to_js(error: elmdb::Error) -> napi::Error<Code> {
     napi::Error::new(Code(error.code.as_str()), error.message)
 }
 
+pub(crate) fn to_js_error_raw(env: &Env, error: elmdb::Error) -> napi::Error {
+    let path = error.path.clone();
+    let declared_by = error.declared_by.clone();
+    let js_err = JsError::from(to_js(error)).into_unknown(*env);
+    let raw_env = env.raw();
+    let raw_val = js_err.raw();
+    if let Some(p) = path
+        && let Ok(v) = raw_utf8_str(raw_env, &p)
+    {
+        let _ = set_own_prop_utf8(raw_env, raw_val, "path", v);
+    }
+    if let Some(d) = declared_by
+        && let Ok(v) = raw_utf8_str(raw_env, &d)
+    {
+        let _ = set_own_prop_utf8(raw_env, raw_val, "declaredBy", v);
+    }
+    napi::Error::from(js_err)
+}
+
+fn code_err_to_raw(env: &Env, err: napi::Error<Code>) -> napi::Error {
+    napi::Error::from(JsError::from(err).into_unknown(*env))
+}
+
 fn bad_arg(msg: impl Into<String>) -> napi::Error<Code> {
     napi::Error::new(Code(ErrorCode::InvalidArgument.as_str()), msg.into())
 }
@@ -1907,6 +1930,9 @@ pub struct OpenOptions<'env> {
     /// (`api-decisions.md` §5, §14).
     #[napi(js_name = "unsafeTestFeedCapSegments")]
     pub unsafe_test_feed_cap_segments: Option<f64>,
+    /// Test-only no-sync mode forwarded to `hardwood::Options::test_no_sync` (`api-decisions.md` §6).
+    #[napi(js_name = "unsafeTestNoSync")]
+    pub unsafe_test_no_sync: Option<bool>,
 }
 
 /// Watch throttling & delivery mode policy for `registerWatch`.
@@ -2200,6 +2226,12 @@ fn parse_open_options(env: &Env, opts: Option<OpenOptions<'_>>) -> Result<(elmdb
         if let Some(cap) = whole("unsafeTestFeedCapSegments", o.unsafe_test_feed_cap_segments, 1.0)? {
             out.unsafe_test_feed_cap_segments = Some(cap);
         }
+        if let Some(no_sync) = o.unsafe_test_no_sync {
+            if no_sync && out.read_only {
+                return Err(bad_arg("unsafeTestNoSync cannot be combined with readOnly: true"));
+            }
+            out.unsafe_test_no_sync = no_sync;
+        }
         if let Some(s) = o.schema {
             if out.read_only {
                 return Err(to_js(ElmdbError::new(ErrorCode::ReadOnly, "cannot apply schema when opening read-only")));
@@ -2307,7 +2339,7 @@ impl Task for OpenTask {
 
     fn reject(&mut self, env: Env, err: napi::Error) -> napi::Result<Self::JsValue> {
         match self.failed.take() {
-            Some(failed) => Err(napi::Error::from(JsError::from(to_js(failed)).into_unknown(env))),
+            Some(failed) => Err(to_js_error_raw(&env, failed)),
             None => Err(err),
         }
     }
@@ -2321,27 +2353,28 @@ impl Database {
         env: Env,
         #[napi(ts_arg_type = "string")] dir: napi::JsString<'_>,
         options: Option<OpenOptions<'_>>,
-    ) -> Result<Database, Code> {
-        guarded("Database.open", || {
-            process::claim()?;
-            let dir = strict_str(dir)?;
-            let (opts, schema) = parse_open_options(&env, options)?;
-            let db = Arc::new(elmdb::Database::open(&dir, opts.clone()).map_err(to_js)?);
+    ) -> napi::Result<Database> {
+        panics::guarded_raw(&env, "Database.open", || {
+            process::claim().map_err(|e| code_err_to_raw(&env, e))?;
+            let dir = strict_str(dir).map_err(|e| code_err_to_raw(&env, e))?;
+            let (opts, schema) = parse_open_options(&env, options).map_err(|e| code_err_to_raw(&env, e))?;
+            let db = Arc::new(elmdb::Database::open(&dir, opts.clone()).map_err(|e| to_js_error_raw(&env, e))?);
             if let Some(s) = schema {
                 if opts.read_only {
                     let _ = db.close();
-                    return Err(to_js(ElmdbError::new(
-                        ErrorCode::ReadOnly,
-                        "cannot apply schema when opening read-only",
-                    )));
+                    return Err(to_js_error_raw(
+                        &env,
+                        ElmdbError::new(ErrorCode::ReadOnly, "cannot apply schema when opening read-only"),
+                    ));
                 }
                 if let Err(err) = db.set_schema(&s) {
                     let _ = db.close();
-                    return Err(to_js(err));
+                    return Err(to_js_error_raw(&env, err));
                 }
             }
-            exit::close_at_exit(&env, &db)
-                .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))?;
+            exit::close_at_exit(&env, &db).map_err(|e| {
+                code_err_to_raw(&env, napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))
+            })?;
             Ok(Database {
                 inner: Held::new(db),
                 health: Health::default(),
@@ -2408,12 +2441,12 @@ impl Database {
         &self,
         env: Env,
         #[napi(ts_arg_type = "Schema")] schema: Unknown<'_>,
-    ) -> Result<Unknown<'static>, Code> {
-        self.health.guarded("Database.setSchema", || {
-            self.forbid_inside_read_view("setSchema")?;
-            let parsed = parse_schema_js(&env, schema)?;
-            let change = self.inner.set_schema(&parsed).map_err(to_js)?;
-            to_js_json(&env, &change)
+    ) -> napi::Result<Unknown<'static>> {
+        self.health.guarded_raw(&env, "Database.setSchema", || {
+            self.forbid_inside_read_view("setSchema").map_err(|e| code_err_to_raw(&env, e))?;
+            let parsed = parse_schema_js(&env, schema).map_err(|e| code_err_to_raw(&env, e))?;
+            let change = self.inner.set_schema(&parsed).map_err(|e| to_js_error_raw(&env, e))?;
+            to_js_json(&env, &change).map_err(|e| code_err_to_raw(&env, e))
         })
     }
 
@@ -2423,12 +2456,12 @@ impl Database {
         &self,
         env: Env,
         #[napi(ts_arg_type = "Schema")] partial: Unknown<'_>,
-    ) -> Result<Unknown<'static>, Code> {
-        self.health.guarded("Database.declareSchema", || {
-            self.forbid_inside_read_view("declareSchema")?;
-            let parsed = parse_schema_js(&env, partial)?;
-            let change = self.inner.declare_schema(&parsed).map_err(to_js)?;
-            to_js_json(&env, &change)
+    ) -> napi::Result<Unknown<'static>> {
+        self.health.guarded_raw(&env, "Database.declareSchema", || {
+            self.forbid_inside_read_view("declareSchema").map_err(|e| code_err_to_raw(&env, e))?;
+            let parsed = parse_schema_js(&env, partial).map_err(|e| code_err_to_raw(&env, e))?;
+            let change = self.inner.declare_schema(&parsed).map_err(|e| to_js_error_raw(&env, e))?;
+            to_js_json(&env, &change).map_err(|e| code_err_to_raw(&env, e))
         })
     }
 
@@ -2702,7 +2735,7 @@ impl Database {
                         {
                             Err(js_err)
                         } else {
-                            Err(napi::Error::from(JsError::from(to_js(elmdb_err)).into_unknown(*env)))
+                            Err(to_js_error_raw(env, elmdb_err))
                         }
                     }
                 };
@@ -2761,7 +2794,7 @@ impl Database {
                     {
                         Err(js_err)
                     } else {
-                        Err(napi::Error::from(JsError::from(to_js(elmdb_err)).into_unknown(*env)))
+                        Err(to_js_error_raw(env, elmdb_err))
                     }
                 }
             }
@@ -3226,7 +3259,7 @@ impl Database {
     /// Single-crossing watch drain: claims the next due watch and executes its stored query in one
     /// N-API call when `expectedWatchCount` matches the database's active watch count.
     #[napi(
-        ts_return_type = "{ kind: 'ownerFilter' } | { kind: 'idle'; nextWakeDelayMs: number | null; settled: boolean } | { kind: 'ran'; watchId: number; answer: QueryAnswer; changed: boolean; costMs: number } | { kind: 'error'; watchId: number; error: { code: string; message: string } }"
+        ts_return_type = "{ kind: 'ownerFilter' } | { kind: 'idle'; nextWakeDelayMs: number | null; settled: boolean } | { kind: 'ran'; watchId: number; answer: QueryAnswer; changed: boolean; costMs: number } | { kind: 'error'; watchId: number; error: { code: string; message: string; path?: string; declaredBy?: string } }"
     )]
     pub fn drain_due_watch(
         &self,
@@ -3301,6 +3334,14 @@ impl Database {
                         .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?;
                     set_own_prop_utf8(raw_env, err_obj, "message", str_raw(&error.message)?)
                         .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?;
+                    if let Some(ref p) = error.path {
+                        set_own_prop_utf8(raw_env, err_obj, "path", str_raw(p)?)
+                            .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?;
+                    }
+                    if let Some(ref d) = error.declared_by {
+                        set_own_prop_utf8(raw_env, err_obj, "declaredBy", str_raw(d)?)
+                            .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?;
+                    }
                     set_raw("error", err_obj)?;
                 }
             }
@@ -3451,7 +3492,7 @@ impl Database {
                     {
                         Err(js_err)
                     } else {
-                        Err(napi::Error::from(JsError::from(to_js(elmdb_err)).into_unknown(*env)))
+                        Err(to_js_error_raw(env, elmdb_err))
                     }
                 }
             }

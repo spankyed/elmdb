@@ -46,6 +46,7 @@ import { WatchTick } from 'elmdb';
 export interface AfterClock {
     // (undocumented)
     after(ms: number, run: () => void): () => void;
+    monotonic?(): number;
     // (undocumented)
     now(): number;
 }
@@ -127,6 +128,8 @@ export { CheckReport }
 
 // @public
 export interface ClosureWatchHandle {
+    // (undocumented)
+    [Symbol.dispose](): void;
     caughtUp(options?: {
         readonly soon?: boolean;
     }): Promise<void>;
@@ -157,6 +160,7 @@ export interface CreateEarsEngineOptions {
     readonly database: EarsDatabase;
     readonly observer?: EarsOperationObserver;
     readonly onWatchError?: (error: EarsError) => void;
+    readonly warn?: EarsWarnOptions;
     readonly watchTurnSliceMs?: number;
 }
 
@@ -314,6 +318,7 @@ export interface EarsAdmin {
 export interface EarsClock {
     // (undocumented)
     clearTimeout(handle: unknown): void;
+    monotonic?(): number;
     // (undocumented)
     now(): number;
     // (undocumented)
@@ -520,9 +525,15 @@ export interface EarsEngine {
 export class EarsError extends Error {
     constructor(code: EarsErrorCode, message: string, options?: {
         readonly cause?: unknown;
+        readonly path?: string;
+        readonly declaredBy?: string;
     });
     // (undocumented)
     readonly code: EarsErrorCode;
+    // (undocumented)
+    readonly declaredBy?: string;
+    // (undocumented)
+    readonly path?: string;
 }
 
 // @public
@@ -576,6 +587,13 @@ export interface EarsSchemaShape {
 }
 
 // @public
+export interface EarsWarnOptions {
+    readonly slowWatch?: (info: SlowWatchWarning) => void;
+    readonly slowWatchThresholdMs?: number;
+    readonly unindexedWalk?: (info: UnindexedWalkWarning) => void;
+}
+
+// @public
 export interface EdgeDeltaEvent {
     // (undocumented)
     readonly op: 'link' | 'unlink' | 'update';
@@ -602,6 +620,9 @@ export interface EntityDeltaEvent {
     // (undocumented)
     readonly typeName: string;
 }
+
+// @public
+export type EntityFieldKey<TResult extends EntityRow> = TResult extends EntityRow ? Extract<keyof TResult['fields'], string> : never;
 
 // @public
 export type EntityRow<TName extends string = string, TFields extends object = Record<string, unknown>> = {
@@ -778,6 +799,11 @@ export interface OrderByOptions {
 }
 
 // @public
+export type PartialProjectedEntityRow<TResult extends EntityRow, TKey extends string = string> = TResult extends EntityRow ? Omit<TResult, 'fields'> & {
+    readonly fields: Readonly<Partial<Pick<TResult['fields'], string extends TKey ? keyof TResult['fields'] : Extract<TKey, keyof TResult['fields']>>>>;
+} : never;
+
+// @public
 export interface PprOptions {
     // (undocumented)
     readonly damping?: number;
@@ -792,8 +818,14 @@ export interface PprOptions {
 }
 
 // @public
-export type ProjectedEntityRow<TResult extends EntityRow, TKey extends string = string> = TResult extends EntityRow ? Omit<TResult, 'fields'> & {
-    readonly fields: Readonly<Partial<Pick<TResult['fields'], Extract<keyof TResult['fields'], TKey>>>>;
+export type ProjectedEntityRow<TResult extends EntityRow, TKey extends string | readonly string[] = string> = TKey extends readonly string[] ? number extends TKey['length'] ? PartialProjectedEntityRow<TResult, TKey[number]> : true extends {
+    [I in Extract<keyof TKey, `${number}`>]: [TKey[I]] extends [infer Elem extends string] ? string extends Elem ? true : {
+        [K in Elem]: [Elem] extends [K] ? false : true;
+    }[Elem] : false;
+}[Extract<keyof TKey, `${number}`>] ? PartialProjectedEntityRow<TResult, TKey[number]> : TResult extends EntityRow ? Omit<TResult, 'fields'> & {
+    readonly fields: Readonly<Pick<TResult['fields'], string extends TKey[number] ? keyof TResult['fields'] : Extract<TKey[number], keyof TResult['fields']>>>;
+} : never : TResult extends EntityRow ? Omit<TResult, 'fields'> & {
+    readonly fields: Readonly<Pick<TResult['fields'], string extends TKey ? keyof TResult['fields'] : Extract<TKey, keyof TResult['fields']>>>;
 } : never;
 
 export { ProtocolCardinality }
@@ -806,16 +838,17 @@ export { QueryAnswer }
 export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
     adamicAdar(seedId: string, topK: number, opts?: SimilarityOptions): QueryBuilder<EntityRow>;
     after(cursor: KeysetCursor): QueryBuilder<TResult>;
+    afterCursor(cursor: string): QueryBuilder<TResult>;
     all(): TResult[];
     // (undocumented)
-    all<const TKey extends string>(fields: readonly TKey[]): ProjectedEntityRow<TResult, TKey>[];
+    all<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(fields: TKeys): ProjectedEntityRow<TResult, TKeys>[];
     // (undocumented)
-    all(fields?: readonly string[]): ProjectedEntityRow<TResult>[];
+    all(fields?: readonly EntityFieldKey<TResult>[]): PartialProjectedEntityRow<TResult>[];
     allAsync(): Promise<TResult[]>;
     // (undocumented)
-    allAsync<const TKey extends string>(fields: readonly TKey[]): Promise<ProjectedEntityRow<TResult, TKey>[]>;
+    allAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(fields: TKeys): Promise<ProjectedEntityRow<TResult, TKeys>[]>;
     // (undocumented)
-    allAsync(fields?: readonly string[]): Promise<ProjectedEntityRow<TResult>[]>;
+    allAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<PartialProjectedEntityRow<TResult>[]>;
     count(): number;
     countAsync(): Promise<number>;
     degrees(opts?: DegreesOptions): Array<[string, number]>;
@@ -827,26 +860,26 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
     filterLocal(predicate: (row: TResult) => boolean): QueryBuilder<TResult>;
     first(): TResult | null;
     // (undocumented)
-    first<const TKey extends string>(fields: readonly TKey[]): ProjectedEntityRow<TResult, TKey> | null;
+    first<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(fields: TKeys): ProjectedEntityRow<TResult, TKeys> | null;
     // (undocumented)
-    first(fields?: readonly string[]): ProjectedEntityRow<TResult> | null;
+    first(fields?: readonly EntityFieldKey<TResult>[]): PartialProjectedEntityRow<TResult> | null;
     firstAsync(): Promise<TResult | null>;
     // (undocumented)
-    firstAsync<const TKey extends string>(fields: readonly TKey[]): Promise<ProjectedEntityRow<TResult, TKey> | null>;
+    firstAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(fields: TKeys): Promise<ProjectedEntityRow<TResult, TKeys> | null>;
     // (undocumented)
-    firstAsync(fields?: readonly string[]): Promise<ProjectedEntityRow<TResult> | null>;
+    firstAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<PartialProjectedEntityRow<TResult> | null>;
     fuse(inputs: ReadonlyArray<readonly [QueryScore, number]>, opts?: FuseOptions): QueryBuilder<TResult>;
-    fuzzy(field: string, query: string, maxDistance: 0 | 1 | 2): QueryBuilder<TResult>;
+    fuzzy(field: EntityFieldKey<TResult>, query: string, maxDistance: 0 | 1 | 2): QueryBuilder<TResult>;
     graphGroups(): string[][];
     graphGroupsAsync(): Promise<string[][]>;
     graphPpr(): GraphPprResult;
     graphPprAsync(): Promise<GraphPprResult>;
     graphTopo(): GraphTopoResult;
     graphTopoAsync(): Promise<GraphTopoResult>;
-    groupBy(field: string): Array<[unknown, string[]]>;
-    groupByAsync(field: string): Promise<Array<[unknown, string[]]>>;
-    groupCounts(field: string): Array<[unknown, number]>;
-    groupCountsAsync(field: string): Promise<Array<[unknown, number]>>;
+    groupBy(field: EntityFieldKey<TResult>): Array<[unknown, string[]]>;
+    groupByAsync(field: EntityFieldKey<TResult>): Promise<Array<[unknown, string[]]>>;
+    groupCounts(field: EntityFieldKey<TResult>): Array<[unknown, number]>;
+    groupCountsAsync(field: EntityFieldKey<TResult>): Promise<Array<[unknown, number]>>;
     hasLink(opts?: HasLinkOptions): QueryBuilder<TResult>;
     hits(opts?: HitsOptions): Hit[];
     hitsAsync(opts?: HitsOptions): Promise<Hit[]>;
@@ -857,45 +890,65 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
     leiden(opts?: LeidenOptions): QueryBuilder<EntityRow>;
     like(index: string, seedId: string, topK: number): QueryBuilder<TResult>;
     limit(n: number): QueryBuilder<TResult>;
-    minMax(field: string): MinMaxResult;
-    minMaxAsync(field: string): Promise<MinMaxResult>;
+    minMax(field: EntityFieldKey<TResult>): MinMaxResult;
+    minMaxAsync(field: EntityFieldKey<TResult>): Promise<MinMaxResult>;
     near(index: string, vector: readonly number[], topK: number): QueryBuilder<TResult>;
-    orderBy(field: string, dir?: SortDirection, opts?: OrderByOptions): QueryBuilder<TResult>;
+    offset(n: number): QueryBuilder<TResult>;
+    orderBy(field: EntityFieldKey<TResult>, dir?: SortDirection, opts?: OrderByOptions): QueryBuilder<TResult>;
     orderById(dir?: SortDirection): QueryBuilder<TResult>;
     orderByScore(dir?: SortDirection): QueryBuilder<TResult>;
+    page(): QueryPage<TResult>;
+    // (undocumented)
+    page<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(fields: TKeys): QueryPage<ProjectedEntityRow<TResult, TKeys>>;
+    // (undocumented)
+    page(fields?: readonly EntityFieldKey<TResult>[]): QueryPage<PartialProjectedEntityRow<TResult>>;
+    pageAsync(): Promise<QueryPage<TResult>>;
+    // (undocumented)
+    pageAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(fields: TKeys): Promise<QueryPage<ProjectedEntityRow<TResult, TKeys>>>;
+    // (undocumented)
+    pageAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<QueryPage<PartialProjectedEntityRow<TResult>>>;
     ppr(seeds: ReadonlyArray<readonly [string, number]>, opts?: PprOptions): QueryBuilder<EntityRow>;
+    preview(field: EntityFieldKey<TResult>, maxBytes: number): QueryBuilder<TResult>;
     ranked(index: string): QueryBuilder<TResult>;
-    recency(field: string, opts: RecencyOptions): QueryBuilder<TResult>;
+    recency(field: EntityFieldKey<TResult>, opts: RecencyOptions): QueryBuilder<TResult>;
     scc(relKinds?: readonly string[]): QueryBuilder<EntityRow>;
     score(spec: QueryScore): QueryBuilder<TResult>;
     search(index: string, query: string, opts?: SearchOptions): QueryBuilder<TResult>;
     shortestPath(targetId: string, opts: ShortestPathOptions): QueryBuilder<EntityRow>;
-    sum(field: string): number;
-    sumAsync(field: string): Promise<number>;
+    sum(field: EntityFieldKey<TResult>): number;
+    sumAsync(field: EntityFieldKey<TResult>): Promise<number>;
     topoSort(relKinds?: readonly string[]): QueryBuilder<EntityRow>;
     toSpec(terminal?: QueryTerminal, explain?: boolean): QuerySpec;
-    watch(callback: (rows: TResult[]) => void, opts?: Omit<WatchRowsOptions, 'fields'> & {
+    watch(callback: (rows: TResult[]) => void, opts?: Omit<WatchRowsOptions<EntityFieldKey<TResult>>, 'fields'> & {
         readonly fields?: undefined;
     }): WatchHandle;
     // (undocumented)
-    watch<const TKey extends string>(callback: (rows: ProjectedEntityRow<TResult, TKey>[]) => void, opts: Omit<WatchRowsOptions, 'fields'> & {
-        readonly fields: readonly TKey[];
+    watch<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(callback: (rows: ProjectedEntityRow<TResult, TKeys>[]) => void, opts: Omit<WatchRowsOptions<EntityFieldKey<TResult>>, 'fields'> & {
+        readonly fields: TKeys;
     }): WatchHandle;
     // (undocumented)
-    watch(callback: (rows: ProjectedEntityRow<TResult>[]) => void, opts?: WatchRowsOptions): WatchHandle;
+    watch(callback: (rows: PartialProjectedEntityRow<TResult>[]) => void, opts?: WatchRowsOptions<EntityFieldKey<TResult>>): WatchHandle;
     watchCount(callback: (count: number) => void, opts?: WatchOptions): WatchHandle;
     watchHits(callback: (hits: Hit[]) => void, opts?: WatchHitsOptions): WatchHandle;
     watchIds(callback: (ids: string[]) => void, opts?: WatchOptions): WatchHandle;
     weakComponents(relKinds?: readonly string[]): QueryBuilder<EntityRow>;
     where(filter: QueryFilter): QueryBuilder<TResult>;
     // (undocumented)
-    where(field: string, valueOrPredicate: WhereInput): QueryBuilder<TResult>;
+    where(field: EntityFieldKey<TResult>, valueOrPredicate: WhereInput): QueryBuilder<TResult>;
     whereAll(filters: readonly QueryFilter[]): QueryBuilder<TResult>;
     whereAny(filters: readonly QueryFilter[]): QueryBuilder<TResult>;
     whereNot(filter: QueryFilter): QueryBuilder<TResult>;
 }
 
 export { QueryFilter }
+
+// @public
+export interface QueryPage<TResult> {
+    // (undocumented)
+    readonly nextCursor?: string;
+    // (undocumented)
+    readonly rows: TResult[];
+}
 
 // @public
 export interface QueryRoot {
@@ -1002,6 +1055,16 @@ export interface SimilarityOptions {
     readonly dir?: EdgeDirection;
     // (undocumented)
     readonly relKinds?: readonly string[];
+}
+
+// @public
+export interface SlowWatchWarning {
+    // (undocumented)
+    readonly costMs: number;
+    // (undocumented)
+    readonly spec?: QuerySpec;
+    // (undocumented)
+    readonly watchId: number;
 }
 
 // @public
@@ -1114,6 +1177,8 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
         readonly id: EARS.UpsertId<TName>;
     } & Omit<Partial<TSchema['entities'][TName]>, 'id'>): BatchResult;
     // (undocumented)
+    watch<T>(read: () => T, heard: (value: T, commit: number) => void): ClosureWatchHandle;
+    // (undocumented)
     readonly watches: () => WatchController;
 }
 
@@ -1154,6 +1219,18 @@ export interface TypedQueryRoot<TSchema extends EarsSchemaShape> {
 }
 
 // @public
+export interface UnindexedWalkWarning {
+    // (undocumented)
+    readonly accessPath: string;
+    // (undocumented)
+    readonly rowsReturned: number;
+    // (undocumented)
+    readonly rowsScanned: number;
+    // (undocumented)
+    readonly spec: QuerySpec;
+}
+
+// @public
 export interface WatchController {
     readonly activeCount: number;
     catchUpCrossProcess(): number[];
@@ -1167,6 +1244,8 @@ export interface WatchController {
 
 // @public
 export interface WatchHandle {
+    // (undocumented)
+    [Symbol.dispose](): void;
     // (undocumented)
     readonly active: boolean;
     // (undocumented)
@@ -1198,8 +1277,8 @@ export { WatchRegistration }
 export { WatchRerun }
 
 // @public
-export interface WatchRowsOptions extends WatchOptions {
-    readonly fields?: readonly string[];
+export interface WatchRowsOptions<TField extends string = string> extends WatchOptions {
+    readonly fields?: readonly TField[];
 }
 
 export { WatchTick }

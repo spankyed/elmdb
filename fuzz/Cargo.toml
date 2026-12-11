@@ -44,3 +44,15 @@ name = "fuzz_query_equivalence"
 path = "fuzz_targets/fuzz_query_equivalence.rs"
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_projection_codecs"
+path = "fuzz_targets/fuzz_projection_codecs.rs"
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_dump_load"
+path = "fuzz_targets/fuzz_dump_load.rs"
+doc = false
+bench = false

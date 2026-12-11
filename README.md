@@ -7,14 +7,14 @@
   <em>Say "LMDB" out loud: that's the name.</em>
 </p>
 
-An embedded database for Node.js and Electron, with search, vectors, graphs and live queries built in. It runs inside your app with no server, so you don't need a separate search index or custom cache invalidation. Written in Rust directly on LMDB.
+An embedded database for Node.js and Electron, with search, vectors, graphs and live queries built in. It runs inside your app with no server, so you don't need a separate search index or custom cache invalidation. Written in pure Rust on top of `hardwood` (zero LMDB, zero C database dependencies).
 
 - **Zero-dependency wire protocol:** Atomic `elmdb-wire` (`EWB2`) binary write batches in a single FFI crossing — no MsgPack or JSON serialization overhead on writes.
-- **Unified search & ranking:** BM25F full-text search (with WAND/block-max), trigram/Levenshtein fuzzy & regex matching, native LMDB-backed HNSW vector search, and hybrid RRF / linear score fusion.
+- **Unified search & ranking:** BM25F full-text search (with WAND/block-max), trigram/Levenshtein fuzzy & regex matching, covering `INCLUDE`/`previewField` value indexes, native Hardwood-backed HNSW vector search, and hybrid RRF / linear score fusion.
 - **Graphs:** Multi-hop BFS, shortest paths, Personalized PageRank, Leiden communities, SCC, topological sort, Jaccard & Adamic-Adar similarity.
-- **Sans-I/O live queries:** Coarse-to-fine read-dependency tracking, 128-bit declarative deduplication, adaptive throttling, and cross-process selective catch-up — with zero hidden background timer threads.
+- **Sans-I/O live queries & closure watches:** Coarse-to-fine read-dependency tracking (`query.watch*`) plus `hardwood` tracked-read closure watches (`engine.watch(read, heard)`), 128-bit declarative deduplication, adaptive throttling, and native cross-process wakeups — with zero hidden background timer threads.
 - **Enforced schemas & O(1) evolution:** Typed entities, relations with referential integrity (`restrict`, `setNull`, `allowDangling`), O(1) type/field/relation renames, and archived type lifecycle.
-- **Repairable derived state:** Every index is a deterministic projection of primary state; `check()` proves equivalence and `rebuild()` swaps cleanly via ping-pong LMDB sub-DB slots.
+- **Repairable derived state:** Every index is a deterministic projection of primary state; `check()` proves equivalence and `rebuild()` swaps cleanly via atomic named `hardwood` trees (`plant` + `drop_tree`).
 
 ## Example (`elmdb`)
 
@@ -120,13 +120,14 @@ npm ci && npm run build
 
 ## Durability & Concurrency
 
-- **MVCC snapshots:** Readers never block writers; `queryAsync`, `checkAsync`, `rebuildAsync`, `backupAsync`, and `flushAsync` run on Node's worker pool without blocking the event loop.
-- **Verified crash-only durability (`synced.v2`):** Choose `durability: 'strict'` (default, fsync every commit), `'grouped'` (periodic group commit with verified rollback detection via `openReport()` and `acknowledgeRestore()`), or `'unsafe'` (ephemeral/tests).
-- **Deterministic Simulation Testing (DST):** The entire engine runs against `elmdb-sim`'s fault-injecting storage substrate to prove linearizability, crash recovery, index equivalence, and zero-false-negative watch invalidation.
+- **MVCC snapshots:** Readers never block writers; `read()` and `transact({ readOnly: true })` run zero-hop on the owner thread in one snapshot, while `queryAsync`, `checkAsync`, `rebuildAsync`, `backupAsync`, and `flushAsync` run on Node's worker pool without blocking the event loop.
+- **Decoupled crash-safe durability (`hardwood`):** Commits return deterministic receipts (`transactWithReceipt`), non-blocking durability queries (`admin.durable(seq)`), off-thread coalesced durability waits (`admin.waitDurable(seq)`), history-guarded transactions (`{ holds: seq }`), and automatic crash-tail reporting (`openReport.restored`).
+- **Deterministic Simulation Testing (DST):** The entire engine runs against `elmdb-sim`'s fault-injecting storage substrate and `hardwood` to prove linearizability, crash recovery, index equivalence, and zero-false-negative watch invalidation.
 
 ## Docs
 
-- [`docs/architecture/v2-design.md`](docs/architecture/v2-design.md): authoritative elmdb v2 architecture, storage layout, algorithms, wire format, and verification strategy.
+- [`docs/v3/api-decisions.md`](docs/v3/api-decisions.md) & [`docs/v3/seam.md`](docs/v3/seam.md): elmdb v3 consumer contract and `hardwood` storage seam.
+- [`docs/architecture/v2-design.md`](docs/architecture/v2-design.md): core architecture, algorithms, query IR, wire format, and verification strategy.
 - [`docs/README.md`](docs/README.md): full documentation map.
 - [`CLAUDE.md`](CLAUDE.md): workspace layout, invariants, and developer checks.
 

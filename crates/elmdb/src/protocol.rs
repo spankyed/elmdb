@@ -2950,6 +2950,27 @@ pub fn fuzz_protocol_coerce_input(schema: &CompiledSchema, data: &[u8]) -> (usiz
     (coercions, query_ok)
 }
 
+/// Exercises opaque pagination cursor decoding across all `OrderSpec` variants without panicking.
+#[doc(hidden)]
+pub fn fuzz_decode_opaque_cursor(data: &[u8]) -> bool {
+    let Ok(token) = std::str::from_utf8(data) else {
+        return false;
+    };
+    let hash = [0xA5u8; 16];
+    let orders = [
+        OrderSpec::EntityKey(OrderDir::Asc),
+        OrderSpec::Score(OrderDir::Desc),
+        OrderSpec::Field { field: elmdb_engine::FieldId(0), dir: OrderDir::Asc, locale: None },
+    ];
+    let mut any_ok = false;
+    for order in &orders {
+        if decode_opaque_cursor(token, &hash, order).is_ok() {
+            any_ok = true;
+        }
+    }
+    any_ok
+}
+
 #[cfg(test)]
 mod stack3_protocol_tests {
     use super::*;
@@ -3849,5 +3870,11 @@ mod stack3_protocol_tests {
             compile_query_spec(&compiled, &bad_zero, &mut |_: &str| Ok(None)).unwrap_err().code,
             ErrorCode::InvalidArgument
         );
+
+        // 4. `fuzz_decode_opaque_cursor` accepts valid encoded cursors and rejects invalid UTF-8 / garbage.
+        let valid_tok = encode_opaque_cursor(&[0xA5u8; 16], &Cursor::EntityKey(EntityKey(42)));
+        assert!(fuzz_decode_opaque_cursor(valid_tok.as_bytes()));
+        assert!(!fuzz_decode_opaque_cursor(&[0xFF, 0xFE]));
+        assert!(!fuzz_decode_opaque_cursor(b"ec1:notvalidhex"));
     }
 }
