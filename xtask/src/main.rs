@@ -2081,10 +2081,9 @@ fn check_no_lmdb(root: &Path) -> Result<(), String> {
 }
 
 /// The crates besides ICU's whose output an index stores or whose exact determinism is part of the
-/// storage/query contract: charabia's tokens and rust-stemmers' stems (plus charabia's normalization,
+/// storage/query contract: charabia's tokens (plus charabia's normalization,
 /// language detection, and segmentation), plus `leiden-rs` and `libm`.
-const INDEXED: [&str; 7] =
-    ["charabia", "finl_unicode", "leiden-rs", "libm", "rust-stemmers", "unicode-normalization", "whatlang"];
+const INDEXED: [&str; 6] = ["charabia", "finl_unicode", "leiden-rs", "libm", "unicode-normalization", "whatlang"];
 
 /// Every ICU crate the lockfile holds, and each of `INDEXED`, required by the workspace at exactly its locked version
 /// and named among `elmdb`'s dependencies. A sort key is the collator's output: one stored under the stamp of these

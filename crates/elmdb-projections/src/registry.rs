@@ -256,7 +256,7 @@ impl<S: KvStore> ProjectionRegistry<S> {
                 let cached = self.collators.get_or_build(locale)?;
                 order::apply_delta(txn, db, &cached, *field, *store_ext_id, key, live_before, live_after)
             }
-            IndexKind::Text { fields } => text::apply_delta(txn, db, fields, None, key, live_before, live_after),
+            IndexKind::Text { fields } => text::apply_delta(txn, db, fields, key, live_before, live_after),
             IndexKind::Trigram { fields } => trigram::apply_delta(txn, db, fields, key, live_before, live_after),
             IndexKind::Vector { .. } | IndexKind::Rank { .. } => Ok(()),
         }
@@ -315,7 +315,7 @@ impl<S: KvStore> ProjectionRegistry<S> {
                         ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0))
                     })?;
                     if let IndexKind::Text { fields } = &def.kind {
-                        text::rebuild_sorted(txn, dbs, def.type_id, fields, None, staging_db)?;
+                        text::rebuild_sorted(txn, dbs, def.type_id, fields, staging_db)?;
                         write_build_state(txn, dbs, def.id, &BuildState::Ready)?;
                         Ok(())
                     } else {

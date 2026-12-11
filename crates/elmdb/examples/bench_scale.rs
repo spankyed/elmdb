@@ -306,7 +306,7 @@ fn bench_relational(cfg: ScaleConfig) {
             after: None,
             limit: Some(20),
         }),
-        terminal: TerminalSpec::Rows { fields: Some(cov_mask) },
+        terminal: TerminalSpec::Rows { fields: Some(cov_mask), preview_fields: Default::default() },
     });
     let mut cov_n = 0usize;
     let st = measure_latency(cfg.iters, || {
@@ -337,7 +337,7 @@ fn bench_relational(cfg: ScaleConfig) {
             after: None,
             limit: Some(20),
         }),
-        terminal: TerminalSpec::Rows { fields: None },
+        terminal: TerminalSpec::Rows { fields: None, preview_fields: Default::default() },
     });
     let mut non_cov_n = 0usize;
     let st = measure_latency(cfg.iters, || {
@@ -356,7 +356,7 @@ fn bench_relational(cfg: ScaleConfig) {
             input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
             expr: FilterExpr::Eq(f_bucket, CanonicalValue::Int(1)),
         }),
-        terminal: TerminalSpec::Rows { fields: Some(proj_mask) },
+        terminal: TerminalSpec::Rows { fields: Some(proj_mask), preview_fields: Default::default() },
     });
     let mut proj_n = 0usize;
     let st = measure_latency(cfg.iters, || {

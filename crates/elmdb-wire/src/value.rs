@@ -395,6 +395,65 @@ pub fn decode_numeric_index_key_as_int(bytes: &[u8; NUMERIC_INDEX_KEY_LEN]) -> O
     i64::try_from(val).ok()
 }
 
+/// Computes the exact byte length of [`encode_value`] if `<= max_bytes`, returning `None`
+/// immediately without allocating if `val` would exceed `max_bytes`.
+pub fn encoded_value_len_capped(val: &CanonicalValue, max_bytes: usize) -> Option<usize> {
+    fn len_inner(val: &CanonicalValue, budget: usize) -> Option<usize> {
+        let needed = match val {
+            CanonicalValue::Null | CanonicalValue::Bool(_) => 1usize,
+            CanonicalValue::Int(_) | CanonicalValue::Float(_) | CanonicalValue::EntityRef(_) => 9usize,
+            CanonicalValue::Timestamp { .. } => 13usize,
+            CanonicalValue::DanglingRef(s) | CanonicalValue::String(s) => 5usize.checked_add(s.len())?,
+            CanonicalValue::Bytes(b) => 5usize.checked_add(b.len())?,
+            CanonicalValue::Array(items) => {
+                // tag(1) + payload_len(4) + count(4) = 9
+                if 9 > budget {
+                    return None;
+                }
+                let mut total = 9usize;
+                for item in items {
+                    let rem = budget.checked_sub(total)?;
+                    let item_len = len_inner(item, rem)?;
+                    total = total.checked_add(item_len)?;
+                }
+                return Some(total);
+            }
+            CanonicalValue::Object(entries) => {
+                // tag(1) + payload_len(4) + count(4) = 9
+                if 9 > budget {
+                    return None;
+                }
+                let mut total = 9usize;
+                for (k, v) in entries {
+                    let k_overhead = 4usize.checked_add(k.len())?;
+                    total = total.checked_add(k_overhead)?;
+                    let rem = budget.checked_sub(total)?;
+                    let v_len = len_inner(v, rem)?;
+                    total = total.checked_add(v_len)?;
+                }
+                return Some(total);
+            }
+        };
+        if needed <= budget { Some(needed) } else { None }
+    }
+    len_inner(val, max_bytes)
+}
+
+/// Encodes `val` into a freshly allocated `Vec<u8>` ONLY if its exact encoded byte length is
+/// `<= max_bytes`, returning `None` with zero allocation otherwise.
+pub fn encode_value_if_at_most(val: &CanonicalValue, max_bytes: usize) -> Option<Vec<u8>> {
+    let len = encoded_value_len_capped(val, max_bytes)?;
+    let mut out = Vec::with_capacity(len);
+    encode_value(val, &mut out);
+    debug_assert_eq!(out.len(), len);
+    Some(out)
+}
+
+/// Skips one canonical value in `buf` in O(1) without allocating, returning bytes consumed.
+pub fn skip_value(buf: &[u8]) -> Result<usize> {
+    decode_value_ref(buf).map(|(_, consumed)| consumed)
+}
+
 /// Appends the canonical binary encoding of `val` onto `out`.
 pub fn encode_value(val: &CanonicalValue, out: &mut Vec<u8>) {
     match val {
@@ -886,6 +945,35 @@ mod tests {
             let (decoded, consumed) = decode_value(expected).expect(name);
             assert_eq!(consumed, expected.len(), "consumed mismatch for {name}");
             assert!(decoded.identical_repr(val), "golden decode mismatch for {name}");
+            assert_eq!(encoded_value_len_capped(val, expected.len()), Some(expected.len()), "{name} exact cap");
+            assert_eq!(
+                encode_value_if_at_most(val, expected.len()).as_deref(),
+                Some(*expected),
+                "{name} encode_if_at_most exact"
+            );
+            assert_eq!(encoded_value_len_capped(val, expected.len() - 1), None, "{name} cap - 1");
+            assert_eq!(encode_value_if_at_most(val, expected.len() - 1), None, "{name} encode_if_at_most cap - 1");
+            assert_eq!(skip_value(expected).expect(name), expected.len(), "{name} skip_value");
+        }
+        // Oversized string/bytes/array/object reject immediately at tight caps.
+        let huge = CanonicalValue::String("x".repeat(4 * 1024 * 1024));
+        assert_eq!(encode_value_if_at_most(&huge, 900), None);
+        let nested = CanonicalValue::object(vec![
+            ("a".into(), CanonicalValue::Array(vec![CanonicalValue::Int(1), CanonicalValue::Int(2)])),
+            ("b".into(), CanonicalValue::String("hello".into())),
+        ])
+        .unwrap();
+        let mut nested_raw = Vec::new();
+        encode_value(&nested, &mut nested_raw);
+        assert_eq!(encode_value_if_at_most(&nested, nested_raw.len()).as_deref(), Some(nested_raw.as_slice()));
+        assert_eq!(encode_value_if_at_most(&nested, nested_raw.len() - 1), None);
+        assert_eq!(encode_value_if_at_most(&nested, 8), None);
+        assert_eq!(skip_value(&nested_raw).unwrap(), nested_raw.len());
+        // Empty Array and Object exact header boundary (9 B header: cap=9 succeeds, cap=8 & cap=0 reject).
+        for empty in [CanonicalValue::Array(vec![]), CanonicalValue::Object(vec![])] {
+            assert_eq!(encoded_value_len_capped(&empty, 9), Some(9));
+            assert_eq!(encoded_value_len_capped(&empty, 8), None);
+            assert_eq!(encoded_value_len_capped(&empty, 0), None);
         }
     }
 }

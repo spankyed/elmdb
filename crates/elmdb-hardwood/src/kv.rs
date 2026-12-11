@@ -288,7 +288,7 @@ pub(crate) use sealed::HardwoodAccess;
 ///   cursors and invoke `txn.get(...)` freely inside cursor loops.
 pub struct HardwoodCursor<'a, A> {
     access: &'a A,
-    tree: Vec<u8>,
+    tree: Arc<Vec<u8>>,
     flags: DbFlags,
     pos: CursorPos,
     fwd_buf: VecDeque<Row>,
@@ -299,7 +299,7 @@ pub struct HardwoodCursor<'a, A> {
 
 #[allow(private_bounds)]
 impl<'a, A: HardwoodAccess> HardwoodCursor<'a, A> {
-    pub(crate) fn new(access: &'a A, tree: Vec<u8>, flags: DbFlags) -> Self {
+    pub(crate) fn new(access: &'a A, tree: Arc<Vec<u8>>, flags: DbFlags) -> Self {
         Self {
             access,
             tree,
@@ -397,24 +397,32 @@ impl<'a, A: HardwoodAccess> KvCursor<'a> for HardwoodCursor<'a, A> {
     fn next(&mut self) -> Result<Option<KvEntry<'a>>, StorageError> {
         self.rev_buf.clear();
         self.rev_prefetch = CURSOR_INITIAL_PREFETCH;
-        match self.pos.clone() {
+        match &self.pos {
             CursorPos::Unpositioned | CursorPos::Bof => self.first(),
             CursorPos::Eof => Ok(None),
-            CursorPos::Positioned(cur_k) => {
+            CursorPos::Positioned(_) => {
                 if let Some(row) = self.fwd_buf.pop_front() {
                     return Ok(Some(self.finish_row(row)?));
                 }
+                let CursorPos::Positioned(cur_k) = std::mem::replace(&mut self.pos, CursorPos::Eof) else {
+                    unreachable!("matched Positioned above");
+                };
                 let limit = self.fwd_prefetch;
                 self.fwd_prefetch = (self.fwd_prefetch.saturating_mul(4)).min(CURSOR_MAX_PREFETCH);
                 let range = (Bound::Excluded(cur_k), Bound::Unbounded);
-                let rows = self.access.hw_scan(&self.tree, &range, false, limit)?;
+                let rows = match self.access.hw_scan(&self.tree, &range, false, limit) {
+                    Ok(rows) => rows,
+                    Err(e) => {
+                        if let (Bound::Excluded(cur_k), _) = range {
+                            self.pos = CursorPos::Positioned(cur_k);
+                        }
+                        return Err(e);
+                    }
+                };
                 self.fwd_buf = rows.into();
                 match self.fwd_buf.pop_front() {
                     Some(row) => Ok(Some(self.finish_row(row)?)),
-                    None => {
-                        self.pos = CursorPos::Eof;
-                        Ok(None)
-                    }
+                    None => Ok(None),
                 }
             }
         }
@@ -423,24 +431,32 @@ impl<'a, A: HardwoodAccess> KvCursor<'a> for HardwoodCursor<'a, A> {
     fn prev(&mut self) -> Result<Option<KvEntry<'a>>, StorageError> {
         self.fwd_buf.clear();
         self.fwd_prefetch = CURSOR_INITIAL_PREFETCH;
-        match self.pos.clone() {
+        match &self.pos {
             CursorPos::Unpositioned | CursorPos::Eof => self.last(),
             CursorPos::Bof => Ok(None),
-            CursorPos::Positioned(cur_k) => {
+            CursorPos::Positioned(_) => {
                 if let Some(row) = self.rev_buf.pop_front() {
                     return Ok(Some(self.finish_row(row)?));
                 }
+                let CursorPos::Positioned(cur_k) = std::mem::replace(&mut self.pos, CursorPos::Bof) else {
+                    unreachable!("matched Positioned above");
+                };
                 let limit = self.rev_prefetch;
                 self.rev_prefetch = (self.rev_prefetch.saturating_mul(4)).min(CURSOR_MAX_PREFETCH);
                 let range = (Bound::Unbounded, Bound::Excluded(cur_k));
-                let rows = self.access.hw_scan(&self.tree, &range, true, limit)?;
+                let rows = match self.access.hw_scan(&self.tree, &range, true, limit) {
+                    Ok(rows) => rows,
+                    Err(e) => {
+                        if let (_, Bound::Excluded(cur_k)) = range {
+                            self.pos = CursorPos::Positioned(cur_k);
+                        }
+                        return Err(e);
+                    }
+                };
                 self.rev_buf = rows.into();
                 match self.rev_buf.pop_front() {
                     Some(row) => Ok(Some(self.finish_row(row)?)),
-                    None => {
-                        self.pos = CursorPos::Bof;
-                        Ok(None)
-                    }
+                    None => Ok(None),
                 }
             }
         }
@@ -669,7 +685,7 @@ impl KvRead for HardwoodSnapTxn<'_> {
 
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
         let (tree, flags) = self.resolve_arc(db)?;
-        Ok(HardwoodCursor::new(self, tree.to_vec(), flags))
+        Ok(HardwoodCursor::new(self, tree, flags))
     }
 
     fn entries(&self, db: SubDbHandle) -> Result<u64, StorageError> {
@@ -915,7 +931,7 @@ impl KvRead for HardwoodWriteTxn<'_, '_> {
 
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
         let (tree, flags) = self.resolve_arc(db)?;
-        Ok(HardwoodCursor::new(self, tree.to_vec(), flags))
+        Ok(HardwoodCursor::new(self, tree, flags))
     }
 
     fn entries(&self, db: SubDbHandle) -> Result<u64, StorageError> {

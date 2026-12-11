@@ -108,6 +108,17 @@ fn inv_sortable_f64(val: f64) -> [u8; 8] {
     (!ordered).to_be_bytes()
 }
 
+#[inline]
+fn decode_inv_sortable_f64(bytes: [u8; 8]) -> Result<f64> {
+    let ordered = !u64::from_be_bytes(bytes);
+    let bits = if (ordered >> 63) != 0 { ordered ^ (1u64 << 63) } else { !ordered };
+    let val = f64::from_bits(bits);
+    if !val.is_finite() {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt non-finite rank order score"));
+    }
+    Ok(val)
+}
+
 fn node_key(key: EntityKey) -> [u8; 9] {
     let mut k = [0u8; 9];
     k[0] = TAG_NODES;
@@ -1166,10 +1177,8 @@ pub fn scan_ranked<R: KvRead>(
         if k.len() != 17 {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt rank order key"));
         }
+        let x = decode_inv_sortable_f64(k[1..9].try_into().expect("8"))?;
         let ek = EntityKey::from_be_bytes(k[9..17].try_into().expect("8"));
-        let x = load_node(txn, db, ek)?
-            .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, format!("rank order points to missing node {ek:?}")))?
-            .x;
         out.push((ek, x));
         if out.len() >= cap {
             break;
@@ -2872,5 +2881,56 @@ mod rebuild_tests {
         .unwrap();
         let m_meta = run_check();
         assert!(m_meta.iter().any(|m| m.detail.contains("corrupt rank meta")), "got {m_meta:?}");
+    }
+
+    #[test]
+    fn decode_inv_sortable_f64_round_trips_and_scan_ranked_does_zero_node_gets() {
+        use elmdb_sim::{SimKvConfig, SimKvStore};
+        use elmdb_storage::{KvStore, KvWrite};
+
+        let samples = [
+            f64::MIN,
+            -1e100,
+            -1.0,
+            -f64::MIN_POSITIVE,
+            -0.0,
+            0.0,
+            f64::MIN_POSITIVE,
+            0.15,
+            1.0,
+            42.5,
+            1e100,
+            f64::MAX,
+        ];
+        for v in samples {
+            let encoded = inv_sortable_f64(v);
+            let decoded = decode_inv_sortable_f64(encoded).unwrap();
+            let expected = if v == 0.0 { 0.0 } else { v };
+            assert_eq!(decoded.to_bits(), expected.to_bits(), "round-trip failed for {v}");
+        }
+        // Non-finite encoded scores (NaN, +/-Inf) must fail closed as Corrupted.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let bits = bad.to_bits();
+            let ordered = if (bits >> 63) != 0 { !bits } else { bits ^ (1u64 << 63) };
+            let raw = (!ordered).to_be_bytes();
+            assert_eq!(decode_inv_sortable_f64(raw).unwrap_err().code, ErrorCode::Corrupted);
+        }
+
+        // Write ONLY `TAG_ORDER` keys (no `TAG_NODES` entries at all!): `scan_ranked` must still
+        // return exact scores in descending and ascending order without performing any `TAG_NODES` get.
+        let store = SimKvStore::new(SimKvConfig::default());
+        let mut rw = store.begin_write().unwrap();
+        let db = rw.open_subdb("rank_zero_get", DbFlags::DEFAULT).unwrap();
+        rw.put(db, &order_key(2.5, EntityKey(1)), &[]).unwrap();
+        rw.put(db, &order_key(0.15, EntityKey(2)), &[]).unwrap();
+        rw.put(db, &order_key(-1.25, EntityKey(3)), &[]).unwrap();
+        rw.commit().unwrap();
+
+        let ro = store.begin_read().unwrap();
+        assert_eq!(
+            scan_ranked(&ro, db, false, None).unwrap(),
+            vec![(EntityKey(1), 2.5), (EntityKey(2), 0.15), (EntityKey(3), -1.25)]
+        );
+        assert_eq!(scan_ranked(&ro, db, true, Some(2)).unwrap(), vec![(EntityKey(3), -1.25), (EntityKey(2), 0.15)]);
     }
 }

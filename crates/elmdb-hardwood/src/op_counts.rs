@@ -4,7 +4,7 @@
 //! Cargo feature is explicitly enabled (e.g. `cargo test -p elmdb --features op-counts --test read_counts`).
 
 #[cfg(feature = "op-counts")]
-use crate::layout::{TREE_ENTITIES, TREE_EXT_ID, TREE_META};
+use crate::layout::{TREE_BLOBS, TREE_ENTITIES, TREE_EXT_ID, TREE_META};
 
 /// Snapshot of hardwood storage and actor-crossing operation counts.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +27,8 @@ pub struct OpCounts {
     pub ext_id_gets: u64,
     /// Subset of `hw_gets` targeting `entities`.
     pub entity_gets: u64,
+    /// Subset of `hw_gets` targeting `blobs`.
+    pub blob_gets: u64,
     /// Total `hardwood` pages read across snapshots (`hardwood::Snap::pages_read()`).
     pub pages_read: u64,
 }
@@ -44,6 +46,7 @@ impl OpCounts {
             meta_gets: self.meta_gets.saturating_sub(earlier.meta_gets),
             ext_id_gets: self.ext_id_gets.saturating_sub(earlier.ext_id_gets),
             entity_gets: self.entity_gets.saturating_sub(earlier.entity_gets),
+            blob_gets: self.blob_gets.saturating_sub(earlier.blob_gets),
             pages_read: self.pages_read.saturating_sub(earlier.pages_read),
         }
     }
@@ -53,7 +56,7 @@ impl OpCounts {
 mod imp {
     use elmdb_storage::locks::sync::{AtomicU64, Ordering};
 
-    use super::{OpCounts, TREE_ENTITIES, TREE_EXT_ID, TREE_META};
+    use super::{OpCounts, TREE_BLOBS, TREE_ENTITIES, TREE_EXT_ID, TREE_META};
 
     static SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
     static ACTOR_HOPS: AtomicU64 = AtomicU64::new(0);
@@ -64,6 +67,7 @@ mod imp {
     static META_GETS: AtomicU64 = AtomicU64::new(0);
     static EXT_ID_GETS: AtomicU64 = AtomicU64::new(0);
     static ENTITY_GETS: AtomicU64 = AtomicU64::new(0);
+    static BLOB_GETS: AtomicU64 = AtomicU64::new(0);
     static PAGES_READ: AtomicU64 = AtomicU64::new(0);
 
     pub fn snapshot() -> OpCounts {
@@ -77,6 +81,7 @@ mod imp {
             meta_gets: META_GETS.load(Ordering::Relaxed),
             ext_id_gets: EXT_ID_GETS.load(Ordering::Relaxed),
             entity_gets: ENTITY_GETS.load(Ordering::Relaxed),
+            blob_gets: BLOB_GETS.load(Ordering::Relaxed),
             pages_read: PAGES_READ.load(Ordering::Relaxed),
         }
     }
@@ -97,6 +102,8 @@ mod imp {
             EXT_ID_GETS.fetch_add(1, Ordering::Relaxed);
         } else if tree == TREE_ENTITIES {
             ENTITY_GETS.fetch_add(1, Ordering::Relaxed);
+        } else if tree == TREE_BLOBS {
+            BLOB_GETS.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -115,6 +122,58 @@ mod imp {
     }
 }
 
+#[cfg(test)]
+mod delta_tests {
+    use super::OpCounts;
+
+    #[test]
+    fn op_counts_delta_since_subtracts_all_fields() {
+        let earlier = OpCounts {
+            snapshots: 1,
+            actor_hops: 2,
+            hw_gets: 3,
+            hw_scans: 4,
+            hw_scan_rows: 5,
+            hw_counts: 6,
+            meta_gets: 7,
+            ext_id_gets: 8,
+            entity_gets: 9,
+            blob_gets: 10,
+            pages_read: 11,
+        };
+        let later = OpCounts {
+            snapshots: 11,
+            actor_hops: 22,
+            hw_gets: 33,
+            hw_scans: 44,
+            hw_scan_rows: 55,
+            hw_counts: 66,
+            meta_gets: 77,
+            ext_id_gets: 88,
+            entity_gets: 99,
+            blob_gets: 110,
+            pages_read: 121,
+        };
+        let d = later.delta_since(earlier);
+        assert_eq!(
+            d,
+            OpCounts {
+                snapshots: 10,
+                actor_hops: 20,
+                hw_gets: 30,
+                hw_scans: 40,
+                hw_scan_rows: 50,
+                hw_counts: 60,
+                meta_gets: 70,
+                ext_id_gets: 80,
+                entity_gets: 90,
+                blob_gets: 100,
+                pages_read: 110,
+            }
+        );
+    }
+}
+
 #[cfg(all(test, feature = "op-counts", not(any(loom, shuttle))))]
 mod tests {
     use super::*;
@@ -122,10 +181,12 @@ mod tests {
     #[test]
     fn op_counts_record_hw_scan_and_pages_read() {
         let before = snapshot();
+        record_hw_get(TREE_BLOBS);
         record_hw_scan(7);
         record_pages_read_with(|| 5);
         let after = snapshot();
         let delta = after.delta_since(before);
+        assert!(delta.blob_gets >= 1);
         assert!(delta.hw_scans >= 1);
         assert!(delta.hw_scan_rows >= 7);
         assert!(delta.pages_read >= 5);

@@ -1673,3 +1673,243 @@ fn covering_watch_invalidation_and_multibatch_actor_bounded_scans() {
 
     db.close().expect("close");
 }
+
+#[test]
+fn stage3a_read_write_floor_count_assertions() {
+    let _serial = COUNT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(dir.path(), OpenOptions::default()).expect("open");
+    let schema: Schema = serde_json::from_value(json!({
+        "types": {
+            "Msg": {
+                "fields": {
+                    "threadId": { "type": "string" },
+                    "seq": { "type": "integer" },
+                    "sender": { "type": "string" },
+                    "text": { "type": "string" }
+                },
+                "indexes": {
+                    "by_thread_seq": {
+                        "kind": "value",
+                        "fields": ["threadId", "seq"],
+                        "include": ["sender", "text"],
+                        "previewField": ["text", 200]
+                    }
+                }
+            },
+            "Doc": {
+                "fields": {
+                    "title": { "type": "string" },
+                    "body": { "type": "string" }
+                },
+                "indexes": {
+                    "fts": { "kind": "text", "fields": [["title", 2], ["body", 1]] }
+                }
+            },
+            "BlobRec": {
+                "fields": {
+                    "counter": { "type": "integer" },
+                    "payload": { "type": "string", "optional": true }
+                }
+            },
+            "Node": {
+                "fields": {
+                    "label": { "type": "string" }
+                },
+                "indexes": {
+                    "pr": { "kind": "rank", "relations": ["CITES"] }
+                }
+            }
+        },
+        "relations": {
+            "CITES": { "from": "Node", "to": "Node" }
+        }
+    }))
+    .expect("schema");
+    db.set_schema(&schema).expect("set_schema");
+
+    // 1. (A1) Covering preview projection: 100 median 2 KiB messages served from `DeferredWithPreview`
+    //    with 0 primary `entity_gets` and 0 `ext_id_gets`!
+    {
+        let body_2k = "assistant median reply content ".repeat(70); // ~2,170 B
+        let ops: Vec<WireOp> = (0..100i64)
+            .map(|seq| WireOp::Create {
+                type_name: "Msg".into(),
+                external_id: Some(format!("m-{seq:03}")),
+                fields: vec![
+                    ("threadId".into(), CanonicalValue::String("thr-1".into())),
+                    ("seq".into(), CanonicalValue::Int(seq)),
+                    ("sender".into(), CanonicalValue::String("assistant".into())),
+                    ("text".into(), CanonicalValue::String(format!("msg-{seq:03}: {body_2k}"))),
+                ],
+            })
+            .collect();
+        db.execute_batch(&ops).expect("seed 100 messages");
+        let _ = db.get_row("m-000").expect("warm reader");
+
+        let q_preview = spec(json!({
+            "source": { "kind": "type", "typeName": "Msg" },
+            "steps": [
+                { "kind": "filter", "expr": { "op": "eq", "field": "threadId", "value": "thr-1" } },
+                { "kind": "orderSlice", "by": "field", "field": "seq", "dir": "asc" }
+            ],
+            "terminal": {
+                "kind": "rows",
+                "fields": ["threadId", "seq", "sender", "text"],
+                "previewFields": { "text": 200 }
+            }
+        }));
+        let (ans, c_prev) =
+            measure(|| db.execute_query_spec(&q_preview, ExecBudgets::default()).expect("preview query"));
+        log_counts("stage3a_covering_preview_100_2k_msgs", c_prev);
+        let QueryAnswerBody::Rows { rows } = &ans.body else { panic!("expected Rows") };
+        assert_eq!(rows.len(), 100);
+        for row in rows {
+            let txt = row.fields.get("text").and_then(|v| v.as_str()).expect("text preview string");
+            assert!(txt.len() <= 200 && txt.len() >= 197, "expected ~200 B preview, got {}", txt.len());
+        }
+        assert_eq!(c_prev.snapshots, 1, "preview query must take 1 snapshot: {c_prev:?}");
+        assert_eq!(c_prev.actor_hops, 0, "preview query must take 0 actor hops: {c_prev:?}");
+        assert_eq!(c_prev.entity_gets, 0, "preview query must do 0 primary entity_gets: {c_prev:?}");
+        assert_eq!(c_prev.ext_id_gets, 0, "preview query must do 0 ext_id_gets: {c_prev:?}");
+        assert_eq!(c_prev.blob_gets, 0, "preview query must do 0 blob_gets: {c_prev:?}");
+    }
+
+    // 2. (A4) Single `entities` fetch & 0 `blob_gets` on scalar `Patch`/`Upsert` with a 16 KiB
+    //    unindexed spilled blob, and single `entities` fetch on `Trash`/`Restore`/`Destroy`!
+    {
+        let blob_16k = "B".repeat(16 * 1024);
+        db.execute_batch(&[WireOp::Create {
+            type_name: "BlobRec".into(),
+            external_id: Some("blob-1".into()),
+            fields: vec![
+                ("counter".into(), CanonicalValue::Int(1)),
+                ("payload".into(), CanonicalValue::String(blob_16k.clone())),
+            ],
+        }])
+        .expect("create BlobRec");
+
+        let (_, c_patch) = measure(|| {
+            db.execute_batch(&[WireOp::Patch {
+                target: elmdb::EntityTarget::ExternalId("blob-1".into()),
+                fields: vec![("counter".into(), CanonicalValue::Int(2))],
+            }])
+            .expect("scalar patch")
+        });
+        log_counts("stage3a_scalar_patch_with_16k_blob", c_patch);
+        assert_eq!(c_patch.entity_gets, 1, "Patch must do exactly 1 entities get: {c_patch:?}");
+        assert_eq!(c_patch.blob_gets, 0, "Patch touching scalar must do 0 blob gets: {c_patch:?}");
+
+        let (_, c_upsert) = measure(|| {
+            db.execute_batch(&[WireOp::Upsert {
+                type_name: "BlobRec".into(),
+                external_id: "blob-1".into(),
+                fields: vec![("counter".into(), CanonicalValue::Int(3))],
+            }])
+            .expect("scalar upsert")
+        });
+        log_counts("stage3a_scalar_upsert_with_16k_blob", c_upsert);
+        assert_eq!(c_upsert.entity_gets, 1, "Upsert must do exactly 1 entities get (was 3): {c_upsert:?}");
+        assert_eq!(c_upsert.blob_gets, 0, "Upsert touching scalar must do 0 blob gets: {c_upsert:?}");
+
+        // Verify the untouched 16 KiB blob is still intact!
+        let got = db.get_row("blob-1").expect("get_row").expect("exists");
+        assert_eq!(got.fields.get("counter"), Some(&CanonicalValue::Int(3)));
+        assert_eq!(got.fields.get("payload"), Some(&CanonicalValue::String(blob_16k)));
+
+        let (_, c_trash) = measure(|| {
+            db.execute_batch(&[WireOp::Trash { target: elmdb::EntityTarget::ExternalId("blob-1".into()) }])
+                .expect("trash")
+        });
+        assert_eq!(c_trash.entity_gets, 1, "Trash must do 1 entities get (was 2): {c_trash:?}");
+        let (_, c_restore) = measure(|| {
+            db.execute_batch(&[WireOp::Restore { target: elmdb::EntityTarget::ExternalId("blob-1".into()) }])
+                .expect("restore")
+        });
+        assert_eq!(c_restore.entity_gets, 1, "Restore must do 1 entities get (was 2): {c_restore:?}");
+        let (_, c_destroy) = measure(|| {
+            db.execute_batch(&[WireOp::Destroy { target: elmdb::EntityTarget::ExternalId("blob-1".into()) }])
+                .expect("destroy")
+        });
+        assert_eq!(c_destroy.entity_gets, 1, "Destroy must do 1 entities get (was 2): {c_destroy:?}");
+    }
+
+    // 3. (A7-text) Incremental two-pointer diff in `text::apply_delta`: 1-word same-length edit on
+    //    a doc sharing 30 common terms across 300 docs (3 BP128 buckets) must do 0 block scans
+    //    and O(changed terms) KV gets (not O(total terms))!
+    {
+        let shared = (0..30).map(|i| format!("shared{i:02}")).collect::<Vec<_>>().join(" ");
+        let ops: Vec<WireOp> = (0..300)
+            .map(|i| WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some(format!("doc-{i:03}")),
+                fields: vec![
+                    ("title".into(), CanonicalValue::String(format!("title{i:03}"))),
+                    ("body".into(), CanonicalValue::String(format!("{shared} unique{i:03}"))),
+                ],
+            })
+            .collect();
+        db.execute_batch(&ops).expect("seed 300 docs");
+
+        let (_, c_edit) = measure(|| {
+            db.execute_batch(&[WireOp::Patch {
+                target: elmdb::EntityTarget::ExternalId("doc-150".into()),
+                fields: vec![("body".into(), CanonicalValue::String(format!("{shared} replaced150")))],
+            }])
+            .expect("1-word text edit")
+        });
+        log_counts("stage3a_text_1word_edit_30_shared_terms", c_edit);
+        assert_eq!(c_edit.hw_scans, 0, "1-word edit must trigger 0 dict-bound block scans: {c_edit:?}");
+        // 1 ext_id + 1 entities + 1 TAG_STATS + 1 TAG_DOCS + 3 gets for removed term + 3 gets for added term = ~10 gets
+        // (Previously: 30 * 6 + 90 bucket scans > 200 gets + 30 scans!)
+        assert!(c_edit.hw_gets <= 16, "1-word edit must touch only changed terms (<= 16 gets): {c_edit:?}");
+    }
+
+    // 4. (A7-rank) `rank::scan_ranked` decodes scores directly from `TAG_ORDER` keys: 0 `TAG_NODES` point gets!
+    {
+        let mut ops = Vec::new();
+        for i in 0..50 {
+            ops.push(WireOp::Create {
+                type_name: "Node".into(),
+                external_id: Some(format!("n-{i:02}")),
+                fields: vec![("label".into(), CanonicalValue::String(format!("node {i}")))],
+            });
+        }
+        for i in 0..49 {
+            ops.push(WireOp::Link {
+                source: elmdb::EntityTarget::ExternalId(format!("n-{i:02}")),
+                rel_kind: "CITES".into(),
+                target: elmdb::EntityTarget::ExternalId(format!("n-{:02}", i + 1)),
+                weight: None,
+                info: None,
+            });
+        }
+        db.execute_batch(&ops).expect("seed 50-node rank graph");
+        db.flush().expect("flush rank");
+        let _ = db.get_row("n-00").expect("warm");
+
+        let q_rank = spec(json!({
+            "source": { "kind": "type", "typeName": "Node" },
+            "steps": [
+                { "kind": "score", "spec": { "kind": "rankIndex", "index": "pr", "topK": 25 } },
+                { "kind": "orderSlice", "by": "score", "dir": "desc", "limit": 25 }
+            ],
+            "terminal": { "kind": "ids" }
+        }));
+        let (ans_rank, c_rank) =
+            measure(|| db.execute_query_spec(&q_rank, ExecBudgets::default()).expect("rank query"));
+        log_counts("stage3a_rank_scan_top25", c_rank);
+        let QueryAnswerBody::Ids { ids } = &ans_rank.body else { panic!("expected Ids") };
+        assert_eq!(ids.len(), 25);
+        assert_eq!(c_rank.snapshots, 1);
+        assert_eq!(c_rank.actor_hops, 0);
+        // Only `build_state` get (+ 25 ext_id/entity resolves for Ids terminal); 0 `TAG_NODES` gets!
+        // Specifically `hw_gets` inside rank scan itself is 0 (25 entity_gets for ext_id resolution + <= 2 meta/build gets).
+        assert!(
+            c_rank.hw_gets <= c_rank.entity_gets + c_rank.meta_gets + 2,
+            "rank scan must do 0 TAG_NODES point gets (got {c_rank:?})"
+        );
+    }
+
+    db.close().expect("close");
+}

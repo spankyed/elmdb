@@ -16,21 +16,6 @@ ignore-dev-dependencies = true
 # whose file differs fails the notices, and `notices` with it, until the clarification is read again. A checksum covers
 # its file, or the part of it between `start` and `end`; it says nothing of the crate's other files.
 
-# rust-stemmers' stemmers are generated from Snowball's algorithms, under Snowball's BSD-3-Clause license, beside the
-# crate's own MIT
-[rust-stemmers.clarify]
-license = "MIT AND BSD-3-Clause"
-
-[[rust-stemmers.clarify.files]]
-path = "LICENSE"
-license = "MIT"
-checksum = "e46379f1aba07707c23fab8733d3441e9df981b1543046e0317b2036f8fdaef8"
-
-[[rust-stemmers.clarify.files]]
-path = "algorithms/LICENSE"
-license = "BSD-3-Clause"
-checksum = "ea2879fe94b4b2e6b3c6fb18b3bf265f9ff162637e5e1ac21fabc43d8cf34961"
-
 # regex-syntax's Unicode tables are derived from Unicode's data, under its license
 [regex-syntax.clarify]
 license = "(MIT OR Apache-2.0) AND Unicode-DFS-2016"

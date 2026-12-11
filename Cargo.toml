@@ -80,12 +80,11 @@ napi = { version = "3.15.0", default-features = false, features = ["napi9", "ser
 process_path = "0.1.4"
 napi-derive = "3.6.13"
 napi-build = "2.6.0"
-# What a text index stores is charabia's tokens and rust-stemmers' stems:
-# each required exactly, as the collator is, so no build reads an index another version made (`cargo xtask check-exact`)
+# What a text index stores is charabia's tokens:
+# required exactly, as the collator is, so no build reads an index another version made (`cargo xtask check-exact`)
 charabia = { version = "=0.10.0", default-features = false, features = ["latin-camelcase", "latin-snakecase"] }
 roaring = "0.11.5"
 levenshtein_automata = "0.2.1"
-rust-stemmers = "=1.2.0"
 # What charabia normalizes, detects a language and segments by, which it requires as ranges: dependencies of elmdb
 # only to hold their versions, as the collator's crates are
 unicode-normalization = "=0.1.26"

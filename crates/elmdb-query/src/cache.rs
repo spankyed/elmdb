@@ -158,7 +158,7 @@ pub enum OrderShape {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TerminalShape {
     Ids,
-    Rows { projected_fields: Option<Vec<u16>> },
+    Rows { projected_fields: Option<Vec<u16>>, preview_fields: Vec<(u16, u16)> },
     Hits { projected_fields: Option<Vec<u16>>, highlights: bool },
     Count,
     Exists,
@@ -359,9 +359,10 @@ fn shape_node(node: &LogicalNode) -> NodeShape {
             input: Box::new(shape_node(input)),
             terminal: match terminal {
                 TerminalSpec::Ids => TerminalShape::Ids,
-                TerminalSpec::Rows { fields } => {
+                TerminalSpec::Rows { fields, preview_fields } => {
                     let projected = fields.as_ref().map(|m| m.iter().into_iter().map(|fid| fid.0).collect());
-                    TerminalShape::Rows { projected_fields: projected }
+                    let previews = preview_fields.iter().map(|(fid, max_b)| (fid.0, *max_b)).collect();
+                    TerminalShape::Rows { projected_fields: projected, preview_fields: previews }
                 }
                 TerminalSpec::Hits { fields, highlights } => {
                     let projected = fields.as_ref().map(|m| m.iter().into_iter().map(|fid| fid.0).collect());

@@ -19,7 +19,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use elmdb_wire::{
-    CanonicalValue, ElmdbError, ErrorCode, Result, ValueRef, decode_value, decode_value_ref, encode_value,
+    CanonicalValue, ElmdbError, ErrorCode, Result, ValueRef, ValueTag, decode_value, decode_value_ref, encode_value,
 };
 
 use crate::catalog::TypeDef;
@@ -483,6 +483,7 @@ enum FieldPayload<'a> {
     ReuseInlineRaw(&'a [u8]),
     ReuseInlineZstd { stored: &'a [u8], orig_len: usize, val: &'a CanonicalValue },
     ReuseSpilledBlob { orig_len: usize, val: &'a CanonicalValue },
+    PreservedSpilledBlob { orig_len: usize },
 }
 
 impl FieldPayload<'_> {
@@ -490,7 +491,9 @@ impl FieldPayload<'_> {
         match self {
             Self::Fresh(b) => b.len(),
             Self::ReuseInlineRaw(s) => s.len(),
-            Self::ReuseInlineZstd { orig_len, .. } | Self::ReuseSpilledBlob { orig_len, .. } => *orig_len,
+            Self::ReuseInlineZstd { orig_len, .. }
+            | Self::ReuseSpilledBlob { orig_len, .. }
+            | Self::PreservedSpilledBlob { orig_len } => *orig_len,
         }
     }
 }
@@ -502,20 +505,52 @@ enum ExtraPlan<'a> {
     ReuseSpilled,
 }
 
+/// Overwrites only the 24 fixed timestamp bytes (`created_at_ms`, `updated_at_ms`, `trashed_at_ms`)
+/// inside an already-encoded `PackedRow` buffer without decoding blobs or re-compressing fields.
+pub(crate) fn patch_row_timestamps_in_place(
+    raw: &mut [u8],
+    created_at_ms: i64,
+    updated_at_ms: i64,
+    trashed_at_ms: i64,
+) -> Result<()> {
+    let _ = decode_row_header_ref(raw)?;
+    let dst = raw.get_mut(16..40).ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "truncated PackedRow header"))?;
+    if let Some(s) = dst.get_mut(0..8) {
+        s.copy_from_slice(&created_at_ms.to_le_bytes());
+    }
+    if let Some(s) = dst.get_mut(8..16) {
+        s.copy_from_slice(&updated_at_ms.to_le_bytes());
+    }
+    if let Some(s) = dst.get_mut(16..24) {
+        s.copy_from_slice(&trashed_at_ms.to_le_bytes());
+    }
+    Ok(())
+}
+
 /// Encodes `row` into hybrid packed-row bytes + spilled `blobs` payloads.
 pub fn encode_row(row: &PackedRow) -> Result<EncodedRow> {
-    encode_row_with_reuse(row, None)
+    encode_row_with_reuse_preserving_blobs(row, None, &[])
 }
 
 /// Encodes `row` into hybrid packed-row bytes + spilled `blobs` payloads, passing through
 /// untouched inline fields (compressed or raw), untouched inline `ExtraFields`, and untouched
 /// spilled blobs from `reuse = Some((old_raw_bytes, old_decoded_row))` without re-encoding or
 /// recompressing unchanged values.
-///
-/// Precondition: when `reuse` is `Some((old_raw, old_row))`, `old_raw` must be the valid encoded
-/// representation of `old_row` (guaranteed by `commit.rs::load_packed_row` + `write_row_and_blobs`).
-/// The emitted `row_bytes` and `blob_field_ids` are bit-for-bit identical to [`encode_row`].
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn encode_row_with_reuse(row: &PackedRow, reuse: Option<(&[u8], &PackedRow)>) -> Result<EncodedRow> {
+    encode_row_with_reuse_preserving_blobs(row, reuse, &[])
+}
+
+/// Like [`encode_row_with_reuse`], while also preserving sorted `(FieldId, orig_len)` descriptors
+/// for untouched `> INLINE_BLOB_THRESHOLD` spilled blobs that were never fetched from `dbs.blobs`.
+///
+/// The emitted `row_bytes` and `blob_field_ids` are bit-for-bit identical to [`encode_row`] on the
+/// fully materialized row.
+pub(crate) fn encode_row_with_reuse_preserving_blobs(
+    row: &PackedRow,
+    reuse: Option<(&[u8], &PackedRow)>,
+    preserved_blobs: &[(FieldId, usize)],
+) -> Result<EncodedRow> {
     if row.header.ext_id.is_empty() || row.header.ext_id.len() > MAX_EXT_ID_BYTES {
         return Err(ElmdbError::new(
             ErrorCode::InvalidArgument,
@@ -523,7 +558,12 @@ pub(crate) fn encode_row_with_reuse(row: &PackedRow, reuse: Option<(&[u8], &Pack
         ));
     }
 
-    let field_count_u16 = u16::try_from(row.fields.len())
+    let total_field_count = row
+        .fields
+        .len()
+        .checked_add(preserved_blobs.len())
+        .ok_or_else(|| ElmdbError::new(ErrorCode::ResourceLimit, "declared field count overflow"))?;
+    let field_count_u16 = u16::try_from(total_field_count)
         .map_err(|_| ElmdbError::new(ErrorCode::ResourceLimit, "declared field count > 65535"))?;
 
     let old_ctx = match reuse {
@@ -535,14 +575,54 @@ pub(crate) fn encode_row_with_reuse(row: &PackedRow, reuse: Option<(&[u8], &Pack
         None => None,
     };
 
-    // 1. Plan every declared field (reusing untouched spans from `old_raw` in O(F) merge order)
-    //    and identify initial > 4 KiB spills.
-    let mut planned_fields: Vec<(FieldId, FieldPayload<'_>, bool)> = Vec::with_capacity(row.fields.len());
+    // 1. Plan every declared field (merging `row.fields` and strictly ascending `preserved_blobs`
+    //    in ascending `FieldId` order) and identify initial > 4 KiB spills.
+    let mut planned_fields: Vec<(FieldId, FieldPayload<'_>, bool)> = Vec::with_capacity(total_field_count);
     let mut inline_total = 0usize;
     let mut old_span_idx = 0usize;
+    let mut pres_idx = 0usize;
+    let mut prev_pres_fid: Option<FieldId> = None;
+
+    let push_preserved = |planned: &mut Vec<(FieldId, FieldPayload<'_>, bool)>,
+                          prev_pf: &mut Option<FieldId>,
+                          fid: FieldId,
+                          orig_len: usize|
+     -> Result<()> {
+        if fid == EXTRA_BLOB_FIELD_ID {
+            return Err(ElmdbError::new(ErrorCode::InvalidArgument, "FieldId(0) is reserved for spilled ExtraFields"));
+        }
+        if let Some(prev) = *prev_pf
+            && fid.0 <= prev.0
+        {
+            return Err(ElmdbError::new(ErrorCode::InvalidArgument, "preserved_blobs not strictly ascending"));
+        }
+        *prev_pf = Some(fid);
+        if orig_len <= INLINE_BLOB_THRESHOLD || orig_len > MAX_DECOMPRESSED_BYTES {
+            return Err(ElmdbError::new(
+                ErrorCode::InvalidArgument,
+                "preserved spilled blob length out of (> 4 KiB..=64 MiB) bounds",
+            ));
+        }
+        planned.push((fid, FieldPayload::PreservedSpilledBlob { orig_len }, true));
+        Ok(())
+    };
+
     for (&fid, val) in &row.fields {
         if fid == EXTRA_BLOB_FIELD_ID {
             return Err(ElmdbError::new(ErrorCode::InvalidArgument, "FieldId(0) is reserved for spilled ExtraFields"));
+        }
+        while let Some(&(pfid, plen)) = preserved_blobs.get(pres_idx) {
+            if pfid.0 < fid.0 {
+                push_preserved(&mut planned_fields, &mut prev_pres_fid, pfid, plen)?;
+                pres_idx += 1;
+            } else if pfid == fid {
+                return Err(ElmdbError::new(
+                    ErrorCode::InvalidArgument,
+                    "preserved spilled blob collides with materialized field",
+                ));
+            } else {
+                break;
+            }
         }
 
         let mut reused: Option<FieldPayload<'_>> = None;
@@ -586,6 +666,10 @@ pub(crate) fn encode_row_with_reuse(row: &PackedRow, reuse: Option<(&[u8], &Pack
             inline_total = inline_total.saturating_add(orig_len);
         }
         planned_fields.push((fid, payload, spill));
+    }
+    while let Some(&(pfid, plen)) = preserved_blobs.get(pres_idx) {
+        push_preserved(&mut planned_fields, &mut prev_pres_fid, pfid, plen)?;
+        pres_idx += 1;
     }
 
     // 2. Plan ExtraFields and spill to `EXTRA_BLOB_FIELD_ID` if > 4 KiB.
@@ -727,7 +811,7 @@ pub(crate) fn encode_row_with_reuse(row: &PackedRow, reuse: Option<(&[u8], &Pack
             let orig_len = payload.orig_len();
             blob_field_ids.push(fid);
             match payload {
-                FieldPayload::ReuseSpilledBlob { .. } => {
+                FieldPayload::ReuseSpilledBlob { .. } | FieldPayload::PreservedSpilledBlob { .. } => {
                     // Already present unchanged in `dbs.blobs` under `(entity_key, fid)`.
                 }
                 FieldPayload::Fresh(bytes) => {
@@ -771,6 +855,9 @@ pub(crate) fn encode_row_with_reuse(row: &PackedRow, reuse: Option<(&[u8], &Pack
                         return Err(ElmdbError::new(ErrorCode::Corrupted, "reused field length mismatch"));
                     }
                     write_inline_field_fresh(&bytes, &mut values_buf)?
+                }
+                FieldPayload::PreservedSpilledBlob { .. } => {
+                    unreachable!("PreservedSpilledBlob always has orig_len > INLINE_BLOB_THRESHOLD")
                 }
             };
             dir_buf.extend_from_slice(&fid.0.to_le_bytes());
@@ -1065,6 +1152,12 @@ fn decode_inline_field_ref<'a>(
         }
         Ok((DecodedFieldRef::Owned(val), cur.pos))
     } else {
+        // Peek the tag byte so nested Array/Object values decode in a single pass via `decode_value`
+        // rather than parsing once with `decode_value_ref` and a second time with `decode_value`.
+        if matches!(val_slice.first().copied(), Some(t) if t == ValueTag::Array as u8 || t == ValueTag::Object as u8) {
+            let (val, full_consumed) = decode_value(val_slice)?;
+            return Ok((DecodedFieldRef::Owned(val), full_consumed));
+        }
         let (vr, consumed) = decode_value_ref(val_slice)?;
         let scalar = match vr {
             ValueRef::Null => ScalarRef::Null,
@@ -1077,8 +1170,7 @@ fn decode_inline_field_ref<'a>(
             ValueRef::String(s) => ScalarRef::String(s),
             ValueRef::Bytes(b) => ScalarRef::Bytes(b),
             ValueRef::ArrayRaw(_) | ValueRef::ObjectRaw(_) => {
-                let (val, full_consumed) = decode_value(val_slice)?;
-                return Ok((DecodedFieldRef::Owned(val), full_consumed));
+                unreachable!("Array/Object tags handled above in single pass")
             }
         };
         Ok((DecodedFieldRef::Borrowed(scalar), consumed))
@@ -1168,19 +1260,22 @@ impl<'a> PackedRowRef<'a> {
         Ok(None)
     }
 
-    /// Unified filtered row decoder shared by [`decode_row`] (`full_decode = true`) and
-    /// [`decode_row_projected`] (`full_decode = false`).
-    fn decode_filtered<F, P, B>(
+    /// Unified filtered row decoder shared by [`decode_row`] (`full_decode = true`),
+    /// [`decode_row_skipping_blobs`] (`full_decode = true`, selective `> 4 KiB` blob skip),
+    /// and [`decode_row_projected`] (`full_decode = false`).
+    fn decode_filtered<F, P, S, B>(
         &self,
         include_extra: bool,
         full_decode: bool,
         include: P,
+        skip_blob: S,
         mut load_blob: F,
-    ) -> Result<PackedRow>
+    ) -> Result<(PackedRow, Vec<(FieldId, usize)>)>
     where
         F: FnMut(FieldId) -> Result<Option<B>>,
         B: AsRef<[u8]>,
         P: Fn(FieldId) -> bool,
+        S: Fn(FieldId, usize) -> bool,
     {
         let header = self.header.to_owned();
         let count = self.field_count();
@@ -1210,6 +1305,7 @@ impl<'a> PackedRowRef<'a> {
         }
 
         let mut fields = BTreeMap::new();
+        let mut skipped_blobs = Vec::new();
         let mut prev_fid: Option<FieldId> = None;
         let mut prev_inline_off: Option<usize> = None;
         let mut prev_decoded_end = self.values_base;
@@ -1232,6 +1328,16 @@ impl<'a> PackedRowRef<'a> {
                 }
                 saw_blob = true;
                 if !include(fid) {
+                    continue;
+                }
+                if skip_blob(fid, val_off) {
+                    if val_off <= INLINE_BLOB_THRESHOLD {
+                        return Err(ElmdbError::new(
+                            ErrorCode::InvalidArgument,
+                            "cannot skip spilled blob <= INLINE_BLOB_THRESHOLD",
+                        ));
+                    }
+                    skipped_blobs.push((fid, val_off));
                     continue;
                 }
                 let raw_blob = load_blob(fid)?
@@ -1284,7 +1390,7 @@ impl<'a> PackedRowRef<'a> {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "trailing bytes in PackedRow payload"));
         }
 
-        Ok(PackedRow { header, fields, extra })
+        Ok((PackedRow { header, fields, extra }, skipped_blobs))
     }
 }
 
@@ -1302,7 +1408,22 @@ pub fn decode_row<F>(bytes: &[u8], load_blob: F) -> Result<PackedRow>
 where
     F: FnMut(FieldId) -> Result<Option<Vec<u8>>>,
 {
-    PackedRowRef::parse(bytes)?.decode_filtered(true, true, |_| true, load_blob)
+    Ok(PackedRowRef::parse(bytes)?.decode_filtered(true, true, |_| true, |_, _| false, load_blob)?.0)
+}
+
+/// Decodes a `PackedRow` while skipping untouched `> INLINE_BLOB_THRESHOLD` spilled blobs
+/// matched by `skip_blob(fid, orig_len)`, returning `(row, skipped_blobs)` where `skipped_blobs`
+/// is sorted strictly ascending by `FieldId` for [`encode_row_with_reuse_preserving_blobs`].
+pub(crate) fn decode_row_skipping_blobs<F, S>(
+    bytes: &[u8],
+    skip_blob: S,
+    load_blob: F,
+) -> Result<(PackedRow, Vec<(FieldId, usize)>)>
+where
+    F: FnMut(FieldId) -> Result<Option<Vec<u8>>>,
+    S: Fn(FieldId, usize) -> bool,
+{
+    PackedRowRef::parse(bytes)?.decode_filtered(true, true, |_| true, skip_blob, load_blob)
 }
 
 /// Decodes only declared fields matching `include`, skipping unprojected fields, blobs, and `ExtraFields`.
@@ -1311,7 +1432,7 @@ where
     F: FnMut(FieldId) -> Result<Option<Vec<u8>>>,
     P: Fn(FieldId) -> bool,
 {
-    PackedRowRef::parse(bytes)?.decode_filtered(false, false, include, load_blob)
+    Ok(PackedRowRef::parse(bytes)?.decode_filtered(false, false, include, |_, _| false, load_blob)?.0)
 }
 
 fn decode_extra_slice(extra_slice: &[u8], out: &mut BTreeMap<String, CanonicalValue>) -> Result<()> {
@@ -3253,5 +3374,153 @@ mod tests {
         hdr.set_trashed(false);
         assert!(!hdr.is_trashed());
         assert_eq!(hdr.flags_raw(), non_trash);
+    }
+
+    #[test]
+    fn stage3a_patch_timestamps_in_place_and_skip_untouched_spilled_blobs() {
+        let mut fields = BTreeMap::new();
+        fields.insert(FieldId(1), CanonicalValue::Int(10));
+        fields.insert(FieldId(2), CanonicalValue::String("x".repeat(16 * 1024)));
+        fields.insert(
+            FieldId(3),
+            CanonicalValue::Array(vec![CanonicalValue::Int(1), CanonicalValue::String("two".into())]),
+        );
+        fields.insert(FieldId(4), CanonicalValue::String("y".repeat(8 * 1024)));
+        let row = PackedRow {
+            header: RowHeader::new(TypeId(1), fields.len() as u16, "e-stage3a".into(), 5, 100, 200, 0),
+            fields,
+            extra: BTreeMap::new(),
+        };
+        let enc = encode_row(&row).unwrap();
+        let blob_map: BTreeMap<FieldId, Vec<u8>> = enc.blobs.iter().cloned().collect();
+        assert!(blob_map.contains_key(&FieldId(2)));
+        assert!(blob_map.contains_key(&FieldId(4)));
+
+        // 1. `patch_row_timestamps_in_place` matches full decode + re-encode byte-for-byte.
+        let mut patched_raw = enc.row_bytes.clone();
+        patch_row_timestamps_in_place(&mut patched_raw, 1111, 2222, 3333).unwrap();
+        let mut expected_ts = row.clone();
+        expected_ts.header.created_at_ms = 1111;
+        expected_ts.header.updated_at_ms = 2222;
+        expected_ts.header.trashed_at_ms = 3333;
+        assert_eq!(patched_raw, encode_row(&expected_ts).unwrap().row_bytes);
+        // Truncated header fails closed.
+        assert_eq!(patch_row_timestamps_in_place(&mut [0u8; 10], 1, 2, 3).unwrap_err().code, ErrorCode::Corrupted);
+
+        // 2. Single-pass `decode_inline_field_ref` decodes Array and Object inline fields cleanly.
+        let rref = PackedRowRef::parse(&enc.row_bytes).unwrap();
+        let arr_val = rref.get_field_ref(FieldId(3), |_| Ok(None)).unwrap().unwrap().into_owned();
+        assert_eq!(arr_val, row.fields[&FieldId(3)]);
+
+        // 3. `decode_row_skipping_blobs` + `encode_row_with_reuse_preserving_blobs` skips untouched
+        //    `> 4 KiB` blobs with ZERO `load_blob` calls and emits byte-for-byte identical row bytes!
+        let mut blob_reads = 0usize;
+        let (partial_old, skipped) = decode_row_skipping_blobs(
+            &enc.row_bytes,
+            |fid, orig_len| orig_len > INLINE_BLOB_THRESHOLD && (fid == FieldId(2) || fid == FieldId(4)),
+            |fid| {
+                blob_reads += 1;
+                Ok(blob_map.get(&fid).cloned())
+            },
+        )
+        .unwrap();
+        assert_eq!(blob_reads, 0, "skipped > 4 KiB blobs must not call load_blob");
+        assert_eq!(skipped.len(), 2);
+        assert_eq!(skipped[0].0, FieldId(2));
+        assert_eq!(skipped[1].0, FieldId(4));
+
+        let mut next = partial_old.clone();
+        next.fields.insert(FieldId(1), CanonicalValue::Int(99));
+        next.header.updated_seq = 6;
+        next.header.updated_at_ms = 999;
+        let enc_preserved =
+            encode_row_with_reuse_preserving_blobs(&next, Some((&enc.row_bytes, &partial_old)), &skipped).unwrap();
+        assert!(enc_preserved.blobs.is_empty(), "unchanged spilled blobs must not be re-emitted");
+        assert_eq!(enc_preserved.blob_field_ids, vec![FieldId(2), FieldId(4)]);
+
+        let mut full_next = row.clone();
+        full_next.fields.insert(FieldId(1), CanonicalValue::Int(99));
+        full_next.header.updated_seq = 6;
+        full_next.header.updated_at_ms = 999;
+        let enc_full = encode_row(&full_next).unwrap();
+        assert_eq!(
+            enc_preserved.row_bytes, enc_full.row_bytes,
+            "preserving untouched spilled blobs must emit bit-identical row_bytes"
+        );
+
+        // Guard rails: colliding fid, duplicate fid, unsorted fids, and `<= INLINE_BLOB_THRESHOLD` / `> MAX_DECOMPRESSED_BYTES`
+        // preserved lengths all fail closed (kills `<= -> <`, `<= -> ==`, `> -> >=`, `> -> ==`).
+        assert_eq!(
+            encode_row_with_reuse_preserving_blobs(&next, None, &[(FieldId(1), 10_000)]).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            encode_row_with_reuse_preserving_blobs(&next, None, &[(FieldId(2), INLINE_BLOB_THRESHOLD)])
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            encode_row_with_reuse_preserving_blobs(&next, None, &[(FieldId(2), 100)]).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        assert!(encode_row_with_reuse_preserving_blobs(&next, None, &[(FieldId(2), MAX_DECOMPRESSED_BYTES)]).is_ok());
+        assert_eq!(
+            encode_row_with_reuse_preserving_blobs(&next, None, &[(FieldId(2), MAX_DECOMPRESSED_BYTES + 1)])
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            encode_row_with_reuse_preserving_blobs(&next, None, &[(FieldId(4), 10_000), (FieldId(2), 10_000)])
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            encode_row_with_reuse_preserving_blobs(&next, None, &[(FieldId(2), 10_000), (FieldId(2), 10_000)])
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+
+        // `decode_row_skipping_blobs` must reject skipping any spilled blob whose uncompressed size is
+        // `<= INLINE_BLOB_THRESHOLD` (both `< 4096` and `== 4096` forced-spill blobs under the 16 KiB cap!).
+        let mut cap_fields = BTreeMap::new();
+        // 5 fields totaling > 16 KiB: FieldId(1) has exact 4096 B encoded value (5 + 4091),
+        // FieldId(2..=5) have 4000 B encoded values (5 + 3995) -> forces FieldId(1) (4096 B) & FieldId(2) (4000 B) to spill!
+        cap_fields.insert(FieldId(1), CanonicalValue::String("a".repeat(INLINE_BLOB_THRESHOLD - 5)));
+        for fid in 2u16..=6 {
+            cap_fields.insert(FieldId(fid), CanonicalValue::String("b".repeat(3995)));
+        }
+        let cap_row = PackedRow {
+            header: RowHeader::new(TypeId(1), cap_fields.len() as u16, "cap-row".into(), 1, 1, 1, 0),
+            fields: cap_fields,
+            extra: BTreeMap::new(),
+        };
+        let cap_enc = encode_row(&cap_row).unwrap();
+        let cap_blobs: BTreeMap<FieldId, Vec<u8>> = cap_enc.blobs.iter().cloned().collect();
+        assert!(cap_blobs.contains_key(&FieldId(1)), "exact 4096 B field must be forced-spilled under 16 KiB cap");
+        assert!(cap_blobs.contains_key(&FieldId(2)), "4000 B (< 4096) field must be forced-spilled under 16 KiB cap");
+        assert_eq!(
+            decode_row_skipping_blobs(
+                &cap_enc.row_bytes,
+                |fid, _| fid == FieldId(1),
+                |fid| Ok(cap_blobs.get(&fid).cloned())
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            decode_row_skipping_blobs(
+                &cap_enc.row_bytes,
+                |fid, _| fid == FieldId(2),
+                |fid| Ok(cap_blobs.get(&fid).cloned())
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidArgument
+        );
     }
 }

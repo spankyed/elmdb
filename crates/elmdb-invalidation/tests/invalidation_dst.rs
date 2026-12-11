@@ -212,14 +212,14 @@ fn dst_zero_false_negatives_across_120_randomized_mutations_and_10_watch_types()
             "point_projected_missing_field",
             LogicalPlan::new(LogicalNode::Terminal {
                 input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![k2]))),
-                terminal: TerminalSpec::Rows { fields: Some(title_mask) },
+                terminal: TerminalSpec::Rows { fields: Some(title_mask), preview_fields: Default::default() },
             }),
         ),
         (
             "point_all_fields",
             LogicalPlan::new(LogicalNode::Terminal {
                 input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![k0]))),
-                terminal: TerminalSpec::Rows { fields: None },
+                terminal: TerminalSpec::Rows { fields: None, preview_fields: Default::default() },
             }),
         ),
         (
@@ -531,12 +531,12 @@ fn field_level_point_entity_and_indexed_eq_precision() {
     title_only.insert(ids.title);
     let p_title = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![k1]))),
-        terminal: TerminalSpec::Rows { fields: Some(title_only.clone()) },
+        terminal: TerminalSpec::Rows { fields: Some(title_only.clone()), preview_fields: Default::default() },
     });
     // Watch 2: projects ONLY `title` on `e2` (currently MISSING!)
     let p_missing_title = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![k2]))),
-        terminal: TerminalSpec::Rows { fields: Some(title_only) },
+        terminal: TerminalSpec::Rows { fields: Some(title_only), preview_fields: Default::default() },
     });
     // Watch 3: O(1) IndexedEq Count on `tag == "alpha"`
     let p_eq_alpha = LogicalPlan::new(LogicalNode::Terminal {
@@ -655,7 +655,7 @@ fn tier2_range_coalescing_compaction_and_commit_ring_catchup_plus_overflow() {
     let k1 = engine.get_row("r1").unwrap().unwrap().key;
     let plan = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![k1]))),
-        terminal: TerminalSpec::Rows { fields: None },
+        terminal: TerminalSpec::Rows { fields: None, preview_fields: Default::default() },
     });
 
     // Reader takes snapshot at seq S
@@ -1882,13 +1882,13 @@ fn pr268_batch2_cross_proc_schema_epoch_self_advances_and_dirties_sibling_watche
 
     let all_fields_plan = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![pw_key]))),
-        terminal: TerminalSpec::Rows { fields: None },
+        terminal: TerminalSpec::Rows { fields: None, preview_fields: Default::default() },
     });
     let mut title_mask = elmdb_engine::FieldMask::empty();
     title_mask.insert(ids.title);
     let title_only_plan = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![pw_key]))),
-        terminal: TerminalSpec::Rows { fields: Some(title_mask) },
+        terminal: TerminalSpec::Rows { fields: Some(title_mask), preview_fields: Default::default() },
     });
     let (s_pw, m_pw, e_pw, _, rs_all) =
         run_tracked_snapshot(&engine, &qe, &all_fields_plan, ExecBudgets::default()).unwrap();
