@@ -7,7 +7,7 @@ import {
   type EarsSchemaShape,
   type Schema,
 } from '../src/index.ts';
-import { createTemporaryDatabases } from '../src/lmdb/index.ts';
+import { createTemporaryDatabases } from '../src/database/index.ts';
 
 interface WorkspaceSchema extends EarsSchemaShape {
   readonly entities: {

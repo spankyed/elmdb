@@ -1,7 +1,7 @@
 import fc from 'fast-check';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createEarsEngine, type EarsEngine, type Schema } from '../src/index.ts';
-import { createTemporaryDatabases } from '../src/lmdb/index.ts';
+import { createTemporaryDatabases } from '../src/database/index.ts';
 
 const modelSchema: Schema = {
   types: {

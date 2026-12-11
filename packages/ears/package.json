@@ -38,8 +38,8 @@
     },
     "./package.json": "./package.json",
     "./database": {
-      "types": "./dist/lmdb/index.d.ts",
-      "default": "./dist/lmdb/index.js"
+      "types": "./dist/database/index.d.ts",
+      "default": "./dist/database/index.js"
     }
   },
   "peerDependencies": {

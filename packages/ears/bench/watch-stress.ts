@@ -8,9 +8,9 @@ import { monitorEventLoopDelay } from 'node:perf_hooks';
 import type { Schema } from '../src/index.ts';
 
 const DIST = '../dist/index.js';
-const DIST_LMDB = '../dist/lmdb/index.js';
+const DIST_DATABASE = '../dist/database/index.js';
 const { createEarsEngine } = await import(DIST) as typeof import('../src/index.ts');
-const { openDatabase } = await import(DIST_LMDB) as typeof import('../src/lmdb/index.ts');
+const { openDatabase } = await import(DIST_DATABASE) as typeof import('../src/database/index.ts');
 
 const args = process.argv.slice(2);
 const flag = (name: string, fallback: number) => {

@@ -23,7 +23,7 @@ import {
   openDatabaseAsync,
   openEngine,
   openEngineAsync,
-} from '../src/lmdb/index.ts';
+} from '../src/database/index.ts';
 
 const baseSchema: Schema = {
   types: {
@@ -71,7 +71,7 @@ afterEach(() => {
 
 describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', () => {
   it('supports CRUD, intra-batch BatchSlot refs, edges, and rejects async batch callbacks', () => {
-    expect(DATABASE_FORMAT).toBe('elmdb/2');
+    expect(DATABASE_FORMAT).toBe('elmdb/3');
     const handle = temps.open({ schema: baseSchema });
     const engine = createEarsEngine({ database: handle.database });
 

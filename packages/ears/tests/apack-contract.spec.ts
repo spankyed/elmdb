@@ -32,14 +32,14 @@ import {
   createTemporaryDatabases,
   openDatabase,
   openEngine,
-} from '../src/lmdb/index.ts';
+} from '../src/database/index.ts';
 
 /**
  * Built `@elmdb/ears/database` entrypoint used by child processes, matching how apack's own
  * external tools (`apack db`, backup helpers) open databases — never coupling to native bindings.
  */
 const earsDatabaseModuleUrl = pathToFileURL(
-  path.resolve(import.meta.dirname, '..', 'dist', 'lmdb', 'index.js'),
+  path.resolve(import.meta.dirname, '..', 'dist', 'database', 'index.js'),
 ).href;
 
 // ---------------------------------------------------------------------------

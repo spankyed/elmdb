@@ -1,6 +1,6 @@
 import { afterAll, bench, describe } from 'vitest';
 import { createEarsEngine, type Schema } from '../src/index.ts';
-import { createTemporaryDatabases } from '../src/lmdb/index.ts';
+import { createTemporaryDatabases } from '../src/database/index.ts';
 
 const benchSchema: Schema = {
   types: {

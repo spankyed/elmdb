@@ -8,9 +8,9 @@ For storage internals, LMDB durability, indexing, and the Rust query engine, see
 
 - **Two entrypoints (`packages/ears/package.json`):**
   - `@elmdb/ears` (`packages/ears/src/index.ts`): pure TypeScript builders, `createEarsEngine`, `defineEars`, `EarsError`, `BatchSlot`, and types. It imports **no** native addon and **no** Node built-in modules (`sideEffects: false`), so constants, builders, and types are bundle-safe.
-  - `@elmdb/ears/database` (`packages/ears/src/lmdb/index.ts` → `packages/ears/src/lmdb/database.ts`): the Node adapter (`openDatabase`, `createTemporaryDatabases`, `DATABASE_FORMAT`) that binds to the native `elmdb` peer package and wires native `onFoundElsewhere` cross-process wakeups.
+  - `@elmdb/ears/database` (`packages/ears/src/database/index.ts` → `packages/ears/src/database/database.ts`): the Node adapter (`openDatabase`, `createTemporaryDatabases`, `DATABASE_FORMAT`) that binds to the native `elmdb` peer package and wires native `onFoundElsewhere` cross-process wakeups.
 - **Zero runtime npm dependencies:** `@elmdb/ears` ships with zero runtime `dependencies`. Binary `EWB2` framing and lossless canonical `Date`/`Uint8Array` codecs live inside `elmdb/client` (`crates/elmdb-node/client.js`), and `elmdb` is pinned as an exact-version peer dependency (`cargo xtask check-versions`).
-- **Strict public `.d.ts` contract:** Zero `any` and zero `@types/node` leakage in public declarations, enforced by API Extractor (`packages/ears/etc/*.api.md`, `npm run api:check -w @elmdb/ears`) and `packages/ears/src/lmdb/port.test-d.ts`.
+- **Strict public `.d.ts` contract:** Zero `any` and zero `@types/node` leakage in public declarations, enforced by API Extractor (`packages/ears/etc/*.api.md`, `npm run api:check -w @elmdb/ears`) and `packages/ears/src/database/port.test-d.ts`.
 - **Atomic staged builds & staleness stamp:** `packages/ears/scripts/build.mjs` compiles into a staging directory, rewrites relative `.ts` declaration imports to `.js`, verifies every declared export target and bare specifier, and atomically replaces `dist/`. `packages/ears/scripts/dist-current.mjs` verifies whether `dist/` matches the committed tree (`packages/ears/tests/dist-current.spec.ts`).
 
 ## Module map (`packages/ears/src/`)
@@ -27,9 +27,9 @@ For storage internals, LMDB durability, indexing, and the Rust query engine, see
 | `packages/ears/src/typed.ts` | Compile-time typed facade generator (`defineEars`) mapping declared entity shapes and relation endpoints onto `EarsEngine` with zero runtime overhead |
 | `packages/ears/src/observer.ts` | Lightweight operation observer hook types (`createEarsEngine({ observer })`) exposing operation kind, counts, and timings without exposing entity payloads |
 | `packages/ears/src/errors.ts` | `EarsError`, `EarsErrorCode`, `isEarsError`, `isFatalHandleError`, `toEarsError`, `RESERVED_ENTITY_TYPES`, and `RESERVED_FIELDS` |
-| `packages/ears/src/lmdb/index.ts` | `@elmdb/ears/database` entrypoint |
-| `packages/ears/src/lmdb/database.ts` | Native `elmdb` adapter: `openDatabase`, `createTemporaryDatabases`, lossless canonical `Date`/`Uint8Array` bridge, native `onFoundElsewhere` cross-process wake source, and `DATABASE_FORMAT` (`elmdb/2`) |
-| `packages/ears/src/lmdb/port.test-d.ts` | Compile-time type check holding `EarsDatabase` to the native `elmdb` binding's generated types |
+| `packages/ears/src/database/index.ts` | `@elmdb/ears/database` entrypoint |
+| `packages/ears/src/database/database.ts` | Native `elmdb` adapter: `openDatabase`, `createTemporaryDatabases`, lossless canonical `Date`/`Uint8Array` bridge, native `onFoundElsewhere` cross-process wake source, and `DATABASE_FORMAT` (`elmdb/3`) |
+| `packages/ears/src/database/port.test-d.ts` | Compile-time type check holding `EarsDatabase` to the native `elmdb` binding's generated types |
 
 ## Key runtime contracts
 
