@@ -891,13 +891,13 @@ pub fn drain_rank_chunk<S: KvStore, V: Vfs, C: Clock>(
     Ok(drain_rank_chunk_with_receipt(engine, index_id, max_pushes)?.0)
 }
 
-/// Like `drain_rank_chunk`, also returning `Some((active_slot, maint_receipt))` whenever a
+/// Like `drain_rank_chunk`, also returning `Some(maint_receipt)` whenever a
 /// maintenance write actually committed (returning `None` without bumping `maint_seq` on 0-work races!).
 pub fn drain_rank_chunk_with_receipt<S: KvStore, V: Vfs, C: Clock>(
     engine: &Engine<S, V, C>,
     index_id: IndexId,
     max_pushes: usize,
-) -> Result<(usize, Option<(u16, MaintReceipt)>)> {
+) -> Result<(usize, Option<MaintReceipt>)> {
     // Fast RO pre-check so converged rank indexes never take the write lock!
     {
         let (ro, schema) = engine.begin_read_pinned()?;
@@ -910,7 +910,7 @@ pub fn drain_rank_chunk_with_receipt<S: KvStore, V: Vfs, C: Clock>(
         if max_pushes == 0 {
             return Ok((0, None));
         }
-        if let Some(db) = engine.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
+        if let Some(db) = engine.gate().open_subdb_ro(&ro, &def.tree_name(), DbFlags::DEFAULT)? {
             let mut cur = ro.cursor(db)?;
             let has_dirty = cur.seek_ge(&[TAG_DIRTY])?.is_some_and(|(k, _)| k.first() == Some(&TAG_DIRTY));
             if !has_dirty {
@@ -928,8 +928,7 @@ pub fn drain_rank_chunk_with_receipt<S: KvStore, V: Vfs, C: Clock>(
         let IndexKind::Rank { relations, weighted } = &def.kind else {
             return Err(ElmdbError::new(ErrorCode::InvalidArgument, "index is not a Rank index"));
         };
-        let slot = def.slot;
-        let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+        let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
         let has_dirty = {
             let mut cur = txn.cursor(db)?;
             cur.seek_ge(&[TAG_DIRTY])?.is_some_and(|(k, _)| k.first() == Some(&TAG_DIRTY))
@@ -939,10 +938,10 @@ pub fn drain_rank_chunk_with_receipt<S: KvStore, V: Vfs, C: Clock>(
             return Ok(None);
         }
         let pushes = drain_pushes_in_txn(txn, dbs, db, relations, *weighted, max_pushes)?;
-        Ok(Some((pushes, slot)))
+        Ok(Some(pushes))
     })?;
     match committed {
-        Some(((pushes, slot), mr)) => Ok((pushes, Some((slot, mr)))),
+        Some((pushes, mr)) => Ok((pushes, Some(mr))),
         None => Ok((0, None)),
     }
 }
@@ -1577,7 +1576,7 @@ mod rebuild_tests {
 
         engine
             .run_maintenance_write(|txn, _, dbs| {
-                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                 rebuild_in_txn(txn, dbs, db, def.type_id, rel_ids, *weighted, true)?;
                 let raw = txn.get(dbs.ext_id, b"d")?.expect("d");
                 let ek_d = EntityKey(u64::from_le_bytes(raw.as_ref().try_into().expect("8")));
@@ -1695,7 +1694,7 @@ mod rebuild_tests {
         // 1. Test `converge_now = true` WITHOUT any follow-up drain!
         engine
             .run_maintenance_write(|txn, _, dbs| {
-                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                 rebuild_in_txn(txn, dbs, db, def.type_id, rel_ids, *weighted, true)?;
 
                 // Must ALREADY be converged with 0 dirty nodes needing pushes!
@@ -1719,7 +1718,7 @@ mod rebuild_tests {
         // 2. Test `converge_now = false`: leaves x == 0.0, r == 0.15, TAG_DIRTY populated, and valid out_weight.
         engine
             .run_maintenance_write(|txn, _, dbs| {
-                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                 rebuild_in_txn(txn, dbs, db, def.type_id, rel_ids, *weighted, false)?;
 
                 let mismatches = check_rank(txn, dbs, Some(db), def.id, &def.name, spec)?;
@@ -1825,7 +1824,7 @@ mod rebuild_tests {
 
         engine
             .run_maintenance_write(|txn, _, dbs| {
-                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                 let lookup_ek = |ext: &str| -> Result<EntityKey> {
                     let raw = txn.get(dbs.ext_id, ext.as_bytes())?.expect("ext_id");
                     Ok(EntityKey(u64::from_le_bytes(raw.as_ref().try_into().expect("8"))))
@@ -1883,7 +1882,7 @@ mod rebuild_tests {
         // committing an empty maintenance txn or bumping `maint_seq`, even when `TAG_DIRTY` is non-empty.
         engine
             .run_maintenance_write(|txn, _, dbs| {
-                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                 rebuild_in_txn(txn, dbs, db, def.type_id, rel_ids, *weighted, false)
             })
             .unwrap();
@@ -1893,7 +1892,7 @@ mod rebuild_tests {
         assert_eq!(drain_rank_chunk_with_receipt(&engine, def.id, 0).unwrap(), (0, None));
         let (ro, _) = engine.begin_read_pinned().unwrap();
         assert_eq!(elmdb_engine::read_maint_seq(&ro, &engine.dbs()).unwrap(), maint_before);
-        let db = engine.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = engine.gate().open_subdb_ro(&ro, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let health_dirty = rank_health_in_txn(&ro, db).unwrap();
         assert_eq!(health_dirty.node_count, 3);
         assert!(health_dirty.dirty_count > 0);
@@ -1903,7 +1902,7 @@ mod rebuild_tests {
         // After draining to convergence, `dirty_count == 0` and `residual_l1 == 0.0`.
         flush_rank(&engine, def.id).unwrap();
         let (ro2, _) = engine.begin_read_pinned().unwrap();
-        let db2 = engine.gate().open_subdb_ro(&ro2, &def.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db2 = engine.gate().open_subdb_ro(&ro2, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let health_clean = rank_health_in_txn(&ro2, db2).unwrap();
         assert_eq!(health_clean.node_count, 3);
         assert_eq!(health_clean.dirty_count, 0);
@@ -2109,7 +2108,7 @@ mod rebuild_tests {
 
         engine
             .run_maintenance_write(|txn, _, dbs| {
-                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                 let lookup_ek = |ext: &str| -> Result<EntityKey> {
                     let raw = txn.get(dbs.ext_id, ext.as_bytes())?.expect("ext_id");
                     Ok(EntityKey(u64::from_le_bytes(raw.as_ref().try_into().expect("8"))))
@@ -2180,7 +2179,7 @@ mod rebuild_tests {
             .unwrap();
         engine
             .run_maintenance_write(|txn, _, dbs| {
-                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                 let raw = txn.get(dbs.ext_id, b"b")?.expect("ext_id b");
                 let ek_b = EntityKey(u64::from_le_bytes(raw.as_ref().try_into().expect("8")));
                 txn.truncate(db)?;
@@ -2395,7 +2394,7 @@ mod rebuild_tests {
         {
             let (ro, sc) = engine.begin_read_pinned().unwrap();
             let rdef = sc.index_by_id(rank_id).unwrap();
-            let rdb = engine.gate().open_subdb_ro(&ro, &rdef.subdb_slot().name(), DbFlags::DEFAULT).unwrap();
+            let rdb = engine.gate().open_subdb_ro(&ro, &rdef.tree_name(), DbFlags::DEFAULT).unwrap();
             let issues = check_rank(
                 &ro,
                 &engine.dbs(),
@@ -2410,7 +2409,7 @@ mod rebuild_tests {
 
         engine
             .run_maintenance_write(|txn, _, dbs| {
-                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                 let lookup_ek = |ext: &str| -> Result<EntityKey> {
                     let raw = txn.get(dbs.ext_id, ext.as_bytes())?.expect("ext_id");
                     Ok(EntityKey(u64::from_le_bytes(raw.as_ref().try_into().expect("8"))))
@@ -2651,7 +2650,7 @@ mod rebuild_tests {
             engine
                 .run_maintenance_write(|txn, schema, dbs| {
                     let def = schema.index_by_id(rank_id).unwrap();
-                    let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                    let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                     let IndexKind::Rank { relations, weighted } = &def.kind else { unreachable!() };
                     check_rank(
                         txn,
@@ -2673,7 +2672,7 @@ mod rebuild_tests {
         engine
             .run_maintenance_write(|txn, schema, _dbs| {
                 let def = schema.index_by_id(rank_id).unwrap();
-                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                 let meta = load_meta(txn, db)?;
                 let mut n0 = load_node(txn, db, d0)?.expect("d0 node");
                 orig_d0 = Some(n0);
@@ -2691,7 +2690,7 @@ mod rebuild_tests {
         engine
             .run_maintenance_write(|txn, schema, _dbs| {
                 let def = schema.index_by_id(rank_id).unwrap();
-                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                 txn.put(db, &node_key(d0), &orig_d0.unwrap().encode())?;
                 for &ek in &keys[..18] {
                     txn.put(db, &dirty_key(ek), &[])?;
@@ -2706,7 +2705,7 @@ mod rebuild_tests {
         engine
             .run_maintenance_write(|txn, schema, _dbs| {
                 let def = schema.index_by_id(rank_id).unwrap();
-                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                 for &ek in &keys[..18] {
                     txn.del(db, &dirty_key(ek))?;
                 }
@@ -2724,7 +2723,7 @@ mod rebuild_tests {
         engine
             .run_maintenance_write(|txn, schema, _dbs| {
                 let def = schema.index_by_id(rank_id).unwrap();
-                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                 for i in 0..18u64 {
                     txn.del(db, &dirty_key(EntityKey(999_000 + i)))?;
                 }
@@ -2745,7 +2744,7 @@ mod rebuild_tests {
         engine
             .run_maintenance_write(|txn, schema, _dbs| {
                 let def = schema.index_by_id(rank_id).unwrap();
-                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                 txn.put(db, &node_key(d0), &orig_d0.unwrap().encode())?;
                 txn.put(db, &[TAG_DIRTY, 1, 2, 3], &[])?;
                 Ok(())
@@ -2803,7 +2802,7 @@ mod rebuild_tests {
         let mismatches = engine
             .run_maintenance_write(|txn, schema, dbs| {
                 let def = schema.index_by_id(rank_id).unwrap();
-                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                 let IndexKind::Rank { relations, weighted } = &def.kind else { unreachable!() };
                 check_rank(
                     txn,
@@ -2838,7 +2837,7 @@ mod rebuild_tests {
         eng_refill
             .run_maintenance_write(|txn, schema, _dbs| {
                 let def = schema.index_by_id(rid).unwrap();
-                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                 for &ek in &rkeys[..8] {
                     txn.put(db, &dirty_key(ek), &[])?; // stale clean entry
                 }
@@ -2877,7 +2876,7 @@ mod rebuild_tests {
         let run_check = || {
             eng.run_maintenance_write(|txn, schema, dbs| {
                 let def = schema.index_by_id(rid).unwrap();
-                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                 let IndexKind::Rank { relations, weighted } = &def.kind else { unreachable!() };
                 check_rank(
                     txn,
@@ -2896,7 +2895,7 @@ mod rebuild_tests {
         // 1. Stray key under unknown tag (0xFF) is caught by `txn.entries(db)` total check.
         eng.run_maintenance_write(|txn, schema, _dbs| {
             let def = schema.index_by_id(rid).unwrap();
-            let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
             txn.put(db, &[0xFF, 0x01], b"stray")?;
             Ok(())
         })
@@ -2905,7 +2904,7 @@ mod rebuild_tests {
         assert!(m_stray.iter().any(|m| m.detail.contains("stray")), "got {m_stray:?}");
         eng.run_maintenance_write(|txn, schema, _dbs| {
             let def = schema.index_by_id(rid).unwrap();
-            let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
             txn.del(db, &[0xFF, 0x01])?;
             Ok(())
         })
@@ -2916,7 +2915,7 @@ mod rebuild_tests {
         let saved_node = eng
             .run_maintenance_write(|txn, schema, _dbs| {
                 let def = schema.index_by_id(rid).unwrap();
-                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                 let prev = txn.get(db, &node_key(ek))?.unwrap().into_owned();
                 txn.put(db, &node_key(ek), &[0xAA, 0xBB])?;
                 Ok(prev)
@@ -2927,7 +2926,7 @@ mod rebuild_tests {
         assert!(m_node.iter().any(|m| m.detail.contains("corrupt rank node value")), "got {m_node:?}");
         eng.run_maintenance_write(|txn, schema, _dbs| {
             let def = schema.index_by_id(rid).unwrap();
-            let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
             txn.put(db, &node_key(ek), &saved_node)?;
             Ok(())
         })
@@ -2936,7 +2935,7 @@ mod rebuild_tests {
         // 3. Corrupt `RankMeta` value reports `IndexMismatch` instead of returning `Err(Corrupted)`.
         eng.run_maintenance_write(|txn, schema, _dbs| {
             let def = schema.index_by_id(rid).unwrap();
-            let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
             txn.put(db, &[TAG_META], &[0x01, 0x02])?;
             Ok(())
         })

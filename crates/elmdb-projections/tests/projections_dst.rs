@@ -182,7 +182,7 @@ fn value_unique_unified_numeric_spill_and_long_string_uniqueness() {
         let k1 = engine.get_row("n-p53-1").unwrap().unwrap().key;
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let score_idx = schema.indexes.iter().find(|i| i.name == "by_score").unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &score_idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = engine.gate().open_subdb_ro(&txn, &score_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         assert_eq!(value::count_eq(&txn, db, &[&CanonicalValue::Int(5)]).unwrap(), 2);
         assert_eq!(value::count_eq(&txn, db, &[&CanonicalValue::Float(5.0)]).unwrap(), 2);
         let eq_keys = value::lookup_eq(&txn, db, &[&CanonicalValue::Float(5.0)]).unwrap();
@@ -206,7 +206,7 @@ fn value_unique_unified_numeric_spill_and_long_string_uniqueness() {
     {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let score_idx = schema.indexes.iter().find(|i| i.name == "by_score").unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &score_idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = engine.gate().open_subdb_ro(&txn, &score_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         assert_eq!(value::count_eq(&txn, db, &[&CanonicalValue::Int(42)]).unwrap(), 320);
         assert_eq!(value::lookup_eq(&txn, db, &[&CanonicalValue::Int(42)]).unwrap().len(), 320);
     }
@@ -265,7 +265,7 @@ fn icu_order_sv_locale_and_long_cut_tie_resolution() {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let idx = schema.indexes.iter().find(|i| i.name == "title_order_sv").unwrap();
         let IndexKind::Order { field, locale, .. } = &idx.kind else { panic!("expected order") };
-        let db = engine.gate().open_subdb_ro(&txn, &idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = engine.gate().open_subdb_ro(&txn, &idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let cached = reg.collators().get_or_build(locale).unwrap();
         assert!(order::stamp_matches(&txn, db, &cached).unwrap());
 
@@ -331,7 +331,7 @@ fn bmw_full_text_matches_exhaustive_reference_and_prunes_blocks() {
     {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let idx = schema.indexes.iter().find(|i| i.name == "search_text").unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = engine.gate().open_subdb_ro(&txn, &idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
 
         for (q, require_all, top_k) in [
             ("common rust", false, 10),
@@ -406,7 +406,7 @@ fn trigram_rarest_first_intersection_and_incremental_updates() {
     let k77 = engine.get_row("t-77").unwrap().unwrap().key;
     let (txn, schema) = engine.begin_read_pinned().unwrap();
     let idx = schema.indexes.iter().find(|i| i.name == "title_trigram").unwrap();
-    let db = engine.gate().open_subdb_ro(&txn, &idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+    let db = engine.gate().open_subdb_ro(&txn, &idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
 
     assert_eq!(trigram::trigram_df(&txn, db, "pos").unwrap(), 100);
     assert_eq!(trigram::trigram_df(&txn, db, "xyl").unwrap(), 1);
@@ -430,7 +430,7 @@ fn trigram_rarest_first_intersection_and_incremental_updates() {
     {
         let (txn2, schema2) = engine.begin_read_pinned().unwrap();
         let idx2 = schema2.indexes.iter().find(|i| i.name == "title_trigram").unwrap();
-        let db2 = engine.gate().open_subdb_ro(&txn2, &idx2.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db2 = engine.gate().open_subdb_ro(&txn2, &idx2.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         assert_eq!(trigram::trigram_df(&txn2, db2, "xyl").unwrap(), 0);
     }
     assert!(reg.check(&engine, None).unwrap().is_ok());
@@ -748,7 +748,7 @@ fn live_hardwood_projections_and_600_index_churn_succeeds() {
     // Verify lookup still finds l-2 (score == 9) on live LMDB!
     let (txn, schema) = engine.begin_read_pinned().unwrap();
     let idx = &schema.indexes[0];
-    let db = engine.gate().open_subdb_ro(&txn, &idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+    let db = engine.gate().open_subdb_ro(&txn, &idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
     let keys = value::lookup_eq(&txn, db, &[&CanonicalValue::Float(9.0)]).unwrap();
     assert_eq!(keys, vec![EntityKey(2)]);
 
@@ -822,7 +822,7 @@ fn review_regression_bmw_or_three_term_no_false_pruning() {
     {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let idx = schema.indexes.iter().find(|i| i.name == "search_text").unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = engine.gate().open_subdb_ro(&txn, &idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
 
         for top_k in [1, 2, 3, 5] {
             let (bmw, _) = text::search_bmw(&txn, db, "alpha beta gamma", None, top_k, false, None).unwrap();
@@ -902,7 +902,7 @@ fn review_regression_compound_unique_long_plus_null_and_prefix_range_and_stamp_m
         let (txn, compiled) = engine.begin_read_pinned().unwrap();
         // P1 #5a: Compound prefix range scan on ("G1") inclusive returns both ("G1","A") and ("G1","B")!
         let cidx = compiled.indexes.iter().find(|i| i.name == "compound_u").unwrap();
-        let cdb = engine.gate().open_subdb_ro(&txn, &cidx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let cdb = engine.gate().open_subdb_ro(&txn, &cidx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let g1_fwd = value::scan_range(
             &txn,
             cdb,
@@ -927,7 +927,7 @@ fn review_regression_compound_unique_long_plus_null_and_prefix_range_and_stamp_m
 
         // P1 #5b: Open-ended numeric scan_range on Any field `score >= 0` must NOT bleed into String keys!
         let sidx = compiled.indexes.iter().find(|i| i.name == "by_score").unwrap();
-        let sdb = engine.gate().open_subdb_ro(&txn, &sidx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let sdb = engine.gate().open_subdb_ro(&txn, &sidx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let num_only =
             value::scan_range(&txn, sdb, Some((&[&CanonicalValue::Int(0)], true)), None, false, None).unwrap();
         assert_eq!(num_only.len(), 1);
@@ -945,10 +945,10 @@ fn review_regression_compound_unique_long_plus_null_and_prefix_range_and_stamp_m
     // - Foreground writes SUCCEED and transition persisted state to `BuildState::Rebuilding`
     // - Background maintenance (`drive_build_chunk`) ping-pong rebuilds into a new slot and restores Ready!
     let order_idx = engine.schema().indexes.iter().find(|i| i.name == "title_order_sv").unwrap().clone();
-    let old_slot = order_idx.slot;
+    let old_gen = order_idx.tree_gen;
     engine
         .run_maintenance_write(|txn, _schema, _dbs| {
-            let db = txn.open_subdb(&order_idx.subdb_slot().name(), DbFlags::DEFAULT)?;
+            let db = txn.open_subdb(&order_idx.tree_name(), DbFlags::DEFAULT)?;
             txn.put(db, &[0x00], &[0xFF; 32])?;
             Ok(())
         })
@@ -956,7 +956,7 @@ fn review_regression_compound_unique_long_plus_null_and_prefix_range_and_stamp_m
     {
         let (txn, _) = engine.begin_read_pinned().unwrap();
         let IndexKind::Order { field, locale, .. } = &order_idx.kind else { panic!() };
-        let db = engine.gate().open_subdb_ro(&txn, &order_idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = engine.gate().open_subdb_ro(&txn, &order_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let cached = reg.collators().get_or_build(locale).unwrap();
         let err = order::scan_ordered(&txn, &engine.dbs(), db, &cached, *field, false, None).unwrap_err();
         assert_eq!(err.code, ErrorCode::IndexNotReady);
@@ -978,8 +978,8 @@ fn review_regression_compound_unique_long_plus_null_and_prefix_range_and_stamp_m
         .unwrap();
     // Background build chunk auto-rebuilds via ping-pong slot swap and restores Ready + clean check()!
     assert!(reg.drive_build_chunk(&engine, 100).unwrap());
-    let new_slot = engine.schema().index_by_id(order_idx.id).unwrap().slot;
-    assert_ne!(new_slot, old_slot, "ping-pong rebuild must swap to a fresh SubDbSlot");
+    let new_gen = engine.schema().index_by_id(order_idx.id).unwrap().tree_gen;
+    assert_ne!(new_gen, old_gen, "ping-pong rebuild must swap to a fresh tree generation");
     let st_after = reg.index_status(&engine).unwrap();
     assert_eq!(st_after.iter().find(|s| s.index_id == order_idx.id).unwrap().state, BuildState::Ready);
     assert!(reg.check(&engine, None).unwrap().is_ok());
@@ -1021,7 +1021,7 @@ fn prefix_bmw_matches_exhaustive_oracle_and_prunes_blocks() {
 
     let (txn, schema) = engine.begin_read_pinned().unwrap();
     let fts_idx = schema.indexes.iter().find(|i| matches!(i.kind, IndexKind::Text { .. })).unwrap();
-    let db = engine.gate().open_subdb_ro(&txn, &fts_idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+    let db = engine.gate().open_subdb_ro(&txn, &fts_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
 
     for require_all in [false, true] {
         // Uncapped top_k = 1000 gives full reference ordering without BMW pruning.
@@ -1242,7 +1242,7 @@ fn batch_d_bm25f_unbounded_top_k_does_not_overflow_or_oom() {
 
     let (txn, schema) = engine.begin_read_pinned().unwrap();
     let fts_idx = schema.indexes.iter().find(|i| matches!(i.kind, IndexKind::Text { .. })).unwrap();
-    let db = engine.gate().open_subdb_ro(&txn, &fts_idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+    let db = engine.gate().open_subdb_ro(&txn, &fts_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
 
     // `top_k = usize::MAX` (produced by `ScoreSpec::Bm25f { top_k: None }` without a limit) must not
     // overflow `top_k + 1` or OOM-abort, and `top_k = 1_000_000_000` must also succeed cleanly.
@@ -1308,7 +1308,7 @@ fn phase3_bp128_and_pos_skip_phrase_bmw_exact_equivalence() {
 
     let (txn, schema) = engine.begin_read_pinned().unwrap();
     let fts_idx = schema.indexes.iter().find(|i| matches!(i.kind, IndexKind::Text { .. })).unwrap();
-    let db = engine.gate().open_subdb_ro(&txn, &fts_idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+    let db = engine.gate().open_subdb_ro(&txn, &fts_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
 
     let phrase = text::analyze_phrase(&["rust".into(), "lmdb".into()], None);
     for (q, req_all, top_k) in
@@ -1356,7 +1356,7 @@ fn phase3_bp128_and_pos_skip_phrase_bmw_exact_equivalence() {
     engine.execute_batch(&extra_ops).unwrap();
     let (txn2, schema2) = engine.begin_read_pinned().unwrap();
     let fts2 = schema2.indexes.iter().find(|i| matches!(i.kind, IndexKind::Text { .. })).unwrap();
-    let db2 = engine.gate().open_subdb_ro(&txn2, &fts2.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+    let db2 = engine.gate().open_subdb_ro(&txn2, &fts2.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
     let k_ex300 = elmdb_engine::lookup_ext_id_in_txn(&txn2, &engine.dbs(), "ex300").unwrap().unwrap();
 
     // Phrase `"rust beacon"` must skip buckets lacking `"beacon"` (`BucketEmpty`) and find `k_ex300`!
@@ -1378,7 +1378,7 @@ fn phase3_bp128_and_pos_skip_phrase_bmw_exact_equivalence() {
 fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong() {
     use elmdb_engine::{CompiledSchema, EdgeDelta, EntityDelta, EntityKey, FieldId, IndexDef, SystemDbs};
     use elmdb_projections::ExternalProjection;
-    use elmdb_storage::{GatedWriteTxn, KvRead, SubDbPool};
+    use elmdb_storage::{GatedWriteTxn, KvRead};
     use rustc_hash::FxHashSet;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrd};
 
@@ -1398,9 +1398,7 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
         indexes.insert(bad_kind_name.into(), RawIndex { kind: idx_kind });
         let mut types = BTreeMap::new();
         types.insert("Bad".into(), RawType { fields, indexes, ..Default::default() });
-        let mut pool = SubDbPool::default();
-        let err =
-            CompiledSchema::compile(&RawSchema { types, relations: BTreeMap::new() }, None, &mut pool).unwrap_err();
+        let err = CompiledSchema::compile(&RawSchema { types, relations: BTreeMap::new() }, None).unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidSchema, "expected InvalidSchema for {bad_kind_name}");
     }
 
@@ -1634,7 +1632,7 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
         let u_comp_idx = engine.schema().indexes.iter().find(|i| i.name == "u_comp").unwrap().clone();
         engine
             .run_maintenance_write(|txn, _schema, _dbs| {
-                let db = txn.open_subdb(&u_comp_idx.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = txn.open_subdb(&u_comp_idx.tree_name(), DbFlags::DEFAULT)?;
                 // Write a TAG_MAIN entry with invalid UTF-8 ext_id bytes.
                 let mut key = vec![0x01, 0x05];
                 key.extend_from_slice(&42u64.to_be_bytes());
@@ -1643,7 +1641,7 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
             })
             .unwrap();
         let (txn, _) = engine.begin_read_pinned().unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &u_comp_idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = engine.gate().open_subdb_ro(&txn, &u_comp_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let err =
             elmdb_projections::value::scan_range_with_ext_ids(&txn, db, None, None, false, None, false).unwrap_err();
         assert_eq!(err.code, ErrorCode::Corrupted);
@@ -1651,7 +1649,7 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
         // Valid UTF-8 ext_id decodes cleanly and `count_range_headers` counts the entry!
         engine
             .run_maintenance_write(|txn, _schema, _dbs| {
-                let db = txn.open_subdb(&u_comp_idx.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = txn.open_subdb(&u_comp_idx.tree_name(), DbFlags::DEFAULT)?;
                 let mut key = vec![0x01, 0x05];
                 key.extend_from_slice(&42u64.to_be_bytes());
                 txn.put(db, &key, b"valid-ext-id")?;
@@ -1659,8 +1657,7 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
             })
             .unwrap();
         let (txn_ok, _) = engine.begin_read_pinned().unwrap();
-        let db_ok =
-            engine.gate().open_subdb_ro(&txn_ok, &u_comp_idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db_ok = engine.gate().open_subdb_ro(&txn_ok, &u_comp_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         assert!(elmdb_projections::value::count_range_headers(&txn_ok, db_ok, &[0x01], &[0x02]).unwrap() >= 1);
         let pairs =
             elmdb_projections::value::scan_range_with_ext_ids(&txn_ok, db_ok, None, None, false, None, false).unwrap();
@@ -1710,7 +1707,7 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
     {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let fts = schema.indexes.iter().find(|i| i.name == "fts").unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &fts.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = engine.gate().open_subdb_ro(&txn, &fts.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let q = "delta gamma beta alpha";
         let exhaustive = text::search_exhaustive_reference(&txn, db, q, None, 200, false, None).unwrap();
         assert!(exhaustive.len() > 20);
@@ -1909,18 +1906,18 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
 
     // Ping-pong rebuild failure leaves live slot & sentinel bytes untouched!
     let bad_idx = eng_deg.schema().indexes.iter().find(|i| i.name == "a_bad_vec").unwrap().clone();
-    let orig_slot = bad_idx.slot;
+    let orig_gen = bad_idx.tree_gen;
     eng_deg
         .run_maintenance_write(|txn, _schema, _dbs| {
-            let db = txn.open_subdb(&bad_idx.subdb_slot().name(), DbFlags::DEFAULT)?;
+            let db = txn.open_subdb(&bad_idx.tree_name(), DbFlags::DEFAULT)?;
             txn.put(db, b"live_sentinel", b"intact")?;
             Ok(())
         })
         .unwrap();
     assert_eq!(reg_deg.rebuild(&eng_deg, Some(bad_idx.id)).unwrap_err().code, ErrorCode::Io);
-    assert_eq!(eng_deg.schema().index_by_id(bad_idx.id).unwrap().slot, orig_slot);
+    assert_eq!(eng_deg.schema().index_by_id(bad_idx.id).unwrap().tree_gen, orig_gen);
     let (ro, _) = eng_deg.begin_read_pinned().unwrap();
-    let db = eng_deg.gate().open_subdb_ro(&ro, &bad_idx.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+    let db = eng_deg.gate().open_subdb_ro(&ro, &bad_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
     assert_eq!(ro.get(db, b"live_sentinel").unwrap().as_deref(), Some(b"intact".as_slice()));
     drop(ro);
 

@@ -1382,6 +1382,13 @@ impl<'a, S: KvStore + 'a, V: Vfs> GatedWriteTxn<'a, S, V> {
         }
     }
 
+    pub fn drop_subdb(&mut self, name: &str) -> Result<bool, StorageError> {
+        match self.inner_mut() {
+            RwTxnRef::Borrowed(t) => t.drop_subdb(name),
+            RwTxnRef::Owned(t) => t.drop_subdb(name),
+        }
+    }
+
     pub fn begin_savepoint(&mut self) -> Result<u32, StorageError> {
         match self.inner_mut() {
             RwTxnRef::Borrowed(t) => t.begin_savepoint(),
@@ -1805,6 +1812,10 @@ impl<'a, S: KvStore + 'a, V: Vfs> KvMut for GatedWriteTxn<'a, S, V> {
 
     fn truncate(&mut self, db: SubDbHandle) -> Result<(), StorageError> {
         GatedWriteTxn::truncate(self, db)
+    }
+
+    fn drop_subdb(&mut self, name: &str) -> Result<bool, StorageError> {
+        GatedWriteTxn::drop_subdb(self, name)
     }
 
     fn delete_range(&mut self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, StorageError> {

@@ -371,9 +371,16 @@ impl LiveQueryHub {
         dirty
     }
 
-    pub fn notify_subdb_write(&self, seq: u64, schema_epoch: u64, slot: u16, key: &[u8], now_ms: u64) -> Vec<WatchId> {
+    pub fn notify_subdb_write(
+        &self,
+        seq: u64,
+        schema_epoch: u64,
+        index_id: elmdb_engine::IndexId,
+        key: &[u8],
+        now_ms: u64,
+    ) -> Vec<WatchId> {
         let mut guard = self.state.lock().expect("hub lock poisoned");
-        let dirty = guard.index.notify_subdb_write(seq, schema_epoch, slot, key);
+        let dirty = guard.index.notify_subdb_write(seq, schema_epoch, index_id, key);
         guard.scheduler.mark_dirty(&dirty, now_ms);
         dirty
     }
@@ -384,12 +391,12 @@ impl LiveQueryHub {
         seq: u64,
         schema_epoch: u64,
         maint_seq: u64,
-        slot: u16,
+        index_id: elmdb_engine::IndexId,
         key: &[u8],
         now_ms: u64,
     ) -> Vec<WatchId> {
         let mut guard = self.state.lock().expect("hub lock poisoned");
-        let dirty = guard.index.notify_subdb_write_at_maint(seq, schema_epoch, maint_seq, slot, key);
+        let dirty = guard.index.notify_subdb_write_at_maint(seq, schema_epoch, maint_seq, index_id, key);
         guard.scheduler.mark_dirty(&dirty, now_ms);
         dirty
     }
@@ -576,5 +583,54 @@ mod stage1c_hub_tests {
         assert_eq!(stats.latest_seq, 0);
         assert_eq!(stats.latest_maint_seq, 0);
         assert_eq!(hub.tick(200).due_ids, vec![wid]);
+    }
+
+    #[test]
+    fn stage2a_hub_notify_subdb_write_and_with_maint_route_by_index_id() {
+        use elmdb_query::QueryReadRecorder;
+
+        let schema = CompiledSchema::empty();
+        let hub = LiveQueryHub::new(1, schema.epoch, 8);
+        let w1 = hub.alloc_watch_id();
+        let w2 = hub.alloc_watch_id();
+        let id1 = elmdb_engine::IndexId(1);
+        let id2 = elmdb_engine::IndexId(2);
+        {
+            let mut guard = hub.state.lock().unwrap();
+            let mut rs1 = ReadSet::new();
+            rs1.record_subdb_range(id1, b"a", b"z");
+            let mut rs2 = ReadSet::new();
+            rs2.record_subdb_range(id2, b"a", b"z");
+            guard.scheduler.register(
+                w1,
+                WatchPolicy { mode: WatchMode::Declarative, min_gap_ms: 0, adaptive_multiplier: 1 },
+                10,
+                1,
+                true,
+                Some([1; 16]),
+            );
+            guard.scheduler.register(
+                w2,
+                WatchPolicy { mode: WatchMode::Declarative, min_gap_ms: 0, adaptive_multiplier: 1 },
+                10,
+                1,
+                true,
+                Some([2; 16]),
+            );
+            let _ = guard.index.register_after_read(w1, 1, schema.epoch, &rs1, &schema);
+            let _ = guard.index.register_after_read(w2, 1, schema.epoch, &rs2, &schema);
+        }
+        assert!(hub.watches_settled());
+        // `notify_subdb_write` (maint_seq 0 -> 1 at same commit seq=1) on `id1` key `b"m"` dirties ONLY `w1`!
+        assert_eq!(hub.notify_subdb_write(1, schema.epoch, id1, b"m", 20), vec![w1]);
+        assert_eq!(hub.tick(20).due_ids, vec![w1]);
+        // Out-of-range key `b"0"` (maint_seq 1 -> 2) dirties nothing.
+        assert!(hub.notify_subdb_write(1, schema.epoch, id1, b"0", 25).is_empty());
+        // `notify_subdb_write_with_maint` (maint_seq 2 -> 3) on `id2` key `b"m"` dirties ONLY `w2` and advances `latest_maint_seq`!
+        assert_eq!(hub.notify_subdb_write_with_maint(1, schema.epoch, 3, id2, b"m", 30), vec![w2]);
+        assert_eq!(hub.stats().latest_maint_seq, 3);
+        let mut due = hub.tick(30).due_ids;
+        due.sort_by_key(|w| w.0);
+        assert_eq!(due, vec![w1, w2]);
     }
 }

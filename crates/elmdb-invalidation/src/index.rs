@@ -488,9 +488,9 @@ struct WatchEntry {
 enum CommitRingPayload {
     Local(CommitDeltaSummary),
     CrossProc(CrossProcCommitSummary),
-    /// Direct sub-DB mutation outside `execute_batch` (e.g., `set_entity_embeddings` / background drain).
+    /// Direct index tree mutation outside `execute_batch` (e.g., `set_entity_embeddings` / background drain).
     SubDbWrite {
-        slot: u16,
+        index_id: IndexId,
         key: Vec<u8>,
     },
 }
@@ -539,8 +539,8 @@ pub struct InvalidationIndex {
     // Tier 1b sorted Top-K boundary watermarks per `(TypeId, FieldId)` for O(log W + k_matched) fanout.
     by_topk: FxHashMap<TypeId, FxHashMap<FieldId, TopKWatchIndex>>,
 
-    // Tier 2 deduplicated interval trees per `SubDbSlot`.
-    slot_arenas: FxHashMap<u16, SlotRangeArena>,
+    // Tier 2 deduplicated interval trees per `IndexId`.
+    slot_arenas: FxHashMap<IndexId, SlotRangeArena>,
 
     // Lock-free MVCC CommitRing (last `COMMIT_RING_CAP` entries) over three orthogonal logical clocks.
     latest_seq: u64,
@@ -678,7 +678,7 @@ impl InvalidationIndex {
         }
         let mut touched_slots = FxHashSet::default();
         for r in &entry.ranges {
-            touched_slots.insert(r.slot);
+            touched_slots.insert(r.index_id);
         }
         for slot in touched_slots {
             if let Some(arena) = self.slot_arenas.get_mut(&slot) {
@@ -783,7 +783,7 @@ impl InvalidationIndex {
             );
         }
         for r in &ranges {
-            self.slot_arenas.entry(r.slot).or_default().insert(owner_idx, watch_id, &r.low, &r.high);
+            self.slot_arenas.entry(r.index_id).or_default().insert(owner_idx, watch_id, &r.low, &r.high);
         }
 
         let entry = WatchEntry {
@@ -835,8 +835,8 @@ impl InvalidationIndex {
         // `(ring_dropped_seq_up_to + 1 ..= latest_seq)` and `(ring_dropped_maint_up_to + 1 ..= latest_maint_seq)`.
         for rec in &self.ring {
             match &rec.payload {
-                CommitRingPayload::SubDbWrite { slot, key } => {
-                    if rec.maint_seq > read_at_maint_seq && entry_matches_subdb_key(entry, *slot, key) {
+                CommitRingPayload::SubDbWrite { index_id, key } => {
+                    if rec.maint_seq > read_at_maint_seq && entry_matches_subdb_key(entry, *index_id, key) {
                         return true;
                     }
                 }
@@ -1080,7 +1080,7 @@ impl InvalidationIndex {
                                     }
                                 }
                             }
-                            if let Some(arena) = self.slot_arenas.get_mut(&def.slot) {
+                            if let Some(arena) = self.slot_arenas.get_mut(&def.id) {
                                 let key_bytes = value_index_stab_key(row, fields, delta.key);
                                 arena.stab_key(&key_bytes, &mut self.scratch_touched, &mut out);
                             }
@@ -1091,7 +1091,7 @@ impl InvalidationIndex {
                     if !summary.touched_types.contains(def.type_id) {
                         continue;
                     }
-                    let Some(arena) = self.slot_arenas.get_mut(&def.slot) else { continue };
+                    let Some(arena) = self.slot_arenas.get_mut(&def.id) else { continue };
                     for delta in &summary.entity_deltas {
                         if delta.type_id != def.type_id {
                             continue;
@@ -1114,7 +1114,7 @@ impl InvalidationIndex {
                     if !summary.touched_types.contains(def.type_id) {
                         continue;
                     }
-                    let Some(arena) = self.slot_arenas.get(&def.slot) else { continue };
+                    let Some(arena) = self.slot_arenas.get(&def.id) else { continue };
                     let touched = summary.entity_deltas.iter().any(|d| {
                         d.type_id == def.type_id
                             && (d.liveness_changed || fields.iter().any(|(f, _)| d.changed_fields.contains(*f)))
@@ -1128,7 +1128,7 @@ impl InvalidationIndex {
                     if !summary.touched_types.contains(def.type_id) {
                         continue;
                     }
-                    let Some(arena) = self.slot_arenas.get(&def.slot) else { continue };
+                    let Some(arena) = self.slot_arenas.get(&def.id) else { continue };
                     let touched = summary.entity_deltas.iter().any(|d| {
                         d.type_id == def.type_id
                             && (d.liveness_changed || fields.iter().any(|f| d.changed_fields.contains(*f)))
@@ -1139,7 +1139,7 @@ impl InvalidationIndex {
                     }
                 }
                 IndexKind::Rank { relations, .. } => {
-                    let Some(arena) = self.slot_arenas.get(&def.slot) else { continue };
+                    let Some(arena) = self.slot_arenas.get(&def.id) else { continue };
                     let entity_touched =
                         summary.entity_deltas.iter().any(|d| d.type_id == def.type_id && d.liveness_changed);
                     let edge_touched =
@@ -1155,9 +1155,9 @@ impl InvalidationIndex {
         out
     }
 
-    /// Notifies a direct sub-DB write outside `execute_batch` (e.g., `set_entity_embeddings` or background vector/rank drain).
-    pub fn notify_subdb_write(&mut self, seq: u64, schema_epoch: u64, slot: u16, key: &[u8]) -> Vec<WatchId> {
-        self.notify_subdb_write_at_maint(seq, schema_epoch, 0, slot, key)
+    /// Notifies a direct index tree write outside `execute_batch` (e.g., `set_entity_embeddings` or background vector/rank drain).
+    pub fn notify_subdb_write(&mut self, seq: u64, schema_epoch: u64, index_id: IndexId, key: &[u8]) -> Vec<WatchId> {
+        self.notify_subdb_write_at_maint(seq, schema_epoch, 0, index_id, key)
     }
 
     pub fn notify_subdb_write_at_maint(
@@ -1165,7 +1165,7 @@ impl InvalidationIndex {
         seq: u64,
         schema_epoch: u64,
         maint_seq: u64,
-        slot: u16,
+        index_id: IndexId,
         key: &[u8],
     ) -> Vec<WatchId> {
         let prev_seq = self.latest_seq;
@@ -1186,10 +1186,10 @@ impl InvalidationIndex {
             self.record_full_invalidation(seq, effective_maint, schema_epoch);
             return self.all_watch_ids();
         }
-        self.push_ring(seq, effective_maint, 1, CommitRingPayload::SubDbWrite { slot, key: key.to_vec() });
+        self.push_ring(seq, effective_maint, 1, CommitRingPayload::SubDbWrite { index_id, key: key.to_vec() });
 
         let mut out = Vec::new();
-        if let Some(arena) = self.slot_arenas.get_mut(&slot) {
+        if let Some(arena) = self.slot_arenas.get_mut(&index_id) {
             self.scratch_touched.reset(self.next_owner_idx as usize);
             arena.stab_key(key, &mut self.scratch_touched, &mut out);
         }
@@ -1394,7 +1394,7 @@ impl InvalidationIndex {
                         }
                     }
                 }
-                if let Some(arena) = self.slot_arenas.get(&def.slot) {
+                if let Some(arena) = self.slot_arenas.get(&def.id) {
                     arena.stab_all(&mut self.scratch_touched, &mut out);
                 }
             }
@@ -1448,7 +1448,7 @@ impl InvalidationIndex {
             for def in &schema.indexes {
                 if let IndexKind::Rank { relations, .. } = &def.kind
                     && (relations.is_empty() || cp.touched_rel_kinds.iter().any(|rk| relations.contains(rk)))
-                    && let Some(arena) = self.slot_arenas.get(&def.slot)
+                    && let Some(arena) = self.slot_arenas.get(&def.id)
                 {
                     arena.stab_all(&mut self.scratch_touched, &mut out);
                 }
@@ -1542,8 +1542,8 @@ fn range_overlaps_tag(r: &CoalescedRange, tag: u8) -> bool {
     true
 }
 
-fn entry_matches_subdb_key(entry: &WatchEntry, slot: u16, key: &[u8]) -> bool {
-    entry.ranges.iter().any(|r| r.slot == slot && range_contains_key(r, key))
+fn entry_matches_subdb_key(entry: &WatchEntry, index_id: IndexId, key: &[u8]) -> bool {
+    entry.ranges.iter().any(|r| r.index_id == index_id && range_contains_key(r, key))
 }
 
 fn entry_matches_local_commit(entry: &WatchEntry, schema: &CompiledSchema, summary: &CommitDeltaSummary) -> bool {
@@ -1615,7 +1615,7 @@ fn entry_matches_local_commit(entry: &WatchEntry, schema: &CompiledSchema, summa
                             }
                         }
                         let kb = value_index_stab_key(row, fields, delta.key);
-                        if entry.ranges.iter().any(|r| r.slot == def.slot && range_contains_key(r, &kb)) {
+                        if entry.ranges.iter().any(|r| r.index_id == def.id && range_contains_key(r, &kb)) {
                             return true;
                         }
                     }
@@ -1636,7 +1636,7 @@ fn entry_matches_local_commit(entry: &WatchEntry, schema: &CompiledSchema, summa
                         let Some(row) = row_opt else { continue };
                         let tag =
                             if matches!(row.fields.get(field), Some(CanonicalValue::String(_))) { 0x01 } else { 0x02 };
-                        if entry.ranges.iter().any(|r| r.slot == def.slot && range_overlaps_tag(r, tag)) {
+                        if entry.ranges.iter().any(|r| r.index_id == def.id && range_overlaps_tag(r, tag)) {
                             return true;
                         }
                     }
@@ -1648,7 +1648,7 @@ fn entry_matches_local_commit(entry: &WatchEntry, schema: &CompiledSchema, summa
                         d.type_id == def.type_id
                             && (d.liveness_changed || fields.iter().any(|(f, _)| d.changed_fields.contains(*f)))
                     })
-                    && entry.ranges.iter().any(|r| r.slot == def.slot)
+                    && entry.ranges.iter().any(|r| r.index_id == def.id)
                 {
                     return true;
                 }
@@ -1659,7 +1659,7 @@ fn entry_matches_local_commit(entry: &WatchEntry, schema: &CompiledSchema, summa
                         d.type_id == def.type_id
                             && (d.liveness_changed || fields.iter().any(|f| d.changed_fields.contains(*f)))
                     })
-                    && entry.ranges.iter().any(|r| r.slot == def.slot)
+                    && entry.ranges.iter().any(|r| r.index_id == def.id)
                 {
                     return true;
                 }
@@ -1667,7 +1667,7 @@ fn entry_matches_local_commit(entry: &WatchEntry, schema: &CompiledSchema, summa
             IndexKind::Rank { relations, .. } => {
                 let touched = summary.entity_deltas.iter().any(|d| d.type_id == def.type_id && d.liveness_changed)
                     || summary.edge_deltas.iter().any(|e| relations.is_empty() || relations.contains(&e.kind));
-                if touched && entry.ranges.iter().any(|r| r.slot == def.slot) {
+                if touched && entry.ranges.iter().any(|r| r.index_id == def.id) {
                     return true;
                 }
             }
@@ -1713,7 +1713,7 @@ fn entry_matches_cross_proc(entry: &WatchEntry, schema: &CompiledSchema, cp: &Cr
             if entry.indexed_eqs.iter().any(|(id, _)| *id == def.id) {
                 return true;
             }
-            if entry.ranges.iter().any(|r| r.slot == def.slot) {
+            if entry.ranges.iter().any(|r| r.index_id == def.id) {
                 return true;
             }
         }
@@ -1725,13 +1725,11 @@ fn entry_matches_cross_proc(entry: &WatchEntry, schema: &CompiledSchema, cp: &Cr
 mod ring_budget_tests {
     use elmdb_engine::{EntityDelta, FieldMask, PackedEdge, RawSchema, RelKey, TypeMask};
     use elmdb_query::QueryReadRecorder;
-    use elmdb_storage::SubDbPool;
 
     use super::*;
 
     fn empty_schema() -> CompiledSchema {
-        let mut pool = SubDbPool::default();
-        CompiledSchema::compile(&RawSchema::default(), None, &mut pool).unwrap().0
+        CompiledSchema::compile(&RawSchema::default(), None).unwrap().0
     }
 
     fn commit_with_deltas(seq: u64, schema_epoch: u64, entities: usize, edges: usize) -> CommitDeltaSummary {
@@ -1817,7 +1815,7 @@ mod ring_budget_tests {
         let mut idx = InvalidationIndex::new(0, epoch);
 
         // First entry is a SubDbWrite (maint_seq = 1), followed by COMMIT_RING_CAP - 1 single-delta commits.
-        idx.notify_subdb_write_at_maint(0, epoch, 1, 7, b"k1");
+        idx.notify_subdb_write_at_maint(0, epoch, 1, IndexId(7), b"k1");
         for seq in 1..(COMMIT_RING_CAP as u64) {
             idx.notify_commit(&schema, &commit_with_deltas(seq, epoch, 1, 0));
         }
@@ -2006,7 +2004,7 @@ mod ring_budget_tests {
             let mut want: Vec<WatchId> = expected_intervals
                 .iter()
                 .filter(|(_, _, lo, hi)| {
-                    range_overlaps_tag(&CoalescedRange { slot: 0, low: lo.clone(), high: hi.clone() }, tag)
+                    range_overlaps_tag(&CoalescedRange { index_id: IndexId(0), low: lo.clone(), high: hi.clone() }, tag)
                 })
                 .map(|(_, w, _, _)| *w)
                 .collect();
@@ -2028,8 +2026,7 @@ mod ring_budget_tests {
         let mut types = BTreeMap::new();
         types.insert("Item".into(), RawType { fields, ..Default::default() });
         let raw = RawSchema { types, relations: BTreeMap::new() };
-        let mut pool = SubDbPool::default();
-        let (schema, _) = CompiledSchema::compile(&raw, None, &mut pool).unwrap();
+        let (schema, _) = CompiledSchema::compile(&raw, None).unwrap();
         let td = schema.type_by_name("Item").unwrap();
         let tid = td.id;
         let f_seq = td.field_by_name("seq").unwrap().id;
@@ -2534,7 +2531,6 @@ mod ring_budget_tests {
     #[test]
     fn stack4_apply_cross_process_snapshot_reconciles_stale_overlapping_and_epoch_advance() {
         use elmdb_engine::CrossProcCommitSummary;
-        use elmdb_storage::SubDbPool;
         use std::collections::BTreeMap;
 
         let mut fields = BTreeMap::new();
@@ -2544,13 +2540,9 @@ mod ring_budget_tests {
         );
         let mut types = BTreeMap::new();
         types.insert("N".into(), elmdb_engine::RawType { fields, indexes: BTreeMap::new(), ..Default::default() });
-        let mut pool = SubDbPool::default();
-        let (schema1, _) = elmdb_engine::CompiledSchema::compile(
-            &elmdb_engine::RawSchema { types, relations: BTreeMap::new() },
-            None,
-            &mut pool,
-        )
-        .unwrap();
+        let (schema1, _) =
+            elmdb_engine::CompiledSchema::compile(&elmdb_engine::RawSchema { types, relations: BTreeMap::new() }, None)
+                .unwrap();
         let mut schema2 = schema1.clone();
         schema2.epoch = schema1.epoch + 1;
         let mut schema3 = schema1.clone();
@@ -2758,15 +2750,13 @@ mod ring_budget_tests {
         use std::collections::BTreeMap;
 
         use elmdb_engine::{EntityDelta, FieldMask, RawField, RawFieldKind, RawSchema, RawType, TypeMask};
-        use elmdb_storage::SubDbPool;
 
         let mut fields = BTreeMap::new();
         fields.insert("title".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
         let mut types = BTreeMap::new();
         types.insert("Note".into(), RawType { fields, ..Default::default() });
         let raw = RawSchema { types, relations: BTreeMap::new() };
-        let mut pool = SubDbPool::default();
-        let (mut schema, _) = CompiledSchema::compile(&raw, None, &mut pool).unwrap();
+        let (mut schema, _) = CompiledSchema::compile(&raw, None).unwrap();
         schema.epoch = 5;
         let note_tid = schema.type_by_name("Note").unwrap().id;
         let mut touched_types = TypeMask::default();
@@ -2859,5 +2849,422 @@ mod ring_budget_tests {
             edge_deltas: Vec::new(),
         };
         assert_eq!(idx.notify_commit(&schema_v2, &s4), vec![WatchId(1)]);
+    }
+
+    #[test]
+    fn stage2a_index_id_commit_ring_replay_and_cross_proc() {
+        use std::collections::BTreeMap;
+
+        use elmdb_engine::{
+            PackedRow, RawEndpoint, RawField, RawFieldKind, RawIndex, RawIndexKind, RawRelation, RawSchema, RawType,
+            RowHeader,
+        };
+        use elmdb_wire::CanonicalValue;
+
+        let str_field = || RawField { kind: RawFieldKind::String, optional: false, nullable: false };
+        let mut note_fields = BTreeMap::new();
+        for name in ["status", "title", "body", "tag", "vec"] {
+            note_fields.insert(name.into(), str_field());
+        }
+        let mut note_indexes = BTreeMap::new();
+        note_indexes.insert(
+            "val_status".into(),
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["status".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: Vec::new(),
+                    preview_field: None,
+                },
+            },
+        );
+        note_indexes.insert(
+            "ord_title".into(),
+            RawIndex { kind: RawIndexKind::Order { field: "title".into(), locale: "en".into(), store_ext_id: true } },
+        );
+        note_indexes
+            .insert("txt_body".into(), RawIndex { kind: RawIndexKind::Text { fields: vec![("body".into(), 1)] } });
+        note_indexes.insert("tri_tag".into(), RawIndex { kind: RawIndexKind::Trigram { fields: vec!["tag".into()] } });
+        note_indexes.insert(
+            "vec_idx".into(),
+            RawIndex { kind: RawIndexKind::Vector { fields: vec!["vec".into()], dims: 2, quantization: "sq8".into() } },
+        );
+        note_indexes.insert(
+            "rank_idx".into(),
+            RawIndex { kind: RawIndexKind::Rank { relations: vec!["LINK".into()], weighted: false } },
+        );
+
+        let mut other_fields = BTreeMap::new();
+        other_fields.insert("k".into(), str_field());
+        let mut other_indexes = BTreeMap::new();
+        other_indexes.insert(
+            "other_val".into(),
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["k".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: Vec::new(),
+                    preview_field: None,
+                },
+            },
+        );
+
+        let mut types = BTreeMap::new();
+        types.insert("Note".into(), RawType { fields: note_fields, indexes: note_indexes, ..Default::default() });
+        types.insert("Other".into(), RawType { fields: other_fields, indexes: other_indexes, ..Default::default() });
+        let mut relations = BTreeMap::new();
+        relations.insert(
+            "LINK".into(),
+            RawRelation {
+                endpoints: vec![RawEndpoint { source: "Note".into(), target: "Note".into() }],
+                ..Default::default()
+            },
+        );
+        let raw = RawSchema { types, relations };
+        let (schema, _) = CompiledSchema::compile(&raw, None).unwrap();
+        let note_tid = schema.type_by_name("Note").unwrap().id;
+        let other_tid = schema.type_by_name("Other").unwrap().id;
+        let note_tdef = schema.type_by_id(note_tid).unwrap();
+        let f_status = note_tdef.field_by_name("status").unwrap().id;
+        let f_title = note_tdef.field_by_name("title").unwrap().id;
+        let f_body = note_tdef.field_by_name("body").unwrap().id;
+        let f_tag = note_tdef.field_by_name("tag").unwrap().id;
+        let f_vec = note_tdef.field_by_name("vec").unwrap().id;
+        let link_rk = schema.relation_by_name("LINK").unwrap().id;
+
+        let idx_by_name = |name: &str| schema.indexes.iter().find(|i| i.name == name).unwrap().id;
+        let id_val = idx_by_name("val_status");
+        let id_ord = idx_by_name("ord_title");
+        let id_txt = idx_by_name("txt_body");
+        let id_tri = idx_by_name("tri_tag");
+        let id_vec = idx_by_name("vec_idx");
+        let id_rank = idx_by_name("rank_idx");
+        let id_other = idx_by_name("other_val");
+
+        let mk_row = |fid, val: CanonicalValue| {
+            let mut fields = std::collections::BTreeMap::new();
+            fields.insert(fid, val);
+            PackedRow {
+                header: RowHeader::new(note_tid, 1, "n1".into(), 1, 0, 0, 0),
+                fields,
+                extra: std::collections::BTreeMap::new(),
+            }
+        };
+
+        let mut note_mask = TypeMask::empty();
+        note_mask.insert(note_tid);
+
+        let range_rs = |index_id, lo: &[u8], hi: &[u8]| {
+            let mut rs = ReadSet::new();
+            rs.record_subdb_range(index_id, lo, hi);
+            rs
+        };
+
+        // Helper: feed one commit at seq=2 into a fresh `InvalidationIndex`, then call `register_after_read`
+        // at `read_seq=1` so the commit MUST be replayed via `entry_matches_commit` / `entry_matches_cross_proc`!
+        let replay_matches = |commit: CommitDeltaSummary, rs: &crate::ReadSet| -> bool {
+            let mut idx = InvalidationIndex::new(1, schema.epoch);
+            let _ = idx.notify_commit(&schema, &commit);
+            let (stale, _) = idx.register_after_read(WatchId(1), 1, schema.epoch, rs, &schema);
+            stale
+        };
+
+        // 1. Order index: tag 0x01 matches [0x01, 0x02), mismatches [0x02, 0x03) and mismatches id_other!
+        let mut fm_title = FieldMask::empty();
+        fm_title.insert(f_title);
+        let ord_commit = CommitDeltaSummary {
+            seq: 2,
+            prev_seq: 1,
+            maint_seq: 0,
+            schema_epoch: schema.epoch,
+            touched_types: note_mask.clone(),
+            touched_rel_kinds: Vec::new(),
+            entity_deltas: vec![EntityDelta {
+                key: EntityKey(1),
+                type_id: note_tid,
+                before: None,
+                after: Some(mk_row(f_title, CanonicalValue::String("alpha".into()))),
+                changed_fields: fm_title,
+                liveness_changed: false,
+            }],
+            edge_deltas: Vec::new(),
+        };
+        assert!(replay_matches(ord_commit.clone(), &range_rs(id_ord, &[0x01], &[0x02])));
+        assert!(!replay_matches(ord_commit.clone(), &range_rs(id_ord, &[0x02], &[0x03])));
+        assert!(!replay_matches(ord_commit, &range_rs(id_other, &[0x01], &[0x02])));
+
+        // 2. Text index: matches `id_txt`, does NOT match `id_other`!
+        let mut fm_body = FieldMask::empty();
+        fm_body.insert(f_body);
+        let txt_commit = CommitDeltaSummary {
+            seq: 2,
+            prev_seq: 1,
+            maint_seq: 0,
+            schema_epoch: schema.epoch,
+            touched_types: note_mask.clone(),
+            touched_rel_kinds: Vec::new(),
+            entity_deltas: vec![EntityDelta {
+                key: EntityKey(1),
+                type_id: note_tid,
+                before: None,
+                after: Some(mk_row(f_body, CanonicalValue::String("hello world".into()))),
+                changed_fields: fm_body,
+                liveness_changed: false,
+            }],
+            edge_deltas: Vec::new(),
+        };
+        assert!(replay_matches(txt_commit.clone(), &range_rs(id_txt, &[0x00], &[0xFF])));
+        assert!(!replay_matches(txt_commit, &range_rs(id_other, &[0x00], &[0xFF])));
+
+        // 3. Trigram & Vector indexes: match their own `IndexId`, NOT `id_other`!
+        let mut fm_tag = FieldMask::empty();
+        fm_tag.insert(f_tag);
+        let tri_commit = CommitDeltaSummary {
+            seq: 2,
+            prev_seq: 1,
+            maint_seq: 0,
+            schema_epoch: schema.epoch,
+            touched_types: note_mask.clone(),
+            touched_rel_kinds: Vec::new(),
+            entity_deltas: vec![EntityDelta {
+                key: EntityKey(1),
+                type_id: note_tid,
+                before: None,
+                after: Some(mk_row(f_tag, CanonicalValue::String("rust".into()))),
+                changed_fields: fm_tag,
+                liveness_changed: false,
+            }],
+            edge_deltas: Vec::new(),
+        };
+        assert!(replay_matches(tri_commit.clone(), &range_rs(id_tri, &[0x00], &[0xFF])));
+        assert!(!replay_matches(tri_commit, &range_rs(id_other, &[0x00], &[0xFF])));
+
+        let mut fm_vec = FieldMask::empty();
+        fm_vec.insert(f_vec);
+        let vec_commit = CommitDeltaSummary {
+            seq: 2,
+            prev_seq: 1,
+            maint_seq: 0,
+            schema_epoch: schema.epoch,
+            touched_types: note_mask.clone(),
+            touched_rel_kinds: Vec::new(),
+            entity_deltas: vec![EntityDelta {
+                key: EntityKey(1),
+                type_id: note_tid,
+                before: None,
+                after: None,
+                changed_fields: fm_vec,
+                liveness_changed: false,
+            }],
+            edge_deltas: Vec::new(),
+        };
+        assert!(replay_matches(vec_commit.clone(), &range_rs(id_vec, &[0x00], &[0xFF])));
+        assert!(!replay_matches(vec_commit, &range_rs(id_other, &[0x00], &[0xFF])));
+
+        // 4. Rank index: edge delta on `LINK` matches `id_rank`, NOT `id_other`!
+        let rank_commit = CommitDeltaSummary {
+            seq: 2,
+            prev_seq: 1,
+            maint_seq: 0,
+            schema_epoch: schema.epoch,
+            touched_types: TypeMask::empty(),
+            touched_rel_kinds: vec![link_rk],
+            entity_deltas: Vec::new(),
+            edge_deltas: vec![EdgeDelta {
+                key: RelKey(1),
+                kind: link_rk,
+                before: None,
+                after: Some(PackedEdge {
+                    key: RelKey(1),
+                    kind: link_rk,
+                    src: EntityKey(1),
+                    dst: EntityKey(2),
+                    weight: 1.0,
+                    created_at_ms: 0,
+                    info: None,
+                }),
+            }],
+        };
+        assert!(replay_matches(rank_commit.clone(), &range_rs(id_rank, &[0x00], &[0xFF])));
+        assert!(!replay_matches(rank_commit, &range_rs(id_other, &[0x00], &[0xFF])));
+
+        // 5. Value index (direct + replay) & CrossProc summary replay: matches `id_val` range/eq, NOT `id_other`!
+        let mut fm_status = FieldMask::empty();
+        fm_status.insert(f_status);
+        let val_commit = CommitDeltaSummary {
+            seq: 2,
+            prev_seq: 1,
+            maint_seq: 0,
+            schema_epoch: schema.epoch,
+            touched_types: note_mask.clone(),
+            touched_rel_kinds: Vec::new(),
+            entity_deltas: vec![EntityDelta {
+                key: EntityKey(1),
+                type_id: note_tid,
+                before: None,
+                after: Some(mk_row(f_status, CanonicalValue::String("open".into()))),
+                changed_fields: fm_status,
+                liveness_changed: false,
+            }],
+            edge_deltas: Vec::new(),
+        };
+        let h_open = hash_canonical_value(&CanonicalValue::String("open".into()));
+        let mut eq_rs = ReadSet::new();
+        eq_rs.record_indexed_eq(id_val, h_open);
+        assert!(replay_matches(val_commit.clone(), &eq_rs));
+        assert!(replay_matches(val_commit.clone(), &range_rs(id_val, &[0x00], &[0xFF])));
+        assert!(!replay_matches(val_commit, &range_rs(id_other, &[0x00], &[0xFF])));
+
+        // CrossProc replay (`entry_matches_cross_proc`): Note touched -> matches `id_val` range, NOT `id_other`!
+        let cp = elmdb_engine::CrossProcCommitSummary {
+            seq: 2,
+            prev_seq: 1,
+            schema_epoch: schema.epoch,
+            touched_types: vec![note_tid],
+            touched_rel_kinds: Vec::new(),
+            touched_entities: None,
+        };
+        let mut idx_cp = InvalidationIndex::new(1, schema.epoch);
+        let _ = idx_cp.apply_cross_process_snapshot(&schema, 2, 0, Some(vec![cp]));
+        assert!(
+            idx_cp.register_after_read(WatchId(1), 1, schema.epoch, &range_rs(id_val, &[0x00], &[0xFF]), &schema).0
+        );
+        assert!(
+            !idx_cp.register_after_read(WatchId(2), 1, schema.epoch, &range_rs(id_other, &[0x00], &[0xFF]), &schema).0,
+            "CrossProc touching Note must NOT invalidate Other index range"
+        );
+        // CrossProc touching `other_tid` matches `id_other`!
+        let cp_other = elmdb_engine::CrossProcCommitSummary {
+            seq: 3,
+            prev_seq: 2,
+            schema_epoch: schema.epoch,
+            touched_types: vec![other_tid],
+            touched_rel_kinds: Vec::new(),
+            touched_entities: None,
+        };
+        let _ = idx_cp.apply_cross_process_snapshot(&schema, 3, 0, Some(vec![cp_other]));
+        assert!(
+            idx_cp.register_after_read(WatchId(3), 2, schema.epoch, &range_rs(id_other, &[0x00], &[0xFF]), &schema).0
+        );
+
+        // 6. SubDbWrite CommitRing replay (`maint_seq > read_at_maint_seq` + `entry_matches_subdb_key`):
+        //    kills all 8 mutants at `index.rs:839` and `index.rs:1546`!
+        let mut idx_sub = InvalidationIndex::new_with_maint_seq(1, schema.epoch, 5);
+        let _ = idx_sub.notify_subdb_write_at_maint(1, schema.epoch, 6, id_vec, &[0x01, 0x05]);
+        assert!(
+            idx_sub
+                .register_after_read_with_maint(
+                    WatchId(10),
+                    1,
+                    5,
+                    schema.epoch,
+                    &range_rs(id_vec, &[0x01], &[0x02]),
+                    &schema
+                )
+                .0,
+            "maint=5 < 6 with matching id_vec & range must be stale"
+        );
+        assert!(
+            !idx_sub
+                .register_after_read_with_maint(
+                    WatchId(11),
+                    1,
+                    6,
+                    schema.epoch,
+                    &range_rs(id_vec, &[0x01], &[0x02]),
+                    &schema
+                )
+                .0,
+            "maint=6 == 6 already saw SubDbWrite, must NOT be stale"
+        );
+        assert!(
+            !idx_sub
+                .register_after_read_with_maint(
+                    WatchId(12),
+                    1,
+                    5,
+                    schema.epoch,
+                    &range_rs(id_vec, &[0x02], &[0x03]),
+                    &schema
+                )
+                .0,
+            "non-overlapping range on id_vec must NOT be stale"
+        );
+        assert!(
+            !idx_sub
+                .register_after_read_with_maint(
+                    WatchId(13),
+                    1,
+                    5,
+                    schema.epoch,
+                    &range_rs(id_other, &[0x01], &[0x02]),
+                    &schema
+                )
+                .0,
+            "different index_id (id_other != id_vec) must NOT be stale"
+        );
+    }
+
+    #[test]
+    fn cross_proc_summary_invalidates_matching_rank_index_only() {
+        use std::collections::BTreeMap;
+
+        use elmdb_engine::{RawEndpoint, RawIndex, RawIndexKind, RawRelation, RawSchema, RawType};
+
+        let mut note_indexes = BTreeMap::new();
+        note_indexes.insert(
+            "rank_link".into(),
+            RawIndex { kind: RawIndexKind::Rank { relations: vec!["LINK".into()], weighted: false } },
+        );
+        note_indexes.insert(
+            "rank_other".into(),
+            RawIndex { kind: RawIndexKind::Rank { relations: vec!["OTHER".into()], weighted: false } },
+        );
+        let mut types = BTreeMap::new();
+        types.insert("Note".into(), RawType { fields: BTreeMap::new(), indexes: note_indexes, ..Default::default() });
+        let mut relations = BTreeMap::new();
+        relations.insert(
+            "LINK".into(),
+            RawRelation {
+                endpoints: vec![RawEndpoint { source: "Note".into(), target: "Note".into() }],
+                ..Default::default()
+            },
+        );
+        relations.insert(
+            "OTHER".into(),
+            RawRelation {
+                endpoints: vec![RawEndpoint { source: "Note".into(), target: "Note".into() }],
+                ..Default::default()
+            },
+        );
+        let (schema, _) = CompiledSchema::compile(&RawSchema { types, relations }, None).unwrap();
+        let link_rk = schema.relation_by_name("LINK").unwrap().id;
+        let id_link = schema.indexes.iter().find(|i| i.name == "rank_link").unwrap().id;
+        let id_other = schema.indexes.iter().find(|i| i.name == "rank_other").unwrap().id;
+
+        let mut idx = InvalidationIndex::new(1, schema.epoch);
+        for (wid, index_id) in [(WatchId(1), id_link), (WatchId(2), id_other)] {
+            let mut rs = ReadSet::new();
+            rs.record_subdb_range(index_id, &[0x00], &[0xFF]);
+            let (stale, _) = idx.register_after_read(wid, 1, schema.epoch, &rs, &schema);
+            assert!(!stale);
+        }
+
+        let cp = elmdb_engine::CrossProcCommitSummary {
+            seq: 2,
+            prev_seq: 1,
+            schema_epoch: schema.epoch,
+            touched_types: Vec::new(),
+            touched_rel_kinds: vec![link_rk],
+            touched_entities: None,
+        };
+        let invalidated = idx.apply_cross_process_snapshot(&schema, 2, 0, Some(vec![cp]));
+        assert_eq!(
+            invalidated,
+            vec![WatchId(1)],
+            "LINK-specific rank index must be invalidated when LINK changes, and OTHER must not"
+        );
     }
 }

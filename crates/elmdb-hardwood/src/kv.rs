@@ -19,7 +19,7 @@ use crate::cursors::{DumpCursorEntry, StoredCursorValue, list_cursors_for_dump_s
 use crate::error::HardwoodError;
 use crate::feed::{ChangedEntities, ChangedPosition, changed_since_snap};
 use crate::layout::{PRIMARY_TREES, seq_to_u64, validate_tree_name};
-use crate::replace::register_dynamic_trees_tx;
+use crate::replace::{register_dynamic_trees_tx, unregister_dynamic_trees_tx};
 use crate::store::HardwoodStore;
 
 /// Initial prefetch on `seek_ge` / direction reversal (minimizes wasted rows on single-step seeks
@@ -969,11 +969,23 @@ impl KvMut for HardwoodWriteTxn<'_, '_> {
 
     fn truncate(&mut self, db: SubDbHandle) -> Result<(), StorageError> {
         let (tree, _) = self.resolve_arc(db)?;
-        // O(1) zero-page-read range clear in hardwood that preserves the tree's `made()` catalog entry
-        // (matching LMDB `mdb_drop(..., 0)` semantics).
+        // O(1) zero-page-read range clear in hardwood that preserves the tree's `made()` catalog entry.
         let all = (Bound::Unbounded, Bound::Unbounded);
         let _ = self.tx.get_mut().delete_range(&tree, &all).map_err(|e| StorageError::from(HardwoodError::from(e)))?;
         Ok(())
+    }
+
+    fn drop_subdb(&mut self, name: &str) -> Result<bool, StorageError> {
+        validate_tree_name(name.as_bytes()).map_err(StorageError::from)?;
+        let tx = self.tx.get_mut();
+        tx.unit(|sub_tx| -> Result<bool, UnitErrAdapter<HardwoodError>> {
+            let dropped = sub_tx.drop_tree(name.as_bytes())?;
+            if !PRIMARY_TREES.contains(&name.as_bytes()) {
+                unregister_dynamic_trees_tx(sub_tx, &[name.as_bytes()]).map_err(UnitErrAdapter)?;
+            }
+            Ok(dropped)
+        })
+        .map_err(|e| StorageError::from(e.0))
     }
 
     fn delete_range(&mut self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, StorageError> {

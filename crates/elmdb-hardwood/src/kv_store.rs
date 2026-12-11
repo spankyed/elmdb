@@ -480,6 +480,10 @@ enum WriteCmd {
         db: SubDbHandle,
         reply: ReplyTx<Result<(), StorageError>>,
     },
+    DropSubDb {
+        name: String,
+        reply: ReplyTx<Result<bool, StorageError>>,
+    },
     DeleteRange {
         db: SubDbHandle,
         start: Bound<Vec<u8>>,
@@ -883,6 +887,13 @@ fn run_write_loop(
                 let ov = std::mem::take(overlay);
                 let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
                 let res = txn.truncate(db);
+                *overlay = txn.into_overlay();
+                reply.send(res);
+            }
+            WriteCmd::DropSubDb { name, reply } => {
+                let ov = std::mem::take(overlay);
+                let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.drop_subdb(&name);
                 *overlay = txn.into_overlay();
                 reply.send(res);
             }
@@ -1443,6 +1454,16 @@ fn run_lazy_unit_loop(
                     let owned_ov = std::mem::take(ov);
                     let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, owned_ov, cseq);
                     let out = txn.truncate(db);
+                    *ov = txn.into_overlay();
+                    out
+                });
+                reply.send(res);
+            }
+            WriteCmd::DropSubDb { name, reply } => {
+                let res = state.run_write_storage(|tx, ov, cseq| {
+                    let owned_ov = std::mem::take(ov);
+                    let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, owned_ov, cseq);
+                    let out = txn.drop_subdb(&name);
                     *ov = txn.into_overlay();
                     out
                 });
@@ -3401,6 +3422,10 @@ impl KvMut for HardwoodActorWriteTxn {
         KvWrite::truncate(self, db)
     }
 
+    fn drop_subdb(&mut self, name: &str) -> Result<bool, StorageError> {
+        KvWrite::drop_subdb(self, name)
+    }
+
     fn delete_range(&mut self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, StorageError> {
         KvWrite::delete_range(self, db, start, end)
     }
@@ -3432,6 +3457,11 @@ impl KvWrite for HardwoodActorWriteTxn {
     fn truncate(&mut self, db: SubDbHandle) -> Result<(), StorageError> {
         self.ensure_write_upgraded()?;
         self.unit_queue.call(|reply| WriteCmd::Truncate { db, reply })?
+    }
+
+    fn drop_subdb(&mut self, name: &str) -> Result<bool, StorageError> {
+        self.ensure_write_upgraded()?;
+        self.unit_queue.call(|reply| WriteCmd::DropSubDb { name: name.to_owned(), reply })?
     }
 
     fn delete_range(&mut self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, StorageError> {
@@ -4568,5 +4598,104 @@ mod queue_unit_tests {
         let desync_err = raw_hw.read(crate::cursors::list_cursors_for_dump_snap).unwrap_err();
         assert!(matches!(desync_err, HardwoodError::Corrupted(_)), "expected Corrupted, got {desync_err:?}");
         raw_hw.close();
+    }
+
+    #[test]
+    fn stage2a_drop_subdb_drops_tree_and_unregisters_dynamic_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HardwoodKvStore::open(dir.path(), false).unwrap();
+        let (gate, _) = elmdb_storage::DurabilityGate::open(
+            store,
+            elmdb_storage::OsVfs::new(),
+            dir.path(),
+            elmdb_storage::DurabilityMode::Unsafe,
+        )
+        .unwrap();
+        let gate = std::sync::Arc::new(gate);
+
+        // 1. Create dynamic index tree via `open_subdb` and populate it.
+        {
+            let mut u = gate.begin_write_owned().unwrap();
+            let h = u.open_subdb("idx/42/0", DbFlags::DEFAULT).unwrap();
+            u.put(h, b"k", b"v").unwrap();
+            u.commit().unwrap();
+        }
+        // Verify tree exists and is listed in META_TREE_MANIFEST.
+        {
+            let ro = gate.begin_read().unwrap();
+            let h = ro.open_subdb_existing("idx/42/0", DbFlags::DEFAULT).unwrap().expect("tree exists");
+            assert_eq!(ro.get(h, b"k").unwrap().as_deref(), Some(b"v".as_slice()));
+            let meta = ro.open_subdb_existing("meta", DbFlags::DEFAULT).unwrap().unwrap();
+            let manifest = crate::layout::decode_tree_manifest(
+                ro.get(meta, crate::layout::META_TREE_MANIFEST).unwrap().unwrap().as_ref(),
+            )
+            .unwrap();
+            assert!(manifest.contains(&b"idx/42/0".to_vec()));
+        }
+
+        // 2. Drop the dynamic tree via `KvMut::drop_subdb` / `GatedWriteTxn::drop_subdb` (Owned path)
+        //    AND via `gate.begin_write()` (Borrowed / `run_write_loop` path).
+        {
+            let mut u = gate.begin_write_owned().unwrap();
+            assert!(elmdb_storage::KvMut::drop_subdb(&mut u, "idx/42/0").unwrap());
+            assert!(!u.drop_subdb("idx/42/0").unwrap());
+            assert!(!u.drop_subdb("idx/999/0").unwrap());
+            u.commit().unwrap();
+        }
+        // Verify tree is gone AND removed from META_TREE_MANIFEST.
+        {
+            let ro = gate.begin_read().unwrap();
+            assert!(ro.open_subdb_existing("idx/42/0", DbFlags::DEFAULT).unwrap().is_none());
+            let meta = ro.open_subdb_existing("meta", DbFlags::DEFAULT).unwrap().unwrap();
+            assert!(ro.get(meta, crate::layout::META_TREE_MANIFEST).unwrap().is_none());
+        }
+
+        // 2b. Exercise `gate.begin_write()` (`run_write_loop`) AND `<HardwoodActorWriteTxn as KvMut>::drop_subdb`
+        //     directly (kills `KvMut::drop_subdb` body mutants at line 3425).
+        {
+            let mut w = gate.begin_write().unwrap();
+            let h = w.open_subdb("idx/55/0", DbFlags::DEFAULT).unwrap();
+            w.put(h, b"k55", b"v55").unwrap();
+            w.commit().unwrap();
+        }
+        {
+            let mut w = gate.begin_write().unwrap();
+            assert!(w.drop_subdb("idx/55/0").unwrap());
+            assert!(!w.drop_subdb("idx/55/0").unwrap());
+            w.commit().unwrap();
+        }
+        {
+            let raw_dir = tempfile::tempdir().unwrap();
+            let raw_store = HardwoodKvStore::open(raw_dir.path(), false).unwrap();
+            raw_store.lock_map_read();
+            let mut raw_tx = raw_store.begin_write(()).unwrap();
+            let h = elmdb_storage::KvMut::open_subdb(&mut raw_tx, "idx/56/0", DbFlags::DEFAULT).unwrap();
+            elmdb_storage::KvMut::put(&mut raw_tx, h, b"k", b"v").unwrap();
+            assert!(elmdb_storage::KvMut::drop_subdb(&mut raw_tx, "idx/56/0").unwrap());
+            assert!(!elmdb_storage::KvMut::drop_subdb(&mut raw_tx, "idx/56/0").unwrap());
+            raw_tx.abort();
+            raw_store.close();
+        }
+
+        // 3. Dropping a primary tree does not corrupt META_TREE_MANIFEST (covers `!PRIMARY_TREES.contains`).
+        {
+            let mut u = gate.begin_write_owned().unwrap();
+            let h = u.open_subdb("idx/77/0", DbFlags::DEFAULT).unwrap();
+            u.put(h, b"a", b"b").unwrap();
+            let _ = u.open_subdb("adj", DbFlags::DEFAULT).unwrap();
+            assert!(u.drop_subdb("adj").unwrap());
+            u.commit().unwrap();
+        }
+        {
+            let ro = gate.begin_read().unwrap();
+            let meta = ro.open_subdb_existing("meta", DbFlags::DEFAULT).unwrap().unwrap();
+            let manifest = crate::layout::decode_tree_manifest(
+                ro.get(meta, crate::layout::META_TREE_MANIFEST).unwrap().unwrap().as_ref(),
+            )
+            .unwrap();
+            assert_eq!(manifest, vec![b"idx/77/0".to_vec()]);
+        }
+
+        gate.store().close();
     }
 }

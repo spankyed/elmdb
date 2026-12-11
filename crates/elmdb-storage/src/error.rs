@@ -23,9 +23,6 @@ pub enum StorageError {
     #[error("storage was opened read-only")]
     ReadOnly,
 
-    #[error("maximum number of sub-databases reached (max_dbs={max_dbs})")]
-    DbsFull { max_dbs: u32 },
-
     #[error("maximum number of concurrent readers reached")]
     ReadersFull,
 

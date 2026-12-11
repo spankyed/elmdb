@@ -138,6 +138,15 @@ pub trait KvMut: KvRead {
     fn del(&mut self, db: SubDbHandle, key: &[u8]) -> Result<bool, StorageError>;
     /// Empties all entries from `db`.
     fn truncate(&mut self, db: SubDbHandle) -> Result<(), StorageError>;
+    /// Drops a named sub-DB/tree if it exists, returning `true` if removed.
+    fn drop_subdb(&mut self, name: &str) -> Result<bool, StorageError> {
+        if let Some(db) = self.open_subdb_existing(name, DbFlags::DEFAULT)? {
+            self.truncate(db)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
     /// Deletes all keys in `(start, end)` and returns how many keys were removed.
     ///
     /// Respects [`DbFlags::INTEGER_KEY`] numeric ordering (8-byte native-endian `u64`) when
@@ -236,8 +245,18 @@ pub trait KvWrite: KvRead + Sized {
     fn put_no_overwrite(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> Result<bool, StorageError>;
     /// Deletes `key`. Returns `true` if the key existed.
     fn del(&mut self, db: SubDbHandle, key: &[u8]) -> Result<bool, StorageError>;
-    /// Empties all entries from `db` without closing its `MDB_dbi` handle (`mdb_drop(..., 0)`).
+    /// Empties all entries from `db`.
     fn truncate(&mut self, db: SubDbHandle) -> Result<(), StorageError>;
+
+    /// Drops a named sub-DB/tree if it exists, returning `true` if removed.
+    fn drop_subdb(&mut self, name: &str) -> Result<bool, StorageError> {
+        if let Some(db) = self.open_subdb_existing(name, DbFlags::DEFAULT)? {
+            self.truncate(db)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
 
     /// Deletes all entries in `db` whose keys fall within `(start, end)`, returning the count of
     /// removed entries. Backends with native range delete override this.
@@ -1253,8 +1272,8 @@ mod kv_read_default_tests {
             fn txnid(&self) -> u64 {
                 99
             }
-            fn open_subdb_existing(&self, _name: &str, _flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
-                Ok(Some(SubDbHandle::from_raw(1)))
+            fn open_subdb_existing(&self, name: &str, _flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
+                if name == "missing" { Ok(None) } else { Ok(Some(SubDbHandle::from_raw(1))) }
             }
             fn is_integer_key(&self, _db: SubDbHandle) -> Result<bool, StorageError> {
                 Ok(self.int_key)
@@ -1313,6 +1332,23 @@ mod kv_read_default_tests {
             }
             fn abort(self) {}
         }
+        impl KvMut for MemRw {
+            fn open_subdb(&mut self, name: &str, flags: DbFlags) -> Result<SubDbHandle, StorageError> {
+                KvWrite::open_subdb(self, name, flags)
+            }
+            fn put(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> Result<(), StorageError> {
+                KvWrite::put(self, db, key, val)
+            }
+            fn put_no_overwrite(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> Result<bool, StorageError> {
+                KvWrite::put_no_overwrite(self, db, key, val)
+            }
+            fn del(&mut self, db: SubDbHandle, key: &[u8]) -> Result<bool, StorageError> {
+                KvWrite::del(self, db, key)
+            }
+            fn truncate(&mut self, db: SubDbHandle) -> Result<(), StorageError> {
+                KvWrite::truncate(self, db)
+            }
+        }
 
         // 1. Exercise `collect_keys_in_range` + default `KvWrite::delete_range` across bounds and integer-key validation.
         let sub = SubDbHandle::from_raw(1);
@@ -1351,8 +1387,22 @@ mod kv_read_default_tests {
             vec![b"a".to_vec()]
         );
         // Default `KvWrite::delete_range` deletes `[b, d)` = 2 keys.
-        assert_eq!(rw.delete_range(sub, Bound::Included(&b"b"[..]), Bound::Excluded(&b"d"[..])).unwrap(), 2);
+        assert_eq!(
+            KvWrite::delete_range(&mut rw, sub, Bound::Included(&b"b"[..]), Bound::Excluded(&b"d"[..])).unwrap(),
+            2
+        );
         assert_eq!(rw.map.keys().cloned().collect::<Vec<_>>(), vec![b"a".to_vec(), b"d".to_vec(), b"e".to_vec()]);
+        // Default `KvWrite::drop_subdb` & `KvMut::drop_subdb`: returns true and truncates when existing,
+        // false when missing (kills default impl mutants).
+        assert!(!KvWrite::drop_subdb(&mut rw, "missing").unwrap());
+        assert!(!rw.map.is_empty());
+        assert!(KvWrite::drop_subdb(&mut rw, "present").unwrap());
+        assert!(rw.map.is_empty());
+        rw.map.insert(b"k".to_vec(), b"v".to_vec());
+        assert!(!KvMut::drop_subdb(&mut rw, "missing").unwrap());
+        assert!(!rw.map.is_empty());
+        assert!(KvMut::drop_subdb(&mut rw, "present").unwrap());
+        assert!(rw.map.is_empty());
         // Integer-key validation rejects non-8-byte bounds and accepts valid 8-byte native-endian bounds.
         rw.int_key = true;
         rw.map = BTreeMap::from([
@@ -1603,13 +1653,48 @@ mod kv_read_default_tests {
         .unwrap();
         let gate_native = Arc::new(gate_native);
 
-        // Owned GatedWriteTxn delete_range + Strict commit calls sync_seq(99).
+        // Owned GatedWriteTxn delete_range + drop_subdb (Owned & Borrowed + KvMut + KvWrite default) + Strict commit calls sync_seq(99).
         let mut owned = gate_native.begin_write_owned().unwrap();
         assert_eq!(KvMut::delete_range(&mut owned, sub, Bound::Unbounded, Bound::Unbounded).unwrap(), 1);
+        owned.put(sub, b"k_drop", b"v_drop").unwrap();
+        assert!(owned.drop_subdb("idx/1/0").unwrap());
+        assert_eq!(owned.entries(sub).unwrap(), 0, "default KvWrite::drop_subdb must truncate existing subdb");
+        assert!(!owned.drop_subdb("missing").unwrap());
+        owned.put(sub, b"k_drop2", b"v_drop2").unwrap();
+        assert!(KvMut::drop_subdb(&mut owned, "idx/1/0").unwrap());
+        assert_eq!(owned.entries(sub).unwrap(), 0);
+        assert!(!KvMut::drop_subdb(&mut owned, "missing").unwrap());
         let (_, dur) = owned.commit_with_sync(false).unwrap();
         assert!(dur);
         assert_eq!(sync_calls.load(Ordering::SeqCst), 1);
         assert_eq!(synced_seq.load(Ordering::SeqCst), 99);
+
+        // Borrowed GatedWriteTxn drop_subdb (direct + KvMut) + MemRw default KvMut::drop_subdb.
+        {
+            let mut borrowed = gate_native.begin_write().unwrap();
+            borrowed.put(sub, b"kb", b"vb").unwrap();
+            assert!(borrowed.drop_subdb("idx/2/0").unwrap());
+            assert_eq!(borrowed.entries(sub).unwrap(), 0);
+            assert!(!borrowed.drop_subdb("missing").unwrap());
+            borrowed.put(sub, b"kb2", b"vb2").unwrap();
+            assert!(KvMut::drop_subdb(&mut borrowed, "idx/2/0").unwrap());
+            assert_eq!(borrowed.entries(sub).unwrap(), 0);
+            assert!(!KvMut::drop_subdb(&mut borrowed, "missing").unwrap());
+            borrowed.abort();
+        }
+        {
+            let mut raw_mem = MemRw {
+                map: BTreeMap::from([(b"x".to_vec(), b"y".to_vec())]),
+                int_key: false,
+                fail_commit_io: false,
+                fail_abort: false,
+                sp_depth: 0,
+                abort_calls: Arc::new(AtomicUsize::new(0)),
+            };
+            assert!(KvMut::drop_subdb(&mut raw_mem, "idx/3/0").unwrap());
+            assert!(raw_mem.map.is_empty());
+            assert!(!KvMut::drop_subdb(&mut raw_mem, "missing").unwrap());
+        }
 
         // GatedWriteTxn::with_savepoint breaks on abort_savepoint Err.
         fail_abort.store(true, Ordering::SeqCst);

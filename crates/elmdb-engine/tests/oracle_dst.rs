@@ -474,15 +474,9 @@ fn before_commit_hooks_see_writes_abort_atomically_and_enforce_cycle_limit() {
 
 #[test]
 fn review_hardening_savepoint_delta_rollback_nested_proto_and_archived_purge() {
-    use elmdb_wire::{ResultDecoder, ResultEncoder};
-
-    // 1. Nested `__proto__` inside CanonicalValue::Object must set `has_proto_key == true`.
-    let mut enc = ResultEncoder::new();
+    // 1. Nested `__proto__` inside CanonicalValue::Object must be detected by `contains_proto_key()`.
     let nested = CanonicalValue::object(vec![("__proto__".into(), CanonicalValue::Int(1))]).unwrap();
-    enc.push_row("Task-1", "Task", &[("meta", &nested)], |_| unreachable!()).unwrap();
-    let frame = enc.finish();
-    let decoded = ResultDecoder::decode(&frame).unwrap();
-    assert!(decoded.has_proto_key);
+    assert!(nested.contains_proto_key());
 
     // 2. Savepoint rollback inside `transact` must roll back BOTH LMDB and delta/hook accumulators!
     let store = SimKvStore::default();

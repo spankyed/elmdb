@@ -1062,10 +1062,10 @@ fn phase2_adversarial_review_regressions() {
     // double-count conjunct 0 and silently drop `b = 2` in Ids / Rows / Count!
     // Regression 3 (P1-3): Bidirectional ShortestPath must match ForceUnoptimizedScan forward BFS
     // on BOTH the 5-hop diamond tie-break AND unsorted multi-seed `[10, 2]` tie-break!
-    struct RangeSpy(Vec<(u16, Vec<u8>, Vec<u8>)>);
+    struct RangeSpy(Vec<(elmdb_engine::IndexId, Vec<u8>, Vec<u8>)>);
     impl elmdb_query::QueryReadRecorder for RangeSpy {
-        fn record_subdb_range(&mut self, slot: u16, low: &[u8], high: &[u8]) {
-            self.0.push((slot, low.to_vec(), high.to_vec()));
+        fn record_subdb_range(&mut self, index_id: elmdb_engine::IndexId, low: &[u8], high: &[u8]) {
+            self.0.push((index_id, low.to_vec(), high.to_vec()));
         }
     }
 
@@ -1215,7 +1215,7 @@ fn phase2_adversarial_review_regressions() {
         qe.execute_with_mode(&engine, &p0_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
     assert_eq!(out.result, unopt.result);
     assert!(
-        spy.0.iter().any(|(slot, lo, hi)| *slot == idx_abc.slot
+        spy.0.iter().any(|(idx_id, lo, hi)| *idx_id == idx_abc.id
             && lo.as_slice() <= [0x02].as_slice()
             && hi.as_slice() >= [0x04].as_slice()),
         "must record TAG_WITHOUT/TAG_UNORDERED [0x02, 0x04) even when TAG_LONG is non-empty; got {:?}",
@@ -1839,7 +1839,7 @@ fn step5_covering_include_index_equivalence_and_watch_invalidation() {
             engine.schema().indexes.iter().find(|i| i.name == "by_thread_seq_cov").expect("by_thread_seq_cov").clone();
         let guard = store_handle.lock_map_read();
         let mut rw = store_handle.begin_write(guard).unwrap();
-        let db = rw.open_subdb(&cov_def.subdb_slot().name(), elmdb_storage::DbFlags::DEFAULT).unwrap();
+        let db = rw.open_subdb(&cov_def.tree_name(), elmdb_storage::DbFlags::DEFAULT).unwrap();
         let first_kv = {
             let mut cur = rw.cursor(db).unwrap();
             cur.seek_ge(&[0x01]).unwrap().map(|(k, v)| (k.into_owned(), v.into_owned()))

@@ -14,7 +14,7 @@ const require = createRequire(import.meta.url);
 /** @type {typeof import('../index.js')} */
 const { Database } = require('../index.js');
 /** @type {typeof import('../client.js')} */
-const { BatchSlot, WireBatchBuilder, buildWireBatch, encodeWireValue, decodeWireValue, decodeResultFrame } = require('../client.js');
+const { BatchSlot, WireBatchBuilder, buildWireBatch, encodeWireValue, decodeWireValue } = require('../client.js');
 
 /** @type {import('../protocol/Schema.js').Schema} */
 const schema = {
@@ -203,7 +203,7 @@ test('examples/diagnostics.mjs runs end-to-end against real Database & WireBatch
   assert.match(out, /0 spans, 0 dropped/);
 });
 
-test('Stack 4: symmetric encodeWireValue / decodeWireValue and decodeResultFrame round-trip losslessly', () => {
+test('Stack 4: symmetric encodeWireValue / decodeWireValue round-trip losslessly', () => {
   const samples = [
     null,
     false,
@@ -229,31 +229,4 @@ test('Stack 4: symmetric encodeWireValue / decodeWireValue and decodeResultFrame
   }
   assert.throws(() => decodeWireValue(new Uint8Array([0, 0])), RangeError);
   assert.throws(() => decodeWireValue(new Uint8Array([0x99])), RangeError);
-
-  // Synthetic EWR2 frame matching `elmdb-wire::ResultEncoder` layout:
-  // [EWR2][dict_len=3: "Note", "when", "target-1"][row_count=1][id="n1", type=0, fields=2: (1, 0xFF, Timestamp), (1->ref, 0xFE, 2)]
-  const tsBytes = encodeWireValue(new Date(1_700_000_000_000));
-  const enc = new TextEncoder();
-  /** @type {number[]} */
-  const frame = [0x45, 0x57, 0x52, 0x32, 3, 0];
-  const pushStr = (/** @type {string} */ s) => {
-    const b = enc.encode(s);
-    frame.push(b.length & 0xff, (b.length >> 8) & 0xff, (b.length >> 16) & 0xff, (b.length >> 24) & 0xff, ...b);
-  };
-  pushStr('Note');
-  pushStr('when');
-  pushStr('target-1');
-  frame.push(1, 0, 0, 0); // row_count = 1
-  pushStr('n1');
-  frame.push(0, 0); // type_sym = 0 ("Note")
-  frame.push(2, 0); // field_count = 2
-  frame.push(1, 0, 0xff, ...tsBytes); // field "when" = raw Timestamp
-  frame.push(0, 0, 0xfe, 2, 0); // field "Note" = interned ref "target-1"
-  const rows = decodeResultFrame(new Uint8Array(frame));
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0].id, 'n1');
-  assert.equal(rows[0].typeName, 'Note');
-  assert.ok(rows[0].fields.when instanceof Date);
-  assert.equal(rows[0].fields.when.getTime(), 1_700_000_000_000);
-  assert.equal(rows[0].fields.Note, 'target-1');
 });

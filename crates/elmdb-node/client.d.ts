@@ -37,18 +37,8 @@ export declare class WireBatchBuilder {
  */
 export declare function buildWireBatch(fn: (batch: WireBatchBuilder) => void): Uint8Array
 
-/** Decoded row returned by `decodeResultFrame`. */
-export interface DecodedWireRow {
-  id: string
-  typeName: string
-  fields: Record<string, unknown>
-}
-
 /** Encodes a single JS value into `elmdb-wire` canonical binary format (symmetric with `decodeWireValue`). */
 export declare function encodeWireValue(value: unknown): Uint8Array
 
 /** Decodes an `elmdb-wire` canonical binary value into a native JS value (`Date`, `Uint8Array`, safe `number`/`bigint`). */
 export declare function decodeWireValue(bytes: Uint8Array): unknown
-
-/** Decodes an `elmdb-wire` (`EWR2`) binary result frame produced by `ResultEncoder`. */
-export declare function decodeResultFrame(bytes: Uint8Array): DecodedWireRow[]

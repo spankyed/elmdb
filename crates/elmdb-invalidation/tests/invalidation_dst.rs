@@ -105,7 +105,6 @@ struct Ids {
     cites: RelKindId,
     idx_text: IndexId,
     idx_vec: IndexId,
-    idx_vec_slot: u16,
     idx_rank: IndexId,
 }
 
@@ -122,7 +121,6 @@ fn resolve_ids(schema: &CompiledSchema) -> Ids {
         cites: schema.relation_by_name("CITES").unwrap().id,
         idx_text: schema.indexes.iter().find(|i| i.name == "note_text").unwrap().id,
         idx_vec: vec_def.id,
-        idx_vec_slot: vec_def.slot,
         idx_rank: schema.indexes.iter().find(|i| i.name == "note_rank").unwrap().id,
     }
 }
@@ -479,7 +477,7 @@ fn dst_zero_false_negatives_across_120_randomized_mutations_and_10_watch_types()
                     let (ro, sc) = engine.begin_read_pinned().unwrap();
                     let seq = read_commit_seq(&ro, &engine.dbs()).unwrap();
                     drop(ro);
-                    dirty_set = hub.notify_subdb_write(seq, sc.epoch, ids.idx_vec_slot, &[0x01], now_ms);
+                    dirty_set = hub.notify_subdb_write(seq, sc.epoch, ids.idx_vec, &[0x01], now_ms);
                 }
             }
         }
@@ -630,10 +628,10 @@ fn field_level_point_entity_and_indexed_eq_precision() {
 fn tier2_range_coalescing_compaction_and_commit_ring_catchup_plus_overflow() {
     // Coalescing overlapping + adjacent intervals per slot
     let mut rs = ReadSet::new();
-    rs.record_subdb_range(5, &[0x01, 0x10], &[0x01, 0x20]);
-    rs.record_subdb_range(5, &[0x01, 0x20], &[0x01, 0x30]); // adjacent!
-    rs.record_subdb_range(5, &[0x01, 0x15], &[0x01, 0x25]); // overlapping!
-    rs.record_subdb_range(5, &[0x04], &[0x05]); // disjoint!
+    rs.record_subdb_range(IndexId(5), &[0x01, 0x10], &[0x01, 0x20]);
+    rs.record_subdb_range(IndexId(5), &[0x01, 0x20], &[0x01, 0x30]); // adjacent!
+    rs.record_subdb_range(IndexId(5), &[0x01, 0x15], &[0x01, 0x25]); // overlapping!
+    rs.record_subdb_range(IndexId(5), &[0x04], &[0x05]); // disjoint!
     let coalesced = rs.coalesce_ranges();
     assert_eq!(coalesced.len(), 2);
     assert_eq!(coalesced[0].low, vec![0x01, 0x10]);
@@ -986,7 +984,7 @@ fn review_regression_subdb_same_seq_seq_gap_resurrection_abort_and_imperative_se
     let mut idx = InvalidationIndex::new(snap_seq, snap_epoch);
     set_entity_embeddings(&engine, ids.idx_vec, kv1, &[vec![1.0, 0.0, 0.0, 0.0]]).unwrap();
     // Maintenance write shares exact same `commit_seq == snap_seq`!
-    idx.notify_subdb_write(snap_seq, snap_epoch, ids.idx_vec_slot, &[0x01]);
+    idx.notify_subdb_write(snap_seq, snap_epoch, ids.idx_vec, &[0x01]);
     let (stale, _) = idx.register_after_read(WatchId(99), snap_seq, snap_epoch, &vec_rs, &engine.schema());
     assert!(stale, "SubDbWrite at same commit_seq MUST mark concurrent reader stale!");
 
@@ -1237,8 +1235,7 @@ fn batch3_out_of_order_notify_commit_and_subdb_seq_gap_monotonicity() {
         .unwrap()
         .summary
         .unwrap();
-    let d_sub =
-        idx.notify_subdb_write_at_maint(sum3.seq, sum3.schema_epoch, sum3.maint_seq + 1, ids.idx_vec_slot, &[0x01]);
+    let d_sub = idx.notify_subdb_write_at_maint(sum3.seq, sum3.schema_epoch, sum3.maint_seq + 1, ids.idx_vec, &[0x01]);
     assert!(
         d_sub.contains(&WatchId(1)),
         "notify_subdb_write observing an unseen normal commit seq MUST fail-safe invalidate all watches"
@@ -1259,19 +1256,19 @@ fn batch3_out_of_order_notify_commit_and_subdb_seq_gap_monotonicity() {
     let mut idx_mg = InvalidationIndex::new_with_maint_seq(s4, e4, m4);
     assert!(!idx_mg.register_after_read_with_maint(WatchId(77), s4, m4, e4, &rs4, &engine.schema()).0);
     // Per-commit local maintenance notifications (`m4 -> m4+1 -> m4+2`) on an unrelated vector slot stay selective!
-    assert!(idx_mg.notify_subdb_write_at_maint(s4, e4, m4 + 1, ids.idx_vec_slot, &[0x01]).is_empty());
-    assert!(idx_mg.notify_subdb_write_at_maint(s4, e4, m4 + 2, ids.idx_vec_slot, &[0x01]).is_empty());
+    assert!(idx_mg.notify_subdb_write_at_maint(s4, e4, m4 + 1, ids.idx_vec, &[0x01]).is_empty());
+    assert!(idx_mg.notify_subdb_write_at_maint(s4, e4, m4 + 2, ids.idx_vec, &[0x01]).is_empty());
     // Readers opened before or between chunks on Note are still NOT stale (slot doesn't match), and at m4+2 settle!
     assert!(!idx_mg.register_after_read_with_maint(WatchId(77), s4, m4, e4, &rs4, &engine.schema()).0);
     assert!(!idx_mg.register_after_read_with_maint(WatchId(77), s4, m4 + 1, e4, &rs4, &engine.schema()).0);
     assert!(!idx_mg.register_after_read_with_maint(WatchId(77), s4, m4 + 2, e4, &rs4, &engine.schema()).0);
     // Delayed stale receipt (`maint_seq <= latest_maint_seq`, even with an older schema_epoch) is safely ignored
     // and never advances `latest_maint_seq` or corrupts the ring!
-    assert!(idx_mg.notify_subdb_write_at_maint(s4, e4, m4 + 1, ids.idx_vec_slot, &[0x01]).is_empty());
-    assert!(idx_mg.notify_subdb_write_at_maint(s4, e4.saturating_sub(1), m4 + 1, ids.idx_vec_slot, &[0x01]).is_empty());
+    assert!(idx_mg.notify_subdb_write_at_maint(s4, e4, m4 + 1, ids.idx_vec, &[0x01]).is_empty());
+    assert!(idx_mg.notify_subdb_write_at_maint(s4, e4.saturating_sub(1), m4 + 1, ids.idx_vec, &[0x01]).is_empty());
     assert_eq!(idx_mg.latest_maint_seq(), m4 + 2);
     // Unseen cross-process maintenance write (`m4 + 2 -> m4 + 4`) MUST fail-safe invalidate all watches!
-    let d_mg = idx_mg.notify_subdb_write_at_maint(s4, e4, m4 + 4, ids.idx_vec_slot, &[0x01]);
+    let d_mg = idx_mg.notify_subdb_write_at_maint(s4, e4, m4 + 4, ids.idx_vec, &[0x01]);
     assert!(
         d_mg.contains(&WatchId(77)),
         "notify_subdb_write_at_maint with maint_seq gap (> prev_maint + 1) MUST fail-safe invalidate all watches"
@@ -1317,7 +1314,7 @@ fn batch3_out_of_order_notify_commit_and_subdb_seq_gap_monotonicity() {
         touched_rel_kinds: vec![],
     };
     assert!(idx_clk.apply_cross_proc_summary(&schema_now, &cp_author).is_empty());
-    assert!(idx_clk.notify_subdb_write_at_maint(11, e_now, 6, ids.idx_vec_slot, &[0x01]).is_empty());
+    assert!(idx_clk.notify_subdb_write_at_maint(11, e_now, 6, ids.idx_vec, &[0x01]).is_empty());
     assert!(!idx_clk.register_after_read_with_maint(WatchId(200), 11, 5, e_now, &rs4, &schema_now).0);
     // Direct `apply_cross_proc_summary` touching Note invalidates WatchId(200).
     let cp_note = elmdb_engine::CrossProcCommitSummary {
@@ -1394,8 +1391,8 @@ fn batch3_out_of_order_notify_commit_and_subdb_seq_gap_monotonicity() {
     });
     let (vs, vm, ve, _vo, vrs) = run_tracked_snapshot(&engine, &qe, &vec_plan2, ExecBudgets::default()).unwrap();
     let mut idx_sub = InvalidationIndex::new_with_maint_seq(vs, ve, vm);
-    idx_sub.notify_subdb_write_at_maint(vs, ve, vm + 1, ids.idx_vec_slot, &[0x01]);
-    idx_sub.notify_subdb_write_at_maint(vs, ve, vm + 2, ids.idx_vec_slot.wrapping_add(1), &[0x01]);
+    idx_sub.notify_subdb_write_at_maint(vs, ve, vm + 1, ids.idx_vec, &[0x01]);
+    idx_sub.notify_subdb_write_at_maint(vs, ve, vm + 2, IndexId(ids.idx_vec.0.wrapping_add(1)), &[0x01]);
     assert!(
         !idx_sub.register_after_read_with_maint(WatchId(203), vs, vm + 1, ve, &vrs, &schema_now).0,
         "Vector reader at vm+1 with only unrelated slot write at vm+2 must NOT be stale"

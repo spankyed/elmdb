@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use elmdb_sim::{SimKvConfig, SimKvStore, SimRng, SimVfs};
 use elmdb_storage::{
     BootId, DbFlags, DurabilityGate, DurabilityMode, KvCursor, KvRead, RecoveryStatus, SYNC_SIDECAR_NAME,
-    SYNC_SLOT_BYTES, StorageError, SubDbPool, Vfs,
+    SYNC_SLOT_BYTES, StorageError, Vfs,
 };
 
 #[test]
@@ -257,21 +257,18 @@ fn dst_sync_failure_permanently_poisons_reads_writes_sync_and_recover() {
 }
 
 #[test]
-fn dst_mvcc_reader_survives_ping_pong_slot_truncate() {
+fn dst_mvcc_reader_survives_ping_pong_tree_drop() {
     let dir = Path::new("/sim/pingpong");
     let store = SimKvStore::default();
     let vfs = SimVfs::default();
     let (gate, _) = DurabilityGate::open(store, vfs, dir, DurabilityMode::Unsafe).unwrap();
 
-    let mut pool = SubDbPool::new(4);
-    let slot_a = pool.allocate().unwrap();
-
     let mut txn = gate.begin_write().unwrap();
-    let db_a = txn.open_subdb(&slot_a.name(), DbFlags::DEFAULT).unwrap();
+    let db_a = txn.open_subdb("idx/1/0", DbFlags::DEFAULT).unwrap();
     txn.put(db_a, b"term", b"old_postings").unwrap();
     txn.commit().unwrap();
 
-    // Hold MVCC reader on a separate thread while writer truncates `db_a` (exact L2 MapGate parity with LMDB).
+    // Hold MVCC reader on a separate thread while writer drops `idx/1/0` and writes `idx/1/1`.
     let (tx_ready, rx_ready) = std::sync::mpsc::channel();
     let (tx_done, rx_done) = std::sync::mpsc::channel();
     std::thread::scope(|s| {
@@ -284,18 +281,17 @@ fn dst_mvcc_reader_survives_ping_pong_slot_truncate() {
             assert_eq!(reader.get(db_a, b"term").unwrap().as_deref(), Some(b"old_postings".as_slice()));
         });
         rx_ready.recv().unwrap();
-        let slot_b = pool.allocate().unwrap();
         let mut txn = gate.begin_write().unwrap();
-        let db_b = txn.open_subdb(&slot_b.name(), DbFlags::DEFAULT).unwrap();
+        let db_b = txn.open_subdb("idx/1/1", DbFlags::DEFAULT).unwrap();
         txn.put(db_b, b"term", b"new_postings").unwrap();
-        txn.truncate(db_a).unwrap();
+        assert!(txn.drop_subdb("idx/1/0").unwrap());
+        assert!(!txn.drop_subdb("idx/1/0").unwrap());
         txn.commit().unwrap();
-        pool.recycle(slot_a).unwrap();
         tx_done.send(()).unwrap();
         reader_thread.join().unwrap();
 
         let reader2 = gate.begin_read().unwrap();
-        assert_eq!(reader2.get(db_a, b"term").unwrap(), None);
+        assert!(reader2.open_subdb_existing("idx/1/0", DbFlags::DEFAULT).unwrap().is_none());
         assert_eq!(reader2.get(db_b, b"term").unwrap().as_deref(), Some(b"new_postings".as_slice()));
     });
 }

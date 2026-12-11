@@ -2925,8 +2925,7 @@ pub fn fuzz_representative_schema() -> CompiledSchema {
     }))
     .expect("representative fuzz schema JSON must be valid");
     let raw: RawSchema = (&proto).into();
-    let mut pool = elmdb_storage::SubDbPool::default();
-    CompiledSchema::compile(&raw, None, &mut pool).expect("representative fuzz schema must compile").0
+    CompiledSchema::compile(&raw, None).expect("representative fuzz schema must compile").0
 }
 
 /// Exercises JSON-to-canonical conversion, direct field coercion across every `FieldKind` of `schema`,
@@ -2947,13 +2946,11 @@ pub fn fuzz_protocol_coerce_input(schema: &CompiledSchema, data: &[u8]) -> (usiz
         }
     }
     if let Ok(raw) = serde_json::from_slice::<RawSchema>(data) {
-        let mut pool = elmdb_storage::SubDbPool::default();
-        let _ = CompiledSchema::compile(&raw, None, &mut pool);
+        let _ = CompiledSchema::compile(&raw, None);
     }
     if let Ok(proto_schema) = serde_json::from_slice::<Schema>(data) {
         let raw: RawSchema = (&proto_schema).into();
-        let mut pool = elmdb_storage::SubDbPool::default();
-        let _ = CompiledSchema::compile(&raw, None, &mut pool);
+        let _ = CompiledSchema::compile(&raw, None);
     }
     let query_ok = serde_json::from_slice::<QuerySpec>(data)
         .ok()
@@ -2967,7 +2964,6 @@ mod stack3_protocol_tests {
     use elmdb_engine::{FieldId, IndexId, TypeId};
     use elmdb_projections::{BuildState, IndexStatus as ProjIndexStatus};
     use elmdb_query::{LogicalNode, OrderDir, OrderSpec, SourceSpec, TerminalSpec};
-    use elmdb_storage::SubDbPool;
 
     #[test]
     fn stack3_protocol_cursor_codec_index_status_and_bounds() {
@@ -3003,13 +2999,11 @@ mod stack3_protocol_tests {
                 declared_by: None,
             },
         );
-        let mut pool = SubDbPool::default();
         let (schema, _) =
-            elmdb_engine::CompiledSchema::compile(&elmdb_engine::RawSchema { types, relations }, None, &mut pool)
-                .unwrap();
+            elmdb_engine::CompiledSchema::compile(&elmdb_engine::RawSchema { types, relations }, None).unwrap();
         let idx_id = schema.indexes[0].id;
         let mk = |state: BuildState| {
-            IndexStatus::from_proj(&schema, &ProjIndexStatus { index_id: idx_id, name: "i".into(), slot: 0, state })
+            IndexStatus::from_proj(&schema, &ProjIndexStatus { index_id: idx_id, name: "i".into(), state })
         };
         assert_eq!(mk(BuildState::Ready).state, "ready");
         assert_eq!(mk(BuildState::Building { built_up_to: EntityKey(1), high_water: EntityKey(9) }).state, "building");
@@ -3175,7 +3169,7 @@ mod stack3_protocol_tests {
     #[test]
     fn stack4_canonical_coercion_literal_cursor_and_watch_hash_all_variants() {
         use elmdb_engine::FieldKind;
-        use elmdb_storage::SubDbPool;
+        // Keep compile test free of SubDbPool.
 
         // 1. `coerce_canonical_for_field_depth` covers every FieldKind, bounds, depth limit, and ref lookup:
         let mut res_id =
@@ -3296,13 +3290,9 @@ mod stack3_protocol_tests {
         );
         let mut types = BTreeMap::new();
         types.insert("D".into(), elmdb_engine::RawType { fields, indexes: BTreeMap::new(), ..Default::default() });
-        let mut pool = SubDbPool::default();
-        let (schema, _) = elmdb_engine::CompiledSchema::compile(
-            &elmdb_engine::RawSchema { types, relations: BTreeMap::new() },
-            None,
-            &mut pool,
-        )
-        .unwrap();
+        let (schema, _) =
+            elmdb_engine::CompiledSchema::compile(&elmdb_engine::RawSchema { types, relations: BTreeMap::new() }, None)
+                .unwrap();
         let order_consumed = CanonicalQuerySpec {
             spec: QuerySpec {
                 source: QuerySource::Type { type_name: "D".into(), include_trashed: false },
@@ -3735,8 +3725,7 @@ mod stack3_protocol_tests {
         }))
         .unwrap();
         let raw: elmdb_engine::RawSchema = (&schema).into();
-        let compiled =
-            elmdb_engine::CompiledSchema::compile(&raw, None, &mut elmdb_storage::SubDbPool::new(64)).unwrap().0;
+        let compiled = elmdb_engine::CompiledSchema::compile(&raw, None).unwrap().0;
 
         let mk_spec = |after_cursor: Option<String>,
                        after_id: Option<String>,

@@ -62,7 +62,7 @@ pub struct RelKindId(pub u16);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RoleId(pub u16);
 
-/// Strictly monotonic, never-reused logical index identifier (mapped to a pooled `SubDbSlot(u16)`).
+/// Strictly monotonic, never-reused logical index identifier (physical tree `idx/<id>/<tree_gen>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct IndexId(pub u32);
 
