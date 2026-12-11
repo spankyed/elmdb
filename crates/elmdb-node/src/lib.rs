@@ -1789,6 +1789,10 @@ pub struct TransactOptions {
     /// When `true`, runs against ONE zero-hop pinned read-only snapshot (`Database::read_scoped`)
     /// without opening a write unit or hopping to the writer thread (default `false`).
     pub read_only: Option<bool>,
+    /// Optional commit sequence that must still be held in database history under the writer lock
+    /// before the callback executes. If recovery lost that commit, aborts before running the
+    /// callback with `DURABILITY_LOST`. Cannot be combined with `readOnly: true` or nested transactions.
+    pub holds: Option<f64>,
 }
 
 std::thread_local! {
@@ -2364,7 +2368,7 @@ impl Database {
         self.run_transact_inner(
             &env,
             callback,
-            Some(TransactOptions { run_before_commit: None, read_only: Some(true) }),
+            Some(TransactOptions { run_before_commit: None, read_only: Some(true), holds: None }),
             false,
         )
     }
@@ -2489,6 +2493,12 @@ impl Database {
             "Database.transact"
         };
         self.health.guarded_raw(env, label, || {
+            let holds = whole("holds", options.as_ref().and_then(|o| o.holds), 0.0)
+                .map_err(|e| napi::Error::from(JsError::from(e).into_unknown(*env)))?;
+            if read_only_opt && holds.is_some() {
+                let err = ElmdbError::new(ErrorCode::InvalidArgument, "holds cannot be combined with readOnly: true");
+                return Err(napi::Error::from(JsError::from(to_js(err)).into_unknown(*env)));
+            }
             let raw_env = env.raw();
             let raw_fn = callback.raw();
             let mut thrown_raw_exc: Option<napi::sys::napi_value> = None;
@@ -2564,6 +2574,7 @@ impl Database {
             let opts = EngineTransactOptions {
                 run_before_commit: options.as_ref().and_then(|o| o.run_before_commit).unwrap_or(true),
                 wait_durable: false,
+                holds,
             };
 
             let outcome = self.inner.transact_scoped_receipt(opts, || {

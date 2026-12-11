@@ -1073,3 +1073,82 @@ test('Stage 1A P0.1: Database.openAsync captures JS owner thread for zero-hop re
   assert.ok(out.head > 0);
   assert.equal(out.readSeq, out.head);
 });
+
+test('Stage 1B: transact / transactWithReceipt { holds: seq } enforces history precondition and returns DURABILITY_LOST', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-node-stage1b-holds-'));
+  const db = Database.open(dir, { durability: 'grouped' });
+  t.after(() => db.close());
+
+  db.declareSchema({
+    types: {
+      Item: { fields: { title: { type: 'string' } }, indexes: {} },
+    },
+    relations: {},
+  });
+  const r1 = db.transactWithReceipt(() => {
+    db.executeWireBatch(buildWireBatch((b) => {
+      b.create('Item', { title: 'first' }, 'i1');
+    }));
+    return 'ok';
+  });
+  assert.equal(typeof r1.seq, 'number');
+
+  // 1. Existing committed seq passes and zero-write unit returns seq: null without bumping lastCommit.
+  const headBefore = db.lastCommit();
+  const ro = db.transactWithReceipt(() => db.get('i1')?.fields.title, { holds: r1.seq });
+  assert.equal(ro.value, 'first');
+  assert.equal(ro.seq, null);
+  assert.equal(db.lastCommit(), headBefore);
+
+  // 2. Writing unit with valid `holds` succeeds and commits.
+  const r2 = db.transactWithReceipt(() => {
+    db.executeWireBatch(buildWireBatch((b) => {
+      b.create('Item', { title: 'second' }, 'i2');
+    }));
+    return 'w2';
+  }, { holds: r1.seq });
+  assert.ok(r2.seq > r1.seq);
+
+  // 3. Future / lost / wrong-epoch seq fails BEFORE callback runs with DURABILITY_LOST and writes nothing.
+  let ran = false;
+  assert.throws(
+    () => db.transactWithReceipt(() => {
+      ran = true;
+      db.executeWireBatch(buildWireBatch((b) => {
+        b.create('Item', { title: 'must-not-write' }, 'i3');
+      }));
+    }, { holds: r2.seq + 1 }),
+    (err) => err.code === 'DURABILITY_LOST',
+  );
+  assert.equal(ran, false, 'callback must not execute when holds check fails');
+  assert.equal(db.get('i3'), null);
+
+  // 4. `holds: 0` (Seq::NONE) always passes.
+  assert.equal(db.transact(() => 42, { holds: 0 }), 42);
+
+  // 5. Validation: readOnly + holds (including 0), nested holds, and non-integer/negative/overflow holds fail with INVALID_ARGUMENT.
+  assert.throws(
+    () => db.transact(() => 1, { readOnly: true, holds: r1.seq }),
+    (err) => err.code === 'INVALID_ARGUMENT',
+  );
+  assert.throws(
+    () => db.transact(() => 1, { readOnly: true, holds: 0 }),
+    (err) => err.code === 'INVALID_ARGUMENT',
+  );
+  assert.throws(
+    () => db.transact(() => db.transact(() => 1, { holds: r1.seq })),
+    (err) => err.code === 'INVALID_ARGUMENT',
+  );
+  for (const bad of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(
+      () => db.transact(() => 1, { holds: bad }),
+      (err) => err.code === 'INVALID_ARGUMENT',
+    );
+  }
+  const roDb = Database.open(dir, { readOnly: true });
+  t.after(() => roDb.close());
+  assert.throws(
+    () => roDb.transact(() => 1, { holds: r1.seq }),
+    (err) => err.code === 'READ_ONLY',
+  );
+});

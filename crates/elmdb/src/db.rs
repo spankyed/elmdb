@@ -64,11 +64,15 @@ pub struct TransactOptions {
     pub run_before_commit: bool,
     /// When `true`, ensures the committed transaction is synced durably before returning (default `false`).
     pub wait_durable: bool,
+    /// Optional commit sequence that must still be held in database history under the writer lock
+    /// before the callback executes (default `None`). If recovery lost the commit, the transaction
+    /// aborts before running the callback with [`ErrorCode::DurabilityLost`].
+    pub holds: Option<u64>,
 }
 
 impl Default for TransactOptions {
     fn default() -> Self {
-        Self { run_before_commit: true, wait_durable: false }
+        Self { run_before_commit: true, wait_durable: false, holds: None }
     }
 }
 
@@ -1494,6 +1498,12 @@ impl Database {
                     "waitDurable: true cannot be used inside a nested transaction",
                 ));
             }
+            if opts.holds.is_some() {
+                return Err(ElmdbError::new(
+                    ErrorCode::InvalidArgument,
+                    "holds cannot be used inside a nested transaction",
+                ));
+            }
             let (result, _) = self.transact_scoped_with_receipt(&eng, opts, f);
             let (value, read_seq, _) = result?;
             return Ok(ScopedTransactReceipt { value, seq: None, read_seq, durable: false });
@@ -1646,7 +1656,22 @@ impl Database {
         let mut saw_map_full = false;
         let mut hooks_invoked = false;
         let result = (|| -> Result<(R, u64, Option<ScopedCommitMeta>)> {
-            let ctx = eng.arc().begin_owned_txn()?;
+            let mut ctx = eng.arc().begin_owned_txn()?;
+            if let Some(req_seq) = opts.holds {
+                let target = js_safe_to_seq(req_seq).map_err(|e| ElmdbError::from(StorageError::from(e)))?;
+                let held = ctx
+                    .txn_mut_clean()
+                    .as_owned_txn_mut()
+                    .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "expected owned hardwood txn for holds check"))?
+                    .holds_in_tx(target)
+                    .map_err(|e| ElmdbError::from(StorageError::from(e)))?;
+                if !held {
+                    return Err(ElmdbError::new(
+                        ErrorCode::DurabilityLost,
+                        format!("commit sequence {req_seq} is no longer held in database history"),
+                    ));
+                }
+            }
             map_size_before = eng.gate().map_size();
             let commit_seq = ctx.pending_commit_seq();
             let read_seq = ctx.txn().reads_from_seq().unwrap_or_else(|| commit_seq.unwrap_or(0).saturating_sub(1));
@@ -5524,5 +5549,166 @@ mod tests {
         assert!(matches!(db.store.committed(), Err(elmdb_hardwood::HardwoodError::Closed)));
         drop(held);
         drop(db);
+    }
+
+    #[test]
+    fn stage1b_transact_holds_kept_recovery_lost_commit_zero_write_and_nested() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(
+            dir.path(),
+            OpenOptions {
+                durability: DurabilityMode::Grouped,
+                group_commit_interval: Duration::ZERO,
+                ..OpenOptions::default()
+            },
+        )
+        .unwrap();
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "types": { "Note": { "fields": { "t": { "type": "string" } } } },
+            "relations": {}
+        }))
+        .unwrap();
+        db.set_schema(&schema).unwrap();
+
+        // Commit S1 durably.
+        let r1 = db
+            .transact_scoped_receipt(TransactOptions::default(), || {
+                db.execute_batch(&[WireOp::Create {
+                    type_name: "Note".into(),
+                    external_id: Some("n1".into()),
+                    fields: vec![("t".into(), CanonicalValue::String("kept".into()))],
+                }])
+            })
+            .unwrap();
+        let s1 = r1.seq.expect("s1 committed");
+        db.sync().unwrap();
+
+        // Snapshot on-disk files with S1 durable, before S2.
+        let crash_dir = tempfile::tempdir().unwrap();
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == "data" || name_str.starts_with("journal-") {
+                std::fs::copy(entry.path(), crash_dir.path().join(&name)).unwrap();
+            }
+        }
+
+        // Commit S2 on live DB (not present in crash_dir).
+        let r2 = db
+            .transact_scoped_receipt(TransactOptions::default(), || {
+                db.execute_batch(&[WireOp::Create {
+                    type_name: "Note".into(),
+                    external_id: Some("n2".into()),
+                    fields: vec![("t".into(), CanonicalValue::String("lost".into()))],
+                }])
+            })
+            .unwrap();
+        let s2 = r2.seq.expect("s2 committed");
+
+        // Nested transaction with `holds` is rejected with InvalidArgument.
+        let nested_err = db
+            .transact_scoped(TransactOptions::default(), || {
+                db.transact_scoped(TransactOptions { holds: Some(s2), ..TransactOptions::default() }, || Ok(()))
+            })
+            .unwrap_err();
+        assert_eq!(nested_err.code, ErrorCode::InvalidArgument);
+
+        // Zero-write transaction with `holds: Some(s2)` succeeds, returns `seq: None`, and does NOT advance `last_commit`.
+        let head_before = db.last_commit().unwrap();
+        let ro_holds = db
+            .transact_scoped_receipt(TransactOptions { holds: Some(s2), ..TransactOptions::default() }, || {
+                db.get_row("n2")
+            })
+            .unwrap();
+        assert!(ro_holds.seq.is_none());
+        assert_eq!(ro_holds.read_seq, head_before);
+        assert_eq!(db.last_commit().unwrap(), head_before);
+
+        // Out-of-range `holds: Some(u64::MAX)` returns `InvalidArgument` (consistent with `durable()` / `wait_durable_async()`).
+        let bad_seq_err = db
+            .transact_scoped_receipt(TransactOptions { holds: Some(u64::MAX), ..TransactOptions::default() }, || Ok(()))
+            .unwrap_err();
+        assert_eq!(bad_seq_err.code, ErrorCode::InvalidArgument);
+
+        // `holds: Some(0)` (Seq::NONE) always passes.
+        let zero_holds = db
+            .transact_scoped_receipt(TransactOptions { holds: Some(0), ..TransactOptions::default() }, || Ok(7u32))
+            .unwrap();
+        assert_eq!(zero_holds.value, 7);
+        assert!(zero_holds.seq.is_none());
+
+        // `holds` on a `read_only: true` DB handle returns `ReadOnly`.
+        let ro_db = Database::open(dir.path(), OpenOptions { read_only: true, ..OpenOptions::default() }).unwrap();
+        let ro_err = ro_db
+            .transact_scoped(TransactOptions { holds: Some(s1), ..TransactOptions::default() }, || Ok(()))
+            .unwrap_err();
+        assert_eq!(ro_err.code, ErrorCode::ReadOnly);
+        ro_db.close().unwrap();
+        db.close().unwrap();
+
+        // Inject torn journal tail past S1 in `crash_dir` and reopen -> real hardwood recovery bumps epoch!
+        let seg = std::fs::read_dir(crash_dir.path())
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("journal-")))
+            .expect("journal segment");
+        {
+            let mut f = std::fs::OpenOptions::new().write(true).open(&seg).unwrap();
+            f.seek(SeekFrom::Start(4 * 4096)).unwrap();
+            f.write_all(&[0xAA; 2 * 4096]).unwrap();
+            f.sync_all().unwrap();
+        }
+        let rec = Database::open(
+            crash_dir.path(),
+            OpenOptions {
+                durability: DurabilityMode::Grouped,
+                group_commit_interval: Duration::ZERO,
+                ..OpenOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(rec.open_report().restored.is_some(), "crash_dir must report restored");
+
+        // Lost commit S2 is refused BEFORE callback runs with `ErrorCode::DurabilityLost` and zero writes.
+        let mut called = false;
+        let lost_err = rec
+            .transact_scoped_receipt(TransactOptions { holds: Some(s2), ..TransactOptions::default() }, || {
+                called = true;
+                rec.execute_batch(&[WireOp::Create {
+                    type_name: "Note".into(),
+                    external_id: Some("should-not-exist".into()),
+                    fields: vec![("t".into(), CanonicalValue::String("bad".into()))],
+                }])
+            })
+            .unwrap_err();
+        assert_eq!(lost_err.code, ErrorCode::DurabilityLost);
+        assert!(!called, "callback must NOT run when holds check fails");
+        assert!(rec.get_row("should-not-exist").unwrap().is_none());
+
+        // Kept commit S1 SUCCEEDS across recovery epoch bump and commits cleanly!
+        let kept_res = rec
+            .transact_scoped_receipt(TransactOptions { holds: Some(s1), ..TransactOptions::default() }, || {
+                let in_cb_head = rec.last_commit()?;
+                rec.execute_batch(&[WireOp::Create {
+                    type_name: "Note".into(),
+                    external_id: Some("n3".into()),
+                    fields: vec![("t".into(), CanonicalValue::String("after-recovery".into()))],
+                }])?;
+                Ok(in_cb_head)
+            })
+            .unwrap();
+        assert!(
+            u64_to_seq(kept_res.value).epoch() > u64_to_seq(s1).epoch(),
+            "last_commit() inside callback must already reflect the new recovery epoch (got {}, s1={})",
+            kept_res.value,
+            s1
+        );
+        assert!(kept_res.seq.expect("n3 committed") > kept_res.value);
+        assert!(rec.get_row("n3").unwrap().is_some());
+        rec.close().unwrap();
     }
 }

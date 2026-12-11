@@ -5744,47 +5744,50 @@ fn v3_option_a_upsert_declare_receipt_last_commit_get_field_and_target_edges() {
 
     // Writing transact_scoped_receipt with wait_durable: true returns exact seq & durable: true.
     let rw = db
-        .transact_scoped_receipt(elmdb::TransactOptions { run_before_commit: true, wait_durable: true }, || {
-            assert!(db.in_unit());
-            db.execute_batch(&[
-                WireOp::Upsert {
+        .transact_scoped_receipt(
+            elmdb::TransactOptions { run_before_commit: true, wait_durable: true, holds: None },
+            || {
+                assert!(db.in_unit());
+                db.execute_batch(&[
+                    WireOp::Upsert {
+                        type_name: "Thread".into(),
+                        external_id: "t-1".into(),
+                        fields: vec![
+                            ("topic".into(), CanonicalValue::String("v1".into())),
+                            ("summary".into(), CanonicalValue::String("keep".into())),
+                        ],
+                    },
+                    // Create after Upsert must stay BatchSlot(0)!
+                    WireOp::Create {
+                        type_name: "Note".into(),
+                        external_id: Some("n-1".into()),
+                        fields: vec![
+                            ("title".into(), CanonicalValue::String("hello".into())),
+                            ("body".into(), CanonicalValue::Null),
+                        ],
+                    },
+                    WireOp::Create {
+                        type_name: "Note".into(),
+                        external_id: Some("n-2".into()),
+                        fields: vec![("title".into(), CanonicalValue::String("other".into()))],
+                    },
+                    WireOp::Link {
+                        source: EntityTarget::BatchSlot(0),
+                        rel_kind: "refs".into(),
+                        target: EntityTarget::BatchSlot(1),
+                        weight: None,
+                        info: None,
+                    },
+                ])?;
+                // Merge upsert preserves omitted `summary`.
+                db.execute_batch(&[WireOp::Upsert {
                     type_name: "Thread".into(),
                     external_id: "t-1".into(),
-                    fields: vec![
-                        ("topic".into(), CanonicalValue::String("v1".into())),
-                        ("summary".into(), CanonicalValue::String("keep".into())),
-                    ],
-                },
-                // Create after Upsert must stay BatchSlot(0)!
-                WireOp::Create {
-                    type_name: "Note".into(),
-                    external_id: Some("n-1".into()),
-                    fields: vec![
-                        ("title".into(), CanonicalValue::String("hello".into())),
-                        ("body".into(), CanonicalValue::Null),
-                    ],
-                },
-                WireOp::Create {
-                    type_name: "Note".into(),
-                    external_id: Some("n-2".into()),
-                    fields: vec![("title".into(), CanonicalValue::String("other".into()))],
-                },
-                WireOp::Link {
-                    source: EntityTarget::BatchSlot(0),
-                    rel_kind: "refs".into(),
-                    target: EntityTarget::BatchSlot(1),
-                    weight: None,
-                    info: None,
-                },
-            ])?;
-            // Merge upsert preserves omitted `summary`.
-            db.execute_batch(&[WireOp::Upsert {
-                type_name: "Thread".into(),
-                external_id: "t-1".into(),
-                fields: vec![("topic".into(), CanonicalValue::String("v2".into()))],
-            }])?;
-            Ok("ok")
-        })
+                    fields: vec![("topic".into(), CanonicalValue::String("v2".into()))],
+                }])?;
+                Ok("ok")
+            },
+        )
         .unwrap();
     assert_eq!(rw.value, "ok");
     assert_eq!(rw.seq, Some(db.last_commit().unwrap()));
@@ -5882,9 +5885,10 @@ fn v3_option_a_upsert_declare_receipt_last_commit_get_field_and_target_edges() {
             assert_eq!(nested.seq, None);
             assert!(!nested.durable);
             let nested_wait_err = db
-                .transact_scoped_receipt(elmdb::TransactOptions { run_before_commit: true, wait_durable: true }, || {
-                    Ok(())
-                })
+                .transact_scoped_receipt(
+                    elmdb::TransactOptions { run_before_commit: true, wait_durable: true, holds: None },
+                    || Ok(()),
+                )
                 .unwrap_err();
             assert_eq!(nested_wait_err.code, ErrorCode::InvalidArgument);
             Ok(2u32)

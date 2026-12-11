@@ -1404,4 +1404,62 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
     });
     expect(engine.admin.cursor('proj-h5').value?.version).toBe(1);
   });
+
+  it('enforces { holds: seq } history precondition on engine.transact / transactWithReceipt (Stage 1B)', () => {
+    const handle = temps.open({ schema: baseSchema });
+    const engine = createEarsEngine({ database: handle.database });
+    const r1 = engine.transactWithReceipt(() => {
+      engine.create('Task', { title: 'Seed', done: false }, 't1');
+    });
+    expect(typeof r1.seq).toBe('number');
+    const s1 = r1.seq as number;
+
+    // Valid holds succeeds on zero-write (seq: null) and write units.
+    const ro = engine.transactWithReceipt(() => engine.get('t1')?.fields['title'], { holds: s1 });
+    expect(ro.value).toBe('Seed');
+    expect(ro.seq).toBeNull();
+
+    const r2 = engine.transactWithReceipt(
+      () => {
+        engine.create('Task', { title: 'Second', done: true }, 't2');
+      },
+      { holds: s1 },
+    );
+    expect((r2.seq as number) > s1).toBe(true);
+
+    // Lost/future seq throws EarsError('DURABILITY_LOST') before callback runs and writes nothing.
+    let ran = false;
+    try {
+      engine.transactWithReceipt(
+        () => {
+          ran = true;
+          engine.create('Task', { title: 'No', done: false }, 't3');
+        },
+        { holds: (r2.seq as number) + 1 },
+      );
+      expect.unreachable('must throw DURABILITY_LOST');
+    } catch (err) {
+      expect(isEarsError(err)).toBe(true);
+      expect((err as EarsError).code).toBe('DURABILITY_LOST');
+    }
+    expect(ran).toBe(false);
+    expect(engine.get('t3')).toBeNull();
+
+    // readOnly + holds and nested holds throw INVALID_ARGUMENT (on both transact and transactWithReceipt),
+    // and engine remains healthy after DURABILITY_LOST abort.
+    expect(() => engine.transact(() => 1, { readOnly: true, holds: s1 })).toThrow(
+      expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+    );
+    expect(() => engine.transactWithReceipt(() => 1, { readOnly: true, holds: s1 })).toThrow(
+      expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+    );
+    expect(() => engine.transact(() => engine.transact(() => 1, { holds: s1 }))).toThrow(
+      expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
+    );
+    const r3 = engine.transactWithReceipt(() => {
+      engine.create('Task', { title: 'AfterLost', done: false }, 't4');
+    });
+    expect(typeof r3.seq).toBe('number');
+    expect(engine.get('t4')?.fields['title']).toBe('AfterLost');
+  });
 });
