@@ -65,7 +65,7 @@ use model::{ModelMutex, ModelMutexGuard, ModelRwLock, ModelRwReadGuard, ModelRwW
 
 /// Identifies an independent lock-hierarchy instance (typically one `Database` / `KvStore`).
 ///
-/// Lock ordering (`L1 < L2 < L3 < L4 < L5`) is enforced strictly within each `LockScopeId`,
+/// Lock ordering (`L1 < L2 < L3`) is enforced strictly within each `LockScopeId`,
 /// allowing valid cross-database nested calls (e.g. `db1.transact(|| db2.get(...))`) in debug
 /// builds while still panicking immediately on any same-database inversion or recursion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -325,7 +325,7 @@ impl<T> DerefMut for OrderedArcMutexGuard<T> {
     }
 }
 
-/// L3: Exclusive writer serialization lock (LMDB write txn + `DurabilityGate`).
+/// L2: Exclusive writer serialization lock.
 #[derive(Debug, Default)]
 pub struct WriterLock<T> {
     #[cfg(not(any(loom, shuttle)))]
@@ -408,7 +408,7 @@ impl<T> MetaLock<T> {
     }
 }
 
-/// L5: Short-lived read-mostly metadata `RwLock` (e.g. LMDB `MDB_dbi` table).
+/// L3: Short-lived read-mostly metadata `RwLock`.
 #[derive(Debug, Default)]
 pub struct MetaRwLock<T> {
     #[cfg(not(any(loom, shuttle)))]

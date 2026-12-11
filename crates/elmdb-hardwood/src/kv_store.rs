@@ -30,7 +30,7 @@ use crate::feed::{
     ChangedEntities, ChangedPosition, FeedDeltaEntry, changed_since_snap, changed_since_tx, write_feed_entries_tx,
 };
 use crate::kv::{HardwoodAccess, HardwoodCursor, HardwoodSnapTxn, HardwoodWriteTxn, SubDbRegistry, WriteSubDbOverlay};
-use crate::layout::{PRIMARY_TREES, TREE_META, seq_to_js_safe, seq_to_u64};
+use crate::layout::{seq_to_js_safe, seq_to_u64};
 use crate::replace::{BackupReceipt, ReplaceReceipt};
 use crate::store::{HardwoodOpenReport, HardwoodStore, OpenMode, check_tx_seq_in_js_safe_range, tx_commit_seq};
 use crate::wake::{ExternalChangeListener, ExternalPollOutcome, LocalCommitGuard, WakeShared};
@@ -310,6 +310,9 @@ enum RoCmd {
         name: String,
         flags: DbFlags,
         reply: ReplyTx<Result<Option<SubDbHandle>, StorageError>>,
+    },
+    HasCatalog {
+        reply: ReplyTx<Result<bool, StorageError>>,
     },
     IsIntegerKey {
         db: SubDbHandle,
@@ -740,20 +743,11 @@ fn run_ro_loop(
             }
             RoCmd::OpenSubDbRo { name, flags, reply } => {
                 let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
-                let res = match txn.open_subdb_existing(&name, flags) {
-                    Ok(Some(h)) => Ok(Some(h)),
-                    Ok(None) if name.as_bytes() != TREE_META && PRIMARY_TREES.contains(&name.as_bytes()) => {
-                        match snap.made(TREE_META) {
-                            Ok(Some(_)) => {
-                                registry.write().unwrap_or_else(|e| e.into_inner()).register(&name, flags).map(Some)
-                            }
-                            Ok(None) => Ok(None),
-                            Err(e) => Err(StorageError::from(HardwoodError::from(e))),
-                        }
-                    }
-                    other => other,
-                };
-                reply.send(res);
+                reply.send(txn.open_subdb_ro(&name, flags));
+            }
+            RoCmd::HasCatalog { reply } => {
+                let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
+                reply.send(txn.has_catalog());
             }
             RoCmd::IsIntegerKey { db, reply } => {
                 let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
@@ -3017,6 +3011,15 @@ impl KvRead for HardwoodDirectReadTxn<'_> {
     }
 }
 
+impl HardwoodDirectReadTxn<'_> {
+    pub(crate) fn has_catalog(&self) -> Result<bool, StorageError> {
+        match self {
+            Self::Snap(s, _) => s.has_catalog(),
+            Self::Actor(a) => a.has_catalog(),
+        }
+    }
+}
+
 /// Read-only transaction backed by an active `hardwood::Snap` on the owner thread.
 ///
 /// Intentionally `!Send` (matching `LmdbRoTxn`): `ACTIVE_ACTOR_READS` tracks live read handles in
@@ -3031,6 +3034,9 @@ pub struct HardwoodActorReadTxn {
 }
 
 impl HardwoodActorReadTxn {
+    pub(crate) fn has_catalog(&self) -> Result<bool, StorageError> {
+        self.ro_queue.call(|reply| RoCmd::HasCatalog { reply })?
+    }
     pub fn changed_since(
         &self,
         types: &[&str],
@@ -3723,8 +3729,8 @@ impl KvStore for HardwoodKvStore {
         4096
     }
 
-    fn is_foreign_non_empty(&self, _ro: &Self::DirectRoTxn<'_>) -> bool {
-        !self.was_fresh() && self.actor.open_report.restored.is_none()
+    fn is_foreign_non_empty(&self, ro: &Self::DirectRoTxn<'_>) -> bool {
+        ro.has_catalog().unwrap_or(true)
     }
 
     fn copy_compacted(&self, target_dir: &Path) -> Result<CommitReceipt, StorageError> {
@@ -4587,5 +4593,88 @@ mod queue_unit_tests {
         }
 
         store.close();
+    }
+
+    #[test]
+    fn stage2b_open_subdb_ro_and_is_foreign_non_empty_regression() {
+        use elmdb_storage::{DbFlags, KvMut, KvRead, KvStore, KvWrite};
+
+        // 1. Existing 0-commit directory (simulating crash before first elmdb meta commit) must
+        //    NOT be treated as a foreign non-empty DB, and `open_subdb_ro` returns None when `meta`
+        //    is absent across both direct (`with_read`) and actor (`begin_read`) transactions.
+        let dir = tempfile::tempdir().unwrap();
+        HardwoodStore::open(dir.path()).unwrap().close();
+
+        let store = HardwoodKvStore::open(dir.path(), false).unwrap();
+        assert!(!store.was_fresh());
+        store
+            .with_read(|ro| -> Result<(), StorageError> {
+                assert!(!store.is_foreign_non_empty(ro), "0-commit existing dir must not brick reopen");
+                assert!(ro.open_subdb_ro("meta", DbFlags::DEFAULT)?.is_none());
+                assert!(ro.open_subdb_ro("entities", DbFlags::INTEGER_KEY)?.is_none());
+                Ok(())
+            })
+            .unwrap();
+        {
+            let ro = store.begin_read().unwrap();
+            assert!(ro.open_subdb_ro("meta", DbFlags::DEFAULT).unwrap().is_none());
+            assert!(ro.open_subdb_ro("entities", DbFlags::INTEGER_KEY).unwrap().is_none());
+        }
+
+        // 2. Once `meta` exists (even if empty primary trees like `entities` are absent after `clear`),
+        //    `open_subdb_ro` returns `Some` for primary trees and `None` for non-primary trees on
+        //    both direct and actor read paths.
+        {
+            let mut w = store.begin_write().unwrap();
+            let meta = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
+            w.put(meta, b"v", b"1").unwrap();
+            w.commit().unwrap();
+        }
+        store
+            .with_read(|ro| -> Result<(), StorageError> {
+                assert!(ro.open_subdb_ro("meta", DbFlags::DEFAULT)?.is_some());
+                assert!(ro.open_subdb_ro("entities", DbFlags::INTEGER_KEY)?.is_some());
+                assert!(ro.open_subdb_ro("idx/nonexistent/0", DbFlags::DEFAULT)?.is_none());
+                Ok(())
+            })
+            .unwrap();
+        {
+            let ro = store.begin_read().unwrap();
+            assert!(ro.open_subdb_ro("meta", DbFlags::DEFAULT).unwrap().is_some());
+            assert!(ro.open_subdb_ro("entities", DbFlags::INTEGER_KEY).unwrap().is_some());
+            assert!(ro.open_subdb_ro("idx/nonexistent/0", DbFlags::DEFAULT).unwrap().is_none());
+        }
+        store.close();
+
+        // 3. A non-empty foreign hardwood directory (committed non-elmdb tree, no `meta`) MUST
+        //    report `is_foreign_non_empty == true`.
+        let foreign_dir = tempfile::tempdir().unwrap();
+        {
+            let raw = HardwoodStore::open(foreign_dir.path()).unwrap();
+            let (_, commit) = raw.write(|tx| tx.put(b"foreign_tree", b"k", b"v").map_err(HardwoodError::from)).unwrap();
+            raw.wait_durable(commit.seq).unwrap();
+            raw.close();
+        }
+        let foreign_kv = HardwoodKvStore::open(foreign_dir.path(), false).unwrap();
+        foreign_kv
+            .with_read(|ro| -> Result<(), StorageError> {
+                assert!(ro.open_subdb_ro("meta", DbFlags::DEFAULT)?.is_none());
+                assert!(foreign_kv.is_foreign_non_empty(ro));
+                Ok(())
+            })
+            .unwrap();
+        // Exercise the off-thread `Actor` branch of `HardwoodDirectReadTxn::has_catalog` as well.
+        let foreign_off = foreign_kv.clone();
+        std::thread::spawn(move || {
+            foreign_off
+                .with_read(|ro| -> Result<(), StorageError> {
+                    assert!(foreign_off.is_foreign_non_empty(ro));
+                    Ok(())
+                })
+                .unwrap();
+        })
+        .join()
+        .unwrap();
+        foreign_kv.close();
     }
 }

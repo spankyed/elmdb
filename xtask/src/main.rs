@@ -25,8 +25,8 @@
 //! - `check-sync`: fails when v2 engine crate code outside `elmdb-storage/src/locks.rs` locks, waits or keeps per-thread
 //!   state through `std` or `parking_lot` directly rather than through `elmdb-storage::locks`, unless the file is listed
 //!   in `UNMODELLED` with its reason; a listed file that no longer does is stale.
-//! - `check-commits`: fails when engine code outside `elmdb-storage` commits a write transaction directly,
-//!   so every commit passes through the `DurabilityGate`.
+//! - `check-commits`: fails when non-test code under `crates/` reintroduces raw `commit_raw` or
+//!   `mdb_txn_commit` paths outside `KvWrite::commit`.
 //! - `mutant-exclusions`: writes `target/mutants.toml`, the configuration a mutation run reads with `--config`, and
 //!   prints its path: `.cargo/mutants.toml` with an `exclude_re` for each `// mutant-skip:` comment in the source, which
 //!   sits above the line it excuses and holds the reason. Nothing it writes is committed, so the comment is the one

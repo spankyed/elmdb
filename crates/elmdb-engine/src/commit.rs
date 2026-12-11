@@ -271,12 +271,6 @@ impl<S: KvStore> EngineWriteTxn<S> {
     fn into_parts(self) -> (S::RwTxn, OrderedArcMutexGuard<()>) {
         (self.txn, self._writer_guard)
     }
-
-    fn abort(self) {
-        let Self { txn, _writer_guard } = self;
-        txn.abort();
-        drop(_writer_guard);
-    }
 }
 
 impl<S: KvStore> Deref for EngineWriteTxn<S> {
@@ -691,10 +685,6 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         &self.store
     }
 
-    pub fn is_read_only(&self) -> bool {
-        self.read_only
-    }
-
     pub fn clock(&self) -> &C {
         &self.clock
     }
@@ -783,7 +773,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         let cur_schema = load_schema(&*txn, &self.dbs)?;
         let raw = build_raw(&cur_schema)?;
         if allow_noop && raw == cur_schema.to_raw_schema() {
-            txn.abort();
+            drop(txn);
             return Ok((Arc::new(cur_schema), SchemaDiff::default()));
         }
         let (compiled, diff) = CompiledSchema::compile(&raw, Some(&cur_schema))?;

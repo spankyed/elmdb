@@ -44,17 +44,27 @@ pub fn explore(model: impl Fn() + Send + Sync + 'static) {
     shuttle::check_pct(run(&model), each, 3);
 }
 
-/// Runs `f` under `catch_unwind` while suppressing the panic hook (including Shuttle's schedule
-/// dumper) when the panic payload contains `expected_substr`.
-///
-/// Without suppression, a model test that intentionally triggers `catch_unwind` across 10M Shuttle
-/// iterations prints gigabytes of expected-panic diagnostics into `libtest`'s in-memory capture
-/// buffer and OOM-kills the runner. Matching `expected_substr` ensures any unexpected panic (or
-/// assertion failure in a sibling Shuttle task) still prints full schedule diagnostics.
-pub fn catch_expected_panic<R>(expected_substr: &'static str, f: impl FnOnce() -> R) -> std::thread::Result<R> {
-    std::thread_local! {
-        static EXPECTED: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+std::thread_local! {
+    static EXPECTED_PANICS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// RAII guard returned by [`suppress_expected_panic_hook`].
+pub struct ExpectedPanicSuppressor;
+
+impl Drop for ExpectedPanicSuppressor {
+    fn drop(&mut self) {
+        EXPECTED_PANICS.with(|e| {
+            let _ = e.borrow_mut().pop();
+        });
     }
+}
+
+/// Suppresses the panic hook (including Shuttle's schedule dumper) on the current thread while the
+/// returned guard is alive whenever a panic payload contains `expected_substr`.
+///
+/// Use this when production code itself (not the test) performs `catch_unwind` and the test needs
+/// to unwind across that boundary without flooding `libtest`'s capture buffer across 10M schedules.
+pub fn suppress_expected_panic_hook(expected_substr: &'static str) -> ExpectedPanicSuppressor {
     static HOOK_INSTALLED: std::sync::Once = std::sync::Once::new();
     HOOK_INSTALLED.call_once(|| {
         let prev = std::panic::take_hook();
@@ -65,22 +75,25 @@ pub fn catch_expected_panic<R>(expected_substr: &'static str, f: impl FnOnce() -
                 .copied()
                 .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
                 .unwrap_or("");
-            let suppressed = EXPECTED.with(|e| e.borrow().iter().any(|s| msg.contains(s)));
+            let suppressed = EXPECTED_PANICS.with(|e| e.borrow().iter().any(|s| msg.contains(s)));
             if !suppressed {
                 prev(info);
             }
         }));
     });
-    struct Guard;
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            EXPECTED.with(|e| {
-                let _ = e.borrow_mut().pop();
-            });
-        }
-    }
-    EXPECTED.with(|e| e.borrow_mut().push(expected_substr));
-    let _guard = Guard;
+    EXPECTED_PANICS.with(|e| e.borrow_mut().push(expected_substr));
+    ExpectedPanicSuppressor
+}
+
+/// Runs `f` under `catch_unwind` while suppressing the panic hook (including Shuttle's schedule
+/// dumper) when the panic payload contains `expected_substr`.
+///
+/// Without suppression, a model test that intentionally triggers `catch_unwind` across 10M Shuttle
+/// iterations prints gigabytes of expected-panic diagnostics into `libtest`'s in-memory capture
+/// buffer and OOM-kills the runner. Matching `expected_substr` ensures any unexpected panic (or
+/// assertion failure in a sibling Shuttle task) still prints full schedule diagnostics.
+pub fn catch_expected_panic<R>(expected_substr: &'static str, f: impl FnOnce() -> R) -> std::thread::Result<R> {
+    let _guard = suppress_expected_panic_hook(expected_substr);
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
 }
 

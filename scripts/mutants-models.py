@@ -45,7 +45,7 @@ MODELS = {
         "crates/elmdb-hardwood/src/durability.rs",
         "elmdb-hardwood",
         "durability::model",
-        None,
+        r"(?:DurabilityWorker::(spawn_with_backend|try_enqueue|shutdown|drop)|durable_watermark_for|settle_waiter|WaitSender::drop|DurabilityWaitHandle::(pair|wait)|WorkerExitGuard::drop)",
     ),
     "lifecycle": (
         "crates/elmdb/src/lifecycle.rs",

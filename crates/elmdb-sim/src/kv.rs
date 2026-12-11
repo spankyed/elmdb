@@ -583,11 +583,7 @@ impl KvWrite for SimRwTxn {
         }
     }
 
-    fn abort(mut self) {
-        let mut inner = self.inner.lock();
-        inner.active_writer = false;
-        self.finished = true;
-    }
+    fn abort(self) {}
 }
 
 impl KvStore for SimKvStore {
@@ -743,5 +739,59 @@ mod tests {
         assert!(ro.open_subdb_existing("idx/1/1", DbFlags::DEFAULT).unwrap().is_none());
         assert!(ro.open_subdb_existing("idx/2/0", DbFlags::DEFAULT).unwrap().is_none());
         assert!(ro.open_subdb_existing("idx/1/2", DbFlags::DEFAULT).unwrap().is_some());
+    }
+
+    #[test]
+    fn sim_kv_flags_byte_accounting_no_overwrite_del_and_read_helpers() {
+        let store = SimKvStore::new(SimKvConfig { map_size: 80, ..SimKvConfig::default() });
+        assert_eq!(store.last_txnid().unwrap(), 0);
+
+        // Non-dirty commit leaves txnid unchanged (kills `!was_dirty` branch mutations).
+        {
+            let rw = store.begin_write().unwrap();
+            assert_eq!(rw.commit().unwrap().txnid, 0);
+        }
+        assert_eq!(store.last_txnid().unwrap(), 0);
+
+        // Subdb flags (`DEFAULT` vs `INTEGER_KEY`), flag mismatch refusal, `put_no_overwrite`,
+        // overwrite byte accounting, and `del` byte reclamation.
+        let (h_def, h_int) = {
+            let mut rw = store.begin_write().unwrap();
+            let h_def = rw.open_subdb("def", DbFlags::DEFAULT).unwrap();
+            let h_int = rw.open_subdb("int", DbFlags::INTEGER_KEY).unwrap();
+            assert!(!rw.is_integer_key(h_def).unwrap());
+            assert!(rw.is_integer_key(h_int).unwrap());
+            assert_eq!(rw.open_subdb("def", DbFlags::DEFAULT).unwrap(), h_def);
+            assert!(matches!(rw.open_subdb("def", DbFlags::INTEGER_KEY), Err(StorageError::InvalidState(_))));
+
+            // `put_no_overwrite`: true on new key, false on existing key.
+            assert!(rw.put_no_overwrite(h_def, b"0123456789", &[b'x'; 40]).unwrap());
+            assert!(!rw.put_no_overwrite(h_def, b"0123456789", &[b'y'; 40]).unwrap());
+            assert_eq!(rw.get(h_def, b"0123456789").unwrap().as_deref(), Some(&[b'x'; 40][..]));
+
+            // Overwriting with shorter value frees `prev_len` (50 -> 20 bytes), letting a 50-byte entry fit in 80 bytes.
+            rw.put(h_def, b"0123456789", &[b'z'; 10]).unwrap();
+            rw.put(h_def, b"abcdefghij", &[b'q'; 40]).unwrap();
+            // Deleting the 50-byte entry frees 50 bytes (key 10 + val 40), letting a 55-byte entry fit.
+            assert!(rw.del(h_def, b"abcdefghij").unwrap());
+            assert!(!rw.del(h_def, b"abcdefghij").unwrap());
+            rw.put(h_def, b"mnopqrstuv", &[b'w'; 45]).unwrap();
+            assert!(matches!(rw.put(h_def, b"overflow", &[b'o'; 20]), Err(StorageError::StorageFull(_))));
+
+            let rec = rw.commit().unwrap();
+            assert_eq!(rec.txnid, 1);
+            (h_def, h_int)
+        };
+
+        assert_eq!(store.last_txnid().unwrap(), 1);
+        store
+            .with_read(|ro| -> Result<(), StorageError> {
+                assert_eq!(ro.txnid(), 1);
+                assert!(!ro.is_integer_key(h_def)?);
+                assert!(ro.is_integer_key(h_int)?);
+                assert_eq!(ro.get(h_def, b"0123456789")?.as_deref(), Some(&[b'z'; 10][..]));
+                Ok(())
+            })
+            .unwrap();
     }
 }

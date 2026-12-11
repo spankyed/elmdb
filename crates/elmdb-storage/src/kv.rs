@@ -504,6 +504,7 @@ mod kv_read_default_tests {
 
     struct MemRw {
         map: BTreeMap<Vec<u8>, Vec<u8>>,
+        txnid: u64,
         int_key: bool,
         fail_abort: bool,
         sp_depth: u32,
@@ -514,6 +515,7 @@ mod kv_read_default_tests {
         fn empty() -> Self {
             Self {
                 map: BTreeMap::new(),
+                txnid: 99,
                 int_key: false,
                 fail_abort: false,
                 sp_depth: 0,
@@ -535,7 +537,7 @@ mod kv_read_default_tests {
             Ok(self.map.len() as u64)
         }
         fn txnid(&self) -> u64 {
-            99
+            self.txnid
         }
         fn open_subdb_existing(&self, name: &str, _flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
             if name == "missing" { Ok(None) } else { Ok(Some(SubDbHandle::from_raw(1))) }
@@ -633,9 +635,6 @@ mod kv_read_default_tests {
         fn last_txnid(&self) -> Result<u64, StorageError> {
             Ok(0)
         }
-        fn map_size(&self) -> usize {
-            4096
-        }
         fn page_size(&self) -> usize {
             4096
         }
@@ -648,6 +647,8 @@ mod kv_read_default_tests {
         // 1. KvRead default methods.
         let base = MemRw::empty();
         assert!(!base.is_read_only());
+        assert_eq!(base.open_subdb_ro("present", DbFlags::DEFAULT).unwrap(), Some(SubDbHandle::from_raw(1)));
+        assert_eq!(base.open_subdb_ro("missing", DbFlags::DEFAULT).unwrap(), None);
         assert_eq!(base.count_in(sub, Bound::Unbounded, Bound::Unbounded).unwrap(), None);
         assert_eq!(base.rank(sub, b"a").unwrap(), None);
         assert!(base.select(sub, 0).unwrap().is_none());
@@ -656,9 +657,15 @@ mod kv_read_default_tests {
         assert!(base.commit_seq_override().is_none());
         assert!(base.unit_poison_error().is_none());
 
-        // 2. Default `KvStore` delegations (`with_read_kept`, `begin_lazy_write`, `sync_seq`, `copy_compacted`).
+        // 2. Default `KvStore` delegations (`with_read_kept`, `begin_lazy_write`, `sync_seq`, `map_size`, `is_foreign_non_empty`, `copy_compacted`).
         let store =
             DefaultMethodStore { syncs: AtomicUsize::new(0), reads: AtomicUsize::new(0), writes: AtomicUsize::new(0) };
+        assert_eq!(store.map_size(), 0);
+        let zero_txnid = MemRw { txnid: 0, ..MemRw::empty() };
+        let one_txnid = MemRw { txnid: 1, ..MemRw::empty() };
+        assert!(!store.is_foreign_non_empty(&zero_txnid));
+        assert!(store.is_foreign_non_empty(&one_txnid));
+        assert!(store.is_foreign_non_empty(&base));
         store.with_read_kept::<(), StorageError, _>(|_| Ok(())).unwrap();
         assert_eq!(store.reads.load(Ordering::SeqCst), 1);
         let lazy = store.begin_lazy_write().unwrap();

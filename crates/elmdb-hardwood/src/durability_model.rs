@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use elmdb_storage::locks::model::{catch_expected_panic, explore};
+use elmdb_storage::locks::model::{catch_expected_panic, explore, suppress_expected_panic_hook};
 use elmdb_storage::locks::sync::{Arc, AtomicU64, Mutex, Ordering};
 use hardwood::{Durability, Seq};
 use shuttle::thread;
@@ -305,21 +305,29 @@ fn open_failure_and_panic_isolation_settle_all_waiters() {
         assert!(matches!(h.wait(), Err(HardwoodError::Corrupted(_))));
         fail_worker.shutdown();
 
-        // 2. Callback panic inside `settle_waiter` is caught without terminating the worker or wedging siblings.
+        // 2. Callback panic inside `settle_waiter` unwinds OUT of the callback and is caught by
+        //    `settle_waiter`'s `catch_unwind` without terminating the worker or wedging siblings.
         let s1 = Seq::new(1, 1);
         let s2 = Seq::new(1, 2);
         let backend = MockBackend::new(s2, &[(s1, Durability::NotYet), (s2, Durability::NotYet)]);
         let b_open = backend.clone();
-        let mut worker = DurabilityWorker::spawn_with_backend(move || Ok(b_open), Arc::new(AtomicU64::new(0))).unwrap();
+        let worker = DurabilityWorker::spawn_with_backend(move || Ok(b_open), Arc::new(AtomicU64::new(0))).unwrap();
         let _ = worker.try_enqueue(
             s1,
             Box::new(|_| {
-                let _ = catch_expected_panic("deliberate cb panic", || panic!("deliberate cb panic"));
+                let _suppress = suppress_expected_panic_hook("deliberate cb panic");
+                panic!("deliberate cb panic");
             }),
         );
         let h2 = enqueue_wait(&worker, s2);
         assert_eq!(h2.wait().unwrap(), WaitDurableOutcome::Durable { durable_seq: s2 });
-        worker.shutdown();
+        // Drop without calling `shutdown()` explicitly so `DurabilityWorker::drop` is exercised.
+        drop(worker);
+
+        // 2b. Dropping a `WaitSender` without settling wakes its `DurabilityWaitHandle` with `DurabilityUnknown`.
+        let (h_dropped, cb_dropped) = DurabilityWaitHandle::pair();
+        drop(cb_dropped);
+        assert!(matches!(h_dropped.wait(), Err(HardwoodError::DurabilityUnknown(_))));
 
         // 3. `WorkerExitGuard` unwind directly drains queued waiters with `DurabilityUnknown` and marks `closed`.
         let shared = Arc::new(super::WorkerShared {

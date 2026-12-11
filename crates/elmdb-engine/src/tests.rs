@@ -162,3 +162,48 @@ fn stage1a_txn_ctx_abort_savepoint_breaks_on_underlying_error() {
     );
     drop(ctx);
 }
+
+#[test]
+fn engine_sync_force_sync_and_read_only_write_refusal() {
+    use elmdb_wire::ErrorCode;
+
+    let store = SimKvStore::new(SimKvConfig::default());
+    let eng = Arc::new(Engine::open(store.clone(), SimClock::new(100)).unwrap());
+    eng.sync().unwrap();
+
+    // 1. `finish_and_commit_with_sync(_, true)` syncs and reports `durable = true`, surviving `crash_power_loss`.
+    let mut ctx_sync = eng.begin_owned_txn().unwrap();
+    ctx_sync.set_counter("kept", 42).unwrap();
+    let out_sync = ctx_sync.finish_and_commit_with_sync(false, true).unwrap().unwrap();
+    assert!(out_sync.durable);
+
+    // 2. `finish_and_commit_with_sync(_, false)` does NOT sync and reports `durable = false`.
+    let mut ctx_unsync = eng.begin_owned_txn().unwrap();
+    ctx_unsync.set_counter("lost", 99).unwrap();
+    let out_unsync = ctx_unsync.finish_and_commit_with_sync(false, false).unwrap().unwrap();
+    assert!(!out_unsync.durable);
+
+    store.crash_power_loss();
+    assert_eq!(eng.get_counter("kept").unwrap(), 42);
+    assert_eq!(eng.get_counter("lost").unwrap(), 0);
+
+    // 3. `Engine::sync()` seals a subsequent unsynced commit so it survives `crash_power_loss`.
+    let mut ctx_after = eng.begin_owned_txn().unwrap();
+    ctx_after.set_counter("synced_via_engine", 7).unwrap();
+    let out_after = ctx_after.finish_and_commit_with_sync(false, false).unwrap().unwrap();
+    assert!(!out_after.durable);
+    eng.sync().unwrap();
+    store.crash_power_loss();
+    assert_eq!(eng.get_counter("synced_via_engine").unwrap(), 7);
+
+    // 4. `Engine::open_with_options(..., true)` refuses both eager (`set_counter`) and lazy
+    //    (`begin_owned_txn`) write acquisition with `ErrorCode::ReadOnly`.
+    let ro_eng = Arc::new(
+        Engine::open_with_options(store, SimClock::new(200), Arc::new(crate::commit::NoopProjectionSink), true)
+            .unwrap(),
+    );
+    let err_eager = ro_eng.set_counter("ro", 1).expect_err("eager write must fail on read_only engine");
+    assert_eq!(err_eager.code, ErrorCode::ReadOnly);
+    let err_lazy = ro_eng.begin_owned_txn().err().expect("lazy write must fail on read_only engine");
+    assert_eq!(err_lazy.code, ErrorCode::ReadOnly);
+}
