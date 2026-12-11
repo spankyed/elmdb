@@ -16,7 +16,7 @@ Repository-wide static checks run in `ci.yml`'s `repo` job and `cargo xtask pre-
 
 - **`cargo xtask check-sync`**: verifies every production lock, condition variable, atomic, and thread-local in the
   engine crates goes through `elmdb-storage::locks` (except the explicit per-file primitive allowlist justified in
-  `xtask/src/main.rs`'s `UNMODELLED`; adding any unlisted primitive or leaving a stale entry fails the gate).
+  `xtask/src/sync.rs`'s `UNMODELLED`; adding any unlisted primitive or leaving a stale entry fails the gate).
 - **`cargo xtask check-commits`**: verifies non-test Rust code under `crates/` never reintroduces raw `commit_raw()` or
   `mdb_txn_commit` paths (all v3 writes commit exclusively through `KvWrite::commit` backed by `elmdb-hardwood`),
   stripping comments, strings, and individual `#[cfg(test)]` items rather than naively truncating files.
