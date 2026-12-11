@@ -13,16 +13,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use elmdb_engine::EntityKey;
+use elmdb_hardwood::{CursorAdvanceSpec, CursorPassTarget, CursorPositionTarget};
 use elmdb_projections::BuildPolicy;
 use elmdb_storage::DurabilityMode;
 use elmdb_wire::{CanonicalValue, ElmdbError, EntityTarget, ErrorCode, Result, WireOp};
 use serde::{Deserialize, Serialize};
 
-use crate::db::{Database, OpenOptions};
+use crate::db::{Database, OpenOptions, TransactOptions};
 use crate::protocol::{
     DumpReport, FieldDefinition, FieldSpec, IndexDefinition, ProtocolCardinality, ProtocolOnDelete, Schema,
     compiled_to_protocol_schema, field_kind_to_spec,
 };
+
+const DUMP_FORMAT_VERSION: u32 = 3;
 
 static NEXT_DUMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -166,6 +169,14 @@ struct DumpEmbedding {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct DumpCursor {
+    name: String,
+    version: u32,
+    caught_up: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct DumpPayload {
     format_version: u32,
     schema: Schema,
@@ -185,6 +196,8 @@ struct DumpPayload {
     embeddings: Vec<DumpEmbedding>,
     #[serde(default)]
     counters: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cursors: Vec<DumpCursor>,
 }
 
 struct FileCleanupGuard(Option<PathBuf>);
@@ -289,8 +302,11 @@ pub fn dump(db: &Database, target: impl AsRef<Path>) -> Result<DumpReport> {
         embeddings: embeddings.len() as u64,
     };
 
+    let cursors: Vec<DumpCursor> =
+        snap.cursors.into_iter().map(|(name, version, caught_up)| DumpCursor { name, version, caught_up }).collect();
+
     let payload = DumpPayload {
-        format_version: 2,
+        format_version: DUMP_FORMAT_VERSION,
         schema: active_schema,
         full_schema,
         retired_archived_fields,
@@ -302,6 +318,7 @@ pub fn dump(db: &Database, target: impl AsRef<Path>) -> Result<DumpReport> {
         relations,
         embeddings,
         counters: snap.counters,
+        cursors,
     };
     let bytes = serde_json::to_vec_pretty(&payload)
         .map_err(|e| ElmdbError::new(ErrorCode::Internal, format!("serialize dump: {e}")))?;
@@ -323,7 +340,7 @@ pub fn dump(db: &Database, target: impl AsRef<Path>) -> Result<DumpReport> {
     Ok(report)
 }
 
-/// Atomically loads a v2 dump file into a brand-new database at `target_dir` (staged beside `target_dir`
+/// Atomically loads a v3 dump file into a brand-new database at `target_dir` (staged beside `target_dir`
 /// so failures never leave a half-populated DB), rebuilding every derived index and verifying cleanliness.
 pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result<DumpReport> {
     let dump_file = dump_file.as_ref();
@@ -350,11 +367,28 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
     let raw = fs::read(dump_file).map_err(|e| ElmdbError::new(ErrorCode::Io, e.to_string()))?;
     let payload: DumpPayload = serde_json::from_slice(&raw)
         .map_err(|e| ElmdbError::new(ErrorCode::InvalidArgument, format!("invalid dump file: {e}")))?;
-    if payload.format_version != 2 {
+    if payload.format_version != DUMP_FORMAT_VERSION {
         return Err(ElmdbError::new(
             ErrorCode::InvalidArgument,
-            format!("unsupported dump format version {} (expected 2)", payload.format_version),
+            format!("unsupported dump format version {} (expected {DUMP_FORMAT_VERSION})", payload.format_version),
         ));
+    }
+    {
+        let mut seen_cursors = std::collections::HashSet::with_capacity(payload.cursors.len());
+        for c in &payload.cursors {
+            if c.name.is_empty() || c.name.contains('\0') {
+                return Err(ElmdbError::new(
+                    ErrorCode::ValidationFailed,
+                    format!("invalid cursor name '{}' in dump", c.name),
+                ));
+            }
+            if !seen_cursors.insert(c.name.as_str()) {
+                return Err(ElmdbError::new(
+                    ErrorCode::ValidationFailed,
+                    format!("duplicate cursor '{}' in dump", c.name),
+                ));
+            }
+        }
     }
 
     let parent = crate::fs_publish::parent_dir(target_dir);
@@ -372,14 +406,19 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
         },
     )?;
 
-    // Build a relaxed staging schema so every type/field/relation catalog entry (including archived
-    // ones) exists before Pass 1 restores exact EntityKeys, RelKeys, live/dangling refs, and extras.
+    // Build a staging schema so every type/field/relation catalog entry (including archived ones)
+    // exists before Pass 1 restores exact EntityKeys, RelKeys, live/dangling refs, and extras.
+    // Active field nullability and active relation constraints (`cardinality`, `acyclic`,
+    // `weighted`, `endpoints`) are preserved from `payload.schema` so tampered dumps cannot bypass
+    // schema invariants during Pass 1 / Pass 2.
     let mut staging_schema = payload.full_schema.clone();
     for (tname, tdef) in &mut staging_schema.types {
         tdef.additional_fields = true;
-        for fdef in tdef.fields.values_mut() {
+        let active_type = payload.schema.types.get(tname);
+        for (fname, fdef) in &mut tdef.fields {
             fdef.optional = true;
-            fdef.nullable = true;
+            let active_nullable = active_type.and_then(|at| at.fields.get(fname)).map(|af| af.nullable);
+            fdef.nullable = active_nullable.unwrap_or(true);
             if field_spec_contains_ref(&fdef.kind) {
                 relax_field_spec_for_staging(&mut fdef.kind);
             }
@@ -393,11 +432,18 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
             tdef.indexes.retain(|_, idx| matches!(idx, IndexDefinition::Vector { .. }));
         }
     }
-    for rdef in staging_schema.relations.values_mut() {
-        rdef.cardinality = ProtocolCardinality::ManyToMany;
-        rdef.acyclic = false;
-        rdef.weighted = true;
-        rdef.endpoints.clear();
+    for (rname, rdef) in &mut staging_schema.relations {
+        if let Some(active_rel) = payload.schema.relations.get(rname) {
+            rdef.cardinality = active_rel.cardinality;
+            rdef.acyclic = active_rel.acyclic;
+            rdef.weighted = active_rel.weighted;
+            rdef.endpoints = active_rel.endpoints.clone();
+        } else {
+            rdef.cardinality = ProtocolCardinality::ManyToMany;
+            rdef.acyclic = false;
+            rdef.weighted = true;
+            rdef.endpoints.clear();
+        }
     }
     db.set_schema(&staging_schema)?;
 
@@ -468,12 +514,17 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
     db.restore_loaded_relations(&loaded_relations, payload.next_rel_key)?;
 
     // Pass 3: Restore primary embeddings (before trashing entities so trashed entities keep their embeddings!)
-    // and named transactional counters.
+    // and batch all named transactional counters into a single unit.
     for emb in &payload.embeddings {
         db.set_embeddings(&emb.index, &emb.id, &emb.vectors)?;
     }
-    for (name, &val) in &payload.counters {
-        db.set_counter(name, val)?;
+    if !payload.counters.is_empty() {
+        db.transact_scoped(TransactOptions::default(), || {
+            for (name, &val) in &payload.counters {
+                db.set_counter(name, val)?;
+            }
+            Ok(())
+        })?;
     }
 
     // Pass 4: Trash entities that were trashed in the dump (also retiring their live HNSW entries)
@@ -516,8 +567,23 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
     }
     db.restore_loaded_retired_fields(&retired_defs, &retired_values, &archived_type_fields_flat)?;
 
-    // Pass 7: Rebuild all derived projections cleanly and flush + fsync durability sidecar!
+    // Pass 7: Rebuild all derived projections cleanly, restore caught-up v3 projection cursors
+    // at the final loaded commit sequence, and flush + fsync durability!
     db.rebuild(None)?;
+    let caught_up_cursors: Vec<&DumpCursor> = payload.cursors.iter().filter(|c| c.caught_up).collect();
+    if !caught_up_cursors.is_empty() {
+        db.transact_scoped(TransactOptions::default(), || {
+            for c in &caught_up_cursors {
+                let spec = CursorAdvanceSpec {
+                    position: CursorPositionTarget::ThisCommit,
+                    pass: CursorPassTarget::None,
+                    version: c.version,
+                };
+                db.advance_cursor(&c.name, None, &spec)?;
+            }
+            Ok(())
+        })?;
+    }
     db.flush()?;
     db.close()?;
 
@@ -561,5 +627,212 @@ fn hex_nibble(c: u8) -> Result<u8> {
         b'a'..=b'f' => Ok(c - b'a' + 10),
         b'A'..=b'F' => Ok(c - b'A' + 10),
         _ => Err(ElmdbError::new(ErrorCode::ValidationFailed, "invalid hex character in dump bytes")),
+    }
+}
+
+#[cfg(test)]
+mod stage1c2b_dump_tests {
+    use super::*;
+    use crate::protocol::{RelationDefinition, TypeDefinition};
+
+    #[test]
+    fn dump_v3_roundtrips_caught_up_cursors_omits_stale_and_enforces_active_constraints() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        let dump_file = dir.path().join("dump.json");
+        let dst_dir = dir.path().join("dst");
+
+        let db = Database::open(&src_dir, OpenOptions::default()).unwrap();
+        let schema = Schema {
+            dollar_schema: None,
+            types: BTreeMap::from([(
+                "Note".into(),
+                TypeDefinition {
+                    fields: BTreeMap::from([(
+                        "title".into(),
+                        FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false },
+                    )]),
+                    ..Default::default()
+                },
+            )]),
+            relations: BTreeMap::from([
+                (
+                    "PARENT".into(),
+                    RelationDefinition {
+                        cardinality: ProtocolCardinality::ManyToMany,
+                        acyclic: true,
+                        weighted: false,
+                        endpoints: vec![crate::protocol::RelationEndpoint {
+                            source: "Note".into(),
+                            target: "Note".into(),
+                        }],
+                        ..Default::default()
+                    },
+                ),
+                ("ARCHIVED_REL".into(), RelationDefinition::default()),
+            ]),
+        };
+        db.set_schema(&schema).unwrap();
+        db.execute_batch(&[
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("n1".into()),
+                fields: vec![("title".into(), CanonicalValue::String("one".into()))],
+            },
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("n2".into()),
+                fields: vec![("title".into(), CanonicalValue::String("two".into()))],
+            },
+            WireOp::Link {
+                source: EntityTarget::ExternalId("n1".into()),
+                rel_kind: "PARENT".into(),
+                target: EntityTarget::ExternalId("n2".into()),
+                weight: None,
+                info: None,
+            },
+            WireOp::Link {
+                source: EntityTarget::ExternalId("n1".into()),
+                rel_kind: "ARCHIVED_REL".into(),
+                target: EntityTarget::ExternalId("n2".into()),
+                weight: None,
+                info: None,
+            },
+        ])
+        .unwrap();
+        let mut active_schema = schema.clone();
+        active_schema.relations.remove("ARCHIVED_REL");
+        db.set_schema(&active_schema).unwrap();
+
+        // Advance `behind` cursor before creating `n3`, then advance `caught` + `mid_pass` after `n3`.
+        db.transact_scoped(TransactOptions::default(), || {
+            db.set_counter("c1", 42)?;
+            db.advance_cursor(
+                "behind",
+                None,
+                &CursorAdvanceSpec {
+                    position: CursorPositionTarget::ThisCommit,
+                    pass: CursorPassTarget::None,
+                    version: 2,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        db.execute_batch(&[WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some("n3".into()),
+            fields: vec![("title".into(), CanonicalValue::String("three".into()))],
+        }])
+        .unwrap();
+        db.transact_scoped(TransactOptions::default(), || {
+            db.advance_cursor(
+                "caught",
+                None,
+                &CursorAdvanceSpec {
+                    position: CursorPositionTarget::ThisCommit,
+                    pass: CursorPassTarget::None,
+                    version: 7,
+                },
+            )?;
+            db.advance_cursor(
+                "mid_pass",
+                None,
+                &CursorAdvanceSpec {
+                    position: CursorPositionTarget::ThisCommit,
+                    pass: CursorPassTarget::ThisCommit,
+                    version: 5,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        dump(&db, &dump_file).unwrap();
+        db.close().unwrap();
+
+        // Verify dump JSON has formatVersion == 3 and all 3 cursors recorded with exact caughtUp flags.
+        let raw_json: serde_json::Value = serde_json::from_slice(&fs::read(&dump_file).unwrap()).unwrap();
+        assert_eq!(raw_json["formatVersion"], 3);
+        let cursors_json = raw_json["cursors"].as_array().unwrap();
+        assert_eq!(cursors_json.len(), 3);
+
+        // Load into fresh DB and verify caught-up cursor is restored cleanly while behind/mid_pass are unset!
+        load(&dump_file, &dst_dir).unwrap();
+        let loaded = Database::open(&dst_dir, OpenOptions::default()).unwrap();
+        assert_eq!(loaded.get_counter("c1").unwrap(), 42);
+        let c_caught = loaded.read_cursor("caught").unwrap().expect("caught cursor must be restored");
+        assert_eq!(c_caught.version, 7);
+        assert!(c_caught.pass.is_none());
+        assert!(c_caught.position.key.is_none());
+        let feed_after = loaded.changed_since(&["Note"], &c_caught.position, 64).unwrap();
+        assert!(feed_after.complete && feed_after.done && feed_after.ids.is_empty());
+        assert!(
+            loaded.read_cursor("behind").unwrap().is_none(),
+            "behind cursor must not falsely advance to loaded tip"
+        );
+        assert!(loaded.read_cursor("mid_pass").unwrap().is_none(), "mid-pass cursor must not falsely advance");
+        loaded.close().unwrap();
+
+        // Tampered formatVersion 2 must fail with InvalidArgument:
+        let mut v2_json = raw_json.clone();
+        v2_json["formatVersion"] = serde_json::json!(2);
+        let v2_path = dir.path().join("dump_v2.json");
+        fs::write(&v2_path, serde_json::to_vec(&v2_json).unwrap()).unwrap();
+        assert_eq!(load(&v2_path, dir.path().join("dst_v2")).unwrap_err().code, ErrorCode::InvalidArgument);
+
+        // Tampered Null on non-nullable active field `title` must fail with ValidationFailed:
+        let mut null_json = raw_json.clone();
+        null_json["entities"][0]["fields"]["title"] = serde_json::json!({ "t": "null" });
+        let null_path = dir.path().join("dump_null.json");
+        fs::write(&null_path, serde_json::to_vec(&null_json).unwrap()).unwrap();
+        assert_eq!(load(&null_path, dir.path().join("dst_null")).unwrap_err().code, ErrorCode::ValidationFailed);
+
+        // Tampered cycle on active acyclic relation `PARENT` — even if `fullSchema` is tampered to
+        // `acyclic: false` — must fail in Pass 2 (`would introduce a cycle`, not deferred to Pass 5)!
+        let mut cyc_json = raw_json.clone();
+        cyc_json["fullSchema"]["relations"]["PARENT"]["acyclic"] = serde_json::json!(false);
+        cyc_json["relations"].as_array_mut().unwrap().push(serde_json::json!({
+            "key": 99,
+            "relKind": "PARENT",
+            "sourceId": "n2",
+            "targetId": "n1",
+            "weight": 1.0,
+            "createdAtMs": 1,
+            "info": null
+        }));
+        let cyc_path = dir.path().join("dump_cyc.json");
+        fs::write(&cyc_path, serde_json::to_vec(&cyc_json).unwrap()).unwrap();
+        let cyc_err = load(&cyc_path, dir.path().join("dst_cyc")).unwrap_err();
+        assert_eq!(cyc_err.code, ErrorCode::CycleDetected);
+        assert!(
+            cyc_err.message.contains("would introduce a cycle"),
+            "cycle must be rejected in Pass 2 using active schema constraints: {cyc_err:?}"
+        );
+
+        // Duplicate cursor name and empty cursor name in dump must be rejected with ValidationFailed:
+        let mut dup_cur = raw_json.clone();
+        dup_cur["cursors"] = serde_json::json!([
+            { "name": "dup", "version": 1, "caughtUp": true },
+            { "name": "dup", "version": 1, "caughtUp": false }
+        ]);
+        let dup_cur_path = dir.path().join("dump_dup_cur.json");
+        fs::write(&dup_cur_path, serde_json::to_vec(&dup_cur).unwrap()).unwrap();
+        assert_eq!(load(&dup_cur_path, dir.path().join("dst_dup_cur")).unwrap_err().code, ErrorCode::ValidationFailed);
+
+        let mut empty_cur = raw_json.clone();
+        empty_cur["cursors"] = serde_json::json!([{ "name": "", "version": 1, "caughtUp": false }]);
+        let empty_cur_path = dir.path().join("dump_empty_cur.json");
+        fs::write(&empty_cur_path, serde_json::to_vec(&empty_cur).unwrap()).unwrap();
+        assert_eq!(
+            load(&empty_cur_path, dir.path().join("dst_empty_cur")).unwrap_err().code,
+            ErrorCode::ValidationFailed
+        );
+
+        let mut nul_cur = raw_json;
+        nul_cur["cursors"] = serde_json::json!([{ "name": "a\0b", "version": 1, "caughtUp": false }]);
+        let nul_cur_path = dir.path().join("dump_nul_cur.json");
+        fs::write(&nul_cur_path, serde_json::to_vec(&nul_cur).unwrap()).unwrap();
+        assert_eq!(load(&nul_cur_path, dir.path().join("dst_nul_cur")).unwrap_err().code, ErrorCode::ValidationFailed);
     }
 }

@@ -3449,6 +3449,12 @@ impl Database {
                 }
             }
             let counters = list_counters_in_txn(ro, &dbs)?;
+            let cursors = ro
+                .list_cursors_for_dump()
+                .map_err(|e| ElmdbError::from(StorageError::from(e)))?
+                .into_iter()
+                .map(|c| (c.name, c.value.version, c.caught_up))
+                .collect();
             let (next_entity_key, next_rel_key) = elmdb_engine::read_sequence_hwms_in_txn(ro, &dbs)?;
             Ok(DumpSnapshot {
                 schema: Arc::clone(schema),
@@ -3456,6 +3462,7 @@ impl Database {
                 edges,
                 embeddings,
                 counters,
+                cursors,
                 next_entity_key,
                 next_rel_key,
             })
@@ -3469,6 +3476,7 @@ pub(crate) struct DumpSnapshot {
     pub edges: Vec<StoredEdge>,
     pub embeddings: Vec<(String, String, Vec<Vec<f32>>)>,
     pub counters: BTreeMap<String, u64>,
+    pub cursors: Vec<(String, u32, bool)>,
     pub next_entity_key: u64,
     pub next_rel_key: u64,
 }

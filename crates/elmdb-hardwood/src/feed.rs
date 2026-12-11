@@ -156,6 +156,21 @@ pub fn read_feed_deleted_through_snap(snap: &mut Snap<'_>) -> Result<Seq, Hardwo
     }
 }
 
+/// Returns `true` if any `TREE_FEED` entry exists strictly after `after` (or if `feed_deleted_through`
+/// already advanced past `after`, meaning un-seen changes may have been pruned).
+pub fn has_feed_entries_after_snap(snap: &mut Snap<'_>, after: Seq) -> Result<bool, HardwoodError> {
+    let deleted_through = read_feed_deleted_through_snap(snap)?;
+    if deleted_through > after {
+        return Ok(true);
+    }
+    let Some(next_u64) = seq_to_u64(after).checked_add(1) else {
+        return Ok(false);
+    };
+    let start = seq_to_be_bytes(u64_to_seq(next_u64)).to_vec();
+    let rows = snap.scan(TREE_FEED, &(Bound::Included(start), Bound::Unbounded), false, 1)?;
+    Ok(!rows.is_empty())
+}
+
 /// Reads `meta["feed_deleted_through"]` from a `Tx` (`Seq::NONE` when absent).
 pub fn read_feed_deleted_through_tx(tx: &mut Tx<'_>) -> Result<Seq, HardwoodError> {
     match tx.get(TREE_META, META_FEED_DELETED_THROUGH)? {

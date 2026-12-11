@@ -2251,9 +2251,9 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
             return Ok(mismatches);
         };
         let expected_quant = Quantization::parse(schema_quant)?;
-        let meta = match txn.get(db, &[TAG_META])? {
+        let (meta, has_meta) = match txn.get(db, &[TAG_META])? {
             Some(raw) => match HnswMeta::decode(&raw) {
-                Ok(m) => m,
+                Ok(m) => (m, 1u64),
                 Err(e) => {
                     push_mismatch(&mut mismatches, format!("corrupt HNSW meta: {}", e.message));
                     return Ok(mismatches);
@@ -2264,7 +2264,7 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
                     push_mismatch(&mut mismatches, "HNSW TAG_META missing in non-empty sub-DB".into());
                     return Ok(mismatches);
                 }
-                HnswMeta::new(*schema_dims, expected_quant, 0)
+                (HnswMeta::new(*schema_dims, expected_quant, 0), 0u64)
             }
         };
         if meta.dims != *schema_dims || meta.quantization != expected_quant {
@@ -2291,7 +2291,20 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
                 }
                 let ek = EntityKey::from_be_bytes(k[4..12].try_into().expect("8"));
                 let chunk = u32::from_be_bytes(k[12..16].try_into().expect("4"));
-                let (gen_id, _) = decode_primary_emb(&v, dims)?;
+                let (gen_id, _) = match decode_primary_emb(&v, dims) {
+                    Ok(decoded) => decoded,
+                    Err(e) => {
+                        push_mismatch(
+                            &mut mismatches,
+                            format!("corrupt primary embedding ({ek:?}, {chunk}): {}", e.message),
+                        );
+                        if mismatches.len() == MAX_MISMATCHES {
+                            return Ok(mismatches);
+                        }
+                        step = cur.next()?;
+                        continue;
+                    }
+                };
                 if let Some(row) = read_packed_row(txn, dbs, ek)?
                     && !row.header.is_trashed()
                     && row.header.type_id == def.type_id
@@ -2358,6 +2371,7 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
         //    live/dead counts, neighbor target existence & layer bounds, and entry-point reachability.
         let mut all_node_levels: FxHashMap<u32, u8> = FxHashMap::default();
         let mut all_neighbors: FxHashMap<u32, Vec<Vec<u32>>> = FxHashMap::default();
+        let mut node_entry_count = 0u64;
         let mut actual_live_nodes = 0u64;
         let mut actual_dead_nodes = 0u64;
         let mut expected_vec_buf: Vec<u8> = Vec::new();
@@ -2373,6 +2387,7 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
                     push_mismatch(&mut mismatches, format!("corrupt HNSW node key len {}", k.len()));
                     return Ok(mismatches);
                 }
+                node_entry_count += 1;
                 let nid = u32::from_be_bytes(k[1..5].try_into().expect("4"));
                 if nid >= meta.next_node_id {
                     push_mismatch(
@@ -2422,16 +2437,25 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
                     } else {
                         actual_live_nodes += 1;
                         if let Some(raw_emb) = txn.get(dbs.embeddings, &primary_emb_key(def.id, ek, chunk))? {
-                            let (_, primary_vec) = decode_primary_emb(&raw_emb, dims)?;
-                            expected_vec_buf.clear();
-                            actual_vec_buf.clear();
-                            QuantVec::from_f32(&primary_vec, meta.quantization).encode(&mut expected_vec_buf);
-                            node.vec.encode(&mut actual_vec_buf);
-                            if actual_vec_buf != expected_vec_buf {
-                                push_mismatch(
-                                    &mut mismatches,
-                                    format!("HNSW node {nid} stored vector mismatch for ({ek:?}, {chunk})"),
-                                );
+                            match decode_primary_emb(&raw_emb, dims) {
+                                Ok((_, primary_vec)) => {
+                                    expected_vec_buf.clear();
+                                    actual_vec_buf.clear();
+                                    QuantVec::from_f32(&primary_vec, meta.quantization).encode(&mut expected_vec_buf);
+                                    node.vec.encode(&mut actual_vec_buf);
+                                    if actual_vec_buf != expected_vec_buf {
+                                        push_mismatch(
+                                            &mut mismatches,
+                                            format!("HNSW node {nid} stored vector mismatch for ({ek:?}, {chunk})"),
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    push_mismatch(
+                                        &mut mismatches,
+                                        format!("corrupt primary embedding ({ek:?}, {chunk}): {}", e.message),
+                                    );
+                                }
                             }
                         }
                     }
@@ -2643,12 +2667,21 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
             );
         }
 
-        // 5. Reject any unknown table tags (> TAG_LIVE_MAP) in the vector sub-DB.
+        // 5. Reject any unknown table tags (> TAG_LIVE_MAP) and verify total sub-DB entry count
+        //    matches `meta + nodes + pending + live_map` (catching stray keys under valid tags too).
         {
             let mut cur = txn.cursor(db)?;
             if let Some((k, _)) = cur.seek_ge(&[TAG_LIVE_MAP + 1])? {
                 push_mismatch(&mut mismatches, format!("unknown HNSW table tag 0x{:02x}", k[0]));
             }
+        }
+        let expected_entries = has_meta + node_entry_count + actual_pending_count + live_map_count as u64;
+        let actual_entries = txn.entries(db)?;
+        if actual_entries != expected_entries {
+            push_mismatch(
+                &mut mismatches,
+                format!("HNSW sub-DB entry count {actual_entries} != expected {expected_entries} (stray keys)"),
+            );
         }
 
         Ok(mismatches)
@@ -3680,5 +3713,108 @@ mod phase3_hnsw_unit_tests {
         assert!(cur.seek_exact(b"a").is_err());
         assert!(cur.next().is_err());
         assert!(cur.prev().is_err());
+    }
+
+    #[test]
+    fn stage1c2b_check_index_reports_corrupt_primary_embedding_and_stray_keys() {
+        use elmdb_engine::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
+        use elmdb_wire::{CanonicalValue, WireOp};
+        use std::collections::BTreeMap;
+
+        let store = SimKvStore::new(SimKvConfig::default());
+        let (eng, _) = Engine::open(
+            store,
+            SimVfs::new(BootId([0xB1; 16])),
+            elmdb_sim::SimClock::new(1_000),
+            std::path::PathBuf::from("/sim-hnsw-h6"),
+            DurabilityMode::Unsafe,
+        )
+        .unwrap();
+        let raw = RawSchema {
+            types: BTreeMap::from([(
+                "Doc".into(),
+                RawType {
+                    fields: BTreeMap::from([(
+                        "title".into(),
+                        RawField { kind: RawFieldKind::String, optional: false, nullable: false },
+                    )]),
+                    indexes: BTreeMap::from([(
+                        "emb".into(),
+                        RawIndex {
+                            kind: RawIndexKind::Vector {
+                                fields: vec!["title".into()],
+                                dims: 4,
+                                quantization: "sq8".into(),
+                            },
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            )]),
+            relations: BTreeMap::new(),
+        };
+        eng.set_schema(&raw).unwrap();
+        eng.execute_batch(&[WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d1".into()),
+            fields: vec![("title".into(), CanonicalValue::String("hello".into()))],
+        }])
+        .unwrap();
+        let ek = eng.get_row("d1").unwrap().unwrap().key;
+        let def = eng.schema().indexes.iter().find(|i| i.name == "emb").unwrap().clone();
+        let vproj = VectorProjection;
+        set_entity_embeddings(&eng, def.id, ek, &[vec![1.0, 0.0, 0.0, 0.0]]).unwrap();
+
+        let run_check = || {
+            eng.with_read_pinned(|ro, schema| {
+                let d = schema.index_by_id(def.id).unwrap();
+                let db = ro.open_subdb_existing(&d.subdb_slot().name(), DbFlags::DEFAULT)?;
+                <VectorProjection as ExternalProjection<SimKvStore, SimVfs>>::check_index(
+                    &vproj,
+                    ro,
+                    schema,
+                    &eng.dbs(),
+                    d,
+                    db,
+                )
+            })
+            .unwrap()
+        };
+        // Pre-drain check (`actual_pending_count == 1`): kills `+ actual_pending_count` -> `-`.
+        assert!(run_check().is_empty());
+        drain_pending_batch(&eng, def.id, 16).unwrap();
+        assert!(run_check().is_empty());
+
+        // 1. Stray key under `TAG_META` prefix (`[TAG_META, 0x01]`) is caught by `txn.entries(db)` total check!
+        eng.run_maintenance_write(|txn, schema, _dbs| {
+            let d = schema.index_by_id(def.id).unwrap();
+            let db = txn.open_subdb(&d.subdb_slot().name(), DbFlags::DEFAULT)?;
+            txn.put(db, &[TAG_META, 0x01], b"stray")?;
+            Ok(())
+        })
+        .unwrap();
+        let m_stray = run_check();
+        assert!(m_stray.iter().any(|m| m.detail.contains("stray")), "got {m_stray:?}");
+        eng.run_maintenance_write(|txn, schema, _dbs| {
+            let d = schema.index_by_id(def.id).unwrap();
+            let db = txn.open_subdb(&d.subdb_slot().name(), DbFlags::DEFAULT)?;
+            txn.del(db, &[TAG_META, 0x01])?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(run_check().is_empty());
+
+        // 2. Corrupt primary embedding in `dbs.embeddings` reports `IndexMismatch` instead of `Err(Corrupted)`.
+        eng.run_maintenance_write(|txn, _schema, dbs| {
+            txn.put(dbs.embeddings, &primary_emb_key(def.id, ek, 0), &[0x01])?;
+            Ok(())
+        })
+        .unwrap();
+        let m_emb = run_check();
+        assert!(m_emb.iter().any(|m| m.detail.contains("corrupt primary embedding")), "got {m_emb:?}");
+        assert!(
+            m_emb.iter().any(|m| m.detail.contains("live_map")),
+            "check_index must continue past first corrupt primary embedding: {m_emb:?}"
+        );
     }
 }

@@ -21,8 +21,8 @@ use elmdb_storage::{
 use hardwood::{Durability, Ranges, Row, Seq, Snap, Tx, Unit};
 
 use crate::cursors::{
-    CursorAdvanceSpec, StoredCursorValue, advance_cursor_tx, prune_feed_to_active_cursors_tx, read_cursor_snap,
-    read_cursor_tx, reset_cursor_tx,
+    CursorAdvanceSpec, DumpCursorEntry, StoredCursorValue, advance_cursor_tx, list_cursors_for_dump_snap,
+    prune_feed_to_active_cursors_tx, read_cursor_snap, read_cursor_tx, reset_cursor_tx,
 };
 use crate::durability::DurabilityCallback;
 use crate::error::HardwoodError;
@@ -325,6 +325,9 @@ enum RoCmd {
     ReadCursor {
         name: String,
         reply: ReplyTx<Result<Option<StoredCursorValue>, HardwoodError>>,
+    },
+    ListCursorsForDump {
+        reply: ReplyTx<Result<Vec<DumpCursorEntry>, HardwoodError>>,
     },
     EndRead {
         reply: Option<ReplyTx<Result<(), StorageError>>>,
@@ -758,6 +761,9 @@ fn run_ro_loop(
             }
             RoCmd::ReadCursor { name, reply } => {
                 reply.send(read_cursor_snap(snap, &name));
+            }
+            RoCmd::ListCursorsForDump { reply } => {
+                reply.send(list_cursors_for_dump_snap(snap));
             }
             RoCmd::EndRead { reply } => return reply,
         }
@@ -2860,6 +2866,13 @@ impl HardwoodDirectReadTxn<'_> {
             Self::Actor(a) => a.read_cursor(name),
         }
     }
+
+    pub fn list_cursors_for_dump(&self) -> Result<Vec<DumpCursorEntry>, HardwoodError> {
+        match self {
+            Self::Snap(s, _) => s.list_cursors_for_dump(),
+            Self::Actor(a) => a.list_cursors_for_dump(),
+        }
+    }
 }
 
 impl HardwoodAccess for HardwoodDirectReadTxn<'_> {
@@ -3015,6 +3028,12 @@ impl HardwoodActorReadTxn {
         self.ro_queue
             .send(RoCmd::ReadCursor { name: name.to_owned(), reply: tx })
             .map_err(|_| HardwoodError::Closed)?;
+        rx.recv().map_err(|_| HardwoodError::Closed)?
+    }
+
+    pub fn list_cursors_for_dump(&self) -> Result<Vec<DumpCursorEntry>, HardwoodError> {
+        let (tx, rx) = oneshot();
+        self.ro_queue.send(RoCmd::ListCursorsForDump { reply: tx }).map_err(|_| HardwoodError::Closed)?;
         rx.recv().map_err(|_| HardwoodError::Closed)?
     }
 
@@ -4372,5 +4391,182 @@ mod queue_unit_tests {
         assert!(!u_rec.holds_in_tx(s2).unwrap(), "lost commit S2 must NOT hold after recovery");
         u_rec.abort();
         rec.close();
+    }
+
+    #[test]
+    fn stage1c2b_list_cursors_for_dump_tracks_caught_up_behind_pass_reset_and_foreign_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(HardwoodKvStore::open(dir.path(), false).unwrap());
+        let (gate, _) = elmdb_storage::DurabilityGate::open(
+            (*store).clone(),
+            elmdb_storage::OsVfs::new(),
+            dir.path(),
+            elmdb_storage::DurabilityMode::Grouped,
+        )
+        .unwrap();
+        let gate = Arc::new(gate);
+
+        // 1. Write a feed entry and advance 4 cursors:
+        //    - `behind`: at commit 1 (before commit 2's feed entry)
+        //    - `reset_me`: created then reset (soft tombstone — must be omitted)
+        //    - `mid_pass`: active `pass: ThisCommit` (must report `caught_up == false`)
+        //    - `caught`: advanced at commit 2 after the final feed entry (must report `caught_up == true`)
+        {
+            let mut u = gate.begin_write_owned().unwrap();
+            let hw = u.as_owned_txn_mut().unwrap();
+            let c_behind = hw
+                .advance_cursor_in_tx(
+                    "behind",
+                    None,
+                    &CursorAdvanceSpec {
+                        position: crate::CursorPositionTarget::ThisCommit,
+                        pass: crate::CursorPassTarget::None,
+                        version: 1,
+                    },
+                )
+                .unwrap();
+            hw.write_feed_entries_in_tx(
+                c_behind.position.sequence,
+                vec![crate::feed::FeedDeltaEntry { entity_id: "e1".into(), type_name: "Doc".into(), destroyed: false }],
+            )
+            .unwrap();
+            hw.advance_cursor_in_tx(
+                "reset_me",
+                None,
+                &CursorAdvanceSpec {
+                    position: crate::CursorPositionTarget::ThisCommit,
+                    pass: crate::CursorPassTarget::None,
+                    version: 2,
+                },
+            )
+            .unwrap();
+            u.commit().unwrap();
+        }
+        {
+            let mut u = gate.begin_write_owned().unwrap();
+            let hw = u.as_owned_txn_mut().unwrap();
+            let c_caught = hw
+                .advance_cursor_in_tx(
+                    "caught",
+                    None,
+                    &CursorAdvanceSpec {
+                        position: crate::CursorPositionTarget::ThisCommit,
+                        pass: crate::CursorPassTarget::None,
+                        version: 3,
+                    },
+                )
+                .unwrap();
+            hw.write_feed_entries_in_tx(
+                c_caught.position.sequence,
+                vec![crate::feed::FeedDeltaEntry { entity_id: "e2".into(), type_name: "Doc".into(), destroyed: false }],
+            )
+            .unwrap();
+            hw.advance_cursor_in_tx(
+                "mid_pass",
+                None,
+                &CursorAdvanceSpec {
+                    position: crate::CursorPositionTarget::ThisCommit,
+                    pass: crate::CursorPassTarget::ThisCommit,
+                    version: 4,
+                },
+            )
+            .unwrap();
+            hw.advance_cursor_in_tx(
+                "mid_key",
+                None,
+                &CursorAdvanceSpec {
+                    position: crate::CursorPositionTarget::Concrete(crate::ChangedPosition {
+                        sequence: c_caught.position.sequence,
+                        key: Some("e2".into()),
+                    }),
+                    pass: crate::CursorPassTarget::None,
+                    version: 5,
+                },
+            )
+            .unwrap();
+            assert!(hw.reset_cursor_in_tx("reset_me").unwrap());
+            u.commit().unwrap();
+        }
+
+        let check_list = |got: Vec<DumpCursorEntry>| {
+            let map: std::collections::BTreeMap<String, (u32, bool)> =
+                got.into_iter().map(|c| (c.name, (c.value.version, c.caught_up))).collect();
+            assert_eq!(map.len(), 4, "reset tombstone must be omitted, got {map:?}");
+            assert_eq!(map.get("behind"), Some(&(1, false)));
+            assert_eq!(map.get("caught"), Some(&(3, true)));
+            assert_eq!(map.get("mid_pass"), Some(&(4, false)));
+            assert_eq!(map.get("mid_key"), Some(&(5, false)));
+        };
+
+        // Owner-thread `Snap` path:
+        let direct = store.with_read(|ro| Ok::<_, StorageError>(ro.list_cursors_for_dump().unwrap())).unwrap();
+        check_list(direct);
+
+        // Foreign-thread `Actor` path (`RoCmd::ListCursorsForDump`):
+        let store_bg = std::sync::Arc::clone(&store);
+        let foreign = std::thread::spawn(move || {
+            store_bg.with_read(|ro| Ok::<_, StorageError>(ro.list_cursors_for_dump().unwrap())).unwrap()
+        })
+        .join()
+        .unwrap();
+        check_list(foreign);
+
+        store.close();
+
+        // Direct `has_feed_entries_after_snap` boundary (`deleted_through > after` vs `==`)
+        // AND `list_cursors_for_dump_snap` desync detection (`native != Some(expected_pin)`):
+        let dir2 = tempfile::tempdir().unwrap();
+        let raw_hw = HardwoodStore::open(dir2.path()).unwrap();
+        let (seq_k, _) = raw_hw
+            .write(|tx| {
+                let s = crate::store::tx_commit_seq(tx)?;
+                tx.put(
+                    crate::layout::TREE_META,
+                    crate::layout::META_FEED_DELETED_THROUGH,
+                    &crate::layout::seq_to_be_bytes(s),
+                )?;
+                Ok::<_, HardwoodError>(s)
+            })
+            .unwrap();
+        let seq_before = crate::layout::u64_to_seq(crate::layout::seq_to_u64(seq_k) - 1);
+        raw_hw
+            .read(|snap| {
+                assert!(
+                    crate::feed::has_feed_entries_after_snap(snap, seq_before)?,
+                    "deleted_through > after must report true"
+                );
+                assert!(
+                    !crate::feed::has_feed_entries_after_snap(snap, seq_k)?,
+                    "deleted_through == after with no feed entries after k must report false"
+                );
+                Ok::<_, HardwoodError>(())
+            })
+            .unwrap();
+        // Advance a cursor natively, then advance native `\0cursors` past the envelope pin to trigger desync!
+        let (c_seq, _) = raw_hw
+            .write(|tx| {
+                let c = crate::cursors::advance_cursor_tx(
+                    tx,
+                    "desync_c",
+                    None,
+                    &CursorAdvanceSpec {
+                        position: crate::CursorPositionTarget::ThisCommit,
+                        pass: crate::CursorPassTarget::None,
+                        version: 1,
+                    },
+                )?;
+                Ok::<_, HardwoodError>(c.native_pin)
+            })
+            .unwrap();
+        raw_hw
+            .write(|tx| {
+                let s2 = crate::store::tx_commit_seq(tx)?;
+                tx.advance(b"desync_c", Some(c_seq), s2)?;
+                Ok::<_, HardwoodError>(())
+            })
+            .unwrap();
+        let desync_err = raw_hw.read(crate::cursors::list_cursors_for_dump_snap).unwrap_err();
+        assert!(matches!(desync_err, HardwoodError::Corrupted(_)), "expected Corrupted, got {desync_err:?}");
+        raw_hw.close();
     }
 }

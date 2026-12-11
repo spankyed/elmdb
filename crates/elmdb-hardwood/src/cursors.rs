@@ -485,6 +485,65 @@ pub fn min_active_cursor_pin_tx(tx: &mut Tx<'_>) -> Result<Option<Seq>, Hardwood
     Ok(min_pin)
 }
 
+/// Active projection cursor snapshot returned by [`list_cursors_for_dump_snap`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DumpCursorEntry {
+    pub name: String,
+    pub value: StoredCursorValue,
+    pub caught_up: bool,
+}
+
+/// Lists every active projection cursor in `snap` together with a `caught_up` flag (`true` iff
+/// `pass == None`, `position.key == None`, and no `TREE_FEED` entries exist after `position.sequence`).
+pub fn list_cursors_for_dump_snap(snap: &mut Snap<'_>) -> Result<Vec<DumpCursorEntry>, HardwoodError> {
+    let range = (Bound::Included(META_CURSOR_ENV_PREFIX.to_vec()), Bound::Excluded(cursor_env_upper_bound()));
+    let mut out = Vec::new();
+    let mut lower = range.0;
+    loop {
+        let rows = snap.scan(TREE_META, &(lower, range.1.clone()), false, 64)?;
+        let got = rows.len();
+        if got == 0 {
+            break;
+        }
+        let last_k = rows[got - 1].0.clone();
+        for (raw_k, raw_v) in rows {
+            let Some(name_bytes) = raw_k.strip_prefix(META_CURSOR_ENV_PREFIX) else {
+                continue;
+            };
+            let env = decode_envelope(&raw_v)?;
+            if !env.active {
+                continue;
+            }
+            let name = std::str::from_utf8(name_bytes)
+                .map_err(|e| HardwoodError::Corrupted(format!("invalid UTF-8 cursor name in TREE_META: {e}")))?
+                .to_owned();
+            let expected_pin = env.native_pin.unwrap_or(env.position.sequence);
+            let native = snap.cursor(name_bytes)?;
+            if native != Some(expected_pin) {
+                return Err(HardwoodError::Corrupted(format!(
+                    "cursor '{name}' desync: native hardwood pin {native:?} != envelope pin {expected_pin:?}"
+                )));
+            }
+            let caught_up = env.pass.is_none()
+                && env.position.key.is_none()
+                && !crate::feed::has_feed_entries_after_snap(snap, env.position.sequence)?;
+            out.push(DumpCursorEntry {
+                name,
+                value: StoredCursorValue {
+                    position: env.position,
+                    pass: env.pass,
+                    version: env.version,
+                    native_pin: expected_pin,
+                    rev: env.rev,
+                },
+                caught_up,
+            });
+        }
+        lower = Bound::Excluded(last_k);
+    }
+    Ok(out)
+}
+
 /// Part-1 active-cursor feed pruner (`api-decisions.md` §14 item 4): called once at unit commit
 /// finalization whenever any cursor was advanced or reset, pruning `TREE_FEED` entries strictly
 /// below `min(active cursors)` and raising `meta["feed_deleted_through"]`.
