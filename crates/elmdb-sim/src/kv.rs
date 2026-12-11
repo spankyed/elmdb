@@ -825,7 +825,6 @@ impl KvWrite for SimRwTxn {
 
     fn open_subdb(&mut self, name: &str, flags: DbFlags) -> Result<SubDbHandle, StorageError> {
         validate_subdb_name(name)?;
-        let max_dbs = self.inner.lock().config.max_dbs;
         let depth = self.savepoint_depth();
         let snap = self.top_mut();
         if let Some(&handle) = snap.by_name.get(name) {
@@ -839,9 +838,6 @@ impl KvWrite for SimRwTxn {
             return Err(StorageError::InvalidState(
                 "creating a new sub-DB inside a nested savepoint is forbidden; open at root write txn".into(),
             ));
-        }
-        if snap.dbs.len() >= max_dbs as usize {
-            return Err(StorageError::DbsFull { max_dbs });
         }
         let handle = SubDbHandle::from_raw(snap.next_handle);
         snap.next_handle += 1;
@@ -910,6 +906,20 @@ impl KvWrite for SimRwTxn {
         }
         snap.dirty = true;
         Ok(())
+    }
+
+    fn drop_subdb(&mut self, name: &str) -> Result<bool, StorageError> {
+        validate_subdb_name(name)?;
+        let snap = self.top_mut();
+        let Some(handle) = snap.by_name.remove(name) else {
+            return Ok(false);
+        };
+        if let Some(sub) = snap.dbs.remove(&handle) {
+            let freed: usize = sub.entries.iter().map(|(k, v)| k.as_bytes().len() + v.len()).sum();
+            snap.approx_bytes = snap.approx_bytes.saturating_sub(freed);
+        }
+        snap.dirty = true;
+        Ok(true)
     }
 
     fn begin_savepoint(&mut self) -> Result<u32, StorageError> {
@@ -1392,5 +1402,64 @@ mod tests {
             "same roots_sha256 with mismatched txnid must be rejected"
         );
         drop(wg);
+    }
+
+    #[test]
+    fn stage2a_drop_subdb_reclaims_approx_bytes_and_validates_name() {
+        use elmdb_storage::KvRead;
+
+        // Exact `map_size = 100` bytes: putting a 10-byte key + 50-byte value consumes 60 bytes;
+        // dropping that sub-DB must reclaim exactly `10 + 50 = 60` bytes (killing `+ -> -` and `+ -> *`)
+        // so a second 60-byte entry fits without hitting `MapFull`, while a 101-byte entry still fails.
+        let store = SimKvStore::new(SimKvConfig { map_size: 100, ..SimKvConfig::default() });
+        let (gate, _) = DurabilityGate::open(
+            store,
+            SimVfs::new(BootId([3; 16])),
+            Path::new("/sim-drop-subdb"),
+            DurabilityMode::Unsafe,
+        )
+        .unwrap();
+        {
+            let mut rw = gate.begin_write().unwrap();
+            // Invalid sub-DB names must be rejected by `validate_subdb_name`.
+            assert!(matches!(rw.drop_subdb(""), Err(StorageError::BadValSize { len: 0 })));
+            assert!(matches!(rw.drop_subdb("bad\0name"), Err(StorageError::InvalidState(_))));
+            // Missing sub-DB returns `Ok(false)`.
+            assert!(!rw.drop_subdb("idx/1/0").unwrap());
+
+            let h1 = rw.open_subdb("idx/1/0", DbFlags::DEFAULT).unwrap();
+            rw.put(h1, &[b'k'; 10], &[b'v'; 50]).unwrap();
+            // Without dropping, a second 60-byte entry exceeds `map_size = 100` (`60 + 60 > 100`).
+            assert!(matches!(rw.put(h1, &[b'm'; 10], &[b'w'; 50]), Err(StorageError::MapFull { .. })));
+            // Dropping `idx/1/0` returns `Ok(true)` and reclaims exactly 60 bytes (leaving 0 used).
+            assert!(rw.drop_subdb("idx/1/0").unwrap());
+            assert!(!rw.drop_subdb("idx/1/0").unwrap());
+
+            // Now a 90-byte entry fits (0 + 90 <= 100), proving at least 50 bytes were reclaimed,
+            // AND a 15-byte entry on top exceeds 100 (90 + 15 = 105 > 100), proving exact arithmetic.
+            let h2 = rw.open_subdb("idx/1/1", DbFlags::DEFAULT).unwrap();
+            rw.put(h2, &[b'a'; 10], &[b'b'; 80]).unwrap();
+            assert!(matches!(rw.put(h2, &[b'c'; 5], &[b'd'; 10]), Err(StorageError::MapFull { .. })));
+            // Dropping `idx/1/1` with 10+80=90 bytes leaves 0 bytes; then 40+40=80 bytes fits,
+            // whereas `+ -> -` (reclaiming 0 via saturating_sub) would fail to fit 80 bytes!
+            assert!(rw.drop_subdb("idx/1/1").unwrap());
+            let h3 = rw.open_subdb("idx/1/2", DbFlags::DEFAULT).unwrap();
+            rw.put(h3, &[b'e'; 40], &[b'f'; 40]).unwrap();
+            // Putting 21 more bytes fails (`80 + 21 > 100`), killing `+ -> *` (which would saturate to 0
+            // after an earlier partial drop of a 2-key DB). Let's explicitly test a 2-key partial drop too:
+            let h4 = rw.open_subdb("idx/2/0", DbFlags::DEFAULT).unwrap();
+            rw.put(h4, &[b'g'; 5], &[b'h'; 5]).unwrap(); // total = 90
+            assert!(rw.drop_subdb("idx/2/0").unwrap()); // reclaims 5 + 5 = 10 (NOT 5 * 5 = 25!), so total = 80
+            // 20 more bytes fits (80 + 20 = 100), 21 more bytes fails (80 + 21 = 101 > 100)!
+            // With `+ -> *`, dropping `idx/2/0` would have reclaimed 25 bytes (leaving 65), so 21 would succeed!
+            assert!(matches!(rw.put(h3, &[b'x'; 1], &[b'y'; 20]), Err(StorageError::MapFull { .. })));
+            rw.put(h3, &[b'x'; 1], &[b'y'; 19]).unwrap();
+            rw.commit().unwrap();
+        }
+        let ro = gate.begin_read().unwrap();
+        assert!(ro.open_subdb_existing("idx/1/0", DbFlags::DEFAULT).unwrap().is_none());
+        assert!(ro.open_subdb_existing("idx/1/1", DbFlags::DEFAULT).unwrap().is_none());
+        assert!(ro.open_subdb_existing("idx/2/0", DbFlags::DEFAULT).unwrap().is_none());
+        assert!(ro.open_subdb_existing("idx/1/2", DbFlags::DEFAULT).unwrap().is_some());
     }
 }

@@ -638,7 +638,7 @@ pub fn set_entity_embeddings<S: KvStore, V: Vfs, C: Clock>(
         let def = schema
             .index_by_id(index_id)
             .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0)))?;
-        let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+        let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
         set_entity_embeddings_in_txn(txn, dbs, def, db, entity, chunks)
     })?;
     Ok(hint)
@@ -653,8 +653,8 @@ pub fn set_entity_embeddings_by_ext_id<S: KvStore, V: Vfs, C: Clock>(
     index_name: &str,
     ext_id: &str,
     chunks: &[Vec<f32>],
-) -> Result<(IndexId, u16, BackpressureHint, MaintReceipt)> {
-    let ((index_id, slot, hint), mr) = engine.run_maintenance_write(|txn, schema, dbs| {
+) -> Result<(IndexId, BackpressureHint, MaintReceipt)> {
+    let ((index_id, hint), mr) = engine.run_maintenance_write(|txn, schema, dbs| {
         let entity = elmdb_engine::lookup_ext_id_in_txn(txn, dbs, ext_id)?
             .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity '{ext_id}' not found")))?;
         let row = read_packed_row(txn, dbs, entity)?
@@ -706,8 +706,7 @@ pub fn set_entity_embeddings_by_ext_id<S: KvStore, V: Vfs, C: Clock>(
         }
 
         let index_id = def.id;
-        let slot = def.slot;
-        let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+        let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
         let mut meta = load_meta_or_init(txn, db, def)?;
         let old_chunks = list_live_chunks_for_entity(txn, db, entity)?;
 
@@ -749,14 +748,13 @@ pub fn set_entity_embeddings_by_ext_id<S: KvStore, V: Vfs, C: Clock>(
         txn.put(db, &[TAG_META], &meta.encode())?;
         Ok((
             index_id,
-            slot,
             BackpressureHint {
                 pending_count: meta.pending_count,
                 backpressure: meta.pending_count > PENDING_BACKPRESSURE_THRESHOLD,
             },
         ))
     })?;
-    Ok((index_id, slot, hint, mr))
+    Ok((index_id, hint, mr))
 }
 
 /// Removes all embeddings for `entity` in `index_id` cleanly (both primary and derived).
@@ -772,7 +770,7 @@ pub fn delete_entity_embeddings<S: KvStore, V: Vfs, C: Clock>(
         if !matches!(def.kind, IndexKind::Vector { .. }) {
             return Err(ElmdbError::new(ErrorCode::InvalidArgument, "index is not a Vector index"));
         }
-        let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+        let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
         remove_all_chunks_for_entity(txn, dbs, db, def, entity, true)
     })?;
     Ok(())
@@ -1479,13 +1477,13 @@ pub fn drain_pending_batch<S: KvStore, V: Vfs, C: Clock>(
     Ok(drain_pending_batch_with_receipt(engine, index_id, batch_size)?.0)
 }
 
-/// Like `drain_pending_batch`, also returning `Some((active_slot, maint_receipt))` whenever a
+/// Like `drain_pending_batch`, also returning `Some(maint_receipt)` whenever a
 /// maintenance write actually committed (returning `None` without bumping `maint_seq` on 0-work races!).
 pub fn drain_pending_batch_with_receipt<S: KvStore, V: Vfs, C: Clock>(
     engine: &Engine<S, V, C>,
     index_id: IndexId,
     batch_size: usize,
-) -> Result<(DrainResult, Option<(u16, MaintReceipt)>)> {
+) -> Result<(DrainResult, Option<MaintReceipt>)> {
     // Fast RO pre-check validating IndexKind::Vector and inspecting both pending queue and compaction state.
     {
         let (ro, schema) = engine.begin_read_pinned()?;
@@ -1495,7 +1493,7 @@ pub fn drain_pending_batch_with_receipt<S: KvStore, V: Vfs, C: Clock>(
         if !matches!(def.kind, IndexKind::Vector { .. }) {
             return Err(ElmdbError::new(ErrorCode::InvalidArgument, "index is not a Vector index"));
         }
-        let Some(db) = engine.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)? else {
+        let Some(db) = engine.gate().open_subdb_ro(&ro, &def.tree_name(), DbFlags::DEFAULT)? else {
             return Ok((DrainResult { processed: 0, needs_compaction: false }, None));
         };
         let meta = load_meta_or_init(&ro, db, def)?;
@@ -1515,18 +1513,17 @@ pub fn drain_pending_batch_with_receipt<S: KvStore, V: Vfs, C: Clock>(
         let def = schema
             .index_by_id(index_id)
             .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0)))?;
-        let slot = def.slot;
-        let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+        let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
         let (res, did_work) = drain_pending_in_txn(txn, dbs, def, db, limit)?;
         if !did_work {
             // Concurrent drainer already emptied `TAG_PENDING`: abort cleanly without bumping `maint_seq`.
             empty_needs_compaction = res.needs_compaction;
             return Ok(None);
         }
-        Ok(Some((res, slot)))
+        Ok(Some(res))
     })?;
     match committed {
-        Some(((result, slot), mr)) => Ok((result, Some((slot, mr)))),
+        Some((result, mr)) => Ok((result, Some(mr))),
         None => Ok((DrainResult { processed: 0, needs_compaction: empty_needs_compaction }, None)),
     }
 }
@@ -1629,7 +1626,7 @@ pub fn compact_now_with_receipt<S: KvStore, V: Vfs, C: Clock>(
     engine: &Engine<S, V, C>,
     index_id: IndexId,
 ) -> Result<(VectorStats, MaintReceipt)> {
-    engine.swap_index_slot(index_id, |txn, schema, dbs, old_db, staging_db| {
+    engine.swap_index_tree(index_id, |txn, schema, dbs, old_db, staging_db| {
         let def = schema
             .index_by_id(index_id)
             .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0)))?;
@@ -1712,7 +1709,7 @@ pub fn stats<S: KvStore, V: Vfs, C: Clock>(engine: &Engine<S, V, C>, index_id: I
     let def = schema
         .index_by_id(index_id)
         .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0)))?;
-    let Some(db) = engine.gate().open_subdb_ro(&txn, &def.subdb_slot().name(), DbFlags::DEFAULT)? else {
+    let Some(db) = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT)? else {
         let IndexKind::Vector { dims, quantization, .. } = &def.kind else {
             return Err(ElmdbError::new(ErrorCode::InvalidArgument, "index is not a Vector index"));
         };
@@ -3020,7 +3017,7 @@ mod phase3_hnsw_unit_tests {
                 };
                 eng.run_maintenance_write(|txn, sc, dbs| {
                     let def = &sc.indexes[0];
-                    let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                    let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                     <VectorProjection as ExternalProjection<SimKvStore, SimVfs>>::apply_entity_delta(
                         &VectorProjection,
                         txn,
@@ -3033,11 +3030,7 @@ mod phase3_hnsw_unit_tests {
                 })
                 .unwrap();
                 let (ro, sc) = eng.begin_read_pinned().unwrap();
-                let db = eng
-                    .gate()
-                    .open_subdb_ro(&ro, &sc.indexes[0].subdb_slot().name(), DbFlags::DEFAULT)
-                    .unwrap()
-                    .unwrap();
+                let db = eng.gate().open_subdb_ro(&ro, &sc.indexes[0].tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
                 let h = vector_health_in_txn(&ro, db, &sc.indexes[0]).unwrap();
                 assert_eq!(h.pending_count, 0, "non-source edit must not re-enqueue drained embedding");
                 assert!(!crate::read_entity_embeddings(&ro, &eng.dbs(), idx_id, k1, 4).unwrap().is_empty());
@@ -3096,7 +3089,7 @@ mod phase3_hnsw_unit_tests {
             assert!(reg.check(&eng, None).unwrap().is_ok());
             eng.run_maintenance_write(|txn, sc, _dbs| {
                 let def = &sc.indexes[0];
-                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                 mutate(txn, db, def, k1, k2);
                 Ok(())
             })
@@ -3129,7 +3122,7 @@ mod phase3_hnsw_unit_tests {
                 include: vec![],
                 preview_field: None,
             };
-            let db = eng.gate().open_subdb_ro(&ro, &sc.indexes[0].subdb_slot().name(), DbFlags::DEFAULT).unwrap();
+            let db = eng.gate().open_subdb_ro(&ro, &sc.indexes[0].tree_name(), DbFlags::DEFAULT).unwrap();
             assert!(
                 <VectorProjection as ExternalProjection<SimKvStore, SimVfs>>::check_index(
                     &VectorProjection,
@@ -3351,7 +3344,7 @@ mod phase3_hnsw_unit_tests {
         {
             let (eng, _, _, _, _, _) = make_vec_engine();
             eng.run_maintenance_write(|txn, sc, _dbs| {
-                let db = txn.open_subdb(&sc.indexes[0].subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = txn.open_subdb(&sc.indexes[0].tree_name(), DbFlags::DEFAULT)?;
                 for target in [db, eng.dbs().embeddings] {
                     let mut keys = Vec::new();
                     {
@@ -3370,7 +3363,7 @@ mod phase3_hnsw_unit_tests {
             })
             .unwrap();
             let (ro, sc) = eng.begin_read_pinned().unwrap();
-            let db = eng.gate().open_subdb_ro(&ro, &sc.indexes[0].subdb_slot().name(), DbFlags::DEFAULT).unwrap();
+            let db = eng.gate().open_subdb_ro(&ro, &sc.indexes[0].tree_name(), DbFlags::DEFAULT).unwrap();
             assert!(
                 <VectorProjection as ExternalProjection<SimKvStore, SimVfs>>::check_index(
                     &VectorProjection,
@@ -3518,7 +3511,7 @@ mod phase3_hnsw_unit_tests {
 
             // Rewrite neighbor lists into a valid asymmetric graph: 0<->1, 2->[1], 3->[2] (weakly connected).
             eng.run_maintenance_write(|txn, sc, _dbs| {
-                let db = txn.open_subdb(&sc.indexes[0].subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = txn.open_subdb(&sc.indexes[0].tree_name(), DbFlags::DEFAULT)?;
                 let mut m = load_meta_or_init(txn, db, &sc.indexes[0])?;
                 m.entry_point = Some(0);
                 m.max_level = 0;
@@ -3534,7 +3527,7 @@ mod phase3_hnsw_unit_tests {
             .unwrap();
             {
                 let (ro, sc) = eng.begin_read_pinned().unwrap();
-                let db = eng.gate().open_subdb_ro(&ro, &sc.indexes[0].subdb_slot().name(), DbFlags::DEFAULT).unwrap();
+                let db = eng.gate().open_subdb_ro(&ro, &sc.indexes[0].tree_name(), DbFlags::DEFAULT).unwrap();
                 let ok_mismatches = <VectorProjection as ExternalProjection<SimKvStore, SimVfs>>::check_index(
                     &VectorProjection,
                     &ro,
@@ -3549,7 +3542,7 @@ mod phase3_hnsw_unit_tests {
 
             // Split into two disconnected components: `{0 <-> 1}` and `{2 <-> 3}` (every node has degree >= 1!).
             eng.run_maintenance_write(|txn, sc, _dbs| {
-                let db = txn.open_subdb(&sc.indexes[0].subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = txn.open_subdb(&sc.indexes[0].tree_name(), DbFlags::DEFAULT)?;
                 for (nid, nb) in [(0u32, vec![1u32]), (1, vec![0]), (2, vec![3]), (3, vec![2])] {
                     let mut n = load_node(txn, db, nid, 4)?;
                     n.level = 0;
@@ -3561,7 +3554,7 @@ mod phase3_hnsw_unit_tests {
             .unwrap();
             {
                 let (ro, sc) = eng.begin_read_pinned().unwrap();
-                let db = eng.gate().open_subdb_ro(&ro, &sc.indexes[0].subdb_slot().name(), DbFlags::DEFAULT).unwrap();
+                let db = eng.gate().open_subdb_ro(&ro, &sc.indexes[0].tree_name(), DbFlags::DEFAULT).unwrap();
                 let bad_mismatches = <VectorProjection as ExternalProjection<SimKvStore, SimVfs>>::check_index(
                     &VectorProjection,
                     &ro,
@@ -3768,7 +3761,7 @@ mod phase3_hnsw_unit_tests {
         let run_check = || {
             eng.with_read_pinned(|ro, schema| {
                 let d = schema.index_by_id(def.id).unwrap();
-                let db = ro.open_subdb_existing(&d.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = ro.open_subdb_existing(&d.tree_name(), DbFlags::DEFAULT)?;
                 <VectorProjection as ExternalProjection<SimKvStore, SimVfs>>::check_index(
                     &vproj,
                     ro,
@@ -3788,7 +3781,7 @@ mod phase3_hnsw_unit_tests {
         // 1. Stray key under `TAG_META` prefix (`[TAG_META, 0x01]`) is caught by `txn.entries(db)` total check!
         eng.run_maintenance_write(|txn, schema, _dbs| {
             let d = schema.index_by_id(def.id).unwrap();
-            let db = txn.open_subdb(&d.subdb_slot().name(), DbFlags::DEFAULT)?;
+            let db = txn.open_subdb(&d.tree_name(), DbFlags::DEFAULT)?;
             txn.put(db, &[TAG_META, 0x01], b"stray")?;
             Ok(())
         })
@@ -3797,7 +3790,7 @@ mod phase3_hnsw_unit_tests {
         assert!(m_stray.iter().any(|m| m.detail.contains("stray")), "got {m_stray:?}");
         eng.run_maintenance_write(|txn, schema, _dbs| {
             let d = schema.index_by_id(def.id).unwrap();
-            let db = txn.open_subdb(&d.subdb_slot().name(), DbFlags::DEFAULT)?;
+            let db = txn.open_subdb(&d.tree_name(), DbFlags::DEFAULT)?;
             txn.del(db, &[TAG_META, 0x01])?;
             Ok(())
         })

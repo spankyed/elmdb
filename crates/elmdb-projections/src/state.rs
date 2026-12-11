@@ -55,16 +55,14 @@ impl BuildState {
 pub struct IndexStatus {
     pub index_id: IndexId,
     pub name: String,
-    pub slot: u16,
     pub state: BuildState,
 }
 
-/// Storage statistics for one projection sub-DB.
+/// Storage statistics for one projection tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectionStats {
     pub index_id: IndexId,
     pub name: String,
-    pub slot: u16,
     pub entry_count: u64,
     pub key_bytes: u64,
     pub value_bytes: u64,

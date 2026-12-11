@@ -1684,7 +1684,7 @@ struct FullAuditRecorder {
     point_masks: Vec<(EntityKey, FieldMask)>,
     all_field_keys: Vec<EntityKey>,
     edge_adjs: Vec<(EntityKey, EdgeDir)>,
-    subdb_ranges: Vec<(u16, Vec<u8>, Vec<u8>)>,
+    subdb_ranges: Vec<(IndexId, Vec<u8>, Vec<u8>)>,
 }
 
 impl QueryReadRecorder for FullAuditRecorder {
@@ -1697,8 +1697,8 @@ impl QueryReadRecorder for FullAuditRecorder {
     fn record_edge_adj(&mut self, entity: EntityKey, _rel_kinds: &[RelKindId], dir: EdgeDir) {
         self.edge_adjs.push((entity, dir));
     }
-    fn record_subdb_range(&mut self, slot: u16, low: &[u8], high: &[u8]) {
-        self.subdb_ranges.push((slot, low.to_vec(), high.to_vec()));
+    fn record_subdb_range(&mut self, index_id: IndexId, low: &[u8], high: &[u8]) {
+        self.subdb_ranges.push((index_id, low.to_vec(), high.to_vec()));
     }
 }
 
@@ -2565,7 +2565,7 @@ fn batch_d_order_index_checks_collator_stamp_when_limit_within_missing_keys() {
     let order_idx = engine.schema().indexes.iter().find(|i| i.name == "note_title_order").unwrap().clone();
     engine
         .run_maintenance_write(|txn, _schema, _dbs| {
-            let db = txn.open_subdb(&order_idx.subdb_slot().name(), elmdb_storage::DbFlags::DEFAULT)?;
+            let db = txn.open_subdb(&order_idx.tree_name(), elmdb_storage::DbFlags::DEFAULT)?;
             txn.put(db, &[0x00], &[0xAA; 32])?;
             Ok(())
         })
@@ -2904,7 +2904,7 @@ fn phase2_fast_path_telemetry_and_mutant_boundaries() {
         fn record_edge_adj(&mut self, _entity: EntityKey, _rel_kinds: &[RelKindId], _dir: EdgeDir) {
             self.edge_adj += 1;
         }
-        fn record_subdb_range(&mut self, _slot: u16, _low: &[u8], _high: &[u8]) {
+        fn record_subdb_range(&mut self, _index_id: IndexId, _low: &[u8], _high: &[u8]) {
             self.subdb_ranges += 1;
         }
     }
@@ -4234,7 +4234,7 @@ fn phase2_round2_mutant_kill_coverage() {
         fn record_indexed_eq(&mut self, _id: IndexId, _h: u64) {
             self.indexed_eqs += 1;
         }
-        fn record_subdb_range(&mut self, _slot: u16, _l: &[u8], _h: &[u8]) {
+        fn record_subdb_range(&mut self, _index_id: IndexId, _l: &[u8], _h: &[u8]) {
             self.ranges += 1;
         }
         fn record_point_entity(&mut self, _key: EntityKey, _fields: &FieldMask) {
@@ -4477,12 +4477,12 @@ fn phase2_round2_mutant_kill_coverage() {
 fn phase4_topk_watermark_recording_and_covering_paths() {
     #[derive(Default)]
     struct TopKRec {
-        ranges: Vec<(u16, Vec<u8>, Vec<u8>)>,
+        ranges: Vec<(IndexId, Vec<u8>, Vec<u8>)>,
         watermarks: Vec<(TypeId, FieldId, OrderDir, CanonicalValue, EntityKey)>,
     }
     impl QueryReadRecorder for TopKRec {
-        fn record_subdb_range(&mut self, slot: u16, low: &[u8], high: &[u8]) {
-            self.ranges.push((slot, low.to_vec(), high.to_vec()));
+        fn record_subdb_range(&mut self, index_id: IndexId, low: &[u8], high: &[u8]) {
+            self.ranges.push((index_id, low.to_vec(), high.to_vec()));
         }
         fn record_topk_watermark(
             &mut self,
@@ -5450,15 +5450,15 @@ fn keyset_cursor_index_seeks_match_unoptimized_and_stay_bounded_with_watch_sound
     // 4. Watch recording soundness: keyset field order records full subdb range `[0x01, 0x05)` (not top-K watermark).
     #[derive(Default)]
     struct KeysetRec {
-        subdb_ranges: Vec<(u16, Vec<u8>, Vec<u8>)>,
+        subdb_ranges: Vec<(IndexId, Vec<u8>, Vec<u8>)>,
         topks: usize,
     }
     impl QueryReadRecorder for KeysetRec {
         fn is_noop(&self) -> bool {
             false
         }
-        fn record_subdb_range(&mut self, slot: u16, start_inc: &[u8], end_exc: &[u8]) {
-            self.subdb_ranges.push((slot, start_inc.to_vec(), end_exc.to_vec()));
+        fn record_subdb_range(&mut self, index_id: IndexId, start_inc: &[u8], end_exc: &[u8]) {
+            self.subdb_ranges.push((index_id, start_inc.to_vec(), end_exc.to_vec()));
         }
         fn record_topk_watermark(
             &mut self,
@@ -5482,10 +5482,10 @@ fn keyset_cursor_index_seeks_match_unoptimized_and_stay_bounded_with_watch_sound
     });
     let mut rec = KeysetRec::default();
     let _ = qe.execute_tracked(&engine, &watched_plan, ExecBudgets::default(), &mut rec).unwrap();
-    let score_slot = engine.schema().indexes.iter().find(|i| i.name == "note_score").unwrap().slot;
+    let score_idx_id = engine.schema().indexes.iter().find(|i| i.name == "note_score").unwrap().id;
     assert_eq!(rec.topks, 0, "keyset page must not record a top-K watermark");
     assert!(
-        rec.subdb_ranges.iter().any(|(s, a, b)| *s == score_slot && a == &[0x01] && b == &[0x05]),
+        rec.subdb_ranges.iter().any(|(s, a, b)| *s == score_idx_id && a == &[0x01] && b == &[0x05]),
         "keyset page must record full [0x01, 0x05) range on note_score slot, got {:?}",
         rec.subdb_ranges
     );

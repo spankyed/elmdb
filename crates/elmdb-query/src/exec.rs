@@ -134,7 +134,7 @@ pub trait QueryReadRecorder {
     fn record_edge_adj(&mut self, _entity: EntityKey, _rel_kinds: &[RelKindId], _dir: EdgeDir) {}
     fn record_type_scan(&mut self, _type_id: TypeId) {}
     fn record_all_entities(&mut self) {}
-    fn record_subdb_range(&mut self, _slot: u16, _low: &[u8], _high: &[u8]) {}
+    fn record_subdb_range(&mut self, _index_id: IndexId, _low: &[u8], _high: &[u8]) {}
     /// Records an exact Top-K boundary watermark for unfiltered live `OrderSlice(Source(Type), Field { locale: None }, after: None, limit: Some(K))`
     /// when execution returned a full `K`-row window whose worst (boundary) element is `(boundary_val, boundary_key)`.
     fn record_topk_watermark(
@@ -559,7 +559,7 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
             .schema
             .index_by_id(index_id)
             .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0)))?;
-        let handle = self.txn.open_subdb_existing(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+        let handle = self.txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)?;
         Ok(handle)
     }
 
@@ -1821,9 +1821,9 @@ fn index_has_aux_spillover<R: KvRead>(
     // Always record ALL potentially relevant aux partitions BEFORE any early return so callers
     // that proceed to scan `TAG_WITHOUT`/`TAG_UNORDERED` (e.g. `eval_filter` General Path B)
     // never miss a watch invalidation dependency!
-    ctx.recorder.record_subdb_range(m.slot, &[0x04], &[0x05]);
+    ctx.recorder.record_subdb_range(m.index_id, &[0x04], &[0x05]);
     if !m.binds_all_columns() {
-        ctx.recorder.record_subdb_range(m.slot, &[0x02], &[0x04]);
+        ctx.recorder.record_subdb_range(m.index_id, &[0x02], &[0x04]);
         value::has_any_aux_keys(ctx.txn, db)
     } else {
         value::has_long_keys(ctx.txn, db)
@@ -1952,7 +1952,7 @@ fn try_covering_rows<R: KvRead>(
     // covers the requested fields, otherwise scan all ready `Value` indexes (key + `include` columns)
     // BEFORE opening the sub-DB or probing aux spillover partitions.
     let mut defer_topk_record = false;
-    let (slot, db, index_name, col_plan, include_len, order_col_spec, byte_range) = if !conjuncts.is_empty() {
+    let (index_id, db, index_name, col_plan, include_len, order_col_spec, byte_range) = if !conjuncts.is_empty() {
         struct BestCompoundCovering {
             score: crate::optimizer::CompoundMatchScore,
             store_ext_id: bool,
@@ -2039,7 +2039,7 @@ fn try_covering_rows<R: KvRead>(
             let hint = field_decode_hint(&tdef.field_by_id(of)?.kind)?;
             Some((col_idx, hint))
         });
-        (m.slot, db, m.index_name, col_plan, include_len, order_col_spec, m.byte_range)
+        (m.index_id, db, m.index_name, col_plan, include_len, order_col_spec, m.byte_range)
     } else if let Some(of) = order_field {
         let cached_idx = ctx.cached_strategy.and_then(|s| match &s.order_plan {
             Some(OrderPlan::ValueIndexScan(index_id) | OrderPlan::ValueKeyset(index_id)) => {
@@ -2108,13 +2108,13 @@ fn try_covering_rows<R: KvRead>(
             defer_topk_record = true;
         }
         let order_col_spec = tdef.field_by_id(of).and_then(|fd| field_decode_hint(&fd.kind)).map(|hint| (0usize, hint));
-        (idx.slot, db, idx.name.clone(), col_plan, include_len, order_col_spec, Some((vec![0x01], vec![0x02])))
+        (idx.id, db, idx.name.clone(), col_plan, include_len, order_col_spec, Some((vec![0x01], vec![0x02])))
     } else {
         return Ok(None);
     };
 
     let Some((start_inc, end_exc)) = byte_range else {
-        ctx.recorder.record_subdb_range(slot, &[0x01], &[0x02]);
+        ctx.recorder.record_subdb_range(index_id, &[0x01], &[0x02]);
         if order_field.is_some() {
             ctx.explain.order_pushdown = Some(index_name);
         }
@@ -2124,9 +2124,9 @@ fn try_covering_rows<R: KvRead>(
     if !defer_topk_record {
         if conjuncts.is_empty() && order_field.is_some() {
             // Unfiltered order scan without TopK watermark must cover all 4 partitions (`0x01..0x05`).
-            ctx.recorder.record_subdb_range(slot, &[0x01], &[0x05]);
+            ctx.recorder.record_subdb_range(index_id, &[0x01], &[0x05]);
         } else {
-            ctx.recorder.record_subdb_range(slot, &start_inc, &end_exc);
+            ctx.recorder.record_subdb_range(index_id, &start_inc, &end_exc);
         }
     }
     if cap == 0 {
@@ -2290,7 +2290,7 @@ fn try_covering_rows<R: KvRead>(
             };
             ctx.recorder.record_topk_watermark(type_id, of, dir, &boundary_val, last.key);
         } else {
-            ctx.recorder.record_subdb_range(slot, &[0x01], &[0x05]);
+            ctx.recorder.record_subdb_range(index_id, &[0x01], &[0x05]);
         }
     }
     if order_field.is_some() {
@@ -2331,7 +2331,7 @@ fn eval_terminal<R: KvRead>(
                 {
                     let count = match m.byte_range {
                         None => {
-                            ctx.recorder.record_subdb_range(m.slot, &[0x01], &[0x02]);
+                            ctx.recorder.record_subdb_range(m.index_id, &[0x01], &[0x02]);
                             0
                         }
                         Some((ref start_inc, ref end_exc)) => {
@@ -2342,7 +2342,7 @@ fn eval_terminal<R: KvRead>(
                             {
                                 ctx.recorder.record_indexed_eq(m.index_id, hash_canonical_value(val));
                             } else {
-                                ctx.recorder.record_subdb_range(m.slot, start_inc, end_exc);
+                                ctx.recorder.record_subdb_range(m.index_id, start_inc, end_exc);
                             }
                             value::count_range_headers(ctx.txn, db, start_inc, end_exc)?
                         }
@@ -2513,7 +2513,7 @@ fn eval_terminal<R: KvRead>(
                 && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
                 && let Some(db) = ctx.open_index_ro(idx.id)?
             {
-                ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
+                ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x05]);
                 if !value::has_long_keys(ctx.txn, db)? && !value::has_unordered_keys(ctx.txn, db)? {
                     let mut acc = ExactSum::default();
                     let cancel = ctx.budgets.cancel;
@@ -2615,7 +2615,7 @@ fn eval_terminal<R: KvRead>(
                 && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
                 && let Some(db) = ctx.open_index_ro(idx.id)?
             {
-                ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
+                ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x05]);
                 if !value::has_long_keys(ctx.txn, db)? && !value::has_unordered_keys(ctx.txn, db)? {
                     ctx.check_cancel()?;
                     let mut counts: Vec<(CanonicalValue, u64)> = Vec::new();
@@ -2982,7 +2982,7 @@ fn eval_filter<R: KvRead>(
                 && !index_has_aux_spillover(ctx, db, &m)?
             {
                 let Some((start_inc, end_exc)) = m.byte_range.clone() else {
-                    ctx.recorder.record_subdb_range(m.slot, &[0x01], &[0x02]);
+                    ctx.recorder.record_subdb_range(m.index_id, &[0x01], &[0x02]);
                     ctx.explain.pushed_filters.push(format!("CompoundEmpty({})", m.index_name));
                     return Ok(StreamOp::empty());
                 };
@@ -2993,7 +2993,7 @@ fn eval_filter<R: KvRead>(
                 {
                     ctx.recorder.record_indexed_eq(m.index_id, hash_canonical_value(val));
                 } else {
-                    ctx.recorder.record_subdb_range(m.slot, &start_inc, &end_exc);
+                    ctx.recorder.record_subdb_range(m.index_id, &start_inc, &end_exc);
                 }
                 ctx.explain.pushed_filters.push(format!("ValueStream({})", m.index_name));
                 let is_covering = ctx.schema.index_by_id(m.index_id).is_some_and(index_is_covering);
@@ -3039,11 +3039,11 @@ fn eval_filter<R: KvRead>(
             let has_aux = index_has_aux_spillover(ctx, db, &m)?;
             let mut keys = match m.byte_range.clone() {
                 None => {
-                    ctx.recorder.record_subdb_range(m.slot, &[0x01], &[0x02]);
+                    ctx.recorder.record_subdb_range(m.index_id, &[0x01], &[0x02]);
                     Vec::new()
                 }
                 Some((start_inc, end_exc)) => {
-                    ctx.recorder.record_subdb_range(m.slot, &start_inc, &end_exc);
+                    ctx.recorder.record_subdb_range(m.index_id, &start_inc, &end_exc);
                     let is_covering = ctx.schema.index_by_id(m.index_id).is_some_and(index_is_covering);
                     let mut cur = ValueIndexChunkCursor::new(start_inc, end_exc, false);
                     let mut acc = Vec::new();
@@ -3224,7 +3224,7 @@ fn try_pushdown_conjunct<R: KvRead>(
                     } else {
                         // Compound index: prefix scan covers TAG_MAIN + aux partitions (TAG_WITHOUT/TAG_UNORDERED/TAG_LONG)
                         // because rows with missing/unordered trailing fields live in TAG_WITHOUT/TAG_UNORDERED!
-                        ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
+                        ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x05]);
                         if ctx.collect_ext_ids {
                             let pairs = value::scan_range_with_ext_ids(
                                 ctx.txn,
@@ -3245,7 +3245,7 @@ fn try_pushdown_conjunct<R: KvRead>(
                             value::scan_range(ctx.txn, db, Some((&[val], true)), Some((&[val], true)), false, None)?
                         }
                     };
-                    ctx.recorder.record_subdb_range(idx.slot, &[0x04], &[0x05]);
+                    ctx.recorder.record_subdb_range(idx.id, &[0x04], &[0x05]);
                     let long_keys = value::scan_long_keys(ctx.txn, db)?;
                     let mut needs_residual = !long_keys.is_empty();
                     keys.extend(long_keys);
@@ -3262,7 +3262,7 @@ fn try_pushdown_conjunct<R: KvRead>(
                 }
                 ValueKeyClass::Long => {
                     // Long string > 448 B lives in `TAG_LONG` (and for compound indexes, possibly TAG_WITHOUT/TAG_UNORDERED).
-                    ctx.recorder.record_subdb_range(idx.slot, &[0x02], &[0x05]);
+                    ctx.recorder.record_subdb_range(idx.id, &[0x02], &[0x05]);
                     let mut keys = value::scan_long_keys(ctx.txn, db)?;
                     if !is_single {
                         keys.extend(value::scan_without_keys(ctx.txn, db)?);
@@ -3312,7 +3312,7 @@ fn try_pushdown_conjunct<R: KvRead>(
                                 keys.extend(value::lookup_eq(ctx.txn, db, &[v])?);
                             }
                         } else {
-                            ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
+                            ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x05]);
                             if ctx.collect_ext_ids {
                                 for (ek, ext_id) in value::scan_range_with_ext_ids(
                                     ctx.txn,
@@ -3342,12 +3342,12 @@ fn try_pushdown_conjunct<R: KvRead>(
                     _ => return Ok(None),
                 }
             }
-            ctx.recorder.record_subdb_range(idx.slot, &[0x04], &[0x05]);
+            ctx.recorder.record_subdb_range(idx.id, &[0x04], &[0x05]);
             let long_keys = value::scan_long_keys(ctx.txn, db)?;
             let mut needs_residual = has_long || !long_keys.is_empty();
             keys.extend(long_keys);
             if !is_single {
-                ctx.recorder.record_subdb_range(idx.slot, &[0x02], &[0x05]);
+                ctx.recorder.record_subdb_range(idx.id, &[0x02], &[0x05]);
                 let without_keys = value::scan_without_keys(ctx.txn, db)?;
                 let unordered_keys = value::scan_unordered_keys(ctx.txn, db)?;
                 if !without_keys.is_empty() || !unordered_keys.is_empty() {
@@ -3398,8 +3398,8 @@ fn try_pushdown_conjunct<R: KvRead>(
                 }
                 None => None,
             };
-            ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x02]);
-            ctx.recorder.record_subdb_range(idx.slot, &[0x04], &[0x05]);
+            ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x02]);
+            ctx.recorder.record_subdb_range(idx.id, &[0x04], &[0x05]);
             let is_covering = index_is_covering(idx);
             let mut keys = if ctx.collect_ext_ids {
                 let pairs = value::scan_range_with_ext_ids(ctx.txn, db, lo, hi, false, None, is_covering)?;
@@ -3416,7 +3416,7 @@ fn try_pushdown_conjunct<R: KvRead>(
             let mut needs_residual = !long_keys.is_empty();
             keys.extend(long_keys);
             if !is_single {
-                ctx.recorder.record_subdb_range(idx.slot, &[0x02], &[0x04]);
+                ctx.recorder.record_subdb_range(idx.id, &[0x02], &[0x04]);
                 let without_keys = value::scan_without_keys(ctx.txn, db)?;
                 let unordered_keys = value::scan_unordered_keys(ctx.txn, db)?;
                 if !without_keys.is_empty() || !unordered_keys.is_empty() {
@@ -3436,8 +3436,8 @@ fn try_pushdown_conjunct<R: KvRead>(
             };
             let is_single = matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1);
             let is_covering = index_is_covering(idx);
-            ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x02]);
-            ctx.recorder.record_subdb_range(idx.slot, &[0x04], &[0x05]);
+            ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x02]);
+            ctx.recorder.record_subdb_range(idx.id, &[0x04], &[0x05]);
             let mut keys = if ctx.collect_ext_ids {
                 let pairs = value::scan_prefix_string_with_ext_ids(ctx.txn, db, prefix, None, is_covering)?;
                 let mut out = Vec::with_capacity(pairs.len());
@@ -3453,7 +3453,7 @@ fn try_pushdown_conjunct<R: KvRead>(
             let mut needs_residual = !long_keys.is_empty();
             keys.extend(long_keys);
             if !is_single {
-                ctx.recorder.record_subdb_range(idx.slot, &[0x02], &[0x04]);
+                ctx.recorder.record_subdb_range(idx.id, &[0x02], &[0x04]);
                 let without_keys = value::scan_without_keys(ctx.txn, db)?;
                 let unordered_keys = value::scan_unordered_keys(ctx.txn, db)?;
                 if !without_keys.is_empty() || !unordered_keys.is_empty() {
@@ -3476,7 +3476,7 @@ fn try_pushdown_conjunct<R: KvRead>(
                 return Ok(None);
             };
             // Cover TAG_TRIGRAM (0x01), TAG_TRIG_DF (0x02), TAG_DOC_TRIGS (0x03), TAG_OVERFLOW (0x04).
-            ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
+            ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x05]);
             let keys = trigram::intersect_trigrams(ctx.txn, db, &trigs)?;
             Ok(Some((keys, true, format!("TrigramContains({})", idx.name))))
         }
@@ -3491,7 +3491,7 @@ fn try_pushdown_conjunct<R: KvRead>(
             let Some(db) = ctx.open_index_ro(idx.id)? else {
                 return Ok(None);
             };
-            ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
+            ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x05]);
             let keys = trigram::intersect_trigrams(ctx.txn, db, &trigs)?;
             Ok(Some((keys, true, format!("TrigramRegex({})", idx.name))))
         }
@@ -4014,7 +4014,7 @@ fn eval_score_signal<R: KvRead>(
                 ));
             }
             // Record dependency BEFORE checking empty/uninitialized sub-DB so watches fire when first docs arrive!
-            ctx.recorder.record_subdb_range(def.slot, &[0x00], &[0x06]);
+            ctx.recorder.record_subdb_range(def.id, &[0x00], &[0x06]);
             if !ctx.is_index_ready(*index_id)? {
                 return Err(ElmdbError::new(ErrorCode::IndexNotReady, "text index is not ready"));
             }
@@ -4086,7 +4086,7 @@ fn eval_score_signal<R: KvRead>(
                     format!("index '{}' is not a Vector index", def.name),
                 ));
             }
-            ctx.recorder.record_subdb_range(def.slot, &[0x00], &[0x05]);
+            ctx.recorder.record_subdb_range(def.id, &[0x00], &[0x05]);
             if !ctx.is_index_ready(*index_id)? {
                 return Err(ElmdbError::new(ErrorCode::IndexNotReady, "vector index is not ready"));
             }
@@ -4118,7 +4118,7 @@ fn eval_score_signal<R: KvRead>(
                     format!("index '{}' is not a Vector index", def.name),
                 ));
             }
-            ctx.recorder.record_subdb_range(def.slot, &[0x00], &[0x05]);
+            ctx.recorder.record_subdb_range(def.id, &[0x00], &[0x05]);
             if !ctx.is_index_ready(*index_id)? {
                 return Err(ElmdbError::new(ErrorCode::IndexNotReady, "vector index is not ready"));
             }
@@ -4140,7 +4140,7 @@ fn eval_score_signal<R: KvRead>(
                     format!("index '{}' is not a Rank index", def.name),
                 ));
             }
-            ctx.recorder.record_subdb_range(def.slot, &[0x00], &[0x05]);
+            ctx.recorder.record_subdb_range(def.id, &[0x00], &[0x05]);
             if !ctx.is_index_ready(*index_id)? {
                 return Err(ElmdbError::new(ErrorCode::IndexNotReady, "rank index is not ready"));
             }
@@ -4220,8 +4220,8 @@ fn eval_score_signal<R: KvRead>(
                 && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
                 && let Some(db) = ctx.open_index_ro(idx.id)?
             {
-                ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x02]);
-                ctx.recorder.record_subdb_range(idx.slot, &[0x04], &[0x05]);
+                ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x02]);
+                ctx.recorder.record_subdb_range(idx.id, &[0x04], &[0x05]);
                 let max_ext_len = q_low.len().saturating_add(3);
                 let cancel = ctx.budgets.cancel;
                 let mut hits = value::scan_string_keys_guided(ctx.txn, db, |s| {
@@ -5411,7 +5411,7 @@ fn eval_order_slice<R: KvRead>(
         BoundOrderPlan::OrderIndex { idx, db, collator, field, reverse, offset } => {
             ctx.check_cancel()?;
             // Record BOTH TAG_ORDER (0x01) and TAG_MISSING (0x02)!
-            ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x03]);
+            ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x03]);
             // Missing/Null sorts first in Asc (`type_rank(Null) == 0`) and last in Desc!
             let decode_ext = ctx.collect_ext_ids;
             let mut pairs: Vec<(EntityKey, Option<String>)> = Vec::new();
@@ -5588,12 +5588,12 @@ fn eval_order_slice<R: KvRead>(
                     };
                     ctx.recorder.record_topk_watermark(type_id, field, dir, &boundary_val, boundary_key);
                 } else {
-                    ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
+                    ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x05]);
                 }
                 return Ok(StreamOp::from_vec(keys.into_iter().map(|k| (k, 0.0)).collect()));
             }
             // Record ALL 4 partitions (`0x01..0x05`) so inserting a long/null/unordered value invalidates!
-            ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
+            ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x05]);
             let mut cur = ValueIndexChunkCursor::new(vec![0x01], vec![0x02], reverse);
             if offset > 0 {
                 cur.skip_offset(ctx.txn, db, offset)?;
@@ -5610,7 +5610,7 @@ fn eval_order_slice<R: KvRead>(
         // Fast path #1c: Direct single-field Value index keyset seek (`Cursor::Field`).
         BoundOrderPlan::ValueKeyset { idx, db, type_id, field, enc_val, after_key, reverse } => {
             // Record ALL 4 partitions (`0x01..0x05`) so inserting a long/null/unordered value invalidates!
-            ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
+            ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x05]);
             ctx.explain.pushed_filters.push(format!("ValueKeysetOrder({})", idx.name));
             let is_covering = index_is_covering(idx);
             let order_col = ctx
@@ -5631,11 +5631,11 @@ fn eval_order_slice<R: KvRead>(
         // Fast path #1d: Compound Value index Filter + aligned Order pushdown.
         BoundOrderPlan::CompoundValueOrder { matched: m, db, type_id, field, conjuncts, reverse, offset } => {
             let Some((start_inc, end_exc)) = m.byte_range.clone() else {
-                ctx.recorder.record_subdb_range(m.slot, &[0x01], &[0x02]);
+                ctx.recorder.record_subdb_range(m.index_id, &[0x01], &[0x02]);
                 ctx.explain.pushed_filters.push(format!("CompoundOrderEmpty({})", m.index_name));
                 return Ok(StreamOp::empty());
             };
-            ctx.recorder.record_subdb_range(m.slot, &start_inc, &end_exc);
+            ctx.recorder.record_subdb_range(m.index_id, &start_inc, &end_exc);
             ctx.explain.pushed_filters.push(format!("CompoundOrder({})", m.index_name));
             let is_covering = ctx.schema.index_by_id(m.index_id).is_some_and(index_is_covering);
             let mut residual = Vec::new();
@@ -5682,7 +5682,7 @@ fn eval_order_slice<R: KvRead>(
         // Fast path #1e: Count-driven (`Snap::count_in`) Order-index scan + streaming Filter + early stop.
         BoundOrderPlan::FilteredValueOrder { idx, db, expr, reverse } => {
             // Record ALL 4 partitions (`0x01..0x05`) so inserting a long/null/unordered value invalidates!
-            ctx.recorder.record_subdb_range(idx.slot, &[0x01], &[0x05]);
+            ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x05]);
             ctx.explain.pushed_filters.push(format!("FilteredValueOrder({})", idx.name));
             ctx.explain.residual_filters += 1;
             let is_covering = index_is_covering(idx);
@@ -6891,7 +6891,7 @@ mod budget_tests {
             let mut w = eng.gate().begin_write().unwrap();
             for name in ["ord_a", "ord_b"] {
                 let def = sc.indexes.iter().find(|i| i.name == name).unwrap();
-                let db = w.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT).unwrap();
+                let db = w.open_subdb(&def.tree_name(), DbFlags::DEFAULT).unwrap();
                 w.put(db, &[0x00], &[0xEE; 32]).unwrap();
             }
             w.commit().unwrap();
@@ -6947,7 +6947,7 @@ mod budget_tests {
             subdb_ranges: usize,
         }
         impl QueryReadRecorder for CaptureRecorder {
-            fn record_subdb_range(&mut self, _slot: u16, _low: &[u8], _high: &[u8]) {
+            fn record_subdb_range(&mut self, _index_id: IndexId, _low: &[u8], _high: &[u8]) {
                 self.subdb_ranges += 1;
             }
             fn record_topk_watermark(
@@ -9082,7 +9082,7 @@ mod budget_tests {
 
         // Populate `idx_note_title` Ready and `idx_other_rank` (then mark rank Building to test `IndexNotReady`).
         eng.run_maintenance_write(|txn, _schema, dbs| {
-            let vdb = txn.open_subdb(&title_idx_def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            let vdb = txn.open_subdb(&title_idx_def.tree_name(), DbFlags::DEFAULT)?;
             let n1_row = elmdb_engine::read_packed_row(txn, dbs, n1_key)?.unwrap();
             elmdb_projections::value::apply_delta(
                 txn,
@@ -9101,7 +9101,7 @@ mod budget_tests {
                 Some(&n1_row),
             )?;
             write_build_state(txn, dbs, title_idx_def.id, &BuildState::Ready)?;
-            let db = txn.open_subdb(&other_rank_def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            let db = txn.open_subdb(&other_rank_def.tree_name(), DbFlags::DEFAULT)?;
             elmdb_projections::rank::rebuild_in_txn(txn, dbs, db, other_tid, &[rel_id], false, true)?;
             write_build_state(
                 txn,
@@ -9424,7 +9424,7 @@ mod budget_tests {
             let fid = sc.type_by_name("Item").unwrap().field_by_name(idx_field).unwrap().id;
             let keys: Vec<EntityKey> = rows.iter().map(|(id, _, _)| eng.get_row(id).unwrap().unwrap().key).collect();
             eng.run_maintenance_write(|txn, _schema, dbs| {
-                let vdb = txn.open_subdb(&idx_def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let vdb = txn.open_subdb(&idx_def.tree_name(), DbFlags::DEFAULT)?;
                 for k in &keys {
                     let row = elmdb_engine::read_packed_row(txn, dbs, *k)?.unwrap();
                     elmdb_projections::value::apply_delta(

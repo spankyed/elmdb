@@ -33,7 +33,7 @@ The storage primitives below are present on `hardwood` `master` at `82f2845` (in
 ### 2.1 Named Trees & Catalog
 - `hardwood` addresses trees by arbitrary `&[u8]` names (excluding a leading `0x00` byte, which is reserved for kernel metadata).
 - `elmdb` drops `SubDbPool` (`MAX_POOLED_SLOTS = 128`) and maps primary tables and indexes directly to named trees:
-  - Primary trees: `meta`, `catalog`, `sequences`, `entities`, `ext_id`, `relations`, `embeddings`, `adj_out`, `adj_in`, `adj_by_kind`, `ref_in`, `type_list`, `counters`, `feed` (for `admin.changedSince` delta payloads written in the same commit as the mutations, pruned against `min(cursors())` and a maintenance `Db::changes` / size safety cap tracked via `meta["feed_deleted_through"]`), plus `blobs` / `rel_blobs` until overflow/staging migration completes.
+  - Primary trees: `meta`, `catalog`, `sequences`, `entities`, `ext_id`, `relations`, `embeddings`, `adj_out`, `adj_in`, `adj_by_kind`, `ref_in`, `type_list`, `counters`, `feed` (for `admin.changedSince` delta payloads written in the same commit as the mutations, pruned against `min(cursors())` and a maintenance `Db::changes` / size safety cap tracked via `meta["feed_deleted_through"]`), plus `blobs` until overflow/staging migration completes.
   - Per-index trees: `idx/<index_id>/<subtable>` (e.g., `main`, `buckets`, `order`, `postings`, `nodes`, `dirty`), identified by `Tx::made(tree)` / `Snap::made(tree)` so stale index handles or concurrent rebuilds are detected cleanly without a synthetic `schema_epoch` / slot-generation table.
   - Dropping or replacing an index uses `Tx::drop_tree` (incremental background reclamation) and `Db::load()` + `Tx::plant()` (atomic root swap).
 
@@ -79,7 +79,7 @@ Once `elmdb` cuts over to `hardwood`, the following v2 LMDB-specific subsystems 
 
 1. `elmdb-lmdb` (deleted in Stage 2A-1: all LMDB FFI, `MDB_NOTLS`, `MDB_MAP_FULL` auto-grow, freelist pressure caps).
 2. `crates/elmdb-storage/src/durability.rs` (`DurabilityGate`, `synced.v2` dual-slot sidecar, `FSYNC_FAILED_MARKER`, `BootId` / crash-marker recovery).
-3. `crates/elmdb-storage/src/slot.rs` (`SubDbPool`, `MAX_POOLED_SLOTS = 128`, slot recycling/quarantine).
+3. `elmdb-storage`'s `slot.rs` (deleted in Stage 2A-2a: `SubDbPool`, `MAX_POOLED_SLOTS`, slot recycling/quarantine).
 4. `crates/elmdb-storage/src/locks.rs` (`MapGate`, `DbiPublishGate`, `GroupCommitQueue` fsync batching, and the 5-domain LMDB lock hierarchy).
 5. `crates/elmdb-engine`'s `commit_log` sub-DB and `write_commit_summary` JSON serialization on every commit (saving a major slice of `small_write` CPU).
 6. `crates/elmdb-invalidation`'s `InvalidationIndex`, `CommitRing`, `ReadSet`, and `elmdb-query`'s per-operator `QueryReadRecorder` callbacks (replaced by `hardwood`'s `Db::read_tracked`, `Db::changes`, and `Snap::changed_since`).

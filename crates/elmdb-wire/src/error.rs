@@ -210,7 +210,7 @@ impl ElmdbError {
         self
     }
 
-    /// Returns `true` strictly for LMDB `MDB_MAP_FULL` (never `DbsFull`, `TxnFull`, or vector generation exhaustion).
+    /// Returns `true` strictly for map-full storage errors (never `TxnFull` or vector generation exhaustion).
     pub fn is_map_full(&self) -> bool {
         self.code == ErrorCode::StorageFull && self.message.starts_with("storage map is full")
     }
@@ -221,9 +221,7 @@ impl From<StorageError> for ElmdbError {
         let code = match &err {
             StorageError::NotFound => ErrorCode::EntityNotFound,
             StorageError::KeyExist => ErrorCode::EntityAlreadyExists,
-            StorageError::MapFull { .. } | StorageError::DbsFull { .. } | StorageError::StorageFull(_) => {
-                ErrorCode::StorageFull
-            }
+            StorageError::MapFull { .. } | StorageError::StorageFull(_) => ErrorCode::StorageFull,
             StorageError::TxnFull => ErrorCode::TxnFull,
             StorageError::DatabaseLocked(_) => ErrorCode::DatabaseLocked,
             StorageError::ReadOnly => ErrorCode::ReadOnly,

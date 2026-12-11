@@ -5134,8 +5134,8 @@ fn stack3_opaque_cursor_pagination_oracle_icu_open_hnsw_and_primary_check_corrup
     //    Corrupt the Order index stamp directly in LMDB, reopen RO (must report "rebuilding", NOT "ready",
     //    and ICU order query succeeds via fallback), then reopen RW (auto-marks Rebuilding, writes succeed,
     //    flush() ping-pong rebuilds back to "ready" & check() clean!).
-    let ord_slot = db.schema().unwrap().indexes.iter().find(|i| i.name == "ord_title").unwrap().subdb_slot().name();
-    let emb_slot = db.schema().unwrap().indexes.iter().find(|i| i.name == "emb").unwrap().subdb_slot().name();
+    let ord_slot = db.schema().unwrap().indexes.iter().find(|i| i.name == "ord_title").unwrap().tree_name();
+    let emb_slot = db.schema().unwrap().indexes.iter().find(|i| i.name == "emb").unwrap().tree_name();
     db.close().unwrap();
     {
         let raw_store = elmdb_hardwood::HardwoodKvStore::open(dir.path(), false).unwrap();

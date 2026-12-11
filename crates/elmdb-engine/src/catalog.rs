@@ -1,13 +1,12 @@
 //! Parse-don't-validate schema compiler and O(1) metadata evolution.
 //!
 //! - Assigns strictly monotonic, never-reused `TypeId`, `FieldId`, `RelKindId`, `IndexId`.
-//! - Maps each live index to a reusable `SubDbSlot(u16)` drawn from `SubDbPool` (never leaks DBIs).
+//! - Maps each live index to an unlimited per-index named tree (`idx/<id>/<tree_gen>`).
 //! - Keeps removed types marked `archived: true` so uninstalled pack data remains readable/purgeable
 //!   while refusing new writes with `ErrorCode::TypeArchived`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use elmdb_storage::{SubDbPool, SubDbSlot};
 use elmdb_wire::{ElmdbError, ErrorCode, Result};
 use serde::{Deserialize, Serialize};
 
@@ -347,19 +346,24 @@ pub enum IndexKind {
     },
 }
 
+/// Formats the canonical named tree path for logical index `id` at generation `tree_gen`.
+pub fn index_tree_name(id: IndexId, tree_gen: u64) -> String {
+    format!("idx/{}/{tree_gen}", id.0)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexDef {
     pub id: IndexId,
     pub name: String,
     pub type_id: TypeId,
-    /// Physical LMDB sub-DB slot drawn from `SubDbPool` (`p_000`..`p_479`).
-    pub slot: u16,
+    /// Monotonic per-index physical tree generation (`idx/<id>/<tree_gen>`).
+    pub tree_gen: u64,
     pub kind: IndexKind,
 }
 
 impl IndexDef {
-    pub fn subdb_slot(&self) -> SubDbSlot {
-        SubDbSlot::new(self.slot).expect("compiled index slot in bounds")
+    pub fn tree_name(&self) -> String {
+        index_tree_name(self.id, self.tree_gen)
     }
 
     pub fn field_mask(&self) -> FieldMask {
@@ -574,13 +578,13 @@ pub struct RelKindDef {
     pub declared_by: Option<String>,
 }
 
-/// Slots released or added during a schema transition so the commit pipeline can O(1)-truncate
-/// retired sub-DBs and schedule builds for new indexes.
+/// Index trees added or retired during a schema transition so the commit pipeline can drop
+/// retired trees and schedule builds for new indexes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SchemaDiff {
     pub added_indexes: Vec<IndexId>,
     pub removed_indexes: Vec<IndexId>,
-    pub retired_slots: Vec<SubDbSlot>,
+    pub retired_trees: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -639,14 +643,10 @@ impl CompiledSchema {
         self.indexes.iter().find(|idx| idx.id == id)
     }
 
-    /// Compiles `raw` against an optional previous schema + `SubDbPool`, preserving monotonic IDs,
-    /// archiving removed types/fields/relations, allocating pooled slots for new/changed indexes,
+    /// Compiles `raw` against an optional previous schema, preserving monotonic IDs,
+    /// archiving removed types/fields/relations, assigning named trees for new/changed indexes,
     /// and returning every diagnostic on invalid input.
-    pub fn compile(
-        raw: &RawSchema,
-        prev: Option<&CompiledSchema>,
-        pool: &mut SubDbPool,
-    ) -> Result<(CompiledSchema, SchemaDiff)> {
+    pub fn compile(raw: &RawSchema, prev: Option<&CompiledSchema>) -> Result<(CompiledSchema, SchemaDiff)> {
         let mut errors: Vec<String> = Vec::new();
         let mut next_type_id = prev.map_or(1, |p| p.next_type_id);
         let mut next_rel_kind_id = prev.map_or(1, |p| p.next_rel_kind_id);
@@ -1096,9 +1096,7 @@ impl CompiledSchema {
             return Err(ElmdbError::new(ErrorCode::InvalidSchema, errors.join("; ")));
         }
 
-        // Reconcile indexes against `prev`: recycle retired slots BEFORE allocating new ones
-        // so replacing an index at pool capacity (480/480) never spuriously fails with DbsFull.
-        let mut working_pool = pool.clone();
+        // Reconcile indexes against `prev`.
         let mut diff = SchemaDiff::default();
         let mut kept_prev_ids: BTreeSet<IndexId> = BTreeSet::new();
         let mut matched_specs: Vec<Option<IndexDef>> = Vec::with_capacity(compiled_index_specs.len());
@@ -1118,10 +1116,8 @@ impl CompiledSchema {
         if let Some(p) = prev {
             for old in &p.indexes {
                 if !kept_prev_ids.contains(&old.id) {
-                    let slot = old.subdb_slot();
-                    working_pool.recycle(slot)?;
                     diff.removed_indexes.push(old.id);
-                    diff.retired_slots.push(slot);
+                    diff.retired_trees.push(old.tree_name());
                 }
             }
         }
@@ -1131,17 +1127,15 @@ impl CompiledSchema {
             if let Some(old) = kept {
                 indexes.push(old);
             } else {
-                let slot = working_pool.allocate()?;
                 let id = IndexId(next_index_id);
                 next_index_id = next_index_id
                     .checked_add(1)
                     .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidSchema, "IndexId u32 space exhausted"))?;
-                indexes.push(IndexDef { id, name, type_id, slot: slot.raw(), kind });
+                indexes.push(IndexDef { id, name, type_id, tree_gen: 0, kind });
                 diff.added_indexes.push(id);
             }
         }
 
-        *pool = working_pool;
         let epoch = prev.map_or(1, |p| p.epoch.saturating_add(1));
 
         Ok((CompiledSchema { epoch, next_type_id, next_rel_kind_id, next_index_id, types, relations, indexes }, diff))
@@ -1783,12 +1777,10 @@ mod capability_tests {
         let nested_list =
             RawFieldKind::List { of: Box::new(RawFieldKind::List { of: Box::new(RawFieldKind::String) }) };
         let flat_list = RawFieldKind::List { of: Box::new(RawFieldKind::String) };
-        let mut pool = SubDbPool::default();
         assert_eq!(
             CompiledSchema::compile(
                 &mk_list_schema(nested_list.clone(), RawIndexKind::Text { fields: vec![("tags".into(), 1)] }),
                 None,
-                &mut pool
             )
             .unwrap_err()
             .code,
@@ -1798,7 +1790,6 @@ mod capability_tests {
             CompiledSchema::compile(
                 &mk_list_schema(nested_list, RawIndexKind::Trigram { fields: vec!["tags".into()] }),
                 None,
-                &mut pool
             )
             .unwrap_err()
             .code,
@@ -1808,7 +1799,6 @@ mod capability_tests {
             CompiledSchema::compile(
                 &mk_list_schema(flat_list, RawIndexKind::Trigram { fields: vec!["tags".into()] }),
                 None,
-                &mut pool
             )
             .is_ok()
         );
@@ -1821,9 +1811,7 @@ mod capability_tests {
         raw_fields.insert("score".into(), RawField { kind: RawFieldKind::Number, optional: true, nullable: false });
         let mut types = BTreeMap::new();
         types.insert("Note".into(), RawType { fields: raw_fields, ..Default::default() });
-        let mut pool = SubDbPool::default();
-        let (schema1, _) =
-            CompiledSchema::compile(&RawSchema { types, relations: BTreeMap::new() }, None, &mut pool).unwrap();
+        let (schema1, _) = CompiledSchema::compile(&RawSchema { types, relations: BTreeMap::new() }, None).unwrap();
 
         let note1 = schema1.type_by_name("Note").unwrap();
         assert!(format!("{note1:?}").contains("TypeFieldCache"));
@@ -1992,8 +1980,7 @@ mod capability_tests {
                 },
             )]),
         };
-        let mut pool = SubDbPool::default();
-        let (compiled, _) = CompiledSchema::compile(&base_raw, None, &mut pool).unwrap();
+        let (compiled, _) = CompiledSchema::compile(&base_raw, None).unwrap();
 
         // Additive merge: adds new type Widget, adds field to Note, widens enum & relation endpoints.
         let partial = RawSchema {
@@ -2122,7 +2109,7 @@ mod capability_tests {
             types: base_raw.types.clone(),
             relations: BTreeMap::from([("any_link".into(), RawRelation { endpoints: vec![], ..Default::default() })]),
         };
-        let (compiled_wc, _) = CompiledSchema::compile(&wildcard_raw, None, &mut SubDbPool::default()).unwrap();
+        let (compiled_wc, _) = CompiledSchema::compile(&wildcard_raw, None).unwrap();
         let restrict_attempt = RawSchema {
             types: BTreeMap::new(),
             relations: BTreeMap::from([(
@@ -2162,7 +2149,7 @@ mod capability_tests {
             )]),
             relations: BTreeMap::from([("a".into(), RawRelation::default()), ("b".into(), RawRelation::default())]),
         };
-        let (compiled_idx, _) = CompiledSchema::compile(&idx_raw, None, &mut SubDbPool::default()).unwrap();
+        let (compiled_idx, _) = CompiledSchema::compile(&idx_raw, None).unwrap();
         let redeclare_idx = RawSchema {
             types: BTreeMap::from([(
                 "Note".into(),
@@ -2199,7 +2186,7 @@ mod capability_tests {
         assert_eq!(merge_additive_schema(&compiled_idx, &bad_idx).unwrap_err().code, ErrorCode::InvalidSchema);
 
         // Archiving Note & links then attempting incompatible revival via merge_additive_schema fails with InvalidSchema.
-        let (archived, _) = CompiledSchema::compile(&RawSchema::default(), Some(&compiled), &mut pool).unwrap();
+        let (archived, _) = CompiledSchema::compile(&RawSchema::default(), Some(&compiled)).unwrap();
         let bad_revive_type = RawSchema {
             types: BTreeMap::from([(
                 "Note".into(),
@@ -2230,8 +2217,6 @@ mod capability_tests {
 
     #[test]
     fn stage1c2_merge_additive_archived_revival_relation_any_and_index_validation() {
-        let mut pool = SubDbPool::default();
-
         // 1. P1.2: Archive type with metadata + field + relation endpoints, then revive via
         //    `merge_additive_schema` with a widened field kind and new endpoints.
         let v1 = RawSchema {
@@ -2288,12 +2273,12 @@ mod capability_tests {
                 ("wild".into(), RawRelation { endpoints: vec![], ..Default::default() }),
             ]),
         };
-        let (c1, _) = CompiledSchema::compile(&v1, None, &mut pool).unwrap();
+        let (c1, _) = CompiledSchema::compile(&v1, None).unwrap();
 
         // Archive `Note`, `tagged`, and `wild` (keeping `Tag` active).
         let v2_archived =
             RawSchema { types: BTreeMap::from([("Tag".into(), v1.types["Tag"].clone())]), relations: BTreeMap::new() };
-        let (c2, _) = CompiledSchema::compile(&v2_archived, Some(&c1), &mut pool).unwrap();
+        let (c2, _) = CompiledSchema::compile(&v2_archived, Some(&c1)).unwrap();
 
         // H10: `relation_by_name_any` finds archived relations while `relation_by_name` returns None.
         assert!(c2.relation_by_name("tagged").is_none());
@@ -2387,7 +2372,7 @@ mod capability_tests {
 
         // Also test reviving an archived field on an ACTIVE type (preserving widened kind, widening
         // optional/nullable `false -> true`, and checking `.rposition()` on duplicate archived names).
-        let (c3, _) = CompiledSchema::compile(&merged, Some(&c2), &mut pool).unwrap();
+        let (c3, _) = CompiledSchema::compile(&merged, Some(&c2)).unwrap();
         let revive_field = RawSchema {
             types: BTreeMap::from([(
                 "Note".into(),
@@ -2473,10 +2458,7 @@ mod capability_tests {
                 )]),
                 relations: BTreeMap::new(),
             };
-            assert_eq!(
-                CompiledSchema::compile(&raw, None, &mut SubDbPool::default()).unwrap_err().code,
-                ErrorCode::InvalidSchema
-            );
+            assert_eq!(CompiledSchema::compile(&raw, None).unwrap_err().code, ErrorCode::InvalidSchema);
         };
         // Duplicate fields in Value, Text, Trigram, Vector:
         check_bad_idx(RawIndex {
@@ -2536,7 +2518,7 @@ mod capability_tests {
             )]),
             relations: BTreeMap::new(),
         };
-        assert!(CompiledSchema::compile(&ok_preview, None, &mut SubDbPool::default()).is_ok());
+        assert!(CompiledSchema::compile(&ok_preview, None).is_ok());
         // Text index with 257 fields fails, while 256 fields succeeds!
         let mut many_fields = BTreeMap::new();
         let mut text_256 = Vec::new();
@@ -2563,7 +2545,7 @@ mod capability_tests {
             )]),
             relations: BTreeMap::new(),
         };
-        assert!(CompiledSchema::compile(&raw_256, None, &mut SubDbPool::default()).is_ok());
+        assert!(CompiledSchema::compile(&raw_256, None).is_ok());
         let raw_257 = RawSchema {
             types: BTreeMap::from([(
                 "Wide".into(),
@@ -2578,9 +2560,6 @@ mod capability_tests {
             )]),
             relations: BTreeMap::new(),
         };
-        assert_eq!(
-            CompiledSchema::compile(&raw_257, None, &mut SubDbPool::default()).unwrap_err().code,
-            ErrorCode::InvalidSchema
-        );
+        assert_eq!(CompiledSchema::compile(&raw_257, None).unwrap_err().code, ErrorCode::InvalidSchema);
     }
 }

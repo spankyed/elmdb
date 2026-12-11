@@ -96,11 +96,11 @@ impl TopKWatermark {
     }
 }
 
-/// Coalesced half-open `[low, high)` byte interval on a pooled `SubDbSlot`.
+/// Coalesced half-open `[low, high)` byte interval on an index tree.
 /// An empty `high` represents unbounded upper (`+inf`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoalescedRange {
-    pub slot: u16,
+    pub index_id: IndexId,
     pub low: Vec<u8>,
     /// Exclusive upper bound; empty `Vec` means unbounded (`+inf`).
     pub high: Vec<u8>,
@@ -118,7 +118,7 @@ pub struct ReadSet {
     pub indexed_eqs: FxHashSet<(IndexId, u64)>,
     pub edge_adjs: Vec<EdgeAdjWatch>,
     pub topk_watermarks: Vec<TopKWatermark>,
-    raw_ranges: BTreeMap<u16, RawRangeList>,
+    raw_ranges: BTreeMap<IndexId, RawRangeList>,
 }
 
 impl ReadSet {
@@ -136,10 +136,10 @@ impl ReadSet {
             && self.raw_ranges.is_empty()
     }
 
-    /// Sorts and merges overlapping or adjacent `[low, high)` ranges per `SubDbSlot`!
+    /// Sorts and merges overlapping or adjacent `[low, high)` ranges per `IndexId`!
     pub fn coalesce_ranges(&self) -> Vec<CoalescedRange> {
         let mut out = Vec::new();
-        for (&slot, intervals) in &self.raw_ranges {
+        for (&index_id, intervals) in &self.raw_ranges {
             if intervals.is_empty() {
                 continue;
             }
@@ -155,12 +155,12 @@ impl ReadSet {
                         cur_high = high;
                     }
                 } else {
-                    out.push(CoalescedRange { slot, low: cur_low.to_vec(), high: cur_high.to_vec() });
+                    out.push(CoalescedRange { index_id, low: cur_low.to_vec(), high: cur_high.to_vec() });
                     cur_low = low;
                     cur_high = high;
                 }
             }
-            out.push(CoalescedRange { slot, low: cur_low.to_vec(), high: cur_high.to_vec() });
+            out.push(CoalescedRange { index_id, low: cur_low.to_vec(), high: cur_high.to_vec() });
         }
         out
     }
@@ -232,12 +232,12 @@ impl QueryReadRecorder for ReadSet {
         self.all_entities = true;
     }
 
-    fn record_subdb_range(&mut self, slot: u16, low: &[u8], high: &[u8]) {
+    fn record_subdb_range(&mut self, index_id: IndexId, low: &[u8], high: &[u8]) {
         // Ignore empty inverted intervals `[low, high)` where non-empty `high <= low`.
         if !high.is_empty() && high <= low {
             return;
         }
-        self.raw_ranges.entry(slot).or_default().push((low.to_vec(), high.to_vec()));
+        self.raw_ranges.entry(index_id).or_default().push((low.to_vec(), high.to_vec()));
     }
 
     fn record_topk_watermark(

@@ -23,8 +23,8 @@ use crate::cursors::tombstone_all_cursors_for_replacement_tx;
 use crate::error::HardwoodError;
 use crate::layout::{
     META_CURSOR_ENV_PREFIX, META_FEED_DELETED_THROUGH, META_FORMAT_VERSION, META_REPLACEMENT_EPOCH, META_TREE_MANIFEST,
-    PRIMARY_TREES, TREE_BLOBS, TREE_COMMIT_LOG, TREE_FEED, TREE_META, TREE_REL_BLOBS, decode_tree_manifest,
-    encode_meta_u64, encode_tree_manifest, seq_to_be_bytes, validate_tree_name,
+    PRIMARY_TREES, TREE_BLOBS, TREE_COMMIT_LOG, TREE_FEED, TREE_META, decode_tree_manifest, encode_meta_u64,
+    encode_tree_manifest, seq_to_be_bytes, validate_tree_name,
 };
 use crate::store::HardwoodStore;
 
@@ -591,7 +591,9 @@ fn cleanup_failed_backup_dir(target_path: &Path, target_preexisted: bool) {
 /// Streams `tree` from `snap` directly into `tx.load()` in O(chunk) memory without buffering the
 /// entire tree in RAM. Works for empty created trees (`0` rows -> `Loaded` with `create_tree`).
 fn stream_tree_into_tx_load(snap: &mut Snap<'_>, tx: &mut Tx<'_>, tree: &[u8]) -> Result<(Loaded, u64), HardwoodError> {
-    let chunk_rows = if tree == TREE_BLOBS || tree == TREE_REL_BLOBS { BLOB_SCAN_CHUNK_ROWS } else { SCAN_CHUNK_ROWS };
+    // mutant-skip: replace == with != in stream_tree_into_tx_load
+    // Equivalent chunk-size tuning: BLOB_SCAN_CHUNK_ROWS vs SCAN_CHUNK_ROWS streams identical rows.
+    let chunk_rows = if tree == TREE_BLOBS { BLOB_SCAN_CHUNK_ROWS } else { SCAN_CHUNK_ROWS };
     let mut loader = tx.load();
     let mut lower = Bound::Unbounded;
     let mut total_rows = 0u64;

@@ -126,7 +126,7 @@ fn hnsw_sq8_f16_f32_read_your_writes_bounded_drain_and_recall() {
         {
             let (txn, schema) = engine.begin_read_pinned().unwrap();
             let def = schema.index_by_id(idx_id).unwrap();
-            let db = engine.gate().open_subdb_ro(&txn, &def.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+            let db = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
             let pre_drain = search_near(&txn, &engine.dbs(), def, db, &query, SearchNearOpts::new(10)).unwrap();
             let pre_keys: Vec<EntityKey> = pre_drain.iter().map(|h| h.key).collect();
             assert_eq!(pre_keys, exact_top10, "pre-drain read-your-writes must be 100% exact ({quant})");
@@ -149,7 +149,7 @@ fn hnsw_sq8_f16_f32_read_your_writes_bounded_drain_and_recall() {
         {
             let (txn, schema) = engine.begin_read_pinned().unwrap();
             let def = schema.index_by_id(idx_id).unwrap();
-            let db = engine.gate().open_subdb_ro(&txn, &def.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+            let db = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
             let hits = search_near(&txn, &engine.dbs(), def, db, &query, SearchNearOpts::new(10)).unwrap();
             assert_eq!(hits.len(), 10);
             let hit_set: FxHashSet<EntityKey> = hits.iter().map(|h| h.key).collect();
@@ -213,7 +213,7 @@ fn hnsw_generation_filter_prevents_stale_hits_on_update_trash_destroy() {
     {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let def = schema.index_by_id(idx_id).unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &def.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let near_x = search_near(&txn, &engine.dbs(), def, db, &v_x, SearchNearOpts::new(5)).unwrap();
         // Neither k1 (now v_y) nor k2 (v_z) should have similarity ~1.0 to v_x!
         for h in &near_x {
@@ -230,7 +230,7 @@ fn hnsw_generation_filter_prevents_stale_hits_on_update_trash_destroy() {
     {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let def = schema.index_by_id(idx_id).unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &def.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let hits = search_near(&txn, &engine.dbs(), def, db, &v_y, SearchNearOpts::new(5)).unwrap();
         assert!(!hits.iter().any(|h| h.key == k1), "trashed entity leaked into vector hits!");
     }
@@ -300,7 +300,7 @@ fn live_lmdb_vec_pending_survives_reopen_and_ping_pong_compaction_reclaims_tombs
         assert_eq!(st1.live_nodes, 20);
         assert_eq!(st1.dead_nodes, 0);
 
-        let slot_before = engine.schema().index_by_id(idx_id).unwrap().slot;
+        let gen_before = engine.schema().index_by_id(idx_id).unwrap().tree_gen;
 
         // Overwrite 10 entities to generate 10 dead HNSW nodes.
         for i in 0..10 {
@@ -312,23 +312,23 @@ fn live_lmdb_vec_pending_survives_reopen_and_ping_pong_compaction_reclaims_tombs
         flush(&engine, idx_id).unwrap();
         assert_eq!(stats(&engine, idx_id).unwrap().dead_nodes, 10);
 
-        // Ping-pong compact into a fresh SubDbSlot and verify dead_nodes == 0 and active slot rotated!
+        // Compact into a fresh tree generation and verify dead_nodes == 0 and generation advanced!
         let compacted = compact_now(&engine, idx_id).unwrap();
         assert_eq!(compacted.dead_nodes, 0);
         assert_eq!(compacted.live_nodes, 20);
-        let slot_after = engine.schema().index_by_id(idx_id).unwrap().slot;
-        assert_ne!(slot_before, slot_after, "ping-pong compaction must swap active SubDbSlot!");
+        let gen_after = engine.schema().index_by_id(idx_id).unwrap().tree_gen;
+        assert_eq!(gen_after, gen_before + 1, "compaction must advance active tree generation!");
 
-        // Compact a second time -> should recycle `slot_before` cleanly (ping-pong!) without leaking slots!
+        // Compact a second time -> advances generation monotonically and drops prior generation tree!
         let compacted2 = compact_now(&engine, idx_id).unwrap();
         assert_eq!(compacted2.dead_nodes, 0);
-        assert_eq!(engine.schema().index_by_id(idx_id).unwrap().slot, slot_before);
+        assert_eq!(engine.schema().index_by_id(idx_id).unwrap().tree_gen, gen_before + 2);
 
         assert!(reg.check(&engine, None).unwrap().is_ok());
 
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let def = schema.index_by_id(idx_id).unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &def.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let hits = search_near(&txn, &engine.dbs(), def, db, &query, SearchNearOpts::new(3)).unwrap();
         assert!(!hits.is_empty());
         assert!((hits[0].score - 1.0).abs() < 1e-5);
@@ -393,7 +393,7 @@ fn push_pagerank_preserves_zlg_invariant_across_dynamic_mutations_and_matches_re
     {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let def = schema.index_by_id(rank_id).unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &def.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let err_bound = rank::l1_error_bound(&txn, db).unwrap();
         assert!(err_bound < 1e-4, "L1 error bound too high after flush: {err_bound}");
         let top = rank::scan_ranked(&txn, db, false, Some(5)).unwrap();
@@ -436,7 +436,7 @@ fn push_pagerank_preserves_zlg_invariant_across_dynamic_mutations_and_matches_re
     let inc_scores: Vec<(EntityKey, f64)> = {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let def = schema.index_by_id(rank_id).unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &def.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         rank::scan_ranked(&txn, db, false, None).unwrap()
     };
 
@@ -445,7 +445,7 @@ fn push_pagerank_preserves_zlg_invariant_across_dynamic_mutations_and_matches_re
     let reb_scores: Vec<(EntityKey, f64)> = {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let def = schema.index_by_id(rank_id).unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &def.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         rank::scan_ranked(&txn, db, false, None).unwrap()
     };
     assert_eq!(inc_scores.len(), reb_scores.len());
@@ -552,7 +552,7 @@ fn review_regression_vec_tombstone_dominance_trash_restore_and_drop_purge() {
     {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let def = schema.index_by_id(idx_id).unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &def.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let hits = search_near(
             &txn,
             &engine.dbs(),
@@ -572,7 +572,7 @@ fn review_regression_vec_tombstone_dominance_trash_restore_and_drop_purge() {
     {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let def = schema.index_by_id(idx_id).unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &def.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         // Also verify exact_scan_allowed skips trashed entity!
         let mut only_160 = FxHashSet::default();
         only_160.insert(k160);
@@ -593,7 +593,7 @@ fn review_regression_vec_tombstone_dominance_trash_restore_and_drop_purge() {
     {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let def = schema.index_by_id(idx_id).unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &def.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let mut only_160 = FxHashSet::default();
         only_160.insert(k160);
         let hits = search_near(
@@ -690,7 +690,7 @@ fn review_regression_lmdb_cross_handle_sees_newly_allocated_compaction_slot() {
     let def = schema.index_by_id(idx_id).unwrap();
     let db = reader
         .gate()
-        .open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)
+        .open_subdb_ro(&ro, &def.tree_name(), DbFlags::DEFAULT)
         .unwrap()
         .expect("cross-process reader must resolve newly allocated compaction SubDbSlot!");
     let hits = search_near(&ro, &reader.dbs(), def, db, &[1.0, 0.0, 0.0, 0.0], SearchNearOpts::new(1)).unwrap();
@@ -735,7 +735,7 @@ fn batch3_multichunk_hnsw_beam_dedup_prevents_entity_starvation() {
 
     let (ro, schema) = engine.begin_read_pinned().unwrap();
     let def = schema.index_by_id(idx_id).unwrap();
-    let db = engine.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+    let db = engine.gate().open_subdb_ro(&ro, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
     let hits = search_near(
         &ro,
         &engine.dbs(),
@@ -833,7 +833,7 @@ fn phase3_sq4_vs_sq8_size_and_acorn_filtered_recall_pre_and_post_50pct_churn() {
         engine
             .run_maintenance_write(|txn, schema, dbs| {
                 let def = schema.index_by_id(idx_id).unwrap();
-                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                 for (i, &ek) in keys.iter().enumerate() {
                     elmdb_vec::set_entity_embeddings_in_txn(txn, dbs, def, db, ek, std::slice::from_ref(&vectors[i]))?;
                 }
@@ -850,7 +850,7 @@ fn phase3_sq4_vs_sq8_size_and_acorn_filtered_recall_pre_and_post_50pct_churn() {
         let measure_recall = |allowed_opt: Option<&FxHashSet<EntityKey>>, live_mask: &[bool]| -> f64 {
             let (ro, schema) = engine.begin_read_pinned().unwrap();
             let def = schema.index_by_id(idx_id).unwrap();
-            let db = engine.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+            let db = engine.gate().open_subdb_ro(&ro, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
             let mut hit_sum = 0usize;
             let k = 10usize;
             for q in &queries {
@@ -902,7 +902,7 @@ fn phase3_sq4_vs_sq8_size_and_acorn_filtered_recall_pre_and_post_50pct_churn() {
 
         let (ro_h, schema_h) = engine.begin_read_pinned().unwrap();
         let def_h = schema_h.index_by_id(idx_id).unwrap();
-        let db_h = engine.gate().open_subdb_ro(&ro_h, &def_h.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db_h = engine.gate().open_subdb_ro(&ro_h, &def_h.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let health = elmdb_vec::vector_health_in_txn(&ro_h, db_h, def_h).unwrap();
         assert_eq!(health.live_nodes, (n / 2) as u64);
         assert_eq!(health.dead_nodes, (n / 2) as u64);

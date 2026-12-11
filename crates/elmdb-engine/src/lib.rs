@@ -16,7 +16,7 @@ pub use catalog::{
     Cardinality, CompiledSchema, FieldCapabilities, FieldDef, FieldKind, IndexDef, IndexKind,
     MAX_COVERING_INCLUDE_FIELDS, MAX_COVERING_PREVIEW_BYTES, MAX_DECLARED_NAME_LEN, MAX_SYNTHETIC_ARCHIVED_NAME_LEN,
     MAX_TYPE_NAME_LEN, OnDeletePolicy, RawEndpoint, RawField, RawFieldKind, RawIndex, RawIndexKind, RawRelation,
-    RawSchema, RawType, RelKindDef, SchemaDiff, TypeDef,
+    RawSchema, RawType, RelKindDef, SchemaDiff, TypeDef, index_tree_name,
 };
 pub use commit::{
     BatchOutcome, BeforeCommitHook, CommitDeltaSummary, CrossProcCommitSummary, DB_FORMAT_MAGIC, DB_FORMAT_VERSION,

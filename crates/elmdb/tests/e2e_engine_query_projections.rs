@@ -327,7 +327,7 @@ fn build_e2e_schema() -> CompiledSchema {
                     include: vec![],
                     preview_field: None,
                 },
-                slot: 1,
+                tree_gen: 0,
             },
             IndexDef {
                 id: IDX_PRIORITY,
@@ -340,42 +340,42 @@ fn build_e2e_schema() -> CompiledSchema {
                     include: vec![],
                     preview_field: None,
                 },
-                slot: 2,
+                tree_gen: 0,
             },
             IndexDef {
                 id: IDX_TITLE_ORDER,
                 name: "idx_title_order".into(),
                 type_id: TYPE_TASK,
                 kind: IndexKind::Order { field: F_TITLE, locale: "en-US".into(), store_ext_id: true },
-                slot: 3,
+                tree_gen: 0,
             },
             IndexDef {
                 id: IDX_FTS,
                 name: "idx_fts".into(),
                 type_id: TYPE_TASK,
                 kind: IndexKind::Text { fields: vec![(F_TITLE, 2), (F_BODY, 1)] },
-                slot: 4,
+                tree_gen: 0,
             },
             IndexDef {
                 id: IDX_TRIGRAM,
                 name: "idx_trigram".into(),
                 type_id: TYPE_TASK,
                 kind: IndexKind::Trigram { fields: vec![F_TITLE] },
-                slot: 5,
+                tree_gen: 0,
             },
             IndexDef {
                 id: IDX_RANK,
                 name: "idx_rank".into(),
                 type_id: TYPE_TASK,
                 kind: IndexKind::Rank { relations: vec![REL_BLOCKS], weighted: false },
-                slot: 6,
+                tree_gen: 0,
             },
             IndexDef {
                 id: IDX_VEC,
                 name: "idx_vec".into(),
                 type_id: TYPE_TASK,
                 kind: IndexKind::Vector { dims: 4, quantization: "sq8".into(), fields: vec![F_TITLE] },
-                slot: 7,
+                tree_gen: 0,
             },
         ],
     }
@@ -543,13 +543,13 @@ fn hardwood_runs_engine_all_five_projections_vec_and_query_e2e() {
             let rank_def = schema.index_by_id(IDX_RANK).unwrap();
             let vec_def = schema.index_by_id(IDX_VEC).unwrap();
 
-            let status_db = tx.open_subdb(&status_def.subdb_slot().name(), DbFlags::DEFAULT)?;
-            let prio_db = tx.open_subdb(&prio_def.subdb_slot().name(), DbFlags::DEFAULT)?;
-            let ord_db = tx.open_subdb(&ord_def.subdb_slot().name(), DbFlags::DEFAULT)?;
-            let fts_db = tx.open_subdb(&fts_def.subdb_slot().name(), DbFlags::DEFAULT)?;
-            let tri_db = tx.open_subdb(&tri_def.subdb_slot().name(), DbFlags::DEFAULT)?;
-            let rank_db = tx.open_subdb(&rank_def.subdb_slot().name(), DbFlags::DEFAULT)?;
-            let vec_db = tx.open_subdb(&vec_def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            let status_db = tx.open_subdb(&status_def.tree_name(), DbFlags::DEFAULT)?;
+            let prio_db = tx.open_subdb(&prio_def.tree_name(), DbFlags::DEFAULT)?;
+            let ord_db = tx.open_subdb(&ord_def.tree_name(), DbFlags::DEFAULT)?;
+            let fts_db = tx.open_subdb(&fts_def.tree_name(), DbFlags::DEFAULT)?;
+            let tri_db = tx.open_subdb(&tri_def.tree_name(), DbFlags::DEFAULT)?;
+            let rank_db = tx.open_subdb(&rank_def.tree_name(), DbFlags::DEFAULT)?;
+            let vec_db = tx.open_subdb(&vec_def.tree_name(), DbFlags::DEFAULT)?;
             vec_db_opt = Some(vec_db);
 
             let coll = collators.get_or_build("en-US").unwrap();
@@ -856,9 +856,9 @@ fn open_lowest_ten_count_in_selectivity_switches_between_order_and_filter_on_war
             let status_def = schema.index_by_id(IDX_STATUS).unwrap();
             let prio_def = schema.index_by_id(IDX_PRIORITY).unwrap();
             let ord_def = schema.index_by_id(IDX_TITLE_ORDER).unwrap();
-            let status_db = tx.open_subdb(&status_def.subdb_slot().name(), DbFlags::DEFAULT)?;
-            let prio_db = tx.open_subdb(&prio_def.subdb_slot().name(), DbFlags::DEFAULT)?;
-            let ord_db = tx.open_subdb(&ord_def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            let status_db = tx.open_subdb(&status_def.tree_name(), DbFlags::DEFAULT)?;
+            let prio_db = tx.open_subdb(&prio_def.tree_name(), DbFlags::DEFAULT)?;
+            let ord_db = tx.open_subdb(&ord_def.tree_name(), DbFlags::DEFAULT)?;
             let coll = collators.get_or_build("en-US").unwrap();
             order::write_stamp(tx, ord_db, &coll).unwrap();
             let status_spec = ValueIndexSpec {

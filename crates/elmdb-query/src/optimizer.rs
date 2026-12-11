@@ -74,7 +74,7 @@ impl SnapshotMetaCache {
         let def = schema
             .index_by_id(index_id)
             .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0)))?;
-        let h = txn.open_subdb_existing(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+        let h = txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)?;
         self.handles.write().unwrap_or_else(|e| e.into_inner()).insert(index_id, h);
         Ok(h)
     }
@@ -185,7 +185,6 @@ pub(crate) fn find_ready_value_index_with_meta<'a, R: KvRead>(
 pub struct CompoundIndexMatch {
     pub index_id: IndexId,
     pub index_name: String,
-    pub slot: u16,
     pub index_fields: Vec<FieldId>,
     /// Indices into `conjuncts` matched as contiguous equality prefix `index_fields[0..m]`.
     pub eq_conjuncts: Vec<usize>,
@@ -352,7 +351,6 @@ pub(crate) fn match_compound_value_index_def_outcome(
     let candidate = CompoundIndexMatch {
         index_id: def.id,
         index_name: def.name.clone(),
-        slot: def.slot,
         index_fields: fields.clone(),
         eq_conjuncts,
         trailing_conjunct,
@@ -488,7 +486,7 @@ fn order_index_stamp_matches_cached<R: KvRead>(
     if let Some(m) = meta {
         return m.order_index_stamp_matches(txn, schema, collators, def, locale);
     }
-    let Some(db) = txn.open_subdb_existing(&def.subdb_slot().name(), elmdb_storage::DbFlags::DEFAULT)? else {
+    let Some(db) = txn.open_subdb_existing(&def.tree_name(), elmdb_storage::DbFlags::DEFAULT)? else {
         return Ok(false);
     };
     let cached = collators.get_or_build(locale)?;
@@ -1103,7 +1101,6 @@ mod phase2_optimizer_tests {
         let m_full = CompoundIndexMatch {
             index_id: IndexId(1),
             index_name: "idx".into(),
-            slot: 0,
             index_fields: vec![FieldId(1), FieldId(2)],
             eq_conjuncts: vec![0],
             trailing_conjunct: Some(1),
@@ -1169,7 +1166,7 @@ mod phase2_optimizer_tests {
         let cached_col = collators.get_or_build("en-US").unwrap();
         // Stamp `idx_a_order` Ready and mark `idx_b_val` Building.
         eng.run_maintenance_write(|txn, _schema, dbs| {
-            let db = txn.open_subdb(&idx_a.subdb_slot().name(), DbFlags::DEFAULT)?;
+            let db = txn.open_subdb(&idx_a.tree_name(), DbFlags::DEFAULT)?;
             elmdb_projections::order::write_stamp(txn, db, &cached_col)?;
             write_build_state(txn, dbs, idx_a.id, &BuildState::Ready)?;
             write_build_state(

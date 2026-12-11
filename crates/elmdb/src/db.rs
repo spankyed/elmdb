@@ -1101,8 +1101,7 @@ impl Database {
         self.forbid_inside_txn("clear")?;
         // Omit `idx_state_*` keys so all declared indexes reset cleanly to empty `BuildState::Ready`
         // rather than retaining stale `Building`/`Rebuilding` progress over an empty database.
-        const PRESERVE_META_KEYS: &[&[u8]] =
-            &[b"format_magic", b"format_version", b"schema", b"subdb_pool", b"schema_epoch"];
+        const PRESERVE_META_KEYS: &[&[u8]] = &[b"format_magic", b"format_version", b"schema", b"schema_epoch"];
         self.lifecycle.with_exclusive_replace(|old_eng| {
             let _rc = self
                 .store
@@ -2410,12 +2409,12 @@ impl Database {
         let eng = self.enter_op()?;
         self.require_writable()?;
         self.forbid_inside_txn("setEmbeddings")?;
-        let (_idx_id, slot, _hint, mr) = elmdb_vec::set_entity_embeddings_by_ext_id(&eng, index_name, ext_id, vectors)?;
+        let (idx_id, _hint, mr) = elmdb_vec::set_entity_embeddings_by_ext_id(&eng, index_name, ext_id, vectors)?;
         self.hub.notify_subdb_write_with_maint(
             mr.seq,
             mr.schema_epoch,
             mr.maint_seq,
-            slot,
+            idx_id,
             &[0x01],
             self.watch_clock_ms(),
         );
@@ -2727,14 +2726,13 @@ impl Database {
                             let Some(ro_def) = ro_schema.index_by_id(def.id) else {
                                 return Ok(None);
                             };
-                            let batch = if let Some(db) =
-                                ro.open_subdb_existing(&ro_def.subdb_slot().name(), DbFlags::DEFAULT)?
-                            {
-                                let h = vector_health_in_txn(ro, db, ro_def)?;
-                                adaptive_vec_drain_batch(h.pending_count, max_entities)
-                            } else {
-                                DEFAULT_DRAIN_BATCH
-                            };
+                            let batch =
+                                if let Some(db) = ro.open_subdb_existing(&ro_def.tree_name(), DbFlags::DEFAULT)? {
+                                    let h = vector_health_in_txn(ro, db, ro_def)?;
+                                    adaptive_vec_drain_batch(h.pending_count, max_entities)
+                                } else {
+                                    DEFAULT_DRAIN_BATCH
+                                };
                             Ok(Some(batch))
                         })
                     })?;
@@ -2749,12 +2747,12 @@ impl Database {
                     else {
                         continue;
                     };
-                    if let Some((slot, mr)) = receipt {
+                    if let Some(mr) = receipt {
                         self.hub.notify_subdb_write_with_maint(
                             mr.seq,
                             mr.schema_epoch,
                             mr.maint_seq,
-                            slot,
+                            def.id,
                             &[0x01],
                             now_ms,
                         );
@@ -2784,12 +2782,12 @@ impl Database {
                     else {
                         continue;
                     };
-                    if let Some((slot, mr)) = receipt {
+                    if let Some(mr) = receipt {
                         self.hub.notify_subdb_write_with_maint(
                             mr.seq,
                             mr.schema_epoch,
                             mr.maint_seq,
-                            slot,
+                            def.id,
                             &[0x01],
                             now_ms,
                         );
@@ -2817,12 +2815,12 @@ impl Database {
             .find(|i| i.name == index_name && matches!(i.kind, IndexKind::Vector { .. }))
             .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown vector index '{index_name}'")))?;
         let (dr, receipt) = drain_pending_batch_with_receipt(&eng, def.id, max_batch.max(1))?;
-        if let Some((slot, mr)) = receipt {
+        if let Some(mr) = receipt {
             self.hub.notify_subdb_write_with_maint(
                 mr.seq,
                 mr.schema_epoch,
                 mr.maint_seq,
-                slot,
+                def.id,
                 &[0x01],
                 self.watch_clock_ms(),
             );
@@ -2881,12 +2879,12 @@ impl Database {
                         else {
                             break false;
                         };
-                        if let Some((slot, mr)) = receipt {
+                        if let Some(mr) = receipt {
                             self.hub.notify_subdb_write_with_maint(
                                 mr.seq,
                                 mr.schema_epoch,
                                 mr.maint_seq,
-                                slot,
+                                def.id,
                                 &[0x01],
                                 now_ms,
                             );
@@ -2913,12 +2911,12 @@ impl Database {
                         snap_epoch,
                         rank::drain_rank_chunk_with_receipt(&eng, def.id, rank::FLUSH_PUSH_BUDGET),
                     )? {
-                        if let Some((slot, mr)) = receipt {
+                        if let Some(mr) = receipt {
                             self.hub.notify_subdb_write_with_maint(
                                 mr.seq,
                                 mr.schema_epoch,
                                 mr.maint_seq,
-                                slot,
+                                def.id,
                                 &[0x01],
                                 now_ms,
                             );
@@ -2946,11 +2944,11 @@ impl Database {
                 let mut out = Vec::with_capacity(schema.indexes.len());
                 for def in &schema.indexes {
                     let state = self.registry.effective_build_state(ro, &eng, &dbs, def)?;
-                    let st = ProjIndexStatus { index_id: def.id, name: def.name.clone(), slot: def.slot, state };
+                    let st = ProjIndexStatus { index_id: def.id, name: def.name.clone(), state };
                     let mut item = IndexStatus::from_proj(schema, &st);
                     match &def.kind {
                         IndexKind::Vector { .. } => {
-                            if let Some(db) = ro.open_subdb_existing(&def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                            if let Some(db) = ro.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)? {
                                 let h = vector_health_in_txn(ro, db, def)?;
                                 item.pending_count = Some(h.pending_count);
                                 item.tombstone_ratio = Some(h.tombstone_ratio);
@@ -2960,7 +2958,7 @@ impl Database {
                             }
                         }
                         IndexKind::Rank { .. } => {
-                            if let Some(db) = ro.open_subdb_existing(&def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                            if let Some(db) = ro.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)? {
                                 let h = rank::rank_health_in_txn(ro, db)?;
                                 item.rank_residual_l1 = Some(h.residual_l1);
                             } else {
@@ -3099,14 +3097,14 @@ impl Database {
                 for def in &schema.indexes {
                     match &def.kind {
                         IndexKind::Vector { .. } => {
-                            if let Some(db) = ro.open_subdb_existing(&def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                            if let Some(db) = ro.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)? {
                                 let h = vector_health_in_txn(ro, db, def)?;
                                 hnsw_pending_count = hnsw_pending_count.saturating_add(h.pending_count);
                                 hnsw_tombstone_ratio = hnsw_tombstone_ratio.max(h.tombstone_ratio);
                             }
                         }
                         IndexKind::Rank { .. } => {
-                            if let Some(db) = ro.open_subdb_existing(&def.subdb_slot().name(), DbFlags::DEFAULT)? {
+                            if let Some(db) = ro.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)? {
                                 let h = rank::rank_health_in_txn(ro, db)?;
                                 rank_residual_l1 += h.residual_l1;
                             }

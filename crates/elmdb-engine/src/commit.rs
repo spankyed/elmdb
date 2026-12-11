@@ -5,7 +5,7 @@ use std::sync::Arc;
 use elmdb_storage::locks::sync::{AtomicU64, Ordering};
 use elmdb_storage::{
     Clock, CommitReceipt, DbFlags, DurabilityGate, DurabilityMode, GatedWriteTxn, KvCursor, KvMut, KvRead, KvStore,
-    LockScopeId, MetaLock, RecoveryReport, SchemaEpochLock, StorageError, SubDbHandle, SubDbPool, Vfs,
+    LockScopeId, MetaLock, RecoveryReport, SchemaEpochLock, StorageError, SubDbHandle, Vfs,
 };
 use elmdb_wire::{
     CanonicalValue, CommitReturnFlags, ElmdbError, EntityTarget, ErrorCode, Result, WireOp, decode_batch,
@@ -13,7 +13,9 @@ use elmdb_wire::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::{Cardinality, CompiledSchema, FieldDef, FieldKind, OnDeletePolicy, RawSchema, SchemaDiff};
+use crate::catalog::{
+    Cardinality, CompiledSchema, FieldDef, FieldKind, OnDeletePolicy, RawSchema, SchemaDiff, index_tree_name,
+};
 use crate::ids::{EntityKey, FieldId, FieldMask, IndexId, RelKey, RelKindId, TypeId, TypeMask};
 #[cfg(test)]
 use crate::row::extra_maps_identical_repr;
@@ -33,14 +35,14 @@ pub const CROSS_PROC_ENTITY_CAP: usize = 64;
 /// Magic bytes stored in `meta["format_magic"]` identifying a native elmdb v2 database.
 pub const DB_FORMAT_MAGIC: &[u8; 8] = b"ELMDBV2\0";
 /// On-disk database format version stored in `meta["format_version"]`.
-/// Current on-disk database format version (format 6: inline-capped `<= 900 B` covering `INCLUDE`
-/// + `previewField` values on `Value` indexes).
-pub const DB_FORMAT_VERSION: u32 = 6;
+/// Current on-disk database format version (format 7: named per-index generation trees
+/// `idx/<id>/<tree_gen>` without `subdb_pool` or `rel_blobs`, plus inline-capped covering values).
+pub const DB_FORMAT_VERSION: u32 = 7;
 
 const META_FORMAT_MAGIC_KEY: &[u8] = b"format_magic";
 const META_FORMAT_VERSION_KEY: &[u8] = b"format_version";
 const META_SCHEMA_KEY: &[u8] = b"schema";
-const META_POOL_KEY: &[u8] = b"subdb_pool";
+const META_STAGING_TREES_KEY: &[u8] = b"staging_trees";
 const META_COMMIT_SEQ_KEY: &[u8] = b"commit_seq";
 const META_MAINT_SEQ_KEY: &[u8] = b"maint_seq";
 const META_SCHEMA_EPOCH_KEY: &[u8] = b"schema_epoch";
@@ -64,7 +66,7 @@ const TAG_TYPE_TRASHED: u8 = 0x06;
 const TAG_COMMIT_SUMMARY_COUNT: &[u8] = b"\x00count";
 const TAG_COMMIT_SUMMARY: u8 = 0x01;
 
-/// Fixed primary & system LMDB sub-database handles.
+/// Fixed primary & system sub-database handles.
 #[derive(Debug, Clone, Copy)]
 pub struct SystemDbs {
     pub meta: SubDbHandle,
@@ -72,7 +74,6 @@ pub struct SystemDbs {
     pub entities: SubDbHandle,
     pub blobs: SubDbHandle,
     pub relations: SubDbHandle,
-    pub rel_blobs: SubDbHandle,
     pub embeddings: SubDbHandle,
     pub sequences: SubDbHandle,
     pub commit_log: SubDbHandle,
@@ -87,7 +88,6 @@ impl SystemDbs {
             entities: txn.open_subdb("entities", DbFlags::INTEGER_KEY)?,
             blobs: txn.open_subdb("blobs", DbFlags::DEFAULT)?,
             relations: txn.open_subdb("relations", DbFlags::INTEGER_KEY)?,
-            rel_blobs: txn.open_subdb("rel_blobs", DbFlags::DEFAULT)?,
             embeddings: txn.open_subdb("embeddings", DbFlags::DEFAULT)?,
             sequences: txn.open_subdb("sequences", DbFlags::DEFAULT)?,
             commit_log: txn.open_subdb("commit_log", DbFlags::DEFAULT)?,
@@ -256,7 +256,7 @@ pub struct Engine<S: KvStore, V: Vfs, C: Clock> {
     gate: Arc<DurabilityGate<S, V>>,
     clock: C,
     dbs: SystemDbs,
-    /// L1 lock guarding live `CompiledSchema` + `SubDbPool` snapshot.
+    /// L1 lock guarding live `CompiledSchema` snapshot.
     schema_state: SchemaEpochLock<SchemaState>,
     /// L4 lock guarding registered `beforeCommit` hooks.
     hooks: MetaLock<HookRegistry<S, V, C>>,
@@ -268,7 +268,6 @@ struct SchemaState {
     /// Exact snapshot `txnid` last verified to match `schema.epoch` on native-durability stores.
     /// Re-allocated fresh on every `schema` transition so an old reader can never match a new epoch.
     verified_seq: Arc<AtomicU64>,
-    pool: SubDbPool,
 }
 
 struct HookRegistry<S: KvStore, V: Vfs, C: Clock> {
@@ -594,7 +593,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         // `meta`) even in `Unsafe` or RO mode!
         let existing = open_existing_db_ro(&gate)?;
 
-        let (dbs, schema, pool) = match existing {
+        let (dbs, schema, has_orphaned_staging) = match existing {
             Some(loaded) => loaded,
             None => {
                 if read_only {
@@ -607,6 +606,14 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             }
         };
 
+        if has_orphaned_staging && !read_only {
+            let mut txn = gate.begin_write()?;
+            txn.mark_maintains()?;
+            let live_schema = load_schema(&txn, &dbs)?;
+            reclaim_staging_trees(&mut txn, &dbs, &live_schema)?;
+            txn.commit_staging_chunk()?;
+        }
+
         let lock_scope = gate.store().lock_scope_id();
         let engine = Self {
             gate: Arc::new(gate),
@@ -614,7 +621,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             dbs,
             schema_state: SchemaEpochLock::new_in_scope(
                 lock_scope,
-                SchemaState { schema: Arc::new(schema), verified_seq: Arc::new(AtomicU64::new(0)), pool },
+                SchemaState { schema: Arc::new(schema), verified_seq: Arc::new(AtomicU64::new(0)) },
             ),
             hooks: MetaLock::new_in_scope(lock_scope, HookRegistry::default()),
             projections,
@@ -739,21 +746,21 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         allow_noop: bool,
         build_raw: impl Fn(&CompiledSchema) -> Result<RawSchema>,
     ) -> Result<(Arc<CompiledSchema>, SchemaDiff)> {
-        let (compiled, next_pool, diff) = self.retry_on_map_full(|| {
+        let (compiled, diff) = self.retry_on_map_full(|| {
             let (mut txn, _) = self.begin_write_with_fresh_schema()?;
-            let (cur_schema, mut next_pool) = load_schema_and_pool(&txn, &self.dbs)?;
+            let cur_schema = load_schema(&txn, &self.dbs)?;
             let raw = build_raw(&cur_schema)?;
             if allow_noop && raw == cur_schema.to_raw_schema() {
                 txn.abort();
-                return Ok((cur_schema, next_pool, SchemaDiff::default()));
+                return Ok((cur_schema, SchemaDiff::default()));
             }
-            let (compiled, diff) = CompiledSchema::compile(&raw, Some(&cur_schema), &mut next_pool)?;
+            let (compiled, diff) = CompiledSchema::compile(&raw, Some(&cur_schema))?;
             validate_schema_tightening(&txn, &self.dbs, &cur_schema, &compiled)?;
 
-            // Truncate retired sub-DB slots before recycling them into `meta.subdb_pool`.
-            for &slot in &diff.retired_slots {
-                let db = txn.open_subdb(&slot.name(), DbFlags::DEFAULT)?;
-                txn.truncate(db)?;
+            // Drop any orphaned staging trees and retired index trees cleanly.
+            reclaim_staging_trees(&mut txn, &self.dbs, &compiled)?;
+            for tree in &diff.retired_trees {
+                let _ = txn.drop_subdb(tree)?;
             }
             // Purge any primary embeddings owned by removed/recreated indexes so `dbs.embeddings` never leaks!
             for &old_idx_id in &diff.removed_indexes {
@@ -774,16 +781,16 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                     txn.del(self.dbs.embeddings, &k)?;
                 }
             }
-            // Pre-open all active index slots at root write txn so readers never need `mdb_dbi_open`.
+            // Pre-open all active index trees at root write txn so readers see their handles immediately.
             for def in &compiled.indexes {
-                let _ = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let _ = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
             }
 
             self.projections.on_schema_change(&mut txn, &compiled, &self.dbs, &diff)?;
 
             let prev_seq = read_commit_seq(&txn, &self.dbs)?;
             let seq = self.next_commit_seq(&txn)?;
-            persist_schema_and_pool(&mut txn, &self.dbs, &compiled, &next_pool, seq)?;
+            persist_schema(&mut txn, &self.dbs, &compiled, seq)?;
             // Note: watchers must check `summary.schema_epoch` (not only `touched_types`) on catch-up.
             write_commit_summary(
                 &mut txn,
@@ -798,11 +805,11 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 },
             )?;
             txn.commit()?;
-            Ok((compiled, next_pool, diff))
+            Ok((compiled, diff))
         })?;
 
         let arc = Arc::new(compiled);
-        self.publish_schema_monotonic(Arc::clone(&arc), next_pool);
+        self.publish_schema_monotonic(Arc::clone(&arc));
         Ok((arc, diff))
     }
 
@@ -819,9 +826,9 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
     /// O(1) metadata rename of a type (external IDs stay immutable by default; optional `rewrite_ids`
     /// rewrites `<old>-<suffix>` prefixes in `ext_id` and `PackedRow` headers only).
     pub fn rename_type(&self, old_type: &str, new_type: &str, rewrite_ids: bool) -> Result<Arc<CompiledSchema>> {
-        let (next, pool) = self.retry_on_map_full(|| {
+        let next = self.retry_on_map_full(|| {
             let (mut txn, _) = self.begin_write_with_fresh_schema()?;
-            let (cur_schema, pool) = load_schema_and_pool(&txn, &self.dbs)?;
+            let cur_schema = load_schema(&txn, &self.dbs)?;
             let type_id = cur_schema
                 .type_by_name(old_type)
                 .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{old_type}'")))?
@@ -877,7 +884,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 }
             }
 
-            persist_schema_and_pool(&mut txn, &self.dbs, &next, &pool, seq)?;
+            persist_schema(&mut txn, &self.dbs, &next, seq)?;
             write_commit_summary(
                 &mut txn,
                 &self.dbs,
@@ -891,11 +898,11 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 },
             )?;
             txn.commit()?;
-            Ok((next, pool))
+            Ok(next)
         })?;
 
         let arc = Arc::new(next);
-        self.publish_schema_monotonic(Arc::clone(&arc), pool);
+        self.publish_schema_monotonic(Arc::clone(&arc));
         Ok(arc)
     }
 
@@ -903,13 +910,13 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
     where
         F: FnMut(&CompiledSchema) -> Result<CompiledSchema>,
     {
-        let (next, pool) = self.retry_on_map_full(|| {
+        let next = self.retry_on_map_full(|| {
             let (mut txn, _) = self.begin_write_with_fresh_schema()?;
-            let (cur_schema, pool) = load_schema_and_pool(&txn, &self.dbs)?;
+            let cur_schema = load_schema(&txn, &self.dbs)?;
             let next = f(&cur_schema)?;
             let prev_seq = read_commit_seq(&txn, &self.dbs)?;
             let seq = self.next_commit_seq(&txn)?;
-            persist_schema_and_pool(&mut txn, &self.dbs, &next, &pool, seq)?;
+            persist_schema(&mut txn, &self.dbs, &next, seq)?;
             write_commit_summary(
                 &mut txn,
                 &self.dbs,
@@ -923,19 +930,18 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 },
             )?;
             txn.commit()?;
-            Ok((next, pool))
+            Ok(next)
         })?;
         let arc = Arc::new(next);
-        self.publish_schema_monotonic(Arc::clone(&arc), pool);
+        self.publish_schema_monotonic(Arc::clone(&arc));
         Ok(arc)
     }
 
-    fn publish_schema_monotonic(&self, schema: Arc<CompiledSchema>, pool: SubDbPool) {
+    fn publish_schema_monotonic(&self, schema: Arc<CompiledSchema>) {
         let mut state = self.schema_state.write();
         if schema.epoch > state.schema.epoch {
             state.schema = schema;
             state.verified_seq = Arc::new(AtomicU64::new(0));
-            state.pool = pool;
         }
     }
 
@@ -972,25 +978,22 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 drop(state);
                 return Ok((txn, schema));
             }
-            let (schema, pool) = load_schema_and_pool(&txn, &self.dbs)?;
-            // Drop L3+L2 write txn BEFORE pre-opening cross-process sub-DBs in an isolated committed RO txn
-            // (under L2+L3 inside `ensure_subdbs_open`) so every DBI is permanently published in `MDB_env`
-            // prior to `mdb_txn_begin()` of the write txn and NEVER races with any write txn's `mdb_dbi_open`!
+            let schema = load_schema(&txn, &self.dbs)?;
+            // Drop L3+L2 write txn BEFORE pre-opening cross-process sub-DBs so every handle is
+            // published prior to `begin_write()`.
             drop(txn);
-            let slot_names: Vec<String> = schema.indexes.iter().map(|i| i.subdb_slot().name()).collect();
-            let slot_refs: Vec<(&str, DbFlags)> = slot_names.iter().map(|s| (s.as_str(), DbFlags::DEFAULT)).collect();
-            self.gate.ensure_subdbs_open(&slot_refs)?;
+            let tree_names: Vec<String> = schema.indexes.iter().map(|i| i.tree_name()).collect();
+            let tree_refs: Vec<(&str, DbFlags)> = tree_names.iter().map(|s| (s.as_str(), DbFlags::DEFAULT)).collect();
+            self.gate.ensure_subdbs_open(&tree_refs)?;
             state.schema = Arc::new(schema);
             state.verified_seq = Arc::new(AtomicU64::new(0));
-            state.pool = pool;
             // Loop to re-acquire the write txn and verify no concurrent process advanced `disk_epoch` again.
         }
     }
 
-    /// Atomically compacts an index into a fresh staging `SubDbSlot` drawn from `SubDbPool`,
-    /// swaps the index's active slot in `meta`, and truncates the retired slot in O(1) without
-    /// ever calling `mdb_dbi_close()` (zero `MDB_DBS_FULL` leaks!).
-    pub fn swap_index_slot<T, F>(&self, index_id: IndexId, mut f: F) -> Result<(T, MaintReceipt)>
+    /// Atomically rebuilds or compacts an index into a fresh generation tree (`idx/<id>/<gen+1>`),
+    /// flips the index's active `tree_gen` in `meta`, and drops the retired tree cleanly.
+    pub fn swap_index_tree<T, F>(&self, index_id: IndexId, mut f: F) -> Result<(T, MaintReceipt)>
     where
         F: FnMut(
             &mut GatedWriteTxn<'_, S, V>,
@@ -1000,31 +1003,35 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             SubDbHandle, // clean staging sub-DB
         ) -> Result<T>,
     {
-        let (out, maint_receipt, next_schema, next_pool) = self.retry_on_map_full(|| {
+        let (out, maint_receipt, next_schema) = self.retry_on_map_full(|| {
             let (mut txn, _) = self.begin_write_with_fresh_schema()?;
-            let (mut schema, mut pool) = load_schema_and_pool(&txn, &self.dbs)?;
+            let mut schema = load_schema(&txn, &self.dbs)?;
+            reclaim_staging_trees(&mut txn, &self.dbs, &schema)?;
             let idx_pos =
                 schema.indexes.iter().position(|i| i.id == index_id).ok_or_else(|| {
                     ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0))
                 })?;
-            let old_slot = schema.indexes[idx_pos].subdb_slot();
-            let staging_slot = pool.allocate()?;
-            let old_db = txn.open_subdb(&old_slot.name(), DbFlags::DEFAULT)?;
-            let staging_db = txn.open_subdb(&staging_slot.name(), DbFlags::DEFAULT)?;
-            txn.truncate(staging_db)?;
+            let old_name = schema.indexes[idx_pos].tree_name();
+            let staging_gen = schema.indexes[idx_pos]
+                .tree_gen
+                .checked_add(1)
+                .ok_or_else(|| ElmdbError::new(ErrorCode::ResourceLimit, "index tree generation overflow"))?;
+            let staging_name = index_tree_name(index_id, staging_gen);
+            let old_db = txn.open_subdb(&old_name, DbFlags::DEFAULT)?;
+            let _ = txn.drop_subdb(&staging_name)?;
+            let staging_db = txn.open_subdb(&staging_name, DbFlags::DEFAULT)?;
 
             let out = f(&mut txn, &schema, &self.dbs, old_db, staging_db)?;
 
-            // Flip active slot -> staging, O(1) truncate retired slot, recycle retired slot into pool!
-            schema.indexes[idx_pos].slot = staging_slot.raw();
+            // Flip active generation -> staging and drop the retired tree cleanly.
+            schema.indexes[idx_pos].tree_gen = staging_gen;
             schema.epoch = schema.epoch.saturating_add(1);
-            txn.truncate(old_db)?;
-            pool.recycle(old_slot)?;
+            let _ = txn.drop_subdb(&old_name)?;
 
             let prev_seq = read_commit_seq(&txn, &self.dbs)?;
             let seq = self.next_commit_seq(&txn)?;
             let maint_seq = bump_maint_seq(&mut txn, &self.dbs)?;
-            persist_schema_and_pool(&mut txn, &self.dbs, &schema, &pool, seq)?;
+            persist_schema(&mut txn, &self.dbs, &schema, seq)?;
             write_commit_summary(
                 &mut txn,
                 &self.dbs,
@@ -1039,20 +1046,19 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             )?;
             let schema_epoch = schema.epoch;
             let receipt = txn.commit()?;
-            Ok((out, MaintReceipt { seq, schema_epoch, maint_seq, receipt }, schema, pool))
+            Ok((out, MaintReceipt { seq, schema_epoch, maint_seq, receipt }, schema))
         })?;
-        self.publish_schema_monotonic(Arc::new(next_schema), next_pool);
+        self.publish_schema_monotonic(Arc::new(next_schema));
         Ok((out, maint_receipt))
     }
 
-    /// Rebuilds an index into an invisible ping-pong staging slot in bounded `chunk_size` entity
-    /// commits before atomically flipping the live slot on the final commit.
+    /// Rebuilds an index into an invisible generation staging tree (`idx/<id>/<gen+1>`) in bounded
+    /// `chunk_size` entity commits before atomically flipping `tree_gen` on the final commit.
     ///
-    /// Keeps peak write-transaction heap strictly O(`chunk_size`) on journal-buffered storage
-    /// backends (`has_native_durability() == true`), leaves the active slot completely untouched
-    /// on any error or crash, and automatically retries (or falls back to single-transaction
-    /// [`Self::swap_index_slot`]) if concurrent writers mutate primary data mid-rebuild.
-    pub fn swap_index_slot_chunked<Init, Chunk, Finish>(
+    /// Records the staging tree name in `meta["staging_trees"]` inside the first commit so any
+    /// crash mid-rebuild is automatically reclaimed on the next writable open, schema evolution,
+    /// or rebuild (zero leaked staging trees!).
+    pub fn swap_index_tree_chunked<Init, Chunk, Finish>(
         &self,
         index_id: IndexId,
         chunk_size: usize,
@@ -1079,7 +1085,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         Finish: FnMut(&mut GatedWriteTxn<'_, S, V>, &SystemDbs, IndexId) -> Result<()>,
     {
         if !self.gate.store().has_native_durability() || chunk_size == 0 {
-            let ((), mr) = self.swap_index_slot(index_id, |txn, schema, dbs, _old_db, staging_db| {
+            let ((), mr) = self.swap_index_tree(index_id, |txn, schema, dbs, _old_db, staging_db| {
                 let def = schema.index_by_id(index_id).ok_or_else(|| {
                     ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0))
                 })?;
@@ -1091,62 +1097,80 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             return Ok(mr);
         }
 
-        let recycle_staging = |slot: elmdb_storage::SubDbSlot| {
+        let cleanup_staging = |staging_name: &str| {
             if let Ok((mut txn, _)) = self.begin_write_with_fresh_schema() {
                 let _ = txn.mark_maintains();
-                if let Ok(db) = txn.open_subdb(&slot.name(), DbFlags::DEFAULT) {
-                    let _ = txn.truncate(db);
-                }
-                if let Ok((_schema, mut pool)) = load_schema_and_pool(&txn, &self.dbs) {
-                    let _ = pool.recycle(slot);
-                    let _ = txn.put(self.dbs.meta, META_POOL_KEY, &pool.encode());
-                    let _ = txn.commit_staging_chunk();
+                let Ok(schema) = load_schema(&txn, &self.dbs) else {
+                    return;
+                };
+                let Ok(mut staged) = read_staging_trees(&txn, &self.dbs) else {
+                    return;
+                };
+                // Only drop `staging_name` if it is STILL registered as our staging tree AND is NOT
+                // a live active index tree (protects against a concurrent `swap_index_tree` that
+                // reclaimed our staging tree and promoted the same generation name as live!).
+                let is_tracked_staging = staged.iter().any(|t| t == staging_name);
+                let is_live_index = schema.indexes.iter().any(|i| i.tree_name() == staging_name);
+                if is_tracked_staging {
+                    if !is_live_index {
+                        let _ = txn.drop_subdb(staging_name);
+                    }
+                    staged.retain(|t| t != staging_name);
+                    if write_staging_trees(&mut txn, &self.dbs, &staged).is_ok() {
+                        let _ = txn.commit_staging_chunk();
+                    }
                 }
             }
         };
 
         for _attempt in 0..3 {
-            // 1. Reserve staging slot and run index initialization (e.g. order collator stamp).
-            let (staging_slot, type_id, base_commit_seq, base_schema_epoch) = {
+            // 1. Reclaim any prior orphaned staging trees, register the new staging tree in `meta`,
+            //    and run index initialization (e.g. order collator stamp).
+            let (staging_gen, staging_name, type_id, base_commit_seq, base_schema_epoch) = {
                 let (mut txn, _) = self.begin_write_with_fresh_schema()?;
                 txn.mark_maintains()?;
-                let (schema, mut pool) = load_schema_and_pool(&txn, &self.dbs)?;
+                let schema = load_schema(&txn, &self.dbs)?;
+                reclaim_staging_trees(&mut txn, &self.dbs, &schema)?;
                 let idx_pos = schema.indexes.iter().position(|i| i.id == index_id).ok_or_else(|| {
                     ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0))
                 })?;
                 let def = &schema.indexes[idx_pos];
                 let type_id = def.type_id;
-                let staging_slot = pool.allocate()?;
-                let staging_db = txn.open_subdb(&staging_slot.name(), DbFlags::DEFAULT)?;
-                txn.truncate(staging_db)?;
+                let staging_gen = def
+                    .tree_gen
+                    .checked_add(1)
+                    .ok_or_else(|| ElmdbError::new(ErrorCode::ResourceLimit, "index tree generation overflow"))?;
+                let staging_name = index_tree_name(index_id, staging_gen);
+                let _ = txn.drop_subdb(&staging_name)?;
+                let staging_db = txn.open_subdb(&staging_name, DbFlags::DEFAULT)?;
                 init(&mut txn, &schema, &self.dbs, def, staging_db)?;
                 let base_commit_seq = read_commit_seq(&txn, &self.dbs)?;
                 let base_schema_epoch = schema.epoch;
-                txn.put(self.dbs.meta, META_POOL_KEY, &pool.encode())?;
+                write_staging_trees(&mut txn, &self.dbs, std::slice::from_ref(&staging_name))?;
                 txn.commit_staging_chunk()?;
-                (staging_slot, type_id, base_commit_seq, base_schema_epoch)
+                (staging_gen, staging_name, type_id, base_commit_seq, base_schema_epoch)
             };
 
-            // 2. Populate `staging_slot` in bounded chunks, swapping atomically on the final chunk.
+            // 2. Populate `staging_name` in bounded chunks, swapping atomically on the final chunk.
             let mut after: Option<EntityKey> = None;
             loop {
                 let (mut txn, _) = match self.begin_write_with_fresh_schema() {
                     Ok(pair) => pair,
                     Err(err) => {
-                        recycle_staging(staging_slot);
+                        cleanup_staging(&staging_name);
                         return Err(err);
                     }
                 };
                 if let Err(err) = txn.mark_maintains() {
                     drop(txn);
-                    recycle_staging(staging_slot);
+                    cleanup_staging(&staging_name);
                     return Err(err.into());
                 }
                 let cur_commit_seq = match read_commit_seq(&txn, &self.dbs) {
                     Ok(s) => s,
                     Err(err) => {
                         drop(txn);
-                        recycle_staging(staging_slot);
+                        cleanup_staging(&staging_name);
                         return Err(err);
                     }
                 };
@@ -1154,33 +1178,54 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                     Ok(e) => e,
                     Err(err) => {
                         drop(txn);
-                        recycle_staging(staging_slot);
+                        cleanup_staging(&staging_name);
                         return Err(err);
                     }
                 };
                 if (cur_commit_seq, cur_schema_epoch) != (base_commit_seq, base_schema_epoch) {
                     drop(txn);
-                    recycle_staging(staging_slot);
+                    cleanup_staging(&staging_name);
                     break;
                 }
-                let (mut schema, mut pool) = match load_schema_and_pool(&txn, &self.dbs) {
-                    Ok(pair) => pair,
+                // Verify our staging tree was NOT reclaimed mid-rebuild by a concurrent writable
+                // opener or sibling chunked rebuild (which commit via `commit_staging_chunk()`
+                // without bumping `commit_seq` / `schema_epoch`).
+                let staged_now = match read_staging_trees(&txn, &self.dbs) {
+                    Ok(s) => s,
                     Err(err) => {
                         drop(txn);
-                        recycle_staging(staging_slot);
+                        cleanup_staging(&staging_name);
+                        return Err(err);
+                    }
+                };
+                if !staged_now.iter().any(|t| t == &staging_name) {
+                    drop(txn);
+                    break;
+                }
+                let mut schema = match load_schema(&txn, &self.dbs) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        drop(txn);
+                        cleanup_staging(&staging_name);
                         return Err(err);
                     }
                 };
                 let Some(idx_pos) = schema.indexes.iter().position(|i| i.id == index_id) else {
                     drop(txn);
-                    recycle_staging(staging_slot);
+                    cleanup_staging(&staging_name);
                     return Err(ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0)));
                 };
-                let staging_db = match txn.open_subdb(&staging_slot.name(), DbFlags::DEFAULT) {
-                    Ok(db) => db,
+                // Use `open_subdb_existing` (NEVER `open_subdb`) so a dropped staging tree is
+                // detected and retried rather than silently recreated empty!
+                let staging_db = match txn.open_subdb_existing(&staging_name, DbFlags::DEFAULT) {
+                    Ok(Some(db)) => db,
+                    Ok(None) => {
+                        drop(txn);
+                        break;
+                    }
                     Err(err) => {
                         drop(txn);
-                        recycle_staging(staging_slot);
+                        cleanup_staging(&staging_name);
                         return Err(err.into());
                     }
                 };
@@ -1188,7 +1233,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                     Ok(k) => k,
                     Err(err) => {
                         drop(txn);
-                        recycle_staging(staging_slot);
+                        cleanup_staging(&staging_name);
                         return Err(err);
                     }
                 };
@@ -1196,31 +1241,32 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 let batch = if has_more { &keys[..chunk_size] } else { &keys[..] };
                 if let Err(err) = chunk(&mut txn, &schema, &self.dbs, &schema.indexes[idx_pos], staging_db, batch) {
                     drop(txn);
-                    recycle_staging(staging_slot);
+                    cleanup_staging(&staging_name);
                     return Err(err);
                 }
 
                 if has_more {
                     after = batch.last().copied();
                     if let Err(err) = txn.commit_staging_chunk() {
-                        recycle_staging(staging_slot);
+                        cleanup_staging(&staging_name);
                         return Err(err.into());
                     }
                 } else {
-                    // Final atomic swap commit: flip live slot, truncate & recycle old slot, seal durably.
-                    let old_slot = schema.indexes[idx_pos].subdb_slot();
-                    let finalize_res = (|| -> Result<(MaintReceipt, CompiledSchema, SubDbPool)> {
-                        let old_db = txn.open_subdb(&old_slot.name(), DbFlags::DEFAULT)?;
-                        schema.indexes[idx_pos].slot = staging_slot.raw();
+                    // Final atomic swap commit: flip active `tree_gen`, clear staging list, drop old tree.
+                    let old_name = schema.indexes[idx_pos].tree_name();
+                    let finalize_res = (|| -> Result<(MaintReceipt, CompiledSchema)> {
+                        schema.indexes[idx_pos].tree_gen = staging_gen;
                         schema.epoch = schema.epoch.saturating_add(1);
-                        txn.truncate(old_db)?;
-                        pool.recycle(old_slot)?;
+                        let _ = txn.drop_subdb(&old_name)?;
+                        let mut staged = read_staging_trees(&txn, &self.dbs)?;
+                        staged.retain(|t| t != &staging_name);
+                        write_staging_trees(&mut txn, &self.dbs, &staged)?;
                         finish(&mut txn, &self.dbs, index_id)?;
 
                         let prev_seq = read_commit_seq(&txn, &self.dbs)?;
                         let seq = self.next_commit_seq(&txn)?;
                         let maint_seq = bump_maint_seq(&mut txn, &self.dbs)?;
-                        persist_schema_and_pool(&mut txn, &self.dbs, &schema, &pool, seq)?;
+                        persist_schema(&mut txn, &self.dbs, &schema, seq)?;
                         write_commit_summary(
                             &mut txn,
                             &self.dbs,
@@ -1235,15 +1281,15 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                         )?;
                         let schema_epoch = schema.epoch;
                         let receipt = txn.commit()?;
-                        Ok((MaintReceipt { seq, schema_epoch, maint_seq, receipt }, schema, pool))
+                        Ok((MaintReceipt { seq, schema_epoch, maint_seq, receipt }, schema))
                     })();
                     match finalize_res {
-                        Ok((mr, next_schema, next_pool)) => {
-                            self.publish_schema_monotonic(Arc::new(next_schema), next_pool);
+                        Ok((mr, next_schema)) => {
+                            self.publish_schema_monotonic(Arc::new(next_schema));
                             return Ok(mr);
                         }
                         Err(err) => {
-                            recycle_staging(staging_slot);
+                            cleanup_staging(&staging_name);
                             return Err(err);
                         }
                     }
@@ -1252,7 +1298,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         }
 
         // Contended fallback: single-transaction atomic ping-pong rebuild guarantees progress.
-        let ((), mr) = self.swap_index_slot(index_id, |txn, schema, dbs, _old_db, staging_db| {
+        let ((), mr) = self.swap_index_tree(index_id, |txn, schema, dbs, _old_db, staging_db| {
             let def = schema
                 .index_by_id(index_id)
                 .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0)))?;
@@ -1463,14 +1509,13 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 drop(state);
                 return Ok((txn, schema));
             }
-            let (schema, pool) = load_schema_and_pool(&txn, &self.dbs)?;
+            let schema = load_schema(&txn, &self.dbs)?;
             drop(txn);
-            let slot_names: Vec<String> = schema.indexes.iter().map(|i| i.subdb_slot().name()).collect();
-            let slot_refs: Vec<(&str, DbFlags)> = slot_names.iter().map(|s| (s.as_str(), DbFlags::DEFAULT)).collect();
-            self.gate.ensure_subdbs_open(&slot_refs)?;
+            let tree_names: Vec<String> = schema.indexes.iter().map(|i| i.tree_name()).collect();
+            let tree_refs: Vec<(&str, DbFlags)> = tree_names.iter().map(|s| (s.as_str(), DbFlags::DEFAULT)).collect();
+            self.gate.ensure_subdbs_open(&tree_refs)?;
             state.schema = Arc::new(schema);
             state.verified_seq = Arc::new(AtomicU64::new(0));
-            state.pool = pool;
         }
     }
 }
@@ -1904,9 +1949,9 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 ));
             }
         }
-        let (next_schema, pool) = self.retry_on_map_full(|| {
+        let next_schema = self.retry_on_map_full(|| {
             let (mut txn, _) = self.begin_write_with_fresh_schema()?;
-            let (mut next_schema, pool) = load_schema_and_pool(&txn, &self.dbs)?;
+            let mut next_schema = load_schema(&txn, &self.dbs)?;
             let type_name_to_id: BTreeMap<String, TypeId> =
                 next_schema.types.iter().map(|t| (t.name.clone(), t.id)).collect();
             for (type_name, retired_name, rfield) in retired_defs {
@@ -1948,7 +1993,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             next_schema.epoch = next_schema.epoch.saturating_add(1);
             let prev_seq = read_commit_seq(&txn, &self.dbs)?;
             let seq = self.next_commit_seq(&txn)?;
-            persist_schema_and_pool(&mut txn, &self.dbs, &next_schema, &pool, seq)?;
+            persist_schema(&mut txn, &self.dbs, &next_schema, seq)?;
             let next_maint = read_maint_seq(&txn, &self.dbs)?.saturating_add(1);
             txn.put(self.dbs.meta, META_MAINT_SEQ_KEY, &next_maint.to_le_bytes())?;
             write_commit_summary(
@@ -2010,9 +2055,9 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             }
 
             txn.commit()?;
-            Ok((next_schema, pool))
+            Ok(next_schema)
         })?;
-        self.publish_schema_monotonic(Arc::new(next_schema), pool);
+        self.publish_schema_monotonic(Arc::new(next_schema));
         Ok(())
     }
 
@@ -2333,7 +2378,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
     ) -> Result<R> {
         enum Step<R> {
             Done(R),
-            Reload { schema: CompiledSchema, pool: SubDbPool, disk_epoch: u64 },
+            Reload { schema: CompiledSchema, disk_epoch: u64 },
         }
         let mut f = Some(f);
         let native = self.gate.store().has_native_durability();
@@ -2357,27 +2402,26 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                     return Ok(Step::Done(func(ro, &cached)?));
                 }
                 if disk_epoch < cached.epoch {
-                    let (historical, _) = load_schema_and_pool(ro, &self.dbs)?;
+                    let historical = load_schema(ro, &self.dbs)?;
                     let func = f.take().expect("with_read_pinned closure invoked once");
                     return Ok(Step::Done(func(ro, &Arc::new(historical))?));
                 }
-                let (schema, pool) = load_schema_and_pool(ro, &self.dbs)?;
-                Ok(Step::Reload { schema, pool, disk_epoch })
+                let schema = load_schema(ro, &self.dbs)?;
+                Ok(Step::Reload { schema, disk_epoch })
             };
             let step = if kept { self.gate.with_read_kept(run_step)? } else { self.gate.with_read(run_step)? };
             match step {
                 Step::Done(res) => return Ok(res),
-                Step::Reload { schema, pool, disk_epoch } => {
-                    let slot_names: Vec<String> = schema.indexes.iter().map(|i| i.subdb_slot().name()).collect();
-                    let slot_refs: Vec<(&str, DbFlags)> =
-                        slot_names.iter().map(|s| (s.as_str(), DbFlags::DEFAULT)).collect();
-                    self.gate.ensure_subdbs_open(&slot_refs)?;
+                Step::Reload { schema, disk_epoch } => {
+                    let tree_names: Vec<String> = schema.indexes.iter().map(|i| i.tree_name()).collect();
+                    let tree_refs: Vec<(&str, DbFlags)> =
+                        tree_names.iter().map(|s| (s.as_str(), DbFlags::DEFAULT)).collect();
+                    self.gate.ensure_subdbs_open(&tree_refs)?;
                     {
                         let mut state = self.schema_state.write();
                         if disk_epoch > state.schema.epoch {
                             state.schema = Arc::new(schema);
                             state.verified_seq = Arc::new(AtomicU64::new(0));
-                            state.pool = pool;
                         }
                     }
                 }
@@ -2413,26 +2457,25 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 return Ok((ro, cached));
             }
             if disk_epoch < cached.epoch {
-                let (historical, _) = load_schema_and_pool(&ro, &self.dbs)?;
+                let historical = load_schema(&ro, &self.dbs)?;
                 return Ok((ro, Arc::new(historical)));
             }
             // Cross-process schema advance (`disk_epoch > cached.epoch`): drop `ro` (L2 read) FIRST
             // so strict `L1 -> L2 -> L3` order is preserved, then pre-open any newly-created index
             // sub-DBs via `ensure_subdbs_open` (L2+L3) before updating `schema_state` (L1) and re-opening `RoTxn`!
-            let (schema, pool) = load_schema_and_pool(&ro, &self.dbs)?;
+            let schema = load_schema(&ro, &self.dbs)?;
             drop(ro);
-            let slot_names: Vec<String> = schema.indexes.iter().map(|i| i.subdb_slot().name()).collect();
-            let slot_refs: Vec<(&str, DbFlags)> = slot_names.iter().map(|s| (s.as_str(), DbFlags::DEFAULT)).collect();
-            self.gate.ensure_subdbs_open(&slot_refs)?;
+            let tree_names: Vec<String> = schema.indexes.iter().map(|i| i.tree_name()).collect();
+            let tree_refs: Vec<(&str, DbFlags)> = tree_names.iter().map(|s| (s.as_str(), DbFlags::DEFAULT)).collect();
+            self.gate.ensure_subdbs_open(&tree_refs)?;
             {
                 let mut state = self.schema_state.write();
                 if disk_epoch > state.schema.epoch {
                     state.schema = Arc::new(schema);
                     state.verified_seq = Arc::new(AtomicU64::new(0));
-                    state.pool = pool;
                 }
             }
-            // Next iteration opens a fresh `RoTxn` whose LMDB `mt_numdbs` includes all pre-opened DBIs!
+            // Next iteration opens a fresh `RoTxn` with all pre-opened handles!
         }
     }
 
@@ -4413,14 +4456,13 @@ const SYSTEM_SUBDB_SPECS: &[(&str, DbFlags)] = &[
     ("entities", DbFlags::INTEGER_KEY),
     ("blobs", DbFlags::DEFAULT),
     ("relations", DbFlags::INTEGER_KEY),
-    ("rel_blobs", DbFlags::DEFAULT),
     ("embeddings", DbFlags::DEFAULT),
     ("sequences", DbFlags::DEFAULT),
     ("commit_log", DbFlags::DEFAULT),
     ("adj", DbFlags::DEFAULT),
 ];
 
-/// Number of fixed LMDB system sub-DBs opened by `SystemDbs` (10).
+/// Number of fixed system sub-DBs opened by `SystemDbs` (9).
 pub const SYSTEM_DB_COUNT: usize = SYSTEM_SUBDB_SPECS.len();
 
 fn open_subdb_ro_or_corrupt<S: KvStore, V: Vfs>(
@@ -4465,7 +4507,7 @@ fn ensure_system_subdbs_open_or_corrupt<S: KvStore, V: Vfs>(gate: &DurabilityGat
 
 fn finish_open_under_write_lock<S: KvStore, V: Vfs>(
     gate: &DurabilityGate<S, V>,
-) -> Result<(SystemDbs, CompiledSchema, SubDbPool)> {
+) -> Result<(SystemDbs, CompiledSchema, bool)> {
     let mut txn = gate.begin_write()?;
     let already_initialized = if gate.store().has_native_durability() {
         txn.open_subdb_existing("meta", DbFlags::DEFAULT)?.is_some()
@@ -4473,13 +4515,12 @@ fn finish_open_under_write_lock<S: KvStore, V: Vfs>(
         txn.txnid() > 1
     };
     if already_initialized {
-        // Another opener (or a foreign LMDB app) committed between our RO check and `begin_write()`.
-        // Drop the write txn untouched so we neither stamp elmdb metadata into a foreign environment
-        // nor perform a redundant write commit, then refresh DBI handles and validate read-only.
+        // Another opener committed between our RO check and `begin_write()`.
+        // Drop the write txn untouched, then refresh handles and validate read-only.
         drop(txn);
         ensure_system_subdbs_open_or_corrupt(gate)?;
         return open_existing_db_ro(gate)?.ok_or_else(|| {
-            ElmdbError::new(ErrorCode::Corrupted, "concurrently initialized LMDB environment is missing elmdb metadata")
+            ElmdbError::new(ErrorCode::Corrupted, "concurrently initialized database is missing elmdb metadata")
         });
     }
     let dbs = SystemDbs::open_or_create(&mut txn)?;
@@ -4489,8 +4530,6 @@ fn finish_open_under_write_lock<S: KvStore, V: Vfs>(
     let encoded = serde_json::to_vec(&empty).map_err(|e| ElmdbError::new(ErrorCode::Internal, e.to_string()))?;
     txn.put(dbs.meta, META_SCHEMA_KEY, &encoded)?;
     txn.put(dbs.meta, META_SCHEMA_EPOCH_KEY, &empty.epoch.to_le_bytes())?;
-    let fresh = SubDbPool::default();
-    txn.put(dbs.meta, META_POOL_KEY, &fresh.encode())?;
     let init_commit_seq = txn.commit_seq_override().unwrap_or(0);
     txn.put(dbs.meta, META_COMMIT_SEQ_KEY, &init_commit_seq.to_le_bytes())?;
     txn.put(dbs.meta, META_MAINT_SEQ_KEY, &0u64.to_le_bytes())?;
@@ -4499,23 +4538,18 @@ fn finish_open_under_write_lock<S: KvStore, V: Vfs>(
         && !gate.store().has_native_durability()
         && !gate.has_durable_seal()
     {
-        // Seal the initial bootstrap commit in both Grouped and Strict modes so a
-        // fresh LMDB DB always has a verified `synced.v2` seal on disk immediately after open.
         gate.sync()?;
     }
-    Ok((dbs, empty, fresh))
+    Ok((dbs, empty, false))
 }
 
 fn open_existing_db_ro<S: KvStore, V: Vfs>(
     gate: &DurabilityGate<S, V>,
-) -> Result<Option<(SystemDbs, CompiledSchema, SubDbPool)>> {
+) -> Result<Option<(SystemDbs, CompiledSchema, bool)>> {
     let mut ro = gate.begin_read()?;
     let meta_db_opt = match gate.open_subdb_ro(&ro, "meta", DbFlags::DEFAULT) {
         Ok(handle) => handle,
         Err(StorageError::InvalidState(_)) => {
-            // A peer may have initialized system sub-DBs concurrently after our store's
-            // initial pre-open saw `txnid == 0`. Refresh system DBIs once and re-check so
-            // racing initial RW/RO opens succeed while genuine flag mismatches still fail closed.
             drop(ro);
             ensure_system_subdbs_open_or_corrupt(gate)?;
             ro = gate.begin_read()?;
@@ -4527,19 +4561,17 @@ fn open_existing_db_ro<S: KvStore, V: Vfs>(
         validate_meta_format(&ro, meta_db)?;
         let dbs = try_open_system_dbs_ro(gate, &ro)?
             .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "database is missing required elmdb system tables"))?;
-        let (schema, pool) = load_schema_and_pool(&ro, &dbs)?;
-        // Drop `ro` (L2 read) before pre-opening any index sub-DBs created by a peer between
-        // `LmdbStore::open_for_durability` and `Engine::open_with_options`, so `begin_read_pinned`
-        // at the cached initial epoch never sees an un-preopened `p_*` sub-DB.
+        let schema = load_schema(&ro, &dbs)?;
+        let has_staging = !read_staging_trees(&ro, &dbs)?.is_empty();
         drop(ro);
-        let slot_names: Vec<String> = schema.indexes.iter().map(|i| i.subdb_slot().name()).collect();
-        let slot_refs: Vec<(&str, DbFlags)> = slot_names.iter().map(|s| (s.as_str(), DbFlags::DEFAULT)).collect();
-        gate.ensure_subdbs_open(&slot_refs)?;
-        Ok(Some((dbs, schema, pool)))
+        let tree_names: Vec<String> = schema.indexes.iter().map(|i| i.tree_name()).collect();
+        let tree_refs: Vec<(&str, DbFlags)> = tree_names.iter().map(|s| (s.as_str(), DbFlags::DEFAULT)).collect();
+        gate.ensure_subdbs_open(&tree_refs)?;
+        Ok(Some((dbs, schema, has_staging)))
     } else if !gate.store().has_native_durability() && ro.txnid() > 0 {
         Err(ElmdbError::new(
             ErrorCode::Corrupted,
-            "directory contains a non-empty foreign LMDB environment, not an elmdb database",
+            "directory contains a non-empty foreign database, not an elmdb database",
         ))
     } else {
         Ok(None)
@@ -4556,7 +4588,6 @@ fn try_open_system_dbs_ro<S: KvStore, V: Vfs>(
         Some(entities),
         Some(blobs),
         Some(relations),
-        Some(rel_blobs),
         Some(embeddings),
         Some(sequences),
         Some(commit_log),
@@ -4567,7 +4598,6 @@ fn try_open_system_dbs_ro<S: KvStore, V: Vfs>(
         open_subdb_ro_or_corrupt(gate, ro, "entities", DbFlags::INTEGER_KEY)?,
         open_subdb_ro_or_corrupt(gate, ro, "blobs", DbFlags::DEFAULT)?,
         open_subdb_ro_or_corrupt(gate, ro, "relations", DbFlags::INTEGER_KEY)?,
-        open_subdb_ro_or_corrupt(gate, ro, "rel_blobs", DbFlags::DEFAULT)?,
         open_subdb_ro_or_corrupt(gate, ro, "embeddings", DbFlags::DEFAULT)?,
         open_subdb_ro_or_corrupt(gate, ro, "sequences", DbFlags::DEFAULT)?,
         open_subdb_ro_or_corrupt(gate, ro, "commit_log", DbFlags::DEFAULT)?,
@@ -4576,20 +4606,56 @@ fn try_open_system_dbs_ro<S: KvStore, V: Vfs>(
     else {
         return Ok(None);
     };
-    Ok(Some(SystemDbs { meta, ext_id, entities, blobs, relations, rel_blobs, embeddings, sequences, commit_log, adj }))
+    Ok(Some(SystemDbs { meta, ext_id, entities, blobs, relations, embeddings, sequences, commit_log, adj }))
 }
 
-fn load_schema_and_pool<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<(CompiledSchema, SubDbPool)> {
+fn load_schema<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<CompiledSchema> {
     let bytes = txn
         .get(dbs.meta, META_SCHEMA_KEY)?
         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing meta schema"))?;
     let schema: CompiledSchema = serde_json::from_slice(&bytes)
         .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("corrupt meta schema: {e}")))?;
-    let pool_bytes = txn
-        .get(dbs.meta, META_POOL_KEY)?
-        .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "missing meta subdb_pool"))?;
-    let pool = SubDbPool::decode(&pool_bytes)?;
-    Ok((schema, pool))
+    Ok(schema)
+}
+
+fn read_staging_trees<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<Vec<String>> {
+    match txn.get(dbs.meta, META_STAGING_TREES_KEY)? {
+        Some(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("corrupt meta staging_trees: {e}"))),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn write_staging_trees<S: KvStore, V: Vfs>(
+    txn: &mut GatedWriteTxn<'_, S, V>,
+    dbs: &SystemDbs,
+    trees: &[String],
+) -> Result<()> {
+    if trees.is_empty() {
+        let _ = txn.del(dbs.meta, META_STAGING_TREES_KEY)?;
+    } else {
+        let bytes = serde_json::to_vec(trees).map_err(|e| ElmdbError::new(ErrorCode::Internal, e.to_string()))?;
+        txn.put(dbs.meta, META_STAGING_TREES_KEY, &bytes)?;
+    }
+    Ok(())
+}
+
+fn reclaim_staging_trees<S: KvStore, V: Vfs>(
+    txn: &mut GatedWriteTxn<'_, S, V>,
+    dbs: &SystemDbs,
+    live_schema: &CompiledSchema,
+) -> Result<()> {
+    let trees = read_staging_trees(txn, dbs)?;
+    if trees.is_empty() {
+        return Ok(());
+    }
+    for tree in &trees {
+        if !live_schema.indexes.iter().any(|i| i.tree_name() == *tree) {
+            let _ = txn.drop_subdb(tree)?;
+        }
+    }
+    let _ = txn.del(dbs.meta, META_STAGING_TREES_KEY)?;
+    Ok(())
 }
 
 pub fn read_single_field<R: KvRead>(
@@ -4785,17 +4851,15 @@ pub fn read_commit_summaries_in_txn<R: KvRead>(
     Ok((tip, Some(out)))
 }
 
-fn persist_schema_and_pool<S: KvStore, V: Vfs>(
+fn persist_schema<S: KvStore, V: Vfs>(
     txn: &mut GatedWriteTxn<'_, S, V>,
     dbs: &SystemDbs,
     schema: &CompiledSchema,
-    pool: &SubDbPool,
     commit_seq: u64,
 ) -> Result<()> {
     let bytes = serde_json::to_vec(schema).map_err(|e| ElmdbError::new(ErrorCode::Internal, e.to_string()))?;
     txn.put(dbs.meta, META_SCHEMA_KEY, &bytes)?;
     txn.put(dbs.meta, META_SCHEMA_EPOCH_KEY, &schema.epoch.to_le_bytes())?;
-    txn.put(dbs.meta, META_POOL_KEY, &pool.encode())?;
     txn.put(dbs.meta, META_COMMIT_SEQ_KEY, &commit_seq.to_le_bytes())?;
     Ok(())
 }
@@ -6262,7 +6326,7 @@ mod projected_read_tests {
         // 3. `finish_open_under_write_lock` when `txn.txnid() > 1` (concurrent opener already initialized):
         //    succeeds without committing a redundant write txn (`last_txnid` unchanged)!
         let txnid_before = gate.last_txnid().unwrap();
-        let (_dbs2, _schema2, _pool2) = finish_open_under_write_lock(&gate).unwrap();
+        let (_dbs2, _schema2, _) = finish_open_under_write_lock(&gate).unwrap();
         assert_eq!(gate.last_txnid().unwrap(), txnid_before, "concurrent open must not commit a redundant write txn");
 
         // 4. `validate_field_kind_with_resolver`: Timestamp-from-Int, Integer safe-range Int & Float guards, Enum membership!
@@ -6417,7 +6481,7 @@ mod projected_read_tests {
                 flags: DbFlags,
             ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
                 if !self.preopened.load(Ordering::Acquire)
-                    || (name.starts_with("p_") && !self.preopened_index.load(Ordering::Acquire))
+                    || (name.starts_with("idx/") && !self.preopened_index.load(Ordering::Acquire))
                 {
                     return Err(StorageError::InvalidState(format!(
                         "sub-DB '{name}' exists on disk but is not pre-opened"
@@ -6436,7 +6500,7 @@ mod projected_read_tests {
                 if names.iter().any(|(n, _)| *n == "meta") {
                     self.preopened.store(true, Ordering::Release);
                 }
-                if names.iter().any(|(n, _)| n.starts_with("p_")) {
+                if names.iter().any(|(n, _)| n.starts_with("idx/")) {
                     self.preopened_index.store(true, Ordering::Release);
                 }
                 self.inner.ensure_subdbs_open(g, names)
@@ -6535,10 +6599,10 @@ mod projected_read_tests {
         .expect("racing RO open must pre-open system and index sub-DBs");
         let (ro, schema) = eng_ro.begin_read_pinned().unwrap();
         assert!(!schema.indexes.is_empty());
-        let idx_slot = schema.indexes[0].subdb_slot().name();
+        let idx_tree = schema.indexes[0].tree_name();
         eng_ro
             .gate()
-            .open_subdb_ro(&ro, &idx_slot, DbFlags::DEFAULT)
+            .open_subdb_ro(&ro, &idx_tree, DbFlags::DEFAULT)
             .expect("index sub-DB must already be pre-opened at initial schema_epoch");
         drop(ro);
         drop(eng_ro);
@@ -7334,7 +7398,7 @@ mod projected_read_tests {
         eng.execute_batch(&ops).unwrap();
         let idx_id = compiled.indexes[0].id;
         let txnid_before = eng.gate.store().last_txnid().unwrap();
-        eng.swap_index_slot_chunked(
+        eng.swap_index_tree_chunked(
             idx_id,
             2,
             |_tx, _sc, _dbs, _def, _db| Ok(()),
@@ -7346,7 +7410,7 @@ mod projected_read_tests {
         assert_eq!(
             txnid_after - txnid_before,
             1,
-            "non-native store must execute swap_index_slot_chunked in a single transaction",
+            "non-native store must execute swap_index_tree_chunked in a single transaction",
         );
     }
 
@@ -8609,5 +8673,462 @@ mod projected_read_tests {
             .code,
             ErrorCode::UnknownField
         );
+    }
+
+    #[test]
+    fn stage2a_named_index_trees_and_orphaned_staging_tree_reclaim_on_reopen() {
+        let store = SimKvStore::new(SimKvConfig::default());
+        let vfs = SimVfs::new(BootId([0x2A; 16]));
+        let dir = Path::new("/sim-stage2a-staging");
+        let (eng, _) =
+            Engine::open(store.clone(), vfs.clone(), SimClock::new(1_000), dir, DurabilityMode::Unsafe).unwrap();
+
+        let schema: RawSchema = serde_json::from_value(serde_json::json!({
+            "types": {
+                "Note": {
+                    "fields": { "title": { "type": "string" } },
+                    "indexes": { "by_title": { "kind": "value", "fields": ["title"] } }
+                }
+            }
+        }))
+        .unwrap();
+        let (compiled, _) = eng.set_schema(&schema).unwrap();
+        let idx = compiled.indexes[0].clone();
+        assert_eq!(idx.tree_gen, 0);
+        assert_eq!(idx.tree_name(), format!("idx/{}/0", idx.id.0));
+
+        // 1. Seed active tree and swap_index_tree -> advances tree_gen to 1 and drops old `idx/<id>/0`.
+        eng.run_maintenance_write(|txn, _, _| {
+            let db = txn.open_subdb(&idx.tree_name(), DbFlags::DEFAULT)?;
+            txn.put(db, b"old_k", b"old_v")?;
+            Ok(())
+        })
+        .unwrap();
+        eng.swap_index_tree(idx.id, |txn, _, _, _old_db, staging_db| {
+            txn.put(staging_db, b"new_k", b"new_v")?;
+            Ok(())
+        })
+        .unwrap();
+        let swapped = eng.schema().index_by_id(idx.id).unwrap().clone();
+        assert_eq!(swapped.tree_gen, 1);
+        assert_eq!(swapped.tree_name(), format!("idx/{}/1", idx.id.0));
+        {
+            let (ro, _) = eng.begin_read_pinned().unwrap();
+            assert!(ro.open_subdb_existing(&idx.tree_name(), DbFlags::DEFAULT).unwrap().is_none());
+            let live_db = ro.open_subdb_existing(&swapped.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+            assert_eq!(ro.get(live_db, b"new_k").unwrap().as_deref(), Some(b"new_v".as_slice()));
+        }
+
+        // 2. Simulate a crash mid-`swap_index_tree_chunked`: orphaned staging tree `idx/<id>/2`
+        //    is populated and registered in `META_STAGING_TREES_KEY`, then the engine closes.
+        let orphan_name = index_tree_name(idx.id, 2);
+        {
+            let mut txn = eng.gate().begin_write().unwrap();
+            let orphan_db = txn.open_subdb(&orphan_name, DbFlags::DEFAULT).unwrap();
+            txn.put(orphan_db, b"partial", b"garbage").unwrap();
+            write_staging_trees(&mut txn, &eng.dbs(), std::slice::from_ref(&orphan_name)).unwrap();
+            txn.commit().unwrap();
+        }
+        drop(eng);
+
+        // 3. Read-only reopen must succeed WITHOUT mutating or failing when orphaned staging trees exist.
+        {
+            let (eng_ro, _) = Engine::open_with_options(
+                store.clone(),
+                vfs.clone(),
+                SimClock::new(2_000),
+                dir,
+                DurabilityMode::Unsafe,
+                Arc::new(NoopProjectionSink),
+                true,
+            )
+            .unwrap();
+            let (ro, _) = eng_ro.begin_read_pinned().unwrap();
+            assert!(ro.open_subdb_existing(&orphan_name, DbFlags::DEFAULT).unwrap().is_some());
+            assert_eq!(read_staging_trees(&ro, &eng_ro.dbs()).unwrap(), vec![orphan_name.clone()]);
+        }
+
+        // 4. Writable reopen MUST automatically drop the orphaned staging tree and clear `META_STAGING_TREES_KEY`,
+        //    leaving the active generation (`idx/<id>/1`) intact!
+        let (eng_rw, _) =
+            Engine::open(store.clone(), vfs.clone(), SimClock::new(3_000), dir, DurabilityMode::Unsafe).unwrap();
+        {
+            let (ro, _) = eng_rw.begin_read_pinned().unwrap();
+            assert!(
+                ro.open_subdb_existing(&orphan_name, DbFlags::DEFAULT).unwrap().is_none(),
+                "writable reopen must reclaim orphaned staging tree"
+            );
+            assert!(
+                read_staging_trees(&ro, &eng_rw.dbs()).unwrap().is_empty(),
+                "META_STAGING_TREES_KEY must be cleared after reclamation"
+            );
+            let live_db = ro.open_subdb_existing(&swapped.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+            assert_eq!(ro.get(live_db, b"new_k").unwrap().as_deref(), Some(b"new_v".as_slice()));
+        }
+
+        // 5. Removing the index via `set_schema` drops its active tree completely (`open_subdb_existing == None`).
+        let empty_idx_schema: RawSchema = serde_json::from_value(serde_json::json!({
+            "types": { "Note": { "fields": { "title": { "type": "string" } } } }
+        }))
+        .unwrap();
+        eng_rw.set_schema(&empty_idx_schema).unwrap();
+        {
+            let (ro, _) = eng_rw.begin_read_pinned().unwrap();
+            assert!(
+                ro.open_subdb_existing(&swapped.tree_name(), DbFlags::DEFAULT).unwrap().is_none(),
+                "set_schema removing an index must drop its tree"
+            );
+        }
+    }
+
+    #[test]
+    fn stage2a_chunked_swap_cleanup_and_concurrent_reclaim_regression() {
+        /// Thin `SimKvStore` wrapper returning `has_native_durability() == true` so unit tests in
+        /// `elmdb-engine --lib` directly exercise the multi-chunk `swap_index_tree_chunked` path.
+        #[derive(Clone)]
+        struct NativeSimStore(SimKvStore);
+
+        impl elmdb_storage::KvStore for NativeSimStore {
+            type RoTxn<'a> = <SimKvStore as elmdb_storage::KvStore>::RoTxn<'a>;
+            type DirectRoTxn<'a> = <SimKvStore as elmdb_storage::KvStore>::DirectRoTxn<'a>;
+            type RwTxn<'a> = <SimKvStore as elmdb_storage::KvStore>::RwTxn<'a>;
+            type OwnedRwTxn = <SimKvStore as elmdb_storage::KvStore>::OwnedRwTxn;
+            type MapReadGuard = <SimKvStore as elmdb_storage::KvStore>::MapReadGuard;
+            type MapWriteGuard<'a> = <SimKvStore as elmdb_storage::KvStore>::MapWriteGuard<'a>;
+            type DurablePinToken<'a> = <SimKvStore as elmdb_storage::KvStore>::DurablePinToken<'a>;
+
+            fn has_native_durability(&self) -> bool {
+                true
+            }
+            fn lock_map_read(&self) -> Self::MapReadGuard {
+                self.0.lock_map_read()
+            }
+            fn lock_map_write(&self) -> Self::MapWriteGuard<'_> {
+                self.0.lock_map_write()
+            }
+            fn prepare_durable_pin<'a>(
+                &'a self,
+                g: &'a Self::MapReadGuard,
+            ) -> std::result::Result<Self::DurablePinToken<'a>, StorageError> {
+                self.0.prepare_durable_pin(g)
+            }
+            fn prepare_durable_pin_under_write<'a>(
+                &'a self,
+                g: &'a Self::MapWriteGuard<'_>,
+            ) -> std::result::Result<Self::DurablePinToken<'a>, StorageError> {
+                self.0.prepare_durable_pin_under_write(g)
+            }
+            fn pin_txnid(t: &Self::DurablePinToken<'_>) -> u64 {
+                SimKvStore::pin_txnid(t)
+            }
+            fn install_durable_pin(&self, t: Self::DurablePinToken<'_>) {
+                self.0.install_durable_pin(t)
+            }
+            fn lock_scope_id(&self) -> elmdb_storage::LockScopeId {
+                self.0.lock_scope_id()
+            }
+            fn begin_read(&self) -> std::result::Result<Self::RoTxn<'_>, StorageError> {
+                self.0.begin_read()
+            }
+            fn with_read<R, E, F>(&self, f: F) -> std::result::Result<R, E>
+            where
+                E: From<StorageError>,
+                F: for<'a> FnOnce(&Self::DirectRoTxn<'a>) -> std::result::Result<R, E>,
+            {
+                self.0.with_read(f)
+            }
+            fn open_subdb_ro(
+                &self,
+                txn: &Self::RoTxn<'_>,
+                name: &str,
+                flags: DbFlags,
+            ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+                self.0.open_subdb_ro(txn, name, flags)
+            }
+            fn begin_write(&self, guard: Self::MapReadGuard) -> std::result::Result<Self::RwTxn<'_>, StorageError> {
+                self.0.begin_write(guard)
+            }
+            fn begin_write_owned(
+                &self,
+                guard: Self::MapReadGuard,
+            ) -> std::result::Result<Self::OwnedRwTxn, StorageError> {
+                self.0.begin_write_owned(guard)
+            }
+            fn sync(&self, g: &Self::MapReadGuard) -> std::result::Result<(), StorageError> {
+                self.0.sync(g)
+            }
+            fn sync_under_write(&self, g: &Self::MapWriteGuard<'_>) -> std::result::Result<(), StorageError> {
+                self.0.sync_under_write(g)
+            }
+            fn grow_map_locked(
+                &self,
+                g: &Self::MapWriteGuard<'_>,
+                min: Option<usize>,
+                ro: bool,
+            ) -> std::result::Result<usize, StorageError> {
+                self.0.grow_map_locked(g, min, ro)
+            }
+            fn adopt_resized_map_locked(
+                &self,
+                g: &Self::MapWriteGuard<'_>,
+                ro: bool,
+            ) -> std::result::Result<usize, StorageError> {
+                self.0.adopt_resized_map_locked(g, ro)
+            }
+            fn last_txnid(&self) -> std::result::Result<u64, StorageError> {
+                self.0.last_txnid()
+            }
+            fn roots_sha256(&self) -> std::result::Result<[u8; 32], StorageError> {
+                self.0.roots_sha256()
+            }
+            fn map_size(&self) -> usize {
+                self.0.map_size()
+            }
+            fn page_size(&self) -> usize {
+                self.0.page_size()
+            }
+        }
+
+        let store = NativeSimStore(SimKvStore::default());
+        let vfs = SimVfs::new(BootId([0x44; 16]));
+        let dir = Path::new("/stage2a-chunked-swap");
+        let (eng, _) =
+            Engine::open(store.clone(), vfs.clone(), SimClock::new(1_000), dir, DurabilityMode::Unsafe).unwrap();
+        let raw: RawSchema = serde_json::from_value(serde_json::json!({
+            "types": {
+                "Note": {
+                    "fields": { "title": { "type": "string" } },
+                    "indexes": { "note_title": { "kind": "value", "fields": ["title"] } }
+                }
+            }
+        }))
+        .unwrap();
+        let (compiled, _) = eng.set_schema(&raw).unwrap();
+        let idx_id = compiled.indexes[0].id;
+        // Insert 3 entities so `chunk_size = 1` runs 3 separate chunk commits + final atomic swap.
+        let ops: Vec<WireOp> = (1..=3)
+            .map(|i| WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some(format!("n{i}")),
+                fields: vec![("title".into(), CanonicalValue::String(format!("t{i}")))],
+            })
+            .collect();
+        eng.execute_batch(&ops).unwrap();
+
+        // (a) Multi-chunk success: injects an unrelated sibling `"idx/99/0"` into `META_STAGING_TREES_KEY`
+        //     during chunk 1, then verifies final swap promotes `idx/<id>/1`, drops `idx/<id>/0`, removes ONLY
+        //     `idx/<id>/1` from `META_STAGING_TREES_KEY`, and preserves `"idx/99/0"` (kills `!= -> ==` at final swap!).
+        let mut chunk_idx = 0usize;
+        let mr = eng
+            .swap_index_tree_chunked(
+                idx_id,
+                1,
+                |txn, _, _, _, staging_db| {
+                    txn.put(staging_db, b"init", b"1")?;
+                    Ok(())
+                },
+                |txn, _, dbs, _, staging_db, keys| {
+                    chunk_idx += 1;
+                    if chunk_idx == 1 {
+                        let mut staged = read_staging_trees(txn, dbs)?;
+                        staged.push("idx/99/0".to_string());
+                        write_staging_trees(txn, dbs, &staged)?;
+                    }
+                    for k in keys {
+                        txn.put(staging_db, &k.to_be_bytes(), b"ok")?;
+                    }
+                    Ok(())
+                },
+                |_txn, _dbs, _id| Ok(()),
+            )
+            .unwrap();
+        assert!(mr.seq > 0);
+        assert!(chunk_idx >= 3);
+        let gen1 = eng.schema().index_by_id(idx_id).unwrap().tree_gen;
+        assert_eq!(gen1, 1);
+        {
+            let (ro, _) = eng.begin_read_pinned().unwrap();
+            assert_eq!(read_staging_trees(&ro, &eng.dbs()).unwrap(), vec!["idx/99/0".to_string()]);
+            assert!(ro.open_subdb_existing(&index_tree_name(idx_id, 0), DbFlags::DEFAULT).unwrap().is_none());
+            let live = ro.open_subdb_existing(&index_tree_name(idx_id, 1), DbFlags::DEFAULT).unwrap().unwrap();
+            assert_eq!(ro.get(live, b"init").unwrap().as_deref(), Some(b"1".as_slice()));
+            assert_eq!(ro.entries(live).unwrap(), 4); // init + 3 keys
+        }
+
+        // (b) Chunk error with sibling: `cleanup_staging` drops our staging tree `idx/<id>/2` and preserves `"idx/88/0"`
+        //     in `META_STAGING_TREES_KEY` (kills `!= -> ==` in `cleanup_staging`).
+        let mut err_chunks = 0usize;
+        let err = eng
+            .swap_index_tree_chunked(
+                idx_id,
+                1,
+                |txn, _, _, _, staging_db| {
+                    txn.put(staging_db, b"staging_marker", b"x")?;
+                    Ok(())
+                },
+                |txn, _, dbs, _, _staging_db, _keys| {
+                    err_chunks += 1;
+                    if err_chunks == 1 {
+                        let mut staged = read_staging_trees(txn, dbs)?;
+                        staged.push("idx/88/0".to_string());
+                        write_staging_trees(txn, dbs, &staged)?;
+                        Ok(())
+                    } else {
+                        Err(ElmdbError::new(ErrorCode::Internal, "injected chunk failure"))
+                    }
+                },
+                |_txn, _dbs, _id| Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Internal);
+        {
+            let (ro, _) = eng.begin_read_pinned().unwrap();
+            assert!(ro.open_subdb_existing(&index_tree_name(idx_id, 2), DbFlags::DEFAULT).unwrap().is_none());
+            assert_eq!(read_staging_trees(&ro, &eng.dbs()).unwrap(), vec!["idx/88/0".to_string()]);
+        }
+
+        // (b2) Single-entry chunk error (NO sibling in `META_STAGING_TREES_KEY`): `cleanup_staging`
+        //      MUST still recognize `is_tracked_staging == true`, drop `idx/<id>/2`, and clear
+        //      `META_STAGING_TREES_KEY` (kills `== -> !=` on `is_tracked_staging`!).
+        let err_single = eng
+            .swap_index_tree_chunked(
+                idx_id,
+                1,
+                |txn, _, _, _, staging_db| {
+                    txn.put(staging_db, b"single_marker", b"y")?;
+                    Ok(())
+                },
+                |_txn, _, _dbs, _, _staging_db, _keys| Err(ElmdbError::new(ErrorCode::Internal, "immediate failure")),
+                |_txn, _dbs, _id| Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(err_single.code, ErrorCode::Internal);
+        {
+            let (ro, _) = eng.begin_read_pinned().unwrap();
+            assert!(
+                ro.open_subdb_existing(&index_tree_name(idx_id, 2), DbFlags::DEFAULT).unwrap().is_none(),
+                "single-entry cleanup_staging must drop staging tree"
+            );
+            assert!(
+                read_staging_trees(&ro, &eng.dbs()).unwrap().is_empty(),
+                "single-entry cleanup_staging must clear META_STAGING_TREES_KEY"
+            );
+        }
+
+        // (c) Critical #1 regression: a concurrent `swap_index_tree` promotes `idx/<id>/2` as live while
+        //     chunked rebuild is between chunks (even if `idx/<id>/2` appears in `META_STAGING_TREES_KEY`);
+        //     `cleanup_staging` AND `reclaim_staging_trees` MUST NOT drop live `idx/<id>/2`!
+        let mut promoted_mid_chunk = false;
+        let mut init_calls_c = 0usize;
+        let mut saw_live_gen2_after_cleanup = false;
+        let res_c = eng.swap_index_tree_chunked(
+            idx_id,
+            1,
+            |txn, _, dbs, _, _staging_db| {
+                init_calls_c += 1;
+                if init_calls_c == 2 {
+                    // Attempt 1's `cleanup_staging("idx/<id>/2")` has JUST run before Attempt 2 began!
+                    // Directly verify it spared live `idx/<id>/2` (and its data) while clearing `staging_trees`.
+                    let live2 = txn
+                        .open_subdb_existing(&index_tree_name(idx_id, 2), DbFlags::DEFAULT)?
+                        .expect("cleanup_staging must NOT drop concurrently promoted live tree idx/<id>/2");
+                    assert_eq!(txn.get(live2, b"live_data")?.as_deref(), Some(b"precious".as_slice()));
+                    assert!(read_staging_trees(txn, dbs)?.is_empty());
+                    saw_live_gen2_after_cleanup = true;
+                }
+                Ok(())
+            },
+            |txn, _, dbs, _, staging_db, keys| {
+                if !promoted_mid_chunk {
+                    promoted_mid_chunk = true;
+                    // Simulate another writer promoting `idx/<id>/2` to live AND leaving it in `staging_trees`.
+                    let mut live_schema = load_schema(txn, dbs)?;
+                    let pos = live_schema.indexes.iter().position(|i| i.id == idx_id).unwrap();
+                    live_schema.indexes[pos].tree_gen = 2;
+                    live_schema.epoch += 1;
+                    let bytes = serde_json::to_vec(&live_schema).unwrap();
+                    txn.put(dbs.meta, META_SCHEMA_KEY, &bytes)?;
+                    txn.put(dbs.meta, META_SCHEMA_EPOCH_KEY, &live_schema.epoch.to_le_bytes())?;
+                    txn.put(staging_db, b"live_data", b"precious")?;
+                    for k in keys {
+                        txn.put(staging_db, &k.to_be_bytes(), b"v")?;
+                    }
+                    Ok(())
+                } else {
+                    Ok(())
+                }
+            },
+            |_txn, _dbs, _id| Ok(()),
+        );
+        assert!(res_c.is_ok(), "retry after concurrent promotion should succeed: {res_c:?}");
+        assert!(saw_live_gen2_after_cleanup, "must have verified live gen 2 survived cleanup_staging");
+        assert_eq!(eng.schema().index_by_id(idx_id).unwrap().tree_gen, 3);
+        {
+            // Directly test `reclaim_staging_trees` spares live gen 3 while dropping an orphan!
+            let live_name = index_tree_name(idx_id, 3);
+            let orphan_name = "idx/777/0".to_string();
+            let mut txn = eng.gate().begin_write().unwrap();
+            let o = txn.open_subdb(&orphan_name, DbFlags::DEFAULT).unwrap();
+            txn.put(o, b"o", b"1").unwrap();
+            write_staging_trees(&mut txn, &eng.dbs(), &[live_name.clone(), orphan_name.clone()]).unwrap();
+            let schema = load_schema(&txn, &eng.dbs()).unwrap();
+            reclaim_staging_trees(&mut txn, &eng.dbs(), &schema).unwrap();
+            txn.commit().unwrap();
+
+            let (ro, _) = eng.begin_read_pinned().unwrap();
+            assert!(
+                ro.open_subdb_existing(&live_name, DbFlags::DEFAULT).unwrap().is_some(),
+                "live tree must be spared"
+            );
+            assert!(
+                ro.open_subdb_existing(&orphan_name, DbFlags::DEFAULT).unwrap().is_none(),
+                "orphan must be dropped"
+            );
+            assert!(read_staging_trees(&ro, &eng.dbs()).unwrap().is_empty());
+        }
+
+        // (d) Critical #2 regression: mid-chunked rebuild, a concurrent opener reclaims `idx/<id>/4`
+        //     via `commit_staging_chunk` (without bumping `commit_seq` or `schema_epoch`). Next chunk must
+        //     detect missing staging entry / dropped tree and retry from scratch so ALL 3 entities end up in gen 4!
+        let mut reclaimed_once = false;
+        let mut attempt_chunks = 0usize;
+        eng.swap_index_tree_chunked(
+            idx_id,
+            1,
+            |txn, _, _, _, staging_db| {
+                txn.put(staging_db, b"header", b"complete")?;
+                Ok(())
+            },
+            |txn, _, dbs, _, staging_db, keys| {
+                attempt_chunks += 1;
+                for k in keys {
+                    txn.put(staging_db, &k.to_be_bytes(), b"row")?;
+                }
+                if !reclaimed_once {
+                    reclaimed_once = true;
+                    // Simulate concurrent `reclaim_staging_trees` dropping `idx/<id>/4` and clearing
+                    // `META_STAGING_TREES_KEY` without changing `commit_seq` or `schema_epoch`!
+                    let staging_name = index_tree_name(idx_id, 4);
+                    let _ = txn.drop_subdb(&staging_name)?;
+                    let _ = txn.del(dbs.meta, META_STAGING_TREES_KEY)?;
+                }
+                Ok(())
+            },
+            |_txn, _dbs, _id| Ok(()),
+        )
+        .unwrap();
+        assert!(attempt_chunks >= 4, "chunked rebuild must have retried from scratch after silent reclaim");
+        let gen4 = eng.schema().index_by_id(idx_id).unwrap().tree_gen;
+        assert_eq!(gen4, 4);
+        {
+            let (ro, _) = eng.begin_read_pinned().unwrap();
+            let live = ro.open_subdb_existing(&index_tree_name(idx_id, 4), DbFlags::DEFAULT).unwrap().unwrap();
+            assert_eq!(
+                ro.get(live, b"header").unwrap().as_deref(),
+                Some(b"complete".as_slice()),
+                "retried rebuild must re-run init and populate all rows (never promote a truncated tree)"
+            );
+            assert_eq!(ro.entries(live).unwrap(), 4); // header + all 3 entities
+        }
     }
 }

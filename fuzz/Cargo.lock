@@ -391,7 +391,6 @@ name = "elmdb-wire"
 version = "0.1.0"
 dependencies = [
  "elmdb-storage",
- "rustc-hash",
  "serde",
  "thiserror",
 ]

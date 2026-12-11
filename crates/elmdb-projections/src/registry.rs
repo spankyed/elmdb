@@ -148,7 +148,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
             && matches!(state, BuildState::Ready | BuildState::Building { .. })
         {
             let cached = self.collators.get_or_build(locale)?;
-            let matched = match txn.open_subdb_existing(&def.subdb_slot().name(), DbFlags::DEFAULT)? {
+            let matched = match txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)? {
                 Some(db) => order::stamp_matches(txn, db, &cached)?,
                 None => false,
             };
@@ -173,11 +173,10 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
                     let state = read_build_state(&ro, &dbs, def.id)?.unwrap_or(BuildState::Ready);
                     if matches!(state, BuildState::Ready | BuildState::Building { .. }) {
                         let cached = self.collators.get_or_build(locale)?;
-                        let matched =
-                            match engine.gate().open_subdb_ro(&ro, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
-                                Some(db) => order::stamp_matches(&ro, db, &cached)?,
-                                None => false,
-                            };
+                        let matched = match engine.gate().open_subdb_ro(&ro, &def.tree_name(), DbFlags::DEFAULT)? {
+                            Some(db) => order::stamp_matches(&ro, db, &cached)?,
+                            None => false,
+                        };
                         if !matched {
                             any_mismatched = true;
                             break;
@@ -196,7 +195,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
                     let state = read_build_state(txn, dbs, def.id)?.unwrap_or(BuildState::Ready);
                     if matches!(state, BuildState::Ready | BuildState::Building { .. }) {
                         let cached = self.collators.get_or_build(locale)?;
-                        let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                        let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                         if !order::stamp_matches(txn, db, &cached)? {
                             let hw = max_type_key(txn, dbs, def.type_id)?.unwrap_or(EntityKey(0));
                             write_build_state(
@@ -313,7 +312,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
         };
         let mr = match strategy {
             RebuildStrategy::TextSorted => {
-                let ((), mr) = engine.swap_index_slot(index_id, |txn, schema, dbs, _old_db, staging_db| {
+                let ((), mr) = engine.swap_index_tree(index_id, |txn, schema, dbs, _old_db, staging_db| {
                     let def = schema.index_by_id(index_id).ok_or_else(|| {
                         ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0))
                     })?;
@@ -327,7 +326,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
                 })?;
                 mr
             }
-            RebuildStrategy::Chunked(chunk_size) => engine.swap_index_slot_chunked(
+            RebuildStrategy::Chunked(chunk_size) => engine.swap_index_tree_chunked(
                 index_id,
                 chunk_size,
                 |txn, _schema, _dbs, def, staging_db| {
@@ -348,7 +347,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
                 |txn, dbs, idx_id| write_build_state(txn, dbs, idx_id, &BuildState::Ready),
             )?,
             RebuildStrategy::SingleTxn => {
-                let ((), mr) = engine.swap_index_slot(index_id, |txn, schema, dbs, _old_db, staging_db| {
+                let ((), mr) = engine.swap_index_tree(index_id, |txn, schema, dbs, _old_db, staging_db| {
                     let def = schema.index_by_id(index_id).ok_or_else(|| {
                         ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0))
                     })?;
@@ -454,7 +453,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
                     return Ok(Some(()));
                 }
 
-                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                 let after = if built_up_to.0 == 0 { None } else { Some(built_up_to) };
                 let batch_keys = scan_type_keys_in_range(txn, dbs, def.type_id, after, Some(high_water), chunk)?;
                 if batch_keys.is_empty() {
@@ -611,7 +610,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
                     continue;
                 }
 
-                let actual_db = txn.open_subdb_existing(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let actual_db = txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)?;
                 if let Some(ext) = self.find_external(&def.kind) {
                     let mut m = ext.check_index(txn, schema, &dbs, def, actual_db)?;
                     report.mismatches.append(&mut m);
@@ -815,7 +814,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
         let mut out = Vec::with_capacity(schema.indexes.len());
         for def in &schema.indexes {
             let state = self.effective_build_state(&txn, engine, &dbs, def)?;
-            out.push(IndexStatus { index_id: def.id, name: def.name.clone(), slot: def.slot, state });
+            out.push(IndexStatus { index_id: def.id, name: def.name.clone(), state });
         }
         Ok(out)
     }
@@ -828,7 +827,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
             let mut entry_count = 0u64;
             let mut key_bytes = 0u64;
             let mut value_bytes = 0u64;
-            if let Some(db) = engine.gate().open_subdb_ro(&txn, &def.subdb_slot().name(), DbFlags::DEFAULT)? {
+            if let Some(db) = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT)? {
                 let mut cur = txn.cursor(db)?;
                 let mut step = cur.first()?;
                 while let Some((k, v)) = step {
@@ -838,14 +837,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
                     step = cur.next()?;
                 }
             }
-            out.push(ProjectionStats {
-                index_id: def.id,
-                name: def.name.clone(),
-                slot: def.slot,
-                entry_count,
-                key_bytes,
-                value_bytes,
-            });
+            out.push(ProjectionStats { index_id: def.id, name: def.name.clone(), entry_count, key_bytes, value_bytes });
         }
         Ok(out)
     }
@@ -869,7 +861,7 @@ impl<S: KvStore, V: Vfs> ProjectionSink<S, V> for ProjectionRegistry<S, V> {
             if let IndexKind::Rank { relations, weighted } = &def.kind {
                 let state = read_build_state(txn, dbs, def.id)?.unwrap_or(BuildState::Ready);
                 if state.is_ready() {
-                    let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                    let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                     let spec = rank::RankSpec { type_id: def.type_id, relations, weighted: *weighted };
                     rank::apply_deltas(txn, dbs, db, spec, entity_deltas, edge_deltas)?;
                 }
@@ -923,7 +915,7 @@ impl<S: KvStore, V: Vfs> ProjectionSink<S, V> for ProjectionRegistry<S, V> {
             if matched.is_empty() {
                 continue;
             }
-            let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
 
             if let IndexKind::Order { locale, .. } = &def.kind {
                 let cached = self.collators.get_or_build(locale)?;
@@ -982,7 +974,7 @@ impl<S: KvStore, V: Vfs> ProjectionSink<S, V> for ProjectionRegistry<S, V> {
                     if !state.is_ready() {
                         continue;
                     }
-                    let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                    let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
                     for ed in edge_deltas {
                         ext.apply_edge_delta(txn, schema, dbs, def, db, ed)?;
                     }
@@ -1012,7 +1004,7 @@ impl<S: KvStore, V: Vfs> ProjectionSink<S, V> for ProjectionRegistry<S, V> {
             let Some(def) = schema.index_by_id(idx_id) else {
                 continue;
             };
-            let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
             if let Some(ext) = self.find_external(&def.kind) {
                 let state = ext.on_index_added(txn, schema, dbs, def, db)?;
                 write_build_state(txn, dbs, def.id, &state)?;
@@ -1184,12 +1176,12 @@ mod streaming_check_tests {
         // 2. Corrupt Value posting value bytes -> detects value mismatch (without false extra-key duplicate).
         let first_val_key: Vec<u8> = {
             let (ro, _) = eng.begin_read_pinned().unwrap();
-            let db = ro.open_subdb_existing(&val_def.subdb_slot().name(), DbFlags::DEFAULT).unwrap().unwrap();
+            let db = ro.open_subdb_existing(&val_def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
             let mut cur = ro.cursor(db).unwrap();
             cur.first().unwrap().unwrap().0.into_owned()
         };
         eng.run_maintenance_write(|tx, _, _| {
-            let db = tx.open_subdb(&val_def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            let db = tx.open_subdb(&val_def.tree_name(), DbFlags::DEFAULT)?;
             tx.put(db, &first_val_key, b"WRONG_EXT_ID")?;
             Ok(())
         })
@@ -1201,7 +1193,7 @@ mod streaming_check_tests {
 
         // 3. Delete Value key -> detects missing derived key.
         eng.run_maintenance_write(|tx, _, _| {
-            let db = tx.open_subdb(&val_def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            let db = tx.open_subdb(&val_def.tree_name(), DbFlags::DEFAULT)?;
             tx.del(db, &first_val_key)?;
             Ok(())
         })
@@ -1220,7 +1212,7 @@ mod streaming_check_tests {
         let mut trashed_tag_key = vec![0x02u8];
         trashed_tag_key.extend_from_slice(&trashed_ek.to_be_bytes());
         eng.run_maintenance_write(|tx, _, _| {
-            let db = tx.open_subdb(&val_def_after.subdb_slot().name(), DbFlags::DEFAULT)?;
+            let db = tx.open_subdb(&val_def_after.tree_name(), DbFlags::DEFAULT)?;
             tx.put(db, &[0x01, 0x99], b"short")?;
             tx.put(db, &[0x01, 0x05, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x99, 0x99], b"bogus")?;
             tx.put(db, &other_tag_key, b"o1")?;
@@ -1241,7 +1233,7 @@ mod streaming_check_tests {
         // 4b. Inject 1 extra key into `ord_name` (which has `[0x00]` stamp) -> must flag ONLY the 1 extra
         // key (never `[0x00]`, killing `if !is_stamp` mutant!).
         eng.run_maintenance_write(|tx, _, _| {
-            let db = tx.open_subdb(&ord_def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            let db = tx.open_subdb(&ord_def.tree_name(), DbFlags::DEFAULT)?;
             tx.put(db, &[0x01, 0x99], b"extra-ord")?;
             Ok(())
         })
@@ -1251,7 +1243,7 @@ mod streaming_check_tests {
         assert_eq!(rep_ord_extra.mismatches.len(), 1);
         assert!(rep_ord_extra.mismatches[0].detail.contains("unexpected extra derived key"));
         eng.run_maintenance_write(|tx, _, _| {
-            let db = tx.open_subdb(&ord_def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            let db = tx.open_subdb(&ord_def.tree_name(), DbFlags::DEFAULT)?;
             tx.del(db, &[0x01, 0x99])?;
             Ok(())
         })
@@ -1260,7 +1252,7 @@ mod streaming_check_tests {
         // 5. Corrupt Order stamp bytes, then delete Order stamp -> `check()` detects not-ready
         // and `check_per_entity_streaming` directly detects both value mismatch and missing stamp!
         eng.run_maintenance_write(|tx, _, _| {
-            let db = tx.open_subdb(&ord_def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            let db = tx.open_subdb(&ord_def.tree_name(), DbFlags::DEFAULT)?;
             tx.put(db, &[0x00], b"bad-stamp")?;
             Ok(())
         })
@@ -1269,13 +1261,13 @@ mod streaming_check_tests {
         assert!(!rep_stamp_bad.is_ok());
         {
             let (ro, _) = eng.begin_read_pinned().unwrap();
-            let actual_db = ro.open_subdb_existing(&ord_def.subdb_slot().name(), DbFlags::DEFAULT).unwrap();
+            let actual_db = ro.open_subdb_existing(&ord_def.tree_name(), DbFlags::DEFAULT).unwrap();
             let direct_bad = reg.check_per_entity_streaming(&ro, &eng.dbs(), &ord_def, actual_db, 16).unwrap();
             assert!(direct_bad.iter().any(|m| m.detail.contains("value mismatch")));
         }
 
         eng.run_maintenance_write(|tx, _, _| {
-            let db = tx.open_subdb(&ord_def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            let db = tx.open_subdb(&ord_def.tree_name(), DbFlags::DEFAULT)?;
             tx.del(db, &[0x00])?;
             Ok(())
         })
@@ -1284,7 +1276,7 @@ mod streaming_check_tests {
         assert!(!rep_stamp_miss.is_ok());
         {
             let (ro, _) = eng.begin_read_pinned().unwrap();
-            let actual_db = ro.open_subdb_existing(&ord_def.subdb_slot().name(), DbFlags::DEFAULT).unwrap();
+            let actual_db = ro.open_subdb_existing(&ord_def.tree_name(), DbFlags::DEFAULT).unwrap();
             let direct_miss = reg.check_per_entity_streaming(&ro, &eng.dbs(), &ord_def, actual_db, 16).unwrap();
             assert!(direct_miss.iter().any(|m| m.detail.contains("missing derived key")));
         }

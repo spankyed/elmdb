@@ -61,11 +61,9 @@ jobs:
             grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$log"
             rm -f "$log"
           }
-          # Skip proptest! (reads filesystem/env under Miri isolation) and 66k-row bulk stress test
-          # (exceeds Miri timeout; `result_encoder_rolls_back_dict_and_body_on_error` covers rollback under Miri).
+          # Skip proptest! (reads filesystem/env under Miri isolation).
           run_miri elmdb-wire --lib -- \
-            --skip unified_numeric_key_matches_exact_compare_for_all_ints_and_floats \
-            --skip result_encoder_exceeds_65535_rows_and_rolls_back_dict_on_error
+            --skip unified_numeric_key_matches_exact_compare_for_all_ints_and_floats
           run_miri elmdb-storage --lib
           run_miri elmdb-projections --lib
           run_miri elmdb-vec --lib
