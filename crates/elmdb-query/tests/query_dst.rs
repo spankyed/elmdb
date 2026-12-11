@@ -7,7 +7,7 @@ use elmdb_engine::{
     Cardinality, CompiledSchema, Engine, EntityKey, FieldId, FieldMask, IndexId, PackedEdge, RawEndpoint, RawField,
     RawFieldKind, RawIndex, RawIndexKind, RawRelation, RawSchema, RawType, RelKey, RelKindId, TypeId, read_packed_row,
 };
-use elmdb_lmdb::{LmdbConfig, LmdbStore};
+use elmdb_hardwood::HardwoodKvStore;
 use elmdb_projections::{BuildPolicy, ProjectionRegistry, rank};
 use elmdb_query::{
     Cursor, EdgeDir, ExactSum, ExecBudgets, FilterExpr, FuseMethod, GraphAnalyzeSpec, LogicalNode, LogicalPlan,
@@ -1295,7 +1295,7 @@ fn budgets_enforce_heap_traversal_and_cancellation() {
 fn live_lmdb_end_to_end_query_suite() {
     let dir = tempdir().unwrap();
     let db_dir = dir.path().join("db");
-    let store = LmdbStore::open(&db_dir, LmdbConfig::default()).unwrap();
+    let store = HardwoodKvStore::open(&db_dir, false).unwrap();
     let reg =
         Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange).with_external(Arc::new(VectorProjection)));
     let (engine, _) = Engine::open_with_projections(

@@ -11,14 +11,6 @@
 
 /// Named failpoint sites shared between production injection seams and tests.
 pub mod points {
-    /// Before `mdb_txn_commit` in `LmdbRwTxn::commit_raw` (injects `StorageError::Io`).
-    pub const LMDB_TXN_COMMIT: &str = "lmdb::txn_commit";
-    /// Before `mdb_txn_commit` in `LmdbRwTxn::commit_raw` (injects `StorageError::MapFull`).
-    pub const LMDB_TXN_COMMIT_MAP_FULL: &str = "lmdb::txn_commit_map_full";
-    /// Before `mdb_env_sync` in `LmdbStore::sync` / `sync_under_write`.
-    pub const LMDB_ENV_SYNC: &str = "lmdb::env_sync";
-    /// Before `mdb_env_set_mapsize` in `LmdbStore::grow_map_locked`.
-    pub const LMDB_ENV_SET_MAPSIZE: &str = "lmdb::env_set_mapsize";
     /// Before writing the durability sidecar (`synced.v2` or temp file).
     pub const SIDECAR_WRITE: &str = "durability::sidecar_write";
     /// Before fsyncing the durability sidecar (`synced.v2` or temp file).
@@ -437,28 +429,28 @@ mod tests {
 
     #[test]
     fn thread_scoped_failpoint_fires_only_on_arming_thread_and_once() {
-        let _g1 = fail_once_here(points::LMDB_TXN_COMMIT);
-        let _g2 = fail_once_here(points::LMDB_TXN_COMMIT);
-        assert!(!std::thread::spawn(|| fails_here(points::LMDB_TXN_COMMIT)).join().unwrap());
-        assert!(fails_here(points::LMDB_TXN_COMMIT));
-        assert!(fails_at(points::LMDB_TXN_COMMIT, Path::new("/unarmed-path")));
-        assert!(!fails_here(points::LMDB_TXN_COMMIT));
+        let _g1 = fail_once_here(points::SIDECAR_RENAME);
+        let _g2 = fail_once_here(points::SIDECAR_RENAME);
+        assert!(!std::thread::spawn(|| fails_here(points::SIDECAR_RENAME)).join().unwrap());
+        assert!(fails_here(points::SIDECAR_RENAME));
+        assert!(fails_at(points::SIDECAR_RENAME, Path::new("/unarmed-path")));
+        assert!(!fails_here(points::SIDECAR_RENAME));
 
-        let _g3 = fail_once_here(points::LMDB_TXN_COMMIT);
-        disarm_here(points::LMDB_TXN_COMMIT);
-        assert!(!fails_here(points::LMDB_TXN_COMMIT));
+        let _g3 = fail_once_here(points::SIDECAR_RENAME);
+        disarm_here(points::SIDECAR_RENAME);
+        assert!(!fails_here(points::SIDECAR_RENAME));
 
         // Dropping the sole unconsumed guard disarms it completely (kills `!= -> ==` in `Drop`).
-        let sole = fail_once_here(points::LMDB_TXN_COMMIT);
+        let sole = fail_once_here(points::SIDECAR_RENAME);
         drop(sole);
-        assert!(!fails_here(points::LMDB_TXN_COMMIT));
+        assert!(!fails_here(points::SIDECAR_RENAME));
 
         // Dropping one of two guards leaves the sibling registration intact (catches duplicate IDs).
-        let g4 = fail_once_here(points::LMDB_TXN_COMMIT);
-        let _g5 = fail_once_here(points::LMDB_TXN_COMMIT);
+        let g4 = fail_once_here(points::SIDECAR_RENAME);
+        let _g5 = fail_once_here(points::SIDECAR_RENAME);
         drop(g4);
-        assert!(fails_here(points::LMDB_TXN_COMMIT));
-        assert!(!fails_here(points::LMDB_TXN_COMMIT));
+        assert!(fails_here(points::SIDECAR_RENAME));
+        assert!(!fails_here(points::SIDECAR_RENAME));
     }
 
     #[test]
@@ -505,17 +497,17 @@ mod tests {
         assert!(fails_at(points::SIDECAR_FSYNC, p1));
         assert!(!fails_at(points::SIDECAR_FSYNC, p1));
 
-        let g1 = fail_while_at(points::LMDB_ENV_SYNC, p1);
-        let g2 = fail_while_at(points::LMDB_ENV_SYNC, p1);
-        assert!(fails_at(points::LMDB_ENV_SYNC, p1));
-        assert!(!fails_at(points::LMDB_ENV_SYNC, p2));
+        let g1 = fail_while_at(points::FS_PUBLISH_RENAME, p1);
+        let g2 = fail_while_at(points::FS_PUBLISH_RENAME, p1);
+        assert!(fails_at(points::FS_PUBLISH_RENAME, p1));
+        assert!(!fails_at(points::FS_PUBLISH_RENAME, p2));
         drop(g1);
-        assert!(fails_at(points::LMDB_ENV_SYNC, p1), "second guard must keep fail_while active");
-        disarm_at(points::LMDB_ENV_SYNC, p1);
-        assert!(fails_at(points::LMDB_ENV_SYNC, p1), "disarm_at must not cancel live FailWhileGuard");
+        assert!(fails_at(points::FS_PUBLISH_RENAME, p1), "second guard must keep fail_while active");
+        disarm_at(points::FS_PUBLISH_RENAME, p1);
+        assert!(fails_at(points::FS_PUBLISH_RENAME, p1), "disarm_at must not cancel live FailWhileGuard");
         drop(g2);
-        assert!(!fails_at(points::LMDB_ENV_SYNC, p1));
-        assert!(!imp::has_path_entry(points::LMDB_ENV_SYNC, p1), "dropped FailWhileGuard must prune empty entry");
+        assert!(!fails_at(points::FS_PUBLISH_RENAME, p1));
+        assert!(!imp::has_path_entry(points::FS_PUBLISH_RENAME, p1), "dropped FailWhileGuard must prune empty entry");
 
         // Arming a non-existent child path (including relative and `..` components) must normalize
         // identically before and after creation.
@@ -528,10 +520,10 @@ mod tests {
         let rel_norm = imp::normalized_path_for_test(Path::new("./elmdb-pending-rel-dir"));
         assert!(rel_norm.is_absolute(), "relative nonexistent path must resolve against cwd: {rel_norm:?}");
         assert_eq!(rel_norm, imp::normalized_path_for_test(Path::new("elmdb-pending-rel-dir")));
-        let _g_norm = fail_once_at(points::LMDB_ENV_SET_MAPSIZE, &dotdot);
+        let _g_norm = fail_once_at(points::SKIP_GROUPED_DURABLE_PIN, &dotdot);
         std::fs::create_dir_all(&child).unwrap();
-        assert!(fails_at(points::LMDB_ENV_SET_MAPSIZE, &child));
-        assert!(!imp::has_path_entry(points::LMDB_ENV_SET_MAPSIZE, &child));
+        assert!(fails_at(points::SKIP_GROUPED_DURABLE_PIN, &child));
+        assert!(!imp::has_path_entry(points::SKIP_GROUPED_DURABLE_PIN, &child));
         let _ = std::fs::remove_dir_all(&base);
     }
 

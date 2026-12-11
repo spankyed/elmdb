@@ -67,7 +67,7 @@ impl OsVfs {
         Self { boot_id_override: None }
     }
 
-    /// Constructs an `OsVfs` with a platform-supplied OS `BootId` (e.g. from `elmdb_lmdb::platform_boot_id()`).
+    /// Constructs an `OsVfs` with a platform-supplied OS `BootId` (e.g. from `elmdb_os::platform_boot_id()`).
     pub fn with_boot_id(boot_id: BootId) -> Self {
         Self { boot_id_override: Some(boot_id) }
     }

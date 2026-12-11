@@ -7,7 +7,7 @@ use elmdb_engine::{
     BeforeCommitHook, Cardinality, Engine, OnDeletePolicy, RawEndpoint, RawField, RawFieldKind, RawRelation, RawSchema,
     RawType, TypeMask,
 };
-use elmdb_lmdb::{LmdbConfig, LmdbStore};
+use elmdb_hardwood::HardwoodKvStore;
 use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimRng, SimVfs};
 use elmdb_storage::{BootId, DurabilityMode, OsVfs, RecoveryStatus};
 use elmdb_wire::{CanonicalValue, CommitReturnFlags, ElmdbError, EntityTarget, ErrorCode, WireOp, encode_batch};
@@ -202,9 +202,9 @@ fn dst_engine_matches_reference_oracle_across_crud_blobs_and_reboots() {
 #[test]
 fn referential_integrity_restrict_set_null_and_allow_dangling() {
     let tmp = TempDir::new().unwrap();
-    let lmdb = LmdbStore::open(tmp.path(), LmdbConfig { map_size: 8 * 1024 * 1024, ..LmdbConfig::default() }).unwrap();
+    let store = HardwoodKvStore::open(tmp.path(), false).unwrap();
     let (engine, _) =
-        Engine::open(lmdb, OsVfs::new(), SimClock::default(), tmp.path(), DurabilityMode::Strict).unwrap();
+        Engine::open(store, OsVfs::new(), SimClock::default(), tmp.path(), DurabilityMode::Strict).unwrap();
     engine.set_schema(&sample_schema()).unwrap();
 
     // Create 3 projects + 1 task referencing all 3 under different onDelete policies.

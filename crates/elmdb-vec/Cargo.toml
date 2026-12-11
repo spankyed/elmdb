@@ -19,6 +19,6 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-elmdb-lmdb.workspace = true
+elmdb-hardwood.workspace = true
 elmdb-sim.workspace = true
 tempfile.workspace = true

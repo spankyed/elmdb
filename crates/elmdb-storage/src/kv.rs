@@ -314,7 +314,7 @@ pub trait KvWrite: KvRead + Sized {
     fn abort(self);
 }
 
-/// Storage kernel abstraction implemented by `elmdb-lmdb` (production) and `elmdb-sim` (DST).
+/// Storage kernel abstraction implemented by `elmdb-hardwood` (production) and `elmdb-sim` (DST).
 pub trait KvStore: Send + Sync {
     type RoTxn<'a>: KvRead
     where

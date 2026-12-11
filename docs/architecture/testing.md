@@ -8,9 +8,9 @@ doc tests); `npm test` runs the N-API binding's suite (`crates/elmdb-node/test/`
 
 ## Workspace architecture & static gates
 
-Every pure-Rust crate (`elmdb`, `elmdb-storage`, `elmdb-sim`, `elmdb-wire`, `elmdb-engine`, `elmdb-projections`,
-`elmdb-vec`, `elmdb-query`, `elmdb-invalidation`, `elmdb-cli`) enforces `#![forbid(unsafe_code)]`; all LMDB C FFI is
-isolated inside `crates/elmdb-lmdb`, and N-API glue inside `crates/elmdb-node`.
+Every pure-Rust crate (`elmdb`, `elmdb-hardwood`, `elmdb-storage`, `elmdb-sim`, `elmdb-wire`, `elmdb-engine`, `elmdb-projections`,
+`elmdb-vec`, `elmdb-query`, `elmdb-invalidation`, `elmdb-cli`) enforces `#![forbid(unsafe_code)]`; OS-level platform FFI is
+isolated inside `crates/elmdb-os`, and N-API glue inside `crates/elmdb-node`.
 
 Repository-wide static checks run in `ci.yml`'s `repo` job and `cargo xtask pre-push`:
 
@@ -29,7 +29,7 @@ Repository-wide static checks run in `ci.yml`'s `repo` job and `cargo xtask pre-
 - **`cargo xtask check-docs`**: verifies live v2 documentation files (`CLAUDE.md`, `docs/architecture/{v2-design,testing,filesystems,ears}.md`, `docs/evidence/scale-baseline-v2.md`) cite only existing repository paths and valid `cargo xtask` subcommands.
 - **`cargo xtask check-fuzz-compile`**: verifies every fuzz target under `fuzz/` compiles cleanly with `--locked`.
 - **`cargo xtask check-mutant-exclusions`**: verifies `.cargo/mutants.toml` and inline `// mutant-skip:` comments match live mutants cleanly with zero stale or overly broad patterns.
-- **`cargo xtask check-one-lmdb`**: verifies the workspace builds exactly one `lmdb-master-sys` C library.
+- **`cargo xtask check-no-lmdb`**: verifies no LMDB crates appear anywhere in the workspace dependency tree.
 - **`cargo xtask check-exact`**: verifies exact-pinned tokenizer/collator/graph dependency versions match `Cargo.lock`.
 - **`cargo xtask check-diagnostics-off`**: verifies default workspace builds do not pull `tracing` into `elmdb`.
 - **`cargo xtask check-failpoints-off`**: verifies default workspace and `elmdb-node` builds never enable the opt-in
@@ -46,15 +46,12 @@ Repository-wide static checks run in `ci.yml`'s `repo` job and `cargo xtask pre-
 
 The core engine, storage durability, projections, vector/rank indexes, query planner, and live-query invalidation are
 generic over `KvStore`, `Vfs`, and `Clock` (`crates/elmdb-storage`), so the exact same production code runs against both
-real LMDB (`crates/elmdb-lmdb`) and the deterministic pure-Rust simulator (`crates/elmdb-sim`):
+real Hardwood (`crates/elmdb-hardwood`) and the deterministic pure-Rust simulator (`crates/elmdb-sim`):
 
 - `crates/elmdb-sim/tests/dst_durability.rs`: crash/reboot recovery, dual-slot 4 KiB `synced.v2` torn-page replay,
   Grouped-mode durable-pin freelist-reuse protection, `MapResized` adoption, and fail-stop poisoning on sync failures.
-- `crates/elmdb-lmdb/tests/differential.rs`: real `LmdbStore` MVCC snapshot isolation, savepoints, `MDB_INTEGERKEY`,
-  O(1) sub-DB truncation, durable pin invariants, and cross-thread concurrency.
-- `crates/elmdb-lmdb/tests/sim_differential.rs`: differential fidelity proofs comparing `SimKvStore`+`SimVfs` directly
-  against real `LmdbStore`+`OsVfs` on MVCC snapshot visibility, freelist page reuse (pinned vs. unpinned), cross-process
-  `MAP_RESIZED` adoption, and `RecoveryStatus` transitions.
+- `crates/elmdb-hardwood/src/kv_store.rs`: real `HardwoodStore` MVCC snapshot isolation, savepoints, integer keys,
+  durable wait/recovery invariants, and cross-thread concurrency.
 - `crates/elmdb-engine/tests/oracle_dst.rs`: randomized CRUD, links, nested savepoints, `beforeCommit` hooks, schema
   evolution, O(1) renames, archive/purge, and `check()` against a reference oracle on `SimKvStore`.
 - `crates/elmdb/tests/oracle_state_machine.rs`: shrinking `proptest-state-machine` oracle running on real `Database`
@@ -165,10 +162,9 @@ workspace target directory.
 
 `.github/workflows/sanitizers.yml` runs weekly and on dispatch:
 - Nightly **Miri** on pure-Rust unit tests across `elmdb-wire`, `elmdb-storage`, `elmdb-projections`, `elmdb-vec`,
-  `elmdb-query`, `elmdb-invalidation` (unit tests + sans-I/O scheduler suite), and `elmdb-sim` without crossing LMDB or
+  `elmdb-query`, `elmdb-invalidation` (unit tests + sans-I/O scheduler suite), and `elmdb-sim` without crossing
   zstd C FFI.
-- Nightly Linux **ASan + UBSan** (`CC=clang`, `-fno-sanitize=alignment` for LMDB's 2-byte-aligned `EVEN(n)` pointers)
-  across Rust and the bundled C libraries (`lmdb-master-sys`, `zstd-sys`).
+- Nightly Linux **ASan + UBSan** (`CC=clang`) across Rust and the bundled C library (`zstd-sys`).
 
 ## Mutation testing
 
@@ -300,5 +296,4 @@ produces a fast wrong number:
   PRs.
 - **`release.yml`** builds manylinux_2_28 glibc, Alpine musl, macOS, and static-CRT Windows platform packages, generates
   CycloneDX SBOMs, and runs `scripts/release-smoke.mjs` on every target.
-- **`advisories.yml`**, **`lmdb-upstream.yml`**, and **`cla.yml`** enforce daily RustSec/npm advisories, upstream LMDB
-  review tracking, and CLA verification.
+- **`advisories.yml`** and **`cla.yml`** enforce daily RustSec/npm advisories and CLA verification.

@@ -193,7 +193,7 @@ class CommandAndArgsTests(unittest.TestCase):
             [
                 "--test-package", "elmdb-storage",
                 "--test-package", "elmdb-sim",
-                "--test-package", "elmdb-lmdb",
+                "--test-package", "elmdb-os",
                 "--test-package", "elmdb-hardwood",
                 "--test-package", "elmdb",
             ],

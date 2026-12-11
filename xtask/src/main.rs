@@ -14,7 +14,7 @@
 //!   the targets declared in `deny.toml` and `.github/workflows/release.yml`.
 //! - `check-workspace-deps`: fails when root `Cargo.toml`'s `[workspace.dependencies]` declares a dependency that no
 //!   workspace member crate references via `workspace = true`.
-//! - `check-one-lmdb`: fails unless the dependency tree holds exactly one LMDB `-sys` crate (one version of one).
+//! - `check-no-lmdb`: fails if the dependency tree holds any LMDB `-sys` crate (v3 runs solely on Hardwood).
 //! - `check-exact`: fails unless every ICU crate the lockfile holds, and each crate whose output an index stores
 //!   (`INDEXED`), is a dependency of `elmdb` required at exactly the locked version, so whoever builds elmdb builds the
 //!   collator its stored sort keys are stamped with, and the tokenizer, stemmer and graph its indexes were built by.
@@ -25,7 +25,7 @@
 //! - `check-sync`: fails when v2 engine crate code outside `elmdb-storage/src/locks.rs` locks, waits or keeps per-thread
 //!   state through `std` or `parking_lot` directly rather than through `elmdb-storage::locks`, unless the file is listed
 //!   in `UNMODELLED` with its reason; a listed file that no longer does is stale.
-//! - `check-commits`: fails when engine code outside `elmdb-storage` / `elmdb-lmdb` commits a write transaction directly,
+//! - `check-commits`: fails when engine code outside `elmdb-storage` commits a write transaction directly,
 //!   so every commit passes through the `DurabilityGate`.
 //! - `mutant-exclusions`: writes `target/mutants.toml`, the configuration a mutation run reads with `--config`, and
 //!   prints its path: `.cargo/mutants.toml` with an `exclude_re` for each `// mutant-skip:` comment in the source, which
@@ -64,7 +64,7 @@ fn main() -> ExitCode {
         Some("check-notices") => check_notices(&workspace_root()),
         Some("check-versions") => check_versions(&workspace_root()),
         Some("check-workspace-deps") => check_workspace_deps(&workspace_root()),
-        Some("check-one-lmdb") => check_one_lmdb(&workspace_root()),
+        Some("check-no-lmdb") => check_no_lmdb(&workspace_root()),
         Some("check-exact") => check_exact(&workspace_root()),
         Some("check-diagnostics-off") => check_diagnostics_off(&workspace_root()),
         Some("check-failpoints-off") => check_failpoints_off(&workspace_root()),
@@ -90,7 +90,7 @@ fn main() -> ExitCode {
                     ("generated protocol", &check_generated),
                     ("one version", &|| check_versions(&root)),
                     ("workspace dependencies used", &|| check_workspace_deps(&root)),
-                    ("one LMDB", &|| check_one_lmdb(&root)),
+                    ("no LMDB", &|| check_no_lmdb(&root)),
                     ("exact crates", &|| check_exact(&root)),
                     ("diagnostics off by default", &|| check_diagnostics_off(&root)),
                     ("failpoints off by default", &|| check_failpoints_off(&root)),
@@ -109,7 +109,7 @@ fn main() -> ExitCode {
             )
         }
         _ => Err(
-            "usage: cargo xtask <generate | check-generated | notices | check-notices | check-versions | check-workspace-deps | check-one-lmdb | check-exact | check-diagnostics-off | check-failpoints-off | check-op-counts-off | check-leiden-serial | check-sync | check-commits | check-napi-vecs | check-model-parity | check-docs | check-fuzz-compile | bench-scale | mutant-exclusions | check-mutant-exclusions | compare | sweep | scratch-target | pre-push>"
+            "usage: cargo xtask <generate | check-generated | notices | check-notices | check-versions | check-workspace-deps | check-no-lmdb | check-exact | check-diagnostics-off | check-failpoints-off | check-op-counts-off | check-leiden-serial | check-sync | check-commits | check-napi-vecs | check-model-parity | check-docs | check-fuzz-compile | bench-scale | mutant-exclusions | check-mutant-exclusions | compare | sweep | scratch-target | pre-push>"
                 .to_owned(),
         ),
     };
@@ -128,7 +128,7 @@ const SYNC_CHECKED_CRATES: &[&str] = &[
     "elmdb-engine",
     "elmdb-hardwood",
     "elmdb-invalidation",
-    "elmdb-lmdb",
+    "elmdb-os",
     "elmdb-projections",
     "elmdb-query",
     "elmdb-sim",
@@ -164,22 +164,7 @@ const UNMODELLED: &[(&str, &[&str], &str)] = &[
         &["std::sync::OnceLock"],
         "memoized TypeFieldLookup OnceLock cache derived purely from immutable TypeDef::fields and invalidated via &mut self",
     ),
-    (
-        "elmdb-lmdb/src/env.rs",
-        &[
-            "std::sync::LazyLock",
-            "std::sync::Mutex",
-            "std::sync::OnceLock",
-            "std::sync::atomic::AtomicBool",
-            "std::sync::atomic::AtomicPtr",
-            "std::sync::atomic::AtomicU32",
-            "std::sync::atomic::AtomicU64",
-            "std::sync::atomic::AtomicUsize",
-            "std::sync::atomic::Ordering",
-        ],
-        "LMDB FFI wrapper: process-wide OPEN_ENVS Mutex, BootId OnceLock, wsem Mutex, and map_size/map_broken/active_rw_txns atomics",
-    ),
-    ("elmdb-lmdb/src/txn.rs", &["std::sync::atomic::Ordering"], "LMDB FFI write-txn active_rw_txns atomic ordering"),
+    ("elmdb-os/src/lib.rs", &["std::sync::OnceLock"], "memoized OS BootId OnceLock cache"),
     (
         "elmdb-query/src/exec.rs",
         &["std::sync::OnceLock", "std::sync::atomic::AtomicBool", "std::sync::atomic::Ordering"],
@@ -1057,8 +1042,8 @@ fn expand_use_trees(code: &str) -> Vec<String> {
 const COMMITS: &str = "elmdb-storage/src/durability.rs";
 
 /// Fails on engine code outside `COMMITS` that calls `.commit_raw()` / `::commit_raw`, or invokes
-/// `mdb_txn_commit` on a write transaction outside `elmdb-lmdb/src/txn.rs`:
-/// every write transaction in elmdb v2 must commit exclusively through `DurabilityGate::commit`.
+/// raw `mdb_txn_commit` anywhere under `crates/`:
+/// every write transaction must commit exclusively through `DurabilityGate::commit`.
 fn check_commits(root: &Path) -> Result<(), String> {
     let crates_dir = root.join("crates");
     let found = commits_outside(&crates_dir)?;
@@ -1251,8 +1236,7 @@ fn commits_outside(crates_dir: &Path) -> Result<Vec<String>, String> {
             }
             let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let stripped = strip_comments_and_strings(&text);
-            let scanned = if relative == "elmdb-lmdb/src/txn.rs" { strip_cfg_test_items(&stripped) } else { stripped };
-            for line in commit_lines(&scanned) {
+            for line in commit_lines(&stripped) {
                 found.push(format!("{relative}:{line}"));
             }
         }
@@ -1261,13 +1245,11 @@ fn commits_outside(crates_dir: &Path) -> Result<Vec<String>, String> {
     Ok(found)
 }
 
-/// Verifies `mdb_txn_commit` never appears outside `elmdb-lmdb/src/txn.rs` (write commits) and
-/// `elmdb-lmdb/src/env.rs` (read-only DBI publication, which must never open a non-`MDB_RDONLY` txn).
+/// Verifies `mdb_txn_commit` never appears anywhere in `crates/` (LMDB has been removed).
 fn mdb_txn_commit_outside(crates_dir: &Path) -> Result<Vec<String>, String> {
     let mut found = Vec::new();
     let mut pending = vec![crates_dir.to_path_buf()];
     let commit_re = regex::Regex::new(r"\bmdb_txn_commit\b").expect("valid regex");
-    let begin_re = regex::Regex::new(r"\bmdb_txn_begin\s*\(([^;]+)\)").expect("valid regex");
     while let Some(dir) = pending.pop() {
         for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
             let path = entry.map_err(|e| e.to_string())?.path();
@@ -1278,22 +1260,11 @@ fn mdb_txn_commit_outside(crates_dir: &Path) -> Result<Vec<String>, String> {
                 }
                 continue;
             }
-            if !relative.ends_with(".rs") || relative.ends_with("tests.rs") || relative == "elmdb-lmdb/src/txn.rs" {
+            if !relative.ends_with(".rs") || relative.ends_with("tests.rs") {
                 continue;
             }
             let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let code = strip_cfg_test_items(&strip_comments_and_strings(&text));
-            if relative == "elmdb-lmdb/src/env.rs" {
-                // `env.rs` may only commit `MDB_RDONLY` DBI-publication transactions; fail if any
-                // `mdb_txn_begin` call in `env.rs` omits `MDB_RDONLY`.
-                for cap in begin_re.captures_iter(&code) {
-                    if !cap[1].contains("MDB_RDONLY") {
-                        let line = 1 + code[..cap.get(0).unwrap().start()].bytes().filter(|&b| b == b'\n').count();
-                        found.push(format!("{relative}:{line} (non-RDONLY mdb_txn_begin)"));
-                    }
-                }
-                continue;
-            }
             for m in commit_re.find_iter(&code) {
                 let line = 1 + code[..m.start()].bytes().filter(|&b| b == b'\n').count();
                 found.push(format!("{relative}:{line}"));
@@ -1581,7 +1552,7 @@ fn generated_dir() -> PathBuf {
 const CARGO_ABOUT: &str = "0.9.3";
 
 /// The repository's license files, which the npm package carries copies of beside its .node files
-const PACKAGED_LICENSES: [&str; 3] = ["LICENSE-MIT", "LICENSE-APACHE", "LICENSE-OPENLDAP"];
+const PACKAGED_LICENSES: [&str; 2] = ["LICENSE-MIT", "LICENSE-APACHE"];
 
 /// The crates' licenses and notices, which cargo-about writes from `about.toml` and `about.hbs`
 const CRATE_NOTICES: &str = "THIRD-PARTY-NOTICES";
@@ -1621,8 +1592,8 @@ fn notices(root: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
 /// network, for each target the npm package ships for, so a dependency only one platform builds is listed, with line
 /// endings made `\n`, as some crates' license files have `\r\n`. It fails on a dependency whose license it can't
 /// establish or that `about.toml` doesn't accept, and so does this on any warning: cargo-about only warns of a
-/// clarification whose file no longer matches its checksum, and drops it, which would write lmdb-master-sys's notices
-/// without LMDB's license.
+/// clarification whose file no longer matches its checksum, and drops it, which would omit a crate's required license
+/// notice from `THIRD-PARTY-NOTICES`.
 fn crate_notices(root: &Path, node: &Path) -> Result<Vec<u8>, String> {
     let version = Command::new(env!("CARGO"))
         .args(["about", "--version"])
@@ -2105,19 +2076,18 @@ fn parse_release_smoke_matrix(release_yml: &str) -> std::collections::BTreeSet<S
     platforms
 }
 
-/// Every LMDB `-sys` crate in the build, by name and version. Two copies of LMDB linked into one binary share no locks,
-/// and nothing at link time refuses them (`lmdb-master-sys` declares no `links` key), so this does.
-fn check_one_lmdb(root: &Path) -> Result<(), String> {
+/// Fails if any LMDB crate remains in the dependency tree (v3 runs solely on Hardwood).
+fn check_no_lmdb(root: &Path) -> Result<(), String> {
     let tree = dependency_tree(root)?;
-    let found = lmdb_sys_crates(&tree);
-    match found.len() {
-        1 => Ok(()),
-        0 => Err("No LMDB -sys crate in the dependency tree; lmdb-master-sys was expected".to_owned()),
-        _ => Err(format!(
-            "The dependency tree holds {} LMDB -sys crates, and a binary may link only one LMDB:\n  {}",
+    let found = lmdb_crates(&tree);
+    if found.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "LMDB has been removed in elmdb v3, but the dependency tree still holds {} LMDB crate(s):\n  {}",
             found.len(),
             found.join("\n  ")
-        )),
+        ))
     }
 }
 
@@ -2273,7 +2243,7 @@ fn verify_no_failpoints_in_tree(tree: &str) -> Result<(), String> {
             saw_storage = true;
         }
         let cleaned_feats = feats_part.trim().strip_suffix(" (*)").unwrap_or(feats_part.trim());
-        if matches!(pkg, "elmdb-storage" | "elmdb-sim" | "elmdb-lmdb" | "elmdb")
+        if matches!(pkg, "elmdb-storage" | "elmdb-sim" | "elmdb")
             && cleaned_feats.split(',').map(str::trim).any(|f| f == "failpoints")
         {
             violations.push(format!("{pkg} ({cleaned_feats})"));
@@ -2509,7 +2479,7 @@ const XTASK_SUBCOMMANDS: &[&str] = &[
     "check-notices",
     "check-versions",
     "check-workspace-deps",
-    "check-one-lmdb",
+    "check-no-lmdb",
     "check-exact",
     "check-diagnostics-off",
     "check-failpoints-off",
@@ -2671,15 +2641,18 @@ fn direct_dependencies(tree: &str, package: &str) -> Vec<String> {
     found
 }
 
-/// The distinct `<name> v<version>` entries of a `cargo tree` listing whose crate is an LMDB `-sys` crate
-fn lmdb_sys_crates(tree: &str) -> Vec<String> {
+/// The distinct `<name> v<version>` entries of a `cargo tree` listing whose crate is an LMDB crate
+/// (any non-`elmdb*` crate containing `lmdb`, `elmdb-lmdb`, or `heed`).
+fn lmdb_crates(tree: &str) -> Vec<String> {
     let mut found: Vec<String> = tree
         .lines()
         .filter_map(|line| {
             let mut words = line.split_whitespace();
             let name = words.next()?;
             let version = words.next()?;
-            (name.contains("lmdb") && name.ends_with("-sys")).then(|| format!("{name} {version}"))
+            let is_lmdb =
+                name == "elmdb-lmdb" || name == "heed" || (name.contains("lmdb") && !name.starts_with("elmdb"));
+            is_lmdb.then(|| format!("{name} {version}"))
         })
         .collect();
     found.sort();
@@ -2691,7 +2664,7 @@ fn lmdb_sys_crates(tree: &str) -> Vec<String> {
 mod tests {
     use super::{Skip, exclude_res, skips_in, stale_exclusions, with_skips};
     use super::{
-        UNMODELLED, check_workspace_deps, direct_dependencies, lmdb_sys_crates, locks_outside_sync, unmodelled_files,
+        UNMODELLED, check_workspace_deps, direct_dependencies, lmdb_crates, locks_outside_sync, unmodelled_files,
     };
     use super::{
         check_deny, platform_package_mismatches, target_parity_mismatches, version_mismatches, workspace_root,
@@ -3126,7 +3099,7 @@ jobs:
         assert!(
             refused.contains("no longer lock")
                 && refused.contains("diagnostics.rs")
-                && refused.contains("env.rs")
+                && refused.contains("elmdb-os/src/lib.rs")
                 && !refused.contains("protocol.rs"),
             "{refused}"
         );
@@ -3215,16 +3188,15 @@ fn prod_after_helper() {
     }
 
     #[test]
-    fn finds_each_lmdb_sys_crate_once() {
-        let tree =
-            "elmdb v0.0.0 (/x)\nelmdb-lmdb v0.1.0\nlmdb-master-sys v0.2.6\nlmdb-master-sys v0.2.6 (*)\nlibc v0.2.1\n";
-        assert_eq!(lmdb_sys_crates(tree), ["lmdb-master-sys v0.2.6"]);
+    fn finds_each_lmdb_crate_once() {
+        let tree = "elmdb v0.0.0 (/x)\nelmdb-hardwood v0.1.0\nelmdb-lmdb v0.1.0\nlmdb-master-sys v0.2.6\nlmdb-master-sys v0.2.6 (*)\nheed v0.23.0\nlibc v0.2.1\n";
+        assert_eq!(lmdb_crates(tree), ["elmdb-lmdb v0.1.0", "heed v0.23.0", "lmdb-master-sys v0.2.6"]);
     }
 
     #[test]
     fn counts_two_versions_and_two_crates_apart() {
-        let tree = "lmdb-master-sys v0.2.6\nlmdb-master-sys v0.2.5\nlmdb-master3-sys v0.2.6\nlmdb-rkv v0.14.0\n";
-        assert_eq!(lmdb_sys_crates(tree).len(), 3);
+        let tree = "lmdb-master-sys v0.2.6\nlmdb-master-sys v0.2.5\nlmdb-master3-sys v0.2.6\nlmdb-rkv v0.14.0\nelmdb-os v0.1.0\n";
+        assert_eq!(lmdb_crates(tree).len(), 4);
     }
 
     #[test]

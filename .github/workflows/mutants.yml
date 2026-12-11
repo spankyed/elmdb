@@ -43,7 +43,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  PREWARM_FEATURES: elmdb/diagnostics,elmdb/failpoints,elmdb-storage/failpoints,elmdb-lmdb/failpoints,elmdb-sim/failpoints,elmdb-node/diagnostics
+  PREWARM_FEATURES: elmdb/diagnostics,elmdb/failpoints,elmdb-storage/failpoints,elmdb-sim/failpoints,elmdb-node/diagnostics
 
 jobs:
   plan:

@@ -16,7 +16,7 @@ name: release
 #      binary and names each platform package as an optional dependency, so npm installs the machine's alone
 #      (`scripts/release-pack.mjs`); writes each target's CycloneDX SBOM, `elmdb.<platform>.cdx.json`: every crate
 #      that target's binary is built from, as cargo-cyclonedx reads them from the lockfile, build scripts' dependencies
-#      left out. LMDB is there as `lmdb-master-sys`, the crate that compiles it; the Rust standard library is listed
+#      left out. The Rust standard library is listed
 #      nowhere, and its notices ship in the package (`COPYRIGHT-rust-library.html`); and packs EARS, `@elmdb/ears`, as
 #      `elmdb-ears-<version>.tgz`, its `dist` built from this checkout;
 #   3. installs the binding and EARS into an empty project on each target, with the Node floor their `engines` name,

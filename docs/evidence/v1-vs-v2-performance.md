@@ -121,7 +121,7 @@ v1 baseline from `docs/evidence/instruction-counts.md` (`main`), compared agains
 | `graph("weakComponents")` | _n/a_ | 16,180,877 | — | -8 (-0.0000%) | +8,090 |
 | `graph("communities")` | _n/a_ | 50,503,665 | — | -8 (-0.0000%) | +25,251 |
 
-All 25 gated Callgrind cases passed the uncollected `diagnostics` overhead gate (`max(300, 0.05%)` Ir and **0 extra `bump_allocation` instructions**). Removing SipHash jitter in `crates/elmdb-lmdb/src/env.rs` (`DbiCache::by_id`: `HashMap` → flat `Vec<Option<DbFlags>>`) also cut **~7.5%** instructions across every graph and LMDB read benchmark. PR 5 also fixed a shared-`CARGO_TARGET_DIR` mtime-fingerprint bug in `scripts/instruction-counts.py` so base and head worktrees always compile independently.
+All 25 gated Callgrind cases passed the uncollected `diagnostics` overhead gate (`max(300, 0.05%)` Ir and **0 extra `bump_allocation` instructions**). Removing SipHash jitter in the historical v2 elmdb-lmdb `env.rs` (`DbiCache::by_id`: `HashMap` → flat `Vec<Option<DbFlags>>`) also cut **~7.5%** instructions across every graph and LMDB read benchmark. PR 5 also fixed a shared-`CARGO_TARGET_DIR` mtime-fingerprint bug in `scripts/instruction-counts.py` so base and head worktrees always compile independently.
 
 ## 3. Isolated `dhat` heap bounds & read allocations (`2a1b3e55`)
 
@@ -216,4 +216,4 @@ Exact result-set agreement verified against Node's built-in `node:sqlite` (SQLit
 
 - **Whole-row zstd compression (`>= 256 B`):** Trades ~4 µs decompression CPU per large row on unindexed full scans (`all_rows` 80 ms vs. 41 ms in v1) for smaller database pages and lower write amplification, while keeping `page` reads at parity (`225.5 µs` vs. `221.7 µs`) and cutting read allocation churn by 13x–101x.
 - **Graph CSR construction (`weakComponents`, `strongComponents`, `rank`, `topological`, `communities`, `similar`):** v2 builds deterministic integer-indexed CSR graphs from primary relation tables in ~1.9–2.0 ms at 1,000 nodes vs. ~1.1 ms in v1, while `ranked` (indexed read) is 1.10x faster and `personalized` is at parity.
-- **`#273` mutant-gap burn-down:** PR 5 closed the Windows-only `LmdbConfig.read_only` and `windows_boot_id` timeout mutant gaps (`crates/elmdb/src/db.rs`, `crates/elmdb-lmdb/src/env.rs`) and `elmdb-wire` numeric/index-key boundary mutants (`crates/elmdb-wire/src/value.rs`), plus regression tests covering `decode_row_projected`, `TerminalSpec::Rows` scan accounting, and `drain_pushes_in_txn`.
+- **`#273` mutant-gap burn-down:** PR 5 closed the Windows-only `LmdbConfig.read_only` and `windows_boot_id` timeout mutant gaps (`crates/elmdb/src/db.rs`, historical v2 elmdb-lmdb `env.rs`) and `elmdb-wire` numeric/index-key boundary mutants (`crates/elmdb-wire/src/value.rs`), plus regression tests covering `decode_row_projected`, `TerminalSpec::Rows` scan accounting, and `drain_pushes_in_txn`.

@@ -1,6 +1,6 @@
 [package]
 name = "elmdb"
-description = "Embedded database for Node.js and Electron: typed entities and relations, full-text/fuzzy/vector search, graph analytics, and live queries on LMDB."
+description = "Embedded database for Node.js and Electron: typed entities and relations, full-text/fuzzy/vector search, graph analytics, and live queries on Hardwood."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,13 +11,13 @@ repository.workspace = true
 default = []
 codegen = ["dep:ts-rs", "dep:schemars"]
 diagnostics = ["dep:tracing"]
-failpoints = ["elmdb-storage/failpoints", "elmdb-lmdb/failpoints"]
+failpoints = ["elmdb-storage/failpoints"]
 op-counts = ["elmdb-hardwood/op-counts"]
 
 [dependencies]
 elmdb-storage.workspace = true
+elmdb-os.workspace = true
 elmdb-hardwood.workspace = true
-elmdb-lmdb.workspace = true
 elmdb-wire.workspace = true
 elmdb-engine.workspace = true
 elmdb-projections.workspace = true

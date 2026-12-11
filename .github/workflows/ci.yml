@@ -137,7 +137,7 @@ jobs:
       - run: cargo deny check bans sources
       - if: needs.changes.outputs.dependencies == 'true'
         run: cargo deny check advisories
-      - run: cargo xtask check-one-lmdb
+      - run: cargo xtask check-no-lmdb
       - run: cargo xtask check-exact
       - run: cargo xtask check-diagnostics-off
       - run: cargo xtask check-failpoints-off
