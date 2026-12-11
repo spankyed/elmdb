@@ -13,15 +13,17 @@ use elmdb_wire::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::catalog::{
-    Cardinality, CompiledSchema, FieldDef, FieldKind, OnDeletePolicy, RawSchema, SchemaDiff, index_tree_name,
+    Cardinality, CompiledSchema, FieldDef, FieldKind, IndexKind, OnDeletePolicy, RawSchema, SchemaDiff, TypeDef,
+    index_tree_name,
 };
 use crate::ids::{EntityKey, FieldId, FieldMask, IndexId, RelKey, RelKindId, TypeId, TypeMask};
-#[cfg(test)]
-use crate::row::extra_maps_identical_repr;
 use crate::row::{
-    MAX_EXT_ID_BYTES, PackedEdge, PackedRow, RowHeader, blob_field_ids_of, blob_key, decode_row, decode_row_header,
-    decode_single_field, encode_row, encode_row_with_reuse,
+    INLINE_BLOB_THRESHOLD, MAX_EXT_ID_BYTES, PackedEdge, PackedRow, PackedRowRef, RowHeader, blob_field_ids_of,
+    blob_key, decode_row, decode_row_header, decode_row_skipping_blobs, decode_single_field, encode_row,
+    encode_row_with_reuse_preserving_blobs, patch_row_timestamps_in_place,
 };
+#[cfg(test)]
+use crate::row::{encode_row_with_reuse, extra_maps_identical_repr};
 
 /// Maximum cascade rounds for `beforeCommit` hooks before aborting with `HookCycleLimit`.
 pub const MAX_HOOK_ROUNDS: usize = 8;
@@ -353,6 +355,13 @@ impl DeltaBatch {
                     self.entities.remove(&key);
                     true
                 } else {
+                    if let (Some(eb), Some(nb)) = (&mut existing.before, before.as_ref()) {
+                        for (&fid, val) in &nb.fields {
+                            if !existing.changed_fields.contains(fid) && !eb.fields.contains_key(&fid) {
+                                eb.fields.insert(fid, val.clone());
+                            }
+                        }
+                    }
                     existing.changed_fields.union_with(&changed_fields);
                     existing.liveness_changed |= liveness_changed;
                     existing.after = after;
@@ -708,6 +717,10 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     pub fn has_matching_hooks(&self, touched: &TypeMask) -> bool {
         let reg = self.hooks.lock();
         reg.hooks.iter().any(|h| h.hook.wants.intersects(touched))
+    }
+
+    pub fn has_any_hooks(&self) -> bool {
+        !self.hooks.lock().hooks.is_empty()
     }
 
     /// Returns the union of all `TypeMask`s registered across Rust `beforeCommit` hooks
@@ -1983,14 +1996,9 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                 let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
                     continue;
                 };
-                let mut packed = decode_row(&raw, |fid| {
-                    Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
-                })?;
-                packed.header.created_at_ms = *created_at_ms;
-                packed.header.updated_at_ms = *updated_at_ms;
-                packed.header.trashed_at_ms = *trashed_at_ms;
-                let enc = encode_row(&packed)?;
-                txn.put(dbs.entities, &key.to_ne_bytes(), &enc.row_bytes)?;
+                let mut raw_owned = raw.into_owned();
+                patch_row_timestamps_in_place(&mut raw_owned, *created_at_ms, *updated_at_ms, *trashed_at_ms)?;
+                txn.put(dbs.entities, &key.to_ne_bytes(), &raw_owned)?;
             }
 
             if !edge_timestamps.is_empty() {
@@ -3298,7 +3306,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
             key,
             TrashTransition::Create { row: &mut row, trashed: false },
         )?;
-        self.write_row_and_blobs(key, None, &row)?;
+        self.write_row_and_blobs(key, None, &row, &[])?;
         self.update_ref_in_for_row(key, None, Some(&row))?;
 
         self.record_pending_entity(key, tdef.id, None, Some(row), changed_fields, true);
@@ -3311,18 +3319,19 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
     fn apply_patch_key(
         &mut self,
         key: EntityKey,
-        old_row: PackedRow,
+        old_raw: Vec<u8>,
         fields: &[(String, CanonicalValue)],
         slots: &[(EntityKey, String)],
     ) -> Result<()> {
         let schema = Arc::clone(&self.schema);
-        let tdef = require_active_type(&schema, old_row.header.type_id)?;
-        if old_row.header.is_trashed() {
-            return Err(ElmdbError::new(
-                ErrorCode::EntityTrashed,
-                format!("entity '{}' is trashed", old_row.header.ext_id),
-            ));
+        let row_ref = PackedRowRef::parse(&old_raw)?;
+        let hdr = row_ref.header();
+        let tdef = require_active_type(&schema, hdr.type_id)?;
+        if hdr.is_trashed() {
+            return Err(ElmdbError::new(ErrorCode::EntityTrashed, format!("entity '{}' is trashed", hdr.ext_id)));
         }
+        let touched_names: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
+        let (old_row, preserved_blobs) = self.decode_row_for_partial_write(key, &old_raw, tdef, &touched_names)?;
 
         let mut next = old_row.clone();
         let mut changed_fields = FieldMask::empty();
@@ -3368,9 +3377,9 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         }
         next.header.updated_seq = self.commit_seq;
         next.header.updated_at_ms = self.now_ms;
-        next.header.field_count = next.fields.len() as u16;
+        next.header.field_count = (next.fields.len() + preserved_blobs.len()) as u16;
 
-        self.write_row_and_blobs(key, Some(&old_row), &next)?;
+        self.write_row_and_blobs(key, Some((&old_raw, &old_row)), &next, &preserved_blobs)?;
         self.update_ref_in_for_row(key, Some(&old_row), Some(&next))?;
         self.record_pending_entity(key, tdef.id, Some(old_row), Some(next), changed_fields, false);
         Ok(())
@@ -3403,8 +3412,10 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                         return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt ext_id key bytes"));
                     }
                     let key = EntityKey(u64::from_le_bytes(raw_key.try_into().unwrap()));
-                    // Check header first so TypeMismatch / EntityTrashed fail without decompressing rows or loading blobs.
-                    let hdr = self.load_row_header(key)?;
+                    // Single `dbs.entities` fetch: check header first so TypeMismatch / EntityTrashed
+                    // fail without decompressing fields or loading blobs, then reuse `old_raw`.
+                    let old_raw = self.load_raw_row(key)?;
+                    let hdr = PackedRowRef::parse(&old_raw)?.header();
                     if hdr.type_id != tdef.id {
                         let existing_type =
                             schema.type_by_id(hdr.type_id).map(|t| t.name.as_str()).unwrap_or("<unknown>");
@@ -3421,28 +3432,31 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                             format!("entity '{external_id}' is trashed"),
                         ));
                     }
-                    let old_row = self.load_packed_row(key)?;
-                    self.apply_patch_key(key, old_row, fields, slots)
+                    self.apply_patch_key(key, old_raw, fields, slots)
                 } else {
                     self.apply_create(type_name, Some(external_id.as_str()), fields, slots, false)
                 }
             }
             WireOp::Patch { target, fields } => {
                 let key = self.resolve_target(target, slots)?;
-                let old_row = self.load_packed_row(key)?;
-                self.apply_patch_key(key, old_row, fields, slots)
+                let old_raw = self.load_raw_row(key)?;
+                self.apply_patch_key(key, old_raw, fields, slots)
             }
             WireOp::Unset { target, fields } => {
                 let key = self.resolve_target(target, slots)?;
-                let old_row = self.load_packed_row(key)?;
+                let old_raw = self.load_raw_row(key)?;
                 let schema = Arc::clone(&self.schema);
-                let tdef = require_active_type(&schema, old_row.header.type_id)?;
-                if old_row.header.is_trashed() {
+                let hdr = PackedRowRef::parse(&old_raw)?.header();
+                let tdef = require_active_type(&schema, hdr.type_id)?;
+                if hdr.is_trashed() {
                     return Err(ElmdbError::new(
                         ErrorCode::EntityTrashed,
-                        format!("entity '{}' is trashed", old_row.header.ext_id),
+                        format!("entity '{}' is trashed", hdr.ext_id),
                     ));
                 }
+                let touched_names: Vec<&str> = fields.iter().map(String::as_str).collect();
+                let (old_row, preserved_blobs) =
+                    self.decode_row_for_partial_write(key, &old_raw, tdef, &touched_names)?;
 
                 let mut next = old_row.clone();
                 let mut changed_fields = FieldMask::empty();
@@ -3483,16 +3497,16 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 }
                 next.header.updated_seq = self.commit_seq;
                 next.header.updated_at_ms = self.now_ms;
-                next.header.field_count = next.fields.len() as u16;
+                next.header.field_count = (next.fields.len() + preserved_blobs.len()) as u16;
 
-                self.write_row_and_blobs(key, Some(&old_row), &next)?;
+                self.write_row_and_blobs(key, Some((&old_raw, &old_row)), &next, &preserved_blobs)?;
                 self.update_ref_in_for_row(key, Some(&old_row), Some(&next))?;
                 self.record_pending_entity(key, tdef.id, Some(old_row), Some(next), changed_fields, false);
                 Ok(())
             }
             WireOp::Trash { target } => {
                 let key = self.resolve_target(target, slots)?;
-                let old_row = self.load_packed_row(key)?;
+                let (old_raw, old_row) = self.load_packed_row_with_raw(key)?;
                 let type_id = require_active_type(&self.schema, old_row.header.type_id)?.id;
                 if old_row.header.is_trashed() {
                     return Err(ElmdbError::new(
@@ -3512,13 +3526,13 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                     key,
                     TrashTransition::Trash { row: &mut next },
                 )?;
-                self.write_row_and_blobs(key, Some(&old_row), &next)?;
+                self.write_row_and_blobs(key, Some((&old_raw, &old_row)), &next, &[])?;
                 self.record_pending_entity(key, type_id, Some(old_row), Some(next), FieldMask::empty(), true);
                 Ok(())
             }
             WireOp::Restore { target } => {
                 let key = self.resolve_target(target, slots)?;
-                let old_row = self.load_packed_row(key)?;
+                let (old_raw, old_row) = self.load_packed_row_with_raw(key)?;
                 let type_id = require_active_type(&self.schema, old_row.header.type_id)?.id;
                 if !old_row.header.is_trashed() {
                     return Err(ElmdbError::new(
@@ -3538,13 +3552,13 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                     key,
                     TrashTransition::Restore { row: &mut next },
                 )?;
-                self.write_row_and_blobs(key, Some(&old_row), &next)?;
+                self.write_row_and_blobs(key, Some((&old_raw, &old_row)), &next, &[])?;
                 self.record_pending_entity(key, type_id, Some(old_row), Some(next), FieldMask::empty(), true);
                 Ok(())
             }
             WireOp::Destroy { target } => {
                 let key = self.resolve_target(target, slots)?;
-                let old_row = self.load_packed_row(key)?;
+                let (old_raw, old_row) = self.load_packed_row_with_raw(key)?;
                 // Archived types remain purgeable via Destroy so uninstalled pack data can be cleaned up.
                 let type_id = old_row.header.type_id;
 
@@ -3559,11 +3573,9 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
 
                 // 3. Remove referrer entries owned by this entity, blobs, ext_id, type_list, and row.
                 self.update_ref_in_for_row(key, Some(&old_row), None)?;
-                if let Some(raw) = self.txn.get(self.engine.dbs.entities, &key.to_ne_bytes())? {
-                    let old_blobs = blob_field_ids_of(&raw)?;
-                    for fid in old_blobs {
-                        self.txn.del(self.engine.dbs.blobs, &blob_key(key, fid))?;
-                    }
+                let old_blobs = blob_field_ids_of(&old_raw)?;
+                for fid in old_blobs {
+                    self.txn.del(self.engine.dbs.blobs, &blob_key(key, fid))?;
                 }
                 self.txn.del(self.engine.dbs.ext_id, old_row.header.ext_id.as_bytes())?;
                 apply_entity_trash_state(
@@ -3737,30 +3749,107 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         Ok(decode_row_header(&raw)?.0)
     }
 
-    fn load_packed_row(&self, key: EntityKey) -> Result<PackedRow> {
-        let raw = self
-            .txn
+    fn load_raw_row(&self, key: EntityKey) -> Result<Vec<u8>> {
+        self.txn
             .get(self.engine.dbs.entities, &key.to_ne_bytes())?
-            .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity key {} not found", key.0)))?;
-        decode_row(&raw, |fid| {
-            Ok(self.txn.get(self.engine.dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
-        })
+            .map(std::borrow::Cow::into_owned)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::EntityNotFound, format!("entity key {} not found", key.0)))
     }
 
-    fn write_row_and_blobs(&mut self, key: EntityKey, old: Option<&PackedRow>, next: &PackedRow) -> Result<()> {
-        let (prev_blobs, enc) = {
-            let old_raw =
-                if old.is_some() { self.txn.get(self.engine.dbs.entities, &key.to_ne_bytes())? } else { None };
-            let prev_blobs: FxHashSet<FieldId> = match &old_raw {
-                Some(raw) => blob_field_ids_of(raw)?.into_iter().collect(),
-                None => FxHashSet::default(),
-            };
-            let enc = encode_row_with_reuse(next, old_raw.as_deref().zip(old))?;
-            (prev_blobs, enc)
+    fn load_packed_row_with_raw(&self, key: EntityKey) -> Result<(Vec<u8>, PackedRow)> {
+        let raw = self.load_raw_row(key)?;
+        let row = decode_row(&raw, |fid| {
+            Ok(self.txn.get(self.engine.dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
+        })?;
+        Ok((raw, row))
+    }
+
+    /// Decodes a row for `Patch` / `Unset` while skipping `dbs.blobs` fetches for untouched,
+    /// unindexed, non-`Ref` spilled blobs strictly exceeding `INLINE_BLOB_THRESHOLD` (4 KiB)
+    /// whenever no Rust `beforeCommit` hook is registered and `key` has not already been mutated
+    /// earlier in this transaction.
+    fn decode_row_for_partial_write(
+        &self,
+        key: EntityKey,
+        raw: &[u8],
+        tdef: &TypeDef,
+        touched_names: &[&str],
+    ) -> Result<(PackedRow, Vec<(FieldId, usize)>)> {
+        let hdr = PackedRowRef::parse(raw)?.header();
+        let already_touched =
+            self.pending_deltas.entities.contains_key(&key) || self.total_deltas.entities.contains_key(&key);
+        if !hdr.has_blobs() || already_touched || self.engine.has_any_hooks() {
+            let row = decode_row(raw, |fid| {
+                Ok(self.txn.get(self.engine.dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
+            })?;
+            return Ok((row, Vec::new()));
+        }
+
+        let mut unskippable = FieldMask::empty();
+        for &fname in touched_names {
+            for f in tdef.fields() {
+                if f.name == fname {
+                    unskippable.insert(f.id);
+                }
+            }
+        }
+        for idx in &self.schema.indexes {
+            if idx.type_id != tdef.id {
+                continue;
+            }
+            match &idx.kind {
+                IndexKind::Value { fields, include, preview_field, .. } => {
+                    for &fid in fields {
+                        unskippable.insert(fid);
+                    }
+                    for &fid in include {
+                        unskippable.insert(fid);
+                    }
+                    if let Some((fid, _)) = preview_field {
+                        unskippable.insert(*fid);
+                    }
+                }
+                IndexKind::Order { field, .. } => unskippable.insert(*field),
+                IndexKind::Text { fields } => {
+                    for &(fid, _) in fields {
+                        unskippable.insert(fid);
+                    }
+                }
+                IndexKind::Trigram { fields } | IndexKind::Vector { fields, .. } => {
+                    for &fid in fields {
+                        unskippable.insert(fid);
+                    }
+                }
+                IndexKind::Rank { .. } => {}
+            }
+        }
+
+        decode_row_skipping_blobs(
+            raw,
+            |fid, orig_len| {
+                orig_len > INLINE_BLOB_THRESHOLD
+                    && !unskippable.contains(fid)
+                    && tdef.field_by_id(fid).is_some_and(|fd| !fd.kind.contains_ref())
+            },
+            |fid| Ok(self.txn.get(self.engine.dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned)),
+        )
+    }
+
+    fn write_row_and_blobs(
+        &mut self,
+        key: EntityKey,
+        old: Option<(&[u8], &PackedRow)>,
+        next: &PackedRow,
+        preserved_blobs: &[(FieldId, usize)],
+    ) -> Result<()> {
+        let prev_blobs: FxHashSet<FieldId> = match old {
+            Some((old_raw, _)) => blob_field_ids_of(old_raw)?.into_iter().collect(),
+            None => FxHashSet::default(),
         };
+        let enc = encode_row_with_reuse_preserving_blobs(next, old, preserved_blobs)?;
         let new_blob_set: FxHashSet<FieldId> = enc.blob_field_ids.iter().copied().collect();
 
-        // `encode_row_with_reuse` emits only newly spilled or changed blobs (exact representation);
+        // `encode_row_with_reuse_preserving_blobs` emits only newly spilled or changed blobs;
         // unchanged already-spilled blobs remain untouched in `dbs.blobs`.
         for (fid, blob_bytes) in enc.blobs {
             self.txn.put(self.engine.dbs.blobs, &blob_key(key, fid), &blob_bytes)?;
@@ -3872,6 +3961,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         struct RefCleanupPlan {
             referrer_key: EntityKey,
             type_id: TypeId,
+            old_raw: Vec<u8>,
             old_row: PackedRow,
             field_policies: Vec<(FieldId, OnDeletePolicy, bool)>,
         }
@@ -3879,7 +3969,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         // Pass 1 (read-only): reject immediately if ANY active Restrict referrer exists before mutating anything!
         let mut plans: Vec<RefCleanupPlan> = Vec::with_capacity(by_referrer.len());
         for (referrer_key, fids) in by_referrer {
-            let old_row = self.load_packed_row(referrer_key)?;
+            let (old_raw, old_row) = self.load_packed_row_with_raw(referrer_key)?;
             let tdef = self
                 .schema
                 .type_by_id(old_row.header.type_id)
@@ -3907,11 +3997,11 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 }
                 field_policies.push((fid, policy, fdef.nullable));
             }
-            plans.push(RefCleanupPlan { referrer_key, type_id: tdef.id, old_row, field_policies });
+            plans.push(RefCleanupPlan { referrer_key, type_id: tdef.id, old_raw, old_row, field_policies });
         }
 
         // Pass 2: apply SetNull (recursively through nested lists) and AllowDangling rewrites.
-        for RefCleanupPlan { referrer_key, type_id, old_row, field_policies } in plans {
+        for RefCleanupPlan { referrer_key, type_id, old_raw, old_row, field_policies } in plans {
             let mut next = old_row.clone();
             let mut changed_fields = FieldMask::empty();
 
@@ -3948,7 +4038,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
                 next.header.updated_seq = self.commit_seq;
                 next.header.updated_at_ms = self.now_ms;
                 next.header.field_count = next.fields.len() as u16;
-                self.write_row_and_blobs(referrer_key, Some(&old_row), &next)?;
+                self.write_row_and_blobs(referrer_key, Some((&old_raw, &old_row)), &next, &[])?;
                 self.update_ref_in_for_row(referrer_key, Some(&old_row), Some(&next))?;
                 self.record_pending_entity(referrer_key, type_id, Some(old_row), Some(next), changed_fields, false);
             }
@@ -4599,21 +4689,19 @@ pub fn read_single_field<R: KvRead>(
     let Some(raw) = txn.get(dbs.entities, &key.to_ne_bytes())? else {
         return Ok(None);
     };
-    let (hdr, _) = decode_row_header(&raw)?;
+    let row_ref = PackedRowRef::parse(&raw)?;
     let tdef = schema
-        .type_by_id(hdr.type_id)
+        .type_by_id(row_ref.header().type_id)
         .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "row references unknown TypeId"))?;
     let mut ref_cache = FxHashMap::default();
     // Delegate to the single canonical 3-tier resolution rule (`resolve_single_field`), keeping the
-    // O(log F) single-field fast path when the requested name is an active declared field.
+    // O(log F) single-field fast path with a single `PackedRowRef` parse and zero `ext_id` alloc.
     if let Some(fdef) = tdef.field_by_name(field_name) {
-        let Some(val) = decode_single_field(&raw, fdef.id, |fid| {
-            Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
-        })?
+        let Some(field_ref) = row_ref.get_field_ref(fdef.id, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?))?
         else {
             return Ok(None);
         };
-        return Ok(Some(resolve_refs_to_strings(txn, dbs, val, &mut ref_cache)?));
+        return Ok(Some(resolve_refs_to_strings(txn, dbs, field_ref.into_owned(), &mut ref_cache)?));
     }
     let packed =
         decode_row(&raw, |fid| Ok(txn.get(dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned)))?;
@@ -8696,5 +8784,512 @@ mod projected_read_tests {
             );
             assert_eq!(ro.entries(live).unwrap(), 4); // header + all 3 entities
         }
+    }
+
+    #[test]
+    fn stage3a_partial_write_blob_skip_multi_op_deltas_hooks_and_index_guards() {
+        use crate::catalog::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+        use elmdb_storage::{KvBytes, KvRead, KvStore, KvWrite, LockScopeId, StorageError, SubDbHandle};
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // Counting wrapper over `SimKvStore` that counts `dbs.blobs` point gets without `op-counts`.
+        #[derive(Clone)]
+        struct BlobCountingStore {
+            inner: SimKvStore,
+            blobs_db: Arc<Mutex<Option<SubDbHandle>>>,
+            blob_gets: Arc<AtomicU64>,
+        }
+        struct BlobCountingRo<'a> {
+            inner: <SimKvStore as KvStore>::RoTxn<'a>,
+        }
+        struct BlobCountingRw {
+            inner: <SimKvStore as KvStore>::RwTxn,
+            blobs_db: Arc<Mutex<Option<SubDbHandle>>>,
+            blob_gets: Arc<AtomicU64>,
+        }
+        impl KvRead for BlobCountingRo<'_> {
+            type Cursor<'b>
+                = <<SimKvStore as KvStore>::RoTxn<'static> as KvRead>::Cursor<'b>
+            where
+                Self: 'b;
+            fn get(&self, db: SubDbHandle, key: &[u8]) -> std::result::Result<Option<KvBytes<'_>>, StorageError> {
+                self.inner.get(db, key)
+            }
+            fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
+                self.inner.cursor(db)
+            }
+            fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
+                self.inner.entries(db)
+            }
+            fn open_subdb_existing(
+                &self,
+                name: &str,
+                flags: DbFlags,
+            ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+                self.inner.open_subdb_existing(name, flags)
+            }
+            fn txnid(&self) -> u64 {
+                self.inner.txnid()
+            }
+        }
+        impl KvRead for BlobCountingRw {
+            type Cursor<'b>
+                = <<SimKvStore as KvStore>::RwTxn as KvRead>::Cursor<'b>
+            where
+                Self: 'b;
+            fn get(&self, db: SubDbHandle, key: &[u8]) -> std::result::Result<Option<KvBytes<'_>>, StorageError> {
+                if *self.blobs_db.lock().unwrap() == Some(db) {
+                    self.blob_gets.fetch_add(1, Ordering::Relaxed);
+                }
+                self.inner.get(db, key)
+            }
+            fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
+                self.inner.cursor(db)
+            }
+            fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
+                self.inner.entries(db)
+            }
+            fn open_subdb_existing(
+                &self,
+                name: &str,
+                flags: DbFlags,
+            ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+                self.inner.open_subdb_existing(name, flags)
+            }
+            fn txnid(&self) -> u64 {
+                self.inner.txnid()
+            }
+        }
+        impl KvMut for BlobCountingRw {
+            fn open_subdb(&mut self, name: &str, flags: DbFlags) -> std::result::Result<SubDbHandle, StorageError> {
+                let h = self.inner.open_subdb(name, flags)?;
+                if name == "blobs" {
+                    *self.blobs_db.lock().unwrap() = Some(h);
+                }
+                Ok(h)
+            }
+            fn put(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> std::result::Result<(), StorageError> {
+                self.inner.put(db, key, val)
+            }
+            fn put_no_overwrite(
+                &mut self,
+                db: SubDbHandle,
+                key: &[u8],
+                val: &[u8],
+            ) -> std::result::Result<bool, StorageError> {
+                self.inner.put_no_overwrite(db, key, val)
+            }
+            fn del(&mut self, db: SubDbHandle, key: &[u8]) -> std::result::Result<bool, StorageError> {
+                self.inner.del(db, key)
+            }
+            fn truncate(&mut self, db: SubDbHandle) -> std::result::Result<(), StorageError> {
+                self.inner.truncate(db)
+            }
+        }
+        impl KvWrite for BlobCountingRw {
+            fn begin_savepoint(&mut self) -> std::result::Result<u32, StorageError> {
+                self.inner.begin_savepoint()
+            }
+            fn commit_savepoint(&mut self, depth: u32) -> std::result::Result<(), StorageError> {
+                self.inner.commit_savepoint(depth)
+            }
+            fn abort_savepoint(&mut self, depth: u32) -> std::result::Result<(), StorageError> {
+                self.inner.abort_savepoint(depth)
+            }
+            fn savepoint_depth(&self) -> u32 {
+                self.inner.savepoint_depth()
+            }
+            fn commit(self) -> std::result::Result<CommitReceipt, StorageError> {
+                self.inner.commit()
+            }
+            fn abort(self) {
+                self.inner.abort()
+            }
+        }
+        impl KvStore for BlobCountingStore {
+            type RoTxn<'a> = BlobCountingRo<'a>;
+            type DirectRoTxn<'a> = BlobCountingRo<'a>;
+            type RwTxn = BlobCountingRw;
+            fn begin_read(&self) -> std::result::Result<Self::RoTxn<'_>, StorageError> {
+                Ok(BlobCountingRo { inner: self.inner.begin_read()? })
+            }
+            fn with_read<R, E, F>(&self, f: F) -> std::result::Result<R, E>
+            where
+                E: From<StorageError>,
+                F: for<'a> FnOnce(&Self::DirectRoTxn<'a>) -> std::result::Result<R, E>,
+            {
+                let ro = self.begin_read().map_err(E::from)?;
+                f(&ro)
+            }
+            fn begin_write(&self) -> std::result::Result<Self::RwTxn, StorageError> {
+                Ok(BlobCountingRw {
+                    inner: self.inner.begin_write()?,
+                    blobs_db: Arc::clone(&self.blobs_db),
+                    blob_gets: Arc::clone(&self.blob_gets),
+                })
+            }
+            fn open_subdb_ro(
+                &self,
+                txn: &Self::RoTxn<'_>,
+                name: &str,
+                flags: DbFlags,
+            ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+                self.inner.open_subdb_ro(&txn.inner, name, flags)
+            }
+            fn sync(&self) -> std::result::Result<(), StorageError> {
+                self.inner.sync()
+            }
+            fn lock_scope_id(&self) -> LockScopeId {
+                self.inner.lock_scope_id()
+            }
+            fn last_txnid(&self) -> std::result::Result<u64, StorageError> {
+                self.inner.last_txnid()
+            }
+            fn page_size(&self) -> usize {
+                self.inner.page_size()
+            }
+        }
+
+        let blobs_db = Arc::new(Mutex::new(None));
+        let blob_gets = Arc::new(AtomicU64::new(0));
+        let store = BlobCountingStore {
+            inner: SimKvStore::new(SimKvConfig::default()),
+            blobs_db: Arc::clone(&blobs_db),
+            blob_gets: Arc::clone(&blob_gets),
+        };
+        let eng = Engine::open(store, SimClock::new(1000)).unwrap();
+
+        let schema = RawSchema {
+            types: BTreeMap::from([
+                (
+                    "Rec".into(),
+                    RawType {
+                        fields: BTreeMap::from([
+                            (
+                                "counter".into(),
+                                RawField { kind: RawFieldKind::Integer, optional: false, nullable: false },
+                            ),
+                            ("opt".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false }),
+                            ("blob".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false }),
+                            (
+                                "idx_val".into(),
+                                RawField { kind: RawFieldKind::String, optional: true, nullable: false },
+                            ),
+                            (
+                                "idx_ord".into(),
+                                RawField { kind: RawFieldKind::String, optional: true, nullable: false },
+                            ),
+                            (
+                                "idx_txt".into(),
+                                RawField { kind: RawFieldKind::String, optional: true, nullable: false },
+                            ),
+                            (
+                                "idx_tri".into(),
+                                RawField { kind: RawFieldKind::String, optional: true, nullable: false },
+                            ),
+                            (
+                                "idx_vec".into(),
+                                RawField { kind: RawFieldKind::String, optional: true, nullable: false },
+                            ),
+                            ("p1".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false }),
+                            ("p2".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false }),
+                            ("p3".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false }),
+                            ("p4".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false }),
+                            (
+                                "refs".into(),
+                                RawField {
+                                    kind: RawFieldKind::List {
+                                        of: Box::new(RawFieldKind::Ref {
+                                            to: vec!["Other".into()],
+                                            on_delete: OnDeletePolicy::AllowDangling,
+                                        }),
+                                    },
+                                    optional: true,
+                                    nullable: false,
+                                },
+                            ),
+                        ]),
+                        indexes: BTreeMap::from([
+                            (
+                                "iv".into(),
+                                RawIndex {
+                                    kind: RawIndexKind::Value {
+                                        fields: vec!["idx_val".into()],
+                                        unique: false,
+                                        store_ext_id: true,
+                                        include: vec![],
+                                        preview_field: None,
+                                    },
+                                },
+                            ),
+                            (
+                                "io".into(),
+                                RawIndex {
+                                    kind: RawIndexKind::Order {
+                                        field: "idx_ord".into(),
+                                        locale: "en".into(),
+                                        store_ext_id: true,
+                                    },
+                                },
+                            ),
+                            (
+                                "it".into(),
+                                RawIndex { kind: RawIndexKind::Text { fields: vec![("idx_txt".into(), 1)] } },
+                            ),
+                            ("ig".into(), RawIndex { kind: RawIndexKind::Trigram { fields: vec!["idx_tri".into()] } }),
+                            (
+                                "ie".into(),
+                                RawIndex {
+                                    kind: RawIndexKind::Vector {
+                                        fields: vec!["idx_vec".into()],
+                                        dims: 4,
+                                        quantization: "sq8".into(),
+                                    },
+                                },
+                            ),
+                        ]),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "Other".into(),
+                    RawType {
+                        fields: BTreeMap::from([
+                            ("blob".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false }),
+                            ("n".into(), RawField { kind: RawFieldKind::Integer, optional: true, nullable: false }),
+                        ]),
+                        indexes: BTreeMap::from([
+                            // Sibling type indexes `blob` (same field name/id risk if `idx.type_id != tdef.id` mutated!)
+                            (
+                                "other_val".into(),
+                                RawIndex {
+                                    kind: RawIndexKind::Value {
+                                        fields: vec!["blob".into()],
+                                        unique: false,
+                                        store_ext_id: true,
+                                        include: vec![],
+                                        preview_field: None,
+                                    },
+                                },
+                            ),
+                        ]),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            relations: BTreeMap::new(),
+        };
+        eng.set_schema(&schema).unwrap();
+
+        let big_a = "A".repeat(16 * 1024);
+        let big_b = "B".repeat(16 * 1024);
+        eng.execute_batch(&[
+            WireOp::Create {
+                type_name: "Rec".into(),
+                external_id: Some("r1".into()),
+                fields: vec![
+                    ("counter".into(), CanonicalValue::Int(1)),
+                    ("opt".into(), CanonicalValue::String("hi".into())),
+                    ("blob".into(), CanonicalValue::String(big_a.clone())),
+                ],
+            },
+            WireOp::Create {
+                type_name: "Other".into(),
+                external_id: Some("o1".into()),
+                fields: vec![("n".into(), CanonicalValue::Int(1))],
+            },
+        ])
+        .unwrap();
+
+        let f_blob = eng.schema().type_by_name("Rec").unwrap().field_by_name("blob").unwrap().id;
+
+        // 1. Scalar Patch & Unset on `r1` skip the untouched 16 KiB unindexed `blob` (0 blob_gets!)
+        //    AND preserve exact `after.header.field_count` (kills `+ -> -` and `+ -> *` in Patch & Unset!).
+        blob_gets.store(0, Ordering::Relaxed);
+        let out_patch = eng
+            .execute_batch(&[WireOp::Patch {
+                target: EntityTarget::ExternalId("r1".into()),
+                fields: vec![("counter".into(), CanonicalValue::Int(2))],
+            }])
+            .unwrap();
+        assert_eq!(blob_gets.load(Ordering::Relaxed), 0, "untouched unindexed >4KiB blob must do 0 blob_gets");
+        assert_eq!(out_patch.summary.as_ref().unwrap().entity_deltas[0].after.as_ref().unwrap().header.field_count, 3);
+
+        blob_gets.store(0, Ordering::Relaxed);
+        let out_unset = eng
+            .execute_batch(&[WireOp::Unset {
+                target: EntityTarget::ExternalId("r1".into()),
+                fields: vec!["opt".into()],
+            }])
+            .unwrap();
+        assert_eq!(blob_gets.load(Ordering::Relaxed), 0, "Unset of scalar must do 0 blob_gets");
+        assert_eq!(out_unset.summary.as_ref().unwrap().entity_deltas[0].after.as_ref().unwrap().header.field_count, 2);
+
+        // 2. H1 regression: multi-op batches `[Patch(counter), Patch(blob)]` and `[Patch(blob), Patch(counter)]`
+        //    MUST preserve complete `EntityDelta.before` AND `EntityDelta.after`!
+        let out_m1 = eng
+            .execute_batch(&[
+                WireOp::Patch {
+                    target: EntityTarget::ExternalId("r1".into()),
+                    fields: vec![("counter".into(), CanonicalValue::Int(3))],
+                },
+                WireOp::Patch {
+                    target: EntityTarget::ExternalId("r1".into()),
+                    fields: vec![("blob".into(), CanonicalValue::String(big_b.clone()))],
+                },
+            ])
+            .unwrap();
+        let d_m1 = &out_m1.summary.as_ref().unwrap().entity_deltas[0];
+        assert_eq!(d_m1.before.as_ref().unwrap().fields.get(&f_blob), Some(&CanonicalValue::String(big_a.clone())));
+        assert_eq!(d_m1.after.as_ref().unwrap().fields.get(&f_blob), Some(&CanonicalValue::String(big_b.clone())));
+
+        let out_m2 = eng
+            .execute_batch(&[
+                WireOp::Patch {
+                    target: EntityTarget::ExternalId("r1".into()),
+                    fields: vec![("blob".into(), CanonicalValue::String(big_a.clone()))],
+                },
+                WireOp::Patch {
+                    target: EntityTarget::ExternalId("r1".into()),
+                    fields: vec![("counter".into(), CanonicalValue::Int(4))],
+                },
+            ])
+            .unwrap();
+        let d_m2 = &out_m2.summary.as_ref().unwrap().entity_deltas[0];
+        assert_eq!(d_m2.before.as_ref().unwrap().fields.get(&f_blob), Some(&CanonicalValue::String(big_b)));
+        assert_eq!(d_m2.after.as_ref().unwrap().fields.get(&f_blob), Some(&CanonicalValue::String(big_a.clone())));
+
+        // 2b. Multi-op batch adding a previously-absent optional field `opt` in op 1 then patching `counter` in op 2:
+        //     `d.before` MUST NOT gain `opt` (kills `&& -> ||` in `DeltaBatch::record_entity` backfill!).
+        let f_opt = eng.schema().type_by_name("Rec").unwrap().field_by_name("opt").unwrap().id;
+        let out_m3 = eng
+            .execute_batch(&[
+                WireOp::Patch {
+                    target: EntityTarget::ExternalId("r1".into()),
+                    fields: vec![("opt".into(), CanonicalValue::String("re-added".into()))],
+                },
+                WireOp::Patch {
+                    target: EntityTarget::ExternalId("r1".into()),
+                    fields: vec![("counter".into(), CanonicalValue::Int(6))],
+                },
+            ])
+            .unwrap();
+        let d_m3 = &out_m3.summary.as_ref().unwrap().entity_deltas[0];
+        assert!(!d_m3.before.as_ref().unwrap().fields.contains_key(&f_opt), "absent field must not be backfilled");
+        assert_eq!(d_m3.after.as_ref().unwrap().fields.get(&f_opt), Some(&CanonicalValue::String("re-added".into())));
+
+        // 3. H2 regression: a `beforeCommit` hook registered ONLY on `Other` must still force full
+        //    blob decoding for `Rec` in the same transaction so the hook sees complete `entity_deltas`!
+        let other_tid = eng.schema().type_by_name("Other").unwrap().id;
+        let mut other_mask = TypeMask::empty();
+        other_mask.insert(other_tid);
+        let saw_rec_blob = Arc::new(AtomicU64::new(0));
+        let saw_clone = Arc::clone(&saw_rec_blob);
+        let hook_id = eng.register_before_commit(BeforeCommitHook {
+            wants: other_mask,
+            callback: Arc::new(move |ctx| {
+                for d in ctx.entity_deltas() {
+                    if let Some(a) = &d.after
+                        && a.header.ext_id == "r1"
+                        && a.fields.contains_key(&f_blob)
+                    {
+                        saw_clone.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Ok(())
+            }),
+        });
+        blob_gets.store(0, Ordering::Relaxed);
+        eng.execute_batch(&[
+            WireOp::Patch {
+                target: EntityTarget::ExternalId("r1".into()),
+                fields: vec![("counter".into(), CanonicalValue::Int(5))],
+            },
+            WireOp::Patch {
+                target: EntityTarget::ExternalId("o1".into()),
+                fields: vec![("n".into(), CanonicalValue::Int(2))],
+            },
+        ])
+        .unwrap();
+        assert_eq!(saw_rec_blob.load(Ordering::Relaxed), 1, "cross-type hook must see full Rec blob");
+        assert!(blob_gets.load(Ordering::Relaxed) >= 1, "active hook must disable blob skipping");
+        assert!(eng.unregister_before_commit(hook_id));
+
+        // 4. Every indexed field (`Value`, `Order`, `Text`, `Trigram`, `Vector`) and `List<Ref>`
+        //    must NEVER be skipped (kills `delete match arm` and `!fd.kind.contains_ref()` mutants!).
+        for (idx_field_name, id_suffix) in
+            [("idx_val", "iv"), ("idx_ord", "io"), ("idx_txt", "it"), ("idx_tri", "ig"), ("idx_vec", "ie")]
+        {
+            let eid = format!("r-{id_suffix}");
+            eng.execute_batch(&[WireOp::Create {
+                type_name: "Rec".into(),
+                external_id: Some(eid.clone()),
+                fields: vec![
+                    ("counter".into(), CanonicalValue::Int(1)),
+                    (idx_field_name.into(), CanonicalValue::String("Z".repeat(8192))),
+                ],
+            }])
+            .unwrap();
+            blob_gets.store(0, Ordering::Relaxed);
+            eng.execute_batch(&[WireOp::Patch {
+                target: EntityTarget::ExternalId(eid),
+                fields: vec![("counter".into(), CanonicalValue::Int(2))],
+            }])
+            .unwrap();
+            assert!(
+                blob_gets.load(Ordering::Relaxed) >= 1,
+                "indexed blob field '{idx_field_name}' must NOT be skipped"
+            );
+        }
+
+        // `List<Ref>` > 4 KiB blob must NOT be skipped!
+        let many_refs: Vec<CanonicalValue> = (0..600).map(|_| CanonicalValue::String("o1".into())).collect();
+        eng.execute_batch(&[WireOp::Create {
+            type_name: "Rec".into(),
+            external_id: Some("r-refs".into()),
+            fields: vec![("counter".into(), CanonicalValue::Int(1)), ("refs".into(), CanonicalValue::Array(many_refs))],
+        }])
+        .unwrap();
+        blob_gets.store(0, Ordering::Relaxed);
+        eng.execute_batch(&[WireOp::Patch {
+            target: EntityTarget::ExternalId("r-refs".into()),
+            fields: vec![("counter".into(), CanonicalValue::Int(2))],
+        }])
+        .unwrap();
+        assert!(blob_gets.load(Ordering::Relaxed) >= 1, "List<Ref> >4KiB blob must NOT be skipped");
+
+        // Touching the blob field directly must load it (`!unskippable.contains(fid)` / `f.name == fname`).
+        blob_gets.store(0, Ordering::Relaxed);
+        eng.execute_batch(&[WireOp::Patch {
+            target: EntityTarget::ExternalId("r1".into()),
+            fields: vec![("blob".into(), CanonicalValue::String("small".into()))],
+        }])
+        .unwrap();
+        assert!(blob_gets.load(Ordering::Relaxed) >= 1, "touched blob field must be loaded");
+
+        // 5. Forced-spilled unindexed field at exact `orig_len == INLINE_BLOB_THRESHOLD` (4096 B = 5 B wire hdr + 4091 B string):
+        //    must NOT be skipped (kills `orig_len > INLINE_BLOB_THRESHOLD` `> -> >=` in `decode_row_for_partial_write`!).
+        eng.execute_batch(&[WireOp::Create {
+            type_name: "Rec".into(),
+            external_id: Some("r-exact-4096".into()),
+            fields: vec![
+                ("counter".into(), CanonicalValue::Int(1)),
+                ("blob".into(), CanonicalValue::String("S".repeat(4091))),
+                ("p1".into(), CanonicalValue::String("P".repeat(3800))),
+                ("p2".into(), CanonicalValue::String("P".repeat(3800))),
+                ("p3".into(), CanonicalValue::String("P".repeat(3800))),
+                ("p4".into(), CanonicalValue::String("P".repeat(3800))),
+            ],
+        }])
+        .unwrap();
+        blob_gets.store(0, Ordering::Relaxed);
+        eng.execute_batch(&[WireOp::Patch {
+            target: EntityTarget::ExternalId("r-exact-4096".into()),
+            fields: vec![("counter".into(), CanonicalValue::Int(2))],
+        }])
+        .unwrap();
+        assert!(blob_gets.load(Ordering::Relaxed) >= 1, "exact 4096 B forced-spill blob must be loaded, not skipped");
     }
 }

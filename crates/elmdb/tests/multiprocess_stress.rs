@@ -274,7 +274,7 @@ fn child_map_resize_reader() {
                 limit: Some(100),
             },
         ],
-        terminal: Some(QueryTerminal::Rows { fields: Some(vec!["status".into()]) }),
+        terminal: Some(QueryTerminal::Rows { fields: Some(vec!["status".into()]), preview_fields: Default::default() }),
         explain: false,
     };
 
@@ -566,13 +566,13 @@ fn cross_process_watch_catch_up_across_mutations_and_schema_bumps() {
         steps: vec![QueryStep::Filter {
             expr: QueryFilter::Eq { field: "status".into(), value: serde_json::json!("open") },
         }],
-        terminal: Some(QueryTerminal::Rows { fields: None }),
+        terminal: Some(QueryTerminal::Rows { fields: None, preview_fields: Default::default() }),
         explain: false,
     };
     let tag_spec = QuerySpec {
         source: QuerySource::Type { type_name: "Tag".into(), include_trashed: false },
         steps: vec![],
-        terminal: Some(QueryTerminal::Rows { fields: None }),
+        terminal: Some(QueryTerminal::Rows { fields: None, preview_fields: Default::default() }),
         explain: false,
     };
 

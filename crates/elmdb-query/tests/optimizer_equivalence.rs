@@ -495,12 +495,12 @@ fn randomized_optimizer_equivalence_oracle() {
 
             let terminal = match rng.gen_range(9) {
                 0 => TerminalSpec::Ids,
-                1 => TerminalSpec::Rows { fields: None },
+                1 => TerminalSpec::Rows { fields: None, preview_fields: Default::default() },
                 2 => {
                     let mut mask = FieldMask::empty();
                     mask.insert(f_cat);
                     mask.insert(f_score);
-                    TerminalSpec::Rows { fields: Some(mask) }
+                    TerminalSpec::Rows { fields: Some(mask), preview_fields: Default::default() }
                 }
                 3 => TerminalSpec::Count,
                 4 => TerminalSpec::Exists,
@@ -546,7 +546,7 @@ fn randomized_optimizer_equivalence_oracle() {
                         after: None,
                         limit: Some(5),
                     }),
-                    terminal: TerminalSpec::Rows { fields: None },
+                    terminal: TerminalSpec::Rows { fields: None, preview_fields: Default::default() },
                 });
                 let p1 = qe
                     .execute_with_mode(&engine, &page1_plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan)
@@ -885,7 +885,10 @@ fn phase2_covering_compound_order_csr_cache_ryow_and_bidir_shortest_path() {
             after: None,
             limit: Some(15),
         };
-        for term in [TerminalSpec::Ids, TerminalSpec::Rows { fields: Some(cov_mask.clone()) }] {
+        for term in [
+            TerminalSpec::Ids,
+            TerminalSpec::Rows { fields: Some(cov_mask.clone()), preview_fields: Default::default() },
+        ] {
             let plan = LogicalPlan::new(LogicalNode::Terminal { input: Box::new(ordered.clone()), terminal: term });
             let opt = qe.execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::Optimized).unwrap();
             let unopt =
@@ -1210,7 +1213,11 @@ fn phase2_adversarial_review_regressions() {
     // Verify P1-4: duplicate-field index `by_aa_dup` does NOT drop `b = 2` on Count/Rows/Ids!
     let mut fm = FieldMask::empty();
     fm.insert(f_a);
-    for term in [TerminalSpec::Ids, TerminalSpec::Count, TerminalSpec::Rows { fields: Some(fm) }] {
+    for term in [
+        TerminalSpec::Ids,
+        TerminalSpec::Count,
+        TerminalSpec::Rows { fields: Some(fm), preview_fields: Default::default() },
+    ] {
         let plan = LogicalPlan::new(LogicalNode::Terminal {
             input: Box::new(LogicalNode::Filter {
                 input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
@@ -1369,7 +1376,10 @@ fn step4_offset_pagination_and_covering_keyset_equivalence() {
                 assert_equiv(&p_ek, &format!("ek {dir:?} off={off} lim={lim:?}"));
 
                 // 2. Single-field Value index + offset (`Ids` and covering `Rows`)
-                for term in [TerminalSpec::Ids, TerminalSpec::Rows { fields: Some(fm_rank.clone()) }] {
+                for term in [
+                    TerminalSpec::Ids,
+                    TerminalSpec::Rows { fields: Some(fm_rank.clone()), preview_fields: Default::default() },
+                ] {
                     let p_val = LogicalPlan::new(LogicalNode::Terminal {
                         input: Box::new(LogicalNode::OrderSlice {
                             input: Box::new(LogicalNode::Source(SourceSpec::Type {
@@ -1386,7 +1396,10 @@ fn step4_offset_pagination_and_covering_keyset_equivalence() {
                 }
 
                 // 3. Compound Value index + offset (`Ids` and covering `Rows`)
-                for term in [TerminalSpec::Ids, TerminalSpec::Rows { fields: Some(fm_cat_rank.clone()) }] {
+                for term in [
+                    TerminalSpec::Ids,
+                    TerminalSpec::Rows { fields: Some(fm_cat_rank.clone()), preview_fields: Default::default() },
+                ] {
                     let p_comp = LogicalPlan::new(LogicalNode::Terminal {
                         input: Box::new(LogicalNode::OrderSlice {
                             input: Box::new(LogicalNode::Filter {
@@ -1430,7 +1443,7 @@ fn step4_offset_pagination_and_covering_keyset_equivalence() {
                 after: Some(Cursor::Field { value: CanonicalValue::Int(7), key: EntityKey(15) }),
                 limit: Some(6),
             }),
-            terminal: TerminalSpec::Rows { fields: Some(fm_rank.clone()) },
+            terminal: TerminalSpec::Rows { fields: Some(fm_rank.clone()), preview_fields: Default::default() },
         });
         assert_equiv(&p_keyset, &format!("covering keyset {dir:?}"));
     }
@@ -1614,9 +1627,9 @@ fn step5_covering_include_index_equivalence_and_watch_invalidation() {
     for tid_val in ["t1", "t2"] {
         for dir in [OrderDir::Asc, OrderDir::Desc] {
             for term in [
-                TerminalSpec::Rows { fields: Some(fm_meta.clone()) },
-                TerminalSpec::Rows { fields: Some(fm_full.clone()) },
-                TerminalSpec::Rows { fields: None },
+                TerminalSpec::Rows { fields: Some(fm_meta.clone()), preview_fields: Default::default() },
+                TerminalSpec::Rows { fields: Some(fm_full.clone()), preview_fields: Default::default() },
+                TerminalSpec::Rows { fields: None, preview_fields: Default::default() },
                 TerminalSpec::Ids,
             ] {
                 let expect_cov = matches!(term, TerminalSpec::Rows { .. });
@@ -1662,6 +1675,7 @@ fn step5_covering_include_index_equivalence_and_watch_invalidation() {
                 m.insert(f_sender);
                 m
             }),
+            preview_fields: Default::default(),
         },
     });
     assert_equiv(&p_uniq_cov, true, "unique covering keyset (order field unprojected)");
@@ -1691,7 +1705,7 @@ fn step5_covering_include_index_equivalence_and_watch_invalidation() {
             }])
             .unwrap();
         for term in [
-            TerminalSpec::Rows { fields: Some(fm_meta.clone()) },
+            TerminalSpec::Rows { fields: Some(fm_meta.clone()), preview_fields: Default::default() },
             TerminalSpec::Count,
             TerminalSpec::Exists,
             TerminalSpec::Ids,
@@ -1815,7 +1829,7 @@ fn step5_covering_include_index_equivalence_and_watch_invalidation() {
     }
 
     // Regression H1: `additional_fields: true -> false` AND extra-only patch must preserve `row.extra`
-    // identically to `ForceUnoptimizedScan` under covering `TerminalSpec::Rows { fields: None }`!
+    // identically to `ForceUnoptimizedScan` under covering `TerminalSpec::Rows { fields: None, preview_fields: Default::default() }`!
     {
         let mut f_h1 = BTreeMap::new();
         f_h1.insert("k".into(), RawField { kind: RawFieldKind::Integer, optional: false, nullable: false });
@@ -1894,7 +1908,7 @@ fn step5_covering_include_index_equivalence_and_watch_invalidation() {
                 after: None,
                 limit: Some(10),
             }),
-            terminal: TerminalSpec::Rows { fields: None },
+            terminal: TerminalSpec::Rows { fields: None, preview_fields: Default::default() },
         });
         let opt = qe.execute_with_mode(&eng_h1, &p_all, ExecBudgets::default(), ExecMode::Optimized).unwrap();
         let ref_ =
@@ -1909,5 +1923,118 @@ fn step5_covering_include_index_equivalence_and_watch_invalidation() {
             }
             other => panic!("expected Rows, got {other:?}"),
         }
+    }
+}
+
+#[test]
+fn stage3a_preview_fields_covering_matches_force_unoptimized_scan() {
+    let mut fields = BTreeMap::new();
+    fields.insert("threadId".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+    fields.insert("seq".into(), RawField { kind: RawFieldKind::Integer, optional: false, nullable: false });
+    fields.insert("meta".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false });
+    fields.insert("text".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false });
+
+    let mut indexes = BTreeMap::new();
+    indexes.insert(
+        "by_thread_seq".into(),
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["threadId".into(), "seq".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec!["meta".into(), "text".into()],
+                preview_field: Some(("text".into(), 200)),
+            },
+        },
+    );
+    let mut types = BTreeMap::new();
+    types.insert(
+        "Msg".into(),
+        RawType { fields, indexes, additional_fields: false, short_code: None, change_order: false, declared_by: None },
+    );
+    let schema = RawSchema { types, relations: BTreeMap::new() };
+    let store = SimKvStore::new(SimKvConfig::default());
+    let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+    let engine = Engine::open_with_options(store, SimClock::default(), reg.clone() as _, false).unwrap();
+    engine.set_schema(&schema).unwrap();
+
+    // Seed 5 varied rows: short inline, median 2 KiB with 4-byte emoji on byte boundary,
+    // metadata-heavy trimmed preview, absent text, and 4 KiB blob.
+    let emoji_boundary = format!("{}🦀{}", "a".repeat(198), "b".repeat(2000));
+    engine
+        .execute_batch(&[
+            WireOp::Create {
+                type_name: "Msg".into(),
+                external_id: Some("m1".into()),
+                fields: vec![
+                    ("threadId".into(), CanonicalValue::String("t1".into())),
+                    ("seq".into(), CanonicalValue::Int(1)),
+                    ("meta".into(), CanonicalValue::String("short".into())),
+                    ("text".into(), CanonicalValue::String("brief".into())),
+                ],
+            },
+            WireOp::Create {
+                type_name: "Msg".into(),
+                external_id: Some("m2".into()),
+                fields: vec![
+                    ("threadId".into(), CanonicalValue::String("t1".into())),
+                    ("seq".into(), CanonicalValue::Int(2)),
+                    ("meta".into(), CanonicalValue::String("ok".into())),
+                    ("text".into(), CanonicalValue::String(emoji_boundary)),
+                ],
+            },
+            WireOp::Create {
+                type_name: "Msg".into(),
+                external_id: Some("m3".into()),
+                fields: vec![
+                    ("threadId".into(), CanonicalValue::String("t1".into())),
+                    ("seq".into(), CanonicalValue::Int(3)),
+                    ("meta".into(), CanonicalValue::String("m".repeat(800))),
+                    ("text".into(), CanonicalValue::String("z".repeat(4000))),
+                ],
+            },
+            WireOp::Create {
+                type_name: "Msg".into(),
+                external_id: Some("m4".into()),
+                fields: vec![
+                    ("threadId".into(), CanonicalValue::String("t1".into())),
+                    ("seq".into(), CanonicalValue::Int(4)),
+                ],
+            },
+        ])
+        .unwrap();
+
+    let td = engine.schema().type_by_name("Msg").unwrap().clone();
+    let f_thr = td.field_by_name("threadId").unwrap().id;
+    let f_seq = td.field_by_name("seq").unwrap().id;
+    let f_meta = td.field_by_name("meta").unwrap().id;
+    let f_text = td.field_by_name("text").unwrap().id;
+    let qe = QueryEngine::default();
+
+    let mut fm = FieldMask::empty();
+    fm.insert(f_seq);
+    fm.insert(f_meta);
+    fm.insert(f_text);
+
+    for cap in [0u16, 40, 128, 200, 350] {
+        let mut previews = BTreeMap::new();
+        previews.insert(f_text, cap);
+        let plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
+                    expr: FilterExpr::Eq(f_thr, CanonicalValue::String("t1".into())),
+                }),
+                order: OrderSpec::Field { field: f_seq, dir: OrderDir::Asc, locale: None },
+                after: None,
+                limit: Some(10),
+            }),
+            terminal: TerminalSpec::Rows { fields: Some(fm.clone()), preview_fields: previews },
+        });
+        let opt = qe.execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::Optimized).unwrap();
+        let ref_ =
+            qe.execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+        assert_eq!(opt.result, ref_.result, "preview_fields cap={cap} must match ForceUnoptimizedScan");
+        assert!(opt.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
     }
 }

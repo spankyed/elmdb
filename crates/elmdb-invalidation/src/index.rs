@@ -2479,7 +2479,7 @@ mod ring_budget_tests {
                 after: None,
                 limit: Some(5),
             }),
-            terminal: TerminalSpec::Rows { fields: Some(seq_mask.clone()) },
+            terminal: TerminalSpec::Rows { fields: Some(seq_mask.clone()), preview_fields: Default::default() },
         });
 
         let (_, _, _, _, rs_ids_partial) =

@@ -1,9 +1,11 @@
-//! Owned LMDB-backed HNSW vector engine (`#![forbid(unsafe_code)]`).
+//! Owned Hardwood-backed HNSW vector engine (`#![forbid(unsafe_code)]`).
 //!
-//! Single sub-DB layout per vector index (`SubDbSlot`):
+//! Single sub-DB layout per vector index:
 //! - `0x00` -> `HnswMeta`
-//! - `0x01 || NodeId(4B BE)` -> `PackedHnswNode` (per-vector SQ8 default: 1536-dim `< 2 KiB`!)
-//! - `0x02 || EntityKey(8B BE) || chunk(4B BE)` -> `PendingOp { Upsert(vec_gen) | Delete }`
+//! - `0x01 || NodeId(4B BE)` -> `PackedHnswNode` (per-vector SQ8 default; Hardwood's 4 KiB leaf
+//!   inline ceiling is `page / 4 = 1,024 B`, so `<= 768`-dim SQ8 nodes fit inline while larger
+//!   nodes such as 1536-dim SQ8 `~1.7 KiB` spill cleanly to overflow pages)
+//! - `0x02 || EntityKey(8B BE) || chunk(4B BE)` -> `PendingUpsert(vec_gen: u64)` (`PENDING_UPSERT || vec_gen`)
 //! - `0x03 || EntityKey(8B BE) || chunk(4B BE)` -> `LiveMapping { node_id: Option<u32>, vec_gen: u64 }`
 //!
 //! Primary exact F32 vectors live in `dbs.embeddings`:
@@ -32,7 +34,6 @@ const TAG_PENDING: u8 = 0x02;
 const TAG_LIVE_MAP: u8 = 0x03;
 
 const PENDING_UPSERT: u8 = 0x01;
-const PENDING_DELETE: u8 = 0x02;
 
 /// HNSW graph structural constants.
 pub const HNSW_M: usize = 16;
@@ -345,23 +346,13 @@ impl LiveMapping {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PendingOp {
-    Upsert(u64),
-    Delete,
-}
+struct PendingUpsert(u64);
 
-impl PendingOp {
+impl PendingUpsert {
     fn encode(self) -> [u8; 9] {
         let mut buf = [0u8; 9];
-        match self {
-            Self::Upsert(g) => {
-                buf[0] = PENDING_UPSERT;
-                buf[1..9].copy_from_slice(&g.to_le_bytes());
-            }
-            Self::Delete => {
-                buf[0] = PENDING_DELETE;
-            }
-        }
+        buf[0] = PENDING_UPSERT;
+        buf[1..9].copy_from_slice(&self.0.to_le_bytes());
         buf
     }
 
@@ -370,8 +361,7 @@ impl PendingOp {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt vec_pending op"));
         }
         match raw[0] {
-            PENDING_UPSERT => Ok(Self::Upsert(u64::from_le_bytes(raw[1..9].try_into().expect("8")))),
-            PENDING_DELETE => Ok(Self::Delete),
+            PENDING_UPSERT => Ok(Self(u64::from_le_bytes(raw[1..9].try_into().expect("8")))),
             other => Err(ElmdbError::new(ErrorCode::Corrupted, format!("unknown pending op {other}"))),
         }
     }
@@ -603,7 +593,7 @@ pub fn set_entity_embeddings_in_txn<W: KvMut>(
         // Enqueue into persisted `TAG_PENDING`.
         let pk = pending_key(entity, chunk);
         let existed_pending = txn.get(db, &pk)?.is_some();
-        txn.put(db, &pk, &PendingOp::Upsert(vec_gen).encode())?;
+        txn.put(db, &pk, &PendingUpsert(vec_gen).encode())?;
         if !existed_pending {
             meta.pending_count = meta.pending_count.saturating_add(1);
         }
@@ -730,7 +720,7 @@ pub fn set_entity_embeddings_by_ext_id<S: KvStore, C: Clock>(
 
             let pk = pending_key(entity, chunk);
             let existed_pending = txn.get(db, &pk)?.is_some();
-            txn.put(db, &pk, &PendingOp::Upsert(vec_gen).encode())?;
+            txn.put(db, &pk, &PendingUpsert(vec_gen).encode())?;
             if !existed_pending {
                 meta.pending_count = meta.pending_count.saturating_add(1);
             }
@@ -903,7 +893,7 @@ fn restore_chunks_for_entity<W: KvMut>(
         txn.put(db, &live_map_key(entity, chunk), &LiveMapping { node_id: None, vec_gen }.encode())?;
         let pk = pending_key(entity, chunk);
         let existed = txn.get(db, &pk)?.is_some();
-        txn.put(db, &pk, &PendingOp::Upsert(vec_gen).encode())?;
+        txn.put(db, &pk, &PendingUpsert(vec_gen).encode())?;
         if !existed {
             meta.pending_count = meta.pending_count.saturating_add(1);
         }
@@ -1540,7 +1530,7 @@ pub fn drain_pending_in_txn<W: KvMut>(
         return Ok((DrainResult { processed: 0, needs_compaction: meta.should_compact() }, false));
     }
 
-    let mut items: Vec<(EntityKey, u32, PendingOp)> = Vec::with_capacity(limit.min(128));
+    let mut items: Vec<(EntityKey, u32, PendingUpsert)> = Vec::with_capacity(limit.min(128));
     {
         let mut cur = txn.cursor(db)?;
         let mut step = cur.seek_ge(&[TAG_PENDING])?;
@@ -1553,7 +1543,7 @@ pub fn drain_pending_in_txn<W: KvMut>(
             }
             let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
             let chunk = u32::from_be_bytes(k[9..13].try_into().expect("4"));
-            items.push((ek, chunk, PendingOp::decode(&v)?));
+            items.push((ek, chunk, PendingUpsert::decode(&v)?));
             if items.len() >= limit {
                 break;
             }
@@ -1565,30 +1555,28 @@ pub fn drain_pending_in_txn<W: KvMut>(
     }
 
     let dims = meta.dims as usize;
-    for &(ek, chunk, op) in &items {
+    for &(ek, chunk, PendingUpsert(gen_id)) in &items {
         let pk = pending_key(ek, chunk);
         if txn.del(db, &pk)? {
             meta.pending_count = meta.pending_count.saturating_sub(1);
         }
-        if let PendingOp::Upsert(gen_id) = op {
-            let lmk = live_map_key(ek, chunk);
-            let Some(lm_raw) = txn.get(db, &lmk)? else {
-                continue;
-            };
-            let lm = LiveMapping::decode(&lm_raw)?;
-            if lm.vec_gen != gen_id || lm.node_id.is_some() {
-                continue;
-            }
-            let Some(emb_raw) = txn.get(dbs.embeddings, &primary_emb_key(def.id, ek, chunk))? else {
-                continue;
-            };
-            let (emb_gen, vec) = decode_primary_emb(&emb_raw, dims)?;
-            if emb_gen != gen_id {
-                continue;
-            }
-            let node_id = insert_hnsw_node(txn, db, &mut meta, ek, chunk, gen_id, &vec)?;
-            txn.put(db, &lmk, &LiveMapping { node_id: Some(node_id), vec_gen: gen_id }.encode())?;
+        let lmk = live_map_key(ek, chunk);
+        let Some(lm_raw) = txn.get(db, &lmk)? else {
+            continue;
+        };
+        let lm = LiveMapping::decode(&lm_raw)?;
+        if lm.vec_gen != gen_id || lm.node_id.is_some() {
+            continue;
         }
+        let Some(emb_raw) = txn.get(dbs.embeddings, &primary_emb_key(def.id, ek, chunk))? else {
+            continue;
+        };
+        let (emb_gen, vec) = decode_primary_emb(&emb_raw, dims)?;
+        if emb_gen != gen_id {
+            continue;
+        }
+        let node_id = insert_hnsw_node(txn, db, &mut meta, ek, chunk, gen_id, &vec)?;
+        txn.put(db, &lmk, &LiveMapping { node_id: Some(node_id), vec_gen: gen_id }.encode())?;
     }
 
     txn.put(db, &[TAG_META], &meta.encode())?;
@@ -1838,23 +1826,22 @@ pub fn search_near<R: KvRead>(
             if k.len() != 13 {
                 return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt pending key"));
             }
-            if let PendingOp::Upsert(gen_id) = PendingOp::decode(&v)? {
-                let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
-                let chunk = u32::from_be_bytes(k[9..13].try_into().expect("4"));
-                if candidates.is_none_or(|set| set.contains(&ek))
-                    && let Some(lm_raw) = txn.get(db, &live_map_key(ek, chunk))?
+            let PendingUpsert(gen_id) = PendingUpsert::decode(&v)?;
+            let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
+            let chunk = u32::from_be_bytes(k[9..13].try_into().expect("4"));
+            if candidates.is_none_or(|set| set.contains(&ek))
+                && let Some(lm_raw) = txn.get(db, &live_map_key(ek, chunk))?
+            {
+                let lm = LiveMapping::decode(&lm_raw)?;
+                if lm.vec_gen == gen_id
+                    && let Some(emb_raw) = txn.get(dbs.embeddings, &primary_emb_key(def.id, ek, chunk))?
                 {
-                    let lm = LiveMapping::decode(&lm_raw)?;
-                    if lm.vec_gen == gen_id
-                        && let Some(emb_raw) = txn.get(dbs.embeddings, &primary_emb_key(def.id, ek, chunk))?
-                    {
-                        let (emb_gen, body) = decode_primary_emb_ref(&emb_raw, dims)?;
-                        if emb_gen == gen_id {
-                            let sim = cosine_similarity_prepared_vs_f32_le(&q, body);
-                            pending_exact.push(VectorHit { key: ek, chunk, score: sim });
-                            // Remove from HNSW pool so we don't rerank twice.
-                            pool.remove(&(ek, chunk));
-                        }
+                    let (emb_gen, body) = decode_primary_emb_ref(&emb_raw, dims)?;
+                    if emb_gen == gen_id {
+                        let sim = cosine_similarity_prepared_vs_f32_le(&q, body);
+                        pending_exact.push(VectorHit { key: ek, chunk, score: sim });
+                        // Remove from HNSW pool so we don't rerank twice.
+                        pool.remove(&(ek, chunk));
                     }
                 }
             }
@@ -2620,8 +2607,8 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
                 let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
                 let chunk = u32::from_be_bytes(k[9..13].try_into().expect("4"));
                 actual_pending_count += 1;
-                match PendingOp::decode(&v) {
-                    Ok(PendingOp::Upsert(gen_id)) => {
+                match PendingUpsert::decode(&v) {
+                    Ok(PendingUpsert(gen_id)) => {
                         if expected_pending.get(&(ek, chunk)) != Some(&gen_id) {
                             push_mismatch(
                                 &mut mismatches,
@@ -2630,12 +2617,6 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
                         } else {
                             seen_pending_upserts.insert((ek, chunk));
                         }
-                    }
-                    Ok(PendingOp::Delete) => {
-                        push_mismatch(
-                            &mut mismatches,
-                            format!("unexpected vec_pending delete entry for ({ek:?}, {chunk})"),
-                        );
                     }
                     Err(e) => {
                         push_mismatch(&mut mismatches, format!("corrupt vec_pending value: {}", e.message));
@@ -3315,11 +3296,41 @@ mod phase3_hnsw_unit_tests {
         );
         assert!(
             check_corrupt(&|t, db, _, k1, _| {
-                t.put(db, &pending_key(k1, 0), &PendingOp::Delete.encode()).unwrap();
+                let mut bad_op = [0u8; 9];
+                bad_op[0] = 0x02;
+                t.put(db, &pending_key(k1, 0), &bad_op).unwrap();
             })
             .iter()
-            .any(|m| m.detail.contains("unexpected vec_pending delete"))
+            .any(|m| m.detail.contains("corrupt vec_pending value"))
         );
+        // Duplicate `TAG_PENDING` for an already-drained `(ek, chunk)` with matching `vec_gen`
+        // must be skipped by `drain_pending_in_txn` without allocating a duplicate HNSW node
+        // (kills `lm.vec_gen != gen_id || lm.node_id.is_some()` `|| -> &&`).
+        {
+            let (eng_dup, _, _, k1, _, _) = make_vec_engine();
+            eng_dup
+                .run_maintenance_write(|txn, sc, dbs| {
+                    let def = &sc.indexes[0];
+                    let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
+                    let lm = LiveMapping::decode(&txn.get(db, &live_map_key(k1, 0))?.unwrap())?;
+                    assert!(lm.node_id.is_some());
+                    let meta_before = HnswMeta::decode(&txn.get(db, &[TAG_META])?.unwrap())?;
+                    txn.put(db, &pending_key(k1, 0), &PendingUpsert(lm.vec_gen).encode())?;
+                    let mut m_inc = meta_before;
+                    m_inc.pending_count += 1;
+                    txn.put(db, &[TAG_META], &m_inc.encode())?;
+                    let (dr, did_work) = drain_pending_in_txn(txn, dbs, def, db, 16)?;
+                    assert!(did_work);
+                    assert_eq!(dr.processed, 1);
+                    let meta_after = HnswMeta::decode(&txn.get(db, &[TAG_META])?.unwrap())?;
+                    assert_eq!(
+                        meta_after.next_node_id, meta_before.next_node_id,
+                        "already-drained node with matching gen must not allocate a duplicate HNSW node"
+                    );
+                    Ok(())
+                })
+                .unwrap();
+        }
 
         // Additional mutant-killing checks for `check_index` caps, empty sub-DB, and layer-level invariant:
         // a) Empty vector sub-DB (0 entries, no TAG_META) is valid (kills `txn.entries(db)? > 0 -> >=`).

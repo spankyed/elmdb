@@ -1036,6 +1036,9 @@ pub enum QueryTerminal {
         #[serde(default)]
         #[cfg_attr(feature = "codegen", ts(optional))]
         fields: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        #[cfg_attr(feature = "codegen", ts(as = "Option<BTreeMap<String, u16>>", optional))]
+        preview_fields: BTreeMap<String, u16>,
     },
     Hits {
         #[serde(default)]
@@ -2152,18 +2155,38 @@ where
     if let Some(term) = &spec.terminal {
         let terminal = match term {
             QueryTerminal::Ids => TerminalSpec::Ids,
-            QueryTerminal::Rows { fields } => {
+            QueryTerminal::Rows { fields, preview_fields } => {
+                let mut compiled_previews = BTreeMap::new();
+                for (name, &max_bytes) in preview_fields {
+                    if max_bytes == 0 {
+                        return Err(ElmdbError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("previewFields entry '{name}' maxBytes must be > 0"),
+                        ));
+                    }
+                    let (fid, fkind) = resolve_field_def(schema, active_type, name)?;
+                    if !matches!(fkind, FieldKind::String) {
+                        return Err(ElmdbError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("previewFields entry '{name}' must reference a String field"),
+                        ));
+                    }
+                    compiled_previews.insert(fid, max_bytes);
+                }
                 let mask = match fields {
                     Some(names) => {
                         let mut fm = FieldMask::empty();
                         for n in names {
                             fm.insert(resolve_field_id(schema, active_type, n)?);
                         }
+                        for &fid in compiled_previews.keys() {
+                            fm.insert(fid);
+                        }
                         Some(fm)
                     }
                     None => None,
                 };
-                TerminalSpec::Rows { fields: mask }
+                TerminalSpec::Rows { fields: mask, preview_fields: compiled_previews }
             }
             QueryTerminal::Hits { fields, highlights } => {
                 let mask = match fields {
@@ -3750,5 +3773,81 @@ mod stack3_protocol_tests {
         let elmdb_query::LogicalNode::Terminal { input, .. } = &plan5.root else { panic!("expected terminal") };
         let elmdb_query::LogicalNode::OrderSlice { after, .. } = input.as_ref() else { panic!("expected OrderSlice") };
         assert_eq!(*after, Some(elmdb_query::Cursor::Offset(5)));
+    }
+
+    #[test]
+    fn stage3a_protocol_preview_fields_validates_string_and_auto_includes_mask() {
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "types": {
+                "Item": {
+                    "fields": {
+                        "title": { "type": "string" },
+                        "seq": { "type": "integer" }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let raw: elmdb_engine::RawSchema = (&schema).into();
+        let compiled = elmdb_engine::CompiledSchema::compile(&raw, None).unwrap().0;
+        let td = compiled.type_by_name("Item").unwrap();
+        let f_title = td.field_by_name("title").unwrap().id;
+        let f_seq = td.field_by_name("seq").unwrap().id;
+
+        // 1. Valid String previewField auto-includes `title` into explicit `fields: ["seq"]` FieldMask.
+        let ok_spec = QuerySpec {
+            source: QuerySource::Type { type_name: "Item".into(), include_trashed: false },
+            steps: vec![],
+            terminal: Some(QueryTerminal::Rows {
+                fields: Some(vec!["seq".into()]),
+                preview_fields: BTreeMap::from([("title".into(), 128)]),
+            }),
+            explain: false,
+        };
+        let plan = compile_query_spec(&compiled, &ok_spec, &mut |_: &str| Ok(None)).unwrap();
+        let elmdb_query::LogicalNode::Terminal {
+            terminal: elmdb_query::TerminalSpec::Rows { fields: Some(fm), preview_fields },
+            ..
+        } = &plan.root
+        else {
+            panic!("expected Rows terminal with FieldMask");
+        };
+        assert!(fm.contains(f_seq));
+        assert!(fm.contains(f_title), "previewFields key must be auto-included in FieldMask");
+        assert_eq!(preview_fields.get(&f_title), Some(&128));
+
+        // 2. Non-String previewField rejected on BOTH typed (`QuerySource::Type`) and untyped (`QuerySource::Ids`)!
+        let bad_typed = QuerySpec {
+            source: QuerySource::Type { type_name: "Item".into(), include_trashed: false },
+            steps: vec![],
+            terminal: Some(QueryTerminal::Rows { fields: None, preview_fields: BTreeMap::from([("seq".into(), 64)]) }),
+            explain: false,
+        };
+        assert_eq!(
+            compile_query_spec(&compiled, &bad_typed, &mut |_: &str| Ok(None)).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        let bad_untyped = QuerySpec {
+            source: QuerySource::Ids { ids: vec!["i1".into()] },
+            steps: vec![],
+            terminal: Some(QueryTerminal::Rows { fields: None, preview_fields: BTreeMap::from([("seq".into(), 64)]) }),
+            explain: false,
+        };
+        assert_eq!(
+            compile_query_spec(&compiled, &bad_untyped, &mut |_: &str| Ok(Some(EntityKey(1)))).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+
+        // 3. `maxBytes == 0` rejected as InvalidArgument.
+        let bad_zero = QuerySpec {
+            source: QuerySource::Type { type_name: "Item".into(), include_trashed: false },
+            steps: vec![],
+            terminal: Some(QueryTerminal::Rows { fields: None, preview_fields: BTreeMap::from([("title".into(), 0)]) }),
+            explain: false,
+        };
+        assert_eq!(
+            compile_query_spec(&compiled, &bad_zero, &mut |_: &str| Ok(None)).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
     }
 }

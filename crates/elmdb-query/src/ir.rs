@@ -1,5 +1,7 @@
 //! Unified 8-operator algebraic query IR (`LogicalPlan`) and typed expressions.
 
+use std::collections::BTreeMap;
+
 use elmdb_engine::{EntityKey, FieldId, FieldMask, IndexId, RelKindId, TypeId};
 use elmdb_wire::CanonicalValue;
 use serde::{Deserialize, Serialize};
@@ -180,14 +182,29 @@ pub enum Cursor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalSpec {
     Ids,
-    Rows { fields: Option<FieldMask> },
-    Hits { fields: Option<FieldMask>, highlights: bool },
+    Rows {
+        fields: Option<FieldMask>,
+        /// Optional UTF-8 byte-prefix truncation per string field (e.g. `text -> 256`).
+        /// Served directly from covering `DeferredWithPreview` entries with zero primary row gets
+        /// whenever the index's preview covers the requested byte cap.
+        preview_fields: BTreeMap<FieldId, u16>,
+    },
+    Hits {
+        fields: Option<FieldMask>,
+        highlights: bool,
+    },
     Count,
     Exists,
     Sum(FieldId),
     MinMax(FieldId),
-    GroupBy { field: FieldId, counts_only: bool },
-    Degrees { rel_kinds: Vec<RelKindId>, dir: EdgeDir },
+    GroupBy {
+        field: FieldId,
+        counts_only: bool,
+    },
+    Degrees {
+        rel_kinds: Vec<RelKindId>,
+        dir: EdgeDir,
+    },
 }
 
 /// The 8 orthogonal algebraic logical operators.

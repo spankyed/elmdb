@@ -17,7 +17,6 @@ use charabia::Tokenize;
 use elmdb_engine::{EntityKey, FieldId, PackedRow, SystemDbs, TypeId, read_packed_row, scan_type_keys_in_range};
 use elmdb_storage::{KvCursor, KvRead, KvWrite, StorageError, SubDbHandle};
 use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode, Result};
-use rust_stemmers::{Algorithm, Stemmer};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::state::KvMut;
@@ -53,11 +52,10 @@ pub struct AnalyzedToken {
 }
 
 /// Tokenizes text using `charabia` (with camelCase / snake_case splitting and code preservation
-/// such as `THR-12` alongside its components) and optional Snowball stemming.
+/// such as `THR-12` alongside its components).
 /// Analyzes `text` for indexing or querying, returning `(tokens, had_oversized)` where
-/// `had_oversized` is `true` if any word token exceeded `MAX_TERM_BYTES` after stemming.
-pub fn analyze_query_terms(text: &str, stem_lang: Option<&str>) -> (Vec<AnalyzedToken>, bool) {
-    let stemmer = stem_lang.and_then(stem_algorithm).map(Stemmer::create);
+/// `had_oversized` is `true` if any word token exceeded `MAX_TERM_BYTES`.
+pub fn analyze_query_terms(text: &str) -> (Vec<AnalyzedToken>, bool) {
     let mut words: Vec<AnalyzedToken> = Vec::new();
     for token in text.tokenize() {
         if !token.is_word() || token.lemma().is_empty() {
@@ -73,13 +71,9 @@ pub fn analyze_query_terms(text: &str, stem_lang: Option<&str>) -> (Vec<Analyzed
     let mut had_oversized = false;
     let mut out = Vec::with_capacity(words.len());
     for (idx, w) in words.iter().enumerate() {
-        let stemmed = match &stemmer {
-            Some(s) => s.stem(&w.term).into_owned(),
-            None => w.term.clone(),
-        };
-        if stemmed.len() <= MAX_TERM_BYTES {
+        if w.term.len() <= MAX_TERM_BYTES {
             out.push(AnalyzedToken {
-                term: stemmed,
+                term: w.term.clone(),
                 position: w.position,
                 byte_start: w.byte_start,
                 byte_end: w.byte_end,
@@ -106,32 +100,8 @@ pub fn analyze_query_terms(text: &str, stem_lang: Option<&str>) -> (Vec<Analyzed
     (out, had_oversized)
 }
 
-pub fn analyze_text(text: &str, stem_lang: Option<&str>) -> Vec<AnalyzedToken> {
-    analyze_query_terms(text, stem_lang).0
-}
-
-fn stem_algorithm(lang: &str) -> Option<Algorithm> {
-    Some(match lang {
-        "ar" => Algorithm::Arabic,
-        "da" => Algorithm::Danish,
-        "de" => Algorithm::German,
-        "el" => Algorithm::Greek,
-        "en" => Algorithm::English,
-        "es" => Algorithm::Spanish,
-        "fi" => Algorithm::Finnish,
-        "fr" => Algorithm::French,
-        "hu" => Algorithm::Hungarian,
-        "it" => Algorithm::Italian,
-        "nl" => Algorithm::Dutch,
-        "no" => Algorithm::Norwegian,
-        "pt" => Algorithm::Portuguese,
-        "ro" => Algorithm::Romanian,
-        "ru" => Algorithm::Russian,
-        "sv" => Algorithm::Swedish,
-        "ta" => Algorithm::Tamil,
-        "tr" => Algorithm::Turkish,
-        _ => return None,
-    })
+pub fn analyze_text(text: &str) -> Vec<AnalyzedToken> {
+    analyze_query_terms(text).0
 }
 
 /// Single-pass `O(L + S log S)` UTF-8 byte-span to UTF-16 code-unit span mapper for highlights.
@@ -741,7 +711,7 @@ impl StoredDoc {
             field_lens.push(read_varint(raw, &mut pos)?);
         }
         let term_count = read_varint(raw, &mut pos)? as usize;
-        let mut terms = Vec::with_capacity(term_count.min(1024));
+        let mut terms: Vec<(String, u32, TermFieldPositions)> = Vec::with_capacity(term_count.min(1024));
         for _ in 0..term_count {
             let tlen = read_varint(raw, &mut pos)? as usize;
             let end = pos
@@ -771,6 +741,11 @@ impl StoredDoc {
                     positions.push(cur);
                 }
                 fpos.push((fi, positions));
+            }
+            if let Some((prev, _, _)) = terms.last()
+                && prev.as_str() >= term.as_str()
+            {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "unsorted or duplicate terms in stored doc"));
             }
             terms.push((term, wtf, fpos));
         }
@@ -873,11 +848,7 @@ fn decode_length_block(raw: &[u8]) -> Result<Vec<(u8, u64)>> {
     Ok(out)
 }
 
-fn build_doc_from_row(
-    row: &PackedRow,
-    fields: &[(FieldId, u16)],
-    stem_lang: Option<&str>,
-) -> Result<Option<StoredDoc>> {
+fn build_doc_from_row(row: &PackedRow, fields: &[(FieldId, u16)]) -> Result<Option<StoredDoc>> {
     if fields.len() > 256 {
         return Err(ElmdbError::new(ErrorCode::InvalidSchema, "text index supports at most 256 fields"));
     }
@@ -904,7 +875,7 @@ fn build_doc_from_row(
         let mut base_pos = 0u32;
         let mut word_count = 0u64;
         for text in texts {
-            let tokens = analyze_text(text, stem_lang);
+            let tokens = analyze_text(text);
             let mut max_pos = 0u32;
             let mut had_token = false;
             for tok in tokens {
@@ -954,6 +925,101 @@ fn recompute_dict_bounds_from_blocks<R: KvRead>(txn: &R, db: SubDbHandle, term: 
     Ok((max_tf, min_len))
 }
 
+fn remove_term_posting<W: KvMut>(
+    txn: &mut W,
+    db: SubDbHandle,
+    bucket: u64,
+    term: &str,
+    posting: Posting,
+) -> Result<()> {
+    let offset = posting.offset;
+    let bk = block_key(term, bucket);
+    if let Some(raw) = txn.get(db, &bk)?.map(std::borrow::Cow::into_owned) {
+        let mut blk = PostingBlock::decode(&raw)?;
+        if let Ok(idx) = blk.postings.binary_search_by_key(&offset, |p| p.offset) {
+            blk.postings.remove(idx);
+            if blk.postings.is_empty() {
+                txn.del(db, &bk)?;
+            } else {
+                blk.recompute_bounds();
+                txn.put(db, &bk, &blk.encode())?;
+            }
+        }
+    }
+    let pk = pos_key(term, bucket);
+    if let Some(raw) = txn.get(db, &pk)?.map(std::borrow::Cow::into_owned) {
+        let mut pblk = PosBlock::decode(&raw)?;
+        if let Ok(idx) = pblk.entries.binary_search_by_key(&offset, |&(o, _)| o) {
+            pblk.entries.remove(idx);
+            if pblk.entries.is_empty() {
+                txn.del(db, &pk)?;
+            } else {
+                txn.put(db, &pk, &pblk.encode())?;
+            }
+        }
+    }
+    let dk = dict_key(term);
+    if let Some(raw) = txn.get(db, &dk)?.map(std::borrow::Cow::into_owned) {
+        let mut entry = TermDictEntry::decode(&raw)?;
+        entry.doc_freq = entry.doc_freq.saturating_sub(1);
+        if entry.doc_freq == 0 {
+            txn.del(db, &dk)?;
+        } else {
+            if posting.weighted_tf >= entry.max_weighted_tf || posting.weighted_doc_len <= entry.min_weighted_doc_len {
+                let (mtf, mlen) = recompute_dict_bounds_from_blocks(txn, db, term)?;
+                entry.max_weighted_tf = mtf;
+                entry.min_weighted_doc_len = mlen;
+            }
+            txn.put(db, &dk, &entry.encode())?;
+        }
+    }
+    Ok(())
+}
+
+fn insert_term_posting<W: KvMut>(
+    txn: &mut W,
+    db: SubDbHandle,
+    bucket: u64,
+    term: &str,
+    posting: Posting,
+    fpos: &TermFieldPositions,
+) -> Result<()> {
+    let offset = posting.offset;
+    let bk = block_key(term, bucket);
+    let mut blk = match txn.get(db, &bk)?.map(std::borrow::Cow::into_owned) {
+        Some(raw) => PostingBlock::decode(&raw)?,
+        None => PostingBlock { max_weighted_tf: 0, min_weighted_doc_len: u64::MAX, postings: Vec::new() },
+    };
+    match blk.postings.binary_search_by_key(&offset, |p| p.offset) {
+        Ok(idx) => blk.postings[idx] = posting,
+        Err(idx) => blk.postings.insert(idx, posting),
+    }
+    blk.recompute_bounds();
+    txn.put(db, &bk, &blk.encode())?;
+
+    let pk = pos_key(term, bucket);
+    let mut pblk = match txn.get(db, &pk)?.map(std::borrow::Cow::into_owned) {
+        Some(raw) => PosBlock::decode(&raw)?,
+        None => PosBlock { entries: Vec::new() },
+    };
+    match pblk.entries.binary_search_by_key(&offset, |&(o, _)| o) {
+        Ok(idx) => pblk.entries[idx].1 = fpos.clone(),
+        Err(idx) => pblk.entries.insert(idx, (offset, fpos.clone())),
+    }
+    txn.put(db, &pk, &pblk.encode())?;
+
+    let dk = dict_key(term);
+    let mut entry = match txn.get(db, &dk)?.map(std::borrow::Cow::into_owned) {
+        Some(raw) => TermDictEntry::decode(&raw)?,
+        None => TermDictEntry { doc_freq: 0, max_weighted_tf: 0, min_weighted_doc_len: u64::MAX },
+    };
+    entry.doc_freq = entry.doc_freq.saturating_add(1);
+    entry.max_weighted_tf = entry.max_weighted_tf.max(posting.weighted_tf);
+    entry.min_weighted_doc_len = entry.min_weighted_doc_len.min(posting.weighted_doc_len);
+    txn.put(db, &dk, &entry.encode())?;
+    Ok(())
+}
+
 fn remove_stored_doc<W: KvMut>(
     txn: &mut W,
     db: SubDbHandle,
@@ -986,46 +1052,8 @@ fn remove_stored_doc<W: KvMut>(
 
     // Remove postings, positional skip entries & update dict.
     for (term, old_wtf, _) in &old_doc.terms {
-        let bk = block_key(term, bucket);
-        if let Some(raw) = txn.get(db, &bk)?.map(std::borrow::Cow::into_owned) {
-            let mut blk = PostingBlock::decode(&raw)?;
-            if let Ok(idx) = blk.postings.binary_search_by_key(&offset, |p| p.offset) {
-                blk.postings.remove(idx);
-                if blk.postings.is_empty() {
-                    txn.del(db, &bk)?;
-                } else {
-                    blk.recompute_bounds();
-                    txn.put(db, &bk, &blk.encode())?;
-                }
-            }
-        }
-        let pk = pos_key(term, bucket);
-        if let Some(raw) = txn.get(db, &pk)?.map(std::borrow::Cow::into_owned) {
-            let mut pblk = PosBlock::decode(&raw)?;
-            if let Ok(idx) = pblk.entries.binary_search_by_key(&offset, |&(o, _)| o) {
-                pblk.entries.remove(idx);
-                if pblk.entries.is_empty() {
-                    txn.del(db, &pk)?;
-                } else {
-                    txn.put(db, &pk, &pblk.encode())?;
-                }
-            }
-        }
-        let dk = dict_key(term);
-        if let Some(raw) = txn.get(db, &dk)?.map(std::borrow::Cow::into_owned) {
-            let mut entry = TermDictEntry::decode(&raw)?;
-            entry.doc_freq = entry.doc_freq.saturating_sub(1);
-            if entry.doc_freq == 0 {
-                txn.del(db, &dk)?;
-            } else {
-                if *old_wtf >= entry.max_weighted_tf || old_doc.weighted_doc_len <= entry.min_weighted_doc_len {
-                    let (mtf, mlen) = recompute_dict_bounds_from_blocks(txn, db, term)?;
-                    entry.max_weighted_tf = mtf;
-                    entry.min_weighted_doc_len = mlen;
-                }
-                txn.put(db, &dk, &entry.encode())?;
-            }
-        }
+        let posting = Posting { offset, weighted_tf: *old_wtf, weighted_doc_len: old_doc.weighted_doc_len };
+        remove_term_posting(txn, db, bucket, term, posting)?;
     }
 
     txn.del(db, &doc_key(key))?;
@@ -1062,42 +1090,148 @@ fn insert_stored_doc<W: KvMut>(
 
     // Insert postings, positional skip entries & update dict.
     for (term, wtf, fpos) in &doc.terms {
-        let bk = block_key(term, bucket);
-        let mut blk = match txn.get(db, &bk)?.map(std::borrow::Cow::into_owned) {
-            Some(raw) => PostingBlock::decode(&raw)?,
-            None => PostingBlock { max_weighted_tf: 0, min_weighted_doc_len: u64::MAX, postings: Vec::new() },
-        };
         let posting = Posting { offset, weighted_tf: *wtf, weighted_doc_len: doc.weighted_doc_len };
-        match blk.postings.binary_search_by_key(&offset, |p| p.offset) {
-            Ok(idx) => blk.postings[idx] = posting,
-            Err(idx) => blk.postings.insert(idx, posting),
-        }
-        blk.recompute_bounds();
-        txn.put(db, &bk, &blk.encode())?;
-
-        let pk = pos_key(term, bucket);
-        let mut pblk = match txn.get(db, &pk)?.map(std::borrow::Cow::into_owned) {
-            Some(raw) => PosBlock::decode(&raw)?,
-            None => PosBlock { entries: Vec::new() },
-        };
-        match pblk.entries.binary_search_by_key(&offset, |&(o, _)| o) {
-            Ok(idx) => pblk.entries[idx].1 = fpos.clone(),
-            Err(idx) => pblk.entries.insert(idx, (offset, fpos.clone())),
-        }
-        txn.put(db, &pk, &pblk.encode())?;
-
-        let dk = dict_key(term);
-        let mut entry = match txn.get(db, &dk)?.map(std::borrow::Cow::into_owned) {
-            Some(raw) => TermDictEntry::decode(&raw)?,
-            None => TermDictEntry { doc_freq: 0, max_weighted_tf: 0, min_weighted_doc_len: u64::MAX },
-        };
-        entry.doc_freq = entry.doc_freq.saturating_add(1);
-        entry.max_weighted_tf = entry.max_weighted_tf.max(*wtf);
-        entry.min_weighted_doc_len = entry.min_weighted_doc_len.min(doc.weighted_doc_len);
-        txn.put(db, &dk, &entry.encode())?;
+        insert_term_posting(txn, db, bucket, term, posting, fpos)?;
     }
 
     txn.put(db, &doc_key(key), &doc.encode()?)?;
+    Ok(())
+}
+
+/// Applies an in-place two-pointer diff between two sorted `StoredDoc`s for the same `key`.
+///
+/// Unchanged terms (`old_wtf == new_wtf`, same `weighted_doc_len`, and identical `fpos`) perform
+/// zero KV reads and zero KV writes. Kept terms whose posting changed never trigger a full
+/// `recompute_dict_bounds_from_blocks` scan unless their `weighted_tf` actually fell from
+/// `>= max_weighted_tf` or their `weighted_doc_len` rose from `<= min_weighted_doc_len`.
+fn update_stored_doc_diff<W: KvMut>(
+    txn: &mut W,
+    db: SubDbHandle,
+    key: EntityKey,
+    old_doc: &StoredDoc,
+    new_doc: &StoredDoc,
+    stats: &mut TextStats,
+) -> Result<()> {
+    let bucket = key.0 >> BLOCK_SHIFT;
+    let offset = (key.0 & ((1u64 << BLOCK_SHIFT) - 1)) as u8;
+
+    stats.total_weighted_len =
+        stats.total_weighted_len.saturating_sub(old_doc.weighted_doc_len).saturating_add(new_doc.weighted_doc_len);
+    for (s, &fl) in stats.field_len_totals.iter_mut().zip(old_doc.field_lens.iter()) {
+        *s = s.saturating_sub(fl);
+    }
+    for (s, &fl) in stats.field_len_totals.iter_mut().zip(new_doc.field_lens.iter()) {
+        *s = s.saturating_add(fl);
+    }
+
+    let doc_len_changed = old_doc.weighted_doc_len != new_doc.weighted_doc_len;
+    if doc_len_changed {
+        let lk = length_key(bucket);
+        let mut entries = match txn.get(db, &lk)?.map(std::borrow::Cow::into_owned) {
+            Some(raw) => decode_length_block(&raw)?,
+            None => Vec::new(),
+        };
+        match entries.binary_search_by_key(&offset, |&(o, _)| o) {
+            Ok(idx) => entries[idx].1 = new_doc.weighted_doc_len,
+            Err(idx) => entries.insert(idx, (offset, new_doc.weighted_doc_len)),
+        }
+        txn.put(db, &lk, &encode_length_block(&entries))?;
+    }
+
+    let mut i = 0usize;
+    let mut j = 0usize;
+    loop {
+        let cmp = match (old_doc.terms.get(i), new_doc.terms.get(j)) {
+            (Some((ot, _, _)), Some((nt, _, _))) => ot.cmp(nt),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => break,
+        };
+        match cmp {
+            Ordering::Less => {
+                let (term, old_wtf, _) = &old_doc.terms[i];
+                let posting = Posting { offset, weighted_tf: *old_wtf, weighted_doc_len: old_doc.weighted_doc_len };
+                remove_term_posting(txn, db, bucket, term, posting)?;
+                i += 1;
+            }
+            Ordering::Greater => {
+                let (term, new_wtf, new_fpos) = &new_doc.terms[j];
+                let posting = Posting { offset, weighted_tf: *new_wtf, weighted_doc_len: new_doc.weighted_doc_len };
+                insert_term_posting(txn, db, bucket, term, posting, new_fpos)?;
+                j += 1;
+            }
+            Ordering::Equal => {
+                let (term, old_wtf, old_fpos) = &old_doc.terms[i];
+                let (_, new_wtf, new_fpos) = &new_doc.terms[j];
+                let posting_changed = *old_wtf != *new_wtf || doc_len_changed;
+                let pos_changed = old_fpos != new_fpos;
+
+                if posting_changed {
+                    let bk = block_key(term, bucket);
+                    let mut blk = match txn.get(db, &bk)?.map(std::borrow::Cow::into_owned) {
+                        Some(raw) => PostingBlock::decode(&raw)?,
+                        None => {
+                            PostingBlock { max_weighted_tf: 0, min_weighted_doc_len: u64::MAX, postings: Vec::new() }
+                        }
+                    };
+                    let posting = Posting { offset, weighted_tf: *new_wtf, weighted_doc_len: new_doc.weighted_doc_len };
+                    match blk.postings.binary_search_by_key(&offset, |p| p.offset) {
+                        Ok(idx) => blk.postings[idx] = posting,
+                        Err(idx) => blk.postings.insert(idx, posting),
+                    }
+                    blk.recompute_bounds();
+                    txn.put(db, &bk, &blk.encode())?;
+
+                    let dk = dict_key(term);
+                    if let Some(raw) = txn.get(db, &dk)?.map(std::borrow::Cow::into_owned) {
+                        let mut entry = TermDictEntry::decode(&raw)?;
+                        let needs_recompute = (*new_wtf < *old_wtf && *old_wtf >= entry.max_weighted_tf)
+                            || (new_doc.weighted_doc_len > old_doc.weighted_doc_len
+                                && old_doc.weighted_doc_len <= entry.min_weighted_doc_len);
+                        let mut dict_dirty = false;
+                        if needs_recompute {
+                            let (mtf, mlen) = recompute_dict_bounds_from_blocks(txn, db, term)?;
+                            if entry.max_weighted_tf != mtf || entry.min_weighted_doc_len != mlen {
+                                entry.max_weighted_tf = mtf;
+                                entry.min_weighted_doc_len = mlen;
+                                dict_dirty = true;
+                            }
+                        } else {
+                            if *new_wtf > entry.max_weighted_tf {
+                                entry.max_weighted_tf = *new_wtf;
+                                dict_dirty = true;
+                            }
+                            if new_doc.weighted_doc_len < entry.min_weighted_doc_len {
+                                entry.min_weighted_doc_len = new_doc.weighted_doc_len;
+                                dict_dirty = true;
+                            }
+                        }
+                        if dict_dirty {
+                            txn.put(db, &dk, &entry.encode())?;
+                        }
+                    }
+                }
+
+                if pos_changed {
+                    let pk = pos_key(term, bucket);
+                    let mut pblk = match txn.get(db, &pk)?.map(std::borrow::Cow::into_owned) {
+                        Some(raw) => PosBlock::decode(&raw)?,
+                        None => PosBlock { entries: Vec::new() },
+                    };
+                    match pblk.entries.binary_search_by_key(&offset, |&(o, _)| o) {
+                        Ok(idx) => pblk.entries[idx].1 = new_fpos.clone(),
+                        Err(idx) => pblk.entries.insert(idx, (offset, new_fpos.clone())),
+                    }
+                    txn.put(db, &pk, &pblk.encode())?;
+                }
+
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+
+    txn.put(db, &doc_key(key), &new_doc.encode()?)?;
     Ok(())
 }
 
@@ -1106,7 +1240,6 @@ pub fn apply_delta<W: KvMut>(
     txn: &mut W,
     db: SubDbHandle,
     fields: &[(FieldId, u16)],
-    stem_lang: Option<&str>,
     key: EntityKey,
     _before: Option<&PackedRow>,
     after: Option<&PackedRow>,
@@ -1118,20 +1251,26 @@ pub fn apply_delta<W: KvMut>(
 
     let existing_doc = txn.get(db, &doc_key(key))?.map(std::borrow::Cow::into_owned);
     let new_doc = match after {
-        Some(r) => build_doc_from_row(r, fields, stem_lang)?,
+        Some(r) => build_doc_from_row(r, fields)?,
         None => None,
     };
 
-    if let Some(old_raw) = existing_doc {
-        let old_doc = StoredDoc::decode(&old_raw)?;
-        if new_doc.as_ref() == Some(&old_doc) {
-            return Ok(());
+    match (existing_doc, new_doc) {
+        (Some(old_raw), Some(doc)) => {
+            let old_doc = StoredDoc::decode(&old_raw)?;
+            if doc == old_doc {
+                return Ok(());
+            }
+            update_stored_doc_diff(txn, db, key, &old_doc, &doc, &mut stats)?;
         }
-        remove_stored_doc(txn, db, key, &old_doc, &mut stats)?;
-    }
-
-    if let Some(doc) = new_doc {
-        insert_stored_doc(txn, db, key, &doc, &mut stats)?;
+        (Some(old_raw), None) => {
+            let old_doc = StoredDoc::decode(&old_raw)?;
+            remove_stored_doc(txn, db, key, &old_doc, &mut stats)?;
+        }
+        (None, Some(doc)) => {
+            insert_stored_doc(txn, db, key, &doc, &mut stats)?;
+        }
+        (None, None) => return Ok(()),
     }
 
     if stats.doc_count == 0 {
@@ -1301,10 +1440,9 @@ pub fn rebuild_sorted<W: KvWrite>(
     dbs: &SystemDbs,
     type_id: TypeId,
     fields: &[(FieldId, u16)],
-    stem_lang: Option<&str>,
     db: SubDbHandle,
 ) -> Result<()> {
-    rebuild_sorted_with_spill_bytes(txn, dbs, type_id, fields, stem_lang, db, REBUILD_HIT_SPILL_BYTES)
+    rebuild_sorted_with_spill_bytes(txn, dbs, type_id, fields, db, REBUILD_HIT_SPILL_BYTES)
 }
 
 fn rebuild_sorted_with_spill_bytes<W: KvWrite>(
@@ -1312,7 +1450,6 @@ fn rebuild_sorted_with_spill_bytes<W: KvWrite>(
     dbs: &SystemDbs,
     type_id: TypeId,
     fields: &[(FieldId, u16)],
-    stem_lang: Option<&str>,
     db: SubDbHandle,
     spill_bytes: usize,
 ) -> Result<()> {
@@ -1341,7 +1478,7 @@ fn rebuild_sorted_with_spill_bytes<W: KvWrite>(
             if row.header.is_trashed() {
                 continue;
             }
-            let Some(doc) = build_doc_from_row(&row, fields, stem_lang)? else {
+            let Some(doc) = build_doc_from_row(&row, fields)? else {
                 continue;
             };
             let bucket = ek.0 >> BLOCK_SHIFT;
@@ -1568,8 +1705,7 @@ pub fn prefix_terms<R: KvRead>(
 /// and `"12"` at `rel_pos = 1`, followed by the next element at `rel_pos = 2`) and preserving
 /// oversized (`> MAX_TERM_BYTES`) words so phrases containing or ending on an unindexed long
 /// word never silently truncate and falsely match shorter prefixes.
-pub fn analyze_phrase(terms: &[String], stem_lang: Option<&str>) -> Vec<(String, u32)> {
-    let stemmer = stem_lang.and_then(stem_algorithm).map(Stemmer::create);
+pub fn analyze_phrase(terms: &[String]) -> Vec<(String, u32)> {
     let mut out = Vec::new();
     let mut base_pos = 0u32;
     for t in terms {
@@ -1593,11 +1729,7 @@ pub fn analyze_phrase(terms: &[String], stem_lang: Option<&str>) -> Vec<(String,
             }
         } else {
             for (idx, (lemma, pos, _byte_start, byte_end)) in words.iter().enumerate() {
-                let stemmed = match &stemmer {
-                    Some(s) => s.stem(lemma).into_owned(),
-                    None => lemma.clone(),
-                };
-                out.push((stemmed, base_pos.saturating_add(*pos)));
+                out.push((lemma.clone(), base_pos.saturating_add(*pos)));
                 if let Some((next_lemma, _, next_start, _)) = words.get(idx + 1)
                     && t.get(*byte_end..*next_start) == Some("-")
                     && lemma.chars().all(char::is_alphabetic)
@@ -2200,12 +2332,11 @@ pub fn search_bmw<R: KvRead>(
     txn: &R,
     db: SubDbHandle,
     query: &str,
-    stem_lang: Option<&str>,
     top_k: usize,
     require_all: bool,
     candidates: Option<&FxHashSet<EntityKey>>,
 ) -> Result<(Vec<TextHit>, BmwSearchStats)> {
-    search_bmw_with_prefix(txn, db, query, stem_lang, top_k, require_all, false, candidates)
+    search_bmw_with_prefix(txn, db, query, top_k, require_all, false, candidates)
 }
 
 /// Executes top-`k` BM25F search using Block-Max WAND with optional dictionary prefix expansion (`prefix: true`).
@@ -2214,13 +2345,12 @@ pub fn search_bmw_with_prefix<R: KvRead>(
     txn: &R,
     db: SubDbHandle,
     query: &str,
-    stem_lang: Option<&str>,
     top_k: usize,
     require_all: bool,
     prefix: bool,
     candidates: Option<&FxHashSet<EntityKey>>,
 ) -> Result<(Vec<TextHit>, BmwSearchStats)> {
-    search_bmw_full(txn, db, query, stem_lang, top_k, require_all, prefix, None, candidates)
+    search_bmw_full(txn, db, query, top_k, require_all, prefix, None, candidates)
 }
 
 /// Single-pass Block-Max WAND BM25F search supporting optional dictionary prefix expansion (`prefix: true`)
@@ -2230,7 +2360,6 @@ pub fn search_bmw_full<R: KvRead>(
     txn: &R,
     db: SubDbHandle,
     query: &str,
-    stem_lang: Option<&str>,
     top_k: usize,
     require_all: bool,
     prefix: bool,
@@ -2257,7 +2386,7 @@ pub fn search_bmw_full<R: KvRead>(
         _ => None,
     };
 
-    let (analyzed, had_oversized) = analyze_query_terms(query, stem_lang);
+    let (analyzed, had_oversized) = analyze_query_terms(query);
     if require_all && had_oversized {
         return Ok((Vec::new(), BmwSearchStats::default()));
     }
@@ -2503,7 +2632,6 @@ pub fn search_bmw_full<R: KvRead>(
 pub fn compute_highlights(
     row: &PackedRow,
     field_defs: &[(FieldId, &str)],
-    stem_lang: Option<&str>,
     query: &str,
     phrase: Option<&[String]>,
     prefix: bool,
@@ -2511,13 +2639,13 @@ pub fn compute_highlights(
 ) -> BTreeMap<String, Vec<(u32, usize, usize)>> {
     let mut query_terms: Vec<String> = Vec::new();
     let mut seen: FxHashSet<String> = FxHashSet::default();
-    for tok in analyze_text(query, stem_lang) {
+    for tok in analyze_text(query) {
         if seen.insert(tok.term.clone()) {
             query_terms.push(tok.term);
         }
     }
 
-    let phrase_terms: Vec<(String, u32)> = phrase.map(|terms| analyze_phrase(terms, stem_lang)).unwrap_or_default();
+    let phrase_terms: Vec<(String, u32)> = phrase.map(analyze_phrase).unwrap_or_default();
 
     if query_terms.is_empty() && phrase_terms.is_empty() {
         return BTreeMap::new();
@@ -2542,7 +2670,7 @@ pub fn compute_highlights(
 
         let mut field_spans: Vec<(u32, usize, usize)> = Vec::new();
         for (elem_idx, text) in elements {
-            let tokens = analyze_text(text, stem_lang);
+            let tokens = analyze_text(text);
             if tokens.is_empty() {
                 continue;
             }
@@ -2632,7 +2760,6 @@ pub fn search_exhaustive_reference<R: KvRead>(
     txn: &R,
     db: SubDbHandle,
     query: &str,
-    stem_lang: Option<&str>,
     top_k: usize,
     require_all: bool,
     candidates: Option<&FxHashSet<EntityKey>>,
@@ -2649,7 +2776,7 @@ pub fn search_exhaustive_reference<R: KvRead>(
     }
     let avgdl = (stats.total_weighted_len as f64 / stats.doc_count as f64).max(1.0);
 
-    let (analyzed, had_oversized) = analyze_query_terms(query, stem_lang);
+    let (analyzed, had_oversized) = analyze_query_terms(query);
     if require_all && had_oversized {
         return Ok(Vec::new());
     }
@@ -2865,15 +2992,15 @@ mod tests {
     fn analyze_phrase_preserves_words_longer_than_128_bytes() {
         let long_word = "a".repeat(MAX_TERM_BYTES + 10);
         let single_str = vec![format!("hello {long_word}")];
-        let terms = analyze_phrase(&single_str, None);
+        let terms = analyze_phrase(&single_str);
         assert_eq!(terms, vec![("hello".to_owned(), 0), (long_word.clone(), 1)]);
 
         let split_str = vec!["hello".to_owned(), long_word.clone()];
-        assert_eq!(analyze_phrase(&split_str, None), vec![("hello".to_owned(), 0), (long_word.clone(), 1)]);
+        assert_eq!(analyze_phrase(&split_str), vec![("hello".to_owned(), 0), (long_word.clone(), 1)]);
 
         let code_and_long = vec![format!("THR-12 {long_word}")];
         assert_eq!(
-            analyze_phrase(&code_and_long, None),
+            analyze_phrase(&code_and_long),
             vec![("thr".to_owned(), 0), ("thr-12".to_owned(), 0), ("12".to_owned(), 1), (long_word, 2)]
         );
     }
@@ -2906,14 +3033,14 @@ mod tests {
                 fields: BTreeMap::from([(FieldId(1), CanonicalValue::String(text))]),
                 extra: BTreeMap::new(),
             };
-            apply_delta(&mut rw, db, &fields, None, EntityKey(i), None, Some(&row)).unwrap();
+            apply_delta(&mut rw, db, &fields, EntityKey(i), None, Some(&row)).unwrap();
         }
         rw.commit().unwrap();
 
         let ro = store.begin_read().unwrap();
-        let (hits_abc, _) = search_bmw_full(&ro, db, "alpha beta gamma", None, 20, false, false, None, None).unwrap();
-        let (hits_cba, _) = search_bmw_full(&ro, db, "gamma beta alpha", None, 20, false, false, None, None).unwrap();
-        let (hits_bca, _) = search_bmw_full(&ro, db, "beta gamma alpha", None, 20, false, false, None, None).unwrap();
+        let (hits_abc, _) = search_bmw_full(&ro, db, "alpha beta gamma", 20, false, false, None, None).unwrap();
+        let (hits_cba, _) = search_bmw_full(&ro, db, "gamma beta alpha", 20, false, false, None, None).unwrap();
+        let (hits_bca, _) = search_bmw_full(&ro, db, "beta gamma alpha", 20, false, false, None, None).unwrap();
         assert!(!hits_abc.is_empty());
         let to_bits = |v: &[TextHit]| v.iter().map(|h| (h.key, h.score.to_bits())).collect::<Vec<_>>();
         assert_eq!(to_bits(&hits_abc), to_bits(&hits_cba), "permuted query terms must produce bit-identical scores");
@@ -2977,12 +3104,12 @@ mod tests {
                     if let Some(row) = read_packed_row(txn, &dbs, ek)?
                         && !row.header.is_trashed()
                     {
-                        apply_delta(txn, db_ref, &idx_fields, None, ek, None, Some(&row))?;
+                        apply_delta(txn, db_ref, &idx_fields, ek, None, Some(&row))?;
                     }
                 }
 
-                rebuild_sorted(txn, &dbs, td.id, &idx_fields, None, db_inmem)?;
-                rebuild_sorted_with_spill_bytes(txn, &dbs, td.id, &idx_fields, None, db_spill, 256)?;
+                rebuild_sorted(txn, &dbs, td.id, &idx_fields, db_inmem)?;
+                rebuild_sorted_with_spill_bytes(txn, &dbs, td.id, &idx_fields, db_spill, 256)?;
 
                 let dump = |sub: SubDbHandle| -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
                     let mut out = Vec::new();
@@ -3013,5 +3140,299 @@ mod tests {
         }
         let mut bad_iter = KvFileIter { reader: BrokenReader };
         assert!(matches!(bad_iter.next(), Some(Err(StorageError::Io(_)))));
+    }
+
+    #[test]
+    fn update_stored_doc_diff_matches_remove_plus_insert_and_skips_unchanged_terms() {
+        use elmdb_engine::{FieldId, PackedRow, RowHeader, TypeId};
+        use elmdb_sim::{SimKvConfig, SimKvStore};
+        use elmdb_storage::{DbFlags, KvStore, KvWrite};
+        use elmdb_wire::CanonicalValue;
+
+        // 1. Unsorted or duplicate terms in a corrupted `StoredDoc` must fail closed on decode.
+        let bad_unsorted = StoredDoc {
+            weighted_doc_len: 2,
+            field_lens: vec![2],
+            terms: vec![("zeta".into(), 1, vec![(0, vec![0])]), ("alpha".into(), 1, vec![(0, vec![1])])],
+        };
+        let raw_bad = bad_unsorted.encode().unwrap();
+        assert_eq!(StoredDoc::decode(&raw_bad).unwrap_err().code, ErrorCode::Corrupted);
+
+        let bad_dup = StoredDoc {
+            weighted_doc_len: 2,
+            field_lens: vec![2],
+            terms: vec![("alpha".into(), 1, vec![(0, vec![0])]), ("alpha".into(), 1, vec![(0, vec![1])])],
+        };
+        let raw_dup = bad_dup.encode().unwrap();
+        assert_eq!(StoredDoc::decode(&raw_dup).unwrap_err().code, ErrorCode::Corrupted);
+
+        // 2. Compare `apply_delta` (using `update_stored_doc_diff`) against naive
+        // `remove_stored_doc` + `insert_stored_doc` across every dict-bound & position transition.
+        let fields = [(FieldId(1), 1u16)];
+        let make_row = |id: &str, text: &str| PackedRow {
+            header: RowHeader::new(TypeId(1), 1, id.to_owned(), 1, 0, 0, 0),
+            fields: BTreeMap::from([(FieldId(1), CanonicalValue::String(text.to_owned()))]),
+            extra: BTreeMap::new(),
+        };
+        fn dump<R: KvRead>(txn: &R, sub: SubDbHandle) -> Vec<(Vec<u8>, Vec<u8>)> {
+            let mut out = Vec::new();
+            let mut cur = txn.cursor(sub).unwrap();
+            let mut step = cur.first().unwrap();
+            while let Some((k, v)) = step {
+                out.push((k.into_owned(), v.into_owned()));
+                step = cur.next().unwrap();
+            }
+            out
+        }
+
+        let store = SimKvStore::new(SimKvConfig::default());
+        let mut rw = store.begin_write().unwrap();
+        let db_diff = rw.open_subdb("diff", DbFlags::DEFAULT).unwrap();
+        let db_naive = rw.open_subdb("naive", DbFlags::DEFAULT).unwrap();
+
+        let apply_both = |txn: &mut <SimKvStore as KvStore>::RwTxn, ek: EntityKey, row: Option<&PackedRow>| {
+            // Diff path:
+            apply_delta(txn, db_diff, &fields, ek, None, row).unwrap();
+            // Naive path (explicit remove + insert):
+            let mut stats = match txn.get(db_naive, &[TAG_STATS]).unwrap() {
+                Some(raw) => TextStats::decode(&raw).unwrap(),
+                None => TextStats::empty(fields.len()),
+            };
+            if let Some(old_raw) = txn.get(db_naive, &doc_key(ek)).unwrap().map(std::borrow::Cow::into_owned) {
+                let old_doc = StoredDoc::decode(&old_raw).unwrap();
+                remove_stored_doc(txn, db_naive, ek, &old_doc, &mut stats).unwrap();
+            }
+            if let Some(r) = row
+                && let Some(new_doc) = build_doc_from_row(r, &fields).unwrap()
+            {
+                insert_stored_doc(txn, db_naive, ek, &new_doc, &mut stats).unwrap();
+            }
+            if stats.doc_count == 0 {
+                txn.del(db_naive, &[TAG_STATS]).unwrap();
+            } else {
+                txn.put(db_naive, &[TAG_STATS], &stats.encode()).unwrap();
+            }
+            assert_eq!(dump(txn, db_diff), dump(txn, db_naive), "diff diverged from naive on {ek:?}");
+        };
+
+        // Seed docs across 2 buckets (`ek = 1`, `ek = 2`, `ek = 130`).
+        apply_both(&mut rw, EntityKey(1), Some(&make_row("d1", "common common alpha beta gamma")));
+        apply_both(&mut rw, EntityKey(2), Some(&make_row("d2", "common beta delta")));
+        apply_both(&mut rw, EntityKey(130), Some(&make_row("d130", "common alpha alpha zeta")));
+
+        // Same-length 1-word swap (unchanged terms `common`, `beta`, `gamma` skipped completely).
+        apply_both(&mut rw, EntityKey(1), Some(&make_row("d1", "common common epsilon beta gamma")));
+        // Position-only swap (same length, same wtf, changed positions).
+        apply_both(&mut rw, EntityKey(1), Some(&make_row("d1", "common beta common epsilon gamma")));
+        // `wtf` increase on kept term (`common` 2 -> 3, new global max).
+        apply_both(&mut rw, EntityKey(1), Some(&make_row("d1", "common common common beta gamma")));
+        // `wtf` decrease from global max (`common` 3 -> 1) -> must recompute dict max_tf accurately.
+        apply_both(&mut rw, EntityKey(1), Some(&make_row("d1", "common beta gamma delta omega")));
+        // Shortest doc (`d2`, len=3) grows to len=6 -> must recompute dict min_len accurately.
+        apply_both(&mut rw, EntityKey(2), Some(&make_row("d2", "common beta delta one two three")));
+        // Non-shortest doc shrinks to become new shortest doc (`len=2`).
+        apply_both(&mut rw, EntityKey(1), Some(&make_row("d1", "common beta")));
+        // Delete back to empty text (falls through to remove).
+        apply_both(&mut rw, EntityKey(1), Some(&make_row("d1", "")));
+        // Re-insert from empty and then remove completely.
+        apply_both(&mut rw, EntityKey(1), Some(&make_row("d1", "common alpha")));
+        apply_both(&mut rw, EntityKey(1), None);
+        rw.commit().unwrap();
+
+        // 3. Exact `MAX_TERM_BYTES` boundary in `analyze_query_terms` (kills `<= -> <`).
+        let exact_max = "a".repeat(MAX_TERM_BYTES);
+        let (toks_ok, over_ok) = analyze_query_terms(&exact_max);
+        assert_eq!(toks_ok.len(), 1);
+        assert!(!over_ok);
+        let over_max = "a".repeat(MAX_TERM_BYTES + 1);
+        let (toks_over, over_flag) = analyze_query_terms(&over_max);
+        assert!(toks_over.is_empty());
+        assert!(over_flag);
+
+        // 4. Counting `KvMut` assertions killing every `needs_recompute`, `else` bound update,
+        //    and `remove_term_posting` recompute mutant without `--features op-counts`!
+        struct CountingTxn<'a, T> {
+            inner: &'a mut T,
+            gets: std::cell::Cell<usize>,
+            puts: std::cell::Cell<usize>,
+            dict_puts: std::cell::Cell<usize>,
+            cursors: std::cell::Cell<usize>,
+        }
+        impl<T: KvRead> KvRead for CountingTxn<'_, T> {
+            type Cursor<'a>
+                = T::Cursor<'a>
+            where
+                Self: 'a;
+            fn get(
+                &self,
+                db: SubDbHandle,
+                key: &[u8],
+            ) -> std::result::Result<Option<elmdb_storage::KvBytes<'_>>, StorageError> {
+                self.gets.set(self.gets.get() + 1);
+                self.inner.get(db, key)
+            }
+            fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
+                self.cursors.set(self.cursors.get() + 1);
+                self.inner.cursor(db)
+            }
+            fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
+                self.inner.entries(db)
+            }
+            fn open_subdb_existing(
+                &self,
+                name: &str,
+                flags: elmdb_storage::DbFlags,
+            ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+                self.inner.open_subdb_existing(name, flags)
+            }
+            fn txnid(&self) -> u64 {
+                self.inner.txnid()
+            }
+        }
+        impl<T: KvMut> KvMut for CountingTxn<'_, T> {
+            fn open_subdb(
+                &mut self,
+                name: &str,
+                flags: elmdb_storage::DbFlags,
+            ) -> std::result::Result<SubDbHandle, StorageError> {
+                self.inner.open_subdb(name, flags)
+            }
+            fn put(&mut self, db: SubDbHandle, key: &[u8], val: &[u8]) -> std::result::Result<(), StorageError> {
+                self.puts.set(self.puts.get() + 1);
+                if key.first() == Some(&TAG_DICT) {
+                    self.dict_puts.set(self.dict_puts.get() + 1);
+                }
+                self.inner.put(db, key, val)
+            }
+            fn put_no_overwrite(
+                &mut self,
+                db: SubDbHandle,
+                key: &[u8],
+                val: &[u8],
+            ) -> std::result::Result<bool, StorageError> {
+                self.inner.put_no_overwrite(db, key, val)
+            }
+            fn del(&mut self, db: SubDbHandle, key: &[u8]) -> std::result::Result<bool, StorageError> {
+                self.inner.del(db, key)
+            }
+            fn truncate(&mut self, db: SubDbHandle) -> std::result::Result<(), StorageError> {
+                self.inner.truncate(db)
+            }
+        }
+
+        let store_c = SimKvStore::new(SimKvConfig::default());
+        let mut rw_c = store_c.begin_write().unwrap();
+        let db_c = rw_c.open_subdb("count_txt", DbFlags::DEFAULT).unwrap();
+        // Seed d1 (len=4, min_len=4 for common/x1/y1, u1 unique to d1, common tf=1),
+        // d2 (len=7, common tf=5 = max_tf, x1/y1 tf=1),
+        // d3 (len=5, common tf=2, x1 tf=2, y1 tf=1).
+        apply_delta(&mut rw_c, db_c, &fields, EntityKey(1), None, Some(&make_row("d1", "common x1 y1 u1"))).unwrap();
+        apply_delta(
+            &mut rw_c,
+            db_c,
+            &fields,
+            EntityKey(2),
+            None,
+            Some(&make_row("d2", "common common common common common x1 y1")),
+        )
+        .unwrap();
+        apply_delta(&mut rw_c, db_c, &fields, EntityKey(3), None, Some(&make_row("d3", "common common x1 x1 y1")))
+            .unwrap();
+
+        let run_counted = |rw: &mut <SimKvStore as KvStore>::RwTxn, ek: EntityKey, row: Option<&PackedRow>| {
+            let mut c = CountingTxn {
+                inner: rw,
+                gets: std::cell::Cell::new(0),
+                puts: std::cell::Cell::new(0),
+                dict_puts: std::cell::Cell::new(0),
+                cursors: std::cell::Cell::new(0),
+            };
+            apply_delta(&mut c, db_c, &fields, ek, None, row).unwrap();
+            (c.gets.get(), c.puts.get(), c.dict_puts.get(), c.cursors.get())
+        };
+
+        // 4a. Non-max tf decrease (`d3` common tf 2->1, max is 5; len 5 stays 5 > min 4): 0 cursors, 0 dict_puts on common!
+        let (_, _, dp, cur) = run_counted(&mut rw_c, EntityKey(3), Some(&make_row("d3", "common b1 x1 x1 y1")));
+        assert_eq!(cur, 0, "non-max tf decrease must not rescan blocks");
+        assert_eq!(dp, 1, "only added term b1 writes dict; kept common must not write dict");
+
+        // 4b. Non-min doc grows (`d3` len 5->6 > min 4 for common/x1/y1; remove b1 -> add y1 & a4): 0 cursors!
+        let (_, _, dp, cur) = run_counted(&mut rw_c, EntityKey(3), Some(&make_row("d3", "common x1 x1 y1 y1 a4")));
+        assert_eq!(cur, 0, "non-min len increase must not rescan blocks");
+        assert_eq!(dp, 2, "only new term a4 and new-max y1 write dict; common & x1 must not rewrite dict");
+
+        // 4c. Equal-max kept update (`d2` has max tf=5, grows len 7->8 > min 4 keeping common tf=5): 0 cursors!
+        let (_, _, dp, cur) =
+            run_counted(&mut rw_c, EntityKey(2), Some(&make_row("d2", "common common common common common x1 y1 z3")));
+        assert_eq!(cur, 0, "kept max_tf without tf drop must not rescan blocks");
+        assert_eq!(dp, 1, "only new term z3 writes dict");
+
+        // 4d. Equal-min kept update (`d1` has min len=4, keeps len=4 while raising common tf 1->2 < max 5 and dropping unique u1): 0 cursors, 0 dict_puts!
+        let (_, _, dp, cur) = run_counted(&mut rw_c, EntityKey(1), Some(&make_row("d1", "common common x1 y1")));
+        assert_eq!(cur, 0, "kept min_len without len increase must not rescan blocks");
+        assert_eq!(dp, 0, "kept common below max_tf must not write dict");
+
+        // 4e. Removing non-max, non-min doc (`d3` has common=1 < max 5, len=5 > min 4, plus unique p1..p4): 0 cursors!
+        apply_delta(&mut rw_c, db_c, &fields, EntityKey(3), None, Some(&make_row("d3", "common p1 p2 p3 p4"))).unwrap();
+        let (_, _, _, cur) = run_counted(&mut rw_c, EntityKey(3), None);
+        assert_eq!(cur, 0, "removing non-extreme doc must not rescan blocks");
+
+        // 4f. Defensive `>=` / `<=` healing when a dict entry has stale under-estimated max_tf / over-estimated min_len
+        //     (kills `>= -> ==` and `<= -> ==` in both `update_stored_doc_diff` and `remove_term_posting`).
+        let dk = dict_key("common");
+        let mut stale = TermDictEntry::decode(&rw_c.get(db_c, &dk).unwrap().unwrap()).unwrap();
+        stale.max_weighted_tf = 4; // lower than d2's actual tf=5!
+        rw_c.put(db_c, &dk, &stale.encode()).unwrap();
+        // Drop d2 common tf 5->4 (old_wtf=5 > stale 4): `old_wtf >= entry.max_weighted_tf` triggers recompute and heals to 4.
+        let (_, _, _, cur) =
+            run_counted(&mut rw_c, EntityKey(2), Some(&make_row("d2", "common common common common x1 y1 z3 z4")));
+        assert!(cur >= 1, "stale max_tf < old_wtf must trigger recompute");
+
+        let mut stale2 = TermDictEntry::decode(&rw_c.get(db_c, &dk).unwrap().unwrap()).unwrap();
+        stale2.min_weighted_doc_len = 5; // higher than d1's actual len=4!
+        rw_c.put(db_c, &dk, &stale2.encode()).unwrap();
+        // Grow d1 len 4->5 (old_len=4 < stale 5): `old_len <= entry.min_weighted_doc_len` triggers recompute!
+        let (_, _, _, cur) = run_counted(&mut rw_c, EntityKey(1), Some(&make_row("d1", "common common x1 y1 x2")));
+        assert!(cur >= 1, "stale min_len > old_len must trigger recompute");
+
+        // Also exercise `remove_term_posting` exact-equality (`>= -> >`, `<= -> <`) and defensive stale (`>= -> ==`, `<= -> ==`).
+        // Exact `weighted_tf == max_weighted_tf` with `weighted_doc_len > min_weighted_doc_len` (kills `>= -> >`):
+        apply_delta(
+            &mut rw_c,
+            db_c,
+            &fields,
+            EntityKey(5),
+            None,
+            Some(&make_row("d5", "common common common common w1 w2 w3 w4")),
+        )
+        .unwrap();
+        let (_, _, _, cur) = run_counted(&mut rw_c, EntityKey(5), None);
+        assert!(cur >= 1, "remove_term_posting exact max_tf match must trigger recompute");
+
+        // Exact `weighted_doc_len == min_weighted_doc_len` with `weighted_tf < max_weighted_tf` (kills `<= -> <`):
+        apply_delta(&mut rw_c, db_c, &fields, EntityKey(6), None, Some(&make_row("d6", "common r1 r2 r3 r4"))).unwrap();
+        let (_, _, _, cur) = run_counted(&mut rw_c, EntityKey(6), None);
+        assert!(cur >= 1, "remove_term_posting exact min_len match must trigger recompute");
+
+        // Stale `max_weighted_tf < posting.weighted_tf` (kills `>= -> ==`):
+        let mut stale3 = TermDictEntry::decode(&rw_c.get(db_c, &dk).unwrap().unwrap()).unwrap();
+        stale3.max_weighted_tf = 1; // lower than d2's tf=4!
+        stale3.min_weighted_doc_len = 1; // strictly lower than d2's len=8 so RHS is false!
+        rw_c.put(db_c, &dk, &stale3.encode()).unwrap();
+        let (_, _, _, cur) = run_counted(&mut rw_c, EntityKey(2), None);
+        assert!(cur >= 1, "remove_term_posting stale max_tf < old_wtf must trigger recompute");
+        assert_eq!(TermDictEntry::decode(&rw_c.get(db_c, &dk).unwrap().unwrap()).unwrap().max_weighted_tf, 2);
+
+        // Stale `min_weighted_doc_len > posting.weighted_doc_len` (kills `<= -> ==`):
+        apply_delta(&mut rw_c, db_c, &fields, EntityKey(4), None, Some(&make_row("d4", "common q1 q2 q3 q4 q5")))
+            .unwrap();
+        let mut stale4 = TermDictEntry::decode(&rw_c.get(db_c, &dk).unwrap().unwrap()).unwrap();
+        stale4.max_weighted_tf = 10; // strictly higher than d1's tf=2 so LHS is false!
+        stale4.min_weighted_doc_len = 6; // strictly higher than d1's actual len=5!
+        rw_c.put(db_c, &dk, &stale4.encode()).unwrap();
+        let (_, _, _, cur) = run_counted(&mut rw_c, EntityKey(1), None);
+        assert!(cur >= 1, "remove_term_posting stale min_len > old_len must trigger recompute");
+        assert_eq!(TermDictEntry::decode(&rw_c.get(db_c, &dk).unwrap().unwrap()).unwrap().min_weighted_doc_len, 6);
+        rw_c.commit().unwrap();
     }
 }

@@ -3020,11 +3020,11 @@ impl KvRead for HardwoodDirectReadTxn<'_> {
 
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
         let (tree, flags) = match self {
-            Self::Snap(s, _) => {
-                let (tree, flags) = s.resolve_arc(db)?;
-                (tree.to_vec(), flags)
+            Self::Snap(s, _) => s.resolve_arc(db)?,
+            Self::Actor(a) => {
+                let (t, f) = a.ro_queue.call(|reply| RoCmd::ResolveSubDb { db, reply })??;
+                (Arc::new(t), f)
             }
-            Self::Actor(a) => a.ro_queue.call(|reply| RoCmd::ResolveSubDb { db, reply })??,
         };
         Ok(HardwoodCursor::new(self, tree, flags))
     }
@@ -3238,7 +3238,7 @@ impl KvRead for HardwoodActorReadTxn {
 
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
         let (tree, flags) = self.ro_queue.call(|reply| RoCmd::ResolveSubDb { db, reply })??;
-        Ok(HardwoodCursor::new(self, tree, flags))
+        Ok(HardwoodCursor::new(self, Arc::new(tree), flags))
     }
 
     fn entries(&self, db: SubDbHandle) -> Result<u64, StorageError> {
@@ -3470,7 +3470,7 @@ impl KvRead for HardwoodActorWriteTxn {
 
     fn cursor(&self, db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
         let (tree, flags) = self.unit_queue.call(|reply| WriteCmd::ResolveSubDb { db, reply })??;
-        Ok(HardwoodCursor::new(self, tree, flags))
+        Ok(HardwoodCursor::new(self, Arc::new(tree), flags))
     }
 
     fn entries(&self, db: SubDbHandle) -> Result<u64, StorageError> {

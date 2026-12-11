@@ -37,7 +37,6 @@ charabia.workspace = true
 finl_unicode.workspace = true
 leiden-rs.workspace = true
 libm.workspace = true
-rust-stemmers.workspace = true
 unicode-normalization.workspace = true
 whatlang.workspace = true
 icu_collator.workspace = true

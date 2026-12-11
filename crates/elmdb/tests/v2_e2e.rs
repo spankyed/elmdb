@@ -159,7 +159,7 @@ fn full_v2_e2e_lifecycle_queries_watches_hooks_backup_dump_load() {
                 limit: None,
             },
         ],
-        terminal: Some(QueryTerminal::Rows { fields: None }),
+        terminal: Some(QueryTerminal::Rows { fields: None, preview_fields: Default::default() }),
         explain: true,
     };
     let ans = db.execute_query_spec(&q_all, ExecBudgets::default()).unwrap();
@@ -4178,7 +4178,7 @@ fn stack2_unified_resolve_field_oracle_and_lossless_dump_load_entity_keys_hwm_ar
                 &QuerySpec {
                     source: QuerySource::Type { type_name: "Doc".into(), include_trashed: false },
                     steps: vec![],
-                    terminal: Some(QueryTerminal::Rows { fields: None }),
+                    terminal: Some(QueryTerminal::Rows { fields: None, preview_fields: Default::default() }),
                     explain: false,
                 },
                 ExecBudgets::default(),
@@ -4194,7 +4194,10 @@ fn stack2_unified_resolve_field_oracle_and_lossless_dump_load_entity_keys_hwm_ar
                 &QuerySpec {
                     source: QuerySource::Type { type_name: "Doc".into(), include_trashed: false },
                     steps: vec![],
-                    terminal: Some(QueryTerminal::Rows { fields: Some(vec!["title".into()]) }),
+                    terminal: Some(QueryTerminal::Rows {
+                        fields: Some(vec!["title".into()]),
+                        preview_fields: Default::default(),
+                    }),
                     explain: false,
                 },
                 ExecBudgets::default(),
@@ -4331,7 +4334,7 @@ fn stack2_unified_resolve_field_oracle_and_lossless_dump_load_entity_keys_hwm_ar
                 &QuerySpec {
                     source: QuerySource::Type { type_name: "Rec".into(), include_trashed: false },
                     steps: vec![],
-                    terminal: Some(QueryTerminal::Rows { fields: None }),
+                    terminal: Some(QueryTerminal::Rows { fields: None, preview_fields: Default::default() }),
                     explain: false,
                 },
                 ExecBudgets::default(),
@@ -5491,7 +5494,7 @@ fn stack4_group_commit_hook_isolation_proactive_growth_cross_db_write_and_canoni
             steps: vec![QueryStep::Filter {
                 expr: QueryFilter::Eq { field: "dyn".into(), value: serde_json::Value::Null },
             }],
-            terminal: Some(QueryTerminal::Rows { fields: None }),
+            terminal: Some(QueryTerminal::Rows { fields: None, preview_fields: Default::default() }),
             explain: false,
         },
         literals: vec![ts_val.clone()],

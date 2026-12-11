@@ -590,8 +590,7 @@ fn hardwood_runs_engine_all_five_projections_vec_and_query_e2e() {
                 value::apply_delta(tx, &dbs, status_spec, ek, None, Some(&row)).unwrap();
                 value::apply_delta(tx, &dbs, prio_spec, ek, None, Some(&row)).unwrap();
                 order::apply_delta(tx, ord_db, &coll, F_TITLE, true, ek, None, Some(&row)).unwrap();
-                text::apply_delta(tx, fts_db, &[(F_TITLE, 2), (F_BODY, 1)], Some("english"), ek, None, Some(&row))
-                    .unwrap();
+                text::apply_delta(tx, fts_db, &[(F_TITLE, 2), (F_BODY, 1)], ek, None, Some(&row)).unwrap();
                 trigram::apply_delta(tx, tri_db, &[F_TITLE], ek, None, Some(&row)).unwrap();
                 set_entity_embeddings_in_txn(tx, &dbs, vec_def, vec_db, ek, &[t.emb.to_vec()]).unwrap();
             }

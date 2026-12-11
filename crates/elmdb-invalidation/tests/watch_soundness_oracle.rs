@@ -213,7 +213,7 @@ fn randomized_watch_soundness_oracle_zero_false_negatives() {
                         },
                     ]),
                 }),
-                terminal: TerminalSpec::Rows { fields: Some(score_mask.clone()) },
+                terminal: TerminalSpec::Rows { fields: Some(score_mask.clone()), preview_fields: Default::default() },
             }),
             // 3. ICU Order index + Limit(4)
             LogicalPlan::new(LogicalNode::Terminal {
@@ -259,7 +259,7 @@ fn randomized_watch_soundness_oracle_zero_false_negatives() {
                     after: None,
                     limit: Some(3),
                 }),
-                terminal: TerminalSpec::Rows { fields: Some(score_mask.clone()) },
+                terminal: TerminalSpec::Rows { fields: Some(score_mask.clone()), preview_fields: Default::default() },
             }),
             // 8. Value index Order Desc on string `cat` + Limit(4) + unprojected Rows (TAG_LONG + Null + non-order fields)
             LogicalPlan::new(LogicalNode::Terminal {
@@ -269,7 +269,7 @@ fn randomized_watch_soundness_oracle_zero_false_negatives() {
                     after: None,
                     limit: Some(4),
                 }),
-                terminal: TerminalSpec::Rows { fields: None },
+                terminal: TerminalSpec::Rows { fields: None, preview_fields: Default::default() },
             }),
         ];
 

@@ -1354,7 +1354,7 @@ fn materialize_hits<R: KvRead>(
         for &(index_id, query, _, prefix) in bm25_specs {
             if prefix && let Some(db) = ctx.open_index_ro(index_id)? {
                 let mut set = FxHashSet::default();
-                for tok in text::analyze_text(query, None) {
+                for tok in text::analyze_text(query) {
                     for (term, _) in text::expanded_prefix_terms(ctx.txn, db, &tok.term)? {
                         set.insert(term);
                     }
@@ -1422,7 +1422,7 @@ fn materialize_hits<R: KvRead>(
                         .filter_map(|&(fid, _)| tdef.field_by_id(fid).map(|f| (fid, f.name.as_str())))
                         .collect();
                     let expanded = expanded_prefix_sets.get(spec_idx).and_then(Option::as_ref);
-                    let computed = text::compute_highlights(row, &field_defs, None, query, phrase, prefix, expanded);
+                    let computed = text::compute_highlights(row, &field_defs, query, phrase, prefix, expanded);
                     for (fname, spans) in computed {
                         let entry = hl_map.entry(fname).or_default();
                         if entry.is_empty() {
@@ -1835,14 +1835,25 @@ fn index_is_covering(def: &IndexDef) -> bool {
     matches!(&def.kind, IndexKind::Value { include, .. } if !include.is_empty())
 }
 
-/// Attempts to serve `TerminalSpec::Rows { fields }` via a covering `Value` index scan, decoding
-/// requested key fields from `TAG_MAIN` keys and non-key `INCLUDE` fields from inline-capped
-/// (`<= 900 B`) `TAG_MAIN` covering values, fetching from primary `dbs.entities` ONLY for
-/// individual rows whose requested field was marked `Deferred` (`ReadFromPrimary`).
+fn apply_preview_truncation(val: &mut CanonicalValue, fid: FieldId, preview_fields: &BTreeMap<FieldId, u16>) {
+    if let Some(&max_bytes) = preview_fields.get(&fid)
+        && let CanonicalValue::String(s) = val
+    {
+        let prefix_len = elmdb_projections::truncate_utf8_prefix(s, max_bytes as usize).len();
+        s.truncate(prefix_len);
+    }
+}
+
+/// Attempts to serve `TerminalSpec::Rows { fields, preview_fields }` via a covering `Value` index
+/// scan, decoding requested key fields from `TAG_MAIN` keys and non-key `INCLUDE` fields from
+/// inline-capped (`<= 900 B`) `TAG_MAIN` covering values, fetching from primary `dbs.entities` ONLY
+/// for individual rows whose requested field was marked `Deferred` (`ReadFromPrimary`) or whose
+/// preview was insufficient for `preview_fields`.
 fn try_covering_rows<R: KvRead>(
     ctx: &mut ExecCtx<'_, R>,
     input: &LogicalNode,
     fields: Option<&FieldMask>,
+    preview_fields: &BTreeMap<FieldId, u16>,
 ) -> Result<Option<Vec<ProjectedRow>>> {
     if ctx.force_unoptimized {
         return Ok(None);
@@ -1952,11 +1963,14 @@ fn try_covering_rows<R: KvRead>(
     // covers the requested fields, otherwise scan all ready `Value` indexes (key + `include` columns)
     // BEFORE opening the sub-DB or probing aux spillover partitions.
     let mut defer_topk_record = false;
-    let (index_id, db, index_name, col_plan, include_len, order_col_spec, byte_range) = if !conjuncts.is_empty() {
+    let (index_id, db, index_name, col_plan, include_len, idx_preview, order_col_spec, byte_range) = if !conjuncts
+        .is_empty()
+    {
         struct BestCompoundCovering {
             score: crate::optimizer::CompoundMatchScore,
             store_ext_id: bool,
             include_len: usize,
+            preview_field: Option<(FieldId, u16)>,
             matched: CompoundIndexMatch,
             plan: CoveringColPlan,
         }
@@ -1966,7 +1980,8 @@ fn try_covering_rows<R: KvRead>(
                 if def.type_id != type_id {
                     return None;
                 }
-                let IndexKind::Value { fields: idx_fields, store_ext_id, include, .. } = &def.kind else {
+                let IndexKind::Value { fields: idx_fields, store_ext_id, include, preview_field, .. } = &def.kind
+                else {
                     return None;
                 };
                 let plan = build_col_plan(idx_fields, include)?;
@@ -1978,6 +1993,7 @@ fn try_covering_rows<R: KvRead>(
                     score,
                     store_ext_id: *store_ext_id,
                     include_len: include.len(),
+                    preview_field: *preview_field,
                     matched: m,
                     plan,
                 })
@@ -1994,7 +2010,8 @@ fn try_covering_rows<R: KvRead>(
                 if def.type_id != type_id {
                     continue;
                 }
-                let IndexKind::Value { fields: idx_fields, store_ext_id, include, .. } = &def.kind else {
+                let IndexKind::Value { fields: idx_fields, store_ext_id, include, preview_field, .. } = &def.kind
+                else {
                     continue;
                 };
                 let Some(plan) = build_col_plan(idx_fields, include) else {
@@ -2018,6 +2035,7 @@ fn try_covering_rows<R: KvRead>(
                         score,
                         store_ext_id: *store_ext_id,
                         include_len: inc_len,
+                        preview_field: *preview_field,
                         matched: m,
                         plan,
                     });
@@ -2025,7 +2043,7 @@ fn try_covering_rows<R: KvRead>(
             }
             best
         };
-        let Some(BestCompoundCovering { matched: m, plan: col_plan, include_len, .. }) = chosen else {
+        let Some(BestCompoundCovering { matched: m, plan: col_plan, include_len, preview_field, .. }) = chosen else {
             return Ok(None);
         };
         let Some(db) = ctx.open_index_ro(m.index_id)? else {
@@ -2039,36 +2057,51 @@ fn try_covering_rows<R: KvRead>(
             let hint = field_decode_hint(&tdef.field_by_id(of)?.kind)?;
             Some((col_idx, hint))
         });
-        (m.index_id, db, m.index_name, col_plan, include_len, order_col_spec, m.byte_range)
+        (m.index_id, db, m.index_name, col_plan, include_len, preview_field, order_col_spec, m.byte_range)
     } else if let Some(of) = order_field {
+        struct BestSingleCovering<'a> {
+            idx: &'a IndexDef,
+            plan: CoveringColPlan,
+            store_ext_id: bool,
+            include_len: usize,
+            preview_field: Option<(FieldId, u16)>,
+        }
         let cached_idx = ctx.cached_strategy.and_then(|s| match &s.order_plan {
             Some(OrderPlan::ValueIndexScan(index_id) | OrderPlan::ValueKeyset(index_id)) => {
                 let idx = ctx.schema.index_by_id(*index_id)?;
                 if idx.type_id != type_id {
                     return None;
                 }
-                let IndexKind::Value { fields: idx_fields, store_ext_id, include, .. } = &idx.kind else {
+                let IndexKind::Value { fields: idx_fields, store_ext_id, include, preview_field, .. } = &idx.kind
+                else {
                     return None;
                 };
                 if idx_fields.as_slice() != [of] {
                     return None;
                 }
                 let plan = build_col_plan(idx_fields, include)?;
-                Some((idx, plan, *store_ext_id, include.len()))
+                Some(BestSingleCovering {
+                    idx,
+                    plan,
+                    store_ext_id: *store_ext_id,
+                    include_len: include.len(),
+                    preview_field: *preview_field,
+                })
             }
             _ => None,
         });
-        let chosen: Option<(&IndexDef, CoveringColPlan, bool, usize)> = if let Some(c) = cached_idx
-            && ctx.is_index_ready(c.0.id)?
+        let chosen: Option<BestSingleCovering<'_>> = if let Some(c) = cached_idx
+            && ctx.is_index_ready(c.idx.id)?
         {
             Some(c)
         } else {
-            let mut best: Option<(&IndexDef, CoveringColPlan, bool, usize)> = None;
+            let mut best: Option<BestSingleCovering<'_>> = None;
             for idx in &ctx.schema.indexes {
                 if idx.type_id != type_id {
                     continue;
                 }
-                let IndexKind::Value { fields: idx_fields, store_ext_id, include, .. } = &idx.kind else {
+                let IndexKind::Value { fields: idx_fields, store_ext_id, include, preview_field, .. } = &idx.kind
+                else {
                     continue;
                 };
                 if idx_fields.as_slice() != [of] {
@@ -2081,15 +2114,21 @@ fn try_covering_rows<R: KvRead>(
                     continue;
                 }
                 let inc_len = include.len();
-                if best.as_ref().is_none_or(|(_, _, prev_ext, prev_inc)| {
-                    (*store_ext_id, std::cmp::Reverse(inc_len)) > (*prev_ext, std::cmp::Reverse(*prev_inc))
+                if best.as_ref().is_none_or(|b| {
+                    (*store_ext_id, std::cmp::Reverse(inc_len)) > (b.store_ext_id, std::cmp::Reverse(b.include_len))
                 }) {
-                    best = Some((idx, plan, *store_ext_id, inc_len));
+                    best = Some(BestSingleCovering {
+                        idx,
+                        plan,
+                        store_ext_id: *store_ext_id,
+                        include_len: inc_len,
+                        preview_field: *preview_field,
+                    });
                 }
             }
             best
         };
-        let Some((idx, col_plan, _, include_len)) = chosen else {
+        let Some(BestSingleCovering { idx, plan: col_plan, include_len, preview_field, .. }) = chosen else {
             return Ok(None);
         };
         let Some(db) = ctx.open_index_ro(idx.id)? else {
@@ -2108,7 +2147,16 @@ fn try_covering_rows<R: KvRead>(
             defer_topk_record = true;
         }
         let order_col_spec = tdef.field_by_id(of).and_then(|fd| field_decode_hint(&fd.kind)).map(|hint| (0usize, hint));
-        (idx.id, db, idx.name.clone(), col_plan, include_len, order_col_spec, Some((vec![0x01], vec![0x02])))
+        (
+            idx.id,
+            db,
+            idx.name.clone(),
+            col_plan,
+            include_len,
+            preview_field,
+            order_col_spec,
+            Some((vec![0x01], vec![0x02])),
+        )
     } else {
         return Ok(None);
     };
@@ -2144,6 +2192,12 @@ fn try_covering_rows<R: KvRead>(
     if offset > 0 {
         cur.skip_offset(ctx.txn, db, offset)?;
     }
+    let mut wanted_slots = vec![false; include_len];
+    for &(_, src) in &col_plan {
+        if let CoveringColSource::Include { inc_idx } = src {
+            wanted_slots[inc_idx] = true;
+        }
+    }
     let mut chunk: Vec<(EntityKey, Vec<u8>, Vec<u8>)> = Vec::with_capacity(BATCH_SIZE);
     let mut rows = Vec::new();
     let mut deferred_fetches: Vec<(EntityKey, usize, FieldMask, bool)> = Vec::new();
@@ -2165,20 +2219,20 @@ fn try_covering_rows<R: KvRead>(
             } else if let Some(fm) = fields {
                 ctx.recorder.record_point_entity(ek, fm);
             }
-            let (ext_id, row_type_id, trashed, has_extra, decoded_inc) = if include_len > 0 {
-                let dec = value::decode_covering_value(&raw_val, include_len)?;
-                (dec.ext_id, type_id, false, dec.has_extra, Some(dec.fields))
+            let (ext_id, row_type_id, trashed, has_extra, preview_trimmed, mut decoded_inc) = if include_len > 0 {
+                let dec = value::decode_covering_value_projected(&raw_val, include_len, &wanted_slots)?;
+                (dec.ext_id, type_id, false, dec.has_extra, dec.preview_trimmed, Some(dec.fields))
             } else if !raw_val.is_empty() {
                 let ext = std::str::from_utf8(&raw_val)
                     .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid utf8 in value index ext_id"))?
                     .to_owned();
-                (ext, type_id, false, false, None)
+                (ext, type_id, false, false, false, None)
             } else {
                 let Some(hdr) = ctx.read_header_uncached(ek)? else {
                     continue;
                 };
                 let trashed = hdr.is_trashed();
-                (hdr.ext_id, hdr.type_id, trashed, false, None)
+                (hdr.ext_id, hdr.type_id, trashed, false, false, None)
             };
             ctx.explain.rows_scanned += 1;
             let mut proj_fields = BTreeMap::new();
@@ -2186,19 +2240,41 @@ fn try_covering_rows<R: KvRead>(
             for &(fid, src) in &col_plan {
                 match src {
                     CoveringColSource::Key { col_idx, hint } => {
-                        if let Some(val) = value::decode_compound_column(&payload, col_idx, hint)? {
+                        if let Some(mut val) = value::decode_compound_column(&payload, col_idx, hint)? {
+                            apply_preview_truncation(&mut val, fid, preview_fields);
                             proj_fields.insert(fid, val);
                         }
                     }
                     CoveringColSource::Include { inc_idx } => {
-                        if let Some(ref inc_vals) = decoded_inc {
-                            match &inc_vals[inc_idx] {
+                        if let Some(ref mut inc_vals) = decoded_inc {
+                            match std::mem::replace(
+                                &mut inc_vals[inc_idx],
+                                elmdb_projections::CoveringFieldValue::Absent,
+                            ) {
                                 elmdb_projections::CoveringFieldValue::Absent => {}
-                                elmdb_projections::CoveringFieldValue::Inline(v) => {
-                                    proj_fields.insert(fid, v.clone());
+                                elmdb_projections::CoveringFieldValue::Inline(mut v) => {
+                                    apply_preview_truncation(&mut v, fid, preview_fields);
+                                    proj_fields.insert(fid, v);
                                 }
-                                elmdb_projections::CoveringFieldValue::Deferred
-                                | elmdb_projections::CoveringFieldValue::DeferredWithPreview(_) => {
+                                elmdb_projections::CoveringFieldValue::DeferredWithPreview(mut p) => {
+                                    if let Some(&req_max_b) = preview_fields.get(&fid) {
+                                        let can_serve_preview = p.len() >= req_max_b as usize
+                                            || (!preview_trimmed
+                                                && idx_preview
+                                                    .is_some_and(|(pf, idx_max)| pf == fid && idx_max >= req_max_b));
+                                        if can_serve_preview {
+                                            let prefix_len =
+                                                elmdb_projections::truncate_utf8_prefix(&p, req_max_b as usize).len();
+                                            p.truncate(prefix_len);
+                                            proj_fields.insert(fid, CanonicalValue::String(p));
+                                        } else {
+                                            deferred_mask.insert(fid);
+                                        }
+                                    } else {
+                                        deferred_mask.insert(fid);
+                                    }
+                                }
+                                elmdb_projections::CoveringFieldValue::Deferred => {
                                     deferred_mask.insert(fid);
                                 }
                             }
@@ -2237,8 +2313,9 @@ fn try_covering_rows<R: KvRead>(
                             format!("covering index references missing primary entity {}", ek.0),
                         )
                     })?;
-                    for (fid, val) in full.fields {
+                    for (fid, mut val) in full.fields {
                         if dmask.contains(fid) {
+                            apply_preview_truncation(&mut val, fid, preview_fields);
                             extra_bytes = extra_bytes.saturating_add(16 + estimate_value_bytes(&val));
                             rows[row_idx].fields.insert(fid, val);
                         }
@@ -2255,7 +2332,8 @@ fn try_covering_rows<R: KvRead>(
                                 format!("covering index references missing primary entity {}", ek.0),
                             )
                         })?;
-                    for (fid, val) in partial.fields {
+                    for (fid, mut val) in partial.fields {
+                        apply_preview_truncation(&mut val, fid, preview_fields);
                         extra_bytes = extra_bytes.saturating_add(16 + estimate_value_bytes(&val));
                         rows[row_idx].fields.insert(fid, val);
                     }
@@ -2267,7 +2345,9 @@ fn try_covering_rows<R: KvRead>(
         }
     }
     if let (Some(of), Some(last)) = (order_field, rows.last()) {
-        if let Some(val) = last.fields.get(&of) {
+        if !preview_fields.contains_key(&of)
+            && let Some(val) = last.fields.get(&of)
+        {
             ctx.last_cursor_field_value = Some((last.key, of, val.clone()));
         } else if let Some((col_idx, hint)) = order_col_spec
             && let Some((last_ek, payload)) = cur.last_entry()
@@ -2283,10 +2363,7 @@ fn try_covering_rows<R: KvRead>(
         {
             let boundary_val = match &ctx.last_cursor_field_value {
                 Some((k, f, v)) if *k == last.key && *f == of => v.clone(),
-                _ => match last.fields.get(&of) {
-                    Some(v) => v.clone(),
-                    None => ctx.read_field(last.key, of)?.flatten().unwrap_or(CanonicalValue::Null),
-                },
+                _ => ctx.read_field(last.key, of)?.flatten().unwrap_or(CanonicalValue::Null),
             };
             ctx.recorder.record_topk_watermark(type_id, of, dir, &boundary_val, last.key);
         } else {
@@ -2380,8 +2457,8 @@ fn eval_terminal<R: KvRead>(
             ctx.explain.rows_returned = hits.len() as u64;
             Ok(QueryResult::Hits(hits))
         }
-        TerminalSpec::Rows { fields } => {
-            if let Some(rows) = try_covering_rows(ctx, input, fields.as_ref())? {
+        TerminalSpec::Rows { fields, preview_fields } => {
+            if let Some(rows) = try_covering_rows(ctx, input, fields.as_ref(), preview_fields)? {
                 ctx.last_emitted_pair = rows.last().map(|r| (r.key, 0.0));
                 ctx.explain.rows_returned = rows.len() as u64;
                 return Ok(QueryResult::Rows(rows));
@@ -2477,10 +2554,8 @@ fn eval_terminal<R: KvRead>(
                         None => ctx.recorder.record_point_entity_all_fields(ek),
                     }
                     if let Some(row) = row_opt {
-                        let proj_fields = row.fields;
+                        let mut proj_fields = row.fields;
                         let proj_extra = if fields.is_none() { row.extra } else { BTreeMap::new() };
-                        let row_bytes = estimate_projected_row_bytes(&row.header.ext_id, &proj_fields, &proj_extra);
-                        ctx.charge_heap(row_bytes)?;
                         let trashed = row.header.is_trashed();
                         ctx.last_emitted_pair = Some((ek, batch.scores[i]));
                         if let Some(of) = cursor_order_field {
@@ -2491,6 +2566,13 @@ fn eval_terminal<R: KvRead>(
                                 ctx.last_cursor_field_value = unprojected_cursor_val.map(|v| (ek, of, v));
                             }
                         }
+                        if !preview_fields.is_empty() {
+                            for (&fid, val) in &mut proj_fields {
+                                apply_preview_truncation(val, fid, preview_fields);
+                            }
+                        }
+                        let row_bytes = estimate_projected_row_bytes(&row.header.ext_id, &proj_fields, &proj_extra);
+                        ctx.charge_heap(row_bytes)?;
                         rows.push(ProjectedRow {
                             key: ek,
                             id: row.header.ext_id,
@@ -4026,7 +4108,7 @@ fn eval_score_signal<R: KvRead>(
                 return Ok(Vec::new());
             }
             let normalized_phrase: Option<Vec<(String, u32)>> =
-                phrase.as_ref().map(|terms| text::analyze_phrase(terms, None));
+                phrase.as_ref().map(|terms| text::analyze_phrase(terms));
 
             if let Some(phrase_terms) = normalized_phrase {
                 if phrase_terms.iter().any(|(t, _)| t.len() > text::MAX_TERM_BYTES) {
@@ -4034,7 +4116,7 @@ fn eval_score_signal<R: KvRead>(
                     // short-circuit before running any widening BM25F scan.
                     return Ok(Vec::new());
                 }
-                let (q_terms, q_had_oversized) = text::analyze_query_terms(query, None);
+                let (q_terms, q_had_oversized) = text::analyze_query_terms(query);
                 if q_terms.is_empty() && q_had_oversized {
                     // Query contained only >128 B word(s) that cannot exist in the index;
                     // do not silently fall back to phrase-only search.
@@ -4059,7 +4141,6 @@ fn eval_score_signal<R: KvRead>(
                     ctx.txn,
                     db,
                     effective_query,
-                    None,
                     k,
                     effective_require_all,
                     effective_prefix,
@@ -4069,8 +4150,7 @@ fn eval_score_signal<R: KvRead>(
                 ctx.charge_heap(hits.len().saturating_mul(16))?;
                 Ok(hits.into_iter().map(|h| (h.key, h.score)).collect())
             } else {
-                let (hits, _) =
-                    text::search_bmw_with_prefix(ctx.txn, db, query, None, k, *require_all, *prefix, candidates)?;
+                let (hits, _) = text::search_bmw_with_prefix(ctx.txn, db, query, k, *require_all, *prefix, candidates)?;
                 ctx.charge_heap(hits.len().saturating_mul(16))?;
                 Ok(hits.into_iter().map(|h| (h.key, h.score)).collect())
             }
@@ -6720,9 +6800,10 @@ mod budget_tests {
             after: None,
             limit: Some(2),
         };
+        let no_previews = BTreeMap::new();
         ctx.cached_strategy = Some(&strat_val);
         ctx.explain = ExplainPlan::default();
-        assert!(try_covering_rows(&mut ctx, &cov_unfilt_node, Some(&cov_k_fm)).unwrap().is_some());
+        assert!(try_covering_rows(&mut ctx, &cov_unfilt_node, Some(&cov_k_fm), &no_previews).unwrap().is_some());
         assert_eq!(ctx.explain.order_pushdown.as_deref(), Some("val_b"));
         // Mismatched `field` (`f_other`) on cached `ValueIndexScan(val_b)` with `cov_k_fm` (which `val_b`
         // covers!) must still reject `val_b` because `fields != [f_other]` (kills `&& -> ||` on line 1507)!
@@ -6733,7 +6814,7 @@ mod budget_tests {
             limit: Some(2),
         };
         ctx.explain = ExplainPlan::default();
-        assert!(try_covering_rows(&mut ctx, &cov_other_node, Some(&cov_k_fm)).unwrap().is_none());
+        assert!(try_covering_rows(&mut ctx, &cov_other_node, Some(&cov_k_fm), &no_previews).unwrap().is_none());
         // Cached `CompoundValueOrder(val_b)` picks `val_b` instead of `val_a`!
         let cov_comp_node = LogicalNode::OrderSlice {
             input: Box::new(LogicalNode::Filter {
@@ -6746,7 +6827,7 @@ mod budget_tests {
         };
         ctx.cached_strategy = Some(&strat_comp);
         ctx.explain = ExplainPlan::default();
-        assert!(try_covering_rows(&mut ctx, &cov_comp_node, Some(&cov_k_fm)).unwrap().is_some());
+        assert!(try_covering_rows(&mut ctx, &cov_comp_node, Some(&cov_k_fm), &no_previews).unwrap().is_some());
         assert_eq!(ctx.explain.order_pushdown.as_deref(), Some("val_b"));
         drop(ro);
 
@@ -6814,7 +6895,7 @@ mod budget_tests {
                 after: None,
                 limit: Some(2),
             }),
-            terminal: TerminalSpec::Rows { fields: Some(k_mask) },
+            terminal: TerminalSpec::Rows { fields: Some(k_mask), preview_fields: Default::default() },
         });
         assert!(matches!(
             qe.execute(&eng, &cov_rows, ExecBudgets::default()).unwrap().next_cursor,
@@ -6828,7 +6909,7 @@ mod budget_tests {
                 after: None,
                 limit: Some(2),
             }),
-            terminal: TerminalSpec::Rows { fields: None },
+            terminal: TerminalSpec::Rows { fields: None, preview_fields: Default::default() },
         });
         assert!(matches!(
             qe.execute(&eng, &full_rows, ExecBudgets::default()).unwrap().next_cursor,
@@ -6957,7 +7038,7 @@ mod budget_tests {
                 after: None,
                 limit: Some(2),
             }),
-            terminal: TerminalSpec::Rows { fields: Some(cov_fm.clone()) },
+            terminal: TerminalSpec::Rows { fields: Some(cov_fm.clone()), preview_fields: Default::default() },
         });
         let (ro, snap_sc) = eng.begin_read_pinned().unwrap();
         let mut rec_cov = CaptureRecorder::default();
@@ -7613,7 +7694,7 @@ mod budget_tests {
                 after: None,
                 limit: Some(2),
             }),
-            terminal: TerminalSpec::Rows { fields: Some(cov_fm) },
+            terminal: TerminalSpec::Rows { fields: Some(cov_fm), preview_fields: Default::default() },
         });
         let cov_val_ans = qe.execute(&eng, &cov_val_plan, ExecBudgets::default()).unwrap();
         assert!(cov_val_ans.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
@@ -7631,7 +7712,7 @@ mod budget_tests {
                 after: None,
                 limit: Some(2),
             }),
-            terminal: TerminalSpec::Rows { fields: Some(ab_fm) },
+            terminal: TerminalSpec::Rows { fields: Some(ab_fm), preview_fields: Default::default() },
         });
         let cov_comp_ans = qe.execute(&eng, &cov_comp_plan, ExecBudgets::default()).unwrap();
         assert!(cov_comp_ans.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
@@ -7645,7 +7726,7 @@ mod budget_tests {
                 after: None,
                 limit: Some(2),
             }),
-            terminal: TerminalSpec::Rows { fields: Some(noncov_fm) },
+            terminal: TerminalSpec::Rows { fields: Some(noncov_fm), preview_fields: Default::default() },
         });
         let noncov_ans = qe.execute(&eng, &noncov_plan, ExecBudgets::default()).unwrap();
         assert!(!noncov_ans.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
@@ -8797,7 +8878,7 @@ mod budget_tests {
                 after: None,
                 limit: Some(120),
             }),
-            terminal: TerminalSpec::Rows { fields: Some(mask) },
+            terminal: TerminalSpec::Rows { fields: Some(mask), preview_fields: Default::default() },
         });
 
         let qe = QueryEngine::new(16);
@@ -9083,8 +9164,12 @@ mod budget_tests {
             resolved_ext_ids: FxHashMap::default(),
             resolved_ext_ids_bytes: 0,
         };
-        let _ =
-            eval_terminal(&mut ctx_cur, &order_node, &TerminalSpec::Rows { fields: Some(title_only.clone()) }).unwrap();
+        let _ = eval_terminal(
+            &mut ctx_cur,
+            &order_node,
+            &TerminalSpec::Rows { fields: Some(title_only.clone()), preview_fields: Default::default() },
+        )
+        .unwrap();
         assert_eq!(
             ctx_cur.last_cursor_field_value.map(|(_, _, v)| v),
             Some(CanonicalValue::Int(10)),
@@ -9160,8 +9245,12 @@ mod budget_tests {
             resolved_ext_ids: FxHashMap::default(),
             resolved_ext_ids_bytes: 0,
         };
-        let _ =
-            eval_terminal(&mut ctx_spy, &desc_node, &TerminalSpec::Rows { fields: Some(title_only.clone()) }).unwrap();
+        let _ = eval_terminal(
+            &mut ctx_spy,
+            &desc_node,
+            &TerminalSpec::Rows { fields: Some(title_only.clone()), preview_fields: Default::default() },
+        )
+        .unwrap();
         assert_eq!(ctx_spy.explain.rows_scanned, 3);
         let seen = spy.keys_seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 3);
@@ -9198,7 +9287,12 @@ mod budget_tests {
             resolved_ext_ids: FxHashMap::default(),
             resolved_ext_ids_bytes: 0,
         };
-        let _ = eval_terminal(&mut ctx_tight, &desc_node, &TerminalSpec::Rows { fields: Some(title_only) }).unwrap();
+        let _ = eval_terminal(
+            &mut ctx_tight,
+            &desc_node,
+            &TerminalSpec::Rows { fields: Some(title_only), preview_fields: Default::default() },
+        )
+        .unwrap();
         assert_eq!(ctx_tight.explain.rows_scanned, 3);
 
         // 3. `eval_score` `FuzzyLabel` fast path (uses GuidedFuzzyDfa on ready single-field Value index)
@@ -9504,5 +9598,237 @@ mod budget_tests {
         let trashed_out = qe.execute(&eng_a, &trashed_plan, ExecBudgets::default()).unwrap();
         assert!(matches!(trashed_out.result, QueryResult::Count(2)));
         assert!(trashed_out.explain.rows_scanned > 0, "include_trashed: true must bypass O1CountPushdown");
+    }
+
+    #[test]
+    fn stage3a_covering_preview_zero_primary_gets_and_untruncated_order_cursor() {
+        use elmdb_engine::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
+        use elmdb_projections::{BuildPolicy, ProjectionRegistry};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+        use elmdb_storage::{KvBytes, KvRead, SubDbHandle};
+        use elmdb_wire::WireOp;
+        use std::cell::Cell;
+        use std::sync::Arc;
+
+        struct CountingReadTxn<'a, R: KvRead> {
+            inner: &'a R,
+            entities_db: SubDbHandle,
+            entity_gets: Cell<usize>,
+        }
+        impl<R: KvRead> KvRead for CountingReadTxn<'_, R> {
+            type Cursor<'b>
+                = R::Cursor<'b>
+            where
+                Self: 'b;
+            fn get(
+                &self,
+                db: SubDbHandle,
+                key: &[u8],
+            ) -> std::result::Result<Option<KvBytes<'_>>, elmdb_storage::StorageError> {
+                if db == self.entities_db {
+                    self.entity_gets.set(self.entity_gets.get() + 1);
+                }
+                self.inner.get(db, key)
+            }
+            fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, elmdb_storage::StorageError> {
+                self.inner.cursor(db)
+            }
+            fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, elmdb_storage::StorageError> {
+                self.inner.entries(db)
+            }
+            fn open_subdb_existing(
+                &self,
+                name: &str,
+                flags: elmdb_storage::DbFlags,
+            ) -> std::result::Result<Option<SubDbHandle>, elmdb_storage::StorageError> {
+                self.inner.open_subdb_existing(name, flags)
+            }
+            fn txnid(&self) -> u64 {
+                self.inner.txnid()
+            }
+        }
+
+        let mut fields = BTreeMap::new();
+        fields.insert("k".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+        fields.insert("meta".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false });
+        fields.insert("text".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false });
+
+        let mut indexes = BTreeMap::new();
+        // Two tied single-field covering indexes on `k` (kills `BestSingleCovering` `> -> >=` tie-break!).
+        indexes.insert(
+            "idx_a".into(),
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["k".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec!["meta".into(), "text".into()],
+                    preview_field: Some(("text".into(), 100)),
+                },
+            },
+        );
+        indexes.insert(
+            "idx_b".into(),
+            RawIndex {
+                kind: RawIndexKind::Value {
+                    fields: vec!["k".into()],
+                    unique: false,
+                    store_ext_id: true,
+                    include: vec!["meta".into(), "text".into()],
+                    preview_field: Some(("text".into(), 100)),
+                },
+            },
+        );
+        let schema = RawSchema {
+            types: BTreeMap::from([(
+                "Doc".into(),
+                RawType { fields, indexes, additional_fields: false, ..Default::default() },
+            )]),
+            relations: BTreeMap::new(),
+        };
+        let store = SimKvStore::new(SimKvConfig::default());
+        let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+        let eng = Engine::open_with_options(store, SimClock::default(), reg as _, false).unwrap();
+        eng.set_schema(&schema).unwrap();
+
+        // Row 1: emoji right at byte 98 so `DeferredWithPreview` has len=98 (< idx_max=100, `preview_trimmed == false`).
+        // Row 2: metadata-heavy so `preview_trimmed == true` (trimmed preview < 100 B).
+        let emoji_text = format!("{}🦀{}", "x".repeat(98), "y".repeat(2000));
+        eng.execute_batch(&[
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("d1".into()),
+                fields: vec![
+                    ("k".into(), CanonicalValue::String("alpha-001".into())),
+                    ("meta".into(), CanonicalValue::String("ok".into())),
+                    ("text".into(), CanonicalValue::String(emoji_text)),
+                ],
+            },
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("d2".into()),
+                fields: vec![
+                    ("k".into(), CanonicalValue::String("alpha-002".into())),
+                    ("meta".into(), CanonicalValue::String("m".repeat(800))),
+                    ("text".into(), CanonicalValue::String("z".repeat(2000))),
+                ],
+            },
+        ])
+        .unwrap();
+
+        let td = eng.schema().type_by_name("Doc").unwrap().clone();
+        let f_k = td.field_by_name("k").unwrap().id;
+        let f_text = td.field_by_name("text").unwrap().id;
+        let qe = QueryEngine::default();
+        let (ro, sc) = eng.begin_read_pinned().unwrap();
+
+        // 1. Covering preview on `d1` (emoji boundary, `preview_trimmed == false`) must do 0 primary entity gets
+        //    for `cap = 0`, `cap = 50`, `cap = 98` (exact p.len()), `cap = 99` (< idx_max), and `cap = 100` (== idx_max),
+        //    and MUST fetch primary (1 entity get) for `cap = 101` (> idx_max)!
+        let mut fm = FieldMask::empty();
+        fm.insert(f_k);
+        fm.insert(f_text);
+        for (cap, expect_gets) in [(0u16, 0usize), (50, 0), (98, 0), (99, 0), (100, 0), (101, 1)] {
+            let mut previews = BTreeMap::new();
+            previews.insert(f_text, cap);
+            let plan = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::OrderSlice {
+                    input: Box::new(LogicalNode::Filter {
+                        input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                            type_id: td.id,
+                            include_trashed: false,
+                        })),
+                        expr: FilterExpr::Eq(f_k, CanonicalValue::String("alpha-001".into())),
+                    }),
+                    order: OrderSpec::Field { field: f_k, dir: OrderDir::Asc, locale: None },
+                    after: None,
+                    limit: Some(1),
+                }),
+                terminal: TerminalSpec::Rows { fields: Some(fm.clone()), preview_fields: previews },
+            });
+            let c_ro = CountingReadTxn { inner: &ro, entities_db: eng.dbs().entities, entity_gets: Cell::new(0) };
+            let out =
+                qe.execute_in_txn(&eng, &c_ro, &sc, &plan, ExecBudgets::default(), &mut NoopReadRecorder).unwrap();
+            assert_eq!(c_ro.entity_gets.get(), expect_gets, "entity_gets mismatch for cap={cap}");
+            let QueryResult::Rows(rows) = out.result else { panic!("expected Rows") };
+            assert_eq!(rows.len(), 1);
+            let expected_len = match cap {
+                0 => 0,
+                50 => 50,
+                98..=100 => 98, // 4-byte emoji at byte 98..102 not split!
+                101 => 98,      // emoji at 98..102 still does not fit in 101 B!
+                _ => unreachable!(),
+            };
+            let CanonicalValue::String(s) = &rows[0].fields[&f_text] else { panic!("expected String") };
+            assert_eq!(s.len(), expected_len, "preview len mismatch at cap={cap}");
+        }
+
+        // 1b. Covering preview on `d2` (`preview_trimmed == true`, trimmed len L = 84 < idx_max = 100):
+        //     cap = 83 (0 gets, kills `>= -> ==`), cap = 84 (0 gets, kills `>= -> >`), cap = 85 (1 get)!
+        for (cap, expect_gets) in [(83u16, 0usize), (84, 0), (85, 1)] {
+            let mut previews = BTreeMap::new();
+            previews.insert(f_text, cap);
+            let plan = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::OrderSlice {
+                    input: Box::new(LogicalNode::Filter {
+                        input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                            type_id: td.id,
+                            include_trashed: false,
+                        })),
+                        expr: FilterExpr::Eq(f_k, CanonicalValue::String("alpha-002".into())),
+                    }),
+                    order: OrderSpec::Field { field: f_k, dir: OrderDir::Asc, locale: None },
+                    after: None,
+                    limit: Some(1),
+                }),
+                terminal: TerminalSpec::Rows { fields: Some(fm.clone()), preview_fields: previews },
+            });
+            let c_ro = CountingReadTxn { inner: &ro, entities_db: eng.dbs().entities, entity_gets: Cell::new(0) };
+            let out =
+                qe.execute_in_txn(&eng, &c_ro, &sc, &plan, ExecBudgets::default(), &mut NoopReadRecorder).unwrap();
+            assert_eq!(c_ro.entity_gets.get(), expect_gets, "d2 trimmed preview entity_gets mismatch for cap={cap}");
+            let QueryResult::Rows(rows) = out.result else { panic!("expected Rows") };
+            assert_eq!(rows.len(), 1);
+            let CanonicalValue::String(s) = &rows[0].fields[&f_text] else { panic!("expected String") };
+            assert_eq!(s.len(), cap as usize, "d2 trimmed preview len mismatch at cap={cap}");
+        }
+
+        // 2. Tied single-field covering indexes deterministically pick `idx_a` first (`>` not `>=`),
+        //    AND ordering by a field ALSO present in `preview_fields` keeps `next_cursor` UNTRUNCATED!
+        let mut key_previews = BTreeMap::new();
+        key_previews.insert(f_k, 5);
+        let page1_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
+                order: OrderSpec::Field { field: f_k, dir: OrderDir::Asc, locale: None },
+                after: None,
+                limit: Some(1),
+            }),
+            terminal: TerminalSpec::Rows { fields: Some(fm.clone()), preview_fields: key_previews.clone() },
+        });
+        let p1 = qe.execute_in_txn(&eng, &ro, &sc, &page1_plan, ExecBudgets::default(), &mut NoopReadRecorder).unwrap();
+        assert_eq!(p1.explain.order_pushdown.as_deref(), Some("idx_a"));
+        let QueryResult::Rows(r1) = &p1.result else { panic!("expected Rows") };
+        assert_eq!(r1[0].fields.get(&f_k), Some(&CanonicalValue::String("alpha".into())));
+        let next_cur = p1.next_cursor.expect("expected next_cursor");
+        assert_eq!(
+            next_cur,
+            Cursor::Field { value: CanonicalValue::String("alpha-001".into()), key: r1[0].key },
+            "next_cursor must hold untruncated order field value even when order field is in preview_fields"
+        );
+        // Page 2 resumes cleanly from the untruncated cursor and returns `d2`!
+        let page2_plan = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
+                order: OrderSpec::Field { field: f_k, dir: OrderDir::Asc, locale: None },
+                after: Some(next_cur),
+                limit: Some(1),
+            }),
+            terminal: TerminalSpec::Rows { fields: Some(fm), preview_fields: key_previews },
+        });
+        let p2 = qe.execute_in_txn(&eng, &ro, &sc, &page2_plan, ExecBudgets::default(), &mut NoopReadRecorder).unwrap();
+        let QueryResult::Rows(r2) = p2.result else { panic!("expected Rows") };
+        assert_eq!(r2.len(), 1);
+        assert_eq!(r2[0].id, "d2");
     }
 }

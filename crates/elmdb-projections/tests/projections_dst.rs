@@ -328,8 +328,8 @@ fn bmw_full_text_matches_exhaustive_reference_and_prunes_blocks() {
             ("THR-42", true, 5),
             ("common", false, 3),
         ] {
-            let (bmw_hits, stats) = text::search_bmw(&txn, db, q, None, top_k, require_all, None).unwrap();
-            let ref_hits = text::search_exhaustive_reference(&txn, db, q, None, top_k, require_all, None).unwrap();
+            let (bmw_hits, stats) = text::search_bmw(&txn, db, q, top_k, require_all, None).unwrap();
+            let ref_hits = text::search_exhaustive_reference(&txn, db, q, top_k, require_all, None).unwrap();
             assert_eq!(bmw_hits.len(), ref_hits.len(), "query '{q}' require_all={require_all}");
             for (a, b) in bmw_hits.iter().zip(ref_hits.iter()) {
                 assert_eq!(a.key, b.key, "top-k key mismatch for '{q}'");
@@ -341,10 +341,8 @@ fn bmw_full_text_matches_exhaustive_reference_and_prunes_blocks() {
         }
 
         // Verify candidate filter pushdown matches reference!
-        let (bmw_f, _) =
-            text::search_bmw(&txn, db, "common alpha", false_or_none(), 10, false, Some(&allowed)).unwrap();
-        let ref_f =
-            text::search_exhaustive_reference(&txn, db, "common alpha", None, 10, false, Some(&allowed)).unwrap();
+        let (bmw_f, _) = text::search_bmw(&txn, db, "common alpha", 10, false, Some(&allowed)).unwrap();
+        let ref_f = text::search_exhaustive_reference(&txn, db, "common alpha", 10, false, Some(&allowed)).unwrap();
         assert_eq!(bmw_f.len(), ref_f.len());
         for (a, b) in bmw_f.iter().zip(ref_f.iter()) {
             assert_eq!(a.key, b.key);
@@ -363,10 +361,6 @@ fn bmw_full_text_matches_exhaustive_reference_and_prunes_blocks() {
     }
 
     assert!(reg.check(&engine, None).unwrap().is_ok());
-}
-
-fn false_or_none() -> Option<&'static str> {
-    None
 }
 
 #[test]
@@ -797,9 +791,8 @@ fn review_regression_bmw_or_three_term_no_false_pruning() {
         let db = txn.open_subdb_existing(&idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
 
         for top_k in [1, 2, 3, 5] {
-            let (bmw, _) = text::search_bmw(&txn, db, "alpha beta gamma", None, top_k, false, None).unwrap();
-            let ref_hits =
-                text::search_exhaustive_reference(&txn, db, "alpha beta gamma", None, top_k, false, None).unwrap();
+            let (bmw, _) = text::search_bmw(&txn, db, "alpha beta gamma", top_k, false, None).unwrap();
+            let ref_hits = text::search_exhaustive_reference(&txn, db, "alpha beta gamma", top_k, false, None).unwrap();
             assert_eq!(bmw.len(), ref_hits.len(), "top_k={top_k}");
             for (a, b) in bmw.iter().zip(ref_hits.iter()) {
                 assert_eq!(a.key, b.key, "BMW OR false pruning at top_k={top_k}!");
@@ -997,11 +990,10 @@ fn prefix_bmw_matches_exhaustive_oracle_and_prunes_blocks() {
 
     for require_all in [false, true] {
         // Uncapped top_k = 1000 gives full reference ordering without BMW pruning.
-        let (full_hits, _) =
-            text::search_bmw_with_prefix(&txn, db, "auth tok", None, 1000, require_all, true, None).unwrap();
+        let (full_hits, _) = text::search_bmw_with_prefix(&txn, db, "auth tok", 1000, require_all, true, None).unwrap();
         let top_k = 5;
         let (bmw_hits, bmw_stats) =
-            text::search_bmw_with_prefix(&txn, db, "auth tok", None, top_k, require_all, true, None).unwrap();
+            text::search_bmw_with_prefix(&txn, db, "auth tok", top_k, require_all, true, None).unwrap();
 
         assert_eq!(bmw_hits.len(), top_k);
         assert_eq!(bmw_hits, full_hits[..top_k], "BMW top-K must exactly match uncapped prefix search");
@@ -1197,11 +1189,9 @@ fn batch_d_bm25f_unbounded_top_k_does_not_overflow_or_oom() {
 
     // `top_k = usize::MAX` (produced by `ScoreSpec::Bm25f { top_k: None }` without a limit) must not
     // overflow `top_k + 1` or OOM-abort, and `top_k = 1_000_000_000` must also succeed cleanly.
-    let (hits_max, _) =
-        text::search_bmw_with_prefix(&txn, db, "quantum", None, usize::MAX, false, false, None).unwrap();
+    let (hits_max, _) = text::search_bmw_with_prefix(&txn, db, "quantum", usize::MAX, false, false, None).unwrap();
     assert_eq!(hits_max.len(), 2);
-    let (hits_huge, _) =
-        text::search_bmw_with_prefix(&txn, db, "quantum", None, 1_000_000_000, false, false, None).unwrap();
+    let (hits_huge, _) = text::search_bmw_with_prefix(&txn, db, "quantum", 1_000_000_000, false, false, None).unwrap();
     assert_eq!(hits_huge.len(), 2);
 }
 
@@ -1261,13 +1251,12 @@ fn phase3_bp128_and_pos_skip_phrase_bmw_exact_equivalence() {
     let fts_idx = schema.indexes.iter().find(|i| matches!(i.kind, IndexKind::Text { .. })).unwrap();
     let db = txn.open_subdb_existing(&fts_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
 
-    let phrase = text::analyze_phrase(&["rust".into(), "lmdb".into()], None);
+    let phrase = text::analyze_phrase(&["rust".into(), "lmdb".into()]);
     for (q, req_all, top_k) in
         [("rust lmdb", true, 5usize), ("rust lmdb", true, 25), ("storage systems", false, 10), ("rust", true, 15)]
     {
-        let (bmw_hits, _) =
-            text::search_bmw_full(&txn, db, q, None, top_k, req_all, false, Some(&phrase), None).unwrap();
-        let all_ref = text::search_exhaustive_reference(&txn, db, q, None, 1000, req_all, None).unwrap();
+        let (bmw_hits, _) = text::search_bmw_full(&txn, db, q, top_k, req_all, false, Some(&phrase), None).unwrap();
+        let all_ref = text::search_exhaustive_reference(&txn, db, q, 1000, req_all, None).unwrap();
         let mut expected: Vec<text::TextHit> = Vec::new();
         for h in all_ref {
             if text::matches_phrase_positions(&txn, db, h.key, &phrase).unwrap() {
@@ -1311,16 +1300,14 @@ fn phase3_bp128_and_pos_skip_phrase_bmw_exact_equivalence() {
     let k_ex300 = elmdb_engine::lookup_ext_id_in_txn(&txn2, &engine.dbs(), "ex300").unwrap().unwrap();
 
     // Phrase `"rust beacon"` must skip buckets lacking `"beacon"` (`BucketEmpty`) and find `k_ex300`!
-    let ph_beacon = text::analyze_phrase(&["rust".into(), "beacon".into()], None);
-    let (hits_beacon, _) =
-        text::search_bmw_full(&txn2, db2, "rust", None, 10, true, false, Some(&ph_beacon), None).unwrap();
+    let ph_beacon = text::analyze_phrase(&["rust".into(), "beacon".into()]);
+    let (hits_beacon, _) = text::search_bmw_full(&txn2, db2, "rust", 10, true, false, Some(&ph_beacon), None).unwrap();
     assert_eq!(hits_beacon.len(), 1);
     assert_eq!(hits_beacon[0].key, k_ex300);
 
     // Repeated phrase term `"echo echo"` exercises PhraseVerifier duplicate-term deduplication cache!
-    let ph_echo = text::analyze_phrase(&["echo".into(), "echo".into()], None);
-    let (hits_echo, _) =
-        text::search_bmw_full(&txn2, db2, "echo", None, 10, true, false, Some(&ph_echo), None).unwrap();
+    let ph_echo = text::analyze_phrase(&["echo".into(), "echo".into()]);
+    let (hits_echo, _) = text::search_bmw_full(&txn2, db2, "echo", 10, true, false, Some(&ph_echo), None).unwrap();
     assert_eq!(hits_echo.len(), 1);
     assert_eq!(hits_echo[0].key, k_ex300);
 }
@@ -1660,10 +1647,10 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
         let fts = schema.indexes.iter().find(|i| i.name == "fts").unwrap();
         let db = txn.open_subdb_existing(&fts.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let q = "delta gamma beta alpha";
-        let exhaustive = text::search_exhaustive_reference(&txn, db, q, None, 200, false, None).unwrap();
+        let exhaustive = text::search_exhaustive_reference(&txn, db, q, 200, false, None).unwrap();
         assert!(exhaustive.len() > 20);
         for top_k in [1, 3, 5, 10, 25, 100] {
-            let (bmw, _) = text::search_bmw_full(&txn, db, q, None, top_k, false, false, None, None).unwrap();
+            let (bmw, _) = text::search_bmw_full(&txn, db, q, top_k, false, false, None, None).unwrap();
             assert_eq!(bmw.len(), top_k.min(exhaustive.len()));
             for (a, b) in bmw.iter().zip(exhaustive.iter()) {
                 assert_eq!(a.key, b.key);
@@ -1675,12 +1662,12 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
             }
         }
         // Greek final sigma unified across query, phrase, and indexed terms!
-        let (qt1, _) = text::analyze_query_terms("ΟΔΥΣΣΕΥΣ", None);
-        let (qt2, _) = text::analyze_query_terms("οδυσσευς", None);
+        let (qt1, _) = text::analyze_query_terms("ΟΔΥΣΣΕΥΣ");
+        let (qt2, _) = text::analyze_query_terms("οδυσσευς");
         assert_eq!(qt1.iter().map(|t| t.term.as_str()).collect::<Vec<_>>(), vec!["οδυσσευσ"]);
         assert_eq!(qt2.iter().map(|t| t.term.as_str()).collect::<Vec<_>>(), vec!["οδυσσευσ"]);
-        assert_eq!(text::analyze_phrase(&["ΟΔΥΣΣΕΥΣ".into()], None), vec![("οδυσσευσ".to_string(), 0)]);
-        let (gr_hits, _) = text::search_bmw_full(&txn, db, "οδυσσευσ", None, 10, false, false, None, None).unwrap();
+        assert_eq!(text::analyze_phrase(&["ΟΔΥΣΣΕΥΣ".into()]), vec![("οδυσσευσ".to_string(), 0)]);
+        let (gr_hits, _) = text::search_bmw_full(&txn, db, "οδυσσευσ", 10, false, false, None, None).unwrap();
         assert_eq!(gr_hits.len(), 2, "both ΟΔΥΣΣΕΥΣ and οδυσσευς must match query οδυσσευσ");
 
         // Prefix highlights restricted strictly to top-64 expanded terms!
@@ -1696,11 +1683,9 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
             elmdb_engine::lookup_ext_id_in_txn(&txn, &engine.dbs(), &format!("bm{included_idx}")).unwrap().unwrap();
         let row_ex = elmdb_engine::read_packed_row(&txn, &engine.dbs(), k_ex).unwrap().unwrap();
         let row_in = elmdb_engine::read_packed_row(&txn, &engine.dbs(), k_in).unwrap().unwrap();
-        let hl_ex =
-            text::compute_highlights(&row_ex, &[(text_fid, "text")], None, "pre", None, true, Some(&expanded_set));
+        let hl_ex = text::compute_highlights(&row_ex, &[(text_fid, "text")], "pre", None, true, Some(&expanded_set));
         assert!(hl_ex.is_empty(), "term 'pre{excluded_idx:02}' outside top-64 expansion must NOT be highlighted");
-        let hl_in =
-            text::compute_highlights(&row_in, &[(text_fid, "text")], None, "pre", None, true, Some(&expanded_set));
+        let hl_in = text::compute_highlights(&row_in, &[(text_fid, "text")], "pre", None, true, Some(&expanded_set));
         assert!(!hl_in.is_empty(), "term 'pre{included_idx:02}' inside top-64 expansion MUST be highlighted");
         let _ = FieldId(0);
     }

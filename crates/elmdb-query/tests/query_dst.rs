@@ -931,7 +931,7 @@ fn terminals_count_pushdown_shewchuk_sum_icu_order_and_cursor_pagination() {
     only_tag.insert(ids.tag);
     let proj_plan = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(src()),
-        terminal: TerminalSpec::Rows { fields: Some(only_tag.clone()) },
+        terminal: TerminalSpec::Rows { fields: Some(only_tag.clone()), preview_fields: Default::default() },
     });
     let proj_out = qe.execute(&engine, &proj_plan, ExecBudgets::default()).unwrap();
     let QueryResult::Rows(proj_rows) = proj_out.result else { panic!("expected Rows") };
@@ -945,7 +945,7 @@ fn terminals_count_pushdown_shewchuk_sum_icu_order_and_cursor_pagination() {
             input: Box::new(src()),
             expr: FilterExpr::Ne(ids.score, CanonicalValue::float(-999.0).unwrap()),
         }),
-        terminal: TerminalSpec::Rows { fields: Some(only_tag.clone()) },
+        terminal: TerminalSpec::Rows { fields: Some(only_tag.clone()), preview_fields: Default::default() },
     });
     let fp_out = qe.execute(&engine, &filtered_proj, ExecBudgets::default()).unwrap();
     let QueryResult::Rows(fp_rows) = fp_out.result else { panic!("expected Rows") };
@@ -960,7 +960,7 @@ fn terminals_count_pushdown_shewchuk_sum_icu_order_and_cursor_pagination() {
             input: Box::new(src()),
             expr: FilterExpr::Eq(ids.tag, CanonicalValue::String("g1".into())),
         }),
-        terminal: TerminalSpec::Rows { fields: Some(only_tag) },
+        terminal: TerminalSpec::Rows { fields: Some(only_tag), preview_fields: Default::default() },
     });
     let idx_proj_out = qe.execute(&engine, &idx_proj, ExecBudgets::default()).unwrap();
     let QueryResult::Rows(idx_proj_rows) = idx_proj_out.result else { panic!("expected Rows") };
@@ -1043,7 +1043,7 @@ fn terminals_count_pushdown_shewchuk_sum_icu_order_and_cursor_pagination() {
             after: None,
             limit: Some(2),
         }),
-        terminal: TerminalSpec::Rows { fields: Some(fm.clone()) },
+        terminal: TerminalSpec::Rows { fields: Some(fm.clone()), preview_fields: Default::default() },
     });
     let page1_out = qe.execute(&engine, &rows_plan, ExecBudgets::default()).unwrap();
     assert_eq!(page1_out.explain.order_pushdown.as_deref(), Some("note_title_order"));
@@ -1062,7 +1062,7 @@ fn terminals_count_pushdown_shewchuk_sum_icu_order_and_cursor_pagination() {
             after: Some(cursor),
             limit: Some(2),
         }),
-        terminal: TerminalSpec::Rows { fields: Some(fm) },
+        terminal: TerminalSpec::Rows { fields: Some(fm), preview_fields: Default::default() },
     });
     let QueryResult::Rows(page2) = qe.execute(&engine, &page2_plan, ExecBudgets::default()).unwrap().result else {
         panic!("expected Rows");
@@ -1710,7 +1710,7 @@ fn review_regression_read_recorder_building_transition_and_p1_p2_hardening() {
     let mut rec = FullAuditRecorder::default();
     let rows_missing = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![k1]))),
-        terminal: TerminalSpec::Rows { fields: Some(fm.clone()) },
+        terminal: TerminalSpec::Rows { fields: Some(fm.clone()), preview_fields: Default::default() },
     });
     qe.execute_tracked(&engine, &rows_missing, ExecBudgets::default(), &mut rec).unwrap();
     assert!(rec.point_masks.iter().any(|(k, m)| *k == k1 && m.contains(ids.title)));
@@ -1718,7 +1718,7 @@ fn review_regression_read_recorder_building_transition_and_p1_p2_hardening() {
     let mut rec_all = FullAuditRecorder::default();
     let rows_all = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::Source(SourceSpec::LiteralKeys(vec![k1]))),
-        terminal: TerminalSpec::Rows { fields: None },
+        terminal: TerminalSpec::Rows { fields: None, preview_fields: Default::default() },
     });
     qe.execute_tracked(&engine, &rows_all, ExecBudgets::default(), &mut rec_all).unwrap();
     assert!(rec_all.all_field_keys.contains(&k1));
@@ -3076,7 +3076,7 @@ fn phase2_fast_path_telemetry_and_mutant_boundaries() {
             input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: tid, include_trashed: false })),
             expr: FilterExpr::Eq(fb, CanonicalValue::Bool(true)),
         }),
-        terminal: TerminalSpec::Rows { fields: Some(all5.clone()) },
+        terminal: TerminalSpec::Rows { fields: Some(all5.clone()), preview_fields: Default::default() },
     });
     let cov_f_out = qe.execute(&engine, &cov_filter, ExecBudgets::default()).unwrap();
     assert!(cov_f_out.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
@@ -3096,7 +3096,7 @@ fn phase2_fast_path_telemetry_and_mutant_boundaries() {
             after: None,
             limit: Some(2),
         }),
-        terminal: TerminalSpec::Rows { fields: Some(mask_i.clone()) },
+        terminal: TerminalSpec::Rows { fields: Some(mask_i.clone()), preview_fields: Default::default() },
     });
     let cov_o_out = qe.execute(&engine, &cov_order, ExecBudgets::default()).unwrap();
     assert!(cov_o_out.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
@@ -3119,7 +3119,7 @@ fn phase2_fast_path_telemetry_and_mutant_boundaries() {
             after: None,
             limit: Some(2),
         }),
-        terminal: TerminalSpec::Rows { fields: Some(mask_ac.clone()) },
+        terminal: TerminalSpec::Rows { fields: Some(mask_ac.clone()), preview_fields: Default::default() },
     });
     let cov_of_out = qe.execute(&engine, &cov_of, ExecBudgets::default()).unwrap();
     assert!(cov_of_out.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
@@ -3138,7 +3138,7 @@ fn phase2_fast_path_telemetry_and_mutant_boundaries() {
             after: None,
             limit: Some(2),
         }),
-        terminal: TerminalSpec::Rows { fields: Some(mask_i.clone()) },
+        terminal: TerminalSpec::Rows { fields: Some(mask_i.clone()), preview_fields: Default::default() },
     });
     let unal_out = qe.execute(&engine, &unaligned_of, ExecBudgets::default()).unwrap();
     assert!(!unal_out.explain.pushed_filters.iter().any(|s| s == "CoveringRows"));
@@ -3163,6 +3163,7 @@ fn phase2_fast_path_telemetry_and_mutant_boundaries() {
                 m.insert(fc);
                 m
             }),
+            preview_fields: Default::default(),
         },
     });
     assert!(qe.execute(&engine, &cov_budget_plan, ExecBudgets { max_heap_bytes: 98, ..Default::default() }).is_ok());
@@ -4163,7 +4164,7 @@ fn phase2_round2_mutant_kill_coverage() {
             after: None,
             limit: Some(3),
         }),
-        terminal: TerminalSpec::Rows { fields: Some(a_mask) },
+        terminal: TerminalSpec::Rows { fields: Some(a_mask), preview_fields: Default::default() },
     });
     let uc_opt = qe.execute(&engine, &unaligned_cov_plan, ExecBudgets::default()).unwrap();
     let uc_unopt = qe
@@ -4562,7 +4563,7 @@ fn phase4_topk_watermark_recording_and_covering_paths() {
             after: None,
             limit: Some(5),
         }),
-        terminal: TerminalSpec::Rows { fields: Some(seq_mask.clone()) },
+        terminal: TerminalSpec::Rows { fields: Some(seq_mask.clone()), preview_fields: Default::default() },
     });
     let mut r_cf = TopKRec::default();
     let out_cf = qe.execute_in_txn(&engine, &ro, &schema, &cov_full, ExecBudgets::default(), &mut r_cf).unwrap();
@@ -4579,7 +4580,7 @@ fn phase4_topk_watermark_recording_and_covering_paths() {
                 after: None,
                 limit: lim,
             }),
-            terminal: TerminalSpec::Rows { fields: Some(seq_mask.clone()) },
+            terminal: TerminalSpec::Rows { fields: Some(seq_mask.clone()), preview_fields: Default::default() },
         });
         let mut r = TopKRec::default();
         qe.execute_in_txn(&engine, &ro, &schema, &p, ExecBudgets::default(), &mut r).unwrap();
@@ -4599,7 +4600,7 @@ fn phase4_topk_watermark_recording_and_covering_paths() {
             after: None,
             limit: Some(5),
         }),
-        terminal: TerminalSpec::Rows { fields: Some(tag_mask) },
+        terminal: TerminalSpec::Rows { fields: Some(tag_mask), preview_fields: Default::default() },
     });
     let mut r_filt = TopKRec::default();
     let out_filt = qe.execute_in_txn(&engine, &ro, &schema, &cov_filt, ExecBudgets::default(), &mut r_filt).unwrap();

@@ -167,7 +167,7 @@ impl Messages {
                         limit: Some(50),
                     },
                 ],
-                terminal: Some(QueryTerminal::Rows { fields }),
+                terminal: Some(QueryTerminal::Rows { fields, preview_fields: Default::default() }),
                 explain: false,
             }
         };
@@ -209,7 +209,7 @@ impl Messages {
                 op: ReadOp::Query(QuerySpec {
                     source: QuerySource::Type { type_name: "Message".into(), include_trashed: false },
                     steps: vec![],
-                    terminal: Some(QueryTerminal::Rows { fields: None }),
+                    terminal: Some(QueryTerminal::Rows { fields: None, preview_fields: Default::default() }),
                     explain: false,
                 }),
                 check: |answer, rows| {

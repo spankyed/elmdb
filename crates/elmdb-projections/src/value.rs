@@ -406,7 +406,9 @@ pub const COVERING_INLINE_LIMIT: usize = 900;
 const COVERING_FLAG_V1: u8 = 0x01;
 const COVERING_FLAG_HAS_DEFERRED: u8 = 0x02;
 const COVERING_FLAG_HAS_EXTRA: u8 = 0x04;
-const COVERING_FLAGS_KNOWN: u8 = COVERING_FLAG_V1 | COVERING_FLAG_HAS_DEFERRED | COVERING_FLAG_HAS_EXTRA;
+const COVERING_FLAG_PREVIEW_TRIMMED: u8 = 0x08;
+const COVERING_FLAGS_KNOWN: u8 =
+    COVERING_FLAG_V1 | COVERING_FLAG_HAS_DEFERRED | COVERING_FLAG_HAS_EXTRA | COVERING_FLAG_PREVIEW_TRIMMED;
 
 const COV_FIELD_ABSENT: u8 = 0x00;
 const COV_FIELD_INLINE: u8 = 0x01;
@@ -416,7 +418,7 @@ const COV_FIELD_DEFERRED_PREVIEW: u8 = 0x03;
 /// Decoded per-field value stored inside a `TAG_MAIN` covering `INCLUDE` entry.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CoveringFieldValue {
-    /// Field is absent on the entity row.
+    /// Field is absent on the entity row (or skipped during projected decoding).
     Absent,
     /// Full canonical value stored inline (`<= COVERING_INLINE_LIMIT`).
     Inline(CanonicalValue),
@@ -432,11 +434,14 @@ pub struct DecodedCoveringValue {
     pub ext_id: String,
     pub has_deferred: bool,
     pub has_extra: bool,
+    /// `true` when `DeferredWithPreview` was trimmed shorter than the index's configured `max_bytes`
+    /// so inline metadata fields could stay within `COVERING_INLINE_LIMIT`.
+    pub preview_trimmed: bool,
     pub fields: Vec<CoveringFieldValue>,
 }
 
 /// Truncates `s` to the longest valid UTF-8 prefix whose byte length is `<= max_bytes`.
-fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+pub fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }
@@ -449,10 +454,11 @@ fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
 
 /// Encodes a `TAG_MAIN` covering value for `row`, strictly bounded to `<= COVERING_INLINE_LIMIT` (`900 B`).
 ///
-/// - When all `include` fields fit inline alongside `ext_id`, every field is encoded inline (`has_deferred = false`).
-/// - When total size would exceed `900 B`, `preview_field` (if configured) is deferred first (retaining
-///   a bounded UTF-8 prefix when it fits), followed by the largest remaining inline fields until total
-///   encoded length is `<= 900 B` (`has_deferred = true`).
+/// - Oversized fields exceeding the single-field budget are rejected in O(1) with zero allocation
+///   via [`elmdb_wire::encode_value_if_at_most`].
+/// - Inline metadata fields are budgeted FIRST so a `DeferredPreview` never evicts live metadata.
+/// - When `preview_field` is deferred, its UTF-8 prefix is fitted into the remaining slack
+///   (setting `COVERING_FLAG_PREVIEW_TRIMMED` if trimmed below `max_bytes`).
 pub fn encode_covering_value(row: &PackedRow, include: &[FieldId], preview_field: Option<(FieldId, u16)>) -> Vec<u8> {
     enum Slot<'a> {
         Absent,
@@ -473,43 +479,53 @@ pub fn encode_covering_value(row: &PackedRow, include: &[FieldId], preview_field
 
     let ext_bytes = row.header.ext_id.as_bytes();
     let header_len = 1 + 2 + ext_bytes.len() + 2;
+    // mutant-skip: replace \+ with - in encode_covering_value
+    // `max_single_value_bytes` is a zero-alloc pre-filter backed by Step 2's exact budget loop;
+    // relaxing it still defers oversized fields identically in Step 2.
+    let max_single_value_bytes = COVERING_INLINE_LIMIT.saturating_sub(header_len + include.len());
+    let pf_slot: Option<(usize, u16)> =
+        preview_field.and_then(|(pf_id, max_bytes)| include.iter().position(|&f| f == pf_id).map(|i| (i, max_bytes)));
+
     let mut slots: Vec<Slot<'_>> = Vec::with_capacity(include.len());
     let mut total = header_len;
+    let mut has_deferred = false;
+    let mut wants_preview: Option<(usize, &str, u16)> = None;
 
-    for &fid in include {
+    for (idx, &fid) in include.iter().enumerate() {
         if let Some(val) = row.fields.get(&fid) {
-            let mut buf = Vec::new();
-            elmdb_wire::encode_value(val, &mut buf);
-            total += 1 + buf.len();
-            slots.push(Slot::Inline(buf));
+            if let Some(buf) = elmdb_wire::encode_value_if_at_most(val, max_single_value_bytes) {
+                total += 1 + buf.len();
+                slots.push(Slot::Inline(buf));
+            } else {
+                total += 1;
+                slots.push(Slot::Deferred);
+                has_deferred = true;
+                if let Some((pf_idx, max_bytes)) = pf_slot
+                    && idx == pf_idx
+                    && let CanonicalValue::String(s) = val
+                {
+                    wants_preview = Some((pf_idx, s.as_str(), max_bytes));
+                }
+            }
         } else {
             total += 1;
             slots.push(Slot::Absent);
         }
     }
 
-    let mut has_deferred = false;
     if total > COVERING_INLINE_LIMIT {
-        // 1. Defer the designated `preview_field` first ONLY when it is a string strictly exceeding
-        //    `max_bytes` (avoiding pointless primary fetches when a different field caused overflow).
-        if let Some((pf_id, max_bytes)) = preview_field
-            && let Some(pf_idx) = include.iter().position(|&f| f == pf_id)
+        // 1. Defer `preview_field` first ONLY when it is a string strictly exceeding `max_bytes`,
+        //    so a different overflowing field never spuriously defers a short `preview_field`.
+        if let Some((pf_idx, max_bytes)) = pf_slot
             && matches!(slots[pf_idx], Slot::Inline(_))
-            && let Some(CanonicalValue::String(s)) = row.fields.get(&pf_id)
+            && let Some(CanonicalValue::String(s)) = row.fields.get(&include[pf_idx])
             && s.len() > max_bytes as usize
         {
             let old_len = slots[pf_idx].encoded_len();
-            let replacement = if max_bytes > 0 {
-                Slot::DeferredPreview(truncate_utf8_prefix(s, max_bytes as usize))
-            } else {
-                Slot::Deferred
-            };
-            let new_len = replacement.encoded_len();
-            if new_len < old_len {
-                total = total - old_len + new_len;
-                slots[pf_idx] = replacement;
-                has_deferred = true;
-            }
+            total = total - old_len + 1;
+            slots[pf_idx] = Slot::Deferred;
+            has_deferred = true;
+            wants_preview = Some((pf_idx, s.as_str(), max_bytes));
         }
 
         // 2. While still over `COVERING_INLINE_LIMIT`, defer the largest remaining inline field.
@@ -528,29 +544,41 @@ pub fn encode_covering_value(row: &PackedRow, include: &[FieldId], preview_field
                 slots[idx] = Slot::Deferred;
                 has_deferred = true;
             } else {
-                // No inline fields remain: drop any deferred preview to guarantee <= 900 B.
-                let mut dropped_preview = false;
-                for slot in &mut slots {
-                    if let Slot::DeferredPreview(_) = slot {
-                        let old_len = slot.encoded_len();
-                        total = total - old_len + 1;
-                        *slot = Slot::Deferred;
-                        dropped_preview = true;
-                        break;
-                    }
-                }
-                if !dropped_preview {
-                    break;
-                }
+                break;
             }
         }
     }
 
-    let mut out = Vec::with_capacity(total);
+    // 3. Fit `DeferredPreview` into remaining slack so inline metadata is never evicted for a preview.
+    let mut preview_trimmed = false;
+    if let Some((pf_idx, s, max_bytes)) = wants_preview {
+        let slack = COVERING_INLINE_LIMIT.saturating_sub(total);
+        let full_prefix = truncate_utf8_prefix(s, max_bytes as usize);
+        if slack >= 2 + full_prefix.len() {
+            if !full_prefix.is_empty() {
+                slots[pf_idx] = Slot::DeferredPreview(full_prefix);
+            }
+        } else if let Some(avail) = slack.checked_sub(2) {
+            let trimmed = truncate_utf8_prefix(s, avail);
+            if !trimmed.is_empty() {
+                slots[pf_idx] = Slot::DeferredPreview(trimmed);
+                preview_trimmed = true;
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(COVERING_INLINE_LIMIT.min(total));
     let has_extra = !row.extra.is_empty();
-    let flags = COVERING_FLAG_V1
-        | if has_deferred { COVERING_FLAG_HAS_DEFERRED } else { 0 }
-        | if has_extra { COVERING_FLAG_HAS_EXTRA } else { 0 };
+    let mut flags = COVERING_FLAG_V1;
+    if has_deferred {
+        flags += COVERING_FLAG_HAS_DEFERRED;
+    }
+    if has_extra {
+        flags += COVERING_FLAG_HAS_EXTRA;
+    }
+    if preview_trimmed {
+        flags += COVERING_FLAG_PREVIEW_TRIMMED;
+    }
     out.push(flags);
     out.extend_from_slice(&(ext_bytes.len() as u16).to_le_bytes());
     out.extend_from_slice(ext_bytes);
@@ -598,6 +626,28 @@ pub fn decode_covering_ext_id(v: &[u8]) -> Result<String> {
 
 /// Decodes and validates a full `TAG_MAIN` covering `INCLUDE` value.
 pub fn decode_covering_value(v: &[u8], expected_include_len: usize) -> Result<DecodedCoveringValue> {
+    decode_covering_value_inner(v, expected_include_len, None)
+}
+
+/// Decodes only the slots marked `true` in `wanted_slots` from a `TAG_MAIN` covering `INCLUDE`
+/// value, skipping unrequested slots in O(1) via [`elmdb_wire::skip_value`] with zero heap
+/// allocations while still validating the full entry fail-closed.
+pub fn decode_covering_value_projected(
+    v: &[u8],
+    expected_include_len: usize,
+    wanted_slots: &[bool],
+) -> Result<DecodedCoveringValue> {
+    if wanted_slots.len() != expected_include_len {
+        return Err(ElmdbError::new(ErrorCode::InvalidArgument, "wanted_slots length mismatch"));
+    }
+    decode_covering_value_inner(v, expected_include_len, Some(wanted_slots))
+}
+
+fn decode_covering_value_inner(
+    v: &[u8],
+    expected_include_len: usize,
+    wanted_slots: Option<&[bool]>,
+) -> Result<DecodedCoveringValue> {
     if v.len() < 5 {
         return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated covering value header"));
     }
@@ -607,6 +657,7 @@ pub fn decode_covering_value(v: &[u8], expected_include_len: usize) -> Result<De
     }
     let has_deferred = (flags & COVERING_FLAG_HAS_DEFERRED) != 0;
     let has_extra = (flags & COVERING_FLAG_HAS_EXTRA) != 0;
+    let preview_trimmed = (flags & COVERING_FLAG_PREVIEW_TRIMMED) != 0;
     let ext_len = u16::from_le_bytes([v[1], v[2]]) as usize;
     let mut pos = 3 + ext_len;
     if pos + 2 > v.len() {
@@ -623,19 +674,28 @@ pub fn decode_covering_value(v: &[u8], expected_include_len: usize) -> Result<De
 
     let mut fields = Vec::with_capacity(field_count);
     let mut saw_deferred = false;
-    for _ in 0..field_count {
+    let mut saw_preview = false;
+    for i in 0..field_count {
         if pos >= v.len() {
             return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated covering value field status"));
         }
+        let want = wanted_slots.is_none_or(|ws| ws[i]);
         let status = v[pos];
         pos += 1;
         match status {
             COV_FIELD_ABSENT => fields.push(CoveringFieldValue::Absent),
             COV_FIELD_INLINE => {
-                let (val, consumed) = elmdb_wire::decode_value(&v[pos..])
-                    .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt inline covering field value"))?;
-                pos += consumed;
-                fields.push(CoveringFieldValue::Inline(val));
+                if want {
+                    let (val, consumed) = elmdb_wire::decode_value(&v[pos..])
+                        .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt inline covering field value"))?;
+                    pos += consumed;
+                    fields.push(CoveringFieldValue::Inline(val));
+                } else {
+                    let consumed = elmdb_wire::skip_value(&v[pos..])
+                        .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "corrupt inline covering field value"))?;
+                    pos += consumed;
+                    fields.push(CoveringFieldValue::Absent);
+                }
             }
             COV_FIELD_DEFERRED => {
                 saw_deferred = true;
@@ -643,6 +703,7 @@ pub fn decode_covering_value(v: &[u8], expected_include_len: usize) -> Result<De
             }
             COV_FIELD_DEFERRED_PREVIEW => {
                 saw_deferred = true;
+                saw_preview = true;
                 if pos + 2 > v.len() {
                     return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated covering preview length"));
                 }
@@ -652,10 +713,13 @@ pub fn decode_covering_value(v: &[u8], expected_include_len: usize) -> Result<De
                     return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated covering preview bytes"));
                 }
                 let s = std::str::from_utf8(&v[pos..pos + plen])
-                    .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid utf8 in covering preview"))?
-                    .to_owned();
+                    .map_err(|_| ElmdbError::new(ErrorCode::Corrupted, "invalid utf8 in covering preview"))?;
                 pos += plen;
-                fields.push(CoveringFieldValue::DeferredWithPreview(s));
+                if want {
+                    fields.push(CoveringFieldValue::DeferredWithPreview(s.to_owned()));
+                } else {
+                    fields.push(CoveringFieldValue::Absent);
+                }
             }
             _ => return Err(ElmdbError::new(ErrorCode::Corrupted, "unknown covering field status byte")),
         }
@@ -666,7 +730,10 @@ pub fn decode_covering_value(v: &[u8], expected_include_len: usize) -> Result<De
     if saw_deferred != has_deferred {
         return Err(ElmdbError::new(ErrorCode::Corrupted, "covering value has_deferred flag mismatch"));
     }
-    Ok(DecodedCoveringValue { ext_id, has_deferred, has_extra, fields })
+    if preview_trimmed && !saw_preview {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "covering value preview_trimmed flag without preview"));
+    }
+    Ok(DecodedCoveringValue { ext_id, has_deferred, has_extra, preview_trimmed, fields })
 }
 
 fn decode_optional_ext_id(v: &[u8]) -> Result<Option<String>> {
@@ -2776,6 +2843,112 @@ mod phase2_unit_tests {
         let dec_extra = decode_covering_value(&enc_extra, inc.len()).unwrap();
         assert!(dec_extra.has_extra);
         assert!(!dec_extra.has_deferred);
+        assert!(!dec_extra.preview_trimmed);
         assert_eq!(decode_covering_ext_id(&enc_extra).unwrap(), "msg-01HZYX1234567890ABCDEFGH");
+
+        // 7. Metadata-first budgeting + slack-trimmed preview + projected decode:
+        //    Metadata fills ~760 B, preview_field is 4 KiB with 256 B max preview.
+        //    All 3 metadata fields MUST stay inline (never evicted for preview!), and preview
+        //    fits into remaining slack with `preview_trimmed == true`.
+        let meta_heavy = mk_row(
+            "msg-heavy",
+            vec![
+                (FieldId(1), CanonicalValue::String("a".repeat(250))),
+                (FieldId(2), CanonicalValue::String("b".repeat(250))),
+                (FieldId(3), CanonicalValue::String("c".repeat(250))),
+                (FieldId(4), CanonicalValue::String("p".repeat(4096))),
+            ],
+        );
+        let enc_heavy = encode_covering_value(&meta_heavy, &inc, Some((FieldId(4), 256)));
+        assert!(enc_heavy.len() <= COVERING_INLINE_LIMIT);
+        let dec_heavy = decode_covering_value(&enc_heavy, inc.len()).unwrap();
+        assert!(dec_heavy.has_deferred);
+        assert!(dec_heavy.preview_trimmed);
+        assert_eq!(dec_heavy.fields[0], CoveringFieldValue::Inline(CanonicalValue::String("a".repeat(250))));
+        assert_eq!(dec_heavy.fields[1], CoveringFieldValue::Inline(CanonicalValue::String("b".repeat(250))));
+        assert_eq!(dec_heavy.fields[2], CoveringFieldValue::Inline(CanonicalValue::String("c".repeat(250))));
+        match &dec_heavy.fields[3] {
+            CoveringFieldValue::DeferredWithPreview(p) => {
+                // Header = 1+2+9+2 = 14 B; 3 inline fields = 3*(1+1+4+250) = 768 B; slot 3 tag = 1 B -> total = 783 B
+                // slack = 900 - 783 = 117 B -> avail = slack - 2 = 115 B (exact, kills `- -> /`!).
+                assert_eq!(p.len(), 115, "expected exact slack-2 trimmed preview (115 B), got {}", p.len());
+            }
+            other => panic!("expected trimmed DeferredWithPreview, got {other:?}"),
+        }
+        assert_eq!(enc_heavy.len(), COVERING_INLINE_LIMIT);
+
+        // 8. Exact boundary cases killing every arithmetic/comparison mutant in `encode_covering_value`:
+        //    8a. Single inline field right at `max_single_value_bytes` stays `Inline` (kills `header_len + include.len()` `+ -> *`).
+        //        ext_id = "e1" (2 B) -> header_len = 7 B, include.len() = 4 -> max_single = 900 - 11 = 889 B -> string len = 884 B (5 + 884 = 889).
+        let exact_single = mk_row("e1", vec![(FieldId(1), CanonicalValue::String("s".repeat(884)))]);
+        let enc_exact_single = encode_covering_value(&exact_single, &inc, None);
+        assert_eq!(enc_exact_single.len(), COVERING_INLINE_LIMIT);
+        let dec_exact_single = decode_covering_value(&enc_exact_single, inc.len()).unwrap();
+        assert!(!dec_exact_single.has_deferred);
+        assert_eq!(dec_exact_single.fields[0], CoveringFieldValue::Inline(CanonicalValue::String("s".repeat(884))));
+
+        //    8b. Step 1 entry: `preview_field` starts `Slot::Inline` (<= max_single) with `total > 900`:
+        //        - `s.len() == max_bytes` (200 B) stays `Inline` while sibling overflows (kills `s.len() > max_bytes` `> -> >=`).
+        let step1_eq = mk_row(
+            "e1",
+            vec![
+                (FieldId(1), CanonicalValue::String("a".repeat(720))),
+                (FieldId(4), CanonicalValue::String("p".repeat(200))),
+            ],
+        );
+        let enc_step1_eq = encode_covering_value(&step1_eq, &inc, Some((FieldId(4), 200)));
+        let dec_step1_eq = decode_covering_value(&enc_step1_eq, inc.len()).unwrap();
+        assert_eq!(dec_step1_eq.fields[0], CoveringFieldValue::Deferred);
+        assert_eq!(dec_step1_eq.fields[3], CoveringFieldValue::Inline(CanonicalValue::String("p".repeat(200))));
+
+        //        - `s.len() > max_bytes` (600 B > 100 B, still <= max_single) enters Step 1, frees full 606 B
+        //          and leaves exact `slack == 2 + 100` (kills `total = total - old_len + 1` AND `slack >= 2 + full_prefix.len()` `>= -> >` and `+ -> *`!).
+        //          ext_id = "e1" -> header_len = 7 B; f1 = 783 B string (1+5+783 = 789 B); f2 absent (1 B); f3 absent (1 B);
+        //          f4 deferred tag (1 B) -> total after Step 1 = 7 + 789 + 1 + 1 + 1 = 799 B? Wait: want slack == 102 -> total = 798 B -> f1 string len = 782 B (1+5+782=788 B).
+        let step1_gt = mk_row(
+            "e1",
+            vec![
+                (FieldId(1), CanonicalValue::String("a".repeat(782))),
+                (FieldId(4), CanonicalValue::String("p".repeat(600))),
+            ],
+        );
+        let enc_step1_gt = encode_covering_value(&step1_gt, &inc, Some((FieldId(4), 100)));
+        assert_eq!(enc_step1_gt.len(), COVERING_INLINE_LIMIT);
+        let dec_step1_gt = decode_covering_value(&enc_step1_gt, inc.len()).unwrap();
+        assert!(dec_step1_gt.has_deferred);
+        assert!(!dec_step1_gt.preview_trimmed, "exact slack == 2 + full_prefix.len() must NOT set preview_trimmed");
+        assert_eq!(dec_step1_gt.fields[0], CoveringFieldValue::Inline(CanonicalValue::String("a".repeat(782))));
+        assert_eq!(dec_step1_gt.fields[3], CoveringFieldValue::DeferredWithPreview("p".repeat(100)));
+
+        //        - 1 B larger (`f1 = 783 B`): real `total = 799`, `slack = 101 < 102` -> `preview_trimmed == true`, `p.len() == 99`
+        //          (kills `total = total - old_len + 1` `+ -> -` and `+ -> *`, which would leave `slack >= 102` and overflow 900 B!).
+        let step1_gt_trimmed = mk_row(
+            "e1",
+            vec![
+                (FieldId(1), CanonicalValue::String("a".repeat(783))),
+                (FieldId(4), CanonicalValue::String("p".repeat(600))),
+            ],
+        );
+        let enc_step1_gt_trim = encode_covering_value(&step1_gt_trimmed, &inc, Some((FieldId(4), 100)));
+        assert_eq!(enc_step1_gt_trim.len(), COVERING_INLINE_LIMIT);
+        let dec_step1_gt_trim = decode_covering_value(&enc_step1_gt_trim, inc.len()).unwrap();
+        assert!(dec_step1_gt_trim.has_deferred);
+        assert!(dec_step1_gt_trim.preview_trimmed, "slack=101 < 102 must trim preview by 1 B");
+        assert_eq!(dec_step1_gt_trim.fields[3], CoveringFieldValue::DeferredWithPreview("p".repeat(99)));
+
+        // Projected decode skips unrequested inline & preview slots while preserving wanted ones.
+        let proj = decode_covering_value_projected(&enc_heavy, inc.len(), &[false, true, false, false]).unwrap();
+        assert_eq!(proj.fields[0], CoveringFieldValue::Absent);
+        assert_eq!(proj.fields[1], CoveringFieldValue::Inline(CanonicalValue::String("b".repeat(250))));
+        assert_eq!(proj.fields[2], CoveringFieldValue::Absent);
+        assert_eq!(proj.fields[3], CoveringFieldValue::Absent);
+        assert_eq!(
+            decode_covering_value_projected(&enc_heavy, inc.len(), &[true]).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        // `COVERING_FLAG_PREVIEW_TRIMMED` without any preview slot fails closed as Corrupted.
+        let mut bad_trim = enc_short.clone();
+        bad_trim[0] |= COVERING_FLAG_PREVIEW_TRIMMED;
+        assert_eq!(decode_covering_value(&bad_trim, inc.len()).unwrap_err().code, ErrorCode::Corrupted);
     }
 }
