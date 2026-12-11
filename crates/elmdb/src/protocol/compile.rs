@@ -1,0 +1,486 @@
+use super::*;
+
+/// Parses a string-named `QuerySpec` into a typed integer-ID `LogicalPlan` once at the boundary!
+pub fn compile_query_spec<F>(schema: &CompiledSchema, spec: &QuerySpec, resolve_ext_id: F) -> Result<LogicalPlan>
+where
+    F: FnMut(&str) -> Result<Option<EntityKey>>,
+{
+    compile_query_spec_with_literals(schema, spec, &[], resolve_ext_id)
+}
+
+/// Parses a `CanonicalQuerySpec` (preserving native `Date`/`Uint8Array`/`BigInt` literals)
+/// into a typed integer-ID `LogicalPlan`.
+pub fn compile_query_spec_canonical<F>(
+    schema: &CompiledSchema,
+    spec: &CanonicalQuerySpec,
+    resolve_ext_id: F,
+) -> Result<LogicalPlan>
+where
+    F: FnMut(&str) -> Result<Option<EntityKey>>,
+{
+    compile_query_spec_with_literals(schema, &spec.spec, &spec.literals, resolve_ext_id)
+}
+
+pub(super) fn compile_query_spec_with_literals<F>(
+    schema: &CompiledSchema,
+    spec: &QuerySpec,
+    literals: &[CanonicalValue],
+    mut resolve_ext_id: F,
+) -> Result<LogicalPlan>
+where
+    F: FnMut(&str) -> Result<Option<EntityKey>>,
+{
+    let mut lit = LiteralCursor::new(literals);
+    let (mut active_type, mut node) = match &spec.source {
+        QuerySource::Type { type_name, include_trashed } => {
+            let td = schema
+                .type_by_name_any(type_name)
+                .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'")))?;
+            (Some(td.id), LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: *include_trashed }))
+        }
+        QuerySource::Types { type_names, include_trashed } => {
+            let mut tids = Vec::with_capacity(type_names.len());
+            for tn in type_names {
+                let td = schema
+                    .type_by_name_any(tn)
+                    .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{tn}'")))?;
+                tids.push(td.id);
+            }
+            let single = if tids.len() == 1 { Some(tids[0]) } else { None };
+            (single, LogicalNode::Source(SourceSpec::Types { type_ids: tids, include_trashed: *include_trashed }))
+        }
+        QuerySource::AllEntities { include_trashed } => {
+            (None, LogicalNode::Source(SourceSpec::AllEntities { include_trashed: *include_trashed }))
+        }
+        QuerySource::Ids { ids } => {
+            let mut keys = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(k) = resolve_ext_id(id)? {
+                    keys.push(k);
+                }
+            }
+            (None, LogicalNode::Source(SourceSpec::LiteralKeys(keys)))
+        }
+    };
+
+    for step in &spec.steps {
+        match step {
+            QueryStep::Filter { expr } => {
+                let compiled = compile_filter(schema, active_type, expr, &mut lit, &mut resolve_ext_id)?;
+                node = LogicalNode::Filter { input: Box::new(node), expr: compiled };
+            }
+            QueryStep::Score { spec: score_spec } => {
+                let compiled = compile_score(schema, active_type, score_spec, &mut resolve_ext_id)?;
+                node = LogicalNode::Score { input: Box::new(node), spec: compiled };
+            }
+            QueryStep::Hops { rel_kinds, dir, min_hops, max_hops } => {
+                let rks = resolve_rel_kinds(schema, rel_kinds)?;
+                let d = parse_edge_dir(dir)?;
+                active_type = None;
+                node = LogicalNode::Traverse {
+                    input: Box::new(node),
+                    spec: TraverseSpec::Hops { rel_kinds: rks, dir: d, min_hops: *min_hops, max_hops: *max_hops },
+                };
+            }
+            QueryStep::ShortestPath { rel_kinds, dir, target_id, max_hops } => {
+                let rks = resolve_rel_kinds(schema, rel_kinds)?;
+                let d = parse_edge_dir(dir)?;
+                let target = resolve_ext_id(target_id)?.unwrap_or(EntityKey(0));
+                active_type = None;
+                node = LogicalNode::Traverse {
+                    input: Box::new(node),
+                    spec: TraverseSpec::ShortestPath { rel_kinds: rks, dir: d, target, max_hops: *max_hops },
+                };
+            }
+            QueryStep::Distinct => {
+                node = LogicalNode::Distinct { input: Box::new(node) };
+            }
+            QueryStep::OrderSlice {
+                by,
+                field,
+                dir,
+                locale,
+                after_cursor,
+                after_id,
+                after_score,
+                after_value,
+                offset,
+                limit,
+            } => {
+                let odir = parse_order_dir(dir)?;
+                let mut order_field_kind: Option<&FieldKind> = None;
+                let order = match by.as_str() {
+                    "id" | "entityKey" => OrderSpec::EntityKey(odir),
+                    "score" => OrderSpec::Score(odir),
+                    "field" => {
+                        let fname = field.as_deref().ok_or_else(|| {
+                            ElmdbError::new(ErrorCode::InvalidArgument, "OrderSlice by='field' requires field")
+                        })?;
+                        let (fid, fkind) = resolve_field_def(schema, active_type, fname)?;
+                        order_field_kind = Some(fkind);
+                        OrderSpec::Field { field: fid, dir: odir, locale: locale.clone() }
+                    }
+                    other => {
+                        return Err(ElmdbError::new(ErrorCode::InvalidArgument, format!("invalid order by '{other}'")));
+                    }
+                };
+                if after_cursor.is_some() && (after_id.is_some() || after_score.is_some() || after_value.is_some()) {
+                    return Err(ElmdbError::new(
+                        ErrorCode::InvalidArgument,
+                        "OrderSlice cannot combine afterCursor with afterId, afterScore, or afterValue",
+                    ));
+                }
+                if offset.is_some()
+                    && (after_cursor.is_some() || after_id.is_some() || after_score.is_some() || after_value.is_some())
+                {
+                    return Err(ElmdbError::new(
+                        ErrorCode::InvalidArgument,
+                        "OrderSlice cannot combine offset with afterCursor, afterId, afterScore, or afterValue",
+                    ));
+                }
+                let mut consumed_after_value = false;
+                let after = if let Some(off) = *offset {
+                    if off > 0 { Some(Cursor::Offset(off)) } else { None }
+                } else if let Some(token) = after_cursor {
+                    let expected_hash = plan_cursor_fingerprint(&node, &order);
+                    Some(decode_opaque_cursor(token, &expected_hash, &order)?)
+                } else if let Some(aid) = after_id {
+                    let key = resolve_ext_id(aid)?.ok_or_else(|| {
+                        ElmdbError::new(ErrorCode::EntityNotFound, format!("cursor entity '{aid}' not found"))
+                    })?;
+                    match &order {
+                        OrderSpec::EntityKey(_) => Some(Cursor::EntityKey(key)),
+                        OrderSpec::Score(_) => {
+                            let score = after_score.ok_or_else(|| {
+                                ElmdbError::new(ErrorCode::InvalidArgument, "score cursor requires afterScore")
+                            })?;
+                            if !score.is_finite() {
+                                return Err(ElmdbError::new(
+                                    ErrorCode::InvalidArgument,
+                                    "score cursor afterScore must be finite",
+                                ));
+                            }
+                            Some(Cursor::Score { score, key })
+                        }
+                        OrderSpec::Field { .. } => {
+                            let val = match after_value.as_ref() {
+                                Some(v) => {
+                                    consumed_after_value = true;
+                                    lit.coerce(v, order_field_kind, &mut resolve_ext_id)?
+                                }
+                                None => CanonicalValue::Null,
+                            };
+                            Some(Cursor::Field { value: val, key })
+                        }
+                    }
+                } else {
+                    None
+                };
+                if after_value.is_some() && !consumed_after_value {
+                    lit.skip_one()?;
+                }
+                node = LogicalNode::OrderSlice { input: Box::new(node), order, after, limit: *limit };
+            }
+            QueryStep::GraphPpr { rel_kinds, weighted, seeds, damping, iterations, tolerance } => {
+                if *iterations > elmdb_query::graph::MAX_GRAPH_ITERATIONS {
+                    return Err(ElmdbError::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "PPR iterations {iterations} exceeds maximum {}",
+                            elmdb_query::graph::MAX_GRAPH_ITERATIONS
+                        ),
+                    ));
+                }
+                let rks = resolve_rel_kinds(schema, rel_kinds)?;
+                let mut resolved_seeds = Vec::with_capacity(seeds.len());
+                for (id, w) in seeds {
+                    if let Some(k) = resolve_ext_id(id)? {
+                        resolved_seeds.push((k, *w));
+                    }
+                }
+                node = LogicalNode::GraphAnalyze {
+                    input: Box::new(node),
+                    spec: GraphAnalyzeSpec::Ppr {
+                        rel_kinds: rks,
+                        weighted: *weighted,
+                        seeds: resolved_seeds,
+                        damping: *damping,
+                        iterations: *iterations,
+                        tolerance: *tolerance,
+                    },
+                };
+            }
+            QueryStep::GraphWeakComponents { rel_kinds } => {
+                let rks = resolve_rel_kinds(schema, rel_kinds)?;
+                node = LogicalNode::GraphAnalyze {
+                    input: Box::new(node),
+                    spec: GraphAnalyzeSpec::WeakComponents { rel_kinds: rks },
+                };
+            }
+            QueryStep::GraphScc { rel_kinds } => {
+                let rks = resolve_rel_kinds(schema, rel_kinds)?;
+                node =
+                    LogicalNode::GraphAnalyze { input: Box::new(node), spec: GraphAnalyzeSpec::Scc { rel_kinds: rks } };
+            }
+            QueryStep::GraphTopoSort { rel_kinds } => {
+                let rks = resolve_rel_kinds(schema, rel_kinds)?;
+                node = LogicalNode::GraphAnalyze {
+                    input: Box::new(node),
+                    spec: GraphAnalyzeSpec::TopoSort { rel_kinds: rks },
+                };
+            }
+            QueryStep::GraphLeiden { rel_kinds, weighted, resolution, seed, iterations } => {
+                if *iterations > elmdb_query::graph::MAX_GRAPH_ITERATIONS {
+                    return Err(ElmdbError::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "Leiden iterations {iterations} exceeds maximum {}",
+                            elmdb_query::graph::MAX_GRAPH_ITERATIONS
+                        ),
+                    ));
+                }
+                let rks = resolve_rel_kinds(schema, rel_kinds)?;
+                node = LogicalNode::GraphAnalyze {
+                    input: Box::new(node),
+                    spec: GraphAnalyzeSpec::Leiden {
+                        rel_kinds: rks,
+                        weighted: *weighted,
+                        resolution: *resolution,
+                        seed: *seed,
+                        iterations: *iterations,
+                    },
+                };
+            }
+            QueryStep::GraphJaccard { rel_kinds, dir, seed_id, top_k } => {
+                let rks = resolve_rel_kinds(schema, rel_kinds)?;
+                let d = parse_edge_dir(dir)?;
+                let seed = resolve_ext_id(seed_id)?.unwrap_or(EntityKey(0));
+                node = LogicalNode::GraphAnalyze {
+                    input: Box::new(node),
+                    spec: GraphAnalyzeSpec::Jaccard { rel_kinds: rks, dir: d, seed, top_k: *top_k },
+                };
+            }
+            QueryStep::GraphAdamicAdar { rel_kinds, dir, seed_id, top_k } => {
+                let rks = resolve_rel_kinds(schema, rel_kinds)?;
+                let d = parse_edge_dir(dir)?;
+                let seed = resolve_ext_id(seed_id)?.unwrap_or(EntityKey(0));
+                node = LogicalNode::GraphAnalyze {
+                    input: Box::new(node),
+                    spec: GraphAnalyzeSpec::AdamicAdar { rel_kinds: rks, dir: d, seed, top_k: *top_k },
+                };
+            }
+        }
+    }
+
+    if let Some(term) = &spec.terminal {
+        let terminal = match term {
+            QueryTerminal::Ids => TerminalSpec::Ids,
+            QueryTerminal::Rows { fields, preview_fields } => {
+                let mut compiled_previews = BTreeMap::new();
+                for (name, &max_bytes) in preview_fields {
+                    if max_bytes == 0 {
+                        return Err(ElmdbError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("previewFields entry '{name}' maxBytes must be > 0"),
+                        ));
+                    }
+                    let (fid, fkind) = resolve_field_def(schema, active_type, name)?;
+                    if !matches!(fkind, FieldKind::String) {
+                        return Err(ElmdbError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("previewFields entry '{name}' must reference a String field"),
+                        ));
+                    }
+                    compiled_previews.insert(fid, max_bytes);
+                }
+                let mask = match fields {
+                    Some(names) => {
+                        let mut fm = FieldMask::empty();
+                        for n in names {
+                            fm.insert(resolve_field_id(schema, active_type, n)?);
+                        }
+                        for &fid in compiled_previews.keys() {
+                            fm.insert(fid);
+                        }
+                        Some(fm)
+                    }
+                    None => None,
+                };
+                TerminalSpec::Rows { fields: mask, preview_fields: compiled_previews }
+            }
+            QueryTerminal::Hits { fields, highlights } => {
+                let mask = match fields {
+                    Some(names) => {
+                        let mut fm = FieldMask::empty();
+                        for n in names {
+                            fm.insert(resolve_field_id(schema, active_type, n)?);
+                        }
+                        Some(fm)
+                    }
+                    None => None,
+                };
+                TerminalSpec::Hits { fields: mask, highlights: *highlights }
+            }
+            QueryTerminal::Count => TerminalSpec::Count,
+            QueryTerminal::Exists => TerminalSpec::Exists,
+            QueryTerminal::Sum { field } => TerminalSpec::Sum(resolve_field_id(schema, active_type, field)?),
+            QueryTerminal::MinMax { field } => TerminalSpec::MinMax(resolve_field_id(schema, active_type, field)?),
+            QueryTerminal::GroupBy { field, counts_only } => TerminalSpec::GroupBy {
+                field: resolve_field_id(schema, active_type, field)?,
+                counts_only: *counts_only,
+            },
+            QueryTerminal::Degrees { rel_kinds, dir } => {
+                TerminalSpec::Degrees { rel_kinds: resolve_rel_kinds(schema, rel_kinds)?, dir: parse_edge_dir(dir)? }
+            }
+        };
+        node = LogicalNode::Terminal { input: Box::new(node), terminal };
+    }
+
+    lit.finish()?;
+    Ok(LogicalPlan::new(node))
+}
+
+pub(super) fn compile_filter<F>(
+    schema: &CompiledSchema,
+    active_type: Option<elmdb_engine::TypeId>,
+    expr: &QueryFilter,
+    lit: &mut LiteralCursor<'_>,
+    resolve_ext_id: &mut F,
+) -> Result<FilterExpr>
+where
+    F: FnMut(&str) -> Result<Option<EntityKey>>,
+{
+    Ok(match expr {
+        QueryFilter::Eq { field, value } => {
+            let (fid, fkind) = resolve_field_def(schema, active_type, field)?;
+            FilterExpr::Eq(fid, lit.coerce(value, Some(fkind), resolve_ext_id)?)
+        }
+        QueryFilter::Ne { field, value } => {
+            let (fid, fkind) = resolve_field_def(schema, active_type, field)?;
+            FilterExpr::Ne(fid, lit.coerce(value, Some(fkind), resolve_ext_id)?)
+        }
+        QueryFilter::In { field, values } => {
+            let (fid, fkind) = resolve_field_def(schema, active_type, field)?;
+            let mut vs = Vec::with_capacity(values.len());
+            for v in values {
+                vs.push(lit.coerce(v, Some(fkind), resolve_ext_id)?);
+            }
+            FilterExpr::In(fid, vs)
+        }
+        QueryFilter::Range { field, low, high } => {
+            let (fid, fkind) = resolve_field_def(schema, active_type, field)?;
+            FilterExpr::Range {
+                field: fid,
+                low: match low {
+                    Some((v, inc)) => Some((lit.coerce(v, Some(fkind), resolve_ext_id)?, *inc)),
+                    None => None,
+                },
+                high: match high {
+                    Some((v, inc)) => Some((lit.coerce(v, Some(fkind), resolve_ext_id)?, *inc)),
+                    None => None,
+                },
+            }
+        }
+        QueryFilter::StartsWith { field, prefix } => {
+            FilterExpr::StartsWith(resolve_field_id(schema, active_type, field)?, prefix.clone())
+        }
+        QueryFilter::Contains { field, needle } => {
+            FilterExpr::Contains(resolve_field_id(schema, active_type, field)?, needle.clone())
+        }
+        QueryFilter::Regex { field, pattern } => {
+            FilterExpr::Regex(resolve_field_id(schema, active_type, field)?, pattern.clone())
+        }
+        QueryFilter::IsNull { field } => FilterExpr::IsNull(resolve_field_id(schema, active_type, field)?),
+        QueryFilter::IsPresent { field } => FilterExpr::IsPresent(resolve_field_id(schema, active_type, field)?),
+        QueryFilter::HasLink { rel_kinds, dir, target_id } => {
+            let target = match target_id {
+                Some(id) => Some(resolve_ext_id(id)?.unwrap_or(EntityKey(0))),
+                None => None,
+            };
+            FilterExpr::HasLink { rel_kinds: resolve_rel_kinds(schema, rel_kinds)?, dir: parse_edge_dir(dir)?, target }
+        }
+        QueryFilter::And { filters } => {
+            let mut out = Vec::with_capacity(filters.len());
+            for f in filters {
+                out.push(compile_filter(schema, active_type, f, lit, resolve_ext_id)?);
+            }
+            FilterExpr::And(out)
+        }
+        QueryFilter::Or { filters } => {
+            let mut out = Vec::with_capacity(filters.len());
+            for f in filters {
+                out.push(compile_filter(schema, active_type, f, lit, resolve_ext_id)?);
+            }
+            FilterExpr::Or(out)
+        }
+        QueryFilter::Not { filter } => {
+            FilterExpr::Not(Box::new(compile_filter(schema, active_type, filter, lit, resolve_ext_id)?))
+        }
+    })
+}
+
+pub(super) fn compile_score<F>(
+    schema: &CompiledSchema,
+    active_type: Option<elmdb_engine::TypeId>,
+    spec: &QueryScore,
+    resolve_ext_id: &mut F,
+) -> Result<ScoreSpec>
+where
+    F: FnMut(&str) -> Result<Option<EntityKey>>,
+{
+    Ok(match spec {
+        QueryScore::Bm25f { index, query, require_all, prefix, phrase, top_k } => ScoreSpec::Bm25f {
+            index_id: resolve_index_id(schema, active_type, index)?,
+            query: query.clone(),
+            require_all: *require_all,
+            prefix: *prefix,
+            phrase: phrase.clone(),
+            top_k: *top_k,
+        },
+        QueryScore::VectorNear { index, vector, top_k } => ScoreSpec::VectorNear {
+            index_id: resolve_index_id(schema, active_type, index)?,
+            vector: vector.clone(),
+            top_k: *top_k,
+        },
+        QueryScore::VectorLike { index, seed_id, top_k } => ScoreSpec::VectorLike {
+            index_id: resolve_index_id(schema, active_type, index)?,
+            seed: resolve_ext_id(seed_id)?.unwrap_or(EntityKey(0)),
+            top_k: *top_k,
+        },
+        QueryScore::RankIndex { index } => {
+            ScoreSpec::RankIndex { index_id: resolve_index_id(schema, active_type, index)? }
+        }
+        QueryScore::FuzzyLabel { field, query, max_distance } => {
+            if *max_distance > 2 {
+                return Err(ElmdbError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("fuzzyLabel maxDistance must be 0, 1, or 2 (got {max_distance})"),
+                ));
+            }
+            ScoreSpec::FuzzyLabel {
+                field: resolve_field_id(schema, active_type, field)?,
+                query: query.clone(),
+                max_distance: *max_distance,
+            }
+        }
+        QueryScore::RecencyDecay { field, now_ms, half_life_ms } => ScoreSpec::RecencyDecay {
+            field: resolve_field_id(schema, active_type, field)?,
+            now_ms: *now_ms,
+            half_life_ms: *half_life_ms,
+        },
+        QueryScore::Fuse { inputs, method, rrf_k } => {
+            let mut compiled = Vec::with_capacity(inputs.len());
+            for (sub, w) in inputs {
+                compiled.push((compile_score(schema, active_type, sub, resolve_ext_id)?, *w));
+            }
+            let fuse_method = match method.as_str() {
+                "" | "rrf" | "Rrf" => FuseMethod::Rrf { k: rrf_k.unwrap_or(60.0) },
+                "linear" | "linearNormalized" | "LinearNormalized" => FuseMethod::LinearNormalized,
+                other => {
+                    return Err(ElmdbError::new(ErrorCode::InvalidArgument, format!("invalid fuse method '{other}'")));
+                }
+            };
+            ScoreSpec::Fuse { inputs: compiled, method: fuse_method }
+        }
+    })
+}
