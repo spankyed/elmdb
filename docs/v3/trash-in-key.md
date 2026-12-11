@@ -24,7 +24,7 @@ With trash state encoded directly in the key tag:
 
 ## 1.1 Mandatory Invariants (Implemented & Asserted)
 
-1. **Single authoritative writer (`apply_entity_trash_state`):** One function in `crates/elmdb-engine/src/commit.rs` mutates both `RowHeader.flags` (`FLAG_TRASHED`) and the `TAG_TYPE_LIVE` / `TAG_TYPE_TRASHED` membership keys in `dbs.adj` in the same call (`Create`, `BulkLoad`, `Trash`, `Restore`, `Destroy`). Nothing else in `commit.rs` calls `make_trashed_flags` or writes `TAG_TYPE_LIVE` / `TAG_TYPE_TRASHED`.
+1. **Single authoritative writer (`apply_entity_trash_state`):** One function in `crates/elmdb-engine/src/commit/ops.rs` mutates both `RowHeader.flags` (`FLAG_TRASHED`) and the `TAG_TYPE_LIVE` / `TAG_TYPE_TRASHED` membership keys in `dbs.adj` in the same call (`Create`, `BulkLoad`, `Trash`, `Restore`, `Destroy`). Nothing else in `commit/` calls `make_trashed_flags` or writes `TAG_TYPE_LIVE` / `TAG_TYPE_TRASHED`.
 2. **Bijection verification & savepoint rollback:** `check_primary_integrity` verifies exact bijection (live <-> `TAG_TYPE_LIVE` and absent from `TAG_TYPE_TRASHED`; trashed <-> `TAG_TYPE_TRASHED` and absent from `TAG_TYPE_LIVE`; zero orphans or tag mismatches). `crates/elmdb/tests/oracle_state_machine.rs` exercises `Trash -> Restore -> Destroy` across nested inner rollbacks, outer rollbacks, and outer commits after rolled-back inner savepoints.
 3. **Watch invalidation:** `Trash` and `Restore` invalidate watches on **both** live (`includeTrashed: false`) and with-trashed (`includeTrashed: true`) type counts, asserted in `crates/elmdb/tests/trash_in_key.rs`.
 
@@ -58,7 +58,7 @@ With trash state encoded directly in the key tag:
 
 ## 3. Mutation Mechanics
 
-All mutations happen atomically inside `Engine`'s write transaction via `apply_entity_trash_state` (`crates/elmdb-engine/src/commit.rs`):
+All mutations happen atomically inside `Engine`'s write transaction via `apply_entity_trash_state` (`crates/elmdb-engine/src/commit/ops.rs`):
 
 | Operation | `TAG_TYPE_LIVE` (`0x05`) | `TAG_TYPE_TRASHED` (`0x06`) | Write delta vs. prior layout |
 | :--- | :--- | :--- | :--- |
@@ -90,7 +90,7 @@ Normal `Create` / `Update` / `Destroy` pay zero additional writes.
 - `Database::stats()` reports `live + trashed` per type via `count_type_keys(..., true)` (with `scan_type_keys` fallback for uncounted stores).
 
 ### 4.4 `check_primary_integrity`
-`check_primary_integrity` (`crates/elmdb-engine/src/commit.rs`) verifies exact bijection:
+`check_primary_integrity` (`crates/elmdb-engine/src/commit/integrity.rs`) verifies exact bijection:
 - Every live entity in `dbs.entities` has an entry in `TAG_TYPE_LIVE` and **not** in `TAG_TYPE_TRASHED`.
 - Every trashed entity in `dbs.entities` has an entry in `TAG_TYPE_TRASHED` and **not** in `TAG_TYPE_LIVE`.
 - No orphan or mismatched keys exist in either `TAG_TYPE_LIVE` or `TAG_TYPE_TRASHED`.
@@ -100,5 +100,5 @@ Normal `Create` / `Update` / `Destroy` pay zero additional writes.
 ## 5. Format Version & Verification
 
 Because `v3` (`feat/elmdb-v3`) is unshipped and has no production databases:
-- `DB_FORMAT_VERSION` is bumped to `4` in `crates/elmdb-engine/src/commit.rs` with zero backward-compatibility shims; pre-cutover format-3 databases fail closed on open (`ErrorCode::Corrupted`), verified by `crates/elmdb/tests/trash_in_key.rs`.
+- `DB_FORMAT_VERSION` is bumped to `4` in `crates/elmdb-engine/src/commit/mod.rs` with zero backward-compatibility shims; pre-cutover format-3 databases fail closed on open (`ErrorCode::Corrupted`), verified by `crates/elmdb/tests/trash_in_key.rs`.
 - Verified by `crates/elmdb/tests/trash_in_key.rs`, `crates/elmdb/tests/oracle_state_machine.rs`, and `crates/elmdb-query/src/exec/tests.rs` unit tests.
