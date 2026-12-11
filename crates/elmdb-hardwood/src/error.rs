@@ -85,6 +85,10 @@ pub enum HardwoodError {
     #[error("sequence epoch {epoch} exceeds JavaScript safe-integer bound (max epoch 2097151)")]
     SequenceRangeExceeded { epoch: u32 },
 
+    /// Database handle was opened read-only and cannot perform mutations or lock-taking operations.
+    #[error("database is opened read-only")]
+    ReadOnly,
+
     /// Database handle was closed before the operation or durability wait completed.
     #[error("hardwood store handle is closed")]
     Closed,
@@ -170,6 +174,7 @@ impl From<HardwoodError> for StorageError {
             HardwoodError::SequenceRangeExceeded { epoch } => StorageError::ResourceLimit(format!(
                 "sequence epoch {epoch} exceeds JavaScript Number.MAX_SAFE_INTEGER bound"
             )),
+            HardwoodError::ReadOnly => StorageError::ReadOnly,
             HardwoodError::Closed => StorageError::Closed,
             HardwoodError::Door(door_err) => StorageError::InvalidState(door_err.to_string()),
         }

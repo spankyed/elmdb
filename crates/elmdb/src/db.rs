@@ -1098,7 +1098,9 @@ impl Database {
     pub fn replaced_elsewhere(&self) -> Result<Option<u64>> {
         let _eng = self.enter_op()?;
         self.forbid_inside_txn("replacedElsewhere")?;
-        self.store.replaced_elsewhere().map_err(|e| ElmdbError::from(StorageError::from(e)))
+        retry_on_snapshot_expired(|| {
+            self.store.replaced_elsewhere().map_err(|e| ElmdbError::from(StorageError::from(e)))
+        })
     }
 
     /// Adopts replacement `epoch` if it still matches head `meta["replacement_epoch"]`, clearing
@@ -1106,7 +1108,9 @@ impl Database {
     pub fn adopt_replacement(&self, epoch: u64) -> Result<bool> {
         self.forbid_inside_txn("adoptReplacement")?;
         let adopted_meta = self.lifecycle.with_exclusive_replace(|old_eng| {
-            let adopted = self.store.adopt_replacement(epoch).map_err(|e| ElmdbError::from(StorageError::from(e)))?;
+            let adopted = retry_on_snapshot_expired(|| {
+                self.store.adopt_replacement(epoch).map_err(|e| ElmdbError::from(StorageError::from(e)))
+            })?;
             if adopted {
                 self.query_engine.clear_cache();
                 let (new_eng, committed, schema_epoch) = self.rebuild_engine_after_replacement(old_eng)?;

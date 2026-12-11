@@ -180,6 +180,11 @@ fn cross_thread_wait_for_commit_wakes_on_external_commit() {
         .expect("seed");
     assert_eq!(store.committed().expect("committed"), seed.seq);
 
+    // Timeout with no new commit returns `Ok(None)`.
+    let timed_out =
+        store.wait_for_commit(seed.seq, std::time::Duration::from_millis(5)).expect("wait_for_commit timeout");
+    assert_eq!(timed_out, None, "wait_for_commit must return None when timeout elapses without commit");
+
     let path = dir.path().to_path_buf();
     let writer = std::thread::spawn(move || {
         // Second thread opens its own hardwood handle on the same directory.
@@ -198,12 +203,61 @@ fn cross_thread_wait_for_commit_wakes_on_external_commit() {
         c2.seq
     });
 
-    let woken = store.wait_for_commit(seed.seq).expect("wait_for_commit");
+    let woken = store
+        .wait_for_commit(seed.seq, std::time::Duration::from_secs(5))
+        .expect("wait_for_commit")
+        .expect("expected wake before 5s deadline");
     let written = writer.join().expect("join writer");
     assert!(woken >= written, "woken={woken:?} written={written:?}");
     let (got, _) =
         store.read(|snap| Ok::<_, HardwoodError>(snap.get(TREE_META, b"from_other")?)).expect("read external commit");
     assert_eq!(got.as_deref(), Some(&b"2"[..]));
+}
+
+#[test]
+fn open_read_only_writes_zero_files_reads_committed_data_and_refuses_writes() {
+    let dir = tempdir().expect("tempdir");
+    {
+        let store = HardwoodStore::open(dir.path()).expect("open rw");
+        let ((), c) = store
+            .write(|tx| {
+                tx.put(TREE_ENTITIES, b"k1", b"v1")?;
+                Ok::<_, HardwoodError>(())
+            })
+            .expect("write k1");
+        store.wait_durable_strict(c.seq).expect("sync k1");
+        store.close();
+    }
+
+    let entries_before: std::collections::BTreeSet<String> = std::fs::read_dir(dir.path())
+        .expect("read_dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(entries_before.contains("data"), "hardwood data file must exist: {entries_before:?}");
+
+    let ro = HardwoodStore::open_read_only(dir.path()).expect("open_read_only");
+    let entries_during: std::collections::BTreeSet<String> = std::fs::read_dir(dir.path())
+        .expect("read_dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries_during, entries_before, "open_read_only must not create any files or new own-* entries");
+
+    let (val, seq) =
+        ro.read(|snap| Ok::<_, HardwoodError>(snap.get(TREE_ENTITIES, b"k1")?)).expect("read k1 on read_only");
+    assert_eq!(val.as_deref(), Some(&b"v1"[..]));
+    assert!(seq > Seq::NONE);
+    assert_eq!(ro.committed().expect("committed"), seq);
+    assert_eq!(ro.durable(Seq::NONE).expect("durable none"), Durability::Durable);
+    assert_eq!(ro.durable(seq).expect("durable seq"), Durability::NotYet);
+
+    let write_err = ro
+        .write(|tx| {
+            tx.put(TREE_ENTITIES, b"k2", b"v2")?;
+            Ok::<_, HardwoodError>(())
+        })
+        .expect_err("write must fail on read_only");
+    assert!(matches!(write_err, HardwoodError::ReadOnly), "expected ReadOnly, got {write_err:?}");
+    ro.close();
 }
 
 #[test]

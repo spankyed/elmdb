@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use elmdb_hardwood::{Durability, HardwoodError, HardwoodStore, Seq, TREE_ENTITIES, seq_to_u64, u64_to_seq};
 use tempfile::tempdir;
 
-/// `hardwood-kernel` lockfile layout constants (`crates/kernel/src/lockfile.rs` @ `d21d41b1`, W4 membership-word).
+/// `hardwood-kernel` lockfile layout constants (`crates/kernel/src/lockfile.rs` @ `eb8bb89a`, W4 membership-word).
 const LOCKFILE_LAYOUT_V4: u64 = u64::from_le_bytes(*b"hwlock\x04\x00");
 const LOCKFILE_GENERATION_WORD: u64 = 3;
 const LOCKFILE_POISONED_BIT: u64 = 1u64 << 63;

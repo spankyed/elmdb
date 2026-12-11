@@ -8,12 +8,8 @@ import sys
 import tarfile
 import tempfile
 
-# Set to `None` once hardwood implements zero-write read-only open (spankyed/hardwood#263).
-SKIP_REASON = (
-    "hardwood backend does not yet support zero-write read-only open on EROFS mounts "
-    "(Directory::open unconditionally creates own-<id>.new); tracked in "
-    "https://github.com/spankyed/hardwood/issues/263"
-)
+# Zero-write read-only open landed in spankyed/hardwood#263 (`hardwood::ReadOnly`).
+SKIP_REASON = None
 
 if SKIP_REASON is not None:
     print(f"SKIPPED check-read-only-mount.py: {SKIP_REASON}")
@@ -78,8 +74,8 @@ with tempfile.TemporaryDirectory(prefix="elmdb-erofs-mutation-") as temporary:
         archive.extractall(root)
     source = root / "crates/elmdb/src/db.rs"
     code = source.read_text()
-    target = "HardwoodKvStore::open_with_feed_cap(dir, options.read_only, options.unsafe_test_feed_cap_segments)"
-    replacement = "HardwoodKvStore::open_with_feed_cap(dir, false, options.unsafe_test_feed_cap_segments)"
+    target = "HardwoodKvStore::open_with_feed_cap(&dir, opts.read_only, opts.unsafe_test_feed_cap_segments)"
+    replacement = "HardwoodKvStore::open_with_feed_cap(&dir, false, opts.unsafe_test_feed_cap_segments)"
     assert code.count(target) == 1, "expected exact HardwoodKvStore open call in db.rs"
     source.write_text(code.replace(target, replacement))
     negative = mounted(executable(root, {**os.environ, "CARGO_TARGET_DIR": scratch_target}))
