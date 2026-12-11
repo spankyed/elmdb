@@ -2414,16 +2414,7 @@ mod phase2_unit_tests {
         };
 
         let mk_row = |ext: &str, v: CanonicalValue| PackedRow {
-            header: RowHeader {
-                type_id: TypeId(1),
-                flags: 0,
-                field_count: 1,
-                ext_id: ext.into(),
-                updated_seq: 1,
-                created_at_ms: 1,
-                updated_at_ms: 1,
-                trashed_at_ms: 0,
-            },
+            header: RowHeader::new(TypeId(1), 1, ext.into(), 1, 1, 1, 0),
             fields: BTreeMap::from([(fid, v)]),
             extra: BTreeMap::new(),
         };
@@ -2508,16 +2499,7 @@ mod phase2_unit_tests {
         };
 
         let mk_row = |id: &str, v: i64| PackedRow {
-            header: RowHeader {
-                type_id: TypeId(1),
-                flags: 0,
-                field_count: 1,
-                ext_id: id.into(),
-                updated_seq: 1,
-                created_at_ms: 1,
-                updated_at_ms: 1,
-                trashed_at_ms: 0,
-            },
+            header: RowHeader::new(TypeId(1), 1, id.into(), 1, 1, 1, 0),
             fields: BTreeMap::from([(fid, CanonicalValue::Int(v))]),
             extra: BTreeMap::new(),
         };
@@ -2670,16 +2652,7 @@ mod phase2_unit_tests {
             fields.insert(FieldId(1), CanonicalValue::String("a".repeat(a_len)));
             fields.insert(FieldId(2), CanonicalValue::String("b".repeat(b_len)));
             PackedRow {
-                header: elmdb_engine::RowHeader {
-                    type_id: elmdb_engine::TypeId(1),
-                    flags: 0,
-                    field_count: 2,
-                    ext_id: "r".into(),
-                    updated_seq: 1,
-                    created_at_ms: 1,
-                    updated_at_ms: 1,
-                    trashed_at_ms: 0,
-                },
+                header: elmdb_engine::RowHeader::new(elmdb_engine::TypeId(1), 2, "r".into(), 1, 1, 1, 0),
                 fields,
                 extra: Default::default(),
             }
@@ -2699,16 +2672,15 @@ mod phase2_unit_tests {
                 fields.insert(fid, v);
             }
             PackedRow {
-                header: elmdb_engine::RowHeader {
-                    type_id: elmdb_engine::TypeId(1),
-                    flags: 0,
-                    field_count: fields.len() as u16,
-                    ext_id: ext_id.into(),
-                    updated_seq: 1,
-                    created_at_ms: 1,
-                    updated_at_ms: 1,
-                    trashed_at_ms: 0,
-                },
+                header: elmdb_engine::RowHeader::new(
+                    elmdb_engine::TypeId(1),
+                    fields.len() as u16,
+                    ext_id.into(),
+                    1,
+                    1,
+                    1,
+                    0,
+                ),
                 fields,
                 extra: Default::default(),
             }

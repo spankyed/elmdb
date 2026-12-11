@@ -2144,16 +2144,7 @@ mod phase2_graph_tests {
 
         fn put_entity(txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>, dbs: &SystemDbs, ek: u64) {
             let row = PackedRow {
-                header: RowHeader {
-                    type_id: TypeId(1),
-                    flags: 0,
-                    field_count: 0,
-                    ext_id: format!("e{ek}"),
-                    updated_seq: 1,
-                    created_at_ms: 1,
-                    updated_at_ms: 1,
-                    trashed_at_ms: 0,
-                },
+                header: RowHeader::new(TypeId(1), 0, format!("e{ek}"), 1, 1, 1, 0),
                 fields: BTreeMap::new(),
                 extra: BTreeMap::new(),
             };
@@ -2717,20 +2708,10 @@ mod phase2_graph_tests {
         let mut txn = gate.begin_write().unwrap();
         let dbs = SystemDbs::open_or_create(&mut txn).unwrap();
         let put_entity = |txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>, ek: u64, trashed: bool| {
-            let row = elmdb_engine::PackedRow {
-                header: elmdb_engine::RowHeader {
-                    type_id: TypeId(1),
-                    flags: elmdb_engine::row::make_trashed_flags(trashed),
-                    field_count: 0,
-                    ext_id: format!("e{ek}"),
-                    updated_seq: 1,
-                    created_at_ms: 1,
-                    updated_at_ms: 1,
-                    trashed_at_ms: if trashed { 2 } else { 0 },
-                },
-                fields: Default::default(),
-                extra: Default::default(),
-            };
+            let mut header =
+                elmdb_engine::RowHeader::new(TypeId(1), 0, format!("e{ek}"), 1, 1, 1, if trashed { 2 } else { 0 });
+            header.set_trashed(trashed);
+            let row = elmdb_engine::PackedRow { header, fields: Default::default(), extra: Default::default() };
             let enc = elmdb_engine::row::encode_row(&row).unwrap();
             txn.put(dbs.entities, &EntityKey(ek).to_ne_bytes(), &enc.row_bytes).unwrap();
         };

@@ -2904,16 +2904,7 @@ mod tests {
                 text.push_str(" gamma");
             }
             let row = PackedRow {
-                header: RowHeader {
-                    type_id: TypeId(1),
-                    flags: 0,
-                    field_count: 1,
-                    ext_id: format!("d{i}"),
-                    updated_seq: 1,
-                    created_at_ms: 0,
-                    updated_at_ms: 0,
-                    trashed_at_ms: 0,
-                },
+                header: RowHeader::new(TypeId(1), 1, format!("d{i}"), 1, 0, 0, 0),
                 fields: BTreeMap::from([(FieldId(1), CanonicalValue::String(text))]),
                 extra: BTreeMap::new(),
             };

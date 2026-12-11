@@ -6478,20 +6478,7 @@ mod budget_tests {
         f.insert(FieldId(2), CanonicalValue::Int(7)); // 16 + 16 = 32
         let mut ex = BTreeMap::new();
         ex.insert("ex".into(), CanonicalValue::String("123".into())); // 24 + 2 + (24 + 3) = 53
-        let sample_row = PackedRow {
-            header: RowHeader {
-                type_id: tid,
-                flags: 0,
-                field_count: 2,
-                ext_id: "id123".into(), // len 5
-                updated_seq: 1,
-                created_at_ms: 1,
-                updated_at_ms: 1,
-                trashed_at_ms: 0,
-            },
-            fields: f,
-            extra: ex,
-        };
+        let sample_row = PackedRow { header: RowHeader::new(tid, 2, "id123".into(), 1, 1, 1, 0), fields: f, extra: ex };
         assert_eq!(estimate_row_bytes(&sample_row), 64 + 5 + 44 + 32 + 53);
     }
 

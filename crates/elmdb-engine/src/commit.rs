@@ -19,7 +19,7 @@ use crate::ids::{EntityKey, FieldId, FieldMask, IndexId, RelKey, RelKindId, Type
 use crate::row::extra_maps_identical_repr;
 use crate::row::{
     MAX_EXT_ID_BYTES, PackedEdge, PackedRow, RowHeader, blob_field_ids_of, blob_key, decode_row, decode_row_header,
-    decode_single_field, encode_row, encode_row_with_reuse, make_trashed_flags,
+    decode_single_field, encode_row, encode_row_with_reuse,
 };
 
 /// Maximum cascade rounds for `beforeCommit` hooks before aborting with `HookCycleLimit`.
@@ -1673,20 +1673,25 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                     ));
                 }
                 let mut stub = PackedRow {
-                    header: RowHeader {
-                        type_id: tdef.id,
-                        flags: 0,
-                        field_count: 0,
-                        ext_id: e.id.clone(),
-                        updated_seq: seq,
-                        created_at_ms: e.created_at_ms,
-                        updated_at_ms: e.updated_at_ms,
-                        trashed_at_ms: e.trashed_at_ms,
-                    },
+                    header: RowHeader::new(
+                        tdef.id,
+                        0,
+                        e.id.clone(),
+                        seq,
+                        e.created_at_ms,
+                        e.updated_at_ms,
+                        e.trashed_at_ms,
+                    ),
                     fields: BTreeMap::new(),
                     extra: BTreeMap::new(),
                 };
-                apply_entity_trash_state(txn, dbs, tdef.id, e.key, None, Some(e.trashed), Some(&mut stub))?;
+                apply_entity_trash_state(
+                    txn,
+                    dbs,
+                    tdef.id,
+                    e.key,
+                    TrashTransition::Create { row: &mut stub, trashed: e.trashed },
+                )?;
                 let enc_stub = encode_row(&stub)?;
                 if !txn.put_no_overwrite(dbs.entities, &e.key.to_ne_bytes(), &enc_stub.row_bytes)? {
                     return Err(ElmdbError::new(
@@ -1722,20 +1727,25 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                     declared.insert(fdef.id, resolved);
                 }
                 let mut row = PackedRow {
-                    header: RowHeader {
-                        type_id: tdef.id,
-                        flags: 0,
-                        field_count: declared.len() as u16,
-                        ext_id: e.id.clone(),
-                        updated_seq: seq,
-                        created_at_ms: e.created_at_ms,
-                        updated_at_ms: e.updated_at_ms,
-                        trashed_at_ms: e.trashed_at_ms,
-                    },
+                    header: RowHeader::new(
+                        tdef.id,
+                        declared.len() as u16,
+                        e.id.clone(),
+                        seq,
+                        e.created_at_ms,
+                        e.updated_at_ms,
+                        e.trashed_at_ms,
+                    ),
                     fields: declared,
                     extra: e.extra.clone(),
                 };
-                apply_entity_trash_state(txn, dbs, tdef.id, e.key, Some(e.trashed), Some(e.trashed), Some(&mut row))?;
+                apply_entity_trash_state(
+                    txn,
+                    dbs,
+                    tdef.id,
+                    e.key,
+                    TrashTransition::StampUnchanged { row: &mut row, trashed: e.trashed },
+                )?;
                 let enc = encode_row(&row)?;
                 for (fid, blob_bytes) in enc.blobs {
                     txn.put(dbs.blobs, &blob_key(e.key, fid), &blob_bytes)?;
@@ -3001,11 +3011,15 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
         } else {
             None
         };
+        let touched_types = match self.total_deltas.touched_types.specific_ids() {
+            Some(ids) => ids,
+            None => self.schema.types.iter().map(|t| t.id).collect(),
+        };
         let summary = CrossProcCommitSummary {
             seq: self.commit_seq,
             prev_seq: self.prev_commit_seq,
             schema_epoch: self.schema.epoch,
-            touched_types: self.total_deltas.touched_types.iter(),
+            touched_types,
             touched_rel_kinds: self.total_deltas.touched_rel_kinds.iter().copied().collect(),
             touched_entities,
         };
@@ -3184,21 +3198,26 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
         }
 
         let mut row = PackedRow {
-            header: RowHeader {
-                type_id: tdef.id,
-                flags: 0,
-                field_count: declared.len() as u16,
-                ext_id: ext_id.clone(),
-                updated_seq: self.commit_seq,
-                created_at_ms: self.now_ms,
-                updated_at_ms: self.now_ms,
-                trashed_at_ms: 0,
-            },
+            header: RowHeader::new(
+                tdef.id,
+                declared.len() as u16,
+                ext_id.clone(),
+                self.commit_seq,
+                self.now_ms,
+                self.now_ms,
+                0,
+            ),
             fields: declared,
             extra,
         };
 
-        apply_entity_trash_state(&mut self.txn, &self.engine.dbs, tdef.id, key, None, Some(false), Some(&mut row))?;
+        apply_entity_trash_state(
+            &mut self.txn,
+            &self.engine.dbs,
+            tdef.id,
+            key,
+            TrashTransition::Create { row: &mut row, trashed: false },
+        )?;
         self.write_row_and_blobs(key, None, &row)?;
         self.update_ref_in_for_row(key, None, Some(&row))?;
 
@@ -3411,9 +3430,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                     &self.engine.dbs,
                     type_id,
                     key,
-                    Some(false),
-                    Some(true),
-                    Some(&mut next),
+                    TrashTransition::Trash { row: &mut next },
                 )?;
                 self.write_row_and_blobs(key, Some(&old_row), &next)?;
                 self.record_pending_entity(key, type_id, Some(old_row), Some(next), FieldMask::empty(), true);
@@ -3439,9 +3456,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                     &self.engine.dbs,
                     type_id,
                     key,
-                    Some(true),
-                    Some(false),
-                    Some(&mut next),
+                    TrashTransition::Restore { row: &mut next },
                 )?;
                 self.write_row_and_blobs(key, Some(&old_row), &next)?;
                 self.record_pending_entity(key, type_id, Some(old_row), Some(next), FieldMask::empty(), true);
@@ -3476,9 +3491,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                     &self.engine.dbs,
                     type_id,
                     key,
-                    Some(old_row.header.is_trashed()),
-                    None,
-                    None,
+                    TrashTransition::Destroy { was_trashed: old_row.header.is_trashed() },
                 )?;
                 self.txn.del(self.engine.dbs.entities, &key.to_ne_bytes())?;
 
@@ -3570,9 +3583,13 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                 Ok(())
             }
             WireOp::Unlink { source, rel_kind, target } => {
+                // Validate in the exact same order as `WireOp::Link`: resolve targets and relation
+                // name first, then load headers, check active types, and reject trashed entities.
                 let src = self.resolve_target(source, slots)?;
-                let src_hdr = self.load_row_header(src)?;
-                let _ = require_active_type(&self.schema, src_hdr.type_id)?;
+                let dst_filter = match target {
+                    Some(t) => Some(self.resolve_target(t, slots)?),
+                    None => None,
+                };
                 let kind_filter = match rel_kind {
                     Some(name) => Some(
                         self.schema
@@ -3584,15 +3601,46 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                     ),
                     None => None,
                 };
-                let dst_filter = match target {
-                    Some(t) => {
-                        let d = self.resolve_target(t, slots)?;
-                        let _ = self.load_row_header(d)?;
-                        Some(d)
-                    }
+                let src_hdr = self.load_row_header(src)?;
+                let dst_hdr = match dst_filter {
+                    Some(d) => Some(self.load_row_header(d)?),
                     None => None,
                 };
+                let _ = require_active_type(&self.schema, src_hdr.type_id)?;
+                if let Some(ref dh) = dst_hdr {
+                    let _ = require_active_type(&self.schema, dh.type_id)?;
+                }
+                if src_hdr.is_trashed() || dst_hdr.as_ref().is_some_and(RowHeader::is_trashed) {
+                    return Err(ElmdbError::new(ErrorCode::EntityTrashed, "cannot unlink a trashed entity"));
+                }
                 let to_delete = self.find_outgoing_edges(src, kind_filter, dst_filter)?;
+                // Wildcard `Unlink` (`rel_kind: None` or `target: None`) must enforce the same
+                // active-relation, active-target-type, and non-trashed-target invariants on every
+                // matched edge atomically before deleting any edge.
+                if kind_filter.is_none() || dst_filter.is_none() {
+                    for &rel_key in &to_delete {
+                        let Some(raw) = self.txn.get(self.engine.dbs.relations, &rel_key.to_ne_bytes())? else {
+                            continue;
+                        };
+                        let edge = PackedEdge::decode(rel_key, &raw)?;
+                        if kind_filter.is_none() && self.schema.relation_by_id(edge.kind).is_none_or(|r| r.archived) {
+                            return Err(ElmdbError::new(
+                                ErrorCode::UnknownRelation,
+                                format!("cannot unlink archived relation kind {}", edge.kind.0),
+                            ));
+                        }
+                        if dst_filter.is_none() {
+                            let dh = self.load_row_header(edge.dst)?;
+                            let _ = require_active_type(&self.schema, dh.type_id)?;
+                            if dh.is_trashed() {
+                                return Err(ElmdbError::new(
+                                    ErrorCode::EntityTrashed,
+                                    "cannot unlink a trashed entity",
+                                ));
+                            }
+                        }
+                    }
+                }
                 for rel_key in to_delete {
                     self.delete_edge_by_key(rel_key)?;
                 }
@@ -4121,36 +4169,49 @@ fn type_membership_key(type_id: TypeId, entity: EntityKey, trashed: bool) -> [u8
     k
 }
 
-/// Single authoritative choke point for entity trash state (`RowHeader.flags` + `TAG_TYPE_LIVE` /
-/// `TAG_TYPE_TRASHED` in `dbs.adj`).
+/// Exhaustive entity trash-state transitions routed through [`apply_entity_trash_state`].
+enum TrashTransition<'a> {
+    Create { row: &'a mut PackedRow, trashed: bool },
+    StampUnchanged { row: &'a mut PackedRow, trashed: bool },
+    Trash { row: &'a mut PackedRow },
+    Restore { row: &'a mut PackedRow },
+    Destroy { was_trashed: bool },
+}
+
+/// Single authoritative choke point for entity trash state (`RowHeader.set_trashed` +
+/// `TAG_TYPE_LIVE` / `TAG_TYPE_TRASHED` in `dbs.adj`).
 ///
 /// Every transition (`Create`, `BulkLoad`, `Trash`, `Restore`, `Destroy`) routes through this
-/// function so `RowHeader.is_trashed()` and `dbs.adj`'s live/trashed ranges can never diverge.
+/// function so `RowHeader.is_trashed()` and `dbs.adj`'s live/trashed ranges can never diverge,
+/// while preserving all non-trash storage flags (`FLAG_HAS_BLOBS`, `FLAG_HAS_EXTRA`, etc.).
 fn apply_entity_trash_state<W: KvMut>(
     txn: &mut W,
     dbs: &SystemDbs,
     type_id: TypeId,
     key: EntityKey,
-    prev_trashed: Option<bool>,
-    next_trashed: Option<bool>,
-    row_to_stamp: Option<&mut PackedRow>,
+    transition: TrashTransition<'_>,
 ) -> Result<()> {
-    if let (Some(row), Some(is_trashed)) = (row_to_stamp, next_trashed) {
-        row.header.flags = make_trashed_flags(is_trashed);
-    }
-    match (prev_trashed, next_trashed) {
-        (None, Some(is_trashed)) => {
-            txn.put(dbs.adj, &type_membership_key(type_id, key, is_trashed), &[])?;
+    match transition {
+        TrashTransition::Create { row, trashed } => {
+            row.header.set_trashed(trashed);
+            txn.put(dbs.adj, &type_membership_key(type_id, key, trashed), &[])?;
         }
-        (Some(was_trashed), Some(is_trashed)) if was_trashed != is_trashed => {
+        TrashTransition::StampUnchanged { row, trashed } => {
+            row.header.set_trashed(trashed);
+        }
+        TrashTransition::Trash { row } => {
+            row.header.set_trashed(true);
+            txn.del(dbs.adj, &type_membership_key(type_id, key, false))?;
+            txn.put(dbs.adj, &type_membership_key(type_id, key, true), &[])?;
+        }
+        TrashTransition::Restore { row } => {
+            row.header.set_trashed(false);
+            txn.del(dbs.adj, &type_membership_key(type_id, key, true))?;
+            txn.put(dbs.adj, &type_membership_key(type_id, key, false), &[])?;
+        }
+        TrashTransition::Destroy { was_trashed } => {
             txn.del(dbs.adj, &type_membership_key(type_id, key, was_trashed))?;
-            txn.put(dbs.adj, &type_membership_key(type_id, key, is_trashed), &[])?;
         }
-        (Some(_), Some(_)) => {}
-        (Some(was_trashed), None) => {
-            txn.del(dbs.adj, &type_membership_key(type_id, key, was_trashed))?;
-        }
-        (None, None) => {}
     }
     Ok(())
 }
@@ -4563,7 +4624,7 @@ fn read_relations_for_ext_id<R: KvRead>(
     let kind_filter = match rel_kind {
         Some(name) => Some(
             schema
-                .relation_by_name(name)
+                .relation_by_name_any(name)
                 .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownRelation, format!("unknown relation '{name}'")))?
                 .id,
         ),
@@ -4622,6 +4683,7 @@ pub fn read_commit_summaries_in_txn<R: KvRead>(
 
     let mut cur = txn.cursor(dbs.commit_log)?;
     let mut out = Vec::new();
+    let mut expected_prev = since_seq;
     let mut entry = cur.seek_ge(&start_key)?;
     while let Some((k, v)) = entry {
         if k.first() != Some(&TAG_COMMIT_SUMMARY) {
@@ -4632,6 +4694,12 @@ pub fn read_commit_summaries_in_txn<R: KvRead>(
         }
         let summary: CrossProcCommitSummary = serde_json::from_slice(&v)
             .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("corrupt commit_log summary: {e}")))?;
+        // Verify contiguous `prev_seq` chain in O(1) from the very first entry so overflow past
+        // `COMMIT_LOG_WINDOW` returns `None` immediately rather than silently dropping commits.
+        if summary.prev_seq != expected_prev || summary.seq <= expected_prev {
+            return Ok((tip, None));
+        }
+        expected_prev = summary.seq;
         out.push(summary);
         entry = cur.next()?;
     }
@@ -5987,16 +6055,7 @@ mod projected_read_tests {
     fn commit_internal_helpers_blob_unchanged_log_pruning_and_concurrent_open_write_lock() {
         // 1. `extra_maps_identical_repr` & `encode_row_with_reuse`: extra key-rename & identical_repr checks.
         let mk_row = |f1: CanonicalValue, ek: &str, ev: CanonicalValue| PackedRow {
-            header: RowHeader {
-                type_id: TypeId(1),
-                flags: 0,
-                field_count: 1,
-                ext_id: "r".into(),
-                updated_seq: 1,
-                created_at_ms: 1,
-                updated_at_ms: 1,
-                trashed_at_ms: 0,
-            },
+            header: RowHeader::new(TypeId(1), 1, "r".into(), 1, 1, 1, 0),
             fields: BTreeMap::from([(FieldId(1), f1)]),
             extra: BTreeMap::from([(ek.into(), ev)]),
         };
@@ -7388,25 +7447,63 @@ mod projected_read_tests {
 
         let mut w = eng.gate.begin_write().unwrap();
         let mut cw = WriteCountTxn { inner: &mut w, puts: 0, dels: 0 };
-        apply_entity_trash_state(&mut cw, &dbs, TypeId(7), EntityKey(100), None, Some(false), None).unwrap();
+        let mut row = PackedRow {
+            header: RowHeader::new(TypeId(7), 0, "e100".into(), 1, 1, 1, 0),
+            fields: BTreeMap::new(),
+            extra: BTreeMap::new(),
+        };
+        apply_entity_trash_state(
+            &mut cw,
+            &dbs,
+            TypeId(7),
+            EntityKey(100),
+            TrashTransition::Create { row: &mut row, trashed: false },
+        )
+        .unwrap();
         assert_eq!((cw.puts, cw.dels), (1, 0), "create live writes 1 key");
+        assert!(!row.header.is_trashed());
 
         cw.puts = 0;
         cw.dels = 0;
-        apply_entity_trash_state(&mut cw, &dbs, TypeId(7), EntityKey(100), Some(false), Some(false), None).unwrap();
+        apply_entity_trash_state(
+            &mut cw,
+            &dbs,
+            TypeId(7),
+            EntityKey(100),
+            TrashTransition::StampUnchanged { row: &mut row, trashed: false },
+        )
+        .unwrap();
         assert_eq!((cw.puts, cw.dels), (0, 0), "unchanged trash state must not rewrite membership key");
 
         cw.puts = 0;
         cw.dels = 0;
-        apply_entity_trash_state(&mut cw, &dbs, TypeId(7), EntityKey(100), Some(false), Some(true), None).unwrap();
+        apply_entity_trash_state(&mut cw, &dbs, TypeId(7), EntityKey(100), TrashTransition::Trash { row: &mut row })
+            .unwrap();
         assert_eq!((cw.puts, cw.dels), (1, 1), "live -> trashed must delete old key and insert new key");
+        assert!(row.header.is_trashed());
         assert!(cw.get(dbs.adj, &type_membership_key(TypeId(7), EntityKey(100), false)).unwrap().is_none());
         assert!(cw.get(dbs.adj, &type_membership_key(TypeId(7), EntityKey(100), true)).unwrap().is_some());
 
         cw.puts = 0;
         cw.dels = 0;
-        apply_entity_trash_state(&mut cw, &dbs, TypeId(7), EntityKey(100), Some(true), None, None).unwrap();
-        assert_eq!((cw.puts, cw.dels), (0, 1), "destroy trashed must delete membership key");
+        apply_entity_trash_state(&mut cw, &dbs, TypeId(7), EntityKey(100), TrashTransition::Restore { row: &mut row })
+            .unwrap();
+        assert_eq!((cw.puts, cw.dels), (1, 1), "trashed -> live must delete old key and insert new key");
+        assert!(!row.header.is_trashed());
+        assert!(cw.get(dbs.adj, &type_membership_key(TypeId(7), EntityKey(100), false)).unwrap().is_some());
+        assert!(cw.get(dbs.adj, &type_membership_key(TypeId(7), EntityKey(100), true)).unwrap().is_none());
+
+        cw.puts = 0;
+        cw.dels = 0;
+        apply_entity_trash_state(
+            &mut cw,
+            &dbs,
+            TypeId(7),
+            EntityKey(100),
+            TrashTransition::Destroy { was_trashed: false },
+        )
+        .unwrap();
+        assert_eq!((cw.puts, cw.dels), (0, 1), "destroy live must delete membership key");
         w.commit().unwrap();
     }
 
@@ -7660,5 +7757,291 @@ mod projected_read_tests {
         assert_eq!(out.len(), 1);
         let inc = eng.relations_in("b", Some("LINKS")).unwrap();
         assert_eq!(inc.len(), 1);
+    }
+
+    #[test]
+    fn stage1c2_commit_log_prev_seq_chain_trash_flags_preservation_and_unlink_archived_rel() {
+        let store = SimKvStore::new(SimKvConfig::default());
+        let (eng, _) = Engine::open(
+            store,
+            SimVfs::new(BootId([0x99; 16])),
+            SimClock::new(1_000),
+            std::path::PathBuf::from("/sim-stage1c2"),
+            DurabilityMode::Unsafe,
+        )
+        .unwrap();
+        let mut raw = RawSchema::default();
+        raw.types.insert(
+            "Doc".into(),
+            RawType {
+                fields: BTreeMap::from([(
+                    "blob".into(),
+                    RawField { kind: RawFieldKind::Bytes, optional: true, nullable: false },
+                )]),
+                additional_fields: true,
+                ..Default::default()
+            },
+        );
+        raw.types.insert(
+            "Other".into(),
+            RawType {
+                fields: BTreeMap::from([(
+                    "name".into(),
+                    RawField { kind: RawFieldKind::String, optional: true, nullable: false },
+                )]),
+                ..Default::default()
+            },
+        );
+        raw.relations.insert("REL".into(), crate::RawRelation::default());
+        eng.set_schema(&raw).unwrap();
+
+        // 1. P1.5: Trash & Restore preserve `FLAG_HAS_BLOBS` and `FLAG_HAS_EXTRA` in `EntityDelta.after`!
+        let big = vec![0x42u8; 8 * 1024];
+        eng.execute_batch(&[
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("d1".into()),
+                fields: vec![
+                    ("blob".into(), CanonicalValue::Bytes(big)),
+                    ("extra_k".into(), CanonicalValue::String("extra_v".into())),
+                ],
+            },
+            WireOp::Create { type_name: "Doc".into(), external_id: Some("d2".into()), fields: vec![] },
+            WireOp::Create { type_name: "Other".into(), external_id: Some("o1".into()), fields: vec![] },
+            WireOp::Link {
+                source: EntityTarget::ExternalId("d1".into()),
+                rel_kind: "REL".into(),
+                target: EntityTarget::ExternalId("d2".into()),
+                weight: None,
+                info: None,
+            },
+            WireOp::Link {
+                source: EntityTarget::ExternalId("d1".into()),
+                rel_kind: "REL".into(),
+                target: EntityTarget::ExternalId("o1".into()),
+                weight: None,
+                info: None,
+            },
+        ])
+        .unwrap();
+
+        let trash_out = eng.execute_batch(&[WireOp::Trash { target: EntityTarget::ExternalId("d1".into()) }]).unwrap();
+        let after_trash = trash_out.summary.as_ref().unwrap().entity_deltas[0].after.as_ref().unwrap();
+        assert!(after_trash.header.is_trashed());
+        assert!(after_trash.header.has_blobs(), "Trash delta must preserve FLAG_HAS_BLOBS");
+        assert!(after_trash.header.has_extra(), "Trash delta must preserve FLAG_HAS_EXTRA");
+
+        // 2. H10: Unlink validates in the same order as Link: missing target returns `EntityNotFound`
+        // even when `src` is trashed (matching `oracle_state_machine.rs`), and trashed src/dst return `EntityTrashed`.
+        let unlink_missing_dst_err = eng
+            .execute_batch(&[WireOp::Unlink {
+                source: EntityTarget::ExternalId("d1".into()),
+                rel_kind: Some("REL".into()),
+                target: Some(EntityTarget::ExternalId("no-such-entity".into())),
+            }])
+            .unwrap_err();
+        assert_eq!(unlink_missing_dst_err.code, ErrorCode::EntityNotFound);
+
+        let unlink_src_err = eng
+            .execute_batch(&[WireOp::Unlink {
+                source: EntityTarget::ExternalId("d1".into()),
+                rel_kind: Some("REL".into()),
+                target: Some(EntityTarget::ExternalId("d2".into())),
+            }])
+            .unwrap_err();
+        assert_eq!(unlink_src_err.code, ErrorCode::EntityTrashed);
+
+        // Restore d1 (also verifying non-trash flags survive Restore), add a live edge d1 -> d3 to
+        // verify wildcard Unlink atomicity & live-edge deletion, and trash d2 to test trashed target.
+        let restore_out =
+            eng.execute_batch(&[WireOp::Restore { target: EntityTarget::ExternalId("d1".into()) }]).unwrap();
+        let after_restore = restore_out.summary.as_ref().unwrap().entity_deltas[0].after.as_ref().unwrap();
+        assert!(!after_restore.header.is_trashed());
+        assert!(after_restore.header.has_blobs(), "Restore delta must preserve FLAG_HAS_BLOBS");
+        assert!(after_restore.header.has_extra(), "Restore delta must preserve FLAG_HAS_EXTRA");
+
+        eng.execute_batch(&[
+            WireOp::Create { type_name: "Doc".into(), external_id: Some("d3".into()), fields: vec![] },
+            WireOp::Create { type_name: "Doc".into(), external_id: Some("d4".into()), fields: vec![] },
+            WireOp::Link {
+                source: EntityTarget::ExternalId("d3".into()),
+                rel_kind: "REL".into(),
+                target: EntityTarget::ExternalId("d4".into()),
+                weight: None,
+                info: None,
+            },
+            WireOp::Trash { target: EntityTarget::ExternalId("d2".into()) },
+        ])
+        .unwrap();
+        // Wildcard Unlink on live edge d3 -> d4 succeeds.
+        eng.execute_batch(&[WireOp::Unlink {
+            source: EntityTarget::ExternalId("d3".into()),
+            rel_kind: None,
+            target: None,
+        }])
+        .unwrap();
+        assert!(eng.relations_out("d3", None).unwrap().is_empty());
+
+        let unlink_dst_err = eng
+            .execute_batch(&[WireOp::Unlink {
+                source: EntityTarget::ExternalId("d1".into()),
+                rel_kind: Some("REL".into()),
+                target: Some(EntityTarget::ExternalId("d2".into())),
+            }])
+            .unwrap_err();
+        assert_eq!(unlink_dst_err.code, ErrorCode::EntityTrashed);
+        // Wildcard Unlink (`target: None`) against trashed d2 must also reject atomically without deleting d1 -> o1.
+        let unlink_wildcard_trashed = eng
+            .execute_batch(&[WireOp::Unlink {
+                source: EntityTarget::ExternalId("d1".into()),
+                rel_kind: Some("REL".into()),
+                target: None,
+            }])
+            .unwrap_err();
+        assert_eq!(unlink_wildcard_trashed.code, ErrorCode::EntityTrashed);
+        assert_eq!(eng.relations_out("d1", None).unwrap().len(), 2);
+
+        // Restore d2 so d1's remaining invalid edge is archived `Other` (`o1`), testing wildcard TypeArchived too.
+        eng.execute_batch(&[WireOp::Restore { target: EntityTarget::ExternalId("d2".into()) }]).unwrap();
+        let mut raw_arch_other = raw.clone();
+        raw_arch_other.types.remove("Other");
+        eng.set_schema(&raw_arch_other).unwrap();
+        let unlink_arch_dst = eng
+            .execute_batch(&[WireOp::Unlink {
+                source: EntityTarget::ExternalId("d1".into()),
+                rel_kind: Some("REL".into()),
+                target: Some(EntityTarget::ExternalId("o1".into())),
+            }])
+            .unwrap_err();
+        assert_eq!(unlink_arch_dst.code, ErrorCode::TypeArchived);
+        let unlink_wildcard_arch_dst = eng
+            .execute_batch(&[WireOp::Unlink {
+                source: EntityTarget::ExternalId("d1".into()),
+                rel_kind: Some("REL".into()),
+                target: None,
+            }])
+            .unwrap_err();
+        assert_eq!(unlink_wildcard_arch_dst.code, ErrorCode::TypeArchived);
+        assert_eq!(eng.relations_out("d1", None).unwrap().len(), 2);
+
+        // Archive `REL`: `relations_out("d1", Some("REL"))` must agree with `relations_out("d1", None)`
+        // and wildcard Unlink (`rel_kind: None`) must reject archived relations atomically!
+        let mut raw_arch_rel = raw_arch_other.clone();
+        raw_arch_rel.relations.remove("REL");
+        eng.set_schema(&raw_arch_rel).unwrap();
+        assert_eq!(eng.relations_out("d1", None).unwrap().len(), 2);
+        assert_eq!(eng.relations_out("d1", Some("REL")).unwrap().len(), 2);
+        let unlink_wildcard_arch_rel = eng
+            .execute_batch(&[WireOp::Unlink {
+                source: EntityTarget::ExternalId("d1".into()),
+                rel_kind: None,
+                target: None,
+            }])
+            .unwrap_err();
+        assert_eq!(unlink_wildcard_arch_rel.code, ErrorCode::UnknownRelation);
+        assert_eq!(eng.relations_out("d1", None).unwrap().len(), 2);
+
+        // 3. P1.1: `read_commit_summaries_in_txn` verifies `prev_seq` and `seq > expected_prev` in O(1).
+        let (ro_before, _) = eng.begin_read_pinned().unwrap();
+        let tip = read_commit_seq(&ro_before, &eng.dbs()).unwrap();
+        assert!(tip >= 3);
+        let (got_tip, ok_chain) = read_commit_summaries_in_txn(&ro_before, &eng.dbs(), 0).unwrap();
+        assert_eq!(got_tip, tip);
+        assert!(ok_chain.is_some());
+        drop(ro_before);
+
+        // Corrupt the 2-entry tail at keys `(tip - 1, tip)` with `prev_seq: tip - 2, seq: bad_seq`
+        // linked to `prev_seq: bad_seq, seq: tip` so that `<= -> <` (`bad_seq == tip - 2`) and
+        // `<= -> ==` (`bad_seq == tip - 3`) would otherwise return `Ok((tip, Some(_)))`!
+        let base_prev = tip - 2;
+        for bad_seq in [base_prev, base_prev - 1] {
+            eng.run_maintenance_write(|txn, _sc, dbs| {
+                let write_entry = |txn: &mut GatedWriteTxn<'_, _, _>, key_seq: u64, seq: u64, prev_seq: u64| {
+                    let mut k = [0u8; 9];
+                    k[0] = TAG_COMMIT_SUMMARY;
+                    k[1..9].copy_from_slice(&key_seq.to_be_bytes());
+                    let entry = CrossProcCommitSummary {
+                        seq,
+                        prev_seq,
+                        schema_epoch: 1,
+                        touched_types: vec![],
+                        touched_entities: Some(vec![]),
+                        touched_rel_kinds: vec![],
+                    };
+                    let bytes = serde_json::to_vec(&entry).unwrap();
+                    txn.put(dbs.commit_log, &k, &bytes)
+                };
+                write_entry(txn, tip - 1, bad_seq, base_prev)?;
+                write_entry(txn, tip, tip, bad_seq)?;
+                Ok(())
+            })
+            .unwrap();
+            let (ro_bad, _) = eng.begin_read_pinned().unwrap();
+            let (_, chain_bad) = read_commit_summaries_in_txn(&ro_bad, &eng.dbs(), base_prev).unwrap();
+            assert!(
+                chain_bad.is_none(),
+                "corrupt summary seq={bad_seq} with expected_prev={base_prev} must return None"
+            );
+        }
+
+        // Delete the earliest commit summary (`seq = 1`) to simulate overflow past 4,096:
+        eng.run_maintenance_write(|txn, _sc, dbs| {
+            let mut k = [0u8; 9];
+            k[0] = TAG_COMMIT_SUMMARY;
+            k[1..9].copy_from_slice(&1u64.to_be_bytes());
+            txn.del(dbs.commit_log, &k)?;
+            Ok(())
+        })
+        .unwrap();
+        let (ro_after, _) = eng.begin_read_pinned().unwrap();
+        let (got_tip2, gap_chain) = read_commit_summaries_in_txn(&ro_after, &eng.dbs(), 0).unwrap();
+        assert_eq!(got_tip2, tip);
+        assert!(gap_chain.is_none(), "missing commit_log prefix must return None in O(1) via prev_seq check");
+
+        // 4. Verify `restore_loaded_entities` (`TrashTransition::Create` / `StampUnchanged`) in `--lib` tests.
+        let store2 = SimKvStore::new(SimKvConfig::default());
+        let (eng2, _) = Engine::open(
+            store2,
+            SimVfs::new(BootId([0x9A; 16])),
+            SimClock::new(2_000),
+            std::path::PathBuf::from("/sim-stage1c2-restore"),
+            DurabilityMode::Unsafe,
+        )
+        .unwrap();
+        eng2.set_schema(&raw).unwrap();
+        eng2.restore_loaded_entities(
+            &[
+                LoadedEntitySpec {
+                    key: EntityKey(1),
+                    id: "live-1".into(),
+                    type_name: "Doc".into(),
+                    trashed: false,
+                    created_at_ms: 100,
+                    updated_at_ms: 100,
+                    trashed_at_ms: 0,
+                    fields: vec![],
+                    extra: BTreeMap::new(),
+                },
+                LoadedEntitySpec {
+                    key: EntityKey(2),
+                    id: "trashed-1".into(),
+                    type_name: "Doc".into(),
+                    trashed: true,
+                    created_at_ms: 100,
+                    updated_at_ms: 100,
+                    trashed_at_ms: 150,
+                    fields: vec![],
+                    extra: BTreeMap::new(),
+                },
+            ],
+            2,
+        )
+        .unwrap();
+        let live_row = eng2.get_row("live-1").unwrap().expect("live-1 must be restored");
+        assert!(!live_row.trashed);
+        let trashed_row = eng2.get_row("trashed-1").unwrap().expect("trashed-1 must be restored");
+        assert!(trashed_row.trashed);
+        let (ro2, sc2) = eng2.begin_read_pinned().unwrap();
+        assert!(check_primary_integrity(&ro2, &sc2, &eng2.dbs(), 16).unwrap().is_empty());
     }
 }
