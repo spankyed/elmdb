@@ -752,6 +752,12 @@ mod tests {
             assert_eq!(rw.commit().unwrap().txnid, 0);
         }
         assert_eq!(store.last_txnid().unwrap(), 0);
+        store
+            .with_read(|ro| -> Result<(), StorageError> {
+                assert_eq!(ro.txnid(), 0);
+                Ok(())
+            })
+            .unwrap();
 
         // Subdb flags (`DEFAULT` vs `INTEGER_KEY`), flag mismatch refusal, `put_no_overwrite`,
         // overwrite byte accounting, and `del` byte reclamation.
@@ -764,19 +770,31 @@ mod tests {
             assert_eq!(rw.open_subdb("def", DbFlags::DEFAULT).unwrap(), h_def);
             assert!(matches!(rw.open_subdb("def", DbFlags::INTEGER_KEY), Err(StorageError::InvalidState(_))));
 
-            // `put_no_overwrite`: true on new key, false on existing key.
-            assert!(rw.put_no_overwrite(h_def, b"0123456789", &[b'x'; 40]).unwrap());
-            assert!(!rw.put_no_overwrite(h_def, b"0123456789", &[b'y'; 40]).unwrap());
-            assert_eq!(rw.get(h_def, b"0123456789").unwrap().as_deref(), Some(&[b'x'; 40][..]));
+            // `put_no_overwrite`: true on new key, false on existing key (20 B sibling kept alive).
+            assert!(rw.put_no_overwrite(h_def, b"0123456789", &[b'x'; 10]).unwrap());
+            assert!(!rw.put_no_overwrite(h_def, b"0123456789", &[b'y'; 10]).unwrap());
+            assert_eq!(rw.get(h_def, b"0123456789").unwrap().as_deref(), Some(&[b'x'; 10][..]));
 
-            // Overwriting with shorter value frees `prev_len` (50 -> 20 bytes), letting a 50-byte entry fit in 80 bytes.
-            rw.put(h_def, b"0123456789", &[b'z'; 10]).unwrap();
-            rw.put(h_def, b"abcdefghij", &[b'q'; 40]).unwrap();
-            // Deleting the 50-byte entry frees 50 bytes (key 10 + val 40), letting a 55-byte entry fit.
-            assert!(rw.del(h_def, b"abcdefghij").unwrap());
-            assert!(!rw.del(h_def, b"abcdefghij").unwrap());
-            rw.put(h_def, b"mnopqrstuv", &[b'w'; 45]).unwrap();
-            assert!(matches!(rw.put(h_def, b"overflow", &[b'o'; 20]), Err(StorageError::StorageFull(_))));
+            // Overwrite byte accounting (`prev_len = key + val`, killing `+` -> `*` and `+` -> `-`):
+            // sibling (20 B) + target (5 + 5 = 10 B) = 30 B. Overwrite target to 5 + 1 = 6 B -> 26 B
+            // (under `*`: prev_len = 25 -> 11 B; under `-`: prev_len = 0 -> 36 B).
+            rw.put(h_def, b"12345", b"abcde").unwrap();
+            rw.put(h_def, b"12345", b"z").unwrap();
+            // 26 + 55 = 81 > 80 fails (under `*`: 11 + 55 = 66 <= 80 would pass!).
+            assert!(matches!(rw.put(h_def, b"over55", &[b'o'; 49]), Err(StorageError::StorageFull(_))));
+            // 26 + 54 = 80 <= 80 succeeds (under `-`: 36 + 54 = 90 > 80 would fail!).
+            rw.put(h_def, b"fill54", &[b'f'; 48]).unwrap();
+
+            // `del` byte reclamation (`freed = key + val`, killing `+` -> `*` and `+` -> `-`):
+            // Deleting `fill54` (6 + 48 = 54 B) brings total back to 26 B (under `*`: 80 - 288 -> 0 B).
+            assert!(rw.del(h_def, b"fill54").unwrap());
+            assert!(!rw.del(h_def, b"fill54").unwrap());
+            // Insert 49 B -> total = 75 B (under `*`: 49 B).
+            rw.put(h_def, b"mnopqrstuv", &[b'w'; 39]).unwrap();
+            // 75 + 6 = 81 > 80 fails (under `*`: 49 + 6 = 55 <= 80 would pass!).
+            assert!(matches!(rw.put(h_def, b"k", &[b'o'; 5]), Err(StorageError::StorageFull(_))));
+            // 75 + 5 = 80 <= 80 succeeds!
+            rw.put(h_def, b"k", &[b'o'; 4]).unwrap();
 
             let rec = rw.commit().unwrap();
             assert_eq!(rec.txnid, 1);
@@ -787,9 +805,44 @@ mod tests {
         store
             .with_read(|ro| -> Result<(), StorageError> {
                 assert_eq!(ro.txnid(), 1);
+                assert!(ro.is_read_only());
                 assert!(!ro.is_integer_key(h_def)?);
                 assert!(ro.is_integer_key(h_int)?);
-                assert_eq!(ro.get(h_def, b"0123456789")?.as_deref(), Some(&[b'z'; 10][..]));
+                assert_eq!(ro.open_subdb_existing("def", DbFlags::DEFAULT)?, Some(h_def));
+                assert_eq!(ro.open_subdb_existing("missing", DbFlags::DEFAULT)?, None);
+                assert_eq!(ro.entries(h_def)?, 4);
+                assert_eq!(ro.entries(h_int)?, 0);
+                assert_eq!(ro.get(h_def, b"0123456789")?.as_deref(), Some(&[b'x'; 10][..]));
+                let mut cur = ro.cursor(h_def)?;
+                assert!(cur.first()?.is_some());
+                Ok(())
+            })
+            .unwrap();
+
+        // Advance to txnid=2 and assert both `SimRwTxn` and `SimRoTxn` read-helpers (`txnid`,
+        // `entries`, `is_read_only`, `open_subdb_existing`, `cursor`) return exact values.
+        {
+            let mut rw = store.begin_write().unwrap();
+            assert_eq!(rw.txnid(), 1);
+            assert!(!rw.is_read_only());
+            assert_eq!(rw.open_subdb_existing("def", DbFlags::DEFAULT).unwrap(), Some(h_def));
+            assert_eq!(rw.open_subdb_existing("missing", DbFlags::DEFAULT).unwrap(), None);
+            assert_eq!(rw.entries(h_def).unwrap(), 4);
+            assert!(rw.cursor(h_def).unwrap().first().unwrap().is_some());
+            rw.del(h_def, b"k").unwrap();
+            assert_eq!(rw.entries(h_def).unwrap(), 3);
+            assert_eq!(rw.commit().unwrap().txnid, 2);
+        }
+        {
+            let rw = store.begin_write().unwrap();
+            assert_eq!(rw.txnid(), 2);
+            assert_eq!(rw.entries(h_def).unwrap(), 3);
+            rw.abort();
+        }
+        store
+            .with_read(|ro| -> Result<(), StorageError> {
+                assert_eq!(ro.txnid(), 2);
+                assert_eq!(ro.entries(h_def)?, 3);
                 Ok(())
             })
             .unwrap();

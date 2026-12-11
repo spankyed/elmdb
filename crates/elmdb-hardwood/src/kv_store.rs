@@ -4615,6 +4615,17 @@ mod queue_unit_tests {
                 Ok(())
             })
             .unwrap();
+        let store_off = store.clone();
+        std::thread::spawn(move || {
+            store_off
+                .with_read(|ro| -> Result<(), StorageError> {
+                    assert!(!store_off.is_foreign_non_empty(ro), "off-thread 0-commit dir must return false");
+                    Ok(())
+                })
+                .unwrap();
+        })
+        .join()
+        .unwrap();
         {
             let ro = store.begin_read().unwrap();
             assert!(ro.open_subdb_ro("meta", DbFlags::DEFAULT).unwrap().is_none());

@@ -432,7 +432,7 @@ where
                         && matches!(worker_store.durable(head), Ok(Durability::Durable))
                     {
                         Some(head)
-                    } else if matches!(target_outcome, Durability::Durable) && sync_target != Seq::NONE {
+                    } else if matches!(target_outcome, Durability::Durable) {
                         Some(sync_target)
                     } else {
                         None
@@ -714,16 +714,18 @@ mod tests {
         let mut worker =
             DurabilityWorker::spawn_with_backend(move || Ok(mock_for_worker), StdArc::clone(&sync_count)).unwrap();
 
-        // 1. Cross-epoch waiters (both `e1_kept` -> Durable and `e1_lost_on_sync` -> Lost mid-sync)
-        //    must sync `e2_head` (not `e1_kept`), settle `e1_kept` with epoch-scoped watermark, and
-        //    settle `e1_lost_on_sync` as `Lost` (kills `waiter.seq == sync_target` -> `!=`!).
-        let (h_kept, cb_kept) = DurabilityWaitHandle::pair();
+        // 1a. Enqueue `e1_lost_on_sync` ALONE so the single-waiter batch deterministically syncs
+        //     `e2_head` (not `e1_lost_on_sync`), gets `target_outcome == Durable`, and settles
+        //     `e1_lost_on_sync` as `Lost` (kills `waiter.seq == sync_target` -> `!=` without any race!).
         let (h_lost, cb_lost) = DurabilityWaitHandle::pair();
-        worker.try_enqueue(e1_kept, cb_kept).map_err(|(_, e)| e).unwrap();
         worker.try_enqueue(e1_lost_on_sync, cb_lost).map_err(|(_, e)| e).unwrap();
-        assert_eq!(h_kept.wait().unwrap(), WaitDurableOutcome::Durable { durable_seq: e1_kept });
         assert_eq!(h_lost.wait().unwrap(), WaitDurableOutcome::Lost);
         assert_eq!(*mock.synced_targets.lock().unwrap(), vec![e2_head]);
+
+        // 1b. Now `e1_kept` was covered by that sync and settles with its epoch-scoped watermark.
+        let (h_kept, cb_kept) = DurabilityWaitHandle::pair();
+        worker.try_enqueue(e1_kept, cb_kept).map_err(|(_, e)| e).unwrap();
+        assert_eq!(h_kept.wait().unwrap(), WaitDurableOutcome::Durable { durable_seq: e1_kept });
 
         // 2. Same-epoch waiter `target < head` syncs `target` directly (not `head`), killing
         //    `target.epoch() < head.epoch()` -> `<=`, and exercises the fallback `proven_head`
