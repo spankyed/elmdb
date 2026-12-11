@@ -1,0 +1,217 @@
+use super::*;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RankMeta {
+    pub damping: f64,
+    pub epsilon: f64,
+    pub node_count: u64,
+}
+
+impl Default for RankMeta {
+    fn default() -> Self {
+        Self { damping: DEFAULT_DAMPING, epsilon: DEFAULT_EPSILON, node_count: 0 }
+    }
+}
+
+impl RankMeta {
+    pub(super) fn encode(self) -> [u8; 24] {
+        let mut buf = [0u8; 24];
+        buf[0..8].copy_from_slice(&self.damping.to_le_bytes());
+        buf[8..16].copy_from_slice(&self.epsilon.to_le_bytes());
+        buf[16..24].copy_from_slice(&self.node_count.to_le_bytes());
+        buf
+    }
+
+    pub(super) fn decode(raw: &[u8]) -> Result<Self> {
+        if raw.len() != 24 {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt rank meta"));
+        }
+        let damping = f64::from_le_bytes(raw[0..8].try_into().expect("8"));
+        let epsilon = f64::from_le_bytes(raw[8..16].try_into().expect("8"));
+        let node_count = u64::from_le_bytes(raw[16..24].try_into().expect("8"));
+        if !damping.is_finite() || !(0.0..1.0).contains(&damping) || !epsilon.is_finite() || epsilon <= 0.0 {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "invalid rank meta parameters"));
+        }
+        Ok(Self { damping, epsilon, node_count })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RankNode {
+    pub x: f64,
+    pub r: f64,
+    pub out_weight: f64,
+}
+
+impl RankNode {
+    pub(super) fn encode(self) -> [u8; 24] {
+        let mut buf = [0u8; 24];
+        buf[0..8].copy_from_slice(&self.x.to_le_bytes());
+        buf[8..16].copy_from_slice(&self.r.to_le_bytes());
+        buf[16..24].copy_from_slice(&self.out_weight.to_le_bytes());
+        buf
+    }
+
+    pub(super) fn decode(raw: &[u8]) -> Result<Self> {
+        if raw.len() != 24 {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt rank node"));
+        }
+        let x = f64::from_le_bytes(raw[0..8].try_into().expect("8"));
+        let r = f64::from_le_bytes(raw[8..16].try_into().expect("8"));
+        let out_weight = f64::from_le_bytes(raw[16..24].try_into().expect("8"));
+        if !x.is_finite() || !r.is_finite() || !out_weight.is_finite() || out_weight < 0.0 {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "non-finite rank node values"));
+        }
+        Ok(Self { x, r, out_weight })
+    }
+}
+
+#[inline]
+pub(super) fn inv_sortable_f64(val: f64) -> [u8; 8] {
+    let norm = if val == 0.0 { 0.0 } else { val };
+    let bits = norm.to_bits();
+    let ordered = if (bits >> 63) != 0 { !bits } else { bits ^ (1u64 << 63) };
+    (!ordered).to_be_bytes()
+}
+
+#[inline]
+pub(super) fn decode_inv_sortable_f64(bytes: [u8; 8]) -> Result<f64> {
+    let ordered = !u64::from_be_bytes(bytes);
+    let bits = if (ordered >> 63) != 0 { ordered ^ (1u64 << 63) } else { !ordered };
+    let val = f64::from_bits(bits);
+    if !val.is_finite() {
+        return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt non-finite rank order score"));
+    }
+    Ok(val)
+}
+
+pub(super) fn node_key(key: EntityKey) -> [u8; 9] {
+    let mut k = [0u8; 9];
+    k[0] = TAG_NODES;
+    k[1..9].copy_from_slice(&key.to_be_bytes());
+    k
+}
+
+pub(super) fn order_key(x: f64, key: EntityKey) -> [u8; 17] {
+    let mut k = [0u8; 17];
+    k[0] = TAG_ORDER;
+    k[1..9].copy_from_slice(&inv_sortable_f64(x));
+    k[9..17].copy_from_slice(&key.to_be_bytes());
+    k
+}
+
+pub(super) fn dirty_key(key: EntityKey) -> [u8; 9] {
+    let mut k = [0u8; 9];
+    k[0] = TAG_DIRTY;
+    k[1..9].copy_from_slice(&key.to_be_bytes());
+    k
+}
+
+#[inline]
+pub(super) fn effective_weight(raw: f64, weighted: bool) -> f64 {
+    if !weighted {
+        1.0
+    } else if raw.is_finite() && raw > 0.0 {
+        raw
+    } else {
+        0.0
+    }
+}
+
+pub(super) fn load_meta<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<RankMeta> {
+    match txn.get(db, &[TAG_META])? {
+        Some(raw) => RankMeta::decode(&raw),
+        None => Ok(RankMeta::default()),
+    }
+}
+
+pub(super) fn load_node<R: KvRead>(txn: &R, db: SubDbHandle, key: EntityKey) -> Result<Option<RankNode>> {
+    match txn.get(db, &node_key(key))? {
+        Some(raw) => Ok(Some(RankNode::decode(&raw)?)),
+        None => Ok(None),
+    }
+}
+
+pub(super) fn save_node<W: KvMut>(
+    txn: &mut W,
+    db: SubDbHandle,
+    key: EntityKey,
+    old_x: Option<f64>,
+    node: RankNode,
+    epsilon: f64,
+) -> Result<()> {
+    if !node.x.is_finite() || !node.r.is_finite() || !node.out_weight.is_finite() || node.out_weight < 0.0 {
+        return Err(ElmdbError::new(ErrorCode::Internal, "non-finite Push PageRank node state"));
+    }
+    if let Some(ox) = old_x
+        && ox.to_bits() != node.x.to_bits()
+    {
+        txn.del(db, &order_key(ox, key))?;
+        txn.put(db, &order_key(node.x, key), &[])?;
+    } else if old_x.is_none() {
+        txn.put(db, &order_key(node.x, key), &[])?;
+    }
+    txn.put(db, &node_key(key), &node.encode())?;
+    if node.r.abs() > epsilon {
+        txn.put(db, &dirty_key(key), &[])?;
+    } else {
+        txn.del(db, &dirty_key(key))?;
+    }
+    Ok(())
+}
+
+/// Computes overflow- and underflow-proof normalized transition probabilities `(dst, prob)` summing to `1.0`,
+/// coalescing parallel edges to the same destination in deterministic ascending key order,
+/// plus the normalized out-weight sum (`0.0` if no edges, else in `[1.0, edges.len()]`).
+pub(super) fn normalized_transitions<K: Copy + Ord>(edges: &[(K, f64)]) -> (Vec<(K, f64)>, f64) {
+    let max_w = edges.iter().map(|(_, w)| *w).fold(0.0f64, f64::max);
+    if max_w <= 0.0 || !max_w.is_finite() {
+        return (Vec::new(), 0.0);
+    }
+    let mut scaled: Vec<(K, f64)> = Vec::with_capacity(edges.len());
+    let mut norm_sum = 0.0f64;
+    for &(dst, w) in edges {
+        let sw = w / max_w;
+        norm_sum += sw;
+        scaled.push((dst, sw));
+    }
+    if norm_sum <= 0.0 || !norm_sum.is_finite() {
+        return (Vec::new(), 0.0);
+    }
+    // Coalesce parallel edges (e.g. multiple tracked relation kinds to the same `dst`) so each push
+    // updates every neighbor at most once. `norm_sum > 0.0` guarantees `scaled` is non-empty.
+    scaled.sort_unstable_by_key(|(dst, _)| *dst);
+    let mut write = 0usize;
+    for read in 1..scaled.len() {
+        if scaled[read].0 == scaled[write].0 {
+            scaled[write].1 += scaled[read].1;
+        } else {
+            write += 1;
+            scaled[write] = scaled[read];
+        }
+    }
+    scaled.truncate(write + 1);
+    for (_, sw) in &mut scaled {
+        *sw /= norm_sum;
+    }
+    (scaled, norm_sum)
+}
+
+pub(super) fn live_out_edges<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    db: SubDbHandle,
+    src: EntityKey,
+    relations: &[RelKindId],
+    weighted: bool,
+) -> Result<Vec<(EntityKey, f64)>> {
+    let raw = scan_adj_out_raw(txn, dbs, src, relations)?;
+    let mut out = Vec::with_capacity(raw.len());
+    for (dst, w, _) in raw {
+        let ew = effective_weight(w, weighted);
+        if ew > 0.0 && txn.get(db, &node_key(dst))?.is_some() {
+            out.push((dst, ew));
+        }
+    }
+    Ok(out)
+}

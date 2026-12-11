@@ -48,7 +48,7 @@ IndexKind::Value {
 }
 ```
 
-#### On-Disk `TAG_MAIN` Entry Layout (`crates/elmdb-projections/src/value.rs`)
+#### On-Disk `TAG_MAIN` Entry Layout (`crates/elmdb-projections/src/value/covering.rs`)
 - **Key (unchanged):**
   ```text
   TAG_MAIN (0x01) || encode_compound(key_fields) || EntityKey(8B BE)

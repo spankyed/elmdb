@@ -1,0 +1,50 @@
+//! Dynamic Zhang-Lofgren-Goel Push PageRank projection (1 sub-DB per rank index, 1-byte table tags).
+//!
+//! Maintains the exact linear residual invariant for every live entity `v` of `type_id`:
+//!   `r(v) = (1 - α) + α * Σ_{u -> v, out_w(u) > 0} (w(u, v) / out_w(u)) * x(u) - x(v)`
+//!
+//! Online L1 error bound: `||x_exact - x||_1 <= (Σ_v |r(v)|) / (1 - α)`.
+//!
+//! Layout inside the index's pooled `SubDbSlot`:
+//! - `0x00` -> `RankMeta { damping: f64, epsilon: f64, node_count: u64 }`
+//! - `0x01 || EntityKey(8B BE)` -> `RankNode { x: f64, r: f64, out_weight: f64 }` (24 B LE)
+//! - `0x02 || inv_sortable_f64(x)(8B BE) || EntityKey(8B BE)` -> `()` (descending score order!)
+//! - `0x03 || EntityKey(8B BE)` -> `()` (dirty nodes with `|r(v)| > epsilon` queued for bounded push drain)
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use elmdb_engine::{
+    EdgeDelta, Engine, EntityDelta, EntityKey, IndexId, IndexKind, MaintReceipt, RelKindId, SystemDbs, TypeId,
+    read_packed_row, scan_adj_in_raw, scan_adj_out_raw, scan_type_keys,
+};
+use elmdb_storage::{Clock, DbFlags, KvCursor, KvRead, KvStore, SubDbHandle};
+use elmdb_wire::{ElmdbError, ErrorCode, Result};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::state::{IndexMismatch, KvMut};
+
+mod codec;
+mod maintain;
+mod query;
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod rebuild_tests;
+
+pub use self::codec::*;
+pub use self::maintain::*;
+pub use self::query::*;
+
+pub const TAG_META: u8 = 0x00;
+pub const TAG_NODES: u8 = 0x01;
+pub const TAG_ORDER: u8 = 0x02;
+pub const TAG_DIRTY: u8 = 0x03;
+
+/// Single-sourced sub-DB half-open byte range covering all Rank index entries (`TAG_META..=TAG_DIRTY`).
+pub const RANGE_ALL: (&[u8], &[u8]) = (&[TAG_META], &[TAG_DIRTY + 1]);
+
+pub const DEFAULT_DAMPING: f64 = 0.85;
+pub const DEFAULT_EPSILON: f64 = 1e-6;
+pub const DEFAULT_PUSH_BUDGET: usize = 512;
+pub const FLUSH_PUSH_BUDGET: usize = 65_536;

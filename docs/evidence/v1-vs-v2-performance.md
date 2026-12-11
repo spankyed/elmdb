@@ -79,7 +79,7 @@ Collected with `cargo xtask compare main --head 2a1b3e55` using distinct `CARGO_
 | `graph/similar/1000` | 559 µs | 796 µs | 791 µs | 1.42x slower |
 | `graph/similarAdamicAdar/1000` | 113 µs | 466 µs | 463 µs | 4.10x slower |
 
-**Why `rankIndexChange` sped up by 4x–118x in PR 5:** `crates/elmdb-projections/src/rank.rs::drain_pushes_in_txn` previously performed LMDB point reads and writes on every push step of a Gauss-Southwell PageRank drain. PR 5 replaced the inner loop with a read-through/write-back in-memory working set (`nodes`, `adj_cache`, and deduplicated BFS queue), writing back only dirty nodes once per drain batch.
+**Why `rankIndexChange` sped up by 4x–118x in PR 5:** `crates/elmdb-projections/src/rank/maintain.rs::drain_pushes_in_txn` previously performed LMDB point reads and writes on every push step of a Gauss-Southwell PageRank drain. PR 5 replaced the inner loop with a read-through/write-back in-memory working set (`nodes`, `adj_cache`, and deduplicated BFS queue), writing back only dirty nodes once per drain batch.
 
 ### Read workloads (`reads.rs`, 10,000 × ~1 KiB messages)
 
