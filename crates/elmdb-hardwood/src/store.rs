@@ -11,8 +11,9 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use hardwood::{Commit, Db, Durability, Loading, Ranges, Seq, Snap, Staged, Tx};
+use hardwood::{Commit, Db, Durability, Loading, Ranges, ReadOnly, Seq, Snap, Staged, Tx};
 
 use crate::durability::{
     DurabilityCallback, DurabilityWaitHandle, DurabilityWorker, WaitDurableOutcome, fast_path_watermark,
@@ -60,19 +61,25 @@ pub struct HardwoodOpenReport {
     pub restored: Option<RestoredInfo>,
 }
 
-/// Core v3 storage handle backed by `hardwood::Db`.
+/// Underlying `hardwood` handle: writable `Db` or zero-write `ReadOnly` (EROFS-safe).
+enum HardwoodHandle {
+    ReadWrite(Db),
+    ReadOnly(Box<RefCell<ReadOnly>>),
+}
+
+/// Core v3 storage handle backed by `hardwood::Db` (or `hardwood::ReadOnly` for zero-write opens).
 ///
-/// Note: `hardwood::Db` is single-threaded (`!Send`, `!Sync`) by design; cross-thread callers
-/// share a database via `HardwoodKvStore` (`docs/v3/seam.md`).
+/// Note: `hardwood::Db` and `hardwood::ReadOnly` are single-threaded (`!Send`, `!Sync`) by design;
+/// cross-thread callers share a database via `HardwoodKvStore` (`docs/v3/seam.md`).
 pub struct HardwoodStore {
-    /// Lazily spawned per-DB background durability worker; declared BEFORE `db` so drop order
+    /// Lazily spawned per-DB background durability worker; declared BEFORE `handle` so drop order
     /// always joins the worker and drops its handle before the primary `Db` closes cleanly.
     durability_worker: RefCell<Option<DurabilityWorker>>,
     durability_sync_count: elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::AtomicU64>,
-    /// Lazily spawned cancellable cross-process wake pump; declared BEFORE `db` so drop order
+    /// Lazily spawned cancellable cross-process wake pump; declared BEFORE `handle` so drop order
     /// always stops and joins the wake thread before the primary `Db` closes cleanly.
     wake_pump: RefCell<ExternalChangePump>,
-    db: Db,
+    handle: HardwoodHandle,
     /// Canonicalized directory path captured at open (immune to CWD changes and symlinks).
     dir: PathBuf,
     open_report: HardwoodOpenReport,
@@ -384,6 +391,68 @@ impl HardwoodStore {
         Self::open_with_mode(dir, OpenMode::CreateEmpty)
     }
 
+    /// Opens an existing `hardwood` database in `dir` strictly read-only (`hardwood::ReadOnly`),
+    /// writing zero files, creating no `own-*` session files, and succeeding on real EROFS mounts.
+    pub fn open_read_only(dir: impl AsRef<Path>) -> Result<Self, HardwoodError> {
+        let dir_path = dir.as_ref();
+        if let Ok(canon) = std::fs::canonicalize(dir_path) {
+            check_path_not_in_write(&canon)?;
+        }
+        let _ = preflight_open_dir(dir_path, OpenMode::OpenExisting)?;
+
+        let canonical_dir = std::fs::canonicalize(dir_path)?;
+        let (ro, initial_head, epoch) = {
+            let mut opened = None;
+            for _ in 0..3 {
+                let ro = ReadOnly::open(dir_path).map_err(HardwoodError::from)?;
+                let head = ro.seq();
+                let _ = seq_to_js_safe(head)?;
+                match ro.read(|snap| read_replacement_epoch_snap(snap).map_err(ReadErrAdapter::Inner)) {
+                    Ok((epoch, _)) => {
+                        opened = Some((ro, head, epoch));
+                        break;
+                    }
+                    Err(ReadErrAdapter::Expired) => continue,
+                    Err(ReadErrAdapter::Inner(err)) => return Err(err),
+                }
+            }
+            opened.ok_or_else(|| HardwoodError::SnapshotExpired("read-only open expired".to_owned()))?
+        };
+
+        Ok(Self {
+            durability_worker: RefCell::new(None),
+            durability_sync_count: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::AtomicU64::new(0)),
+            wake_pump: RefCell::new(ExternalChangePump::new(initial_head)),
+            handle: HardwoodHandle::ReadOnly(Box::new(RefCell::new(ro))),
+            dir: canonical_dir,
+            open_report: HardwoodOpenReport { restored: None },
+            known_replacement_epoch: Cell::new(epoch),
+            known_trimmed_through: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::Mutex::new(None)),
+            registry: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::RwLock::new(
+                SubDbRegistry::new(),
+            )),
+            closed: Cell::new(false),
+        })
+    }
+
+    /// Returns `true` when this store was opened via [`Self::open_read_only`].
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        matches!(self.handle, HardwoodHandle::ReadOnly(_))
+    }
+
+    /// Reopens the underlying `hardwood::ReadOnly` handle at the newest checkpoint/journal head.
+    pub(crate) fn refresh_read_only(&self) -> Result<(), HardwoodError> {
+        let HardwoodHandle::ReadOnly(cell) = &self.handle else {
+            return Ok(());
+        };
+        let mut slot = cell
+            .try_borrow_mut()
+            .map_err(|_| HardwoodError::InvalidArgument("re-entrant operation on ReadOnly HardwoodStore".to_owned()))?;
+        *slot = ReadOnly::open(&self.dir).map_err(HardwoodError::from)?;
+        Ok(())
+    }
+
     /// Opens a `hardwood` database in `dir` under an explicit [`OpenMode`].
     pub fn open_with_mode(dir: impl AsRef<Path>, mode: OpenMode) -> Result<Self, HardwoodError> {
         Self::open_with_mode_and_options(dir, mode, hardwood::Options::default())
@@ -430,7 +499,7 @@ impl HardwoodStore {
             durability_worker: RefCell::new(None),
             durability_sync_count: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::AtomicU64::new(0)),
             wake_pump: RefCell::new(ExternalChangePump::new(initial_head)),
-            db,
+            handle: HardwoodHandle::ReadWrite(db),
             dir: canonical_dir,
             open_report,
             known_replacement_epoch: Cell::new(epoch),
@@ -440,6 +509,43 @@ impl HardwoodStore {
             )),
             closed: Cell::new(false),
         })
+    }
+
+    fn require_rw(&self) -> Result<&Db, HardwoodError> {
+        match &self.handle {
+            HardwoodHandle::ReadWrite(db) => Ok(db),
+            HardwoodHandle::ReadOnly(_) => Err(HardwoodError::ReadOnly),
+        }
+    }
+
+    /// Runs `f` against a `ReadOnly` handle, transparently refreshing the handle on
+    /// `hardwood::Error::Expired` before returning `HardwoodError::SnapshotExpired` so retry loops
+    /// immediately observe the newest checkpoint on their next attempt.
+    fn run_read_only_snap<T, E>(
+        &self,
+        cell: &RefCell<ReadOnly>,
+        f: impl FnOnce(&mut Snap<'_>) -> Result<T, E>,
+    ) -> Result<(T, Seq), E>
+    where
+        E: From<HardwoodError>,
+    {
+        let mut ro = cell.try_borrow_mut().map_err(|_| {
+            E::from(HardwoodError::InvalidArgument("re-entrant read on ReadOnly HardwoodStore".to_owned()))
+        })?;
+        let res = ro.read(|snap| f(snap).map_err(ReadErrAdapter::Inner));
+        match res {
+            Ok((val, seq)) => {
+                let _ = seq_to_js_safe(seq).map_err(E::from)?;
+                Ok((val, seq))
+            }
+            Err(ReadErrAdapter::Expired) => {
+                if let Ok(fresh) = ReadOnly::open(&self.dir) {
+                    *ro = fresh;
+                }
+                Err(E::from(HardwoodError::SnapshotExpired("read-only snapshot expired".to_owned())))
+            }
+            Err(ReadErrAdapter::Inner(e)) => Err(e),
+        }
     }
 
     /// Sub-DB registry mapping `SubDbHandle` IDs to `hardwood` tree names and `DbFlags`.
@@ -461,14 +567,6 @@ impl HardwoodStore {
         self.open_report
     }
 
-    /// Crate-private access to the underlying `hardwood::Db` (kept non-public so callers cannot
-    /// bypass `HardwoodStore`'s `replacement_epoch` write fence).
-    #[allow(dead_code)]
-    #[must_use]
-    pub(crate) fn db(&self) -> &Db {
-        &self.db
-    }
-
     /// Replacement epoch this handle currently trusts (`api-decisions.md` §16).
     #[must_use]
     pub fn known_replacement_epoch(&self) -> u64 {
@@ -484,8 +582,7 @@ impl HardwoodStore {
     /// Returns `Ok(Some(current_epoch))` if another handle/process replaced, cleared, or reset the
     /// database since this handle opened or last adopted; `Ok(None)` when current (`api-decisions.md` §16).
     pub fn replaced_elsewhere(&self) -> Result<Option<u64>, HardwoodError> {
-        self.check_not_reentrant()?;
-        let (current, _) = self.db.read(read_replacement_epoch_snap)?;
+        let (current, _) = self.read(read_replacement_epoch_snap)?;
         let known = self.known_replacement_epoch.get();
         if current != known { Ok(Some(current)) } else { Ok(None) }
     }
@@ -495,8 +592,7 @@ impl HardwoodStore {
     /// Returns `Ok(true)` if adopted (clearing this handle's `DATA_REPLACED` write fence) or
     /// `Ok(false)` if a newer replacement landed concurrently (`api-decisions.md` §16).
     pub fn adopt_replacement(&self, epoch: u64) -> Result<bool, HardwoodError> {
-        self.check_not_reentrant()?;
-        let (current, _) = self.db.read(read_replacement_epoch_snap)?;
+        let (current, _) = self.read(read_replacement_epoch_snap)?;
         if current != epoch {
             return Ok(false);
         }
@@ -511,9 +607,14 @@ impl HardwoodStore {
         E: From<HardwoodError>,
     {
         self.check_not_reentrant().map_err(E::from)?;
-        let (val, seq) = self.db.read(|snap| f(snap).map_err(DoorErrAdapter)).map_err(|e| e.0)?;
-        let _ = seq_to_js_safe(seq).map_err(E::from)?;
-        Ok((val, seq))
+        match &self.handle {
+            HardwoodHandle::ReadWrite(db) => {
+                let (val, seq) = db.read(|snap| f(snap).map_err(DoorErrAdapter)).map_err(|e| e.0)?;
+                let _ = seq_to_js_safe(seq).map_err(E::from)?;
+                Ok((val, seq))
+            }
+            HardwoodHandle::ReadOnly(cell) => self.run_read_only_snap(cell, f),
+        }
     }
 
     /// Runs a read closure against a non-expiring (`read_kept`) snapshot suitable for online backup.
@@ -522,9 +623,14 @@ impl HardwoodStore {
         E: From<HardwoodError>,
     {
         self.check_not_reentrant().map_err(E::from)?;
-        let (val, seq) = self.db.read_kept(|snap| f(snap).map_err(DoorErrAdapter)).map_err(|e| e.0)?;
-        let _ = seq_to_js_safe(seq).map_err(E::from)?;
-        Ok((val, seq))
+        match &self.handle {
+            HardwoodHandle::ReadWrite(db) => {
+                let (val, seq) = db.read_kept(|snap| f(snap).map_err(DoorErrAdapter)).map_err(|e| e.0)?;
+                let _ = seq_to_js_safe(seq).map_err(E::from)?;
+                Ok((val, seq))
+            }
+            HardwoodHandle::ReadOnly(cell) => self.run_read_only_snap(cell, f),
+        }
     }
 
     /// Runs a tracked read closure against a snapshot, returning `(value, snapshot_seq, Ranges)`.
@@ -533,7 +639,8 @@ impl HardwoodStore {
         E: From<HardwoodError>,
     {
         self.check_not_reentrant().map_err(E::from)?;
-        let (val, seq, ranges) = self.db.read_tracked(|snap| f(snap).map_err(DoorErrAdapter)).map_err(|e| e.0)?;
+        let db = self.require_rw().map_err(E::from)?;
+        let (val, seq, ranges) = db.read_tracked(|snap| f(snap).map_err(DoorErrAdapter)).map_err(|e| e.0)?;
         let _ = seq_to_js_safe(seq).map_err(E::from)?;
         Ok((val, seq, ranges))
     }
@@ -545,12 +652,12 @@ impl HardwoodStore {
     where
         E: From<HardwoodError>,
     {
+        let db = self.require_rw().map_err(E::from)?;
         let _guard = WriteActiveGuard::enter(&self.dir).map_err(E::from)?;
         let known = self.known_replacement_epoch.get();
         let local_guard = LocalCommitGuard::new(self.wake_pump.borrow().shared_handle());
         let mut reads_from = Seq::NONE;
-        let (val, commit) = self
-            .db
+        let (val, commit) = db
             .write(|tx| {
                 let (base, next_seq) = check_tx_seq_in_js_safe_range(tx).map_err(|e| DoorErrAdapter(E::from(e)))?;
                 let current = read_replacement_epoch_tx(tx).map_err(|e| DoorErrAdapter(E::from(e)))?;
@@ -591,13 +698,13 @@ impl HardwoodStore {
     where
         E: From<HardwoodError>,
     {
+        let db = self.require_rw().map_err(E::from)?;
         let _guard = WriteActiveGuard::enter(&self.dir).map_err(E::from)?;
         let known = self.known_replacement_epoch.get();
         let local_guard = LocalCommitGuard::new(self.wake_pump.borrow().shared_handle());
         let mut committed_epoch = known;
         let mut reads_from = Seq::NONE;
-        let (val, commit) = self
-            .db
+        let (val, commit) = db
             .write(|tx| {
                 let (base, next_seq) = check_tx_seq_in_js_safe_range(tx).map_err(|e| DoorErrAdapter(E::from(e)))?;
                 let current = read_replacement_epoch_tx(tx).map_err(|e| DoorErrAdapter(E::from(e)))?;
@@ -648,7 +755,16 @@ impl HardwoodStore {
     /// without syncing or recovering a poisoned session (`hardwood#233`, `apack-state#187` §4).
     pub fn durable(&self, seq: Seq) -> Result<Durability, HardwoodError> {
         self.check_not_reentrant()?;
-        Ok(self.db.durable(seq)?)
+        match &self.handle {
+            HardwoodHandle::ReadWrite(db) => Ok(db.durable(seq)?),
+            HardwoodHandle::ReadOnly(_) => {
+                if seq == Seq::NONE {
+                    Ok(Durability::Durable)
+                } else {
+                    Ok(Durability::NotYet)
+                }
+            }
+        }
     }
 
     /// Begins a lazy read-to-write unit (`hardwood::Db::begin`) that starts at a tracked snapshot
@@ -656,7 +772,7 @@ impl HardwoodStore {
     /// `hardwood#242`).
     pub(crate) fn begin_unit(&self) -> Result<hardwood::Unit<'_>, HardwoodError> {
         self.check_not_reentrant()?;
-        Ok(self.db.begin()?)
+        Ok(self.require_rw()?.begin()?)
     }
 
     /// Checks this handle's `replacement_epoch` fence inside an already-upgraded write transaction.
@@ -689,6 +805,10 @@ impl HardwoodStore {
         }
         if seq == Seq::NONE {
             on_settled(Ok(WaitDurableOutcome::Durable { durable_seq: Seq::NONE }));
+            return;
+        }
+        if matches!(self.handle, HardwoodHandle::ReadOnly(_)) {
+            on_settled(Err(HardwoodError::ReadOnly));
             return;
         }
         if self.check_not_reentrant().is_ok() {
@@ -811,6 +931,7 @@ impl HardwoodStore {
         if self.closed.get() {
             return Err(HardwoodError::Closed);
         }
+        let _ = self.require_rw()?;
         self.wake_pump.borrow_mut().subscribe(self.dir.clone(), listener)
     }
 
@@ -823,6 +944,12 @@ impl HardwoodStore {
     /// `on_found_elsewhere` listeners outside locks and without holding any `RefCell` borrow.
     pub fn poll_external_changes(&self) -> Result<ExternalPollOutcome, HardwoodError> {
         self.check_not_reentrant()?;
+        if let HardwoodHandle::ReadOnly(cell) = &self.handle {
+            let ro = cell.try_borrow().map_err(|_| {
+                HardwoodError::InvalidArgument("re-entrant poll_external_changes on ReadOnly HardwoodStore".to_owned())
+            })?;
+            return Ok(ExternalPollOutcome { found_elsewhere: false, head_seq: ro.seq(), changes: None });
+        }
         let shared = self.wake_pump.borrow().shared_handle();
         poll_shared(&shared, self)
     }
@@ -831,6 +958,9 @@ impl HardwoodStore {
     /// the previous `changed_elsewhere()` call (`api-decisions.md` §15 `admin.changedElsewhere`).
     pub fn changed_elsewhere(&self) -> Result<bool, HardwoodError> {
         self.check_not_reentrant()?;
+        if matches!(self.handle, HardwoodHandle::ReadOnly(_)) {
+            return Ok(false);
+        }
         let shared = self.wake_pump.borrow().shared_handle();
         changed_elsewhere_shared(&shared, self)
     }
@@ -847,7 +977,7 @@ impl HardwoodStore {
         if seq == Seq::NONE {
             return Ok(Durability::Durable);
         }
-        Ok(self.db.wait_durable(seq)?)
+        Ok(self.require_rw()?.wait_durable(seq)?)
     }
 
     /// Waits until `seq` is durable, failing with [`HardwoodError::DurabilityLost`] if lost or
@@ -865,40 +995,52 @@ impl HardwoodStore {
     /// Guarded against re-entrancy inside an active write closure on the same directory.
     pub fn committed(&self) -> Result<Seq, HardwoodError> {
         self.check_not_reentrant()?;
-        Ok(self.db.committed())
+        match &self.handle {
+            HardwoodHandle::ReadWrite(db) => Ok(db.committed()),
+            HardwoodHandle::ReadOnly(cell) => {
+                let ro = cell.try_borrow().map_err(|_| {
+                    HardwoodError::InvalidArgument("re-entrant committed() on ReadOnly HardwoodStore".to_owned())
+                })?;
+                Ok(ro.seq())
+            }
+        }
     }
 
     /// Returns every `(Seq, Ranges)` published after `after`, or `None` if `after` predates the journal.
     pub fn changes(&self, after: Seq) -> Result<Option<Vec<(Seq, Ranges)>>, HardwoodError> {
         self.check_not_reentrant()?;
-        Ok(self.db.changes(after)?)
+        Ok(self.require_rw()?.changes(after)?)
     }
 
-    /// Blocks until `committed() != after` (published by any process) and returns the current head `Seq`.
+    /// Blocks until `committed() != after` (published by any process) or `within` elapses,
+    /// returning `Ok(Some(head))` when a commit arrived or `Ok(None)` on timeout.
     ///
     /// Note: if crash recovery rolled back `after`, the returned `Seq` may be `< after`; callers
     /// must update their cursor to the returned `Seq` rather than looping with the rolled-back `after`.
-    pub fn wait_for_commit(&self, after: Seq) -> Result<Seq, HardwoodError> {
+    pub fn wait_for_commit(&self, after: Seq, within: Duration) -> Result<Option<Seq>, HardwoodError> {
         self.check_not_reentrant()?;
-        Ok(self.db.wait_for_commit(after)?)
+        Ok(self.require_rw()?.wait_for_commit(after, within)?)
     }
 
     /// Returns the last background checkpoint failure, if any (`None` once a subsequent checkpoint succeeds).
     #[must_use]
     pub fn checkpoint_failed(&self) -> Option<HardwoodError> {
-        self.db.checkpoint_failed().map(HardwoodError::from)
+        match &self.handle {
+            HardwoodHandle::ReadWrite(db) => db.checkpoint_failed().map(HardwoodError::from),
+            HardwoodHandle::ReadOnly(_) => None,
+        }
     }
 
     /// Begins staging a large value outside the writer lock for later atomic linking via `Tx::link`.
     pub fn stage(&self, len: u64) -> Result<Staged, HardwoodError> {
         self.check_not_reentrant()?;
-        Ok(self.db.stage(len)?)
+        Ok(self.require_rw()?.stage(len)?)
     }
 
     /// Begins bulk-loading a tree outside the writer lock for later atomic planting via `Tx::plant`.
     pub fn load(&self) -> Result<Loading, HardwoodError> {
         self.check_not_reentrant()?;
-        Ok(self.db.load())
+        Ok(self.require_rw()?.load())
     }
 }
 
@@ -908,6 +1050,23 @@ struct DoorErrAdapter<E>(E);
 impl<E: From<HardwoodError>> From<hardwood::Error> for DoorErrAdapter<E> {
     fn from(err: hardwood::Error) -> Self {
         Self(E::from(HardwoodError::from(err)))
+    }
+}
+
+/// Adapter distinguishing `hardwood::Error::Expired` on `ReadOnly` handles so the caller can
+/// transparently refresh the handle before returning `HardwoodError::SnapshotExpired`.
+enum ReadErrAdapter<E> {
+    Inner(E),
+    Expired,
+}
+
+impl<E: From<HardwoodError>> From<hardwood::Error> for ReadErrAdapter<E> {
+    fn from(err: hardwood::Error) -> Self {
+        if matches!(err, hardwood::Error::Expired) {
+            Self::Expired
+        } else {
+            Self::Inner(E::from(HardwoodError::from(err)))
+        }
     }
 }
 
@@ -1005,5 +1164,156 @@ mod store_unit_tests {
             read_prefix_from_reader(&mut r_err, &mut buf).unwrap_err().kind(),
             std::io::ErrorKind::PermissionDenied
         );
+    }
+
+    #[test]
+    fn read_only_handle_methods_and_error_adapters() {
+        assert!(matches!(ReadErrAdapter::<HardwoodError>::from(hardwood::Error::Expired), ReadErrAdapter::Expired));
+        assert!(matches!(
+            ReadErrAdapter::<HardwoodError>::from(hardwood::Error::Poisoned),
+            ReadErrAdapter::Inner(HardwoodError::Poisoned(_))
+        ));
+        assert!(matches!(
+            elmdb_storage::StorageError::from(HardwoodError::ReadOnly),
+            elmdb_storage::StorageError::ReadOnly
+        ));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let committed_seq = {
+            let rw = HardwoodStore::open(dir.path()).expect("open rw");
+            let ((), c) = rw
+                .write(|tx| {
+                    let next_seq = tx_commit_seq(tx)?;
+                    tx.put(crate::layout::TREE_ENTITIES, b"a", b"1")?;
+                    crate::feed::write_feed_entries_tx(
+                        tx,
+                        next_seq,
+                        &[crate::feed::FeedDeltaEntry {
+                            entity_id: "e1".to_owned(),
+                            type_name: "Item".to_owned(),
+                            destroyed: false,
+                        }],
+                    )?;
+                    Ok::<_, HardwoodError>(())
+                })
+                .expect("write");
+            rw.wait_durable_strict(c.seq).expect("sync");
+            assert_eq!(rw.wait_for_commit(c.seq, Duration::from_millis(2)).expect("timeout"), None);
+            rw.close();
+            c.seq
+        };
+
+        let ro = HardwoodStore::open_read_only(dir.path()).expect("open_read_only");
+        assert!(ro.is_read_only());
+        assert_eq!(ro.committed().expect("committed"), committed_seq);
+        let (v1, s1) = ro.read(|s| Ok::<_, HardwoodError>(s.get(crate::layout::TREE_ENTITIES, b"a")?)).expect("read");
+        assert_eq!(v1.as_deref(), Some(&b"1"[..]));
+        assert_eq!(s1, committed_seq);
+        let (v2, s2) =
+            ro.read_kept(|s| Ok::<_, HardwoodError>(s.get(crate::layout::TREE_ENTITIES, b"a")?)).expect("read_kept");
+        assert_eq!(v2.as_deref(), Some(&b"1"[..]));
+        assert_eq!(s2, committed_seq);
+
+        // High #1: `changed_since` on `ReadOnly` must return complete feed entries without poisoning
+        // `known_trimmed_through`.
+        let page = ro
+            .changed_since(&["Item"], &crate::feed::ChangedPosition::at(Seq::NONE), 10)
+            .expect("changed_since on ReadOnly");
+        assert!(page.complete, "changed_since on ReadOnly must report complete=true");
+        assert_eq!(page.ids, vec!["e1".to_owned()]);
+        assert_eq!(ro.known_trimmed_through(), None);
+
+        // Low #8: re-entrant ReadOnly calls fail closed with InvalidArgument instead of panicking.
+        ro.read(|_| {
+            assert!(matches!(ro.committed(), Err(HardwoodError::InvalidArgument(_))));
+            assert!(matches!(ro.poll_external_changes(), Err(HardwoodError::InvalidArgument(_))));
+            assert!(matches!(ro.read(|_| Ok::<_, HardwoodError>(())), Err(HardwoodError::InvalidArgument(_))));
+            Ok::<_, HardwoodError>(())
+        })
+        .expect("outer read");
+
+        assert_eq!(ro.replaced_elsewhere().expect("replaced_elsewhere"), None);
+        assert!(ro.adopt_replacement(0).expect("adopt current"));
+        assert!(!ro.adopt_replacement(99).expect("adopt wrong"));
+        assert_eq!(ro.durable(Seq::NONE).expect("durable none"), Durability::Durable);
+        assert_eq!(ro.durable(committed_seq).expect("durable seq"), Durability::NotYet);
+        assert_eq!(ro.wait_durable(Seq::NONE).expect("wait none"), Durability::Durable);
+        assert!(matches!(ro.wait_durable(committed_seq), Err(HardwoodError::ReadOnly)));
+        assert!(!ro.changed_elsewhere().expect("changed_elsewhere"));
+        let poll = ro.poll_external_changes().expect("poll_external_changes");
+        assert!(!poll.found_elsewhere);
+        assert_eq!(poll.head_seq, committed_seq);
+        assert!(poll.changes.is_none());
+        assert!(matches!(ro.changes(Seq::NONE), Err(HardwoodError::ReadOnly)));
+        assert!(ro.checkpoint_failed().is_none());
+
+        assert!(matches!(ro.read_tracked(|_| Ok::<_, HardwoodError>(())), Err(HardwoodError::ReadOnly)));
+        assert!(matches!(ro.write(|_| Ok::<_, HardwoodError>(())), Err(HardwoodError::ReadOnly)));
+        assert!(matches!(ro.write_replacement(|_, _| Ok::<_, HardwoodError>(())), Err(HardwoodError::ReadOnly)));
+        assert!(matches!(ro.begin_unit(), Err(HardwoodError::ReadOnly)));
+        assert!(matches!(ro.on_found_elsewhere(std::sync::Arc::new(|_| {})), Err(HardwoodError::ReadOnly)));
+        assert!(matches!(ro.wait_for_commit(Seq::NONE, Duration::from_millis(1)), Err(HardwoodError::ReadOnly)));
+        assert!(matches!(ro.stage(8), Err(HardwoodError::ReadOnly)));
+        assert!(matches!(ro.load(), Err(HardwoodError::ReadOnly)));
+
+        // Low #7: wait_durable_async order: Seq::NONE -> Ok(Durable), non-NONE -> Err(ReadOnly), closed -> Err(Closed).
+        let seen_none = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen_none_c = std::sync::Arc::clone(&seen_none);
+        ro.wait_durable_async(
+            Seq::NONE,
+            Box::new(move |res| {
+                *seen_none_c.lock().unwrap() = Some(res.is_ok());
+            }),
+        );
+        assert_eq!(*seen_none.lock().unwrap(), Some(true));
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen_c = std::sync::Arc::clone(&seen);
+        ro.wait_durable_async(
+            committed_seq,
+            Box::new(move |res| {
+                *seen_c.lock().unwrap() = Some(matches!(res, Err(HardwoodError::ReadOnly)));
+            }),
+        );
+        assert_eq!(*seen.lock().unwrap(), Some(true));
+
+        // High #2: trigger real `hardwood::Error::Expired` on `ReadOnly` by advancing 2 clean-close
+        // checkpoints on separate writer opens, then verify `run_read_only_snap` refreshes cleanly.
+        let mut last_seq = committed_seq;
+        for step in 0u8..2 {
+            let rw_adv = HardwoodStore::open(dir.path()).expect("open checkpoint writer");
+            let key = format!("cp-{step}");
+            let ((), c) = rw_adv
+                .write(|tx| {
+                    tx.put(crate::layout::TREE_ENTITIES, key.as_bytes(), b"ok")?;
+                    Ok::<_, HardwoodError>(())
+                })
+                .expect("write checkpoint row");
+            last_seq = c.seq;
+            rw_adv.close();
+        }
+        let exp_err = ro
+            .read(|s| Ok::<_, HardwoodError>(s.get(crate::layout::TREE_ENTITIES, b"a")?))
+            .expect_err("2 clean-close checkpoints must expire ReadOnly snapshot");
+        assert!(matches!(exp_err, HardwoodError::SnapshotExpired(_)), "expected SnapshotExpired, got {exp_err:?}");
+        let (v_after, seq_after) = ro
+            .read(|s| Ok::<_, HardwoodError>(s.get(crate::layout::TREE_ENTITIES, b"cp-1")?))
+            .expect("retry after expire");
+        assert_eq!(v_after.as_deref(), Some(&b"ok"[..]));
+        assert!(seq_after >= last_seq, "refreshed ReadOnly must see latest checkpoint/commits");
+        assert_eq!(ro.committed().expect("committed after expire"), seq_after);
+
+        // Low #7: closed ReadOnly wait_durable_async returns Err(Closed).
+        ro.shutdown_workers();
+        let seen_closed = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen_closed_c = std::sync::Arc::clone(&seen_closed);
+        ro.wait_durable_async(
+            committed_seq,
+            Box::new(move |res| {
+                *seen_closed_c.lock().unwrap() = Some(matches!(res, Err(HardwoodError::Closed)));
+            }),
+        );
+        assert_eq!(*seen_closed.lock().unwrap(), Some(true));
+        ro.close();
     }
 }

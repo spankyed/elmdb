@@ -464,6 +464,12 @@ impl HardwoodStore {
         if self.known_trimmed_through().is_some_and(|t| since <= t) {
             return Ok(false);
         }
+        if self.is_read_only() {
+            // `hardwood::ReadOnly` holds a point-in-time snapshot without a journal changes feed;
+            // rely on `META_FEED_DELETED_THROUGH` inside `changed_since_snap` without poisoning
+            // `known_trimmed_through`.
+            return Ok(true);
+        }
         if since == self.committed()? {
             return Ok(true);
         }

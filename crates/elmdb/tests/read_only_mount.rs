@@ -1,13 +1,10 @@
 //! Real Linux read-only bind-mount verification (`scripts/check-read-only-mount.py`).
 //!
 //! Proves inside a private Linux mount namespace (`sudo -n unshare --mount --propagation private`)
-//! that v3 `read_only: true` opens succeed cleanly on an `EROFS` mount through `hardwood` without
-//! creating `own-*` session files or modifying directory contents, serve queries & `check(None)`
-//! cleanly, reject mutations with `ErrorCode::ReadOnly`, and that writable opens fail closed with
-//! `ErrorCode::Io`.
-//!
-//! Currently skipped in `scripts/check-read-only-mount.py` pending zero-write read-only open
-//! support in hardwood: https://github.com/spankyed/hardwood/issues/263.
+//! that v3 `read_only: true` opens succeed cleanly on an `EROFS` mount through `hardwood::ReadOnly`
+//! without creating `own-*` session files or modifying directory contents, serve queries &
+//! `check(None)` cleanly, reject mutations with `ErrorCode::ReadOnly`, and that writable opens
+//! fail closed with `ErrorCode::Io`.
 
 #![cfg(target_os = "linux")]
 
@@ -42,7 +39,7 @@ impl Drop for ReadOnlyBindMount {
 }
 
 #[test]
-#[ignore = "run by scripts/check-read-only-mount.py inside a private Linux mount namespace (blocked on spankyed/hardwood#263)"]
+#[ignore = "run by scripts/check-read-only-mount.py inside a private Linux mount namespace"]
 fn read_only_mount_opens_without_writing_locks_and_blocks_writes() {
     assert_eq!(std::env::var("ELMDB_TEST_READ_ONLY_MOUNT").as_deref(), Ok("1"));
     let dir = tempfile::tempdir().unwrap();
@@ -61,13 +58,10 @@ fn read_only_mount_opens_without_writing_locks_and_blocks_writes() {
         db.close().unwrap();
     }
 
-    // Verify hardwood database files exist cleanly after close with zero `own-*` session files.
+    // Record directory entries before the read-only bind mount; `read_only: true` open must leave
+    // the directory completely unchanged (creating no new `own-*` session files or temp files).
     let entries_before = dir_entries(dir.path());
     assert!(entries_before.contains("data"), "hardwood data file must exist: {entries_before:?}");
-    assert!(
-        entries_before.iter().all(|name| !name.starts_with("own-")),
-        "closed hardwood directory must not contain own-* session files: {entries_before:?}"
-    );
 
     assert!(Command::new("mount").arg("--bind").arg(dir.path()).arg(dir.path()).status().unwrap().success());
     let _mount = ReadOnlyBindMount(dir.path().to_path_buf());

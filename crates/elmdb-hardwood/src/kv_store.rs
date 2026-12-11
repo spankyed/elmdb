@@ -627,6 +627,9 @@ enum ActorCmd {
         after: Seq,
         reply: ReplyTx<ChangesResult>,
     },
+    RefreshReadOnly {
+        reply: ReplyTx<Result<(), HardwoodError>>,
+    },
     Shutdown {
         reply: ReplyTx<()>,
     },
@@ -1587,6 +1590,7 @@ fn run_actor_thread(
     feed_cap_segments: Option<u64>,
     cmd_queue: Arc<Queue<ActorCmd>>,
     closed: Arc<AtomicBool>,
+    epoch_gen: Arc<AtomicU64>,
     startup_reply: ReplyTx<Result<ActorStartupInfo, StorageError>>,
 ) {
     let _exit_guard = ActorExitGuard { cmd_queue: Arc::clone(&cmd_queue), closed };
@@ -1622,12 +1626,16 @@ fn run_actor_thread(
         }
     }
 
-    let mode = if read_only { OpenMode::OpenExisting } else { OpenMode::OpenOrCreate };
-    let mut hw_options = hardwood::Options::default();
-    if let Some(cap) = feed_cap_segments {
-        hw_options = hw_options.feed_cap_segments(cap);
-    }
-    let store = match HardwoodStore::open_with_mode_and_options(&dir, mode, hw_options) {
+    let store = if read_only {
+        HardwoodStore::open_read_only(&dir)
+    } else {
+        let mut hw_options = hardwood::Options::default();
+        if let Some(cap) = feed_cap_segments {
+            hw_options = hw_options.feed_cap_segments(cap);
+        }
+        HardwoodStore::open_with_mode_and_options(&dir, OpenMode::OpenOrCreate, hw_options)
+    };
+    let store = match store {
         Ok(s) => s,
         Err(err) => {
             startup_reply.send(Err(StorageError::from(err)));
@@ -1671,6 +1679,9 @@ fn run_actor_thread(
                         }
                     }
                     Err(err) => {
+                        if matches!(err, HardwoodError::SnapshotExpired(_)) {
+                            epoch_gen.fetch_add(1, Ordering::Release);
+                        }
                         let se = StorageError::from(err);
                         if let Some(r) = reply_slot.take() {
                             r.send(Err(se));
@@ -1759,10 +1770,18 @@ fn run_actor_thread(
                 store.wait_durable_async(seq, cb);
             }
             ActorCmd::SyncCommitted { reply } => {
+                if read_only {
+                    reply.send(Err(StorageError::ReadOnly));
+                    continue;
+                }
                 let res = store.committed().and_then(|seq| store.wait_durable_strict(seq)).map_err(StorageError::from);
                 reply.send(res);
             }
             ActorCmd::HasUnsynced { reply } => {
+                if read_only {
+                    reply.send(Ok(false));
+                    continue;
+                }
                 let res = store
                     .committed()
                     .and_then(|seq| store.durable(seq))
@@ -1772,7 +1791,7 @@ fn run_actor_thread(
             }
             ActorCmd::ReplaceWithDir { source_dir, validate, reply } => {
                 if read_only {
-                    reply.send(Err(HardwoodError::InvalidArgument("database is opened read-only".to_owned())));
+                    reply.send(Err(HardwoodError::ReadOnly));
                     continue;
                 }
                 let res = match validate {
@@ -1783,7 +1802,7 @@ fn run_actor_thread(
             }
             ActorCmd::ClearWithMeta { preserve_trees, preserve_meta_keys, reply } => {
                 if read_only {
-                    reply.send(Err(HardwoodError::InvalidArgument("database is opened read-only".to_owned())));
+                    reply.send(Err(HardwoodError::ReadOnly));
                     continue;
                 }
                 let pt_refs: Vec<&[u8]> = preserve_trees.iter().map(Vec::as_slice).collect();
@@ -1792,7 +1811,7 @@ fn run_actor_thread(
             }
             ActorCmd::ResetAll { reply } => {
                 if read_only {
-                    reply.send(Err(HardwoodError::InvalidArgument("database is opened read-only".to_owned())));
+                    reply.send(Err(HardwoodError::ReadOnly));
                     continue;
                 }
                 reply.send(store.reset(&[]));
@@ -1816,7 +1835,7 @@ fn run_actor_thread(
             }
             ActorCmd::ResetCursorStandalone { name, reply } => {
                 if read_only {
-                    reply.send(Err(HardwoodError::InvalidArgument("database is opened read-only".to_owned())));
+                    reply.send(Err(HardwoodError::ReadOnly));
                     continue;
                 }
                 let res = store.write(|tx| reset_cursor_tx(tx, &name)).map(|(val, _)| val);
@@ -1841,6 +1860,13 @@ fn run_actor_thread(
             ActorCmd::Changes { after, reply } => {
                 reply.send(store.changes(after));
             }
+            ActorCmd::RefreshReadOnly { reply } => {
+                let res = store.refresh_read_only();
+                if res.is_ok() {
+                    epoch_gen.fetch_add(1, Ordering::Release);
+                }
+                reply.send(res);
+            }
             ActorCmd::Shutdown { reply } => {
                 store.close();
                 reply.send(());
@@ -1855,8 +1881,13 @@ fn run_actor_thread(
 // Public `HardwoodKvStore` + Actor Read/Write Transactions
 // ---------------------------------------------------------------------------
 
+enum ThreadReaderHandle {
+    ReadWrite(hardwood::Db),
+    ReadOnly(Box<hardwood::ReadOnly>),
+}
+
 struct ThreadReader {
-    db: hardwood::Db,
+    handle: ThreadReaderHandle,
     closed: Arc<AtomicBool>,
     epoch_gen: u64,
 }
@@ -1971,15 +2002,7 @@ impl Drop for ThreadReaderGuard {
                 }
             });
         }
-        // Otherwise `reader` drops here immediately, closing its `hardwood::Db`.
-    }
-}
-
-struct StorageErrAdapter<E>(E);
-
-impl<E: From<StorageError>> From<hardwood::Error> for StorageErrAdapter<E> {
-    fn from(err: hardwood::Error) -> Self {
-        Self(E::from(StorageError::from(HardwoodError::from(err))))
+        // Otherwise `reader` drops here immediately, closing its `hardwood::Db` / `ReadOnly`.
     }
 }
 
@@ -2082,13 +2105,23 @@ impl HardwoodKvStore {
         let worker_queue = Arc::clone(&cmd_queue);
         let closed = Arc::new(AtomicBool::new(false));
         let worker_closed = Arc::clone(&closed);
+        let epoch_gen = Arc::new(AtomicU64::new(0));
+        let worker_epoch_gen = Arc::clone(&epoch_gen);
         let owner_thread = std::thread::current().id();
         let (startup_tx, startup_rx) = oneshot();
 
         let join = std::thread::Builder::new()
             .name("elmdb-hw-owner".to_owned())
             .spawn(move || {
-                run_actor_thread(dir_path, read_only, feed_cap_segments, worker_queue, worker_closed, startup_tx)
+                run_actor_thread(
+                    dir_path,
+                    read_only,
+                    feed_cap_segments,
+                    worker_queue,
+                    worker_closed,
+                    worker_epoch_gen,
+                    startup_tx,
+                )
             })
             .map_err(StorageError::Io)?;
 
@@ -2109,7 +2142,7 @@ impl HardwoodKvStore {
                     owner_thread,
                     lock_scope: LockScopeId::fresh(),
                     closed,
-                    epoch_gen: Arc::new(AtomicU64::new(0)),
+                    epoch_gen,
                 }),
             }),
             Err(err) => {
@@ -2532,42 +2565,86 @@ impl HardwoodKvStore {
                     }
                     Err(err) => return Err(E::from(StorageError::Io(err))),
                 }
-                let mut hw_options = hardwood::Options::default();
-                if let Some(cap) = self.actor.feed_cap_segments {
-                    hw_options = hw_options.feed_cap_segments(cap);
-                }
-                let db = hardwood::Db::open_with(&self.actor.canonical_dir, hw_options)
-                    .map_err(|e| E::from(StorageError::from(HardwoodError::from(e))))?;
+                let handle = if self.actor.read_only {
+                    let ro = hardwood::ReadOnly::open(&self.actor.canonical_dir)
+                        .map_err(|e| E::from(StorageError::from(HardwoodError::from(e))))?;
+                    ThreadReaderHandle::ReadOnly(Box::new(ro))
+                } else {
+                    let mut hw_options = hardwood::Options::default();
+                    if let Some(cap) = self.actor.feed_cap_segments {
+                        hw_options = hw_options.feed_cap_segments(cap);
+                    }
+                    let db = hardwood::Db::open_with(&self.actor.canonical_dir, hw_options)
+                        .map_err(|e| E::from(StorageError::from(HardwoodError::from(e))))?;
+                    ThreadReaderHandle::ReadWrite(db)
+                };
                 if self.actor.closed.load(Ordering::Acquire) {
-                    drop(db);
+                    drop(handle);
                     return Err(E::from(StorageError::Closed));
                 }
-                ThreadReader { db, closed: Arc::clone(&self.actor.closed), epoch_gen: cur_epoch }
+                ThreadReader { handle, closed: Arc::clone(&self.actor.closed), epoch_gen: cur_epoch }
             }
         };
-        let guard = ThreadReaderGuard {
+        let mut guard = ThreadReaderGuard {
             scope,
             closed: Arc::clone(&self.actor.closed),
             epoch_gen: Arc::clone(&self.actor.epoch_gen),
             reader: Some(reader),
         };
-        let db = &guard.reader.as_ref().expect("reader present").db;
         let registry = &self.actor.registry;
         let trimmed = *self.actor.known_trimmed_through.lock().unwrap_or_else(|e| e.into_inner());
-        let run_body = |snap: &mut Snap<'_>| -> Result<R, StorageErrAdapter<E>> {
+        let run_body = |snap: &mut Snap<'_>| -> Result<R, DirectReadErrAdapter<E>> {
             crate::op_counts::record_snapshot();
-            let snap_seq =
-                snap.seq().map_err(|e| StorageErrAdapter(E::from(StorageError::from(HardwoodError::from(e)))))?;
-            let _ = seq_to_js_safe(snap_seq).map_err(|e| StorageErrAdapter(E::from(StorageError::from(e))))?;
+            let snap_seq = snap.seq().map_err(DirectReadErrAdapter::from)?;
+            let _ =
+                seq_to_js_safe(snap_seq).map_err(|e| DirectReadErrAdapter::Inner(E::from(StorageError::from(e))))?;
             let out = {
                 let txn = HardwoodDirectReadTxn::Snap(HardwoodSnapTxn::new(snap, registry, snap_seq), trimmed);
-                f(&txn).map_err(StorageErrAdapter)
+                f(&txn).map_err(DirectReadErrAdapter::Inner)
             };
             crate::op_counts::record_pages_read_with(|| snap.pages_read());
             out
         };
-        let (out, _seq) = if kept { db.read_kept(run_body) } else { db.read(run_body) }.map_err(|e| e.0)?;
-        Ok(out)
+        let res = match &guard.reader.as_ref().expect("reader present").handle {
+            ThreadReaderHandle::ReadWrite(db) => {
+                if kept {
+                    db.read_kept(run_body)
+                } else {
+                    db.read(run_body)
+                }
+            }
+            ThreadReaderHandle::ReadOnly(ro) => ro.read(run_body),
+        };
+        match res {
+            Ok((out, _seq)) => Ok(out),
+            Err(DirectReadErrAdapter::Expired) => {
+                // Evict the expired `ReadOnly` TLS handle and refresh the actor's `ReadOnly`
+                // handle too so `committed()` / foreign-thread reads stay coherent on retry.
+                if self.actor.read_only {
+                    guard.reader = None;
+                    if self.ensure_not_in_actor_read().is_ok() {
+                        let _ = self.actor.cmd_queue.call(|reply| ActorCmd::RefreshReadOnly { reply });
+                    }
+                }
+                Err(E::from(StorageError::SnapshotExpired("hardwood snapshot expired".to_owned())))
+            }
+            Err(DirectReadErrAdapter::Inner(e)) => Err(e),
+        }
+    }
+}
+
+enum DirectReadErrAdapter<E> {
+    Inner(E),
+    Expired,
+}
+
+impl<E: From<StorageError>> From<hardwood::Error> for DirectReadErrAdapter<E> {
+    fn from(err: hardwood::Error) -> Self {
+        if matches!(err, hardwood::Error::Expired) {
+            Self::Expired
+        } else {
+            Self::Inner(E::from(StorageError::from(HardwoodError::from(err))))
+        }
     }
 }
 
@@ -3618,5 +3695,118 @@ mod queue_unit_tests {
         assert!(matches!(rw_err, StorageError::InvalidSubDb { .. }), "expected InvalidSubDb, got {rw_err:?}");
         drop(rw);
         store.close();
+    }
+
+    #[test]
+    fn read_only_kv_store_zero_write_sync_unsynced_and_adapter() {
+        assert!(matches!(
+            DirectReadErrAdapter::<StorageError>::from(hardwood::Error::Expired),
+            DirectReadErrAdapter::Expired
+        ));
+        assert!(matches!(
+            DirectReadErrAdapter::<StorageError>::from(hardwood::Error::Poisoned),
+            DirectReadErrAdapter::Inner(StorageError::Poisoned(_))
+        ));
+
+        // 0-commit DB: `ro.sync(&())` must still reject with `ReadOnly` (not fall through to Seq::NONE).
+        let empty_dir = tempfile::tempdir().expect("empty tempdir");
+        HardwoodStore::open(empty_dir.path()).expect("init empty").close();
+        let ro_empty = HardwoodKvStore::open(empty_dir.path(), true).expect("open empty ro");
+        assert!(matches!(ro_empty.sync(&()), Err(StorageError::ReadOnly)));
+        assert!(!ro_empty.has_unsynced_commits_native().expect("has_unsynced empty ro"));
+        ro_empty.close();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        {
+            let rw = HardwoodStore::open(dir.path()).expect("open rw");
+            let ((), c) = rw
+                .write(|tx| {
+                    tx.put(crate::layout::TREE_META, b"k", b"v")?;
+                    Ok::<_, HardwoodError>(())
+                })
+                .expect("write");
+            rw.wait_durable_strict(c.seq).expect("sync");
+            rw.close();
+        }
+
+        let ro = HardwoodKvStore::open(dir.path(), true).expect("open ro");
+        assert!(ro.is_read_only());
+        assert!(!ro.has_unsynced_commits_native().expect("has_unsynced on ro"));
+        assert!(matches!(ro.sync(&()), Err(StorageError::ReadOnly)));
+        assert!(matches!(ro.replace_with_dir(empty_dir.path()), Err(HardwoodError::ReadOnly)));
+        assert!(matches!(ro.clear_with_meta(&[], &[]), Err(HardwoodError::ReadOnly)));
+        assert!(matches!(ro.reset(), Err(HardwoodError::ReadOnly)));
+        assert!(matches!(ro.reset_cursor_standalone("c1"), Err(HardwoodError::ReadOnly)));
+        let v1 = ro
+            .with_read(|txn| {
+                let meta = txn.open_subdb_existing("meta", DbFlags::DEFAULT)?.expect("meta exists");
+                Ok::<_, StorageError>(txn.get(meta, b"k")?.map(|b| b.into_owned()))
+            })
+            .expect("with_read ro");
+        assert_eq!(v1.as_deref(), Some(&b"v"[..]));
+        let v2 = ro
+            .with_read_kept(|txn| {
+                let meta = txn.open_subdb_existing("meta", DbFlags::DEFAULT)?.expect("meta exists");
+                Ok::<_, StorageError>(txn.get(meta, b"k")?.map(|b| b.into_owned()))
+            })
+            .expect("with_read_kept ro");
+        assert_eq!(v2.as_deref(), Some(&b"v"[..]));
+
+        // High #2 & Medium #3: expire owner-thread `ThreadReader(ReadOnly)` via 2 clean-close
+        // checkpoints, verify owner-thread eviction + actor RefreshReadOnly keep `committed()` coherent.
+        let initial_seq = ro.committed().expect("initial committed");
+        let mut latest_seq = initial_seq;
+        for step in 0u8..2 {
+            let rw = HardwoodStore::open(dir.path()).expect("open checkpoint writer");
+            let key = format!("cp-{step}");
+            let ((), c) = rw
+                .write(|tx| {
+                    tx.put(crate::layout::TREE_META, key.as_bytes(), b"ok")?;
+                    Ok::<_, HardwoodError>(())
+                })
+                .expect("write checkpoint row");
+            latest_seq = c.seq;
+            rw.close();
+        }
+        let exp_err = ro
+            .with_read(|txn| {
+                let meta = txn.open_subdb_existing("meta", DbFlags::DEFAULT)?.expect("meta");
+                Ok::<_, StorageError>(txn.get(meta, b"k")?.map(|b| b.into_owned()))
+            })
+            .expect_err("owner-thread ReadOnly must observe SnapshotExpired after 2 checkpoints");
+        assert!(matches!(exp_err, StorageError::SnapshotExpired(_)), "expected SnapshotExpired, got {exp_err:?}");
+        let retry_val = ro
+            .with_read(|txn| {
+                let meta = txn.open_subdb_existing("meta", DbFlags::DEFAULT)?.expect("meta");
+                Ok::<_, StorageError>(txn.get(meta, b"cp-1")?.map(|b| b.into_owned()))
+            })
+            .expect("retry after expire must succeed");
+        assert_eq!(retry_val.as_deref(), Some(&b"ok"[..]));
+        let after_seq = ro.committed().expect("committed after expire");
+        assert!(after_seq >= latest_seq, "actor committed() must advance after owner-thread ReadOnly refresh");
+
+        // Round-2 High #1: owner-thread `with_read()` expiring while holding an active `begin_read()`
+        // must NOT self-deadlock on `ActorCmd::RefreshReadOnly`.
+        let held_ro = ro.begin_read().expect("begin_read on ro");
+        for step in 2u8..4 {
+            let rw = HardwoodStore::open(dir.path()).expect("open checkpoint writer");
+            let key = format!("cp-{step}");
+            let ((), _) = rw
+                .write(|tx| {
+                    tx.put(crate::layout::TREE_META, key.as_bytes(), b"ok2")?;
+                    Ok::<_, HardwoodError>(())
+                })
+                .expect("write checkpoint row");
+            rw.close();
+        }
+        let nested_exp = ro
+            .with_read(|txn| {
+                let meta = txn.open_subdb_existing("meta", DbFlags::DEFAULT)?.expect("meta");
+                Ok::<_, StorageError>(txn.get(meta, b"k")?.map(|b| b.into_owned()))
+            })
+            .expect_err("expired with_read while holding begin_read must return SnapshotExpired, not deadlock");
+        assert!(matches!(nested_exp, StorageError::SnapshotExpired(_)), "got {nested_exp:?}");
+        drop(held_ro);
+        ro.close();
     }
 }
