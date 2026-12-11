@@ -226,8 +226,8 @@ pub struct DurabilityGate<S: KvStore, V: Vfs> {
 }
 
 #[inline]
-fn should_skip_fsync_failed_marker(read_only: bool, mode: DurabilityMode) -> bool {
-    read_only || mode == DurabilityMode::Unsafe
+fn should_skip_fsync_failed_marker(native_durability: bool, read_only: bool, mode: DurabilityMode) -> bool {
+    native_durability || read_only || mode == DurabilityMode::Unsafe
 }
 
 #[inline]
@@ -481,6 +481,9 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
         self.check_poisoned()?;
         if self.read_only {
             return Err(StorageError::ReadOnly);
+        }
+        if self.store.has_native_durability() {
+            return Ok(self.store.map_size());
         }
 
         // Phase 1 (readers unblocked): in Grouped mode, flush dirty pages, seal `synced.v2`, and
@@ -1013,7 +1016,7 @@ impl<S: KvStore, V: Vfs> DurabilityGate<S, V> {
     }
 
     fn persist_fsync_failed_marker(&self, reason: &str) {
-        if should_skip_fsync_failed_marker(self.read_only, self.mode) {
+        if should_skip_fsync_failed_marker(self.store.has_native_durability(), self.read_only, self.mode) {
             return;
         }
         let payload = format!("fsync-failed: {reason}\n");
@@ -1443,6 +1446,20 @@ impl<'a, S: KvStore + 'a, V: Vfs> GatedWriteTxn<'a, S, V> {
         }
     }
 
+    /// Deletes all entries in `db` whose keys fall within `(start, end)`, delegating to the
+    /// underlying backend's native range delete when available (e.g., Hardwood `Tx::delete_range`).
+    pub fn delete_range(
+        &mut self,
+        db: SubDbHandle,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+    ) -> Result<u64, StorageError> {
+        match self.inner_mut() {
+            RwTxnRef::Borrowed(t) => t.delete_range(db, start, end),
+            RwTxnRef::Owned(t) => t.delete_range(db, start, end),
+        }
+    }
+
     /// Replaces the entire contents of `db` with a strictly ascending `(key, value)` stream using
     /// the backend's fastest streaming bulk loader when available.
     pub fn replace_subdb_sorted(
@@ -1470,7 +1487,7 @@ impl<'a, S: KvStore + 'a, V: Vfs> GatedWriteTxn<'a, S, V> {
         let (receipt, map_guard) = match commit_res {
             Ok(r) => r,
             Err(err) => {
-                if gate.mode != DurabilityMode::Unsafe {
+                if gate.mode != DurabilityMode::Unsafe && !gate.store.has_native_durability() {
                     match err {
                         StorageError::Corrupted(msg) => {
                             return Err(gate.poison_corrupted(format!("commit failed with corruption: {msg}")));
@@ -1522,7 +1539,9 @@ impl<'a, S: KvStore + 'a, V: Vfs> GatedWriteTxn<'a, S, V> {
                 if self.armed {
                     while self.txn.savepoint_depth() >= self.depth {
                         let d = self.txn.savepoint_depth();
-                        let _ = self.txn.abort_savepoint(d);
+                        if self.txn.abort_savepoint(d).is_err() {
+                            break;
+                        }
                     }
                 }
             }
@@ -1558,7 +1577,7 @@ impl<'a, S: KvStore + 'a, V: Vfs> GatedWriteTxn<'a, S, V> {
         let (receipt, map_guard) = match commit_res {
             Ok(r) => r,
             Err(err) => {
-                if gate.mode != DurabilityMode::Unsafe {
+                if gate.mode != DurabilityMode::Unsafe && !gate.store.has_native_durability() {
                     match err {
                         StorageError::Corrupted(msg) => {
                             return Err(gate.poison_corrupted(format!("commit failed with corruption: {msg}")));
@@ -1579,11 +1598,11 @@ impl<'a, S: KvStore + 'a, V: Vfs> GatedWriteTxn<'a, S, V> {
         if gate.store.has_native_durability() {
             let durable = match gate.mode {
                 DurabilityMode::Strict => {
-                    gate.store.sync(&map_guard)?;
+                    gate.store.sync_seq(&map_guard, receipt.txnid)?;
                     true
                 }
                 DurabilityMode::Grouped if force_sync => {
-                    gate.store.sync(&map_guard)?;
+                    gate.store.sync_seq(&map_guard, receipt.txnid)?;
                     true
                 }
                 DurabilityMode::Grouped | DurabilityMode::Unsafe => false,
@@ -1787,6 +1806,10 @@ impl<'a, S: KvStore + 'a, V: Vfs> KvMut for GatedWriteTxn<'a, S, V> {
     fn truncate(&mut self, db: SubDbHandle) -> Result<(), StorageError> {
         GatedWriteTxn::truncate(self, db)
     }
+
+    fn delete_range(&mut self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, StorageError> {
+        GatedWriteTxn::delete_range(self, db, start, end)
+    }
 }
 
 impl<'a, S: KvStore + 'a, V: Vfs> Drop for GatedWriteTxn<'a, S, V> {
@@ -1898,11 +1921,12 @@ mod tests {
         assert_eq!(next_alternating_slot_seq(2, 1), 3);
         assert_eq!(next_alternating_slot_seq(3, 5), 6);
 
-        // `should_skip_fsync_failed_marker` skips read-only OR Unsafe, writes for writable Strict/Grouped.
-        assert!(should_skip_fsync_failed_marker(true, DurabilityMode::Strict));
-        assert!(should_skip_fsync_failed_marker(false, DurabilityMode::Unsafe));
-        assert!(!should_skip_fsync_failed_marker(false, DurabilityMode::Strict));
-        assert!(!should_skip_fsync_failed_marker(false, DurabilityMode::Grouped));
+        // `should_skip_fsync_failed_marker` skips native durability, read-only, OR Unsafe; writes for writable LMDB Strict/Grouped.
+        assert!(should_skip_fsync_failed_marker(true, false, DurabilityMode::Strict));
+        assert!(should_skip_fsync_failed_marker(false, true, DurabilityMode::Strict));
+        assert!(should_skip_fsync_failed_marker(false, false, DurabilityMode::Unsafe));
+        assert!(!should_skip_fsync_failed_marker(false, false, DurabilityMode::Strict));
+        assert!(!should_skip_fsync_failed_marker(false, false, DurabilityMode::Grouped));
 
         // Frozen golden-byte layout verification for `SyncSlot` v3 (magic, version, fields, sealed_meta, digest).
         let golden_slot = SyncSlot {

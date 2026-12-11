@@ -22,7 +22,8 @@ use crate::error::HardwoodError;
 use crate::kv::SubDbRegistry;
 use crate::layout::{
     HARDWOOD_JOURNAL_HEADER_BYTES, HARDWOOD_MIN_PAGE_SIZE, HeaderCheck, META_REPLACEMENT_EPOCH, TREE_META,
-    decode_meta_u64, encode_meta_u64, seq_to_js_safe, validate_hardwood_data_header, validate_hardwood_journal_header,
+    decode_meta_u64, encode_meta_u64, is_unmade_or_partial_journal_header, seq_to_js_safe,
+    validate_hardwood_data_header, validate_hardwood_journal_header,
 };
 use crate::wake::{
     ExternalChangeListener, ExternalChangePump, ExternalPollOutcome, LocalCommitGuard, changed_elsewhere_shared,
@@ -189,12 +190,23 @@ fn preflight_journal_segments(dir: &Path, expected_db_id: [u8; 16]) -> Result<()
         segments.push((expected_seg_num, name_str.to_owned(), entry.path()));
     }
     segments.sort_by_key(|(num, _, _)| *num);
+    if segments.is_empty() {
+        return Ok(());
+    }
 
-    let highest_num = segments.last().map(|(num, _, _)| *num);
+    // Mirror `hardwood::Journal::listed`: only validate the consecutive run ending at `highest_num`
+    // (any segment on the other side of a gap is not part of the active journal).
+    let mut run_start = segments.len() - 1;
+    while run_start > 0 && segments[run_start - 1].0.checked_add(1) == Some(segments[run_start].0) {
+        run_start -= 1;
+    }
+    let active_segments = &segments[run_start..];
+    let highest_num = active_segments.last().map(|(num, _, _)| *num);
     let mut saw_valid_earlier = false;
 
-    for (expected_seg_num, name_str, path) in segments {
-        let meta = match inspect_entry(&path) {
+    for (expected_seg_num, name_str, path) in active_segments {
+        let expected_seg_num = *expected_seg_num;
+        let meta = match inspect_entry(path) {
             Ok(Some(meta)) => meta,
             Ok(None) => continue,
             Err(HardwoodError::NotADatabase(msg)) => {
@@ -208,20 +220,20 @@ fn preflight_journal_segments(dir: &Path, expected_db_id: [u8; 16]) -> Result<()
                 path.display()
             )));
         }
-        let mut file = match File::open(&path) {
+        let mut file = match File::open(path) {
             Ok(f) => f,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => return Err(HardwoodError::Io(err)),
         };
         let mut buf = [0u8; HARDWOOD_JOURNAL_HEADER_BYTES];
         let total = read_prefix_from_reader(&mut file, &mut buf).map_err(HardwoodError::Io)?;
-        let is_unmade = buf[..total].iter().all(|&b| b == 0);
-        if is_unmade && Some(expected_seg_num) == highest_num && saw_valid_earlier {
-            // Unmade highest segment (crash-interrupted or live `Journal::make`) with a valid
-            // earlier segment present: let `hardwood`'s recovery/join handle it.
+        let is_unmade_or_partial = is_unmade_or_partial_journal_header(&buf[..total], expected_db_id, expected_seg_num);
+        if is_unmade_or_partial && Some(expected_seg_num) == highest_num && saw_valid_earlier {
+            // Unmade or crash-interrupted partial header on the highest segment alongside a valid
+            // earlier segment: let `hardwood`'s recovery/join handle it.
             continue;
         }
-        validate_hardwood_journal_header(&buf[..total], expected_db_id, expected_seg_num, &name_str)?;
+        validate_hardwood_journal_header(&buf[..total], expected_db_id, expected_seg_num, name_str)?;
         saw_valid_earlier = true;
     }
     Ok(())
@@ -1315,5 +1327,57 @@ mod store_unit_tests {
         );
         assert_eq!(*seen_closed.lock().unwrap(), Some(true));
         ro.close();
+    }
+
+    #[test]
+    fn stage1a_preflight_journal_segments_handles_partial_header_and_gaps() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rw = HardwoodStore::open(dir.path()).expect("open rw");
+        let ((), c) = rw
+            .write(|tx| {
+                tx.put(crate::layout::TREE_ENTITIES, b"k", b"v")?;
+                Ok::<_, HardwoodError>(())
+            })
+            .expect("write");
+        rw.wait_durable_strict(c.seq).expect("sync");
+        rw.close();
+
+        // Extract DB ID from the 36-byte data header.
+        let data_bytes = std::fs::read(dir.path().join("data")).expect("read data");
+        let mut db_id = [0u8; 16];
+        db_id.copy_from_slice(&data_bytes[16..32]);
+
+        // 1. Valid partial prefix on highest segment (seg 1) alongside valid seg 0 -> Ok.
+        let seg1 = dir.path().join("journal-0000000000000001");
+        std::fs::write(&seg1, b"hwjournl\x07\x00\x00\x00").expect("write partial seg1");
+        preflight_journal_segments(dir.path(), db_id).expect("partial prefix on highest segment allowed");
+
+        // 2. Corrupt garbage on highest segment -> Corrupted.
+        std::fs::write(&seg1, b"corrupt-garbage-header").expect("write corrupt seg1");
+        let err = preflight_journal_segments(dir.path(), db_id).expect_err("corrupt highest segment rejected");
+        assert!(matches!(err, HardwoodError::Corrupted(_)), "got {err:?}");
+
+        // 3. Consecutive-run slicing: a gap isolates stale pre-gap segments (corrupt seg 0 + valid seg 2 & 3).
+        let _ = std::fs::remove_file(&seg1);
+        let seg0 = dir.path().join("journal-0000000000000000");
+        std::fs::write(&seg0, b"stale-pre-gap-corrupt").expect("corrupt pre-gap seg0");
+        let make_header = |seg_num: u64| {
+            let mut h = [0u8; crate::layout::HARDWOOD_JOURNAL_HEADER_BYTES];
+            h[..8].copy_from_slice(crate::layout::HARDWOOD_JOURNAL_MAGIC);
+            h[8..12].copy_from_slice(&crate::layout::HARDWOOD_FORMAT_VERSION.to_le_bytes());
+            h[16..32].copy_from_slice(&db_id);
+            h[32..40].copy_from_slice(&seg_num.to_le_bytes());
+            let crc = crate::layout::crc32c_castagnoli(&h[..40]);
+            h[40..44].copy_from_slice(&crc.to_le_bytes());
+            h
+        };
+        std::fs::write(dir.path().join("journal-0000000000000002"), make_header(2)).expect("seg2");
+        std::fs::write(dir.path().join("journal-0000000000000003"), make_header(3)).expect("seg3");
+        preflight_journal_segments(dir.path(), db_id).expect("pre-gap segment ignored; valid run [2, 3] accepted");
+
+        // Corrupting seg 2 inside the active consecutive run [2, 3] MUST fail!
+        std::fs::write(dir.path().join("journal-0000000000000002"), b"bad-seg-2").expect("corrupt seg2");
+        let err2 = preflight_journal_segments(dir.path(), db_id).expect_err("corrupt segment in active run rejected");
+        assert!(matches!(err2, HardwoodError::Corrupted(_)), "got {err2:?}");
     }
 }

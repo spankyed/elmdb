@@ -26,8 +26,21 @@ fn c1_aborted_write_rollback_does_not_destroy_or_alias_concurrent_reader_subdb_h
     // 2. Reopen: `"tree_existing"` exists on disk, not yet registered in `SubDbRegistry`.
     let store = HardwoodKvStore::open(dir.path(), false).unwrap();
 
-    // 3. Begin a write txn (captures registry checkpoint) while a concurrent `with_read` opens `"tree_existing"`.
-    let mut rw = store.begin_write(()).unwrap();
+    // 3. Begin a write txn on a worker thread (captures registry checkpoint) while a concurrent
+    //    zero-hop owner-thread `with_read` opens `"tree_existing"`.
+    let (write_open_tx, write_open_rx) = mpsc::channel();
+    let (abort_tx, abort_rx) = mpsc::channel();
+    let store_writer = store.clone();
+    let writer = std::thread::spawn(move || {
+        let mut rw = store_writer.begin_write(()).unwrap();
+        write_open_tx.send(()).unwrap();
+        abort_rx.recv().unwrap();
+        // 4. Write txn also creates an uncommitted tree and ABORTS.
+        let _h_uncommitted = rw.open_subdb("tree_aborted", DbFlags::DEFAULT).unwrap();
+        rw.abort();
+    });
+    write_open_rx.recv().unwrap();
+
     let h_existing = store
         .with_read(|ro| ro.open_subdb_existing("tree_existing", DbFlags::DEFAULT))
         .unwrap()
@@ -37,9 +50,8 @@ fn c1_aborted_write_rollback_does_not_destroy_or_alias_concurrent_reader_subdb_h
     let v_before = store.with_read(|ro| ro.get(h_existing, b"k").map(|v| v.map(|b| b.into_owned()))).unwrap();
     assert_eq!(v_before.as_deref(), Some(b"val_existing".as_slice()));
 
-    // 4. Write txn also creates an uncommitted tree and ABORTS.
-    let _h_uncommitted = rw.open_subdb("tree_aborted", DbFlags::DEFAULT).unwrap();
-    rw.abort();
+    abort_tx.send(()).unwrap();
+    writer.join().unwrap();
 
     // 5. Committed `h_existing` MUST STILL BE VALID (not drained by `rollback_to`!).
     let v_after_abort = store

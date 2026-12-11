@@ -195,6 +195,27 @@ pub(crate) fn validate_hardwood_journal_header(
     Ok(())
 }
 
+/// Returns `true` iff `buf` (`buf.len() < HARDWOOD_JOURNAL_HEADER_BYTES`) is a valid partial
+/// prefix of the deterministic 44-byte hardwood journal header for `(expected_db_id, expected_seg_num)`
+/// (or all-zero), matching a crash mid-`Journal::make` before any record was written.
+pub(crate) fn is_unmade_or_partial_journal_header(buf: &[u8], expected_db_id: [u8; 16], expected_seg_num: u64) -> bool {
+    if buf.iter().all(|&b| b == 0) {
+        return true;
+    }
+    if buf.len() >= HARDWOOD_JOURNAL_HEADER_BYTES {
+        return false;
+    }
+    let mut expected = [0u8; HARDWOOD_JOURNAL_HEADER_BYTES];
+    expected[..8].copy_from_slice(HARDWOOD_JOURNAL_MAGIC);
+    expected[8..12].copy_from_slice(&HARDWOOD_FORMAT_VERSION.to_le_bytes());
+    // bytes 12..16 are reserved = 0
+    expected[16..32].copy_from_slice(&expected_db_id);
+    expected[32..40].copy_from_slice(&expected_seg_num.to_le_bytes());
+    let crc = crc32c_castagnoli(&expected[..40]);
+    expected[40..44].copy_from_slice(&crc.to_le_bytes());
+    buf == &expected[..buf.len()]
+}
+
 /// Builds a validated per-index tree name `idx/<index_id>/<subtable>`.
 pub fn index_tree_name(index_id: u32, subtable: &str) -> Result<Vec<u8>, HardwoodError> {
     if subtable.is_empty() || subtable.contains('\0') || subtable.contains('/') {
@@ -357,4 +378,46 @@ pub fn decode_tree_manifest(bytes: &[u8]) -> Result<Vec<Vec<u8>>, HardwoodError>
         return Err(HardwoodError::Corrupted(format!("tree_manifest has {} trailing bytes", bytes.len() - pos)));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_journal_header_matches_zeros_and_exact_prefix_only() {
+        let db_id = [0xABu8; 16];
+        let seg_num = 7u64;
+
+        // Empty and all-zero prefixes are unmade.
+        assert!(is_unmade_or_partial_journal_header(&[], db_id, seg_num));
+        assert!(is_unmade_or_partial_journal_header(&[0u8; 12], db_id, seg_num));
+        assert!(is_unmade_or_partial_journal_header(&[0u8; HARDWOOD_JOURNAL_HEADER_BYTES], db_id, seg_num));
+
+        // Construct the exact deterministic 44-byte header.
+        let mut full = [0u8; HARDWOOD_JOURNAL_HEADER_BYTES];
+        full[..8].copy_from_slice(HARDWOOD_JOURNAL_MAGIC);
+        full[8..12].copy_from_slice(&HARDWOOD_FORMAT_VERSION.to_le_bytes());
+        full[16..32].copy_from_slice(&db_id);
+        full[32..40].copy_from_slice(&seg_num.to_le_bytes());
+        let crc = crc32c_castagnoli(&full[..40]);
+        full[40..44].copy_from_slice(&crc.to_le_bytes());
+
+        // Every strict prefix 1..44 matches; full 44B and >44B do NOT count as partial.
+        for len in 1..HARDWOOD_JOURNAL_HEADER_BYTES {
+            assert!(is_unmade_or_partial_journal_header(&full[..len], db_id, seg_num), "len={len}");
+        }
+        assert!(!is_unmade_or_partial_journal_header(&full, db_id, seg_num));
+        let mut longer = [0u8; HARDWOOD_JOURNAL_HEADER_BYTES + 1];
+        longer[..HARDWOOD_JOURNAL_HEADER_BYTES].copy_from_slice(&full);
+        assert!(!is_unmade_or_partial_journal_header(&longer, db_id, seg_num));
+
+        // Corrupt prefix (wrong magic, wrong version, wrong db_id, wrong seg_num) is rejected.
+        assert!(!is_unmade_or_partial_journal_header(b"not-a-valid-hardwood-journal", db_id, seg_num));
+        let mut bad_ver = full[..12].to_vec();
+        bad_ver[8] ^= 1;
+        assert!(!is_unmade_or_partial_journal_header(&bad_ver, db_id, seg_num));
+        assert!(!is_unmade_or_partial_journal_header(&full[..32], [0xCDu8; 16], seg_num));
+        assert!(!is_unmade_or_partial_journal_header(&full[..40], db_id, seg_num + 1));
+    }
 }

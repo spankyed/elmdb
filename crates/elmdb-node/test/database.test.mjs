@@ -1045,3 +1045,31 @@ test('PR #328 review regressions: H4, H5, H6, and C5 in Node binding', (t) => {
   }));
   assert.equal(db.get('i4').fields.title, 'after-throw');
 });
+
+test('Stage 1A P0.1: Database.openAsync captures JS owner thread for zero-hop read() + nested readOnly transactWithReceipt', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'elmdb-node-stage1a-p01-'));
+  const db = await Database.openAsync(dir, { durability: 'grouped' });
+  t.after(() => db.close());
+
+  db.declareSchema({
+    types: {
+      Item: { fields: { title: { type: 'string' } }, indexes: {} },
+    },
+    relations: {},
+  });
+  db.executeWireBatch(buildWireBatch((b) => {
+    b.create('Item', { title: 'async-opened' }, 'i1');
+  }));
+
+  // Before P0.1, openAsync() recorded the libuv worker thread as owner_thread, so db.read() on
+  // the JS main thread routed through the actor and nested readOnly transactWithReceipt / lastCommit
+  // hit ACTIVE_ACTOR_READS self-deadlock protection (INVALID_ARGUMENT).
+  const out = db.read(() => {
+    const inner = db.transactWithReceipt(() => db.get('i1')?.fields.title, { readOnly: true });
+    const head = db.lastCommit();
+    return { title: inner.value, readSeq: inner.readSeq, head };
+  });
+  assert.equal(out.title, 'async-opened');
+  assert.ok(out.head > 0);
+  assert.equal(out.readSeq, out.head);
+});
