@@ -7,10 +7,12 @@
 //! - Verifies **full structural shape equality** (`PartialEq + Eq`) on hit (never hash-only!)
 //!   and clears/skips entries automatically whenever `schema_epoch` advances.
 
-use std::collections::VecDeque;
+use std::cmp::Ordering as CmpOrdering;
+use std::sync::Arc;
 
 use elmdb_engine::{FieldId, IndexId, RelKindId, TypeId};
-use elmdb_storage::{LockScopeId, MetaLock};
+use elmdb_storage::locks::sync::{AtomicBool, AtomicU64, Ordering};
+use elmdb_storage::{LockScopeId, MetaRwLock};
 use elmdb_wire::CanonicalValue;
 use rustc_hash::FxHashMap;
 
@@ -409,21 +411,30 @@ pub struct PlanCacheStats {
     pub maint_seq: u64,
 }
 
+struct ClockSlot {
+    key: PlanShapeKey,
+    strategy: Arc<CachedStrategy>,
+    referenced: AtomicBool,
+}
+
 struct CacheInner {
     capacity: usize,
     epoch: u64,
     maint_seq: u64,
     scope_versions: FxHashMap<LockScopeId, (u64, u64)>,
-    map: FxHashMap<PlanShapeKey, CachedStrategy>,
-    lru: VecDeque<PlanShapeKey>,
-    hits: u64,
-    misses: u64,
+    index: FxHashMap<PlanShapeKey, usize>,
+    slots: Vec<Option<ClockSlot>>,
+    free_slots: Vec<usize>,
+    hand: usize,
 }
 
-/// Thread-safe bounded internal LRU query plan cache (isolated per [`LockScopeId`],
-/// automatically evicting stale entries whenever a scope's `(schema_epoch, maint_seq)` advances).
+/// Thread-safe bounded `O(1)` CLOCK query plan cache (`MetaRwLock` read-only hits, isolated per
+/// [`LockScopeId`], automatically evicting stale entries whenever a scope's
+/// `(schema_epoch, maint_seq)` advances).
 pub struct PlanCache {
-    inner: MetaLock<CacheInner>,
+    inner: MetaRwLock<CacheInner>,
+    hits: AtomicU64,
+    misses: AtomicU64,
 }
 
 impl Default for PlanCache {
@@ -435,97 +446,164 @@ impl Default for PlanCache {
 impl PlanCache {
     pub fn new(capacity: usize) -> Self {
         Self {
-            inner: MetaLock::new_in_scope(
-                LockScopeId::fresh(),
-                CacheInner {
-                    capacity: capacity.clamp(16, 4096),
-                    epoch: 0,
-                    maint_seq: 0,
-                    scope_versions: FxHashMap::default(),
-                    map: FxHashMap::default(),
-                    lru: VecDeque::new(),
-                    hits: 0,
-                    misses: 0,
-                },
-            ),
+            inner: MetaRwLock::new(CacheInner {
+                capacity: capacity.clamp(16, 4096),
+                epoch: 0,
+                maint_seq: 0,
+                scope_versions: FxHashMap::default(),
+                index: FxHashMap::default(),
+                slots: Vec::new(),
+                free_slots: Vec::new(),
+                hand: 0,
+            }),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
         }
     }
 
     fn evict_stale_for_scope(guard: &mut CacheInner, scope: LockScopeId) {
-        guard.map.retain(|k, _| k.scope != scope);
-        guard.lru.retain(|k| k.scope != scope);
+        for (idx, slot_opt) in guard.slots.iter_mut().enumerate() {
+            if let Some(slot) = slot_opt
+                && slot.key.scope == scope
+            {
+                guard.index.remove(&slot.key);
+                *slot_opt = None;
+                guard.free_slots.push(idx);
+            }
+        }
     }
 
-    pub fn get(&self, key: &PlanShapeKey) -> Option<CachedStrategy> {
-        let mut guard = self.inner.lock();
+    pub fn get(&self, key: &PlanShapeKey) -> Option<Arc<CachedStrategy>> {
         let key_ver = (key.schema_epoch, key.maint_seq);
-        let cur_ver = guard.scope_versions.get(&key.scope).copied().unwrap_or((0, 0));
-        if key_ver > cur_ver {
-            Self::evict_stale_for_scope(&mut guard, key.scope);
-            guard.scope_versions.insert(key.scope, key_ver);
-            guard.epoch = key.schema_epoch;
-            guard.maint_seq = key.maint_seq;
-            guard.misses += 1;
-            return None;
-        }
-        if key_ver != cur_ver {
-            guard.misses += 1;
-            return None;
-        }
-        if let Some(val) = guard.map.get(key).cloned() {
-            guard.hits += 1;
-            // Refresh LRU position.
-            if let Some(pos) = guard.lru.iter().position(|k| k == key) {
-                guard.lru.remove(pos);
+        // Fast path: shared read lock only (0 write locks, 0 VecDeque scan, 0 PlanShapeKey/strategy clones).
+        {
+            let guard = self.inner.read();
+            let cur_ver = guard.scope_versions.get(&key.scope).copied().unwrap_or((0, 0));
+            match key_ver.cmp(&cur_ver) {
+                CmpOrdering::Equal => {
+                    if let Some(&slot_idx) = guard.index.get(key)
+                        && let Some(slot) = &guard.slots[slot_idx]
+                    {
+                        slot.referenced.store(true, Ordering::Relaxed);
+                        self.hits.fetch_add(1, Ordering::Relaxed);
+                        return Some(Arc::clone(&slot.strategy));
+                    }
+                    self.misses.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                CmpOrdering::Less => {
+                    self.misses.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                CmpOrdering::Greater => {}
             }
-            guard.lru.push_back(key.clone());
-            return Some(val);
         }
-        guard.misses += 1;
-        None
+        // Slow path: version advanced (`key_ver > cur_ver`) — take write lock to evict stale scope entries.
+        let mut guard = self.inner.write();
+        let cur_ver = guard.scope_versions.get(&key.scope).copied().unwrap_or((0, 0));
+        match key_ver.cmp(&cur_ver) {
+            CmpOrdering::Greater => {
+                Self::evict_stale_for_scope(&mut guard, key.scope);
+                guard.scope_versions.insert(key.scope, key_ver);
+                guard.epoch = key.schema_epoch;
+                guard.maint_seq = key.maint_seq;
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            CmpOrdering::Equal => {
+                // Concurrent writer already advanced `cur_ver == key_ver` while upgrading lock.
+                if let Some(&slot_idx) = guard.index.get(key)
+                    && let Some(slot) = &guard.slots[slot_idx]
+                {
+                    slot.referenced.store(true, Ordering::Relaxed);
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    return Some(Arc::clone(&slot.strategy));
+                }
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            CmpOrdering::Less => {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
     }
 
     pub fn put(&self, key: PlanShapeKey, strategy: CachedStrategy) {
-        let mut guard = self.inner.lock();
+        let mut guard = self.inner.write();
         let key_ver = (key.schema_epoch, key.maint_seq);
         let cur_ver = guard.scope_versions.get(&key.scope).copied().unwrap_or((0, 0));
-        if key_ver < cur_ver {
+        match key_ver.cmp(&cur_ver) {
+            CmpOrdering::Less => return,
+            CmpOrdering::Greater => {
+                Self::evict_stale_for_scope(&mut guard, key.scope);
+                guard.scope_versions.insert(key.scope, key_ver);
+                guard.epoch = key.schema_epoch;
+                guard.maint_seq = key.maint_seq;
+            }
+            CmpOrdering::Equal => {}
+        }
+        let strategy = Arc::new(strategy);
+        if let Some(&slot_idx) = guard.index.get(&key)
+            && let Some(slot) = &mut guard.slots[slot_idx]
+        {
+            slot.strategy = strategy;
+            slot.referenced.store(true, Ordering::Relaxed);
             return;
         }
-        if key_ver > cur_ver {
-            Self::evict_stale_for_scope(&mut guard, key.scope);
-            guard.scope_versions.insert(key.scope, key_ver);
-            guard.epoch = key.schema_epoch;
-            guard.maint_seq = key.maint_seq;
-        }
-        if guard.map.contains_key(&key) {
-            if let Some(pos) = guard.lru.iter().position(|k| k == &key) {
-                guard.lru.remove(pos);
+        let target_idx = if let Some(free_idx) = guard.free_slots.pop() {
+            free_idx
+        } else if guard.slots.len() < guard.capacity {
+            let idx = guard.slots.len();
+            guard.slots.push(None);
+            idx
+        } else {
+            // Amortized O(1) CLOCK hand eviction (at most `len` steps clear ref bits, step `len` evicts).
+            let len = guard.slots.len();
+            let mut evicted_idx = None;
+            for _ in 0..=len {
+                let idx = guard.hand;
+                guard.hand = (idx + 1) % len;
+                match &guard.slots[idx] {
+                    None => {
+                        evicted_idx = Some(idx);
+                        break;
+                    }
+                    Some(slot) => {
+                        if slot.referenced.swap(false, Ordering::Relaxed) {
+                            continue;
+                        }
+                        let old_key = slot.key.clone();
+                        guard.index.remove(&old_key);
+                        guard.slots[idx] = None;
+                        evicted_idx = Some(idx);
+                        break;
+                    }
+                }
             }
-        } else if guard.map.len() >= guard.capacity
-            && let Some(evicted) = guard.lru.pop_front()
-        {
-            guard.map.remove(&evicted);
-        }
-        guard.lru.push_back(key.clone());
-        guard.map.insert(key, strategy);
+            evicted_idx.unwrap_or(0)
+        };
+        guard.index.insert(key.clone(), target_idx);
+        guard.slots[target_idx] = Some(ClockSlot { key, strategy, referenced: AtomicBool::new(true) });
     }
 
     pub fn clear(&self) {
-        let mut guard = self.inner.lock();
-        guard.map.clear();
-        guard.lru.clear();
+        let mut guard = self.inner.write();
+        guard.index.clear();
+        guard.slots.clear();
+        guard.free_slots.clear();
+        guard.hand = 0;
         guard.scope_versions.clear();
         guard.epoch = 0;
         guard.maint_seq = 0;
     }
 
     pub fn stats(&self) -> PlanCacheStats {
-        let guard = self.inner.lock();
+        let guard = self.inner.read();
         PlanCacheStats {
-            hits: guard.hits,
-            misses: guard.misses,
-            entries: guard.map.len(),
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            entries: guard.index.len(),
             schema_epoch: guard.epoch,
             maint_seq: guard.maint_seq,
         }
@@ -563,10 +641,10 @@ mod stage1c_plan_cache_tests {
         cache.put(ka_v5.clone(), dummy_strategy("A-v5"));
         cache.put(kb_v1.clone(), dummy_strategy("B-v1"));
         assert_eq!(cache.stats().entries, 2);
-        assert_eq!(cache.get(&ka_v5).map(|s| s.access_label), Some("A-v5".into()));
-        assert_eq!(cache.get(&kb_v1).map(|s| s.access_label), Some("B-v1".into()));
+        assert_eq!(cache.get(&ka_v5).map(|s| s.access_label.clone()), Some("A-v5".into()));
+        assert_eq!(cache.get(&kb_v1).map(|s| s.access_label.clone()), Some("B-v1".into()));
 
-        // Advancing scope A evicts ONLY scope A's entries (from both `map` and `lru`), keeps scope B intact,
+        // Advancing scope A evicts ONLY scope A's entries (from both `index` and `slots`), keeps scope B intact,
         // and increments `stats().misses`.
         let misses_before = cache.stats().misses;
         let ka_v6 = PlanShapeKey::from_plan(scope_a, 6, 0, &plan);
@@ -574,17 +652,18 @@ mod stage1c_plan_cache_tests {
         assert_eq!(cache.stats().misses, misses_before + 1);
         assert_eq!(cache.stats().entries, 1);
         {
-            let guard = cache.inner.lock();
-            assert_eq!(guard.lru.len(), 1);
-            assert!(guard.lru.iter().all(|k| k.scope == scope_b));
+            let guard = cache.inner.read();
+            let live_slots: Vec<_> = guard.slots.iter().flatten().collect();
+            assert_eq!(live_slots.len(), 1);
+            assert!(live_slots.iter().all(|s| s.key.scope == scope_b));
         }
         assert_eq!(cache.stats().schema_epoch, 6);
-        assert_eq!(cache.get(&kb_v1).map(|s| s.access_label), Some("B-v1".into()));
+        assert_eq!(cache.get(&kb_v1).map(|s| s.access_label.clone()), Some("B-v1".into()));
 
         // Stale put/get on scope A is ignored without affecting scope B.
         cache.put(ka_v5.clone(), dummy_strategy("stale"));
         assert_eq!(cache.get(&ka_v5), None);
-        assert_eq!(cache.get(&kb_v1).map(|s| s.access_label), Some("B-v1".into()));
+        assert_eq!(cache.get(&kb_v1).map(|s| s.access_label.clone()), Some("B-v1".into()));
 
         // Advancing scope A via `put()` evicts only scope A.
         cache.put(ka_v6.clone(), dummy_strategy("A-v6"));
@@ -592,8 +671,8 @@ mod stage1c_plan_cache_tests {
         cache.put(ka_v7.clone(), dummy_strategy("A-v7"));
         assert_eq!(cache.stats().entries, 2);
         assert_eq!(cache.get(&ka_v6), None);
-        assert_eq!(cache.get(&ka_v7).map(|s| s.access_label), Some("A-v7".into()));
-        assert_eq!(cache.get(&kb_v1).map(|s| s.access_label), Some("B-v1".into()));
+        assert_eq!(cache.get(&ka_v7).map(|s| s.access_label.clone()), Some("A-v7".into()));
+        assert_eq!(cache.get(&kb_v1).map(|s| s.access_label.clone()), Some("B-v1".into()));
 
         // `clear()` resets per-scope versions so a lower `(epoch, maint)` after DB replacement is accepted.
         cache.clear();
@@ -602,6 +681,56 @@ mod stage1c_plan_cache_tests {
         assert_eq!(cache.stats().maint_seq, 0);
         let ka_v1 = PlanShapeKey::from_plan(scope_a, 1, 0, &plan);
         cache.put(ka_v1.clone(), dummy_strategy("A-after-clear"));
-        assert_eq!(cache.get(&ka_v1).map(|s| s.access_label), Some("A-after-clear".into()));
+        assert_eq!(cache.get(&ka_v1).map(|s| s.access_label.clone()), Some("A-after-clear".into()));
+    }
+
+    #[test]
+    fn plan_cache_clock_second_chance_eviction_and_arc_hit_sharing() {
+        // Capacity clamps to minimum 16.
+        let cache = PlanCache::new(2);
+        let scope = LockScopeId::fresh();
+        let make_key = |tid: u16| {
+            let plan = LogicalPlan {
+                root: LogicalNode::Terminal {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                        type_id: TypeId(tid),
+                        include_trashed: false,
+                    })),
+                    terminal: TerminalSpec::Count,
+                },
+            };
+            PlanShapeKey::from_plan(scope, 1, 0, &plan)
+        };
+        let keys: Vec<_> = (0u16..20).map(make_key).collect();
+
+        // Fill all 16 slots + overwrite an existing slot without growing entries.
+        for (i, k) in keys.iter().enumerate().take(16) {
+            cache.put(k.clone(), dummy_strategy(&format!("s{i}")));
+        }
+        cache.put(keys[1].clone(), dummy_strategy("s1-updated"));
+        assert_eq!(cache.stats().entries, 16);
+
+        // Read-lock hits return shared `Arc<CachedStrategy>` and bump hits.
+        let hits_before = cache.stats().hits;
+        let h1_a = cache.get(&keys[1]).expect("k1 hit");
+        let h1_b = cache.get(&keys[1]).expect("k1 hit 2");
+        assert!(Arc::ptr_eq(&h1_a, &h1_b));
+        assert_eq!(h1_a.access_label, "s1-updated");
+        assert_eq!(cache.stats().hits, hits_before + 2);
+
+        // Insert k16: first CLOCK sweep clears all 16 ref bits and evicts slot 0 (`keys[0]`).
+        // Now `hand == 1`, and slots 1..16 have `referenced == false` (except slot 0 = k16 is true).
+        cache.put(keys[16].clone(), dummy_strategy("s16"));
+        assert_eq!(cache.stats().entries, 16);
+        assert!(cache.get(&keys[0]).is_none());
+        assert!(cache.get(&keys[16]).is_some());
+
+        // Touch `keys[1]` so its CLOCK second-chance bit becomes `true` while `keys[2]` stays `false`.
+        assert!(cache.get(&keys[1]).is_some());
+        cache.put(keys[17].clone(), dummy_strategy("s17"));
+        assert_eq!(cache.stats().entries, 16);
+        assert!(cache.get(&keys[1]).is_some(), "hot keys[1] must get CLOCK second chance over cold keys[2]");
+        assert!(cache.get(&keys[2]).is_none(), "cold keys[2] must be evicted");
+        assert!(cache.get(&keys[17]).is_some());
     }
 }

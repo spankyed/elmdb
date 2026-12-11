@@ -1693,4 +1693,100 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('Stage 3B: single-crossing drainDueWatch fast path delivers updates and falls back safely on shared DB', () => {
+    const clock = createFakeClock(200_000);
+    const handle = temps.open({ schema: watchSchema });
+    const engA = createEarsEngine({ database: handle.database, clock });
+
+    const countsA: number[] = [];
+    const wA = engA.query.of('Task').watchCount((c) => countsA.push(c), {
+      minGapMs: 0,
+      adaptiveMultiplier: 0,
+    });
+    expect(countsA).toEqual([0]);
+
+    // Single-owner engine uses single-crossing `drainDueWatch` fast path.
+    engA.create('Task', { title: 'fast-1', done: false });
+    clock.advance(5);
+    expect(countsA).toEqual([0, 1]);
+    expect(engA.watches.settled()).toBe(true);
+
+    // Unchanged rerun (patching an unrelated field on a count watch) delivers 0 duplicate callbacks.
+    engA.create('Other', { name: 'unrelated' });
+    clock.advance(5);
+    expect(countsA).toEqual([0, 1]);
+
+    // Sharing the same Database handle with a second engine triggers `NeedsOwnerFilter` safely so
+    // neither engine claims or starves the other engine's watches!
+    const engB = createEarsEngine({ database: handle.database, clock });
+    const countsB: number[] = [];
+    const wB = engB.query.of('Other').watchCount((c) => countsB.push(c), {
+      minGapMs: 0,
+      adaptiveMultiplier: 0,
+    });
+    expect(countsB).toEqual([1]);
+
+    engA.create('Task', { title: 'shared-1', done: true });
+    engB.create('Other', { name: 'shared-other' });
+    clock.advance(10);
+    expect(countsA).toEqual([0, 1, 2]);
+    expect(countsB).toEqual([1, 2]);
+    expect(engA.watches.settled()).toBe(true);
+    expect(engB.watches.settled()).toBe(true);
+
+    wB.stop();
+    wA.stop();
+
+    // High #3 regression: `nextWakeDelayMs` exceeding `Number.MAX_SAFE_INTEGER` (when `nowMs + minGapMs > 2^53 - 1`)
+    // MUST return a JS `number` (never `BigInt`) from both `tickWatches` and `drainDueWatch` without throwing TypeError!
+    const hugeHandle = temps.open({ schema: watchSchema });
+    const hugeClock = createFakeClock(100_000);
+    const hugeEng = createEarsEngine({ database: hugeHandle.database, clock: hugeClock });
+    const hugeWatch = hugeEng.query.of('Task').watchCount(() => {}, {
+      minGapMs: Number.MAX_SAFE_INTEGER,
+      adaptiveMultiplier: 0,
+    });
+    hugeEng.create('Task', { title: 'huge-gap', done: false });
+    const tickRes = hugeHandle.database.tickWatches(1);
+    expect(typeof tickRes.nextWakeDelayMs).toBe('number');
+    const drainFast = hugeHandle.database as unknown as {
+      drainDueWatch: (
+        nowMs: number,
+        elapsed: number,
+        expected: number,
+      ) => { readonly kind: string; readonly nextWakeDelayMs?: number | null };
+    };
+    const drainRes = drainFast.drainDueWatch(1, 0, 1);
+    expect(drainRes.kind).toBe('idle');
+    expect(typeof drainRes.nextWakeDelayMs).toBe('number');
+    hugeClock.advance(5);
+    hugeWatch.stop();
+
+    // Medium #5 regression: monkey-patched `beginWatchRun` alone disables `drainDueWatch` fast path cleanly.
+    const spyHandle = temps.open({ schema: watchSchema });
+    let drainCalls = 0;
+    const origBegin = spyHandle.database.beginWatchRun.bind(spyHandle.database);
+    const spyRec = spyHandle.database as unknown as Record<string, unknown>;
+    spyRec['beginWatchRun'] = (id: number) => origBegin(id);
+    const spyProto = Object.getPrototypeOf(spyHandle.database) as Record<string, unknown>;
+    const protoDrain = spyProto['drainDueWatch'] as (...args: unknown[]) => unknown;
+    spyProto['drainDueWatch'] = function (this: unknown, ...args: unknown[]) {
+      if (this === spyHandle.database) drainCalls++;
+      return protoDrain.apply(this, args);
+    };
+    try {
+      const spyClock = createFakeClock(300_000);
+      const spyEng = createEarsEngine({ database: spyHandle.database, clock: spyClock });
+      const spyCounts: number[] = [];
+      const spyW = spyEng.query.of('Task').watchCount((c) => spyCounts.push(c), { minGapMs: 0, adaptiveMultiplier: 0 });
+      spyEng.create('Task', { title: 'spy-1', done: false });
+      spyClock.advance(5);
+      expect(spyCounts).toEqual([0, 1]);
+      expect(drainCalls).toBe(0);
+      spyW.stop();
+    } finally {
+      spyProto['drainDueWatch'] = protoDrain;
+    }
+  });
 });

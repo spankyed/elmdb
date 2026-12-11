@@ -35,11 +35,19 @@ pub const MAX_VALUE_INDEX_PAYLOAD_BYTES: usize = 502;
 /// 8 B headroom for `EntityKey(8B BE)` inside the 511-byte key ceiling).
 const MAX_VALUE_INDEX_KEY_BYTES: usize = 1 + MAX_VALUE_INDEX_PAYLOAD_BYTES;
 
-const TAG_MAIN: u8 = 0x01;
-const TAG_WITHOUT: u8 = 0x02;
-const TAG_UNORDERED: u8 = 0x03;
-const TAG_LONG: u8 = 0x04;
-const TAG_UNIQUE_HASH: u8 = 0x06;
+pub const TAG_MAIN: u8 = 0x01;
+pub const TAG_WITHOUT: u8 = 0x02;
+pub const TAG_UNORDERED: u8 = 0x03;
+pub const TAG_LONG: u8 = 0x04;
+pub const TAG_UNIQUE_HASH: u8 = 0x06;
+
+/// Single-sourced sub-DB half-open byte ranges for watch invalidation & spillover checks.
+pub const RANGE_MAIN: (&[u8], &[u8]) = (&[TAG_MAIN], &[TAG_WITHOUT]);
+pub const RANGE_WITHOUT: (&[u8], &[u8]) = (&[TAG_WITHOUT], &[TAG_UNORDERED]);
+pub const RANGE_WITHOUT_AND_UNORDERED: (&[u8], &[u8]) = (&[TAG_WITHOUT], &[TAG_LONG]);
+pub const RANGE_LONG: (&[u8], &[u8]) = (&[TAG_LONG], &[TAG_LONG + 1]);
+pub const RANGE_AUX_ALL: (&[u8], &[u8]) = (&[TAG_WITHOUT], &[TAG_LONG + 1]);
+pub const RANGE_ALL_DATA: (&[u8], &[u8]) = (&[TAG_MAIN], &[TAG_LONG + 1]);
 
 // Ordered field-part type tags (self-delimiting and lexicographically total-ordered).
 const PART_BOOL: u8 = 0x01;
@@ -1060,6 +1068,108 @@ fn check_and_insert_unique_hash<W: KvMut>(
     }
     txn.put(db, &unique_hash_key(&h, key), &[])?;
     Ok(())
+}
+
+/// O(1)-RAM streaming uniqueness verifier for a unique `Value` index sub-DB.
+///
+/// Scans `TAG_MAIN` for adjacent identical value prefixes and `TAG_UNIQUE_HASH` for hash groups
+/// containing colliding primary rows, reporting violations as `IndexMismatch` without aborting.
+pub fn check_unique_duplicates<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    db: SubDbHandle,
+    fields: &[FieldId],
+    index_id: elmdb_engine::IndexId,
+    index_name: &str,
+    max_mismatches: usize,
+) -> Result<Vec<crate::IndexMismatch>> {
+    let mut mismatches = Vec::new();
+    if max_mismatches == 0 {
+        return Ok(mismatches);
+    }
+
+    // 1. Scan `TAG_MAIN` for adjacent identical payload prefixes (keys are `TAG_MAIN || payload || ek(8B)`).
+    {
+        let mut cur = txn.cursor(db)?;
+        let mut prev_prefix: Option<Vec<u8>> = None;
+        let mut step = cur.seek_ge(&[TAG_MAIN])?;
+        while let Some((k, _)) = step {
+            if k.first() != Some(&TAG_MAIN) || mismatches.len() == max_mismatches {
+                break;
+            }
+            if k.len() > 8 {
+                let prefix = &k[..k.len() - 8];
+                if prev_prefix.as_deref() == Some(prefix) {
+                    mismatches.push(crate::IndexMismatch {
+                        index_id,
+                        index_name: index_name.to_owned(),
+                        detail: "duplicate unique key in TAG_MAIN".into(),
+                    });
+                } else {
+                    prev_prefix = Some(prefix.to_vec());
+                }
+            }
+            step = cur.next()?;
+        }
+    }
+
+    // 2. Scan `TAG_UNIQUE_HASH` (`TAG_UNIQUE_HASH || sha256(32B) || ek(8B)`) grouping by 32-byte hash.
+    if mismatches.len() != max_mismatches {
+        let mut cur = txn.cursor(db)?;
+        let mut cur_hash: Option<[u8; 32]> = None;
+        let mut group: Vec<EntityKey> = Vec::new();
+        let flush_group = |group: &mut Vec<EntityKey>, mismatches: &mut Vec<crate::IndexMismatch>| -> Result<()> {
+            if group.len() < 2 {
+                group.clear();
+                return Ok(());
+            }
+            let mut rows = Vec::with_capacity(group.len());
+            for &ek in group.iter() {
+                if let Some(r) = read_packed_row(txn, dbs, ek)? {
+                    rows.push((ek, r));
+                }
+            }
+            'outer: for i in 0..rows.len() {
+                for j in (i + 1)..rows.len() {
+                    if rows_equal_on_fields(&rows[i].1, &rows[j].1, fields) {
+                        mismatches.push(crate::IndexMismatch {
+                            index_id,
+                            index_name: index_name.to_owned(),
+                            detail: format!(
+                                "duplicate unique value in TAG_UNIQUE_HASH ({:?} vs {:?})",
+                                rows[i].0, rows[j].0
+                            ),
+                        });
+                        if mismatches.len() == max_mismatches {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            group.clear();
+            Ok(())
+        };
+
+        let mut step = cur.seek_ge(&[TAG_UNIQUE_HASH])?;
+        while let Some((k, _)) = step {
+            if k.first() != Some(&TAG_UNIQUE_HASH) || mismatches.len() == max_mismatches {
+                break;
+            }
+            if k.len() == 41 {
+                let hash: [u8; 32] = k[1..33].try_into().expect("32");
+                let ek = EntityKey::from_be_bytes(k[33..41].try_into().expect("8"));
+                if cur_hash != Some(hash) {
+                    flush_group(&mut group, &mut mismatches)?;
+                    cur_hash = Some(hash);
+                }
+                group.push(ek);
+            }
+            step = cur.next()?;
+        }
+        flush_group(&mut group, &mut mismatches)?;
+    }
+
+    Ok(mismatches)
 }
 
 // ---------------------------------------------------------------------------
@@ -2950,5 +3060,123 @@ mod phase2_unit_tests {
         let mut bad_trim = enc_short.clone();
         bad_trim[0] |= COVERING_FLAG_PREVIEW_TRIMMED;
         assert_eq!(decode_covering_value(&bad_trim, inc.len()).unwrap_err().code, ErrorCode::Corrupted);
+    }
+
+    #[test]
+    fn stage3b_check_unique_duplicates_caps_and_non_duplicate_hash_group() {
+        use std::collections::BTreeMap;
+
+        use elmdb_engine::{Engine, IndexId, RowHeader, TypeId};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+        use elmdb_storage::DbFlags;
+
+        let store = SimKvStore::new(SimKvConfig::default());
+        let eng = Engine::open(store, SimClock::new(1_000)).unwrap();
+        let dbs = eng.dbs();
+        let db = eng
+            .run_maintenance_write(|rw, _sc, dbs| {
+                let db = rw.open_subdb("idx_uniq_test", DbFlags::DEFAULT)?;
+                let mut mk_entity = |ek: EntityKey, ext: &str, val: &str| {
+                    let mut fields = BTreeMap::new();
+                    fields.insert(FieldId(1), CanonicalValue::String(val.to_owned()));
+                    let row = PackedRow {
+                        header: RowHeader::new(TypeId(1), 0, ext.to_owned(), 1, 1, 0, 0),
+                        fields,
+                        extra: BTreeMap::new(),
+                    };
+                    let enc = elmdb_engine::row::encode_row(&row).unwrap();
+                    rw.put(dbs.entities, &ek.to_ne_bytes(), &enc.row_bytes).unwrap();
+                };
+                mk_entity(EntityKey(1), "e1", "dup");
+                mk_entity(EntityKey(2), "e2", "dup");
+                mk_entity(EntityKey(3), "e3", "dup");
+                mk_entity(EntityKey(4), "e4", "distinct-a");
+                mk_entity(EntityKey(5), "e5", "distinct-b");
+                mk_entity(EntityKey(6), "e6", "hash-dup");
+                mk_entity(EntityKey(7), "e7", "hash-dup");
+                mk_entity(EntityKey(8), "e8", "hash-dup");
+
+                // Two corrupt 8-byte `TAG_MAIN` keys (no payload, len == 8): must be skipped by `k.len() > 8`!
+                rw.put(db, &[TAG_MAIN, 0, 0, 0, 0, 0, 0, 1], &[])?;
+                rw.put(db, &[TAG_MAIN, 0, 0, 0, 0, 0, 0, 2], &[])?;
+                // 3 identical `TAG_MAIN` prefixes (2 duplicate pairs).
+                let ValueKeyClass::Indexed(payload) = encode_compound_values(&[&CanonicalValue::String("dup".into())])
+                else {
+                    panic!("expected Indexed");
+                };
+                for ek in [EntityKey(1), EntityKey(2), EntityKey(3)] {
+                    let mut k = Vec::with_capacity(1 + payload.len() + 8);
+                    k.push(TAG_MAIN);
+                    k.extend_from_slice(&payload);
+                    k.extend_from_slice(&ek.to_be_bytes());
+                    rw.put(db, &k, &[])?;
+                }
+                // Synthetic hash collision group (different values, same hash): MUST produce 0 mismatches!
+                let fake_hash_a = [0x11u8; 32];
+                for ek in [EntityKey(4), EntityKey(5)] {
+                    let mut k = Vec::with_capacity(41);
+                    k.push(TAG_UNIQUE_HASH);
+                    k.extend_from_slice(&fake_hash_a);
+                    k.extend_from_slice(&ek.to_be_bytes());
+                    rw.put(db, &k, &[])?;
+                }
+                // True duplicate hash group (3 equal rows -> 3 pairs), followed by a 3rd hash group
+                // and a trailing tag 0x07 key so mid-loop flush & `k.first() != Some(&TAG_UNIQUE_HASH)` both run!
+                let fake_hash_b = [0x22u8; 32];
+                for ek in [EntityKey(6), EntityKey(7), EntityKey(8)] {
+                    let mut k = Vec::with_capacity(41);
+                    k.push(TAG_UNIQUE_HASH);
+                    k.extend_from_slice(&fake_hash_b);
+                    k.extend_from_slice(&ek.to_be_bytes());
+                    rw.put(db, &k, &[])?;
+                }
+                let fake_hash_c = [0x33u8; 32];
+                for ek in [EntityKey(1), EntityKey(2)] {
+                    let mut k = Vec::with_capacity(41);
+                    k.push(TAG_UNIQUE_HASH);
+                    k.extend_from_slice(&fake_hash_c);
+                    k.extend_from_slice(&ek.to_be_bytes());
+                    rw.put(db, &k, &[])?;
+                }
+                // Singleton 4th hash group with the same field value ("dup") as `fake_hash_c`:
+                // stays 0 mismatches on its own, whereas mutating `cur_hash != Some(hash)` to `==`
+                // merges it with `fake_hash_c` and inflates total mismatches from 6 to 8!
+                let fake_hash_d = [0x44u8; 32];
+                {
+                    let mut k = Vec::with_capacity(41);
+                    k.push(TAG_UNIQUE_HASH);
+                    k.extend_from_slice(&fake_hash_d);
+                    k.extend_from_slice(&EntityKey(3).to_be_bytes());
+                    rw.put(db, &k, &[])?;
+                }
+                rw.put(db, &[0x07, 0x01], &[])?;
+                Ok(db)
+            })
+            .unwrap()
+            .0;
+
+        eng.with_read_pinned(|ro, _sc| {
+            // Cap = 0 -> 0 mismatches.
+            assert_eq!(check_unique_duplicates(ro, &dbs, db, &[FieldId(1)], IndexId(1), "u", 0)?.len(), 0);
+            // Cap = 1 -> stops after 1 TAG_MAIN mismatch (never enters TAG_UNIQUE_HASH).
+            let m1 = check_unique_duplicates(ro, &dbs, db, &[FieldId(1)], IndexId(1), "u", 1)?;
+            assert_eq!(m1.len(), 1);
+            assert!(m1[0].detail.contains("TAG_MAIN"));
+            // Cap = 2 -> stops after 2 TAG_MAIN mismatches (exact boundary before TAG_UNIQUE_HASH).
+            let m2 = check_unique_duplicates(ro, &dbs, db, &[FieldId(1)], IndexId(1), "u", 2)?;
+            assert_eq!(m2.len(), 2);
+            // Cap = 3 -> 2 TAG_MAIN + 1 TAG_UNIQUE_HASH (stops inside `fake_hash_b` mid-loop flush!).
+            let m3 = check_unique_duplicates(ro, &dbs, db, &[FieldId(1)], IndexId(1), "u", 3)?;
+            assert_eq!(m3.len(), 3);
+            assert!(m3[2].detail.contains("EntityKey(6) vs EntityKey(7)"), "got {:?}", m3[2]);
+            // Cap = 5 -> 2 TAG_MAIN + 3 TAG_UNIQUE_HASH from `fake_hash_b`, stopping BEFORE `fake_hash_c`!
+            let m5 = check_unique_duplicates(ro, &dbs, db, &[FieldId(1)], IndexId(1), "u", 5)?;
+            assert_eq!(m5.len(), 5);
+            // Cap = 16 -> 2 TAG_MAIN + 3 (`fake_hash_b`) + 1 (`fake_hash_c`) = 6 total.
+            let m_all = check_unique_duplicates(ro, &dbs, db, &[FieldId(1)], IndexId(1), "u", 16)?;
+            assert_eq!(m_all.len(), 6, "expected 2 TAG_MAIN + 4 TAG_UNIQUE_HASH, got {m_all:?}");
+            Ok(())
+        })
+        .unwrap();
     }
 }

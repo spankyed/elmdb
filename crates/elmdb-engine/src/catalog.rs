@@ -587,6 +587,95 @@ pub struct SchemaDiff {
     pub retired_trees: Vec<String>,
 }
 
+#[derive(Default)]
+struct CompiledSchemaCache(std::sync::OnceLock<std::sync::Arc<CompiledSchemaLookup>>);
+
+impl std::fmt::Debug for CompiledSchemaCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CompiledSchemaCache(..)")
+    }
+}
+
+impl Clone for CompiledSchemaCache {
+    fn clone(&self) -> Self {
+        // Fresh empty cache on clone so mutating `pub` fields on a cloned schema can never serve stale lookups.
+        Self::default()
+    }
+}
+
+impl PartialEq for CompiledSchemaCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CompiledSchemaCache {}
+
+#[derive(Debug)]
+struct CompiledSchemaLookup {
+    active_types_by_name: rustc_hash::FxHashMap<String, usize>,
+    any_types_by_name: rustc_hash::FxHashMap<String, usize>,
+    types_by_id: Vec<Option<std::num::NonZeroU32>>,
+    active_rels_by_name: rustc_hash::FxHashMap<String, usize>,
+    any_rels_by_name_last: rustc_hash::FxHashMap<String, usize>,
+    rels_by_id: Vec<Option<std::num::NonZeroU32>>,
+    indexes_by_id: rustc_hash::FxHashMap<IndexId, usize>,
+    indexes_by_type: rustc_hash::FxHashMap<TypeId, Vec<usize>>,
+}
+
+impl CompiledSchemaLookup {
+    fn build(types: &[TypeDef], relations: &[RelKindDef], indexes: &[IndexDef]) -> Self {
+        let mut active_types_by_name = rustc_hash::FxHashMap::default();
+        let mut any_types_by_name = rustc_hash::FxHashMap::default();
+        let max_tid = types.iter().map(|t| usize::from(t.id.0)).max().unwrap_or(0);
+        let mut types_by_id = vec![None; if types.is_empty() { 0 } else { max_tid + 1 }];
+        for (i, td) in types.iter().enumerate() {
+            let slot = usize::from(td.id.0);
+            if types_by_id[slot].is_none() {
+                types_by_id[slot] = std::num::NonZeroU32::new((i as u32) + 1);
+            }
+            any_types_by_name.entry(td.name.clone()).or_insert(i);
+            if !td.archived {
+                active_types_by_name.entry(td.name.clone()).or_insert(i);
+            }
+        }
+
+        let mut active_rels_by_name = rustc_hash::FxHashMap::default();
+        let mut any_rels_by_name_last = rustc_hash::FxHashMap::default();
+        let max_rid = relations.iter().map(|r| usize::from(r.id.0)).max().unwrap_or(0);
+        let mut rels_by_id = vec![None; if relations.is_empty() { 0 } else { max_rid + 1 }];
+        for (i, rd) in relations.iter().enumerate() {
+            let slot = usize::from(rd.id.0);
+            if rels_by_id[slot].is_none() {
+                rels_by_id[slot] = std::num::NonZeroU32::new((i as u32) + 1);
+            }
+            // Last-wins parity with `.iter().rev().find(...)`.
+            any_rels_by_name_last.insert(rd.name.clone(), i);
+            if !rd.archived {
+                active_rels_by_name.entry(rd.name.clone()).or_insert(i);
+            }
+        }
+
+        let mut indexes_by_id = rustc_hash::FxHashMap::default();
+        let mut indexes_by_type: rustc_hash::FxHashMap<TypeId, Vec<usize>> = rustc_hash::FxHashMap::default();
+        for (i, idx) in indexes.iter().enumerate() {
+            indexes_by_id.entry(idx.id).or_insert(i);
+            indexes_by_type.entry(idx.type_id).or_default().push(i);
+        }
+
+        Self {
+            active_types_by_name,
+            any_types_by_name,
+            types_by_id,
+            active_rels_by_name,
+            any_rels_by_name_last,
+            rels_by_id,
+            indexes_by_id,
+            indexes_by_type,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompiledSchema {
     pub epoch: u64,
@@ -596,51 +685,86 @@ pub struct CompiledSchema {
     pub types: Vec<TypeDef>,
     pub relations: Vec<RelKindDef>,
     pub indexes: Vec<IndexDef>,
+    #[serde(skip)]
+    lookup: CompiledSchemaCache,
 }
 
 impl CompiledSchema {
     pub fn empty() -> Self {
+        Self::from_parts(0, 1, 1, 1, Vec::new(), Vec::new(), Vec::new())
+    }
+
+    pub fn from_parts(
+        epoch: u64,
+        next_type_id: u16,
+        next_rel_kind_id: u16,
+        next_index_id: u32,
+        types: Vec<TypeDef>,
+        relations: Vec<RelKindDef>,
+        indexes: Vec<IndexDef>,
+    ) -> Self {
         Self {
-            epoch: 0,
-            next_type_id: 1,
-            next_rel_kind_id: 1,
-            next_index_id: 1,
-            types: Vec::new(),
-            relations: Vec::new(),
-            indexes: Vec::new(),
+            epoch,
+            next_type_id,
+            next_rel_kind_id,
+            next_index_id,
+            types,
+            relations,
+            indexes,
+            lookup: CompiledSchemaCache::default(),
         }
     }
 
+    pub fn invalidate_lookup(&mut self) {
+        self.lookup = CompiledSchemaCache::default();
+    }
+
+    #[inline]
+    fn lookup(&self) -> &CompiledSchemaLookup {
+        self.lookup.0.get_or_init(|| {
+            std::sync::Arc::new(CompiledSchemaLookup::build(&self.types, &self.relations, &self.indexes))
+        })
+    }
+
     pub fn type_by_name(&self, name: &str) -> Option<&TypeDef> {
-        self.types.iter().find(|t| !t.archived && t.name == name)
+        self.lookup().active_types_by_name.get(name).and_then(|&i| self.types.get(i))
     }
 
     pub fn type_by_name_any(&self, name: &str) -> Option<&TypeDef> {
-        self.types.iter().find(|t| t.name == name)
+        self.lookup().any_types_by_name.get(name).and_then(|&i| self.types.get(i))
     }
 
     pub fn type_by_id(&self, id: TypeId) -> Option<&TypeDef> {
-        self.types.iter().find(|t| t.id == id)
+        self.lookup()
+            .types_by_id
+            .get(usize::from(id.0))
+            .and_then(|slot| *slot)
+            .and_then(|nz| self.types.get((nz.get() - 1) as usize))
     }
 
     pub fn relation_by_name(&self, name: &str) -> Option<&RelKindDef> {
-        self.relations.iter().find(|r| !r.archived && r.name == name)
+        self.lookup().active_rels_by_name.get(name).and_then(|&i| self.relations.get(i))
     }
 
     pub fn relation_by_name_any(&self, name: &str) -> Option<&RelKindDef> {
-        self.relations.iter().rev().find(|r| r.name == name)
+        self.lookup().any_rels_by_name_last.get(name).and_then(|&i| self.relations.get(i))
     }
 
     pub fn relation_by_id(&self, id: RelKindId) -> Option<&RelKindDef> {
-        self.relations.iter().find(|r| r.id == id)
+        self.lookup()
+            .rels_by_id
+            .get(usize::from(id.0))
+            .and_then(|slot| *slot)
+            .and_then(|nz| self.relations.get((nz.get() - 1) as usize))
     }
 
     pub fn indexes_for_type(&self, type_id: TypeId) -> impl Iterator<Item = &IndexDef> {
-        self.indexes.iter().filter(move |idx| idx.type_id == type_id)
+        let indices: &[usize] = self.lookup().indexes_by_type.get(&type_id).map_or(&[], Vec::as_slice);
+        indices.iter().filter_map(|&i| self.indexes.get(i))
     }
 
     pub fn index_by_id(&self, id: IndexId) -> Option<&IndexDef> {
-        self.indexes.iter().find(|idx| idx.id == id)
+        self.lookup().indexes_by_id.get(&id).and_then(|&i| self.indexes.get(i))
     }
 
     /// Compiles `raw` against an optional previous schema, preserving monotonic IDs,
@@ -1138,7 +1262,10 @@ impl CompiledSchema {
 
         let epoch = prev.map_or(1, |p| p.epoch.saturating_add(1));
 
-        Ok((CompiledSchema { epoch, next_type_id, next_rel_kind_id, next_index_id, types, relations, indexes }, diff))
+        Ok((
+            CompiledSchema::from_parts(epoch, next_type_id, next_rel_kind_id, next_index_id, types, relations, indexes),
+            diff,
+        ))
     }
 
     /// O(1) metadata rename of a field on an active type (0 rows rewritten, 0 indexes rebuilt).
@@ -1163,6 +1290,7 @@ impl CompiledSchema {
         })?;
         f.name = new_field.to_owned();
         next.epoch = next.epoch.saturating_add(1);
+        next.invalidate_lookup();
         Ok(next)
     }
 
@@ -1185,6 +1313,7 @@ impl CompiledSchema {
             .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownRelation, format!("unknown relation '{old_rel}'")))?;
         rel.name = new_rel.to_owned();
         next.epoch = next.epoch.saturating_add(1);
+        next.invalidate_lookup();
         Ok(next)
     }
 
@@ -1207,6 +1336,7 @@ impl CompiledSchema {
             .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{old_type}'")))?;
         ty.name = new_type.to_owned();
         next.epoch = next.epoch.saturating_add(1);
+        next.invalidate_lookup();
         Ok(next)
     }
 }
@@ -2561,5 +2691,77 @@ mod capability_tests {
             relations: BTreeMap::new(),
         };
         assert_eq!(CompiledSchema::compile(&raw_257, None).unwrap_err().code, ErrorCode::InvalidSchema);
+    }
+
+    #[test]
+    fn compiled_schema_lookup_o1_indexes_and_invalidates_on_rename() {
+        let raw = RawSchema {
+            types: BTreeMap::from([(
+                "Doc".into(),
+                RawType {
+                    fields: BTreeMap::from([
+                        ("title".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false }),
+                        ("rank".into(), RawField { kind: RawFieldKind::Integer, optional: true, nullable: false }),
+                    ]),
+                    indexes: BTreeMap::from([(
+                        "by_title".into(),
+                        RawIndex {
+                            kind: RawIndexKind::Value {
+                                fields: vec!["title".into()],
+                                unique: false,
+                                store_ext_id: true,
+                                include: vec![],
+                                preview_field: None,
+                            },
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            )]),
+            relations: BTreeMap::from([(
+                "LINKS".into(),
+                RawRelation {
+                    cardinality: Cardinality::ManyToMany,
+                    acyclic: false,
+                    weighted: false,
+                    ..Default::default()
+                },
+            )]),
+        };
+        let (sc, _) = CompiledSchema::compile(&raw, None).unwrap();
+        let tid = sc.type_by_name("Doc").unwrap().id;
+        let fid = sc.type_by_id(tid).unwrap().field_by_name("title").unwrap().id;
+        let iid = sc.indexes[0].id;
+        let rid = sc.relation_by_name("LINKS").unwrap().id;
+
+        // Warm the lazy O(1) lookup cache.
+        assert_eq!(sc.type_by_id(tid).unwrap().name, "Doc");
+        assert_eq!(sc.type_by_id(tid).unwrap().field_by_id(fid).unwrap().name, "title");
+        assert_eq!(sc.index_by_id(iid).unwrap().name, "by_title");
+        assert_eq!(sc.indexes_for_type(tid).map(|i| i.id).collect::<Vec<_>>(), vec![iid]);
+        assert_eq!(sc.relation_by_id(rid).unwrap().name, "LINKS");
+
+        // Rename type, field, and relation -> each must invalidate the cached lookup so old names
+        // return None and new names resolve to the exact same IDs.
+        let sc = sc.rename_type("Doc", "Note").unwrap();
+        assert!(sc.type_by_name("Doc").is_none());
+        assert_eq!(sc.type_by_name("Note").unwrap().id, tid);
+
+        let sc = sc.rename_field("Note", "title", "heading").unwrap();
+        assert!(sc.type_by_id(tid).unwrap().field_by_name("title").is_none());
+        assert_eq!(sc.type_by_id(tid).unwrap().field_by_id(fid).unwrap().name, "heading");
+
+        let mut sc = sc.rename_relation("LINKS", "REFS").unwrap();
+        assert!(sc.relation_by_name("LINKS").is_none());
+        assert_eq!(sc.relation_by_name("REFS").unwrap().id, rid);
+        assert_eq!(sc.relation_by_name_any("REFS").unwrap().id, rid);
+        assert_eq!(sc.relation_by_id(rid).unwrap().name, "REFS");
+
+        // Direct in-place mutation + `invalidate_lookup()` refreshes a warmed `OnceLock`.
+        assert_eq!(sc.type_by_name("Note").unwrap().id, tid);
+        sc.types[0].name = "Article".into();
+        sc.invalidate_lookup();
+        assert!(sc.type_by_name("Note").is_none());
+        assert_eq!(sc.type_by_name("Article").unwrap().id, tid);
     }
 }

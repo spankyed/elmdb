@@ -535,10 +535,29 @@ pub enum PrimaryRecord {
     Relation(StoredEdge),
 }
 
+/// Outcome of a single-crossing [`Database::drain_due_watch`] call.
+#[derive(Debug)]
+pub enum DrainDueWatch {
+    /// Another owner also holds watches on this `Database` handle; caller must use owner-filtered drain.
+    NeedsOwnerFilter,
+    /// No watch is currently due; reports next wake delay and settled status.
+    Idle { next_wake_delay_ms: Option<u64>, settled: bool },
+    /// Claimed and executed one due watch using its stored [`CanonicalQuerySpec`].
+    Ran { watch_id: WatchId, answer: CanonicalQueryAnswer, changed: bool, cost_ms: u64 },
+    /// Claimed watch failed during execution; caller applies per-watch error/backoff policy.
+    WatchError { watch_id: WatchId, error: ElmdbError },
+}
+
 /// Tracked read-set state for a closure-based `watch(read, heard)` subscription.
 struct TrackedWatchEntry {
     last_seq: Seq,
     ranges: Option<Ranges>,
+}
+
+/// Stored compiled watch spec + last measured run cost for single-crossing `drain_due_watch`.
+struct StoredWatchSpec {
+    spec: Arc<CanonicalQuerySpec>,
+    last_cost_ms: u64,
 }
 
 /// Unified embedded elmdb v3 database handle (thread-safe, MVCC lock-free reads, serialized writes).
@@ -557,6 +576,7 @@ pub struct Database {
     host_hooks: Mutex<Vec<RegisteredHostHook>>,
     next_host_hook_id: AtomicU64,
     tracked_watches: Mutex<FxHashMap<u64, TrackedWatchEntry>>,
+    watch_specs: Mutex<FxHashMap<WatchId, StoredWatchSpec>>,
     dir: PathBuf,
     canonical_dir: PathBuf,
     read_only: bool,
@@ -625,6 +645,7 @@ impl Database {
             host_hooks: Mutex::new(Vec::new()),
             next_host_hook_id: AtomicU64::new(1),
             tracked_watches: Mutex::new(FxHashMap::default()),
+            watch_specs: Mutex::new(FxHashMap::default()),
             dir,
             canonical_dir,
             read_only: opts.read_only,
@@ -2109,7 +2130,7 @@ impl Database {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("registerWatch")?;
         let dbs = eng.dbs();
-        retry_on_snapshot_expired(|| {
+        let (wid, ans) = retry_on_snapshot_expired(|| {
             self.hub.register_query_watch_in_snapshot(
                 &eng,
                 &self.query_engine,
@@ -2146,7 +2167,12 @@ impl Database {
                     Ok((ans, Some(h)))
                 },
             )
-        })
+        })?;
+        self.watch_specs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(wid, StoredWatchSpec { spec: Arc::new(spec.clone()), last_cost_ms: 1 });
+        Ok((wid, ans))
     }
 
     pub fn rerun_query_watch(
@@ -2212,7 +2238,78 @@ impl Database {
         })
     }
 
+    /// Reruns a registered watch using its stored [`CanonicalQuerySpec`] (zero re-parsing!).
+    pub fn rerun_registered_watch(
+        &self,
+        watch_id: WatchId,
+        now_ms: u64,
+        cost_ms: u64,
+    ) -> Result<(CanonicalQueryAnswer, bool)> {
+        let spec = self
+            .watch_specs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&watch_id)
+            .map(|entry| Arc::clone(&entry.spec))
+            .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidArgument, format!("unknown watch id {}", watch_id.0)))?;
+        let res = self.rerun_query_watch_canonical(watch_id, &spec, now_ms, cost_ms)?;
+        if let Some(entry) =
+            self.watch_specs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(&watch_id)
+        {
+            entry.last_cost_ms = cost_ms.max(1);
+        }
+        Ok(res)
+    }
+
+    /// Single-crossing watch drain: claims the next due watch and executes its stored
+    /// [`CanonicalQuerySpec`] in one call, returning `NeedsOwnerFilter` without claiming if
+    /// `expected_watch_count` does not match the database's registered watch count (shared DB).
+    pub fn drain_due_watch(
+        &self,
+        now_ms: u64,
+        elapsed_turn_ms: u64,
+        expected_watch_count: Option<usize>,
+    ) -> DrainDueWatch {
+        if self.lifecycle.closed.load(Ordering::SeqCst) {
+            return DrainDueWatch::Idle { next_wake_delay_ms: None, settled: true };
+        }
+        if let Some(expected) = expected_watch_count {
+            let actual = self.watch_specs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
+            if actual != expected {
+                return DrainDueWatch::NeedsOwnerFilter;
+            }
+        }
+        let nd = self.next_due_watch(now_ms, elapsed_turn_ms);
+        let Some(wid) = nd.watch_id else {
+            return DrainDueWatch::Idle { next_wake_delay_ms: nd.next_wake_delay_ms, settled: nd.settled };
+        };
+        let stored_opt = self
+            .watch_specs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&wid)
+            .map(|entry| (Arc::clone(&entry.spec), entry.last_cost_ms));
+        let Some((spec, prev_cost_ms)) = stored_opt else {
+            let _ = self.abort_watch_run(wid, true, now_ms);
+            return DrainDueWatch::NeedsOwnerFilter;
+        };
+        let started = std::time::Instant::now();
+        match self.rerun_query_watch_canonical(wid, &spec, now_ms, prev_cost_ms.max(1)) {
+            Ok((answer, changed)) => {
+                let cost_ms = (started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64).max(1);
+                if let Some(entry) =
+                    self.watch_specs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(&wid)
+                {
+                    entry.last_cost_ms = cost_ms;
+                }
+                DrainDueWatch::Ran { watch_id: wid, answer, changed, cost_ms }
+            }
+            Err(error) => DrainDueWatch::WatchError { watch_id: wid, error },
+        }
+    }
+
     pub fn unregister_watch(&self, id: WatchId) -> bool {
+        self.watch_specs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
         self.hub.unregister_watch(id)
     }
 
@@ -2255,6 +2352,7 @@ impl Database {
         self.hub.stop_watches();
         let mut watches = self.tracked_watches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         watches.clear();
+        self.watch_specs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }
 
     // -----------------------------------------------------------------------
@@ -5105,5 +5203,95 @@ mod tests {
         let _ = db.read_tracked_watch(21, |view| view.get_row("d1")).unwrap();
         db.close().unwrap();
         assert!(!db.unregister_tracked_watch(21), "close must clear tracked_watches");
+    }
+
+    #[test]
+    fn stage3b_drain_due_watch_and_rerun_registered_watch_unit() {
+        use crate::QueryAnswerBody;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "types": {
+                "Item": {
+                    "fields": { "score": { "type": "integer" } },
+                    "indexes": { "by_score": { "kind": "value", "fields": ["score"] } }
+                }
+            }
+        }))
+        .unwrap();
+        db.set_schema(&schema).unwrap();
+
+        let q: QuerySpec = serde_json::from_value(serde_json::json!({
+            "source": { "kind": "type", "typeName": "Item" },
+            "steps": [{ "kind": "filter", "expr": { "op": "range", "field": "score", "low": [10, true], "high": [20, true] } }],
+            "terminal": { "kind": "count" }
+        }))
+        .unwrap();
+        let policy = WatchPolicy { min_gap_ms: 0, adaptive_multiplier: 0, ..WatchPolicy::default() };
+        let (wid, init_ans) = db.register_query_watch(&q, policy, 1_000).unwrap();
+        assert_eq!(init_ans.body, QueryAnswerBody::Count { count: 0 });
+
+        // Unknown watch ID fails cleanly on `rerun_registered_watch`.
+        let err = db.rerun_registered_watch(WatchId(999_999), 1_010, 1).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        // Idle when settled.
+        assert!(matches!(db.drain_due_watch(1_010, 0, Some(1)), DrainDueWatch::Idle { settled: true, .. }));
+
+        // Dirty watch via in-range write, verify `NeedsOwnerFilter` on mismatched expected count (both actual != expected).
+        db.execute_batch(&[WireOp::Create {
+            type_name: "Item".into(),
+            external_id: Some("i1".into()),
+            fields: vec![("score".into(), CanonicalValue::Int(15))],
+        }])
+        .unwrap();
+        assert!(matches!(db.drain_due_watch(1_020, 0, Some(2)), DrainDueWatch::NeedsOwnerFilter));
+        // `rerun_registered_watch` reruns stored spec and updates `last_cost_ms`.
+        assert!(db.begin_watch_run(wid));
+        let (ans, changed) = db.rerun_registered_watch(wid, 1_020, 7).unwrap();
+        assert!(changed);
+        assert_eq!(ans.into_json().body, QueryAnswerBody::Count { count: 1 });
+        assert_eq!(db.watch_specs.lock().unwrap().get(&wid).unwrap().last_cost_ms, 7);
+
+        // Dirty again and drain via single-crossing `drain_due_watch`.
+        db.execute_batch(&[WireOp::Create {
+            type_name: "Item".into(),
+            external_id: Some("i2".into()),
+            fields: vec![("score".into(), CanonicalValue::Int(18))],
+        }])
+        .unwrap();
+        match db.drain_due_watch(1_030, 0, Some(1)) {
+            DrainDueWatch::Ran { watch_id, answer, changed, cost_ms } => {
+                assert_eq!(watch_id, wid);
+                assert!(changed);
+                assert!(cost_ms >= 1);
+                assert_eq!(answer.into_json().body, QueryAnswerBody::Count { count: 2 });
+            }
+            other => panic!("expected Ran, got {other:?}"),
+        }
+
+        // Dirty again and verify `WatchError` inside active transaction.
+        db.execute_batch(&[WireOp::Create {
+            type_name: "Item".into(),
+            external_id: Some("i3".into()),
+            fields: vec![("score".into(), CanonicalValue::Int(19))],
+        }])
+        .unwrap();
+        db.transact_scoped(TransactOptions::default(), || {
+            match db.drain_due_watch(1_040, 0, Some(1)) {
+                DrainDueWatch::WatchError { watch_id, error } => {
+                    assert_eq!(watch_id, wid);
+                    assert_eq!(error.code, ErrorCode::InvalidArgument);
+                }
+                other => panic!("expected WatchError, got {other:?}"),
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        // Closed DB returns `Idle { settled: true }`.
+        db.close().unwrap();
+        assert!(matches!(db.drain_due_watch(1_050, 0, Some(1)), DrainDueWatch::Idle { settled: true, .. }));
     }
 }

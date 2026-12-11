@@ -628,8 +628,16 @@ impl<S: KvStore> ProjectionRegistry<S> {
                     continue;
                 }
 
-                if matches!(def.kind, IndexKind::Value { unique: false, .. } | IndexKind::Order { .. }) {
+                if matches!(def.kind, IndexKind::Value { .. } | IndexKind::Order { .. }) {
                     let mut m = self.check_per_entity_streaming(txn, &dbs, def, actual_db, 16)?;
+                    if let IndexKind::Value { fields, unique: true, .. } = &def.kind
+                        && let Some(db) = actual_db
+                        && let Some(remaining) = 16usize.checked_sub(m.len())
+                    {
+                        let mut dup_m =
+                            value::check_unique_duplicates(txn, &dbs, db, fields, def.id, &def.name, remaining)?;
+                        m.append(&mut dup_m);
+                    }
                     report.mismatches.append(&mut m);
                     report.checked_indexes += 1;
                     continue;
@@ -658,8 +666,8 @@ impl<S: KvStore> ProjectionRegistry<S> {
         })
     }
 
-    /// O(1)-RAM exact differential check for per-entity injective projections (`Value { unique: false }`
-    /// and `Order`), proving `actual_db == rebuild(primary)` byte-for-byte without buffering all keys.
+    /// O(1)-RAM exact differential check for per-entity projections (`Value` — both unique and
+    /// non-unique — and `Order`), proving `actual_db == rebuild(primary)` byte-for-byte without buffering all keys.
     fn check_per_entity_streaming<R: KvRead>(
         &self,
         txn: &R,
@@ -1264,5 +1272,155 @@ mod streaming_check_tests {
             let direct_miss = reg.check_per_entity_streaming(&ro, &eng.dbs(), &ord_def, actual_db, 16).unwrap();
             assert!(direct_miss.iter().any(|m| m.detail.contains("missing derived key")));
         }
+    }
+
+    #[test]
+    fn stage3b_streaming_unique_value_check_detects_main_and_hash_duplicates_without_abort() {
+        let store = SimKvStore::new(SimKvConfig::default());
+        let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+        let eng = Engine::open_with_options(store, SimClock::new(1_000), reg.clone() as _, false).unwrap();
+
+        let schema = RawSchema {
+            types: BTreeMap::from([(
+                "Doc".into(),
+                RawType {
+                    fields: BTreeMap::from([(
+                        "code".into(),
+                        RawField { kind: RawFieldKind::String, optional: true, nullable: false },
+                    )]),
+                    indexes: BTreeMap::from([(
+                        "u_code".into(),
+                        RawIndex {
+                            kind: RawIndexKind::Value {
+                                fields: vec!["code".into()],
+                                unique: true,
+                                store_ext_id: true,
+                                include: vec![],
+                                preview_field: None,
+                            },
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            )]),
+            relations: BTreeMap::new(),
+        };
+        eng.set_schema(&schema).unwrap();
+        let long_val = "L".repeat(600);
+        eng.execute_batch(&[
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("d1".into()),
+                fields: vec![("code".into(), CanonicalValue::String("alpha".into()))],
+            },
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("d2".into()),
+                fields: vec![("code".into(), CanonicalValue::String("beta".into()))],
+            },
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("d3".into()),
+                fields: vec![("code".into(), CanonicalValue::String(long_val.clone()))],
+            },
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("d4".into()),
+                fields: vec![("code".into(), CanonicalValue::String("M".repeat(600)))],
+            },
+        ])
+        .unwrap();
+
+        let idx_def = eng.schema().indexes[0].clone();
+        let f_code = eng.schema().type_by_name("Doc").unwrap().field_by_name("code").unwrap().id;
+        assert!(reg.check(&eng, Some(idx_def.id)).unwrap().is_ok());
+
+        // Inject a duplicate short value directly into primary + index (`d2` -> "alpha"):
+        // `check()` MUST NOT abort with UniqueViolation and MUST report a duplicate mismatch!
+        let k2 = eng.get_row("d2").unwrap().unwrap().key;
+        let k4 = eng.get_row("d4").unwrap().unwrap().key;
+        eng.run_maintenance_write(|tx, _sc, dbs| {
+            let db = tx.open_subdb(&idx_def.tree_name(), DbFlags::DEFAULT)?;
+            let mut r2 = read_packed_row(tx, dbs, k2)?.unwrap();
+            let old_r2 = r2.clone();
+            r2.fields.insert(f_code, CanonicalValue::String("alpha".into()));
+            let enc2 = elmdb_engine::row::encode_row(&r2)?;
+            tx.put(dbs.entities, &k2.to_ne_bytes(), &enc2.row_bytes)?;
+            let spec_non_unique = value::ValueIndexSpec {
+                db,
+                index_name: &idx_def.name,
+                fields: &[f_code],
+                unique: false,
+                store_ext_id: true,
+                include: &[],
+                preview_field: None,
+            };
+            value::apply_delta(tx, dbs, spec_non_unique, k2, Some(&old_r2), Some(&r2))?;
+            Ok(())
+        })
+        .unwrap();
+        let rep_main = reg.check(&eng, Some(idx_def.id)).unwrap();
+        assert!(!rep_main.is_ok());
+        assert!(
+            rep_main.mismatches.iter().any(|m| m.detail.contains("duplicate unique key in TAG_MAIN")),
+            "expected TAG_MAIN duplicate mismatch, got {:?}",
+            rep_main.mismatches
+        );
+
+        // Now restore `d2` and inject a duplicate long value (`d4` -> `long_val`) + TAG_UNIQUE_HASH entry:
+        eng.run_maintenance_write(|tx, _sc, dbs| {
+            let db = tx.open_subdb(&idx_def.tree_name(), DbFlags::DEFAULT)?;
+            let mut r2 = read_packed_row(tx, dbs, k2)?.unwrap();
+            let old_r2 = r2.clone();
+            r2.fields.insert(f_code, CanonicalValue::String("beta".into()));
+            let enc2 = elmdb_engine::row::encode_row(&r2)?;
+            tx.put(dbs.entities, &k2.to_ne_bytes(), &enc2.row_bytes)?;
+            let spec = value::ValueIndexSpec {
+                db,
+                index_name: &idx_def.name,
+                fields: &[f_code],
+                unique: true,
+                store_ext_id: true,
+                include: &[],
+                preview_field: None,
+            };
+            value::apply_delta(tx, dbs, spec, k2, Some(&old_r2), Some(&r2))?;
+
+            let mut r4 = read_packed_row(tx, dbs, k4)?.unwrap();
+            let old_r4 = r4.clone();
+            r4.fields.insert(f_code, CanonicalValue::String(long_val.clone()));
+            let enc4 = elmdb_engine::row::encode_row(&r4)?;
+            tx.put(dbs.entities, &k4.to_ne_bytes(), &enc4.row_bytes)?;
+            value::remove_row(tx, spec, k4, Some(&old_r4))?;
+            // Insert TAG_LONG + duplicate TAG_UNIQUE_HASH bypassing uniqueness enforcement.
+            let mut synth = MemCheckTxn::new(tx, SubDbHandle::from_raw(u32::MAX));
+            let synth_spec = value::ValueIndexSpec { db: SubDbHandle::from_raw(u32::MAX), ..spec };
+            value::insert_row(&mut synth, dbs, synth_spec, k4, Some(&r4))?;
+            for (k, v) in synth.into_map() {
+                tx.put(db, &k, &v)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let rep_hash = reg.check(&eng, Some(idx_def.id)).unwrap();
+        assert!(!rep_hash.is_ok());
+        assert!(
+            rep_hash.mismatches.iter().any(|m| m.detail.contains("duplicate unique value in TAG_UNIQUE_HASH")),
+            "expected TAG_UNIQUE_HASH duplicate mismatch, got {:?}",
+            rep_hash.mismatches
+        );
+
+        // Also inject 16 stray keys so `check_per_entity_streaming` fills the 16-mismatch cap,
+        // verifying `checked_sub` leaves 0 remaining and total mismatches stays strictly capped at 16.
+        eng.run_maintenance_write(|tx, _sc, _dbs| {
+            let db = tx.open_subdb(&idx_def.tree_name(), DbFlags::DEFAULT)?;
+            for i in 0u8..16 {
+                tx.put(db, &[0xFE, i], b"stray")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let rep_capped = reg.check(&eng, Some(idx_def.id)).unwrap();
+        assert_eq!(rep_capped.mismatches.len(), 16, "total mismatches must cap at 16: {:?}", rep_capped.mismatches);
     }
 }

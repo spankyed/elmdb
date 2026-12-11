@@ -207,6 +207,48 @@ export interface ClosureWatchBridge {
   readonly stopAll: (permanent?: boolean) => void;
 }
 
+type DrainDueWatchResult =
+  | { readonly kind: 'ownerFilter' }
+  | { readonly kind: 'idle'; readonly nextWakeDelayMs: number | null; readonly settled: boolean }
+  | {
+      readonly kind: 'ran';
+      readonly watchId: number;
+      readonly answer: QueryAnswer;
+      readonly changed: boolean;
+      readonly costMs: number;
+    }
+  | {
+      readonly kind: 'error';
+      readonly watchId: number;
+      readonly error: { readonly code: string; readonly message: string };
+    };
+
+type FastWatchDatabase = EarsDatabase & {
+  drainDueWatch?: (
+    nowMs?: number | undefined | null,
+    elapsedTurnMs?: number | undefined | null,
+    expectedWatchCount?: number | undefined | null,
+  ) => DrainDueWatchResult;
+  rerunStoredWatch?: (
+    watchId: number,
+    nowMs?: number | undefined | null,
+    costMs?: number | undefined | null,
+  ) => { readonly answer: QueryAnswer; readonly changed: boolean };
+};
+
+function hasDirectNativeWatchMethods(db: EarsDatabase): boolean {
+  const proto = Object.getPrototypeOf(db) as Record<string, unknown> | null;
+  if (proto === null) return false;
+  const rec = db as unknown as Record<string, unknown>;
+  return (
+    rec['rerunWatch'] === proto['rerunWatch'] &&
+    rec['nextDueWatch'] === proto['nextDueWatch'] &&
+    rec['tickWatches'] === proto['tickWatches'] &&
+    rec['beginWatchRun'] === proto['beginWatchRun'] &&
+    rec['abortWatchRun'] === proto['abortWatchRun']
+  );
+}
+
 export class WatchPump implements WatchController {
   readonly #db: EarsDatabase;
   readonly #clock: EarsClock | AfterClock;
@@ -854,10 +896,92 @@ export class WatchPump implements WatchController {
           break;
         }
         let watchId: number | undefined;
+        const fastDb = this.#db as FastWatchDatabase;
+        const directNative = hasDirectNativeWatchMethods(this.#db);
+
+        // Single-crossing native fast path (`drainDueWatch`): claims & runs the next due watch
+        // using its stored compiled spec in ONE N-API call (down from 3 crossings + JS QuerySpec re-parse).
+        let useOwnerFiltered = this.#hasBlockedEntries(nowMs, failedThisTurn);
+        if (
+          !useOwnerFiltered &&
+          directNative &&
+          this.#observer === undefined &&
+          typeof fastDb.drainDueWatch === 'function'
+        ) {
+          let drained: DrainDueWatchResult;
+          try {
+            drained = fastDb.drainDueWatch(nowMs, elapsedTurnMs, this.#entries.size);
+          } catch (drainErr) {
+            if (!this.#handlePumpReadError(drainErr)) {
+              nextWakeDelayMs =
+                nextWakeDelayMs === undefined
+                  ? INITIAL_TRANSIENT_BACKOFF_MS
+                  : Math.min(nextWakeDelayMs, INITIAL_TRANSIENT_BACKOFF_MS);
+            }
+            break;
+          }
+          if (drained.kind === 'idle') {
+            nextWakeDelayMs = drained.nextWakeDelayMs ?? undefined;
+            break;
+          }
+          if (drained.kind === 'ran') {
+            const fastEntry = this.#entries.get(drained.watchId);
+            if (!fastEntry || !fastEntry.active) {
+              continue;
+            }
+            let runEnd = nowMs;
+            try {
+              runEnd = this.#nowMs();
+            } catch {
+              // Keep `nowMs` if custom clock throws.
+            }
+            fastEntry.lastCostMs = Math.max(1, drained.costMs, runEnd - nowMs);
+            fastEntry.backoffMs = 0;
+            fastEntry.backoffUntilMs = 0;
+            ran++;
+            if (drained.changed) {
+              try {
+                fastEntry.deliver(drained.answer);
+              } catch (callbackErr) {
+                this.#reportError(fastEntry, toEarsError(callbackErr), true);
+              }
+            }
+            continue;
+          }
+          if (drained.kind === 'error') {
+            const fastEntry = this.#entries.get(drained.watchId);
+            if (!fastEntry || !fastEntry.active) {
+              // Never unregister or fail-stop a watch we do not own (shared-DB race).
+              this.#safeAbortWatchRun(drained.watchId, nowMs);
+              continue;
+            }
+            const earsErr = new EarsError(
+              drained.error.code as ConstructorParameters<typeof EarsError>[0],
+              drained.error.message,
+            );
+            failedThisTurn.add(drained.watchId);
+            const policy = WATCH_ERROR_POLICY[earsErr.code];
+            if (policy === 'fatal_handle' || earsErr.code === 'CLOSED') {
+              this.#failStopHandle(earsErr, fastEntry);
+              break;
+            }
+            if (policy === 'permanent_watch') {
+              this.#unregister(drained.watchId);
+            } else {
+              this.#safeAbortWatchRun(drained.watchId, nowMs);
+              this.#applyTransientBackoff(fastEntry, nowMs, failedThisTurn);
+              sawBackoff = true;
+            }
+            this.#reportError(fastEntry, earsErr, true);
+            if (this.#allDueBlocked(nowMs, failedThisTurn)) break;
+            continue;
+          }
+          // `drained.kind === 'ownerFilter'`: shared DB handle -> fall into owner-filtered path below.
+          useOwnerFiltered = true;
+        }
 
         // Peek read-only via `tickWatches` when needed to detect sibling engines' watches on a shared
         // `EarsDatabase` handle so we NEVER claim, abort, or unregister another engine's watches!
-        let useOwnerFiltered = this.#hasBlockedEntries(nowMs, failedThisTurn);
         let peekedTick: ReturnType<EarsDatabase['tickWatches']> | undefined;
         if (!useOwnerFiltered) {
           try {
@@ -993,7 +1117,10 @@ export class WatchPump implements WatchController {
             continue;
           }
           try {
-            rerun = this.#db.rerunWatch(entry.id, entry.spec, nowMs, entry.lastCostMs);
+            rerun =
+              directNative && typeof fastDb.rerunStoredWatch === 'function'
+                ? fastDb.rerunStoredWatch(entry.id, nowMs, entry.lastCostMs)
+                : this.#db.rerunWatch(entry.id, entry.spec, nowMs, entry.lastCostMs);
             needsAbort = false;
           } catch (rerunErr) {
             const earsErr = toEarsError(rerunErr);

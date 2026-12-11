@@ -164,6 +164,70 @@ fn strict_raw_str(raw_env: napi::sys::napi_env, raw_val: napi::sys::napi_value) 
     String::from_utf16(&buf[..written]).map_err(|_| bad_arg("string argument contains an unpaired UTF-16 surrogate"))
 }
 
+thread_local! {
+    /// Per-env cached `napi_ref` to `globalThis.Object.prototype` so `is_plain_js_object` avoids
+    /// `napi_get_global` + 2 named property lookups on every object. Cleaned up automatically by
+    /// `napi_add_env_cleanup_hook` when each N-API env exits.
+    static ENV_OBJECT_PROTO_REFS: std::cell::RefCell<std::collections::HashMap<usize, napi::sys::napi_ref>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+unsafe extern "C" fn cleanup_object_proto_ref(arg: *mut std::ffi::c_void) {
+    let raw_env = arg as napi::sys::napi_env;
+    let key = raw_env as usize;
+    let removed = ENV_OBJECT_PROTO_REFS
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut m| m.remove(&key)))
+        .ok()
+        .flatten();
+    if let Some(proto_ref) = removed {
+        // SAFETY: `raw_env` is still alive during env cleanup hook execution and `proto_ref` was created on `raw_env`.
+        let _ = unsafe { napi::sys::napi_delete_reference(raw_env, proto_ref) };
+    }
+}
+
+fn cached_object_prototype(raw_env: napi::sys::napi_env) -> Option<napi::sys::napi_value> {
+    let key = raw_env as usize;
+    let cached_ref = ENV_OBJECT_PROTO_REFS.with(|cell| cell.borrow().get(&key).copied());
+    if let Some(proto_ref) = cached_ref {
+        let mut obj_proto = std::ptr::null_mut();
+        // SAFETY: `proto_ref` is a valid strong ref created on `raw_env` and unregistered on env teardown.
+        let st = unsafe { napi::sys::napi_get_reference_value(raw_env, proto_ref, &mut obj_proto) };
+        if st == napi::sys::Status::napi_ok && !obj_proto.is_null() {
+            return Some(obj_proto);
+        }
+        clear_pending_exception(raw_env);
+        return None;
+    }
+    let mut global = std::ptr::null_mut();
+    let mut obj_ctor = std::ptr::null_mut();
+    let mut obj_proto = std::ptr::null_mut();
+    if unsafe { napi::sys::napi_get_global(raw_env, &mut global) } == napi::sys::Status::napi_ok
+        && unsafe { napi::sys::napi_get_named_property(raw_env, global, c"Object".as_ptr(), &mut obj_ctor) }
+            == napi::sys::Status::napi_ok
+        && unsafe { napi::sys::napi_get_named_property(raw_env, obj_ctor, c"prototype".as_ptr(), &mut obj_proto) }
+            == napi::sys::Status::napi_ok
+    {
+        let mut proto_ref = std::ptr::null_mut();
+        if unsafe { napi::sys::napi_create_reference(raw_env, obj_proto, 1, &mut proto_ref) }
+            == napi::sys::Status::napi_ok
+        {
+            let hook_st = unsafe {
+                napi::sys::napi_add_env_cleanup_hook(raw_env, Some(cleanup_object_proto_ref), raw_env.cast())
+            };
+            if hook_st == napi::sys::Status::napi_ok {
+                ENV_OBJECT_PROTO_REFS.with(|cell| {
+                    cell.borrow_mut().insert(key, proto_ref);
+                });
+            } else {
+                let _ = unsafe { napi::sys::napi_delete_reference(raw_env, proto_ref) };
+            }
+        }
+        return Some(obj_proto);
+    }
+    clear_pending_exception(raw_env);
+    None
+}
+
 /// Returns `true` iff `raw_val` (already known to be a non-array `napi_object`) is a plain JS object
 /// (`{}` or `Object.create(null)`, including cross-realm plain objects), rejecting built-in and exotic
 /// objects (`Date`, `TypedArray`, `DataView`, `ArrayBuffer`, `Promise`, `RegExp`, `Map`, `Set`, class
@@ -206,26 +270,15 @@ fn is_plain_js_object(raw_env: napi::sys::napi_env, raw_val: napi::sys::napi_val
         return Ok(true);
     }
 
-    // Fast path: `proto === globalThis.Object.prototype`.
-    let mut global = std::ptr::null_mut();
-    let mut obj_ctor = std::ptr::null_mut();
-    let mut obj_proto = std::ptr::null_mut();
-    let st = unsafe { napi::sys::napi_get_global(raw_env, &mut global) };
-    if st == napi::sys::Status::napi_ok {
-        let st2 = unsafe { napi::sys::napi_get_named_property(raw_env, global, c"Object".as_ptr(), &mut obj_ctor) };
-        if st2 == napi::sys::Status::napi_ok {
-            let st3 =
-                unsafe { napi::sys::napi_get_named_property(raw_env, obj_ctor, c"prototype".as_ptr(), &mut obj_proto) };
-            if st3 == napi::sys::Status::napi_ok {
-                let mut eq = false;
-                let st4 = unsafe { napi::sys::napi_strict_equals(raw_env, proto, obj_proto, &mut eq) };
-                if st4 == napi::sys::Status::napi_ok && eq {
-                    return Ok(true);
-                }
-            }
+    // Fast path: `proto === globalThis.Object.prototype` (cached per-env via `napi_ref`).
+    if let Some(obj_proto) = cached_object_prototype(raw_env) {
+        let mut eq = false;
+        let st4 = unsafe { napi::sys::napi_strict_equals(raw_env, proto, obj_proto, &mut eq) };
+        if st4 == napi::sys::Status::napi_ok && eq {
+            return Ok(true);
         }
+        clear_pending_exception(raw_env);
     }
-    clear_pending_exception(raw_env);
 
     // Cross-realm plain object: its prototype is another realm's `Object.prototype` whose own
     // `[[Prototype]]` is `null` and which has own `hasOwnProperty`.
@@ -1352,24 +1405,130 @@ fn raw_arr<T>(
     Ok(out)
 }
 
+/// Per-response interned V8 property keys allocated in the outer N-API handle scope so every row
+/// in a `Rows` / `Hits` response reuses the exact same V8 key handles (zero per-row key allocations).
+struct RowKeyInterner<'a> {
+    k_id: napi::sys::napi_value,
+    k_type_name: napi::sys::napi_value,
+    k_trashed: napi::sys::napi_value,
+    k_fields: napi::sys::napi_value,
+    field_keys: std::collections::HashMap<&'a str, napi::sys::napi_value>,
+}
+
+impl<'a> RowKeyInterner<'a> {
+    /// Caps outer-scope interned field-name handles so wide `additional_fields: true` datasets never
+    /// bloat the outer V8 handle scope; excess dynamic keys fall back to chunk-scoped `set_own_prop_utf8`.
+    const MAX_INTERNED_FIELD_KEYS: usize = 256;
+
+    fn from_rows(raw_env: napi::sys::napi_env, rows: impl Iterator<Item = &'a CanonicalRow>) -> napi::Result<Self> {
+        let k_id = raw_utf8_str(raw_env, "id")?;
+        let k_type_name = raw_utf8_str(raw_env, "typeName")?;
+        let k_trashed = raw_utf8_str(raw_env, "trashed")?;
+        let k_fields = raw_utf8_str(raw_env, "fields")?;
+        let mut field_keys: std::collections::HashMap<&'a str, napi::sys::napi_value> =
+            std::collections::HashMap::new();
+        'outer: for r in rows {
+            for k in r.fields.keys() {
+                let ks = k.as_str();
+                if ks != "__proto__" && !field_keys.contains_key(ks) {
+                    if field_keys.len() >= Self::MAX_INTERNED_FIELD_KEYS {
+                        break 'outer;
+                    }
+                    field_keys.insert(ks, raw_utf8_str(raw_env, ks)?);
+                }
+            }
+        }
+        Ok(Self { k_id, k_type_name, k_trashed, k_fields, field_keys })
+    }
+}
+
+#[inline]
+fn set_prop_interned(
+    raw_env: napi::sys::napi_env,
+    obj: napi::sys::napi_value,
+    key: napi::sys::napi_value,
+    val: napi::sys::napi_value,
+) -> napi::Result<()> {
+    let st = unsafe { napi::sys::napi_set_property(raw_env, obj, key, val) };
+    if st != napi::sys::Status::napi_ok {
+        clear_pending_exception(raw_env);
+        return Err(napi::Error::from_reason("failed to set JS object property"));
+    }
+    Ok(())
+}
+
+/// Rows with at most this many fields skip an inner `RawHandleScope` (safe inside `raw_arr`'s
+/// chunked scope while keeping worst-case handles per chunk tightly bounded).
+const INLINE_ROW_SCOPE_THRESHOLD: usize = 64;
+
+fn canonical_row_to_raw_interned(
+    raw_env: napi::sys::napi_env,
+    row: &CanonicalRow,
+    keys: &RowKeyInterner<'_>,
+) -> napi::Result<napi::sys::napi_value> {
+    let obj = raw_obj(raw_env)?;
+    set_prop_interned(raw_env, obj, keys.k_id, raw_utf8_str(raw_env, &row.id)?)?;
+    set_prop_interned(raw_env, obj, keys.k_type_name, raw_utf8_str(raw_env, &row.type_name)?)?;
+    set_prop_interned(raw_env, obj, keys.k_trashed, raw_bool(raw_env, row.trashed)?)?;
+    let fields_obj = raw_obj(raw_env)?;
+    if row.fields.len() <= INLINE_ROW_SCOPE_THRESHOLD {
+        for (k, v) in &row.fields {
+            let val = canonical_value_to_raw(raw_env, v, 0)?;
+            if let Some(&kv) = keys.field_keys.get(k.as_str()) {
+                set_prop_interned(raw_env, fields_obj, kv, val)?;
+            } else {
+                set_own_prop_utf8(raw_env, fields_obj, k, val)?;
+            }
+        }
+    } else {
+        let mut iter = row.fields.iter();
+        loop {
+            let _scope = RawHandleScope::open(raw_env)
+                .map_err(|_| napi::Error::from_reason("failed to open N-API handle scope"))?;
+            let mut processed = 0usize;
+            for (k, v) in iter.by_ref().take(HANDLE_SCOPE_CHUNK) {
+                processed += 1;
+                let val = canonical_value_to_raw(raw_env, v, 0)?;
+                if let Some(&kv) = keys.field_keys.get(k.as_str()) {
+                    set_prop_interned(raw_env, fields_obj, kv, val)?;
+                } else {
+                    set_own_prop_utf8(raw_env, fields_obj, k, val)?;
+                }
+            }
+            if processed < HANDLE_SCOPE_CHUNK {
+                break;
+            }
+        }
+    }
+    set_prop_interned(raw_env, obj, keys.k_fields, fields_obj)?;
+    Ok(obj)
+}
+
 fn canonical_row_to_raw(raw_env: napi::sys::napi_env, row: &CanonicalRow) -> napi::Result<napi::sys::napi_value> {
     let obj = raw_obj(raw_env)?;
     set_own_prop_utf8(raw_env, obj, "id", raw_utf8_str(raw_env, &row.id)?)?;
     set_own_prop_utf8(raw_env, obj, "typeName", raw_utf8_str(raw_env, &row.type_name)?)?;
     set_own_prop_utf8(raw_env, obj, "trashed", raw_bool(raw_env, row.trashed)?)?;
     let fields_obj = raw_obj(raw_env)?;
-    let mut iter = row.fields.iter();
-    loop {
-        let _scope =
-            RawHandleScope::open(raw_env).map_err(|_| napi::Error::from_reason("failed to open N-API handle scope"))?;
-        let mut processed = 0usize;
-        for (k, v) in iter.by_ref().take(HANDLE_SCOPE_CHUNK) {
-            processed += 1;
+    if row.fields.len() <= INLINE_ROW_SCOPE_THRESHOLD {
+        for (k, v) in &row.fields {
             let val = canonical_value_to_raw(raw_env, v, 0)?;
             set_own_prop_utf8(raw_env, fields_obj, k, val)?;
         }
-        if processed < HANDLE_SCOPE_CHUNK {
-            break;
+    } else {
+        let mut iter = row.fields.iter();
+        loop {
+            let _scope = RawHandleScope::open(raw_env)
+                .map_err(|_| napi::Error::from_reason("failed to open N-API handle scope"))?;
+            let mut processed = 0usize;
+            for (k, v) in iter.by_ref().take(HANDLE_SCOPE_CHUNK) {
+                processed += 1;
+                let val = canonical_value_to_raw(raw_env, v, 0)?;
+                set_own_prop_utf8(raw_env, fields_obj, k, val)?;
+            }
+            if processed < HANDLE_SCOPE_CHUNK {
+                break;
+            }
         }
     }
     set_own_prop_utf8(raw_env, obj, "fields", fields_obj)?;
@@ -1427,12 +1586,16 @@ fn canonical_edges_to_js(env: &Env, edges: &[CanonicalRelationRow]) -> Result<Un
         .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))
 }
 
-fn canonical_hit_to_raw(raw_env: napi::sys::napi_env, hit: &CanonicalHit) -> napi::Result<napi::sys::napi_value> {
+fn canonical_hit_to_raw(
+    raw_env: napi::sys::napi_env,
+    hit: &CanonicalHit,
+    row_keys: &RowKeyInterner<'_>,
+) -> napi::Result<napi::sys::napi_value> {
     let obj = raw_obj(raw_env)?;
-    set_own_prop_utf8(raw_env, obj, "id", raw_utf8_str(raw_env, &hit.id)?)?;
+    set_prop_interned(raw_env, obj, row_keys.k_id, raw_utf8_str(raw_env, &hit.id)?)?;
     set_own_prop_utf8(raw_env, obj, "score", raw_f64(raw_env, hit.score)?)?;
     if let Some(ref r) = hit.row {
-        set_own_prop_utf8(raw_env, obj, "row", canonical_row_to_raw(raw_env, r)?)?;
+        set_own_prop_utf8(raw_env, obj, "row", canonical_row_to_raw_interned(raw_env, r, row_keys)?)?;
     }
     if let Some(ref hl) = hit.highlights {
         let hl_obj = raw_obj(raw_env)?;
@@ -1473,11 +1636,23 @@ pub(crate) fn canonical_answer_to_js(env: &Env, ans: &CanonicalQueryAnswer) -> n
         }
         CanonicalQueryAnswerBody::Rows { rows } => {
             set_own_prop_utf8(raw_env, obj, "kind", raw_utf8_str(raw_env, "rows")?)?;
-            set_own_prop_utf8(raw_env, obj, "rows", raw_arr(raw_env, rows, canonical_row_to_raw)?)?;
+            let row_keys = RowKeyInterner::from_rows(raw_env, rows.iter())?;
+            set_own_prop_utf8(
+                raw_env,
+                obj,
+                "rows",
+                raw_arr(raw_env, rows, |e, r| canonical_row_to_raw_interned(e, r, &row_keys))?,
+            )?;
         }
         CanonicalQueryAnswerBody::Hits { hits } => {
             set_own_prop_utf8(raw_env, obj, "kind", raw_utf8_str(raw_env, "hits")?)?;
-            set_own_prop_utf8(raw_env, obj, "hits", raw_arr(raw_env, hits, canonical_hit_to_raw)?)?;
+            let row_keys = RowKeyInterner::from_rows(raw_env, hits.iter().filter_map(|h| h.row.as_deref()))?;
+            set_own_prop_utf8(
+                raw_env,
+                obj,
+                "hits",
+                raw_arr(raw_env, hits, |e, h| canonical_hit_to_raw(e, h, &row_keys))?,
+            )?;
         }
         CanonicalQueryAnswerBody::Count { count } => {
             set_own_prop_utf8(raw_env, obj, "kind", raw_utf8_str(raw_env, "count")?)?;
@@ -1585,7 +1760,13 @@ pub(crate) fn canonical_answer_to_js(env: &Env, ans: &CanonicalQueryAnswer) -> n
         }
         CanonicalQueryAnswerBody::GraphPpr { scores, converged, iterations } => {
             set_own_prop_utf8(raw_env, obj, "kind", raw_utf8_str(raw_env, "graphPpr")?)?;
-            set_own_prop_utf8(raw_env, obj, "scores", raw_arr(raw_env, scores, canonical_hit_to_raw)?)?;
+            let row_keys = RowKeyInterner::from_rows(raw_env, scores.iter().filter_map(|h| h.row.as_deref()))?;
+            set_own_prop_utf8(
+                raw_env,
+                obj,
+                "scores",
+                raw_arr(raw_env, scores, |e, h| canonical_hit_to_raw(e, h, &row_keys))?,
+            )?;
             set_own_prop_utf8(raw_env, obj, "converged", raw_bool(raw_env, *converged)?)?;
             set_own_prop_utf8(raw_env, obj, "iterations", raw_u64(raw_env, u64::from(*iterations))?)?;
         }
@@ -3022,6 +3203,112 @@ impl Database {
         })
     }
 
+    /// Reruns a registered watch using its stored canonical query spec (zero JS QuerySpec re-parse).
+    #[napi]
+    pub fn rerun_stored_watch(
+        &self,
+        env: Env,
+        watch_id: f64,
+        now_ms: Option<f64>,
+        cost_ms: Option<f64>,
+    ) -> Result<WatchRerun, Code> {
+        self.health.guarded("Database.rerunStoredWatch", || {
+            self.forbid_inside_read_view("rerunStoredWatch")?;
+            let id = WatchId(whole("watchId", Some(watch_id), 1.0)?.expect("present"));
+            let now = whole("nowMs", now_ms, 0.0)?.unwrap_or_else(now_unix_ms);
+            let cost = whole("costMs", cost_ms, 0.0)?.unwrap_or(1);
+            let (ans, changed) = self.inner.rerun_registered_watch(id, now, cost).map_err(to_js)?;
+            let answer = canonical_answer_to_js_code(&env, &ans)?;
+            Ok(WatchRerun { answer, changed })
+        })
+    }
+
+    /// Single-crossing watch drain: claims the next due watch and executes its stored query in one
+    /// N-API call when `expectedWatchCount` matches the database's active watch count.
+    #[napi(
+        ts_return_type = "{ kind: 'ownerFilter' } | { kind: 'idle'; nextWakeDelayMs: number | null; settled: boolean } | { kind: 'ran'; watchId: number; answer: QueryAnswer; changed: boolean; costMs: number } | { kind: 'error'; watchId: number; error: { code: string; message: string } }"
+    )]
+    pub fn drain_due_watch(
+        &self,
+        env: Env,
+        now_ms: Option<f64>,
+        elapsed_turn_ms: Option<f64>,
+        expected_watch_count: Option<f64>,
+    ) -> Result<Unknown<'static>, Code> {
+        self.health.guarded("Database.drainDueWatch", || {
+            self.forbid_inside_read_view("drainDueWatch")?;
+            let now = whole("nowMs", now_ms, 0.0)?.unwrap_or_else(now_unix_ms);
+            let elapsed = whole("elapsedTurnMs", elapsed_turn_ms, 0.0)?.unwrap_or(0);
+            let expected = whole("expectedWatchCount", expected_watch_count, 0.0)?.map(|n| n as usize);
+            let raw_env = env.raw();
+            let obj = raw_obj(raw_env).map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?;
+            let set_raw = |k: &str, v: napi::sys::napi_value| -> Result<(), Code> {
+                set_own_prop_utf8(raw_env, obj, k, v)
+                    .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))
+            };
+            let str_raw = |s: &str| -> Result<napi::sys::napi_value, Code> {
+                raw_utf8_str(raw_env, s).map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))
+            };
+            match self.inner.drain_due_watch(now, elapsed, expected) {
+                elmdb::DrainDueWatch::NeedsOwnerFilter => {
+                    set_raw("kind", str_raw("ownerFilter")?)?;
+                }
+                elmdb::DrainDueWatch::Idle { next_wake_delay_ms, settled } => {
+                    set_raw("kind", str_raw("idle")?)?;
+                    let delay_val = match next_wake_delay_ms {
+                        Some(d) => raw_f64(raw_env, d as f64)
+                            .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?,
+                        None => raw_null(raw_env)
+                            .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?,
+                    };
+                    set_raw("nextWakeDelayMs", delay_val)?;
+                    set_raw(
+                        "settled",
+                        raw_bool(raw_env, settled)
+                            .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?,
+                    )?;
+                }
+                elmdb::DrainDueWatch::Ran { watch_id, answer, changed, cost_ms } => {
+                    set_raw("kind", str_raw("ran")?)?;
+                    set_raw(
+                        "watchId",
+                        raw_f64(raw_env, watch_id.0 as f64)
+                            .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?,
+                    )?;
+                    let ans_js = canonical_answer_to_js_code(&env, &answer)?;
+                    set_raw("answer", ans_js.raw())?;
+                    set_raw(
+                        "changed",
+                        raw_bool(raw_env, changed)
+                            .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?,
+                    )?;
+                    set_raw(
+                        "costMs",
+                        raw_f64(raw_env, cost_ms as f64)
+                            .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?,
+                    )?;
+                }
+                elmdb::DrainDueWatch::WatchError { watch_id, error } => {
+                    set_raw("kind", str_raw("error")?)?;
+                    set_raw(
+                        "watchId",
+                        raw_f64(raw_env, watch_id.0 as f64)
+                            .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?,
+                    )?;
+                    let err_obj =
+                        raw_obj(raw_env).map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?;
+                    set_own_prop_utf8(raw_env, err_obj, "code", str_raw(error.code.as_str())?)
+                        .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?;
+                    set_own_prop_utf8(raw_env, err_obj, "message", str_raw(&error.message)?)
+                        .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))?;
+                    set_raw("error", err_obj)?;
+                }
+            }
+            unsafe { Unknown::from_napi_value(raw_env, obj) }
+                .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))
+        })
+    }
+
     #[napi]
     pub fn unregister_watch(&self, watch_id: f64) -> Result<bool, Code> {
         self.health.guarded("Database.unregisterWatch", || {
@@ -3045,12 +3332,18 @@ impl Database {
         self.health.guarded("Database.tickWatches", || {
             let now = whole("nowMs", now_ms, 0.0)?.unwrap_or_else(now_unix_ms);
             let t = self.inner.tick_watches(now);
-            let wire = elmdb::protocol::WatchTick {
-                due_ids: t.due_ids.into_iter().map(|id| id.0).collect(),
-                next_wake_delay_ms: t.next_wake_delay_ms,
-                settled: t.settled,
+            let raw_env = env.raw();
+            let map_e = |e: napi::Error| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason);
+            let obj = raw_obj(raw_env).map_err(map_e)?;
+            let due_arr = raw_arr(raw_env, &t.due_ids, |e, id| raw_f64(e, id.0 as f64)).map_err(map_e)?;
+            set_own_prop_utf8(raw_env, obj, "dueIds", due_arr).map_err(map_e)?;
+            let delay_val = match t.next_wake_delay_ms {
+                Some(d) => raw_f64(raw_env, d as f64).map_err(map_e)?,
+                None => raw_null(raw_env).map_err(map_e)?,
             };
-            to_js_json(&env, &wire)
+            set_own_prop_utf8(raw_env, obj, "nextWakeDelayMs", delay_val).map_err(map_e)?;
+            set_own_prop_utf8(raw_env, obj, "settled", raw_bool(raw_env, t.settled).map_err(map_e)?).map_err(map_e)?;
+            unsafe { Unknown::from_napi_value(raw_env, obj) }.map_err(map_e)
         })
     }
 
@@ -3407,14 +3700,23 @@ impl Database {
                     deferred.resolve(move |env| match res {
                         Ok(WaitDurableOutcome::Durable { durable_seq }) => match seq_to_js_safe(durable_seq) {
                             Ok(safe) => {
-                                json_value_to_js(&env, serde_json::json!({ "state": "durable", "durableSeq": safe }))
+                                let raw_env = env.raw();
+                                let obj = raw_obj(raw_env)?;
+                                set_own_prop_utf8(raw_env, obj, "state", raw_utf8_str(raw_env, "durable")?)?;
+                                set_own_prop_utf8(raw_env, obj, "durableSeq", raw_u64(raw_env, safe)?)?;
+                                unsafe { Unknown::from_napi_value(raw_env, obj) }
                             }
                             Err(hw_err) => {
                                 let err = elmdb::hardwood_error_to_elmdb(hw_err);
                                 Err(napi::Error::from(JsError::from(to_js(err)).into_unknown(env)))
                             }
                         },
-                        Ok(WaitDurableOutcome::Lost) => json_value_to_js(&env, serde_json::json!({ "state": "lost" })),
+                        Ok(WaitDurableOutcome::Lost) => {
+                            let raw_env = env.raw();
+                            let obj = raw_obj(raw_env)?;
+                            set_own_prop_utf8(raw_env, obj, "state", raw_utf8_str(raw_env, "lost")?)?;
+                            unsafe { Unknown::from_napi_value(raw_env, obj) }
+                        }
                         Err(hw_err) => {
                             let err = elmdb::hardwood_error_to_elmdb(hw_err);
                             Err(napi::Error::from(JsError::from(to_js(err)).into_unknown(env)))
@@ -3516,20 +3818,41 @@ impl Database {
             let next_seq_u =
                 seq_to_js_safe(page.next.sequence).map_err(|e| to_js(elmdb::hardwood_error_to_elmdb(e)))?;
             let next_seq = js_safe_seq_f64(next_seq_u).map_err(to_js)?;
-            let mut next_obj = serde_json::Map::new();
-            next_obj.insert("sequence".to_owned(), serde_json::json!(next_seq));
-            if let Some(k) = page.next.key {
-                next_obj.insert("key".to_owned(), serde_json::Value::String(k));
+            let raw_env = env.raw();
+            let map_e = |e: napi::Error| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason);
+            let next_obj = raw_obj(raw_env).map_err(map_e)?;
+            set_own_prop_utf8(raw_env, next_obj, "sequence", raw_f64(raw_env, next_seq).map_err(map_e)?)
+                .map_err(map_e)?;
+            if let Some(ref k) = page.next.key {
+                set_own_prop_utf8(raw_env, next_obj, "key", raw_utf8_str(raw_env, k).map_err(map_e)?).map_err(map_e)?;
             }
-            let out = serde_json::json!({
-                "ids": page.ids,
-                "sequences": seqs,
-                "destroyed": page.destroyed,
-                "done": page.done,
-                "next": serde_json::Value::Object(next_obj),
-                "complete": page.complete,
-            });
-            to_js_json(&env, &out)
+            let out = raw_obj(raw_env).map_err(map_e)?;
+            set_own_prop_utf8(
+                raw_env,
+                out,
+                "ids",
+                raw_arr(raw_env, &page.ids, |e, s| raw_utf8_str(e, s)).map_err(map_e)?,
+            )
+            .map_err(map_e)?;
+            set_own_prop_utf8(
+                raw_env,
+                out,
+                "sequences",
+                raw_arr(raw_env, &seqs, |e, &f| raw_f64(e, f)).map_err(map_e)?,
+            )
+            .map_err(map_e)?;
+            set_own_prop_utf8(
+                raw_env,
+                out,
+                "destroyed",
+                raw_arr(raw_env, &page.destroyed, |e, s| raw_utf8_str(e, s)).map_err(map_e)?,
+            )
+            .map_err(map_e)?;
+            set_own_prop_utf8(raw_env, out, "done", raw_bool(raw_env, page.done).map_err(map_e)?).map_err(map_e)?;
+            set_own_prop_utf8(raw_env, out, "next", next_obj).map_err(map_e)?;
+            set_own_prop_utf8(raw_env, out, "complete", raw_bool(raw_env, page.complete).map_err(map_e)?)
+                .map_err(map_e)?;
+            unsafe { Unknown::from_napi_value(raw_env, out) }.map_err(map_e)
         })
     }
 
@@ -3547,11 +3870,14 @@ impl Database {
                 Some(res) => res.map_err(to_js)?,
                 None => self.inner.read_cursor(&name).map_err(to_js)?,
             };
+            let raw_env = env.raw();
+            let map_e = |e: napi::Error| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason);
             let Some(cur) = cur_opt else {
-                return to_js_json(&env, &serde_json::Value::Null);
+                let n = raw_null(raw_env).map_err(map_e)?;
+                return unsafe { Unknown::from_napi_value(raw_env, n) }.map_err(map_e);
             };
-            let val = serialize_stored_cursor(&cur)?;
-            to_js_json(&env, &val)
+            let raw = stored_cursor_to_raw(raw_env, &cur)?;
+            unsafe { Unknown::from_napi_value(raw_env, raw) }.map_err(map_e)
         })
     }
 
@@ -3592,8 +3918,10 @@ impl Database {
             let spec_val = js_to_strict_json(env.raw(), spec.raw(), 0, &mut budget)?;
             let parsed = parse_cursor_advance_spec(&spec_val)?;
             let stored = self.inner.advance_cursor(&name, expected.as_ref(), &parsed).map_err(to_js)?;
-            let out = serialize_stored_cursor(&stored)?;
-            to_js_json(&env, &out)
+            let raw_env = env.raw();
+            let raw = stored_cursor_to_raw(raw_env, &stored)?;
+            unsafe { Unknown::from_napi_value(raw_env, raw) }
+                .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason))
         })
     }
 
@@ -3719,25 +4047,33 @@ fn parse_cursor_advance_spec(val: &serde_json::Value) -> Result<CursorAdvanceSpe
     Ok(CursorAdvanceSpec { position, pass, version })
 }
 
-fn serialize_stored_cursor(cur: &StoredCursorValue) -> Result<serde_json::Value, Code> {
+fn stored_cursor_to_raw(raw_env: napi::sys::napi_env, cur: &StoredCursorValue) -> Result<napi::sys::napi_value, Code> {
     let pos_seq_u = seq_to_js_safe(cur.position.sequence).map_err(|e| to_js(elmdb::hardwood_error_to_elmdb(e)))?;
     let pos_seq = js_safe_seq_f64(pos_seq_u).map_err(to_js)?;
     let pin_u = seq_to_js_safe(cur.native_pin).map_err(|e| to_js(elmdb::hardwood_error_to_elmdb(e)))?;
     let pin = js_safe_seq_f64(pin_u).map_err(to_js)?;
     let rev = js_safe_seq_f64(cur.rev).map_err(to_js)?;
-    let mut pos_obj = serde_json::Map::new();
-    pos_obj.insert("sequence".to_owned(), serde_json::json!(pos_seq));
+    let pass_f = match cur.pass {
+        Some(p) => {
+            let p_u = seq_to_js_safe(p).map_err(|e| to_js(elmdb::hardwood_error_to_elmdb(e)))?;
+            Some(js_safe_seq_f64(p_u).map_err(to_js)?)
+        }
+        None => None,
+    };
+    let map_e = |e: napi::Error| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason);
+    let pos_obj = raw_obj(raw_env).map_err(map_e)?;
+    set_own_prop_utf8(raw_env, pos_obj, "sequence", raw_f64(raw_env, pos_seq).map_err(map_e)?).map_err(map_e)?;
     if let Some(ref k) = cur.position.key {
-        pos_obj.insert("key".to_owned(), serde_json::Value::String(k.clone()));
+        set_own_prop_utf8(raw_env, pos_obj, "key", raw_utf8_str(raw_env, k).map_err(map_e)?).map_err(map_e)?;
     }
-    let mut out = serde_json::Map::new();
-    out.insert("position".to_owned(), serde_json::Value::Object(pos_obj));
-    if let Some(p) = cur.pass {
-        let p_u = seq_to_js_safe(p).map_err(|e| to_js(elmdb::hardwood_error_to_elmdb(e)))?;
-        out.insert("pass".to_owned(), serde_json::json!(js_safe_seq_f64(p_u).map_err(to_js)?));
+    let out = raw_obj(raw_env).map_err(map_e)?;
+    set_own_prop_utf8(raw_env, out, "position", pos_obj).map_err(map_e)?;
+    if let Some(pf) = pass_f {
+        set_own_prop_utf8(raw_env, out, "pass", raw_f64(raw_env, pf).map_err(map_e)?).map_err(map_e)?;
     }
-    out.insert("version".to_owned(), serde_json::json!(cur.version));
-    out.insert("nativePin".to_owned(), serde_json::json!(pin));
-    out.insert("rev".to_owned(), serde_json::json!(rev));
-    Ok(serde_json::Value::Object(out))
+    set_own_prop_utf8(raw_env, out, "version", raw_u64(raw_env, u64::from(cur.version)).map_err(map_e)?)
+        .map_err(map_e)?;
+    set_own_prop_utf8(raw_env, out, "nativePin", raw_f64(raw_env, pin).map_err(map_e)?).map_err(map_e)?;
+    set_own_prop_utf8(raw_env, out, "rev", raw_f64(raw_env, rev).map_err(map_e)?).map_err(map_e)?;
+    Ok(out)
 }

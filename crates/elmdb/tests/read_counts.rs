@@ -16,8 +16,8 @@
 use std::sync::Mutex;
 
 use elmdb::{
-    CanonicalValue, Database, ExecBudgets, OpenOptions, QueryAnswerBody, QuerySpec, Schema, TransactOptions,
-    WatchPolicy, WireOp,
+    CanonicalValue, Database, DrainDueWatch, ExecBudgets, OpenOptions, QueryAnswerBody, QuerySpec, Schema,
+    TransactOptions, WatchPolicy, WireOp,
 };
 use elmdb_hardwood::op_counts::{OpCounts, measure};
 use serde_json::json;
@@ -1912,4 +1912,282 @@ fn stage3a_read_write_floor_count_assertions() {
     }
 
     db.close().expect("close");
+}
+
+/// Stage 3B deterministic operation-count assertions:
+/// - 2-seek O(log N) covering `MinMax` on homogeneous typed `Value` index (0 entity_gets, <= 8 scan_rows).
+/// - `TAG_WITHOUT` `IsNull` / `Eq(Null)` pushdown (`count()` does 0 entity_gets; `ids()` reads only null rows).
+/// - Streaming `TypesMerge` `Exists` & `LIMIT 2` early stop across 2 large types.
+/// - Exact Tier-2 watch interval: mutations outside a `Range` invalidate 0 watches.
+/// - Short single-col `Eq` skips `TAG_LONG` completely even when long (>448 B) strings exist.
+/// - Projected `Rows` and `materialize_hits` (`Hits`) fetches skip untouched 12 KiB blobs (`blob_gets == 0`).
+/// - Single-crossing `Database::drain_due_watch` (`Idle`, `Ran`, `NeedsOwnerFilter`, `WatchError`).
+#[test]
+fn stage3b_query_check_cache_napi_count_assertions() {
+    let _serial = COUNT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(dir.path(), OpenOptions::default()).expect("open");
+    let schema: Schema = serde_json::from_value(json!({
+        "types": {
+            "Metric": {
+                "fields": {
+                    "score": { "type": "integer", "optional": true, "nullable": true },
+                    "tag": { "type": "string", "optional": true, "nullable": true },
+                    "blob": { "type": "string", "optional": true }
+                },
+                "indexes": {
+                    "by_score": { "kind": "value", "fields": ["score"] },
+                    "by_tag": { "kind": "value", "fields": ["tag"] },
+                    "by_tag_score": { "kind": "value", "fields": ["tag", "score"] }
+                }
+            },
+            "Alpha": {
+                "fields": { "name": { "type": "string" } }
+            },
+            "Beta": {
+                "fields": { "name": { "type": "string" } }
+            }
+        }
+    }))
+    .expect("schema");
+    db.set_schema(&schema).expect("set_schema");
+
+    // Seed 200 Metrics (5 with null score, 195 with score 10..204, 1 with >448 B tag forcing TAG_LONG, plus 12 KiB blobs),
+    // and 150 Alpha + 150 Beta rows.
+    let big_blob = "X".repeat(12 * 1024);
+    let long_tag = format!("long-{}", "z".repeat(460));
+    let mut ops = Vec::with_capacity(500);
+    for i in 0..200i64 {
+        let mut fields = vec![("blob".into(), CanonicalValue::String(big_blob.clone()))];
+        if i < 5 {
+            fields.push(("score".into(), CanonicalValue::Null));
+            fields.push(("tag".into(), CanonicalValue::String("null-bucket".into())));
+        } else {
+            fields.push(("score".into(), CanonicalValue::Int(i + 5)));
+            let tag = if i == 199 {
+                long_tag.clone()
+            } else if i % 20 == 0 {
+                "alpha-hit".into()
+            } else {
+                format!("group-{:03}", i % 50)
+            };
+            fields.push(("tag".into(), CanonicalValue::String(tag)));
+        }
+        ops.push(WireOp::Create { type_name: "Metric".into(), external_id: Some(format!("m-{i:03}")), fields });
+    }
+    for i in 0..150 {
+        ops.push(WireOp::Create {
+            type_name: "Alpha".into(),
+            external_id: Some(format!("a-{i:03}")),
+            fields: vec![("name".into(), CanonicalValue::String(format!("alpha-{i:03}")))],
+        });
+        ops.push(WireOp::Create {
+            type_name: "Beta".into(),
+            external_id: Some(format!("b-{i:03}")),
+            fields: vec![("name".into(), CanonicalValue::String(format!("beta-{i:03}")))],
+        });
+    }
+    db.execute_batch(&ops).expect("seed");
+    let _ = db.get_row("m-000").expect("warm reader");
+
+    // 1. 2-seek O(log N) covering `MinMax` on homogeneous integer `Value` index.
+    let q_minmax = spec(json!({
+        "source": { "kind": "type", "typeName": "Metric" },
+        "steps": [],
+        "terminal": { "kind": "minMax", "field": "score" },
+        "explain": true
+    }));
+    let (ans_mm, c_mm) = measure(|| db.execute_query_spec(&q_minmax, ExecBudgets::default()).expect("minMax"));
+    log_counts("stage3b_covering_minmax_200_rows", c_mm);
+    assert_eq!(
+        ans_mm.body,
+        QueryAnswerBody::MinMax { min: Some(json!(10)), max: Some(json!(204)) },
+        "covering minMax must return exact min/max skipping nulls"
+    );
+    assert!(
+        ans_mm
+            .explain
+            .as_ref()
+            .and_then(|e| e.get("pushed_filters"))
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("CoveringMinMax"))),
+        "expected CoveringMinMax in explain: {:?}",
+        ans_mm.explain
+    );
+    assert_eq!(c_mm.snapshots, 1);
+    assert_eq!(c_mm.actor_hops, 0);
+    assert_eq!(c_mm.entity_gets, 0, "covering minMax must do 0 entity_gets: {c_mm:?}");
+    assert_eq!(c_mm.blob_gets, 0, "covering minMax must do 0 blob_gets: {c_mm:?}");
+    assert!(c_mm.hw_scan_rows <= 8, "covering minMax must do O(log N) boundary seeks (<= 8 rows): {c_mm:?}");
+
+    // 2. `TAG_WITHOUT` `IsNull` and `Eq(Null)` pushdown: scans only 5 null rows (not 200),
+    //    `count()` does 0 entity_gets, and `ids()` reads only the 5 matching rows (not 200)!
+    for (label, expr) in [
+        ("isNull", json!({ "op": "isNull", "field": "score" })),
+        ("eqNull", json!({ "op": "eq", "field": "score", "value": null })),
+    ] {
+        let q_null = spec(json!({
+            "source": { "kind": "type", "typeName": "Metric" },
+            "steps": [{ "kind": "filter", "expr": expr.clone() }],
+            "terminal": { "kind": "ids" }
+        }));
+        let (ans_null, c_null) =
+            measure(|| db.execute_query_spec(&q_null, ExecBudgets::default()).expect("null pushdown"));
+        log_counts(&format!("stage3b_tag_without_{label}_ids"), c_null);
+        let QueryAnswerBody::Ids { ids } = ans_null.body else { panic!("expected Ids") };
+        assert_eq!(ids.len(), 5, "{label} must return exactly 5 null rows");
+        assert!(c_null.entity_gets <= 5, "{label} ids() must touch only matched rows (<= 5): {c_null:?}");
+        assert!(c_null.hw_scan_rows <= 6, "{label} must scan only null rows, not all 200: {c_null:?}");
+
+        let q_null_cnt = spec(json!({
+            "source": { "kind": "type", "typeName": "Metric" },
+            "steps": [{ "kind": "filter", "expr": expr }],
+            "terminal": { "kind": "count" }
+        }));
+        let (ans_cnt, c_cnt) =
+            measure(|| db.execute_query_spec(&q_null_cnt, ExecBudgets::default()).expect("null count"));
+        log_counts(&format!("stage3b_tag_without_{label}_count"), c_cnt);
+        assert_eq!(ans_cnt.body, QueryAnswerBody::Count { count: 5 });
+        assert_eq!(c_cnt.entity_gets, 0, "{label} count() must do 0 entity_gets: {c_cnt:?}");
+        assert!(c_cnt.hw_scan_rows <= 6, "{label} count() must scan only null rows: {c_cnt:?}");
+    }
+
+    // 3. Streaming `TypesMerge`: `Exists` & `LIMIT 2` across 300 rows (150 Alpha + 150 Beta) stop early!
+    let q_types_exists = spec(json!({
+        "source": { "kind": "types", "typeNames": ["Alpha", "Beta"] },
+        "steps": [],
+        "terminal": { "kind": "exists" }
+    }));
+    let (ans_ex, c_ex) =
+        measure(|| db.execute_query_spec(&q_types_exists, ExecBudgets::default()).expect("types exists"));
+    log_counts("stage3b_types_merge_exists", c_ex);
+    assert_eq!(ans_ex.body, QueryAnswerBody::Exists { exists: true });
+    assert_eq!(c_ex.entity_gets, 0, "TypesMerge exists must do 0 entity_gets: {c_ex:?}");
+    assert!(c_ex.hw_scan_rows <= 16, "TypesMerge exists must early-stop: {c_ex:?}");
+
+    let q_types_limit = spec(json!({
+        "source": { "kind": "types", "typeNames": ["Alpha", "Beta"] },
+        "steps": [{ "kind": "orderSlice", "by": "entityKey", "dir": "asc", "limit": 2 }],
+        "terminal": { "kind": "ids" }
+    }));
+    let (ans_lim, c_lim) =
+        measure(|| db.execute_query_spec(&q_types_limit, ExecBudgets::default()).expect("types limit 2"));
+    log_counts("stage3b_types_merge_limit2", c_lim);
+    let QueryAnswerBody::Ids { ids: lim_ids } = ans_lim.body else { panic!("expected Ids") };
+    assert_eq!(lim_ids.len(), 2);
+    assert!(c_lim.hw_scan_rows <= 20, "TypesMerge limit 2 must not scan 300 rows: {c_lim:?}");
+
+    // 4. Short single-col `Eq` skips `TAG_LONG` completely even when long (>448 B) strings exist in `by_tag`.
+    let q_short_eq = spec(json!({
+        "source": { "kind": "type", "typeName": "Metric" },
+        "steps": [{ "kind": "filter", "expr": { "op": "eq", "field": "tag", "value": "alpha-hit" } }],
+        "terminal": { "kind": "ids" }
+    }));
+    let (ans_eq, c_eq) = measure(|| db.execute_query_spec(&q_short_eq, ExecBudgets::default()).expect("short eq"));
+    log_counts("stage3b_short_eq_skips_tag_long", c_eq);
+    let QueryAnswerBody::Ids { ids: eq_ids } = ans_eq.body else { panic!("expected Ids") };
+    assert_eq!(eq_ids.len(), 9);
+    assert_eq!(c_eq.entity_gets, 0, "short Eq ids() must do 0 entity_gets (never touches TAG_LONG row): {c_eq:?}");
+    assert!(c_eq.hw_scans <= 2, "short Eq must do 0 TAG_LONG scans (<= 2 TAG_MAIN chunk calls): {c_eq:?}");
+    assert_eq!(c_eq.hw_scan_rows, 9, "short Eq must visit only the 9 matching TAG_MAIN rows (0 TAG_LONG): {c_eq:?}");
+
+    // 5. Projected `Rows` and `materialize_hits` (`Hits`) fetches (`fields: ["score"]`) skip untouched
+    //    12 KiB spilled `blob` (`blob_gets == 0`).
+    let q_proj = spec(json!({
+        "source": { "kind": "type", "typeName": "Metric" },
+        "steps": [{ "kind": "filter", "expr": { "op": "eq", "field": "tag", "value": "alpha-hit" } }],
+        "terminal": { "kind": "rows", "fields": ["score"] }
+    }));
+    let (ans_proj, c_proj) = measure(|| db.execute_query_spec(&q_proj, ExecBudgets::default()).expect("proj rows"));
+    log_counts("stage3b_projected_rows_skip_12k_blobs", c_proj);
+    let QueryAnswerBody::Rows { rows: proj_rows } = ans_proj.body else { panic!("expected Rows") };
+    assert_eq!(proj_rows.len(), 9);
+    assert_eq!(c_proj.blob_gets, 0, "projected rows omitting blob field must do 0 blob_gets: {c_proj:?}");
+
+    let q_hits_proj = spec(json!({
+        "source": { "kind": "type", "typeName": "Metric" },
+        "steps": [{ "kind": "filter", "expr": { "op": "eq", "field": "tag", "value": "alpha-hit" } }],
+        "terminal": { "kind": "hits", "fields": ["score"], "highlights": false }
+    }));
+    let (ans_hits_proj, c_hits_proj) =
+        measure(|| db.execute_query_spec(&q_hits_proj, ExecBudgets::default()).expect("proj hits"));
+    log_counts("stage3b_materialize_hits_skip_12k_blobs", c_hits_proj);
+    let QueryAnswerBody::Hits { hits: proj_hits } = ans_hits_proj.body else { panic!("expected Hits") };
+    assert_eq!(proj_hits.len(), 9);
+    assert_eq!(c_hits_proj.blob_gets, 0, "projected hits omitting blob field must do 0 blob_gets: {c_hits_proj:?}");
+
+    // 6. Exact Tier-2 watch interval + single-crossing `Database::drain_due_watch`:
+    let q_range_watch = spec(json!({
+        "source": { "kind": "type", "typeName": "Metric" },
+        "steps": [{
+            "kind": "filter",
+            "expr": { "op": "range", "field": "score", "low": [50, true], "high": [60, true] }
+        }],
+        "terminal": { "kind": "count" }
+    }));
+    let policy = WatchPolicy { min_gap_ms: 0, adaptive_multiplier: 0, ..WatchPolicy::default() };
+    let (wid, init_ans) = db.register_query_watch(&q_range_watch, policy, 1000).expect("register range watch");
+    assert_eq!(init_ans.body, QueryAnswerBody::Count { count: 11 });
+
+    // Mutation outside [50, 60] (score = 500): 0 invalidations!
+    db.execute_batch(&[WireOp::Create {
+        type_name: "Metric".into(),
+        external_id: Some("m-out".into()),
+        fields: vec![
+            ("score".into(), CanonicalValue::Int(500)),
+            ("tag".into(), CanonicalValue::String("outside".into())),
+        ],
+    }])
+    .expect("outside mutation");
+    assert!(
+        matches!(db.drain_due_watch(1010, 0, Some(1)), DrainDueWatch::Idle { settled: true, .. }),
+        "mutation outside exact Range interval must leave watch idle & settled"
+    );
+
+    // Mutation inside [50, 60] (score = 55): dirties watch!
+    db.execute_batch(&[WireOp::Create {
+        type_name: "Metric".into(),
+        external_id: Some("m-in".into()),
+        fields: vec![
+            ("score".into(), CanonicalValue::Int(55)),
+            ("tag".into(), CanonicalValue::String("inside".into())),
+        ],
+    }])
+    .expect("inside mutation");
+    assert!(matches!(db.drain_due_watch(1020, 0, Some(2)), DrainDueWatch::NeedsOwnerFilter));
+    match db.drain_due_watch(1020, 0, Some(1)) {
+        DrainDueWatch::Ran { watch_id, answer, changed, cost_ms } => {
+            assert_eq!(watch_id, wid);
+            assert!(changed);
+            assert!(cost_ms >= 1);
+            assert_eq!(answer.into_json().body, QueryAnswerBody::Count { count: 12 });
+        }
+        other => panic!("expected Ran, got {other:?}"),
+    }
+    assert!(matches!(db.drain_due_watch(1030, 0, Some(1)), DrainDueWatch::Idle { settled: true, .. }));
+
+    // Calling `drain_due_watch` inside an active transaction reports `WatchError(InvalidArgument)`.
+    db.execute_batch(&[WireOp::Create {
+        type_name: "Metric".into(),
+        external_id: Some("m-in-2".into()),
+        fields: vec![
+            ("score".into(), CanonicalValue::Int(56)),
+            ("tag".into(), CanonicalValue::String("inside2".into())),
+        ],
+    }])
+    .expect("inside mutation 2");
+    db.transact_scoped(TransactOptions::default(), || {
+        match db.drain_due_watch(1040, 0, Some(1)) {
+            DrainDueWatch::WatchError { watch_id, error } => {
+                assert_eq!(watch_id, wid);
+                assert_eq!(error.code, elmdb::ErrorCode::InvalidArgument);
+            }
+            other => panic!("expected WatchError(InvalidArgument), got {other:?}"),
+        }
+        Ok(())
+    })
+    .expect("transact");
+    // Closed DB reports `Idle { settled: true }` without spurious `NeedsOwnerFilter`.
+    db.close().expect("close");
+    assert!(matches!(db.drain_due_watch(1050, 0, Some(1)), DrainDueWatch::Idle { settled: true, .. }));
 }

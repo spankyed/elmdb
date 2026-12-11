@@ -2325,8 +2325,8 @@ fn batch_d_plan_cache_skips_failed_index_and_invalidates_on_maint_seq() {
     cache.put(ka_m0.clone(), strat_a.clone());
     cache.put(kb_m0.clone(), strat_b.clone());
     assert_eq!(cache.stats().entries, 2);
-    assert_eq!(cache.get(&ka_m0), Some(strat_a.clone()));
-    assert_eq!(cache.get(&kb_m0), Some(strat_b));
+    assert_eq!(cache.get(&ka_m0).as_deref(), Some(&strat_a));
+    assert_eq!(cache.get(&kb_m0).as_deref(), Some(&strat_b));
     assert_eq!(cache.stats().hits, 2);
 
     // Advancing `maint_seq` within the same `schema_epoch` clears prior entries automatically.
@@ -2341,7 +2341,7 @@ fn batch_d_plan_cache_skips_failed_index_and_invalidates_on_maint_seq() {
     cache.put(kb_m0.clone(), strat_a.clone());
     assert_eq!(cache.stats().entries, 1);
     assert_eq!(cache.get(&ka_m0), None);
-    assert_eq!(cache.get(&ka_m1), Some(strat_a.clone()));
+    assert_eq!(cache.get(&ka_m1).as_deref(), Some(&strat_a));
 
     // Advancing `maint_seq` directly via `put()` clears old entries and updates version.
     let kb_m2 = elmdb_query::PlanShapeKey::from_plan(scope, 1, 2, &plan_b);
@@ -2349,7 +2349,7 @@ fn batch_d_plan_cache_skips_failed_index_and_invalidates_on_maint_seq() {
     assert_eq!(cache.stats().entries, 1);
     assert_eq!(cache.stats().maint_seq, 2);
     assert_eq!(cache.get(&ka_m1), None);
-    assert_eq!(cache.get(&kb_m2), Some(strat_a));
+    assert_eq!(cache.get(&kb_m2).as_deref(), Some(&strat_a));
 
     // 2. End-to-end: BuildState::Failed must not poison PlanCache; rebuild restores O1CountPushdown.
     let (engine, reg, ids) = open_sim(BuildPolicy::EagerInSchemaChange);
@@ -4206,7 +4206,10 @@ fn phase2_round2_mutant_kill_coverage() {
         let out1 = qe.execute_in_txn(&engine, &ro, &schema, &single_cnt, ExecBudgets::default(), &mut rec1).unwrap();
         assert!(out1.explain.count_pushdown);
         assert_eq!(rec1.indexed_eqs, 1, "single-col Eq count in eval_terminal must use record_indexed_eq");
-        assert_eq!(rec1.ranges, 1, "only aux-check range (not main-key range) must be recorded for single-col Eq");
+        assert_eq!(
+            rec1.ranges, 0,
+            "single-col Eq count must record zero subdb ranges (no spurious TAG_LONG aux or main-key range)"
+        );
 
         let comp_cnt = LogicalPlan::new(LogicalNode::Terminal {
             input: Box::new(LogicalNode::Filter {

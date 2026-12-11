@@ -307,14 +307,14 @@ fn build_e2e_schema() -> CompiledSchema {
         endpoints: vec![(TYPE_TASK, TYPE_TASK)],
         declared_by: None,
     };
-    CompiledSchema {
-        epoch: 1,
-        next_type_id: 2,
-        next_rel_kind_id: 2,
-        next_index_id: 8,
-        types: vec![task],
-        relations: vec![blocks],
-        indexes: vec![
+    CompiledSchema::from_parts(
+        1,
+        2,
+        2,
+        8,
+        vec![task],
+        vec![blocks],
+        vec![
             IndexDef {
                 id: IDX_STATUS,
                 name: "idx_status".into(),
@@ -377,7 +377,7 @@ fn build_e2e_schema() -> CompiledSchema {
                 tree_gen: 0,
             },
         ],
-    }
+    )
 }
 
 struct TaskInput<'a> {

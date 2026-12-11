@@ -21,12 +21,15 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::state::KvMut;
 
-const TAG_STATS: u8 = 0x00;
-const TAG_DICT: u8 = 0x01;
-const TAG_BLOCK: u8 = 0x02;
-const TAG_DOCS: u8 = 0x03;
-const TAG_LENGTHS: u8 = 0x04;
-const TAG_POS: u8 = 0x05;
+pub const TAG_STATS: u8 = 0x00;
+pub const TAG_DICT: u8 = 0x01;
+pub const TAG_BLOCK: u8 = 0x02;
+pub const TAG_DOCS: u8 = 0x03;
+pub const TAG_LENGTHS: u8 = 0x04;
+pub const TAG_POS: u8 = 0x05;
+
+/// Single-sourced sub-DB half-open byte range covering all Text index entries (`TAG_STATS..=TAG_POS`).
+pub const RANGE_ALL: (&[u8], &[u8]) = (&[TAG_STATS], &[TAG_POS + 1]);
 
 const DOC_RAW: u8 = 0x00;
 const DOC_ZSTD: u8 = 0x01;
@@ -1286,7 +1289,8 @@ pub fn apply_delta<W: KvMut>(
 // ---------------------------------------------------------------------------
 
 const REBUILD_SCAN_CHUNK: usize = 256;
-const REBUILD_HIT_SPILL_BYTES: usize = 512 * 1024;
+const REBUILD_HIT_SPILL_BYTES: usize = 4_194_304;
+const REBUILD_MAX_MERGE_FANIN: usize = 32;
 const REBUILD_IO_BUF_BYTES: usize = 8 * 1024;
 
 #[derive(Eq, PartialEq)]
@@ -1432,9 +1436,68 @@ impl<R: std::io::Read> Iterator for KvFileIter<R> {
     }
 }
 
+fn merge_hit_runs(runs: Vec<File>) -> Result<File> {
+    let mut readers: Vec<BufReader<File>> =
+        runs.into_iter().map(|f| BufReader::with_capacity(REBUILD_IO_BUF_BYTES, f)).collect();
+    let mut heap: BinaryHeap<Reverse<(RebuildTermHit, usize)>> = BinaryHeap::with_capacity(readers.len());
+    for (idx, r) in readers.iter_mut().enumerate() {
+        if let Some(hit) = read_hit_record(r)? {
+            heap.push(Reverse((hit, idx)));
+        }
+    }
+    let out_file = tempfile::tempfile().map_err(io_err)?;
+    let mut writer = BufWriter::with_capacity(REBUILD_IO_BUF_BYTES, out_file);
+    while let Some(Reverse((hit, idx))) = heap.pop() {
+        write_hit_record(&mut writer, &hit)?;
+        if let Some(next_hit) = read_hit_record(&mut readers[idx])? {
+            heap.push(Reverse((next_hit, idx)));
+        }
+    }
+    let mut file = writer.into_inner().map_err(|e| io_err(e.into_error()))?;
+    file.seek(SeekFrom::Start(0)).map_err(io_err)?;
+    Ok(file)
+}
+
+fn reduce_run_fanin(run_files: &mut Vec<File>, max_fanin: usize) -> Result<()> {
+    let fanin = max_fanin.max(2);
+    while run_files.len() > fanin {
+        let mut next_pass = Vec::with_capacity(run_files.len().div_ceil(fanin));
+        let mut drain = std::mem::take(run_files).into_iter();
+        loop {
+            let batch: Vec<File> = drain.by_ref().take(fanin).collect();
+            if batch.is_empty() {
+                break;
+            }
+            if batch.len() == 1 {
+                next_pass.extend(batch);
+            } else {
+                next_pass.push(merge_hit_runs(batch)?);
+            }
+        }
+        *run_files = next_pass;
+    }
+    Ok(())
+}
+
+fn compact_run_levels(levels: &mut Vec<Vec<File>>, max_fanin: usize) -> Result<()> {
+    let mut lvl = 0;
+    while lvl < levels.len() {
+        if levels[lvl].len() >= max_fanin {
+            let batch = std::mem::take(&mut levels[lvl]);
+            let merged = merge_hit_runs(batch)?;
+            if lvl + 1 == levels.len() {
+                levels.push(Vec::new());
+            }
+            levels[lvl + 1].push(merged);
+        }
+        lvl += 1;
+    }
+    Ok(())
+}
+
 /// Rebuilds an entire BM25F text index in strictly ascending key order with bounded O(1) heap
-/// using temporary spill runs and [`KvWrite::replace_subdb_sorted`], producing byte-for-byte
-/// identical entries to incremental [`apply_delta`].
+/// and bounded open file descriptors using level-tiered spill runs and [`KvWrite::replace_subdb_sorted`],
+/// producing byte-for-byte identical entries to incremental [`apply_delta`].
 pub fn rebuild_sorted<W: KvWrite>(
     txn: &mut W,
     dbs: &SystemDbs,
@@ -1442,17 +1505,19 @@ pub fn rebuild_sorted<W: KvWrite>(
     fields: &[(FieldId, u16)],
     db: SubDbHandle,
 ) -> Result<()> {
-    rebuild_sorted_with_spill_bytes(txn, dbs, type_id, fields, db, REBUILD_HIT_SPILL_BYTES)
+    rebuild_sorted_with_limits(txn, dbs, type_id, fields, db, REBUILD_HIT_SPILL_BYTES, REBUILD_MAX_MERGE_FANIN)
 }
 
-fn rebuild_sorted_with_spill_bytes<W: KvWrite>(
+fn rebuild_sorted_with_limits<W: KvWrite>(
     txn: &mut W,
     dbs: &SystemDbs,
     type_id: TypeId,
     fields: &[(FieldId, u16)],
     db: SubDbHandle,
     spill_bytes: usize,
+    max_merge_fanin: usize,
 ) -> Result<()> {
+    let max_fanin = max_merge_fanin.max(2);
     let mut stats = TextStats::empty(fields.len());
     let mut docs_w = BufWriter::with_capacity(REBUILD_IO_BUF_BYTES, tempfile::tempfile().map_err(io_err)?);
     let mut lengths_w = BufWriter::with_capacity(REBUILD_IO_BUF_BYTES, tempfile::tempfile().map_err(io_err)?);
@@ -1461,7 +1526,7 @@ fn rebuild_sorted_with_spill_bytes<W: KvWrite>(
     let mut cur_lengths: Vec<(u8, u64)> = Vec::new();
     let mut hit_buf: Vec<RebuildTermHit> = Vec::new();
     let mut hit_buf_bytes = 0usize;
-    let mut run_files: Vec<File> = Vec::new();
+    let mut run_levels: Vec<Vec<File>> = vec![Vec::new()];
 
     // Pass 1: stream primary rows in ascending `EntityKey` order.
     let mut after: Option<EntityKey> = None;
@@ -1508,7 +1573,8 @@ fn rebuild_sorted_with_spill_bytes<W: KvWrite>(
                 hit_buf.push(RebuildTermHit { term, key: ek, wtf, weighted_doc_len: wdl, fpos });
             }
             if hit_buf_bytes >= spill_bytes {
-                run_files.push(spill_hit_run(&mut hit_buf)?);
+                run_levels[0].push(spill_hit_run(&mut hit_buf)?);
+                compact_run_levels(&mut run_levels, max_fanin)?;
                 hit_buf_bytes = 0;
             }
         }
@@ -1577,6 +1643,7 @@ fn rebuild_sorted_with_spill_bytes<W: KvWrite>(
         Ok(())
     };
 
+    let mut run_files: Vec<File> = run_levels.into_iter().flatten().collect();
     if run_files.is_empty() {
         hit_buf.sort_unstable();
         for hit in hit_buf.drain(..) {
@@ -1586,6 +1653,7 @@ fn rebuild_sorted_with_spill_bytes<W: KvWrite>(
         if !hit_buf.is_empty() {
             run_files.push(spill_hit_run(&mut hit_buf)?);
         }
+        reduce_run_fanin(&mut run_files, max_fanin)?;
         let mut readers: Vec<BufReader<File>> =
             run_files.into_iter().map(|f| BufReader::with_capacity(REBUILD_IO_BUF_BYTES, f)).collect();
         let mut heap: BinaryHeap<Reverse<(RebuildTermHit, usize)>> = BinaryHeap::with_capacity(readers.len());
@@ -3109,7 +3177,9 @@ mod tests {
                 }
 
                 rebuild_sorted(txn, &dbs, td.id, &idx_fields, db_inmem)?;
-                rebuild_sorted_with_spill_bytes(txn, &dbs, td.id, &idx_fields, db_spill, 256)?;
+                // Tiny spill threshold + fan-in=2 exercises both level-tiered Pass 1 compaction
+                // and multi-pass Pass 2 merging (H8 bounded-FD guarantee).
+                rebuild_sorted_with_limits(txn, &dbs, td.id, &idx_fields, db_spill, 256, 2)?;
 
                 let dump = |sub: SubDbHandle| -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
                     let mut out = Vec::new();
@@ -3434,5 +3504,56 @@ mod tests {
         assert!(cur >= 1, "remove_term_posting stale min_len > old_len must trigger recompute");
         assert_eq!(TermDictEntry::decode(&rw_c.get(db_c, &dk).unwrap().unwrap()).unwrap().min_weighted_doc_len, 6);
         rw_c.commit().unwrap();
+    }
+
+    #[test]
+    fn stage3b_compact_run_levels_and_reduce_run_fanin_bound_open_files() {
+        let mk_run = |term: &str, ek: u64| {
+            let mut buf = vec![RebuildTermHit {
+                term: term.to_owned(),
+                key: EntityKey(ek),
+                wtf: 1,
+                weighted_doc_len: 1,
+                fpos: TermFieldPositions::default(),
+            }];
+            spill_hit_run(&mut buf).unwrap()
+        };
+
+        // `compact_run_levels` with max_fanin=2 compacts 4 runs across levels 0 -> 1 -> 2,
+        // keeping every level strictly `< max_fanin`.
+        let mut levels: Vec<Vec<File>> = vec![Vec::new()];
+        for i in 0..4u64 {
+            levels[0].push(mk_run(&format!("t{i}"), i + 1));
+            compact_run_levels(&mut levels, 2).unwrap();
+            assert!(
+                levels.iter().all(|lvl| lvl.len() < 2),
+                "level exceeded fanin: {:?}",
+                levels.iter().map(Vec::len).collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(levels.len(), 3);
+        assert_eq!(levels[0].len(), 0);
+        assert_eq!(levels[1].len(), 0);
+        assert_eq!(levels[2].len(), 1);
+
+        // Starting with strictly `> max_fanin` runs at level 0 also compacts (kills `>= -> ==`).
+        let mut over: Vec<Vec<File>> = vec![vec![mk_run("o0", 10), mk_run("o1", 11), mk_run("o2", 12)]];
+        compact_run_levels(&mut over, 2).unwrap();
+        assert_eq!(over[0].len(), 0);
+        assert_eq!(over[1].len(), 1);
+
+        // `reduce_run_fanin` reduces 5 runs down to <= 2 (and clamps max_fanin < 2 to 2) preserving all hits sorted.
+        let mut runs: Vec<File> = (0..5u64).rev().map(|i| mk_run(&format!("k{i}"), i + 1)).collect();
+        reduce_run_fanin(&mut runs, 1).unwrap();
+        assert_eq!(runs.len(), 2);
+        let mut merged_terms = Vec::new();
+        for f in runs {
+            let mut r = BufReader::new(f);
+            while let Some(hit) = read_hit_record(&mut r).unwrap() {
+                merged_terms.push(hit.term);
+            }
+        }
+        merged_terms.sort();
+        assert_eq!(merged_terms, vec!["k0", "k1", "k2", "k3", "k4"]);
     }
 }

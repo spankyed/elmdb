@@ -28,10 +28,13 @@ use crate::quant::{
     cosine_distance_prepared_vs_quant_ref, cosine_similarity_prepared_vs_f32_le,
 };
 
-const TAG_META: u8 = 0x00;
-const TAG_NODES: u8 = 0x01;
-const TAG_PENDING: u8 = 0x02;
-const TAG_LIVE_MAP: u8 = 0x03;
+pub const TAG_META: u8 = 0x00;
+pub const TAG_NODES: u8 = 0x01;
+pub const TAG_PENDING: u8 = 0x02;
+pub const TAG_LIVE_MAP: u8 = 0x03;
+
+/// Single-sourced sub-DB half-open byte range covering all HNSW vector index entries (`TAG_META..=TAG_LIVE_MAP`).
+pub const RANGE_ALL: (&[u8], &[u8]) = (&[TAG_META], &[TAG_LIVE_MAP + 1]);
 
 const PENDING_UPSERT: u8 = 0x01;
 
@@ -2224,12 +2227,28 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
                 mismatches.push(IndexMismatch { index_id: def.id, index_name: def.name.clone(), detail });
             }
         };
-        let Some(db) = db else {
-            push_mismatch(&mut mismatches, "vector sub-DB missing".into());
-            return Ok(mismatches);
-        };
         let IndexKind::Vector { dims: schema_dims, quantization: schema_quant, .. } = &def.kind else {
             push_mismatch(&mut mismatches, "index kind is not Vector".into());
+            return Ok(mismatches);
+        };
+        let Some(db) = db else {
+            let prefix = def.id.0.to_be_bytes();
+            let mut cur = txn.cursor(dbs.embeddings)?;
+            let mut step = cur.seek_ge(&prefix)?;
+            while let Some((k, _)) = step {
+                if k.len() != 16 || k[0..4] != prefix {
+                    break;
+                }
+                let ek = EntityKey::from_be_bytes(k[4..12].try_into().expect("8"));
+                if let Some(row) = read_packed_row(txn, dbs, ek)?
+                    && !row.header.is_trashed()
+                    && row.header.type_id == def.type_id
+                {
+                    push_mismatch(&mut mismatches, "vector sub-DB missing".into());
+                    break;
+                }
+                step = cur.next()?;
+            }
             return Ok(mismatches);
         };
         let expected_quant = Quantization::parse(schema_quant)?;
@@ -2308,9 +2327,11 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
                 if k.first() != Some(&TAG_LIVE_MAP) {
                     break;
                 }
+                live_map_count += 1;
                 if k.len() != 13 {
                     push_mismatch(&mut mismatches, "corrupt live_map key".into());
-                    return Ok(mismatches);
+                    step = cur.next()?;
+                    continue;
                 }
                 let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
                 let chunk = u32::from_be_bytes(k[9..13].try_into().expect("4"));
@@ -2318,10 +2339,10 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
                     Ok(lm) => lm,
                     Err(e) => {
                         push_mismatch(&mut mismatches, format!("corrupt live_map value: {}", e.message));
-                        return Ok(mismatches);
+                        step = cur.next()?;
+                        continue;
                     }
                 };
-                live_map_count += 1;
                 if primary.get(&(ek, chunk)) != Some(&lm.vec_gen) {
                     push_mismatch(&mut mismatches, format!("live_map generation mismatch for ({ek:?}, {chunk})"));
                 }
@@ -2600,13 +2621,14 @@ impl<S: KvStore> ExternalProjection<S> for VectorProjection {
                 if k.first() != Some(&TAG_PENDING) {
                     break;
                 }
+                actual_pending_count += 1;
                 if k.len() != 13 {
                     push_mismatch(&mut mismatches, format!("corrupt vec_pending key len {}", k.len()));
-                    return Ok(mismatches);
+                    step = cur.next()?;
+                    continue;
                 }
                 let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
                 let chunk = u32::from_be_bytes(k[9..13].try_into().expect("4"));
-                actual_pending_count += 1;
                 match PendingUpsert::decode(&v) {
                     Ok(PendingUpsert(gen_id)) => {
                         if expected_pending.get(&(ek, chunk)) != Some(&gen_id) {
@@ -2707,6 +2729,7 @@ mod phase3_hnsw_unit_tests {
 
     #[test]
     fn peek_node_entity_and_should_exact_scan_boundaries() {
+        assert_eq!(RANGE_ALL, (&[0x00u8][..], &[0x04u8][..]));
         assert_eq!(peek_node_entity(&[0u8; 20]).unwrap_err().code, ErrorCode::Corrupted);
         let mut raw = vec![0u8; 21];
         raw[0..8].copy_from_slice(&0x1234_5678u64.to_le_bytes());
@@ -3005,7 +3028,7 @@ mod phase3_hnsw_unit_tests {
             }
 
             // d1: plain Trash -> Restore preserves primary embedding!
-            eng.execute_batch(&[WireOp::Trash { target: EntityTarget::ExternalId("d1".into()) }]).unwrap();
+            eng.execute_batch(&[WireOp::Trash { target: elmdb_wire::EntityTarget::ExternalId("d1".into()) }]).unwrap();
             eng.execute_batch(&[WireOp::Restore { target: EntityTarget::ExternalId("d1".into()) }]).unwrap();
             crate::flush(&eng, idx_id).unwrap();
             let (ro, _) = eng.begin_read_pinned().unwrap();
@@ -3782,5 +3805,121 @@ mod phase3_hnsw_unit_tests {
             m_emb.iter().any(|m| m.detail.contains("live_map")),
             "check_index must continue past first corrupt primary embedding: {m_emb:?}"
         );
+
+        // 3. Corrupt `TAG_LIVE_MAP` & `TAG_PENDING` records do NOT early-return before unknown-tag/stray checks.
+        set_entity_embeddings(&eng, def.id, ek, &[vec![1.0, 0.0, 0.0, 0.0]]).unwrap();
+        drain_pending_batch(&eng, def.id, 16).unwrap();
+        eng.run_maintenance_write(|txn, sc, _dbs| {
+            let db = txn.open_subdb(&sc.indexes[0].tree_name(), DbFlags::DEFAULT)?;
+            txn.put(db, &[TAG_LIVE_MAP, 0x01], b"bad-live")?;
+            txn.put(db, &[TAG_PENDING, 0x02], b"bad-pending")?;
+            txn.put(db, &[0xFE, 0x01], b"stray-tag")?;
+            Ok(())
+        })
+        .unwrap();
+        let m_multi = run_check();
+        assert!(m_multi.iter().any(|m| m.detail.contains("corrupt live_map")), "got {m_multi:?}");
+        assert!(m_multi.iter().any(|m| m.detail.contains("corrupt vec_pending")), "got {m_multi:?}");
+        assert!(m_multi.iter().any(|m| m.detail.contains("unknown") || m.detail.contains("stray")), "got {m_multi:?}");
+
+        // 3b. >16 corrupt `TAG_LIVE_MAP` / `TAG_PENDING` keys cap strictly at MAX_MISMATCHES = 16.
+        eng.run_maintenance_write(|txn, sc, _dbs| {
+            let db = txn.open_subdb(&sc.indexes[0].tree_name(), DbFlags::DEFAULT)?;
+            for i in 0u8..17 {
+                txn.put(db, &[TAG_LIVE_MAP, i], b"bad-live")?;
+                txn.put(db, &[TAG_PENDING, i], b"bad-pending")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(run_check().len(), 16, "corrupt live_map/pending must cap strictly at 16");
+
+        // 4. `db == None`: reports missing sub-DB when >= 1 live embedding exists, clean when only
+        //    other-index embeddings or trashed-entity embeddings exist, and clean when 0 embeddings exist.
+        let m_none_with_emb = eng
+            .with_read_pinned(|ro, schema| {
+                <VectorProjection as ExternalProjection<SimKvStore>>::check_index(
+                    &vproj,
+                    ro,
+                    schema,
+                    &eng.dbs(),
+                    &schema.indexes[0],
+                    None,
+                )
+            })
+            .unwrap();
+        assert!(
+            m_none_with_emb.iter().any(|m| m.detail.contains("vector sub-DB missing")),
+            "live embeddings with db==None must report missing sub-DB: {m_none_with_emb:?}"
+        );
+        // Replace `def.id`'s embedding with an embedding for a DIFFERENT index (`IndexId(99)`) on the LIVE entity `d1`:
+        // `db == None` MUST be clean (kills `k.len() != 16 || k[0..4] != prefix` -> `&&`)!
+        eng.run_maintenance_write(|txn, _sc, dbs| {
+            txn.del(dbs.embeddings, &primary_emb_key(def.id, ek, 0))?;
+            txn.put(dbs.embeddings, &primary_emb_key(IndexId(99), ek, 0), b"other-idx")?;
+            Ok(())
+        })
+        .unwrap();
+        let m_none_other_idx = eng
+            .with_read_pinned(|ro, schema| {
+                <VectorProjection as ExternalProjection<SimKvStore>>::check_index(
+                    &vproj,
+                    ro,
+                    schema,
+                    &eng.dbs(),
+                    &schema.indexes[0],
+                    None,
+                )
+            })
+            .unwrap();
+        assert!(
+            m_none_other_idx.is_empty(),
+            "other-index embedding on live entity with db==None must be clean: {m_none_other_idx:?}"
+        );
+        // Restore `def.id`'s embedding on `d1`, then trash `d1`: `db == None` MUST be clean (kills `!is_trashed && ... -> ||`)!
+        set_entity_embeddings(&eng, def.id, ek, &[vec![1.0, 0.0, 0.0, 0.0]]).unwrap();
+        eng.execute_batch(&[WireOp::Trash { target: elmdb_wire::EntityTarget::ExternalId("d1".into()) }]).unwrap();
+        let m_none_trashed = eng
+            .with_read_pinned(|ro, schema| {
+                <VectorProjection as ExternalProjection<SimKvStore>>::check_index(
+                    &vproj,
+                    ro,
+                    schema,
+                    &eng.dbs(),
+                    &schema.indexes[0],
+                    None,
+                )
+            })
+            .unwrap();
+        assert!(m_none_trashed.is_empty(), "trashed entity embedding with db==None must be clean: {m_none_trashed:?}");
+        eng.run_maintenance_write(|txn, _sc, dbs| {
+            let mut keys = Vec::new();
+            {
+                let mut cur = txn.cursor(dbs.embeddings)?;
+                let mut step = cur.first()?;
+                while let Some((k, _)) = step {
+                    keys.push(k.to_vec());
+                    step = cur.next()?;
+                }
+            }
+            for k in keys {
+                txn.del(dbs.embeddings, &k)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let m_none_clean = eng
+            .with_read_pinned(|ro, schema| {
+                <VectorProjection as ExternalProjection<SimKvStore>>::check_index(
+                    &vproj,
+                    ro,
+                    schema,
+                    &eng.dbs(),
+                    &schema.indexes[0],
+                    None,
+                )
+            })
+            .unwrap();
+        assert!(m_none_clean.is_empty(), "empty embeddings with db==None must be clean: {m_none_clean:?}");
     }
 }
