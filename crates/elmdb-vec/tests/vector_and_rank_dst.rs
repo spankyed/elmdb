@@ -797,16 +797,16 @@ fn phase3_sq4_vs_sq8_size_and_acorn_filtered_recall_pre_and_post_50pct_churn() {
 
     let mut subdb_bytes = [0u64; 2];
     for (qi_mode, quant) in ["sq8", "sq4"].into_iter().enumerate() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = HardwoodKvStore::open(dir.path(), false).unwrap();
+        let store = SimKvStore::new(SimKvConfig { map_size: 64 * 1024 * 1024, ..SimKvConfig::default() });
         let reg = Arc::new(
             ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange).with_external(Arc::new(VectorProjection)),
         );
+        let sim_dir = format!("/sim-vec-phase3-{quant}");
         let (engine, _) = Engine::open_with_projections(
             store,
-            OsVfs::new(),
-            SystemClock::new(),
-            dir.path(),
+            SimVfs::new(BootId([0x33 + qi_mode as u8; 16])),
+            SimClock::new(1_700_000_000_000),
+            std::path::Path::new(&sim_dir),
             DurabilityMode::Unsafe,
             Arc::clone(&reg) as Arc<dyn elmdb_engine::ProjectionSink<_, _>>,
         )
@@ -830,9 +830,16 @@ fn phase3_sq4_vs_sq8_size_and_acorn_filtered_recall_pre_and_post_50pct_churn() {
                 .collect()
         };
 
-        for (i, &ek) in keys.iter().enumerate() {
-            set_entity_embeddings(&engine, idx_id, ek, std::slice::from_ref(&vectors[i])).unwrap();
-        }
+        engine
+            .run_maintenance_write(|txn, schema, dbs| {
+                let def = schema.index_by_id(idx_id).unwrap();
+                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                for (i, &ek) in keys.iter().enumerate() {
+                    elmdb_vec::set_entity_embeddings_in_txn(txn, dbs, def, db, ek, std::slice::from_ref(&vectors[i]))?;
+                }
+                Ok(())
+            })
+            .unwrap();
         elmdb_vec::flush(&engine, idx_id).unwrap();
 
         assert!(reg.check(&engine, Some(idx_id)).unwrap().is_ok(), "{quant} check() must be clean after build");
