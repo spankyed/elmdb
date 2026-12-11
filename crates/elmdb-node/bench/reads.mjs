@@ -126,9 +126,7 @@ let db;
 try {
   db = Database.open(join(dir, 'db'), {
     schema,
-    durability: 'unsafe',
     buildPolicy: 'eager',
-    mapSizeBytes: 256 * 1024 * 1024,
   });
   for (let start = 0; start < ROWS; start += 500) {
     const batch = new WireBatchBuilder();

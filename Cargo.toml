@@ -43,7 +43,6 @@ hardwood = { git = "https://github.com/spankyed/hardwood", rev = "eb8bb89acedfea
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.11.1"
-getrandom = "0.4.3"
 # The collator, and every crate its code and data are, each required exactly: a sort key is the collator's output, and
 # stored ones are stale under any other version (`crates/elmdb-projections/src/order.rs`, the stamp). Those the engine names nothing of are
 # dependencies only to hold their versions, which `cargo xtask check-exact` holds to the lockfile.

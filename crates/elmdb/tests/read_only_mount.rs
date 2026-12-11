@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use elmdb::protocol::Schema;
-use elmdb::{CanonicalValue, Database, DurabilityMode, ErrorCode, OpenOptions, WireOp};
+use elmdb::{CanonicalValue, Database, ErrorCode, OpenOptions, WireOp};
 
 fn simple_schema() -> Schema {
     serde_json::from_value(serde_json::json!({
@@ -44,9 +44,7 @@ fn read_only_mount_opens_without_writing_locks_and_blocks_writes() {
     assert_eq!(std::env::var("ELMDB_TEST_READ_ONLY_MOUNT").as_deref(), Ok("1"));
     let dir = tempfile::tempdir().unwrap();
     {
-        let db =
-            Database::open(dir.path(), OpenOptions { durability: DurabilityMode::Grouped, ..OpenOptions::default() })
-                .unwrap();
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
         db.set_schema(&simple_schema()).unwrap();
         db.execute_batch(&[WireOp::Create {
             type_name: "Item".into(),
@@ -68,11 +66,8 @@ fn read_only_mount_opens_without_writing_locks_and_blocks_writes() {
     assert!(Command::new("mount").args(["-o", "remount,bind,ro"]).arg(dir.path()).status().unwrap().success());
 
     // 1. Read-only open MUST succeed on a real EROFS mount without creating session or lock files.
-    let ro_db = Database::open(
-        dir.path(),
-        OpenOptions { read_only: true, durability: DurabilityMode::Grouped, ..OpenOptions::default() },
-    )
-    .expect("read_only open must succeed on real EROFS mount");
+    let ro_db = Database::open(dir.path(), OpenOptions { read_only: true, ..OpenOptions::default() })
+        .expect("read_only open must succeed on real EROFS mount");
 
     assert_eq!(
         dir_entries(dir.path()),
@@ -96,12 +91,9 @@ fn read_only_mount_opens_without_writing_locks_and_blocks_writes() {
     ro_db.close().unwrap();
 
     // 3. Writable open on a real EROFS mount must fail closed.
-    let rw_err = Database::open(
-        dir.path(),
-        OpenOptions { read_only: false, durability: DurabilityMode::Grouped, ..OpenOptions::default() },
-    )
-    .err()
-    .expect("writable open must fail on real EROFS mount");
+    let rw_err = Database::open(dir.path(), OpenOptions { read_only: false, ..OpenOptions::default() })
+        .err()
+        .expect("writable open must fail on real EROFS mount");
     assert!(matches!(rw_err.code, ErrorCode::Io | ErrorCode::DurabilityFailed), "got: {rw_err:?}");
 
     println!("ELMDB_READ_ONLY_MOUNT_OK");

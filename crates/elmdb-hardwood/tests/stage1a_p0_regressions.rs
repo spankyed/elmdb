@@ -13,9 +13,7 @@ use elmdb_hardwood::{
     CursorAdvanceSpec, CursorPassTarget, CursorPositionTarget, HardwoodError, HardwoodKvStore, HardwoodStore, Seq,
     TREE_ENTITIES, seq_to_u64, u64_to_seq,
 };
-use elmdb_storage::{
-    DbFlags, DurabilityGate, DurabilityMode, KvMut, KvRead, KvStore, KvWrite, OsVfs, StorageError, SubDbHandle,
-};
+use elmdb_storage::{DbFlags, KvMut, KvRead, KvStore, KvWrite, StorageError, SubDbHandle, with_savepoint};
 use tempfile::tempdir;
 
 fn run_with_timeout<T: Send + 'static>(timeout: Duration, f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -32,13 +30,10 @@ fn p0_3_poisoned_lazy_unit_commit_savepoint_does_not_spin_forever() {
     run_with_timeout(Duration::from_secs(3), || {
         let dir = tempdir().expect("tempdir");
         let store = HardwoodKvStore::open(dir.path(), false).expect("open");
-        let (gate, _) =
-            DurabilityGate::open(store.clone(), OsVfs::new(), dir.path(), DurabilityMode::Grouped).expect("gate open");
-        let gate = std::sync::Arc::new(gate);
 
         // Seed meta so both handles see initial epoch.
         {
-            let mut tx = gate.begin_write().expect("seed write");
+            let mut tx = store.begin_write().expect("seed write");
             let meta = KvMut::open_subdb(&mut tx, "meta", DbFlags::DEFAULT).expect("meta");
             KvMut::put(&mut tx, meta, b"seed", b"1").expect("put");
             tx.commit().expect("commit");
@@ -46,7 +41,7 @@ fn p0_3_poisoned_lazy_unit_commit_savepoint_does_not_spin_forever() {
 
         // Open a lazy unit, read a key (tracking it), enter a savepoint, then commit a conflicting
         // write from a second handle on the same key so upgrading inside the savepoint poisons the unit.
-        let mut unit = gate.begin_write_owned().expect("begin lazy");
+        let mut unit = store.begin_lazy_write().expect("begin lazy");
         let meta = unit.open_subdb_existing("meta", DbFlags::DEFAULT).expect("open_existing").expect("meta");
         let _ = unit.get(meta, b"seed").expect("tracked read");
 
@@ -65,7 +60,7 @@ fn p0_3_poisoned_lazy_unit_commit_savepoint_does_not_spin_forever() {
 
         // Trigger upgrade inside `with_savepoint`, catch the WriteConflict inside the closure and
         // return Ok(()) so `with_savepoint` calls `commit_savepoint(1)` on the poisoned unit.
-        let res = unit.with_savepoint(|tx| {
+        let res = with_savepoint(&mut unit, |tx| {
             let _ = KvMut::put(tx, meta, b"seed", b"mine"); // triggers WriteConflict & poisons unit
             Ok::<_, StorageError>(())
         });
@@ -80,7 +75,7 @@ fn p0_4_replace_subdb_sorted_invalid_handle_returns_err_instead_of_deadlocking()
     run_with_timeout(Duration::from_secs(3), || {
         let dir = tempdir().expect("tempdir");
         let store = HardwoodKvStore::open(dir.path(), false).expect("open");
-        let mut tx = store.begin_write(()).expect("begin_write");
+        let mut tx = store.begin_write().expect("begin_write");
         let rows: Vec<(Vec<u8>, Vec<u8>)> = vec![(b"a".to_vec(), b"1".to_vec()), (b"b".to_vec(), b"2".to_vec())];
         let mut iter = rows.into_iter().map(Ok::<_, StorageError>);
         let err = tx
@@ -97,7 +92,7 @@ fn p0_5_active_actor_write_rejects_same_thread_actor_cmds_and_with_read() {
     run_with_timeout(Duration::from_secs(3), || {
         let dir = tempdir().expect("tempdir");
         let store = HardwoodKvStore::open(dir.path(), false).expect("open");
-        let tx = store.begin_write(()).expect("begin_write");
+        let tx = store.begin_write().expect("begin_write");
 
         let err_committed =
             store.committed().expect_err("committed() while holding write must fail fast, not deadlock");
@@ -122,7 +117,7 @@ fn p0_5_active_actor_write_rejects_same_thread_actor_cmds_and_with_read() {
         assert!(store.begin_read().is_ok());
 
         // Calling `close()` while holding an active write txn on the SAME thread aborts it cleanly without deadlocking.
-        let tx2 = store.begin_write(()).expect("begin_write 2");
+        let tx2 = store.begin_write().expect("begin_write 2");
         store.close();
         drop(tx2);
     });
@@ -157,24 +152,21 @@ fn h4_preflight_tolerates_partial_header_on_highest_journal_segment() {
 fn p0_2_sync_seq_verifies_requested_commit_and_rejects_wrong_epoch() {
     let dir = tempdir().expect("tempdir");
     let store = HardwoodKvStore::open(dir.path(), false).expect("open");
-    let (gate, _) =
-        DurabilityGate::open(store.clone(), OsVfs::new(), dir.path(), DurabilityMode::Strict).expect("gate open");
 
     let receipt = {
-        let mut tx = gate.begin_write().expect("begin_write");
+        let mut tx = store.begin_write().expect("begin_write");
         let meta = KvMut::open_subdb(&mut tx, "meta", DbFlags::DEFAULT).expect("meta");
         KvMut::put(&mut tx, meta, b"k1", b"v1").expect("put");
-        tx.commit().expect("strict commit_with_sync")
+        tx.commit().expect("commit")
     };
     assert!(receipt.txnid > 0);
     // Real committed seq is durable.
-    store.sync_seq(&(), receipt.txnid).expect("sync_seq on committed seq must succeed");
+    store.sync_seq(receipt.txnid).expect("sync_seq on committed seq must succeed");
 
-    // A fabricated sequence from a higher/non-existent epoch must NOT be treated as durable
-    // (previously `commit_with_sync` ignored `receipt.txnid` and synced `committed()` instead).
+    // A fabricated sequence from a higher/non-existent epoch must NOT be treated as durable.
     let bogus_seq = seq_to_u64(Seq::new(99, 1));
     assert_ne!(u64_to_seq(bogus_seq), Seq::NONE);
-    let err = store.sync_seq(&(), bogus_seq).expect_err("sync_seq on lost/other-epoch seq must fail");
+    let err = store.sync_seq(bogus_seq).expect_err("sync_seq on lost/other-epoch seq must fail");
     assert!(
         matches!(err, StorageError::DurabilityFailed(_) | StorageError::Io(_)),
         "expected StorageError::DurabilityFailed/Io, got {err:?}"
@@ -183,16 +175,14 @@ fn p0_2_sync_seq_verifies_requested_commit_and_rejects_wrong_epoch() {
 }
 
 #[test]
-fn h1_gated_write_txn_delete_range_deletes_half_open_bounds() {
+fn h1_write_txn_delete_range_deletes_half_open_bounds() {
     use std::ops::Bound;
 
     let dir = tempdir().expect("tempdir");
     let store = HardwoodKvStore::open(dir.path(), false).expect("open");
-    let (gate, _) =
-        DurabilityGate::open(store.clone(), OsVfs::new(), dir.path(), DurabilityMode::Grouped).expect("gate open");
 
     let sub = {
-        let mut tx = gate.begin_write().expect("seed");
+        let mut tx = store.begin_write().expect("seed");
         let sub = KvMut::open_subdb(&mut tx, "entities", DbFlags::DEFAULT).expect("entities");
         for k in [b"a", b"b", b"c", b"d", b"e"] {
             KvMut::put(&mut tx, sub, k, k).expect("put");
@@ -202,7 +192,7 @@ fn h1_gated_write_txn_delete_range_deletes_half_open_bounds() {
     };
 
     {
-        let mut tx = gate.begin_write().expect("delete_range tx");
+        let mut tx = store.begin_write().expect("delete_range tx");
         let deleted = KvMut::delete_range(&mut tx, sub, Bound::Included(&b"b"[..]), Bound::Excluded(&b"d"[..]))
             .expect("delete_range [b, d)");
         assert_eq!(deleted, 2);
@@ -268,7 +258,7 @@ fn h5_lazy_unit_cursor_write_updates_client_commit_seq() {
         .expect("write");
         rw.close();
     }
-    let mut tx = store.begin_write_owned(()).expect("begin lazy");
+    let mut tx = store.begin_lazy_write().expect("begin lazy");
     let reads_from = tx.reads_from_seq().expect("reads_from");
     assert_eq!(tx.commit_seq_override(), None);
 

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::mpsc;
 
 use elmdb_hardwood::{HardwoodError, HardwoodKvStore};
-use elmdb_storage::{DbFlags, KvRead, KvStore, KvWrite, StorageError};
+use elmdb_storage::{DbFlags, KvMut, KvRead, KvStore, KvWrite, StorageError};
 use elmdb_wire::{ElmdbError, ErrorCode};
 
 /// C1: An aborted write transaction's registry rollback MUST NOT destroy or alias a committed
@@ -16,10 +16,10 @@ fn c1_aborted_write_rollback_does_not_destroy_or_alias_concurrent_reader_subdb_h
     // 1. Seed a committed sub-DB `"tree_existing"` and close so a fresh handle starts with an empty registry.
     {
         let store = HardwoodKvStore::open(dir.path(), false).unwrap();
-        let mut rw = store.begin_write(()).unwrap();
+        let mut rw = store.begin_write().unwrap();
         let h = rw.open_subdb("tree_existing", DbFlags::DEFAULT).unwrap();
         rw.put(h, b"k", b"val_existing").unwrap();
-        rw.commit_raw().unwrap();
+        rw.commit().unwrap();
         store.close();
     }
 
@@ -32,7 +32,7 @@ fn c1_aborted_write_rollback_does_not_destroy_or_alias_concurrent_reader_subdb_h
     let (abort_tx, abort_rx) = mpsc::channel();
     let store_writer = store.clone();
     let writer = std::thread::spawn(move || {
-        let mut rw = store_writer.begin_write(()).unwrap();
+        let mut rw = store_writer.begin_write().unwrap();
         write_open_tx.send(()).unwrap();
         abort_rx.recv().unwrap();
         // 4. Write txn also creates an uncommitted tree and ABORTS.
@@ -60,10 +60,10 @@ fn c1_aborted_write_rollback_does_not_destroy_or_alias_concurrent_reader_subdb_h
     assert_eq!(v_after_abort.as_deref(), Some(b"val_existing".as_slice()));
 
     // 6. Opening a new tree MUST NOT reuse/alias `h_existing`'s handle slot.
-    let mut rw2 = store.begin_write(()).unwrap();
+    let mut rw2 = store.begin_write().unwrap();
     let h_other = rw2.open_subdb("tree_other", DbFlags::DEFAULT).unwrap();
     rw2.put(h_other, b"k", b"val_other").unwrap();
-    rw2.commit_raw().unwrap();
+    rw2.commit().unwrap();
     assert_ne!(h_other, h_existing, "new tree must not alias an existing committed SubDbHandle");
 
     let v_existing_final = store.with_read(|ro| ro.get(h_existing, b"k").map(|v| v.map(|b| b.into_owned()))).unwrap();
@@ -78,10 +78,10 @@ fn c2_foreign_thread_reads_do_not_leak_thread_local_hardwood_handles() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(HardwoodKvStore::open(dir.path(), false).unwrap());
     {
-        let mut rw = store.begin_write(()).unwrap();
+        let mut rw = store.begin_write().unwrap();
         let h = rw.open_subdb("t", DbFlags::DEFAULT).unwrap();
         rw.put(h, b"a", b"1").unwrap();
-        rw.commit_raw().unwrap();
+        rw.commit().unwrap();
     }
 
     let own_files = |p: &std::path::Path| -> usize {
@@ -144,10 +144,10 @@ fn h1_read_only_with_read_never_recreates_deleted_database_dir() {
     let dir = tempfile::tempdir().unwrap();
     {
         let store = HardwoodKvStore::open(dir.path(), false).unwrap();
-        let mut rw = store.begin_write(()).unwrap();
+        let mut rw = store.begin_write().unwrap();
         let h = rw.open_subdb("t", DbFlags::DEFAULT).unwrap();
         rw.put(h, b"k", b"v").unwrap();
-        rw.commit_raw().unwrap();
+        rw.commit().unwrap();
         store.close();
     }
 
@@ -173,7 +173,7 @@ fn h7_rank_and_select_parity_on_actor_read_and_write_txns() {
     let dir = tempfile::tempdir().unwrap();
     let store = HardwoodKvStore::open(dir.path(), false).unwrap();
     let h = {
-        let mut rw = store.begin_write(()).unwrap();
+        let mut rw = store.begin_write().unwrap();
         let h = rw.open_subdb("items", DbFlags::DEFAULT).unwrap();
         for k in [b"a", b"b", b"c", b"d"] {
             rw.put(h, k, k).unwrap();
@@ -182,7 +182,7 @@ fn h7_rank_and_select_parity_on_actor_read_and_write_txns() {
         assert_eq!(rw.rank(h, b"c").unwrap(), Some(2), "HardwoodActorWriteTxn::rank must return Some(2)");
         let sel = rw.select(h, 2).unwrap().expect("HardwoodActorWriteTxn::select must return Some(...)");
         assert_eq!(sel.map(|(k, v)| (k.into_owned(), v.into_owned())), Some((b"c".to_vec(), b"c".to_vec())));
-        rw.commit_raw().unwrap();
+        rw.commit().unwrap();
         h
     };
 
@@ -203,10 +203,10 @@ fn r2_h1_foreign_thread_nested_with_read_and_actor_cmd_do_not_deadlock() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(HardwoodKvStore::open(dir.path(), false).unwrap());
     let h = {
-        let mut rw = store.begin_write(()).unwrap();
+        let mut rw = store.begin_write().unwrap();
         let h = rw.open_subdb("items", DbFlags::DEFAULT).unwrap();
         rw.put(h, b"k", b"v1").unwrap();
-        rw.commit_raw().unwrap();
+        rw.commit().unwrap();
         h
     };
 
@@ -244,10 +244,10 @@ fn r2_c1_foreign_thread_with_read_completes_end_read_and_cleans_up_on_ok_and_err
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(HardwoodKvStore::open(dir.path(), false).unwrap());
     let h = {
-        let mut rw = store.begin_write(()).unwrap();
+        let mut rw = store.begin_write().unwrap();
         let h = rw.open_subdb("items", DbFlags::DEFAULT).unwrap();
         rw.put(h, b"k", b"v1").unwrap();
-        rw.commit_raw().unwrap();
+        rw.commit().unwrap();
         h
     };
 
@@ -292,10 +292,10 @@ fn r3_non_lifo_begin_read_drop_and_close_while_holding_read_do_not_fail_or_deadl
     let dir = tempfile::tempdir().unwrap();
     let store = HardwoodKvStore::open(dir.path(), false).unwrap();
     let h = {
-        let mut rw = store.begin_write(()).unwrap();
+        let mut rw = store.begin_write().unwrap();
         let h = rw.open_subdb("items", DbFlags::DEFAULT).unwrap();
         rw.put(h, b"k", b"v1").unwrap();
-        rw.commit_raw().unwrap();
+        rw.commit().unwrap();
         h
     };
 

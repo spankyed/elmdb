@@ -16,7 +16,6 @@ use elmdb_query::{
     Cursor, EdgeDir, ExplainPlan, FilterExpr, FuseMethod, GraphAnalyzeSpec, LogicalNode, LogicalPlan, OrderDir,
     OrderSpec, QueryResult, ScoreSpec, SourceSpec, TerminalSpec, TraverseSpec,
 };
-use elmdb_storage::{RecoveryReport, RecoveryStatus};
 use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode, Result};
 #[cfg(feature = "codegen")]
 use schemars::JsonSchema;
@@ -358,39 +357,9 @@ pub struct RestoredReport {
 #[cfg_attr(feature = "codegen", ts(export))]
 #[serde(rename_all = "camelCase")]
 pub struct OpenReport {
-    pub status: String,
-    pub durable_txnid: Option<u64>,
-    pub observed_txnid: u64,
-    pub valid_slots: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", ts(optional, inline))]
     pub restored: Option<RestoredReport>,
-}
-
-impl OpenReport {
-    /// Builds an `OpenReport` from a storage-layer `RecoveryReport` together with the recovered
-    /// elmdb `commit_seq` (when `r.status == RecoveryStatus::RebootRolledBack`). Using an explicit
-    /// constructor prevents leaking raw LMDB `txnid` values into `restored.sequence`.
-    pub fn from_recovery(r: &RecoveryReport, restored_commit_seq: Option<u64>) -> Self {
-        let status = match r.status {
-            RecoveryStatus::Fresh => "fresh",
-            RecoveryStatus::Clean => "clean",
-            RecoveryStatus::SameBootUnsyncedTail => "sameBootUnsyncedTail",
-            RecoveryStatus::RebootVerified => "rebootVerified",
-            RecoveryStatus::RebootRolledBack => "rebootRolledBack",
-        };
-        let restored = match r.status {
-            RecoveryStatus::RebootRolledBack => Some(RestoredReport { sequence: restored_commit_seq }),
-            _ => None,
-        };
-        Self {
-            status: status.to_owned(),
-            durable_txnid: r.durable.map(|d| d.txnid),
-            observed_txnid: r.observed_txnid,
-            valid_slots: r.valid_slots,
-            restored,
-        }
-    }
 }
 
 /// Converts a compiled `CompiledSchema` back into a portable `RawSchema` (for `dump` and `getSchema`).

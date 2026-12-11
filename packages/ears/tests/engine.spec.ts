@@ -76,7 +76,7 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
     const engine = createEarsEngine({ database: handle.database });
 
     expect(engine.admin.readOnly).toBe(false);
-    expect(engine.admin.openReport.status).toBe('fresh');
+    expect(engine.admin.openReport.restored).toBeUndefined();
 
     const res = engine.batch((b) => {
       const u = b.create('User', { name: 'Ada', email: 'ada@example.com' }, 'u-ada');
@@ -214,7 +214,6 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
       const engine = await openEngineAsync({
         path: dir,
         schema: baseSchema,
-        durability: 'strict',
         buildPolicy: 'eager',
       });
       engine.create('Task', { title: 'Rename me', done: false }, 't-1');
@@ -865,7 +864,7 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
 
   it('autoMaintain cooperatively drains background work on clock ticks and stops cleanly on close()', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ears-automaintain-'));
-    const nativeDb = openDatabase({ path: dir, durability: 'unsafe' });
+    const nativeDb = openDatabase({ path: dir});
     let now = 1_000;
     const timers = new Map<number, { due: number; fn: () => void }>();
     let nextId = 1;
@@ -984,7 +983,7 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
         }
       };
 
-      const rawDb = openDatabase({ path: dir, durability: 'unsafe' });
+      const rawDb = openDatabase({ path: dir});
       let failOnce = true;
       let driveCalls = 0;
       const wrappedDb = new Proxy(rawDb, {
@@ -1068,7 +1067,7 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
             return () => {};
           },
         };
-        const db2 = openDatabase({ path: dir2, durability: 'unsafe' });
+        const db2 = openDatabase({ path: dir2});
         const eng2 = createEarsEngine({
           database: db2,
           clock: syncClock,
@@ -1112,7 +1111,7 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
         },
         relations: {},
       };
-      const db1 = openDatabase({ path: dir, schema: vecSchema, durability: 'unsafe' });
+      const db1 = openDatabase({ path: dir, schema: vecSchema});
       const eng1 = createEarsEngine({ database: db1 });
       const id = eng1.create('Doc', { title: 'pending-on-disk' }, 'd-1');
       eng1.setEmbeddings('emb', id, [[1, 0, 0, 0]]);
@@ -1131,7 +1130,7 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
           };
         },
       };
-      const db2 = openDatabase({ path: dir, durability: 'unsafe' });
+      const db2 = openDatabase({ path: dir});
       const eng2 = createEarsEngine({
         database: db2,
         clock,

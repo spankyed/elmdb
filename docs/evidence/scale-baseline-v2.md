@@ -87,6 +87,6 @@ Built graph in `2,042.1 ms` | `data.mdb = 132.55 MiB` | `RSS = 478.2 MiB`.
 | `watch_notify_2000_steady` | 42.3 µs | 57.8 µs | 85.2 µs | total_due_after_50=25 |
 
 > **Notes:**
-> - `Strict` throughput scales **7.75×** from 1 thread (`81.4 commits/s`) to 16 threads (`630.9 commits/s`) via leader-follower group-commit coalescing (`crates/elmdb/src/group_commit.rs`).
+> - `Strict` throughput scales **7.75×** from 1 thread (`81.4 commits/s`) to 16 threads (`630.9 commits/s`) via leader-follower group-commit coalescing (historical v2 LMDB baseline; removed in v3 hardwood cutover).
 > - `Grouped` throughput under 4–16 concurrent writers reflects the bounded periodic sync worker and retained-freelist backpressure cap preventing unbounded unsynced growth.
 > - `watch_notify_*_steady` holds flat at `42.3–49.5 µs` p50 from 100 to 2,000 watches because `TopKWatermark` skips invalidating out-of-window `OrderSlice(limit=10)` watches (`total_due_after_50=25` independent of watch count).

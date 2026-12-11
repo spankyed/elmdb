@@ -2130,19 +2130,15 @@ mod phase2_graph_tests {
     #[test]
     fn similarity_any_include_trashed_skips_missing_entity_and_enforces_meta_cache_budget() {
         use elmdb_engine::{PackedRow, RelKey, RowHeader};
-        use elmdb_sim::{SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::{BootId, DurabilityGate, DurabilityMode, GatedWriteTxn};
+        use elmdb_sim::{SimKvConfig, SimKvStore};
+        use elmdb_storage::{KvMut, KvStore, KvWrite};
         use std::collections::BTreeMap;
-        use std::path::PathBuf;
 
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x66; 16]));
-        let (gate, _) =
-            DurabilityGate::open(store, vfs, PathBuf::from("/sim-sim-missing"), DurabilityMode::Unsafe).unwrap();
-        let mut txn = gate.begin_write().unwrap();
+        let mut txn = store.begin_write().unwrap();
         let dbs = SystemDbs::open_or_create(&mut txn).unwrap();
 
-        fn put_entity(txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>, dbs: &SystemDbs, ek: u64) {
+        fn put_entity(txn: &mut <SimKvStore as KvStore>::RwTxn, dbs: &SystemDbs, ek: u64) {
             let row = PackedRow {
                 header: RowHeader::new(TypeId(1), 0, format!("e{ek}"), 1, 1, 1, 0),
                 fields: BTreeMap::new(),
@@ -2151,14 +2147,7 @@ mod phase2_graph_tests {
             let raw = elmdb_engine::row::encode_row(&row).unwrap().row_bytes;
             txn.put(dbs.entities, &EntityKey(ek).to_ne_bytes(), &raw).unwrap();
         }
-        fn put_adj(
-            txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>,
-            dbs: &SystemDbs,
-            tag: u8,
-            owner: u64,
-            peer: u64,
-            rk: u64,
-        ) {
+        fn put_adj(txn: &mut <SimKvStore as KvStore>::RwTxn, dbs: &SystemDbs, tag: u8, owner: u64, peer: u64, rk: u64) {
             let mut k = [0u8; 19];
             k[0] = tag;
             k[1..9].copy_from_slice(&EntityKey(owner).to_be_bytes());
@@ -2187,7 +2176,7 @@ mod phase2_graph_tests {
         put_adj(&mut txn, &dbs, TAG_ADJ_IN, 2, 99, 4);
         txn.commit().unwrap();
 
-        let ro = gate.begin_read().unwrap();
+        let ro = store.begin_read().unwrap();
         // With `SimilarityCandidates::Any` + `include_trashed: true`, dangling entity 99 must be excluded.
         let opts_inc = GraphBuildOpts { include_trashed: true, ..GraphBuildOpts::default() };
         let j = jaccard_similar_tracked(
@@ -2462,24 +2451,13 @@ mod phase2_graph_tests {
     #[test]
     fn adamic_adar_sorted_mids_and_scores_slot_budget_boundaries() {
         use elmdb_engine::RelKey;
-        use elmdb_sim::{SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::{BootId, DurabilityGate, DurabilityMode, GatedWriteTxn};
-        use std::path::PathBuf;
+        use elmdb_sim::{SimKvConfig, SimKvStore};
+        use elmdb_storage::{KvMut, KvStore, KvWrite};
 
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x67; 16]));
-        let (gate, _) =
-            DurabilityGate::open(store, vfs, PathBuf::from("/sim/aa-slot-budget"), DurabilityMode::Unsafe).unwrap();
-        let mut txn = gate.begin_write().unwrap();
+        let mut txn = store.begin_write().unwrap();
         let dbs = SystemDbs::open_or_create(&mut txn).unwrap();
-        fn put_adj(
-            txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>,
-            dbs: &SystemDbs,
-            tag: u8,
-            owner: u64,
-            peer: u64,
-            rk: u64,
-        ) {
+        fn put_adj(txn: &mut <SimKvStore as KvStore>::RwTxn, dbs: &SystemDbs, tag: u8, owner: u64, peer: u64, rk: u64) {
             let mut k = [0u8; 19];
             k[0] = tag;
             k[1..9].copy_from_slice(&EntityKey(owner).to_be_bytes());
@@ -2493,7 +2471,7 @@ mod phase2_graph_tests {
         const TAG_ADJ_OUT: u8 = 0x01;
         const TAG_ADJ_IN: u8 = 0x02;
         let mut next_rk = 1u64;
-        let mut link = |txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>, src: u64, dst: u64| {
+        let mut link = |txn: &mut <SimKvStore as KvStore>::RwTxn, src: u64, dst: u64| {
             let rk = next_rk;
             next_rk += 1;
             put_adj(txn, &dbs, TAG_ADJ_OUT, src, dst, rk);
@@ -2513,7 +2491,7 @@ mod phase2_graph_tests {
         link(&mut txn, 101, 201);
         txn.commit().unwrap();
 
-        let ro = gate.begin_read().unwrap();
+        let ro = store.begin_read().unwrap();
         let empty = FxHashSet::default();
         // Verify exact sorted_mids boundary (48 ok, 47 ResourceLimit) kills `>` -> `>=` and `>` -> `==`.
         let sm_ok = GraphBuildOpts { include_trashed: true, max_heap_bytes: 48, ..GraphBuildOpts::default() };
@@ -2697,17 +2675,13 @@ mod phase2_graph_tests {
     #[test]
     fn jaccard_cardinality_fast_paths_upper_bound_pruning_and_parallel_edge_dedup() {
         use elmdb_engine::RelKey;
-        use elmdb_sim::{SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::{BootId, DurabilityGate, DurabilityMode, GatedWriteTxn};
-        use std::path::PathBuf;
+        use elmdb_sim::{SimKvConfig, SimKvStore};
+        use elmdb_storage::{KvMut, KvStore, KvWrite};
 
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x68; 16]));
-        let (gate, _) =
-            DurabilityGate::open(store, vfs, PathBuf::from("/sim_jaccard_fast_paths"), DurabilityMode::Unsafe).unwrap();
-        let mut txn = gate.begin_write().unwrap();
+        let mut txn = store.begin_write().unwrap();
         let dbs = SystemDbs::open_or_create(&mut txn).unwrap();
-        let put_entity = |txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>, ek: u64, trashed: bool| {
+        let put_entity = |txn: &mut <SimKvStore as KvStore>::RwTxn, ek: u64, trashed: bool| {
             let mut header =
                 elmdb_engine::RowHeader::new(TypeId(1), 0, format!("e{ek}"), 1, 1, 1, if trashed { 2 } else { 0 });
             header.set_trashed(trashed);
@@ -2718,7 +2692,7 @@ mod phase2_graph_tests {
         const TAG_ADJ_OUT: u8 = 0x01;
         const TAG_ADJ_IN: u8 = 0x02;
         let mut next_rel = 1u64;
-        let mut add_edge = |txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>, kind: u16, src: u64, dst: u64| {
+        let mut add_edge = |txn: &mut <SimKvStore as KvStore>::RwTxn, kind: u16, src: u64, dst: u64| {
             let rk = RelKey(next_rel);
             next_rel += 1;
             for (tag, owner, peer) in [(TAG_ADJ_OUT, src, dst), (TAG_ADJ_IN, dst, src)] {
@@ -2781,7 +2755,7 @@ mod phase2_graph_tests {
         add_edge(&mut txn, 4, 305, 311);
         txn.commit().unwrap();
 
-        let ro = gate.begin_read().unwrap();
+        let ro = store.begin_read().unwrap();
         let live_opts = GraphBuildOpts::default();
 
         // 1. `AlwaysEmpty`: returns empty in O(1) with ZERO adj or entity reads (and honors cancel).

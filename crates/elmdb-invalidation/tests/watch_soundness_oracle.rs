@@ -18,8 +18,7 @@ use elmdb_query::{
     EdgeDir, ExecBudgets, ExecMode, FilterExpr, LogicalNode, LogicalPlan, OrderDir, OrderSpec, QueryEngine,
     QueryOutput, QueryResult, SourceSpec, TerminalSpec,
 };
-use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimRng, SimVfs};
-use elmdb_storage::{BootId, DurabilityMode};
+use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimRng};
 use elmdb_wire::{CanonicalValue, EntityTarget, WireOp};
 
 fn hash_query_output(out: &QueryOutput) -> Option<[u8; 16]> {
@@ -146,19 +145,9 @@ fn randomized_watch_soundness_oracle_zero_false_negatives() {
     for seed in 0..seeds {
         let mut rng = SimRng::seeded(0x0ACE_0000_0000_0001u64.wrapping_add(seed.wrapping_mul(0x517C_C1B7_2722_0A95)));
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0xB2; 16]));
         let clock = SimClock::default();
         let registry = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-        let (engine, _) = Engine::open_with_options(
-            store,
-            vfs,
-            clock,
-            "/sim-watch-oracle",
-            DurabilityMode::Unsafe,
-            registry as _,
-            false,
-        )
-        .expect("open engine");
+        let engine = Engine::open_with_options(store, clock, registry as _, false).expect("open engine");
         engine.set_schema(&oracle_schema()).expect("set schema");
 
         // Seed initial entities so HasLink target keys and updates have real targets.
@@ -177,14 +166,16 @@ fn randomized_watch_soundness_oracle_zero_false_negatives() {
             });
         }
         let outcome = engine.execute_batch(&init_ops).expect("init docs");
-        {
-            let (ro, _) = engine.begin_read_pinned().expect("read pinned");
-            let dbs = engine.dbs();
-            for eid in &outcome.created_ids {
-                let ek = lookup_ext_id_in_txn(&ro, &dbs, eid).expect("lookup").expect("created");
-                live_ids.push((eid.clone(), ek));
-            }
-        }
+        engine
+            .with_read_pinned(|ro, _| {
+                let dbs = engine.dbs();
+                for eid in &outcome.created_ids {
+                    let ek = lookup_ext_id_in_txn(ro, &dbs, eid)?.expect("created");
+                    live_ids.push((eid.clone(), ek));
+                }
+                Ok(())
+            })
+            .expect("read pinned");
 
         let schema = engine.schema();
         let td = schema.type_by_name("Doc").unwrap();
@@ -399,13 +390,17 @@ fn randomized_watch_soundness_oracle_zero_false_negatives() {
                 Err(_) => continue,
             };
             if !outcome.created_ids.is_empty() {
-                let (ro, _) = engine.begin_read_pinned().expect("read pinned");
-                let dbs = engine.dbs();
-                for eid in &outcome.created_ids {
-                    if let Some(ek) = lookup_ext_id_in_txn(&ro, &dbs, eid).expect("lookup") {
-                        live_ids.push((eid.clone(), ek));
-                    }
-                }
+                engine
+                    .with_read_pinned(|ro, _| {
+                        let dbs = engine.dbs();
+                        for eid in &outcome.created_ids {
+                            if let Some(ek) = lookup_ext_id_in_txn(ro, &dbs, eid)? {
+                                live_ids.push((eid.clone(), ek));
+                            }
+                        }
+                        Ok(())
+                    })
+                    .expect("read pinned");
             }
             if let Some(summary) = outcome.summary.as_ref() {
                 let cur_schema = engine.schema();

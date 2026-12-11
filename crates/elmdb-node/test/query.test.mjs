@@ -36,7 +36,7 @@ const schema = {
 
 test('queries cover filters, ICU order, BM25F, trigram, vector, PPR, Leiden, aggregates, and queryAsync', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'elmdb-v2-q-'));
-  const db = Database.open(dir, { schema, durability: 'unsafe', buildPolicy: 'eager' });
+  const db = Database.open(dir, { schema, buildPolicy: 'eager' });
   t.after(() => {
     try { db.close(); } finally { rmSync(dir, { recursive: true, force: true }); }
   });

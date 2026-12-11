@@ -2,25 +2,20 @@
 //!
 //! Run nightly and on PRs touching this file by `.github/workflows/lossy-filesystem.yml`:
 //! 1. `a_filesystem_that_drops_what_was_not_synced_leaves_each_database_at_its_last_sync`:
-//!    - Writer runs in `DurabilityMode::Grouped`, calls `flush()` every `SYNC_EVERY` commits,
-//!      writes 1..=4 unsynced commits, and aborts.
+//!    - Writer calls `flush()` every `SYNC_EVERY` commits, writes 1..=4 unsynced commits, and aborts.
 //!    - LazyFS clears its unsynced page cache (`lazyfs::clear-cache`) and drops kernel page caches.
 //!    - Reopened DB MUST pass `check(None)` and hold exact `model_after(synced)`.
-//!    - With `ELMDB_LOSSY_UNSYNCED=1` (negative control: `DurabilityMode::Unsafe` skipping `flush()`),
+//!    - With `ELMDB_LOSSY_UNSYNCED=1` (negative control skipping `flush()`),
 //!      LazyFS drops the claimed synced writes and the test MUST fail at the model check.
-//! 2. `a_filesystem_that_drops_what_was_not_synced_with_grouped_periodic_timer`:
-//!    - Verifies `GroupedSyncWorker` periodic timer seals commits durably over LazyFS without
-//!      explicit `sync()` / `flush()`.
-//! 3. `a_filesystem_that_tears_a_write_leaves_each_database_at_its_last_sync`:
+//! 2. `a_filesystem_that_tears_a_write_leaves_each_database_at_its_last_sync`:
 //!    - LazyFS `torn-op` splits a write to `journal-0000000000000000` into 3 parts (`persist=[1,3]`)
 //!      and crashes.
-//!    - Writer runs in `DurabilityMode::Strict` until the torn write kills it.
+//!    - Writer flushes every commit until the torn write kills it.
 //!    - After remounting LazyFS, reopened DB MUST pass `check(None)` and hold `model_after(synced)`
 //!      (or `model_after(synced + 1)` if the tear happened after the commit finished).
-//! 4. `torn_journal_tail_recovers_cleanly_and_corrupt_header_fails_closed` (always-on unit test, no FUSE required):
+//! 3. `torn_journal_tail_recovers_cleanly_and_corrupt_header_fails_closed` (always-on unit test, no FUSE required):
 //!    - Appends torn non-zero bytes to the newest hardwood journal segment and verifies clean
-//!      recovery (`rebootRolledBack` + `restored.is_some()`), then corrupts `data` header and
-//!      verifies fail-closed rejection.
+//!      recovery (`restored.is_some()`), then corrupts `data` header and verifies fail-closed rejection.
 
 use std::collections::BTreeMap;
 use std::io::{Seek, SeekFrom, Write};
@@ -28,9 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use elmdb::protocol::{FieldDefinition, FieldSpec, IndexDefinition, OpenReport, Schema, TypeDefinition};
-use elmdb::{
-    BuildPolicy, CanonicalValue, Database, Durability, DurabilityMode, EntityTarget, ErrorCode, OpenOptions, WireOp,
-};
+use elmdb::{BuildPolicy, CanonicalValue, Database, EntityTarget, ErrorCode, OpenOptions, WireOp};
 
 const COMMITS: usize = 24;
 const SYNC_EVERY: usize = 6;
@@ -108,15 +101,8 @@ fn newest_journal_segment(dir: &Path) -> PathBuf {
 }
 
 fn held_at(dir: &Path, ids: usize) -> Result<(Model, OpenReport), String> {
-    let db = Database::open(
-        dir,
-        OpenOptions {
-            durability: DurabilityMode::Strict,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
-    )
-    .map_err(|e| format!("open: {e}"))?;
+    let db = Database::open(dir, OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() })
+        .map_err(|e| format!("open: {e}"))?;
     let open_report = db.open_report().clone();
     let report = db.check(None).map_err(|e| format!("check: {e}"))?;
     if !report.clean {
@@ -143,11 +129,7 @@ fn torn_journal_tail_recovers_cleanly_and_corrupt_header_fails_closed() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(
         dir.path(),
-        OpenOptions {
-            durability: DurabilityMode::Strict,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .unwrap();
     db.set_schema(&schema()).unwrap();
@@ -157,14 +139,13 @@ fn torn_journal_tail_recovers_cleanly_and_corrupt_header_fails_closed() {
     }
     db.close().unwrap();
 
-    // 1. Clean reopen reports `status == "clean"` and matches exact model.
+    // 1. Clean reopen omits `restored` and matches exact model.
     let (recovered, report) = held_at(dir.path(), 4).unwrap();
     assert_eq!(recovered, model);
-    assert_eq!(report.status, "clean");
     assert!(report.restored.is_none());
 
     // 2. Inject non-zero torn bytes past the committed tail in the newest journal segment:
-    //    reopen must recover cleanly to `model` with `status == "rebootRolledBack"` and `restored.is_some()`.
+    //    reopen must recover cleanly to `model` with `restored.is_some()`.
     let seg = newest_journal_segment(dir.path());
     let seg_len = std::fs::metadata(&seg).unwrap().len();
     {
@@ -176,18 +157,13 @@ fn torn_journal_tail_recovers_cleanly_and_corrupt_header_fails_closed() {
     }
     let (recovered, report) = held_at(dir.path(), 4).unwrap();
     assert_eq!(recovered, model);
-    assert_eq!(report.status, "rebootRolledBack");
     assert!(report.restored.is_some());
 
     // 3. Corrupting the hardwood `data` header fails closed with Corrupted or NotADatabase.
     std::fs::write(dir.path().join("data"), b"corrupt-hardwood-data-header-bytes").unwrap();
     let err = Database::open(
         dir.path(),
-        OpenOptions {
-            durability: DurabilityMode::Strict,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .err()
     .expect("corrupting hardwood data header must fail closed");
@@ -205,27 +181,12 @@ fn child_writes_until_it_dies() {
     let unsynced = std::env::var("ELMDB_LOSSY_UNSYNCED").is_ok();
     let torn = std::env::var("ELMDB_LOSSY_TORN").is_ok();
 
-    let mode = if torn {
-        DurabilityMode::Strict
-    } else if unsynced {
-        DurabilityMode::Unsafe
-    } else {
-        DurabilityMode::Grouped
-    };
-
-    let db = Database::open(
-        &path,
-        OpenOptions {
-            durability: mode,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            group_commit_interval: std::time::Duration::ZERO,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let db =
+        Database::open(&path, OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() })
+            .unwrap();
     db.set_schema(&schema()).unwrap();
-    if !unsynced && !torn {
-        // Persist initial schema before starting grouped workload so even synced == 0 is clean.
+    if !unsynced {
+        // Persist initial schema before starting workload so even synced == 0 is clean.
         db.flush().unwrap();
     }
 
@@ -233,7 +194,7 @@ fn child_writes_until_it_dies() {
     for n in 0..COMMITS {
         commit(&db, &mut model, n);
         if torn {
-            // Strict mode fsyncs every commit before returning.
+            db.flush().unwrap();
             println!("synced {}", n + 1);
             let _ = std::io::stdout().flush();
             continue;
@@ -293,16 +254,10 @@ fn a_filesystem_that_drops_what_was_not_synced_leaves_each_database_at_its_last_
         let dropped = Command::new("sh").arg(&lose).status().unwrap();
         assert!(dropped.success(), "round {round}: lose.sh failed");
 
-        let (actual, open_report) = held_at(&path, COMMITS).unwrap_or_else(|e| {
+        let (actual, _open_report) = held_at(&path, COMMITS).unwrap_or_else(|e| {
             panic!("round {round}, synced at {synced}: failed to reopen/check after cache drop: {e}")
         });
         assert_eq!(actual, model_after(synced), "round {round}, synced at {synced}");
-        if !unsynced {
-            assert!(
-                matches!(open_report.status.as_str(), "clean" | "rebootRolledBack"),
-                "round {round}: unexpected open_report {open_report:?}"
-            );
-        }
     }
 }
 
@@ -357,81 +312,4 @@ fn a_filesystem_that_tears_a_write_leaves_each_database_at_its_last_sync() {
             (synced + 1).min(COMMITS)
         );
     }
-}
-
-/// Child writer verifying Grouped periodic timer sync over LazyFS without calling `sync()`/`flush()`.
-#[test]
-#[ignore = "run only by the LazyFS Grouped periodic-timer test as a child process"]
-fn child_writes_with_grouped_periodic_timer() {
-    let Ok(path) = std::env::var("ELMDB_LOSSY_DB") else {
-        return;
-    };
-    let db = Database::open(
-        &path,
-        OpenOptions {
-            durability: DurabilityMode::Grouped,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            group_commit_interval: std::time::Duration::from_millis(50),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    db.set_schema(&schema()).unwrap();
-
-    let mut model = Model::new();
-    let mut target_seq = 0u64;
-    for n in 0..8 {
-        target_seq = commit(&db, &mut model, n);
-    }
-    // Wait strictly for the Rust periodic timer (never calling sync()/flush()) to make commit 8 durable.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let mut sealed = false;
-    while std::time::Instant::now() < deadline {
-        if db.durable(target_seq).unwrap() == Durability::Durable {
-            sealed = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(sealed, "Grouped periodic timer did not make commits durable within 5s");
-    println!("timer-synced 8");
-    let _ = std::io::stdout().flush();
-
-    // Write 2 more commits and abort immediately before the next timer tick can sync them.
-    commit(&db, &mut model, 8);
-    commit(&db, &mut model, 9);
-    std::process::abort();
-}
-
-/// Run over LazyFS (`.github/workflows/lossy-filesystem.yml`): verifies Grouped periodic timer sync
-/// persists a consistent prefix across LazyFS `clear-cache` without manual `sync()`/`flush()`.
-#[test]
-#[ignore = "run by the lossy-filesystem job over LazyFS"]
-fn a_filesystem_that_drops_what_was_not_synced_with_grouped_periodic_timer() {
-    let dir = std::path::PathBuf::from(std::env::var("ELMDB_LOSSY_DIR").expect("ELMDB_LOSSY_DIR"));
-    let lose = std::env::var("ELMDB_LOSSY_LOSE").expect("ELMDB_LOSSY_LOSE");
-    let path = dir.join("grouped-timer");
-
-    let child = Command::new(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", "child_writes_with_grouped_periodic_timer", "--nocapture"])
-        .env("ELMDB_LOSSY_DB", &path)
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&child.stdout);
-    let stderr = String::from_utf8_lossy(&child.stderr);
-    assert!(!child.status.success(), "child should have aborted\nstdout:\n{said}\nstderr:\n{stderr}");
-    assert!(
-        said.contains("timer-synced 8"),
-        "periodic timer never sealed prefix (status={:?})\nstdout:\n{said}\nstderr:\n{stderr}",
-        child.status
-    );
-
-    let dropped = Command::new("sh").arg(&lose).status().unwrap();
-    assert!(dropped.success(), "lose.sh failed");
-
-    let (actual, open_report) = held_at(&path, 10)
-        .unwrap_or_else(|e| panic!("failed to reopen/check after Grouped periodic timer cache drop: {e}"));
-    // Must hold an exact consistent prefix >= 8 (8, 9, or 10 if timer fired before abort).
-    let matches_prefix = (8..=10).any(|k| actual == model_after(k));
-    assert!(matches_prefix, "reopened DB does not match any consistent prefix 8..=10 (report={open_report:?})");
 }

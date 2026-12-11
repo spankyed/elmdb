@@ -288,6 +288,7 @@ version = "0.1.0"
 dependencies = [
  "elmdb-storage",
  "hardwood",
+ "shuttle",
  "thiserror",
 ]
 
@@ -308,9 +309,7 @@ dependencies = [
 name = "elmdb-os"
 version = "0.1.0"
 dependencies = [
- "elmdb-storage",
  "libc",
- "sha2",
 ]
 
 [[package]]
@@ -358,17 +357,14 @@ name = "elmdb-sim"
 version = "0.1.0"
 dependencies = [
  "elmdb-storage",
- "sha2",
 ]
 
 [[package]]
 name = "elmdb-storage"
 version = "0.1.0"
 dependencies = [
- "getrandom 0.4.3",
  "loom",
  "parking_lot",
- "sha2",
  "shuttle",
  "thiserror",
 ]

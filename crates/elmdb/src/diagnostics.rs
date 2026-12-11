@@ -14,7 +14,6 @@ use std::cell::Cell;
 #[cfg(feature = "diagnostics")]
 use std::time::Instant;
 
-use elmdb_storage::DurabilityMode;
 #[cfg(feature = "diagnostics")]
 use elmdb_wire::ElmdbError;
 use elmdb_wire::Result;
@@ -31,13 +30,13 @@ pub mod names {
     /// A rebuild of one index or every index (`Database::rebuild`).
     pub const REBUILD: &str = "rebuild";
 
-    /// Operation outcome: `durable` (`Strict`), `committed` (`Grouped`/`Unsafe`), `failed`, or `abandoned`.
+    /// Operation outcome: `durable` (explicitly synced), `committed`, `failed`, or `abandoned`.
     pub const OUTCOME: &str = "outcome";
     /// A failed operation's `ErrorCode` wire string (matching JS `error.code`).
     pub const ERROR: &str = "error";
     /// Microseconds elapsed from span start to span end.
     pub const ELAPSED_US: &str = "elapsed_us";
-    /// Number of map doublings performed during `MapFull` retries in a write.
+    /// Legacy zero-growth counter name (hardwood auto-grows without LMDB map-full retries).
     pub const GROWTHS: &str = "growths";
 }
 
@@ -77,11 +76,10 @@ impl Op {
     }
 
     #[inline(always)]
-    pub(crate) fn write(mode: DurabilityMode) -> Self {
+    pub(crate) fn write(durable: bool) -> Self {
         #[cfg(feature = "diagnostics")]
         {
             use tracing::field::Empty;
-            let durable = mode == DurabilityMode::Strict;
             Self::live(
                 tracing::info_span!(
                     target: TARGET,
@@ -97,17 +95,16 @@ impl Op {
         }
         #[cfg(not(feature = "diagnostics"))]
         {
-            let _ = mode;
+            let _ = durable;
             Self {}
         }
     }
 
     #[inline(always)]
-    pub(crate) fn transact(mode: DurabilityMode) -> Self {
+    pub(crate) fn transact(durable: bool) -> Self {
         #[cfg(feature = "diagnostics")]
         {
             use tracing::field::Empty;
-            let durable = mode == DurabilityMode::Strict;
             Self::live(
                 tracing::info_span!(
                     target: TARGET,
@@ -123,17 +120,16 @@ impl Op {
         }
         #[cfg(not(feature = "diagnostics"))]
         {
-            let _ = mode;
+            let _ = durable;
             Self {}
         }
     }
 
     #[inline(always)]
-    pub(crate) fn rebuild(mode: DurabilityMode) -> Self {
+    pub(crate) fn rebuild(durable: bool) -> Self {
         #[cfg(feature = "diagnostics")]
         {
             use tracing::field::Empty;
-            let durable = mode == DurabilityMode::Strict;
             Self::live(
                 tracing::info_span!(
                     target: TARGET,
@@ -149,7 +145,7 @@ impl Op {
         }
         #[cfg(not(feature = "diagnostics"))]
         {
-            let _ = mode;
+            let _ = durable;
             Self {}
         }
     }
@@ -177,6 +173,7 @@ impl Op {
     }
 
     /// Increments the map-growth counter when this span is actively collected.
+    #[cfg(all(test, feature = "diagnostics"))]
     #[inline(always)]
     pub(crate) fn record_growth(&self) {
         #[cfg(feature = "diagnostics")]
@@ -408,7 +405,6 @@ mod tests {
         use std::sync::Arc;
         use std::time::Duration;
 
-        use elmdb_storage::DurabilityMode;
         use elmdb_wire::{ElmdbError, ErrorCode};
         use serde_json::Value;
 
@@ -422,14 +418,14 @@ mod tests {
         fn dropped_and_ended_ops_omit_zero_growths_and_measure_micros() {
             let collector = Arc::new(Collector::new(16));
             tracing::subscriber::with_default(Arc::clone(&collector), || {
-                let abandoned_with_growth = Op::write(DurabilityMode::Grouped);
+                let abandoned_with_growth = Op::write(false);
                 abandoned_with_growth.record_growth();
                 drop(abandoned_with_growth);
 
-                let abandoned_zero_growth = Op::write(DurabilityMode::Grouped);
+                let abandoned_zero_growth = Op::write(false);
                 drop(abandoned_zero_growth);
 
-                let ended_zero_growth = Op::write(DurabilityMode::Grouped);
+                let ended_zero_growth = Op::write(false);
                 std::thread::sleep(Duration::from_millis(2));
                 let _ = ended_zero_growth.ended(Ok(()));
             });
@@ -531,13 +527,13 @@ mod tests {
             // 3. Capacity overflow and `kept == 0`.
             let bounded = Arc::new(Collector::new(2));
             tracing::subscriber::with_default(Arc::clone(&bounded), || {
-                let outer = Op::transact(DurabilityMode::Strict);
+                let outer = Op::transact(true);
                 outer.in_scope(|| {
-                    let inner = Op::write(DurabilityMode::Strict);
+                    let inner = Op::write(true);
                     let _ = inner.ended(Err::<(), _>(ElmdbError::new(ErrorCode::UnknownIndex, "missing")));
                 });
                 let _ = outer.ended(Ok(()));
-                let third = Op::rebuild(DurabilityMode::Grouped);
+                let third = Op::rebuild(false);
                 third.record_rebuild_target("Doc", "tags");
                 let _ = third.ended(Ok(()));
             });
@@ -554,7 +550,7 @@ mod tests {
 
             let zero = Arc::new(Collector::new(0));
             tracing::subscriber::with_default(Arc::clone(&zero), || {
-                let _ = Op::write(DurabilityMode::Unsafe).ended(Ok(()));
+                let _ = Op::write(false).ended(Ok(()));
             });
             let taken_zero = zero.take();
             assert_eq!(taken_zero.spans.len(), 0);

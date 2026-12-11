@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -14,8 +13,8 @@ use elmdb_query::{
     OrderDir, OrderSpec, QueryEngine, QueryReadRecorder, QueryResult, ScoreSpec, SourceSpec, TerminalSpec,
     TraverseSpec, extract_regex_trigrams, leapfrog_intersect,
 };
-use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
-use elmdb_storage::{BootId, DurabilityMode, KvCursor, KvRead, KvStore, OsVfs, SystemClock};
+use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+use elmdb_storage::{KvCursor, KvMut, KvRead, KvStore, SystemClock};
 use elmdb_vec::{VectorProjection, flush as flush_vec, set_entity_embeddings};
 use elmdb_wire::{CanonicalValue, EntityTarget, ErrorCode, WireOp};
 use tempfile::tempdir;
@@ -139,40 +138,27 @@ fn resolve_ids(schema: &CompiledSchema) -> Ids {
     }
 }
 
-type SimHarness = (Engine<SimKvStore, SimVfs, SimClock>, Arc<ProjectionRegistry<SimKvStore, SimVfs>>, Ids);
+type SimHarness = (Engine<SimKvStore, SimClock>, Arc<ProjectionRegistry<SimKvStore>>, Ids);
 
 fn open_sim(policy: BuildPolicy) -> SimHarness {
     let store = SimKvStore::new(SimKvConfig::default());
-    let vfs = SimVfs::new(BootId([1; 16]));
     let clock = SimClock::new(1_700_000_000_000);
     let reg = Arc::new(ProjectionRegistry::new(policy).with_external(Arc::new(VectorProjection)));
-    let (engine, _) = Engine::open_with_projections(
-        store,
-        vfs,
-        clock,
-        PathBuf::from("/sim/query"),
-        DurabilityMode::Strict,
-        Arc::clone(&reg) as _,
-    )
-    .unwrap();
+    let engine = Engine::open_with_projections(store, clock, Arc::clone(&reg) as _).unwrap();
     engine.set_schema(&test_schema()).unwrap();
     let ids = resolve_ids(&engine.schema());
     (engine, reg, ids)
 }
 
-fn flush_all<S: KvStore, V: elmdb_storage::Vfs, C: elmdb_storage::Clock>(
-    engine: &Engine<S, V, C>,
-    reg: &ProjectionRegistry<S, V>,
-    ids: &Ids,
-) {
+fn flush_all<S: KvStore, C: elmdb_storage::Clock>(engine: &Engine<S, C>, reg: &ProjectionRegistry<S>, ids: &Ids) {
     while reg.drive_build_chunk(engine, 1024).unwrap() {}
     flush_vec(engine, ids.idx_vec).unwrap();
     rank::flush_rank(engine, ids.idx_rank).unwrap();
 }
 
 /// Simple full-scan oracle for evaluating `FilterExpr` directly from primary `entities`.
-fn oracle_filter<S: KvStore, V: elmdb_storage::Vfs, C: elmdb_storage::Clock>(
-    engine: &Engine<S, V, C>,
+fn oracle_filter<S: KvStore, C: elmdb_storage::Clock>(
+    engine: &Engine<S, C>,
     type_id: TypeId,
     include_trashed: bool,
     expr: &FilterExpr,
@@ -1298,15 +1284,7 @@ fn live_lmdb_end_to_end_query_suite() {
     let store = HardwoodKvStore::open(&db_dir, false).unwrap();
     let reg =
         Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange).with_external(Arc::new(VectorProjection)));
-    let (engine, _) = Engine::open_with_projections(
-        store,
-        OsVfs::new(),
-        SystemClock::default(),
-        db_dir,
-        DurabilityMode::Strict,
-        Arc::clone(&reg) as _,
-    )
-    .unwrap();
+    let engine = Engine::open_with_projections(store, SystemClock::default(), Arc::clone(&reg) as _).unwrap();
     engine.set_schema(&test_schema()).unwrap();
     let ids = resolve_ids(&engine.schema());
 
@@ -1374,19 +1352,10 @@ fn review_regression_compound_value_count_cache_and_cross_type_ranges() {
     );
 
     let store = SimKvStore::new(SimKvConfig::default());
-    let vfs = SimVfs::new(BootId([2; 16]));
     let clock = SimClock::new(1_700_000_000_000);
     let reg =
         Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange).with_external(Arc::new(VectorProjection)));
-    let (engine, _) = Engine::open_with_projections(
-        store,
-        vfs,
-        clock,
-        PathBuf::from("/sim/compound"),
-        DurabilityMode::Strict,
-        Arc::clone(&reg) as _,
-    )
-    .unwrap();
+    let engine = Engine::open_with_projections(store, clock, Arc::clone(&reg) as _).unwrap();
     engine.set_schema(&s).unwrap();
     let ids = resolve_ids(&engine.schema());
     let qe = QueryEngine::default();
@@ -2676,17 +2645,8 @@ fn pr273_review_oversized_text_rank_zero_unique_num_sum_and_inf() {
         },
     );
     let store = SimKvStore::new(SimKvConfig::default());
-    let vfs = SimVfs::new(BootId([0x74; 16]));
     let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-    let (engine, _) = Engine::open_with_projections(
-        store,
-        vfs,
-        SimClock::new(1_700_000_000_000),
-        PathBuf::from("/sim/pr273_query"),
-        DurabilityMode::Strict,
-        Arc::clone(&reg) as _,
-    )
-    .unwrap();
+    let engine = Engine::open_with_projections(store, SimClock::new(1_700_000_000_000), Arc::clone(&reg) as _).unwrap();
     engine.set_schema(&s).unwrap();
     let ids = resolve_ids(&engine.schema());
     let qe = QueryEngine::default();
@@ -2910,18 +2870,9 @@ fn phase2_fast_path_telemetry_and_mutant_boundaries() {
     }
 
     let store = SimKvStore::new(SimKvConfig::default());
-    let vfs = SimVfs::new(BootId([0x66; 16]));
     let clock = SimClock::new(10_000);
     let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-    let (engine, _) = Engine::open_with_projections(
-        store,
-        vfs,
-        clock,
-        PathBuf::from("/phase2_mutants"),
-        DurabilityMode::Unsafe,
-        Arc::clone(&reg) as _,
-    )
-    .unwrap();
+    let engine = Engine::open_with_projections(store, clock, Arc::clone(&reg) as _).unwrap();
 
     let mut rec_fields = BTreeMap::new();
     rec_fields.insert("b".into(), RawField { kind: RawFieldKind::Boolean, optional: true, nullable: true });
@@ -3887,11 +3838,9 @@ fn phase2_round2_mutant_kill_coverage() {
     let raw = RawSchema { types, relations };
 
     let store = SimKvStore::new(SimKvConfig::default());
-    let vfs = SimVfs::new(BootId([0x88; 16]));
     let clock = SimClock::default();
     let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-    let (engine, _) =
-        Engine::open_with_options(store, vfs, clock, "/sim-p2-r2", DurabilityMode::Unsafe, reg as _, false).unwrap();
+    let engine = Engine::open_with_options(store, clock, reg as _, false).unwrap();
     engine.set_schema(&raw).unwrap();
 
     // Seed 270 entities (> BATCH_SIZE=256!) so TypeIndex/AllEntities/Filter/Distinct cross batch boundaries
@@ -4529,11 +4478,9 @@ fn phase4_topk_watermark_recording_and_covering_paths() {
     let raw = RawSchema { types, relations: BTreeMap::new() };
 
     let store = SimKvStore::new(SimKvConfig::default());
-    let vfs = SimVfs::new(BootId([0x91; 16]));
     let clock = SimClock::default();
     let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-    let (engine, _) =
-        Engine::open_with_options(store, vfs, clock, "/sim-p4-topk", DurabilityMode::Unsafe, reg as _, false).unwrap();
+    let engine = Engine::open_with_options(store, clock, reg as _, false).unwrap();
     engine.set_schema(&raw).unwrap();
 
     // Seed 280 rows (> BATCH_SIZE=256!) so `eval_order_slice` Top-K loop pulls multiple chunks!

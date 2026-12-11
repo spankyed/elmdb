@@ -674,17 +674,17 @@ fn trash_and_restore_invalidate_both_live_and_with_trashed_count_watches() {
 fn rank_select_and_second_thread_readers_are_zero_hop_o_log_n() {
     let _serial = COUNT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use elmdb_hardwood::HardwoodKvStore;
-    use elmdb_storage::{DbFlags, KvRead, KvStore, KvWrite};
+    use elmdb_storage::{DbFlags, KvMut, KvRead, KvStore, KvWrite};
 
     let dir = tempfile::tempdir().expect("tempdir");
     let store = HardwoodKvStore::open(dir.path(), false).expect("open store");
     let tree = {
-        let mut tx = store.begin_write(()).expect("begin_write");
+        let mut tx = store.begin_write().expect("begin_write");
         let h = tx.open_subdb("ranked", DbFlags::DEFAULT).expect("open_subdb");
         for i in 0u32..1000 {
             tx.put(h, &i.to_be_bytes(), &i.to_le_bytes()).expect("put");
         }
-        let _ = tx.commit_raw().expect("commit");
+        let _ = tx.commit().expect("commit");
         h
     };
 

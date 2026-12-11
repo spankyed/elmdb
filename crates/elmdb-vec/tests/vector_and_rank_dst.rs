@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use elmdb_engine::{
@@ -8,8 +7,8 @@ use elmdb_engine::{
 };
 use elmdb_hardwood::HardwoodKvStore;
 use elmdb_projections::{BuildPolicy, ProjectionRegistry, rank};
-use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimRng, SimVfs};
-use elmdb_storage::{BootId, DbFlags, DurabilityMode, OsVfs, SystemClock};
+use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimRng};
+use elmdb_storage::{DbFlags, KvMut, KvRead, SystemClock};
 use elmdb_vec::{
     DEFAULT_DRAIN_BATCH, SearchNearOpts, VectorProjection, compact_now, cosine_similarity_f32, drain_pending_batch,
     flush, search_like, search_near, set_entity_embeddings, stats,
@@ -49,22 +48,11 @@ fn vec_and_rank_schema(quant: &str, dims: u32) -> RawSchema {
     RawSchema { types, relations }
 }
 
-fn open_sim(
-    policy: BuildPolicy,
-) -> (Engine<SimKvStore, SimVfs, SimClock>, Arc<ProjectionRegistry<SimKvStore, SimVfs>>) {
+fn open_sim(policy: BuildPolicy) -> (Engine<SimKvStore, SimClock>, Arc<ProjectionRegistry<SimKvStore>>) {
     let store = SimKvStore::new(SimKvConfig::default());
-    let vfs = SimVfs::new(BootId([1; 16]));
     let clock = SimClock::new(1_700_000_000_000);
     let reg = Arc::new(ProjectionRegistry::new(policy).with_external(Arc::new(VectorProjection)));
-    let (engine, _) = Engine::open_with_projections(
-        store,
-        vfs,
-        clock,
-        PathBuf::from("/sim/vec"),
-        DurabilityMode::Strict,
-        Arc::clone(&reg) as _,
-    )
-    .unwrap();
+    let engine = Engine::open_with_projections(store, clock, Arc::clone(&reg) as _).unwrap();
     (engine, reg)
 }
 
@@ -126,7 +114,7 @@ fn hnsw_sq8_f16_f32_read_your_writes_bounded_drain_and_recall() {
         {
             let (txn, schema) = engine.begin_read_pinned().unwrap();
             let def = schema.index_by_id(idx_id).unwrap();
-            let db = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+            let db = txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
             let pre_drain = search_near(&txn, &engine.dbs(), def, db, &query, SearchNearOpts::new(10)).unwrap();
             let pre_keys: Vec<EntityKey> = pre_drain.iter().map(|h| h.key).collect();
             assert_eq!(pre_keys, exact_top10, "pre-drain read-your-writes must be 100% exact ({quant})");
@@ -149,7 +137,7 @@ fn hnsw_sq8_f16_f32_read_your_writes_bounded_drain_and_recall() {
         {
             let (txn, schema) = engine.begin_read_pinned().unwrap();
             let def = schema.index_by_id(idx_id).unwrap();
-            let db = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+            let db = txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
             let hits = search_near(&txn, &engine.dbs(), def, db, &query, SearchNearOpts::new(10)).unwrap();
             assert_eq!(hits.len(), 10);
             let hit_set: FxHashSet<EntityKey> = hits.iter().map(|h| h.key).collect();
@@ -213,7 +201,7 @@ fn hnsw_generation_filter_prevents_stale_hits_on_update_trash_destroy() {
     {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let def = schema.index_by_id(idx_id).unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let near_x = search_near(&txn, &engine.dbs(), def, db, &v_x, SearchNearOpts::new(5)).unwrap();
         // Neither k1 (now v_y) nor k2 (v_z) should have similarity ~1.0 to v_x!
         for h in &near_x {
@@ -230,7 +218,7 @@ fn hnsw_generation_filter_prevents_stale_hits_on_update_trash_destroy() {
     {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let def = schema.index_by_id(idx_id).unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let hits = search_near(&txn, &engine.dbs(), def, db, &v_y, SearchNearOpts::new(5)).unwrap();
         assert!(!hits.iter().any(|h| h.key == k1), "trashed entity leaked into vector hits!");
     }
@@ -249,15 +237,7 @@ fn live_lmdb_vec_pending_survives_reopen_and_ping_pong_compaction_reclaims_tombs
         let reg = Arc::new(
             ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange).with_external(Arc::new(VectorProjection)),
         );
-        let (engine, _) = Engine::open_with_projections(
-            store,
-            OsVfs::new(),
-            SystemClock::new(),
-            dir.path(),
-            DurabilityMode::Strict,
-            Arc::clone(&reg) as _,
-        )
-        .unwrap();
+        let engine = Engine::open_with_projections(store, SystemClock::new(), Arc::clone(&reg) as _).unwrap();
         engine.set_schema(&vec_and_rank_schema("sq8", 8)).unwrap();
         idx_id = engine.schema().indexes.iter().find(|i| i.name == "emb").unwrap().id;
 
@@ -284,15 +264,7 @@ fn live_lmdb_vec_pending_survives_reopen_and_ping_pong_compaction_reclaims_tombs
         let reg = Arc::new(
             ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange).with_external(Arc::new(VectorProjection)),
         );
-        let (engine, _) = Engine::open_with_projections(
-            store,
-            OsVfs::new(),
-            SystemClock::new(),
-            dir.path(),
-            DurabilityMode::Strict,
-            Arc::clone(&reg) as _,
-        )
-        .unwrap();
+        let engine = Engine::open_with_projections(store, SystemClock::new(), Arc::clone(&reg) as _).unwrap();
         assert_eq!(stats(&engine, idx_id).unwrap().pending_count, 20);
         flush(&engine, idx_id).unwrap();
         let st1 = stats(&engine, idx_id).unwrap();
@@ -328,7 +300,7 @@ fn live_lmdb_vec_pending_survives_reopen_and_ping_pong_compaction_reclaims_tombs
 
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let def = schema.index_by_id(idx_id).unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let hits = search_near(&txn, &engine.dbs(), def, db, &query, SearchNearOpts::new(3)).unwrap();
         assert!(!hits.is_empty());
         assert!((hits[0].score - 1.0).abs() < 1e-5);
@@ -393,7 +365,7 @@ fn push_pagerank_preserves_zlg_invariant_across_dynamic_mutations_and_matches_re
     {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let def = schema.index_by_id(rank_id).unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let err_bound = rank::l1_error_bound(&txn, db).unwrap();
         assert!(err_bound < 1e-4, "L1 error bound too high after flush: {err_bound}");
         let top = rank::scan_ranked(&txn, db, false, Some(5)).unwrap();
@@ -436,7 +408,7 @@ fn push_pagerank_preserves_zlg_invariant_across_dynamic_mutations_and_matches_re
     let inc_scores: Vec<(EntityKey, f64)> = {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let def = schema.index_by_id(rank_id).unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         rank::scan_ranked(&txn, db, false, None).unwrap()
     };
 
@@ -445,7 +417,7 @@ fn push_pagerank_preserves_zlg_invariant_across_dynamic_mutations_and_matches_re
     let reb_scores: Vec<(EntityKey, f64)> = {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let def = schema.index_by_id(rank_id).unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         rank::scan_ranked(&txn, db, false, None).unwrap()
     };
     assert_eq!(inc_scores.len(), reb_scores.len());
@@ -552,7 +524,7 @@ fn review_regression_vec_tombstone_dominance_trash_restore_and_drop_purge() {
     {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let def = schema.index_by_id(idx_id).unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let hits = search_near(
             &txn,
             &engine.dbs(),
@@ -572,7 +544,7 @@ fn review_regression_vec_tombstone_dominance_trash_restore_and_drop_purge() {
     {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let def = schema.index_by_id(idx_id).unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         // Also verify exact_scan_allowed skips trashed entity!
         let mut only_160 = FxHashSet::default();
         only_160.insert(k160);
@@ -593,7 +565,7 @@ fn review_regression_vec_tombstone_dominance_trash_restore_and_drop_purge() {
     {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let def = schema.index_by_id(idx_id).unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let mut only_160 = FxHashSet::default();
         only_160.insert(k160);
         let hits = search_near(
@@ -625,15 +597,7 @@ fn child_compact_vec_index_helper() {
     let store = HardwoodKvStore::open(&dir, false).unwrap();
     let reg =
         Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange).with_external(Arc::new(VectorProjection)));
-    let (writer, _) = Engine::open_with_projections(
-        store,
-        OsVfs::new(),
-        SystemClock::new(),
-        &dir,
-        DurabilityMode::Strict,
-        Arc::clone(&reg) as _,
-    )
-    .unwrap();
+    let writer = Engine::open_with_projections(store, SystemClock::new(), Arc::clone(&reg) as _).unwrap();
     let idx_id = writer.schema().indexes.iter().find(|i| i.name == "emb").unwrap().id;
     compact_now(&writer, idx_id).unwrap();
 }
@@ -648,15 +612,7 @@ fn review_regression_lmdb_cross_handle_sees_newly_allocated_compaction_slot() {
         let reg_w = Arc::new(
             ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange).with_external(Arc::new(VectorProjection)),
         );
-        let (writer, _) = Engine::open_with_projections(
-            store_writer,
-            OsVfs::new(),
-            SystemClock::new(),
-            dir.path(),
-            DurabilityMode::Strict,
-            Arc::clone(&reg_w) as _,
-        )
-        .unwrap();
+        let writer = Engine::open_with_projections(store_writer, SystemClock::new(), Arc::clone(&reg_w) as _).unwrap();
         writer.set_schema(&vec_and_rank_schema("sq8", 4)).unwrap();
         let idx_id = writer.schema().indexes.iter().find(|i| i.name == "emb").unwrap().id;
         writer
@@ -674,8 +630,7 @@ fn review_regression_lmdb_cross_handle_sees_newly_allocated_compaction_slot() {
 
     // Open reader in THIS process BEFORE the child process allocates a brand-new compaction slot!
     let store_reader = HardwoodKvStore::open(dir.path(), false).unwrap();
-    let (reader, _) =
-        Engine::open(store_reader, OsVfs::new(), SystemClock::new(), dir.path(), DurabilityMode::Strict).unwrap();
+    let reader = Engine::open(store_reader, SystemClock::new()).unwrap();
 
     // Real child process compacts -> allocates a brand-new `SubDbSlot` never seen by `reader`'s initial registry!
     let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -688,11 +643,10 @@ fn review_regression_lmdb_cross_handle_sees_newly_allocated_compaction_slot() {
     // Reader MUST observe the new slot cleanly via `begin_read_pinned()` -> `ensure_subdbs_open()`!
     let (ro, schema) = reader.begin_read_pinned().unwrap();
     let def = schema.index_by_id(idx_id).unwrap();
-    let db = reader
-        .gate()
-        .open_subdb_ro(&ro, &def.tree_name(), DbFlags::DEFAULT)
+    let db = ro
+        .open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)
         .unwrap()
-        .expect("cross-process reader must resolve newly allocated compaction SubDbSlot!");
+        .expect("cross-process reader must resolve newly allocated compaction tree!");
     let hits = search_near(&ro, &reader.dbs(), def, db, &[1.0, 0.0, 0.0, 0.0], SearchNearOpts::new(1)).unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].key, k1);
@@ -735,7 +689,7 @@ fn batch3_multichunk_hnsw_beam_dedup_prevents_entity_starvation() {
 
     let (ro, schema) = engine.begin_read_pinned().unwrap();
     let def = schema.index_by_id(idx_id).unwrap();
-    let db = engine.gate().open_subdb_ro(&ro, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+    let db = ro.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
     let hits = search_near(
         &ro,
         &engine.dbs(),
@@ -801,14 +755,10 @@ fn phase3_sq4_vs_sq8_size_and_acorn_filtered_recall_pre_and_post_50pct_churn() {
         let reg = Arc::new(
             ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange).with_external(Arc::new(VectorProjection)),
         );
-        let sim_dir = format!("/sim-vec-phase3-{quant}");
-        let (engine, _) = Engine::open_with_projections(
+        let engine = Engine::open_with_projections(
             store,
-            SimVfs::new(BootId([0x33 + qi_mode as u8; 16])),
             SimClock::new(1_700_000_000_000),
-            std::path::Path::new(&sim_dir),
-            DurabilityMode::Unsafe,
-            Arc::clone(&reg) as Arc<dyn elmdb_engine::ProjectionSink<_, _>>,
+            Arc::clone(&reg) as Arc<dyn elmdb_engine::ProjectionSink<_>>,
         )
         .unwrap();
         engine.set_schema(&vec_and_rank_schema(quant, dims as u32)).unwrap();
@@ -850,7 +800,7 @@ fn phase3_sq4_vs_sq8_size_and_acorn_filtered_recall_pre_and_post_50pct_churn() {
         let measure_recall = |allowed_opt: Option<&FxHashSet<EntityKey>>, live_mask: &[bool]| -> f64 {
             let (ro, schema) = engine.begin_read_pinned().unwrap();
             let def = schema.index_by_id(idx_id).unwrap();
-            let db = engine.gate().open_subdb_ro(&ro, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+            let db = ro.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
             let mut hit_sum = 0usize;
             let k = 10usize;
             for q in &queries {
@@ -902,7 +852,7 @@ fn phase3_sq4_vs_sq8_size_and_acorn_filtered_recall_pre_and_post_50pct_churn() {
 
         let (ro_h, schema_h) = engine.begin_read_pinned().unwrap();
         let def_h = schema_h.index_by_id(idx_id).unwrap();
-        let db_h = engine.gate().open_subdb_ro(&ro_h, &def_h.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db_h = ro_h.open_subdb_existing(&def_h.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let health = elmdb_vec::vector_health_in_txn(&ro_h, db_h, def_h).unwrap();
         assert_eq!(health.live_nodes, (n / 2) as u64);
         assert_eq!(health.dead_nodes, (n / 2) as u64);

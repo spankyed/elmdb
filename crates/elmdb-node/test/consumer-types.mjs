@@ -86,7 +86,7 @@ import type { ErrorCode as ProtocolErrorCode } from 'elmdb/protocol/ErrorCode';
 ${protocolExports}
 
 export async function exerciseBinding(dir: string, schema: Schema, spec: QuerySpec): Promise<void> {
-  const options: OpenOptions = { readOnly: false, schema, durability: 'strict', buildPolicy: 'deferred' };
+  const options: OpenOptions = { readOnly: false, schema, buildPolicy: 'deferred' };
   const db: Database = Database.open(dir, options);
   const dbAsync: Database = await Database.openAsync(dir, options);
   void dbAsync;

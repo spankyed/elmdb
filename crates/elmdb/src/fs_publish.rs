@@ -2,7 +2,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
-use elmdb_storage::{OsVfs, Vfs};
+use elmdb_storage::sync_dir;
 use elmdb_wire::{ElmdbError, ErrorCode, Result};
 
 /// Returns the parent directory of `path`, defaulting to `.` when `path` is a bare filename.
@@ -137,7 +137,7 @@ where
     match link_fn(tmp_path, target) {
         Ok(()) => {
             let _ = fs::remove_file(tmp_path);
-            OsVfs::new().sync_dir(parent_dir(target))?;
+            sync_dir(parent_dir(target))?;
             Ok(())
         }
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
@@ -171,7 +171,7 @@ pub(crate) fn publish_file_create_new_fallback(tmp_path: &Path, target: &Path) -
         return Err(ElmdbError::new(ErrorCode::Io, format!("cannot publish file '{}': {e}", target.display())));
     }
     let _ = fs::remove_file(tmp_path);
-    OsVfs::new().sync_dir(parent_dir(target))?;
+    sync_dir(parent_dir(target))?;
     Ok(())
 }
 
@@ -224,8 +224,7 @@ pub(crate) fn atomic_publish_dir_new(staging: &Path, target_dir: &Path) -> Resul
     let (clean_target, _existing) = normalize_non_symlink_target_dir(target_dir)?;
     let target_dir = clean_target.as_path();
 
-    let vfs = OsVfs::new();
-    vfs.sync_dir(staging)?;
+    sync_dir(staging)?;
 
     elmdb_storage::failure_point!(
         FS_PUBLISH_RENAME at parent_dir(target_dir),
@@ -295,7 +294,7 @@ pub(crate) fn atomic_publish_dir_new(staging: &Path, target_dir: &Path) -> Resul
         }
     }
 
-    vfs.sync_dir(parent_dir(target_dir))?;
+    sync_dir(parent_dir(target_dir))?;
     Ok(())
 }
 
@@ -392,15 +391,14 @@ where
         ));
     }
 
-    let vfs = OsVfs::new();
-    vfs.sync_dir(staging)?;
+    sync_dir(staging)?;
 
     let parent = parent_dir(target_dir);
     match swap_fn(staging, target_dir) {
         Ok(()) => {
             // `staging` now holds the displaced previous backup; `target_dir` was never absent.
             let _ = fs::remove_dir_all(staging);
-            vfs.sync_dir(parent)?;
+            sync_dir(parent)?;
             return Ok(());
         }
         Err(e) if is_swap_unsupported(&e) => {}
@@ -419,7 +417,7 @@ where
         f.write_all(target_name.as_bytes())
             .map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot write backup swap target: {e}")))?;
         f.sync_all().map_err(|e| ElmdbError::new(ErrorCode::Io, format!("cannot sync backup swap target: {e}")))?;
-        vfs.sync_dir(parent)?;
+        sync_dir(parent)?;
     }
 
     if let Err(e) = fs::rename(target_dir, &old_aside) {
@@ -442,7 +440,7 @@ where
         }
     }
     let _old_cleanup = OldAsideCleanup { old_dir: old_aside, target_meta };
-    vfs.sync_dir(parent)?;
+    sync_dir(parent)?;
     Ok(())
 }
 
@@ -543,7 +541,6 @@ pub(crate) fn cleanup_stray_backup_dirs(parent: &Path, target_hint: Option<&Path
         return;
     };
     let names: Vec<String> = entries.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
-    let vfs = OsVfs::new();
     for name in names {
         let (run_key, kind) = if let Some(k) = name.strip_prefix(BACKUP_TMP_PREFIX) {
             (k, 0u8) // tmp dir
@@ -599,7 +596,7 @@ pub(crate) fn cleanup_stray_backup_dirs(parent: &Path, target_hint: Option<&Path
                             // promote `old_aside` back to `dst` instead of deleting the only copy!
                             if fs::rename(&dir_path, dst).is_ok() {
                                 let _ = fs::remove_file(&target_meta_path);
-                                let _ = vfs.sync_dir(parent);
+                                let _ = sync_dir(parent);
                             }
                         }
                         Some(_) => {

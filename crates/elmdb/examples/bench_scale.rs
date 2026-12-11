@@ -16,9 +16,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use elmdb::{
-    BuildPolicy, CompiledSchema, Database, DurabilityMode, ExecBudgets, FieldMask, FilterExpr, GraphAnalyzeSpec,
-    LogicalNode, LogicalPlan, OpenOptions, OrderDir, OrderSpec, QueryResult, RawEndpoint, RawField, RawFieldKind,
-    RawIndex, RawIndexKind, RawRelation, RawSchema, RawType, ScoreSpec, SourceSpec, TerminalSpec, protocol::QuerySpec,
+    BuildPolicy, CompiledSchema, Database, ExecBudgets, FieldMask, FilterExpr, GraphAnalyzeSpec, LogicalNode,
+    LogicalPlan, OpenOptions, OrderDir, OrderSpec, QueryResult, RawEndpoint, RawField, RawFieldKind, RawIndex,
+    RawIndexKind, RawRelation, RawSchema, RawType, ScoreSpec, SourceSpec, TerminalSpec, protocol::QuerySpec,
 };
 use elmdb_invalidation::WatchPolicy;
 use elmdb_sim::SimRng;
@@ -169,12 +169,7 @@ fn bench_relational(cfg: ScaleConfig) {
 
     let db = Database::open(
         tmp.path(),
-        OpenOptions {
-            durability: DurabilityMode::Unsafe,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            map_size: Some(256 * 1024 * 1024),
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .unwrap();
     db.set_raw_schema(&schema).unwrap();
@@ -443,12 +438,7 @@ fn bench_vector(cfg: ScaleConfig) {
 
     let db = Database::open(
         tmp.path(),
-        OpenOptions {
-            durability: DurabilityMode::Unsafe,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            map_size: Some(256 * 1024 * 1024),
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .unwrap();
     db.set_raw_schema(&schema).unwrap();
@@ -630,12 +620,7 @@ fn bench_vector(cfg: ScaleConfig) {
     }
     let db4 = Database::open(
         tmp_sq4.path(),
-        OpenOptions {
-            durability: DurabilityMode::Unsafe,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            map_size: Some(256 * 1024 * 1024),
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .unwrap();
     db4.set_raw_schema(&sq4_schema).unwrap();
@@ -733,12 +718,7 @@ fn bench_text_and_fuzzy(cfg: ScaleConfig) {
 
     let db = Database::open(
         tmp.path(),
-        OpenOptions {
-            durability: DurabilityMode::Unsafe,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            map_size: Some(256 * 1024 * 1024),
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .unwrap();
     db.set_raw_schema(&schema).unwrap();
@@ -897,12 +877,7 @@ fn bench_graph(cfg: ScaleConfig) {
 
     let db = Database::open(
         tmp.path(),
-        OpenOptions {
-            durability: DurabilityMode::Unsafe,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            map_size: Some(256 * 1024 * 1024),
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .unwrap();
     db.set_raw_schema(&schema).unwrap();
@@ -981,7 +956,7 @@ fn bench_writes_and_watches(cfg: ScaleConfig) {
     println!("| Workload | p50 | p95 | p99 | Throughput / Notes |");
     println!("|---|---:|---:|---:|---|");
 
-    for (mode_label, mode) in [("strict", DurabilityMode::Strict), ("grouped", DurabilityMode::Grouped)] {
+    for (mode_label, sync_each) in [("sync", true), ("async", false)] {
         for threads in [1usize, 4, 16] {
             let tmp = tempfile::tempdir().unwrap();
             let mut fields = BTreeMap::new();
@@ -992,12 +967,7 @@ fn bench_writes_and_watches(cfg: ScaleConfig) {
             let db = Arc::new(
                 Database::open(
                     tmp.path(),
-                    OpenOptions {
-                        durability: mode,
-                        build_policy: BuildPolicy::EagerInSchemaChange,
-                        map_size: Some(64 * 1024 * 1024),
-                        ..Default::default()
-                    },
+                    OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
                 )
                 .unwrap(),
             );
@@ -1019,6 +989,9 @@ fn bench_writes_and_watches(cfg: ScaleConfig) {
                             fields: vec![("v".into(), CanonicalValue::Int(i as i64))],
                         }])
                         .unwrap();
+                        if sync_each {
+                            db.sync().unwrap();
+                        }
                         lats.push(s.elapsed().as_secs_f64() * 1_000_000.0);
                     }
                     lats
@@ -1077,12 +1050,7 @@ fn bench_writes_and_watches(cfg: ScaleConfig) {
 
         let db = Database::open(
             tmp.path(),
-            OpenOptions {
-                durability: DurabilityMode::Unsafe,
-                build_policy: BuildPolicy::EagerInSchemaChange,
-                map_size: Some(64 * 1024 * 1024),
-                ..Default::default()
-            },
+            OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
         )
         .unwrap();
         db.set_raw_schema(&schema).unwrap();
@@ -1130,12 +1098,7 @@ fn bench_writes_and_watches(cfg: ScaleConfig) {
         let tmp_steady = tempfile::tempdir().unwrap();
         let db_s = Database::open(
             tmp_steady.path(),
-            OpenOptions {
-                durability: DurabilityMode::Unsafe,
-                build_policy: BuildPolicy::EagerInSchemaChange,
-                map_size: Some(64 * 1024 * 1024),
-                ..Default::default()
-            },
+            OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
         )
         .unwrap();
         db_s.set_raw_schema(&schema).unwrap();

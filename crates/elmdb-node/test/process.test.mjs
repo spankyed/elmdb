@@ -22,9 +22,9 @@ test('an open from a second elmdb binary in the process is refused, naming the r
   const printed = run(`
     const first = require(${JSON.stringify(binary)});
     const second = require(${JSON.stringify(copy)});
-    first.Database.open(${JSON.stringify(join(dir, 'a'))}, { durability: 'unsafe' });
+    first.Database.open(${JSON.stringify(join(dir, 'a'))});
     try {
-      second.Database.open(${JSON.stringify(join(dir, 'b'))}, { durability: 'unsafe' });
+      second.Database.open(${JSON.stringify(join(dir, 'b'))});
       console.log('opened');
     } catch (error) {
       console.log(JSON.stringify({ code: error.code, names: error.message.includes(${JSON.stringify(copy)}) }));
@@ -39,10 +39,10 @@ test('a child process opens with a binary of its own, whatever its parent claime
   const copy = join(dir, 'copy.node');
   copyFileSync(binary, copy);
   const printed = run(`
-    require(${JSON.stringify(loader)}).Database.open(${JSON.stringify(join(dir, 'a'))}, { durability: 'unsafe' });
+    require(${JSON.stringify(loader)}).Database.open(${JSON.stringify(join(dir, 'a'))});
     const { execFileSync } = require('node:child_process');
     process.stdout.write(execFileSync(process.execPath, ['-e', ${JSON.stringify(`
-      require(${JSON.stringify(copy)}).Database.open(${JSON.stringify(join(dir, 'b'))}, { durability: 'unsafe' });
+      require(${JSON.stringify(copy)}).Database.open(${JSON.stringify(join(dir, 'b'))});
       console.log('opened');
     `)}], { encoding: 'utf8' }));
   `);
@@ -54,7 +54,7 @@ test('claiming a process does not mutate its environment', (t) => {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   assert.equal(run(`
     const before = process.env.ELMDB_BINDING;
-    const db = require(${JSON.stringify(binary)}).Database.open(${JSON.stringify(join(dir, 'a'))}, { durability: 'unsafe' });
+    const db = require(${JSON.stringify(binary)}).Database.open(${JSON.stringify(join(dir, 'a'))});
     db.close();
     console.log(process.env.ELMDB_BINDING === before ? 'unchanged' : 'mutated');
   `), 'unchanged');
@@ -78,7 +78,7 @@ test('concurrent first opens in different workers admit only one physical binary
       parentPort.postMessage('ready');
       Atomics.wait(gate, 0, 0);
       try {
-        const db = binding.Database.open(d.path, { durability: 'unsafe' });
+        const db = binding.Database.open(d.path);
         db.close();
         parentPort.postMessage('opened');
       } catch (e) { parentPort.postMessage(e.code); }
@@ -111,18 +111,18 @@ test('a claim outlives its first worker and database closes', { timeout: 20000 }
   const { stdout } = await promisify(execFile)(process.execPath, ['-e', `
     const { Worker } = require('node:worker_threads');
     const w = new Worker(${JSON.stringify(`
-      const db = require(${JSON.stringify(binary)}).Database.open(${JSON.stringify(join(dir, 'a'))}, { durability: 'unsafe' });
+      const db = require(${JSON.stringify(binary)}).Database.open(${JSON.stringify(join(dir, 'a'))});
       db.close();
     `)}, { eval: true });
     w.on('error', e => { console.error(e); process.exitCode = 1; });
     w.on('exit', code => {
       if (code !== 0) return;
       const first = require(${JSON.stringify(binary)});
-      first.Database.open(${JSON.stringify(join(dir, 'b'))}, { durability: 'unsafe' }).close();
+      first.Database.open(${JSON.stringify(join(dir, 'b'))}).close();
       const second = require(${JSON.stringify(copy)});
       const codes = [];
       for (let i = 0; i < 2; ++i) {
-        try { second.Database.open(${JSON.stringify(join(dir, 'c'))}, { durability: 'unsafe' }).close(); codes.push('opened'); }
+        try { second.Database.open(${JSON.stringify(join(dir, 'c'))}).close(); codes.push('opened'); }
         catch (e) { codes.push(e.code); }
       }
       console.log(JSON.stringify(codes));
@@ -138,12 +138,12 @@ test('changing temporary-directory settings cannot create another process claim'
   copyFileSync(binary, copy);
   const printed = run(`
     const first = require(${JSON.stringify(binary)});
-    first.Database.open(${JSON.stringify(join(dir, 'a'))}, { durability: 'unsafe' }).close();
+    first.Database.open(${JSON.stringify(join(dir, 'a'))}).close();
     for (const key of ['TMPDIR', 'TMP', 'TEMP', 'SystemTemp', 'HOME', 'USERPROFILE']) process.env[key] = ${JSON.stringify(dir)};
     let code;
-    try { require(${JSON.stringify(copy)}).Database.open(${JSON.stringify(join(dir, 'b'))}, { durability: 'unsafe' }).close(); code = 'opened'; }
+    try { require(${JSON.stringify(copy)}).Database.open(${JSON.stringify(join(dir, 'b'))}).close(); code = 'opened'; }
     catch (error) { code = error.code; }
-    first.Database.open(${JSON.stringify(join(dir, 'a'))}, { durability: 'unsafe' }).close();
+    first.Database.open(${JSON.stringify(join(dir, 'a'))}).close();
     console.log(code);
   `);
   assert.equal(printed, 'ALREADY_LOADED');
@@ -155,7 +155,7 @@ test('claim acquisition needs no usable home or temporary directory', (t) => {
   assert.equal(run(`
     for (const key of ['HOME', 'USERPROFILE', 'TMPDIR', 'TMP', 'TEMP', 'XDG_RUNTIME_DIR'])
       process.env[key] = '/nonexistent/elmdb-test';
-    require(${JSON.stringify(binary)}).Database.open(${JSON.stringify(join(dir, 'db'))}, { durability: 'unsafe' }).close();
+    require(${JSON.stringify(binary)}).Database.open(${JSON.stringify(join(dir, 'db'))}).close();
     console.log('opened');
   `), 'opened');
 });

@@ -17,32 +17,32 @@ const { Database } = createRequire(import.meta.url)('../index.js');
 test('an open hardwood database creates no LMDB lock.mdb and reopens cleanly after close', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'elmdb-sem-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const db = Database.open(dir, { durability: 'unsafe' });
+  const db = Database.open(dir);
   assert.equal(existsSync(join(dir, 'lock.mdb')), false);
   assert.equal(existsSync(join(dir, 'data')), true);
   db.close();
-  const reopened = Database.open(dir, { durability: 'unsafe' });
-  assert.equal(reopened.openReport.status, 'clean');
+  const reopened = Database.open(dir);
+  assert.equal(reopened.openReport.restored, undefined);
   reopened.close();
 });
 
 const endings = {
   'calls process.exit': (dir) => [
     `const { Database } = require(${JSON.stringify(binding)});`,
-    `const db = Database.open(${JSON.stringify(dir)}, { durability: 'unsafe' });`,
+    `const db = Database.open(${JSON.stringify(dir)});`,
     'db.stats();',
     'process.exit(0);',
   ].join('\n'),
   'runs out of work': (dir) => [
     `const { Database } = require(${JSON.stringify(binding)});`,
-    `const db = Database.open(${JSON.stringify(dir)}, { durability: 'unsafe' });`,
+    `const db = Database.open(${JSON.stringify(dir)});`,
     'db.stats();',
   ].join('\n'),
   'is a worker thread its parent terminates': (dir) => [
     `const { Worker } = require('node:worker_threads');`,
     `const worker = new Worker(${JSON.stringify([
       `const { Database } = require(${JSON.stringify(binding)});`,
-      `const db = Database.open(${JSON.stringify(dir)}, { durability: 'unsafe' });`,
+      `const db = Database.open(${JSON.stringify(dir)});`,
       'db.stats();',
       `require('node:worker_threads').parentPort.postMessage('open');`,
       'setInterval(() => {}, 1000);',
@@ -57,9 +57,9 @@ for (const [ends, child] of Object.entries(endings)) {
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     execFileSync(process.execPath, ['-e', child(dir)]);
     assert.equal(existsSync(join(dir, 'lock.mdb')), false);
-    const db = Database.open(dir, { durability: 'unsafe' });
+    const db = Database.open(dir);
     try {
-      assert.equal(db.openReport.status, 'clean');
+      assert.equal(db.openReport.restored, undefined);
     } finally {
       db.close();
     }
@@ -73,13 +73,13 @@ test('a process that exits with a grouped write persists it cleanly on exit', (t
   const child = [
     `const { Database } = require(${JSON.stringify(binding)});`,
     `const { buildWireBatch } = require(${JSON.stringify(clientPath)});`,
-    `const db = Database.open(${JSON.stringify(dir)}, { schema: ${JSON.stringify(schema)}, durability: 'grouped' });`,
+    `const db = Database.open(${JSON.stringify(dir)}, { schema: ${JSON.stringify(schema)}});`,
     `db.executeWireBatch(buildWireBatch((b) => { b.create('Note', { title: 'kept' }, 'Note-1'); }));`,
     'process.stdout.write(String(db.stats().commitSeq));',
     'process.exit(0);',
   ].join('\n');
   const seq = Number(execFileSync(process.execPath, ['-e', child], { encoding: 'utf8', timeout: 30_000 }));
-  const db = Database.open(dir, { durability: 'unsafe' });
+  const db = Database.open(dir);
   const reopened = db.stats().commitSeq;
   const row = db.get('Note-1');
   db.close();
@@ -95,7 +95,7 @@ test('a database opened via openAsync registers for exit cleanup and flushes gro
     `const { Database } = require(${JSON.stringify(binding)});`,
     `const { buildWireBatch } = require(${JSON.stringify(clientPath)});`,
     `(async () => {`,
-    `  const db = await Database.openAsync(${JSON.stringify(dir)}, { schema: ${JSON.stringify(schema)}, durability: 'grouped' });`,
+    `  const db = await Database.openAsync(${JSON.stringify(dir)}, { schema: ${JSON.stringify(schema)}});`,
     `  db.executeWireBatch(buildWireBatch((b) => { b.create('Note', { title: 'async-kept' }, 'Note-async-1'); }));`,
     `  process.stdout.write(String(db.stats().commitSeq));`,
     `  process.exit(0);`,
@@ -103,9 +103,9 @@ test('a database opened via openAsync registers for exit cleanup and flushes gro
   ].join('\n');
   const seq = Number(execFileSync(process.execPath, ['-e', child], { encoding: 'utf8', timeout: 30_000 }));
   assert.equal(existsSync(join(dir, 'lock.mdb')), false);
-  const db = Database.open(dir, { durability: 'grouped' });
+  const db = Database.open(dir);
   try {
-    assert.equal(db.openReport.status, 'clean');
+    assert.equal(db.openReport.restored, undefined);
     assert.equal(db.stats().commitSeq, seq);
     assert.equal(db.get('Note-async-1').fields.title, 'async-kept');
   } finally {
@@ -126,7 +126,7 @@ test('handles that ran async jobs are collected by V8 once dropped', (t) => {
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const child = [
       `const { Database } = require(${JSON.stringify(binding)});`,
-      `let db = Database.open(${JSON.stringify(join(dir, 'db'))}, { durability: 'unsafe' });`,
+      `let db = Database.open(${JSON.stringify(join(dir, 'db'))});`,
       'let collected = false;',
       'const registry = new FinalizationRegistry(() => { collected = true; });',
       'registry.register(db, 0);',

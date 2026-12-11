@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use elmdb_engine::{
@@ -16,8 +15,8 @@ use elmdb_query::{
     EdgeDir, ExecBudgets, FilterExpr, GraphAnalyzeSpec, LogicalNode, LogicalPlan, OrderDir, OrderSpec, QueryEngine,
     QueryReadRecorder, QueryResult, ScoreSpec, SourceSpec, TerminalSpec,
 };
-use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimRng, SimVfs};
-use elmdb_storage::{BootId, DurabilityMode, OsVfs, SystemClock};
+use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimRng};
+use elmdb_storage::SystemClock;
 use elmdb_vec::{VectorProjection, flush as flush_vec, set_entity_embeddings};
 use elmdb_wire::{CanonicalValue, EntityTarget, WireOp};
 use tempfile::tempdir;
@@ -125,23 +124,14 @@ fn resolve_ids(schema: &CompiledSchema) -> Ids {
     }
 }
 
-type SimSetup = (Engine<SimKvStore, SimVfs, SimClock>, Arc<ProjectionRegistry<SimKvStore, SimVfs>>, Ids);
+type SimSetup = (Engine<SimKvStore, SimClock>, Arc<ProjectionRegistry<SimKvStore>>, Ids);
 
 fn open_sim() -> SimSetup {
     let store = SimKvStore::new(SimKvConfig::default());
-    let vfs = SimVfs::new(BootId([7; 16]));
     let clock = SimClock::new(1_700_000_000_000);
     let reg =
         Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange).with_external(Arc::new(VectorProjection)));
-    let (engine, _) = Engine::open_with_projections(
-        store,
-        vfs,
-        clock,
-        PathBuf::from("/sim/invalidation"),
-        DurabilityMode::Strict,
-        Arc::clone(&reg) as _,
-    )
-    .unwrap();
+    let engine = Engine::open_with_projections(store, clock, Arc::clone(&reg) as _).unwrap();
     engine.set_schema(&test_schema()).unwrap();
     let ids = resolve_ids(&engine.schema());
     (engine, reg, ids)
@@ -324,10 +314,8 @@ fn dst_zero_false_negatives_across_120_randomized_mutations_and_10_watch_types()
         ),
     ];
 
-    let (ro, sc) = engine.begin_read_pinned().unwrap();
-    let init_seq = read_commit_seq(&ro, &engine.dbs()).unwrap();
-    let init_epoch = sc.epoch;
-    drop(ro);
+    let (init_seq, init_epoch) =
+        engine.with_read_pinned(|ro, sc| Ok((read_commit_seq(ro, &engine.dbs())?, sc.epoch))).unwrap();
 
     let hub = LiveQueryHub::new(init_seq, init_epoch, 8);
     let mut watch_ids = Vec::new();
@@ -474,10 +462,9 @@ fn dst_zero_false_negatives_across_120_randomized_mutations_and_10_watch_types()
                 if engine.get_row(target).unwrap().is_some_and(|r| !r.trashed) {
                     set_entity_embeddings(&engine, ids.idx_vec, k, &[vec![0.8, 0.2 * (step as f32 % 5.0), 0.0, 0.0]])
                         .unwrap();
-                    let (ro, sc) = engine.begin_read_pinned().unwrap();
-                    let seq = read_commit_seq(&ro, &engine.dbs()).unwrap();
-                    drop(ro);
-                    dirty_set = hub.notify_subdb_write(seq, sc.epoch, ids.idx_vec, &[0x01], now_ms);
+                    let (seq, epoch) =
+                        engine.with_read_pinned(|ro, sc| Ok((read_commit_seq(ro, &engine.dbs())?, sc.epoch))).unwrap();
+                    dirty_set = hub.notify_subdb_write(seq, epoch, ids.idx_vec, &[0x01], now_ms);
                 }
             }
         }
@@ -536,9 +523,8 @@ fn field_level_point_entity_and_indexed_eq_precision() {
     let k1 = engine.get_row("e1").unwrap().unwrap().key;
     let k2 = engine.get_row("e2").unwrap().unwrap().key;
 
-    let (ro, sc) = engine.begin_read_pinned().unwrap();
-    let hub = LiveQueryHub::new(read_commit_seq(&ro, &engine.dbs()).unwrap(), sc.epoch, 8);
-    drop(ro);
+    let (seq, epoch) = engine.with_read_pinned(|ro, sc| Ok((read_commit_seq(ro, &engine.dbs())?, sc.epoch))).unwrap();
+    let hub = LiveQueryHub::new(seq, epoch, 8);
 
     // Watch 1: projects ONLY `title` on `e1`
     let mut title_only = FieldMask::empty();
@@ -735,15 +721,7 @@ fn child_xproc_invalidation_writer() {
     let store = HardwoodKvStore::open(&db_dir, false).unwrap();
     let reg =
         Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange).with_external(Arc::new(VectorProjection)));
-    let (eng_b, _) = Engine::open_with_projections(
-        store,
-        OsVfs::new(),
-        SystemClock::default(),
-        db_dir,
-        DurabilityMode::Strict,
-        Arc::clone(&reg) as _,
-    )
-    .unwrap();
+    let eng_b = Engine::open_with_projections(store, SystemClock::default(), Arc::clone(&reg) as _).unwrap();
     match action.as_str() {
         "create_note" => {
             eng_b
@@ -795,22 +773,13 @@ fn cross_process_lmdb_selective_catchup_schema_bump_and_window_overflow() {
     let store = HardwoodKvStore::open(&db_dir, false).unwrap();
     let reg =
         Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange).with_external(Arc::new(VectorProjection)));
-    let (eng_a, _) = Engine::open_with_projections(
-        store,
-        OsVfs::new(),
-        SystemClock::default(),
-        db_dir.clone(),
-        DurabilityMode::Strict,
-        Arc::clone(&reg) as _,
-    )
-    .unwrap();
+    let eng_a = Engine::open_with_projections(store, SystemClock::default(), Arc::clone(&reg) as _).unwrap();
     eng_a.set_schema(&test_schema()).unwrap();
 
     let ids = resolve_ids(&eng_a.schema());
     let qe = QueryEngine::default();
-    let (ro, sc) = eng_a.begin_read_pinned().unwrap();
-    let hub_a = LiveQueryHub::new(read_commit_seq(&ro, &eng_a.dbs()).unwrap(), sc.epoch, 8);
-    drop(ro);
+    let (seq, epoch) = eng_a.with_read_pinned(|ro, sc| Ok((read_commit_seq(ro, &eng_a.dbs())?, sc.epoch))).unwrap();
+    let hub_a = LiveQueryHub::new(seq, epoch, 8);
 
     let note_plan = LogicalPlan::new(LogicalNode::Terminal {
         input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: ids.note_type, include_trashed: false })),
@@ -1052,15 +1021,7 @@ fn review_regression_cross_process_maintenance_write_and_4096_overflow() {
     let store = HardwoodKvStore::open(&db_dir, false).unwrap();
     let reg =
         Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange).with_external(Arc::new(VectorProjection)));
-    let (eng_a, _) = Engine::open_with_projections(
-        store,
-        OsVfs::new(),
-        SystemClock::default(),
-        db_dir.clone(),
-        DurabilityMode::Strict,
-        Arc::clone(&reg) as _,
-    )
-    .unwrap();
+    let eng_a = Engine::open_with_projections(store, SystemClock::default(), Arc::clone(&reg) as _).unwrap();
     eng_a.set_schema(&test_schema()).unwrap();
     eng_a
         .execute_batch(&[
@@ -1275,16 +1236,10 @@ fn batch3_out_of_order_notify_commit_and_subdb_seq_gap_monotonicity() {
     );
 
     // PR #261 P1-1 regression: zero-work `run_maintenance_write_opt` aborts without bumping `maint_seq`!
-    let maint_before = {
-        let (ro, _) = engine.begin_read_pinned().unwrap();
-        elmdb_engine::read_maint_seq(&ro, &engine.dbs()).unwrap()
-    };
+    let maint_before = engine.with_read_pinned(|ro, _| elmdb_engine::read_maint_seq(ro, &engine.dbs())).unwrap();
     let opt_res: Option<((), _)> = engine.run_maintenance_write_opt(|_txn, _schema, _dbs| Ok(None)).unwrap();
     assert!(opt_res.is_none());
-    let maint_after = {
-        let (ro, _) = engine.begin_read_pinned().unwrap();
-        elmdb_engine::read_maint_seq(&ro, &engine.dbs()).unwrap()
-    };
+    let maint_after = engine.with_read_pinned(|ro, _| elmdb_engine::read_maint_seq(ro, &engine.dbs())).unwrap();
     assert_eq!(maint_after, maint_before, "0-work run_maintenance_write_opt must NOT bump maint_seq");
 
     // Exhaustive `InvalidationIndex` & `LiveQueryHub` logical-clock boundary assertions:

@@ -37,14 +37,14 @@ const baseSchema = {
 test('open, schema evolution, O(1) rename, archive & purge, backup, dump/load, and async ops', async (t) => {
   const tmp = mkdtempSync(join(tmpdir(), 'elmdb-v2-db-'));
   const dir = join(tmp, 'main');
-  const db = await Database.openAsync(dir, { schema: baseSchema, durability: 'strict', buildPolicy: 'eager' });
+  const db = await Database.openAsync(dir, { schema: baseSchema, buildPolicy: 'eager' });
   t.after(() => {
     try { db.close(); } finally { rmSync(tmp, { recursive: true, force: true }); }
   });
 
   assert.equal(db.readOnly, false);
   assert.equal(db.path, dir);
-  assert.equal(db.openReport.status, 'fresh');
+  assert.equal(db.openReport.restored, undefined);
 
   // Execute batch + enforce unique index
   db.executeWireBatch(buildWireBatch((b) => {
@@ -145,18 +145,18 @@ test('open, schema evolution, O(1) rename, archive & purge, backup, dump/load, a
   assert.equal(seenEdge.sourceId, 'n-src');
   assert.equal(seenEdge.targetId, 'n-dst');
 
-  // P0-5: Backup opens with clean openReport status (verified synced.v2 sidecar)
+  // P0-5: Backup opens with clean openReport (restored absent)
   const bakCheck = Database.open(backupDir, { readOnly: true });
-  assert.equal(bakCheck.openReport.status, 'clean');
+  assert.equal(bakCheck.openReport.restored, undefined);
   bakCheck.close();
 
-  // P1-8: Reject readOnly + schema and out-of-range u32 maxDbs before touching disk
+  // P1-8: Reject readOnly + schema and out-of-range watchTurnSliceMs before touching disk
   assert.throws(
     () => Database.open(dir, { readOnly: true, schema: baseSchema }),
     (err) => err.code === 'READ_ONLY',
   );
   assert.throws(
-    () => Database.open(dir, { maxDbs: 2 ** 32 }),
+    () => Database.open(dir, { watchTurnSliceMs: 2 ** 64 }),
     (err) => err.code === 'INVALID_ARGUMENT',
   );
 
@@ -167,7 +167,7 @@ test('open, schema evolution, O(1) rename, archive & purge, backup, dump/load, a
 test('transact nested savepoints, RYOW, counters, runBeforeCommit: false, and Promise rejection', (t) => {
   const tmp = mkdtempSync(join(tmpdir(), 'elmdb-v2-txn-'));
   const dir = join(tmp, 'main');
-  const db = Database.open(dir, { schema: baseSchema, durability: 'strict', buildPolicy: 'eager' });
+  const db = Database.open(dir, { schema: baseSchema, buildPolicy: 'eager' });
   t.after(() => {
     try { db.close(); } catch { /* already closed */ }
     rmSync(tmp, { recursive: true, force: true });
@@ -366,7 +366,7 @@ test('PR #268 Batch 3: unified JSON-to-JS numbers (> u32::MAX, no BigInt) and be
       link: { endpoints: [{ source: 'Metric', target: 'Metric' }], weighted: true },
     },
   };
-  const db = Database.open(dir, { schema: numSchema, durability: 'strict', buildPolicy: 'eager' });
+  const db = Database.open(dir, { schema: numSchema, buildPolicy: 'eager' });
   t.after(() => {
     try { db.close(); } catch { /* already closed */ }
     rmSync(tmp, { recursive: true, force: true });
@@ -429,7 +429,8 @@ test('PR #268 Batch 3: unified JSON-to-JS numbers (> u32::MAX, no BigInt) and be
   assert.doesNotThrow(() => JSON.stringify(st));
 
   const rep = db.openReport;
-  assert.equal(typeof rep.observedTxnid, 'number');
+  assert.equal(typeof rep, 'object');
+  assert.equal(rep.restored, undefined);
   assert.doesNotThrow(() => JSON.stringify(rep));
 
   assert.equal(typeof batchRes.commitSeq, 'number');
@@ -504,7 +505,7 @@ test('PR #268 Batch 3: unified JSON-to-JS numbers (> u32::MAX, no BigInt) and be
 
 test('transact() and beforeCommit direct writes auto-grow map on STORAGE_FULL across N-API boundary', (t) => {
   const tmp = mkdtempSync(join(tmpdir(), 'elmdb-node-mapfull-'));
-  const db = Database.open(join(tmp, 'db'), { mapSizeBytes: 512 * 1024 });
+  const db = Database.open(join(tmp, 'db'));
   t.after(() => {
     try { db.close(); } catch { /* already closed */ }
     rmSync(tmp, { recursive: true, force: true });
@@ -582,7 +583,7 @@ test('transact() and beforeCommit direct writes auto-grow map on STORAGE_FULL ac
 
   // 4. Hardwood writes no `synced.v2` sidecar, and corrupting `data` header fails closed with `CORRUPTED`.
   const grpDir = join(tmp, 'grouped-grow-err');
-  const g1 = Database.open(grpDir, { durability: 'grouped', mapSizeBytes: 512 * 1024, groupCommitIntervalMs: 50 });
+  const g1 = Database.open(grpDir);
   g1.setSchema(blobSchema);
   g1.sync();
   g1.close();
@@ -592,7 +593,7 @@ test('transact() and beforeCommit direct writes auto-grow map on STORAGE_FULL ac
   dataBytes[32] ^= 0xff;
   writeFileSync(dataPath, dataBytes);
   assert.throws(
-    () => Database.open(grpDir, { durability: 'grouped', mapSizeBytes: 512 * 1024 }),
+    () => Database.open(grpDir),
     (err) => err.code === 'CORRUPTED',
   );
 });
@@ -600,9 +601,6 @@ test('transact() and beforeCommit direct writes auto-grow map on STORAGE_FULL ac
 test('Stack 1: Grouped sync/syncAsync, periodic group commit, and openAsync exit safety', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'elmdb-node-stack1-'));
   const db = await Database.openAsync(dir, {
-    durability: 'grouped',
-    groupCommitIntervalMs: 50,
-    mapSizeBytes: 4 * 1024 * 1024,
   });
   try {
     db.setSchema({
@@ -626,13 +624,13 @@ test('Stack 1: Grouped sync/syncAsync, periodic group commit, and openAsync exit
 
 test('PR #273 review: strict UTF-16 surrogates, large bytes round-trip, Proxy thenable, whole_bounded', () => {
   const dir = mkdtempSync(join(tmpdir(), 'elmdb-node-pr273-'));
-  // 1. whole_bounded rejects 2 ** 64 (above MAX_SAFE_INTEGER)
+  // 1. whole() rejects 2 ** 64 (above MAX_SAFE_INTEGER)
   assert.throws(
-    () => Database.open(dir, { mapSizeBytes: 2 ** 64 }),
+    () => Database.open(dir, { watchTurnSliceMs: 2 ** 64 }),
     (err) => err.code === 'INVALID_ARGUMENT',
   );
 
-  const db = Database.open(dir, { mapSizeBytes: 16 * 1024 * 1024 });
+  const db = Database.open(dir);
   try {
     const schema = {
       types: {
@@ -718,7 +716,6 @@ test('Stack 4: lossless Date/Uint8Array queries, 16 MiB Bytes bounded memory, no
   const fc = (await import('fast-check')).default;
   const dir = mkdtempSync(join(tmpdir(), 'elmdb-node-stack4-'));
   const db = Database.open(dir, {
-    durability: 'unsafe',
     buildPolicy: 'eager',
     schema: {
       types: {
@@ -907,7 +904,6 @@ test('zero-hop read() and transact({ readOnly: true }) share one snapshot and re
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
   const db = Database.open(dir, {
-    durability: 'strict',
     schema: {
       types: {
         Item: { fields: { title: { type: 'string' }, rank: { type: 'integer' } }, indexes: {} },
@@ -950,12 +946,17 @@ test('zero-hop read() and transact({ readOnly: true }) share one snapshot and re
   assert.equal(out.cnt, 7);
   assert.equal(out.total, 2);
 
-  // 2. transactWithReceipt({ readOnly: true }) returns seq: null and works on readOnly: true opens.
+  // 2. transactWithReceipt({ readOnly: true }) returns seq: null, tracks durability accurately, and works on readOnly: true opens.
   const receipt = db.transactWithReceipt(() => db.get('i2').fields.rank, { readOnly: true });
   assert.equal(receipt.value, 2);
   assert.equal(receipt.seq, null);
   assert.ok(receipt.readSeq > 0);
-  assert.equal(receipt.durable, true);
+  assert.equal(receipt.durable, false);
+  db.flush();
+  const receiptAfterFlush = db.transactWithReceipt(() => db.get('i2').fields.rank, { readOnly: true });
+  assert.equal(receiptAfterFlush.seq, null);
+  assert.equal(receiptAfterFlush.readSeq, receipt.readSeq);
+  assert.equal(receiptAfterFlush.durable, true);
 
   // 3. Rejects async/thenable return from db.read().
   assert.throws(() => db.read(async () => 42), (e) => e.code === 'ASYNC_CALLBACK_FORBIDDEN');
@@ -972,7 +973,6 @@ test('PR #328 review regressions: H4, H5, H6, and C5 in Node binding', (t) => {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
   const db = Database.open(dir, {
-    durability: 'unsafe',
     schema: {
       types: {
         Item: { fields: { title: { type: 'string' } }, indexes: {} },
@@ -1006,13 +1006,15 @@ test('PR #328 review regressions: H4, H5, H6, and C5 in Node binding', (t) => {
     assert.equal(readSeq, head, 'nested db.read() inside dirty transact() must see committed head');
   });
 
-  // H4 (Unsafe durability): transactWithReceipt({ readOnly: true }) in Unsafe mode must report durable: false.
+  // H4: transactWithReceipt({ readOnly: true }) reports durable: false before sync and true after sync.
+  const roBeforeSync = db.transactWithReceipt(() => db.get('i1').fields.title, { readOnly: true });
+  assert.equal(roBeforeSync.durable, false, 'unsynced readOnly receipt must report durable: false');
   db.sync();
   const roReceipt = db.transactWithReceipt(() => db.get('i1').fields.title, { readOnly: true });
-  assert.equal(roReceipt.durable, false, 'Unsafe mode readOnly receipt must match transact_scoped_receipt (durable: false)');
+  assert.equal(roReceipt.durable, true, 'synced readOnly receipt must report durable: true');
 
   // H6: getSchema() and changedSince() inside db.read() must see the pinned snapshot, not concurrent commits on another handle.
-  const writer2 = Database.open(dir, { durability: 'unsafe' });
+  const writer2 = Database.open(dir);
   t.after(() => writer2.close());
   const pinnedSeq = db.lastCommit();
   db.read(() => {
@@ -1048,7 +1050,7 @@ test('PR #328 review regressions: H4, H5, H6, and C5 in Node binding', (t) => {
 
 test('Stage 1A P0.1: Database.openAsync captures JS owner thread for zero-hop read() + nested readOnly transactWithReceipt', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'elmdb-node-stage1a-p01-'));
-  const db = await Database.openAsync(dir, { durability: 'grouped' });
+  const db = await Database.openAsync(dir);
   t.after(() => db.close());
 
   db.declareSchema({
@@ -1076,7 +1078,7 @@ test('Stage 1A P0.1: Database.openAsync captures JS owner thread for zero-hop re
 
 test('Stage 1B: transact / transactWithReceipt { holds: seq } enforces history precondition and returns DURABILITY_LOST', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'elmdb-node-stage1b-holds-'));
-  const db = Database.open(dir, { durability: 'grouped' });
+  const db = Database.open(dir);
   t.after(() => db.close());
 
   db.declareSchema({

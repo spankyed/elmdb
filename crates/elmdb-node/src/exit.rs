@@ -110,7 +110,7 @@ pub fn close_at_exit(env: &Env, db: &Arc<elmdb::Database>) -> Result<()> {
 mod tests {
     use std::sync::Arc;
 
-    use elmdb::{DurabilityMode, OpenOptions};
+    use elmdb::OpenOptions;
 
     use super::{ExitRegistrar, Opened};
 
@@ -120,13 +120,7 @@ mod tests {
         let opened: Opened = Arc::default();
         let registrar = ExitRegistrar { opened: Arc::clone(&opened) };
 
-        let db1 = Arc::new(
-            elmdb::Database::open(
-                tmp.path().join("d1"),
-                OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() },
-            )
-            .unwrap(),
-        );
+        let db1 = Arc::new(elmdb::Database::open(tmp.path().join("d1"), OpenOptions::default()).unwrap());
         registrar.register(&db1);
         assert_eq!(opened.lock().unwrap().len(), 1);
 
@@ -134,24 +128,12 @@ mod tests {
         db1.close().unwrap();
         drop(db1);
 
-        let db2 = Arc::new(
-            elmdb::Database::open(
-                tmp.path().join("d2"),
-                OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() },
-            )
-            .unwrap(),
-        );
+        let db2 = Arc::new(elmdb::Database::open(tmp.path().join("d2"), OpenOptions::default()).unwrap());
         let db2_extra = Arc::clone(&db2);
         registrar.register(&db2);
         assert_eq!(opened.lock().unwrap().len(), 1, "dropped handle must be pruned");
 
-        let db3 = Arc::new(
-            elmdb::Database::open(
-                tmp.path().join("d3"),
-                OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() },
-            )
-            .unwrap(),
-        );
+        let db3 = Arc::new(elmdb::Database::open(tmp.path().join("d3"), OpenOptions::default()).unwrap());
         registrar.register(&db3);
         assert_eq!(opened.lock().unwrap().len(), 2, "both strong_count==2 and strong_count==1 handles must stay");
 

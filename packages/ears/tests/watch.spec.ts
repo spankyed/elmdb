@@ -82,7 +82,7 @@ afterEach(() => {
 
 describe('@elmdb/ears sans-I/O WatchPump', () => {
   it('delivers initial state, selectively invalidates, deduplicates declarative results, and catches up cross-handle commits', () => {
-    const handle = temps.open({ schema: watchSchema, durability: 'strict' });
+    const handle = temps.open({ schema: watchSchema});
     const clock = createFakeClock(10_000);
     const engine = createEarsEngine({ database: handle.database, clock });
 
@@ -133,7 +133,7 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
         '-e',
         `const { Database } = require(${JSON.stringify(nativeElmdbPath)});
          const { buildWireBatch } = require(${JSON.stringify(clientElmdbPath)});
-         const db = Database.open(${JSON.stringify(handle.path)}, { durability: 'strict' });
+         const db = Database.open(${JSON.stringify(handle.path)});
          try {
            db.executeWireBatch(buildWireBatch((b) => { b.create('Task', { title: 'From other process', done: false }, 't2'); }));
          } finally {
@@ -957,7 +957,7 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     // Cross-batch P2: if a sibling watch is dirtied during `registerWatch` (by a real cross-process
     // `setSchema` bump) and the new watch's `observer.finish` throws, the sibling watch MUST still be
     // scheduled and rerun cleanly without requiring a manual `flushSync()`!
-    const handle5 = temps.open({ schema: watchSchema, durability: 'strict' });
+    const handle5 = temps.open({ schema: watchSchema});
     const clock5 = createFakeClock(100_000);
     let failSecondRegisterFinish = false;
     const siblingCounts: number[] = [];
@@ -988,7 +988,7 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
         '-e',
         `const { Database } = require(${JSON.stringify(nativeElmdbPath)});
          const { buildWireBatch } = require(${JSON.stringify(clientElmdbPath)});
-         const db = Database.open(${JSON.stringify(handle5.path)}, { durability: 'strict' });
+         const db = Database.open(${JSON.stringify(handle5.path)});
          try {
            db.setSchema({
              types: {
@@ -1273,7 +1273,7 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
   it('Stack 4: per-handle watch ownership isolates sibling engines, TimerSlot survives sync clocks, and openEngine wakes cross-process automatically', async () => {
     // 1. Two `createEarsEngine` instances sharing ONE `Database`: second engine draining or stopping
     //    MUST NEVER unregister or disturb the first engine's watches!
-    const { database } = temps.open({ schema: watchSchema, durability: 'unsafe', buildPolicy: 'eager' });
+    const { database } = temps.open({ schema: watchSchema, buildPolicy: 'eager' });
     const clockA = createFakeClock(10_000);
     const clockB = createFakeClock(10_000);
     const engA = createEarsEngine({ database, clock: clockA });
@@ -1308,7 +1308,7 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
 
     // 2. Shared TimerSlot sync-clock safety: a synchronous `AfterClock` firing `run()` inline before
     //    returning `cancel` MUST NOT overwrite a re-armed cancel handle!
-    const { database: dbSync } = temps.open({ schema: watchSchema, durability: 'unsafe', buildPolicy: 'eager' });
+    const { database: dbSync } = temps.open({ schema: watchSchema, buildPolicy: 'eager' });
     let syncNow = 1000;
     let firstCancelCalls = 0;
     let secondCancelCalls = 0;
@@ -1349,7 +1349,7 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     // 3. Built-in cross-process wake via `openEngine`: Process B writes -> Process A's watch fires
     //    automatically WITHOUT Process A manually calling `watches.catchUpCrossProcess()`!
     const xpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ears-stack4-xpwake-'));
-    const engXp = openEngine({ path: xpDir, schema: watchSchema, durability: 'strict', buildPolicy: 'eager' });
+    const engXp = openEngine({ path: xpDir, schema: watchSchema, buildPolicy: 'eager' });
     try {
       const seenXp: number[] = [];
       let resolveWake!: () => void;
@@ -1371,7 +1371,7 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
           '-e',
           `const { Database } = require(${JSON.stringify(nativeElmdbPath)});
            const { buildWireBatch } = require(${JSON.stringify(clientElmdbPath)});
-           const db2 = Database.open(${JSON.stringify(xpDir)}, { durability: 'strict' });
+           const db2 = Database.open(${JSON.stringify(xpDir)});
            try {
              db2.executeWireBatch(buildWireBatch((b) => { b.create('Task', { title: 'auto-wake', done: false }, 'xp-1'); }));
            } finally {
@@ -1396,7 +1396,7 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
   });
 
   it('delivers live watch updates during sustained real-clock setImmediate write loops without timer starvation', async () => {
-    const handle = temps.open({ schema: watchSchema, durability: 'grouped' });
+    const handle = temps.open({ schema: watchSchema});
     const engine = createEarsEngine({ database: handle.database });
     engine.create('Task', { title: 'hot', done: false }, 't-hot');
 

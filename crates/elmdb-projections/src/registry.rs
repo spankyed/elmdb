@@ -1,4 +1,4 @@
-//! Unified `ProjectionRegistry` implementing `elmdb_engine::ProjectionSink<S, V>`.
+//! Unified `ProjectionRegistry` implementing `elmdb_engine::ProjectionSink<S>`.
 //!
 //! Dispatches coalesced per-entity & per-edge deltas by `FieldMask` / `liveness_changed`,
 //! enforces watermark-bounded chunked builds (`key <= built_up_to || key > high_water`),
@@ -10,9 +10,7 @@ use elmdb_engine::{
     CompiledSchema, EdgeDelta, Engine, EntityDelta, EntityKey, IndexDef, IndexId, IndexKind, MaintReceipt, PackedRow,
     ProjectionSink, SchemaDiff, SystemDbs, max_type_key, read_packed_row, scan_type_keys, scan_type_keys_in_range,
 };
-use elmdb_storage::{
-    Clock, DbFlags, GatedWriteTxn, KvCursor, KvRead, KvStore, LockScopeId, MetaLock, SubDbHandle, Vfs,
-};
+use elmdb_storage::{Clock, DbFlags, KvCursor, KvRead, KvStore, KvWrite, LockScopeId, MetaLock, SubDbHandle};
 use elmdb_wire::{ElmdbError, ErrorCode, Result};
 use rustc_hash::FxHashMap;
 
@@ -23,18 +21,18 @@ use crate::state::{
 };
 use crate::{rank, text, trigram, value};
 
-/// Consecutive non-deterministic, non-`MapFull` build failures on the same cursor position before
+/// Consecutive non-deterministic build failures on the same cursor position before
 /// an index transitions to `BuildState::Degraded` so background maintenance never wedges forever.
 pub const MAX_NON_DETERMINISTIC_BUILD_RETRIES: u8 = 3;
 
 /// Optional extension hook allowing sibling crates (`elmdb-vec`, Push PageRank) to register
 /// directly into `ProjectionRegistry` under the exact same `BuildState` / `check()` / `rebuild()` lifecycle.
-pub trait ExternalProjection<S: KvStore, V: Vfs>: Send + Sync {
+pub trait ExternalProjection<S: KvStore>: Send + Sync {
     fn handles(&self, kind: &IndexKind) -> bool;
 
     fn apply_entity_delta(
         &self,
-        txn: &mut GatedWriteTxn<'_, S, V>,
+        txn: &mut S::RwTxn,
         schema: &CompiledSchema,
         dbs: &SystemDbs,
         def: &IndexDef,
@@ -44,7 +42,7 @@ pub trait ExternalProjection<S: KvStore, V: Vfs>: Send + Sync {
 
     fn apply_edge_delta(
         &self,
-        txn: &mut GatedWriteTxn<'_, S, V>,
+        txn: &mut S::RwTxn,
         schema: &CompiledSchema,
         dbs: &SystemDbs,
         def: &IndexDef,
@@ -54,7 +52,7 @@ pub trait ExternalProjection<S: KvStore, V: Vfs>: Send + Sync {
 
     fn on_index_added(
         &self,
-        txn: &mut GatedWriteTxn<'_, S, V>,
+        txn: &mut S::RwTxn,
         schema: &CompiledSchema,
         dbs: &SystemDbs,
         def: &IndexDef,
@@ -63,7 +61,7 @@ pub trait ExternalProjection<S: KvStore, V: Vfs>: Send + Sync {
 
     fn rebuild_index(
         &self,
-        txn: &mut GatedWriteTxn<'_, S, V>,
+        txn: &mut S::RwTxn,
         schema: &CompiledSchema,
         dbs: &SystemDbs,
         def: &IndexDef,
@@ -89,21 +87,21 @@ pub enum BuildPolicy {
     EagerInSchemaChange,
 }
 
-/// Single authoritative projection registry for elmdb v2.
-pub struct ProjectionRegistry<S: KvStore, V: Vfs> {
+/// Single authoritative projection registry for elmdb.
+pub struct ProjectionRegistry<S: KvStore> {
     collators: Arc<CollatorCache>,
     build_policy: BuildPolicy,
-    externals: Vec<Arc<dyn ExternalProjection<S, V>>>,
+    externals: Vec<Arc<dyn ExternalProjection<S>>>,
     build_failures: MetaLock<FxHashMap<(IndexId, EntityKey), u8>>,
 }
 
-impl<S: KvStore, V: Vfs> Default for ProjectionRegistry<S, V> {
+impl<S: KvStore> Default for ProjectionRegistry<S> {
     fn default() -> Self {
         Self::new(BuildPolicy::DeferredWatermark)
     }
 }
 
-impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
+impl<S: KvStore> ProjectionRegistry<S> {
     pub fn new(build_policy: BuildPolicy) -> Self {
         Self {
             collators: Arc::new(CollatorCache::default()),
@@ -113,7 +111,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
         }
     }
 
-    pub fn with_external(mut self, ext: Arc<dyn ExternalProjection<S, V>>) -> Self {
+    pub fn with_external(mut self, ext: Arc<dyn ExternalProjection<S>>) -> Self {
         self.externals.push(ext);
         self
     }
@@ -139,7 +137,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
     pub fn effective_build_state<C: Clock, R: KvRead>(
         &self,
         txn: &R,
-        _engine: &Engine<S, V, C>,
+        _engine: &Engine<S, C>,
         dbs: &SystemDbs,
         def: &IndexDef,
     ) -> Result<BuildState> {
@@ -163,7 +161,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
     /// Scans `Order` indexes on writable DB open and transitions any index whose persisted ICU
     /// collator stamp no longer matches to `BuildState::Rebuilding` (zero write lock / fsync when
     /// all stamps already match!).
-    pub fn mark_mismatched_order_indexes_rebuilding<C: Clock>(&self, engine: &Engine<S, V, C>) -> Result<()> {
+    pub fn mark_mismatched_order_indexes_rebuilding<C: Clock>(&self, engine: &Engine<S, C>) -> Result<()> {
         let mut any_mismatched = false;
         {
             let (ro, schema) = engine.begin_read_pinned()?;
@@ -173,7 +171,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
                     let state = read_build_state(&ro, &dbs, def.id)?.unwrap_or(BuildState::Ready);
                     if matches!(state, BuildState::Ready | BuildState::Building { .. }) {
                         let cached = self.collators.get_or_build(locale)?;
-                        let matched = match engine.gate().open_subdb_ro(&ro, &def.tree_name(), DbFlags::DEFAULT)? {
+                        let matched = match ro.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)? {
                             Some(db) => order::stamp_matches(&ro, db, &cached)?,
                             None => false,
                         };
@@ -214,7 +212,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
         Ok(())
     }
 
-    fn find_external(&self, kind: &IndexKind) -> Option<&Arc<dyn ExternalProjection<S, V>>> {
+    fn find_external(&self, kind: &IndexKind) -> Option<&Arc<dyn ExternalProjection<S>>> {
         self.externals.iter().find(|e| e.handles(kind))
     }
 
@@ -266,7 +264,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
 
     fn rebuild_into_subdb(
         &self,
-        txn: &mut GatedWriteTxn<'_, S, V>,
+        txn: &mut S::RwTxn,
         schema: &CompiledSchema,
         dbs: &SystemDbs,
         def: &IndexDef,
@@ -292,7 +290,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
         Ok(())
     }
 
-    fn rebuild_single_ping_pong<C: Clock>(&self, engine: &Engine<S, V, C>, index_id: IndexId) -> Result<MaintReceipt> {
+    fn rebuild_single_ping_pong<C: Clock>(&self, engine: &Engine<S, C>, index_id: IndexId) -> Result<MaintReceipt> {
         enum RebuildStrategy {
             TextSorted,
             Chunked(usize),
@@ -362,7 +360,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
 
     fn transition_index_state_if_active<C: Clock>(
         &self,
-        engine: &Engine<S, V, C>,
+        engine: &Engine<S, C>,
         index_id: IndexId,
         new_state: &BuildState,
     ) -> Result<Option<MaintReceipt>> {
@@ -378,7 +376,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
 
     /// Advances watermark-bounded builds (or ping-pong rebuilds) by up to `chunk_size` entities across
     /// the first `Rebuilding` or `Building` index. Returns `true` if work was performed.
-    pub fn drive_build_chunk<C: Clock>(&self, engine: &Engine<S, V, C>, chunk_size: usize) -> Result<bool> {
+    pub fn drive_build_chunk<C: Clock>(&self, engine: &Engine<S, C>, chunk_size: usize) -> Result<bool> {
         Ok(self.drive_build_chunk_with_receipt(engine, chunk_size)?.is_some())
     }
 
@@ -386,7 +384,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
     /// committed and `None` without bumping `maint_seq` if no `Building`/`Rebuilding` index remains.
     pub fn drive_build_chunk_with_receipt<C: Clock>(
         &self,
-        engine: &Engine<S, V, C>,
+        engine: &Engine<S, C>,
         chunk_size: usize,
     ) -> Result<Option<MaintReceipt>> {
         // Fast lock-free RO pre-check so idle calls never acquire the write lock or fsync!
@@ -420,7 +418,6 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
                         &BuildState::Failed { code: err.code, message: err.message },
                     );
                 }
-                Err(err) if err.is_map_full() => return Err(err),
                 Err(err) => {
                     let failures = self.record_non_deterministic_failure(idx_id, EntityKey(0));
                     if failures >= MAX_NON_DETERMINISTIC_BUILD_RETRIES {
@@ -508,9 +505,6 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
                             &BuildState::Failed { code: err.code, message: err.message },
                         )?;
                     }
-                    // Propagate `MapFull` / `StorageFull` immediately so `retry_on_map_full()` can
-                    // auto-grow without counting against the non-deterministic retry budget.
-                    Err(err) if err.is_map_full() => return Err(err),
                     Err(err) => {
                         let failures = self.record_non_deterministic_failure(def.id, built_up_to);
                         if failures >= MAX_NON_DETERMINISTIC_BUILD_RETRIES {
@@ -534,7 +528,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
     }
 
     /// Drives all watermark-bounded background builds to completion (chunked by `DEFAULT_BUILD_CHUNK`).
-    pub fn drain_all_builds<C: Clock>(&self, engine: &Engine<S, V, C>) -> Result<usize> {
+    pub fn drain_all_builds<C: Clock>(&self, engine: &Engine<S, C>) -> Result<usize> {
         let mut chunks = 0usize;
         while self.drive_build_chunk(engine, DEFAULT_BUILD_CHUNK)? {
             chunks += 1;
@@ -544,14 +538,14 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
 
     /// Rebuilds one index (or all indexes when `target == None`) from scratch into a fresh staging
     /// `SubDbSlot` via atomic ping-pong `swap_index_slot` (leaving the live slot intact on failure!).
-    pub fn rebuild<C: Clock>(&self, engine: &Engine<S, V, C>, target: Option<IndexId>) -> Result<usize> {
+    pub fn rebuild<C: Clock>(&self, engine: &Engine<S, C>, target: Option<IndexId>) -> Result<usize> {
         Ok(self.rebuild_with_receipt(engine, target)?.0)
     }
 
     /// Like `rebuild`, also returning the atomic `MaintReceipt` captured inside the final slot-swap txn.
     pub fn rebuild_with_receipt<C: Clock>(
         &self,
-        engine: &Engine<S, V, C>,
+        engine: &Engine<S, C>,
         target: Option<IndexId>,
     ) -> Result<(usize, MaintReceipt)> {
         if let Some(tid) = target {
@@ -586,7 +580,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
     }
 
     /// Differential verifier proving `derived == rebuild(primary)` byte-for-byte for every Ready index!
-    pub fn check<C: Clock>(&self, engine: &Engine<S, V, C>, target: Option<IndexId>) -> Result<CheckReport> {
+    pub fn check<C: Clock>(&self, engine: &Engine<S, C>, target: Option<IndexId>) -> Result<CheckReport> {
         let dbs = engine.dbs();
         engine.with_read_pinned_kept(|txn, schema| {
             let mut report = CheckReport::default();
@@ -808,7 +802,7 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
     }
 
     /// Returns the effective `BuildState` status of every declared index.
-    pub fn index_status<C: Clock>(&self, engine: &Engine<S, V, C>) -> Result<Vec<IndexStatus>> {
+    pub fn index_status<C: Clock>(&self, engine: &Engine<S, C>) -> Result<Vec<IndexStatus>> {
         let (txn, schema) = engine.begin_read_pinned()?;
         let dbs = engine.dbs();
         let mut out = Vec::with_capacity(schema.indexes.len());
@@ -820,14 +814,14 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
     }
 
     /// Streaming sub-DB key/value byte statistics across every declared index (O(1) RAM!).
-    pub fn stats<C: Clock>(&self, engine: &Engine<S, V, C>) -> Result<Vec<ProjectionStats>> {
+    pub fn stats<C: Clock>(&self, engine: &Engine<S, C>) -> Result<Vec<ProjectionStats>> {
         let (txn, schema) = engine.begin_read_pinned()?;
         let mut out = Vec::with_capacity(schema.indexes.len());
         for def in &schema.indexes {
             let mut entry_count = 0u64;
             let mut key_bytes = 0u64;
             let mut value_bytes = 0u64;
-            if let Some(db) = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT)? {
+            if let Some(db) = txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)? {
                 let mut cur = txn.cursor(db)?;
                 let mut step = cur.first()?;
                 while let Some((k, v)) = step {
@@ -843,10 +837,10 @@ impl<S: KvStore, V: Vfs> ProjectionRegistry<S, V> {
     }
 }
 
-impl<S: KvStore, V: Vfs> ProjectionSink<S, V> for ProjectionRegistry<S, V> {
+impl<S: KvStore> ProjectionSink<S> for ProjectionRegistry<S> {
     fn apply_deltas(
         &self,
-        txn: &mut GatedWriteTxn<'_, S, V>,
+        txn: &mut S::RwTxn,
         schema: &CompiledSchema,
         dbs: &SystemDbs,
         entity_deltas: &[EntityDelta],
@@ -986,7 +980,7 @@ impl<S: KvStore, V: Vfs> ProjectionSink<S, V> for ProjectionRegistry<S, V> {
 
     fn on_schema_change(
         &self,
-        txn: &mut GatedWriteTxn<'_, S, V>,
+        txn: &mut S::RwTxn,
         schema: &CompiledSchema,
         dbs: &SystemDbs,
         diff: &SchemaDiff,
@@ -1081,8 +1075,7 @@ fn is_deterministic_build_failure(code: ErrorCode) -> bool {
 mod streaming_check_tests {
     use super::*;
     use elmdb_engine::catalog::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
-    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
-    use elmdb_storage::{BootId, DurabilityMode};
+    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
     use elmdb_wire::{CanonicalValue, WireOp};
     use std::collections::BTreeMap;
 
@@ -1090,16 +1083,7 @@ mod streaming_check_tests {
     fn streaming_check_detects_clean_missing_value_mismatch_extra_and_stamp_corruption() {
         let store = SimKvStore::new(SimKvConfig::default());
         let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-        let (eng, _) = Engine::open_with_options(
-            store,
-            SimVfs::new(BootId([0x91; 16])),
-            SimClock::new(1_000),
-            "/sim-stream-check",
-            DurabilityMode::Unsafe,
-            Arc::clone(&reg) as _,
-            false,
-        )
-        .unwrap();
+        let eng = Engine::open_with_options(store, SimClock::new(1_000), Arc::clone(&reg) as _, false).unwrap();
 
         let mut fields = BTreeMap::new();
         fields.insert("name".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false });

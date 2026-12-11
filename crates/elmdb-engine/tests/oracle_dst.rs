@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -8,8 +7,8 @@ use elmdb_engine::{
     RawType, TypeMask,
 };
 use elmdb_hardwood::HardwoodKvStore;
-use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimRng, SimVfs};
-use elmdb_storage::{BootId, DurabilityMode, OsVfs, RecoveryStatus};
+use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimRng};
+use elmdb_storage::{KvMut, KvStore, KvWrite};
 use elmdb_wire::{CanonicalValue, CommitReturnFlags, ElmdbError, EntityTarget, ErrorCode, WireOp, encode_batch};
 use tempfile::TempDir;
 
@@ -88,12 +87,10 @@ struct ReferenceOracle {
 #[test]
 fn dst_engine_matches_reference_oracle_across_crud_blobs_and_reboots() {
     let mut rng = SimRng::seeded(0xC0FF_EE42);
-    let dir = Path::new("/sim/engine_oracle");
     let store = SimKvStore::new(SimKvConfig::default());
-    let vfs = SimVfs::new(BootId([0x55; 16]));
     let clock = SimClock::new(1_700_000_000_000);
 
-    let (engine, _) = Engine::open(store.clone(), vfs.clone(), clock, dir, DurabilityMode::Strict).unwrap();
+    let engine = Engine::open(store.clone(), clock).unwrap();
     engine.set_schema(&sample_schema()).unwrap();
 
     let mut oracle = ReferenceOracle::default();
@@ -181,12 +178,9 @@ fn dst_engine_matches_reference_oracle_across_crud_blobs_and_reboots() {
 
         // Periodically crash + reboot and verify full state matches ReferenceOracle bit-for-bit.
         if step % 20 == 19 {
+            engine.sync().unwrap();
             store.crash_power_loss();
-            vfs.crash_power_loss(&mut rng, true);
-            let (reopened, report) =
-                Engine::open(store.clone(), vfs.clone(), SimClock::new(1_700_000_000_000), dir, DurabilityMode::Strict)
-                    .unwrap();
-            assert_eq!(report.status, RecoveryStatus::RebootVerified);
+            let reopened = Engine::open(store.clone(), SimClock::new(1_700_000_000_000)).unwrap();
             let rows = reopened.list_by_type("Task", true).unwrap();
             assert_eq!(rows.len(), oracle.rows.len());
             for row in rows {
@@ -203,8 +197,7 @@ fn dst_engine_matches_reference_oracle_across_crud_blobs_and_reboots() {
 fn referential_integrity_restrict_set_null_and_allow_dangling() {
     let tmp = TempDir::new().unwrap();
     let store = HardwoodKvStore::open(tmp.path(), false).unwrap();
-    let (engine, _) =
-        Engine::open(store, OsVfs::new(), SimClock::default(), tmp.path(), DurabilityMode::Strict).unwrap();
+    let engine = Engine::open(store, SimClock::default()).unwrap();
     engine.set_schema(&sample_schema()).unwrap();
 
     // Create 3 projects + 1 task referencing all 3 under different onDelete policies.
@@ -265,9 +258,7 @@ fn referential_integrity_restrict_set_null_and_allow_dangling() {
 #[test]
 fn intra_batch_slot_create_plus_link_and_graph_constraints() {
     let store = SimKvStore::default();
-    let vfs = SimVfs::default();
-    let (engine, _) =
-        Engine::open(store, vfs, SimClock::default(), Path::new("/sim/batch"), DurabilityMode::Unsafe).unwrap();
+    let engine = Engine::open(store, SimClock::default()).unwrap();
     engine.set_schema(&sample_schema()).unwrap();
 
     // Single binary wire frame: create Project (slot 0), Task A (slot 1), Task B (slot 2),
@@ -346,9 +337,7 @@ fn intra_batch_slot_create_plus_link_and_graph_constraints() {
 #[test]
 fn schema_o1_renames_archived_types_and_commit_log() {
     let store = SimKvStore::default();
-    let vfs = SimVfs::default();
-    let (engine, _) =
-        Engine::open(store, vfs, SimClock::default(), Path::new("/sim/schema"), DurabilityMode::Unsafe).unwrap();
+    let engine = Engine::open(store, SimClock::default()).unwrap();
     engine.set_schema(&sample_schema()).unwrap();
 
     engine
@@ -392,9 +381,7 @@ fn schema_o1_renames_archived_types_and_commit_log() {
 #[test]
 fn before_commit_hooks_see_writes_abort_atomically_and_enforce_cycle_limit() {
     let store = SimKvStore::default();
-    let vfs = SimVfs::default();
-    let (engine, _) =
-        Engine::open(store, vfs, SimClock::default(), Path::new("/sim/hooks"), DurabilityMode::Unsafe).unwrap();
+    let engine = Engine::open(store, SimClock::default()).unwrap();
     let schema = engine.set_schema(&sample_schema()).unwrap().0;
     let task_tid = schema.type_by_name("Task").unwrap().id;
     let audit_tid = schema.type_by_name("Audit").unwrap().id;
@@ -480,9 +467,7 @@ fn review_hardening_savepoint_delta_rollback_nested_proto_and_archived_purge() {
 
     // 2. Savepoint rollback inside `transact` must roll back BOTH LMDB and delta/hook accumulators!
     let store = SimKvStore::default();
-    let vfs = SimVfs::default();
-    let (engine, _) =
-        Engine::open(store, vfs, SimClock::default(), Path::new("/sim/sp"), DurabilityMode::Unsafe).unwrap();
+    let engine = Engine::open(store, SimClock::default()).unwrap();
     let schema = engine.set_schema(&sample_schema()).unwrap().0;
     let task_tid = schema.type_by_name("Task").unwrap().id;
 
@@ -573,9 +558,7 @@ fn review_hardening_savepoint_delta_rollback_nested_proto_and_archived_purge() {
 #[test]
 fn batch1_spilled_extra_patch_live_kind_change_refusal_and_ephemeral_delta_folding() {
     let store = SimKvStore::default();
-    let vfs = SimVfs::default();
-    let (engine, _) =
-        Engine::open(store, vfs, SimClock::default(), Path::new("/sim/batch1"), DurabilityMode::Unsafe).unwrap();
+    let engine = Engine::open(store, SimClock::default()).unwrap();
     let mut schema = sample_schema();
     schema.types.get_mut("Task").unwrap().additional_fields = true;
     engine.set_schema(&schema).unwrap();
@@ -730,9 +713,7 @@ fn batch_c_declared_over_extra_precedence_and_no_phantom_commit_seq() {
     use elmdb_storage::KvRead;
 
     let store = SimKvStore::default();
-    let vfs = SimVfs::default();
-    let (engine, _) =
-        Engine::open(store, vfs, SimClock::default(), Path::new("/sim/batch_c"), DurabilityMode::Unsafe).unwrap();
+    let engine = Engine::open(store, SimClock::default()).unwrap();
     let mut schema = sample_schema();
     schema.types.get_mut("Task").unwrap().additional_fields = true;
     engine.set_schema(&schema).unwrap();
@@ -906,9 +887,8 @@ fn batch_c_declared_over_extra_precedence_and_no_phantom_commit_seq() {
 fn pr268_batch2_atomic_exec_batch_archived_fields_restore_extras_and_abort_savepoint_zero() {
     use elmdb_storage::{KvCursor, KvRead};
     let store = SimKvStore::default();
-    let vfs = SimVfs::default();
     let clock = SimClock::new(10_000);
-    let (engine, _) = Engine::open(store, vfs, clock, "/sim/pr268_batch2", DurabilityMode::Strict).unwrap();
+    let engine = Engine::open(store, clock).unwrap();
 
     // Schema v1: Target + Item(title required, legacy_blob optional String, legacy_ref optional Ref(Target)).
     let mut s1 = RawSchema::default();
@@ -1250,154 +1230,18 @@ fn pr268_batch2_atomic_exec_batch_archived_fields_restore_extras_and_abort_savep
 }
 
 #[test]
-fn phase0a_rust_hook_no_rerun_on_map_full_savepoint_panic_guard_and_archived_tiebreak() {
+fn phase0a_savepoint_panic_guard_and_archived_tiebreak() {
     use elmdb_engine::{BeforeCommitHook, CompiledSchema, FieldDef, FieldId, FieldKind, TypeDef, TypeId, TypeMask};
-    use elmdb_storage::{DurabilityMode, KvStore, RecoveryStatus, Vfs};
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    // 1. `Engine::execute_batch` with a Rust `beforeCommit` hook hitting `MapFull` MUST NOT auto-rerun
-    //    the hook: first call fails with StorageFull (runs == 1), map grows 2x, explicit retry succeeds (runs == 2)!
-    let vfs = SimVfs::new(BootId([0x61; 16]));
-    let dir = Path::new("/phase0a_hook_db");
-    let store = SimKvStore::new(SimKvConfig { map_size: 256 * 1024, ..SimKvConfig::default() });
-    let (engine, rep) =
-        Engine::open(store.clone(), vfs.clone(), SimClock::new(1000), dir, DurabilityMode::Grouped).unwrap();
-    assert_eq!(rep.status, RecoveryStatus::Fresh);
-    assert!(vfs.exists(&dir.join("synced.v2")), "fresh Grouped Engine must seal synced.v2 at bootstrap");
-
-    // Fresh Strict Engine must NOT call a redundant second `gate.sync()` at bootstrap (kills `&& -> ||`).
-    let vfs_strict = SimVfs::new(BootId([0x69; 16]));
-    let store_strict = SimKvStore::new(SimKvConfig::default());
-    let (_strict_eng, strict_rep) = Engine::open(
-        store_strict.clone(),
-        vfs_strict,
-        SimClock::new(1000),
-        Path::new("/phase0a_strict_bootstrap"),
-        DurabilityMode::Strict,
-    )
-    .unwrap();
-    assert_eq!(strict_rep.status, RecoveryStatus::Fresh);
-    assert_eq!(store_strict.sync_count(), 1, "Strict fresh bootstrap must sync once, not twice");
-
+    let store = SimKvStore::new(SimKvConfig::default());
+    let engine3 = Engine::open(store, SimClock::new(1000)).unwrap();
     let mut schema = RawSchema::default();
     let mut blob_fields = BTreeMap::new();
     blob_fields.insert("body".into(), RawField { kind: RawFieldKind::Bytes, optional: false, nullable: false });
     schema.types.insert("Blob".into(), RawType { fields: blob_fields, ..RawType::default() });
-    engine.set_schema(&schema).unwrap();
+    engine3.set_schema(&schema).unwrap();
 
-    // Unsynced Grouped write + same-boot reopen -> `SameBootUnsyncedTail` (NOT `UnsyncedAfterReboot`).
-    engine
-        .execute_batch(&[WireOp::Create {
-            type_name: "Blob".into(),
-            external_id: Some("seed-1".into()),
-            fields: vec![("body".into(), CanonicalValue::Bytes(vec![1, 2, 3]))],
-        }])
-        .unwrap();
-    drop(engine);
-
-    let (engine2, rep2) =
-        Engine::open(store.clone(), vfs.clone(), SimClock::new(2000), dir, DurabilityMode::Grouped).unwrap();
-    assert_eq!(rep2.status, RecoveryStatus::SameBootUnsyncedTail);
-
-    // Real reboot with unsynced write automatically rolls back to the last durable seal!
-    engine2
-        .execute_batch(&[WireOp::Create {
-            type_name: "Blob".into(),
-            external_id: Some("seed-2".into()),
-            fields: vec![("body".into(), CanonicalValue::Bytes(vec![4, 5, 6]))],
-        }])
-        .unwrap();
-    drop(engine2);
-    vfs.crash_power_loss(&mut SimRng::seeded(7), true);
-    let (engine3, rep3) =
-        Engine::open(store.clone(), vfs.clone(), SimClock::new(3000), dir, DurabilityMode::Grouped).unwrap();
-    assert_eq!(rep3.status, RecoveryStatus::RebootRolledBack);
-    assert!(engine3.get_row("seed-1").unwrap().is_some(), "sealed row survives rollback");
-    assert!(engine3.get_row("seed-2").unwrap().is_none(), "unsynced tail rolled back automatically on reboot");
-
-    // Rust `beforeCommit` hook hitting real `MapFull` on `Engine::execute_batch`:
-    let before_map = store.map_size();
-    let mut big_bytes = Vec::with_capacity(before_map + 32 * 1024);
-    let mut x = 0x1234_5678_9abc_def0_u64;
-    for _ in 0..(before_map + 32 * 1024) {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        big_bytes.push((x >> 24) as u8);
-    }
-    let hook_runs = Arc::new(AtomicUsize::new(0));
-    let hook_runs_c = Arc::clone(&hook_runs);
-    let big_for_hook = big_bytes.clone();
-    let hid = engine3.register_before_commit(BeforeCommitHook {
-        wants: TypeMask::all(),
-        callback: Arc::new(move |ctx| {
-            if ctx
-                .entity_deltas()
-                .iter()
-                .any(|d| d.after.as_ref().is_some_and(|r| r.header.ext_id == "rust-hook-trigger"))
-            {
-                hook_runs_c.fetch_add(1, Ordering::SeqCst);
-                ctx.exec_batch_and_flush(&[WireOp::Create {
-                    type_name: "Blob".into(),
-                    external_id: Some("rust-hook-big".into()),
-                    fields: vec![("body".into(), CanonicalValue::Bytes(big_for_hook.clone()))],
-                }])?;
-            }
-            Ok(())
-        }),
-    });
-    let trigger = vec![WireOp::Create {
-        type_name: "Blob".into(),
-        external_id: Some("rust-hook-trigger".into()),
-        fields: vec![("body".into(), CanonicalValue::Bytes(vec![9]))],
-    }];
-    let err = engine3.execute_batch(&trigger).unwrap_err();
-    assert!(err.is_map_full(), "expected MapFull, got {err:?}");
-    assert_eq!(hook_runs.load(Ordering::SeqCst), 1, "Rust beforeCommit hook must run once on MapFull");
-    assert!(store.map_size() > before_map, "map must have grown before returning StorageFull");
-    assert!(engine3.get_row("rust-hook-big").unwrap().is_none());
-
-    // Explicit caller retry succeeds with hook_runs == 2 (or 2 + extra doublings).
-    let mut retries = 0usize;
-    loop {
-        match engine3.execute_batch(&trigger) {
-            Ok(_) => break,
-            Err(e) if e.is_map_full() && retries < 4 => retries += 1,
-            Err(e) => panic!("unexpected retry error: {e:?}"),
-        }
-    }
-    assert_eq!(hook_runs.load(Ordering::SeqCst), 2 + retries);
-    assert!(engine3.get_row("rust-hook-big").unwrap().is_some());
-    assert!(engine3.unregister_before_commit(hid));
-
-    // Non-MapFull error on `Engine::execute_batch` MUST NOT grow `map_size` (kills `err.is_map_full() -> true`).
-    let map_before_non_full = store.map_size();
-    let bad_err = engine3
-        .execute_batch(&[WireOp::Create { type_name: "NoSuchType".into(), external_id: None, fields: vec![] }])
-        .unwrap_err();
-    assert_eq!(bad_err.code, ErrorCode::UnknownType);
-    assert_eq!(store.map_size(), map_before_non_full, "non-MapFull error must not grow map");
-
-    // Plain `Engine::execute_batch` (zero hooks invoked) auto-grows on `MapFull` and succeeds cleanly!
-    let map_before_plain = store.map_size();
-    let mut plain_big = Vec::with_capacity(map_before_plain + 32 * 1024);
-    for _ in 0..(map_before_plain + 32 * 1024) {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        plain_big.push((x >> 24) as u8);
-    }
-    engine3
-        .execute_batch(&[WireOp::Create {
-            type_name: "Blob".into(),
-            external_id: Some("rust-plain-autogrow".into()),
-            fields: vec![("body".into(), CanonicalValue::Bytes(plain_big))],
-        }])
-        .unwrap();
-    assert!(store.map_size() > map_before_plain, "plain batch must auto-grow map on MapFull");
-    assert!(engine3.get_row("rust-plain-autogrow").unwrap().is_some());
-
-    // Direct `TxnCtx::hooks_invoked()` transitions from `false` -> `true` ONLY when a hook runs.
+    // 1. Direct `TxnCtx::hooks_invoked()` transitions from `false` -> `true` ONLY when a hook runs.
     let eng_arc = Arc::new(engine3);
     let h_flag =
         eng_arc.register_before_commit(BeforeCommitHook { wants: TypeMask::all(), callback: Arc::new(|_ctx| Ok(())) });
@@ -1433,10 +1277,8 @@ fn phase0a_rust_hook_no_rerun_on_map_full_savepoint_panic_guard_and_archived_tie
 
     // 3. Duplicate archived field tie-break: `read_single_field` and `merge_row_fields` MUST agree
     //    (highest FieldId wins if two archived fields ever share a name in a CompiledSchema).
-    let vfs2 = SimVfs::new(BootId([0x62; 16]));
-    let dir2 = Path::new("/phase0a_arch_tie");
     let store2 = SimKvStore::new(SimKvConfig::default());
-    let (eng_tie, _) = Engine::open(store2, vfs2, SimClock::new(1000), dir2, DurabilityMode::Strict).unwrap();
+    let eng_tie = Engine::open(store2, SimClock::new(1000)).unwrap();
     let mut s_dup = RawSchema::default();
     let mut item_fields = BTreeMap::new();
     item_fields.insert("a".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: false });
@@ -1504,10 +1346,8 @@ fn phase0a_rust_hook_no_rerun_on_map_full_savepoint_panic_guard_and_archived_tie
 
 #[test]
 fn pr273_review_tightening_reserved_names_savepoint_and_flush() {
-    let vfs = SimVfs::new(BootId([0x73; 16]));
-    let dir = Path::new("/pr273_engine");
     let store = SimKvStore::new(SimKvConfig::default());
-    let (engine, _) = Engine::open(store, vfs, SimClock::new(1_000), dir, DurabilityMode::Strict).unwrap();
+    let engine = Engine::open(store, SimClock::new(1_000)).unwrap();
 
     // 1. Reserved field names `__proto__` and `__archived_*` are rejected in set_schema and rename_field.
     for bad_name in ["__proto__", "__archived_foo"] {
@@ -1632,9 +1472,7 @@ fn pr273_review_tightening_reserved_names_savepoint_and_flush() {
 #[test]
 fn pr273_adversarial_surface2_regressions() {
     let store = SimKvStore::new(SimKvConfig::default());
-    let vfs = SimVfs::new(BootId([0xE2; 16]));
-    let (engine, _) =
-        Engine::open(store, vfs, SimClock::new(1_000), Path::new("/surface2-reg"), DurabilityMode::Strict).unwrap();
+    let engine = Engine::open(store, SimClock::new(1_000)).unwrap();
 
     // 1. P2-5: Reject `__proto__` as type, relation, and index names, and reject `__archived_*` extra fields.
     let mut bad_type = RawSchema::default();
@@ -1767,13 +1605,13 @@ fn pr273_adversarial_surface2_regressions() {
 
 #[test]
 fn stack2_format_version_foreign_lmdb_auto_id_refs_patch_tag_and_linear_savepoints() {
-    use elmdb_storage::{DbFlags, DurabilityGate};
+    use elmdb_storage::DbFlags;
 
     struct TestNoopSink;
-    impl elmdb_engine::ProjectionSink<SimKvStore, SimVfs> for TestNoopSink {
+    impl elmdb_engine::ProjectionSink<SimKvStore> for TestNoopSink {
         fn apply_deltas(
             &self,
-            _: &mut elmdb_storage::GatedWriteTxn<'_, SimKvStore, SimVfs>,
+            _: &mut <SimKvStore as KvStore>::RwTxn,
             _: &elmdb_engine::CompiledSchema,
             _: &elmdb_engine::SystemDbs,
             _: &[elmdb_engine::EntityDelta],
@@ -1783,7 +1621,7 @@ fn stack2_format_version_foreign_lmdb_auto_id_refs_patch_tag_and_linear_savepoin
         }
         fn on_schema_change(
             &self,
-            _: &mut elmdb_storage::GatedWriteTxn<'_, SimKvStore, SimVfs>,
+            _: &mut <SimKvStore as KvStore>::RwTxn,
             _: &elmdb_engine::CompiledSchema,
             _: &elmdb_engine::SystemDbs,
             _: &elmdb_engine::SchemaDiff,
@@ -1792,88 +1630,54 @@ fn stack2_format_version_foreign_lmdb_auto_id_refs_patch_tag_and_linear_savepoin
         }
     }
 
-    // 1. Non-empty foreign LMDB env (`txnid > 0` without elmdb `meta`) MUST be refused with Corrupted
-    //    in Unsafe, Strict, Grouped, AND read-only modes!
+    // 1. Non-empty foreign DB (`txnid > 0` without elmdb `meta`) MUST be refused with Corrupted
+    //    in both RW and read-only modes!
     let foreign_store = SimKvStore::default();
-    let foreign_vfs = SimVfs::default();
-    let foreign_dir = Path::new("/sim/foreign-env");
     {
-        let (fgate, _) =
-            DurabilityGate::open(foreign_store.clone(), foreign_vfs.clone(), foreign_dir, DurabilityMode::Unsafe)
-                .unwrap();
-        let mut w = fgate.begin_write().unwrap();
+        let mut w = foreign_store.begin_write().unwrap();
         let other = w.open_subdb("not_elmdb", DbFlags::DEFAULT).unwrap();
         w.put(other, b"k", b"v").unwrap();
         w.commit().unwrap();
     }
-    for (mode, ro) in [
-        (DurabilityMode::Unsafe, false),
-        (DurabilityMode::Unsafe, true),
-        (DurabilityMode::Strict, false),
-        (DurabilityMode::Grouped, false),
-    ] {
-        let err = Engine::open_with_options(
-            foreign_store.clone(),
-            foreign_vfs.clone(),
-            SimClock::default(),
-            foreign_dir,
-            mode,
-            Arc::new(TestNoopSink),
-            ro,
-        )
-        .err()
-        .expect("foreign non-empty LMDB env must be refused");
-        assert_eq!(err.code, ErrorCode::Corrupted, "mode={mode:?}, ro={ro}");
+    for ro in [false, true] {
+        let err = Engine::open_with_options(foreign_store.clone(), SimClock::default(), Arc::new(TestNoopSink), ro)
+            .err()
+            .expect("foreign non-empty DB must be refused");
+        assert_eq!(err.code, ErrorCode::Corrupted, "ro={ro}");
     }
 
     // 2. Database magic & format_version refusal on unknown future version or corrupt/missing magic.
     let store = SimKvStore::default();
-    let vfs = SimVfs::default();
-    let dir = Path::new("/sim/stack2-format");
-    let (engine, _) =
-        Engine::open(store.clone(), vfs.clone(), SimClock::default(), dir, DurabilityMode::Unsafe).unwrap();
+    let engine = Engine::open(store.clone(), SimClock::default()).unwrap();
     let dbs = engine.dbs();
     // Bump format_version to 999 directly in `meta`.
     {
-        let mut w = engine.gate().begin_write().unwrap();
+        let mut w = engine.store().begin_write().unwrap();
         w.put(dbs.meta, b"format_version", &999u32.to_le_bytes()).unwrap();
         w.commit().unwrap();
     }
     drop(engine);
     for ro in [false, true] {
-        let err = Engine::open_with_options(
-            store.clone(),
-            vfs.clone(),
-            SimClock::default(),
-            dir,
-            DurabilityMode::Unsafe,
-            Arc::new(TestNoopSink),
-            ro,
-        )
-        .err()
-        .expect("unknown format_version must be refused");
+        let err = Engine::open_with_options(store.clone(), SimClock::default(), Arc::new(TestNoopSink), ro)
+            .err()
+            .expect("unknown format_version must be refused");
         assert_eq!(err.code, ErrorCode::Corrupted);
     }
-    // Restore version 2 and corrupt magic.
+    // Restore version and corrupt magic.
     {
-        let (g, _) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Unsafe).unwrap();
-        let mut w = g.begin_write().unwrap();
+        let mut w = store.begin_write().unwrap();
         w.put(dbs.meta, b"format_version", &elmdb_engine::DB_FORMAT_VERSION.to_le_bytes()).unwrap();
         w.put(dbs.meta, b"format_magic", b"WRONGMAG").unwrap();
         w.commit().unwrap();
     }
-    let err = Engine::open(store.clone(), vfs.clone(), SimClock::default(), dir, DurabilityMode::Unsafe)
-        .err()
-        .expect("wrong format_magic must be refused");
+    let err = Engine::open(store.clone(), SimClock::default()).err().expect("wrong format_magic must be refused");
     assert_eq!(err.code, ErrorCode::Corrupted);
 
     // 3. Auto-ID collision prevention (including u64::MAX explicit ID no-DoS), explicit ID validation,
     //    client EntityRef/DanglingRef rejection, Patch Int(5)<->Float(5.0) tag change (inline + blob),
     //    `next_counter_bounded`, and O(1) delta-log savepoints!
     let store2 = SimKvStore::default();
-    let vfs2 = SimVfs::default();
-    let (eng, _) =
-        Engine::open(store2, vfs2, SimClock::default(), Path::new("/sim/stack2-core"), DurabilityMode::Unsafe).unwrap();
+    let eng = Engine::open(store2, SimClock::default()).unwrap();
     let mut schema = sample_schema();
     let task = schema.types.get_mut("Task").unwrap();
     task.additional_fields = true;
@@ -2039,22 +1843,18 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
     use elmdb_engine::{
         BeforeCommitHook, EntityKey, LoadedEntitySpec, LoadedRelationSpec, RawEndpoint, RawRelation, RelKey, TypeMask,
     };
-    use elmdb_storage::{DbFlags, DurabilityGate, DurabilityMode, KvCursor, KvRead};
+    use elmdb_storage::{DbFlags, KvCursor, KvRead};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     // 1. Format validation edge cases & incompatible system sub-DB -> ErrorCode::Corrupted.
-    let run_corrupt_meta = |label: &str, setup: &dyn Fn(&mut elmdb_storage::GatedWriteTxn<'_, SimKvStore, SimVfs>)| {
+    let run_corrupt_meta = |label: &str, setup: &dyn Fn(&mut <SimKvStore as KvStore>::RwTxn)| {
         let store = SimKvStore::default();
-        let vfs = SimVfs::default();
-        let dir = Path::new("/sim/corrupt-meta");
         {
-            let (gate, _) = DurabilityGate::open(store.clone(), vfs.clone(), dir, DurabilityMode::Unsafe).unwrap();
-            let mut w = gate.begin_write().unwrap();
+            let mut w = store.begin_write().unwrap();
             setup(&mut w);
             w.commit().unwrap();
         }
-        let err =
-            Engine::open(store, vfs, SimClock::default(), dir, DurabilityMode::Unsafe).err().expect("must fail closed");
+        let err = Engine::open(store, SimClock::default()).err().expect("must fail closed");
         assert_eq!(err.code, ErrorCode::Corrupted, "case {label}: expected Corrupted, got {err:?}");
         err
     };
@@ -2103,14 +1903,7 @@ fn stack2_review_hardening_format_catalog_loaded_validation_and_all_delta_undo_a
     });
 
     // 2. Catalog reserved/NUL name validation across compile and rename_*.
-    let (eng_raw, _) = Engine::open(
-        SimKvStore::default(),
-        SimVfs::default(),
-        SimClock::default(),
-        Path::new("/sim/stack2-hardening"),
-        DurabilityMode::Unsafe,
-    )
-    .unwrap();
+    let eng_raw = Engine::open(SimKvStore::default(), SimClock::default()).unwrap();
     for bad_ty in ["__deleted:foo", "foo\0bar"] {
         let mut s = RawSchema::default();
         s.types.insert(bad_ty.into(), RawType::default());

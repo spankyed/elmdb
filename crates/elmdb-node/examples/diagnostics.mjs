@@ -22,7 +22,7 @@ const schema = {
 
 collectDiagnostics();
 const dir = mkdtempSync(join(tmpdir(), 'elmdb-diagnostics-'));
-const db = Database.open(dir, { schema, durability: 'unsafe' });
+const db = Database.open(dir, { schema});
 try {
   const b = new WireBatchBuilder();
   for (let i = 0; i < 1000; i++) {

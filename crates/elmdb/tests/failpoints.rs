@@ -1,10 +1,8 @@
-//! Real OS/durability/lifecycle failpoint seam tests (compiled only with `--features failpoints`).
+//! Real OS/lifecycle failpoint seam tests (compiled only with `--features failpoints`).
 //!
-//! Exercises every injected production seam on `Database` (hardwood) and `SimKvStore` + `DurabilityGate`:
-//! - `SIDECAR_WRITE`, `SIDECAR_FSYNC`, `SIDECAR_RENAME` (initial and alternating sidecar failures poison & clean temp files)
+//! Exercises every injected production seam on `Database` (hardwood):
 //! - `FS_PUBLISH_RENAME` (`dump` and `backup_into` on `Database` clean up staging artifacts without publishing partial target)
 //! - `CLOSE_INNER_BEFORE_DRAIN` (deterministic coordination between `Database::close` after `handle.take()` and in-flight `enter_op`)
-//! - `SKIP_GROUPED_DURABLE_PIN` (negative-control failpoint leaves `DurabilityMode::Grouped` unpinned while still sealing `synced.v2`)
 
 #![cfg(feature = "failpoints")]
 
@@ -13,10 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use elmdb::protocol::Schema;
-use elmdb::{BackupInto, CanonicalValue, Database, DurabilityMode, ErrorCode, OpenOptions, WireOp};
-use elmdb_sim::{SimKvConfig, SimKvStore, SimVfs};
+use elmdb::{BackupInto, CanonicalValue, Database, ErrorCode, OpenOptions, WireOp};
 use elmdb_storage::failpoints::{self, points};
-use elmdb_storage::{BootId, DbFlags, DurabilityGate, KvRead, KvStore, OsVfs, StorageError};
 
 fn simple_schema() -> Schema {
     serde_json::from_value(serde_json::json!({
@@ -35,79 +31,6 @@ fn create_note(db: &Database, id: &str, body: &str) -> elmdb::Result<elmdb::Batc
         external_id: Some(id.into()),
         fields: vec![("body".into(), CanonicalValue::String(body.into()))],
     }])
-}
-
-#[test]
-fn sidecar_write_fsync_and_rename_failpoints_poison_and_clean_temp_files() {
-    // 1. Initial sidecar creation on first Strict commit: SIDECAR_RENAME fails -> temp file removed, synced.v2 unpublished.
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SimKvStore::new(SimKvConfig::default());
-        let (gate, _) = DurabilityGate::open(store, OsVfs::new(), dir.path(), DurabilityMode::Strict).unwrap();
-        let _fp = failpoints::fail_once_at(points::SIDECAR_RENAME, dir.path());
-        let mut tx = gate.begin_write().unwrap();
-        let dbi = tx.open_subdb("items", DbFlags::DEFAULT).unwrap();
-        tx.put(dbi, b"k", b"v").unwrap();
-        let err = tx.commit().unwrap_err();
-        assert!(matches!(err, StorageError::DurabilityFailed(_)), "got: {err:?}");
-        assert!(!dir.path().join("synced.v2").exists(), "failed rename must not publish synced.v2");
-        let stray: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().contains(".synced.v2.tmp"))
-            .collect();
-        assert!(stray.is_empty(), "failed rename must remove temp sidecar: {stray:?}");
-    }
-
-    // 2. Initial sidecar creation on first Strict commit: SIDECAR_FSYNC fails -> temp file removed, synced.v2 unpublished.
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SimKvStore::new(SimKvConfig::default());
-        let (gate, _) = DurabilityGate::open(store, OsVfs::new(), dir.path(), DurabilityMode::Strict).unwrap();
-        let _fp = failpoints::fail_once_at(points::SIDECAR_FSYNC, dir.path());
-        let mut tx = gate.begin_write().unwrap();
-        let dbi = tx.open_subdb("items", DbFlags::DEFAULT).unwrap();
-        tx.put(dbi, b"k", b"v").unwrap();
-        let err = tx.commit().unwrap_err();
-        assert!(matches!(err, StorageError::DurabilityFailed(_)), "got: {err:?}");
-        assert!(!dir.path().join("synced.v2").exists(), "failed fsync must not publish synced.v2");
-        let stray: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().contains(".synced.v2.tmp"))
-            .collect();
-        assert!(stray.is_empty(), "failed fsync must remove temp sidecar: {stray:?}");
-    }
-
-    // 3. Alternating slot update: SIDECAR_WRITE & SIDECAR_FSYNC fail -> gate poisoned, prior sidecar stays valid on disk.
-    for fp in [points::SIDECAR_WRITE, points::SIDECAR_FSYNC] {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SimKvStore::new(SimKvConfig::default());
-        let (gate, _) = DurabilityGate::open(store.clone(), OsVfs::new(), dir.path(), DurabilityMode::Strict).unwrap();
-        let dbi = {
-            let mut tx = gate.begin_write().unwrap();
-            let dbi = tx.open_subdb("items", DbFlags::DEFAULT).unwrap();
-            tx.put(dbi, b"n1", b"persisted").unwrap();
-            tx.commit().unwrap();
-            dbi
-        };
-
-        let _fp = failpoints::fail_once_at(fp, dir.path());
-        {
-            let mut tx = gate.begin_write().unwrap();
-            tx.put(dbi, b"n2", b"fails_sidecar").unwrap();
-            let err = tx.commit().unwrap_err();
-            assert!(matches!(err, StorageError::DurabilityFailed(_)), "fp={fp}, got={err:?}");
-        }
-        assert!(matches!(gate.begin_read(), Err(StorageError::Poisoned(_))));
-        drop(gate);
-
-        // Reopening recovers cleanly from the intact prior sidecar slot!
-        let (gate2, _) = DurabilityGate::open(store, OsVfs::new(), dir.path(), DurabilityMode::Strict).unwrap();
-        let ro = gate2.begin_read().unwrap();
-        let dbi2 = ro.open_subdb_existing("items", DbFlags::DEFAULT).unwrap().unwrap();
-        assert_eq!(ro.get(dbi2, b"n1").unwrap().as_deref(), Some(b"persisted".as_slice()));
-    }
 }
 
 #[test]
@@ -161,48 +84,4 @@ fn close_inner_before_drain_run_point_coordinates_deterministic_close_race() {
 
     db.close_within(Some(Duration::from_secs(5))).unwrap();
     assert!(hit_seam.load(Ordering::SeqCst), "CLOSE_INNER_BEFORE_DRAIN run_point must have fired");
-}
-
-#[test]
-fn skip_grouped_durable_pin_failpoint_leaves_grouped_flush_unpinned_for_negative_control() {
-    // DurabilityGate<SimKvStore, SimVfs> proof: SKIP_GROUPED_DURABLE_PIN actually skips installing
-    // the durable pin across sync(), grow_map(), and adopt_resized_map() so unsynced D+1..D+4
-    // overwrites corrupt snapshot D on power loss!
-    for exercise in ["sync", "grow_map", "adopt_resized_map"] {
-        let sim_dir_str = format!("/elmdb-fp-skip-pin-sim-{exercise}");
-        let sim_dir = std::path::Path::new(&sim_dir_str);
-        let _sim_guard = failpoints::fail_while_at(points::SKIP_GROUPED_DURABLE_PIN, sim_dir);
-        let sim = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x77; 16]));
-        let (gate, _) = DurabilityGate::open(sim.clone(), vfs, sim_dir, DurabilityMode::Grouped).unwrap();
-        let sub = {
-            let mut w = gate.begin_write().unwrap();
-            let d = w.open_subdb("items", DbFlags::DEFAULT).unwrap();
-            w.put(d, b"k", b"durable-D").unwrap();
-            w.commit().unwrap();
-            d
-        };
-        gate.sync().unwrap();
-        match exercise {
-            "grow_map" => {
-                gate.grow_map(Some(sim.map_size() * 2)).unwrap();
-            }
-            "adopt_resized_map" => {
-                sim.inject_read_map_resized(1);
-                let _ro = gate.begin_read().unwrap();
-            }
-            _ => {}
-        }
-        for step in 1..=4u8 {
-            let mut w = gate.begin_write().unwrap();
-            w.put(sub, b"k", &[step; 64]).unwrap();
-            w.commit().unwrap();
-        }
-        sim.crash_power_loss();
-        let ro = sim.begin_read().unwrap();
-        assert!(
-            matches!(ro.get(sub, b"k"), Err(StorageError::Corrupted(_))),
-            "SKIP_GROUPED_DURABLE_PIN ({exercise}) must leave Grouped snapshot D unpinned so freelist reuse corrupts D"
-        );
-    }
 }

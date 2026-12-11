@@ -19,7 +19,7 @@ const benchSchema: Schema = {
 };
 
 const temps = createTemporaryDatabases();
-const { database } = temps.open({ schema: benchSchema, durability: 'unsafe', buildPolicy: 'eager' });
+const { database } = temps.open({ schema: benchSchema, buildPolicy: 'eager' });
 const engine = createEarsEngine({ database });
 
 engine.batch((b) => {

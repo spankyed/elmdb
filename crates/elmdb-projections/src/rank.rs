@@ -18,7 +18,7 @@ use elmdb_engine::{
     EdgeDelta, Engine, EntityDelta, EntityKey, IndexId, IndexKind, MaintReceipt, RelKindId, SystemDbs, TypeId,
     read_packed_row, scan_adj_in_raw, scan_adj_out_raw, scan_type_keys,
 };
-use elmdb_storage::{Clock, DbFlags, KvCursor, KvRead, KvStore, SubDbHandle, Vfs};
+use elmdb_storage::{Clock, DbFlags, KvCursor, KvRead, KvStore, SubDbHandle};
 use elmdb_wire::{ElmdbError, ErrorCode, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -883,8 +883,8 @@ pub fn drain_pushes_in_txn<W: KvMut>(
 }
 
 /// Drives bounded push PageRank drain commits on `engine` for `index_id` until `max_pushes` or convergence.
-pub fn drain_rank_chunk<S: KvStore, V: Vfs, C: Clock>(
-    engine: &Engine<S, V, C>,
+pub fn drain_rank_chunk<S: KvStore, C: Clock>(
+    engine: &Engine<S, C>,
     index_id: IndexId,
     max_pushes: usize,
 ) -> Result<usize> {
@@ -893,8 +893,8 @@ pub fn drain_rank_chunk<S: KvStore, V: Vfs, C: Clock>(
 
 /// Like `drain_rank_chunk`, also returning `Some(maint_receipt)` whenever a
 /// maintenance write actually committed (returning `None` without bumping `maint_seq` on 0-work races!).
-pub fn drain_rank_chunk_with_receipt<S: KvStore, V: Vfs, C: Clock>(
-    engine: &Engine<S, V, C>,
+pub fn drain_rank_chunk_with_receipt<S: KvStore, C: Clock>(
+    engine: &Engine<S, C>,
     index_id: IndexId,
     max_pushes: usize,
 ) -> Result<(usize, Option<MaintReceipt>)> {
@@ -910,7 +910,7 @@ pub fn drain_rank_chunk_with_receipt<S: KvStore, V: Vfs, C: Clock>(
         if max_pushes == 0 {
             return Ok((0, None));
         }
-        if let Some(db) = engine.gate().open_subdb_ro(&ro, &def.tree_name(), DbFlags::DEFAULT)? {
+        if let Some(db) = ro.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)? {
             let mut cur = ro.cursor(db)?;
             let has_dirty = cur.seek_ge(&[TAG_DIRTY])?.is_some_and(|(k, _)| k.first() == Some(&TAG_DIRTY));
             if !has_dirty {
@@ -947,7 +947,7 @@ pub fn drain_rank_chunk_with_receipt<S: KvStore, V: Vfs, C: Clock>(
 }
 
 /// Drains a Push PageRank index to full convergence (`|r(v)| <= epsilon` for all nodes).
-pub fn flush_rank<S: KvStore, V: Vfs, C: Clock>(engine: &Engine<S, V, C>, index_id: IndexId) -> Result<usize> {
+pub fn flush_rank<S: KvStore, C: Clock>(engine: &Engine<S, C>, index_id: IndexId) -> Result<usize> {
     let mut total = 0usize;
     loop {
         let n = drain_rank_chunk(engine, index_id, FLUSH_PUSH_BUDGET)?;
@@ -1456,8 +1456,8 @@ mod rebuild_tests {
     use elmdb_engine::{
         Cardinality, Engine, RawField, RawFieldKind, RawIndex, RawIndexKind, RawRelation, RawSchema, RawType,
     };
-    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
-    use elmdb_storage::{BootId, DurabilityMode, KvRead};
+    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+    use elmdb_storage::KvRead;
     use elmdb_wire::{CanonicalValue, EntityTarget, WireOp};
 
     use super::*;
@@ -1515,19 +1515,9 @@ mod rebuild_tests {
     #[test]
     fn rebuild_in_txn_ignores_zero_weight_only_out_edges_without_nan() {
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([3; 16]));
         let clock = SimClock::new(1_000);
         let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-        let (engine, _) = Engine::open_with_options(
-            store,
-            vfs,
-            clock,
-            std::path::PathBuf::from("/sim-rank-zero-only"),
-            DurabilityMode::Unsafe,
-            reg,
-            false,
-        )
-        .unwrap();
+        let engine = Engine::open_with_options(store, clock, reg, false).unwrap();
 
         let mut fields = BTreeMap::new();
         fields.insert("name".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
@@ -1591,19 +1581,9 @@ mod rebuild_tests {
     #[test]
     fn rebuild_in_txn_converges_weighted_graph_and_supports_deferred_mode() {
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([1; 16]));
         let clock = SimClock::new(1_000);
         let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-        let (engine, _) = Engine::open_with_options(
-            store,
-            vfs,
-            clock,
-            std::path::PathBuf::from("/sim-rank-rebuild"),
-            DurabilityMode::Unsafe,
-            reg,
-            false,
-        )
-        .unwrap();
+        let engine = Engine::open_with_options(store, clock, reg, false).unwrap();
 
         let mut fields = BTreeMap::new();
         fields.insert("name".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
@@ -1761,19 +1741,9 @@ mod rebuild_tests {
     #[test]
     fn drain_pushes_epsilon_boundaries_and_bounded_refill() {
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([2; 16]));
         let clock = SimClock::new(1_000);
         let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-        let (engine, _) = Engine::open_with_options(
-            store,
-            vfs,
-            clock,
-            std::path::PathBuf::from("/sim-rank-eps"),
-            DurabilityMode::Unsafe,
-            reg,
-            false,
-        )
-        .unwrap();
+        let engine = Engine::open_with_options(store, clock, reg, false).unwrap();
 
         let mut fields = BTreeMap::new();
         fields.insert("name".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
@@ -1892,7 +1862,7 @@ mod rebuild_tests {
         assert_eq!(drain_rank_chunk_with_receipt(&engine, def.id, 0).unwrap(), (0, None));
         let (ro, _) = engine.begin_read_pinned().unwrap();
         assert_eq!(elmdb_engine::read_maint_seq(&ro, &engine.dbs()).unwrap(), maint_before);
-        let db = engine.gate().open_subdb_ro(&ro, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = ro.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let health_dirty = rank_health_in_txn(&ro, db).unwrap();
         assert_eq!(health_dirty.node_count, 3);
         assert!(health_dirty.dirty_count > 0);
@@ -1902,7 +1872,7 @@ mod rebuild_tests {
         // After draining to convergence, `dirty_count == 0` and `residual_l1 == 0.0`.
         flush_rank(&engine, def.id).unwrap();
         let (ro2, _) = engine.begin_read_pinned().unwrap();
-        let db2 = engine.gate().open_subdb_ro(&ro2, &def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db2 = ro2.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let health_clean = rank_health_in_txn(&ro2, db2).unwrap();
         assert_eq!(health_clean.node_count, 3);
         assert_eq!(health_clean.dirty_count, 0);
@@ -2051,19 +2021,9 @@ mod rebuild_tests {
         //    `b` was loaded via `load_node` (not from TAG_DIRTY), yet `was_in_dirty_table` must still
         //    delete `dirty_key(b)`! Also test non-finite overflow fail-closed in drain writeback.
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([3; 16]));
         let clock = SimClock::new(1_000);
         let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-        let (engine, _) = Engine::open_with_options(
-            store,
-            vfs,
-            clock,
-            std::path::PathBuf::from("/sim-rank-gs"),
-            DurabilityMode::Unsafe,
-            reg,
-            false,
-        )
-        .unwrap();
+        let engine = Engine::open_with_options(store, clock, reg, false).unwrap();
 
         let mut fields = BTreeMap::new();
         fields.insert("name".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
@@ -2201,8 +2161,8 @@ mod rebuild_tests {
         use elmdb_engine::{
             Cardinality, RawField, RawFieldKind, RawIndex, RawIndexKind, RawRelation, RawSchema, RawType,
         };
-        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::{BootId, DurabilityMode, StorageError};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+        use elmdb_storage::StorageError;
         use elmdb_wire::{CanonicalValue, EntityTarget, WireOp};
         use std::collections::BTreeMap;
 
@@ -2269,19 +2229,9 @@ mod rebuild_tests {
         }
 
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([9; 16]));
         let clock = SimClock::new(1_000);
         let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-        let (engine, _) = Engine::open_with_options(
-            store,
-            vfs,
-            clock,
-            std::path::PathBuf::from("/sim-rank-gs"),
-            DurabilityMode::Unsafe,
-            reg,
-            false,
-        )
-        .unwrap();
+        let engine = Engine::open_with_options(store, clock, reg, false).unwrap();
 
         let mut fields = BTreeMap::new();
         fields.insert("name".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
@@ -2394,7 +2344,7 @@ mod rebuild_tests {
         {
             let (ro, sc) = engine.begin_read_pinned().unwrap();
             let rdef = sc.index_by_id(rank_id).unwrap();
-            let rdb = engine.gate().open_subdb_ro(&ro, &rdef.tree_name(), DbFlags::DEFAULT).unwrap();
+            let rdb = ro.open_subdb_existing(&rdef.tree_name(), DbFlags::DEFAULT).unwrap();
             let issues = check_rank(
                 &ro,
                 &engine.dbs(),
@@ -2522,19 +2472,9 @@ mod rebuild_tests {
     #[ignore = "tracked in #306: awaits v3 global L1 budget early stop"]
     fn spread_graph_drain_respects_global_l1_budget() {
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([4; 16]));
         let clock = SimClock::new(1_000);
         let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-        let (engine, _) = Engine::open_with_options(
-            store,
-            vfs,
-            clock,
-            std::path::PathBuf::from("/sim-rank-budget"),
-            DurabilityMode::Unsafe,
-            reg,
-            false,
-        )
-        .unwrap();
+        let engine = Engine::open_with_options(store, clock, reg, false).unwrap();
 
         let mut fields = BTreeMap::new();
         fields.insert("name".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
@@ -2589,21 +2529,11 @@ mod rebuild_tests {
         assert!(pushes <= 2_500, "expected global L1 budget stop to finish in <= 2500 pushes, took {pushes}");
     }
 
-    fn open_rank_test_sim(dir: &str) -> Engine<SimKvStore, SimVfs, SimClock> {
+    fn open_rank_test_sim(_dir: &str) -> Engine<SimKvStore, SimClock> {
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([5; 16]));
         let clock = SimClock::new(1_000);
         let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-        let (engine, _) = Engine::open_with_options(
-            store,
-            vfs,
-            clock,
-            std::path::PathBuf::from(dir),
-            DurabilityMode::Unsafe,
-            reg,
-            false,
-        )
-        .unwrap();
+        let engine = Engine::open_with_options(store, clock, reg, false).unwrap();
         let mut fields = BTreeMap::new();
         fields.insert("name".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
         let mut indexes = BTreeMap::new();

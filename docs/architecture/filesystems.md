@@ -10,16 +10,14 @@ Keep a writable open database on a local filesystem that provides coherent share
 
 Unlike v1, **elmdb v2 supports opening databases on genuinely read-only filesystems (`EROFS`) without writing any lock or sidecar file**:
 
-- Opening with `read_only: true` opens `hardwood` in read-only mode (together with `durability.rs`'s `EROFS`/`EACCES` lock-file fallback) without creating any lock or sidecar files (`crates/elmdb-storage/src/durability.rs`, `crates/elmdb-hardwood/src/kv_store.rs`, `crates/elmdb-storage/src/vfs.rs`).
+- Opening with `read_only: true` opens `hardwood` in read-only mode without creating any lock or sidecar files (`crates/elmdb-hardwood/src/kv_store.rs`, `crates/elmdb-hardwood/src/store.rs`).
 - All read queries, point lookups, `stats()`, `check()`, `backup_into()`, and `dump()` work on read-only mounts; any write attempt is refused immediately with `ErrorCode::ReadOnly`.
-- If a database on a read-only mount has an unsealed post-reboot tail in `data.mdb` relative to `synced.v2`, open refuses rather than silently serving unsealed pages (`crates/elmdb-storage/src/durability.rs`); copy or mount writable so automatic meta-page rollback can heal the database first.
 - Real Linux read-only bind-mount verification runs in CI via `scripts/check-read-only-mount.py` and `crates/elmdb/tests/read_only_mount.rs`.
 
-### Crash durability, `synced.v2`, and automatic reboot recovery
+### Crash durability and automatic recovery
 
-- elmdb v2 stores its dual-slot 4 KiB verified durability checkpoint in `synced.v2` (serialized by `synced.v2.lock` for writable opens), recording the sealed `txnid`, active meta-page root hashes, and current OS `BootId` (`crates/elmdb-storage/src/durability.rs`).
-- In `DurabilityMode::Grouped`, the durability gate pins the last sealed snapshot via an `MDB_RDONLY` reader transaction so LMDB cannot recycle sealed freelist pages while unsynced commits accumulate, and a bounded background sync worker plus retained-freelist backpressure keep the unsynced window bounded.
-- After an OS reboot (`BootId` change), if `data.mdb` contains unsynced commits beyond `synced.v2`, writable open **automatically rolls LMDB's meta pages back** to the last sealed durable checkpoint and reports `RecoveryStatus::RebootRolledBack` (`OpenReport.status == "rebootRolledBack"`) — no manual `acknowledge_restore()` escape hatch is needed or exposed.
+- elmdb v3 delegates crash durability and epoch recovery to `hardwood` (`crates/elmdb-hardwood/src/store.rs`, `crates/elmdb-hardwood/src/durability.rs`), exposing explicit asynchronous durability confirmation via `wait_durable_async` / `admin.waitDurable(seq)`.
+- On recovery after an unclean shutdown, `hardwood` automatically replays the durable journal prefix and reports any cut-short tail via `OpenReport.restored` (`Db::restored()`).
 - Cross-process watch wakeups in `@elmdb/ears` use `fs.watch` on the database directory (with an `.unref()` fallback poll) rather than Unix FIFOs, requiring zero write permissions in the database directory for readers (`packages/ears/src/lmdb/database.ts`).
 
 ### Unsupported live-database filesystems

@@ -2049,7 +2049,7 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
   });
 
   it('exposes transactWithReceipt returning { value, seq, readSeq, durable } with null seq on zero-write units (api-decisions.md §2)', async () => {
-    const handle = temps.open({ schema: apackContractSchema, durability: 'grouped' });
+    const handle = temps.open({ schema: apackContractSchema});
     const engine = createEarsEngine({ database: handle.database });
 
     // Destructured transact / transactWithReceipt work without `this` binding.
@@ -2118,7 +2118,7 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
     expect(roSynced.durable).toBe(true);
 
     // Unsafe durability never lies durable: true on a writing or post-write zero-write unit.
-    const unsafeHandle = temps.open({ schema: apackContractSchema, durability: 'unsafe' });
+    const unsafeHandle = temps.open({ schema: apackContractSchema});
     const unsafeEngine = createEarsEngine({ database: unsafeHandle.database });
     const unsafeReceipt = unsafeEngine.transactWithReceipt(() => {
       unsafeEngine.create('Note', { title: 'Unsafe' }, 'Note-u1');
@@ -2303,7 +2303,7 @@ describe('apack contract: state store semantics (apack-state/checks/store-elmdb.
       expect(durable(seq2)).toBe('durable');
 
       // Also exercise the async DurabilityWorker coalescing path under grouped durability:
-      const grouped = temps.open({ schema: apackContractSchema, durability: 'grouped' });
+      const grouped = temps.open({ schema: apackContractSchema});
       const groupedEng = createEarsEngine({ database: grouped.database });
       groupedEng.create('Note', { title: 'Grouped 1' }, 'Note-grp-1');
       const gSeq1 = groupedEng.admin.stats().commitSeq;

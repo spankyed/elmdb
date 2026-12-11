@@ -42,9 +42,7 @@ function chatLog(count: number) {
   try {
     database = openDatabase({
       path: path.join(dir, 'ears-db'),
-      durability: 'grouped',
       buildPolicy: 'eager',
-      mapSizeBytes: 512 * 1024 * 1024,
       schema: {
         types: {
           Message: {

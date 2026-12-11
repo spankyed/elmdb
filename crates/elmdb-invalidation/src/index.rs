@@ -11,7 +11,7 @@ use elmdb_engine::{
 };
 use elmdb_projections::value::{self, ValueKeyClass};
 use elmdb_query::{EdgeDir, OrderDir, compare_values_total, hash_canonical_value};
-use elmdb_storage::{Clock, KvStore, Vfs};
+use elmdb_storage::{Clock, KvStore};
 use elmdb_wire::{CanonicalValue, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -1245,15 +1245,13 @@ impl InvalidationIndex {
     /// Selective cross-process catch-up via persisted `commit_log` (last 4,096 commits),
     /// executed atomically inside **ONE single pinned MVCC `RoTxn`** (zero TOCTOU race!)
     /// using the exact orthogonal `(commit_seq, schema_epoch, maint_seq)` clocks.
-    pub fn catch_up_cross_process<S: KvStore, V: Vfs, C: Clock>(
-        &mut self,
-        engine: &Engine<S, V, C>,
-    ) -> Result<Vec<WatchId>> {
+    pub fn catch_up_cross_process<S: KvStore, C: Clock>(&mut self, engine: &Engine<S, C>) -> Result<Vec<WatchId>> {
         let from_seq = self.latest_seq;
-        let (ro, schema) = engine.begin_read_pinned()?;
-        let tip_maint = elmdb_engine::read_maint_seq(&ro, &engine.dbs())?;
-        let (tip_seq, summaries_opt) = elmdb_engine::read_commit_summaries_in_txn(&ro, &engine.dbs(), from_seq)?;
-        drop(ro);
+        let (schema, tip_maint, tip_seq, summaries_opt) = engine.with_read_pinned(|ro, schema| {
+            let tip_maint = elmdb_engine::read_maint_seq(ro, &engine.dbs())?;
+            let (tip_seq, summaries_opt) = elmdb_engine::read_commit_summaries_in_txn(ro, &engine.dbs(), from_seq)?;
+            Ok((schema.clone(), tip_maint, tip_seq, summaries_opt))
+        })?;
         Ok(self.apply_cross_process_snapshot(&schema, tip_seq, tip_maint, summaries_opt))
     }
 
@@ -2415,8 +2413,7 @@ mod ring_budget_tests {
         use elmdb_engine::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawType};
         use elmdb_projections::{BuildPolicy, ProjectionRegistry};
         use elmdb_query::{ExecBudgets, LogicalNode, LogicalPlan, OrderSpec, QueryEngine, SourceSpec, TerminalSpec};
-        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::{BootId, DurabilityMode};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
         use elmdb_wire::WireOp;
 
         let mut fields = BTreeMap::new();
@@ -2439,12 +2436,9 @@ mod ring_budget_tests {
         let raw = RawSchema { types, relations: BTreeMap::new() };
 
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x77; 16]));
         let clock = SimClock::default();
         let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-        let (engine, _) =
-            Engine::open_with_options(store, vfs, clock, "/sim-topk-emit", DurabilityMode::Unsafe, reg as _, false)
-                .unwrap();
+        let engine = Engine::open_with_options(store, clock, reg as _, false).unwrap();
         engine.set_schema(&raw).unwrap();
 
         let schema = engine.schema();
@@ -2637,12 +2631,9 @@ mod ring_budget_tests {
 
         // 5. Direct `InvalidationIndex::catch_up_cross_process` against a live `Engine` detects commits
         //    beyond `latest_seq` and returns dirtied watch IDs (kills `-> Ok(vec![])` at line 1220!).
-        let (eng, _) = elmdb_engine::Engine::open(
+        let eng = elmdb_engine::Engine::open(
             elmdb_sim::SimKvStore::new(elmdb_sim::SimKvConfig::default()),
-            elmdb_sim::SimVfs::new(elmdb_storage::BootId([0x66; 16])),
             elmdb_sim::SimClock::new(1_700_000_000_000),
-            std::path::PathBuf::from("/sim-cp-catchup"),
-            elmdb_storage::DurabilityMode::Unsafe,
         )
         .unwrap();
         let mut e_fields = BTreeMap::new();

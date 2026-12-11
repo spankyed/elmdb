@@ -116,9 +116,7 @@ function elmdb() {
   };
   const db = Database.open(dir, {
     schema,
-    durability: 'unsafe',
     buildPolicy: 'eager',
-    mapSizeBytes: 512 * 1024 * 1024,
   });
 
   const query = (steps, terminal, explain = false) => db.query({

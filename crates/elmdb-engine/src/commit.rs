@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use elmdb_storage::locks::sync::{AtomicU64, Ordering};
 use elmdb_storage::{
-    Clock, CommitReceipt, DbFlags, DurabilityGate, DurabilityMode, GatedWriteTxn, KvCursor, KvMut, KvRead, KvStore,
-    LockScopeId, MetaLock, RecoveryReport, SchemaEpochLock, StorageError, SubDbHandle, Vfs,
+    Clock, CommitReceipt, DbFlags, KvCursor, KvMut, KvRead, KvStore, KvWrite, LockScopeId, MetaLock,
+    OrderedArcMutexGuard, SchemaEpochLock, StorageError, SubDbHandle, WriterLock,
 };
 use elmdb_wire::{
     CanonicalValue, CommitReturnFlags, ElmdbError, EntityTarget, ErrorCode, Result, WireOp, decode_batch,
@@ -118,10 +118,10 @@ pub struct EdgeDelta {
 
 /// Extension seam allowing `elmdb-projections` to maintain secondary, order, text, trigram,
 /// vector, and PageRank projections atomically inside the active write transaction.
-pub trait ProjectionSink<S: KvStore, V: Vfs>: Send + Sync {
+pub trait ProjectionSink<S: KvStore>: Send + Sync {
     fn apply_deltas(
         &self,
-        txn: &mut GatedWriteTxn<'_, S, V>,
+        txn: &mut S::RwTxn,
         schema: &CompiledSchema,
         dbs: &SystemDbs,
         entity_deltas: &[EntityDelta],
@@ -130,21 +130,21 @@ pub trait ProjectionSink<S: KvStore, V: Vfs>: Send + Sync {
 
     fn on_schema_change(
         &self,
-        txn: &mut GatedWriteTxn<'_, S, V>,
+        txn: &mut S::RwTxn,
         schema: &CompiledSchema,
         dbs: &SystemDbs,
         diff: &SchemaDiff,
     ) -> Result<()>;
 }
 
-/// No-op default projection sink (used when running `elmdb-engine` standalone before Phase 2 attaches).
+/// No-op default projection sink (used when running `elmdb-engine` standalone before projections attach).
 #[derive(Debug, Default)]
 pub struct NoopProjectionSink;
 
-impl<S: KvStore, V: Vfs> ProjectionSink<S, V> for NoopProjectionSink {
+impl<S: KvStore> ProjectionSink<S> for NoopProjectionSink {
     fn apply_deltas(
         &self,
-        _txn: &mut GatedWriteTxn<'_, S, V>,
+        _txn: &mut S::RwTxn,
         _schema: &CompiledSchema,
         _dbs: &SystemDbs,
         _entity_deltas: &[EntityDelta],
@@ -155,7 +155,7 @@ impl<S: KvStore, V: Vfs> ProjectionSink<S, V> for NoopProjectionSink {
 
     fn on_schema_change(
         &self,
-        _txn: &mut GatedWriteTxn<'_, S, V>,
+        _txn: &mut S::RwTxn,
         _schema: &CompiledSchema,
         _dbs: &SystemDbs,
         _diff: &SchemaDiff,
@@ -239,43 +239,88 @@ pub struct StoredEdge {
 }
 
 /// Synchronous `beforeCommit` hook registered with a `TypeMask` filter.
-pub type BeforeCommitFn<S, V, C> = Arc<dyn Fn(&mut HookCtx<'_, S, V, C>) -> Result<()> + Send + Sync>;
+pub type BeforeCommitFn<S, C> = Arc<dyn Fn(&mut HookCtx<'_, S, C>) -> Result<()> + Send + Sync>;
 
-pub struct BeforeCommitHook<S: KvStore, V: Vfs, C: Clock> {
+pub struct BeforeCommitHook<S: KvStore, C: Clock> {
     pub wants: TypeMask,
-    pub callback: BeforeCommitFn<S, V, C>,
+    pub callback: BeforeCommitFn<S, C>,
 }
 
-struct RegisteredHook<S: KvStore, V: Vfs, C: Clock> {
+struct RegisteredHook<S: KvStore, C: Clock> {
     id: u64,
-    hook: BeforeCommitHook<S, V, C>,
+    hook: BeforeCommitHook<S, C>,
 }
 
-/// Core v2 database engine parameterized over `KvStore`, `Vfs`, and `Clock`.
-pub struct Engine<S: KvStore, V: Vfs, C: Clock> {
-    gate: Arc<DurabilityGate<S, V>>,
+/// Write transaction paired with `Engine`'s L2 `WriterLock` guard.
+///
+/// Field drop order is load-bearing: `txn` MUST be declared before `_writer_guard` so an aborted
+/// or unwound write transaction closes before releasing `WriterLock`.
+struct EngineWriteTxn<S: KvStore> {
+    txn: S::RwTxn,
+    _writer_guard: OrderedArcMutexGuard<()>,
+}
+
+impl<S: KvStore> EngineWriteTxn<S> {
+    fn commit(self) -> std::result::Result<CommitReceipt, StorageError> {
+        let Self { txn, _writer_guard } = self;
+        let receipt = txn.commit()?;
+        drop(_writer_guard);
+        Ok(receipt)
+    }
+
+    fn into_parts(self) -> (S::RwTxn, OrderedArcMutexGuard<()>) {
+        (self.txn, self._writer_guard)
+    }
+
+    fn abort(self) {
+        let Self { txn, _writer_guard } = self;
+        txn.abort();
+        drop(_writer_guard);
+    }
+}
+
+impl<S: KvStore> Deref for EngineWriteTxn<S> {
+    type Target = S::RwTxn;
+
+    fn deref(&self) -> &Self::Target {
+        &self.txn
+    }
+}
+
+impl<S: KvStore> DerefMut for EngineWriteTxn<S> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.txn
+    }
+}
+
+/// Core database engine parameterized over `KvStore` and `Clock`.
+pub struct Engine<S: KvStore, C: Clock> {
+    store: Arc<S>,
+    /// L2 lock serializing write transactions and enforcing `L1 -> L2 -> L3` debug ordering.
+    writer_lock: WriterLock<()>,
+    read_only: bool,
     clock: C,
     dbs: SystemDbs,
     /// L1 lock guarding live `CompiledSchema` snapshot.
     schema_state: SchemaEpochLock<SchemaState>,
-    /// L4 lock guarding registered `beforeCommit` hooks.
-    hooks: MetaLock<HookRegistry<S, V, C>>,
-    projections: Arc<dyn ProjectionSink<S, V>>,
+    /// L3 lock guarding registered `beforeCommit` hooks.
+    hooks: MetaLock<HookRegistry<S, C>>,
+    projections: Arc<dyn ProjectionSink<S>>,
 }
 
 struct SchemaState {
     schema: Arc<CompiledSchema>,
-    /// Exact snapshot `txnid` last verified to match `schema.epoch` on native-durability stores.
+    /// Exact snapshot `txnid` last verified to match `schema.epoch`.
     /// Re-allocated fresh on every `schema` transition so an old reader can never match a new epoch.
     verified_seq: Arc<AtomicU64>,
 }
 
-struct HookRegistry<S: KvStore, V: Vfs, C: Clock> {
+struct HookRegistry<S: KvStore, C: Clock> {
     next_id: u64,
-    hooks: Vec<RegisteredHook<S, V, C>>,
+    hooks: Vec<RegisteredHook<S, C>>,
 }
 
-impl<S: KvStore, V: Vfs, C: Clock> Default for HookRegistry<S, V, C> {
+impl<S: KvStore, C: Clock> Default for HookRegistry<S, C> {
     fn default() -> Self {
         Self { next_id: 1, hooks: Vec::new() }
     }
@@ -411,13 +456,13 @@ impl DeltaBatch {
     }
 }
 
-enum EngineRef<'a, S: KvStore, V: Vfs, C: Clock> {
-    Borrowed(&'a Engine<S, V, C>),
-    Owned(Arc<Engine<S, V, C>>),
+enum EngineRef<'a, S: KvStore, C: Clock> {
+    Borrowed(&'a Engine<S, C>),
+    Owned(Arc<Engine<S, C>>),
 }
 
-impl<S: KvStore, V: Vfs, C: Clock> std::ops::Deref for EngineRef<'_, S, V, C> {
-    type Target = Engine<S, V, C>;
+impl<S: KvStore, C: Clock> std::ops::Deref for EngineRef<'_, S, C> {
+    type Target = Engine<S, C>;
 
     fn deref(&self) -> &Self::Target {
         match self {
@@ -447,17 +492,17 @@ struct SavepointMark {
     round_touched_types: TypeMask,
 }
 
-/// Panic-safe RAII guard for a native LMDB nested savepoint on [`TxnCtx`].
+/// Panic-safe RAII guard for a nested savepoint on [`TxnCtx`].
 ///
-/// Automatically rolls back BOTH LMDB mutations and in-memory delta/hook accumulators on drop
+/// Automatically rolls back BOTH storage mutations and in-memory delta/hook accumulators on drop
 /// unless [`commit`](Self::commit) or [`commit_no_flush`](Self::commit_no_flush) succeeds.
-pub struct SavepointGuard<'b, 'a, S: KvStore, V: Vfs, C: Clock> {
-    ctx: &'b mut TxnCtx<'a, S, V, C>,
+pub struct SavepointGuard<'b, 'a, S: KvStore, C: Clock> {
+    ctx: &'b mut TxnCtx<'a, S, C>,
     depth: u32,
     armed: bool,
 }
 
-impl<'a, S: KvStore, V: Vfs, C: Clock> SavepointGuard<'_, 'a, S, V, C> {
+impl<'a, S: KvStore, C: Clock> SavepointGuard<'_, 'a, S, C> {
     pub fn depth(&self) -> u32 {
         self.depth
     }
@@ -485,21 +530,21 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> SavepointGuard<'_, 'a, S, V, C> {
     }
 }
 
-impl<'a, S: KvStore, V: Vfs, C: Clock> std::ops::Deref for SavepointGuard<'_, 'a, S, V, C> {
-    type Target = TxnCtx<'a, S, V, C>;
+impl<'a, S: KvStore, C: Clock> std::ops::Deref for SavepointGuard<'_, 'a, S, C> {
+    type Target = TxnCtx<'a, S, C>;
 
     fn deref(&self) -> &Self::Target {
         self.ctx
     }
 }
 
-impl<S: KvStore, V: Vfs, C: Clock> std::ops::DerefMut for SavepointGuard<'_, '_, S, V, C> {
+impl<S: KvStore, C: Clock> std::ops::DerefMut for SavepointGuard<'_, '_, S, C> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.ctx
     }
 }
 
-impl<S: KvStore, V: Vfs, C: Clock> Drop for SavepointGuard<'_, '_, S, V, C> {
+impl<S: KvStore, C: Clock> Drop for SavepointGuard<'_, '_, S, C> {
     fn drop(&mut self) {
         if self.armed {
             self.ctx.abort_savepoint(self.depth);
@@ -517,9 +562,12 @@ pub struct HookRoundSnapshot {
 }
 
 /// Active write-transaction context exposed to `transact()` and `beforeCommit` hooks.
-pub struct TxnCtx<'a, S: KvStore, V: Vfs, C: Clock> {
-    engine: EngineRef<'a, S, V, C>,
-    txn: GatedWriteTxn<'a, S, V>,
+pub struct TxnCtx<'a, S: KvStore, C: Clock> {
+    engine: EngineRef<'a, S, C>,
+    /// Underlying store write transaction. Declared BEFORE `_writer_guard` so drop order always
+    /// aborts/closes the write transaction before releasing `Engine::writer_lock`.
+    txn: S::RwTxn,
+    _writer_guard: OrderedArcMutexGuard<()>,
     schema: Arc<CompiledSchema>,
     prev_commit_seq: u64,
     commit_seq: u64,
@@ -548,50 +596,35 @@ pub struct TxnCtx<'a, S: KvStore, V: Vfs, C: Clock> {
 }
 
 /// Alias exposed to `beforeCommit` callbacks (same capabilities, inside a nested savepoint).
-pub type HookCtx<'a, S, V, C> = TxnCtx<'a, S, V, C>;
+pub type HookCtx<'a, S, C> = TxnCtx<'a, S, C>;
 
-impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
+impl<S: KvStore, C: Clock> Engine<S, C> {
     /// Opens an engine with the default no-op projection sink.
-    pub fn open(
-        store: S,
-        vfs: V,
-        clock: C,
-        dir: impl AsRef<Path>,
-        mode: DurabilityMode,
-    ) -> Result<(Self, RecoveryReport)> {
-        Self::open_with_projections(store, vfs, clock, dir, mode, Arc::new(NoopProjectionSink))
+    pub fn open(store: S, clock: C) -> Result<Self> {
+        Self::open_with_projections(store, clock, Arc::new(NoopProjectionSink))
     }
 
     /// Opens an engine with a custom `ProjectionSink` (e.g. `ProjectionRegistry`).
-    pub fn open_with_projections(
-        store: S,
-        vfs: V,
-        clock: C,
-        dir: impl AsRef<Path>,
-        mode: DurabilityMode,
-        projections: Arc<dyn ProjectionSink<S, V>>,
-    ) -> Result<(Self, RecoveryReport)> {
-        Self::open_with_options(store, vfs, clock, dir, mode, projections, false)
+    pub fn open_with_projections(store: S, clock: C, projections: Arc<dyn ProjectionSink<S>>) -> Result<Self> {
+        Self::open_with_options(store, clock, projections, false)
     }
 
     /// Opens an engine with explicit `read_only` enforcement (never opens a write transaction when `read_only == true`).
     pub fn open_with_options(
         store: S,
-        vfs: V,
         clock: C,
-        dir: impl AsRef<Path>,
-        mode: DurabilityMode,
-        projections: Arc<dyn ProjectionSink<S, V>>,
+        projections: Arc<dyn ProjectionSink<S>>,
         read_only: bool,
-    ) -> Result<(Self, RecoveryReport)> {
-        let (gate, report) = DurabilityGate::open_with_options(store, vfs, dir, mode, read_only)?;
+    ) -> Result<Self> {
+        let store = Arc::new(store);
+        let lock_scope = store.lock_scope_id();
+        let writer_lock = WriterLock::new_in_scope(lock_scope, ());
 
         // Try read-only fast path first so reopening an existing DB never performs an
-        // unnecessary write transaction / Strict-mode fsync on startup.
-        // Also fail closed on unknown/corrupt `format_magic`/`format_version`, incompatible
-        // system sub-DBs, or a non-empty foreign LMDB environment (`ro.txnid() > 0` without elmdb
-        // `meta`) even in `Unsafe` or RO mode!
-        let existing = open_existing_db_ro(&gate)?;
+        // unnecessary write transaction on startup. Also fail closed on unknown/corrupt
+        // `format_magic`/`format_version`, incompatible system sub-DBs, or a non-empty foreign
+        // database (`ro.txnid() > 0` without elmdb `meta`).
+        let existing = open_existing_db_ro(&*store)?;
 
         let (dbs, schema, has_orphaned_staging) = match existing {
             Some(loaded) => loaded,
@@ -602,21 +635,23 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                         "database directory is not initialized and cannot be initialized in read-only mode",
                     ));
                 }
-                finish_open_under_write_lock(&gate)?
+                finish_open_under_write_lock(&*store, &writer_lock)?
             }
         };
 
         if has_orphaned_staging && !read_only {
-            let mut txn = gate.begin_write()?;
+            let _guard = writer_lock.lock_arc();
+            let mut txn = store.begin_write()?;
             txn.mark_maintains()?;
             let live_schema = load_schema(&txn, &dbs)?;
             reclaim_staging_trees(&mut txn, &dbs, &live_schema)?;
-            txn.commit_staging_chunk()?;
+            txn.commit()?;
         }
 
-        let lock_scope = gate.store().lock_scope_id();
         let engine = Self {
-            gate: Arc::new(gate),
+            store,
+            writer_lock,
+            read_only,
             clock,
             dbs,
             schema_state: SchemaEpochLock::new_in_scope(
@@ -626,7 +661,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             hooks: MetaLock::new_in_scope(lock_scope, HookRegistry::default()),
             projections,
         };
-        Ok((engine, report))
+        Ok(engine)
     }
 
     pub fn dbs(&self) -> SystemDbs {
@@ -634,7 +669,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
     }
 
     pub fn store_lock_scope_id(&self) -> LockScopeId {
-        self.gate.store().lock_scope_id()
+        self.store.lock_scope_id()
     }
 
     /// Transfers all registered Rust `beforeCommit` hooks from `old` into `self` during an
@@ -652,8 +687,12 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         dst.hooks = hooks;
     }
 
-    pub fn gate(&self) -> &DurabilityGate<S, V> {
-        &self.gate
+    pub fn store(&self) -> &S {
+        &self.store
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     pub fn clock(&self) -> &C {
@@ -666,7 +705,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
     }
 
     /// Registers a synchronous `beforeCommit` hook filtered by `TypeMask`; returns its unregister ID.
-    pub fn register_before_commit(&self, hook: BeforeCommitHook<S, V, C>) -> u64 {
+    pub fn register_before_commit(&self, hook: BeforeCommitHook<S, C>) -> u64 {
         let mut reg = self.hooks.lock();
         let id = reg.next_id;
         reg.next_id += 1;
@@ -697,34 +736,28 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         mask
     }
 
-    /// Flushes LMDB and writes the verified 4 KiB durability sidecar slot.
+    /// Flushes all committed writes to stable storage.
     pub fn sync(&self) -> Result<()> {
-        self.gate.sync()?;
+        self.store.sync()?;
         Ok(())
     }
 
-    /// Retries a pure write closure strictly on LMDB `MDB_MAP_FULL`, doubling the map size
-    /// under L2 `MapGate::write()` between attempts (when zero transactions are open).
-    fn retry_on_map_full<T, F>(&self, mut f: F) -> Result<T>
-    where
-        F: FnMut() -> Result<T>,
-    {
-        const MAX_GROWTH_RETRIES: usize = 8;
-        for attempt in 0..=MAX_GROWTH_RETRIES {
-            let before = self.gate.map_size();
-            match f() {
-                Ok(v) => return Ok(v),
-                Err(err) if err.is_map_full() && attempt < MAX_GROWTH_RETRIES => {
-                    let target = before.saturating_mul(2);
-                    let after = self.gate.grow_map(Some(target))?;
-                    if after <= before {
-                        return Err(err);
-                    }
-                }
-                Err(err) => return Err(err),
-            }
+    fn begin_write_txn(&self) -> Result<EngineWriteTxn<S>> {
+        if self.read_only {
+            return Err(StorageError::ReadOnly.into());
         }
-        unreachable!("loop returns on final attempt")
+        let guard = self.writer_lock.lock_arc();
+        let txn = self.store.begin_write()?;
+        Ok(EngineWriteTxn { txn, _writer_guard: guard })
+    }
+
+    fn begin_lazy_write_txn(&self) -> Result<EngineWriteTxn<S>> {
+        if self.read_only {
+            return Err(StorageError::ReadOnly.into());
+        }
+        let guard = self.writer_lock.lock_arc();
+        let txn = self.store.begin_lazy_write()?;
+        Ok(EngineWriteTxn { txn, _writer_guard: guard })
     }
 
     /// Compiles and installs a new schema, retiring dropped index slots via O(1) `truncate`
@@ -746,67 +779,64 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         allow_noop: bool,
         build_raw: impl Fn(&CompiledSchema) -> Result<RawSchema>,
     ) -> Result<(Arc<CompiledSchema>, SchemaDiff)> {
-        let (compiled, diff) = self.retry_on_map_full(|| {
-            let (mut txn, _) = self.begin_write_with_fresh_schema()?;
-            let cur_schema = load_schema(&txn, &self.dbs)?;
-            let raw = build_raw(&cur_schema)?;
-            if allow_noop && raw == cur_schema.to_raw_schema() {
-                txn.abort();
-                return Ok((cur_schema, SchemaDiff::default()));
-            }
-            let (compiled, diff) = CompiledSchema::compile(&raw, Some(&cur_schema))?;
-            validate_schema_tightening(&txn, &self.dbs, &cur_schema, &compiled)?;
+        let (mut txn, _) = self.begin_write_with_fresh_schema()?;
+        let cur_schema = load_schema(&*txn, &self.dbs)?;
+        let raw = build_raw(&cur_schema)?;
+        if allow_noop && raw == cur_schema.to_raw_schema() {
+            txn.abort();
+            return Ok((Arc::new(cur_schema), SchemaDiff::default()));
+        }
+        let (compiled, diff) = CompiledSchema::compile(&raw, Some(&cur_schema))?;
+        validate_schema_tightening(&*txn, &self.dbs, &cur_schema, &compiled)?;
 
-            // Drop any orphaned staging trees and retired index trees cleanly.
-            reclaim_staging_trees(&mut txn, &self.dbs, &compiled)?;
-            for tree in &diff.retired_trees {
-                let _ = txn.drop_subdb(tree)?;
-            }
-            // Purge any primary embeddings owned by removed/recreated indexes so `dbs.embeddings` never leaks!
-            for &old_idx_id in &diff.removed_indexes {
-                let prefix = old_idx_id.0.to_be_bytes();
-                let mut to_del = Vec::new();
-                {
-                    let mut cur = txn.cursor(self.dbs.embeddings)?;
-                    let mut entry = cur.seek_ge(&prefix)?;
-                    while let Some((k, _)) = entry {
-                        if !k.starts_with(&prefix) {
-                            break;
-                        }
-                        to_del.push(k.to_vec());
-                        entry = cur.next()?;
+        // Drop any orphaned staging trees and retired index trees cleanly.
+        reclaim_staging_trees(&mut *txn, &self.dbs, &compiled)?;
+        for tree in &diff.retired_trees {
+            let _ = txn.drop_subdb(tree)?;
+        }
+        // Purge any primary embeddings owned by removed/recreated indexes so `dbs.embeddings` never leaks!
+        for &old_idx_id in &diff.removed_indexes {
+            let prefix = old_idx_id.0.to_be_bytes();
+            let mut to_del = Vec::new();
+            {
+                let mut cur = txn.cursor(self.dbs.embeddings)?;
+                let mut entry = cur.seek_ge(&prefix)?;
+                while let Some((k, _)) = entry {
+                    if !k.starts_with(&prefix) {
+                        break;
                     }
-                }
-                for k in to_del {
-                    txn.del(self.dbs.embeddings, &k)?;
+                    to_del.push(k.to_vec());
+                    entry = cur.next()?;
                 }
             }
-            // Pre-open all active index trees at root write txn so readers see their handles immediately.
-            for def in &compiled.indexes {
-                let _ = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
+            for k in to_del {
+                txn.del(self.dbs.embeddings, &k)?;
             }
+        }
+        // Pre-open all active index trees at root write txn so readers see their handles immediately.
+        for def in &compiled.indexes {
+            let _ = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
+        }
 
-            self.projections.on_schema_change(&mut txn, &compiled, &self.dbs, &diff)?;
+        self.projections.on_schema_change(&mut *txn, &compiled, &self.dbs, &diff)?;
 
-            let prev_seq = read_commit_seq(&txn, &self.dbs)?;
-            let seq = self.next_commit_seq(&txn)?;
-            persist_schema(&mut txn, &self.dbs, &compiled, seq)?;
-            // Note: watchers must check `summary.schema_epoch` (not only `touched_types`) on catch-up.
-            write_commit_summary(
-                &mut txn,
-                &self.dbs,
-                CrossProcCommitSummary {
-                    seq,
-                    prev_seq,
-                    schema_epoch: compiled.epoch,
-                    touched_types: Vec::new(),
-                    touched_rel_kinds: Vec::new(),
-                    touched_entities: None,
-                },
-            )?;
-            txn.commit()?;
-            Ok((compiled, diff))
-        })?;
+        let prev_seq = read_commit_seq(&*txn, &self.dbs)?;
+        let seq = self.next_commit_seq(&*txn)?;
+        persist_schema(&mut *txn, &self.dbs, &compiled, seq)?;
+        // Note: watchers must check `summary.schema_epoch` (not only `touched_types`) on catch-up.
+        write_commit_summary(
+            &mut *txn,
+            &self.dbs,
+            CrossProcCommitSummary {
+                seq,
+                prev_seq,
+                schema_epoch: compiled.epoch,
+                touched_types: Vec::new(),
+                touched_rel_kinds: Vec::new(),
+                touched_entities: None,
+            },
+        )?;
+        txn.commit()?;
 
         let arc = Arc::new(compiled);
         self.publish_schema_monotonic(Arc::clone(&arc));
@@ -826,80 +856,77 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
     /// O(1) metadata rename of a type (external IDs stay immutable by default; optional `rewrite_ids`
     /// rewrites `<old>-<suffix>` prefixes in `ext_id` and `PackedRow` headers only).
     pub fn rename_type(&self, old_type: &str, new_type: &str, rewrite_ids: bool) -> Result<Arc<CompiledSchema>> {
-        let next = self.retry_on_map_full(|| {
-            let (mut txn, _) = self.begin_write_with_fresh_schema()?;
-            let cur_schema = load_schema(&txn, &self.dbs)?;
-            let type_id = cur_schema
-                .type_by_name(old_type)
-                .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{old_type}'")))?
-                .id;
-            let next = cur_schema.rename_type(old_type, new_type)?;
-            let prev_seq = read_commit_seq(&txn, &self.dbs)?;
-            let seq = self.next_commit_seq(&txn)?;
-            let now_ms = self.clock.now_ms();
+        let (mut txn, _) = self.begin_write_with_fresh_schema()?;
+        let cur_schema = load_schema(&*txn, &self.dbs)?;
+        let type_id = cur_schema
+            .type_by_name(old_type)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{old_type}'")))?
+            .id;
+        let next = cur_schema.rename_type(old_type, new_type)?;
+        let prev_seq = read_commit_seq(&*txn, &self.dbs)?;
+        let seq = self.next_commit_seq(&*txn)?;
+        let now_ms = self.clock.now_ms();
 
-            if rewrite_ids {
-                let prefix = format!("{old_type}-");
-                let keys = scan_type_keys(&txn, &self.dbs, type_id)?;
-                let mut rewritten_deltas: Vec<EntityDelta> = Vec::new();
-                for key in keys {
-                    let raw = txn
-                        .get(self.dbs.entities, &key.to_ne_bytes())?
-                        .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "type_list points to missing entity"))?
-                        .to_vec();
-                    let (hdr, _) = decode_row_header(&raw)?;
-                    if let Some(suffix) = hdr.ext_id.strip_prefix(&prefix) {
-                        let new_ext = format!("{new_type}-{suffix}");
-                        if new_ext.len() > MAX_EXT_ID_BYTES {
-                            return Err(ElmdbError::new(ErrorCode::InvalidArgument, "rewritten external ID > 256 B"));
-                        }
-                        let before_row = decode_row(&raw, |fid| {
-                            Ok(txn.get(self.dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
-                        })?;
-                        let mut row = before_row.clone();
-                        txn.del(self.dbs.ext_id, row.header.ext_id.as_bytes())?;
-                        if !txn.put_no_overwrite(self.dbs.ext_id, new_ext.as_bytes(), &key.0.to_le_bytes())? {
-                            return Err(ElmdbError::new(
-                                ErrorCode::EntityAlreadyExists,
-                                format!("rewritten ID '{new_ext}' collides with an existing entity"),
-                            ));
-                        }
-                        row.header.ext_id = new_ext;
-                        row.header.updated_seq = seq;
-                        row.header.updated_at_ms = now_ms;
-                        let enc = encode_row(&row)?;
-                        txn.put(self.dbs.entities, &key.to_ne_bytes(), &enc.row_bytes)?;
-                        rewritten_deltas.push(EntityDelta {
-                            key,
-                            type_id,
-                            before: Some(before_row),
-                            after: Some(row),
-                            changed_fields: FieldMask::empty(),
-                            liveness_changed: false,
-                        });
+        if rewrite_ids {
+            let prefix = format!("{old_type}-");
+            let keys = scan_type_keys(&*txn, &self.dbs, type_id)?;
+            let mut rewritten_deltas: Vec<EntityDelta> = Vec::new();
+            for key in keys {
+                let raw = txn
+                    .get(self.dbs.entities, &key.to_ne_bytes())?
+                    .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "type_list points to missing entity"))?
+                    .to_vec();
+                let (hdr, _) = decode_row_header(&raw)?;
+                if let Some(suffix) = hdr.ext_id.strip_prefix(&prefix) {
+                    let new_ext = format!("{new_type}-{suffix}");
+                    if new_ext.len() > MAX_EXT_ID_BYTES {
+                        return Err(ElmdbError::new(ErrorCode::InvalidArgument, "rewritten external ID > 256 B"));
                     }
-                }
-                if !rewritten_deltas.is_empty() {
-                    self.projections.apply_deltas(&mut txn, &next, &self.dbs, &rewritten_deltas, &[])?;
+                    let before_row = decode_row(&raw, |fid| {
+                        Ok(txn.get(self.dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
+                    })?;
+                    let mut row = before_row.clone();
+                    txn.del(self.dbs.ext_id, row.header.ext_id.as_bytes())?;
+                    if !txn.put_no_overwrite(self.dbs.ext_id, new_ext.as_bytes(), &key.0.to_le_bytes())? {
+                        return Err(ElmdbError::new(
+                            ErrorCode::EntityAlreadyExists,
+                            format!("rewritten ID '{new_ext}' collides with an existing entity"),
+                        ));
+                    }
+                    row.header.ext_id = new_ext;
+                    row.header.updated_seq = seq;
+                    row.header.updated_at_ms = now_ms;
+                    let enc = encode_row(&row)?;
+                    txn.put(self.dbs.entities, &key.to_ne_bytes(), &enc.row_bytes)?;
+                    rewritten_deltas.push(EntityDelta {
+                        key,
+                        type_id,
+                        before: Some(before_row),
+                        after: Some(row),
+                        changed_fields: FieldMask::empty(),
+                        liveness_changed: false,
+                    });
                 }
             }
+            if !rewritten_deltas.is_empty() {
+                self.projections.apply_deltas(&mut *txn, &next, &self.dbs, &rewritten_deltas, &[])?;
+            }
+        }
 
-            persist_schema(&mut txn, &self.dbs, &next, seq)?;
-            write_commit_summary(
-                &mut txn,
-                &self.dbs,
-                CrossProcCommitSummary {
-                    seq,
-                    prev_seq,
-                    schema_epoch: next.epoch,
-                    touched_types: vec![type_id],
-                    touched_rel_kinds: Vec::new(),
-                    touched_entities: None,
-                },
-            )?;
-            txn.commit()?;
-            Ok(next)
-        })?;
+        persist_schema(&mut *txn, &self.dbs, &next, seq)?;
+        write_commit_summary(
+            &mut *txn,
+            &self.dbs,
+            CrossProcCommitSummary {
+                seq,
+                prev_seq,
+                schema_epoch: next.epoch,
+                touched_types: vec![type_id],
+                touched_rel_kinds: Vec::new(),
+                touched_entities: None,
+            },
+        )?;
+        txn.commit()?;
 
         let arc = Arc::new(next);
         self.publish_schema_monotonic(Arc::clone(&arc));
@@ -910,28 +937,25 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
     where
         F: FnMut(&CompiledSchema) -> Result<CompiledSchema>,
     {
-        let next = self.retry_on_map_full(|| {
-            let (mut txn, _) = self.begin_write_with_fresh_schema()?;
-            let cur_schema = load_schema(&txn, &self.dbs)?;
-            let next = f(&cur_schema)?;
-            let prev_seq = read_commit_seq(&txn, &self.dbs)?;
-            let seq = self.next_commit_seq(&txn)?;
-            persist_schema(&mut txn, &self.dbs, &next, seq)?;
-            write_commit_summary(
-                &mut txn,
-                &self.dbs,
-                CrossProcCommitSummary {
-                    seq,
-                    prev_seq,
-                    schema_epoch: next.epoch,
-                    touched_types: Vec::new(),
-                    touched_rel_kinds: Vec::new(),
-                    touched_entities: None,
-                },
-            )?;
-            txn.commit()?;
-            Ok(next)
-        })?;
+        let (mut txn, _) = self.begin_write_with_fresh_schema()?;
+        let cur_schema = load_schema(&*txn, &self.dbs)?;
+        let next = f(&cur_schema)?;
+        let prev_seq = read_commit_seq(&*txn, &self.dbs)?;
+        let seq = self.next_commit_seq(&*txn)?;
+        persist_schema(&mut *txn, &self.dbs, &next, seq)?;
+        write_commit_summary(
+            &mut *txn,
+            &self.dbs,
+            CrossProcCommitSummary {
+                seq,
+                prev_seq,
+                schema_epoch: next.epoch,
+                touched_types: Vec::new(),
+                touched_rel_kinds: Vec::new(),
+                touched_entities: None,
+            },
+        )?;
+        txn.commit()?;
         let arc = Arc::new(next);
         self.publish_schema_monotonic(Arc::clone(&arc));
         Ok(arc)
@@ -946,7 +970,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
     }
 
     fn record_verified_schema_seq(&self, schema_epoch: u64, txnid: u64) {
-        if !self.gate.store().has_native_durability() || txnid == 0 {
+        if txnid == 0 {
             return;
         }
         let state = self.schema_state.read();
@@ -957,38 +981,36 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
 
     /// Acquires a write transaction and its exact matching `Arc<CompiledSchema>` with zero TOCTOU
     /// race and strict `L1 -> L2 -> L3` lock ordering (never holds L1 during the write transaction body!).
-    fn begin_write_with_fresh_schema(&self) -> Result<(GatedWriteTxn<'_, S, V>, Arc<CompiledSchema>)> {
+    fn begin_write_with_fresh_schema(&self) -> Result<(EngineWriteTxn<S>, Arc<CompiledSchema>)> {
+        self.begin_write_with_fresh_schema_mode(false)
+    }
+
+    fn begin_write_with_fresh_schema_mode(&self, lazy: bool) -> Result<(EngineWriteTxn<S>, Arc<CompiledSchema>)> {
         {
             let guard = self.schema_state.read();
-            let txn = self.gate.begin_write()?;
-            let disk_epoch = read_schema_epoch(&txn, &self.dbs)?;
+            let txn = if lazy { self.begin_lazy_write_txn()? } else { self.begin_write_txn()? };
+            let disk_epoch = read_schema_epoch(&*txn, &self.dbs)?;
             if guard.schema.epoch == disk_epoch {
                 let schema = Arc::clone(&guard.schema);
                 drop(guard);
                 return Ok((txn, schema));
             }
-            // Drop L3 + L2 before taking L1.write() to uphold strict L1 -> L2 -> L3 order.
+            // Drop L2 before taking L1.write() to uphold strict L1 -> L2 -> L3 order.
         }
         let mut state = self.schema_state.write();
-        loop {
-            let txn = self.gate.begin_write()?;
-            let disk_epoch = read_schema_epoch(&txn, &self.dbs)?;
-            if disk_epoch <= state.schema.epoch {
-                let schema = Arc::clone(&state.schema);
-                drop(state);
-                return Ok((txn, schema));
-            }
-            let schema = load_schema(&txn, &self.dbs)?;
-            // Drop L3+L2 write txn BEFORE pre-opening cross-process sub-DBs so every handle is
-            // published prior to `begin_write()`.
-            drop(txn);
-            let tree_names: Vec<String> = schema.indexes.iter().map(|i| i.tree_name()).collect();
-            let tree_refs: Vec<(&str, DbFlags)> = tree_names.iter().map(|s| (s.as_str(), DbFlags::DEFAULT)).collect();
-            self.gate.ensure_subdbs_open(&tree_refs)?;
-            state.schema = Arc::new(schema);
-            state.verified_seq = Arc::new(AtomicU64::new(0));
-            // Loop to re-acquire the write txn and verify no concurrent process advanced `disk_epoch` again.
+        let txn = if lazy { self.begin_lazy_write_txn()? } else { self.begin_write_txn()? };
+        let disk_epoch = read_schema_epoch(&*txn, &self.dbs)?;
+        if disk_epoch <= state.schema.epoch {
+            let schema = Arc::clone(&state.schema);
+            drop(state);
+            return Ok((txn, schema));
         }
+        let schema = load_schema(&*txn, &self.dbs)?;
+        state.schema = Arc::new(schema);
+        state.verified_seq = Arc::new(AtomicU64::new(0));
+        let published = Arc::clone(&state.schema);
+        drop(state);
+        Ok((txn, published))
     }
 
     /// Atomically rebuilds or compacts an index into a fresh generation tree (`idx/<id>/<gen+1>`),
@@ -996,60 +1018,58 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
     pub fn swap_index_tree<T, F>(&self, index_id: IndexId, mut f: F) -> Result<(T, MaintReceipt)>
     where
         F: FnMut(
-            &mut GatedWriteTxn<'_, S, V>,
+            &mut S::RwTxn,
             &CompiledSchema,
             &SystemDbs,
             SubDbHandle, // current active sub-DB
             SubDbHandle, // clean staging sub-DB
         ) -> Result<T>,
     {
-        let (out, maint_receipt, next_schema) = self.retry_on_map_full(|| {
-            let (mut txn, _) = self.begin_write_with_fresh_schema()?;
-            let mut schema = load_schema(&txn, &self.dbs)?;
-            reclaim_staging_trees(&mut txn, &self.dbs, &schema)?;
-            let idx_pos =
-                schema.indexes.iter().position(|i| i.id == index_id).ok_or_else(|| {
-                    ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0))
-                })?;
-            let old_name = schema.indexes[idx_pos].tree_name();
-            let staging_gen = schema.indexes[idx_pos]
-                .tree_gen
-                .checked_add(1)
-                .ok_or_else(|| ElmdbError::new(ErrorCode::ResourceLimit, "index tree generation overflow"))?;
-            let staging_name = index_tree_name(index_id, staging_gen);
-            let old_db = txn.open_subdb(&old_name, DbFlags::DEFAULT)?;
-            let _ = txn.drop_subdb(&staging_name)?;
-            let staging_db = txn.open_subdb(&staging_name, DbFlags::DEFAULT)?;
+        let (mut txn, _) = self.begin_write_with_fresh_schema()?;
+        let mut schema = load_schema(&*txn, &self.dbs)?;
+        reclaim_staging_trees(&mut *txn, &self.dbs, &schema)?;
+        let idx_pos = schema
+            .indexes
+            .iter()
+            .position(|i| i.id == index_id)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0)))?;
+        let old_name = schema.indexes[idx_pos].tree_name();
+        let staging_gen = schema.indexes[idx_pos]
+            .tree_gen
+            .checked_add(1)
+            .ok_or_else(|| ElmdbError::new(ErrorCode::ResourceLimit, "index tree generation overflow"))?;
+        let staging_name = index_tree_name(index_id, staging_gen);
+        let old_db = txn.open_subdb(&old_name, DbFlags::DEFAULT)?;
+        let _ = txn.drop_subdb(&staging_name)?;
+        let staging_db = txn.open_subdb(&staging_name, DbFlags::DEFAULT)?;
 
-            let out = f(&mut txn, &schema, &self.dbs, old_db, staging_db)?;
+        let out = f(&mut *txn, &schema, &self.dbs, old_db, staging_db)?;
 
-            // Flip active generation -> staging and drop the retired tree cleanly.
-            schema.indexes[idx_pos].tree_gen = staging_gen;
-            schema.epoch = schema.epoch.saturating_add(1);
-            let _ = txn.drop_subdb(&old_name)?;
+        // Flip active generation -> staging and drop the retired tree cleanly.
+        schema.indexes[idx_pos].tree_gen = staging_gen;
+        schema.epoch = schema.epoch.saturating_add(1);
+        let _ = txn.drop_subdb(&old_name)?;
 
-            let prev_seq = read_commit_seq(&txn, &self.dbs)?;
-            let seq = self.next_commit_seq(&txn)?;
-            let maint_seq = bump_maint_seq(&mut txn, &self.dbs)?;
-            persist_schema(&mut txn, &self.dbs, &schema, seq)?;
-            write_commit_summary(
-                &mut txn,
-                &self.dbs,
-                CrossProcCommitSummary {
-                    seq,
-                    prev_seq,
-                    schema_epoch: schema.epoch,
-                    touched_types: Vec::new(),
-                    touched_rel_kinds: Vec::new(),
-                    touched_entities: None,
-                },
-            )?;
-            let schema_epoch = schema.epoch;
-            let receipt = txn.commit()?;
-            Ok((out, MaintReceipt { seq, schema_epoch, maint_seq, receipt }, schema))
-        })?;
-        self.publish_schema_monotonic(Arc::new(next_schema));
-        Ok((out, maint_receipt))
+        let prev_seq = read_commit_seq(&*txn, &self.dbs)?;
+        let seq = self.next_commit_seq(&*txn)?;
+        let maint_seq = bump_maint_seq(&mut *txn, &self.dbs)?;
+        persist_schema(&mut *txn, &self.dbs, &schema, seq)?;
+        write_commit_summary(
+            &mut *txn,
+            &self.dbs,
+            CrossProcCommitSummary {
+                seq,
+                prev_seq,
+                schema_epoch: schema.epoch,
+                touched_types: Vec::new(),
+                touched_rel_kinds: Vec::new(),
+                touched_entities: None,
+            },
+        )?;
+        let schema_epoch = schema.epoch;
+        let receipt = txn.commit()?;
+        self.publish_schema_monotonic(Arc::new(schema));
+        Ok((out, MaintReceipt { seq, schema_epoch, maint_seq, receipt }))
     }
 
     /// Rebuilds an index into an invisible generation staging tree (`idx/<id>/<gen+1>`) in bounded
@@ -1067,24 +1087,18 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         mut finish: Finish,
     ) -> Result<MaintReceipt>
     where
-        Init: FnMut(
-            &mut GatedWriteTxn<'_, S, V>,
-            &CompiledSchema,
-            &SystemDbs,
-            &crate::IndexDef,
-            SubDbHandle,
-        ) -> Result<()>,
+        Init: FnMut(&mut S::RwTxn, &CompiledSchema, &SystemDbs, &crate::IndexDef, SubDbHandle) -> Result<()>,
         Chunk: FnMut(
-            &mut GatedWriteTxn<'_, S, V>,
+            &mut S::RwTxn,
             &CompiledSchema,
             &SystemDbs,
             &crate::IndexDef,
             SubDbHandle,
             &[EntityKey],
         ) -> Result<()>,
-        Finish: FnMut(&mut GatedWriteTxn<'_, S, V>, &SystemDbs, IndexId) -> Result<()>,
+        Finish: FnMut(&mut S::RwTxn, &SystemDbs, IndexId) -> Result<()>,
     {
-        if !self.gate.store().has_native_durability() || chunk_size == 0 {
+        if chunk_size == 0 {
             let ((), mr) = self.swap_index_tree(index_id, |txn, schema, dbs, _old_db, staging_db| {
                 let def = schema.index_by_id(index_id).ok_or_else(|| {
                     ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0))
@@ -1100,10 +1114,10 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         let cleanup_staging = |staging_name: &str| {
             if let Ok((mut txn, _)) = self.begin_write_with_fresh_schema() {
                 let _ = txn.mark_maintains();
-                let Ok(schema) = load_schema(&txn, &self.dbs) else {
+                let Ok(schema) = load_schema(&*txn, &self.dbs) else {
                     return;
                 };
-                let Ok(mut staged) = read_staging_trees(&txn, &self.dbs) else {
+                let Ok(mut staged) = read_staging_trees(&*txn, &self.dbs) else {
                     return;
                 };
                 // Only drop `staging_name` if it is STILL registered as our staging tree AND is NOT
@@ -1116,8 +1130,8 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                         let _ = txn.drop_subdb(staging_name);
                     }
                     staged.retain(|t| t != staging_name);
-                    if write_staging_trees(&mut txn, &self.dbs, &staged).is_ok() {
-                        let _ = txn.commit_staging_chunk();
+                    if write_staging_trees(&mut *txn, &self.dbs, &staged).is_ok() {
+                        let _ = txn.commit();
                     }
                 }
             }
@@ -1129,8 +1143,8 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             let (staging_gen, staging_name, type_id, base_commit_seq, base_schema_epoch) = {
                 let (mut txn, _) = self.begin_write_with_fresh_schema()?;
                 txn.mark_maintains()?;
-                let schema = load_schema(&txn, &self.dbs)?;
-                reclaim_staging_trees(&mut txn, &self.dbs, &schema)?;
+                let schema = load_schema(&*txn, &self.dbs)?;
+                reclaim_staging_trees(&mut *txn, &self.dbs, &schema)?;
                 let idx_pos = schema.indexes.iter().position(|i| i.id == index_id).ok_or_else(|| {
                     ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0))
                 })?;
@@ -1143,11 +1157,11 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 let staging_name = index_tree_name(index_id, staging_gen);
                 let _ = txn.drop_subdb(&staging_name)?;
                 let staging_db = txn.open_subdb(&staging_name, DbFlags::DEFAULT)?;
-                init(&mut txn, &schema, &self.dbs, def, staging_db)?;
-                let base_commit_seq = read_commit_seq(&txn, &self.dbs)?;
+                init(&mut *txn, &schema, &self.dbs, def, staging_db)?;
+                let base_commit_seq = read_commit_seq(&*txn, &self.dbs)?;
                 let base_schema_epoch = schema.epoch;
-                write_staging_trees(&mut txn, &self.dbs, std::slice::from_ref(&staging_name))?;
-                txn.commit_staging_chunk()?;
+                write_staging_trees(&mut *txn, &self.dbs, std::slice::from_ref(&staging_name))?;
+                txn.commit()?;
                 (staging_gen, staging_name, type_id, base_commit_seq, base_schema_epoch)
             };
 
@@ -1166,7 +1180,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                     cleanup_staging(&staging_name);
                     return Err(err.into());
                 }
-                let cur_commit_seq = match read_commit_seq(&txn, &self.dbs) {
+                let cur_commit_seq = match read_commit_seq(&*txn, &self.dbs) {
                     Ok(s) => s,
                     Err(err) => {
                         drop(txn);
@@ -1174,7 +1188,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                         return Err(err);
                     }
                 };
-                let cur_schema_epoch = match read_schema_epoch(&txn, &self.dbs) {
+                let cur_schema_epoch = match read_schema_epoch(&*txn, &self.dbs) {
                     Ok(e) => e,
                     Err(err) => {
                         drop(txn);
@@ -1188,9 +1202,8 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                     break;
                 }
                 // Verify our staging tree was NOT reclaimed mid-rebuild by a concurrent writable
-                // opener or sibling chunked rebuild (which commit via `commit_staging_chunk()`
-                // without bumping `commit_seq` / `schema_epoch`).
-                let staged_now = match read_staging_trees(&txn, &self.dbs) {
+                // opener or sibling chunked rebuild (which commit without bumping `commit_seq` / `schema_epoch`).
+                let staged_now = match read_staging_trees(&*txn, &self.dbs) {
                     Ok(s) => s,
                     Err(err) => {
                         drop(txn);
@@ -1202,7 +1215,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                     drop(txn);
                     break;
                 }
-                let mut schema = match load_schema(&txn, &self.dbs) {
+                let mut schema = match load_schema(&*txn, &self.dbs) {
                     Ok(s) => s,
                     Err(err) => {
                         drop(txn);
@@ -1229,7 +1242,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                         return Err(err.into());
                     }
                 };
-                let keys = match scan_type_keys_in_range(&txn, &self.dbs, type_id, after, None, chunk_size + 1) {
+                let keys = match scan_type_keys_in_range(&*txn, &self.dbs, type_id, after, None, chunk_size + 1) {
                     Ok(k) => k,
                     Err(err) => {
                         drop(txn);
@@ -1239,7 +1252,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 };
                 let has_more = keys.len() > chunk_size;
                 let batch = if has_more { &keys[..chunk_size] } else { &keys[..] };
-                if let Err(err) = chunk(&mut txn, &schema, &self.dbs, &schema.indexes[idx_pos], staging_db, batch) {
+                if let Err(err) = chunk(&mut *txn, &schema, &self.dbs, &schema.indexes[idx_pos], staging_db, batch) {
                     drop(txn);
                     cleanup_staging(&staging_name);
                     return Err(err);
@@ -1247,7 +1260,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
 
                 if has_more {
                     after = batch.last().copied();
-                    if let Err(err) = txn.commit_staging_chunk() {
+                    if let Err(err) = txn.commit() {
                         cleanup_staging(&staging_name);
                         return Err(err.into());
                     }
@@ -1258,17 +1271,17 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                         schema.indexes[idx_pos].tree_gen = staging_gen;
                         schema.epoch = schema.epoch.saturating_add(1);
                         let _ = txn.drop_subdb(&old_name)?;
-                        let mut staged = read_staging_trees(&txn, &self.dbs)?;
+                        let mut staged = read_staging_trees(&*txn, &self.dbs)?;
                         staged.retain(|t| t != &staging_name);
-                        write_staging_trees(&mut txn, &self.dbs, &staged)?;
-                        finish(&mut txn, &self.dbs, index_id)?;
+                        write_staging_trees(&mut *txn, &self.dbs, &staged)?;
+                        finish(&mut *txn, &self.dbs, index_id)?;
 
-                        let prev_seq = read_commit_seq(&txn, &self.dbs)?;
-                        let seq = self.next_commit_seq(&txn)?;
-                        let maint_seq = bump_maint_seq(&mut txn, &self.dbs)?;
-                        persist_schema(&mut txn, &self.dbs, &schema, seq)?;
+                        let prev_seq = read_commit_seq(&*txn, &self.dbs)?;
+                        let seq = self.next_commit_seq(&*txn)?;
+                        let maint_seq = bump_maint_seq(&mut *txn, &self.dbs)?;
+                        persist_schema(&mut *txn, &self.dbs, &schema, seq)?;
                         write_commit_summary(
-                            &mut txn,
+                            &mut *txn,
                             &self.dbs,
                             CrossProcCommitSummary {
                                 seq,
@@ -1311,21 +1324,19 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
     }
 
     /// Runs a lock-order-safe maintenance write transaction (used by chunked index builders,
-    /// `rebuild()`, vector drain, and ping-pong compaction) with zero schema-epoch TOCTOU,
-    /// automatic LMDB map growth retry, and exact atomic `(seq, schema_epoch, maint_seq)` capture.
+    /// `rebuild()`, vector drain, and ping-pong compaction) with zero schema-epoch TOCTOU
+    /// and exact atomic `(seq, schema_epoch, maint_seq)` capture.
     pub fn run_maintenance_write<T, F>(&self, mut f: F) -> Result<(T, MaintReceipt)>
     where
-        F: FnMut(&mut GatedWriteTxn<'_, S, V>, &Arc<CompiledSchema>, &SystemDbs) -> Result<T>,
+        F: FnMut(&mut S::RwTxn, &Arc<CompiledSchema>, &SystemDbs) -> Result<T>,
     {
-        self.retry_on_map_full(|| {
-            let (mut txn, schema) = self.begin_write_with_fresh_schema()?;
-            let out = f(&mut txn, &schema, &self.dbs)?;
-            let seq = read_commit_seq(&txn, &self.dbs)?;
-            let maint_seq = bump_maint_seq(&mut txn, &self.dbs)?;
-            let schema_epoch = schema.epoch;
-            let receipt = txn.commit()?;
-            Ok((out, MaintReceipt { seq, schema_epoch, maint_seq, receipt }))
-        })
+        let (mut txn, schema) = self.begin_write_with_fresh_schema()?;
+        let out = f(&mut *txn, &schema, &self.dbs)?;
+        let seq = read_commit_seq(&*txn, &self.dbs)?;
+        let maint_seq = bump_maint_seq(&mut *txn, &self.dbs)?;
+        let schema_epoch = schema.epoch;
+        let receipt = txn.commit()?;
+        Ok((out, MaintReceipt { seq, schema_epoch, maint_seq, receipt }))
     }
 
     /// Runs a conditional maintenance write transaction: if `f` returns `Ok(None)` (e.g. a concurrent
@@ -1333,20 +1344,18 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
     /// `maint_seq` or committing.
     pub fn run_maintenance_write_opt<T, F>(&self, mut f: F) -> Result<Option<(T, MaintReceipt)>>
     where
-        F: FnMut(&mut GatedWriteTxn<'_, S, V>, &Arc<CompiledSchema>, &SystemDbs) -> Result<Option<T>>,
+        F: FnMut(&mut S::RwTxn, &Arc<CompiledSchema>, &SystemDbs) -> Result<Option<T>>,
     {
-        self.retry_on_map_full(|| {
-            let (mut txn, schema) = self.begin_write_with_fresh_schema()?;
-            let Some(out) = f(&mut txn, &schema, &self.dbs)? else {
-                drop(txn);
-                return Ok(None);
-            };
-            let seq = read_commit_seq(&txn, &self.dbs)?;
-            let maint_seq = bump_maint_seq(&mut txn, &self.dbs)?;
-            let schema_epoch = schema.epoch;
-            let receipt = txn.commit()?;
-            Ok(Some((out, MaintReceipt { seq, schema_epoch, maint_seq, receipt })))
-        })
+        let (mut txn, schema) = self.begin_write_with_fresh_schema()?;
+        let Some(out) = f(&mut *txn, &schema, &self.dbs)? else {
+            drop(txn);
+            return Ok(None);
+        };
+        let seq = read_commit_seq(&*txn, &self.dbs)?;
+        let maint_seq = bump_maint_seq(&mut *txn, &self.dbs)?;
+        let schema_epoch = schema.epoch;
+        let receipt = txn.commit()?;
+        Ok(Some((out, MaintReceipt { seq, schema_epoch, maint_seq, receipt })))
     }
 
     /// Executes a binary `elmdb-wire` batch frame in one atomic commit.
@@ -1362,100 +1371,67 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
     }
 
     pub fn execute_batch_with_flags(&self, ops: &[WireOp], flags: CommitReturnFlags) -> Result<BatchOutcome> {
-        const MAX_GROWTH_RETRIES: usize = 8;
-        for attempt in 0..=MAX_GROWTH_RETRIES {
-            let mut before = self.gate.map_size();
-            let mut hooks_invoked = false;
-            let res = (|| -> Result<BatchOutcome> {
-                let (txn, schema) = self.begin_write_with_fresh_schema()?;
-                before = self.gate.map_size();
-                let prev_commit_seq = read_commit_seq(&txn, &self.dbs)?;
-                let commit_seq = self.next_commit_seq(&txn)?;
-                let now_ms = self.clock.now_ms();
+        let (txn, schema) = self.begin_write_with_fresh_schema()?;
+        let (txn, _writer_guard) = txn.into_parts();
+        let prev_commit_seq = read_commit_seq(&txn, &self.dbs)?;
+        let commit_seq = self.next_commit_seq(&txn)?;
+        let now_ms = self.clock.now_ms();
 
-                let mut ctx = TxnCtx {
-                    engine: EngineRef::Borrowed(self),
-                    txn,
-                    schema,
-                    prev_commit_seq,
-                    commit_seq,
-                    write_upgraded: true,
-                    now_ms,
-                    dirty: false,
-                    total_deltas: DeltaBatch::new(),
-                    round_deltas: DeltaBatch::new(),
-                    active_hook_deltas: None,
-                    round_touched_types: TypeMask::empty(),
-                    pending_deltas: DeltaBatch::new(),
-                    saved_marks: Vec::new(),
-                    delta_undo: Vec::new(),
-                    hooks_invoked: false,
-                };
+        let mut ctx = TxnCtx {
+            engine: EngineRef::Borrowed(self),
+            txn,
+            _writer_guard,
+            schema,
+            prev_commit_seq,
+            commit_seq,
+            write_upgraded: true,
+            now_ms,
+            dirty: false,
+            total_deltas: DeltaBatch::new(),
+            round_deltas: DeltaBatch::new(),
+            active_hook_deltas: None,
+            round_touched_types: TypeMask::empty(),
+            pending_deltas: DeltaBatch::new(),
+            saved_marks: Vec::new(),
+            delta_undo: Vec::new(),
+            hooks_invoked: false,
+        };
 
-                let mut batch_slots: Vec<(EntityKey, String)> = Vec::new();
-                for op in ops {
-                    ctx.apply_op(op, &mut batch_slots)?;
-                }
-                ctx.flush_projections()?;
-                let cascade_res = ctx.run_before_commit_cascade();
-                hooks_invoked = ctx.hooks_invoked;
-                cascade_res?;
+        let mut batch_slots: Vec<(EntityKey, String)> = Vec::new();
+        for op in ops {
+            ctx.apply_op(op, &mut batch_slots)?;
+        }
+        ctx.flush_projections()?;
+        ctx.run_before_commit_cascade()?;
 
-                let created_ids: Vec<String> = batch_slots.into_iter().map(|(_, id)| id).collect();
-                match ctx.finish_and_commit(flags.contains(CommitReturnFlags::FULL_CHANGESET))? {
-                    Some((committed_seq, receipt, summary_out)) => {
-                        Ok(BatchOutcome { commit_seq: committed_seq, receipt, created_ids, summary: summary_out })
-                    }
-                    None => {
-                        let ro = self.gate.begin_read()?;
-                        let current_seq = read_commit_seq(&ro, &self.dbs)?;
-                        let txnid = ro.txnid();
-                        drop(ro);
-                        Ok(BatchOutcome {
-                            commit_seq: current_seq,
-                            receipt: CommitReceipt { txnid, roots_sha256: [0u8; 32] },
-                            created_ids,
-                            summary: None,
-                        })
-                    }
-                }
-            })();
-
-            match res {
-                Ok(v) => return Ok(v),
-                Err(err) if err.is_map_full() => {
-                    if hooks_invoked {
-                        // Never silently re-run `beforeCommit` hooks: grow the map once so an
-                        // explicit caller retry succeeds, then surface `StorageFull`.
-                        let target = before.saturating_mul(2);
-                        self.gate.grow_map(Some(target))?;
-                        return Err(err);
-                    }
-                    if attempt == MAX_GROWTH_RETRIES {
-                        return Err(err);
-                    }
-                    let target = before.saturating_mul(2);
-                    let after = self.gate.grow_map(Some(target))?;
-                    if after <= before {
-                        return Err(err);
-                    }
-                    continue;
-                }
-                Err(err) => return Err(err),
+        let created_ids: Vec<String> = batch_slots.into_iter().map(|(_, id)| id).collect();
+        match ctx.finish_and_commit(flags.contains(CommitReturnFlags::FULL_CHANGESET))? {
+            Some((committed_seq, receipt, summary_out)) => {
+                Ok(BatchOutcome { commit_seq: committed_seq, receipt, created_ids, summary: summary_out })
+            }
+            None => {
+                let (current_seq, txnid) = self
+                    .store
+                    .with_read(|ro| -> Result<(u64, u64)> { Ok((read_commit_seq(ro, &self.dbs)?, ro.txnid())) })?;
+                Ok(BatchOutcome {
+                    commit_seq: current_seq,
+                    receipt: CommitReceipt { txnid },
+                    created_ids,
+                    summary: None,
+                })
             }
         }
-        unreachable!("loop returns on final attempt")
     }
 
     /// Begins an owned `'static` (but `!Send`) write `TxnCtx` for callback-scoped synchronous
     /// `Database::transact(fn)` with native nested savepoints and full read-your-own-writes.
-    pub fn begin_owned_txn(self: &Arc<Self>) -> Result<TxnCtx<'static, S, V, C>>
+    pub fn begin_owned_txn(self: &Arc<Self>) -> Result<TxnCtx<'static, S, C>>
     where
         S: 'static,
-        V: 'static,
         C: 'static,
     {
-        let (txn, schema) = self.begin_write_owned_with_fresh_schema()?;
+        let (txn, schema) = self.begin_write_with_fresh_schema_mode(true)?;
+        let (txn, _writer_guard) = txn.into_parts();
         let is_lazy = txn.reads_from_seq().is_some() && txn.commit_seq_override().is_none();
         let (prev_commit_seq, commit_seq, write_upgraded) = if is_lazy {
             (0, 0, false)
@@ -1468,6 +1444,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         Ok(TxnCtx {
             engine: EngineRef::Owned(Arc::clone(self)),
             txn,
+            _writer_guard,
             schema,
             prev_commit_seq,
             commit_seq,
@@ -1483,40 +1460,6 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             delta_undo: Vec::new(),
             hooks_invoked: false,
         })
-    }
-
-    fn begin_write_owned_with_fresh_schema(&self) -> Result<(GatedWriteTxn<'static, S, V>, Arc<CompiledSchema>)>
-    where
-        S: 'static,
-        V: 'static,
-    {
-        {
-            let guard = self.schema_state.read();
-            let txn = self.gate.begin_write_owned()?;
-            let disk_epoch = read_schema_epoch(&txn, &self.dbs)?;
-            if guard.schema.epoch == disk_epoch {
-                let schema = Arc::clone(&guard.schema);
-                drop(guard);
-                return Ok((txn, schema));
-            }
-        }
-        let mut state = self.schema_state.write();
-        loop {
-            let txn = self.gate.begin_write_owned()?;
-            let disk_epoch = read_schema_epoch(&txn, &self.dbs)?;
-            if disk_epoch <= state.schema.epoch {
-                let schema = Arc::clone(&state.schema);
-                drop(state);
-                return Ok((txn, schema));
-            }
-            let schema = load_schema(&txn, &self.dbs)?;
-            drop(txn);
-            let tree_names: Vec<String> = schema.indexes.iter().map(|i| i.tree_name()).collect();
-            let tree_refs: Vec<(&str, DbFlags)> = tree_names.iter().map(|s| (s.as_str(), DbFlags::DEFAULT)).collect();
-            self.gate.ensure_subdbs_open(&tree_refs)?;
-            state.schema = Arc::new(schema);
-            state.verified_seq = Arc::new(AtomicU64::new(0));
-        }
     }
 }
 
@@ -1673,10 +1616,10 @@ pub fn read_sequence_hwms_in_txn<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<
     Ok((entity_hwm, rel_hwm))
 }
 
-impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
+impl<S: KvStore, C: Clock> Engine<S, C> {
     /// Restores primary entities with their exact `EntityKey`s, `SEQ_ENTITY_KEY` high-water mark,
     /// `ext_id`, `type_list`, live `EntityRef`s, preserved `DanglingRef`s (never re-bound to reused IDs),
-    /// `ref_in`, `extra`, trashed flags, and timestamps inside `retry_on_map_full`.
+    /// `ref_in`, `extra`, trashed flags, and timestamps.
     ///
     /// Used exclusively by `dump::load` (which subsequently runs `db.rebuild(None)`).
     pub fn restore_loaded_entities(&self, entities: &[LoadedEntitySpec], next_entity_key_hwm: u64) -> Result<()> {
@@ -1949,114 +1892,111 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 ));
             }
         }
-        let next_schema = self.retry_on_map_full(|| {
-            let (mut txn, _) = self.begin_write_with_fresh_schema()?;
-            let mut next_schema = load_schema(&txn, &self.dbs)?;
-            let type_name_to_id: BTreeMap<String, TypeId> =
-                next_schema.types.iter().map(|t| (t.name.clone(), t.id)).collect();
-            for (type_name, retired_name, rfield) in retired_defs {
-                let td = next_schema.types.iter_mut().find(|t| t.name == *type_name).ok_or_else(|| {
-                    ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}' for retired field"))
-                })?;
-                if td.fields().iter().any(|f| f.name == *retired_name) {
-                    continue;
-                }
-                let kind = crate::catalog::compile_detached_field_kind(
-                    &rfield.kind,
-                    &type_name_to_id,
-                    true,
-                    &format!("types.{type_name}.fields.{retired_name}"),
-                )?;
-                let fid = FieldId(td.next_field_id);
-                td.next_field_id = td
-                    .next_field_id
-                    .checked_add(1)
-                    .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidSchema, "FieldId u16 space exhausted"))?;
-                td.fields_mut().push(FieldDef {
-                    id: fid,
-                    name: retired_name.clone(),
-                    kind,
-                    optional: rfield.optional,
-                    nullable: rfield.nullable,
-                    archived: true,
-                });
+        let (mut txn, _) = self.begin_write_with_fresh_schema()?;
+        let mut next_schema = load_schema(&*txn, &self.dbs)?;
+        let type_name_to_id: BTreeMap<String, TypeId> =
+            next_schema.types.iter().map(|t| (t.name.clone(), t.id)).collect();
+        for (type_name, retired_name, rfield) in retired_defs {
+            let td = next_schema.types.iter_mut().find(|t| t.name == *type_name).ok_or_else(|| {
+                ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}' for retired field"))
+            })?;
+            if td.fields().iter().any(|f| f.name == *retired_name) {
+                continue;
             }
-            for (type_name, fname) in archived_type_fields {
-                if let Some(td) = next_schema.types.iter_mut().find(|t| t.archived && t.name == *type_name) {
-                    for f in td.fields_mut() {
-                        if f.name == *fname {
-                            f.archived = true;
-                        }
-                    }
-                }
-            }
-            next_schema.epoch = next_schema.epoch.saturating_add(1);
-            let prev_seq = read_commit_seq(&txn, &self.dbs)?;
-            let seq = self.next_commit_seq(&txn)?;
-            persist_schema(&mut txn, &self.dbs, &next_schema, seq)?;
-            let next_maint = read_maint_seq(&txn, &self.dbs)?.saturating_add(1);
-            txn.put(self.dbs.meta, META_MAINT_SEQ_KEY, &next_maint.to_le_bytes())?;
-            write_commit_summary(
-                &mut txn,
-                &self.dbs,
-                CrossProcCommitSummary {
-                    seq,
-                    prev_seq,
-                    schema_epoch: next_schema.epoch,
-                    touched_types: Vec::new(),
-                    touched_rel_kinds: Vec::new(),
-                    touched_entities: None,
-                },
+            let kind = crate::catalog::compile_detached_field_kind(
+                &rfield.kind,
+                &type_name_to_id,
+                true,
+                &format!("types.{type_name}.fields.{retired_name}"),
             )?;
-
-            for (ext_id, field_vals) in retired_values {
-                let Some(key) = lookup_ext_id_in_txn(&txn, &self.dbs, ext_id)? else {
-                    continue;
-                };
-                let Some(raw) = txn.get(self.dbs.entities, &key.to_ne_bytes())? else {
-                    continue;
-                };
-                let prev_blobs: FxHashSet<FieldId> = blob_field_ids_of(&raw)?.into_iter().collect();
-                let mut packed = decode_row(&raw, |fid| {
-                    Ok(txn.get(self.dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
-                })?;
-                let Some(td) = next_schema.type_by_id(packed.header.type_id) else {
-                    continue;
-                };
-                for (fname, raw_val) in field_vals {
-                    raw_val.validate_canonical()?;
-                    let Some(fdef) = td.fields().iter().find(|f| f.archived && f.name == *fname) else {
-                        continue;
-                    };
-                    let resolved = if matches!(raw_val, CanonicalValue::Null) {
-                        CanonicalValue::Null
-                    } else {
-                        validate_and_resolve_loaded_field(&txn, &self.dbs, &fdef.kind, raw_val, fname)?
-                    };
-                    let mut refs = FxHashSet::default();
-                    collect_entity_refs(&resolved, fdef.id, &mut refs);
-                    for (target_key, fid) in refs {
-                        txn.put(self.dbs.adj, &ref_in_key(target_key, key, fid), &[])?;
-                    }
-                    packed.fields.insert(fdef.id, resolved);
-                }
-                packed.header.field_count = packed.fields.len() as u16;
-                let enc = encode_row(&packed)?;
-                let new_blob_set: FxHashSet<FieldId> = enc.blob_field_ids.iter().copied().collect();
-                for (fid, blob_bytes) in enc.blobs {
-                    txn.put(self.dbs.blobs, &blob_key(key, fid), &blob_bytes)?;
-                }
-                for old_fid in prev_blobs {
-                    if !new_blob_set.contains(&old_fid) {
-                        txn.del(self.dbs.blobs, &blob_key(key, old_fid))?;
+            let fid = FieldId(td.next_field_id);
+            td.next_field_id = td
+                .next_field_id
+                .checked_add(1)
+                .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidSchema, "FieldId u16 space exhausted"))?;
+            td.fields_mut().push(FieldDef {
+                id: fid,
+                name: retired_name.clone(),
+                kind,
+                optional: rfield.optional,
+                nullable: rfield.nullable,
+                archived: true,
+            });
+        }
+        for (type_name, fname) in archived_type_fields {
+            if let Some(td) = next_schema.types.iter_mut().find(|t| t.archived && t.name == *type_name) {
+                for f in td.fields_mut() {
+                    if f.name == *fname {
+                        f.archived = true;
                     }
                 }
-                txn.put(self.dbs.entities, &key.to_ne_bytes(), &enc.row_bytes)?;
             }
+        }
+        next_schema.epoch = next_schema.epoch.saturating_add(1);
+        let prev_seq = read_commit_seq(&*txn, &self.dbs)?;
+        let seq = self.next_commit_seq(&*txn)?;
+        persist_schema(&mut *txn, &self.dbs, &next_schema, seq)?;
+        let next_maint = read_maint_seq(&*txn, &self.dbs)?.saturating_add(1);
+        txn.put(self.dbs.meta, META_MAINT_SEQ_KEY, &next_maint.to_le_bytes())?;
+        write_commit_summary(
+            &mut *txn,
+            &self.dbs,
+            CrossProcCommitSummary {
+                seq,
+                prev_seq,
+                schema_epoch: next_schema.epoch,
+                touched_types: Vec::new(),
+                touched_rel_kinds: Vec::new(),
+                touched_entities: None,
+            },
+        )?;
 
-            txn.commit()?;
-            Ok(next_schema)
-        })?;
+        for (ext_id, field_vals) in retired_values {
+            let Some(key) = lookup_ext_id_in_txn(&*txn, &self.dbs, ext_id)? else {
+                continue;
+            };
+            let Some(raw) = txn.get(self.dbs.entities, &key.to_ne_bytes())? else {
+                continue;
+            };
+            let prev_blobs: FxHashSet<FieldId> = blob_field_ids_of(&raw)?.into_iter().collect();
+            let mut packed = decode_row(&raw, |fid| {
+                Ok(txn.get(self.dbs.blobs, &blob_key(key, fid))?.map(std::borrow::Cow::into_owned))
+            })?;
+            let Some(td) = next_schema.type_by_id(packed.header.type_id) else {
+                continue;
+            };
+            for (fname, raw_val) in field_vals {
+                raw_val.validate_canonical()?;
+                let Some(fdef) = td.fields().iter().find(|f| f.archived && f.name == *fname) else {
+                    continue;
+                };
+                let resolved = if matches!(raw_val, CanonicalValue::Null) {
+                    CanonicalValue::Null
+                } else {
+                    validate_and_resolve_loaded_field(&*txn, &self.dbs, &fdef.kind, raw_val, fname)?
+                };
+                let mut refs = FxHashSet::default();
+                collect_entity_refs(&resolved, fdef.id, &mut refs);
+                for (target_key, fid) in refs {
+                    txn.put(self.dbs.adj, &ref_in_key(target_key, key, fid), &[])?;
+                }
+                packed.fields.insert(fdef.id, resolved);
+            }
+            packed.header.field_count = packed.fields.len() as u16;
+            let enc = encode_row(&packed)?;
+            let new_blob_set: FxHashSet<FieldId> = enc.blob_field_ids.iter().copied().collect();
+            for (fid, blob_bytes) in enc.blobs {
+                txn.put(self.dbs.blobs, &blob_key(key, fid), &blob_bytes)?;
+            }
+            for old_fid in prev_blobs {
+                if !new_blob_set.contains(&old_fid) {
+                    txn.del(self.dbs.blobs, &blob_key(key, old_fid))?;
+                }
+            }
+            txn.put(self.dbs.entities, &key.to_ne_bytes(), &enc.row_bytes)?;
+        }
+
+        txn.commit()?;
         self.publish_schema_monotonic(Arc::new(next_schema));
         Ok(())
     }
@@ -2189,13 +2129,14 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         Ok(())
     }
 
-    /// Executes a synchronous read-modify-write transaction with native LMDB nested savepoints
+    /// Executes a synchronous read-modify-write transaction with nested savepoints
     /// and a final bounded `beforeCommit` cascade.
     pub fn transact<T, F>(&self, f: F) -> Result<(T, CommitReceipt)>
     where
-        F: FnOnce(&mut TxnCtx<'_, S, V, C>) -> Result<T>,
+        F: FnOnce(&mut TxnCtx<'_, S, C>) -> Result<T>,
     {
         let (txn, schema) = self.begin_write_with_fresh_schema()?;
+        let (txn, _writer_guard) = txn.into_parts();
         let prev_commit_seq = read_commit_seq(&txn, &self.dbs)?;
         let commit_seq = self.next_commit_seq(&txn)?;
         let now_ms = self.clock.now_ms();
@@ -2203,6 +2144,7 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         let mut ctx = TxnCtx {
             engine: EngineRef::Borrowed(self),
             txn,
+            _writer_guard,
             schema,
             prev_commit_seq,
             commit_seq,
@@ -2225,10 +2167,8 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         match ctx.finish_and_commit(false)? {
             Some((_seq, receipt, _)) => Ok((value, receipt)),
             None => {
-                let ro = self.gate.begin_read()?;
-                let txnid = ro.txnid();
-                drop(ro);
-                Ok((value, CommitReceipt { txnid, roots_sha256: [0u8; 32] }))
+                let txnid = self.store.with_read(|ro| -> Result<u64> { Ok(ro.txnid()) })?;
+                Ok((value, CommitReceipt { txnid }))
             }
         }
     }
@@ -2239,34 +2179,30 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
     }
 
     /// Atomically increments named transactional counter `name` by 1 iff the resulting value is
-    /// `<= max_value` (never mutating or committing LMDB if the bound would be exceeded).
+    /// `<= max_value` (never mutating or committing storage if the bound would be exceeded).
     pub fn next_counter_bounded(&self, name: &str, max_value: u64) -> Result<u64> {
-        self.retry_on_map_full(|| {
-            let mut txn = self.gate.begin_write()?;
-            let next = next_counter_bounded_in_txn(&mut txn, &self.dbs, name, max_value)?;
-            txn.commit()?;
-            Ok(next)
-        })
+        let mut txn = self.begin_write_txn()?;
+        let next = next_counter_bounded_in_txn(&mut *txn, &self.dbs, name, max_value)?;
+        txn.commit()?;
+        Ok(next)
     }
 
     /// Reads the current value of named counter `name` (`0` if never incremented).
     pub fn get_counter(&self, name: &str) -> Result<u64> {
-        self.gate.with_read(|ro| get_counter_in_txn(ro, &self.dbs, name))
+        self.store.with_read(|ro| get_counter_in_txn(ro, &self.dbs, name))
     }
 
     /// Sets named transactional counter `name` to `value`.
     pub fn set_counter(&self, name: &str, value: u64) -> Result<()> {
-        self.retry_on_map_full(|| {
-            let mut txn = self.gate.begin_write()?;
-            set_counter_in_txn(&mut txn, &self.dbs, name, value)?;
-            txn.commit()?;
-            Ok(())
-        })
+        let mut txn = self.begin_write_txn()?;
+        set_counter_in_txn(&mut *txn, &self.dbs, name, value)?;
+        txn.commit()?;
+        Ok(())
     }
 
     /// Lists all named counters (for lossless `dump()`).
     pub fn list_counters(&self) -> Result<BTreeMap<String, u64>> {
-        self.gate.with_read(|ro| list_counters_in_txn(ro, &self.dbs))
+        self.store.with_read(|ro| list_counters_in_txn(ro, &self.dbs))
     }
 
     /// Reads a complete entity row by external ID using a single pinned MVCC snapshot.
@@ -2381,7 +2317,6 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             Reload { schema: CompiledSchema, disk_epoch: u64 },
         }
         let mut f = Some(f);
-        let native = self.gate.store().has_native_durability();
         loop {
             let (cached, verified_seq) = {
                 let st = self.schema_state.read();
@@ -2389,13 +2324,13 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             };
             let run_step = |ro: &S::DirectRoTxn<'_>| -> Result<Step<R>> {
                 let seq = ro.txnid();
-                if native && seq != 0 && verified_seq.load(Ordering::Acquire) == seq {
+                if seq != 0 && verified_seq.load(Ordering::Acquire) == seq {
                     let func = f.take().expect("with_read_pinned closure invoked once");
                     return Ok(Step::Done(func(ro, &cached)?));
                 }
                 let disk_epoch = read_schema_epoch(ro, &self.dbs)?;
                 if cached.epoch == disk_epoch {
-                    if native && seq != 0 {
+                    if seq != 0 {
                         verified_seq.store(seq, Ordering::Release);
                     }
                     let func = f.take().expect("with_read_pinned closure invoked once");
@@ -2409,20 +2344,14 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 let schema = load_schema(ro, &self.dbs)?;
                 Ok(Step::Reload { schema, disk_epoch })
             };
-            let step = if kept { self.gate.with_read_kept(run_step)? } else { self.gate.with_read(run_step)? };
+            let step = if kept { self.store.with_read_kept(run_step)? } else { self.store.with_read(run_step)? };
             match step {
                 Step::Done(res) => return Ok(res),
                 Step::Reload { schema, disk_epoch } => {
-                    let tree_names: Vec<String> = schema.indexes.iter().map(|i| i.tree_name()).collect();
-                    let tree_refs: Vec<(&str, DbFlags)> =
-                        tree_names.iter().map(|s| (s.as_str(), DbFlags::DEFAULT)).collect();
-                    self.gate.ensure_subdbs_open(&tree_refs)?;
-                    {
-                        let mut state = self.schema_state.write();
-                        if disk_epoch > state.schema.epoch {
-                            state.schema = Arc::new(schema);
-                            state.verified_seq = Arc::new(AtomicU64::new(0));
-                        }
+                    let mut state = self.schema_state.write();
+                    if disk_epoch > state.schema.epoch {
+                        state.schema = Arc::new(schema);
+                        state.verified_seq = Arc::new(AtomicU64::new(0));
                     }
                 }
             }
@@ -2436,22 +2365,19 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
     /// (`disk_epoch < cached.epoch`), deserializes the snapshot's historical schema locally so
     /// shared state never regresses backwards!
     pub fn begin_read_pinned(&self) -> Result<(S::RoTxn<'_>, Arc<CompiledSchema>)> {
-        let native = self.gate.store().has_native_durability();
         loop {
-            // Snapshot cached schema under L1 BEFORE acquiring `ro` (L2 MapGate read) so we
-            // never acquire L1 while holding L2 (strict L1 -> L2 -> L3 -> L4 lock order).
             let (cached, verified_seq) = {
                 let st = self.schema_state.read();
                 (Arc::clone(&st.schema), Arc::clone(&st.verified_seq))
             };
-            let ro = self.gate.begin_read()?;
+            let ro = self.store.begin_read()?;
             let seq = ro.txnid();
-            if native && seq != 0 && verified_seq.load(Ordering::Acquire) == seq {
+            if seq != 0 && verified_seq.load(Ordering::Acquire) == seq {
                 return Ok((ro, cached));
             }
             let disk_epoch = read_schema_epoch(&ro, &self.dbs)?;
             if cached.epoch == disk_epoch {
-                if native && seq != 0 {
+                if seq != 0 {
                     verified_seq.store(seq, Ordering::Release);
                 }
                 return Ok((ro, cached));
@@ -2460,14 +2386,8 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                 let historical = load_schema(&ro, &self.dbs)?;
                 return Ok((ro, Arc::new(historical)));
             }
-            // Cross-process schema advance (`disk_epoch > cached.epoch`): drop `ro` (L2 read) FIRST
-            // so strict `L1 -> L2 -> L3` order is preserved, then pre-open any newly-created index
-            // sub-DBs via `ensure_subdbs_open` (L2+L3) before updating `schema_state` (L1) and re-opening `RoTxn`!
             let schema = load_schema(&ro, &self.dbs)?;
             drop(ro);
-            let tree_names: Vec<String> = schema.indexes.iter().map(|i| i.tree_name()).collect();
-            let tree_refs: Vec<(&str, DbFlags)> = tree_names.iter().map(|s| (s.as_str(), DbFlags::DEFAULT)).collect();
-            self.gate.ensure_subdbs_open(&tree_refs)?;
             {
                 let mut state = self.schema_state.write();
                 if disk_epoch > state.schema.epoch {
@@ -2475,11 +2395,10 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                     state.verified_seq = Arc::new(AtomicU64::new(0));
                 }
             }
-            // Next iteration opens a fresh `RoTxn` with all pre-opened handles!
         }
     }
 
-    fn next_commit_seq(&self, txn: &GatedWriteTxn<'_, S, V>) -> Result<u64> {
+    fn next_commit_seq(&self, txn: &S::RwTxn) -> Result<u64> {
         if let Some(seq) = txn.commit_seq_override() {
             return Ok(seq);
         }
@@ -2496,7 +2415,7 @@ pub struct TxnCommitOutcome {
     pub summary: Option<CommitDeltaSummary>,
 }
 
-impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
+impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
     pub fn schema(&self) -> &Arc<CompiledSchema> {
         &self.schema
     }
@@ -2554,21 +2473,21 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
         self.dirty = true;
     }
 
-    /// Returns a read/write reference to the underlying `GatedWriteTxn` for RYOW queries and projections.
-    pub fn txn(&self) -> &GatedWriteTxn<'a, S, V> {
+    /// Returns a read/write reference to the underlying `S::RwTxn` for RYOW queries and projections.
+    pub fn txn(&self) -> &S::RwTxn {
         &self.txn
     }
 
-    /// Returns a mutable reference to the underlying `GatedWriteTxn` and marks the transaction dirty
+    /// Returns a mutable reference to the underlying `S::RwTxn` and marks the transaction dirty
     /// so raw sub-DB writes are never silently aborted by `finish_and_commit`.
-    pub fn txn_mut(&mut self) -> &mut GatedWriteTxn<'a, S, V> {
+    pub fn txn_mut(&mut self) -> &mut S::RwTxn {
         self.dirty = true;
         &mut self.txn
     }
 
-    /// Returns a mutable reference to the underlying `GatedWriteTxn` WITHOUT pre-marking the
+    /// Returns a mutable reference to the underlying `S::RwTxn` WITHOUT pre-marking the
     /// transaction dirty (callers MUST call [`Self::mark_dirty`] iff a mutation actually occurred).
-    pub fn txn_mut_clean(&mut self) -> &mut GatedWriteTxn<'a, S, V> {
+    pub fn txn_mut_clean(&mut self) -> &mut S::RwTxn {
         &mut self.txn
     }
 
@@ -2663,7 +2582,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
     }
 
     /// Opens a panic-safe RAII [`SavepointGuard`] that automatically rolls back LMDB and delta state on drop.
-    pub fn begin_savepoint_guard(&mut self) -> Result<SavepointGuard<'_, 'a, S, V, C>> {
+    pub fn begin_savepoint_guard(&mut self) -> Result<SavepointGuard<'_, 'a, S, C>> {
         let depth = self.push_savepoint()?;
         Ok(SavepointGuard { ctx: self, depth, armed: true })
     }
@@ -2840,7 +2759,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
 
     /// Runs registered Rust `Engine` `beforeCommit` hooks matching `touched_types` for the current round.
     pub fn run_rust_hooks_for_round(&mut self, touched_types: &TypeMask) -> Result<()> {
-        let matching: Vec<BeforeCommitFn<S, V, C>> = {
+        let matching: Vec<BeforeCommitFn<S, C>> = {
             let reg = self.engine.hooks.lock();
             reg.hooks
                 .iter()
@@ -3053,7 +2972,7 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
                 self.active_hook_deltas = None;
                 return Ok(());
             }
-            let matching: Vec<BeforeCommitFn<S, V, C>> = {
+            let matching: Vec<BeforeCommitFn<S, C>> = {
                 let reg = self.engine.hooks.lock();
                 reg.hooks
                     .iter()
@@ -3120,7 +3039,12 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
         force_sync: bool,
     ) -> Result<(CommitReceipt, bool, Option<CommitDeltaSummary>)> {
         let maint_seq = if want_summary { read_maint_seq(&self.txn, &self.engine.dbs)? } else { 0 };
-        let (receipt, durable) = self.txn.commit_with_sync(force_sync)?;
+        let receipt = self.txn.commit()?;
+        drop(self._writer_guard);
+        if force_sync {
+            self.engine.store.sync_seq(receipt.txnid)?;
+        }
+        let durable = force_sync;
         self.engine.record_verified_schema_seq(self.schema.epoch, receipt.txnid);
         let summary = want_summary.then(|| CommitDeltaSummary {
             seq: self.commit_seq,
@@ -4204,22 +4128,13 @@ fn counter_key(name: &str) -> Vec<u8> {
 }
 
 /// Atomically increments named transactional counter `name` inside `txn` and returns the new value (`1, 2, ...`).
-pub fn next_counter_in_txn<S: KvStore, V: Vfs>(
-    txn: &mut GatedWriteTxn<'_, S, V>,
-    dbs: &SystemDbs,
-    name: &str,
-) -> Result<u64> {
+pub fn next_counter_in_txn<W: KvMut>(txn: &mut W, dbs: &SystemDbs, name: &str) -> Result<u64> {
     next_counter_bounded_in_txn(txn, dbs, name, u64::MAX)
 }
 
 /// Atomically increments named transactional counter `name` inside `txn` iff the resulting value
 /// is `<= max_value` (returning `ErrorCode::ResourceLimit` without mutating `sequences` otherwise).
-pub fn next_counter_bounded_in_txn<S: KvStore, V: Vfs>(
-    txn: &mut GatedWriteTxn<'_, S, V>,
-    dbs: &SystemDbs,
-    name: &str,
-    max_value: u64,
-) -> Result<u64> {
+pub fn next_counter_bounded_in_txn<W: KvMut>(txn: &mut W, dbs: &SystemDbs, name: &str, max_value: u64) -> Result<u64> {
     validate_counter_name(name)?;
     let key = counter_key(name);
     let next = match txn.get(dbs.sequences, &key)? {
@@ -4249,12 +4164,7 @@ pub fn get_counter_in_txn<R: KvRead>(txn: &R, dbs: &SystemDbs, name: &str) -> Re
 }
 
 /// Sets named transactional counter `name` to `value` inside `txn`.
-pub fn set_counter_in_txn<S: KvStore, V: Vfs>(
-    txn: &mut GatedWriteTxn<'_, S, V>,
-    dbs: &SystemDbs,
-    name: &str,
-    value: u64,
-) -> Result<()> {
+pub fn set_counter_in_txn<W: KvMut>(txn: &mut W, dbs: &SystemDbs, name: &str, value: u64) -> Result<()> {
     validate_counter_name(name)?;
     let key = counter_key(name);
     txn.put(dbs.sequences, &key, &value.to_le_bytes())?;
@@ -4465,13 +4375,8 @@ const SYSTEM_SUBDB_SPECS: &[(&str, DbFlags)] = &[
 /// Number of fixed system sub-DBs opened by `SystemDbs` (9).
 pub const SYSTEM_DB_COUNT: usize = SYSTEM_SUBDB_SPECS.len();
 
-fn open_subdb_ro_or_corrupt<S: KvStore, V: Vfs>(
-    gate: &DurabilityGate<S, V>,
-    ro: &S::RoTxn<'_>,
-    name: &str,
-    flags: DbFlags,
-) -> Result<Option<SubDbHandle>> {
-    match gate.open_subdb_ro(ro, name, flags) {
+fn open_subdb_ro_or_corrupt<R: KvRead>(ro: &R, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>> {
+    match ro.open_subdb_ro(name, flags) {
         Ok(handle) => Ok(handle),
         Err(StorageError::InvalidState(msg)) => Err(ElmdbError::new(
             ErrorCode::Corrupted,
@@ -4494,32 +4399,18 @@ fn require_active_type(schema: &CompiledSchema, type_id: TypeId) -> Result<&crat
     Ok(tdef)
 }
 
-fn ensure_system_subdbs_open_or_corrupt<S: KvStore, V: Vfs>(gate: &DurabilityGate<S, V>) -> Result<()> {
-    match gate.ensure_subdbs_open(SYSTEM_SUBDB_SPECS) {
-        Ok(()) => Ok(()),
-        Err(StorageError::InvalidState(msg)) => Err(ElmdbError::new(
-            ErrorCode::Corrupted,
-            format!("incompatible or non-elmdb system sub-DB on open: {msg}"),
-        )),
-        Err(err) => Err(err.into()),
-    }
-}
-
-fn finish_open_under_write_lock<S: KvStore, V: Vfs>(
-    gate: &DurabilityGate<S, V>,
+fn finish_open_under_write_lock<S: KvStore>(
+    store: &S,
+    writer_lock: &WriterLock<()>,
 ) -> Result<(SystemDbs, CompiledSchema, bool)> {
-    let mut txn = gate.begin_write()?;
-    let already_initialized = if gate.store().has_native_durability() {
-        txn.open_subdb_existing("meta", DbFlags::DEFAULT)?.is_some()
-    } else {
-        txn.txnid() > 1
-    };
-    if already_initialized {
+    let _guard = writer_lock.lock();
+    let mut txn = store.begin_write()?;
+    if txn.open_subdb_existing("meta", DbFlags::DEFAULT)?.is_some() {
         // Another opener committed between our RO check and `begin_write()`.
-        // Drop the write txn untouched, then refresh handles and validate read-only.
+        // Drop the write txn untouched, then validate read-only.
         drop(txn);
-        ensure_system_subdbs_open_or_corrupt(gate)?;
-        return open_existing_db_ro(gate)?.ok_or_else(|| {
+        drop(_guard);
+        return open_existing_db_ro(store)?.ok_or_else(|| {
             ElmdbError::new(ErrorCode::Corrupted, "concurrently initialized database is missing elmdb metadata")
         });
     }
@@ -4534,54 +4425,32 @@ fn finish_open_under_write_lock<S: KvStore, V: Vfs>(
     txn.put(dbs.meta, META_COMMIT_SEQ_KEY, &init_commit_seq.to_le_bytes())?;
     txn.put(dbs.meta, META_MAINT_SEQ_KEY, &0u64.to_le_bytes())?;
     txn.commit()?;
-    if gate.mode() != elmdb_storage::DurabilityMode::Unsafe
-        && !gate.store().has_native_durability()
-        && !gate.has_durable_seal()
-    {
-        gate.sync()?;
-    }
     Ok((dbs, empty, false))
 }
 
-fn open_existing_db_ro<S: KvStore, V: Vfs>(
-    gate: &DurabilityGate<S, V>,
-) -> Result<Option<(SystemDbs, CompiledSchema, bool)>> {
-    let mut ro = gate.begin_read()?;
-    let meta_db_opt = match gate.open_subdb_ro(&ro, "meta", DbFlags::DEFAULT) {
-        Ok(handle) => handle,
-        Err(StorageError::InvalidState(_)) => {
-            drop(ro);
-            ensure_system_subdbs_open_or_corrupt(gate)?;
-            ro = gate.begin_read()?;
-            open_subdb_ro_or_corrupt(gate, &ro, "meta", DbFlags::DEFAULT)?
+fn open_existing_db_ro<S: KvStore>(store: &S) -> Result<Option<(SystemDbs, CompiledSchema, bool)>> {
+    store.with_read(|ro| {
+        let meta_db_opt = open_subdb_ro_or_corrupt(ro, "meta", DbFlags::DEFAULT)?;
+        if let Some(meta_db) = meta_db_opt {
+            validate_meta_format(ro, meta_db)?;
+            let dbs = try_open_system_dbs_ro(ro)?.ok_or_else(|| {
+                ElmdbError::new(ErrorCode::Corrupted, "database is missing required elmdb system tables")
+            })?;
+            let schema = load_schema(ro, &dbs)?;
+            let has_staging = !read_staging_trees(ro, &dbs)?.is_empty();
+            Ok(Some((dbs, schema, has_staging)))
+        } else if store.is_foreign_non_empty(ro) {
+            Err(ElmdbError::new(
+                ErrorCode::Corrupted,
+                "directory contains a non-empty foreign database, not an elmdb database",
+            ))
+        } else {
+            Ok(None)
         }
-        Err(err) => return Err(err.into()),
-    };
-    if let Some(meta_db) = meta_db_opt {
-        validate_meta_format(&ro, meta_db)?;
-        let dbs = try_open_system_dbs_ro(gate, &ro)?
-            .ok_or_else(|| ElmdbError::new(ErrorCode::Corrupted, "database is missing required elmdb system tables"))?;
-        let schema = load_schema(&ro, &dbs)?;
-        let has_staging = !read_staging_trees(&ro, &dbs)?.is_empty();
-        drop(ro);
-        let tree_names: Vec<String> = schema.indexes.iter().map(|i| i.tree_name()).collect();
-        let tree_refs: Vec<(&str, DbFlags)> = tree_names.iter().map(|s| (s.as_str(), DbFlags::DEFAULT)).collect();
-        gate.ensure_subdbs_open(&tree_refs)?;
-        Ok(Some((dbs, schema, has_staging)))
-    } else if !gate.store().has_native_durability() && ro.txnid() > 0 {
-        Err(ElmdbError::new(
-            ErrorCode::Corrupted,
-            "directory contains a non-empty foreign database, not an elmdb database",
-        ))
-    } else {
-        Ok(None)
-    }
+    })
 }
 
-fn try_open_system_dbs_ro<S: KvStore, V: Vfs>(
-    gate: &DurabilityGate<S, V>,
-    ro: &S::RoTxn<'_>,
-) -> Result<Option<SystemDbs>> {
+fn try_open_system_dbs_ro<R: KvRead>(ro: &R) -> Result<Option<SystemDbs>> {
     let (
         Some(meta),
         Some(ext_id),
@@ -4593,15 +4462,15 @@ fn try_open_system_dbs_ro<S: KvStore, V: Vfs>(
         Some(commit_log),
         Some(adj),
     ) = (
-        open_subdb_ro_or_corrupt(gate, ro, "meta", DbFlags::DEFAULT)?,
-        open_subdb_ro_or_corrupt(gate, ro, "ext_id", DbFlags::DEFAULT)?,
-        open_subdb_ro_or_corrupt(gate, ro, "entities", DbFlags::INTEGER_KEY)?,
-        open_subdb_ro_or_corrupt(gate, ro, "blobs", DbFlags::DEFAULT)?,
-        open_subdb_ro_or_corrupt(gate, ro, "relations", DbFlags::INTEGER_KEY)?,
-        open_subdb_ro_or_corrupt(gate, ro, "embeddings", DbFlags::DEFAULT)?,
-        open_subdb_ro_or_corrupt(gate, ro, "sequences", DbFlags::DEFAULT)?,
-        open_subdb_ro_or_corrupt(gate, ro, "commit_log", DbFlags::DEFAULT)?,
-        open_subdb_ro_or_corrupt(gate, ro, "adj", DbFlags::DEFAULT)?,
+        open_subdb_ro_or_corrupt(ro, "meta", DbFlags::DEFAULT)?,
+        open_subdb_ro_or_corrupt(ro, "ext_id", DbFlags::DEFAULT)?,
+        open_subdb_ro_or_corrupt(ro, "entities", DbFlags::INTEGER_KEY)?,
+        open_subdb_ro_or_corrupt(ro, "blobs", DbFlags::DEFAULT)?,
+        open_subdb_ro_or_corrupt(ro, "relations", DbFlags::INTEGER_KEY)?,
+        open_subdb_ro_or_corrupt(ro, "embeddings", DbFlags::DEFAULT)?,
+        open_subdb_ro_or_corrupt(ro, "sequences", DbFlags::DEFAULT)?,
+        open_subdb_ro_or_corrupt(ro, "commit_log", DbFlags::DEFAULT)?,
+        open_subdb_ro_or_corrupt(ro, "adj", DbFlags::DEFAULT)?,
     )
     else {
         return Ok(None);
@@ -4626,11 +4495,7 @@ fn read_staging_trees<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<Vec<String>
     }
 }
 
-fn write_staging_trees<S: KvStore, V: Vfs>(
-    txn: &mut GatedWriteTxn<'_, S, V>,
-    dbs: &SystemDbs,
-    trees: &[String],
-) -> Result<()> {
+fn write_staging_trees<W: KvMut>(txn: &mut W, dbs: &SystemDbs, trees: &[String]) -> Result<()> {
     if trees.is_empty() {
         let _ = txn.del(dbs.meta, META_STAGING_TREES_KEY)?;
     } else {
@@ -4640,11 +4505,7 @@ fn write_staging_trees<S: KvStore, V: Vfs>(
     Ok(())
 }
 
-fn reclaim_staging_trees<S: KvStore, V: Vfs>(
-    txn: &mut GatedWriteTxn<'_, S, V>,
-    dbs: &SystemDbs,
-    live_schema: &CompiledSchema,
-) -> Result<()> {
+fn reclaim_staging_trees<W: KvMut>(txn: &mut W, dbs: &SystemDbs, live_schema: &CompiledSchema) -> Result<()> {
     let trees = read_staging_trees(txn, dbs)?;
     if trees.is_empty() {
         return Ok(());
@@ -4794,7 +4655,7 @@ pub fn read_maint_seq<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<u64> {
     }
 }
 
-fn bump_maint_seq<S: KvStore, V: Vfs>(txn: &mut GatedWriteTxn<'_, S, V>, dbs: &SystemDbs) -> Result<u64> {
+fn bump_maint_seq<W: KvMut>(txn: &mut W, dbs: &SystemDbs) -> Result<u64> {
     let next = read_maint_seq(txn, dbs)?.saturating_add(1);
     txn.put(dbs.meta, META_MAINT_SEQ_KEY, &next.to_le_bytes())?;
     Ok(next)
@@ -4851,12 +4712,7 @@ pub fn read_commit_summaries_in_txn<R: KvRead>(
     Ok((tip, Some(out)))
 }
 
-fn persist_schema<S: KvStore, V: Vfs>(
-    txn: &mut GatedWriteTxn<'_, S, V>,
-    dbs: &SystemDbs,
-    schema: &CompiledSchema,
-    commit_seq: u64,
-) -> Result<()> {
+fn persist_schema<W: KvMut>(txn: &mut W, dbs: &SystemDbs, schema: &CompiledSchema, commit_seq: u64) -> Result<()> {
     let bytes = serde_json::to_vec(schema).map_err(|e| ElmdbError::new(ErrorCode::Internal, e.to_string()))?;
     txn.put(dbs.meta, META_SCHEMA_KEY, &bytes)?;
     txn.put(dbs.meta, META_SCHEMA_EPOCH_KEY, &schema.epoch.to_le_bytes())?;
@@ -4864,11 +4720,7 @@ fn persist_schema<S: KvStore, V: Vfs>(
     Ok(())
 }
 
-fn write_commit_summary<S: KvStore, V: Vfs>(
-    txn: &mut GatedWriteTxn<'_, S, V>,
-    dbs: &SystemDbs,
-    summary: CrossProcCommitSummary,
-) -> Result<()> {
+fn write_commit_summary<W: KvMut>(txn: &mut W, dbs: &SystemDbs, summary: CrossProcCommitSummary) -> Result<()> {
     let mut sum_key = [0u8; 9];
     sum_key[0] = TAG_COMMIT_SUMMARY;
     sum_key[1..9].copy_from_slice(&summary.seq.to_be_bytes());
@@ -6191,19 +6043,11 @@ pub fn check_primary_integrity<R: KvRead>(
 mod projected_read_tests {
     use super::*;
     use crate::catalog::{RawField, RawFieldKind, RawSchema, RawType};
-    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
-    use elmdb_storage::{BootId, DurabilityMode};
+    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
 
     #[test]
     fn read_packed_row_projected_loads_selected_spilled_blob_and_returns_none_for_missing() {
-        let (engine, _) = Engine::open(
-            SimKvStore::new(SimKvConfig::default()),
-            SimVfs::new(BootId([9; 16])),
-            SimClock::new(1),
-            std::path::PathBuf::from("/sim-projected-blob"),
-            DurabilityMode::Strict,
-        )
-        .unwrap();
+        let engine = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1)).unwrap();
 
         let mut fields = BTreeMap::new();
         fields.insert("keep".into(), RawField { kind: RawFieldKind::Bytes, optional: false, nullable: false });
@@ -6265,12 +6109,10 @@ mod projected_read_tests {
 
         // 2. `write_commit_summary` count-based pruning at `COMMIT_LOG_WINDOW` + epoch-jump retention + foreign key safety.
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([10; 16]));
-        let dir = std::path::PathBuf::from("/sim-commit-log-prune");
-        let (gate, _) = DurabilityGate::open(store.clone(), vfs.clone(), &dir, DurabilityMode::Unsafe).unwrap();
-        let (dbs, _, _) = finish_open_under_write_lock(&gate).unwrap();
+        let writer_lock = WriterLock::new_in_scope(store.lock_scope_id(), ());
+        let (dbs, _, _) = finish_open_under_write_lock(&store, &writer_lock).unwrap();
         {
-            let mut w = gate.begin_write().unwrap();
+            let mut w = store.begin_write().unwrap();
             // Insert a non-summary key (`0x02`) to verify prune stops cleanly.
             w.put(dbs.commit_log, &[0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01], b"other").unwrap();
             let mut prev = 0u64;
@@ -6308,7 +6150,7 @@ mod projected_read_tests {
             w.commit().unwrap();
         }
         {
-            let ro = gate.begin_read().unwrap();
+            let ro = store.begin_read().unwrap();
             let mut k1 = [0u8; 9];
             k1[0] = TAG_COMMIT_SUMMARY;
             k1[1..9].copy_from_slice(&1u64.to_be_bytes());
@@ -6323,11 +6165,11 @@ mod projected_read_tests {
             );
         }
 
-        // 3. `finish_open_under_write_lock` when `txn.txnid() > 1` (concurrent opener already initialized):
+        // 3. `finish_open_under_write_lock` when `meta` already exists (concurrent opener already initialized):
         //    succeeds without committing a redundant write txn (`last_txnid` unchanged)!
-        let txnid_before = gate.last_txnid().unwrap();
-        let (_dbs2, _schema2, _) = finish_open_under_write_lock(&gate).unwrap();
-        assert_eq!(gate.last_txnid().unwrap(), txnid_before, "concurrent open must not commit a redundant write txn");
+        let txnid_before = store.last_txnid().unwrap();
+        let (_dbs2, _schema2, _) = finish_open_under_write_lock(&store, &writer_lock).unwrap();
+        assert_eq!(store.last_txnid().unwrap(), txnid_before, "concurrent open must not commit a redundant write txn");
 
         // 4. `validate_field_kind_with_resolver`: Timestamp-from-Int, Integer safe-range Int & Float guards, Enum membership!
         let mut no_ref = |_targets: &[TypeId], _ext: &str| -> Result<EntityKey> {
@@ -6430,49 +6272,55 @@ mod projected_read_tests {
     }
 
     #[test]
-    fn open_existing_db_ro_refreshes_unpreopened_subdbs_after_concurrent_initial_open() {
-        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::locks::sync::{AtomicBool, Ordering};
-        use elmdb_storage::{BootId, DurabilityMode, LockScopeId};
-
-        // Wrapper simulating an opener whose `LmdbStore::open` pre-opened zero sub-DBs at txnid=0
-        // before a peer process concurrently committed the initial 10 system sub-DBs at txnid=1.
-        struct DeferredPreopenStore {
-            inner: SimKvStore,
-            preopened: AtomicBool,
-            preopened_index: AtomicBool,
-            flag_mismatch: bool,
+    fn open_existing_db_ro_maps_incompatible_subdb_flags_to_corrupted() {
+        struct FlagMismatchRo<'a>(<SimKvStore as KvStore>::RoTxn<'a>);
+        impl<'a> KvRead for FlagMismatchRo<'a> {
+            type Cursor<'c>
+                = <<SimKvStore as KvStore>::RoTxn<'a> as KvRead>::Cursor<'c>
+            where
+                Self: 'c;
+            fn get(
+                &self,
+                db: SubDbHandle,
+                key: &[u8],
+            ) -> std::result::Result<Option<std::borrow::Cow<'_, [u8]>>, StorageError> {
+                self.0.get(db, key)
+            }
+            fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
+                self.0.cursor(db)
+            }
+            fn entries(&self, db: SubDbHandle) -> std::result::Result<u64, StorageError> {
+                self.0.entries(db)
+            }
+            fn txnid(&self) -> u64 {
+                self.0.txnid()
+            }
+            fn open_subdb_existing(
+                &self,
+                _name: &str,
+                _flags: DbFlags,
+            ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
+                Err(StorageError::InvalidState("flag mismatch".into()))
+            }
         }
-        impl KvStore for DeferredPreopenStore {
-            type RoTxn<'a> = <SimKvStore as KvStore>::RoTxn<'a>;
-            type DirectRoTxn<'a> = <SimKvStore as KvStore>::DirectRoTxn<'a>;
-            type RwTxn<'a> = <SimKvStore as KvStore>::RwTxn<'a>;
-            type OwnedRwTxn = <SimKvStore as KvStore>::OwnedRwTxn;
-            type MapReadGuard = <SimKvStore as KvStore>::MapReadGuard;
-            type MapWriteGuard<'a> = <SimKvStore as KvStore>::MapWriteGuard<'a>;
-            type DurablePinToken<'a> = <SimKvStore as KvStore>::DurablePinToken<'a>;
-
+        struct FlagMismatchStore(SimKvStore);
+        impl KvStore for FlagMismatchStore {
+            type RoTxn<'a> = FlagMismatchRo<'a>;
+            type DirectRoTxn<'a> = FlagMismatchRo<'a>;
+            type RwTxn = <SimKvStore as KvStore>::RwTxn;
             fn begin_read(&self) -> std::result::Result<Self::RoTxn<'_>, StorageError> {
-                self.inner.begin_read()
+                Ok(FlagMismatchRo(self.0.begin_read()?))
             }
             fn with_read<R, E, F>(&self, f: F) -> std::result::Result<R, E>
             where
                 E: From<StorageError>,
                 F: for<'a> FnOnce(&Self::DirectRoTxn<'a>) -> std::result::Result<R, E>,
             {
-                self.inner.with_read(f)
+                let ro = self.begin_read()?;
+                f(&ro)
             }
-            fn begin_write(&self, g: Self::MapReadGuard) -> std::result::Result<Self::RwTxn<'_>, StorageError> {
-                self.inner.begin_write(g)
-            }
-            fn begin_write_owned(&self, g: Self::MapReadGuard) -> std::result::Result<Self::OwnedRwTxn, StorageError> {
-                self.inner.begin_write_owned(g)
-            }
-            fn lock_map_read(&self) -> Self::MapReadGuard {
-                self.inner.lock_map_read()
-            }
-            fn lock_map_write(&self) -> Self::MapWriteGuard<'_> {
-                self.inner.lock_map_write()
+            fn begin_write(&self) -> std::result::Result<Self::RwTxn, StorageError> {
+                self.0.begin_write()
             }
             fn open_subdb_ro(
                 &self,
@@ -6480,146 +6328,29 @@ mod projected_read_tests {
                 name: &str,
                 flags: DbFlags,
             ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
-                if !self.preopened.load(Ordering::Acquire)
-                    || (name.starts_with("idx/") && !self.preopened_index.load(Ordering::Acquire))
-                {
-                    return Err(StorageError::InvalidState(format!(
-                        "sub-DB '{name}' exists on disk but is not pre-opened"
-                    )));
-                }
-                self.inner.open_subdb_ro(txn, name, flags)
+                txn.open_subdb_existing(name, flags)
             }
-            fn ensure_subdbs_open(
-                &self,
-                g: &Self::MapReadGuard,
-                names: &[(&str, DbFlags)],
-            ) -> std::result::Result<(), StorageError> {
-                if self.flag_mismatch {
-                    return Err(StorageError::InvalidState("flag mismatch".into()));
-                }
-                if names.iter().any(|(n, _)| *n == "meta") {
-                    self.preopened.store(true, Ordering::Release);
-                }
-                if names.iter().any(|(n, _)| n.starts_with("idx/")) {
-                    self.preopened_index.store(true, Ordering::Release);
-                }
-                self.inner.ensure_subdbs_open(g, names)
-            }
-            fn sync(&self, g: &Self::MapReadGuard) -> std::result::Result<(), StorageError> {
-                self.inner.sync(g)
-            }
-            fn sync_under_write(&self, g: &Self::MapWriteGuard<'_>) -> std::result::Result<(), StorageError> {
-                self.inner.sync_under_write(g)
-            }
-            fn prepare_durable_pin<'a>(
-                &'a self,
-                g: &'a Self::MapReadGuard,
-            ) -> std::result::Result<Self::DurablePinToken<'a>, StorageError> {
-                self.inner.prepare_durable_pin(g)
-            }
-            fn prepare_durable_pin_under_write<'a>(
-                &'a self,
-                g: &'a Self::MapWriteGuard<'_>,
-            ) -> std::result::Result<Self::DurablePinToken<'a>, StorageError> {
-                self.inner.prepare_durable_pin_under_write(g)
-            }
-            fn pin_txnid(token: &Self::DurablePinToken<'_>) -> u64 {
-                SimKvStore::pin_txnid(token)
-            }
-            fn install_durable_pin<'a>(&'a self, token: Self::DurablePinToken<'a>) {
-                self.inner.install_durable_pin(token);
+            fn sync(&self) -> std::result::Result<(), StorageError> {
+                self.0.sync()
             }
             fn lock_scope_id(&self) -> LockScopeId {
-                self.inner.lock_scope_id()
+                self.0.lock_scope_id()
             }
             fn last_txnid(&self) -> std::result::Result<u64, StorageError> {
-                self.inner.last_txnid()
-            }
-            fn roots_sha256(&self) -> std::result::Result<[u8; 32], StorageError> {
-                self.inner.roots_sha256()
-            }
-            fn map_size(&self) -> usize {
-                self.inner.map_size()
+                self.0.last_txnid()
             }
             fn page_size(&self) -> usize {
-                self.inner.page_size()
+                self.0.page_size()
             }
         }
 
         let seed_store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x42; 16]));
-        let (eng, _) = Engine::open_with_options(
-            seed_store.clone(),
-            vfs.clone(),
-            SimClock::new(1_000),
-            Path::new("/sim-race"),
-            DurabilityMode::Strict,
-            Arc::new(NoopProjectionSink),
-            false,
-        )
-        .unwrap();
-        use crate::catalog::{RawIndex, RawIndexKind};
-        let mut fields = BTreeMap::new();
-        fields.insert("k".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
-        let mut indexes = BTreeMap::new();
-        indexes.insert(
-            "by_k".into(),
-            RawIndex {
-                kind: RawIndexKind::Value {
-                    fields: vec!["k".into()],
-                    unique: false,
-                    store_ext_id: true,
-                    include: vec![],
-                    preview_field: None,
-                },
-            },
-        );
-        let mut types = BTreeMap::new();
-        types.insert("Doc".into(), RawType { fields, indexes, ..Default::default() });
-        eng.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+        let eng = Engine::open(seed_store.clone(), SimClock::new(1_000)).unwrap();
         drop(eng);
 
-        // Concurrent RO opener that started before system OR index sub-DBs were pre-opened succeeds
-        // cleanly and immediately reads the index sub-DB at the cached initial schema_epoch.
-        let racing_ro = DeferredPreopenStore {
-            inner: seed_store.clone(),
-            preopened: AtomicBool::new(false),
-            preopened_index: AtomicBool::new(false),
-            flag_mismatch: false,
-        };
-        let (eng_ro, _) = Engine::open_with_options(
-            racing_ro,
-            vfs.clone(),
-            SimClock::new(1_000),
-            Path::new("/sim-race"),
-            DurabilityMode::Strict,
-            Arc::new(NoopProjectionSink),
-            true,
-        )
-        .expect("racing RO open must pre-open system and index sub-DBs");
-        let (ro, schema) = eng_ro.begin_read_pinned().unwrap();
-        assert!(!schema.indexes.is_empty());
-        let idx_tree = schema.indexes[0].tree_name();
-        eng_ro
-            .gate()
-            .open_subdb_ro(&ro, &idx_tree, DbFlags::DEFAULT)
-            .expect("index sub-DB must already be pre-opened at initial schema_epoch");
-        drop(ro);
-        drop(eng_ro);
-
-        // Genuine incompatible flags in `ensure_subdbs_open` still fail closed as `Corrupted`.
-        let mismatched = DeferredPreopenStore {
-            inner: seed_store,
-            preopened: AtomicBool::new(false),
-            preopened_index: AtomicBool::new(false),
-            flag_mismatch: true,
-        };
         let err = match Engine::open_with_options(
-            mismatched,
-            vfs,
+            FlagMismatchStore(seed_store),
             SimClock::new(1_000),
-            Path::new("/sim-race"),
-            DurabilityMode::Strict,
             Arc::new(NoopProjectionSink),
             true,
         ) {
@@ -6636,11 +6367,7 @@ mod projected_read_tests {
 
         let make_clean_engine = || {
             let store = SimKvStore::new(SimKvConfig::default());
-            let vfs = SimVfs::new(BootId([0x61; 16]));
-            let clock = SimClock::new(1_700_000_000_000);
-            let (eng, _) =
-                Engine::open(store, vfs, clock, std::path::PathBuf::from("/sim-primary-check"), DurabilityMode::Unsafe)
-                    .unwrap();
+            let eng = Engine::open(store, SimClock::new(1_700_000_000_000)).unwrap();
             let mut fields = BTreeMap::new();
             fields.insert("big".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
             fields.insert(
@@ -6688,7 +6415,7 @@ mod projected_read_tests {
             eng
         };
 
-        type MutateFn<'a> = &'a dyn Fn(&mut GatedWriteTxn<'_, SimKvStore, SimVfs>, &CompiledSchema, &SystemDbs);
+        type MutateFn<'a> = &'a dyn Fn(&mut <SimKvStore as KvStore>::RwTxn, &CompiledSchema, &SystemDbs);
         let check_with = |mutate: MutateFn<'_>, max_m: usize| -> Vec<String> {
             let eng = make_clean_engine();
             {
@@ -7096,17 +6823,7 @@ mod projected_read_tests {
     #[test]
     fn stack4_hook_type_mask_unions_and_tracks_unregistration() {
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x44; 16]));
-        let (eng, _) = Engine::open_with_options(
-            store,
-            vfs,
-            SimClock::default(),
-            std::path::PathBuf::from("/sim-hook-mask"),
-            DurabilityMode::Unsafe,
-            Arc::new(NoopProjectionSink),
-            false,
-        )
-        .unwrap();
+        let eng = Engine::open_with_options(store, SimClock::default(), Arc::new(NoopProjectionSink), false).unwrap();
         assert!(eng.hook_type_mask().is_empty());
         let mut m1 = TypeMask::empty();
         m1.insert(TypeId(1));
@@ -7129,10 +6846,7 @@ mod projected_read_tests {
     #[test]
     fn visit_adj_raw_reads_inline_payload_dedups_kinds_and_rejects_corrupt_value() {
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x55; 16]));
-        let (gate, _) =
-            DurabilityGate::open(store, vfs, std::path::PathBuf::from("/sim-adj-raw"), DurabilityMode::Unsafe).unwrap();
-        let mut txn = gate.begin_write().unwrap();
+        let mut txn = store.begin_write().unwrap();
         let dbs = SystemDbs::open_or_create(&mut txn).unwrap();
         let mut val = [0u8; 16];
         val[0..8].copy_from_slice(&EntityKey(20).to_be_bytes());
@@ -7146,7 +6860,7 @@ mod projected_read_tests {
         // `scan_adj_*_raw` reads peer and weight directly from the 16-byte `adj` payload without
         // looking up `dbs.relations`, so an `adj` entry with no relation row is still yielded
         // (integrity `check()` forbids dangling `adj` entries in any valid database).
-        let ro = gate.begin_read().unwrap();
+        let ro = store.begin_read().unwrap();
         assert_eq!(scan_adj_out_raw(&ro, &dbs, EntityKey(10), &[]).unwrap(), vec![(EntityKey(20), 2.5, RelKindId(3))]);
         assert_eq!(
             scan_adj_out_raw(&ro, &dbs, EntityKey(10), &[RelKindId(3), RelKindId(3)]).unwrap(),
@@ -7160,10 +6874,10 @@ mod projected_read_tests {
         drop(ro);
 
         // Corrupt adj value length -> fail closed with Corrupted on both empty-kinds and filtered scans.
-        let mut txn = gate.begin_write().unwrap();
+        let mut txn = store.begin_write().unwrap();
         txn.put(dbs.adj, &adj_key(TAG_ADJ_OUT, EntityKey(10), RelKindId(3), RelKey(1)), &[1, 2, 3]).unwrap();
         txn.commit().unwrap();
-        let ro = gate.begin_read().unwrap();
+        let ro = store.begin_read().unwrap();
         assert_eq!(scan_adj_out_raw(&ro, &dbs, EntityKey(10), &[]).unwrap_err().code, ErrorCode::Corrupted);
         assert_eq!(scan_adj_out_raw(&ro, &dbs, EntityKey(10), &[RelKindId(3)]).unwrap_err().code, ErrorCode::Corrupted);
     }
@@ -7173,9 +6887,7 @@ mod projected_read_tests {
         use crate::catalog::{RawField, RawFieldKind, RawType};
         use elmdb_sim::SimClock;
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x66; 16]));
-        let (eng, _) =
-            Engine::open(store, vfs, SimClock::new(1_000), "/sim-commit-mutants", DurabilityMode::Unsafe).unwrap();
+        let eng = Engine::open(store, SimClock::new(1_000)).unwrap();
 
         let mk_str = |optional: bool| RawField { kind: RawFieldKind::String, optional, nullable: false };
         let mut s1 = RawSchema::default();
@@ -7249,7 +6961,7 @@ mod projected_read_tests {
             let t1_key = eng.get_row("t1").unwrap().unwrap().key;
             let h1_key = eng.get_row("h1").unwrap().unwrap().key;
             let r2_fid = eng.schema().type_by_name("Holder").unwrap().field_by_name("r2").unwrap().id;
-            let mut w = eng.gate.begin_write().unwrap();
+            let mut w = eng.store.begin_write().unwrap();
             w.put(eng.dbs.adj, &ref_in_key(t1_key, h1_key, r2_fid), &[]).unwrap();
             w.commit().unwrap();
         }
@@ -7281,17 +6993,13 @@ mod projected_read_tests {
     #[test]
     fn write_commit_summary_fallback_count_and_visit_adj_raw_prefix_bounds() {
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x77; 16]));
-        let clock = SimClock::new(1_700_000_000_000);
-        let (eng, _) =
-            Engine::open(store, vfs, clock, std::path::PathBuf::from("/sim-summary-adj"), DurabilityMode::Unsafe)
-                .unwrap();
+        let eng = Engine::open(store, SimClock::new(1_700_000_000_000)).unwrap();
         let dbs = eng.dbs();
 
         // 1. `write_commit_summary` fallback scan when `TAG_COMMIT_SUMMARY_COUNT` is absent with
         //    existing 9-byte summary keys AND unrelated keys in `commit_log`.
         {
-            let mut w = eng.gate.begin_write().unwrap();
+            let mut w = eng.store.begin_write().unwrap();
             let mk = |seq: u64| CrossProcCommitSummary {
                 seq,
                 prev_seq: seq - 1,
@@ -7318,9 +7026,9 @@ mod projected_read_tests {
 
         // 2. `visit_adj_raw_with_cursor` boundaries across tags, nodes, and rel kinds (both empty and filtered).
         {
-            let mut w = eng.gate.begin_write().unwrap();
+            let mut w = eng.store.begin_write().unwrap();
             let put_adj =
-                |w: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>, tag: u8, node: u64, kind: u16, rel: u64, peer: u64| {
+                |w: &mut <SimKvStore as KvStore>::RwTxn, tag: u8, node: u64, kind: u16, rel: u64, peer: u64| {
                     let mut k = [0u8; 19];
                     k[0] = tag;
                     k[1..9].copy_from_slice(&node.to_be_bytes());
@@ -7346,7 +7054,7 @@ mod projected_read_tests {
             w.put(dbs.adj, &short_k, &[0u8; 16]).unwrap();
             w.commit().unwrap();
         }
-        let ro = eng.gate.begin_read().unwrap();
+        let ro = eng.store.begin_read().unwrap();
         let all_n1 = scan_adj_out_raw(&ro, &dbs, EntityKey(1), &[]).unwrap();
         assert_eq!(all_n1.len(), 2);
         assert_eq!(all_n1[0].0, EntityKey(100));
@@ -7375,9 +7083,8 @@ mod projected_read_tests {
         assert_eq!(k1_n3[0].0, EntityKey(104));
         drop(ro);
 
-        // 3. `swap_index_slot_chunked` on a non-native-durability store (`SimKvStore`) must take
-        //    the single-txn `swap_index_slot` path (1 commit, not multiple chunk commits) even when
-        //    `chunk_size` is smaller than the entity count (kills `|| -> &&` on `has_native_durability`).
+        // 3. `swap_index_tree_chunked` with `chunk_size == 0` must take the single-txn
+        //    `swap_index_tree` path (1 commit, not multiple chunk commits).
         let raw_schema: RawSchema = serde_json::from_value(serde_json::json!({
             "types": {
                 "Doc": {
@@ -7397,31 +7104,27 @@ mod projected_read_tests {
             .collect();
         eng.execute_batch(&ops).unwrap();
         let idx_id = compiled.indexes[0].id;
-        let txnid_before = eng.gate.store().last_txnid().unwrap();
+        let txnid_before = eng.store.last_txnid().unwrap();
         eng.swap_index_tree_chunked(
             idx_id,
-            2,
+            0,
             |_tx, _sc, _dbs, _def, _db| Ok(()),
             |_tx, _sc, _dbs, _def, _db, _keys| Ok(()),
             |_tx, _dbs, _id| Ok(()),
         )
         .unwrap();
-        let txnid_after = eng.gate.store().last_txnid().unwrap();
+        let txnid_after = eng.store.last_txnid().unwrap();
         assert_eq!(
             txnid_after - txnid_before,
             1,
-            "non-native store must execute swap_index_tree_chunked in a single transaction",
+            "chunk_size == 0 must execute swap_index_tree_chunked in a single transaction",
         );
     }
 
     #[test]
     fn scan_type_keys_in_range_merges_and_deduplicates_live_and_trashed() {
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x78; 16]));
-        let clock = SimClock::new(1_000);
-        let (eng, _) =
-            Engine::open(store, vfs, clock, std::path::PathBuf::from("/sim-type-merge"), DurabilityMode::Unsafe)
-                .unwrap();
+        let eng = Engine::open(store, SimClock::new(1_000)).unwrap();
         let dbs = eng.dbs();
         let tid = TypeId(7);
 
@@ -7429,7 +7132,7 @@ mod projected_read_tests {
         // present in both partitions followed by higher keys so deduplication and both cursor
         // advances (`i += 1`, `j += 1`) are exercised directly.
         {
-            let mut w = eng.gate.begin_write().unwrap();
+            let mut w = eng.store.begin_write().unwrap();
             for ek in [10u64, 20, 40] {
                 w.put(dbs.adj, &type_membership_key(tid, EntityKey(ek), false), &[]).unwrap();
             }
@@ -7439,7 +7142,7 @@ mod projected_read_tests {
             w.commit().unwrap();
         }
 
-        let ro = eng.gate.begin_read().unwrap();
+        let ro = eng.store.begin_read().unwrap();
         let merged = scan_type_keys_in_range(&ro, &dbs, tid, None, None, 10).unwrap();
         assert_eq!(
             merged,
@@ -7518,11 +7221,7 @@ mod projected_read_tests {
         }
 
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x79; 16]));
-        let clock = SimClock::new(1_000);
-        let (eng, _) =
-            Engine::open(store, vfs, clock, std::path::PathBuf::from("/sim-type-count-bounds"), DurabilityMode::Unsafe)
-                .unwrap();
+        let eng = Engine::open(store, SimClock::new(1_000)).unwrap();
         let dbs = eng.dbs();
         let tid_min = TypeId(0);
         let tid_max = TypeId(u16::MAX);
@@ -7530,7 +7229,7 @@ mod projected_read_tests {
         let tid_trashed_only = TypeId(99);
 
         {
-            let mut w = eng.gate.begin_write().unwrap();
+            let mut w = eng.store.begin_write().unwrap();
             // TypeId(0): 2 live, 1 trashed.
             w.put(dbs.adj, &type_membership_key(tid_min, EntityKey(1), false), &[]).unwrap();
             w.put(dbs.adj, &type_membership_key(tid_min, EntityKey(2), false), &[]).unwrap();
@@ -7550,7 +7249,7 @@ mod projected_read_tests {
             w.commit().unwrap();
         }
 
-        let ro = CountedRead(eng.gate.begin_read().unwrap());
+        let ro = CountedRead(eng.store.begin_read().unwrap());
         assert_eq!(count_type_keys(&ro, &dbs, tid_min, false).unwrap(), Some(2));
         assert_eq!(count_type_keys(&ro, &dbs, tid_min, true).unwrap(), Some(3));
         assert_eq!(count_type_keys(&ro, &dbs, tid_max, false).unwrap(), Some(3));
@@ -7632,7 +7331,7 @@ mod projected_read_tests {
             }
         }
 
-        let mut w = eng.gate.begin_write().unwrap();
+        let mut w = eng.store.begin_write().unwrap();
         let mut cw = WriteCountTxn { inner: &mut w, puts: 0, dels: 0 };
         let mut row = PackedRow {
             header: RowHeader::new(TypeId(7), 0, "e100".into(), 1, 1, 1, 0),
@@ -7697,11 +7396,7 @@ mod projected_read_tests {
     #[test]
     fn resolve_ext_id_returns_exact_id_and_none_when_missing() {
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x7a; 16]));
-        let clock = SimClock::new(1_000);
-        let (eng, _) =
-            Engine::open(store, vfs, clock, std::path::PathBuf::from("/sim-resolve-ext-id"), DurabilityMode::Unsafe)
-                .unwrap();
+        let eng = Engine::open(store, SimClock::new(1_000)).unwrap();
         let mut raw = RawSchema::default();
         raw.types.insert("Doc".into(), RawType::default());
         eng.set_schema(&raw).unwrap();
@@ -7718,13 +7413,12 @@ mod projected_read_tests {
     }
 
     #[test]
-    fn with_read_pinned_caches_verified_seq_for_nonzero_native_txnid() {
+    fn with_read_pinned_caches_verified_seq_for_nonzero_txnid() {
         use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-        /// `KvStore` wrapper over `SimKvStore` reporting `has_native_durability() == true`
-        /// and counting `get()` calls on a watched `SubDbHandle` (specifically `dbs.meta`).
+        /// `KvStore` wrapper over `SimKvStore` counting `get()` calls on a watched `SubDbHandle` (`dbs.meta`).
         #[derive(Clone)]
-        struct NativeMetaSpyStore {
+        struct MetaSpyStore {
             inner: SimKvStore,
             meta_gets: Arc<AtomicUsize>,
             watched_db: Arc<std::sync::Mutex<Option<SubDbHandle>>>,
@@ -7769,7 +7463,7 @@ mod projected_read_tests {
             }
         }
 
-        impl KvStore for NativeMetaSpyStore {
+        impl KvStore for MetaSpyStore {
             type RoTxn<'a>
                 = SpyRoTxn<'a>
             where
@@ -7778,20 +7472,7 @@ mod projected_read_tests {
                 = SpyRoTxn<'a>
             where
                 Self: 'a;
-            type RwTxn<'a>
-                = <SimKvStore as KvStore>::RwTxn<'a>
-            where
-                Self: 'a;
-            type OwnedRwTxn = <SimKvStore as KvStore>::OwnedRwTxn;
-            type MapReadGuard = <SimKvStore as KvStore>::MapReadGuard;
-            type MapWriteGuard<'a>
-                = <SimKvStore as KvStore>::MapWriteGuard<'a>
-            where
-                Self: 'a;
-            type DurablePinToken<'a>
-                = <SimKvStore as KvStore>::DurablePinToken<'a>
-            where
-                Self: 'a;
+            type RwTxn = <SimKvStore as KvStore>::RwTxn;
 
             fn begin_read(&self) -> std::result::Result<Self::RoTxn<'_>, StorageError> {
                 let watched_db = *self.watched_db.lock().unwrap();
@@ -7805,20 +7486,8 @@ mod projected_read_tests {
                 let ro = self.begin_read()?;
                 f(&ro)
             }
-            fn has_native_durability(&self) -> bool {
-                true
-            }
-            fn begin_write(&self, g: Self::MapReadGuard) -> std::result::Result<Self::RwTxn<'_>, StorageError> {
-                self.inner.begin_write(g)
-            }
-            fn begin_write_owned(&self, g: Self::MapReadGuard) -> std::result::Result<Self::OwnedRwTxn, StorageError> {
-                self.inner.begin_write_owned(g)
-            }
-            fn lock_map_read(&self) -> Self::MapReadGuard {
-                self.inner.lock_map_read()
-            }
-            fn lock_map_write(&self) -> Self::MapWriteGuard<'_> {
-                self.inner.lock_map_write()
+            fn begin_write(&self) -> std::result::Result<Self::RwTxn, StorageError> {
+                self.inner.begin_write()
             }
             fn open_subdb_ro(
                 &self,
@@ -7828,41 +7497,14 @@ mod projected_read_tests {
             ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
                 self.inner.open_subdb_ro(&txn.inner, name, flags)
             }
-            fn sync(&self, g: &Self::MapReadGuard) -> std::result::Result<(), StorageError> {
-                self.inner.sync(g)
-            }
-            fn sync_under_write(&self, g: &Self::MapWriteGuard<'_>) -> std::result::Result<(), StorageError> {
-                self.inner.sync_under_write(g)
-            }
-            fn prepare_durable_pin<'a>(
-                &'a self,
-                g: &'a Self::MapReadGuard,
-            ) -> std::result::Result<Self::DurablePinToken<'a>, StorageError> {
-                self.inner.prepare_durable_pin(g)
-            }
-            fn prepare_durable_pin_under_write<'a>(
-                &'a self,
-                g: &'a Self::MapWriteGuard<'_>,
-            ) -> std::result::Result<Self::DurablePinToken<'a>, StorageError> {
-                self.inner.prepare_durable_pin_under_write(g)
-            }
-            fn pin_txnid(token: &Self::DurablePinToken<'_>) -> u64 {
-                SimKvStore::pin_txnid(token)
-            }
-            fn install_durable_pin<'a>(&'a self, token: Self::DurablePinToken<'a>) {
-                self.inner.install_durable_pin(token);
+            fn sync(&self) -> std::result::Result<(), StorageError> {
+                self.inner.sync()
             }
             fn lock_scope_id(&self) -> LockScopeId {
                 self.inner.lock_scope_id()
             }
             fn last_txnid(&self) -> std::result::Result<u64, StorageError> {
                 self.inner.last_txnid()
-            }
-            fn roots_sha256(&self) -> std::result::Result<[u8; 32], StorageError> {
-                self.inner.roots_sha256()
-            }
-            fn map_size(&self) -> usize {
-                self.inner.map_size()
             }
             fn page_size(&self) -> usize {
                 self.inner.page_size()
@@ -7871,16 +7513,12 @@ mod projected_read_tests {
 
         let meta_gets = Arc::new(AtomicUsize::new(0));
         let watched_db = Arc::new(std::sync::Mutex::new(None));
-        let store = NativeMetaSpyStore {
+        let store = MetaSpyStore {
             inner: SimKvStore::new(SimKvConfig::default()),
             meta_gets: Arc::clone(&meta_gets),
             watched_db: Arc::clone(&watched_db),
         };
-        let vfs = SimVfs::new(BootId([0x7b; 16]));
-        let clock = SimClock::new(1_000);
-        let (eng, _) =
-            Engine::open(store, vfs, clock, std::path::PathBuf::from("/sim-verified-seq"), DurabilityMode::Unsafe)
-                .unwrap();
+        let eng = Engine::open(store, SimClock::new(1_000)).unwrap();
         let mut raw = RawSchema::default();
         raw.types.insert("Doc".into(), RawType::default());
         eng.set_schema(&raw).unwrap();
@@ -7906,11 +7544,7 @@ mod projected_read_tests {
     #[test]
     fn engine_counters_and_relation_readers() {
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x7c; 16]));
-        let clock = SimClock::new(1_000);
-        let (eng, _) =
-            Engine::open(store, vfs, clock, std::path::PathBuf::from("/sim-counters-rels"), DurabilityMode::Unsafe)
-                .unwrap();
+        let eng = Engine::open(store, SimClock::new(1_000)).unwrap();
         let mut raw = RawSchema::default();
         raw.types.insert("Node".into(), RawType::default());
         raw.relations.insert(
@@ -7949,14 +7583,7 @@ mod projected_read_tests {
     #[test]
     fn stage1c2_commit_log_prev_seq_chain_trash_flags_preservation_and_unlink_archived_rel() {
         let store = SimKvStore::new(SimKvConfig::default());
-        let (eng, _) = Engine::open(
-            store,
-            SimVfs::new(BootId([0x99; 16])),
-            SimClock::new(1_000),
-            std::path::PathBuf::from("/sim-stage1c2"),
-            DurabilityMode::Unsafe,
-        )
-        .unwrap();
+        let eng = Engine::open(store, SimClock::new(1_000)).unwrap();
         let mut raw = RawSchema::default();
         raw.types.insert(
             "Doc".into(),
@@ -8143,7 +7770,7 @@ mod projected_read_tests {
         let base_prev = tip - 2;
         for bad_seq in [base_prev, base_prev - 1] {
             eng.run_maintenance_write(|txn, _sc, dbs| {
-                let write_entry = |txn: &mut GatedWriteTxn<'_, _, _>, key_seq: u64, seq: u64, prev_seq: u64| {
+                let write_entry = |txn: &mut <SimKvStore as KvStore>::RwTxn, key_seq: u64, seq: u64, prev_seq: u64| {
                     let mut k = [0u8; 9];
                     k[0] = TAG_COMMIT_SUMMARY;
                     k[1..9].copy_from_slice(&key_seq.to_be_bytes());
@@ -8187,14 +7814,7 @@ mod projected_read_tests {
 
         // 4. Verify `restore_loaded_entities` (`TrashTransition::Create` / `StampUnchanged`) in `--lib` tests.
         let store2 = SimKvStore::new(SimKvConfig::default());
-        let (eng2, _) = Engine::open(
-            store2,
-            SimVfs::new(BootId([0x9A; 16])),
-            SimClock::new(2_000),
-            std::path::PathBuf::from("/sim-stage1c2-restore"),
-            DurabilityMode::Unsafe,
-        )
-        .unwrap();
+        let eng2 = Engine::open(store2, SimClock::new(2_000)).unwrap();
         eng2.set_schema(&raw).unwrap();
         eng2.restore_loaded_entities(
             &[
@@ -8234,17 +7854,9 @@ mod projected_read_tests {
 
     #[test]
     fn stage1c2b_primary_integrity_bounds_and_restore_loaded_constraints() {
-        let open_sim = |path: &str| {
+        let open_sim = |_path: &str| {
             let store = SimKvStore::new(SimKvConfig::default());
-            Engine::open(
-                store,
-                SimVfs::new(BootId([0xC1; 16])),
-                SimClock::new(1_000),
-                std::path::PathBuf::from(path),
-                DurabilityMode::Unsafe,
-            )
-            .unwrap()
-            .0
+            Engine::open(store, SimClock::new(1_000)).unwrap()
         };
 
         // 1. H6: `check_primary_integrity` detects dangling `EntityRef`, bad key lens, and HWM regressions,
@@ -8678,10 +8290,7 @@ mod projected_read_tests {
     #[test]
     fn stage2a_named_index_trees_and_orphaned_staging_tree_reclaim_on_reopen() {
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x2A; 16]));
-        let dir = Path::new("/sim-stage2a-staging");
-        let (eng, _) =
-            Engine::open(store.clone(), vfs.clone(), SimClock::new(1_000), dir, DurabilityMode::Unsafe).unwrap();
+        let eng = Engine::open(store.clone(), SimClock::new(1_000)).unwrap();
 
         let schema: RawSchema = serde_json::from_value(serde_json::json!({
             "types": {
@@ -8723,7 +8332,7 @@ mod projected_read_tests {
         //    is populated and registered in `META_STAGING_TREES_KEY`, then the engine closes.
         let orphan_name = index_tree_name(idx.id, 2);
         {
-            let mut txn = eng.gate().begin_write().unwrap();
+            let mut txn = eng.store().begin_write().unwrap();
             let orphan_db = txn.open_subdb(&orphan_name, DbFlags::DEFAULT).unwrap();
             txn.put(orphan_db, b"partial", b"garbage").unwrap();
             write_staging_trees(&mut txn, &eng.dbs(), std::slice::from_ref(&orphan_name)).unwrap();
@@ -8733,16 +8342,9 @@ mod projected_read_tests {
 
         // 3. Read-only reopen must succeed WITHOUT mutating or failing when orphaned staging trees exist.
         {
-            let (eng_ro, _) = Engine::open_with_options(
-                store.clone(),
-                vfs.clone(),
-                SimClock::new(2_000),
-                dir,
-                DurabilityMode::Unsafe,
-                Arc::new(NoopProjectionSink),
-                true,
-            )
-            .unwrap();
+            let eng_ro =
+                Engine::open_with_options(store.clone(), SimClock::new(2_000), Arc::new(NoopProjectionSink), true)
+                    .unwrap();
             let (ro, _) = eng_ro.begin_read_pinned().unwrap();
             assert!(ro.open_subdb_existing(&orphan_name, DbFlags::DEFAULT).unwrap().is_some());
             assert_eq!(read_staging_trees(&ro, &eng_ro.dbs()).unwrap(), vec![orphan_name.clone()]);
@@ -8750,8 +8352,7 @@ mod projected_read_tests {
 
         // 4. Writable reopen MUST automatically drop the orphaned staging tree and clear `META_STAGING_TREES_KEY`,
         //    leaving the active generation (`idx/<id>/1`) intact!
-        let (eng_rw, _) =
-            Engine::open(store.clone(), vfs.clone(), SimClock::new(3_000), dir, DurabilityMode::Unsafe).unwrap();
+        let eng_rw = Engine::open(store.clone(), SimClock::new(3_000)).unwrap();
         {
             let (ro, _) = eng_rw.begin_read_pinned().unwrap();
             assert!(
@@ -8783,117 +8384,8 @@ mod projected_read_tests {
 
     #[test]
     fn stage2a_chunked_swap_cleanup_and_concurrent_reclaim_regression() {
-        /// Thin `SimKvStore` wrapper returning `has_native_durability() == true` so unit tests in
-        /// `elmdb-engine --lib` directly exercise the multi-chunk `swap_index_tree_chunked` path.
-        #[derive(Clone)]
-        struct NativeSimStore(SimKvStore);
-
-        impl elmdb_storage::KvStore for NativeSimStore {
-            type RoTxn<'a> = <SimKvStore as elmdb_storage::KvStore>::RoTxn<'a>;
-            type DirectRoTxn<'a> = <SimKvStore as elmdb_storage::KvStore>::DirectRoTxn<'a>;
-            type RwTxn<'a> = <SimKvStore as elmdb_storage::KvStore>::RwTxn<'a>;
-            type OwnedRwTxn = <SimKvStore as elmdb_storage::KvStore>::OwnedRwTxn;
-            type MapReadGuard = <SimKvStore as elmdb_storage::KvStore>::MapReadGuard;
-            type MapWriteGuard<'a> = <SimKvStore as elmdb_storage::KvStore>::MapWriteGuard<'a>;
-            type DurablePinToken<'a> = <SimKvStore as elmdb_storage::KvStore>::DurablePinToken<'a>;
-
-            fn has_native_durability(&self) -> bool {
-                true
-            }
-            fn lock_map_read(&self) -> Self::MapReadGuard {
-                self.0.lock_map_read()
-            }
-            fn lock_map_write(&self) -> Self::MapWriteGuard<'_> {
-                self.0.lock_map_write()
-            }
-            fn prepare_durable_pin<'a>(
-                &'a self,
-                g: &'a Self::MapReadGuard,
-            ) -> std::result::Result<Self::DurablePinToken<'a>, StorageError> {
-                self.0.prepare_durable_pin(g)
-            }
-            fn prepare_durable_pin_under_write<'a>(
-                &'a self,
-                g: &'a Self::MapWriteGuard<'_>,
-            ) -> std::result::Result<Self::DurablePinToken<'a>, StorageError> {
-                self.0.prepare_durable_pin_under_write(g)
-            }
-            fn pin_txnid(t: &Self::DurablePinToken<'_>) -> u64 {
-                SimKvStore::pin_txnid(t)
-            }
-            fn install_durable_pin(&self, t: Self::DurablePinToken<'_>) {
-                self.0.install_durable_pin(t)
-            }
-            fn lock_scope_id(&self) -> elmdb_storage::LockScopeId {
-                self.0.lock_scope_id()
-            }
-            fn begin_read(&self) -> std::result::Result<Self::RoTxn<'_>, StorageError> {
-                self.0.begin_read()
-            }
-            fn with_read<R, E, F>(&self, f: F) -> std::result::Result<R, E>
-            where
-                E: From<StorageError>,
-                F: for<'a> FnOnce(&Self::DirectRoTxn<'a>) -> std::result::Result<R, E>,
-            {
-                self.0.with_read(f)
-            }
-            fn open_subdb_ro(
-                &self,
-                txn: &Self::RoTxn<'_>,
-                name: &str,
-                flags: DbFlags,
-            ) -> std::result::Result<Option<SubDbHandle>, StorageError> {
-                self.0.open_subdb_ro(txn, name, flags)
-            }
-            fn begin_write(&self, guard: Self::MapReadGuard) -> std::result::Result<Self::RwTxn<'_>, StorageError> {
-                self.0.begin_write(guard)
-            }
-            fn begin_write_owned(
-                &self,
-                guard: Self::MapReadGuard,
-            ) -> std::result::Result<Self::OwnedRwTxn, StorageError> {
-                self.0.begin_write_owned(guard)
-            }
-            fn sync(&self, g: &Self::MapReadGuard) -> std::result::Result<(), StorageError> {
-                self.0.sync(g)
-            }
-            fn sync_under_write(&self, g: &Self::MapWriteGuard<'_>) -> std::result::Result<(), StorageError> {
-                self.0.sync_under_write(g)
-            }
-            fn grow_map_locked(
-                &self,
-                g: &Self::MapWriteGuard<'_>,
-                min: Option<usize>,
-                ro: bool,
-            ) -> std::result::Result<usize, StorageError> {
-                self.0.grow_map_locked(g, min, ro)
-            }
-            fn adopt_resized_map_locked(
-                &self,
-                g: &Self::MapWriteGuard<'_>,
-                ro: bool,
-            ) -> std::result::Result<usize, StorageError> {
-                self.0.adopt_resized_map_locked(g, ro)
-            }
-            fn last_txnid(&self) -> std::result::Result<u64, StorageError> {
-                self.0.last_txnid()
-            }
-            fn roots_sha256(&self) -> std::result::Result<[u8; 32], StorageError> {
-                self.0.roots_sha256()
-            }
-            fn map_size(&self) -> usize {
-                self.0.map_size()
-            }
-            fn page_size(&self) -> usize {
-                self.0.page_size()
-            }
-        }
-
-        let store = NativeSimStore(SimKvStore::default());
-        let vfs = SimVfs::new(BootId([0x44; 16]));
-        let dir = Path::new("/stage2a-chunked-swap");
-        let (eng, _) =
-            Engine::open(store.clone(), vfs.clone(), SimClock::new(1_000), dir, DurabilityMode::Unsafe).unwrap();
+        let store = SimKvStore::default();
+        let eng = Engine::open(store.clone(), SimClock::new(1_000)).unwrap();
         let raw: RawSchema = serde_json::from_value(serde_json::json!({
             "types": {
                 "Note": {
@@ -9067,7 +8559,7 @@ mod projected_read_tests {
             // Directly test `reclaim_staging_trees` spares live gen 3 while dropping an orphan!
             let live_name = index_tree_name(idx_id, 3);
             let orphan_name = "idx/777/0".to_string();
-            let mut txn = eng.gate().begin_write().unwrap();
+            let mut txn = eng.store().begin_write().unwrap();
             let o = txn.open_subdb(&orphan_name, DbFlags::DEFAULT).unwrap();
             txn.put(o, b"o", b"1").unwrap();
             write_staging_trees(&mut txn, &eng.dbs(), &[live_name.clone(), orphan_name.clone()]).unwrap();

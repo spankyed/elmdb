@@ -21,11 +21,10 @@ fn kv_store_actor_crud_cursors_savepoints_sorted_load_and_exit_sync() {
     let store = HardwoodKvStore::open_with_feed_cap(dir.path(), false, Some(2)).expect("open rw");
     assert!(store.was_fresh());
     assert!(!store.is_read_only());
-    assert!(store.has_native_durability());
 
     // Eager write (`begin_write`): KvMut + KvWrite methods, integer keys, savepoints, delete_range.
     let (str_db, int_db) = {
-        let mut tx = store.begin_write(()).expect("begin_write");
+        let mut tx = store.begin_write().expect("begin_write");
         let str_db = KvMut::open_subdb(&mut tx, "items", DbFlags::DEFAULT).expect("open str");
         let int_db = KvMut::open_subdb(&mut tx, "nums", DbFlags::INTEGER_KEY).expect("open int");
         assert!(!tx.is_integer_key(str_db).expect("is_int str"));
@@ -71,7 +70,7 @@ fn kv_store_actor_crud_cursors_savepoints_sorted_load_and_exit_sync() {
         tx.replace_subdb_sorted(int_db, &mut sorted).expect("replace_subdb_sorted");
         assert_eq!(tx.entries(int_db).expect("int entries after sorted"), 3);
 
-        let (receipt, ()) = tx.commit_raw().expect("commit_raw");
+        let receipt = tx.commit().expect("commit");
         assert!(receipt.txnid > 0);
         (str_db, int_db)
     };
@@ -103,7 +102,7 @@ fn kv_store_actor_crud_cursors_savepoints_sorted_load_and_exit_sync() {
     let tip = store.committed().expect("committed");
     store.sync_at_exit(Duration::from_secs(2)).expect("sync_at_exit");
     assert_eq!(store.durable(tip).expect("durable"), Durability::Durable);
-    assert!(!store.has_unsynced_commits_native().expect("has_unsynced"));
+    assert!(!store.has_unsynced_commits().expect("has_unsynced"));
 
     let (wtx, wrx) = std::sync::mpsc::channel();
     store.wait_durable_async(
@@ -121,11 +120,11 @@ fn kv_store_actor_crud_cursors_savepoints_sorted_load_and_exit_sync() {
 
     // Truncate in a maintenance write.
     {
-        let mut tx = store.begin_write(()).expect("begin_write truncate");
+        let mut tx = store.begin_write().expect("begin_write truncate");
         tx.mark_maintains().expect("mark_maintains");
         KvMut::truncate(&mut tx, str_db).expect("truncate");
         assert_eq!(tx.entries(str_db).expect("entries after truncate"), 0);
-        tx.commit_raw().expect("commit truncate");
+        tx.commit().expect("commit truncate");
     }
     store.close();
 }
@@ -137,7 +136,7 @@ fn kv_store_actor_lazy_unit_precedence_poisoning_feed_prune_and_wake() {
     let store_b = HardwoodKvStore::open(dir.path(), false).expect("open b");
 
     let items_db = {
-        let mut tx = store_a.begin_write(()).expect("seed");
+        let mut tx = store_a.begin_write().expect("seed");
         let db = KvMut::open_subdb(&mut tx, "items", DbFlags::DEFAULT).expect("open items");
         KvMut::put(&mut tx, db, b"k1", b"v1").expect("put k1");
         let cseq = u64_to_seq(tx.commit_seq_override().expect("cseq"));
@@ -146,21 +145,21 @@ fn kv_store_actor_lazy_unit_precedence_poisoning_feed_prune_and_wake() {
             vec![FeedDeltaEntry { entity_id: "e1".into(), type_name: "Note".into(), destroyed: false }],
         )
         .expect("write feed 1");
-        tx.commit_raw().expect("commit seed");
+        tx.commit().expect("commit seed");
         db
     };
 
     // Write a second feed entry and verify `prune_unretained_feed_maint(Some(0))` actually prunes
     // unpinned feed rows (killing `Ok(None)` mutants on `prune_unretained_feed_maint`).
     let second_seq = {
-        let mut tx = store_a.begin_write(()).expect("seed 2");
+        let mut tx = store_a.begin_write().expect("seed 2");
         let cseq = u64_to_seq(tx.commit_seq_override().expect("cseq2"));
         tx.write_feed_entries_in_tx(
             cseq,
             vec![FeedDeltaEntry { entity_id: "e2".into(), type_name: "Note".into(), destroyed: false }],
         )
         .expect("write feed 2");
-        tx.commit_raw().expect("commit 2");
+        tx.commit().expect("commit 2");
         cseq
     };
     let before_page = store_a.changed_since(&["Note"], &ChangedPosition::at(Seq::NONE), 10).expect("changed_since");
@@ -173,7 +172,7 @@ fn kv_store_actor_lazy_unit_precedence_poisoning_feed_prune_and_wake() {
 
     // Lazy unit (`begin_write_owned`): savepoint before upgrade, normal conflict -> WRITE_CONFLICT + sticky poison.
     {
-        let mut unit = store_a.begin_write_owned(()).expect("begin lazy unit");
+        let mut unit = store_a.begin_lazy_write().expect("begin lazy unit");
         assert!(unit.commit_seq_override().is_none());
         assert_eq!(unit.savepoint_depth(), 0);
         let sp = unit.begin_savepoint().expect("sp before write");
@@ -185,22 +184,22 @@ fn kv_store_actor_lazy_unit_precedence_poisoning_feed_prune_and_wake() {
 
         // Concurrent external commit on `k1` from `store_b` (no replacement).
         {
-            let mut other = store_b.begin_write(()).expect("other write");
+            let mut other = store_b.begin_write().expect("other write");
             let other_db = KvMut::open_subdb(&mut other, "items", DbFlags::DEFAULT).expect("other open");
             KvMut::put(&mut other, other_db, b"k1", b"v2").expect("other put");
-            other.commit_raw().expect("other commit");
+            other.commit().expect("other commit");
         }
 
         // First write in `unit` must fail with `WriteConflict` and poison the unit.
         assert!(matches!(unit.ensure_write_upgraded(), Err(StorageError::WriteConflict(_))));
         assert!(matches!(unit.unit_poison_error(), Some(StorageError::WriteConflict(_))));
-        assert!(matches!(unit.commit_raw(), Err(StorageError::WriteConflict(_))));
+        assert!(matches!(unit.commit(), Err(StorageError::WriteConflict(_))));
     }
 
     // Lazy unit + concurrent `reset()` from `store_b`: must surface `DataReplaced` (not `WriteConflict`)
     // and stay poisoned through subsequent writes and `unit_poison_error()`.
     {
-        let mut unit = store_a.begin_write_owned(()).expect("begin lazy unit 2");
+        let mut unit = store_a.begin_lazy_write().expect("begin lazy unit 2");
         assert_eq!(unit.get(items_db, b"k1").expect("read k1 v2").as_deref(), Some(b"v2".as_slice()));
         let reset_rc = store_b.reset().expect("store_b reset");
         assert!(reset_rc.replacement_epoch >= 1);
@@ -224,7 +223,7 @@ fn kv_store_actor_lazy_unit_precedence_poisoning_feed_prune_and_wake() {
         .expect("on_found_elsewhere");
 
     {
-        let mut unit = store_a.begin_write_owned(()).expect("lazy cursor unit");
+        let mut unit = store_a.begin_lazy_write().expect("lazy cursor unit");
         let cur_val = unit
             .advance_cursor_in_tx(
                 "proj",
@@ -238,7 +237,7 @@ fn kv_store_actor_lazy_unit_precedence_poisoning_feed_prune_and_wake() {
             .expect("advance cursor");
         assert_eq!(cur_val.rev, 1);
         assert!(unit.read_cursor_in_tx("proj").expect("read cursor in tx").is_some());
-        let (rc, ()) = unit.commit_raw().expect("commit cursor unit");
+        let rc = unit.commit().expect("commit cursor unit");
         assert!(rc.txnid > 0);
     }
     assert!(store_a.read_cursor("proj").expect("read cursor").is_some());
@@ -248,10 +247,10 @@ fn kv_store_actor_lazy_unit_precedence_poisoning_feed_prune_and_wake() {
     // External commit on `store_b` triggers `changed_elsewhere` / `poll_external_changes`.
     let head_before = store_a.committed().expect("head before");
     {
-        let mut tx = store_b.begin_write(()).expect("b write");
+        let mut tx = store_b.begin_write().expect("b write");
         let db = KvMut::open_subdb(&mut tx, "items", DbFlags::DEFAULT).expect("open");
         KvMut::put(&mut tx, db, b"ext", b"1").expect("put ext");
-        tx.commit_raw().expect("commit ext");
+        tx.commit().expect("commit ext");
     }
     let poll = store_a.poll_external_changes().expect("poll external");
     assert!(
@@ -262,9 +261,8 @@ fn kv_store_actor_lazy_unit_precedence_poisoning_feed_prune_and_wake() {
     assert!(store_a.changes(head_before).expect("changes").is_some());
     assert!(store_a.off_found_elsewhere(sub_id));
 
-    // Backup, KvStore trait helpers (`Debug`, `open_subdb_ro`, `pin_txnid`, `prepare_durable_pin*`,
-    // `sync_under_write`, `roots_sha256`, `map_size`, `page_size`, `copy_compacted`, `KvWrite::truncate`,
-    // `KvMut::delete_range`), & clear.
+    // Backup, KvStore trait helpers (`Debug`, `open_subdb_ro`, `sync`, `map_size`, `page_size`,
+    // `copy_compacted`, `KvMut::truncate`, `KvMut::delete_range`), & clear.
     {
         assert!(format!("{store_a:?}").contains("HardwoodKvStore"));
         let ro = store_a.begin_read().expect("begin_read");
@@ -272,11 +270,11 @@ fn kv_store_actor_lazy_unit_precedence_poisoning_feed_prune_and_wake() {
         drop(ro);
 
         let unsynced_seq = {
-            let mut tx = store_a.begin_write(()).expect("begin_write sync_under_write");
-            let tmp_db = KvWrite::open_subdb(&mut tx, "tmp_ops", DbFlags::DEFAULT).expect("open tmp_ops");
-            KvWrite::put(&mut tx, tmp_db, b"a", b"1").expect("put a");
-            KvWrite::put(&mut tx, tmp_db, b"b", b"2").expect("put b");
-            KvWrite::put(&mut tx, tmp_db, b"c", b"3").expect("put c");
+            let mut tx = store_a.begin_write().expect("begin_write sync");
+            let tmp_db = KvMut::open_subdb(&mut tx, "tmp_ops", DbFlags::DEFAULT).expect("open tmp_ops");
+            KvMut::put(&mut tx, tmp_db, b"a", b"1").expect("put a");
+            KvMut::put(&mut tx, tmp_db, b"b", b"2").expect("put b");
+            KvMut::put(&mut tx, tmp_db, b"c", b"3").expect("put c");
             let deleted = KvMut::delete_range(
                 &mut tx,
                 tmp_db,
@@ -286,22 +284,14 @@ fn kv_store_actor_lazy_unit_precedence_poisoning_feed_prune_and_wake() {
             .expect("delete_range");
             assert_eq!(deleted, 2);
             assert_eq!(tx.entries(tmp_db).expect("entries after delete_range"), 1);
-            KvWrite::truncate(&mut tx, tmp_db).expect("KvWrite::truncate");
-            assert_eq!(tx.entries(tmp_db).expect("entries after KvWrite::truncate"), 0);
-            let (rc, _) = tx.commit_raw().expect("commit tmp_ops");
+            KvMut::truncate(&mut tx, tmp_db).expect("KvMut::truncate");
+            assert_eq!(tx.entries(tmp_db).expect("entries after KvMut::truncate"), 0);
+            let rc = tx.commit().expect("commit tmp_ops");
             u64_to_seq(rc.txnid)
         };
-        assert_eq!(store_a.durable(unsynced_seq).expect("durable before sync_under_write"), Durability::NotYet);
-        store_a.lock_map_write();
-        store_a.sync_under_write(&()).expect("sync_under_write");
-        assert_eq!(store_a.durable(unsynced_seq).expect("durable after sync_under_write"), Durability::Durable);
-        let w_tok = store_a.prepare_durable_pin_under_write(&()).expect("prepare_durable_pin_under_write");
-        assert!(HardwoodKvStore::pin_txnid(&w_tok) > 1);
-        store_a.lock_map_read();
-        let r_tok = store_a.prepare_durable_pin(&()).expect("prepare_durable_pin");
-        assert_eq!(HardwoodKvStore::pin_txnid(&r_tok), HardwoodKvStore::pin_txnid(&w_tok));
-        assert_eq!(HardwoodKvStore::pin_txnid(&42u64), 42);
-        assert_eq!(store_a.roots_sha256().expect("roots_sha256"), [0u8; 32]);
+        assert_eq!(store_a.durable(unsynced_seq).expect("durable before sync"), Durability::NotYet);
+        store_a.sync().expect("sync");
+        assert_eq!(store_a.durable(unsynced_seq).expect("durable after sync"), Durability::Durable);
         assert!(store_a.map_size() >= 4096);
         assert_eq!(store_a.page_size(), 4096);
     }

@@ -1118,19 +1118,12 @@ mod phase2_optimizer_tests {
         use elmdb_engine::catalog::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
         use elmdb_engine::{Engine, EntityKey};
         use elmdb_projections::state::{BuildState, write_build_state};
-        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::{BootId, DbFlags, DurabilityMode, LockScopeId};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+        use elmdb_storage::{DbFlags, KvMut, LockScopeId};
         use std::collections::BTreeMap;
 
         let store = SimKvStore::new(SimKvConfig::default());
-        let (eng, _) = Engine::open(
-            store,
-            SimVfs::new(BootId([0x67; 16])),
-            SimClock::new(1_000),
-            std::path::PathBuf::from("/sim-opt-mutants"),
-            DurabilityMode::Unsafe,
-        )
-        .unwrap();
+        let eng = Engine::open(store, SimClock::new(1_000)).unwrap();
 
         let mut raw = RawSchema::default();
         let mut fields = BTreeMap::new();

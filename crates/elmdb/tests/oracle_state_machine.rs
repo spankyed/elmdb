@@ -23,8 +23,8 @@ use elmdb::protocol::{
     QueryAnswerBody, QueryFilter, QueryScore, QuerySource, QuerySpec, QueryStep, QueryTerminal, Schema,
 };
 use elmdb::{
-    BuildPolicy, CanonicalValue, CommitReturnFlags, Database, DurabilityMode, EdgeDir, EntityTarget, Error, ErrorCode,
-    ExecBudgets, OpenOptions, TransactOptions, TypeMask, WireOp, encode_batch,
+    BuildPolicy, CanonicalValue, CommitReturnFlags, Database, EdgeDir, EntityTarget, Error, ErrorCode, ExecBudgets,
+    OpenOptions, TransactOptions, TypeMask, WireOp, encode_batch,
 };
 use proptest::prelude::*;
 use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
@@ -679,12 +679,7 @@ impl StateMachineTest for OracleSut {
         let db = Arc::new(
             Database::open(
                 dir.path(),
-                OpenOptions {
-                    durability: DurabilityMode::Grouped,
-                    build_policy: BuildPolicy::EagerInSchemaChange,
-                    map_size: Some(8 * 1024 * 1024),
-                    ..Default::default()
-                },
+                OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
             )
             .unwrap(),
         );
@@ -1176,11 +1171,7 @@ impl StateMachineTest for OracleSut {
                 elmdb::dump::load(&dump_file, &loaded_dir).unwrap();
                 let loaded = Database::open(
                     &loaded_dir,
-                    OpenOptions {
-                        durability: DurabilityMode::Grouped,
-                        build_policy: BuildPolicy::EagerInSchemaChange,
-                        ..Default::default()
-                    },
+                    OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
                 )
                 .unwrap();
                 assert!(loaded.check(None).unwrap().clean);
@@ -1427,12 +1418,7 @@ fn approximate_indexes_match_rebuild_and_recall_bounds() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(
         dir.path(),
-        OpenOptions {
-            durability: DurabilityMode::Grouped,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            map_size: Some(16 * 1024 * 1024),
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .unwrap();
     db.set_schema(&approx_schema()).unwrap();

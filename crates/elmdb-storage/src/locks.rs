@@ -1,11 +1,9 @@
-//! Strictly ordered 5-domain non-recursive lock hierarchy and concurrency-modelable sync primitives:
+//! Strictly ordered 3-domain non-recursive lock hierarchy and concurrency-modelable sync primitives:
 //!
 //! ```text
 //! L1: SchemaEpochLock (RwLock — read-mostly; NEVER held during index drops or builds)
-//! L2: MapGate         (RwLock — only write-locked on Windows growth or >16 GiB Unix overflow)
-//! L3: WriterLock      (Mutex  — serializes LMDB write transactions + DurabilityGate)
-//! L4: DbiPublishGate  (RwLock — serializes rare LMDB `me_numdbs`/`me_dbflags` publication vs `begin_read`/`copy_compacted`)
-//! L5: MetaLock        (Mutex/RwLock — short O(us) critical sections; NEVER held across I/O or queries)
+//! L2: WriterLock      (Mutex  — serializes write transactions and enforces L1 -> L2 -> L3 order)
+//! L3: MetaLock        (Mutex/RwLock — short O(us) critical sections; NEVER held across I/O or queries)
 //! ```
 //!
 //! In debug/test builds (and always under `--cfg loom` / `--cfg shuttle`), every acquisition asserts
@@ -25,10 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 #[cfg(not(any(loom, shuttle)))]
-use parking_lot::{
-    ArcMutexGuard, ArcRwLockReadGuard, Mutex, MutexGuard, RawMutex, RawRwLock, RwLock, RwLockReadGuard,
-    RwLockWriteGuard,
-};
+use parking_lot::{ArcMutexGuard, Mutex, MutexGuard, RawMutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// Switchable synchronization primitives (`std`/`parking_lot` in normal builds, Loom under `--cfg loom`,
 /// Shuttle under `--cfg shuttle`).
@@ -91,10 +86,8 @@ impl LockScopeId {
 #[repr(u8)]
 pub enum LockDomain {
     SchemaEpoch = 1,
-    MapGate = 2,
-    Writer = 3,
-    DbiPublish = 4,
-    Meta = 5,
+    Writer = 2,
+    Meta = 3,
 }
 
 impl LockDomain {
@@ -310,70 +303,6 @@ impl<T> SchemaEpochLock<T> {
     }
 }
 
-/// Owned `'static` (but `!Send`) read guard for a domain-checked `RwLock`.
-pub struct OrderedArcReadGuard<T> {
-    #[cfg(not(any(loom, shuttle)))]
-    guard: ArcRwLockReadGuard<RawRwLock, T>,
-    #[cfg(any(loom, shuttle))]
-    guard: ModelRwReadGuard<T>,
-    _token: DomainToken,
-}
-
-impl<T> Deref for OrderedArcReadGuard<T> {
-    type Target = T;
-    fn deref(&self) -> &Self::Target {
-        &self.guard
-    }
-}
-
-/// L2: Non-recursive gate guarding LMDB map growth.
-#[derive(Debug, Default)]
-pub struct MapGate<T> {
-    #[cfg(not(any(loom, shuttle)))]
-    lock: Arc<RwLock<T>>,
-    #[cfg(any(loom, shuttle))]
-    lock: ModelRwLock<T>,
-    scope: LockScopeId,
-}
-
-impl<T> MapGate<T> {
-    pub fn new(value: T) -> Self {
-        Self::new_in_scope(LockScopeId::DEFAULT, value)
-    }
-
-    pub fn new_in_scope(scope: LockScopeId, value: T) -> Self {
-        #[cfg(not(any(loom, shuttle)))]
-        let lock = Arc::new(RwLock::new(value));
-        #[cfg(any(loom, shuttle))]
-        let lock = ModelRwLock::new(value);
-        Self { lock, scope }
-    }
-
-    pub fn read(&self) -> OrderedReadGuard<'_, T> {
-        let token = DomainToken::enter(self.scope, LockDomain::MapGate);
-        #[cfg(not(any(loom, shuttle)))]
-        return OrderedReadGuard { guard: self.lock.read(), _token: token };
-        #[cfg(any(loom, shuttle))]
-        OrderedReadGuard { guard: self.lock.read_owned(), _marker: PhantomData, _token: token }
-    }
-
-    pub fn read_arc(&self) -> OrderedArcReadGuard<T> {
-        let token = DomainToken::enter(self.scope, LockDomain::MapGate);
-        #[cfg(not(any(loom, shuttle)))]
-        return OrderedArcReadGuard { guard: self.lock.read_arc(), _token: token };
-        #[cfg(any(loom, shuttle))]
-        OrderedArcReadGuard { guard: self.lock.read_owned(), _token: token }
-    }
-
-    pub fn write(&self) -> OrderedWriteGuard<'_, T> {
-        let token = DomainToken::enter(self.scope, LockDomain::MapGate);
-        #[cfg(not(any(loom, shuttle)))]
-        return OrderedWriteGuard { guard: self.lock.write(), _token: token };
-        #[cfg(any(loom, shuttle))]
-        OrderedWriteGuard { guard: self.lock.write_owned(), _marker: PhantomData, _token: token }
-    }
-}
-
 /// Owned `'static` (but `!Send`) guard for a domain-checked `Mutex`.
 pub struct OrderedArcMutexGuard<T> {
     #[cfg(not(any(loom, shuttle)))]
@@ -436,92 +365,7 @@ impl<T> WriterLock<T> {
     }
 }
 
-/// Exclusive write guard for `DbiPublishGate`: holds `copy_lock.write()` then `pub_lock.write()`
-/// so a writer waiting on a long `copy_compacted` backup never blocks `LmdbRoTxn::begin()`!
-pub struct DbiPublishWriteGuard<'a> {
-    #[cfg(not(any(loom, shuttle)))]
-    _pub_guard: RwLockWriteGuard<'a, ()>,
-    #[cfg(not(any(loom, shuttle)))]
-    _copy_guard: RwLockWriteGuard<'a, ()>,
-    #[cfg(any(loom, shuttle))]
-    _pub_guard: ModelRwWriteGuard<()>,
-    #[cfg(any(loom, shuttle))]
-    _copy_guard: ModelRwWriteGuard<()>,
-    #[cfg(any(loom, shuttle))]
-    _marker: PhantomData<&'a ()>,
-    _token: DomainToken,
-}
-
-/// L4: Dual-lane barrier serializing rare LMDB `env->me_numdbs`/`env->me_dbflags` publication
-/// (`commit_raw` when opening new sub-DBs and `ensure_subdbs_open`) against BOTH short-lived
-/// `mdb_txn_begin(RDONLY)` (`read_txn`) and long-running `mdb_env_copy2` (`read_copy`).
-///
-/// Writers acquire `copy_lock.write()` BEFORE `pub_lock.write()`, so a writer waiting on a
-/// streaming backup never parks on `pub_lock` and therefore **never stalls concurrent readers**,
-/// while staying separate from L5 `MetaRwLock` (`DbiCache`) so routine writes and `lookup_flags`
-/// never contend with backups either.
-#[derive(Debug, Default)]
-pub struct DbiPublishGate {
-    #[cfg(not(any(loom, shuttle)))]
-    copy_lock: RwLock<()>,
-    #[cfg(not(any(loom, shuttle)))]
-    pub_lock: RwLock<()>,
-    #[cfg(any(loom, shuttle))]
-    copy_lock: ModelRwLock<()>,
-    #[cfg(any(loom, shuttle))]
-    pub_lock: ModelRwLock<()>,
-    scope: LockScopeId,
-}
-
-impl DbiPublishGate {
-    pub fn new() -> Self {
-        Self::new_in_scope(LockScopeId::DEFAULT)
-    }
-
-    pub fn new_in_scope(scope: LockScopeId) -> Self {
-        #[cfg(not(any(loom, shuttle)))]
-        return Self { copy_lock: RwLock::new(()), pub_lock: RwLock::new(()), scope };
-        #[cfg(any(loom, shuttle))]
-        Self { copy_lock: ModelRwLock::new(()), pub_lock: ModelRwLock::new(()), scope }
-    }
-
-    /// Short-lived reader barrier for `mdb_txn_begin(..., MDB_RDONLY)`.
-    pub fn read_txn(&self) -> OrderedReadGuard<'_, ()> {
-        let token = DomainToken::enter(self.scope, LockDomain::DbiPublish);
-        #[cfg(not(any(loom, shuttle)))]
-        return OrderedReadGuard { guard: self.pub_lock.read(), _token: token };
-        #[cfg(any(loom, shuttle))]
-        OrderedReadGuard { guard: self.pub_lock.read_owned(), _marker: PhantomData, _token: token }
-    }
-
-    /// Long-lived reader barrier for `mdb_env_copy2(..., MDB_CP_COMPACT)`.
-    pub fn read_copy(&self) -> OrderedReadGuard<'_, ()> {
-        let token = DomainToken::enter(self.scope, LockDomain::DbiPublish);
-        #[cfg(not(any(loom, shuttle)))]
-        return OrderedReadGuard { guard: self.copy_lock.read(), _token: token };
-        #[cfg(any(loom, shuttle))]
-        OrderedReadGuard { guard: self.copy_lock.read_owned(), _marker: PhantomData, _token: token }
-    }
-
-    /// Exclusive writer barrier for `mdb_dbis_update` (`commit_raw` with new sub-DBs / `ensure_subdbs_open`).
-    pub fn write(&self) -> DbiPublishWriteGuard<'_> {
-        let token = DomainToken::enter(self.scope, LockDomain::DbiPublish);
-        #[cfg(not(any(loom, shuttle)))]
-        {
-            let copy_guard = self.copy_lock.write();
-            let pub_guard = self.pub_lock.write();
-            DbiPublishWriteGuard { _pub_guard: pub_guard, _copy_guard: copy_guard, _token: token }
-        }
-        #[cfg(any(loom, shuttle))]
-        {
-            let copy_guard = self.copy_lock.write_owned();
-            let pub_guard = self.pub_lock.write_owned();
-            DbiPublishWriteGuard { _pub_guard: pub_guard, _copy_guard: copy_guard, _marker: PhantomData, _token: token }
-        }
-    }
-}
-
-/// L5: Short-lived metadata / invalidation / scheduler mutex.
+/// L3: Short-lived metadata / invalidation / scheduler mutex.
 #[derive(Debug, Default)]
 pub struct MetaLock<T> {
     #[cfg(not(any(loom, shuttle)))]
@@ -611,33 +455,31 @@ mod tests {
     #[test]
     fn strictly_ascending_order_succeeds() {
         let l1 = SchemaEpochLock::new(1);
-        let l2 = MapGate::new(2);
-        let l3 = WriterLock::new(3);
-        let l4 = MetaLock::new(4);
+        let l2 = WriterLock::new(2);
+        let l3 = MetaLock::new(3);
 
         let g1 = l1.read();
-        let g2 = l2.read();
+        let g2 = l2.lock();
         let g3 = l3.lock();
-        let g4 = l4.lock();
-        assert_eq!(*g1 + *g2 + *g3 + *g4, 10);
+        assert_eq!(*g1 + *g2 + *g3, 6);
     }
 
     #[test]
     #[should_panic(expected = "lock order violation")]
     fn inverted_lock_order_panics_in_debug() {
-        let l3 = WriterLock::new(3);
-        let l2 = MapGate::new(2);
-        let _g3 = l3.lock();
-        let _g2 = l2.read();
+        let l2 = WriterLock::new(2);
+        let l1 = SchemaEpochLock::new(1);
+        let _g2 = l2.lock();
+        let _g1 = l1.read();
     }
 
     #[test]
     #[should_panic(expected = "lock order violation")]
     fn recursive_same_domain_panics_in_debug() {
-        let l4a = MetaLock::new(1);
-        let l4b = MetaLock::new(2);
-        let _g4a = l4a.lock();
-        let _g4b = l4b.lock();
+        let l3a = MetaLock::new(1);
+        let l3b = MetaLock::new(2);
+        let _g3a = l3a.lock();
+        let _g3b = l3b.lock();
     }
 
     #[test]
@@ -646,31 +488,27 @@ mod tests {
         let scope_b = LockScopeId::fresh();
         assert_ne!(scope_a, scope_b);
 
-        let a_map = MapGate::new_in_scope(scope_a, ());
         let a_writer = WriterLock::new_in_scope(scope_a, ());
         let b_schema = SchemaEpochLock::new_in_scope(scope_b, ());
-        let b_map = MapGate::new_in_scope(scope_b, ());
-        let b_pub = DbiPublishGate::new_in_scope(scope_b);
+        let b_writer = WriterLock::new_in_scope(scope_b, ());
         let b_meta = MetaRwLock::new_in_scope(scope_b, 42u32);
 
-        // Holding L2+L3 on database A while performing full L1 -> L2 -> L4 -> L5 read on database B must succeed.
-        let _ga2 = a_map.read();
-        let _ga3 = a_writer.lock();
+        // Holding L2 on database A while performing full L1 -> L2 -> L3 on database B must succeed.
+        let _ga2 = a_writer.lock();
         let _gb1 = b_schema.read();
-        let _gb2 = b_map.read();
-        let _gb4 = b_pub.read_txn();
-        let gb5 = b_meta.read();
-        assert_eq!(*gb5, 42);
+        let _gb2 = b_writer.lock();
+        let gb3 = b_meta.read();
+        assert_eq!(*gb3, 42);
     }
 
     #[test]
     #[should_panic(expected = "lock order violation")]
     fn same_fresh_scope_inversion_still_panics_in_debug() {
         let scope = LockScopeId::fresh();
-        let l3 = WriterLock::new_in_scope(scope, ());
-        let l2 = MapGate::new_in_scope(scope, ());
-        let _g3 = l3.lock();
-        let _g2 = l2.read();
+        let l2 = WriterLock::new_in_scope(scope, ());
+        let l1 = SchemaEpochLock::new_in_scope(scope, ());
+        let _g2 = l2.lock();
+        let _g1 = l1.read();
     }
 
     #[test]
@@ -678,15 +516,5 @@ mod tests {
         let mut lock = MetaLock::new(Some(42u32));
         assert_eq!(lock.take_unlocked(), Some(42));
         assert_eq!(lock.take_unlocked(), None);
-    }
-
-    #[test]
-    fn dbi_publish_gate_new_in_scope_isolates_from_default_scope() {
-        let default_pub = DbiPublishGate::new();
-        let fresh_pub = DbiPublishGate::new_in_scope(LockScopeId::fresh());
-        // Holding L4 on DEFAULT scope while acquiring L4 on a fresh scope must succeed (proving `new_in_scope`
-        // actually stores the caller's scope rather than `LockScopeId::DEFAULT`).
-        let _g_default = default_pub.read_txn();
-        let _g_fresh = fresh_pub.read_txn();
     }
 }

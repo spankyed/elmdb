@@ -10,8 +10,7 @@ use elmdb_query::{
     ExecBudgets, ExecMode, FilterExpr, LogicalNode, LogicalPlan, OrderDir, OrderSpec, QueryEngine, QueryResult,
     SourceSpec, TerminalSpec,
 };
-use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
-use elmdb_storage::{BootId, DurabilityMode};
+use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
 use elmdb_wire::{CanonicalValue, WireOp};
 use libfuzzer_sys::fuzz_target;
 
@@ -72,11 +71,9 @@ fuzz_target!(|input: FuzzQueryInput| {
     let raw_schema = RawSchema { types, relations: BTreeMap::new() };
 
     let store = SimKvStore::new(SimKvConfig::default());
-    let vfs = SimVfs::new(BootId([0xF1; 16]));
     let clock = SimClock::default();
     let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-    let (engine, _) =
-        Engine::open_with_options(store, vfs, clock, "/fuzz-q", DurabilityMode::Unsafe, reg as _, false).unwrap();
+    let engine = Engine::open_with_options(store, clock, reg as _, false).unwrap();
     engine.set_schema(&raw_schema).unwrap();
 
     let ops = vec![

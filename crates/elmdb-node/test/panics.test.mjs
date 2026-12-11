@@ -18,7 +18,7 @@ const schema = { types: { Note: { fields: { title: { type: 'string' } } } }, rel
 function seeded(t) {
   const dir = mkdtempSync(join(tmpdir(), 'elmdb-panics-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const db = Database.open(dir, { schema, durability: 'unsafe' });
+  const db = Database.open(dir, { schema});
   db.executeWireBatch(buildWireBatch((b) => { b.create('Note', { title: 'kept' }, 'Note-kept'); }));
   db.close();
   return dir;

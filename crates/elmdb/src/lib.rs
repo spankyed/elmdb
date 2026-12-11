@@ -10,7 +10,6 @@ pub mod db;
 pub mod diagnostics;
 pub mod dump;
 pub(crate) mod fs_publish;
-pub(crate) mod group_commit;
 pub(crate) mod lifecycle;
 pub mod protocol;
 
@@ -42,7 +41,6 @@ pub use elmdb_query::{
     OrderDir, OrderSpec, ProjectedRow, QueryEngine, QueryOutput, QueryResult, ScoreSpec, SourceSpec, TerminalSpec,
     TraverseSpec,
 };
-pub use elmdb_storage::DurabilityMode;
 pub use elmdb_wire::{
     CanonicalValue, CommitReturnFlags, ElmdbError as Error, EntityTarget, ErrorCode, Result, WireOp, decode_batch,
     encode_batch,

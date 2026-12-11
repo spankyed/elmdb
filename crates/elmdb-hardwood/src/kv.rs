@@ -699,6 +699,29 @@ impl KvRead for HardwoodSnapTxn<'_> {
         }
         Ok(Some(self.registry.write().unwrap_or_else(|e| e.into_inner()).register(name, flags)?))
     }
+
+    fn open_subdb_ro(&self, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
+        match self.open_subdb_existing(name, flags) {
+            Ok(Some(h)) => Ok(Some(h)),
+            Ok(None)
+                if name.as_bytes() != crate::layout::TREE_META
+                    && crate::layout::PRIMARY_TREES.contains(&name.as_bytes()) =>
+            {
+                let has_meta = self
+                    .snap
+                    .borrow_mut()
+                    .made(crate::layout::TREE_META)
+                    .map_err(|e| StorageError::from(HardwoodError::from(e)))?
+                    .is_some();
+                if has_meta {
+                    Ok(Some(self.registry.write().unwrap_or_else(|e| e.into_inner()).register(name, flags)?))
+                } else {
+                    Ok(None)
+                }
+            }
+            other => other,
+        }
+    }
 }
 
 /// Read-write `KvRead + KvMut` view over an active `hardwood::Tx<'_>`.

@@ -1,16 +1,14 @@
-//! Real on-disk hardwood crash-image / torn-journal recovery, periodic Grouped sync timer,
-//! Strict bootstrap durability, decoupled `sync()`, and `close_within` timeout tests.
+//! Real on-disk hardwood crash-image / torn-journal recovery, decoupled `sync()`, and `close_within`
+//! timeout tests.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use elmdb::protocol::{FieldDefinition, FieldSpec, IndexDefinition, Schema, TypeDefinition};
-use elmdb::{
-    BuildPolicy, CanonicalValue, Database, Durability, DurabilityMode, EntityTarget, ErrorCode, OpenOptions, WireOp,
-};
+use elmdb::{BuildPolicy, CanonicalValue, Database, Durability, EntityTarget, ErrorCode, OpenOptions, WireOp};
 
 fn note_schema() -> Schema {
     let mut fields = BTreeMap::new();
@@ -70,17 +68,10 @@ fn real_hardwood_crash_image_recovers_sealed_prefix_and_torn_journal_tail() {
     let tmp = tempfile::tempdir().unwrap();
     let src_dir = tmp.path().join("src");
 
-    // 1. Open in Grouped mode with timer disabled so we control exact seal point D.
-    let db = Database::open(
-        &src_dir,
-        OpenOptions {
-            durability: DurabilityMode::Grouped,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            group_commit_interval: Duration::ZERO,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    // 1. Open and write 12 rows, then sync at exact seal point D.
+    let db =
+        Database::open(&src_dir, OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() })
+            .unwrap();
     db.set_schema(&note_schema()).unwrap();
 
     let mut expected_sealed = BTreeMap::new();
@@ -130,12 +121,7 @@ fn real_hardwood_crash_image_recovers_sealed_prefix_and_torn_journal_tail() {
         write_snapshot_files(&img_dir, &sealed_files);
         let recovered = Database::open(
             &img_dir,
-            OpenOptions {
-                durability: DurabilityMode::Grouped,
-                build_policy: BuildPolicy::EagerInSchemaChange,
-                group_commit_interval: Duration::ZERO,
-                ..Default::default()
-            },
+            OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
         )
         .unwrap();
         assert!(recovered.check(None).unwrap().clean);
@@ -156,17 +142,15 @@ fn real_hardwood_crash_image_recovers_sealed_prefix_and_torn_journal_tail() {
         recovered.sync().unwrap();
         recovered.close().unwrap();
 
-        let db2 =
-            Database::open(&img_dir, OpenOptions { durability: DurabilityMode::Strict, ..Default::default() }).unwrap();
-        assert_eq!(db2.open_report().status, "clean");
+        let db2 = Database::open(&img_dir, OpenOptions::default()).unwrap();
+        assert!(db2.open_report().restored.is_none());
         assert!(db2.get_row_resolved("post-rollback").unwrap().is_some());
         assert!(db2.check(None).unwrap().clean);
         db2.close().unwrap();
     }
 
     // 3. Injecting torn non-zero bytes into the tail of the newest journal segment triggers
-    //    `rebootRolledBack` with `restored.is_some()`, preserves every sealed row + text index,
-    //    and recovers to `clean` on subsequent writes + reopen!
+    //    `restored.is_some()`, preserves every sealed row + text index, and reopens clean after writes!
     {
         let torn_dir = tmp.path().join("img_torn_journal");
         write_snapshot_files(&torn_dir, &sealed_files);
@@ -181,14 +165,9 @@ fn real_hardwood_crash_image_recovers_sealed_prefix_and_torn_journal_tail() {
         }
         let recovered = Database::open(
             &torn_dir,
-            OpenOptions {
-                durability: DurabilityMode::Strict,
-                build_policy: BuildPolicy::EagerInSchemaChange,
-                ..Default::default()
-            },
+            OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
         )
         .unwrap();
-        assert_eq!(recovered.open_report().status, "rebootRolledBack");
         assert!(recovered.open_report().restored.is_some());
         assert!(recovered.check(None).unwrap().clean);
         recovered
@@ -201,7 +180,7 @@ fn real_hardwood_crash_image_recovers_sealed_prefix_and_torn_journal_tail() {
         recovered.close().unwrap();
 
         let clean = Database::open(&torn_dir, OpenOptions::default()).unwrap();
-        assert_eq!(clean.open_report().status, "clean");
+        assert!(clean.open_report().restored.is_none());
         assert!(clean.get_row_resolved("after-torn").unwrap().is_some());
         assert!(clean.check(None).unwrap().clean);
         clean.close().unwrap();
@@ -209,67 +188,27 @@ fn real_hardwood_crash_image_recovers_sealed_prefix_and_torn_journal_tail() {
 }
 
 #[test]
-fn grouped_periodic_sync_timer_and_strict_bootstrap_and_decoupled_sync() {
+fn bootstrap_and_decoupled_sync() {
     let tmp = tempfile::tempdir().unwrap();
 
-    // 1. Strict mode bootstrap creates hardwood `data` and leaves the bootstrap commit durable immediately.
+    // 1. Fresh open creates hardwood `data`, omits `restored`, and `sync()` makes bootstrap durable.
     {
-        let strict_dir = tmp.path().join("strict_bootstrap");
-        let db = Database::open(&strict_dir, OpenOptions { durability: DurabilityMode::Strict, ..Default::default() })
-            .unwrap();
-        assert!(strict_dir.join("data").exists(), "Strict open must create hardwood data file");
-        assert_eq!(db.open_report().status, "fresh");
+        let fresh_dir = tmp.path().join("fresh_bootstrap");
+        let db = Database::open(&fresh_dir, OpenOptions::default()).unwrap();
+        assert!(fresh_dir.join("data").exists(), "open must create hardwood data file");
+        assert!(db.open_report().restored.is_none());
+        db.sync().unwrap();
         let tip = db.last_commit().unwrap();
-        assert_eq!(db.durable(tip).unwrap(), Durability::Durable, "Strict bootstrap commit must be durable");
+        assert_eq!(db.durable(tip).unwrap(), Durability::Durable, "bootstrap commit must be durable after sync()");
         db.close().unwrap();
     }
 
-    // 2. Periodic Grouped sync timer automatically makes unsynced commits durable without calling sync()/flush().
-    {
-        let timer_dir = tmp.path().join("grouped_timer");
-        let db = Database::open(
-            &timer_dir,
-            OpenOptions {
-                durability: DurabilityMode::Grouped,
-                group_commit_interval: Duration::from_millis(30),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        db.set_schema(&note_schema()).unwrap();
-        let outcome = db
-            .execute_batch(&[WireOp::Create {
-                type_name: "Note".into(),
-                external_id: Some("auto-timer-1".into()),
-                fields: vec![("body".into(), CanonicalValue::String("timer sealed".into()))],
-            }])
-            .unwrap();
-        let target_seq = outcome.commit_seq;
-
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut sealed = false;
-        while Instant::now() < deadline {
-            if db.durable(target_seq).unwrap() == Durability::Durable {
-                sealed = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
-        assert!(sealed, "Grouped periodic sync timer must make unsynced commits durable automatically");
-        db.close().unwrap();
-    }
-
-    // 3. `Database::sync()` is decoupled from deferred index builds and HNSW pending drain.
+    // 2. `Database::sync()` is decoupled from deferred index builds and HNSW pending drain.
     {
         let decouple_dir = tmp.path().join("decoupled_sync");
         let db = Database::open(
             &decouple_dir,
-            OpenOptions {
-                durability: DurabilityMode::Grouped,
-                build_policy: BuildPolicy::DeferredWatermark,
-                group_commit_interval: Duration::ZERO,
-                ..Default::default()
-            },
+            OpenOptions { build_policy: BuildPolicy::DeferredWatermark, ..Default::default() },
         )
         .unwrap();
         let s1: Schema = serde_json::from_value(serde_json::json!({
@@ -336,16 +275,9 @@ fn stack1_review_regressions_storage_rollback_zeroed_meta_and_close_within_timeo
     // 1. Corrupt / truncated hardwood `data` file must fail closed on open (never silently clobber).
     {
         let src = tmp.path().join("corrupt_src");
-        let db = Database::open(
-            &src,
-            OpenOptions {
-                durability: DurabilityMode::Grouped,
-                build_policy: BuildPolicy::EagerInSchemaChange,
-                group_commit_interval: Duration::ZERO,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let db =
+            Database::open(&src, OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() })
+                .unwrap();
         db.set_schema(&note_schema()).unwrap();
         db.execute_batch(&[WireOp::Create {
             type_name: "Note".into(),
@@ -361,7 +293,7 @@ fn stack1_review_regressions_storage_rollback_zeroed_meta_and_close_within_timeo
         let bad_hdr = tmp.path().join("bad_header");
         write_snapshot_files(&bad_hdr, &files);
         fs::write(bad_hdr.join("data"), b"corrupt-hardwood-header-bytes-here").unwrap();
-        let err = Database::open(&bad_hdr, OpenOptions { durability: DurabilityMode::Grouped, ..Default::default() })
+        let err = Database::open(&bad_hdr, OpenOptions::default())
             .err()
             .expect("corrupt hardwood data header must fail closed");
         assert!(matches!(err.code, ErrorCode::Corrupted | ErrorCode::NotADatabase), "got {err:?}");
@@ -371,30 +303,24 @@ fn stack1_review_regressions_storage_rollback_zeroed_meta_and_close_within_timeo
         write_snapshot_files(&zero_dir, &files);
         let orig_len = files["data"].len();
         fs::write(zero_dir.join("data"), vec![0u8; orig_len]).unwrap();
-        let err = Database::open(&zero_dir, OpenOptions { durability: DurabilityMode::Grouped, ..Default::default() })
+        let err = Database::open(&zero_dir, OpenOptions::default())
             .err()
             .expect("zeroed data alongside journal must fail closed");
         assert!(matches!(err.code, ErrorCode::Corrupted | ErrorCode::NotADatabase), "got {err:?}");
     }
 
-    // 2. `close_within(Some(timeout))` MUST honor `timeout` and NOT hang when `GroupedSyncWorker`
-    //    is blocked inside `eng.sync()` waiting on an active write transaction!
+    // 2. `close_within(Some(timeout))` MUST honor `timeout` and NOT hang when an active write
+    //    transaction is still open!
     {
-        let cw_dir = tmp.path().join("close_within_grouped");
+        let cw_dir = tmp.path().join("close_within_active_txn");
         let db = Arc::new(
             Database::open(
                 &cw_dir,
-                OpenOptions {
-                    durability: DurabilityMode::Grouped,
-                    build_policy: BuildPolicy::EagerInSchemaChange,
-                    group_commit_interval: Duration::from_millis(10),
-                    ..Default::default()
-                },
+                OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
             )
             .unwrap(),
         );
         db.set_schema(&note_schema()).unwrap();
-        // Leave an unsynced commit so the 10ms GroupedSyncWorker wakes up and enters `eng.sync()`.
         db.execute_batch(&[WireOp::Create {
             type_name: "Note".into(),
             external_id: Some("unsynced".into()),
@@ -414,8 +340,6 @@ fn stack1_review_regressions_storage_rollback_zeroed_meta_and_close_within_timeo
         });
 
         entered_rx.recv().unwrap();
-        // Give the 10ms GroupedSyncWorker time to wake up and block on `WriterLock` inside `eng.sync()`.
-        std::thread::sleep(Duration::from_millis(35));
 
         let start = std::time::Instant::now();
         let err = db.close_within(Some(Duration::from_millis(60))).unwrap_err();
