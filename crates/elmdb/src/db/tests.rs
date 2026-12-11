@@ -1,0 +1,2072 @@
+use super::*;
+
+#[test]
+fn batch_b_close_within_timeout_reports_error_for_writable_readonly_and_concurrent_waiters() {
+    // 1. Writable DB: active op blocks drain -> `close_within` returns DurabilityFailed,
+    //    concurrent waiter with shorter timeout times out cleanly, concurrent waiter without
+    //    shorter timeout sees recorded DurabilityFailed, and `close_at_exit` returns Ok(()).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(dir.path(), OpenOptions::default()).unwrap());
+        let held_op = db.enter_op().unwrap();
+
+        let db_closer = Arc::clone(&db);
+        let closer = std::thread::spawn(move || db_closer.close_within(Some(Duration::from_millis(500))));
+        while !db.lifecycle.closed.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        // Waiter with shorter timeout fails immediately on waiter deadline (writable -> DurabilityFailed).
+        let waiter_err = db.close_within(Some(Duration::from_millis(15))).unwrap_err();
+        assert_eq!(waiter_err.code, ErrorCode::DurabilityFailed);
+        assert!(waiter_err.message.contains("concurrent close"), "got: {}", waiter_err.message);
+        // `close_at_exit` waiter timing out returns Ok(()).
+        db.close_at_exit(Duration::from_millis(15)).unwrap();
+        // Unbounded waiter waits for closer to finish and sees the recorded DurabilityFailed.
+        let db_waiter = Arc::clone(&db);
+        let waiter = std::thread::spawn(move || db_waiter.close());
+
+        let err1 = closer.join().unwrap().unwrap_err();
+        assert_eq!(err1.code, ErrorCode::DurabilityFailed);
+        let err2 = waiter.join().unwrap().unwrap_err();
+        assert_eq!(err2.code, ErrorCode::DurabilityFailed);
+        db.close_at_exit(Duration::from_millis(10)).unwrap();
+        drop(held_op);
+    }
+
+    // 1b. Concurrent waiter with generous timeout waits for a succeeding closer and returns Ok(()).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(dir.path(), OpenOptions::default()).unwrap());
+        let held_op = db.enter_op().unwrap();
+
+        let db_closer = Arc::clone(&db);
+        let closer = std::thread::spawn(move || db_closer.close_within(Some(Duration::from_secs(5))));
+        while !db.lifecycle.closed.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        let db_waiter = Arc::clone(&db);
+        let waiter = std::thread::spawn(move || db_waiter.close_within(Some(Duration::from_secs(5))));
+        std::thread::sleep(Duration::from_millis(25));
+        drop(held_op);
+
+        closer.join().unwrap().unwrap();
+        waiter.join().unwrap().unwrap();
+    }
+
+    // 2. First closer via `close_at_exit` on active-op drain timeout returns Ok(()) (does not propagate).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        let held_op = db.enter_op().unwrap();
+        db.close_at_exit(Duration::from_millis(15)).unwrap();
+        assert_eq!(db.close().unwrap_err().code, ErrorCode::DurabilityFailed);
+        drop(held_op);
+    }
+
+    // 3. Read-only DB: active op blocks drain -> `close_within` and concurrent waiter return DatabaseLocked.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let rw = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        rw.close().unwrap();
+
+        let ro = Arc::new(Database::open(dir.path(), OpenOptions { read_only: true, ..Default::default() }).unwrap());
+        let held_op = ro.enter_op().unwrap();
+        let ro_closer = Arc::clone(&ro);
+        let closer = std::thread::spawn(move || ro_closer.close_within(Some(Duration::from_millis(500))));
+        while !ro.lifecycle.closed.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        let ro_waiter_err = ro.close_within(Some(Duration::from_millis(15))).unwrap_err();
+        assert_eq!(ro_waiter_err.code, ErrorCode::DatabaseLocked);
+        assert!(ro_waiter_err.message.contains("concurrent close"), "got: {}", ro_waiter_err.message);
+        let err = closer.join().unwrap().unwrap_err();
+        assert_eq!(err.code, ErrorCode::DatabaseLocked);
+        assert_eq!(ro.close().unwrap_err().code, ErrorCode::DatabaseLocked);
+        drop(held_op);
+    }
+
+    // 4. Clean drain on writable DB succeeds and second `close()` is idempotent Ok(()).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        db.close().unwrap();
+        db.close().unwrap();
+    }
+}
+
+#[test]
+fn batch_b_fs_publish_guards_self_descendant_and_atomic_file_no_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src_db");
+    let sibling = dir.path().join("sibling_backup");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&sibling).unwrap();
+
+    // Self, descendant, lexical `..` into self, and ancestor rejected; sibling on same filesystem allowed.
+    assert_eq!(
+        crate::fs_publish::ensure_not_self_or_descendant(&src, &src).unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        crate::fs_publish::ensure_not_self_or_descendant(&src, &src.join("nested/sub")).unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        crate::fs_publish::ensure_not_self_or_descendant(&src, &src.join("missing/../sub")).unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+    // `..` starting OUTSIDE `src` and resolving INTO `src` (kills `normalize_absolute`/`ParentDir` mutants on Linux).
+    assert_eq!(
+        crate::fs_publish::ensure_not_self_or_descendant(&src, &dir.path().join("missing/../src_db")).unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        crate::fs_publish::ensure_not_self_or_descendant(&src, &dir.path().join("missing/../src_db/child"))
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        crate::fs_publish::ensure_not_self_or_descendant(&src, dir.path()).unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+    crate::fs_publish::ensure_not_self_or_descendant(&src, &sibling).unwrap();
+    crate::fs_publish::ensure_not_self_or_descendant(&src, &dir.path().join("nonexistent_sibling")).unwrap();
+
+    // `atomic_publish_file_no_overwrite` publishes into new path and refuses to overwrite existing file.
+    let tmp1 = dir.path().join(".tmp1");
+    let target = dir.path().join("out.json");
+    fs::write(&tmp1, b"first").unwrap();
+    crate::fs_publish::atomic_publish_file_no_overwrite(&tmp1, &target).unwrap();
+    assert!(!tmp1.exists());
+    assert_eq!(fs::read(&target).unwrap(), b"first");
+
+    let tmp2 = dir.path().join(".tmp2");
+    fs::write(&tmp2, b"second").unwrap();
+    let err = crate::fs_publish::atomic_publish_file_no_overwrite(&tmp2, &target).unwrap_err();
+    assert_eq!(err.code, ErrorCode::AlreadyExists);
+    assert_eq!(fs::read(&target).unwrap(), b"first", "existing target file must remain intact");
+    let _ = fs::remove_file(&tmp2);
+
+    // Non-AlreadyExists errors map to Io (missing source file / missing target parent / regular file on Windows).
+    assert_eq!(
+        crate::fs_publish::atomic_publish_file_no_overwrite(&dir.path().join("no_such_tmp"), &dir.path().join("x"))
+            .unwrap_err()
+            .code,
+        ErrorCode::Io
+    );
+    let stage_io = dir.path().join("stage_io");
+    fs::create_dir_all(&stage_io).unwrap();
+    assert_eq!(
+        crate::fs_publish::atomic_publish_dir_new(&stage_io, &dir.path().join("no_such_parent/child"))
+            .unwrap_err()
+            .code,
+        ErrorCode::Io
+    );
+    let reg_file = dir.path().join("regular_file.txt");
+    fs::write(&reg_file, b"file").unwrap();
+    let reg_err = crate::fs_publish::atomic_publish_dir_new(&stage_io, &reg_file).unwrap_err();
+    #[cfg(unix)]
+    assert_eq!(reg_err.code, ErrorCode::AlreadyExists);
+    #[cfg(not(unix))]
+    assert_eq!(reg_err.code, ErrorCode::Io);
+
+    // `atomic_publish_dir_new` directly rejects non-empty target dir with AlreadyExists.
+    let non_empty = dir.path().join("non_empty_dir");
+    fs::create_dir_all(&non_empty).unwrap();
+    fs::write(non_empty.join("f.txt"), b"x").unwrap();
+    let stage_ne = dir.path().join("stage_ne");
+    fs::create_dir_all(&stage_ne).unwrap();
+    assert_eq!(
+        crate::fs_publish::atomic_publish_dir_new(&stage_ne, &non_empty).unwrap_err().code,
+        ErrorCode::AlreadyExists
+    );
+
+    // `atomic_publish_dir_replace` publishes into non-existent target, existing empty target,
+    // rejects non-backup non-empty target, and rejects symlink target.
+    let fresh_target = dir.path().join("fresh_replace_target");
+    crate::fs_publish::atomic_publish_dir_replace(&stage_ne, &fresh_target, BACKUP_MARKER, 1).unwrap();
+    assert!(fresh_target.exists());
+
+    let empty_replace_target = dir.path().join("empty_replace_target");
+    fs::create_dir_all(&empty_replace_target).unwrap();
+    let stage_empty = dir.path().join("stage_empty");
+    fs::create_dir_all(&stage_empty).unwrap();
+    fs::write(stage_empty.join("ok.txt"), b"ok").unwrap();
+    crate::fs_publish::atomic_publish_dir_replace(&stage_empty, &empty_replace_target, BACKUP_MARKER, 2).unwrap();
+    assert_eq!(fs::read(empty_replace_target.join("ok.txt")).unwrap(), b"ok");
+
+    assert_eq!(
+        crate::fs_publish::atomic_publish_dir_replace(&stage_io, &non_empty, BACKUP_MARKER, 3).unwrap_err().code,
+        ErrorCode::AlreadyExists
+    );
+
+    #[cfg(unix)]
+    {
+        let link_target = dir.path().join("symlink_backup");
+        std::os::unix::fs::symlink(&fresh_target, &link_target).unwrap();
+        assert_eq!(
+            crate::fs_publish::atomic_publish_dir_replace(&stage_io, &link_target, BACKUP_MARKER, 4).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        // Item 1.6 + P2-1: `atomic_publish_dir_new` & `atomic_publish_dir_replace` ALSO reject symlink
+        // targets WITH OR WITHOUT trailing path separators without removing or following the symlink!
+        let link_with_slash = PathBuf::from(format!("{}/", link_target.display()));
+        assert_eq!(
+            crate::fs_publish::atomic_publish_dir_new(&stage_io, &link_target).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            crate::fs_publish::atomic_publish_dir_new(&stage_io, &link_with_slash).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            crate::fs_publish::atomic_publish_dir_replace(&stage_io, &link_with_slash, BACKUP_MARKER, 5)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            crate::fs_publish::atomic_publish_dir_new(&stage_io, &dir.path().join(".")).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            crate::fs_publish::atomic_publish_dir_new(&stage_io, Path::new("")).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            crate::fs_publish::atomic_publish_dir_new(&stage_io, Path::new(".")).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        // Non-NotFound error (`ENOTDIR` traversing through a regular file) maps to `ErrorCode::Io`!
+        assert_eq!(
+            crate::fs_publish::atomic_publish_dir_new(&stage_io, &reg_file.join("child")).unwrap_err().code,
+            ErrorCode::Io
+        );
+        assert_eq!(
+            crate::fs_publish::ensure_not_self_or_descendant(&src, &reg_file.join("child")).unwrap_err().code,
+            ErrorCode::Io
+        );
+        assert!(
+            fs::symlink_metadata(&link_target).unwrap().file_type().is_symlink(),
+            "symlink target must remain intact after failed atomic_publish_dir_new"
+        );
+
+        // Item 1.5: Symlink into `src/sub` + `../nonexistent_leaf` MUST be caught BEFORE lexical `..`!
+        let src_sub = src.join("sub");
+        fs::create_dir_all(&src_sub).unwrap();
+        let sym_into_src = dir.path().join("sym_to_src_sub");
+        std::os::unix::fs::symlink(&src_sub, &sym_into_src).unwrap();
+        assert_eq!(
+            crate::fs_publish::ensure_not_self_or_descendant(&src, &sym_into_src.join("../new_leaf")).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            crate::fs_publish::ensure_not_self_or_descendant(&src, &sym_into_src.join("..")).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        // Dangling symlink pointing into `src` must also be rejected fail-closed!
+        let dangling = dir.path().join("dangling_into_src");
+        std::os::unix::fs::symlink(src.join("nonexistent_child"), &dangling).unwrap();
+        assert_eq!(
+            crate::fs_publish::ensure_not_self_or_descendant(&src, &dangling).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        // Symlink to a valid sibling + `../other_nonexistent` is ALLOWED.
+        let sib_sub = sibling.join("nested");
+        fs::create_dir_all(&sib_sub).unwrap();
+        let sym_sib = dir.path().join("sym_sib");
+        std::os::unix::fs::symlink(&sib_sub, &sym_sib).unwrap();
+        crate::fs_publish::ensure_not_self_or_descendant(&src, &sym_sib.join("../ok_leaf")).unwrap();
+    }
+
+    // `parent_dir` returns `.` for bare filenames and real parent for nested paths.
+    assert_eq!(crate::fs_publish::parent_dir(Path::new("dump.json")), Path::new("."));
+    assert_eq!(crate::fs_publish::parent_dir(&target), dir.path());
+
+    // Phase 0B: `ensure_paths_disjoint` & `publish_file_create_new_fallback` + `dump`/`load`/`backup` guards.
+    let dump_file = dir.path().join("export.json");
+    fs::write(&dump_file, b"{}").unwrap();
+    assert_eq!(
+        crate::fs_publish::ensure_paths_disjoint(&dump_file, &dump_file).unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        crate::fs_publish::ensure_paths_disjoint(&dump_file, dir.path()).unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+    crate::fs_publish::ensure_paths_disjoint(&dump_file, &dir.path().join("other_dir")).unwrap();
+
+    let fb_tmp = dir.path().join("fb.tmp");
+    let fb_dst = dir.path().join("fb.dst");
+    fs::write(&fb_tmp, b"fallback-payload").unwrap();
+    crate::fs_publish::publish_file_create_new_fallback(&fb_tmp, &fb_dst).unwrap();
+    assert_eq!(fs::read(&fb_dst).unwrap(), b"fallback-payload");
+    assert!(!fb_tmp.exists());
+    let fb_tmp2 = dir.path().join("fb2.tmp");
+    fs::write(&fb_tmp2, b"second").unwrap();
+    assert_eq!(
+        crate::fs_publish::publish_file_create_new_fallback(&fb_tmp2, &fb_dst).unwrap_err().code,
+        ErrorCode::AlreadyExists
+    );
+    assert_eq!(fs::read(&fb_dst).unwrap(), b"fallback-payload");
+    // Missing source cleans up the newly created empty `target`!
+    let fb_clean = dir.path().join("fb_clean.dst");
+    assert_eq!(
+        crate::fs_publish::publish_file_create_new_fallback(&dir.path().join("missing.tmp"), &fb_clean)
+            .unwrap_err()
+            .code,
+        ErrorCode::Io
+    );
+    assert!(!fb_clean.exists(), "fallback must remove partial destination on copy failure");
+
+    // `atomic_publish_file_no_overwrite_with`: CrossesDevices falls back & succeeds (kills `false`),
+    // while non-fallback I/O errors fail without falling back (kills `true`).
+    let exdev_tmp = dir.path().join("exdev.tmp");
+    let exdev_dst = dir.path().join("exdev.dst");
+    fs::write(&exdev_tmp, b"exdev-ok").unwrap();
+    crate::fs_publish::atomic_publish_file_no_overwrite_with(&exdev_tmp, &exdev_dst, |_, _| {
+        Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
+    })
+    .unwrap();
+    assert_eq!(fs::read(&exdev_dst).unwrap(), b"exdev-ok");
+
+    let no_fb_tmp = dir.path().join("nofb.tmp");
+    let no_fb_dst = dir.path().join("nofb.dst");
+    fs::write(&no_fb_tmp, b"must-not-publish").unwrap();
+    assert_eq!(
+        crate::fs_publish::atomic_publish_file_no_overwrite_with(&no_fb_tmp, &no_fb_dst, |_, _| {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        })
+        .unwrap_err()
+        .code,
+        ErrorCode::Io
+    );
+    assert!(!no_fb_dst.exists(), "non-EXDEV hard_link error must not silently fall back");
+
+    // Replacing an existing backup MUST clean up `.elmdb-backup-old-*` (kills `OldAsideCleanup::drop -> ()`).
+    let live_dir = dir.path().join("live_db_0b");
+    let live_db = Database::open(&live_dir, OpenOptions::default()).unwrap();
+    let bak_dir = dir.path().join("bak_replace_0b");
+    live_db.backup_into(&bak_dir, BackupInto::New).unwrap();
+    live_db.backup_into(&bak_dir, BackupInto::Backups).unwrap();
+    let stray_old = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_name().to_string_lossy().starts_with(".elmdb-backup-old-"));
+    assert!(!stray_old, "atomic_publish_dir_replace must clean up .elmdb-backup-old-*");
+
+    // `dump` refuses self/descendant target; `load` refuses overlapping or non-dir target; `backup_into` refuses regular file without leaking staging dir.
+    assert_eq!(crate::dump::dump(&live_db, live_dir.join("inside.json")).unwrap_err().code, ErrorCode::InvalidArgument);
+    let good_dump = dir.path().join("good_0b.json");
+    crate::dump::dump(&live_db, &good_dump).unwrap();
+    assert_eq!(crate::dump::load(&good_dump, dir.path()).unwrap_err().code, ErrorCode::InvalidArgument);
+    let file_as_backup = dir.path().join("regular_file_target");
+    fs::write(&file_as_backup, b"not a dir").unwrap();
+    assert_eq!(crate::dump::load(&good_dump, &file_as_backup).unwrap_err().code, ErrorCode::AlreadyExists);
+    assert_eq!(live_db.backup_into(&file_as_backup, BackupInto::New).unwrap_err().code, ErrorCode::AlreadyExists);
+    let stray_tmp = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_name().to_string_lossy().starts_with(".elmdb-backup-tmp-"));
+    assert!(!stray_tmp, "backup_into must validate target before creating .elmdb-backup-tmp-*");
+    live_db.close().unwrap();
+}
+
+#[test]
+fn pr268_batch1_transact_map_full_grows_for_retry_and_cross_db_nested_locks_and_backup_unacked() {
+    use std::collections::BTreeMap;
+
+    use elmdb_wire::{CanonicalValue, WireOp};
+
+    use crate::protocol::{FieldDefinition, FieldSpec, Schema, TypeDefinition};
+
+    // 1. Item 1.4: `transact_scoped()` hitting `MDB_MAP_FULL` grows the map after aborting (without re-running
+    //    the closure) so an immediate caller retry succeeds cleanly!
+    let dir1 = tempfile::tempdir().unwrap();
+    let db1 = Database::open(dir1.path(), OpenOptions::default()).unwrap();
+    let mut fields_def = BTreeMap::new();
+    fields_def.insert("body".into(), FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false });
+    let mut types = BTreeMap::new();
+    types.insert(
+        "doc".into(),
+        TypeDefinition {
+            fields: fields_def,
+            indexes: BTreeMap::new(),
+            additional_fields: false,
+            short_code: None,
+            change_order: false,
+            declared_by: None,
+        },
+    );
+    let schema = Schema { dollar_schema: None, types, relations: BTreeMap::new() };
+    db1.set_schema(&schema).unwrap();
+
+    let _initial_map = db1.stats().unwrap().map_size_bytes;
+    // Generate genuinely incompressible ASCII payloads (8 * 32 KiB = 256 KiB) so zstd blob compression
+    // cannot shrink them and the first transact_scoped() deterministically hits MDB_MAP_FULL on 4/16/64 KiB pages.
+    let payloads: Vec<String> = (0..8u64)
+        .map(|i| {
+            let mut s = String::with_capacity(32 * 1024);
+            let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ (i.wrapping_add(1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            for _ in 0..(32 * 1024) {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                s.push((b'!' + (x % 93) as u8) as char);
+            }
+            s
+        })
+        .collect();
+    let mut calls = 0usize;
+    db1.transact_scoped(TransactOptions::default(), || {
+        calls += 1;
+        for (i, payload) in payloads.iter().enumerate() {
+            db1.execute_batch(&[WireOp::Create {
+                type_name: "doc".into(),
+                external_id: Some(format!("doc_{i}")),
+                fields: vec![("body".into(), CanonicalValue::String(payload.clone()))],
+            }])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(calls, 1, "hardwood commits large batches without fixed LMDB map_size limits");
+    assert!(db1.get_row("doc_7").unwrap().is_some());
+
+    // 2. Item 1.8: Cross-DB nested read inside `db1.transact_scoped()` works in debug builds without lock-tracker panic!
+    let dir2 = tempfile::tempdir().unwrap();
+    let db2 = Database::open(dir2.path(), OpenOptions::default()).unwrap();
+    db2.set_schema(&schema).unwrap();
+    db2.execute_batch(&[WireOp::Create {
+        type_name: "doc".into(),
+        external_id: Some("other".into()),
+        fields: vec![("body".into(), CanonicalValue::String("from_db2".into()))],
+    }])
+    .unwrap();
+
+    let read_body = db1
+        .transact_scoped(TransactOptions::default(), || {
+            let fetched = db2.get_row("other")?.expect("db2 row visible inside db1.transact_scoped()");
+            let text = match fetched.fields.get("body") {
+                Some(CanonicalValue::String(s)) => s.clone(),
+                other => panic!("unexpected value: {other:?}"),
+            };
+            db1.execute_batch(&[WireOp::Create {
+                type_name: "doc".into(),
+                external_id: Some("copied".into()),
+                fields: vec![("body".into(), CanonicalValue::String(text.clone()))],
+            }])?;
+            Ok(text)
+        })
+        .unwrap();
+    assert_eq!(read_body, "from_db2");
+    assert!(db1.get_row("copied").unwrap().is_some());
+
+    // 3. Hardwood uses no `synced.v2` sidecar, and corrupting `data` header fails closed with `Corrupted`.
+    let dir3 = tempfile::tempdir().unwrap();
+    {
+        let db3 = Database::open(dir3.path(), OpenOptions::default()).unwrap();
+        db3.set_schema(&schema).unwrap();
+        db3.flush().unwrap();
+        db3.close().unwrap();
+    }
+    assert!(!dir3.path().join("synced.v2").exists());
+    let data_path = dir3.path().join("data");
+    let mut data_bytes = fs::read(&data_path).unwrap();
+    data_bytes[32] ^= 0xff;
+    fs::write(&data_path, &data_bytes).unwrap();
+    let err = Database::open(dir3.path(), OpenOptions::default())
+        .err()
+        .expect("corrupted hardwood data header must fail closed");
+    assert_eq!(err.code, ErrorCode::Corrupted);
+}
+
+#[test]
+fn nested_transact_panic_aborts_savepoint_and_restores_outer_txn() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let schema: Schema = serde_json::from_value(serde_json::json!({
+        "types": {
+            "Task": {
+                "fields": { "title": { "type": "string", "optional": true } }
+            }
+        }
+    }))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+
+    db.transact_scoped(TransactOptions::default(), || {
+        assert!(db.in_unit());
+        db.execute_batch(&[WireOp::Create {
+            type_name: "Task".into(),
+            external_id: Some("outer".into()),
+            fields: vec![("title".into(), CanonicalValue::String("keep".into()))],
+        }])?;
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = db.transact_scoped(TransactOptions::default(), || -> Result<()> {
+                db.execute_batch(&[WireOp::Create {
+                    type_name: "Task".into(),
+                    external_id: Some("inner".into()),
+                    fields: vec![("title".into(), CanonicalValue::String("abort".into()))],
+                }])?;
+                panic!("inner savepoint panic");
+            });
+        }));
+        assert!(caught.is_err());
+        // Outer transaction must still commit cleanly after NestedGuard::drop aborted the inner savepoint.
+        Ok(())
+    })
+    .unwrap();
+
+    assert!(db.get_row("outer").unwrap().is_some());
+    assert!(db.get_row("inner").unwrap().is_none(), "panicking nested transact must roll back its savepoint");
+}
+
+#[test]
+fn visit_primary_streams_entities_and_relations_and_enforces_contracts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let schema: Schema = serde_json::from_value(serde_json::json!({
+        "types": { "Doc": { "fields": { "title": { "type": "string" } } } },
+        "relations": { "refs": { "cardinality": "manyToMany" } }
+    }))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+    db.execute_batch(&[
+        WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d1".into()),
+            fields: vec![("title".into(), CanonicalValue::String("one".into()))],
+        },
+        WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d2".into()),
+            fields: vec![("title".into(), CanonicalValue::String("two".into()))],
+        },
+        WireOp::Link {
+            source: EntityTarget::ExternalId("d1".into()),
+            rel_kind: "refs".into(),
+            target: EntityTarget::ExternalId("d2".into()),
+            weight: None,
+            info: Some(CanonicalValue::String("payload".into())),
+        },
+    ])
+    .unwrap();
+
+    let mut entities = 0usize;
+    let mut relations = 0usize;
+    db.visit_primary(|rec| {
+        match rec {
+            PrimaryRecord::Entity(r) => {
+                assert!(r.id == "d1" || r.id == "d2");
+                entities += 1;
+            }
+            PrimaryRecord::Relation(e) => {
+                assert_eq!(e.kind_name, "refs");
+                relations += 1;
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!((entities, relations), (2, 1));
+
+    // Propagates callback error immediately from both Entity and Relation callbacks.
+    let err = db
+        .visit_primary(|_| Err(ElmdbError::new(ErrorCode::Cancelled, "stop entity")))
+        .expect_err("entity callback error must abort visit_primary");
+    assert_eq!(err.code, ErrorCode::Cancelled);
+
+    let rel_err = db
+        .visit_primary(|rec| match rec {
+            PrimaryRecord::Entity(_) => Ok(()),
+            PrimaryRecord::Relation(_) => Err(ElmdbError::new(ErrorCode::Cancelled, "stop relation")),
+        })
+        .expect_err("relation callback error must abort visit_primary");
+    assert_eq!(rel_err.code, ErrorCode::Cancelled);
+
+    // Forbidden inside an active transact_scoped.
+    let in_txn = db.transact_scoped(TransactOptions::default(), || db.visit_primary(|_| Ok(())));
+    assert!(in_txn.is_err());
+
+    // Forbidden after close().
+    db.close().unwrap();
+    assert_eq!(db.visit_primary(|_| Ok(())).unwrap_err().code, ErrorCode::Closed);
+}
+
+#[test]
+fn open_read_only_propagates_flag_to_lmdb_store_and_get_field_works_in_and_out_of_txn() {
+    use elmdb_storage::KvStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let schema: Schema = serde_json::from_value(serde_json::json!({
+        "$schema": "https://elmdb.dev/schema/2.json",
+        "types": {
+            "Doc": {
+                "fields": { "title": { "type": "string" } }
+            }
+        }
+    }))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+    db.execute_batch(&[WireOp::Create {
+        type_name: "Doc".into(),
+        external_id: Some("d1".into()),
+        fields: vec![("title".into(), CanonicalValue::String("v1".into()))],
+    }])
+    .unwrap();
+    assert_eq!(db.get_field("d1", "title").unwrap(), Some(CanonicalValue::String("v1".into())));
+    assert_eq!(db.get_field("d1", "nonexistent").unwrap(), None);
+    assert_eq!(db.get_field("missing", "title").unwrap(), None);
+
+    // RYOW inside an active transaction sees uncommitted writes via `get_field`.
+    db.transact_scoped(TransactOptions::default(), || {
+        db.execute_batch(&[WireOp::Patch {
+            target: EntityTarget::ExternalId("d1".into()),
+            fields: vec![("title".into(), CanonicalValue::String("v2".into()))],
+        }])?;
+        assert_eq!(db.get_field("d1", "title")?, Some(CanonicalValue::String("v2".into())));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(db.get_field("d1", "title").unwrap(), Some(CanonicalValue::String("v2".into())));
+    db.flush().unwrap();
+    db.close().unwrap();
+
+    // Opening read-only must propagate `read_only: true` all the way to `LmdbStore`, not just `Database`.
+    let ro = Database::open(dir.path(), OpenOptions { read_only: true, ..Default::default() }).unwrap();
+    assert_eq!(ro.get_field("d1", "title").unwrap(), Some(CanonicalValue::String("v2".into())));
+    {
+        let eng = ro.enter_op().unwrap();
+        let store = eng.store();
+        assert!(
+            store.begin_write().is_err(),
+            "HardwoodKvStore opened with read_only: true must reject write transactions"
+        );
+    }
+    ro.close().unwrap();
+    assert_eq!(ro.get_field("d1", "title").unwrap_err().code, ErrorCode::Closed);
+}
+
+#[test]
+fn read_only_open_propagates_to_lmdb_store_and_backup_cleans_stray_dirs() {
+    use elmdb_storage::KvStore;
+    let dir = tempfile::tempdir().unwrap();
+    let schema: Schema = serde_json::from_value(serde_json::json!({
+        "types": {
+            "Note": {
+                "fields": { "title": { "type": "string" } },
+                "indexes": {}
+            }
+        },
+        "relations": {}
+    }))
+    .unwrap();
+
+    {
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        db.set_schema(&schema).unwrap();
+        db.execute_batch(&[WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some("n1".into()),
+            fields: vec![("title".into(), CanonicalValue::String("hello".into()))],
+        }])
+        .unwrap();
+        db.close().unwrap();
+    }
+
+    // 1. `read_only: true` MUST propagate into `LmdbConfig` so the underlying `LmdbStore`
+    //    itself is opened `MDB_RDONLY` and rejects direct `begin_write` calls.
+    let ro_db = Database::open(dir.path(), OpenOptions { read_only: true, ..OpenOptions::default() }).unwrap();
+    assert!(ro_db.get_row("n1").unwrap().is_some());
+    {
+        let eng = ro_db.enter_op().unwrap();
+        let store = eng.store();
+        assert!(
+            store.begin_write().is_err(),
+            "HardwoodKvStore opened with read_only: true must reject write transactions"
+        );
+    }
+    ro_db.close().unwrap();
+
+    // 2. Stray `.elmdb-backup-{tmp,old}-*` directories (both unlocked and lockless) are reclaimed
+    //    on the next `backup_into`, while a locked in-flight run and unrelated directories survive.
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let bak_parent = tempfile::tempdir().unwrap();
+    let stray_tmp = bak_parent.path().join(".elmdb-backup-tmp-999999-1");
+    let stray_old = bak_parent.path().join(".elmdb-backup-old-999999-2");
+    let stray_lock = bak_parent.path().join(".elmdb-backup-run-999999-1.lock");
+    let keep_other = bak_parent.path().join("unrelated-dir");
+    fs::create_dir(&stray_tmp).unwrap();
+    fs::create_dir(&stray_old).unwrap();
+    fs::write(&stray_lock, b"").unwrap();
+    fs::create_dir(&keep_other).unwrap();
+
+    let active_lock = crate::fs_publish::BackupRunLock::acquire(bak_parent.path(), 888_888, 7).unwrap();
+    let active_tmp = bak_parent.path().join(".elmdb-backup-tmp-888888-7");
+    fs::create_dir(&active_tmp).unwrap();
+
+    let bak_target = bak_parent.path().join("live-bak");
+    db.backup_into(&bak_target, BackupInto::New).unwrap();
+    assert!(bak_target.join("data").exists());
+    assert!(!stray_tmp.exists(), "stray -tmp- dir with unlocked lockfile must be cleaned up");
+    assert!(!stray_old.exists(), "lockless stray -old- dir must be cleaned up");
+    assert!(!stray_lock.exists(), "stale unlocked backup run lockfile must be cleaned up");
+    assert!(active_tmp.exists(), "in-flight backup protected by held BackupRunLock must NOT be deleted");
+    assert!(keep_other.exists(), "unrelated sibling directory must NOT be deleted");
+
+    drop(active_lock);
+    // Once the active run's lock is dropped (simulating a crash), the next replace cleans it up!
+    db.backup_into(&bak_target, BackupInto::Backups).unwrap();
+    assert!(!active_tmp.exists(), "previously active -tmp- dir must be cleaned up after lock release");
+    db.close().unwrap();
+}
+
+#[test]
+fn adaptive_vec_drain_batch_scales_only_above_backpressure_threshold() {
+    assert_eq!(adaptive_vec_drain_batch(0, 512), DEFAULT_DRAIN_BATCH);
+    assert_eq!(adaptive_vec_drain_batch(PENDING_BACKPRESSURE_THRESHOLD, 512), DEFAULT_DRAIN_BATCH);
+    assert_eq!(adaptive_vec_drain_batch(PENDING_BACKPRESSURE_THRESHOLD + 1, 512), 256);
+    assert_eq!(adaptive_vec_drain_batch(PENDING_BACKPRESSURE_THRESHOLD + 1, 100), 100);
+    assert_eq!(adaptive_vec_drain_batch(PENDING_BACKPRESSURE_THRESHOLD + 1, 10), DEFAULT_DRAIN_BATCH);
+}
+
+#[test]
+fn stack3_is_stale_index_race_checks_code_and_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let eng = db.enter_op().unwrap();
+    let epoch0 = eng.schema().epoch;
+    let unk = ElmdbError::new(ErrorCode::UnknownIndex, "gone");
+    let io = ElmdbError::new(ErrorCode::Io, "io");
+    assert!(!is_stale_index_race(&eng, epoch0, &unk), "same epoch must NOT swallow UnknownIndex");
+    assert!(is_stale_index_race(&eng, epoch0 + 1, &unk), "differing epoch with UnknownIndex is stale race");
+    assert!(!is_stale_index_race(&eng, epoch0 + 1, &io), "non-UnknownIndex must NOT be swallowed");
+    assert_eq!(ignore_stale_index_race(&eng, epoch0, Ok(7u32)).unwrap(), Some(7u32));
+    assert_eq!(ignore_stale_index_race::<u32>(&eng, epoch0 + 1, Err(unk.clone())).unwrap(), None);
+    assert_eq!(ignore_stale_index_race::<u32>(&eng, epoch0, Err(unk)).unwrap_err().code, ErrorCode::UnknownIndex);
+    assert_eq!(ignore_stale_index_race::<u32>(&eng, epoch0 + 1, Err(io)).unwrap_err().code, ErrorCode::Io);
+    drop(eng);
+    db.close().unwrap();
+}
+
+#[test]
+fn stack4_observe_watch_clock_boundaries_and_vector_drain_compact() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let base = 10_000_000u64;
+    db.observe_watch_clock(base);
+    assert_eq!(db.watch_clock_ms(), base);
+    db.observe_watch_clock(base - MAX_BACKWARD_CLOCK_STEP_MS);
+    assert_eq!(db.watch_clock_ms(), base, "exact MAX_BACKWARD_CLOCK_STEP_MS must stay monotonic");
+    db.observe_watch_clock(base - MAX_BACKWARD_CLOCK_STEP_MS - 1);
+    assert_eq!(
+        db.watch_clock_ms(),
+        base - MAX_BACKWARD_CLOCK_STEP_MS - 1,
+        "beyond MAX_BACKWARD_CLOCK_STEP_MS must re-anchor"
+    );
+    db.observe_watch_clock(u64::MAX);
+    assert_eq!(db.watch_clock_ms(), elmdb_invalidation::MAX_WATCH_NOW_MS);
+    db.close().unwrap();
+
+    // `drain_vector_pending` + `compact_vector_index` exercise unknown-index rejection,
+    // pending drain without auto-compaction, and explicit shadow-slot compaction!
+    let vdir = tempfile::tempdir().unwrap();
+    let vdb = Database::open(vdir.path(), OpenOptions::default()).unwrap();
+    let vschema: Schema = serde_json::from_value(serde_json::json!({
+        "types": {
+            "V": {
+                "fields": { "t": { "type": "string" } },
+                "indexes": {
+                    "val_t": { "kind": "value", "fields": ["t"] },
+                    "emb": { "kind": "vector", "fields": ["t"], "dims": 4, "quantization": "sq8" }
+                }
+            }
+        },
+        "relations": {}
+    }))
+    .unwrap();
+    vdb.set_schema(&vschema).unwrap();
+    assert_eq!(vdb.drain_vector_pending("missing", 8).unwrap_err().code, ErrorCode::UnknownIndex);
+    assert_eq!(vdb.drain_vector_pending("val_t", 8).unwrap_err().code, ErrorCode::UnknownIndex);
+    assert_eq!(vdb.compact_vector_index("missing").unwrap_err().code, ErrorCode::UnknownIndex);
+    assert_eq!(vdb.compact_vector_index("val_t").unwrap_err().code, ErrorCode::UnknownIndex);
+    vdb.execute_batch(&[
+        WireOp::Create {
+            type_name: "V".into(),
+            external_id: Some("v1".into()),
+            fields: vec![("t".into(), CanonicalValue::String("a".into()))],
+        },
+        WireOp::Create {
+            type_name: "V".into(),
+            external_id: Some("v2".into()),
+            fields: vec![("t".into(), CanonicalValue::String("b".into()))],
+        },
+    ])
+    .unwrap();
+    vdb.set_embeddings("emb", "v1", &[vec![1.0, 0.0, 0.0, 0.0]]).unwrap();
+    vdb.set_embeddings("emb", "v2", &[vec![0.0, 1.0, 0.0, 0.0]]).unwrap();
+    assert_eq!(vdb.drain_vector_pending("emb", 1).unwrap(), 1);
+    assert_eq!(vdb.drain_vector_pending("emb", 10).unwrap(), 1);
+    assert_eq!(vdb.drain_vector_pending("emb", 10).unwrap(), 0);
+    // Destroy v1 to leave a tombstone, drain without compact, then compact explicitly.
+    vdb.execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("v1".into()) }]).unwrap();
+    let _ = vdb.drain_vector_pending("emb", 10).unwrap();
+    vdb.compact_vector_index("emb").unwrap();
+    let st = vdb.index_status().unwrap().into_iter().find(|s| s.name == "emb").unwrap();
+    assert_eq!(st.tombstone_ratio, Some(0.0));
+    vdb.close().unwrap();
+}
+
+#[test]
+fn drive_background_work_honors_rank_push_budget() {
+    assert_eq!(rank_drain_budget(0), 1);
+    assert_eq!(rank_drain_budget(1), 1);
+    assert_eq!(rank_drain_budget(64), 64);
+    assert_eq!(rank_drain_budget(10_000), 10_000);
+    assert_eq!(rank_drain_budget(usize::MAX), rank::FLUSH_PUSH_BUDGET);
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let schema: Schema = serde_json::from_value(serde_json::json!({
+        "types": {
+            "Doc": {
+                "fields": { "name": { "type": "string" } },
+                "indexes": { "r": { "kind": "rank", "relations": ["refs"], "weighted": false } }
+            }
+        },
+        "relations": {
+            "refs": { "cardinality": "manyToMany" }
+        }
+    }))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+
+    // Create 8 nodes in a ring so all 8 are initially dirty; `drive_background_work(1)` must
+    // execute at most 1 push per call (requiring > 4 calls to converge, not converging in 1 call).
+    let mut ops = Vec::new();
+    for i in 0..8 {
+        ops.push(WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some(format!("d{i}")),
+            fields: vec![("name".into(), CanonicalValue::String(format!("d{i}")))],
+        });
+    }
+    for i in 0..8 {
+        ops.push(WireOp::Link {
+            source: EntityTarget::ExternalId(format!("d{i}")),
+            rel_kind: "refs".into(),
+            target: EntityTarget::ExternalId(format!("d{}", (i + 1) % 8)),
+            weight: None,
+            info: None,
+        });
+    }
+    db.execute_batch(&ops).unwrap();
+
+    for step in 0..4 {
+        assert!(
+            db.drive_background_work(1).unwrap(),
+            "drive_background_work(1) converged too early on step {step}; push budget floor was raised"
+        );
+    }
+    // Now drain to convergence with a normal budget (64).
+    let mut ticks = 0;
+    while db.drive_background_work(64).unwrap() {
+        ticks += 1;
+        assert!(ticks < 64, "rank index failed to converge within 64 ticks");
+    }
+    assert!(ticks > 0);
+    assert!(!db.drive_background_work(64).unwrap());
+    db.close().unwrap();
+}
+
+#[cfg(not(loom))]
+#[test]
+fn hardwood_feed_cursors_elsewhere_replace_and_close_at_exit_contract() {
+    use elmdb_hardwood::{CursorPassTarget, CursorPositionTarget, Seq};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let schema_json = serde_json::json!({
+        "types": {
+            "Doc": {
+                "fields": { "title": { "type": "string" } },
+                "indexes": { "by_title": { "kind": "value", "fields": ["title"] } }
+            }
+        },
+        "relations": {
+            "refs": { "from": "Doc", "to": "Doc" }
+        }
+    });
+    let schema: Schema = serde_json::from_value(schema_json).unwrap();
+    db.set_schema(&schema).unwrap();
+
+    // 1. Feed entries across create, update, link/unlink (living endpoint), and destroy (destroyed endpoint skipped).
+    let r1 = db
+        .execute_batch(&[
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("d1".into()),
+                fields: vec![("title".into(), CanonicalValue::String("one".into()))],
+            },
+            WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some("d2".into()),
+                fields: vec![("title".into(), CanonicalValue::String("two".into()))],
+            },
+        ])
+        .unwrap();
+    let c1 = db.changed_since(&["Doc"], &ChangedPosition::at(Seq::NONE), 64).unwrap();
+    assert_eq!(c1.ids, vec!["d1", "d2"]);
+    assert!(c1.destroyed.is_empty());
+    assert!(c1.done);
+
+    // Link d1 -> d2 touches both living endpoints; destroy d2 + unlink records d2 destroyed and d1 living.
+    db.execute_batch(&[WireOp::Link {
+        source: EntityTarget::ExternalId("d1".into()),
+        rel_kind: "refs".into(),
+        target: EntityTarget::ExternalId("d2".into()),
+        weight: None,
+        info: None,
+    }])
+    .unwrap();
+    let c2 = db.changed_since(&["Doc"], &c1.next, 64).unwrap();
+    assert_eq!(c2.ids, vec!["d1", "d2"]);
+
+    db.execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("d2".into()) }]).unwrap();
+    let c3 = db.changed_since(&["Doc"], &c2.next, 64).unwrap();
+    assert_eq!(c3.ids, vec!["d1"]);
+    assert_eq!(c3.destroyed, vec!["d2"]);
+
+    // 2. Durability queries + wait_durable_async settle.
+    assert_eq!(db.durable(r1.commit_seq).unwrap(), Durability::NotYet);
+    let (tx_d, rx_d) = std::sync::mpsc::channel();
+    db.wait_durable_async(
+        r1.commit_seq,
+        Box::new(move |res| {
+            let _ = tx_d.send(res);
+        }),
+    );
+    assert!(matches!(
+        rx_d.recv().unwrap().unwrap(),
+        elmdb_hardwood::WaitDurableOutcome::Durable { durable_seq }
+            if elmdb_hardwood::seq_to_u64(durable_seq) >= r1.commit_seq
+    ));
+    assert_eq!(db.durable(r1.commit_seq).unwrap(), Durability::Durable);
+
+    // 3. Cursors: read_cursor, advance_cursor (error outside txn, RYOW inside txn, prune), reset_cursor (in-txn & standalone).
+    assert!(db.read_cursor("idx").unwrap().is_none());
+    assert!(!db.reset_cursor("idx").unwrap());
+    let spec = CursorAdvanceSpec {
+        position: CursorPositionTarget::Concrete(c3.next.clone()),
+        pass: CursorPassTarget::None,
+        version: 1,
+    };
+    assert_eq!(db.advance_cursor("idx", None, &spec).unwrap_err().code, ErrorCode::InvalidArgument);
+
+    db.transact_scoped(TransactOptions::default(), || {
+        // Inside txn: changed_since bounded at read_seq, read_cursor RYOW, advance_cursor + reset_cursor.
+        let in_tx_changes = db.changed_since(&["Doc"], &ChangedPosition::at(Seq::NONE), 64)?;
+        assert!(in_tx_changes.ids.contains(&"d1".to_owned()));
+        let cur = db.advance_cursor("idx", None, &spec)?;
+        assert_eq!(cur.version, 1);
+        assert_eq!(db.read_cursor("idx")?.unwrap().rev, cur.rev);
+        assert!(!db.reset_cursor("missing_cursor")?);
+        Ok(())
+    })
+    .unwrap();
+    assert!(db.read_cursor("idx").unwrap().is_some());
+
+    db.transact_scoped(TransactOptions::default(), || {
+        assert!(db.reset_cursor("idx")?);
+        assert!(db.read_cursor("idx")?.is_none());
+        Ok(())
+    })
+    .unwrap();
+    assert!(db.read_cursor("idx").unwrap().is_none());
+
+    db.transact_scoped(TransactOptions::default(), || {
+        db.advance_cursor("idx2", None, &spec)?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(db.reset_cursor("idx2").unwrap());
+    assert!(!db.reset_cursor("idx2").unwrap());
+
+    // 4. External change listener + changed_elsewhere + replace_with / clear / reset / replaced_elsewhere / adopt_replacement.
+    let db2 = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let hits = Arc::new(StdAtomicU64::new(0));
+    let hits_cb = Arc::clone(&hits);
+    let listener_id = db2
+        .on_found_elsewhere(Arc::new(move |_| {
+            hits_cb.fetch_add(1, Ordering::SeqCst);
+        }))
+        .unwrap();
+    assert!(!db2.changed_elsewhere().unwrap());
+    db.execute_batch(&[WireOp::Patch {
+        target: EntityTarget::ExternalId("d1".into()),
+        fields: vec![("title".into(), CanonicalValue::String("updated".into()))],
+    }])
+    .unwrap();
+    assert!(db2.changed_elsewhere().unwrap());
+    assert!(!db2.changed_elsewhere().unwrap());
+    assert!(db2.off_found_elsewhere(listener_id));
+    assert!(!db2.off_found_elsewhere(listener_id));
+
+    assert_eq!(db2.replaced_elsewhere().unwrap(), None);
+    db.reset().unwrap();
+    let epoch = db2.replaced_elsewhere().unwrap().expect("reset bumps replacement epoch");
+    assert!(!db2.adopt_replacement(epoch + 99).unwrap());
+    assert!(db2.adopt_replacement(epoch).unwrap());
+    assert_eq!(db2.replaced_elsewhere().unwrap(), None);
+
+    let src_dir = tempfile::tempdir().unwrap();
+    let src_db = Database::open(src_dir.path(), OpenOptions::default()).unwrap();
+    src_db.set_schema(&schema).unwrap();
+    src_db
+        .execute_batch(&[WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("from_src".into()),
+            fields: vec![("title".into(), CanonicalValue::String("src".into()))],
+        }])
+        .unwrap();
+    src_db.close().unwrap();
+    db.replace_with(src_dir.path()).unwrap();
+    assert!(db.get_row("from_src").unwrap().is_some());
+    // Multi-chunk value index rebuild (exact 512 entities = 2 chunks of 256) verifies
+    // `swap_index_slot_chunked` executes via the chunked path (1 reserve + 2 chunks = 3 commits,
+    // not the 7-commit contended fallback or 4-commit off-by-one `>=` loop) and leaves `check()` clean.
+    let bulk: Vec<WireOp> = (0..511)
+        .map(|i| WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some(format!("bulk-{i:03}")),
+            fields: vec![("title".into(), CanonicalValue::String(format!("t-{i:03}")))],
+        })
+        .collect();
+    db.execute_batch(&bulk).unwrap();
+    let seq_before_rebuild = elmdb_hardwood::seq_to_u64(db.store.committed().unwrap());
+    db.rebuild(Some("by_title")).unwrap();
+    let seq_after_rebuild = elmdb_hardwood::seq_to_u64(db.store.committed().unwrap());
+    assert_eq!(
+        seq_after_rebuild - seq_before_rebuild,
+        3,
+        "512-entity chunked rebuild must take 1 reserve + 2 chunk commits (not fallback or off-by-one)",
+    );
+    let chk = db.check(Some("by_title")).unwrap();
+    assert!(chk.clean, "multi-chunk rebuild must leave index clean: {:?}", chk.mismatches);
+    db2.close().unwrap();
+
+    // 5. `wait_durable_async` after close reports Closed, and `close()` vs `close_at_exit()`
+    //    distinguish `propagate_sync_err`: when the actor thread is already stopped, `close()`
+    //    goes through `eng.sync()` and errors, while `close_at_exit()` falls back to direct sync.
+    db.close().unwrap();
+    let (tx_c, rx_c) = std::sync::mpsc::channel();
+    db.wait_durable_async(
+        0,
+        Box::new(move |res| {
+            let _ = tx_c.send(res);
+        }),
+    );
+    assert!(matches!(rx_c.recv().unwrap(), Err(HardwoodError::Closed)));
+
+    let dir_close = tempfile::tempdir().unwrap();
+    let db_err = Database::open(dir_close.path(), OpenOptions::default()).unwrap();
+    db_err.store.close_with_timeout(None);
+    assert!(db_err.close().is_err(), "close() must propagate eng.sync() failure when actor is closed");
+
+    let dir_exit = tempfile::tempdir().unwrap();
+    let db_exit = Database::open(dir_exit.path(), OpenOptions::default()).unwrap();
+    db_exit.store.close_with_timeout(None);
+    db_exit
+        .close_at_exit(Duration::from_millis(500))
+        .expect("close_at_exit() must use sync_at_exit fallback when actor is closed");
+
+    // `close_at_exit()` swallows its own return error (`propagate_sync_err == false`) while
+    // recording the sync outcome for subsequent `close()` callers: it must invoke
+    // `sync_at_exit` (recording an error when the closed actor's directory is gone).
+    let dir_gone = tempfile::tempdir().unwrap();
+    let db_gone = Database::open(dir_gone.path(), OpenOptions::default()).unwrap();
+    db_gone.store.close_with_timeout(None);
+    std::fs::remove_dir_all(dir_gone.path()).unwrap();
+    db_gone.close_at_exit(Duration::from_millis(500)).unwrap();
+    assert!(db_gone.close().is_err(), "close_at_exit() must invoke sync_at_exit and record its error",);
+}
+
+#[test]
+fn read_view_read_cursor_nested_scope_guard_and_retry_boundary() {
+    // 1. `ReadView::read_cursor` returns stored cursor value inside `read_scoped`.
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let schema: Schema = serde_json::from_value(serde_json::json!({
+        "types": { "Note": { "fields": { "t": { "type": "string" } } } },
+        "relations": { "LINKS": { "endpoints": [{ "source": "Note", "target": "Note" }] } }
+    }))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+    db.execute_batch(&[WireOp::Create {
+        type_name: "Note".into(),
+        external_id: Some("n1".into()),
+        fields: vec![("t".into(), CanonicalValue::String("hi".into()))],
+    }])
+    .unwrap();
+    let pos = db.last_commit().unwrap();
+    let stored = db
+        .transact_scoped(TransactOptions::default(), || {
+            db.advance_cursor(
+                "proj/test",
+                None,
+                &CursorAdvanceSpec {
+                    position: elmdb_hardwood::CursorPositionTarget::Concrete(ChangedPosition::at(
+                        js_safe_to_seq(pos).unwrap(),
+                    )),
+                    pass: elmdb_hardwood::CursorPassTarget::None,
+                    version: 7,
+                },
+            )
+        })
+        .unwrap();
+    let cursor = db.read_scoped(|view| view.read_cursor("proj/test")).unwrap();
+    assert_eq!(cursor, Some(stored));
+    let missing = db.read_scoped(|view| view.read_cursor("proj/absent")).unwrap();
+    assert!(missing.is_none());
+
+    // 2. Nested `ReadScopeGuard::drop` must keep the outer scope registered when inner drops
+    // (kills `if *count == 0` -> `if *count != 0` mutant in `ReadScopeGuard::drop`).
+    db.read_scoped(|_| {
+        db.read_scoped(|_| Ok(()))?;
+        // Outer read_scoped is STILL active here: writes must still be refused!
+        let err = db
+            .execute_batch(&[WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("n2".into()),
+                fields: vec![("t".into(), CanonicalValue::String("blocked".into()))],
+            }])
+            .expect_err("write must still be refused after inner nested read_scoped drops");
+        assert_eq!(err.code, ErrorCode::ReadOnly);
+        Ok(())
+    })
+    .unwrap();
+    // After outer read_scoped drops, writes succeed again.
+    db.execute_batch(&[WireOp::Create {
+        type_name: "Note".into(),
+        external_id: Some("n2".into()),
+        fields: vec![("t".into(), CanonicalValue::String("ok".into()))],
+    }])
+    .unwrap();
+
+    // 3. `retry_on_snapshot_expired` executes at most `MAX_SNAPSHOT_EXPIRED_RETRIES + 1` attempts
+    // (kills `attempt < MAX_SNAPSHOT_EXPIRED_RETRIES` -> `<=`, `&& -> ||`, and `+= -> *=` mutants).
+    let mut always_fail_calls = 0usize;
+    let err = retry_on_snapshot_expired::<()>(|| {
+        always_fail_calls += 1;
+        assert!(
+            always_fail_calls <= MAX_SNAPSHOT_EXPIRED_RETRIES + 2,
+            "retry_on_snapshot_expired entered an infinite retry loop"
+        );
+        Err(ElmdbError::new(ErrorCode::SnapshotExpired, "expired"))
+    })
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::SnapshotExpired);
+    assert_eq!(
+        always_fail_calls,
+        MAX_SNAPSHOT_EXPIRED_RETRIES + 1,
+        "must run initial attempt + exact MAX_SNAPSHOT_EXPIRED_RETRIES retries"
+    );
+
+    let mut non_expired_calls = 0usize;
+    let non_exp_err = retry_on_snapshot_expired::<()>(|| {
+        non_expired_calls += 1;
+        assert!(non_expired_calls <= 2, "must not retry non-SnapshotExpired errors");
+        Err(ElmdbError::new(ErrorCode::InvalidArgument, "bad arg"))
+    })
+    .unwrap_err();
+    assert_eq!(non_exp_err.code, ErrorCode::InvalidArgument);
+    assert_eq!(non_expired_calls, 1);
+
+    let mut succeed_on_last_calls = 0usize;
+    let ok = retry_on_snapshot_expired(|| {
+        succeed_on_last_calls += 1;
+        if succeed_on_last_calls <= MAX_SNAPSHOT_EXPIRED_RETRIES {
+            Err(ElmdbError::new(ErrorCode::SnapshotExpired, "expired"))
+        } else {
+            Ok(99u64)
+        }
+    })
+    .unwrap();
+    assert_eq!(ok, 99);
+    assert_eq!(succeed_on_last_calls, MAX_SNAPSHOT_EXPIRED_RETRIES + 1);
+
+    // 4. Exhaustive `ReadView` coverage (both Direct and Active txn), `next_counter_bounded`,
+    // `apply_schema_change` cache clear, `is_read_seq_durable`, and `close_inner`.
+    db.execute_batch(&[WireOp::Link {
+        rel_kind: "LINKS".into(),
+        source: EntityTarget::ExternalId("n1".into()),
+        target: EntityTarget::ExternalId("n2".into()),
+        weight: None,
+        info: None,
+    }])
+    .unwrap();
+    assert_eq!(db.next_counter_bounded("c1", 10).unwrap(), 1);
+    assert_eq!(db.next_counter_bounded("c1", 10).unwrap(), 2);
+
+    let q = crate::QuerySpec {
+        source: crate::QuerySource::Type { type_name: "Note".into(), include_trashed: false },
+        steps: vec![],
+        terminal: Some(crate::QueryTerminal::Count),
+        explain: false,
+    };
+    let assert_read_view = |v: &ReadView<'_, '_>| -> Result<()> {
+        assert!(v.schema().type_by_name("Note").is_some());
+        assert!(v.read_seq() > 0);
+        assert!(v.get_row("n1")?.is_some());
+        assert!(v.get_row("missing")?.is_none());
+        assert!(v.get_row_resolved("n1")?.is_some());
+        assert!(v.get_canonical_row_resolved("n1")?.is_some());
+        assert_eq!(v.get_field("n1", "t")?, Some(CanonicalValue::String("hi".into())));
+        assert_eq!(v.get_edges("n1", Some("LINKS"), EdgeDir::Out)?.len(), 1);
+        assert_eq!(v.get_edges("n2", Some("LINKS"), EdgeDir::In)?.len(), 1);
+        assert_eq!(v.get_edges("n1", Some("LINKS"), EdgeDir::Both)?.len(), 1);
+        assert_eq!(v.get_edges_resolved("n1", Some("LINKS"), EdgeDir::Out)?.len(), 1);
+        assert_eq!(v.get_canonical_edges_resolved("n1", Some("LINKS"), EdgeDir::Out)?.len(), 1);
+        assert_eq!(v.get_canonical_edges_resolved_filtered("n1", Some("LINKS"), EdgeDir::Out, Some("n2"))?.len(), 1);
+        assert!(v.get_canonical_edges_resolved_filtered("n1", Some("LINKS"), EdgeDir::Out, Some("n1"))?.is_empty());
+        assert_eq!(v.get_counter("c1")?, 2);
+        assert_eq!(v.list_counters()?.get("c1"), Some(&2));
+        assert!(!v.changed_since(&["Note"], &ChangedPosition::at(elmdb_hardwood::Seq::NONE), 10)?.ids.is_empty());
+        assert!(v.read_cursor("proj/test")?.is_some());
+        let plan = compile_query_spec(v.schema(), &q, &mut |_: &str| Ok(None))?;
+        let out = v.execute_query(&plan, ExecBudgets::default())?;
+        assert!(matches!(out.result, elmdb_query::QueryResult::Count(2)));
+        let ans = v.execute_query_spec(&q, ExecBudgets::default())?;
+        assert!(matches!(ans.body, crate::QueryAnswerBody::Count { count: 2 }));
+        Ok(())
+    };
+    db.read_scoped(assert_read_view).unwrap();
+    db.transact_scoped(TransactOptions::default(), || db.read_scoped(assert_read_view)).unwrap();
+
+    // Populate query plan cache, then apply a real schema change (epoch bumps) and confirm
+    // cache clears.
+    let _ = db.execute_query_spec(&q, ExecBudgets::default()).unwrap();
+    assert!(db.query_engine.cache_stats().entries >= 1);
+    let schema2: Schema = serde_json::from_value(serde_json::json!({
+        "types": { "Note": { "fields": { "t": { "type": "string" }, "extra": { "type": "string", "optional": true } } } },
+        "relations": { "LINKS": { "endpoints": [{ "source": "Note", "target": "Note" }] } }
+    }))
+    .unwrap();
+    db.set_schema(&schema2).unwrap();
+    assert_eq!(db.query_engine.cache_stats().entries, 0, "schema epoch change must clear plan cache");
+
+    // `is_read_seq_durable`: unsynced commit is not yet durable until `sync()` or `wait_durable_async()`.
+    let dir_grp = tempfile::tempdir().unwrap();
+    let db_grp = Database::open(dir_grp.path(), OpenOptions::default()).unwrap();
+    assert!(db_grp.is_read_seq_durable(0).unwrap());
+    assert_eq!(db_grp.durability_worker_sync_count(), 0);
+    db_grp.set_schema(&schema).unwrap();
+    let grp_seq = db_grp.last_commit().unwrap();
+    assert!(grp_seq > 0);
+    assert!(!db_grp.is_read_seq_durable(grp_seq).unwrap());
+    let wait_seq = |seq: u64| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        db_grp.wait_durable_async(
+            seq,
+            Box::new(move |res| {
+                let _ = tx.send(res);
+            }),
+        );
+        rx.recv().unwrap().unwrap()
+    };
+    let out1 = wait_seq(grp_seq);
+    assert!(matches!(out1, elmdb_hardwood::WaitDurableOutcome::Durable { .. }));
+    assert!(db_grp.is_read_seq_durable(grp_seq).unwrap());
+    assert_eq!(db_grp.durability_worker_sync_count(), 1);
+    db_grp
+        .execute_batch(&[WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some("g1".into()),
+            fields: vec![("t".into(), CanonicalValue::String("v1".into()))],
+        }])
+        .unwrap();
+    let grp_seq2 = db_grp.last_commit().unwrap();
+    let out2 = wait_seq(grp_seq2);
+    assert!(matches!(out2, elmdb_hardwood::WaitDurableOutcome::Durable { .. }));
+    assert_eq!(db_grp.durability_worker_sync_count(), 2);
+    db_grp.close().unwrap();
+
+    // `close()` inside `read_scoped` is rejected with `ReadOnly`; outside it closes the handle.
+    db.read_scoped(|_| {
+        assert_eq!(db.close().unwrap_err().code, ErrorCode::ReadOnly);
+        Ok(())
+    })
+    .unwrap();
+    db.close().unwrap();
+    assert_eq!(db.get_row("n1").unwrap_err().code, ErrorCode::Closed);
+}
+
+#[test]
+fn stage1a_drop_closes_unclosed_database_and_owner_thread_override_enables_zero_hop_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let main_tid = std::thread::current().id();
+    let path = dir.path().to_path_buf();
+    // Open on a background thread with `owner_thread: Some(main_tid)` (simulating `openAsync`).
+    let db = std::thread::spawn(move || {
+        Database::open(&path, OpenOptions { owner_thread: Some(main_tid), ..OpenOptions::default() }).unwrap()
+    })
+    .join()
+    .unwrap();
+
+    let schema: Schema = serde_json::from_value(serde_json::json!({
+        "types": { "Note": { "fields": { "t": { "type": "string" } } } },
+        "relations": {}
+    }))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+    db.execute_batch(&[WireOp::Create {
+        type_name: "Note".into(),
+        external_id: Some("d1".into()),
+        fields: vec![("t".into(), CanonicalValue::String("dropped".into()))],
+    }])
+    .unwrap();
+
+    // Nested `read_scoped` + `last_commit` on main thread works without actor re-entrancy failure.
+    let (title, head) = db
+        .read_scoped(|v| {
+            let row = v.get_row("d1")?.expect("d1");
+            let head = db.last_commit()?;
+            Ok((row.fields.get("t").cloned(), head))
+        })
+        .unwrap();
+    assert_eq!(title, Some(CanonicalValue::String("dropped".into())));
+    assert!(head > 0);
+
+    // Intentionally drop WITHOUT calling `db.close()`: `Drop` must mark lifecycle closed and
+    // sync/close cleanly so a subsequent open sees the committed data without leaking the actor thread.
+    let lc = Arc::clone(&db.lifecycle);
+    assert!(!lc.closed.load(Ordering::SeqCst));
+    drop(db);
+    assert!(lc.closed.load(Ordering::SeqCst), "Database::Drop must close lifecycle");
+
+    let reopened = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let row = reopened.get_row("d1").unwrap().expect("d1 persisted across Drop");
+    assert_eq!(row.fields.get("t"), Some(&CanonicalValue::String("dropped".into())));
+    reopened.close().unwrap();
+}
+
+#[test]
+fn stage1a_close_at_exit_drain_timeout_still_closes_store_without_hanging() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    // Hold a LifecycleGuard so `close_at_exit` hits drain timeout (`on_drained_close` skipped).
+    let held = db.lifecycle.enter_op().unwrap();
+    db.close_at_exit(Duration::from_millis(20)).unwrap();
+    // Store must ALREADY be closed so pending `waitDurable` settles with `Closed` and Drop never hangs.
+    assert!(matches!(db.store.committed(), Err(elmdb_hardwood::HardwoodError::Closed)));
+    drop(held);
+    drop(db);
+}
+
+#[test]
+fn stage1b_transact_holds_kept_recovery_lost_commit_zero_write_and_nested() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let schema: Schema = serde_json::from_value(serde_json::json!({
+        "types": { "Note": { "fields": { "t": { "type": "string" } } } },
+        "relations": {}
+    }))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+
+    // Commit S1 durably.
+    let r1 = db
+        .transact_scoped_receipt(TransactOptions::default(), || {
+            db.execute_batch(&[WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("n1".into()),
+                fields: vec![("t".into(), CanonicalValue::String("kept".into()))],
+            }])
+        })
+        .unwrap();
+    let s1 = r1.seq.expect("s1 committed");
+    db.sync().unwrap();
+
+    // Snapshot on-disk files with S1 durable, before S2.
+    let crash_dir = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == "data" || name_str.starts_with("journal-") {
+            std::fs::copy(entry.path(), crash_dir.path().join(&name)).unwrap();
+        }
+    }
+
+    // Commit S2 on live DB (not present in crash_dir).
+    let r2 = db
+        .transact_scoped_receipt(TransactOptions::default(), || {
+            db.execute_batch(&[WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("n2".into()),
+                fields: vec![("t".into(), CanonicalValue::String("lost".into()))],
+            }])
+        })
+        .unwrap();
+    let s2 = r2.seq.expect("s2 committed");
+
+    // Nested transaction with `holds` is rejected with InvalidArgument.
+    let nested_err = db
+        .transact_scoped(TransactOptions::default(), || {
+            db.transact_scoped(TransactOptions { holds: Some(s2), ..TransactOptions::default() }, || Ok(()))
+        })
+        .unwrap_err();
+    assert_eq!(nested_err.code, ErrorCode::InvalidArgument);
+
+    // Zero-write transaction with `holds: Some(s2)` succeeds, returns `seq: None`, and does NOT advance `last_commit`.
+    let head_before = db.last_commit().unwrap();
+    let ro_holds = db
+        .transact_scoped_receipt(TransactOptions { holds: Some(s2), ..TransactOptions::default() }, || db.get_row("n2"))
+        .unwrap();
+    assert!(ro_holds.seq.is_none());
+    assert_eq!(ro_holds.read_seq, head_before);
+    assert_eq!(db.last_commit().unwrap(), head_before);
+
+    // Out-of-range `holds: Some(u64::MAX)` returns `InvalidArgument` (consistent with `durable()` / `wait_durable_async()`).
+    let bad_seq_err = db
+        .transact_scoped_receipt(TransactOptions { holds: Some(u64::MAX), ..TransactOptions::default() }, || Ok(()))
+        .unwrap_err();
+    assert_eq!(bad_seq_err.code, ErrorCode::InvalidArgument);
+
+    // `holds: Some(0)` (Seq::NONE) always passes.
+    let zero_holds = db
+        .transact_scoped_receipt(TransactOptions { holds: Some(0), ..TransactOptions::default() }, || Ok(7u32))
+        .unwrap();
+    assert_eq!(zero_holds.value, 7);
+    assert!(zero_holds.seq.is_none());
+
+    // `holds` on a `read_only: true` DB handle returns `ReadOnly`.
+    let ro_db = Database::open(dir.path(), OpenOptions { read_only: true, ..OpenOptions::default() }).unwrap();
+    let ro_err = ro_db
+        .transact_scoped(TransactOptions { holds: Some(s1), ..TransactOptions::default() }, || Ok(()))
+        .unwrap_err();
+    assert_eq!(ro_err.code, ErrorCode::ReadOnly);
+    ro_db.close().unwrap();
+    db.close().unwrap();
+
+    // Inject torn journal tail past S1 in `crash_dir` and reopen -> real hardwood recovery bumps epoch!
+    let seg = std::fs::read_dir(crash_dir.path())
+        .unwrap()
+        .filter_map(std::result::Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("journal-")))
+        .expect("journal segment");
+    {
+        let mut f = std::fs::OpenOptions::new().write(true).open(&seg).unwrap();
+        f.seek(SeekFrom::Start(4 * 4096)).unwrap();
+        f.write_all(&[0xAA; 2 * 4096]).unwrap();
+        f.sync_all().unwrap();
+    }
+    let rec = Database::open(crash_dir.path(), OpenOptions::default()).unwrap();
+    assert!(rec.open_report().restored.is_some(), "crash_dir must report restored");
+
+    // Lost commit S2 is refused BEFORE callback runs with `ErrorCode::DurabilityLost` and zero writes.
+    let mut called = false;
+    let lost_err = rec
+        .transact_scoped_receipt(TransactOptions { holds: Some(s2), ..TransactOptions::default() }, || {
+            called = true;
+            rec.execute_batch(&[WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("should-not-exist".into()),
+                fields: vec![("t".into(), CanonicalValue::String("bad".into()))],
+            }])
+        })
+        .unwrap_err();
+    assert_eq!(lost_err.code, ErrorCode::DurabilityLost);
+    assert!(!called, "callback must NOT run when holds check fails");
+    assert!(rec.get_row("should-not-exist").unwrap().is_none());
+
+    // Kept commit S1 SUCCEEDS across recovery epoch bump and commits cleanly!
+    let kept_res = rec
+        .transact_scoped_receipt(TransactOptions { holds: Some(s1), ..TransactOptions::default() }, || {
+            let in_cb_head = rec.last_commit()?;
+            rec.execute_batch(&[WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("n3".into()),
+                fields: vec![("t".into(), CanonicalValue::String("after-recovery".into()))],
+            }])?;
+            Ok(in_cb_head)
+        })
+        .unwrap();
+    assert!(
+        u64_to_seq(kept_res.value).epoch() > u64_to_seq(s1).epoch(),
+        "last_commit() inside callback must already reflect the new recovery epoch (got {}, s1={})",
+        kept_res.value,
+        s1
+    );
+    assert!(kept_res.seq.expect("n3 committed") > kept_res.value);
+    assert!(rec.get_row("n3").unwrap().is_some());
+    rec.close().unwrap();
+}
+
+#[test]
+fn stage1c_clear_and_replace_with_reset_watch_clocks_and_accept_subsequent_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let schema: Schema = serde_json::from_value(serde_json::json!({
+        "types": { "Note": { "fields": { "t": { "type": "string" } } } },
+        "relations": {}
+    }))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+
+    // Advance `commit_seq` several times before registering a live watch.
+    for i in 0..5 {
+        db.execute_batch(&[WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some(format!("n{i}")),
+            fields: vec![("t".into(), CanonicalValue::String(format!("v{i}")))],
+        }])
+        .unwrap();
+    }
+    use crate::QueryAnswerBody;
+    let spec: QuerySpec = serde_json::from_value(serde_json::json!({
+        "source": { "kind": "type", "typeName": "Note" },
+        "terminal": { "kind": "count" }
+    }))
+    .unwrap();
+    let policy = WatchPolicy { min_gap_ms: 0, ..WatchPolicy::default() };
+    let (wid, init_ans) = db.register_query_watch(&spec, policy, 100).unwrap();
+    assert!(matches!(init_ans.body, QueryAnswerBody::Count { count: 5 }));
+    assert!(db.watches_settled());
+
+    // 1. `clear()` resets engine state and re-anchors hub clocks to the post-clear commit_seq:
+    //    watch becomes dirty, reruns cleanly, settles with count 0, and receives the very next
+    //    commit without dropping it!
+    db.clear().unwrap();
+    let post_clear_seq = db.last_commit().unwrap();
+    assert_eq!(db.hub.stats().latest_seq, post_clear_seq);
+    assert_eq!(db.tick_watches(200).due_ids, vec![wid]);
+    let (after_clear, changed) = db.rerun_query_watch(wid, &spec, 200, 1).unwrap();
+    assert!(changed);
+    assert!(matches!(after_clear.body, QueryAnswerBody::Count { count: 0 }));
+    assert!(db.watches_settled(), "watch must settle cleanly after clear() without livelock");
+
+    db.execute_batch(&[WireOp::Create {
+        type_name: "Note".into(),
+        external_id: Some("post-clear".into()),
+        fields: vec![("t".into(), CanonicalValue::String("fresh".into()))],
+    }])
+    .unwrap();
+    assert_eq!(db.tick_watches(300).due_ids, vec![wid], "post-clear commit must dirty watch");
+    let (after_put, changed2) = db.rerun_query_watch(wid, &spec, 300, 1).unwrap();
+    assert!(changed2);
+    assert!(matches!(after_put.body, QueryAnswerBody::Count { count: 1 }));
+    assert!(db.watches_settled());
+
+    // 2. `replace_with()` from a donor DB with strictly LOWER commit_seq: watch reruns,
+    //    delivers the donor's count, settles, and receives subsequent writes at lower seq!
+    let donor_dir = tempfile::tempdir().unwrap();
+    let donor = Database::open(donor_dir.path(), OpenOptions::default()).unwrap();
+    donor.set_schema(&schema).unwrap();
+    donor
+        .execute_batch(&[
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("d1".into()),
+                fields: vec![("t".into(), CanonicalValue::String("donor1".into()))],
+            },
+            WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some("d2".into()),
+                fields: vec![("t".into(), CanonicalValue::String("donor2".into()))],
+            },
+        ])
+        .unwrap();
+    let donor_seq = donor.last_commit().unwrap();
+    donor.close().unwrap();
+
+    // Bump target's `schema_epoch` above donor's epoch before replacing so `replace_with` lowers
+    // `schema_epoch` (2 -> 1), verifying neither `InvalidationIndex` nor `WatchScheduler` stalls!
+    let schema_v2: Schema = serde_json::from_value(serde_json::json!({
+        "types": { "Note": { "fields": { "t": { "type": "string" }, "extra": { "type": "string", "optional": true } } } },
+        "relations": {}
+    }))
+    .unwrap();
+    db.set_schema(&schema_v2).unwrap();
+    for i in 0..4 {
+        db.execute_batch(&[WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some(format!("pre-rep-{i}")),
+            fields: vec![("t".into(), CanonicalValue::String("x".into()))],
+        }])
+        .unwrap();
+    }
+    let _ = db.rerun_query_watch(wid, &spec, 400, 1).unwrap();
+    let pre_rep_seq = db.hub.stats().latest_seq;
+    assert!(pre_rep_seq > donor_seq, "target seq ({pre_rep_seq}) must exceed donor seq ({donor_seq})");
+
+    db.replace_with(donor_dir.path()).unwrap();
+    let post_rep_seq = db.last_commit().unwrap();
+    assert_eq!(
+        db.hub.stats().latest_seq,
+        post_rep_seq,
+        "replace_with must reset hub latest_seq to post-replace commit_seq"
+    );
+    assert_eq!(db.hub.stats().latest_maint_seq, 0);
+    assert_eq!(db.tick_watches(500).due_ids, vec![wid]);
+    let (after_rep, changed3) = db.rerun_query_watch(wid, &spec, 500, 1).unwrap();
+    assert!(changed3);
+    assert!(matches!(after_rep.body, QueryAnswerBody::Count { count: 2 }));
+    assert!(db.watches_settled());
+
+    db.execute_batch(&[WireOp::Create {
+        type_name: "Note".into(),
+        external_id: Some("post-rep".into()),
+        fields: vec![("t".into(), CanonicalValue::String("after".into()))],
+    }])
+    .unwrap();
+    assert_eq!(db.tick_watches(600).due_ids, vec![wid]);
+    let (after_rep_put, changed4) = db.rerun_query_watch(wid, &spec, 600, 1).unwrap();
+    assert!(changed4);
+    assert!(matches!(after_rep_put.body, QueryAnswerBody::Count { count: 3 }));
+    assert!(db.watches_settled());
+
+    assert!(!db.changed_elsewhere().unwrap());
+
+    // 3. `catch_up_cross_process` detects commits written by a second handle on the same directory
+    //    and returns the dirtied watch IDs.
+    let db2 = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let (wid2, init2) = db2.register_query_watch(&spec, policy, 700).unwrap();
+    assert!(matches!(init2.body, QueryAnswerBody::Count { count: 3 }));
+    db.execute_batch(&[WireOp::Create {
+        type_name: "Note".into(),
+        external_id: Some("xhandle".into()),
+        fields: vec![("t".into(), CanonicalValue::String("from-db1".into()))],
+    }])
+    .unwrap();
+    let dirtied = db2.catch_up_cross_process(710).unwrap();
+    assert_eq!(dirtied, vec![wid2], "catch_up_cross_process must return dirtied watch IDs");
+    db2.close().unwrap();
+
+    db.close().unwrap();
+}
+
+#[test]
+fn stage2d_tracked_closure_watch_lifecycle_invalidation_and_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let schema: Schema = serde_json::from_value(serde_json::json!({
+        "types": {
+            "Doc": { "fields": { "title": { "type": "string" } } },
+            "Other": { "fields": { "note": { "type": "string" } } }
+        },
+        "relations": {}
+    }))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+    db.execute_batch(&[WireOp::Create {
+        type_name: "Doc".into(),
+        external_id: Some("d1".into()),
+        fields: vec![("title".into(), CanonicalValue::String("v1".into()))],
+    }])
+    .unwrap();
+
+    // 1. Register tracked closure watch on `d1` (and an absent key `d-missing` on watch 2).
+    let (title, seq1) = db.read_tracked_watch(1, |view| view.get_field("d1", "title")).unwrap();
+    assert_eq!(title, Some(CanonicalValue::String("v1".into())));
+    assert!(seq1 > 0);
+    let (missing, _seq2) = db.read_tracked_watch(2, |view| view.get_row("d-missing")).unwrap();
+    assert!(missing.is_none());
+
+    // No commit yet -> fast path returns false!
+    assert!(!db.tracked_watch_changed(1).unwrap());
+    assert!(!db.tracked_watch_changed(2).unwrap());
+    // Unknown watch ID fails safe -> true!
+    assert!(db.tracked_watch_changed(999).unwrap());
+
+    // 2. Unrelated write to `Other` -> BOTH watches report false!
+    db.execute_batch(&[WireOp::Create {
+        type_name: "Other".into(),
+        external_id: Some("o1".into()),
+        fields: vec![("note".into(), CanonicalValue::String("unrelated".into()))],
+    }])
+    .unwrap();
+    assert!(!db.tracked_watch_changed(1).unwrap(), "unrelated commit must not dirty watch 1");
+    assert!(!db.tracked_watch_changed(2).unwrap(), "unrelated commit must not dirty watch 2");
+    // Second check after advancing `last_seq` hits O(1) `head == last_seq` fast path!
+    assert!(!db.tracked_watch_changed(1).unwrap());
+
+    // 3. Related write to `d1` -> watch 1 reports true, watch 2 still false!
+    db.execute_batch(&[WireOp::Patch {
+        target: EntityTarget::ExternalId("d1".into()),
+        fields: vec![("title".into(), CanonicalValue::String("v2".into()))],
+    }])
+    .unwrap();
+    assert!(db.tracked_watch_changed(1).unwrap(), "patching watched entity must dirty watch 1");
+    assert!(!db.tracked_watch_changed(2).unwrap(), "watch 2 on absent key must remain clean");
+
+    // Re-running watch 1 refreshes its ranges and resets to clean.
+    let (title2, _) = db.read_tracked_watch(1, |view| view.get_field("d1", "title")).unwrap();
+    assert_eq!(title2, Some(CanonicalValue::String("v2".into())));
+    assert!(!db.tracked_watch_changed(1).unwrap());
+
+    // 4. Creating previously absent `d-missing` -> watch 2 reports true, watch 1 still false AND
+    //    watch 1's `last_seq` advances to the verified watermark!
+    let seq_before_abs = db.tracked_watches.lock().unwrap().get(&1).unwrap().last_seq;
+    db.execute_batch(&[WireOp::Create {
+        type_name: "Doc".into(),
+        external_id: Some("d-missing".into()),
+        fields: vec![("title".into(), CanonicalValue::String("born".into()))],
+    }])
+    .unwrap();
+    assert!(db.tracked_watch_changed(2).unwrap(), "creating previously absent key must dirty watch 2");
+    assert!(!db.tracked_watch_changed(1).unwrap(), "sibling entity create must not dirty watch 1");
+    let seq_after_abs = db.tracked_watches.lock().unwrap().get(&1).unwrap().last_seq;
+    assert!(seq_after_abs > seq_before_abs, "clean tracked_watch_changed must advance last_seq");
+
+    // 5. Cross-handle schema evolution observed via `read_tracked_watch` invalidates AND publishes
+    //    the newer schema monotonically on `db`! Also same-path cross-handle active write guard.
+    let db2 = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let before_epoch = db.enter_op().unwrap().schema().epoch;
+    db2.rename_field("Doc", "title", "headline").unwrap();
+    assert!(db.tracked_watch_changed(1).unwrap(), "cross-handle schema change must dirty tracked watch");
+    let (hdr_val, _) = db.read_tracked_watch(1, |view| view.get_field("d1", "headline")).unwrap();
+    assert_eq!(hdr_val, Some(CanonicalValue::String("v2".into())));
+    assert!(
+        db.enter_op().unwrap().schema().epoch > before_epoch,
+        "read_tracked_watch must publish newer cross-handle schema monotonically"
+    );
+    assert!(!db.tracked_watch_changed(1).unwrap());
+    let same_path_err =
+        db2.transact_scoped(TransactOptions::default(), || db.read_tracked_watch(1, |_| Ok(()))).unwrap_err();
+    assert_eq!(same_path_err.code, ErrorCode::InvalidArgument);
+    db2.close().unwrap();
+
+    // 6. `clear()` resets tracked watch entries (`ranges = None`, `last_seq = Seq::NONE`).
+    db.clear().unwrap();
+    {
+        let map = db.tracked_watches.lock().unwrap();
+        let e = map.get(&1).unwrap();
+        assert!(e.ranges.is_none());
+        assert_eq!(e.last_seq, Seq::NONE);
+    }
+    assert!(db.tracked_watch_changed(1).unwrap(), "clear() must invalidate tracked watches");
+
+    // 7. Re-entrancy guards (Critical #1): nesting `read_tracked_watch` OR `tracked_watch_changed`
+    //    inside `read_scoped` or `transact_scoped` is refused without self-deadlock!
+    let nested_ro = db.read_scoped(|_| db.read_tracked_watch(3, |_| Ok(()))).unwrap_err();
+    assert_eq!(nested_ro.code, ErrorCode::ReadOnly);
+    let nested_rw =
+        db.transact_scoped(TransactOptions::default(), || db.read_tracked_watch(3, |_| Ok(()))).unwrap_err();
+    assert_eq!(nested_rw.code, ErrorCode::InvalidArgument);
+    let chk_in_ro = db.read_scoped(|_| db.tracked_watch_changed(1)).unwrap_err();
+    assert_eq!(chk_in_ro.code, ErrorCode::ReadOnly);
+    let chk_in_rw = db.transact_scoped(TransactOptions::default(), || db.tracked_watch_changed(1)).unwrap_err();
+    assert_eq!(chk_in_rw.code, ErrorCode::InvalidArgument);
+
+    // 8. `read_only: true` handle (Critical #2): `tracked_watch_changed` MUST fail safe (`true`)
+    //    so external commits are never permanently masked by pinned `ReadOnly::seq()`!
+    db.sync().unwrap();
+    let db_ro = Database::open(dir.path(), OpenOptions { read_only: true, ..Default::default() }).unwrap();
+    let _ = db_ro.read_tracked_watch(10, |view| view.get_row("d1")).unwrap();
+    assert!(db_ro.tracked_watch_changed(10).unwrap(), "read_only tracked_watch_changed must fail safe");
+    db_ro.close().unwrap();
+
+    // 9. `unregister_tracked_watch`, `stop_watches()`, and `close()` all release tracked entries.
+    assert!(db.unregister_tracked_watch(1));
+    assert!(!db.unregister_tracked_watch(1));
+    assert!(db.tracked_watch_changed(1).unwrap());
+    let _ = db.read_tracked_watch(20, |view| view.get_row("d1")).unwrap();
+    db.stop_watches();
+    assert!(!db.unregister_tracked_watch(20), "stop_watches must clear tracked_watches");
+    let _ = db.read_tracked_watch(21, |view| view.get_row("d1")).unwrap();
+    db.close().unwrap();
+    assert!(!db.unregister_tracked_watch(21), "close must clear tracked_watches");
+}
+
+#[test]
+fn stage3b_drain_due_watch_and_rerun_registered_watch_unit() {
+    use crate::QueryAnswerBody;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    let schema: Schema = serde_json::from_value(serde_json::json!({
+        "types": {
+            "Item": {
+                "fields": { "score": { "type": "integer" } },
+                "indexes": { "by_score": { "kind": "value", "fields": ["score"] } }
+            }
+        }
+    }))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+
+    let q: QuerySpec = serde_json::from_value(serde_json::json!({
+        "source": { "kind": "type", "typeName": "Item" },
+        "steps": [{ "kind": "filter", "expr": { "op": "range", "field": "score", "low": [10, true], "high": [20, true] } }],
+        "terminal": { "kind": "count" }
+    }))
+    .unwrap();
+    let policy = WatchPolicy { min_gap_ms: 0, adaptive_multiplier: 0, ..WatchPolicy::default() };
+    let (wid, init_ans) = db.register_query_watch(&q, policy, 1_000).unwrap();
+    assert_eq!(init_ans.body, QueryAnswerBody::Count { count: 0 });
+
+    // Unknown watch ID fails cleanly on `rerun_registered_watch`.
+    let err = db.rerun_registered_watch(WatchId(999_999), 1_010, 1).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+    // Idle when settled.
+    assert!(matches!(db.drain_due_watch(1_010, 0, Some(1)), DrainDueWatch::Idle { settled: true, .. }));
+
+    // Dirty watch via in-range write, verify `NeedsOwnerFilter` on mismatched expected count (both actual != expected).
+    db.execute_batch(&[WireOp::Create {
+        type_name: "Item".into(),
+        external_id: Some("i1".into()),
+        fields: vec![("score".into(), CanonicalValue::Int(15))],
+    }])
+    .unwrap();
+    assert!(matches!(db.drain_due_watch(1_020, 0, Some(2)), DrainDueWatch::NeedsOwnerFilter));
+    // `rerun_registered_watch` reruns stored spec and updates `last_cost_ms`.
+    assert!(db.begin_watch_run(wid));
+    let (ans, changed) = db.rerun_registered_watch(wid, 1_020, 7).unwrap();
+    assert!(changed);
+    assert_eq!(ans.into_json().body, QueryAnswerBody::Count { count: 1 });
+    assert_eq!(db.watch_specs.lock().unwrap().get(&wid).unwrap().last_cost_ms, 7);
+
+    // Dirty again and drain via single-crossing `drain_due_watch`.
+    db.execute_batch(&[WireOp::Create {
+        type_name: "Item".into(),
+        external_id: Some("i2".into()),
+        fields: vec![("score".into(), CanonicalValue::Int(18))],
+    }])
+    .unwrap();
+    match db.drain_due_watch(1_030, 0, Some(1)) {
+        DrainDueWatch::Ran { watch_id, answer, changed, cost_ms } => {
+            assert_eq!(watch_id, wid);
+            assert!(changed);
+            assert!(cost_ms >= 1);
+            assert_eq!(answer.into_json().body, QueryAnswerBody::Count { count: 2 });
+        }
+        other => panic!("expected Ran, got {other:?}"),
+    }
+
+    // Dirty again and verify `WatchError` inside active transaction.
+    db.execute_batch(&[WireOp::Create {
+        type_name: "Item".into(),
+        external_id: Some("i3".into()),
+        fields: vec![("score".into(), CanonicalValue::Int(19))],
+    }])
+    .unwrap();
+    db.transact_scoped(TransactOptions::default(), || {
+        match db.drain_due_watch(1_040, 0, Some(1)) {
+            DrainDueWatch::WatchError { watch_id, error } => {
+                assert_eq!(watch_id, wid);
+                assert_eq!(error.code, ErrorCode::InvalidArgument);
+            }
+            other => panic!("expected WatchError, got {other:?}"),
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // Closed DB returns `Idle { settled: true }`.
+    db.close().unwrap();
+    assert!(matches!(db.drain_due_watch(1_050, 0, Some(1)), DrainDueWatch::Idle { settled: true, .. }));
+}
+
+#[cfg(not(loom))]
+#[test]
+fn db_split_accessors_watch_lifecycle_close_at_exit_and_host_hook_ops() {
+    use std::sync::Mutex;
+
+    use elmdb_invalidation::{WatchId, WatchPolicy};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    assert!(!db.is_read_only());
+    assert!(!db.in_unit());
+    assert_eq!(db.dir(), dir.path());
+    assert_eq!(db.pending_commit_seq(), None);
+    assert_eq!(db.durability_worker_sync_count(), 0);
+    assert!(std::ptr::eq(db.open_report(), &db.open_report));
+    assert!(db.open_report().restored.is_none());
+    assert!(Arc::ptr_eq(db.registry(), &db.registry));
+    assert!(std::ptr::eq(db.hub(), &db.hub));
+
+    let schema: Schema = serde_json::from_value(serde_json::json!({
+        "types": {
+            "Item": {
+                "fields": { "title": { "type": "string" } },
+                "indexes": {
+                    "by_title": { "kind": "value", "fields": ["title"] },
+                    "by_title_ord": { "kind": "order", "field": "title", "locale": "en" }
+                }
+            }
+        },
+        "relations": {
+            "LINK": { "endpoints": [{ "source": "Item", "target": "Item" }] }
+        }
+    }))
+    .unwrap();
+    db.set_schema(&schema).unwrap();
+
+    // `DirCleanupGuard`: `disarm()` keeps directory on drop; armed guard removes it.
+    let guard_dir = dir.path().join("cleanup_guard_test");
+    std::fs::create_dir(&guard_dir).unwrap();
+    {
+        let mut g = DirCleanupGuard(Some(guard_dir.clone()));
+        g.disarm();
+    }
+    assert!(guard_dir.exists(), "disarmed DirCleanupGuard must not remove directory");
+    {
+        let _g = DirCleanupGuard(Some(guard_dir.clone()));
+    }
+    assert!(!guard_dir.exists(), "armed DirCleanupGuard must remove directory on drop");
+
+    // `registry()` returns the live ProjectionRegistry wired to this DB's schema indexes.
+    {
+        let eng = db.enter_op().unwrap();
+        let statuses = db.registry().index_status(&eng).unwrap();
+        assert_eq!(statuses.len(), 2);
+        assert!(statuses.iter().any(|s| s.name == "by_title"));
+    }
+
+    // Read-only handle: `is_read_only() == true`, `register_host_before_commit` is refused, and
+    // `adopt_replacement` with an unbuilt `Order` index must not attempt a maintenance write
+    // (kills `delete !` on `if !self.read_only` in `rebuild_engine_after_replacement`).
+    let ro = Database::open(dir.path(), OpenOptions { read_only: true, ..Default::default() }).unwrap();
+    assert!(ro.is_read_only());
+    let ro_err = ro.register_host_before_commit(elmdb_engine::TypeMask::all(), Arc::new(|_| Ok(None))).unwrap_err();
+    assert_eq!(ro_err.code, ErrorCode::ReadOnly);
+    assert!(ro.adopt_replacement(0).unwrap());
+    ro.close().unwrap();
+
+    // Host `beforeCommit` hook observes all 5 entity ops (`create`, `update`, `trash`, `restore`, `destroy`)
+    // and edge ops (`link`, `update_edge`, `unlink`), and sees `pending_commit_seq().is_some()`.
+    let seen_ops: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_edge_ops: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_ops_cb = Arc::clone(&seen_ops);
+    let seen_edge_ops_cb = Arc::clone(&seen_edge_ops);
+    let hook_id = db
+        .register_host_before_commit(
+            elmdb_engine::TypeMask::all(),
+            Arc::new(move |delta| {
+                let mut g = seen_ops_cb.lock().unwrap();
+                for e in &delta.entities {
+                    g.push(e.op);
+                }
+                let mut eg = seen_edge_ops_cb.lock().unwrap();
+                for e in &delta.edges {
+                    eg.push(e.op);
+                }
+                Ok(None)
+            }),
+        )
+        .unwrap();
+
+    db.transact_scoped(TransactOptions::default(), || {
+        assert!(db.in_unit());
+        db.execute_batch(&[WireOp::Create {
+            type_name: "Item".into(),
+            external_id: Some("e1".into()),
+            fields: vec![("title".into(), CanonicalValue::String("v1".into()))],
+        }])?;
+        assert!(db.pending_commit_seq().is_some());
+        Ok(())
+    })
+    .unwrap();
+    // `restore_loaded_timestamps` persists explicit created/updated timestamps (kills `-> Ok(())`).
+    db.restore_loaded_timestamps(&[("e1".into(), 111_222, 333_444, 0)], &[]).unwrap();
+    let restored_row = db.get_row("e1").unwrap().unwrap();
+    assert_eq!(restored_row.created_at_ms, 111_222);
+    assert_eq!(restored_row.updated_at_ms, 333_444);
+    db.execute_batch(&[WireOp::Patch {
+        target: EntityTarget::ExternalId("e1".into()),
+        fields: vec![("title".into(), CanonicalValue::String("v2".into()))],
+    }])
+    .unwrap();
+    // Self-loop edge link -> `EdgeDir::Both` dedup check -> unlink!
+    db.execute_batch(&[WireOp::Link {
+        source: EntityTarget::ExternalId("e1".into()),
+        rel_kind: "LINK".into(),
+        target: EntityTarget::ExternalId("e1".into()),
+        weight: None,
+        info: Some(CanonicalValue::Int(1)),
+    }])
+    .unwrap();
+    let both_edges = db
+        .read_scoped(|view| view.get_canonical_edges_resolved_filtered("e1", Some("LINK"), EdgeDir::Both, Some("e1")))
+        .unwrap();
+    assert_eq!(both_edges.len(), 1, "EdgeDir::Both must deduplicate self-loop edge");
+    db.execute_batch(&[WireOp::Unlink {
+        source: EntityTarget::ExternalId("e1".into()),
+        rel_kind: Some("LINK".into()),
+        target: Some(EntityTarget::ExternalId("e1".into())),
+    }])
+    .unwrap();
+    db.execute_batch(&[WireOp::Trash { target: EntityTarget::ExternalId("e1".into()) }]).unwrap();
+    db.execute_batch(&[WireOp::Restore { target: EntityTarget::ExternalId("e1".into()) }]).unwrap();
+    db.execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("e1".into()) }]).unwrap();
+    assert_eq!(*seen_ops.lock().unwrap(), vec!["create", "update", "trash", "restore", "destroy"]);
+    assert_eq!(*seen_edge_ops.lock().unwrap(), vec!["link", "unlink"]);
+    assert!(db.unregister_before_commit(hook_id));
+    assert!(!db.unregister_before_commit(hook_id));
+
+    // Watch run lifecycle (`begin_watch_run` / `abort_watch_run` / `caught_up` / `watches_settled` / `stop_watches`).
+    let q: QuerySpec = serde_json::from_value(serde_json::json!({
+        "source": { "kind": "type", "typeName": "Item" },
+        "steps": [],
+        "terminal": { "kind": "count" }
+    }))
+    .unwrap();
+    let policy = WatchPolicy { min_gap_ms: 0, adaptive_multiplier: 0, ..WatchPolicy::default() };
+    let (wid, _) = db.register_query_watch(&q, policy, 100).unwrap();
+    assert!(!db.begin_watch_run(WatchId(999_999)));
+    assert!(db.begin_watch_run(wid));
+    assert!(db.abort_watch_run(wid, true, 110));
+    assert!(!db.abort_watch_run(WatchId(999_999), false, 110));
+    assert_eq!(db.next_due_watch(10_000, 0).watch_id, Some(wid));
+    assert!(!db.watches_settled());
+    assert!(!db.hub().watches_settled());
+    assert!(!db.caught_up(110, false));
+    assert!(db.unregister_watch(wid));
+    assert!(!db.unregister_watch(wid));
+    assert!(db.watches_settled());
+    assert!(db.caught_up(110, false));
+    assert!(!db.unregister_tracked_watch(999_999));
+    let ext_lid = db.on_found_elsewhere(Arc::new(|_| {})).unwrap();
+    assert!(db.off_found_elsewhere(ext_lid));
+    assert!(!db.off_found_elsewhere(ext_lid));
+    db.stop_watches();
+    db.close().unwrap();
+
+    // `close_at_exit` inside an active `transact_scoped`: aborts thread-local txn and returns immediately
+    // without waiting on its own OpGuard (`< 2s` kills `in_self_txn || in_self_read_scope` -> `&&`).
+    let dir_tx = tempfile::tempdir().unwrap();
+    let db_tx = Database::open(dir_tx.path(), OpenOptions::default()).unwrap();
+    let t_tx = std::time::Instant::now();
+    let res_tx = db_tx.transact_scoped(TransactOptions::default(), || {
+        assert_eq!(db_tx.close().unwrap_err().code, ErrorCode::InvalidArgument);
+        db_tx.close_at_exit(Duration::from_secs(5)).expect("close_at_exit inside txn must return Ok(())");
+        Ok(())
+    });
+    assert_eq!(res_tx.unwrap_err().code, ErrorCode::Internal, "outer commit must fail after close_at_exit");
+    assert!(t_tx.elapsed() < Duration::from_secs(2), "close_at_exit inside txn must not wait for 5s drain timeout");
+
+    // `close_at_exit` inside an active `read_scoped`: skips waiting on own OpGuard immediately.
+    let dir_ro = tempfile::tempdir().unwrap();
+    let db_ro = Database::open(dir_ro.path(), OpenOptions::default()).unwrap();
+    let t_ro = std::time::Instant::now();
+    db_ro
+        .read_scoped(|_| {
+            assert_eq!(db_ro.close().unwrap_err().code, ErrorCode::ReadOnly);
+            db_ro.close_at_exit(Duration::from_secs(5))?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        t_ro.elapsed() < Duration::from_secs(2),
+        "close_at_exit inside read_scoped must not wait for 5s drain timeout"
+    );
+}
