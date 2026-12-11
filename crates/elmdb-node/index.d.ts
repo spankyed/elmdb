@@ -119,6 +119,18 @@ export declare class Database {
   caughtUp(nowMs?: number | undefined | null, soon?: boolean | undefined | null): boolean
   watchesSettled(): boolean
   stopWatches(): void
+  /**
+   * Executes a synchronous read-only closure watch callback inside ONE zero-hop tracked
+   * snapshot (`hardwood::Db::read_tracked`) and stores its exact read ranges under `watch_id`.
+   */
+  readTrackedWatch(watchId: number, callback: () => unknown): { value: unknown; readSeq: number }
+  /**
+   * Returns `true` iff any range observed by tracked watch `watch_id` may have changed since
+   * its last tracked snapshot (0 disk reads on hardwood's in-memory commit journal).
+   */
+  trackedWatchChanged(watchId: number): boolean
+  /** Releases the tracked read ranges recorded for closure watch `watch_id`. */
+  unregisterTrackedWatch(watchId: number): boolean
   driveBackgroundWork(maxEntities?: number | undefined | null): boolean
   sync(): void
   syncAsync(): Promise<void>

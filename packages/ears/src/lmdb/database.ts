@@ -12,71 +12,30 @@ import type { AfterClock, CrossProcessWakeSource, EarsClock } from '../watch.ts'
 /** Canonical elmdb v2 on-disk format identifier. */
 export const DATABASE_FORMAT = 'elmdb/2';
 
-const DEFAULT_FALLBACK_POLL_MS = 250;
-
 /**
- * Built-in OS filesystem cross-process wake source using non-persistent `fs.watch(dir)`
- * (instant kqueue/inotify/ReadDirectoryChangesW wake on cross-process commits) paired with
- * a low-frequency `.unref()` fallback poll for exotic filesystems. Lazily attached ONLY while
- * watches are active and torn down immediately on last unregister / `close()`.
+ * Non-writing OS directory wake source used ONLY for `readOnly: true` handles (where hardwood
+ * writes zero session files so `onFoundElsewhere` is unavailable).
  */
-function createFsCrossProcessWake(dir: string, fallbackPollMs = DEFAULT_FALLBACK_POLL_MS): CrossProcessWakeSource {
+function createReadOnlyFsWake(dir: string): CrossProcessWakeSource {
   return {
     subscribe(onWake: () => void): () => void {
       let closed = false;
-      let scheduled = false;
-      let coalesceTimer: ReturnType<typeof setTimeout> | undefined;
-      let pollTimer: ReturnType<typeof setInterval> | undefined;
       let watcher: fs.FSWatcher | undefined;
-
-      const trigger = (): void => {
-        if (closed || scheduled) return;
-        scheduled = true;
-        coalesceTimer = setTimeout(() => {
-          coalesceTimer = undefined;
-          scheduled = false;
-          if (!closed) onWake();
-        }, 4);
-        coalesceTimer.unref?.();
-      };
-
+      const pollTimer = setInterval(() => {
+        if (!closed) onWake();
+      }, 250);
+      pollTimer.unref?.();
       try {
-        watcher = fs.watch(dir, { persistent: false }, (_eventType, filename) => {
-          if (closed) return;
-          if (
-            filename === null
-            || filename === undefined
-            || filename === 'data'
-            || filename === 'lock'
-            || String(filename).startsWith('journal-')
-          ) {
-            trigger();
-          }
-        });
-        watcher.on('error', () => {
-          // Fallback poll continues seamlessly if OS watcher emits an error.
-        });
-      } catch {
-        // Fallback poll handles filesystems where fs.watch is unavailable.
-      }
-
-      if (fallbackPollMs > 0) {
-        pollTimer = setInterval(() => {
+        watcher = fs.watch(dir, { persistent: false }, () => {
           if (!closed) onWake();
-        }, fallbackPollMs);
-        pollTimer.unref?.();
+        });
+        watcher.on('error', () => {});
+      } catch {
+        // Fallback poll continues seamlessly.
       }
-
       return () => {
         closed = true;
-        if (coalesceTimer !== undefined) {
-          clearTimeout(coalesceTimer);
-          coalesceTimer = undefined;
-        }
-        if (pollTimer !== undefined) {
-          clearInterval(pollTimer);
-          pollTimer = undefined;
-        }
+        clearInterval(pollTimer);
         if (watcher !== undefined) {
           try {
             watcher.close();
@@ -84,6 +43,38 @@ function createFsCrossProcessWake(dir: string, fallbackPollMs = DEFAULT_FALLBACK
             // Ignore close errors.
           }
           watcher = undefined;
+        }
+      };
+    },
+  };
+}
+
+/**
+ * Built-in native cross-process wake source backed by hardwood's `Db::on_found_elsewhere`
+ * (`Database.registerFoundElsewhere`), delivering instant cross-process wakeups without
+ * `fs.watch` or periodic `setInterval` polling. Lazily attached ONLY while watches are active
+ * and torn down immediately on last unregister / `close()`. Falls back to non-writing directory
+ * watch on `readOnly: true` handles (which write zero session files).
+ */
+function createNativeCrossProcessWake(database: EarsDatabase): CrossProcessWakeSource {
+  if (database.readOnly) {
+    return createReadOnlyFsWake(database.path);
+  }
+  return {
+    subscribe(onWake: () => void): () => void {
+      let active = true;
+      // Let transient registration errors (e.g. inside `engine.read()`) propagate to
+      // `WatchPump.#ensureWakeSubscribed` so subscription retries once outside the read scope.
+      const subId = database.registerFoundElsewhere(() => {
+        if (active) onWake();
+      });
+      return () => {
+        if (!active) return;
+        active = false;
+        try {
+          database.unregisterFoundElsewhere(subId);
+        } catch {
+          // Best-effort if database was already closed.
         }
       };
     },
@@ -111,8 +102,8 @@ export interface OpenEngineOptions extends DatabaseOptions {
   /** Optional cooperative background maintenance scheduler configuration. */
   readonly autoMaintain?: AutoMaintainOptions;
   /**
-   * Optional cross-process wake source override. Defaults to the built-in OS directory watcher
-   * with fallback polling; pass `false` to disable automatic cross-process wake.
+   * Optional cross-process wake source override. Defaults to the native hardwood
+   * `onFoundElsewhere` wake channel; pass `false` to disable automatic cross-process wake.
    */
   readonly crossProcessWake?: CrossProcessWakeSource | false;
 }
@@ -159,7 +150,7 @@ export function openEngine(options: OpenEngineOptions): EarsEngine {
     const crossProcessWake =
       options.crossProcessWake === false
         ? undefined
-        : (options.crossProcessWake ?? createFsCrossProcessWake(database.path));
+        : (options.crossProcessWake ?? createNativeCrossProcessWake(database));
     return createEarsEngine({
       database,
       ...(options.clock !== undefined && { clock: options.clock }),
@@ -186,7 +177,7 @@ export async function openEngineAsync(options: OpenEngineOptions): Promise<EarsE
     const crossProcessWake =
       options.crossProcessWake === false
         ? undefined
-        : (options.crossProcessWake ?? createFsCrossProcessWake(database.path));
+        : (options.crossProcessWake ?? createNativeCrossProcessWake(database));
     return createEarsEngine({
       database,
       ...(options.clock !== undefined && { clock: options.clock }),

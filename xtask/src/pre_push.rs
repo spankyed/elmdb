@@ -64,6 +64,23 @@ const FIRST: &[Step] = &[
         "clippy (failpoints)",
         &["cargo", "clippy", "--workspace", "--all-targets", "--features", "elmdb/failpoints", "--", "-D", "warnings"],
     ),
+    step(
+        "clippy (op-counts)",
+        &[
+            "cargo",
+            "clippy",
+            "-p",
+            "elmdb",
+            "-p",
+            "elmdb-hardwood",
+            "--all-targets",
+            "--features",
+            "elmdb/op-counts",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    ),
     step("mutants-in-diff's own tests", &[PYTHON, "-B", "scripts/test-mutants-in-diff.py"]),
     step("callgrind script tests", &[PYTHON, "-B", "scripts/test-callgrind.py"]),
     step("read-profile script tests", &[PYTHON, "-B", "scripts/test-read-profile.py"]),
@@ -73,6 +90,10 @@ const FIRST: &[Step] = &[
 const THEN: &[Step] = &[
     step("tests", &["cargo", "nextest", "run", "--workspace"]),
     step("tests (diagnostics)", &["cargo", "nextest", "run", "-p", "elmdb", "--features", "diagnostics"]),
+    step(
+        "tests (op-counts: read_counts)",
+        &["cargo", "nextest", "run", "-p", "elmdb", "--features", "op-counts", "-E", "binary(read_counts)"],
+    ),
     step(
         "tests (failpoints)",
         &[

@@ -29,9 +29,9 @@ use crate::store::HardwoodStore;
 /// `last_observed` directly).
 const MAX_TRACKED_LOCAL_COMMITS: usize = 4096;
 
-/// Default poll cadence for the cancellable cross-process wake pump until `hardwood` exposes
-/// bounded `wait_for_commit` (`docs/v3/seam.md` §4.1 Ask 2).
-const DEFAULT_WAKE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Bounded timeout passed to hardwood's native `Db::wait_for_commit(after, within)` so external
+/// commits wake immediately while `close()` joins promptly without blocking indefinitely.
+const DEFAULT_WAKE_WAIT_TIMEOUT: Duration = Duration::from_millis(25);
 
 /// Hardwood's internal kernel epoch-tracking tree name (`crates/kernel/src/tree.rs`, `EPOCHS`).
 const HARDWOOD_EPOCHS_TREE: &[u8] = b"\0epochs";
@@ -212,6 +212,7 @@ impl LocalCommitGuard {
     pub(crate) fn clear_in_flight(&self) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.in_flight_local = None;
+        self.shared.cv.notify_one();
     }
 
     /// Settles a committed local write: clears `in_flight_local`, advances `last_observed`
@@ -227,6 +228,7 @@ impl LocalCommitGuard {
             state.record_local(seq);
         }
         self.committed = true;
+        self.shared.cv.notify_one();
     }
 }
 
@@ -235,6 +237,7 @@ impl Drop for LocalCommitGuard {
         if !self.committed {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             state.in_flight_local = None;
+            self.shared.cv.notify_one();
         }
     }
 }
@@ -284,7 +287,7 @@ impl ExternalChangePump {
             let startup_worker = Arc::clone(&startup);
             let handle = std::thread::Builder::new()
                 .name("elmdb-hw-wake".to_owned())
-                .spawn(move || run_wake_loop(dir, worker_shared, DEFAULT_WAKE_POLL_INTERVAL, startup_worker))?;
+                .spawn(move || run_wake_loop(dir, worker_shared, DEFAULT_WAKE_WAIT_TIMEOUT, startup_worker))?;
 
             let (lock, cv) = &*startup;
             let mut res_slot = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -465,12 +468,6 @@ fn run_wake_loop(dir: PathBuf, shared: Arc<WakeShared>, poll_interval: Duration,
                 if state.closing {
                     return;
                 }
-            } else {
-                let (next_state, _) = shared.cv.wait_timeout(state, poll_interval).unwrap_or_else(|e| e.into_inner());
-                state = next_state;
-                if state.closing {
-                    return;
-                }
             }
             (state.closing, !state.listeners.is_empty(), state.last_observed)
         };
@@ -480,15 +477,37 @@ fn run_wake_loop(dir: PathBuf, shared: Arc<WakeShared>, poll_interval: Duration,
         if !has_listeners {
             continue;
         }
-        let Ok(head_seq) = worker_store.committed() else {
-            continue;
+        // Native bounded `Db::wait_for_commit`: wakes immediately when another process commits
+        // while still returning within `poll_interval` so `close()` joins promptly.
+        let backoff = |shared: &WakeShared| -> bool {
+            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closing {
+                return true;
+            }
+            let _ = shared.cv.wait_timeout(state, poll_interval);
+            false
+        };
+        let head_seq = match worker_store.wait_for_commit(prev, poll_interval) {
+            Ok(Some(seq)) => seq,
+            Ok(None) => continue,
+            Err(_) => {
+                if backoff(&shared) {
+                    return;
+                }
+                continue;
+            }
         };
         if head_seq == prev {
             continue;
         }
         let changes = match worker_store.changes(prev) {
             Ok(c) => c,
-            Err(_) => continue,
+            Err(_) => {
+                if backoff(&shared) {
+                    return;
+                }
+                continue;
+            }
         };
         let effective_head = match &changes {
             Some(list) => list.last().map_or(head_seq, |(last_seq, _)| head_seq.max(*last_seq)),
@@ -501,9 +520,48 @@ fn run_wake_loop(dir: PathBuf, shared: Arc<WakeShared>, poll_interval: Duration,
             }
             match state.classify_and_advance(prev, effective_head, changes.as_deref()) {
                 AdvanceOutcome::Advanced { listeners, .. } => listeners,
-                AdvanceOutcome::StalePrev | AdvanceOutcome::DeferredInFlight => continue,
+                AdvanceOutcome::StalePrev => continue,
+                AdvanceOutcome::DeferredInFlight => {
+                    let _ = shared.cv.wait_timeout(state, poll_interval);
+                    continue;
+                }
             }
         };
         invoke_listeners(&listeners, effective_head);
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod local_commit_guard_tests {
+    use super::*;
+
+    #[test]
+    fn local_commit_guard_clears_in_flight_on_clear_drop_and_commit() {
+        let pump = ExternalChangePump::new(Seq::new(1, 1));
+        let shared = pump.shared_handle();
+
+        // 1. `clear_in_flight()` clears `in_flight_local` BEFORE the guard drops.
+        let g1 = LocalCommitGuard::new(Arc::clone(&shared));
+        g1.mark_in_flight(Seq::new(1, 2));
+        assert_eq!(shared.state.lock().unwrap().in_flight_local, Some(Seq::new(1, 2)));
+        g1.clear_in_flight();
+        assert_eq!(shared.state.lock().unwrap().in_flight_local, None);
+        drop(g1);
+
+        // 2. Dropping an uncommitted guard without calling `clear_in_flight()` clears `in_flight_local`.
+        {
+            let g2 = LocalCommitGuard::new(Arc::clone(&shared));
+            g2.mark_in_flight(Seq::new(1, 3));
+            assert_eq!(shared.state.lock().unwrap().in_flight_local, Some(Seq::new(1, 3)));
+        }
+        assert_eq!(shared.state.lock().unwrap().in_flight_local, None);
+
+        // 3. `commit()` clears `in_flight_local` and advances `last_observed`.
+        let g3 = LocalCommitGuard::new(Arc::clone(&shared));
+        g3.mark_in_flight(Seq::new(1, 4));
+        g3.commit(Seq::new(1, 1), Seq::new(1, 4));
+        let st = shared.state.lock().unwrap();
+        assert_eq!(st.in_flight_local, None);
+        assert_eq!(st.last_observed, Seq::new(1, 4));
     }
 }

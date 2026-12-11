@@ -290,6 +290,8 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     }
   };
   interface ClosureWatchEntry {
+    readonly watchId: number;
+    hasTracked: boolean;
     dirty: boolean;
     running: boolean;
     stopped: boolean;
@@ -299,6 +301,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     readonly run: () => void;
   }
   const closureWatches = new Set<ClosureWatchEntry>();
+  let nextClosureWatchId = 1;
   let closureWatchesClosed = false;
 
   const scheduleClosureWatch = (entry: ClosureWatchEntry, delayMs: number): void => {
@@ -309,10 +312,36 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     });
   };
 
+  /**
+   * Returns the pre-check head commit sequence when `entry`'s tracked read ranges are confirmed
+   * unchanged through that sequence, or `null` if the watch must re-run (or cannot be checked
+   * safely, e.g. while inside a write transaction).
+   */
+  const checkTrackedCleanHead = (entry: ClosureWatchEntry): number | null => {
+    if (!entry.hasTracked || isInWriteTxn()) return null;
+    try {
+      // Capture `headBefore` BEFORE checking ranges so a concurrent cross-process commit landing
+      // after `trackedWatchChanged` can never be marked as already observed.
+      const headBefore = db.lastCommit();
+      return db.trackedWatchChanged(entry.watchId) ? null : headBefore;
+    } catch {
+      return null;
+    }
+  };
+
   const notifyClosureWatches = (): void => {
     if (closureWatchesClosed || closureWatches.size === 0) return;
     for (const entry of closureWatches) {
       if (entry.stopped) continue;
+      if (entry.hasTracked && !entry.dirty && !entry.running) {
+        const cleanHead = checkTrackedCleanHead(entry);
+        if (cleanHead !== null) {
+          entry.lastCommit = cleanHead;
+          const pending = entry.waiters.splice(0);
+          for (const resolve of pending) resolve();
+          continue;
+        }
+      }
       entry.dirty = true;
       if (!entry.running) {
         scheduleClosureWatch(entry, 1);
@@ -328,6 +357,11 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       entry.stopped = true;
       entry.dirty = false;
       entry.timer.dispose();
+      try {
+        db.unregisterTrackedWatch(entry.watchId);
+      } catch {
+        // Best-effort if database was already closed.
+      }
       const pending = entry.waiters.splice(0);
       for (const resolve of pending) resolve();
     }
@@ -1309,7 +1343,10 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         throw new EarsError('CLOSED', 'database is closed');
       }
       const timer = new TimerSlot(clock);
+      const watchId = nextClosureWatchId++;
       const entry: ClosureWatchEntry = {
+        watchId,
+        hasTracked: false,
         dirty: true,
         running: false,
         stopped: false,
@@ -1323,26 +1360,33 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
             scheduleClosureWatch(entry, 1);
             return;
           }
+          const cleanHead = checkTrackedCleanHead(entry);
+          if (cleanHead !== null) {
+            entry.dirty = false;
+            entry.lastCommit = cleanHead;
+            const skippedWaiters = entry.waiters.splice(0);
+            for (const resolve of skippedWaiters) resolve();
+            pump.notifyClosureSettled();
+            return;
+          }
           entry.running = true;
           const runWaiters = entry.waiters.splice(0);
           try {
-            const receipt = db.transactWithReceipt(
-              () => {
-                const value = read();
-                if (isThenable(value)) {
-                  throw new EarsError(
-                    'ASYNC_CALLBACK_FORBIDDEN',
-                    'watch(read, heard) read callback must be synchronous and must not return a Promise or thenable',
-                  );
-                }
-                return value;
-              },
-              { readOnly: true },
-            ) as TransactReceipt<T>;
+            const receipt = db.readTrackedWatch(entry.watchId, () => {
+              const value = read();
+              if (isThenable(value)) {
+                throw new EarsError(
+                  'ASYNC_CALLBACK_FORBIDDEN',
+                  'watch(read, heard) read callback must be synchronous and must not return a Promise or thenable',
+                );
+              }
+              return value;
+            });
             const commit = receipt.readSeq;
+            entry.hasTracked = true;
             entry.lastCommit = commit;
             entry.dirty = false;
-            heard(receipt.value, commit);
+            heard(receipt.value as T, commit);
           } catch (error) {
             entry.dirty = false;
             const earsErr = toEarsError(error);
@@ -1350,6 +1394,11 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
               entry.stopped = true;
               entry.timer.dispose();
               closureWatches.delete(entry);
+              try {
+                db.unregisterTrackedWatch(entry.watchId);
+              } catch {
+                // Best-effort on closed handle.
+              }
             }
             try {
               options.onWatchError?.(earsErr);
@@ -1377,6 +1426,11 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
           entry.dirty = false;
           entry.timer.dispose();
           closureWatches.delete(entry);
+          try {
+            db.unregisterTrackedWatch(entry.watchId);
+          } catch {
+            // Best-effort if database was already closed.
+          }
           const pending = entry.waiters.splice(0);
           for (const resolve of pending) resolve();
           pump.notifyClosureSettled();
@@ -1392,8 +1446,15 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
             // If closed, resolve cleanly.
             return Promise.resolve();
           }
-          if (!entry.dirty && !entry.running && entry.lastCommit >= head) {
+          if (!entry.dirty && !entry.running && entry.lastCommit === head) {
             return Promise.resolve();
+          }
+          if (!entry.dirty && !entry.running && !isInWriteTxn()) {
+            const cleanHead = checkTrackedCleanHead(entry);
+            if (cleanHead !== null && cleanHead === head) {
+              entry.lastCommit = cleanHead;
+              return Promise.resolve();
+            }
           }
           if (!entry.running) {
             if (opts?.soon) {

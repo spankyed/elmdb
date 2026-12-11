@@ -11,7 +11,6 @@ use elmdb_wire::{
     CanonicalValue, CommitReturnFlags, ElmdbError, EntityTarget, ErrorCode, Result, WireOp, decode_batch,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
-use serde::{Deserialize, Serialize};
 
 use crate::catalog::{
     Cardinality, CompiledSchema, FieldDef, FieldKind, OnDeletePolicy, RawSchema, SchemaDiff, index_tree_name,
@@ -26,8 +25,6 @@ use crate::row::{
 
 /// Maximum cascade rounds for `beforeCommit` hooks before aborting with `HookCycleLimit`.
 pub const MAX_HOOK_ROUNDS: usize = 8;
-/// Number of recent commits retained in `commit_log` for `changedSince` & cross-process watch catch-up.
-pub const COMMIT_LOG_WINDOW: u64 = 4096;
 /// Maximum entity keys listed individually in a `CrossProcCommitSummary` before falling back to type-level.
 pub const CROSS_PROC_ENTITY_CAP: usize = 64;
 
@@ -35,9 +32,10 @@ pub const CROSS_PROC_ENTITY_CAP: usize = 64;
 /// Magic bytes stored in `meta["format_magic"]` identifying a native elmdb v2 database.
 pub const DB_FORMAT_MAGIC: &[u8; 8] = b"ELMDBV2\0";
 /// On-disk database format version stored in `meta["format_version"]`.
-/// Current on-disk database format version (format 7: named per-index generation trees
-/// `idx/<id>/<tree_gen>` without `subdb_pool` or `rel_blobs`, plus inline-capped covering values).
-pub const DB_FORMAT_VERSION: u32 = 7;
+/// Current on-disk database format version (format 8: `commit_log` tree retired in favor of
+/// backend change journals, named per-index generation trees `idx/<id>/<tree_gen>`, and
+/// inline-capped covering values).
+pub const DB_FORMAT_VERSION: u32 = 8;
 
 const META_FORMAT_MAGIC_KEY: &[u8] = b"format_magic";
 const META_FORMAT_VERSION_KEY: &[u8] = b"format_version";
@@ -62,10 +60,6 @@ const TAG_REF_IN: u8 = 0x04;
 const TAG_TYPE_LIVE: u8 = 0x05;
 const TAG_TYPE_TRASHED: u8 = 0x06;
 
-// `commit_log` 1-byte table tags
-const TAG_COMMIT_SUMMARY_COUNT: &[u8] = b"\x00count";
-const TAG_COMMIT_SUMMARY: u8 = 0x01;
-
 /// Fixed primary & system sub-database handles.
 #[derive(Debug, Clone, Copy)]
 pub struct SystemDbs {
@@ -76,7 +70,6 @@ pub struct SystemDbs {
     pub relations: SubDbHandle,
     pub embeddings: SubDbHandle,
     pub sequences: SubDbHandle,
-    pub commit_log: SubDbHandle,
     pub adj: SubDbHandle,
 }
 
@@ -90,7 +83,6 @@ impl SystemDbs {
             relations: txn.open_subdb("relations", DbFlags::INTEGER_KEY)?,
             embeddings: txn.open_subdb("embeddings", DbFlags::DEFAULT)?,
             sequences: txn.open_subdb("sequences", DbFlags::DEFAULT)?,
-            commit_log: txn.open_subdb("commit_log", DbFlags::DEFAULT)?,
             adj: txn.open_subdb("adj", DbFlags::DEFAULT)?,
         })
     }
@@ -164,12 +156,15 @@ impl<S: KvStore> ProjectionSink<S> for NoopProjectionSink {
     }
 }
 
-/// Compact cross-process commit summary persisted in `commit_log` (last 4,096 commits).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Result of [`Engine::read_cross_proc_catchup_snapshot`]: `(schema, tip_maint, tip_seq, summaries)`.
+pub type CrossProcCatchupSnapshot = (Arc<CompiledSchema>, u64, u64, Option<Vec<CrossProcCommitSummary>>);
+
+/// Compact cross-process commit summary derived in memory from storage change journals.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CrossProcCommitSummary {
     pub seq: u64,
     /// Exact `meta["commit_seq"]` value immediately preceding this commit (supports both dense `+1`
-    /// LMDB counters and non-contiguous epoch-tagged hardwood `Seq`s without false-positive gaps).
+    /// counters and non-contiguous epoch-tagged hardwood `Seq`s without false-positive gaps).
     pub prev_seq: u64,
     pub schema_epoch: u64,
     pub touched_types: Vec<TypeId>,
@@ -571,7 +566,7 @@ pub struct TxnCtx<'a, S: KvStore, C: Clock> {
     now_ms: i64,
     /// True once any entity, edge, counter, or external mutation was applied inside this transaction.
     dirty: bool,
-    /// Accumulated deltas for the whole transaction (used for summary + `commit_log`).
+    /// Accumulated deltas for the whole transaction (used for in-process `CommitDeltaSummary`).
     total_deltas: DeltaBatch,
     /// Deltas produced in the current round (delivered to `beforeCommit` hooks on the next round).
     round_deltas: DeltaBatch,
@@ -810,22 +805,8 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
 
         self.projections.on_schema_change(&mut *txn, &compiled, &self.dbs, &diff)?;
 
-        let prev_seq = read_commit_seq(&*txn, &self.dbs)?;
         let seq = self.next_commit_seq(&*txn)?;
         persist_schema(&mut *txn, &self.dbs, &compiled, seq)?;
-        // Note: watchers must check `summary.schema_epoch` (not only `touched_types`) on catch-up.
-        write_commit_summary(
-            &mut *txn,
-            &self.dbs,
-            CrossProcCommitSummary {
-                seq,
-                prev_seq,
-                schema_epoch: compiled.epoch,
-                touched_types: Vec::new(),
-                touched_rel_kinds: Vec::new(),
-                touched_entities: None,
-            },
-        )?;
         txn.commit()?;
 
         let arc = Arc::new(compiled);
@@ -853,7 +834,6 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{old_type}'")))?
             .id;
         let next = cur_schema.rename_type(old_type, new_type)?;
-        let prev_seq = read_commit_seq(&*txn, &self.dbs)?;
         let seq = self.next_commit_seq(&*txn)?;
         let now_ms = self.clock.now_ms();
 
@@ -904,18 +884,6 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         }
 
         persist_schema(&mut *txn, &self.dbs, &next, seq)?;
-        write_commit_summary(
-            &mut *txn,
-            &self.dbs,
-            CrossProcCommitSummary {
-                seq,
-                prev_seq,
-                schema_epoch: next.epoch,
-                touched_types: vec![type_id],
-                touched_rel_kinds: Vec::new(),
-                touched_entities: None,
-            },
-        )?;
         txn.commit()?;
 
         let arc = Arc::new(next);
@@ -930,28 +898,15 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         let (mut txn, _) = self.begin_write_with_fresh_schema()?;
         let cur_schema = load_schema(&*txn, &self.dbs)?;
         let next = f(&cur_schema)?;
-        let prev_seq = read_commit_seq(&*txn, &self.dbs)?;
         let seq = self.next_commit_seq(&*txn)?;
         persist_schema(&mut *txn, &self.dbs, &next, seq)?;
-        write_commit_summary(
-            &mut *txn,
-            &self.dbs,
-            CrossProcCommitSummary {
-                seq,
-                prev_seq,
-                schema_epoch: next.epoch,
-                touched_types: Vec::new(),
-                touched_rel_kinds: Vec::new(),
-                touched_entities: None,
-            },
-        )?;
         txn.commit()?;
         let arc = Arc::new(next);
         self.publish_schema_monotonic(Arc::clone(&arc));
         Ok(arc)
     }
 
-    fn publish_schema_monotonic(&self, schema: Arc<CompiledSchema>) {
+    pub fn publish_schema_monotonic(&self, schema: Arc<CompiledSchema>) {
         let mut state = self.schema_state.write();
         if schema.epoch > state.schema.epoch {
             state.schema = schema;
@@ -1040,22 +995,9 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         schema.epoch = schema.epoch.saturating_add(1);
         let _ = txn.drop_subdb(&old_name)?;
 
-        let prev_seq = read_commit_seq(&*txn, &self.dbs)?;
         let seq = self.next_commit_seq(&*txn)?;
         let maint_seq = bump_maint_seq(&mut *txn, &self.dbs)?;
         persist_schema(&mut *txn, &self.dbs, &schema, seq)?;
-        write_commit_summary(
-            &mut *txn,
-            &self.dbs,
-            CrossProcCommitSummary {
-                seq,
-                prev_seq,
-                schema_epoch: schema.epoch,
-                touched_types: Vec::new(),
-                touched_rel_kinds: Vec::new(),
-                touched_entities: None,
-            },
-        )?;
         let schema_epoch = schema.epoch;
         let receipt = txn.commit()?;
         self.publish_schema_monotonic(Arc::new(schema));
@@ -1266,22 +1208,9 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                         write_staging_trees(&mut *txn, &self.dbs, &staged)?;
                         finish(&mut *txn, &self.dbs, index_id)?;
 
-                        let prev_seq = read_commit_seq(&*txn, &self.dbs)?;
                         let seq = self.next_commit_seq(&*txn)?;
                         let maint_seq = bump_maint_seq(&mut *txn, &self.dbs)?;
                         persist_schema(&mut *txn, &self.dbs, &schema, seq)?;
-                        write_commit_summary(
-                            &mut *txn,
-                            &self.dbs,
-                            CrossProcCommitSummary {
-                                seq,
-                                prev_seq,
-                                schema_epoch: schema.epoch,
-                                touched_types: Vec::new(),
-                                touched_rel_kinds: Vec::new(),
-                                touched_entities: None,
-                            },
-                        )?;
                         let schema_epoch = schema.epoch;
                         let receipt = txn.commit()?;
                         Ok((MaintReceipt { seq, schema_epoch, maint_seq, receipt }, schema))
@@ -1923,23 +1852,10 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             }
         }
         next_schema.epoch = next_schema.epoch.saturating_add(1);
-        let prev_seq = read_commit_seq(&*txn, &self.dbs)?;
         let seq = self.next_commit_seq(&*txn)?;
         persist_schema(&mut *txn, &self.dbs, &next_schema, seq)?;
         let next_maint = read_maint_seq(&*txn, &self.dbs)?.saturating_add(1);
         txn.put(self.dbs.meta, META_MAINT_SEQ_KEY, &next_maint.to_le_bytes())?;
-        write_commit_summary(
-            &mut *txn,
-            &self.dbs,
-            CrossProcCommitSummary {
-                seq,
-                prev_seq,
-                schema_epoch: next_schema.epoch,
-                touched_types: Vec::new(),
-                touched_rel_kinds: Vec::new(),
-                touched_entities: None,
-            },
-        )?;
 
         for (ext_id, field_vals) in retired_values {
             let Some(key) = lookup_ext_id_in_txn(&*txn, &self.dbs, ext_id)? else {
@@ -2266,13 +2182,200 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         })
     }
 
-    /// Reads persisted cross-process commit summaries with `seq > since_seq`.
-    /// Returns `Ok(None)` if `> 4,096` commits elapsed and the caller must perform full invalidation.
+    /// Captures `(schema, tip_maint, tip_seq, summaries_opt)` for cross-process watch catch-up
+    /// directly from storage change journals (`KvStore::journal_changes_since`), eliminating the
+    /// persisted `commit_log` sub-DB.
+    ///
+    /// - Reads `(schema, tip_maint, tip_seq)` atomically inside one `with_read_pinned` snapshot.
+    /// - Returns `Ok((schema, tip_maint, tip_seq, Some(Vec::new())))` immediately when
+    ///   `tip_seq <= since_seq` (0 journal calls).
+    /// - Calls `store.journal_changes_since(since_seq)` outside any active `RoTxn` (zero actor
+    ///   re-entrancy on foreign threads) and decodes per-commit `(touched_types, touched_rel_kinds,
+    ///   touched_entities)` from `meta`, `adj`, and `entities` point keys.
+    /// - Fails strictly safe (`None`) on journal wrap, read-only handles, schema/maint/replacement/
+    ///   embeddings/broad writes, unrecognized keys, or entities destroyed before their `TypeId`
+    ///   can be resolved.
+    pub fn read_cross_proc_catchup_snapshot(&self, since_seq: u64) -> Result<CrossProcCatchupSnapshot> {
+        let (schema, tip_maint, tip_seq, tip_rep_epoch) = self.with_read_pinned(|ro, schema| {
+            let tip_maint = read_maint_seq(ro, &self.dbs)?;
+            let tip_seq = read_commit_seq(ro, &self.dbs)?;
+            let tip_rep_epoch = ro.get(self.dbs.meta, b"replacement_epoch")?.map(|b| b.into_owned());
+            Ok((Arc::clone(schema), tip_maint, tip_seq, tip_rep_epoch))
+        })?;
+        if tip_seq <= since_seq {
+            return Ok((schema, tip_maint, tip_seq, Some(Vec::new())));
+        }
+        let Some(journal_commits) = self.store.journal_changes_since(since_seq)? else {
+            return Ok((schema, tip_maint, tip_seq, None));
+        };
+
+        struct PendingCommit {
+            seq: u64,
+            touched_types: BTreeSet<TypeId>,
+            touched_rel_kinds: BTreeSet<RelKindId>,
+            touched_entities: BTreeSet<EntityKey>,
+            entities_needing_type: Vec<EntityKey>,
+        }
+
+        let mut pending: Vec<PendingCommit> = Vec::new();
+        let mut all_entities_needing_type: BTreeSet<EntityKey> = BTreeSet::new();
+
+        for commit in journal_commits {
+            if commit.txnid > tip_seq {
+                break;
+            }
+            if commit.maintains || commit.has_broad_change {
+                return Ok((schema, tip_maint, tip_seq, None));
+            }
+            let mut saw_commit_seq = false;
+            let mut touched_types: BTreeSet<TypeId> = BTreeSet::new();
+            let mut touched_rel_kinds: BTreeSet<RelKindId> = BTreeSet::new();
+            let mut touched_entities: BTreeSet<EntityKey> = BTreeSet::new();
+            let mut known_type_entities: FxHashSet<EntityKey> = FxHashSet::default();
+            let mut entity_keys: Vec<EntityKey> = Vec::new();
+
+            for (tree, key) in &commit.point_keys {
+                match tree.as_str() {
+                    "meta" => {
+                        if key.as_slice() == META_COMMIT_SEQ_KEY {
+                            saw_commit_seq = true;
+                        } else if key.starts_with(b"cursor_env/") || key.as_slice() == b"feed_deleted_through" {
+                            // Cursor/feed housekeeping metadata does not affect entity/query watches.
+                        } else {
+                            return Ok((schema, tip_maint, tip_seq, None));
+                        }
+                    }
+                    "adj" => match key.first().copied() {
+                        Some(TAG_TYPE_LIVE | TAG_TYPE_TRASHED) if key.len() == 11 => {
+                            let tid = TypeId(u16::from_be_bytes([key[1], key[2]]));
+                            let ek = EntityKey(u64::from_be_bytes(key[3..11].try_into().expect("8 bytes")));
+                            touched_types.insert(tid);
+                            touched_entities.insert(ek);
+                            known_type_entities.insert(ek);
+                        }
+                        Some(TAG_ADJ_OUT | TAG_ADJ_IN | TAG_REF_IN) if key.len() == 19 => {
+                            // Edge endpoint and inverse-ref keys always co-occur with `TAG_ADJ_BY_KIND`
+                            // or the owning entity's `entities`/`adj` write in the same commit.
+                        }
+                        Some(TAG_ADJ_BY_KIND) if key.len() == 11 => {
+                            let rk = RelKindId(u16::from_be_bytes([key[1], key[2]]));
+                            touched_rel_kinds.insert(rk);
+                        }
+                        _ => return Ok((schema, tip_maint, tip_seq, None)),
+                    },
+                    "entities" => {
+                        let Ok(arr): std::result::Result<[u8; 8], _> = key.as_slice().try_into() else {
+                            return Ok((schema, tip_maint, tip_seq, None));
+                        };
+                        let ek = EntityKey(u64::from_be_bytes(arr));
+                        touched_entities.insert(ek);
+                        entity_keys.push(ek);
+                    }
+                    _ => return Ok((schema, tip_maint, tip_seq, None)),
+                }
+            }
+
+            if !saw_commit_seq {
+                if touched_entities.is_empty() && touched_rel_kinds.is_empty() {
+                    continue;
+                }
+                return Ok((schema, tip_maint, tip_seq, None));
+            }
+
+            let mut entities_needing_type = Vec::new();
+            for ek in entity_keys {
+                if !known_type_entities.contains(&ek) {
+                    entities_needing_type.push(ek);
+                    all_entities_needing_type.insert(ek);
+                }
+            }
+            pending.push(PendingCommit {
+                seq: commit.txnid,
+                touched_types,
+                touched_rel_kinds,
+                touched_entities,
+                entities_needing_type,
+            });
+        }
+
+        if pending.last().map(|p| p.seq) != Some(tip_seq) {
+            return Ok((schema, tip_maint, tip_seq, None));
+        }
+
+        let mut resolved_types: FxHashMap<EntityKey, TypeId> = FxHashMap::default();
+        if !all_entities_needing_type.is_empty() {
+            let fail_safe = self.with_read_pinned(|ro, ro_schema| {
+                // Guard Step 1 -> Step 3 against concurrent `replace_with`/`clear`/schema/maint
+                // changes that could reuse an `EntityKey` for a different `TypeId`.
+                if (
+                    ro_schema.epoch,
+                    read_maint_seq(ro, &self.dbs)?,
+                    ro.get(self.dbs.meta, b"replacement_epoch")?.as_deref(),
+                ) != (schema.epoch, tip_maint, tip_rep_epoch.as_deref())
+                {
+                    return Ok(true);
+                }
+                for &ek in &all_entities_needing_type {
+                    let Some(raw) = ro.get(self.dbs.entities, &ek.to_ne_bytes())? else {
+                        return Ok(true);
+                    };
+                    let (hdr, _) = decode_row_header(&raw)?;
+                    resolved_types.insert(ek, hdr.type_id);
+                }
+                Ok(false)
+            })?;
+            if fail_safe {
+                return Ok((schema, tip_maint, tip_seq, None));
+            }
+        }
+
+        let mut expected_prev = since_seq;
+        let mut out = Vec::with_capacity(pending.len());
+        for mut p in pending {
+            debug_assert!(p.seq > expected_prev);
+            for ek in p.entities_needing_type {
+                let &tid = resolved_types.get(&ek).expect("all entities resolved in Step 3");
+                p.touched_types.insert(tid);
+            }
+            let touched_entities = if p.touched_entities.len() <= CROSS_PROC_ENTITY_CAP {
+                Some(p.touched_entities.into_iter().collect())
+            } else {
+                None
+            };
+            out.push(CrossProcCommitSummary {
+                seq: p.seq,
+                prev_seq: expected_prev,
+                schema_epoch: schema.epoch,
+                touched_types: p.touched_types.into_iter().collect(),
+                touched_rel_kinds: p.touched_rel_kinds.into_iter().collect(),
+                touched_entities,
+            });
+            expected_prev = p.seq;
+        }
+        Ok((schema, tip_maint, tip_seq, Some(out)))
+    }
+
+    /// Reads cross-process commit summaries with `seq > since_seq` derived from storage change
+    /// journals. Returns `Ok(None)` when the caller must perform full invalidation.
     pub fn read_commit_summaries_since(&self, since_seq: u64) -> Result<Option<Vec<CrossProcCommitSummary>>> {
-        self.with_read_pinned(|ro, _| {
-            let (_, summaries) = read_commit_summaries_in_txn(ro, &self.dbs, since_seq)?;
-            Ok(summaries)
-        })
+        Ok(self.read_cross_proc_catchup_snapshot(since_seq)?.3)
+    }
+
+    /// Resolves the exact `Arc<CompiledSchema>` for an already-open tracked read snapshot `ro`,
+    /// reading `meta["maint_seq"]`, `meta["replacement_epoch"]`, and `meta["schema_epoch"]` so
+    /// hardwood's tracked `Ranges` automatically observe schema, maintenance, and replacement
+    /// commits. Returns `(schema, needs_publish)` so callers can invoke
+    /// [`Self::publish_schema_monotonic`] *outside* the snapshot without violating lock order.
+    pub fn resolve_schema_for_tracked_txn<R: KvRead>(&self, ro: &R) -> Result<(Arc<CompiledSchema>, bool)> {
+        let _ = read_maint_seq(ro, &self.dbs)?;
+        let _ = ro.get(self.dbs.meta, b"replacement_epoch")?;
+        let disk_epoch = read_schema_epoch(ro, &self.dbs)?;
+        let cached = self.schema();
+        match disk_epoch.cmp(&cached.epoch) {
+            std::cmp::Ordering::Equal => Ok((cached, false)),
+            std::cmp::Ordering::Greater => Ok((Arc::new(load_schema(ro, &self.dbs)?), true)),
+            std::cmp::Ordering::Less => Ok((Arc::new(load_schema(ro, &self.dbs)?), false)),
+        }
     }
 
     /// Executes `f` inside a single read-only snapshot pinned to its matching `Arc<CompiledSchema>`,
@@ -2775,7 +2878,7 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         self.flush_projections()
     }
 
-    /// Finalizes `commit_log` and commits the root transaction, returning `(commit_seq, receipt, summary)`.
+    /// Finalizes `meta["commit_seq"]` and commits the root transaction, returning `(commit_seq, receipt, summary)`.
     /// If `is_dirty()` is false, aborts without bumping `commit_seq` or `txnid` and returns `Ok(None)`.
     pub fn finish_and_commit(
         self,
@@ -2784,9 +2887,8 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
         Ok(self.finish_and_commit_with_sync(want_summary, false)?.map(|o| (o.commit_seq, o.receipt, o.summary)))
     }
 
-    /// Finalizes `commit_log` and commits the root transaction, sealing durability under the same
-    /// `WriterLock` when `force_sync` is `true` (in `Grouped` mode) or always in `Strict` mode.
-    /// Returns `Ok(None)` when `!is_dirty()`.
+    /// Finalizes `meta["commit_seq"]` and commits the root transaction, sealing durability under the
+    /// same `WriterLock` when `force_sync` is `true`. Returns `Ok(None)` when `!is_dirty()`.
     pub fn finish_and_commit_with_sync(
         mut self,
         want_summary: bool,
@@ -2802,7 +2904,8 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
             return Ok(None);
         }
         self.ensure_write_ready()?;
-        self.finalize_commit_log()?;
+        self.total_deltas.recompute_touched();
+        self.txn.put(self.engine.dbs.meta, META_COMMIT_SEQ_KEY, &self.commit_seq.to_le_bytes())?;
         let commit_seq = self.commit_seq;
         let (receipt, durable, summary) = self.commit_with_summary_and_sync(want_summary, force_sync)?;
         Ok(Some(TxnCommitOutcome { commit_seq, receipt, durable, summary }))
@@ -2997,30 +3100,6 @@ impl<'a, S: KvStore, C: Clock> TxnCtx<'a, S, C> {
             guard.commit()?;
         }
         Ok(())
-    }
-
-    fn finalize_commit_log(&mut self) -> Result<CrossProcCommitSummary> {
-        self.total_deltas.recompute_touched();
-        self.txn.put(self.engine.dbs.meta, META_COMMIT_SEQ_KEY, &self.commit_seq.to_le_bytes())?;
-        let touched_entities = if self.total_deltas.entities.len() <= CROSS_PROC_ENTITY_CAP {
-            Some(self.total_deltas.entities.keys().copied().collect())
-        } else {
-            None
-        };
-        let touched_types = match self.total_deltas.touched_types.specific_ids() {
-            Some(ids) => ids,
-            None => self.schema.types.iter().map(|t| t.id).collect(),
-        };
-        let summary = CrossProcCommitSummary {
-            seq: self.commit_seq,
-            prev_seq: self.prev_commit_seq,
-            schema_epoch: self.schema.epoch,
-            touched_types,
-            touched_rel_kinds: self.total_deltas.touched_rel_kinds.iter().copied().collect(),
-            touched_entities,
-        };
-        write_commit_summary(&mut self.txn, &self.engine.dbs, summary.clone())?;
-        Ok(summary)
     }
 
     fn commit_with_summary_and_sync(
@@ -4358,11 +4437,10 @@ const SYSTEM_SUBDB_SPECS: &[(&str, DbFlags)] = &[
     ("relations", DbFlags::INTEGER_KEY),
     ("embeddings", DbFlags::DEFAULT),
     ("sequences", DbFlags::DEFAULT),
-    ("commit_log", DbFlags::DEFAULT),
     ("adj", DbFlags::DEFAULT),
 ];
 
-/// Number of fixed system sub-DBs opened by `SystemDbs` (9).
+/// Number of fixed system sub-DBs opened by `SystemDbs` (8).
 pub const SYSTEM_DB_COUNT: usize = SYSTEM_SUBDB_SPECS.len();
 
 fn open_subdb_ro_or_corrupt<R: KvRead>(ro: &R, name: &str, flags: DbFlags) -> Result<Option<SubDbHandle>> {
@@ -4449,7 +4527,6 @@ fn try_open_system_dbs_ro<R: KvRead>(ro: &R) -> Result<Option<SystemDbs>> {
         Some(relations),
         Some(embeddings),
         Some(sequences),
-        Some(commit_log),
         Some(adj),
     ) = (
         open_subdb_ro_or_corrupt(ro, "meta", DbFlags::DEFAULT)?,
@@ -4459,13 +4536,12 @@ fn try_open_system_dbs_ro<R: KvRead>(ro: &R) -> Result<Option<SystemDbs>> {
         open_subdb_ro_or_corrupt(ro, "relations", DbFlags::INTEGER_KEY)?,
         open_subdb_ro_or_corrupt(ro, "embeddings", DbFlags::DEFAULT)?,
         open_subdb_ro_or_corrupt(ro, "sequences", DbFlags::DEFAULT)?,
-        open_subdb_ro_or_corrupt(ro, "commit_log", DbFlags::DEFAULT)?,
         open_subdb_ro_or_corrupt(ro, "adj", DbFlags::DEFAULT)?,
     )
     else {
         return Ok(None);
     };
-    Ok(Some(SystemDbs { meta, ext_id, entities, blobs, relations, embeddings, sequences, commit_log, adj }))
+    Ok(Some(SystemDbs { meta, ext_id, entities, blobs, relations, embeddings, sequences, adj }))
 }
 
 fn load_schema<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<CompiledSchema> {
@@ -4660,112 +4736,11 @@ pub fn read_schema_epoch<R: KvRead>(txn: &R, dbs: &SystemDbs) -> Result<u64> {
     }
 }
 
-/// Reads `(tip_seq, summaries_since)` atomically within ONE single MVCC `RoTxn` snapshot (zero TOCTOU race!).
-pub fn read_commit_summaries_in_txn<R: KvRead>(
-    txn: &R,
-    dbs: &SystemDbs,
-    since_seq: u64,
-) -> Result<(u64, Option<Vec<CrossProcCommitSummary>>)> {
-    let tip = read_commit_seq(txn, dbs)?;
-    if tip <= since_seq {
-        return Ok((tip, Some(Vec::new())));
-    }
-    let mut start_key = [0u8; 9];
-    start_key[0] = TAG_COMMIT_SUMMARY;
-    start_key[1..9].copy_from_slice(&(since_seq.saturating_add(1)).to_be_bytes());
-
-    let mut cur = txn.cursor(dbs.commit_log)?;
-    let mut out = Vec::new();
-    let mut expected_prev = since_seq;
-    let mut entry = cur.seek_ge(&start_key)?;
-    while let Some((k, v)) = entry {
-        if k.first() != Some(&TAG_COMMIT_SUMMARY) {
-            break;
-        }
-        if out.len() >= COMMIT_LOG_WINDOW as usize {
-            return Ok((tip, None));
-        }
-        let summary: CrossProcCommitSummary = serde_json::from_slice(&v)
-            .map_err(|e| ElmdbError::new(ErrorCode::Corrupted, format!("corrupt commit_log summary: {e}")))?;
-        // Verify contiguous `prev_seq` chain in O(1) from the very first entry so overflow past
-        // `COMMIT_LOG_WINDOW` returns `None` immediately rather than silently dropping commits.
-        if summary.prev_seq != expected_prev || summary.seq <= expected_prev {
-            return Ok((tip, None));
-        }
-        expected_prev = summary.seq;
-        out.push(summary);
-        entry = cur.next()?;
-    }
-    if out.last().map(|s| s.seq) != Some(tip) {
-        return Ok((tip, None));
-    }
-    Ok((tip, Some(out)))
-}
-
 fn persist_schema<W: KvMut>(txn: &mut W, dbs: &SystemDbs, schema: &CompiledSchema, commit_seq: u64) -> Result<()> {
     let bytes = serde_json::to_vec(schema).map_err(|e| ElmdbError::new(ErrorCode::Internal, e.to_string()))?;
     txn.put(dbs.meta, META_SCHEMA_KEY, &bytes)?;
     txn.put(dbs.meta, META_SCHEMA_EPOCH_KEY, &schema.epoch.to_le_bytes())?;
     txn.put(dbs.meta, META_COMMIT_SEQ_KEY, &commit_seq.to_le_bytes())?;
-    Ok(())
-}
-
-fn write_commit_summary<W: KvMut>(txn: &mut W, dbs: &SystemDbs, summary: CrossProcCommitSummary) -> Result<()> {
-    let mut sum_key = [0u8; 9];
-    sum_key[0] = TAG_COMMIT_SUMMARY;
-    sum_key[1..9].copy_from_slice(&summary.seq.to_be_bytes());
-    let encoded = serde_json::to_vec(&summary).map_err(|e| ElmdbError::new(ErrorCode::Internal, e.to_string()))?;
-    let already_exists = txn.get(dbs.commit_log, &sum_key)?.is_some();
-    txn.put(dbs.commit_log, &sum_key, &encoded)?;
-
-    // Maintain O(1) entry count inside `commit_log` so count-based pruning retains the newest
-    // `COMMIT_LOG_WINDOW` summaries even across hardwood's 2^32 epoch jumps.
-    let mut count =
-        match txn.get(dbs.commit_log, TAG_COMMIT_SUMMARY_COUNT)?.and_then(|b| <[u8; 8]>::try_from(b.as_ref()).ok()) {
-            Some(arr) => u64::from_le_bytes(arr),
-            None => {
-                let mut n = 0u64;
-                let mut cur = txn.cursor(dbs.commit_log)?;
-                let mut entry = cur.seek_ge(&[TAG_COMMIT_SUMMARY])?;
-                while let Some((k, _)) = entry {
-                    if k.first() != Some(&TAG_COMMIT_SUMMARY) || k.len() != 9 {
-                        break;
-                    }
-                    n = n.saturating_add(1);
-                    entry = cur.next()?;
-                }
-                // `already_exists` was checked before putting `sum_key`, which is now included in `n`.
-                n.saturating_sub(u64::from(!already_exists))
-            }
-        };
-    if !already_exists {
-        count = count.saturating_add(1);
-    }
-
-    // mutant-skip: replace > with >= in write_commit_summary
-    // Fast-path skip: when `count == COMMIT_LOG_WINDOW`, `excess == 0` so the pruning loop breaks
-    // immediately with `to_del` empty and leaves `commit_log` and `count` identical.
-    if count > COMMIT_LOG_WINDOW {
-        let excess = (count - COMMIT_LOG_WINDOW) as usize;
-        let mut to_del = Vec::with_capacity(excess);
-        {
-            let mut cur = txn.cursor(dbs.commit_log)?;
-            let mut entry = cur.seek_ge(&[TAG_COMMIT_SUMMARY])?;
-            while let Some((k, _)) = entry {
-                if to_del.len() >= excess || k.first() != Some(&TAG_COMMIT_SUMMARY) || k.len() != 9 {
-                    break;
-                }
-                to_del.push(k.to_vec());
-                entry = cur.next()?;
-            }
-        }
-        let removed = to_del.len() as u64;
-        for k in to_del {
-            txn.del(dbs.commit_log, &k)?;
-        }
-        count = count.saturating_sub(removed);
-    }
-    txn.put(dbs.commit_log, TAG_COMMIT_SUMMARY_COUNT, &count.to_le_bytes())?;
     Ok(())
 }
 
@@ -6097,66 +6072,11 @@ mod projected_read_tests {
         assert_eq!(reuse_key.row_bytes, encode_row(&r_key).unwrap().row_bytes);
         assert_ne!(reuse_key.row_bytes, enc_int.row_bytes);
 
-        // 2. `write_commit_summary` count-based pruning at `COMMIT_LOG_WINDOW` + epoch-jump retention + foreign key safety.
+        // 2. `finish_open_under_write_lock` when `meta` already exists (concurrent opener already initialized):
+        //    succeeds without committing a redundant write txn (`last_txnid` unchanged)!
         let store = SimKvStore::new(SimKvConfig::default());
         let writer_lock = WriterLock::new_in_scope(store.lock_scope_id(), ());
-        let (dbs, _, _) = finish_open_under_write_lock(&store, &writer_lock).unwrap();
-        {
-            let mut w = store.begin_write().unwrap();
-            // Insert a non-summary key (`0x02`) to verify prune stops cleanly.
-            w.put(dbs.commit_log, &[0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01], b"other").unwrap();
-            let mut prev = 0u64;
-            for i in 1..=COMMIT_LOG_WINDOW {
-                write_commit_summary(
-                    &mut w,
-                    &dbs,
-                    CrossProcCommitSummary {
-                        seq: i,
-                        prev_seq: prev,
-                        schema_epoch: 1,
-                        touched_types: Vec::new(),
-                        touched_rel_kinds: Vec::new(),
-                        touched_entities: None,
-                    },
-                )
-                .unwrap();
-                prev = i;
-            }
-            // Simulate a 2^32 hardwood epoch jump as entry #4097: only seq=1 must be pruned; seq=2 stays!
-            let epoch2_seq = (1u64 << 32) | 1;
-            write_commit_summary(
-                &mut w,
-                &dbs,
-                CrossProcCommitSummary {
-                    seq: epoch2_seq,
-                    prev_seq: prev,
-                    schema_epoch: 1,
-                    touched_types: Vec::new(),
-                    touched_rel_kinds: Vec::new(),
-                    touched_entities: None,
-                },
-            )
-            .unwrap();
-            w.commit().unwrap();
-        }
-        {
-            let ro = store.begin_read().unwrap();
-            let mut k1 = [0u8; 9];
-            k1[0] = TAG_COMMIT_SUMMARY;
-            k1[1..9].copy_from_slice(&1u64.to_be_bytes());
-            let mut k2 = [0u8; 9];
-            k2[0] = TAG_COMMIT_SUMMARY;
-            k2[1..9].copy_from_slice(&2u64.to_be_bytes());
-            assert!(ro.get(dbs.commit_log, &k1).unwrap().is_none(), "oldest entry seq=1 must be pruned");
-            assert!(ro.get(dbs.commit_log, &k2).unwrap().is_some(), "seq=2 must be retained across epoch jump");
-            assert!(
-                ro.get(dbs.commit_log, &[0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]).unwrap().is_some(),
-                "non-summary key must remain untouched"
-            );
-        }
-
-        // 3. `finish_open_under_write_lock` when `meta` already exists (concurrent opener already initialized):
-        //    succeeds without committing a redundant write txn (`last_txnid` unchanged)!
+        let (_dbs, _, _) = finish_open_under_write_lock(&store, &writer_lock).unwrap();
         let txnid_before = store.last_txnid().unwrap();
         let (_dbs2, _schema2, _) = finish_open_under_write_lock(&store, &writer_lock).unwrap();
         assert_eq!(store.last_txnid().unwrap(), txnid_before, "concurrent open must not commit a redundant write txn");
@@ -6981,40 +6901,12 @@ mod projected_read_tests {
     }
 
     #[test]
-    fn write_commit_summary_fallback_count_and_visit_adj_raw_prefix_bounds() {
+    fn visit_adj_raw_prefix_bounds() {
         let store = SimKvStore::new(SimKvConfig::default());
         let eng = Engine::open(store, SimClock::new(1_700_000_000_000)).unwrap();
         let dbs = eng.dbs();
 
-        // 1. `write_commit_summary` fallback scan when `TAG_COMMIT_SUMMARY_COUNT` is absent with
-        //    existing 9-byte summary keys AND unrelated keys in `commit_log`.
-        {
-            let mut w = eng.store.begin_write().unwrap();
-            let mk = |seq: u64| CrossProcCommitSummary {
-                seq,
-                prev_seq: seq - 1,
-                schema_epoch: 1,
-                touched_types: vec![],
-                touched_rel_kinds: vec![],
-                touched_entities: None,
-            };
-            write_commit_summary(&mut w, &dbs, mk(1)).unwrap();
-            write_commit_summary(&mut w, &dbs, mk(2)).unwrap();
-            // Add a short key with `TAG_COMMIT_SUMMARY` prefix (len != 9) + delete count key to
-            // force the fallback cursor scan and assert `count == 3` after writing seq 3.
-            w.put(dbs.commit_log, &[TAG_COMMIT_SUMMARY, 0xFF], b"badlen").unwrap();
-            w.del(dbs.commit_log, TAG_COMMIT_SUMMARY_COUNT).unwrap();
-            write_commit_summary(&mut w, &dbs, mk(3)).unwrap();
-            let raw_count = w.get(dbs.commit_log, TAG_COMMIT_SUMMARY_COUNT).unwrap().unwrap();
-            assert_eq!(u64::from_le_bytes(raw_count.as_ref().try_into().unwrap()), 3);
-            // Overwriting existing seq 3 does not increment count.
-            write_commit_summary(&mut w, &dbs, mk(3)).unwrap();
-            let raw_count2 = w.get(dbs.commit_log, TAG_COMMIT_SUMMARY_COUNT).unwrap().unwrap();
-            assert_eq!(u64::from_le_bytes(raw_count2.as_ref().try_into().unwrap()), 3);
-            w.commit().unwrap();
-        }
-
-        // 2. `visit_adj_raw_with_cursor` boundaries across tags, nodes, and rel kinds (both empty and filtered).
+        // `visit_adj_raw_with_cursor` boundaries across tags, nodes, and rel kinds (both empty and filtered).
         {
             let mut w = eng.store.begin_write().unwrap();
             let put_adj =
@@ -7745,62 +7637,254 @@ mod projected_read_tests {
         assert_eq!(unlink_wildcard_arch_rel.code, ErrorCode::UnknownRelation);
         assert_eq!(eng.relations_out("d1", None).unwrap().len(), 2);
 
-        // 3. P1.1: `read_commit_summaries_in_txn` verifies `prev_seq` and `seq > expected_prev` in O(1).
-        let (ro_before, _) = eng.begin_read_pinned().unwrap();
-        let tip = read_commit_seq(&ro_before, &eng.dbs()).unwrap();
-        assert!(tip >= 3);
-        let (got_tip, ok_chain) = read_commit_summaries_in_txn(&ro_before, &eng.dbs(), 0).unwrap();
-        assert_eq!(got_tip, tip);
-        assert!(ok_chain.is_some());
-        drop(ro_before);
+        // 3. Journal-derived `read_cross_proc_catchup_snapshot` & `read_commit_summaries_since`:
+        //    - Schema change in window fails strictly safe (`None`)
+        //    - `since_seq == tip` AND `since_seq > tip` both return `Some([])`
+        //    - Pure data commits (create, patch, trash, restore, ref, link, counter skip, destroy)
+        //      decode exact types/rel_kinds/entities; `cursor_env/` & `feed_deleted_through` allowed
+        //    - `maintains`, `has_broad_change`, non-`commit_seq` entity write, `tip != pending.last()`,
+        //      and patched-then-destroyed entity all fail strictly safe (`None`)
+        //    - Exact `CROSS_PROC_ENTITY_CAP` boundary (64 -> Some, 65 -> None)
+        //    - `resolve_schema_for_tracked_txn` returns exact `needs_publish` across epochs
+        let (_, _, tip_after_schema, across_schema) = eng.read_cross_proc_catchup_snapshot(0).unwrap();
+        assert!(across_schema.is_none(), "schema change in window must fail safe to None");
+        let (_, _, tip_noop, empty_tail) = eng.read_cross_proc_catchup_snapshot(tip_after_schema).unwrap();
+        assert_eq!(tip_noop, tip_after_schema);
+        assert_eq!(empty_tail.unwrap().len(), 0);
+        assert_eq!(eng.read_commit_summaries_since(tip_after_schema + 10).unwrap().unwrap().len(), 0);
 
-        // Corrupt the 2-entry tail at keys `(tip - 1, tip)` with `prev_seq: tip - 2, seq: bad_seq`
-        // linked to `prev_seq: bad_seq, seq: tip` so that `<= -> <` (`bad_seq == tip - 2`) and
-        // `<= -> ==` (`bad_seq == tip - 3`) would otherwise return `Ok((tip, Some(_)))`!
-        let base_prev = tip - 2;
-        for bad_seq in [base_prev, base_prev - 1] {
-            eng.run_maintenance_write(|txn, _sc, dbs| {
-                let write_entry = |txn: &mut <SimKvStore as KvStore>::RwTxn, key_seq: u64, seq: u64, prev_seq: u64| {
-                    let mut k = [0u8; 9];
-                    k[0] = TAG_COMMIT_SUMMARY;
-                    k[1..9].copy_from_slice(&key_seq.to_be_bytes());
-                    let entry = CrossProcCommitSummary {
-                        seq,
-                        prev_seq,
-                        schema_epoch: 1,
-                        touched_types: vec![],
-                        touched_entities: Some(vec![]),
-                        touched_rel_kinds: vec![],
-                    };
-                    let bytes = serde_json::to_vec(&entry).unwrap();
-                    txn.put(dbs.commit_log, &k, &bytes)
-                };
-                write_entry(txn, tip - 1, bad_seq, base_prev)?;
-                write_entry(txn, tip, tip, bad_seq)?;
-                Ok(())
-            })
-            .unwrap();
-            let (ro_bad, _) = eng.begin_read_pinned().unwrap();
-            let (_, chain_bad) = read_commit_summaries_in_txn(&ro_bad, &eng.dbs(), base_prev).unwrap();
-            assert!(
-                chain_bad.is_none(),
-                "corrupt summary seq={bad_seq} with expected_prev={base_prev} must return None"
-            );
+        let store_j = SimKvStore::new(SimKvConfig::default());
+        let eng_j = Engine::open(store_j.clone(), SimClock::new(1_500)).unwrap();
+        let mut raw_ref = raw.clone();
+        raw_ref.types.get_mut("Doc").unwrap().fields.insert(
+            "parent".into(),
+            RawField {
+                kind: RawFieldKind::Ref { to: vec!["Doc".into()], on_delete: OnDeletePolicy::Restrict },
+                optional: true,
+                nullable: true,
+            },
+        );
+        let sc_j = eng_j.set_schema(&raw_ref).unwrap().0;
+        let doc_tid = sc_j.type_by_name("Doc").unwrap().id;
+        let rel_kid = sc_j.relation_by_name("REL").unwrap().id;
+        let base_seq = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
+
+        let c1 = eng_j
+            .execute_batch(&[
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("j1".into()),
+                    fields: vec![("title".into(), CanonicalValue::String("one".into()))],
+                },
+                WireOp::Create {
+                    type_name: "Doc".into(),
+                    external_id: Some("j2".into()),
+                    fields: vec![
+                        ("title".into(), CanonicalValue::String("two".into())),
+                        ("parent".into(), CanonicalValue::String("j1".into())),
+                    ],
+                },
+            ])
+            .unwrap()
+            .commit_seq;
+        // Pure counter commit between data commits must be skipped cleanly without breaking chain!
+        eng_j.next_counter("seq_counter").unwrap();
+        let c2 = eng_j
+            .execute_batch(&[WireOp::Patch {
+                target: EntityTarget::ExternalId("j1".into()),
+                fields: vec![("title".into(), CanonicalValue::String("one-v2".into()))],
+            }])
+            .unwrap()
+            .commit_seq;
+        let c3 = eng_j
+            .execute_batch(&[WireOp::Link {
+                source: EntityTarget::ExternalId("j1".into()),
+                rel_kind: "REL".into(),
+                target: EntityTarget::ExternalId("j2".into()),
+                weight: Some(1.0f64.to_bits()),
+                info: None,
+            }])
+            .unwrap()
+            .commit_seq;
+        let c_trash =
+            eng_j.execute_batch(&[WireOp::Trash { target: EntityTarget::ExternalId("j2".into()) }]).unwrap().commit_seq;
+        let c_restore = eng_j
+            .execute_batch(&[WireOp::Restore { target: EntityTarget::ExternalId("j2".into()) }])
+            .unwrap()
+            .commit_seq;
+
+        let (_, _, got_tip, summaries_opt) = eng_j.read_cross_proc_catchup_snapshot(base_seq).unwrap();
+        assert_eq!(got_tip, c_restore);
+        let summaries = summaries_opt.expect("journal-derived summaries must succeed");
+        assert_eq!(summaries.len(), 5);
+        assert_eq!(summaries[0].seq, c1);
+        assert_eq!(summaries[0].prev_seq, base_seq);
+        assert_eq!(summaries[0].touched_types, vec![doc_tid]);
+        assert_eq!(summaries[0].touched_entities.as_ref().map(Vec::len), Some(2));
+        assert_eq!(summaries[1].seq, c2);
+        assert_eq!(summaries[1].prev_seq, c1);
+        assert_eq!(summaries[1].touched_types, vec![doc_tid], "Patch must resolve TypeId via entity header");
+        assert_eq!(summaries[1].touched_entities.as_ref().map(Vec::len), Some(1));
+        assert_eq!(summaries[2].seq, c3);
+        assert_eq!(summaries[2].prev_seq, c2);
+        assert_eq!(summaries[2].touched_rel_kinds, vec![rel_kid]);
+        assert_eq!(summaries[3].seq, c_trash);
+        assert_eq!(summaries[3].touched_types, vec![doc_tid]);
+        assert_eq!(summaries[4].seq, c_restore);
+        assert_eq!(summaries[4].touched_types, vec![doc_tid]);
+        // `read_commit_summaries_since` returns the exact same summaries.
+        assert_eq!(eng_j.read_commit_summaries_since(base_seq).unwrap(), Some(summaries));
+
+        // Cursor/feed housekeeping metadata keys (`cursor_env/` & `feed_deleted_through`) do NOT fail safe.
+        let before_meta_hk = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
+        {
+            let mut w = store_j.begin_write().unwrap();
+            let next_s = w.commit_seq_override().unwrap();
+            w.put(eng_j.dbs().meta, b"cursor_env/proj1", b"v").unwrap();
+            w.put(eng_j.dbs().meta, META_COMMIT_SEQ_KEY, &next_s.to_le_bytes()).unwrap();
+            w.commit().unwrap();
         }
+        {
+            let mut w = store_j.begin_write().unwrap();
+            let next_s = w.commit_seq_override().unwrap();
+            w.put(eng_j.dbs().meta, b"feed_deleted_through", &next_s.to_be_bytes()).unwrap();
+            w.put(eng_j.dbs().meta, META_COMMIT_SEQ_KEY, &next_s.to_le_bytes()).unwrap();
+            w.commit().unwrap();
+        }
+        assert_eq!(eng_j.read_commit_summaries_since(before_meta_hk).unwrap().unwrap().len(), 2);
 
-        // Delete the earliest commit summary (`seq = 1`) to simulate overflow past 4,096:
-        eng.run_maintenance_write(|txn, _sc, dbs| {
-            let mut k = [0u8; 9];
-            k[0] = TAG_COMMIT_SUMMARY;
-            k[1..9].copy_from_slice(&1u64.to_be_bytes());
-            txn.del(dbs.commit_log, &k)?;
-            Ok(())
-        })
-        .unwrap();
-        let (ro_after, _) = eng.begin_read_pinned().unwrap();
-        let (got_tip2, gap_chain) = read_commit_summaries_in_txn(&ro_after, &eng.dbs(), 0).unwrap();
-        assert_eq!(got_tip2, tip);
-        assert!(gap_chain.is_none(), "missing commit_log prefix must return None in O(1) via prev_seq check");
+        // Exact `CROSS_PROC_ENTITY_CAP` boundary: 64 entities -> `Some(64)`, 65 entities -> `None`.
+        let before_64 = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
+        let ops_64: Vec<WireOp> = (0..CROSS_PROC_ENTITY_CAP)
+            .map(|i| WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some(format!("cap64-{i}")),
+                fields: vec![("title".into(), CanonicalValue::String("x".into()))],
+            })
+            .collect();
+        eng_j.execute_batch(&ops_64).unwrap();
+        let s64 = eng_j.read_commit_summaries_since(before_64).unwrap().unwrap();
+        assert_eq!(s64[0].touched_entities.as_ref().map(Vec::len), Some(CROSS_PROC_ENTITY_CAP));
+
+        let before_65 = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
+        let ops_65: Vec<WireOp> = (0..=CROSS_PROC_ENTITY_CAP)
+            .map(|i| WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some(format!("cap65-{i}")),
+                fields: vec![("title".into(), CanonicalValue::String("x".into()))],
+            })
+            .collect();
+        eng_j.execute_batch(&ops_65).unwrap();
+        let s65 = eng_j.read_commit_summaries_since(before_65).unwrap().unwrap();
+        assert!(s65[0].touched_entities.is_none());
+
+        // Destroying `j1` AFTER `c2` patched it: catching up from `c1` cannot resolve `c2`'s
+        // destroyed entity header -> MUST fail strictly safe (`None`)!
+        eng_j
+            .execute_batch(&[WireOp::Patch {
+                target: EntityTarget::ExternalId("j2".into()),
+                fields: vec![("parent".into(), CanonicalValue::Null)],
+            }])
+            .unwrap();
+        let _c4 = eng_j
+            .execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("j1".into()) }])
+            .unwrap()
+            .commit_seq;
+        let (_, _, _, after_destroy) = eng_j.read_cross_proc_catchup_snapshot(c1).unwrap();
+        assert!(after_destroy.is_none(), "patched-then-destroyed entity must fail safe to None");
+
+        // Destroying `j2` directly (without an intervening Patch) learns `TypeId` from `adj[TAG_TYPE_LIVE]`!
+        let before_d2 = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
+        let c5 = eng_j
+            .execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("j2".into()) }])
+            .unwrap()
+            .commit_seq;
+        let (_, _, _, d2_sums) = eng_j.read_cross_proc_catchup_snapshot(before_d2).unwrap();
+        let d2_sums = d2_sums.expect("direct Destroy resolves TypeId from deleted adj key");
+        assert_eq!(d2_sums.len(), 1);
+        assert_eq!(d2_sums[0].seq, c5);
+        assert_eq!(d2_sums[0].touched_types, vec![doc_tid]);
+
+        // Pure `maintains` commit, pure `has_broad_change` commit, raw `entities` write without
+        // `meta["commit_seq"]`, and `tip_seq != pending.last()` MUST each fail safe (`None`).
+        let before_maint_only = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
+        {
+            let mut w = store_j.begin_write().unwrap();
+            let next_s = w.commit_seq_override().unwrap();
+            w.mark_maintains().unwrap();
+            w.put(eng_j.dbs().meta, META_COMMIT_SEQ_KEY, &next_s.to_le_bytes()).unwrap();
+            w.commit().unwrap();
+        }
+        assert!(eng_j.read_commit_summaries_since(before_maint_only).unwrap().is_none());
+
+        let before_broad_only = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
+        {
+            let mut w = store_j.begin_write().unwrap();
+            let next_s = w.commit_seq_override().unwrap();
+            w.put(eng_j.dbs().embeddings, b"e1", b"v").unwrap();
+            w.put(eng_j.dbs().meta, META_COMMIT_SEQ_KEY, &next_s.to_le_bytes()).unwrap();
+            w.commit().unwrap();
+        }
+        assert!(eng_j.read_commit_summaries_since(before_broad_only).unwrap().is_none());
+
+        let before_no_cseq = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
+        {
+            let mut w = store_j.begin_write().unwrap();
+            w.put(eng_j.dbs().adj, &type_membership_key(doc_tid, EntityKey(999), false), b"").unwrap();
+            w.commit().unwrap();
+        }
+        {
+            let mut w = store_j.begin_write().unwrap();
+            let next_s = w.commit_seq_override().unwrap();
+            w.put(eng_j.dbs().meta, META_COMMIT_SEQ_KEY, &next_s.to_le_bytes()).unwrap();
+            w.commit().unwrap();
+        }
+        assert!(eng_j.read_commit_summaries_since(before_no_cseq).unwrap().is_none());
+
+        let before_no_cseq_rel = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
+        {
+            let mut w = store_j.begin_write().unwrap();
+            w.put(eng_j.dbs().adj, &adj_by_kind_key(rel_kid, RelKey(999)), b"").unwrap();
+            w.commit().unwrap();
+        }
+        {
+            let mut w = store_j.begin_write().unwrap();
+            let next_s = w.commit_seq_override().unwrap();
+            w.put(eng_j.dbs().meta, META_COMMIT_SEQ_KEY, &next_s.to_le_bytes()).unwrap();
+            w.commit().unwrap();
+        }
+        assert!(eng_j.read_commit_summaries_since(before_no_cseq_rel).unwrap().is_none());
+
+        let before_bad_tip = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
+        {
+            let mut w = store_j.begin_write().unwrap();
+            w.put(eng_j.dbs().meta, META_COMMIT_SEQ_KEY, &(before_bad_tip + 999).to_le_bytes()).unwrap();
+            w.commit().unwrap();
+        }
+        assert!(eng_j.read_commit_summaries_since(before_bad_tip).unwrap().is_none());
+
+        // `resolve_schema_for_tracked_txn` across equal, newer (needs_publish = true), and older disk epochs!
+        let ro_eq = store_j.begin_read().unwrap();
+        let (sc_eq, pub_eq) = eng_j.resolve_schema_for_tracked_txn(&ro_eq).unwrap();
+        assert_eq!(sc_eq.epoch, sc_j.epoch);
+        assert!(!pub_eq);
+        drop(ro_eq);
+
+        let eng_j2 = Engine::open(store_j.clone(), SimClock::new(1_600)).unwrap();
+        let sc_newer = eng_j2.rename_field("Doc", "parent", "owner").unwrap();
+        let ro_newer = store_j.begin_read().unwrap();
+        let (sc_seen_new, pub_new) = eng_j.resolve_schema_for_tracked_txn(&ro_newer).unwrap();
+        assert_eq!(sc_seen_new.epoch, sc_newer.epoch);
+        assert!(pub_new, "newer disk epoch must report needs_publish = true");
+        eng_j.publish_schema_monotonic(sc_seen_new);
+        drop(ro_newer);
+
+        let ro_old_snap = store_j.begin_read().unwrap();
+        let _sc_newest = eng_j.rename_field("Doc", "owner", "leader").unwrap();
+        let (sc_seen_old, pub_old) = eng_j.resolve_schema_for_tracked_txn(&ro_old_snap).unwrap();
+        assert_eq!(sc_seen_old.epoch, sc_newer.epoch);
+        assert!(!pub_old, "historical disk epoch must report needs_publish = false");
+        drop(ro_old_snap);
 
         // 4. Verify `restore_loaded_entities` (`TrashTransition::Create` / `StampUnchanged`) in `--lib` tests.
         let store2 = SimKvStore::new(SimKvConfig::default());

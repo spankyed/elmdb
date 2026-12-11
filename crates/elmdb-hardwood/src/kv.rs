@@ -464,6 +464,12 @@ trait SnapBridge {
     fn select(&mut self, tree: &[u8], n: u64) -> Result<Option<Row>, hardwood::Error>;
     fn made(&mut self, tree: &[u8]) -> Result<Option<Seq>, hardwood::Error>;
     fn has_catalog(&mut self) -> Result<bool, hardwood::Error>;
+    fn changed_since_range(
+        &mut self,
+        tree: &[u8],
+        range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
+        since: Seq,
+    ) -> Result<bool, hardwood::Error>;
     fn changed_since(
         &mut self,
         types: &[&str],
@@ -508,6 +514,14 @@ impl SnapBridge for Snap<'_> {
         // `names_changed_since(_, Seq::MAX)` returns `Ok(true)` iff `commit.catalog.is_none()`
         // (empty database with zero trees) and `Ok(false)` in O(1) with 0 page reads when any tree exists.
         Ok(!Snap::names_changed_since(self, &(Bound::Unbounded, Bound::Unbounded), Seq::new(u32::MAX, u32::MAX))?)
+    }
+    fn changed_since_range(
+        &mut self,
+        tree: &[u8],
+        range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
+        since: Seq,
+    ) -> Result<bool, hardwood::Error> {
+        Snap::changed_since(self, tree, range, since)
     }
     fn changed_since(
         &mut self,
@@ -579,6 +593,42 @@ impl<'s> HardwoodSnapTxn<'s> {
 
     pub(crate) fn has_catalog(&self) -> Result<bool, StorageError> {
         self.snap.borrow_mut().has_catalog().map_err(|e| StorageError::from(HardwoodError::from(e)))
+    }
+
+    /// Checks whether any catalog or tree key range in `ranges` may have changed since `since`
+    /// using hardwood's B-tree node stamps (`Snap::changed_since` / `Snap::names_changed_since`).
+    ///
+    /// Follows hardwood's `live_query` stamp-check pattern: trees already checked via
+    /// `ranges.of_trees()` skip redundant point `names_changed_since` checks (since writing any
+    /// sibling tree updates the shared catalog leaf page, whereas `Snap::changed_since` already
+    /// falls back to the catalog when the tree itself is absent or empty).
+    pub(crate) fn ranges_changed_since(&self, ranges: &hardwood::Ranges, since: Seq) -> Result<bool, StorageError> {
+        let mut snap = self.snap.borrow_mut();
+        let mut checked_trees: Vec<&[u8]> = Vec::new();
+        for (tree, tree_ranges) in ranges.of_trees() {
+            checked_trees.push(tree);
+            for r in tree_ranges {
+                if snap.changed_since_range(tree, r, since).map_err(|e| StorageError::from(HardwoodError::from(e)))? {
+                    return Ok(true);
+                }
+            }
+        }
+        let all = (Bound::Unbounded, Bound::Unbounded);
+        for cat_range in ranges.of_catalog() {
+            match cat_range {
+                (Bound::Included(one), Bound::Included(end)) if one == end => {
+                    if !checked_trees.contains(&one.as_slice())
+                        && snap
+                            .changed_since_range(one, &all, since)
+                            .map_err(|e| StorageError::from(HardwoodError::from(e)))?
+                    {
+                        return Ok(true);
+                    }
+                }
+                _ => return Ok(true),
+            }
+        }
+        Ok(false)
     }
 }
 

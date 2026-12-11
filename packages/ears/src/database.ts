@@ -136,6 +136,9 @@ export interface EarsDatabase {
   caughtUp(nowMs?: number | undefined | null, soon?: boolean | undefined | null): boolean;
   watchesSettled(): boolean;
   stopWatches(): void;
+  readTrackedWatch(watchId: number, callback: () => unknown): { value: unknown; readSeq: number };
+  trackedWatchChanged(watchId: number): boolean;
+  unregisterTrackedWatch(watchId: number): boolean;
   driveBackgroundWork(maxEntities?: number | undefined | null): boolean;
   sync(): void;
   syncAsync(): Promise<void>;

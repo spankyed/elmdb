@@ -340,6 +340,7 @@ fn schema_o1_renames_archived_types_and_commit_log() {
     let engine = Engine::open(store, SimClock::default()).unwrap();
     engine.set_schema(&sample_schema()).unwrap();
 
+    let after_schema = engine.with_read_pinned(|ro, _| elmdb_engine::read_commit_seq(ro, &engine.dbs())).unwrap();
     engine
         .execute_batch(&[WireOp::Create {
             type_name: "Task".into(),
@@ -347,6 +348,9 @@ fn schema_o1_renames_archived_types_and_commit_log() {
             fields: vec![("title".into(), CanonicalValue::String("Hello".into()))],
         }])
         .unwrap();
+    let data_summaries = engine.read_commit_summaries_since(after_schema).unwrap().expect("data summary available");
+    assert_eq!(data_summaries.len(), 1);
+    assert_eq!(data_summaries[0].touched_entities.as_ref().map(Vec::len), Some(1));
 
     // O(1) renameField: row immediately reads back under new name without rewriting rows!
     engine.rename_field("Task", "title", "headline").unwrap();
@@ -373,9 +377,8 @@ fn schema_o1_renames_archived_types_and_commit_log() {
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::TypeArchived);
 
-    // Cross-process commit_log recorded all summaries cleanly.
-    let summaries = engine.read_commit_summaries_since(0).unwrap().unwrap();
-    assert!(summaries.len() >= 4);
+    // Schema changes across the window fail strictly safe (`None`) so cross-process watchers perform full invalidation.
+    assert!(engine.read_commit_summaries_since(0).unwrap().is_none());
 }
 
 #[test]

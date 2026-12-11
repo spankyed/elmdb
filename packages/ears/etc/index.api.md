@@ -401,6 +401,11 @@ export interface EarsDatabase {
     // (undocumented)
     readonly readOnly: boolean;
     // (undocumented)
+    readTrackedWatch(watchId: number, callback: () => unknown): {
+        value: unknown;
+        readSeq: number;
+    };
+    // (undocumented)
     rebuild(indexName?: string | undefined | null): void;
     // (undocumented)
     rebuildAsync(indexName?: string | undefined | null): Promise<void>;
@@ -443,6 +448,8 @@ export interface EarsDatabase {
     // (undocumented)
     tickWatches(nowMs?: number | undefined | null): WatchTick;
     // (undocumented)
+    trackedWatchChanged(watchId: number): boolean;
+    // (undocumented)
     transact(callback: () => unknown, options?: TransactOptions | undefined | null): unknown;
     // (undocumented)
     transactWithReceipt(callback: () => unknown, options?: TransactOptions | undefined | null): TransactReceipt<unknown>;
@@ -450,6 +457,8 @@ export interface EarsDatabase {
     unregisterBeforeCommit(hookId: number): boolean;
     // (undocumented)
     unregisterFoundElsewhere(subId: number): boolean;
+    // (undocumented)
+    unregisterTrackedWatch(watchId: number): boolean;
     // (undocumented)
     unregisterWatch(watchId: number): boolean;
     // (undocumented)

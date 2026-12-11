@@ -133,6 +133,18 @@ jobs:
           grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$log"
           rm -f "$log"
 
+      - name: Each database opens at its writer's last waitDurable barrier
+        env:
+          ELMDB_LOSSY_DIR: ${{ runner.temp }}/lazyfs.mnt/wait-durable
+          ELMDB_LOSSY_LOSE: ${{ runner.temp }}/lose.sh
+          WAIT_DURABLE_TEST: a_filesystem_that_drops_what_was_not_synced_honors_wait_durable_barrier
+        run: |
+          mkdir -p "$ELMDB_LOSSY_DIR"
+          log=$(mktemp)
+          cargo test -p elmdb --features failpoints --test power_loss -- --ignored --exact "$WAIT_DURABLE_TEST" --nocapture --test-threads=1 --color never 2>&1 | tee "$log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$log"
+          rm -f "$log"
+
       - name: Without fsync it doesn't, so the clear-cache test above can fail
         env:
           ELMDB_LOSSY_DIR: ${{ runner.temp }}/lazyfs.mnt/unsynced

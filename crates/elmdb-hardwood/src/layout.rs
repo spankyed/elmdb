@@ -22,7 +22,6 @@ pub const TREE_TYPE_LIST: &[u8] = b"type_list";
 pub const TREE_COUNTERS: &[u8] = b"counters";
 pub const TREE_FEED: &[u8] = b"feed";
 pub const TREE_BLOBS: &[u8] = b"blobs";
-pub const TREE_COMMIT_LOG: &[u8] = b"commit_log";
 pub const TREE_ADJ: &[u8] = b"adj";
 
 /// All primary trees owned by `elmdb` v3.
@@ -42,7 +41,6 @@ pub const PRIMARY_TREES: &[&[u8]] = &[
     TREE_COUNTERS,
     TREE_FEED,
     TREE_BLOBS,
-    TREE_COMMIT_LOG,
     TREE_ADJ,
 ];
 

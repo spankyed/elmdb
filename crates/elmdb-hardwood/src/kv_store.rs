@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use elmdb_storage::locks::sync::{Arc, AtomicBool, AtomicU64, Condvar, Mutex, Ordering, RwLock};
 use elmdb_storage::{
-    CommitReceipt, DbFlags, KvBytes, KvEntry, KvMut, KvRead, KvStore, KvWrite, LockScopeId, StorageError, SubDbHandle,
+    CommitReceipt, DbFlags, JournalCommitChanges, KvBytes, KvEntry, KvMut, KvRead, KvStore, KvWrite, LockScopeId,
+    StorageError, SubDbHandle,
 };
 use hardwood::{Durability, Ranges, Row, Seq, Snap, Tx, Unit};
 
@@ -312,6 +313,11 @@ enum RoCmd {
         reply: ReplyTx<Result<Option<SubDbHandle>, StorageError>>,
     },
     HasCatalog {
+        reply: ReplyTx<Result<bool, StorageError>>,
+    },
+    RangesChangedSince {
+        ranges: Ranges,
+        since: Seq,
         reply: ReplyTx<Result<bool, StorageError>>,
     },
     IsIntegerKey {
@@ -748,6 +754,10 @@ fn run_ro_loop(
             RoCmd::HasCatalog { reply } => {
                 let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
                 reply.send(txn.has_catalog());
+            }
+            RoCmd::RangesChangedSince { ranges, since, reply } => {
+                let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
+                reply.send(txn.ranges_changed_since(&ranges, since));
             }
             RoCmd::IsIntegerKey { db, reply } => {
                 let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
@@ -2418,8 +2428,19 @@ impl HardwoodKvStore {
         res
     }
 
+    fn ensure_not_in_actor_write(&self) -> Result<(), HardwoodError> {
+        if self.is_in_actor_write() {
+            return Err(HardwoodError::InvalidArgument(
+                "cannot invoke store command on a thread holding an active write transaction on the same database"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn committed(&self) -> Result<Seq, HardwoodError> {
         self.ensure_not_in_actor_read()?;
+        self.ensure_not_in_actor_write()?;
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::Committed { reply: tx }).map_err(|_| HardwoodError::Closed)?;
         rx.recv().map_err(|_| HardwoodError::Closed)?
@@ -2635,6 +2656,7 @@ impl HardwoodKvStore {
 
     pub fn changes(&self, after: Seq) -> Result<Option<Vec<(Seq, Ranges)>>, HardwoodError> {
         self.ensure_not_in_actor_read()?;
+        self.ensure_not_in_actor_write()?;
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::Changes { after, reply: tx }).map_err(|_| HardwoodError::Closed)?;
         rx.recv().map_err(|_| HardwoodError::Closed)?
@@ -2696,44 +2718,20 @@ impl HardwoodKvStore {
         })
     }
 
-    fn with_read_inner<R, E, F>(&self, kept: bool, f: F) -> Result<R, E>
-    where
-        E: From<StorageError>,
-        F: for<'a> FnOnce(&HardwoodDirectReadTxn<'a>) -> Result<R, E>,
-    {
+    /// Acquires the owner thread's cached `ThreadReaderGuard` after enforcing closed, active-write
+    /// re-entrancy, and on-disk database existence invariants.
+    fn acquire_owner_reader(&self) -> Result<ThreadReaderGuard, StorageError> {
         if self.actor.closed.load(Ordering::Acquire) {
-            return Err(E::from(StorageError::Closed));
+            return Err(StorageError::Closed);
         }
-        // P0.5: refuse same-thread `with_read()` while holding an active write transaction on this
-        // database (prevents both actor self-deadlock on foreign threads and stale pre-commit reads
-        // on the owner thread).
         if self.is_in_actor_write() {
-            return Err(E::from(StorageError::InvalidArgument(
+            return Err(StorageError::InvalidArgument(
                 "cannot begin read snapshot on a thread holding an active write transaction on the same database"
                     .to_owned(),
-            )));
+            ));
         }
-        // Two-case reader policy (C2): ONLY the owner thread caches a direct `hardwood::Db`
-        // handle in TLS (0 actor hops); every other thread routes through the actor thread so
-        // foreign worker threads never leak `hardwood::Db` handles, mmaps, or `own-*` files.
-        if std::thread::current().id() != self.actor.owner_thread {
-            let ro = self.begin_read_with_kept(kept).map_err(E::from)?;
-            let txn = HardwoodDirectReadTxn::Actor(ro);
-            let res = f(&txn);
-            let finish_res = match txn {
-                HardwoodDirectReadTxn::Actor(ro) => ro.finish(),
-                HardwoodDirectReadTxn::Snap(_, _) => unreachable!(),
-            };
-            // Post-closure `Reader::check()` errors (especially `SnapshotExpired` on torn reads or
-            // recycled pages) MUST override both `Ok` and inner `Err` so callers retry cleanly.
-            if let Err(err) = finish_res {
-                return Err(E::from(err));
-            }
-            return res;
-        }
-
         // H1: respect same-thread active write re-entrancy guard before touching `hardwood::Db`.
-        crate::store::check_path_not_in_write(&self.actor.canonical_dir).map_err(|e| E::from(StorageError::from(e)))?;
+        crate::store::check_path_not_in_write(&self.actor.canonical_dir).map_err(StorageError::from)?;
 
         let scope = self.actor.lock_scope;
         let cur_epoch = self.actor.epoch_gen.load(Ordering::Acquire);
@@ -2755,22 +2753,22 @@ impl HardwoodKvStore {
                 match std::fs::metadata(&data_path) {
                     Ok(meta) if meta.is_file() => {}
                     Ok(_) => {
-                        return Err(E::from(StorageError::NotADatabase(format!(
+                        return Err(StorageError::NotADatabase(format!(
                             "'{}' exists and is not a regular file",
                             data_path.display()
-                        ))));
+                        )));
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        return Err(E::from(StorageError::NoDatabase(format!(
+                        return Err(StorageError::NoDatabase(format!(
                             "database file '{}' does not exist",
                             data_path.display()
-                        ))));
+                        )));
                     }
-                    Err(err) => return Err(E::from(StorageError::Io(err))),
+                    Err(err) => return Err(StorageError::Io(err)),
                 }
                 let handle = if self.actor.read_only {
                     let ro = hardwood::ReadOnly::open(&self.actor.canonical_dir)
-                        .map_err(|e| E::from(StorageError::from(HardwoodError::from(e))))?;
+                        .map_err(|e| StorageError::from(HardwoodError::from(e)))?;
                     ThreadReaderHandle::ReadOnly(Box::new(ro))
                 } else {
                     let mut hw_options = hardwood::Options::default();
@@ -2778,22 +2776,52 @@ impl HardwoodKvStore {
                         hw_options = hw_options.feed_cap_segments(cap);
                     }
                     let db = hardwood::Db::open_with(&self.actor.canonical_dir, hw_options)
-                        .map_err(|e| E::from(StorageError::from(HardwoodError::from(e))))?;
+                        .map_err(|e| StorageError::from(HardwoodError::from(e)))?;
                     ThreadReaderHandle::ReadWrite(db)
                 };
                 if self.actor.closed.load(Ordering::Acquire) {
                     drop(handle);
-                    return Err(E::from(StorageError::Closed));
+                    return Err(StorageError::Closed);
                 }
                 ThreadReader { handle, closed: Arc::clone(&self.actor.closed), epoch_gen: cur_epoch }
             }
         };
-        let mut guard = ThreadReaderGuard {
+        Ok(ThreadReaderGuard {
             scope,
             closed: Arc::clone(&self.actor.closed),
             epoch_gen: Arc::clone(&self.actor.epoch_gen),
             reader: Some(reader),
-        };
+        })
+    }
+
+    fn with_read_inner<R, E, F>(&self, kept: bool, f: F) -> Result<R, E>
+    where
+        E: From<StorageError>,
+        F: for<'a> FnOnce(&HardwoodDirectReadTxn<'a>) -> Result<R, E>,
+    {
+        // Two-case reader policy (C2): ONLY the owner thread caches a direct `hardwood::Db`
+        // handle in TLS (0 actor hops); every other thread routes through the actor thread so
+        // foreign worker threads never leak `hardwood::Db` handles, mmaps, or `own-*` files.
+        if std::thread::current().id() != self.actor.owner_thread {
+            if self.actor.closed.load(Ordering::Acquire) {
+                return Err(E::from(StorageError::Closed));
+            }
+            let ro = self.begin_read_with_kept(kept).map_err(E::from)?;
+            let txn = HardwoodDirectReadTxn::Actor(ro);
+            let res = f(&txn);
+            let finish_res = match txn {
+                HardwoodDirectReadTxn::Actor(ro) => ro.finish(),
+                HardwoodDirectReadTxn::Snap(_, _) => unreachable!(),
+            };
+            // Post-closure `Reader::check()` errors (especially `SnapshotExpired` on torn reads or
+            // recycled pages) MUST override both `Ok` and inner `Err` so callers retry cleanly.
+            if let Err(err) = finish_res {
+                return Err(E::from(err));
+            }
+            return res;
+        }
+
+        let mut guard = self.acquire_owner_reader().map_err(E::from)?;
         let registry = &self.actor.registry;
         let trimmed = *self.actor.known_trimmed_through.lock().unwrap_or_else(|e| e.into_inner());
         let run_body = |snap: &mut Snap<'_>| -> Result<R, DirectReadErrAdapter<E>> {
@@ -2833,6 +2861,71 @@ impl HardwoodKvStore {
             }
             Err(DirectReadErrAdapter::Inner(e)) => Err(e),
         }
+    }
+
+    /// Executes `f` inside ONE zero-hop tracked snapshot (`hardwood::Db::read_tracked`) on the
+    /// owner thread, returning `(value, snap_seq, Some(ranges))`. On foreign threads or `ReadOnly`
+    /// handles (where `Db::read_tracked` is unavailable), executes inside `with_read` and returns
+    /// `(value, snap_seq, None)`.
+    pub fn with_read_tracked<R, E, F>(&self, f: F) -> Result<(R, Seq, Option<Ranges>), E>
+    where
+        E: From<StorageError>,
+        F: for<'a> FnOnce(&HardwoodDirectReadTxn<'a>) -> Result<R, E>,
+    {
+        if self.actor.read_only || std::thread::current().id() != self.actor.owner_thread {
+            return self.with_read(|ro| {
+                let seq = crate::layout::u64_to_seq(ro.txnid());
+                let out = f(ro)?;
+                Ok((out, seq, None))
+            });
+        }
+        let guard = self.acquire_owner_reader().map_err(E::from)?;
+        let registry = &self.actor.registry;
+        let trimmed = *self.actor.known_trimmed_through.lock().unwrap_or_else(|e| e.into_inner());
+        let run_body = |snap: &mut Snap<'_>| -> Result<R, DirectReadErrAdapter<E>> {
+            crate::op_counts::record_snapshot();
+            let snap_seq = snap.seq().map_err(DirectReadErrAdapter::from)?;
+            let _ =
+                seq_to_js_safe(snap_seq).map_err(|e| DirectReadErrAdapter::Inner(E::from(StorageError::from(e))))?;
+            let out = {
+                let txn = HardwoodDirectReadTxn::Snap(HardwoodSnapTxn::new(snap, registry, snap_seq), trimmed);
+                f(&txn).map_err(DirectReadErrAdapter::Inner)
+            };
+            crate::op_counts::record_pages_read_with(|| snap.pages_read());
+            out
+        };
+        let ThreadReaderHandle::ReadWrite(db) = &guard.reader.as_ref().expect("reader present").handle else {
+            unreachable!("read_only checked above");
+        };
+        match db.read_tracked(run_body) {
+            Ok((out, seq, ranges)) => Ok((out, seq, Some(ranges))),
+            Err(DirectReadErrAdapter::Expired) => {
+                Err(E::from(StorageError::SnapshotExpired("hardwood snapshot expired".to_owned())))
+            }
+            Err(DirectReadErrAdapter::Inner(e)) => Err(e),
+        }
+    }
+
+    /// Checks whether any key or catalog range in `ranges` may have changed since `since`,
+    /// returning `(changed, checked_through)`.
+    ///
+    /// - On `read_only` handles (`hardwood::ReadOnly` has no commit journal and pins `seq()` until
+    ///   refreshed), fails strictly safe with `(true, since)`.
+    /// - Fast path (1 actor hop, 0 disk reads): queries hardwood's in-memory `Db::changes(since)`
+    ///   journal; when unchanged, `checked_through` is the newest commit verified clean.
+    /// - Fallback when `since` fell behind the journal: checks B-tree node stamps via `with_read`.
+    pub fn ranges_changed_since(&self, ranges: &Ranges, since: Seq) -> Result<(bool, Seq), StorageError> {
+        if self.actor.read_only {
+            return Ok((true, since));
+        }
+        if let Some(commits) = self.changes(since).map_err(StorageError::from)? {
+            if commits.iter().any(|(_, delta)| delta.meets(ranges)) {
+                return Ok((true, since));
+            }
+            let through = commits.last().map_or(since, |(s, _)| *s);
+            return Ok((false, through));
+        }
+        self.with_read(|ro| Ok((ro.ranges_changed_since(ranges, since)?, crate::layout::u64_to_seq(ro.txnid()))))
     }
 }
 
@@ -3018,6 +3111,13 @@ impl HardwoodDirectReadTxn<'_> {
             Self::Actor(a) => a.has_catalog(),
         }
     }
+
+    pub(crate) fn ranges_changed_since(&self, ranges: &Ranges, since: Seq) -> Result<bool, StorageError> {
+        match self {
+            Self::Snap(s, _) => s.ranges_changed_since(ranges, since),
+            Self::Actor(a) => a.ranges_changed_since(ranges, since),
+        }
+    }
 }
 
 /// Read-only transaction backed by an active `hardwood::Snap` on the owner thread.
@@ -3036,6 +3136,9 @@ pub struct HardwoodActorReadTxn {
 impl HardwoodActorReadTxn {
     pub(crate) fn has_catalog(&self) -> Result<bool, StorageError> {
         self.ro_queue.call(|reply| RoCmd::HasCatalog { reply })?
+    }
+    pub(crate) fn ranges_changed_since(&self, ranges: &Ranges, since: Seq) -> Result<bool, StorageError> {
+        self.ro_queue.call(|reply| RoCmd::RangesChangedSince { ranges: ranges.clone(), since, reply })?
     }
     pub fn changed_since(
         &self,
@@ -3731,6 +3834,74 @@ impl KvStore for HardwoodKvStore {
 
     fn is_foreign_non_empty(&self, ro: &Self::DirectRoTxn<'_>) -> bool {
         ro.has_catalog().unwrap_or(true)
+    }
+
+    fn journal_changes_since(&self, after_txnid: u64) -> Result<Option<Vec<JournalCommitChanges>>, StorageError> {
+        if self.actor.read_only {
+            return Ok(None);
+        }
+        let Some(commits) = self.changes(crate::layout::u64_to_seq(after_txnid)).map_err(StorageError::from)? else {
+            return Ok(None);
+        };
+        const POINT_KEY_CAP: usize = 256;
+        let mut out = Vec::with_capacity(commits.len());
+        for (seq, ranges) in commits {
+            let mut has_broad_change = false;
+            let mut point_keys = Vec::new();
+            for (tree, tree_ranges) in ranges.of_trees() {
+                // Skip hardwood internal metadata trees (`\0epochs`, `\0cursors`, etc.).
+                if tree.first() == Some(&0) {
+                    continue;
+                }
+                let Ok(tree_str) = std::str::from_utf8(tree) else {
+                    has_broad_change = true;
+                    point_keys.clear();
+                    break;
+                };
+                if tree_str == "embeddings" {
+                    has_broad_change = true;
+                    point_keys.clear();
+                    break;
+                }
+                let track_points = matches!(tree_str, "meta" | "entities" | "adj");
+                for (lo, hi) in tree_ranges {
+                    match (lo, hi) {
+                        (Bound::Included(a), Bound::Included(b)) if a == b => {
+                            if track_points {
+                                if point_keys.len() == POINT_KEY_CAP {
+                                    has_broad_change = true;
+                                    point_keys.clear();
+                                    break;
+                                }
+                                point_keys.push((tree_str.to_owned(), a.clone()));
+                            }
+                        }
+                        // Any non-point range (`Drop`, `Plant`, `Rename`, `Swap`, `DeleteRange`)
+                        // on ANY user/system tree fails safe as a broad change.
+                        _ => {
+                            has_broad_change = true;
+                            point_keys.clear();
+                            break;
+                        }
+                    }
+                }
+                if has_broad_change {
+                    break;
+                }
+            }
+            // Skip pure internal hardwood bookkeeping commits (`\0epochs` only) and non-data
+            // counter writes that touched none of `meta`/`entities`/`adj`/`embeddings`.
+            if !has_broad_change && point_keys.is_empty() && !ranges.maintains() {
+                continue;
+            }
+            out.push(JournalCommitChanges {
+                txnid: seq_to_u64(seq),
+                maintains: ranges.maintains(),
+                has_broad_change,
+                point_keys,
+            });
+        }
+        Ok(Some(out))
     }
 
     fn copy_compacted(&self, target_dir: &Path) -> Result<CommitReceipt, StorageError> {
@@ -4687,5 +4858,251 @@ mod queue_unit_tests {
         .join()
         .unwrap();
         foreign_kv.close();
+    }
+
+    #[test]
+    fn stage2d_read_tracked_ranges_changed_since_and_journal_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(HardwoodKvStore::open(dir.path(), false).unwrap());
+        let (h_meta, h_ent, h_adj, h_emb) = {
+            let mut w = store.begin_write().unwrap();
+            let h_meta = w.open_subdb("meta", DbFlags::DEFAULT).unwrap();
+            let h_ent = w.open_subdb("entities", DbFlags::INTEGER_KEY).unwrap();
+            let h_adj = w.open_subdb("adj", DbFlags::DEFAULT).unwrap();
+            let h_emb = w.open_subdb("embeddings", DbFlags::DEFAULT).unwrap();
+            w.put(h_ent, &1u64.to_ne_bytes(), b"e1").unwrap();
+            w.put(h_ent, &2u64.to_ne_bytes(), b"e2").unwrap();
+            w.put(h_adj, b"\x05\x00\x01", b"").unwrap();
+            w.put(h_meta, b"commit_seq", &1u64.to_be_bytes()).unwrap();
+            w.commit().unwrap();
+            (h_meta, h_ent, h_adj, h_emb)
+        };
+
+        // 1. Owner-thread `with_read_tracked` captures exact ranges; unrelated write leaves them clean!
+        let (v1, seq1, ranges_opt) = store
+            .with_read_tracked(|ro| -> Result<Option<Vec<u8>>, StorageError> {
+                Ok(ro.get(h_ent, &1u64.to_ne_bytes())?.map(|b| b.into_owned()))
+            })
+            .unwrap();
+        assert_eq!(v1.as_deref(), Some(b"e1".as_slice()));
+        let ranges = ranges_opt.expect("owner thread RW handle returns Some(Ranges)");
+        assert_eq!(store.ranges_changed_since(&ranges, seq1).unwrap(), (false, seq1));
+
+        // Write to an unrelated tree (`adj`): journal fast-path AND both `Snap`/`Actor` fallbacks return false!
+        let seq_u64_1 = crate::layout::seq_to_u64(seq1);
+        {
+            let mut w = store.begin_write().unwrap();
+            w.put(h_adj, b"\x05\x00\x09", b"").unwrap();
+            w.commit().unwrap();
+        }
+        let (changed_adj, through_adj) = store.ranges_changed_since(&ranges, seq1).unwrap();
+        assert!(!changed_adj);
+        assert!(through_adj > seq1, "unchanged check must advance checked_through past seq1");
+        // Exercise direct `Snap` fallback AND off-thread `Actor` fallback (`RoCmd::RangesChangedSince`)!
+        assert!(!store.with_read(|ro| ro.ranges_changed_since(&ranges, seq1)).unwrap());
+        let store_bg = std::sync::Arc::clone(&store);
+        let ranges_bg = ranges.clone();
+        assert!(
+            !std::thread::spawn(move || store_bg.with_read(|ro| ro.ranges_changed_since(&ranges_bg, seq1)).unwrap())
+                .join()
+                .unwrap()
+        );
+
+        // Write to entity 2 on the same leaf page in `entities`: journal fast-path is exact key-level (`false`),
+        // while `journal_changes_since` decodes entity 2's point key in BE without broad flag!
+        let before_e2 = store.last_txnid().unwrap();
+        {
+            let mut w = store.begin_write().unwrap();
+            w.put(h_ent, &2u64.to_ne_bytes(), b"e2-updated").unwrap();
+            w.commit().unwrap();
+        }
+        assert!(!store.ranges_changed_since(&ranges, seq1).unwrap().0);
+        let jc = store.journal_changes_since(before_e2).unwrap().expect("journal available");
+        assert_eq!(jc.len(), 1);
+        assert!(!jc[0].has_broad_change);
+        assert!(jc[0].point_keys.iter().any(|(t, k)| t == "entities" && k.as_slice() == 2u64.to_be_bytes()));
+        let jc_all = store.journal_changes_since(seq_u64_1).unwrap().expect("journal available");
+        assert_eq!(jc_all.len(), 2);
+
+        // Write to entity 1 (tracked): both journal fast path AND direct snap fallback report true!
+        {
+            let mut w = store.begin_write().unwrap();
+            w.put(h_ent, &1u64.to_ne_bytes(), b"e1-updated").unwrap();
+            w.commit().unwrap();
+        }
+        assert!(store.ranges_changed_since(&ranges, seq1).unwrap().0);
+        assert!(store.with_read(|ro| ro.ranges_changed_since(&ranges, seq1)).unwrap());
+
+        // Absent-key read tracked -> inserting that key triggers true!
+        let (absent, seq_abs, abs_ranges_opt) = store
+            .with_read_tracked(|ro| -> Result<Option<Vec<u8>>, StorageError> {
+                Ok(ro.get(h_ent, &99u64.to_ne_bytes())?.map(|b| b.into_owned()))
+            })
+            .unwrap();
+        assert!(absent.is_none());
+        let abs_ranges = abs_ranges_opt.unwrap();
+        {
+            let mut w = store.begin_write().unwrap();
+            w.put(h_ent, &99u64.to_ne_bytes(), b"created").unwrap();
+            w.commit().unwrap();
+        }
+        assert!(store.ranges_changed_since(&abs_ranges, seq_abs).unwrap().0);
+
+        // Embeddings write sets `has_broad_change = true` AND clears buffered point keys in `journal_changes_since`.
+        let before_emb = store.last_txnid().unwrap();
+        {
+            let mut w = store.begin_write().unwrap();
+            w.put(h_adj, b"\x05\x00\x02", b"").unwrap();
+            w.put(h_meta, b"commit_seq", &5u64.to_be_bytes()).unwrap();
+            w.put(h_emb, b"vec1", b"bytes").unwrap();
+            w.commit().unwrap();
+        }
+        let jc_emb = store.journal_changes_since(before_emb).unwrap().unwrap();
+        assert_eq!(jc_emb.len(), 1);
+        assert!(jc_emb[0].has_broad_change);
+        assert!(jc_emb[0].point_keys.is_empty());
+
+        // `meta` point key is recorded; pure `"blobs"` write without `maintains` is skipped;
+        // pure `"blobs"` write WITH `maintains` is NOT skipped; `drop_subdb` on an index tree
+        // (non-point range outside `meta|entities|adj`) sets `has_broad_change = true`!
+        let before_meta = store.last_txnid().unwrap();
+        let h_blobs = {
+            let mut w = store.begin_write().unwrap();
+            let hb = w.open_subdb("blobs", DbFlags::DEFAULT).unwrap();
+            w.put(h_meta, b"commit_seq", &6u64.to_be_bytes()).unwrap();
+            w.commit().unwrap();
+            hb
+        };
+        let jc_meta = store.journal_changes_since(before_meta).unwrap().unwrap();
+        assert_eq!(jc_meta.len(), 1);
+        assert!(!jc_meta[0].has_broad_change);
+        assert!(jc_meta[0].point_keys.iter().any(|(t, k)| t == "meta" && k.as_slice() == b"commit_seq"));
+
+        let before_blob = store.last_txnid().unwrap();
+        {
+            let mut w = store.begin_write().unwrap();
+            w.put(h_blobs, b"b1", b"v1").unwrap();
+            w.commit().unwrap();
+        }
+        assert!(store.journal_changes_since(before_blob).unwrap().unwrap().is_empty());
+
+        let before_maint = store.last_txnid().unwrap();
+        {
+            let mut w = store.begin_write().unwrap();
+            w.put(h_blobs, b"b2", b"v2").unwrap();
+            w.mark_maintains().unwrap();
+            w.commit().unwrap();
+        }
+        let jc_maint = store.journal_changes_since(before_maint).unwrap().unwrap();
+        assert_eq!(jc_maint.len(), 1);
+        assert!(jc_maint[0].maintains);
+        assert!(!jc_maint[0].has_broad_change);
+
+        {
+            let mut w = store.begin_write().unwrap();
+            let h_idx = w.open_subdb("idx/9/0", DbFlags::DEFAULT).unwrap();
+            w.put(h_idx, b"k", b"v").unwrap();
+            w.commit().unwrap();
+        }
+        let before_drop = store.last_txnid().unwrap();
+        {
+            let mut w = store.begin_write().unwrap();
+            w.put(h_meta, b"commit_seq", &9u64.to_be_bytes()).unwrap();
+            assert!(w.drop_subdb("idx/9/0").unwrap());
+            w.commit().unwrap();
+        }
+        let jc_drop = store.journal_changes_since(before_drop).unwrap().unwrap();
+        assert_eq!(jc_drop.len(), 1);
+        assert!(jc_drop[0].has_broad_change);
+        assert!(jc_drop[0].point_keys.is_empty());
+
+        // Exact `POINT_KEY_CAP = 256` boundary in `journal_changes_since`: 256 stays non-broad, 257 trips broad.
+        let before_256 = store.last_txnid().unwrap();
+        {
+            let mut w = store.begin_write().unwrap();
+            for i in 0..256u32 {
+                w.put(h_adj, &i.to_be_bytes(), b"").unwrap();
+            }
+            w.commit().unwrap();
+        }
+        let jc_256 = store.journal_changes_since(before_256).unwrap().unwrap();
+        assert_eq!(jc_256.len(), 1);
+        assert!(!jc_256[0].has_broad_change);
+        assert_eq!(jc_256[0].point_keys.len(), 256);
+
+        let before_257 = store.last_txnid().unwrap();
+        {
+            let mut w = store.begin_write().unwrap();
+            for i in 0..257u32 {
+                w.put(h_adj, &i.to_be_bytes(), b"").unwrap();
+            }
+            w.commit().unwrap();
+        }
+        let jc_257 = store.journal_changes_since(before_257).unwrap().unwrap();
+        assert_eq!(jc_257.len(), 1);
+        assert!(jc_257[0].has_broad_change);
+        assert!(jc_257[0].point_keys.is_empty());
+
+        // Absent-tree catalog check (`of_catalog()` without `of_trees()`): probing non-existent `"idx/future/0"`
+        // via `open_subdb_ro` tracks its catalog entry; creating it flips `ro.ranges_changed_since` to `true`!
+        let (absent_tree, seq_absent_tree, absent_tree_ranges) =
+            store.with_read_tracked(|ro| ro.open_subdb_ro("idx/future/0", DbFlags::DEFAULT)).unwrap();
+        assert!(absent_tree.is_none());
+        let absent_tree_ranges = absent_tree_ranges.unwrap();
+        // Before creating `"idx/future/0"`, `!checked_trees.contains` is true while `changed_since_range`
+        // is false -> kills `&& -> ||` in `HardwoodSnapTxn::ranges_changed_since`!
+        assert!(!store.with_read(|ro| ro.ranges_changed_since(&absent_tree_ranges, seq_absent_tree)).unwrap());
+        {
+            let mut w = store.begin_write().unwrap();
+            let hf = w.open_subdb("idx/future/0", DbFlags::DEFAULT).unwrap();
+            w.put(hf, b"k", b"v").unwrap();
+            w.commit().unwrap();
+        }
+        assert!(store.with_read(|ro| ro.ranges_changed_since(&absent_tree_ranges, seq_absent_tree)).unwrap());
+
+        // Active-write re-entrancy guards (Critical #1): `committed()`, `changes()`, and `with_read_tracked`
+        // must fail immediately with `InvalidArgument` (zero self-deadlock) while holding a write txn!
+        {
+            let w = store.begin_write().unwrap();
+            assert!(matches!(store.committed(), Err(HardwoodError::InvalidArgument(_))));
+            assert!(matches!(store.changes(seq1), Err(HardwoodError::InvalidArgument(_))));
+            assert!(matches!(
+                store.with_read_tracked(|_| Ok::<_, StorageError>(())),
+                Err(StorageError::InvalidArgument(_))
+            ));
+            w.abort();
+        }
+
+        // Off-thread `with_read_tracked` degrades gracefully to `None`.
+        let store_bg2 = std::sync::Arc::clone(&store);
+        let (_, _, bg_ranges) = std::thread::spawn(move || {
+            store_bg2
+                .with_read_tracked(|ro| -> Result<Option<Vec<u8>>, StorageError> {
+                    Ok(ro.get(h_ent, &1u64.to_ne_bytes())?.map(|b| b.into_owned()))
+                })
+                .unwrap()
+        })
+        .join()
+        .unwrap();
+        assert!(bg_ranges.is_none());
+
+        // ReadOnly handle: `with_read_tracked` -> None, `journal_changes_since` -> None,
+        // `ranges_changed_since` ALWAYS fails safe (`true`) because `ReadOnly::seq()` stays pinned!
+        store.sync().unwrap();
+        let ro_store = HardwoodKvStore::open(dir.path(), true).unwrap();
+        let (_, ro_seq, ro_ranges) = ro_store
+            .with_read_tracked(|ro| -> Result<Option<Vec<u8>>, StorageError> {
+                let ro_ent = ro.open_subdb_ro("entities", DbFlags::INTEGER_KEY)?.unwrap();
+                Ok(ro.get(ro_ent, &1u64.to_ne_bytes())?.map(|b| b.into_owned()))
+            })
+            .unwrap();
+        assert!(ro_ranges.is_none());
+        assert!(ro_store.journal_changes_since(0).unwrap().is_none());
+        assert!(ro_store.ranges_changed_since(&ranges, ro_seq).unwrap().0);
+        assert!(ro_store.ranges_changed_since(&ranges, seq1).unwrap().0);
+        ro_store.close();
+        store.close();
+        // Closed store refuses `with_read_tracked` with `StorageError::Closed`.
+        assert!(matches!(store.with_read_tracked(|_| Ok::<_, StorageError>(())), Err(StorageError::Closed)));
     }
 }
