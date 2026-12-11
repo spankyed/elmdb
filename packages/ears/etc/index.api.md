@@ -224,9 +224,6 @@ export interface DegreesOptions {
 export { DumpReport }
 
 // @public
-export type DurabilityMode = 'strict' | 'grouped' | 'unsafe';
-
-// @public
 export type DurabilityState = 'durable' | 'not_yet' | 'lost';
 
 // @public

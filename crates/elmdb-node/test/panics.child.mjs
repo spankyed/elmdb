@@ -13,8 +13,8 @@ const querySpec = { source: { kind: 'type', typeName: 'Note' }, steps: [], termi
 
 const call = async (db) => {
   switch (name) {
-    case 'Database.open': return Database.open(dir, { durability: 'unsafe' });
-    case 'Database.openAsync': return await Database.openAsync(dir, { durability: 'unsafe' });
+    case 'Database.open': return Database.open(dir);
+    case 'Database.openAsync': return await Database.openAsync(dir);
     case 'Database.stats': return db.stats();
     case 'Database.get': return db.get('Note-kept');
     case 'Database.query': return db.query(querySpec);
@@ -72,7 +72,7 @@ const call = async (db) => {
 };
 
 const isStatic = name === 'Database.open' || name === 'Database.openAsync';
-const db = isStatic ? null : Database.open(dir, { durability: 'unsafe' });
+const db = isStatic ? null : Database.open(dir);
 
 let caught;
 try {
@@ -90,7 +90,7 @@ if (!caught || caught.code !== 'PANICKED') {
 if (db && name !== 'Database.close') {
   assert.throws(() => db.stats(), (err) => err.code === 'PANICKED');
   db.close();
-  const reopened = Database.open(dir, { readOnly: true, durability: 'unsafe' });
+  const reopened = Database.open(dir, { readOnly: true});
   assert.equal(reopened.get('Note-kept').fields.title, 'kept');
   assert.equal(reopened.get('Note-leaked'), null);
   reopened.close();

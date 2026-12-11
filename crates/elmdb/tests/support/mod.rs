@@ -7,7 +7,7 @@ use elmdb::protocol::{
     FieldDefinition, FieldSpec, IndexDefinition, ProtocolCardinality, QueryAnswerBody, QueryFilter, QueryScore,
     QuerySource, QuerySpec, QueryStep, QueryTerminal, RelationDefinition, Schema, TypeDefinition,
 };
-use elmdb::{BuildPolicy, CanonicalValue, Database, DurabilityMode, EntityTarget, ExecBudgets, OpenOptions, WireOp};
+use elmdb::{BuildPolicy, CanonicalValue, Database, EntityTarget, ExecBudgets, OpenOptions, WireOp};
 use serde_json::json;
 
 pub struct Fixture {
@@ -55,16 +55,8 @@ fn clustered_target(i: usize, j: usize, rows: usize) -> usize {
 }
 
 fn open_bench_db(dir: &std::path::Path, schema: &Schema) -> Database {
-    let db = Database::open(
-        dir,
-        OpenOptions {
-            durability: DurabilityMode::Unsafe,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            map_size: Some(256 * 1024 * 1024),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let db = Database::open(dir, OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() })
+        .unwrap();
     db.set_schema(schema).unwrap();
     db
 }

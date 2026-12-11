@@ -5,8 +5,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use elmdb::{
-    BuildPolicy, CanonicalValue, Database, DurabilityMode, ErrorCode, ExecBudgets, OpenOptions, QueryAnswerBody,
-    QuerySpec, Schema, TransactOptions, WireOp,
+    BuildPolicy, CanonicalValue, Database, ErrorCode, ExecBudgets, OpenOptions, QueryAnswerBody, QuerySpec, Schema,
+    TransactOptions, WireOp,
 };
 
 fn item_schema() -> Schema {
@@ -31,11 +31,7 @@ fn c4_exclusive_lifecycle_ops_inside_read_scoped_fail_fast_without_deadlocking()
     let db = Arc::new(
         Database::open(
             dir.path(),
-            OpenOptions {
-                durability: DurabilityMode::Unsafe,
-                build_policy: BuildPolicy::EagerInSchemaChange,
-                ..Default::default()
-            },
+            OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
         )
         .unwrap(),
     );
@@ -68,11 +64,7 @@ fn c5_write_maintenance_and_close_inside_read_scoped_fail_fast_with_read_only() 
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(
         dir.path(),
-        OpenOptions {
-            durability: DurabilityMode::Unsafe,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .unwrap();
     db.set_schema(&item_schema()).unwrap();
@@ -121,11 +113,7 @@ fn h4_read_view_read_seq_inside_dirty_transact_returns_committed_reads_from_seq(
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(
         dir.path(),
-        OpenOptions {
-            durability: DurabilityMode::Unsafe,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .unwrap();
     db.set_schema(&item_schema()).unwrap();
@@ -167,11 +155,7 @@ fn h7_write_inside_nested_read_scoped_returns_read_only_not_before_commit_hook_e
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(
         dir.path(),
-        OpenOptions {
-            durability: DurabilityMode::Unsafe,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .unwrap();
     db.set_schema(&item_schema()).unwrap();
@@ -206,11 +190,7 @@ fn r2_h1_foreign_thread_read_scoped_allows_nested_reads_and_forbids_actor_cmds()
     let db = Arc::new(
         Database::open(
             dir.path(),
-            OpenOptions {
-                durability: DurabilityMode::Unsafe,
-                build_policy: BuildPolicy::EagerInSchemaChange,
-                ..Default::default()
-            },
+            OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
         )
         .unwrap(),
     );
@@ -258,11 +238,7 @@ fn r2_h2_adopt_replacement_clears_query_meta_cache_atomically() {
     .unwrap();
     let db1 = Database::open(
         dir.path(),
-        OpenOptions {
-            durability: DurabilityMode::Unsafe,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .unwrap();
     db1.set_schema(&schema).unwrap();
@@ -275,11 +251,7 @@ fn r2_h2_adopt_replacement_clears_query_meta_cache_atomically() {
 
     let db2 = Database::open(
         dir.path(),
-        OpenOptions {
-            durability: DurabilityMode::Unsafe,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .unwrap();
     // Warm `db2`'s `SnapshotMetaCache` via an indexed query.
@@ -315,20 +287,12 @@ fn r2_m3_cross_db_purge_archived_returns_error_without_panicking() {
     let dir2 = tempfile::tempdir().unwrap();
     let db1 = Database::open(
         dir1.path(),
-        OpenOptions {
-            durability: DurabilityMode::Unsafe,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .unwrap();
     let db2 = Database::open(
         dir2.path(),
-        OpenOptions {
-            durability: DurabilityMode::Unsafe,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .unwrap();
     db1.set_schema(&item_schema()).unwrap();

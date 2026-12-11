@@ -64,8 +64,7 @@ fn hardwood_cursor_matches_sim_across_chunk_boundaries_and_integer_keys() {
     let hw_int_db = hw_int_db.unwrap();
 
     let (sim_default_db, sim_int_db) = {
-        let guard = sim.lock_map_read();
-        let mut w = sim.begin_write(guard).unwrap();
+        let mut w = sim.begin_write().unwrap();
         let d = w.open_subdb("idx_parity", DbFlags::DEFAULT).unwrap();
         let i = w.open_subdb("entities", DbFlags::INTEGER_KEY).unwrap();
         for n in 0u32..210 {
@@ -79,7 +78,7 @@ fn hardwood_cursor_matches_sim_across_chunk_boundaries_and_integer_keys() {
         for n in 1_000u64..1_200 {
             w.put(i, &n.to_ne_bytes(), format!("seq-{n}").as_bytes()).unwrap();
         }
-        w.commit_raw().unwrap();
+        w.commit().unwrap();
         (d, i)
     };
 
@@ -1162,16 +1161,7 @@ fn default_kv_mut_delete_range_respects_integer_key_numeric_order_on_sim() {
     // Regression test for Slice 3 H2: default `KvMut::delete_range` on little-endian CPUs must
     // compare `u64::from_ne_bytes` numerically (never lexicographically) on `INTEGER_KEY` sub-DBs!
     let sim = SimKvStore::new(SimKvConfig::default());
-    let vfs = elmdb_sim::SimVfs::new(elmdb_storage::BootId([0x44; 16]));
-    let (gate, _) = elmdb_storage::DurabilityGate::open(
-        sim,
-        vfs,
-        std::path::PathBuf::from("/sim-del-range"),
-        elmdb_storage::DurabilityMode::Unsafe,
-    )
-    .unwrap();
-
-    let mut tx = gate.begin_write().unwrap();
+    let mut tx = sim.begin_write().unwrap();
     let db = tx.open_subdb("entities", DbFlags::INTEGER_KEY).unwrap();
     for k in [1u64, 2, 100, 255, 256, 299, 300, 512, 768, 1024] {
         tx.put(db, &k.to_ne_bytes(), format!("v{k}").as_bytes()).unwrap();
@@ -1199,7 +1189,7 @@ fn default_kv_mut_delete_range_respects_integer_key_numeric_order_on_sim() {
     ));
 
     tx.commit().unwrap();
-    let ro = gate.store().begin_read().unwrap();
+    let ro = sim.begin_read().unwrap();
     let mut remaining = Vec::new();
     let mut cur = ro.cursor(db).unwrap();
     let mut entry = cur.first().unwrap();

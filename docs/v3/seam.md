@@ -78,7 +78,7 @@ The storage primitives below are present on `hardwood` `master` at `82f2845` (in
 Once `elmdb` cuts over to `hardwood`, the following v2 LMDB-specific subsystems are removed cleanly (per `hardwood/docs/elmdb.md`, *"What gets deleted"*):
 
 1. `elmdb-lmdb` (deleted in Stage 2A-1: all LMDB FFI, `MDB_NOTLS`, `MDB_MAP_FULL` auto-grow, freelist pressure caps).
-2. `crates/elmdb-storage/src/durability.rs` (`DurabilityGate`, `synced.v2` dual-slot sidecar, `FSYNC_FAILED_MARKER`, `BootId` / crash-marker recovery).
+2. `elmdb-storage`'s `durability.rs` (deleted in Stage 2A-2b: `DurabilityGate`, `synced.v2` dual-slot sidecar, `FSYNC_FAILED_MARKER`, `BootId` / crash-marker recovery).
 3. `elmdb-storage`'s `slot.rs` (deleted in Stage 2A-2a: `SubDbPool`, `MAX_POOLED_SLOTS`, slot recycling/quarantine).
 4. `crates/elmdb-storage/src/locks.rs` (`MapGate`, `DbiPublishGate`, `GroupCommitQueue` fsync batching, and the 5-domain LMDB lock hierarchy).
 5. `crates/elmdb-engine`'s `commit_log` sub-DB and `write_commit_summary` JSON serialization on every commit (saving a major slice of `small_write` CPU).

@@ -1,5 +1,5 @@
 //! Model 4 (`elmdb_invalidation::model`): Shuttle concurrency model over real
-//! `LiveQueryHub` + `Engine<SimKvStore, SimVfs, SimClock>` + `QueryEngine`.
+//! `LiveQueryHub` + `Engine<SimKvStore, SimClock>` + `QueryEngine`.
 //!
 //! Verifies:
 //! - Concurrent `register_query_watch` + commit + `notify_commit` NEVER drops an invalidation
@@ -18,9 +18,8 @@ use elmdb_projections::{BuildPolicy, ProjectionRegistry};
 use elmdb_query::{
     ExecBudgets, LogicalNode, LogicalPlan, QueryEngine, QueryOutput, QueryResult, SourceSpec, TerminalSpec,
 };
-use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
+use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
 use elmdb_storage::locks::model::{Arc, explore, thread};
-use elmdb_storage::{BootId, DurabilityMode};
 use elmdb_wire::{CanonicalValue, ErrorCode, WireOp};
 
 use crate::{LiveQueryHub, WatchPolicy, hash_result_128};
@@ -41,14 +40,11 @@ fn hash_output(out: &QueryOutput) -> Option<[u8; 16]> {
     Some(hash_result_128(&len.to_le_bytes()))
 }
 
-fn setup_env() -> (Arc<Engine<SimKvStore, SimVfs, SimClock>>, Arc<QueryEngine>, Arc<LiveQueryHub>, LogicalPlan) {
+fn setup_env() -> (Arc<Engine<SimKvStore, SimClock>>, Arc<QueryEngine>, Arc<LiveQueryHub>, LogicalPlan) {
     let store = SimKvStore::new(SimKvConfig::default());
-    let vfs = SimVfs::new(BootId([0x42; 16]));
     let clock = SimClock::default();
     let registry = StdArc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-    let (engine, _) =
-        Engine::open_with_options(store, vfs, clock, "/sim-inv", DurabilityMode::Unsafe, registry as _, false)
-            .expect("open sim engine");
+    let engine = Engine::open_with_options(store, clock, registry as _, false).expect("open sim engine");
     engine.set_schema(&minimal_schema()).expect("set schema");
     let schema = engine.schema();
     let note_type = schema.type_by_name("Note").expect("Note type").id;
@@ -60,7 +56,7 @@ fn setup_env() -> (Arc<Engine<SimKvStore, SimVfs, SimClock>>, Arc<QueryEngine>, 
     (Arc::new(engine), Arc::new(QueryEngine::new(16)), Arc::new(hub), plan)
 }
 
-fn put_note(engine: &Engine<SimKvStore, SimVfs, SimClock>, hub: &LiveQueryHub, id: &str, tag: &str, now_ms: u64) {
+fn put_note(engine: &Engine<SimKvStore, SimClock>, hub: &LiveQueryHub, id: &str, tag: &str, now_ms: u64) {
     let op = WireOp::Create {
         type_name: "Note".into(),
         external_id: Some(id.into()),

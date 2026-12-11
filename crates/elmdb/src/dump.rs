@@ -14,8 +14,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use elmdb_engine::EntityKey;
 use elmdb_hardwood::{CursorAdvanceSpec, CursorPassTarget, CursorPositionTarget};
-use elmdb_projections::BuildPolicy;
-use elmdb_storage::DurabilityMode;
 use elmdb_wire::{CanonicalValue, ElmdbError, EntityTarget, ErrorCode, Result, WireOp};
 use serde::{Deserialize, Serialize};
 
@@ -397,14 +395,7 @@ pub fn load(dump_file: impl AsRef<Path>, target_dir: impl AsRef<Path>) -> Result
     let staging = parent.join(format!(".elmdb-load-tmp-{}-{nonce}", std::process::id()));
     let mut cleanup = DirCleanupGuard(Some(staging.clone()));
 
-    let db = Database::open(
-        &staging,
-        OpenOptions {
-            durability: DurabilityMode::Grouped,
-            build_policy: BuildPolicy::DeferredWatermark,
-            ..Default::default()
-        },
-    )?;
+    let db = Database::open(&staging, OpenOptions::default())?;
 
     // Build a staging schema so every type/field/relation catalog entry (including archived ones)
     // exists before Pass 1 restores exact EntityKeys, RelKeys, live/dangling refs, and extras.

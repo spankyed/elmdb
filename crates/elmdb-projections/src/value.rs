@@ -2173,14 +2173,11 @@ mod phase2_unit_tests {
 
     #[test]
     fn probe_range_cardinality_and_scan_string_keys_guided_boundaries() {
-        use elmdb_sim::{SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::{BootId, DbFlags, DurabilityGate, DurabilityMode};
-        use std::path::Path;
+        use elmdb_sim::{SimKvConfig, SimKvStore};
+        use elmdb_storage::{DbFlags, KvStore, KvWrite};
 
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x22; 16]));
-        let (gate, _) = DurabilityGate::open(store, vfs, Path::new("/vidx_probe"), DurabilityMode::Unsafe).unwrap();
-        let mut rw = gate.begin_write().unwrap();
+        let mut rw = store.begin_write().unwrap();
         let db = rw.open_subdb("vidx_probe_test", DbFlags::DEFAULT).unwrap();
         for i in 0u64..5 {
             let ValueKeyClass::Indexed(p) = encode_compound_values(&[&CanonicalValue::String(format!("s{i}"))]) else {
@@ -2198,7 +2195,7 @@ mod phase2_unit_tests {
         insert_posting(&mut rw, db, &dr, EntityKey(99), b"e99", false, "vidx_probe_test").unwrap();
         rw.commit().unwrap();
 
-        let ro = gate.begin_read().unwrap();
+        let ro = store.begin_read().unwrap();
         // Empty range (`start_inc >= end_exc`) with `max_probe_keys > 0` returns `(0, true)`,
         // while valid range with `max_probe_keys == 0` returns `(0, false)` (kills 1486 `|| -> &&` & 1487 `>= -> <`).
         assert_eq!(
@@ -2221,7 +2218,7 @@ mod phase2_unit_tests {
 
         // Second sub-DB with ONLY a string key + raw `[0x05, PART_STRING, 0xFF]` (invalid UTF-8)
         // so `k[0] != TAG_MAIN && k[1] == PART_STRING` kills first `|| -> &&` in `scan_string_keys_guided`!
-        let mut rw2 = gate.begin_write().unwrap();
+        let mut rw2 = store.begin_write().unwrap();
         let db2 = rw2.open_subdb("vidx_probe_test2", DbFlags::DEFAULT).unwrap();
         let ValueKeyClass::Indexed(p0) = encode_compound_values(&[&CanonicalValue::String("only".into())]) else {
             panic!("indexed");
@@ -2230,14 +2227,14 @@ mod phase2_unit_tests {
         rw2.put(db2, &[0x05, PART_STRING, 0xFF, 0x00, 0x00], &[0u8; 4]).unwrap();
         rw2.commit().unwrap();
 
-        let ro2 = gate.begin_read().unwrap();
+        let ro2 = store.begin_read().unwrap();
         let hits2 = scan_string_keys_guided(&ro2, db2, |_s| Ok(GuidedAction::Accept(1.0))).unwrap();
         assert_eq!(hits2, vec![(EntityKey(1), 1.0)]);
         assert_eq!(count_without_keys(&ro2, db2).unwrap(), 0);
         drop(ro2);
 
         // `count_without_keys` with 2 TAG_WITHOUT keys + 1 TAG_MAIN key (kills lines 835, 842, 845).
-        let mut rw2b = gate.begin_write().unwrap();
+        let mut rw2b = store.begin_write().unwrap();
         let mut wk1 = vec![TAG_WITHOUT];
         wk1.extend_from_slice(&EntityKey(10).to_be_bytes());
         let mut wk2 = vec![TAG_WITHOUT];
@@ -2245,16 +2242,16 @@ mod phase2_unit_tests {
         rw2b.put(db2, &wk1, &[]).unwrap();
         rw2b.put(db2, &wk2, &[]).unwrap();
         rw2b.commit().unwrap();
-        let ro2b = gate.begin_read().unwrap();
+        let ro2b = store.begin_read().unwrap();
         assert_eq!(count_without_keys(&ro2b, db2).unwrap(), 2);
         drop(ro2b);
 
         // Third sub-DB: corrupt 2-byte `[TAG_MAIN, PART_STRING]` key kills `< -> ==` and `< -> <=` at line 1534!
-        let mut rw3 = gate.begin_write().unwrap();
+        let mut rw3 = store.begin_write().unwrap();
         let db3 = rw3.open_subdb("vidx_probe_test3", DbFlags::DEFAULT).unwrap();
         rw3.put(db3, &[TAG_MAIN, PART_STRING], &[0u8; 4]).unwrap();
         rw3.commit().unwrap();
-        let ro3 = gate.begin_read().unwrap();
+        let ro3 = store.begin_read().unwrap();
         assert_eq!(
             scan_string_keys_guided(&ro3, db3, |_| Ok(GuidedAction::Accept(1.0))).unwrap_err().code,
             ErrorCode::Corrupted
@@ -2263,7 +2260,7 @@ mod phase2_unit_tests {
 
         // Fourth sub-DB: `GuidedAction::SeekTo` forward jump (skipping `"ab"`), embedded NUL (`"b\0c"`),
         // backward seek (`"a"` -> `cur.next()`), and >503-byte target truncation (kills 1553, 1559, 1565)!
-        let mut rw4 = gate.begin_write().unwrap();
+        let mut rw4 = store.begin_write().unwrap();
         let db4 = rw4.open_subdb("vidx_probe_test4", DbFlags::DEFAULT).unwrap();
         for (i, s) in ["aa", "ab", "az", "b\0c", "zz"].into_iter().enumerate() {
             let ValueKeyClass::Indexed(p) = encode_compound_values(&[&CanonicalValue::String(s.into())]) else {
@@ -2272,7 +2269,7 @@ mod phase2_unit_tests {
             insert_posting(&mut rw4, db4, &p, EntityKey((i + 1) as u64), b"", false, "vidx_probe_test4").unwrap();
         }
         rw4.commit().unwrap();
-        let ro4 = gate.begin_read().unwrap();
+        let ro4 = store.begin_read().unwrap();
         let mut visited = Vec::new();
         let hits4 = scan_string_keys_guided(&ro4, db4, |s| {
             visited.push(s.to_string());
@@ -2291,14 +2288,11 @@ mod phase2_unit_tests {
 
     #[test]
     fn value_index_chunk_cursor_next_covered_tracks_buf_pos_and_is_done() {
-        use elmdb_sim::{SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::{BootId, DbFlags, DurabilityGate, DurabilityMode};
-        use std::path::Path;
+        use elmdb_sim::{SimKvConfig, SimKvStore};
+        use elmdb_storage::{DbFlags, KvStore, KvWrite};
 
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x11; 16]));
-        let (gate, _) = DurabilityGate::open(store, vfs, Path::new("/vidx_cov"), DurabilityMode::Unsafe).unwrap();
-        let mut rw = gate.begin_write().unwrap();
+        let mut rw = store.begin_write().unwrap();
         let db = rw.open_subdb("vidx_cov_test", DbFlags::DEFAULT).unwrap();
         let ValueKeyClass::Indexed(payload) = encode_compound_values(&[&CanonicalValue::Int(7)]) else {
             panic!("indexed");
@@ -2309,7 +2303,7 @@ mod phase2_unit_tests {
         }
         rw.commit().unwrap();
 
-        let ro = gate.begin_read().unwrap();
+        let ro = store.begin_read().unwrap();
         let mut cur = ValueIndexChunkCursor::new(vec![TAG_MAIN], vec![TAG_MAIN + 1], false);
         assert!(!cur.is_done());
 
@@ -2364,10 +2358,9 @@ mod phase2_unit_tests {
     #[test]
     fn stack3_unique_hash_apply_delta_collision_and_all_value_variants() {
         use elmdb_engine::{RowHeader, SystemDbs, TypeId};
-        use elmdb_sim::{SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::{BootId, DbFlags, DurabilityGate, DurabilityMode};
+        use elmdb_sim::{SimKvConfig, SimKvStore};
+        use elmdb_storage::{DbFlags, KvStore};
         use std::collections::BTreeMap;
-        use std::path::PathBuf;
 
         // 1. `hash_canonical_value_for_unique` exercises every `CanonicalValue` variant & Int/Float parity!
         let h_of = |v: &CanonicalValue| {
@@ -2396,10 +2389,7 @@ mod phase2_unit_tests {
         //    + `remove_row` freeing a unique `Long` string + synthetic `TAG_UNIQUE_HASH` collision proving
         //    `rows_equal_on_fields` rejects false hash-prefix collisions!
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x44; 16]));
-        let (gate, _) =
-            DurabilityGate::open(store, vfs, PathBuf::from("/sim-val-uniq"), DurabilityMode::Unsafe).unwrap();
-        let mut txn = gate.begin_write().unwrap();
+        let mut txn = store.begin_write().unwrap();
         let dbs = SystemDbs::open_or_create(&mut txn).unwrap();
         let db = txn.open_subdb("idx_uniq_test", DbFlags::DEFAULT).unwrap();
         let fid = FieldId(1);
@@ -2418,14 +2408,13 @@ mod phase2_unit_tests {
             fields: BTreeMap::from([(fid, v)]),
             extra: BTreeMap::new(),
         };
-        let store_row =
-            |txn: &mut elmdb_storage::GatedWriteTxn<'_, SimKvStore, SimVfs>, ek: EntityKey, row: &PackedRow| {
-                let enc = elmdb_engine::row::encode_row(row).unwrap();
-                for (bfid, b) in enc.blobs {
-                    txn.put(dbs.blobs, &elmdb_engine::row::blob_key(ek, bfid), &b).unwrap();
-                }
-                txn.put(dbs.entities, &ek.to_ne_bytes(), &enc.row_bytes).unwrap();
-            };
+        let store_row = |txn: &mut <SimKvStore as KvStore>::RwTxn, ek: EntityKey, row: &PackedRow| {
+            let enc = elmdb_engine::row::encode_row(row).unwrap();
+            for (bfid, b) in enc.blobs {
+                txn.put(dbs.blobs, &elmdb_engine::row::blob_key(ek, bfid), &b).unwrap();
+            }
+            txn.put(dbs.entities, &ek.to_ne_bytes(), &enc.row_bytes).unwrap();
+        };
 
         let long_a = "A".repeat(500);
         let long_b = "B".repeat(500);
@@ -2475,16 +2464,12 @@ mod phase2_unit_tests {
     #[test]
     fn value_index_chunk_cursor_keyset_seek_inline_and_bucketed_asc_desc() {
         use elmdb_engine::{RowHeader, SystemDbs, TypeId};
-        use elmdb_sim::{SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::{BootId, DbFlags, DurabilityGate, DurabilityMode};
+        use elmdb_sim::{SimKvConfig, SimKvStore};
+        use elmdb_storage::{DbFlags, KvStore, KvWrite};
         use std::collections::BTreeMap;
-        use std::path::PathBuf;
 
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x45; 16]));
-        let (gate, _) =
-            DurabilityGate::open(store, vfs, PathBuf::from("/sim-val-keyset"), DurabilityMode::Unsafe).unwrap();
-        let mut txn = gate.begin_write().unwrap();
+        let mut txn = store.begin_write().unwrap();
         let dbs = SystemDbs::open_or_create(&mut txn).unwrap();
         let db = txn.open_subdb("idx_keyset", DbFlags::DEFAULT).unwrap();
         let fid = FieldId(1);
@@ -2530,7 +2515,7 @@ mod phase2_unit_tests {
         }
         txn.commit().unwrap();
 
-        let rtxn = gate.begin_read().unwrap();
+        let rtxn = store.begin_read().unwrap();
         let ValueKeyClass::Indexed(enc20) = encode_compound_values(&[&CanonicalValue::Int(20)]) else {
             panic!("expected indexed");
         };

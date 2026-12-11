@@ -50,9 +50,7 @@ try {
   database = openDatabase({
     path: path.join(dir, 'ears-db'),
     schema,
-    durability: 'grouped',
     buildPolicy: 'eager',
-    mapSizeBytes: 256 * 1024 * 1024,
   });
   const engine = createEarsEngine({ database });
 

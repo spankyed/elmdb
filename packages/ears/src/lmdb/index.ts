@@ -24,7 +24,6 @@ export {
 export type {
   BuildPolicy,
   CommitDelta,
-  DurabilityMode,
   EarsDatabase,
   EdgeDeltaEvent,
   EdgeDirection,

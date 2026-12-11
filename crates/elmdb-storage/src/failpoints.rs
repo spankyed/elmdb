@@ -1,4 +1,4 @@
-//! Zero-cost scoped failpoints for testing real OS, LMDB, durability, and lifecycle fault seams.
+//! Zero-cost scoped failpoints for testing real OS, publication, and lifecycle fault seams.
 //!
 //! All failpoint code and symbols are compiled **only** when `feature = "failpoints"` is enabled;
 //! in default, release, and npm builds, `failure_point!` and `run_point!` expand to `{}` (verified
@@ -11,15 +11,6 @@
 
 /// Named failpoint sites shared between production injection seams and tests.
 pub mod points {
-    /// Before writing the durability sidecar (`synced.v2` or temp file).
-    pub const SIDECAR_WRITE: &str = "durability::sidecar_write";
-    /// Before fsyncing the durability sidecar (`synced.v2` or temp file).
-    pub const SIDECAR_FSYNC: &str = "durability::sidecar_fsync";
-    /// Before renaming the initial temp durability sidecar into `synced.v2`.
-    pub const SIDECAR_RENAME: &str = "durability::sidecar_rename";
-    /// Negative-control point: skips installing the Grouped `MDB_RDONLY` durable pin while still
-    /// running `DurabilityMode::Grouped` + `store.sync()` + `synced.v2` sidecar sealing.
-    pub const SKIP_GROUPED_DURABLE_PIN: &str = "durability::skip_grouped_durable_pin";
     /// Before atomic file/directory publication rename in `fs_publish`.
     pub const FS_PUBLISH_RENAME: &str = "elmdb::fs_publish_rename";
     /// Inside `DbLifecycle::close` right after taking the handle and before waiting on `drain_cv`.
@@ -429,28 +420,28 @@ mod tests {
 
     #[test]
     fn thread_scoped_failpoint_fires_only_on_arming_thread_and_once() {
-        let _g1 = fail_once_here(points::SIDECAR_RENAME);
-        let _g2 = fail_once_here(points::SIDECAR_RENAME);
-        assert!(!std::thread::spawn(|| fails_here(points::SIDECAR_RENAME)).join().unwrap());
-        assert!(fails_here(points::SIDECAR_RENAME));
-        assert!(fails_at(points::SIDECAR_RENAME, Path::new("/unarmed-path")));
-        assert!(!fails_here(points::SIDECAR_RENAME));
+        let _g1 = fail_once_here(points::FS_PUBLISH_RENAME);
+        let _g2 = fail_once_here(points::FS_PUBLISH_RENAME);
+        assert!(!std::thread::spawn(|| fails_here(points::FS_PUBLISH_RENAME)).join().unwrap());
+        assert!(fails_here(points::FS_PUBLISH_RENAME));
+        assert!(fails_at(points::FS_PUBLISH_RENAME, Path::new("/unarmed-path")));
+        assert!(!fails_here(points::FS_PUBLISH_RENAME));
 
-        let _g3 = fail_once_here(points::SIDECAR_RENAME);
-        disarm_here(points::SIDECAR_RENAME);
-        assert!(!fails_here(points::SIDECAR_RENAME));
+        let _g3 = fail_once_here(points::FS_PUBLISH_RENAME);
+        disarm_here(points::FS_PUBLISH_RENAME);
+        assert!(!fails_here(points::FS_PUBLISH_RENAME));
 
         // Dropping the sole unconsumed guard disarms it completely (kills `!= -> ==` in `Drop`).
-        let sole = fail_once_here(points::SIDECAR_RENAME);
+        let sole = fail_once_here(points::FS_PUBLISH_RENAME);
         drop(sole);
-        assert!(!fails_here(points::SIDECAR_RENAME));
+        assert!(!fails_here(points::FS_PUBLISH_RENAME));
 
         // Dropping one of two guards leaves the sibling registration intact (catches duplicate IDs).
-        let g4 = fail_once_here(points::SIDECAR_RENAME);
-        let _g5 = fail_once_here(points::SIDECAR_RENAME);
+        let g4 = fail_once_here(points::FS_PUBLISH_RENAME);
+        let _g5 = fail_once_here(points::FS_PUBLISH_RENAME);
         drop(g4);
-        assert!(fails_here(points::SIDECAR_RENAME));
-        assert!(!fails_here(points::SIDECAR_RENAME));
+        assert!(fails_here(points::FS_PUBLISH_RENAME));
+        assert!(!fails_here(points::FS_PUBLISH_RENAME));
     }
 
     #[test]
@@ -458,44 +449,48 @@ mod tests {
         let p1 = Path::new("/elmdb-fp-one");
         let p2 = Path::new("/elmdb-fp-two");
 
-        let _g1 = fail_once_at(points::SIDECAR_WRITE, p1);
-        let _g2 = fail_once_at(points::SIDECAR_WRITE, p1);
-        assert!(!fails_at(points::SIDECAR_WRITE, p2));
-        assert!(std::thread::spawn(|| fails_at(points::SIDECAR_WRITE, Path::new("/elmdb-fp-one"))).join().unwrap());
-        assert!(fails_at(points::SIDECAR_WRITE, p1));
-        assert!(!fails_at(points::SIDECAR_WRITE, p1));
-        assert!(!imp::has_path_entry(points::SIDECAR_WRITE, p1), "exhausted fail_once entry must be pruned");
+        let _g1 = fail_once_at(points::CLOSE_INNER_BEFORE_DRAIN, p1);
+        let _g2 = fail_once_at(points::CLOSE_INNER_BEFORE_DRAIN, p1);
+        assert!(!fails_at(points::CLOSE_INNER_BEFORE_DRAIN, p2));
+        assert!(
+            std::thread::spawn(|| fails_at(points::CLOSE_INNER_BEFORE_DRAIN, Path::new("/elmdb-fp-one")))
+                .join()
+                .unwrap()
+        );
+        assert!(fails_at(points::CLOSE_INNER_BEFORE_DRAIN, p1));
+        assert!(!fails_at(points::CLOSE_INNER_BEFORE_DRAIN, p1));
+        assert!(!imp::has_path_entry(points::CLOSE_INNER_BEFORE_DRAIN, p1), "exhausted fail_once entry must be pruned");
 
-        let _g3 = fail_once_at(points::SIDECAR_FSYNC, p1);
-        let _g4 = fail_once_at(points::SIDECAR_FSYNC, p2);
-        disarm_at(points::SIDECAR_FSYNC, p1);
-        assert!(!fails_at(points::SIDECAR_FSYNC, p1));
-        assert!(!imp::has_path_entry(points::SIDECAR_FSYNC, p1));
-        assert!(fails_at(points::SIDECAR_FSYNC, p2));
-        assert!(!imp::has_path_entry(points::SIDECAR_FSYNC, p2));
+        let _g3 = fail_once_at(points::FS_PUBLISH_RENAME, p1);
+        let _g4 = fail_once_at(points::FS_PUBLISH_RENAME, p2);
+        disarm_at(points::FS_PUBLISH_RENAME, p1);
+        assert!(!fails_at(points::FS_PUBLISH_RENAME, p1));
+        assert!(!imp::has_path_entry(points::FS_PUBLISH_RENAME, p1));
+        assert!(fails_at(points::FS_PUBLISH_RENAME, p2));
+        assert!(!imp::has_path_entry(points::FS_PUBLISH_RENAME, p2));
 
         // Dropping the sole unconsumed path guard prunes it immediately (kills `!= -> ==` in `Drop`).
-        let sole_path = fail_once_at(points::SIDECAR_FSYNC, p1);
-        assert!(imp::has_path_entry(points::SIDECAR_FSYNC, p1));
+        let sole_path = fail_once_at(points::FS_PUBLISH_RENAME, p1);
+        assert!(imp::has_path_entry(points::FS_PUBLISH_RENAME, p1));
         drop(sole_path);
-        assert!(!imp::has_path_entry(points::SIDECAR_FSYNC, p1));
-        assert!(!fails_at(points::SIDECAR_FSYNC, p1));
+        assert!(!imp::has_path_entry(points::FS_PUBLISH_RENAME, p1));
+        assert!(!fails_at(points::FS_PUBLISH_RENAME, p1));
 
         // Dropping an unconsumed path guard removes only its own registration and prunes when empty.
-        let dropped = fail_once_at(points::SIDECAR_FSYNC, p1);
-        let kept = fail_once_at(points::SIDECAR_FSYNC, p1);
-        assert!(imp::has_path_entry(points::SIDECAR_FSYNC, p1));
+        let dropped = fail_once_at(points::FS_PUBLISH_RENAME, p1);
+        let kept = fail_once_at(points::FS_PUBLISH_RENAME, p1);
+        assert!(imp::has_path_entry(points::FS_PUBLISH_RENAME, p1));
         drop(dropped);
-        assert!(imp::has_path_entry(points::SIDECAR_FSYNC, p1));
+        assert!(imp::has_path_entry(points::FS_PUBLISH_RENAME, p1));
         drop(kept);
-        assert!(!imp::has_path_entry(points::SIDECAR_FSYNC, p1));
-        assert!(!fails_at(points::SIDECAR_FSYNC, p1));
+        assert!(!imp::has_path_entry(points::FS_PUBLISH_RENAME, p1));
+        assert!(!fails_at(points::FS_PUBLISH_RENAME, p1));
         // Dropping first of two leaves the second live and consumable.
-        let d1 = fail_once_at(points::SIDECAR_FSYNC, p1);
-        let _d2 = fail_once_at(points::SIDECAR_FSYNC, p1);
+        let d1 = fail_once_at(points::FS_PUBLISH_RENAME, p1);
+        let _d2 = fail_once_at(points::FS_PUBLISH_RENAME, p1);
         drop(d1);
-        assert!(fails_at(points::SIDECAR_FSYNC, p1));
-        assert!(!fails_at(points::SIDECAR_FSYNC, p1));
+        assert!(fails_at(points::FS_PUBLISH_RENAME, p1));
+        assert!(!fails_at(points::FS_PUBLISH_RENAME, p1));
 
         let g1 = fail_while_at(points::FS_PUBLISH_RENAME, p1);
         let g2 = fail_while_at(points::FS_PUBLISH_RENAME, p1);
@@ -520,10 +515,10 @@ mod tests {
         let rel_norm = imp::normalized_path_for_test(Path::new("./elmdb-pending-rel-dir"));
         assert!(rel_norm.is_absolute(), "relative nonexistent path must resolve against cwd: {rel_norm:?}");
         assert_eq!(rel_norm, imp::normalized_path_for_test(Path::new("elmdb-pending-rel-dir")));
-        let _g_norm = fail_once_at(points::SKIP_GROUPED_DURABLE_PIN, &dotdot);
+        let _g_norm = fail_once_at(points::CLOSE_INNER_BEFORE_DRAIN, &dotdot);
         std::fs::create_dir_all(&child).unwrap();
-        assert!(fails_at(points::SKIP_GROUPED_DURABLE_PIN, &child));
-        assert!(!imp::has_path_entry(points::SKIP_GROUPED_DURABLE_PIN, &child));
+        assert!(fails_at(points::CLOSE_INNER_BEFORE_DRAIN, &child));
+        assert!(!imp::has_path_entry(points::CLOSE_INNER_BEFORE_DRAIN, &child));
         let _ = std::fs::remove_dir_all(&base);
     }
 

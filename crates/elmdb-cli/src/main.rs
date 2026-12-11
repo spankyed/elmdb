@@ -67,14 +67,10 @@ fn existing(dir: &PathBuf) -> elmdb::Result<Database> {
 }
 
 fn rollback_notice(report: &elmdb::OpenReport) -> Option<String> {
-    if report.status == "rebootRolledBack" {
-        Some(format!(
-            "Notice: database automatically rolled back unsynced commits to sealed txnid {} after reboot.",
-            report.observed_txnid
-        ))
-    } else {
-        None
-    }
+    report.restored.as_ref().map(|restored| match restored.sequence {
+        Some(seq) => format!("Notice: database automatically rolled back unsynced commits to sequence {seq}."),
+        None => "Notice: database automatically rolled back unsynced commits to empty state.".to_owned(),
+    })
 }
 
 fn told(db: Database) -> elmdb::Result<Database> {
@@ -170,22 +166,12 @@ mod tests {
     use super::{Outcome, outcome_exit_code, rollback_notice};
 
     #[test]
-    fn rollback_notice_fires_only_for_reboot_rolled_back() {
-        let rb = elmdb::OpenReport {
-            status: "rebootRolledBack".into(),
-            durable_txnid: Some(7),
-            observed_txnid: 7,
-            valid_slots: 2,
-            restored: Some(elmdb::protocol::RestoredReport { sequence: Some(7) }),
-        };
+    fn rollback_notice_fires_only_when_restored_is_present() {
+        let rb = elmdb::OpenReport { restored: Some(elmdb::protocol::RestoredReport { sequence: Some(7) }) };
         assert!(rollback_notice(&rb).is_some_and(|s| s.contains("7")));
-        let clean = elmdb::OpenReport {
-            status: "clean".into(),
-            durable_txnid: Some(7),
-            observed_txnid: 7,
-            valid_slots: 2,
-            restored: None,
-        };
+        let rb_empty = elmdb::OpenReport { restored: Some(elmdb::protocol::RestoredReport { sequence: None }) };
+        assert!(rollback_notice(&rb_empty).is_some_and(|s| s.contains("empty")));
+        let clean = elmdb::OpenReport { restored: None };
         assert!(rollback_notice(&clean).is_none());
     }
 

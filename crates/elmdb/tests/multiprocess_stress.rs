@@ -15,10 +15,8 @@ use std::time::{Duration, Instant};
 use elmdb::TransactOptions;
 use elmdb::protocol::{QueryAnswerBody, QueryFilter, QuerySource, QuerySpec, QueryStep, QueryTerminal, Schema};
 use elmdb::{
-    BuildPolicy, CanonicalValue, Database, DurabilityMode, EntityTarget, ErrorCode, ExecBudgets, OpenOptions,
-    WatchPolicy, WireOp,
+    BuildPolicy, CanonicalValue, Database, EntityTarget, ErrorCode, ExecBudgets, OpenOptions, WatchPolicy, WireOp,
 };
-use elmdb_storage::Vfs;
 
 fn answer_row_count(ans: &elmdb::protocol::QueryAnswer) -> usize {
     match &ans.body {
@@ -138,16 +136,8 @@ fn child_grouped_writer_worker() {
     let worker = std::env::var("ELMDB_MP_WORKER").expect("ELMDB_MP_WORKER");
     let count: usize = std::env::var("ELMDB_MP_COUNT").expect("ELMDB_MP_COUNT").parse().unwrap();
 
-    let db = Database::open(
-        &dir,
-        OpenOptions {
-            durability: DurabilityMode::Grouped,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            map_size: Some(8 * 1024 * 1024),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let db = Database::open(&dir, OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() })
+        .unwrap();
 
     for i in 0..count {
         let id = format!("w{worker}-{i:03}");
@@ -174,12 +164,7 @@ fn grouped_cross_process_pin_txnid_window_stress() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(
         dir.path(),
-        OpenOptions {
-            durability: DurabilityMode::Grouped,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            map_size: Some(8 * 1024 * 1024),
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .unwrap();
     db.set_schema(&stress_schema(false)).unwrap();
@@ -223,15 +208,14 @@ fn grouped_cross_process_pin_txnid_window_stress() {
     db.close().unwrap();
 
     // Fresh reopen must be clean with all rows intact.
-    let reopened =
-        Database::open(dir.path(), OpenOptions { durability: DurabilityMode::Grouped, ..Default::default() }).unwrap();
-    assert_eq!(reopened.open_report().status, "clean");
+    let reopened = Database::open(dir.path(), OpenOptions::default()).unwrap();
+    assert!(reopened.open_report().restored.is_none());
     assert!(reopened.check(None).unwrap().clean);
     reopened.close().unwrap();
 }
 
 // ---------------------------------------------------------------------------
-// 2. Concurrent MAP_RESIZED adoption across 2 child writers + 2 child readers + parent
+// 2. Concurrent multi-process file growth across 2 child writers + 2 child readers + parent
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -240,16 +224,8 @@ fn child_map_resize_writer() {
     let dir = std::env::var("ELMDB_MP_DIR").expect("ELMDB_MP_DIR");
     let worker = std::env::var("ELMDB_MP_WORKER").expect("ELMDB_MP_WORKER");
 
-    let db = Database::open(
-        &dir,
-        OpenOptions {
-            durability: DurabilityMode::Grouped,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            map_size: Some(256 * 1024),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let db = Database::open(&dir, OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() })
+        .unwrap();
 
     let worker_seed: u64 = worker.bytes().fold(1u64, |acc, b| acc.wrapping_mul(31).wrapping_add(u64::from(b)));
     for chunk in (0..32usize).collect::<Vec<_>>().chunks(4) {
@@ -279,16 +255,7 @@ fn child_map_resize_reader() {
     let dir = std::env::var("ELMDB_MP_DIR").expect("ELMDB_MP_DIR");
     let done_file = std::env::var("ELMDB_MP_DONE").expect("ELMDB_MP_DONE");
 
-    let db = Database::open(
-        &dir,
-        OpenOptions {
-            durability: DurabilityMode::Grouped,
-            read_only: true,
-            map_size: Some(256 * 1024),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let db = Database::open(&dir, OpenOptions { read_only: true, ..Default::default() }).unwrap();
 
     let spec = QuerySpec {
         source: QuerySource::Type { type_name: "Note".into(), include_trashed: false },
@@ -326,7 +293,6 @@ fn child_map_resize_reader() {
     }
     assert!(Path::new(&done_file).exists(), "writers did not finish before reader deadline (reads={reads})");
     assert!(reads >= 10, "reader completed too few iterations: {reads}");
-    assert!(db.stats().unwrap().map_size_bytes >= 2 * 1024 * 1024);
     db.close().unwrap();
 }
 
@@ -337,12 +303,7 @@ fn concurrent_map_resized_adoption_across_readers_and_writers() {
 
     let db = Database::open(
         dir.path(),
-        OpenOptions {
-            durability: DurabilityMode::Grouped,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            map_size: Some(256 * 1024),
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .unwrap();
     db.set_schema(&stress_schema(false)).unwrap();
@@ -390,12 +351,6 @@ fn concurrent_map_resized_adoption_across_readers_and_writers() {
     wait_child_ok(r1, "resize reader 1");
     wait_child_ok(r2, "resize reader 2");
 
-    let stats = db.stats().unwrap();
-    assert!(
-        stats.map_size_bytes >= 2 * 1024 * 1024,
-        "expected parent map_size >= 2 MiB after multi-process growth, got {}",
-        stats.map_size_bytes
-    );
     for (w, n) in [(0usize, 24usize), (1, 32), (2, 32)] {
         for i in 0..n {
             assert!(db.get_row(&format!("grow-{w}-{i:03}")).unwrap().is_some(), "missing grow-{w}-{i:03}");
@@ -427,13 +382,8 @@ fn child_open_and_write_then_exit() {
 #[ignore = "child helper for process_claim_collision_and_killed_writer_lock_recovery"]
 fn child_killed_holding_reader_and_flock() {
     let dir = std::env::var("ELMDB_MP_DIR").expect("ELMDB_MP_DIR");
-    // Open in Grouped mode and flush so this child holds a LIVE `MDB_RDONLY` durable pin slot in
-    // `lock.mdb` at the moment it is killed, PLUS an exclusive OS flock on `synced.v2.lock`.
-    let db =
-        Database::open(&dir, OpenOptions { durability: DurabilityMode::Grouped, ..OpenOptions::default() }).unwrap();
+    let db = Database::open(&dir, OpenOptions::default()).unwrap();
     db.flush().unwrap();
-    let vfs = elmdb_storage::OsVfs::new();
-    let _flock = vfs.lock_file(&Path::new(&dir).join("synced.v2.lock")).unwrap();
     println!("holding-locks");
     let _ = std::io::stdout().flush();
     std::thread::sleep(Duration::from_secs(60));

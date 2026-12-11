@@ -61,7 +61,7 @@ TESTED = {0, 2, 3}
 SUITE_ARGS = {}
 # Internal v2 layered crates whose mutants are tested against BOTH their own crate suite AND downstream DST/E2E suites
 LAYERED_TEST_PACKAGES = {
-    "elmdb-storage": ("elmdb-sim", "elmdb-os", "elmdb-hardwood", "elmdb"),
+    "elmdb-storage": ("elmdb-sim", "elmdb-hardwood", "elmdb"),
     "elmdb-os": ("elmdb",),
     "elmdb-hardwood": ("elmdb",),
     "elmdb-wire": ("elmdb",),

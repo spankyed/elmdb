@@ -44,17 +44,27 @@ pub fn explore(model: impl Fn() + Send + Sync + 'static) {
     shuttle::check_pct(run(&model), each, 3);
 }
 
-/// Runs `f` under `catch_unwind` while suppressing the panic hook (including Shuttle's schedule
-/// dumper) when the panic payload contains `expected_substr`.
-///
-/// Without suppression, a model test that intentionally triggers `catch_unwind` across 10M Shuttle
-/// iterations prints gigabytes of expected-panic diagnostics into `libtest`'s in-memory capture
-/// buffer and OOM-kills the runner. Matching `expected_substr` ensures any unexpected panic (or
-/// assertion failure in a sibling Shuttle task) still prints full schedule diagnostics.
-pub fn catch_expected_panic<R>(expected_substr: &'static str, f: impl FnOnce() -> R) -> std::thread::Result<R> {
-    std::thread_local! {
-        static EXPECTED: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+std::thread_local! {
+    static EXPECTED_PANICS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// RAII guard returned by [`suppress_expected_panic_hook`].
+pub struct ExpectedPanicSuppressor;
+
+impl Drop for ExpectedPanicSuppressor {
+    fn drop(&mut self) {
+        EXPECTED_PANICS.with(|e| {
+            let _ = e.borrow_mut().pop();
+        });
     }
+}
+
+/// Suppresses the panic hook (including Shuttle's schedule dumper) on the current thread while the
+/// returned guard is alive whenever a panic payload contains `expected_substr`.
+///
+/// Use this when production code itself (not the test) performs `catch_unwind` and the test needs
+/// to unwind across that boundary without flooding `libtest`'s capture buffer across 10M schedules.
+pub fn suppress_expected_panic_hook(expected_substr: &'static str) -> ExpectedPanicSuppressor {
     static HOOK_INSTALLED: std::sync::Once = std::sync::Once::new();
     HOOK_INSTALLED.call_once(|| {
         let prev = std::panic::take_hook();
@@ -65,22 +75,25 @@ pub fn catch_expected_panic<R>(expected_substr: &'static str, f: impl FnOnce() -
                 .copied()
                 .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
                 .unwrap_or("");
-            let suppressed = EXPECTED.with(|e| e.borrow().iter().any(|s| msg.contains(s)));
+            let suppressed = EXPECTED_PANICS.with(|e| e.borrow().iter().any(|s| msg.contains(s)));
             if !suppressed {
                 prev(info);
             }
         }));
     });
-    struct Guard;
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            EXPECTED.with(|e| {
-                let _ = e.borrow_mut().pop();
-            });
-        }
-    }
-    EXPECTED.with(|e| e.borrow_mut().push(expected_substr));
-    let _guard = Guard;
+    EXPECTED_PANICS.with(|e| e.borrow_mut().push(expected_substr));
+    ExpectedPanicSuppressor
+}
+
+/// Runs `f` under `catch_unwind` while suppressing the panic hook (including Shuttle's schedule
+/// dumper) when the panic payload contains `expected_substr`.
+///
+/// Without suppression, a model test that intentionally triggers `catch_unwind` across 10M Shuttle
+/// iterations prints gigabytes of expected-panic diagnostics into `libtest`'s in-memory capture
+/// buffer and OOM-kills the runner. Matching `expected_substr` ensures any unexpected panic (or
+/// assertion failure in a sibling Shuttle task) still prints full schedule diagnostics.
+pub fn catch_expected_panic<R>(expected_substr: &'static str, f: impl FnOnce() -> R) -> std::thread::Result<R> {
+    let _guard = suppress_expected_panic_hook(expected_substr);
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
 }
 
@@ -304,208 +317,77 @@ impl<T> Drop for ModelRwWriteGuard<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::locks::{DbiPublishGate, LockScopeId, MapGate, MetaLock, MetaRwLock, SchemaEpochLock, WriterLock};
+    use crate::locks::{LockScopeId, MetaLock, MetaRwLock, SchemaEpochLock, WriterLock};
 
-    /// Model 1a: L1..L5 strict hierarchy under concurrent readers, writers (with schema epoch bump),
-    /// and map resizers never deadlocks and maintains mutual exclusion across `MapGate::write()`.
+    /// Model 1a: L1 -> L2 -> L3 strict hierarchy under concurrent readers, schema writers,
+    /// and exclusive writers never deadlocks and maintains mutual exclusion across `SchemaEpochLock::write()`.
     #[test]
-    fn map_gate_resize_excludes_all_readers_and_writers() {
+    fn schema_epoch_and_writer_hierarchy_excludes_concurrent_writers() {
         explore(|| {
             let scope = LockScopeId::fresh();
             let schema = Arc::new(SchemaEpochLock::new_in_scope(scope, 0u64));
-            let map = Arc::new(MapGate::new_in_scope(scope, 1u64));
             let writer = Arc::new(WriterLock::new_in_scope(scope, 0u64));
             let meta = Arc::new(MetaLock::new_in_scope(scope, 0u64));
+            let meta_rw = Arc::new(MetaRwLock::new_in_scope(scope, 0u64));
             let active_readers = Arc::new(AtomicUsize::new(0));
-            let active_writers = Arc::new(AtomicUsize::new(0));
-            let resizing = Arc::new(AtomicBool::new(false));
+            let schema_writing = Arc::new(AtomicBool::new(false));
 
             let t_reader = {
                 let schema = Arc::clone(&schema);
-                let map = Arc::clone(&map);
-                let meta = Arc::clone(&meta);
+                let meta_rw = Arc::clone(&meta_rw);
                 let active_readers = Arc::clone(&active_readers);
-                let resizing = Arc::clone(&resizing);
+                let schema_writing = Arc::clone(&schema_writing);
                 thread::spawn(move || {
                     let s = schema.read();
-                    let r = map.read_arc();
                     active_readers.fetch_add(1, Ordering::SeqCst);
-                    assert!(!resizing.load(Ordering::SeqCst), "reader entered during active MapGate::write");
-                    let _m = meta.lock();
-                    let seen_map = *r;
-                    let seen_schema = *s;
-                    assert!(seen_map >= 1);
-                    assert!(seen_schema <= 1);
+                    assert!(
+                        !schema_writing.load(Ordering::SeqCst),
+                        "reader entered during active SchemaEpochLock::write"
+                    );
+                    let m = meta_rw.read();
+                    assert!(*s <= 1);
+                    assert!(*m <= 2);
                     active_readers.fetch_sub(1, Ordering::SeqCst);
                 })
             };
 
             let t_writer = {
                 let schema = Arc::clone(&schema);
-                let map = Arc::clone(&map);
                 let writer = Arc::clone(&writer);
                 let meta = Arc::clone(&meta);
-                let active_writers = Arc::clone(&active_writers);
-                let resizing = Arc::clone(&resizing);
+                let active_readers = Arc::clone(&active_readers);
+                let schema_writing = Arc::clone(&schema_writing);
                 thread::spawn(move || {
                     let mut s = schema.write();
-                    let r = map.read_arc();
-                    active_writers.fetch_add(1, Ordering::SeqCst);
-                    assert!(!resizing.load(Ordering::SeqCst), "writer entered during active MapGate::write");
+                    schema_writing.store(true, Ordering::SeqCst);
+                    assert_eq!(active_readers.load(Ordering::SeqCst), 0, "SchemaEpochLock::write overlapped reader");
                     let mut w = writer.lock_arc();
                     *s += 1;
                     *w += 1;
                     let mut m = meta.lock();
-                    *m += *r;
-                    active_writers.fetch_sub(1, Ordering::SeqCst);
+                    *m += *w;
+                    schema_writing.store(false, Ordering::SeqCst);
                 })
             };
 
-            let t_resizer = {
-                let map = Arc::clone(&map);
-                let active_readers = Arc::clone(&active_readers);
-                let active_writers = Arc::clone(&active_writers);
-                let resizing = Arc::clone(&resizing);
+            let t_meta_writer = {
+                let writer = Arc::clone(&writer);
+                let meta_rw = Arc::clone(&meta_rw);
                 thread::spawn(move || {
-                    let mut g = map.write();
-                    resizing.store(true, Ordering::SeqCst);
-                    assert_eq!(
-                        active_readers.load(Ordering::SeqCst),
-                        0,
-                        "MapGate::write entered while readers were active"
-                    );
-                    assert_eq!(
-                        active_writers.load(Ordering::SeqCst),
-                        0,
-                        "MapGate::write entered while writers were active"
-                    );
-                    *g += 1;
-                    resizing.store(false, Ordering::SeqCst);
+                    let mut w = writer.lock();
+                    *w += 1;
+                    *meta_rw.write() += 1;
                 })
             };
 
             t_reader.join().unwrap();
             t_writer.join().unwrap();
-            t_resizer.join().unwrap();
+            t_meta_writer.join().unwrap();
 
             assert_eq!(*schema.read(), 1);
-            assert_eq!(*map.read(), 2);
-            assert_eq!(*writer.lock(), 1);
+            assert_eq!(*writer.lock(), 2);
+            assert_eq!(*meta_rw.read(), 1);
             assert!(*meta.lock() >= 1);
-        });
-    }
-
-    /// Model 1b: `DbiPublishGate` dual-lane barrier serializes `write()` against BOTH
-    /// `read_txn()` (short readers) and `read_copy()` (long backups).
-    #[test]
-    fn dbi_publish_gate_dual_lane_exclusion() {
-        explore(|| {
-            let scope = LockScopeId::fresh();
-            let gate = Arc::new(DbiPublishGate::new_in_scope(scope));
-            let dbis = Arc::new(MetaRwLock::new_in_scope(scope, 0u64));
-            let copy_active = Arc::new(AtomicBool::new(false));
-            let txn_active = Arc::new(AtomicBool::new(false));
-            let pub_active = Arc::new(AtomicBool::new(false));
-
-            let t_copy = {
-                let gate = Arc::clone(&gate);
-                let copy_active = Arc::clone(&copy_active);
-                let pub_active = Arc::clone(&pub_active);
-                thread::spawn(move || {
-                    let _g = gate.read_copy();
-                    copy_active.store(true, Ordering::SeqCst);
-                    assert!(!pub_active.load(Ordering::SeqCst), "copy overlapped with publish");
-                    thread::yield_now();
-                    copy_active.store(false, Ordering::SeqCst);
-                })
-            };
-
-            let t_reader = {
-                let gate = Arc::clone(&gate);
-                let dbis = Arc::clone(&dbis);
-                let txn_active = Arc::clone(&txn_active);
-                let pub_active = Arc::clone(&pub_active);
-                thread::spawn(move || {
-                    let _g = gate.read_txn();
-                    txn_active.store(true, Ordering::SeqCst);
-                    assert!(!pub_active.load(Ordering::SeqCst), "read_txn overlapped with publish");
-                    let v = *dbis.read();
-                    assert!(v <= 1);
-                    txn_active.store(false, Ordering::SeqCst);
-                })
-            };
-
-            let t_pub = {
-                let gate = Arc::clone(&gate);
-                let dbis = Arc::clone(&dbis);
-                let copy_active = Arc::clone(&copy_active);
-                let txn_active = Arc::clone(&txn_active);
-                let pub_active = Arc::clone(&pub_active);
-                thread::spawn(move || {
-                    let _g = gate.write();
-                    pub_active.store(true, Ordering::SeqCst);
-                    assert!(!copy_active.load(Ordering::SeqCst), "publish overlapped with read_copy");
-                    assert!(!txn_active.load(Ordering::SeqCst), "publish overlapped with read_txn");
-                    *dbis.write() += 1;
-                    pub_active.store(false, Ordering::SeqCst);
-                })
-            };
-
-            t_copy.join().unwrap();
-            t_reader.join().unwrap();
-            t_pub.join().unwrap();
-
-            assert_eq!(*dbis.read(), 1);
-        });
-    }
-
-    /// Model 1c: With write-preferring `ModelRwLock`, a publisher blocked on a long `read_copy()`
-    /// MUST NOT park on `pub_lock` and stall concurrent `read_txn()` readers!
-    /// Here `t_copy` holds `read_copy()` until `t_reader` finishes `read_txn()` (synchronized via
-    /// Condvar), while `t_pub` concurrently attempts `gate.write()`. If `write()` ever acquired
-    /// `pub_lock` before `copy_lock` (or collapsed the two lanes), this deadlocks immediately!
-    #[test]
-    fn dbi_publish_gate_blocked_publisher_never_stalls_read_txn() {
-        explore(|| {
-            let scope = LockScopeId::fresh();
-            let gate = Arc::new(DbiPublishGate::new_in_scope(scope));
-            let reader_done = Arc::new((sync::Mutex::new(false), sync::Condvar::new()));
-
-            // Hold `read_copy()` on the main thread before spawning publisher & reader so
-            // `t_pub` is guaranteed to block waiting on `copy_lock` while `t_reader` runs!
-            let copy_guard = gate.read_copy();
-
-            let t_pub = {
-                let gate = Arc::clone(&gate);
-                thread::spawn(move || {
-                    let _g = gate.write();
-                })
-            };
-
-            let t_reader = {
-                let gate = Arc::clone(&gate);
-                let reader_done = Arc::clone(&reader_done);
-                thread::spawn(move || {
-                    let _r = gate.read_txn();
-                    let (mu, cv) = &*reader_done;
-                    let mut done = mu.lock().unwrap();
-                    *done = true;
-                    cv.notify_all();
-                })
-            };
-
-            // Wait for `t_reader` to complete `read_txn()` BEFORE releasing `copy_guard`!
-            {
-                let (mu, cv) = &*reader_done;
-                let mut done = mu.lock().unwrap();
-                while !*done {
-                    done = cv.wait(done).unwrap();
-                }
-            }
-            drop(copy_guard);
-
-            t_reader.join().unwrap();
-            t_pub.join().unwrap();
         });
     }
 
@@ -558,21 +440,20 @@ mod tests {
         explore(|| {
             let scope = LockScopeId::fresh();
             let l1 = Arc::new(SchemaEpochLock::new_in_scope(scope, ()));
-            let l2 = Arc::new(MapGate::new_in_scope(scope, ()));
-            let l3 = Arc::new(WriterLock::new_in_scope(scope, ()));
+            let l2 = Arc::new(WriterLock::new_in_scope(scope, ()));
 
             let sibling = {
                 let l1 = Arc::clone(&l1);
                 let l2 = Arc::clone(&l2);
                 thread::spawn(move || {
                     let _g1 = l1.read();
-                    let _g2 = l2.read();
+                    let _g2 = l2.lock();
                 })
             };
 
             let caught = super::catch_expected_panic("lock order violation", || {
-                let _g3 = l3.lock();
-                let _g2 = l2.read();
+                let _g2 = l2.lock();
+                let _g1 = l1.read();
             });
             sibling.join().unwrap();
 
@@ -587,7 +468,7 @@ mod tests {
     }
 
     /// Model 1f: Verifies tracker bitmask accumulation, release cleanup, partial-release retention,
-    /// multi-scope release isolation, and `DbiPublishGate::new_in_scope` scope binding.
+    /// multi-scope release isolation, and `WriterLock::new_in_scope` / `MetaRwLock::new_in_scope` binding.
     #[test]
     fn tracker_acquire_release_and_scope_binding_exact() {
         fn assert_violation(f: impl FnOnce()) {
@@ -607,8 +488,8 @@ mod tests {
             assert_ne!(scope_a, scope_b);
 
             let l1_a = Arc::new(SchemaEpochLock::new_in_scope(scope_a, ()));
-            let l2_a = Arc::new(MapGate::new_in_scope(scope_a, ()));
-            let l4_a = Arc::new(DbiPublishGate::new_in_scope(scope_a));
+            let l2_a = Arc::new(WriterLock::new_in_scope(scope_a, ()));
+            let l3_a = Arc::new(MetaRwLock::new_in_scope(scope_a, ()));
             let l1_b = Arc::new(SchemaEpochLock::new_in_scope(scope_b, ()));
 
             let sibling = {
@@ -625,9 +506,9 @@ mod tests {
             {
                 let _g1 = l1_a.read();
                 {
-                    let _g2 = l2_a.read();
+                    let _g2 = l2_a.lock();
                     assert_violation(|| {
-                        let _dup2 = l2_a.read();
+                        let _dup2 = l2_a.lock();
                     });
                 }
                 assert_violation(|| {
@@ -654,11 +535,11 @@ mod tests {
                 });
             }
 
-            // 4. DbiPublishGate::new_in_scope(scope_a) must bind to scope_a, not LockScopeId(0).
+            // 4. MetaRwLock::new_in_scope(scope_a) must bind to scope_a, not LockScopeId(0).
             {
-                let _g4 = l4_a.read_txn();
+                let _g3 = l3_a.read();
                 assert_violation(|| {
-                    let _inv2 = l2_a.read();
+                    let _inv2 = l2_a.lock();
                 });
             }
 

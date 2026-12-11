@@ -2,7 +2,7 @@ use std::io;
 
 use thiserror::Error;
 
-/// Storage-layer error taxonomy shared across LMDB and simulation backends.
+/// Storage-layer error taxonomy shared across Hardwood and simulation backends.
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("key not found")]
@@ -11,20 +11,11 @@ pub enum StorageError {
     #[error("key already exists")]
     KeyExist,
 
-    #[error("storage map is full (map_size={map_size})")]
-    MapFull { map_size: usize },
-
-    #[error("storage map was resized externally; transaction must retry after adopting new map size")]
-    MapResized,
-
     #[error("database directory '{0}' is already open in this process")]
     DatabaseLocked(String),
 
     #[error("storage was opened read-only")]
     ReadOnly,
-
-    #[error("maximum number of concurrent readers reached")]
-    ReadersFull,
 
     #[error("write transaction has too many dirty pages")]
     TxnFull,
@@ -77,7 +68,7 @@ pub enum StorageError {
     #[error("storage handle is closed")]
     Closed,
 
-    #[error("durability gate is permanently poisoned after prior sync failure: {0}")]
+    #[error("storage session is poisoned after prior failure: {0}")]
     Poisoned(String),
 
     #[error("durability sync failed: {0}")]

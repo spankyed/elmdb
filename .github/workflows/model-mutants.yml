@@ -14,9 +14,9 @@ on:
   workflow_dispatch:
     inputs:
       model:
-        description: "One model (locks, durability, lifecycle, group_commit, invalidation), or all"
+        description: "One model (locks, durability, lifecycle, invalidation), or all"
         type: choice
-        options: [all, locks, durability, lifecycle, group_commit, invalidation]
+        options: [all, locks, durability, lifecycle, invalidation]
         required: false
         default: all
 
@@ -36,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: [locks, durability, lifecycle, group_commit, invalidation]
+        model: [locks, durability, lifecycle, invalidation]
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:

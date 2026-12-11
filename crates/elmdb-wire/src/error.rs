@@ -209,11 +209,6 @@ impl ElmdbError {
         self.declared_by = Some(declared_by.into());
         self
     }
-
-    /// Returns `true` strictly for map-full storage errors (never `TxnFull` or vector generation exhaustion).
-    pub fn is_map_full(&self) -> bool {
-        self.code == ErrorCode::StorageFull && self.message.starts_with("storage map is full")
-    }
 }
 
 impl From<StorageError> for ElmdbError {
@@ -221,11 +216,10 @@ impl From<StorageError> for ElmdbError {
         let code = match &err {
             StorageError::NotFound => ErrorCode::EntityNotFound,
             StorageError::KeyExist => ErrorCode::EntityAlreadyExists,
-            StorageError::MapFull { .. } | StorageError::StorageFull(_) => ErrorCode::StorageFull,
+            StorageError::StorageFull(_) => ErrorCode::StorageFull,
             StorageError::TxnFull => ErrorCode::TxnFull,
             StorageError::DatabaseLocked(_) => ErrorCode::DatabaseLocked,
             StorageError::ReadOnly => ErrorCode::ReadOnly,
-            StorageError::ReadersFull => ErrorCode::ResourceLimit,
             StorageError::BadValSize { .. } | StorageError::InvalidArgument(_) => ErrorCode::InvalidArgument,
             StorageError::Corrupted(_) => ErrorCode::Corrupted,
             StorageError::WrongFormat(_) => ErrorCode::WrongFormat,
@@ -240,8 +234,7 @@ impl From<StorageError> for ElmdbError {
             StorageError::DurabilityFailed(_) => ErrorCode::DurabilityFailed,
             StorageError::SnapshotExpired(_) => ErrorCode::SnapshotExpired,
             StorageError::Io(_) => ErrorCode::Io,
-            StorageError::MapResized
-            | StorageError::InvalidSubDb { .. }
+            StorageError::InvalidSubDb { .. }
             | StorageError::SavepointMismatch { .. }
             | StorageError::InvalidState(_) => ErrorCode::Internal,
         };
@@ -263,7 +256,6 @@ mod tests {
         assert_eq!(ErrorCode::DurabilityLost.as_str(), "DURABILITY_LOST");
         let txn_full = super::ElmdbError::from(elmdb_storage::StorageError::TxnFull);
         assert_eq!(txn_full.code, ErrorCode::TxnFull);
-        assert!(!txn_full.is_map_full());
         let ts = ErrorCode::ts_type_definition();
         for code in ErrorCode::ALL {
             assert!(!code.as_str().is_empty());

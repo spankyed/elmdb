@@ -15,7 +15,7 @@ use std::io::{BufReader, BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
 
 use charabia::Tokenize;
 use elmdb_engine::{EntityKey, FieldId, PackedRow, SystemDbs, TypeId, read_packed_row, scan_type_keys_in_range};
-use elmdb_storage::{GatedWriteTxn, KvCursor, KvRead, KvStore, StorageError, SubDbHandle, Vfs};
+use elmdb_storage::{KvCursor, KvRead, KvWrite, StorageError, SubDbHandle};
 use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode, Result};
 use rust_stemmers::{Algorithm, Stemmer};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -1296,8 +1296,8 @@ impl<R: std::io::Read> Iterator for KvFileIter<R> {
 /// Rebuilds an entire BM25F text index in strictly ascending key order with bounded O(1) heap
 /// using temporary spill runs and [`KvWrite::replace_subdb_sorted`], producing byte-for-byte
 /// identical entries to incremental [`apply_delta`].
-pub fn rebuild_sorted<S: KvStore, V: Vfs>(
-    txn: &mut GatedWriteTxn<'_, S, V>,
+pub fn rebuild_sorted<W: KvWrite>(
+    txn: &mut W,
     dbs: &SystemDbs,
     type_id: TypeId,
     fields: &[(FieldId, u16)],
@@ -1307,8 +1307,8 @@ pub fn rebuild_sorted<S: KvStore, V: Vfs>(
     rebuild_sorted_with_spill_bytes(txn, dbs, type_id, fields, stem_lang, db, REBUILD_HIT_SPILL_BYTES)
 }
 
-fn rebuild_sorted_with_spill_bytes<S: KvStore, V: Vfs>(
-    txn: &mut GatedWriteTxn<'_, S, V>,
+fn rebuild_sorted_with_spill_bytes<W: KvWrite>(
+    txn: &mut W,
     dbs: &SystemDbs,
     type_id: TypeId,
     fields: &[(FieldId, u16)],
@@ -2881,15 +2881,13 @@ mod tests {
     #[test]
     fn bm25f_scores_are_bit_identical_across_query_term_permutations() {
         use elmdb_engine::{FieldId, PackedRow, RowHeader, TypeId};
-        use elmdb_sim::{SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::{BootId, DbFlags, DurabilityGate, DurabilityMode};
+        use elmdb_sim::{SimKvConfig, SimKvStore};
+        use elmdb_storage::{DbFlags, KvStore, KvWrite};
         use elmdb_wire::CanonicalValue;
         use std::collections::BTreeMap;
 
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x31; 16]));
-        let (gate, _) = DurabilityGate::open(store, vfs, "/sim-bm25-perm", DurabilityMode::Unsafe).unwrap();
-        let mut rw = gate.begin_write().unwrap();
+        let mut rw = store.begin_write().unwrap();
         let db = rw.open_subdb("txt", DbFlags::DEFAULT).unwrap();
         // Index 20 docs where "alpha" appears in 1 doc, "beta" in 4 docs, "gamma" in 17 docs
         // so the 3 term scores have distinct exponents and `(a + b) + c != (c + b) + a` in IEEE-754 f64.
@@ -2912,7 +2910,7 @@ mod tests {
         }
         rw.commit().unwrap();
 
-        let ro = gate.begin_read().unwrap();
+        let ro = store.begin_read().unwrap();
         let (hits_abc, _) = search_bmw_full(&ro, db, "alpha beta gamma", None, 20, false, false, None, None).unwrap();
         let (hits_cba, _) = search_bmw_full(&ro, db, "gamma beta alpha", None, 20, false, false, None, None).unwrap();
         let (hits_bca, _) = search_bmw_full(&ro, db, "beta gamma alpha", None, 20, false, false, None, None).unwrap();
@@ -2925,14 +2923,12 @@ mod tests {
     #[test]
     fn rebuild_sorted_matches_apply_delta_across_buckets_and_spill_runs() {
         use elmdb_engine::{Engine, RawField, RawFieldKind, RawSchema, RawType};
-        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::{BootId, DbFlags, DurabilityMode};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+        use elmdb_storage::DbFlags;
         use elmdb_wire::{CanonicalValue, EntityTarget, WireOp};
 
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x42; 16]));
-        let (engine, _) = Engine::open(store, vfs, SimClock::new(1000), "/sim-text-rebuild", DurabilityMode::Unsafe)
-            .expect("open engine");
+        let engine = Engine::open(store, SimClock::new(1000)).expect("open engine");
         let schema = RawSchema {
             types: BTreeMap::from([(
                 "Doc".to_owned(),

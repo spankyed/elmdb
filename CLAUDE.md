@@ -40,7 +40,7 @@ cargo deny check bans sources    # deny.toml: no banned crate, crates.io alone
 cargo xtask check-no-lmdb        # no LMDB crates anywhere in the workspace dependency tree
 cargo xtask check-exact          # ICU & index-defining crates pinned at exact versions
 cargo xtask check-sync           # per-file allowlisted sync primitives match policy
-cargo xtask check-commits        # LMDB commits stay confined to their single choke point
+cargo xtask check-commits        # no raw commit_raw/mdb_txn_commit paths exist under crates/
 cargo xtask check-napi-vecs      # N-API functions use bounded Unknown extraction, never bare Vec
 cargo xtask check-model-parity   # CI workflows and mutants-models.py list the exact same models
 cargo xtask check-docs           # live v2 docs cite only existing paths & xtask subcommands

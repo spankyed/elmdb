@@ -161,17 +161,9 @@ export interface NextDueWatch {
 export interface OpenOptions {
   readOnly?: boolean
   schema?: Schema
-  /** `"strict"` (default), `"grouped"`, or `"unsafe"` (tests). */
-  durability?: string
   /** `"deferred"` (default, watermarked background builds) or `"eager"` (build inline on setSchema). */
   buildPolicy?: string
-  mapSizeBytes?: number
-  maxDbs?: number
-  maxReaders?: number
-  planCacheCapacity?: number
   watchTurnSliceMs?: number
-  /** Periodic durability sync interval in milliseconds for `durability: "grouped"` (default 250; `0` disables timer). */
-  groupCommitIntervalMs?: number
   /**
    * Test-only journal segment retention cap forwarded to `hardwood::Options::feed_cap_segments`
    * (`api-decisions.md` §5, §14).

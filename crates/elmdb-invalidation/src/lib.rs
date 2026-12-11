@@ -13,7 +13,7 @@ pub mod scheduler;
 use elmdb_engine::{CommitDeltaSummary, CompiledSchema, Engine, read_commit_seq, read_maint_seq};
 use elmdb_query::{ExecBudgets, LogicalPlan, QueryEngine, QueryOutput};
 use elmdb_storage::locks::sync::{AtomicU64, Mutex, Ordering};
-use elmdb_storage::{Clock, KvStore, Vfs};
+use elmdb_storage::{Clock, KvStore};
 use elmdb_wire::Result;
 
 pub use index::{COMMIT_RING_CAP, InvalidationIndex, InvalidationStats};
@@ -68,12 +68,12 @@ impl LiveQueryHub {
     }
 
     /// Initializes a `LiveQueryHub` pinned to `engine`'s current `(commit_seq, schema_epoch, maint_seq)`.
-    pub fn from_engine<S: KvStore, V: Vfs, C: Clock>(engine: &Engine<S, V, C>, turn_slice_ms: u64) -> Result<Self> {
-        let (ro, schema) = engine.begin_read_pinned()?;
-        let seq = read_commit_seq(&ro, &engine.dbs())?;
-        let maint_seq = read_maint_seq(&ro, &engine.dbs())?;
-        let epoch = schema.epoch;
-        drop(ro);
+    pub fn from_engine<S: KvStore, C: Clock>(engine: &Engine<S, C>, turn_slice_ms: u64) -> Result<Self> {
+        let (seq, maint_seq, epoch) = engine.with_read_pinned(|ro, schema| {
+            let seq = read_commit_seq(ro, &engine.dbs())?;
+            let maint_seq = read_maint_seq(ro, &engine.dbs())?;
+            Ok((seq, maint_seq, schema.epoch))
+        })?;
         Ok(Self {
             next_watch_id: AtomicU64::new(1),
             state: Mutex::new(HubState {
@@ -94,9 +94,9 @@ impl LiveQueryHub {
     /// Executes `plan` completely lock-free on a fresh MVCC snapshot, registers `watch_id`'s coalesced
     /// `ReadSet` with `CommitRing` catch-up, and seeds `WatchScheduler` as settled at virtual time `now_ms`.
     #[allow(clippy::too_many_arguments)]
-    pub fn register_query_watch<S: KvStore, V: Vfs, C: Clock>(
+    pub fn register_query_watch<S: KvStore, C: Clock>(
         &self,
-        engine: &Engine<S, V, C>,
+        engine: &Engine<S, C>,
         query_engine: &QueryEngine,
         plan: &LogicalPlan,
         budgets: ExecBudgets<'_>,
@@ -141,10 +141,10 @@ impl LiveQueryHub {
     /// and updates `WatchScheduler`. On query error/cancellation, clears `running = false` so the scheduler never wedges!
     /// Returns `(output, should_deliver)`.
     #[allow(clippy::too_many_arguments)]
-    pub fn rerun_query_watch<S: KvStore, V: Vfs, C: Clock>(
+    pub fn rerun_query_watch<S: KvStore, C: Clock>(
         &self,
         watch_id: WatchId,
-        engine: &Engine<S, V, C>,
+        engine: &Engine<S, C>,
         query_engine: &QueryEngine,
         plan: &LogicalPlan,
         budgets: ExecBudgets<'_>,
@@ -204,16 +204,16 @@ impl LiveQueryHub {
     /// Single-snapshot registration: compiles, executes with `ReadSet` tracking, and materializes
     /// the watch answer inside **ONE single pinned MVCC `RoTxn`** (zero multi-snapshot TOCTOU!).
     #[allow(clippy::too_many_arguments)]
-    pub fn register_query_watch_in_snapshot<S: KvStore, V: Vfs, C: Clock, A>(
+    pub fn register_query_watch_in_snapshot<S: KvStore, C: Clock, A>(
         &self,
-        engine: &Engine<S, V, C>,
+        engine: &Engine<S, C>,
         query_engine: &QueryEngine,
         budgets: ExecBudgets<'_>,
         policy: WatchPolicy,
         now_ms: u64,
         cost_ms: u64,
         compile_and_materialize: impl FnOnce(
-            &S::RoTxn<'_>,
+            &S::DirectRoTxn<'_>,
             &CompiledSchema,
             &mut dyn FnMut(&LogicalPlan) -> Result<QueryOutput>,
             &mut CompileReadNotes,
@@ -223,22 +223,28 @@ impl LiveQueryHub {
             return Err(elmdb_wire::ElmdbError::new(elmdb_wire::ErrorCode::Closed, "watch scheduler is stopped"));
         }
         let watch_id = self.alloc_watch_id();
-        let (ro, schema) = engine.begin_read_pinned()?;
-        let read_seq = read_commit_seq(&ro, &engine.dbs())?;
-        let read_maint_seq = read_maint_seq(&ro, &engine.dbs())?;
-        let read_epoch = schema.epoch;
-        let mut read_set = ReadSet::new();
-        let mut notes = CompileReadNotes::default();
-        let mut exec =
-            |plan: &LogicalPlan| query_engine.execute_in_txn(engine, &ro, &schema, plan, budgets, &mut read_set);
-        let (answer, hash) = compile_and_materialize(&ro, &schema, &mut exec, &mut notes)?;
-        for key in notes.resolved_ext_ids {
-            elmdb_query::QueryReadRecorder::record_point_entity(&mut read_set, key, &elmdb_engine::FieldMask::empty());
-        }
-        if notes.unresolved_ext_id {
-            elmdb_query::QueryReadRecorder::record_all_entities(&mut read_set);
-        }
-        drop(ro);
+        let (read_seq, read_maint_seq, read_epoch, answer, hash, read_set) =
+            engine.with_read_pinned(|ro, schema| {
+                let read_seq = read_commit_seq(ro, &engine.dbs())?;
+                let read_maint_seq = read_maint_seq(ro, &engine.dbs())?;
+                let read_epoch = schema.epoch;
+                let mut read_set = ReadSet::new();
+                let mut notes = CompileReadNotes::default();
+                let mut exec =
+                    |plan: &LogicalPlan| query_engine.execute_in_txn(engine, ro, schema, plan, budgets, &mut read_set);
+                let (answer, hash) = compile_and_materialize(ro, schema, &mut exec, &mut notes)?;
+                for key in notes.resolved_ext_ids {
+                    elmdb_query::QueryReadRecorder::record_point_entity(
+                        &mut read_set,
+                        key,
+                        &elmdb_engine::FieldMask::empty(),
+                    );
+                }
+                if notes.unresolved_ext_id {
+                    elmdb_query::QueryReadRecorder::record_all_entities(&mut read_set);
+                }
+                Ok((read_seq, read_maint_seq, read_epoch, answer, hash, read_set))
+            })?;
         let current_schema = engine.schema();
 
         let mut guard = self.state.lock().expect("hub lock poisoned");
@@ -265,16 +271,16 @@ impl LiveQueryHub {
     /// Single-snapshot rerun: compiles, executes with `ReadSet` tracking, and materializes inside
     /// **ONE single pinned MVCC `RoTxn`**, aborting `running = false` on ANY compile/exec/materialize error!
     #[allow(clippy::too_many_arguments)]
-    pub fn rerun_query_watch_in_snapshot<S: KvStore, V: Vfs, C: Clock, A>(
+    pub fn rerun_query_watch_in_snapshot<S: KvStore, C: Clock, A>(
         &self,
         watch_id: WatchId,
-        engine: &Engine<S, V, C>,
+        engine: &Engine<S, C>,
         query_engine: &QueryEngine,
         budgets: ExecBudgets<'_>,
         now_ms: u64,
         cost_ms: u64,
         compile_and_materialize: impl FnOnce(
-            &S::RoTxn<'_>,
+            &S::DirectRoTxn<'_>,
             &CompiledSchema,
             &mut dyn FnMut(&LogicalPlan) -> Result<QueryOutput>,
             &mut CompileReadNotes,
@@ -310,17 +316,15 @@ impl LiveQueryHub {
             read_set: ReadSet,
         }
         let RerunSnap { read_seq, read_maint_seq, read_epoch, answer, hash, read_set } =
-            (|| -> Result<RerunSnap<A>> {
-                let (ro, schema) = engine.begin_read_pinned()?;
-                let read_seq = read_commit_seq(&ro, &engine.dbs())?;
-                let read_maint_seq = read_maint_seq(&ro, &engine.dbs())?;
+            engine.with_read_pinned(|ro, schema| {
+                let read_seq = read_commit_seq(ro, &engine.dbs())?;
+                let read_maint_seq = read_maint_seq(ro, &engine.dbs())?;
                 let read_epoch = schema.epoch;
                 let mut read_set = ReadSet::new();
                 let mut notes = CompileReadNotes::default();
-                let mut exec = |plan: &LogicalPlan| {
-                    query_engine.execute_in_txn(engine, &ro, &schema, plan, budgets, &mut read_set)
-                };
-                let (answer, hash) = compile_and_materialize(&ro, &schema, &mut exec, &mut notes)?;
+                let mut exec =
+                    |plan: &LogicalPlan| query_engine.execute_in_txn(engine, ro, schema, plan, budgets, &mut read_set);
+                let (answer, hash) = compile_and_materialize(ro, schema, &mut exec, &mut notes)?;
                 for key in notes.resolved_ext_ids {
                     elmdb_query::QueryReadRecorder::record_point_entity(
                         &mut read_set,
@@ -331,9 +335,8 @@ impl LiveQueryHub {
                 if notes.unresolved_ext_id {
                     elmdb_query::QueryReadRecorder::record_all_entities(&mut read_set);
                 }
-                drop(ro);
                 Ok(RerunSnap { read_seq, read_maint_seq, read_epoch, answer, hash, read_set })
-            })()?;
+            })?;
         let current_schema = engine.schema();
 
         let mut guard = self.state.lock().expect("hub lock poisoned");
@@ -450,19 +453,20 @@ impl LiveQueryHub {
         dirty
     }
 
-    pub fn catch_up_cross_process<S: KvStore, V: Vfs, C: Clock>(
+    pub fn catch_up_cross_process<S: KvStore, C: Clock>(
         &self,
-        engine: &Engine<S, V, C>,
+        engine: &Engine<S, C>,
         now_ms: u64,
     ) -> Result<Vec<WatchId>> {
         // Read `from_seq` briefly under the lock, then release the hub mutex BEFORE opening
-        // an LMDB read snapshot or scanning persisted `commit_log` entries so concurrent
-        // `notify_commit` / `tick` / `next_due` callers are never blocked behind LMDB I/O.
+        // a read snapshot or scanning persisted `commit_log` entries so concurrent
+        // `notify_commit` / `tick` / `next_due` callers are never blocked behind storage I/O.
         let from_seq = self.state.lock().expect("hub lock poisoned").index.latest_seq();
-        let (ro, schema) = engine.begin_read_pinned()?;
-        let tip_maint = read_maint_seq(&ro, &engine.dbs())?;
-        let (tip_seq, summaries_opt) = elmdb_engine::read_commit_summaries_in_txn(&ro, &engine.dbs(), from_seq)?;
-        drop(ro);
+        let (schema, tip_maint, tip_seq, summaries_opt) = engine.with_read_pinned(|ro, schema| {
+            let tip_maint = read_maint_seq(ro, &engine.dbs())?;
+            let (tip_seq, summaries_opt) = elmdb_engine::read_commit_summaries_in_txn(ro, &engine.dbs(), from_seq)?;
+            Ok((schema.clone(), tip_maint, tip_seq, summaries_opt))
+        })?;
 
         let mut guard = self.state.lock().expect("hub lock poisoned");
         let dirty = guard.index.apply_cross_process_snapshot(&schema, tip_seq, tip_maint, summaries_opt);
@@ -511,20 +515,20 @@ impl LiveQueryHub {
 
 /// Helper executing `plan` lock-free inside a single MVCC `RoTxn` and returning
 /// `(snapshot_commit_seq, snapshot_maint_seq, snapshot_schema_epoch, QueryOutput, ReadSet)`.
-pub fn run_tracked_snapshot<S: KvStore, V: Vfs, C: Clock>(
-    engine: &Engine<S, V, C>,
+pub fn run_tracked_snapshot<S: KvStore, C: Clock>(
+    engine: &Engine<S, C>,
     query_engine: &QueryEngine,
     plan: &LogicalPlan,
     budgets: ExecBudgets<'_>,
 ) -> Result<(u64, u64, u64, QueryOutput, ReadSet)> {
-    let (ro, schema) = engine.begin_read_pinned()?;
-    let read_seq = read_commit_seq(&ro, &engine.dbs())?;
-    let read_maint_seq = read_maint_seq(&ro, &engine.dbs())?;
-    let read_epoch = schema.epoch;
-    let mut read_set = ReadSet::new();
-    let output = query_engine.execute_in_txn(engine, &ro, &schema, plan, budgets, &mut read_set)?;
-    drop(ro);
-    Ok((read_seq, read_maint_seq, read_epoch, output, read_set))
+    engine.with_read_pinned(|ro, schema| {
+        let read_seq = read_commit_seq(ro, &engine.dbs())?;
+        let read_maint_seq = read_maint_seq(ro, &engine.dbs())?;
+        let read_epoch = schema.epoch;
+        let mut read_set = ReadSet::new();
+        let output = query_engine.execute_in_txn(engine, ro, schema, plan, budgets, &mut read_set)?;
+        Ok((read_seq, read_maint_seq, read_epoch, output, read_set))
+    })
 }
 
 #[cfg(test)]
@@ -534,19 +538,11 @@ mod stage1c_hub_tests {
     use super::*;
     use elmdb_engine::{RawField, RawFieldKind, RawSchema, RawType};
     use elmdb_query::{LogicalNode, LogicalPlan, QueryEngine, SourceSpec, TerminalSpec};
-    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
-    use elmdb_storage::BootId;
+    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
 
     #[test]
     fn live_query_hub_reset_clocks_for_replacement_dirties_watches_and_resets_index_and_scheduler() {
-        let (engine, _) = Engine::open(
-            SimKvStore::new(SimKvConfig::default()),
-            SimVfs::new(BootId([0x77; 16])),
-            SimClock::new(1_700_000_000_000),
-            std::path::PathBuf::from("/sim-hub-reset"),
-            elmdb_storage::DurabilityMode::Unsafe,
-        )
-        .unwrap();
+        let engine = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1_700_000_000_000)).unwrap();
         let mut fields = BTreeMap::new();
         fields.insert("title".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
         let mut types = BTreeMap::new();

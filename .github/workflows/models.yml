@@ -1,6 +1,6 @@
 # Concurrency models with deeper bounds than a pull request's run (daily schedule + `workflow_dispatch`):
 # Loom one preemption further (`LOOM_MAX_PREEMPTIONS=4`), Shuttle a hundred times the schedules
-# (`10_000_000`) across all five v2 models, sharded across 5 parallel Shuttle runners
+# (`10_000_000`) across all four v3 models, sharded across 4 parallel Shuttle runners
 # (`docs/architecture/testing.md`).
 name: models
 
@@ -35,7 +35,6 @@ jobs:
           }
           run_checked cargo test -p elmdb-storage --release --lib locks::model
           run_checked cargo test -p elmdb --release --lib lifecycle::model
-          run_checked cargo test -p elmdb --release --lib group_commit::model
 
   shuttle:
     name: concurrency models, deep (Shuttle — ${{ matrix.name }})
@@ -44,9 +43,8 @@ jobs:
       matrix:
         include:
           - { name: locks, package: elmdb-storage, filter: locks::model }
-          - { name: durability, package: elmdb-sim, filter: durability_model }
+          - { name: durability, package: elmdb-hardwood, filter: durability::model }
           - { name: lifecycle, package: elmdb, filter: lifecycle::model }
-          - { name: group-commit, package: elmdb, filter: group_commit::model }
           - { name: invalidation, package: elmdb-invalidation, filter: model }
     runs-on: ubuntu-24.04
     timeout-minutes: 120

@@ -19,8 +19,8 @@ use elmdb::protocol::{
 };
 use elmdb::{
     BackupInto, BuildPolicy, ChangedPosition, CursorAdvanceSpec, CursorPassTarget, CursorPositionTarget, Durability,
-    DurabilityMode, EdgeDir, ExecBudgets, StoredCursorValue, TransactOptions as EngineTransactOptions, TypeMask,
-    WaitDurableOutcome, WatchId, WatchMode, WatchPolicy, js_safe_to_seq, seq_to_js_safe,
+    EdgeDir, ExecBudgets, StoredCursorValue, TransactOptions as EngineTransactOptions, TypeMask, WaitDurableOutcome,
+    WatchId, WatchMode, WatchPolicy, js_safe_to_seq, seq_to_js_safe,
 };
 use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode};
 use napi::bindgen_prelude::*;
@@ -117,15 +117,6 @@ fn whole_bounded(name: &str, value: Option<f64>, least: f64, most: f64) -> Resul
         None => Ok(None),
         Some(n) if n.is_finite() && n.fract() == 0.0 && n >= least && n <= most => Ok(Some(n as u64)),
         Some(n) => Err(bad_arg(format!("{name} must be a whole number in [{least}, {most}], got {n}"))),
-    }
-}
-
-fn parse_durability(s: Option<&str>) -> Result<DurabilityMode, Code> {
-    match s {
-        None | Some("strict") => Ok(DurabilityMode::Strict),
-        Some("grouped") => Ok(DurabilityMode::Grouped),
-        Some("unsafe") => Ok(DurabilityMode::Unsafe),
-        Some(other) => Err(bad_arg(format!("unknown durability mode '{other}' (expected strict|grouped|unsafe)"))),
     }
 }
 
@@ -1728,17 +1719,9 @@ pub struct OpenOptions<'env> {
     pub read_only: Option<bool>,
     #[napi(ts_type = "Schema")]
     pub schema: Option<Unknown<'env>>,
-    /// `"strict"` (default), `"grouped"`, or `"unsafe"` (tests).
-    pub durability: Option<String>,
     /// `"deferred"` (default, watermarked background builds) or `"eager"` (build inline on setSchema).
     pub build_policy: Option<String>,
-    pub map_size_bytes: Option<f64>,
-    pub max_dbs: Option<f64>,
-    pub max_readers: Option<f64>,
-    pub plan_cache_capacity: Option<f64>,
     pub watch_turn_slice_ms: Option<f64>,
-    /// Periodic durability sync interval in milliseconds for `durability: "grouped"` (default 250; `0` disables timer).
-    pub group_commit_interval_ms: Option<f64>,
     /// Test-only journal segment retention cap forwarded to `hardwood::Options::feed_cap_segments`
     /// (`api-decisions.md` §5, §14).
     #[napi(js_name = "unsafeTestFeedCapSegments")]
@@ -1912,9 +1895,6 @@ fn extract_hook_error_value(
         .unwrap_or_else(|| "beforeCommit hook aborted".to_owned());
     let code = match js_code.as_deref() {
         Some(c) if c == ErrorCode::AsyncCallbackForbidden.as_str() => ErrorCode::AsyncCallbackForbidden,
-        Some(c) if c == ErrorCode::StorageFull.as_str() && message.starts_with("storage map is full") => {
-            ErrorCode::StorageFull
-        }
         _ => ErrorCode::HookAborted,
     };
     ElmdbError::new(code, message)
@@ -2032,25 +2012,9 @@ fn parse_open_options(env: &Env, opts: Option<OpenOptions<'_>>) -> Result<(elmdb
         if let Some(ro) = o.read_only {
             out.read_only = ro;
         }
-        out.durability = parse_durability(o.durability.as_deref())?;
         out.build_policy = parse_build_policy(o.build_policy.as_deref())?;
-        if let Some(ms) = whole_bounded("mapSizeBytes", o.map_size_bytes, 4096.0, usize::MAX as f64)? {
-            out.map_size = Some(ms as usize);
-        }
-        if let Some(md) = whole_bounded("maxDbs", o.max_dbs, 16.0, u32::MAX as f64)? {
-            out.max_dbs = Some(md as u32);
-        }
-        if let Some(mr) = whole_bounded("maxReaders", o.max_readers, 16.0, u32::MAX as f64)? {
-            out.max_readers = Some(mr as u32);
-        }
-        if let Some(pc) = whole_bounded("planCacheCapacity", o.plan_cache_capacity, 1.0, usize::MAX as f64)? {
-            out.plan_cache_capacity = pc as usize;
-        }
         if let Some(ts) = whole("watchTurnSliceMs", o.watch_turn_slice_ms, 1.0)? {
             out.watch_turn_slice_ms = ts;
-        }
-        if let Some(gc) = whole("groupCommitIntervalMs", o.group_commit_interval_ms, 0.0)? {
-            out.group_commit_interval = std::time::Duration::from_millis(gc);
         }
         if let Some(cap) = whole("unsafeTestFeedCapSegments", o.unsafe_test_feed_cap_segments, 1.0)? {
             out.unsafe_test_feed_cap_segments = Some(cap);

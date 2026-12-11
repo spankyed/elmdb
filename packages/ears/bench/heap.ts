@@ -62,9 +62,7 @@ try {
   database = openDatabase({
     path: dbPath,
     schema,
-    durability: 'unsafe',
     buildPolicy: 'eager',
-    mapSizeBytes: 512 * 1024 * 1024,
   });
   const engine = createEarsEngine({ database });
 

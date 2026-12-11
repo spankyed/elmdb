@@ -1,12 +1,11 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use elmdb_engine::{Engine, EntityKey, IndexKind, RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
 use elmdb_hardwood::HardwoodKvStore;
 use elmdb_projections::{BuildPolicy, BuildState, ProjectionRegistry, order, text, trigram, value};
-use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimRng, SimVfs};
-use elmdb_storage::{BootId, DbFlags, DurabilityMode, OsVfs, SystemClock};
+use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimRng};
+use elmdb_storage::{DbFlags, KvMut, KvRead, KvStore, SystemClock};
 use elmdb_wire::{CanonicalValue, EntityTarget, ErrorCode, WireOp};
 use rustc_hash::FxHashSet;
 
@@ -67,22 +66,11 @@ fn full_schema() -> RawSchema {
     RawSchema { types, relations: BTreeMap::new() }
 }
 
-fn open_sim_engine(
-    policy: BuildPolicy,
-) -> (Engine<SimKvStore, SimVfs, SimClock>, Arc<ProjectionRegistry<SimKvStore, SimVfs>>) {
+fn open_sim_engine(policy: BuildPolicy) -> (Engine<SimKvStore, SimClock>, Arc<ProjectionRegistry<SimKvStore>>) {
     let store = SimKvStore::new(SimKvConfig::default());
-    let vfs = SimVfs::new(BootId([1; 16]));
     let clock = SimClock::new(1_700_000_000_000);
     let reg = Arc::new(ProjectionRegistry::new(policy));
-    let (engine, _) = Engine::open_with_projections(
-        store,
-        vfs,
-        clock,
-        PathBuf::from("/sim/db"),
-        DurabilityMode::Strict,
-        Arc::clone(&reg) as _,
-    )
-    .expect("open sim engine");
+    let engine = Engine::open_with_projections(store, clock, Arc::clone(&reg) as _).expect("open sim engine");
     (engine, reg)
 }
 
@@ -182,7 +170,7 @@ fn value_unique_unified_numeric_spill_and_long_string_uniqueness() {
         let k1 = engine.get_row("n-p53-1").unwrap().unwrap().key;
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let score_idx = schema.indexes.iter().find(|i| i.name == "by_score").unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &score_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = txn.open_subdb_existing(&score_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         assert_eq!(value::count_eq(&txn, db, &[&CanonicalValue::Int(5)]).unwrap(), 2);
         assert_eq!(value::count_eq(&txn, db, &[&CanonicalValue::Float(5.0)]).unwrap(), 2);
         let eq_keys = value::lookup_eq(&txn, db, &[&CanonicalValue::Float(5.0)]).unwrap();
@@ -206,7 +194,7 @@ fn value_unique_unified_numeric_spill_and_long_string_uniqueness() {
     {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let score_idx = schema.indexes.iter().find(|i| i.name == "by_score").unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &score_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = txn.open_subdb_existing(&score_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         assert_eq!(value::count_eq(&txn, db, &[&CanonicalValue::Int(42)]).unwrap(), 320);
         assert_eq!(value::lookup_eq(&txn, db, &[&CanonicalValue::Int(42)]).unwrap().len(), 320);
     }
@@ -265,7 +253,7 @@ fn icu_order_sv_locale_and_long_cut_tie_resolution() {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let idx = schema.indexes.iter().find(|i| i.name == "title_order_sv").unwrap();
         let IndexKind::Order { field, locale, .. } = &idx.kind else { panic!("expected order") };
-        let db = engine.gate().open_subdb_ro(&txn, &idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = txn.open_subdb_existing(&idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let cached = reg.collators().get_or_build(locale).unwrap();
         assert!(order::stamp_matches(&txn, db, &cached).unwrap());
 
@@ -331,7 +319,7 @@ fn bmw_full_text_matches_exhaustive_reference_and_prunes_blocks() {
     {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let idx = schema.indexes.iter().find(|i| i.name == "search_text").unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = txn.open_subdb_existing(&idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
 
         for (q, require_all, top_k) in [
             ("common rust", false, 10),
@@ -406,7 +394,7 @@ fn trigram_rarest_first_intersection_and_incremental_updates() {
     let k77 = engine.get_row("t-77").unwrap().unwrap().key;
     let (txn, schema) = engine.begin_read_pinned().unwrap();
     let idx = schema.indexes.iter().find(|i| i.name == "title_trigram").unwrap();
-    let db = engine.gate().open_subdb_ro(&txn, &idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+    let db = txn.open_subdb_existing(&idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
 
     assert_eq!(trigram::trigram_df(&txn, db, "pos").unwrap(), 100);
     assert_eq!(trigram::trigram_df(&txn, db, "xyl").unwrap(), 1);
@@ -430,7 +418,7 @@ fn trigram_rarest_first_intersection_and_incremental_updates() {
     {
         let (txn2, schema2) = engine.begin_read_pinned().unwrap();
         let idx2 = schema2.indexes.iter().find(|i| i.name == "title_trigram").unwrap();
-        let db2 = engine.gate().open_subdb_ro(&txn2, &idx2.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db2 = txn2.open_subdb_existing(&idx2.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         assert_eq!(trigram::trigram_df(&txn2, db2, "xyl").unwrap(), 0);
     }
     assert!(reg.check(&engine, None).unwrap().is_ok());
@@ -619,15 +607,7 @@ fn eager_unique_index_rejects_preexisting_duplicates_atomically_and_autogrows_on
     let dir = tempfile::tempdir().unwrap();
     let store = HardwoodKvStore::open(dir.path(), false).unwrap();
     let hw_reg = Arc::new(ProjectionRegistry::new(BuildPolicy::DeferredWatermark));
-    let (hw_eng, _) = Engine::open_with_projections(
-        store,
-        OsVfs::default(),
-        SystemClock::default(),
-        dir.path(),
-        DurabilityMode::Grouped,
-        Arc::clone(&hw_reg) as _,
-    )
-    .unwrap();
+    let hw_eng = Engine::open_with_projections(store, SystemClock::default(), Arc::clone(&hw_reg) as _).unwrap();
 
     let mut plain = RawSchema::default();
     let mut fields = BTreeMap::new();
@@ -687,15 +667,7 @@ fn live_hardwood_projections_and_600_index_churn_succeeds() {
     let dir = tempfile::tempdir().unwrap();
     let store = HardwoodKvStore::open(dir.path(), false).unwrap();
     let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-    let (engine, _) = Engine::open_with_projections(
-        store,
-        OsVfs::new(),
-        SystemClock::new(),
-        dir.path(),
-        DurabilityMode::Strict,
-        Arc::clone(&reg) as _,
-    )
-    .unwrap();
+    let engine = Engine::open_with_projections(store, SystemClock::new(), Arc::clone(&reg) as _).unwrap();
 
     engine.set_schema(&full_schema()).unwrap();
     engine
@@ -748,7 +720,7 @@ fn live_hardwood_projections_and_600_index_churn_succeeds() {
     // Verify lookup still finds l-2 (score == 9) on live LMDB!
     let (txn, schema) = engine.begin_read_pinned().unwrap();
     let idx = &schema.indexes[0];
-    let db = engine.gate().open_subdb_ro(&txn, &idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+    let db = txn.open_subdb_existing(&idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
     let keys = value::lookup_eq(&txn, db, &[&CanonicalValue::Float(9.0)]).unwrap();
     assert_eq!(keys, vec![EntityKey(2)]);
 
@@ -822,7 +794,7 @@ fn review_regression_bmw_or_three_term_no_false_pruning() {
     {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let idx = schema.indexes.iter().find(|i| i.name == "search_text").unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = txn.open_subdb_existing(&idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
 
         for top_k in [1, 2, 3, 5] {
             let (bmw, _) = text::search_bmw(&txn, db, "alpha beta gamma", None, top_k, false, None).unwrap();
@@ -902,7 +874,7 @@ fn review_regression_compound_unique_long_plus_null_and_prefix_range_and_stamp_m
         let (txn, compiled) = engine.begin_read_pinned().unwrap();
         // P1 #5a: Compound prefix range scan on ("G1") inclusive returns both ("G1","A") and ("G1","B")!
         let cidx = compiled.indexes.iter().find(|i| i.name == "compound_u").unwrap();
-        let cdb = engine.gate().open_subdb_ro(&txn, &cidx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let cdb = txn.open_subdb_existing(&cidx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let g1_fwd = value::scan_range(
             &txn,
             cdb,
@@ -927,7 +899,7 @@ fn review_regression_compound_unique_long_plus_null_and_prefix_range_and_stamp_m
 
         // P1 #5b: Open-ended numeric scan_range on Any field `score >= 0` must NOT bleed into String keys!
         let sidx = compiled.indexes.iter().find(|i| i.name == "by_score").unwrap();
-        let sdb = engine.gate().open_subdb_ro(&txn, &sidx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let sdb = txn.open_subdb_existing(&sidx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let num_only =
             value::scan_range(&txn, sdb, Some((&[&CanonicalValue::Int(0)], true)), None, false, None).unwrap();
         assert_eq!(num_only.len(), 1);
@@ -956,7 +928,7 @@ fn review_regression_compound_unique_long_plus_null_and_prefix_range_and_stamp_m
     {
         let (txn, _) = engine.begin_read_pinned().unwrap();
         let IndexKind::Order { field, locale, .. } = &order_idx.kind else { panic!() };
-        let db = engine.gate().open_subdb_ro(&txn, &order_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = txn.open_subdb_existing(&order_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let cached = reg.collators().get_or_build(locale).unwrap();
         let err = order::scan_ordered(&txn, &engine.dbs(), db, &cached, *field, false, None).unwrap_err();
         assert_eq!(err.code, ErrorCode::IndexNotReady);
@@ -1021,7 +993,7 @@ fn prefix_bmw_matches_exhaustive_oracle_and_prunes_blocks() {
 
     let (txn, schema) = engine.begin_read_pinned().unwrap();
     let fts_idx = schema.indexes.iter().find(|i| matches!(i.kind, IndexKind::Text { .. })).unwrap();
-    let db = engine.gate().open_subdb_ro(&txn, &fts_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+    let db = txn.open_subdb_existing(&fts_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
 
     for require_all in [false, true] {
         // Uncapped top_k = 1000 gives full reference ordering without BMW pruning.
@@ -1046,25 +1018,23 @@ fn batch_c_build_chunk_propagates_map_full_and_io_without_poisoning_build_state(
 
     use elmdb_engine::{EdgeDelta, EntityDelta, IndexDef, SystemDbs, max_type_key};
     use elmdb_projections::{ExternalProjection, IndexMismatch};
-    use elmdb_storage::{DurabilityMode, GatedWriteTxn, StorageError, SubDbHandle};
+    use elmdb_storage::SubDbHandle;
     use elmdb_wire::{ElmdbError, ErrorCode, Result};
 
-    // 1. Non-deterministic `StorageError::MapFull` (mode=1) MUST propagate to `retry_on_map_full()`,
-    //    auto-growing `map_size` and completing cleanly as `BuildState::Ready` (NEVER `BuildState::Failed`),
-    //    non-deterministic `ErrorCode::Io` (mode=2) MUST propagate out leaving `BuildState::Building`,
-    //    and deterministic `ErrorCode::ValidationFailed` (mode=3) MUST mark the index `BuildState::Failed`
-    //    and recover cleanly on `rebuild()`.
+    // 1. Non-deterministic `ErrorCode::Io` (mode=2) MUST propagate out leaving `BuildState::Building`,
+    //    succeeding cleanly once the transient error clears (mode=0), and deterministic
+    //    `ErrorCode::ValidationFailed` (mode=3) MUST mark the index `BuildState::Failed` and recover on `rebuild()`.
     struct FlakyExternal {
-        // 0 = ok, 1 = emit MapFull once then flip to 0, 2 = emit Io, 3 = emit deterministic ValidationFailed
+        // 0 = ok, 2 = emit Io, 3 = emit deterministic ValidationFailed
         mode: Arc<AtomicU8>,
     }
-    impl ExternalProjection<SimKvStore, SimVfs> for FlakyExternal {
+    impl ExternalProjection<SimKvStore> for FlakyExternal {
         fn handles(&self, kind: &IndexKind) -> bool {
             matches!(kind, IndexKind::Vector { .. })
         }
         fn apply_entity_delta(
             &self,
-            _txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>,
+            _txn: &mut <SimKvStore as KvStore>::RwTxn,
             _schema: &elmdb_engine::CompiledSchema,
             _dbs: &SystemDbs,
             _def: &IndexDef,
@@ -1072,10 +1042,6 @@ fn batch_c_build_chunk_propagates_map_full_and_io_without_poisoning_build_state(
             _delta: &EntityDelta,
         ) -> Result<()> {
             match self.mode.load(Ordering::SeqCst) {
-                1 => {
-                    self.mode.store(0, Ordering::SeqCst);
-                    Err(ElmdbError::from(StorageError::MapFull { map_size: 4096 }))
-                }
                 2 => Err(ElmdbError::new(ErrorCode::Io, "transient disk read timeout")),
                 3 => Err(ElmdbError::new(ErrorCode::ValidationFailed, "deterministic index build failure")),
                 _ => Ok(()),
@@ -1083,7 +1049,7 @@ fn batch_c_build_chunk_propagates_map_full_and_io_without_poisoning_build_state(
         }
         fn apply_edge_delta(
             &self,
-            _txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>,
+            _txn: &mut <SimKvStore as KvStore>::RwTxn,
             _schema: &elmdb_engine::CompiledSchema,
             _dbs: &SystemDbs,
             _def: &IndexDef,
@@ -1094,7 +1060,7 @@ fn batch_c_build_chunk_propagates_map_full_and_io_without_poisoning_build_state(
         }
         fn on_index_added(
             &self,
-            txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>,
+            txn: &mut <SimKvStore as KvStore>::RwTxn,
             _schema: &elmdb_engine::CompiledSchema,
             dbs: &SystemDbs,
             def: &IndexDef,
@@ -1107,7 +1073,7 @@ fn batch_c_build_chunk_propagates_map_full_and_io_without_poisoning_build_state(
         }
         fn rebuild_index(
             &self,
-            _txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>,
+            _txn: &mut <SimKvStore as KvStore>::RwTxn,
             _schema: &elmdb_engine::CompiledSchema,
             _dbs: &SystemDbs,
             _def: &IndexDef,
@@ -1130,21 +1096,12 @@ fn batch_c_build_chunk_propagates_map_full_and_io_without_poisoning_build_state(
     {
         let mode = Arc::new(AtomicU8::new(2));
         let store = SimKvStore::default();
-        let vfs = SimVfs::default();
         let clock = SimClock::new(1000);
         let reg = Arc::new(
             ProjectionRegistry::new(BuildPolicy::DeferredWatermark)
                 .with_external(Arc::new(FlakyExternal { mode: Arc::clone(&mode) })),
         );
-        let (engine, _) = Engine::open_with_projections(
-            store,
-            vfs,
-            clock,
-            "/sim/flaky_io_build",
-            DurabilityMode::Strict,
-            Arc::clone(&reg) as _,
-        )
-        .unwrap();
+        let engine = Engine::open_with_projections(store, clock, Arc::clone(&reg) as _).unwrap();
 
         let mut base = RawSchema::default();
         let mut fields = BTreeMap::new();
@@ -1188,15 +1145,9 @@ fn batch_c_build_chunk_propagates_map_full_and_io_without_poisoning_build_state(
             statuses[0].state
         );
 
-        // MapFull propagates to `retry_on_map_full()`, auto-grows `map_size`, and reaches `BuildState::Ready`!
-        let map_before = engine.gate().map_size();
-        // Verify `grow_map(Some(1))` never shrinks and `grow_map(None)` doubles cleanly.
-        assert_eq!(engine.gate().grow_map(Some(1)).unwrap(), map_before);
-        let doubled = engine.gate().grow_map(None).unwrap();
-        assert_eq!(doubled, map_before * 2);
-        mode.store(1, Ordering::SeqCst);
+        // Once transient error clears, build finishes cleanly as `BuildState::Ready`!
+        mode.store(0, Ordering::SeqCst);
         reg.drain_all_builds(&engine).unwrap();
-        assert!(engine.gate().map_size() > doubled, "MapFull during build chunk must trigger map auto-growth");
         let statuses_after = reg.index_status(&engine).unwrap();
         assert_eq!(statuses_after[0].state, BuildState::Ready);
 
@@ -1242,7 +1193,7 @@ fn batch_d_bm25f_unbounded_top_k_does_not_overflow_or_oom() {
 
     let (txn, schema) = engine.begin_read_pinned().unwrap();
     let fts_idx = schema.indexes.iter().find(|i| matches!(i.kind, IndexKind::Text { .. })).unwrap();
-    let db = engine.gate().open_subdb_ro(&txn, &fts_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+    let db = txn.open_subdb_existing(&fts_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
 
     // `top_k = usize::MAX` (produced by `ScoreSpec::Bm25f { top_k: None }` without a limit) must not
     // overflow `top_k + 1` or OOM-abort, and `top_k = 1_000_000_000` must also succeed cleanly.
@@ -1308,7 +1259,7 @@ fn phase3_bp128_and_pos_skip_phrase_bmw_exact_equivalence() {
 
     let (txn, schema) = engine.begin_read_pinned().unwrap();
     let fts_idx = schema.indexes.iter().find(|i| matches!(i.kind, IndexKind::Text { .. })).unwrap();
-    let db = engine.gate().open_subdb_ro(&txn, &fts_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+    let db = txn.open_subdb_existing(&fts_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
 
     let phrase = text::analyze_phrase(&["rust".into(), "lmdb".into()], None);
     for (q, req_all, top_k) in
@@ -1356,7 +1307,7 @@ fn phase3_bp128_and_pos_skip_phrase_bmw_exact_equivalence() {
     engine.execute_batch(&extra_ops).unwrap();
     let (txn2, schema2) = engine.begin_read_pinned().unwrap();
     let fts2 = schema2.indexes.iter().find(|i| matches!(i.kind, IndexKind::Text { .. })).unwrap();
-    let db2 = engine.gate().open_subdb_ro(&txn2, &fts2.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+    let db2 = txn2.open_subdb_existing(&fts2.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
     let k_ex300 = elmdb_engine::lookup_ext_id_in_txn(&txn2, &engine.dbs(), "ex300").unwrap().unwrap();
 
     // Phrase `"rust beacon"` must skip buckets lacking `"beacon"` (`BucketEmpty`) and find `k_ex300`!
@@ -1378,7 +1329,7 @@ fn phase3_bp128_and_pos_skip_phrase_bmw_exact_equivalence() {
 fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong() {
     use elmdb_engine::{CompiledSchema, EdgeDelta, EntityDelta, EntityKey, FieldId, IndexDef, SystemDbs};
     use elmdb_projections::ExternalProjection;
-    use elmdb_storage::{GatedWriteTxn, KvRead};
+    use elmdb_storage::KvRead;
     use rustc_hash::FxHashSet;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrd};
 
@@ -1641,7 +1592,7 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
             })
             .unwrap();
         let (txn, _) = engine.begin_read_pinned().unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &u_comp_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = txn.open_subdb_existing(&u_comp_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let err =
             elmdb_projections::value::scan_range_with_ext_ids(&txn, db, None, None, false, None, false).unwrap_err();
         assert_eq!(err.code, ErrorCode::Corrupted);
@@ -1657,7 +1608,7 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
             })
             .unwrap();
         let (txn_ok, _) = engine.begin_read_pinned().unwrap();
-        let db_ok = engine.gate().open_subdb_ro(&txn_ok, &u_comp_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db_ok = txn_ok.open_subdb_existing(&u_comp_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         assert!(elmdb_projections::value::count_range_headers(&txn_ok, db_ok, &[0x01], &[0x02]).unwrap() >= 1);
         let pairs =
             elmdb_projections::value::scan_range_with_ext_ids(&txn_ok, db_ok, None, None, false, None, false).unwrap();
@@ -1707,7 +1658,7 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
     {
         let (txn, schema) = engine.begin_read_pinned().unwrap();
         let fts = schema.indexes.iter().find(|i| i.name == "fts").unwrap();
-        let db = engine.gate().open_subdb_ro(&txn, &fts.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+        let db = txn.open_subdb_existing(&fts.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
         let q = "delta gamma beta alpha";
         let exhaustive = text::search_exhaustive_reference(&txn, db, q, None, 200, false, None).unwrap();
         assert!(exhaustive.len() > 20);
@@ -1779,13 +1730,13 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
         fail_rebuild: bool,
         calls: AtomicUsize,
     }
-    impl ExternalProjection<SimKvStore, SimVfs> for FailingVectorExt {
+    impl ExternalProjection<SimKvStore> for FailingVectorExt {
         fn handles(&self, kind: &IndexKind) -> bool {
             matches!(kind, IndexKind::Vector { .. })
         }
         fn apply_entity_delta(
             &self,
-            _txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>,
+            _txn: &mut <SimKvStore as KvStore>::RwTxn,
             _schema: &CompiledSchema,
             _dbs: &SystemDbs,
             _def: &IndexDef,
@@ -1800,7 +1751,7 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
         }
         fn apply_edge_delta(
             &self,
-            _txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>,
+            _txn: &mut <SimKvStore as KvStore>::RwTxn,
             _schema: &CompiledSchema,
             _dbs: &SystemDbs,
             _def: &IndexDef,
@@ -1811,7 +1762,7 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
         }
         fn on_index_added(
             &self,
-            _txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>,
+            _txn: &mut <SimKvStore as KvStore>::RwTxn,
             _schema: &CompiledSchema,
             _dbs: &SystemDbs,
             _def: &IndexDef,
@@ -1821,7 +1772,7 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
         }
         fn rebuild_index(
             &self,
-            _txn: &mut GatedWriteTxn<'_, SimKvStore, SimVfs>,
+            _txn: &mut <SimKvStore as KvStore>::RwTxn,
             _schema: &CompiledSchema,
             _dbs: &SystemDbs,
             _def: &IndexDef,
@@ -1847,12 +1798,9 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
     let ext = Arc::new(FailingVectorExt { fail_apply: true, fail_rebuild: true, calls: AtomicUsize::new(0) });
     let reg_deg =
         Arc::new(ProjectionRegistry::new(BuildPolicy::DeferredWatermark).with_external(Arc::clone(&ext) as _));
-    let (eng_deg, _) = Engine::open_with_projections(
+    let eng_deg = Engine::open_with_projections(
         SimKvStore::new(SimKvConfig::default()),
-        SimVfs::new(BootId([0x77; 16])),
         SimClock::new(1_700_000_000_000),
-        PathBuf::from("/sim-degraded"),
-        DurabilityMode::Strict,
         Arc::clone(&reg_deg) as _,
     )
     .unwrap();
@@ -1917,7 +1865,7 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
     assert_eq!(reg_deg.rebuild(&eng_deg, Some(bad_idx.id)).unwrap_err().code, ErrorCode::Io);
     assert_eq!(eng_deg.schema().index_by_id(bad_idx.id).unwrap().tree_gen, orig_gen);
     let (ro, _) = eng_deg.begin_read_pinned().unwrap();
-    let db = eng_deg.gate().open_subdb_ro(&ro, &bad_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+    let db = ro.open_subdb_existing(&bad_idx.tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
     assert_eq!(ro.get(db, b"live_sentinel").unwrap().as_deref(), Some(b"intact".as_slice()));
     drop(ro);
 

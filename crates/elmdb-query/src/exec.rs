@@ -21,7 +21,7 @@ use elmdb_projections::{
     value::{self, GuidedAction, ValueDecodeHint, ValueIndexChunkCursor, ValueKeyClass},
 };
 use elmdb_storage::locks::sync::RwLock as SyncRwLock;
-use elmdb_storage::{Clock, DbFlags, KvBytes, KvCursor, KvRead, KvStore, LockScopeId, SubDbHandle, Vfs};
+use elmdb_storage::{Clock, DbFlags, KvBytes, KvCursor, KvRead, KvStore, LockScopeId, SubDbHandle};
 use elmdb_vec::{SearchNearOpts, search_like, search_near};
 use elmdb_wire::{CanonicalValue, ElmdbError, ErrorCode, Result, compare_numeric, value::compare_int_float};
 use levenshtein_automata::{DFA, Distance, LevenshteinAutomatonBuilder, SINK_STATE};
@@ -956,9 +956,9 @@ impl QueryEngine {
     }
 
     /// Executes `plan` on a fresh MVCC snapshot pinned to its matching `CompiledSchema`.
-    pub fn execute<S: KvStore, V: Vfs, C: Clock>(
+    pub fn execute<S: KvStore, C: Clock>(
         &self,
-        engine: &Engine<S, V, C>,
+        engine: &Engine<S, C>,
         plan: &LogicalPlan,
         budgets: ExecBudgets<'_>,
     ) -> Result<QueryOutput> {
@@ -967,9 +967,9 @@ impl QueryEngine {
     }
 
     /// Executes `plan` on a fresh MVCC snapshot under an explicit [`ExecMode`].
-    pub fn execute_with_mode<S: KvStore, V: Vfs, C: Clock>(
+    pub fn execute_with_mode<S: KvStore, C: Clock>(
         &self,
-        engine: &Engine<S, V, C>,
+        engine: &Engine<S, C>,
         plan: &LogicalPlan,
         budgets: ExecBudgets<'_>,
         mode: ExecMode,
@@ -981,9 +981,9 @@ impl QueryEngine {
     }
 
     /// Executes `plan` while recording fine-grained read dependencies into `recorder` (Phase 3b seam!).
-    pub fn execute_tracked<S: KvStore, V: Vfs, C: Clock>(
+    pub fn execute_tracked<S: KvStore, C: Clock>(
         &self,
-        engine: &Engine<S, V, C>,
+        engine: &Engine<S, C>,
         plan: &LogicalPlan,
         budgets: ExecBudgets<'_>,
         recorder: &mut dyn QueryReadRecorder,
@@ -991,10 +991,10 @@ impl QueryEngine {
         engine.with_read_pinned(|txn, schema| self.execute_in_txn(engine, txn, schema, plan, budgets, recorder))
     }
 
-    /// Executes `plan` inside an already-open MVCC `RoTxn` or active `GatedWriteTxn` (RYOW).
-    pub fn execute_in_txn<S: KvStore, V: Vfs, C: Clock, R: KvRead>(
+    /// Executes `plan` inside an already-open MVCC `RoTxn` or active write txn (RYOW).
+    pub fn execute_in_txn<S: KvStore, C: Clock, R: KvRead>(
         &self,
-        engine: &Engine<S, V, C>,
+        engine: &Engine<S, C>,
         txn: &R,
         schema: &CompiledSchema,
         plan: &LogicalPlan,
@@ -1004,11 +1004,11 @@ impl QueryEngine {
         self.execute_in_txn_with_mode(engine, txn, schema, plan, budgets, recorder, ExecMode::Optimized)
     }
 
-    /// Executes `plan` inside an already-open MVCC `RoTxn` or active `GatedWriteTxn` under an explicit [`ExecMode`].
+    /// Executes `plan` inside an already-open MVCC `RoTxn` or active write txn under an explicit [`ExecMode`].
     #[allow(clippy::too_many_arguments)]
-    pub fn execute_in_txn_with_mode<S: KvStore, V: Vfs, C: Clock, R: KvRead>(
+    pub fn execute_in_txn_with_mode<S: KvStore, C: Clock, R: KvRead>(
         &self,
-        engine: &Engine<S, V, C>,
+        engine: &Engine<S, C>,
         txn: &R,
         schema: &CompiledSchema,
         plan: &LogicalPlan,
@@ -6195,6 +6195,7 @@ pub fn hash_canonical_value(val: &CanonicalValue) -> u64 {
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+    use elmdb_storage::KvMut;
 
     #[test]
     fn default_heap_budget_is_64_mib() {
@@ -6314,24 +6315,13 @@ mod budget_tests {
     fn estimate_conjunct_cost_covers_all_filter_variants() {
         use elmdb_engine::{Engine, RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
         use elmdb_projections::{BuildPolicy, ProjectionRegistry};
-        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::{BootId, DurabilityMode};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
         use elmdb_wire::WireOp;
-        use std::path::PathBuf;
 
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x41; 16]));
         let clock = SimClock::new(1_000);
         let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-        let (eng, _) = Engine::open_with_projections(
-            store,
-            vfs,
-            clock,
-            PathBuf::from("/est_cost"),
-            DurabilityMode::Unsafe,
-            Arc::clone(&reg) as _,
-        )
-        .unwrap();
+        let eng = Engine::open_with_projections(store, clock, Arc::clone(&reg) as _).unwrap();
         let mut fields = BTreeMap::new();
         fields.insert("k".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
         fields.insert("u".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
@@ -6488,20 +6478,16 @@ mod budget_tests {
         use crate::graph::{CsrGraph, ExactSum, MAX_GRAPH_ITERATIONS, leiden_communities, ppr_cancellable};
         use elmdb_engine::{Engine, RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
         use elmdb_projections::{BuildPolicy, ProjectionRegistry};
-        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::{BootId, DbFlags, DurabilityMode};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+        use elmdb_storage::{DbFlags, KvMut, KvWrite};
         use elmdb_wire::WireOp;
-        use std::path::PathBuf;
 
         // 1. Two ready indexes of EACH kind on the same field prove `find_ready_{value,trigram,order}_index_cached`
         //    actually selects the `cached_strategy`'s second index rather than falling through to the first!
         let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-        let (eng, _) = Engine::open_with_projections(
+        let eng = Engine::open_with_projections(
             SimKvStore::new(SimKvConfig::default()),
-            SimVfs::new(BootId([0x53; 16])),
             SimClock::new(1_000),
-            PathBuf::from("/stack3_exec_unit"),
-            DurabilityMode::Unsafe,
             Arc::clone(&reg) as _,
         )
         .unwrap();
@@ -6888,7 +6874,7 @@ mod budget_tests {
         assert!(o2.explain.order_pushdown.is_some());
         // Corrupt BOTH `ord_a` and `ord_b` stamps via raw write (no `maint_seq` bump!)
         {
-            let mut w = eng.gate().begin_write().unwrap();
+            let mut w = eng.store().begin_write().unwrap();
             for name in ["ord_a", "ord_b"] {
                 let def = sc.indexes.iter().find(|i| i.name == name).unwrap();
                 let db = w.open_subdb(&def.tree_name(), DbFlags::DEFAULT).unwrap();
@@ -7020,10 +7006,8 @@ mod budget_tests {
     fn order_plan_aux_spillover_fallback_topk_cache_split_and_nested_order() {
         use elmdb_engine::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
         use elmdb_projections::{BuildPolicy, ProjectionRegistry};
-        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::{BootId, DurabilityMode};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
         use elmdb_wire::WireOp;
-        use std::path::PathBuf;
 
         // Verify `OrderPlan::order_index_id()` across all 8 variants.
         let sample_id = IndexId(7);
@@ -7038,12 +7022,9 @@ mod budget_tests {
         assert_eq!(OrderPlan::FullSort.order_index_id(), None);
 
         let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-        let (eng, _) = Engine::open_with_projections(
+        let eng = Engine::open_with_projections(
             SimKvStore::new(SimKvConfig::default()),
-            SimVfs::new(BootId([0x79; 16])),
             SimClock::new(1_000),
-            PathBuf::from("/sim_1d_order_plan"),
-            DurabilityMode::Unsafe,
             Arc::clone(&reg) as _,
         )
         .unwrap();
@@ -7305,8 +7286,7 @@ mod budget_tests {
     fn plan_cache_range_and_compound_overflow_cursor_chosen_index_and_covering_reuse() {
         use elmdb_engine::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
         use elmdb_projections::{BuildPolicy, ProjectionRegistry};
-        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::{BootId, DurabilityMode};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
         use elmdb_wire::WireOp;
 
         let mut fields = BTreeMap::new();
@@ -7355,12 +7335,9 @@ mod budget_tests {
         let raw_schema = RawSchema { types, relations: BTreeMap::new() };
 
         let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-        let (eng, _) = Engine::open_with_projections(
+        let eng = Engine::open_with_projections(
             SimKvStore::new(SimKvConfig::default()),
-            SimVfs::new(BootId([0x82; 16])),
             SimClock::new(1_000),
-            std::path::Path::new("/sim_1d_hardening"),
-            DurabilityMode::Unsafe,
             Arc::clone(&reg) as _,
         )
         .unwrap();
@@ -7677,8 +7654,8 @@ mod budget_tests {
     #[test]
     fn jaccard_cardinality_hint_and_exec_jaccard_and_csr_post_collect_budget() {
         use elmdb_engine::{RawEndpoint, RawField, RawFieldKind, RawRelation, RawSchema, RawType};
-        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::{BootId, DurabilityMode};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+        use elmdb_storage::{KvMut, KvWrite};
         use elmdb_wire::{EntityTarget, WireOp};
 
         let mut fields = BTreeMap::new();
@@ -7704,14 +7681,7 @@ mod budget_tests {
             RawRelation { endpoints: ep, cardinality: Cardinality::ManyToMany, ..Default::default() },
         );
 
-        let (eng, _) = Engine::open(
-            SimKvStore::new(SimKvConfig::default()),
-            SimVfs::new(BootId([0x71; 16])),
-            SimClock::new(1_000),
-            std::path::Path::new("/sim_1c_exec"),
-            DurabilityMode::Unsafe,
-        )
-        .unwrap();
+        let eng = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1_000)).unwrap();
         eng.set_schema(&RawSchema { types, relations }).unwrap();
         let sc = eng.schema();
         let r11 = sc.relation_by_name("r11").unwrap().id;
@@ -7913,14 +7883,7 @@ mod budget_tests {
 
         // Non-ResourceLimit error inside `build_tracked_csr` must NOT retry (kills `e.code == ResourceLimit -> true`).
         let store_corrupt = SimKvStore::new(SimKvConfig::default());
-        let (eng_c, _) = Engine::open(
-            store_corrupt.clone(),
-            SimVfs::new(BootId([0x72; 16])),
-            SimClock::new(1_000),
-            std::path::Path::new("/sim_1c_corrupt_no_retry"),
-            DurabilityMode::Unsafe,
-        )
-        .unwrap();
+        let eng_c = Engine::open(store_corrupt.clone(), SimClock::new(1_000)).unwrap();
         let mut s_c = RawSchema::default();
         s_c.types.insert("N".into(), RawType::default());
         eng_c.set_schema(&s_c).unwrap();
@@ -7929,7 +7892,7 @@ mod budget_tests {
             .unwrap();
         let k_bad = eng_c.get_row("bad").unwrap().unwrap().key;
         {
-            let mut w = eng_c.gate().begin_write().unwrap();
+            let mut w = eng_c.store().begin_write().unwrap();
             w.put(eng_c.dbs().entities, &k_bad.to_ne_bytes(), &[0xFF]).unwrap();
             w.commit().unwrap();
         }
@@ -7959,8 +7922,7 @@ mod budget_tests {
     #[test]
     fn zero_copy_predicate_single_scan_and_all_value_variants() {
         use elmdb_engine::{RawField, RawFieldKind, RawSchema, RawType};
-        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::{BootId, DurabilityMode};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
         use elmdb_wire::WireOp;
 
         let mut fields = BTreeMap::new();
@@ -7986,11 +7948,8 @@ mod budget_tests {
         let raw = RawSchema { types, relations: BTreeMap::new() };
 
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([91; 16]));
         let clock = SimClock::new(10_000);
-        let (eng, _) =
-            Engine::open(store, vfs, clock, std::path::Path::new("/sim-zero-copy-pred"), DurabilityMode::Unsafe)
-                .unwrap();
+        let eng = Engine::open(store, clock).unwrap();
         eng.set_schema(&raw).unwrap();
         let sc = eng.schema();
         let td = sc.type_by_name("Item").unwrap();
@@ -8228,11 +8187,10 @@ mod budget_tests {
         use elmdb_engine::catalog::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
         use elmdb_engine::commit::Engine;
         use elmdb_projections::registry::{BuildPolicy, ProjectionRegistry};
-        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::{BootId, DbFlags, DurabilityMode, KvBytes, KvCursor, KvRead, StorageError, SubDbHandle};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+        use elmdb_storage::{DbFlags, KvBytes, KvCursor, KvRead, StorageError, SubDbHandle};
         use elmdb_wire::WireOp;
         use std::ops::Bound;
-        use std::path::PathBuf;
 
         /// Thin `KvRead` wrapper that enables `count_in` over `SimKvStore` so selectivity-driven
         /// `FilteredValueOrder` planning is directly exercised in `elmdb-query` unit tests.
@@ -8309,12 +8267,9 @@ mod budget_tests {
         }
 
         let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-        let (eng, _) = Engine::open_with_projections(
+        let eng = Engine::open_with_projections(
             SimKvStore::new(SimKvConfig::default()),
-            SimVfs::new(BootId([0x54; 16])),
             SimClock::new(1_000),
-            PathBuf::from("/sim-fvo"),
-            DurabilityMode::Unsafe,
             Arc::clone(&reg) as _,
         )
         .unwrap();
@@ -8435,12 +8390,11 @@ mod budget_tests {
     fn count_type_keys_fast_path_respects_force_unoptimized_records_once_and_sets_explain() {
         use elmdb_engine::catalog::{RawField, RawFieldKind, RawSchema, RawType};
         use elmdb_engine::commit::Engine;
-        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::{BootId, DbFlags, DurabilityMode, KvBytes, KvCursor, KvRead, StorageError, SubDbHandle};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+        use elmdb_storage::{DbFlags, KvBytes, KvCursor, KvRead, StorageError, SubDbHandle};
         use elmdb_wire::{EntityTarget, WireOp};
         use std::cell::Cell;
         use std::ops::Bound;
-        use std::path::PathBuf;
 
         struct SpyCountedRead<'a, R: KvRead> {
             inner: &'a R,
@@ -8534,14 +8488,7 @@ mod budget_tests {
             }
         }
 
-        let (eng, _) = Engine::open(
-            SimKvStore::new(SimKvConfig::default()),
-            SimVfs::new(BootId([0x55; 16])),
-            SimClock::new(1_000),
-            PathBuf::from("/sim-h2"),
-            DurabilityMode::Unsafe,
-        )
-        .unwrap();
+        let eng = Engine::open(SimKvStore::new(SimKvConfig::default()), SimClock::new(1_000)).unwrap();
 
         let mut fields = BTreeMap::new();
         fields.insert("n".into(), RawField { kind: RawFieldKind::Integer, optional: false, nullable: false });
@@ -8777,18 +8724,13 @@ mod budget_tests {
         use elmdb_engine::catalog::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
         use elmdb_engine::commit::Engine;
         use elmdb_projections::registry::{BuildPolicy, ProjectionRegistry};
-        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::{BootId, DurabilityMode};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
         use elmdb_wire::WireOp;
-        use std::path::PathBuf;
 
         let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-        let (eng, _) = Engine::open_with_projections(
+        let eng = Engine::open_with_projections(
             SimKvStore::new(SimKvConfig::default()),
-            SimVfs::new(BootId([0x56; 16])),
             SimClock::new(1_000),
-            PathBuf::from("/sim-m5"),
-            DurabilityMode::Unsafe,
             Arc::clone(&reg) as _,
         )
         .unwrap();
@@ -8876,17 +8818,13 @@ mod budget_tests {
     fn read_header_meta_caches_live_rows_and_skips_caching_trashed_rows() {
         use elmdb_engine::catalog::{RawField, RawFieldKind, RawSchema, RawType};
         use elmdb_engine::commit::Engine;
-        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::{BootId, DurabilityMode};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
         use elmdb_wire::{EntityTarget, WireOp};
         use std::collections::BTreeMap;
-        use std::path::PathBuf;
 
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x7c; 16]));
         let clock = SimClock::new(1_000);
-        let (eng, _) =
-            Engine::open(store, vfs, clock, PathBuf::from("/sim-header-meta-cache"), DurabilityMode::Unsafe).unwrap();
+        let eng = Engine::open(store, clock).unwrap();
         let mut fields = BTreeMap::new();
         fields.insert("title".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
         let mut types = BTreeMap::new();
@@ -8979,20 +8917,13 @@ mod budget_tests {
             RawEndpoint, RawField, RawFieldKind, RawIndex, RawIndexKind, RawRelation, RawSchema, RawType,
         };
         use elmdb_projections::state::{BuildState, write_build_state};
-        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::{BootId, DurabilityMode, KvBytes, KvRead, StorageError, SubDbHandle};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+        use elmdb_storage::{KvBytes, KvRead, StorageError, SubDbHandle};
         use elmdb_wire::{EntityTarget, WireOp};
         use std::sync::Mutex;
 
         let store = SimKvStore::new(SimKvConfig::default());
-        let (eng, _) = Engine::open(
-            store,
-            SimVfs::new(BootId([0x66; 16])),
-            SimClock::new(1_000),
-            std::path::PathBuf::from("/sim-exec-mutants"),
-            DurabilityMode::Unsafe,
-        )
-        .unwrap();
+        let eng = Engine::open(store, SimClock::new(1_000)).unwrap();
 
         let mut raw = RawSchema::default();
         let mut fields = BTreeMap::new();
@@ -9369,20 +9300,13 @@ mod budget_tests {
 
         use elmdb_engine::{Engine, RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
         use elmdb_projections::state::{BuildState, write_build_state};
-        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::{BootId, DbFlags, DurabilityMode};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+        use elmdb_storage::DbFlags;
         use elmdb_wire::WireOp;
 
-        let make_eng = |path: &str, idx_field: &str, rows: &[(&str, &str, &str)]| {
+        let make_eng = |_path: &str, idx_field: &str, rows: &[(&str, &str, &str)]| {
             let store = SimKvStore::new(SimKvConfig::default());
-            let (eng, _) = Engine::open(
-                store,
-                SimVfs::new(BootId([0x88; 16])),
-                SimClock::new(1_000),
-                std::path::PathBuf::from(path),
-                DurabilityMode::Unsafe,
-            )
-            .unwrap();
+            let eng = Engine::open(store, SimClock::new(1_000)).unwrap();
             let mut raw = RawSchema::default();
             let mut fields = BTreeMap::new();
             fields.insert("a".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });

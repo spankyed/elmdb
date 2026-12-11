@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { Database, type DumpReport, type OpenOptions, type Schema } from 'elmdb';
-import type { BuildPolicy, DurabilityMode, EarsDatabase } from '../database.ts';
+import type { BuildPolicy, EarsDatabase } from '../database.ts';
 import { createEarsEngine, type AutoMaintainOptions, type EarsEngine } from '../engine.ts';
 import { toEarsError, type EarsError } from '../errors.ts';
 import type { EarsOperationObserver } from '../observer.ts';
@@ -49,9 +49,6 @@ function createFsCrossProcessWake(dir: string, fallbackPollMs = DEFAULT_FALLBACK
             || filename === 'data'
             || filename === 'lock'
             || String(filename).startsWith('journal-')
-            || filename === 'data.mdb'
-            || filename === 'synced.v2'
-            || String(filename).endsWith('.mdb')
           ) {
             trigger();
           }
@@ -93,25 +90,17 @@ function createFsCrossProcessWake(dir: string, fallbackPollMs = DEFAULT_FALLBACK
   };
 }
 
-/** Options for opening an elmdb v2 database via `@elmdb/ears/database`. */
+/** Options for opening an elmdb v3 database via `@elmdb/ears/database`. */
 export interface DatabaseOptions {
   /** Database directory path (created unless `readOnly` is `true`). */
   readonly path: string;
   /** Schema to apply/evolve on open (omitted keeps stored schema; disallowed with `readOnly`). */
   readonly schema?: Schema;
-  /** Opens existing database files in strict `MDB_RDONLY` read-only mode. */
+  /** Opens existing database files in read-only mode (writes zero files or locks). */
   readonly readOnly?: boolean;
-  /** Durability mode: `'strict'` (default), `'grouped'`, or `'unsafe'` (ephemeral/tests). */
-  readonly durability?: DurabilityMode;
   /** Index build policy: `'deferred'` (default) or `'eager'`. */
   readonly buildPolicy?: BuildPolicy;
-  readonly mapSizeBytes?: number;
-  readonly maxDbs?: number;
-  readonly maxReaders?: number;
-  readonly planCacheCapacity?: number;
   readonly watchTurnSliceMs?: number;
-  /** Periodic background fsync interval in milliseconds for `'grouped'` durability (`0` disables). */
-  readonly groupCommitIntervalMs?: number;
 }
 
 /** Options for opening an `EarsEngine` directly in one call. */
@@ -132,14 +121,8 @@ function toNativeOpenOptions(options: DatabaseOptions): OpenOptions {
   const out: OpenOptions = {};
   if (options.readOnly !== undefined) out.readOnly = options.readOnly;
   if (options.schema !== undefined) out.schema = options.schema;
-  if (options.durability !== undefined) out.durability = options.durability;
   if (options.buildPolicy !== undefined) out.buildPolicy = options.buildPolicy;
-  if (options.mapSizeBytes !== undefined) out.mapSizeBytes = options.mapSizeBytes;
-  if (options.maxDbs !== undefined) out.maxDbs = options.maxDbs;
-  if (options.maxReaders !== undefined) out.maxReaders = options.maxReaders;
-  if (options.planCacheCapacity !== undefined) out.planCacheCapacity = options.planCacheCapacity;
   if (options.watchTurnSliceMs !== undefined) out.watchTurnSliceMs = options.watchTurnSliceMs;
-  if (options.groupCommitIntervalMs !== undefined) out.groupCommitIntervalMs = options.groupCommitIntervalMs;
   const raw = options as unknown as Record<string, unknown>;
   if (typeof raw['unsafeTestFeedCapSegments'] === 'number') {
     (out as unknown as Record<string, unknown>)['unsafeTestFeedCapSegments'] = raw['unsafeTestFeedCapSegments'];
@@ -310,7 +293,6 @@ export function createTemporaryDatabases(): TemporaryDatabases {
       try {
         database = openDatabase({
           ...options,
-          durability: options?.durability ?? 'unsafe',
           buildPolicy: options?.buildPolicy ?? 'eager',
           path: dir,
         });

@@ -32,7 +32,7 @@ const baseSchema = {
 
 function makeTempDb(t, prefix = 'elmdb-hostile-') {
   const dir = mkdtempSync(join(tmpdir(), prefix));
-  const db = Database.open(dir, { schema: baseSchema, durability: 'unsafe', buildPolicy: 'eager' });
+  const db = Database.open(dir, { schema: baseSchema, buildPolicy: 'eager' });
   t.after(() => {
     try { db.close(); } catch { /* may already be closed */ }
     rmSync(dir, { recursive: true, force: true });
@@ -257,7 +257,7 @@ test('fast-check property: arbitrary JSON-like payloads never crash N-API bounda
 test('concurrent close() racing off-thread queryAsync, executeWireBatchAsync, and flushAsync never hangs or crashes', async () => {
   for (let round = 0; round < 6; round += 1) {
     const dir = mkdtempSync(join(tmpdir(), `elmdb-close-race-${round}-`));
-    const db = Database.open(dir, { schema: baseSchema, durability: 'unsafe', buildPolicy: 'eager' });
+    const db = Database.open(dir, { schema: baseSchema, buildPolicy: 'eager' });
     try {
       db.executeWireBatch(buildWireBatch((b) => {
         for (let i = 0; i < 40; i += 1) {

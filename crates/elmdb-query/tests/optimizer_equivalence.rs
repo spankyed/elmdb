@@ -18,8 +18,8 @@ use elmdb_query::{
     Cursor, EdgeDir, ExecBudgets, ExecMode, FilterExpr, FuseMethod, GraphAnalyzeSpec, LogicalNode, LogicalPlan,
     OrderDir, OrderSpec, QueryEngine, QueryResult, ScoreSpec, SourceSpec, TerminalSpec, TraverseSpec,
 };
-use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimRng, SimVfs};
-use elmdb_storage::{BootId, DurabilityMode};
+use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimRng};
+use elmdb_storage::{KvStore, KvWrite};
 use elmdb_wire::{CanonicalValue, EntityTarget, ErrorCode, WireOp};
 
 fn build_oracle_schema(rng: &mut SimRng) -> RawSchema {
@@ -192,7 +192,7 @@ fn gen_title_val(rng: &mut SimRng) -> CanonicalValue {
     }
 }
 
-fn populate_dataset(engine: &Engine<SimKvStore, SimVfs, SimClock>, rng: &mut SimRng) -> Vec<(String, EntityKey)> {
+fn populate_dataset(engine: &Engine<SimKvStore, SimClock>, rng: &mut SimRng) -> Vec<(String, EntityKey)> {
     let n = 25 + rng.gen_range(40);
     let mut ops = Vec::with_capacity(n);
     let mut ext_ids = Vec::with_capacity(n);
@@ -286,7 +286,7 @@ fn populate_dataset(engine: &Engine<SimKvStore, SimVfs, SimClock>, rng: &mut Sim
             } else {
                 BuildState::Failed { code: ErrorCode::Corrupted, message: "simulated".into() }
             };
-            let mut wtx = engine.gate().begin_write().expect("state write");
+            let mut wtx = engine.store().begin_write().expect("state write");
             write_build_state(&mut wtx, &engine.dbs(), idx.id, &bad_state).expect("write bad state");
             wtx.commit().expect("commit bad state");
         }
@@ -445,12 +445,9 @@ fn randomized_optimizer_equivalence_oracle() {
         let mut rng = SimRng::seeded(0xE1ED_0000_0000_0001u64.wrapping_add(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)));
         let raw_schema = build_oracle_schema(&mut rng);
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0xA1; 16]));
         let clock = SimClock::default();
         let registry = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-        let (engine, _) =
-            Engine::open_with_options(store, vfs, clock, "/sim-oracle", DurabilityMode::Unsafe, registry as _, false)
-                .expect("open oracle engine");
+        let engine = Engine::open_with_options(store, clock, registry as _, false).expect("open oracle engine");
         engine.set_schema(&raw_schema).expect("set schema");
         let entities = populate_dataset(&engine, &mut rng);
 
@@ -612,12 +609,9 @@ fn exec_mode_controls_explain_and_score_limit_pushdown() {
     let raw = RawSchema { types, relations: BTreeMap::new() };
 
     let store = SimKvStore::new(SimKvConfig::default());
-    let vfs = SimVfs::new(BootId([0xB2; 16]));
     let clock = SimClock::default();
     let registry = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-    let (engine, _) =
-        Engine::open_with_options(store, vfs, clock, "/sim-exec-mode", DurabilityMode::Unsafe, registry as _, false)
-            .expect("open");
+    let engine = Engine::open_with_options(store, clock, registry as _, false).expect("open");
     engine.set_schema(&raw).expect("set schema");
 
     let mut ops = Vec::new();
@@ -693,12 +687,9 @@ fn phase2_fuzzy_label_dfa_guided_unicode_and_long_equivalence() {
     let raw = RawSchema { types, relations: BTreeMap::new() };
 
     let store = SimKvStore::new(SimKvConfig::default());
-    let vfs = SimVfs::new(BootId([0xC3; 16]));
     let clock = SimClock::default();
     let registry = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-    let (engine, _) =
-        Engine::open_with_options(store, vfs, clock, "/sim-fuzzy-p2", DurabilityMode::Unsafe, registry as _, false)
-            .expect("open");
+    let engine = Engine::open_with_options(store, clock, registry as _, false).expect("open");
     engine.set_schema(&raw).expect("set schema");
 
     let samples: Vec<String> = vec![
@@ -844,12 +835,9 @@ fn phase2_covering_compound_order_csr_cache_ryow_and_bidir_shortest_path() {
     let raw = RawSchema { types, relations };
 
     let store = SimKvStore::new(SimKvConfig::default());
-    let vfs = SimVfs::new(BootId([0xD4; 16]));
     let clock = SimClock::default();
     let registry = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-    let (engine_raw, _) =
-        Engine::open_with_options(store, vfs, clock, "/sim-p2-full", DurabilityMode::Unsafe, registry as _, false)
-            .expect("open");
+    let engine_raw = Engine::open_with_options(store, clock, registry as _, false).expect("open");
     let engine = Arc::new(engine_raw);
     engine.set_schema(&raw).expect("set schema");
 
@@ -1102,12 +1090,9 @@ fn phase2_adversarial_review_regressions() {
     let raw = RawSchema { types, relations: relations.clone() };
 
     let store = SimKvStore::new(SimKvConfig::default());
-    let vfs = SimVfs::new(BootId([0xE5; 16]));
     let clock = SimClock::default();
     let registry = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-    let (engine, _) =
-        Engine::open_with_options(store, vfs, clock, "/sim-p2-adv", DurabilityMode::Unsafe, registry as _, false)
-            .expect("open");
+    let engine = Engine::open_with_options(store, clock, registry as _, false).expect("open");
     // Stage 1C-2a (H11): duplicate-field value indexes (`["a", "a"]`) are now rejected at compile time!
     let mut dup_indexes = indexes;
     dup_indexes.insert(
@@ -1315,12 +1300,9 @@ fn step4_offset_pagination_and_covering_keyset_equivalence() {
     let schema = RawSchema { types, relations: BTreeMap::new() };
 
     let store = SimKvStore::new(SimKvConfig::default());
-    let vfs = SimVfs::new(BootId([0x44; 16]));
     let clock = SimClock::default();
     let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-    let (engine, _) =
-        Engine::open_with_options(store, vfs, clock, "/step4_equiv", DurabilityMode::Unsafe, reg.clone() as _, false)
-            .unwrap();
+    let engine = Engine::open_with_options(store, clock, reg.clone() as _, false).unwrap();
     engine.set_schema(&schema).unwrap();
 
     // Seed 30 docs including:
@@ -1481,18 +1463,8 @@ fn step4_offset_pagination_and_covering_keyset_equivalence() {
             RawIndex { kind: RawIndexKind::Order { field: "title".into(), locale: "en".into(), store_ext_id: false } },
         );
         let store2 = SimKvStore::new(SimKvConfig::default());
-        let vfs2 = SimVfs::new(BootId([0x45; 16]));
         let reg2 = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-        let (eng2, _) = Engine::open_with_options(
-            store2,
-            vfs2,
-            SimClock::default(),
-            "/step4_h1_order_no_ext",
-            DurabilityMode::Unsafe,
-            reg2.clone() as _,
-            false,
-        )
-        .unwrap();
+        let eng2 = Engine::open_with_options(store2, SimClock::default(), reg2.clone() as _, false).unwrap();
         eng2.set_schema(&s2).unwrap();
         eng2.execute_batch(&ops).unwrap();
         assert!(reg2.check(&eng2, None).unwrap().is_ok());
@@ -1579,18 +1551,8 @@ fn step5_covering_include_index_equivalence_and_watch_invalidation() {
 
     let store = SimKvStore::new(SimKvConfig::default());
     let store_handle = store.clone();
-    let vfs = SimVfs::new(BootId([0x55; 16]));
     let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-    let (engine, _) = Engine::open_with_options(
-        store,
-        vfs,
-        SimClock::default(),
-        "/step5_cov_equiv",
-        DurabilityMode::Unsafe,
-        reg.clone() as _,
-        false,
-    )
-    .unwrap();
+    let engine = Engine::open_with_options(store, SimClock::default(), reg.clone() as _, false).unwrap();
     engine.set_schema(&schema).unwrap();
 
     // Seed mixed short (200 B) + median (2 KiB, DeferredWithPreview) + absent-field rows.
@@ -1834,11 +1796,10 @@ fn step5_covering_include_index_equivalence_and_watch_invalidation() {
 
     // 4. Positive corruption test: flipping a byte in a covering index entry MUST be caught by `check()`!
     {
-        use elmdb_storage::{KvCursor, KvRead, KvStore, KvWrite};
+        use elmdb_storage::{KvCursor, KvMut, KvRead, KvStore, KvWrite};
         let cov_def =
             engine.schema().indexes.iter().find(|i| i.name == "by_thread_seq_cov").expect("by_thread_seq_cov").clone();
-        let guard = store_handle.lock_map_read();
-        let mut rw = store_handle.begin_write(guard).unwrap();
+        let mut rw = store_handle.begin_write().unwrap();
         let db = rw.open_subdb(&cov_def.tree_name(), elmdb_storage::DbFlags::DEFAULT).unwrap();
         let first_kv = {
             let mut cur = rw.cursor(db).unwrap();
@@ -1848,7 +1809,7 @@ fn step5_covering_include_index_equivalence_and_watch_invalidation() {
         let last = v.last_mut().expect("non-empty covering val");
         *last ^= 0xFF;
         rw.put(db, &k, &v).unwrap();
-        rw.commit_raw().unwrap();
+        rw.commit().unwrap();
         let corrupt_report = reg.check(&engine, None).unwrap();
         assert!(!corrupt_report.is_ok(), "check() MUST detect a drifted covering value byte-for-byte!");
     }
@@ -1886,18 +1847,8 @@ fn step5_covering_include_index_equivalence_and_watch_invalidation() {
         );
         let mut s_h1 = RawSchema { types: t_h1, relations: BTreeMap::new() };
         let store_h1 = SimKvStore::new(SimKvConfig::default());
-        let vfs_h1 = SimVfs::new(BootId([0x66; 16]));
         let reg_h1 = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
-        let (eng_h1, _) = Engine::open_with_options(
-            store_h1,
-            vfs_h1,
-            SimClock::default(),
-            "/step5_h1_extra",
-            DurabilityMode::Unsafe,
-            reg_h1.clone() as _,
-            false,
-        )
-        .unwrap();
+        let eng_h1 = Engine::open_with_options(store_h1, SimClock::default(), reg_h1.clone() as _, false).unwrap();
         eng_h1.set_schema(&s_h1).unwrap();
         eng_h1
             .execute_batch(&[

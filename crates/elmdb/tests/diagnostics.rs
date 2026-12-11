@@ -12,7 +12,7 @@ mod support;
 use std::sync::Arc;
 
 use elmdb::diagnostics::{Collector, names};
-use elmdb::{CanonicalValue, Database, DurabilityMode, EntityTarget, OpenOptions, Schema, TransactOptions, WireOp};
+use elmdb::{CanonicalValue, Database, EntityTarget, OpenOptions, Schema, TransactOptions, WireOp};
 use serde_json::{Value, json};
 
 struct Heard(Value);
@@ -110,7 +110,7 @@ fn engine_never_installs_collector_and_installed_collector_hears_every_operation
     let elapsed = rebuilds[2].field(names::ELAPSED_US).parse::<u64>().unwrap();
     assert!(elapsed > 0, "full rebuild elapsed_us should be recorded: {}", rebuilds[2].0);
 
-    // Phase 2: Strict mode records `durable` outcome and `MapFull` auto-grow records `growths >= 1`.
+    // Phase 2: `wait_durable: true` records `durable` outcome and hardwood auto-expands with zero growths.
     let dir = tempfile::tempdir().unwrap();
     let schema: Schema = serde_json::from_value(json!({
         "$schema": "https://elmdb.dev/schema/2.json",
@@ -121,14 +121,10 @@ fn engine_never_installs_collector_and_installed_collector_hears_every_operation
         }
     }))
     .unwrap();
-    let db = Database::open(
-        dir.path(),
-        OpenOptions { durability: DurabilityMode::Strict, map_size: Some(512 * 1024), ..Default::default() },
-    )
-    .unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
     db.set_schema(&schema).unwrap();
 
-    // Deterministic incompressible bytes (600 KiB > 512 KiB map) guarantee `MapFull` on every page size.
+    // Deterministic incompressible bytes (600 KiB).
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     let mut incompressible = Vec::with_capacity(600 * 1024);
     for _ in 0..(600 * 1024) {
@@ -145,17 +141,20 @@ fn engine_never_installs_collector_and_installed_collector_hears_every_operation
             external_id: Some("Blob-0000".into()),
             fields: vec![("payload".into(), CanonicalValue::Bytes(incompressible))],
         }];
-        db.execute_batch(&ops).unwrap();
+        db.transact_scoped(TransactOptions { wait_durable: true, ..Default::default() }, || {
+            db.execute_batch(&ops).map(|_| ())
+        })
+        .unwrap();
     });
 
     let taken = strict_collector.take();
     assert_eq!(taken.dropped, 0);
     let heard: Vec<Heard> = taken.spans.iter().map(|s| Heard(serde_json::from_str(s).unwrap())).collect();
-    let writes: Vec<_> = heard.iter().filter(|h| h.name() == names::WRITE).collect();
-    assert_eq!(writes.len(), 1);
-    assert_eq!(writes[0].field("durable"), "true");
-    assert_eq!(writes[0].field(names::OUTCOME), "durable");
+    let txns: Vec<_> = heard.iter().filter(|h| h.name() == names::TRANSACT).collect();
+    assert_eq!(txns.len(), 1);
+    assert_eq!(txns[0].field("durable"), "true");
+    assert_eq!(txns[0].field(names::OUTCOME), "durable");
     // Hardwood auto-expands without fixed-mmap MapFull retries, so `growths` is omitted (0).
-    assert!(writes[0].0.get(names::GROWTHS).is_none(), "hardwood should not record LMDB map growths: {}", writes[0].0);
+    assert!(txns[0].0.get(names::GROWTHS).is_none(), "hardwood should not record LMDB map growths: {}", txns[0].0);
     db.close().unwrap();
 }

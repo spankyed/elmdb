@@ -16,11 +16,10 @@ Repository-wide static checks run in `ci.yml`'s `repo` job and `cargo xtask pre-
 
 - **`cargo xtask check-sync`**: verifies every production lock, condition variable, atomic, and thread-local in the
   engine crates goes through `elmdb-storage::locks` (except the explicit per-file primitive allowlist justified in
-  `xtask/src/main.rs`'s `UNMODELLED`, covering the 9 files with narrow process-global counters/FFI/cancel primitives;
-  adding any unlisted primitive or leaving a stale entry fails the gate).
-- **`cargo xtask check-commits`**: verifies every raw LMDB write-transaction commit (`commit_raw()` / `mdb_txn_commit`)
-  is confined to the single durability choke point (`crates/elmdb-storage/src/durability.rs`), stripping comments,
-  strings, and individual `#[cfg(test)]` items rather than naively truncating files.
+  `xtask/src/main.rs`'s `UNMODELLED`; adding any unlisted primitive or leaving a stale entry fails the gate).
+- **`cargo xtask check-commits`**: verifies non-test Rust code under `crates/` never reintroduces raw `commit_raw()` or
+  `mdb_txn_commit` paths (all v3 writes commit exclusively through `KvWrite::commit` backed by `elmdb-hardwood`),
+  stripping comments, strings, and individual `#[cfg(test)]` items rather than naively truncating files.
 - **`cargo xtask check-napi-vecs`**: verifies `#[napi]` functions in `crates/elmdb-node/src/` never accept bare
   `Vec<T>` parameters (forcing bounded `Unknown<'_>` extraction via `extract_bounded_array`).
 - **`cargo xtask check-model-parity`**: verifies `.github/workflows/ci.yml`, `.github/workflows/models.yml`,
@@ -48,8 +47,8 @@ The core engine, storage durability, projections, vector/rank indexes, query pla
 generic over `KvStore`, `Vfs`, and `Clock` (`crates/elmdb-storage`), so the exact same production code runs against both
 real Hardwood (`crates/elmdb-hardwood`) and the deterministic pure-Rust simulator (`crates/elmdb-sim`):
 
-- `crates/elmdb-sim/tests/dst_durability.rs`: crash/reboot recovery, dual-slot 4 KiB `synced.v2` torn-page replay,
-  Grouped-mode durable-pin freelist-reuse protection, `MapResized` adoption, and fail-stop poisoning on sync failures.
+- `crates/elmdb-hardwood/tests/durability_worker.rs`: coalescing `DurabilityWorker` verification, epoch-scoped
+  watermarks, old-epoch `Lost` vs current-epoch `Durable` settlement, and lazy worker start/shutdown.
 - `crates/elmdb-hardwood/src/kv_store.rs`: real `HardwoodStore` MVCC snapshot isolation, savepoints, integer keys,
   durable wait/recovery invariants, and cross-thread concurrency.
 - `crates/elmdb-engine/tests/oracle_dst.rs`: randomized CRUD, links, nested savepoints, `beforeCommit` hooks, schema
@@ -94,23 +93,19 @@ In default/release builds these compile directly to `parking_lot` and `std::sync
 or `--cfg shuttle`, Loom/Shuttle replace the underlying mutexes, rwlocks, condvars, atomics, and thread-locals (with
 L1–L5 lock-order tracking active even in `--release` model builds).
 
-Five production concurrency models run in CI (`ci.yml` `loom` and `shuttle` jobs) and deep runs (`models.yml`):
+Four production concurrency models run in CI (`ci.yml` `loom` and `shuttle` jobs) and deep runs (`models.yml`):
 
-1. **Lock hierarchy & barriers (`crates/elmdb-storage/src/locks_model.rs` — Loom + Shuttle):** L1–L5 ordering, `MapGate`
-   resize exclusion against `read_arc()`/writers, `DbiPublishGate` dual-lane `read_copy`/`read_txn`/`write` exclusion,
-   and cross-database `LockScopeId` isolation.
-2. **Durability gate (`crates/elmdb-sim/src/durability_model.rs` — Shuttle):** real `DurabilityGate<SimKvStore, SimVfs>`
-   under concurrent Grouped writes, `sync()`, `grow_map()`, automatic reboot meta-page rollback, fail-stop
-   poisoning, and `MapResized`/peer-commit pin retries.
+1. **Lock hierarchy (`crates/elmdb-storage/src/locks_model.rs` — Loom + Shuttle):** L1–L5 ordering,
+   `SchemaEpochLock`, `WriterLock`, `MetaLock`, `MetaRwLock`, and cross-database `LockScopeId` isolation.
+2. **Durability worker (`crates/elmdb-hardwood/src/durability_model.rs` — Shuttle):** real `DurabilityWorker`
+   under concurrent waiter coalescing, cross-epoch `Lost`/watermark isolation, uncommitted future sequence rejection,
+   sync refusals, shutdown races, and callback/backend panic isolation.
 3. **Database close & drain lifecycle (`crates/elmdb/src/lifecycle.rs` & `crates/elmdb/src/db_lifecycle_model.rs` — Loom + Shuttle):**
    real `DbLifecycle<T>` `enter_op()`/`LifecycleGuard`/`close()` `SeqCst` + `Condvar` drain handshake guaranteeing
    `Arc::strong_count == 1` before handle teardown, concurrent `close()` waiter outcome sharing, zero-timeout &
    bounded-yield behavior, and `MarkCloseDone` panic safety.
-4. **Strict leader-follower group-commit queue (`crates/elmdb/src/group_commit.rs` & `crates/elmdb/src/group_commit_model.rs` — Loom + Shuttle):**
-   real `GroupCommitQueue<Req, Res>` verifying zero lost wakeups, non-overlapping leader windows, multi-round
-   linearizability under 5 threads, and leader panic fallback recovery.
-5. **Live-query hub & scheduler (`crates/elmdb-invalidation/src/model.rs` — Shuttle):** real `LiveQueryHub` +
-   `Engine<SimKvStore, SimVfs, SimClock>` + `QueryEngine` verifying zero-false-negative concurrent registration/commit,
+4. **Live-query hub & scheduler (`crates/elmdb-invalidation/src/model.rs` — Shuttle):** real `LiveQueryHub` +
+   `Engine<SimKvStore, SimClock>` + `QueryEngine` verifying zero-false-negative concurrent registration/commit,
    overlapping `rerun_query_watch` `run_id` + 3-clock fencing, and race-free `stop_watches()` / `unregister_watch()`.
 
 ```sh
@@ -119,18 +114,14 @@ RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=3 CARGO_TARGET_DIR=target/loom \
   cargo test -p elmdb-storage --release --lib locks::model
 RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=3 CARGO_TARGET_DIR=target/loom \
   cargo test -p elmdb --release --lib lifecycle::model
-RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=3 CARGO_TARGET_DIR=target/loom \
-  cargo test -p elmdb --release --lib group_commit::model
 
 # Fast PR-tier Shuttle runs (100,000 schedules per case by default)
 RUSTFLAGS="--cfg shuttle" CARGO_TARGET_DIR=target/shuttle \
   cargo test -p elmdb-storage --release --lib locks::model
 RUSTFLAGS="--cfg shuttle" CARGO_TARGET_DIR=target/shuttle \
-  cargo test -p elmdb-sim --release --lib durability_model
+  cargo test -p elmdb-hardwood --release --lib durability::model
 RUSTFLAGS="--cfg shuttle" CARGO_TARGET_DIR=target/shuttle \
   cargo test -p elmdb --release --lib lifecycle::model
-RUSTFLAGS="--cfg shuttle" CARGO_TARGET_DIR=target/shuttle \
-  cargo test -p elmdb --release --lib group_commit::model
 RUSTFLAGS="--cfg shuttle" CARGO_TARGET_DIR=target/shuttle \
   cargo test -p elmdb-invalidation --release --lib model
 ```
@@ -156,7 +147,7 @@ workspace target directory.
   succeed without creating `synced.v2.lock` or `lock.mdb`, block writes with `ErrorCode::ReadOnly`, and fail loudly on a
   disposable-copy mutation that attempts writable sidecar locking.
 - **`scripts/check-negative-controls.py`** (run in `ci.yml`'s `repo` job) applies disposable-copy mutations (such as
-  removing `install_durable_pin` in `crates/elmdb-storage/src/durability.rs`) and proves core safety assertions fail.
+  skipping `wait_durable` in `crates/elmdb-hardwood/src/durability.rs`) and proves core durability assertions fail.
 
 ## Sanitizers (Miri, ASan, UBSan)
 

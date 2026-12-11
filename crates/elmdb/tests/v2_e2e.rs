@@ -7,8 +7,8 @@ use elmdb::protocol::{
     QueryStep, QueryTerminal, RelationDefinition, RelationEndpoint, Schema, TypeDefinition,
 };
 use elmdb::{
-    BackupInto, BuildPolicy, CanonicalValue, CommitReturnFlags, Database, DurabilityMode, EntityTarget, ErrorCode,
-    ExecBudgets, OpenOptions, WatchPolicy, WireOp, encode_batch,
+    BackupInto, BuildPolicy, CanonicalValue, CommitReturnFlags, Database, EntityTarget, ErrorCode, ExecBudgets,
+    OpenOptions, WatchPolicy, WireOp, encode_batch,
 };
 use tempfile::tempdir;
 
@@ -73,11 +73,7 @@ fn full_v2_e2e_lifecycle_queries_watches_hooks_backup_dump_load() {
     let dir = tempdir().unwrap();
     let db = Database::open(
         dir.path(),
-        OpenOptions {
-            durability: DurabilityMode::Strict,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .unwrap();
 
@@ -315,15 +311,9 @@ fn full_v2_e2e_lifecycle_queries_watches_hooks_backup_dump_load() {
 fn review_regressions_lossless_dump_load_backup_sidecar_readonly_and_typed_queries() {
     let tmp = tempdir().unwrap();
     let db_dir = tmp.path().join("main");
-    let db = Database::open(
-        &db_dir,
-        OpenOptions {
-            durability: DurabilityMode::Strict,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let db =
+        Database::open(&db_dir, OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() })
+            .unwrap();
 
     let mut fields = BTreeMap::new();
     fields.insert("slug".into(), FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false });
@@ -536,7 +526,7 @@ fn review_regressions_lossless_dump_load_backup_sidecar_readonly_and_typed_queri
     assert_eq!(l_rep.entities, 5);
 
     let loaded = Database::open(&loaded_dir, OpenOptions { read_only: true, ..Default::default() }).unwrap();
-    assert_eq!(loaded.open_report().status, "clean");
+    assert!(loaded.open_report().restored.is_none());
     assert!(loaded.check(None).unwrap().is_clean());
     let row_a = loaded.get_row("i-a").unwrap().unwrap();
     assert_eq!(row_a.fields.get("raw"), Some(&CanonicalValue::Bytes(vec![0, 1, 2, 255])));
@@ -555,7 +545,7 @@ fn review_regressions_lossless_dump_load_backup_sidecar_readonly_and_typed_queri
     let bak_dir = tmp.path().join("bak");
     db.backup_into(&bak_dir, BackupInto::New).unwrap();
     let bak = Database::open(&bak_dir, OpenOptions { read_only: true, ..Default::default() }).unwrap();
-    assert_eq!(bak.open_report().status, "clean");
+    assert!(bak.open_report().restored.is_none());
     bak.close().unwrap();
 
     // P0-6: Read-only handle reads backup cleanly and refuses writes with ErrorCode::ReadOnly!
@@ -586,15 +576,8 @@ fn transact_nested_savepoints_ryow_counters_hooks_and_dump_load() {
     let tmp = tempdir().unwrap();
     let db_dir = tmp.path().join("txn_db");
     let db = Arc::new(
-        Database::open(
-            &db_dir,
-            OpenOptions {
-                durability: DurabilityMode::Strict,
-                build_policy: BuildPolicy::EagerInSchemaChange,
-                ..Default::default()
-            },
-        )
-        .unwrap(),
+        Database::open(&db_dir, OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() })
+            .unwrap(),
     );
     db.set_schema(&make_schema()).unwrap();
 
@@ -767,15 +750,9 @@ fn transact_nested_savepoints_ryow_counters_hooks_and_dump_load() {
 fn search_highlights_prefix_bm25f_unicode_lists_and_fusion() {
     let tmp = tempdir().unwrap();
     let db_dir = tmp.path().join("hl_db");
-    let db = Database::open(
-        &db_dir,
-        OpenOptions {
-            durability: DurabilityMode::Unsafe,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let db =
+        Database::open(&db_dir, OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() })
+            .unwrap();
 
     let mut fields = BTreeMap::new();
     fields.insert("text".into(), FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false });
@@ -937,15 +914,9 @@ fn review_regressions_atomic_batch_in_transact_lock_guards_noop_seq_cross_proc_a
     types.insert("Ticket".into(), TypeDefinition { fields, indexes, ..Default::default() });
     let schema = Schema { dollar_schema: None, types, relations: BTreeMap::new() };
 
-    let db = Database::open(
-        &db_dir,
-        OpenOptions {
-            durability: DurabilityMode::Strict,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let db =
+        Database::open(&db_dir, OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() })
+            .unwrap();
     db.set_schema(&schema).unwrap();
 
     // P1 #7: Empty no-op batch must NOT return a phantom incremented commit_seq!
@@ -1062,12 +1033,7 @@ fn review_regressions_atomic_batch_in_transact_lock_guards_noop_seq_cross_proc_a
     // and reads committed data, while reads through it inside an active `transact` on `db` are refused.
     let second_handle = Database::open(
         &db_dir,
-        OpenOptions {
-            durability: DurabilityMode::Strict,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            read_only: true,
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, read_only: true, ..Default::default() },
     )
     .expect("second in-process handle opens cleanly on hardwood");
     assert!(second_handle.get_row_resolved("t-ok").unwrap().is_some());
@@ -1129,15 +1095,9 @@ fn child_add_ticket_body_index_helper() {
     let db_dir = std::path::PathBuf::from(std::env::var("ELMDB_TEST_E2E_DIR").expect("ELMDB_TEST_E2E_DIR"));
     let schema2: elmdb::protocol::Schema =
         serde_json::from_str(&std::env::var("ELMDB_TEST_E2E_SCHEMA").expect("ELMDB_TEST_E2E_SCHEMA")).unwrap();
-    let db = Database::open(
-        &db_dir,
-        OpenOptions {
-            durability: DurabilityMode::Strict,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let db =
+        Database::open(&db_dir, OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() })
+            .unwrap();
     db.set_schema(&schema2).unwrap();
     db.close().unwrap();
 }
@@ -1217,15 +1177,9 @@ fn batch1_dump_load_refs_list_refs_archived_fields_timestamps_and_protocol_guard
         },
     );
 
-    let db = Database::open(
-        &db_dir,
-        OpenOptions {
-            durability: DurabilityMode::Strict,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let db =
+        Database::open(&db_dir, OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() })
+            .unwrap();
     db.set_schema(&schema).unwrap();
 
     // Create entities including forward/cyclic required List<Ref>, Restrict/SetNull refs, and a DanglingRef
@@ -1422,12 +1376,7 @@ fn child_batch2_worker() {
         "grow_map" => {
             let db = Database::open(
                 &db_dir,
-                OpenOptions {
-                    durability: DurabilityMode::Strict,
-                    build_policy: BuildPolicy::EagerInSchemaChange,
-                    map_size: Some(256 * 1024),
-                    ..Default::default()
-                },
+                OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
             )
             .unwrap();
             // Deterministic incompressible LCG hex payload so zstd cannot shrink it below 256 KiB on 4 KiB Windows pages.
@@ -1451,18 +1400,13 @@ fn child_batch2_worker() {
                 })
                 .collect();
             db.execute_batch(&ops).unwrap();
-            assert!(db.stats().unwrap().map_size_bytes > 256 * 1024);
             db.close().unwrap();
         }
         "strict_race" => {
             let worker_id = std::env::var("ELMDB_TEST_B2_WORKER").expect("ELMDB_TEST_B2_WORKER");
             let db = Database::open(
                 &db_dir,
-                OpenOptions {
-                    durability: DurabilityMode::Strict,
-                    build_policy: BuildPolicy::EagerInSchemaChange,
-                    ..Default::default()
-                },
+                OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
             )
             .unwrap();
             for i in 0..15 {
@@ -1481,11 +1425,7 @@ fn child_batch2_worker() {
         "schema_bump" => {
             let db = Database::open(
                 &db_dir,
-                OpenOptions {
-                    durability: DurabilityMode::Strict,
-                    build_policy: BuildPolicy::EagerInSchemaChange,
-                    ..Default::default()
-                },
+                OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
             )
             .unwrap();
             let raw = compiled_to_raw_schema(&db.schema().unwrap());
@@ -1574,18 +1514,12 @@ fn batch2_map_growth_cross_proc_resize_sidecar_race_opguard_hooks_and_index_disa
     let growth_dir = tmp.path().join("growth_db");
     let db = Database::open(
         &growth_dir,
-        OpenOptions {
-            durability: DurabilityMode::Strict,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            map_size: Some(256 * 1024),
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .unwrap();
     db.set_schema(&schema).unwrap();
-    assert_eq!(db.stats().unwrap().map_size_bytes, 256 * 1024);
 
-    // Spawn real child process that grows the map well past 256 KiB while parent stays open at 256 KiB!
+    // Spawn real child process that writes a large incompressible batch while parent stays open!
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "child_batch2_worker", "--ignored", "--nocapture"])
         .env("ELMDB_TEST_B2_DIR", &growth_dir)
@@ -1594,15 +1528,12 @@ fn batch2_map_growth_cross_proc_resize_sidecar_race_opguard_hooks_and_index_disa
         .unwrap();
     assert!(status.success(), "child_batch2_worker grow_map failed: {status}");
 
-    // Parent immediately runs `backup_into` BEFORE any other read — MUST transparently adopt `MDB_MAP_RESIZED` (P1-5)!
+    // Parent immediately runs `backup_into` BEFORE any other read!
     let resized_backup = tmp.path().join("resized_backup");
     db.backup_into(&resized_backup, BackupInto::New).unwrap();
-    // Parent also reads AND writes — MUST transparently adopt `MDB_MAP_RESIZED`!
-    assert!(db.get_row_resolved("child-big-39").unwrap().is_some(), "parent read must adopt MDB_MAP_RESIZED");
-    assert!(db.stats().unwrap().map_size_bytes > 256 * 1024);
+    // Parent also reads AND writes seamlessly!
+    assert!(db.get_row_resolved("child-big-39").unwrap().is_some(), "parent read must see child large batch");
 
-    // Now force ANOTHER local `MDB_MAP_FULL` growth inside the parent in one large incompressible batch!
-    let prev_map = db.stats().unwrap().map_size_bytes;
     let parent_big_ops: Vec<WireOp> = (0..64u64)
         .map(|i| {
             // Deterministic LCG hex payload so zstd cannot compress it down to a few bytes.
@@ -1624,7 +1555,6 @@ fn batch2_map_growth_cross_proc_resize_sidecar_race_opguard_hooks_and_index_disa
         })
         .collect();
     db.execute_batch(&parent_big_ops).unwrap();
-    assert!(db.stats().unwrap().map_size_bytes > prev_map, "parent must grow map_size on MDB_MAP_FULL");
     assert!(db.get_row_resolved("parent-big-63").unwrap().is_some());
 
     // -------------------------------------------------------------------------
@@ -1741,15 +1671,9 @@ fn batch2_map_growth_cross_proc_resize_sidecar_race_opguard_hooks_and_index_disa
     //    sidecar never corrupt slots or regress `txnid`!
     // -------------------------------------------------------------------------
     let race_dir = tmp.path().join("sidecar_race_db");
-    let race_db = Database::open(
-        &race_dir,
-        OpenOptions {
-            durability: DurabilityMode::Strict,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let race_db =
+        Database::open(&race_dir, OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() })
+            .unwrap();
     race_db.set_schema(&schema).unwrap();
 
     let mut child1 = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1780,9 +1704,8 @@ fn batch2_map_growth_cross_proc_resize_sidecar_race_opguard_hooks_and_index_disa
     race_db.close().unwrap();
 
     // Reopen MUST recover `Clean` with all 45 entities intact!
-    let verified =
-        Database::open(&race_dir, OpenOptions { durability: DurabilityMode::Strict, ..Default::default() }).unwrap();
-    assert_eq!(verified.open_report().status, "clean");
+    let verified = Database::open(&race_dir, OpenOptions::default()).unwrap();
+    assert!(verified.open_report().restored.is_none());
     for prefix in ["race-parent", "race-1", "race-2"] {
         for i in 0..15 {
             assert!(verified.get_row_resolved(&format!("{prefix}-{i}")).unwrap().is_some());
@@ -1797,7 +1720,7 @@ fn batch2_map_growth_cross_proc_resize_sidecar_race_opguard_hooks_and_index_disa
     let close_dir = tmp.path().join("opguard_close_db");
     for iter in 0..20 {
         let handle = Arc::new(
-            Database::open(&close_dir, OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() })
+            Database::open(&close_dir, OpenOptions::default())
                 .unwrap_or_else(|e| panic!("reopen failed on iter {iter}: {e:?}")),
         );
         if iter == 0 {
@@ -1815,9 +1738,8 @@ fn batch2_map_growth_cross_proc_resize_sidecar_race_opguard_hooks_and_index_disa
         barrier.wait();
         handle.close().unwrap();
         // Immediately reopen on the VERY NEXT LINE — `mdb_env_close()` MUST already have finished!
-        let reopened =
-            Database::open(&close_dir, OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() })
-                .unwrap_or_else(|e| panic!("immediate post-close reopen raced on iter {iter}: {e:?}"));
+        let reopened = Database::open(&close_dir, OpenOptions::default())
+            .unwrap_or_else(|e| panic!("immediate post-close reopen raced on iter {iter}: {e:?}"));
         reader.join().unwrap();
         reopened.close().unwrap();
     }
@@ -1828,15 +1750,8 @@ fn batch2_map_growth_cross_proc_resize_sidecar_race_opguard_hooks_and_index_disa
 fn child_batch3_worker() {
     let dir = std::path::PathBuf::from(std::env::var("ELMDB_TEST_B3_DIR").expect("ELMDB_TEST_B3_DIR"));
     let mode = std::env::var("ELMDB_TEST_B3_MODE").unwrap_or_else(|_| "combined".into());
-    let db = Database::open(
-        &dir,
-        OpenOptions {
-            durability: DurabilityMode::Strict,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let db = Database::open(&dir, OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() })
+        .unwrap();
     if mode == "maint_only" {
         // P0-1 review regression: maintenance-only write in child, followed by unrelated local commit in parent!
         db.set_embeddings("emb", "n2", &[vec![1.0, 0.0, 0.0, 0.0]]).unwrap();
@@ -1857,15 +1772,9 @@ fn child_batch3_worker() {
 fn batch3_watch_settlement_xproc_maint_future_ids_trashed_graph_trigram_phrase_and_order_schema() {
     let tmp = tempdir().unwrap();
     let db_dir = tmp.path().join("batch3_db");
-    let db = Database::open(
-        &db_dir,
-        OpenOptions {
-            durability: DurabilityMode::Strict,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let db =
+        Database::open(&db_dir, OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() })
+            .unwrap();
 
     // P2-7: Order index on non-String field (Any / Integer) MUST be rejected with InvalidSchema!
     let mut bad_any_types = BTreeMap::new();
@@ -2586,8 +2495,7 @@ fn batch_b_durability_close_readonly_and_atomic_publish() {
     // 1. Create a DB with data in Grouped mode, sync, and verify hardwood stores `data` with no
     //    LMDB `synced.v2` sidecars, while a corrupted `data` header fails closed and restoring it recovers clean.
     {
-        let db =
-            Database::open(&db_dir, OpenOptions { durability: DurabilityMode::Grouped, ..Default::default() }).unwrap();
+        let db = Database::open(&db_dir, OpenOptions::default()).unwrap();
         db.set_schema(&make_schema()).unwrap();
         db.execute_batch(&[WireOp::Create {
             type_name: "note".into(),
@@ -2605,30 +2513,28 @@ fn batch_b_durability_close_readonly_and_atomic_publish() {
     let saved_data = std::fs::read(db_dir.join("data")).unwrap();
     std::fs::write(db_dir.join("data"), b"not-a-hardwood-database-header!!").unwrap();
     {
-        let err = Database::open(&db_dir, OpenOptions { durability: DurabilityMode::Grouped, ..Default::default() })
+        let err = Database::open(&db_dir, OpenOptions::default())
             .err()
             .expect("corrupted hardwood data header must fail closed");
         assert!(matches!(err.code, ErrorCode::Corrupted | ErrorCode::NotADatabase), "got {err:?}");
     }
     std::fs::write(db_dir.join("data"), &saved_data).unwrap();
     {
-        let db =
-            Database::open(&db_dir, OpenOptions { durability: DurabilityMode::Grouped, ..Default::default() }).unwrap();
-        assert_eq!(db.open_report().status, "clean");
+        let db = Database::open(&db_dir, OpenOptions::default()).unwrap();
+        assert!(db.open_report().restored.is_none());
         db.close().unwrap();
     }
 
     // B3: Read-only open works cleanly without creating sidecar or lock files.
     let unsafe_dir = tmp.path().join("unsafe_db");
     {
-        let udb = Database::open(&unsafe_dir, OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() })
-            .unwrap();
+        let udb = Database::open(&unsafe_dir, OpenOptions::default()).unwrap();
         assert!(!unsafe_dir.join("synced.v2.lock").exists());
         udb.close().unwrap();
     }
     {
         let ro = Database::open(&db_dir, OpenOptions { read_only: true, ..Default::default() }).unwrap();
-        assert_eq!(ro.open_report().status, "clean");
+        assert!(ro.open_report().restored.is_none());
         assert!(!db_dir.join("synced.v2.lock").exists());
         ro.close().unwrap();
     }
@@ -2689,7 +2595,7 @@ fn batch_b_durability_close_readonly_and_atomic_publish() {
     assert_eq!(loaded.entities, 1);
     {
         let db = Database::open(&load_empty, OpenOptions::default()).unwrap();
-        assert_eq!(db.open_report().status, "clean");
+        assert!(db.open_report().restored.is_none());
         assert!(db.get_row_resolved("n1").unwrap().is_some());
         db.close().unwrap();
     }
@@ -3034,15 +2940,9 @@ fn pr268_batch2_dump_load_three_tier_extra_f64_roundtrip_and_xproc_watch_settle(
     // 1. Items 2.3 & 2.5: Lossless dump/load of active + archived + shadowing extra + large spilled extra
     //    + bit-exact f64 round-trip across entity fields and relation weights.
     let db_dir = tmp.path().join("src_db");
-    let db = Database::open(
-        &db_dir,
-        OpenOptions {
-            durability: DurabilityMode::Grouped,
-            build_policy: BuildPolicy::DeferredWatermark,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let db =
+        Database::open(&db_dir, OpenOptions { build_policy: BuildPolicy::DeferredWatermark, ..Default::default() })
+            .unwrap();
 
     let mut types = BTreeMap::new();
     let mut node_fields = BTreeMap::new();
@@ -3239,9 +3139,7 @@ fn pr268_cross_batch_transact_scoped_and_host_hook_map_full_autogrow() {
     // Use 512 KiB initial map so `size_initial + 8 KiB` (520 KiB) is strictly larger than `map_size`
     // on EVERY page size (4 KiB Linux/Windows/x64-macOS AND 16 KiB arm64-macOS) while fitting easily
     // inside `1024 KiB` after a single 2x grow.
-    let db =
-        Database::open(tmp.path().join("db"), OpenOptions { map_size: Some(512 * 1024), ..OpenOptions::default() })
-            .unwrap();
+    let db = Database::open(tmp.path().join("db"), OpenOptions::default()).unwrap();
     let mut fields = BTreeMap::new();
     fields.insert("body".into(), FieldDefinition { kind: FieldSpec::Bytes, optional: false, nullable: false });
     let mut types = BTreeMap::new();
@@ -3275,12 +3173,11 @@ fn pr268_cross_batch_transact_scoped_and_host_hook_map_full_autogrow() {
     assert_eq!(non_full_err.code, ErrorCode::Cancelled);
     assert_eq!(db.stats().unwrap().map_size_bytes, size_initial);
 
-    // 2. Spoofed `StorageFull("storage map is full ...")` from a host hook (without real MapFull on this DB)
-    //    MUST be downgraded to HookAborted and MUST NOT grow map_size!
+    // 2. Host hook returning `StorageFull` aborts commit and surfaces verbatim without retry.
     let h_spoof = db
         .register_host_before_commit(
             TypeMask::all(),
-            Arc::new(|_| Err(ElmdbError::new(ErrorCode::StorageFull, "storage map is full (spoofed)"))),
+            Arc::new(|_| Err(ElmdbError::new(ErrorCode::StorageFull, "disk full in hook"))),
         )
         .unwrap();
     let spoof_err = db
@@ -3290,8 +3187,7 @@ fn pr268_cross_batch_transact_scoped_and_host_hook_map_full_autogrow() {
             fields: vec![("body".into(), CanonicalValue::Bytes(b"small".to_vec()))],
         }])
         .unwrap_err();
-    assert_eq!(spoof_err.code, ErrorCode::HookAborted);
-    assert_eq!(db.stats().unwrap().map_size_bytes, size_initial);
+    assert_eq!(spoof_err.code, ErrorCode::StorageFull);
     assert!(db.unregister_before_commit(h_spoof));
 
     // 3. Non-MapFull error code from host hook (e.g. AsyncCallbackForbidden) is preserved verbatim.
@@ -3420,10 +3316,8 @@ fn pr268_cross_batch_transact_scoped_and_host_hook_map_full_autogrow() {
     let grp_tmp = tempdir().unwrap();
     let grp_dir = grp_tmp.path().join("grouped_bootstrap");
     {
-        let g1 =
-            Database::open(&grp_dir, OpenOptions { durability: DurabilityMode::Grouped, ..OpenOptions::default() })
-                .unwrap();
-        assert_eq!(g1.open_report().status, "fresh");
+        let g1 = Database::open(&grp_dir, OpenOptions::default()).unwrap();
+        assert!(g1.open_report().restored.is_none());
         g1.set_schema(&s).unwrap();
         g1.execute_batch(&[WireOp::Create {
             type_name: "Blob".into(),
@@ -3433,9 +3327,8 @@ fn pr268_cross_batch_transact_scoped_and_host_hook_map_full_autogrow() {
         .unwrap();
         g1.close().unwrap();
     }
-    let g2 = Database::open(&grp_dir, OpenOptions { durability: DurabilityMode::Grouped, ..OpenOptions::default() })
-        .unwrap();
-    assert_eq!(g2.open_report().status, "clean");
+    let g2 = Database::open(&grp_dir, OpenOptions::default()).unwrap();
+    assert!(g2.open_report().restored.is_none());
     let bak = grp_tmp.path().join("bak");
     g2.backup_into(&bak, BackupInto::New).unwrap();
     g2.close().unwrap();
@@ -3445,7 +3338,7 @@ fn pr268_cross_batch_transact_scoped_and_host_hook_map_full_autogrow() {
 fn pr273_review_list_coercion_close_duration_max_and_purge_grow() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path().join("db");
-    let db = Database::open(&dir, OpenOptions { map_size: Some(512 * 1024), ..OpenOptions::default() }).unwrap();
+    let db = Database::open(&dir, OpenOptions::default()).unwrap();
 
     let schema: Schema = serde_json::from_value(serde_json::json!({
         "types": {
@@ -3757,10 +3650,8 @@ fn strict_group_commit_coalesces_concurrent_writers_with_savepoint_and_hook_isol
         Database::open(
             &db_dir,
             OpenOptions {
-                durability: DurabilityMode::Strict,
                 build_policy: BuildPolicy::EagerInSchemaChange,
                 // Small initial map forces at least one MapFull auto-grow during concurrent coalesced commits!
-                map_size: Some(512 * 1024),
                 ..Default::default()
             },
         )
@@ -4026,15 +3917,9 @@ fn strict_group_commit_coalesces_concurrent_writers_with_savepoint_and_hook_isol
     // Close and reopen to verify every single coalesced commit survived durably!
     db.close().unwrap();
     drop(db);
-    let reopened = Database::open(
-        &db_dir,
-        OpenOptions {
-            durability: DurabilityMode::Strict,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let reopened =
+        Database::open(&db_dir, OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() })
+            .unwrap();
     let total_after_reopen = match reopened.execute_query_spec(&count_spec, ExecBudgets::default()).unwrap().body {
         elmdb::protocol::QueryAnswerBody::Count { count } => count as usize,
         other => panic!("expected Count, got {other:?}"),
@@ -4051,11 +3936,7 @@ fn strict_group_commit_coalesces_concurrent_writers_with_savepoint_and_hook_isol
     let db2 = Arc::new(
         Database::open(
             tmp2.path(),
-            OpenOptions {
-                durability: DurabilityMode::Strict,
-                build_policy: BuildPolicy::EagerInSchemaChange,
-                ..Default::default()
-            },
+            OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
         )
         .unwrap(),
     );
@@ -4159,16 +4040,11 @@ fn stack2_unified_resolve_field_oracle_and_lossless_dump_load_entity_keys_hwm_ar
         other => panic!("expected Float(0.0), got {other:?}"),
     }
 
-    // 2. Legacy v2 LMDB directory is refused with WrongFormat in Unsafe, Strict, Grouped, AND read-only modes!
+    // 2. Legacy v2 LMDB directory is refused with WrongFormat in both read-write and read-only modes!
     let foreign_dir = tempfile::tempdir().unwrap();
     std::fs::write(foreign_dir.path().join("data.mdb"), b"legacy-lmdb-data").unwrap();
-    for (durability, read_only) in [
-        (DurabilityMode::Unsafe, false),
-        (DurabilityMode::Unsafe, true),
-        (DurabilityMode::Strict, false),
-        (DurabilityMode::Grouped, false),
-    ] {
-        let err = Database::open(foreign_dir.path(), OpenOptions { durability, read_only, ..Default::default() })
+    for read_only in [false, true] {
+        let err = Database::open(foreign_dir.path(), OpenOptions { read_only, ..Default::default() })
             .err()
             .expect("legacy v2 LMDB env must be refused");
         assert_eq!(err.code, ErrorCode::WrongFormat);
@@ -4177,8 +4053,7 @@ fn stack2_unified_resolve_field_oracle_and_lossless_dump_load_entity_keys_hwm_ar
     // 3. Three-tier field resolution + 128-byte retired field + archived type per-field `archived: true`
     //    preservation + exact `EntityKey` gap & `SEQ_ENTITY_KEY` HWM preservation in `dump -> load`!
     let dir = tempfile::tempdir().unwrap();
-    let db =
-        Database::open(dir.path(), OpenOptions { durability: DurabilityMode::Grouped, ..Default::default() }).unwrap();
+    let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
 
     let long_fname = "f".repeat(elmdb_engine::MAX_DECLARED_NAME_LEN); // 128 bytes -> retired name > 128 bytes!
     let mk_schema = |declare_x: bool, x_is_int: bool, include_arch_type: bool, arch_type_has_b: bool| {
@@ -4378,9 +4253,7 @@ fn stack2_unified_resolve_field_oracle_and_lossless_dump_load_entity_keys_hwm_ar
     // 4. Randomized map-of-maps differential oracle across 60 steps of schema evolution + extra/declared/archived writes:
     //    `db.get_row()`, `db.get_field()`, and `db.query(Rows)` MUST agree 100% on every row and field at every step!
     let oracle_dir = tempfile::tempdir().unwrap();
-    let odb =
-        Database::open(oracle_dir.path(), OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() })
-            .unwrap();
+    let odb = Database::open(oracle_dir.path(), OpenOptions::default()).unwrap();
     let fnames = ["alpha", "beta", "gamma"];
     let mut active_set = [false, false, false];
     let apply_oracle_schema = |db: &Database, active: &[bool; 3]| {
@@ -4483,8 +4356,7 @@ fn stack2_unified_resolve_field_oracle_and_lossless_dump_load_entity_keys_hwm_ar
     // 5. `RelKey` gap + `next_rel_key` HWM preservation + `archived_type_fields`-only dump/load
     //    (no active-type retired fields, ONLY an archived type with an archived field!).
     let rel_dir = tempfile::tempdir().unwrap();
-    let rdb = Database::open(rel_dir.path(), OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() })
-        .unwrap();
+    let rdb = Database::open(rel_dir.path(), OpenOptions::default()).unwrap();
     let mk_rel_schema = |include_ghost: bool, include_ghost_b: bool| {
         let mut types = BTreeMap::new();
         types.insert(
@@ -4614,7 +4486,7 @@ fn stack3_opaque_cursor_pagination_oracle_icu_open_hnsw_and_primary_check_corrup
         IndexDefinition, ProtocolCardinality, ProtocolOnDelete, QueryAnswerBody, QueryScore, QuerySource, QuerySpec,
         QueryStep, QueryTerminal, RelationDefinition, RelationEndpoint,
     };
-    use elmdb_storage::{DbFlags, KvStore, KvWrite};
+    use elmdb_storage::{DbFlags, KvMut, KvStore, KvWrite};
 
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
@@ -5139,10 +5011,10 @@ fn stack3_opaque_cursor_pagination_oracle_icu_open_hnsw_and_primary_check_corrup
     db.close().unwrap();
     {
         let raw_store = elmdb_hardwood::HardwoodKvStore::open(dir.path(), false).unwrap();
-        let mut wtxn = raw_store.begin_write(()).unwrap();
+        let mut wtxn = raw_store.begin_write().unwrap();
         let ord_db = wtxn.open_subdb(&ord_slot, DbFlags::DEFAULT).unwrap();
         wtxn.put(ord_db, &[0x00], &[0xCC; 32]).unwrap();
-        wtxn.commit_raw().unwrap();
+        wtxn.commit().unwrap();
         drop(raw_store);
     }
     // Reopen read-only: status MUST be "rebuilding", check() MUST report not clean, ICU query MUST succeed!
@@ -5261,7 +5133,7 @@ fn stack3_opaque_cursor_pagination_oracle_icu_open_hnsw_and_primary_check_corrup
     //    Primary/system table `check(None)` corruption sensitivity (`ext_id`, `blobs`)!
     {
         let raw_store = elmdb_hardwood::HardwoodKvStore::open(dir.path(), false).unwrap();
-        let mut wtxn = raw_store.begin_write(()).unwrap();
+        let mut wtxn = raw_store.begin_write().unwrap();
         // Inject an orphan TAG_PENDING entry in HNSW sub-DB!
         let emb_db = wtxn.open_subdb(&emb_slot, DbFlags::DEFAULT).unwrap();
         let mut fake_pk = [0u8; 13];
@@ -5276,7 +5148,7 @@ fn stack3_opaque_cursor_pagination_oracle_icu_open_hnsw_and_primary_check_corrup
         wtxn.put(ext_db, b"ghost-ext-id", &999_999u64.to_le_bytes()).unwrap();
         let blobs_db = wtxn.open_subdb("blobs", DbFlags::DEFAULT).unwrap();
         wtxn.put(blobs_db, &[0xFF; 10], b"orphan").unwrap();
-        wtxn.commit_raw().unwrap();
+        wtxn.commit().unwrap();
         drop(raw_store);
     }
     let corrupt_db = Database::open(dir.path(), OpenOptions { read_only: true, ..Default::default() }).unwrap();
@@ -5315,11 +5187,9 @@ fn stack4_group_commit_hook_isolation_proactive_growth_cross_db_write_and_canoni
         "relations": {}
     }))
     .unwrap();
-    let db_a =
-        Database::open(dir_a.path(), OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() }).unwrap();
+    let db_a = Database::open(dir_a.path(), OpenOptions::default()).unwrap();
     db_a.set_schema(&schema_ab).unwrap();
-    let db_b =
-        Database::open(dir_b.path(), OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() }).unwrap();
+    let db_b = Database::open(dir_b.path(), OpenOptions::default()).unwrap();
     db_b.set_schema(&schema_ab).unwrap();
     db_b.execute_batch(&[WireOp::Create {
         type_name: "Item".into(),
@@ -5369,13 +5239,7 @@ fn stack4_group_commit_hook_isolation_proactive_growth_cross_db_write_and_canoni
         "relations": {}
     }))
     .unwrap();
-    let db_gc = Arc::new(
-        Database::open(
-            dir_gc.path(),
-            OpenOptions { durability: DurabilityMode::Strict, map_size: Some(512 * 1024), ..Default::default() },
-        )
-        .unwrap(),
-    );
+    let db_gc = Arc::new(Database::open(dir_gc.path(), OpenOptions::default()).unwrap());
     db_gc.set_schema(&gc_schema).unwrap();
     let hooked_tid = db_gc.schema().unwrap().type_by_name("Hooked").unwrap().id;
     let mut hooked_mask = TypeMask::empty();
@@ -5495,14 +5359,9 @@ fn stack4_group_commit_hook_isolation_proactive_growth_cross_db_write_and_canoni
         "relations": {}
     }))
     .unwrap();
-    let db_pro = Database::open(
-        dir_pro.path(),
-        OpenOptions { durability: DurabilityMode::Strict, map_size: Some(512 * 1024), ..Default::default() },
-    )
-    .unwrap();
+    let db_pro = Database::open(dir_pro.path(), OpenOptions::default()).unwrap();
     db_pro.set_schema(&pro_schema).unwrap();
-    let initial_map = db_pro.stats().unwrap().map_size_bytes;
-    let fill_bytes: Vec<u8> = big_blob[..(initial_map as usize * 3 / 4)].to_vec();
+    let fill_bytes: Vec<u8> = big_blob[..(384 * 1024)].to_vec();
     db_pro
         .execute_batch(&[WireOp::Create {
             type_name: "Chunk".into(),
@@ -5521,7 +5380,7 @@ fn stack4_group_commit_hook_isolation_proactive_growth_cross_db_write_and_canoni
             }),
         })
         .unwrap();
-    let next_bytes: Vec<u8> = big_blob[..(initial_map as usize / 3)].to_vec();
+    let next_bytes: Vec<u8> = big_blob[..(170 * 1024)].to_vec();
     db_pro
         .execute_batch(&[WireOp::Create {
             type_name: "Chunk".into(),
@@ -5529,16 +5388,12 @@ fn stack4_group_commit_hook_isolation_proactive_growth_cross_db_write_and_canoni
             fields: vec![("data".into(), CanonicalValue::Bytes(next_bytes))],
         }])
         .unwrap();
-    assert_eq!(pro_hooks.load(Ordering::SeqCst), 1, "proactive map growth avoids STORAGE_FULL on hook-bearing txn");
-    assert!(db_pro.stats().unwrap().map_size_bytes > initial_map);
+    assert_eq!(pro_hooks.load(Ordering::SeqCst), 1, "large write with hook runs hook once");
     db_pro.close().unwrap();
 
     // 4. ClearHostHooksOnDrop drops closures OUTSIDE `host_hooks` lock (no self-deadlock on close!).
     let dir_drop = tempfile::tempdir().unwrap();
-    let db_drop = Arc::new(
-        Database::open(dir_drop.path(), OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() })
-            .unwrap(),
-    );
+    let db_drop = Arc::new(Database::open(dir_drop.path(), OpenOptions::default()).unwrap());
     struct ReentrantDropGuard {
         db: Arc<Database>,
         dropped: Arc<AtomicUsize>,
@@ -5587,11 +5442,7 @@ fn stack4_group_commit_hook_isolation_proactive_growth_cross_db_write_and_canoni
     .unwrap();
     let db_can = Database::open(
         dir_can.path(),
-        OpenOptions {
-            durability: DurabilityMode::Unsafe,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .unwrap();
     db_can.set_schema(&can_schema).unwrap();
@@ -5701,15 +5552,8 @@ fn v3_option_a_upsert_declare_receipt_last_commit_get_field_and_target_edges() {
             "refs": { "endpoints": [{ "source": "Note", "target": "Note" }], "cardinality": "manyToMany" }
         }
     });
-    let db = Database::open(
-        &dir,
-        OpenOptions {
-            durability: DurabilityMode::Grouped,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let db = Database::open(&dir, OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() })
+        .unwrap();
     let initial_schema: elmdb::protocol::Schema = serde_json::from_value(schema_json).unwrap();
     db.set_schema(&initial_schema).unwrap();
 
@@ -5912,22 +5756,4 @@ fn v3_option_a_upsert_declare_receipt_last_commit_get_field_and_target_edges() {
     assert_eq!(db.declare_schema(&bad_partial).unwrap_err().code, ErrorCode::InvalidSchema);
 
     db.close().unwrap();
-
-    // OpenReport::from_recovery uses recovered commit_seq (NOT raw LMDB txnid).
-    let fake_recovery = elmdb_storage::RecoveryReport {
-        status: elmdb_storage::RecoveryStatus::RebootRolledBack,
-        durable: Some(elmdb_storage::SyncSlot {
-            seq: 1,
-            txnid: 99,
-            boot_id: elmdb_storage::BootId([1u8; 16]),
-            roots_sha256: [0u8; 32],
-            sealed_meta: None,
-        }),
-        observed_txnid: 105,
-        observed_roots_sha256: [0u8; 32],
-        valid_slots: 1,
-    };
-    let rep = elmdb::protocol::OpenReport::from_recovery(&fake_recovery, Some(7));
-    assert_eq!(rep.durable_txnid, Some(99));
-    assert_eq!(rep.restored.as_ref().and_then(|r| r.sequence), Some(7));
 }

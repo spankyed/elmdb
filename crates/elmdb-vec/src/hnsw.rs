@@ -17,9 +17,7 @@ use elmdb_engine::{
     read_packed_row,
 };
 use elmdb_projections::{BuildState, ExternalProjection, IndexMismatch};
-use elmdb_storage::{
-    Clock, DbFlags, GatedWriteTxn, KvBytes, KvCursor, KvMut, KvRead, KvStore, StorageError, SubDbHandle, Vfs,
-};
+use elmdb_storage::{Clock, DbFlags, KvBytes, KvCursor, KvMut, KvRead, KvStore, KvWrite, StorageError, SubDbHandle};
 use elmdb_wire::{ElmdbError, ErrorCode, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -628,8 +626,8 @@ pub fn set_entity_embeddings_in_txn<W: KvMut>(
 
 /// Atomically stores exact F32 embedding chunk(s) for `entity` in `dbs.embeddings` and enqueues them
 /// into `TAG_PENDING` in O(chunks) — zero HNSW graph mutation on the commit critical path!
-pub fn set_entity_embeddings<S: KvStore, V: Vfs, C: Clock>(
-    engine: &Engine<S, V, C>,
+pub fn set_entity_embeddings<S: KvStore, C: Clock>(
+    engine: &Engine<S, C>,
     index_id: IndexId,
     entity: EntityKey,
     chunks: &[Vec<f32>],
@@ -648,8 +646,8 @@ pub fn set_entity_embeddings<S: KvStore, V: Vfs, C: Clock>(
 /// unqualified `"emb"` scoped to the entity's own `TypeId` and `"TypeName.emb"`) inside ONE
 /// write transaction so there is zero TOCTOU race and zero cross-type index ambiguity!
 /// Returns `(index_id, active_slot, backpressure_hint, maint_receipt)` captured atomically in the write txn.
-pub fn set_entity_embeddings_by_ext_id<S: KvStore, V: Vfs, C: Clock>(
-    engine: &Engine<S, V, C>,
+pub fn set_entity_embeddings_by_ext_id<S: KvStore, C: Clock>(
+    engine: &Engine<S, C>,
     index_name: &str,
     ext_id: &str,
     chunks: &[Vec<f32>],
@@ -758,8 +756,8 @@ pub fn set_entity_embeddings_by_ext_id<S: KvStore, V: Vfs, C: Clock>(
 }
 
 /// Removes all embeddings for `entity` in `index_id` cleanly (both primary and derived).
-pub fn delete_entity_embeddings<S: KvStore, V: Vfs, C: Clock>(
-    engine: &Engine<S, V, C>,
+pub fn delete_entity_embeddings<S: KvStore, C: Clock>(
+    engine: &Engine<S, C>,
     index_id: IndexId,
     entity: EntityKey,
 ) -> Result<()> {
@@ -823,8 +821,8 @@ fn remove_single_chunk<W: KvMut>(
     Ok(())
 }
 
-fn remove_all_chunks_for_entity<S: KvStore, V: Vfs>(
-    txn: &mut GatedWriteTxn<'_, S, V>,
+fn remove_all_chunks_for_entity<W: KvMut>(
+    txn: &mut W,
     dbs: &SystemDbs,
     db: SubDbHandle,
     def: &IndexDef,
@@ -866,8 +864,8 @@ fn remove_all_chunks_for_entity<S: KvStore, V: Vfs>(
 }
 
 /// Re-enqueues preserved primary embeddings for a restored entity back into `TAG_LIVE_MAP` + `TAG_PENDING`.
-fn restore_chunks_for_entity<S: KvStore, V: Vfs>(
-    txn: &mut GatedWriteTxn<'_, S, V>,
+fn restore_chunks_for_entity<W: KvMut>(
+    txn: &mut W,
     dbs: &SystemDbs,
     db: SubDbHandle,
     def: &IndexDef,
@@ -1469,8 +1467,8 @@ pub struct DrainResult {
 /// into the HNSW graph in **one strictly bounded commit** so interactive writes are never starved.
 /// Does NOT synchronously run full-index compaction inside this commit; inspect `needs_compaction`
 /// or call `compact_now` / `flush` separately!
-pub fn drain_pending_batch<S: KvStore, V: Vfs, C: Clock>(
-    engine: &Engine<S, V, C>,
+pub fn drain_pending_batch<S: KvStore, C: Clock>(
+    engine: &Engine<S, C>,
     index_id: IndexId,
     batch_size: usize,
 ) -> Result<DrainResult> {
@@ -1479,8 +1477,8 @@ pub fn drain_pending_batch<S: KvStore, V: Vfs, C: Clock>(
 
 /// Like `drain_pending_batch`, also returning `Some(maint_receipt)` whenever a
 /// maintenance write actually committed (returning `None` without bumping `maint_seq` on 0-work races!).
-pub fn drain_pending_batch_with_receipt<S: KvStore, V: Vfs, C: Clock>(
-    engine: &Engine<S, V, C>,
+pub fn drain_pending_batch_with_receipt<S: KvStore, C: Clock>(
+    engine: &Engine<S, C>,
     index_id: IndexId,
     batch_size: usize,
 ) -> Result<(DrainResult, Option<MaintReceipt>)> {
@@ -1493,7 +1491,7 @@ pub fn drain_pending_batch_with_receipt<S: KvStore, V: Vfs, C: Clock>(
         if !matches!(def.kind, IndexKind::Vector { .. }) {
             return Err(ElmdbError::new(ErrorCode::InvalidArgument, "index is not a Vector index"));
         }
-        let Some(db) = engine.gate().open_subdb_ro(&ro, &def.tree_name(), DbFlags::DEFAULT)? else {
+        let Some(db) = ro.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)? else {
             return Ok((DrainResult { processed: 0, needs_compaction: false }, None));
         };
         let meta = load_meta_or_init(&ro, db, def)?;
@@ -1599,7 +1597,7 @@ pub fn drain_pending_in_txn<W: KvMut>(
 
 /// Drains ALL pending vectors in bounded `DEFAULT_DRAIN_BATCH` commits and compacts via ping-pong
 /// slot swap if the tombstone ratio exceeds 25% (> 1,024 total nodes) — including delete-only workloads!
-pub fn flush<S: KvStore, V: Vfs, C: Clock>(engine: &Engine<S, V, C>, index_id: IndexId) -> Result<usize> {
+pub fn flush<S: KvStore, C: Clock>(engine: &Engine<S, C>, index_id: IndexId) -> Result<usize> {
     let mut total = 0usize;
     let should_compact = loop {
         let res = drain_pending_batch(engine, index_id, DEFAULT_DRAIN_BATCH)?;
@@ -1617,13 +1615,13 @@ pub fn flush<S: KvStore, V: Vfs, C: Clock>(engine: &Engine<S, V, C>, index_id: I
 /// Ping-pong compacts a vector index into a fresh staging `SubDbSlot` drawn from `SubDbPool`,
 /// rebuilding only live vectors (dropping all tombstoned `dead_nodes` and reclaiming `NodeId`s!),
 /// atomically swapping the active slot in `meta`, and truncating the retired slot in O(1)!
-pub fn compact_now<S: KvStore, V: Vfs, C: Clock>(engine: &Engine<S, V, C>, index_id: IndexId) -> Result<VectorStats> {
+pub fn compact_now<S: KvStore, C: Clock>(engine: &Engine<S, C>, index_id: IndexId) -> Result<VectorStats> {
     Ok(compact_now_with_receipt(engine, index_id)?.0)
 }
 
 /// Like `compact_now`, also returning the atomic `MaintReceipt` captured inside the slot-swap txn.
-pub fn compact_now_with_receipt<S: KvStore, V: Vfs, C: Clock>(
-    engine: &Engine<S, V, C>,
+pub fn compact_now_with_receipt<S: KvStore, C: Clock>(
+    engine: &Engine<S, C>,
     index_id: IndexId,
 ) -> Result<(VectorStats, MaintReceipt)> {
     engine.swap_index_tree(index_id, |txn, schema, dbs, old_db, staging_db| {
@@ -1704,12 +1702,12 @@ pub fn vector_health_in_txn<R: KvRead>(txn: &R, db: SubDbHandle, def: &IndexDef)
 }
 
 /// Returns current live/dead/pending statistics for a vector index.
-pub fn stats<S: KvStore, V: Vfs, C: Clock>(engine: &Engine<S, V, C>, index_id: IndexId) -> Result<VectorStats> {
+pub fn stats<S: KvStore, C: Clock>(engine: &Engine<S, C>, index_id: IndexId) -> Result<VectorStats> {
     let (txn, schema) = engine.begin_read_pinned()?;
     let def = schema
         .index_by_id(index_id)
         .ok_or_else(|| ElmdbError::new(ErrorCode::UnknownIndex, format!("unknown index id {}", index_id.0)))?;
-    let Some(db) = engine.gate().open_subdb_ro(&txn, &def.tree_name(), DbFlags::DEFAULT)? else {
+    let Some(db) = txn.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)? else {
         let IndexKind::Vector { dims, quantization, .. } = &def.kind else {
             return Err(ElmdbError::new(ErrorCode::InvalidArgument, "index is not a Vector index"));
         };
@@ -2095,14 +2093,14 @@ impl KvMut for MemHnswTxn {
     }
 }
 
-impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
+impl<S: KvStore> ExternalProjection<S> for VectorProjection {
     fn handles(&self, kind: &IndexKind) -> bool {
         matches!(kind, IndexKind::Vector { .. })
     }
 
     fn apply_entity_delta(
         &self,
-        txn: &mut GatedWriteTxn<'_, S, V>,
+        txn: &mut S::RwTxn,
         _schema: &CompiledSchema,
         dbs: &SystemDbs,
         def: &IndexDef,
@@ -2142,7 +2140,7 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
 
     fn apply_edge_delta(
         &self,
-        _txn: &mut GatedWriteTxn<'_, S, V>,
+        _txn: &mut S::RwTxn,
         _schema: &CompiledSchema,
         _dbs: &SystemDbs,
         _def: &IndexDef,
@@ -2154,7 +2152,7 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
 
     fn on_index_added(
         &self,
-        txn: &mut GatedWriteTxn<'_, S, V>,
+        txn: &mut S::RwTxn,
         _schema: &CompiledSchema,
         _dbs: &SystemDbs,
         def: &IndexDef,
@@ -2167,7 +2165,7 @@ impl<S: KvStore, V: Vfs> ExternalProjection<S, V> for VectorProjection {
 
     fn rebuild_index(
         &self,
-        txn: &mut GatedWriteTxn<'_, S, V>,
+        txn: &mut S::RwTxn,
         _schema: &CompiledSchema,
         dbs: &SystemDbs,
         def: &IndexDef,
@@ -2724,9 +2722,7 @@ fn compute_filtered_ann_params(
 #[cfg(test)]
 mod phase3_hnsw_unit_tests {
     use super::*;
-    use elmdb_sim::{SimKvConfig, SimKvStore, SimVfs};
-    use elmdb_storage::{BootId, DurabilityGate, DurabilityMode};
-    use std::path::Path;
+    use elmdb_sim::{SimKvConfig, SimKvStore};
 
     #[test]
     fn peek_node_entity_and_should_exact_scan_boundaries() {
@@ -2787,10 +2783,7 @@ mod phase3_hnsw_unit_tests {
         // 2. Multi-chunk entity tie-breaking (`best_chunk_per_entity = true`) AND `best_chunk_per_entity = false`
         //    with `results.len() > ef` (kills lines 1103 & 1125)!
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x44; 16]));
-        let (gate, _) =
-            DurabilityGate::open(store, vfs, Path::new("/multi_chunk_beam"), DurabilityMode::Unsafe).unwrap();
-        let mut rw = gate.begin_write().unwrap();
+        let mut rw = store.begin_write().unwrap();
         let db = rw.open_subdb("vec_mc", DbFlags::DEFAULT).unwrap();
 
         // Entity 10 has 3 chunks: chunk 2 (dist ~ 0.0, entry), chunk 1 (dist ~ 0.0, better tie!), chunk 0 (dist = 0.2, worse).
@@ -2815,7 +2808,7 @@ mod phase3_hnsw_unit_tests {
         }
         rw.commit().unwrap();
 
-        let ro = gate.begin_read().unwrap();
+        let ro = store.begin_read().unwrap();
         let q = PreparedQuery::new(&[1.0, 0.0, 0.0, 0.0]);
         // `best_chunk_per_entity = true`:
         // - Starting from node 0 (chunk 2, dist 0.0) visits node 1 (chunk 1, dist 0.0) -> picks smaller chunk 1!
@@ -2837,7 +2830,7 @@ mod phase3_hnsw_unit_tests {
 
         // 3. 45-node HNSW insert verifies layer-0 degree cap `<= HNSW_M0 (32)` (and `> HNSW_M`, killing `l == 0 -> !=`),
         //    upper-layer degree cap `<= HNSW_M (16)`, and greedy upper-layer descent (`greedy_search_layer` `<` vs `>`)!
-        let mut rw2 = gate.begin_write().unwrap();
+        let mut rw2 = store.begin_write().unwrap();
         let db2 = rw2.open_subdb("vec_deg", DbFlags::DEFAULT).unwrap();
         let mut meta = HnswMeta::new(4, Quantization::Sq8, 12345);
         for i in 1..=45u64 {
@@ -2849,7 +2842,7 @@ mod phase3_hnsw_unit_tests {
         }
         rw2.commit().unwrap();
         assert!(meta.max_level >= 1, "45 nodes must create at least one upper HNSW layer");
-        let ro2 = gate.begin_read().unwrap();
+        let ro2 = store.begin_read().unwrap();
         let mut max_l0_deg = 0usize;
         for nid in 0..meta.next_node_id {
             let n = load_node(&ro2, db2, nid, 4).unwrap();
@@ -2888,9 +2881,7 @@ mod phase3_hnsw_unit_tests {
     #[test]
     fn acorn_two_hop_bridges_through_filtered_neighbor_when_beam_is_full() {
         let store = SimKvStore::new(SimKvConfig::default());
-        let vfs = SimVfs::new(BootId([0x33; 16]));
-        let (gate, _) = DurabilityGate::open(store, vfs, Path::new("/acorn_2hop"), DurabilityMode::Unsafe).unwrap();
-        let mut rw = gate.begin_write().unwrap();
+        let mut rw = store.begin_write().unwrap();
         let db = rw.open_subdb("vec_acorn", DbFlags::DEFAULT).unwrap();
 
         // Graph: entry (id=0, entity=10, dist=0.4, allowed) -> bridge (id=1, entity=20, dist=1.0, NOT allowed)
@@ -2917,7 +2908,7 @@ mod phase3_hnsw_unit_tests {
         }
         rw.commit().unwrap();
 
-        let ro = gate.begin_read().unwrap();
+        let ro = store.begin_read().unwrap();
         let q = PreparedQuery::new(&[1.0, 0.0, 0.0, 0.0]);
         let allowed: FxHashSet<EntityKey> = [EntityKey(10), EntityKey(30)].into_iter().collect();
         let res_1hop = search_layer_beam_filtered(&ro, db, &q, 0, 1, 4096, Some(&allowed), true, false).unwrap();
@@ -2930,23 +2921,19 @@ mod phase3_hnsw_unit_tests {
     fn stack3_apply_delta_source_edit_trash_restore_and_check_index_corruptions() {
         use elmdb_engine::{Engine, RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
         use elmdb_projections::{BuildPolicy, ProjectionRegistry};
-        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
-        use elmdb_storage::{BootId, DbFlags, DurabilityMode, KvRead};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+        use elmdb_storage::{DbFlags, KvRead};
         use elmdb_wire::{CanonicalValue, EntityTarget, WireOp};
         use std::collections::BTreeMap;
-        use std::path::PathBuf;
         use std::sync::Arc;
 
         let make_vec_engine = || {
             let reg = Arc::new(
                 ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange).with_external(Arc::new(VectorProjection)),
             );
-            let (eng, _) = Engine::open_with_projections(
+            let eng = Engine::open_with_projections(
                 SimKvStore::new(SimKvConfig::default()),
-                SimVfs::new(BootId([0x88; 16])),
                 SimClock::new(1_700_000_000_000),
-                PathBuf::from("/sim-hnsw-check"),
-                DurabilityMode::Unsafe,
                 Arc::clone(&reg) as _,
             )
             .unwrap();
@@ -3018,7 +3005,7 @@ mod phase3_hnsw_unit_tests {
                 eng.run_maintenance_write(|txn, sc, dbs| {
                     let def = &sc.indexes[0];
                     let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
-                    <VectorProjection as ExternalProjection<SimKvStore, SimVfs>>::apply_entity_delta(
+                    <VectorProjection as ExternalProjection<SimKvStore>>::apply_entity_delta(
                         &VectorProjection,
                         txn,
                         sc,
@@ -3030,7 +3017,7 @@ mod phase3_hnsw_unit_tests {
                 })
                 .unwrap();
                 let (ro, sc) = eng.begin_read_pinned().unwrap();
-                let db = eng.gate().open_subdb_ro(&ro, &sc.indexes[0].tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
+                let db = ro.open_subdb_existing(&sc.indexes[0].tree_name(), DbFlags::DEFAULT).unwrap().unwrap();
                 let h = vector_health_in_txn(&ro, db, &sc.indexes[0]).unwrap();
                 assert_eq!(h.pending_count, 0, "non-source edit must not re-enqueue drained embedding");
                 assert!(!crate::read_entity_embeddings(&ro, &eng.dbs(), idx_id, k1, 4).unwrap().is_empty());
@@ -3077,13 +3064,8 @@ mod phase3_hnsw_unit_tests {
         }
 
         // 2. Comprehensive `VectorProjection::check_index` corruption sensitivity!
-        type HnswMutateFn<'a> = &'a dyn Fn(
-            &mut elmdb_storage::GatedWriteTxn<'_, SimKvStore, SimVfs>,
-            SubDbHandle,
-            &elmdb_engine::IndexDef,
-            EntityKey,
-            EntityKey,
-        );
+        type HnswMutateFn<'a> =
+            &'a dyn Fn(&mut <SimKvStore as KvStore>::RwTxn, SubDbHandle, &elmdb_engine::IndexDef, EntityKey, EntityKey);
         let check_corrupt = |mutate: HnswMutateFn<'_>| -> Vec<elmdb_projections::IndexMismatch> {
             let (eng, reg, _, k1, k2, _) = make_vec_engine();
             assert!(reg.check(&eng, None).unwrap().is_ok());
@@ -3103,7 +3085,7 @@ mod phase3_hnsw_unit_tests {
             let (ro, sc) = eng.begin_read_pinned().unwrap();
             let mut bad_def = sc.indexes[0].clone();
             assert!(
-                <VectorProjection as ExternalProjection<SimKvStore, SimVfs>>::check_index(
+                <VectorProjection as ExternalProjection<SimKvStore>>::check_index(
                     &VectorProjection,
                     &ro,
                     &sc,
@@ -3122,9 +3104,9 @@ mod phase3_hnsw_unit_tests {
                 include: vec![],
                 preview_field: None,
             };
-            let db = eng.gate().open_subdb_ro(&ro, &sc.indexes[0].tree_name(), DbFlags::DEFAULT).unwrap();
+            let db = ro.open_subdb_existing(&sc.indexes[0].tree_name(), DbFlags::DEFAULT).unwrap();
             assert!(
-                <VectorProjection as ExternalProjection<SimKvStore, SimVfs>>::check_index(
+                <VectorProjection as ExternalProjection<SimKvStore>>::check_index(
                     &VectorProjection,
                     &ro,
                     &sc,
@@ -3363,9 +3345,9 @@ mod phase3_hnsw_unit_tests {
             })
             .unwrap();
             let (ro, sc) = eng.begin_read_pinned().unwrap();
-            let db = eng.gate().open_subdb_ro(&ro, &sc.indexes[0].tree_name(), DbFlags::DEFAULT).unwrap();
+            let db = ro.open_subdb_existing(&sc.indexes[0].tree_name(), DbFlags::DEFAULT).unwrap();
             assert!(
-                <VectorProjection as ExternalProjection<SimKvStore, SimVfs>>::check_index(
+                <VectorProjection as ExternalProjection<SimKvStore>>::check_index(
                     &VectorProjection,
                     &ro,
                     &sc,
@@ -3527,8 +3509,8 @@ mod phase3_hnsw_unit_tests {
             .unwrap();
             {
                 let (ro, sc) = eng.begin_read_pinned().unwrap();
-                let db = eng.gate().open_subdb_ro(&ro, &sc.indexes[0].tree_name(), DbFlags::DEFAULT).unwrap();
-                let ok_mismatches = <VectorProjection as ExternalProjection<SimKvStore, SimVfs>>::check_index(
+                let db = ro.open_subdb_existing(&sc.indexes[0].tree_name(), DbFlags::DEFAULT).unwrap();
+                let ok_mismatches = <VectorProjection as ExternalProjection<SimKvStore>>::check_index(
                     &VectorProjection,
                     &ro,
                     &sc,
@@ -3554,8 +3536,8 @@ mod phase3_hnsw_unit_tests {
             .unwrap();
             {
                 let (ro, sc) = eng.begin_read_pinned().unwrap();
-                let db = eng.gate().open_subdb_ro(&ro, &sc.indexes[0].tree_name(), DbFlags::DEFAULT).unwrap();
-                let bad_mismatches = <VectorProjection as ExternalProjection<SimKvStore, SimVfs>>::check_index(
+                let db = ro.open_subdb_existing(&sc.indexes[0].tree_name(), DbFlags::DEFAULT).unwrap();
+                let bad_mismatches = <VectorProjection as ExternalProjection<SimKvStore>>::check_index(
                     &VectorProjection,
                     &ro,
                     &sc,
@@ -3582,16 +3564,10 @@ mod phase3_hnsw_unit_tests {
         // 2. Build a small deterministic Layer-0 graph via `DurabilityGate` where `ef = 1` and
         //    entry node 0 (allowed, `d = 0.4`) fills the beam so neither filtered bridge (`d = 1.0 > 0.4`)
         //    enters `candidates` — targets 2 (`d = 0.05`) and 4 (`d = 0.0`) are ONLY reachable via ACORN 2-hop!
-        let (gate, _) = elmdb_storage::DurabilityGate::open(
-            SimKvStore::new(SimKvConfig::default()),
-            SimVfs::new(BootId([0x77; 16])),
-            std::path::PathBuf::from("/sim-acorn-caps"),
-            DurabilityMode::Unsafe,
-        )
-        .unwrap();
-        let mut w = gate.begin_write().unwrap();
+        let store = SimKvStore::new(SimKvConfig::default());
+        let mut w = store.begin_write().unwrap();
         let db = w.open_subdb("acorn_caps", DbFlags::DEFAULT).unwrap();
-        let put_node = |w: &mut elmdb_storage::GatedWriteTxn<'_, SimKvStore, SimVfs>,
+        let put_node = |w: &mut <SimKvStore as KvStore>::RwTxn,
                         db: SubDbHandle,
                         nid: u32,
                         ek: u64,
@@ -3618,7 +3594,7 @@ mod phase3_hnsw_unit_tests {
         put_node(&mut w, db, 4, 4, [1.0, 0.0, 0.0, 0.0], vec![]);
         w.commit().unwrap();
 
-        let ro = gate.begin_read().unwrap();
+        let ro = store.begin_read().unwrap();
         let q = PreparedQuery::new(&[1.0, 0.0, 0.0, 0.0]);
         let mut allowed = FxHashSet::default();
         allowed.insert(EntityKey(100));
@@ -3663,14 +3639,14 @@ mod phase3_hnsw_unit_tests {
         drop(ro);
 
         // For inner `visited.len() >= max_visits` break: bridge 1 has 2 allowed neighbors [2, 4] and `max_visits = 3`.
-        let mut w2 = gate.begin_write().unwrap();
+        let mut w2 = store.begin_write().unwrap();
         let db2 = w2.open_subdb("acorn_caps2", DbFlags::DEFAULT).unwrap();
         put_node(&mut w2, db2, 0, 100, [0.6, 0.8, 0.0, 0.0], vec![1]);
         put_node(&mut w2, db2, 1, 101, [0.0, 1.0, 0.0, 0.0], vec![2, 4]);
         put_node(&mut w2, db2, 2, 2, [0.95, 0.31, 0.0, 0.0], vec![]);
         put_node(&mut w2, db2, 4, 4, [1.0, 0.0, 0.0, 0.0], vec![]);
         w2.commit().unwrap();
-        let ro2 = gate.begin_read().unwrap();
+        let ro2 = store.begin_read().unwrap();
         // visited = {0} -> 1-hop adds 1 (len=2 < 3) -> inner 2-hop adds 2 (len=3 >= 3) -> inner break stops before 4!
         let cap_vis3 =
             search_layer_beam_filtered_with_caps(&ro2, db2, &q, 0, 1, 3, 10, 100, Some(&allowed), true, true).unwrap();
@@ -3715,14 +3691,7 @@ mod phase3_hnsw_unit_tests {
         use std::collections::BTreeMap;
 
         let store = SimKvStore::new(SimKvConfig::default());
-        let (eng, _) = Engine::open(
-            store,
-            SimVfs::new(BootId([0xB1; 16])),
-            elmdb_sim::SimClock::new(1_000),
-            std::path::PathBuf::from("/sim-hnsw-h6"),
-            DurabilityMode::Unsafe,
-        )
-        .unwrap();
+        let eng = Engine::open(store, elmdb_sim::SimClock::new(1_000)).unwrap();
         let raw = RawSchema {
             types: BTreeMap::from([(
                 "Doc".into(),
@@ -3762,14 +3731,7 @@ mod phase3_hnsw_unit_tests {
             eng.with_read_pinned(|ro, schema| {
                 let d = schema.index_by_id(def.id).unwrap();
                 let db = ro.open_subdb_existing(&d.tree_name(), DbFlags::DEFAULT)?;
-                <VectorProjection as ExternalProjection<SimKvStore, SimVfs>>::check_index(
-                    &vproj,
-                    ro,
-                    schema,
-                    &eng.dbs(),
-                    d,
-                    db,
-                )
+                <VectorProjection as ExternalProjection<SimKvStore>>::check_index(&vproj, ro, schema, &eng.dbs(), d, db)
             })
             .unwrap()
         };

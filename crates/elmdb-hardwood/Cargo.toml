@@ -21,5 +21,8 @@ elmdb-sim.workspace = true
 elmdb-wire.workspace = true
 tempfile.workspace = true
 
+[target.'cfg(shuttle)'.dependencies]
+shuttle.workspace = true
+
 [lints]
 workspace = true

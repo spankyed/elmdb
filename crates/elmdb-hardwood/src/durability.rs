@@ -18,7 +18,10 @@
 //!    waiters with [`HardwoodError::Closed`], and joins the worker thread so no background
 //!    `hardwood::Db` handle outlives the store.
 
+#[cfg(shuttle)]
+use shuttle::thread::JoinHandle;
 use std::path::PathBuf;
+#[cfg(not(shuttle))]
 use std::thread::JoinHandle;
 
 use elmdb_storage::locks::sync::{Arc, AtomicU64, Condvar, Mutex, Ordering};
@@ -26,6 +29,28 @@ use hardwood::{Durability, Seq};
 
 use crate::error::HardwoodError;
 use crate::store::HardwoodStore;
+
+/// Storage backend seam for [`DurabilityWorker`] so Shuttle concurrency models exercise the
+/// exact production worker loop against an in-memory mock without filesystem I/O.
+pub(crate) trait DurabilityBackend {
+    fn committed(&self) -> Result<Seq, HardwoodError>;
+    fn durable(&self, seq: Seq) -> Result<Durability, HardwoodError>;
+    fn wait_durable(&self, target: Seq) -> Result<Durability, HardwoodError>;
+}
+
+impl DurabilityBackend for HardwoodStore {
+    fn committed(&self) -> Result<Seq, HardwoodError> {
+        HardwoodStore::committed(self)
+    }
+
+    fn durable(&self, seq: Seq) -> Result<Durability, HardwoodError> {
+        HardwoodStore::durable(self, seq)
+    }
+
+    fn wait_durable(&self, target: Seq) -> Result<Durability, HardwoodError> {
+        HardwoodStore::wait_durable(self, target)
+    }
+}
 
 /// Settled durability outcome returned by [`HardwoodStore::wait_durable_async`] and
 /// [`HardwoodStore::enqueue_wait_durable`].
@@ -165,15 +190,26 @@ pub(crate) struct DurabilityWorker {
 
 impl DurabilityWorker {
     pub(crate) fn spawn(dir: PathBuf, sync_count: Arc<AtomicU64>) -> Result<Self, HardwoodError> {
+        Self::spawn_with_backend(move || HardwoodStore::open_existing(&dir), sync_count)
+    }
+
+    pub(crate) fn spawn_with_backend<B, F>(open: F, sync_count: Arc<AtomicU64>) -> Result<Self, HardwoodError>
+    where
+        B: DurabilityBackend,
+        F: FnOnce() -> Result<B, HardwoodError> + Send + 'static,
+    {
         let shared = Arc::new(WorkerShared {
             state: Mutex::new(WorkerState { waiters: Vec::new(), closing: false, closed: false, terminal_error: None }),
             cv: Condvar::new(),
             sync_count,
         });
         let worker_shared = Arc::clone(&shared);
+        #[cfg(not(shuttle))]
         let thread = std::thread::Builder::new()
             .name("elmdb-hw-durable".to_owned())
-            .spawn(move || run_worker_loop(dir, worker_shared))?;
+            .spawn(move || run_worker_loop(open, worker_shared))?;
+        #[cfg(shuttle)]
+        let thread = shuttle::thread::spawn(move || run_worker_loop(open, worker_shared));
         Ok(Self { shared, thread: Some(thread) })
     }
 
@@ -274,10 +310,14 @@ impl Drop for WorkerExitGuard {
     }
 }
 
-fn run_worker_loop(dir: PathBuf, shared: Arc<WorkerShared>) {
+fn run_worker_loop<B, F>(open: F, shared: Arc<WorkerShared>)
+where
+    B: DurabilityBackend,
+    F: FnOnce() -> Result<B, HardwoodError>,
+{
     let mut exit_guard = WorkerExitGuard { shared: Arc::clone(&shared), clean: false };
 
-    let worker_store = match HardwoodStore::open_existing(&dir) {
+    let worker_store = match open() {
         Ok(store) => store,
         Err(err) => {
             let refusal = clone_refusal(&err);
@@ -392,7 +432,7 @@ fn run_worker_loop(dir: PathBuf, shared: Arc<WorkerShared>) {
                         && matches!(worker_store.durable(head), Ok(Durability::Durable))
                     {
                         Some(head)
-                    } else if matches!(target_outcome, Durability::Durable) && sync_target != Seq::NONE {
+                    } else if matches!(target_outcome, Durability::Durable) {
                         Some(sync_target)
                     } else {
                         None
@@ -572,31 +612,144 @@ mod tests {
         store.close();
 
         // `HardwoodKvStore::durability_worker_sync_count` increments 0 -> 1 -> 2.
+        use elmdb_storage::{KvMut, KvStore, KvWrite};
+
         let dir2 = tempfile::tempdir().unwrap();
         let kv = HardwoodKvStore::open(dir2.path(), false).unwrap();
         assert_eq!(kv.durability_worker_sync_count(), 0);
-        let (gate, _) = elmdb_storage::DurabilityGate::open(
-            kv,
-            elmdb_storage::OsVfs::new(),
-            dir2.path(),
-            elmdb_storage::DurabilityMode::Grouped,
-        )
-        .unwrap();
         for expected in 1..=2u64 {
-            let mut w = gate.begin_write().unwrap();
+            let mut w = kv.begin_write().unwrap();
             let db = w.open_subdb("t", elmdb_storage::DbFlags::DEFAULT).unwrap();
             w.put(db, &expected.to_le_bytes(), b"v").unwrap();
-            let (rec, _) = w.commit_with_sync(false).unwrap();
+            let rec = w.commit().unwrap();
             let seq = crate::u64_to_seq(rec.txnid);
             let (tx, rx) = std::sync::mpsc::channel();
-            gate.store().wait_durable_async(
+            kv.wait_durable_async(
                 seq,
                 Box::new(move |res| {
                     let _ = tx.send(res);
                 }),
             );
             assert!(matches!(rx.recv().unwrap().unwrap(), WaitDurableOutcome::Durable { .. }));
-            assert_eq!(gate.store().durability_worker_sync_count(), expected);
+            assert_eq!(kv.durability_worker_sync_count(), expected);
         }
+        kv.close();
+    }
+
+    #[test]
+    fn isolated_earlier_epoch_waiter_syncs_current_epoch_head() {
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+        struct CrossEpochMock {
+            committed: StdMutex<Seq>,
+            status: StdMutex<std::collections::BTreeMap<Seq, Durability>>,
+            mark_lost_on_sync: StdMutex<Vec<Seq>>,
+            advance_unsynced_on_sync: StdMutex<Option<Seq>>,
+            keep_head_not_yet_on_sync: StdMutex<bool>,
+            synced_targets: StdMutex<Vec<Seq>>,
+        }
+
+        impl DurabilityBackend for StdArc<CrossEpochMock> {
+            fn committed(&self) -> Result<Seq, HardwoodError> {
+                Ok(*self.committed.lock().unwrap())
+            }
+
+            fn durable(&self, seq: Seq) -> Result<Durability, HardwoodError> {
+                if seq == Seq::NONE {
+                    return Ok(Durability::Durable);
+                }
+                Ok(self.status.lock().unwrap().get(&seq).copied().unwrap_or(Durability::NotYet))
+            }
+
+            fn wait_durable(&self, target: Seq) -> Result<Durability, HardwoodError> {
+                self.synced_targets.lock().unwrap().push(target);
+                let head = *self.committed.lock().unwrap();
+                // Reproduces hardwood#370: calling wait_durable(old_epoch) when a newer epoch has
+                // begun unsynced does not sync the epoch boundary and leaves the old commit NotYet.
+                if target.epoch() < head.epoch() {
+                    return Ok(Durability::NotYet);
+                }
+                let lost_list = std::mem::take(&mut *self.mark_lost_on_sync.lock().unwrap());
+                let keep_head_not_yet = *self.keep_head_not_yet_on_sync.lock().unwrap();
+                let mut map = self.status.lock().unwrap();
+                for s in lost_list {
+                    map.insert(s, Durability::Lost);
+                }
+                for (&s, d) in map.iter_mut() {
+                    if *d == Durability::NotYet && s <= target && (!keep_head_not_yet || s < target) {
+                        *d = Durability::Durable;
+                    }
+                }
+                if let Some(next_head) = self.advance_unsynced_on_sync.lock().unwrap().take() {
+                    *self.committed.lock().unwrap() = next_head;
+                    map.entry(next_head).or_insert(Durability::NotYet);
+                }
+                if keep_head_not_yet {
+                    return Ok(Durability::Durable);
+                }
+                Ok(map.get(&target).copied().unwrap_or(Durability::NotYet))
+            }
+        }
+
+        let e1_lost_on_sync = Seq::new(1, 1);
+        let e1_kept = Seq::new(1, 2);
+        let e2_head = Seq::new(2, 1);
+        let e2_s2 = Seq::new(2, 2);
+        let e2_s3 = Seq::new(2, 3);
+        let mut status = std::collections::BTreeMap::new();
+        status.insert(e1_lost_on_sync, Durability::NotYet);
+        status.insert(e1_kept, Durability::NotYet);
+        status.insert(e2_head, Durability::NotYet);
+
+        let mock = StdArc::new(CrossEpochMock {
+            committed: StdMutex::new(e2_head),
+            status: StdMutex::new(status),
+            mark_lost_on_sync: StdMutex::new(vec![e1_lost_on_sync]),
+            advance_unsynced_on_sync: StdMutex::new(None),
+            keep_head_not_yet_on_sync: StdMutex::new(false),
+            synced_targets: StdMutex::new(Vec::new()),
+        });
+        let mock_for_worker = StdArc::clone(&mock);
+        let sync_count = StdArc::new(elmdb_storage::locks::sync::AtomicU64::new(0));
+        let mut worker =
+            DurabilityWorker::spawn_with_backend(move || Ok(mock_for_worker), StdArc::clone(&sync_count)).unwrap();
+
+        // 1a. Enqueue `e1_lost_on_sync` ALONE so the single-waiter batch deterministically syncs
+        //     `e2_head` (not `e1_lost_on_sync`), gets `target_outcome == Durable`, and settles
+        //     `e1_lost_on_sync` as `Lost` (kills `waiter.seq == sync_target` -> `!=` without any race!).
+        let (h_lost, cb_lost) = DurabilityWaitHandle::pair();
+        worker.try_enqueue(e1_lost_on_sync, cb_lost).map_err(|(_, e)| e).unwrap();
+        assert_eq!(h_lost.wait().unwrap(), WaitDurableOutcome::Lost);
+        assert_eq!(*mock.synced_targets.lock().unwrap(), vec![e2_head]);
+
+        // 1b. Now `e1_kept` was covered by that sync and settles with its epoch-scoped watermark.
+        let (h_kept, cb_kept) = DurabilityWaitHandle::pair();
+        worker.try_enqueue(e1_kept, cb_kept).map_err(|(_, e)| e).unwrap();
+        assert_eq!(h_kept.wait().unwrap(), WaitDurableOutcome::Durable { durable_seq: e1_kept });
+
+        // 2. Same-epoch waiter `target < head` syncs `target` directly (not `head`), killing
+        //    `target.epoch() < head.epoch()` -> `<=`, and exercises the fallback `proven_head`
+        //    branch (`target_outcome == Durable && sync_target != Seq::NONE`) when `post_head` and
+        //    `head` are still NotYet!
+        {
+            let mut st = mock.status.lock().unwrap();
+            st.insert(e2_s2, Durability::NotYet);
+            st.insert(e2_s3, Durability::NotYet);
+        }
+        *mock.committed.lock().unwrap() = e2_s3;
+        *mock.advance_unsynced_on_sync.lock().unwrap() = Some(Seq::new(2, 4));
+        *mock.keep_head_not_yet_on_sync.lock().unwrap() = true;
+        mock.synced_targets.lock().unwrap().clear();
+
+        let (h_same, cb_same) = DurabilityWaitHandle::pair();
+        worker.try_enqueue(e2_s2, cb_same).map_err(|(_, e)| e).unwrap();
+        assert_eq!(h_same.wait().unwrap(), WaitDurableOutcome::Durable { durable_seq: e2_s2 });
+        assert_eq!(*mock.synced_targets.lock().unwrap(), vec![e2_s2]);
+
+        worker.shutdown();
     }
 }
+
+#[cfg(all(test, shuttle))]
+#[path = "durability_model.rs"]
+mod model;

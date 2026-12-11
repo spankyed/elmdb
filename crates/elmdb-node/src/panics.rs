@@ -253,12 +253,7 @@ mod tests {
     #[test]
     fn a_hold_let_go_closes_its_database_once_the_last_is() {
         let dir = tempfile::tempdir().unwrap();
-        let open = || {
-            elmdb::Database::open(
-                dir.path(),
-                elmdb::OpenOptions { durability: elmdb::DurabilityMode::Unsafe, ..Default::default() },
-            )
-        };
+        let open = || elmdb::Database::open(dir.path(), elmdb::OpenOptions::default());
         let held = Held::new(Arc::new(open().unwrap()));
         let again = held.again();
         assert_eq!(again.dir(), held.dir());

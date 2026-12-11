@@ -36,9 +36,6 @@ export type SortDirection = 'asc' | 'desc';
 /** Multi-signal score fusion method. */
 export type FusionMethod = 'rrf' | 'linear';
 
-/** Durability policy for `openDatabase` / `openEngine`. */
-export type DurabilityMode = 'strict' | 'grouped' | 'unsafe';
-
 /** Index build policy for `openDatabase` / `openEngine`. */
 export type BuildPolicy = 'deferred' | 'eager';
 

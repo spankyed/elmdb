@@ -172,17 +172,7 @@ export const DATABASE_FORMAT = "elmdb/2";
 // @public
 export interface DatabaseOptions {
     readonly buildPolicy?: BuildPolicy;
-    readonly durability?: DurabilityMode;
-    readonly groupCommitIntervalMs?: number;
-    // (undocumented)
-    readonly mapSizeBytes?: number;
-    // (undocumented)
-    readonly maxDbs?: number;
-    // (undocumented)
-    readonly maxReaders?: number;
     readonly path: string;
-    // (undocumented)
-    readonly planCacheCapacity?: number;
     readonly readOnly?: boolean;
     readonly schema?: Schema;
     // (undocumented)
@@ -200,9 +190,6 @@ export interface DegreesOptions {
 }
 
 export { DumpReport }
-
-// @public
-export type DurabilityMode = 'strict' | 'grouped' | 'unsafe';
 
 // @public
 export type DurabilityState = 'durable' | 'not_yet' | 'lost';

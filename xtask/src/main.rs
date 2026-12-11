@@ -25,8 +25,8 @@
 //! - `check-sync`: fails when v2 engine crate code outside `elmdb-storage/src/locks.rs` locks, waits or keeps per-thread
 //!   state through `std` or `parking_lot` directly rather than through `elmdb-storage::locks`, unless the file is listed
 //!   in `UNMODELLED` with its reason; a listed file that no longer does is stale.
-//! - `check-commits`: fails when engine code outside `elmdb-storage` commits a write transaction directly,
-//!   so every commit passes through the `DurabilityGate`.
+//! - `check-commits`: fails when non-test code under `crates/` reintroduces raw `commit_raw` or
+//!   `mdb_txn_commit` paths outside `KvWrite::commit`.
 //! - `mutant-exclusions`: writes `target/mutants.toml`, the configuration a mutation run reads with `--config`, and
 //!   prints its path: `.cargo/mutants.toml` with an `exclude_re` for each `// mutant-skip:` comment in the source, which
 //!   sits above the line it excuses and holds the reason. Nothing it writes is committed, so the comment is the one
@@ -164,7 +164,6 @@ const UNMODELLED: &[(&str, &[&str], &str)] = &[
         &["std::sync::OnceLock"],
         "memoized TypeFieldLookup OnceLock cache derived purely from immutable TypeDef::fields and invalidated via &mut self",
     ),
-    ("elmdb-os/src/lib.rs", &["std::sync::OnceLock"], "memoized OS BootId OnceLock cache"),
     (
         "elmdb-query/src/exec.rs",
         &["std::sync::OnceLock", "std::sync::atomic::AtomicBool", "std::sync::atomic::Ordering"],
@@ -185,11 +184,6 @@ const UNMODELLED: &[(&str, &[&str], &str)] = &[
             "thread_local!",
         ],
         "test-only failpoint harness registry (compiled out in default builds; must stay std so OnceLock stays valid across Loom/Shuttle runs)",
-    ),
-    (
-        "elmdb-storage/src/vfs.rs",
-        &["std::sync::OnceLock"],
-        "OsVfs::boot_id process-global OnceLock<BootId> cache (outside simulated VFS models)",
     ),
 ];
 
@@ -1038,12 +1032,9 @@ fn expand_use_trees(code: &str) -> Vec<String> {
     paths
 }
 
-/// The sole module allowed to call `commit_raw()`, relative to `crates/`.
-const COMMITS: &str = "elmdb-storage/src/durability.rs";
-
-/// Fails on engine code outside `COMMITS` that calls `.commit_raw()` / `::commit_raw`, or invokes
-/// raw `mdb_txn_commit` anywhere under `crates/`:
-/// every write transaction must commit exclusively through `DurabilityGate::commit`.
+/// Fails on any non-test Rust source under `crates/` that reintroduces `.commit_raw()` /
+/// `::commit_raw` or invokes raw `mdb_txn_commit`: all v3 writes commit exclusively through
+/// `KvWrite::commit` backed by `elmdb-hardwood`.
 fn check_commits(root: &Path) -> Result<(), String> {
     let crates_dir = root.join("crates");
     let found = commits_outside(&crates_dir)?;
@@ -1053,13 +1044,11 @@ fn check_commits(root: &Path) -> Result<(), String> {
     }
     let mut msg = String::new();
     if !found.is_empty() {
-        msg += &format!(
-            "these call commit_raw() outside crates/{COMMITS}: {found:?}; commit through DurabilityGate::commit\n"
-        );
+        msg += &format!("these call commit_raw() under crates/: {found:?}; commit through KvWrite::commit\n");
     }
     if !raw_ffi.is_empty() {
         msg += &format!(
-            "these invoke mdb_txn_commit outside approved LMDB internals: {raw_ffi:?}; write commits must go through LmdbRwTxn::commit_raw -> DurabilityGate::commit\n"
+            "these invoke mdb_txn_commit under crates/: {raw_ffi:?}; LMDB is removed, commit through KvWrite::commit\n"
         );
     }
     Err(msg.trim_end().to_owned())
@@ -1217,7 +1206,7 @@ fn strip_cfg_test_items(code: &str) -> String {
     out
 }
 
-/// Lines across `crates/` (tests aside) that invoke `.commit_raw(` or `::commit_raw` outside `COMMITS`.
+/// Lines across `crates/` (tests aside) that invoke `.commit_raw(` or `::commit_raw`.
 fn commits_outside(crates_dir: &Path) -> Result<Vec<String>, String> {
     let mut found = Vec::new();
     let mut pending = vec![crates_dir.to_path_buf()];
@@ -1231,7 +1220,7 @@ fn commits_outside(crates_dir: &Path) -> Result<Vec<String>, String> {
                 }
                 continue;
             }
-            if !relative.ends_with(".rs") || relative.ends_with("tests.rs") || relative == COMMITS {
+            if !relative.ends_with(".rs") || relative.ends_with("tests.rs") {
                 continue;
             }
             let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -2991,16 +2980,13 @@ version = "0.2"
     }
 
     #[test]
-    fn a_commit_outside_the_one_module_is_found_and_one_in_it_or_in_a_test_is_not() {
+    fn commit_raw_in_production_is_found_and_in_tests_is_not() {
         let dir = tempfile::tempdir().unwrap();
-        let storage_src = dir.path().join("crates/elmdb-storage/src");
         let engine_src = dir.path().join("crates/elmdb-engine/src");
-        std::fs::create_dir_all(&storage_src).unwrap();
         std::fs::create_dir_all(engine_src.join("tests")).unwrap();
-        std::fs::write(storage_src.join("durability.rs"), "fn commit(txn: RwTxn) { txn.commit_raw() }\n").unwrap();
         std::fs::write(engine_src.join("tests.rs"), "fn t(txn: RwTxn) { txn.commit_raw().unwrap(); }\n").unwrap();
         std::fs::write(engine_src.join("tests/uses.rs"), "fn t(txn: RwTxn) { txn.commit_raw().unwrap(); }\n").unwrap();
-        let ok = "fn f(txn: GatedWriteTxn) {\n    // txn.commit_raw() is gated\n    let _ = \"txn.commit_raw()\";\n    txn.commit();\n}\n";
+        let ok = "fn f(txn: RwTxn) {\n    // txn.commit_raw() is forbidden\n    let _ = \"txn.commit_raw()\";\n    txn.commit();\n}\n";
         std::fs::write(engine_src.join("commit.rs"), ok).unwrap();
         assert_eq!(super::check_commits(dir.path()), Ok(()));
 
@@ -3014,7 +3000,7 @@ version = "0.2"
             ),
             "{refused}"
         );
-        assert!(refused.contains("crates/elmdb-storage/src/durability.rs"), "{refused}");
+        assert!(refused.contains("KvWrite::commit"), "{refused}");
     }
 
     #[test]
@@ -3099,7 +3085,7 @@ jobs:
         assert!(
             refused.contains("no longer lock")
                 && refused.contains("diagnostics.rs")
-                && refused.contains("elmdb-os/src/lib.rs")
+                && refused.contains("elmdb-engine/src/catalog.rs")
                 && !refused.contains("protocol.rs"),
             "{refused}"
         );

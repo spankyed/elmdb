@@ -146,8 +146,8 @@ describe('@elmdb/ears hostile JS boundary & close-race stress', () => {
     expect(engine.get('i-then')).toBeNull();
   });
 
-  it('rejects sparse 0xffffffff arrays across batch/query wrappers, prototype-spoofed binary views, and forwards groupCommitIntervalMs', () => {
-    const { database } = temps.open({ schema, durability: 'grouped', groupCommitIntervalMs: 50 });
+  it('rejects sparse 0xffffffff arrays across batch/query wrappers and prototype-spoofed binary views', () => {
+    const { database } = temps.open({ schema });
     const engine = createEarsEngine({ database });
     engine.create('Item', { title: 'seed', score: 1 }, 'id-seed');
 

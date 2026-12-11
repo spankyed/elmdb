@@ -14,7 +14,7 @@ use elmdb::protocol::{
     FieldDefinition, FieldSpec, IndexDefinition, QueryAnswerBody, QueryFilter, QuerySource, QuerySpec, QueryStep,
     QueryTerminal, Row, Schema, TypeDefinition,
 };
-use elmdb::{BuildPolicy, CanonicalValue, Database, DurabilityMode, ExecBudgets, OpenOptions, WireOp};
+use elmdb::{BuildPolicy, CanonicalValue, Database, ExecBudgets, OpenOptions, WireOp};
 use serde_json::{Value as JsonValue, json};
 
 /// How many messages a channel holds: a page is the first 50 of one.
@@ -131,12 +131,7 @@ impl Messages {
         let directory = tempfile::tempdir().unwrap();
         let db = Database::open(
             directory.path(),
-            OpenOptions {
-                durability: DurabilityMode::Unsafe,
-                build_policy: BuildPolicy::EagerInSchemaChange,
-                map_size: Some(256 * 1024 * 1024),
-                ..Default::default()
-            },
+            OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
         )
         .unwrap();
         db.set_schema(&schema).unwrap();

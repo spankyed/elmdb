@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
-use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -21,23 +21,22 @@ use elmdb_engine::{
 };
 use elmdb_hardwood::{
     ChangedEntities, ChangedPosition, CursorAdvanceSpec, Durability, DurabilityCallback, ExternalChangeListener,
-    FeedDeltaEntry, HardwoodDirectReadTxn, HardwoodError, HardwoodKvStore, StoredCursorValue, TREE_META,
-    js_safe_to_seq, seq_to_js_safe, u64_to_seq,
+    FeedDeltaEntry, HardwoodActorWriteTxn, HardwoodDirectReadTxn, HardwoodError, HardwoodKvStore, StoredCursorValue,
+    TREE_META, js_safe_to_seq, seq_to_js_safe, u64_to_seq,
 };
 use elmdb_invalidation::{
     LiveQueryHub, MAX_BACKWARD_CLOCK_STEP_MS, NextDue, TickResult, WatchId, WatchPolicy, clamp_watch_now_ms,
 };
 use elmdb_projections::{BuildPolicy, IndexStatus as ProjIndexStatus, ProjectionRegistry, rank};
 use elmdb_query::{EdgeDir, ExecBudgets, LogicalPlan, QueryEngine, QueryOutput};
-use elmdb_storage::locks::sync::{AtomicU64, Condvar, Mutex, Ordering};
-use elmdb_storage::{DbFlags, DurabilityMode, KvCursor, KvRead, OsVfs, StorageError, SystemClock};
+use elmdb_storage::locks::sync::{AtomicU64, Mutex, Ordering};
+use elmdb_storage::{DbFlags, KvCursor, KvRead, KvStore, KvWrite, StorageError, SystemClock};
 use elmdb_vec::{
     DEFAULT_DRAIN_BATCH, PENDING_BACKPRESSURE_THRESHOLD, VectorProjection, drain_pending_batch_with_receipt,
     read_entity_embeddings, vector_health_in_txn,
 };
 use elmdb_wire::{CanonicalValue, ElmdbError, EntityTarget, ErrorCode, Result, WireOp, decode_batch};
 
-use crate::group_commit::GroupCommitQueue;
 use crate::lifecycle::{DbLifecycle, LifecycleGuard};
 use crate::protocol::{
     BatchResult, CanonicalQueryAnswer, CanonicalQuerySpec, CanonicalRelationRow, CanonicalRow, CheckReport,
@@ -46,7 +45,7 @@ use crate::protocol::{
     materialize_query_answer_canonical,
 };
 
-type EngineHandle = Engine<HardwoodKvStore, OsVfs, SystemClock>;
+type EngineHandle = Engine<HardwoodKvStore, SystemClock>;
 
 const BACKUP_MARKER: &str = ".elmdb-backup";
 
@@ -78,7 +77,7 @@ impl Default for TransactOptions {
 
 enum ReadViewTxn<'a, 's> {
     Direct(&'a HardwoodDirectReadTxn<'s>),
-    Active(&'a elmdb_storage::GatedWriteTxn<'s, HardwoodKvStore, OsVfs>),
+    Active(&'a HardwoodActorWriteTxn),
 }
 
 /// Zero-hop read-only view pinned to ONE `hardwood` snapshot (or active transaction for RYOW).
@@ -239,14 +238,9 @@ impl<'a, 's> ReadView<'a, 's> {
             ReadViewTxn::Direct(ro) => {
                 ro.changed_since(types, position, upper, limit).map_err(|e| ElmdbError::from(StorageError::from(e)))
             }
-            ReadViewTxn::Active(tx) => {
-                let hw_tx = tx
-                    .as_owned_txn()
-                    .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "missing owned hardwood write txn"))?;
-                hw_tx
-                    .changed_since_in_tx(types, position, upper, limit)
-                    .map_err(|e| ElmdbError::from(StorageError::from(e)))
-            }
+            ReadViewTxn::Active(tx) => tx
+                .changed_since_in_tx(types, position, upper, limit)
+                .map_err(|e| ElmdbError::from(StorageError::from(e))),
         }
     }
 
@@ -254,12 +248,7 @@ impl<'a, 's> ReadView<'a, 's> {
     pub fn read_cursor(&self, name: &str) -> Result<Option<StoredCursorValue>> {
         match self.txn {
             ReadViewTxn::Direct(ro) => ro.read_cursor(name).map_err(|e| ElmdbError::from(StorageError::from(e))),
-            ReadViewTxn::Active(tx) => {
-                let hw_tx = tx
-                    .as_owned_txn()
-                    .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "missing owned hardwood write txn"))?;
-                hw_tx.read_cursor_in_tx(name).map_err(|e| ElmdbError::from(StorageError::from(e)))
-            }
+            ReadViewTxn::Active(tx) => tx.read_cursor_in_tx(name).map_err(|e| ElmdbError::from(StorageError::from(e))),
         }
     }
 
@@ -428,33 +417,14 @@ struct RegisteredHostHook {
 
 type ScopedCommitMeta = (u64, elmdb_storage::CommitReceipt, bool);
 
-#[derive(Debug, Clone, Copy)]
-struct MapFullGrowInfo {
-    map_size_before: usize,
-    hooks_invoked: bool,
-}
-
 struct ActiveTxnSlot {
     canonical_dir: PathBuf,
-    ctx: Option<TxnCtx<'static, HardwoodKvStore, OsVfs, SystemClock>>,
+    ctx: Option<TxnCtx<'static, HardwoodKvStore, SystemClock>>,
     commit_seq: Option<u64>,
     read_seq: u64,
     depth: usize,
-    map_full_count: u64,
-    hooks_invoked: bool,
     cursors_touched: bool,
     cursors_touched_stack: Vec<bool>,
-}
-
-impl ActiveTxnSlot {
-    fn record_result<T>(&mut self, res: Result<T>) -> Result<T> {
-        if let Err(ref err) = res
-            && err.is_map_full()
-        {
-            self.map_full_count = self.map_full_count.saturating_add(1);
-        }
-        res
-    }
 }
 
 elmdb_storage::locks::sync::thread_local! {
@@ -522,24 +492,12 @@ fn retry_on_snapshot_expired<R>(mut f: impl FnMut() -> Result<R>) -> Result<R> {
     }
 }
 
-/// Default periodic sync interval for `DurabilityMode::Grouped` (`250 ms`).
-pub const DEFAULT_GROUP_COMMIT_INTERVAL: Duration = Duration::from_millis(250);
-
 /// Options for opening a `Database`.
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
     pub read_only: bool,
-    pub durability: DurabilityMode,
     pub build_policy: BuildPolicy,
-    pub map_size: Option<usize>,
-    pub max_dbs: Option<u32>,
-    pub max_readers: Option<u32>,
-    pub plan_cache_capacity: usize,
     pub watch_turn_slice_ms: u64,
-    /// Periodic durability sync interval when `durability == DurabilityMode::Grouped` (`Duration::ZERO` disables timer).
-    pub group_commit_interval: Duration,
-    /// Optional minimum retained freelist bytes ceiling in `Grouped` mode (`max(min, file_size / 4)`).
-    pub freelist_backpressure_min_bytes: Option<u64>,
     /// Test-only journal segment retention cap forwarded to `hardwood::Options::feed_cap_segments`
     /// (`api-decisions.md` §5, §14). Never exposed on the production admin surface.
     pub unsafe_test_feed_cap_segments: Option<u64>,
@@ -553,93 +511,11 @@ impl Default for OpenOptions {
     fn default() -> Self {
         Self {
             read_only: false,
-            durability: DurabilityMode::Strict,
             build_policy: BuildPolicy::DeferredWatermark,
-            map_size: None,
-            max_dbs: None,
-            max_readers: None,
-            plan_cache_capacity: elmdb_query::DEFAULT_PLAN_CACHE_CAP,
             watch_turn_slice_ms: elmdb_invalidation::DEFAULT_TURN_SLICE_MS,
-            group_commit_interval: DEFAULT_GROUP_COMMIT_INTERVAL,
-            freelist_backpressure_min_bytes: None,
             unsafe_test_feed_cap_segments: None,
             owner_thread: None,
         }
-    }
-}
-
-struct GroupedSyncWorker {
-    mu: Arc<Mutex<bool>>,
-    cv: Arc<Condvar>,
-    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
-}
-
-impl GroupedSyncWorker {
-    fn start(lifecycle: Weak<DbLifecycle<EngineHandle>>, interval: Duration) -> Option<Self> {
-        let mu = Arc::new(Mutex::new(false));
-        let cv = Arc::new(Condvar::new());
-        let t_mu = Arc::clone(&mu);
-        let t_cv = Arc::clone(&cv);
-        let builder = std::thread::Builder::new().name("elmdb-group-sync".into());
-        let handle = builder
-            .spawn(move || {
-                loop {
-                    {
-                        let guard = t_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if *guard {
-                            break;
-                        }
-                        let (guard, _) =
-                            t_cv.wait_timeout(guard, interval).unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if *guard {
-                            break;
-                        }
-                    }
-                    let Some(lc) = lifecycle.upgrade() else {
-                        break;
-                    };
-                    let Ok(eng) = lc.enter_op() else {
-                        break;
-                    };
-                    match eng.gate().has_unsynced_commits() {
-                        Ok(true) => {
-                            if eng.sync().is_err() {
-                                // Gate is now poisoned; stop periodic syncs cleanly.
-                                break;
-                            }
-                        }
-                        Ok(false) => {}
-                        Err(_) => break,
-                    }
-                }
-            })
-            .ok()?;
-        Some(Self { mu, cv, handle: Mutex::new(Some(handle)) })
-    }
-
-    fn signal_stop(&self) {
-        let mut stopped = self.mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        *stopped = true;
-        self.cv.notify_all();
-    }
-
-    fn join(&self) {
-        if let Some(handle) = self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
-            let _ = handle.join();
-        }
-    }
-
-    fn shutdown(&self, join: bool) {
-        self.signal_stop();
-        if join {
-            self.join();
-        }
-    }
-}
-
-impl Drop for GroupedSyncWorker {
-    fn drop(&mut self) {
-        self.shutdown(true);
     }
 }
 
@@ -659,27 +535,24 @@ pub enum PrimaryRecord {
     Relation(StoredEdge),
 }
 
-/// Unified embedded elmdb v2 database handle (thread-safe, MVCC lock-free reads, serialized writes).
+/// Unified embedded elmdb v3 database handle (thread-safe, MVCC lock-free reads, serialized writes).
 ///
 /// Holding `engine` inside `DbLifecycle<EngineHandle>` with a `SeqCst` handshake + `Condvar` drain
-/// guarantees `close()` / `close_at_exit()` drops `LmdbStore` (`mdb_env_close`) deterministically
-/// once active operations drain, releasing macOS LMDB named POSIX semaphores.
+/// guarantees `close()` / `close_at_exit()` drops `HardwoodKvStore` deterministically once active
+/// operations drain.
 pub struct Database {
     id: u64,
-    grouped_sync: Option<GroupedSyncWorker>,
     lifecycle: Arc<DbLifecycle<EngineHandle>>,
     store: HardwoodKvStore,
-    registry: Arc<ProjectionRegistry<HardwoodKvStore, OsVfs>>,
+    registry: Arc<ProjectionRegistry<HardwoodKvStore>>,
     query_engine: QueryEngine,
     hub: LiveQueryHub,
     last_watch_now_ms: AtomicU64,
     host_hooks: Mutex<Vec<RegisteredHostHook>>,
     next_host_hook_id: AtomicU64,
-    strict_group_queue: GroupCommitQueue<Vec<WireOp>, Result<BatchOutcome>>,
     dir: PathBuf,
     canonical_dir: PathBuf,
     read_only: bool,
-    durability: DurabilityMode,
     open_report: OpenReport,
 }
 
@@ -719,68 +592,34 @@ impl Database {
         )
         .map_err(ElmdbError::from)?;
         let hw_report = store.open_report();
-        let was_fresh = store.was_fresh();
-        let boot_id = elmdb_os::platform_boot_id();
         let registry = Arc::new(ProjectionRegistry::new(opts.build_policy).with_external(Arc::new(VectorProjection)));
-        let (engine, _report) = Engine::open_with_options(
+        let engine = Engine::open_with_options(
             store.clone(),
-            OsVfs::with_boot_id(boot_id),
             SystemClock::default(),
-            dir.clone(),
-            opts.durability,
             Arc::clone(&registry) as _,
             opts.read_only,
         )?;
-        if let Some(min_bytes) = opts.freelist_backpressure_min_bytes {
-            engine.gate().set_freelist_backpressure_min_bytes(min_bytes);
-        }
         if !opts.read_only {
             registry.mark_mismatched_order_indexes_rebuilding(&engine)?;
         }
-        let observed_seq =
-            seq_to_js_safe(store.committed().map_err(StorageError::from)?).map_err(StorageError::from)?;
-        let open_report = match hw_report.restored {
-            Some(restored) => OpenReport {
-                status: "rebootRolledBack".to_owned(),
-                durable_txnid: restored.sequence,
-                observed_txnid: observed_seq,
-                valid_slots: 0,
-                restored: Some(RestoredReport { sequence: restored.sequence }),
-            },
-            None => OpenReport {
-                status: if was_fresh { "fresh".to_owned() } else { "clean".to_owned() },
-                durable_txnid: Some(observed_seq),
-                observed_txnid: observed_seq,
-                valid_slots: 0,
-                restored: None,
-            },
-        };
+        let open_report = OpenReport { restored: hw_report.restored.map(|r| RestoredReport { sequence: r.sequence }) };
         let hub = LiveQueryHub::from_engine(&engine, opts.watch_turn_slice_ms)?;
         let lifecycle = Arc::new(DbLifecycle::new(engine));
-        let grouped_sync =
-            if !opts.read_only && opts.durability == DurabilityMode::Grouped && !opts.group_commit_interval.is_zero() {
-                GroupedSyncWorker::start(Arc::downgrade(&lifecycle), opts.group_commit_interval)
-            } else {
-                None
-            };
 
         let canonical_dir = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
         Ok(Self {
             id: NEXT_DB_ID.fetch_add(1, Ordering::Relaxed),
             store,
             lifecycle,
-            grouped_sync,
             registry,
-            query_engine: QueryEngine::new(opts.plan_cache_capacity),
+            query_engine: QueryEngine::new(elmdb_query::DEFAULT_PLAN_CACHE_CAP),
             hub,
             last_watch_now_ms: AtomicU64::new(0),
             host_hooks: Mutex::new(Vec::new()),
             next_host_hook_id: AtomicU64::new(1),
-            strict_group_queue: GroupCommitQueue::new(),
             dir,
             canonical_dir,
             read_only: opts.read_only,
-            durability: opts.durability,
             open_report,
         })
     }
@@ -897,7 +736,7 @@ impl Database {
 
     fn with_active_ctx<R>(
         &self,
-        f: impl FnOnce(&TxnCtx<'static, HardwoodKvStore, OsVfs, SystemClock>) -> Result<R>,
+        f: impl FnOnce(&TxnCtx<'static, HardwoodKvStore, SystemClock>) -> Result<R>,
     ) -> Result<R> {
         ACTIVE_TXNS.with(|m| {
             let map = m.try_borrow().map_err(|_| {
@@ -921,7 +760,7 @@ impl Database {
 
     fn with_active_ctx_mut<R>(
         &self,
-        f: impl FnOnce(&mut TxnCtx<'static, HardwoodKvStore, OsVfs, SystemClock>) -> Result<R>,
+        f: impl FnOnce(&mut TxnCtx<'static, HardwoodKvStore, SystemClock>) -> Result<R>,
     ) -> Result<R> {
         ACTIVE_TXNS.with(|m| {
             let mut map = m.try_borrow_mut().map_err(|_| {
@@ -933,20 +772,17 @@ impl Database {
             let slot = map
                 .get_mut(&self.id)
                 .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "expected active transaction on calling thread"))?;
-            let res = {
-                let ctx = slot.ctx.as_mut().ok_or_else(|| {
-                    ElmdbError::new(
-                        ErrorCode::InvalidArgument,
-                        "cannot call Database methods re-entrantly while a Rust beforeCommit hook owns &mut TxnCtx; use the TxnCtx argument instead",
-                    )
-                })?;
-                let out = f(ctx);
-                if slot.commit_seq.is_none() {
-                    slot.commit_seq = ctx.pending_commit_seq();
-                }
-                out
-            };
-            slot.record_result(res)
+            let ctx = slot.ctx.as_mut().ok_or_else(|| {
+                ElmdbError::new(
+                    ErrorCode::InvalidArgument,
+                    "cannot call Database methods re-entrantly while a Rust beforeCommit hook owns &mut TxnCtx; use the TxnCtx argument instead",
+                )
+            })?;
+            let out = f(ctx);
+            if slot.commit_seq.is_none() {
+                slot.commit_seq = ctx.pending_commit_seq();
+            }
+            out
         })
     }
 
@@ -1027,13 +863,9 @@ impl Database {
         &self,
         old_engine: &Arc<EngineHandle>,
     ) -> Result<(EngineHandle, u64, u64, u64)> {
-        let boot_id = elmdb_os::platform_boot_id();
-        let (new_engine, _) = Engine::open_with_options(
+        let new_engine = Engine::open_with_options(
             self.store.clone(),
-            OsVfs::with_boot_id(boot_id),
             SystemClock::default(),
-            self.dir.clone(),
-            self.durability,
             Arc::clone(&self.registry) as _,
             self.read_only,
         )?;
@@ -1164,11 +996,7 @@ impl Database {
                     .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "expected active transaction"))
             })?;
             return self.with_active_ctx(|ctx| {
-                let hw_tx = ctx
-                    .txn()
-                    .as_owned_txn()
-                    .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "missing owned hardwood write txn"))?;
-                hw_tx
+                ctx.txn()
                     .changed_since_in_tx(types, position, u64_to_seq(read_seq), limit)
                     .map_err(|e| ElmdbError::from(StorageError::from(e)))
             });
@@ -1184,11 +1012,7 @@ impl Database {
         let _eng = self.enter_op()?;
         if self.has_active_txn() {
             return self.with_active_ctx(|ctx| {
-                let hw_tx = ctx
-                    .txn()
-                    .as_owned_txn()
-                    .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "missing owned hardwood write txn"))?;
-                hw_tx.read_cursor_in_tx(name).map_err(|e| ElmdbError::from(StorageError::from(e)))
+                ctx.txn().read_cursor_in_tx(name).map_err(|e| ElmdbError::from(StorageError::from(e)))
             });
         }
         self.forbid_same_path_other_handle_read("cursor")?;
@@ -1213,11 +1037,8 @@ impl Database {
         }
         let stored = self.with_active_ctx_mut(|ctx| {
             ctx.ensure_write_ready()?;
-            let hw_tx = ctx
+            let stored = ctx
                 .txn_mut_clean()
-                .as_owned_txn_mut()
-                .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "missing owned hardwood write txn"))?;
-            let stored = hw_tx
                 .advance_cursor_in_tx(name, expected, spec)
                 .map_err(|e| ElmdbError::from(StorageError::from(e)))?;
             ctx.mark_dirty();
@@ -1240,11 +1061,10 @@ impl Database {
         if self.has_active_txn() {
             let existed = self.with_active_ctx_mut(|ctx| {
                 ctx.ensure_write_ready()?;
-                let hw_tx = ctx
+                let existed = ctx
                     .txn_mut_clean()
-                    .as_owned_txn_mut()
-                    .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "missing owned hardwood write txn"))?;
-                let existed = hw_tx.reset_cursor_in_tx(name).map_err(|e| ElmdbError::from(StorageError::from(e)))?;
+                    .reset_cursor_in_tx(name)
+                    .map_err(|e| ElmdbError::from(StorageError::from(e)))?;
                 if existed {
                     ctx.mark_dirty();
                 }
@@ -1293,7 +1113,7 @@ impl Database {
         &self.open_report
     }
 
-    pub fn registry(&self) -> &Arc<ProjectionRegistry<HardwoodKvStore, OsVfs>> {
+    pub fn registry(&self) -> &Arc<ProjectionRegistry<HardwoodKvStore>> {
         &self.registry
     }
 
@@ -1409,13 +1229,6 @@ impl Database {
         Ok(compiled.epoch)
     }
 
-    fn active_map_full_count(&self) -> u64 {
-        try_with_active_txns(|m| {
-            m.try_borrow().ok().and_then(|map| map.get(&self.id).map(|s| s.map_full_count)).unwrap_or(0)
-        })
-        .unwrap_or(0)
-    }
-
     /// Runs a strictly-synchronous read-only callback against ONE pinned MVCC snapshot on the
     /// owner thread with zero actor-thread hops (or joins an active `transact_scoped` for RYOW).
     ///
@@ -1440,8 +1253,7 @@ impl Database {
     }
 
     /// Evaluates durability of a read snapshot sequence `read_seq` matching `transact_scoped_receipt`
-    /// zero-write semantics (`read_seq == 0` -> `true`, `DurabilityMode::Unsafe` -> `false`,
-    /// otherwise propagates `store.durable(...)`).
+    /// zero-write semantics (`read_seq == 0` -> `true`, otherwise propagates `store.durable(...)`).
     pub fn is_read_seq_durable(&self, read_seq: u64) -> Result<bool> {
         if self.has_active_txn() {
             return Ok(false);
@@ -1449,17 +1261,13 @@ impl Database {
         if read_seq == 0 {
             return Ok(true);
         }
-        if self.durability == DurabilityMode::Unsafe {
-            return Ok(false);
-        }
         Ok(self.store.durable(u64_to_seq(read_seq)).map_err(|e| ElmdbError::from(StorageError::from(e)))?
             == Durability::Durable)
     }
 
     /// Runs a strictly-synchronous read-only callback inside [`Self::read_scoped`] and returns a
     /// [`ScopedTransactReceipt`] matching [`Self::transact_scoped_receipt`] zero-write semantics
-    /// (`seq: None`, exact `read_seq`, and `durable` honoring `DurabilityMode::Unsafe` and
-    /// propagating durability query errors).
+    /// (`seq: None`, exact `read_seq`, and `durable` propagating durability query errors).
     pub fn read_scoped_receipt<R>(
         &self,
         f: impl FnOnce(&ReadView<'_, '_>) -> Result<R>,
@@ -1472,11 +1280,11 @@ impl Database {
         Ok(ScopedTransactReceipt { value, seq: None, read_seq, durable })
     }
 
-    /// Runs a strictly-synchronous callback inside an atomic LMDB write transaction with native nested savepoints.
+    /// Runs a strictly-synchronous callback inside an atomic write transaction with native nested savepoints.
     ///
-    /// - Outer `transact_scoped`: opens an LMDB `RwTxn`, runs `f()`, runs `beforeCommit` hooks ONCE on commit
+    /// - Outer `transact_scoped`: opens a write transaction, runs `f()`, runs `beforeCommit` hooks ONCE on commit
     ///   (unless `opts.run_before_commit == false`), commits atomically, and notifies `LiveQueryHub` once.
-    /// - Nested `transact_scoped` (called re-entrantly on the same thread & database): opens a native LMDB
+    /// - Nested `transact_scoped` (called re-entrantly on the same thread & database): opens a native
     ///   savepoint; returning `Err` rolls back ONLY the inner savepoint while outer writes stay visible via RYOW.
     ///   `beforeCommit` never fires on inner savepoint release.
     pub fn transact_scoped<R>(&self, opts: TransactOptions, f: impl FnOnce() -> Result<R>) -> Result<R> {
@@ -1507,28 +1315,16 @@ impl Database {
                     "holds cannot be used inside a nested transaction",
                 ));
             }
-            let (result, _) = self.transact_scoped_with_receipt(&eng, opts, f);
-            let (value, read_seq, _) = result?;
+            let (value, read_seq, _) = self.transact_scoped_with_receipt(&eng, opts, f)?;
             return Ok(ScopedTransactReceipt { value, seq: None, read_seq, durable: false });
         }
-        let mode = eng.gate().mode();
-        let op = crate::diagnostics::Op::transact(mode);
+        let op = crate::diagnostics::Op::transact(opts.wait_durable);
         let res = op.in_scope(|| {
-            let (result, map_full) = self.transact_scoped_with_receipt(&eng, opts, f);
-            if let Some(info) = map_full {
-                // `OuterGuard` has dropped and released L2 + L3; grow idempotently and PROPAGATE any
-                // grow failure (e.g. DurabilityFailed/Poisoned/Corrupted) so callers never receive a
-                // misleadingly retryable STORAGE_FULL when growth cannot succeed.
-                eng.gate().grow_map(Some(info.map_size_before.saturating_mul(2)))?;
-                op.record_growth();
-            }
-            let (value, read_seq, meta) = result?;
+            let (value, read_seq, meta) = self.transact_scoped_with_receipt(&eng, opts, f)?;
             match meta {
                 None => {
                     let durable = if read_seq == 0 {
                         true
-                    } else if mode == DurabilityMode::Unsafe {
-                        false
                     } else {
                         self.store.durable(u64_to_seq(read_seq)).map_err(|e| ElmdbError::from(StorageError::from(e)))?
                             == Durability::Durable
@@ -1549,9 +1345,9 @@ impl Database {
         eng: &OpGuard<'_>,
         opts: TransactOptions,
         f: impl FnOnce() -> Result<R>,
-    ) -> (Result<(R, u64, Option<ScopedCommitMeta>)>, Option<MapFullGrowInfo>) {
+    ) -> Result<(R, u64, Option<ScopedCommitMeta>)> {
         if self.has_active_txn() {
-            let (sp_depth, outer_read_seq) = match ACTIVE_TXNS.with(|m| -> Result<(u32, u64)> {
+            let (sp_depth, outer_read_seq) = ACTIVE_TXNS.with(|m| -> Result<(u32, u64)> {
                 let mut map = m.try_borrow_mut().map_err(|_| {
                     ElmdbError::new(
                         ErrorCode::InvalidArgument,
@@ -1562,24 +1358,18 @@ impl Database {
                     .get_mut(&self.id)
                     .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "expected active transaction"))?;
                 let outer_read_seq = slot.read_seq;
-                let depth_res = {
-                    let ctx = slot.ctx.as_mut().ok_or_else(|| {
-                        ElmdbError::new(
-                            ErrorCode::InvalidArgument,
-                            "cannot nest transact() while a Rust beforeCommit hook owns &mut TxnCtx; use the TxnCtx argument instead",
-                        )
-                    })?;
-                    ctx.push_savepoint()
-                };
-                let depth = slot.record_result(depth_res)?;
+                let ctx = slot.ctx.as_mut().ok_or_else(|| {
+                    ElmdbError::new(
+                        ErrorCode::InvalidArgument,
+                        "cannot nest transact() while a Rust beforeCommit hook owns &mut TxnCtx; use the TxnCtx argument instead",
+                    )
+                })?;
+                let depth = ctx.push_savepoint()?;
                 let prev_touched = slot.cursors_touched;
                 slot.cursors_touched_stack.push(prev_touched);
                 slot.depth += 1;
                 Ok((depth, outer_read_seq))
-            }) {
-                Ok(pair) => pair,
-                Err(err) => return (Err(err), None),
-            };
+            })?;
 
             struct NestedGuard {
                 db_id: u64,
@@ -1622,7 +1412,6 @@ impl Database {
                                 Err(ElmdbError::new(ErrorCode::Internal, "active txn ctx missing on savepoint commit"))
                             }
                         };
-                        let commit_res = slot.record_result(commit_res);
                         if let Some(prev) = slot.cursors_touched_stack.pop()
                             && commit_res.is_err()
                         {
@@ -1631,7 +1420,7 @@ impl Database {
                         slot.depth = slot.depth.saturating_sub(1);
                         commit_res
                     });
-                    (commit_res.map(|()| (val, outer_read_seq, None)), None)
+                    commit_res.map(|()| (val, outer_read_seq, None))
                 }
                 Err(err) => {
                     ACTIVE_TXNS.with(|m| {
@@ -1646,121 +1435,88 @@ impl Database {
                             slot.depth = slot.depth.saturating_sub(1);
                         }
                     });
-                    (Err(err), None)
+                    Err(err)
                 }
             };
         }
 
-        // Outermost transaction on this thread: capture `map_size` right after `begin_owned_txn()`
-        // succeeds (capturing any proactive map growth) so if this attempt aborts with `MDB_MAP_FULL`,
-        // concurrent threads target the exact overflowed `before * 2` idempotently after `OuterGuard`
-        // drops and releases L2 + L3.
-        let mut map_size_before = eng.gate().map_size();
-        let mut saw_map_full = false;
-        let mut hooks_invoked = false;
-        let result = (|| -> Result<(R, u64, Option<ScopedCommitMeta>)> {
-            let mut ctx = eng.arc().begin_owned_txn()?;
-            if let Some(req_seq) = opts.holds {
-                let target = js_safe_to_seq(req_seq).map_err(|e| ElmdbError::from(StorageError::from(e)))?;
-                let held = ctx
-                    .txn_mut_clean()
-                    .as_owned_txn_mut()
-                    .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "expected owned hardwood txn for holds check"))?
-                    .holds_in_tx(target)
-                    .map_err(|e| ElmdbError::from(StorageError::from(e)))?;
-                if !held {
-                    return Err(ElmdbError::new(
-                        ErrorCode::DurabilityLost,
-                        format!("commit sequence {req_seq} is no longer held in database history"),
-                    ));
-                }
+        let mut ctx = eng.arc().begin_owned_txn()?;
+        if let Some(req_seq) = opts.holds {
+            let target = js_safe_to_seq(req_seq).map_err(|e| ElmdbError::from(StorageError::from(e)))?;
+            let held = ctx.txn_mut_clean().holds_in_tx(target).map_err(|e| ElmdbError::from(StorageError::from(e)))?;
+            if !held {
+                return Err(ElmdbError::new(
+                    ErrorCode::DurabilityLost,
+                    format!("commit sequence {req_seq} is no longer held in database history"),
+                ));
             }
-            map_size_before = eng.gate().map_size();
-            let commit_seq = ctx.pending_commit_seq();
-            let read_seq = ctx.txn().reads_from_seq().unwrap_or_else(|| commit_seq.unwrap_or(0).saturating_sub(1));
-            ACTIVE_TXNS.with(|m| -> Result<()> {
-                let mut map = m.try_borrow_mut().map_err(|_| {
-                    ElmdbError::new(
-                        ErrorCode::InvalidArgument,
-                        "re-entrant transaction start while active transaction map is borrowed",
-                    )
-                })?;
-                map.insert(
-                    self.id,
-                    ActiveTxnSlot {
-                        canonical_dir: self.canonical_dir.clone(),
-                        ctx: Some(ctx),
-                        commit_seq,
-                        read_seq,
-                        depth: 1,
-                        map_full_count: 0,
-                        hooks_invoked: false,
-                        cursors_touched: false,
-                        cursors_touched_stack: Vec::new(),
-                    },
-                );
-                Ok(())
+        }
+        let commit_seq = ctx.pending_commit_seq();
+        let read_seq = ctx.txn().reads_from_seq().unwrap_or_else(|| commit_seq.unwrap_or(0).saturating_sub(1));
+        ACTIVE_TXNS.with(|m| -> Result<()> {
+            let mut map = m.try_borrow_mut().map_err(|_| {
+                ElmdbError::new(
+                    ErrorCode::InvalidArgument,
+                    "re-entrant transaction start while active transaction map is borrowed",
+                )
             })?;
+            map.insert(
+                self.id,
+                ActiveTxnSlot {
+                    canonical_dir: self.canonical_dir.clone(),
+                    ctx: Some(ctx),
+                    commit_seq,
+                    read_seq,
+                    depth: 1,
+                    cursors_touched: false,
+                    cursors_touched_stack: Vec::new(),
+                },
+            );
+            Ok(())
+        })?;
 
-            struct OuterGuard<'a> {
-                db_id: u64,
-                armed: bool,
-                saw_map_full: &'a mut bool,
-                hooks_invoked: &'a mut bool,
-            }
-            impl Drop for OuterGuard<'_> {
-                fn drop(&mut self) {
-                    if self.armed {
-                        let _ = try_with_active_txns(|m| {
-                            if let Ok(mut map) = m.try_borrow_mut()
-                                && let Some(slot) = map.remove(&self.db_id)
-                            {
-                                // Dropping `ActiveTxnSlot` aborts the root LMDB RwTxn and releases WriterLock.
-                                *self.saw_map_full = slot.map_full_count != 0;
-                                *self.hooks_invoked = slot.hooks_invoked;
-                            }
-                        });
-                    }
+        struct OuterGuard {
+            db_id: u64,
+            armed: bool,
+        }
+        impl Drop for OuterGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = try_with_active_txns(|m| {
+                        if let Ok(mut map) = m.try_borrow_mut() {
+                            // Dropping `ActiveTxnSlot` aborts the root RwTxn and releases WriterLock.
+                            let _ = map.remove(&self.db_id);
+                        }
+                    });
                 }
             }
+        }
 
-            let mut guard = OuterGuard {
-                db_id: self.id,
-                armed: true,
-                saw_map_full: &mut saw_map_full,
-                hooks_invoked: &mut hooks_invoked,
-            };
-            let value = f()?;
-            if opts.run_before_commit {
-                self.run_combined_hook_cascade(eng)?;
-            }
-            guard.armed = false;
-            drop(guard);
-            let slot = ACTIVE_TXNS
-                .with(|m| m.borrow_mut().remove(&self.id))
-                .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "active txn slot missing on commit"))?;
-            hooks_invoked = slot.hooks_invoked;
-            let mut ctx =
-                slot.ctx.ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "active txn ctx missing on commit"))?;
-            let committed_schema = Arc::clone(ctx.schema());
-            finalize_hardwood_feed_and_cursors(&mut ctx, slot.cursors_touched)?;
-            let committed = ctx.finish_and_commit_with_sync(true, opts.wait_durable)?;
-            let out_meta = match committed {
-                Some(outcome) => {
-                    if let Some(ref s) = outcome.summary {
-                        self.hub.notify_commit(&committed_schema, s, self.watch_clock_ms());
-                    }
-                    Some((outcome.commit_seq, outcome.receipt, outcome.durable))
+        let mut guard = OuterGuard { db_id: self.id, armed: true };
+        let value = f()?;
+        if opts.run_before_commit {
+            self.run_combined_hook_cascade(eng)?;
+        }
+        guard.armed = false;
+        drop(guard);
+        let slot = ACTIVE_TXNS
+            .with(|m| m.borrow_mut().remove(&self.id))
+            .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "active txn slot missing on commit"))?;
+        let mut ctx =
+            slot.ctx.ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "active txn ctx missing on commit"))?;
+        let committed_schema = Arc::clone(ctx.schema());
+        finalize_hardwood_feed_and_cursors(&mut ctx, slot.cursors_touched)?;
+        let committed = ctx.finish_and_commit_with_sync(true, opts.wait_durable)?;
+        let out_meta = match committed {
+            Some(outcome) => {
+                if let Some(ref s) = outcome.summary {
+                    self.hub.notify_commit(&committed_schema, s, self.watch_clock_ms());
                 }
-                None => None,
-            };
-            Ok((value, read_seq, out_meta))
-        })();
-        let map_full = match &result {
-            Err(err) if err.is_map_full() || saw_map_full => Some(MapFullGrowInfo { map_size_before, hooks_invoked }),
-            _ => None,
+                Some((outcome.commit_seq, outcome.receipt, outcome.durable))
+            }
+            None => None,
         };
-        (result, map_full)
+        Ok((value, read_seq, out_meta))
     }
 
     fn run_combined_hook_cascade(&self, eng: &EngineHandle) -> Result<()> {
@@ -1798,13 +1554,12 @@ impl Database {
                 // Rust `beforeCommit` callback. Re-entering `&Database` from the callback sees the slot
                 // present (`has_active_txn() == true`) with `ctx == None`, returning `InvalidArgument`
                 // cleanly instead of panicking with `BorrowMutError` or deadlocking on `WriterLock`.
-                let taken_ctx =
-                    ACTIVE_TXNS.with(|m| -> Result<TxnCtx<'static, HardwoodKvStore, OsVfs, SystemClock>> {
-                        let mut map = m.borrow_mut();
-                        map.get_mut(&self.id)
-                            .and_then(|slot| slot.ctx.take())
-                            .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "active txn ctx missing for rust hook"))
-                    })?;
+                let taken_ctx = ACTIVE_TXNS.with(|m| -> Result<TxnCtx<'static, HardwoodKvStore, SystemClock>> {
+                    let mut map = m.borrow_mut();
+                    map.get_mut(&self.id)
+                        .and_then(|slot| slot.ctx.take())
+                        .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "active txn ctx missing for rust hook"))
+                })?;
                 let mut restore = RestoreCtxGuard { db_id: self.id, ctx: Some(taken_ctx) };
                 let rust_res = restore
                     .ctx
@@ -1812,33 +1567,13 @@ impl Database {
                     .expect("taken_ctx")
                     .run_rust_hooks_for_round(&snap.touched_types)
                     .and_then(|()| restore.ctx.as_mut().expect("taken_ctx").flush_projections());
-                let rust_invoked = restore.ctx.as_ref().expect("taken_ctx").hooks_invoked();
                 drop(restore);
-                if rust_invoked {
-                    ACTIVE_TXNS.with(|m| {
-                        if let Ok(mut map) = m.try_borrow_mut()
-                            && let Some(slot) = map.get_mut(&self.id)
-                        {
-                            slot.hooks_invoked = true;
-                        }
-                    });
-                }
                 rust_res?;
             }
             if let Some(ref delta) = host_delta {
                 for cb in matching_host {
-                    ACTIVE_TXNS.with(|m| {
-                        if let Ok(mut map) = m.try_borrow_mut()
-                            && let Some(slot) = map.get_mut(&self.id)
-                        {
-                            slot.hooks_invoked = true;
-                        }
-                    });
-                    // Snapshot `map_full_count` per callback so a caught MapFull earlier in the transaction
-                    // cannot let a later hook spoof or forward a foreign database's `STORAGE_FULL`.
-                    let map_full_before = self.active_map_full_count();
                     // No RefCell borrow is held while calling `cb`, so JS hooks can freely call
-                    // `get`, `query`, `nextCounter`, `pendingCommitSeq`, `executeWireBatch`, and nested `transact`!
+                    // `get`, `query`, `nextCounter`, `executeWireBatch`, and nested `transact`!
                     match cb(delta) {
                         Ok(Some(wire_bytes)) => {
                             decode_batch(&wire_bytes).and_then(|dec| {
@@ -1846,14 +1581,7 @@ impl Database {
                             })?;
                         }
                         Ok(None) => {}
-                        Err(mut err) => {
-                            if err.is_map_full() && self.active_map_full_count() == map_full_before {
-                                // Only honor `StorageFull` from a host hook as `MapFull` if this callback
-                                // actually hit `MDB_MAP_FULL` on this database (never on a spoofed or foreign error).
-                                err = ElmdbError::new(ErrorCode::HookAborted, err.message);
-                            }
-                            return Err(err);
-                        }
+                        Err(err) => return Err(err),
                     }
                 }
             }
@@ -1874,298 +1602,36 @@ impl Database {
                 let created_ids = ctx.exec_batch_and_flush(ops)?;
                 Ok(BatchOutcome {
                     commit_seq: ctx.commit_seq(),
-                    receipt: elmdb_storage::CommitReceipt { txnid: 0, roots_sha256: [0u8; 32] },
+                    receipt: elmdb_storage::CommitReceipt { txnid: 0 },
                     created_ids,
                     summary: None,
                 })
             });
         }
-        let op = crate::diagnostics::Op::write(eng.gate().mode());
-        let res = op.in_scope(|| {
-            // Leader-follower group-commit coalescing for concurrent `Strict` standalone batches
-            // when no JS/host `beforeCommit` hooks are registered (preserving single-thread JS confinement).
-            let host_hooks_empty = self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty();
-            if should_coalesce_strict_batch(eng.gate().mode(), ops.is_empty(), host_hooks_empty) {
-                return self.strict_group_queue.submit(
-                    ops.to_vec(),
-                    |batches| self.execute_coalesced_strict_batches(&eng, batches, &op),
-                    || Err(ElmdbError::new(ErrorCode::Internal, "group-commit leader panicked")),
-                );
-            }
-            self.execute_batch_single(&eng, ops, &op)
-        });
+        let op = crate::diagnostics::Op::write(false);
+        let res = op.in_scope(|| self.execute_batch_single(&eng, ops));
         op.ended(res)
     }
 
-    fn execute_batch_single(
-        &self,
-        eng: &OpGuard<'_>,
-        ops: &[WireOp],
-        op: &crate::diagnostics::Op,
-    ) -> Result<BatchOutcome> {
+    fn execute_batch_single(&self, eng: &OpGuard<'_>, ops: &[WireOp]) -> Result<BatchOutcome> {
         // Single choke point: standalone batches route through `transact_scoped_with_receipt` so host/JS
-        // `beforeCommit` hooks enjoy identical RYOW `get`/`query`/`nextCounter`/`pendingCommitSeq` and we return
+        // `beforeCommit` hooks enjoy identical RYOW `get`/`query`/`nextCounter` and we return
         // the exact committed `(commit_seq, CommitReceipt)` (never a phantom seq on empty/no-op batches!).
-        // Retries automatically strictly on LMDB `MDB_MAP_FULL` by doubling `map_size` once per attempt under
-        // L2 `MapGate::write()` (avoiding redundant Grouped fsync pairs).
-        let (created_ids, _read_seq, committed) = 'retry: {
-            for attempt in 0..=8 {
-                match self.transact_scoped_with_receipt(eng, TransactOptions::default(), || {
-                    self.with_active_ctx_mut(|ctx| ctx.exec_batch_and_flush(ops))
-                }) {
-                    (Ok(res), _) => break 'retry res,
-                    (Err(err), Some(info)) if err.is_map_full() => {
-                        let target = info.map_size_before.saturating_mul(2);
-                        eng.gate().grow_map(Some(target))?;
-                        op.record_growth();
-                        if info.hooks_invoked || attempt == 8 {
-                            // Never silently re-run `beforeCommit` hooks (or loop past 8 retries):
-                            // the map has grown once; surface `STORAGE_FULL` so the caller explicitly retries.
-                            return Err(err);
-                        }
-                    }
-                    (Err(err), _) => return Err(err),
-                }
-            }
-            unreachable!("retry loop returns on final attempt")
-        };
+        let (created_ids, _read_seq, committed) =
+            self.transact_scoped_with_receipt(eng, TransactOptions::default(), || {
+                self.with_active_ctx_mut(|ctx| ctx.exec_batch_and_flush(ops))
+            })?;
         let (commit_seq, receipt) = match committed {
             Some((seq, receipt, _durable)) => (seq, receipt),
             None => retry_on_snapshot_expired(|| {
                 eng.with_read_pinned(|ro, _| {
                     let seq = read_commit_seq(ro, &eng.dbs())?;
                     let txnid = ro.txnid();
-                    Ok((seq, elmdb_storage::CommitReceipt { txnid, roots_sha256: [0u8; 32] }))
+                    Ok((seq, elmdb_storage::CommitReceipt { txnid }))
                 })
             })?,
         };
         Ok(BatchOutcome { commit_seq, receipt, created_ids, summary: None })
-    }
-
-    /// Executes 1..=64 coalesced `Strict`-mode standalone batches inside ONE leader LMDB write
-    /// transaction, ONE `fdatasync(data.mdb)`, and ONE `synced.v2` seal, isolating each batch
-    /// inside its own native nested savepoint.
-    ///
-    /// **Caller Isolation Guarantee:** Any batch that may trigger a registered Rust `beforeCommit`
-    /// hook is NEVER coalesced into a shared transaction with unrelated sibling batches — it runs
-    /// solo in its own transaction wrapped in `catch_unwind` so neither a sibling's `MDB_MAP_FULL`
-    /// nor a panicking Rust hook can fail innocent sibling callers.
-    fn execute_coalesced_strict_batches(
-        &self,
-        eng: &OpGuard<'_>,
-        batches: Vec<Vec<WireOp>>,
-        op: &crate::diagnostics::Op,
-    ) -> Vec<Result<BatchOutcome>> {
-        if batches.len() == 1 {
-            return vec![self.execute_batch_single(eng, &batches[0], op)];
-        }
-        let n = batches.len();
-        let mut final_outcomes: Vec<Option<Result<BatchOutcome>>> = (0..n).map(|_| None).collect();
-
-        // Partition batches into definitely-hookless batches (safe to coalesce in one Strict leader txn)
-        // vs potentially-hook-matching batches (executed solo with per-batch `catch_unwind` isolation).
-        // If a host/JS hook was registered while followers were queued, route all batches through the
-        // `solo_indices` `catch_unwind` loop so a panicking hook still cannot fail innocent siblings.
-        let mut active_indices: Vec<usize> = Vec::with_capacity(n);
-        let mut solo_indices: Vec<usize> = Vec::new();
-        if !self.host_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty() {
-            solo_indices.extend(0..n);
-        } else {
-            let hook_mask = eng.hook_type_mask();
-            if hook_mask.is_empty() {
-                active_indices.extend(0..n);
-            } else {
-                let schema = eng.schema();
-                for (idx, ops) in batches.iter().enumerate() {
-                    if batch_is_definitely_hookless(&schema, ops, &hook_mask) {
-                        active_indices.push(idx);
-                    } else {
-                        solo_indices.push(idx);
-                    }
-                }
-            }
-        }
-
-        if active_indices.len() == 1 {
-            solo_indices.push(active_indices.pop().expect("len == 1"));
-        }
-
-        for _attempt in 0..=8 {
-            if active_indices.is_empty() {
-                break;
-            }
-            let mut ctx = match eng.arc().begin_owned_txn() {
-                Ok(c) => c,
-                Err(err) => {
-                    for &idx in &active_indices {
-                        final_outcomes[idx] = Some(Err(ElmdbError::new(err.code, err.message.clone())));
-                    }
-                    break;
-                }
-            };
-            let map_size_before = eng.gate().map_size();
-
-            let mut batch_created: Vec<(usize, Vec<String>)> = Vec::with_capacity(active_indices.len());
-            let mut attempt_errors: Vec<(usize, ElmdbError)> = Vec::new();
-            let mut deferred_solo: Vec<usize> = Vec::new();
-            let mut map_full_err: Option<ElmdbError> = None;
-
-            for &idx in &active_indices {
-                enum CoalescedStep {
-                    Ok(Vec<String>),
-                    NeedsSoloHook,
-                    Err(ElmdbError),
-                }
-                let step: CoalescedStep = (|| {
-                    let mut sp_guard = match ctx.begin_savepoint_guard() {
-                        Ok(g) => g,
-                        Err(e) => return CoalescedStep::Err(e),
-                    };
-                    let created = match sp_guard.exec_batch_and_flush(&batches[idx]) {
-                        Ok(c) => c,
-                        Err(e) => return CoalescedStep::Err(e),
-                    };
-                    match sp_guard.take_hook_round() {
-                        Ok(Some(snap)) => {
-                            if eng.has_matching_hooks(&snap.touched_types) {
-                                // A Rust hook registered concurrently while this coalesced txn started:
-                                // roll back ONLY this batch's savepoint (dropping `sp_guard`) and run it
-                                // solo after the hookless coalesced txn commits.
-                                let _ = sp_guard.finish_hook_round();
-                                return CoalescedStep::NeedsSoloHook;
-                            }
-                            if let Err(e) = sp_guard.finish_hook_round() {
-                                return CoalescedStep::Err(e);
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(e) => return CoalescedStep::Err(e),
-                    }
-                    match sp_guard.commit() {
-                        Ok(()) => CoalescedStep::Ok(created),
-                        Err(e) => CoalescedStep::Err(e),
-                    }
-                })();
-                match step {
-                    CoalescedStep::Ok(created) => batch_created.push((idx, created)),
-                    CoalescedStep::NeedsSoloHook => deferred_solo.push(idx),
-                    CoalescedStep::Err(err) if err.is_map_full() => {
-                        map_full_err = Some(err);
-                        break;
-                    }
-                    CoalescedStep::Err(err) => attempt_errors.push((idx, err)),
-                }
-            }
-
-            // Preserve any hook-bearing batches discovered mid-loop BEFORE branching on `MapFull`
-            // so retries never re-execute them and retry exhaustion never turns them into `STORAGE_FULL`.
-            move_deferred_to_solo(&mut active_indices, &mut solo_indices, deferred_solo);
-
-            if map_full_err.is_none() {
-                if batch_created.is_empty() {
-                    drop(ctx);
-                    for (idx, err) in attempt_errors {
-                        final_outcomes[idx] = Some(Err(err));
-                    }
-                    break;
-                }
-                let committed_schema = Arc::clone(ctx.schema());
-                let commit_res =
-                    finalize_hardwood_feed_and_cursors(&mut ctx, false).and_then(|()| ctx.finish_and_commit(true));
-                match classify_coalesced_commit_result(commit_res) {
-                    CoalescedCommitAction::Committed(committed) => {
-                        let meta_res = match committed {
-                            Some((seq, receipt, sum)) => {
-                                if let Some(ref s) = sum {
-                                    self.hub.notify_commit(&committed_schema, s, self.watch_clock_ms());
-                                }
-                                Ok((seq, receipt))
-                            }
-                            None => retry_on_snapshot_expired(|| {
-                                eng.with_read_pinned(|ro, _| {
-                                    let seq = read_commit_seq(ro, &eng.dbs())?;
-                                    let txnid = ro.txnid();
-                                    Ok((seq, elmdb_storage::CommitReceipt { txnid, roots_sha256: [0u8; 32] }))
-                                })
-                            }),
-                        };
-                        for (idx, err) in attempt_errors {
-                            final_outcomes[idx] = Some(Err(err));
-                        }
-                        match meta_res {
-                            Ok((commit_seq, receipt)) => {
-                                for (idx, created_ids) in batch_created {
-                                    final_outcomes[idx] =
-                                        Some(Ok(BatchOutcome { commit_seq, receipt, created_ids, summary: None }));
-                                }
-                            }
-                            Err(err) => {
-                                for (idx, _) in batch_created {
-                                    final_outcomes[idx] = Some(Err(ElmdbError::new(err.code, err.message.clone())));
-                                }
-                            }
-                        }
-                        break;
-                    }
-                    CoalescedCommitAction::RetryMapFull(err) => {
-                        map_full_err = Some(err);
-                    }
-                    CoalescedCommitAction::Fail(err) => {
-                        for (idx, aerr) in attempt_errors {
-                            final_outcomes[idx] = Some(Err(aerr));
-                        }
-                        for (idx, _) in batch_created {
-                            final_outcomes[idx] = Some(Err(ElmdbError::new(err.code, err.message.clone())));
-                        }
-                        break;
-                    }
-                }
-            } else {
-                drop(ctx);
-            }
-
-            let _mf_err = map_full_err.expect("only MapFull reaches retry path");
-            let target = map_size_before.saturating_mul(2);
-            if eng.gate().grow_map(Some(target)).is_err() {
-                break;
-            }
-            op.record_growth();
-            active_indices.retain(|&idx| final_outcomes[idx].is_none());
-        }
-
-        // Any batch still unresolved in `active_indices` (after exhausting coalesced `MapFull`
-        // retries or a `grow_map` failure) falls back to solo execution so innocent siblings
-        // commit or receive their real per-batch error while only an oversized batch returns `STORAGE_FULL`.
-        solo_indices.append(&mut active_indices);
-
-        // Execute every potentially-hook-matching batch solo with `catch_unwind` isolation so a
-        // panicking Rust `beforeCommit` hook ONLY fails its own caller and never aborts siblings.
-        for idx in solo_indices {
-            if final_outcomes[idx].is_some() {
-                continue;
-            }
-            let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.execute_batch_single(eng, &batches[idx], op)
-            })) {
-                Ok(res) => res,
-                Err(payload) => {
-                    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
-                        format!("beforeCommit hook panicked: {s}")
-                    } else if let Some(s) = payload.downcast_ref::<String>() {
-                        format!("beforeCommit hook panicked: {s}")
-                    } else {
-                        "beforeCommit hook panicked".to_owned()
-                    };
-                    Err(ElmdbError::new(ErrorCode::HookAborted, msg))
-                }
-            };
-            final_outcomes[idx] = Some(outcome);
-        }
-
-        final_outcomes
-            .into_iter()
-            .map(|o| o.unwrap_or_else(|| Err(ElmdbError::new(ErrorCode::Internal, "missing group-commit outcome"))))
-            .collect()
     }
 
     /// Decodes a binary `elmdb-wire` batch buffer, executes it atomically, and returns `BatchResult`.
@@ -2224,16 +1690,13 @@ impl Database {
     /// Routes through the unified `transact_scoped` hook/commit pipeline so both Rust and host/JS
     /// `beforeCommit` hooks run, live watches receive direct delta notifications, and read-only/empty
     /// closures abort cleanly without bumping `commit_seq`.
-    pub fn transact<R>(
-        &self,
-        f: impl FnOnce(&mut TxnCtx<'_, HardwoodKvStore, OsVfs, SystemClock>) -> Result<R>,
-    ) -> Result<R> {
+    pub fn transact<R>(&self, f: impl FnOnce(&mut TxnCtx<'_, HardwoodKvStore, SystemClock>) -> Result<R>) -> Result<R> {
         self.forbid_inside_txn("transact")?;
         self.transact_scoped(TransactOptions::default(), || {
             // Temporarily take `ctx` out of `ACTIVE_TXNS` while keeping the slot present (`ctx: None`),
             // so any re-entrant `&Database` call inside `f` returns `InvalidArgument` cleanly instead
             // of panicking with `BorrowMutError` or deadlocking on `WriterLock`.
-            let taken_ctx = ACTIVE_TXNS.with(|m| -> Result<TxnCtx<'static, HardwoodKvStore, OsVfs, SystemClock>> {
+            let taken_ctx = ACTIVE_TXNS.with(|m| -> Result<TxnCtx<'static, HardwoodKvStore, SystemClock>> {
                 let mut map = m.borrow_mut();
                 map.get_mut(&self.id)
                     .and_then(|slot| slot.ctx.take())
@@ -2246,7 +1709,7 @@ impl Database {
         })
     }
 
-    pub fn register_before_commit(&self, hook: BeforeCommitHook<HardwoodKvStore, OsVfs, SystemClock>) -> Result<u64> {
+    pub fn register_before_commit(&self, hook: BeforeCommitHook<HardwoodKvStore, SystemClock>) -> Result<u64> {
         let eng = self.enter_op()?;
         self.forbid_inside_read_scope("registerBeforeCommit")?;
         self.require_writable()?;
@@ -2999,7 +2462,7 @@ impl Database {
         let eng = self.enter_op()?;
         self.require_writable()?;
         self.forbid_inside_txn("rebuild")?;
-        let op = crate::diagnostics::Op::rebuild(eng.gate().mode());
+        let op = crate::diagnostics::Op::rebuild(false);
         let res = op.in_scope(|| {
             let schema = self.fresh_schema(&eng)?;
             let idx_id = match index_name {
@@ -3023,45 +2486,33 @@ impl Database {
 
     /// Destroys all entities belonging to an archived type in a single atomic transaction.
     /// Routes through `transact_scoped_with_receipt` so both Rust and host/JS `beforeCommit` hooks
-    /// run, live watches receive direct deltas, 0-row purges abort without bumping `commit_seq`,
-    /// and `MDB_MAP_FULL` grows and retries automatically when zero hooks were invoked.
+    /// run, live watches receive direct deltas, and 0-row purges abort without bumping `commit_seq`.
     pub fn purge_archived(&self, type_name: &str) -> Result<u64> {
         let eng = self.enter_op()?;
         self.require_writable()?;
         self.forbid_inside_txn("purgeArchived")?;
         self.forbid_cross_db_write("purgeArchived")?;
-        for attempt in 0..=8 {
-            match self.transact_scoped_with_receipt(&eng, TransactOptions::default(), || {
-                self.with_active_ctx_mut(|tx| {
-                    let td = tx.schema().types.iter().find(|t| t.name == type_name).ok_or_else(|| {
+        let (count, _, _) = self.transact_scoped_with_receipt(&eng, TransactOptions::default(), || {
+            self.with_active_ctx_mut(|tx| {
+                let td =
+                    tx.schema().types.iter().find(|t| t.name == type_name).ok_or_else(|| {
                         ElmdbError::new(ErrorCode::UnknownType, format!("unknown type '{type_name}'"))
                     })?;
-                    if !td.archived {
-                        return Err(ElmdbError::new(
-                            ErrorCode::InvalidArgument,
-                            format!("type '{type_name}' is active; only archived types can be purged"),
-                        ));
-                    }
-                    let rows = tx.list_by_type(type_name, true)?;
-                    let count = rows.len() as u64;
-                    for row in rows {
-                        tx.exec(&WireOp::Destroy { target: EntityTarget::ExternalId(row.id) })?;
-                    }
-                    Ok(count)
-                })
-            }) {
-                (Ok((count, _, _)), _) => return Ok(count),
-                (Err(err), Some(info)) if err.is_map_full() => {
-                    let target = info.map_size_before.saturating_mul(2);
-                    eng.gate().grow_map(Some(target))?;
-                    if info.hooks_invoked || attempt == 8 {
-                        return Err(err);
-                    }
+                if !td.archived {
+                    return Err(ElmdbError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("type '{type_name}' is active; only archived types can be purged"),
+                    ));
                 }
-                (Err(err), _) => return Err(err),
-            }
-        }
-        unreachable!("retry loop returns on final attempt")
+                let rows = tx.list_by_type(type_name, true)?;
+                let count = rows.len() as u64;
+                for row in rows {
+                    tx.exec(&WireOp::Destroy { target: EntityTarget::ExternalId(row.id) })?;
+                }
+                Ok(count)
+            })
+        })?;
+        Ok(count)
     }
 
     pub fn stats(&self) -> Result<DatabaseStats> {
@@ -3082,7 +2533,7 @@ impl Database {
                 let dbs = eng.dbs();
                 let txnid = ro.txnid();
                 let commit_seq = txnid;
-                let freelist_pages = ro.freelist_pages()?;
+                let freelist_pages = 0u64;
                 let mut type_counts = BTreeMap::new();
                 for td in &schema.types {
                     let cnt = match count_type_keys(ro, &dbs, td.id, true)? {
@@ -3127,7 +2578,7 @@ impl Database {
         })?;
         let inv = self.hub.stats();
         let pc = self.query_engine.cache_stats();
-        let gate = eng.gate();
+        let store = eng.store();
         Ok(DatabaseStats {
             schema_epoch,
             commit_seq,
@@ -3139,8 +2590,8 @@ impl Database {
             tier2_slab_bytes: inv.tier2_slab_bytes,
             plan_cache_hits: pc.hits,
             plan_cache_misses: pc.misses,
-            map_size_bytes: gate.map_size() as u64,
-            page_size_bytes: gate.page_size() as u64,
+            map_size_bytes: store.map_size() as u64,
+            page_size_bytes: store.page_size() as u64,
             hnsw_pending_count,
             hnsw_tombstone_ratio,
             rank_residual_l1,
@@ -3205,7 +2656,7 @@ impl Database {
         let staging = parent.join(format!(".elmdb-backup-tmp-{pid}-{nonce}"));
         let mut cleanup = DirCleanupGuard(Some(staging.clone()));
 
-        eng.gate().copy_compacted(&staging)?;
+        eng.store().copy_compacted(&staging)?;
         {
             use std::io::Write;
             let mut marker = fs::File::create(staging.join(BACKUP_MARKER))
@@ -3276,13 +2727,6 @@ impl Database {
         // Release host hook closures even on panic unwind to break any
         // `Database -> host_hooks -> Arc<Database>` reference cycles on closed handles.
         let _clear_hooks = ClearHostHooksOnDrop(&self.host_hooks);
-        // Signal the periodic Grouped sync worker to stop without blocking so `close_within(Some(timeout))`
-        // strictly honors `timeout` even if the worker is currently blocked inside `eng.sync()` waiting
-        // on an active writer; `lifecycle.close` drains the worker's `OpGuard` within `timeout`, and we
-        // only join the thread after drain succeeds (and never during `close_at_exit`).
-        if let Some(ref worker) = self.grouped_sync {
-            worker.signal_stop();
-        }
         let read_only = self.read_only;
         let mut closed_store = false;
         let close_res = self.lifecycle.close(
@@ -3298,11 +2742,7 @@ impl Database {
                 let sync_res = if read_only || in_self_op {
                     Ok(())
                 } else if !propagate_sync_err {
-                    if self.durability == DurabilityMode::Unsafe {
-                        Ok(())
-                    } else {
-                        self.store.sync_at_exit(timeout.unwrap_or(Duration::from_secs(1))).map_err(ElmdbError::from)
-                    }
+                    self.store.sync_at_exit(timeout.unwrap_or(Duration::from_secs(1))).map_err(ElmdbError::from)
                 } else {
                     eng.sync()
                 };
@@ -3316,15 +2756,9 @@ impl Database {
             // Even when active-op drain timed out (including `close_at_exit` / `Drop`, where
             // `lifecycle.close` returns `Ok(())` without invoking `on_drained_close`), close the
             // underlying store within a small bounded budget so pending `waitDurable` waiters
-            // settle with `Closed` and `GroupedSyncWorker::drop` never blocks indefinitely.
+            // settle with `Closed`.
             let fallback_budget = timeout.map_or(Duration::from_millis(50), |t| t.min(Duration::from_millis(50)));
             self.store.close_with_timeout(Some(fallback_budget));
-        }
-        if close_res.is_ok()
-            && propagate_sync_err
-            && let Some(ref worker) = self.grouped_sync
-        {
-            worker.join();
         }
         close_res
     }
@@ -3479,21 +2913,6 @@ pub(crate) struct DumpSnapshot {
     pub next_rel_key: u64,
 }
 
-fn batch_is_definitely_hookless(schema: &CompiledSchema, ops: &[WireOp], hook_mask: &TypeMask) -> bool {
-    if hook_mask.is_empty() {
-        return true;
-    }
-    if hook_mask.is_all() {
-        return false;
-    }
-    ops.iter().all(|op| match op {
-        WireOp::Create { type_name, .. } | WireOp::Upsert { type_name, .. } => {
-            schema.type_by_name(type_name).is_some_and(|td| !hook_mask.contains(td.id))
-        }
-        _ => false,
-    })
-}
-
 fn read_canonical_row_resolved_in_txn<R: KvRead>(
     ro: &R,
     schema: &CompiledSchema,
@@ -3580,7 +2999,7 @@ fn read_canonical_edges_resolved_in_txn<R: KvRead>(
 }
 
 fn build_host_hook_delta(
-    ctx: &TxnCtx<'static, HardwoodKvStore, OsVfs, SystemClock>,
+    ctx: &TxnCtx<'static, HardwoodKvStore, SystemClock>,
     snap: &HookRoundSnapshot,
 ) -> Result<HostHookDelta> {
     let sc = ctx.schema();
@@ -3631,14 +3050,14 @@ fn build_host_hook_delta(
 
 struct RestoreCtxGuard {
     db_id: u64,
-    ctx: Option<TxnCtx<'static, HardwoodKvStore, OsVfs, SystemClock>>,
+    ctx: Option<TxnCtx<'static, HardwoodKvStore, SystemClock>>,
 }
 
 /// Writes same-commit `TREE_FEED` entries for all coalesced entity mutations and living relation
 /// endpoints, and prunes `TREE_FEED` below `min(active cursors)` once at unit commit finalization
 /// whenever any cursor was advanced or reset in this unit (`api-decisions.md` §14).
 fn finalize_hardwood_feed_and_cursors(
-    ctx: &mut TxnCtx<'_, HardwoodKvStore, OsVfs, SystemClock>,
+    ctx: &mut TxnCtx<'_, HardwoodKvStore, SystemClock>,
     cursors_touched: bool,
 ) -> Result<()> {
     if !ctx.is_dirty() {
@@ -3686,13 +3105,12 @@ fn finalize_hardwood_feed_and_cursors(
         }
     }
 
-    if let Some(hw_tx) = ctx.txn_mut().as_owned_txn_mut() {
-        if !entries.is_empty() {
-            hw_tx.write_feed_entries_in_tx(commit_seq, entries).map_err(|e| ElmdbError::from(StorageError::from(e)))?;
-        }
-        if cursors_touched {
-            hw_tx.prune_feed_to_active_cursors_in_tx().map_err(|e| ElmdbError::from(StorageError::from(e)))?;
-        }
+    let hw_tx = ctx.txn_mut();
+    if !entries.is_empty() {
+        hw_tx.write_feed_entries_in_tx(commit_seq, entries).map_err(|e| ElmdbError::from(StorageError::from(e)))?;
+    }
+    if cursors_touched {
+        hw_tx.prune_feed_to_active_cursors_in_tx().map_err(|e| ElmdbError::from(StorageError::from(e)))?;
     }
     Ok(())
 }
@@ -3759,32 +3177,6 @@ fn lookup_key_ext_id_in_txn<R: KvRead>(
     Ok(Some(hdr.ext_id))
 }
 
-#[inline]
-fn should_coalesce_strict_batch(mode: DurabilityMode, ops_empty: bool, host_hooks_empty: bool) -> bool {
-    mode == DurabilityMode::Strict && !ops_empty && host_hooks_empty
-}
-
-enum CoalescedCommitAction<T> {
-    Committed(T),
-    RetryMapFull(ElmdbError),
-    Fail(ElmdbError),
-}
-
-fn move_deferred_to_solo(active: &mut Vec<usize>, solo: &mut Vec<usize>, deferred: Vec<usize>) {
-    for idx in deferred {
-        active.retain(|&a| a != idx);
-        solo.push(idx);
-    }
-}
-
-fn classify_coalesced_commit_result<T>(res: Result<T>) -> CoalescedCommitAction<T> {
-    match res {
-        Ok(v) => CoalescedCommitAction::Committed(v),
-        Err(err) if err.is_map_full() => CoalescedCommitAction::RetryMapFull(err),
-        Err(err) => CoalescedCommitAction::Fail(err),
-    }
-}
-
 fn is_stale_index_race(eng: &EngineHandle, snap_epoch: u64, err: &ElmdbError) -> bool {
     err.code == ErrorCode::UnknownIndex && eng.schema().epoch != snap_epoch
 }
@@ -3814,21 +3206,6 @@ fn rank_drain_budget(max_entities: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn durability_mode_propagates_to_hardwood_gate() {
-        use elmdb_storage::KvStore;
-        for mode in [DurabilityMode::Strict, DurabilityMode::Grouped, DurabilityMode::Unsafe] {
-            let dir = tempfile::tempdir().unwrap();
-            let db = Database::open(dir.path(), OpenOptions { durability: mode, ..Default::default() }).unwrap();
-            let guard = db.lifecycle.handle.read().unwrap();
-            let eng = guard.as_ref().unwrap();
-            assert_eq!(eng.gate().mode(), mode);
-            assert!(eng.gate().store().has_native_durability());
-            drop(guard);
-            db.close().unwrap();
-        }
-    }
 
     #[test]
     fn batch_b_close_within_timeout_reports_error_for_writable_readonly_and_concurrent_waiters() {
@@ -4224,11 +3601,7 @@ mod tests {
         // 1. Item 1.4: `transact_scoped()` hitting `MDB_MAP_FULL` grows the map after aborting (without re-running
         //    the closure) so an immediate caller retry succeeds cleanly!
         let dir1 = tempfile::tempdir().unwrap();
-        let db1 = Database::open(
-            dir1.path(),
-            OpenOptions { map_size: Some(128 * 1024), durability: DurabilityMode::Grouped, ..OpenOptions::default() },
-        )
-        .unwrap();
+        let db1 = Database::open(dir1.path(), OpenOptions::default()).unwrap();
         let mut fields_def = BTreeMap::new();
         fields_def.insert("body".into(), FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false });
         let mut types = BTreeMap::new();
@@ -4310,24 +3683,19 @@ mod tests {
         // 3. Hardwood uses no `synced.v2` sidecar, and corrupting `data` header fails closed with `Corrupted`.
         let dir3 = tempfile::tempdir().unwrap();
         {
-            let db3 = Database::open(
-                dir3.path(),
-                OpenOptions { durability: DurabilityMode::Grouped, ..OpenOptions::default() },
-            )
-            .unwrap();
+            let db3 = Database::open(dir3.path(), OpenOptions::default()).unwrap();
             db3.set_schema(&schema).unwrap();
             db3.flush().unwrap();
             db3.close().unwrap();
         }
-        assert!(!dir3.path().join(elmdb_storage::SYNC_SIDECAR_NAME).exists());
+        assert!(!dir3.path().join("synced.v2").exists());
         let data_path = dir3.path().join("data");
         let mut data_bytes = fs::read(&data_path).unwrap();
         data_bytes[32] ^= 0xff;
         fs::write(&data_path, &data_bytes).unwrap();
-        let err =
-            Database::open(dir3.path(), OpenOptions { durability: DurabilityMode::Grouped, ..OpenOptions::default() })
-                .err()
-                .expect("corrupted hardwood data header must fail closed");
+        let err = Database::open(dir3.path(), OpenOptions::default())
+            .err()
+            .expect("corrupted hardwood data header must fail closed");
         assert_eq!(err.code, ErrorCode::Corrupted);
     }
 
@@ -4488,10 +3856,9 @@ mod tests {
         assert_eq!(ro.get_field("d1", "title").unwrap(), Some(CanonicalValue::String("v2".into())));
         {
             let eng = ro.enter_op().unwrap();
-            let store = eng.gate().store();
-            store.lock_map_read();
+            let store = eng.store();
             assert!(
-                store.begin_write(()).is_err(),
+                store.begin_write().is_err(),
                 "HardwoodKvStore opened with read_only: true must reject write transactions"
             );
         }
@@ -4532,10 +3899,9 @@ mod tests {
         assert!(ro_db.get_row("n1").unwrap().is_some());
         {
             let eng = ro_db.enter_op().unwrap();
-            let store = eng.gate().store();
-            store.lock_map_read();
+            let store = eng.store();
             assert!(
-                store.begin_write(()).is_err(),
+                store.begin_write().is_err(),
                 "HardwoodKvStore opened with read_only: true must reject write transactions"
             );
         }
@@ -4584,129 +3950,6 @@ mod tests {
     }
 
     #[test]
-    fn execute_coalesced_strict_batches_autogrows_on_mid_batch_map_full() {
-        use crate::protocol::{FieldDefinition, FieldSpec, TypeDefinition};
-        let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(
-            dir.path(),
-            OpenOptions { durability: DurabilityMode::Strict, map_size: Some(512 * 1024), ..OpenOptions::default() },
-        )
-        .unwrap();
-        let mut fields = BTreeMap::new();
-        fields.insert("payload".into(), FieldDefinition { kind: FieldSpec::String, optional: false, nullable: false });
-        let mut types = BTreeMap::new();
-        types.insert("Bulk".into(), TypeDefinition { fields, indexes: BTreeMap::new(), ..Default::default() });
-        db.set_schema(&Schema { dollar_schema: None, types, relations: BTreeMap::new() }).unwrap();
-
-        let make_incompressible = |mut x: u64, len: usize| -> String {
-            let mut s = String::with_capacity(len);
-            for _ in 0..len {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                s.push((0x21u8 + ((x as u8) % 94)) as char);
-            }
-            s
-        };
-        let b0 = vec![WireOp::Create {
-            type_name: "Bulk".into(),
-            external_id: Some("b0".into()),
-            fields: vec![("payload".into(), CanonicalValue::String(make_incompressible(0x1111_2222, 240 * 1024)))],
-        }];
-        let b1 = vec![WireOp::Create {
-            type_name: "Bulk".into(),
-            external_id: Some("b1".into()),
-            fields: vec![("payload".into(), CanonicalValue::String(make_incompressible(0x3333_4444, 320 * 1024)))],
-        }];
-
-        let _initial_map = db.stats().unwrap().map_size_bytes;
-        let outcomes = {
-            let eng = db.enter_op().unwrap();
-            let op = crate::diagnostics::Op::write(eng.gate().mode());
-            db.execute_coalesced_strict_batches(&eng, vec![b0, b1], &op)
-        };
-        assert_eq!(outcomes.len(), 2);
-        assert!(outcomes[0].is_ok(), "batch 0 failed: {:?}", outcomes[0]);
-        assert!(outcomes[1].is_ok(), "batch 1 failed: {:?}", outcomes[1]);
-        assert!(db.get_row("b0").unwrap().is_some());
-        assert!(db.get_row("b1").unwrap().is_some());
-
-        // Verify `move_deferred_to_solo` removes deferred indices from `active` and appends to `solo`.
-        let mut active = vec![0, 1, 2];
-        let mut solo = vec![9];
-        move_deferred_to_solo(&mut active, &mut solo, vec![1]);
-        assert_eq!(active, vec![0, 2]);
-        assert_eq!(solo, vec![9, 1]);
-
-        // Verify an invalid duplicate sibling coalesced alongside a valid batch and a MapFull-triggering
-        // batch preserves its exact non-MapFull error while valid siblings auto-grow and commit.
-        let dup_b = vec![WireOp::Create {
-            type_name: "Bulk".into(),
-            external_id: Some("b0".into()),
-            fields: vec![("payload".into(), CanonicalValue::String("dup".into()))],
-        }];
-        let small_ok = vec![WireOp::Create {
-            type_name: "Bulk".into(),
-            external_id: Some("b_small".into()),
-            fields: vec![("payload".into(), CanonicalValue::String("ok".into()))],
-        }];
-        let big_grow = vec![WireOp::Create {
-            type_name: "Bulk".into(),
-            external_id: Some("b_big".into()),
-            fields: vec![("payload".into(), CanonicalValue::String(make_incompressible(0x5555_6666, 900 * 1024)))],
-        }];
-        let mix = {
-            let eng = db.enter_op().unwrap();
-            let op = crate::diagnostics::Op::write(eng.gate().mode());
-            db.execute_coalesced_strict_batches(&eng, vec![dup_b, small_ok, big_grow], &op)
-        };
-        assert_eq!(mix.len(), 3);
-        assert_eq!(mix[0].as_ref().unwrap_err().code, ErrorCode::EntityAlreadyExists);
-        assert!(mix[1].is_ok(), "innocent small sibling must succeed: {:?}", mix[1]);
-        assert!(mix[2].is_ok(), "large sibling must auto-grow and succeed: {:?}", mix[2]);
-        db.close().unwrap();
-    }
-
-    #[test]
-    fn grouped_sync_worker_signal_stop_join_shutdown_and_drop() {
-        let tmp = tempfile::tempdir().unwrap();
-        let db = Database::open(
-            tmp.path(),
-            OpenOptions {
-                durability: DurabilityMode::Grouped,
-                group_commit_interval: Duration::ZERO,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        // 1. `signal_stop()` + `join()` wakes a 60s sleeping worker promptly and clears `handle`.
-        let w1 = GroupedSyncWorker::start(Arc::downgrade(&db.lifecycle), Duration::from_secs(60)).unwrap();
-        let t0 = std::time::Instant::now();
-        w1.signal_stop();
-        w1.join();
-        assert!(t0.elapsed() < Duration::from_secs(5), "signal_stop must wake sleeping worker immediately");
-        assert!(w1.handle.lock().unwrap().is_none(), "join must take and join thread handle");
-
-        // 2. `shutdown(true)` wakes and joins a 60s sleeping worker promptly.
-        let w2 = GroupedSyncWorker::start(Arc::downgrade(&db.lifecycle), Duration::from_secs(60)).unwrap();
-        let t1 = std::time::Instant::now();
-        w2.shutdown(true);
-        assert!(t1.elapsed() < Duration::from_secs(5), "shutdown(true) must wake and join worker");
-        assert!(w2.handle.lock().unwrap().is_none());
-
-        // 3. `Drop` wakes and joins a 60s sleeping worker promptly (verified via `Arc::strong_count` on `mu`).
-        let w3 = GroupedSyncWorker::start(Arc::downgrade(&db.lifecycle), Duration::from_secs(60)).unwrap();
-        let mu_probe = Arc::downgrade(&w3.mu);
-        let t2 = std::time::Instant::now();
-        drop(w3);
-        assert!(t2.elapsed() < Duration::from_secs(5), "Drop must wake and join worker");
-        assert_eq!(mu_probe.strong_count(), 0, "worker thread must have exited before Drop returned");
-
-        db.close().unwrap();
-    }
-
-    #[test]
     fn stack3_is_stale_index_race_checks_code_and_epoch() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
@@ -4726,20 +3969,9 @@ mod tests {
     }
 
     #[test]
-    fn stack4_observe_watch_clock_boundaries_and_batch_hookless_partition() {
+    fn stack4_observe_watch_clock_boundaries_and_vector_drain_compact() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
-        let schema: Schema = serde_json::from_value(serde_json::json!({
-            "types": {
-                "Hooked": { "fields": { "x": { "type": "string" } }, "indexes": {} },
-                "Plain": { "fields": { "x": { "type": "string" } }, "indexes": {} }
-            },
-            "relations": {}
-        }))
-        .unwrap();
-        db.set_schema(&schema).unwrap();
-
-        // 1. `observe_watch_clock` exact forward + `MAX_BACKWARD_CLOCK_STEP_MS` boundary + outlier recovery:
         let base = 10_000_000u64;
         db.observe_watch_clock(base);
         assert_eq!(db.watch_clock_ms(), base);
@@ -4753,162 +3985,10 @@ mod tests {
         );
         db.observe_watch_clock(u64::MAX);
         assert_eq!(db.watch_clock_ms(), elmdb_invalidation::MAX_WATCH_NOW_MS);
-
-        // 2. `batch_is_definitely_hookless` covers empty mask, TypeMask::all, non-matching Create,
-        //    matching Create, and Patch (unknown TypeId -> conservative false):
-        let compiled = db.schema().unwrap();
-        let hooked_tid = compiled.type_by_name("Hooked").unwrap().id;
-        let mut hmask = TypeMask::empty();
-        hmask.insert(hooked_tid);
-        let create_plain = vec![WireOp::Create {
-            type_name: "Plain".into(),
-            external_id: Some("p1".into()),
-            fields: vec![("x".into(), CanonicalValue::String("a".into()))],
-        }];
-        let create_hooked = vec![WireOp::Create {
-            type_name: "Hooked".into(),
-            external_id: Some("h1".into()),
-            fields: vec![("x".into(), CanonicalValue::String("a".into()))],
-        }];
-        let patch_any = vec![WireOp::Patch {
-            target: EntityTarget::ExternalId("p1".into()),
-            fields: vec![("x".into(), CanonicalValue::String("b".into()))],
-        }];
-        assert!(batch_is_definitely_hookless(&compiled, &create_hooked, &TypeMask::empty()));
-        assert!(!batch_is_definitely_hookless(&compiled, &create_plain, &TypeMask::all()));
-        assert!(batch_is_definitely_hookless(&compiled, &create_plain, &hmask));
-        assert!(!batch_is_definitely_hookless(&compiled, &create_hooked, &hmask));
-        assert!(!batch_is_definitely_hookless(&compiled, &patch_any, &hmask));
-
-        // 3. `execute_coalesced_strict_batches` with 1 Plain + 1 Hooked batch routes both cleanly,
-        //    and a non-MapFull error (AlreadyExists) in batch 0 MUST NOT trigger MapFull retry or fail sibling batch 1
-        //    (kills `CoalescedStep::Err(err) if err.is_map_full() -> true` at line 1105!):
-        let eng = db.enter_op().unwrap();
-        let _hid = eng.register_before_commit(BeforeCommitHook { wants: hmask, callback: Arc::new(|_| Ok(())) });
-        let op = crate::diagnostics::Op::write(DurabilityMode::Strict);
-        let outcomes = db.execute_coalesced_strict_batches(&eng, vec![create_plain.clone(), create_hooked], &op);
-        assert_eq!(outcomes.len(), 2);
-        assert!(outcomes[0].is_ok());
-        assert!(outcomes[1].is_ok());
-
-        let map_before = eng.gate().map_size();
-        let create_plain2 = vec![WireOp::Create {
-            type_name: "Plain".into(),
-            external_id: Some("p2".into()),
-            fields: vec![("x".into(), CanonicalValue::String("c".into()))],
-        }];
-        let mixed = db.execute_coalesced_strict_batches(&eng, vec![create_plain, create_plain2], &op);
-        assert_eq!(mixed.len(), 2);
-        assert_eq!(mixed[0].as_ref().unwrap_err().code, ErrorCode::EntityAlreadyExists);
-        assert!(mixed[1].is_ok(), "sibling batch must commit cleanly despite batch 0 AlreadyExists");
-        assert_eq!(eng.gate().map_size(), map_before, "non-MapFull batch error must not grow map");
-
-        // 4. Host-hook fallback inside `execute_coalesced_strict_batches` MUST still isolate a
-        //    panicking hook to its own batch so sibling callers succeed cleanly (never unwinding into GroupCommitQueue).
-        let _host_id = db
-            .register_host_before_commit(
-                TypeMask::all(),
-                Arc::new(|delta| {
-                    if delta.entities.iter().any(|e| e.type_name == "Hooked") {
-                        panic!("injected host hook panic");
-                    }
-                    Ok(None)
-                }),
-            )
-            .unwrap();
-        let create_hooked2 = vec![WireOp::Create {
-            type_name: "Hooked".into(),
-            external_id: Some("h2".into()),
-            fields: vec![("x".into(), CanonicalValue::String("boom".into()))],
-        }];
-        let create_plain3 = vec![WireOp::Create {
-            type_name: "Plain".into(),
-            external_id: Some("p3".into()),
-            fields: vec![("x".into(), CanonicalValue::String("safe".into()))],
-        }];
-        let host_outcomes = db.execute_coalesced_strict_batches(&eng, vec![create_hooked2, create_plain3], &op);
-        assert_eq!(host_outcomes.len(), 2);
-        assert_eq!(host_outcomes[0].as_ref().unwrap_err().code, ErrorCode::HookAborted);
-        assert!(host_outcomes[1].is_ok(), "sibling batch must succeed when host hook panics on batch 0");
-
-        drop(eng);
-        db.close().unwrap();
-    }
-
-    #[test]
-    fn stack5_strict_coalescing_routing_host_hook_fallback_and_commit_err_classification() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        // 1. Exhaustive routing predicate check (`should_coalesce_strict_batch`):
-        assert!(should_coalesce_strict_batch(DurabilityMode::Strict, false, true));
-        assert!(!should_coalesce_strict_batch(DurabilityMode::Grouped, false, true));
-        assert!(!should_coalesce_strict_batch(DurabilityMode::Unsafe, false, true));
-        assert!(!should_coalesce_strict_batch(DurabilityMode::Strict, true, true));
-        assert!(!should_coalesce_strict_batch(DurabilityMode::Strict, false, false));
-
-        // 2. Commit error classification (`classify_coalesced_commit_result`):
-        assert!(matches!(classify_coalesced_commit_result(Ok(1u32)), CoalescedCommitAction::Committed(1)));
-        assert!(matches!(
-            classify_coalesced_commit_result::<u32>(
-                Err(elmdb_storage::StorageError::MapFull { map_size: 4096 }.into())
-            ),
-            CoalescedCommitAction::RetryMapFull(_)
-        ));
-        assert!(matches!(
-            classify_coalesced_commit_result::<u32>(Err(ElmdbError::new(ErrorCode::StorageFull, "disk full"))),
-            CoalescedCommitAction::Fail(_)
-        ));
-        assert!(matches!(
-            classify_coalesced_commit_result::<u32>(Err(ElmdbError::new(ErrorCode::Io, "io"))),
-            CoalescedCommitAction::Fail(_)
-        ));
-
-        // 3. Host hook registered while `execute_coalesced_strict_batches` runs multi-batch slice MUST
-        //    fall back to `execute_batch_single` and fire the host hook for EVERY batch (kills `delete !` at 1015)!
-        let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(dir.path(), OpenOptions { durability: DurabilityMode::Strict, ..Default::default() })
-            .unwrap();
-        let schema: Schema = serde_json::from_value(serde_json::json!({
-            "types": { "Item": { "fields": { "v": { "type": "string" } }, "indexes": {} } },
-            "relations": {}
-        }))
-        .unwrap();
-        db.set_schema(&schema).unwrap();
-
-        let hook_calls = Arc::new(AtomicUsize::new(0));
-        let hc = Arc::clone(&hook_calls);
-        let hid = db
-            .register_host_before_commit(
-                TypeMask::all(),
-                Arc::new(move |_snap| {
-                    hc.fetch_add(1, Ordering::SeqCst);
-                    Ok(None)
-                }),
-            )
-            .unwrap();
-        let eng = db.enter_op().unwrap();
-        let op = crate::diagnostics::Op::write(DurabilityMode::Strict);
-        let b0 = vec![WireOp::Create {
-            type_name: "Item".into(),
-            external_id: Some("i0".into()),
-            fields: vec![("v".into(), CanonicalValue::String("a".into()))],
-        }];
-        let b1 = vec![WireOp::Create {
-            type_name: "Item".into(),
-            external_id: Some("i1".into()),
-            fields: vec![("v".into(), CanonicalValue::String("b".into()))],
-        }];
-        let outcomes = db.execute_coalesced_strict_batches(&eng, vec![b0, b1], &op);
-        assert_eq!(outcomes.len(), 2);
-        assert!(outcomes[0].is_ok());
-        assert!(outcomes[1].is_ok());
-        assert_eq!(hook_calls.load(Ordering::SeqCst), 2, "host hook must run for every batch");
-        drop(eng);
-        db.unregister_before_commit(hid);
         db.close().unwrap();
 
-        // 4. `drain_vector_pending` + `compact_vector_index` exercise unknown-index rejection,
-        //    pending drain without auto-compaction, and explicit shadow-slot compaction!
+        // `drain_vector_pending` + `compact_vector_index` exercise unknown-index rejection,
+        // pending drain without auto-compaction, and explicit shadow-slot compaction!
         let vdir = tempfile::tempdir().unwrap();
         let vdb = Database::open(vdir.path(), OpenOptions::default()).unwrap();
         let vschema: Schema = serde_json::from_value(serde_json::json!({
@@ -4965,8 +4045,7 @@ mod tests {
         assert_eq!(rank_drain_budget(usize::MAX), rank::FLUSH_PUSH_BUDGET);
 
         let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(dir.path(), OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() })
-            .unwrap();
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
         let schema: Schema = serde_json::from_value(serde_json::json!({
             "types": {
                 "Doc": {
@@ -5078,7 +4157,7 @@ mod tests {
         assert_eq!(c3.destroyed, vec!["d2"]);
 
         // 2. Durability queries + wait_durable_async settle.
-        assert_eq!(db.durable(r1.commit_seq).unwrap(), Durability::Durable);
+        assert_eq!(db.durable(r1.commit_seq).unwrap(), Durability::NotYet);
         let (tx_d, rx_d) = std::sync::mpsc::channel();
         db.wait_durable_async(
             r1.commit_seq,
@@ -5091,6 +4170,7 @@ mod tests {
             elmdb_hardwood::WaitDurableOutcome::Durable { durable_seq }
                 if elmdb_hardwood::seq_to_u64(durable_seq) >= r1.commit_seq
         ));
+        assert_eq!(db.durable(r1.commit_seq).unwrap(), Durability::Durable);
 
         // 3. Cursors: read_cursor, advance_cursor (error outside txn, RYOW inside txn, prune), reset_cursor (in-txn & standalone).
         assert!(db.read_cursor("idx").unwrap().is_none());
@@ -5208,57 +4288,33 @@ mod tests {
         assert!(matches!(rx_c.recv().unwrap(), Err(HardwoodError::Closed)));
 
         let dir_close = tempfile::tempdir().unwrap();
-        let db_err =
-            Database::open(dir_close.path(), OpenOptions { durability: DurabilityMode::Grouped, ..Default::default() })
-                .unwrap();
+        let db_err = Database::open(dir_close.path(), OpenOptions::default()).unwrap();
         db_err.store.close_with_timeout(None);
         assert!(db_err.close().is_err(), "close() must propagate eng.sync() failure when actor is closed");
 
         let dir_exit = tempfile::tempdir().unwrap();
-        let db_exit =
-            Database::open(dir_exit.path(), OpenOptions { durability: DurabilityMode::Grouped, ..Default::default() })
-                .unwrap();
+        let db_exit = Database::open(dir_exit.path(), OpenOptions::default()).unwrap();
         db_exit.store.close_with_timeout(None);
         db_exit
             .close_at_exit(Duration::from_millis(500))
             .expect("close_at_exit() must use sync_at_exit fallback when actor is closed");
 
         // `close_at_exit()` swallows its own return error (`propagate_sync_err == false`) while
-        // recording the sync outcome for subsequent `close()` callers: on `Grouped` it must invoke
-        // `sync_at_exit` (recording an error when the closed actor's directory is gone), while on
-        // `Unsafe` it must skip `sync_at_exit` (recording `Ok(())`).
-        let dir_grouped_gone = tempfile::tempdir().unwrap();
-        let db_grouped_gone = Database::open(
-            dir_grouped_gone.path(),
-            OpenOptions { durability: DurabilityMode::Grouped, ..Default::default() },
-        )
-        .unwrap();
-        db_grouped_gone.store.close_with_timeout(None);
-        std::fs::remove_dir_all(dir_grouped_gone.path()).unwrap();
-        db_grouped_gone.close_at_exit(Duration::from_millis(500)).unwrap();
-        assert!(
-            db_grouped_gone.close().is_err(),
-            "close_at_exit() on Grouped mode must invoke sync_at_exit and record its error",
-        );
-
-        let dir_unsafe_gone = tempfile::tempdir().unwrap();
-        let db_unsafe_gone = Database::open(
-            dir_unsafe_gone.path(),
-            OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() },
-        )
-        .unwrap();
-        db_unsafe_gone.store.close_with_timeout(None);
-        std::fs::remove_dir_all(dir_unsafe_gone.path()).unwrap();
-        db_unsafe_gone.close_at_exit(Duration::from_millis(500)).unwrap();
-        db_unsafe_gone.close().expect("close_at_exit() on Unsafe mode must skip sync_at_exit");
+        // recording the sync outcome for subsequent `close()` callers: it must invoke
+        // `sync_at_exit` (recording an error when the closed actor's directory is gone).
+        let dir_gone = tempfile::tempdir().unwrap();
+        let db_gone = Database::open(dir_gone.path(), OpenOptions::default()).unwrap();
+        db_gone.store.close_with_timeout(None);
+        std::fs::remove_dir_all(dir_gone.path()).unwrap();
+        db_gone.close_at_exit(Duration::from_millis(500)).unwrap();
+        assert!(db_gone.close().is_err(), "close_at_exit() must invoke sync_at_exit and record its error",);
     }
 
     #[test]
     fn read_view_read_cursor_nested_scope_guard_and_retry_boundary() {
         // 1. `ReadView::read_cursor` returns stored cursor value inside `read_scoped`.
         let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(dir.path(), OpenOptions { durability: DurabilityMode::Unsafe, ..Default::default() })
-            .unwrap();
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
         let schema: Schema = serde_json::from_value(serde_json::json!({
             "types": { "Note": { "fields": { "t": { "type": "string" } } } },
             "relations": { "LINKS": { "endpoints": [{ "source": "Note", "target": "Note" }] } }
@@ -5421,30 +4477,9 @@ mod tests {
         db.set_schema(&schema2).unwrap();
         assert_eq!(db.query_engine.cache_stats().entries, 0, "schema epoch change must clear plan cache");
 
-        // `is_read_seq_durable`: Strict DB is durable immediately after commit, Grouped (no timer) is not.
-        let dir_safe = tempfile::tempdir().unwrap();
-        let db_safe = Database::open(
-            dir_safe.path(),
-            OpenOptions { durability: DurabilityMode::Strict, ..OpenOptions::default() },
-        )
-        .unwrap();
-        assert!(db_safe.is_read_seq_durable(0).unwrap());
-        db_safe.set_schema(&schema).unwrap();
-        let safe_seq = db_safe.last_commit().unwrap();
-        assert!(safe_seq > 0);
-        assert!(db_safe.is_read_seq_durable(safe_seq).unwrap());
-        db_safe.close().unwrap();
-
+        // `is_read_seq_durable`: unsynced commit is not yet durable until `sync()` or `wait_durable_async()`.
         let dir_grp = tempfile::tempdir().unwrap();
-        let db_grp = Database::open(
-            dir_grp.path(),
-            OpenOptions {
-                durability: DurabilityMode::Grouped,
-                group_commit_interval: Duration::ZERO,
-                ..OpenOptions::default()
-            },
-        )
-        .unwrap();
+        let db_grp = Database::open(dir_grp.path(), OpenOptions::default()).unwrap();
         assert!(db_grp.is_read_seq_durable(0).unwrap());
         assert_eq!(db_grp.durability_worker_sync_count(), 0);
         db_grp.set_schema(&schema).unwrap();
@@ -5463,6 +4498,7 @@ mod tests {
         };
         let out1 = wait_seq(grp_seq);
         assert!(matches!(out1, elmdb_hardwood::WaitDurableOutcome::Durable { .. }));
+        assert!(db_grp.is_read_seq_durable(grp_seq).unwrap());
         assert_eq!(db_grp.durability_worker_sync_count(), 1);
         db_grp
             .execute_batch(&[WireOp::Create {
@@ -5494,15 +4530,7 @@ mod tests {
         let path = dir.path().to_path_buf();
         // Open on a background thread with `owner_thread: Some(main_tid)` (simulating `openAsync`).
         let db = std::thread::spawn(move || {
-            Database::open(
-                &path,
-                OpenOptions {
-                    durability: DurabilityMode::Grouped,
-                    owner_thread: Some(main_tid),
-                    ..OpenOptions::default()
-                },
-            )
-            .unwrap()
+            Database::open(&path, OpenOptions { owner_thread: Some(main_tid), ..OpenOptions::default() }).unwrap()
         })
         .join()
         .unwrap();
@@ -5547,15 +4575,7 @@ mod tests {
     #[test]
     fn stage1a_close_at_exit_drain_timeout_still_closes_store_without_hanging() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(
-            dir.path(),
-            OpenOptions {
-                durability: DurabilityMode::Grouped,
-                group_commit_interval: Duration::from_secs(60),
-                ..OpenOptions::default()
-            },
-        )
-        .unwrap();
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
         // Hold a LifecycleGuard so `close_at_exit` hits drain timeout (`on_drained_close` skipped).
         let held = db.lifecycle.enter_op().unwrap();
         db.close_at_exit(Duration::from_millis(20)).unwrap();
@@ -5570,15 +4590,7 @@ mod tests {
         use std::io::{Seek, SeekFrom, Write};
 
         let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(
-            dir.path(),
-            OpenOptions {
-                durability: DurabilityMode::Grouped,
-                group_commit_interval: Duration::ZERO,
-                ..OpenOptions::default()
-            },
-        )
-        .unwrap();
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
         let schema: Schema = serde_json::from_value(serde_json::json!({
             "types": { "Note": { "fields": { "t": { "type": "string" } } } },
             "relations": {}
@@ -5676,15 +4688,7 @@ mod tests {
             f.write_all(&[0xAA; 2 * 4096]).unwrap();
             f.sync_all().unwrap();
         }
-        let rec = Database::open(
-            crash_dir.path(),
-            OpenOptions {
-                durability: DurabilityMode::Grouped,
-                group_commit_interval: Duration::ZERO,
-                ..OpenOptions::default()
-            },
-        )
-        .unwrap();
+        let rec = Database::open(crash_dir.path(), OpenOptions::default()).unwrap();
         assert!(rec.open_report().restored.is_some(), "crash_dir must report restored");
 
         // Lost commit S2 is refused BEFORE callback runs with `ErrorCode::DurabilityLost` and zero writes.

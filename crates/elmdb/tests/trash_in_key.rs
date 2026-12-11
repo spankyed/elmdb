@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use elmdb::{
-    BuildPolicy, CanonicalValue, Database, DurabilityMode, EntityTarget, ErrorCode, OpenOptions, QueryAnswerBody,
-    QuerySpec, Schema, WatchPolicy, WireOp,
+    BuildPolicy, CanonicalValue, Database, EntityTarget, ErrorCode, OpenOptions, QueryAnswerBody, QuerySpec, Schema,
+    WatchPolicy, WireOp,
 };
 use elmdb_engine::DB_FORMAT_VERSION;
 use elmdb_hardwood::{HardwoodError, HardwoodStore, TREE_META};
@@ -34,11 +34,7 @@ fn format_version_is_4_and_rejects_pre_trash_in_key_format_3_database() {
     {
         let db = Database::open(
             dir.path(),
-            OpenOptions {
-                durability: DurabilityMode::Unsafe,
-                build_policy: BuildPolicy::EagerInSchemaChange,
-                ..Default::default()
-            },
+            OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
         )
         .unwrap();
         db.set_schema(&item_schema()).unwrap();
@@ -59,11 +55,7 @@ fn format_version_is_4_and_rejects_pre_trash_in_key_format_3_database() {
 
     let err = Database::open(
         dir.path(),
-        OpenOptions {
-            durability: DurabilityMode::Unsafe,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .err()
     .expect("format_version == 3 database must fail closed after trash-in-key cutover");
@@ -82,11 +74,7 @@ fn trash_and_restore_invalidate_both_live_and_with_trashed_count_watches() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(
         dir.path(),
-        OpenOptions {
-            durability: DurabilityMode::Unsafe,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .unwrap();
     db.set_schema(&item_schema()).unwrap();
@@ -175,11 +163,7 @@ fn replace_with_rejects_format_3_source_without_overwriting_live_v4_database() {
     // 1. Build a healthy v4 destination database with 1 live + 1 trashed entity.
     let dst = Database::open(
         dst_dir.path(),
-        OpenOptions {
-            durability: DurabilityMode::Unsafe,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .unwrap();
     dst.set_schema(&item_schema()).unwrap();
@@ -202,11 +186,7 @@ fn replace_with_rejects_format_3_source_without_overwriting_live_v4_database() {
     {
         let src = Database::open(
             src_dir.path(),
-            OpenOptions {
-                durability: DurabilityMode::Unsafe,
-                build_policy: BuildPolicy::EagerInSchemaChange,
-                ..Default::default()
-            },
+            OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
         )
         .unwrap();
         src.set_schema(&item_schema()).unwrap();
@@ -260,11 +240,7 @@ fn replace_with_rejects_format_3_source_without_overwriting_live_v4_database() {
     // Reopen must also succeed cleanly at format version 4.
     let reopened = Database::open(
         dst_dir.path(),
-        OpenOptions {
-            durability: DurabilityMode::Unsafe,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .unwrap();
     assert!(reopened.check(None).unwrap().clean);
@@ -296,11 +272,7 @@ fn count_type_keys_hardwood_explain_pushdown_and_types_watch_invalidation() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(
         dir.path(),
-        OpenOptions {
-            durability: DurabilityMode::Unsafe,
-            build_policy: BuildPolicy::EagerInSchemaChange,
-            ..Default::default()
-        },
+        OpenOptions { build_policy: BuildPolicy::EagerInSchemaChange, ..Default::default() },
     )
     .unwrap();
     db.set_schema(&multi_schema).unwrap();
