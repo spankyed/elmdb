@@ -127,6 +127,7 @@ jobs:
       - run: cargo xtask check-generated
       - run: cargo xtask check-versions
       - run: cargo xtask check-workspace-deps
+      - run: cargo xtask check-layers
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: cargo-about@0.9.3
