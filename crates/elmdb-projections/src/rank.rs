@@ -1217,7 +1217,20 @@ pub fn check_rank<R: KvRead>(
         return Ok(mismatches);
     };
 
-    let meta = load_meta(txn, db)?;
+    let (meta, meta_entries) = match txn.get(db, &[TAG_META])? {
+        Some(raw) => match RankMeta::decode(&raw) {
+            Ok(m) => (m, 1u64),
+            Err(e) => {
+                mismatches.push(IndexMismatch {
+                    index_id,
+                    index_name: index_name.to_owned(),
+                    detail: format!("corrupt rank meta: {}", e.message),
+                });
+                return Ok(mismatches);
+            }
+        },
+        None => (RankMeta::default(), 0u64),
+    };
     let alpha = meta.damping;
     let teleport = 1.0 - alpha;
 
@@ -1239,7 +1252,18 @@ pub fn check_rank<R: KvRead>(
                 return Ok(mismatches);
             }
             let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
-            nodes.insert(ek, RankNode::decode(&v)?);
+            let node = match RankNode::decode(&v) {
+                Ok(n) => n,
+                Err(e) => {
+                    mismatches.push(IndexMismatch {
+                        index_id,
+                        index_name: index_name.to_owned(),
+                        detail: format!("corrupt rank node value for {ek:?}: {}", e.message),
+                    });
+                    return Ok(mismatches);
+                }
+            };
+            nodes.insert(ek, node);
             step = cur.next()?;
         }
     }
@@ -1317,6 +1341,7 @@ pub fn check_rank<R: KvRead>(
 
     // 2b. Verify `TAG_DIRTY` has no corrupt, dangling, or spurious clean entries (both directions).
     let mut dirty_keys: rustc_hash::FxHashSet<EntityKey> = rustc_hash::FxHashSet::default();
+    let mut dirty_entry_count = 0u64;
     {
         let mut cur = txn.cursor(db)?;
         let mut step = cur.seek_ge(&[TAG_DIRTY])?;
@@ -1332,6 +1357,7 @@ pub fn check_rank<R: KvRead>(
                 });
                 return Ok(mismatches);
             }
+            dirty_entry_count += 1;
             let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
             match nodes.get(&ek) {
                 None => {
@@ -1360,6 +1386,17 @@ pub fn check_rank<R: KvRead>(
             }
             step = cur.next()?;
         }
+    }
+
+    // 2c. Verify total sub-DB entry count matches `meta + nodes + order + dirty` (catches stray keys / unknown tags).
+    let expected_entries = meta_entries + nodes.len() as u64 + order_count as u64 + dirty_entry_count;
+    let actual_entries = txn.entries(db)?;
+    if actual_entries != expected_entries {
+        mismatches.push(IndexMismatch {
+            index_id,
+            index_name: index_name.to_owned(),
+            detail: format!("rank sub-DB entry count {actual_entries} != expected {expected_entries} (stray keys)"),
+        });
     }
 
     // 3. Recompute exact normalized `out_weight`, `TAG_DIRTY` coverage, and exact ZLG residual!
@@ -2822,5 +2859,89 @@ mod rebuild_tests {
             vec![(0, 10), (2, 8)],
             "second refill must scan only max_pushes - pushes (8), got {refills:?}"
         );
+    }
+
+    #[test]
+    fn stage1c2b_check_rank_reports_corrupt_meta_corrupt_node_and_stray_keys() {
+        let eng = open_rank_test_sim("/sim-rank-h6");
+        eng.execute_batch(&[WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some("d1".into()),
+            fields: vec![("name".into(), CanonicalValue::String("d1".into()))],
+        }])
+        .unwrap();
+        let rid = eng.schema().indexes.iter().find(|i| i.name == "r").unwrap().id;
+        let ek = eng.get_row("d1").unwrap().unwrap().key;
+        flush_rank(&eng, rid).unwrap();
+
+        let run_check = || {
+            eng.run_maintenance_write(|txn, schema, dbs| {
+                let def = schema.index_by_id(rid).unwrap();
+                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let IndexKind::Rank { relations, weighted } = &def.kind else { unreachable!() };
+                check_rank(
+                    txn,
+                    dbs,
+                    Some(db),
+                    rid,
+                    &def.name,
+                    RankSpec { type_id: def.type_id, relations, weighted: *weighted },
+                )
+            })
+            .unwrap()
+            .0
+        };
+        assert!(run_check().is_empty());
+
+        // 1. Stray key under unknown tag (0xFF) is caught by `txn.entries(db)` total check.
+        eng.run_maintenance_write(|txn, schema, _dbs| {
+            let def = schema.index_by_id(rid).unwrap();
+            let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            txn.put(db, &[0xFF, 0x01], b"stray")?;
+            Ok(())
+        })
+        .unwrap();
+        let m_stray = run_check();
+        assert!(m_stray.iter().any(|m| m.detail.contains("stray")), "got {m_stray:?}");
+        eng.run_maintenance_write(|txn, schema, _dbs| {
+            let def = schema.index_by_id(rid).unwrap();
+            let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            txn.del(db, &[0xFF, 0x01])?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(run_check().is_empty());
+
+        // 2. Corrupt `RankNode` value reports `IndexMismatch` instead of returning `Err(Corrupted)`.
+        let saved_node = eng
+            .run_maintenance_write(|txn, schema, _dbs| {
+                let def = schema.index_by_id(rid).unwrap();
+                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                let prev = txn.get(db, &node_key(ek))?.unwrap().into_owned();
+                txn.put(db, &node_key(ek), &[0xAA, 0xBB])?;
+                Ok(prev)
+            })
+            .unwrap()
+            .0;
+        let m_node = run_check();
+        assert!(m_node.iter().any(|m| m.detail.contains("corrupt rank node value")), "got {m_node:?}");
+        eng.run_maintenance_write(|txn, schema, _dbs| {
+            let def = schema.index_by_id(rid).unwrap();
+            let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            txn.put(db, &node_key(ek), &saved_node)?;
+            Ok(())
+        })
+        .unwrap();
+
+        // 3. Corrupt `RankMeta` value reports `IndexMismatch` instead of returning `Err(Corrupted)`.
+        eng.run_maintenance_write(|txn, schema, _dbs| {
+            let def = schema.index_by_id(rid).unwrap();
+            let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+            txn.put(db, &[TAG_META], &[0x01, 0x02])?;
+            Ok(())
+        })
+        .unwrap();
+        let m_meta = run_check();
+        assert!(m_meta.iter().any(|m| m.detail.contains("corrupt rank meta")), "got {m_meta:?}");
     }
 }

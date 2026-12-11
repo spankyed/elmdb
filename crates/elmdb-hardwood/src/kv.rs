@@ -15,7 +15,7 @@ use elmdb_storage::locks::sync::{Arc, RwLock};
 use elmdb_storage::{DbFlags, KvBytes, KvCursor, KvEntry, KvMut, KvRead, StorageError, SubDbHandle};
 use hardwood::{Commit, Row, Seq, Snap, Tx};
 
-use crate::cursors::{StoredCursorValue, read_cursor_snap};
+use crate::cursors::{DumpCursorEntry, StoredCursorValue, list_cursors_for_dump_snap, read_cursor_snap};
 use crate::error::HardwoodError;
 use crate::feed::{ChangedEntities, ChangedPosition, changed_since_snap};
 use crate::layout::{PRIMARY_TREES, seq_to_u64, validate_tree_name};
@@ -472,6 +472,7 @@ trait SnapBridge {
         trimmed_through: Option<Seq>,
     ) -> Result<ChangedEntities, HardwoodError>;
     fn read_cursor(&mut self, name: &str) -> Result<Option<StoredCursorValue>, HardwoodError>;
+    fn list_cursors_for_dump(&mut self) -> Result<Vec<DumpCursorEntry>, HardwoodError>;
 }
 
 impl SnapBridge for Snap<'_> {
@@ -514,6 +515,9 @@ impl SnapBridge for Snap<'_> {
     }
     fn read_cursor(&mut self, name: &str) -> Result<Option<StoredCursorValue>, HardwoodError> {
         read_cursor_snap(self, name)
+    }
+    fn list_cursors_for_dump(&mut self) -> Result<Vec<DumpCursorEntry>, HardwoodError> {
+        list_cursors_for_dump_snap(self)
     }
 }
 
@@ -561,6 +565,10 @@ impl<'s> HardwoodSnapTxn<'s> {
 
     pub fn read_cursor(&self, name: &str) -> Result<Option<StoredCursorValue>, HardwoodError> {
         self.snap.borrow_mut().read_cursor(name)
+    }
+
+    pub fn list_cursors_for_dump(&self) -> Result<Vec<DumpCursorEntry>, HardwoodError> {
+        self.snap.borrow_mut().list_cursors_for_dump()
     }
 }
 

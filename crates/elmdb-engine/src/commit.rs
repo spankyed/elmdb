@@ -1706,15 +1706,31 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
             for e in entities {
                 let tdef = schema.type_by_name_any(&e.type_name).expect("type validated in pass 1");
                 let mut declared = BTreeMap::new();
+                let mut seen_fields: FxHashSet<&str> = FxHashSet::default();
                 for (fname, raw_val) in &e.fields {
+                    if !seen_fields.insert(fname.as_str()) {
+                        return Err(ElmdbError::new(
+                            ErrorCode::ValidationFailed,
+                            format!("duplicate field '{fname}' on loaded entity '{}'", e.id),
+                        ));
+                    }
                     raw_val.validate_canonical()?;
-                    let fdef = tdef.fields().iter().find(|f| f.name == *fname).ok_or_else(|| {
-                        ElmdbError::new(
-                            ErrorCode::UnknownField,
-                            format!("unknown field '{fname}' on type '{}'", e.type_name),
-                        )
-                    })?;
+                    let fdef = tdef
+                        .field_by_name(fname)
+                        .or_else(|| tdef.fields().iter().rev().find(|f| f.name == *fname))
+                        .ok_or_else(|| {
+                            ElmdbError::new(
+                                ErrorCode::UnknownField,
+                                format!("unknown field '{fname}' on type '{}'", e.type_name),
+                            )
+                        })?;
                     let resolved = if matches!(raw_val, CanonicalValue::Null) {
+                        if !fdef.nullable {
+                            return Err(ElmdbError::new(
+                                ErrorCode::ValidationFailed,
+                                format!("field '{}.{fname}' is not nullable", e.type_name),
+                            ));
+                        }
                         CanonicalValue::Null
                     } else {
                         validate_and_resolve_loaded_field(txn, dbs, &fdef.kind, raw_val, fname)?
@@ -1787,9 +1803,16 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
         let (_, _) = self.run_maintenance_write(|txn, schema, dbs| {
             let mut max_rel_key = next_rel_key_hwm;
             for r in relations {
-                let rdef = schema.relations.iter().find(|d| d.name == r.rel_kind).ok_or_else(|| {
+                let rdef = schema.relation_by_name_any(&r.rel_kind).ok_or_else(|| {
                     ElmdbError::new(ErrorCode::UnknownRelation, format!("unknown relation '{}' in dump", r.rel_kind))
                 })?;
+                let norm_weight = if r.weight == 0.0 { 0.0 } else { r.weight };
+                if !rdef.weighted && norm_weight != 1.0 {
+                    return Err(ElmdbError::new(
+                        ErrorCode::ValidationFailed,
+                        format!("relation '{}' is unweighted", rdef.name),
+                    ));
+                }
                 let src = lookup_ext_id_in_txn(txn, dbs, &r.source_id)?.ok_or_else(|| {
                     ElmdbError::new(
                         ErrorCode::EntityNotFound,
@@ -1802,13 +1825,34 @@ impl<S: KvStore, V: Vfs, C: Clock> Engine<S, V, C> {
                         format!("loaded relation target '{}' not found", r.target_id),
                     )
                 })?;
+                let src_raw = txn.get(dbs.entities, &src.to_ne_bytes())?.ok_or_else(|| {
+                    ElmdbError::new(ErrorCode::EntityNotFound, format!("loaded source entity {src:?} not found"))
+                })?;
+                let dst_raw = txn.get(dbs.entities, &dst.to_ne_bytes())?.ok_or_else(|| {
+                    ElmdbError::new(ErrorCode::EntityNotFound, format!("loaded target entity {dst:?} not found"))
+                })?;
+                let (src_hdr, _) = decode_row_header(&src_raw)?;
+                let (dst_hdr, _) = decode_row_header(&dst_raw)?;
+                if !rdef.endpoints.is_empty() && !rdef.endpoints.contains(&(src_hdr.type_id, dst_hdr.type_id)) {
+                    return Err(ElmdbError::new(
+                        ErrorCode::EndpointMismatch,
+                        format!("relation '{}' does not allow these endpoint types", rdef.name),
+                    ));
+                }
+                check_cardinality_in_txn(txn, dbs, rdef, src, dst)?;
+                if rdef.acyclic && (src == dst || reachable_via_in_txn(txn, dbs, rdef.id, dst, src)?) {
+                    return Err(ElmdbError::new(
+                        ErrorCode::CycleDetected,
+                        format!("relation '{}' would introduce a cycle", rdef.name),
+                    ));
+                }
                 max_rel_key = max_rel_key.max(r.key.0);
                 let edge = PackedEdge {
                     key: r.key,
                     kind: rdef.id,
                     src,
                     dst,
-                    weight: if r.weight == 0.0 { 0.0 } else { r.weight },
+                    weight: norm_weight,
                     created_at_ms: r.created_at_ms,
                     info: r.info.clone(),
                 };
@@ -3907,109 +3951,11 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
     }
 
     fn check_cardinality(&self, rdef: &crate::catalog::RelKindDef, src: EntityKey, dst: EntityKey) -> Result<()> {
-        match rdef.cardinality {
-            Cardinality::ManyToMany => Ok(()),
-            Cardinality::ManyToOne => {
-                if let Some(existing) = self.first_adj_far(TAG_ADJ_OUT, src, rdef.id)? {
-                    if existing == dst {
-                        return Err(ElmdbError::new(
-                            ErrorCode::RelationAlreadyExists,
-                            format!("relation '{}' already links these entities", rdef.name),
-                        ));
-                    }
-                    return Err(ElmdbError::new(
-                        ErrorCode::CardinalityViolation,
-                        format!("relation '{}' is many-to-one (source already linked elsewhere)", rdef.name),
-                    ));
-                }
-                Ok(())
-            }
-            Cardinality::OneToMany => {
-                if let Some(existing) = self.first_adj_far(TAG_ADJ_IN, dst, rdef.id)? {
-                    if existing == src {
-                        return Err(ElmdbError::new(
-                            ErrorCode::RelationAlreadyExists,
-                            format!("relation '{}' already links these entities", rdef.name),
-                        ));
-                    }
-                    return Err(ElmdbError::new(
-                        ErrorCode::CardinalityViolation,
-                        format!("relation '{}' is one-to-many (target already linked from elsewhere)", rdef.name),
-                    ));
-                }
-                Ok(())
-            }
-            Cardinality::OneToOne => {
-                if let Some(existing) = self.first_adj_far(TAG_ADJ_OUT, src, rdef.id)? {
-                    if existing == dst {
-                        return Err(ElmdbError::new(
-                            ErrorCode::RelationAlreadyExists,
-                            format!("relation '{}' already links these entities", rdef.name),
-                        ));
-                    }
-                    return Err(ElmdbError::new(
-                        ErrorCode::CardinalityViolation,
-                        format!("relation '{}' is one-to-one", rdef.name),
-                    ));
-                }
-                if self.first_adj_far(TAG_ADJ_IN, dst, rdef.id)?.is_some() {
-                    return Err(ElmdbError::new(
-                        ErrorCode::CardinalityViolation,
-                        format!("relation '{}' is one-to-one", rdef.name),
-                    ));
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn first_adj_far(&self, tag: u8, node: EntityKey, kind: RelKindId) -> Result<Option<EntityKey>> {
-        let mut prefix = [0u8; 11];
-        prefix[0] = tag;
-        prefix[1..9].copy_from_slice(&node.to_be_bytes());
-        prefix[9..11].copy_from_slice(&kind.0.to_be_bytes());
-
-        let mut cur = self.txn.cursor(self.engine.dbs.adj)?;
-        if let Some((k, v)) = cur.seek_ge(&prefix)?
-            && k.len() == 19
-            && k[0..11] == prefix
-        {
-            if v.len() < 8 {
-                return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated adj value"));
-            }
-            return Ok(Some(EntityKey(decode_u64_be(&v[0..8], "adj far")?)));
-        }
-        Ok(None)
+        check_cardinality_in_txn(&self.txn, &self.engine.dbs, rdef, src, dst)
     }
 
     fn reachable_via(&self, kind: RelKindId, start: EntityKey, goal: EntityKey) -> Result<bool> {
-        let mut visited: FxHashSet<u64> = FxHashSet::default();
-        let mut stack = vec![start];
-        visited.insert(start.0);
-
-        while let Some(node) = stack.pop() {
-            let mut prefix = [0u8; 11];
-            prefix[0] = TAG_ADJ_OUT;
-            prefix[1..9].copy_from_slice(&node.to_be_bytes());
-            prefix[9..11].copy_from_slice(&kind.0.to_be_bytes());
-
-            let mut cur = self.txn.cursor(self.engine.dbs.adj)?;
-            let mut entry = cur.seek_ge(&prefix)?;
-            while let Some((k, v)) = entry {
-                if k.len() != 19 || k[0..11] != prefix {
-                    break;
-                }
-                let far = EntityKey::from_be_bytes(v[0..8].try_into().expect("8"));
-                if far == goal {
-                    return Ok(true);
-                }
-                if visited.insert(far.0) {
-                    stack.push(far);
-                }
-                entry = cur.next()?;
-            }
-        }
-        Ok(false)
+        reachable_via_in_txn(&self.txn, &self.engine.dbs, kind, start, goal)
     }
 
     fn find_outgoing_edges(
@@ -4031,9 +3977,12 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
             if !k.starts_with(&prefix) || k.len() != 19 {
                 break;
             }
-            let far = EntityKey::from_be_bytes(v[0..8].try_into().expect("8"));
+            let Some(far_bytes) = v.get(0..8) else {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated adj value"));
+            };
+            let far = EntityKey(decode_u64_be(far_bytes, "adj far")?);
             if dst_filter.is_none_or(|d| d == far) {
-                out.push(RelKey::from_be_bytes(k[11..19].try_into().expect("8")));
+                out.push(RelKey(decode_u64_be(&k[11..19], "adj rel_key")?));
             }
             entry = cur.next()?;
         }
@@ -4058,6 +4007,133 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
         }
         Ok(out.into_iter().collect())
     }
+}
+
+fn first_adj_far_in_txn<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    tag: u8,
+    node: EntityKey,
+    kind: RelKindId,
+) -> Result<Option<EntityKey>> {
+    let mut prefix = [0u8; 11];
+    prefix[0] = tag;
+    prefix[1..9].copy_from_slice(&node.to_be_bytes());
+    prefix[9..11].copy_from_slice(&kind.0.to_be_bytes());
+
+    let mut cur = txn.cursor(dbs.adj)?;
+    if let Some((k, v)) = cur.seek_ge(&prefix)?
+        && k.len() == 19
+        && k[0..11] == prefix
+    {
+        let Some(far_bytes) = v.get(0..8) else {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated adj value"));
+        };
+        return Ok(Some(EntityKey(decode_u64_be(far_bytes, "adj far")?)));
+    }
+    Ok(None)
+}
+
+fn check_cardinality_in_txn<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    rdef: &crate::catalog::RelKindDef,
+    src: EntityKey,
+    dst: EntityKey,
+) -> Result<()> {
+    match rdef.cardinality {
+        Cardinality::ManyToMany => Ok(()),
+        Cardinality::ManyToOne => {
+            if let Some(existing) = first_adj_far_in_txn(txn, dbs, TAG_ADJ_OUT, src, rdef.id)? {
+                if existing == dst {
+                    return Err(ElmdbError::new(
+                        ErrorCode::RelationAlreadyExists,
+                        format!("relation '{}' already links these entities", rdef.name),
+                    ));
+                }
+                return Err(ElmdbError::new(
+                    ErrorCode::CardinalityViolation,
+                    format!("relation '{}' is many-to-one (source already linked elsewhere)", rdef.name),
+                ));
+            }
+            Ok(())
+        }
+        Cardinality::OneToMany => {
+            if let Some(existing) = first_adj_far_in_txn(txn, dbs, TAG_ADJ_IN, dst, rdef.id)? {
+                if existing == src {
+                    return Err(ElmdbError::new(
+                        ErrorCode::RelationAlreadyExists,
+                        format!("relation '{}' already links these entities", rdef.name),
+                    ));
+                }
+                return Err(ElmdbError::new(
+                    ErrorCode::CardinalityViolation,
+                    format!("relation '{}' is one-to-many (target already linked from elsewhere)", rdef.name),
+                ));
+            }
+            Ok(())
+        }
+        Cardinality::OneToOne => {
+            if let Some(existing) = first_adj_far_in_txn(txn, dbs, TAG_ADJ_OUT, src, rdef.id)? {
+                if existing == dst {
+                    return Err(ElmdbError::new(
+                        ErrorCode::RelationAlreadyExists,
+                        format!("relation '{}' already links these entities", rdef.name),
+                    ));
+                }
+                return Err(ElmdbError::new(
+                    ErrorCode::CardinalityViolation,
+                    format!("relation '{}' is one-to-one", rdef.name),
+                ));
+            }
+            if first_adj_far_in_txn(txn, dbs, TAG_ADJ_IN, dst, rdef.id)?.is_some() {
+                return Err(ElmdbError::new(
+                    ErrorCode::CardinalityViolation,
+                    format!("relation '{}' is one-to-one", rdef.name),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn reachable_via_in_txn<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    kind: RelKindId,
+    start: EntityKey,
+    goal: EntityKey,
+) -> Result<bool> {
+    let mut visited: FxHashSet<u64> = FxHashSet::default();
+    let mut stack = vec![start];
+    visited.insert(start.0);
+
+    while let Some(node) = stack.pop() {
+        let mut prefix = [0u8; 11];
+        prefix[0] = TAG_ADJ_OUT;
+        prefix[1..9].copy_from_slice(&node.to_be_bytes());
+        prefix[9..11].copy_from_slice(&kind.0.to_be_bytes());
+
+        let mut cur = txn.cursor(dbs.adj)?;
+        let mut entry = cur.seek_ge(&prefix)?;
+        while let Some((k, v)) = entry {
+            if k.len() != 19 || k[0..11] != prefix {
+                break;
+            }
+            let Some(far_bytes) = v.get(0..8) else {
+                return Err(ElmdbError::new(ErrorCode::Corrupted, "truncated adj value"));
+            };
+            let far = EntityKey(decode_u64_be(far_bytes, "adj far")?);
+            if far == goal {
+                return Ok(true);
+            }
+            if visited.insert(far.0) {
+                stack.push(far);
+            }
+            entry = cur.next()?;
+        }
+    }
+    Ok(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -5737,7 +5813,8 @@ pub fn check_primary_integrity<R: KvRead>(
         }
     }
 
-    // 2. `entities` -> `ext_id`, `type_list`, `blobs`, `ref_in`
+    // 2. `entities` -> `ext_id`, `type_list`, `blobs`, `ref_in` (+ target existence & max key tracking)
+    let mut max_entity_key = 0u64;
     {
         let mut cur = ro.cursor(dbs.entities)?;
         let mut step = cur.first()?;
@@ -5745,7 +5822,13 @@ pub fn check_primary_integrity<R: KvRead>(
             if mismatches.len() >= max_mismatches {
                 return Ok(mismatches);
             }
-            let ek = EntityKey::from_ne_bytes(k.as_ref().try_into().expect("INTEGER_KEY 8B"));
+            let Ok(ek_bytes): std::result::Result<[u8; 8], _> = k.as_ref().try_into() else {
+                push(&mut mismatches, format!("primary(entities): invalid key len {}", k.len()));
+                step = cur.next()?;
+                continue;
+            };
+            let ek = EntityKey::from_ne_bytes(ek_bytes);
+            max_entity_key = max_entity_key.max(ek.0);
             let row = match decode_row(&raw, |fid| {
                 Ok(ro.get(dbs.blobs, &blob_key(ek, fid))?.map(std::borrow::Cow::into_owned))
             }) {
@@ -5795,6 +5878,15 @@ pub fn check_primary_integrity<R: KvRead>(
                 collect_entity_refs(val, fid, &mut refs);
             }
             for (target, fid) in refs {
+                if ro.get(dbs.entities, &target.to_ne_bytes())?.is_none() {
+                    push(
+                        &mut mismatches,
+                        format!(
+                            "primary(entities): entity {ek:?} field {} -> dangling EntityRef target {target:?}",
+                            fid.0
+                        ),
+                    );
+                }
                 if ro.get(dbs.adj, &ref_in_key(target, ek, fid))?.is_none() {
                     push(
                         &mut mismatches,
@@ -5838,6 +5930,7 @@ pub fn check_primary_integrity<R: KvRead>(
     }
 
     // 4. `relations` -> `entities` & `adj` (`TAG_ADJ_OUT`, `TAG_ADJ_IN`, `TAG_ADJ_BY_KIND`)
+    let mut max_rel_key = 0u64;
     {
         let mut cur = ro.cursor(dbs.relations)?;
         let mut step = cur.first()?;
@@ -5845,7 +5938,13 @@ pub fn check_primary_integrity<R: KvRead>(
             if mismatches.len() >= max_mismatches {
                 return Ok(mismatches);
             }
-            let rk = RelKey::from_ne_bytes(k.as_ref().try_into().expect("INTEGER_KEY 8B"));
+            let Ok(rk_bytes): std::result::Result<[u8; 8], _> = k.as_ref().try_into() else {
+                push(&mut mismatches, format!("primary(relations): invalid key len {}", k.len()));
+                step = cur.next()?;
+                continue;
+            };
+            let rk = RelKey::from_ne_bytes(rk_bytes);
+            max_rel_key = max_rel_key.max(rk.0);
             let edge = match PackedEdge::decode(rk, &v) {
                 Ok(e) => e,
                 Err(e) => {
@@ -5994,6 +6093,30 @@ pub fn check_primary_integrity<R: KvRead>(
                 other => push(&mut mismatches, format!("primary(adj): unknown tag {other:?}")),
             }
             step = cur.next()?;
+        }
+    }
+
+    // 6. `sequences` high-water marks must never regress below existing entity/relation keys.
+    for (seq_key, label, max_key) in
+        [(SEQ_ENTITY_KEY, "SEQ_ENTITY_KEY", max_entity_key), (SEQ_REL_KEY, "SEQ_REL_KEY", max_rel_key)]
+    {
+        match ro.get(dbs.sequences, seq_key)? {
+            Some(bytes) => match <[u8; 8]>::try_from(bytes.as_ref()) {
+                Ok(arr) => {
+                    let hwm = u64::from_le_bytes(arr);
+                    if hwm < max_key {
+                        push(
+                            &mut mismatches,
+                            format!("primary(sequences): {label} ({hwm}) < max existing key ({max_key})"),
+                        );
+                    }
+                }
+                Err(_) => push(&mut mismatches, format!("primary(sequences): corrupt {label} len {}", bytes.len())),
+            },
+            None if max_key > 0 => {
+                push(&mut mismatches, format!("primary(sequences): missing {label} while max key is {max_key}"));
+            }
+            None => {}
         }
     }
 
@@ -8043,5 +8166,448 @@ mod projected_read_tests {
         assert!(trashed_row.trashed);
         let (ro2, sc2) = eng2.begin_read_pinned().unwrap();
         assert!(check_primary_integrity(&ro2, &sc2, &eng2.dbs(), 16).unwrap().is_empty());
+    }
+
+    #[test]
+    fn stage1c2b_primary_integrity_bounds_and_restore_loaded_constraints() {
+        let open_sim = |path: &str| {
+            let store = SimKvStore::new(SimKvConfig::default());
+            Engine::open(
+                store,
+                SimVfs::new(BootId([0xC1; 16])),
+                SimClock::new(1_000),
+                std::path::PathBuf::from(path),
+                DurabilityMode::Unsafe,
+            )
+            .unwrap()
+            .0
+        };
+
+        // 1. H6: `check_primary_integrity` detects dangling `EntityRef`, bad key lens, and HWM regressions,
+        //    and `reachable_via_in_txn` / `find_outgoing_edges` return `Corrupted` on truncated adj values.
+        let eng = open_sim("/sim-stage1c2b-h6");
+        let schema = RawSchema {
+            types: BTreeMap::from([
+                (
+                    "Node".into(),
+                    RawType {
+                        fields: BTreeMap::from([
+                            (
+                                "ref_node".into(),
+                                RawField {
+                                    kind: RawFieldKind::Ref {
+                                        to: vec!["Node".into()],
+                                        on_delete: crate::catalog::OnDeletePolicy::AllowDangling,
+                                    },
+                                    optional: true,
+                                    nullable: true,
+                                },
+                            ),
+                            (
+                                "req_str".into(),
+                                RawField { kind: RawFieldKind::String, optional: true, nullable: false },
+                            ),
+                        ]),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "Tag".into(),
+                    RawType {
+                        fields: BTreeMap::from([(
+                            "label".into(),
+                            RawField { kind: RawFieldKind::String, optional: true, nullable: false },
+                        )]),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            relations: BTreeMap::from([
+                (
+                    "DAG".into(),
+                    crate::RawRelation {
+                        cardinality: Cardinality::ManyToMany,
+                        acyclic: true,
+                        weighted: false,
+                        endpoints: vec![crate::RawEndpoint { source: "Node".into(), target: "Node".into() }],
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "M2O".into(),
+                    crate::RawRelation { cardinality: Cardinality::ManyToOne, weighted: true, ..Default::default() },
+                ),
+                ("O2M".into(), crate::RawRelation { cardinality: Cardinality::OneToMany, ..Default::default() }),
+                ("O2O".into(), crate::RawRelation { cardinality: Cardinality::OneToOne, ..Default::default() }),
+            ]),
+        };
+        eng.set_schema(&schema).unwrap();
+        eng.execute_batch(&[
+            WireOp::Create { type_name: "Node".into(), external_id: Some("n1".into()), fields: vec![] },
+            WireOp::Create {
+                type_name: "Node".into(),
+                external_id: Some("n2".into()),
+                fields: vec![("ref_node".into(), CanonicalValue::String("n1".into()))],
+            },
+            WireOp::Link {
+                source: EntityTarget::ExternalId("n1".into()),
+                rel_kind: "DAG".into(),
+                target: EntityTarget::ExternalId("n2".into()),
+                weight: None,
+                info: None,
+            },
+        ])
+        .unwrap();
+        let n1_key = eng.get_row("n1").unwrap().unwrap().key;
+        let n2_key = eng.get_row("n2").unwrap().unwrap().key;
+        let dag_id = eng.schema().relation_by_name("DAG").unwrap().id;
+        let ref_fid = eng.schema().type_by_name("Node").unwrap().field_by_name("ref_node").unwrap().id;
+
+        // Baseline: exact HWM (`SEQ_ENTITY_KEY == max_entity_key`, `SEQ_REL_KEY == max_rel_key`) is clean.
+        {
+            let (ro, sc) = eng.begin_read_pinned().unwrap();
+            assert!(check_primary_integrity(&ro, &sc, &eng.dbs(), 32).unwrap().is_empty());
+        }
+
+        // Dangling `EntityRef` target (even when `ref_in` entry exists):
+        eng.run_maintenance_write(|txn, _sc, dbs| {
+            let mut row = read_packed_row(txn, dbs, n2_key)?.unwrap();
+            row.fields.insert(ref_fid, CanonicalValue::EntityRef(999));
+            let enc = encode_row(&row)?;
+            txn.put(dbs.entities, &n2_key.to_ne_bytes(), &enc.row_bytes)?;
+            txn.put(dbs.adj, &ref_in_key(EntityKey(999), n2_key, ref_fid), &[])?;
+            Ok(())
+        })
+        .unwrap();
+        {
+            let (ro, sc) = eng.begin_read_pinned().unwrap();
+            let mm = check_primary_integrity(&ro, &sc, &eng.dbs(), 32).unwrap();
+            assert!(mm.iter().any(|m| m.contains("dangling EntityRef target")), "got {mm:?}");
+        }
+        // Restore n2 ref back to n1 and remove fake ref_in.
+        eng.run_maintenance_write(|txn, _sc, dbs| {
+            let mut row = read_packed_row(txn, dbs, n2_key)?.unwrap();
+            row.fields.insert(ref_fid, CanonicalValue::EntityRef(n1_key.0));
+            let enc = encode_row(&row)?;
+            txn.put(dbs.entities, &n2_key.to_ne_bytes(), &enc.row_bytes)?;
+            txn.del(dbs.adj, &ref_in_key(EntityKey(999), n2_key, ref_fid))?;
+            Ok(())
+        })
+        .unwrap();
+
+        // Sequence HWM regressions (regressed, corrupt len, and missing):
+        eng.run_maintenance_write(|txn, _sc, dbs| {
+            txn.put(dbs.sequences, SEQ_ENTITY_KEY, &0u64.to_le_bytes())?;
+            txn.put(dbs.sequences, SEQ_REL_KEY, &[1, 2, 3])?;
+            Ok(())
+        })
+        .unwrap();
+        {
+            let (ro, sc) = eng.begin_read_pinned().unwrap();
+            let mm = check_primary_integrity(&ro, &sc, &eng.dbs(), 32).unwrap();
+            assert!(mm.iter().any(|m| m.contains("SEQ_ENTITY_KEY (0) < max existing key")), "got {mm:?}");
+            assert!(mm.iter().any(|m| m.contains("corrupt SEQ_REL_KEY len")), "got {mm:?}");
+        }
+        // Corrupt non-8-byte keys in `entities` / `relations` (reachable on corrupt byte-key trees) must
+        // report mismatches cleanly instead of panicking on `.try_into().expect("INTEGER_KEY 8B")`:
+        let (bad_ent_db, bad_rel_db) = eng
+            .run_maintenance_write(|txn, _sc, _dbs| {
+                let be = txn.open_subdb("stage1c2b_bad_ent", DbFlags::DEFAULT)?;
+                let br = txn.open_subdb("stage1c2b_bad_rel", DbFlags::DEFAULT)?;
+                txn.put(be, &[0xAA, 0xBB], b"bad")?;
+                txn.put(br, &[0xCC, 0xDD], b"bad")?;
+                Ok((be, br))
+            })
+            .unwrap()
+            .0;
+        {
+            let (ro, sc) = eng.begin_read_pinned().unwrap();
+            let mut bad_dbs = eng.dbs();
+            bad_dbs.entities = bad_ent_db;
+            bad_dbs.relations = bad_rel_db;
+            let mm = check_primary_integrity(&ro, &sc, &bad_dbs, 32).unwrap();
+            assert!(mm.iter().any(|m| m.contains("primary(entities): invalid key len")), "got {mm:?}");
+            assert!(mm.iter().any(|m| m.contains("primary(relations): invalid key len")), "got {mm:?}");
+        }
+        // Missing `SEQ_ENTITY_KEY` when max_entity_key > 0:
+        eng.run_maintenance_write(|txn, _sc, dbs| {
+            txn.del(dbs.sequences, SEQ_ENTITY_KEY)?;
+            txn.put(dbs.sequences, SEQ_REL_KEY, &0u64.to_le_bytes())?;
+            Ok(())
+        })
+        .unwrap();
+        {
+            let (ro, sc) = eng.begin_read_pinned().unwrap();
+            let mm = check_primary_integrity(&ro, &sc, &eng.dbs(), 32).unwrap();
+            assert!(mm.iter().any(|m| m.contains("missing SEQ_ENTITY_KEY")), "got {mm:?}");
+            assert!(mm.iter().any(|m| m.contains("SEQ_REL_KEY (0) < max existing key")), "got {mm:?}");
+        }
+
+        // Truncated `TAG_ADJ_OUT` value returns `Corrupted` in both `reachable_via` (Link) and `find_outgoing_edges` (Unlink)!
+        eng.run_maintenance_write(|txn, _sc, dbs| {
+            txn.put(dbs.sequences, SEQ_ENTITY_KEY, &n2_key.0.to_le_bytes())?;
+            txn.put(dbs.sequences, SEQ_REL_KEY, &10u64.to_le_bytes())?;
+            let key = adj_key(TAG_ADJ_OUT, n1_key, dag_id, RelKey(1));
+            txn.put(dbs.adj, &key, &[0x01, 0x02])?;
+            Ok(())
+        })
+        .unwrap();
+        let err_reach = eng
+            .execute_batch(&[WireOp::Link {
+                source: EntityTarget::ExternalId("n2".into()),
+                rel_kind: "DAG".into(),
+                target: EntityTarget::ExternalId("n1".into()),
+                weight: None,
+                info: None,
+            }])
+            .unwrap_err();
+        assert_eq!(err_reach.code, ErrorCode::Corrupted);
+        let err_unlink = eng
+            .execute_batch(&[WireOp::Unlink {
+                source: EntityTarget::ExternalId("n1".into()),
+                rel_kind: Some("DAG".into()),
+                target: None,
+            }])
+            .unwrap_err();
+        assert_eq!(err_unlink.code, ErrorCode::Corrupted);
+
+        // 2. H7: `restore_loaded_entities` & `restore_loaded_relations` constraints.
+        let eng2 = open_sim("/sim-stage1c2b-h7");
+        eng2.set_schema(&schema).unwrap();
+
+        // Reject duplicate fields in `e.fields`:
+        let dup_err = eng2
+            .restore_loaded_entities(
+                &[LoadedEntitySpec {
+                    key: EntityKey(1),
+                    id: "dup-1".into(),
+                    type_name: "Node".into(),
+                    trashed: false,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    trashed_at_ms: 0,
+                    fields: vec![
+                        ("req_str".into(), CanonicalValue::String("a".into())),
+                        ("req_str".into(), CanonicalValue::String("b".into())),
+                    ],
+                    extra: BTreeMap::new(),
+                }],
+                1,
+            )
+            .unwrap_err();
+        assert_eq!(dup_err.code, ErrorCode::ValidationFailed);
+
+        // Reject `Null` on non-nullable field `req_str`:
+        let null_err = eng2
+            .restore_loaded_entities(
+                &[LoadedEntitySpec {
+                    key: EntityKey(1),
+                    id: "null-1".into(),
+                    type_name: "Node".into(),
+                    trashed: false,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    trashed_at_ms: 0,
+                    fields: vec![("req_str".into(), CanonicalValue::Null)],
+                    extra: BTreeMap::new(),
+                }],
+                1,
+            )
+            .unwrap_err();
+        assert_eq!(null_err.code, ErrorCode::ValidationFailed);
+
+        // Restore valid entities (including `Null` on nullable `ref_node`):
+        eng2.restore_loaded_entities(
+            &[
+                LoadedEntitySpec {
+                    key: EntityKey(1),
+                    id: "a".into(),
+                    type_name: "Node".into(),
+                    trashed: false,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    trashed_at_ms: 0,
+                    fields: vec![("ref_node".into(), CanonicalValue::Null)],
+                    extra: BTreeMap::new(),
+                },
+                LoadedEntitySpec {
+                    key: EntityKey(2),
+                    id: "b".into(),
+                    type_name: "Node".into(),
+                    trashed: false,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    trashed_at_ms: 0,
+                    fields: vec![],
+                    extra: BTreeMap::new(),
+                },
+                LoadedEntitySpec {
+                    key: EntityKey(3),
+                    id: "c".into(),
+                    type_name: "Node".into(),
+                    trashed: false,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    trashed_at_ms: 0,
+                    fields: vec![],
+                    extra: BTreeMap::new(),
+                },
+                LoadedEntitySpec {
+                    key: EntityKey(4),
+                    id: "t1".into(),
+                    type_name: "Tag".into(),
+                    trashed: false,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    trashed_at_ms: 0,
+                    fields: vec![],
+                    extra: BTreeMap::new(),
+                },
+            ],
+            4,
+        )
+        .unwrap();
+
+        let mk_rel = |key: u64, kind: &str, src: &str, dst: &str, weight: f64| LoadedRelationSpec {
+            key: RelKey(key),
+            rel_kind: kind.into(),
+            source_id: src.into(),
+            target_id: dst.into(),
+            weight,
+            created_at_ms: 1,
+            info: None,
+        };
+        // Reject non-1.0 weight on unweighted `DAG`:
+        assert_eq!(
+            eng2.restore_loaded_relations(&[mk_rel(1, "DAG", "a", "b", 2.0)], 1).unwrap_err().code,
+            ErrorCode::ValidationFailed
+        );
+        // Reject endpoint mismatch (`Node -> Tag` on `DAG` which allows only `Node -> Node`):
+        assert_eq!(
+            eng2.restore_loaded_relations(&[mk_rel(1, "DAG", "a", "t1", 1.0)], 1).unwrap_err().code,
+            ErrorCode::EndpointMismatch
+        );
+        // Reject self-loop cycle and 2-hop cycle on `acyclic: true` `DAG`:
+        assert_eq!(
+            eng2.restore_loaded_relations(&[mk_rel(1, "DAG", "a", "a", 1.0)], 1).unwrap_err().code,
+            ErrorCode::CycleDetected
+        );
+        assert_eq!(
+            eng2.restore_loaded_relations(&[mk_rel(1, "DAG", "a", "b", 1.0), mk_rel(2, "DAG", "b", "a", 1.0)], 2)
+                .unwrap_err()
+                .code,
+            ErrorCode::CycleDetected
+        );
+        // Reject cardinality violations (`ManyToOne`, `OneToMany`, `OneToOne`) & duplicate edge:
+        assert_eq!(
+            eng2.restore_loaded_relations(&[mk_rel(1, "M2O", "a", "b", 0.5), mk_rel(2, "M2O", "a", "c", 0.5)], 2)
+                .unwrap_err()
+                .code,
+            ErrorCode::CardinalityViolation
+        );
+        assert_eq!(
+            eng2.restore_loaded_relations(&[mk_rel(1, "O2M", "a", "b", 1.0), mk_rel(2, "O2M", "c", "b", 1.0)], 2)
+                .unwrap_err()
+                .code,
+            ErrorCode::CardinalityViolation
+        );
+        assert_eq!(
+            eng2.restore_loaded_relations(&[mk_rel(1, "O2O", "a", "b", 1.0), mk_rel(2, "O2O", "a", "b", 1.0)], 2)
+                .unwrap_err()
+                .code,
+            ErrorCode::RelationAlreadyExists
+        );
+        assert_eq!(
+            eng2.restore_loaded_relations(&[mk_rel(1, "O2O", "a", "b", 1.0), mk_rel(2, "O2O", "c", "b", 1.0)], 2)
+                .unwrap_err()
+                .code,
+            ErrorCode::CardinalityViolation
+        );
+        // Valid relations restore cleanly (including weighted `-0.0` normalization and `DAG` `a -> b`):
+        eng2.restore_loaded_relations(&[mk_rel(1, "DAG", "a", "b", 1.0), mk_rel(2, "M2O", "a", "c", -0.0)], 2).unwrap();
+        let m2o_edges = eng2.relations_out("a", Some("M2O")).unwrap();
+        assert_eq!(m2o_edges.len(), 1);
+        assert_eq!(m2o_edges[0].weight.to_bits(), 0.0f64.to_bits(), "-0.0 weight must normalize to +0.0");
+        let (ro3, sc3) = eng2.begin_read_pinned().unwrap();
+        assert!(check_primary_integrity(&ro3, &sc3, &eng2.dbs(), 32).unwrap().is_empty());
+        drop(ro3);
+
+        // Also test `WireOp::Link` cardinality violation (kills `TxnCtx::check_cardinality -> Ok(())`)
+        // AND truncated `TAG_ADJ_OUT` value on `M2O` `Link` (covers `first_adj_far_in_txn` Corrupted path):
+        assert_eq!(
+            eng2.execute_batch(&[WireOp::Link {
+                source: EntityTarget::ExternalId("a".into()),
+                rel_kind: "M2O".into(),
+                target: EntityTarget::ExternalId("b".into()),
+                weight: Some(1.0f64.to_bits()),
+                info: None,
+            }])
+            .unwrap_err()
+            .code,
+            ErrorCode::CardinalityViolation
+        );
+        let a_key = eng2.get_row("a").unwrap().unwrap().key;
+        let m2o_id = eng2.schema().relation_by_name("M2O").unwrap().id;
+        eng2.run_maintenance_write(|txn, _sc, dbs| {
+            txn.put(dbs.adj, &adj_key(TAG_ADJ_OUT, a_key, m2o_id, RelKey(2)), &[0x01])?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            eng2.execute_batch(&[WireOp::Link {
+                source: EntityTarget::ExternalId("a".into()),
+                rel_kind: "M2O".into(),
+                target: EntityTarget::ExternalId("b".into()),
+                weight: Some(1.0f64.to_bits()),
+                info: None,
+            }])
+            .unwrap_err()
+            .code,
+            ErrorCode::Corrupted
+        );
+
+        // Also test `restore_loaded_entities` archived-field fallback (`or_else`) and `UnknownField`
+        // (kills `.rev().find(|f| f.name == *fname)` `== -> !=`):
+        let mut schema_arch_field = schema.clone();
+        schema_arch_field.types.get_mut("Node").unwrap().fields.remove("req_str");
+        eng2.set_schema(&schema_arch_field).unwrap();
+        eng2.restore_loaded_entities(
+            &[LoadedEntitySpec {
+                key: EntityKey(10),
+                id: "arch-f".into(),
+                type_name: "Node".into(),
+                trashed: false,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                trashed_at_ms: 0,
+                fields: vec![("req_str".into(), CanonicalValue::String("preserved".into()))],
+                extra: BTreeMap::new(),
+            }],
+            10,
+        )
+        .unwrap();
+        assert_eq!(
+            eng2.get_row("arch-f").unwrap().unwrap().fields.get("req_str"),
+            Some(&CanonicalValue::String("preserved".into()))
+        );
+        assert_eq!(
+            eng2.restore_loaded_entities(
+                &[LoadedEntitySpec {
+                    key: EntityKey(11),
+                    id: "bad-f".into(),
+                    type_name: "Node".into(),
+                    trashed: false,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    trashed_at_ms: 0,
+                    fields: vec![("nonexistent".into(), CanonicalValue::String("x".into()))],
+                    extra: BTreeMap::new(),
+                }],
+                11,
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::UnknownField
+        );
     }
 }

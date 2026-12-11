@@ -19,16 +19,16 @@ pub mod store;
 pub mod wake;
 
 pub use cursors::{
-    CursorAdvanceSpec, CursorPassTarget, CursorPositionTarget, StoredCursorValue, advance_cursor_tx,
-    min_active_cursor_pin_snap, min_active_cursor_pin_tx, prune_feed_to_active_cursors_tx, read_cursor_snap,
-    read_cursor_tx, reset_cursor_tx,
+    CursorAdvanceSpec, CursorPassTarget, CursorPositionTarget, DumpCursorEntry, StoredCursorValue, advance_cursor_tx,
+    list_cursors_for_dump_snap, min_active_cursor_pin_snap, min_active_cursor_pin_tx, prune_feed_to_active_cursors_tx,
+    read_cursor_snap, read_cursor_tx, reset_cursor_tx,
 };
 pub use durability::{DurabilityCallback, DurabilityWaitHandle, WaitDurableOutcome};
 pub use error::HardwoodError;
 pub use feed::{
     ChangedEntities, ChangedPosition, FeedDeltaEntry, changed_since_snap, changed_since_tx, decode_feed_key,
-    decode_feed_value, encode_feed_key, encode_feed_value, prune_feed_below_tx, read_feed_deleted_through_snap,
-    read_feed_deleted_through_tx, write_feed_entries_tx,
+    decode_feed_value, encode_feed_key, encode_feed_value, has_feed_entries_after_snap, prune_feed_below_tx,
+    read_feed_deleted_through_snap, read_feed_deleted_through_tx, write_feed_entries_tx,
 };
 pub use hardwood::{
     Commit, Db, Durability, Error, Loaded, Loading, Ranges, Row, Sealed, Seq, Snap, Staged, Tx, TxLoading,
