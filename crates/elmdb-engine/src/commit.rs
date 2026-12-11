@@ -2276,7 +2276,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             }
 
             if !saw_commit_seq {
-                if touched_types.is_empty() && touched_rel_kinds.is_empty() && touched_entities.is_empty() {
+                if touched_entities.is_empty() && touched_rel_kinds.is_empty() {
                     continue;
                 }
                 return Ok((schema, tip_maint, tip_seq, None));
@@ -2307,9 +2307,11 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
             let fail_safe = self.with_read_pinned(|ro, ro_schema| {
                 // Guard Step 1 -> Step 3 against concurrent `replace_with`/`clear`/schema/maint
                 // changes that could reuse an `EntityKey` for a different `TypeId`.
-                if ro_schema.epoch != schema.epoch
-                    || read_maint_seq(ro, &self.dbs)? != tip_maint
-                    || ro.get(self.dbs.meta, b"replacement_epoch")?.as_deref() != tip_rep_epoch.as_deref()
+                if (
+                    ro_schema.epoch,
+                    read_maint_seq(ro, &self.dbs)?,
+                    ro.get(self.dbs.meta, b"replacement_epoch")?.as_deref(),
+                ) != (schema.epoch, tip_maint, tip_rep_epoch.as_deref())
                 {
                     return Ok(true);
                 }
@@ -2369,11 +2371,11 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         let _ = ro.get(self.dbs.meta, b"replacement_epoch")?;
         let disk_epoch = read_schema_epoch(ro, &self.dbs)?;
         let cached = self.schema();
-        if disk_epoch == cached.epoch {
-            return Ok((cached, false));
+        match disk_epoch.cmp(&cached.epoch) {
+            std::cmp::Ordering::Equal => Ok((cached, false)),
+            std::cmp::Ordering::Greater => Ok((Arc::new(load_schema(ro, &self.dbs)?), true)),
+            std::cmp::Ordering::Less => Ok((Arc::new(load_schema(ro, &self.dbs)?), false)),
         }
-        let loaded = Arc::new(load_schema(ro, &self.dbs)?);
-        Ok((loaded, disk_epoch > cached.epoch))
     }
 
     /// Executes `f` inside a single read-only snapshot pinned to its matching `Arc<CompiledSchema>`,
@@ -7838,6 +7840,20 @@ mod projected_read_tests {
             w.commit().unwrap();
         }
         assert!(eng_j.read_commit_summaries_since(before_no_cseq).unwrap().is_none());
+
+        let before_no_cseq_rel = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
+        {
+            let mut w = store_j.begin_write().unwrap();
+            w.put(eng_j.dbs().adj, &adj_by_kind_key(rel_kid, RelKey(999)), b"").unwrap();
+            w.commit().unwrap();
+        }
+        {
+            let mut w = store_j.begin_write().unwrap();
+            let next_s = w.commit_seq_override().unwrap();
+            w.put(eng_j.dbs().meta, META_COMMIT_SEQ_KEY, &next_s.to_le_bytes()).unwrap();
+            w.commit().unwrap();
+        }
+        assert!(eng_j.read_commit_summaries_since(before_no_cseq_rel).unwrap().is_none());
 
         let before_bad_tip = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
         {

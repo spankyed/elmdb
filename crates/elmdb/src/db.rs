@@ -1357,7 +1357,7 @@ impl Database {
         };
         let (changed, checked_through) =
             retry_on_snapshot_expired(|| self.store.ranges_changed_since(&ranges, last_seq).map_err(ElmdbError::from))?;
-        if !changed && checked_through != last_seq {
+        if !changed {
             let mut watches = self.tracked_watches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(entry) = watches.get_mut(&watch_id)
                 && entry.last_seq == last_seq

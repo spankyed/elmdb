@@ -530,3 +530,38 @@ fn run_wake_loop(dir: PathBuf, shared: Arc<WakeShared>, poll_interval: Duration,
         invoke_listeners(&listeners, effective_head);
     }
 }
+
+#[cfg(all(test, not(loom)))]
+mod local_commit_guard_tests {
+    use super::*;
+
+    #[test]
+    fn local_commit_guard_clears_in_flight_on_clear_drop_and_commit() {
+        let pump = ExternalChangePump::new(Seq::new(1, 1));
+        let shared = pump.shared_handle();
+
+        // 1. `clear_in_flight()` clears `in_flight_local` BEFORE the guard drops.
+        let g1 = LocalCommitGuard::new(Arc::clone(&shared));
+        g1.mark_in_flight(Seq::new(1, 2));
+        assert_eq!(shared.state.lock().unwrap().in_flight_local, Some(Seq::new(1, 2)));
+        g1.clear_in_flight();
+        assert_eq!(shared.state.lock().unwrap().in_flight_local, None);
+        drop(g1);
+
+        // 2. Dropping an uncommitted guard without calling `clear_in_flight()` clears `in_flight_local`.
+        {
+            let g2 = LocalCommitGuard::new(Arc::clone(&shared));
+            g2.mark_in_flight(Seq::new(1, 3));
+            assert_eq!(shared.state.lock().unwrap().in_flight_local, Some(Seq::new(1, 3)));
+        }
+        assert_eq!(shared.state.lock().unwrap().in_flight_local, None);
+
+        // 3. `commit()` clears `in_flight_local` and advances `last_observed`.
+        let g3 = LocalCommitGuard::new(Arc::clone(&shared));
+        g3.mark_in_flight(Seq::new(1, 4));
+        g3.commit(Seq::new(1, 1), Seq::new(1, 4));
+        let st = shared.state.lock().unwrap();
+        assert_eq!(st.in_flight_local, None);
+        assert_eq!(st.last_observed, Seq::new(1, 4));
+    }
+}

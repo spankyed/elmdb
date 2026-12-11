@@ -3868,7 +3868,7 @@ impl KvStore for HardwoodKvStore {
                     match (lo, hi) {
                         (Bound::Included(a), Bound::Included(b)) if a == b => {
                             if track_points {
-                                if point_keys.len() >= POINT_KEY_CAP {
+                                if point_keys.len() == POINT_KEY_CAP {
                                     has_broad_change = true;
                                     point_keys.clear();
                                     break;
@@ -5049,6 +5049,9 @@ mod queue_unit_tests {
             store.with_read_tracked(|ro| ro.open_subdb_ro("idx/future/0", DbFlags::DEFAULT)).unwrap();
         assert!(absent_tree.is_none());
         let absent_tree_ranges = absent_tree_ranges.unwrap();
+        // Before creating `"idx/future/0"`, `!checked_trees.contains` is true while `changed_since_range`
+        // is false -> kills `&& -> ||` in `HardwoodSnapTxn::ranges_changed_since`!
+        assert!(!store.with_read(|ro| ro.ranges_changed_since(&absent_tree_ranges, seq_absent_tree)).unwrap());
         {
             let mut w = store.begin_write().unwrap();
             let hf = w.open_subdb("idx/future/0", DbFlags::DEFAULT).unwrap();

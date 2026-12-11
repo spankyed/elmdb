@@ -128,7 +128,7 @@ impl KvSnapshot {
         if !matches!(tree_name, "meta" | "entities" | "adj" | "embeddings") {
             return;
         }
-        if tree_name == "embeddings" || self.pending_point_keys.len() >= SIM_JOURNAL_POINT_KEY_CAP {
+        if tree_name == "embeddings" || self.pending_point_keys.len() == SIM_JOURNAL_POINT_KEY_CAP {
             self.pending_broad_change = true;
             self.pending_point_keys.clear();
             return;
@@ -973,19 +973,21 @@ mod tests {
             ]
         );
 
-        // 2. `del()` records deleted point key in journal.
+        // 2. `del()` records deleted point key in journal; sync at txnid == 2 so both `<` (1) and
+        //    `==` (2) exist in `journal` when testing `crash_power_loss()`.
         {
             let mut rw = store.begin_write().unwrap();
             assert!(rw.del(h_adj, b"\x05\x00\x01").unwrap());
             assert_eq!(rw.commit().unwrap().txnid, 2);
         }
+        store.sync().unwrap();
         let c_del = store.journal_changes_since(1).unwrap().unwrap();
         assert_eq!(c_del.len(), 1);
         assert!(!c_del[0].has_broad_change);
         assert_eq!(c_del[0].point_keys, vec![("adj".to_owned(), b"\x05\x00\x01".to_vec())]);
 
         // 3. Embeddings write + subsequent point write + maintains flag stays broad with empty point_keys;
-        //    power-loss crash prunes unsynced commits while keeping synced `txnid == disk_txnid` (`1`).
+        //    power-loss crash prunes unsynced txnid 3 while keeping BOTH txnid 1 (`<`) and txnid 2 (`==`).
         {
             let mut rw = store.begin_write().unwrap();
             assert_eq!(rw.commit_seq_override(), Some(3));
@@ -1003,28 +1005,27 @@ mod tests {
         assert!(c3[0].point_keys.is_empty());
 
         store.crash_power_loss();
-        let after_crash_0 = store.journal_changes_since(0).unwrap().expect("synced txnid 1 retained");
-        assert_eq!(after_crash_0.len(), 1);
-        assert_eq!(after_crash_0[0].txnid, 1);
-        assert!(store.journal_changes_since(1).unwrap().unwrap().is_empty());
+        let after_crash_0 = store.journal_changes_since(0).unwrap().expect("synced txnids 1..=2 retained");
+        assert_eq!(after_crash_0.iter().map(|c| c.txnid).collect::<Vec<_>>(), vec![1, 2]);
+        assert!(store.journal_changes_since(2).unwrap().unwrap().is_empty());
 
         // 4. `truncate()` and `drop_subdb()` set broad change AND clear previously buffered point keys.
         {
             let mut rw = store.begin_write().unwrap();
             rw.put(h_meta, b"k", b"v").unwrap();
             rw.truncate(h_other).unwrap();
-            assert_eq!(rw.commit().unwrap().txnid, 2);
+            assert_eq!(rw.commit().unwrap().txnid, 3);
         }
-        let c_trunc = store.journal_changes_since(1).unwrap().unwrap();
+        let c_trunc = store.journal_changes_since(2).unwrap().unwrap();
         assert!(c_trunc[0].has_broad_change);
         assert!(c_trunc[0].point_keys.is_empty());
         {
             let mut rw = store.begin_write().unwrap();
             rw.put(h_meta, b"k2", b"v2").unwrap();
             assert!(rw.drop_subdb("blobs").unwrap());
-            assert_eq!(rw.commit().unwrap().txnid, 3);
+            assert_eq!(rw.commit().unwrap().txnid, 4);
         }
-        let c_drop = store.journal_changes_since(2).unwrap().unwrap();
+        let c_drop = store.journal_changes_since(3).unwrap().unwrap();
         assert!(c_drop[0].has_broad_change);
         assert!(c_drop[0].point_keys.is_empty());
 
@@ -1034,9 +1035,9 @@ mod tests {
             for i in 0..SIM_JOURNAL_POINT_KEY_CAP {
                 rw.put(h_adj, &(i as u64).to_be_bytes(), b"").unwrap();
             }
-            assert_eq!(rw.commit().unwrap().txnid, 4);
+            assert_eq!(rw.commit().unwrap().txnid, 5);
         }
-        let c_cap_ok = store.journal_changes_since(3).unwrap().unwrap();
+        let c_cap_ok = store.journal_changes_since(4).unwrap().unwrap();
         assert!(!c_cap_ok[0].has_broad_change);
         assert_eq!(c_cap_ok[0].point_keys.len(), SIM_JOURNAL_POINT_KEY_CAP);
         {
@@ -1044,36 +1045,36 @@ mod tests {
             for i in 0..=SIM_JOURNAL_POINT_KEY_CAP {
                 rw.put(h_adj, &(i as u64).to_be_bytes(), b"").unwrap();
             }
-            assert_eq!(rw.commit().unwrap().txnid, 5);
+            assert_eq!(rw.commit().unwrap().txnid, 6);
         }
-        let c_cap_over = store.journal_changes_since(4).unwrap().unwrap();
+        let c_cap_over = store.journal_changes_since(5).unwrap().unwrap();
         assert!(c_cap_over[0].has_broad_change);
         assert!(c_cap_over[0].point_keys.is_empty());
 
         // 6. Exceeding SIM_JOURNAL_WINDOW evicts oldest commits and returns None below watermark,
-        //    Some right AT watermark; crashing back to `disk_txnid = 1` clamps `journal_evicted_through`
-        //    so post-crash commits remain visible via `journal_changes_since(1)`!
+        //    Some right AT watermark; crashing back to `disk_txnid = 2` clamps `journal_evicted_through`
+        //    so post-crash commits remain visible via `journal_changes_since(2)`!
         for i in 0..SIM_JOURNAL_WINDOW {
             let mut rw = store.begin_write().unwrap();
             rw.put(h_adj, &(i as u64).to_be_bytes(), b"").unwrap();
             rw.commit().unwrap();
         }
         assert!(store.journal_changes_since(0).unwrap().is_none());
-        assert!(store.journal_changes_since(4).unwrap().is_none());
-        let at_evicted = store.journal_changes_since(5).unwrap().expect("exact watermark still complete");
+        assert!(store.journal_changes_since(5).unwrap().is_none());
+        let at_evicted = store.journal_changes_since(6).unwrap().expect("exact watermark still complete");
         assert_eq!(at_evicted.len(), SIM_JOURNAL_WINDOW);
 
         store.crash_power_loss();
         {
             let mut rw = store.begin_write().unwrap();
             rw.put(h_adj, b"post-crash", b"").unwrap();
-            assert_eq!(rw.commit().unwrap().txnid, 2);
+            assert_eq!(rw.commit().unwrap().txnid, 3);
         }
         let post_crash = store
-            .journal_changes_since(1)
+            .journal_changes_since(2)
             .unwrap()
             .expect("crash_power_loss must clamp journal_evicted_through to disk_txnid");
         assert_eq!(post_crash.len(), 1);
-        assert_eq!(post_crash[0].txnid, 2);
+        assert_eq!(post_crash[0].txnid, 3);
     }
 }
