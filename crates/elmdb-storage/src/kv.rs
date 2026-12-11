@@ -144,69 +144,7 @@ pub trait KvMut: KvRead {
     /// `self.is_integer_key(db)?` is `true`. Backends with native range delete (such as Hardwood's
     /// `Tx::delete_range`) override this for fast bulk pruning.
     fn delete_range(&mut self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, StorageError> {
-        let integer_key = self.is_integer_key(db)?;
-        let end_u64 = if integer_key {
-            match start {
-                Bound::Included(lo) | Bound::Excluded(lo) if lo.len() != 8 => {
-                    return Err(StorageError::BadValSize { len: lo.len() });
-                }
-                _ => {}
-            }
-            match end {
-                Bound::Unbounded => None,
-                Bound::Included(hi) => {
-                    let arr: [u8; 8] = hi.try_into().map_err(|_| StorageError::BadValSize { len: hi.len() })?;
-                    Some((u64::from_ne_bytes(arr), true))
-                }
-                Bound::Excluded(hi) => {
-                    let arr: [u8; 8] = hi.try_into().map_err(|_| StorageError::BadValSize { len: hi.len() })?;
-                    Some((u64::from_ne_bytes(arr), false))
-                }
-            }
-        } else {
-            None
-        };
-
-        let mut keys: Vec<Vec<u8>> = Vec::new();
-        {
-            let mut cur = self.cursor(db)?;
-            let mut entry = match start {
-                Bound::Unbounded => cur.first()?,
-                Bound::Included(k) => cur.seek_ge(k)?,
-                Bound::Excluded(k) => match cur.seek_ge(k)? {
-                    Some((found, _)) if found.as_ref() == k => cur.next()?,
-                    other => other,
-                },
-            };
-            while let Some((k, _)) = entry {
-                let in_end = if integer_key {
-                    match end_u64 {
-                        None => true,
-                        Some((hi_val, inclusive)) => {
-                            let arr: [u8; 8] = k.as_ref().try_into().map_err(|_| {
-                                StorageError::Corrupted(format!(
-                                    "corrupt INTEGER_KEY length {} in delete_range",
-                                    k.len()
-                                ))
-                            })?;
-                            let kv = u64::from_ne_bytes(arr);
-                            if inclusive { kv <= hi_val } else { kv < hi_val }
-                        }
-                    }
-                } else {
-                    match end {
-                        Bound::Unbounded => true,
-                        Bound::Included(hi) => k.as_ref() <= hi,
-                        Bound::Excluded(hi) => k.as_ref() < hi,
-                    }
-                };
-                if !in_end {
-                    break;
-                }
-                keys.push(k.into_owned());
-                entry = cur.next()?;
-            }
-        }
+        let keys = collect_keys_in_range(self, db, start, end)?;
         let mut deleted = 0u64;
         for key in keys {
             if self.del(db, &key)? {
@@ -215,6 +153,73 @@ pub trait KvMut: KvRead {
         }
         Ok(deleted)
     }
+}
+
+fn collect_keys_in_range<R: KvRead + ?Sized>(
+    txn: &R,
+    db: SubDbHandle,
+    start: Bound<&[u8]>,
+    end: Bound<&[u8]>,
+) -> Result<Vec<Vec<u8>>, StorageError> {
+    let integer_key = txn.is_integer_key(db)?;
+    let end_u64 = if integer_key {
+        match start {
+            Bound::Included(lo) | Bound::Excluded(lo) if lo.len() != 8 => {
+                return Err(StorageError::BadValSize { len: lo.len() });
+            }
+            _ => {}
+        }
+        match end {
+            Bound::Unbounded => None,
+            Bound::Included(hi) => {
+                let arr: [u8; 8] = hi.try_into().map_err(|_| StorageError::BadValSize { len: hi.len() })?;
+                Some((u64::from_ne_bytes(arr), true))
+            }
+            Bound::Excluded(hi) => {
+                let arr: [u8; 8] = hi.try_into().map_err(|_| StorageError::BadValSize { len: hi.len() })?;
+                Some((u64::from_ne_bytes(arr), false))
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    let mut cur = txn.cursor(db)?;
+    let mut entry = match start {
+        Bound::Unbounded => cur.first()?,
+        Bound::Included(k) => cur.seek_ge(k)?,
+        Bound::Excluded(k) => match cur.seek_ge(k)? {
+            Some((found, _)) if found.as_ref() == k => cur.next()?,
+            other => other,
+        },
+    };
+    while let Some((k, _)) = entry {
+        let in_end = if integer_key {
+            match end_u64 {
+                None => true,
+                Some((hi_val, inclusive)) => {
+                    let arr: [u8; 8] = k.as_ref().try_into().map_err(|_| {
+                        StorageError::Corrupted(format!("corrupt INTEGER_KEY length {} in delete_range", k.len()))
+                    })?;
+                    let kv = u64::from_ne_bytes(arr);
+                    if inclusive { kv <= hi_val } else { kv < hi_val }
+                }
+            }
+        } else {
+            match end {
+                Bound::Unbounded => true,
+                Bound::Included(hi) => k.as_ref() <= hi,
+                Bound::Excluded(hi) => k.as_ref() < hi,
+            }
+        };
+        if !in_end {
+            break;
+        }
+        keys.push(k.into_owned());
+        entry = cur.next()?;
+    }
+    Ok(keys)
 }
 
 /// Write transaction interface with native LIFO nested savepoints and O(1) sub-DB truncate.
@@ -233,6 +238,19 @@ pub trait KvWrite: KvRead + Sized {
     fn del(&mut self, db: SubDbHandle, key: &[u8]) -> Result<bool, StorageError>;
     /// Empties all entries from `db` without closing its `MDB_dbi` handle (`mdb_drop(..., 0)`).
     fn truncate(&mut self, db: SubDbHandle) -> Result<(), StorageError>;
+
+    /// Deletes all entries in `db` whose keys fall within `(start, end)`, returning the count of
+    /// removed entries. Backends with native range delete override this.
+    fn delete_range(&mut self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, StorageError> {
+        let keys = collect_keys_in_range(self, db, start, end)?;
+        let mut deleted = 0u64;
+        for key in keys {
+            if self.del(db, &key)? {
+                deleted += 1;
+            }
+        }
+        Ok(deleted)
+    }
 
     /// Opens a native nested savepoint and returns its 1-based depth.
     fn begin_savepoint(&mut self) -> Result<u32, StorageError>;
@@ -406,6 +424,14 @@ pub trait KvStore: Send + Sync {
         Ok(self.map_size())
     }
     fn sync(&self, map_guard: &Self::MapReadGuard) -> Result<(), StorageError>;
+    /// Waits until the specific commit sequence `seq` is durable on stable storage.
+    ///
+    /// Backends with native sequence durability (Hardwood) verify `seq` directly instead of
+    /// syncing whatever `committed()` currently happens to be, preventing false durability if
+    /// crash recovery rolled back `seq` before sync ran.
+    fn sync_seq(&self, map_guard: &Self::MapReadGuard, _seq: u64) -> Result<(), StorageError> {
+        self.sync(map_guard)
+    }
     /// Flushes the store to stable storage while the caller holds exclusive L2 `MapWriteGuard`.
     fn sync_under_write(&self, _map_guard: &Self::MapWriteGuard<'_>) -> Result<(), StorageError>;
     /// Opens a fresh read-only durable-snapshot pin at the current tip *before* syncing and
@@ -486,18 +512,31 @@ where
     F: FnOnce(&mut W) -> Result<T, E>,
 {
     let depth = txn.begin_savepoint().map_err(E::from)?;
-    match f(txn) {
+    struct Guard<'a, W: KvWrite> {
+        txn: &'a mut W,
+        depth: u32,
+        armed: bool,
+    }
+    impl<W: KvWrite> Drop for Guard<'_, W> {
+        fn drop(&mut self) {
+            if self.armed {
+                while self.txn.savepoint_depth() >= self.depth {
+                    let d = self.txn.savepoint_depth();
+                    if self.txn.abort_savepoint(d).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let mut guard = Guard { txn, depth, armed: true };
+    match f(guard.txn) {
         Ok(value) => {
-            txn.commit_savepoint(depth).map_err(E::from)?;
+            guard.txn.commit_savepoint(depth).map_err(E::from)?;
+            guard.armed = false;
             Ok(value)
         }
-        Err(err) => {
-            while txn.savepoint_depth() >= depth {
-                let d = txn.savepoint_depth();
-                let _ = txn.abort_savepoint(d);
-            }
-            Err(err)
-        }
+        Err(err) => Err(err),
     }
 }
 
@@ -719,9 +758,11 @@ mod kv_read_default_tests {
         #[derive(Clone, Default)]
         struct NativeCounters {
             syncs: Arc<AtomicUsize>,
+            synced_seq: Arc<std::sync::atomic::AtomicU64>,
             copies: Arc<AtomicUsize>,
             maintains: Arc<AtomicBool>,
             replaced: Arc<AtomicBool>,
+            delete_ranges: Arc<AtomicUsize>,
         }
 
         struct NativeRw {
@@ -762,6 +803,15 @@ mod kv_read_default_tests {
             }
             fn truncate(&mut self, _db: SubDbHandle) -> Result<(), StorageError> {
                 Ok(())
+            }
+            fn delete_range(
+                &mut self,
+                _db: SubDbHandle,
+                _start: Bound<&[u8]>,
+                _end: Bound<&[u8]>,
+            ) -> Result<u64, StorageError> {
+                self.counters.delete_ranges.fetch_add(1, Ordering::SeqCst);
+                Ok(3)
             }
             fn begin_savepoint(&mut self) -> Result<u32, StorageError> {
                 Ok(0)
@@ -867,6 +917,11 @@ mod kv_read_default_tests {
                 self.counters.syncs.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
+            fn sync_seq(&self, _map_guard: &Self::MapReadGuard, seq: u64) -> Result<(), StorageError> {
+                self.counters.syncs.fetch_add(1, Ordering::SeqCst);
+                self.counters.synced_seq.store(seq, Ordering::SeqCst);
+                Ok(())
+            }
             fn sync_under_write(&self, _map_guard: &Self::MapWriteGuard<'_>) -> Result<(), StorageError> {
                 self.counters.syncs.fetch_add(1, Ordering::SeqCst);
                 Ok(())
@@ -935,8 +990,686 @@ mod kv_read_default_tests {
         let (_, durable2) = w2.commit_with_sync(true).unwrap();
         assert!(durable2);
         assert_eq!(counters.syncs.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.synced_seq.load(Ordering::SeqCst), 42);
+
+        let mut w3 = gate.begin_write().unwrap();
+        assert_eq!(
+            KvMut::delete_range(&mut w3, SubDbHandle::from_raw(1), Bound::Unbounded, Bound::Unbounded).unwrap(),
+            3
+        );
+        assert_eq!(counters.delete_ranges.load(Ordering::SeqCst), 1);
+        w3.abort();
+
+        // grow_map on native durability returns map_size without syncing.
+        assert_eq!(gate.grow_map(None).unwrap(), 4096);
+        assert_eq!(counters.syncs.load(Ordering::SeqCst), 1);
 
         gate.copy_compacted(&dir).unwrap();
         assert_eq!(counters.copies.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn with_savepoint_breaks_on_abort_savepoint_error() {
+        struct FailingAbortRw {
+            depth: u32,
+            abort_calls: usize,
+        }
+        impl KvRead for FailingAbortRw {
+            type Cursor<'a> = DummyCursor;
+            fn get(&self, _db: SubDbHandle, _key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
+                Ok(None)
+            }
+            fn cursor(&self, _db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
+                Ok(DummyCursor)
+            }
+            fn entries(&self, _db: SubDbHandle) -> Result<u64, StorageError> {
+                Ok(0)
+            }
+            fn txnid(&self) -> u64 {
+                0
+            }
+            fn open_subdb_existing(&self, _name: &str, _flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
+                Ok(None)
+            }
+        }
+        impl KvWrite for FailingAbortRw {
+            type MapReadGuard = ();
+            fn open_subdb(&mut self, _name: &str, _flags: DbFlags) -> Result<SubDbHandle, StorageError> {
+                Ok(SubDbHandle::from_raw(0))
+            }
+            fn put(&mut self, _db: SubDbHandle, _key: &[u8], _val: &[u8]) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn put_no_overwrite(&mut self, _db: SubDbHandle, _key: &[u8], _val: &[u8]) -> Result<bool, StorageError> {
+                Ok(true)
+            }
+            fn del(&mut self, _db: SubDbHandle, _key: &[u8]) -> Result<bool, StorageError> {
+                Ok(false)
+            }
+            fn truncate(&mut self, _db: SubDbHandle) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn begin_savepoint(&mut self) -> Result<u32, StorageError> {
+                self.depth += 1;
+                Ok(self.depth)
+            }
+            fn commit_savepoint(&mut self, _depth: u32) -> Result<(), StorageError> {
+                Err(StorageError::Closed)
+            }
+            fn abort_savepoint(&mut self, _depth: u32) -> Result<(), StorageError> {
+                self.abort_calls += 1;
+                Err(StorageError::Closed)
+            }
+            fn savepoint_depth(&self) -> u32 {
+                self.depth
+            }
+            fn commit_raw(self) -> Result<(CommitReceipt, Self::MapReadGuard), StorageError> {
+                Ok((CommitReceipt { txnid: 0, roots_sha256: [0; 32] }, ()))
+            }
+            fn abort(self) {}
+        }
+
+        let mut rw = FailingAbortRw { depth: 0, abort_calls: 0 };
+        let res = crate::kv::with_savepoint(&mut rw, |_| Err::<(), StorageError>(StorageError::Closed));
+        assert!(res.is_err());
+        assert_eq!(rw.abort_calls, 1, "Guard::drop must break on abort_savepoint Err instead of spinning");
+
+        // When `f` returns `Ok(())` and `commit_savepoint` fails, `with_savepoint` must unwind via `abort_savepoint`.
+        let mut rw2 = FailingAbortRw { depth: 0, abort_calls: 0 };
+        let res2 = crate::kv::with_savepoint(&mut rw2, |_| Ok::<(), StorageError>(()));
+        assert!(res2.is_err());
+        assert_eq!(rw2.abort_calls, 1, "Guard::drop must unwind savepoint when commit_savepoint fails");
+
+        // Passing `with_savepoint` disarms Guard (zero aborts), and failing nested savepoint unwinds all depths >= depth.
+        struct OkSavepointRw {
+            depth: u32,
+            abort_calls: usize,
+        }
+        impl KvRead for OkSavepointRw {
+            type Cursor<'a> = DummyCursor;
+            fn get(&self, _db: SubDbHandle, _key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
+                Ok(None)
+            }
+            fn cursor(&self, _db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
+                Ok(DummyCursor)
+            }
+            fn entries(&self, _db: SubDbHandle) -> Result<u64, StorageError> {
+                Ok(0)
+            }
+            fn txnid(&self) -> u64 {
+                0
+            }
+            fn open_subdb_existing(&self, _name: &str, _flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
+                Ok(None)
+            }
+        }
+        impl KvWrite for OkSavepointRw {
+            type MapReadGuard = ();
+            fn open_subdb(&mut self, _name: &str, _flags: DbFlags) -> Result<SubDbHandle, StorageError> {
+                Ok(SubDbHandle::from_raw(0))
+            }
+            fn put(&mut self, _db: SubDbHandle, _key: &[u8], _val: &[u8]) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn put_no_overwrite(&mut self, _db: SubDbHandle, _key: &[u8], _val: &[u8]) -> Result<bool, StorageError> {
+                Ok(true)
+            }
+            fn del(&mut self, _db: SubDbHandle, _key: &[u8]) -> Result<bool, StorageError> {
+                Ok(false)
+            }
+            fn truncate(&mut self, _db: SubDbHandle) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn begin_savepoint(&mut self) -> Result<u32, StorageError> {
+                self.depth += 1;
+                Ok(self.depth)
+            }
+            fn commit_savepoint(&mut self, _depth: u32) -> Result<(), StorageError> {
+                self.depth -= 1;
+                Ok(())
+            }
+            fn abort_savepoint(&mut self, _depth: u32) -> Result<(), StorageError> {
+                self.abort_calls += 1;
+                self.depth -= 1;
+                Ok(())
+            }
+            fn savepoint_depth(&self) -> u32 {
+                self.depth
+            }
+            fn commit_raw(self) -> Result<(CommitReceipt, Self::MapReadGuard), StorageError> {
+                Ok((CommitReceipt { txnid: 0, roots_sha256: [0; 32] }, ()))
+            }
+            fn abort(self) {}
+        }
+        let mut rw_ok = OkSavepointRw { depth: 0, abort_calls: 0 };
+        let val = crate::kv::with_savepoint(&mut rw_ok, |_| Ok::<u32, StorageError>(42)).unwrap();
+        assert_eq!(val, 42);
+        assert_eq!(rw_ok.depth, 0);
+        assert_eq!(rw_ok.abort_calls, 0, "armed=false on Ok must not abort");
+
+        let nested_res = crate::kv::with_savepoint(&mut rw_ok, |tx| {
+            let _ = tx.begin_savepoint()?;
+            Err::<(), StorageError>(StorageError::Closed)
+        });
+        assert!(nested_res.is_err());
+        assert_eq!(rw_ok.depth, 0, "Guard::drop must unwind all nested depths >= depth");
+        assert_eq!(rw_ok.abort_calls, 2);
+    }
+
+    #[test]
+    fn stage1a_collect_keys_delete_range_sync_seq_and_native_durability_unit_tests() {
+        use crate::durability::{DurabilityGate, DurabilityMode};
+        use crate::vfs::OsVfs;
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+        struct MemCursor {
+            entries: Vec<(Vec<u8>, Vec<u8>)>,
+            pos: Option<usize>,
+        }
+        impl<'a> KvCursor<'a> for MemCursor {
+            fn first(&mut self) -> Result<Option<KvEntry<'a>>, StorageError> {
+                if self.entries.is_empty() {
+                    self.pos = None;
+                    return Ok(None);
+                }
+                self.pos = Some(0);
+                let (k, v) = &self.entries[0];
+                Ok(Some((KvBytes::Owned(k.clone()), KvBytes::Owned(v.clone()))))
+            }
+            fn last(&mut self) -> Result<Option<KvEntry<'a>>, StorageError> {
+                if self.entries.is_empty() {
+                    self.pos = None;
+                    return Ok(None);
+                }
+                let last = self.entries.len() - 1;
+                self.pos = Some(last);
+                let (k, v) = &self.entries[last];
+                Ok(Some((KvBytes::Owned(k.clone()), KvBytes::Owned(v.clone()))))
+            }
+            fn seek_ge(&mut self, key: &[u8]) -> Result<Option<KvEntry<'a>>, StorageError> {
+                let idx = self.entries.partition_point(|(k, _)| k.as_slice() < key);
+                if idx >= self.entries.len() {
+                    self.pos = None;
+                    return Ok(None);
+                }
+                self.pos = Some(idx);
+                let (k, v) = &self.entries[idx];
+                Ok(Some((KvBytes::Owned(k.clone()), KvBytes::Owned(v.clone()))))
+            }
+            fn seek_exact(&mut self, key: &[u8]) -> Result<Option<KvBytes<'a>>, StorageError> {
+                let idx = self.entries.partition_point(|(k, _)| k.as_slice() < key);
+                if idx >= self.entries.len() || self.entries[idx].0.as_slice() != key {
+                    self.pos = None;
+                    return Ok(None);
+                }
+                self.pos = Some(idx);
+                Ok(Some(KvBytes::Owned(self.entries[idx].1.clone())))
+            }
+            fn next(&mut self) -> Result<Option<KvEntry<'a>>, StorageError> {
+                let Some(p) = self.pos else { return Ok(None) };
+                let next = p + 1;
+                if next >= self.entries.len() {
+                    self.pos = None;
+                    return Ok(None);
+                }
+                self.pos = Some(next);
+                let (k, v) = &self.entries[next];
+                Ok(Some((KvBytes::Owned(k.clone()), KvBytes::Owned(v.clone()))))
+            }
+            fn prev(&mut self) -> Result<Option<KvEntry<'a>>, StorageError> {
+                let Some(p) = self.pos else { return Ok(None) };
+                if p == 0 {
+                    self.pos = None;
+                    return Ok(None);
+                }
+                let prev = p - 1;
+                self.pos = Some(prev);
+                let (k, v) = &self.entries[prev];
+                Ok(Some((KvBytes::Owned(k.clone()), KvBytes::Owned(v.clone()))))
+            }
+        }
+
+        struct MemRw {
+            map: BTreeMap<Vec<u8>, Vec<u8>>,
+            int_key: bool,
+            fail_commit_io: bool,
+            fail_abort: bool,
+            sp_depth: u32,
+            abort_calls: Arc<AtomicUsize>,
+        }
+        impl KvRead for MemRw {
+            type Cursor<'a> = MemCursor;
+            fn get(&self, _db: SubDbHandle, key: &[u8]) -> Result<Option<KvBytes<'_>>, StorageError> {
+                Ok(self.map.get(key).map(|v| KvBytes::Borrowed(v)))
+            }
+            fn cursor(&self, _db: SubDbHandle) -> Result<Self::Cursor<'_>, StorageError> {
+                Ok(MemCursor { entries: self.map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(), pos: None })
+            }
+            fn entries(&self, _db: SubDbHandle) -> Result<u64, StorageError> {
+                Ok(self.map.len() as u64)
+            }
+            fn txnid(&self) -> u64 {
+                99
+            }
+            fn open_subdb_existing(&self, _name: &str, _flags: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
+                Ok(Some(SubDbHandle::from_raw(1)))
+            }
+            fn is_integer_key(&self, _db: SubDbHandle) -> Result<bool, StorageError> {
+                Ok(self.int_key)
+            }
+        }
+        impl KvWrite for MemRw {
+            type MapReadGuard = ();
+            fn open_subdb(&mut self, _name: &str, _flags: DbFlags) -> Result<SubDbHandle, StorageError> {
+                Ok(SubDbHandle::from_raw(1))
+            }
+            fn put(&mut self, _db: SubDbHandle, key: &[u8], val: &[u8]) -> Result<(), StorageError> {
+                self.map.insert(key.to_vec(), val.to_vec());
+                Ok(())
+            }
+            fn put_no_overwrite(&mut self, _db: SubDbHandle, key: &[u8], val: &[u8]) -> Result<bool, StorageError> {
+                if self.map.contains_key(key) {
+                    return Ok(false);
+                }
+                self.map.insert(key.to_vec(), val.to_vec());
+                Ok(true)
+            }
+            fn del(&mut self, _db: SubDbHandle, key: &[u8]) -> Result<bool, StorageError> {
+                Ok(self.map.remove(key).is_some())
+            }
+            fn truncate(&mut self, _db: SubDbHandle) -> Result<(), StorageError> {
+                self.map.clear();
+                Ok(())
+            }
+            fn begin_savepoint(&mut self) -> Result<u32, StorageError> {
+                self.sp_depth += 1;
+                Ok(self.sp_depth)
+            }
+            fn commit_savepoint(&mut self, _depth: u32) -> Result<(), StorageError> {
+                if self.fail_abort {
+                    return Err(StorageError::Closed);
+                }
+                self.sp_depth -= 1;
+                Ok(())
+            }
+            fn abort_savepoint(&mut self, _depth: u32) -> Result<(), StorageError> {
+                self.abort_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_abort {
+                    return Err(StorageError::Closed);
+                }
+                self.sp_depth -= 1;
+                Ok(())
+            }
+            fn savepoint_depth(&self) -> u32 {
+                self.sp_depth
+            }
+            fn commit_raw(self) -> Result<(CommitReceipt, Self::MapReadGuard), StorageError> {
+                if self.fail_commit_io {
+                    return Err(StorageError::Io(std::io::Error::other("simulated commit io")));
+                }
+                Ok((CommitReceipt { txnid: 99, roots_sha256: [0; 32] }, ()))
+            }
+            fn abort(self) {}
+        }
+
+        // 1. Exercise `collect_keys_in_range` + default `KvWrite::delete_range` across bounds and integer-key validation.
+        let sub = SubDbHandle::from_raw(1);
+        let mut rw = MemRw {
+            map: BTreeMap::from([
+                (b"a".to_vec(), b"1".to_vec()),
+                (b"b".to_vec(), b"2".to_vec()),
+                (b"c".to_vec(), b"3".to_vec()),
+                (b"d".to_vec(), b"4".to_vec()),
+                (b"e".to_vec(), b"5".to_vec()),
+            ]),
+            int_key: false,
+            fail_commit_io: false,
+            fail_abort: false,
+            sp_depth: 0,
+            abort_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        assert_eq!(
+            collect_keys_in_range(&rw, sub, Bound::Excluded(&b"a"[..]), Bound::Included(&b"c"[..])).unwrap(),
+            vec![b"b".to_vec(), b"c".to_vec()]
+        );
+        assert_eq!(
+            collect_keys_in_range(&rw, sub, Bound::Included(&b"d"[..]), Bound::Excluded(&b"b"[..])).unwrap(),
+            Vec::<Vec<u8>>::new()
+        );
+        assert_eq!(
+            collect_keys_in_range(&rw, sub, Bound::Included(&b"b"[..]), Bound::Excluded(&b"b"[..])).unwrap(),
+            Vec::<Vec<u8>>::new()
+        );
+        assert_eq!(
+            collect_keys_in_range(&rw, sub, Bound::Excluded(&b"b"[..]), Bound::Included(&b"b"[..])).unwrap(),
+            Vec::<Vec<u8>>::new()
+        );
+        assert_eq!(
+            collect_keys_in_range(&rw, sub, Bound::Unbounded, Bound::Excluded(&b"b"[..])).unwrap(),
+            vec![b"a".to_vec()]
+        );
+        // Default `KvWrite::delete_range` deletes `[b, d)` = 2 keys.
+        assert_eq!(rw.delete_range(sub, Bound::Included(&b"b"[..]), Bound::Excluded(&b"d"[..])).unwrap(), 2);
+        assert_eq!(rw.map.keys().cloned().collect::<Vec<_>>(), vec![b"a".to_vec(), b"d".to_vec(), b"e".to_vec()]);
+        // Integer-key validation rejects non-8-byte bounds and accepts valid 8-byte native-endian bounds.
+        rw.int_key = true;
+        rw.map = BTreeMap::from([
+            (1u64.to_ne_bytes().to_vec(), b"1".to_vec()),
+            (2u64.to_ne_bytes().to_vec(), b"2".to_vec()),
+        ]);
+        assert!(matches!(
+            collect_keys_in_range(&rw, sub, Bound::Included(&b"short"[..]), Bound::Unbounded),
+            Err(StorageError::BadValSize { len: 5 })
+        ));
+        assert!(matches!(
+            collect_keys_in_range(&rw, sub, Bound::Excluded(&b"short"[..]), Bound::Unbounded),
+            Err(StorageError::BadValSize { len: 5 })
+        ));
+        assert!(matches!(
+            collect_keys_in_range(&rw, sub, Bound::Unbounded, Bound::Included(&b"short"[..])),
+            Err(StorageError::BadValSize { len: 5 })
+        ));
+        assert!(matches!(
+            collect_keys_in_range(&rw, sub, Bound::Unbounded, Bound::Excluded(&b"short"[..])),
+            Err(StorageError::BadValSize { len: 5 })
+        ));
+        assert_eq!(
+            collect_keys_in_range(
+                &rw,
+                sub,
+                Bound::Included(&1u64.to_ne_bytes()[..]),
+                Bound::Included(&2u64.to_ne_bytes()[..]),
+            )
+            .unwrap()
+            .len(),
+            2
+        );
+        assert_eq!(
+            collect_keys_in_range(
+                &rw,
+                sub,
+                Bound::Included(&1u64.to_ne_bytes()[..]),
+                Bound::Excluded(&2u64.to_ne_bytes()[..]),
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        assert_eq!(collect_keys_in_range(&rw, sub, Bound::Unbounded, Bound::Unbounded).unwrap().len(), 2);
+        // Corrupt stored key length inside integer-key sub-DB returns Corrupted.
+        rw.map.insert(b"bad".to_vec(), b"x".to_vec());
+        assert!(matches!(
+            collect_keys_in_range(&rw, sub, Bound::Unbounded, Bound::Included(&2u64.to_ne_bytes()[..])),
+            Err(StorageError::Corrupted(_))
+        ));
+
+        // 2. Default `KvStore::sync_seq` delegates to `sync()`, and `DurabilityGate` `Strict` + native vs non-native poison/fsync-marker behavior.
+        struct TestStore {
+            native: bool,
+            fail_commit_io: Arc<AtomicBool>,
+            fail_abort: Arc<AtomicBool>,
+            abort_calls: Arc<AtomicUsize>,
+            sync_calls: Arc<AtomicUsize>,
+            synced_seq: Arc<AtomicU64>,
+        }
+        impl KvStore for TestStore {
+            type RoTxn<'a> = MemRw;
+            type DirectRoTxn<'a> = MemRw;
+            type RwTxn<'a> = MemRw;
+            type OwnedRwTxn = MemRw;
+            type MapReadGuard = ();
+            type MapWriteGuard<'a> = ();
+            type DurablePinToken<'a> = ();
+            fn has_native_durability(&self) -> bool {
+                self.native
+            }
+            fn lock_map_read(&self) -> Self::MapReadGuard {}
+            fn lock_map_write(&self) -> Self::MapWriteGuard<'_> {}
+            fn prepare_durable_pin<'a>(&'a self, _: &'a Self::MapReadGuard) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn prepare_durable_pin_under_write<'a>(
+                &'a self,
+                _: &'a Self::MapWriteGuard<'_>,
+            ) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn pin_txnid(_: &()) -> u64 {
+                0
+            }
+            fn install_durable_pin(&self, _: ()) {}
+            fn lock_scope_id(&self) -> crate::locks::LockScopeId {
+                crate::locks::LockScopeId::DEFAULT
+            }
+            fn begin_read(&self) -> Result<MemRw, StorageError> {
+                Ok(MemRw {
+                    map: BTreeMap::new(),
+                    int_key: false,
+                    fail_commit_io: false,
+                    fail_abort: false,
+                    sp_depth: 0,
+                    abort_calls: Arc::clone(&self.abort_calls),
+                })
+            }
+            fn with_read<R, E: From<StorageError>, F: FnOnce(&MemRw) -> Result<R, E>>(&self, f: F) -> Result<R, E> {
+                let r = self.begin_read()?;
+                f(&r)
+            }
+            fn open_subdb_ro(&self, _: &MemRw, _: &str, _: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
+                Ok(Some(SubDbHandle::from_raw(1)))
+            }
+            fn begin_write(&self, _: ()) -> Result<MemRw, StorageError> {
+                Ok(MemRw {
+                    map: BTreeMap::from([(b"x".to_vec(), b"1".to_vec())]),
+                    int_key: false,
+                    fail_commit_io: self.fail_commit_io.load(Ordering::SeqCst),
+                    fail_abort: self.fail_abort.load(Ordering::SeqCst),
+                    sp_depth: 0,
+                    abort_calls: Arc::clone(&self.abort_calls),
+                })
+            }
+            fn begin_write_owned(&self, _: ()) -> Result<MemRw, StorageError> {
+                self.begin_write(())
+            }
+            fn sync(&self, _: &()) -> Result<(), StorageError> {
+                self.sync_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn sync_seq(&self, guard: &(), seq: u64) -> Result<(), StorageError> {
+                self.synced_seq.store(seq, Ordering::SeqCst);
+                if self.native {
+                    self.sync_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                } else {
+                    self.sync(guard)
+                }
+            }
+            fn sync_under_write(&self, _: &()) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn grow_map_locked(&self, _: &(), _: Option<usize>, _: bool) -> Result<usize, StorageError> {
+                Ok(4096)
+            }
+            fn adopt_resized_map_locked(&self, _: &(), _: bool) -> Result<usize, StorageError> {
+                Ok(4096)
+            }
+            fn last_txnid(&self) -> Result<u64, StorageError> {
+                Ok(if self.native { 99 } else { 0 })
+            }
+            fn roots_sha256(&self) -> Result<[u8; 32], StorageError> {
+                Ok([0; 32])
+            }
+            fn map_size(&self) -> usize {
+                4096
+            }
+            fn page_size(&self) -> usize {
+                4096
+            }
+        }
+
+        // Default `KvStore::sync_seq` delegates to `sync()` (verified via counter on a store not overriding `sync_seq`).
+        struct DefaultSyncSeqStore(AtomicUsize);
+        impl KvStore for DefaultSyncSeqStore {
+            type RoTxn<'a> = DummyRw;
+            type DirectRoTxn<'a> = DummyRw;
+            type RwTxn<'a> = DummyRw;
+            type OwnedRwTxn = DummyRw;
+            type MapReadGuard = ();
+            type MapWriteGuard<'a> = ();
+            type DurablePinToken<'a> = ();
+            fn lock_map_read(&self) -> Self::MapReadGuard {}
+            fn lock_map_write(&self) -> Self::MapWriteGuard<'_> {}
+            fn prepare_durable_pin<'a>(&'a self, _: &'a ()) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn prepare_durable_pin_under_write<'a>(&'a self, _: &'a ()) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn pin_txnid(_: &()) -> u64 {
+                0
+            }
+            fn install_durable_pin(&self, _: ()) {}
+            fn lock_scope_id(&self) -> crate::locks::LockScopeId {
+                crate::locks::LockScopeId::DEFAULT
+            }
+            fn begin_read(&self) -> Result<DummyRw, StorageError> {
+                Ok(DummyRw)
+            }
+            fn with_read<R, E: From<StorageError>, F: FnOnce(&DummyRw) -> Result<R, E>>(&self, f: F) -> Result<R, E> {
+                f(&DummyRw)
+            }
+            fn open_subdb_ro(&self, _: &DummyRw, _: &str, _: DbFlags) -> Result<Option<SubDbHandle>, StorageError> {
+                Ok(None)
+            }
+            fn begin_write(&self, _: ()) -> Result<DummyRw, StorageError> {
+                Ok(DummyRw)
+            }
+            fn begin_write_owned(&self, _: ()) -> Result<DummyRw, StorageError> {
+                Ok(DummyRw)
+            }
+            fn sync(&self, _: &()) -> Result<(), StorageError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn sync_under_write(&self, _: &()) -> Result<(), StorageError> {
+                Ok(())
+            }
+            fn grow_map_locked(&self, _: &(), _: Option<usize>, _: bool) -> Result<usize, StorageError> {
+                Ok(4096)
+            }
+            fn adopt_resized_map_locked(&self, _: &(), _: bool) -> Result<usize, StorageError> {
+                Ok(4096)
+            }
+            fn last_txnid(&self) -> Result<u64, StorageError> {
+                Ok(0)
+            }
+            fn roots_sha256(&self) -> Result<[u8; 32], StorageError> {
+                Ok([0; 32])
+            }
+            fn map_size(&self) -> usize {
+                4096
+            }
+            fn page_size(&self) -> usize {
+                4096
+            }
+        }
+        let default_sync_store = DefaultSyncSeqStore(AtomicUsize::new(0));
+        default_sync_store.sync_seq(&(), 123).unwrap();
+        assert_eq!(default_sync_store.0.load(Ordering::SeqCst), 1, "default sync_seq must delegate to sync()");
+
+        // Native durability + Strict mode: `commit_with_sync` calls `sync_seq(99)`, `Owned` `delete_range` works,
+        // `GatedWriteTxn::with_savepoint` breaks on `abort_savepoint` Err, and commit Io error skips `.elmdb-fsync-failed`.
+        let dir_native = tempfile::tempdir().unwrap();
+        let fail_io = Arc::new(AtomicBool::new(false));
+        let fail_abort = Arc::new(AtomicBool::new(false));
+        let abort_calls = Arc::new(AtomicUsize::new(0));
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let synced_seq = Arc::new(AtomicU64::new(0));
+        let (gate_native, _) = DurabilityGate::open(
+            TestStore {
+                native: true,
+                fail_commit_io: Arc::clone(&fail_io),
+                fail_abort: Arc::clone(&fail_abort),
+                abort_calls: Arc::clone(&abort_calls),
+                sync_calls: Arc::clone(&sync_calls),
+                synced_seq: Arc::clone(&synced_seq),
+            },
+            OsVfs::new(),
+            dir_native.path(),
+            DurabilityMode::Strict,
+        )
+        .unwrap();
+        let gate_native = Arc::new(gate_native);
+
+        // Owned GatedWriteTxn delete_range + Strict commit calls sync_seq(99).
+        let mut owned = gate_native.begin_write_owned().unwrap();
+        assert_eq!(KvMut::delete_range(&mut owned, sub, Bound::Unbounded, Bound::Unbounded).unwrap(), 1);
+        let (_, dur) = owned.commit_with_sync(false).unwrap();
+        assert!(dur);
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(synced_seq.load(Ordering::SeqCst), 99);
+
+        // GatedWriteTxn::with_savepoint breaks on abort_savepoint Err.
+        fail_abort.store(true, Ordering::SeqCst);
+        let mut sp_tx = gate_native.begin_write().unwrap();
+        let sp_res = sp_tx.with_savepoint(|_| Err::<(), StorageError>(StorageError::Closed));
+        assert!(sp_res.is_err());
+        assert_eq!(abort_calls.load(Ordering::SeqCst), 1);
+        sp_tx.abort();
+        fail_abort.store(false, Ordering::SeqCst);
+
+        // Commit Io error on native durability MUST NOT write `.elmdb-fsync-failed` or poison gate.
+        fail_io.store(true, Ordering::SeqCst);
+        assert!(matches!(gate_native.begin_write().unwrap().commit_with_sync(false), Err(StorageError::Io(_))));
+        assert!(matches!(gate_native.begin_write().unwrap().commit_staging_chunk(), Err(StorageError::Io(_))));
+        assert!(!dir_native.path().join(".elmdb-fsync-failed").exists());
+        fail_io.store(false, Ordering::SeqCst);
+        assert!(gate_native.begin_write().unwrap().commit().is_ok());
+
+        // Non-native durability commit Io error STILL writes `.elmdb-fsync-failed` and poisons gate.
+        let dir_lmdb = tempfile::tempdir().unwrap();
+        let fail_io_lmdb = Arc::new(AtomicBool::new(true));
+        let (gate_lmdb, _) = DurabilityGate::open(
+            TestStore {
+                native: false,
+                fail_commit_io: Arc::clone(&fail_io_lmdb),
+                fail_abort: Arc::new(AtomicBool::new(false)),
+                abort_calls: Arc::new(AtomicUsize::new(0)),
+                sync_calls: Arc::new(AtomicUsize::new(0)),
+                synced_seq: Arc::new(AtomicU64::new(0)),
+            },
+            OsVfs::new(),
+            dir_lmdb.path(),
+            DurabilityMode::Strict,
+        )
+        .unwrap();
+        assert!(matches!(
+            gate_lmdb.begin_write().unwrap().commit_staging_chunk(),
+            Err(StorageError::DurabilityFailed(_))
+        ));
+        assert!(dir_lmdb.path().join(".elmdb-fsync-failed").exists());
+
+        let dir_lmdb2 = tempfile::tempdir().unwrap();
+        let (gate_lmdb2, _) = DurabilityGate::open(
+            TestStore {
+                native: false,
+                fail_commit_io: Arc::new(AtomicBool::new(true)),
+                fail_abort: Arc::new(AtomicBool::new(false)),
+                abort_calls: Arc::new(AtomicUsize::new(0)),
+                sync_calls: Arc::new(AtomicUsize::new(0)),
+                synced_seq: Arc::new(AtomicU64::new(0)),
+            },
+            OsVfs::new(),
+            dir_lmdb2.path(),
+            DurabilityMode::Strict,
+        )
+        .unwrap();
+        assert!(matches!(
+            gate_lmdb2.begin_write().unwrap().commit_with_sync(false),
+            Err(StorageError::DurabilityFailed(_))
+        ));
+        assert!(dir_lmdb2.path().join(".elmdb-fsync-failed").exists());
     }
 }

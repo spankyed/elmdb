@@ -539,6 +539,10 @@ pub struct OpenOptions {
     /// Test-only journal segment retention cap forwarded to `hardwood::Options::feed_cap_segments`
     /// (`api-decisions.md` §5, §14). Never exposed on the production admin surface.
     pub unsafe_test_feed_cap_segments: Option<u64>,
+    /// Optional explicit owner-thread ID for zero-hop direct reads (used by `Database.openAsync`
+    /// when opening on a libuv worker thread while reads run on the JS event-loop thread).
+    #[doc(hidden)]
+    pub owner_thread: Option<std::thread::ThreadId>,
 }
 
 impl Default for OpenOptions {
@@ -555,6 +559,7 @@ impl Default for OpenOptions {
             group_commit_interval: DEFAULT_GROUP_COMMIT_INTERVAL,
             freelist_backpressure_min_bytes: None,
             unsafe_test_feed_cap_segments: None,
+            owner_thread: None,
         }
     }
 }
@@ -657,9 +662,9 @@ pub enum PrimaryRecord {
 /// once active operations drain, releasing macOS LMDB named POSIX semaphores.
 pub struct Database {
     id: u64,
-    store: HardwoodKvStore,
-    lifecycle: Arc<DbLifecycle<EngineHandle>>,
     grouped_sync: Option<GroupedSyncWorker>,
+    lifecycle: Arc<DbLifecycle<EngineHandle>>,
+    store: HardwoodKvStore,
     registry: Arc<ProjectionRegistry<HardwoodKvStore, OsVfs>>,
     query_engine: QueryEngine,
     hub: LiveQueryHub,
@@ -672,6 +677,14 @@ pub struct Database {
     read_only: bool,
     durability: DurabilityMode,
     open_report: OpenReport,
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        if !self.lifecycle.closed.load(Ordering::SeqCst) {
+            let _ = self.close_at_exit(Duration::from_secs(1));
+        }
+    }
 }
 
 type OpGuard<'a> = LifecycleGuard<'a, EngineHandle>;
@@ -694,8 +707,13 @@ impl Database {
     /// Opens an existing database or creates a new one in `dir` backed by `HardwoodKvStore`.
     pub fn open(dir: impl AsRef<Path>, opts: OpenOptions) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
-        let store = HardwoodKvStore::open_with_feed_cap(&dir, opts.read_only, opts.unsafe_test_feed_cap_segments)
-            .map_err(ElmdbError::from)?;
+        let store = HardwoodKvStore::open_with_owner_thread(
+            &dir,
+            opts.read_only,
+            opts.unsafe_test_feed_cap_segments,
+            opts.owner_thread,
+        )
+        .map_err(ElmdbError::from)?;
         let hw_report = store.open_report();
         let was_fresh = store.was_fresh();
         let boot_id = elmdb_lmdb::platform_boot_id();
@@ -3235,6 +3253,7 @@ impl Database {
             worker.signal_stop();
         }
         let read_only = self.read_only;
+        let mut closed_store = false;
         let close_res = self.lifecycle.close(
             timeout,
             propagate_sync_err,
@@ -3257,10 +3276,19 @@ impl Database {
                     eng.sync()
                 };
                 self.store.close_with_timeout(if propagate_sync_err { None } else { timeout });
+                closed_store = true;
                 drop(eng);
                 sync_res
             },
         );
+        if !closed_store {
+            // Even when active-op drain timed out (including `close_at_exit` / `Drop`, where
+            // `lifecycle.close` returns `Ok(())` without invoking `on_drained_close`), close the
+            // underlying store within a small bounded budget so pending `waitDurable` waiters
+            // settle with `Closed` and `GroupedSyncWorker::drop` never blocks indefinitely.
+            let fallback_budget = timeout.map_or(Duration::from_millis(50), |t| t.min(Duration::from_millis(50)));
+            self.store.close_with_timeout(Some(fallback_budget));
+        }
         if close_res.is_ok()
             && propagate_sync_err
             && let Some(ref worker) = self.grouped_sync
@@ -5418,5 +5446,83 @@ mod tests {
         .unwrap();
         db.close().unwrap();
         assert_eq!(db.get_row("n1").unwrap_err().code, ErrorCode::Closed);
+    }
+
+    #[test]
+    fn stage1a_drop_closes_unclosed_database_and_owner_thread_override_enables_zero_hop_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let main_tid = std::thread::current().id();
+        let path = dir.path().to_path_buf();
+        // Open on a background thread with `owner_thread: Some(main_tid)` (simulating `openAsync`).
+        let db = std::thread::spawn(move || {
+            Database::open(
+                &path,
+                OpenOptions {
+                    durability: DurabilityMode::Grouped,
+                    owner_thread: Some(main_tid),
+                    ..OpenOptions::default()
+                },
+            )
+            .unwrap()
+        })
+        .join()
+        .unwrap();
+
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "types": { "Note": { "fields": { "t": { "type": "string" } } } },
+            "relations": {}
+        }))
+        .unwrap();
+        db.set_schema(&schema).unwrap();
+        db.execute_batch(&[WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some("d1".into()),
+            fields: vec![("t".into(), CanonicalValue::String("dropped".into()))],
+        }])
+        .unwrap();
+
+        // Nested `read_scoped` + `last_commit` on main thread works without actor re-entrancy failure.
+        let (title, head) = db
+            .read_scoped(|v| {
+                let row = v.get_row("d1")?.expect("d1");
+                let head = db.last_commit()?;
+                Ok((row.fields.get("t").cloned(), head))
+            })
+            .unwrap();
+        assert_eq!(title, Some(CanonicalValue::String("dropped".into())));
+        assert!(head > 0);
+
+        // Intentionally drop WITHOUT calling `db.close()`: `Drop` must mark lifecycle closed and
+        // sync/close cleanly so a subsequent open sees the committed data without leaking the actor thread.
+        let lc = Arc::clone(&db.lifecycle);
+        assert!(!lc.closed.load(Ordering::SeqCst));
+        drop(db);
+        assert!(lc.closed.load(Ordering::SeqCst), "Database::Drop must close lifecycle");
+
+        let reopened = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        let row = reopened.get_row("d1").unwrap().expect("d1 persisted across Drop");
+        assert_eq!(row.fields.get("t"), Some(&CanonicalValue::String("dropped".into())));
+        reopened.close().unwrap();
+    }
+
+    #[test]
+    fn stage1a_close_at_exit_drain_timeout_still_closes_store_without_hanging() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(
+            dir.path(),
+            OpenOptions {
+                durability: DurabilityMode::Grouped,
+                group_commit_interval: Duration::from_secs(60),
+                ..OpenOptions::default()
+            },
+        )
+        .unwrap();
+        // Hold a LifecycleGuard so `close_at_exit` hits drain timeout (`on_drained_close` skipped).
+        let held = db.lifecycle.enter_op().unwrap();
+        db.close_at_exit(Duration::from_millis(20)).unwrap();
+        // Store must ALREADY be closed so pending `waitDurable` settles with `Closed` and Drop never hangs.
+        assert!(matches!(db.store.committed(), Err(elmdb_hardwood::HardwoodError::Closed)));
+        drop(held);
+        drop(db);
     }
 }

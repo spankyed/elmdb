@@ -66,7 +66,7 @@ print(positive.stdout)
 assert positive.returncode == 0 and "ELMDB_READ_ONLY_MOUNT_OK" in positive.stdout
 
 # Disposable-copy negative control: force `read_only: true` open to pass `read_only = false` into
-# `HardwoodKvStore::open_with_feed_cap`, proving the real Linux EROFS bind-mount test fails loudly
+# `HardwoodKvStore::open_with_owner_thread`, proving the real Linux EROFS bind-mount test fails loudly
 # when a read-only open attempts to create hardwood session files (`own-<id>.new`).
 with tempfile.TemporaryDirectory(prefix="elmdb-erofs-mutation-") as temporary:
     root = Path(temporary)
@@ -74,8 +74,8 @@ with tempfile.TemporaryDirectory(prefix="elmdb-erofs-mutation-") as temporary:
         archive.extractall(root)
     source = root / "crates/elmdb/src/db.rs"
     code = source.read_text()
-    target = "HardwoodKvStore::open_with_feed_cap(&dir, opts.read_only, opts.unsafe_test_feed_cap_segments)"
-    replacement = "HardwoodKvStore::open_with_feed_cap(&dir, false, opts.unsafe_test_feed_cap_segments)"
+    target = "HardwoodKvStore::open_with_owner_thread(\n            &dir,\n            opts.read_only,\n            opts.unsafe_test_feed_cap_segments,\n            opts.owner_thread,\n        )"
+    replacement = "HardwoodKvStore::open_with_owner_thread(\n            &dir,\n            false,\n            opts.unsafe_test_feed_cap_segments,\n            opts.owner_thread,\n        )"
     assert code.count(target) == 1, "expected exact HardwoodKvStore open call in db.rs"
     source.write_text(code.replace(target, replacement))
     negative = mounted(executable(root, {**os.environ, "CARGO_TARGET_DIR": scratch_target}))

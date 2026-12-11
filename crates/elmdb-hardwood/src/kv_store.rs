@@ -336,6 +336,14 @@ enum BulkLoadMsg {
     Finish,
 }
 
+struct StreamCloseGuard<'a>(&'a Queue<BulkLoadMsg>);
+
+impl Drop for StreamCloseGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.close_and_drain();
+    }
+}
+
 fn bulk_load_sorted_tx(
     tx: &mut Tx<'_>,
     registry: &RwLock<SubDbRegistry>,
@@ -343,6 +351,7 @@ fn bulk_load_sorted_tx(
     db: SubDbHandle,
     stream: &Queue<BulkLoadMsg>,
 ) -> Result<(), StorageError> {
+    let _stream_guard = StreamCloseGuard(stream);
     let (tree, flags) = overlay.resolve_arc_with_registry(registry, db)?;
     let mut loader = tx.load();
     let mut finished = false;
@@ -521,7 +530,7 @@ enum WriteCmd {
         reply: ReplyTx<Result<(), HardwoodError>>,
     },
     EnsureWriteUpgraded {
-        reply: ReplyTx<Result<u64, StorageError>>,
+        reply: ReplyTx<Result<u64, HardwoodError>>,
     },
     CheckPoison {
         reply: ReplyTx<Option<StorageError>>,
@@ -566,6 +575,10 @@ enum ActorCmd {
         cb: DurabilityCallback,
     },
     SyncCommitted {
+        reply: ReplyTx<Result<(), StorageError>>,
+    },
+    SyncSeq {
+        seq: Seq,
         reply: ReplyTx<Result<(), StorageError>>,
     },
     HasUnsynced {
@@ -1039,14 +1052,18 @@ impl<'a> LazyUnitState<'a> {
     }
 
     fn ensure_upgraded(&mut self) -> Result<u64, StorageError> {
+        self.ensure_upgraded_hw().map_err(StorageError::from)
+    }
+
+    fn ensure_upgraded_hw(&mut self) -> Result<u64, HardwoodError> {
         if let Some(ref p) = self.poison {
-            return Err(p.to_storage_error());
+            return Err(p.to_hardwood_error());
         }
         if let Some(cseq) = self.upgraded_commit_seq {
             return Ok(cseq);
         }
         let Some(u) = self.unit.as_mut() else {
-            return Err(StorageError::Closed);
+            return Err(HardwoodError::Closed);
         };
         let store = self.store;
         match u.write(|tx| {
@@ -1058,7 +1075,8 @@ impl<'a> LazyUnitState<'a> {
                 let cseq = match seq_to_js_safe(next) {
                     Ok(v) => v,
                     Err(err) => {
-                        return Err(self.poison_with(UnitPoison::Other(err.to_string())));
+                        let _ = self.poison_with(UnitPoison::Other(err.to_string()));
+                        return Err(err);
                     }
                 };
                 let lg = store.begin_local_commit_guard();
@@ -1072,17 +1090,21 @@ impl<'a> LazyUnitState<'a> {
                 // `Unit::writing` already transitioned `unit` to `Is::Ended` on `Changed` / `Expired`.
                 let _ = self.unit.take().map(Unit::abort);
                 let poison = classify_unit_refusal(store, hw_err);
-                Err(self.poison_with(poison))
+                let err = poison.to_hardwood_error();
+                let _ = self.poison_with(poison);
+                Err(err)
             }
             Err(LazyDoorErr::Inner(HardwoodError::DataReplaced { known_epoch, current_epoch })) => {
-                Err(self.poison_with(UnitPoison::DataReplaced { known_epoch, current_epoch }))
+                let poison = UnitPoison::DataReplaced { known_epoch, current_epoch };
+                let err = poison.to_hardwood_error();
+                let _ = self.poison_with(poison);
+                Err(err)
             }
             Err(LazyDoorErr::Inner(err)) => {
-                let se = StorageError::from(err);
-                let msg = se.to_string();
+                let msg = err.to_string();
                 self.abort_inner();
                 self.poison = Some(UnitPoison::Other(msg));
-                Err(se)
+                Err(err)
             }
         }
     }
@@ -1137,13 +1159,8 @@ impl<'a> LazyUnitState<'a> {
         if let Some(ref p) = self.poison {
             return Err(p.to_hardwood_error());
         }
-        if self.upgraded_commit_seq.is_none()
-            && let Err(se) = self.ensure_upgraded()
-        {
-            if let Some(ref p) = self.poison {
-                return Err(p.to_hardwood_error());
-            }
-            return Err(HardwoodError::InvalidArgument(se.to_string()));
+        if self.upgraded_commit_seq.is_none() {
+            let _ = self.ensure_upgraded_hw()?;
         }
         let Some(u) = self.unit.as_mut() else {
             return Err(HardwoodError::Closed);
@@ -1351,12 +1368,13 @@ fn run_lazy_unit_loop(
                 reply.send(res);
             }
             WriteCmd::EnsureWriteUpgraded { reply } => {
-                reply.send(state.ensure_upgraded());
+                reply.send(state.ensure_upgraded_hw());
             }
             WriteCmd::CheckPoison { reply } => {
                 reply.send(state.poison.as_ref().map(UnitPoison::to_storage_error));
             }
             WriteCmd::ReplaceSubDbSorted { db, stream, reply } => {
+                let _stream_guard = StreamCloseGuard(&stream);
                 let res = state.run_write_storage(|tx, ov, _cseq| bulk_load_sorted_tx(tx, registry, ov, db, &stream));
                 reply.send(res);
             }
@@ -1461,7 +1479,7 @@ fn run_lazy_unit_loop(
                 }
             }
             WriteCmd::CommitSavepoint { reply } => {
-                let Some((hw_mark, ov_mark)) = state.sp_marks.pop() else {
+                let Some(&(hw_mark, ov_mark)) = state.sp_marks.last() else {
                     reply.send(Err(StorageError::SavepointMismatch { expected: 1, actual: 0 }));
                     continue;
                 };
@@ -1476,7 +1494,10 @@ fn run_lazy_unit_loop(
                     continue;
                 };
                 match u.release(hw_mark) {
-                    Ok(()) => reply.send(Ok(())),
+                    Ok(()) => {
+                        let _ = state.sp_marks.pop();
+                        reply.send(Ok(()));
+                    }
                     Err(err) => {
                         state.overlay.rollback_to(ov_mark);
                         reply.send(Err(StorageError::from(HardwoodError::from(err))));
@@ -1484,22 +1505,27 @@ fn run_lazy_unit_loop(
                 }
             }
             WriteCmd::AbortSavepoint { reply } => {
-                let Some((hw_mark, ov_mark)) = state.sp_marks.pop() else {
+                let Some(&(hw_mark, ov_mark)) = state.sp_marks.last() else {
                     reply.send(Err(StorageError::SavepointMismatch { expected: 1, actual: 0 }));
                     continue;
                 };
                 state.overlay.rollback_to(ov_mark);
                 if state.poison.is_some() {
                     // Unit is already ended/aborted; unwind nested savepoint cleanly while keeping poison sticky.
+                    let _ = state.sp_marks.pop();
                     reply.send(Ok(()));
                     continue;
                 }
                 let Some(u) = state.unit.as_mut() else {
+                    let _ = state.sp_marks.pop();
                     reply.send(Ok(()));
                     continue;
                 };
                 match u.rollback(hw_mark) {
-                    Ok(()) => reply.send(Ok(())),
+                    Ok(()) => {
+                        let _ = state.sp_marks.pop();
+                        reply.send(Ok(()));
+                    }
                     Err(err) => reply.send(Err(StorageError::from(HardwoodError::from(err)))),
                 }
             }
@@ -1568,6 +1594,7 @@ struct ActorStartupInfo {
 struct ActorExitGuard {
     cmd_queue: Arc<Queue<ActorCmd>>,
     closed: Arc<AtomicBool>,
+    shutdown_done: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl Drop for ActorExitGuard {
@@ -1581,19 +1608,25 @@ impl Drop for ActorExitGuard {
                 }));
             }
         }
+        let (mu, cv) = &*self.shutdown_done;
+        let mut done = mu.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        cv.notify_all();
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_actor_thread(
     dir: PathBuf,
     read_only: bool,
     feed_cap_segments: Option<u64>,
     cmd_queue: Arc<Queue<ActorCmd>>,
     closed: Arc<AtomicBool>,
+    shutdown_done: Arc<(Mutex<bool>, Condvar)>,
     epoch_gen: Arc<AtomicU64>,
     startup_reply: ReplyTx<Result<ActorStartupInfo, StorageError>>,
 ) {
-    let _exit_guard = ActorExitGuard { cmd_queue: Arc::clone(&cmd_queue), closed };
+    let _exit_guard = ActorExitGuard { cmd_queue: Arc::clone(&cmd_queue), closed, shutdown_done };
 
     // Check `read_only` empty/missing directory (following directory symlinks) before opening so
     // `NO_DATABASE` is returned without creating any files (`api-decisions.md` §4 & `apack-contract.spec.ts`).
@@ -1777,6 +1810,14 @@ fn run_actor_thread(
                 let res = store.committed().and_then(|seq| store.wait_durable_strict(seq)).map_err(StorageError::from);
                 reply.send(res);
             }
+            ActorCmd::SyncSeq { seq, reply } => {
+                if read_only {
+                    reply.send(Err(StorageError::ReadOnly));
+                    continue;
+                }
+                let res = store.wait_durable_strict(seq).map_err(StorageError::from);
+                reply.send(res);
+            }
             ActorCmd::HasUnsynced { reply } => {
                 if read_only {
                     reply.send(Ok(false));
@@ -1916,6 +1957,64 @@ elmdb_storage::locks::sync::thread_local! {
     /// `cmd_queue`.
     static ACTIVE_ACTOR_READS: std::cell::RefCell<HashMap<LockScopeId, ActiveActorRead>> =
         std::cell::RefCell::new(HashMap::new());
+    /// Active actor-backed write transactions on the current thread, keyed by
+    /// `HardwoodActorHandle::lock_scope`.
+    ///
+    /// While an entry is present, the DB's actor thread is blocked inside `run_write_loop` or
+    /// `run_lazy_unit_loop` serving `unit_queue`, so any synchronous `ActorCmd` or owner-thread
+    /// `with_read()` fails fast with `InvalidArgument` instead of deadlocking or reading stale state.
+    static ACTIVE_ACTOR_WRITES: std::cell::RefCell<HashMap<LockScopeId, Vec<Arc<Queue<WriteCmd>>>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+#[cfg(not(any(loom, shuttle)))]
+fn try_with_actor_writes<R>(
+    f: impl FnOnce(&std::cell::RefCell<HashMap<LockScopeId, Vec<Arc<Queue<WriteCmd>>>>>) -> R,
+) -> Option<R> {
+    ACTIVE_ACTOR_WRITES.try_with(f).ok()
+}
+
+#[cfg(any(loom, shuttle))]
+fn try_with_actor_writes<R>(
+    f: impl FnOnce(&std::cell::RefCell<HashMap<LockScopeId, Vec<Arc<Queue<WriteCmd>>>>>) -> R,
+) -> Option<R> {
+    Some(ACTIVE_ACTOR_WRITES.with(f))
+}
+
+fn register_active_actor_write(scope: LockScopeId, unit_queue: &Arc<Queue<WriteCmd>>) {
+    let _ = try_with_actor_writes(|map| {
+        if let Ok(mut map) = map.try_borrow_mut() {
+            map.entry(scope).or_default().push(Arc::clone(unit_queue));
+        }
+    });
+}
+
+fn release_active_actor_write(scope: LockScopeId, unit_queue: &Arc<Queue<WriteCmd>>) {
+    let _ = try_with_actor_writes(|map| {
+        if let Ok(mut map) = map.try_borrow_mut()
+            && let Some(queues) = map.get_mut(&scope)
+        {
+            if let Some(pos) = queues.iter().rposition(|q| Arc::ptr_eq(q, unit_queue)) {
+                queues.remove(pos);
+            }
+            if queues.is_empty() {
+                map.remove(&scope);
+            }
+        }
+    });
+}
+
+fn end_active_actor_write_for_shutdown(scope: LockScopeId) {
+    let _ = try_with_actor_writes(|map| {
+        if let Ok(mut map) = map.try_borrow_mut()
+            && let Some(queues) = map.remove(&scope)
+        {
+            for q in queues {
+                let _ = q.send(WriteCmd::AbortRoot);
+                q.close();
+            }
+        }
+    });
 }
 
 #[cfg(not(any(loom, shuttle)))]
@@ -2009,6 +2108,7 @@ impl Drop for ThreadReaderGuard {
 struct HardwoodActorHandle {
     cmd_queue: Arc<Queue<ActorCmd>>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    shutdown_done: Arc<(Mutex<bool>, Condvar)>,
     wake_shared: Arc<WakeShared>,
     registry: Arc<RwLock<SubDbRegistry>>,
     known_trimmed_through: Arc<Mutex<Option<Seq>>>,
@@ -2033,31 +2133,44 @@ impl HardwoodActorHandle {
         self.closed.store(true, Ordering::Release);
         evict_thread_reader(self.lock_scope);
         end_active_actor_read_for_shutdown(self.lock_scope);
-        let handle = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(join) = handle {
-            if join.is_finished() {
-                self.cmd_queue.close();
-                return;
-            }
-            let (tx, rx) = oneshot();
-            // Atomically enqueue `Shutdown` AND close `cmd_queue` under the same mutex so no
-            // `WaitDurableAsync` can ever be queued behind `Shutdown`.
-            if self.cmd_queue.send_and_close(ActorCmd::Shutdown { reply: tx }) {
-                let completed = match timeout {
-                    Some(budget) => rx.recv_timeout(budget).is_ok(),
-                    None => {
-                        let _ = rx.recv();
-                        true
-                    }
-                };
-                if completed {
-                    let _ = join.join();
+        end_active_actor_write_for_shutdown(self.lock_scope);
+        let (tx, _rx) = oneshot();
+        // Atomically enqueue `Shutdown` AND close `cmd_queue` under the same mutex so no
+        // `WaitDurableAsync` can ever be queued behind `Shutdown`.
+        let _ = self.cmd_queue.send_and_close(ActorCmd::Shutdown { reply: tx });
+
+        // Wait on `shutdown_done` (signaled by `ActorExitGuard::drop` strictly AFTER `HardwoodStore`
+        // has dropped on the actor thread, even across panics or a prior timed-out close).
+        let (mu, cv) = &*self.shutdown_done;
+        let mut done = mu.lock().unwrap_or_else(|e| e.into_inner());
+        let finished = match timeout {
+            None => {
+                while !*done {
+                    done = cv.wait(done).unwrap_or_else(|e| e.into_inner());
                 }
-            } else if timeout.is_none() {
-                let _ = join.join();
+                true
             }
-        } else {
-            self.cmd_queue.close();
+            Some(budget) => {
+                let deadline = std::time::Instant::now() + budget;
+                while !*done {
+                    let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                        break;
+                    };
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (next, res) = cv.wait_timeout(done, rem).unwrap_or_else(|e| e.into_inner());
+                    done = next;
+                    if res.timed_out() {
+                        break;
+                    }
+                }
+                *done
+            }
+        };
+        drop(done);
+        if finished && let Some(join) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = join.join();
         }
     }
 }
@@ -2100,14 +2213,28 @@ impl HardwoodKvStore {
         read_only: bool,
         feed_cap_segments: Option<u64>,
     ) -> Result<Self, StorageError> {
+        Self::open_with_owner_thread(dir, read_only, feed_cap_segments, None)
+    }
+
+    /// Opens a `hardwood` database at `dir`, optionally pinning `owner_thread` to an explicit
+    /// thread ID (e.g. the JS event-loop thread when opening asynchronously on a libuv worker
+    /// pool thread via `Database.openAsync`).
+    pub fn open_with_owner_thread(
+        dir: impl AsRef<Path>,
+        read_only: bool,
+        feed_cap_segments: Option<u64>,
+        owner_thread: Option<std::thread::ThreadId>,
+    ) -> Result<Self, StorageError> {
         let dir_path = dir.as_ref().to_path_buf();
         let cmd_queue = Queue::new();
         let worker_queue = Arc::clone(&cmd_queue);
         let closed = Arc::new(AtomicBool::new(false));
         let worker_closed = Arc::clone(&closed);
+        let shutdown_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_shutdown_done = Arc::clone(&shutdown_done);
         let epoch_gen = Arc::new(AtomicU64::new(0));
         let worker_epoch_gen = Arc::clone(&epoch_gen);
-        let owner_thread = std::thread::current().id();
+        let owner_thread = owner_thread.unwrap_or_else(|| std::thread::current().id());
         let (startup_tx, startup_rx) = oneshot();
 
         let join = std::thread::Builder::new()
@@ -2119,6 +2246,7 @@ impl HardwoodKvStore {
                     feed_cap_segments,
                     worker_queue,
                     worker_closed,
+                    worker_shutdown_done,
                     worker_epoch_gen,
                     startup_tx,
                 )
@@ -2130,6 +2258,7 @@ impl HardwoodKvStore {
                 actor: Arc::new(HardwoodActorHandle {
                     cmd_queue,
                     thread: Mutex::new(Some(join)),
+                    shutdown_done,
                     wake_shared: info.wake_shared,
                     registry: info.registry,
                     known_trimmed_through: info.known_trimmed_through,
@@ -2202,10 +2331,21 @@ impl HardwoodKvStore {
             .unwrap_or(false)
     }
 
+    fn is_in_actor_write(&self) -> bool {
+        try_with_actor_writes(|map| map.try_borrow().ok().is_some_and(|m| m.contains_key(&self.actor.lock_scope)))
+            .unwrap_or(false)
+    }
+
     fn ensure_not_in_actor_read(&self) -> Result<(), HardwoodError> {
         if self.is_in_actor_read() {
             return Err(HardwoodError::InvalidArgument(
                 "cannot issue actor command on a thread holding an active read snapshot on the same database"
+                    .to_owned(),
+            ));
+        }
+        if self.is_in_actor_write() {
+            return Err(HardwoodError::InvalidArgument(
+                "cannot issue actor command on a thread holding an active write transaction on the same database"
                     .to_owned(),
             ));
         }
@@ -2216,7 +2356,7 @@ impl HardwoodKvStore {
         if self.actor.read_only {
             return Ok(());
         }
-        if !self.is_in_actor_read() && self.actor.is_actor_alive() {
+        if !self.is_in_actor_read() && !self.is_in_actor_write() && self.actor.is_actor_alive() {
             let (tx, rx) = oneshot();
             if self.actor.cmd_queue.send(ActorCmd::SyncCommitted { reply: tx }).is_ok()
                 && let Ok(res) = rx.recv_timeout(budget)
@@ -2453,6 +2593,12 @@ impl HardwoodKvStore {
     }
 
     fn begin_read_with_kept(&self, kept: bool) -> Result<HardwoodActorReadTxn, StorageError> {
+        if self.is_in_actor_write() {
+            return Err(StorageError::InvalidArgument(
+                "cannot begin read transaction on a thread holding an active write transaction on the same database"
+                    .to_owned(),
+            ));
+        }
         type ReusedActorRead = Option<(Arc<Queue<RoCmd>>, u64)>;
         let scope = self.actor.lock_scope;
         let reused = try_with_actor_reads(|map| -> Result<ReusedActorRead, StorageError> {
@@ -2509,6 +2655,15 @@ impl HardwoodKvStore {
     {
         if self.actor.closed.load(Ordering::Acquire) {
             return Err(E::from(StorageError::Closed));
+        }
+        // P0.5: refuse same-thread `with_read()` while holding an active write transaction on this
+        // database (prevents both actor self-deadlock on foreign threads and stale pre-commit reads
+        // on the owner thread).
+        if self.is_in_actor_write() {
+            return Err(E::from(StorageError::InvalidArgument(
+                "cannot begin read snapshot on a thread holding an active write transaction on the same database"
+                    .to_owned(),
+            )));
         }
         // Two-case reader policy (C2): ONLY the owner thread caches a direct `hardwood::Db`
         // handle in TLS (0 actor hops); every other thread routes through the actor thread so
@@ -2959,13 +3114,26 @@ impl KvRead for HardwoodActorReadTxn {
 /// `hardwood::Unit` on the owner thread. `'static` with zero `unsafe`.
 pub struct HardwoodActorWriteTxn {
     unit_queue: Arc<Queue<WriteCmd>>,
+    lock_scope: LockScopeId,
     reads_from: u64,
     commit_seq: Option<u64>,
     savepoint_depth: u32,
     finished: bool,
+    _not_send: std::marker::PhantomData<*const ()>,
 }
 
 impl HardwoodActorWriteTxn {
+    fn ensure_write_upgraded_hw(&mut self) -> Result<(), HardwoodError> {
+        if self.commit_seq.is_some() {
+            return Ok(());
+        }
+        let (tx, rx) = oneshot();
+        self.unit_queue.send(WriteCmd::EnsureWriteUpgraded { reply: tx }).map_err(|_| HardwoodError::Closed)?;
+        let cseq = rx.recv().map_err(|_| HardwoodError::Closed)??;
+        self.commit_seq = Some(cseq);
+        Ok(())
+    }
+
     pub fn changed_since_in_tx(
         &self,
         types: &[&str],
@@ -3000,6 +3168,7 @@ impl HardwoodActorWriteTxn {
         expected: Option<&StoredCursorValue>,
         spec: &CursorAdvanceSpec,
     ) -> Result<StoredCursorValue, HardwoodError> {
+        self.ensure_write_upgraded_hw()?;
         let (tx, rx) = oneshot();
         self.unit_queue
             .send(WriteCmd::AdvanceCursor {
@@ -3013,6 +3182,7 @@ impl HardwoodActorWriteTxn {
     }
 
     pub fn reset_cursor_in_tx(&mut self, name: &str) -> Result<bool, HardwoodError> {
+        self.ensure_write_upgraded_hw()?;
         let (tx, rx) = oneshot();
         self.unit_queue
             .send(WriteCmd::ResetCursor { name: name.to_owned(), reply: tx })
@@ -3025,6 +3195,7 @@ impl HardwoodActorWriteTxn {
         commit_seq: Seq,
         entries: Vec<FeedDeltaEntry>,
     ) -> Result<usize, HardwoodError> {
+        self.ensure_write_upgraded_hw()?;
         let (tx, rx) = oneshot();
         self.unit_queue
             .send(WriteCmd::WriteFeedEntries { commit_seq, entries, reply: tx })
@@ -3033,12 +3204,14 @@ impl HardwoodActorWriteTxn {
     }
 
     pub fn prune_feed_to_active_cursors_in_tx(&mut self) -> Result<Option<Seq>, HardwoodError> {
+        self.ensure_write_upgraded_hw()?;
         let (tx, rx) = oneshot();
         self.unit_queue.send(WriteCmd::PruneFeedToActiveCursors { reply: tx }).map_err(|_| HardwoodError::Closed)?;
         rx.recv().map_err(|_| HardwoodError::Closed)?
     }
 
     pub fn mark_maintains_in_tx(&mut self) -> Result<(), HardwoodError> {
+        self.ensure_write_upgraded_hw()?;
         let (tx, rx) = oneshot();
         self.unit_queue.send(WriteCmd::MarkMaintains { reply: tx }).map_err(|_| HardwoodError::Closed)?;
         rx.recv().map_err(|_| HardwoodError::Closed)?
@@ -3050,7 +3223,9 @@ impl Drop for HardwoodActorWriteTxn {
         if !self.finished {
             let _ = self.unit_queue.send(WriteCmd::AbortRoot);
             self.unit_queue.close();
+            self.finished = true;
         }
+        release_active_actor_write(self.lock_scope, &self.unit_queue);
     }
 }
 
@@ -3161,13 +3336,7 @@ impl KvMut for HardwoodActorWriteTxn {
     }
 
     fn delete_range(&mut self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, StorageError> {
-        self.ensure_write_upgraded()?;
-        self.unit_queue.call(|reply| WriteCmd::DeleteRange {
-            db,
-            start: own_bound(start),
-            end: own_bound(end),
-            reply,
-        })?
+        KvWrite::delete_range(self, db, start, end)
     }
 }
 
@@ -3197,6 +3366,16 @@ impl KvWrite for HardwoodActorWriteTxn {
     fn truncate(&mut self, db: SubDbHandle) -> Result<(), StorageError> {
         self.ensure_write_upgraded()?;
         self.unit_queue.call(|reply| WriteCmd::Truncate { db, reply })?
+    }
+
+    fn delete_range(&mut self, db: SubDbHandle, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<u64, StorageError> {
+        self.ensure_write_upgraded()?;
+        self.unit_queue.call(|reply| WriteCmd::DeleteRange {
+            db,
+            start: own_bound(start),
+            end: own_bound(end),
+            reply,
+        })?
     }
 
     fn begin_savepoint(&mut self) -> Result<u32, StorageError> {
@@ -3242,14 +3421,7 @@ impl KvWrite for HardwoodActorWriteTxn {
     }
 
     fn ensure_write_upgraded(&mut self) -> Result<(), StorageError> {
-        if self.commit_seq.is_some() {
-            return Ok(());
-        }
-        let (tx, rx) = oneshot();
-        self.unit_queue.send(WriteCmd::EnsureWriteUpgraded { reply: tx })?;
-        let cseq = rx.recv()??;
-        self.commit_seq = Some(cseq);
-        Ok(())
+        self.ensure_write_upgraded_hw().map_err(StorageError::from)
     }
 
     fn unit_poison_error(&self) -> Option<StorageError> {
@@ -3272,9 +3444,43 @@ impl KvWrite for HardwoodActorWriteTxn {
         db: SubDbHandle,
         entries: &mut dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>), StorageError>>,
     ) -> Result<(), StorageError> {
+        struct StreamDropGuard<'a>(&'a Queue<BulkLoadMsg>);
+        impl Drop for StreamDropGuard<'_> {
+            fn drop(&mut self) {
+                self.0.close();
+            }
+        }
+        fn send_chunk(
+            stream: &Queue<BulkLoadMsg>,
+            done_rx: &mut Option<ReplyRx<Result<(), StorageError>>>,
+            rows: Vec<(Vec<u8>, Vec<u8>)>,
+        ) -> Result<(), StorageError> {
+            let (ack_tx, ack_rx) = oneshot();
+            if stream.send(BulkLoadMsg::Chunk { rows, ack: ack_tx }).is_err() {
+                let err = done_rx.take().and_then(|rx| rx.recv().ok()).and_then(Result::err);
+                return Err(err.unwrap_or(StorageError::Closed));
+            }
+            match ack_rx.recv() {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(err)) => {
+                    stream.close();
+                    if let Some(rx) = done_rx.take() {
+                        let _ = rx.recv();
+                    }
+                    Err(err)
+                }
+                Err(_) => {
+                    let err = done_rx.take().and_then(|rx| rx.recv().ok()).and_then(Result::err);
+                    Err(err.unwrap_or(StorageError::Closed))
+                }
+            }
+        }
+
         self.ensure_write_upgraded()?;
         let stream = Queue::new();
+        let _close_guard = StreamDropGuard(&stream);
         let (done_tx, done_rx) = oneshot();
+        let mut done_rx = Some(done_rx);
         self.unit_queue.send(WriteCmd::ReplaceSubDbSorted { db, stream: Arc::clone(&stream), reply: done_tx })?;
         const CHUNK_ROWS: usize = 256;
         let mut buf: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(CHUNK_ROWS);
@@ -3283,41 +3489,23 @@ impl KvWrite for HardwoodActorWriteTxn {
                 Ok(p) => p,
                 Err(err) => {
                     stream.close();
-                    let _ = done_rx.recv();
+                    if let Some(rx) = done_rx.take() {
+                        let _ = rx.recv();
+                    }
                     return Err(err);
                 }
             };
             buf.push(pair);
             if buf.len() >= CHUNK_ROWS {
-                let (ack_tx, ack_rx) = oneshot();
                 let batch = std::mem::replace(&mut buf, Vec::with_capacity(CHUNK_ROWS));
-                if let Err(err) = stream.send(BulkLoadMsg::Chunk { rows: batch, ack: ack_tx }) {
-                    stream.close();
-                    let _ = done_rx.recv();
-                    return Err(err);
-                }
-                if let Err(err) = ack_rx.recv()? {
-                    stream.close();
-                    let _ = done_rx.recv();
-                    return Err(err);
-                }
+                send_chunk(&stream, &mut done_rx, batch)?;
             }
         }
         if !buf.is_empty() {
-            let (ack_tx, ack_rx) = oneshot();
-            if let Err(err) = stream.send(BulkLoadMsg::Chunk { rows: buf, ack: ack_tx }) {
-                stream.close();
-                let _ = done_rx.recv();
-                return Err(err);
-            }
-            if let Err(err) = ack_rx.recv()? {
-                stream.close();
-                let _ = done_rx.recv();
-                return Err(err);
-            }
+            send_chunk(&stream, &mut done_rx, buf)?;
         }
         let _ = stream.send_and_close(BulkLoadMsg::Finish);
-        done_rx.recv()?
+        done_rx.take().map_or(Err(StorageError::Closed), |rx| rx.recv()?)
     }
 
     fn commit_raw(mut self) -> Result<(CommitReceipt, Self::MapReadGuard), StorageError> {
@@ -3388,12 +3576,15 @@ impl KvStore for HardwoodKvStore {
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::BeginWrite { unit_queue: Arc::clone(&unit_queue), reply: tx })?;
         let info = rx.recv()??;
+        register_active_actor_write(self.actor.lock_scope, &unit_queue);
         Ok(HardwoodActorWriteTxn {
             unit_queue,
+            lock_scope: self.actor.lock_scope,
             reads_from: info.reads_from,
             commit_seq: info.commit_seq,
             savepoint_depth: 0,
             finished: false,
+            _not_send: std::marker::PhantomData,
         })
     }
 
@@ -3406,12 +3597,15 @@ impl KvStore for HardwoodKvStore {
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::BeginLazyUnit { unit_queue: Arc::clone(&unit_queue), reply: tx })?;
         let info = rx.recv()??;
+        register_active_actor_write(self.actor.lock_scope, &unit_queue);
         Ok(HardwoodActorWriteTxn {
             unit_queue,
+            lock_scope: self.actor.lock_scope,
             reads_from: info.reads_from,
             commit_seq: info.commit_seq,
             savepoint_depth: 0,
             finished: false,
+            _not_send: std::marker::PhantomData,
         })
     }
 
@@ -3434,6 +3628,13 @@ impl KvStore for HardwoodKvStore {
         self.ensure_not_in_actor_read().map_err(StorageError::from)?;
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::SyncCommitted { reply: tx })?;
+        rx.recv()?
+    }
+
+    fn sync_seq(&self, _map_guard: &Self::MapReadGuard, seq: u64) -> Result<(), StorageError> {
+        self.ensure_not_in_actor_read().map_err(StorageError::from)?;
+        let (tx, rx) = oneshot();
+        self.actor.cmd_queue.send(ActorCmd::SyncSeq { seq: crate::layout::u64_to_seq(seq), reply: tx })?;
         rx.recv()?
     }
 
@@ -3733,6 +3934,7 @@ mod queue_unit_tests {
         assert!(ro.is_read_only());
         assert!(!ro.has_unsynced_commits_native().expect("has_unsynced on ro"));
         assert!(matches!(ro.sync(&()), Err(StorageError::ReadOnly)));
+        assert!(matches!(ro.sync_seq(&(), 0), Err(StorageError::ReadOnly)));
         assert!(matches!(ro.replace_with_dir(empty_dir.path()), Err(HardwoodError::ReadOnly)));
         assert!(matches!(ro.clear_with_meta(&[], &[]), Err(HardwoodError::ReadOnly)));
         assert!(matches!(ro.reset(), Err(HardwoodError::ReadOnly)));
@@ -3808,5 +4010,178 @@ mod queue_unit_tests {
         assert!(matches!(nested_exp, StorageError::SnapshotExpired(_)), "got {nested_exp:?}");
         drop(held_ro);
         ro.close();
+    }
+
+    #[test]
+    fn stage1a_p0_and_high_unit_tests() {
+        use crate::{CursorPassTarget, CursorPositionTarget};
+        use std::ops::Bound;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let main_tid = std::thread::current().id();
+        let path = dir.path().to_path_buf();
+        // P0.1: `open_with_owner_thread(Some(main_tid))` from background thread enables zero-hop reads on main thread.
+        let store = std::thread::spawn(move || {
+            HardwoodKvStore::open_with_owner_thread(&path, false, None, Some(main_tid)).expect("open")
+        })
+        .join()
+        .unwrap();
+        assert_eq!(store.actor.owner_thread, main_tid);
+        let (gate, _) = elmdb_storage::DurabilityGate::open(
+            store.clone(),
+            elmdb_storage::OsVfs::new(),
+            dir.path(),
+            elmdb_storage::DurabilityMode::Grouped,
+        )
+        .expect("gate open");
+        let gate = Arc::new(gate);
+
+        // Seed meta + entities + test H1 `HardwoodActorWriteTxn::delete_range` on eager & lazy txns.
+        let (meta, entities) = {
+            let mut tx = gate.begin_write().expect("begin_write");
+            let meta = KvMut::open_subdb(&mut tx, "meta", DbFlags::DEFAULT).expect("meta");
+            let entities = KvMut::open_subdb(&mut tx, "entities", DbFlags::DEFAULT).expect("entities");
+            KvMut::put(&mut tx, meta, b"seed", b"1").expect("put seed");
+            for k in [b"a", b"b", b"c", b"d"] {
+                KvMut::put(&mut tx, entities, k, k).expect("put ent");
+            }
+            assert_eq!(
+                KvMut::delete_range(&mut tx, entities, Bound::Included(&b"b"[..]), Bound::Excluded(&b"d"[..])).unwrap(),
+                2
+            );
+            let receipt = tx.commit().expect("commit");
+            // P0.2: `sync_seq` accepts exact committed seq and rejects fabricated other-epoch seq.
+            store.sync_seq(&(), receipt.txnid).expect("sync_seq ok");
+            let bogus = crate::layout::seq_to_u64(Seq::new(77, 1));
+            assert!(store.sync_seq(&(), bogus).is_err(), "sync_seq must reject wrong-epoch seq");
+            (meta, entities)
+        };
+
+        // P0.4: `replace_subdb_sorted` on invalid handle returns InvalidSubDb without deadlocking;
+        // iterator Err propagates that exact Err; valid sorted stream replaces entries cleanly.
+        {
+            let mut tx = gate.begin_write().expect("begin_write p04");
+            let rows = vec![Ok((b"k1".to_vec(), b"v1".to_vec()))];
+            let mut iter = rows.into_iter();
+            let err = tx.replace_subdb_sorted(SubDbHandle::from_raw(999_999), &mut iter).unwrap_err();
+            assert!(matches!(err, StorageError::InvalidSubDb { .. }), "got {err:?}");
+
+            type SortedRow = Result<(Vec<u8>, Vec<u8>), StorageError>;
+            let err_rows: Vec<SortedRow> =
+                vec![Ok((b"k1".to_vec(), b"v1".to_vec())), Err(StorageError::InvalidArgument("iter-boom".into()))];
+            let mut err_iter = err_rows.into_iter();
+            let err2 = tx.replace_subdb_sorted(entities, &mut err_iter).unwrap_err();
+            assert!(matches!(err2, StorageError::InvalidArgument(ref m) if m == "iter-boom"), "got {err2:?}");
+
+            // Valid sorted replacement including multi-chunk (>256 rows) exercises chunk ack loop.
+            let big: Vec<SortedRow> = (0u16..300).map(|i| Ok((i.to_be_bytes().to_vec(), b"v".to_vec()))).collect();
+            let mut big_iter = big.into_iter();
+            tx.replace_subdb_sorted(entities, &mut big_iter).expect("valid replace_subdb_sorted");
+            let _ = tx.commit().expect("commit p04");
+        }
+
+        // H5: all 5 mutating `*_in_tx` methods on a lazy unit upgrade and populate `commit_seq_override()`.
+        {
+            let spec = CursorAdvanceSpec {
+                position: CursorPositionTarget::ThisCommit,
+                pass: CursorPassTarget::None,
+                version: 1,
+            };
+            let mut u1 = gate.begin_write_owned().expect("u1");
+            let rf = u1.as_owned_txn_mut().unwrap().reads_from_seq().unwrap();
+            assert_eq!(u1.commit_seq_override(), None);
+            u1.as_owned_txn_mut().unwrap().advance_cursor_in_tx("p1", None, &spec).expect("advance_cursor_in_tx");
+            assert!(u1.commit_seq_override().unwrap() > rf);
+            let _ = u1.commit().expect("commit u1");
+
+            let mut u2 = store.begin_write_owned(()).expect("u2");
+            let _ = u2.reset_cursor_in_tx("p1").expect("reset_cursor_in_tx");
+            assert!(u2.commit_seq_override().is_some());
+            u2.abort();
+
+            let mut u3 = store.begin_write_owned(()).expect("u3");
+            let _ = u3.write_feed_entries_in_tx(Seq::new(0, 1), Vec::new()).expect("write_feed_entries_in_tx");
+            assert!(u3.commit_seq_override().is_some());
+            u3.abort();
+
+            let mut u4 = store.begin_write_owned(()).expect("u4");
+            let _ = u4.prune_feed_to_active_cursors_in_tx().expect("prune_feed_to_active_cursors_in_tx");
+            assert!(u4.commit_seq_override().is_some());
+            u4.abort();
+
+            let mut u5 = store.begin_write_owned(()).expect("u5");
+            u5.mark_maintains_in_tx().expect("mark_maintains_in_tx");
+            assert!(u5.commit_seq_override().is_some());
+            u5.abort();
+
+            // Lazy unit delete_range + replace_subdb_sorted on invalid handle.
+            let mut u6 = store.begin_write_owned(()).expect("u6");
+            assert!(KvMut::delete_range(&mut u6, entities, Bound::Unbounded, Bound::Unbounded).unwrap() >= 300);
+            let mut bad_iter = std::iter::once(Ok((b"a".to_vec(), b"b".to_vec())));
+            assert!(matches!(
+                u6.replace_subdb_sorted(SubDbHandle::from_raw(999_998), &mut bad_iter),
+                Err(StorageError::InvalidSubDb { .. })
+            ));
+            u6.abort();
+        }
+
+        // P0.3: poisoned lazy unit `CommitSavepoint` & `AbortSavepoint` unwind without spinning.
+        {
+            let mut unit = store.begin_write_owned(()).expect("lazy p03");
+            let _ = unit.get(meta, b"seed").expect("tracked read");
+            let peer_dir = dir.path().to_path_buf();
+            std::thread::spawn(move || {
+                let peer = HardwoodStore::open(&peer_dir).expect("peer");
+                peer.write(|tx| {
+                    tx.put(crate::layout::TREE_META, b"seed", b"conflict")?;
+                    Ok::<_, HardwoodError>(())
+                })
+                .expect("peer write");
+                peer.close();
+            })
+            .join()
+            .unwrap();
+            let sp = unit.begin_savepoint().expect("sp");
+            let _ = KvWrite::put(&mut unit, meta, b"seed", b"mine"); // triggers WriteConflict & poisons unit
+            assert!(unit.commit_savepoint(sp).is_err(), "CommitSavepoint on poisoned unit must return Err");
+            assert_eq!(unit.savepoint_depth(), sp, "depth preserved after failed CommitSavepoint");
+            unit.abort_savepoint(sp).expect("AbortSavepoint unwinds poisoned unit cleanly");
+            assert_eq!(unit.savepoint_depth(), 0);
+            unit.abort();
+        }
+
+        // P0.5: `ACTIVE_ACTOR_WRITES` rejects same-thread `begin_read`, `with_read`, `committed`,
+        // `durable`, `sync`, `sync_seq`, `begin_write`; and `sync_at_exit` skips blocked actor cleanly.
+        {
+            let tx = store.begin_write(()).expect("active write p05");
+            assert!(matches!(store.begin_read(), Err(StorageError::InvalidArgument(_))));
+            assert!(matches!(store.with_read(|_| Ok::<_, StorageError>(())), Err(StorageError::InvalidArgument(_))));
+            assert!(matches!(store.committed(), Err(HardwoodError::InvalidArgument(_))));
+            assert!(matches!(store.durable(Seq::NONE), Err(HardwoodError::InvalidArgument(_))));
+            assert!(matches!(store.sync(&()), Err(StorageError::InvalidArgument(_))));
+            assert!(matches!(store.sync_seq(&(), 0), Err(StorageError::InvalidArgument(_))));
+            assert!(matches!(store.begin_write(()), Err(StorageError::InvalidArgument(_))));
+            assert!(store.actor.cmd_queue.state.lock().unwrap().items.is_empty());
+            store.sync_at_exit(Duration::from_millis(20)).expect("sync_at_exit falls back without deadlocking");
+            assert!(
+                store.actor.cmd_queue.state.lock().unwrap().items.is_empty(),
+                "sync_at_exit while holding write must skip actor cmd_queue"
+            );
+            // Calling `close_with_timeout(Some(2s))` solo while holding an active write txn on the SAME thread
+            // aborts the write, completes shutdown cleanly within budget, and marks `shutdown_done = true`.
+            store.close_with_timeout(Some(Duration::from_secs(2)));
+            assert!(*store.actor.shutdown_done.0.lock().unwrap(), "shutdown_done must be true after timed close");
+            assert!(!store.actor.is_actor_alive(), "actor thread must have exited");
+            drop(tx);
+        }
+
+        // Concurrent `close()` callers wait on `shutdown_done` latch cleanly.
+        let dir2 = tempfile::tempdir().expect("tempdir2");
+        let store2 = HardwoodKvStore::open(dir2.path(), false).expect("open2");
+        let s2_clone = store2.clone();
+        let h2 = std::thread::spawn(move || s2_clone.close());
+        store2.close();
+        h2.join().unwrap();
+        assert!(*store2.actor.shutdown_done.0.lock().unwrap());
     }
 }

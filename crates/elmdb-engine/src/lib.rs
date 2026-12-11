@@ -9,6 +9,8 @@ pub mod catalog;
 pub mod commit;
 pub mod ids;
 pub mod row;
+#[cfg(test)]
+mod tests;
 
 pub use catalog::{
     Cardinality, CompiledSchema, FieldCapabilities, FieldDef, FieldKind, IndexDef, IndexKind,

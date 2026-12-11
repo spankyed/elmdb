@@ -2610,7 +2610,9 @@ impl<'a, S: KvStore, V: Vfs, C: Clock> TxnCtx<'a, S, V, C> {
         }
         while self.txn.savepoint_depth() >= depth {
             let d = self.txn.savepoint_depth();
-            let _ = self.txn.abort_savepoint(d);
+            if self.txn.abort_savepoint(d).is_err() {
+                break;
+            }
         }
         if let Some(pos) = self.saved_marks.iter().rposition(|m| m.depth == depth) {
             let mark = self.saved_marks.swap_remove(pos);

@@ -2130,9 +2130,13 @@ impl Task for OpenTask {
             self.exit_registrar.register(&db);
             if let Some(ref s) = self.schema {
                 if self.opts.read_only {
+                    let _ = db.close();
                     return Err(ElmdbError::new(ErrorCode::ReadOnly, "cannot apply schema when opening read-only"));
                 }
-                db.set_schema(s)?;
+                if let Err(err) = db.set_schema(s) {
+                    let _ = db.close();
+                    return Err(err);
+                }
             }
             Ok(db)
         });
@@ -2176,12 +2180,16 @@ impl Database {
             let db = Arc::new(elmdb::Database::open(&dir, opts.clone()).map_err(to_js)?);
             if let Some(s) = schema {
                 if opts.read_only {
+                    let _ = db.close();
                     return Err(to_js(ElmdbError::new(
                         ErrorCode::ReadOnly,
                         "cannot apply schema when opening read-only",
                     )));
                 }
-                db.set_schema(&s).map_err(to_js)?;
+                if let Err(err) = db.set_schema(&s) {
+                    let _ = db.close();
+                    return Err(to_js(err));
+                }
             }
             exit::close_at_exit(&env, &db)
                 .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))?;
@@ -2204,7 +2212,11 @@ impl Database {
         guarded("Database.openAsync", || {
             process::claim()?;
             let dir = strict_str(dir)?;
-            let (opts, schema) = parse_open_options(&env, options)?;
+            let (mut opts, schema) = parse_open_options(&env, options)?;
+            // Pin `owner_thread` to the JS event-loop thread (not the libuv worker thread that
+            // runs `OpenTask::compute`) so synchronous JS reads use zero-hop direct snapshots and
+            // libuv worker threads never cache leaked `ThreadReader` handles.
+            opts.owner_thread = Some(std::thread::current().id());
             let exit_registrar = exit::prepare_close_at_exit(&env)
                 .map_err(|e| napi::Error::new(Code(ErrorCode::Internal.as_str()), e.reason.clone()))?;
             Ok(AsyncTask::new(OpenTask { dir: PathBuf::from(dir), opts, schema, exit_registrar, failed: None }))
