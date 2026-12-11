@@ -1086,20 +1086,8 @@ fn phase2_adversarial_review_regressions() {
             },
         },
     );
-    indexes.insert(
-        "by_aa_dup".into(),
-        RawIndex {
-            kind: RawIndexKind::Value {
-                fields: vec!["a".into(), "a".into()],
-                unique: false,
-                store_ext_id: true,
-                include: vec![],
-                preview_field: None,
-            },
-        },
-    );
     let mut types = BTreeMap::new();
-    types.insert("Node".into(), RawType { fields, indexes, ..Default::default() });
+    types.insert("Node".into(), RawType { fields: fields.clone(), indexes: indexes.clone(), ..Default::default() });
     let mut relations = BTreeMap::new();
     relations.insert(
         "e".into(),
@@ -1111,7 +1099,7 @@ fn phase2_adversarial_review_regressions() {
             declared_by: None,
         },
     );
-    let raw = RawSchema { types, relations };
+    let raw = RawSchema { types, relations: relations.clone() };
 
     let store = SimKvStore::new(SimKvConfig::default());
     let vfs = SimVfs::new(BootId([0xE5; 16]));
@@ -1120,6 +1108,25 @@ fn phase2_adversarial_review_regressions() {
     let (engine, _) =
         Engine::open_with_options(store, vfs, clock, "/sim-p2-adv", DurabilityMode::Unsafe, registry as _, false)
             .expect("open");
+    // Stage 1C-2a (H11): duplicate-field value indexes (`["a", "a"]`) are now rejected at compile time!
+    let mut dup_indexes = indexes;
+    dup_indexes.insert(
+        "by_aa_dup".into(),
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["a".into(), "a".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec![],
+                preview_field: None,
+            },
+        },
+    );
+    let dup_raw = RawSchema {
+        types: BTreeMap::from([("Node".into(), RawType { fields, indexes: dup_indexes, ..Default::default() })]),
+        relations,
+    };
+    assert_eq!(engine.set_schema(&dup_raw).unwrap_err().code, elmdb_wire::ErrorCode::InvalidSchema);
     engine.set_schema(&raw).expect("set schema");
 
     // Seed an unrelated TAG_LONG row + rows for dup-index check + graph nodes for ShortestPath tie-breaks.
