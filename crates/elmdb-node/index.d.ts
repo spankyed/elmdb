@@ -193,6 +193,12 @@ export interface TransactOptions {
    * without opening a write unit or hopping to the writer thread (default `false`).
    */
   readOnly?: boolean
+  /**
+   * Optional commit sequence that must still be held in database history under the writer lock
+   * before the callback executes. If recovery lost that commit, aborts before running the
+   * callback with `DURABILITY_LOST`. Cannot be combined with `readOnly: true` or nested transactions.
+   */
+  holds?: number
 }
 
 /** Watch throttling & delivery mode policy for `registerWatch`. */

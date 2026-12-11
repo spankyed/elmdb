@@ -1197,6 +1197,9 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     read: runReadOnly,
     transact<T>(fn: () => T, opts?: TransactOptions): T {
       if (opts?.readOnly === true) {
+        if (opts.holds != null) {
+          return runReadOnlyWithReceipt(fn, opts).value;
+        }
         return runReadOnly(fn);
       }
       return transactWithReceipt(fn, opts).value;

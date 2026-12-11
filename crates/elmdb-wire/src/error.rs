@@ -58,6 +58,7 @@ pub enum ErrorCode {
     WriteConflict = 47,
     CursorMoved = 48,
     SnapshotExpired = 49,
+    DurabilityLost = 50,
 }
 
 impl ErrorCode {
@@ -111,6 +112,7 @@ impl ErrorCode {
         Self::WriteConflict,
         Self::CursorMoved,
         Self::SnapshotExpired,
+        Self::DurabilityLost,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -164,6 +166,7 @@ impl ErrorCode {
             Self::WriteConflict => "WRITE_CONFLICT",
             Self::CursorMoved => "CURSOR_MOVED",
             Self::SnapshotExpired => "SNAPSHOT_EXPIRED",
+            Self::DurabilityLost => "DURABILITY_LOST",
         }
     }
 
@@ -259,6 +262,7 @@ mod tests {
         assert_eq!(ErrorCode::InvalidArgument.as_str(), "INVALID_ARGUMENT");
         assert_eq!(ErrorCode::AlreadyLoaded.as_str(), "ALREADY_LOADED");
         assert_eq!(ErrorCode::TxnFull.as_str(), "TXN_FULL");
+        assert_eq!(ErrorCode::DurabilityLost.as_str(), "DURABILITY_LOST");
         let txn_full = super::ElmdbError::from(elmdb_storage::StorageError::TxnFull);
         assert_eq!(txn_full.code, ErrorCode::TxnFull);
         assert!(!txn_full.is_map_full());

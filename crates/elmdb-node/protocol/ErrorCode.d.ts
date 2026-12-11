@@ -51,5 +51,6 @@ export type ErrorCode =
   | 'WRITE_CONFLICT'
   | 'CURSOR_MOVED'
   | 'SNAPSHOT_EXPIRED'
+  | 'DURABILITY_LOST'
 ;
 

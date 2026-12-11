@@ -69,6 +69,7 @@ const KNOWN_ERROR_CODES: Readonly<Record<ErrorCode, true>> = Object.freeze({
   WRITE_CONFLICT: true,
   CURSOR_MOVED: true,
   SNAPSHOT_EXPIRED: true,
+  DURABILITY_LOST: true,
 });
 
 const NAPI_INVALID_ARG_CODES: Readonly<Record<string, true>> = Object.freeze({

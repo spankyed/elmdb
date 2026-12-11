@@ -540,6 +540,10 @@ enum WriteCmd {
         stream: Arc<Queue<BulkLoadMsg>>,
         reply: ReplyTx<Result<(), StorageError>>,
     },
+    Holds {
+        seq: Seq,
+        reply: ReplyTx<Result<(bool, u64, u64), HardwoodError>>,
+    },
 }
 
 struct WriteStartInfo {
@@ -966,6 +970,16 @@ fn run_write_loop(
             }
             WriteCmd::ReplaceSubDbSorted { db, stream, reply } => {
                 reply.send(bulk_load_sorted_tx(tx, registry, overlay, db, &stream));
+            }
+            WriteCmd::Holds { seq, reply } => {
+                let res = (|| -> Result<(bool, u64, u64), HardwoodError> {
+                    let rf = seq_to_js_safe(tx.reads_from()?)?;
+                    let tx_seq = tx.seq()?;
+                    let cseq = seq_to_js_safe(tx_seq)?;
+                    let held = seq != tx_seq && tx.holds(seq)?;
+                    Ok((held, rf, cseq))
+                })();
+                reply.send(res);
             }
         }
     }
@@ -1572,6 +1586,19 @@ fn run_lazy_unit_loop(
             WriteCmd::AbortRoot => {
                 state.abort_inner();
                 return;
+            }
+            WriteCmd::Holds { seq, reply } => {
+                let res = (|| -> Result<(bool, u64, u64), HardwoodError> {
+                    let (held, rf_seq) = state.run_write_hw(|tx| {
+                        let rf = tx.reads_from()?;
+                        let tx_seq = tx.seq()?;
+                        let held = seq != tx_seq && tx.holds(seq)?;
+                        Ok((held, rf))
+                    })?;
+                    let cseq = state.upgraded_commit_seq.unwrap_or(0);
+                    Ok((held, seq_to_js_safe(rf_seq)?, cseq))
+                })();
+                reply.send(res);
             }
         }
     }
@@ -3216,6 +3243,26 @@ impl HardwoodActorWriteTxn {
         self.unit_queue.send(WriteCmd::MarkMaintains { reply: tx }).map_err(|_| HardwoodError::Closed)?;
         rx.recv().map_err(|_| HardwoodError::Closed)?
     }
+
+    /// Atomically verifies under the writer lock that the history this transaction builds on
+    /// holds `seq` (`hardwood::Tx::holds`).
+    ///
+    /// Returns `Ok(true)` immediately for `Seq::NONE` without upgrading a lazy unit. For any
+    /// non-zero sequence, upgrades a lazy unit to a writer and updates `reads_from` and
+    /// `commit_seq` from the active writer state.
+    pub fn holds_in_tx(&mut self, seq: Seq) -> Result<bool, HardwoodError> {
+        if seq == Seq::NONE {
+            return Ok(true);
+        }
+        let (tx, rx) = oneshot();
+        self.unit_queue.send(WriteCmd::Holds { seq, reply: tx }).map_err(|_| HardwoodError::Closed)?;
+        let (held, rf, cseq) = rx.recv().map_err(|_| HardwoodError::Closed)??;
+        self.reads_from = rf;
+        if cseq != 0 {
+            self.commit_seq = Some(cseq);
+        }
+        Ok(held)
+    }
 }
 
 impl Drop for HardwoodActorWriteTxn {
@@ -4183,5 +4230,147 @@ mod queue_unit_tests {
         store2.close();
         h2.join().unwrap();
         assert!(*store2.actor.shutdown_done.0.lock().unwrap());
+    }
+
+    #[test]
+    fn stage1b_holds_in_tx_eager_lazy_poison_and_recovery() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = HardwoodKvStore::open(dir.path(), false).expect("open");
+        let (gate, _) = elmdb_storage::DurabilityGate::open(
+            store.clone(),
+            elmdb_storage::OsVfs::new(),
+            dir.path(),
+            elmdb_storage::DurabilityMode::Grouped,
+        )
+        .expect("gate");
+        let gate = Arc::new(gate);
+
+        // Commit S1 and sync durably.
+        let s1 = {
+            let mut tx = gate.begin_write().expect("w1");
+            let meta = KvMut::open_subdb(&mut tx, "meta", DbFlags::DEFAULT).expect("meta");
+            KvMut::put(&mut tx, meta, b"k", b"v1").expect("put");
+            let r = tx.commit().expect("c1");
+            store.sync_seq(&(), r.txnid).expect("sync s1");
+            crate::layout::u64_to_seq(r.txnid)
+        };
+
+        // Snapshot directory state while S1 is durable in journal (before S2).
+        let crash_dir = tempfile::tempdir().expect("crash_dir");
+        for entry in std::fs::read_dir(dir.path()).expect("read_dir") {
+            let entry = entry.expect("entry");
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == "data" || name_str.starts_with("journal-") {
+                std::fs::copy(entry.path(), crash_dir.path().join(&name)).expect("copy");
+            }
+        }
+
+        // Eager write txn `holds_in_tx`: NONE -> true, s1 -> true, next/future -> false, wrong epoch -> false.
+        {
+            let mut tx = store.begin_write(()).expect("eager");
+            assert!(tx.holds_in_tx(Seq::NONE).unwrap());
+            assert!(tx.holds_in_tx(s1).unwrap());
+            let future = Seq::new(s1.epoch(), s1.place() + 1);
+            assert!(!tx.holds_in_tx(future).unwrap(), "uncommitted future seq must not hold");
+            assert!(!tx.holds_in_tx(Seq::new(s1.epoch() + 9, 1)).unwrap());
+            tx.abort();
+        }
+
+        // Commit S2 on live store (will be absent/lost in crash_dir).
+        let s2 = {
+            let mut tx = gate.begin_write().expect("w2");
+            let meta = KvMut::open_subdb(&mut tx, "meta", DbFlags::DEFAULT).expect("meta");
+            KvMut::put(&mut tx, meta, b"k", b"v2").expect("put2");
+            let r = tx.commit().expect("c2");
+            crate::layout::u64_to_seq(r.txnid)
+        };
+
+        // Lazy unit `holds_in_tx`: NONE stays lazy, s2 upgrades and updates commit_seq/reads_from, future is false.
+        {
+            let mut u = store.begin_write_owned(()).expect("lazy");
+            assert!(u.holds_in_tx(Seq::NONE).unwrap());
+            assert_eq!(u.commit_seq_override(), None, "Seq::NONE must not upgrade lazy unit");
+            assert!(u.holds_in_tx(s2).unwrap());
+            assert!(u.commit_seq_override().is_some());
+            assert_eq!(u.reads_from_seq(), Some(crate::layout::seq_to_u64(s2)));
+            assert!(!u.holds_in_tx(Seq::new(s2.epoch(), s2.place() + 1)).unwrap());
+            u.abort();
+        }
+
+        // Lazy unit `holds_in_tx`: when a peer commits S3 AFTER `begin_write_owned` (opened at S2)
+        // and BEFORE `holds_in_tx(s3)`, `holds_in_tx` must update `reads_from_seq()` to S3.
+        {
+            let mut u = store.begin_write_owned(()).expect("lazy concurrent advance");
+            assert_eq!(u.reads_from_seq(), Some(crate::layout::seq_to_u64(s2)));
+            let peer_dir = dir.path().to_path_buf();
+            let s3 = std::thread::spawn(move || {
+                let peer = HardwoodStore::open(&peer_dir).unwrap();
+                let ((), c) = peer
+                    .write(|tx| {
+                        tx.put(crate::layout::TREE_ENTITIES, b"peer-key", b"v3")?;
+                        Ok::<_, HardwoodError>(())
+                    })
+                    .unwrap();
+                peer.close();
+                c.seq
+            })
+            .join()
+            .unwrap();
+            assert!(u.holds_in_tx(s3).unwrap(), "concurrently committed s3 must hold after upgrade");
+            assert_eq!(
+                u.reads_from_seq(),
+                Some(crate::layout::seq_to_u64(s3)),
+                "holds_in_tx must advance reads_from_seq to post-upgrade writer head"
+            );
+            u.abort();
+        }
+
+        // Poisoned lazy unit propagates poison from `holds_in_tx`.
+        {
+            let mut u = store.begin_write_owned(()).expect("lazy poison");
+            let meta = u.open_subdb_existing("meta", DbFlags::DEFAULT).unwrap().unwrap();
+            let _ = u.get(meta, b"k").unwrap();
+            let peer_dir = dir.path().to_path_buf();
+            std::thread::spawn(move || {
+                let peer = HardwoodStore::open(&peer_dir).unwrap();
+                peer.write(|tx| {
+                    tx.put(crate::layout::TREE_META, b"k", b"peer")?;
+                    Ok::<_, HardwoodError>(())
+                })
+                .unwrap();
+                peer.close();
+            })
+            .join()
+            .unwrap();
+            let _ = KvWrite::put(&mut u, meta, b"k", b"mine"); // poisons unit
+            assert!(matches!(u.holds_in_tx(s2), Err(HardwoodError::WriteConflict(_))));
+            u.abort();
+        }
+        store.close();
+
+        // Inject torn journal tail in `crash_dir` past S1 so reopening triggers real hardwood recovery
+        // (new epoch, S1 kept in `ends`, S2 lost!).
+        let seg = std::fs::read_dir(crash_dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("journal-")))
+            .expect("journal segment");
+        {
+            let mut f = std::fs::OpenOptions::new().write(true).open(&seg).unwrap();
+            f.seek(SeekFrom::Start(4 * 4096)).unwrap();
+            f.write_all(&[0xAA; 2 * 4096]).unwrap();
+            f.sync_all().unwrap();
+        }
+        let rec = HardwoodKvStore::open(crash_dir.path(), false).expect("recover crash_dir");
+        assert!(rec.open_report().restored.is_some(), "torn tail must trigger real recovery");
+        let mut u_rec = rec.begin_write_owned(()).expect("lazy on recovered");
+        assert!(u_rec.holds_in_tx(s1).unwrap(), "kept commit S1 must hold across recovery epoch bump");
+        assert!(!u_rec.holds_in_tx(s2).unwrap(), "lost commit S2 must NOT hold after recovery");
+        u_rec.abort();
+        rec.close();
     }
 }
