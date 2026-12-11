@@ -399,16 +399,7 @@ fn insert_task_row<W: KvMut>(tx: &mut W, dbs: &SystemDbs, task: &TaskInput<'_>) 
     fields.insert(F_STATUS, CanonicalValue::String(task.status.into()));
     fields.insert(F_PRIORITY, CanonicalValue::Int(task.priority));
     let row = PackedRow {
-        header: RowHeader {
-            type_id: TYPE_TASK,
-            flags: 0,
-            field_count: fields.len() as u16,
-            ext_id: ext_id.into(),
-            updated_seq: 1,
-            created_at_ms: 1_000,
-            updated_at_ms: 1_000,
-            trashed_at_ms: 0,
-        },
+        header: RowHeader::new(TYPE_TASK, fields.len() as u16, ext_id.into(), 1, 1_000, 1_000, 0),
         fields,
         extra: BTreeMap::new(),
     };

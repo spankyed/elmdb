@@ -376,7 +376,11 @@ impl ReferenceStateMachine for OracleRefMachine {
             Transition::Unlink { src_idx, dst_idx } => {
                 let src = ID_POOL[*src_idx];
                 let dst = ID_POOL[*dst_idx];
-                state.edges.remove(&(src.to_owned(), dst.to_owned()));
+                let ok_src = state.rows.get(src).is_some_and(|r| !r.trashed);
+                let ok_dst = state.rows.get(dst).is_some_and(|r| !r.trashed);
+                if ok_src && ok_dst {
+                    state.edges.remove(&(src.to_owned(), dst.to_owned()));
+                }
             }
             Transition::NestedSavepoint { keep_idx, abort_idx: _ } => {
                 let keep_id = ID_POOL[*keep_idx];
@@ -917,11 +921,17 @@ impl StateMachineTest for OracleSut {
                     rel_kind: Some("refs".into()),
                     target: Some(EntityTarget::ExternalId(dst.into())),
                 }]);
-                if !pre.rows.contains_key(src) || !pre.rows.contains_key(dst) {
-                    let err = res.unwrap_err();
-                    assert!(matches!(err.code, ErrorCode::EntityNotFound | ErrorCode::RelationNotFound));
-                } else {
-                    res.unwrap();
+                match (pre.rows.get(src), pre.rows.get(dst)) {
+                    (Some(sr), Some(dr)) if !sr.trashed && !dr.trashed => {
+                        res.unwrap();
+                    }
+                    (None, _) | (_, None) => {
+                        let err = res.unwrap_err();
+                        assert!(matches!(err.code, ErrorCode::EntityNotFound | ErrorCode::RelationNotFound));
+                    }
+                    _ => {
+                        assert_eq!(res.unwrap_err().code, ErrorCode::EntityTrashed);
+                    }
                 }
             }
             Transition::NestedSavepoint { keep_idx, abort_idx } => {

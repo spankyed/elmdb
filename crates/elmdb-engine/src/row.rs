@@ -276,7 +276,7 @@ impl PackedRowLayout {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowHeader {
     pub type_id: TypeId,
-    pub flags: u16,
+    flags: u16,
     pub field_count: u16,
     pub ext_id: String,
     pub updated_seq: u64,
@@ -286,6 +286,35 @@ pub struct RowHeader {
 }
 
 impl RowHeader {
+    /// Constructs a new `RowHeader` with zeroed flags (`flags = 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        type_id: TypeId,
+        field_count: u16,
+        ext_id: String,
+        updated_seq: u64,
+        created_at_ms: i64,
+        updated_at_ms: i64,
+        trashed_at_ms: i64,
+    ) -> Self {
+        Self { type_id, flags: 0, field_count, ext_id, updated_seq, created_at_ms, updated_at_ms, trashed_at_ms }
+    }
+
+    /// Raw packed header flags (read-only accessor for diagnostics/tests).
+    pub fn flags_raw(&self) -> u16 {
+        self.flags
+    }
+
+    /// Toggles `FLAG_TRASHED` without disturbing non-trash storage flags
+    /// (`FLAG_HAS_BLOBS`, `FLAG_HAS_EXTRA`, `FLAG_EXTRA_SPILLED`, `FLAG_EXTRA_ZSTD`).
+    pub fn set_trashed(&mut self, trashed: bool) {
+        if trashed {
+            self.flags |= FLAG_TRASHED;
+        } else {
+            self.flags &= !FLAG_TRASHED;
+        }
+    }
+
     pub fn is_trashed(&self) -> bool {
         (self.flags & FLAG_TRASHED) != 0
     }
@@ -300,6 +329,10 @@ impl RowHeader {
 
     pub fn extra_spilled(&self) -> bool {
         (self.flags & FLAG_EXTRA_SPILLED) != 0
+    }
+
+    pub fn extra_zstd(&self) -> bool {
+        (self.flags & FLAG_EXTRA_ZSTD) != 0
     }
 }
 
@@ -1634,7 +1667,8 @@ pub fn resolve_single_field(tdef: &TypeDef, packed: &PackedRow, name: &str) -> O
         .find_map(|&idx| fields.get(idx).and_then(|fdef| packed.fields.get(&fdef.id).cloned()))
 }
 
-pub fn make_trashed_flags(trashed: bool) -> u16 {
+#[cfg(test)]
+fn make_trashed_flags(trashed: bool) -> u16 {
     if trashed { FLAG_TRASHED } else { 0 }
 }
 
@@ -3195,5 +3229,29 @@ mod tests {
         for (sref, expected) in scalars {
             assert_eq!(DecodedFieldRef::Borrowed(sref).into_owned(), expected);
         }
+
+        // Stage 1C-2a (P1.5): `RowHeader::set_trashed` toggles ONLY `FLAG_TRASHED` and preserves
+        // all non-trash storage flags (`FLAG_HAS_BLOBS | FLAG_HAS_EXTRA | FLAG_EXTRA_SPILLED | FLAG_EXTRA_ZSTD`).
+        let mut hdr = RowHeader::new(TypeId(1), 0, "hdr-flags".into(), 1, 1, 1, 0);
+        assert_eq!(hdr.flags_raw(), 0);
+        assert!(!hdr.is_trashed());
+        assert!(!hdr.extra_zstd());
+        let non_trash = FLAG_HAS_BLOBS | FLAG_HAS_EXTRA | FLAG_EXTRA_SPILLED | FLAG_EXTRA_ZSTD;
+        hdr.flags = non_trash;
+        assert_eq!(hdr.flags_raw(), non_trash);
+        assert!(hdr.has_blobs());
+        assert!(hdr.has_extra());
+        assert!(hdr.extra_spilled());
+        assert!(hdr.extra_zstd());
+        hdr.set_trashed(true);
+        assert!(hdr.is_trashed());
+        assert_eq!(hdr.flags_raw(), non_trash | FLAG_TRASHED);
+        // Repeat `set_trashed(true)` must be idempotent (kills `|=` -> `^=`).
+        hdr.set_trashed(true);
+        assert!(hdr.is_trashed());
+        assert_eq!(hdr.flags_raw(), non_trash | FLAG_TRASHED);
+        hdr.set_trashed(false);
+        assert!(!hdr.is_trashed());
+        assert_eq!(hdr.flags_raw(), non_trash);
     }
 }

@@ -961,13 +961,28 @@ impl InvalidationIndex {
         }
 
         // 2. `TypeScan(type_id)` watchers.
-        for tid in summary.touched_types.iter() {
-            if let Some(set) = self.by_type.get(&tid) {
-                for &wid in set {
-                    if let Some(we) = self.watches.get(&wid)
-                        && self.scratch_touched.set(we.owner_idx)
-                    {
-                        out.push(wid);
+        match summary.touched_types.specific_ids() {
+            Some(ids) => {
+                for tid in ids {
+                    if let Some(set) = self.by_type.get(&tid) {
+                        for &wid in set {
+                            if let Some(we) = self.watches.get(&wid)
+                                && self.scratch_touched.set(we.owner_idx)
+                            {
+                                out.push(wid);
+                            }
+                        }
+                    }
+                }
+            }
+            None => {
+                for set in self.by_type.values() {
+                    for &wid in set {
+                        if let Some(we) = self.watches.get(&wid)
+                            && self.scratch_touched.set(we.owner_idx)
+                        {
+                            out.push(wid);
+                        }
                     }
                 }
             }
@@ -2047,16 +2062,7 @@ mod ring_budget_tests {
                 fm.insert(f_seq, v);
             }
             PackedRow {
-                header: RowHeader {
-                    type_id: tid,
-                    flags: 0,
-                    field_count: fm.len() as u16,
-                    created_at_ms: 0,
-                    updated_at_ms: 0,
-                    updated_seq: 0,
-                    trashed_at_ms: 0,
-                    ext_id: format!("e-{key}"),
-                },
+                header: RowHeader::new(tid, fm.len() as u16, format!("e-{key}"), 0, 0, 0, 0),
                 fields: fm,
                 extra: BTreeMap::new(),
             }
@@ -2840,5 +2846,18 @@ mod ring_budget_tests {
         };
         assert_eq!(idx.notify_commit(&schema_v2, &s3), vec![WatchId(1)]);
         assert_eq!(idx.latest_seq(), 3);
+
+        // Stage 1C-2a (H9): `TypeMask::All` in `notify_commit` must invalidate registered `TypeScan` watches!
+        let s4 = CommitDeltaSummary {
+            seq: 4,
+            prev_seq: 3,
+            maint_seq: 1,
+            schema_epoch: 2,
+            touched_types: TypeMask::all(),
+            touched_rel_kinds: Vec::new(),
+            entity_deltas: Vec::new(),
+            edge_deltas: Vec::new(),
+        };
+        assert_eq!(idx.notify_commit(&schema_v2, &s4), vec![WatchId(1)]);
     }
 }
