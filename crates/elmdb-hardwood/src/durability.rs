@@ -370,8 +370,14 @@ fn run_worker_loop(dir: PathBuf, shared: Arc<WorkerShared>) {
             continue;
         };
 
+        // If the highest pending waiter is from an earlier epoch than the database's published
+        // `head`, syncing `head` (in the current epoch) is what commits the epoch boundary and
+        // settles earlier-epoch waiters to `Durable` or `Lost` (also avoids spankyed/hardwood#370
+        // where `sync_to(old_epoch)` treats `durable == (E, 0) >= (E-1, P)` as already enough).
+        let sync_target = effective_sync_target(target, head);
+
         shared.sync_count.fetch_add(1, Ordering::Release);
-        let sync_res = worker_store.wait_durable(target);
+        let sync_res = worker_store.wait_durable(sync_target);
 
         match sync_res {
             Ok(target_outcome) => {
@@ -386,14 +392,14 @@ fn run_worker_loop(dir: PathBuf, shared: Arc<WorkerShared>) {
                         && matches!(worker_store.durable(head), Ok(Durability::Durable))
                     {
                         Some(head)
-                    } else if matches!(target_outcome, Durability::Durable) && target != Seq::NONE {
-                        Some(target)
+                    } else if matches!(target_outcome, Durability::Durable) && sync_target != Seq::NONE {
+                        Some(sync_target)
                     } else {
                         None
                     };
                 let mut requeue: Vec<Waiter> = Vec::new();
                 for waiter in pending {
-                    if waiter.seq == target {
+                    if waiter.seq == sync_target {
                         match target_outcome {
                             Durability::Durable => {
                                 let durable_seq = durable_watermark_for(waiter.seq, proven_head);
@@ -500,6 +506,10 @@ fn run_worker_loop(dir: PathBuf, shared: Arc<WorkerShared>) {
     // `worker_store` drops cleanly here BEFORE `shutdown()` returns.
 }
 
+fn effective_sync_target(target: Seq, head: Seq) -> Seq {
+    if target.epoch() < head.epoch() { head } else { target }
+}
+
 #[cfg(all(test, not(any(loom, shuttle))))]
 mod tests {
     use super::*;
@@ -518,6 +528,13 @@ mod tests {
         assert_eq!(durable_watermark_for(e1_s5, Some(e1_s2)), e1_s5);
         assert_eq!(durable_watermark_for(e1_s2, Some(e2_s9)), e1_s2);
         assert_eq!(durable_watermark_for(e1_s2, None), e1_s2);
+
+        // `effective_sync_target`: earlier-epoch waiter syncs current-epoch head (spankyed/hardwood#370);
+        // same-epoch (or newer) waiter syncs `target` directly.
+        assert_eq!(effective_sync_target(e1_s2, e2_s9), e2_s9);
+        assert_eq!(effective_sync_target(e1_s2, e1_s5), e1_s2);
+        assert_eq!(effective_sync_target(e1_s5, e1_s5), e1_s5);
+        assert_eq!(effective_sync_target(e2_s9, e1_s5), e2_s9);
 
         // `fast_path_watermark` + `HardwoodStore::durability_worker_sync_count` + `wait_durable_async`.
         let dir = tempfile::tempdir().unwrap();
