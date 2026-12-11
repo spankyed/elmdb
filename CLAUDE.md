@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-elmdb v2 is an embedded database for Node.js and Electron, written in Rust directly on LMDB (via a narrow `KvStore` / `lmdb-master-sys` FFI substrate — no `heed`, no `hannoy`, no MsgPack). The canonical v2 architecture and algorithm design lives in [`docs/architecture/v2-design.md`](docs/architecture/v2-design.md).
+elmdb v3 is an embedded database for Node.js and Electron, written in Rust on top of `hardwood` (pure Rust storage kernel — no LMDB, no `heed`, no `hannoy`, no MsgPack). The historical v2 design lives in [`docs/architecture/v2-design.md`](docs/architecture/v2-design.md) and the v3 cutover notes in [`docs/v3/seam.md`](docs/v3/seam.md).
 
 ## Layout (6-Layer Crate Topology + `@elmdb/ears`)
 
@@ -8,7 +8,8 @@ elmdb v2 is an embedded database for Node.js and Electron, written in Rust direc
 |---|---|
 | `crates/elmdb-storage` | Layer 0: `KvStore` trait, `CommitReceipt`, `DurabilityGate` (`synced.v2` verified sidecar), `Clock` seam |
 | `crates/elmdb-sim` | Layer 0 DST: deterministic in-memory `SimStore` with power-loss/crash-point/fsync fault injection & `SimClock` |
-| `crates/elmdb-lmdb` | Layer 0 LMDB: LMDB 0.9.70 (`lmdb-master-sys`) FFI wrapper (with macOS `posix-sem` dead-writer recovery), ping-pong `a`/`b` sub-DB slots, nested savepoints, compacted backup, active meta-page inspection & reboot rollback |
+| `crates/elmdb-hardwood` | Layer 0 Hardwood: `HardwoodStore` adapter over `hardwood`, lazy-writer `Unit`, native savepoints, `DurabilityWorker`, `wait_durable`, `read_only` mount support |
+| `crates/elmdb-os` | Layer 0 OS helpers: audited platform `unsafe` for atomic directory swap (`swap_dirs_atomic`) and OS `BootId` (`platform_boot_id`) |
 | `crates/elmdb-wire` | Layer 1: canonical `CanonicalValue`, unified exact numeric sort keys, `ErrorCode` single source of truth, zero-copy `EWB2` binary batch wire frame codec |
 | `crates/elmdb-engine` | Layer 1: `Engine<S: KvStore>`, `SchemaCatalog` with O(1) type/field/relation renames & archived types, `PackedRow` + >4 KiB zstd blob spill, referential integrity (`RESTRICT`/`SET NULL`/`ALLOW DANGLING`), intra-batch `BatchSlot`, bounded `beforeCommit` savepoint hooks, persisted 4,096-commit `commit_log` |
 | `crates/elmdb-projections` | Layer 2: unified `Projection` trait & `ProjectionRegistry` — structured value/unique, ICU order, BM25F WAND/block-max text, trigram/fuzzy, materialized rank, `check()` differential equivalence & `rebuild()` |
@@ -36,7 +37,7 @@ cargo xtask check-versions       # Cargo.toml, elmdb, and @elmdb/ears hold one v
 cargo xtask check-workspace-deps # every [workspace.dependencies] entry is used
 cargo xtask check-notices        # THIRD-PARTY-NOTICES matches Cargo.lock
 cargo deny check bans sources    # deny.toml: no banned crate, crates.io alone
-cargo xtask check-one-lmdb       # exactly one LMDB -sys crate in the dependency tree
+cargo xtask check-no-lmdb        # no LMDB crates anywhere in the workspace dependency tree
 cargo xtask check-exact          # ICU & index-defining crates pinned at exact versions
 cargo xtask check-sync           # per-file allowlisted sync primitives match policy
 cargo xtask check-commits        # LMDB commits stay confined to their single choke point
@@ -62,6 +63,6 @@ The toolchain is pinned in `rust-toolchain.toml`, which is also the MSRV.
 
 - **Single source of truth & one choke point per invariant:** Rust defines every cross-language contract (`elmdb-wire::ErrorCode`, `crates/elmdb/src/protocol.rs`, `elmdb-wire` EWB2 binary frames). Never hand-write a TS protocol type that Rust generates.
 - **Derived state is a pure incremental function of primary state:** Every index is rebuildable from primary state; `check()` proves differential equivalence and `rebuild()` restores it atomically via ping-pong sub-DB slots.
-- **Zero `unsafe` outside `crates/elmdb-lmdb` and `crates/elmdb-node`:** All 10 pure-Rust crates enforce `#![forbid(unsafe_code)]`. Every `unsafe` block in `elmdb-lmdb` / `elmdb-node` must carry a `// SAFETY:` comment naming the invariant and what upholds it.
+- **Zero `unsafe` outside `crates/elmdb-os` and `crates/elmdb-node`:** All pure-Rust crates enforce `#![forbid(unsafe_code)]`. Every `unsafe` block in `elmdb-os` / `elmdb-node` must carry a `// SAFETY:` comment naming the invariant and what upholds it.
 - **Zero `any` and zero module-scope mutable state in `@elmdb/ears`:** Enforced by `tests/published-package.integration.spec.ts` and `tests/no-module-state.spec.ts`.
 - **Commits:** conventional messages, no attribution lines, one logical change each. Never tag, publish to npm or crates.io, or create releases.

@@ -3,8 +3,8 @@ resolver = "3"
 members = [
     "crates/elmdb",
     "crates/elmdb-storage",
+    "crates/elmdb-os",
     "crates/elmdb-sim",
-    "crates/elmdb-lmdb",
     "crates/elmdb-hardwood",
     "crates/elmdb-wire",
     "crates/elmdb-engine",
@@ -30,16 +30,15 @@ libc = "0.2.191"
 windows-sys = "0.61.2"
 elmdb = { path = "crates/elmdb" }
 elmdb-storage = { path = "crates/elmdb-storage" }
+elmdb-os = { path = "crates/elmdb-os" }
 elmdb-hardwood = { path = "crates/elmdb-hardwood" }
 elmdb-sim = { path = "crates/elmdb-sim" }
-elmdb-lmdb = { path = "crates/elmdb-lmdb" }
 elmdb-wire = { path = "crates/elmdb-wire" }
 elmdb-engine = { path = "crates/elmdb-engine" }
 elmdb-projections = { path = "crates/elmdb-projections" }
 elmdb-vec = { path = "crates/elmdb-vec" }
 elmdb-query = { path = "crates/elmdb-query" }
 elmdb-invalidation = { path = "crates/elmdb-invalidation" }
-lmdb-master-sys = "0.2.6"
 hardwood = { git = "https://github.com/spankyed/hardwood", rev = "eb8bb89acedfeab43f2022bbe9f6d4b2c38a904d" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtrip"] }

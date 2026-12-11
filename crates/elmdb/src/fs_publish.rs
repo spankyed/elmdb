@@ -356,7 +356,7 @@ pub(crate) fn atomic_publish_dir_replace(
     backup_marker: &str,
     nonce: u64,
 ) -> Result<()> {
-    atomic_publish_dir_replace_with(staging, target_dir, backup_marker, nonce, elmdb_lmdb::swap_dirs_atomic)
+    atomic_publish_dir_replace_with(staging, target_dir, backup_marker, nonce, elmdb_os::swap_dirs_atomic)
 }
 
 pub(crate) fn atomic_publish_dir_replace_with<F>(

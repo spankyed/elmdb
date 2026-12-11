@@ -2,7 +2,7 @@
 
 //! Clean-room **elmdb v2** unified Rust facade.
 //!
-//! Composes the 6-layer clean-room engine (`elmdb-storage`, `elmdb-lmdb`, `elmdb-wire`, `elmdb-engine`,
+//! Composes the 6-layer clean-room engine (`elmdb-storage`, `elmdb-hardwood`, `elmdb-os`, `elmdb-wire`, `elmdb-engine`,
 //! `elmdb-projections`, `elmdb-vec`, `elmdb-query`, `elmdb-invalidation`) behind a single ergonomic
 //! `Database` handle and versioned `protocol` boundary types.
 

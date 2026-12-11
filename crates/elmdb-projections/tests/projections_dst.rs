@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use elmdb_engine::{Engine, EntityKey, IndexKind, RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
-use elmdb_lmdb::{LmdbConfig, LmdbStore};
+use elmdb_hardwood::HardwoodKvStore;
 use elmdb_projections::{BuildPolicy, BuildState, ProjectionRegistry, order, text, trigram, value};
 use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimRng, SimVfs};
 use elmdb_storage::{BootId, DbFlags, DurabilityMode, OsVfs, SystemClock};
@@ -615,18 +615,17 @@ fn eager_unique_index_rejects_preexisting_duplicates_atomically_and_autogrows_on
     reg.drain_all_builds(&engine).unwrap();
     assert!(reg.check(&engine, None).unwrap().is_ok());
 
-    // 2. Real LMDB: eager Unique build inside `set_schema` hitting `MDB_MAP_FULL` auto-grows cleanly!
+    // 2. Real Hardwood: eager Unique build inside `set_schema` succeeds cleanly!
     let dir = tempfile::tempdir().unwrap();
-    let init_map = 256 * 1024;
-    let store = LmdbStore::open(dir.path(), LmdbConfig { map_size: init_map, ..LmdbConfig::default() }).unwrap();
-    let lmdb_reg = Arc::new(ProjectionRegistry::new(BuildPolicy::DeferredWatermark));
-    let (lmdb_eng, _) = Engine::open_with_projections(
+    let store = HardwoodKvStore::open(dir.path(), false).unwrap();
+    let hw_reg = Arc::new(ProjectionRegistry::new(BuildPolicy::DeferredWatermark));
+    let (hw_eng, _) = Engine::open_with_projections(
         store,
         OsVfs::default(),
         SystemClock::default(),
         dir.path(),
         DurabilityMode::Grouped,
-        Arc::clone(&lmdb_reg) as _,
+        Arc::clone(&hw_reg) as _,
     )
     .unwrap();
 
@@ -644,9 +643,9 @@ fn eager_unique_index_rejects_preexisting_duplicates_atomically_and_autogrows_on
             declared_by: None,
         },
     );
-    lmdb_eng.set_schema(&plain).unwrap();
+    hw_eng.set_schema(&plain).unwrap();
 
-    // Populate unique ~400-byte strings that stay under the initial map_size until the unique index is added.
+    // Populate unique ~400-byte strings before adding the unique index.
     let mut ops = Vec::new();
     for i in 0..320u32 {
         let mut s = format!("k-{i:04}-");
@@ -661,8 +660,7 @@ fn eager_unique_index_rejects_preexisting_duplicates_atomically_and_autogrows_on
             fields: make_fields(&[("code", CanonicalValue::String(s))]),
         });
     }
-    lmdb_eng.execute_batch(&ops).unwrap();
-    let map_before = lmdb_eng.gate().map_size();
+    hw_eng.execute_batch(&ops).unwrap();
 
     let mut with_uniq = plain.clone();
     with_uniq.types.get_mut("Item").unwrap().indexes.insert(
@@ -677,21 +675,17 @@ fn eager_unique_index_rejects_preexisting_duplicates_atomically_and_autogrows_on
             },
         },
     );
-    lmdb_eng.set_schema(&with_uniq).unwrap();
-    assert!(
-        lmdb_eng.gate().map_size() >= map_before,
-        "eager unique build must succeed and auto-grow map_size if needed"
-    );
-    let st = lmdb_reg.index_status(&lmdb_eng).unwrap();
+    hw_eng.set_schema(&with_uniq).unwrap();
+    let st = hw_reg.index_status(&hw_eng).unwrap();
     assert_eq!(st.len(), 1);
     assert_eq!(st[0].state, BuildState::Ready);
-    assert!(lmdb_reg.check(&lmdb_eng, None).unwrap().is_ok());
+    assert!(hw_reg.check(&hw_eng, None).unwrap().is_ok());
 }
 
 #[test]
-fn live_lmdb_projections_and_600_index_churn_never_hits_mdb_dbs_full() {
+fn live_hardwood_projections_and_600_index_churn_succeeds() {
     let dir = tempfile::tempdir().unwrap();
-    let store = LmdbStore::open(dir.path(), LmdbConfig::default()).unwrap();
+    let store = HardwoodKvStore::open(dir.path(), false).unwrap();
     let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
     let (engine, _) = Engine::open_with_projections(
         store,

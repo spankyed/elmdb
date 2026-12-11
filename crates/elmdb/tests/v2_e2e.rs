@@ -4150,8 +4150,6 @@ fn strict_group_commit_coalesces_concurrent_writers_with_savepoint_and_hook_isol
 #[test]
 fn stack2_unified_resolve_field_oracle_and_lossless_dump_load_entity_keys_hwm_archived_and_neg_zero() {
     use elmdb::protocol::{ProtocolOnDelete, QueryAnswerBody, json_to_canonical};
-    use elmdb_lmdb::{LmdbConfig, LmdbStore};
-    use elmdb_storage::{DbFlags, DurabilityGate, DurabilityMode, OsVfs};
 
     // 1. `-0.0` in `json_to_canonical` normalizes to `+0.0`.
     let neg_zero_json: serde_json::Value = serde_json::from_str("-0.0").unwrap();
@@ -4163,14 +4161,7 @@ fn stack2_unified_resolve_field_oracle_and_lossless_dump_load_entity_keys_hwm_ar
 
     // 2. Legacy v2 LMDB directory is refused with WrongFormat in Unsafe, Strict, Grouped, AND read-only modes!
     let foreign_dir = tempfile::tempdir().unwrap();
-    {
-        let store = LmdbStore::open(foreign_dir.path(), LmdbConfig::default()).unwrap();
-        let (gate, _) = DurabilityGate::open(store, OsVfs::new(), foreign_dir.path(), DurabilityMode::Unsafe).unwrap();
-        let mut w = gate.begin_write().unwrap();
-        let sub = w.open_subdb("foreign_app_table", DbFlags::DEFAULT).unwrap();
-        w.put(sub, b"a", b"b").unwrap();
-        w.commit().unwrap();
-    }
+    std::fs::write(foreign_dir.path().join("data.mdb"), b"legacy-lmdb-data").unwrap();
     for (durability, read_only) in [
         (DurabilityMode::Unsafe, false),
         (DurabilityMode::Unsafe, true),

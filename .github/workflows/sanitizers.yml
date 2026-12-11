@@ -1,10 +1,10 @@
 # Targeted Miri and Linux AddressSanitizer / UndefinedBehaviorSanitizer runs: weekly, and on a dispatch.
 #
-# Miri checks the pure-Rust v2 crates (`elmdb-wire`, `elmdb-storage`, `elmdb-projections`, `elmdb-vec`,
-# `elmdb-query`, `elmdb-invalidation`, and `elmdb-sim`) without crossing LMDB or zstd C FFI.
+# Miri checks the pure-Rust crates (`elmdb-wire`, `elmdb-storage`, `elmdb-projections`, `elmdb-vec`,
+# `elmdb-query`, `elmdb-invalidation`, and `elmdb-sim`) without crossing zstd C FFI.
 #
-# ASan + UBSan instruments both Rust (`-Zsanitizer=address`) and the bundled C libraries (`lmdb-master-sys`,
-# `zstd-sys`) across real LMDB transactions, map growth, durability sidecars, compression, and full v2 E2E suites.
+# ASan + UBSan instruments both Rust (`-Zsanitizer=address`) and the bundled C library (`zstd-sys`)
+# across real Hardwood transactions, OS helpers, compression, and full E2E suites.
 name: sanitizers
 
 on:
@@ -79,12 +79,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      # Clang matches rustc's LLVM ASan runtime; `-fno-sanitize=alignment` excludes LMDB's intentional
-      # 2-byte-aligned `EVEN(n)` pointers in `mdb.c`, and `-fsanitize-trap=undefined` traps C UB
+      # Clang matches rustc's LLVM ASan runtime; `-fsanitize-trap=undefined` traps C UB
       # immediately without requiring a separate libubsan runtime beside rustc's ASan runtime.
       CC: clang
       RUSTFLAGS: -Zsanitizer=address
-      CFLAGS: -fsanitize=address,undefined -fno-sanitize=alignment -fsanitize-trap=undefined -fno-omit-frame-pointer
+      CFLAGS: -fsanitize=address,undefined -fsanitize-trap=undefined -fno-omit-frame-pointer
       # LeakSanitizer reports false positives on Rust's test harness TLS, parking_lot globals, and child-process
       # crash/exit tests that intentionally terminate without running destructors.
       ASAN_OPTIONS: detect_leaks=0:halt_on_error=1:abort_on_error=1
@@ -96,12 +95,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: asan-ubsan
-      - name: run FFI, LMDB, durability, compression, and E2E suites under ASan + UBSan
+      - name: run FFI, Hardwood, durability, compression, and E2E suites under ASan + UBSan
         run: |
           set -euo pipefail
           cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu \
             -p elmdb-storage \
-            -p elmdb-lmdb \
+            -p elmdb-os \
+            -p elmdb-hardwood \
             -p elmdb-projections \
             -p elmdb-engine \
             -p elmdb \

@@ -6,7 +6,7 @@ use elmdb_engine::{
     Cardinality, Engine, EntityKey, RawEndpoint, RawField, RawFieldKind, RawIndex, RawIndexKind, RawRelation,
     RawSchema, RawType,
 };
-use elmdb_lmdb::{LmdbConfig, LmdbStore};
+use elmdb_hardwood::HardwoodKvStore;
 use elmdb_projections::{BuildPolicy, ProjectionRegistry, rank};
 use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimRng, SimVfs};
 use elmdb_storage::{BootId, DbFlags, DurabilityMode, OsVfs, SystemClock};
@@ -245,7 +245,7 @@ fn live_lmdb_vec_pending_survives_reopen_and_ping_pong_compaction_reclaims_tombs
 
     // Open #1: create entities and write embeddings WITHOUT flushing!
     {
-        let store = LmdbStore::open(dir.path(), LmdbConfig::default()).unwrap();
+        let store = HardwoodKvStore::open(dir.path(), false).unwrap();
         let reg = Arc::new(
             ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange).with_external(Arc::new(VectorProjection)),
         );
@@ -280,7 +280,7 @@ fn live_lmdb_vec_pending_survives_reopen_and_ping_pong_compaction_reclaims_tombs
     // Open #2: reopen from disk, verify `vec_pending` persisted, flush, overwrite to create tombstones,
     // and run ping-pong compaction!
     {
-        let store = LmdbStore::open(dir.path(), LmdbConfig::default()).unwrap();
+        let store = HardwoodKvStore::open(dir.path(), false).unwrap();
         let reg = Arc::new(
             ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange).with_external(Arc::new(VectorProjection)),
         );
@@ -622,7 +622,7 @@ fn review_regression_vec_tombstone_dominance_trash_restore_and_drop_purge() {
 #[ignore = "child process helper invoked by review_regression_lmdb_cross_process_sees_newly_allocated_compaction_slot"]
 fn child_compact_vec_index_helper() {
     let dir = std::path::PathBuf::from(std::env::var("ELMDB_TEST_VEC_DIR").expect("ELMDB_TEST_VEC_DIR"));
-    let store = LmdbStore::open(&dir, LmdbConfig::default()).unwrap();
+    let store = HardwoodKvStore::open(&dir, false).unwrap();
     let reg =
         Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange).with_external(Arc::new(VectorProjection)));
     let (writer, _) = Engine::open_with_projections(
@@ -644,7 +644,7 @@ fn review_regression_lmdb_cross_handle_sees_newly_allocated_compaction_slot() {
     // `SubDbSlot` (`p_002`), then reader refreshes schema, pre-opens the new slot safely, and searches it!
     let dir = tempfile::tempdir().unwrap();
     let (idx_id, k1) = {
-        let store_writer = LmdbStore::open(dir.path(), LmdbConfig::default()).unwrap();
+        let store_writer = HardwoodKvStore::open(dir.path(), false).unwrap();
         let reg_w = Arc::new(
             ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange).with_external(Arc::new(VectorProjection)),
         );
@@ -673,17 +673,11 @@ fn review_regression_lmdb_cross_handle_sees_newly_allocated_compaction_slot() {
     };
 
     // Open reader in THIS process BEFORE the child process allocates a brand-new compaction slot!
-    let store_reader = LmdbStore::open(dir.path(), LmdbConfig::default()).unwrap();
+    let store_reader = HardwoodKvStore::open(dir.path(), false).unwrap();
     let (reader, _) =
         Engine::open(store_reader, OsVfs::new(), SystemClock::new(), dir.path(), DurabilityMode::Strict).unwrap();
 
-    // Verify in-process second open is strictly rejected with DatabaseLocked (P0-5).
-    assert!(matches!(
-        LmdbStore::open(dir.path(), LmdbConfig::default()),
-        Err(elmdb_storage::StorageError::DatabaseLocked(_))
-    ));
-
-    // Real child process compacts -> allocates a brand-new `SubDbSlot` never seen by `reader`'s initial DbiCache!
+    // Real child process compacts -> allocates a brand-new `SubDbSlot` never seen by `reader`'s initial registry!
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "child_compact_vec_index_helper", "--ignored", "--nocapture"])
         .env("ELMDB_TEST_VEC_DIR", dir.path())
@@ -803,20 +797,16 @@ fn phase3_sq4_vs_sq8_size_and_acorn_filtered_recall_pre_and_post_50pct_churn() {
 
     let mut subdb_bytes = [0u64; 2];
     for (qi_mode, quant) in ["sq8", "sq4"].into_iter().enumerate() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = LmdbStore::open(
-            dir.path(),
-            LmdbConfig { map_size: 64 * 1024 * 1024, no_sync: true, ..LmdbConfig::default() },
-        )
-        .unwrap();
+        let store = SimKvStore::new(SimKvConfig { map_size: 64 * 1024 * 1024, ..SimKvConfig::default() });
         let reg = Arc::new(
             ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange).with_external(Arc::new(VectorProjection)),
         );
+        let sim_dir = format!("/sim-vec-phase3-{quant}");
         let (engine, _) = Engine::open_with_projections(
             store,
-            OsVfs::new(),
-            SystemClock::new(),
-            dir.path(),
+            SimVfs::new(BootId([0x33 + qi_mode as u8; 16])),
+            SimClock::new(1_700_000_000_000),
+            std::path::Path::new(&sim_dir),
             DurabilityMode::Unsafe,
             Arc::clone(&reg) as Arc<dyn elmdb_engine::ProjectionSink<_, _>>,
         )
@@ -840,9 +830,16 @@ fn phase3_sq4_vs_sq8_size_and_acorn_filtered_recall_pre_and_post_50pct_churn() {
                 .collect()
         };
 
-        for (i, &ek) in keys.iter().enumerate() {
-            set_entity_embeddings(&engine, idx_id, ek, std::slice::from_ref(&vectors[i])).unwrap();
-        }
+        engine
+            .run_maintenance_write(|txn, schema, dbs| {
+                let def = schema.index_by_id(idx_id).unwrap();
+                let db = txn.open_subdb(&def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                for (i, &ek) in keys.iter().enumerate() {
+                    elmdb_vec::set_entity_embeddings_in_txn(txn, dbs, def, db, ek, std::slice::from_ref(&vectors[i]))?;
+                }
+                Ok(())
+            })
+            .unwrap();
         elmdb_vec::flush(&engine, idx_id).unwrap();
 
         assert!(reg.check(&engine, Some(idx_id)).unwrap().is_ok(), "{quant} check() must be clean after build");

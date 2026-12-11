@@ -6,11 +6,11 @@ use elmdb_engine::{
     Cardinality, CompiledSchema, Engine, FieldId, FieldMask, IndexId, RawEndpoint, RawField, RawFieldKind, RawIndex,
     RawIndexKind, RawRelation, RawSchema, RawType, RelKindId, TypeId, read_commit_seq,
 };
+use elmdb_hardwood::HardwoodKvStore;
 use elmdb_invalidation::{
     COMMIT_RING_CAP, InvalidationIndex, LiveQueryHub, ReadSet, WatchId, WatchMode, WatchPolicy, WatchScheduler,
     hash_result_128, run_tracked_snapshot,
 };
-use elmdb_lmdb::{LmdbConfig, LmdbStore};
 use elmdb_projections::{BuildPolicy, ProjectionRegistry, rank};
 use elmdb_query::{
     EdgeDir, ExecBudgets, FilterExpr, GraphAnalyzeSpec, LogicalNode, LogicalPlan, OrderDir, OrderSpec, QueryEngine,
@@ -734,7 +734,7 @@ fn tier2_range_coalescing_compaction_and_commit_ring_catchup_plus_overflow() {
 fn child_xproc_invalidation_writer() {
     let db_dir = std::path::PathBuf::from(std::env::var("ELMDB_TEST_XPROC_DIR").expect("ELMDB_TEST_XPROC_DIR"));
     let action = std::env::var("ELMDB_TEST_XPROC_ACTION").expect("ELMDB_TEST_XPROC_ACTION");
-    let store = LmdbStore::open(&db_dir, LmdbConfig::default()).unwrap();
+    let store = HardwoodKvStore::open(&db_dir, false).unwrap();
     let reg =
         Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange).with_external(Arc::new(VectorProjection)));
     let (eng_b, _) = Engine::open_with_projections(
@@ -794,7 +794,7 @@ fn cross_process_lmdb_selective_catchup_schema_bump_and_window_overflow() {
     let dir = tempdir().unwrap();
     let db_dir = dir.path().join("xproc_db");
 
-    let store = LmdbStore::open(&db_dir, LmdbConfig::default()).unwrap();
+    let store = HardwoodKvStore::open(&db_dir, false).unwrap();
     let reg =
         Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange).with_external(Arc::new(VectorProjection)));
     let (eng_a, _) = Engine::open_with_projections(
@@ -1051,7 +1051,7 @@ fn review_regression_cross_process_maintenance_write_and_4096_overflow() {
     let dir = tempdir().unwrap();
     let db_dir = dir.path().join("xproc_maint_db");
 
-    let store = LmdbStore::open(&db_dir, LmdbConfig::default()).unwrap();
+    let store = HardwoodKvStore::open(&db_dir, false).unwrap();
     let reg =
         Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange).with_external(Arc::new(VectorProjection)));
     let (eng_a, _) = Engine::open_with_projections(

@@ -143,4 +143,4 @@ cargo run -p elmdb-cli -- inspect DIR
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE). LMDB is licensed under the [OpenLDAP Public License](LICENSE-OPENLDAP). Contributions follow [CLA.md](CLA.md).
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE). Contributions follow [CLA.md](CLA.md).

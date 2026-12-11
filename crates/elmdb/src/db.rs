@@ -1,5 +1,5 @@
 //! Unified clean-room elmdb v2 `Database` facade composing:
-//! `elmdb-lmdb` + `elmdb-engine` + `elmdb-projections` + `elmdb-vec` + `elmdb-query` + `elmdb-invalidation`.
+//! `elmdb-hardwood` + `elmdb-os` + `elmdb-engine` + `elmdb-projections` + `elmdb-vec` + `elmdb-query` + `elmdb-invalidation`.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -720,7 +720,7 @@ impl Database {
         .map_err(ElmdbError::from)?;
         let hw_report = store.open_report();
         let was_fresh = store.was_fresh();
-        let boot_id = elmdb_lmdb::platform_boot_id();
+        let boot_id = elmdb_os::platform_boot_id();
         let registry = Arc::new(ProjectionRegistry::new(opts.build_policy).with_external(Arc::new(VectorProjection)));
         let (engine, _report) = Engine::open_with_options(
             store.clone(),
@@ -1027,7 +1027,7 @@ impl Database {
         &self,
         old_engine: &Arc<EngineHandle>,
     ) -> Result<(EngineHandle, u64, u64, u64)> {
-        let boot_id = elmdb_lmdb::platform_boot_id();
+        let boot_id = elmdb_os::platform_boot_id();
         let (new_engine, _) = Engine::open_with_options(
             self.store.clone(),
             OsVfs::with_boot_id(boot_id),

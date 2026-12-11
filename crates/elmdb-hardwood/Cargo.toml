@@ -17,11 +17,7 @@ hardwood.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-elmdb-engine.workspace = true
-elmdb-projections.workspace = true
-elmdb-query.workspace = true
 elmdb-sim.workspace = true
-elmdb-vec.workspace = true
 elmdb-wire.workspace = true
 tempfile.workspace = true
 
