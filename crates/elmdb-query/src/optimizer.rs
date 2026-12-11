@@ -757,10 +757,21 @@ pub fn optimize_plan<R: KvRead>(
     plan: &LogicalPlan,
     cache: Option<&PlanCache>,
 ) -> Result<(CachedStrategy, bool)> {
-    optimize_plan_with_meta(txn, dbs, None, schema, collators, plan, cache)
+    optimize_plan_with_meta(
+        Some(elmdb_storage::locks::LockScopeId::DEFAULT),
+        txn,
+        dbs,
+        None,
+        schema,
+        collators,
+        plan,
+        cache,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn optimize_plan_with_meta<R: KvRead>(
+    scope: Option<elmdb_storage::locks::LockScopeId>,
     txn: &R,
     dbs: &SystemDbs,
     meta: Option<&SnapshotMetaCache>,
@@ -773,9 +784,9 @@ pub(crate) fn optimize_plan_with_meta<R: KvRead>(
         Some(m) => m.maint_seq(),
         None => read_maint_seq(txn, dbs)?,
     };
-    let shape_key = PlanShapeKey::from_plan(schema.epoch, maint_seq, plan);
-    if let Some(c) = cache
-        && let Some(hit) = c.get(&shape_key)
+    let shape_key = scope.map(|s| PlanShapeKey::from_plan(s, schema.epoch, maint_seq, plan));
+    if let (Some(c), Some(key)) = (cache, shape_key.as_ref())
+        && let Some(hit) = c.get(key)
     {
         // Verify any cached index is still Ready (and stamp-valid for Order indexes).
         let valid = hit.chosen_index.is_none_or(|id| is_index_ready_cached(txn, dbs, meta, id).unwrap_or(false))
@@ -798,10 +809,10 @@ pub(crate) fn optimize_plan_with_meta<R: KvRead>(
     }
 
     let (strategy, any_not_ready) = compute_strategy(txn, dbs, meta, schema, collators, &plan.root)?;
-    if let Some(c) = cache
+    if let (Some(c), Some(key)) = (cache, shape_key)
         && !any_not_ready
     {
-        c.put(shape_key, strategy.clone());
+        c.put(key, strategy.clone());
     }
     Ok((strategy, false))
 }

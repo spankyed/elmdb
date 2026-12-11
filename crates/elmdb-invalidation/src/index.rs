@@ -1191,6 +1191,23 @@ impl InvalidationIndex {
         self.all_watch_ids()
     }
 
+    /// Resets hub clocks and drops the commit ring directly to `(new_seq, new_maint, new_epoch)`
+    /// after whole-database replacement, `clear()`, `reset()`, or `adopt_replacement()`.
+    ///
+    /// Unlike `record_full_invalidation`, this assigns directly (without `.max(...)`) so lowering
+    /// clocks never strands pre-existing watches or drops subsequent commits, and never invents a
+    /// synthetic `maint_seq + 1` above `meta["maint_seq"]`.
+    pub fn reset_clocks_for_replacement(&mut self, new_seq: u64, new_maint: u64, new_epoch: u64) -> Vec<WatchId> {
+        self.latest_seq = new_seq;
+        self.latest_maint_seq = new_maint;
+        self.latest_schema_epoch = new_epoch;
+        self.ring_dropped_seq_up_to = new_seq;
+        self.ring_dropped_maint_up_to = new_maint;
+        self.ring_deltas = 0;
+        self.ring.clear();
+        self.all_watch_ids()
+    }
+
     /// Notifies a full maintenance rebuild, recording a `maint_seq`-tagged barrier so concurrent
     /// readers older than `maint_seq` rerun once and settle cleanly.
     pub fn notify_full_rebuild(&mut self, seq: u64, schema_epoch: u64) -> Vec<WatchId> {
@@ -2728,5 +2745,100 @@ mod ring_budget_tests {
         ];
         let dirty_dup = idx3.apply_cross_process_snapshot(&schema3, 21, 0, Some(dup_seq_tail));
         assert_eq!(dirty_dup, vec![WatchId(9)]);
+    }
+
+    #[test]
+    fn stage1c_reset_clocks_for_replacement_lowers_clocks_clears_ring_and_accepts_lower_commits() {
+        use std::collections::BTreeMap;
+
+        use elmdb_engine::{EntityDelta, FieldMask, RawField, RawFieldKind, RawSchema, RawType, TypeMask};
+        use elmdb_storage::SubDbPool;
+
+        let mut fields = BTreeMap::new();
+        fields.insert("title".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+        let mut types = BTreeMap::new();
+        types.insert("Note".into(), RawType { fields, ..Default::default() });
+        let raw = RawSchema { types, relations: BTreeMap::new() };
+        let mut pool = SubDbPool::default();
+        let (mut schema, _) = CompiledSchema::compile(&raw, None, &mut pool).unwrap();
+        schema.epoch = 5;
+        let note_tid = schema.type_by_name("Note").unwrap().id;
+        let mut touched_types = TypeMask::default();
+        touched_types.insert(note_tid);
+
+        let mut idx = InvalidationIndex::new_with_maint_seq(100, 5, 7);
+        let mut rs = ReadSet::new();
+        rs.record_type_scan(note_tid);
+        assert!(!idx.register_after_read_with_maint(WatchId(1), 100, 7, 5, &rs, &schema).0);
+        // Push one commit into the ring so `ring` and `ring_deltas` are non-empty before reset.
+        let s101 = CommitDeltaSummary {
+            seq: 101,
+            prev_seq: 100,
+            maint_seq: 7,
+            schema_epoch: 5,
+            touched_types: touched_types.clone(),
+            touched_rel_kinds: Vec::new(),
+            entity_deltas: vec![EntityDelta {
+                key: EntityKey(1),
+                type_id: note_tid,
+                before: None,
+                after: None,
+                changed_fields: FieldMask::empty(),
+                liveness_changed: true,
+            }],
+            edge_deltas: Vec::new(),
+        };
+        assert_eq!(idx.notify_commit(&schema, &s101), vec![WatchId(1)]);
+        assert!(!idx.ring.is_empty());
+        assert!(idx.ring_deltas > 0);
+
+        // Reset clocks backward (as on `clear()` / `replace_with()`): seq 101->2, maint 7->1, epoch 5->2.
+        let dirty = idx.reset_clocks_for_replacement(2, 1, 2);
+        assert_eq!(dirty, vec![WatchId(1)]);
+        assert_eq!(idx.latest_seq(), 2);
+        assert_eq!(idx.latest_maint_seq(), 1);
+        assert_eq!(idx.latest_schema_epoch, 2);
+        assert_eq!(idx.ring_dropped_seq_up_to, 2);
+        assert_eq!(idx.ring_dropped_maint_up_to, 1);
+        assert_eq!(idx.ring_deltas, 0);
+        assert!(idx.ring.is_empty());
+
+        // Re-registering at the lowered replacement snapshot `(2, 1, 2)` must settle (`stale == false`),
+        // whereas an even older snapshot `(1, 1, 2)` or `(2, 0, 2)` must report stale (`ring_dropped_*`).
+        let mut schema_v2 = schema.clone();
+        schema_v2.epoch = 2;
+        assert!(
+            !idx.register_after_read_with_maint(WatchId(1), 2, 1, 2, &rs, &schema_v2).0,
+            "watch re-registered at lowered replacement clocks must settle without livelock"
+        );
+        assert!(
+            idx.register_after_read_with_maint(WatchId(1), 1, 1, 2, &rs, &schema_v2).0,
+            "reader strictly older than ring_dropped_seq_up_to must be stale"
+        );
+        assert!(
+            idx.register_after_read_with_maint(WatchId(1), 2, 0, 2, &rs, &schema_v2).0,
+            "reader strictly older than ring_dropped_maint_up_to must be stale"
+        );
+
+        // A subsequent commit at `seq = 3` (lower than pre-reset 101!) must NOT be dropped as stale.
+        let s3 = CommitDeltaSummary {
+            seq: 3,
+            prev_seq: 2,
+            maint_seq: 1,
+            schema_epoch: 2,
+            touched_types,
+            touched_rel_kinds: Vec::new(),
+            entity_deltas: vec![EntityDelta {
+                key: EntityKey(2),
+                type_id: note_tid,
+                before: None,
+                after: None,
+                changed_fields: FieldMask::empty(),
+                liveness_changed: true,
+            }],
+            edge_deltas: Vec::new(),
+        };
+        assert_eq!(idx.notify_commit(&schema_v2, &s3), vec![WatchId(1)]);
+        assert_eq!(idx.latest_seq(), 3);
     }
 }

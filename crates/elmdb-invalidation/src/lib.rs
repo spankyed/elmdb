@@ -414,6 +414,22 @@ impl LiveQueryHub {
         dirty
     }
 
+    /// Resets hub clocks and every registered watch's snapshot fence directly to
+    /// `(seq, maint_seq, schema_epoch)` after whole-DB replacement / `clear()` / `reset()` /
+    /// `adopt_replacement()`, marking all watches dirty without churning `WatchId`s.
+    pub fn reset_clocks_for_replacement(
+        &self,
+        seq: u64,
+        maint_seq: u64,
+        schema_epoch: u64,
+        now_ms: u64,
+    ) -> Vec<WatchId> {
+        let mut guard = self.state.lock().expect("hub lock poisoned");
+        let dirty = guard.index.reset_clocks_for_replacement(seq, maint_seq, schema_epoch);
+        guard.scheduler.reset_for_replacement(&dirty, now_ms);
+        dirty
+    }
+
     pub fn notify_full_rebuild_with_maint(
         &self,
         seq: u64,
@@ -502,4 +518,63 @@ pub fn run_tracked_snapshot<S: KvStore, V: Vfs, C: Clock>(
     let output = query_engine.execute_in_txn(engine, &ro, &schema, plan, budgets, &mut read_set)?;
     drop(ro);
     Ok((read_seq, read_maint_seq, read_epoch, output, read_set))
+}
+
+#[cfg(test)]
+mod stage1c_hub_tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use elmdb_engine::{RawField, RawFieldKind, RawSchema, RawType};
+    use elmdb_query::{LogicalNode, LogicalPlan, QueryEngine, SourceSpec, TerminalSpec};
+    use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
+    use elmdb_storage::BootId;
+
+    #[test]
+    fn live_query_hub_reset_clocks_for_replacement_dirties_watches_and_resets_index_and_scheduler() {
+        let (engine, _) = Engine::open(
+            SimKvStore::new(SimKvConfig::default()),
+            SimVfs::new(BootId([0x77; 16])),
+            SimClock::new(1_700_000_000_000),
+            std::path::PathBuf::from("/sim-hub-reset"),
+            elmdb_storage::DurabilityMode::Unsafe,
+        )
+        .unwrap();
+        let mut fields = BTreeMap::new();
+        fields.insert("title".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+        let mut types = BTreeMap::new();
+        types.insert("Note".into(), RawType { fields, ..Default::default() });
+        engine.set_schema(&RawSchema { types, relations: BTreeMap::new() }).unwrap();
+        let note_tid = engine.schema().type_by_name("Note").unwrap().id;
+        let qe = QueryEngine::new(64);
+        let plan = LogicalPlan {
+            root: LogicalNode::Terminal {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: note_tid, include_trashed: false })),
+                terminal: TerminalSpec::Count,
+            },
+        };
+        let hub = LiveQueryHub::from_engine(&engine, 8).unwrap();
+        let (wid, _) = hub
+            .register_query_watch(
+                &engine,
+                &qe,
+                &plan,
+                ExecBudgets::default(),
+                WatchPolicy { mode: WatchMode::Declarative, min_gap_ms: 0, adaptive_multiplier: 1 },
+                100,
+                1,
+                |_| Some([9; 16]),
+            )
+            .unwrap();
+        assert!(hub.watches_settled());
+
+        // Reset clocks (even lowering schema_epoch / seq / maint_seq) dirties `wid` and updates hub clocks.
+        let dirty = hub.reset_clocks_for_replacement(0, 0, 0, 200);
+        assert_eq!(dirty, vec![wid]);
+        assert!(!hub.watches_settled());
+        let stats = hub.stats();
+        assert_eq!(stats.latest_seq, 0);
+        assert_eq!(stats.latest_maint_seq, 0);
+        assert_eq!(hub.tick(200).due_ids, vec![wid]);
+    }
 }

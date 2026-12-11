@@ -372,7 +372,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         }
         return ran;
       },
-      stopAll: () => stopAllClosureWatches(false),
+      stopAll: (permanent = false) => stopAllClosureWatches(permanent),
     },
   );
   const query = createQueryRoot(db, pump, observer, isInWriteTxn);
@@ -447,7 +447,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         more = db.driveBackgroundWork(maintMaxEntities);
       } catch (error) {
         const earsErr = toEarsError(error);
-        if (isFatalHandleError(earsErr.code)) {
+        if (earsErr.code === 'READ_ONLY' || isFatalHandleError(earsErr.code)) {
           stopMaintainer();
           if (earsErr.code !== 'CLOSED' && earsErr.code !== 'READ_ONLY') {
             try {
@@ -501,7 +501,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       needsImmediate = hasPendingIndexMaintenance(db.indexStatus());
     } catch (error) {
       const earsErr = toEarsError(error);
-      if (isFatalHandleError(earsErr.code)) {
+      if (earsErr.code === 'READ_ONLY' || isFatalHandleError(earsErr.code)) {
         stopMaintainer();
         if (earsErr.code !== 'CLOSED' && earsErr.code !== 'READ_ONLY') {
           try {
@@ -886,7 +886,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
         db.close();
       } catch (error) {
         const earsErr = toEarsError(error);
-        if (earsErr.code !== 'INVALID_ARGUMENT') {
+        if (earsErr.code !== 'INVALID_ARGUMENT' && earsErr.code !== 'READ_ONLY') {
           stopMaintainer();
           stopClosureWatches();
           pump.markClosed();
@@ -1066,7 +1066,7 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       if (isOuter) {
         cursors.leaveOuterUnit();
         const didWrite = committedSeq !== null;
-        pump.notifyUnitFinished(didWrite || aborted);
+        pump.notifyUnitFinished(didWrite, aborted);
         if (didWrite) {
           notifyMaintenanceWork();
         }
@@ -1326,17 +1326,23 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
           entry.running = true;
           const runWaiters = entry.waiters.splice(0);
           try {
-            const commit = db.lastCommit();
-            const value = read();
-            if (isThenable(value)) {
-              throw new EarsError(
-                'ASYNC_CALLBACK_FORBIDDEN',
-                'watch(read, heard) read callback must be synchronous and must not return a Promise or thenable',
-              );
-            }
+            const receipt = db.transactWithReceipt(
+              () => {
+                const value = read();
+                if (isThenable(value)) {
+                  throw new EarsError(
+                    'ASYNC_CALLBACK_FORBIDDEN',
+                    'watch(read, heard) read callback must be synchronous and must not return a Promise or thenable',
+                  );
+                }
+                return value;
+              },
+              { readOnly: true },
+            ) as TransactReceipt<T>;
+            const commit = receipt.readSeq;
             entry.lastCommit = commit;
             entry.dirty = false;
-            heard(value, commit);
+            heard(receipt.value, commit);
           } catch (error) {
             entry.dirty = false;
             const earsErr = toEarsError(error);

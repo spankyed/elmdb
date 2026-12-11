@@ -91,6 +91,7 @@ struct WatchSlot {
     active_reruns: u32,
     next_run_id: u64,
     accepted_run_id: u64,
+    min_run_id: u64,
     dirty_since_ms: Option<u64>,
     last_run_ms: Option<u64>,
     last_cost_ms: u64,
@@ -242,6 +243,7 @@ impl WatchScheduler {
                 active_reruns: 0,
                 next_run_id: 0,
                 accepted_run_id: 0,
+                min_run_id: 0,
                 dirty_since_ms: if already_ran { None } else { Some(now_ms) },
                 last_run_ms: if already_ran { Some(now_ms) } else { None },
                 last_cost_ms: initial_cost_ms,
@@ -272,12 +274,27 @@ impl WatchScheduler {
         Some(slot.next_run_id)
     }
 
+    /// Resets every watch's monotonic snapshot fence after whole-DB replacement / `clear()` /
+    /// `reset()` / `adopt_replacement()` (where clocks may move backward) and marks `ids` dirty.
+    /// Rejects any rerun that started before this replacement (`run_id <= next_run_id`).
+    pub fn reset_for_replacement(&mut self, ids: &[WatchId], now_ms: u64) {
+        for slot in self.watches.values_mut() {
+            slot.last_snapshot = None;
+            slot.accepted_run_id = 0;
+            slot.min_run_id = slot.next_run_id.saturating_add(1);
+        }
+        self.mark_dirty(ids, now_ms);
+    }
+
     /// Checks whether a completed rerun `(run_id, snapshot)` is still current against `id`'s monotonic
     /// `(commit_seq, maint_seq, schema_epoch)` fence and run order without mutating slot state.
     pub fn can_accept_rerun(&self, id: WatchId, run_id: u64, snapshot: (u64, u64, u64)) -> bool {
         let Some(slot) = self.watches.get(&id) else {
             return false;
         };
+        if run_id < slot.min_run_id {
+            return false;
+        }
         if let Some((prev_seq, prev_maint, prev_epoch)) = slot.last_snapshot {
             if snapshot.0 < prev_seq || snapshot.1 < prev_maint || snapshot.2 < prev_epoch {
                 return false;
@@ -637,5 +654,43 @@ mod stack4_scheduler_tests {
         sched3.mark_dirty(&[w3], u64::MAX);
         assert_eq!(sched3.next_wake_delay_ms(real_now), Some(0));
         assert_eq!(sched3.tick(real_now).due_ids, vec![w3]);
+    }
+
+    #[test]
+    fn stage1c_reset_for_replacement_clears_fence_rejects_pre_reset_runs_and_accepts_lower_snapshots() {
+        let mut sched = WatchScheduler::new(8);
+        let wid = WatchId(10);
+        let pol = WatchPolicy { mode: WatchMode::Declarative, min_gap_ms: 0, adaptive_multiplier: 1 };
+        sched.register(wid, pol, 100, 1, true, Some([1; 16]));
+        sched.seed_snapshot(wid, (50, 5, 3));
+
+        let pre_inflight = sched.enter_rerun(wid).unwrap();
+        let pre_done = sched.enter_rerun(wid).unwrap();
+        assert!(sched.can_accept_rerun(wid, pre_done, (50, 5, 3)));
+        assert!(!sched.finish_rerun(wid, pre_done, (50, 5, 3), false, 101, 1, Some([1; 16])));
+        assert!(!sched.can_accept_rerun(wid, pre_done, (0, 0, 1)), "before reset, lower snapshot must be rejected");
+
+        sched.reset_for_replacement(&[wid], 102);
+        assert!(
+            !sched.can_accept_rerun(wid, pre_inflight, (0, 0, 1)),
+            "pre-reset in-flight run_id must be rejected even with cleared last_snapshot"
+        );
+        assert!(
+            !sched.can_accept_rerun(wid, pre_done, (999, 999, 999)),
+            "pre-reset run_id equal to old next_run_id must be rejected"
+        );
+        // Once the rejected pre-reset in-flight rerun abandons, `wid` is immediately due at `102`!
+        sched.abandon_rerun(wid);
+        assert_eq!(sched.tick(102).due_ids, vec![wid], "reset_for_replacement must mark watch dirty");
+
+        let post_run_a = sched.enter_rerun(wid).unwrap();
+        assert!(
+            sched.can_accept_rerun(wid, post_run_a, (0, 0, 1)),
+            "exact min_run_id boundary (run_id == min_run_id) must be accepted"
+        );
+        let post_run_b = sched.enter_rerun(wid).unwrap();
+        assert!(sched.can_accept_rerun(wid, post_run_b, (0, 0, 1)));
+        assert!(sched.finish_rerun(wid, post_run_b, (0, 0, 1), false, 103, 1, Some([2; 16])));
+        assert!(!sched.can_accept_rerun(wid, post_run_a, (0, 0, 1)));
     }
 }

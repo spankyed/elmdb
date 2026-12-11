@@ -493,6 +493,7 @@ impl VecStreamOp {
 
 /// Execution context carrying MVCC RO or active RW snapshot, pinned schema, budgets, read recorder, and `EXPLAIN`.
 struct ExecCtx<'a, R: KvRead> {
+    scope: Option<LockScopeId>,
     txn: &'a R,
     schema: &'a CompiledSchema,
     dbs: SystemDbs,
@@ -1044,7 +1045,7 @@ impl QueryEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn execute_with_dbs_scoped<R: KvRead>(
+    pub fn execute_with_dbs_scoped<R: KvRead>(
         &self,
         scope: Option<LockScopeId>,
         txn: &R,
@@ -1061,8 +1062,9 @@ impl QueryEngine {
         let (strategy_opt, explain) = if force_unoptimized {
             (None, ExplainPlan { access_path: "ForceUnoptimizedScan".into(), ..Default::default() })
         } else {
+            let plan_cache = scope.map(|_| &self.plan_cache);
             let (strategy, cache_hit) =
-                optimize_plan_with_meta(txn, &dbs, meta_ref, schema, &self.collators, plan, Some(&self.plan_cache))?;
+                optimize_plan_with_meta(scope, txn, &dbs, meta_ref, schema, &self.collators, plan, plan_cache)?;
             let mut explain = ExplainPlan {
                 access_path: strategy.access_label.clone(),
                 count_pushdown: strategy.use_count_pushdown,
@@ -1088,11 +1090,12 @@ impl QueryEngine {
         precompile_plan_regexes(&plan.root, &mut regex_cache)?;
 
         let mut ctx = ExecCtx {
+            scope,
             txn,
             schema,
             dbs,
             collators: &self.collators,
-            csr_cache: Some(&self.csr_cache),
+            csr_cache: scope.map(|_| &self.csr_cache),
             meta_cache: meta_ref,
             cached_strategy: strategy_opt.as_ref(),
             order_plan_consumed: false,
@@ -1114,15 +1117,18 @@ impl QueryEngine {
         ctx.check_cancel()?;
 
         // Fast path: O(1) exact Count pushdown without reading a single row!
-        // Defense in depth: verify single-field Value index AND `ValueKeyClass::Indexed`.
+        // Defense in depth: verify `Source(Type { include_trashed: false })`, exact index `(type_id, [field])`
+        // binding, AND `ValueKeyClass::Indexed`.
         if let Some(strategy) = &strategy_opt
             && strategy.use_count_pushdown
             && let LogicalNode::Terminal { input, terminal: TerminalSpec::Count } = &plan.root
-            && let LogicalNode::Filter { expr: FilterExpr::Eq(_, val), .. } = input.as_ref()
+            && let LogicalNode::Filter { input: src, expr: FilterExpr::Eq(field, val) } = input.as_ref()
+            && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = src.as_ref()
             && matches!(value::encode_compound_values(&[val]), ValueKeyClass::Indexed(_))
             && let Some(idx_id) = strategy.chosen_index
             && let Some(def) = schema.index_by_id(idx_id)
-            && matches!(&def.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
+            && def.type_id == *type_id
+            && matches!(&def.kind, IndexKind::Value { fields, .. } if fields.as_slice() == [*field])
             && let Some(db) = ctx.open_index_ro(idx_id)?
         {
             let h = hash_canonical_value(val);
@@ -1543,10 +1549,11 @@ fn get_or_build_csr<R: KvRead>(
     // Fast path: direct `Source(Type)` can hit the CSR cache BEFORE scanning `type_idx`!
     if can_cache
         && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed }) = input
-        && let Some(cache) = ctx.csr_cache
+        && let (Some(cache), Some(scope)) = (ctx.csr_cache, ctx.scope)
     {
         let commit_seq = read_commit_seq(ctx.txn, &ctx.dbs)?;
         let cache_key = CsrCacheKey {
+            scope,
             schema_epoch: ctx.schema.epoch,
             commit_seq,
             txnid: ctx.txn.txnid(),
@@ -1578,11 +1585,12 @@ fn get_or_build_csr<R: KvRead>(
 
     let stream = eval_stream(ctx, input, None)?;
     let mut nodes = collect_all_keys(ctx, stream, BATCH_SIZE as u16)?;
-    if can_cache && let Some(cache) = ctx.csr_cache {
+    if can_cache && let (Some(cache), Some(scope)) = (ctx.csr_cache, ctx.scope) {
         nodes.sort_unstable();
         nodes.dedup();
         let commit_seq = read_commit_seq(ctx.txn, &ctx.dbs)?;
         if let Some(cached) = cache.get_by_nodes(
+            scope,
             ctx.schema.epoch,
             commit_seq,
             ctx.txn.txnid(),
@@ -1613,6 +1621,7 @@ fn get_or_build_csr<R: KvRead>(
         // the CSR node table (`12 B/node`), avoiding both unbudgeted clones and spurious budget errors.
         let cache_key = if key_bytes.saturating_add(nodes.len().saturating_mul(12)) <= ctx.remaining_heap() {
             Some(CsrCacheKey {
+                scope,
                 schema_epoch: ctx.schema.epoch,
                 commit_seq,
                 txnid: ctx.txn.txnid(),
@@ -6364,6 +6373,7 @@ mod budget_tests {
             txn: &txn,
             dbs: eng.dbs(),
             schema: &snap_schema,
+            scope: None,
             recorder: &mut noop,
             budgets: ExecBudgets::default(),
             collators: &collators,
@@ -6580,6 +6590,7 @@ mod budget_tests {
             txn: &ro,
             dbs: eng.dbs(),
             schema: &sc,
+            scope: None,
             recorder: &mut noop,
             budgets: ExecBudgets::default(),
             collators: &collators,
@@ -7215,9 +7226,19 @@ mod budget_tests {
         assert_eq!(topk_hit.result, topk_raw.result);
 
         // Verify exact `LimitShape` classification in `PlanShapeKey` (`None` vs `BoundedTopK` vs `Large`).
-        let k_none = crate::cache::PlanShapeKey::from_plan(1, 0, &mk_unindexed(None));
-        let k_edge = crate::cache::PlanShapeKey::from_plan(1, 0, &mk_unindexed(Some(TOP_K_HEAP_THRESHOLD as u64)));
-        let k_large = crate::cache::PlanShapeKey::from_plan(1, 0, &mk_unindexed(Some(TOP_K_HEAP_THRESHOLD as u64 + 1)));
+        let k_none = crate::cache::PlanShapeKey::from_plan(LockScopeId::DEFAULT, 1, 0, &mk_unindexed(None));
+        let k_edge = crate::cache::PlanShapeKey::from_plan(
+            LockScopeId::DEFAULT,
+            1,
+            0,
+            &mk_unindexed(Some(TOP_K_HEAP_THRESHOLD as u64)),
+        );
+        let k_large = crate::cache::PlanShapeKey::from_plan(
+            LockScopeId::DEFAULT,
+            1,
+            0,
+            &mk_unindexed(Some(TOP_K_HEAP_THRESHOLD as u64 + 1)),
+        );
         assert!(matches!(
             k_none.root,
             crate::cache::NodeShape::Terminal { input, .. }
@@ -7462,9 +7483,18 @@ mod budget_tests {
             }),
             terminal: TerminalSpec::Ids,
         });
-        assert_ne!(PlanShapeKey::from_plan(1, 0, &range_long_lo), PlanShapeKey::from_plan(1, 0, &range_short_lo));
-        assert_ne!(PlanShapeKey::from_plan(1, 0, &range_long_hi), PlanShapeKey::from_plan(1, 0, &range_short_hi));
-        assert_ne!(PlanShapeKey::from_plan(1, 0, &range_cross), PlanShapeKey::from_plan(1, 0, &range_same));
+        assert_ne!(
+            PlanShapeKey::from_plan(LockScopeId::DEFAULT, 1, 0, &range_long_lo),
+            PlanShapeKey::from_plan(LockScopeId::DEFAULT, 1, 0, &range_short_lo)
+        );
+        assert_ne!(
+            PlanShapeKey::from_plan(LockScopeId::DEFAULT, 1, 0, &range_long_hi),
+            PlanShapeKey::from_plan(LockScopeId::DEFAULT, 1, 0, &range_short_hi)
+        );
+        assert_ne!(
+            PlanShapeKey::from_plan(LockScopeId::DEFAULT, 1, 0, &range_cross),
+            PlanShapeKey::from_plan(LockScopeId::DEFAULT, 1, 0, &range_same)
+        );
 
         // Direct check of `is_indexable_field_cursor` (kills `-> true` mutant).
         assert!(!crate::cache::is_indexable_field_cursor(None));
@@ -7516,7 +7546,10 @@ mod budget_tests {
             }),
             terminal: TerminalSpec::Ids,
         });
-        assert_eq!(PlanShapeKey::from_plan(1, 0, &ov_plan), PlanShapeKey::from_plan(1, 0, &ok_plan));
+        assert_eq!(
+            PlanShapeKey::from_plan(LockScopeId::DEFAULT, 1, 0, &ov_plan),
+            PlanShapeKey::from_plan(LockScopeId::DEFAULT, 1, 0, &ok_plan)
+        );
         let (ov_strat, ov_hit) = optimize_plan(&ro, &eng.dbs(), &sc, &collators, &ov_plan, Some(&cache)).unwrap();
         assert!(!ov_hit);
         assert_eq!(ov_strat.order_plan, Some(OrderPlan::CompoundValueOrder(idx_b_id)));
@@ -8367,6 +8400,7 @@ mod budget_tests {
             txn: &counted_ro,
             dbs: eng.dbs(),
             schema: &sc,
+            scope: None,
             recorder: &mut noop,
             budgets: ExecBudgets::default(),
             collators: &collators,
@@ -8896,6 +8930,7 @@ mod budget_tests {
             txn: &ro,
             schema: &sc,
             dbs: eng.dbs(),
+            scope: None,
             collators: &collators,
             csr_cache: None,
             meta_cache: None,
@@ -9109,6 +9144,7 @@ mod budget_tests {
             txn: &ro,
             schema: &sc,
             dbs: eng.dbs(),
+            scope: None,
             collators: &collators,
             csr_cache: None,
             meta_cache: None,
@@ -9185,6 +9221,7 @@ mod budget_tests {
             txn: &spy,
             schema: &sc,
             dbs: eng.dbs(),
+            scope: None,
             collators: &collators,
             csr_cache: None,
             meta_cache: None,
@@ -9222,6 +9259,7 @@ mod budget_tests {
             txn: &ro,
             schema: &sc,
             dbs: eng.dbs(),
+            scope: None,
             collators: &collators,
             csr_cache: None,
             meta_cache: None,
@@ -9252,6 +9290,7 @@ mod budget_tests {
             txn: &ro,
             schema: &sc,
             dbs: eng.dbs(),
+            scope: None,
             collators: &collators,
             csr_cache: None,
             meta_cache: None,
@@ -9302,6 +9341,7 @@ mod budget_tests {
             txn: &ro2,
             schema: &sc2,
             dbs: eng.dbs(),
+            scope: None,
             collators: &collators,
             csr_cache: None,
             meta_cache: None,
@@ -9334,5 +9374,224 @@ mod budget_tests {
         let fuse_stream = eval_score(&mut ctx2, &note_src, &fuse_spec, None).unwrap();
         let fuse_hits = collect_all_pairs(&mut ctx2, fuse_stream, 16).unwrap();
         assert!(fuse_hits.is_empty(), "Fuse on Note source must filter out Other rank hits");
+    }
+
+    #[test]
+    fn stage1c_shared_query_engine_isolates_caches_across_dbs_and_unscoped_bypass_and_count_guard() {
+        use std::collections::BTreeMap;
+
+        use elmdb_engine::{Engine, RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
+        use elmdb_projections::state::{BuildState, write_build_state};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore, SimVfs};
+        use elmdb_storage::{BootId, DbFlags, DurabilityMode};
+        use elmdb_wire::WireOp;
+
+        let make_eng = |path: &str, idx_field: &str, rows: &[(&str, &str, &str)]| {
+            let store = SimKvStore::new(SimKvConfig::default());
+            let (eng, _) = Engine::open(
+                store,
+                SimVfs::new(BootId([0x88; 16])),
+                SimClock::new(1_000),
+                std::path::PathBuf::from(path),
+                DurabilityMode::Unsafe,
+            )
+            .unwrap();
+            let mut raw = RawSchema::default();
+            let mut fields = BTreeMap::new();
+            fields.insert("a".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+            fields.insert("b".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+            let mut indexes = BTreeMap::new();
+            indexes.insert(
+                "idx_primary".into(),
+                RawIndex {
+                    kind: RawIndexKind::Value {
+                        fields: vec![idx_field.into()],
+                        unique: false,
+                        store_ext_id: true,
+                        include: vec![],
+                        preview_field: None,
+                    },
+                },
+            );
+            raw.types.insert("Item".into(), RawType { fields, indexes, ..Default::default() });
+            let mut other_fields = BTreeMap::new();
+            other_fields.insert("a".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+            raw.types.insert("Other".into(), RawType { fields: other_fields, ..Default::default() });
+            eng.set_schema(&raw).unwrap();
+
+            let ops: Vec<WireOp> = rows
+                .iter()
+                .map(|(id, a, b)| WireOp::Create {
+                    type_name: "Item".into(),
+                    external_id: Some((*id).into()),
+                    fields: vec![
+                        ("a".into(), CanonicalValue::String((*a).into())),
+                        ("b".into(), CanonicalValue::String((*b).into())),
+                    ],
+                })
+                .collect();
+            eng.execute_batch(&ops).unwrap();
+
+            let sc = eng.schema();
+            let idx_def = sc.indexes.iter().find(|d| d.name == "idx_primary").unwrap().clone();
+            let fid = sc.type_by_name("Item").unwrap().field_by_name(idx_field).unwrap().id;
+            let keys: Vec<EntityKey> = rows.iter().map(|(id, _, _)| eng.get_row(id).unwrap().unwrap().key).collect();
+            eng.run_maintenance_write(|txn, _schema, dbs| {
+                let vdb = txn.open_subdb(&idx_def.subdb_slot().name(), DbFlags::DEFAULT)?;
+                for k in &keys {
+                    let row = elmdb_engine::read_packed_row(txn, dbs, *k)?.unwrap();
+                    elmdb_projections::value::apply_delta(
+                        txn,
+                        dbs,
+                        elmdb_projections::value::ValueIndexSpec {
+                            db: vdb,
+                            index_name: "idx_primary",
+                            fields: &[fid],
+                            unique: false,
+                            store_ext_id: true,
+                            include: &[],
+                            preview_field: None,
+                        },
+                        *k,
+                        None,
+                        Some(&row),
+                    )?;
+                }
+                write_build_state(txn, dbs, idx_def.id, &BuildState::Ready)?;
+                Ok(())
+            })
+            .unwrap();
+            eng
+        };
+
+        // Two distinct engines with IDENTICAL (schema_epoch=1, maint_seq=1) and index id 1 on DIFFERENT fields (`a` vs `b`)!
+        let eng_a = make_eng("/sim-a", "a", &[("a1", "hit", "miss"), ("a2", "hit", "miss")]);
+        let eng_b = make_eng("/sim-b", "b", &[("b1", "hit", "miss"), ("b2", "other", "hit"), ("b3", "other", "hit")]);
+
+        let qe = QueryEngine::new(64);
+        let item_tid = eng_a.schema().type_by_name("Item").unwrap().id;
+        let f_a = eng_a.schema().type_by_name("Item").unwrap().field_by_name("a").unwrap().id;
+        let f_b = eng_b.schema().type_by_name("Item").unwrap().field_by_name("b").unwrap().id;
+        let other_tid = eng_a.schema().type_by_name("Other").unwrap().id;
+
+        let count_a_plan = LogicalPlan {
+            root: LogicalNode::Terminal {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                        type_id: item_tid,
+                        include_trashed: false,
+                    })),
+                    expr: FilterExpr::Eq(f_a, CanonicalValue::String("hit".into())),
+                }),
+                terminal: TerminalSpec::Count,
+            },
+        };
+
+        // Execute on Engine A (populates PlanCache with `chosen_index = Some(idx_primary)` + `use_count_pushdown = true`),
+        // then execute IDENTICAL plan on Engine B (where `idx_primary` indexes `b`, NOT `a`!).
+        let out_a = qe.execute(&eng_a, &count_a_plan, ExecBudgets::default()).unwrap();
+        assert!(matches!(out_a.result, QueryResult::Count(2)));
+        assert!(out_a.explain.access_path.starts_with("O1CountPushdown"));
+        assert_eq!(out_a.explain.rows_scanned, 0);
+
+        let out_b = qe.execute(&eng_b, &count_a_plan, ExecBudgets::default()).unwrap();
+        assert!(
+            matches!(out_b.result, QueryResult::Count(1)),
+            "shared QueryEngine must not reuse Engine A's PlanCache entry on Engine B; got {:?}",
+            out_b.result
+        );
+        assert!(
+            !out_b.explain.access_path.starts_with("O1CountPushdown"),
+            "Engine B has no index on field `a` and must not take O1CountPushdown"
+        );
+
+        // Unscoped `execute_with_dbs` must bypass PlanCache completely (`scope: None`).
+        qe.clear_cache();
+        let (ro_a, sc_a) = eng_a.begin_read_pinned().unwrap();
+        let maint_a = elmdb_engine::read_maint_seq(&ro_a, &eng_a.dbs()).unwrap();
+        let mut noop = NoopReadRecorder;
+        let out_unscoped = qe
+            .execute_with_dbs(
+                &ro_a,
+                eng_a.dbs(),
+                &sc_a,
+                &count_a_plan,
+                ExecBudgets::default(),
+                &mut noop,
+                ExecMode::Optimized,
+            )
+            .unwrap();
+        assert!(matches!(out_unscoped.result, QueryResult::Count(2)));
+        assert_eq!(qe.cache_stats().entries, 0, "unscoped execute_with_dbs must not insert into PlanCache");
+
+        // Directly verify the `Count` fast-path defense-in-depth guard at lines 1126-1131 rejects a poisoned
+        // `PlanCache` entry whose `chosen_index` belongs to a different field (`f_b`), different type (`Other`),
+        // or `include_trashed: true`.
+        let idx_a_id = sc_a.indexes.iter().find(|d| d.name == "idx_primary").unwrap().id;
+        let poisoned_strat = crate::CachedStrategy {
+            access_label: "O1CountPushdown(poisoned)".into(),
+            chosen_index: Some(idx_a_id),
+            use_count_pushdown: true,
+            order_plan: None,
+            use_trigram_index: None,
+        };
+        let scope_a = eng_a.store_lock_scope_id();
+        drop(ro_a);
+
+        // 1. Mismatched field (`f_b` vs index on `f_a`): must NOT return 2 from index on `f_a`, must fall back and return 0!
+        let wrong_field_plan = LogicalPlan {
+            root: LogicalNode::Terminal {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                        type_id: item_tid,
+                        include_trashed: false,
+                    })),
+                    expr: FilterExpr::Eq(f_b, CanonicalValue::String("hit".into())),
+                }),
+                terminal: TerminalSpec::Count,
+            },
+        };
+        qe.plan_cache.put(
+            crate::PlanShapeKey::from_plan(scope_a, sc_a.epoch, maint_a, &wrong_field_plan),
+            poisoned_strat.clone(),
+        );
+        let wrong_field_out = qe.execute(&eng_a, &wrong_field_plan, ExecBudgets::default()).unwrap();
+        assert!(matches!(wrong_field_out.result, QueryResult::Count(0)));
+        assert!(wrong_field_out.explain.rows_scanned > 0);
+
+        // 2. Mismatched type (`Other` vs index on `Item`): must fall back and return 0!
+        let wrong_type_plan = LogicalPlan {
+            root: LogicalNode::Terminal {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type {
+                        type_id: other_tid,
+                        include_trashed: false,
+                    })),
+                    expr: FilterExpr::Eq(f_a, CanonicalValue::String("hit".into())),
+                }),
+                terminal: TerminalSpec::Count,
+            },
+        };
+        qe.plan_cache.put(
+            crate::PlanShapeKey::from_plan(scope_a, sc_a.epoch, maint_a, &wrong_type_plan),
+            poisoned_strat.clone(),
+        );
+        let wrong_type_out = qe.execute(&eng_a, &wrong_type_plan, ExecBudgets::default()).unwrap();
+        assert!(matches!(wrong_type_out.result, QueryResult::Count(0)));
+
+        // 3. `include_trashed: true` must bypass O1CountPushdown even when `chosen_index` matches `(type_id, [field])`!
+        let trashed_plan = LogicalPlan {
+            root: LogicalNode::Terminal {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: item_tid, include_trashed: true })),
+                    expr: FilterExpr::Eq(f_a, CanonicalValue::String("hit".into())),
+                }),
+                terminal: TerminalSpec::Count,
+            },
+        };
+        qe.plan_cache.put(crate::PlanShapeKey::from_plan(scope_a, sc_a.epoch, maint_a, &trashed_plan), poisoned_strat);
+        let trashed_out = qe.execute(&eng_a, &trashed_plan, ExecBudgets::default()).unwrap();
+        assert!(matches!(trashed_out.result, QueryResult::Count(2)));
+        assert!(trashed_out.explain.rows_scanned > 0, "include_trashed: true must bypass O1CountPushdown");
     }
 }

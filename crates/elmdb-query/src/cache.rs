@@ -187,17 +187,18 @@ pub enum NodeShape {
     Terminal { input: Box<NodeShape>, terminal: TerminalShape },
 }
 
-/// Full structural plan-cache key including `(schema_epoch, maint_seq)` (zero hash-only collisions!).
+/// Full structural plan-cache key including `(scope, schema_epoch, maint_seq)` (zero cross-DB or hash-only collisions!).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PlanShapeKey {
+    pub scope: LockScopeId,
     pub schema_epoch: u64,
     pub maint_seq: u64,
     pub root: NodeShape,
 }
 
 impl PlanShapeKey {
-    pub fn from_plan(schema_epoch: u64, maint_seq: u64, plan: &LogicalPlan) -> Self {
-        Self { schema_epoch, maint_seq, root: shape_node(&plan.root) }
+    pub fn from_plan(scope: LockScopeId, schema_epoch: u64, maint_seq: u64, plan: &LogicalPlan) -> Self {
+        Self { scope, schema_epoch, maint_seq, root: shape_node(&plan.root) }
     }
 }
 
@@ -411,13 +412,15 @@ struct CacheInner {
     capacity: usize,
     epoch: u64,
     maint_seq: u64,
+    scope_versions: FxHashMap<LockScopeId, (u64, u64)>,
     map: FxHashMap<PlanShapeKey, CachedStrategy>,
     lru: VecDeque<PlanShapeKey>,
     hits: u64,
     misses: u64,
 }
 
-/// Thread-safe bounded internal LRU query plan cache (automatically cleared on `(schema_epoch, maint_seq)` advance).
+/// Thread-safe bounded internal LRU query plan cache (isolated per [`LockScopeId`],
+/// automatically evicting stale entries whenever a scope's `(schema_epoch, maint_seq)` advances).
 pub struct PlanCache {
     inner: MetaLock<CacheInner>,
 }
@@ -437,6 +440,7 @@ impl PlanCache {
                     capacity: capacity.clamp(16, 4096),
                     epoch: 0,
                     maint_seq: 0,
+                    scope_versions: FxHashMap::default(),
                     map: FxHashMap::default(),
                     lru: VecDeque::new(),
                     hits: 0,
@@ -446,17 +450,24 @@ impl PlanCache {
         }
     }
 
+    fn evict_stale_for_scope(guard: &mut CacheInner, scope: LockScopeId) {
+        guard.map.retain(|k, _| k.scope != scope);
+        guard.lru.retain(|k| k.scope != scope);
+    }
+
     pub fn get(&self, key: &PlanShapeKey) -> Option<CachedStrategy> {
         let mut guard = self.inner.lock();
         let key_ver = (key.schema_epoch, key.maint_seq);
-        let cur_ver = (guard.epoch, guard.maint_seq);
+        let cur_ver = guard.scope_versions.get(&key.scope).copied().unwrap_or((0, 0));
         if key_ver > cur_ver {
-            guard.map.clear();
-            guard.lru.clear();
+            Self::evict_stale_for_scope(&mut guard, key.scope);
+            guard.scope_versions.insert(key.scope, key_ver);
             guard.epoch = key.schema_epoch;
             guard.maint_seq = key.maint_seq;
+            guard.misses += 1;
+            return None;
         }
-        if key_ver != (guard.epoch, guard.maint_seq) {
+        if key_ver != cur_ver {
             guard.misses += 1;
             return None;
         }
@@ -476,13 +487,13 @@ impl PlanCache {
     pub fn put(&self, key: PlanShapeKey, strategy: CachedStrategy) {
         let mut guard = self.inner.lock();
         let key_ver = (key.schema_epoch, key.maint_seq);
-        let cur_ver = (guard.epoch, guard.maint_seq);
+        let cur_ver = guard.scope_versions.get(&key.scope).copied().unwrap_or((0, 0));
         if key_ver < cur_ver {
             return;
         }
         if key_ver > cur_ver {
-            guard.map.clear();
-            guard.lru.clear();
+            Self::evict_stale_for_scope(&mut guard, key.scope);
+            guard.scope_versions.insert(key.scope, key_ver);
             guard.epoch = key.schema_epoch;
             guard.maint_seq = key.maint_seq;
         }
@@ -503,6 +514,9 @@ impl PlanCache {
         let mut guard = self.inner.lock();
         guard.map.clear();
         guard.lru.clear();
+        guard.scope_versions.clear();
+        guard.epoch = 0;
+        guard.maint_seq = 0;
     }
 
     pub fn stats(&self) -> PlanCacheStats {
@@ -514,5 +528,79 @@ impl PlanCache {
             schema_epoch: guard.epoch,
             maint_seq: guard.maint_seq,
         }
+    }
+}
+
+#[cfg(test)]
+mod stage1c_plan_cache_tests {
+    use super::*;
+
+    fn dummy_strategy(label: &str) -> CachedStrategy {
+        CachedStrategy {
+            access_label: label.into(),
+            chosen_index: None,
+            use_count_pushdown: false,
+            order_plan: None,
+            use_trigram_index: None,
+        }
+    }
+
+    #[test]
+    fn plan_cache_isolates_scopes_evicts_per_scope_and_resets_versions_on_clear() {
+        let cache = PlanCache::new(32);
+        let scope_a = LockScopeId::fresh();
+        let scope_b = LockScopeId::fresh();
+        let plan = LogicalPlan {
+            root: LogicalNode::Terminal {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: TypeId(1), include_trashed: false })),
+                terminal: TerminalSpec::Count,
+            },
+        };
+
+        let ka_v5 = PlanShapeKey::from_plan(scope_a, 5, 2, &plan);
+        let kb_v1 = PlanShapeKey::from_plan(scope_b, 1, 0, &plan);
+        cache.put(ka_v5.clone(), dummy_strategy("A-v5"));
+        cache.put(kb_v1.clone(), dummy_strategy("B-v1"));
+        assert_eq!(cache.stats().entries, 2);
+        assert_eq!(cache.get(&ka_v5).map(|s| s.access_label), Some("A-v5".into()));
+        assert_eq!(cache.get(&kb_v1).map(|s| s.access_label), Some("B-v1".into()));
+
+        // Advancing scope A evicts ONLY scope A's entries (from both `map` and `lru`), keeps scope B intact,
+        // and increments `stats().misses`.
+        let misses_before = cache.stats().misses;
+        let ka_v6 = PlanShapeKey::from_plan(scope_a, 6, 0, &plan);
+        assert_eq!(cache.get(&ka_v6), None);
+        assert_eq!(cache.stats().misses, misses_before + 1);
+        assert_eq!(cache.stats().entries, 1);
+        {
+            let guard = cache.inner.lock();
+            assert_eq!(guard.lru.len(), 1);
+            assert!(guard.lru.iter().all(|k| k.scope == scope_b));
+        }
+        assert_eq!(cache.stats().schema_epoch, 6);
+        assert_eq!(cache.get(&kb_v1).map(|s| s.access_label), Some("B-v1".into()));
+
+        // Stale put/get on scope A is ignored without affecting scope B.
+        cache.put(ka_v5.clone(), dummy_strategy("stale"));
+        assert_eq!(cache.get(&ka_v5), None);
+        assert_eq!(cache.get(&kb_v1).map(|s| s.access_label), Some("B-v1".into()));
+
+        // Advancing scope A via `put()` evicts only scope A.
+        cache.put(ka_v6.clone(), dummy_strategy("A-v6"));
+        let ka_v7 = PlanShapeKey::from_plan(scope_a, 7, 1, &plan);
+        cache.put(ka_v7.clone(), dummy_strategy("A-v7"));
+        assert_eq!(cache.stats().entries, 2);
+        assert_eq!(cache.get(&ka_v6), None);
+        assert_eq!(cache.get(&ka_v7).map(|s| s.access_label), Some("A-v7".into()));
+        assert_eq!(cache.get(&kb_v1).map(|s| s.access_label), Some("B-v1".into()));
+
+        // `clear()` resets per-scope versions so a lower `(epoch, maint)` after DB replacement is accepted.
+        cache.clear();
+        assert_eq!(cache.stats().entries, 0);
+        assert_eq!(cache.stats().schema_epoch, 0);
+        assert_eq!(cache.stats().maint_seq, 0);
+        let ka_v1 = PlanShapeKey::from_plan(scope_a, 1, 0, &plan);
+        cache.put(ka_v1.clone(), dummy_strategy("A-after-clear"));
+        assert_eq!(cache.get(&ka_v1).map(|s| s.access_label), Some("A-after-clear".into()));
     }
 }

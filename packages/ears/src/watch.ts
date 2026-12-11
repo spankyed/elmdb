@@ -158,7 +158,7 @@ const WATCH_ERROR_POLICY: Readonly<Record<EarsErrorCode, WatchErrorPolicy>> = Ob
   IO: 'transient',
   INTERNAL: 'transient',
   CLOSED: 'permanent_watch',
-  READ_ONLY: 'permanent_watch',
+  READ_ONLY: 'transient',
   NO_DATABASE: 'permanent_watch',
   DATABASE_LOCKED: 'transient',
   ALREADY_EXISTS: 'permanent_watch',
@@ -204,7 +204,7 @@ export interface ClosureWatchBridge {
   readonly onMutation: () => void;
   readonly onUnitFinished: (didWrite: boolean) => void;
   readonly flushSync: () => number;
-  readonly stopAll: () => void;
+  readonly stopAll: (permanent?: boolean) => void;
 }
 
 export class WatchPump implements WatchController {
@@ -440,7 +440,11 @@ export class WatchPump implements WatchController {
   notifyMutation(): void {
     if (this.#stopped) return;
     this.#closureBridge?.onMutation();
-    if (this.#entries.size === 0) return;
+    this.#scheduleQueryWatches();
+  }
+
+  #scheduleQueryWatches(): void {
+    if (this.#stopped || this.#entries.size === 0) return;
     if (this.#pumping) {
       this.#rescheduleAfterPump = true;
       return;
@@ -460,11 +464,14 @@ export class WatchPump implements WatchController {
     }
   }
 
-  notifyUnitFinished(didWrite: boolean): void {
+  notifyUnitFinished(didWrite: boolean, aborted = false): void {
     this.#closureBridge?.onUnitFinished(didWrite);
     if (didWrite) {
       this.notifyMutation();
       return;
+    }
+    if (aborted) {
+      this.#scheduleQueryWatches();
     }
     if (!this.#pumping) {
       this.#notifySettledIfReady();
@@ -517,9 +524,15 @@ export class WatchPump implements WatchController {
       }
       startMs = Math.trunc(nowMs);
     }
-    const queryRan = this.#entries.size > 0 ? this.#drain(startMs, false) : 0;
-    const closureRan = this.#closureBridge?.flushSync() ?? 0;
-    return queryRan + closureRan;
+    let totalRan = 0;
+    for (let pass = 0; pass < 16; pass++) {
+      const queryRan = this.#entries.size > 0 ? this.#drain(startMs, false) : 0;
+      const closureRan = this.#closureBridge?.flushSync() ?? 0;
+      const ran = queryRan + closureRan;
+      totalRan += ran;
+      if (ran === 0 || this.#stopped) break;
+    }
+    return totalRan;
   }
 
   settled(): boolean {
@@ -560,7 +573,10 @@ export class WatchPump implements WatchController {
   }
 
   caughtUp(soon?: boolean): boolean {
-    if (this.#stopped || this.#entries.size === 0) return true;
+    if (this.#stopped) return true;
+    const closureSettled = this.#closureBridge?.isSettled() ?? true;
+    if (!closureSettled) return false;
+    if (this.#entries.size === 0) return true;
     try {
       return this.#db.caughtUp(this.#nowMs(), soon ?? false);
     } catch (error) {
@@ -748,6 +764,7 @@ export class WatchPump implements WatchController {
     this.#armedDeadlineMs = null;
     this.#timer.dispose();
     this.#teardownWakeSubscription();
+    this.#closureBridge?.stopAll(true);
     const remaining = [...this.#entries.values()];
     this.#entries.clear();
     if (firstEntry !== undefined) {
@@ -768,7 +785,7 @@ export class WatchPump implements WatchController {
 
   #handlePumpReadError(err: unknown): boolean {
     const earsErr = toEarsError(err);
-    if (earsErr.code !== 'READ_ONLY' && isFatalHandleError(earsErr.code)) {
+    if (isFatalHandleError(earsErr.code)) {
       this.#failStopHandle(earsErr);
       if (!this.#pumping) {
         this.#notifySettledIfReady();

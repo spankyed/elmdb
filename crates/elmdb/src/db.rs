@@ -1023,7 +1023,10 @@ impl Database {
     /// Rebuilds the live `Engine` handle against the existing `HardwoodKvStore` under an exclusive
     /// lifecycle barrier (`with_exclusive_replace`), preserving Rust `beforeCommit` hooks, reusing
     /// `self.registry`, validating collator versions, and refreshing caches + watches.
-    fn rebuild_engine_after_replacement(&self, old_engine: &Arc<EngineHandle>) -> Result<(EngineHandle, u64, u64)> {
+    fn rebuild_engine_after_replacement(
+        &self,
+        old_engine: &Arc<EngineHandle>,
+    ) -> Result<(EngineHandle, u64, u64, u64)> {
         let boot_id = elmdb_lmdb::platform_boot_id();
         let (new_engine, _) = Engine::open_with_options(
             self.store.clone(),
@@ -1037,12 +1040,16 @@ impl Database {
         if !self.read_only {
             self.registry.mark_mismatched_order_indexes_rebuilding(&new_engine)?;
         }
-        let schema_epoch = new_engine.schema().epoch;
-        let committed = seq_to_js_safe(self.store.committed().map_err(|e| ElmdbError::from(StorageError::from(e)))?)
-            .map_err(|e| ElmdbError::from(StorageError::from(e)))?;
+        let (commit_seq, maint_seq, schema_epoch) = retry_on_snapshot_expired(|| {
+            new_engine.with_read_pinned(|ro, ro_schema| {
+                let seq = read_commit_seq(ro, &new_engine.dbs())?;
+                let maint = read_maint_seq(ro, &new_engine.dbs())?;
+                Ok((seq, maint, ro_schema.epoch))
+            })
+        })?;
         // Transfer hooks LAST so any fallible step above cannot strip `old_engine`'s hooks on error.
         new_engine.take_hooks_from(old_engine);
-        Ok((new_engine, committed, schema_epoch))
+        Ok((new_engine, commit_seq, maint_seq, schema_epoch))
     }
 
     /// Atomically replaces this open database's contents with the hardwood database at `source_dir`
@@ -1051,7 +1058,7 @@ impl Database {
         self.require_writable()?;
         self.forbid_inside_txn("replaceWith")?;
         let source = source_dir.as_ref();
-        let (committed, schema_epoch) = self.lifecycle.with_exclusive_replace(|old_eng| {
+        self.lifecycle.with_exclusive_replace(|old_eng| {
             let _rc = self
                 .store
                 .replace_with_dir_validated(source, |snap| {
@@ -1080,10 +1087,10 @@ impl Database {
                 })
                 .map_err(|e| ElmdbError::from(StorageError::from(e)))?;
             self.query_engine.clear_cache();
-            let (new_eng, committed, schema_epoch) = self.rebuild_engine_after_replacement(old_eng)?;
-            Ok((Some(new_eng), (committed, schema_epoch)))
+            let (new_eng, committed, maint_seq, schema_epoch) = self.rebuild_engine_after_replacement(old_eng)?;
+            self.hub.reset_clocks_for_replacement(committed, maint_seq, schema_epoch, self.watch_clock_ms());
+            Ok((Some(new_eng), ()))
         })?;
-        self.hub.notify_full_rebuild_with_maint(committed, schema_epoch, 0, self.watch_clock_ms());
         Ok(())
     }
 
@@ -1096,16 +1103,16 @@ impl Database {
         // rather than retaining stale `Building`/`Rebuilding` progress over an empty database.
         const PRESERVE_META_KEYS: &[&[u8]] =
             &[b"format_magic", b"format_version", b"schema", b"subdb_pool", b"schema_epoch"];
-        let (committed, schema_epoch) = self.lifecycle.with_exclusive_replace(|old_eng| {
+        self.lifecycle.with_exclusive_replace(|old_eng| {
             let _rc = self
                 .store
                 .clear_with_meta(&[], PRESERVE_META_KEYS)
                 .map_err(|e| ElmdbError::from(StorageError::from(e)))?;
             self.query_engine.clear_cache();
-            let (new_eng, committed, schema_epoch) = self.rebuild_engine_after_replacement(old_eng)?;
-            Ok((Some(new_eng), (committed, schema_epoch)))
+            let (new_eng, committed, maint_seq, schema_epoch) = self.rebuild_engine_after_replacement(old_eng)?;
+            self.hub.reset_clocks_for_replacement(committed, maint_seq, schema_epoch, self.watch_clock_ms());
+            Ok((Some(new_eng), ()))
         })?;
-        self.hub.notify_full_rebuild_with_maint(committed, schema_epoch, 0, self.watch_clock_ms());
         Ok(())
     }
 
@@ -1129,24 +1136,19 @@ impl Database {
     /// this handle's `DATA_REPLACED` write fence and refreshing schema/caches/watches.
     pub fn adopt_replacement(&self, epoch: u64) -> Result<bool> {
         self.forbid_inside_txn("adoptReplacement")?;
-        let adopted_meta = self.lifecycle.with_exclusive_replace(|old_eng| {
+        self.lifecycle.with_exclusive_replace(|old_eng| {
             let adopted = retry_on_snapshot_expired(|| {
                 self.store.adopt_replacement(epoch).map_err(|e| ElmdbError::from(StorageError::from(e)))
             })?;
             if adopted {
                 self.query_engine.clear_cache();
-                let (new_eng, committed, schema_epoch) = self.rebuild_engine_after_replacement(old_eng)?;
-                Ok((Some(new_eng), Some((committed, schema_epoch))))
+                let (new_eng, committed, maint_seq, schema_epoch) = self.rebuild_engine_after_replacement(old_eng)?;
+                self.hub.reset_clocks_for_replacement(committed, maint_seq, schema_epoch, self.watch_clock_ms());
+                Ok((Some(new_eng), true))
             } else {
-                Ok((None, None))
+                Ok((None, false))
             }
-        })?;
-        if let Some((committed, schema_epoch)) = adopted_meta {
-            self.hub.notify_full_rebuild_with_maint(committed, schema_epoch, 0, self.watch_clock_ms());
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        })
     }
 
     /// Reads bounded entity deltas from `TREE_FEED` (`api-decisions.md` §14).
@@ -1279,9 +1281,11 @@ impl Database {
     pub fn changed_elsewhere(&self) -> Result<bool> {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("changedElsewhere")?;
-        let found = self.store.changed_elsewhere().map_err(|e| ElmdbError::from(StorageError::from(e)))?;
+        let found = retry_on_snapshot_expired(|| {
+            self.store.changed_elsewhere().map_err(|e| ElmdbError::from(StorageError::from(e)))
+        })?;
         if found {
-            let _ = self.hub.catch_up_cross_process(&eng, self.watch_clock_ms());
+            retry_on_snapshot_expired(|| self.hub.catch_up_cross_process(&eng, self.watch_clock_ms()))?;
         }
         Ok(found)
     }
@@ -2548,42 +2552,44 @@ impl Database {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("registerWatch")?;
         let dbs = eng.dbs();
-        self.hub.register_query_watch_in_snapshot(
-            &eng,
-            &self.query_engine,
-            ExecBudgets::default(),
-            policy,
-            now_ms,
-            1,
-            |ro, schema, exec, notes| {
-                let plan = compile_query_spec_canonical(schema, spec, |ext_id| {
-                    let found = lookup_ext_id_in_txn(ro, &dbs, ext_id)?;
-                    match found {
-                        Some(key) => notes.resolved_ext_ids.push(key),
-                        None => notes.unresolved_ext_id = true,
-                    }
-                    Ok(found)
-                })?;
-                let out = exec(&plan)?;
-                let explain = spec.spec.explain.then_some(&out.explain);
-                let resolved_ext_ids = &out.resolved_ext_ids;
-                let ans = materialize_query_answer_canonical(
-                    schema,
-                    &plan,
-                    out.result,
-                    explain,
-                    out.next_cursor.as_ref(),
-                    |ek| {
-                        if let Some(ext_id) = resolved_ext_ids.get(&ek) {
-                            return Ok(Some(ext_id.clone()));
+        retry_on_snapshot_expired(|| {
+            self.hub.register_query_watch_in_snapshot(
+                &eng,
+                &self.query_engine,
+                ExecBudgets::default(),
+                policy,
+                now_ms,
+                1,
+                |ro, schema, exec, notes| {
+                    let plan = compile_query_spec_canonical(schema, spec, |ext_id| {
+                        let found = lookup_ext_id_in_txn(ro, &dbs, ext_id)?;
+                        match found {
+                            Some(key) => notes.resolved_ext_ids.push(key),
+                            None => notes.unresolved_ext_id = true,
                         }
-                        lookup_key_ext_id_in_txn(ro, &dbs, ek)
-                    },
-                )?;
-                let h = ans.watch_hash_128();
-                Ok((ans, Some(h)))
-            },
-        )
+                        Ok(found)
+                    })?;
+                    let out = exec(&plan)?;
+                    let explain = spec.spec.explain.then_some(&out.explain);
+                    let resolved_ext_ids = &out.resolved_ext_ids;
+                    let ans = materialize_query_answer_canonical(
+                        schema,
+                        &plan,
+                        out.result,
+                        explain,
+                        out.next_cursor.as_ref(),
+                        |ek| {
+                            if let Some(ext_id) = resolved_ext_ids.get(&ek) {
+                                return Ok(Some(ext_id.clone()));
+                            }
+                            lookup_key_ext_id_in_txn(ro, &dbs, ek)
+                        },
+                    )?;
+                    let h = ans.watch_hash_128();
+                    Ok((ans, Some(h)))
+                },
+            )
+        })
     }
 
     pub fn rerun_query_watch(
@@ -2609,42 +2615,44 @@ impl Database {
         let eng = self.enter_op()?;
         self.forbid_inside_txn("rerunWatch")?;
         let dbs = eng.dbs();
-        self.hub.rerun_query_watch_in_snapshot(
-            watch_id,
-            &eng,
-            &self.query_engine,
-            ExecBudgets::default(),
-            now_ms,
-            cost_ms,
-            |ro, schema, exec, notes| {
-                let plan = compile_query_spec_canonical(schema, spec, |ext_id| {
-                    let found = lookup_ext_id_in_txn(ro, &dbs, ext_id)?;
-                    match found {
-                        Some(key) => notes.resolved_ext_ids.push(key),
-                        None => notes.unresolved_ext_id = true,
-                    }
-                    Ok(found)
-                })?;
-                let out = exec(&plan)?;
-                let explain = spec.spec.explain.then_some(&out.explain);
-                let resolved_ext_ids = &out.resolved_ext_ids;
-                let ans = materialize_query_answer_canonical(
-                    schema,
-                    &plan,
-                    out.result,
-                    explain,
-                    out.next_cursor.as_ref(),
-                    |ek| {
-                        if let Some(ext_id) = resolved_ext_ids.get(&ek) {
-                            return Ok(Some(ext_id.clone()));
+        retry_on_snapshot_expired(|| {
+            self.hub.rerun_query_watch_in_snapshot(
+                watch_id,
+                &eng,
+                &self.query_engine,
+                ExecBudgets::default(),
+                now_ms,
+                cost_ms,
+                |ro, schema, exec, notes| {
+                    let plan = compile_query_spec_canonical(schema, spec, |ext_id| {
+                        let found = lookup_ext_id_in_txn(ro, &dbs, ext_id)?;
+                        match found {
+                            Some(key) => notes.resolved_ext_ids.push(key),
+                            None => notes.unresolved_ext_id = true,
                         }
-                        lookup_key_ext_id_in_txn(ro, &dbs, ek)
-                    },
-                )?;
-                let h = ans.watch_hash_128();
-                Ok((ans, Some(h)))
-            },
-        )
+                        Ok(found)
+                    })?;
+                    let out = exec(&plan)?;
+                    let explain = spec.spec.explain.then_some(&out.explain);
+                    let resolved_ext_ids = &out.resolved_ext_ids;
+                    let ans = materialize_query_answer_canonical(
+                        schema,
+                        &plan,
+                        out.result,
+                        explain,
+                        out.next_cursor.as_ref(),
+                        |ek| {
+                            if let Some(ext_id) = resolved_ext_ids.get(&ek) {
+                                return Ok(Some(ext_id.clone()));
+                            }
+                            lookup_key_ext_id_in_txn(ro, &dbs, ek)
+                        },
+                    )?;
+                    let h = ans.watch_hash_128();
+                    Ok((ans, Some(h)))
+                },
+            )
+        })
     }
 
     pub fn unregister_watch(&self, id: WatchId) -> bool {
@@ -2655,7 +2663,7 @@ impl Database {
         self.observe_watch_clock(now_ms);
         let eng = self.enter_op()?;
         self.forbid_inside_txn("catchUpCrossProcess")?;
-        self.hub.catch_up_cross_process(&eng, now_ms)
+        retry_on_snapshot_expired(|| self.hub.catch_up_cross_process(&eng, now_ms))
     }
 
     pub fn tick_watches(&self, now_ms: u64) -> TickResult {
@@ -5710,5 +5718,148 @@ mod tests {
         assert!(kept_res.seq.expect("n3 committed") > kept_res.value);
         assert!(rec.get_row("n3").unwrap().is_some());
         rec.close().unwrap();
+    }
+
+    #[test]
+    fn stage1c_clear_and_replace_with_reset_watch_clocks_and_accept_subsequent_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        let schema: Schema = serde_json::from_value(serde_json::json!({
+            "types": { "Note": { "fields": { "t": { "type": "string" } } } },
+            "relations": {}
+        }))
+        .unwrap();
+        db.set_schema(&schema).unwrap();
+
+        // Advance `commit_seq` several times before registering a live watch.
+        for i in 0..5 {
+            db.execute_batch(&[WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some(format!("n{i}")),
+                fields: vec![("t".into(), CanonicalValue::String(format!("v{i}")))],
+            }])
+            .unwrap();
+        }
+        use crate::QueryAnswerBody;
+        let spec: QuerySpec = serde_json::from_value(serde_json::json!({
+            "source": { "kind": "type", "typeName": "Note" },
+            "terminal": { "kind": "count" }
+        }))
+        .unwrap();
+        let policy = WatchPolicy { min_gap_ms: 0, ..WatchPolicy::default() };
+        let (wid, init_ans) = db.register_query_watch(&spec, policy, 100).unwrap();
+        assert!(matches!(init_ans.body, QueryAnswerBody::Count { count: 5 }));
+        assert!(db.watches_settled());
+
+        // 1. `clear()` resets engine state and re-anchors hub clocks to the post-clear commit_seq:
+        //    watch becomes dirty, reruns cleanly, settles with count 0, and receives the very next
+        //    commit without dropping it!
+        db.clear().unwrap();
+        let post_clear_seq = db.last_commit().unwrap();
+        assert_eq!(db.hub.stats().latest_seq, post_clear_seq);
+        assert_eq!(db.tick_watches(200).due_ids, vec![wid]);
+        let (after_clear, changed) = db.rerun_query_watch(wid, &spec, 200, 1).unwrap();
+        assert!(changed);
+        assert!(matches!(after_clear.body, QueryAnswerBody::Count { count: 0 }));
+        assert!(db.watches_settled(), "watch must settle cleanly after clear() without livelock");
+
+        db.execute_batch(&[WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some("post-clear".into()),
+            fields: vec![("t".into(), CanonicalValue::String("fresh".into()))],
+        }])
+        .unwrap();
+        assert_eq!(db.tick_watches(300).due_ids, vec![wid], "post-clear commit must dirty watch");
+        let (after_put, changed2) = db.rerun_query_watch(wid, &spec, 300, 1).unwrap();
+        assert!(changed2);
+        assert!(matches!(after_put.body, QueryAnswerBody::Count { count: 1 }));
+        assert!(db.watches_settled());
+
+        // 2. `replace_with()` from a donor DB with strictly LOWER commit_seq: watch reruns,
+        //    delivers the donor's count, settles, and receives subsequent writes at lower seq!
+        let donor_dir = tempfile::tempdir().unwrap();
+        let donor = Database::open(donor_dir.path(), OpenOptions::default()).unwrap();
+        donor.set_schema(&schema).unwrap();
+        donor
+            .execute_batch(&[
+                WireOp::Create {
+                    type_name: "Note".into(),
+                    external_id: Some("d1".into()),
+                    fields: vec![("t".into(), CanonicalValue::String("donor1".into()))],
+                },
+                WireOp::Create {
+                    type_name: "Note".into(),
+                    external_id: Some("d2".into()),
+                    fields: vec![("t".into(), CanonicalValue::String("donor2".into()))],
+                },
+            ])
+            .unwrap();
+        let donor_seq = donor.last_commit().unwrap();
+        donor.close().unwrap();
+
+        // Bump target's `schema_epoch` above donor's epoch before replacing so `replace_with` lowers
+        // `schema_epoch` (2 -> 1), verifying neither `InvalidationIndex` nor `WatchScheduler` stalls!
+        let schema_v2: Schema = serde_json::from_value(serde_json::json!({
+            "types": { "Note": { "fields": { "t": { "type": "string" }, "extra": { "type": "string", "optional": true } } } },
+            "relations": {}
+        }))
+        .unwrap();
+        db.set_schema(&schema_v2).unwrap();
+        for i in 0..4 {
+            db.execute_batch(&[WireOp::Create {
+                type_name: "Note".into(),
+                external_id: Some(format!("pre-rep-{i}")),
+                fields: vec![("t".into(), CanonicalValue::String("x".into()))],
+            }])
+            .unwrap();
+        }
+        let _ = db.rerun_query_watch(wid, &spec, 400, 1).unwrap();
+        let pre_rep_seq = db.hub.stats().latest_seq;
+        assert!(pre_rep_seq > donor_seq, "target seq ({pre_rep_seq}) must exceed donor seq ({donor_seq})");
+
+        db.replace_with(donor_dir.path()).unwrap();
+        let post_rep_seq = db.last_commit().unwrap();
+        assert_eq!(
+            db.hub.stats().latest_seq,
+            post_rep_seq,
+            "replace_with must reset hub latest_seq to post-replace commit_seq"
+        );
+        assert_eq!(db.hub.stats().latest_maint_seq, 0);
+        assert_eq!(db.tick_watches(500).due_ids, vec![wid]);
+        let (after_rep, changed3) = db.rerun_query_watch(wid, &spec, 500, 1).unwrap();
+        assert!(changed3);
+        assert!(matches!(after_rep.body, QueryAnswerBody::Count { count: 2 }));
+        assert!(db.watches_settled());
+
+        db.execute_batch(&[WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some("post-rep".into()),
+            fields: vec![("t".into(), CanonicalValue::String("after".into()))],
+        }])
+        .unwrap();
+        assert_eq!(db.tick_watches(600).due_ids, vec![wid]);
+        let (after_rep_put, changed4) = db.rerun_query_watch(wid, &spec, 600, 1).unwrap();
+        assert!(changed4);
+        assert!(matches!(after_rep_put.body, QueryAnswerBody::Count { count: 3 }));
+        assert!(db.watches_settled());
+
+        assert!(!db.changed_elsewhere().unwrap());
+
+        // 3. `catch_up_cross_process` detects commits written by a second handle on the same directory
+        //    and returns the dirtied watch IDs.
+        let db2 = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        let (wid2, init2) = db2.register_query_watch(&spec, policy, 700).unwrap();
+        assert!(matches!(init2.body, QueryAnswerBody::Count { count: 3 }));
+        db.execute_batch(&[WireOp::Create {
+            type_name: "Note".into(),
+            external_id: Some("xhandle".into()),
+            fields: vec![("t".into(), CanonicalValue::String("from-db1".into()))],
+        }])
+        .unwrap();
+        let dirtied = db2.catch_up_cross_process(710).unwrap();
+        assert_eq!(dirtied, vec![wid2], "catch_up_cross_process must return dirtied watch IDs");
+        db2.close().unwrap();
+
+        db.close().unwrap();
     }
 }

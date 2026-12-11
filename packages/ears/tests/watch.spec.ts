@@ -1464,4 +1464,114 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     expect(syncThrew).toBe(false);
     await expect(settledPromise).rejects.toMatchObject({ code: 'PANICKED' });
   });
+
+  it('Stage 1C: flushSync converges closure->query writes and fatal fail-stop tears down closure watches', async () => {
+    const handle = temps.open({ schema: watchSchema });
+    const clock = createFakeClock(20_000);
+    const engine = createEarsEngine({ database: handle.database, clock });
+
+    const queryCounts: number[] = [];
+    const qw = engine.query.of('Task').watchCount((c) => queryCounts.push(c), { minGapMs: 0, adaptiveMultiplier: 0 });
+    expect(queryCounts).toEqual([0]);
+
+    // Closure watch writes a follow-up Task once when it sees 1 task, dirtying the query watch.
+    let mirrored = false;
+    const cw = engine.watch(
+      () => engine.query.of('Task').count(),
+      (count) => {
+        if (count === 1 && !mirrored) {
+          mirrored = true;
+          engine.create('Task', { title: 'from-closure-watch', done: true }, 't-mirror');
+        }
+      },
+    );
+    engine.watches.flushSync();
+    expect(engine.watches.caughtUp()).toBe(true);
+
+    engine.create('Task', { title: 'trigger', done: false }, 't-trigger');
+    // One `flushSync()` call must converge BOTH the closure watch's write AND the resulting query watch update!
+    engine.watches.flushSync();
+    expect(queryCounts[queryCounts.length - 1]).toBe(2);
+    expect(engine.watches.caughtUp()).toBe(true);
+    qw.stop();
+    cw.stop();
+
+    // Fatal handle error on WatchPump must also stop active closure watches (`#failStopHandle -> stopAll()`).
+    const handle2 = temps.open({ schema: watchSchema });
+    const clock2 = createFakeClock(30_000);
+    let failTick = false;
+    const flakyDb = new Proxy(handle2.database, {
+      get(target, prop) {
+        if (prop === 'nextDueWatch') {
+          return (nowMs: number, elapsedMs: number) => {
+            if (failTick) throw new EarsError('PANICKED', 'fatal pump failure');
+            return target.nextDueWatch(nowMs, elapsedMs);
+          };
+        }
+        const val = Reflect.get(target, prop, target);
+        return typeof val === 'function' ? val.bind(target) : val;
+      },
+    });
+    const errors2: EarsError[] = [];
+    const engine2 = createEarsEngine({ database: flakyDb, clock: clock2, onWatchError: (e) => errors2.push(e) });
+    engine2.query.of('Task').watchCount(() => {}, { minGapMs: 0, adaptiveMultiplier: 0 });
+    let closureRuns = 0;
+    engine2.watch(
+      () => engine2.query.of('Task').count(),
+      () => {
+        closureRuns++;
+      },
+    );
+    engine2.watches.flushSync();
+    const runsBeforeFail = closureRuns;
+    failTick = true;
+    engine2.create('Task', { title: 'boom', done: false });
+    engine2.watches.flushSync();
+    expect(errors2.some((e) => e.code === 'PANICKED')).toBe(true);
+    // Closure watch must now be stopped and must not run on subsequent timer ticks, and registering
+    // a new closure watch on the fail-stopped engine must fail cleanly with CLOSED (L1).
+    clock2.advance(500);
+    expect(closureRuns).toBe(runsBeforeFail);
+    expect(() => engine2.watch(() => 1, () => {})).toThrowError(expect.objectContaining({ code: 'CLOSED' }));
+
+    // H2: `settledAsync()` registered during an aborted `transact()` with zero query watches must resolve!
+    const handle3 = temps.open({ schema: watchSchema });
+    const engine3 = createEarsEngine({ database: handle3.database });
+    let settledDuringAbort: Promise<void> | undefined;
+    expect(() =>
+      engine3.transact(() => {
+        settledDuringAbort = engine3.watches.settledAsync();
+        throw new Error('abort-settled');
+      }),
+    ).toThrow('abort-settled');
+    expect(settledDuringAbort).toBeDefined();
+    // Must resolve on next microtask rather than hanging forever.
+    let resolved = false;
+    await settledDuringAbort!.then(() => {
+      resolved = true;
+    });
+    expect(resolved).toBe(true);
+
+    // M1: Calling `watches.flushSync()` inside `engine.read()` triggers transient `READ_ONLY` on
+    // `rerunWatch`, and MUST NOT permanently unregister a dirty query watch!
+    const handle4 = temps.open({ schema: watchSchema });
+    const clock4 = createFakeClock(40_000);
+    const errors4: EarsError[] = [];
+    const counts4: number[] = [];
+    const engine4 = createEarsEngine({ database: handle4.database, clock: clock4, onWatchError: (e) => errors4.push(e) });
+    const qw4 = engine4.query.of('Task').watchCount((c) => counts4.push(c), { minGapMs: 0, adaptiveMultiplier: 0 });
+    expect(counts4).toEqual([0]);
+    engine4.create('Task', { title: 't1', done: false });
+    engine4.read(() => {
+      engine4.watches.flushSync();
+    });
+    expect(errors4.some((e) => e.code === 'READ_ONLY')).toBe(true);
+    expect(qw4.active).toBe(true);
+    // Once outside `engine.read()` (and after the transient backoff window), the watch must still
+    // be registered and deliver the update cleanly!
+    clock4.advance(100);
+    engine4.watches.flushSync();
+    expect(counts4).toEqual([0, 1]);
+    qw4.stop();
+  });
 });

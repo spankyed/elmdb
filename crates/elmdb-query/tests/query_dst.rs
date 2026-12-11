@@ -2350,8 +2350,9 @@ fn batch_d_plan_cache_skips_failed_index_and_invalidates_on_maint_seq() {
         order_plan: None,
         use_trigram_index: None,
     };
-    let ka_m0 = elmdb_query::PlanShapeKey::from_plan(1, 0, &plan_a);
-    let kb_m0 = elmdb_query::PlanShapeKey::from_plan(1, 0, &plan_b);
+    let scope = elmdb_storage::LockScopeId::DEFAULT;
+    let ka_m0 = elmdb_query::PlanShapeKey::from_plan(scope, 1, 0, &plan_a);
+    let kb_m0 = elmdb_query::PlanShapeKey::from_plan(scope, 1, 0, &plan_b);
     cache.put(ka_m0.clone(), strat_a.clone());
     cache.put(kb_m0.clone(), strat_b.clone());
     assert_eq!(cache.stats().entries, 2);
@@ -2360,7 +2361,7 @@ fn batch_d_plan_cache_skips_failed_index_and_invalidates_on_maint_seq() {
     assert_eq!(cache.stats().hits, 2);
 
     // Advancing `maint_seq` within the same `schema_epoch` clears prior entries automatically.
-    let ka_m1 = elmdb_query::PlanShapeKey::from_plan(1, 1, &plan_a);
+    let ka_m1 = elmdb_query::PlanShapeKey::from_plan(scope, 1, 1, &plan_a);
     assert_eq!(cache.get(&ka_m1), None);
     assert_eq!(cache.stats().entries, 0);
     assert_eq!(cache.stats().maint_seq, 1);
@@ -2374,7 +2375,7 @@ fn batch_d_plan_cache_skips_failed_index_and_invalidates_on_maint_seq() {
     assert_eq!(cache.get(&ka_m1), Some(strat_a.clone()));
 
     // Advancing `maint_seq` directly via `put()` clears old entries and updates version.
-    let kb_m2 = elmdb_query::PlanShapeKey::from_plan(1, 2, &plan_b);
+    let kb_m2 = elmdb_query::PlanShapeKey::from_plan(scope, 1, 2, &plan_b);
     cache.put(kb_m2.clone(), strat_a.clone());
     assert_eq!(cache.stats().entries, 1);
     assert_eq!(cache.stats().maint_seq, 2);

@@ -1462,4 +1462,71 @@ describe('@elmdb/ears engine, batches, hooks, schema evolution & durability', ()
     expect(typeof r3.seq).toBe('number');
     expect(engine.get('t4')?.fields['title']).toBe('AfterLost');
   });
+
+  it('Stage 1C: read-only close() leaves watches alive, aborted transact does not dirty closure watches, and watch(read, heard) pins a read-only snapshot', () => {
+    const handle = temps.open({ schema: baseSchema });
+    const watchErrors: EarsError[] = [];
+    const engine = createEarsEngine({
+      database: handle.database,
+      onWatchError: (e) => watchErrors.push(e),
+    });
+
+    // 1. Closure watch runs `read()` inside a read-only pinned snapshot and receives exact `readSeq`:
+    const heardCalls: Array<{ count: number; commit: number }> = [];
+    let attemptWriteInRead = false;
+    const cw = engine.watch(
+      () => {
+        if (attemptWriteInRead) {
+          attemptWriteInRead = false;
+          engine.create('Task', { title: 'forbidden', done: false });
+        }
+        return engine.query.of('Task').count();
+      },
+      (count, commit) => heardCalls.push({ count, commit }),
+    );
+    // Before flushing, `watches.caughtUp()` must reflect the dirty closure watch!
+    expect(engine.watches.caughtUp()).toBe(false);
+    engine.watches.flushSync();
+    expect(engine.watches.caughtUp()).toBe(true);
+    expect(heardCalls).toHaveLength(1);
+    expect(heardCalls[0]).toEqual({ count: 0, commit: handle.database.lastCommit() });
+
+    // 2. An aborted `engine.transact()` must NOT spuriously re-run clean closure watches.
+    expect(() =>
+      engine.transact(() => {
+        engine.create('Task', { title: 'rolled-back', done: false });
+        throw new Error('rollback');
+      }),
+    ).toThrow('rollback');
+    expect(engine.watches.caughtUp()).toBe(true);
+    engine.watches.flushSync();
+    expect(heardCalls).toHaveLength(1);
+
+    // 3. A mutation inside `watch(read, heard)` fails with `READ_ONLY` via `onWatchError` and does NOT
+    //    permanently kill the closure watch!
+    attemptWriteInRead = true;
+    engine.create('Task', { title: 'first', done: false }, 't1');
+    engine.watches.flushSync();
+    expect(watchErrors.some((e) => e.code === 'READ_ONLY')).toBe(true);
+    expect(engine.get('t1')?.fields['title']).toBe('first');
+    // Next commit still delivers normally because `READ_ONLY` is NOT a fatal handle error!
+    engine.create('Task', { title: 'second', done: false }, 't2');
+    engine.watches.flushSync();
+    expect(heardCalls).toHaveLength(2);
+    expect(heardCalls[1]).toEqual({ count: 2, commit: handle.database.lastCommit() });
+
+    // 4. Calling `engine.admin.close()` inside `engine.read()` throws `READ_ONLY` and does NOT tear down
+    //    the WatchPump or closure watches.
+    expect(() =>
+      engine.read(() => {
+        engine.admin.close();
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'READ_ONLY' }));
+    engine.create('Task', { title: 'third', done: false }, 't3');
+    engine.watches.flushSync();
+    expect(heardCalls).toHaveLength(3);
+    expect(heardCalls[2]!.count).toBe(3);
+
+    cw.stop();
+  });
 });
