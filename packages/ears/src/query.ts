@@ -113,6 +113,7 @@ export interface FieldPredicate {
 export type WhereInput =
   | string
   | number
+  | bigint
   | boolean
   | null
   | Uint8Array
@@ -344,7 +345,10 @@ function normalizeQueryValue(
     throw new EarsError('INVALID_ARGUMENT', 'Query value cannot be undefined');
   }
   if (typeof value === 'bigint') {
-    throw new EarsError('INVALID_ARGUMENT', 'BigInt values are not supported in query filters or cursors');
+    if (value < -9223372036854775808n || value > 9223372036854775807n) {
+      throw new EarsError('INVALID_ARGUMENT', 'BigInt query value is outside signed 64-bit integer range');
+    }
+    return value;
   }
   if (typeof value === 'symbol' || typeof value === 'function') {
     throw new EarsError('INVALID_ARGUMENT', `Unsupported query value type '${typeof value}'`);

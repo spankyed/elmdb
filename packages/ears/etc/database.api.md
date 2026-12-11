@@ -1029,6 +1029,6 @@ export interface WatchRowsOptions extends WatchOptions {
 export { WatchTick }
 
 // @public
-export type WhereInput = string | number | boolean | null | Uint8Array | Date | FieldPredicate;
+export type WhereInput = string | number | bigint | boolean | null | Uint8Array | Date | FieldPredicate;
 
 ```

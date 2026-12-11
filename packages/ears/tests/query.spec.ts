@@ -398,8 +398,9 @@ describe('@elmdb/ears algebraic QueryBuilder', () => {
     const lastStep = hopSteps[hopSteps.length - 1];
     expect(lastStep).toEqual({ kind: 'orderSlice', by: 'id', dir: 'asc', limit: 2 });
 
-    // P1-14: normalizeQueryValue rejects NaN, Infinity, -Infinity, and BigInt cleanly with INVALID_ARGUMENT!
-    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, BigInt(42)]) {
+    // P1-14 / Stage 1C: normalizeQueryValue rejects NaN, Infinity, -Infinity, and out-of-range BigInt with INVALID_ARGUMENT,
+    // while accepting signed 64-bit BigInt literals cleanly.
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 1n << 63n, -(1n << 63n) - 1n]) {
       expect(() => engine.query.of('Doc').where('score', bad as unknown as number)).toThrowError(
         expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
       );
@@ -410,6 +411,7 @@ describe('@elmdb/ears algebraic QueryBuilder', () => {
         expect.objectContaining({ code: 'INVALID_ARGUMENT' }),
       );
     }
+    expect(() => engine.query.of('Doc').where('score', 9007199254740993n)).not.toThrow();
 
     // P2-9: query.watch() supports optional `fields` projection on both initial and live updates!
     const projectedDeliveries: Array<Array<Record<string, unknown>>> = [];
@@ -515,5 +517,35 @@ describe('@elmdb/ears algebraic QueryBuilder', () => {
       .where('title', reparentedBytes as unknown as string)
       .toSpec();
     expect(dagSpec.steps).toHaveLength(3);
+  });
+
+  it('Stage 1C: supports exact 64-bit bigint literals in WhereInput and live int64 queries', () => {
+    const bigSchema: Schema = {
+      types: {
+        Event: {
+          fields: {
+            seq64: { type: 'int64' },
+            label: { type: 'string' },
+          },
+          indexes: {
+            bySeq64: { kind: 'value', fields: ['seq64'] },
+          },
+        },
+      },
+      relations: {},
+    };
+    const handle = temps.open({ schema: bigSchema });
+    const engine = createEarsEngine({ database: handle.database });
+    const bigA = 9007199254740993n; // 2^53 + 1 (not exactly representable as JS number)
+    const bigB = 9007199254740995n; // 2^53 + 3
+    engine.create('Event', { seq64: bigA, label: 'a' }, 'e1');
+    engine.create('Event', { seq64: bigB, label: 'b' }, 'e2');
+
+    const exact = engine.query.of('Event').where('seq64', bigA).all();
+    expect(exact.map((r) => r.id)).toEqual(['e1']);
+    expect(exact[0]?.fields['seq64']).toBe(bigA);
+
+    const ranged = engine.query.of('Event').where('seq64', { gt: bigA }).all();
+    expect(ranged.map((r) => r.id)).toEqual(['e2']);
   });
 });

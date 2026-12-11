@@ -108,13 +108,12 @@ export class EarsError extends Error {
 
 /**
  * Returns `true` when `code` indicates that the underlying database handle can no longer serve
- * background work (`CLOSED`, `READ_ONLY`, `PANICKED`, `POISONED`, `CORRUPTED`, `DURABILITY_FAILED`).
+ * background work (`CLOSED`, `PANICKED`, `POISONED`, `CORRUPTED`, `DURABILITY_FAILED`).
  * Shared across `WatchPump` and `autoMaintain` so fatal errors always fail-stop cleanly.
  */
 export function isFatalHandleError(code: EarsErrorCode): boolean {
   return (
     code === 'CLOSED'
-    || code === 'READ_ONLY'
     || code === 'PANICKED'
     || code === 'POISONED'
     || code === 'CORRUPTED'

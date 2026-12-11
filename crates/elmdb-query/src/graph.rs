@@ -480,9 +480,10 @@ pub enum CsrSourceKey {
     Nodes { include_trashed: bool, nodes: Vec<EntityKey> },
 }
 
-/// Full structural + snapshot key for [`CsrCache`] (exact equality, zero hash-only collisions).
+/// Full structural + snapshot key for [`CsrCache`] (exact equality, isolated by [`LockScopeId`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CsrCacheKey {
+    pub scope: LockScopeId,
     pub schema_epoch: u64,
     pub commit_seq: u64,
     pub txnid: u64,
@@ -497,14 +498,14 @@ const DEFAULT_CSR_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 struct CsrCacheInner {
     max_entries: usize,
     max_bytes: usize,
-    version: (u64, u64, u64),
+    scope_versions: FxHashMap<LockScopeId, (u64, u64, u64)>,
     total_bytes: usize,
     /// LRU-ordered entries (back = most recently used); avoids storing `CsrCacheKey` twice.
     entries: Vec<(CsrCacheKey, Arc<CsrGraph>, usize)>,
 }
 
 /// Thread-safe, memory-bounded immutable `Arc<CsrGraph>` cache keyed by committed MVCC snapshot
-/// `(schema_epoch, commit_seq, txnid)`. Automatically clears whenever the snapshot advances.
+/// `(scope, schema_epoch, commit_seq, txnid)`. Automatically evicts stale snapshots per scope.
 pub struct CsrCache {
     inner: MetaLock<CsrCacheInner>,
 }
@@ -523,7 +524,7 @@ impl CsrCache {
                 CsrCacheInner {
                     max_entries: max_entries.max(1),
                     max_bytes,
-                    version: (0, 0, 0),
+                    scope_versions: FxHashMap::default(),
                     total_bytes: 0,
                     entries: Vec::new(),
                 },
@@ -531,18 +532,36 @@ impl CsrCache {
         }
     }
 
-    fn get_matching(&self, ver: (u64, u64, u64), matches_key: impl Fn(&CsrCacheKey) -> bool) -> Option<Arc<CsrGraph>> {
+    fn evict_stale_for_scope(guard: &mut CsrCacheInner, scope: LockScopeId) {
+        let mut evicted_bytes = 0usize;
+        guard.entries.retain(|(k, _, b)| {
+            if k.scope == scope {
+                evicted_bytes = evicted_bytes.saturating_add(*b);
+                false
+            } else {
+                true
+            }
+        });
+        guard.total_bytes = guard.total_bytes.saturating_sub(evicted_bytes);
+    }
+
+    fn get_matching(
+        &self,
+        scope: LockScopeId,
+        ver: (u64, u64, u64),
+        matches_key: impl Fn(&CsrCacheKey) -> bool,
+    ) -> Option<Arc<CsrGraph>> {
         let mut guard = self.inner.lock();
-        if ver > guard.version {
-            guard.entries.clear();
-            guard.total_bytes = 0;
-            guard.version = ver;
+        let current = guard.scope_versions.get(&scope).copied().unwrap_or((0, 0, 0));
+        if ver > current {
+            Self::evict_stale_for_scope(&mut guard, scope);
+            guard.scope_versions.insert(scope, ver);
             return None;
         }
-        if ver != guard.version {
+        if ver != current {
             return None;
         }
-        if let Some(pos) = guard.entries.iter().position(|(k, _, _)| matches_key(k)) {
+        if let Some(pos) = guard.entries.iter().position(|(k, _, _)| k.scope == scope && matches_key(k)) {
             let entry = guard.entries.remove(pos);
             let arc = Arc::clone(&entry.1);
             guard.entries.push(entry);
@@ -552,13 +571,14 @@ impl CsrCache {
     }
 
     pub fn get(&self, key: &CsrCacheKey) -> Option<Arc<CsrGraph>> {
-        self.get_matching((key.schema_epoch, key.commit_seq, key.txnid), |k| k == key)
+        self.get_matching(key.scope, (key.schema_epoch, key.commit_seq, key.txnid), |k| k == key)
     }
 
     /// Borrowed-slice lookup for `CsrSourceKey::Nodes` so cache hits allocate zero `Vec`s.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn get_by_nodes(
         &self,
+        scope: LockScopeId,
         schema_epoch: u64,
         commit_seq: u64,
         txnid: u64,
@@ -567,7 +587,7 @@ impl CsrCache {
         rel_kinds: &[RelKindId],
         weighted: bool,
     ) -> Option<Arc<CsrGraph>> {
-        self.get_matching((schema_epoch, commit_seq, txnid), |k| {
+        self.get_matching(scope, (schema_epoch, commit_seq, txnid), |k| {
             k.weighted == weighted
                 && k.rel_kinds.as_slice() == rel_kinds
                 && matches!(
@@ -585,13 +605,13 @@ impl CsrCache {
             return;
         }
         let ver = (key.schema_epoch, key.commit_seq, key.txnid);
-        if ver < guard.version {
+        let current = guard.scope_versions.get(&key.scope).copied().unwrap_or((0, 0, 0));
+        if ver < current {
             return;
         }
-        if ver > guard.version {
-            guard.entries.clear();
-            guard.total_bytes = 0;
-            guard.version = ver;
+        if ver > current {
+            Self::evict_stale_for_scope(&mut guard, key.scope);
+            guard.scope_versions.insert(key.scope, ver);
         }
         if let Some(pos) = guard.entries.iter().position(|(k, _, _)| k == &key) {
             let (_, _, old_bytes) = guard.entries.remove(pos);
@@ -611,6 +631,7 @@ impl CsrCache {
     pub fn clear(&self) {
         let mut guard = self.inner.lock();
         guard.entries.clear();
+        guard.scope_versions.clear();
         guard.total_bytes = 0;
     }
 }
@@ -1873,6 +1894,7 @@ mod phase2_graph_tests {
 
     fn cache_key(ver: (u64, u64, u64), tid: u16) -> CsrCacheKey {
         CsrCacheKey {
+            scope: LockScopeId::DEFAULT,
             schema_epoch: ver.0,
             commit_seq: ver.1,
             txnid: ver.2,
@@ -3135,22 +3157,103 @@ mod phase2_graph_tests {
         // 8. `adamic_adar_similar_with_sink` honors entry `check_cancel` even on missing/trashed seed.
         let cancelled = AtomicBool::new(true);
         let cancel_opts = GraphBuildOpts { cancel: Some(&cancelled), ..GraphBuildOpts::default() };
+        let fuse_err = adamic_adar_similar_tracked(
+            &ro,
+            &dbs,
+            SimilarityCandidates::Any,
+            &[RelKindId(1)],
+            EdgeDir::Out,
+            EntityKey(9999),
+            2,
+            &cancel_opts,
+            &mut |_, _| {},
+            &mut |_| {},
+        )
+        .unwrap_err()
+        .code;
+        assert_eq!(fuse_err, ErrorCode::Cancelled);
+    }
+
+    #[test]
+    fn stage1c_csr_cache_isolates_scopes_evicts_per_scope_and_resets_versions_on_clear() {
+        let cache = CsrCache::new(16, 1024 * 1024);
+        let scope_a = LockScopeId::fresh();
+        let scope_b = LockScopeId::fresh();
+        let g_a = Arc::new(CsrGraph { keys: vec![EntityKey(1)], offsets: vec![0, 0], targets: vec![], weights: None });
+        let g_b = Arc::new(CsrGraph {
+            keys: vec![EntityKey(2), EntityKey(3)],
+            offsets: vec![0, 0, 0],
+            targets: vec![],
+            weights: None,
+        });
+        let bytes_a = g_a.heap_bytes();
+        let bytes_b = g_b.heap_bytes();
+        let ka_v2 = CsrCacheKey {
+            scope: scope_a,
+            schema_epoch: 1,
+            commit_seq: 2,
+            txnid: 2,
+            source: CsrSourceKey::Nodes { include_trashed: false, nodes: vec![EntityKey(1)] },
+            rel_kinds: vec![RelKindId(1)],
+            weighted: false,
+        };
+        let kb_v1 = CsrCacheKey {
+            scope: scope_b,
+            schema_epoch: 1,
+            commit_seq: 1,
+            txnid: 1,
+            source: CsrSourceKey::Nodes { include_trashed: false, nodes: vec![EntityKey(1)] },
+            rel_kinds: vec![RelKindId(1)],
+            weighted: false,
+        };
+        cache.put(ka_v2.clone(), Arc::clone(&g_a));
+        cache.put(kb_v1.clone(), Arc::clone(&g_b));
+        // Lookup by scope A vs scope B returns the exact graph for that scope (never cross-DB!).
+        assert_eq!(cache.get(&ka_v2).unwrap().keys, vec![EntityKey(1)]);
+        assert_eq!(cache.get(&kb_v1).unwrap().keys, vec![EntityKey(2), EntityKey(3)]);
         assert_eq!(
-            adamic_adar_similar_tracked(
-                &ro,
-                &dbs,
-                SimilarityCandidates::Any,
-                &[RelKindId(1)],
-                EdgeDir::Out,
-                EntityKey(9999),
-                2,
-                &cancel_opts,
-                &mut |_, _| {},
-                &mut |_| {},
-            )
-            .unwrap_err()
-            .code,
-            ErrorCode::Cancelled
+            cache.get_by_nodes(scope_a, 1, 2, 2, false, &[EntityKey(1)], &[RelKindId(1)], false).unwrap().keys,
+            vec![EntityKey(1)]
         );
+        assert_eq!(
+            cache.get_by_nodes(scope_b, 1, 1, 1, false, &[EntityKey(1)], &[RelKindId(1)], false).unwrap().keys,
+            vec![EntityKey(2), EntityKey(3)]
+        );
+        // Same `(epoch, seq, txnid)` on scope A must NOT match scope B's entry.
+        let ka_v1 = CsrCacheKey { commit_seq: 1, txnid: 1, ..ka_v2.clone() };
+        assert!(cache.get(&ka_v1).is_none());
+        // Same-version cross-scope `get_by_nodes` (both at `(1, 1, 1)`) must return each scope's own graph!
+        let same_ver_cache = CsrCache::new(16, 1024 * 1024);
+        same_ver_cache.put(ka_v1.clone(), Arc::clone(&g_a));
+        same_ver_cache.put(kb_v1.clone(), Arc::clone(&g_b));
+        assert_eq!(
+            same_ver_cache.get_by_nodes(scope_a, 1, 1, 1, false, &[EntityKey(1)], &[RelKindId(1)], false).unwrap().keys,
+            vec![EntityKey(1)]
+        );
+        assert_eq!(
+            same_ver_cache.get_by_nodes(scope_b, 1, 1, 1, false, &[EntityKey(1)], &[RelKindId(1)], false).unwrap().keys,
+            vec![EntityKey(2), EntityKey(3)]
+        );
+
+        // Advancing scope A evicts ONLY scope A's bytes/entries while keeping scope B's entry intact.
+        let ka_v3 = CsrCacheKey { commit_seq: 3, txnid: 3, ..ka_v2.clone() };
+        assert!(cache.get(&ka_v3).is_none());
+        assert_eq!(cache.inner.lock().total_bytes, bytes_b);
+        assert_eq!(cache.get(&kb_v1).unwrap().keys, vec![EntityKey(2), EntityKey(3)]);
+
+        // Stale `put` on scope A is ignored; newer `put` on scope A evicts older scope A only.
+        cache.put(ka_v2.clone(), Arc::clone(&g_a));
+        assert!(cache.get(&ka_v2).is_none());
+        cache.put(ka_v3.clone(), Arc::clone(&g_a));
+        let ka_v4 = CsrCacheKey { commit_seq: 4, txnid: 4, ..ka_v2.clone() };
+        cache.put(ka_v4.clone(), Arc::clone(&g_a));
+        assert_eq!(cache.inner.lock().total_bytes, bytes_a + bytes_b);
+        assert_eq!(cache.get(&kb_v1).unwrap().keys, vec![EntityKey(2), EntityKey(3)]);
+
+        // `clear()` clears `scope_versions`, allowing a lowered version after replacement.
+        cache.clear();
+        assert_eq!(cache.inner.lock().total_bytes, 0);
+        cache.put(ka_v1.clone(), Arc::clone(&g_a));
+        assert_eq!(cache.get(&ka_v1).unwrap().keys, vec![EntityKey(1)]);
     }
 }
