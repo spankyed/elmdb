@@ -13,27 +13,61 @@ import type { AfterClock, CrossProcessWakeSource, EarsClock } from '../watch.ts'
 export const DATABASE_FORMAT = 'elmdb/2';
 
 /**
+ * Non-writing OS directory wake source used ONLY for `readOnly: true` handles (where hardwood
+ * writes zero session files so `onFoundElsewhere` is unavailable).
+ */
+function createReadOnlyFsWake(dir: string): CrossProcessWakeSource {
+  return {
+    subscribe(onWake: () => void): () => void {
+      let closed = false;
+      let watcher: fs.FSWatcher | undefined;
+      const pollTimer = setInterval(() => {
+        if (!closed) onWake();
+      }, 250);
+      pollTimer.unref?.();
+      try {
+        watcher = fs.watch(dir, { persistent: false }, () => {
+          if (!closed) onWake();
+        });
+        watcher.on('error', () => {});
+      } catch {
+        // Fallback poll continues seamlessly.
+      }
+      return () => {
+        closed = true;
+        clearInterval(pollTimer);
+        if (watcher !== undefined) {
+          try {
+            watcher.close();
+          } catch {
+            // Ignore close errors.
+          }
+          watcher = undefined;
+        }
+      };
+    },
+  };
+}
+
+/**
  * Built-in native cross-process wake source backed by hardwood's `Db::on_found_elsewhere`
  * (`Database.registerFoundElsewhere`), delivering instant cross-process wakeups without
  * `fs.watch` or periodic `setInterval` polling. Lazily attached ONLY while watches are active
- * and torn down immediately on last unregister / `close()`. No-op on `readOnly` handles (which
- * write zero session files).
+ * and torn down immediately on last unregister / `close()`. Falls back to non-writing directory
+ * watch on `readOnly: true` handles (which write zero session files).
  */
-function createNativeCrossProcessWake(database: EarsDatabase): CrossProcessWakeSource | undefined {
+function createNativeCrossProcessWake(database: EarsDatabase): CrossProcessWakeSource {
   if (database.readOnly) {
-    return undefined;
+    return createReadOnlyFsWake(database.path);
   }
   return {
     subscribe(onWake: () => void): () => void {
       let active = true;
-      let subId: number;
-      try {
-        subId = database.registerFoundElsewhere(() => {
-          if (active) onWake();
-        });
-      } catch {
-        return () => {};
-      }
+      // Let transient registration errors (e.g. inside `engine.read()`) propagate to
+      // `WatchPump.#ensureWakeSubscribed` so subscription retries once outside the read scope.
+      const subId = database.registerFoundElsewhere(() => {
+        if (active) onWake();
+      });
       return () => {
         if (!active) return;
         active = false;

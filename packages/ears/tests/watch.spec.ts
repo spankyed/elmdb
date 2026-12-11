@@ -1639,6 +1639,16 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
     expect(absentReadCalls).toBe(2);
     expect(absentValues).toEqual([null, 'born']);
 
+    // Calling `caughtUp()` inside an active `transact()` must NOT deadlock (Critical #1).
+    let caughtUpDuringTxn: Promise<void> | undefined;
+    engine.transact(() => {
+      engine.create('Other', { name: 'inside-txn' }, 'o-txn');
+      caughtUpDuringTxn = wExisting.caughtUp({ soon: true });
+    });
+    clock.advance(10);
+    await caughtUpDuringTxn;
+    expect(readCalls).toBe(2);
+
     wExisting.stop();
     wAbsent.stop();
 

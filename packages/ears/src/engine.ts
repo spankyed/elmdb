@@ -312,12 +312,20 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     });
   };
 
-  const checkTrackedChanged = (entry: ClosureWatchEntry): boolean => {
-    if (!entry.hasTracked) return true;
+  /**
+   * Returns the pre-check head commit sequence when `entry`'s tracked read ranges are confirmed
+   * unchanged through that sequence, or `null` if the watch must re-run (or cannot be checked
+   * safely, e.g. while inside a write transaction).
+   */
+  const checkTrackedCleanHead = (entry: ClosureWatchEntry): number | null => {
+    if (!entry.hasTracked || isInWriteTxn()) return null;
     try {
-      return db.trackedWatchChanged(entry.watchId);
+      // Capture `headBefore` BEFORE checking ranges so a concurrent cross-process commit landing
+      // after `trackedWatchChanged` can never be marked as already observed.
+      const headBefore = db.lastCommit();
+      return db.trackedWatchChanged(entry.watchId) ? null : headBefore;
     } catch {
-      return true;
+      return null;
     }
   };
 
@@ -325,15 +333,14 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
     if (closureWatchesClosed || closureWatches.size === 0) return;
     for (const entry of closureWatches) {
       if (entry.stopped) continue;
-      if (entry.hasTracked && !entry.dirty && !entry.running && !checkTrackedChanged(entry)) {
-        try {
-          entry.lastCommit = db.lastCommit();
-        } catch {
-          // Ignore if closed.
+      if (entry.hasTracked && !entry.dirty && !entry.running) {
+        const cleanHead = checkTrackedCleanHead(entry);
+        if (cleanHead !== null) {
+          entry.lastCommit = cleanHead;
+          const pending = entry.waiters.splice(0);
+          for (const resolve of pending) resolve();
+          continue;
         }
-        const pending = entry.waiters.splice(0);
-        for (const resolve of pending) resolve();
-        continue;
       }
       entry.dirty = true;
       if (!entry.running) {
@@ -1353,13 +1360,10 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
             scheduleClosureWatch(entry, 1);
             return;
           }
-          if (entry.hasTracked && !checkTrackedChanged(entry)) {
+          const cleanHead = checkTrackedCleanHead(entry);
+          if (cleanHead !== null) {
             entry.dirty = false;
-            try {
-              entry.lastCommit = db.lastCommit();
-            } catch {
-              // Ignore if closed.
-            }
+            entry.lastCommit = cleanHead;
             const skippedWaiters = entry.waiters.splice(0);
             for (const resolve of skippedWaiters) resolve();
             pump.notifyClosureSettled();
@@ -1442,12 +1446,15 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
             // If closed, resolve cleanly.
             return Promise.resolve();
           }
-          if (!entry.dirty && !entry.running && entry.lastCommit >= head) {
+          if (!entry.dirty && !entry.running && entry.lastCommit === head) {
             return Promise.resolve();
           }
-          if (!entry.dirty && !entry.running && entry.hasTracked && !checkTrackedChanged(entry)) {
-            entry.lastCommit = head;
-            return Promise.resolve();
+          if (!entry.dirty && !entry.running && !isInWriteTxn()) {
+            const cleanHead = checkTrackedCleanHead(entry);
+            if (cleanHead !== null && cleanHead === head) {
+              entry.lastCommit = cleanHead;
+              return Promise.resolve();
+            }
           }
           if (!entry.running) {
             if (opts?.soon) {

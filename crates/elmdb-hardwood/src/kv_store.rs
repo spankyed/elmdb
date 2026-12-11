@@ -2428,8 +2428,19 @@ impl HardwoodKvStore {
         res
     }
 
+    fn ensure_not_in_actor_write(&self) -> Result<(), HardwoodError> {
+        if self.is_in_actor_write() {
+            return Err(HardwoodError::InvalidArgument(
+                "cannot invoke store command on a thread holding an active write transaction on the same database"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn committed(&self) -> Result<Seq, HardwoodError> {
         self.ensure_not_in_actor_read()?;
+        self.ensure_not_in_actor_write()?;
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::Committed { reply: tx }).map_err(|_| HardwoodError::Closed)?;
         rx.recv().map_err(|_| HardwoodError::Closed)?
@@ -2645,6 +2656,7 @@ impl HardwoodKvStore {
 
     pub fn changes(&self, after: Seq) -> Result<Option<Vec<(Seq, Ranges)>>, HardwoodError> {
         self.ensure_not_in_actor_read()?;
+        self.ensure_not_in_actor_write()?;
         let (tx, rx) = oneshot();
         self.actor.cmd_queue.send(ActorCmd::Changes { after, reply: tx }).map_err(|_| HardwoodError::Closed)?;
         rx.recv().map_err(|_| HardwoodError::Closed)?
@@ -2787,22 +2799,13 @@ impl HardwoodKvStore {
         E: From<StorageError>,
         F: for<'a> FnOnce(&HardwoodDirectReadTxn<'a>) -> Result<R, E>,
     {
-        if self.actor.closed.load(Ordering::Acquire) {
-            return Err(E::from(StorageError::Closed));
-        }
-        // P0.5: refuse same-thread `with_read()` while holding an active write transaction on this
-        // database (prevents both actor self-deadlock on foreign threads and stale pre-commit reads
-        // on the owner thread).
-        if self.is_in_actor_write() {
-            return Err(E::from(StorageError::InvalidArgument(
-                "cannot begin read snapshot on a thread holding an active write transaction on the same database"
-                    .to_owned(),
-            )));
-        }
         // Two-case reader policy (C2): ONLY the owner thread caches a direct `hardwood::Db`
         // handle in TLS (0 actor hops); every other thread routes through the actor thread so
         // foreign worker threads never leak `hardwood::Db` handles, mmaps, or `own-*` files.
         if std::thread::current().id() != self.actor.owner_thread {
+            if self.actor.closed.load(Ordering::Acquire) {
+                return Err(E::from(StorageError::Closed));
+            }
             let ro = self.begin_read_with_kept(kept).map_err(E::from)?;
             let txn = HardwoodDirectReadTxn::Actor(ro);
             let res = f(&txn);
@@ -2903,26 +2906,26 @@ impl HardwoodKvStore {
         }
     }
 
-    /// Returns `true` iff any key or catalog range in `ranges` may have changed since `since`,
-    /// checking hardwood's in-memory `Db::changes(since)` journal first (0 disk reads) and
-    /// falling back to `Snap::changed_since` / `Snap::names_changed_since` when `since` fell
-    /// behind the journal.
-    pub fn ranges_changed_since(&self, ranges: &Ranges, since: Seq) -> Result<bool, StorageError> {
+    /// Checks whether any key or catalog range in `ranges` may have changed since `since`,
+    /// returning `(changed, checked_through)`.
+    ///
+    /// - On `read_only` handles (`hardwood::ReadOnly` has no commit journal and pins `seq()` until
+    ///   refreshed), fails strictly safe with `(true, since)`.
+    /// - Fast path (1 actor hop, 0 disk reads): queries hardwood's in-memory `Db::changes(since)`
+    ///   journal; when unchanged, `checked_through` is the newest commit verified clean.
+    /// - Fallback when `since` fell behind the journal: checks B-tree node stamps via `with_read`.
+    pub fn ranges_changed_since(&self, ranges: &Ranges, since: Seq) -> Result<(bool, Seq), StorageError> {
         if self.actor.read_only {
-            return Ok(self.committed().map_err(StorageError::from)? != since);
+            return Ok((true, since));
         }
         if let Some(commits) = self.changes(since).map_err(StorageError::from)? {
-            return Ok(commits.iter().any(|(_, delta)| delta.meets(ranges)));
-        }
-        const MAX_RETRIES: usize = 8;
-        for attempt in 0..=MAX_RETRIES {
-            match self.with_read(|ro| ro.ranges_changed_since(ranges, since)) {
-                Ok(changed) => return Ok(changed),
-                Err(StorageError::SnapshotExpired(_)) if attempt < MAX_RETRIES => continue,
-                Err(err) => return Err(err),
+            if commits.iter().any(|(_, delta)| delta.meets(ranges)) {
+                return Ok((true, since));
             }
+            let through = commits.last().map_or(since, |(s, _)| *s);
+            return Ok((false, through));
         }
-        unreachable!("loop terminates on final attempt")
+        self.with_read(|ro| Ok((ro.ranges_changed_since(ranges, since)?, crate::layout::u64_to_seq(ro.txnid()))))
     }
 }
 
@@ -3844,33 +3847,27 @@ impl KvStore for HardwoodKvStore {
         let mut out = Vec::with_capacity(commits.len());
         for (seq, ranges) in commits {
             let mut has_broad_change = false;
-            // `Done::Create` emits a point catalog name alongside exact point keys in `of_trees()`,
-            // whereas `Done::Drop`/`Plant`/`Rename`/`Swap` emit `(Unbounded, Unbounded)` in `of_trees()`.
-            // Only non-point catalog ranges need to be treated as broad here.
-            for (lo, hi) in ranges.of_catalog() {
-                let is_point = matches!((lo, hi), (Bound::Included(a), Bound::Included(b)) if a == b);
-                if !is_point {
+            let mut point_keys = Vec::new();
+            for (tree, tree_ranges) in ranges.of_trees() {
+                // Skip hardwood internal metadata trees (`\0epochs`, `\0cursors`, etc.).
+                if tree.first() == Some(&0) {
+                    continue;
+                }
+                let Ok(tree_str) = std::str::from_utf8(tree) else {
                     has_broad_change = true;
+                    point_keys.clear();
+                    break;
+                };
+                if tree_str == "embeddings" {
+                    has_broad_change = true;
+                    point_keys.clear();
                     break;
                 }
-            }
-            let mut point_keys = Vec::new();
-            if !has_broad_change {
-                for (tree, tree_ranges) in ranges.of_trees() {
-                    let Ok(tree_str) = std::str::from_utf8(tree) else {
-                        continue;
-                    };
-                    if tree_str == "embeddings" {
-                        has_broad_change = true;
-                        point_keys.clear();
-                        break;
-                    }
-                    if !matches!(tree_str, "meta" | "entities" | "adj") {
-                        continue;
-                    }
-                    for (lo, hi) in tree_ranges {
-                        match (lo, hi) {
-                            (Bound::Included(a), Bound::Included(b)) if a == b => {
+                let track_points = matches!(tree_str, "meta" | "entities" | "adj");
+                for (lo, hi) in tree_ranges {
+                    match (lo, hi) {
+                        (Bound::Included(a), Bound::Included(b)) if a == b => {
+                            if track_points {
                                 if point_keys.len() >= POINT_KEY_CAP {
                                     has_broad_change = true;
                                     point_keys.clear();
@@ -3878,16 +3875,18 @@ impl KvStore for HardwoodKvStore {
                                 }
                                 point_keys.push((tree_str.to_owned(), a.clone()));
                             }
-                            _ => {
-                                has_broad_change = true;
-                                point_keys.clear();
-                                break;
-                            }
+                        }
+                        // Any non-point range (`Drop`, `Plant`, `Rename`, `Swap`, `DeleteRange`)
+                        // on ANY user/system tree fails safe as a broad change.
+                        _ => {
+                            has_broad_change = true;
+                            point_keys.clear();
+                            break;
                         }
                     }
-                    if has_broad_change {
-                        break;
-                    }
+                }
+                if has_broad_change {
+                    break;
                 }
             }
             // Skip pure internal hardwood bookkeeping commits (`\0epochs` only) and non-data
@@ -4887,7 +4886,7 @@ mod queue_unit_tests {
             .unwrap();
         assert_eq!(v1.as_deref(), Some(b"e1".as_slice()));
         let ranges = ranges_opt.expect("owner thread RW handle returns Some(Ranges)");
-        assert!(!store.ranges_changed_since(&ranges, seq1).unwrap());
+        assert_eq!(store.ranges_changed_since(&ranges, seq1).unwrap(), (false, seq1));
 
         // Write to an unrelated tree (`adj`): journal fast-path AND both `Snap`/`Actor` fallbacks return false!
         let seq_u64_1 = crate::layout::seq_to_u64(seq1);
@@ -4896,7 +4895,9 @@ mod queue_unit_tests {
             w.put(h_adj, b"\x05\x00\x09", b"").unwrap();
             w.commit().unwrap();
         }
-        assert!(!store.ranges_changed_since(&ranges, seq1).unwrap());
+        let (changed_adj, through_adj) = store.ranges_changed_since(&ranges, seq1).unwrap();
+        assert!(!changed_adj);
+        assert!(through_adj > seq1, "unchanged check must advance checked_through past seq1");
         // Exercise direct `Snap` fallback AND off-thread `Actor` fallback (`RoCmd::RangesChangedSince`)!
         assert!(!store.with_read(|ro| ro.ranges_changed_since(&ranges, seq1)).unwrap());
         let store_bg = std::sync::Arc::clone(&store);
@@ -4915,7 +4916,7 @@ mod queue_unit_tests {
             w.put(h_ent, &2u64.to_ne_bytes(), b"e2-updated").unwrap();
             w.commit().unwrap();
         }
-        assert!(!store.ranges_changed_since(&ranges, seq1).unwrap());
+        assert!(!store.ranges_changed_since(&ranges, seq1).unwrap().0);
         let jc = store.journal_changes_since(before_e2).unwrap().expect("journal available");
         assert_eq!(jc.len(), 1);
         assert!(!jc[0].has_broad_change);
@@ -4929,7 +4930,7 @@ mod queue_unit_tests {
             w.put(h_ent, &1u64.to_ne_bytes(), b"e1-updated").unwrap();
             w.commit().unwrap();
         }
-        assert!(store.ranges_changed_since(&ranges, seq1).unwrap());
+        assert!(store.ranges_changed_since(&ranges, seq1).unwrap().0);
         assert!(store.with_read(|ro| ro.ranges_changed_since(&ranges, seq1)).unwrap());
 
         // Absent-key read tracked -> inserting that key triggers true!
@@ -4945,20 +4946,129 @@ mod queue_unit_tests {
             w.put(h_ent, &99u64.to_ne_bytes(), b"created").unwrap();
             w.commit().unwrap();
         }
-        assert!(store.ranges_changed_since(&abs_ranges, seq_abs).unwrap());
+        assert!(store.ranges_changed_since(&abs_ranges, seq_abs).unwrap().0);
 
-        // Embeddings write sets `has_broad_change = true` in `journal_changes_since`.
+        // Embeddings write sets `has_broad_change = true` AND clears buffered point keys in `journal_changes_since`.
         let before_emb = store.last_txnid().unwrap();
         {
             let mut w = store.begin_write().unwrap();
-            w.put(h_emb, b"vec1", b"bytes").unwrap();
             w.put(h_adj, b"\x05\x00\x02", b"").unwrap();
             w.put(h_meta, b"commit_seq", &5u64.to_be_bytes()).unwrap();
+            w.put(h_emb, b"vec1", b"bytes").unwrap();
             w.commit().unwrap();
         }
         let jc_emb = store.journal_changes_since(before_emb).unwrap().unwrap();
         assert_eq!(jc_emb.len(), 1);
         assert!(jc_emb[0].has_broad_change);
+        assert!(jc_emb[0].point_keys.is_empty());
+
+        // `meta` point key is recorded; pure `"blobs"` write without `maintains` is skipped;
+        // pure `"blobs"` write WITH `maintains` is NOT skipped; `drop_subdb` on an index tree
+        // (non-point range outside `meta|entities|adj`) sets `has_broad_change = true`!
+        let before_meta = store.last_txnid().unwrap();
+        let h_blobs = {
+            let mut w = store.begin_write().unwrap();
+            let hb = w.open_subdb("blobs", DbFlags::DEFAULT).unwrap();
+            w.put(h_meta, b"commit_seq", &6u64.to_be_bytes()).unwrap();
+            w.commit().unwrap();
+            hb
+        };
+        let jc_meta = store.journal_changes_since(before_meta).unwrap().unwrap();
+        assert_eq!(jc_meta.len(), 1);
+        assert!(!jc_meta[0].has_broad_change);
+        assert!(jc_meta[0].point_keys.iter().any(|(t, k)| t == "meta" && k.as_slice() == b"commit_seq"));
+
+        let before_blob = store.last_txnid().unwrap();
+        {
+            let mut w = store.begin_write().unwrap();
+            w.put(h_blobs, b"b1", b"v1").unwrap();
+            w.commit().unwrap();
+        }
+        assert!(store.journal_changes_since(before_blob).unwrap().unwrap().is_empty());
+
+        let before_maint = store.last_txnid().unwrap();
+        {
+            let mut w = store.begin_write().unwrap();
+            w.put(h_blobs, b"b2", b"v2").unwrap();
+            w.mark_maintains().unwrap();
+            w.commit().unwrap();
+        }
+        let jc_maint = store.journal_changes_since(before_maint).unwrap().unwrap();
+        assert_eq!(jc_maint.len(), 1);
+        assert!(jc_maint[0].maintains);
+        assert!(!jc_maint[0].has_broad_change);
+
+        {
+            let mut w = store.begin_write().unwrap();
+            let h_idx = w.open_subdb("idx/9/0", DbFlags::DEFAULT).unwrap();
+            w.put(h_idx, b"k", b"v").unwrap();
+            w.commit().unwrap();
+        }
+        let before_drop = store.last_txnid().unwrap();
+        {
+            let mut w = store.begin_write().unwrap();
+            w.put(h_meta, b"commit_seq", &9u64.to_be_bytes()).unwrap();
+            assert!(w.drop_subdb("idx/9/0").unwrap());
+            w.commit().unwrap();
+        }
+        let jc_drop = store.journal_changes_since(before_drop).unwrap().unwrap();
+        assert_eq!(jc_drop.len(), 1);
+        assert!(jc_drop[0].has_broad_change);
+        assert!(jc_drop[0].point_keys.is_empty());
+
+        // Exact `POINT_KEY_CAP = 256` boundary in `journal_changes_since`: 256 stays non-broad, 257 trips broad.
+        let before_256 = store.last_txnid().unwrap();
+        {
+            let mut w = store.begin_write().unwrap();
+            for i in 0..256u32 {
+                w.put(h_adj, &i.to_be_bytes(), b"").unwrap();
+            }
+            w.commit().unwrap();
+        }
+        let jc_256 = store.journal_changes_since(before_256).unwrap().unwrap();
+        assert_eq!(jc_256.len(), 1);
+        assert!(!jc_256[0].has_broad_change);
+        assert_eq!(jc_256[0].point_keys.len(), 256);
+
+        let before_257 = store.last_txnid().unwrap();
+        {
+            let mut w = store.begin_write().unwrap();
+            for i in 0..257u32 {
+                w.put(h_adj, &i.to_be_bytes(), b"").unwrap();
+            }
+            w.commit().unwrap();
+        }
+        let jc_257 = store.journal_changes_since(before_257).unwrap().unwrap();
+        assert_eq!(jc_257.len(), 1);
+        assert!(jc_257[0].has_broad_change);
+        assert!(jc_257[0].point_keys.is_empty());
+
+        // Absent-tree catalog check (`of_catalog()` without `of_trees()`): probing non-existent `"idx/future/0"`
+        // via `open_subdb_ro` tracks its catalog entry; creating it flips `ro.ranges_changed_since` to `true`!
+        let (absent_tree, seq_absent_tree, absent_tree_ranges) =
+            store.with_read_tracked(|ro| ro.open_subdb_ro("idx/future/0", DbFlags::DEFAULT)).unwrap();
+        assert!(absent_tree.is_none());
+        let absent_tree_ranges = absent_tree_ranges.unwrap();
+        {
+            let mut w = store.begin_write().unwrap();
+            let hf = w.open_subdb("idx/future/0", DbFlags::DEFAULT).unwrap();
+            w.put(hf, b"k", b"v").unwrap();
+            w.commit().unwrap();
+        }
+        assert!(store.with_read(|ro| ro.ranges_changed_since(&absent_tree_ranges, seq_absent_tree)).unwrap());
+
+        // Active-write re-entrancy guards (Critical #1): `committed()`, `changes()`, and `with_read_tracked`
+        // must fail immediately with `InvalidArgument` (zero self-deadlock) while holding a write txn!
+        {
+            let w = store.begin_write().unwrap();
+            assert!(matches!(store.committed(), Err(HardwoodError::InvalidArgument(_))));
+            assert!(matches!(store.changes(seq1), Err(HardwoodError::InvalidArgument(_))));
+            assert!(matches!(
+                store.with_read_tracked(|_| Ok::<_, StorageError>(())),
+                Err(StorageError::InvalidArgument(_))
+            ));
+            w.abort();
+        }
 
         // Off-thread `with_read_tracked` degrades gracefully to `None`.
         let store_bg2 = std::sync::Arc::clone(&store);
@@ -4974,7 +5084,7 @@ mod queue_unit_tests {
         assert!(bg_ranges.is_none());
 
         // ReadOnly handle: `with_read_tracked` -> None, `journal_changes_since` -> None,
-        // `ranges_changed_since` -> false at current seq, true at older seq.
+        // `ranges_changed_since` ALWAYS fails safe (`true`) because `ReadOnly::seq()` stays pinned!
         store.sync().unwrap();
         let ro_store = HardwoodKvStore::open(dir.path(), true).unwrap();
         let (_, ro_seq, ro_ranges) = ro_store
@@ -4985,9 +5095,11 @@ mod queue_unit_tests {
             .unwrap();
         assert!(ro_ranges.is_none());
         assert!(ro_store.journal_changes_since(0).unwrap().is_none());
-        assert!(!ro_store.ranges_changed_since(&ranges, ro_seq).unwrap());
-        assert!(ro_store.ranges_changed_since(&ranges, seq1).unwrap());
+        assert!(ro_store.ranges_changed_since(&ranges, ro_seq).unwrap().0);
+        assert!(ro_store.ranges_changed_since(&ranges, seq1).unwrap().0);
         ro_store.close();
         store.close();
+        // Closed store refuses `with_read_tracked` with `StorageError::Closed`.
+        assert!(matches!(store.with_read_tracked(|_| Ok::<_, StorageError>(())), Err(StorageError::Closed)));
     }
 }

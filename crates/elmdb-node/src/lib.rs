@@ -3170,6 +3170,7 @@ impl Database {
     #[napi]
     pub fn tracked_watch_changed(&self, watch_id: f64) -> Result<bool, Code> {
         self.health.guarded("Database.trackedWatchChanged", || {
+            self.forbid_inside_read_view("trackedWatchChanged")?;
             let wid = whole("watchId", Some(watch_id), 1.0)?.expect("required");
             self.inner.tracked_watch_changed(wid).map_err(to_js)
         })

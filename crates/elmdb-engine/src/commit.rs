@@ -566,7 +566,7 @@ pub struct TxnCtx<'a, S: KvStore, C: Clock> {
     now_ms: i64,
     /// True once any entity, edge, counter, or external mutation was applied inside this transaction.
     dirty: bool,
-    /// Accumulated deltas for the whole transaction (used for summary + `commit_log`).
+    /// Accumulated deltas for the whole transaction (used for in-process `CommitDeltaSummary`).
     total_deltas: DeltaBatch,
     /// Deltas produced in the current round (delivered to `beforeCommit` hooks on the next round).
     round_deltas: DeltaBatch,
@@ -2196,10 +2196,11 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
     ///   embeddings/broad writes, unrecognized keys, or entities destroyed before their `TypeId`
     ///   can be resolved.
     pub fn read_cross_proc_catchup_snapshot(&self, since_seq: u64) -> Result<CrossProcCatchupSnapshot> {
-        let (schema, tip_maint, tip_seq) = self.with_read_pinned(|ro, schema| {
+        let (schema, tip_maint, tip_seq, tip_rep_epoch) = self.with_read_pinned(|ro, schema| {
             let tip_maint = read_maint_seq(ro, &self.dbs)?;
             let tip_seq = read_commit_seq(ro, &self.dbs)?;
-            Ok((Arc::clone(schema), tip_maint, tip_seq))
+            let tip_rep_epoch = ro.get(self.dbs.meta, b"replacement_epoch")?.map(|b| b.into_owned());
+            Ok((Arc::clone(schema), tip_maint, tip_seq, tip_rep_epoch))
         })?;
         if tip_seq <= since_seq {
             return Ok((schema, tip_maint, tip_seq, Some(Vec::new())));
@@ -2252,22 +2253,21 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                             touched_entities.insert(ek);
                             known_type_entities.insert(ek);
                         }
-                        Some(TAG_ADJ_OUT | TAG_ADJ_IN) if key.len() == 19 => {
-                            let rk = RelKindId(u16::from_be_bytes([key[9], key[10]]));
-                            touched_rel_kinds.insert(rk);
+                        Some(TAG_ADJ_OUT | TAG_ADJ_IN | TAG_REF_IN) if key.len() == 19 => {
+                            // Edge endpoint and inverse-ref keys always co-occur with `TAG_ADJ_BY_KIND`
+                            // or the owning entity's `entities`/`adj` write in the same commit.
                         }
                         Some(TAG_ADJ_BY_KIND) if key.len() == 11 => {
                             let rk = RelKindId(u16::from_be_bytes([key[1], key[2]]));
                             touched_rel_kinds.insert(rk);
                         }
-                        Some(TAG_REF_IN) if key.len() == 19 => {}
                         _ => return Ok((schema, tip_maint, tip_seq, None)),
                     },
                     "entities" => {
-                        if key.len() != 8 {
+                        let Ok(arr): std::result::Result<[u8; 8], _> = key.as_slice().try_into() else {
                             return Ok((schema, tip_maint, tip_seq, None));
-                        }
-                        let ek = EntityKey(u64::from_be_bytes(key[0..8].try_into().expect("8 bytes")));
+                        };
+                        let ek = EntityKey(u64::from_be_bytes(arr));
                         touched_entities.insert(ek);
                         entity_keys.push(ek);
                     }
@@ -2304,7 +2304,15 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
 
         let mut resolved_types: FxHashMap<EntityKey, TypeId> = FxHashMap::default();
         if !all_entities_needing_type.is_empty() {
-            let missing = self.with_read_pinned(|ro, _| {
+            let fail_safe = self.with_read_pinned(|ro, ro_schema| {
+                // Guard Step 1 -> Step 3 against concurrent `replace_with`/`clear`/schema/maint
+                // changes that could reuse an `EntityKey` for a different `TypeId`.
+                if ro_schema.epoch != schema.epoch
+                    || read_maint_seq(ro, &self.dbs)? != tip_maint
+                    || ro.get(self.dbs.meta, b"replacement_epoch")?.as_deref() != tip_rep_epoch.as_deref()
+                {
+                    return Ok(true);
+                }
                 for &ek in &all_entities_needing_type {
                     let Some(raw) = ro.get(self.dbs.entities, &ek.to_ne_bytes())? else {
                         return Ok(true);
@@ -2314,7 +2322,7 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
                 }
                 Ok(false)
             })?;
-            if missing {
+            if fail_safe {
                 return Ok((schema, tip_maint, tip_seq, None));
             }
         }
@@ -2322,13 +2330,9 @@ impl<S: KvStore, C: Clock> Engine<S, C> {
         let mut expected_prev = since_seq;
         let mut out = Vec::with_capacity(pending.len());
         for mut p in pending {
-            if p.seq <= expected_prev {
-                return Ok((schema, tip_maint, tip_seq, None));
-            }
+            debug_assert!(p.seq > expected_prev);
             for ek in p.entities_needing_type {
-                let Some(&tid) = resolved_types.get(&ek) else {
-                    return Ok((schema, tip_maint, tip_seq, None));
-                };
+                let &tid = resolved_types.get(&ek).expect("all entities resolved in Step 3");
                 p.touched_types.insert(tid);
             }
             let touched_entities = if p.touched_entities.len() <= CROSS_PROC_ENTITY_CAP {
@@ -7631,19 +7635,34 @@ mod projected_read_tests {
         assert_eq!(unlink_wildcard_arch_rel.code, ErrorCode::UnknownRelation);
         assert_eq!(eng.relations_out("d1", None).unwrap().len(), 2);
 
-        // 3. Journal-derived `read_cross_proc_catchup_snapshot`:
+        // 3. Journal-derived `read_cross_proc_catchup_snapshot` & `read_commit_summaries_since`:
         //    - Schema change in window fails strictly safe (`None`)
-        //    - Pure data commits (create, patch, link, counter skip, destroy) decode exact types/rel_kinds/entities
-        //    - Updating then destroying an entity before catch-up fails safe (`None`)
+        //    - `since_seq == tip` AND `since_seq > tip` both return `Some([])`
+        //    - Pure data commits (create, patch, trash, restore, ref, link, counter skip, destroy)
+        //      decode exact types/rel_kinds/entities; `cursor_env/` & `feed_deleted_through` allowed
+        //    - `maintains`, `has_broad_change`, non-`commit_seq` entity write, `tip != pending.last()`,
+        //      and patched-then-destroyed entity all fail strictly safe (`None`)
+        //    - Exact `CROSS_PROC_ENTITY_CAP` boundary (64 -> Some, 65 -> None)
+        //    - `resolve_schema_for_tracked_txn` returns exact `needs_publish` across epochs
         let (_, _, tip_after_schema, across_schema) = eng.read_cross_proc_catchup_snapshot(0).unwrap();
         assert!(across_schema.is_none(), "schema change in window must fail safe to None");
         let (_, _, tip_noop, empty_tail) = eng.read_cross_proc_catchup_snapshot(tip_after_schema).unwrap();
         assert_eq!(tip_noop, tip_after_schema);
         assert_eq!(empty_tail.unwrap().len(), 0);
+        assert_eq!(eng.read_commit_summaries_since(tip_after_schema + 10).unwrap().unwrap().len(), 0);
 
         let store_j = SimKvStore::new(SimKvConfig::default());
-        let eng_j = Engine::open(store_j, SimClock::new(1_500)).unwrap();
-        let sc_j = eng_j.set_schema(&raw).unwrap().0;
+        let eng_j = Engine::open(store_j.clone(), SimClock::new(1_500)).unwrap();
+        let mut raw_ref = raw.clone();
+        raw_ref.types.get_mut("Doc").unwrap().fields.insert(
+            "parent".into(),
+            RawField {
+                kind: RawFieldKind::Ref { to: vec!["Doc".into()], on_delete: OnDeletePolicy::Restrict },
+                optional: true,
+                nullable: true,
+            },
+        );
+        let sc_j = eng_j.set_schema(&raw_ref).unwrap().0;
         let doc_tid = sc_j.type_by_name("Doc").unwrap().id;
         let rel_kid = sc_j.relation_by_name("REL").unwrap().id;
         let base_seq = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
@@ -7658,7 +7677,10 @@ mod projected_read_tests {
                 WireOp::Create {
                     type_name: "Doc".into(),
                     external_id: Some("j2".into()),
-                    fields: vec![("title".into(), CanonicalValue::String("two".into()))],
+                    fields: vec![
+                        ("title".into(), CanonicalValue::String("two".into())),
+                        ("parent".into(), CanonicalValue::String("j1".into())),
+                    ],
                 },
             ])
             .unwrap()
@@ -7682,11 +7704,17 @@ mod projected_read_tests {
             }])
             .unwrap()
             .commit_seq;
+        let c_trash =
+            eng_j.execute_batch(&[WireOp::Trash { target: EntityTarget::ExternalId("j2".into()) }]).unwrap().commit_seq;
+        let c_restore = eng_j
+            .execute_batch(&[WireOp::Restore { target: EntityTarget::ExternalId("j2".into()) }])
+            .unwrap()
+            .commit_seq;
 
         let (_, _, got_tip, summaries_opt) = eng_j.read_cross_proc_catchup_snapshot(base_seq).unwrap();
-        assert_eq!(got_tip, c3);
+        assert_eq!(got_tip, c_restore);
         let summaries = summaries_opt.expect("journal-derived summaries must succeed");
-        assert_eq!(summaries.len(), 3);
+        assert_eq!(summaries.len(), 5);
         assert_eq!(summaries[0].seq, c1);
         assert_eq!(summaries[0].prev_seq, base_seq);
         assert_eq!(summaries[0].touched_types, vec![doc_tid]);
@@ -7698,9 +7726,64 @@ mod projected_read_tests {
         assert_eq!(summaries[2].seq, c3);
         assert_eq!(summaries[2].prev_seq, c2);
         assert_eq!(summaries[2].touched_rel_kinds, vec![rel_kid]);
+        assert_eq!(summaries[3].seq, c_trash);
+        assert_eq!(summaries[3].touched_types, vec![doc_tid]);
+        assert_eq!(summaries[4].seq, c_restore);
+        assert_eq!(summaries[4].touched_types, vec![doc_tid]);
+        // `read_commit_summaries_since` returns the exact same summaries.
+        assert_eq!(eng_j.read_commit_summaries_since(base_seq).unwrap(), Some(summaries));
+
+        // Cursor/feed housekeeping metadata keys (`cursor_env/` & `feed_deleted_through`) do NOT fail safe.
+        let before_meta_hk = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
+        {
+            let mut w = store_j.begin_write().unwrap();
+            let next_s = w.commit_seq_override().unwrap();
+            w.put(eng_j.dbs().meta, b"cursor_env/proj1", b"v").unwrap();
+            w.put(eng_j.dbs().meta, META_COMMIT_SEQ_KEY, &next_s.to_le_bytes()).unwrap();
+            w.commit().unwrap();
+        }
+        {
+            let mut w = store_j.begin_write().unwrap();
+            let next_s = w.commit_seq_override().unwrap();
+            w.put(eng_j.dbs().meta, b"feed_deleted_through", &next_s.to_be_bytes()).unwrap();
+            w.put(eng_j.dbs().meta, META_COMMIT_SEQ_KEY, &next_s.to_le_bytes()).unwrap();
+            w.commit().unwrap();
+        }
+        assert_eq!(eng_j.read_commit_summaries_since(before_meta_hk).unwrap().unwrap().len(), 2);
+
+        // Exact `CROSS_PROC_ENTITY_CAP` boundary: 64 entities -> `Some(64)`, 65 entities -> `None`.
+        let before_64 = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
+        let ops_64: Vec<WireOp> = (0..CROSS_PROC_ENTITY_CAP)
+            .map(|i| WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some(format!("cap64-{i}")),
+                fields: vec![("title".into(), CanonicalValue::String("x".into()))],
+            })
+            .collect();
+        eng_j.execute_batch(&ops_64).unwrap();
+        let s64 = eng_j.read_commit_summaries_since(before_64).unwrap().unwrap();
+        assert_eq!(s64[0].touched_entities.as_ref().map(Vec::len), Some(CROSS_PROC_ENTITY_CAP));
+
+        let before_65 = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
+        let ops_65: Vec<WireOp> = (0..=CROSS_PROC_ENTITY_CAP)
+            .map(|i| WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some(format!("cap65-{i}")),
+                fields: vec![("title".into(), CanonicalValue::String("x".into()))],
+            })
+            .collect();
+        eng_j.execute_batch(&ops_65).unwrap();
+        let s65 = eng_j.read_commit_summaries_since(before_65).unwrap().unwrap();
+        assert!(s65[0].touched_entities.is_none());
 
         // Destroying `j1` AFTER `c2` patched it: catching up from `c1` cannot resolve `c2`'s
         // destroyed entity header -> MUST fail strictly safe (`None`)!
+        eng_j
+            .execute_batch(&[WireOp::Patch {
+                target: EntityTarget::ExternalId("j2".into()),
+                fields: vec![("parent".into(), CanonicalValue::Null)],
+            }])
+            .unwrap();
         let _c4 = eng_j
             .execute_batch(&[WireOp::Destroy { target: EntityTarget::ExternalId("j1".into()) }])
             .unwrap()
@@ -7719,6 +7802,73 @@ mod projected_read_tests {
         assert_eq!(d2_sums.len(), 1);
         assert_eq!(d2_sums[0].seq, c5);
         assert_eq!(d2_sums[0].touched_types, vec![doc_tid]);
+
+        // Pure `maintains` commit, pure `has_broad_change` commit, raw `entities` write without
+        // `meta["commit_seq"]`, and `tip_seq != pending.last()` MUST each fail safe (`None`).
+        let before_maint_only = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
+        {
+            let mut w = store_j.begin_write().unwrap();
+            let next_s = w.commit_seq_override().unwrap();
+            w.mark_maintains().unwrap();
+            w.put(eng_j.dbs().meta, META_COMMIT_SEQ_KEY, &next_s.to_le_bytes()).unwrap();
+            w.commit().unwrap();
+        }
+        assert!(eng_j.read_commit_summaries_since(before_maint_only).unwrap().is_none());
+
+        let before_broad_only = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
+        {
+            let mut w = store_j.begin_write().unwrap();
+            let next_s = w.commit_seq_override().unwrap();
+            w.put(eng_j.dbs().embeddings, b"e1", b"v").unwrap();
+            w.put(eng_j.dbs().meta, META_COMMIT_SEQ_KEY, &next_s.to_le_bytes()).unwrap();
+            w.commit().unwrap();
+        }
+        assert!(eng_j.read_commit_summaries_since(before_broad_only).unwrap().is_none());
+
+        let before_no_cseq = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
+        {
+            let mut w = store_j.begin_write().unwrap();
+            w.put(eng_j.dbs().adj, &type_membership_key(doc_tid, EntityKey(999), false), b"").unwrap();
+            w.commit().unwrap();
+        }
+        {
+            let mut w = store_j.begin_write().unwrap();
+            let next_s = w.commit_seq_override().unwrap();
+            w.put(eng_j.dbs().meta, META_COMMIT_SEQ_KEY, &next_s.to_le_bytes()).unwrap();
+            w.commit().unwrap();
+        }
+        assert!(eng_j.read_commit_summaries_since(before_no_cseq).unwrap().is_none());
+
+        let before_bad_tip = eng_j.with_read_pinned(|ro, _| read_commit_seq(ro, &eng_j.dbs())).unwrap();
+        {
+            let mut w = store_j.begin_write().unwrap();
+            w.put(eng_j.dbs().meta, META_COMMIT_SEQ_KEY, &(before_bad_tip + 999).to_le_bytes()).unwrap();
+            w.commit().unwrap();
+        }
+        assert!(eng_j.read_commit_summaries_since(before_bad_tip).unwrap().is_none());
+
+        // `resolve_schema_for_tracked_txn` across equal, newer (needs_publish = true), and older disk epochs!
+        let ro_eq = store_j.begin_read().unwrap();
+        let (sc_eq, pub_eq) = eng_j.resolve_schema_for_tracked_txn(&ro_eq).unwrap();
+        assert_eq!(sc_eq.epoch, sc_j.epoch);
+        assert!(!pub_eq);
+        drop(ro_eq);
+
+        let eng_j2 = Engine::open(store_j.clone(), SimClock::new(1_600)).unwrap();
+        let sc_newer = eng_j2.rename_field("Doc", "parent", "owner").unwrap();
+        let ro_newer = store_j.begin_read().unwrap();
+        let (sc_seen_new, pub_new) = eng_j.resolve_schema_for_tracked_txn(&ro_newer).unwrap();
+        assert_eq!(sc_seen_new.epoch, sc_newer.epoch);
+        assert!(pub_new, "newer disk epoch must report needs_publish = true");
+        eng_j.publish_schema_monotonic(sc_seen_new);
+        drop(ro_newer);
+
+        let ro_old_snap = store_j.begin_read().unwrap();
+        let _sc_newest = eng_j.rename_field("Doc", "owner", "leader").unwrap();
+        let (sc_seen_old, pub_old) = eng_j.resolve_schema_for_tracked_txn(&ro_old_snap).unwrap();
+        assert_eq!(sc_seen_old.epoch, sc_newer.epoch);
+        assert!(!pub_old, "historical disk epoch must report needs_publish = false");
+        drop(ro_old_snap);
 
         // 4. Verify `restore_loaded_entities` (`TrashTransition::Create` / `StampUnchanged`) in `--lib` tests.
         let store2 = SimKvStore::new(SimKvConfig::default());

@@ -206,6 +206,7 @@ impl SimKvStore {
         inner.mem_snap = Arc::clone(&inner.disk_snap);
         inner.active_writer = false;
         inner.journal.retain(|entry| entry.txnid <= disk_txnid);
+        inner.journal_evicted_through = inner.journal_evicted_through.min(disk_txnid);
     }
 
     fn take_fault(counter: &AtomicU32) -> bool {
@@ -688,8 +689,6 @@ impl KvStore for SimKvStore {
         inner.active_writer = true;
         let mut snap = (*inner.mem_snap).clone();
         snap.dirty = false;
-        snap.pending_broad_change = false;
-        snap.pending_point_keys.clear();
         drop(inner);
         Ok(SimRwTxn {
             inner: Arc::clone(&self.inner),
@@ -936,14 +935,16 @@ mod tests {
     #[test]
     fn stage2d_journal_changes_savepoints_broad_crash_and_overflow() {
         let store = SimKvStore::default();
-        // 1. Point keys (INTEGER_KEY encoded BE + bytes trees) and ignored non-tracked trees.
-        let (_h_ent, h_adj, h_emb, h_other) = {
+        // 1. Point keys (INTEGER_KEY encoded BE + meta/adj bytes trees), del(), and ignored non-tracked trees.
+        let (h_meta, h_ent, h_adj, h_emb, h_other) = {
             let mut rw = store.begin_write().unwrap();
             assert_eq!(rw.commit_seq_override(), Some(1));
+            let h_meta = rw.open_subdb("meta", DbFlags::DEFAULT).unwrap();
             let h_ent = rw.open_subdb("entities", DbFlags::INTEGER_KEY).unwrap();
             let h_adj = rw.open_subdb("adj", DbFlags::DEFAULT).unwrap();
             let h_emb = rw.open_subdb("embeddings", DbFlags::DEFAULT).unwrap();
             let h_other = rw.open_subdb("blobs", DbFlags::DEFAULT).unwrap();
+            rw.put(h_meta, b"commit_seq", &1u64.to_le_bytes()).unwrap();
             rw.put(h_ent, &42u64.to_ne_bytes(), b"row").unwrap();
             rw.put(h_adj, b"\x05\x00\x01", b"").unwrap();
             rw.put(h_other, b"ignored", b"blob").unwrap();
@@ -954,7 +955,7 @@ mod tests {
             rw.abort_savepoint(sp).unwrap();
             let rec = rw.commit().unwrap();
             assert_eq!(rec.txnid, 1);
-            (h_ent, h_adj, h_emb, h_other)
+            (h_meta, h_ent, h_adj, h_emb, h_other)
         };
         store.sync().unwrap();
 
@@ -965,51 +966,114 @@ mod tests {
         assert!(!changes[0].has_broad_change);
         assert_eq!(
             changes[0].point_keys,
-            vec![("entities".to_owned(), 42u64.to_be_bytes().to_vec()), ("adj".to_owned(), b"\x05\x00\x01".to_vec())]
+            vec![
+                ("meta".to_owned(), b"commit_seq".to_vec()),
+                ("entities".to_owned(), 42u64.to_be_bytes().to_vec()),
+                ("adj".to_owned(), b"\x05\x00\x01".to_vec()),
+            ]
         );
 
-        // 2. Embeddings write + maintains flag marks broad change; power-loss crash prunes unsynced commits.
+        // 2. `del()` records deleted point key in journal.
         {
             let mut rw = store.begin_write().unwrap();
-            assert_eq!(rw.commit_seq_override(), Some(2));
-            rw.put(h_emb, b"e1", b"v").unwrap();
-            rw.mark_maintains().unwrap();
+            assert!(rw.del(h_adj, b"\x05\x00\x01").unwrap());
             assert_eq!(rw.commit().unwrap().txnid, 2);
         }
-        let c2 = store.journal_changes_since(1).unwrap().unwrap();
-        assert_eq!(c2.len(), 1);
-        assert_eq!(c2[0].txnid, 2);
-        assert!(c2[0].maintains);
-        assert!(c2[0].has_broad_change);
-        assert!(c2[0].point_keys.is_empty());
+        let c_del = store.journal_changes_since(1).unwrap().unwrap();
+        assert_eq!(c_del.len(), 1);
+        assert!(!c_del[0].has_broad_change);
+        assert_eq!(c_del[0].point_keys, vec![("adj".to_owned(), b"\x05\x00\x01".to_vec())]);
 
-        store.crash_power_loss();
-        assert!(store.journal_changes_since(1).unwrap().unwrap().is_empty());
-
-        // 3. Truncate / drop_subdb set broad change.
+        // 3. Embeddings write + subsequent point write + maintains flag stays broad with empty point_keys;
+        //    power-loss crash prunes unsynced commits while keeping synced `txnid == disk_txnid` (`1`).
         {
             let mut rw = store.begin_write().unwrap();
+            assert_eq!(rw.commit_seq_override(), Some(3));
+            rw.put(h_emb, b"e1", b"v").unwrap();
+            // Subsequent tracked write after `pending_broad_change` must NOT append to `point_keys`.
+            rw.put(h_ent, &99u64.to_ne_bytes(), b"after-broad").unwrap();
+            rw.mark_maintains().unwrap();
+            assert_eq!(rw.commit().unwrap().txnid, 3);
+        }
+        let c3 = store.journal_changes_since(2).unwrap().unwrap();
+        assert_eq!(c3.len(), 1);
+        assert_eq!(c3[0].txnid, 3);
+        assert!(c3[0].maintains);
+        assert!(c3[0].has_broad_change);
+        assert!(c3[0].point_keys.is_empty());
+
+        store.crash_power_loss();
+        let after_crash_0 = store.journal_changes_since(0).unwrap().expect("synced txnid 1 retained");
+        assert_eq!(after_crash_0.len(), 1);
+        assert_eq!(after_crash_0[0].txnid, 1);
+        assert!(store.journal_changes_since(1).unwrap().unwrap().is_empty());
+
+        // 4. `truncate()` and `drop_subdb()` set broad change AND clear previously buffered point keys.
+        {
+            let mut rw = store.begin_write().unwrap();
+            rw.put(h_meta, b"k", b"v").unwrap();
             rw.truncate(h_other).unwrap();
             assert_eq!(rw.commit().unwrap().txnid, 2);
         }
-        assert!(store.journal_changes_since(1).unwrap().unwrap()[0].has_broad_change);
+        let c_trunc = store.journal_changes_since(1).unwrap().unwrap();
+        assert!(c_trunc[0].has_broad_change);
+        assert!(c_trunc[0].point_keys.is_empty());
         {
             let mut rw = store.begin_write().unwrap();
+            rw.put(h_meta, b"k2", b"v2").unwrap();
             assert!(rw.drop_subdb("blobs").unwrap());
             assert_eq!(rw.commit().unwrap().txnid, 3);
         }
-        assert!(store.journal_changes_since(2).unwrap().unwrap()[0].has_broad_change);
+        let c_drop = store.journal_changes_since(2).unwrap().unwrap();
+        assert!(c_drop[0].has_broad_change);
+        assert!(c_drop[0].point_keys.is_empty());
 
-        // 4. Exceeding SIM_JOURNAL_WINDOW evicts oldest commits and returns None below watermark,
-        //    Some right AT watermark.
+        // 5. Exact `SIM_JOURNAL_POINT_KEY_CAP` boundary: 256 point keys stays non-broad, 257th trips broad.
+        {
+            let mut rw = store.begin_write().unwrap();
+            for i in 0..SIM_JOURNAL_POINT_KEY_CAP {
+                rw.put(h_adj, &(i as u64).to_be_bytes(), b"").unwrap();
+            }
+            assert_eq!(rw.commit().unwrap().txnid, 4);
+        }
+        let c_cap_ok = store.journal_changes_since(3).unwrap().unwrap();
+        assert!(!c_cap_ok[0].has_broad_change);
+        assert_eq!(c_cap_ok[0].point_keys.len(), SIM_JOURNAL_POINT_KEY_CAP);
+        {
+            let mut rw = store.begin_write().unwrap();
+            for i in 0..=SIM_JOURNAL_POINT_KEY_CAP {
+                rw.put(h_adj, &(i as u64).to_be_bytes(), b"").unwrap();
+            }
+            assert_eq!(rw.commit().unwrap().txnid, 5);
+        }
+        let c_cap_over = store.journal_changes_since(4).unwrap().unwrap();
+        assert!(c_cap_over[0].has_broad_change);
+        assert!(c_cap_over[0].point_keys.is_empty());
+
+        // 6. Exceeding SIM_JOURNAL_WINDOW evicts oldest commits and returns None below watermark,
+        //    Some right AT watermark; crashing back to `disk_txnid = 1` clamps `journal_evicted_through`
+        //    so post-crash commits remain visible via `journal_changes_since(1)`!
         for i in 0..SIM_JOURNAL_WINDOW {
             let mut rw = store.begin_write().unwrap();
             rw.put(h_adj, &(i as u64).to_be_bytes(), b"").unwrap();
             rw.commit().unwrap();
         }
         assert!(store.journal_changes_since(0).unwrap().is_none());
-        assert!(store.journal_changes_since(2).unwrap().is_none());
-        let at_evicted = store.journal_changes_since(3).unwrap().expect("exact watermark still complete");
+        assert!(store.journal_changes_since(4).unwrap().is_none());
+        let at_evicted = store.journal_changes_since(5).unwrap().expect("exact watermark still complete");
         assert_eq!(at_evicted.len(), SIM_JOURNAL_WINDOW);
+
+        store.crash_power_loss();
+        {
+            let mut rw = store.begin_write().unwrap();
+            rw.put(h_adj, b"post-crash", b"").unwrap();
+            assert_eq!(rw.commit().unwrap().txnid, 2);
+        }
+        let post_crash = store
+            .journal_changes_since(1)
+            .unwrap()
+            .expect("crash_power_loss must clamp journal_evicted_through to disk_txnid");
+        assert_eq!(post_crash.len(), 1);
+        assert_eq!(post_crash[0].txnid, 2);
     }
 }

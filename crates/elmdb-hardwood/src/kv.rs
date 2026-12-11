@@ -470,11 +470,6 @@ trait SnapBridge {
         range: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
         since: Seq,
     ) -> Result<bool, hardwood::Error>;
-    fn names_changed_since(
-        &mut self,
-        names: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
-        since: Seq,
-    ) -> Result<bool, hardwood::Error>;
     fn changed_since(
         &mut self,
         types: &[&str],
@@ -527,13 +522,6 @@ impl SnapBridge for Snap<'_> {
         since: Seq,
     ) -> Result<bool, hardwood::Error> {
         Snap::changed_since(self, tree, range, since)
-    }
-    fn names_changed_since(
-        &mut self,
-        names: &(Bound<Vec<u8>>, Bound<Vec<u8>>),
-        since: Seq,
-    ) -> Result<bool, hardwood::Error> {
-        Snap::names_changed_since(self, names, since)
     }
     fn changed_since(
         &mut self,
@@ -637,14 +625,7 @@ impl<'s> HardwoodSnapTxn<'s> {
                         return Ok(true);
                     }
                 }
-                _ => {
-                    if snap
-                        .names_changed_since(cat_range, since)
-                        .map_err(|e| StorageError::from(HardwoodError::from(e)))?
-                    {
-                        return Ok(true);
-                    }
-                }
+                _ => return Ok(true),
             }
         }
         Ok(false)

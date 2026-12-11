@@ -1,6 +1,6 @@
 //! Two-tier `InvalidationIndex` with flat segmented-arena Tier-2 range slab + `touched_bitset`
 //! short-circuit, lock-free MVCC `CommitRing` catch-up (1,024-commit window with fail-safe overflow),
-//! and selective cross-process `commit_log` catch-up (4,096-commit window with fail-safe overflow).
+//! and selective cross-process journal catch-up (with fail-safe overflow).
 
 use std::cmp::Ordering;
 use std::collections::VecDeque;
@@ -517,7 +517,7 @@ pub struct InvalidationStats {
 }
 
 /// Two-tier live-query invalidation index with lock-free MVCC `CommitRing` catch-up
-/// and cross-process `commit_log` selective invalidation driven by three exact orthogonal
+/// and cross-process journal-backed selective invalidation driven by three exact orthogonal
 /// logical clocks: `(commit_seq, schema_epoch, maint_seq)`.
 #[derive(Debug, Default)]
 pub struct InvalidationIndex {
@@ -1242,8 +1242,8 @@ impl InvalidationIndex {
         self.all_watch_ids()
     }
 
-    /// Selective cross-process catch-up via persisted `commit_log` (last 4,096 commits),
-    /// executed atomically inside **ONE single pinned MVCC `RoTxn`** (zero TOCTOU race!)
+    /// Selective cross-process catch-up via storage change journals,
+    /// executed atomically against a pinned MVCC snapshot (zero TOCTOU race!)
     /// using the exact orthogonal `(commit_seq, schema_epoch, maint_seq)` clocks.
     pub fn catch_up_cross_process<S: KvStore, C: Clock>(&mut self, engine: &Engine<S, C>) -> Result<Vec<WatchId>> {
         let from_seq = self.latest_seq;
@@ -1251,7 +1251,7 @@ impl InvalidationIndex {
         Ok(self.apply_cross_process_snapshot(&schema, tip_seq, tip_maint, summaries_opt))
     }
 
-    /// Applies a cross-process `commit_log` snapshot that was captured *outside* the hub mutex,
+    /// Applies a cross-process catch-up snapshot that was captured *outside* the hub mutex,
     /// reconciling safely against any concurrent local commits or catch-ups that advanced
     /// `self.latest_seq` / `self.latest_maint_seq` / `self.latest_schema_epoch` in the meantime.
     pub fn apply_cross_process_snapshot(
@@ -1290,7 +1290,7 @@ impl InvalidationIndex {
         let tail: Vec<CrossProcCommitSummary> = summaries.into_iter().filter(|cp| cp.seq > self.latest_seq).collect();
 
         if tail.is_empty() {
-            // Either `tip_seq > self.latest_seq` (missing `commit_log` entries) or `tip_epoch > self.latest_schema_epoch`:
+            // Either `tip_seq > self.latest_seq` (missing journal entries) or `tip_epoch > self.latest_schema_epoch`:
             // fail strictly safe with a full invalidation.
             return self.notify_schema_change_at_maint(tip_seq.max(self.latest_seq), tip_epoch, tip_maint);
         }
@@ -1303,7 +1303,7 @@ impl InvalidationIndex {
                 ok
             });
         if !contiguous {
-            // P0-2: Non-contiguous cross-process commit_log predecessor chain -> fail strictly safe!
+            // P0-2: Non-contiguous cross-process summary predecessor chain -> fail strictly safe!
             self.record_full_invalidation(tip_seq.max(self.latest_seq), tip_maint, tip_epoch);
             return self.all_watch_ids();
         }

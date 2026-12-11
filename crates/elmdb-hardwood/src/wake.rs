@@ -212,6 +212,7 @@ impl LocalCommitGuard {
     pub(crate) fn clear_in_flight(&self) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.in_flight_local = None;
+        self.shared.cv.notify_one();
     }
 
     /// Settles a committed local write: clears `in_flight_local`, advances `last_observed`
@@ -227,6 +228,7 @@ impl LocalCommitGuard {
             state.record_local(seq);
         }
         self.committed = true;
+        self.shared.cv.notify_one();
     }
 }
 
@@ -235,6 +237,7 @@ impl Drop for LocalCommitGuard {
         if !self.committed {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             state.in_flight_local = None;
+            self.shared.cv.notify_one();
         }
     }
 }
@@ -476,15 +479,21 @@ fn run_wake_loop(dir: PathBuf, shared: Arc<WakeShared>, poll_interval: Duration,
         }
         // Native bounded `Db::wait_for_commit`: wakes immediately when another process commits
         // while still returning within `poll_interval` so `close()` joins promptly.
+        let backoff = |shared: &WakeShared| -> bool {
+            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closing {
+                return true;
+            }
+            let _ = shared.cv.wait_timeout(state, poll_interval);
+            false
+        };
         let head_seq = match worker_store.wait_for_commit(prev, poll_interval) {
             Ok(Some(seq)) => seq,
             Ok(None) => continue,
             Err(_) => {
-                let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                if state.closing {
+                if backoff(&shared) {
                     return;
                 }
-                let _ = shared.cv.wait_timeout(state, poll_interval);
                 continue;
             }
         };
@@ -493,7 +502,12 @@ fn run_wake_loop(dir: PathBuf, shared: Arc<WakeShared>, poll_interval: Duration,
         }
         let changes = match worker_store.changes(prev) {
             Ok(c) => c,
-            Err(_) => continue,
+            Err(_) => {
+                if backoff(&shared) {
+                    return;
+                }
+                continue;
+            }
         };
         let effective_head = match &changes {
             Some(list) => list.last().map_or(head_seq, |(last_seq, _)| head_seq.max(*last_seq)),
@@ -506,7 +520,11 @@ fn run_wake_loop(dir: PathBuf, shared: Arc<WakeShared>, poll_interval: Duration,
             }
             match state.classify_and_advance(prev, effective_head, changes.as_deref()) {
                 AdvanceOutcome::Advanced { listeners, .. } => listeners,
-                AdvanceOutcome::StalePrev | AdvanceOutcome::DeferredInFlight => continue,
+                AdvanceOutcome::StalePrev => continue,
+                AdvanceOutcome::DeferredInFlight => {
+                    let _ = shared.cv.wait_timeout(state, poll_interval);
+                    continue;
+                }
             }
         };
         invoke_listeners(&listeners, effective_head);

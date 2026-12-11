@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Clean-room elmdb v2 two-tier live-query invalidation (`InvalidationIndex`),
-//! lock-free MVCC `CommitRing` catch-up, cross-process `commit_log` selective catch-up,
+//! Clean-room elmdb v3 two-tier live-query invalidation (`InvalidationIndex`),
+//! lock-free MVCC `CommitRing` catch-up, cross-process journal-backed selective catch-up,
 //! and sans-I/O `WatchScheduler` (zero OS `Instant` calls, zero background timer threads).
 
 pub mod index;
@@ -459,7 +459,7 @@ impl LiveQueryHub {
         now_ms: u64,
     ) -> Result<Vec<WatchId>> {
         // Read `from_seq` briefly under the lock, then release the hub mutex BEFORE opening
-        // a read snapshot or scanning persisted `commit_log` entries so concurrent
+        // a read snapshot or scanning storage change journals so concurrent
         // `notify_commit` / `tick` / `next_due` callers are never blocked behind storage I/O.
         let from_seq = self.state.lock().expect("hub lock poisoned").index.latest_seq();
         let (schema, tip_maint, tip_seq, summaries_opt) = engine.read_cross_proc_catchup_snapshot(from_seq)?;

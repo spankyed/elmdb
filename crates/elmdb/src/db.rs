@@ -893,6 +893,7 @@ impl Database {
             let mut watches = self.tracked_watches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             for entry in watches.values_mut() {
                 entry.ranges = None;
+                entry.last_seq = Seq::NONE;
             }
         }
         // Transfer hooks LAST so any fallible step above cannot strip `old_engine`'s hooks on error.
@@ -1334,33 +1335,35 @@ impl Database {
     /// Returns `true` iff any key or catalog range observed during the last
     /// [`Self::read_tracked_watch`] run for `watch_id` may have changed since that snapshot.
     ///
-    /// - Fast path: if `committed() == last_seq`, returns `Ok(false)` with 0 journal or disk reads.
-    /// - Journal fast path: checks hardwood's in-memory `Db::changes(last_seq)` (0 page reads).
-    /// - When unchanged, advances `watch_id`'s `last_seq` to the pre-check `head` so subsequent
-    ///   checks stay O(1).
+    /// - Refuses calls inside an active `transact()` or `read_scoped()` (preventing actor
+    ///   self-deadlock and duplicate TLS handles).
+    /// - On `read_only` handles or watches without tracked ranges (`ranges == None`, e.g. after
+    ///   replacement or foreign-thread capture), fails strictly safe with `Ok(true)`.
+    /// - Journal fast path: checks hardwood's in-memory `Db::changes(last_seq)` (0 page reads) and
+    ///   advances `entry.last_seq` to the verified commit watermark when unchanged.
     pub fn tracked_watch_changed(&self, watch_id: u64) -> Result<bool> {
         let _eng = self.enter_op()?;
+        self.forbid_inside_txn("trackedWatchChanged")?;
+        self.forbid_inside_read_scope("trackedWatchChanged")?;
+        if self.read_only {
+            return Ok(true);
+        }
         let snapshot = {
             let watches = self.tracked_watches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             watches.get(&watch_id).map(|e| (e.last_seq, e.ranges.clone()))
         };
-        let Some((last_seq, ranges_opt)) = snapshot else {
+        let Some((last_seq, Some(ranges))) = snapshot else {
             return Ok(true);
         };
-        let head = self.store.committed().map_err(|e| ElmdbError::from(StorageError::from(e)))?;
-        if head == last_seq {
-            return Ok(false);
-        }
-        let Some(ranges) = ranges_opt else {
-            return Ok(true);
-        };
-        let changed = self.store.ranges_changed_since(&ranges, last_seq).map_err(ElmdbError::from)?;
-        if !changed {
+        let (changed, checked_through) =
+            retry_on_snapshot_expired(|| self.store.ranges_changed_since(&ranges, last_seq).map_err(ElmdbError::from))?;
+        if !changed && checked_through != last_seq {
             let mut watches = self.tracked_watches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(entry) = watches.get_mut(&watch_id)
                 && entry.last_seq == last_seq
+                && entry.ranges.is_some()
             {
-                entry.last_seq = head;
+                entry.last_seq = checked_through;
             }
         }
         Ok(changed)
@@ -2250,6 +2253,8 @@ impl Database {
 
     pub fn stop_watches(&self) {
         self.hub.stop_watches();
+        let mut watches = self.tracked_watches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        watches.clear();
     }
 
     // -----------------------------------------------------------------------
@@ -5028,7 +5033,9 @@ mod tests {
         assert_eq!(title2, Some(CanonicalValue::String("v2".into())));
         assert!(!db.tracked_watch_changed(1).unwrap());
 
-        // 4. Creating previously absent `d-missing` -> watch 2 reports true, watch 1 still false!
+        // 4. Creating previously absent `d-missing` -> watch 2 reports true, watch 1 still false AND
+        //    watch 1's `last_seq` advances to the verified watermark!
+        let seq_before_abs = db.tracked_watches.lock().unwrap().get(&1).unwrap().last_seq;
         db.execute_batch(&[WireOp::Create {
             type_name: "Doc".into(),
             external_id: Some("d-missing".into()),
@@ -5037,29 +5044,66 @@ mod tests {
         .unwrap();
         assert!(db.tracked_watch_changed(2).unwrap(), "creating previously absent key must dirty watch 2");
         assert!(!db.tracked_watch_changed(1).unwrap(), "sibling entity create must not dirty watch 1");
+        let seq_after_abs = db.tracked_watches.lock().unwrap().get(&1).unwrap().last_seq;
+        assert!(seq_after_abs > seq_before_abs, "clean tracked_watch_changed must advance last_seq");
 
-        // 5. Schema rename invalidates watch 1 via `meta["schema_epoch"]` tracking!
-        db.rename_field("Doc", "title", "headline").unwrap();
-        assert!(db.tracked_watch_changed(1).unwrap(), "schema change must dirty tracked watch");
-        let _ = db.read_tracked_watch(1, |view| view.get_field("d1", "headline")).unwrap();
+        // 5. Cross-handle schema evolution observed via `read_tracked_watch` invalidates AND publishes
+        //    the newer schema monotonically on `db`! Also same-path cross-handle active write guard.
+        let db2 = Database::open(dir.path(), OpenOptions::default()).unwrap();
+        let before_epoch = db.enter_op().unwrap().schema().epoch;
+        db2.rename_field("Doc", "title", "headline").unwrap();
+        assert!(db.tracked_watch_changed(1).unwrap(), "cross-handle schema change must dirty tracked watch");
+        let (hdr_val, _) = db.read_tracked_watch(1, |view| view.get_field("d1", "headline")).unwrap();
+        assert_eq!(hdr_val, Some(CanonicalValue::String("v2".into())));
+        assert!(
+            db.enter_op().unwrap().schema().epoch > before_epoch,
+            "read_tracked_watch must publish newer cross-handle schema monotonically"
+        );
         assert!(!db.tracked_watch_changed(1).unwrap());
+        let same_path_err =
+            db2.transact_scoped(TransactOptions::default(), || db.read_tracked_watch(1, |_| Ok(()))).unwrap_err();
+        assert_eq!(same_path_err.code, ErrorCode::InvalidArgument);
+        db2.close().unwrap();
 
-        // 6. `clear()` invalidates tracked watches cleanly!
+        // 6. `clear()` resets tracked watch entries (`ranges = None`, `last_seq = Seq::NONE`).
         db.clear().unwrap();
+        {
+            let map = db.tracked_watches.lock().unwrap();
+            let e = map.get(&1).unwrap();
+            assert!(e.ranges.is_none());
+            assert_eq!(e.last_seq, Seq::NONE);
+        }
         assert!(db.tracked_watch_changed(1).unwrap(), "clear() must invalidate tracked watches");
 
-        // 7. Re-entrancy guards: nesting inside `read_scoped` or `transact_scoped` is refused.
+        // 7. Re-entrancy guards (Critical #1): nesting `read_tracked_watch` OR `tracked_watch_changed`
+        //    inside `read_scoped` or `transact_scoped` is refused without self-deadlock!
         let nested_ro = db.read_scoped(|_| db.read_tracked_watch(3, |_| Ok(()))).unwrap_err();
         assert_eq!(nested_ro.code, ErrorCode::ReadOnly);
         let nested_rw =
             db.transact_scoped(TransactOptions::default(), || db.read_tracked_watch(3, |_| Ok(()))).unwrap_err();
         assert_eq!(nested_rw.code, ErrorCode::InvalidArgument);
+        let chk_in_ro = db.read_scoped(|_| db.tracked_watch_changed(1)).unwrap_err();
+        assert_eq!(chk_in_ro.code, ErrorCode::ReadOnly);
+        let chk_in_rw = db.transact_scoped(TransactOptions::default(), || db.tracked_watch_changed(1)).unwrap_err();
+        assert_eq!(chk_in_rw.code, ErrorCode::InvalidArgument);
 
-        // 8. Unregister returns true once, then false, and removed watch fails safe to true.
+        // 8. `read_only: true` handle (Critical #2): `tracked_watch_changed` MUST fail safe (`true`)
+        //    so external commits are never permanently masked by pinned `ReadOnly::seq()`!
+        db.sync().unwrap();
+        let db_ro = Database::open(dir.path(), OpenOptions { read_only: true, ..Default::default() }).unwrap();
+        let _ = db_ro.read_tracked_watch(10, |view| view.get_row("d1")).unwrap();
+        assert!(db_ro.tracked_watch_changed(10).unwrap(), "read_only tracked_watch_changed must fail safe");
+        db_ro.close().unwrap();
+
+        // 9. `unregister_tracked_watch`, `stop_watches()`, and `close()` all release tracked entries.
         assert!(db.unregister_tracked_watch(1));
         assert!(!db.unregister_tracked_watch(1));
         assert!(db.tracked_watch_changed(1).unwrap());
-
+        let _ = db.read_tracked_watch(20, |view| view.get_row("d1")).unwrap();
+        db.stop_watches();
+        assert!(!db.unregister_tracked_watch(20), "stop_watches must clear tracked_watches");
+        let _ = db.read_tracked_watch(21, |view| view.get_row("d1")).unwrap();
         db.close().unwrap();
+        assert!(!db.unregister_tracked_watch(21), "close must clear tracked_watches");
     }
 }
