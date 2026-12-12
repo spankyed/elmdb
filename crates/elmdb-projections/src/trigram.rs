@@ -15,10 +15,13 @@ use roaring::RoaringBitmap;
 
 use crate::state::KvMut;
 
-const TAG_TRIGRAM: u8 = 0x01;
-const TAG_TRIG_DF: u8 = 0x02;
-const TAG_DOC_TRIGS: u8 = 0x03;
-const TAG_OVERFLOW: u8 = 0x04;
+pub const TAG_TRIGRAM: u8 = 0x01;
+pub const TAG_TRIG_DF: u8 = 0x02;
+pub const TAG_DOC_TRIGS: u8 = 0x03;
+pub const TAG_OVERFLOW: u8 = 0x04;
+
+/// Single-sourced sub-DB half-open byte range covering all Trigram index entries (`TAG_TRIGRAM..=TAG_OVERFLOW`).
+pub const RANGE_ALL: (&[u8], &[u8]) = (&[TAG_TRIGRAM], &[TAG_OVERFLOW + 1]);
 
 /// Maximum trigrams indexed per single entity to bound worst-case write amplification on huge blobs.
 pub const MAX_TRIGRAMS_PER_DOC: usize = 16_384;

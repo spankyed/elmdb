@@ -24,10 +24,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::state::{IndexMismatch, KvMut};
 
-const TAG_META: u8 = 0x00;
-const TAG_NODES: u8 = 0x01;
-const TAG_ORDER: u8 = 0x02;
-const TAG_DIRTY: u8 = 0x03;
+pub const TAG_META: u8 = 0x00;
+pub const TAG_NODES: u8 = 0x01;
+pub const TAG_ORDER: u8 = 0x02;
+pub const TAG_DIRTY: u8 = 0x03;
+
+/// Single-sourced sub-DB half-open byte range covering all Rank index entries (`TAG_META..=TAG_DIRTY`).
+pub const RANGE_ALL: (&[u8], &[u8]) = (&[TAG_META], &[TAG_DIRTY + 1]);
 
 pub const DEFAULT_DAMPING: f64 = 0.85;
 pub const DEFAULT_EPSILON: f64 = 1e-6;
@@ -1293,58 +1296,51 @@ pub fn check_rank<R: KvRead>(
         return Ok(mismatches);
     }
 
+    let push_mismatch = |mismatches: &mut Vec<IndexMismatch>, detail: String| {
+        if mismatches.len() < 16 {
+            mismatches.push(IndexMismatch { index_id, index_name: index_name.to_owned(), detail });
+        }
+    };
+
     // 2. Verify TAG_ORDER matches TAG_NODES 1-to-1.
     let mut order_count = 0usize;
     {
         let mut cur = txn.cursor(db)?;
         let mut step = cur.seek_ge(&[TAG_ORDER])?;
-        while let Some((k, _)) = step {
+        while let Some((k, v)) = step {
             if k.first() != Some(&TAG_ORDER) {
                 break;
             }
+            order_count += 1;
             if k.len() != 17 {
-                mismatches.push(IndexMismatch {
-                    index_id,
-                    index_name: index_name.to_owned(),
-                    detail: "corrupt rank order key".into(),
-                });
-                return Ok(mismatches);
+                push_mismatch(&mut mismatches, "corrupt rank order key".into());
+                step = cur.next()?;
+                continue;
+            }
+            if !v.is_empty() {
+                push_mismatch(&mut mismatches, format!("non-empty rank order value ({}B)", v.len()));
             }
             let ek = EntityKey::from_be_bytes(k[9..17].try_into().expect("8"));
             let Some(n) = nodes.get(&ek) else {
-                mismatches.push(IndexMismatch {
-                    index_id,
-                    index_name: index_name.to_owned(),
-                    detail: format!("stale rank order entry for {ek:?}"),
-                });
-                return Ok(mismatches);
+                push_mismatch(&mut mismatches, format!("stale rank order entry for {ek:?}"));
+                step = cur.next()?;
+                continue;
             };
             if k[1..9] != inv_sortable_f64(n.x) {
-                mismatches.push(IndexMismatch {
-                    index_id,
-                    index_name: index_name.to_owned(),
-                    detail: format!("rank order score key mismatch for {ek:?}"),
-                });
-                return Ok(mismatches);
+                push_mismatch(&mut mismatches, format!("rank order score key mismatch for {ek:?}"));
             }
-            order_count += 1;
             step = cur.next()?;
         }
     }
     if order_count != nodes.len() {
-        mismatches.push(IndexMismatch {
-            index_id,
-            index_name: index_name.to_owned(),
-            detail: format!("rank order count {} != node count {}", order_count, nodes.len()),
-        });
+        push_mismatch(&mut mismatches, format!("rank order count {} != node count {}", order_count, nodes.len()));
     }
 
     if meta.node_count != nodes.len() as u64 {
-        mismatches.push(IndexMismatch {
-            index_id,
-            index_name: index_name.to_owned(),
-            detail: format!("rank meta.node_count {} != actual nodes {}", meta.node_count, nodes.len()),
-        });
+        push_mismatch(
+            &mut mismatches,
+            format!("rank meta.node_count {} != actual nodes {}", meta.node_count, nodes.len()),
+        );
     }
 
     // 2b. Verify `TAG_DIRTY` has no corrupt, dangling, or spurious clean entries (both directions).
@@ -1353,40 +1349,29 @@ pub fn check_rank<R: KvRead>(
     {
         let mut cur = txn.cursor(db)?;
         let mut step = cur.seek_ge(&[TAG_DIRTY])?;
-        while let Some((k, _)) = step {
+        while let Some((k, v)) = step {
             if k.first() != Some(&TAG_DIRTY) {
                 break;
             }
-            if k.len() != 9 {
-                mismatches.push(IndexMismatch {
-                    index_id,
-                    index_name: index_name.to_owned(),
-                    detail: "corrupt dirty rank key".into(),
-                });
-                return Ok(mismatches);
-            }
             dirty_entry_count += 1;
+            if k.len() != 9 {
+                push_mismatch(&mut mismatches, "corrupt dirty rank key".into());
+                step = cur.next()?;
+                continue;
+            }
+            if !v.is_empty() {
+                push_mismatch(&mut mismatches, format!("non-empty dirty rank value ({}B)", v.len()));
+            }
             let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
             match nodes.get(&ek) {
                 None => {
-                    mismatches.push(IndexMismatch {
-                        index_id,
-                        index_name: index_name.to_owned(),
-                        detail: format!("dangling dirty rank entry for {ek:?}"),
-                    });
-                    if mismatches.len() >= 16 {
-                        return Ok(mismatches);
-                    }
+                    push_mismatch(&mut mismatches, format!("dangling dirty rank entry for {ek:?}"));
                 }
                 Some(n) if n.r.abs() <= meta.epsilon => {
-                    mismatches.push(IndexMismatch {
-                        index_id,
-                        index_name: index_name.to_owned(),
-                        detail: format!("spurious clean node {ek:?} (|r|={}) in TAG_DIRTY", n.r.abs()),
-                    });
-                    if mismatches.len() >= 16 {
-                        return Ok(mismatches);
-                    }
+                    push_mismatch(
+                        &mut mismatches,
+                        format!("spurious clean node {ek:?} (|r|={}) in TAG_DIRTY", n.r.abs()),
+                    );
                 }
                 Some(_) => {
                     dirty_keys.insert(ek);
@@ -1400,11 +1385,10 @@ pub fn check_rank<R: KvRead>(
     let expected_entries = meta_entries + nodes.len() as u64 + order_count as u64 + dirty_entry_count;
     let actual_entries = txn.entries(db)?;
     if actual_entries != expected_entries {
-        mismatches.push(IndexMismatch {
-            index_id,
-            index_name: index_name.to_owned(),
-            detail: format!("rank sub-DB entry count {actual_entries} != expected {expected_entries} (stray keys)"),
-        });
+        push_mismatch(
+            &mut mismatches,
+            format!("rank sub-DB entry count {actual_entries} != expected {expected_entries} (stray keys)"),
+        );
     }
 
     // 3. Recompute exact normalized `out_weight`, `TAG_DIRTY` coverage, and exact ZLG residual!
@@ -2881,6 +2865,108 @@ mod rebuild_tests {
         .unwrap();
         let m_meta = run_check();
         assert!(m_meta.iter().any(|m| m.detail.contains("corrupt rank meta")), "got {m_meta:?}");
+    }
+
+    #[test]
+    fn stage3b_check_rank_flags_non_empty_order_and_dirty_values_without_hiding_stray_keys() {
+        let store = SimKvStore::new(SimKvConfig::default());
+        let clock = SimClock::new(1_000);
+        let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+        let eng = Engine::open_with_options(store, clock, reg, false).unwrap();
+
+        let raw = RawSchema {
+            types: BTreeMap::from([(
+                "Node".into(),
+                RawType {
+                    fields: BTreeMap::from([(
+                        "name".into(),
+                        RawField { kind: RawFieldKind::String, optional: false, nullable: false },
+                    )]),
+                    indexes: BTreeMap::from([(
+                        "r".into(),
+                        RawIndex { kind: RawIndexKind::Rank { relations: vec!["refs".into()], weighted: false } },
+                    )]),
+                    ..Default::default()
+                },
+            )]),
+            relations: BTreeMap::from([(
+                "refs".into(),
+                RawRelation {
+                    cardinality: Cardinality::ManyToMany,
+                    acyclic: false,
+                    weighted: false,
+                    ..Default::default()
+                },
+            )]),
+        };
+        eng.set_schema(&raw).unwrap();
+        eng.execute_batch(&[WireOp::Create {
+            type_name: "Node".into(),
+            external_id: Some("n1".into()),
+            fields: vec![("name".into(), CanonicalValue::String("one".into()))],
+        }])
+        .unwrap();
+        let ek = eng.get_row("n1").unwrap().unwrap().key;
+        let rid = eng.schema().indexes[0].id;
+        flush_rank(&eng, rid).unwrap();
+
+        eng.run_maintenance_write(|txn, schema, _dbs| {
+            let def = schema.index_by_id(rid).unwrap();
+            let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
+            let node = RankNode::decode(&txn.get(db, &node_key(ek))?.unwrap())?;
+            txn.put(db, &order_key(node.x, ek), b"non-empty-order")?;
+            txn.put(db, &dirty_key(ek), b"non-empty-dirty")?;
+            txn.put(db, &[0xFF, 0x01], b"stray-tag")?;
+            Ok(())
+        })
+        .unwrap();
+
+        let mismatches = eng
+            .with_read_pinned(|ro, schema| {
+                let def = schema.index_by_id(rid).unwrap();
+                let db = ro.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)?;
+                let IndexKind::Rank { relations, weighted } = &def.kind else { unreachable!() };
+                check_rank(
+                    ro,
+                    &eng.dbs(),
+                    db,
+                    rid,
+                    &def.name,
+                    RankSpec { type_id: def.type_id, relations, weighted: *weighted },
+                )
+            })
+            .unwrap();
+        assert!(mismatches.iter().any(|m| m.detail.contains("non-empty")), "got {mismatches:?}");
+        assert!(mismatches.iter().any(|m| m.detail.contains("stray")), "got {mismatches:?}");
+
+        // Inject 17 corrupt `TAG_ORDER` keys (short keys) and 17 corrupt `TAG_DIRTY` keys to verify
+        // the `mismatches.len() >= 16` cap never exceeds 16.
+        eng.run_maintenance_write(|txn, schema, _dbs| {
+            let def = schema.index_by_id(rid).unwrap();
+            let db = txn.open_subdb(&def.tree_name(), DbFlags::DEFAULT)?;
+            for i in 0u8..17 {
+                txn.put(db, &[TAG_ORDER, i], b"x")?;
+                txn.put(db, &[TAG_DIRTY, i], b"y")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let capped = eng
+            .with_read_pinned(|ro, schema| {
+                let def = schema.index_by_id(rid).unwrap();
+                let db = ro.open_subdb_existing(&def.tree_name(), DbFlags::DEFAULT)?;
+                let IndexKind::Rank { relations, weighted } = &def.kind else { unreachable!() };
+                check_rank(
+                    ro,
+                    &eng.dbs(),
+                    db,
+                    rid,
+                    &def.name,
+                    RankSpec { type_id: def.type_id, relations, weighted: *weighted },
+                )
+            })
+            .unwrap();
+        assert_eq!(capped.len(), 16, "check_rank must cap mismatches at 16: {capped:?}");
     }
 
     #[test]

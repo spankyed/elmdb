@@ -1303,9 +1303,12 @@ fn phase0a_savepoint_panic_guard_and_archived_tiebreak() {
     let fa = t0.field_by_name("a").unwrap().id;
     let fb = t0.field_by_name("b").unwrap().id;
     assert!(fa.0 < fb.0);
-    let synth = CompiledSchema {
-        epoch: base_sc.epoch + 1,
-        types: vec![TypeDef::new(
+    let synth = CompiledSchema::from_parts(
+        base_sc.epoch + 1,
+        base_sc.next_type_id,
+        base_sc.next_rel_kind_id,
+        base_sc.next_index_id,
+        vec![TypeDef::new(
             TypeId(t0.id.0),
             t0.name.clone(),
             false,
@@ -1333,12 +1336,9 @@ fn phase0a_savepoint_panic_guard_and_archived_tiebreak() {
                 },
             ],
         )],
-        relations: vec![],
-        indexes: vec![],
-        next_type_id: base_sc.next_type_id,
-        next_rel_kind_id: base_sc.next_rel_kind_id,
-        next_index_id: base_sc.next_index_id,
-    };
+        vec![],
+        vec![],
+    );
     let dbs = eng_tie.dbs();
     let ek = elmdb_engine::lookup_ext_id_in_txn(&ro, &dbs, "dup-1").unwrap().unwrap();
     let row = elmdb_engine::read_stored_row(&ro, &synth, &dbs, ek).unwrap().unwrap();

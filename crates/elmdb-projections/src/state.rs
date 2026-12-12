@@ -155,82 +155,88 @@ impl<'a, R: KvRead> MemCheckTxn<'a, R> {
 }
 
 pub(crate) struct MemCheckCursor<'txn> {
-    entries: Vec<(&'txn [u8], &'txn [u8])>,
-    pos: Option<usize>,
+    map: &'txn BTreeMap<Vec<u8>, Vec<u8>>,
+    cur_key: Option<&'txn [u8]>,
 }
 
 impl<'txn> KvCursor<'txn> for MemCheckCursor<'txn> {
     fn first(&mut self) -> std::result::Result<Option<KvEntry<'txn>>, StorageError> {
-        if self.entries.is_empty() {
-            self.pos = None;
-            Ok(None)
-        } else {
-            self.pos = Some(0);
-            let (k, v) = self.entries[0];
-            Ok(Some((Cow::Borrowed(k), Cow::Borrowed(v))))
+        match self.map.first_key_value() {
+            Some((k, v)) => {
+                self.cur_key = Some(k.as_slice());
+                Ok(Some((Cow::Borrowed(k.as_slice()), Cow::Borrowed(v.as_slice()))))
+            }
+            None => {
+                self.cur_key = None;
+                Ok(None)
+            }
         }
     }
 
     fn last(&mut self) -> std::result::Result<Option<KvEntry<'txn>>, StorageError> {
-        if self.entries.is_empty() {
-            self.pos = None;
-            Ok(None)
-        } else {
-            let last = self.entries.len() - 1;
-            self.pos = Some(last);
-            let (k, v) = self.entries[last];
-            Ok(Some((Cow::Borrowed(k), Cow::Borrowed(v))))
+        match self.map.last_key_value() {
+            Some((k, v)) => {
+                self.cur_key = Some(k.as_slice());
+                Ok(Some((Cow::Borrowed(k.as_slice()), Cow::Borrowed(v.as_slice()))))
+            }
+            None => {
+                self.cur_key = None;
+                Ok(None)
+            }
         }
     }
 
     fn seek_ge(&mut self, key: &[u8]) -> std::result::Result<Option<KvEntry<'txn>>, StorageError> {
-        let idx = self.entries.partition_point(|(k, _)| *k < key);
-        if idx < self.entries.len() {
-            self.pos = Some(idx);
-            let (k, v) = self.entries[idx];
-            Ok(Some((Cow::Borrowed(k), Cow::Borrowed(v))))
-        } else {
-            self.pos = None;
-            Ok(None)
+        match self.map.range::<[u8], _>((std::ops::Bound::Included(key), std::ops::Bound::Unbounded)).next() {
+            Some((k, v)) => {
+                self.cur_key = Some(k.as_slice());
+                Ok(Some((Cow::Borrowed(k.as_slice()), Cow::Borrowed(v.as_slice()))))
+            }
+            None => {
+                self.cur_key = None;
+                Ok(None)
+            }
         }
     }
 
     fn seek_exact(&mut self, key: &[u8]) -> std::result::Result<Option<KvBytes<'txn>>, StorageError> {
-        match self.entries.binary_search_by_key(&key, |(k, _)| *k) {
-            Ok(idx) => {
-                self.pos = Some(idx);
-                Ok(Some(Cow::Borrowed(self.entries[idx].1)))
+        match self.map.get_key_value(key) {
+            Some((k, v)) => {
+                self.cur_key = Some(k.as_slice());
+                Ok(Some(Cow::Borrowed(v.as_slice())))
             }
-            Err(_) => {
-                self.pos = None;
+            None => {
+                self.cur_key = None;
                 Ok(None)
             }
         }
     }
 
     fn next(&mut self) -> std::result::Result<Option<KvEntry<'txn>>, StorageError> {
-        let Some(p) = self.pos else { return Ok(None) };
-        let next = p + 1;
-        if next < self.entries.len() {
-            self.pos = Some(next);
-            let (k, v) = self.entries[next];
-            Ok(Some((Cow::Borrowed(k), Cow::Borrowed(v))))
-        } else {
-            self.pos = None;
-            Ok(None)
+        let Some(cur) = self.cur_key else { return Ok(None) };
+        match self.map.range::<[u8], _>((std::ops::Bound::Excluded(cur), std::ops::Bound::Unbounded)).next() {
+            Some((k, v)) => {
+                self.cur_key = Some(k.as_slice());
+                Ok(Some((Cow::Borrowed(k.as_slice()), Cow::Borrowed(v.as_slice()))))
+            }
+            None => {
+                self.cur_key = None;
+                Ok(None)
+            }
         }
     }
 
     fn prev(&mut self) -> std::result::Result<Option<KvEntry<'txn>>, StorageError> {
-        let Some(p) = self.pos else { return Ok(None) };
-        if p > 0 {
-            let prev = p - 1;
-            self.pos = Some(prev);
-            let (k, v) = self.entries[prev];
-            Ok(Some((Cow::Borrowed(k), Cow::Borrowed(v))))
-        } else {
-            self.pos = None;
-            Ok(None)
+        let Some(cur) = self.cur_key else { return Ok(None) };
+        match self.map.range::<[u8], _>((std::ops::Bound::Unbounded, std::ops::Bound::Excluded(cur))).next_back() {
+            Some((k, v)) => {
+                self.cur_key = Some(k.as_slice());
+                Ok(Some((Cow::Borrowed(k.as_slice()), Cow::Borrowed(v.as_slice()))))
+            }
+            None => {
+                self.cur_key = None;
+                Ok(None)
+            }
         }
     }
 }
@@ -300,8 +306,7 @@ impl<'a, R: KvRead> KvRead for MemCheckTxn<'a, R> {
 
     fn cursor(&self, db: SubDbHandle) -> std::result::Result<Self::Cursor<'_>, StorageError> {
         if db == self.target_db {
-            let entries: Vec<(&[u8], &[u8])> = self.map.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
-            Ok(OverlayCursor::Mem(MemCheckCursor { entries, pos: None }))
+            Ok(OverlayCursor::Mem(MemCheckCursor { map: &self.map, cur_key: None }))
         } else {
             Ok(OverlayCursor::Backing(self.backing.cursor(db)?))
         }
@@ -556,5 +561,43 @@ mod tests {
         let sel = mem.select(other_db, 1).unwrap().expect("select supported").expect("row 1");
         assert_eq!(sel.0.as_ref(), b"b");
         assert_eq!(sel.1.as_ref(), b"2");
+
+        // Lazy `MemCheckCursor` exercises all `KvCursor` methods on empty & populated maps.
+        let mut cur_empty = mem.cursor(target_db).unwrap();
+        assert!(cur_empty.first().unwrap().is_none());
+        assert!(cur_empty.last().unwrap().is_none());
+        assert!(cur_empty.seek_ge(b"a").unwrap().is_none());
+        assert!(cur_empty.seek_exact(b"a").unwrap().is_none());
+        assert!(cur_empty.next().unwrap().is_none());
+        assert!(cur_empty.prev().unwrap().is_none());
+
+        let mut mem_pop = MemCheckTxn::new(&shim, target_db);
+        mem_pop.put(target_db, b"a", b"1").unwrap();
+        mem_pop.put(target_db, b"c", b"3").unwrap();
+        mem_pop.put(target_db, b"e", b"5").unwrap();
+        let mut cur = mem_pop.cursor(target_db).unwrap();
+        assert!(cur.next().unwrap().is_none());
+        assert!(cur.prev().unwrap().is_none());
+        let (k, v) = cur.first().unwrap().unwrap();
+        assert_eq!((k.as_ref(), v.as_ref()), (b"a".as_slice(), b"1".as_slice()));
+        assert!(cur.prev().unwrap().is_none());
+        assert!(cur.prev().unwrap().is_none());
+        let (k, v) = cur.seek_ge(b"b").unwrap().unwrap();
+        assert_eq!((k.as_ref(), v.as_ref()), (b"c".as_slice(), b"3".as_slice()));
+        let (k, v) = cur.next().unwrap().unwrap();
+        assert_eq!((k.as_ref(), v.as_ref()), (b"e".as_slice(), b"5".as_slice()));
+        assert!(cur.next().unwrap().is_none());
+        assert!(cur.next().unwrap().is_none());
+        let (k, v) = cur.last().unwrap().unwrap();
+        assert_eq!((k.as_ref(), v.as_ref()), (b"e".as_slice(), b"5".as_slice()));
+        let (k, v) = cur.prev().unwrap().unwrap();
+        assert_eq!((k.as_ref(), v.as_ref()), (b"c".as_slice(), b"3".as_slice()));
+        assert_eq!(cur.seek_exact(b"a").unwrap().unwrap().as_ref(), b"1");
+        let (k, _) = cur.next().unwrap().unwrap();
+        assert_eq!(k.as_ref(), b"c");
+        assert!(cur.seek_exact(b"missing").unwrap().is_none());
+        assert!(cur.next().unwrap().is_none());
+        assert!(cur.seek_ge(b"z").unwrap().is_none());
+        assert!(cur.prev().unwrap().is_none());
     }
 }

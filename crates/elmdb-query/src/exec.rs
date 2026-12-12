@@ -212,6 +212,14 @@ pub struct QueryOutput {
 }
 
 /// Pull-based batched physical stream operator (L1-resident 256-key batches with `demand` clamping).
+struct TypeMergeLeg {
+    type_id: TypeId,
+    after: Option<EntityKey>,
+    pending: Vec<EntityKey>,
+    pending_pos: usize,
+    done: bool,
+}
+
 enum StreamOp {
     Vec(VecStreamOp),
     TypeScan {
@@ -221,6 +229,15 @@ enum StreamOp {
         pending: Vec<EntityKey>,
         pending_pos: usize,
         done: bool,
+    },
+    TypesMerge {
+        legs: Vec<TypeMergeLeg>,
+        include_trashed: bool,
+        last_emitted: Option<EntityKey>,
+    },
+    OrderIndex {
+        cursor: Box<order::OrderIndexChunkCursor>,
+        tmp: Vec<(EntityKey, Option<String>)>,
     },
     AllEntities {
         include_trashed: bool,
@@ -324,6 +341,82 @@ impl StreamOp {
                     ctx.explain.batches_pulled += 1;
                     Ok(true)
                 }
+            }
+            Self::TypesMerge { legs, include_trashed, last_emitted } => {
+                while (out.len as usize) < cap {
+                    let mut best: Option<(usize, EntityKey)> = None;
+                    for (idx, leg) in legs.iter_mut().enumerate() {
+                        loop {
+                            while leg.pending_pos < leg.pending.len() {
+                                let ek = leg.pending[leg.pending_pos];
+                                if ctx.force_unoptimized && !*include_trashed {
+                                    ctx.check_cancel()?;
+                                    if !matches!(ctx.read_header_meta(ek)?, Some((_, false))) {
+                                        leg.pending_pos += 1;
+                                        continue;
+                                    }
+                                }
+                                break;
+                            }
+                            if leg.pending_pos < leg.pending.len() || leg.done {
+                                break;
+                            }
+                            ctx.check_cancel()?;
+                            let keys = if *include_trashed || ctx.force_unoptimized {
+                                scan_type_keys_in_range(ctx.txn, &ctx.dbs, leg.type_id, leg.after, None, cap)?
+                            } else {
+                                scan_live_type_keys_in_range(ctx.txn, &ctx.dbs, leg.type_id, leg.after, None, cap)?
+                            };
+                            if keys.is_empty() {
+                                leg.done = true;
+                                break;
+                            }
+                            // mutant-skip: replace < with > in StreamOp::next_batch
+                            // Short-circuit optimization: without it, the next call sees an empty scan and sets `leg.done = true` identically.
+                            if keys.len() < cap {
+                                leg.done = true;
+                            }
+                            leg.after = keys.last().copied();
+                            leg.pending = keys;
+                            leg.pending_pos = 0;
+                        }
+                        if leg.pending_pos < leg.pending.len() {
+                            let ek = leg.pending[leg.pending_pos];
+                            // mutant-skip: replace < with <= in StreamOp::next_batch
+                            // Equivalent: `type_ids` are deduplicated so distinct types never share an `EntityKey`.
+                            if best.is_none_or(|(_, b)| ek < b) {
+                                best = Some((idx, ek));
+                            }
+                        }
+                    }
+                    let Some((best_idx, ek)) = best else {
+                        break;
+                    };
+                    legs[best_idx].pending_pos += 1;
+                    if *last_emitted != Some(ek) {
+                        *last_emitted = Some(ek);
+                        out.push(ek, 0.0);
+                    }
+                }
+                if out.is_empty() {
+                    Ok(false)
+                } else {
+                    ctx.explain.batches_pulled += 1;
+                    Ok(true)
+                }
+            }
+            Self::OrderIndex { cursor, tmp } => {
+                tmp.clear();
+                let n = cursor.next_chunk(ctx.txn, &ctx.dbs, cap, tmp)?;
+                if n == 0 {
+                    return Ok(false);
+                }
+                for (ek, ext_id) in tmp.drain(..) {
+                    ctx.record_resolved_ext_id(ek, ext_id);
+                    out.push(ek, 0.0);
+                }
+                ctx.explain.batches_pulled += 1;
+                Ok(true)
             }
             Self::AllEntities { include_trashed, after_key, done } => {
                 if *done {
@@ -508,6 +601,7 @@ struct ExecCtx<'a, R: KvRead> {
     heap_used: usize,
     row_cache: FxHashMap<EntityKey, PackedRow>,
     raw_row_cache: FxHashMap<EntityKey, Vec<u8>>,
+    visibility_cache: FxHashMap<EntityKey, Option<bool>>,
     resolved_ext_ids: FxHashMap<EntityKey, String>,
     resolved_ext_ids_bytes: usize,
     collect_ext_ids: bool,
@@ -777,31 +871,6 @@ impl<'a, R: KvRead> ExecCtx<'a, R> {
         }
         Ok(val)
     }
-
-    fn load_row(&mut self, key: EntityKey) -> Result<Option<PackedRow>> {
-        if let Some(cached) = self.row_cache.get(&key) {
-            return Ok(Some(cached.clone()));
-        }
-        let row = if let Some(raw) = self.take_raw_row(key) {
-            self.decode_row_from_raw(key, &raw, None)?
-        } else {
-            let Some(r) = read_packed_row(self.txn, &self.dbs, key)? else {
-                return Ok(None);
-            };
-            r
-        };
-        self.explain.rows_scanned += 1;
-        // Keep bounded row cache only when the cached row fits comfortably within remaining heap budget.
-        let approx = estimate_row_bytes(&row);
-        if self.row_cache.len() < 4096
-            && approx <= 16_384
-            && self.heap_used.saturating_add(approx) <= self.budgets.max_heap_bytes
-        {
-            self.heap_used = self.heap_used.saturating_add(approx);
-            self.row_cache.insert(key, row.clone());
-        }
-        Ok(Some(row))
-    }
 }
 
 fn plan_benefits_from_raw_cache(root: &LogicalNode) -> bool {
@@ -850,10 +919,6 @@ fn estimate_projected_row_bytes(
     64 + ext_id.len()
         + fields.values().map(|v| 16 + estimate_value_bytes(v)).sum::<usize>()
         + extra.iter().map(|(k, v)| 24 + k.len() + estimate_value_bytes(v)).sum::<usize>()
-}
-
-fn estimate_row_bytes(row: &PackedRow) -> usize {
-    estimate_projected_row_bytes(&row.header.ext_id, &row.fields, &row.extra)
 }
 
 fn precompile_plan_regexes(node: &LogicalNode, cache: &mut FxHashMap<String, Regex>) -> Result<()> {
@@ -1097,7 +1162,7 @@ impl QueryEngine {
             collators: &self.collators,
             csr_cache: scope.map(|_| &self.csr_cache),
             meta_cache: meta_ref,
-            cached_strategy: strategy_opt.as_ref(),
+            cached_strategy: strategy_opt.as_deref(),
             order_plan_consumed: false,
             budgets,
             recorder,
@@ -1105,6 +1170,7 @@ impl QueryEngine {
             heap_used: 0,
             row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
+            visibility_cache: FxHashMap::default(),
             resolved_ext_ids: FxHashMap::default(),
             resolved_ext_ids_bytes: 0,
             collect_ext_ids: plan_benefits_from_ext_ids(&plan.root),
@@ -1366,96 +1432,147 @@ fn materialize_hits<R: KvRead>(
         }
     }
 
-    let mut out = Vec::with_capacity(pairs.len());
-    for (ek, score) in pairs {
-        ctx.check_cancel()?;
-        let row_opt = ctx.load_row(ek)?;
-
-        let proj_row = match fields {
-            Some(fm) => {
-                ctx.recorder.record_point_entity(ek, fm);
-                if let Some(ref row) = row_opt {
-                    let mut proj_fields = BTreeMap::new();
-                    for (&fid, val) in &row.fields {
-                        if fm.contains(fid) {
-                            proj_fields.insert(fid, val.clone());
-                        }
-                    }
-                    let row_bytes = 64
-                        + row.header.ext_id.len()
-                        + proj_fields.values().map(|v| 16 + estimate_value_bytes(v)).sum::<usize>();
-                    ctx.charge_heap(row_bytes)?;
-                    Some(ProjectedRow {
-                        key: ek,
-                        id: row.header.ext_id.clone(),
-                        type_id: row.header.type_id,
-                        trashed: row.header.is_trashed(),
-                        fields: proj_fields,
-                        extra: BTreeMap::new(),
-                    })
-                } else {
-                    None
-                }
-            }
-            None => None,
-        };
-
-        let hit_highlights = if highlights {
-            let mut hl_map: BTreeMap<String, Vec<(u32, usize, usize)>> = BTreeMap::new();
-            for (spec_idx, &(index_id, query, phrase, prefix)) in bm25_specs.iter().enumerate() {
-                let Some(def) = ctx.schema.index_by_id(index_id) else { continue };
-                let IndexKind::Text { fields: idx_fields } = &def.kind else { continue };
-                let Some(tdef) = ctx.schema.type_by_id(def.type_id) else { continue };
-
-                // Record read dependency on every indexed text field so live `watchHits({ highlights: true })` stays sound!
-                let mut text_mask = FieldMask::empty();
+    // Build minimal projected FieldMask (requested row fields U highlight text fields) and fetch
+    // unique primary rows in ascending `EntityKey` order for B-tree locality & zero unused blob reads!
+    let mut needed_mask = fields.cloned().unwrap_or_else(FieldMask::empty);
+    if highlights {
+        for &(index_id, _, _, _) in bm25_specs {
+            if let Some(def) = ctx.schema.index_by_id(index_id)
+                && let IndexKind::Text { fields: idx_fields } = &def.kind
+            {
                 for &(fid, _) in idx_fields {
-                    text_mask.insert(fid);
+                    needed_mask.insert(fid);
                 }
-                ctx.recorder.record_point_entity(ek, &text_mask);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for chunk in pairs.chunks(BATCH_SIZE) {
+        let mut sorted_keys: Vec<EntityKey> = chunk.iter().map(|(ek, _)| *ek).collect();
+        sorted_keys.sort_unstable();
+        sorted_keys.dedup();
 
-                if let Some(ref row) = row_opt
-                    && row.header.type_id == def.type_id
-                {
-                    let field_defs: Vec<(FieldId, &str)> = idx_fields
-                        .iter()
-                        .filter_map(|&(fid, _)| tdef.field_by_id(fid).map(|f| (fid, f.name.as_str())))
-                        .collect();
-                    let expanded = expanded_prefix_sets.get(spec_idx).and_then(Option::as_ref);
-                    let computed = text::compute_highlights(row, &field_defs, query, phrase, prefix, expanded);
-                    for (fname, spans) in computed {
-                        let entry = hl_map.entry(fname).or_default();
-                        if entry.is_empty() {
-                            *entry = spans;
-                        } else {
-                            entry.extend(spans);
-                            entry.sort_unstable();
-                            let mut merged: Vec<(u32, usize, usize)> = Vec::with_capacity(entry.len());
-                            for (el, s, e) in entry.drain(..) {
-                                if let Some(last) = merged.last_mut()
-                                    && last.0 == el
-                                    && s <= last.2
-                                {
-                                    last.2 = last.2.max(e);
-                                } else {
-                                    merged.push((el, s, e));
-                                }
+        let mut loaded_rows: FxHashMap<EntityKey, PackedRow> = FxHashMap::default();
+        loaded_rows.reserve(sorted_keys.len());
+        let mut chunk_temp_bytes: usize = 0;
+        for ek in sorted_keys {
+            ctx.check_cancel()?;
+            let row_opt = if let Some(raw) = ctx.raw_row_cache.get(&ek) {
+                Some(decode_row_projected(
+                    raw,
+                    |fid| needed_mask.contains(fid),
+                    |fid| Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(ek, fid))?.map(std::borrow::Cow::into_owned)),
+                )?)
+            } else if let Some(raw) = ctx.txn.get(ctx.dbs.entities, &ek.to_ne_bytes())? {
+                ctx.explain.rows_scanned += 1;
+                Some(decode_row_projected(
+                    &raw,
+                    |fid| needed_mask.contains(fid),
+                    |fid| Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(ek, fid))?.map(std::borrow::Cow::into_owned)),
+                )?)
+            } else {
+                None
+            };
+            if let Some(row) = row_opt {
+                let decoded_bytes = 64
+                    + row.header.ext_id.len()
+                    + row.fields.values().map(|v| 16 + estimate_value_bytes(v)).sum::<usize>();
+                ctx.charge_heap(decoded_bytes)?;
+                chunk_temp_bytes = chunk_temp_bytes.saturating_add(decoded_bytes);
+                loaded_rows.insert(ek, row);
+            }
+        }
+
+        for &(ek, score) in chunk {
+            ctx.check_cancel()?;
+            let row_opt = loaded_rows.get(&ek);
+
+            let proj_row = match fields {
+                Some(fm) => {
+                    ctx.recorder.record_point_entity(ek, fm);
+                    if let Some(row) = row_opt {
+                        let mut proj_fields = BTreeMap::new();
+                        for (&fid, val) in &row.fields {
+                            if fm.contains(fid) {
+                                proj_fields.insert(fid, val.clone());
                             }
-                            *entry = merged;
+                        }
+                        let row_bytes = 64
+                            + row.header.ext_id.len()
+                            + proj_fields.values().map(|v| 16 + estimate_value_bytes(v)).sum::<usize>();
+                        ctx.charge_heap(row_bytes)?;
+                        Some(ProjectedRow {
+                            key: ek,
+                            id: row.header.ext_id.clone(),
+                            type_id: row.header.type_id,
+                            trashed: row.header.is_trashed(),
+                            fields: proj_fields,
+                            extra: BTreeMap::new(),
+                        })
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+
+            let hit_highlights = if highlights {
+                let mut hl_map: BTreeMap<String, Vec<(u32, usize, usize)>> = BTreeMap::new();
+                for (spec_idx, &(index_id, query, phrase, prefix)) in bm25_specs.iter().enumerate() {
+                    let Some(def) = ctx.schema.index_by_id(index_id) else { continue };
+                    let IndexKind::Text { fields: idx_fields } = &def.kind else { continue };
+                    let Some(tdef) = ctx.schema.type_by_id(def.type_id) else { continue };
+
+                    // Record read dependency on every indexed text field so live `watchHits({ highlights: true })` stays sound!
+                    let mut text_mask = FieldMask::empty();
+                    for &(fid, _) in idx_fields {
+                        text_mask.insert(fid);
+                    }
+                    ctx.recorder.record_point_entity(ek, &text_mask);
+
+                    if let Some(row) = row_opt
+                        && row.header.type_id == def.type_id
+                    {
+                        let field_defs: Vec<(FieldId, &str)> = idx_fields
+                            .iter()
+                            .filter_map(|&(fid, _)| tdef.field_by_id(fid).map(|f| (fid, f.name.as_str())))
+                            .collect();
+                        let expanded = expanded_prefix_sets.get(spec_idx).and_then(Option::as_ref);
+                        let computed = text::compute_highlights(row, &field_defs, query, phrase, prefix, expanded);
+                        for (fname, spans) in computed {
+                            let entry = hl_map.entry(fname).or_default();
+                            if entry.is_empty() {
+                                *entry = spans;
+                            } else {
+                                entry.extend(spans);
+                                entry.sort_unstable();
+                                let mut merged: Vec<(u32, usize, usize)> = Vec::with_capacity(entry.len());
+                                for (el, s, e) in entry.drain(..) {
+                                    if let Some(last) = merged.last_mut()
+                                        && last.0 == el
+                                        && s <= last.2
+                                    {
+                                        last.2 = last.2.max(e);
+                                    } else {
+                                        merged.push((el, s, e));
+                                    }
+                                }
+                                *entry = merged;
+                            }
                         }
                     }
                 }
-            }
-            let hl_bytes: usize = hl_map.iter().map(|(k, v)| 32 + k.len() + v.len() * 24).sum();
-            if hl_bytes > 0 {
+                let hl_bytes: usize = hl_map.iter().map(|(k, v)| 32 + k.len() + v.len() * 24).sum();
                 ctx.charge_heap(hl_bytes)?;
-            }
-            Some(hl_map)
-        } else {
-            None
-        };
+                Some(hl_map)
+            } else {
+                None
+            };
 
-        out.push(HitOutput { key: ek, score, row: proj_row, highlights: hit_highlights });
+            out.push(HitOutput { key: ek, score, row: proj_row, highlights: hit_highlights });
+        }
+        drop(loaded_rows);
+        ctx.heap_used = ctx.heap_used.saturating_sub(chunk_temp_bytes);
     }
     Ok(out)
 }
@@ -1818,12 +1935,22 @@ fn index_has_aux_spillover<R: KvRead>(
     db: SubDbHandle,
     m: &CompoundIndexMatch,
 ) -> Result<bool> {
+    // When every column of the index is bound by an exact `Eq` predicate whose combined encoded
+    // payload fits in `TAG_MAIN` (verified by `compute_compound_bounds`), no matching row can live
+    // in `TAG_LONG`, `TAG_WITHOUT`, or `TAG_UNORDERED`. Skip all aux scans and aux watch ranges.
+    if m.eq_conjuncts.len() == m.index_fields.len() {
+        return Ok(false);
+    }
     // Always record ALL potentially relevant aux partitions BEFORE any early return so callers
     // that proceed to scan `TAG_WITHOUT`/`TAG_UNORDERED` (e.g. `eval_filter` General Path B)
     // never miss a watch invalidation dependency!
-    ctx.recorder.record_subdb_range(m.index_id, &[0x04], &[0x05]);
+    ctx.recorder.record_subdb_range(m.index_id, value::RANGE_LONG.0, value::RANGE_LONG.1);
     if !m.binds_all_columns() {
-        ctx.recorder.record_subdb_range(m.index_id, &[0x02], &[0x04]);
+        ctx.recorder.record_subdb_range(
+            m.index_id,
+            value::RANGE_WITHOUT_AND_UNORDERED.0,
+            value::RANGE_WITHOUT_AND_UNORDERED.1,
+        );
         value::has_any_aux_keys(ctx.txn, db)
     } else {
         value::has_long_keys(ctx.txn, db)
@@ -2155,14 +2282,14 @@ fn try_covering_rows<R: KvRead>(
             include_len,
             preview_field,
             order_col_spec,
-            Some((vec![0x01], vec![0x02])),
+            Some((value::RANGE_MAIN.0.to_vec(), value::RANGE_MAIN.1.to_vec())),
         )
     } else {
         return Ok(None);
     };
 
     let Some((start_inc, end_exc)) = byte_range else {
-        ctx.recorder.record_subdb_range(index_id, &[0x01], &[0x02]);
+        ctx.recorder.record_subdb_range(index_id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
         if order_field.is_some() {
             ctx.explain.order_pushdown = Some(index_name);
         }
@@ -2171,8 +2298,8 @@ fn try_covering_rows<R: KvRead>(
     };
     if !defer_topk_record {
         if conjuncts.is_empty() && order_field.is_some() {
-            // Unfiltered order scan without TopK watermark must cover all 4 partitions (`0x01..0x05`).
-            ctx.recorder.record_subdb_range(index_id, &[0x01], &[0x05]);
+            // Unfiltered order scan without TopK watermark must cover all 4 partitions (`TAG_MAIN..=TAG_LONG`).
+            ctx.recorder.record_subdb_range(index_id, value::RANGE_ALL_DATA.0, value::RANGE_ALL_DATA.1);
         } else {
             ctx.recorder.record_subdb_range(index_id, &start_inc, &end_exc);
         }
@@ -2367,7 +2494,7 @@ fn try_covering_rows<R: KvRead>(
             };
             ctx.recorder.record_topk_watermark(type_id, of, dir, &boundary_val, last.key);
         } else {
-            ctx.recorder.record_subdb_range(index_id, &[0x01], &[0x05]);
+            ctx.recorder.record_subdb_range(index_id, value::RANGE_ALL_DATA.0, value::RANGE_ALL_DATA.1);
         }
     }
     if order_field.is_some() {
@@ -2408,7 +2535,7 @@ fn eval_terminal<R: KvRead>(
                 {
                     let count = match m.byte_range {
                         None => {
-                            ctx.recorder.record_subdb_range(m.index_id, &[0x01], &[0x02]);
+                            ctx.recorder.record_subdb_range(m.index_id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
                             0
                         }
                         Some((ref start_inc, ref end_exc)) => {
@@ -2595,24 +2722,30 @@ fn eval_terminal<R: KvRead>(
                 && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
                 && let Some(db) = ctx.open_index_ro(idx.id)?
             {
-                ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x05]);
+                ctx.recorder.record_subdb_range(idx.id, value::RANGE_ALL_DATA.0, value::RANGE_ALL_DATA.1);
                 if !value::has_long_keys(ctx.txn, db)? && !value::has_unordered_keys(ctx.txn, db)? {
                     let mut acc = ExactSum::default();
                     let cancel = ctx.budgets.cancel;
-                    value::for_each_range_header(ctx.txn, db, &[0x01], &[0x02], |payload, count| {
-                        if let Some(flag) = cancel
-                            && flag.load(AtomicOrd::Relaxed)
-                        {
-                            return Err(ElmdbError::new(ErrorCode::Cancelled, "query cancelled"));
-                        }
-                        if let Some((hi, delta)) = value::decode_compound_numeric_pair(payload, 0)? {
-                            let lo = delta as f64;
-                            if !acc.add_repeated(hi, count) || (lo != 0.0 && !acc.add_repeated(lo, count)) {
-                                return Err(ElmdbError::new(ErrorCode::ResourceLimit, "sum overflowed finite f64"));
+                    value::for_each_range_header(
+                        ctx.txn,
+                        db,
+                        value::RANGE_MAIN.0,
+                        value::RANGE_MAIN.1,
+                        |payload, count| {
+                            if let Some(flag) = cancel
+                                && flag.load(AtomicOrd::Relaxed)
+                            {
+                                return Err(ElmdbError::new(ErrorCode::Cancelled, "query cancelled"));
                             }
-                        }
-                        Ok(())
-                    })?;
+                            if let Some((hi, delta)) = value::decode_compound_numeric_pair(payload, 0)? {
+                                let lo = delta as f64;
+                                if !acc.add_repeated(hi, count) || (lo != 0.0 && !acc.add_repeated(lo, count)) {
+                                    return Err(ElmdbError::new(ErrorCode::ResourceLimit, "sum overflowed finite f64"));
+                                }
+                            }
+                            Ok(())
+                        },
+                    )?;
                     let total = acc
                         .try_total()
                         .ok_or_else(|| ElmdbError::new(ErrorCode::ResourceLimit, "sum overflowed finite f64"))?;
@@ -2660,6 +2793,55 @@ fn eval_terminal<R: KvRead>(
             Ok(QueryResult::Sum(total))
         }
         TerminalSpec::MinMax(field) => {
+            // 2-seek O(log N) covering single-field `Value` index MinMax pushdown (zero entity reads!).
+            if !ctx.force_unoptimized
+                && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = input
+                && let Some(tdef) = ctx.schema.type_by_id(*type_id)
+                && let Some(fdef) = tdef.field_by_id(*field)
+                && let Some(hint) = field_decode_hint(&fdef.kind)
+                && let Some(idx) = ctx.find_ready_value_index(*type_id, *field)?
+                && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
+                && let Some(db) = ctx.open_index_ro(idx.id)?
+            {
+                ctx.recorder.record_subdb_range(idx.id, value::RANGE_ALL_DATA.0, value::RANGE_ALL_DATA.1);
+                if !value::has_long_keys(ctx.txn, db)? && !value::has_unordered_keys(ctx.txn, db)? {
+                    let mut cur = ctx.txn.cursor(db)?;
+                    let min_v = match cur.seek_ge(value::RANGE_MAIN.0)? {
+                        Some((k, _)) => match k
+                            .strip_prefix(&[value::TAG_MAIN])
+                            .and_then(|r| r.len().checked_sub(8).map(|n| &r[..n]))
+                        {
+                            Some(payload) if !payload.is_empty() => value::decode_compound_column(payload, 0, hint)?,
+                            _ => None,
+                        },
+                        None => None,
+                    };
+                    let max_v = if min_v.is_some() {
+                        let last = match cur.seek_ge(value::RANGE_MAIN.1)? {
+                            Some(_) => cur.prev()?,
+                            None => cur.last()?,
+                        };
+                        match last {
+                            Some((k, _)) => match k
+                                .strip_prefix(&[value::TAG_MAIN])
+                                .and_then(|r| r.len().checked_sub(8).map(|n| &r[..n]))
+                            {
+                                Some(payload) if !payload.is_empty() => {
+                                    value::decode_compound_column(payload, 0, hint)?
+                                }
+                                _ => None,
+                            },
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    ctx.explain.pushed_filters.push("CoveringMinMax".to_string());
+                    ctx.explain.rows_returned = 1;
+                    return Ok(QueryResult::MinMax { min: min_v, max: max_v });
+                }
+            }
+
             let mut stream = eval_stream(ctx, input, None)?;
             let mut batch = KeyBatch::default();
             let mut min_v: Option<CanonicalValue> = None;
@@ -2697,7 +2879,7 @@ fn eval_terminal<R: KvRead>(
                 && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
                 && let Some(db) = ctx.open_index_ro(idx.id)?
             {
-                ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x05]);
+                ctx.recorder.record_subdb_range(idx.id, value::RANGE_ALL_DATA.0, value::RANGE_ALL_DATA.1);
                 if !value::has_long_keys(ctx.txn, db)? && !value::has_unordered_keys(ctx.txn, db)? {
                     ctx.check_cancel()?;
                     let mut counts: Vec<(CanonicalValue, u64)> = Vec::new();
@@ -2709,24 +2891,30 @@ fn eval_terminal<R: KvRead>(
                     let cancel = ctx.budgets.cancel;
                     let mut heap_used = ctx.heap_used;
                     let max_heap = ctx.budgets.max_heap_bytes;
-                    value::for_each_range_header(ctx.txn, db, &[0x01], &[0x02], |payload, n| {
-                        if let Some(flag) = cancel
-                            && flag.load(AtomicOrd::Relaxed)
-                        {
-                            return Err(ElmdbError::new(ErrorCode::Cancelled, "query cancelled"));
-                        }
-                        if let Some(val) = value::decode_compound_column(payload, 0, hint)? {
-                            heap_used = heap_used.saturating_add(48 + estimate_value_bytes(&val));
-                            if heap_used > max_heap {
-                                return Err(ElmdbError::new(
-                                    ErrorCode::ResourceLimit,
-                                    format!("query exceeded heap budget ({max_heap} B)"),
-                                ));
+                    value::for_each_range_header(
+                        ctx.txn,
+                        db,
+                        value::RANGE_MAIN.0,
+                        value::RANGE_MAIN.1,
+                        |payload, n| {
+                            if let Some(flag) = cancel
+                                && flag.load(AtomicOrd::Relaxed)
+                            {
+                                return Err(ElmdbError::new(ErrorCode::Cancelled, "query cancelled"));
                             }
-                            counts.push((val, n));
-                        }
-                        Ok(())
-                    })?;
+                            if let Some(val) = value::decode_compound_column(payload, 0, hint)? {
+                                heap_used = heap_used.saturating_add(48 + estimate_value_bytes(&val));
+                                if heap_used > max_heap {
+                                    return Err(ElmdbError::new(
+                                        ErrorCode::ResourceLimit,
+                                        format!("query exceeded heap budget ({max_heap} B)"),
+                                    ));
+                                }
+                                counts.push((val, n));
+                            }
+                            Ok(())
+                        },
+                    )?;
                     ctx.heap_used = heap_used;
                     counts.sort_by(|a, b| compare_values_total(&a.0, &b.0));
                     ctx.explain.pushed_filters.push("CoveringGroupBy".to_string());
@@ -2787,6 +2975,9 @@ fn eval_terminal<R: KvRead>(
             let mut stream = eval_stream(ctx, input, None)?;
             let mut batch = KeyBatch::default();
             let mut out = Vec::new();
+            let txn = ctx.txn;
+            let dbs = ctx.dbs;
+            let mut adj_cur = txn.cursor(dbs.adj)?;
             while stream.next_batch(ctx, BATCH_SIZE as u16, &mut batch)? {
                 for i in 0..batch.len as usize {
                     let ek = batch.keys[i];
@@ -2796,18 +2987,20 @@ fn eval_terminal<R: KvRead>(
                     ctx.recorder.record_edge_adj(ek, rel_kinds, *dir);
                     let mut deg = 0u64;
                     if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
-                        for (dst, _, _) in scan_adj_out_raw(ctx.txn, &ctx.dbs, ek, rel_kinds)? {
+                        elmdb_engine::visit_adj_out_with_cursor(&mut adj_cur, ek, rel_kinds, |dst, _, _| {
                             if is_entity_visible(ctx, dst, include_trashed)? {
                                 deg += 1;
                             }
-                        }
+                            Ok(())
+                        })?;
                     }
                     if matches!(dir, EdgeDir::In | EdgeDir::Both) {
-                        for (src, _, _) in scan_adj_in_raw(ctx.txn, &ctx.dbs, ek, rel_kinds)? {
+                        elmdb_engine::visit_adj_in_with_cursor(&mut adj_cur, ek, rel_kinds, |src, _, _| {
                             if is_entity_visible(ctx, src, include_trashed)? {
                                 deg += 1;
                             }
-                        }
+                            Ok(())
+                        })?;
                     }
                     ctx.charge_heap(16)?;
                     out.push((ek, deg));
@@ -2881,49 +3074,16 @@ fn eval_source<R: KvRead>(ctx: &mut ExecCtx<'_, R>, src: &SourceSpec, limit_hint
             Ok(op.with_limit(limit_hint))
         }
         SourceSpec::Types { type_ids, include_trashed } => {
-            let cap = limit_hint.unwrap_or(u64::MAX).min(usize::MAX as u64) as usize;
-            let mut out = Vec::new();
-            // Deduplicate `type_ids` first and never early-truncate before sorting across multiple types!
             let mut uniq_types: Vec<TypeId> = type_ids.clone();
             uniq_types.sort_unstable();
             uniq_types.dedup();
+            let mut legs = Vec::with_capacity(uniq_types.len());
             for tid in uniq_types {
                 ctx.recorder.record_type_scan(tid);
-                let mut after: Option<EntityKey> = None;
-                loop {
-                    ctx.check_cancel()?;
-                    let keys = if *include_trashed || ctx.force_unoptimized {
-                        scan_type_keys_in_range(ctx.txn, &ctx.dbs, tid, after, None, BATCH_SIZE)?
-                    } else {
-                        scan_live_type_keys_in_range(ctx.txn, &ctx.dbs, tid, after, None, BATCH_SIZE)?
-                    };
-                    if keys.is_empty() {
-                        break;
-                    }
-                    let full_chunk = keys.len() == BATCH_SIZE;
-                    after = keys.last().copied();
-                    for ek in keys {
-                        ctx.check_cancel()?;
-                        if ctx.force_unoptimized && !*include_trashed {
-                            let Some((_, is_trashed)) = ctx.read_header_meta(ek)? else {
-                                continue;
-                            };
-                            if is_trashed {
-                                continue;
-                            }
-                        }
-                        ctx.charge_heap(16)?;
-                        out.push((ek, 0.0));
-                    }
-                    if !full_chunk {
-                        break;
-                    }
-                }
+                legs.push(TypeMergeLeg { type_id: tid, after: None, pending: Vec::new(), pending_pos: 0, done: false });
             }
-            out.sort_by_key(|(k, _)| *k);
-            out.dedup_by_key(|(k, _)| *k);
-            out.truncate(cap);
-            Ok(StreamOp::from_vec(out))
+            let op = StreamOp::TypesMerge { legs, include_trashed: *include_trashed, last_emitted: None };
+            Ok(op.with_limit(limit_hint))
         }
         SourceSpec::AllEntities { include_trashed } => {
             ctx.recorder.record_all_entities();
@@ -2963,17 +3123,22 @@ fn eval_source<R: KvRead>(ctx: &mut ExecCtx<'_, R>, src: &SourceSpec, limit_hint
 /// bounded 16-key range probes, enabling rarest-first `AND` execution and early empty short-circuit.
 fn estimate_conjunct_cost<R: KvRead>(ctx: &ExecCtx<'_, R>, type_id: TypeId, expr: &FilterExpr) -> Result<u64> {
     match expr {
-        FilterExpr::Eq(field, val) if !matches!(val, CanonicalValue::Null) => {
+        FilterExpr::Eq(field, CanonicalValue::Null) | FilterExpr::IsNull(field) => {
+            if let Some(idx) = ctx.find_ready_value_index(type_id, *field)?
+                && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
+                && let Some(db) = ctx.open_index_ro(idx.id)?
+            {
+                return value::count_without_keys(ctx.txn, db);
+            }
+            Ok(u64::MAX / 2)
+        }
+        FilterExpr::Eq(field, val) => {
             if let Some(idx) = ctx.find_ready_value_index(type_id, *field)?
                 && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
                 && matches!(value::encode_compound_values(&[val]), ValueKeyClass::Indexed(_))
                 && let Some(db) = ctx.open_index_ro(idx.id)?
             {
-                let mut est = value::count_eq(ctx.txn, db, &[val])?;
-                if value::has_long_keys(ctx.txn, db)? {
-                    est = est.saturating_add(16);
-                }
-                return Ok(est);
+                return value::count_eq(ctx.txn, db, &[val]);
             }
             Ok(u64::MAX / 4)
         }
@@ -3064,7 +3229,7 @@ fn eval_filter<R: KvRead>(
                 && !index_has_aux_spillover(ctx, db, &m)?
             {
                 let Some((start_inc, end_exc)) = m.byte_range.clone() else {
-                    ctx.recorder.record_subdb_range(m.index_id, &[0x01], &[0x02]);
+                    ctx.recorder.record_subdb_range(m.index_id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
                     ctx.explain.pushed_filters.push(format!("CompoundEmpty({})", m.index_name));
                     return Ok(StreamOp::empty());
                 };
@@ -3121,7 +3286,7 @@ fn eval_filter<R: KvRead>(
             let has_aux = index_has_aux_spillover(ctx, db, &m)?;
             let mut keys = match m.byte_range.clone() {
                 None => {
-                    ctx.recorder.record_subdb_range(m.index_id, &[0x01], &[0x02]);
+                    ctx.recorder.record_subdb_range(m.index_id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
                     Vec::new()
                 }
                 Some((start_inc, end_exc)) => {
@@ -3276,10 +3441,21 @@ fn try_pushdown_conjunct<R: KvRead>(
     conjunct: &FilterExpr,
 ) -> Result<Option<(Vec<EntityKey>, bool, String)>> {
     match conjunct {
-        FilterExpr::Eq(field, val) => {
-            if matches!(val, CanonicalValue::Null) {
+        FilterExpr::IsNull(field) | FilterExpr::Eq(field, CanonicalValue::Null) => {
+            let Some(idx) = ctx.find_ready_value_index_cached(type_id, *field)? else {
+                return Ok(None);
+            };
+            if !matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1) {
                 return Ok(None);
             }
+            let Some(db) = ctx.open_index_ro(idx.id)? else {
+                return Ok(None);
+            };
+            ctx.recorder.record_subdb_range(idx.id, value::RANGE_WITHOUT.0, value::RANGE_WITHOUT.1);
+            let keys = value::scan_without_keys(ctx.txn, db)?;
+            Ok(Some((keys, false, format!("ValueIsNull({})", idx.name))))
+        }
+        FilterExpr::Eq(field, val) => {
             let Some(idx) = ctx.find_ready_value_index_cached(type_id, *field)? else {
                 return Ok(None);
             };
@@ -3304,9 +3480,15 @@ fn try_pushdown_conjunct<R: KvRead>(
                             value::lookup_eq(ctx.txn, db, &[val])?
                         }
                     } else {
-                        // Compound index: prefix scan covers TAG_MAIN + aux partitions (TAG_WITHOUT/TAG_UNORDERED/TAG_LONG)
-                        // because rows with missing/unordered trailing fields live in TAG_WITHOUT/TAG_UNORDERED!
-                        ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x05]);
+                        // Compound index: record exact `[start_inc, end_exc)` prefix in TAG_MAIN plus aux partitions!
+                        match value::compute_compound_bounds(&[val], value::TrailingBound::None) {
+                            value::CompoundBounds::Range(start_inc, end_exc) => {
+                                ctx.recorder.record_subdb_range(idx.id, &start_inc, &end_exc);
+                            }
+                            _ => {
+                                ctx.recorder.record_subdb_range(idx.id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
+                            }
+                        }
                         if ctx.collect_ext_ids {
                             let pairs = value::scan_range_with_ext_ids(
                                 ctx.txn,
@@ -3327,24 +3509,28 @@ fn try_pushdown_conjunct<R: KvRead>(
                             value::scan_range(ctx.txn, db, Some((&[val], true)), Some((&[val], true)), false, None)?
                         }
                     };
-                    ctx.recorder.record_subdb_range(idx.id, &[0x04], &[0x05]);
-                    let long_keys = value::scan_long_keys(ctx.txn, db)?;
-                    let mut needs_residual = !long_keys.is_empty();
-                    keys.extend(long_keys);
+                    // On a single-field index, an `Indexed(_)` scalar can NEVER match a row in `TAG_LONG`
+                    // (which only holds >448 B strings/dangling refs), so skip `TAG_LONG` completely!
+                    let mut needs_residual = false;
                     if !is_single {
-                        let without_keys = value::scan_without_keys(ctx.txn, db)?;
-                        let unordered_keys = value::scan_unordered_keys(ctx.txn, db)?;
-                        if !without_keys.is_empty() || !unordered_keys.is_empty() {
+                        ctx.recorder.record_subdb_range(idx.id, value::RANGE_AUX_ALL.0, value::RANGE_AUX_ALL.1);
+                        let before = keys.len();
+                        keys.extend(value::scan_long_keys(ctx.txn, db)?);
+                        keys.extend(value::scan_without_keys(ctx.txn, db)?);
+                        keys.extend(value::scan_unordered_keys(ctx.txn, db)?);
+                        if keys.len() != before {
                             needs_residual = true;
-                            keys.extend(without_keys);
-                            keys.extend(unordered_keys);
                         }
                     }
                     Ok(Some((keys, needs_residual, format!("ValueEq({})", idx.name))))
                 }
                 ValueKeyClass::Long => {
                     // Long string > 448 B lives in `TAG_LONG` (and for compound indexes, possibly TAG_WITHOUT/TAG_UNORDERED).
-                    ctx.recorder.record_subdb_range(idx.id, &[0x02], &[0x05]);
+                    if is_single {
+                        ctx.recorder.record_subdb_range(idx.id, value::RANGE_LONG.0, value::RANGE_LONG.1);
+                    } else {
+                        ctx.recorder.record_subdb_range(idx.id, value::RANGE_AUX_ALL.0, value::RANGE_AUX_ALL.1);
+                    }
                     let mut keys = value::scan_long_keys(ctx.txn, db)?;
                     if !is_single {
                         keys.extend(value::scan_without_keys(ctx.txn, db)?);
@@ -3394,7 +3580,14 @@ fn try_pushdown_conjunct<R: KvRead>(
                                 keys.extend(value::lookup_eq(ctx.txn, db, &[v])?);
                             }
                         } else {
-                            ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x05]);
+                            match value::compute_compound_bounds(&[v], value::TrailingBound::None) {
+                                value::CompoundBounds::Range(start_inc, end_exc) => {
+                                    ctx.recorder.record_subdb_range(idx.id, &start_inc, &end_exc);
+                                }
+                                _ => {
+                                    ctx.recorder.record_subdb_range(idx.id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
+                                }
+                            }
                             if ctx.collect_ext_ids {
                                 for (ek, ext_id) in value::scan_range_with_ext_ids(
                                     ctx.txn,
@@ -3424,19 +3617,19 @@ fn try_pushdown_conjunct<R: KvRead>(
                     _ => return Ok(None),
                 }
             }
-            ctx.recorder.record_subdb_range(idx.id, &[0x04], &[0x05]);
-            let long_keys = value::scan_long_keys(ctx.txn, db)?;
-            let mut needs_residual = has_long || !long_keys.is_empty();
-            keys.extend(long_keys);
+            let mut needs_residual = has_long;
             if !is_single {
-                ctx.recorder.record_subdb_range(idx.id, &[0x02], &[0x05]);
-                let without_keys = value::scan_without_keys(ctx.txn, db)?;
-                let unordered_keys = value::scan_unordered_keys(ctx.txn, db)?;
-                if !without_keys.is_empty() || !unordered_keys.is_empty() {
+                ctx.recorder.record_subdb_range(idx.id, value::RANGE_AUX_ALL.0, value::RANGE_AUX_ALL.1);
+                let before = keys.len();
+                keys.extend(value::scan_long_keys(ctx.txn, db)?);
+                keys.extend(value::scan_without_keys(ctx.txn, db)?);
+                keys.extend(value::scan_unordered_keys(ctx.txn, db)?);
+                if keys.len() != before {
                     needs_residual = true;
-                    keys.extend(without_keys);
-                    keys.extend(unordered_keys);
                 }
+            } else if has_long {
+                ctx.recorder.record_subdb_range(idx.id, value::RANGE_LONG.0, value::RANGE_LONG.1);
+                keys.extend(value::scan_long_keys(ctx.txn, db)?);
             }
             Ok(Some((keys, needs_residual, format!("ValueIn({})", idx.name))))
         }
@@ -3480,25 +3673,50 @@ fn try_pushdown_conjunct<R: KvRead>(
                 }
                 None => None,
             };
-            ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x02]);
-            ctx.recorder.record_subdb_range(idx.id, &[0x04], &[0x05]);
+            let bounds = value::compute_compound_bounds(
+                &[],
+                value::TrailingBound::Range {
+                    low: low.as_ref().map(|(v, inc)| (v, *inc)),
+                    high: high.as_ref().map(|(v, inc)| (v, *inc)),
+                },
+            );
             let is_covering = index_is_covering(idx);
-            let mut keys = if ctx.collect_ext_ids {
-                let pairs = value::scan_range_with_ext_ids(ctx.txn, db, lo, hi, false, None, is_covering)?;
-                let mut out = Vec::with_capacity(pairs.len());
-                for (ek, ext_id) in pairs {
-                    ctx.record_resolved_ext_id(ek, ext_id);
-                    out.push(ek);
+            let mut keys = match bounds {
+                value::CompoundBounds::Range(start_inc, end_exc) => {
+                    ctx.recorder.record_subdb_range(idx.id, &start_inc, &end_exc);
+                    if ctx.collect_ext_ids {
+                        let pairs = value::scan_range_with_ext_ids(ctx.txn, db, lo, hi, false, None, is_covering)?;
+                        let mut out = Vec::with_capacity(pairs.len());
+                        for (ek, ext_id) in pairs {
+                            ctx.record_resolved_ext_id(ek, ext_id);
+                            out.push(ek);
+                        }
+                        out
+                    } else {
+                        value::scan_range(ctx.txn, db, lo, hi, false, None)?
+                    }
                 }
-                out
-            } else {
-                value::scan_range(ctx.txn, db, lo, hi, false, None)?
+                value::CompoundBounds::Empty => Vec::new(),
+                value::CompoundBounds::Unindexable => return Ok(None),
             };
-            let long_keys = value::scan_long_keys(ctx.txn, db)?;
-            let mut needs_residual = !long_keys.is_empty();
-            keys.extend(long_keys);
+            let need_long = !is_single
+                || matches!(low, Some((CanonicalValue::String(_) | CanonicalValue::DanglingRef(_), _)))
+                || matches!(high, Some((CanonicalValue::String(_) | CanonicalValue::DanglingRef(_), _)));
+            let mut needs_residual = false;
+            if need_long {
+                ctx.recorder.record_subdb_range(idx.id, value::RANGE_LONG.0, value::RANGE_LONG.1);
+                let long_keys = value::scan_long_keys(ctx.txn, db)?;
+                if !long_keys.is_empty() {
+                    needs_residual = true;
+                    keys.extend(long_keys);
+                }
+            }
             if !is_single {
-                ctx.recorder.record_subdb_range(idx.id, &[0x02], &[0x04]);
+                ctx.recorder.record_subdb_range(
+                    idx.id,
+                    value::RANGE_WITHOUT_AND_UNORDERED.0,
+                    value::RANGE_WITHOUT_AND_UNORDERED.1,
+                );
                 let without_keys = value::scan_without_keys(ctx.txn, db)?;
                 let unordered_keys = value::scan_unordered_keys(ctx.txn, db)?;
                 if !without_keys.is_empty() || !unordered_keys.is_empty() {
@@ -3518,24 +3736,33 @@ fn try_pushdown_conjunct<R: KvRead>(
             };
             let is_single = matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1);
             let is_covering = index_is_covering(idx);
-            ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x02]);
-            ctx.recorder.record_subdb_range(idx.id, &[0x04], &[0x05]);
-            let mut keys = if ctx.collect_ext_ids {
-                let pairs = value::scan_prefix_string_with_ext_ids(ctx.txn, db, prefix, None, is_covering)?;
-                let mut out = Vec::with_capacity(pairs.len());
-                for (ek, ext_id) in pairs {
-                    ctx.record_resolved_ext_id(ek, ext_id);
-                    out.push(ek);
+            let mut keys = match value::compute_compound_bounds(&[], value::TrailingBound::StartsWith(prefix)) {
+                value::CompoundBounds::Range(start_inc, end_exc) => {
+                    ctx.recorder.record_subdb_range(idx.id, &start_inc, &end_exc);
+                    if ctx.collect_ext_ids {
+                        let pairs = value::scan_prefix_string_with_ext_ids(ctx.txn, db, prefix, None, is_covering)?;
+                        let mut out = Vec::with_capacity(pairs.len());
+                        for (ek, ext_id) in pairs {
+                            ctx.record_resolved_ext_id(ek, ext_id);
+                            out.push(ek);
+                        }
+                        out
+                    } else {
+                        value::scan_prefix_string(ctx.txn, db, prefix, None)?
+                    }
                 }
-                out
-            } else {
-                value::scan_prefix_string(ctx.txn, db, prefix, None)?
+                _ => Vec::new(),
             };
+            ctx.recorder.record_subdb_range(idx.id, value::RANGE_LONG.0, value::RANGE_LONG.1);
             let long_keys = value::scan_long_keys(ctx.txn, db)?;
             let mut needs_residual = !long_keys.is_empty();
             keys.extend(long_keys);
             if !is_single {
-                ctx.recorder.record_subdb_range(idx.id, &[0x02], &[0x04]);
+                ctx.recorder.record_subdb_range(
+                    idx.id,
+                    value::RANGE_WITHOUT_AND_UNORDERED.0,
+                    value::RANGE_WITHOUT_AND_UNORDERED.1,
+                );
                 let without_keys = value::scan_without_keys(ctx.txn, db)?;
                 let unordered_keys = value::scan_unordered_keys(ctx.txn, db)?;
                 if !without_keys.is_empty() || !unordered_keys.is_empty() {
@@ -3557,8 +3784,7 @@ fn try_pushdown_conjunct<R: KvRead>(
             let Some(db) = ctx.open_index_ro(idx.id)? else {
                 return Ok(None);
             };
-            // Cover TAG_TRIGRAM (0x01), TAG_TRIG_DF (0x02), TAG_DOC_TRIGS (0x03), TAG_OVERFLOW (0x04).
-            ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x05]);
+            ctx.recorder.record_subdb_range(idx.id, trigram::RANGE_ALL.0, trigram::RANGE_ALL.1);
             let keys = trigram::intersect_trigrams(ctx.txn, db, &trigs)?;
             Ok(Some((keys, true, format!("TrigramContains({})", idx.name))))
         }
@@ -3573,7 +3799,7 @@ fn try_pushdown_conjunct<R: KvRead>(
             let Some(db) = ctx.open_index_ro(idx.id)? else {
                 return Ok(None);
             };
-            ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x05]);
+            ctx.recorder.record_subdb_range(idx.id, trigram::RANGE_ALL.0, trigram::RANGE_ALL.1);
             let keys = trigram::intersect_trigrams(ctx.txn, db, &trigs)?;
             Ok(Some((keys, true, format!("TrigramRegex({})", idx.name))))
         }
@@ -3622,7 +3848,18 @@ fn try_pushdown_conjunct<R: KvRead>(
 /// Shared subject/neighbor visibility check used uniformly across edge and graph operators.
 fn is_entity_visible<R: KvRead>(ctx: &mut ExecCtx<'_, R>, key: EntityKey, include_trashed: bool) -> Result<bool> {
     ctx.recorder.record_point_entity(key, &FieldMask::empty());
-    let Some((_, trashed)) = ctx.read_header_meta(key)? else {
+    let cached = if let Some(&entry) = ctx.visibility_cache.get(&key) {
+        entry
+    } else {
+        let state = ctx.read_header_meta(key)?.map(|(_, trashed)| trashed);
+        // mutant-skip: replace < with (==|>|<=) in is_entity_visible
+        // Performance cache cap: bounded memoization over immutable snapshot visibility has no semantic effect.
+        if ctx.visibility_cache.len() < 8_192 {
+            ctx.visibility_cache.insert(key, state);
+        }
+        state
+    };
+    let Some(trashed) = cached else {
         return Ok(false);
     };
     Ok(include_trashed || !trashed)
@@ -4096,7 +4333,7 @@ fn eval_score_signal<R: KvRead>(
                 ));
             }
             // Record dependency BEFORE checking empty/uninitialized sub-DB so watches fire when first docs arrive!
-            ctx.recorder.record_subdb_range(def.id, &[0x00], &[0x06]);
+            ctx.recorder.record_subdb_range(def.id, text::RANGE_ALL.0, text::RANGE_ALL.1);
             if !ctx.is_index_ready(*index_id)? {
                 return Err(ElmdbError::new(ErrorCode::IndexNotReady, "text index is not ready"));
             }
@@ -4166,7 +4403,7 @@ fn eval_score_signal<R: KvRead>(
                     format!("index '{}' is not a Vector index", def.name),
                 ));
             }
-            ctx.recorder.record_subdb_range(def.id, &[0x00], &[0x05]);
+            ctx.recorder.record_subdb_range(def.id, elmdb_vec::hnsw::RANGE_ALL.0, elmdb_vec::hnsw::RANGE_ALL.1);
             if !ctx.is_index_ready(*index_id)? {
                 return Err(ElmdbError::new(ErrorCode::IndexNotReady, "vector index is not ready"));
             }
@@ -4198,7 +4435,7 @@ fn eval_score_signal<R: KvRead>(
                     format!("index '{}' is not a Vector index", def.name),
                 ));
             }
-            ctx.recorder.record_subdb_range(def.id, &[0x00], &[0x05]);
+            ctx.recorder.record_subdb_range(def.id, elmdb_vec::hnsw::RANGE_ALL.0, elmdb_vec::hnsw::RANGE_ALL.1);
             if !ctx.is_index_ready(*index_id)? {
                 return Err(ElmdbError::new(ErrorCode::IndexNotReady, "vector index is not ready"));
             }
@@ -4220,7 +4457,7 @@ fn eval_score_signal<R: KvRead>(
                     format!("index '{}' is not a Rank index", def.name),
                 ));
             }
-            ctx.recorder.record_subdb_range(def.id, &[0x00], &[0x05]);
+            ctx.recorder.record_subdb_range(def.id, rank::RANGE_ALL.0, rank::RANGE_ALL.1);
             if !ctx.is_index_ready(*index_id)? {
                 return Err(ElmdbError::new(ErrorCode::IndexNotReady, "rank index is not ready"));
             }
@@ -4300,8 +4537,8 @@ fn eval_score_signal<R: KvRead>(
                 && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
                 && let Some(db) = ctx.open_index_ro(idx.id)?
             {
-                ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x02]);
-                ctx.recorder.record_subdb_range(idx.id, &[0x04], &[0x05]);
+                ctx.recorder.record_subdb_range(idx.id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
+                ctx.recorder.record_subdb_range(idx.id, value::RANGE_LONG.0, value::RANGE_LONG.1);
                 let max_ext_len = q_low.len().saturating_add(3);
                 let cancel = ctx.budgets.cancel;
                 let mut hits = value::scan_string_keys_guided(ctx.txn, db, |s| {
@@ -5084,6 +5321,11 @@ enum BoundOrderPlan<'a> {
     ScoreLimit {
         top_k_heap: bool,
     },
+    TypesKeyOrder {
+        type_ids: Vec<TypeId>,
+        include_trashed: bool,
+        after_key: Option<EntityKey>,
+    },
     TopKHeap,
     FullSort,
 }
@@ -5096,7 +5338,11 @@ impl BoundOrderPlan<'_> {
             | Self::ValueKeyset { idx, .. }
             | Self::FilteredValueOrder { idx, .. } => Some(idx.name.clone()),
             Self::CompoundValueOrder { matched, .. } => Some(matched.index_name.clone()),
-            Self::TypeKeyOrder { .. } | Self::ScoreLimit { .. } | Self::TopKHeap | Self::FullSort => None,
+            Self::TypeKeyOrder { .. }
+            | Self::TypesKeyOrder { .. }
+            | Self::ScoreLimit { .. }
+            | Self::TopKHeap
+            | Self::FullSort => None,
         }
     }
 }
@@ -5157,6 +5403,20 @@ fn bind_order_plan<'a, R: KvRead>(
                     }
                     _ => {}
                 }
+            }
+            if let LogicalNode::Source(SourceSpec::Types { type_ids, include_trashed }) = input
+                && matches!(order, OrderSpec::EntityKey(OrderDir::Asc))
+                && (after.is_none() || matches!(after, Some(Cursor::EntityKey(_))))
+            {
+                let after_key = match after {
+                    Some(Cursor::EntityKey(ck)) => Some(*ck),
+                    _ => None,
+                };
+                return Ok(BoundOrderPlan::TypesKeyOrder {
+                    type_ids: type_ids.clone(),
+                    include_trashed: *include_trashed,
+                    after_key,
+                });
             }
             Ok(fallback)
         }
@@ -5487,140 +5747,33 @@ fn eval_order_slice<R: KvRead>(
                 return Ok(stream.with_limit(limit));
             }
         }
-        // Fast path #1a: Direct ICU-collated Order index scan (with O(log N) offset jump & ext_id capture).
+        BoundOrderPlan::TypesKeyOrder { mut type_ids, include_trashed, after_key } => {
+            type_ids.sort_unstable();
+            type_ids.dedup();
+            let mut legs = Vec::with_capacity(type_ids.len());
+            for tid in type_ids {
+                ctx.recorder.record_type_scan(tid);
+                legs.push(TypeMergeLeg {
+                    type_id: tid,
+                    after: after_key,
+                    pending: Vec::new(),
+                    pending_pos: 0,
+                    done: false,
+                });
+            }
+            ctx.explain.pushed_filters.push("TypesKeyOrder".to_string());
+            let stream = StreamOp::TypesMerge { legs, include_trashed, last_emitted: None };
+            return Ok(stream.with_limit(limit));
+        }
+        // Fast path #1a: Chunked cancellable ICU-collated Order index scan (with O(log N) offset jump & ext_id capture).
         BoundOrderPlan::OrderIndex { idx, db, collator, field, reverse, offset } => {
             ctx.check_cancel()?;
-            // Record BOTH TAG_ORDER (0x01) and TAG_MISSING (0x02)!
-            ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x03]);
-            // Missing/Null sorts first in Asc (`type_rank(Null) == 0`) and last in Desc!
-            let decode_ext = ctx.collect_ext_ids;
-            let mut pairs: Vec<(EntityKey, Option<String>)> = Vec::new();
-            if !reverse {
-                if offset > 0 {
-                    let missing_cnt = order::count_missing_keys(ctx.txn, db)?.unwrap_or(0);
-                    if offset >= missing_cnt {
-                        pairs.extend(order::scan_ordered_with_ext_ids(
-                            ctx.txn,
-                            &ctx.dbs,
-                            db,
-                            &collator,
-                            field,
-                            false,
-                            offset - missing_cnt,
-                            Some(cap),
-                            decode_ext,
-                        )?);
-                    } else {
-                        pairs.extend(order::scan_missing_keys_with_ext_ids(
-                            ctx.txn,
-                            db,
-                            &collator,
-                            false,
-                            offset,
-                            Some(cap),
-                            decode_ext,
-                        )?);
-                        let rem = cap.saturating_sub(pairs.len());
-                        pairs.extend(order::scan_ordered_with_ext_ids(
-                            ctx.txn,
-                            &ctx.dbs,
-                            db,
-                            &collator,
-                            field,
-                            false,
-                            0,
-                            Some(rem),
-                            decode_ext,
-                        )?);
-                    }
-                } else {
-                    pairs.extend(order::scan_missing_keys_with_ext_ids(
-                        ctx.txn,
-                        db,
-                        &collator,
-                        false,
-                        0,
-                        Some(cap),
-                        decode_ext,
-                    )?);
-                    let rem = cap.saturating_sub(pairs.len());
-                    pairs.extend(order::scan_ordered_with_ext_ids(
-                        ctx.txn,
-                        &ctx.dbs,
-                        db,
-                        &collator,
-                        field,
-                        false,
-                        0,
-                        Some(rem),
-                        decode_ext,
-                    )?);
-                }
-            } else if offset > 0 {
-                let order_cnt = order::count_order_keys(ctx.txn, db)?.unwrap_or(0);
-                if offset >= order_cnt {
-                    pairs.extend(order::scan_missing_keys_with_ext_ids(
-                        ctx.txn,
-                        db,
-                        &collator,
-                        true,
-                        offset - order_cnt,
-                        Some(cap),
-                        decode_ext,
-                    )?);
-                } else {
-                    pairs.extend(order::scan_ordered_with_ext_ids(
-                        ctx.txn,
-                        &ctx.dbs,
-                        db,
-                        &collator,
-                        field,
-                        true,
-                        offset,
-                        Some(cap),
-                        decode_ext,
-                    )?);
-                    let rem = cap.saturating_sub(pairs.len());
-                    pairs.extend(order::scan_missing_keys_with_ext_ids(
-                        ctx.txn,
-                        db,
-                        &collator,
-                        true,
-                        0,
-                        Some(rem),
-                        decode_ext,
-                    )?);
-                }
-            } else {
-                pairs.extend(order::scan_ordered_with_ext_ids(
-                    ctx.txn,
-                    &ctx.dbs,
-                    db,
-                    &collator,
-                    field,
-                    true,
-                    0,
-                    Some(cap),
-                    decode_ext,
-                )?);
-                let rem = cap.saturating_sub(pairs.len());
-                pairs.extend(order::scan_missing_keys_with_ext_ids(
-                    ctx.txn,
-                    db,
-                    &collator,
-                    true,
-                    0,
-                    Some(rem),
-                    decode_ext,
-                )?);
-            }
-            ctx.charge_heap(pairs.len().saturating_mul(16))?;
-            let mut out = Vec::with_capacity(pairs.len());
-            for (k, ext_id) in pairs {
-                ctx.record_resolved_ext_id(k, ext_id);
-                out.push((k, 0.0));
-            }
-            return Ok(StreamOp::from_vec(out));
+            // Record BOTH TAG_ORDER and TAG_MISSING!
+            ctx.recorder.record_subdb_range(idx.id, order::RANGE_DATA.0, order::RANGE_DATA.1);
+            let cursor =
+                order::OrderIndexChunkCursor::new(ctx.txn, db, collator, field, reverse, offset, ctx.collect_ext_ids)?;
+            let stream = StreamOp::OrderIndex { cursor: Box::new(cursor), tmp: Vec::with_capacity(BATCH_SIZE) };
+            return Ok(stream.with_limit(limit));
         }
         // Fast path #1b: Direct single-field Value index scan (`after: None | Offset`).
         BoundOrderPlan::ValueIndexScan { idx, db, type_id, field, dir, offset } => {
@@ -5633,7 +5786,8 @@ fn eval_order_slice<R: KvRead>(
                 .and_then(|fd| field_decode_hint(&fd.kind))
                 .map(|hint| (field, 0usize, hint));
             if offset == 0 && !ctx.recorder.is_noop() && cap <= TOP_K_HEAP_THRESHOLD {
-                let mut cur = ValueIndexChunkCursor::new(vec![0x01], vec![0x02], reverse);
+                let mut cur =
+                    ValueIndexChunkCursor::new(value::RANGE_MAIN.0.to_vec(), value::RANGE_MAIN.1.to_vec(), reverse);
                 let mut keys = Vec::with_capacity(cap.min(BATCH_SIZE));
                 let mut chunk = Vec::with_capacity(BATCH_SIZE);
                 // mutant-skip: replace < with <= in eval_order_slice
@@ -5668,13 +5822,14 @@ fn eval_order_slice<R: KvRead>(
                     };
                     ctx.recorder.record_topk_watermark(type_id, field, dir, &boundary_val, boundary_key);
                 } else {
-                    ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x05]);
+                    ctx.recorder.record_subdb_range(idx.id, value::RANGE_ALL_DATA.0, value::RANGE_ALL_DATA.1);
                 }
                 return Ok(StreamOp::from_vec(keys.into_iter().map(|k| (k, 0.0)).collect()));
             }
-            // Record ALL 4 partitions (`0x01..0x05`) so inserting a long/null/unordered value invalidates!
-            ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x05]);
-            let mut cur = ValueIndexChunkCursor::new(vec![0x01], vec![0x02], reverse);
+            // Record ALL 4 partitions (`TAG_MAIN..=TAG_LONG`) so inserting a long/null/unordered value invalidates!
+            ctx.recorder.record_subdb_range(idx.id, value::RANGE_ALL_DATA.0, value::RANGE_ALL_DATA.1);
+            let mut cur =
+                ValueIndexChunkCursor::new(value::RANGE_MAIN.0.to_vec(), value::RANGE_MAIN.1.to_vec(), reverse);
             if offset > 0 {
                 cur.skip_offset(ctx.txn, db, offset)?;
             }
@@ -5689,8 +5844,8 @@ fn eval_order_slice<R: KvRead>(
         }
         // Fast path #1c: Direct single-field Value index keyset seek (`Cursor::Field`).
         BoundOrderPlan::ValueKeyset { idx, db, type_id, field, enc_val, after_key, reverse } => {
-            // Record ALL 4 partitions (`0x01..0x05`) so inserting a long/null/unordered value invalidates!
-            ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x05]);
+            // Record ALL 4 partitions (`TAG_MAIN..=TAG_LONG`) so inserting a long/null/unordered value invalidates!
+            ctx.recorder.record_subdb_range(idx.id, value::RANGE_ALL_DATA.0, value::RANGE_ALL_DATA.1);
             ctx.explain.pushed_filters.push(format!("ValueKeysetOrder({})", idx.name));
             let is_covering = index_is_covering(idx);
             let order_col = ctx
@@ -5711,7 +5866,7 @@ fn eval_order_slice<R: KvRead>(
         // Fast path #1d: Compound Value index Filter + aligned Order pushdown.
         BoundOrderPlan::CompoundValueOrder { matched: m, db, type_id, field, conjuncts, reverse, offset } => {
             let Some((start_inc, end_exc)) = m.byte_range.clone() else {
-                ctx.recorder.record_subdb_range(m.index_id, &[0x01], &[0x02]);
+                ctx.recorder.record_subdb_range(m.index_id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
                 ctx.explain.pushed_filters.push(format!("CompoundOrderEmpty({})", m.index_name));
                 return Ok(StreamOp::empty());
             };
@@ -5761,14 +5916,18 @@ fn eval_order_slice<R: KvRead>(
         }
         // Fast path #1e: Count-driven (`Snap::count_in`) Order-index scan + streaming Filter + early stop.
         BoundOrderPlan::FilteredValueOrder { idx, db, expr, reverse } => {
-            // Record ALL 4 partitions (`0x01..0x05`) so inserting a long/null/unordered value invalidates!
-            ctx.recorder.record_subdb_range(idx.id, &[0x01], &[0x05]);
+            // Record ALL 4 partitions (`TAG_MAIN..=TAG_LONG`) so inserting a long/null/unordered value invalidates!
+            ctx.recorder.record_subdb_range(idx.id, value::RANGE_ALL_DATA.0, value::RANGE_ALL_DATA.1);
             ctx.explain.pushed_filters.push(format!("FilteredValueOrder({})", idx.name));
             ctx.explain.residual_filters += 1;
             let is_covering = index_is_covering(idx);
             let base = StreamOp::ValueIndex {
                 db,
-                cursor: Box::new(ValueIndexChunkCursor::new(vec![0x01], vec![0x02], reverse)),
+                cursor: Box::new(ValueIndexChunkCursor::new(
+                    value::RANGE_MAIN.0.to_vec(),
+                    value::RANGE_MAIN.1.to_vec(),
+                    reverse,
+                )),
                 tmp: Vec::with_capacity(BATCH_SIZE),
                 is_covering,
                 order_col: None,
@@ -5882,24 +6041,26 @@ fn eval_order_slice<R: KvRead>(
                                 continue;
                             }
                         }
-                        let entry = TopKFieldEntry { key: ek, score: sc, val, desc, coll: coll.clone() };
                         if heap.len() < cap {
-                            ctx.charge_heap(32 + estimate_value_bytes(&entry.val))?;
-                            heap.push(entry);
-                        } else if let Some(worst) = heap.peek()
-                            // mutant-skip: replace < with <= in eval_order_slice
-                            // Replacing `worst` with an equal `(val, key)` entry leaves the Top-K heap contents identical.
-                            && entry < *worst
-                        {
-                            let old_bytes = estimate_value_bytes(&worst.val);
-                            let new_bytes = estimate_value_bytes(&entry.val);
-                            // mutant-skip: replace > with >= in eval_order_slice
-                            // When `new_bytes == old_bytes`, `new_bytes - old_bytes == 0` so `charge_heap(0)` is a no-op.
-                            if new_bytes > old_bytes {
-                                ctx.charge_heap(new_bytes - old_bytes)?;
+                            let val_bytes = estimate_value_bytes(&val);
+                            ctx.charge_heap(32 + val_bytes)?;
+                            heap.push(TopKFieldEntry { key: ek, score: sc, val, desc, coll: coll.clone() });
+                        } else if let Some(mut worst) = heap.peek_mut() {
+                            let ord = compare_with_collator(&val, &worst.val, coll.as_deref());
+                            let ord = if desc { ord.reverse() } else { ord };
+                            let ord = ord.then_with(|| if desc { worst.key.cmp(&ek) } else { ek.cmp(&worst.key) });
+                            if ord == Ordering::Less {
+                                let old_bytes = estimate_value_bytes(&worst.val);
+                                let new_bytes = estimate_value_bytes(&val);
+                                match new_bytes.cmp(&old_bytes) {
+                                    Ordering::Greater => ctx.charge_heap(new_bytes - old_bytes)?,
+                                    Ordering::Less => {
+                                        ctx.heap_used = ctx.heap_used.saturating_sub(old_bytes - new_bytes);
+                                    }
+                                    Ordering::Equal => {}
+                                }
+                                *worst = TopKFieldEntry { key: ek, score: sc, val, desc, coll: coll.clone() };
                             }
-                            heap.pop();
-                            heap.push(entry);
                         }
                     }
                 }
@@ -6453,6 +6614,7 @@ mod budget_tests {
             heap_used: 0,
             row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
+            visibility_cache: FxHashMap::default(),
             resolved_ext_ids: FxHashMap::default(),
             resolved_ext_ids_bytes: 0,
             collect_ext_ids: false,
@@ -6465,12 +6627,14 @@ mod budget_tests {
             explain: ExplainPlan::default(),
         };
 
-        // Indexed Eq returns exact cardinality (5), Null falls through to `_` (`u64::MAX / 2`), unindexed Eq returns `u64::MAX / 4`.
+        // Indexed Eq returns exact cardinality (5), indexed Null/IsNull returns exact TAG_WITHOUT count (0), unindexed Eq returns `u64::MAX / 4`.
         assert_eq!(
             estimate_conjunct_cost(&ctx, tid, &FilterExpr::Eq(fk, CanonicalValue::String("hit".into()))).unwrap(),
             5
         );
-        assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::Eq(fk, CanonicalValue::Null)).unwrap(), u64::MAX / 2);
+        assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::Eq(fk, CanonicalValue::Null)).unwrap(), 0);
+        assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::IsNull(fk)).unwrap(), 0);
+        assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::IsNull(fu)).unwrap(), u64::MAX / 2);
         assert_eq!(
             estimate_conjunct_cost(&ctx, tid, &FilterExpr::Eq(fu, CanonicalValue::String("x".into()))).unwrap(),
             u64::MAX / 4
@@ -6540,7 +6704,7 @@ mod budget_tests {
         );
         assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::Contains(fk, "hi".into())).unwrap(), 512);
         assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::Regex(fk, "hi".into())).unwrap(), 512);
-        assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::IsNull(fk)).unwrap(), u64::MAX / 2);
+        assert_eq!(estimate_conjunct_cost(&ctx, tid, &FilterExpr::IsPresent(fk)).unwrap(), u64::MAX / 2);
 
         // Exact row-bytes estimator test (covering ext_id, declared fields, and extra fields).
         let mut f = BTreeMap::new();
@@ -6549,7 +6713,10 @@ mod budget_tests {
         let mut ex = BTreeMap::new();
         ex.insert("ex".into(), CanonicalValue::String("123".into())); // 24 + 2 + (24 + 3) = 53
         let sample_row = PackedRow { header: RowHeader::new(tid, 2, "id123".into(), 1, 1, 1, 0), fields: f, extra: ex };
-        assert_eq!(estimate_row_bytes(&sample_row), 64 + 5 + 44 + 32 + 53);
+        assert_eq!(
+            estimate_projected_row_bytes(&sample_row.header.ext_id, &sample_row.fields, &sample_row.extra),
+            64 + 5 + 44 + 32 + 53
+        );
     }
 
     #[test]
@@ -6653,6 +6820,7 @@ mod budget_tests {
             heap_used: 0,
             row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
+            visibility_cache: FxHashMap::default(),
             resolved_ext_ids: FxHashMap::default(),
             resolved_ext_ids_bytes: 0,
             collect_ext_ids: false,
@@ -8433,6 +8601,7 @@ mod budget_tests {
             heap_used: 0,
             row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
+            visibility_cache: FxHashMap::default(),
             resolved_ext_ids: FxHashMap::default(),
             resolved_ext_ids_bytes: 0,
             collect_ext_ids: false,
@@ -8948,6 +9117,7 @@ mod budget_tests {
             heap_used: 0,
             row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
+            visibility_cache: FxHashMap::default(),
             resolved_ext_ids: FxHashMap::default(),
             resolved_ext_ids_bytes: 0,
             collect_ext_ids: false,
@@ -9155,6 +9325,7 @@ mod budget_tests {
             heap_used: 0,
             row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
+            visibility_cache: FxHashMap::default(),
             cache_raw_rows: true,
             regex_cache: FxHashMap::default(),
             force_unoptimized: false,
@@ -9236,6 +9407,7 @@ mod budget_tests {
             heap_used: 0,
             row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
+            visibility_cache: FxHashMap::default(),
             cache_raw_rows: true,
             regex_cache: FxHashMap::default(),
             force_unoptimized: false,
@@ -9278,6 +9450,7 @@ mod budget_tests {
             heap_used: 0,
             row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
+            visibility_cache: FxHashMap::default(),
             cache_raw_rows: true,
             regex_cache: FxHashMap::default(),
             force_unoptimized: false,
@@ -9314,6 +9487,7 @@ mod budget_tests {
             heap_used: 0,
             row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
+            visibility_cache: FxHashMap::default(),
             cache_raw_rows: true,
             regex_cache: FxHashMap::default(),
             force_unoptimized: false,
@@ -9365,6 +9539,7 @@ mod budget_tests {
             heap_used: 0,
             row_cache: FxHashMap::default(),
             raw_row_cache: FxHashMap::default(),
+            visibility_cache: FxHashMap::default(),
             cache_raw_rows: true,
             regex_cache: FxHashMap::default(),
             force_unoptimized: false,
@@ -9830,5 +10005,700 @@ mod budget_tests {
         let QueryResult::Rows(r2) = p2.result else { panic!("expected Rows") };
         assert_eq!(r2.len(), 1);
         assert_eq!(r2[0].id, "d2");
+    }
+
+    #[test]
+    fn stage3b_covering_minmax_types_merge_isnull_and_topk_refund() {
+        use elmdb_engine::{RawField, RawFieldKind, RawIndex, RawIndexKind, RawSchema, RawType};
+        use elmdb_projections::{BuildPolicy, ProjectionRegistry};
+        use elmdb_sim::{SimClock, SimKvConfig, SimKvStore};
+        use elmdb_wire::WireOp;
+
+        let store = SimKvStore::new(SimKvConfig::default());
+        let clock = SimClock::new(1_000);
+        let reg = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+        let eng = Engine::open_with_options(store, clock, reg, false).unwrap();
+
+        let raw = RawSchema {
+            types: BTreeMap::from([
+                (
+                    "M".into(),
+                    RawType {
+                        fields: BTreeMap::from([
+                            ("n".into(), RawField { kind: RawFieldKind::Integer, optional: true, nullable: true }),
+                            ("s".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true }),
+                            ("a".into(), RawField { kind: RawFieldKind::Any, optional: true, nullable: true }),
+                        ]),
+                        indexes: BTreeMap::from([
+                            (
+                                "by_n".into(),
+                                RawIndex {
+                                    kind: RawIndexKind::Value {
+                                        fields: vec!["n".into()],
+                                        unique: false,
+                                        store_ext_id: true,
+                                        include: vec![],
+                                        preview_field: None,
+                                    },
+                                },
+                            ),
+                            (
+                                "by_s".into(),
+                                RawIndex {
+                                    kind: RawIndexKind::Value {
+                                        fields: vec!["s".into()],
+                                        unique: false,
+                                        store_ext_id: true,
+                                        include: vec![],
+                                        preview_field: None,
+                                    },
+                                },
+                            ),
+                            (
+                                "by_a".into(),
+                                RawIndex {
+                                    kind: RawIndexKind::Value {
+                                        fields: vec!["a".into()],
+                                        unique: false,
+                                        store_ext_id: true,
+                                        include: vec![],
+                                        preview_field: None,
+                                    },
+                                },
+                            ),
+                        ]),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "A".into(),
+                    RawType {
+                        fields: BTreeMap::from([(
+                            "label".into(),
+                            RawField { kind: RawFieldKind::String, optional: false, nullable: false },
+                        )]),
+                        indexes: BTreeMap::from([(
+                            "ord_label".into(),
+                            RawIndex {
+                                kind: RawIndexKind::Order {
+                                    field: "label".into(),
+                                    locale: "en".into(),
+                                    store_ext_id: true,
+                                },
+                            },
+                        )]),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "B".into(),
+                    RawType {
+                        fields: BTreeMap::from([(
+                            "label".into(),
+                            RawField { kind: RawFieldKind::String, optional: false, nullable: false },
+                        )]),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "C".into(),
+                    RawType {
+                        fields: BTreeMap::from([
+                            ("k".into(), RawField { kind: RawFieldKind::Integer, optional: false, nullable: false }),
+                            ("v".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false }),
+                        ]),
+                        indexes: BTreeMap::from([(
+                            "by_kv".into(),
+                            RawIndex {
+                                kind: RawIndexKind::Value {
+                                    fields: vec!["k".into(), "v".into()],
+                                    unique: false,
+                                    store_ext_id: true,
+                                    include: vec![],
+                                    preview_field: None,
+                                },
+                            },
+                        )]),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "H".into(),
+                    RawType {
+                        fields: BTreeMap::from([(
+                            "lines".into(),
+                            RawField {
+                                kind: RawFieldKind::List { of: Box::new(RawFieldKind::String) },
+                                optional: false,
+                                nullable: false,
+                            },
+                        )]),
+                        indexes: BTreeMap::from([(
+                            "txt_lines".into(),
+                            RawIndex { kind: RawIndexKind::Text { fields: vec![("lines".into(), 1)] } },
+                        )]),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            relations: BTreeMap::new(),
+        };
+        eng.set_schema(&raw).unwrap();
+
+        let qe = QueryEngine::new(64);
+        let sc = eng.schema();
+        let td_m = sc.type_by_name("M").unwrap();
+        let td_a = sc.type_by_name("A").unwrap();
+        let td_b = sc.type_by_name("B").unwrap();
+        let f_n = td_m.field_by_name("n").unwrap().id;
+        let f_s = td_m.field_by_name("s").unwrap().id;
+        let f_a = td_m.field_by_name("a").unwrap().id;
+
+        // 1. Empty table CoveringMinMax returns (None, None) with 0 entity_gets.
+        {
+            let (ro, sc) = eng.begin_read_pinned().unwrap();
+            let plan = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td_m.id, include_trashed: false })),
+                terminal: TerminalSpec::MinMax(f_n),
+            });
+            let out = qe.execute_in_txn(&eng, &ro, &sc, &plan, ExecBudgets::default(), &mut NoopReadRecorder).unwrap();
+            assert!(out.explain.pushed_filters.iter().any(|s| s == "CoveringMinMax"));
+            assert_eq!(out.result, QueryResult::MinMax { min: None, max: None });
+        }
+
+        // Seed mixed values: nulls, ints, >448 B long strings (forcing TAG_LONG fallback on `s`), and mixed `Any` types.
+        let long_s = format!("zzz-{}", "x".repeat(460));
+        eng.execute_batch(&[
+            WireOp::Create {
+                type_name: "M".into(),
+                external_id: Some("m-null".into()),
+                fields: vec![("n".into(), CanonicalValue::Null), ("s".into(), CanonicalValue::Null)],
+            },
+            WireOp::Create {
+                type_name: "M".into(),
+                external_id: Some("m-1".into()),
+                fields: vec![
+                    ("n".into(), CanonicalValue::Int(-10)),
+                    ("s".into(), CanonicalValue::String("beta".into())),
+                    ("a".into(), CanonicalValue::Int(100)),
+                ],
+            },
+            WireOp::Create {
+                type_name: "M".into(),
+                external_id: Some("m-2".into()),
+                fields: vec![
+                    ("n".into(), CanonicalValue::Int(42)),
+                    ("s".into(), CanonicalValue::String(long_s.clone())),
+                    ("a".into(), CanonicalValue::String("str-after-int".into())),
+                ],
+            },
+            WireOp::Create {
+                type_name: "M".into(),
+                external_id: Some("m-3".into()),
+                fields: vec![
+                    ("n".into(), CanonicalValue::Int(7)),
+                    ("s".into(), CanonicalValue::String("alpha".into())),
+                    ("a".into(), CanonicalValue::Bool(true)),
+                ],
+            },
+            WireOp::Create {
+                type_name: "A".into(),
+                external_id: Some("a1".into()),
+                fields: vec![("label".into(), CanonicalValue::String("a-one".into()))],
+            },
+            WireOp::Create {
+                type_name: "B".into(),
+                external_id: Some("b1".into()),
+                fields: vec![("label".into(), CanonicalValue::String("b-one".into()))],
+            },
+            WireOp::Create {
+                type_name: "A".into(),
+                external_id: Some("a2".into()),
+                fields: vec![("label".into(), CanonicalValue::String("a-two".into()))],
+            },
+        ])
+        .unwrap();
+
+        let (ro, sc) = eng.begin_read_pinned().unwrap();
+
+        // 2. Homogeneous integer MinMax uses CoveringMinMax (min=-10, max=42).
+        let plan_n = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td_m.id, include_trashed: false })),
+            terminal: TerminalSpec::MinMax(f_n),
+        });
+        let out_n = qe.execute_in_txn(&eng, &ro, &sc, &plan_n, ExecBudgets::default(), &mut NoopReadRecorder).unwrap();
+        assert!(out_n.explain.pushed_filters.iter().any(|s| s == "CoveringMinMax"));
+        assert_eq!(
+            out_n.result,
+            QueryResult::MinMax { min: Some(CanonicalValue::Int(-10)), max: Some(CanonicalValue::Int(42)) }
+        );
+
+        // 3. String index with a TAG_LONG entry (>448 B) falls back safely to scan and returns exact long max.
+        let plan_s = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td_m.id, include_trashed: false })),
+            terminal: TerminalSpec::MinMax(f_s),
+        });
+        let out_s = qe.execute_in_txn(&eng, &ro, &sc, &plan_s, ExecBudgets::default(), &mut NoopReadRecorder).unwrap();
+        assert!(
+            !out_s.explain.pushed_filters.iter().any(|s| s == "CoveringMinMax"),
+            "TAG_LONG must disqualify CoveringMinMax (kills && -> ||)"
+        );
+        assert_eq!(
+            out_s.result,
+            QueryResult::MinMax {
+                min: Some(CanonicalValue::String("alpha".into())),
+                max: Some(CanonicalValue::String(long_s.clone())),
+            }
+        );
+
+        // 4. Heterogeneous `Any` field does NOT use CoveringMinMax (falls back to scan cleanly).
+        let plan_a = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td_m.id, include_trashed: false })),
+            terminal: TerminalSpec::MinMax(f_a),
+        });
+        let out_a = qe.execute_in_txn(&eng, &ro, &sc, &plan_a, ExecBudgets::default(), &mut NoopReadRecorder).unwrap();
+        assert!(!out_a.explain.pushed_filters.iter().any(|s| s == "CoveringMinMax"));
+
+        // 5. `IsNull` and `Eq(Null)` both push down to `by_n` (`TAG_WITHOUT`) and return `m-null`.
+        let m_null_key = eng.get_row("m-null").unwrap().unwrap().key;
+        for expr in [FilterExpr::IsNull(f_n), FilterExpr::Eq(f_n, CanonicalValue::Null)] {
+            let plan = LogicalPlan::new(LogicalNode::Terminal {
+                input: Box::new(LogicalNode::Filter {
+                    input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td_m.id, include_trashed: false })),
+                    expr,
+                }),
+                terminal: TerminalSpec::Ids,
+            });
+            let out = qe.execute_in_txn(&eng, &ro, &sc, &plan, ExecBudgets::default(), &mut NoopReadRecorder).unwrap();
+            assert!(
+                out.explain.pushed_filters.iter().any(|s| s == "ValueIsNull(by_n)"),
+                "expected ValueIsNull(by_n) pushdown, got {:?}",
+                out.explain.pushed_filters
+            );
+            let QueryResult::Ids(ids) = out.result else { panic!("expected Ids") };
+            assert_eq!(ids, vec![m_null_key]);
+        }
+
+        // 6. Streaming `TypesMerge` + `TypesKeyOrder` yields sorted entity keys across A and B,
+        //    and keyset `after: Cursor::EntityKey(...)` resumes cleanly.
+        let plan_tm = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Source(SourceSpec::Types {
+                    type_ids: vec![td_a.id, td_b.id],
+                    include_trashed: false,
+                })),
+                order: OrderSpec::EntityKey(OrderDir::Asc),
+                after: None,
+                limit: Some(2),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let out_tm =
+            qe.execute_in_txn(&eng, &ro, &sc, &plan_tm, ExecBudgets::default(), &mut NoopReadRecorder).unwrap();
+        assert!(
+            out_tm.explain.pushed_filters.iter().any(|s| s == "TypesKeyOrder"),
+            "expected TypesKeyOrder pushdown, got {:?}",
+            out_tm.explain.pushed_filters
+        );
+        assert!(out_tm.explain.batches_pulled >= 1, "TypesMerge must increment batches_pulled");
+        let k_a1 = eng.get_row("a1").unwrap().unwrap().key;
+        let k_b1 = eng.get_row("b1").unwrap().unwrap().key;
+        let k_a2 = eng.get_row("a2").unwrap().unwrap().key;
+        assert!(k_a1 < k_b1 && k_b1 < k_a2);
+        let QueryResult::Ids(tm_ids) = out_tm.result else { panic!("expected Ids") };
+        assert_eq!(tm_ids, vec![k_a1, k_b1]);
+        let plan_tm_p2 = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Source(SourceSpec::Types {
+                    type_ids: vec![td_a.id, td_b.id],
+                    include_trashed: false,
+                })),
+                order: OrderSpec::EntityKey(OrderDir::Asc),
+                after: Some(Cursor::EntityKey(tm_ids[0])),
+                limit: Some(2),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let out_tm_p2 =
+            qe.execute_in_txn(&eng, &ro, &sc, &plan_tm_p2, ExecBudgets::default(), &mut NoopReadRecorder).unwrap();
+        assert!(out_tm_p2.explain.pushed_filters.iter().any(|s| s == "TypesKeyOrder"));
+        let QueryResult::Ids(tm_ids_p2) = out_tm_p2.result else { panic!("expected Ids") };
+        assert_eq!(tm_ids_p2, vec![k_b1, k_a2]);
+
+        // 6b. Streaming `OrderIndex` increments `batches_pulled` (`+= -> *=` mutant guard).
+        let f_a_label = td_a.field_by_name("label").unwrap().id;
+        let plan_ord = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td_a.id, include_trashed: false })),
+                order: OrderSpec::Field { field: f_a_label, dir: OrderDir::Asc, locale: Some("en".into()) },
+                after: None,
+                limit: Some(2),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let out_ord =
+            qe.execute_in_txn(&eng, &ro, &sc, &plan_ord, ExecBudgets::default(), &mut NoopReadRecorder).unwrap();
+        assert_eq!(out_ord.explain.order_pushdown.as_deref(), Some("ord_label"));
+        assert!(out_ord.explain.batches_pulled >= 1, "OrderIndex stream must increment batches_pulled");
+
+        // 7. `TopKFieldEntry` exact heap-budget arithmetic (kills all `- -> + /` mutants on both shrink and grow!):
+        //    Sequence on unindexed `B.label` (`Asc, limit: 1`):
+        //      - `b-big` ("z"*400, est 424 B): initial push -> heap_used = 32 + 424 = 456 B
+        //      - `b-tiny` ("m", est 25 B): shrink refund -> 456 - (424 - 25) = 57 B
+        //      - `b-grow` ("a"*420, est 444 B): grow charge -> 57 + (444 - 25) = 476 B
+        //    Peak = 476 + 16 (`collect_all_pairs` `(EntityKey, f64)`) = 492 B:
+        //    Budget 496 MUST PASS (492 <= 496), killing grow `+` (526) & shrink `/` (859).
+        //    Budget 488 MUST FAIL (492 > 488), killing shrink `+` (442) & grow `/` (90).
+        drop(ro);
+        eng.execute_batch(&[
+            WireOp::Destroy { target: elmdb_wire::EntityTarget::ExternalId("b1".into()) },
+            WireOp::Create {
+                type_name: "B".into(),
+                external_id: Some("b-big".into()),
+                fields: vec![("label".into(), CanonicalValue::String("z".repeat(400)))],
+            },
+            WireOp::Create {
+                type_name: "B".into(),
+                external_id: Some("b-tiny".into()),
+                fields: vec![("label".into(), CanonicalValue::String("m".into()))],
+            },
+            WireOp::Create {
+                type_name: "B".into(),
+                external_id: Some("b-grow".into()),
+                fields: vec![("label".into(), CanonicalValue::String("a".repeat(420)))],
+            },
+        ])
+        .unwrap();
+        let (ro, sc) = eng.begin_read_pinned().unwrap();
+        let f_b_label = sc.type_by_name("B").unwrap().field_by_name("label").unwrap().id;
+        let plan_topk_exact = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::OrderSlice {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td_b.id, include_trashed: false })),
+                order: OrderSpec::Field { field: f_b_label, dir: OrderDir::Asc, locale: Some("en".into()) },
+                after: None,
+                limit: Some(1),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let out_tk_ok = qe
+            .execute_in_txn(
+                &eng,
+                &ro,
+                &sc,
+                &plan_topk_exact,
+                ExecBudgets { max_heap_bytes: 496, ..ExecBudgets::default() },
+                &mut NoopReadRecorder,
+            )
+            .unwrap();
+        let QueryResult::Ids(tk_ids) = out_tk_ok.result else { panic!("expected Ids") };
+        assert_eq!(tk_ids.len(), 1);
+        let err_tk_mid = qe
+            .execute_in_txn(
+                &eng,
+                &ro,
+                &sc,
+                &plan_topk_exact,
+                ExecBudgets { max_heap_bytes: 488, ..ExecBudgets::default() },
+                &mut NoopReadRecorder,
+            )
+            .unwrap_err();
+        assert_eq!(err_tk_mid.code, ErrorCode::ResourceLimit);
+
+        // 8. `materialize_hits` enforces exact `max_heap_bytes` (kills `+ -> -` on `ext_id.len()` at
+        //    both loaded_rows and proj_row charges, plus `+= -> *=` on `rows_scanned`).
+        //    Exact peak: 64 (`collect_all_pairs`, 4*16) + 896 (`loaded_rows`) + 896 (`proj_row`) = 1856 B.
+        //    Mutating `+ ext_id.len()` -> `- ext_id.len()` lowers peak by 30 B to 1826 B -> passes at 1852!
+        let mut fm_s = FieldMask::empty();
+        fm_s.insert(f_s);
+        let plan_hits = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td_m.id, include_trashed: false })),
+            terminal: TerminalSpec::Hits { fields: Some(fm_s), highlights: false },
+        });
+        let ok_hits = qe
+            .execute_in_txn(
+                &eng,
+                &ro,
+                &sc,
+                &plan_hits,
+                ExecBudgets { max_heap_bytes: 1_856, ..ExecBudgets::default() },
+                &mut NoopReadRecorder,
+            )
+            .unwrap();
+        assert_eq!(ok_hits.explain.rows_scanned, 4);
+        let QueryResult::Hits(hits) = ok_hits.result else { panic!("expected Hits") };
+        assert_eq!(hits.len(), 4);
+        let too_tight = ExecBudgets { max_heap_bytes: 1_852, ..ExecBudgets::default() };
+        let err_hits = qe.execute_in_txn(&eng, &ro, &sc, &plan_hits, too_tight, &mut NoopReadRecorder).unwrap_err();
+        assert_eq!(err_hits.code, ErrorCode::ResourceLimit);
+
+        // 9. `Range` `need_long` predicate (`!is_single || low_is_str || high_is_str`) with >448 B `TAG_LONG` rows:
+        //    (a) single-field `M.by_s` one-sided `low=Some("y"), high=None` -> includes `m-2` (`long_s`)
+        //    (b) single-field `M.by_s` one-sided `low=None, high=Some("zzzz")` -> includes `m-2` (`long_s`)
+        //    (c) compound `(k: Int, v: String)` `C.by_kv` `Int` range while `v` is >448 B -> includes `c1`
+        drop(ro);
+        eng.execute_batch(&[
+            WireOp::Create {
+                type_name: "A".into(),
+                external_id: Some("a-trash".into()),
+                fields: vec![("label".into(), CanonicalValue::String("a-trashed".into()))],
+            },
+            WireOp::Trash { target: elmdb_wire::EntityTarget::ExternalId("a-trash".into()) },
+            WireOp::Create {
+                type_name: "C".into(),
+                external_id: Some("c1".into()),
+                fields: vec![
+                    ("k".into(), CanonicalValue::Int(5)),
+                    ("v".into(), CanonicalValue::String("p".repeat(460))),
+                ],
+            },
+            WireOp::Create {
+                type_name: "C".into(),
+                external_id: Some("c2".into()),
+                fields: vec![
+                    ("k".into(), CanonicalValue::Int(99)),
+                    ("v".into(), CanonicalValue::String("q".repeat(460))),
+                ],
+            },
+            WireOp::Create {
+                type_name: "H".into(),
+                external_id: Some("h1".into()),
+                fields: vec![(
+                    "lines".into(),
+                    CanonicalValue::Array(vec![
+                        CanonicalValue::String("alpha beta gamma ab你好".into()),
+                        CanonicalValue::String("beta gamma".into()),
+                    ]),
+                )],
+            },
+        ])
+        .unwrap();
+        let (ro, sc) = eng.begin_read_pinned().unwrap();
+        let td_c = sc.type_by_name("C").unwrap();
+        let f_ck = td_c.field_by_name("k").unwrap().id;
+        let td_h = sc.type_by_name("H").unwrap();
+        let txt_h_id = sc.indexes.iter().find(|i| i.type_id == td_h.id && i.name == "txt_lines").unwrap().id;
+
+        // 9a. ForceUnoptimizedScan `TypesMerge` skips trashed `a-trash` cleanly (kills `+=` mutant on `pending_pos`).
+        let plan_types_unopt = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Source(SourceSpec::Types {
+                type_ids: vec![td_a.id, td_b.id],
+                include_trashed: false,
+            })),
+            terminal: TerminalSpec::Ids,
+        });
+        let out_tu = qe
+            .execute_in_txn_with_mode(
+                &eng,
+                &ro,
+                &sc,
+                &plan_types_unopt,
+                ExecBudgets::default(),
+                &mut NoopReadRecorder,
+                ExecMode::ForceUnoptimizedScan,
+            )
+            .unwrap();
+        let QueryResult::Ids(tu_ids) = out_tu.result else { panic!("expected Ids") };
+        assert_eq!(tu_ids.len(), 5, "2 live A + 3 live B, excluding trashed a-trash");
+
+        // 9b. Short exact `Eq` skips `TAG_LONG` (keeping `count_pushdown == true` even with `long_s` in `TAG_LONG`),
+        //     while one-sided low/high String ranges on single-col `by_s` and Int range on compound `by_kv` scan `TAG_LONG`.
+        let plan_short_eq_cnt = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td_m.id, include_trashed: false })),
+                expr: FilterExpr::Eq(f_s, CanonicalValue::String("beta".into())),
+            }),
+            terminal: TerminalSpec::Count,
+        });
+        let out_short_eq_cnt = qe
+            .execute_in_txn(&eng, &ro, &sc, &plan_short_eq_cnt, ExecBudgets::default(), &mut NoopReadRecorder)
+            .unwrap();
+        assert_eq!(out_short_eq_cnt.result, QueryResult::Count(1));
+        assert!(
+            out_short_eq_cnt.explain.count_pushdown,
+            "short exact Eq count must stay on covering count pushdown even when TAG_LONG is populated"
+        );
+
+        let plan_r_lo = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td_m.id, include_trashed: false })),
+                expr: FilterExpr::Range {
+                    field: f_s,
+                    low: Some((CanonicalValue::String("y".into()), true)),
+                    high: None,
+                },
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let QueryResult::Ids(r_lo_ids) = qe
+            .execute_in_txn(&eng, &ro, &sc, &plan_r_lo, ExecBudgets::default(), &mut NoopReadRecorder)
+            .unwrap()
+            .result
+        else {
+            panic!("expected Ids")
+        };
+        assert_eq!(r_lo_ids.len(), 1, "one-sided low String range must include TAG_LONG m-2");
+
+        let plan_r_hi = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td_m.id, include_trashed: false })),
+                expr: FilterExpr::Range {
+                    field: f_s,
+                    low: None,
+                    high: Some((CanonicalValue::String("zzzz".into()), true)),
+                },
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let QueryResult::Ids(r_hi_ids) = qe
+            .execute_in_txn(&eng, &ro, &sc, &plan_r_hi, ExecBudgets::default(), &mut NoopReadRecorder)
+            .unwrap()
+            .result
+        else {
+            panic!("expected Ids")
+        };
+        assert_eq!(r_hi_ids.len(), 3, "one-sided high String range must include TAG_LONG m-2 plus alpha & beta");
+
+        let plan_r_cmp = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td_c.id, include_trashed: false })),
+                expr: FilterExpr::Range {
+                    field: f_ck,
+                    low: Some((CanonicalValue::Int(1), true)),
+                    high: Some((CanonicalValue::Int(10), true)),
+                },
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let QueryResult::Ids(r_cmp_ids) = qe
+            .execute_in_txn(&eng, &ro, &sc, &plan_r_cmp, ExecBudgets::default(), &mut NoopReadRecorder)
+            .unwrap()
+            .result
+        else {
+            panic!("expected Ids")
+        };
+        assert_eq!(r_cmp_ids.len(), 1, "compound (Int, String) range must scan TAG_LONG and filter out c2");
+
+        // 9c. Compound-index leading-col `Eq` & `In` with non-matching `TAG_LONG` row `c2` (kills `!is_single`
+        //     and `keys.len() != before` mutants), plus single-col `In` containing a >448 B `long_s` (kills `has_long`).
+        let plan_eq_cmp = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td_c.id, include_trashed: false })),
+                expr: FilterExpr::Eq(f_ck, CanonicalValue::Int(5)),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let QueryResult::Ids(eq_cmp_ids) = qe
+            .execute_in_txn(&eng, &ro, &sc, &plan_eq_cmp, ExecBudgets::default(), &mut NoopReadRecorder)
+            .unwrap()
+            .result
+        else {
+            panic!("expected Ids")
+        };
+        assert_eq!(eq_cmp_ids.len(), 1, "compound Eq must include TAG_LONG c1 and filter out c2");
+
+        let plan_in_cmp = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td_c.id, include_trashed: false })),
+                expr: FilterExpr::In(f_ck, vec![CanonicalValue::Int(5)]),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let QueryResult::Ids(in_cmp_ids) = qe
+            .execute_in_txn(&eng, &ro, &sc, &plan_in_cmp, ExecBudgets::default(), &mut NoopReadRecorder)
+            .unwrap()
+            .result
+        else {
+            panic!("expected Ids")
+        };
+        assert_eq!(in_cmp_ids.len(), 1, "compound In must include TAG_LONG c1 and filter out c2");
+
+        let plan_in_long = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td_m.id, include_trashed: false })),
+                expr: FilterExpr::In(f_s, vec![CanonicalValue::String("alpha".into()), CanonicalValue::String(long_s)]),
+            }),
+            terminal: TerminalSpec::Ids,
+        });
+        let QueryResult::Ids(in_long_ids) = qe
+            .execute_in_txn(&eng, &ro, &sc, &plan_in_long, ExecBudgets::default(), &mut NoopReadRecorder)
+            .unwrap()
+            .result
+        else {
+            panic!("expected Ids")
+        };
+        assert_eq!(in_long_ids.len(), 2, "single-col In with >448 B string must scan TAG_LONG for m-2 plus m-3");
+
+        // 10. `materialize_hits` highlight merging across 2 BM25F specs:
+        //     - overlapping spans `(0, 0, 10)` + `(0, 6, 16)` -> `(0, 0, 16)` (kills `<= -> ==`, `<= -> >`, `== -> !=`)
+        //     - adjacent spans `(0, 17, 19)` + `(0, 19, 21)` (UTF-16) -> `(0, 17, 21)` (kills `<= -> <`)
+        //     - distinct element span `(1, 0, 10)` stays separate (kills `&& -> ||`)
+        //     - exact `hl_bytes = 32 + 5 + 3*24 = 109 B` heap budget kills `+ -> -/*` and `* -> +//`.
+        let plan_hl = LogicalPlan::new(LogicalNode::Terminal {
+            input: Box::new(LogicalNode::Score {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td_h.id, include_trashed: false })),
+                spec: ScoreSpec::Fuse {
+                    inputs: vec![
+                        (
+                            ScoreSpec::Bm25f {
+                                index_id: txt_h_id,
+                                query: "ab".into(),
+                                require_all: false,
+                                prefix: false,
+                                phrase: Some(vec!["alpha".into(), "beta".into()]),
+                                top_k: None,
+                            },
+                            1.0,
+                        ),
+                        (
+                            ScoreSpec::Bm25f {
+                                index_id: txt_h_id,
+                                query: "你好".into(),
+                                require_all: false,
+                                prefix: false,
+                                phrase: Some(vec!["beta".into(), "gamma".into()]),
+                                top_k: None,
+                            },
+                            1.0,
+                        ),
+                    ],
+                    method: FuseMethod::Rrf { k: 60.0 },
+                },
+            }),
+            terminal: TerminalSpec::Hits { fields: None, highlights: true },
+        });
+        let out_hl =
+            qe.execute_in_txn(&eng, &ro, &sc, &plan_hl, ExecBudgets::default(), &mut NoopReadRecorder).unwrap();
+        let QueryResult::Hits(hl_hits) = out_hl.result else { panic!("expected Hits") };
+        assert_eq!(hl_hits.len(), 1);
+        let spans = hl_hits[0].highlights.as_ref().unwrap().get("lines").unwrap();
+        assert_eq!(spans, &vec![(0, 0, 16), (0, 17, 21), (1, 0, 10)]);
+        // Find exact heap peak by verifying tight pass/fail bounds around `hl_bytes = 109 B` (exact peak = 402 B):
+        let mut peak = 300usize;
+        while qe
+            .execute_in_txn(
+                &eng,
+                &ro,
+                &sc,
+                &plan_hl,
+                ExecBudgets { max_heap_bytes: peak, ..ExecBudgets::default() },
+                &mut NoopReadRecorder,
+            )
+            .is_err()
+        {
+            peak += 1;
+            assert!(peak < 600, "unexpectedly high highlight heap peak");
+        }
+        assert_eq!(peak, 402, "exact highlight peak must equal 402 B (kills hl_bytes arithmetic mutants)");
+        assert!(
+            qe.execute_in_txn(
+                &eng,
+                &ro,
+                &sc,
+                &plan_hl,
+                ExecBudgets { max_heap_bytes: peak - 1, ..ExecBudgets::default() },
+                &mut NoopReadRecorder,
+            )
+            .is_err()
+        );
     }
 }

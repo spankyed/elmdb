@@ -110,6 +110,13 @@ export declare class Database {
   queryAsync(spec: QuerySpec): Promise<QueryAnswer>
   registerWatch(spec: QuerySpec, policy?: WatchPolicyOptions | undefined | null, nowMs?: number | undefined | null): WatchRegistration
   rerunWatch(watchId: number, spec: QuerySpec, nowMs?: number | undefined | null, costMs?: number | undefined | null): WatchRerun
+  /** Reruns a registered watch using its stored canonical query spec (zero JS QuerySpec re-parse). */
+  rerunStoredWatch(watchId: number, nowMs?: number | undefined | null, costMs?: number | undefined | null): WatchRerun
+  /**
+   * Single-crossing watch drain: claims the next due watch and executes its stored query in one
+   * N-API call when `expectedWatchCount` matches the database's active watch count.
+   */
+  drainDueWatch(nowMs?: number | undefined | null, elapsedTurnMs?: number | undefined | null, expectedWatchCount?: number | undefined | null): { kind: 'ownerFilter' } | { kind: 'idle'; nextWakeDelayMs: number | null; settled: boolean } | { kind: 'ran'; watchId: number; answer: QueryAnswer; changed: boolean; costMs: number } | { kind: 'error'; watchId: number; error: { code: string; message: string } }
   unregisterWatch(watchId: number): boolean
   catchUpCrossProcess(nowMs?: number | undefined | null): Array<number>
   tickWatches(nowMs?: number | undefined | null): WatchTick

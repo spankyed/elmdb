@@ -1,6 +1,8 @@
 //! Rule & cost optimizer, regex-HIR trigram literal extraction, `Spread`-adaptive
 //! multi-index Leapfrog intersection, and structured `ExplainPlan` telemetry.
 
+use std::sync::Arc;
+
 use elmdb_engine::{
     CompiledSchema, EntityKey, FieldId, IndexDef, IndexId, IndexKind, SystemDbs, TypeId, read_maint_seq,
 };
@@ -755,7 +757,7 @@ pub fn optimize_plan<R: KvRead>(
     plan: &LogicalPlan,
     cache: Option<&PlanCache>,
 ) -> Result<(CachedStrategy, bool)> {
-    optimize_plan_with_meta(
+    let (strat, hit) = optimize_plan_with_meta(
         Some(elmdb_storage::locks::LockScopeId::DEFAULT),
         txn,
         dbs,
@@ -764,7 +766,8 @@ pub fn optimize_plan<R: KvRead>(
         collators,
         plan,
         cache,
-    )
+    )?;
+    Ok((Arc::unwrap_or_clone(strat), hit))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -777,7 +780,7 @@ pub(crate) fn optimize_plan_with_meta<R: KvRead>(
     collators: &elmdb_projections::CollatorCache,
     plan: &LogicalPlan,
     cache: Option<&PlanCache>,
-) -> Result<(CachedStrategy, bool)> {
+) -> Result<(Arc<CachedStrategy>, bool)> {
     let maint_seq = match meta {
         Some(m) => m.maint_seq(),
         None => read_maint_seq(txn, dbs)?,
@@ -812,7 +815,7 @@ pub(crate) fn optimize_plan_with_meta<R: KvRead>(
     {
         c.put(key, strategy.clone());
     }
-    Ok((strategy, false))
+    Ok((Arc::new(strategy), false))
 }
 
 fn any_index_not_ready_for_type<R: KvRead>(
@@ -873,6 +876,12 @@ pub(crate) fn plan_order_slice<R: KvRead>(
             }
             _ => {}
         }
+    }
+    if let LogicalNode::Source(SourceSpec::Types { .. }) = input
+        && matches!(order, OrderSpec::EntityKey(OrderDir::Asc))
+        && (after.is_none() || matches!(after, Some(Cursor::EntityKey(_))))
+    {
+        return Ok((OrderPlan::TypeKeyOrder, None, false));
     }
 
     let is_none_or_offset = after.is_none() || matches!(after, Some(Cursor::Offset(_)));

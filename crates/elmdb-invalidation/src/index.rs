@@ -74,7 +74,8 @@ struct UniqueInterval {
     low: Vec<u8>,
     /// Exclusive upper bound; empty means unbounded (`+inf`).
     high: Vec<u8>,
-    owners: Vec<(u32, WatchId)>,
+    /// O(1) owner membership map (`WatchId -> dense owner_idx`).
+    owners: FxHashMap<WatchId, u32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -146,23 +147,23 @@ fn build_interval_tree(unique: &[UniqueInterval], sorted: &[usize], nodes: &mut 
 impl SlotRangeArena {
     fn insert(&mut self, owner_idx: u32, watch_id: WatchId, low: &[u8], high: &[u8]) {
         let key = (low.to_vec(), high.to_vec());
-        let unique_idx = if let Some(&idx) = self.by_bounds.get(&key) {
-            self.unique[idx].owners.push((owner_idx, watch_id));
-            idx
+        let (unique_idx, inserted_owner) = if let Some(&idx) = self.by_bounds.get(&key) {
+            let inserted = self.unique[idx].owners.insert(watch_id, owner_idx).is_none();
+            (idx, inserted)
         } else {
             let idx = self.unique.len();
             self.slab_bytes = self.slab_bytes.saturating_add(low.len()).saturating_add(high.len());
-            self.unique.push(UniqueInterval {
-                low: key.0.clone(),
-                high: key.1.clone(),
-                owners: vec![(owner_idx, watch_id)],
-            });
+            let mut owners = FxHashMap::default();
+            owners.insert(watch_id, owner_idx);
+            self.unique.push(UniqueInterval { low: key.0.clone(), high: key.1.clone(), owners });
             self.by_bounds.insert(key, idx);
             self.tree_dirty = true;
-            idx
+            (idx, true)
         };
-        self.watch_intervals.entry(watch_id).or_default().push(unique_idx);
-        self.live_owners += 1;
+        if inserted_owner {
+            self.watch_intervals.entry(watch_id).or_default().push(unique_idx);
+            self.live_owners += 1;
+        }
     }
 
     fn remove_watch(&mut self, watch_id: WatchId) {
@@ -170,11 +171,10 @@ impl SlotRangeArena {
             return;
         };
         for idx in indices {
-            if let Some(u) = self.unique.get_mut(idx) {
-                let before = u.owners.len();
-                u.owners.retain(|&(_, wid)| wid != watch_id);
-                let removed = before - u.owners.len();
-                self.live_owners = self.live_owners.saturating_sub(removed);
+            if let Some(u) = self.unique.get_mut(idx)
+                && u.owners.remove(&watch_id).is_some()
+            {
+                self.live_owners = self.live_owners.saturating_sub(1);
                 if u.owners.is_empty() && self.by_bounds.remove(&(u.low.clone(), u.high.clone())).is_some() {
                     self.dead_unique += 1;
                     self.tree_dirty = true;
@@ -199,7 +199,7 @@ impl SlotRangeArena {
             let new_idx = new_unique.len();
             new_slab_bytes = new_slab_bytes.saturating_add(u.low.len()).saturating_add(u.high.len());
             new_by_bounds.insert((u.low.clone(), u.high.clone()), new_idx);
-            for &(_, wid) in &u.owners {
+            for &wid in u.owners.keys() {
                 new_watch_intervals.entry(wid).or_default().push(new_idx);
             }
             new_unique.push(u);
@@ -263,7 +263,7 @@ impl SlotRangeArena {
             let u = &self.unique[node.unique_idx];
             let key_ge_low = key >= u.low.as_slice();
             if key_ge_low && (u.high.is_empty() || key < u.high.as_slice()) {
-                for &(owner_idx, watch_id) in &u.owners {
+                for (&watch_id, &owner_idx) in &u.owners {
                     if touched.set(owner_idx) {
                         out.push(watch_id);
                     }
@@ -316,7 +316,7 @@ impl SlotRangeArena {
             let u = &self.unique[node.unique_idx];
             let low_before_hi = tag_hi.is_none_or(|hi| u.low.as_slice() < hi.as_slice());
             if low_before_hi && (u.high.is_empty() || u.high.as_slice() > tag_lo.as_slice()) {
-                for &(owner_idx, watch_id) in &u.owners {
+                for (&watch_id, &owner_idx) in &u.owners {
                     if touched.set(owner_idx) {
                         out.push(watch_id);
                     }
@@ -342,7 +342,7 @@ impl SlotRangeArena {
     /// Marks ALL live owners watching any range in this sub-DB slot (used for cross-process & multi-tag projections).
     fn stab_all(&self, touched: &mut BitSet, out: &mut Vec<WatchId>) {
         for u in &self.unique {
-            for &(owner_idx, watch_id) in &u.owners {
+            for (&watch_id, &owner_idx) in &u.owners {
                 if touched.set(owner_idx) {
                     out.push(watch_id);
                 }
@@ -381,6 +381,9 @@ struct TopKWatchSlot {
 
 #[derive(Debug, Default)]
 struct TopKWatchIndex {
+    /// O(1) owner-keyed storage per direction; `asc`/`desc` sorted arrays rebuilt lazily on stab.
+    asc_entries: FxHashMap<WatchId, Vec<TopKWatchSlot>>,
+    desc_entries: FxHashMap<WatchId, Vec<TopKWatchSlot>>,
     /// Asc watches sorted ascending by `(boundary_val, boundary_key)`.
     /// A candidate `(v, ek)` matches suffix `asc[idx..]` where `(boundary_val, boundary_key) >= (v, ek)`.
     asc: Vec<TopKWatchSlot>,
@@ -395,33 +398,45 @@ impl TopKWatchIndex {
     fn insert(&mut self, dir: OrderDir, slot: TopKWatchSlot) {
         match dir {
             OrderDir::Asc => {
-                self.asc.push(slot);
+                self.asc_entries.entry(slot.watch_id).or_default().push(slot);
                 self.asc_dirty = true;
             }
             OrderDir::Desc => {
-                self.desc.push(slot);
+                self.desc_entries.entry(slot.watch_id).or_default().push(slot);
                 self.desc_dirty = true;
             }
         }
     }
 
     fn remove_watch(&mut self, watch_id: WatchId) {
-        self.asc.retain(|s| s.watch_id != watch_id);
-        self.desc.retain(|s| s.watch_id != watch_id);
+        if self.asc_entries.remove(&watch_id).is_some() {
+            self.asc_dirty = true;
+        }
+        if self.desc_entries.remove(&watch_id).is_some() {
+            self.desc_dirty = true;
+        }
     }
 
     fn is_empty(&self) -> bool {
-        self.asc.is_empty() && self.desc.is_empty()
+        self.asc_entries.is_empty() && self.desc_entries.is_empty()
     }
 
     fn ensure_sorted(&mut self) {
         if self.asc_dirty {
+            self.asc.clear();
+            for list in self.asc_entries.values() {
+                self.asc.extend(list.iter().cloned());
+            }
             self.asc.sort_unstable_by(|a, b| {
                 compare_values_total(&a.boundary_val, &b.boundary_val).then_with(|| a.boundary_key.cmp(&b.boundary_key))
             });
             self.asc_dirty = false;
         }
         if self.desc_dirty {
+            self.desc.clear();
+            for list in self.desc_entries.values() {
+                self.desc.extend(list.iter().cloned());
+            }
             self.desc.sort_unstable_by(|a, b| {
                 compare_values_total(&a.boundary_val, &b.boundary_val).then_with(|| a.boundary_key.cmp(&b.boundary_key))
             });
@@ -455,14 +470,18 @@ impl TopKWatchIndex {
     }
 
     fn stab_all(&self, touched: &mut BitSet, out: &mut Vec<WatchId>) {
-        for w in &self.asc {
-            if touched.set(w.owner_idx) {
-                out.push(w.watch_id);
+        for list in self.asc_entries.values() {
+            for w in list {
+                if touched.set(w.owner_idx) {
+                    out.push(w.watch_id);
+                }
             }
         }
-        for w in &self.desc {
-            if touched.set(w.owner_idx) {
-                out.push(w.watch_id);
+        for list in self.desc_entries.values() {
+            for w in list {
+                if touched.set(w.owner_idx) {
+                    out.push(w.watch_id);
+                }
             }
         }
     }
@@ -529,10 +548,10 @@ pub struct InvalidationIndex {
     // Tier 1 structural inverted maps.
     all_entities_watchers: FxHashSet<WatchId>,
     by_type: FxHashMap<TypeId, FxHashSet<WatchId>>,
-    by_point: FxHashMap<EntityKey, Vec<(WatchId, u32, PointWatch)>>,
+    by_point: FxHashMap<EntityKey, FxHashMap<WatchId, (u32, PointWatch)>>,
     by_indexed_eq: FxHashMap<(IndexId, u64), FxHashSet<WatchId>>,
     by_index_id: FxHashMap<IndexId, FxHashSet<WatchId>>,
-    by_edge_adj: FxHashMap<EntityKey, Vec<(WatchId, u32, EdgeAdjWatch)>>,
+    by_edge_adj: FxHashMap<EntityKey, FxHashMap<WatchId, Vec<(u32, EdgeAdjWatch)>>>,
     by_rel_kind_adj: FxHashMap<RelKindId, FxHashSet<WatchId>>,
     wildcard_rel_adj: FxHashSet<WatchId>,
 
@@ -622,9 +641,9 @@ impl InvalidationIndex {
             }
         }
         for (ek, _) in &entry.point_entities {
-            if let Some(list) = self.by_point.get_mut(ek) {
-                list.retain(|(wid, _, _)| *wid != watch_id);
-                if list.is_empty() {
+            if let Some(map) = self.by_point.get_mut(ek) {
+                map.remove(&watch_id);
+                if map.is_empty() {
                     self.by_point.remove(ek);
                 }
             }
@@ -644,9 +663,9 @@ impl InvalidationIndex {
             }
         }
         for ea in &entry.edge_adjs {
-            if let Some(list) = self.by_edge_adj.get_mut(&ea.entity) {
-                list.retain(|(wid, _, _)| *wid != watch_id);
-                if list.is_empty() {
+            if let Some(map) = self.by_edge_adj.get_mut(&ea.entity) {
+                map.remove(&watch_id);
+                if map.is_empty() {
                     self.by_edge_adj.remove(&ea.entity);
                 }
             }
@@ -755,14 +774,14 @@ impl InvalidationIndex {
             self.by_type.entry(tid).or_default().insert(watch_id);
         }
         for (ek, pw) in &point_entities {
-            self.by_point.entry(*ek).or_default().push((watch_id, owner_idx, pw.clone()));
+            self.by_point.entry(*ek).or_default().insert(watch_id, (owner_idx, pw.clone()));
         }
         for &(idx_id, h) in &indexed_eqs {
             self.by_indexed_eq.entry((idx_id, h)).or_default().insert(watch_id);
             self.by_index_id.entry(idx_id).or_default().insert(watch_id);
         }
         for ea in &edge_adjs {
-            self.by_edge_adj.entry(ea.entity).or_default().push((watch_id, owner_idx, ea.clone()));
+            self.by_edge_adj.entry(ea.entity).or_default().entry(watch_id).or_default().push((owner_idx, ea.clone()));
             if ea.rel_kinds.is_empty() {
                 self.wildcard_rel_adj.insert(watch_id);
             } else {
@@ -990,13 +1009,13 @@ impl InvalidationIndex {
 
         // 3. `PointEntity(ek, fields)` watchers — true field-level precision!
         for delta in &summary.entity_deltas {
-            if let Some(list) = self.by_point.get(&delta.key) {
-                for (wid, owner_idx, pw) in list {
+            if let Some(map) = self.by_point.get(&delta.key) {
+                for (&wid, (owner_idx, pw)) in map {
                     if !self.scratch_touched.get(*owner_idx)
                         && pw.matches_mutation(delta.liveness_changed, &delta.changed_fields)
                         && self.scratch_touched.set(*owner_idx)
                     {
-                        out.push(*wid);
+                        out.push(wid);
                     }
                 }
             }
@@ -1006,26 +1025,30 @@ impl InvalidationIndex {
         for ed in &summary.edge_deltas {
             let (src, dst) = edge_endpoints(ed);
             if let Some(src_ek) = src
-                && let Some(list) = self.by_edge_adj.get(&src_ek)
+                && let Some(map) = self.by_edge_adj.get(&src_ek)
             {
-                for (wid, owner_idx, ea) in list {
-                    if !self.scratch_touched.get(*owner_idx)
-                        && ea.matches_edge(ed.kind, EdgeDir::Out)
-                        && self.scratch_touched.set(*owner_idx)
-                    {
-                        out.push(*wid);
+                for (&wid, list) in map {
+                    for (owner_idx, ea) in list {
+                        if !self.scratch_touched.get(*owner_idx)
+                            && ea.matches_edge(ed.kind, EdgeDir::Out)
+                            && self.scratch_touched.set(*owner_idx)
+                        {
+                            out.push(wid);
+                        }
                     }
                 }
             }
             if let Some(dst_ek) = dst
-                && let Some(list) = self.by_edge_adj.get(&dst_ek)
+                && let Some(map) = self.by_edge_adj.get(&dst_ek)
             {
-                for (wid, owner_idx, ea) in list {
-                    if !self.scratch_touched.get(*owner_idx)
-                        && ea.matches_edge(ed.kind, EdgeDir::In)
-                        && self.scratch_touched.set(*owner_idx)
-                    {
-                        out.push(*wid);
+                for (&wid, list) in map {
+                    for (owner_idx, ea) in list {
+                        if !self.scratch_touched.get(*owner_idx)
+                            && ea.matches_edge(ed.kind, EdgeDir::In)
+                            && self.scratch_touched.set(*owner_idx)
+                        {
+                            out.push(wid);
+                        }
                     }
                 }
             }
@@ -1102,9 +1125,9 @@ impl InvalidationIndex {
                         for row_opt in [live_row(delta.before.as_ref()), live_row(delta.after.as_ref())] {
                             let Some(row) = row_opt else { continue };
                             let tag = if matches!(row.fields.get(field), Some(CanonicalValue::String(_))) {
-                                0x01
+                                elmdb_projections::order::TAG_ORDER
                             } else {
-                                0x02
+                                elmdb_projections::order::TAG_MISSING
                             };
                             arena.stab_tag(tag, &mut self.scratch_touched, &mut out);
                         }
@@ -1398,10 +1421,10 @@ impl InvalidationIndex {
         match &cp.touched_entities {
             Some(keys) => {
                 for ek in keys {
-                    if let Some(list) = self.by_point.get(ek) {
-                        for (wid, owner_idx, _) in list {
+                    if let Some(map) = self.by_point.get(ek) {
+                        for (&wid, (owner_idx, _)) in map {
                             if self.scratch_touched.set(*owner_idx) {
-                                out.push(*wid);
+                                out.push(wid);
                             }
                         }
                     }
@@ -1409,10 +1432,10 @@ impl InvalidationIndex {
             }
             None => {
                 // Overflowed 64-entity summary cap -> fail strictly safe for all PointEntity watches!
-                for list in self.by_point.values() {
-                    for (wid, owner_idx, _) in list {
+                for map in self.by_point.values() {
+                    for (&wid, (owner_idx, _)) in map {
                         if self.scratch_touched.set(*owner_idx) {
-                            out.push(*wid);
+                            out.push(wid);
                         }
                     }
                 }
@@ -1500,20 +1523,20 @@ fn value_index_stab_key(row: &PackedRow, fields: &[elmdb_engine::FieldId], ek: E
     let mut k = Vec::new();
     match value::encode_compound_values(&vals) {
         ValueKeyClass::Indexed(encoded) => {
-            k.push(0x01);
+            k.push(value::TAG_MAIN);
             k.extend_from_slice(&encoded);
             k.extend_from_slice(&ek.to_be_bytes());
         }
         ValueKeyClass::Without => {
-            k.push(0x02);
+            k.push(value::TAG_WITHOUT);
             k.extend_from_slice(&ek.to_be_bytes());
         }
         ValueKeyClass::Unordered => {
-            k.push(0x03);
+            k.push(value::TAG_UNORDERED);
             k.extend_from_slice(&ek.to_be_bytes());
         }
         ValueKeyClass::Long => {
-            k.push(0x04);
+            k.push(value::TAG_LONG);
             k.extend_from_slice(&ek.to_be_bytes());
         }
     }
