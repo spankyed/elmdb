@@ -15,9 +15,15 @@ exclude_globs = [
     "crates/elmdb-hardwood/src/op_counts.rs",
     "xtask/**",
     # The binding's exports and the conversions they make for JavaScript: only JavaScript reaches them, its suite
-    # (`crates/elmdb-node/test/`, `npm test`) holds them, and cargo-mutants runs no JavaScript, so no mutant of this file
+    # (`crates/elmdb-node/test/`, `npm test`) holds them, and cargo-mutants runs no JavaScript, so no mutant of these files
     # is ever caught here. The binding's other files, which their own Rust tests reach, keep their mutants
     "crates/elmdb-node/src/lib.rs",
+    "crates/elmdb-node/src/codec.rs",
+    "crates/elmdb-node/src/database.rs",
+    "crates/elmdb-node/src/hooks.rs",
+    "crates/elmdb-node/src/options.rs",
+    "crates/elmdb-node/src/query_parse.rs",
+    "crates/elmdb-node/src/read_view.rs",
     # The pool's jobs: each runs when a promise is made by JavaScript, which only the binding's suite calls
     # (`test/offthread.test.mjs`)
     "crates/elmdb-node/src/jobs.rs",
