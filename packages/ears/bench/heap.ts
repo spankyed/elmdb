@@ -6,9 +6,9 @@ import * as path from 'node:path';
 import type { Schema } from '../src/index.ts';
 
 const DIST = '../dist/index.js';
-const DIST_LMDB = '../dist/lmdb/index.js';
+const DIST_DATABASE = '../dist/database/index.js';
 const { createEarsEngine } = await import(DIST) as typeof import('../src/index.ts');
-const { openDatabase } = await import(DIST_LMDB) as typeof import('../src/lmdb/index.ts');
+const { openDatabase } = await import(DIST_DATABASE) as typeof import('../src/database/index.ts');
 const gc = (globalThis as { gc?: () => void }).gc;
 if (!gc) throw new Error('Run with node --expose-gc');
 

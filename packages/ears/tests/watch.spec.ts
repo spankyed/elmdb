@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { afterEach, describe, expect, it } from 'vitest';
 import { EarsError, createEarsEngine, createSystemClock, type AfterClock, type EarsClock, type Schema } from '../src/index.ts';
-import { createTemporaryDatabases, openEngine } from '../src/lmdb/index.ts';
+import { createTemporaryDatabases, openEngine } from '../src/database/index.ts';
 
 const require = createRequire(import.meta.url);
 const nativeElmdbPath = require.resolve('elmdb');

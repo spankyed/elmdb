@@ -18,7 +18,7 @@ Unlike v1, **elmdb v2 supports opening databases on genuinely read-only filesyst
 
 - elmdb v3 delegates crash durability and epoch recovery to `hardwood` (`crates/elmdb-hardwood/src/store.rs`, `crates/elmdb-hardwood/src/durability.rs`), exposing explicit asynchronous durability confirmation via `wait_durable_async` / `admin.waitDurable(seq)`.
 - On recovery after an unclean shutdown, `hardwood` automatically replays the durable journal prefix and reports any cut-short tail via `OpenReport.restored` (`Db::restored()`).
-- Cross-process watch wakeups in `@elmdb/ears` use hardwood's native `on_found_elsewhere` / `wait_for_commit` wake channel (`Database.registerFoundElsewhere` in `packages/ears/src/lmdb/database.ts`), falling back to a non-writing directory watch only on `readOnly` handles so readers require zero write permissions in the database directory.
+- Cross-process watch wakeups in `@elmdb/ears` use hardwood's native `on_found_elsewhere` / `wait_for_commit` wake channel (`Database.registerFoundElsewhere` in `packages/ears/src/database/database.ts`), falling back to a non-writing directory watch only on `readOnly` handles so readers require zero write permissions in the database directory.
 
 ### Unsupported live-database filesystems
 

@@ -170,7 +170,7 @@ export interface CursorValue {
 }
 
 // @public
-export const DATABASE_FORMAT = "elmdb/2";
+export const DATABASE_FORMAT = "elmdb/3";
 
 // @public
 export interface DatabaseOptions {

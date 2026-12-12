@@ -1,7 +1,7 @@
 import * as vm from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
 import { EarsError, createEarsEngine, isEarsError, type Schema } from '../src/index.ts';
-import { createTemporaryDatabases } from '../src/lmdb/index.ts';
+import { createTemporaryDatabases } from '../src/database/index.ts';
 
 const querySchema: Schema = {
   types: {

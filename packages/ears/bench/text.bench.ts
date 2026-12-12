@@ -9,9 +9,9 @@ import { bench, describe } from 'vitest';
 import type { EarsEngine } from '../src/index.ts';
 
 const DIST = '../dist/index.js';
-const DIST_LMDB = '../dist/lmdb/index.js';
+const DIST_DATABASE = '../dist/database/index.js';
 const { createEarsEngine } = await import(/* @vite-ignore */ DIST) as typeof import('../src/index.ts');
-const { openDatabase } = await import(/* @vite-ignore */ DIST_LMDB) as typeof import('../src/lmdb/index.ts');
+const { openDatabase } = await import(/* @vite-ignore */ DIST_DATABASE) as typeof import('../src/database/index.ts');
 
 const SIZES = [1_000, 10_000, 50_000] as const;
 const WORDS_PER_MESSAGE = 30;
