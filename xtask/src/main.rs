@@ -141,11 +141,11 @@ const SYNC_CHECKED_CRATES: &[&str] = &[
 /// raw `std`/`core` sync or thread-local primitives outside `elmdb-storage::locks`.
 ///
 /// Unlike a whole-file exemption, any unlisted primitive added to one of these files (e.g. a new
-/// `std::sync::Mutex` in `elmdb/src/db.rs`) fails `check-sync`, and any allowlisted primitive no
+/// `std::sync::Mutex` in `elmdb/src/db/mod.rs`) fails `check-sync`, and any allowlisted primitive no
 /// longer referenced in that file is flagged as stale.
 const UNMODELLED: &[(&str, &[&str], &str)] = &[
     (
-        "elmdb/src/db.rs",
+        "elmdb/src/db/mod.rs",
         &["std::sync::atomic::AtomicU64"],
         "process-global monotonic NEXT_DB_ID / NEXT_STAGING_NONCE StdAtomicU64 counters (outside concurrency models)",
     ),
@@ -2572,7 +2572,7 @@ fn find_broken_doc_refs(root: &Path, doc_rel: &str, text: &str) -> Vec<String> {
         }
         for cap in code_span_re.captures_iter(line) {
             let span = cap[1].trim();
-            // Strip optional `:line` / `:line-line` suffix (e.g. `crates/elmdb/src/db.rs:42`).
+            // Strip optional `:line` / `:line-line` suffix (e.g. `crates/elmdb/src/db/mod.rs:42`).
             let candidate = span.split(':').next().unwrap_or(span).trim_end_matches('/');
             if candidate.contains('*') || candidate.contains('{') || candidate.contains('<') {
                 continue;
@@ -3156,7 +3156,7 @@ fn prod_after_helper() {
     #[test]
     fn find_broken_doc_refs_catches_missing_paths_and_unknown_xtask_commands() {
         let root = super::workspace_root();
-        let doc = "See `crates/elmdb/src/db.rs`, `crates/elmdb/src/does_not_exist.rs`, [missing](missing-doc.md), and `cargo xtask nope-cmd`.\n";
+        let doc = "See `crates/elmdb/src/db/mod.rs`, `crates/elmdb/src/does_not_exist.rs`, [missing](missing-doc.md), and `cargo xtask nope-cmd`.\n";
         let probs = super::find_broken_doc_refs(&root, "docs/architecture/test.md", doc);
         assert_eq!(probs.len(), 3, "{probs:?}");
         assert!(probs.iter().any(|p| p.contains("does_not_exist.rs")));
