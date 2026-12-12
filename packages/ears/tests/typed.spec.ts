@@ -125,6 +125,22 @@ describe('@elmdb/ears defineEars typed facade', () => {
     });
     expect(typed.getEdges(issueId, { relKind: 'belongsTo', targetId: projId })).toHaveLength(1);
 
+    // Stage 3C: runtime `typed.watch(read, heard)` + `[Symbol.dispose]()`
+    const watchedCounts: number[] = [];
+    const tw = typed.watch(
+      () => typed.query.of('Issue').count(),
+      (n) => watchedCounts.push(n),
+    );
+    typed.watches().flushSync();
+    expect(watchedCounts).toEqual([3]);
+    typed.create('Issue', { title: 'Watched', points: 1 });
+    typed.watches().flushSync();
+    expect(watchedCounts).toEqual([3, 4]);
+    tw[Symbol.dispose]();
+    typed.create('Issue', { title: 'After stop', points: 1 });
+    typed.watches().flushSync();
+    expect(watchedCounts).toEqual([3, 4]);
+
     // Compile-time negative checks (verified by tsc during `npm run typecheck:ears`):
     const _typeChecks = (): void => {
       // @ts-expect-error raw unbranded string is rejected where EARS.EntityId is required
@@ -147,11 +163,13 @@ describe('@elmdb/ears defineEars typed facade', () => {
         b.unset(pSlot, ['points']);
       });
 
-      // P2-17: Interface entity shapes (no implicit index signature) work with defineEars<T>,
-      // and projected `fields` narrow return rows to Partial<Pick<...>>!
+      // P2-17 + Stage 3C: Interface entity shapes (no implicit index signature) work with defineEars<T>,
+      // static tuple projections preserve requiredness (`title: string`, optional `notes?: string`),
+      // and dynamic field arrays yield `PartialProjectedEntityRow`!
       interface InterfaceTask {
         title: string;
         points: number;
+        notes?: string;
       }
       interface InterfaceSchema {
         entities: {
@@ -159,16 +177,45 @@ describe('@elmdb/ears defineEars typed facade', () => {
         };
       }
       const ifaceTyped = defineEars<InterfaceSchema>(() => engine);
-      const projected = ifaceTyped.query.of('Task').all(['title']);
-      const maybeTitle: string | undefined = projected[0]?.fields.title;
-      void maybeTitle;
+      const projected = ifaceTyped.query.of('Task').all(['title', 'notes']);
+      const requiredTitle: string = projected[0]!.fields.title;
+      const optionalNotes: string | undefined = projected[0]!.fields.notes;
+      void requiredTitle;
+      void optionalNotes;
       // @ts-expect-error unprojected field `points` is omitted from ProjectedEntityRow
       void projected[0]?.fields.points;
-      const dynamicFields: readonly string[] = ['title'];
+      // @ts-expect-error unknown field name is rejected on field-typed QueryBuilder
+      ifaceTyped.query.of('Task').where('nonexistent', 'x');
+      // @ts-expect-error unknown field name is rejected on orderBy
+      ifaceTyped.query.of('Task').orderBy('nonexistent');
+      // @ts-expect-error unknown field name is rejected on preview
+      ifaceTyped.query.of('Task').preview('nonexistent', 64);
+      const dynamicFields: readonly (keyof InterfaceTask)[] = ['title'];
       const dynProjected = ifaceTyped.query.of('Task').first(dynamicFields);
       // @ts-expect-error dynamic field projection yields Partial fields (title may be undefined)
       const _mustNotBeNonNull: string = dynProjected!.fields.title;
       void _mustNotBeNonNull;
+      // M10 regression: a tuple containing a union-typed key, open-ended rest spread, or wide `string` degrades to Partial!
+      const unionKey = ('title' as 'title' | 'points');
+      const unionProjected = ifaceTyped.query.of('Task').all([unionKey]);
+      // @ts-expect-error union tuple key degrades to Partial (title may be undefined)
+      const _unionTitle: string = unionProjected[0]!.fields.title;
+      void _unionTitle;
+      const openRest = ifaceTyped.query.of('Task').all(['title', ...dynamicFields]);
+      // @ts-expect-error open-ended rest tuple degrades to Partial (points may be undefined)
+      const _openPoints: number = openRest[0]!.fields.points;
+      void _openPoints;
+      // H7 regression: unknown field name is rejected on QueryBuilder.watch()
+      // @ts-expect-error unknown field name is rejected on watch()
+      ifaceTyped.query.of('Task').watch(() => {}, { fields: ['nonexistent'] });
+      const typedWatch = ifaceTyped.watch(
+        () => ifaceTyped.query.of('Task').count(),
+        (count: number, commit: number) => {
+          void count;
+          void commit;
+        },
+      );
+      typedWatch[Symbol.dispose]();
     };
     expect(typeof _typeChecks).toBe('function');
   });

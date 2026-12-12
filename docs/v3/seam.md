@@ -1,9 +1,9 @@
-# elmdb v3 Storage Seam (Against `hardwood` `master` @ `82f2845`)
+# elmdb v3 Storage Seam (Against `hardwood` `master` @ `eb8bb89`)
 
-Step 6 architectural map of every place `elmdb`'s upper layers touch storage today (`feat/elmdb-v3`), what replaces each boundary on `hardwood`, what gets deleted, and what `elmdb` needs from `hardwood`'s public door to satisfy [api-decisions.md](api-decisions.md).
+Architectural map of `elmdb`'s storage seam on `hardwood` (`feat/elmdb-v3`), what replaced each legacy LMDB subsystem, what was deleted, and how `elmdb` maps onto `hardwood`'s public door to satisfy [api-decisions.md](api-decisions.md).
 
-- **Pinned `hardwood` reference:** `spankyed/hardwood` `master` at commit `82f2845` (includes merged [spankyed/hardwood#202](https://github.com/spankyed/hardwood/pull/202) `plan/elmdb-asks`, [spankyed/hardwood#212](https://github.com/spankyed/hardwood/pull/212) `exemplars/restore-while-open`, [spankyed/hardwood#217](https://github.com/spankyed/hardwood/pull/217) `models/restored` tail-zeroing & restored journal model, [spankyed/hardwood#218](https://github.com/spankyed/hardwood/pull/218) `Db::restored() -> Option<Commit>` + first-write tail zeroing + clean-close journal sync, [spankyed/hardwood#219](https://github.com/spankyed/hardwood/pull/219) `Tx::load()` in-write load leasing nothing, and [spankyed/hardwood#220](https://github.com/spankyed/hardwood/pull/220) arbitrary-length `Tx::put` in-write page spill & chunked `Tx::append`, leasing nothing).
-- **Scope boundary:** This document specifies the seam on `elmdb`'s side and lists `elmdb`'s asks of `hardwood`'s door. It does **not** design `hardwood`'s internals or prescribe `hardwood`'s implementation.
+- **Pinned `hardwood` reference:** `spankyed/hardwood` `master` at commit `eb8bb89` (includes merged `#202`, `#212`, `#217`–`#220`, `#263` zero-write `ReadOnly` open, `Options::feed_cap_segments`, `Options::test_no_sync`, `Snap::seq()`, `Tx::seq()`, `Tx::reads_from()`, `Tx::holds()`, `Db::durable()`, `Db::wait_durable()`, `Db::read_tracked()`, `Db::changes()`, and `Snap::changed_since()`).
+- **Scope boundary:** This document specifies the seam on `elmdb`'s side and records `elmdb`'s asks of `hardwood`'s door. It does **not** design `hardwood`'s internals or prescribe `hardwood`'s implementation.
 
 ---
 
@@ -55,7 +55,7 @@ The storage primitives below are present on `hardwood` `master` at `82f2845` (in
 ### 2.4 Projection Cursors & Feed Catch-Up (§14)
 - Per [api-decisions.md](api-decisions.md) §14, `elmdb` implements **no cursor lease**.
 - `Snap::cursor(name) -> Result<Option<Seq>, Error>` backs `admin.cursor(name): CursorToken` (renamed from `checkpoint(name)` to avoid colliding with `hardwood`'s journal checkpoint).
-- `Tx::advance(name, after, seq) -> Result<(), Error>` backs `admin.advanceCursor(token, value)`, returning `Error::NotInHistory` (the target commit was lost by recovery or has not been made yet) or defense-in-depth `Error::CursorMoved` (both map to retryable `EarsError('CURSOR_MOVED')`; a concurrent cursor move between a pre-upgrade `admin.cursor(name)` read and the unit's first write is caught earlier by stage-5 lazy-writer OCC on `\0cursors[name]` as `EarsError('WRITE_CONFLICT')`; see [api-decisions.md](api-decisions.md) §14).
+- `Tx::advance(name, after, seq) -> Result<(), Error>` backs `admin.advanceCursor(token, value)`, returning `Error::NotInHistory` (mapped to `EarsError('NOT_IN_HISTORY')`: the target commit was lost by recovery or has not been made yet) or defense-in-depth `Error::CursorMoved` (mapped to retryable `EarsError('CURSOR_MOVED')`; a concurrent cursor move between a pre-upgrade `admin.cursor(name)` read and the unit's first write is caught earlier by lazy-writer OCC on `\0cursors[name]` as `EarsError('WRITE_CONFLICT')`; see [api-decisions.md](api-decisions.md) §14).
 - `elmdb` enforces read-before-advance at both TypeScript compile time (exported opaque branded class `CursorToken` returned by `admin.cursor(name)`, even when `token.value === undefined` for initial create) and runtime (deep-frozen token + private `WeakMap` storing `(engineHandleId, unitId, name, stateId, after)` where `unitId` spans `transact()` and `beforeCommit` hooks on the outermost unit, paired with a never-rolled-back monotonic `nextCursorStateId` and savepoint-restored per-cursor slot map so savepoint rollback is ABA-free, sibling tokens invalidate together, and `resetCursor(name)` invalidates live tokens and clears pending `'thisCommit'` state). Symbolic `'thisCommit'` targets (on `position` and/or `pass`) resolve at commit finalization from stage-5 `Tx::seq()` and read back inside the same uncommitted unit as the symbolic sentinel `'thisCommit'` (never an integer `Seq`, keeping multi-round `beforeCommit` cascades crash-free and savepoint-coherent); `'readsFrom'` resolves from `Tx::reads_from() -> Result<Seq, Error>`, pinning `Tx::advance` to `pass` while active; `admin.resetCursor(name)` uses hardwood's stage-5 cursor delete.
 
 ### 2.5 Query Acceleration Enabled by `hardwood` Primitives
@@ -118,14 +118,14 @@ Each item below records the `hardwood` session's decision in [spankyed/hardwood#
 - **Decided in `spankyed/hardwood#202` (merged, stage 5):** Closure reads are in — the page copy is borrowed for the length of the call, with early stop and a seek. A borrow that outlives the call is declined (`spankyed/hardwood#192`).
 
 #### Ask 4 — Cursor Lifecycle & Change-Feed Retention Semantics (`api-decisions.md` §14)
-- **What `82f2845` provides:** `Snap::cursor(name) -> Result<Option<Seq>, Error>` (reads one cursor name), `Tx::advance(name, after: Option<Seq>, seq: Seq) -> Result<(), Error>` (returning `Error::CursorMoved` or `Error::NotInHistory`), `Tx::reads_from() -> Result<Seq, Error>`, `Tx::holds(seq) -> Result<bool, Error>`, and `Db::changes(after) -> Result<Option<Vec<(Seq, Ranges)>>, Error>`.
+- **What `eb8bb89` provides:** `Snap::cursor(name) -> Result<Option<Seq>, Error>` (reads one cursor name), `Tx::advance(name, after: Option<Seq>, seq: Seq) -> Result<(), Error>` (returning `Error::CursorMoved` or `Error::NotInHistory`), `Tx::reads_from() -> Result<Seq, Error>`, `Tx::holds(seq) -> Result<bool, Error>`, and `Db::changes(after) -> Result<Option<Vec<(Seq, Ranges)>>, Error>`.
 - **What `elmdb` needs:**
   1. Explicit cursor deletion/reset support for `admin.resetCursor(name)` alongside normal CAS advance (`after = Some(read_seq)`).
   2. Clarity on journal payload scope so `elmdb` knows whether to store compact entity/relation delta records in its own `feed` tree.
 - **Decided in `spankyed/hardwood#202` (merged, stage 5):** Cursor delete is in, `Tx::cursor(name)` and `cursors()` / `trees()` listing (excluding `0x00` kernel trees) are in, and `Tx::seq()` + `Seq::to_be_bytes` / `Seq::from_be_bytes` are in. The journal keeps `(Seq, Ranges)` only, and a payload hook is declined; `elmdb` keeps its own `feed` tree written in the same commit as the change it records (pruned on `elmdb`'s side against `min(cursors())` and a background maintenance cap; see `api-decisions.md` §14).
 
 #### Ask 5 — Read-Only Open, Storage Telemetry, Vacuum, and Hot Backup (`api-decisions.md` §5, §10, §16)
-- **What `82f2845` provides:** `Db::open(path)`, `Db::restored() -> Option<Commit>`, `Db::read_kept` (non-expiring snapshot suitable for backup reads), `Db::load()` + `Tx::load()` + `Tx::plant()` (atomic tree replacement, exercised in `#212` and `#219`), and `Db::checkpoint_failed()`.
+- **What `eb8bb89` provides:** `Db::open(path)`, `Db::restored() -> Option<Commit>`, `Db::read_kept` (non-expiring snapshot suitable for backup reads), `Db::load()` + `Tx::load()` + `Tx::plant()` (atomic tree replacement, exercised in `#212` and `#219`), `ReadOnly::open` (`#263`), and `Db::checkpoint_failed()`.
 - **What `elmdb` needs:**
   1. **Read-only open mode** (`open({ readOnly: true })`) that refuses writes cleanly, refuses when no database exists (`NO_DATABASE`), and works on both writable and unwritable/read-only mounts (`read_only_mount.rs`).
   2. **Physical storage telemetry** for `admin.stats()`.
@@ -146,22 +146,18 @@ Each item below records the `hardwood` session's decision in [spankyed/hardwood#
 
 ---
 
-### 4.2 Open Pre-Stage-5 Asks (Not Yet Covered by `spankyed/hardwood#202` or Landed at `82f2845`)
+### 4.2 Landed on `hardwood` `eb8bb89` & Remaining Performance Asks
 
-**Landed on `hardwood` `master` at `82f2845` (closing the two new `#204` asks + in-write large values):**
-- **Open recovery report (`#217` model, `#218` implementation):** `Db::restored() -> Option<Commit>` returns `None` after a clean close (including recovery → shorter write → clean close → reopen, because the session's first write zeros past the tail and clean close syncs those zeros) and `None` when joining live processes; `open` still syncs nothing (`open.syncs-nothing`).
-- **Multi-tree `replaceWith` restore (`#219`):** `Tx::load()` builds each replacement tree inside the planting write with extents `>= 1 MiB` (lowest free first) and holds zero leases (`LEASES = 64` does not apply); `tx.drop_tree(name)` + `tx.plant(name, &loaded)` swaps all trees in one atomic commit (70-tree door test on `master`; batched sync across multiple `seal()` calls remains owed in `hardwood/docs/plan.md`).
-- **Large values inside a write (`#220`):** `Tx::put` spills operations exceeding `Record::OPS` (~1 MiB) into write-owned pages (synced immediately, leasing nothing), and `Tx::append` chunks payloads exceeding `Record::OPS` into record-sized append ops inside a savepoint.
+**Landed on `hardwood` `master` (`eb8bb89`) and wired in `elmdb` `feat/elmdb-v3`:**
+- **Open recovery report (`#217`, `#218`):** `Db::restored() -> Option<Commit>` with sync-free open (`open.syncs-nothing`).
+- **Multi-tree `replaceWith` restore (`#219`) & large in-write values (`#220`):** `Tx::load()` + `Tx::drop_tree` + `Tx::plant` and `Tx::put`/`Tx::append` spill.
+- **Zero-write read-only open (`#263`):** `hardwood::ReadOnly::open` verified on read-only mounts (`scripts/check-read-only-mount.py`).
+- **Header classification (`NotADatabase`, `WrongFormat`, `Corrupted`), `Options::feed_cap_segments` (`unsafeTestFeedCapSegments`), `Options::test_no_sync` (`unsafeTestNoSync`), `Snap::seq()`, `Tx::seq()`, `Tx::holds()`, and `Db::durable` / `Db::wait_durable`.**
 
-Items below remain open ahead of stage 5 (tracked in [spankyed/hardwood#204](https://github.com/spankyed/hardwood/issues/204)):
-
-1. **Distinct header / unreadable errors (`api-decisions.md` §4):** Propagate `Malformed::NotADataFile` (`NOT_A_DATABASE`), `Malformed::UnknownVersion` (`WRONG_FORMAT`), and `Malformed::Checksum` / `TooShort` / `PageSize` / identity mismatch (`CORRUPTED`) from `Db::open` without falling through to `Hold::make`.
-2. **Test-only `feed_cap` option (`api-decisions.md` §5, §14):** Expose `Hold::set_feed_cap(segments)` via a test-only open option (`unsafeTestFeedCapSegments`) so `changedSince` `complete: false` can be exercised without writing 64 full journal segments.
-3. **Named test-only no-sync mode (`api-decisions.md` §5):** Expose an explicitly named test-only no-sync open option (`unsafeTestNoSync`) per `hardwood/docs/design.md` (*"Principles"*, rule 5).
-4. **Door edge cases surfaced during Slices 1–3 & `apack-state#187` §4:**
-   - `Db::durable(seq)` should re-attach on `Expired` only and answer `NotYet` on `Poisoned` without calling `Hold::recover()` (because recovery syncs and `admin.durable(seq)` must never sync on the JS thread; actual recovery is driven by the off-thread `waitDurable` worker; on `82f2845`, `HardwoodStore::durable` returns `NotYet` immediately on `Poisoned`, though a narrow `Expired -> Poisoned` TOCTOU window during its `Db::read` re-attach workaround can still hit `Hold::open`'s recovery until `hardwood` fixes `Db::durable`).
-   - `Hold::durable(Seq::NONE)` returns `NotYet` on a fresh DB and `Lost` after reopen + epoch-2 commit instead of `Durable`.
-   - `Snap::seq()` (alongside stage-5 `Tx::seq()`) returning the exact root snapshot sequence (`hardwood/docs/design.md:116`, not the reader slot floor) so read-only units and CSR caches derive an exact race-free `readSeq` / `txnid`.
+**Remaining upstream performance asks (non-blocking for v3 cutover):**
+- `spankyed/hardwood#273`: Batched / resumed sorted descent (`k` sorted keys in one pass).
+- `spankyed/hardwood#274`: Zero-copy closure-based point reads and scans (`get_with` / `scan_with`).
+- `spankyed/hardwood#275`: Larger branch page fanout (16 KiB branches).
 
 ---
 

@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" />
 import type {
   BatchResult,
   CheckReport,
@@ -31,6 +32,7 @@ import {
   type AfterClock,
   type CrossProcessWakeSource,
   type EarsClock,
+  type EarsWarnOptions,
   type WatchController,
 } from './watch.ts';
 
@@ -79,14 +81,17 @@ export interface CreateEarsEngineOptions {
   readonly autoMaintain?: AutoMaintainOptions;
   /** Optional cross-process change notification source subscribed lazily while watches are active. */
   readonly crossProcessWake?: CrossProcessWakeSource;
+  /** Optional diagnostic warning sinks (`unindexedWalk`, `slowWatch`; zero overhead when omitted). */
+  readonly warn?: EarsWarnOptions;
 }
 
-/** Handle returned by closure-based `engine.watch(read, heard)` (`api-decisions.md` §13). */
+/** Handle returned by closure-based `engine.watch(read, heard)` (`api-decisions.md` §13). Supports `using`. */
 export interface ClosureWatchHandle {
   /** Stops this watch immediately and cancels any scheduled rerun timer. */
   stop(): void;
   /** Resolves once this watch has run against the latest committed state (pass `{ soon: true }` to preempt debounce). */
   caughtUp(options?: { readonly soon?: boolean }): Promise<void>;
+  [Symbol.dispose](): void;
 }
 
 /** Administrative, schema evolution, and maintenance operations on an `EarsEngine`. */
@@ -408,8 +413,9 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       },
       stopAll: (permanent = false) => stopAllClosureWatches(permanent),
     },
+    options.warn,
   );
-  const query = createQueryRoot(db, pump, observer, isInWriteTxn);
+  const query = createQueryRoot(db, pump, observer, isInWriteTxn, options.warn?.unindexedWalk);
 
   const autoCfg = options.autoMaintain;
   const activeDelayMs =
@@ -1372,6 +1378,20 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
           entry.running = true;
           const runWaiters = entry.waiters.splice(0);
           try {
+            const slowWatch = options.warn?.slowWatch;
+            const slowThreshold =
+              options.warn?.slowWatchThresholdMs !== undefined && Number.isFinite(options.warn.slowWatchThresholdMs)
+                ? Math.max(0, options.warn.slowWatchThresholdMs)
+                : 16;
+            const readMonotonic = (): number | null => {
+              try {
+                const v = typeof clock.monotonic === 'function' ? clock.monotonic() : clock.now();
+                return typeof v === 'number' && Number.isFinite(v) ? v : null;
+              } catch {
+                return null;
+              }
+            };
+            const runStart = slowWatch !== undefined ? readMonotonic() : null;
             const receipt = db.readTrackedWatch(entry.watchId, () => {
               const value = read();
               if (isThenable(value)) {
@@ -1386,6 +1406,19 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
             entry.hasTracked = true;
             entry.lastCommit = commit;
             entry.dirty = false;
+            if (slowWatch !== undefined && runStart !== null) {
+              const runEnd = readMonotonic();
+              if (runEnd !== null) {
+                const costMs = Math.max(0, runEnd - runStart);
+                if (costMs >= slowThreshold) {
+                  try {
+                    slowWatch({ watchId: entry.watchId, costMs });
+                  } catch {
+                    // Isolate user warning callback.
+                  }
+                }
+              }
+            }
             heard(receipt.value as T, commit);
           } catch (error) {
             entry.dirty = false;
@@ -1419,22 +1452,24 @@ export function createEarsEngine(options: CreateEarsEngineOptions): EarsEngine {
       closureWatches.add(entry);
       pump.ensureWakeSubscribed();
       scheduleClosureWatch(entry, 0);
+      const stopClosureWatch = (): void => {
+        if (entry.stopped) return;
+        entry.stopped = true;
+        entry.dirty = false;
+        entry.timer.dispose();
+        closureWatches.delete(entry);
+        try {
+          db.unregisterTrackedWatch(entry.watchId);
+        } catch {
+          // Best-effort if database was already closed.
+        }
+        const pending = entry.waiters.splice(0);
+        for (const resolve of pending) resolve();
+        pump.notifyClosureSettled();
+      };
       return {
-        stop(): void {
-          if (entry.stopped) return;
-          entry.stopped = true;
-          entry.dirty = false;
-          entry.timer.dispose();
-          closureWatches.delete(entry);
-          try {
-            db.unregisterTrackedWatch(entry.watchId);
-          } catch {
-            // Best-effort if database was already closed.
-          }
-          const pending = entry.waiters.splice(0);
-          for (const resolve of pending) resolve();
-          pump.notifyClosureSettled();
-        },
+        stop: stopClosureWatch,
+        [Symbol.dispose]: stopClosureWatch,
         caughtUp(opts?: { readonly soon?: boolean }): Promise<void> {
           if (entry.stopped || closureWatchesClosed) {
             return Promise.resolve();

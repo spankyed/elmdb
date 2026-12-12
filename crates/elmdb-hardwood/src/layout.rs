@@ -70,6 +70,9 @@ pub const MAX_TREE_NAME_BYTES: usize = 1024;
 /// Magic prefix of a valid `hardwood` `data` file header (`hardwood-format/src/file.rs`).
 pub const HARDWOOD_DATA_MAGIC: &[u8; 8] = b"hardwood";
 
+/// Magic prefix of a test-only no-sync `hardwood` `data` file header (`Options::test_no_sync`).
+pub const HARDWOOD_TEST_NO_SYNC_MAGIC: &[u8; 8] = b"hardtest";
+
 /// Length in bytes of a `hardwood` `data` file header (`magic[8] | version[4] | page_size[4] | db_id[16] | crc32c[4]`).
 pub const HARDWOOD_HEADER_BYTES: usize = 36;
 
@@ -79,7 +82,7 @@ pub const HARDWOOD_JOURNAL_MAGIC: &[u8; 8] = b"hwjournl";
 /// Length in bytes of a `hardwood` journal segment header (`magic[8] | version[4] | reserved[4] | db_id[16] | seg_num[8] | crc32c[4]`).
 pub const HARDWOOD_JOURNAL_HEADER_BYTES: usize = 44;
 
-/// On-disk `hardwood` data format version expected by pinned `hardwood` `1b262d3`.
+/// On-disk `hardwood` data format version expected by pinned `hardwood` `eb8bb89`.
 pub const HARDWOOD_FORMAT_VERSION: u32 = 7;
 
 /// Minimum `hardwood` page size (4 KiB); `Store::create` checks the first page for zeros.
@@ -89,8 +92,8 @@ const HARDWOOD_MAX_PAGE_SIZE: u32 = 65_536;
 /// Classification of the first `<= 36` bytes of a `hardwood` `data` file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeaderCheck {
-    /// Complete valid 36-byte `hardwood` data header carrying its 16-byte database ID.
-    Valid([u8; 16]),
+    /// Complete valid 36-byte `hardwood` data header carrying its 16-byte database ID and sync mode.
+    Valid { db_id: [u8; 16], test_no_sync: bool },
     /// 0-byte or all-zero prefix left by a crash-interrupted `Store::create` (`NotYetMade`).
     NotYetMade,
     /// Foreign non-hardwood file.
@@ -120,9 +123,13 @@ pub(crate) fn validate_hardwood_data_header(buf: &[u8]) -> HeaderCheck {
     if buf.is_empty() || buf.iter().all(|&b| b == 0) {
         return HeaderCheck::NotYetMade;
     }
-    if buf.len() < HARDWOOD_DATA_MAGIC.len() || &buf[..HARDWOOD_DATA_MAGIC.len()] != HARDWOOD_DATA_MAGIC {
+    let test_no_sync = if buf.starts_with(HARDWOOD_DATA_MAGIC) {
+        false
+    } else if buf.starts_with(HARDWOOD_TEST_NO_SYNC_MAGIC) {
+        true
+    } else {
         return HeaderCheck::NotADatabase;
-    }
+    };
     if buf.len() < HARDWOOD_HEADER_BYTES {
         return HeaderCheck::Corrupted("truncated hardwood data header");
     }
@@ -141,7 +148,7 @@ pub(crate) fn validate_hardwood_data_header(buf: &[u8]) -> HeaderCheck {
     }
     let mut db_id = [0u8; 16];
     db_id.copy_from_slice(&buf[16..32]);
-    HeaderCheck::Valid(db_id)
+    HeaderCheck::Valid { db_id, test_no_sync }
 }
 
 /// Validates a `hardwood` journal segment's 44-byte header before `Db::open` touches disk
@@ -415,5 +422,43 @@ mod tests {
         assert!(!is_unmade_or_partial_journal_header(&bad_ver, db_id, seg_num));
         assert!(!is_unmade_or_partial_journal_header(&full[..32], [0xCDu8; 16], seg_num));
         assert!(!is_unmade_or_partial_journal_header(&full[..40], db_id, seg_num + 1));
+    }
+
+    #[test]
+    fn validate_data_header_classifies_magic_sync_mode_and_truncation() {
+        assert_eq!(validate_hardwood_data_header(&[]), HeaderCheck::NotYetMade);
+        assert_eq!(validate_hardwood_data_header(&[0u8; HARDWOOD_HEADER_BYTES]), HeaderCheck::NotYetMade);
+        assert_eq!(validate_hardwood_data_header(b"bad"), HeaderCheck::NotADatabase);
+        assert_eq!(validate_hardwood_data_header(b"not-a-db-header"), HeaderCheck::NotADatabase);
+        assert!(matches!(validate_hardwood_data_header(HARDWOOD_DATA_MAGIC), HeaderCheck::Corrupted(_)));
+        assert!(matches!(validate_hardwood_data_header(HARDWOOD_TEST_NO_SYNC_MAGIC), HeaderCheck::Corrupted(_)));
+
+        let make_header = |magic: &[u8; 8], version: u32, page_size: u32, db_id: [u8; 16]| {
+            let mut buf = [0u8; HARDWOOD_HEADER_BYTES];
+            buf[..8].copy_from_slice(magic);
+            buf[8..12].copy_from_slice(&version.to_le_bytes());
+            buf[12..16].copy_from_slice(&page_size.to_le_bytes());
+            buf[16..32].copy_from_slice(&db_id);
+            let crc = crc32c_castagnoli(&buf[..32]);
+            buf[32..36].copy_from_slice(&crc.to_le_bytes());
+            buf
+        };
+
+        let id = [0x42u8; 16];
+        let normal = make_header(HARDWOOD_DATA_MAGIC, HARDWOOD_FORMAT_VERSION, 4096, id);
+        assert_eq!(validate_hardwood_data_header(&normal), HeaderCheck::Valid { db_id: id, test_no_sync: false });
+
+        let nosync = make_header(HARDWOOD_TEST_NO_SYNC_MAGIC, HARDWOOD_FORMAT_VERSION, 4096, id);
+        assert_eq!(validate_hardwood_data_header(&nosync), HeaderCheck::Valid { db_id: id, test_no_sync: true });
+
+        let wrong_ver = make_header(HARDWOOD_DATA_MAGIC, HARDWOOD_FORMAT_VERSION + 1, 4096, id);
+        assert_eq!(validate_hardwood_data_header(&wrong_ver), HeaderCheck::WrongFormat(HARDWOOD_FORMAT_VERSION + 1));
+
+        let bad_page = make_header(HARDWOOD_DATA_MAGIC, HARDWOOD_FORMAT_VERSION, 1024, id);
+        assert!(matches!(validate_hardwood_data_header(&bad_page), HeaderCheck::Corrupted(_)));
+
+        let mut bad_crc = normal;
+        bad_crc[35] ^= 0xFF;
+        assert!(matches!(validate_hardwood_data_header(&bad_crc), HeaderCheck::Corrupted(_)));
     }
 }

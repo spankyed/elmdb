@@ -1890,3 +1890,101 @@ fn stack3_unique_unordered_bm25_determinism_greek_prefix_degraded_and_ping_pong(
     let (rebuilt_cnt, _) = reg_empty.rebuild_with_receipt(&eng_empty, None).unwrap();
     assert_eq!(rebuilt_cnt, 0);
 }
+
+#[test]
+fn stage3c_covering_and_preview_dst_sim_and_hardwood() {
+    let mut fields = BTreeMap::new();
+    fields.insert("threadId".into(), RawField { kind: RawFieldKind::String, optional: false, nullable: false });
+    fields.insert("seq".into(), RawField { kind: RawFieldKind::Integer, optional: false, nullable: false });
+    fields.insert("body".into(), RawField { kind: RawFieldKind::String, optional: true, nullable: true });
+    let mut indexes = BTreeMap::new();
+    indexes.insert(
+        "by_thread_cov".into(),
+        RawIndex {
+            kind: RawIndexKind::Value {
+                fields: vec!["threadId".into(), "seq".into()],
+                unique: false,
+                store_ext_id: true,
+                include: vec!["body".into()],
+                preview_field: Some(("body".into(), 64)),
+            },
+        },
+    );
+    let mut types = BTreeMap::new();
+    types.insert("Msg".into(), RawType { fields, indexes, ..Default::default() });
+    let schema = RawSchema { types, relations: BTreeMap::new() };
+
+    let seed_and_mutate = |policy: BuildPolicy, use_hardwood: bool| {
+        if use_hardwood {
+            let dir = tempfile::tempdir().unwrap();
+            let store = HardwoodKvStore::open_with_options(dir.path(), false, None, true, None).unwrap();
+            let reg = Arc::new(ProjectionRegistry::new(policy));
+            let eng = Engine::open_with_projections(store, SystemClock::new(), Arc::clone(&reg) as _).unwrap();
+            eng.set_schema(&schema).unwrap();
+            let mut ops = Vec::new();
+            for i in 0..32i64 {
+                let body = if i % 3 == 0 { "L".repeat(1200) } else { format!("short-{i}") };
+                ops.push(WireOp::Create {
+                    type_name: "Msg".into(),
+                    external_id: Some(format!("m-{i:02}")),
+                    fields: make_fields(&[
+                        ("threadId", CanonicalValue::String(format!("t-{}", i % 3))),
+                        ("seq", CanonicalValue::Int(i)),
+                        ("body", CanonicalValue::String(body)),
+                    ]),
+                });
+            }
+            eng.execute_batch(&ops).unwrap();
+            while reg.drive_build_chunk(&eng, 8).unwrap() {}
+            eng.execute_batch(&[
+                WireOp::Patch {
+                    target: EntityTarget::ExternalId("m-00".into()),
+                    fields: make_fields(&[("body", CanonicalValue::String("updated-short".into()))]),
+                },
+                WireOp::Trash { target: EntityTarget::ExternalId("m-01".into()) },
+                WireOp::Restore { target: EntityTarget::ExternalId("m-01".into()) },
+                WireOp::Destroy { target: EntityTarget::ExternalId("m-02".into()) },
+            ])
+            .unwrap();
+            assert!(reg.check(&eng, None).unwrap().is_ok());
+            reg.rebuild(&eng, None).unwrap();
+            assert!(reg.check(&eng, None).unwrap().is_ok());
+        } else {
+            let (eng, reg) = open_sim_engine(policy);
+            eng.set_schema(&schema).unwrap();
+            let mut ops = Vec::new();
+            for i in 0..32i64 {
+                let body = if i % 3 == 0 { "L".repeat(1200) } else { format!("short-{i}") };
+                ops.push(WireOp::Create {
+                    type_name: "Msg".into(),
+                    external_id: Some(format!("m-{i:02}")),
+                    fields: make_fields(&[
+                        ("threadId", CanonicalValue::String(format!("t-{}", i % 3))),
+                        ("seq", CanonicalValue::Int(i)),
+                        ("body", CanonicalValue::String(body)),
+                    ]),
+                });
+            }
+            eng.execute_batch(&ops).unwrap();
+            while reg.drive_build_chunk(&eng, 8).unwrap() {}
+            eng.execute_batch(&[
+                WireOp::Patch {
+                    target: EntityTarget::ExternalId("m-00".into()),
+                    fields: make_fields(&[("body", CanonicalValue::String("updated-short".into()))]),
+                },
+                WireOp::Trash { target: EntityTarget::ExternalId("m-01".into()) },
+                WireOp::Restore { target: EntityTarget::ExternalId("m-01".into()) },
+                WireOp::Destroy { target: EntityTarget::ExternalId("m-02".into()) },
+            ])
+            .unwrap();
+            assert!(reg.check(&eng, None).unwrap().is_ok());
+            reg.rebuild(&eng, None).unwrap();
+            assert!(reg.check(&eng, None).unwrap().is_ok());
+        }
+    };
+
+    seed_and_mutate(BuildPolicy::DeferredWatermark, false);
+    seed_and_mutate(BuildPolicy::EagerInSchemaChange, false);
+    seed_and_mutate(BuildPolicy::DeferredWatermark, true);
+    seed_and_mutate(BuildPolicy::EagerInSchemaChange, true);
+}

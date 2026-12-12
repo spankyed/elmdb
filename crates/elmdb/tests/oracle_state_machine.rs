@@ -165,7 +165,12 @@ fn oracle_schema(extra_field: Option<&str>, include_scratch: bool) -> Schema {
         "Note": {
             "fields": note_fields,
             "indexes": {
-                "by_status": { "kind": "value", "fields": ["status"] },
+                "by_status": {
+                    "kind": "value",
+                    "fields": ["status"],
+                    "include": ["title", "body"],
+                    "previewField": ["body", 24]
+                },
                 "by_slug": { "kind": "value", "fields": ["slug"], "unique": true },
                 "by_label": { "kind": "order", "field": "label", "locale": "en" },
                 "by_body": { "kind": "text", "fields": [["body", 1]] },

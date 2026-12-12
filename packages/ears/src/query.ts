@@ -8,7 +8,7 @@ import type { QueryTerminal } from 'elmdb/protocol/QueryTerminal.js';
 import type { EarsDatabase, EdgeDirection, FusionMethod, SortDirection } from './database.ts';
 import { EarsError, toEarsError } from './errors.ts';
 import type { EarsOperationObserver } from './observer.ts';
-import type { WatchHandle, WatchOptions, WatchPump } from './watch.ts';
+import type { WatchHandle, WatchOptions, WatchPump, UnindexedWalkWarning } from './watch.ts';
 
 const TYPED_ARRAY_PROTO = Object.getPrototypeOf(Uint8Array.prototype) as object;
 const TYPED_ARRAY_TAG_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, Symbol.toStringTag)?.get;
@@ -76,17 +76,77 @@ export type EntityRow<
   readonly fields: Readonly<TFields>;
 };
 
-/** Entity row whose `fields` are narrowed to a projected subset of keys. */
+/** Valid field name union for `TResult` (falls back to `string` for untyped `EntityRow`). */
+export type EntityFieldKey<TResult extends EntityRow> = TResult extends EntityRow
+  ? Extract<keyof TResult['fields'], string>
+  : never;
+
+/**
+ * Entity row whose `fields` are narrowed to a statically-known projected subset of keys,
+ * preserving requiredness on required fields and optionality on optional fields.
+ * When passed a tuple `TKeys` containing any union-typed element (e.g. `[cond ? 'a' : 'b']`),
+ * automatically degrades to `PartialProjectedEntityRow` for soundness.
+ */
 export type ProjectedEntityRow<
+  TResult extends EntityRow,
+  TKey extends string | readonly string[] = string,
+> = TKey extends readonly string[]
+  ? number extends TKey['length']
+    ? PartialProjectedEntityRow<TResult, TKey[number]>
+    : true extends {
+          [I in Extract<keyof TKey, `${number}`>]: [TKey[I]] extends [infer Elem extends string]
+            ? string extends Elem
+              ? true
+              : { [K in Elem]: [Elem] extends [K] ? false : true }[Elem]
+            : false;
+        }[Extract<keyof TKey, `${number}`>]
+      ? PartialProjectedEntityRow<TResult, TKey[number]>
+      : TResult extends EntityRow
+        ? Omit<TResult, 'fields'> & {
+            readonly fields: Readonly<
+              Pick<
+                TResult['fields'],
+                string extends TKey[number] ? keyof TResult['fields'] : Extract<TKey[number], keyof TResult['fields']>
+              >
+            >;
+          }
+        : never
+  : TResult extends EntityRow
+    ? Omit<TResult, 'fields'> & {
+        readonly fields: Readonly<
+          Pick<
+            TResult['fields'],
+            string extends TKey ? keyof TResult['fields'] : Extract<TKey, keyof TResult['fields']>
+          >
+        >;
+      }
+    : never;
+
+/**
+ * Entity row returned when projecting with a dynamic runtime field array (`readonly K[]`)
+ * whose exact keys are not statically known, so every field may be omitted (`Partial`).
+ */
+export type PartialProjectedEntityRow<
   TResult extends EntityRow,
   TKey extends string = string,
 > = TResult extends EntityRow
   ? Omit<TResult, 'fields'> & {
       readonly fields: Readonly<
-        Partial<Pick<TResult['fields'], Extract<keyof TResult['fields'], TKey>>>
+        Partial<
+          Pick<
+            TResult['fields'],
+            string extends TKey ? keyof TResult['fields'] : Extract<TKey, keyof TResult['fields']>
+          >
+        >
       >;
     }
   : never;
+
+/** Page result returned by `QueryBuilder.page()` and `QueryBuilder.pageAsync()`. */
+export interface QueryPage<TResult> {
+  readonly rows: TResult[];
+  readonly nextCursor?: string;
+}
 
 /** Options for source selectors (`of`, `ofTypes`, `allEntities`). */
 export interface SourceOptions {
@@ -138,9 +198,9 @@ export interface HitsOptions {
 export interface WatchHitsOptions extends WatchOptions, HitsOptions {}
 
 /** Options for `QueryBuilder.watch(...)`. */
-export interface WatchRowsOptions extends WatchOptions {
+export interface WatchRowsOptions<TField extends string = string> extends WatchOptions {
   /** Optional list of field names to project on delivered rows. */
-  readonly fields?: readonly string[];
+  readonly fields?: readonly TField[];
 }
 
 /** Options for `QueryBuilder.recency(...)`. */
@@ -551,7 +611,7 @@ function isGraphHitsStep(step: QueryStep | undefined): boolean {
 export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   /** Adds a raw `QueryFilter` AST or a `where(field, valueOrPredicate)` filter step. */
   where(filter: QueryFilter): QueryBuilder<TResult>;
-  where(field: string, valueOrPredicate: WhereInput): QueryBuilder<TResult>;
+  where(field: EntityFieldKey<TResult>, valueOrPredicate: WhereInput): QueryBuilder<TResult>;
   /** Adds a negated filter step (`NOT filter`). */
   whereNot(filter: QueryFilter): QueryBuilder<TResult>;
   /** Adds a disjunctive filter step (`OR filters`). */
@@ -570,9 +630,9 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   /** Materialized rank projection scoring step. */
   ranked(index: string): QueryBuilder<TResult>;
   /** Trigram + Levenshtein fuzzy label scoring step. */
-  fuzzy(field: string, query: string, maxDistance: 0 | 1 | 2): QueryBuilder<TResult>;
+  fuzzy(field: EntityFieldKey<TResult>, query: string, maxDistance: 0 | 1 | 2): QueryBuilder<TResult>;
   /** Exponential recency decay scoring step over a timestamp/numeric field. */
-  recency(field: string, opts: RecencyOptions): QueryBuilder<TResult>;
+  recency(field: EntityFieldKey<TResult>, opts: RecencyOptions): QueryBuilder<TResult>;
   /** Multi-signal score fusion (Reciprocal Rank Fusion or normalized linear blend). */
   fuse(inputs: ReadonlyArray<readonly [QueryScore, number]>, opts?: FuseOptions): QueryBuilder<TResult>;
   /** Appends an arbitrary `QueryScore` step. */
@@ -600,20 +660,30 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   adamicAdar(seedId: string, topK: number, opts?: SimilarityOptions): QueryBuilder<EntityRow>;
 
   /** Orders results by a field (with optional ICU collation `locale`). */
-  orderBy(field: string, dir?: SortDirection, opts?: OrderByOptions): QueryBuilder<TResult>;
+  orderBy(field: EntityFieldKey<TResult>, dir?: SortDirection, opts?: OrderByOptions): QueryBuilder<TResult>;
   /** Orders results by computed score (default `'desc'`). */
   orderByScore(dir?: SortDirection): QueryBuilder<TResult>;
   /** Orders results by external ID (default `'asc'`). */
   orderById(dir?: SortDirection): QueryBuilder<TResult>;
   /** Keyset pagination cursor applied to the current ordering. */
   after(cursor: KeysetCursor): QueryBuilder<TResult>;
+  /** Opaque keyset pagination cursor returned by `page().nextCursor` / `QueryAnswer.nextCursor`. */
+  afterCursor(cursor: string): QueryBuilder<TResult>;
+  /** Skips the first `n` ordered results (O(log N) on counted `Value`/`Order` indexes; mutually exclusive with `after`/`afterCursor`). */
+  offset(n: number): QueryBuilder<TResult>;
   /** Caps the number of returned results (must be a non-negative safe integer). */
   limit(n: number): QueryBuilder<TResult>;
+  /**
+   * Requests UTF-8 byte-prefix truncation (`1..=65535` bytes) for string `field` on row-returning
+   * terminals (`all`, `first`, `page`, `watch`), allowing covering `previewField` indexes to satisfy
+   * list views with zero primary-row reads.
+   */
+  preview(field: EntityFieldKey<TResult>, maxBytes: number): QueryBuilder<TResult>;
 
   /**
    * Explicit single-snapshot JavaScript post-filter applied to materialized rows (`all`/`first`/`watch`).
-   * Must be placed at the end of the pipeline (chaining further Rust steps or calling non-row terminals
-   * like `count`/`ids`/`sum`/`minMax`/`groupBy`/`degrees` throws `INVALID_ARGUMENT`).
+   * Must be placed at the end of the pipeline and cannot be combined with `limit()` or `offset()`
+   * (chaining further Rust steps or calling non-row terminals throws `INVALID_ARGUMENT`).
    */
   filterLocal(predicate: (row: TResult) => boolean): QueryBuilder<TResult>;
 
@@ -624,20 +694,40 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
 
   /** Materializes matching entity rows synchronously. */
   all(): TResult[];
-  all<const TKey extends string>(fields: readonly TKey[]): ProjectedEntityRow<TResult, TKey>[];
-  all(fields?: readonly string[]): ProjectedEntityRow<TResult>[];
+  all<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
+    fields: TKeys,
+  ): ProjectedEntityRow<TResult, TKeys>[];
+  all(fields?: readonly EntityFieldKey<TResult>[]): PartialProjectedEntityRow<TResult>[];
   /** Materializes matching entity rows asynchronously on Node's worker pool. */
   allAsync(): Promise<TResult[]>;
-  allAsync<const TKey extends string>(fields: readonly TKey[]): Promise<ProjectedEntityRow<TResult, TKey>[]>;
-  allAsync(fields?: readonly string[]): Promise<ProjectedEntityRow<TResult>[]>;
+  allAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
+    fields: TKeys,
+  ): Promise<ProjectedEntityRow<TResult, TKeys>[]>;
+  allAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<PartialProjectedEntityRow<TResult>[]>;
+  /** Materializes one page of rows alongside its opaque `nextCursor` (when available) synchronously. */
+  page(): QueryPage<TResult>;
+  page<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
+    fields: TKeys,
+  ): QueryPage<ProjectedEntityRow<TResult, TKeys>>;
+  page(fields?: readonly EntityFieldKey<TResult>[]): QueryPage<PartialProjectedEntityRow<TResult>>;
+  /** Materializes one page of rows alongside its opaque `nextCursor` (when available) asynchronously. */
+  pageAsync(): Promise<QueryPage<TResult>>;
+  pageAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
+    fields: TKeys,
+  ): Promise<QueryPage<ProjectedEntityRow<TResult, TKeys>>>;
+  pageAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<QueryPage<PartialProjectedEntityRow<TResult>>>;
   /** Materializes the first matching entity row (or `null`) synchronously. */
   first(): TResult | null;
-  first<const TKey extends string>(fields: readonly TKey[]): ProjectedEntityRow<TResult, TKey> | null;
-  first(fields?: readonly string[]): ProjectedEntityRow<TResult> | null;
+  first<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
+    fields: TKeys,
+  ): ProjectedEntityRow<TResult, TKeys> | null;
+  first(fields?: readonly EntityFieldKey<TResult>[]): PartialProjectedEntityRow<TResult> | null;
   /** Materializes the first matching entity row (or `null`) asynchronously. */
   firstAsync(): Promise<TResult | null>;
-  firstAsync<const TKey extends string>(fields: readonly TKey[]): Promise<ProjectedEntityRow<TResult, TKey> | null>;
-  firstAsync(fields?: readonly string[]): Promise<ProjectedEntityRow<TResult> | null>;
+  firstAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
+    fields: TKeys,
+  ): Promise<ProjectedEntityRow<TResult, TKeys> | null>;
+  firstAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<PartialProjectedEntityRow<TResult> | null>;
   /** Returns matching entity IDs synchronously. */
   ids(): string[];
   /** Returns matching entity IDs asynchronously. */
@@ -655,21 +745,21 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   /** Returns whether any entity matches asynchronously. */
   existsAsync(): Promise<boolean>;
   /** Computes numeric sum of `field` synchronously. */
-  sum(field: string): number;
+  sum(field: EntityFieldKey<TResult>): number;
   /** Computes numeric sum of `field` asynchronously. */
-  sumAsync(field: string): Promise<number>;
+  sumAsync(field: EntityFieldKey<TResult>): Promise<number>;
   /** Computes `{ min, max }` of `field` synchronously. */
-  minMax(field: string): MinMaxResult;
+  minMax(field: EntityFieldKey<TResult>): MinMaxResult;
   /** Computes `{ min, max }` of `field` asynchronously. */
-  minMaxAsync(field: string): Promise<MinMaxResult>;
+  minMaxAsync(field: EntityFieldKey<TResult>): Promise<MinMaxResult>;
   /** Groups matching entity IDs by `field` synchronously. */
-  groupBy(field: string): Array<[unknown, string[]]>;
+  groupBy(field: EntityFieldKey<TResult>): Array<[unknown, string[]]>;
   /** Groups matching entity IDs by `field` asynchronously. */
-  groupByAsync(field: string): Promise<Array<[unknown, string[]]>>;
+  groupByAsync(field: EntityFieldKey<TResult>): Promise<Array<[unknown, string[]]>>;
   /** Counts matching entities grouped by `field` synchronously. */
-  groupCounts(field: string): Array<[unknown, number]>;
+  groupCounts(field: EntityFieldKey<TResult>): Array<[unknown, number]>;
   /** Counts matching entities grouped by `field` asynchronously. */
-  groupCountsAsync(field: string): Promise<Array<[unknown, number]>>;
+  groupCountsAsync(field: EntityFieldKey<TResult>): Promise<Array<[unknown, number]>>;
   /** Computes per-entity edge degrees synchronously. */
   degrees(opts?: DegreesOptions): Array<[string, number]>;
   /** Computes per-entity edge degrees asynchronously. */
@@ -690,13 +780,16 @@ export interface QueryBuilder<TResult extends EntityRow = EntityRow> {
   /** Subscribes to live row updates driven by the engine's sans-I/O `WatchPump`. */
   watch(
     callback: (rows: TResult[]) => void,
-    opts?: Omit<WatchRowsOptions, 'fields'> & { readonly fields?: undefined },
+    opts?: Omit<WatchRowsOptions<EntityFieldKey<TResult>>, 'fields'> & { readonly fields?: undefined },
   ): WatchHandle;
-  watch<const TKey extends string>(
-    callback: (rows: ProjectedEntityRow<TResult, TKey>[]) => void,
-    opts: Omit<WatchRowsOptions, 'fields'> & { readonly fields: readonly TKey[] },
+  watch<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
+    callback: (rows: ProjectedEntityRow<TResult, TKeys>[]) => void,
+    opts: Omit<WatchRowsOptions<EntityFieldKey<TResult>>, 'fields'> & { readonly fields: TKeys },
   ): WatchHandle;
-  watch(callback: (rows: ProjectedEntityRow<TResult>[]) => void, opts?: WatchRowsOptions): WatchHandle;
+  watch(
+    callback: (rows: PartialProjectedEntityRow<TResult>[]) => void,
+    opts?: WatchRowsOptions<EntityFieldKey<TResult>>,
+  ): WatchHandle;
   /** Subscribes to live ID list updates. */
   watchIds(callback: (ids: string[]) => void, opts?: WatchOptions): WatchHandle;
   /** Subscribes to live scored hit updates (with optional projected fields and UTF-16 highlights). */
@@ -724,6 +817,8 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   readonly #implicitOrderSlice: boolean;
   readonly #observer: EarsOperationObserver | undefined;
   readonly #inUnit: () => boolean;
+  readonly #previewFields: Readonly<Record<string, number>> | undefined;
+  readonly #warnUnindexedWalk: ((info: UnindexedWalkWarning) => void) | undefined;
 
   constructor(
     db: EarsDatabase,
@@ -734,6 +829,8 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     implicitOrderSlice = false,
     observer?: EarsOperationObserver,
     inUnit: () => boolean = () => false,
+    previewFields?: Readonly<Record<string, number>>,
+    warnUnindexedWalk?: (info: UnindexedWalkWarning) => void,
   ) {
     this.#db = db;
     this.#pump = pump;
@@ -743,6 +840,8 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     this.#implicitOrderSlice = implicitOrderSlice;
     this.#observer = observer;
     this.#inUnit = inUnit;
+    this.#previewFields = previewFields;
+    this.#warnUnindexedWalk = warnUnindexedWalk;
   }
 
   #assertNoLocalFilters(stepName: string): void {
@@ -765,6 +864,8 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
       implicitOrderSlice,
       this.#observer,
       this.#inUnit,
+      this.#previewFields,
+      this.#warnUnindexedWalk,
     );
   }
 
@@ -779,6 +880,8 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
       false,
       this.#observer,
       this.#inUnit,
+      undefined,
+      this.#warnUnindexedWalk,
     );
   }
 
@@ -787,7 +890,7 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     if (this.#implicitOrderSlice) {
       throw new EarsError(
         'INVALID_ARGUMENT',
-        'Call orderBy() / orderByScore() / orderById() before limit() or after()',
+        'Call orderBy() / orderByScore() / orderById() before limit(), offset(), after(), or afterCursor()',
       );
     }
     return this.#withStep(step, false);
@@ -799,12 +902,29 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
       readonly afterId?: string;
       readonly afterScore?: number;
       readonly afterValue?: unknown | null;
+      readonly afterCursor?: string;
+      readonly offset?: number;
       readonly limit?: number;
     },
   ): QueryBuilderImpl<TResult> {
-    this.#assertNoLocalFilters(patch.limit !== undefined ? 'limit' : 'after');
+    const label =
+      patch.limit !== undefined
+        ? 'limit'
+        : patch.offset !== undefined
+          ? 'offset'
+          : patch.afterCursor !== undefined
+            ? 'afterCursor'
+            : 'after';
+    this.#assertNoLocalFilters(label);
     const last = this.#steps[this.#steps.length - 1];
     if (last && last.kind === 'orderSlice') {
+      const hasExistingAfter = last.afterId !== undefined || last.afterCursor !== undefined;
+      if (patch.offset !== undefined && hasExistingAfter) {
+        throw new EarsError('INVALID_ARGUMENT', 'offset() cannot be combined with after() or afterCursor()');
+      }
+      if ((patch.afterId !== undefined || patch.afterCursor !== undefined) && last.offset !== undefined) {
+        throw new EarsError('INVALID_ARGUMENT', `${label}() cannot be combined with offset()`);
+      }
       const next: Extract<QueryStep, { kind: 'orderSlice' }> = {
         kind: 'orderSlice',
         by: last.by,
@@ -814,10 +934,14 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
         ...(!patch.resetCursor && last.afterId !== undefined && { afterId: last.afterId }),
         ...(!patch.resetCursor && last.afterScore !== undefined && { afterScore: last.afterScore }),
         ...(!patch.resetCursor && last.afterValue !== undefined && { afterValue: last.afterValue }),
+        ...(!patch.resetCursor && last.afterCursor !== undefined && { afterCursor: last.afterCursor }),
+        ...(last.offset !== undefined && { offset: last.offset }),
         ...(last.limit !== undefined && { limit: last.limit }),
         ...(patch.afterId !== undefined && { afterId: patch.afterId }),
         ...(patch.afterScore !== undefined && { afterScore: patch.afterScore }),
         ...(patch.afterValue !== undefined && { afterValue: patch.afterValue }),
+        ...(patch.afterCursor !== undefined && { afterCursor: patch.afterCursor }),
+        ...(patch.offset !== undefined && { offset: patch.offset }),
         ...(patch.limit !== undefined && { limit: patch.limit }),
       };
       return new QueryBuilderImpl<TResult>(
@@ -829,6 +953,8 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
         this.#implicitOrderSlice,
         this.#observer,
         this.#inUnit,
+        this.#previewFields,
+        this.#warnUnindexedWalk,
       );
     }
     // Scan backwards to the most recent order-defining step (score, hops, shortestPath, or prior orderSlice)
@@ -861,6 +987,8 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
           ...(patch.afterId !== undefined && { afterId: patch.afterId }),
           ...(patch.afterScore !== undefined && { afterScore: patch.afterScore }),
           ...(patch.afterValue !== undefined && { afterValue: patch.afterValue }),
+          ...(patch.afterCursor !== undefined && { afterCursor: patch.afterCursor }),
+          ...(patch.offset !== undefined && { offset: patch.offset }),
           ...(patch.limit !== undefined && { limit: patch.limit }),
         }
       : {
@@ -870,6 +998,8 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
           ...(patch.afterId !== undefined && { afterId: patch.afterId }),
           ...(patch.afterScore !== undefined && { afterScore: patch.afterScore }),
           ...(patch.afterValue !== undefined && { afterValue: patch.afterValue }),
+          ...(patch.afterCursor !== undefined && { afterCursor: patch.afterCursor }),
+          ...(patch.offset !== undefined && { offset: patch.offset }),
           ...(patch.limit !== undefined && { limit: patch.limit }),
         };
     return this.#withStep(created, priorOrder === undefined);
@@ -1100,6 +1230,20 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     });
   }
 
+  afterCursor(cursor: string): QueryBuilder<TResult> {
+    if (typeof cursor !== 'string' || cursor.length === 0) {
+      throw new EarsError('INVALID_ARGUMENT', 'afterCursor() requires a non-empty opaque cursor string');
+    }
+    return this.#withUpdatedOrderSlice({ resetCursor: true, afterCursor: cursor });
+  }
+
+  offset(n: number): QueryBuilder<TResult> {
+    if (!Number.isSafeInteger(n) || n < 0) {
+      throw new EarsError('INVALID_ARGUMENT', `offset() requires a non-negative safe integer, got ${String(n)}`);
+    }
+    return this.#withUpdatedOrderSlice({ offset: n });
+  }
+
   limit(n: number): QueryBuilder<TResult> {
     if (!Number.isSafeInteger(n) || n < 0) {
       throw new EarsError('INVALID_ARGUMENT', `limit() requires a non-negative safe integer, got ${String(n)}`);
@@ -1107,7 +1251,38 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return this.#withUpdatedOrderSlice({ limit: n });
   }
 
+  preview(field: EntityFieldKey<TResult>, maxBytes: number): QueryBuilder<TResult> {
+    this.#assertNoLocalFilters('preview');
+    if (typeof field !== 'string' || field.length === 0) {
+      throw new EarsError('INVALID_ARGUMENT', 'preview() requires a non-empty string field name');
+    }
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 65_535) {
+      throw new EarsError(
+        'INVALID_ARGUMENT',
+        `preview() maxBytes must be an integer in 1..=65535, got ${String(maxBytes)}`,
+      );
+    }
+    return new QueryBuilderImpl<TResult>(
+      this.#db,
+      this.#pump,
+      this.#source,
+      this.#steps,
+      this.#localFilters,
+      this.#implicitOrderSlice,
+      this.#observer,
+      this.#inUnit,
+      { ...this.#previewFields, [field]: maxBytes },
+      this.#warnUnindexedWalk,
+    );
+  }
+
   filterLocal(predicate: (row: TResult) => boolean): QueryBuilder<TResult> {
+    if (this.#steps.some((s) => s.kind === 'orderSlice' && (s.limit !== undefined || s.offset !== undefined))) {
+      throw new EarsError(
+        'INVALID_ARGUMENT',
+        'Cannot call filterLocal() after limit() or offset() — slicing before a JS post-filter truncates results',
+      );
+    }
     return new QueryBuilderImpl<TResult>(
       this.#db,
       this.#pump,
@@ -1117,7 +1292,65 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
       this.#implicitOrderSlice,
       this.#observer,
       this.#inUnit,
+      this.#previewFields,
+      this.#warnUnindexedWalk,
     );
+  }
+
+  #rowsTerminal(fields?: readonly string[], label = 'all()'): QueryTerminal {
+    return {
+      kind: 'rows',
+      ...(fields !== undefined && { fields: copyBoundedArray(fields, `${label} fields`) }),
+      ...(this.#previewFields !== undefined && { previewFields: { ...this.#previewFields } }),
+    };
+  }
+
+  #canTriggerUnindexedWalk(): boolean {
+    if (this.#warnUnindexedWalk === undefined || this.#source.kind === 'ids') return false;
+    for (const step of this.#steps) {
+      if (step.kind === 'filter') return true;
+      if (
+        step.kind === 'score' ||
+        step.kind === 'hops' ||
+        step.kind === 'shortestPath' ||
+        step.kind === 'graphPpr' ||
+        step.kind === 'graphWeakComponents' ||
+        step.kind === 'graphScc' ||
+        step.kind === 'graphTopoSort' ||
+        step.kind === 'graphLeiden' ||
+        step.kind === 'graphJaccard' ||
+        step.kind === 'graphAdamicAdar'
+      ) {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  #maybeWarnUnindexedWalk(spec: QuerySpec, answer: QueryAnswer): void {
+    const warnFn = this.#warnUnindexedWalk;
+    if (warnFn === undefined || !this.#canTriggerUnindexedWalk()) return;
+    if (typeof answer.explain !== 'object' || answer.explain === null) return;
+    const exp = answer.explain as Record<string, unknown>;
+    const accessPath = typeof exp['access_path'] === 'string' ? exp['access_path'] : '';
+    const pushed = Array.isArray(exp['pushed_filters']) ? exp['pushed_filters'] : [];
+    const hasIndexFilterPushdown = pushed.some(
+      (tag) =>
+        typeof tag === 'string' &&
+        tag !== 'TypeKeyOrder' &&
+        tag !== 'TypesKeyOrder' &&
+        tag !== 'TopKHeap' &&
+        tag !== 'CsrCacheHit' &&
+        tag !== 'BidirShortestPath',
+    );
+    if (accessPath !== 'PrimaryScan' || hasIndexFilterPushdown) return;
+    const rowsScanned = typeof exp['rows_scanned'] === 'number' ? exp['rows_scanned'] : 0;
+    const rowsReturned = typeof exp['rows_returned'] === 'number' ? exp['rows_returned'] : 0;
+    try {
+      warnFn({ accessPath, rowsScanned, rowsReturned, spec });
+    } catch {
+      // Isolate user warning callback.
+    }
   }
 
   toSpec(terminal?: QueryTerminal, explain?: boolean): QuerySpec {
@@ -1131,29 +1364,35 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
 
   #run(terminal?: QueryTerminal, explain?: boolean): QueryAnswer {
     const finish = this.#observer?.start({ kind: 'read', ops: 1, watch: false, inUnit: this.#inUnit() });
+    const wantExplain = explain ?? (this.#canTriggerUnindexedWalk() ? true : undefined);
+    const spec = this.toSpec(terminal, wantExplain);
     let answer: QueryAnswer;
     try {
-      answer = this.#db.query(this.toSpec(terminal, explain));
+      answer = this.#db.query(spec);
     } catch (error) {
       const earsErr = toEarsError(error);
       finish?.({ outcome: 'error', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });
       throw earsErr;
     }
     finish?.({ outcome: 'ok', requestBytes: 0, responseBytes: 0 });
+    this.#maybeWarnUnindexedWalk(spec, answer);
     return answer;
   }
 
   async #runAsync(terminal?: QueryTerminal, explain?: boolean): Promise<QueryAnswer> {
     const finish = this.#observer?.start({ kind: 'read', ops: 1, watch: false, inUnit: false });
+    const wantExplain = explain ?? (this.#canTriggerUnindexedWalk() ? true : undefined);
+    const spec = this.toSpec(terminal, wantExplain);
     let answer: QueryAnswer;
     try {
-      answer = await this.#db.queryAsync(this.toSpec(terminal, explain));
+      answer = await this.#db.queryAsync(spec);
     } catch (error) {
       const earsErr = toEarsError(error);
       finish?.({ outcome: 'error', requestBytes: 0, responseBytes: 0, errorCode: earsErr.code });
       throw earsErr;
     }
     finish?.({ outcome: 'ok', requestBytes: 0, responseBytes: 0 });
+    this.#maybeWarnUnindexedWalk(spec, answer);
     return answer;
   }
 
@@ -1171,16 +1410,17 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
 
   explain(terminal?: QueryTerminal): QueryAnswer {
     const last = this.#steps[this.#steps.length - 1];
-    const effectiveTerminal = terminal ?? (isGraphAnalyzeStep(last) ? undefined : { kind: 'rows' });
+    const effectiveTerminal = terminal ?? (isGraphAnalyzeStep(last) ? undefined : this.#rowsTerminal(undefined, 'explain()'));
     return this.#run(effectiveTerminal, true);
   }
 
   all(): TResult[];
-  all<const TKey extends string>(fields: readonly TKey[]): ProjectedEntityRow<TResult, TKey>[];
-  all(fields?: readonly string[]): ProjectedEntityRow<TResult>[];
-  all(fields?: readonly string[]): TResult[] | ProjectedEntityRow<TResult>[] {
-    const term: QueryTerminal =
-      fields === undefined ? { kind: 'rows' } : { kind: 'rows', fields: copyBoundedArray(fields, 'all() fields') };
+  all<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
+    fields: TKeys,
+  ): ProjectedEntityRow<TResult, TKeys>[];
+  all(fields?: readonly EntityFieldKey<TResult>[]): PartialProjectedEntityRow<TResult>[];
+  all(fields?: readonly string[]): TResult[] | PartialProjectedEntityRow<TResult>[] {
+    const term = this.#rowsTerminal(fields, 'all()');
     const ans = this.#run(term);
     if (ans.kind !== 'rows') {
       throw new EarsError('INTERNAL', `Expected 'rows' query answer, got '${ans.kind}'`);
@@ -1189,13 +1429,12 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
   }
 
   allAsync(): Promise<TResult[]>;
-  allAsync<const TKey extends string>(fields: readonly TKey[]): Promise<ProjectedEntityRow<TResult, TKey>[]>;
-  allAsync(fields?: readonly string[]): Promise<ProjectedEntityRow<TResult>[]>;
-  async allAsync(fields?: readonly string[]): Promise<TResult[] | ProjectedEntityRow<TResult>[]> {
-    const term: QueryTerminal =
-      fields === undefined
-        ? { kind: 'rows' }
-        : { kind: 'rows', fields: copyBoundedArray(fields, 'allAsync() fields') };
+  allAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
+    fields: TKeys,
+  ): Promise<ProjectedEntityRow<TResult, TKeys>[]>;
+  allAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<PartialProjectedEntityRow<TResult>[]>;
+  async allAsync(fields?: readonly string[]): Promise<TResult[] | PartialProjectedEntityRow<TResult>[]> {
+    const term = this.#rowsTerminal(fields, 'allAsync()');
     const ans = await this.#runAsync(term);
     if (ans.kind !== 'rows') {
       throw new EarsError('INTERNAL', `Expected 'rows' query answer, got '${ans.kind}'`);
@@ -1203,25 +1442,71 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
     return this.#applyLocalFilters(ans.rows);
   }
 
+  page(): QueryPage<TResult>;
+  page<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
+    fields: TKeys,
+  ): QueryPage<ProjectedEntityRow<TResult, TKeys>>;
+  page(fields?: readonly EntityFieldKey<TResult>[]): QueryPage<PartialProjectedEntityRow<TResult>>;
+  page(fields?: readonly string[]): QueryPage<TResult> | QueryPage<PartialProjectedEntityRow<TResult>> {
+    this.#forbidLocalFilter('page');
+    const term = this.#rowsTerminal(fields, 'page()');
+    const ans = this.#run(term);
+    if (ans.kind !== 'rows') {
+      throw new EarsError('INTERNAL', `Expected 'rows' query answer, got '${ans.kind}'`);
+    }
+    const rows = ans.rows as unknown as TResult[];
+    return {
+      rows,
+      ...(ans.nextCursor !== undefined && { nextCursor: ans.nextCursor }),
+    };
+  }
+
+  pageAsync(): Promise<QueryPage<TResult>>;
+  pageAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
+    fields: TKeys,
+  ): Promise<QueryPage<ProjectedEntityRow<TResult, TKeys>>>;
+  pageAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<QueryPage<PartialProjectedEntityRow<TResult>>>;
+  async pageAsync(
+    fields?: readonly string[],
+  ): Promise<QueryPage<TResult> | QueryPage<PartialProjectedEntityRow<TResult>>> {
+    this.#forbidLocalFilter('pageAsync');
+    const term = this.#rowsTerminal(fields, 'pageAsync()');
+    const ans = await this.#runAsync(term);
+    if (ans.kind !== 'rows') {
+      throw new EarsError('INTERNAL', `Expected 'rows' query answer, got '${ans.kind}'`);
+    }
+    const rows = ans.rows as unknown as TResult[];
+    return {
+      rows,
+      ...(ans.nextCursor !== undefined && { nextCursor: ans.nextCursor }),
+    };
+  }
+
   first(): TResult | null;
-  first<const TKey extends string>(fields: readonly TKey[]): ProjectedEntityRow<TResult, TKey> | null;
-  first(fields?: readonly string[]): ProjectedEntityRow<TResult> | null;
-  first(fields?: readonly string[]): TResult | ProjectedEntityRow<TResult> | null {
+  first<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
+    fields: TKeys,
+  ): ProjectedEntityRow<TResult, TKeys> | null;
+  first(fields?: readonly EntityFieldKey<TResult>[]): PartialProjectedEntityRow<TResult> | null;
+  first(fields?: readonly string[]): TResult | PartialProjectedEntityRow<TResult> | null {
+    const typedFields = fields as readonly EntityFieldKey<TResult>[] | undefined;
     const rows =
       this.#localFilters.length === 0 && !this.#existingZeroLimit()
-        ? this.limit(1).all(fields)
-        : this.all(fields);
+        ? this.limit(1).all(typedFields)
+        : this.all(typedFields);
     return rows[0] ?? null;
   }
 
   firstAsync(): Promise<TResult | null>;
-  firstAsync<const TKey extends string>(fields: readonly TKey[]): Promise<ProjectedEntityRow<TResult, TKey> | null>;
-  firstAsync(fields?: readonly string[]): Promise<ProjectedEntityRow<TResult> | null>;
-  async firstAsync(fields?: readonly string[]): Promise<TResult | ProjectedEntityRow<TResult> | null> {
+  firstAsync<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
+    fields: TKeys,
+  ): Promise<ProjectedEntityRow<TResult, TKeys> | null>;
+  firstAsync(fields?: readonly EntityFieldKey<TResult>[]): Promise<PartialProjectedEntityRow<TResult> | null>;
+  async firstAsync(fields?: readonly string[]): Promise<TResult | PartialProjectedEntityRow<TResult> | null> {
+    const typedFields = fields as readonly EntityFieldKey<TResult>[] | undefined;
     const rows =
       this.#localFilters.length === 0 && !this.#existingZeroLimit()
-        ? await this.limit(1).allAsync(fields)
-        : await this.allAsync(fields);
+        ? await this.limit(1).allAsync(typedFields)
+        : await this.allAsync(typedFields);
     return rows[0] ?? null;
   }
 
@@ -1451,19 +1736,19 @@ class QueryBuilderImpl<TResult extends EntityRow> implements QueryBuilder<TResul
 
   watch(
     callback: (rows: TResult[]) => void,
-    opts?: Omit<WatchRowsOptions, 'fields'> & { readonly fields?: undefined },
+    opts?: Omit<WatchRowsOptions<EntityFieldKey<TResult>>, 'fields'> & { readonly fields?: undefined },
   ): WatchHandle;
-  watch<const TKey extends string>(
-    callback: (rows: ProjectedEntityRow<TResult, TKey>[]) => void,
-    opts: Omit<WatchRowsOptions, 'fields'> & { readonly fields: readonly TKey[] },
+  watch<const TKeys extends readonly [EntityFieldKey<TResult>, ...EntityFieldKey<TResult>[]]>(
+    callback: (rows: ProjectedEntityRow<TResult, TKeys>[]) => void,
+    opts: Omit<WatchRowsOptions<EntityFieldKey<TResult>>, 'fields'> & { readonly fields: TKeys },
   ): WatchHandle;
-  watch(callback: (rows: ProjectedEntityRow<TResult>[]) => void, opts?: WatchRowsOptions): WatchHandle;
+  watch(
+    callback: (rows: PartialProjectedEntityRow<TResult>[]) => void,
+    opts?: WatchRowsOptions<EntityFieldKey<TResult>>,
+  ): WatchHandle;
   watch(callback: (rows: never[]) => void, opts?: WatchRowsOptions): WatchHandle {
     const deliver = callback as unknown as (rows: TResult[]) => void;
-    const term: QueryTerminal =
-      opts?.fields === undefined
-        ? { kind: 'rows' }
-        : { kind: 'rows', fields: copyBoundedArray(opts.fields, 'watch() fields') };
+    const term = this.#rowsTerminal(opts?.fields, 'watch()');
     const spec = this.toSpec(term);
     const localFilters = this.#localFilters;
     const dedupPostFilter = localFilters.length > 0 && opts?.mode !== 'imperative';
@@ -1581,6 +1866,7 @@ export function createQueryRoot(
   pump: WatchPump,
   observer?: EarsOperationObserver,
   inUnit: () => boolean = () => false,
+  warnUnindexedWalk?: (info: UnindexedWalkWarning) => void,
 ): QueryRoot {
   return {
     of(typeName, opts) {
@@ -1597,6 +1883,8 @@ export function createQueryRoot(
         false,
         observer,
         inUnit,
+        undefined,
+        warnUnindexedWalk,
       );
     },
     ofTypes(typeNames, opts) {
@@ -1613,6 +1901,8 @@ export function createQueryRoot(
         false,
         observer,
         inUnit,
+        undefined,
+        warnUnindexedWalk,
       );
     },
     allEntities(opts) {
@@ -1628,6 +1918,8 @@ export function createQueryRoot(
         false,
         observer,
         inUnit,
+        undefined,
+        warnUnindexedWalk,
       );
     },
     ids(ids) {
@@ -1640,6 +1932,8 @@ export function createQueryRoot(
         false,
         observer,
         inUnit,
+        undefined,
+        warnUnindexedWalk,
       );
     },
     raw(spec) {

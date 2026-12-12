@@ -1789,4 +1789,110 @@ describe('@elmdb/ears sans-I/O WatchPump', () => {
       spyProto['drainDueWatch'] = protoDrain;
     }
   });
+
+  it('Stage 3C: emits warn.slowWatch using clock.monotonic and supports [Symbol.dispose]()', () => {
+    let monoMs = 1000;
+    const baseClock = createFakeClock(50_000);
+    const monoClock = {
+      ...baseClock,
+      monotonic: () => monoMs,
+    };
+
+    const slowWarnings: Array<{ watchId: number; costMs: number; hasSpec: boolean }> = [];
+    const handle = temps.open({ schema: watchSchema });
+    const engine = createEarsEngine({
+      database: handle.database,
+      clock: monoClock,
+      warn: {
+        slowWatchThresholdMs: 10,
+        slowWatch: (w) => {
+          slowWarnings.push({ watchId: w.watchId, costMs: w.costMs, hasSpec: w.spec !== undefined });
+        },
+      },
+    });
+
+    // Closure watch exceeding 10ms monotonic elapsed triggers warn.slowWatch (watchId: 0, no spec)
+    const closureValues: number[] = [];
+    const cw = engine.watch(
+      () => {
+        monoMs += 25;
+        return engine.query.of('Task').count();
+      },
+      (n) => closureValues.push(n),
+    );
+    engine.watches.flushSync();
+    expect(closureValues).toEqual([0]);
+    expect(slowWarnings.some((w) => !w.hasSpec && w.costMs >= 25)).toBe(true);
+
+    // Query watch exceeding 10ms triggers warn.slowWatch with watchId & spec
+    const dbRec = handle.database as unknown as {
+      drainDueWatch: (now: number, elapsed: number, expected: number) => unknown;
+    };
+    const realDrain = dbRec.drainDueWatch.bind(handle.database);
+    dbRec.drainDueWatch = (now: number, elapsed: number, expected: number) => {
+      monoMs += 30;
+      return realDrain(now, elapsed, expected);
+    };
+    const qw = engine.query.of('Task').watchCount(() => {}, { minGapMs: 0, adaptiveMultiplier: 0 });
+    engine.create('Task', { title: 'slow-watch', done: false });
+    baseClock.advance(5);
+    expect(slowWarnings.some((w) => w.hasSpec && w.watchId === qw.id && w.costMs >= 30)).toBe(true);
+
+    // Explicit [Symbol.dispose]() cleans up WatchHandle, ClosureWatchHandle, and TemporaryDatabaseHandle!
+    qw[Symbol.dispose]();
+    cw[Symbol.dispose]();
+    expect(qw.active).toBe(false);
+    const countAfterDispose = slowWarnings.length;
+    engine.create('Task', { title: 'after-dispose', done: true });
+    baseClock.advance(5);
+    expect(slowWarnings.length).toBe(countAfterDispose);
+
+    // TemporaryDatabaseHandle [Symbol.dispose]() closes and cleans up cleanly.
+    const disposableTemp = temps.open({ schema: watchSchema });
+    disposableTemp[Symbol.dispose]();
+    expect(() => disposableTemp.database.lastCommit()).toThrowError(
+      expect.objectContaining({ code: 'CLOSED' }),
+    );
+
+    // H6 & M9 regressions:
+    // 1. flushSync(explicitLowMs) with a different clock domain does NOT emit a bogus slowWatch warning,
+    //    and `slowWatchThresholdMs: 1` does NOT fire on a 0ms query watch rerun!
+    const lowThreshWarnings: number[] = [];
+    const h2 = temps.open({ schema: watchSchema });
+    const c2 = createFakeClock(100_000);
+    const e2 = createEarsEngine({
+      database: h2.database,
+      clock: { ...c2, monotonic: () => 50_000 },
+      warn: {
+        slowWatchThresholdMs: 1,
+        slowWatch: (w) => lowThreshWarnings.push(w.costMs),
+      },
+    });
+    const w2 = e2.query.of('Task').watchCount(() => {}, { minGapMs: 0, adaptiveMultiplier: 0 });
+    e2.create('Task', { title: 'zero-ms', done: false });
+    e2.watches.flushSync(500);
+    expect(lowThreshWarnings).toEqual([]);
+    w2.stop();
+
+    // 2. A throwing `clock.monotonic()` on a closure watch must NOT abort `heard()` delivery!
+    const h3 = temps.open({ schema: watchSchema });
+    const e3 = createEarsEngine({
+      database: h3.database,
+      clock: {
+        ...createFakeClock(10_000),
+        monotonic: () => {
+          throw new Error('monotonic broken');
+        },
+      },
+      warn: { slowWatchThresholdMs: 0, slowWatch: () => {} },
+    });
+    const delivered: number[] = [];
+    const cw3 = e3.watch(
+      () => e3.query.of('Task').count(),
+      (n) => delivered.push(n),
+    );
+    e3.watches.flushSync(10_000);
+    expect(delivered).toEqual([0]);
+    cw3.stop();
+  });
 });

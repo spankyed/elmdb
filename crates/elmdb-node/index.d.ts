@@ -116,7 +116,7 @@ export declare class Database {
    * Single-crossing watch drain: claims the next due watch and executes its stored query in one
    * N-API call when `expectedWatchCount` matches the database's active watch count.
    */
-  drainDueWatch(nowMs?: number | undefined | null, elapsedTurnMs?: number | undefined | null, expectedWatchCount?: number | undefined | null): { kind: 'ownerFilter' } | { kind: 'idle'; nextWakeDelayMs: number | null; settled: boolean } | { kind: 'ran'; watchId: number; answer: QueryAnswer; changed: boolean; costMs: number } | { kind: 'error'; watchId: number; error: { code: string; message: string } }
+  drainDueWatch(nowMs?: number | undefined | null, elapsedTurnMs?: number | undefined | null, expectedWatchCount?: number | undefined | null): { kind: 'ownerFilter' } | { kind: 'idle'; nextWakeDelayMs: number | null; settled: boolean } | { kind: 'ran'; watchId: number; answer: QueryAnswer; changed: boolean; costMs: number } | { kind: 'error'; watchId: number; error: { code: string; message: string; path?: string; declaredBy?: string } }
   unregisterWatch(watchId: number): boolean
   catchUpCrossProcess(nowMs?: number | undefined | null): Array<number>
   tickWatches(nowMs?: number | undefined | null): WatchTick
@@ -188,6 +188,8 @@ export interface OpenOptions {
    * (`api-decisions.md` §5, §14).
    */
   unsafeTestFeedCapSegments?: number
+  /** Test-only no-sync mode forwarded to `hardwood::Options::test_no_sync` (`api-decisions.md` §6). */
+  unsafeTestNoSync?: boolean
 }
 
 /**

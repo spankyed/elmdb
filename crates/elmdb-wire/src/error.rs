@@ -59,6 +59,7 @@ pub enum ErrorCode {
     CursorMoved = 48,
     SnapshotExpired = 49,
     DurabilityLost = 50,
+    NotInHistory = 51,
 }
 
 impl ErrorCode {
@@ -113,6 +114,7 @@ impl ErrorCode {
         Self::CursorMoved,
         Self::SnapshotExpired,
         Self::DurabilityLost,
+        Self::NotInHistory,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -167,6 +169,7 @@ impl ErrorCode {
             Self::CursorMoved => "CURSOR_MOVED",
             Self::SnapshotExpired => "SNAPSHOT_EXPIRED",
             Self::DurabilityLost => "DURABILITY_LOST",
+            Self::NotInHistory => "NOT_IN_HISTORY",
         }
     }
 
@@ -228,6 +231,7 @@ impl From<StorageError> for ElmdbError {
             StorageError::DataReplaced(_) => ErrorCode::DataReplaced,
             StorageError::WriteConflict(_) => ErrorCode::WriteConflict,
             StorageError::CursorMoved(_) => ErrorCode::CursorMoved,
+            StorageError::NotInHistory(_) => ErrorCode::NotInHistory,
             StorageError::ResourceLimit(_) => ErrorCode::ResourceLimit,
             StorageError::Closed => ErrorCode::Closed,
             StorageError::Poisoned(_) => ErrorCode::Poisoned,
@@ -254,6 +258,9 @@ mod tests {
         assert_eq!(ErrorCode::AlreadyLoaded.as_str(), "ALREADY_LOADED");
         assert_eq!(ErrorCode::TxnFull.as_str(), "TXN_FULL");
         assert_eq!(ErrorCode::DurabilityLost.as_str(), "DURABILITY_LOST");
+        assert_eq!(ErrorCode::NotInHistory.as_str(), "NOT_IN_HISTORY");
+        let nih = super::ElmdbError::from(elmdb_storage::StorageError::NotInHistory("trimmed".into()));
+        assert_eq!(nih.code, ErrorCode::NotInHistory);
         let txn_full = super::ElmdbError::from(elmdb_storage::StorageError::TxnFull);
         assert_eq!(txn_full.code, ErrorCode::TxnFull);
         let ts = ErrorCode::ts_type_definition();

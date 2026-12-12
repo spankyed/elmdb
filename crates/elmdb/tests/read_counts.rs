@@ -2191,3 +2191,287 @@ fn stage3b_query_check_cache_napi_count_assertions() {
     db.close().expect("close");
     assert!(matches!(db.drain_due_watch(1050, 0, Some(1)), DrainDueWatch::Idle { settled: true, .. }));
 }
+
+/// Stage 3C CI count assertions covering:
+/// 1. Graph ops (`hops`, `shortestPath`, `ppr`, `leiden`, `jaccard`, `adamicAdar`, `degrees`) — 1 snapshot, 0 hops.
+/// 2. `ids()` batched lookup + `afterCursor` keyset pagination (page 2 scans O(page_size), not O(offset + page_size)).
+/// 3. Write op counts (`Create`, `Link`, `Unlink`) + `advanceCursor` / `changedSince`.
+/// 4. Closure watch (`read_tracked_watch` / `tracked_watch_changed`) 0-read skip on untouched commit.
+#[test]
+fn stage3c_graph_pagination_writes_and_closure_watch_counts() {
+    let _serial = COUNT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(dir.path(), OpenOptions { unsafe_test_no_sync: true, ..OpenOptions::default() })
+        .expect("open db");
+    let schema: Schema = serde_json::from_value(json!({
+        "types": {
+            "Node": {
+                "fields": {
+                    "group": { "type": "string" },
+                    "seq": { "type": "integer" },
+                    "tag": { "type": "string", "optional": true }
+                },
+                "indexes": {
+                    "by_group_seq": {
+                        "kind": "value",
+                        "fields": ["group", "seq"],
+                        "include": ["tag"]
+                    },
+                    "by_seq": {
+                        "kind": "value",
+                        "fields": ["seq"]
+                    }
+                }
+            },
+            "Noise": {
+                "fields": { "note": { "type": "string" } }
+            }
+        },
+        "relations": {
+            "LINKS": {
+                "cardinality": "manyToMany",
+                "from": ["Node"],
+                "to": ["Node"]
+            }
+        }
+    }))
+    .expect("schema");
+    db.set_schema(&schema).expect("set_schema");
+
+    // Seed 120 Nodes in `g1` linked in a chain + cross-links.
+    let mut seed_ops = Vec::with_capacity(240);
+    for i in 0..120i64 {
+        seed_ops.push(WireOp::Create {
+            type_name: "Node".into(),
+            external_id: Some(format!("n-{i:03}")),
+            fields: vec![("group".into(), CanonicalValue::String("g1".into())), ("seq".into(), CanonicalValue::Int(i))],
+        });
+    }
+    for i in 0..40i64 {
+        seed_ops.push(WireOp::Link {
+            source: elmdb::EntityTarget::ExternalId(format!("n-{i:03}")),
+            rel_kind: "LINKS".into(),
+            target: elmdb::EntityTarget::ExternalId(format!("n-{:03}", i + 1)),
+            weight: None,
+            info: None,
+        });
+    }
+    for i in 0..10i64 {
+        seed_ops.push(WireOp::Link {
+            source: elmdb::EntityTarget::ExternalId("n-000".into()),
+            rel_kind: "LINKS".into(),
+            target: elmdb::EntityTarget::ExternalId(format!("n-{:03}", i + 2)),
+            weight: None,
+            info: None,
+        });
+    }
+    db.execute_batch(&seed_ops).expect("seed graph");
+    let _ = db.get_row("n-000").expect("warm reader");
+
+    // 1. Graph ops: 1 snapshot, 0 actor hops, bounded reads.
+    let graph_queries: Vec<(&str, QuerySpec)> = vec![
+        (
+            "graph_hops",
+            spec(json!({
+                "source": { "kind": "ids", "ids": ["n-000"] },
+                "steps": [{ "kind": "hops", "relKinds": ["LINKS"], "dir": "out", "minHops": 1, "maxHops": 2 }],
+                "terminal": { "kind": "ids" }
+            })),
+        ),
+        (
+            "graph_shortest_path",
+            spec(json!({
+                "source": { "kind": "ids", "ids": ["n-000"] },
+                "steps": [{ "kind": "shortestPath", "targetId": "n-005", "relKinds": ["LINKS"], "dir": "out", "maxHops": 8 }],
+                "terminal": { "kind": "ids" }
+            })),
+        ),
+        (
+            "graph_ppr",
+            spec(json!({
+                "source": { "kind": "type", "typeName": "Node" },
+                "steps": [{ "kind": "graphPpr", "seeds": [["n-000", 1.0]], "relKinds": ["LINKS"], "damping": 0.85, "iterations": 15, "tolerance": 1e-6 }]
+            })),
+        ),
+        (
+            "graph_leiden",
+            spec(json!({
+                "source": { "kind": "type", "typeName": "Node" },
+                "steps": [{ "kind": "graphLeiden", "relKinds": ["LINKS"], "resolution": 1.0, "seed": 42, "iterations": 5 }]
+            })),
+        ),
+        (
+            "graph_jaccard",
+            spec(json!({
+                "source": { "kind": "type", "typeName": "Node" },
+                "steps": [{ "kind": "graphJaccard", "seedId": "n-000", "relKinds": ["LINKS"], "dir": "out", "topK": 5 }],
+                "terminal": { "kind": "hits", "fields": [], "highlights": false }
+            })),
+        ),
+        (
+            "graph_adamic_adar",
+            spec(json!({
+                "source": { "kind": "type", "typeName": "Node" },
+                "steps": [{ "kind": "graphAdamicAdar", "seedId": "n-000", "relKinds": ["LINKS"], "dir": "out", "topK": 5 }],
+                "terminal": { "kind": "hits", "fields": [], "highlights": false }
+            })),
+        ),
+        (
+            "graph_degrees",
+            spec(json!({
+                "source": { "kind": "ids", "ids": ["n-000", "n-001", "n-002"] },
+                "steps": [],
+                "terminal": { "kind": "degrees", "relKinds": ["LINKS"], "dir": "both" }
+            })),
+        ),
+    ];
+    for (name, q) in graph_queries {
+        let (_ans, c) = measure(|| db.execute_query_spec(&q, ExecBudgets::default()).expect(name));
+        log_counts(name, c);
+        assert_eq!(c.snapshots, 1, "{name} snapshots: {c:?}");
+        assert_eq!(c.actor_hops, 0, "{name} actor_hops: {c:?}");
+        assert!(c.pages_read <= 20, "{name} pages_read <= 20: {c:?}");
+    }
+
+    // 2. `ids()` batched lookup + `afterCursor` keyset pagination (page 2 near end scans O(page_size), not O(N)!).
+    let q_batch_ids = spec(json!({
+        "source": { "kind": "ids", "ids": ["n-000", "n-010", "n-020", "n-030", "n-040"] },
+        "steps": [],
+        "terminal": { "kind": "rows", "fields": ["seq"] }
+    }));
+    let (ans_batch, c_batch) = measure(|| db.execute_query_spec(&q_batch_ids, ExecBudgets::default()).expect("ids"));
+    log_counts("stage3c_ids_batch_5", c_batch);
+    assert_eq!(c_batch.snapshots, 1);
+    assert_eq!(c_batch.actor_hops, 0);
+    assert_eq!(c_batch.entity_gets, 5, "ids(5) must read exactly 5 entity rows: {c_batch:?}");
+    assert!(matches!(ans_batch.body, QueryAnswerBody::Rows { rows } if rows.len() == 5));
+
+    // Seek near end (`offset: 95`, `limit: 5`), then page 2 via `afterCursor` (`by_seq` direct keyset seek)!
+    let q_p1 = spec(json!({
+        "source": { "kind": "type", "typeName": "Node" },
+        "steps": [
+            { "kind": "orderSlice", "by": "field", "field": "seq", "dir": "asc", "offset": 95, "limit": 5 }
+        ],
+        "terminal": { "kind": "ids" }
+    }));
+    let ans_p1 = db.execute_query_spec(&q_p1, ExecBudgets::default()).expect("p1");
+    let tok = ans_p1.next_cursor.clone().expect("p1 must return opaque next_cursor");
+    let q_p2 = spec(json!({
+        "source": { "kind": "type", "typeName": "Node" },
+        "steps": [
+            { "kind": "orderSlice", "by": "field", "field": "seq", "dir": "asc", "afterCursor": tok, "limit": 5 }
+        ],
+        "terminal": { "kind": "ids" }
+    }));
+    let (ans_p2, c_p2) = measure(|| db.execute_query_spec(&q_p2, ExecBudgets::default()).expect("p2"));
+    log_counts("stage3c_after_cursor_page2", c_p2);
+    let QueryAnswerBody::Ids { ids: p2_ids } = ans_p2.body else { panic!("expected Ids") };
+    assert_eq!(p2_ids, vec!["n-100", "n-101", "n-102", "n-103", "n-104"]);
+    assert_eq!(c_p2.snapshots, 1);
+    assert_eq!(c_p2.actor_hops, 0);
+    assert_eq!(c_p2.entity_gets, 0, "afterCursor page 2 on covering index must do 0 entity_gets: {c_p2:?}");
+    assert!(c_p2.hw_scan_rows <= 10, "afterCursor page 2 must seek directly (<= 10 scanned rows): {c_p2:?}");
+
+    // 3. Write op counts (`Create` + `Link` + `Unlink`) + `advanceCursor` / `changedSince`.
+    let before_writes = db.last_commit().expect("last_commit");
+    let (_, c_write) = measure(|| {
+        db.execute_batch(&[
+            WireOp::Create {
+                type_name: "Node".into(),
+                external_id: Some("n-new".into()),
+                fields: vec![
+                    ("group".into(), CanonicalValue::String("g1".into())),
+                    ("seq".into(), CanonicalValue::Int(500)),
+                ],
+            },
+            WireOp::Link {
+                source: elmdb::EntityTarget::ExternalId("n-new".into()),
+                rel_kind: "LINKS".into(),
+                target: elmdb::EntityTarget::ExternalId("n-000".into()),
+                weight: None,
+                info: None,
+            },
+            WireOp::Unlink {
+                source: elmdb::EntityTarget::ExternalId("n-new".into()),
+                rel_kind: Some("LINKS".into()),
+                target: Some(elmdb::EntityTarget::ExternalId("n-000".into())),
+            },
+        ])
+        .expect("write batch")
+    });
+    log_counts("stage3c_write_create_link_unlink", c_write);
+    let after_writes = db.last_commit().expect("last_commit");
+    assert!(after_writes > before_writes);
+    let (chg, c_chg) = measure(|| {
+        db.changed_since(
+            &["Node"],
+            &elmdb::ChangedPosition::at(elmdb::Seq::from_be_bytes(before_writes.to_be_bytes())),
+            64,
+        )
+        .expect("changed_since")
+    });
+    log_counts("stage3c_changed_since", c_chg);
+    assert!(chg.complete);
+    assert!(chg.ids.contains(&"n-new".to_owned()));
+    let (cur_adv, c_cur) = measure(|| {
+        db.transact_scoped(TransactOptions::default(), || {
+            db.advance_cursor(
+                "node_proj",
+                None,
+                &elmdb::CursorAdvanceSpec {
+                    position: elmdb::CursorPositionTarget::Concrete(chg.next.clone()),
+                    pass: elmdb::CursorPassTarget::None,
+                    version: 1,
+                },
+            )
+        })
+        .expect("advance_cursor")
+    });
+    log_counts("stage3c_advance_cursor", c_cur);
+    assert_eq!(cur_adv.version, 1);
+    assert!(c_write.pages_read <= 16, "write batch pages_read <= 16: {c_write:?}");
+    assert!(c_chg.pages_read <= 4, "changed_since pages_read <= 4: {c_chg:?}");
+    assert!(c_cur.pages_read <= 8, "advance_cursor pages_read <= 8: {c_cur:?}");
+
+    // 4. Closure watch (`read_tracked_watch` / `tracked_watch_changed`): untouched commit -> 0 entity/scan reads!
+    let cw_id = 77u64;
+    let (cnt, _read_seq) = db
+        .read_tracked_watch(cw_id, |ro| {
+            let q_cnt = spec(json!({
+                "source": { "kind": "type", "typeName": "Node" },
+                "steps": [],
+                "terminal": { "kind": "count" }
+            }));
+            let ans = ro.execute_query_spec(&q_cnt, ExecBudgets::default())?;
+            let QueryAnswerBody::Count { count } = ans.body else { unreachable!() };
+            Ok(count)
+        })
+        .expect("read_tracked_watch");
+    assert_eq!(cnt, 121);
+
+    // Mutate unrelated `Noise` type -> `tracked_watch_changed` must report `false` with 0 entity_gets & 0 hw_scans!
+    db.execute_batch(&[WireOp::Create {
+        type_name: "Noise".into(),
+        external_id: Some("noise-1".into()),
+        fields: vec![("note".into(), CanonicalValue::String("unrelated".into()))],
+    }])
+    .expect("create noise");
+    let (changed_noise, c_untouched) =
+        measure(|| db.tracked_watch_changed(cw_id).expect("tracked_watch_changed noise"));
+    log_counts("stage3c_closure_watch_untouched_commit", c_untouched);
+    assert!(!changed_noise, "unrelated Noise write must NOT dirty Node closure watch");
+    assert_eq!(c_untouched.entity_gets, 0, "untouched closure watch check must do 0 entity_gets: {c_untouched:?}");
+    assert_eq!(c_untouched.hw_scans, 0, "untouched closure watch check must do 0 hw_scans: {c_untouched:?}");
+
+    // Mutate `Node` -> `tracked_watch_changed` reports `true`!
+    db.execute_batch(&[WireOp::Create {
+        type_name: "Node".into(),
+        external_id: Some("n-dirty".into()),
+        fields: vec![("group".into(), CanonicalValue::String("g1".into())), ("seq".into(), CanonicalValue::Int(501))],
+    }])
+    .expect("create node");
+    let changed_node = db.tracked_watch_changed(cw_id).expect("tracked_watch_changed node");
+    assert!(changed_node, "Node write must dirty Node closure watch");
+
+    db.close().expect("close");
+}

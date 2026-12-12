@@ -83,6 +83,8 @@ pub struct HardwoodStore {
     handle: HardwoodHandle,
     /// Canonicalized directory path captured at open (immune to CWD changes and symlinks).
     dir: PathBuf,
+    /// True when opened with `hardwood::Options::test_no_sync()` (`hardtest` magic).
+    test_no_sync: bool,
     open_report: HardwoodOpenReport,
     known_replacement_epoch: Cell<u64>,
     known_trimmed_through: elmdb_storage::locks::sync::Arc<elmdb_storage::locks::sync::Mutex<Option<Seq>>>,
@@ -272,7 +274,7 @@ fn inspect_entry(path: &Path) -> Result<Option<std::fs::Metadata>, HardwoodError
 /// - Distinguishes legacy v2 LMDB (`data.mdb` -> `WrongFormat`), unsupported hardwood version
 ///   (`WrongFormat`), corrupt/truncated/bad-page-size `data` header (`Corrupted`), foreign file
 ///   (`NotADatabase`), and crash-interrupted `Store::create` (`NotYetMade`, allowed in `OpenOrCreate`).
-fn preflight_open_dir(dir: &Path, mode: OpenMode) -> Result<bool, HardwoodError> {
+fn preflight_open_dir(dir: &Path, mode: OpenMode, expected_test_no_sync: bool) -> Result<bool, HardwoodError> {
     let Some(dir_meta) = inspect_entry(dir)? else {
         return match mode {
             OpenMode::OpenOrCreate => Ok(false),
@@ -338,7 +340,20 @@ fn preflight_open_dir(dir: &Path, mode: OpenMode) -> Result<bool, HardwoodError>
             }
             let prefix = read_header_prefix(&data_path)?;
             match validate_hardwood_data_header(&prefix) {
-                HeaderCheck::Valid(db_id) => {
+                HeaderCheck::Valid { db_id, test_no_sync } => {
+                    if test_no_sync != expected_test_no_sync {
+                        return Err(HardwoodError::WrongFormat(if test_no_sync {
+                            format!(
+                                "'{}' was created with unsafeTestNoSync (hardtest) and cannot be opened without unsafeTestNoSync",
+                                data_path.display()
+                            )
+                        } else {
+                            format!(
+                                "'{}' is a durable hardwood database and cannot be opened with unsafeTestNoSync",
+                                data_path.display()
+                            )
+                        }));
+                    }
                     preflight_journal_segments(dir, db_id)?;
                     Ok(false)
                 }
@@ -410,7 +425,7 @@ impl HardwoodStore {
         if let Ok(canon) = std::fs::canonicalize(dir_path) {
             check_path_not_in_write(&canon)?;
         }
-        let _ = preflight_open_dir(dir_path, OpenMode::OpenExisting)?;
+        let _ = preflight_open_dir(dir_path, OpenMode::OpenExisting, false)?;
 
         let canonical_dir = std::fs::canonicalize(dir_path)?;
         let (ro, initial_head, epoch) = {
@@ -437,6 +452,7 @@ impl HardwoodStore {
             wake_pump: RefCell::new(ExternalChangePump::new(initial_head)),
             handle: HardwoodHandle::ReadOnly(Box::new(RefCell::new(ro))),
             dir: canonical_dir,
+            test_no_sync: false,
             open_report: HardwoodOpenReport { restored: None },
             known_replacement_epoch: Cell::new(epoch),
             known_trimmed_through: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::Mutex::new(None)),
@@ -470,17 +486,40 @@ impl HardwoodStore {
         Self::open_with_mode_and_options(dir, mode, hardwood::Options::default())
     }
 
+    /// Opens an existing `hardwood` database in `dir` matching the caller's `test_no_sync` mode.
+    pub(crate) fn open_existing_with_test_no_sync(
+        dir: impl AsRef<Path>,
+        test_no_sync: bool,
+    ) -> Result<Self, HardwoodError> {
+        let mut opts = hardwood::Options::default();
+        if test_no_sync {
+            opts = opts.test_no_sync();
+        }
+        Self::open_with_mode_options_and_no_sync(dir, OpenMode::OpenExisting, opts, test_no_sync)
+    }
+
     /// Opens a `hardwood` database in `dir` under an explicit [`OpenMode`] and [`hardwood::Options`].
     pub fn open_with_mode_and_options(
         dir: impl AsRef<Path>,
         mode: OpenMode,
         options: hardwood::Options,
     ) -> Result<Self, HardwoodError> {
+        Self::open_with_mode_options_and_no_sync(dir, mode, options, false)
+    }
+
+    /// Opens a `hardwood` database in `dir` with explicit `test_no_sync` tracking so preflight
+    /// header validation, `DurabilityWorker`, and `ExternalChangePump` preserve `hardtest` mode.
+    pub(crate) fn open_with_mode_options_and_no_sync(
+        dir: impl AsRef<Path>,
+        mode: OpenMode,
+        options: hardwood::Options,
+        test_no_sync: bool,
+    ) -> Result<Self, HardwoodError> {
         let dir_path = dir.as_ref();
         if let Ok(canon) = std::fs::canonicalize(dir_path) {
             check_path_not_in_write(&canon)?;
         }
-        let created_dir = preflight_open_dir(dir_path, mode)?;
+        let created_dir = preflight_open_dir(dir_path, mode, test_no_sync)?;
 
         let db = match Db::open_with(dir_path, options) {
             Ok(db) => db,
@@ -513,6 +552,7 @@ impl HardwoodStore {
             wake_pump: RefCell::new(ExternalChangePump::new(initial_head)),
             handle: HardwoodHandle::ReadWrite(db),
             dir: canonical_dir,
+            test_no_sync,
             open_report,
             known_replacement_epoch: Cell::new(epoch),
             known_trimmed_through: elmdb_storage::locks::sync::Arc::new(elmdb_storage::locks::sync::Mutex::new(None)),
@@ -846,6 +886,7 @@ impl HardwoodStore {
             if slot.is_none() {
                 match DurabilityWorker::spawn(
                     self.dir.clone(),
+                    self.test_no_sync,
                     elmdb_storage::locks::sync::Arc::clone(&self.durability_sync_count),
                 ) {
                     Ok(worker) => *slot = Some(worker),
@@ -944,7 +985,7 @@ impl HardwoodStore {
             return Err(HardwoodError::Closed);
         }
         let _ = self.require_rw()?;
-        self.wake_pump.borrow_mut().subscribe(self.dir.clone(), listener)
+        self.wake_pump.borrow_mut().subscribe(self.dir.clone(), self.test_no_sync, listener)
     }
 
     /// Unsubscribes a listener previously registered via [`Self::on_found_elsewhere`].

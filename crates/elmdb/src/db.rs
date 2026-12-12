@@ -501,6 +501,10 @@ pub struct OpenOptions {
     /// Test-only journal segment retention cap forwarded to `hardwood::Options::feed_cap_segments`
     /// (`api-decisions.md` §5, §14). Never exposed on the production admin surface.
     pub unsafe_test_feed_cap_segments: Option<u64>,
+    /// Test-only no-sync mode forwarded to `hardwood::Options::test_no_sync` (`api-decisions.md` §6).
+    /// Stamps a dedicated `hardtest` magic header so test-no-sync databases can never be opened
+    /// without this option (nor vice versa).
+    pub unsafe_test_no_sync: bool,
     /// Optional explicit owner-thread ID for zero-hop direct reads (used by `Database.openAsync`
     /// when opening on a libuv worker thread while reads run on the JS event-loop thread).
     #[doc(hidden)]
@@ -514,6 +518,7 @@ impl Default for OpenOptions {
             build_policy: BuildPolicy::DeferredWatermark,
             watch_turn_slice_ms: elmdb_invalidation::DEFAULT_TURN_SLICE_MS,
             unsafe_test_feed_cap_segments: None,
+            unsafe_test_no_sync: false,
             owner_thread: None,
         }
     }
@@ -611,10 +616,11 @@ impl Database {
     /// Opens an existing database or creates a new one in `dir` backed by `HardwoodKvStore`.
     pub fn open(dir: impl AsRef<Path>, opts: OpenOptions) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
-        let store = HardwoodKvStore::open_with_owner_thread(
+        let store = HardwoodKvStore::open_with_options(
             &dir,
             opts.read_only,
             opts.unsafe_test_feed_cap_segments,
+            opts.unsafe_test_no_sync,
             opts.owner_thread,
         )
         .map_err(ElmdbError::from)?;

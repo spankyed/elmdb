@@ -189,8 +189,8 @@ pub(crate) struct DurabilityWorker {
 }
 
 impl DurabilityWorker {
-    pub(crate) fn spawn(dir: PathBuf, sync_count: Arc<AtomicU64>) -> Result<Self, HardwoodError> {
-        Self::spawn_with_backend(move || HardwoodStore::open_existing(&dir), sync_count)
+    pub(crate) fn spawn(dir: PathBuf, test_no_sync: bool, sync_count: Arc<AtomicU64>) -> Result<Self, HardwoodError> {
+        Self::spawn_with_backend(move || HardwoodStore::open_existing_with_test_no_sync(&dir, test_no_sync), sync_count)
     }
 
     pub(crate) fn spawn_with_backend<B, F>(open: F, sync_count: Arc<AtomicU64>) -> Result<Self, HardwoodError>

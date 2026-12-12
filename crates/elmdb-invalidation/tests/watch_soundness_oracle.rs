@@ -64,8 +64,8 @@ fn oracle_schema() -> RawSchema {
                 fields: vec!["cat".into(), "score".into()],
                 unique: false,
                 store_ext_id: true,
-                include: vec![],
-                preview_field: None,
+                include: vec!["title".into()],
+                preview_field: Some(("title".into(), 64)),
             },
         },
     );
@@ -441,5 +441,121 @@ fn randomized_watch_soundness_oracle_zero_false_negatives() {
                 *prev_ground = new_ground.result;
             }
         }
+    }
+}
+
+#[test]
+fn stage3c_hardwood_watch_soundness_covering_and_preview() {
+    use elmdb_hardwood::HardwoodKvStore;
+    use elmdb_storage::SystemClock;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = HardwoodKvStore::open_with_options(dir.path(), false, None, true, None).expect("open hardwood");
+    let registry = Arc::new(ProjectionRegistry::new(BuildPolicy::EagerInSchemaChange));
+    let engine = Engine::open_with_options(store, SystemClock::new(), registry as _, false).expect("open engine");
+    engine.set_schema(&oracle_schema()).expect("set schema");
+
+    let mut rng = SimRng::seeded(0x3C_0000_0000_7777);
+    let mut init_ops = Vec::new();
+    for i in 0..10 {
+        init_ops.push(WireOp::Create {
+            type_name: "Doc".into(),
+            external_id: Some(format!("hd-{i:02}")),
+            fields: vec![
+                ("cat".into(), rand_cat(&mut rng)),
+                ("score".into(), rand_score(&mut rng)),
+                ("title".into(), rand_title(&mut rng)),
+            ],
+        });
+    }
+    engine.execute_batch(&init_ops).expect("seed");
+
+    let schema = engine.schema();
+    let td = schema.type_by_name("Doc").unwrap();
+    let f_cat = td.field_by_name("cat").unwrap().id;
+    let f_score = td.field_by_name("score").unwrap().id;
+    let f_title = td.field_by_name("title").unwrap().id;
+    let mut fm = FieldMask::empty();
+    fm.insert(f_cat);
+    fm.insert(f_score);
+    fm.insert(f_title);
+    let mut previews = BTreeMap::new();
+    previews.insert(f_title, 48u16);
+
+    let plan = LogicalPlan::new(LogicalNode::Terminal {
+        input: Box::new(LogicalNode::OrderSlice {
+            input: Box::new(LogicalNode::Filter {
+                input: Box::new(LogicalNode::Source(SourceSpec::Type { type_id: td.id, include_trashed: false })),
+                expr: FilterExpr::Eq(f_cat, CanonicalValue::String("a".into())),
+            }),
+            order: OrderSpec::Field { field: f_score, dir: OrderDir::Asc, locale: None },
+            after: None,
+            limit: Some(5),
+        }),
+        terminal: TerminalSpec::Rows { fields: Some(fm), preview_fields: previews },
+    });
+
+    let qe = QueryEngine::new(8);
+    let hub = LiveQueryHub::from_engine(&engine, 64).expect("hub");
+    let policy = WatchPolicy { min_gap_ms: 0, adaptive_multiplier: 0, ..WatchPolicy::default() };
+    let (wid, init_out) = hub
+        .register_query_watch(&engine, &qe, &plan, ExecBudgets::default(), policy, 1000, 1, hash_query_output)
+        .unwrap();
+    let mut prev_ground =
+        qe.execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap().result;
+    assert!(results_equal(&init_out.result, &prev_ground));
+
+    for step in 0..30u64 {
+        let now_ms = 2000 + step * 100;
+        let eid = format!("hd-{:02}", rng.gen_range(10));
+        let ops = match rng.gen_range(3) {
+            0 => vec![WireOp::Patch {
+                target: EntityTarget::ExternalId(eid),
+                fields: vec![("title".into(), rand_title(&mut rng))],
+            }],
+            1 => vec![WireOp::Patch {
+                target: EntityTarget::ExternalId(eid),
+                fields: vec![("cat".into(), rand_cat(&mut rng)), ("score".into(), rand_score(&mut rng))],
+            }],
+            _ => vec![WireOp::Create {
+                type_name: "Doc".into(),
+                external_id: Some(format!("hd-new-{step}")),
+                fields: vec![
+                    ("cat".into(), rand_cat(&mut rng)),
+                    ("score".into(), rand_score(&mut rng)),
+                    ("title".into(), rand_title(&mut rng)),
+                ],
+            }],
+        };
+        let outcome = match engine.execute_batch(&ops) {
+            Ok(o) => o,
+            Err(_) => continue,
+        };
+        if let Some(summary) = outcome.summary.as_ref() {
+            let cur_schema = engine.schema();
+            hub.notify_commit(&cur_schema, summary, now_ms);
+        }
+        let tick = hub.tick(now_ms + 10_000);
+        let new_ground =
+            qe.execute_with_mode(&engine, &plan, ExecBudgets::default(), ExecMode::ForceUnoptimizedScan).unwrap();
+        if !results_equal(&prev_ground, &new_ground.result) {
+            assert!(tick.due_ids.contains(&wid), "Hardwood covering watch false negative at step {step}");
+        }
+        if tick.due_ids.contains(&wid) {
+            let (rerun_out, _) = hub
+                .rerun_query_watch(
+                    wid,
+                    &engine,
+                    &qe,
+                    &plan,
+                    ExecBudgets::default(),
+                    now_ms + 10_000,
+                    1,
+                    hash_query_output,
+                )
+                .unwrap();
+            assert!(results_equal(&rerun_out.result, &new_ground.result));
+        }
+        prev_ground = new_ground.result;
     }
 }

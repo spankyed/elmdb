@@ -1,7 +1,7 @@
 import type { BatchResult, QueryAnswer, QuerySpec, RelationRow, TransactOptions } from 'elmdb';
 import { isThenable, type BatchSlot, type BatchWriter, type LinkOptions } from './batch.ts';
 import type { CommitDelta, EdgeDirection, TransactReceipt } from './database.ts';
-import type { EarsAdmin, EarsEngine } from './engine.ts';
+import type { EarsAdmin, EarsEngine, ClosureWatchHandle } from './engine.ts';
 import type { EntityRow, QueryBuilder, SourceOptions } from './query.ts';
 import type { WatchController } from './watch.ts';
 
@@ -223,6 +223,7 @@ export interface TypedEars<TSchema extends EarsSchemaShape> {
     typeNames: readonly EntityTypeName<TSchema>[] | null,
     callback: TypedBeforeCommitHook<TSchema>,
   ): () => void;
+  watch<T>(read: () => T, heard: (value: T, commit: number) => void): ClosureWatchHandle;
 }
 
 /**
@@ -341,6 +342,9 @@ export function defineEars<TSchema extends EarsSchemaShape>(
         }
         return ret;
       });
+    },
+    watch(read, heard) {
+      return getEngine().watch(read, heard);
     },
   };
 }

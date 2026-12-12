@@ -1,6 +1,6 @@
 # Design Note: Covering Indexes for Clustering, Selective `ext_id` in Postings, and Watch Strategy (`v3`)
 
-- **Status:** Revised Proposal (incorporating hardwood review Corrections 1–4 with measured 4 KiB page counts on `hardwood` `34e1336`; Section 3 Watches approved)
+- **Status:** Implemented & verified on `feat/elmdb-v3` (inline-capped `INCLUDE` + `previewField` + `storeExtId` + `QueryBuilder.preview()`, count-asserted in `crates/elmdb/tests/read_counts.rs`; original measurements taken on `hardwood` `34e1336`)
 - **Tracking:** `spankyed/elmdb#299`
 - **Aligned Decisions:**
   - Keep `EntityKey(u64)` as the primary key in `dbs.entities`; achieve thread/parent clustering via **inline-capped covering (`INCLUDE`) indexes** across all thread-open entity types (`Message`, `Block`, `BlockText`, `ToolEntry`, `MessageText`).

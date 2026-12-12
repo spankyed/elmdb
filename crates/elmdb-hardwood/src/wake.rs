@@ -264,7 +264,12 @@ impl ExternalChangePump {
 
     /// Subscribes an `onFoundElsewhere` listener, lazily spawning the cancellable wake thread (and
     /// verifying its `open_existing` startup handshake before registering the listener).
-    pub(crate) fn subscribe(&mut self, dir: PathBuf, listener: ExternalChangeListener) -> Result<u64, HardwoodError> {
+    pub(crate) fn subscribe(
+        &mut self,
+        dir: PathBuf,
+        test_no_sync: bool,
+        listener: ExternalChangeListener,
+    ) -> Result<u64, HardwoodError> {
         {
             let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.closing {
@@ -285,9 +290,9 @@ impl ExternalChangePump {
             let worker_shared = Arc::clone(&self.shared);
             let startup: StartupSignal = Arc::new((Mutex::new(None), Condvar::new()));
             let startup_worker = Arc::clone(&startup);
-            let handle = std::thread::Builder::new()
-                .name("elmdb-hw-wake".to_owned())
-                .spawn(move || run_wake_loop(dir, worker_shared, DEFAULT_WAKE_WAIT_TIMEOUT, startup_worker))?;
+            let handle = std::thread::Builder::new().name("elmdb-hw-wake".to_owned()).spawn(move || {
+                run_wake_loop(dir, test_no_sync, worker_shared, DEFAULT_WAKE_WAIT_TIMEOUT, startup_worker)
+            })?;
 
             let (lock, cv) = &*startup;
             let mut res_slot = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -443,9 +448,15 @@ impl Drop for StartupGuard {
     }
 }
 
-fn run_wake_loop(dir: PathBuf, shared: Arc<WakeShared>, poll_interval: Duration, startup: StartupSignal) {
+fn run_wake_loop(
+    dir: PathBuf,
+    test_no_sync: bool,
+    shared: Arc<WakeShared>,
+    poll_interval: Duration,
+    startup: StartupSignal,
+) {
     let startup_guard = StartupGuard::new(startup);
-    let worker_store = match HardwoodStore::open_existing(&dir) {
+    let worker_store = match HardwoodStore::open_existing_with_test_no_sync(&dir, test_no_sync) {
         Ok(store) => {
             startup_guard.finish(Ok(()));
             store
