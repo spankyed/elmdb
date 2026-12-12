@@ -218,7 +218,7 @@ Extracted from `apack` `default-setup`'s `apack.json`, `@apackdev/sdk`'s `sdk-en
 
 ## 4. Integration with Upstream `hardwood` Asks
 
-1. **Batched / resumed sorted descent (`spankyed/hardwood#273`):** `TerminalSpec::Rows` (`crates/elmdb-query/src/exec.rs`) already sorts and deduplicates uncached `EntityKey`s per 256-key batch in ascending order. Once `hardwood#273` lands, replace the per-key `txn.get` loop inside `TerminalSpec::Rows` (and `ids()` fallback resolution on `Text`/`Trigram`) with a single `KvRead::get_many_sorted` call.
+1. **Batched / resumed sorted descent (`spankyed/hardwood#273`):** `TerminalSpec::Rows` (`crates/elmdb-query/src/exec/terminal.rs`) already sorts and deduplicates uncached `EntityKey`s per 256-key batch in ascending order. Once `hardwood#273` lands, replace the per-key `txn.get` loop inside `TerminalSpec::Rows` (and `ids()` fallback resolution on `Text`/`Trigram`) with a single `KvRead::get_many_sorted` call.
 2. **Closure reads & scans (`spankyed/hardwood#274`):** Eliminates per-row `Vec<u8>` allocation in `HardwoodSnapTxn::{get, hw_scan}` once `Snap::get_with` / `Snap::scan_with` lands.
 3. **Larger branch pages (`spankyed/hardwood#275`):** Open format ask (not assumed in any measurement above); would reduce 1M-row tree height from 4 to 3.
 4. **Read-only open with in-memory journal replay (`spankyed/hardwood#263`):** Unblocks read-only mounts (`EROFS`) without losing durable commits after a crash/SIGKILL prior to `close()`.

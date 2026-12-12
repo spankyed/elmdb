@@ -77,7 +77,7 @@ Normal `Create` / `Update` / `Destroy` pay zero additional writes.
 ## 4. Query Execution & Correctness Invariants
 
 ### 4.1 `TerminalSpec::Count` on `Source::Type` / `Source::Types`
-- Gated on `!ctx.force_unoptimized` (`crates/elmdb-query/src/exec.rs`) so differential oracles (`ExecMode::ForceUnoptimizedScan`) always exercise the independent streaming scan path.
+- Gated on `!ctx.force_unoptimized` (`crates/elmdb-query/src/exec/mod.rs`) so differential oracles (`ExecMode::ForceUnoptimizedScan`) always exercise the independent streaming scan path.
 - Calls `count_type_keys(ctx.txn, &ctx.dbs, type_id, include_trashed)`:
   - When `Some(cnt)` is returned: records `ctx.recorder.record_type_scan(type_id)` once per unique type, sets `ctx.explain.count_pushdown = true`, and returns `QueryResult::Count(cnt)`.
   - When `None` (backend without counted B-tree, e.g. `SimKvStore`): falls through cleanly without pre-recording `record_type_scan`.
@@ -101,4 +101,4 @@ Normal `Create` / `Update` / `Destroy` pay zero additional writes.
 
 Because `v3` (`feat/elmdb-v3`) is unshipped and has no production databases:
 - `DB_FORMAT_VERSION` is bumped to `4` in `crates/elmdb-engine/src/commit.rs` with zero backward-compatibility shims; pre-cutover format-3 databases fail closed on open (`ErrorCode::Corrupted`), verified by `crates/elmdb/tests/trash_in_key.rs`.
-- Verified by `crates/elmdb/tests/trash_in_key.rs`, `crates/elmdb/tests/oracle_state_machine.rs`, and `crates/elmdb-query/src/exec.rs` unit tests.
+- Verified by `crates/elmdb/tests/trash_in_key.rs`, `crates/elmdb/tests/oracle_state_machine.rs`, and `crates/elmdb-query/src/exec/tests.rs` unit tests.

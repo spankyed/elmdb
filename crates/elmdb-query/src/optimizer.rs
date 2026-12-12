@@ -316,7 +316,19 @@ pub(crate) fn match_compound_value_index_def_outcome(
                     trailing_bound = TrailingBound::StartsWith(prefix.as_str());
                     break;
                 }
-                _ => {}
+                FilterExpr::Eq(..)
+                | FilterExpr::Ne(..)
+                | FilterExpr::In(..)
+                | FilterExpr::Range { .. }
+                | FilterExpr::IsPresent(..)
+                | FilterExpr::IsNull(..)
+                | FilterExpr::StartsWith(..)
+                | FilterExpr::Contains(..)
+                | FilterExpr::Regex(..)
+                | FilterExpr::HasLink { .. }
+                | FilterExpr::And(..)
+                | FilterExpr::Or(..)
+                | FilterExpr::Not(..) => {}
             }
         }
     }
@@ -848,7 +860,7 @@ pub(crate) fn is_no_after(after: Option<&Cursor>) -> bool {
 }
 
 /// Single authoritative ordering planner shared by `compute_strategy` (`PlanCache`) and
-/// `exec.rs::eval_order_slice` (for nested or uncached `OrderSlice` nodes).
+/// `exec::order_slice::eval_order_slice` (for nested or uncached `OrderSlice` nodes).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_order_slice<R: KvRead>(
     txn: &R,
@@ -874,7 +886,7 @@ pub(crate) fn plan_order_slice<R: KvRead>(
             {
                 return Ok((OrderPlan::TypeKeyOrder, None, false));
             }
-            _ => {}
+            OrderSpec::EntityKey(_) | OrderSpec::Score(_) | OrderSpec::Field { .. } => {}
         }
     }
     if let LogicalNode::Source(SourceSpec::Types { .. }) = input
@@ -1071,7 +1083,13 @@ fn compute_strategy<R: KvRead>(
                                     }
                                 }
                             }
-                            _ => {}
+                            FilterExpr::Ne(..)
+                            | FilterExpr::IsPresent(..)
+                            | FilterExpr::IsNull(..)
+                            | FilterExpr::HasLink { .. }
+                            | FilterExpr::And(..)
+                            | FilterExpr::Or(..)
+                            | FilterExpr::Not(..) => {}
                         }
                     }
                 }
