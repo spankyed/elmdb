@@ -1,0 +1,1039 @@
+use super::*;
+
+/// Estimates selectivity/cardinality for a single pushdown conjunct in O(1) using `count_eq` /
+/// bounded 16-key range probes, enabling rarest-first `AND` execution and early empty short-circuit.
+pub(super) fn estimate_conjunct_cost<R: KvRead>(
+    ctx: &ExecCtx<'_, R>,
+    type_id: TypeId,
+    expr: &FilterExpr,
+) -> Result<u64> {
+    match expr {
+        FilterExpr::Eq(field, CanonicalValue::Null) | FilterExpr::IsNull(field) => {
+            if let Some(idx) = ctx.find_ready_value_index(type_id, *field)?
+                && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
+                && let Some(db) = ctx.open_index_ro(idx.id)?
+            {
+                return value::count_without_keys(ctx.txn, db);
+            }
+            Ok(u64::MAX / 2)
+        }
+        FilterExpr::Eq(field, val) => {
+            if let Some(idx) = ctx.find_ready_value_index(type_id, *field)?
+                && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
+                && matches!(value::encode_compound_values(&[val]), ValueKeyClass::Indexed(_))
+                && let Some(db) = ctx.open_index_ro(idx.id)?
+            {
+                return value::count_eq(ctx.txn, db, &[val]);
+            }
+            Ok(u64::MAX / 4)
+        }
+        FilterExpr::In(field, vals) => {
+            if vals.is_empty() {
+                return Ok(0);
+            }
+            if let Some(idx) = ctx.find_ready_value_index(type_id, *field)?
+                && matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1)
+                && let Some(db) = ctx.open_index_ro(idx.id)?
+            {
+                let mut sum = 0u64;
+                for v in vals {
+                    if matches!(value::encode_compound_values(&[v]), ValueKeyClass::Indexed(_)) {
+                        sum = sum.saturating_add(value::count_eq(ctx.txn, db, &[v])?);
+                    } else {
+                        return Ok(u64::MAX / 4);
+                    }
+                }
+                if value::has_long_keys(ctx.txn, db)? {
+                    sum = sum.saturating_add(16);
+                }
+                return Ok(sum);
+            }
+            Ok(u64::MAX / 4)
+        }
+        FilterExpr::Range { field, low, high } if low.is_some() || high.is_some() => {
+            if let Some(idx) = ctx.find_ready_value_index(type_id, *field)?
+                && let Some(db) = ctx.open_index_ro(idx.id)?
+                && let value::CompoundBounds::Range(lo, hi) = value::compute_compound_bounds(
+                    &[],
+                    value::TrailingBound::Range {
+                        low: low.as_ref().map(|(v, i)| (v, *i)),
+                        high: high.as_ref().map(|(v, i)| (v, *i)),
+                    },
+                )
+            {
+                let (seen, exact) = value::probe_range_cardinality(ctx.txn, db, &lo, &hi, 16)?;
+                return Ok(if exact { seen } else { seen.saturating_mul(8).max(256) });
+            }
+            Ok(u64::MAX / 3)
+        }
+        FilterExpr::StartsWith(field, prefix) => {
+            if let Some(idx) = ctx.find_ready_value_index(type_id, *field)?
+                && let Some(db) = ctx.open_index_ro(idx.id)?
+                && let value::CompoundBounds::Range(lo, hi) =
+                    value::compute_compound_bounds(&[], value::TrailingBound::StartsWith(prefix.as_str()))
+            {
+                let (seen, exact) = value::probe_range_cardinality(ctx.txn, db, &lo, &hi, 16)?;
+                return Ok(if exact { seen } else { seen.saturating_mul(8).max(256) });
+            }
+            Ok(u64::MAX / 3)
+        }
+        FilterExpr::HasLink { target: Some(_), .. } => Ok(64),
+        FilterExpr::Contains(_, _) | FilterExpr::Regex(_, _) => Ok(512),
+        FilterExpr::Range { .. }
+        | FilterExpr::Ne(..)
+        | FilterExpr::IsPresent(..)
+        | FilterExpr::HasLink { target: None, .. }
+        | FilterExpr::And(..)
+        | FilterExpr::Or(..)
+        | FilterExpr::Not(..) => Ok(u64::MAX / 2),
+    }
+}
+
+pub(super) fn eval_filter<R: KvRead>(
+    ctx: &mut ExecCtx<'_, R>,
+    input: &LogicalNode,
+    expr: &FilterExpr,
+    limit_hint: Option<u64>,
+) -> Result<StreamOp> {
+    // Attempt compound/single Value index, Trigram, or HasLink pushdown when sitting directly above
+    // a live single-type Source!
+    if !ctx.force_unoptimized
+        && let LogicalNode::Source(SourceSpec::Type { type_id, include_trashed: false }) = input
+    {
+        let mut conjuncts = Vec::new();
+        flatten_and(expr, &mut conjuncts);
+
+        // Fast path A: Compound (or single-column) `Value` index match covering a full equality
+        // prefix (exact ascending `EntityKey` order!) or driving `limit_hint == Some(1)` (`Exists`).
+        if let Some(m) = ctx.find_best_compound_value_index(*type_id, &conjuncts, None)?
+            && let Some(db) = ctx.open_index_ro(m.index_id)?
+        {
+            let is_exact_key_order = m.eq_conjuncts.len() == m.index_fields.len();
+            let all_consumed = m.covers_all_conjuncts(conjuncts.len());
+
+            // Pure pull-based `ValueIndexChunkCursor` streaming (zero full-posting materialization!)
+            // when no aux spillover exists AND either:
+            // - keys are already in exact ascending `EntityKey` order (single posting list!), OR
+            // - caller only wants 1 key (`Exists` early stop!).
+            if (is_exact_key_order || limit_hint == Some(1))
+                && (all_consumed || m.bound_cols() >= 2)
+                && !index_has_aux_spillover(ctx, db, &m)?
+            {
+                let Some((start_inc, end_exc)) = m.byte_range.clone() else {
+                    ctx.recorder.record_subdb_range(m.index_id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
+                    ctx.explain.pushed_filters.push(format!("CompoundEmpty({})", m.index_name));
+                    return Ok(StreamOp::empty());
+                };
+                if m.index_fields.len() == 1
+                    && m.eq_conjuncts.len() == 1
+                    && m.trailing_conjunct.is_none()
+                    && let FilterExpr::Eq(_, val) = &conjuncts[m.eq_conjuncts[0]]
+                {
+                    ctx.recorder.record_indexed_eq(m.index_id, hash_canonical_value(val));
+                } else {
+                    ctx.recorder.record_subdb_range(m.index_id, &start_inc, &end_exc);
+                }
+                ctx.explain.pushed_filters.push(format!("ValueStream({})", m.index_name));
+                let is_covering = ctx.schema.index_by_id(m.index_id).is_some_and(index_is_covering);
+                let mut stream = StreamOp::ValueIndex {
+                    db,
+                    cursor: Box::new(ValueIndexChunkCursor::new(start_inc, end_exc, false)),
+                    tmp: Vec::with_capacity(BATCH_SIZE),
+                    is_covering,
+                    order_col: None,
+                };
+                if !all_consumed {
+                    let mut residual = Vec::new();
+                    for (ci, c) in conjuncts.into_iter().enumerate() {
+                        if !m.eq_conjuncts.contains(&ci) && m.trailing_conjunct != Some(ci) {
+                            residual.push(c);
+                        }
+                    }
+                    ctx.explain.residual_filters += residual.len();
+                    let res_expr =
+                        if residual.len() == 1 { residual.pop().unwrap() } else { FilterExpr::And(residual) };
+                    stream = StreamOp::Filter {
+                        input: Box::new(stream),
+                        expr: res_expr,
+                        include_trashed: false,
+                        in_batch: Box::default(),
+                        in_pos: 0,
+                    };
+                }
+                return Ok(stream.with_limit(limit_hint));
+            }
+        }
+
+        // General path B: Compound index + cardinality-ordered multi-index Leapfrog intersection!
+        // First try to consume >= 2 conjuncts with a single compound index scan.
+        let mut consumed = vec![false; conjuncts.len()];
+        let mut index_lists: Vec<Vec<EntityKey>> = Vec::new();
+        let mut residual: Vec<FilterExpr> = Vec::new();
+
+        if let Some(m) = ctx.find_best_compound_value_index(*type_id, &conjuncts, None)?
+            && m.bound_cols() >= 2
+            && let Some(db) = ctx.open_index_ro(m.index_id)?
+        {
+            let has_aux = index_has_aux_spillover(ctx, db, &m)?;
+            let mut keys = match m.byte_range.clone() {
+                None => {
+                    ctx.recorder.record_subdb_range(m.index_id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
+                    Vec::new()
+                }
+                Some((start_inc, end_exc)) => {
+                    ctx.recorder.record_subdb_range(m.index_id, &start_inc, &end_exc);
+                    let is_covering = ctx.schema.index_by_id(m.index_id).is_some_and(index_is_covering);
+                    let mut cur = ValueIndexChunkCursor::new(start_inc, end_exc, false);
+                    let mut acc = Vec::new();
+                    let mut chunk = Vec::with_capacity(BATCH_SIZE);
+                    loop {
+                        ctx.check_cancel()?;
+                        chunk.clear();
+                        let n = if ctx.collect_ext_ids {
+                            cur.next_keys_with_ext_ids(ctx.txn, db, BATCH_SIZE, is_covering, &mut chunk)?
+                        } else {
+                            let mut ks = Vec::with_capacity(BATCH_SIZE);
+                            let n = cur.next_keys(ctx.txn, db, BATCH_SIZE, &mut ks)?;
+                            for ek in ks {
+                                chunk.push((ek, None));
+                            }
+                            n
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        ctx.charge_heap(n.saturating_mul(8))?;
+                        for (ek, ext_id) in chunk.drain(..) {
+                            ctx.record_resolved_ext_id(ek, ext_id);
+                            acc.push(ek);
+                        }
+                    }
+                    acc
+                }
+            };
+            if has_aux {
+                ctx.check_cancel()?;
+                let long_ks = value::scan_long_keys(ctx.txn, db)?;
+                ctx.charge_heap(long_ks.len().saturating_mul(8))?;
+                keys.extend(long_ks);
+                if !m.binds_all_columns() {
+                    ctx.check_cancel()?;
+                    let without_ks = value::scan_without_keys(ctx.txn, db)?;
+                    ctx.charge_heap(without_ks.len().saturating_mul(8))?;
+                    keys.extend(without_ks);
+                    ctx.check_cancel()?;
+                    let unordered_ks = value::scan_unordered_keys(ctx.txn, db)?;
+                    ctx.charge_heap(unordered_ks.len().saturating_mul(8))?;
+                    keys.extend(unordered_ks);
+                }
+            }
+            ctx.explain.pushed_filters.push(format!("CompoundValue({})", m.index_name));
+            for &ci in &m.eq_conjuncts {
+                consumed[ci] = true;
+                if has_aux {
+                    residual.push(conjuncts[ci].clone());
+                }
+            }
+            if let Some(ti) = m.trailing_conjunct {
+                consumed[ti] = true;
+                if has_aux {
+                    residual.push(conjuncts[ti].clone());
+                }
+            }
+            if keys.is_empty() {
+                return Ok(StreamOp::empty());
+            }
+            index_lists.push(keys);
+        }
+
+        // Order remaining conjuncts by O(1) estimated cardinality ascending (rarest first!).
+        let mut remaining_indices: Vec<(u64, usize)> = Vec::new();
+        for (ci, c) in conjuncts.iter().enumerate() {
+            if !consumed[ci] {
+                let est = estimate_conjunct_cost(ctx, *type_id, c)?;
+                remaining_indices.push((est, ci));
+            }
+        }
+        remaining_indices.sort_by_key(|&(est, ci)| (est, ci));
+
+        for (est, ci) in remaining_indices {
+            ctx.check_cancel()?;
+            let c = &conjuncts[ci];
+            // If we already have a small candidate list (<= 64 keys) and the next conjunct's
+            // estimated posting size is much larger (> 512), skip the secondary index scan and
+            // evaluate it as a fast residual predicate on the tiny candidate set!
+            if let Some(min_existing) = index_lists.iter().map(Vec::len).min()
+                && min_existing <= 64
+                // mutant-skip: replace > with >= in eval_filter
+                // Heuristic threshold (`512` vs `513`) choosing residual evaluation over secondary index scan; output is identical.
+                && est > 512
+            {
+                residual.push(c.clone());
+                continue;
+            }
+            if let Some((keys, needs_residual, label)) = try_pushdown_conjunct(ctx, *type_id, c)? {
+                ctx.explain.pushed_filters.push(label);
+                if keys.is_empty() {
+                    return Ok(StreamOp::empty());
+                }
+                ctx.charge_heap(keys.len().saturating_mul(8))?;
+                index_lists.push(keys);
+                if needs_residual {
+                    residual.push(c.clone());
+                }
+            } else {
+                residual.push(c.clone());
+            }
+        }
+
+        if !index_lists.is_empty() {
+            ctx.check_cancel()?;
+            let candidates = leapfrog_intersect(index_lists);
+            ctx.explain.residual_filters += residual.len();
+            if candidates.is_empty() {
+                return Ok(StreamOp::empty());
+            }
+            let pairs: Vec<(EntityKey, f64)> = candidates.into_iter().map(|k| (k, 0.0)).collect();
+            let base = StreamOp::from_vec(pairs);
+            if residual.is_empty() {
+                return Ok(base.with_limit(limit_hint));
+            }
+            let res_expr = if residual.len() == 1 { residual.pop().unwrap() } else { FilterExpr::And(residual) };
+            let filtered = StreamOp::Filter {
+                input: Box::new(base),
+                expr: res_expr,
+                include_trashed: false,
+                in_batch: Box::default(),
+                in_pos: 0,
+            };
+            return Ok(filtered.with_limit(limit_hint));
+        }
+    }
+
+    // Pipelined fallback: pull lazily from input stream and apply predicate per batch!
+    let include_trashed = source_includes_trashed(input);
+    let input_stream = eval_stream(ctx, input, None)?;
+    ctx.explain.residual_filters += 1;
+    let filtered = StreamOp::Filter {
+        input: Box::new(input_stream),
+        expr: expr.clone(),
+        include_trashed,
+        in_batch: Box::default(),
+        in_pos: 0,
+    };
+    Ok(filtered.with_limit(limit_hint))
+}
+
+/// Attempts to push one `And` conjunct into a Ready Value index, Trigram index, or smaller-side `HasLink` adjacency!
+/// Returns `Some((candidate_keys, needs_residual_verification, explain_label))`.
+pub(super) fn try_pushdown_conjunct<R: KvRead>(
+    ctx: &mut ExecCtx<'_, R>,
+    type_id: TypeId,
+    conjunct: &FilterExpr,
+) -> Result<Option<(Vec<EntityKey>, bool, String)>> {
+    match conjunct {
+        FilterExpr::IsNull(field) | FilterExpr::Eq(field, CanonicalValue::Null) => {
+            let Some(idx) = ctx.find_ready_value_index_cached(type_id, *field)? else {
+                return Ok(None);
+            };
+            if !matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1) {
+                return Ok(None);
+            }
+            let Some(db) = ctx.open_index_ro(idx.id)? else {
+                return Ok(None);
+            };
+            ctx.recorder.record_subdb_range(idx.id, value::RANGE_WITHOUT.0, value::RANGE_WITHOUT.1);
+            let keys = value::scan_without_keys(ctx.txn, db)?;
+            Ok(Some((keys, false, format!("ValueIsNull({})", idx.name))))
+        }
+        FilterExpr::Eq(field, val) => {
+            let Some(idx) = ctx.find_ready_value_index_cached(type_id, *field)? else {
+                return Ok(None);
+            };
+            let Some(db) = ctx.open_index_ro(idx.id)? else {
+                return Ok(None);
+            };
+            let is_single = matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1);
+            let is_covering = index_is_covering(idx);
+            match value::encode_compound_values(&[val]) {
+                ValueKeyClass::Indexed(_) => {
+                    let mut keys = if is_single {
+                        ctx.recorder.record_indexed_eq(idx.id, hash_canonical_value(val));
+                        if ctx.collect_ext_ids {
+                            let pairs = value::lookup_eq_with_ext_ids(ctx.txn, db, &[val], is_covering)?;
+                            let mut out = Vec::with_capacity(pairs.len());
+                            for (ek, ext_id) in pairs {
+                                ctx.record_resolved_ext_id(ek, ext_id);
+                                out.push(ek);
+                            }
+                            out
+                        } else {
+                            value::lookup_eq(ctx.txn, db, &[val])?
+                        }
+                    } else {
+                        // Compound index: record exact `[start_inc, end_exc)` prefix in TAG_MAIN plus aux partitions!
+                        match value::compute_compound_bounds(&[val], value::TrailingBound::None) {
+                            value::CompoundBounds::Range(start_inc, end_exc) => {
+                                ctx.recorder.record_subdb_range(idx.id, &start_inc, &end_exc);
+                            }
+                            value::CompoundBounds::Empty | value::CompoundBounds::Unindexable => {
+                                ctx.recorder.record_subdb_range(idx.id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
+                            }
+                        }
+                        if ctx.collect_ext_ids {
+                            let pairs = value::scan_range_with_ext_ids(
+                                ctx.txn,
+                                db,
+                                Some((&[val], true)),
+                                Some((&[val], true)),
+                                false,
+                                None,
+                                is_covering,
+                            )?;
+                            let mut out = Vec::with_capacity(pairs.len());
+                            for (ek, ext_id) in pairs {
+                                ctx.record_resolved_ext_id(ek, ext_id);
+                                out.push(ek);
+                            }
+                            out
+                        } else {
+                            value::scan_range(ctx.txn, db, Some((&[val], true)), Some((&[val], true)), false, None)?
+                        }
+                    };
+                    // On a single-field index, an `Indexed(_)` scalar can NEVER match a row in `TAG_LONG`
+                    // (which only holds >448 B strings/dangling refs), so skip `TAG_LONG` completely!
+                    let mut needs_residual = false;
+                    if !is_single {
+                        ctx.recorder.record_subdb_range(idx.id, value::RANGE_AUX_ALL.0, value::RANGE_AUX_ALL.1);
+                        let before = keys.len();
+                        keys.extend(value::scan_long_keys(ctx.txn, db)?);
+                        keys.extend(value::scan_without_keys(ctx.txn, db)?);
+                        keys.extend(value::scan_unordered_keys(ctx.txn, db)?);
+                        if keys.len() != before {
+                            needs_residual = true;
+                        }
+                    }
+                    Ok(Some((keys, needs_residual, format!("ValueEq({})", idx.name))))
+                }
+                ValueKeyClass::Long => {
+                    // Long string > 448 B lives in `TAG_LONG` (and for compound indexes, possibly TAG_WITHOUT/TAG_UNORDERED).
+                    if is_single {
+                        ctx.recorder.record_subdb_range(idx.id, value::RANGE_LONG.0, value::RANGE_LONG.1);
+                    } else {
+                        ctx.recorder.record_subdb_range(idx.id, value::RANGE_AUX_ALL.0, value::RANGE_AUX_ALL.1);
+                    }
+                    let mut keys = value::scan_long_keys(ctx.txn, db)?;
+                    if !is_single {
+                        keys.extend(value::scan_without_keys(ctx.txn, db)?);
+                        keys.extend(value::scan_unordered_keys(ctx.txn, db)?);
+                    }
+                    Ok(Some((keys, true, format!("ValueLongEq({})", idx.name))))
+                }
+                ValueKeyClass::Without | ValueKeyClass::Unordered => Ok(None),
+            }
+        }
+        FilterExpr::In(field, vals) => {
+            if vals.is_empty() {
+                return Ok(Some((Vec::new(), false, "EmptyIn".into())));
+            }
+            if vals.iter().any(|v| {
+                matches!(
+                    v,
+                    CanonicalValue::Null
+                        | CanonicalValue::Object(_)
+                        | CanonicalValue::Array(_)
+                        | CanonicalValue::Bytes(_)
+                )
+            }) {
+                return Ok(None);
+            }
+            let Some(idx) = ctx.find_ready_value_index_cached(type_id, *field)? else {
+                return Ok(None);
+            };
+            let Some(db) = ctx.open_index_ro(idx.id)? else {
+                return Ok(None);
+            };
+            let is_single = matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1);
+            let is_covering = index_is_covering(idx);
+            let mut keys = Vec::new();
+            let mut has_long = false;
+            for v in vals {
+                match value::encode_compound_values(&[v]) {
+                    ValueKeyClass::Indexed(_) => {
+                        if is_single {
+                            ctx.recorder.record_indexed_eq(idx.id, hash_canonical_value(v));
+                            if ctx.collect_ext_ids {
+                                for (ek, ext_id) in value::lookup_eq_with_ext_ids(ctx.txn, db, &[v], is_covering)? {
+                                    ctx.record_resolved_ext_id(ek, ext_id);
+                                    keys.push(ek);
+                                }
+                            } else {
+                                keys.extend(value::lookup_eq(ctx.txn, db, &[v])?);
+                            }
+                        } else {
+                            match value::compute_compound_bounds(&[v], value::TrailingBound::None) {
+                                value::CompoundBounds::Range(start_inc, end_exc) => {
+                                    ctx.recorder.record_subdb_range(idx.id, &start_inc, &end_exc);
+                                }
+                                value::CompoundBounds::Empty | value::CompoundBounds::Unindexable => {
+                                    ctx.recorder.record_subdb_range(idx.id, value::RANGE_MAIN.0, value::RANGE_MAIN.1);
+                                }
+                            }
+                            if ctx.collect_ext_ids {
+                                for (ek, ext_id) in value::scan_range_with_ext_ids(
+                                    ctx.txn,
+                                    db,
+                                    Some((&[v], true)),
+                                    Some((&[v], true)),
+                                    false,
+                                    None,
+                                    is_covering,
+                                )? {
+                                    ctx.record_resolved_ext_id(ek, ext_id);
+                                    keys.push(ek);
+                                }
+                            } else {
+                                keys.extend(value::scan_range(
+                                    ctx.txn,
+                                    db,
+                                    Some((&[v], true)),
+                                    Some((&[v], true)),
+                                    false,
+                                    None,
+                                )?);
+                            }
+                        }
+                    }
+                    ValueKeyClass::Long => has_long = true,
+                    ValueKeyClass::Without | ValueKeyClass::Unordered => return Ok(None),
+                }
+            }
+            let mut needs_residual = has_long;
+            if !is_single {
+                ctx.recorder.record_subdb_range(idx.id, value::RANGE_AUX_ALL.0, value::RANGE_AUX_ALL.1);
+                let before = keys.len();
+                keys.extend(value::scan_long_keys(ctx.txn, db)?);
+                keys.extend(value::scan_without_keys(ctx.txn, db)?);
+                keys.extend(value::scan_unordered_keys(ctx.txn, db)?);
+                if keys.len() != before {
+                    needs_residual = true;
+                }
+            } else if has_long {
+                ctx.recorder.record_subdb_range(idx.id, value::RANGE_LONG.0, value::RANGE_LONG.1);
+                keys.extend(value::scan_long_keys(ctx.txn, db)?);
+            }
+            Ok(Some((keys, needs_residual, format!("ValueIn({})", idx.name))))
+        }
+        FilterExpr::Range { field, low, high } => {
+            // Fully open range matches TAG_UNORDERED too; fall back to primary scan for soundness.
+            if low.is_none() && high.is_none() {
+                return Ok(None);
+            }
+            // Cross-type bounds (e.g. Int(5) .. String("z") on an Any field) can never satisfy both bounds!
+            if let (Some((lv, _)), Some((hv, _))) = (low, high)
+                && compare_values(lv, hv).is_none()
+            {
+                return Ok(Some((Vec::new(), false, "EmptyRange".into())));
+            }
+            let Some(idx) = ctx.find_ready_value_index_cached(type_id, *field)? else {
+                return Ok(None);
+            };
+            let Some(db) = ctx.open_index_ro(idx.id)? else {
+                return Ok(None);
+            };
+            let is_single = matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1);
+            let l_arr;
+            let h_arr;
+            let lo = match low {
+                Some((v, inc)) => {
+                    if !matches!(value::encode_compound_values(&[v]), ValueKeyClass::Indexed(_)) {
+                        return Ok(None);
+                    }
+                    l_arr = [v];
+                    Some((l_arr.as_slice(), *inc))
+                }
+                None => None,
+            };
+            let hi = match high {
+                Some((v, inc)) => {
+                    if !matches!(value::encode_compound_values(&[v]), ValueKeyClass::Indexed(_)) {
+                        return Ok(None);
+                    }
+                    h_arr = [v];
+                    Some((h_arr.as_slice(), *inc))
+                }
+                None => None,
+            };
+            let bounds = value::compute_compound_bounds(
+                &[],
+                value::TrailingBound::Range {
+                    low: low.as_ref().map(|(v, inc)| (v, *inc)),
+                    high: high.as_ref().map(|(v, inc)| (v, *inc)),
+                },
+            );
+            let is_covering = index_is_covering(idx);
+            let mut keys = match bounds {
+                value::CompoundBounds::Range(start_inc, end_exc) => {
+                    ctx.recorder.record_subdb_range(idx.id, &start_inc, &end_exc);
+                    if ctx.collect_ext_ids {
+                        let pairs = value::scan_range_with_ext_ids(ctx.txn, db, lo, hi, false, None, is_covering)?;
+                        let mut out = Vec::with_capacity(pairs.len());
+                        for (ek, ext_id) in pairs {
+                            ctx.record_resolved_ext_id(ek, ext_id);
+                            out.push(ek);
+                        }
+                        out
+                    } else {
+                        value::scan_range(ctx.txn, db, lo, hi, false, None)?
+                    }
+                }
+                value::CompoundBounds::Empty => Vec::new(),
+                value::CompoundBounds::Unindexable => return Ok(None),
+            };
+            let need_long = !is_single
+                || matches!(low, Some((CanonicalValue::String(_) | CanonicalValue::DanglingRef(_), _)))
+                || matches!(high, Some((CanonicalValue::String(_) | CanonicalValue::DanglingRef(_), _)));
+            let mut needs_residual = false;
+            if need_long {
+                ctx.recorder.record_subdb_range(idx.id, value::RANGE_LONG.0, value::RANGE_LONG.1);
+                let long_keys = value::scan_long_keys(ctx.txn, db)?;
+                if !long_keys.is_empty() {
+                    needs_residual = true;
+                    keys.extend(long_keys);
+                }
+            }
+            if !is_single {
+                ctx.recorder.record_subdb_range(
+                    idx.id,
+                    value::RANGE_WITHOUT_AND_UNORDERED.0,
+                    value::RANGE_WITHOUT_AND_UNORDERED.1,
+                );
+                let without_keys = value::scan_without_keys(ctx.txn, db)?;
+                let unordered_keys = value::scan_unordered_keys(ctx.txn, db)?;
+                if !without_keys.is_empty() || !unordered_keys.is_empty() {
+                    needs_residual = true;
+                    keys.extend(without_keys);
+                    keys.extend(unordered_keys);
+                }
+            }
+            Ok(Some((keys, needs_residual, format!("ValueRange({})", idx.name))))
+        }
+        FilterExpr::StartsWith(field, prefix) => {
+            let Some(idx) = ctx.find_ready_value_index_cached(type_id, *field)? else {
+                return Ok(None);
+            };
+            let Some(db) = ctx.open_index_ro(idx.id)? else {
+                return Ok(None);
+            };
+            let is_single = matches!(&idx.kind, IndexKind::Value { fields, .. } if fields.len() == 1);
+            let is_covering = index_is_covering(idx);
+            let mut keys = match value::compute_compound_bounds(&[], value::TrailingBound::StartsWith(prefix)) {
+                value::CompoundBounds::Range(start_inc, end_exc) => {
+                    ctx.recorder.record_subdb_range(idx.id, &start_inc, &end_exc);
+                    if ctx.collect_ext_ids {
+                        let pairs = value::scan_prefix_string_with_ext_ids(ctx.txn, db, prefix, None, is_covering)?;
+                        let mut out = Vec::with_capacity(pairs.len());
+                        for (ek, ext_id) in pairs {
+                            ctx.record_resolved_ext_id(ek, ext_id);
+                            out.push(ek);
+                        }
+                        out
+                    } else {
+                        value::scan_prefix_string(ctx.txn, db, prefix, None)?
+                    }
+                }
+                value::CompoundBounds::Empty | value::CompoundBounds::Unindexable => Vec::new(),
+            };
+            ctx.recorder.record_subdb_range(idx.id, value::RANGE_LONG.0, value::RANGE_LONG.1);
+            let long_keys = value::scan_long_keys(ctx.txn, db)?;
+            let mut needs_residual = !long_keys.is_empty();
+            keys.extend(long_keys);
+            if !is_single {
+                ctx.recorder.record_subdb_range(
+                    idx.id,
+                    value::RANGE_WITHOUT_AND_UNORDERED.0,
+                    value::RANGE_WITHOUT_AND_UNORDERED.1,
+                );
+                let without_keys = value::scan_without_keys(ctx.txn, db)?;
+                let unordered_keys = value::scan_unordered_keys(ctx.txn, db)?;
+                if !without_keys.is_empty() || !unordered_keys.is_empty() {
+                    needs_residual = true;
+                    keys.extend(without_keys);
+                    keys.extend(unordered_keys);
+                }
+            }
+            Ok(Some((keys, needs_residual, format!("ValuePrefix({})", idx.name))))
+        }
+        FilterExpr::Contains(field, needle) => {
+            let trigs = trigram::extract_trigrams(needle);
+            if trigs.is_empty() {
+                return Ok(None);
+            }
+            let Some(idx) = ctx.find_ready_trigram_index_cached(type_id, *field)? else {
+                return Ok(None);
+            };
+            let Some(db) = ctx.open_index_ro(idx.id)? else {
+                return Ok(None);
+            };
+            ctx.recorder.record_subdb_range(idx.id, trigram::RANGE_ALL.0, trigram::RANGE_ALL.1);
+            let keys = trigram::intersect_trigrams(ctx.txn, db, &trigs)?;
+            Ok(Some((keys, true, format!("TrigramContains({})", idx.name))))
+        }
+        FilterExpr::Regex(field, pattern) => {
+            let trigs = extract_regex_trigrams(pattern);
+            if trigs.is_empty() {
+                return Ok(None);
+            }
+            let Some(idx) = ctx.find_ready_trigram_index_cached(type_id, *field)? else {
+                return Ok(None);
+            };
+            let Some(db) = ctx.open_index_ro(idx.id)? else {
+                return Ok(None);
+            };
+            ctx.recorder.record_subdb_range(idx.id, trigram::RANGE_ALL.0, trigram::RANGE_ALL.1);
+            let keys = trigram::intersect_trigrams(ctx.txn, db, &trigs)?;
+            Ok(Some((keys, true, format!("TrigramRegex({})", idx.name))))
+        }
+        FilterExpr::HasLink { rel_kinds, dir, target: Some(target_key) } => {
+            // Drive-from-smaller-side for `HasLink { target: X }`: verify target is live & record dependency!
+            if !is_entity_visible(ctx, *target_key, false)? {
+                return Ok(Some((Vec::new(), false, "HasLinkDriveFromTarget".into())));
+            }
+            let rev_dir = match dir {
+                EdgeDir::Out => EdgeDir::In,
+                EdgeDir::In => EdgeDir::Out,
+                EdgeDir::Both => EdgeDir::Both,
+            };
+            ctx.recorder.record_edge_adj(*target_key, rel_kinds, rev_dir);
+            let empty_mask = FieldMask::empty();
+            let mut linked = Vec::new();
+            if matches!(rev_dir, EdgeDir::In | EdgeDir::Both) {
+                for (src, _, _) in scan_adj_in_raw(ctx.txn, &ctx.dbs, *target_key, rel_kinds)? {
+                    // Record liveness/trash dependency for EVERY adjacent neighbor inspected!
+                    ctx.recorder.record_point_entity(src, &empty_mask);
+                    if let Some((tid, trashed)) = ctx.read_header_meta(src)?
+                        && tid == type_id
+                        && !trashed
+                    {
+                        linked.push(src);
+                    }
+                }
+            }
+            if matches!(rev_dir, EdgeDir::Out | EdgeDir::Both) {
+                for (dst, _, _) in scan_adj_out_raw(ctx.txn, &ctx.dbs, *target_key, rel_kinds)? {
+                    ctx.recorder.record_point_entity(dst, &empty_mask);
+                    if let Some((tid, trashed)) = ctx.read_header_meta(dst)?
+                        && tid == type_id
+                        && !trashed
+                    {
+                        linked.push(dst);
+                    }
+                }
+            }
+            Ok(Some((linked, false, "HasLinkDriveFromTarget".into())))
+        }
+        FilterExpr::Ne(..)
+        | FilterExpr::IsPresent(..)
+        | FilterExpr::HasLink { target: None, .. }
+        | FilterExpr::And(..)
+        | FilterExpr::Or(..)
+        | FilterExpr::Not(..) => Ok(None),
+    }
+}
+
+/// Shared subject/neighbor visibility check used uniformly across edge and graph operators.
+pub(super) fn is_entity_visible<R: KvRead>(
+    ctx: &mut ExecCtx<'_, R>,
+    key: EntityKey,
+    include_trashed: bool,
+) -> Result<bool> {
+    ctx.recorder.record_point_entity(key, &FieldMask::empty());
+    let cached = if let Some(&entry) = ctx.visibility_cache.get(&key) {
+        entry
+    } else {
+        let state = ctx.read_header_meta(key)?.map(|(_, trashed)| trashed);
+        // mutant-skip: replace < with (==|>|<=) in is_entity_visible
+        // Performance cache cap: bounded memoization over immutable snapshot visibility has no semantic effect.
+        if ctx.visibility_cache.len() < 8_192 {
+            ctx.visibility_cache.insert(key, state);
+        }
+        state
+    };
+    let Some(trashed) = cached else {
+        return Ok(false);
+    };
+    Ok(include_trashed || !trashed)
+}
+
+pub(super) enum LazyPackedRow<'a> {
+    Unloaded,
+    Missing,
+    CachedHit(PackedRowLayout),
+    Loaded { raw: KvBytes<'a>, layout: PackedRowLayout },
+}
+
+impl<'a> LazyPackedRow<'a> {
+    fn load<'b, R: KvRead>(
+        &'b mut self,
+        txn: &'a R,
+        entities_db: SubDbHandle,
+        rows_scanned: &mut u64,
+        key: EntityKey,
+    ) -> Result<Option<PackedRowRef<'b>>> {
+        match self {
+            LazyPackedRow::Missing => Ok(None),
+            LazyPackedRow::CachedHit(_) => unreachable!("CachedHit handled via raw_row_cache"),
+            LazyPackedRow::Loaded { raw, layout } => Ok(Some(layout.bind(raw)?)),
+            LazyPackedRow::Unloaded => match txn.get(entities_db, &key.to_ne_bytes())? {
+                None => {
+                    *self = LazyPackedRow::Missing;
+                    Ok(None)
+                }
+                Some(raw) => {
+                    // Validate and extract offsets ONCE; subsequent conjuncts re-bind in O(1).
+                    let layout = PackedRowLayout::parse(&raw)?;
+                    *rows_scanned += 1;
+                    *self = LazyPackedRow::Loaded { raw, layout };
+                    match self {
+                        LazyPackedRow::Loaded { raw, layout } => Ok(Some(layout.bind(raw)?)),
+                        _ => unreachable!(),
+                    }
+                }
+            },
+        }
+    }
+}
+
+pub(super) fn eval_predicate_field<'a, R: KvRead, T>(
+    ctx: &mut ExecCtx<'a, R>,
+    key: EntityKey,
+    field: FieldId,
+    lazy_row: &mut LazyPackedRow<'a>,
+    eval: impl FnOnce(Option<ValueView<'_>>) -> Result<T>,
+) -> Result<Option<T>> {
+    let mut m = FieldMask::empty();
+    m.insert(field);
+    ctx.recorder.record_point_entity(key, &m);
+    if let Some(cached) = ctx.row_cache.get(&key) {
+        return Ok(Some(eval(cached.fields.get(&field).map(ValueView::Canon))?));
+    }
+    if let Some(raw) = ctx.raw_row_cache.get(&key) {
+        let row_ref = match lazy_row {
+            LazyPackedRow::CachedHit(layout) => layout.bind(raw)?,
+            _ => {
+                let layout = PackedRowLayout::parse(raw)?;
+                ctx.explain.rows_scanned += 1;
+                *lazy_row = LazyPackedRow::CachedHit(layout);
+                match lazy_row {
+                    LazyPackedRow::CachedHit(layout) => layout.bind(raw)?,
+                    _ => unreachable!(),
+                }
+            }
+        };
+        let val_opt = row_ref.get_field_ref(field, |fid| Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(key, fid))?))?;
+        let view = val_opt.as_ref().map(|d| match d {
+            DecodedFieldRef::Borrowed(vr) => ValueView::Ref(*vr),
+            DecodedFieldRef::Owned(cv) => ValueView::Canon(cv),
+        });
+        return Ok(Some(eval(view)?));
+    }
+    let Some(row_ref) = lazy_row.load(ctx.txn, ctx.dbs.entities, &mut ctx.explain.rows_scanned, key)? else {
+        return Ok(None);
+    };
+    let val_opt = row_ref.get_field_ref(field, |fid| Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(key, fid))?))?;
+    let view = val_opt.as_ref().map(|d| match d {
+        DecodedFieldRef::Borrowed(vr) => ValueView::Ref(*vr),
+        DecodedFieldRef::Owned(cv) => ValueView::Canon(cv),
+    });
+    Ok(Some(eval(view)?))
+}
+
+pub(super) fn eval_predicate<R: KvRead>(
+    ctx: &mut ExecCtx<'_, R>,
+    key: EntityKey,
+    expr: &FilterExpr,
+    include_trashed: bool,
+) -> Result<bool> {
+    let mut lazy_row = LazyPackedRow::Unloaded;
+    let passed = eval_predicate_with_row(ctx, key, expr, include_trashed, &mut lazy_row)?;
+    if passed && let LazyPackedRow::Loaded { raw, .. } = lazy_row {
+        ctx.cache_raw_row(key, raw);
+    }
+    Ok(passed)
+}
+
+pub(super) fn eval_predicate_with_row<'a, R: KvRead>(
+    ctx: &mut ExecCtx<'a, R>,
+    key: EntityKey,
+    expr: &FilterExpr,
+    include_trashed: bool,
+    lazy_row: &mut LazyPackedRow<'a>,
+) -> Result<bool> {
+    match expr {
+        FilterExpr::Eq(field, target) => {
+            Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| match val_opt {
+                Some(v) => Ok(value_view_equal(v, target)),
+                None => Ok(matches!(target, CanonicalValue::Null)),
+            })?
+            .unwrap_or(false))
+        }
+        FilterExpr::Ne(field, target) => {
+            let eq = eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| match val_opt {
+                Some(v) => Ok(value_view_equal(v, target)),
+                None => Ok(matches!(target, CanonicalValue::Null)),
+            })?
+            .unwrap_or(false);
+            Ok(!eq)
+        }
+        FilterExpr::In(field, targets) => Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| {
+            let val = val_opt.unwrap_or(ValueView::Ref(ScalarRef::Null));
+            Ok(targets.iter().any(|t| value_view_equal(val, t)))
+        })?
+        .unwrap_or(false)),
+        FilterExpr::Range { field, low, high } => Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| {
+            let Some(val) = val_opt else { return Ok(false) };
+            if val.is_null() {
+                return Ok(false);
+            }
+            if let Some((lb, inc)) = low {
+                match compare_value_view(val, lb) {
+                    Some(Ordering::Less) => return Ok(false),
+                    Some(Ordering::Equal) if !inc => return Ok(false),
+                    None => return Ok(false),
+                    _ => {}
+                }
+            }
+            if let Some((hb, inc)) = high {
+                match compare_value_view(val, hb) {
+                    Some(Ordering::Greater) => return Ok(false),
+                    Some(Ordering::Equal) if !inc => return Ok(false),
+                    None => return Ok(false),
+                    _ => {}
+                }
+            }
+            Ok(true)
+        })?
+        .unwrap_or(false)),
+        FilterExpr::StartsWith(field, prefix) => Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| {
+            Ok(val_opt.and_then(ValueView::as_str).is_some_and(|s| s.starts_with(prefix.as_str())))
+        })?
+        .unwrap_or(false)),
+        FilterExpr::Contains(field, needle) => {
+            let low_needle = trigram::fold_case(needle);
+            Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| match val_opt {
+                Some(ValueView::Ref(ScalarRef::String(s))) => Ok(trigram::fold_case(s).contains(&low_needle)),
+                Some(ValueView::Canon(CanonicalValue::String(s))) => Ok(trigram::fold_case(s).contains(&low_needle)),
+                Some(ValueView::Canon(CanonicalValue::Array(items))) => Ok(items
+                    .iter()
+                    .any(|it| matches!(it, CanonicalValue::String(s) if trigram::fold_case(s).contains(&low_needle)))),
+                _ => Ok(false),
+            })?
+            .unwrap_or(false))
+        }
+        FilterExpr::Regex(field, pattern) => {
+            let mut m = FieldMask::empty();
+            m.insert(*field);
+            ctx.recorder.record_point_entity(key, &m);
+            let re = ctx.regex_cache.get(pattern).ok_or_else(|| {
+                ElmdbError::new(ErrorCode::Internal, format!("missing precompiled regex '{pattern}'"))
+            })?;
+            let eval_re = |val_opt: Option<ValueView<'_>>| match val_opt {
+                Some(ValueView::Ref(ScalarRef::String(s))) => re.is_match(s),
+                Some(ValueView::Canon(CanonicalValue::String(s))) => re.is_match(s),
+                Some(ValueView::Canon(CanonicalValue::Array(items))) => {
+                    items.iter().any(|it| matches!(it, CanonicalValue::String(s) if re.is_match(s)))
+                }
+                _ => false,
+            };
+            if let Some(cached) = ctx.row_cache.get(&key) {
+                return Ok(eval_re(cached.fields.get(field).map(ValueView::Canon)));
+            }
+            if let Some(raw) = ctx.raw_row_cache.get(&key) {
+                let row_ref = match lazy_row {
+                    LazyPackedRow::CachedHit(layout) => layout.bind(raw)?,
+                    _ => {
+                        let layout = PackedRowLayout::parse(raw)?;
+                        ctx.explain.rows_scanned += 1;
+                        *lazy_row = LazyPackedRow::CachedHit(layout);
+                        match lazy_row {
+                            LazyPackedRow::CachedHit(layout) => layout.bind(raw)?,
+                            _ => unreachable!(),
+                        }
+                    }
+                };
+                let val_opt =
+                    row_ref.get_field_ref(*field, |fid| Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(key, fid))?))?;
+                let view = val_opt.as_ref().map(|d| match d {
+                    DecodedFieldRef::Borrowed(sr) => ValueView::Ref(*sr),
+                    DecodedFieldRef::Owned(cv) => ValueView::Canon(cv),
+                });
+                return Ok(eval_re(view));
+            }
+            let Some(row_ref) = lazy_row.load(ctx.txn, ctx.dbs.entities, &mut ctx.explain.rows_scanned, key)? else {
+                return Ok(false);
+            };
+            let val_opt =
+                row_ref.get_field_ref(*field, |fid| Ok(ctx.txn.get(ctx.dbs.blobs, &blob_key(key, fid))?))?;
+            let view = val_opt.as_ref().map(|d| match d {
+                DecodedFieldRef::Borrowed(sr) => ValueView::Ref(*sr),
+                DecodedFieldRef::Owned(cv) => ValueView::Canon(cv),
+            });
+            Ok(eval_re(view))
+        }
+        FilterExpr::IsNull(field) => {
+            Ok(eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| Ok(val_opt.is_none_or(ValueView::is_null)))?
+                .unwrap_or(false))
+        }
+        FilterExpr::IsPresent(field) => {
+            let is_null =
+                eval_predicate_field(ctx, key, *field, lazy_row, |val_opt| Ok(val_opt.is_none_or(ValueView::is_null)))?
+                    .unwrap_or(false);
+            Ok(!is_null)
+        }
+        FilterExpr::HasLink { rel_kinds, dir, target } => {
+            if !is_entity_visible(ctx, key, include_trashed)? {
+                return Ok(false);
+            }
+            if let Some(t) = target
+                && !is_entity_visible(ctx, *t, include_trashed)?
+            {
+                return Ok(false);
+            }
+            ctx.recorder.record_edge_adj(key, rel_kinds, *dir);
+            if matches!(dir, EdgeDir::Out | EdgeDir::Both) {
+                let edges = scan_adj_out_raw(ctx.txn, &ctx.dbs, key, rel_kinds)?;
+                for (dst, _, _) in edges {
+                    if target.is_none_or(|t| t == dst) && is_entity_visible(ctx, dst, include_trashed)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            if matches!(dir, EdgeDir::In | EdgeDir::Both) {
+                let edges = scan_adj_in_raw(ctx.txn, &ctx.dbs, key, rel_kinds)?;
+                for (src, _, _) in edges {
+                    if target.is_none_or(|t| t == src) && is_entity_visible(ctx, src, include_trashed)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
+        FilterExpr::And(parts) => {
+            for p in parts {
+                if !eval_predicate_with_row(ctx, key, p, include_trashed, lazy_row)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        FilterExpr::Or(parts) => {
+            for p in parts {
+                if eval_predicate_with_row(ctx, key, p, include_trashed, lazy_row)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        FilterExpr::Not(inner) => Ok(!eval_predicate_with_row(ctx, key, inner, include_trashed, lazy_row)?),
+    }
+}

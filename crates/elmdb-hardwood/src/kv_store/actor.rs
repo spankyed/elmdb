@@ -1,0 +1,738 @@
+use super::*;
+
+pub(super) fn run_ro_loop(
+    snap: &mut Snap<'_>,
+    registry: &RwLock<SubDbRegistry>,
+    snap_seq: Seq,
+    trimmed_through: Option<Seq>,
+    queue: &Queue<RoCmd>,
+) -> Option<ReplyTx<Result<(), StorageError>>> {
+    while let Some(cmd) = queue.recv() {
+        match cmd {
+            RoCmd::Get { db, key, reply } => {
+                let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
+                let res = txn.get(db, &key).map(|opt| opt.map(|v| v.into_owned()));
+                reply.send(res);
+            }
+            RoCmd::HwGet { tree, key, reply } => {
+                crate::op_counts::record_hw_get(&tree);
+                let res = snap.get(&tree, &key).map_err(|e| StorageError::from(HardwoodError::from(e)));
+                reply.send(res);
+            }
+            RoCmd::HwScan { tree, range, reverse, limit, reply } => {
+                let res =
+                    snap.scan(&tree, &range, reverse, limit).map_err(|e| StorageError::from(HardwoodError::from(e)));
+                if let Ok(ref rows) = res {
+                    crate::op_counts::record_hw_scan(rows.len());
+                }
+                reply.send(res);
+            }
+            RoCmd::ResolveSubDb { db, reply } => {
+                reply.send(registry.read().unwrap_or_else(|e| e.into_inner()).resolve(db));
+            }
+            RoCmd::Entries { db, reply } => {
+                let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
+                reply.send(txn.entries(db));
+            }
+            RoCmd::CountIn { db, start, end, reply } => {
+                let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
+                reply.send(txn.count_in(db, ref_bound(&start), ref_bound(&end)));
+            }
+            RoCmd::Rank { db, key, reply } => {
+                let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
+                reply.send(txn.rank(db, &key));
+            }
+            RoCmd::Select { db, n, reply } => {
+                let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
+                let res =
+                    txn.select(db, n).map(|opt| opt.map(|inner| inner.map(|(k, v)| (k.into_owned(), v.into_owned()))));
+                reply.send(res);
+            }
+            RoCmd::ScanRangeBounded { db, start, end, reverse, limit, reply } => {
+                let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
+                reply.send(txn.scan_range_bounded(db, ref_bound(&start), ref_bound(&end), reverse, limit));
+            }
+            RoCmd::OpenSubDbExisting { name, flags, reply } => {
+                let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
+                reply.send(txn.open_subdb_existing(&name, flags));
+            }
+            RoCmd::OpenSubDbRo { name, flags, reply } => {
+                let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
+                reply.send(txn.open_subdb_ro(&name, flags));
+            }
+            RoCmd::HasCatalog { reply } => {
+                let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
+                reply.send(txn.has_catalog());
+            }
+            RoCmd::RangesChangedSince { ranges, since, reply } => {
+                let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
+                reply.send(txn.ranges_changed_since(&ranges, since));
+            }
+            RoCmd::IsIntegerKey { db, reply } => {
+                let txn = HardwoodSnapTxn::new(snap, registry, snap_seq);
+                reply.send(txn.is_integer_key(db));
+            }
+            RoCmd::ChangedSince { types, position, upper_seq, limit, reply } => {
+                let refs: Vec<&str> = types.iter().map(String::as_str).collect();
+                reply.send(changed_since_snap(snap, &refs, &position, upper_seq, limit, trimmed_through));
+            }
+            RoCmd::ReadCursor { name, reply } => {
+                reply.send(read_cursor_snap(snap, &name));
+            }
+            RoCmd::ListCursorsForDump { reply } => {
+                reply.send(list_cursors_for_dump_snap(snap));
+            }
+            RoCmd::EndRead { reply } => return reply,
+        }
+    }
+    None
+}
+
+pub(super) fn run_write_loop(
+    tx: &mut Tx<'_>,
+    registry: &RwLock<SubDbRegistry>,
+    overlay: &mut WriteSubDbOverlay,
+    commit_seq: u64,
+    trimmed_through: Option<Seq>,
+    depth: u32,
+    queue: &Queue<WriteCmd>,
+) -> Result<WriteLoopExit, WriteLoopErr> {
+    while let Some(cmd) = queue.recv() {
+        match cmd {
+            WriteCmd::Get { db, key, reply } => {
+                let ov = std::mem::take(overlay);
+                let txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.get(db, &key).map(|opt| opt.map(|v| v.into_owned()));
+                *overlay = txn.into_overlay();
+                reply.send(res);
+            }
+            WriteCmd::HwGet { tree, key, reply } => {
+                crate::op_counts::record_hw_get(&tree);
+                let res = tx.get(&tree, &key).map_err(|e| StorageError::from(HardwoodError::from(e)));
+                reply.send(res);
+            }
+            WriteCmd::HwScan { tree, range, reverse, limit, reply } => {
+                let res =
+                    tx.scan(&tree, &range, reverse, limit).map_err(|e| StorageError::from(HardwoodError::from(e)));
+                if let Ok(ref rows) = res {
+                    crate::op_counts::record_hw_scan(rows.len());
+                }
+                reply.send(res);
+            }
+            WriteCmd::ResolveSubDb { db, reply } => {
+                reply.send(overlay.resolve_arc_with_registry(registry, db).map(|(t, f)| (t.to_vec(), f)));
+            }
+            WriteCmd::Entries { db, reply } => {
+                let ov = std::mem::take(overlay);
+                let txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.entries(db);
+                *overlay = txn.into_overlay();
+                reply.send(res);
+            }
+            WriteCmd::CountIn { db, start, end, reply } => {
+                let ov = std::mem::take(overlay);
+                let txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.count_in(db, ref_bound(&start), ref_bound(&end));
+                *overlay = txn.into_overlay();
+                reply.send(res);
+            }
+            WriteCmd::Rank { db, key, reply } => {
+                let ov = std::mem::take(overlay);
+                let txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.rank(db, &key);
+                *overlay = txn.into_overlay();
+                reply.send(res);
+            }
+            WriteCmd::Select { db, n, reply } => {
+                let ov = std::mem::take(overlay);
+                let txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res =
+                    txn.select(db, n).map(|opt| opt.map(|inner| inner.map(|(k, v)| (k.into_owned(), v.into_owned()))));
+                *overlay = txn.into_overlay();
+                reply.send(res);
+            }
+            WriteCmd::ScanRangeBounded { db, start, end, reverse, limit, reply } => {
+                let ov = std::mem::take(overlay);
+                let txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.scan_range_bounded(db, ref_bound(&start), ref_bound(&end), reverse, limit);
+                *overlay = txn.into_overlay();
+                reply.send(res);
+            }
+            WriteCmd::OpenSubDbExisting { name, flags, reply } => {
+                let ov = std::mem::take(overlay);
+                let txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.open_subdb_existing(&name, flags);
+                *overlay = txn.into_overlay();
+                reply.send(res);
+            }
+            WriteCmd::OpenSubDb { name, flags, reply } => {
+                let ov = std::mem::take(overlay);
+                let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.open_subdb(&name, flags);
+                *overlay = txn.into_overlay();
+                reply.send(res);
+            }
+            WriteCmd::IsIntegerKey { db, reply } => {
+                reply.send(overlay.resolve_arc_with_registry(registry, db).map(|(_, f)| f.integer_key));
+            }
+            WriteCmd::Put { db, key, val, reply } => {
+                let ov = std::mem::take(overlay);
+                let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.put(db, &key, &val);
+                *overlay = txn.into_overlay();
+                reply.send(res);
+            }
+            WriteCmd::PutNoOverwrite { db, key, val, reply } => {
+                let ov = std::mem::take(overlay);
+                let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.put_no_overwrite(db, &key, &val);
+                *overlay = txn.into_overlay();
+                reply.send(res);
+            }
+            WriteCmd::Del { db, key, reply } => {
+                let ov = std::mem::take(overlay);
+                let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.del(db, &key);
+                *overlay = txn.into_overlay();
+                reply.send(res);
+            }
+            WriteCmd::Truncate { db, reply } => {
+                let ov = std::mem::take(overlay);
+                let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.truncate(db);
+                *overlay = txn.into_overlay();
+                reply.send(res);
+            }
+            WriteCmd::DropSubDb { name, reply } => {
+                let ov = std::mem::take(overlay);
+                let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.drop_subdb(&name);
+                *overlay = txn.into_overlay();
+                reply.send(res);
+            }
+            WriteCmd::DeleteRange { db, start, end, reply } => {
+                let ov = std::mem::take(overlay);
+                let mut txn = HardwoodWriteTxn::with_txnid_and_overlay(tx, registry, ov, commit_seq);
+                let res = txn.delete_range(db, ref_bound(&start), ref_bound(&end));
+                *overlay = txn.into_overlay();
+                reply.send(res);
+            }
+            WriteCmd::BeginSavepoint { reply } => {
+                let ov_mark = overlay.checkpoint();
+                let next_depth = depth + 1;
+                match tx.unit(|inner_tx| {
+                    reply.send(Ok(next_depth));
+                    run_write_loop(inner_tx, registry, overlay, commit_seq, trimmed_through, next_depth, queue)
+                }) {
+                    Ok(WriteLoopExit::CommitSavepoint(sp_reply)) => {
+                        sp_reply.send(Ok(()));
+                    }
+                    Ok(WriteLoopExit::CommitRoot(root_reply)) => {
+                        overlay.rollback_to(ov_mark);
+                        root_reply.send(Err(StorageError::SavepointMismatch { expected: 0, actual: next_depth }));
+                        return Err(WriteLoopErr::AbortRoot);
+                    }
+                    Err(WriteLoopErr::AbortSavepoint(sp_reply)) => {
+                        overlay.rollback_to(ov_mark);
+                        sp_reply.send(Ok(()));
+                    }
+                    Err(WriteLoopErr::AbortRoot) => {
+                        overlay.rollback_to(ov_mark);
+                        return Err(WriteLoopErr::AbortRoot);
+                    }
+                    Err(WriteLoopErr::Hardwood(err)) => {
+                        overlay.rollback_to(ov_mark);
+                        return Err(WriteLoopErr::Hardwood(err));
+                    }
+                }
+            }
+            WriteCmd::CommitSavepoint { reply } => {
+                if depth == 0 {
+                    reply.send(Err(StorageError::SavepointMismatch { expected: 1, actual: 0 }));
+                    continue;
+                }
+                return Ok(WriteLoopExit::CommitSavepoint(reply));
+            }
+            WriteCmd::AbortSavepoint { reply } => {
+                if depth == 0 {
+                    reply.send(Err(StorageError::SavepointMismatch { expected: 1, actual: 0 }));
+                    continue;
+                }
+                return Err(WriteLoopErr::AbortSavepoint(reply));
+            }
+            WriteCmd::CommitRoot { reply } => {
+                if depth != 0 {
+                    reply.send(Err(StorageError::SavepointMismatch { expected: 0, actual: depth }));
+                    continue;
+                }
+                return Ok(WriteLoopExit::CommitRoot(reply));
+            }
+            WriteCmd::AbortRoot => {
+                return Err(WriteLoopErr::AbortRoot);
+            }
+            WriteCmd::ChangedSince { types, position, upper_seq, limit, reply } => {
+                let refs: Vec<&str> = types.iter().map(String::as_str).collect();
+                reply.send(changed_since_tx(tx, &refs, &position, upper_seq, limit, trimmed_through));
+            }
+            WriteCmd::ReadCursor { name, reply } => {
+                reply.send(read_cursor_tx(tx, &name));
+            }
+            WriteCmd::AdvanceCursor { name, expected, spec, reply } => {
+                reply.send(advance_cursor_tx(tx, &name, expected.as_ref(), &spec));
+            }
+            WriteCmd::ResetCursor { name, reply } => {
+                reply.send(reset_cursor_tx(tx, &name));
+            }
+            WriteCmd::WriteFeedEntries { commit_seq, entries, reply } => {
+                reply.send(write_feed_entries_tx(tx, commit_seq, &entries));
+            }
+            WriteCmd::PruneFeedToActiveCursors { reply } => {
+                reply.send(prune_feed_to_active_cursors_tx(tx));
+            }
+            WriteCmd::MarkMaintains { reply } => {
+                reply.send(tx.maintains().map_err(HardwoodError::from));
+            }
+            WriteCmd::EnsureWriteUpgraded { reply } => {
+                reply.send(Ok(commit_seq));
+            }
+            WriteCmd::CheckPoison { reply } => {
+                reply.send(None);
+            }
+            WriteCmd::ReplaceSubDbSorted { db, stream, reply } => {
+                reply.send(bulk_load_sorted_tx(tx, registry, overlay, db, &stream));
+            }
+            WriteCmd::Holds { seq, reply } => {
+                let res = (|| -> Result<(bool, u64, u64), HardwoodError> {
+                    let rf = seq_to_js_safe(tx.reads_from()?)?;
+                    let tx_seq = tx.seq()?;
+                    let cseq = seq_to_js_safe(tx_seq)?;
+                    let held = seq != tx_seq && tx.holds(seq)?;
+                    Ok((held, rf, cseq))
+                })();
+                reply.send(res);
+            }
+        }
+    }
+    Err(WriteLoopErr::AbortRoot)
+}
+
+pub(super) struct ActorStartupInfo {
+    pub(super) canonical_dir: PathBuf,
+    pub(super) open_report: HardwoodOpenReport,
+    pub(super) was_fresh: bool,
+    pub(super) wake_shared: Arc<WakeShared>,
+    pub(super) registry: Arc<RwLock<SubDbRegistry>>,
+    pub(super) known_trimmed_through: Arc<Mutex<Option<Seq>>>,
+    pub(super) durability_sync_count: Arc<AtomicU64>,
+}
+
+/// Ensures that any exit from `run_actor_thread` (normal shutdown OR panic unwind) marks
+/// `closed = true` and `cmd_queue` closed and explicitly settles every queued `WaitDurableAsync`
+/// callback with `HardwoodError::Closed` so N-API `JsDeferred` promises never leak or hang forever.
+pub(super) struct ActorExitGuard {
+    pub(super) cmd_queue: Arc<Queue<ActorCmd>>,
+    pub(super) closed: Arc<AtomicBool>,
+    pub(super) shutdown_done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for ActorExitGuard {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        let drained = self.cmd_queue.close_and_drain();
+        for cmd in drained {
+            if let ActorCmd::WaitDurableAsync { cb, .. } = cmd {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    cb(Err(HardwoodError::Closed));
+                }));
+            }
+        }
+        let (mu, cv) = &*self.shutdown_done;
+        let mut done = mu.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        cv.notify_all();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_actor_thread(
+    dir: PathBuf,
+    read_only: bool,
+    feed_cap_segments: Option<u64>,
+    test_no_sync: bool,
+    cmd_queue: Arc<Queue<ActorCmd>>,
+    closed: Arc<AtomicBool>,
+    shutdown_done: Arc<(Mutex<bool>, Condvar)>,
+    epoch_gen: Arc<AtomicU64>,
+    startup_reply: ReplyTx<Result<ActorStartupInfo, StorageError>>,
+) {
+    let _exit_guard = ActorExitGuard { cmd_queue: Arc::clone(&cmd_queue), closed, shutdown_done };
+
+    // Check `read_only` empty/missing directory (following directory symlinks) before opening so
+    // `NO_DATABASE` is returned without creating any files (`api-decisions.md` §4 & `apack-contract.spec.ts`).
+    let data_existed = dir.join("data").exists();
+    if read_only {
+        match std::fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                startup_reply.send(Err(StorageError::NoDatabase(format!(
+                    "database directory '{}' does not exist",
+                    dir.display()
+                ))));
+                return;
+            }
+            Ok(_) => {
+                if let Ok(meta) = std::fs::metadata(&dir)
+                    && meta.is_dir()
+                {
+                    let has_data = std::fs::symlink_metadata(dir.join("data")).is_ok();
+                    let has_lmdb = std::fs::symlink_metadata(dir.join("data.mdb")).is_ok();
+                    if !has_data && !has_lmdb {
+                        startup_reply.send(Err(StorageError::NoDatabase(format!(
+                            "directory '{}' does not contain a database",
+                            dir.display()
+                        ))));
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let store = if read_only {
+        HardwoodStore::open_read_only(&dir)
+    } else {
+        let mut hw_options = hardwood::Options::default();
+        if let Some(cap) = feed_cap_segments {
+            hw_options = hw_options.feed_cap_segments(cap);
+        }
+        if test_no_sync {
+            hw_options = hw_options.test_no_sync();
+        }
+        HardwoodStore::open_with_mode_options_and_no_sync(&dir, OpenMode::OpenOrCreate, hw_options, test_no_sync)
+    };
+    let store = match store {
+        Ok(s) => s,
+        Err(err) => {
+            startup_reply.send(Err(StorageError::from(err)));
+            return;
+        }
+    };
+    let info = ActorStartupInfo {
+        canonical_dir: store.dir().to_path_buf(),
+        open_report: store.open_report(),
+        was_fresh: !data_existed,
+        wake_shared: store.wake_shared_handle(),
+        registry: Arc::clone(store.registry()),
+        known_trimmed_through: store.known_trimmed_through_handle(),
+        durability_sync_count: store.durability_sync_count_handle(),
+    };
+    startup_reply.send(Ok(info));
+
+    while let Some(cmd) = cmd_queue.recv() {
+        match cmd {
+            ActorCmd::BeginRead { kept, ro_queue, reply } => {
+                let trimmed = store.known_trimmed_through();
+                let registry = store.registry();
+                let mut reply_slot = Some(reply);
+                let mut end_reply_slot: Option<ReplyTx<Result<(), StorageError>>> = None;
+                crate::op_counts::record_snapshot();
+                let run_body = |snap: &mut Snap<'_>| -> Result<(), HardwoodError> {
+                    let snap_seq = snap.seq()?;
+                    let txnid = seq_to_js_safe(snap_seq)?;
+                    if let Some(r) = reply_slot.take() {
+                        r.send(Ok(txnid));
+                    }
+                    end_reply_slot = run_ro_loop(snap, registry, snap_seq, trimmed, &ro_queue);
+                    crate::op_counts::record_pages_read_with(|| snap.pages_read());
+                    Ok(())
+                };
+                let res = if kept { store.read_kept(run_body) } else { store.read(run_body) };
+                match res {
+                    Ok(((), _seq)) => {
+                        if let Some(er) = end_reply_slot.take() {
+                            er.send(Ok(()));
+                        }
+                    }
+                    Err(err) => {
+                        if matches!(err, HardwoodError::SnapshotExpired(_)) {
+                            epoch_gen.fetch_add(1, Ordering::Release);
+                        }
+                        let se = StorageError::from(err);
+                        if let Some(r) = reply_slot.take() {
+                            r.send(Err(se));
+                        } else if let Some(er) = end_reply_slot.take() {
+                            er.send(Err(se));
+                        }
+                    }
+                }
+            }
+            ActorCmd::BeginWrite { unit_queue, reply } => {
+                if read_only {
+                    reply.send(Err(StorageError::ReadOnly));
+                    continue;
+                }
+                let trimmed = store.known_trimmed_through();
+                let registry = store.registry();
+                let mut overlay = WriteSubDbOverlay::new();
+                let mut start_reply = Some(reply);
+                let mut commit_reply_slot: Option<ReplyTx<Result<CommitReceipt, StorageError>>> = None;
+
+                let write_res = store.write(|tx| {
+                    let base = tx.reads_from()?;
+                    let reads_from = seq_to_js_safe(base)?;
+                    let next = tx_commit_seq(tx)?;
+                    let commit_seq = seq_to_js_safe(next)?;
+                    if let Some(r) = start_reply.take() {
+                        r.send(Ok(WriteStartInfo { reads_from, commit_seq: Some(commit_seq) }));
+                    }
+                    match run_write_loop(tx, registry, &mut overlay, commit_seq, trimmed, 0, &unit_queue)? {
+                        WriteLoopExit::CommitRoot(cr) => {
+                            commit_reply_slot = Some(cr);
+                            Ok(())
+                        }
+                        WriteLoopExit::CommitSavepoint(sp) => {
+                            sp.send(Err(StorageError::SavepointMismatch { expected: 1, actual: 0 }));
+                            Err(WriteLoopErr::AbortRoot)
+                        }
+                    }
+                });
+
+                match write_res {
+                    Ok(((), commit)) => {
+                        if !overlay.is_empty() {
+                            registry.write().unwrap_or_else(|e| e.into_inner()).commit_overlay(overlay);
+                        }
+                        if let Some(cr) = commit_reply_slot.take() {
+                            match seq_to_js_safe(commit.seq) {
+                                Ok(txnid) => cr.send(Ok(CommitReceipt { txnid })),
+                                Err(err) => cr.send(Err(StorageError::from(err))),
+                            }
+                        }
+                    }
+                    Err(WriteLoopErr::AbortRoot) => {
+                        if let Some(cr) = commit_reply_slot.take() {
+                            cr.send(Err(StorageError::Closed));
+                        }
+                    }
+                    Err(WriteLoopErr::AbortSavepoint(sp)) => {
+                        sp.send(Err(StorageError::SavepointMismatch { expected: 1, actual: 0 }));
+                    }
+                    Err(WriteLoopErr::Hardwood(err)) => {
+                        let se = StorageError::from(err);
+                        if let Some(sr) = start_reply.take() {
+                            sr.send(Err(se));
+                        } else if let Some(cr) = commit_reply_slot.take() {
+                            cr.send(Err(se));
+                        }
+                    }
+                }
+            }
+            ActorCmd::BeginLazyUnit { unit_queue, reply } => {
+                if read_only {
+                    reply.send(Err(StorageError::ReadOnly));
+                    continue;
+                }
+                let trimmed = store.known_trimmed_through();
+                run_lazy_unit_loop(&store, trimmed, &unit_queue, reply);
+            }
+            ActorCmd::Committed { reply } => {
+                reply.send(store.committed());
+            }
+            ActorCmd::Durable { seq, reply } => {
+                reply.send(store.durable(seq));
+            }
+            ActorCmd::WaitDurableAsync { seq, cb } => {
+                store.wait_durable_async(seq, cb);
+            }
+            ActorCmd::SyncCommitted { reply } => {
+                if read_only {
+                    reply.send(Err(StorageError::ReadOnly));
+                    continue;
+                }
+                let res = store.committed().and_then(|seq| store.wait_durable_strict(seq)).map_err(StorageError::from);
+                reply.send(res);
+            }
+            ActorCmd::SyncSeq { seq, reply } => {
+                if read_only {
+                    reply.send(Err(StorageError::ReadOnly));
+                    continue;
+                }
+                let res = store.wait_durable_strict(seq).map_err(StorageError::from);
+                reply.send(res);
+            }
+            ActorCmd::HasUnsynced { reply } => {
+                if read_only {
+                    reply.send(Ok(false));
+                    continue;
+                }
+                let res = store
+                    .committed()
+                    .and_then(|seq| store.durable(seq))
+                    .map(|d| d == Durability::NotYet)
+                    .map_err(StorageError::from);
+                reply.send(res);
+            }
+            ActorCmd::ReplaceWithDir { source_dir, validate, reply } => {
+                if read_only {
+                    reply.send(Err(HardwoodError::ReadOnly));
+                    continue;
+                }
+                let res = match validate {
+                    Some(v) => store.replace_with_dir_validated(&source_dir, &[], v),
+                    None => store.replace_with_dir(&source_dir, &[]),
+                };
+                reply.send(res);
+            }
+            ActorCmd::ClearWithMeta { preserve_trees, preserve_meta_keys, reply } => {
+                if read_only {
+                    reply.send(Err(HardwoodError::ReadOnly));
+                    continue;
+                }
+                let pt_refs: Vec<&[u8]> = preserve_trees.iter().map(Vec::as_slice).collect();
+                let pm_refs: Vec<&[u8]> = preserve_meta_keys.iter().map(Vec::as_slice).collect();
+                reply.send(store.clear_with_meta(&pt_refs, &pm_refs, &[]));
+            }
+            ActorCmd::ResetAll { reply } => {
+                if read_only {
+                    reply.send(Err(HardwoodError::ReadOnly));
+                    continue;
+                }
+                reply.send(store.reset(&[]));
+            }
+            ActorCmd::BackupTo { target_dir, reply } => {
+                reply.send(store.backup_to(&target_dir, &[]));
+            }
+            ActorCmd::ReplacedElsewhere { reply } => {
+                reply.send(store.replaced_elsewhere());
+            }
+            ActorCmd::AdoptReplacement { epoch, reply } => {
+                reply.send(store.adopt_replacement(epoch));
+            }
+            ActorCmd::ChangedSince { types, position, limit, reply } => {
+                let refs: Vec<&str> = types.iter().map(String::as_str).collect();
+                reply.send(store.changed_since(&refs, &position, limit));
+            }
+            ActorCmd::ReadCursor { name, reply } => {
+                let res = store.read(|snap| read_cursor_snap(snap, &name)).map(|(val, _)| val);
+                reply.send(res);
+            }
+            ActorCmd::ResetCursorStandalone { name, reply } => {
+                if read_only {
+                    reply.send(Err(HardwoodError::ReadOnly));
+                    continue;
+                }
+                let res = store.write(|tx| reset_cursor_tx(tx, &name)).map(|(val, _)| val);
+                reply.send(res);
+            }
+            ActorCmd::PruneUnretainedFeedMaint { unpinned_max_rows, reply } => {
+                if read_only {
+                    reply.send(Ok(None));
+                    continue;
+                }
+                reply.send(store.prune_unretained_feed_maint(unpinned_max_rows));
+            }
+            ActorCmd::OnFoundElsewhere { listener, reply } => {
+                reply.send(store.on_found_elsewhere(listener));
+            }
+            ActorCmd::ChangedElsewhere { reply } => {
+                reply.send(store.changed_elsewhere());
+            }
+            ActorCmd::PollExternalChanges { reply } => {
+                reply.send(store.poll_external_changes());
+            }
+            ActorCmd::Changes { after, reply } => {
+                reply.send(store.changes(after));
+            }
+            ActorCmd::RefreshReadOnly { reply } => {
+                let res = store.refresh_read_only();
+                if res.is_ok() {
+                    epoch_gen.fetch_add(1, Ordering::Release);
+                }
+                reply.send(res);
+            }
+            ActorCmd::Shutdown { reply } => {
+                store.close();
+                reply.send(());
+                return;
+            }
+        }
+    }
+    store.close();
+}
+
+pub(super) struct HardwoodActorHandle {
+    pub(super) cmd_queue: Arc<Queue<ActorCmd>>,
+    pub(super) thread: Mutex<Option<JoinHandle<()>>>,
+    pub(super) shutdown_done: Arc<(Mutex<bool>, Condvar)>,
+    pub(super) wake_shared: Arc<WakeShared>,
+    pub(super) registry: Arc<RwLock<SubDbRegistry>>,
+    pub(super) known_trimmed_through: Arc<Mutex<Option<Seq>>>,
+    pub(super) durability_sync_count: Arc<AtomicU64>,
+    pub(super) canonical_dir: PathBuf,
+    pub(super) open_report: HardwoodOpenReport,
+    pub(super) was_fresh: bool,
+    pub(super) read_only: bool,
+    pub(super) feed_cap_segments: Option<u64>,
+    pub(super) test_no_sync: bool,
+    pub(super) owner_thread: std::thread::ThreadId,
+    pub(super) lock_scope: LockScopeId,
+    pub(super) closed: Arc<AtomicBool>,
+    pub(super) epoch_gen: Arc<AtomicU64>,
+}
+
+impl HardwoodActorHandle {
+    pub(super) fn is_actor_alive(&self) -> bool {
+        self.thread.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|h| !h.is_finished())
+    }
+
+    pub(super) fn shutdown(&self, timeout: Option<Duration>) {
+        self.closed.store(true, Ordering::Release);
+        evict_thread_reader(self.lock_scope);
+        end_active_actor_read_for_shutdown(self.lock_scope);
+        end_active_actor_write_for_shutdown(self.lock_scope);
+        let (tx, _rx) = oneshot();
+        // Atomically enqueue `Shutdown` AND close `cmd_queue` under the same mutex so no
+        // `WaitDurableAsync` can ever be queued behind `Shutdown`.
+        let _ = self.cmd_queue.send_and_close(ActorCmd::Shutdown { reply: tx });
+
+        // Wait on `shutdown_done` (signaled by `ActorExitGuard::drop` strictly AFTER `HardwoodStore`
+        // has dropped on the actor thread, even across panics or a prior timed-out close).
+        let (mu, cv) = &*self.shutdown_done;
+        let mut done = mu.lock().unwrap_or_else(|e| e.into_inner());
+        let finished = match timeout {
+            None => {
+                while !*done {
+                    done = cv.wait(done).unwrap_or_else(|e| e.into_inner());
+                }
+                true
+            }
+            Some(budget) => {
+                let deadline = std::time::Instant::now() + budget;
+                while !*done {
+                    let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                        break;
+                    };
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (next, res) = cv.wait_timeout(done, rem).unwrap_or_else(|e| e.into_inner());
+                    done = next;
+                    if res.timed_out() {
+                        break;
+                    }
+                }
+                *done
+            }
+        };
+        drop(done);
+        if finished && let Some(join) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for HardwoodActorHandle {
+    fn drop(&mut self) {
+        self.shutdown(None);
+    }
+}

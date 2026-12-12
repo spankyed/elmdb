@@ -1,0 +1,458 @@
+use super::*;
+
+impl Database {
+    /// Reads bounded entity deltas from `TREE_FEED` (`api-decisions.md` §14).
+    ///
+    /// Inside an active unit, strictly bounds the scan at `<= BE(read_seq)` and never calls
+    /// `Db::changes()`.
+    pub fn changed_since(&self, types: &[&str], position: &ChangedPosition, limit: usize) -> Result<ChangedEntities> {
+        let _eng = self.enter_op()?;
+        if self.has_active_txn() {
+            let read_seq = ACTIVE_TXNS.with(|m| {
+                m.borrow()
+                    .get(&self.id)
+                    .map(|s| s.read_seq)
+                    .ok_or_else(|| ElmdbError::new(ErrorCode::Internal, "expected active transaction"))
+            })?;
+            return self.with_active_ctx(|ctx| {
+                ctx.txn()
+                    .changed_since_in_tx(types, position, u64_to_seq(read_seq), limit)
+                    .map_err(|e| ElmdbError::from(StorageError::from(e)))
+            });
+        }
+        self.forbid_same_path_other_handle_read("changedSince")?;
+        retry_on_snapshot_expired(|| {
+            self.store.changed_since(types, position, limit).map_err(|e| ElmdbError::from(StorageError::from(e)))
+        })
+    }
+
+    /// Reads projection cursor `name` (RYOW inside an active unit, snapshot read outside).
+    pub fn read_cursor(&self, name: &str) -> Result<Option<StoredCursorValue>> {
+        let _eng = self.enter_op()?;
+        if self.has_active_txn() {
+            return self.with_active_ctx(|ctx| {
+                ctx.txn().read_cursor_in_tx(name).map_err(|e| ElmdbError::from(StorageError::from(e)))
+            });
+        }
+        self.forbid_same_path_other_handle_read("cursor")?;
+        retry_on_snapshot_expired(|| self.store.read_cursor(name).map_err(|e| ElmdbError::from(StorageError::from(e))))
+    }
+
+    /// Advances (or creates) projection cursor `name` inside an active unit with `(native_pin, rev)` CAS.
+    pub fn advance_cursor(
+        &self,
+        name: &str,
+        expected: Option<&StoredCursorValue>,
+        spec: &CursorAdvanceSpec,
+    ) -> Result<StoredCursorValue> {
+        let _eng = self.enter_op()?;
+        self.forbid_inside_read_scope("advanceCursor")?;
+        self.require_writable()?;
+        if !self.has_active_txn() {
+            return Err(ElmdbError::new(
+                ErrorCode::InvalidArgument,
+                "advanceCursor() must be called inside an active transact() unit",
+            ));
+        }
+        let stored = self.with_active_ctx_mut(|ctx| {
+            ctx.ensure_write_ready()?;
+            let stored = ctx
+                .txn_mut_clean()
+                .advance_cursor_in_tx(name, expected, spec)
+                .map_err(|e| ElmdbError::from(StorageError::from(e)))?;
+            ctx.mark_dirty();
+            Ok(stored)
+        })?;
+        ACTIVE_TXNS.with(|m| {
+            if let Some(slot) = m.borrow_mut().get_mut(&self.id) {
+                slot.cursors_touched = true;
+            }
+        });
+        Ok(stored)
+    }
+
+    /// Resets (removes) projection cursor `name` (participating in savepoints inside an active unit,
+    /// or committing standalone outside a unit).
+    pub fn reset_cursor(&self, name: &str) -> Result<bool> {
+        let _eng = self.enter_op()?;
+        self.forbid_inside_read_scope("resetCursor")?;
+        self.require_writable()?;
+        if self.has_active_txn() {
+            let existed = self.with_active_ctx_mut(|ctx| {
+                ctx.ensure_write_ready()?;
+                let existed = ctx
+                    .txn_mut_clean()
+                    .reset_cursor_in_tx(name)
+                    .map_err(|e| ElmdbError::from(StorageError::from(e)))?;
+                if existed {
+                    ctx.mark_dirty();
+                }
+                Ok(existed)
+            })?;
+            if existed {
+                ACTIVE_TXNS.with(|m| {
+                    if let Some(slot) = m.borrow_mut().get_mut(&self.id) {
+                        slot.cursors_touched = true;
+                    }
+                });
+            }
+            return Ok(existed);
+        }
+        self.store.reset_cursor_standalone(name).map_err(|e| ElmdbError::from(StorageError::from(e)))
+    }
+
+    /// Subscribes a listener invoked when another process commits to this database (even with zero
+    /// live watches registered; `api-decisions.md` §15).
+    pub fn on_found_elsewhere(&self, listener: ExternalChangeListener) -> Result<u64> {
+        let _eng = self.enter_op()?;
+        self.forbid_inside_txn("onFoundElsewhere")?;
+        self.store.on_found_elsewhere(listener).map_err(|e| ElmdbError::from(StorageError::from(e)))
+    }
+
+    /// Unsubscribes a listener previously registered via [`Self::on_found_elsewhere`].
+    pub fn off_found_elsewhere(&self, id: u64) -> bool {
+        self.store.off_found_elsewhere(id)
+    }
+
+    /// Polls for commits authored by other processes since the previous check, refreshing active
+    /// watches when external changes are observed (`api-decisions.md` §15).
+    pub fn changed_elsewhere(&self) -> Result<bool> {
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("changedElsewhere")?;
+        let found = retry_on_snapshot_expired(|| {
+            self.store.changed_elsewhere().map_err(|e| ElmdbError::from(StorageError::from(e)))
+        })?;
+        if found {
+            retry_on_snapshot_expired(|| self.hub.catch_up_cross_process(&eng, self.watch_clock_ms()))?;
+        }
+        Ok(found)
+    }
+
+    /// Runs a strictly-synchronous read-only callback inside ONE zero-hop tracked snapshot
+    /// (`hardwood::Db::read_tracked`) on the owner thread and records its exact read ranges under
+    /// `watch_id` for O(1) commit-delta filtering via [`Self::tracked_watch_changed`].
+    ///
+    /// Returns `(value, read_seq)` where `read_seq` is the exact `hardwood::Seq` of the snapshot.
+    /// Rejects invocations nested inside an active write transaction or outer `read_scoped`.
+    pub fn read_tracked_watch<R>(
+        &self,
+        watch_id: u64,
+        mut f: impl FnMut(&ReadView<'_, '_>) -> Result<R>,
+    ) -> Result<(R, u64)> {
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("readTrackedWatch")?;
+        self.forbid_inside_read_scope("readTrackedWatch")?;
+        let _read_scope = ReadScopeGuard::enter(self.id);
+        self.forbid_same_path_other_handle_read("read")?;
+        let ((value, publish_schema), snap_seq, ranges) = retry_on_snapshot_expired(|| {
+            self.store.with_read_tracked(|ro| {
+                let (schema, needs_publish) = eng.resolve_schema_for_tracked_txn(ro)?;
+                let view = ReadView { db: self, eng: &eng, txn: ReadViewTxn::Direct(ro), schema: &schema };
+                let value = f(&view)?;
+                let to_publish = needs_publish.then_some(schema);
+                Ok((value, to_publish))
+            })
+        })?;
+        if let Some(schema) = publish_schema {
+            eng.publish_schema_monotonic(schema);
+        }
+        {
+            let mut watches = self.tracked_watches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            watches.insert(watch_id, TrackedWatchEntry { last_seq: snap_seq, ranges });
+        }
+        Ok((value, seq_to_u64(snap_seq)))
+    }
+
+    /// Returns `true` iff any key or catalog range observed during the last
+    /// [`Self::read_tracked_watch`] run for `watch_id` may have changed since that snapshot.
+    ///
+    /// - Refuses calls inside an active `transact()` or `read_scoped()` (preventing actor
+    ///   self-deadlock and duplicate TLS handles).
+    /// - On `read_only` handles or watches without tracked ranges (`ranges == None`, e.g. after
+    ///   replacement or foreign-thread capture), fails strictly safe with `Ok(true)`.
+    /// - Journal fast path: checks hardwood's in-memory `Db::changes(last_seq)` (0 page reads) and
+    ///   advances `entry.last_seq` to the verified commit watermark when unchanged.
+    pub fn tracked_watch_changed(&self, watch_id: u64) -> Result<bool> {
+        let _eng = self.enter_op()?;
+        self.forbid_inside_txn("trackedWatchChanged")?;
+        self.forbid_inside_read_scope("trackedWatchChanged")?;
+        if self.read_only {
+            return Ok(true);
+        }
+        let snapshot = {
+            let watches = self.tracked_watches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            watches.get(&watch_id).map(|e| (e.last_seq, e.ranges.clone()))
+        };
+        let Some((last_seq, Some(ranges))) = snapshot else {
+            return Ok(true);
+        };
+        let (changed, checked_through) =
+            retry_on_snapshot_expired(|| self.store.ranges_changed_since(&ranges, last_seq).map_err(ElmdbError::from))?;
+        if !changed {
+            let mut watches = self.tracked_watches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = watches.get_mut(&watch_id)
+                && entry.last_seq == last_seq
+                && entry.ranges.is_some()
+            {
+                entry.last_seq = checked_through;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Removes the tracked watch read-set entry for `watch_id`, returning `true` if it existed.
+    pub fn unregister_tracked_watch(&self, watch_id: u64) -> bool {
+        let mut watches = self.tracked_watches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        watches.remove(&watch_id).is_some()
+    }
+
+    // -----------------------------------------------------------------------
+    // Sans-I/O Live Query & Watch Hub Methods (Single-Snapshot Atomic)
+    // -----------------------------------------------------------------------
+
+    pub fn register_query_watch(
+        &self,
+        spec: &QuerySpec,
+        policy: WatchPolicy,
+        now_ms: u64,
+    ) -> Result<(WatchId, QueryAnswer)> {
+        let canonical = CanonicalQuerySpec::from_json_spec(spec.clone());
+        let (wid, ans) = self.register_query_watch_canonical(&canonical, policy, now_ms)?;
+        Ok((wid, ans.into_json()))
+    }
+
+    pub fn register_query_watch_canonical(
+        &self,
+        spec: &CanonicalQuerySpec,
+        policy: WatchPolicy,
+        now_ms: u64,
+    ) -> Result<(WatchId, CanonicalQueryAnswer)> {
+        self.observe_watch_clock(now_ms);
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("registerWatch")?;
+        let dbs = eng.dbs();
+        let (wid, ans) = retry_on_snapshot_expired(|| {
+            self.hub.register_query_watch_in_snapshot(
+                &eng,
+                &self.query_engine,
+                ExecBudgets::default(),
+                policy,
+                now_ms,
+                1,
+                |ro, schema, exec, notes| {
+                    let plan = compile_query_spec_canonical(schema, spec, |ext_id| {
+                        let found = lookup_ext_id_in_txn(ro, &dbs, ext_id)?;
+                        match found {
+                            Some(key) => notes.resolved_ext_ids.push(key),
+                            None => notes.unresolved_ext_id = true,
+                        }
+                        Ok(found)
+                    })?;
+                    let out = exec(&plan)?;
+                    let explain = spec.spec.explain.then_some(&out.explain);
+                    let resolved_ext_ids = &out.resolved_ext_ids;
+                    let ans = materialize_query_answer_canonical(
+                        schema,
+                        &plan,
+                        out.result,
+                        explain,
+                        out.next_cursor.as_ref(),
+                        |ek| {
+                            if let Some(ext_id) = resolved_ext_ids.get(&ek) {
+                                return Ok(Some(ext_id.clone()));
+                            }
+                            lookup_key_ext_id_in_txn(ro, &dbs, ek)
+                        },
+                    )?;
+                    let h = ans.watch_hash_128();
+                    Ok((ans, Some(h)))
+                },
+            )
+        })?;
+        self.watch_specs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(wid, StoredWatchSpec { spec: Arc::new(spec.clone()), last_cost_ms: 1 });
+        Ok((wid, ans))
+    }
+
+    pub fn rerun_query_watch(
+        &self,
+        watch_id: WatchId,
+        spec: &QuerySpec,
+        now_ms: u64,
+        cost_ms: u64,
+    ) -> Result<(QueryAnswer, bool)> {
+        let canonical = CanonicalQuerySpec::from_json_spec(spec.clone());
+        let (ans, changed) = self.rerun_query_watch_canonical(watch_id, &canonical, now_ms, cost_ms)?;
+        Ok((ans.into_json(), changed))
+    }
+
+    pub fn rerun_query_watch_canonical(
+        &self,
+        watch_id: WatchId,
+        spec: &CanonicalQuerySpec,
+        now_ms: u64,
+        cost_ms: u64,
+    ) -> Result<(CanonicalQueryAnswer, bool)> {
+        self.observe_watch_clock(now_ms);
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("rerunWatch")?;
+        let dbs = eng.dbs();
+        retry_on_snapshot_expired(|| {
+            self.hub.rerun_query_watch_in_snapshot(
+                watch_id,
+                &eng,
+                &self.query_engine,
+                ExecBudgets::default(),
+                now_ms,
+                cost_ms,
+                |ro, schema, exec, notes| {
+                    let plan = compile_query_spec_canonical(schema, spec, |ext_id| {
+                        let found = lookup_ext_id_in_txn(ro, &dbs, ext_id)?;
+                        match found {
+                            Some(key) => notes.resolved_ext_ids.push(key),
+                            None => notes.unresolved_ext_id = true,
+                        }
+                        Ok(found)
+                    })?;
+                    let out = exec(&plan)?;
+                    let explain = spec.spec.explain.then_some(&out.explain);
+                    let resolved_ext_ids = &out.resolved_ext_ids;
+                    let ans = materialize_query_answer_canonical(
+                        schema,
+                        &plan,
+                        out.result,
+                        explain,
+                        out.next_cursor.as_ref(),
+                        |ek| {
+                            if let Some(ext_id) = resolved_ext_ids.get(&ek) {
+                                return Ok(Some(ext_id.clone()));
+                            }
+                            lookup_key_ext_id_in_txn(ro, &dbs, ek)
+                        },
+                    )?;
+                    let h = ans.watch_hash_128();
+                    Ok((ans, Some(h)))
+                },
+            )
+        })
+    }
+
+    /// Reruns a registered watch using its stored [`CanonicalQuerySpec`] (zero re-parsing!).
+    pub fn rerun_registered_watch(
+        &self,
+        watch_id: WatchId,
+        now_ms: u64,
+        cost_ms: u64,
+    ) -> Result<(CanonicalQueryAnswer, bool)> {
+        let spec = self
+            .watch_specs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&watch_id)
+            .map(|entry| Arc::clone(&entry.spec))
+            .ok_or_else(|| ElmdbError::new(ErrorCode::InvalidArgument, format!("unknown watch id {}", watch_id.0)))?;
+        let res = self.rerun_query_watch_canonical(watch_id, &spec, now_ms, cost_ms)?;
+        if let Some(entry) =
+            self.watch_specs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(&watch_id)
+        {
+            entry.last_cost_ms = cost_ms.max(1);
+        }
+        Ok(res)
+    }
+
+    /// Single-crossing watch drain: claims the next due watch and executes its stored
+    /// [`CanonicalQuerySpec`] in one call, returning `NeedsOwnerFilter` without claiming if
+    /// `expected_watch_count` does not match the database's registered watch count (shared DB).
+    pub fn drain_due_watch(
+        &self,
+        now_ms: u64,
+        elapsed_turn_ms: u64,
+        expected_watch_count: Option<usize>,
+    ) -> DrainDueWatch {
+        if self.lifecycle.closed.load(Ordering::SeqCst) {
+            return DrainDueWatch::Idle { next_wake_delay_ms: None, settled: true };
+        }
+        if let Some(expected) = expected_watch_count {
+            let actual = self.watch_specs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
+            if actual != expected {
+                return DrainDueWatch::NeedsOwnerFilter;
+            }
+        }
+        let nd = self.next_due_watch(now_ms, elapsed_turn_ms);
+        let Some(wid) = nd.watch_id else {
+            return DrainDueWatch::Idle { next_wake_delay_ms: nd.next_wake_delay_ms, settled: nd.settled };
+        };
+        let stored_opt = self
+            .watch_specs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&wid)
+            .map(|entry| (Arc::clone(&entry.spec), entry.last_cost_ms));
+        let Some((spec, prev_cost_ms)) = stored_opt else {
+            let _ = self.abort_watch_run(wid, true, now_ms);
+            return DrainDueWatch::NeedsOwnerFilter;
+        };
+        let started = std::time::Instant::now();
+        match self.rerun_query_watch_canonical(wid, &spec, now_ms, prev_cost_ms.max(1)) {
+            Ok((answer, changed)) => {
+                let cost_ms = (started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64).max(1);
+                if let Some(entry) =
+                    self.watch_specs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(&wid)
+                {
+                    entry.last_cost_ms = cost_ms;
+                }
+                DrainDueWatch::Ran { watch_id: wid, answer, changed, cost_ms }
+            }
+            Err(error) => DrainDueWatch::WatchError { watch_id: wid, error },
+        }
+    }
+
+    pub fn unregister_watch(&self, id: WatchId) -> bool {
+        self.watch_specs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
+        self.hub.unregister_watch(id)
+    }
+
+    pub fn catch_up_cross_process(&self, now_ms: u64) -> Result<Vec<WatchId>> {
+        self.observe_watch_clock(now_ms);
+        let eng = self.enter_op()?;
+        self.forbid_inside_txn("catchUpCrossProcess")?;
+        retry_on_snapshot_expired(|| self.hub.catch_up_cross_process(&eng, now_ms))
+    }
+
+    pub fn tick_watches(&self, now_ms: u64) -> TickResult {
+        self.observe_watch_clock(now_ms);
+        self.hub.tick(now_ms)
+    }
+
+    pub fn next_due_watch(&self, now_ms: u64, elapsed_turn_ms: u64) -> NextDue {
+        self.observe_watch_clock(now_ms);
+        self.hub.next_due(now_ms, elapsed_turn_ms)
+    }
+
+    pub fn begin_watch_run(&self, id: WatchId) -> bool {
+        self.hub.begin_run(id)
+    }
+
+    pub fn abort_watch_run(&self, id: WatchId, requeue_dirty: bool, now_ms: u64) -> bool {
+        self.observe_watch_clock(now_ms);
+        self.hub.abort_run(id, requeue_dirty, now_ms)
+    }
+
+    pub fn caught_up(&self, now_ms: u64, soon: bool) -> bool {
+        self.observe_watch_clock(now_ms);
+        self.hub.caught_up(now_ms, soon)
+    }
+
+    pub fn watches_settled(&self) -> bool {
+        self.hub.watches_settled()
+    }
+
+    pub fn stop_watches(&self) {
+        self.hub.stop_watches();
+        let mut watches = self.tracked_watches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        watches.clear();
+        self.watch_specs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
+}

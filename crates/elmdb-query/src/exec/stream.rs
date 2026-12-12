@@ -1,0 +1,533 @@
+use super::*;
+
+/// Pull-based batched physical stream operator (L1-resident 256-key batches with `demand` clamping).
+pub(super) struct TypeMergeLeg {
+    pub(super) type_id: TypeId,
+    pub(super) after: Option<EntityKey>,
+    pub(super) pending: Vec<EntityKey>,
+    pub(super) pending_pos: usize,
+    pub(super) done: bool,
+}
+
+pub(super) enum StreamOp {
+    Vec(VecStreamOp),
+    TypeScan {
+        type_id: TypeId,
+        include_trashed: bool,
+        after: Option<EntityKey>,
+        pending: Vec<EntityKey>,
+        pending_pos: usize,
+        done: bool,
+    },
+    TypesMerge {
+        legs: Vec<TypeMergeLeg>,
+        include_trashed: bool,
+        last_emitted: Option<EntityKey>,
+    },
+    OrderIndex {
+        cursor: Box<order::OrderIndexChunkCursor>,
+        tmp: Vec<(EntityKey, Option<String>)>,
+    },
+    AllEntities {
+        include_trashed: bool,
+        after_key: Option<EntityKey>,
+        done: bool,
+    },
+    ValueIndex {
+        db: SubDbHandle,
+        cursor: Box<ValueIndexChunkCursor>,
+        tmp: Vec<(EntityKey, Option<String>)>,
+        /// True when the backing `Value` index stores covering `INCLUDE` payloads (`!include.is_empty()`).
+        is_covering: bool,
+        /// Optional `(field_id, column_index, decode_hint)` for the order field when this stream
+        /// directly drives an `OrderSlice`, so `compute_next_cursor` decodes the boundary value
+        /// from the index key with zero primary-row reads without risking cross-field mismatch.
+        order_col: Option<(FieldId, usize, ValueDecodeHint)>,
+    },
+    Filter {
+        input: Box<StreamOp>,
+        expr: FilterExpr,
+        include_trashed: bool,
+        in_batch: Box<KeyBatch>,
+        in_pos: usize,
+    },
+    Distinct {
+        input: Box<StreamOp>,
+        seen: FxHashSet<EntityKey>,
+        in_batch: Box<KeyBatch>,
+        in_pos: usize,
+    },
+    Limit {
+        input: Box<StreamOp>,
+        remaining: u64,
+    },
+}
+
+impl StreamOp {
+    pub(super) fn from_vec(items: Vec<(EntityKey, f64)>) -> Self {
+        Self::Vec(VecStreamOp::new(items))
+    }
+
+    pub(super) fn empty() -> Self {
+        Self::from_vec(Vec::new())
+    }
+
+    pub(super) fn with_limit(self, limit: Option<u64>) -> Self {
+        match limit {
+            Some(remaining) => Self::Limit { input: Box::new(self), remaining },
+            None => self,
+        }
+    }
+
+    pub(super) fn next_batch<R: KvRead>(
+        &mut self,
+        ctx: &mut ExecCtx<'_, R>,
+        demand: u16,
+        out: &mut KeyBatch,
+    ) -> Result<bool> {
+        ctx.check_cancel()?;
+        out.clear();
+        let cap = (demand as usize).clamp(1, BATCH_SIZE);
+        match self {
+            Self::Vec(v) => v.next_batch(ctx, demand, out),
+            Self::TypeScan { type_id, include_trashed, after, pending, pending_pos, done } => {
+                while (out.len as usize) < cap {
+                    if *pending_pos < pending.len() {
+                        let ek = pending[*pending_pos];
+                        *pending_pos += 1;
+                        ctx.check_cancel()?;
+                        if ctx.force_unoptimized && !*include_trashed {
+                            let Some((_, is_trashed)) = ctx.read_header_meta(ek)? else {
+                                continue;
+                            };
+                            if is_trashed {
+                                continue;
+                            }
+                        }
+                        out.push(ek, 0.0);
+                        continue;
+                    }
+                    if *done {
+                        break;
+                    }
+                    ctx.check_cancel()?;
+                    let keys = if *include_trashed || ctx.force_unoptimized {
+                        scan_type_keys_in_range(ctx.txn, &ctx.dbs, *type_id, *after, None, cap)?
+                    } else {
+                        scan_live_type_keys_in_range(ctx.txn, &ctx.dbs, *type_id, *after, None, cap)?
+                    };
+                    if keys.is_empty() {
+                        *done = true;
+                        break;
+                    }
+                    // mutant-skip: replace < with > in StreamOp::next_batch
+                    // Short-circuit optimization: without it, the next call sees an empty scan and sets `*done = true` identically.
+                    if keys.len() < cap {
+                        *done = true;
+                    }
+                    *after = keys.last().copied();
+                    *pending = keys;
+                    *pending_pos = 0;
+                }
+                if out.is_empty() {
+                    Ok(false)
+                } else {
+                    ctx.explain.batches_pulled += 1;
+                    Ok(true)
+                }
+            }
+            Self::TypesMerge { legs, include_trashed, last_emitted } => {
+                while (out.len as usize) < cap {
+                    let mut best: Option<(usize, EntityKey)> = None;
+                    for (idx, leg) in legs.iter_mut().enumerate() {
+                        loop {
+                            while leg.pending_pos < leg.pending.len() {
+                                let ek = leg.pending[leg.pending_pos];
+                                if ctx.force_unoptimized && !*include_trashed {
+                                    ctx.check_cancel()?;
+                                    if !matches!(ctx.read_header_meta(ek)?, Some((_, false))) {
+                                        leg.pending_pos += 1;
+                                        continue;
+                                    }
+                                }
+                                break;
+                            }
+                            if leg.pending_pos < leg.pending.len() || leg.done {
+                                break;
+                            }
+                            ctx.check_cancel()?;
+                            let keys = if *include_trashed || ctx.force_unoptimized {
+                                scan_type_keys_in_range(ctx.txn, &ctx.dbs, leg.type_id, leg.after, None, cap)?
+                            } else {
+                                scan_live_type_keys_in_range(ctx.txn, &ctx.dbs, leg.type_id, leg.after, None, cap)?
+                            };
+                            if keys.is_empty() {
+                                leg.done = true;
+                                break;
+                            }
+                            // mutant-skip: replace < with > in StreamOp::next_batch
+                            // Short-circuit optimization: without it, the next call sees an empty scan and sets `leg.done = true` identically.
+                            if keys.len() < cap {
+                                leg.done = true;
+                            }
+                            leg.after = keys.last().copied();
+                            leg.pending = keys;
+                            leg.pending_pos = 0;
+                        }
+                        if leg.pending_pos < leg.pending.len() {
+                            let ek = leg.pending[leg.pending_pos];
+                            // mutant-skip: replace < with <= in StreamOp::next_batch
+                            // Equivalent: `type_ids` are deduplicated so distinct types never share an `EntityKey`.
+                            if best.is_none_or(|(_, b)| ek < b) {
+                                best = Some((idx, ek));
+                            }
+                        }
+                    }
+                    let Some((best_idx, ek)) = best else {
+                        break;
+                    };
+                    legs[best_idx].pending_pos += 1;
+                    if *last_emitted != Some(ek) {
+                        *last_emitted = Some(ek);
+                        out.push(ek, 0.0);
+                    }
+                }
+                if out.is_empty() {
+                    Ok(false)
+                } else {
+                    ctx.explain.batches_pulled += 1;
+                    Ok(true)
+                }
+            }
+            Self::OrderIndex { cursor, tmp } => {
+                tmp.clear();
+                let n = cursor.next_chunk(ctx.txn, &ctx.dbs, cap, tmp)?;
+                if n == 0 {
+                    return Ok(false);
+                }
+                for (ek, ext_id) in tmp.drain(..) {
+                    ctx.record_resolved_ext_id(ek, ext_id);
+                    out.push(ek, 0.0);
+                }
+                ctx.explain.batches_pulled += 1;
+                Ok(true)
+            }
+            Self::AllEntities { include_trashed, after_key, done } => {
+                if *done {
+                    return Ok(false);
+                }
+                let mut cur = ctx.txn.cursor(ctx.dbs.entities)?;
+                let mut step = match after_key {
+                    None => cur.first()?,
+                    Some(prev) => {
+                        let start = prev.0.checked_add(1);
+                        match start {
+                            Some(next_id) => cur.seek_ge(&EntityKey(next_id).to_ne_bytes())?,
+                            None => None,
+                        }
+                    }
+                };
+                while let Some((k, v)) = step {
+                    ctx.check_cancel()?;
+                    if k.len() == 8 {
+                        let ek = EntityKey::from_ne_bytes(k.as_ref().try_into().expect("8"));
+                        *after_key = Some(ek);
+                        let visible = if *include_trashed {
+                            true
+                        } else {
+                            let (hdr, _) = decode_row_header_ref(&v)?;
+                            !hdr.is_trashed()
+                        };
+                        if visible {
+                            out.push(ek, 0.0);
+                            if (out.len as usize) >= cap {
+                                ctx.explain.batches_pulled += 1;
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    step = cur.next()?;
+                }
+                *done = true;
+                if out.is_empty() {
+                    Ok(false)
+                } else {
+                    ctx.explain.batches_pulled += 1;
+                    Ok(true)
+                }
+            }
+            Self::ValueIndex { db, cursor, tmp, is_covering, order_col } => {
+                tmp.clear();
+                let n = if ctx.collect_ext_ids {
+                    cursor.next_keys_with_ext_ids(ctx.txn, *db, cap, *is_covering, tmp)?
+                } else {
+                    let mut ks = Vec::with_capacity(cap.min(BATCH_SIZE));
+                    let n = cursor.next_keys(ctx.txn, *db, cap, &mut ks)?;
+                    for ek in ks {
+                        tmp.push((ek, None));
+                    }
+                    n
+                };
+                if n == 0 {
+                    return Ok(false);
+                }
+                for (ek, ext_id) in tmp.drain(..) {
+                    ctx.record_resolved_ext_id(ek, ext_id);
+                    out.push(ek, 0.0);
+                }
+                if let Some((field_id, col_idx, hint)) = *order_col
+                    && let Some((last_ek, payload)) = cursor.last_entry()
+                    && let Some(val) = value::decode_compound_column(payload, col_idx, hint)?
+                {
+                    ctx.last_cursor_field_value = Some((last_ek, field_id, val));
+                }
+                ctx.explain.batches_pulled += 1;
+                Ok(true)
+            }
+            Self::Filter { input, expr, include_trashed, in_batch, in_pos } => {
+                // Scale initial upstream pull to downstream demand (`cap`) and double up to
+                // `BATCH_SIZE` only when refills are needed — avoids pulling 256 index keys to
+                // answer `LIMIT 10` on high-selectivity filters (`openLowestTen`).
+                let mut pull = cap.clamp(16, BATCH_SIZE) as u16;
+                while (out.len as usize) < cap {
+                    if *in_pos >= in_batch.len as usize {
+                        if !input.next_batch(ctx, pull, in_batch)? {
+                            break;
+                        }
+                        *in_pos = 0;
+                        pull = pull.saturating_mul(2).min(BATCH_SIZE as u16);
+                    }
+                    let ek = in_batch.keys[*in_pos];
+                    let sc = in_batch.scores[*in_pos];
+                    *in_pos += 1;
+                    ctx.check_cancel()?;
+                    if eval_predicate(ctx, ek, expr, *include_trashed)? {
+                        out.push(ek, sc);
+                    }
+                }
+                if out.is_empty() {
+                    Ok(false)
+                } else {
+                    ctx.explain.batches_pulled += 1;
+                    Ok(true)
+                }
+            }
+            Self::Distinct { input, seen, in_batch, in_pos } => {
+                while (out.len as usize) < cap {
+                    if *in_pos >= in_batch.len as usize {
+                        if !input.next_batch(ctx, BATCH_SIZE as u16, in_batch)? {
+                            break;
+                        }
+                        *in_pos = 0;
+                    }
+                    let ek = in_batch.keys[*in_pos];
+                    let sc = in_batch.scores[*in_pos];
+                    *in_pos += 1;
+                    if seen.insert(ek) {
+                        ctx.charge_heap(24)?;
+                        out.push(ek, sc);
+                    }
+                }
+                if out.is_empty() {
+                    Ok(false)
+                } else {
+                    ctx.explain.batches_pulled += 1;
+                    Ok(true)
+                }
+            }
+            Self::Limit { input, remaining } => {
+                if *remaining == 0 {
+                    return Ok(false);
+                }
+                let eff_demand = (cap as u64).min(*remaining) as u16;
+                if !input.next_batch(ctx, eff_demand, out)? {
+                    return Ok(false);
+                }
+                *remaining = remaining.saturating_sub(out.len as u64);
+                Ok(true)
+            }
+        }
+    }
+}
+
+pub(super) struct VecStreamOp {
+    items: Vec<(EntityKey, f64)>,
+    pos: usize,
+}
+
+impl VecStreamOp {
+    pub(super) fn new(items: Vec<(EntityKey, f64)>) -> Self {
+        Self { items, pos: 0 }
+    }
+
+    pub(super) fn next_batch<R: KvRead>(
+        &mut self,
+        ctx: &mut ExecCtx<'_, R>,
+        demand: u16,
+        out: &mut KeyBatch,
+    ) -> Result<bool> {
+        ctx.check_cancel()?;
+        out.clear();
+        let cap = (demand as usize).clamp(1, BATCH_SIZE);
+        while self.pos < self.items.len() && (out.len as usize) < cap {
+            let (k, s) = self.items[self.pos];
+            self.pos += 1;
+            out.push(k, s);
+        }
+        if out.is_empty() {
+            Ok(false)
+        } else {
+            ctx.explain.batches_pulled += 1;
+            Ok(true)
+        }
+    }
+}
+
+/// Returns whether the upstream query source explicitly opted into soft-trashed entities.
+/// `LiteralKeys` (`query.ids([...])`) defaults to `false` for graph/link/traversal visibility so
+/// `hops`, `shortestPath`, `hasLink`, `degrees`, `jaccard`, and `adamicAdar` never leak or
+/// traverse through soft-trashed entities unless the caller opted in via `include_trashed: true`.
+pub(super) fn source_includes_trashed(node: &LogicalNode) -> bool {
+    match node {
+        LogicalNode::Source(SourceSpec::Type { include_trashed, .. })
+        | LogicalNode::Source(SourceSpec::Types { include_trashed, .. })
+        | LogicalNode::Source(SourceSpec::AllEntities { include_trashed }) => *include_trashed,
+        LogicalNode::Source(SourceSpec::LiteralKeys(_)) => false,
+        LogicalNode::Filter { input, .. }
+        | LogicalNode::Score { input, .. }
+        | LogicalNode::Traverse { input, .. }
+        | LogicalNode::GraphAnalyze { input, .. }
+        | LogicalNode::Distinct { input }
+        | LogicalNode::OrderSlice { input, .. }
+        | LogicalNode::Terminal { input, .. } => source_includes_trashed(input),
+    }
+}
+
+pub(super) fn collect_all_keys<R: KvRead>(
+    ctx: &mut ExecCtx<'_, R>,
+    mut stream: StreamOp,
+    demand: u16,
+) -> Result<Vec<EntityKey>> {
+    let mut out = Vec::new();
+    let mut batch = Box::<KeyBatch>::default();
+    while stream.next_batch(ctx, demand, &mut batch)? {
+        ctx.charge_heap((batch.len as usize).saturating_mul(8))?;
+        out.extend_from_slice(&batch.keys[..batch.len as usize]);
+    }
+    Ok(out)
+}
+
+pub(super) fn collect_all_pairs<R: KvRead>(
+    ctx: &mut ExecCtx<'_, R>,
+    mut stream: StreamOp,
+    demand: u16,
+) -> Result<Vec<(EntityKey, f64)>> {
+    let mut batch = KeyBatch::default();
+    let mut out = Vec::new();
+    while stream.next_batch(ctx, demand, &mut batch)? {
+        ctx.charge_heap((batch.len as usize) * 16)?;
+        for i in 0..batch.len as usize {
+            out.push((batch.keys[i], batch.scores[i]));
+        }
+    }
+    Ok(out)
+}
+
+/// Evaluates any stream-producing `LogicalNode` into a pull-based `StreamOp` with optional
+/// `limit_hint` enabling Top-K, BMW, HNSW, reverse index order, and `demand=1` early stop pushdowns!
+pub(super) fn eval_stream<R: KvRead>(
+    ctx: &mut ExecCtx<'_, R>,
+    node: &LogicalNode,
+    limit_hint: Option<u64>,
+) -> Result<StreamOp> {
+    ctx.check_cancel()?;
+    match node {
+        LogicalNode::Source(src) => eval_source(ctx, src, limit_hint),
+        LogicalNode::Filter { input, expr } => eval_filter(ctx, input, expr, limit_hint),
+        LogicalNode::Score { input, spec } => eval_score(ctx, input, spec, limit_hint),
+        LogicalNode::Traverse { input, spec } => eval_traverse(ctx, input, spec),
+        LogicalNode::Distinct { input } => {
+            let stream = eval_stream(ctx, input, None)?;
+            let op = StreamOp::Distinct {
+                input: Box::new(stream),
+                seen: FxHashSet::default(),
+                in_batch: Box::default(),
+                in_pos: 0,
+            };
+            Ok(op.with_limit(limit_hint))
+        }
+        LogicalNode::OrderSlice { input, order, after, limit } => {
+            eval_order_slice(ctx, input, order, after.as_ref(), *limit)
+        }
+        LogicalNode::GraphAnalyze { .. } | LogicalNode::Terminal { .. } => {
+            Err(ElmdbError::new(ErrorCode::InvalidArgument, "unexpected terminal/graph node inside stream"))
+        }
+    }
+}
+
+pub(super) fn eval_source<R: KvRead>(
+    ctx: &mut ExecCtx<'_, R>,
+    src: &SourceSpec,
+    limit_hint: Option<u64>,
+) -> Result<StreamOp> {
+    if limit_hint == Some(0) {
+        return Ok(StreamOp::empty());
+    }
+    match src {
+        SourceSpec::Type { type_id, include_trashed } => {
+            ctx.recorder.record_type_scan(*type_id);
+            let op = StreamOp::TypeScan {
+                type_id: *type_id,
+                include_trashed: *include_trashed,
+                after: None,
+                pending: Vec::new(),
+                pending_pos: 0,
+                done: false,
+            };
+            Ok(op.with_limit(limit_hint))
+        }
+        SourceSpec::Types { type_ids, include_trashed } => {
+            let mut uniq_types: Vec<TypeId> = type_ids.clone();
+            uniq_types.sort_unstable();
+            uniq_types.dedup();
+            let mut legs = Vec::with_capacity(uniq_types.len());
+            for tid in uniq_types {
+                ctx.recorder.record_type_scan(tid);
+                legs.push(TypeMergeLeg { type_id: tid, after: None, pending: Vec::new(), pending_pos: 0, done: false });
+            }
+            let op = StreamOp::TypesMerge { legs, include_trashed: *include_trashed, last_emitted: None };
+            Ok(op.with_limit(limit_hint))
+        }
+        SourceSpec::AllEntities { include_trashed } => {
+            ctx.recorder.record_all_entities();
+            let op = StreamOp::AllEntities { include_trashed: *include_trashed, after_key: None, done: false };
+            Ok(op.with_limit(limit_hint))
+        }
+        SourceSpec::LiteralKeys(keys) => {
+            let cap = limit_hint.unwrap_or(u64::MAX).min(usize::MAX as u64) as usize;
+            let mut out = Vec::new();
+            let empty_mask = FieldMask::empty();
+            for &ek in keys {
+                ctx.check_cancel()?;
+                // Record existence dependency even when absent so creating/destroying `ek` invalidates watches!
+                ctx.recorder.record_point_entity(ek, &empty_mask);
+                let exists = if ctx.row_cache.contains_key(&ek) || ctx.raw_row_cache.contains_key(&ek) {
+                    true
+                } else if let Some(raw) = ctx.txn.get(ctx.dbs.entities, &ek.to_ne_bytes())? {
+                    ctx.cache_raw_row(ek, raw);
+                    true
+                } else {
+                    false
+                };
+                if exists {
+                    ctx.charge_heap(16)?;
+                    out.push((ek, 0.0));
+                    if out.len() >= cap {
+                        break;
+                    }
+                }
+            }
+            Ok(StreamOp::from_vec(out))
+        }
+    }
+}

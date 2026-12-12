@@ -1,0 +1,719 @@
+//! Atomic whole-database `replace_with`, `clear`, `reset`, and online `backup_to` on `hardwood` (`#219`).
+//!
+//! Uses `Tx::load()` (`TxLoading::put` + `seal()`) + `Tx::drop_tree()` + `Tx::plant()` inside a
+//! single fenced atomic commit, taking zero leases (`LEASES = 64` does not apply) so 80–100+ tree
+//! `apack` restores complete atomically in one commit while advancing `meta["replacement_epoch"]`
+//! and `meta["feed_deleted_through"]`.
+//!
+//! Both `replace_with_dir` and `backup_to` stream chunk-by-chunk directly from a non-expiring
+//! `Db::read_kept` snapshot into the destination's `Tx::load()` — O(chunk) peak RAM regardless of
+//! database size.
+//!
+//! Note: pre-replacement native `\0cursors` entries cannot be deleted on `hardwood` `82f2845`; once
+//! stage-5 cursor delete and `Tx::trees()` land (`docs/v3/seam.md` §4.1 Ask 4), replacement and
+//! clear/reset will also drop native `\0cursors` and drop the temporary `META_TREE_MANIFEST` table.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
+use std::path::{Path, PathBuf};
+
+use hardwood::{Loaded, Row, Seq, Snap, Tx};
+
+use crate::cursors::tombstone_all_cursors_for_replacement_tx;
+use crate::error::HardwoodError;
+use crate::layout::{
+    META_CURSOR_ENV_PREFIX, META_FEED_DELETED_THROUGH, META_FORMAT_VERSION, META_REPLACEMENT_EPOCH, META_TREE_MANIFEST,
+    PRIMARY_TREES, TREE_BLOBS, TREE_FEED, TREE_META, decode_tree_manifest, encode_meta_u64, encode_tree_manifest,
+    seq_to_be_bytes, validate_tree_name,
+};
+use crate::store::HardwoodStore;
+
+/// A named tree paired with its strictly ascending `(key, value)` rows.
+pub type NamedTreeRows = (Vec<u8>, Vec<Row>);
+
+/// Rows fetched per paginated `Snap::scan` call during streaming `backup_to` / `replace_with_dir`.
+const SCAN_CHUNK_ROWS: usize = 256;
+/// Smaller chunk size for multi-MB blob trees to bound peak heap during streaming scans.
+const BLOB_SCAN_CHUNK_ROWS: usize = 16;
+
+/// Outcome of an atomic `replace_with`, `clear`, or `reset` commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplaceReceipt {
+    /// Committed `hardwood::Seq` of the replacement transaction.
+    pub seq: Seq,
+    /// New `meta["replacement_epoch"]` published by the replacement commit.
+    pub replacement_epoch: u64,
+    /// Number of trees planted by the replacement commit.
+    pub planted_trees: usize,
+    /// Number of existing trees dropped in the replacement commit.
+    pub dropped_trees: usize,
+}
+
+/// Outcome of a consistent online `backup_to` copy (`Db::read_kept`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackupReceipt {
+    /// Snapshot `Seq` captured from the source database.
+    pub source_seq: Seq,
+    /// Number of trees planted in the backup database.
+    pub tree_count: usize,
+    /// Total rows copied across all trees (excluding synthesized backup metadata rows).
+    pub row_count: u64,
+}
+
+/// Registers dynamic (non-primary) tree names into `meta["tree_manifest"]` inside an open write.
+pub fn register_dynamic_trees_tx(tx: &mut Tx<'_>, names: &[&[u8]]) -> Result<(), HardwoodError> {
+    let mut set: BTreeSet<Vec<u8>> = read_manifest_tx(tx)?.into_iter().collect();
+    let mut changed = false;
+    for &name in names {
+        validate_tree_name(name)?;
+        if !is_primary_tree(name) && set.insert(name.to_vec()) {
+            changed = true;
+        }
+    }
+    if changed {
+        let vec: Vec<Vec<u8>> = set.into_iter().collect();
+        let encoded = encode_tree_manifest(&vec)?;
+        tx.put(TREE_META, META_TREE_MANIFEST, &encoded)?;
+    }
+    Ok(())
+}
+
+/// Removes dynamic tree names from `meta["tree_manifest"]` inside an open write.
+pub fn unregister_dynamic_trees_tx(tx: &mut Tx<'_>, names: &[&[u8]]) -> Result<(), HardwoodError> {
+    let mut set: BTreeSet<Vec<u8>> = read_manifest_tx(tx)?.into_iter().collect();
+    let mut changed = false;
+    for &name in names {
+        if set.remove(name) {
+            changed = true;
+        }
+    }
+    if changed {
+        if set.is_empty() {
+            let _ = tx.delete(TREE_META, META_TREE_MANIFEST)?;
+        } else {
+            let vec: Vec<Vec<u8>> = set.into_iter().collect();
+            let encoded = encode_tree_manifest(&vec)?;
+            tx.put(TREE_META, META_TREE_MANIFEST, &encoded)?;
+        }
+    }
+    Ok(())
+}
+
+impl HardwoodStore {
+    /// Replaces this open database atomically with the contents of the existing hardwood database
+    /// at `source_dir` in one fenced commit using streaming `Tx::load()` + `Tx::drop_tree()` +
+    /// `Tx::plant()` (`#219`).
+    ///
+    /// - Streams O(chunk) rows directly from `source`'s `read_kept` snapshot into `self`'s `tx.load()`
+    ///   (zero whole-database heap buffering, zero leases).
+    /// - Refuses missing, empty, or uninitialized `source_dir` without creating any files there.
+    /// - Refuses replacing a database with itself (immune to symlinks and CWD changes).
+    /// - Enforces `DATA_REPLACED` fencing (`write_replacement`): a stale handle must adopt first.
+    pub fn replace_with_dir(
+        &self,
+        source_dir: impl AsRef<Path>,
+        extra_trees: &[&[u8]],
+    ) -> Result<ReplaceReceipt, HardwoodError> {
+        self.replace_with_dir_validated(source_dir, extra_trees, |_| Ok(()))
+    }
+
+    /// Like [`HardwoodStore::replace_with_dir`], but invokes `validate_source` against the exact
+    /// non-expiring source snapshot (`Snap`) **before** touching or overwriting the destination
+    /// database. Any error returned by `validate_source` aborts the replacement with zero writes
+    /// to the destination.
+    pub fn replace_with_dir_validated<F>(
+        &self,
+        source_dir: impl AsRef<Path>,
+        extra_trees: &[&[u8]],
+        validate_source: F,
+    ) -> Result<ReplaceReceipt, HardwoodError>
+    where
+        F: FnOnce(&mut Snap<'_>) -> Result<(), HardwoodError>,
+    {
+        self.check_not_reentrant()?;
+        for &name in extra_trees {
+            validate_tree_name(name)?;
+        }
+        let source_path = source_dir.as_ref();
+        ensure_distinct_dirs(self.dir(), source_path, "replace_with_dir")?;
+
+        // Pit of success: `open_existing` can NEVER create a fresh empty DB at a typo path.
+        let source = HardwoodStore::open_existing(source_path)?;
+        ensure_distinct_canonical(self.dir(), source.dir(), "replace_with_dir")?;
+
+        let mut committed_receipt: Option<ReplaceReceipt> = None;
+        let mut validator = Some(validate_source);
+        let result = source.read_kept(|snap| {
+            if let Some(validate) = validator.take() {
+                validate(snap)?;
+            }
+            let source_trees = collect_live_source_trees(snap, extra_trees)?;
+            let ((planted_trees, dropped_trees), commit, next_epoch) = self.write_replacement(|tx, next_epoch| {
+                let deleted_through = next_commit_seq(tx)?;
+
+                let mut drop_set: BTreeSet<Vec<u8>> = BTreeSet::new();
+                for &primary in PRIMARY_TREES {
+                    drop_set.insert(primary.to_vec());
+                }
+                for existing in read_manifest_tx(tx)? {
+                    drop_set.insert(existing);
+                }
+                for &extra in extra_trees {
+                    drop_set.insert(extra.to_vec());
+                }
+                for name in &source_trees {
+                    drop_set.insert(name.clone());
+                }
+
+                let incoming_dynamic: Vec<Vec<u8>> =
+                    source_trees.iter().filter(|n| !is_primary_tree(n.as_slice())).cloned().collect();
+
+                let mut loaded_trees: Vec<(Vec<u8>, Loaded)> = Vec::with_capacity(source_trees.len() + 1);
+                let mut meta_rows: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+
+                let cursor_tombstones = tombstone_all_cursors_for_replacement_tx(tx, deleted_through)?;
+
+                for name in &source_trees {
+                    if name.as_slice() == TREE_META {
+                        for (k, v) in scan_entire_tree(snap, TREE_META)? {
+                            if !k.starts_with(META_CURSOR_ENV_PREFIX) {
+                                meta_rows.insert(k, v);
+                            }
+                        }
+                        continue;
+                    }
+                    let (loaded, _rows) = stream_tree_into_tx_load(snap, tx, name)?;
+                    loaded_trees.push((name.clone(), loaded));
+                }
+
+                for (k, v) in cursor_tombstones {
+                    meta_rows.insert(k, v);
+                }
+                meta_rows.insert(META_REPLACEMENT_EPOCH.to_vec(), encode_meta_u64(next_epoch).to_vec());
+                meta_rows.insert(META_FEED_DELETED_THROUGH.to_vec(), seq_to_be_bytes(deleted_through).to_vec());
+                if meta_rows.contains_key(b"format_magic".as_slice()) {
+                    meta_rows.insert(
+                        b"commit_seq".to_vec(),
+                        crate::layout::seq_to_u64(deleted_through).to_le_bytes().to_vec(),
+                    );
+                }
+                if incoming_dynamic.is_empty() {
+                    meta_rows.remove(META_TREE_MANIFEST);
+                } else {
+                    meta_rows.insert(META_TREE_MANIFEST.to_vec(), encode_tree_manifest(&incoming_dynamic)?);
+                }
+                let meta_sorted: Vec<Row> = meta_rows.into_iter().collect();
+                loaded_trees.push((TREE_META.to_vec(), load_rows_in_tx(tx, &meta_sorted)?));
+
+                let mut dropped_trees = 0usize;
+                for name in &drop_set {
+                    if tx.drop_tree(name)? {
+                        dropped_trees += 1;
+                    }
+                }
+                let planted_trees = loaded_trees.len();
+                for (name, loaded) in &loaded_trees {
+                    tx.plant(name, loaded)?;
+                }
+                Ok::<_, HardwoodError>((planted_trees, dropped_trees))
+            })?;
+            let receipt =
+                ReplaceReceipt { seq: commit.seq, replacement_epoch: next_epoch, planted_trees, dropped_trees };
+            committed_receipt = Some(receipt);
+            Ok::<_, HardwoodError>(receipt)
+        });
+
+        match result {
+            Ok((receipt, _source_seq)) => Ok(receipt),
+            // If `source`'s post-closure `Reader::check()` noticed a concurrent recovery AFTER our
+            // replacement commit already succeeded (all pages read were checksum-verified), return
+            // the committed receipt instead of falsely claiming the replacement failed.
+            Err(HardwoodError::SnapshotExpired(_)) if committed_receipt.is_some() => {
+                Ok(committed_receipt.expect("checked Some"))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Replaces this open database atomically with caller-supplied `(tree_name, sorted_rows)` pairs
+    /// in a single fenced commit using `Tx::load()` + `Tx::drop_tree()` + `Tx::plant()` (`#219`).
+    ///
+    /// Every tree's rows must be in strictly ascending key order (matching `TxLoading::put`).
+    /// Any `TREE_FEED` entries in `trees` are ignored (replacement always starts with an empty feed).
+    pub fn replace_with_trees(
+        &self,
+        trees: Vec<NamedTreeRows>,
+        extra_drop_trees: &[&[u8]],
+    ) -> Result<ReplaceReceipt, HardwoodError> {
+        let mut by_name: BTreeMap<Vec<u8>, Vec<Row>> = BTreeMap::new();
+        for (name, rows) in trees {
+            validate_tree_name(&name)?;
+            if name.as_slice() == TREE_FEED {
+                continue;
+            }
+            for pair in rows.windows(2) {
+                if pair[0].0 >= pair[1].0 {
+                    return Err(HardwoodError::InvalidArgument(format!(
+                        "replace_with_trees rows for tree '{}' must be strictly ascending by key",
+                        String::from_utf8_lossy(&name)
+                    )));
+                }
+            }
+            if by_name.insert(name.clone(), rows).is_some() {
+                return Err(HardwoodError::InvalidArgument(format!(
+                    "duplicate tree '{}' in replace_with_trees",
+                    String::from_utf8_lossy(&name)
+                )));
+            }
+        }
+        for &name in extra_drop_trees {
+            validate_tree_name(name)?;
+        }
+
+        let ((planted_trees, dropped_trees), commit, next_epoch) = self.write_replacement(|tx, next_epoch| {
+            let deleted_through = next_commit_seq(tx)?;
+
+            let mut drop_set: BTreeSet<Vec<u8>> = BTreeSet::new();
+            for &primary in PRIMARY_TREES {
+                drop_set.insert(primary.to_vec());
+            }
+            for existing in read_manifest_tx(tx)? {
+                drop_set.insert(existing);
+            }
+            for &extra in extra_drop_trees {
+                drop_set.insert(extra.to_vec());
+            }
+            for name in by_name.keys() {
+                drop_set.insert(name.clone());
+            }
+
+            let incoming_dynamic: Vec<Vec<u8>> =
+                by_name.keys().filter(|name| !is_primary_tree(name.as_slice())).cloned().collect();
+            let manifest_bytes = encode_tree_manifest(&incoming_dynamic)?;
+
+            let cursor_tombstones = tombstone_all_cursors_for_replacement_tx(tx, deleted_through)?;
+
+            let mut loaded_trees: Vec<(Vec<u8>, Loaded)> = Vec::with_capacity(by_name.len() + 1);
+            let mut meta_rows: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+            for (name, rows) in &by_name {
+                if name.as_slice() == TREE_META {
+                    for (k, v) in rows {
+                        if !k.starts_with(META_CURSOR_ENV_PREFIX) {
+                            meta_rows.insert(k.clone(), v.clone());
+                        }
+                    }
+                    continue;
+                }
+                let loaded = load_rows_in_tx(tx, rows)?;
+                loaded_trees.push((name.clone(), loaded));
+            }
+
+            for (k, v) in cursor_tombstones {
+                meta_rows.insert(k, v);
+            }
+            meta_rows.insert(META_REPLACEMENT_EPOCH.to_vec(), encode_meta_u64(next_epoch).to_vec());
+            meta_rows.insert(META_FEED_DELETED_THROUGH.to_vec(), seq_to_be_bytes(deleted_through).to_vec());
+            if meta_rows.contains_key(b"format_magic".as_slice()) {
+                meta_rows
+                    .insert(b"commit_seq".to_vec(), crate::layout::seq_to_u64(deleted_through).to_le_bytes().to_vec());
+            }
+            if incoming_dynamic.is_empty() {
+                meta_rows.remove(META_TREE_MANIFEST);
+            } else {
+                meta_rows.insert(META_TREE_MANIFEST.to_vec(), manifest_bytes);
+            }
+            let meta_sorted: Vec<Row> = meta_rows.into_iter().collect();
+            loaded_trees.push((TREE_META.to_vec(), load_rows_in_tx(tx, &meta_sorted)?));
+
+            let mut dropped_trees = 0usize;
+            for name in &drop_set {
+                if tx.drop_tree(name)? {
+                    dropped_trees += 1;
+                }
+            }
+            let planted_trees = loaded_trees.len();
+            for (name, loaded) in &loaded_trees {
+                tx.plant(name, loaded)?;
+            }
+
+            Ok::<_, HardwoodError>((planted_trees, dropped_trees))
+        })?;
+
+        Ok(ReplaceReceipt { seq: commit.seq, replacement_epoch: next_epoch, planted_trees, dropped_trees })
+    }
+
+    /// Empties this open database in place while preserving `preserve_trees` (typically
+    /// `&[TREE_CATALOG]` for `engine.admin.clear()`) and automatically preserving
+    /// [`META_FORMAT_VERSION`], advancing `replacement_epoch` and dropping `TREE_FEED` in one
+    /// fenced atomic commit (`api-decisions.md` §16).
+    pub fn clear(&self, preserve_trees: &[&[u8]], extra_drop_trees: &[&[u8]]) -> Result<ReplaceReceipt, HardwoodError> {
+        self.clear_with_meta(preserve_trees, &[], extra_drop_trees)
+    }
+
+    /// Like [`HardwoodStore::clear`], also carrying caller-specified keys from `TREE_META`
+    /// (`preserve_meta_keys`, e.g., engine schema/format keys) across the atomic clear.
+    ///
+    /// [`META_FORMAT_VERSION`] is always preserved when present; internal fence/manifest keys
+    /// (`META_REPLACEMENT_EPOCH`, `META_FEED_DELETED_THROUGH`, `META_TREE_MANIFEST`) cannot be
+    /// passed in `preserve_meta_keys`.
+    pub fn clear_with_meta(
+        &self,
+        preserve_trees: &[&[u8]],
+        preserve_meta_keys: &[&[u8]],
+        extra_drop_trees: &[&[u8]],
+    ) -> Result<ReplaceReceipt, HardwoodError> {
+        for &name in preserve_trees {
+            validate_tree_name(name)?;
+            if name == TREE_META || name == TREE_FEED {
+                return Err(HardwoodError::InvalidArgument(
+                    "clear() cannot preserve 'meta' or 'feed' verbatim".to_owned(),
+                ));
+            }
+        }
+        for &k in preserve_meta_keys {
+            if k == META_REPLACEMENT_EPOCH
+                || k == META_FEED_DELETED_THROUGH
+                || k == META_TREE_MANIFEST
+                || k.starts_with(META_CURSOR_ENV_PREFIX)
+            {
+                return Err(HardwoodError::InvalidArgument(format!(
+                    "clear_with_meta() cannot preserve internal meta key '{}'",
+                    String::from_utf8_lossy(k)
+                )));
+            }
+        }
+        for &name in extra_drop_trees {
+            validate_tree_name(name)?;
+        }
+
+        let preserve_set: BTreeSet<Vec<u8>> = preserve_trees.iter().map(|n| n.to_vec()).collect();
+        let ((planted_trees, dropped_trees), commit, next_epoch) = self.write_replacement(|tx, next_epoch| {
+            let deleted_through = next_commit_seq(tx)?;
+            let existing_manifest: BTreeSet<Vec<u8>> = read_manifest_tx(tx)?.into_iter().collect();
+
+            let mut drop_set: BTreeSet<Vec<u8>> = BTreeSet::new();
+            for &primary in PRIMARY_TREES {
+                if !preserve_set.contains(primary) {
+                    drop_set.insert(primary.to_vec());
+                }
+            }
+            for existing in &existing_manifest {
+                if !preserve_set.contains(existing) {
+                    drop_set.insert(existing.clone());
+                }
+            }
+            for &extra in extra_drop_trees {
+                if !preserve_set.contains(extra) {
+                    drop_set.insert(extra.to_vec());
+                }
+            }
+
+            // Retain only dynamic preserved trees that actually exist in this database.
+            let mut preserved_dynamic: Vec<Vec<u8>> = Vec::new();
+            for name in &preserve_set {
+                if !is_primary_tree(name.as_slice()) && tx.made(name)?.is_some() {
+                    preserved_dynamic.push(name.clone());
+                }
+            }
+
+            let cursor_tombstones = tombstone_all_cursors_for_replacement_tx(tx, deleted_through)?;
+
+            let mut meta_rows: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+            if let Some(fmt_val) = tx.get(TREE_META, META_FORMAT_VERSION)? {
+                meta_rows.insert(META_FORMAT_VERSION.to_vec(), fmt_val);
+            }
+            for &meta_key in preserve_meta_keys {
+                if let Some(val) = tx.get(TREE_META, meta_key)? {
+                    meta_rows.insert(meta_key.to_vec(), val);
+                }
+            }
+            for (k, v) in cursor_tombstones {
+                meta_rows.insert(k, v);
+            }
+            meta_rows.insert(META_REPLACEMENT_EPOCH.to_vec(), encode_meta_u64(next_epoch).to_vec());
+            meta_rows.insert(META_FEED_DELETED_THROUGH.to_vec(), seq_to_be_bytes(deleted_through).to_vec());
+            if meta_rows.contains_key(b"format_magic".as_slice()) {
+                meta_rows
+                    .insert(b"commit_seq".to_vec(), crate::layout::seq_to_u64(deleted_through).to_le_bytes().to_vec());
+            }
+            if !preserved_dynamic.is_empty() {
+                meta_rows.insert(META_TREE_MANIFEST.to_vec(), encode_tree_manifest(&preserved_dynamic)?);
+            }
+            let meta_sorted: Vec<Row> = meta_rows.into_iter().collect();
+            let loaded_meta = load_rows_in_tx(tx, &meta_sorted)?;
+
+            let mut dropped_trees = 0usize;
+            for name in &drop_set {
+                if tx.drop_tree(name)? {
+                    dropped_trees += 1;
+                }
+            }
+            tx.plant(TREE_META, &loaded_meta)?;
+
+            Ok::<_, HardwoodError>((1usize, dropped_trees))
+        })?;
+
+        Ok(ReplaceReceipt { seq: commit.seq, replacement_epoch: next_epoch, planted_trees, dropped_trees })
+    }
+
+    /// Empties the entire open database in place (including schema/catalog, while retaining
+    /// [`META_FORMAT_VERSION`] if set), advancing `replacement_epoch` and dropping `TREE_FEED` in
+    /// one fenced atomic commit (`api-decisions.md` §16).
+    pub fn reset(&self, extra_drop_trees: &[&[u8]]) -> Result<ReplaceReceipt, HardwoodError> {
+        self.clear_with_meta(&[], &[], extra_drop_trees)
+    }
+
+    /// Writes a consistent online backup of this open database into a non-existent or strictly empty
+    /// `target_dir` by streaming chunk-by-chunk from a non-expiring `Db::read_kept` snapshot into
+    /// the backup's `Tx::load()` + `Tx::plant()`, then waits until the backup commit is durable
+    /// (`api-decisions.md` §16).
+    ///
+    /// - Refuses any existing non-empty `target_dir` (never merges stale backup trees).
+    /// - Omits `TREE_FEED` and rewrites `TREE_META` to the backup's own clean timeline
+    ///   (`replacement_epoch = 0`, `feed_deleted_through = backup_commit_seq`, rebuilt
+    ///   `META_TREE_MANIFEST` including `extra_trees`).
+    pub fn backup_to(
+        &self,
+        target_dir: impl AsRef<Path>,
+        extra_trees: &[&[u8]],
+    ) -> Result<BackupReceipt, HardwoodError> {
+        self.check_not_reentrant()?;
+        let target_path = target_dir.as_ref();
+        for &name in extra_trees {
+            validate_tree_name(name)?;
+        }
+        ensure_distinct_dirs(self.dir(), target_path, "backup_to")?;
+
+        let target_preexisted = std::fs::symlink_metadata(target_path).is_ok();
+        // Pit of success: `create_empty` refuses non-empty directories before touching anything.
+        let backup = HardwoodStore::create_empty(target_path)?;
+
+        let result = (|| -> Result<BackupReceipt, HardwoodError> {
+            ensure_distinct_canonical(self.dir(), backup.dir(), "backup_to")?;
+
+            let ((tree_count, row_count, commit_seq), source_seq) = self.read_kept(|snap| {
+                let source_trees = collect_live_source_trees(snap, extra_trees)?;
+                let ((tree_count, row_count), commit) = backup.write(|tx| {
+                    let backup_deleted_through = next_commit_seq(tx)?;
+                    let backup_dynamic: Vec<Vec<u8>> =
+                        source_trees.iter().filter(|n| !is_primary_tree(n.as_slice())).cloned().collect();
+
+                    let mut loaded_trees: Vec<(Vec<u8>, Loaded)> = Vec::with_capacity(source_trees.len() + 1);
+                    let mut meta_rows: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+                    let mut total_rows = 0u64;
+
+                    for name in &source_trees {
+                        if name.as_slice() == TREE_META {
+                            for (k, v) in scan_entire_tree(snap, TREE_META)? {
+                                if k != META_REPLACEMENT_EPOCH
+                                    && k != META_FEED_DELETED_THROUGH
+                                    && k != META_TREE_MANIFEST
+                                    && !k.starts_with(META_CURSOR_ENV_PREFIX)
+                                {
+                                    total_rows += 1;
+                                    meta_rows.insert(k, v);
+                                }
+                            }
+                            continue;
+                        }
+                        let (loaded, rows) = stream_tree_into_tx_load(snap, tx, name)?;
+                        total_rows += rows;
+                        loaded_trees.push((name.clone(), loaded));
+                    }
+
+                    // Author a clean, self-consistent backup metadata timeline.
+                    meta_rows.insert(META_REPLACEMENT_EPOCH.to_vec(), encode_meta_u64(0).to_vec());
+                    meta_rows
+                        .insert(META_FEED_DELETED_THROUGH.to_vec(), seq_to_be_bytes(backup_deleted_through).to_vec());
+                    if !backup_dynamic.is_empty() {
+                        meta_rows.insert(META_TREE_MANIFEST.to_vec(), encode_tree_manifest(&backup_dynamic)?);
+                    }
+                    let meta_sorted: Vec<Row> = meta_rows.into_iter().collect();
+                    loaded_trees.push((TREE_META.to_vec(), load_rows_in_tx(tx, &meta_sorted)?));
+
+                    let planted = loaded_trees.len();
+                    for (name, loaded) in &loaded_trees {
+                        tx.plant(name, loaded)?;
+                    }
+                    Ok::<_, HardwoodError>((planted, total_rows))
+                })?;
+                Ok::<_, HardwoodError>((tree_count, row_count, commit.seq))
+            })?;
+
+            backup.wait_durable_strict(commit_seq)?;
+            Ok(BackupReceipt { source_seq, tree_count, row_count })
+        })();
+
+        drop(backup);
+        if result.is_err() {
+            cleanup_failed_backup_dir(target_path, target_preexisted);
+        }
+        result
+    }
+}
+
+fn is_primary_tree(name: &[u8]) -> bool {
+    PRIMARY_TREES.contains(&name)
+}
+
+/// Computes the commit `Seq` that the active write transaction will publish (until stage-5 `Tx::seq()`).
+fn next_commit_seq(tx: &mut Tx<'_>) -> Result<Seq, HardwoodError> {
+    crate::store::tx_commit_seq(tx)
+}
+
+fn load_rows_in_tx(tx: &mut Tx<'_>, rows: &[Row]) -> Result<Loaded, HardwoodError> {
+    let mut loader = tx.load();
+    for (k, v) in rows {
+        loader.put(k, v)?;
+    }
+    Ok(loader.seal()?)
+}
+
+/// Removes any partial backup artifacts created by a failed `backup_to` so callers never observe
+/// a valid-looking empty or unsynced hardwood database at `target_path`.
+fn cleanup_failed_backup_dir(target_path: &Path, target_preexisted: bool) {
+    if !target_preexisted {
+        let _ = std::fs::remove_dir_all(target_path);
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(target_path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(p);
+            } else {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
+/// Streams `tree` from `snap` directly into `tx.load()` in O(chunk) memory without buffering the
+/// entire tree in RAM. Works for empty created trees (`0` rows -> `Loaded` with `create_tree`).
+fn stream_tree_into_tx_load(snap: &mut Snap<'_>, tx: &mut Tx<'_>, tree: &[u8]) -> Result<(Loaded, u64), HardwoodError> {
+    // mutant-skip: replace == with != in stream_tree_into_tx_load
+    // Equivalent chunk-size tuning: BLOB_SCAN_CHUNK_ROWS vs SCAN_CHUNK_ROWS streams identical rows.
+    let chunk_rows = if tree == TREE_BLOBS { BLOB_SCAN_CHUNK_ROWS } else { SCAN_CHUNK_ROWS };
+    let mut loader = tx.load();
+    let mut lower = Bound::Unbounded;
+    let mut total_rows = 0u64;
+    loop {
+        let range = (lower, Bound::Unbounded);
+        let chunk = snap.scan(tree, &range, false, chunk_rows)?;
+        let got = chunk.len();
+        if got == 0 {
+            break;
+        }
+        let last_key = chunk[got - 1].0.clone();
+        for (k, v) in &chunk {
+            loader.put(k, v)?;
+        }
+        total_rows += got as u64;
+        if got < chunk_rows {
+            break;
+        }
+        lower = Bound::Excluded(last_key);
+    }
+    Ok((loader.seal()?, total_rows))
+}
+
+/// Collects every non-`TREE_FEED` tree in `snap` that exists (`made().is_some() || count() > 0`),
+/// preserving empty created trees as well as populated ones.
+fn collect_live_source_trees(snap: &mut Snap<'_>, extra_trees: &[&[u8]]) -> Result<Vec<Vec<u8>>, HardwoodError> {
+    let mut names: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for &primary in PRIMARY_TREES {
+        names.insert(primary.to_vec());
+    }
+    for dyn_tree in read_manifest_snap(snap)? {
+        names.insert(dyn_tree);
+    }
+    for &extra in extra_trees {
+        validate_tree_name(extra)?;
+        names.insert(extra.to_vec());
+    }
+    names.retain(|n| n.as_slice() != TREE_FEED);
+
+    let mut live = Vec::new();
+    for name in names {
+        if snap.made(&name)?.is_some() || snap.count(&name)? > 0 {
+            live.push(name);
+        }
+    }
+    Ok(live)
+}
+
+fn read_manifest_snap(snap: &mut Snap<'_>) -> Result<Vec<Vec<u8>>, HardwoodError> {
+    match snap.get(TREE_META, META_TREE_MANIFEST)? {
+        Some(bytes) => decode_tree_manifest(&bytes),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn read_manifest_tx(tx: &mut Tx<'_>) -> Result<Vec<Vec<u8>>, HardwoodError> {
+    match tx.get(TREE_META, META_TREE_MANIFEST)? {
+        Some(bytes) => decode_tree_manifest(&bytes),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn scan_entire_tree(snap: &mut Snap<'_>, tree: &[u8]) -> Result<Vec<Row>, HardwoodError> {
+    let mut rows = Vec::new();
+    let mut lower = Bound::Unbounded;
+    loop {
+        let range = (lower, Bound::Unbounded);
+        let chunk = snap.scan(tree, &range, false, SCAN_CHUNK_ROWS)?;
+        let got = chunk.len();
+        if got == 0 {
+            break;
+        }
+        let last_key = chunk[got - 1].0.clone();
+        rows.extend(chunk);
+        if got < SCAN_CHUNK_ROWS {
+            break;
+        }
+        lower = Bound::Excluded(last_key);
+    }
+    Ok(rows)
+}
+
+/// Resolves `path` to a canonical path even if trailing leaf components do not exist yet.
+fn resolve_canonical_best_effort(path: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return c;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map(|cwd| cwd.join(path)).unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut base) = std::fs::canonicalize(parent) {
+            for comp in tail.into_iter().rev() {
+                base.push(comp);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    abs
+}
+
+fn ensure_distinct_dirs(canonical_self: &Path, other: &Path, op: &str) -> Result<(), HardwoodError> {
+    let resolved_other = resolve_canonical_best_effort(other);
+    ensure_distinct_canonical(canonical_self, &resolved_other, op)
+}
+
+fn ensure_distinct_canonical(a: &Path, b: &Path, op: &str) -> Result<(), HardwoodError> {
+    if a == b {
+        return Err(HardwoodError::InvalidArgument(format!(
+            "{op} source and target directories must be distinct ('{}')",
+            a.display()
+        )));
+    }
+    Ok(())
+}

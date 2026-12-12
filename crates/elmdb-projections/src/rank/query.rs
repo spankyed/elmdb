@@ -1,0 +1,337 @@
+use super::*;
+
+/// Health telemetry snapshot for a Push PageRank index (O(1) when converged; O(`|TAG_DIRTY|`) during churn).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RankHealth {
+    pub node_count: u64,
+    pub dirty_count: u64,
+    pub residual_l1: f64,
+}
+
+/// Reads Push PageRank health telemetry inside an existing read transaction.
+/// When converged (`TAG_DIRTY` is empty), touches only `TAG_META` + 1 cursor seek (O(1)).
+pub fn rank_health_in_txn<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<RankHealth> {
+    let meta = load_meta(txn, db)?;
+    let mut dirty_count = 0u64;
+    let mut residual_l1 = 0.0f64;
+    let mut cur = txn.cursor(db)?;
+    let mut step = cur.seek_ge(&[TAG_DIRTY])?;
+    while let Some((k, _)) = step {
+        if k.len() != 9 || k[0] != TAG_DIRTY {
+            break;
+        }
+        let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
+        if let Some(node) = load_node(txn, db, ek)? {
+            dirty_count += 1;
+            residual_l1 += node.r.abs();
+        }
+        step = cur.next()?;
+    }
+    Ok(RankHealth { node_count: meta.node_count, dirty_count, residual_l1 })
+}
+
+/// Computes the exact online L1 error bound: `(Σ_v |r(v)|) / (1 - α)`.
+pub fn l1_error_bound<R: KvRead>(txn: &R, db: SubDbHandle) -> Result<f64> {
+    let meta = load_meta(txn, db)?;
+    let mut sum_abs_r = 0.0f64;
+    let mut cur = txn.cursor(db)?;
+    let mut step = cur.seek_ge(&[TAG_NODES])?;
+    while let Some((k, v)) = step {
+        if k.first() != Some(&TAG_NODES) {
+            break;
+        }
+        let node = RankNode::decode(&v)?;
+        sum_abs_r += node.r.abs();
+        step = cur.next()?;
+    }
+    Ok(sum_abs_r / (1.0 - meta.damping))
+}
+
+/// Streams top-`k` entities directly from `TAG_ORDER` in O(k) (highest PageRank first unless `reverse == true`).
+pub fn scan_ranked<R: KvRead>(
+    txn: &R,
+    db: SubDbHandle,
+    reverse: bool,
+    limit: Option<usize>,
+) -> Result<Vec<(EntityKey, f64)>> {
+    let cap = limit.unwrap_or(usize::MAX);
+    if cap == 0 {
+        return Ok(Vec::new());
+    }
+    let mut cur = txn.cursor(db)?;
+    let mut out = Vec::new();
+    let mut step = if !reverse {
+        cur.seek_ge(&[TAG_ORDER])?
+    } else {
+        match cur.seek_ge(&[TAG_ORDER + 1])? {
+            Some(_) => cur.prev()?,
+            None => cur.last()?,
+        }
+    };
+    while let Some((k, _)) = step {
+        if k.first() != Some(&TAG_ORDER) {
+            break;
+        }
+        if k.len() != 17 {
+            return Err(ElmdbError::new(ErrorCode::Corrupted, "corrupt rank order key"));
+        }
+        let x = decode_inv_sortable_f64(k[1..9].try_into().expect("8"))?;
+        let ek = EntityKey::from_be_bytes(k[9..17].try_into().expect("8"));
+        out.push((ek, x));
+        if out.len() >= cap {
+            break;
+        }
+        step = if reverse { cur.prev()? } else { cur.next()? };
+    }
+    Ok(out)
+}
+
+/// Returns a single entity's current PageRank score `x` (or `None` if not in the rank index).
+pub fn rank_of<R: KvRead>(txn: &R, db: SubDbHandle, key: EntityKey) -> Result<Option<f64>> {
+    Ok(load_node(txn, db, key)?.map(|n| n.x))
+}
+
+/// Verifies every invariant of a Push PageRank index:
+/// 1. Live node set in `TAG_NODES` == live entities of `type_id`
+/// 2. `TAG_ORDER` matches `TAG_NODES` 1-to-1
+/// 3. Exact ZLG linear residual invariant holds to `< 1e-8` for every node!
+pub fn check_rank<R: KvRead>(
+    txn: &R,
+    dbs: &SystemDbs,
+    db: Option<SubDbHandle>,
+    index_id: IndexId,
+    index_name: &str,
+    spec: RankSpec<'_>,
+) -> Result<Vec<IndexMismatch>> {
+    let type_id = spec.type_id;
+    let relations = spec.relations;
+    let weighted = spec.weighted;
+    let mut mismatches = Vec::new();
+    let Some(db) = db else {
+        for ek in scan_type_keys(txn, dbs, type_id)? {
+            if let Some(row) = read_packed_row(txn, dbs, ek)?
+                && !row.header.is_trashed()
+            {
+                mismatches.push(IndexMismatch {
+                    index_id,
+                    index_name: index_name.to_owned(),
+                    detail: "rank sub-DB missing".into(),
+                });
+                break;
+            }
+        }
+        return Ok(mismatches);
+    };
+
+    let (meta, meta_entries) = match txn.get(db, &[TAG_META])? {
+        Some(raw) => match RankMeta::decode(&raw) {
+            Ok(m) => (m, 1u64),
+            Err(e) => {
+                mismatches.push(IndexMismatch {
+                    index_id,
+                    index_name: index_name.to_owned(),
+                    detail: format!("corrupt rank meta: {}", e.message),
+                });
+                return Ok(mismatches);
+            }
+        },
+        None => (RankMeta::default(), 0u64),
+    };
+    let alpha = meta.damping;
+    let teleport = 1.0 - alpha;
+
+    // 1. Collect actual nodes from TAG_NODES and compare with primary live entities.
+    let mut nodes: BTreeMap<EntityKey, RankNode> = BTreeMap::new();
+    {
+        let mut cur = txn.cursor(db)?;
+        let mut step = cur.seek_ge(&[TAG_NODES])?;
+        while let Some((k, v)) = step {
+            if k.first() != Some(&TAG_NODES) {
+                break;
+            }
+            if k.len() != 9 {
+                mismatches.push(IndexMismatch {
+                    index_id,
+                    index_name: index_name.to_owned(),
+                    detail: "corrupt rank node key".into(),
+                });
+                return Ok(mismatches);
+            }
+            let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
+            let node = match RankNode::decode(&v) {
+                Ok(n) => n,
+                Err(e) => {
+                    mismatches.push(IndexMismatch {
+                        index_id,
+                        index_name: index_name.to_owned(),
+                        detail: format!("corrupt rank node value for {ek:?}: {}", e.message),
+                    });
+                    return Ok(mismatches);
+                }
+            };
+            nodes.insert(ek, node);
+            step = cur.next()?;
+        }
+    }
+
+    let mut primary_live = BTreeSet::new();
+    for ek in scan_type_keys(txn, dbs, type_id)? {
+        if let Some(row) = read_packed_row(txn, dbs, ek)?
+            && !row.header.is_trashed()
+        {
+            primary_live.insert(ek);
+        }
+    }
+    if nodes.len() != primary_live.len() || nodes.keys().any(|k| !primary_live.contains(k)) {
+        mismatches.push(IndexMismatch {
+            index_id,
+            index_name: index_name.to_owned(),
+            detail: format!("rank node set mismatch: {} stored vs {} primary live", nodes.len(), primary_live.len()),
+        });
+        return Ok(mismatches);
+    }
+
+    let push_mismatch = |mismatches: &mut Vec<IndexMismatch>, detail: String| {
+        if mismatches.len() < 16 {
+            mismatches.push(IndexMismatch { index_id, index_name: index_name.to_owned(), detail });
+        }
+    };
+
+    // 2. Verify TAG_ORDER matches TAG_NODES 1-to-1.
+    let mut order_count = 0usize;
+    {
+        let mut cur = txn.cursor(db)?;
+        let mut step = cur.seek_ge(&[TAG_ORDER])?;
+        while let Some((k, v)) = step {
+            if k.first() != Some(&TAG_ORDER) {
+                break;
+            }
+            order_count += 1;
+            if k.len() != 17 {
+                push_mismatch(&mut mismatches, "corrupt rank order key".into());
+                step = cur.next()?;
+                continue;
+            }
+            if !v.is_empty() {
+                push_mismatch(&mut mismatches, format!("non-empty rank order value ({}B)", v.len()));
+            }
+            let ek = EntityKey::from_be_bytes(k[9..17].try_into().expect("8"));
+            let Some(n) = nodes.get(&ek) else {
+                push_mismatch(&mut mismatches, format!("stale rank order entry for {ek:?}"));
+                step = cur.next()?;
+                continue;
+            };
+            if k[1..9] != inv_sortable_f64(n.x) {
+                push_mismatch(&mut mismatches, format!("rank order score key mismatch for {ek:?}"));
+            }
+            step = cur.next()?;
+        }
+    }
+    if order_count != nodes.len() {
+        push_mismatch(&mut mismatches, format!("rank order count {} != node count {}", order_count, nodes.len()));
+    }
+
+    if meta.node_count != nodes.len() as u64 {
+        push_mismatch(
+            &mut mismatches,
+            format!("rank meta.node_count {} != actual nodes {}", meta.node_count, nodes.len()),
+        );
+    }
+
+    // 2b. Verify `TAG_DIRTY` has no corrupt, dangling, or spurious clean entries (both directions).
+    let mut dirty_keys: rustc_hash::FxHashSet<EntityKey> = rustc_hash::FxHashSet::default();
+    let mut dirty_entry_count = 0u64;
+    {
+        let mut cur = txn.cursor(db)?;
+        let mut step = cur.seek_ge(&[TAG_DIRTY])?;
+        while let Some((k, v)) = step {
+            if k.first() != Some(&TAG_DIRTY) {
+                break;
+            }
+            dirty_entry_count += 1;
+            if k.len() != 9 {
+                push_mismatch(&mut mismatches, "corrupt dirty rank key".into());
+                step = cur.next()?;
+                continue;
+            }
+            if !v.is_empty() {
+                push_mismatch(&mut mismatches, format!("non-empty dirty rank value ({}B)", v.len()));
+            }
+            let ek = EntityKey::from_be_bytes(k[1..9].try_into().expect("8"));
+            match nodes.get(&ek) {
+                None => {
+                    push_mismatch(&mut mismatches, format!("dangling dirty rank entry for {ek:?}"));
+                }
+                Some(n) if n.r.abs() <= meta.epsilon => {
+                    push_mismatch(
+                        &mut mismatches,
+                        format!("spurious clean node {ek:?} (|r|={}) in TAG_DIRTY", n.r.abs()),
+                    );
+                }
+                Some(_) => {
+                    dirty_keys.insert(ek);
+                }
+            }
+            step = cur.next()?;
+        }
+    }
+
+    // 2c. Verify total sub-DB entry count matches `meta + nodes + order + dirty` (catches stray keys / unknown tags).
+    let expected_entries = meta_entries + nodes.len() as u64 + order_count as u64 + dirty_entry_count;
+    let actual_entries = txn.entries(db)?;
+    if actual_entries != expected_entries {
+        push_mismatch(
+            &mut mismatches,
+            format!("rank sub-DB entry count {actual_entries} != expected {expected_entries} (stray keys)"),
+        );
+    }
+
+    // 3. Recompute exact normalized `out_weight`, `TAG_DIRTY` coverage, and exact ZLG residual!
+    let mut incoming_mass: FxHashMap<EntityKey, f64> = FxHashMap::default();
+    for (&u, unode) in &nodes {
+        let edges = live_out_edges(txn, dbs, db, u, relations, weighted)?;
+        let (probs, ow) = normalized_transitions(&edges);
+        if (ow - unode.out_weight).abs() > 1e-9 * ow.max(1.0) {
+            mismatches.push(IndexMismatch {
+                index_id,
+                index_name: index_name.to_owned(),
+                detail: format!("out_weight mismatch on {u:?}: stored={} expected={ow}", unode.out_weight),
+            });
+            if mismatches.len() >= 16 {
+                return Ok(mismatches);
+            }
+        }
+        if unode.r.abs() > meta.epsilon && !dirty_keys.contains(&u) {
+            mismatches.push(IndexMismatch {
+                index_id,
+                index_name: index_name.to_owned(),
+                detail: format!("dirty node {u:?} (|r|={}) missing from TAG_DIRTY", unode.r.abs()),
+            });
+            if mismatches.len() >= 16 {
+                return Ok(mismatches);
+            }
+        }
+        if ow > 0.0 && unode.x != 0.0 {
+            let mass = alpha * unode.x;
+            for (v, prob) in probs {
+                *incoming_mass.entry(v).or_insert(0.0) += mass * prob;
+            }
+        }
+    }
+
+    for (&v, vnode) in &nodes {
+        let expected_r = teleport + incoming_mass.get(&v).copied().unwrap_or(0.0) - vnode.x;
+        let tol = 1e-8 * vnode.x.abs().max(1.0);
+        if (vnode.r - expected_r).abs() > tol {
+            mismatches.push(IndexMismatch {
+                index_id,
+                index_name: index_name.to_owned(),
+                detail: format!("ZLG residual invariant violated on {v:?}: stored={} expected={expected_r}", vnode.r),
+            });
+            if mismatches.len() >= 16 {
+                return Ok(mismatches);
+            }
+        }
+    }
+    Ok(mismatches)
+}

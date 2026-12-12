@@ -1,0 +1,229 @@
+//! Lock-free storage operation counters for deterministic CI efficiency assertions.
+//!
+//! Completely compiled out (zero instructions, zero static memory) unless the `op-counts`
+//! Cargo feature is explicitly enabled (e.g. `cargo test -p elmdb --features op-counts --test read_counts`).
+
+#[cfg(feature = "op-counts")]
+use crate::layout::{TREE_BLOBS, TREE_ENTITIES, TREE_EXT_ID, TREE_META};
+
+/// Snapshot of hardwood storage and actor-crossing operation counts.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OpCounts {
+    /// Number of `hardwood::Db::read` / `read_kept` snapshots opened.
+    pub snapshots: u64,
+    /// Number of cross-thread channel crossings (`Queue::call` / `Queue::send` to the actor thread).
+    pub actor_hops: u64,
+    /// Number of `hardwood::Snap::get` point reads executed.
+    pub hw_gets: u64,
+    /// Number of `hardwood::Snap::scan` range scans executed.
+    pub hw_scans: u64,
+    /// Total rows returned across all `hardwood::Snap::scan` calls.
+    pub hw_scan_rows: u64,
+    /// Number of `hardwood::Snap::{count, count_in, rank, select}` order-statistic calls.
+    pub hw_counts: u64,
+    /// Subset of `hw_gets` targeting `meta`.
+    pub meta_gets: u64,
+    /// Subset of `hw_gets` targeting `ext_id`.
+    pub ext_id_gets: u64,
+    /// Subset of `hw_gets` targeting `entities`.
+    pub entity_gets: u64,
+    /// Subset of `hw_gets` targeting `blobs`.
+    pub blob_gets: u64,
+    /// Total `hardwood` pages read across snapshots (`hardwood::Snap::pages_read()`).
+    pub pages_read: u64,
+}
+
+impl OpCounts {
+    /// Component-wise difference `self - earlier`.
+    pub fn delta_since(self, earlier: Self) -> Self {
+        Self {
+            snapshots: self.snapshots.saturating_sub(earlier.snapshots),
+            actor_hops: self.actor_hops.saturating_sub(earlier.actor_hops),
+            hw_gets: self.hw_gets.saturating_sub(earlier.hw_gets),
+            hw_scans: self.hw_scans.saturating_sub(earlier.hw_scans),
+            hw_scan_rows: self.hw_scan_rows.saturating_sub(earlier.hw_scan_rows),
+            hw_counts: self.hw_counts.saturating_sub(earlier.hw_counts),
+            meta_gets: self.meta_gets.saturating_sub(earlier.meta_gets),
+            ext_id_gets: self.ext_id_gets.saturating_sub(earlier.ext_id_gets),
+            entity_gets: self.entity_gets.saturating_sub(earlier.entity_gets),
+            blob_gets: self.blob_gets.saturating_sub(earlier.blob_gets),
+            pages_read: self.pages_read.saturating_sub(earlier.pages_read),
+        }
+    }
+}
+
+#[cfg(all(feature = "op-counts", not(any(loom, shuttle))))]
+mod imp {
+    use elmdb_storage::locks::sync::{AtomicU64, Ordering};
+
+    use super::{OpCounts, TREE_BLOBS, TREE_ENTITIES, TREE_EXT_ID, TREE_META};
+
+    static SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
+    static ACTOR_HOPS: AtomicU64 = AtomicU64::new(0);
+    static HW_GETS: AtomicU64 = AtomicU64::new(0);
+    static HW_SCANS: AtomicU64 = AtomicU64::new(0);
+    static HW_SCAN_ROWS: AtomicU64 = AtomicU64::new(0);
+    static HW_COUNTS: AtomicU64 = AtomicU64::new(0);
+    static META_GETS: AtomicU64 = AtomicU64::new(0);
+    static EXT_ID_GETS: AtomicU64 = AtomicU64::new(0);
+    static ENTITY_GETS: AtomicU64 = AtomicU64::new(0);
+    static BLOB_GETS: AtomicU64 = AtomicU64::new(0);
+    static PAGES_READ: AtomicU64 = AtomicU64::new(0);
+
+    pub fn snapshot() -> OpCounts {
+        OpCounts {
+            snapshots: SNAPSHOTS.load(Ordering::Relaxed),
+            actor_hops: ACTOR_HOPS.load(Ordering::Relaxed),
+            hw_gets: HW_GETS.load(Ordering::Relaxed),
+            hw_scans: HW_SCANS.load(Ordering::Relaxed),
+            hw_scan_rows: HW_SCAN_ROWS.load(Ordering::Relaxed),
+            hw_counts: HW_COUNTS.load(Ordering::Relaxed),
+            meta_gets: META_GETS.load(Ordering::Relaxed),
+            ext_id_gets: EXT_ID_GETS.load(Ordering::Relaxed),
+            entity_gets: ENTITY_GETS.load(Ordering::Relaxed),
+            blob_gets: BLOB_GETS.load(Ordering::Relaxed),
+            pages_read: PAGES_READ.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn record_snapshot() {
+        SNAPSHOTS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_actor_hop() {
+        ACTOR_HOPS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_hw_get(tree: &[u8]) {
+        HW_GETS.fetch_add(1, Ordering::Relaxed);
+        if tree == TREE_META {
+            META_GETS.fetch_add(1, Ordering::Relaxed);
+        } else if tree == TREE_EXT_ID {
+            EXT_ID_GETS.fetch_add(1, Ordering::Relaxed);
+        } else if tree == TREE_ENTITIES {
+            ENTITY_GETS.fetch_add(1, Ordering::Relaxed);
+        } else if tree == TREE_BLOBS {
+            BLOB_GETS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_hw_scan(rows: usize) {
+        HW_SCANS.fetch_add(1, Ordering::Relaxed);
+        HW_SCAN_ROWS.fetch_add(rows as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_hw_count() {
+        HW_COUNTS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn record_pages_read_with(f: impl FnOnce() -> u64) {
+        PAGES_READ.fetch_add(f(), Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod delta_tests {
+    use super::OpCounts;
+
+    #[test]
+    fn op_counts_delta_since_subtracts_all_fields() {
+        let earlier = OpCounts {
+            snapshots: 1,
+            actor_hops: 2,
+            hw_gets: 3,
+            hw_scans: 4,
+            hw_scan_rows: 5,
+            hw_counts: 6,
+            meta_gets: 7,
+            ext_id_gets: 8,
+            entity_gets: 9,
+            blob_gets: 10,
+            pages_read: 11,
+        };
+        let later = OpCounts {
+            snapshots: 11,
+            actor_hops: 22,
+            hw_gets: 33,
+            hw_scans: 44,
+            hw_scan_rows: 55,
+            hw_counts: 66,
+            meta_gets: 77,
+            ext_id_gets: 88,
+            entity_gets: 99,
+            blob_gets: 110,
+            pages_read: 121,
+        };
+        let d = later.delta_since(earlier);
+        assert_eq!(
+            d,
+            OpCounts {
+                snapshots: 10,
+                actor_hops: 20,
+                hw_gets: 30,
+                hw_scans: 40,
+                hw_scan_rows: 50,
+                hw_counts: 60,
+                meta_gets: 70,
+                ext_id_gets: 80,
+                entity_gets: 90,
+                blob_gets: 100,
+                pages_read: 110,
+            }
+        );
+    }
+}
+
+#[cfg(all(test, feature = "op-counts", not(any(loom, shuttle))))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn op_counts_record_hw_scan_and_pages_read() {
+        let before = snapshot();
+        record_hw_get(TREE_BLOBS);
+        record_hw_scan(7);
+        record_pages_read_with(|| 5);
+        let after = snapshot();
+        let delta = after.delta_since(before);
+        assert!(delta.blob_gets >= 1);
+        assert!(delta.hw_scans >= 1);
+        assert!(delta.hw_scan_rows >= 7);
+        assert!(delta.pages_read >= 5);
+    }
+}
+
+#[cfg(not(all(feature = "op-counts", not(any(loom, shuttle)))))]
+mod imp {
+    use super::OpCounts;
+
+    #[inline(always)]
+    pub fn snapshot() -> OpCounts {
+        OpCounts::default()
+    }
+    #[inline(always)]
+    pub fn record_snapshot() {}
+    #[inline(always)]
+    pub fn record_actor_hop() {}
+    #[inline(always)]
+    pub fn record_hw_get(_tree: &[u8]) {}
+    #[inline(always)]
+    pub fn record_hw_scan(_rows: usize) {}
+    #[inline(always)]
+    pub fn record_hw_count() {}
+    #[inline(always)]
+    pub fn record_pages_read_with(_f: impl FnOnce() -> u64) {}
+}
+
+pub use imp::snapshot;
+pub(crate) use imp::{
+    record_actor_hop, record_hw_count, record_hw_get, record_hw_scan, record_pages_read_with, record_snapshot,
+};
+
+/// Runs `f` and returns `(result, OpCounts delta)` observed during `f`.
+pub fn measure<R>(f: impl FnOnce() -> R) -> (R, OpCounts) {
+    let before = snapshot();
+    let res = f();
+    let after = snapshot();
+    (res, after.delta_since(before))
+}
