@@ -10,7 +10,7 @@ Keep a writable open database on a local filesystem that provides coherent share
 
 Unlike v1, **elmdb v2 supports opening databases on genuinely read-only filesystems (`EROFS`) without writing any lock or sidecar file**:
 
-- Opening with `read_only: true` opens `hardwood` in read-only mode without creating any lock or sidecar files (`crates/elmdb-hardwood/src/kv_store.rs`, `crates/elmdb-hardwood/src/store.rs`).
+- Opening with `read_only: true` opens `hardwood` in read-only mode without creating any lock or sidecar files (`crates/elmdb-hardwood/src/kv_store/mod.rs`, `crates/elmdb-hardwood/src/store.rs`).
 - All read queries, point lookups, `stats()`, `check()`, `backup_into()`, and `dump()` work on read-only mounts; any write attempt is refused immediately with `ErrorCode::ReadOnly`.
 - Real Linux read-only bind-mount verification runs in CI via `scripts/check-read-only-mount.py` and `crates/elmdb/tests/read_only_mount.rs`.
 

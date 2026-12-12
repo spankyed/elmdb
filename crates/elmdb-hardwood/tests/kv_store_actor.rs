@@ -1,4 +1,4 @@
-//! Direct integration coverage for `HardwoodKvStore` (`kv_store.rs`): actor read/write/lazy-unit
+//! Direct integration coverage for `HardwoodKvStore` (`kv_store/`): actor read/write/lazy-unit
 //! transactions, savepoints, `DATA_REPLACED > WRITE_CONFLICT` precedence + sticky poisoning,
 //! `replace_subdb_sorted`, feed/cursor/prune helpers, wake subscriptions, replacement/backup, and
 //! `sync_at_exit`.

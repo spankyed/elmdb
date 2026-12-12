@@ -49,7 +49,7 @@ real Hardwood (`crates/elmdb-hardwood`) and the deterministic pure-Rust simulato
 
 - `crates/elmdb-hardwood/tests/durability_worker.rs`: coalescing `DurabilityWorker` verification, epoch-scoped
   watermarks, old-epoch `Lost` vs current-epoch `Durable` settlement, and lazy worker start/shutdown.
-- `crates/elmdb-hardwood/src/kv_store.rs`: real `HardwoodStore` MVCC snapshot isolation, savepoints, integer keys,
+- `crates/elmdb-hardwood/src/kv_store/tests.rs`: real `HardwoodStore` MVCC snapshot isolation, savepoints, integer keys,
   durable wait/recovery invariants, and cross-thread concurrency.
 - `crates/elmdb-engine/tests/oracle_dst.rs`: randomized CRUD, links, nested savepoints, `beforeCommit` hooks, schema
   evolution, O(1) renames, archive/purge, and `check()` against a reference oracle on `SimKvStore`.
