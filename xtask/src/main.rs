@@ -14,6 +14,8 @@
 //!   the targets declared in `deny.toml` and `.github/workflows/release.yml`.
 //! - `check-workspace-deps`: fails when root `Cargo.toml`'s `[workspace.dependencies]` declares a dependency that no
 //!   workspace member crate references via `workspace = true`.
+//! - `check-layers`: enforces the workspace crate dependency DAG (no inverted storage layer, no concrete storage
+//!   backends in middle crates' `[dependencies]`, and no Layer 6 facade bypasses).
 //! - `check-no-lmdb`: fails if the dependency tree holds any LMDB `-sys` crate (v3 runs solely on Hardwood).
 //! - `check-exact`: fails unless every ICU crate the lockfile holds, and each crate whose output an index stores
 //!   (`INDEXED`), is a dependency of `elmdb` required at exactly the locked version, so whoever builds elmdb builds the
@@ -54,6 +56,7 @@ mod commits;
 mod compare;
 mod docs;
 mod generate;
+mod layers;
 mod mutants;
 mod packaging;
 mod pre_push;
@@ -66,6 +69,7 @@ mod tests;
 
 use commits::{check_commits, check_napi_vecs};
 use docs::{check_docs, check_model_parity};
+use layers::check_layers;
 use mutants::{check_mutant_exclusions, mutant_exclusions};
 use packaging::{
     check_deny, check_diagnostics_off, check_exact, check_failpoints_off, check_fuzz_compile, check_generated,
@@ -84,6 +88,7 @@ fn main() -> ExitCode {
         Some("check-notices") => check_notices(&workspace_root()),
         Some("check-versions") => check_versions(&workspace_root()),
         Some("check-workspace-deps") => check_workspace_deps(&workspace_root()),
+        Some("check-layers") => check_layers(&workspace_root()),
         Some("check-no-lmdb") => check_no_lmdb(&workspace_root()),
         Some("check-exact") => check_exact(&workspace_root()),
         Some("check-diagnostics-off") => check_diagnostics_off(&workspace_root()),
@@ -110,6 +115,7 @@ fn main() -> ExitCode {
                     ("generated protocol", &check_generated),
                     ("one version", &|| check_versions(&root)),
                     ("workspace dependencies used", &|| check_workspace_deps(&root)),
+                    ("workspace crate layer DAG", &|| check_layers(&root)),
                     ("no LMDB", &|| check_no_lmdb(&root)),
                     ("exact crates", &|| check_exact(&root)),
                     ("diagnostics off by default", &|| check_diagnostics_off(&root)),
@@ -129,7 +135,7 @@ fn main() -> ExitCode {
             )
         }
         _ => Err(
-            "usage: cargo xtask <generate | check-generated | notices | check-notices | check-versions | check-workspace-deps | check-no-lmdb | check-exact | check-diagnostics-off | check-failpoints-off | check-op-counts-off | check-leiden-serial | check-sync | check-commits | check-napi-vecs | check-model-parity | check-docs | check-fuzz-compile | bench-scale | mutant-exclusions | check-mutant-exclusions | compare | sweep | scratch-target | pre-push>"
+            "usage: cargo xtask <generate | check-generated | notices | check-notices | check-versions | check-workspace-deps | check-layers | check-no-lmdb | check-exact | check-diagnostics-off | check-failpoints-off | check-op-counts-off | check-leiden-serial | check-sync | check-commits | check-napi-vecs | check-model-parity | check-docs | check-fuzz-compile | bench-scale | mutant-exclusions | check-mutant-exclusions | compare | sweep | scratch-target | pre-push>"
                 .to_owned(),
         ),
     };
@@ -167,6 +173,7 @@ const XTASK_SUBCOMMANDS: &[&str] = &[
     "check-notices",
     "check-versions",
     "check-workspace-deps",
+    "check-layers",
     "check-no-lmdb",
     "check-exact",
     "check-diagnostics-off",

@@ -35,6 +35,7 @@ cargo test --workspace
 cargo xtask check-generated      # protocol TS & schema-2.json match Rust types
 cargo xtask check-versions       # Cargo.toml, elmdb, and @elmdb/ears hold one version
 cargo xtask check-workspace-deps # every [workspace.dependencies] entry is used
+cargo xtask check-layers         # workspace crate dependency DAG & pure KvStore seam
 cargo xtask check-notices        # THIRD-PARTY-NOTICES matches Cargo.lock
 cargo deny check bans sources    # deny.toml: no banned crate, crates.io alone
 cargo xtask check-no-lmdb        # no LMDB crates anywhere in the workspace dependency tree
